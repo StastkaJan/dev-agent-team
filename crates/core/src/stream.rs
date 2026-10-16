@@ -1,0 +1,154 @@
+//! Parsing of `claude -p --output-format stream-json` lines into the signals the
+//! scheduler cares about: quota state per credential and the job result.
+
+use serde::Deserialize;
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitStatus {
+    Allowed,
+    AllowedWarning,
+    Rejected,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Window {
+    pub utilization: f64,
+    #[serde(rename = "resetsAt")]
+    pub resets_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+pub struct Windows {
+    pub five_hour: Option<Window>,
+    pub seven_day: Option<Window>,
+}
+
+/// `rate_limit_info` of a `rate_limit_event`. Only present for subscription auth.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimitInfo {
+    pub status: LimitStatus,
+    pub resets_at: Option<i64>,
+    /// five_hour | seven_day | seven_day_opus | seven_day_sonnet | overage | …
+    pub rate_limit_type: Option<String>,
+    pub utilization: Option<f64>,
+    #[serde(default)]
+    pub unified_windows: Windows,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Signal {
+    RateLimit(RateLimitInfo),
+    /// Assistant message wrapping an API error. `error` is the CLI's kind,
+    /// e.g. `rate_limit`, `authentication_failed`.
+    ApiError { error: Option<String>, status: Option<u16>, text: String },
+    Result {
+        is_error: bool,
+        subtype: String,
+        cost_usd: f64,
+        /// Present when the run used `--json-schema`.
+        structured_output: Option<serde_json::Value>,
+        text: Option<String>,
+    },
+    Other,
+}
+
+#[derive(Deserialize)]
+struct Raw {
+    #[serde(rename = "type")]
+    kind: String,
+    rate_limit_info: Option<RateLimitInfo>,
+    #[serde(default)]
+    is_api_error_message: bool,
+    api_error_status: Option<u16>,
+    error: Option<String>,
+    message: Option<serde_json::Value>,
+    subtype: Option<String>,
+    is_error: Option<bool>,
+    total_cost_usd: Option<f64>,
+    structured_output: Option<serde_json::Value>,
+    result: Option<String>,
+}
+
+pub fn parse_line(line: &str) -> Signal {
+    let Ok(raw) = serde_json::from_str::<Raw>(line) else {
+        return Signal::Other;
+    };
+    match raw.kind.as_str() {
+        "rate_limit_event" => raw.rate_limit_info.map_or(Signal::Other, Signal::RateLimit),
+        "assistant" if raw.is_api_error_message => Signal::ApiError {
+            error: raw.error,
+            status: raw.api_error_status,
+            text: raw.message.as_ref().map(message_text).unwrap_or_default(),
+        },
+        "result" => Signal::Result {
+            is_error: raw.is_error.unwrap_or(false),
+            subtype: raw.subtype.unwrap_or_default(),
+            cost_usd: raw.total_cost_usd.unwrap_or(0.0),
+            structured_output: raw.structured_output,
+            text: raw.result,
+        },
+        _ => Signal::Other,
+    }
+}
+
+fn message_text(message: &serde_json::Value) -> String {
+    message["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|block| block["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Quota {
+    Ok,
+    /// Stop starting new jobs on this credential; running ones may finish.
+    Saturating { until: i64 },
+    Exhausted { until: i64, window: String },
+}
+
+/// Scheduler view of a credential after a rate-limit event. `saturate_at` is the
+/// utilization (0..1) of any window at which new jobs stop being assigned.
+pub fn quota(info: &RateLimitInfo, saturate_at: f64) -> Quota {
+    let windows = [&info.unified_windows.five_hour, &info.unified_windows.seven_day];
+    let latest_reset = windows.iter().filter_map(|w| w.as_ref()).map(|w| w.resets_at).max();
+    let until = info.resets_at.or(latest_reset).unwrap_or(0);
+
+    if info.status == LimitStatus::Rejected {
+        let window = info.rate_limit_type.clone().unwrap_or_else(|| "unknown".into());
+        return Quota::Exhausted { until, window };
+    }
+    let saturated = windows
+        .iter()
+        .filter_map(|w| w.as_ref())
+        .filter(|w| w.utilization >= saturate_at)
+        .map(|w| w.resets_at)
+        .max();
+    match saturated {
+        Some(until) => Quota::Saturating { until },
+        None => Quota::Ok,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ErrorKind {
+    Quota,
+    /// Credential must be re-created (`invalid` in the pool).
+    Auth,
+    Other,
+}
+
+pub fn classify(error: Option<&str>, status: Option<u16>, text: &str) -> ErrorKind {
+    let t = text.to_lowercase();
+    match error {
+        Some("rate_limit") => ErrorKind::Quota,
+        Some("authentication_failed") => ErrorKind::Auth,
+        _ if status == Some(429) || t.contains("usage limit") => ErrorKind::Quota,
+        _ if status == Some(401) || t.contains("not logged in") => ErrorKind::Auth,
+        _ => ErrorKind::Other,
+    }
+}

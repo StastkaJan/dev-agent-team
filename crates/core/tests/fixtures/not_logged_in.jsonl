@@ -1,0 +1,2 @@
+{"type":"assistant","is_api_error_message":true,"error":"authentication_failed","message":{"role":"assistant","content":[{"type":"text","text":"Not logged in · Please run /login"}]},"session_id":"00000000-0000-0000-0000-000000000000","uuid":"00000000-0000-0000-0000-000000000006"}
+{"type":"result","subtype":"success","is_error":true,"result":"Not logged in · Please run /login","session_id":"00000000-0000-0000-0000-000000000000","uuid":"00000000-0000-0000-0000-000000000007"}

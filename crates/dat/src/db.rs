@@ -1,0 +1,121 @@
+//! SQLite state. `events` is append-only; other tables are projections updated
+//! in the same transaction.
+
+use anyhow::Result;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::path::Path;
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS issues (
+  key TEXT PRIMARY KEY, repo TEXT, status TEXT, state TEXT NOT NULL, prev_state TEXT,
+  size TEXT, content_hash TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+  ctx TEXT NOT NULL DEFAULT '{}');
+CREATE TABLE IF NOT EXISTS teams (
+  id TEXT PRIMARY KEY, issue_key TEXT, worktree TEXT, branch TEXT, state TEXT,
+  created_at INTEGER NOT NULL, ended_at INTEGER);
+CREATE TABLE IF NOT EXISTS jobs (
+  id TEXT PRIMARY KEY, team_id TEXT, role TEXT NOT NULL, state TEXT NOT NULL,
+  priority INTEGER NOT NULL DEFAULT 0, credential_id TEXT, attempt INTEGER NOT NULL DEFAULT 0,
+  checkpoint_sha TEXT, input_json TEXT, output_json TEXT, error TEXT,
+  not_before INTEGER, started_at INTEGER, ended_at INTEGER, cost_usd REAL);
+CREATE TABLE IF NOT EXISTS findings (
+  id TEXT PRIMARY KEY, team_id TEXT, repo TEXT, source_role TEXT, json TEXT,
+  verdict_real INTEGER, verdict_relevant INTEGER, verdict_severity TEXT, status TEXT);
+CREATE TABLE IF NOT EXISTS inbox (
+  id TEXT PRIMARY KEY, team_id TEXT, kind TEXT, title TEXT, body_json TEXT, state TEXT,
+  created_at INTEGER NOT NULL, answered_at INTEGER, answer_json TEXT);
+CREATE TABLE IF NOT EXISTS events (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, team_id TEXT, job_id TEXT,
+  kind TEXT NOT NULL, json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS credentials (
+  id TEXT PRIMARY KEY, state TEXT NOT NULL DEFAULT 'available', exhausted_until INTEGER,
+  window TEXT, five_hour REAL, seven_day REAL, last_used_at INTEGER);
+CREATE TABLE IF NOT EXISTS seen (
+  source TEXT, external_id TEXT, hash TEXT, PRIMARY KEY (source, external_id));
+"#;
+
+pub fn open(path: &Path) -> Result<Connection> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let conn = Connection::open(path)?;
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;")?;
+    conn.execute_batch(SCHEMA)?;
+    // pre-ctx databases from phase 0/1 smoke runs
+    let _ = conn.execute("ALTER TABLE issues ADD COLUMN ctx TEXT NOT NULL DEFAULT '{}'", []);
+    Ok(conn)
+}
+
+pub fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub fn event(
+    conn: &Connection,
+    team: Option<&str>,
+    job: Option<&str>,
+    kind: &str,
+    data: &serde_json::Value,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO events (ts, team_id, job_id, kind, json) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![now(), team, job, kind, data.to_string()],
+    )?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CredState {
+    pub id: String,
+    /// available | saturating | exhausted | invalid
+    pub state: String,
+    pub until: Option<i64>,
+    pub window: Option<String>,
+    pub five_hour: Option<f64>,
+    pub seven_day: Option<f64>,
+    pub last_used_at: Option<i64>,
+}
+
+pub fn cred_state(conn: &Connection, id: &str) -> Result<CredState> {
+    let row = conn
+        .query_row(
+            "SELECT state, exhausted_until, window, five_hour, seven_day, last_used_at
+             FROM credentials WHERE id = ?1",
+            [id],
+            |r| {
+                Ok(CredState {
+                    id: id.to_string(),
+                    state: r.get(0)?,
+                    until: r.get(1)?,
+                    window: r.get(2)?,
+                    five_hour: r.get(3)?,
+                    seven_day: r.get(4)?,
+                    last_used_at: r.get(5)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row.unwrap_or(CredState {
+        id: id.to_string(),
+        state: "available".into(),
+        until: None,
+        window: None,
+        five_hour: None,
+        seven_day: None,
+        last_used_at: None,
+    }))
+}
+
+pub fn save_cred_state(conn: &Connection, s: &CredState) -> Result<()> {
+    conn.execute(
+        "INSERT INTO credentials (id, state, exhausted_until, window, five_hour, seven_day, last_used_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(id) DO UPDATE SET state=?2, exhausted_until=?3, window=?4,
+           five_hour=?5, seven_day=?6, last_used_at=?7",
+        params![s.id, s.state, s.until, s.window, s.five_hour, s.seven_day, s.last_used_at],
+    )?;
+    Ok(())
+}

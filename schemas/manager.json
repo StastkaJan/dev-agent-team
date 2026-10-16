@@ -1,0 +1,84 @@
+{
+ "type": "object",
+ "properties": {
+  "status": {
+   "enum": [
+    "done",
+    "blocked"
+   ]
+  },
+  "summary": {
+   "type": "string"
+  },
+  "payload": {
+   "type": "object",
+   "properties": {
+    "approach": {
+     "type": "string"
+    },
+    "size": {
+     "enum": [
+      "small",
+      "big"
+     ]
+    },
+    "chunks": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "id": {
+        "type": "string"
+       },
+       "title": {
+        "type": "string"
+       },
+       "spec": {
+        "type": "string"
+       },
+       "acceptance": {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       },
+       "files": {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       },
+       "tests": {
+        "type": "boolean"
+       }
+      },
+      "required": [
+       "id",
+       "title",
+       "spec",
+       "acceptance",
+       "files",
+       "tests"
+      ]
+     }
+    },
+    "risks": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    }
+   },
+   "required": [
+    "approach",
+    "size",
+    "chunks"
+   ]
+  }
+ },
+ "required": [
+  "status",
+  "summary",
+  "payload"
+ ]
+}

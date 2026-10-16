@@ -1,0 +1,36 @@
+//! Types shared by the orchestrator and the desktop app.
+
+use serde::{Deserialize, Serialize};
+
+/// Issue lifecycle, see docs/ARCHITECTURE.md §3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum IssueState {
+    Detected,
+    Triage,
+    NeedsInfo,
+    Planning,
+    PlanReview,
+    Chunks,
+    CodeReview,
+    Verify,
+    PrDraft,
+    CiWait,
+    Uat,
+    PrReady,
+    PrMonitor,
+    Done,
+    Escalated,
+    WaitingQuota,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Event {
+    pub seq: i64,
+    /// Unix seconds.
+    pub ts: i64,
+    pub team_id: Option<String>,
+    pub job_id: Option<String>,
+    pub kind: String,
+    pub data: serde_json::Value,
+}

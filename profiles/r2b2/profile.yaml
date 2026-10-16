@@ -1,0 +1,6 @@
+tracker:
+  base_url: https://r2b2.atlassian.net
+vcs_defaults:
+  branch: "shelly-{{issue_key}}"
+pr:
+  required_fields: [testing_url]

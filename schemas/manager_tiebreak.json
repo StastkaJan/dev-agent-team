@@ -1,0 +1,37 @@
+{
+ "type": "object",
+ "properties": {
+  "status": {
+   "enum": [
+    "done",
+    "blocked"
+   ]
+  },
+  "summary": {
+   "type": "string"
+  },
+  "payload": {
+   "type": "object",
+   "properties": {
+    "decision": {
+     "enum": [
+      "author",
+      "reviewer"
+     ]
+    },
+    "instruction": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "decision",
+    "instruction"
+   ]
+  }
+ },
+ "required": [
+  "status",
+  "summary",
+  "payload"
+ ]
+}

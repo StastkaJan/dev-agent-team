@@ -1,0 +1,18 @@
+# Generic defaults. Copy profiles/default to profiles/<you>/ and override keys.
+tracker:
+  kind: jira
+  base_url: https://example.atlassian.net
+  jql: assignee = currentUser() AND status = "In Development"
+  trigger_keyword: "@claude"
+  comment_on_pr: true
+vcs_defaults:
+  branch: "dat-{{issue_key}}"
+  draft_until_uat: true
+pr:
+  required_fields: []
+plan_review:
+  max_chunks: 3
+  multi_repo: true
+  label: needs-plan-review
+findings:
+  nit_batch_threshold: 8

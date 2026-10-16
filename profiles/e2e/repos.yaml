@@ -1,0 +1,7 @@
+calc:
+  vcs: local
+  source: /home/honza/PhpstormProjects/dev-agent-team/data/sandbox/calc
+  base: master
+  layout: { src: src, tests: tests }
+  commands: { test: "node --test" }
+  uat: none

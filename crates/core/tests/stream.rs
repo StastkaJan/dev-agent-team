@@ -1,0 +1,51 @@
+use dat_core::stream::{classify, parse_line, quota, ErrorKind, LimitStatus, Quota, Signal};
+
+fn signals(fixture: &str) -> Vec<Signal> {
+    let path = format!("{}/tests/fixtures/{fixture}", env!("CARGO_MANIFEST_DIR"));
+    std::fs::read_to_string(path).unwrap().lines().map(parse_line).collect()
+}
+
+#[test]
+fn captured_allowed_run() {
+    let s = signals("allowed.jsonl");
+    let Signal::RateLimit(info) = &s[0] else { panic!("{:?}", s[0]) };
+    assert_eq!(info.status, LimitStatus::Allowed);
+    assert_eq!(info.unified_windows.five_hour.as_ref().unwrap().resets_at, 1792048200);
+    assert!(info.unified_windows.seven_day.is_some());
+    assert_eq!(quota(info, 0.9), Quota::Ok);
+    assert!(matches!(s.last(), Some(Signal::Result { is_error: false, .. })));
+}
+
+#[test]
+fn warning_saturates_then_weekly_rejection_exhausts() {
+    let s = signals("rejected.jsonl");
+    let Signal::RateLimit(warn) = &s[0] else { panic!() };
+    assert_eq!(quota(warn, 0.9), Quota::Saturating { until: 1792048200 });
+    assert_eq!(quota(warn, 0.95), Quota::Ok);
+
+    let Signal::ApiError { error, status, text } = &s[1] else { panic!("{:?}", s[1]) };
+    assert_eq!(classify(error.as_deref(), *status, text), ErrorKind::Quota);
+    assert_eq!(classify(None, *status, ""), ErrorKind::Quota);
+
+    let Signal::RateLimit(rej) = &s[2] else { panic!() };
+    assert_eq!(
+        quota(rej, 0.9),
+        Quota::Exhausted { until: 1792580400, window: "seven_day".into() }
+    );
+    assert!(matches!(s[3], Signal::Result { is_error: true, .. }));
+}
+
+#[test]
+fn garbage_is_other() {
+    assert_eq!(parse_line("not json"), Signal::Other);
+    assert_eq!(parse_line(r#"{"type":"system","subtype":"init"}"#), Signal::Other);
+}
+
+#[test]
+fn captured_not_logged_in_is_auth() {
+    let s = signals("not_logged_in.jsonl");
+    let Signal::ApiError { error, status, text } = &s[0] else { panic!("{:?}", s[0]) };
+    assert_eq!(classify(error.as_deref(), *status, text), ErrorKind::Auth);
+    // result claims "success" yet is_error: only is_error is trustworthy
+    assert!(matches!(&s[1], Signal::Result { is_error: true, subtype, .. } if subtype == "success"));
+}

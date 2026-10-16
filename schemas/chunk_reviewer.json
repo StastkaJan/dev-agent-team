@@ -1,0 +1,80 @@
+{
+ "type": "object",
+ "properties": {
+  "status": {
+   "enum": [
+    "done",
+    "blocked"
+   ]
+  },
+  "summary": {
+   "type": "string"
+  },
+  "payload": {
+   "type": "object",
+   "properties": {
+    "verdict": {
+     "enum": [
+      "approve",
+      "changes"
+     ]
+    },
+    "findings": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "id": {
+        "type": "string"
+       },
+       "severity": {
+        "enum": [
+         "blocker",
+         "major",
+         "nit"
+        ]
+       },
+       "file": {
+        "type": "string"
+       },
+       "line": {
+        "type": "integer"
+       },
+       "claim": {
+        "type": "string"
+       },
+       "evidence": {
+        "type": "string"
+       },
+       "suggestion": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "id",
+       "severity",
+       "file",
+       "claim",
+       "suggestion"
+      ]
+     }
+    },
+    "withdrawn": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    }
+   },
+   "required": [
+    "verdict",
+    "findings"
+   ]
+  }
+ },
+ "required": [
+  "status",
+  "summary",
+  "payload"
+ ]
+}

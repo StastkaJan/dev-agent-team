@@ -1,0 +1,42 @@
+# Agent roles (ARCHITECTURE.md §4). Prompts: prompts/<role>.md, schemas: schemas/<role>.json.
+# egress entries starting with "+" extend the defaults.
+defaults:
+  image: dat/agent-base
+  egress: [api.anthropic.com]
+  timeout_secs: 1200
+  max_turns: 60
+  tools: [Read, Grep, Glob]
+  workspace: { mode: ro }
+
+agents:
+  refiner:        { model: sonnet }
+  scout:          { model: sonnet, max_turns: 30 }
+  manager:        { model: opus }
+  manager_tiebreak: { model: opus, max_turns: 20 }
+  test_author:
+    model: sonnet
+    tools: [Read, Grep, Glob, Edit, Write, Bash]
+    workspace: { mode: rw, readonly: ["{src}"] }
+    egress: [+registry.npmjs.org, +repo.packagist.org]
+  test_reviewer:  { model: sonnet }
+  implementer:
+    model: sonnet
+    tools: [Read, Grep, Glob, Edit, Write, Bash]
+    workspace: { mode: rw, readonly: ["{tests}"] }
+    egress: [+registry.npmjs.org, +repo.packagist.org]
+  chunk_reviewer: { model: sonnet }
+  code_reviewer:  { model: opus }
+  verifier:       { model: sonnet, max_turns: 20 }
+  qa:
+    model: sonnet
+    tools: [Read, Grep, Glob, Edit, Write, Bash]
+    workspace: { mode: ro, writable: ["{tests}/qa"] }
+    egress: [+registry.npmjs.org, +repo.packagist.org]
+  pentester:      { model: opus, tools: [Read, Grep, Glob, Bash], egress: [] }
+  uat:
+    model: sonnet
+    image: dat/agent-playwright
+    tools: [Bash]
+    workspace: { mode: none }
+  pr_writer:      { model: haiku, max_turns: 15 }
+  curator:        { model: sonnet }

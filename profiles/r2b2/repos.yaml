@@ -1,0 +1,83 @@
+# How UAT gets a testable build per repo (phase 0 survey, 2026-10-15).
+# testing_url modes:
+#   pr_comment: wait for a PR comment containing `marker`, take URLs matching `url_regex`
+#   command:    shell run by the orchestrator with BRANCH, PR_ID, COMMIT set; stdout = URL
+# Commands (test/lint/build) are filled in phase 1.
+
+sales-agent:
+  vcs: bitbucket
+  uat:
+    deploy: pr_pipeline
+    testing_url:
+      pr_comment: { marker: "Preview environment is live", url_regex: 'https://test-\d+-sales-agent\.r2b2\.io/\S*' }
+    # 10-slot preview pool; when full the pipeline fails with this comment.
+    retry_when_comment: "No free preview slot"
+
+ad-buyer-gateway:
+  vcs: bitbucket
+  uat:
+    deploy: pr_pipeline
+    testing_url:
+      pr_comment: { marker: "Preview environment is live", url_regex: 'https://test-\d+-buy\.r2b2\.io/\S*' }
+    retry_when_comment: "No free preview slot"
+
+platform-fabric:
+  vcs: bitbucket
+  uat:
+    deploy: pr_pipeline
+    testing_url:
+      # mirrors bitbucket-pipelines.yml:14-16
+      command: |
+        h=$(echo "$BRANCH" | tr -dc '[:alnum:]-_' | tr '[:upper:]' '[:lower:]' | sha256sum | cut -c 1-8)
+        n=$(echo "$BRANCH" | tr -dc '[:alnum:]-_' | tr '[:upper:]' '[:lower:]' | cut -c 1-25)
+        echo "https://client-test.caroda.io/$n-$h/"
+
+video-player:
+  vcs: bitbucket
+  workspace: carodaio
+  source: ~/PhpstormProjects/caroda/video-player
+  base: master
+  layout: { src: src, tests: test }
+  commands:
+    setup: yarn install --frozen-lockfile
+    lint: yarn lint
+    test: yarn test
+    build: yarn build
+  pr:
+    # staging script only comments links built from this PR-body section
+    required_sections: ["## Sample URLs"]
+  uat:
+    deploy: pr_pipeline
+    testing_url:
+      pr_comment: { marker: "Use the following links for testing:", url_regex: 'https?://\S+carodaCustomParams\S*' }
+
+integrations:
+  vcs: bitbucket
+  pr:
+    required_sections: ["## Sample URLs"]
+  uat:
+    deploy: pr_pipeline
+    testing_url:
+      pr_comment: { marker: "Use the following links for testing:", url_regex: 'https?://\S+carodaCustomParams\S*' }
+
+# No PR deploy (build/test only, or master-only deploy): UAT skipped, inbox says so.
+video-player-iframe-ads-ima:        { vcs: bitbucket, uat: none }
+video-player-iframe-ads-vast-vpaid: { vcs: bitbucket, uat: none }
+video-player-iframe-content:        { vcs: bitbucket, uat: none }
+api-automation:     { vcs: bitbucket, uat: none }
+api-campaigns:      { vcs: bitbucket, uat: none }
+api-data:           { vcs: bitbucket, uat: none }
+api-experiments:    { vcs: bitbucket, uat: none }
+api-grafana:        { vcs: bitbucket, uat: none }
+api-integrations:   { vcs: bitbucket, uat: none }
+api-partnership:    { vcs: bitbucket, uat: none }
+api-platform:       { vcs: bitbucket, uat: none }
+api-schain:         { vcs: bitbucket, uat: none }
+api-static:         { vcs: bitbucket, uat: none }
+api-video:          { vcs: bitbucket, uat: none }
+viewstream:         { vcs: bitbucket, uat: none }
+grafana-dashboard:  { vcs: bitbucket, uat: none }
+inview-grafana:     { vcs: bitbucket, uat: none }
+showcases:          { vcs: bitbucket, uat: none }
+sideload-prebid:    { vcs: bitbucket, uat: none }
+az-toolkit:         { vcs: bitbucket, uat: none }

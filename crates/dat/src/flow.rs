@@ -1,0 +1,766 @@
+//! Issue state machine and `dat serve` loop (ARCHITECTURE.md §3, §5, §8).
+//! Phase 1 path: TRIAGE → PLANNING → [PLAN_REVIEW] → CHUNKS → PR_DRAFT →
+//! CI_WAIT → PR_READY → PR_MONITOR → DONE. Code review, QA, UAT: later phases.
+
+use crate::config::{Agent, Credential};
+use crate::tracker::{Issue, Tracker};
+use crate::vcs::{Ci, Pr, Vcs};
+use crate::{db, gates, git, pool, profile, runner};
+use anyhow::{bail, Context, Result};
+use dat_core::model::IssueState;
+use dat_core::stream::ErrorKind;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+const MAX_DEBATE_ROUNDS: usize = 2;
+const MAX_GATE_FIXES: usize = 3;
+const MAX_PLANNING_ROUNDS: u32 = 4;
+const POLL_SECS: i64 = 300;
+const CI_CHECK_SECS: i64 = 60;
+const PR_CHECK_SECS: i64 = 600;
+/// No CI status at all after this long → repo has no CI for the branch.
+const NO_CI_AFTER_SECS: i64 = 1800;
+
+/// Job could not get a credential: the issue waits for quota (§8.4).
+#[derive(Debug)]
+pub struct NoQuota;
+impl std::fmt::Display for NoQuota {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "no credential available")
+    }
+}
+impl std::error::Error for NoQuota {}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Ctx {
+    pub issue: Option<Issue>,
+    pub repo: Option<String>,
+    pub acceptance: Vec<String>,
+    pub fields: BTreeMap<String, String>,
+    pub answers: Vec<String>,
+    pub brief: Option<Value>,
+    pub plan: Option<Value>,
+    pub feedback: Vec<String>,
+    pub chunk_idx: usize,
+    pub chunk_step: String,
+    pub chunk_base: Option<String>,
+    pub worktree: Option<PathBuf>,
+    pub branch: Option<String>,
+    pub base_sha: Option<String>,
+    pub baseline_ok: Option<bool>,
+    pub pr: Option<Pr>,
+    pub pr_body: Option<String>,
+    pub planning_rounds: u32,
+    pub next_check: i64,
+    pub ci_since: i64,
+    pub inbox: Option<String>,
+    pub sticky: Option<String>,
+    pub note: Option<String>,
+}
+
+pub struct App {
+    pub root: PathBuf,
+    pub profile: profile::Profile,
+    pub agents: BTreeMap<String, Agent>,
+    pub creds: Vec<Credential>,
+    pub conn: Mutex<Connection>,
+    pub running: Mutex<HashMap<String, u32>>,
+    pub sem: tokio::sync::Semaphore,
+    pub tracker: Tracker,
+    pub active: Mutex<HashSet<String>>,
+}
+
+pub fn state_str(s: IssueState) -> String {
+    serde_json::to_value(s).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
+}
+
+pub fn parse_state(s: &str) -> Result<IssueState> {
+    Ok(serde_json::from_value(Value::String(s.into()))?)
+}
+
+fn finding_blocks(f: &Value) -> bool {
+    f["severity"] != "nit"
+}
+
+impl App {
+    // ---------- persistence ----------
+
+    fn db<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        f(&self.conn.lock().unwrap())
+    }
+
+    fn event(&self, key: &str, kind: &str, data: Value) -> Result<()> {
+        self.db(|c| db::event(c, Some(key), None, kind, &data))
+    }
+
+    pub fn load(&self, key: &str) -> Result<(IssueState, Option<IssueState>, Ctx)> {
+        let (s, p, ctx): (String, Option<String>, String) = self.db(|c| {
+            Ok(c.query_row("SELECT state, prev_state, ctx FROM issues WHERE key = ?1", [key], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?)
+        })?;
+        Ok((parse_state(&s)?, p.as_deref().map(parse_state).transpose()?, serde_json::from_str(&ctx)?))
+    }
+
+    fn save(&self, key: &str, from: IssueState, to: IssueState, prev: Option<IssueState>, ctx: &Ctx) -> Result<()> {
+        self.db(|c| {
+            c.execute(
+                "UPDATE issues SET state=?2, prev_state=?3, ctx=?4, repo=?5, updated_at=?6 WHERE key=?1",
+                params![key, state_str(to), prev.map(state_str), serde_json::to_string(ctx)?, ctx.repo, db::now()],
+            )?;
+            if from != to {
+                db::event(c, Some(key), None, "state", &json!({"from": from, "to": to, "note": ctx.note}))?;
+                // Questions/approvals the issue moved past are stale; pr_ready lives until DONE.
+                c.execute(
+                    "UPDATE inbox SET state='closed' WHERE team_id=?1 AND state='open'
+                       AND id IS NOT ?2 AND (kind != 'pr_ready' OR ?3)",
+                    params![key, ctx.inbox, to == IssueState::Done],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    fn save_ctx(&self, key: &str, ctx: &Ctx) -> Result<()> {
+        self.db(|c| {
+            c.execute("UPDATE issues SET ctx=?2 WHERE key=?1", params![key, serde_json::to_string(ctx)?])?;
+            Ok(())
+        })
+    }
+
+    fn inbox_add(&self, key: &str, kind: &str, title: &str, body: Value) -> Result<String> {
+        let id = format!("{key}-{kind}-{}", db::now());
+        self.db(|c| {
+            c.execute(
+                "INSERT INTO inbox (id, team_id, kind, title, body_json, state, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6)",
+                params![id, key, kind, title, body.to_string(), db::now()],
+            )?;
+            Ok(())
+        })?;
+        self.event(key, "inbox", json!({"id": id, "kind": kind, "title": title}))?;
+        // ponytail: desktop ping until the Tauri app exists
+        let _ = std::process::Command::new("notify-send").args(["dev-agent-team", title]).status();
+        Ok(id)
+    }
+
+    /// Answer text once the inbox item was answered.
+    fn inbox_answer(&self, id: &str) -> Result<Option<String>> {
+        self.db(|c| {
+            Ok(c.query_row(
+                "SELECT answer_json FROM inbox WHERE id = ?1 AND state = 'answered'",
+                [id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+        })
+    }
+
+    fn repo(&self, ctx: &Ctx) -> Result<&profile::Repo> {
+        let name = ctx.repo.as_deref().context("no repo chosen")?;
+        self.profile.repos.get(name).with_context(|| format!("repo {name} not in profile"))
+    }
+
+    // ---------- agent jobs ----------
+
+    /// Run one agent job with credential selection, quota bookkeeping,
+    /// auto-switch and the commit-per-rw-job rule. Returns the structured output.
+    pub async fn agent(&self, key: &str, ctx: &mut Ctx, role: &str, input: Value) -> Result<Value> {
+        let mut agent = self.agents.get(role).with_context(|| format!("role {role} not configured"))?.clone();
+        if let Ok(repo) = self.repo(ctx) {
+            agent.workspace.readonly = agent.workspace.readonly.iter().map(|p| repo.expand(p)).collect();
+            agent.workspace.writable = agent.workspace.writable.iter().map(|p| repo.expand(p)).collect();
+        }
+        let wt = ctx.worktree.clone();
+        let writes = agent.workspace.mode == "rw" || !agent.workspace.writable.is_empty();
+        let _permit = self.sem.acquire().await?;
+        let job_id = format!("{key}-{role}-{}", &runner::random_key()?[..8]);
+        let job_dir = runner::job_dir(&self.root, &job_id, &input)?;
+
+        for _ in 0..=self.creds.len() {
+            let checkpoint = match (&wt, writes) {
+                (Some(w), true) => Some(git::head(w)?),
+                _ => None,
+            };
+            let cred_id = {
+                let states: HashMap<_, _> = self.db(|c| {
+                    self.creds.iter().map(|cr| Ok((cr.id.clone(), db::cred_state(c, &cr.id)?))).collect()
+                })?;
+                let mut running = self.running.lock().unwrap();
+                let Some(id) = pool::select(&self.creds, &states, &running, ctx.sticky.as_deref(), db::now())
+                else {
+                    return Err(NoQuota.into());
+                };
+                *running.entry(id.clone()).or_default() += 1;
+                id
+            };
+            let cred = self.creds.iter().find(|c| c.id == cred_id).unwrap();
+            let mut state = self.db(|c| db::cred_state(c, &cred_id))?;
+            state.last_used_at = Some(db::now());
+            self.db(|c| db::event(c, Some(key), Some(&job_id), "job_started", &json!({"role": role, "credential": cred_id})))?;
+
+            let job = runner::Job {
+                id: &job_id,
+                agent: &agent,
+                worktree: wt.as_deref(),
+                job_dir: &job_dir,
+                env_file: &cred.env_file(&self.root),
+                model_override: None,
+                proxy_key: &runner::random_key()?,
+            };
+            let out = runner::run(&job, |sig| pool::apply(&mut state, sig, db::now())).await;
+            *self.running.lock().unwrap().entry(cred_id.clone()).or_default() -= 1;
+            let out = out?;
+            self.db(|c| {
+                db::save_cred_state(c, &state)?;
+                db::event(c, Some(key), Some(&job_id), "job_finished", &json!({
+                    "role": role, "credential": cred_id, "error": out.error.as_ref().map(|e| format!("{e:?}")),
+                    "timed_out": out.timed_out, "cost_usd": out.cost_usd, "output": out.output}))
+            })?;
+            match (&out.error, out.output) {
+                (Some(ErrorKind::Quota | ErrorKind::Auth), _) => {
+                    if let (Some(w), Some(sha)) = (&wt, &checkpoint) {
+                        git::reset_to(w, sha)?;
+                    }
+                    ctx.sticky = None;
+                }
+                (_, Some(output)) if !out.is_error && output["status"] == "blocked" => {
+                    bail!("{role} blocked: {}", output["summary"].as_str().unwrap_or_default());
+                }
+                (_, Some(output)) if !out.is_error => {
+                    if let (Some(w), true) = (&wt, writes) {
+                        git::commit_all(w, &format!("wip({role}): {}", output["summary"].as_str().unwrap_or("")))?;
+                    }
+                    ctx.sticky = Some(cred_id);
+                    return Ok(output);
+                }
+                _ => bail!("{role} failed (timed_out={}): {}", out.timed_out, out.text.unwrap_or_default()),
+            }
+        }
+        Err(NoQuota.into())
+    }
+
+    fn issue_json(ctx: &Ctx) -> Value {
+        json!({"issue": ctx.issue, "acceptance_criteria": ctx.acceptance, "answers": ctx.answers})
+    }
+
+    // ---------- step ----------
+
+    pub async fn step(&self, key: &str) -> Result<()> {
+        let (state, prev, mut ctx) = self.load(key)?;
+        ctx.note = None;
+        let result = self.handle(key, state, &mut ctx).await;
+        match result {
+            Ok(next) => self.save(key, state, next, if next == state { prev } else { Some(state) }, &ctx),
+            Err(e) if e.downcast_ref::<NoQuota>().is_some() => {
+                ctx.note = Some("waiting for quota".into());
+                self.save(key, state, IssueState::WaitingQuota, Some(state), &ctx)
+            }
+            Err(e) => {
+                let reason = format!("{e:#}");
+                ctx.note = Some(reason.clone());
+                ctx.inbox = Some(self.inbox_add(key, "escalation", &format!("{key}: needs you ({state:?})"),
+                    json!({"state": state, "reason": reason,
+                           "how": "answer `retry`, `stop`, or give direction (goes to the manager)"}))?);
+                self.save(key, state, IssueState::Escalated, Some(state), &ctx)
+            }
+        }
+    }
+
+    async fn handle(&self, key: &str, state: IssueState, ctx: &mut Ctx) -> Result<IssueState> {
+        use IssueState::*;
+        Ok(match state {
+            Detected => Triage,
+            Triage => self.triage(key, ctx).await?,
+            NeedsInfo | PlanReview | Escalated => self.waiting_for_me(key, state, ctx)?,
+            Planning => self.planning(key, ctx).await?,
+            Chunks => self.chunks(key, ctx).await?,
+            CodeReview | Verify => PrDraft,
+            PrDraft => self.pr_draft(key, ctx).await?,
+            CiWait => self.ci_wait(key, ctx).await?,
+            Uat => PrReady,
+            PrReady => self.pr_ready(key, ctx).await?,
+            PrMonitor => self.pr_monitor(ctx).await?,
+            WaitingQuota => {
+                let (_, prev, _) = self.load(key)?;
+                if self.quota_available()? { prev.unwrap_or(Triage) } else { WaitingQuota }
+            }
+            Done => Done,
+        })
+    }
+
+    fn quota_available(&self) -> Result<bool> {
+        let states: HashMap<_, _> = self.db(|c| {
+            self.creds.iter().map(|cr| Ok((cr.id.clone(), db::cred_state(c, &cr.id)?))).collect()
+        })?;
+        let running = self.running.lock().unwrap();
+        Ok(pool::select(&self.creds, &states, &running, None, db::now()).is_some())
+    }
+
+    fn waiting_for_me(&self, key: &str, state: IssueState, ctx: &mut Ctx) -> Result<IssueState> {
+        use IssueState::*;
+        let Some(answer) = ctx.inbox.as_deref().map(|id| self.inbox_answer(id)).transpose()?.flatten() else {
+            return Ok(state);
+        };
+        ctx.inbox = None;
+        let a = answer.trim();
+        Ok(match state {
+            NeedsInfo => {
+                ctx.answers.push(a.to_string());
+                Triage
+            }
+            PlanReview if a.eq_ignore_ascii_case("approve") => Chunks,
+            PlanReview => {
+                ctx.feedback.push(format!("Requester's plan review: {a}"));
+                Planning
+            }
+            _ if a.eq_ignore_ascii_case("retry") => self.load(key)?.1.unwrap_or(Triage),
+            _ if a.eq_ignore_ascii_case("stop") => Done,
+            _ => {
+                ctx.feedback.push(format!("Requester's direction: {a}"));
+                Planning
+            }
+        })
+    }
+
+    async fn triage(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
+        let repos: Vec<&String> = self.profile.repos.keys().collect();
+        let mut input = Self::issue_json(ctx);
+        input["repos"] = json!(repos);
+        input["required_fields"] = json!(self.profile.pr.required_fields);
+        let out = self.agent(key, ctx, "refiner", input).await?;
+        let p = &out["payload"];
+        ctx.repo = p["repo"].as_str().filter(|r| self.profile.repos.contains_key(*r)).map(String::from);
+        ctx.acceptance = serde_json::from_value(p["acceptance_criteria"].clone()).unwrap_or_default();
+        ctx.fields.extend(serde_json::from_value::<BTreeMap<String, String>>(p["fields"].clone()).unwrap_or_default());
+        let missing: Vec<&String> =
+            self.profile.pr.required_fields.iter().filter(|f| !ctx.fields.contains_key(*f)).collect();
+        if p["ready"] == true && ctx.repo.is_some() && missing.is_empty() {
+            return Ok(IssueState::Planning);
+        }
+        let mut questions: Vec<String> = serde_json::from_value(p["questions"].clone()).unwrap_or_default();
+        questions.extend(missing.iter().map(|f| format!("Please provide `{f}`.")));
+        if ctx.repo.is_none() {
+            questions.push(format!("Which repo? One of: {}", self.profile.repos.keys().cloned().collect::<Vec<_>>().join(", ")));
+        }
+        ctx.inbox = Some(self.inbox_add(key, "needs_info", &format!("{key}: questions before starting"),
+            json!({"questions": questions, "summary": out["summary"]}))?);
+        Ok(IssueState::NeedsInfo)
+    }
+
+    async fn ensure_worktree(&self, key: &str, ctx: &mut Ctx) -> Result<()> {
+        let repo = self.repo(ctx)?.clone();
+        let wt = self.root.join("data/worktrees").join(key);
+        if ctx.worktree.is_none() {
+            let source = repo.source_path().context("repo has no `source` checkout in repos.yaml")?;
+            let branch = self.profile.branch(key);
+            git::prepare(&source, &wt, &branch, &repo.base)?;
+            ctx.base_sha = Some(git::head(&wt)?);
+            ctx.branch = Some(branch);
+            ctx.worktree = Some(wt.clone());
+            self.save_ctx(key, ctx)?;
+        }
+        runner::ensure_network(&self.root)?;
+        let marker = self.root.join("data/worktrees").join(format!("{key}.setup-done"));
+        if let Some(r) = gates::setup(&self.root, &repo, &wt, &marker).await? {
+            self.event(key, "gate", json!({"name": r.name, "ok": r.ok}))?;
+            if !r.ok {
+                bail!("setup failed:\n{}", r.output);
+            }
+        }
+        if ctx.baseline_ok.is_none() {
+            let ok = gates::tests(&self.root, &repo, &wt).await?.is_none_or(|r| r.ok);
+            ctx.baseline_ok = Some(ok);
+            self.event(key, "gate", json!({"name": "baseline", "ok": ok}))?;
+            self.save_ctx(key, ctx)?;
+        }
+        Ok(())
+    }
+
+    async fn planning(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
+        ctx.planning_rounds += 1;
+        if ctx.planning_rounds > MAX_PLANNING_ROUNDS {
+            bail!("planning re-entered {MAX_PLANNING_ROUNDS} times; something keeps failing");
+        }
+        self.ensure_worktree(key, ctx).await?;
+        if ctx.brief.is_none() {
+            let out = self.agent(key, ctx, "scout", Self::issue_json(ctx)).await?;
+            ctx.brief = Some(out);
+            self.save_ctx(key, ctx)?;
+        }
+        let mut input = Self::issue_json(ctx);
+        input["brief"] = ctx.brief.clone().unwrap_or_default();
+        input["feedback"] = json!(ctx.feedback);
+        input["previous_plan"] = ctx.plan.clone().unwrap_or_default();
+        let out = self.agent(key, ctx, "manager", input).await?;
+        let plan = out["payload"].clone();
+        let chunks = plan["chunks"].as_array().map_or(0, Vec::len);
+        if chunks == 0 {
+            bail!("manager produced no chunks: {}", out["summary"]);
+        }
+        ctx.plan = Some(plan.clone());
+        ctx.feedback.clear();
+        ctx.chunk_idx = 0;
+        ctx.chunk_step.clear();
+        let pr = &self.profile.plan_review;
+        let labelled = ctx.issue.as_ref().is_some_and(|i| i.labels.contains(&pr.label));
+        if plan["size"] == "big" || chunks > pr.max_chunks || labelled {
+            ctx.inbox = Some(self.inbox_add(key, "plan_review", &format!("{key}: plan ready for review"),
+                json!({"plan": plan, "how": "answer `approve`, or give corrections"}))?);
+            return Ok(IssueState::PlanReview);
+        }
+        Ok(IssueState::Chunks)
+    }
+
+    // ---------- chunks ----------
+
+    async fn chunks(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
+        let chunks: Vec<Value> = ctx.plan.as_ref().and_then(|p| p["chunks"].as_array().cloned()).unwrap_or_default();
+        while ctx.chunk_idx < chunks.len() {
+            let chunk = chunks[ctx.chunk_idx].clone();
+            self.chunk(key, ctx, &chunk).await?;
+            ctx.chunk_idx += 1;
+            ctx.chunk_step.clear();
+            self.save_ctx(key, ctx)?;
+        }
+        Ok(IssueState::CodeReview)
+    }
+
+    fn wt(ctx: &Ctx) -> Result<PathBuf> {
+        ctx.worktree.clone().context("no worktree")
+    }
+
+    async fn chunk(&self, key: &str, ctx: &mut Ctx, chunk: &Value) -> Result<()> {
+        let repo = self.repo(ctx)?.clone();
+        let wt = Self::wt(ctx)?;
+        let layout = json!({"src": repo.layout.src, "tests": repo.layout.tests});
+        let base = |ctx: &Ctx| json!({"chunk": chunk, "layout": layout, "brief": ctx.brief});
+        loop {
+            match ctx.chunk_step.as_str() {
+                "" => {
+                    ctx.chunk_base = Some(git::head(&wt)?);
+                    ctx.chunk_step = if chunk["tests"] == false { "tests_approved" } else { "write_tests" }.into();
+                }
+                "write_tests" => {
+                    let mut findings = Value::Null;
+                    for round in 0..=MAX_DEBATE_ROUNDS {
+                        let mut input = base(ctx);
+                        input["findings"] = findings;
+                        self.agent(key, ctx, "test_author", input).await?;
+                        let red = gates::tests(&self.root, &repo, &wt).await?;
+                        // Red check is only meaningful when the suite was green before.
+                        let passes = red.as_ref().is_some_and(|r| r.ok);
+                        if !(ctx.baseline_ok == Some(true) && passes) {
+                            break;
+                        }
+                        if round == MAX_DEBATE_ROUNDS {
+                            bail!("new tests still pass before any implementation");
+                        }
+                        findings = json!([{"id": "red", "severity": "blocker", "file": repo.layout.tests,
+                            "claim": "The test suite passes, so the new tests don't exercise the new behaviour.",
+                            "suggestion": "Assert the behaviour described in the chunk acceptance criteria."}]);
+                    }
+                    ctx.chunk_step = "review_tests".into();
+                }
+                "review_tests" => {
+                    self.review_loop(key, ctx, chunk, "test_reviewer", "test_author", false).await?;
+                    ctx.chunk_step = "tests_approved".into();
+                }
+                "tests_approved" => {
+                    self.implement(key, ctx, chunk, &repo).await?;
+                    ctx.chunk_step = "review_code".into();
+                }
+                "review_code" => {
+                    self.review_loop(key, ctx, chunk, "chunk_reviewer", "implementer", true).await?;
+                    return Ok(());
+                }
+                other => bail!("unknown chunk step {other}"),
+            }
+            self.save_ctx(key, ctx)?;
+        }
+    }
+
+    async fn implement(&self, key: &str, ctx: &mut Ctx, chunk: &Value, repo: &profile::Repo) -> Result<()> {
+        let wt = Self::wt(ctx)?;
+        let failing = gates::tests(&self.root, repo, &wt).await?.map(|r| r.output).unwrap_or_default();
+        let mut input = json!({"chunk": chunk, "brief": ctx.brief, "failing": failing});
+        for _ in 0..MAX_DEBATE_ROUNDS {
+            let out = self.agent(key, ctx, "implementer", input.clone()).await?;
+            if out["status"] != "dispute" {
+                return self.green_fix(key, ctx, chunk, repo).await;
+            }
+            let t = self.agent(key, ctx, "manager_tiebreak",
+                json!({"chunk": chunk, "dispute": out["payload"]["dispute"], "kind": "test disputed by implementer"})).await?;
+            let instruction = t["payload"]["instruction"].clone();
+            if t["payload"]["decision"] == "reviewer" {
+                // implementer was right: the test gets fixed first
+                self.agent(key, ctx, "test_author", json!({"chunk": chunk, "brief": ctx.brief,
+                    "findings": [{"id": "dispute", "severity": "blocker", "file": out["payload"]["dispute"]["test"],
+                                  "claim": out["payload"]["dispute"]["reason"], "suggestion": instruction}]})).await?;
+            }
+            input["instruction"] = instruction;
+        }
+        bail!("implementer kept disputing the tests")
+    }
+
+    async fn green_fix(&self, key: &str, ctx: &mut Ctx, chunk: &Value, repo: &profile::Repo) -> Result<()> {
+        let wt = Self::wt(ctx)?;
+        for attempt in 0..=MAX_GATE_FIXES {
+            let results = gates::green(&self.root, repo, &wt).await?;
+            for r in &results {
+                self.event(key, "gate", json!({"name": r.name, "ok": r.ok}))?;
+            }
+            let Some(failed) = results.iter().find(|r| !r.ok) else { return Ok(()) };
+            if attempt == MAX_GATE_FIXES {
+                bail!("{} still failing after {MAX_GATE_FIXES} fixes:\n{}", failed.name, failed.output);
+            }
+            self.agent(key, ctx, "implementer", json!({"chunk": chunk, "brief": ctx.brief,
+                "gate_failure": {"gate": failed.name, "output": failed.output}})).await?;
+        }
+        Ok(())
+    }
+
+    fn defer_nits(&self, key: &str, ctx: &Ctx, role: &str, findings: &[Value]) -> Result<()> {
+        self.db(|c| {
+            for f in findings.iter().filter(|f| !finding_blocks(f)) {
+                c.execute(
+                    "INSERT OR IGNORE INTO findings (id, team_id, repo, source_role, json, verdict_severity, status)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'nit', 'deferred')",
+                    params![format!("{key}-{role}-{}-{}", ctx.chunk_idx, f["id"].as_str().unwrap_or("?")),
+                            key, ctx.repo, role, f.to_string()],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Reviewer ↔ author rounds, capped; unresolved → manager tiebreak (§3.3).
+    async fn review_loop(&self, key: &str, ctx: &mut Ctx, chunk: &Value, reviewer: &str, author: &str, green: bool) -> Result<()> {
+        let wt = Self::wt(ctx)?;
+        let repo = self.repo(ctx)?.clone();
+        let since = ctx.chunk_base.clone().context("chunk_base")?;
+        let mut responses = Value::Null;
+        let mut open: Vec<Value> = vec![];
+        for _ in 0..=MAX_DEBATE_ROUNDS {
+            let diff = git::diff(&wt, &since, false)?;
+            let r = self.agent(key, ctx, reviewer, json!({"chunk": chunk, "diff": diff, "responses": responses})).await?;
+            let findings: Vec<Value> = r["payload"]["findings"].as_array().cloned().unwrap_or_default();
+            self.defer_nits(key, ctx, reviewer, &findings)?;
+            open = findings.into_iter().filter(finding_blocks).collect();
+            if r["payload"]["verdict"] == "approve" || open.is_empty() {
+                return Ok(());
+            }
+            let a = self.agent(key, ctx, author, json!({"chunk": chunk, "brief": ctx.brief, "findings": open})).await?;
+            responses = a["payload"]["responses"].clone();
+            if green {
+                self.green_fix(key, ctx, chunk, &repo).await?;
+            }
+        }
+        let t = self.agent(key, ctx, "manager_tiebreak", json!({"chunk": chunk,
+            "dispute": {"findings": open, "responses": responses, "diff": git::diff(&wt, &since, false)?},
+            "kind": format!("{reviewer} vs {author}")})).await?;
+        if t["payload"]["decision"] == "reviewer" {
+            self.agent(key, ctx, author, json!({"chunk": chunk, "brief": ctx.brief, "instruction": t["payload"]["instruction"]})).await?;
+            if green {
+                self.green_fix(key, ctx, chunk, &repo).await?;
+            }
+        }
+        Ok(())
+    }
+
+    // ---------- PR ----------
+
+    async fn pr_draft(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
+        let repo_name = ctx.repo.clone().context("repo")?;
+        let repo = self.repo(ctx)?.clone();
+        let wt = Self::wt(ctx)?;
+        let base = ctx.base_sha.clone().context("base_sha")?;
+        let out = self.agent(key, ctx, "pr_writer", json!({"issue": ctx.issue, "plan": ctx.plan,
+            "diff_stat": git::diff(&wt, &base, true)?, "diff": git::diff(&wt, &base, false)?,
+            "required_sections": repo.pr.required_sections, "fields": ctx.fields})).await?;
+        let p = &out["payload"];
+        let text = |k: &str| p[k].as_str().unwrap_or_default().to_string();
+        let issue_url = ctx.issue.as_ref().map(|i| i.url.clone()).unwrap_or_default();
+        let mut body = profile::render(&self.profile.template(&self.root, "pr_body.md")?, &[
+            ("jira_link", &issue_url), ("summary", &text("summary")),
+            ("changes", &text("changes")), ("testing", &text("testing")),
+        ]);
+        for section in &repo.pr.required_sections {
+            let content = p["sections"][section].as_str().unwrap_or("").trim().to_string();
+            body.push_str(&format!("\n\n{section}\n{content}\n"));
+        }
+        git::squash(&wt, &base, &text("title"))?;
+        let branch = ctx.branch.clone().context("branch")?;
+        if repo.vcs != "local" {
+            git::push(&wt, &branch)?;
+        }
+        let vcs = Vcs::for_repo(&self.root, &repo)?;
+        let draft = repo.has_uat() && self.profile.vcs_defaults.draft_until_uat;
+        let pr = match &ctx.pr {
+            Some(pr) => {
+                vcs.update_pr(&repo, &repo_name, pr.id, &body, draft).await?;
+                pr.clone()
+            }
+            None => vcs.create_pr(&repo, &repo_name, &branch, &text("title"), &body, draft).await?,
+        };
+        self.event(key, "pr", json!({"url": pr.url, "draft": draft}))?;
+        ctx.pr = Some(pr);
+        ctx.pr_body = Some(body);
+        ctx.ci_since = db::now();
+        ctx.next_check = db::now() + CI_CHECK_SECS;
+        Ok(IssueState::CiWait)
+    }
+
+    async fn ci_wait(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
+        if db::now() < ctx.next_check {
+            return Ok(IssueState::CiWait);
+        }
+        let repo = self.repo(ctx)?.clone();
+        let name = ctx.repo.clone().unwrap_or_default();
+        let head = git::head(&Self::wt(ctx)?)?;
+        let ci = Vcs::for_repo(&self.root, &repo)?.ci(&repo, &name, &head).await?;
+        ctx.next_check = db::now() + CI_CHECK_SECS;
+        Ok(match ci {
+            Ci::Success => IssueState::Uat,
+            Ci::None if db::now() - ctx.ci_since > NO_CI_AFTER_SECS => {
+                self.event(key, "ci", json!({"status": "none reported, continuing"}))?;
+                IssueState::Uat
+            }
+            Ci::None | Ci::Pending => IssueState::CiWait,
+            Ci::Failed { url } => {
+                ctx.feedback.push(format!("CI failed on the PR: {url}. Find the cause and fix it."));
+                IssueState::Planning
+            }
+        })
+    }
+
+    async fn pr_ready(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
+        let repo = self.repo(ctx)?.clone();
+        let name = ctx.repo.clone().unwrap_or_default();
+        let pr = ctx.pr.clone().context("pr")?;
+        let vcs = Vcs::for_repo(&self.root, &repo)?;
+        vcs.update_pr(&repo, &name, pr.id, ctx.pr_body.as_deref().unwrap_or_default(), false).await?;
+        if self.profile.tracker.comment_on_pr {
+            let text = profile::render(&self.profile.template(&self.root, "jira_comment.md")?, &[
+                ("pr_url", &pr.url), ("summary", ctx.plan.as_ref().and_then(|p| p["approach"].as_str()).unwrap_or("")),
+            ]);
+            self.tracker.comment(key, &text).await?;
+        }
+        self.inbox_add(key, "pr_ready", &format!("{key}: PR ready for your review"), json!({"url": pr.url}))?;
+        ctx.next_check = db::now() + PR_CHECK_SECS;
+        Ok(IssueState::PrMonitor)
+    }
+
+    async fn pr_monitor(&self, ctx: &mut Ctx) -> Result<IssueState> {
+        if db::now() < ctx.next_check {
+            return Ok(IssueState::PrMonitor);
+        }
+        let repo = self.repo(ctx)?.clone();
+        let name = ctx.repo.clone().unwrap_or_default();
+        let pr = ctx.pr.clone().context("pr")?;
+        let state = Vcs::for_repo(&self.root, &repo)?.pr_state(&repo, &name, pr.id).await?;
+        ctx.next_check = db::now() + PR_CHECK_SECS;
+        Ok(if state == "OPEN" { IssueState::PrMonitor } else { IssueState::Done })
+    }
+
+    // ---------- polling + loop ----------
+
+    pub async fn poll(&self) -> Result<()> {
+        let keyword = &self.profile.tracker.trigger_keyword;
+        for issue in self.tracker.poll().await? {
+            if !issue.triggered(keyword) {
+                continue;
+            }
+            let hash = issue.content_hash();
+            let known: Option<String> = self.db(|c| {
+                Ok(c.query_row("SELECT content_hash FROM issues WHERE key = ?1", [&issue.key], |r| r.get(0)).optional()?)
+            })?;
+            match known {
+                None => {
+                    let ctx = Ctx { issue: Some(issue.clone()), ..Default::default() };
+                    self.db(|c| {
+                        c.execute(
+                            "INSERT INTO issues (key, state, content_hash, ctx, created_at, updated_at)
+                             VALUES (?1, 'DETECTED', ?2, ?3, ?4, ?4)",
+                            params![issue.key, hash, serde_json::to_string(&ctx)?, db::now()],
+                        )?;
+                        db::event(c, Some(&issue.key), None, "detected", &json!({"summary": issue.summary}))
+                    })?;
+                }
+                Some(h) if h != hash => {
+                    if self.active.lock().unwrap().contains(&issue.key) {
+                        continue; // picked up next poll, after the running step saved
+                    }
+                    let (state, prev, mut ctx) = self.load(&issue.key)?;
+                    ctx.issue = Some(issue.clone());
+                    let next = if state == IssueState::NeedsInfo { IssueState::Triage } else { state };
+                    self.save(&issue.key, state, next, prev, &ctx)?;
+                    self.db(|c| {
+                        c.execute("UPDATE issues SET content_hash=?2 WHERE key=?1", params![issue.key, hash])?;
+                        db::event(c, Some(&issue.key), None, "issue_updated", &json!({}))
+                    })?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// After a crash/kill: jobs that were running are gone, their partial work
+    /// too (HEAD is always the last finished job, §8.3). States re-run.
+    fn recover(&self) -> Result<()> {
+        let ids = std::process::Command::new("docker").args(["ps", "-aq", "--filter", "label=dat.job"]).output()?;
+        for id in String::from_utf8_lossy(&ids.stdout).split_whitespace() {
+            let _ = std::process::Command::new("docker").args(["rm", "-f", id]).output();
+        }
+        let ctxs: Vec<String> = self.db(|c| {
+            let mut s = c.prepare("SELECT ctx FROM issues WHERE state != 'DONE'")?;
+            let rows = s.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        })?;
+        for ctx in ctxs {
+            let ctx: Ctx = serde_json::from_str(&ctx)?;
+            if let Some(wt) = ctx.worktree.filter(|w| w.exists()) {
+                git::reset_to(&wt, &git::head(&wt)?)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn serve(self: Arc<Self>) -> Result<()> {
+        self.recover()?;
+        let mut next_poll = 0;
+        loop {
+            if db::now() >= next_poll {
+                if let Err(e) = self.poll().await {
+                    eprintln!("poll failed: {e:#}");
+                }
+                next_poll = db::now() + POLL_SECS;
+            }
+            let keys: Vec<String> = self.db(|c| {
+                let mut s = c.prepare("SELECT key FROM issues WHERE state != 'DONE' ORDER BY created_at")?;
+                let rows = s.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+                Ok(rows)
+            })?;
+            for key in keys {
+                if !self.active.lock().unwrap().insert(key.clone()) {
+                    continue;
+                }
+                let app = self.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = app.step(&key).await {
+                        eprintln!("{key}: {e:#}");
+                    }
+                    app.active.lock().unwrap().remove(&key);
+                });
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+    }
+}

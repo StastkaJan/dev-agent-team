@@ -1,0 +1,6 @@
+# End-to-end test profile: local tracker + local VCS, sandbox repo.
+tracker:
+  kind: local
+  comment_on_pr: true
+vcs_defaults:
+  branch: "e2e-{{issue_key}}"

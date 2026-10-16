@@ -1,0 +1,281 @@
+//! One agent job = one throwaway container running `claude -p` (ARCHITECTURE.md §4).
+
+use crate::config::Agent;
+use anyhow::{Context, Result};
+use dat_core::stream::{classify, parse_line, ErrorKind, Signal};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use tokio::io::{AsyncBufReadExt, BufReader};
+
+pub struct Job<'a> {
+    pub id: &'a str,
+    pub agent: &'a Agent,
+    pub worktree: Option<&'a Path>,
+    /// Holds input.json, mounted read-only at /job.
+    pub job_dir: &'a Path,
+    pub env_file: &'a Path,
+    pub model_override: Option<&'a str>,
+    /// Proxy username; maps to this job's egress allowlist.
+    pub proxy_key: &'a str,
+}
+
+pub const NETWORK: &str = "dat-agents";
+const PROXY: &str = "dat-proxy";
+
+const TASK: &str = "Your job input is in /job/input.json. Read it, do the job described by \
+your role, and finish by returning the structured output.";
+
+fn mount(host: &Path, target: &str, mode: &str) -> [String; 2] {
+    ["-v".into(), format!("{}:{target}:{mode}", host.display())]
+}
+
+/// `docker run` arguments for a job. Pure, so the access rules are testable.
+pub fn docker_args(job: &Job, uid_gid: &str, schema: &str, role_prompt: &str) -> Vec<String> {
+    let a = job.agent;
+    let mut args: Vec<String> = [
+        "run", "--rm", "--init", "--name", &format!("dat-{}", job.id),
+        "--user", uid_gid, "-e", "HOME=/tmp",
+        "--read-only", "--tmpfs", "/tmp:exec,size=1g",
+        "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        "--memory", "4g", "--cpus", "2", "--pids-limit", "512",
+        "--env-file", &job.env_file.display().to_string(),
+        "--label", "dat.job", "--network", NETWORK,
+        // telemetry, error reporting, auto-update: not on any allowlist anyway
+        "-e", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+    ]
+    .map(String::from)
+    .to_vec();
+    let proxy = format!("http://{}:x@{PROXY}:3128", job.proxy_key);
+    for var in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+        args.extend(["-e".into(), format!("{var}={proxy}")]);
+    }
+
+    args.extend(mount(job.job_dir, "/job", "ro"));
+    if let (Some(wt), mode) = (job.worktree, a.workspace.mode.as_str()) {
+        match mode {
+            "rw" => {
+                args.extend(mount(wt, "/work", "rw"));
+                for p in &a.workspace.readonly {
+                    args.extend(mount(&wt.join(p), &format!("/work/{p}"), "ro"));
+                }
+            }
+            "ro" => {
+                args.extend(mount(wt, "/work", "ro"));
+                for p in &a.workspace.writable {
+                    args.extend(mount(&wt.join(p), &format!("/work/{p}"), "rw"));
+                }
+            }
+            _ => {}
+        }
+    }
+    args.extend(["-w".into(), "/work".into(), a.image.clone()]);
+
+    let model = job.model_override.unwrap_or(&a.model);
+    // +1: returning the structured output is itself a tool turn.
+    let turns = (a.max_turns + 1).to_string();
+    let tools = a.tools.join(",");
+    args.extend(
+        [
+            "-p", TASK, "--model", model, "--output-format", "stream-json", "--verbose",
+            "--max-turns", &turns, "--json-schema", schema, "--tools", &tools,
+            "--permission-mode", "bypassPermissions", "--no-session-persistence",
+            "--setting-sources", "user", "--append-system-prompt", role_prompt,
+        ]
+        .map(String::from),
+    );
+    args
+}
+
+#[derive(Debug, Default)]
+pub struct Outcome {
+    pub output: Option<serde_json::Value>,
+    pub is_error: bool,
+    pub error: Option<ErrorKind>,
+    pub text: Option<String>,
+    pub cost_usd: f64,
+    pub timed_out: bool,
+}
+
+/// Runs the job; `on_signal` sees every stream signal as it arrives (quota updates).
+pub async fn run(job: &Job<'_>, on_signal: impl FnMut(&Signal)) -> Result<Outcome> {
+    let a = job.agent;
+    let schema = std::fs::read_to_string(&a.output_schema)
+        .with_context(|| format!("schema {}", a.output_schema.display()))?;
+    let mut prompt = std::fs::read_to_string(&a.prompt)
+        .with_context(|| format!("prompt {}", a.prompt.display()))?;
+    if let Ok(common) = std::fs::read_to_string(a.prompt.with_file_name("_common.md")) {
+        prompt = format!("{prompt}\n\n{common}");
+    }
+    if let Some(wt) = job.worktree {
+        // Bind sources must exist, else docker creates them root-owned.
+        for p in a.workspace.readonly.iter().chain(&a.workspace.writable) {
+            std::fs::create_dir_all(wt.join(p))?;
+        }
+    }
+    let allow = allow_dir(job.job_dir).join(job.proxy_key);
+    std::fs::write(&allow, a.egress.join("\n"))?;
+    let result = spawn(job, &schema, &prompt, on_signal).await;
+    let _ = std::fs::remove_file(&allow);
+    result
+}
+
+async fn spawn(job: &Job<'_>, schema: &str, prompt: &str, mut on_signal: impl FnMut(&Signal)) -> Result<Outcome> {
+    let a = job.agent;
+    let uid_gid = format!("{}:{}", id("-u")?, id("-g")?);
+    let mut child = tokio::process::Command::new("docker")
+        .args(docker_args(job, &uid_gid, schema, prompt))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+
+    let mut out = Outcome::default();
+    let read = async {
+        while let Some(line) = lines.next_line().await? {
+            let signal = parse_line(&line);
+            on_signal(&signal);
+            match signal {
+                Signal::ApiError { error, status, text } => {
+                    out.error = Some(classify(error.as_deref(), status, &text));
+                }
+                Signal::Result { is_error, cost_usd, structured_output, text, .. } => {
+                    out.is_error = is_error;
+                    out.cost_usd = cost_usd;
+                    out.output = structured_output;
+                    out.text = text;
+                }
+                _ => {}
+            }
+        }
+        anyhow::Ok(())
+    };
+    let timeout = std::time::Duration::from_secs(a.timeout_secs);
+    if tokio::time::timeout(timeout, read).await.is_err() {
+        out.timed_out = true;
+        out.is_error = true;
+        let _ = tokio::process::Command::new("docker")
+            .args(["kill", &format!("dat-{}", job.id)])
+            .status()
+            .await;
+    }
+    child.wait().await?;
+    if out.is_error && out.error.is_none() && !out.timed_out {
+        out.error = Some(ErrorKind::Other);
+    }
+    Ok(out)
+}
+
+fn id(flag: &str) -> Result<String> {
+    let o = std::process::Command::new("id").arg(flag).output()?;
+    Ok(String::from_utf8(o.stdout)?.trim().to_string())
+}
+
+/// data/jobs/<id> → data/proxy/allow
+fn allow_dir(job_dir: &Path) -> PathBuf {
+    job_dir.parent().and_then(Path::parent).unwrap_or(job_dir).join("proxy/allow")
+}
+
+pub fn random_key() -> Result<String> {
+    let mut b = [0u8; 16];
+    std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut b)?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+/// Internal network + proxy container; idempotent, called before each job.
+pub fn ensure_network(root: &Path) -> Result<()> {
+    let docker = |args: &[&str]| -> Result<bool> {
+        Ok(std::process::Command::new("docker")
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?
+            .success())
+    };
+    if !docker(&["network", "inspect", NETWORK])? {
+        docker(&["network", "create", "--internal", NETWORK])?;
+    }
+    let running = std::process::Command::new("docker")
+        .args(["inspect", "-f", "{{.State.Running}}", PROXY])
+        .output()?;
+    if String::from_utf8_lossy(&running.stdout).trim() != "true" {
+        let allow = root.join("data/proxy/allow");
+        std::fs::create_dir_all(&allow)?;
+        docker(&["rm", "-f", PROXY])?;
+        let vol = format!("{}:/allow:ro", allow.display());
+        if !docker(&["run", "-d", "--name", PROXY, "--restart", "unless-stopped", "--read-only",
+            "--cap-drop", "ALL", "-v", &vol, "dat/proxy"])?
+        {
+            anyhow::bail!("failed to start {PROXY}");
+        }
+        docker(&["network", "connect", NETWORK, PROXY])?;
+    }
+    Ok(())
+}
+
+pub fn job_dir(root: &Path, job_id: &str, input: &serde_json::Value) -> Result<PathBuf> {
+    let dir = root.join("data/jobs").join(job_id);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("input.json"), serde_json::to_vec_pretty(input)?)?;
+    Ok(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Workspace;
+
+    fn agent(mode: &str, readonly: &[&str], writable: &[&str]) -> Agent {
+        Agent {
+            role: "implementer".into(),
+            image: "dat/agent-base".into(),
+            model: "sonnet".into(),
+            prompt: "p.md".into(),
+            tools: vec!["Read".into(), "Edit".into()],
+            workspace: Workspace {
+                mode: mode.into(),
+                readonly: readonly.iter().map(|s| s.to_string()).collect(),
+                writable: writable.iter().map(|s| s.to_string()).collect(),
+            },
+            egress: vec![],
+            timeout_secs: 60,
+            max_turns: 10,
+            output_schema: "s.json".into(),
+        }
+    }
+
+    fn args_for(a: &Agent, wt: Option<&Path>) -> String {
+        let job = Job {
+            id: "j1",
+            agent: a,
+            worktree: wt,
+            job_dir: Path::new("/d/jobs/j1"),
+            env_file: Path::new("/d/secrets/sub-a.env"),
+            model_override: None,
+            proxy_key: "k1",
+        };
+        docker_args(&job, "1000:1000", "{}", "role").join(" ")
+    }
+
+    #[test]
+    fn rw_workspace_with_frozen_tests() {
+        let a = agent("rw", &["tests"], &[]);
+        let s = args_for(&a, Some(Path::new("/wt")));
+        assert!(s.contains("-v /wt:/work:rw -v /wt/tests:/work/tests:ro"));
+        assert!(s.contains("--max-turns 11"));
+        assert!(s.contains("--tools Read,Edit"));
+        assert!(s.contains("--read-only") && s.contains("--cap-drop ALL"));
+        assert!(s.contains("-v /d/jobs/j1:/job:ro"));
+        assert!(s.contains("--network dat-agents"));
+        assert!(s.contains("HTTPS_PROXY=http://k1:x@dat-proxy:3128"));
+    }
+
+    #[test]
+    fn ro_workspace_with_writable_subdir_and_none() {
+        let a = agent("ro", &[], &["tests/qa"]);
+        let s = args_for(&a, Some(Path::new("/wt")));
+        assert!(s.contains("-v /wt:/work:ro -v /wt/tests/qa:/work/tests/qa:rw"));
+        let a = agent("none", &[], &[]);
+        assert!(!args_for(&a, Some(Path::new("/wt"))).contains(":/work:"));
+    }
+}
