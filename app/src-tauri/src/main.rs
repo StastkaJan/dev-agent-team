@@ -554,6 +554,40 @@ fn usage(since: i64) -> Result<Vec<ModelUsage>, String> {
     rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
 }
 
+#[derive(Serialize)]
+struct UsagePoint {
+    /// Bucket start, unix seconds (aligned to local time via `offset`).
+    t: i64,
+    model: String,
+    tokens: i64,
+    cost_usd: f64,
+}
+
+/// Per-model tokens and cost in `bucket`-second buckets since `since`.
+/// `offset` = local UTC offset in seconds, so day buckets start at local midnight.
+#[tauri::command]
+fn usage_series(since: i64, bucket: i64, offset: i64) -> Result<Vec<UsagePoint>, String> {
+    let bucket = bucket.max(60);
+    let c = open()?;
+    let mut s = c
+        .prepare(
+            "SELECT ((e.ts + ?3) / ?2) * ?2 - ?3 AS t, m.key,
+                    SUM(COALESCE(json_extract(m.value, '$.input'), 0) + COALESCE(json_extract(m.value, '$.output'), 0)
+                      + COALESCE(json_extract(m.value, '$.cache_read'), 0) + COALESCE(json_extract(m.value, '$.cache_write'), 0)),
+                    SUM(json_extract(m.value, '$.cost_usd'))
+             FROM events e, json_each(e.json, '$.models') m
+             WHERE e.kind = 'job_finished' AND e.ts >= ?1
+             GROUP BY t, m.key ORDER BY t",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = s
+        .query_map(rusqlite::params![since, bucket, offset], |r| {
+            Ok(UsagePoint { t: r.get(0)?, model: r.get(1)?, tokens: r.get(2)?, cost_usd: r.get(3)? })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
+}
+
 /// Last result of a slow list (tickets, review requests), so tabs open instantly.
 fn cache_path(name: &str) -> PathBuf {
     root().join("data/cache").join(format!("{name}.json"))
@@ -665,7 +699,7 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
-        .invoke_handler(tauri::generate_handler![inbox, answer, issues, creds, issue_detail, refresh_creds, open_url, tickets, start_ticket, job, review, submit_review, findings, ticket, log_ui_error, review_requests, start_review, cached, usage])
+        .invoke_handler(tauri::generate_handler![inbox, answer, issues, creds, issue_detail, refresh_creds, open_url, tickets, start_ticket, job, review, submit_review, findings, ticket, log_ui_error, review_requests, start_review, cached, usage, usage_series])
         .setup(|app| {
             // Only the release build (pages embedded) may start at login; enabling
             // rewrites the entry to this binary. Dev builds need the vite server.

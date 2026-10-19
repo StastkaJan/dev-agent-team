@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { num } from "./util";
+import UsageChart, { type Metric, type UsagePoint } from "./UsageChart";
 
 interface ModelUsage {
   model: string;
@@ -14,17 +15,28 @@ interface ModelUsage {
 
 const RANGES: [string, number][] = [["24 h", 86400], ["7 days", 7 * 86400], ["30 days", 30 * 86400], ["All", 0]];
 
+const OFFSET = -new Date().getTimezoneOffset() * 60;
+/// Hourly bars for a day, daily otherwise.
+const bucketFor = (range: number) => (range && range <= 86400 ? 3600 : 86400);
+
 /// Tokens and cost by model, from every finished agent job.
 export default function Usage() {
   const [range, setRange] = useState(7 * 86400);
   const [rows, setRows] = useState<ModelUsage[]>([]);
+  const [points, setPoints] = useState<UsagePoint[]>([]);
+  const [metric, setMetric] = useState<Metric>("cost_usd");
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    const load = () =>
-      invoke<ModelUsage[]>("usage", { since: range ? Math.floor(Date.now() / 1000) - range : 0 })
-        .then((r) => { setRows(r); setError(null); })
+    const load = () => {
+      const since = range ? Math.floor(Date.now() / 1000) - range : 0;
+      Promise.all([
+        invoke<ModelUsage[]>("usage", { since }),
+        invoke<UsagePoint[]>("usage_series", { since, bucket: bucketFor(range), offset: OFFSET }),
+      ])
+        .then(([r, p]) => { setRows(r); setPoints(p); setError(null); })
         .catch((e) => setError(String(e)));
+    };
     load();
     const t = setInterval(load, 10000);
     return () => clearInterval(t);
@@ -45,6 +57,18 @@ export default function Usage() {
         </nav>
       </div>
       {error && <div className="error">{error}</div>}
+      <section className="chart-card">
+        <div className="toolbar">
+          <h3>{metric === "cost_usd" ? "Cost" : "Tokens"} per {bucketFor(range) < 86400 ? "hour" : "day"} by model</h3>
+          <nav className="subnav inline">
+            <button className={metric === "cost_usd" ? "on" : ""} onClick={() => setMetric("cost_usd")}>Cost</button>
+            <button className={metric === "tokens" ? "on" : ""} onClick={() => setMetric("tokens")}>Tokens</button>
+          </nav>
+        </div>
+        <UsageChart points={points} metric={metric} bucket={bucketFor(range)} offset={OFFSET}
+          start={range ? Math.floor(Date.now() / 1000) - range : Math.min(...points.map((p) => p.t), Date.now() / 1000)}
+          end={Math.floor(Date.now() / 1000)} />
+      </section>
       <table>
         <thead>
           <tr><th>Model</th><th>Jobs</th><th>Input</th><th>Output</th><th>Cache read</th><th>Cache write</th><th>Total tokens</th><th>Cost</th></tr>
