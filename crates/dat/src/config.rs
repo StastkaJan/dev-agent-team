@@ -140,6 +140,11 @@ pub fn load_credentials(root: &Path) -> Result<Vec<Credential>> {
     let mut ids: Vec<String> = std::fs::read_dir(root.join("secrets"))?
         .filter_map(|e| e.ok()?.file_name().into_string().ok())
         .filter_map(|n| n.strip_suffix(".env").map(str::to_string))
+        // jira.env / bitbucket.env live here too; only Claude logins are credentials.
+        .filter(|id| {
+            std::fs::read_to_string(root.join("secrets").join(format!("{id}.env")))
+                .is_ok_and(|s| s.lines().any(|l| l.starts_with("CLAUDE_CODE_OAUTH_TOKEN=") || l.starts_with("ANTHROPIC_API_KEY=")))
+        })
         .collect();
     ids.sort();
     Ok(ids
