@@ -239,3 +239,4 @@ tr.total td { border-top: 2px solid var(--line); }
 .viz .sw-line.ref { border-top: 1px solid var(--muted); }
 .viz .line.dashed { stroke-dasharray: 6 4; }
 .viz line.ref { stroke: var(--muted); stroke-width: 1; opacity: 0.6; }
+.quota-chip { border-style: dashed; }

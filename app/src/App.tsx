@@ -8,7 +8,7 @@ import Findings from "./Findings";
 import Reviews from "./Reviews";
 import Workflows from "./Workflows";
 import Usage from "./Usage";
-import { ago, Link, ModelUsage, num, time, until } from "./util";
+import { ago, Link, ModelUsage, num, QuotaUsed, time, until } from "./util";
 
 type Tab = "tickets" | "reviews" | "inbox" | "issues" | "workflows" | "findings" | "usage" | "creds";
 
@@ -228,7 +228,7 @@ function InboxCard({ item, onDone, onOpen }: { item: InboxItem; onDone: () => vo
       {b.plan && <Plan plan={b.plan} />}
       {b.reason && <pre>{b.reason}</pre>}
       {b.url && <p><Link url={b.url} /></p>}
-      {b.models && <p className="muted small">Spent so far: <ModelUsage models={b.models} /></p>}
+      {b.models && <p className="muted small">Spent so far: <ModelUsage models={b.models} /> <QuotaUsed q={b.quota} /></p>}
 
       {Array.isArray(b.findings) && b.findings.length > 0 && (
         <ul>{b.findings.map((f: any) => (

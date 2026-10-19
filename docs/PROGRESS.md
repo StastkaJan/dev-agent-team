@@ -148,3 +148,8 @@ Someone else's PR where I'm a reviewer: REVIEW_CONTEXT → REVIEW_LOOP → MY_RE
   goes to `quota_samples`; Usage tab charts 5 h / weekly utilization per
   credential as step lines (no interpolation), drops to 0 at resets, 90% pool
   line. Backfilled from today's job transcripts.
+- Quota per action (2026-10-19): `dat_core::quota` splits each measured window
+  rise between two readings among the credential's jobs running then (cost ×
+  overlap); rises with no team job stay unallocated (my own sessions). Shown as
+  "≈ 5 h x% · weekly y%" on timeline jobs, job panel, issue summary and inbox
+  cards. App now depends on dat-core. Real data check: 26 / 2 pp measured = allocated.

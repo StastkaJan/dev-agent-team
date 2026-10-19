@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { ModelUsage, num } from "./util";
+import { ModelUsage, QuotaUsed, num } from "./util";
 
 interface Entry {
   kind: "init" | "text" | "thinking" | "tool" | "result" | "done" | "error";
@@ -60,7 +60,7 @@ export default function JobView({ id, onClose }: { id: string; onClose: () => vo
             <b>{role}</b> <span className="muted">{id}</span>
             <div className="muted small">
               {!f ? <span className="live">● running</span> : f.error ? <span className="error">{f.error}</span> : f.output?.status}
-              {f?.models ? <> · <ModelUsage models={f.models} /></> : <>
+              {f?.models ? <> · <ModelUsage models={f.models} /> <QuotaUsed q={f.quota} /></> : <>
                 {f && ` · $${(f.cost_usd ?? 0).toFixed(4)}`}
                 {tokens != null && ` · ${num(tokens)} tokens`}
               </>}

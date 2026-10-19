@@ -54,3 +54,14 @@ export function ModelUsage({ models }: { models?: Record<string, Usage> | null }
     </span>
   );
 }
+
+/// Estimated subscription quota a job/issue used: [5 h, weekly] percentage points.
+export function QuotaUsed({ q }: { q?: [number, number] | null }) {
+  if (!q || (q[0] < 0.05 && q[1] < 0.05)) return null;
+  const pp = (v: number) => `${v < 10 ? v.toFixed(1) : Math.round(v)}%`;
+  return (
+    <span className="model-chip quota-chip" title="Estimated: measured window rise split across running jobs by cost">
+      ≈ 5 h <b>{pp(q[0])}</b> · weekly <b>{pp(q[1])}</b>
+    </span>
+  );
+}

@@ -114,6 +114,8 @@ struct IssueDetail {
     tokens: Value,
     /// Per model: {model: {input, output, cache_read, cache_write, cost_usd, jobs}}.
     models: Value,
+    /// Estimated [5 h, weekly] quota percentage points (dat_core::quota).
+    quota: [f64; 2],
 }
 
 fn open_inbox(c: &Connection) -> rusqlite::Result<Vec<InboxItem>> {
@@ -231,7 +233,8 @@ fn issue_detail(key: String) -> Result<IssueDetail, String> {
     let mut s = c
         .prepare("SELECT ts, kind, job_id, json FROM events WHERE team_id = ?1 ORDER BY seq DESC LIMIT 500")
         .map_err(|e| e.to_string())?;
-    let events: Vec<Event> = s
+    let quota = dat_core::quota::load(&c).map_err(|e| e.to_string())?;
+    let mut events: Vec<Event> = s
         .query_map([&key], |r| {
             Ok(Event {
                 ts: r.get(0)?,
@@ -243,6 +246,21 @@ fn issue_detail(key: String) -> Result<IssueDetail, String> {
         .map_err(|e| e.to_string())?
         .collect::<rusqlite::Result<_>>()
         .map_err(|e| e.to_string())?;
+    // estimated 5 h / weekly quota per job (dat_core::quota), and the issue's total
+    let mut quota_total = [0.0; 2];
+    for e in events.iter_mut().filter(|e| e.kind == "job_finished") {
+        if let Some(q) = e.job_id.as_ref().and_then(|j| quota.get(j)) {
+            e.data["quota"] = serde_json::json!(q);
+        }
+    }
+    let ids: Vec<String> = c
+        .prepare("SELECT job_id FROM events WHERE team_id = ?1 AND kind = 'job_finished' AND job_id IS NOT NULL")
+        .and_then(|mut s| s.query_map([&key], |r| r.get(0))?.collect())
+        .map_err(|e| e.to_string())?;
+    for q in ids.iter().filter_map(|j| quota.get(j)) {
+        quota_total[0] += q[0];
+        quota_total[1] += q[1];
+    }
     let (cost_usd, input, output, cache_read, cache_write): (f64, i64, i64, i64, i64) = c
         .query_row(
             "SELECT COALESCE(SUM(json_extract(json, '$.cost_usd')), 0),
@@ -269,6 +287,7 @@ fn issue_detail(key: String) -> Result<IssueDetail, String> {
         cost_usd,
         tokens,
         models,
+        quota: quota_total,
     })
 }
 
@@ -356,11 +375,17 @@ fn job(id: String, from: usize) -> Result<JobView, String> {
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or(Value::Null);
-    let finished = open()?
+    let c = open()?;
+    let mut finished: Value = c
         .query_row("SELECT json FROM events WHERE job_id = ?1 AND kind = 'job_finished' ORDER BY seq DESC LIMIT 1", [&id], |r| r.get::<_, String>(0))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or(Value::Null);
+    if finished.is_object() {
+        if let Some(q) = dat_core::quota::load(&c).ok().and_then(|m| m.get(&id).copied()) {
+            finished["quota"] = serde_json::json!(q);
+        }
+    }
     let text = std::fs::read_to_string(dir.join("stream.jsonl")).unwrap_or_default();
     let lines: Vec<&str> = text.lines().collect();
     let entries = lines.iter().skip(from).flat_map(|l| entries(l)).collect();

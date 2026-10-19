@@ -219,6 +219,18 @@ impl App {
         })
     }
 
+    /// Estimated [5 h, weekly] quota percentage points spent on this issue.
+    pub(crate) fn quota_used(&self, key: &str) -> Result<[f64; 2]> {
+        self.db(|c| {
+            let per_job = dat_core::quota::load(c)?;
+            let ids: Vec<String> = c
+                .prepare("SELECT job_id FROM events WHERE team_id = ?1 AND kind = 'job_finished' AND job_id IS NOT NULL")?
+                .query_map([key], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(ids.iter().filter_map(|j| per_job.get(j)).fold([0.0; 2], |a, q| [a[0] + q[0], a[1] + q[1]]))
+        })
+    }
+
     pub(crate) fn repo(&self, ctx: &Ctx) -> Result<&profile::Repo> {
         let name = ctx.repo.as_deref().context("no repo chosen")?;
         self.profile.repos.get(name).with_context(|| format!("repo {name} not in profile"))
@@ -764,7 +776,7 @@ impl App {
             self.tracker.comment(key, &text).await?;
         }
         self.inbox_add(key, "pr_ready", &format!("{key}: PR ready for your review"),
-            json!({"url": pr.url, "models": self.models_used(key)?}))?;
+            json!({"url": pr.url, "models": self.models_used(key)?, "quota": self.quota_used(key)?}))?;
         ctx.next_check = db::now() + PR_CHECK_SECS;
         Ok(IssueState::PrMonitor)
     }

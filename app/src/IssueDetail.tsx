@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { IssueDetail as Detail, Event } from "./types";
-import { ago, Link, ModelUsage, num, time } from "./util";
+import { ago, Link, ModelUsage, num, QuotaUsed, time } from "./util";
 import JobView from "./JobView";
 import ReviewView from "./ReviewView";
 import Findings from "./Findings";
@@ -72,6 +72,7 @@ export default function IssueDetail({ issueKey, onBack }: { issueKey: string; on
           </span>
         </dd>
         <dt>By model</dt><dd><ModelUsage models={d.models} /></dd>
+        <dt>Quota used</dt><dd><QuotaUsed q={d.quota} /> <span className="muted small">estimate</span></dd>
       </dl>
 
       {issue.description && (
@@ -141,7 +142,7 @@ function TimelineRow({ e, onOpen }: { e: Event; onOpen: (id: string) => void }) 
       text = (
         <>
           <b>{x.role}</b> {x.error ? <span className="error">{x.error}</span> : out.status}
-          {x.models ? <> <ModelUsage models={x.models} /></> : (
+          {x.models ? <> <ModelUsage models={x.models} /> <QuotaUsed q={x.quota} /></> : (
             <span className="muted">
               {" "}${(x.cost_usd ?? 0).toFixed(4)}
               {x.tokens && ` · ${num(x.tokens.input + x.tokens.output + x.tokens.cache_read + x.tokens.cache_write)} tokens (out ${num(x.tokens.output)})`}
