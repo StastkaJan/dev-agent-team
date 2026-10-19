@@ -1,0 +1,638 @@
+//! Desktop app: tray, inbox, native notifications (ARCHITECTURE.md §12).
+//! ponytail: reads/writes the orchestrator's SQLite directly (WAL makes that
+//! safe on one machine); switch to the HTTP API when the orchestrator moves off-host.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use rusqlite::{params, Connection, OpenFlags};
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::time::Duration;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, WindowEvent};
+use tauri_plugin_autostart::ManagerExt;
+use tauri_plugin_notification::NotificationExt;
+use tauri_plugin_opener::OpenerExt;
+
+fn root() -> PathBuf {
+    std::env::var_os("DAT_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")))
+}
+
+fn db_path() -> PathBuf {
+    root().join("data/state.db")
+}
+
+fn open() -> Result<Connection, String> {
+    let path = db_path();
+    let c = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(|e| format!("{}: {e} (has `dat serve` run yet?)", path.display()))?;
+    c.busy_timeout(Duration::from_secs(5)).map_err(|e| e.to_string())?;
+    Ok(c)
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+#[derive(Serialize)]
+struct InboxItem {
+    id: String,
+    issue: String,
+    kind: String,
+    title: String,
+    body: Value,
+    created_at: i64,
+}
+
+#[derive(Serialize)]
+struct Issue {
+    key: String,
+    state: String,
+    repo: Option<String>,
+    updated_at: i64,
+    summary: Option<String>,
+    cost_usd: f64,
+    tokens: i64,
+    /// `issue` (my ticket) or `review` (someone else's PR, §3.5).
+    kind: String,
+}
+
+#[derive(Serialize)]
+struct Cred {
+    id: String,
+    state: String,
+    five_hour: Option<f64>,
+    seven_day: Option<f64>,
+    five_hour_reset: Option<i64>,
+    seven_day_reset: Option<i64>,
+    observed_at: Option<i64>,
+    until: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct Event {
+    ts: i64,
+    kind: String,
+    job_id: Option<String>,
+    data: Value,
+}
+
+#[derive(Serialize)]
+struct Entry {
+    /// init | text | thinking | tool | result | done | error
+    kind: &'static str,
+    title: String,
+    body: String,
+    is_error: bool,
+}
+
+#[derive(Serialize)]
+struct JobView {
+    id: String,
+    input: Value,
+    /// job_finished event data (role, output, cost, tokens, error); null while running.
+    finished: Value,
+    entries: Vec<Entry>,
+    next: usize,
+}
+
+#[derive(Serialize)]
+struct IssueDetail {
+    key: String,
+    state: String,
+    prev_state: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+    ctx: Value,
+    events: Vec<Event>,
+    cost_usd: f64,
+    tokens: Value,
+}
+
+fn open_inbox(c: &Connection) -> rusqlite::Result<Vec<InboxItem>> {
+    let mut s = c.prepare(
+        "SELECT id, team_id, kind, title, body_json, created_at FROM inbox WHERE state = 'open' ORDER BY created_at",
+    )?;
+    let rows = s.query_map([], |r| {
+        Ok(InboxItem {
+            id: r.get(0)?,
+            issue: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            kind: r.get(2)?,
+            title: r.get(3)?,
+            body: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or(Value::Null),
+            created_at: r.get(5)?,
+        })
+    })?;
+    rows.collect()
+}
+
+#[tauri::command]
+fn inbox() -> Result<Vec<InboxItem>, String> {
+    open_inbox(&open()?).map_err(|e| e.to_string())
+}
+
+/// Same effect as `dat answer`: the orchestrator picks it up on its next tick.
+#[tauri::command]
+fn answer(id: String, text: String) -> Result<(), String> {
+    let c = open()?;
+    let n = c
+        .execute(
+            "UPDATE inbox SET state='answered', answered_at=?2, answer_json=?3 WHERE id=?1 AND state='open'",
+            params![id, now(), text.trim()],
+        )
+        .map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Err(format!("{id} is no longer open"));
+    }
+    c.execute(
+        "INSERT INTO events (ts, kind, json) VALUES (?1, 'inbox_answered', ?2)",
+        params![now(), serde_json::json!({"id": id, "via": "app"}).to_string()],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn issues() -> Result<Vec<Issue>, String> {
+    let c = open()?;
+    let mut s = c
+        .prepare(
+            "SELECT i.key, i.state, i.repo, i.updated_at, COALESCE(json_extract(i.ctx, '$.issue.summary'), json_extract(i.ctx, '$.review.info.title')),
+                    COALESCE(SUM(json_extract(e.json, '$.cost_usd')), 0),
+                    COALESCE(SUM(COALESCE(json_extract(e.json, '$.tokens.input'), 0)
+                               + COALESCE(json_extract(e.json, '$.tokens.output'), 0)
+                               + COALESCE(json_extract(e.json, '$.tokens.cache_read'), 0)
+                               + COALESCE(json_extract(e.json, '$.tokens.cache_write'), 0)), 0),
+                    CASE WHEN json_type(i.ctx, '$.review') = 'object' THEN 'review' ELSE 'issue' END
+             FROM issues i LEFT JOIN events e ON e.team_id = i.key AND e.kind = 'job_finished'
+             GROUP BY i.key ORDER BY i.updated_at DESC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = s
+        .query_map([], |r| {
+            Ok(Issue {
+                key: r.get(0)?,
+                state: r.get(1)?,
+                repo: r.get(2)?,
+                updated_at: r.get(3)?,
+                summary: r.get(4)?,
+                cost_usd: r.get(5)?,
+                tokens: r.get(6)?,
+                kind: r.get(7)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn creds() -> Result<Vec<Cred>, String> {
+    let c = open()?;
+    let mut s = c
+        .prepare(
+            "SELECT id, state, five_hour, seven_day, five_hour_reset, seven_day_reset, observed_at, exhausted_until
+             FROM credentials ORDER BY id",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = s
+        .query_map([], |r| {
+            Ok(Cred {
+                id: r.get(0)?,
+                state: r.get(1)?,
+                five_hour: r.get(2)?,
+                seven_day: r.get(3)?,
+                five_hour_reset: r.get(4)?,
+                seven_day_reset: r.get(5)?,
+                observed_at: r.get(6)?,
+                until: r.get(7)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn issue_detail(key: String) -> Result<IssueDetail, String> {
+    let c = open()?;
+    let (state, prev_state, created_at, updated_at, ctx): (String, Option<String>, i64, i64, String) = c
+        .query_row(
+            "SELECT state, prev_state, created_at, updated_at, ctx FROM issues WHERE key = ?1",
+            [&key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .map_err(|e| format!("{key}: {e}"))?;
+    let mut s = c
+        .prepare("SELECT ts, kind, job_id, json FROM events WHERE team_id = ?1 ORDER BY seq DESC LIMIT 500")
+        .map_err(|e| e.to_string())?;
+    let events: Vec<Event> = s
+        .query_map([&key], |r| {
+            Ok(Event {
+                ts: r.get(0)?,
+                kind: r.get(1)?,
+                job_id: r.get(2)?,
+                data: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or(Value::Null),
+            })
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(|e| e.to_string())?;
+    let (cost_usd, input, output, cache_read, cache_write): (f64, i64, i64, i64, i64) = c
+        .query_row(
+            "SELECT COALESCE(SUM(json_extract(json, '$.cost_usd')), 0),
+                    COALESCE(SUM(json_extract(json, '$.tokens.input')), 0),
+                    COALESCE(SUM(json_extract(json, '$.tokens.output')), 0),
+                    COALESCE(SUM(json_extract(json, '$.tokens.cache_read')), 0),
+                    COALESCE(SUM(json_extract(json, '$.tokens.cache_write')), 0)
+             FROM events WHERE team_id = ?1 AND kind = 'job_finished'",
+            [&key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .map_err(|e| e.to_string())?;
+    let tokens = serde_json::json!({"input": input, "output": output, "cache_read": cache_read,
+        "cache_write": cache_write, "total": input + output + cache_read + cache_write});
+    Ok(IssueDetail {
+        key,
+        state,
+        prev_state,
+        created_at,
+        updated_at,
+        ctx: serde_json::from_str(&ctx).unwrap_or(Value::Null),
+        events,
+        cost_usd,
+        tokens,
+    })
+}
+
+const MAX_BODY: usize = 4000;
+
+fn clip(s: &str) -> String {
+    if s.len() <= MAX_BODY {
+        return s.to_string();
+    }
+    let end = (0..=MAX_BODY).rev().find(|i| s.is_char_boundary(*i)).unwrap_or(0);
+    format!("{}\n… ({} more chars)", &s[..end], s.len() - end)
+}
+
+/// The argument that says what a tool call does, for the one-line title.
+fn tool_title(name: &str, input: &Value) -> String {
+    let key = ["file_path", "command", "pattern", "path", "url", "description"]
+        .iter()
+        .find_map(|k| input[*k].as_str());
+    match key {
+        Some(v) => format!("{name}: {}", v.lines().next().unwrap_or("")),
+        None => name.to_string(),
+    }
+}
+
+fn entries(line: &str) -> Vec<Entry> {
+    let Ok(v) = serde_json::from_str::<Value>(line) else { return vec![] };
+    let e = |kind, title: String, body: String, is_error| Entry { kind, title, body, is_error };
+    let blocks = || v["message"]["content"].as_array().cloned().unwrap_or_default();
+    match v["type"].as_str() {
+        Some("system") if v["subtype"] == "init" => vec![e("init", format!("started · {}", v["model"].as_str().unwrap_or("")),
+            format!("tools: {}", v["tools"].as_array().map(|t| t.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default()), false)],
+        Some("assistant") => blocks()
+            .iter()
+            .filter_map(|b| match b["type"].as_str() {
+                Some("text") => Some(e("text", "says".into(), clip(b["text"].as_str().unwrap_or("")), v["is_api_error_message"] == true)),
+                Some("thinking") => b["thinking"].as_str().filter(|t| !t.is_empty())
+                    .map(|t| e("thinking", "thinks".into(), clip(t), false)),
+                Some("tool_use") => Some(e("tool", tool_title(b["name"].as_str().unwrap_or("tool"), &b["input"]),
+                    clip(&serde_json::to_string_pretty(&b["input"]).unwrap_or_default()), false)),
+                _ => None,
+            })
+            .collect(),
+        Some("user") => blocks()
+            .iter()
+            .filter(|b| b["type"] == "tool_result")
+            .map(|b| {
+                let text = match &b["content"] {
+                    Value::String(s) => s.clone(),
+                    Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
+                    _ => String::new(),
+                };
+                e("result", "result".into(), clip(&text), b["is_error"] == true)
+            })
+            .collect(),
+        Some("result") => vec![e("done", format!("finished · {} turns · ${:.4}", v["num_turns"], v["total_cost_usd"].as_f64().unwrap_or(0.0)),
+            String::new(), v["is_error"] == true)],
+        _ => vec![],
+    }
+}
+
+/// A job's input, outcome and transcript from line `from` on (poll while running).
+#[tauri::command]
+fn job(id: String, from: usize) -> Result<JobView, String> {
+    if id.contains('/') || id.contains("..") {
+        return Err("bad job id".into());
+    }
+    let dir = root().join("data/jobs").join(&id);
+    let input = std::fs::read_to_string(dir.join("input.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(Value::Null);
+    let finished = open()?
+        .query_row("SELECT json FROM events WHERE job_id = ?1 AND kind = 'job_finished' ORDER BY seq DESC LIMIT 1", [&id], |r| r.get::<_, String>(0))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(Value::Null);
+    let text = std::fs::read_to_string(dir.join("stream.jsonl")).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    let entries = lines.iter().skip(from).flat_map(|l| entries(l)).collect();
+    Ok(JobView { id, input, finished, entries, next: lines.len() })
+}
+
+#[derive(Serialize)]
+struct Review {
+    diff: String,
+    base: String,
+    branch: Option<String>,
+    pr_url: Option<String>,
+    pr_body: Option<String>,
+    /// Review track: team-drafted comments (verified findings) to prefill.
+    pr_review: bool,
+    drafts: Vec<Value>,
+}
+
+/// Branch diff for in-app review, straight from the team's worktree.
+#[tauri::command]
+fn review(key: String) -> Result<Review, String> {
+    let ctx: Value = open()?
+        .query_row("SELECT ctx FROM issues WHERE key = ?1", [&key], |r| r.get::<_, String>(0))
+        .map_err(|e| format!("{key}: {e}"))
+        .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))?;
+    let (Some(wt), Some(base)) = (ctx["worktree"].as_str(), ctx["base_sha"].as_str()) else {
+        return Err("no code yet: the team hasn't started this issue's worktree".into());
+    };
+    let out = std::process::Command::new("git")
+        .args(["-C", wt, "diff", "--no-color", "-U5", &format!("{base}...HEAD")])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+    }
+    Ok(Review {
+        diff: String::from_utf8_lossy(&out.stdout).into_owned(),
+        base: base.to_string(),
+        branch: ctx["branch"].as_str().map(String::from),
+        pr_url: ctx["pr"]["url"].as_str().map(String::from),
+        pr_body: ctx["pr_body"].as_str().map(String::from),
+        pr_review: ctx["review"].is_object(),
+        drafts: ctx["review"]["findings"].as_array().cloned().unwrap_or_default(),
+    })
+}
+
+/// Picked up by `dat serve` before the issue's next step (§ in-app review).
+#[tauri::command]
+fn submit_review(key: String, verdict: String, summary: String, comments: Value) -> Result<(), String> {
+    if !["approve", "request_changes", "comment", "skip"].contains(&verdict.as_str()) {
+        return Err(format!("unknown verdict {verdict}"));
+    }
+    let answer = serde_json::json!({"verdict": verdict, "summary": summary, "comments": comments});
+    let c = open()?;
+    c.execute(
+        "INSERT INTO inbox (id, team_id, kind, title, body_json, state, created_at, answered_at, answer_json)
+         VALUES (?1, ?2, 'review', ?3, '{}', 'answered', ?4, ?4, ?5)",
+        params![format!("{key}-review-{}", now()), key, format!("{key}: your review"), now(), answer.to_string()],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct Finding {
+    id: String,
+    issue: String,
+    repo: Option<String>,
+    role: Option<String>,
+    status: Option<String>,
+    severity: Option<String>,
+    finding: Value,
+}
+
+/// Review findings; one issue's, or all of them (deferred nits per repo).
+#[tauri::command]
+fn findings(key: Option<String>) -> Result<Vec<Finding>, String> {
+    let c = open()?;
+    let mut s = c
+        .prepare(
+            "SELECT id, team_id, repo, source_role, status, verdict_severity, json FROM findings
+             WHERE ?1 IS NULL OR team_id = ?1 ORDER BY repo, team_id, id",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = s
+        .query_map([&key], |r| {
+            Ok(Finding {
+                id: r.get(0)?,
+                issue: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                repo: r.get(2)?,
+                role: r.get(3)?,
+                status: r.get(4)?,
+                severity: r.get(5)?,
+                finding: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or(Value::Null),
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
+}
+
+/// Front-end errors land in data/app-ui-errors.log (the webview has no visible console).
+#[tauri::command]
+fn log_ui_error(message: String) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(root().join("data/app-ui-errors.log")) {
+        let _ = writeln!(f, "[{}] {}", now(), message.trim());
+    }
+}
+
+/// http(s) → browser; `local://<repo>/pr/<id>` → the sandbox PR's review page.
+#[tauri::command]
+fn open_url(app: AppHandle, url: String) -> Result<(), String> {
+    if url.starts_with("https://") || url.starts_with("http://") {
+        return app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string());
+    }
+    let rest = url.strip_prefix("local://").ok_or_else(|| format!("can't open {url}"))?;
+    let (repo, id) = rest.split_once("/pr/").ok_or_else(|| format!("unexpected local url {url}"))?;
+    let page = root().join("data/local/prs").join(repo).join(format!("{id}.html"));
+    if !page.exists() {
+        return Err(format!("no review page for {url} (created when the PR is opened or updated)"));
+    }
+    app.opener().open_path(page.display().to_string(), None::<&str>).map_err(|e| e.to_string())
+}
+
+/// Run the orchestrator CLI; it holds the tracker credentials, the app doesn't.
+async fn dat(args: Vec<String>) -> Result<String, String> {
+    let root = root();
+    let bin = ["target/release/dat", "target/debug/dat"]
+        .iter()
+        .map(|p| root.join(p))
+        .find(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from("dat"));
+    let out = tauri::async_runtime::spawn_blocking(move || {
+        std::process::Command::new(bin).arg("--root").arg(&root).args(args).output()
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().trim_start_matches("Error: ").to_string())
+    }
+}
+
+/// Live usage via `dat creds --refresh` (one tiny Haiku call per credential).
+#[tauri::command]
+async fn refresh_creds() -> Result<(), String> {
+    dat(vec!["creds".into(), "--refresh".into()]).await.map(|_| ())
+}
+
+/// My tickets from the tracker with their team state.
+#[tauri::command]
+async fn tickets() -> Result<Value, String> {
+    let out = dat(vec!["tickets".into(), "--json".into()]).await?;
+    serde_json::from_str(&out).map_err(|e| e.to_string())
+}
+
+/// One ticket with description and every comment.
+#[tauri::command]
+async fn ticket(key: String) -> Result<Value, String> {
+    let out = dat(vec!["ticket".into(), key]).await?;
+    serde_json::from_str(&out).map_err(|e| e.to_string())
+}
+
+/// Open PRs where I'm a reviewer (`{requests, errors}`).
+#[tauri::command]
+async fn review_requests() -> Result<Value, String> {
+    let out = dat(vec!["review-requests".into()]).await?;
+    serde_json::from_str(&out).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn start_review(repo: String, id: u64) -> Result<(), String> {
+    dat(vec!["review".into(), repo, id.to_string()]).await.map(|_| ())
+}
+
+#[tauri::command]
+async fn start_ticket(key: String) -> Result<(), String> {
+    dat(vec!["start".into(), key]).await.map(|_| ())
+}
+
+fn show_main(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
+/// Notify on every new inbox item, keep the tray tooltip at the open count.
+fn watch_inbox(app: AppHandle) {
+    std::thread::spawn(move || {
+        let mut seen: Option<HashSet<String>> = None;
+        loop {
+            if let Ok(items) = open().and_then(|c| open_inbox(&c).map_err(|e| e.to_string())) {
+                let ids: HashSet<String> = items.iter().map(|i| i.id.clone()).collect();
+                match &seen {
+                    // First pass: one summary instead of a burst for the backlog.
+                    None if !items.is_empty() => {
+                        let _ = app.notification().builder().title("dev-agent-team")
+                            .body(format!("{} item(s) waiting for you", items.len())).show();
+                    }
+                    Some(old) => {
+                        for item in items.iter().filter(|i| !old.contains(&i.id)) {
+                            let _ = app.notification().builder().title(&item.title).body(hint(&item.kind)).show();
+                        }
+                    }
+                    None => {}
+                }
+                if seen.as_ref() != Some(&ids) {
+                    let _ = app.emit("inbox-changed", ids.len());
+                    if let Some(tray) = app.tray_by_id("main") {
+                        let _ = tray.set_tooltip(Some(format!("dev-agent-team: {} waiting", ids.len())));
+                    }
+                }
+                seen = Some(ids);
+            }
+            std::thread::sleep(Duration::from_secs(3));
+        }
+    });
+}
+
+fn hint(kind: &str) -> &'static str {
+    match kind {
+        "plan_review" => "Plan ready: approve or correct",
+        "needs_info" => "Questions before work can start",
+        "escalation" => "Agents are stuck and need direction",
+        "pr_ready" => "PR is ready for your review",
+        "pr_review" => "Review drafted: check and submit",
+        _ => "Open the inbox",
+    }
+}
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
+        .invoke_handler(tauri::generate_handler![inbox, answer, issues, creds, issue_detail, refresh_creds, open_url, tickets, start_ticket, job, review, submit_review, findings, ticket, log_ui_error, review_requests, start_review])
+        .setup(|app| {
+            // Only the release build (pages embedded) may start at login; enabling
+            // rewrites the entry to this binary. Dev builds need the vite server.
+            if !cfg!(debug_assertions) {
+                let _ = app.autolaunch().enable();
+            }
+            let open_item = MenuItem::with_id(app, "open", "Open", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            TrayIconBuilder::with_id("main")
+                .icon(app.default_window_icon().cloned().expect("icon"))
+                .tooltip("dev-agent-team")
+                .menu(&Menu::with_items(app, &[&open_item, &quit])?)
+                .on_menu_event(|app, e| match e.id.as_ref() {
+                    "open" => show_main(app),
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, e| {
+                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+                        show_main(tray.app_handle());
+                    }
+                })
+                .build(app)?;
+            watch_inbox(app.handle().clone());
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Closing the window keeps the app in the tray.
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let _ = window.hide();
+                api.prevent_close();
+            }
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running dev-agent-team");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transcript_entries() {
+        let tool = r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"hmm"},{"type":"tool_use","name":"Read","input":{"file_path":"/work/src/calc.js"}}]}}"#;
+        let e = entries(tool);
+        assert_eq!((e[0].kind, e[1].kind, e[1].title.as_str()), ("thinking", "tool", "Read: /work/src/calc.js"));
+        let res = r#"{"type":"user","message":{"content":[{"type":"tool_result","content":[{"type":"text","text":"x"}],"is_error":true}]}}"#;
+        let r = &entries(res)[0];
+        assert_eq!((r.kind, r.body.as_str(), r.is_error), ("result", "x", true));
+        let bash = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"npm test\nmore"}}]}}"#;
+        assert_eq!(entries(bash)[0].title, "Bash: npm test");
+        assert!(entries("garbage").is_empty());
+        assert!(clip(&"é".repeat(3000)).contains("more chars"));
+    }
+}

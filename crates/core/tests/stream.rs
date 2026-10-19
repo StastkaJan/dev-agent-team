@@ -49,3 +49,13 @@ fn captured_not_logged_in_is_auth() {
     // result claims "success" yet is_error: only is_error is trustworthy
     assert!(matches!(&s[1], Signal::Result { is_error: true, subtype, .. } if subtype == "success"));
 }
+
+#[test]
+fn result_tokens_sum_all_models() {
+    let line = r#"{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.01,
+        "modelUsage":{"claude-haiku-5-5":{"inputTokens":2,"outputTokens":121,"cacheReadInputTokens":10,"cacheCreationInputTokens":2934},
+                      "claude-sonnet-5-5":{"inputTokens":5,"outputTokens":7,"cacheReadInputTokens":0,"cacheCreationInputTokens":0}}}"#;
+    let Signal::Result { tokens, .. } = parse_line(&line.replace('\n', "")) else { panic!() };
+    assert_eq!((tokens.input, tokens.output, tokens.cache_read, tokens.cache_write), (7, 128, 10, 2934));
+    assert_eq!(tokens.total(), 3079);
+}

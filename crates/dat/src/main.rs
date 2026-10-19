@@ -5,6 +5,7 @@ mod gates;
 mod git;
 mod pool;
 mod profile;
+mod review;
 mod tracker;
 mod vcs;
 mod runner;
@@ -13,6 +14,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use dat_core::stream::ErrorKind;
 use serde_json::json;
+use rusqlite::OptionalExtension;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -29,7 +31,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Credential pool with quota state.
-    Creds,
+    Creds {
+        /// Re-read each credential's 5h/7d usage with a tiny Haiku call.
+        #[arg(long)]
+        refresh: bool,
+    },
     /// Run one agent job and print its structured output.
     Run {
         role: String,
@@ -55,6 +61,19 @@ enum Cmd {
     },
     /// Issues and their states.
     Status,
+    /// My tickets in the tracker (profile `backlog_jql`), with their team state.
+    Tickets {
+        #[arg(long)]
+        json: bool,
+    },
+    /// One ticket with description and all comments, as JSON.
+    Ticket { key: String },
+    /// Hand a ticket to the dev team (same as the trigger comment).
+    Start { key: String },
+    /// Open PRs where I'm a reviewer, across the profile's repos (JSON).
+    ReviewRequests,
+    /// Hand someone else's PR to the team for review (§3.5).
+    Review { repo: String, id: u64 },
     /// Open items waiting for you.
     Inbox,
     /// Answer an inbox item: `approve`, `retry`, `stop`, or free text.
@@ -73,7 +92,14 @@ async fn main() -> Result<()> {
             if let Some(m) = model {
                 agents.values_mut().for_each(|a| a.model = m.clone());
             }
-            let tracker = tracker::Tracker::connect(&root, &profile).await?;
+            // Reviews don't need the tracker (ticket lookup is optional); the issue track pauses.
+            let tracker = match tracker::Tracker::connect(&root, &profile).await {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("tracker unavailable, issue track paused: {e:#}");
+                    tracker::Tracker::Local { dir: root.join("data/no-tracker") }
+                }
+            };
             eprintln!("dat serve: profile {}, tracker {}, {max_jobs} jobs", profile.name, profile.tracker.kind);
             let app = flow::App {
                 creds: config::load_credentials(&root)?,
@@ -87,6 +113,56 @@ async fn main() -> Result<()> {
                 tracker,
             };
             std::sync::Arc::new(app).serve().await?;
+        }
+        Cmd::Tickets { json } => {
+            let profile = profile::load(&root, &profile::active_name(&root))?;
+            let tracker = tracker::Tracker::connect(&root, &profile).await?;
+            let mut rows = vec![];
+            for i in tracker.search(&profile.tracker.backlog_jql).await? {
+                let team: Option<String> = conn
+                    .query_row("SELECT state FROM issues WHERE key = ?1", [&i.key], |r| r.get(0))
+                    .optional()?;
+                rows.push(json!({"key": i.key, "summary": i.summary, "status": i.status, "url": i.url,
+                    "labels": i.labels, "team_state": team, "priority": i.priority,
+                    "priority_rank": i.priority_rank, "created": i.created, "updated": i.updated, "due": i.due,
+                    "triggered": i.triggered(&profile.tracker.trigger_keyword)}));
+            }
+            if json {
+                println!("{}", serde_json::to_string(&rows)?);
+            } else {
+                for r in rows {
+                    println!("{:<12} {:<18} {:<14} {}", r["key"].as_str().unwrap_or(""), r["status"].as_str().unwrap_or(""),
+                        r["team_state"].as_str().unwrap_or("-"), r["summary"].as_str().unwrap_or(""));
+                }
+            }
+        }
+        Cmd::Ticket { key } => {
+            let profile = profile::load(&root, &profile::active_name(&root))?;
+            let tracker = tracker::Tracker::connect(&root, &profile).await?;
+            let issue = tracker.get(&key).await?;
+            let team: Option<String> =
+                conn.query_row("SELECT state FROM issues WHERE key = ?1", [&key], |r| r.get(0)).optional()?;
+            let mut v = serde_json::to_value(&issue)?;
+            v["team_state"] = json!(team);
+            println!("{}", serde_json::to_string(&v)?);
+        }
+        Cmd::Start { key } => {
+            let profile = profile::load(&root, &profile::active_name(&root))?;
+            let tracker = tracker::Tracker::connect(&root, &profile).await?;
+            let issue = tracker.get(&key).await?;
+            flow::enqueue(&conn, &issue, "manual")?;
+            println!("{key} handed to the team; `dat serve` picks it up within seconds");
+        }
+        Cmd::ReviewRequests => {
+            let profile = profile::load(&root, &profile::active_name(&root))?;
+            println!("{}", review::list_requests(&root, &profile, &conn).await);
+        }
+        Cmd::Review { repo, id } => {
+            let profile = profile::load(&root, &profile::active_name(&root))?;
+            let r = profile.repos.get(&repo).with_context(|| format!("repo {repo} not in profile"))?;
+            let info = vcs::Vcs::for_repo(&root, r)?.pr_info(r, &repo, id).await?;
+            let key = review::enqueue_review(&conn, &repo, &info, "manual")?;
+            println!("{key} handed to the team for review; `dat serve` picks it up within seconds");
         }
         Cmd::Status => {
             let mut s = conn.prepare("SELECT key, state, repo, updated_at FROM issues ORDER BY created_at")?;
@@ -117,17 +193,29 @@ async fn main() -> Result<()> {
             }
             db::event(&conn, None, None, "inbox_answered", &json!({"id": id}))?;
         }
-        Cmd::Creds => {
+        Cmd::Creds { refresh } => {
             for c in config::load_credentials(&root)? {
+                if refresh {
+                    let mut s = db::cred_state(&conn, &c.id)?;
+                    runner::probe(&root, &c.id, &c.env_file(&root), |sig| pool::apply(&mut s, sig, db::now())).await?;
+                    db::save_cred_state(&conn, &s)?;
+                }
                 let s = db::cred_state(&conn, &c.id)?;
-                let pct = |v: Option<f64>| v.map_or("?".into(), |v| format!("{:.0}%", v * 100.0));
+                let now = db::now();
+                let win = |u, r: Option<i64>| match pool::window_now(u, r, now) {
+                    Some(v) => format!("{:>3.0}% (resets in {})", v * 100.0, r.map_or("?".into(), |r| pool::span(r - now))),
+                    None => "?".into(),
+                };
                 println!(
-                    "{:<10} {:<11} 5h {:>4}  7d {:>4}  until {:<12} {}",
+                    "{:<8} {:<10} 5h {:<24} 7d {:<24} read: {} {}",
                     c.id,
                     s.state,
-                    pct(s.five_hour),
-                    pct(s.seven_day),
-                    s.until.map_or("-".into(), |t| t.to_string()),
+                    win(s.five_hour, s.five_hour_reset),
+                    win(s.seven_day, s.seven_day_reset),
+                    s.observed_at.map_or("never".into(), |t| match pool::span(now - t).as_str() {
+                        "now" => "just now".to_string(),
+                        ago => format!("{ago} ago"),
+                    }),
                     if c.reserve_for_human { "(reserved for human)" } else { "" }
                 );
             }
@@ -180,7 +268,7 @@ async fn main() -> Result<()> {
                     Some(&job_id),
                     "job_finished",
                     &json!({"error": out.error.as_ref().map(|e| format!("{e:?}")), "timed_out": out.timed_out,
-                            "cost_usd": out.cost_usd, "output": out.output}),
+                            "cost_usd": out.cost_usd, "tokens": out.tokens, "output": out.output}),
                 )?;
                 match (&out.error, &out.output) {
                     (Some(ErrorKind::Quota) | Some(ErrorKind::Auth), _) => {

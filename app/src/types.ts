@@ -1,0 +1,47 @@
+// Mirrors the serde structs in src-tauri/src/main.rs.
+// ponytail: hand-written; generate with specta once the API grows.
+export interface InboxItem {
+  id: string;
+  issue: string;
+  kind: "plan_review" | "needs_info" | "escalation" | "pr_ready" | "pr_review" | string;
+  title: string;
+  body: any;
+  created_at: number;
+}
+export interface Issue {
+  key: string;
+  state: string;
+  repo: string | null;
+  updated_at: number;
+  summary: string | null;
+  cost_usd: number;
+  tokens: number;
+  kind: "issue" | "review";
+}
+export interface Cred {
+  id: string;
+  state: string;
+  five_hour: number | null;
+  seven_day: number | null;
+  five_hour_reset: number | null;
+  seven_day_reset: number | null;
+  observed_at: number | null;
+  until: number | null;
+}
+export interface Event {
+  ts: number;
+  kind: string;
+  job_id: string | null;
+  data: any;
+}
+export interface IssueDetail {
+  key: string;
+  state: string;
+  prev_state: string | null;
+  created_at: number;
+  updated_at: number;
+  ctx: any;
+  events: Event[];
+  cost_usd: number;
+  tokens: { input: number; output: number; cache_read: number; cache_write: number; total: number };
+}

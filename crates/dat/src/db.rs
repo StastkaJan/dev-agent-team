@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS events (
   kind TEXT NOT NULL, json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS credentials (
   id TEXT PRIMARY KEY, state TEXT NOT NULL DEFAULT 'available', exhausted_until INTEGER,
-  window TEXT, five_hour REAL, seven_day REAL, last_used_at INTEGER);
+  window TEXT, five_hour REAL, seven_day REAL, last_used_at INTEGER,
+  five_hour_reset INTEGER, seven_day_reset INTEGER, observed_at INTEGER);
 CREATE TABLE IF NOT EXISTS seen (
   source TEXT, external_id TEXT, hash TEXT, PRIMARY KEY (source, external_id));
 "#;
@@ -43,6 +44,9 @@ pub fn open(path: &Path) -> Result<Connection> {
     conn.execute_batch(SCHEMA)?;
     // pre-ctx databases from phase 0/1 smoke runs
     let _ = conn.execute("ALTER TABLE issues ADD COLUMN ctx TEXT NOT NULL DEFAULT '{}'", []);
+    for col in ["five_hour_reset", "seven_day_reset", "observed_at"] {
+        let _ = conn.execute(&format!("ALTER TABLE credentials ADD COLUMN {col} INTEGER"), []);
+    }
     Ok(conn)
 }
 
@@ -67,7 +71,7 @@ pub fn event(
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct CredState {
     pub id: String,
     /// available | saturating | exhausted | invalid
@@ -77,12 +81,17 @@ pub struct CredState {
     pub five_hour: Option<f64>,
     pub seven_day: Option<f64>,
     pub last_used_at: Option<i64>,
+    pub five_hour_reset: Option<i64>,
+    pub seven_day_reset: Option<i64>,
+    /// When the windows were last read from a rate_limit_event.
+    pub observed_at: Option<i64>,
 }
 
 pub fn cred_state(conn: &Connection, id: &str) -> Result<CredState> {
     let row = conn
         .query_row(
-            "SELECT state, exhausted_until, window, five_hour, seven_day, last_used_at
+            "SELECT state, exhausted_until, window, five_hour, seven_day, last_used_at,
+                    five_hour_reset, seven_day_reset, observed_at
              FROM credentials WHERE id = ?1",
             [id],
             |r| {
@@ -94,28 +103,25 @@ pub fn cred_state(conn: &Connection, id: &str) -> Result<CredState> {
                     five_hour: r.get(3)?,
                     seven_day: r.get(4)?,
                     last_used_at: r.get(5)?,
+                    five_hour_reset: r.get(6)?,
+                    seven_day_reset: r.get(7)?,
+                    observed_at: r.get(8)?,
                 })
             },
         )
         .optional()?;
-    Ok(row.unwrap_or(CredState {
-        id: id.to_string(),
-        state: "available".into(),
-        until: None,
-        window: None,
-        five_hour: None,
-        seven_day: None,
-        last_used_at: None,
-    }))
+    Ok(row.unwrap_or(CredState { id: id.to_string(), state: "available".into(), ..Default::default() }))
 }
 
 pub fn save_cred_state(conn: &Connection, s: &CredState) -> Result<()> {
     conn.execute(
-        "INSERT INTO credentials (id, state, exhausted_until, window, five_hour, seven_day, last_used_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-         ON CONFLICT(id) DO UPDATE SET state=?2, exhausted_until=?3, window=?4,
-           five_hour=?5, seven_day=?6, last_used_at=?7",
-        params![s.id, s.state, s.until, s.window, s.five_hour, s.seven_day, s.last_used_at],
+        "INSERT INTO credentials (id, state, exhausted_until, window, five_hour, seven_day, last_used_at,
+                                  five_hour_reset, seven_day_reset, observed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(id) DO UPDATE SET state=?2, exhausted_until=?3, window=?4, five_hour=?5,
+           seven_day=?6, last_used_at=?7, five_hour_reset=?8, seven_day_reset=?9, observed_at=?10",
+        params![s.id, s.state, s.until, s.window, s.five_hour, s.seven_day, s.last_used_at,
+                s.five_hour_reset, s.seven_day_reset, s.observed_at],
     )?;
     Ok(())
 }

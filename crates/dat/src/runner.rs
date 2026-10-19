@@ -29,26 +29,32 @@ fn mount(host: &Path, target: &str, mode: &str) -> [String; 2] {
     ["-v".into(), format!("{}:{target}:{mode}", host.display())]
 }
 
-/// `docker run` arguments for a job. Pure, so the access rules are testable.
-pub fn docker_args(job: &Job, uid_gid: &str, schema: &str, role_prompt: &str) -> Vec<String> {
-    let a = job.agent;
+/// Hardened container basics shared by agent jobs and credential probes.
+fn base_args(name: &str, uid_gid: &str, env_file: &Path, proxy_key: &str) -> Vec<String> {
     let mut args: Vec<String> = [
-        "run", "--rm", "--init", "--name", &format!("dat-{}", job.id),
+        "run", "--rm", "--init", "--name", &format!("dat-{name}"),
         "--user", uid_gid, "-e", "HOME=/tmp",
         "--read-only", "--tmpfs", "/tmp:exec,size=1g",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--memory", "4g", "--cpus", "2", "--pids-limit", "512",
-        "--env-file", &job.env_file.display().to_string(),
+        "--env-file", &env_file.display().to_string(),
         "--label", "dat.job", "--network", NETWORK,
         // telemetry, error reporting, auto-update: not on any allowlist anyway
         "-e", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
     ]
     .map(String::from)
     .to_vec();
-    let proxy = format!("http://{}:x@{PROXY}:3128", job.proxy_key);
+    let proxy = format!("http://{proxy_key}:x@{PROXY}:3128");
     for var in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
         args.extend(["-e".into(), format!("{var}={proxy}")]);
     }
+    args
+}
+
+/// `docker run` arguments for a job. Pure, so the access rules are testable.
+pub fn docker_args(job: &Job, uid_gid: &str, schema: &str, role_prompt: &str) -> Vec<String> {
+    let a = job.agent;
+    let mut args = base_args(job.id, uid_gid, job.env_file, job.proxy_key);
 
     args.extend(mount(job.job_dir, "/job", "ro"));
     if let (Some(wt), mode) = (job.worktree, a.workspace.mode.as_str()) {
@@ -93,6 +99,7 @@ pub struct Outcome {
     pub error: Option<ErrorKind>,
     pub text: Option<String>,
     pub cost_usd: f64,
+    pub tokens: dat_core::stream::Tokens,
     pub timed_out: bool,
 }
 
@@ -131,16 +138,24 @@ async fn spawn(job: &Job<'_>, schema: &str, prompt: &str, mut on_signal: impl Fn
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
 
     let mut out = Outcome::default();
+    // Full transcript for live view and audit; appended across credential retries.
+    let mut transcript = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(job.job_dir.join("stream.jsonl"))?;
     let read = async {
         while let Some(line) = lines.next_line().await? {
+            use std::io::Write;
+            writeln!(transcript, "{line}")?;
             let signal = parse_line(&line);
             on_signal(&signal);
             match signal {
                 Signal::ApiError { error, status, text } => {
                     out.error = Some(classify(error.as_deref(), status, &text));
                 }
-                Signal::Result { is_error, cost_usd, structured_output, text, .. } => {
+                Signal::Result { is_error, cost_usd, structured_output, text, tokens, .. } => {
                     out.is_error = is_error;
+                    out.tokens = tokens;
                     out.cost_usd = cost_usd;
                     out.output = structured_output;
                     out.text = text;
@@ -164,6 +179,34 @@ async fn spawn(job: &Job<'_>, schema: &str, prompt: &str, mut on_signal: impl Fn
         out.error = Some(ErrorKind::Other);
     }
     Ok(out)
+}
+
+/// Smallest real CLI call: its rate_limit_events carry the credential's
+/// current 5h/7d windows. Direct API calls with subscription tokens are refused.
+pub async fn probe(root: &Path, cred_id: &str, env_file: &Path, mut on_signal: impl FnMut(&Signal)) -> Result<()> {
+    ensure_network(root)?;
+    let key = random_key()?;
+    let allow = root.join("data/proxy/allow").join(&key);
+    std::fs::write(&allow, "api.anthropic.com")?;
+    let uid_gid = format!("{}:{}", id("-u")?, id("-g")?);
+    let mut args = base_args(&format!("probe-{cred_id}-{}", &key[..6]), &uid_gid, env_file, &key);
+    args.extend(
+        ["dat/agent-base", "-p", "ok", "--model", "haiku", "--output-format", "stream-json", "--verbose",
+         "--max-turns", "1", "--tools", "", "--no-session-persistence", "--setting-sources", "user"]
+            .map(String::from),
+    );
+    let name = args[args.iter().position(|a| a == "--name").unwrap() + 1].clone();
+    let cmd = tokio::process::Command::new("docker").args(&args).kill_on_drop(true).output();
+    let out = tokio::time::timeout(std::time::Duration::from_secs(120), cmd).await;
+    let _ = std::fs::remove_file(&allow);
+    let Ok(out) = out else {
+        let _ = std::process::Command::new("docker").args(["rm", "-f", &name]).output();
+        anyhow::bail!("probe of {cred_id} timed out");
+    };
+    for line in String::from_utf8_lossy(&out?.stdout).lines() {
+        on_signal(&parse_line(line));
+    }
+    Ok(())
 }
 
 fn id(flag: &str) -> Result<String> {
@@ -209,6 +252,11 @@ pub fn ensure_network(root: &Path) -> Result<()> {
             anyhow::bail!("failed to start {PROXY}");
         }
         docker(&["network", "connect", NETWORK, PROXY])?;
+    }
+    // Docker snapshots DNS at container start; after the laptop changes network
+    // the proxy can't resolve anything until restarted.
+    if !docker(&["exec", PROXY, "getent", "hosts", "api.anthropic.com"])? {
+        docker(&["restart", PROXY])?;
     }
     Ok(())
 }

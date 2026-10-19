@@ -21,7 +21,7 @@ const MAX_GATE_FIXES: usize = 3;
 const MAX_PLANNING_ROUNDS: u32 = 4;
 const POLL_SECS: i64 = 300;
 const CI_CHECK_SECS: i64 = 60;
-const PR_CHECK_SECS: i64 = 600;
+pub(crate) const PR_CHECK_SECS: i64 = 600;
 /// No CI status at all after this long → repo has no CI for the branch.
 const NO_CI_AFTER_SECS: i64 = 1800;
 
@@ -61,6 +61,8 @@ pub struct Ctx {
     pub inbox: Option<String>,
     pub sticky: Option<String>,
     pub note: Option<String>,
+    /// Set for the review track (someone else's PR), §3.5.
+    pub review: Option<crate::review::Review>,
 }
 
 pub struct App {
@@ -83,18 +85,56 @@ pub fn parse_state(s: &str) -> Result<IssueState> {
     Ok(serde_json::from_value(Value::String(s.into()))?)
 }
 
+/// The requester's code review as manager feedback.
+pub fn review_feedback(review: &Value) -> String {
+    let mut text = format!(
+        "Requester's code review — changes requested: {}",
+        review["summary"].as_str().unwrap_or("").trim()
+    );
+    for c in review["comments"].as_array().into_iter().flatten() {
+        text.push_str(&format!(
+            "\n- {}:{}: {}",
+            c["file"].as_str().unwrap_or("?"),
+            c["line"].as_u64().map_or("?".into(), |l| l.to_string()),
+            c["text"].as_str().unwrap_or("").trim()
+        ));
+    }
+    text
+}
+
 fn finding_blocks(f: &Value) -> bool {
     f["severity"] != "nit"
+}
+
+/// Put an issue in front of the team: new → DETECTED; finished → fresh run.
+/// Active issues are left alone.
+pub fn enqueue(c: &Connection, issue: &Issue, via: &str) -> Result<()> {
+    let state: Option<String> =
+        c.query_row("SELECT state FROM issues WHERE key = ?1", [&issue.key], |r| r.get(0)).optional()?;
+    match state.as_deref() {
+        Some("DONE") | None => {
+            let ctx = Ctx { issue: Some(issue.clone()), ..Default::default() };
+            c.execute(
+                "INSERT INTO issues (key, state, content_hash, ctx, created_at, updated_at)
+                 VALUES (?1, 'DETECTED', ?2, ?3, ?4, ?4)
+                 ON CONFLICT(key) DO UPDATE SET state='DETECTED', prev_state=NULL, content_hash=?2,
+                   ctx=?3, updated_at=?4",
+                params![issue.key, issue.content_hash(), serde_json::to_string(&ctx)?, db::now()],
+            )?;
+            db::event(c, Some(&issue.key), None, "detected", &json!({"summary": issue.summary, "via": via}))
+        }
+        Some(s) => bail!("{} is already with the team ({s})", issue.key),
+    }
 }
 
 impl App {
     // ---------- persistence ----------
 
-    fn db<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    pub(crate) fn db<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         f(&self.conn.lock().unwrap())
     }
 
-    fn event(&self, key: &str, kind: &str, data: Value) -> Result<()> {
+    pub(crate) fn event(&self, key: &str, kind: &str, data: Value) -> Result<()> {
         self.db(|c| db::event(c, Some(key), None, kind, &data))
     }
 
@@ -126,14 +166,14 @@ impl App {
         })
     }
 
-    fn save_ctx(&self, key: &str, ctx: &Ctx) -> Result<()> {
+    pub(crate) fn save_ctx(&self, key: &str, ctx: &Ctx) -> Result<()> {
         self.db(|c| {
             c.execute("UPDATE issues SET ctx=?2 WHERE key=?1", params![key, serde_json::to_string(ctx)?])?;
             Ok(())
         })
     }
 
-    fn inbox_add(&self, key: &str, kind: &str, title: &str, body: Value) -> Result<String> {
+    pub(crate) fn inbox_add(&self, key: &str, kind: &str, title: &str, body: Value) -> Result<String> {
         let id = format!("{key}-{kind}-{}", db::now());
         self.db(|c| {
             c.execute(
@@ -144,13 +184,11 @@ impl App {
             Ok(())
         })?;
         self.event(key, "inbox", json!({"id": id, "kind": kind, "title": title}))?;
-        // ponytail: desktop ping until the Tauri app exists
-        let _ = std::process::Command::new("notify-send").args(["dev-agent-team", title]).status();
         Ok(id)
     }
 
     /// Answer text once the inbox item was answered.
-    fn inbox_answer(&self, id: &str) -> Result<Option<String>> {
+    pub(crate) fn inbox_answer(&self, id: &str) -> Result<Option<String>> {
         self.db(|c| {
             Ok(c.query_row(
                 "SELECT answer_json FROM inbox WHERE id = ?1 AND state = 'answered'",
@@ -162,7 +200,7 @@ impl App {
         })
     }
 
-    fn repo(&self, ctx: &Ctx) -> Result<&profile::Repo> {
+    pub(crate) fn repo(&self, ctx: &Ctx) -> Result<&profile::Repo> {
         let name = ctx.repo.as_deref().context("no repo chosen")?;
         self.profile.repos.get(name).with_context(|| format!("repo {name} not in profile"))
     }
@@ -221,7 +259,7 @@ impl App {
                 db::save_cred_state(c, &state)?;
                 db::event(c, Some(key), Some(&job_id), "job_finished", &json!({
                     "role": role, "credential": cred_id, "error": out.error.as_ref().map(|e| format!("{e:?}")),
-                    "timed_out": out.timed_out, "cost_usd": out.cost_usd, "output": out.output}))
+                    "timed_out": out.timed_out, "cost_usd": out.cost_usd, "tokens": out.tokens, "output": out.output}))
             })?;
             match (&out.error, out.output) {
                 (Some(ErrorKind::Quota | ErrorKind::Auth), _) => {
@@ -233,11 +271,12 @@ impl App {
                 (_, Some(output)) if !out.is_error && output["status"] == "blocked" => {
                     bail!("{role} blocked: {}", output["summary"].as_str().unwrap_or_default());
                 }
-                (_, Some(output)) if !out.is_error => {
+                (_, Some(mut output)) if !out.is_error => {
                     if let (Some(w), true) = (&wt, writes) {
                         git::commit_all(w, &format!("wip({role}): {}", output["summary"].as_str().unwrap_or("")))?;
                     }
                     ctx.sticky = Some(cred_id);
+                    output["_job"] = job_id.into(); // transcript: data/jobs/<id>/stream.jsonl
                     return Ok(output);
                 }
                 _ => bail!("{role} failed (timed_out={}): {}", out.timed_out, out.text.unwrap_or_default()),
@@ -252,9 +291,44 @@ impl App {
 
     // ---------- step ----------
 
+    /// Reviews submitted in the app (inbox rows of kind `review`, already answered).
+    pub(crate) fn take_reviews(&self, key: &str) -> Result<Vec<Value>> {
+        self.db(|c| {
+            let mut s = c.prepare(
+                "SELECT id, answer_json FROM inbox WHERE team_id = ?1 AND kind = 'review' AND state = 'answered'",
+            )?;
+            let rows: Vec<(String, String)> =
+                s.query_map([key], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            for (id, _) in &rows {
+                c.execute("UPDATE inbox SET state = 'closed' WHERE id = ?1", [id])?;
+            }
+            Ok(rows.into_iter().filter_map(|(_, a)| serde_json::from_str(&a).ok()).collect())
+        })
+    }
+
     pub async fn step(&self, key: &str) -> Result<()> {
         let (state, prev, mut ctx) = self.load(key)?;
         ctx.note = None;
+        let mut changes_requested = false;
+        // Review track consumes my reviews itself (MY_REVIEW posts them).
+        let reviews = if ctx.review.is_some() { vec![] } else { self.take_reviews(key)? };
+        for review in reviews {
+            self.event(key, "review", review.clone())?;
+            if review["verdict"] == "request_changes" {
+                ctx.feedback.push(review_feedback(&review));
+                changes_requested = true;
+            } else {
+                self.db(|c| {
+                    c.execute("UPDATE inbox SET state='closed' WHERE team_id=?1 AND kind='pr_ready' AND state='open'", [key])?;
+                    Ok(())
+                })?;
+            }
+        }
+        use IssueState::*;
+        if changes_requested && matches!(state, CiWait | Uat | PrReady | PrMonitor | Escalated | Done) {
+            ctx.planning_rounds = ctx.planning_rounds.saturating_sub(1);
+            return self.save(key, state, Planning, Some(state), &ctx);
+        }
         let result = self.handle(key, state, &mut ctx).await;
         match result {
             Ok(next) => self.save(key, state, next, if next == state { prev } else { Some(state) }, &ctx),
@@ -276,6 +350,7 @@ impl App {
     async fn handle(&self, key: &str, state: IssueState, ctx: &mut Ctx) -> Result<IssueState> {
         use IssueState::*;
         Ok(match state {
+            Detected if ctx.review.is_some() => ReviewContext,
             Detected => Triage,
             Triage => self.triage(key, ctx).await?,
             NeedsInfo | PlanReview | Escalated => self.waiting_for_me(key, state, ctx)?,
@@ -292,6 +367,10 @@ impl App {
                 if self.quota_available()? { prev.unwrap_or(Triage) } else { WaitingQuota }
             }
             Done => Done,
+            ReviewContext => self.review_context(key, ctx).await?,
+            ReviewLoop => self.review_loop_rounds(key, ctx).await?,
+            MyReview => self.my_review(key, ctx).await?,
+            ReviewWatch => self.review_watch(key, ctx).await?,
         })
     }
 
@@ -322,6 +401,8 @@ impl App {
             }
             _ if a.eq_ignore_ascii_case("retry") => self.load(key)?.1.unwrap_or(Triage),
             _ if a.eq_ignore_ascii_case("stop") => Done,
+            // Reviews have no manager to direct: any other answer retries.
+            _ if ctx.review.is_some() => self.load(key)?.1.unwrap_or(ReviewContext),
             _ => {
                 ctx.feedback.push(format!("Requester's direction: {a}"));
                 Planning
@@ -432,7 +513,7 @@ impl App {
         Ok(IssueState::CodeReview)
     }
 
-    fn wt(ctx: &Ctx) -> Result<PathBuf> {
+    pub(crate) fn wt(ctx: &Ctx) -> Result<PathBuf> {
         ctx.worktree.clone().context("no worktree")
     }
 
@@ -453,18 +534,29 @@ impl App {
                         let mut input = base(ctx);
                         input["findings"] = findings;
                         self.agent(key, ctx, "test_author", input).await?;
-                        let red = gates::tests(&self.root, &repo, &wt).await?;
-                        // Red check is only meaningful when the suite was green before.
-                        let passes = red.as_ref().is_some_and(|r| r.ok);
-                        if !(ctx.baseline_ok == Some(true) && passes) {
+                        let run = gates::tests(&self.root, &repo, &wt).await?;
+                        let passes = run.as_ref().is_none_or(|r| r.ok);
+                        // Refactors: guard tests pin current behaviour, so they pass now.
+                        // Behaviour changes: new tests must fail first (only meaningful
+                        // when the suite was green before).
+                        let refactor = chunk["refactor"] == true;
+                        let ok = if refactor { passes } else { !(ctx.baseline_ok == Some(true) && passes) };
+                        if ok {
                             break;
                         }
                         if round == MAX_DEBATE_ROUNDS {
-                            bail!("new tests still pass before any implementation");
+                            bail!(if refactor { "guard tests fail on the current code" } else { "new tests still pass before any implementation" });
                         }
-                        findings = json!([{"id": "red", "severity": "blocker", "file": repo.layout.tests,
-                            "claim": "The test suite passes, so the new tests don't exercise the new behaviour.",
-                            "suggestion": "Assert the behaviour described in the chunk acceptance criteria."}]);
+                        findings = if refactor {
+                            json!([{"id": "guard", "severity": "blocker", "file": repo.layout.tests,
+                                "claim": "This is a refactor, but the tests fail on the current code.",
+                                "suggestion": format!("Tests must pin today's behaviour. Output:\n{}",
+                                    run.map(|r| r.output).unwrap_or_default())}])
+                        } else {
+                            json!([{"id": "red", "severity": "blocker", "file": repo.layout.tests,
+                                "claim": "The test suite passes, so the new tests don't exercise the new behaviour.",
+                                "suggestion": "Assert the behaviour described in the chunk acceptance criteria."}])
+                        };
                     }
                     ctx.chunk_step = "review_tests".into();
                 }
@@ -673,7 +765,7 @@ impl App {
 
     pub async fn poll(&self) -> Result<()> {
         let keyword = &self.profile.tracker.trigger_keyword;
-        for issue in self.tracker.poll().await? {
+        for issue in self.tracker.search(&self.profile.tracker.jql).await? {
             if !issue.triggered(keyword) {
                 continue;
             }
@@ -682,17 +774,7 @@ impl App {
                 Ok(c.query_row("SELECT content_hash FROM issues WHERE key = ?1", [&issue.key], |r| r.get(0)).optional()?)
             })?;
             match known {
-                None => {
-                    let ctx = Ctx { issue: Some(issue.clone()), ..Default::default() };
-                    self.db(|c| {
-                        c.execute(
-                            "INSERT INTO issues (key, state, content_hash, ctx, created_at, updated_at)
-                             VALUES (?1, 'DETECTED', ?2, ?3, ?4, ?4)",
-                            params![issue.key, hash, serde_json::to_string(&ctx)?, db::now()],
-                        )?;
-                        db::event(c, Some(&issue.key), None, "detected", &json!({"summary": issue.summary}))
-                    })?;
-                }
+                None => self.db(|c| enqueue(c, &issue, "trigger comment"))?,
                 Some(h) if h != hash => {
                     if self.active.lock().unwrap().contains(&issue.key) {
                         continue; // picked up next poll, after the running step saved
@@ -741,6 +823,9 @@ impl App {
                 if let Err(e) = self.poll().await {
                     eprintln!("poll failed: {e:#}");
                 }
+                if let Err(e) = self.poll_reviews().await {
+                    eprintln!("review poll failed: {e:#}");
+                }
                 next_poll = db::now() + POLL_SECS;
             }
             let keys: Vec<String> = self.db(|c| {
@@ -762,5 +847,18 @@ impl App {
             }
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn review_to_feedback() {
+        let r = json!({"verdict": "request_changes", "summary": " Use one guard ",
+            "comments": [{"file": "src/calc.js", "line": 12, "text": "duplicate check"}, {"file": "tests/a.js", "text": "x"}]});
+        assert_eq!(review_feedback(&r),
+            "Requester's code review — changes requested: Use one guard\n- src/calc.js:12: duplicate check\n- tests/a.js:?: x");
     }
 }

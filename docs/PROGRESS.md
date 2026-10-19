@@ -61,6 +61,71 @@ BITBUCKET_TOKEN from the user).
 
 Phase 1 remaining — blocked on the user:
 1. Live Jira/Bitbucket check: needs `secrets/jira.env` + `secrets/bitbucket.env`.
-2. Tauri app (tray, inbox, notifications): needs
-   `sudo apt install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev`.
-Until the app exists: `dat inbox` / `dat answer <id> <text>` + notify-send.
+2. Tauri app (`app/`, 2026-10-16): tray (tooltip = waiting count, click opens,
+   close hides), Inbox / Issues / Credentials tabs, per-kind actions, native
+   notifications (replaced notify-send), autostart. Reads/writes state.db
+   directly. Daily use: release build `cd app && npx tauri build --no-bundle`
+   → target/release/dat-app (pages embedded; registers autostart). After a
+   rebuild, Quit from the tray and start again: closing the window only hides it. `npx tauri dev`
+   only while developing (needs vite; never registers autostart). UI errors →
+   data/app-ui-errors.log. Default profile: config/active_profile (r2b2-preview).
+   Issue detail view (state, links, description, criteria, plan progress,
+   timeline, cost); credentials show resets + read age, "Refresh now" runs
+   `dat creds --refresh` (tiny Haiku call; direct API + usage endpoint are
+   closed to setup-token tokens).
+   Tokens per job (from result.modelUsage) in events, Issues list and detail
+   timeline. Sandbox PRs get an HTML review page (`data/local/prs/<repo>/<id>.html`);
+   app opens links via its `open_url` command. Credentials auto-refresh when
+   the reading is >10 min old.
+   "My tickets" tab: `dat tickets --json` (profile `backlog_jql`) with team
+   state; "Send to dev team" → `dat start <KEY>` (`flow::enqueue`, same as
+   the trigger comment; DONE tickets can run again).
+   In-app review (2026-10-16): issue detail has Overview / Code review /
+   Findings. Code review = worktree diff with line comments + Approve /
+   Request changes (inbox row kind `review`, consumed by `serve` before the
+   next step → manager feedback → re-plan → PR updated). Jobs: every stream
+   line saved to data/jobs/<id>/stream.jsonl; job panel shows live transcript,
+   input, output. Findings tab (per issue + all repos). Ticket detail with
+   description + all comments (`dat ticket <KEY>`).
+   Refactor chunks: manager sets `refactor: true` → tests must pass before and
+   after (no red check). Manager schema requires ≥1 chunk.
+   Gotchas fixed 2026-10-16: proxy kept stale DNS after network change →
+   `ensure_network` restarts it when lookup fails; `opener:allow-open-url`
+   alone has no URL scope → use `opener:default`; `local://` PRs are text.
+
+## Review track (§3.5) — 2026-10-19
+Someone else's PR where I'm a reviewer: REVIEW_CONTEXT → REVIEW_LOOP → MY_REVIEW
+→ REVIEW_WATCH → DONE, on the same state table/inbox/jobs (`crates/dat/src/review.rs`).
+- Start: app Reviews tab "Review with team", `dat review <repo> <id>`, or
+  profile `review.auto: true` (poller). `dat review-requests` lists open PRs where
+  I'm a reviewer (Bitbucket `reviewers.uuid`, local: `"reviewers": ["me"]`).
+- Loop: round 1 = `code_reviewer` per lens (correctness, blast_radius, ticket_fit,
+  simplicity, +security on risky added lines); verifier per candidate
+  (`duplicate_of` vs kept findings); rounds 2+ = `gap_hunter`. Coverage = files
+  opened with Read in job transcripts (`output._job` → data/jobs/<id>/stream.jsonl).
+  Stop: ≥min_rounds and a round with 0 new blocker/major and no unread changed
+  file; max_rounds → `saturated` flag in the inbox summary.
+- My review: Code review tab prefilled with drafts (edit/remove/add), Approve /
+  Request changes / Comment only / Skip; inbox card `post` / `skip`. Posting =
+  inline only, team drafts prefixed (`review.comment_prefix`), recorded per
+  comment (no double-post on resume), out-of-diff comments skipped + logged.
+- Watch: new head → incremental pass (since last reviewed head, previous comments
+  re-checked); merged/declined → DONE.
+- App: Reviews tab, Workflows tab (both lifecycles, live counts per step).
+- Sandbox E2E 2026-10-19 (Haiku, calc PR 5 with planted bugs): 4 rounds
+  (new per round 4/2/2/1, saturated), 11 kept / 9 rejected (6 duplicates caught by
+  verifier), 28 jobs, $0.05; posting + verdict + skip of out-of-diff comment OK;
+  new commit → incremental pass. Late rounds padded "major" severity on Haiku →
+  verifier/gap_hunter prompts tightened (realistic inputs only).
+- Not yet: replies to author responses on our threads, UAT on PR testing URL,
+  GitLab, live Bitbucket check (needs secrets/bitbucket.env).
+
+## Real data — 2026-10-19
+- Active profile `r2b2`. Bitbucket without `secrets/bitbucket.env` goes through
+  `bkt api` (the CLI's own login); token file still wins when present.
+- `vcs_defaults.workspace` / `source_dir` fill each repo's workspace and checkout
+  (r2b2: carodaio, ~/PhpstormProjects/caroda/<repo>); sales-agent and
+  ad-buyer-gateway base `main`.
+- `dat serve` starts without `secrets/jira.env`: issue track paused (logged),
+  reviews run without the Jira ticket. Live check: `dat review-requests` → 6 PRs.
+- Sandbox leftovers CALC-2/3 set to DONE (repo `calc` isn't in r2b2).

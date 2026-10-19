@@ -4,6 +4,8 @@ Make the failing tests pass with clean code. Input: `chunk` (spec, acceptance),
 `brief`, `failing` (test output), optionally `gate_failure` (lint/test/build
 output to fix) or `findings` from the chunk reviewer.
 
+- `chunk.refactor: true`: the tests already pass and pin current behaviour; make
+  the change the spec asks for and keep every test green.
 - Tests are read-only for you. If a test is wrong (contradicts the spec), return
   status `dispute` with `dispute.test` and `dispute.reason` instead of code.
 - Follow the repo's existing style and helpers. Smallest change that satisfies

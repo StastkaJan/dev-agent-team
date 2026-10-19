@@ -14,6 +14,10 @@ pub struct Comment {
     /// Written by the user the system works for (only these can trigger).
     pub by_me: bool,
     pub body: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub created: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,6 +32,20 @@ pub struct Issue {
     pub comments: Vec<Comment>,
     #[serde(default)]
     pub url: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub priority: String,
+    /// Tracker's priority order, 1 = highest (Jira priority id).
+    #[serde(default)]
+    pub priority_rank: Option<u32>,
+    /// ISO 8601 timestamps / date, as the tracker gives them.
+    #[serde(default)]
+    pub created: String,
+    #[serde(default)]
+    pub updated: String,
+    #[serde(default)]
+    pub due: String,
 }
 
 impl Issue {
@@ -50,7 +68,7 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 }
 
 pub enum Tracker {
-    Jira { http: reqwest::Client, base: String, email: String, token: String, jql: String, me: String },
+    Jira { http: reqwest::Client, base: String, email: String, token: String, me: String },
     Local { dir: PathBuf },
 }
 
@@ -67,7 +85,7 @@ pub fn env_file(path: &Path) -> Result<std::collections::HashMap<String, String>
 impl Tracker {
     pub async fn connect(root: &Path, p: &profile::Profile) -> Result<Self> {
         match p.tracker.kind.as_str() {
-            "local" => Ok(Tracker::Local { dir: root.join("data/local/issues") }),
+            "local" => Ok(Tracker::Local { dir: root.join(&p.tracker.local_dir) }),
             "jira" => {
                 let env = env_file(&root.join("secrets/jira.env"))?;
                 let (email, token) = (env.get("JIRA_EMAIL").cloned(), env.get("JIRA_TOKEN").cloned());
@@ -85,27 +103,29 @@ impl Tracker {
                     .json()
                     .await?;
                 let me = me["accountId"].as_str().context("myself.accountId")?.to_string();
-                Ok(Tracker::Jira { http, base, email, token, jql: p.tracker.jql.clone(), me })
+                Ok(Tracker::Jira { http, base, email, token, me })
             }
             other => bail!("unknown tracker kind {other}"),
         }
     }
 
-    pub async fn poll(&self) -> Result<Vec<Issue>> {
+    /// Issues matching `jql` (local tracker: all of them).
+    pub async fn search(&self, jql: &str) -> Result<Vec<Issue>> {
         match self {
             Tracker::Local { dir } => {
                 let Ok(entries) = std::fs::read_dir(dir) else { return Ok(vec![]) };
                 let mut issues = vec![];
                 for e in entries.flatten() {
                     if e.path().extension().is_some_and(|x| x == "yaml") {
-                        issues.push(serde_yaml::from_str(&std::fs::read_to_string(e.path())?)?);
+                        issues.push(serde_yaml::from_str::<Issue>(&std::fs::read_to_string(e.path())?)?);
                     }
                 }
+                // Same order as the Jira query: recently updated first.
+                issues.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.key.cmp(&b.key)));
                 Ok(issues)
             }
-            Tracker::Jira { http, base, email, token, jql, me } => {
-                let body = json!({"jql": jql, "maxResults": 50,
-                    "fields": ["summary", "description", "labels", "comment"]});
+            Tracker::Jira { http, base, email, token, me } => {
+                let body = json!({"jql": jql, "maxResults": 100, "fields": FIELDS});
                 let res: Value = http
                     .post(format!("{base}/rest/api/3/search/jql"))
                     .basic_auth(email, Some(token))
@@ -116,6 +136,27 @@ impl Tracker {
                     .json()
                     .await?;
                 Ok(res["issues"].as_array().into_iter().flatten().map(|i| jira_issue(i, base, me)).collect())
+            }
+        }
+    }
+
+    pub async fn get(&self, key: &str) -> Result<Issue> {
+        match self {
+            Tracker::Local { dir } => {
+                let path = dir.join(format!("{key}.yaml"));
+                Ok(serde_yaml::from_str(&std::fs::read_to_string(&path).with_context(|| format!("no local issue {key}"))?)?)
+            }
+            Tracker::Jira { http, base, email, token, me } => {
+                let v: Value = http
+                    .get(format!("{base}/rest/api/3/issue/{key}"))
+                    .query(&[("fields", FIELDS.join(","))])
+                    .basic_auth(email, Some(token))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                Ok(jira_issue(&v, base, me))
             }
         }
     }
@@ -145,12 +186,21 @@ impl Tracker {
     }
 }
 
+const FIELDS: [&str; 9] =
+    ["summary", "description", "labels", "comment", "status", "priority", "created", "updated", "duedate"];
+
 fn jira_issue(i: &Value, base: &str, me: &str) -> Issue {
     let f = &i["fields"];
     let key = i["key"].as_str().unwrap_or_default().to_string();
     Issue {
         url: format!("{base}/browse/{key}"),
         summary: f["summary"].as_str().unwrap_or_default().to_string(),
+        status: f["status"]["name"].as_str().unwrap_or_default().to_string(),
+        priority: f["priority"]["name"].as_str().unwrap_or_default().to_string(),
+        priority_rank: f["priority"]["id"].as_str().and_then(|id| id.parse().ok()),
+        created: f["created"].as_str().unwrap_or_default().to_string(),
+        updated: f["updated"].as_str().unwrap_or_default().to_string(),
+        due: f["duedate"].as_str().unwrap_or_default().to_string(),
         description: adf_text(&f["description"]),
         labels: f["labels"]
             .as_array()
@@ -166,6 +216,8 @@ fn jira_issue(i: &Value, base: &str, me: &str) -> Issue {
                 id: c["id"].as_str().unwrap_or_default().to_string(),
                 by_me: c["author"]["accountId"].as_str() == Some(me),
                 body: adf_text(&c["body"]),
+                author: c["author"]["displayName"].as_str().unwrap_or_default().to_string(),
+                created: c["created"].as_str().unwrap_or_default().to_string(),
             })
             .collect(),
         key,
@@ -231,9 +283,15 @@ mod tests {
             description: "D".into(),
             labels: vec![],
             url: String::new(),
+            status: String::new(),
+            priority: String::new(),
+            priority_rank: None,
+            created: String::new(),
+            updated: String::new(),
+            due: String::new(),
             comments: comments
                 .into_iter()
-                .map(|(by_me, b)| Comment { id: String::new(), by_me, body: b.into() })
+                .map(|(by_me, b)| Comment { id: String::new(), by_me, body: b.into(), author: String::new(), created: String::new() })
                 .collect(),
         }
     }

@@ -1,4 +1,4 @@
-"""Follow dat events: scripts/watch_events.py [data/state.db].
+"""Follow dat events: scripts/watch_events.py [data/state.db] [--all].
 
 Prints state changes, gates, finished jobs, inbox items and PRs once each.
 Exits when `dat serve` is no longer running.
@@ -9,8 +9,10 @@ import subprocess
 import sys
 import time
 
-db = sys.argv[1] if len(sys.argv) > 1 else "data/state.db"
-last = 0
+args = [a for a in sys.argv[1:] if a != "--all"]
+db = args[0] if args else "data/state.db"
+# New events only, unless --all replays the history.
+last = 0 if "--all" in sys.argv else (sqlite3.connect(db).execute("select max(seq) from events").fetchone()[0] or 0)
 while True:
     try:
         rows = sqlite3.connect(db).execute(

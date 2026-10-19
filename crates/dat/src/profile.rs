@@ -13,8 +13,15 @@ pub struct Tracker {
     pub kind: String,
     #[serde(default)]
     pub base_url: String,
+    /// Issues the team works on (still need the trigger comment or `dat start`).
     #[serde(default)]
     pub jql: String,
+    /// "My tickets" list in the app.
+    #[serde(default)]
+    pub backlog_jql: String,
+    /// `local` tracker: folder with <KEY>.yaml issues, relative to the bundle root.
+    #[serde(default = "local_dir")]
+    pub local_dir: String,
     pub trigger_keyword: String,
     #[serde(default)]
     pub comment_on_pr: bool,
@@ -23,6 +30,11 @@ pub struct Tracker {
 #[derive(Debug, Clone, Deserialize)]
 pub struct VcsDefaults {
     pub branch: String,
+    /// Repo `workspace` when a repo doesn't set one.
+    #[serde(default)]
+    pub workspace: String,
+    /// Repo `source` = `<source_dir>/<repo name>` when a repo doesn't set one.
+    pub source_dir: Option<String>,
     #[serde(default = "yes")]
     pub draft_until_uat: bool,
 }
@@ -42,6 +54,8 @@ pub struct Profile {
     pub plan_review: PlanReview,
     #[serde(default)]
     pub pr: PrRules,
+    #[serde(default)]
+    pub review: ReviewRules,
     #[serde(skip)]
     pub dir: PathBuf,
     #[serde(skip)]
@@ -54,6 +68,26 @@ pub struct PrRules {
     pub required_fields: Vec<String>,
     #[serde(default)]
     pub required_sections: Vec<String>,
+}
+
+/// Review track (§3.5): PRs where I'm a reviewer.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ReviewRules {
+    /// Start every new review request automatically (else: button / `dat review`).
+    pub auto: bool,
+    pub min_rounds: u32,
+    pub max_rounds: u32,
+    /// Nits kept in the draft review, at most.
+    pub max_nits: usize,
+    /// Marks comments the team drafted, so the author knows.
+    pub comment_prefix: String,
+}
+
+impl Default for ReviewRules {
+    fn default() -> Self {
+        Self { auto: false, min_rounds: 2, max_rounds: 4, max_nits: 2, comment_prefix: "🤖 Claude: ".into() }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -119,6 +153,9 @@ impl Repo {
     }
 }
 
+fn local_dir() -> String {
+    "data/local/issues".into()
+}
 fn yes() -> bool {
     true
 }
@@ -175,6 +212,14 @@ pub fn load(root: &Path, name: &str) -> Result<Profile> {
     merge(&mut doc, Value::Mapping([("name".into(), name.into())].into_iter().collect()));
     let mut p: Profile = serde_yaml::from_value(doc).context("profile.yaml")?;
     p.repos = serde_yaml::from_value(read_yaml(&dir.join("repos.yaml"))?).context("repos.yaml")?;
+    for (name, r) in p.repos.iter_mut() {
+        if r.workspace.is_empty() {
+            r.workspace = p.vcs_defaults.workspace.clone();
+        }
+        if r.source.is_none() {
+            r.source = p.vcs_defaults.source_dir.as_ref().map(|d| format!("{}/{name}", d.trim_end_matches('/')));
+        }
+    }
     p.dir = dir;
     Ok(p)
 }

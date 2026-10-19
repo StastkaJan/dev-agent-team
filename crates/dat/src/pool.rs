@@ -43,13 +43,35 @@ pub fn select(
         .map(|c| c.id.clone())
 }
 
+/// Utilization as of `now`: a window whose reset has passed is empty again.
+pub fn window_now(util: Option<f64>, reset: Option<i64>, now: i64) -> Option<f64> {
+    match reset {
+        Some(r) if r <= now => Some(0.0),
+        _ => util,
+    }
+}
+
+/// "3h05m" style distance; negative → "now".
+pub fn span(secs: i64) -> String {
+    if secs <= 0 {
+        return "now".into();
+    }
+    let (d, h, m) = (secs / 86400, secs % 86400 / 3600, secs % 3600 / 60);
+    if d > 0 { format!("{d}d{h:02}h") } else if h > 0 { format!("{h}h{m:02}m") } else { format!("{m}m") }
+}
+
 /// Fold one stream signal into the credential's state.
 pub fn apply(s: &mut CredState, signal: &Signal, now: i64) {
     match signal {
         Signal::RateLimit(info) => {
             let w = &info.unified_windows;
-            s.five_hour = w.five_hour.as_ref().map(|w| w.utilization).or(s.five_hour);
-            s.seven_day = w.seven_day.as_ref().map(|w| w.utilization).or(s.seven_day);
+            if let Some(w) = &w.five_hour {
+                (s.five_hour, s.five_hour_reset) = (Some(w.utilization), Some(w.resets_at));
+            }
+            if let Some(w) = &w.seven_day {
+                (s.seven_day, s.seven_day_reset) = (Some(w.utilization), Some(w.resets_at));
+            }
+            s.observed_at = Some(now);
             match quota(info, SATURATE_AT) {
                 Quota::Exhausted { until, window } => {
                     s.state = "exhausted".into();
@@ -96,15 +118,7 @@ mod tests {
     }
 
     fn st(id: &str, state: &str, until: Option<i64>) -> (String, CredState) {
-        let s = CredState {
-            id: id.into(),
-            state: state.into(),
-            until,
-            window: None,
-            five_hour: None,
-            seven_day: None,
-            last_used_at: None,
-        };
+        let s = CredState { id: id.into(), state: state.into(), until, ..Default::default() };
         (id.into(), s)
     }
 
@@ -133,11 +147,21 @@ mod tests {
     }
 
     #[test]
+    fn window_helpers() {
+        assert_eq!(window_now(Some(0.8), Some(100), 99), Some(0.8));
+        assert_eq!(window_now(Some(0.8), Some(100), 100), Some(0.0));
+        assert_eq!(window_now(None, None, 5), None);
+        assert_eq!((span(-1).as_str(), span(59 * 60).as_str(), span(3 * 3600 + 300).as_str()), ("now", "59m", "3h05m"));
+        assert_eq!(span(2 * 86400 + 7200), "2d02h");
+    }
+
+    #[test]
     fn apply_signals() {
         let (_, mut s) = st("a", "available", None);
         let warn = parse_line(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","unifiedWindows":{"five_hour":{"utilization":0.95,"resetsAt":500},"seven_day":{"utilization":0.4,"resetsAt":900}}}}"#);
-        apply(&mut s, &warn, 0);
+        apply(&mut s, &warn, 7);
         assert_eq!((s.state.as_str(), s.until, s.five_hour), ("saturating", Some(500), Some(0.95)));
+        assert_eq!((s.five_hour_reset, s.seven_day_reset, s.observed_at), (Some(500), Some(900), Some(7)));
 
         let rejected = parse_line(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":900,"rateLimitType":"seven_day"}}"#);
         apply(&mut s, &rejected, 0);

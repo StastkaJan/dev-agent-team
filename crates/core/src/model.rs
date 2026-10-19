@@ -22,6 +22,11 @@ pub enum IssueState {
     Done,
     Escalated,
     WaitingQuota,
+    // Review track (§3.5): someone else's PR I have to review.
+    ReviewContext,
+    ReviewLoop,
+    MyReview,
+    ReviewWatch,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

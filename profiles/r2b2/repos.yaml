@@ -6,6 +6,7 @@
 
 sales-agent:
   vcs: bitbucket
+  base: main
   uat:
     deploy: pr_pipeline
     testing_url:
@@ -15,6 +16,7 @@ sales-agent:
 
 ad-buyer-gateway:
   vcs: bitbucket
+  base: main
   uat:
     deploy: pr_pipeline
     testing_url:

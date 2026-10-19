@@ -61,6 +61,11 @@ pub fn diff(wt: &Path, base: &str, stat: bool) -> Result<String> {
     }
 }
 
+/// Diff of `branch` against its merge base with `base`, from any checkout of the repo.
+pub fn diff_refs(repo: &Path, base: &str, branch: &str) -> Result<String> {
+    git(repo, &["diff", &format!("{base}...{branch}")])
+}
+
 /// Collapse the WIP commits since `base` into one.
 pub fn squash(wt: &Path, base: &str, message: &str) -> Result<()> {
     git(wt, &["reset", "-q", "--soft", base])?;
@@ -71,6 +76,40 @@ pub fn squash(wt: &Path, base: &str, message: &str) -> Result<()> {
 pub fn push(wt: &Path, branch: &str) -> Result<()> {
     git(wt, &["push", "-q", "--force-with-lease", "-u", "origin", branch])?;
     Ok(())
+}
+
+/// Detached worktree at the head of someone else's PR branch. Returns
+/// (head sha, merge base with `dest`).
+pub fn checkout_pr(source: &Path, wt: &Path, branch: &str, dest: &str) -> Result<(String, String)> {
+    let has_origin = git(source, &["remote"])?.lines().any(|r| r == "origin");
+    let (head_ref, dest_ref) = if has_origin {
+        git(source, &["fetch", "-q", "origin", branch, dest])?;
+        (format!("origin/{branch}"), format!("origin/{dest}"))
+    } else {
+        (branch.to_string(), dest.to_string())
+    };
+    let head = git(source, &["rev-parse", &head_ref])?;
+    if wt.join(".git").exists() {
+        git(wt, &["checkout", "-q", "--detach", &head])?;
+    } else {
+        std::fs::create_dir_all(wt.parent().context("worktree parent")?)?;
+        git(source, &["worktree", "add", "-q", "--detach", &wt.display().to_string(), &head])?;
+    }
+    let base = git(source, &["merge-base", &dest_ref, &head])?;
+    Ok((head, base))
+}
+
+pub fn rev_parse(dir: &Path, rev: &str) -> Result<String> {
+    git(dir, &["rev-parse", rev])
+}
+
+pub fn is_ancestor(dir: &Path, a: &str, b: &str) -> bool {
+    Command::new("git").arg("-C").arg(dir).args(["merge-base", "--is-ancestor", a, b])
+        .status().is_ok_and(|s| s.success())
+}
+
+pub fn changed_files(wt: &Path, base: &str) -> Result<Vec<String>> {
+    Ok(git(wt, &["diff", "--name-only", &format!("{base}...HEAD")])?.lines().map(String::from).collect())
 }
 
 #[cfg(test)]

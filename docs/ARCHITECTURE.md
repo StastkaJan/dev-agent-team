@@ -187,6 +187,51 @@ Nits are never worth a fix round on their own. A real, relevant `nit` becomes
   in the UI inbox; on approval it runs through the normal pipeline.
 - Unbundled nits never block a PR.
 
+### 3.5 Review track (PRs by others where I'm a reviewer)
+
+Second, shorter lifecycle on the same machinery (state table, inbox, jobs,
+credentials, quota). Key `<repo>-pr<id>`; `Ctx.review` set. Nothing reaches the
+VCS before I submit my review in the app.
+
+```mermaid
+stateDiagram-v2
+  [*] --> DETECTED: "Review with team" / dat review / review.auto
+  DETECTED --> REVIEW_CONTEXT
+  REVIEW_CONTEXT --> REVIEW_LOOP: PR head checked out, ticket, CI
+  REVIEW_LOOP --> REVIEW_LOOP: round found something new / unread files
+  REVIEW_LOOP --> MY_REVIEW: quiet round (or cap → flagged)
+  MY_REVIEW --> REVIEW_WATCH: I submit (post) or skip
+  REVIEW_WATCH --> REVIEW_CONTEXT: new commits (incremental pass)
+  REVIEW_WATCH --> DONE: merged / declined
+```
+
+- **Context (code):** detached worktree at the PR head, merge base with the
+  destination, Jira ticket from branch/title, CI status of the head commit.
+  After new commits only the commits since my last review are reviewed; my
+  previous comments go in as `previous` so unaddressed ones come back.
+- **Round 1:** `code_reviewer` once per lens, independent (no one sees another's
+  findings): correctness, blast radius (callers, sibling paths), ticket fit,
+  simplicity, plus security when added lines touch risky APIs.
+- **Verify:** every candidate goes to the `verifier` in a fresh context (§3.4
+  gates) with the accepted findings as `known` → `duplicate_of`. Exact repeats
+  are dropped by code first. Nits capped (`review.max_nits`). Each kept finding
+  gets the comment text as it will be posted and an anchor: `line` (in the
+  diff), `file` (file-level comment) or `outside_diff` (shown to me, not posted).
+- **Rounds 2+:** `gap_hunter` gets known + rejected findings and the changed
+  files nobody opened yet (read from job transcripts), file order rotated.
+- **Stop rule:** at least `review.min_rounds` (2); stop after a round with no new
+  blocker/major and every changed file opened; at `review.max_rounds` (4) stop
+  and flag "still finding issues, PR probably needs rework".
+- **My review:** the issue's Code review tab, drafts prefilled, editable.
+  Approve / Request changes / Comment only / Skip. The inbox card also offers
+  `post` (drafts as-is, comment only) and `skip`.
+- **Posting (code):** inline comments only, no summary comment; team-drafted ones
+  get `review.comment_prefix`. Posted comments are recorded one by one, so a
+  crash mid-posting never double-posts.
+
+Not yet: replies to author responses on our threads, UAT on the PR's testing URL,
+GitLab.
+
 ## 4. Agents
 
 No agent holds a service secret (VCS, Jira, KB). Egress below is in addition to
@@ -201,7 +246,8 @@ No agent holds a service secret (VCS, Jira, KB). Egress below is in addition to
 | test_reviewer | sonnet | reviews tests before implementation | ro | — |
 | implementer | sonnet | code to make tests pass | rw, `tests/` ro | package registries |
 | chunk_reviewer | sonnet | per-chunk review | ro | — |
-| code_reviewer | opus | whole-change review vs plan and ticket | ro | — |
+| code_reviewer | opus | whole-change review vs plan and ticket; lens passes in the review track (§3.5) | ro | — |
+| gap_hunter | opus | review track rounds 2+: what earlier passes missed | ro | — |
 | verifier | sonnet | real / relevant / important gates per finding | ro | — |
 | qa | sonnet | code-level edge cases, writes `tests/qa/` | rw only `tests/qa/` | package registries |
 | pentester | opus | exploit attempts on sandbox; rule-triggered | ro | sandbox network only |
@@ -577,6 +623,10 @@ autostart on login, start/stop of the compose bundle from the tray menu.
 - **Job detail:** live transcript, input/output JSON, tokens/cost, diff.
 - **Findings:** each with verifier verdict, severity and status, plus the per-repo
   nit backlog.
+- **Reviews:** open PRs where I'm a reviewer ("Review with team") and the
+  team's review passes (§3.5).
+- **Workflows:** both lifecycles as step lanes (who acts: code / agents / me,
+  loops back), with live counts per step; click a step for its items.
 
 ## 13. Repository layout
 

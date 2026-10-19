@@ -1,0 +1,175 @@
+import { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import type { IssueDetail as Detail, Event } from "./types";
+import { ago, Link, num, time } from "./util";
+import JobView from "./JobView";
+import ReviewView from "./ReviewView";
+import Findings from "./Findings";
+
+export default function IssueDetail({ issueKey, onBack }: { issueKey: string; onBack: () => void }) {
+  const [d, setD] = useState<Detail | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [job, setJob] = useState<string | null>(null);
+  const [view, setView] = useState<"overview" | "review" | "findings">("overview");
+
+  useEffect(() => {
+    const load = () =>
+      invoke<Detail>("issue_detail", { key: issueKey })
+        .then((v) => { setD(v); setError(null); })
+        .catch((e) => setError(String(e)));
+    load();
+    const t = setInterval(load, 3000);
+    return () => clearInterval(t);
+  }, [issueKey]);
+
+  if (error) return <div className="error">{error}</div>;
+  if (!d) return <p className="muted">Loading…</p>;
+  const ctx = d.ctx ?? {};
+  const issue = ctx.issue ?? {};
+  const chunks: any[] = ctx.plan?.chunks ?? [];
+  const finished = new Set(d.events.filter((e) => e.kind === "job_finished").map((e) => e.job_id));
+  const running = d.events.filter((e) => e.kind === "job_started" && e.job_id && !finished.has(e.job_id));
+
+  return (
+    <div className="detail">
+      <button className="back" onClick={onBack}>← Issues</button>
+      <header className="detail-head">
+        <h2>{d.key} <span className="title">{issue.summary}</span></h2>
+        <span className={`state s-${d.state.toLowerCase()}`}>{d.state}</span>
+      </header>
+      {ctx.note && <div className="note">{ctx.note}</div>}
+      {running.map((e) => (
+        <div key={e.job_id} className="running" onClick={() => setJob(e.job_id)}>
+          <span className="live">●</span> <b>{e.data.role}</b> is working ({ago(e.ts)}) · watch live →
+        </div>
+      ))}
+      {job && <JobView id={job} onClose={() => setJob(null)} />}
+      <nav className="subnav inline">
+        <button className={view === "overview" ? "on" : ""} onClick={() => setView("overview")}>Overview</button>
+        <button className={view === "review" ? "on" : ""} onClick={() => setView("review")}>Code review</button>
+        <button className={view === "findings" ? "on" : ""} onClick={() => setView("findings")}>Findings</button>
+      </nav>
+      {view === "review" && <ReviewView issueKey={d.key} />}
+      {view === "findings" && <Findings issueKey={d.key} />}
+      {view === "overview" && <>
+
+      <dl className="facts">
+        <dt>Issue</dt><dd><Link url={issue.url} /></dd>
+        <dt>Pull request</dt><dd>{ctx.pr ? <Link url={ctx.pr.url} /> : <span className="muted">not yet</span>}</dd>
+        <dt>Repo</dt><dd>{ctx.repo ?? <span className="muted">not chosen</span>}</dd>
+        <dt>Branch</dt><dd><code>{ctx.branch ?? "–"}</code></dd>
+        <dt>Worktree</dt><dd><code>{ctx.worktree ?? "–"}</code></dd>
+        {d.prev_state && <><dt>Previous state</dt><dd>{d.prev_state}</dd></>}
+        <dt>Started</dt><dd>{time(d.created_at)}</dd>
+        <dt>Last change</dt><dd>{ago(d.updated_at)}</dd>
+        <dt>Agent cost</dt><dd>${d.cost_usd.toFixed(3)}</dd>
+        <dt>Tokens</dt>
+        <dd>
+          {num(d.tokens.total)}{" "}
+          <span className="muted">
+            (in {num(d.tokens.input)}, out {num(d.tokens.output)}, cache read {num(d.tokens.cache_read)},
+            cache write {num(d.tokens.cache_write)})
+          </span>
+        </dd>
+      </dl>
+
+      {issue.description && (
+        <section>
+          <h3>Description</h3>
+          <pre className="text">{issue.description}</pre>
+        </section>
+      )}
+      {ctx.acceptance?.length > 0 && (
+        <section>
+          <h3>Acceptance criteria</h3>
+          <ul>{ctx.acceptance.map((a: string, i: number) => <li key={i}>{a}</li>)}</ul>
+        </section>
+      )}
+      {ctx.answers?.length > 0 && (
+        <section>
+          <h3>Your answers</h3>
+          <ul>{ctx.answers.map((a: string, i: number) => <li key={i}>{a}</li>)}</ul>
+        </section>
+      )}
+      {ctx.plan && (
+        <section>
+          <h3>Plan <span className="muted">({ctx.plan.size})</span></h3>
+          <p>{ctx.plan.approach}</p>
+          <ol className="chunks">
+            {chunks.map((c, i) => {
+              const status = i < ctx.chunk_idx ? "done" : i === ctx.chunk_idx && d.state === "CHUNKS" ? "active" : "todo";
+              return (
+                <li key={c.id} className={`chunk c-${status}`}>
+                  <b>{c.title}</b>{" "}
+                  <span className="muted">
+                    {status === "active" ? `in progress: ${ctx.chunk_step || "starting"}` : status}
+                  </span>
+                  <p className="muted">{c.spec}</p>
+                </li>
+              );
+            })}
+          </ol>
+        </section>
+      )}
+
+      <section>
+        <h3>Timeline <span className="muted small">click a job for its transcript, input and output</span></h3>
+        <ul className="timeline">
+          {d.events.filter((e) => e.kind !== "job_started" || !finished.has(e.job_id)).map((e, i) => (
+            <TimelineRow key={i} e={e} onOpen={setJob} />
+          ))}
+        </ul>
+      </section>
+      </>}
+    </div>
+  );
+}
+
+function TimelineRow({ e, onOpen }: { e: Event; onOpen: (id: string) => void }) {
+  const x = e.data ?? {};
+  let text: React.ReactNode;
+  switch (e.kind) {
+    case "state":
+      text = <><b>{x.from} → {x.to}</b>{x.note && <span className="muted"> {x.note}</span>}</>;
+      break;
+    case "job_started":
+      text = <span className="muted">{x.role} running ({x.credential})</span>;
+      break;
+    case "job_finished": {
+      const out = x.output ?? {};
+      text = (
+        <>
+          <b>{x.role}</b> {x.error ? <span className="error">{x.error}</span> : out.status}
+          <span className="muted">
+            {" "}${(x.cost_usd ?? 0).toFixed(4)}
+            {x.tokens && ` · ${num(x.tokens.input + x.tokens.output + x.tokens.cache_read + x.tokens.cache_write)} tokens (out ${num(x.tokens.output)})`}
+          </span>
+          {out.summary && <div className="muted">{out.summary}</div>}
+        </>
+      );
+      break;
+    }
+    case "gate":
+      text = <>gate <b>{x.name}</b> {x.ok ? "✓" : <span className="error">failed</span>}</>;
+      break;
+    case "pr":
+      text = <>PR <Link url={x.url} /> {x.draft && <span className="muted">(draft)</span>}</>;
+      break;
+    case "inbox":
+      text = <>inbox: {x.title}</>;
+      break;
+    case "review":
+      text = <>your review: <b>{x.verdict === "approve" ? "approved" : "changes requested"}</b>
+        {x.comments?.length > 0 && <span className="muted"> ({x.comments.length} comments)</span>}</>;
+      break;
+    default:
+      text = <>{e.kind}</>;
+  }
+  const clickable = e.job_id && (e.kind === "job_finished" || e.kind === "job_started");
+  return (
+    <li className={clickable ? "clickable" : ""} onClick={() => clickable && onOpen(e.job_id!)}>
+      <time title={time(e.ts)}>{new Date(e.ts * 1000).toLocaleTimeString()}</time>
+      <div>{text}</div>
+    </li>
+  );
+}

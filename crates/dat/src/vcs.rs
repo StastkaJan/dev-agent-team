@@ -1,6 +1,7 @@
 //! Pull requests and CI status: Bitbucket Cloud, and `local` for tests.
 
 use crate::profile::Repo;
+use crate::git;
 use crate::tracker::{env_file, Comment};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -23,7 +24,8 @@ pub enum Ci {
 }
 
 pub enum Vcs {
-    Bitbucket { http: reqwest::Client, email: String, token: String },
+    /// `auth: None` → requests go through the `bkt` CLI and its login.
+    Bitbucket { http: reqwest::Client, auth: Option<(String, String)> },
     Local { dir: PathBuf },
 }
 
@@ -34,19 +36,25 @@ impl Vcs {
         match repo.vcs.as_str() {
             "local" => Ok(Vcs::Local { dir: root.join("data/local/prs") }),
             "bitbucket" => {
-                let env = env_file(&root.join("secrets/bitbucket.env"))?;
-                let (Some(email), Some(token)) = (env.get("BITBUCKET_EMAIL"), env.get("BITBUCKET_TOKEN"))
-                else {
-                    bail!("secrets/bitbucket.env needs BITBUCKET_EMAIL and BITBUCKET_TOKEN");
+                let path = root.join("secrets/bitbucket.env");
+                let auth = if path.exists() {
+                    let env = env_file(&path)?;
+                    let (Some(email), Some(token)) = (env.get("BITBUCKET_EMAIL"), env.get("BITBUCKET_TOKEN")) else {
+                        bail!("secrets/bitbucket.env needs BITBUCKET_EMAIL and BITBUCKET_TOKEN");
+                    };
+                    Some((email.clone(), token.clone()))
+                } else {
+                    None
                 };
-                Ok(Vcs::Bitbucket { http: reqwest::Client::new(), email: email.clone(), token: token.clone() })
+                Ok(Vcs::Bitbucket { http: reqwest::Client::new(), auth })
             }
             other => bail!("unknown vcs {other}"),
         }
     }
 
     async fn bb(&self, method: reqwest::Method, url: String, body: Option<Value>) -> Result<Value> {
-        let Vcs::Bitbucket { http, email, token } = self else { unreachable!() };
+        let Vcs::Bitbucket { http, auth } = self else { unreachable!() };
+        let Some((email, token)) = auth else { return bkt(method, &url, body).await };
         let mut req = http.request(method, url).basic_auth(email, Some(token));
         if let Some(b) = body {
             req = req.json(&b);
@@ -64,6 +72,17 @@ impl Vcs {
         dir.join(name).join(format!("{id}.json"))
     }
 
+    /// Review page for a sandbox PR (`local://<repo>/pr/<id>` opens this file).
+    fn write_local_page(dir: &Path, repo: &Repo, name: &str, id: u64, rec: &Value) -> Result<()> {
+        let branch = rec["branch"].as_str().unwrap_or_default();
+        let diff = repo
+            .source_path()
+            .and_then(|src| git::diff_refs(&src, &repo.base, branch).ok())
+            .unwrap_or_default();
+        std::fs::write(dir.join(name).join(format!("{id}.html")), local_page(name, id, rec, &diff))?;
+        Ok(())
+    }
+
     pub async fn create_pr(
         &self,
         repo: &Repo,
@@ -76,11 +95,16 @@ impl Vcs {
         match self {
             Vcs::Local { dir } => {
                 std::fs::create_dir_all(dir.join(name))?;
-                let id = std::fs::read_dir(dir.join(name))?.count() as u64 + 1;
+                let id = std::fs::read_dir(dir.join(name))?
+                    .filter_map(|e| e.ok()?.path().file_stem()?.to_str()?.parse::<u64>().ok())
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
                 let pr = Pr { id, url: format!("local://{name}/pr/{id}") };
                 let rec = json!({"pr": pr, "branch": branch, "title": title, "body": body,
                     "draft": draft, "state": "OPEN"});
                 std::fs::write(Self::local_pr(dir, name, id), serde_json::to_vec_pretty(&rec)?)?;
+                Self::write_local_page(dir, repo, name, id, &rec)?;
                 Ok(pr)
             }
             Vcs::Bitbucket { .. } => {
@@ -110,6 +134,7 @@ impl Vcs {
                 rec["body"] = body.into();
                 rec["draft"] = draft.into();
                 std::fs::write(path, serde_json::to_vec_pretty(&rec)?)?;
+                Self::write_local_page(dir, repo, name, id, &rec)?;
                 Ok(())
             }
             Vcs::Bitbucket { .. } => {
@@ -158,6 +183,8 @@ impl Vcs {
                         id: c["id"].to_string(),
                         by_me: false,
                         body: c["content"]["raw"].as_str().unwrap_or_default().to_string(),
+                        author: c["user"]["display_name"].as_str().unwrap_or_default().to_string(),
+                        created: c["created_on"].as_str().unwrap_or_default().to_string(),
                     })
                     .collect())
             }
@@ -176,6 +203,202 @@ impl Vcs {
             }
         }
     }
+
+    // ---------- review track (§3.5): PRs by others ----------
+
+    /// Open PRs in this repo where I'm a reviewer.
+    pub async fn review_requests(&self, repo: &Repo, name: &str) -> Result<Vec<PrInfo>> {
+        match self {
+            Vcs::Local { dir } => {
+                let Ok(entries) = std::fs::read_dir(dir.join(name)) else { return Ok(vec![]) };
+                let mut out = vec![];
+                for e in entries.flatten() {
+                    let p = e.path();
+                    if p.extension().is_some_and(|x| x == "json") {
+                        let rec: Value = serde_json::from_slice(&std::fs::read(&p)?)?;
+                        let mine = rec["reviewers"].as_array().is_some_and(|r| r.iter().any(|x| x == "me"));
+                        if mine && rec["state"].as_str().unwrap_or("OPEN") == "OPEN" {
+                            out.push(local_info(repo, &rec)?);
+                        }
+                    }
+                }
+                out.sort_by_key(|p| p.id);
+                Ok(out)
+            }
+            Vcs::Bitbucket { .. } => {
+                let me = self.bb(reqwest::Method::GET, "https://api.bitbucket.org/2.0/user".into(), None).await?;
+                let uuid = me["uuid"].as_str().context("bitbucket user uuid")?;
+                let url = reqwest::Url::parse_with_params(
+                    &format!("{API}/{}/{name}/pullrequests", repo.workspace),
+                    &[("q", format!("reviewers.uuid=\"{uuid}\" AND state=\"OPEN\"")), ("pagelen", "50".into())],
+                )?;
+                let v = self.bb(reqwest::Method::GET, url.to_string(), None).await?;
+                Ok(v["values"].as_array().into_iter().flatten().map(bb_info).collect())
+            }
+        }
+    }
+
+    pub async fn pr_info(&self, repo: &Repo, name: &str, id: u64) -> Result<PrInfo> {
+        match self {
+            Vcs::Local { dir } => local_info(repo, &serde_json::from_slice(&std::fs::read(Self::local_pr(dir, name, id))?)?),
+            Vcs::Bitbucket { .. } => {
+                let url = format!("{API}/{}/{name}/pullrequests/{id}", repo.workspace);
+                Ok(bb_info(&self.bb(reqwest::Method::GET, url, None).await?))
+            }
+        }
+    }
+
+    /// Inline comment on the new side of the diff; `line: None` = file-level.
+    pub async fn post_comment(&self, repo: &Repo, name: &str, id: u64, file: &str, line: Option<u64>, text: &str) -> Result<()> {
+        match self {
+            Vcs::Local { dir } => {
+                use std::io::Write;
+                let mut f = std::fs::OpenOptions::new().create(true).append(true)
+                    .open(dir.join(name).join(format!("{id}.review.jsonl")))?;
+                writeln!(f, "{}", json!({"file": file, "line": line, "text": text}))?;
+                Ok(())
+            }
+            Vcs::Bitbucket { .. } => {
+                let mut inline = json!({"path": file});
+                if let Some(l) = line {
+                    inline["to"] = l.into();
+                }
+                let url = format!("{API}/{}/{name}/pullrequests/{id}/comments", repo.workspace);
+                self.bb(reqwest::Method::POST, url, Some(json!({"content": {"raw": text}, "inline": inline}))).await?;
+                Ok(())
+            }
+        }
+    }
+
+    /// `approve` | `request_changes`.
+    pub async fn set_review(&self, repo: &Repo, name: &str, id: u64, verdict: &str) -> Result<()> {
+        match self {
+            Vcs::Local { dir } => {
+                let path = Self::local_pr(dir, name, id);
+                let mut rec: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+                rec["my_review"] = verdict.into();
+                std::fs::write(path, serde_json::to_vec_pretty(&rec)?)?;
+                Ok(())
+            }
+            Vcs::Bitbucket { .. } => {
+                let action = match verdict {
+                    "approve" => "approve",
+                    "request_changes" => "request-changes",
+                    other => bail!("unknown verdict {other}"),
+                };
+                let url = format!("{API}/{}/{name}/pullrequests/{id}/{action}", repo.workspace);
+                self.bb(reqwest::Method::POST, url, None).await?;
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PrInfo {
+    pub id: u64,
+    pub url: String,
+    pub title: String,
+    pub description: String,
+    pub author: String,
+    pub branch: String,
+    pub dest: String,
+    /// Head commit; Bitbucket gives a 12-char prefix.
+    pub head: String,
+    /// OPEN | MERGED | DECLINED | SUPERSEDED
+    pub state: String,
+}
+
+fn bb_info(v: &Value) -> PrInfo {
+    let s = |p: &str| v.pointer(p).and_then(Value::as_str).unwrap_or_default().to_string();
+    PrInfo {
+        id: v["id"].as_u64().unwrap_or_default(),
+        url: s("/links/html/href"),
+        title: s("/title"),
+        description: s("/description"),
+        author: s("/author/display_name"),
+        branch: s("/source/branch/name"),
+        dest: s("/destination/branch/name"),
+        head: s("/source/commit/hash"),
+        state: s("/state"),
+    }
+}
+
+/// Sandbox PR record → info; head read from the source checkout.
+fn local_info(repo: &Repo, rec: &Value) -> Result<PrInfo> {
+    let s = |k: &str| rec[k].as_str().unwrap_or_default().to_string();
+    let branch = s("branch");
+    let head = match repo.source_path() {
+        Some(src) => git::rev_parse(&src, &branch).unwrap_or_default(),
+        None => String::new(),
+    };
+    Ok(PrInfo {
+        id: rec["pr"]["id"].as_u64().context("pr.id")?,
+        url: rec["pr"]["url"].as_str().unwrap_or_default().to_string(),
+        title: s("title"),
+        description: s("body"),
+        author: s("author"),
+        dest: rec["dest"].as_str().unwrap_or(&repo.base).to_string(),
+        branch,
+        head,
+        state: rec["state"].as_str().unwrap_or("OPEN").to_string(),
+    })
+}
+
+/// Same request through `bkt api` (uses the CLI's own Bitbucket login).
+async fn bkt(method: reqwest::Method, url: &str, body: Option<Value>) -> Result<Value> {
+    let u = reqwest::Url::parse(url)?;
+    let mut cmd = tokio::process::Command::new("bkt");
+    cmd.args(["api", u.path(), "-X", method.as_str()]);
+    for (k, v) in u.query_pairs() {
+        cmd.arg("-P").arg(format!("{k}={v}"));
+    }
+    if let Some(b) = body {
+        cmd.arg("-d").arg(b.to_string());
+    }
+    let out = cmd.output().await.context("running bkt (install it or add secrets/bitbucket.env)")?;
+    if !out.status.success() {
+        bail!("bkt api {}: {}", u.path(), String::from_utf8_lossy(&out.stderr).trim().chars().take(300).collect::<String>());
+    }
+    let text = String::from_utf8(out.stdout)?;
+    Ok(if text.trim().is_empty() { Value::Null } else { serde_json::from_str(&text)? })
+}
+
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn local_page(name: &str, id: u64, rec: &Value, diff: &str) -> String {
+    let text = |k: &str| esc(rec[k].as_str().unwrap_or_default());
+    let lines: String = diff
+        .lines()
+        .map(|l| {
+            let class = match l.chars().next() {
+                Some('+') if !l.starts_with("+++") => "add",
+                Some('-') if !l.starts_with("---") => "del",
+                Some('@') => "hunk",
+                _ if l.starts_with("diff ") => "file",
+                _ => "",
+            };
+            format!("<div class=\"{class}\">{}</div>", esc(l))
+        })
+        .collect();
+    format!(
+        r#"<!doctype html><meta charset="utf-8"><title>{name} PR {id}: {title}</title>
+<style>body{{font:14px/1.45 system-ui,sans-serif;max-width:1100px;margin:24px auto;padding:0 16px}}
+.meta{{color:#6b7486}}pre.body{{white-space:pre-wrap;background:#f6f7f9;padding:12px;border-radius:8px}}
+.diff{{font:12px/1.4 ui-monospace,monospace;border:1px solid #e1e4ea;border-radius:8px;overflow:auto}}
+.diff div{{white-space:pre;padding:0 8px}}.add{{background:#e6ffec}}.del{{background:#ffebe9}}
+.hunk{{color:#6b7486;background:#f6f8fa}}.file{{font-weight:600;background:#eef1f6;padding:4px 8px!important}}</style>
+<h1>{title}</h1>
+<p class="meta">{name} · PR {id} · branch <code>{branch}</code> · {state}{draft} · local sandbox PR</p>
+<pre class="body">{body}</pre><h2>Diff</h2><div class="diff">{lines}</div>"#,
+        title = text("title"),
+        branch = text("branch"),
+        state = text("state"),
+        draft = if rec["draft"] == true { " (draft)" } else { "" },
+        body = text("body"),
+    )
 }
 
 fn aggregate(statuses: &[Value]) -> Ci {
@@ -195,6 +418,27 @@ fn aggregate(statuses: &[Value]) -> Ci {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn local_pr_ids_ignore_review_pages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vcs = Vcs::Local { dir: tmp.path().to_path_buf() };
+        let repo: Repo = serde_yaml::from_str("vcs: local").unwrap();
+        let a = vcs.create_pr(&repo, "calc", "b1", "t", "", false).await.unwrap();
+        let b = vcs.create_pr(&repo, "calc", "b2", "t", "", false).await.unwrap();
+        assert_eq!((a.id, b.id), (1, 2));
+        assert!(tmp.path().join("calc/1.html").exists());
+    }
+
+    #[test]
+    fn local_page_escapes_and_colours() {
+        let rec = json!({"title": "Add <b>", "branch": "e2e-X", "state": "OPEN", "draft": true, "body": "a & b"});
+        let html = local_page("calc", 3, &rec, "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new <i>");
+        assert!(html.contains("Add &lt;b&gt;") && html.contains("a &amp; b") && html.contains("(draft)"));
+        assert!(html.contains(r#"<div class="add">+new &lt;i&gt;</div>"#));
+        assert!(html.contains(r#"<div class="del">-old</div>"#));
+        assert!(html.contains(r#"<div class="">+++ b/x</div>"#));
+    }
 
     #[test]
     fn ci_aggregation() {

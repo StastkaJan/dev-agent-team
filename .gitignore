@@ -2,3 +2,6 @@ config/credentials.yaml
 data/
 secrets/
 target/
+app/node_modules/
+app/dist/
+app/data/

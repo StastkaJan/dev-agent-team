@@ -1,0 +1,34 @@
+---
+name: dat-sandbox-e2e
+description: Run a cheap end-to-end check of dev-agent-team flows (issue track or PR review track) on the local sandbox (profile e2e, local tracker + local VCS, Haiku). Use after changing flow.rs/review.rs, prompts or schemas.
+---
+
+# Sandbox E2E for dev-agent-team
+
+All commands from the repo root. Profile via env, never edit `config/active_profile`:
+`DAT_PROFILE=e2e`. Sandbox repo: `data/sandbox/calc`; tickets `data/local/issues/*.yaml`;
+PR records `data/local/prs/calc/<id>.json`.
+
+## Review track (§3.5)
+1. Colleague PR: in `data/sandbox/calc` create a branch from master with planted
+   bugs, commit as another user (`git -c user.name=Colleague ...`), switch back to master.
+2. Ticket `data/local/issues/CALC-<n>.yaml` with acceptance criteria (key in branch name).
+3. PR record `data/local/prs/calc/<id>.json`: `pr: {id, url: local://calc/pr/<id>}`,
+   `title`, `body`, `branch`, `author`, `reviewers: ["me"]`, `state: OPEN`.
+4. `cargo build -q && DAT_PROFILE=e2e target/debug/dat review-requests` → listed.
+5. `DAT_PROFILE=e2e target/debug/dat review calc <id>`, then serve in background:
+   `(DAT_PROFILE=e2e nohup target/debug/dat serve --model haiku > data/e2e-review.log 2>&1 &)`.
+6. Watch `events` / `issues.ctx.review` in `data/state.db` (python sqlite3; key `calc-pr<id>`):
+   `review_round` events, kept vs rejected, `duplicate_of`, `saturated`.
+7. Simulate the app's submit: insert an answered inbox row kind `review` with
+   `answer_json = {"verdict": ..., "comments": [{file, line, text, source?}]}`
+   (same as `submit_review` in app/src-tauri). Or `dat answer <pr_review id> post|skip`.
+   Check `data/local/prs/calc/<id>.review.jsonl` and `my_review` in the PR json.
+8. Incremental pass: commit on the PR branch, set `ctx.next_check = 0` for the
+   key (watch polls every 600 s), expect `pr_updated` → `review_pass incremental: true`.
+
+## Gotchas
+- Stopping serve: `pkill -f 'dat serve'` inside a Bash call kills that shell too
+  (its own command line matches). Use `pkill -x dat` (matches the process name only).
+- Haiku is lenient on severity; judge prompt quality on sonnet/opus before tuning hard.
+- The state DB is shared with other profiles' issues; old e2e issues in PR_MONITOR just poll.

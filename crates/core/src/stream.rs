@@ -37,6 +37,31 @@ pub struct RateLimitInfo {
     pub unified_windows: Windows,
 }
 
+/// Token counts of a whole run, summed over all models it used.
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize)]
+pub struct Tokens {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+}
+
+impl Tokens {
+    pub fn total(&self) -> u64 {
+        self.input + self.output + self.cache_read + self.cache_write
+    }
+}
+
+fn tokens(model_usage: &serde_json::Value) -> Tokens {
+    let n = |m: &serde_json::Value, k: &str| m[k].as_u64().unwrap_or(0);
+    model_usage.as_object().into_iter().flat_map(|o| o.values()).fold(Tokens::default(), |t, m| Tokens {
+        input: t.input + n(m, "inputTokens"),
+        output: t.output + n(m, "outputTokens"),
+        cache_read: t.cache_read + n(m, "cacheReadInputTokens"),
+        cache_write: t.cache_write + n(m, "cacheCreationInputTokens"),
+    })
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Signal {
     RateLimit(RateLimitInfo),
@@ -50,6 +75,7 @@ pub enum Signal {
         /// Present when the run used `--json-schema`.
         structured_output: Option<serde_json::Value>,
         text: Option<String>,
+        tokens: Tokens,
     },
     Other,
 }
@@ -69,6 +95,8 @@ struct Raw {
     total_cost_usd: Option<f64>,
     structured_output: Option<serde_json::Value>,
     result: Option<String>,
+    #[serde(default, rename = "modelUsage")]
+    model_usage: serde_json::Value,
 }
 
 pub fn parse_line(line: &str) -> Signal {
@@ -88,6 +116,7 @@ pub fn parse_line(line: &str) -> Signal {
             cost_usd: raw.total_cost_usd.unwrap_or(0.0),
             structured_output: raw.structured_output,
             text: raw.result,
+            tokens: tokens(&raw.model_usage),
         },
         _ => Signal::Other,
     }

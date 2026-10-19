@@ -14,5 +14,8 @@ Plan rules:
 - For each chunk give a precise `spec` (what to change, where, constraints) and
   `acceptance` (behaviour the tests must prove). Set `tests: false` only for
   changes that cannot be tested meaningfully (docs, config); say why in spec.
+- Set `refactor: true` for chunks that must not change behaviour (extracting a
+  helper, renaming, restructuring). Their tests guard existing behaviour and
+  pass before the change; for behaviour changes new tests must fail first.
 - `size`: `big` if the change is risky, cross-cutting, or touches public APIs/
   schemas; else `small`.

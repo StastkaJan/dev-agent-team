@@ -1,0 +1,640 @@
+//! Review track (ARCHITECTURE.md §3.5): someone else's PR where I'm a reviewer.
+//! REVIEW_CONTEXT → REVIEW_LOOP (rounds until a round finds nothing new) →
+//! MY_REVIEW → REVIEW_WATCH. Nothing reaches the VCS until I submit in the app.
+
+use crate::flow::{App, Ctx, PR_CHECK_SECS};
+use crate::tracker::Issue;
+use crate::vcs::{Ci, Pr, PrInfo, Vcs};
+use crate::{db, git};
+use anyhow::{bail, Context, Result};
+use dat_core::model::IssueState;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+/// Round 1: independent passes, one lens each, none sees the others' findings.
+const LENSES: &[(&str, &str)] = &[
+    ("correctness", "Bugs in the changed code: wrong logic, off-by-one, null/undefined, error \
+      paths, async ordering and races, wrong types or units. Trace each changed path end to end."),
+    ("blast_radius", "Everything outside the diff that the change affects: grep every caller and \
+      user of each changed function, export, config key, event name, CSS class, DB column. Sibling \
+      code paths that should have changed too but didn't. Backward compatibility."),
+    ("ticket_fit", "Does the PR do what the ticket (or the PR description, when there is no \
+      ticket) asks? Each acceptance criterion met? Anything missing, half done, or out of scope? \
+      Do the tests cover the new behaviour?"),
+    ("simplicity", "Duplicated logic, existing helpers in this repo that should be reused, \
+      unnecessary abstraction, dead code, misleading names. Only what a senior reviewer would \
+      actually ask to change."),
+];
+const SECURITY: (&str, &str) = ("security", "Injection (HTML, URL, SQL, shell), XSS, postMessage \
+    origin checks, CSP, secrets in code, authorization, unsafe deserialization, cookies/storage.");
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Review {
+    pub info: PrInfo,
+    /// Full sha under review and its merge base with the destination.
+    pub head: String,
+    pub merge_base: String,
+    /// Head I reviewed last time: this pass only looks at commits since then.
+    pub since: Option<String>,
+    pub last_reviewed: Option<String>,
+    pub ticket: Option<Issue>,
+    pub ci: String,
+    pub round: u32,
+    /// "" = reviewers running, "verify" = verifier on this round's candidates.
+    pub stage: String,
+    pub job_idx: usize,
+    pub candidates: Vec<Value>,
+    /// Verified, kept for my review (this pass).
+    pub findings: Vec<Value>,
+    pub rejected: Vec<Value>,
+    /// Comments posted in the previous pass; re-checked for fixes.
+    pub previous: Vec<Value>,
+    /// Changed files some reviewer actually opened (from transcripts).
+    pub read: BTreeSet<String>,
+    pub new_per_round: Vec<usize>,
+    pub unread: Vec<String>,
+    /// Stopped at max rounds while still finding things.
+    pub saturated: bool,
+    pub posted: Vec<Value>,
+}
+
+pub fn review_key(repo: &str, id: u64) -> String {
+    format!("{repo}-pr{id}")
+}
+
+/// Put a PR in front of the team; finished reviews start over.
+pub fn enqueue_review(c: &Connection, repo: &str, info: &PrInfo, via: &str) -> Result<String> {
+    let key = review_key(repo, info.id);
+    let state: Option<String> =
+        c.query_row("SELECT state FROM issues WHERE key = ?1", [&key], |r| r.get(0)).optional()?;
+    if let Some(s) = state.filter(|s| s != "DONE") {
+        bail!("{key} is already with the team ({s})");
+    }
+    let ctx = Ctx {
+        repo: Some(repo.into()),
+        review: Some(Review { info: info.clone(), ..Default::default() }),
+        ..Default::default()
+    };
+    c.execute(
+        "INSERT INTO issues (key, state, repo, content_hash, ctx, created_at, updated_at)
+         VALUES (?1, 'DETECTED', ?2, ?3, ?4, ?5, ?5)
+         ON CONFLICT(key) DO UPDATE SET state='DETECTED', prev_state=NULL, content_hash=?3, ctx=?4, updated_at=?5",
+        params![key, repo, info.head, serde_json::to_string(&ctx)?, db::now()],
+    )?;
+    db::event(c, Some(&key), None, "detected", &json!({"summary": info.title, "via": via, "url": info.url}))?;
+    Ok(key)
+}
+
+// ---------- pure helpers ----------
+
+/// First Jira-style key (PL-6481) in a branch name or title.
+pub fn ticket_key(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let alnum = |i: usize| b.get(i).is_some_and(|c| c.is_ascii_alphanumeric());
+    for i in 0..b.len() {
+        if !b[i].is_ascii_uppercase() || (i > 0 && alnum(i - 1)) {
+            continue;
+        }
+        let mut j = i;
+        while j < b.len() && (b[j].is_ascii_uppercase() || b[j].is_ascii_digit()) {
+            j += 1;
+        }
+        let mut k = j + 1;
+        while k < b.len() && b[k].is_ascii_digit() {
+            k += 1;
+        }
+        if j - i >= 2 && b.get(j) == Some(&b'-') && k > j + 1 && !alnum(k) {
+            return Some(s[i..k].to_string());
+        }
+    }
+    None
+}
+
+/// Lockfiles and build output: nobody reviews these.
+pub fn ignored(path: &str) -> bool {
+    const LOCKS: &[&str] = &["package-lock.json", "yarn.lock", "composer.lock", "pnpm-lock.yaml", "Cargo.lock"];
+    LOCKS.iter().any(|l| path.ends_with(l))
+        || path.contains(".min.")
+        || path.ends_with(".map")
+        || path.ends_with(".snap")
+        || path.starts_with("dist/")
+        || path.contains("/dist/")
+}
+
+/// New-side line numbers present in the diff, per file (where inline comments can go).
+pub fn new_side_lines(diff: &str) -> BTreeMap<String, BTreeSet<u64>> {
+    let mut out: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+    let mut file = String::new();
+    let mut n = 0u64;
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            file = rest.rsplit_once(" b/").map(|(_, f)| f.to_string()).unwrap_or_default();
+            out.entry(file.clone()).or_default();
+        } else if line.starts_with("+++") || line.starts_with("---") {
+        } else if let Some(h) = line.strip_prefix("@@ ") {
+            n = h.split(' ').nth(1).and_then(|p| p.trim_start_matches('+').split(',').next()?.parse().ok()).unwrap_or(0);
+        } else if line.starts_with('+') || line.starts_with(' ') {
+            out.entry(file.clone()).or_default().insert(n);
+            n += 1;
+        }
+    }
+    out
+}
+
+/// Diff adds code in an area the security lens should look at.
+pub fn security_relevant(diff: &str) -> bool {
+    const HINTS: &[&str] = &[
+        "postmessage", "innerhtml", "outerhtml", "eval(", "new function", "document.write", "cookie",
+        "localstorage", "sessionstorage", "iframe", "content-security-policy", "csp", "password", "token",
+        "secret", "auth", "select ", "insert into", "update ", "delete from", "exec(", "child_process",
+        "unserialize", "deserialize", "redirect", "window.location", "file_get_contents",
+    ];
+    diff.lines()
+        .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
+        .any(|l| {
+            let l = l.to_lowercase();
+            HINTS.iter().any(|h| l.contains(h))
+        })
+}
+
+/// Files a job opened with Read (repo-relative), from its stream transcript.
+pub fn files_read(stream: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for line in stream.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        for c in v["message"]["content"].as_array().into_iter().flatten() {
+            if c["type"] == "tool_use" && c["name"] == "Read" {
+                if let Some(p) = c["input"]["file_path"].as_str() {
+                    out.insert(p.trim_start_matches("/work/").to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// After a round: Some(saturated) when the loop stops, None to run another round.
+pub fn stop_after(round: u32, min: u32, max: u32, new: usize, unread: usize) -> Option<bool> {
+    let quiet = new == 0 && unread == 0;
+    if round >= min && quiet {
+        Some(false)
+    } else if round >= max {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+fn same_claim(a: &Value, b: &Value) -> bool {
+    let norm = |v: &Value| v["claim"].as_str().unwrap_or("").trim().to_lowercase();
+    a["file"] == b["file"] && norm(a) == norm(b)
+}
+
+fn brief(f: &Value) -> Value {
+    json!({"id": f["id"], "file": f["file"], "line": f["line"], "severity": f["severity"],
+           "claim": f["claim"], "reason": f["reason"]})
+}
+
+fn blocks(f: &Value) -> bool {
+    f["severity"] != "nit"
+}
+
+impl App {
+    fn rv(ctx: &mut Ctx) -> Result<&mut Review> {
+        ctx.review.as_mut().context("not a review")
+    }
+
+    fn pr_json(r: &Review) -> Value {
+        json!({"title": r.info.title, "description": r.info.description, "author": r.info.author,
+               "branch": r.info.branch, "dest": r.info.dest, "url": r.info.url})
+    }
+
+    fn ticket_json(r: &Review) -> Value {
+        r.ticket.as_ref().map_or(Value::Null, |t| json!({"key": t.key, "summary": t.summary,
+            "description": t.description, "url": t.url}))
+    }
+
+    pub(crate) async fn review_context(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
+        let repo = self.repo(ctx)?.clone();
+        let name = ctx.repo.clone().unwrap_or_default();
+        let vcs = Vcs::for_repo(&self.root, &repo)?;
+        let mut r = ctx.review.clone().context("not a review")?;
+        let info = vcs.pr_info(&repo, &name, r.info.id).await?;
+        if info.state != "OPEN" {
+            ctx.note = Some(format!("PR is {}", info.state));
+            return Ok(IssueState::Done);
+        }
+        let source = repo.source_path().context("repo has no `source` checkout in repos.yaml")?;
+        let wt = self.root.join("data/worktrees").join(key);
+        let (head, base) = git::checkout_pr(&source, &wt, &info.branch, &info.dest)?;
+        r.since = r.last_reviewed.clone().filter(|s| *s != head && git::is_ancestor(&source, s, &head));
+        r.info = info;
+        if r.ticket.is_none() {
+            if let Some(k) = ticket_key(&r.info.branch).or_else(|| ticket_key(&r.info.title)) {
+                r.ticket = self.tracker.get(&k).await.ok();
+            }
+        }
+        r.ci = match vcs.ci(&repo, &name, &head).await? {
+            Ci::Success => "green".into(),
+            Ci::Pending => "running".into(),
+            Ci::None => "no status".into(),
+            Ci::Failed { url } => format!("failed: {url}"),
+        };
+        if !r.posted.is_empty() {
+            r.previous = std::mem::take(&mut r.posted);
+        }
+        r.head = head;
+        r.merge_base = base.clone();
+        r.round = 0;
+        r.stage.clear();
+        r.job_idx = 0;
+        r.saturated = false;
+        r.candidates.clear();
+        r.findings.clear();
+        r.rejected.clear();
+        r.read.clear();
+        r.new_per_round.clear();
+        r.unread.clear();
+        ctx.worktree = Some(wt);
+        ctx.base_sha = Some(base);
+        ctx.pr = Some(Pr { id: r.info.id, url: r.info.url.clone() });
+        ctx.pr_body = Some(r.info.description.clone());
+        self.event(key, "review_pass", json!({"head": r.head, "incremental": r.since.is_some(), "ci": r.ci}))?;
+        ctx.review = Some(r);
+        Ok(IssueState::ReviewLoop)
+    }
+
+    /// Rounds of review → verify until a round adds nothing and every changed
+    /// file was opened (§3.5 stop rule). Progress is saved after every job.
+    pub(crate) async fn review_loop_rounds(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
+        let rules = self.profile.review.clone();
+        let wt = Self::wt(ctx)?;
+        loop {
+            let r = Self::rv(ctx)?.clone();
+            let base = r.since.clone().unwrap_or(r.merge_base.clone());
+            let diff = git::diff(&wt, &base, false)?;
+            let mut changed: Vec<String> =
+                git::changed_files(&wt, &base)?.into_iter().filter(|f| !ignored(f)).collect();
+
+            if r.stage == "verify" {
+                self.verify_round(key, ctx, &diff).await?;
+                let r = Self::rv(ctx)?;
+                let new = r.new_per_round.last().copied().unwrap_or(0);
+                r.unread = changed.iter().filter(|f| !r.read.contains(*f)).cloned().collect();
+                r.round += 1;
+                r.stage.clear();
+                r.job_idx = 0;
+                let stop = stop_after(r.round, rules.min_rounds, rules.max_rounds, new, r.unread.len());
+                let event = json!({"round": r.round, "new": new, "unread": r.unread, "kept": r.findings.len()});
+                self.event(key, "review_round", event)?;
+                if let Some(saturated) = stop {
+                    Self::rv(ctx)?.saturated = saturated;
+                    return self.draft_ready(key, ctx);
+                }
+                self.save_ctx(key, ctx)?;
+                continue;
+            }
+
+            let mut jobs: Vec<(&str, &str, &str)> = vec![];
+            if r.round == 0 {
+                jobs.extend(LENSES.iter().map(|(l, f)| ("code_reviewer", *l, *f)));
+                if security_relevant(&diff) {
+                    jobs.push(("code_reviewer", SECURITY.0, SECURITY.1));
+                }
+            } else {
+                jobs.push(("gap_hunter", "gaps", "Whatever the earlier rounds missed."));
+            }
+            if !changed.is_empty() {
+                let n = changed.len();
+                changed.rotate_left(r.round as usize % n); // a different reading order each round
+            }
+            for (i, (role, lens, focus)) in jobs.iter().enumerate().skip(r.job_idx) {
+                let later = r.round > 0;
+                let input = json!({
+                    "lens": lens, "focus": focus, "pr": Self::pr_json(&r), "ticket": Self::ticket_json(&r),
+                    "ci": r.ci, "diff": diff, "changed_files": changed, "incremental": r.since.is_some(),
+                    "previous": r.previous,
+                    "known": if later { r.findings.iter().map(brief).collect() } else { vec![] },
+                    "rejected": if later { r.rejected.iter().map(brief).collect() } else { vec![] },
+                    "unread_files": if later { r.unread.clone() } else { vec![] },
+                });
+                let out = self.agent(key, ctx, role, input).await?;
+                let stream = out["_job"].as_str().map(|j| self.root.join("data/jobs").join(j).join("stream.jsonl"));
+                let read = stream.and_then(|p| std::fs::read_to_string(p).ok()).map(|s| files_read(&s)).unwrap_or_default();
+                let rv = Self::rv(ctx)?;
+                for mut f in out["payload"]["findings"].as_array().cloned().unwrap_or_default() {
+                    f["source"] = json!(lens);
+                    f["round"] = json!(rv.round);
+                    rv.candidates.push(f);
+                }
+                rv.read.extend(read);
+                rv.job_idx = i + 1;
+                self.save_ctx(key, ctx)?;
+            }
+            Self::rv(ctx)?.stage = "verify".into();
+            self.save_ctx(key, ctx)?;
+        }
+    }
+
+    /// Each candidate in a fresh verifier context (real / relevant / important).
+    async fn verify_round(&self, key: &str, ctx: &mut Ctx, diff: &str) -> Result<()> {
+        let anchors = new_side_lines(diff);
+        let max_nits = self.profile.review.max_nits;
+        {
+            let r = Self::rv(ctx)?;
+            while r.new_per_round.len() <= r.round as usize {
+                r.new_per_round.push(0);
+            }
+        }
+        loop {
+            let r = Self::rv(ctx)?.clone();
+            let Some(c) = r.candidates.first().cloned() else { return Ok(()) };
+            if r.findings.iter().chain(&r.rejected).any(|k| same_claim(k, &c)) {
+                Self::rv(ctx)?.candidates.remove(0);
+                self.save_ctx(key, ctx)?;
+                continue;
+            }
+            let fid = format!("r{}-{}", r.round + 1, r.findings.len() + r.rejected.len() + 1);
+            let input = json!({
+                "finding": {"claim": c["claim"], "file": c["file"], "line": c["line"], "evidence": c["evidence"],
+                            "suggestion": c["suggestion"], "severity": c["severity"]},
+                "pr": Self::pr_json(&r), "ticket": Self::ticket_json(&r), "diff": diff,
+                "known": r.findings.iter().map(brief).collect::<Vec<_>>(),
+            });
+            let out = self.agent(key, ctx, "verifier", input).await?;
+            let v = &out["payload"];
+            let mut f = c.clone();
+            f["id"] = json!(fid);
+            f["severity"] = v["severity"].clone();
+            f["verdict"] = v.clone();
+            f["reason"] = v["reason"].clone();
+            if let Some(file) = v["file"].as_str().filter(|s| !s.is_empty()) {
+                f["file"] = json!(file);
+                f["line"] = v["line"].clone();
+            }
+            let r = Self::rv(ctx)?;
+            let nits = r.findings.iter().filter(|x| !blocks(x)).count();
+            let dup = v["duplicate_of"].as_str().is_some_and(|d| !d.is_empty());
+            let mut keep = v["real"] == true && v["relevant"] == true && !dup;
+            if keep && !blocks(&f) && nits >= max_nits {
+                keep = false;
+                f["reason"] = json!(format!("nit over the cap of {max_nits}"));
+            }
+            let file = f["file"].as_str().unwrap_or_default().to_string();
+            f["anchor"] = json!(match anchors.get(&file) {
+                None => "outside_diff",
+                Some(lines) if f["line"].as_u64().is_some_and(|l| lines.contains(&l)) => "line",
+                Some(_) => "file",
+            });
+            if keep {
+                f["comment"] = v["comment"].clone();
+                if blocks(&f) {
+                    *r.new_per_round.last_mut().unwrap() += 1;
+                }
+                r.findings.push(f.clone());
+            } else {
+                r.rejected.push(f.clone());
+            }
+            r.candidates.remove(0);
+            self.db(|c| {
+                c.execute(
+                    "INSERT OR REPLACE INTO findings (id, team_id, repo, source_role, json, verdict_real,
+                       verdict_relevant, verdict_severity, status) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![format!("{key}-{fid}"), key, ctx.repo, f["source"].as_str(), f.to_string(),
+                        v["real"] == true, v["relevant"] == true, f["severity"].as_str(),
+                        if keep { "draft" } else { "rejected" }],
+                )?;
+                Ok(())
+            })?;
+            self.save_ctx(key, ctx)?;
+        }
+    }
+
+    fn draft_ready(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
+        let r = Self::rv(ctx)?.clone();
+        let major = r.findings.iter().filter(|f| blocks(f)).count();
+        let mut summary = format!(
+            "{major} blocker/major + {} nit after {} rounds (new per round: {:?}); CI {}.",
+            r.findings.len() - major, r.round, r.new_per_round, r.ci
+        );
+        if r.saturated {
+            summary.push_str(" Still finding issues at the round cap: the PR probably needs rework.");
+        }
+        if !r.unread.is_empty() {
+            summary.push_str(&format!(" Never opened: {}.", r.unread.join(", ")));
+        }
+        let outside = r.findings.iter().filter(|f| f["anchor"] == "outside_diff").count();
+        if outside > 0 {
+            summary.push_str(&format!(" {outside} finding(s) point outside the diff and won't be posted inline."));
+        }
+        ctx.inbox = Some(self.inbox_add(key, "pr_review", &format!("{key}: review drafted — {}", r.info.title),
+            json!({"url": r.info.url, "summary": summary, "findings": r.findings,
+                   "how": "open the issue's Code review tab to edit and submit; `skip` = don't post"}))?);
+        Ok(IssueState::MyReview)
+    }
+
+    /// Waits for my review from the app; `post` / `skip` also work on the inbox card.
+    pub(crate) async fn my_review(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
+        if let Some(a) = ctx.inbox.as_deref().map(|id| self.inbox_answer(id)).transpose()?.flatten() {
+            ctx.inbox = None;
+            match a.trim() {
+                "skip" => return self.pass_done(key, ctx, "skipped"),
+                "post" => {
+                    let drafts: Vec<Value> = Self::rv(ctx)?.findings.iter()
+                        .map(|f| json!({"file": f["file"], "line": f["line"], "text": f["comment"], "source": "team"}))
+                        .collect();
+                    return self.post_review(key, ctx, "comment", &drafts).await;
+                }
+                _ => {}
+            }
+        }
+        let Some(review) = self.take_reviews(key)?.pop() else { return Ok(IssueState::MyReview) };
+        self.event(key, "review", review.clone())?;
+        match review["verdict"].as_str().unwrap_or("") {
+            "skip" => self.pass_done(key, ctx, "skipped"),
+            v => {
+                let comments = review["comments"].as_array().cloned().unwrap_or_default();
+                self.post_review(key, ctx, v, &comments).await
+            }
+        }
+    }
+
+    /// Inline comments only (no summary comment); team-drafted ones carry the prefix.
+    async fn post_review(&self, key: &str, ctx: &mut Ctx, verdict: &str, comments: &[Value]) -> Result<IssueState> {
+        let repo = self.repo(ctx)?.clone();
+        let name = ctx.repo.clone().unwrap_or_default();
+        let vcs = Vcs::for_repo(&self.root, &repo)?;
+        let wt = Self::wt(ctx)?;
+        let r = Self::rv(ctx)?.clone();
+        let anchors = new_side_lines(&git::diff(&wt, &r.merge_base, false)?);
+        let prefix = &self.profile.review.comment_prefix;
+        let mut skipped = vec![];
+        for c in comments {
+            let file = c["file"].as_str().unwrap_or_default();
+            let body = c["text"].as_str().unwrap_or_default().trim();
+            let Some(lines) = anchors.get(file).filter(|_| !body.is_empty()) else {
+                skipped.push(c.clone());
+                continue;
+            };
+            let line = c["line"].as_u64().filter(|l| lines.contains(l));
+            let text = if c["source"] == "team" { format!("{prefix}{body}") } else { body.to_string() };
+            let rec = json!({"file": file, "line": line, "text": text});
+            if Self::rv(ctx)?.posted.contains(&rec) {
+                continue; // resumed after a crash mid-posting
+            }
+            vcs.post_comment(&repo, &name, r.info.id, file, line, &text).await?;
+            Self::rv(ctx)?.posted.push(rec);
+            self.save_ctx(key, ctx)?;
+        }
+        if matches!(verdict, "approve" | "request_changes") {
+            vcs.set_review(&repo, &name, r.info.id, verdict).await?;
+        }
+        self.event(key, "review_posted", json!({"verdict": verdict, "posted": Self::rv(ctx)?.posted.len(),
+            "skipped": skipped, "url": r.info.url}))?;
+        self.pass_done(key, ctx, verdict)
+    }
+
+    fn pass_done(&self, key: &str, ctx: &mut Ctx, how: &str) -> Result<IssueState> {
+        let r = Self::rv(ctx)?;
+        r.last_reviewed = Some(r.head.clone());
+        ctx.inbox = None; // the pr_review card closes with the state change
+        ctx.note = Some(format!("review {how}; watching for new commits"));
+        ctx.next_check = db::now() + PR_CHECK_SECS;
+        self.db(|c| {
+            c.execute("UPDATE findings SET status='closed' WHERE team_id=?1 AND status='draft'", [key])?;
+            Ok(())
+        })?;
+        Ok(IssueState::ReviewWatch)
+    }
+
+    /// New commits → another pass (incremental); merged/declined → done.
+    pub(crate) async fn review_watch(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
+        if db::now() < ctx.next_check {
+            return Ok(IssueState::ReviewWatch);
+        }
+        let repo = self.repo(ctx)?.clone();
+        let name = ctx.repo.clone().unwrap_or_default();
+        let r = Self::rv(ctx)?.clone();
+        let info = Vcs::for_repo(&self.root, &repo)?.pr_info(&repo, &name, r.info.id).await?;
+        ctx.next_check = db::now() + PR_CHECK_SECS;
+        if info.state != "OPEN" {
+            ctx.note = Some(format!("PR {}", info.state.to_lowercase()));
+            return Ok(IssueState::Done);
+        }
+        let last = r.last_reviewed.unwrap_or_default();
+        if !info.head.is_empty() && !last.starts_with(&info.head) {
+            self.event(key, "pr_updated", json!({"head": info.head}))?;
+            return Ok(IssueState::ReviewContext);
+        }
+        Ok(IssueState::ReviewWatch)
+    }
+
+    /// `review.auto`: every new review request goes to the team.
+    pub async fn poll_reviews(&self) -> Result<()> {
+        if !self.profile.review.auto {
+            return Ok(());
+        }
+        for (name, repo) in &self.profile.repos {
+            let reqs = match Vcs::for_repo(&self.root, repo) {
+                Ok(vcs) => vcs.review_requests(repo, name).await,
+                Err(e) => Err(e),
+            };
+            let reqs = match reqs {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("review requests {name}: {e:#}");
+                    continue;
+                }
+            };
+            for info in reqs {
+                let key = review_key(name, info.id);
+                let known = self.db(|c| {
+                    Ok(c.query_row("SELECT 1 FROM issues WHERE key = ?1", [&key], |_| Ok(())).optional()?.is_some())
+                })?;
+                if !known {
+                    self.db(|c| enqueue_review(c, name, &info, "auto"))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `dat review-requests`: open PRs where I'm a reviewer, across the profile's repos.
+pub async fn list_requests(root: &Path, profile: &crate::profile::Profile, conn: &Connection) -> Value {
+    let mut rows = vec![];
+    let mut errors = vec![];
+    for (name, repo) in &profile.repos {
+        let res = match Vcs::for_repo(root, repo) {
+            Ok(vcs) => vcs.review_requests(repo, name).await,
+            Err(e) => Err(e),
+        };
+        match res {
+            Ok(list) => {
+                for i in list {
+                    let key = review_key(name, i.id);
+                    let state: Option<String> = conn
+                        .query_row("SELECT state FROM issues WHERE key = ?1", [&key], |r| r.get(0))
+                        .optional()
+                        .ok()
+                        .flatten();
+                    rows.push(json!({"repo": name, "key": key, "team_state": state, "pr": i}));
+                }
+            }
+            Err(e) => errors.push(json!({"repo": name, "error": format!("{e:#}")})),
+        }
+    }
+    json!({"requests": rows, "errors": errors})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ticket_keys() {
+        assert_eq!(ticket_key("shelly-PL-6481").as_deref(), Some("PL-6481"));
+        assert_eq!(ticket_key("feature/AD-1814-gateway").as_deref(), Some("AD-1814"));
+        assert_eq!(ticket_key("AD-1814: port gateway").as_deref(), Some("AD-1814"));
+        assert_eq!(ticket_key("no key here, PL-x"), None);
+        // ponytail: key-shaped words match too; the tracker lookup just fails and is ignored.
+        assert_eq!(ticket_key("fix UTF-8 bug").as_deref(), Some("UTF-8"));
+    }
+
+    #[test]
+    fn diff_anchors() {
+        let d = "diff --git a/src/a.js b/src/a.js\n--- a/src/a.js\n+++ b/src/a.js\n@@ -10,3 +10,4 @@ fn\n ctx\n-old\n+new1\n+new2\n ctx2\n";
+        let m = new_side_lines(d);
+        assert_eq!(m["src/a.js"].iter().copied().collect::<Vec<_>>(), vec![10, 11, 12, 13]);
+    }
+
+    #[test]
+    fn coverage_from_transcript() {
+        let s = concat!(
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"/work/src/a.js"}}]}}"#, "\n",
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Grep","input":{"path":"/work/src/b.js"}}]}}"#, "\n",
+            "garbage\n"
+        );
+        assert_eq!(files_read(s).into_iter().collect::<Vec<_>>(), vec!["src/a.js"]);
+    }
+
+    #[test]
+    fn stop_rule() {
+        assert_eq!(stop_after(1, 2, 4, 0, 0), None); // always at least min rounds
+        assert_eq!(stop_after(2, 2, 4, 0, 0), Some(false));
+        assert_eq!(stop_after(2, 2, 4, 1, 0), None); // still finding
+        assert_eq!(stop_after(2, 2, 4, 0, 1), None); // a changed file nobody opened
+        assert_eq!(stop_after(4, 2, 4, 2, 0), Some(true)); // cap, saturated
+    }
+
+    #[test]
+    fn lockfiles_and_security_hints() {
+        assert!(ignored("app/package-lock.json") && ignored("dist/caroda.min.js") && !ignored("src/dist.ts"));
+        assert!(security_relevant("+++ b/x\n+window.addEventListener('message', e => el.innerHTML = e.data)"));
+        assert!(!security_relevant("-el.innerHTML = x\n+const y = 1"));
+    }
+}

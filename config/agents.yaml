@@ -26,6 +26,7 @@ agents:
     egress: [+registry.npmjs.org, +repo.packagist.org]
   chunk_reviewer: { model: sonnet }
   code_reviewer:  { model: opus }
+  gap_hunter:     { model: opus, output_schema: schemas/code_reviewer.json }
   verifier:       { model: sonnet, max_turns: 20 }
   qa:
     model: sonnet

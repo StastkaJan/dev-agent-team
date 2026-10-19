@@ -50,6 +50,10 @@
        },
        "tests": {
         "type": "boolean"
+       },
+       "refactor": {
+        "type": "boolean",
+        "description": "true when the chunk must not change behaviour (tests must pass before and after)"
        }
       },
       "required": [
@@ -60,7 +64,8 @@
        "files",
        "tests"
       ]
-     }
+     },
+     "minItems": 1
     },
     "risks": {
      "type": "array",
