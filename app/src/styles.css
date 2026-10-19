@@ -226,3 +226,16 @@ tr.total td { border-top: 2px solid var(--line); }
 .viz .dot { stroke: var(--panel); stroke-width: 2; pointer-events: none; }
 .subnav .sep { width: 1px; background: var(--line); margin: 0 4px; }
 .viz-tip div span { margin-left: auto; }
+.viz .sw-line.s1 { border-color: var(--series-1); }
+.viz .sw-line.s2 { border-color: var(--series-2); }
+.viz .sw-line.s3 { border-color: var(--series-3); }
+.viz .sw-line.s4 { border-color: var(--series-4); }
+.viz .sw-line.s5 { border-color: var(--series-5); }
+.viz .sw-line.s6 { border-color: var(--series-6); }
+.viz .sw-line.s7 { border-color: var(--series-7); }
+.viz .sw-line.s8 { border-color: var(--series-8); }
+.viz .sw-line { display: inline-block; width: 16px; height: 0; border-top: 2px solid; margin-right: 6px; vertical-align: 3px; }
+.viz .sw-line.dashed { border-top-style: dashed; }
+.viz .sw-line.ref { border-top: 1px solid var(--muted); }
+.viz .line.dashed { stroke-dasharray: 6 4; }
+.viz line.ref { stroke: var(--muted); stroke-width: 1; opacity: 0.6; }

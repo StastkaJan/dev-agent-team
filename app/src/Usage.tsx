@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { num } from "./util";
+import QuotaChart, { type QuotaSample } from "./QuotaChart";
 import UsageChart, { type Kind, type Metric, type UsagePoint } from "./UsageChart";
 
 interface ModelUsage {
@@ -24,6 +25,7 @@ export default function Usage() {
   const [range, setRange] = useState(7 * 86400);
   const [rows, setRows] = useState<ModelUsage[]>([]);
   const [points, setPoints] = useState<UsagePoint[]>([]);
+  const [quota, setQuota] = useState<QuotaSample[]>([]);
   const [metric, setMetric] = useState<Metric>("cost_usd");
   const [kind, setKind] = useState<Kind>(() => (localStorage.getItem("dat.usage.kind") as Kind) || "bars");
   const pickKind = (k: Kind) => { setKind(k); localStorage.setItem("dat.usage.kind", k); };
@@ -35,8 +37,9 @@ export default function Usage() {
       Promise.all([
         invoke<ModelUsage[]>("usage", { since }),
         invoke<UsagePoint[]>("usage_series", { since, bucket: bucketFor(range), offset: OFFSET }),
+        invoke<QuotaSample[]>("quota_series", { since }),
       ])
-        .then(([r, p]) => { setRows(r); setPoints(p); setError(null); })
+        .then(([r, p, q]) => { setRows(r); setPoints(p); setQuota(q); setError(null); })
         .catch((e) => setError(String(e)));
     };
     load();
@@ -59,6 +62,10 @@ export default function Usage() {
         </nav>
       </div>
       {error && <div className="error">{error}</div>}
+      <section className="chart-card">
+        <div className="toolbar"><h3>Subscription quota used</h3></div>
+        <QuotaChart samples={quota} start={range ? Math.floor(Date.now() / 1000) - range : 0} end={Math.floor(Date.now() / 1000)} />
+      </section>
       <section className="chart-card">
         <div className="toolbar">
           <h3>{metric === "cost_usd" ? "Cost" : "Tokens"} per {bucketFor(range) < 86400 ? "hour" : "day"} by model</h3>

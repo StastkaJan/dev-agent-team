@@ -31,6 +31,9 @@ CREATE TABLE IF NOT EXISTS credentials (
   id TEXT PRIMARY KEY, state TEXT NOT NULL DEFAULT 'available', exhausted_until INTEGER,
   window TEXT, five_hour REAL, seven_day REAL, last_used_at INTEGER,
   five_hour_reset INTEGER, seven_day_reset INTEGER, observed_at INTEGER);
+CREATE TABLE IF NOT EXISTS quota_samples (
+  ts INTEGER NOT NULL, credential_id TEXT NOT NULL, five_hour REAL, seven_day REAL,
+  five_hour_reset INTEGER, seven_day_reset INTEGER, PRIMARY KEY (credential_id, ts));
 CREATE TABLE IF NOT EXISTS seen (
   source TEXT, external_id TEXT, hash TEXT, PRIMARY KEY (source, external_id));
 "#;
@@ -123,5 +126,13 @@ pub fn save_cred_state(conn: &Connection, s: &CredState) -> Result<()> {
         params![s.id, s.state, s.until, s.window, s.five_hour, s.seven_day, s.last_used_at,
                 s.five_hour_reset, s.seven_day_reset, s.observed_at],
     )?;
+    // Quota history for the Usage chart: one sample per fresh reading.
+    if let Some(ts) = s.observed_at {
+        conn.execute(
+            "INSERT OR IGNORE INTO quota_samples (ts, credential_id, five_hour, seven_day, five_hour_reset, seven_day_reset)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![ts, s.id, s.five_hour, s.seven_day, s.five_hour_reset, s.seven_day_reset],
+        )?;
+    }
     Ok(())
 }

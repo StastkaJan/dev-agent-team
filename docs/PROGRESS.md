@@ -144,3 +144,7 @@ Someone else's PR where I'm a reviewer: REVIEW_CONTEXT → REVIEW_LOOP → MY_RE
 - Usage tab (2026-10-19): tokens + cost per model (24 h / 7 d / 30 d / all) from
   `job_finished.models` (per-model `modelUsage` of the CLI result; older events
   backfilled from transcripts). Cost = API list-price equivalent.
+- Quota chart (2026-10-19): every credential reading (agent runs, "Refresh now")
+  goes to `quota_samples`; Usage tab charts 5 h / weekly utilization per
+  credential as step lines (no interpolation), drops to 0 at resets, 90% pool
+  line. Backfilled from today's job transcripts.
