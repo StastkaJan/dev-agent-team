@@ -133,3 +133,6 @@ Someone else's PR where I'm a reviewer: REVIEW_CONTEXT → REVIEW_LOOP → MY_RE
   template `.env.example`); `secrets/` is gone (older notes above still say it).
   Containers get only `-e CLAUDE_CODE_OAUTH_TOKEN` by name, value via the docker
   process env.
+- Jira via `acli` (OAuth browser login) when .env has no JIRA_TOKEN: search lists
+  keys (acli search can't return comments/dates), then `view` per key, 8 at a
+  time (~5 s for 13 tickets). Comment authorship checked: by_me correct.

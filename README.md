@@ -45,7 +45,8 @@ Both lifecycles are described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - Tauri v2 system packages for the app (webkit2gtk etc., see the Tauri docs)
 - A Claude subscription (or API key)
 - Bitbucket: the [`bkt`](https://github.com/avivsinai/bitbucket-cli) CLI logged in, or a token in `.env`
-- Jira Cloud API token (optional: without it the ticket track pauses, reviews still run)
+- Jira: [`acli`](https://developer.atlassian.com/cloud/acli/) logged in (`acli jira auth login --web`), or an API token in `.env`
+  (without either the ticket track pauses; reviews still run)
 
 ## Setup
 
@@ -60,8 +61,8 @@ cp .env.example .env && chmod 600 .env
 #    CLAUDE_TOKEN_SUB_A (no copy-paste)
 scripts/credentials-add.sh sub-a
 scripts/credentials-test.sh sub-a
-#    Jira: fill JIRA_EMAIL / JIRA_TOKEN in .env. Bitbucket: `bkt auth login`
-#    is enough, or fill BITBUCKET_EMAIL / BITBUCKET_TOKEN.
+#    Jira: `acli jira auth login --web` is enough, or fill JIRA_EMAIL / JIRA_TOKEN.
+#    Bitbucket: `bkt auth login` is enough, or fill BITBUCKET_EMAIL / BITBUCKET_TOKEN.
 
 # 4. Profile: copy profiles/default to profiles/<you>/, set tracker, repos
 echo <you> > config/active_profile

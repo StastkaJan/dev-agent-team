@@ -69,6 +69,8 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 
 pub enum Tracker {
     Jira { http: reqwest::Client, base: String, email: String, token: String, me: String },
+    /// Jira through the `acli` CLI and its browser login (no token in .env).
+    Acli { base: String, me: String },
     Local { dir: PathBuf },
 }
 
@@ -77,12 +79,13 @@ impl Tracker {
         match p.tracker.kind.as_str() {
             "local" => Ok(Tracker::Local { dir: root.join(&p.tracker.local_dir) }),
             "jira" => {
-                const HOW: &str = "Jira not connected: set JIRA_EMAIL and JIRA_TOKEN in .env \
-                    (token: https://id.atlassian.com/manage-profile/security/api-tokens)";
                 let env = crate::config::secrets(root)?;
                 let get = |k: &str| env.get(k).filter(|v| !v.is_empty()).cloned();
                 let (Some(email), Some(token)) = (get("JIRA_EMAIL"), get("JIRA_TOKEN")) else {
-                    bail!(HOW);
+                    let base = p.tracker.base_url.trim_end_matches('/').to_string();
+                    let me = acli_me().await.context(
+                        "Jira not connected: run `acli jira auth login --web`, or set JIRA_EMAIL and JIRA_TOKEN in .env")?;
+                    return Ok(Tracker::Acli { base, me });
                 };
                 let http = reqwest::Client::new();
                 let base = p.tracker.base_url.trim_end_matches('/').to_string();
@@ -129,6 +132,29 @@ impl Tracker {
                     .await?;
                 Ok(res["issues"].as_array().into_iter().flatten().map(|i| jira_issue(i, base, me)).collect())
             }
+            Tracker::Acli { base, me } => {
+                // acli search can't return comments or dates: list keys, then view each.
+                let v = acli(&["jira", "workitem", "search", "--jql", jql, "--fields", "summary", "--limit", "100",
+                    "--json"]).await?;
+                let keys: Vec<String> =
+                    v.as_array().into_iter().flatten().filter_map(|i| i["key"].as_str().map(String::from)).collect();
+                let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+                let mut set = tokio::task::JoinSet::new();
+                for (n, key) in keys.into_iter().enumerate() {
+                    let sem = sem.clone();
+                    set.spawn(async move {
+                        let _permit = sem.acquire().await;
+                        (n, acli(&["jira", "workitem", "view", &key, "--fields", &FIELDS.join(","), "--json"]).await)
+                    });
+                }
+                let mut got = vec![];
+                while let Some(r) = set.join_next().await {
+                    let (n, v) = r?;
+                    got.push((n, jira_issue(&v?, base, me)));
+                }
+                got.sort_by_key(|(n, _)| *n); // keep the JQL order
+                Ok(got.into_iter().map(|(_, i)| i).collect())
+            }
         }
     }
 
@@ -148,6 +174,10 @@ impl Tracker {
                     .error_for_status()?
                     .json()
                     .await?;
+                Ok(jira_issue(&v, base, me))
+            }
+            Tracker::Acli { base, me } => {
+                let v = acli(&["jira", "workitem", "view", key, "--fields", &FIELDS.join(","), "--json"]).await?;
                 Ok(jira_issue(&v, base, me))
             }
         }
@@ -174,8 +204,36 @@ impl Tracker {
                     .error_for_status()?;
                 Ok(())
             }
+            Tracker::Acli { .. } => {
+                acli(&["jira", "workitem", "comment", "create", "--key", key, "--body", &to_adf(text).to_string()]).await?;
+                Ok(())
+            }
         }
     }
+}
+
+async fn acli(args: &[&str]) -> Result<Value> {
+    let out = tokio::process::Command::new("acli").args(args).output().await
+        .context("running acli (https://developer.atlassian.com/cloud/acli/)")?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).to_string() + &String::from_utf8_lossy(&out.stdout);
+        bail!("acli {}: {}", args[..3.min(args.len())].join(" "), err.trim().chars().take(300).collect::<String>());
+    }
+    let text = String::from_utf8(out.stdout)?;
+    Ok(if text.trim().is_empty() { Value::Null } else { serde_json::from_str(&text)? })
+}
+
+/// My accountId (comment authorship decides what triggers work).
+async fn acli_me() -> Result<String> {
+    for jql in ["assignee = currentUser() ORDER BY updated DESC", "reporter = currentUser() ORDER BY updated DESC"] {
+        let v = acli(&["jira", "workitem", "search", "--jql", jql, "--fields", "assignee,reporter", "--limit", "1", "--json"]).await?;
+        let first = v.as_array().and_then(|a| a.first()).cloned().unwrap_or_else(|| v["issues"][0].clone());
+        let field = if jql.starts_with("assignee") { "assignee" } else { "reporter" };
+        if let Some(id) = first["fields"][field]["accountId"].as_str() {
+            return Ok(id.to_string());
+        }
+    }
+    bail!("could not find my Jira accountId (no issue assigned to or reported by me)")
 }
 
 const FIELDS: [&str; 9] =
