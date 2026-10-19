@@ -83,8 +83,18 @@ impl Tracker {
                 let get = |k: &str| env.get(k).filter(|v| !v.is_empty()).cloned();
                 let (Some(email), Some(token)) = (get("JIRA_EMAIL"), get("JIRA_TOKEN")) else {
                     let base = p.tracker.base_url.trim_end_matches('/').to_string();
-                    let me = acli_me().await.context(
-                        "Jira not connected: run `acli jira auth login --web`, or set JIRA_EMAIL and JIRA_TOKEN in .env")?;
+                    // accountId never changes; looking it up costs a ~2 s acli call.
+                    let cache = root.join("data/cache/jira-me");
+                    let me = match std::fs::read_to_string(&cache) {
+                        Ok(me) if !me.trim().is_empty() => me.trim().to_string(),
+                        _ => {
+                            let me = acli_me().await.context(
+                                "Jira not connected: run `acli jira auth login --web`, or set JIRA_EMAIL and JIRA_TOKEN in .env")?;
+                            std::fs::create_dir_all(cache.parent().unwrap())?;
+                            std::fs::write(&cache, &me)?;
+                            me
+                        }
+                    };
                     return Ok(Tracker::Acli { base, me });
                 };
                 let http = reqwest::Client::new();
@@ -138,7 +148,7 @@ impl Tracker {
                     "--json"]).await?;
                 let keys: Vec<String> =
                     v.as_array().into_iter().flatten().filter_map(|i| i["key"].as_str().map(String::from)).collect();
-                let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+                let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(16));
                 let mut set = tokio::task::JoinSet::new();
                 for (n, key) in keys.into_iter().enumerate() {
                     let sem = sem.clone();

@@ -17,12 +17,19 @@ export default function Reviews({ issues, onOpenIssue }: { issues: Issue[]; onOp
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const [loading, setLoading] = useState(false);
   const load = useCallback(() => {
+    setLoading(true);
     invoke<{ requests: Request[]; errors: { repo: string; error: string }[] }>("review_requests")
       .then((r) => { setRequests(r.requests); setErrors(r.errors); setError(null); })
-      .catch((e) => setError(String(e)));
+      .catch((e) => setError(String(e)))
+      .finally(() => setLoading(false));
   }, []);
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    invoke<{ requests: Request[] } | null>("cached", { name: "review_requests" })
+      .then((c) => c && setRequests((r) => r ?? c.requests));
+    load();
+  }, [load]);
 
   const start = async (r: Request) => {
     setBusy(r.key);
@@ -41,7 +48,7 @@ export default function Reviews({ issues, onOpenIssue }: { issues: Issue[]; onOp
     <>
       <div className="toolbar">
         <h3>Review requests</h3>
-        <button onClick={load}>Reload</button>
+        <button disabled={loading} onClick={load}>{loading ? "Updating…" : "Reload"}</button>
       </div>
       {error && <div className="error">{error}</div>}
       {errors.map((e) => <div key={e.repo} className="muted small">{e.repo}: {e.error}</div>)}

@@ -492,11 +492,32 @@ async fn refresh_creds() -> Result<(), String> {
     dat(vec!["creds".into(), "--refresh".into()]).await.map(|_| ())
 }
 
+/// Last result of a slow list (tickets, review requests), so tabs open instantly.
+fn cache_path(name: &str) -> PathBuf {
+    root().join("data/cache").join(format!("{name}.json"))
+}
+
+fn save_cache(name: &str, v: &Value) {
+    let p = cache_path(name);
+    let _ = std::fs::create_dir_all(p.parent().unwrap());
+    let _ = std::fs::write(p, v.to_string());
+}
+
+#[tauri::command]
+fn cached(name: String) -> Option<Value> {
+    if !matches!(name.as_str(), "tickets" | "review_requests") {
+        return None;
+    }
+    serde_json::from_str(&std::fs::read_to_string(cache_path(&name)).ok()?).ok()
+}
+
 /// My tickets from the tracker with their team state.
 #[tauri::command]
 async fn tickets() -> Result<Value, String> {
     let out = dat(vec!["tickets".into(), "--json".into()]).await?;
-    serde_json::from_str(&out).map_err(|e| e.to_string())
+    let v: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
+    save_cache("tickets", &v);
+    Ok(v)
 }
 
 /// One ticket with description and every comment.
@@ -510,7 +531,9 @@ async fn ticket(key: String) -> Result<Value, String> {
 #[tauri::command]
 async fn review_requests() -> Result<Value, String> {
     let out = dat(vec!["review-requests".into()]).await?;
-    serde_json::from_str(&out).map_err(|e| e.to_string())
+    let v: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
+    save_cache("review_requests", &v);
+    Ok(v)
 }
 
 #[tauri::command]
@@ -580,7 +603,7 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
-        .invoke_handler(tauri::generate_handler![inbox, answer, issues, creds, issue_detail, refresh_creds, open_url, tickets, start_ticket, job, review, submit_review, findings, ticket, log_ui_error, review_requests, start_review])
+        .invoke_handler(tauri::generate_handler![inbox, answer, issues, creds, issue_detail, refresh_creds, open_url, tickets, start_ticket, job, review, submit_review, findings, ticket, log_ui_error, review_requests, start_review, cached])
         .setup(|app| {
             // Only the release build (pages embedded) may start at login; enabling
             // rewrites the entry to this binary. Dev builds need the vite server.

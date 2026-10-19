@@ -84,6 +84,8 @@ export default function Tickets({ onOpenIssue }: { onOpenIssue: (key: string) =>
   }, []);
 
   useEffect(() => {
+    // Last list right away, live list behind it.
+    invoke<Ticket[] | null>("cached", { name: "tickets" }).then((c) => c && setTickets((t) => t ?? c));
     load();
   }, [load]);
 

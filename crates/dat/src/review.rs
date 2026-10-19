@@ -538,56 +538,86 @@ impl App {
         if !self.profile.review.auto {
             return Ok(());
         }
-        for (name, repo) in &self.profile.repos {
-            let reqs = match Vcs::for_repo(&self.root, repo) {
-                Ok(vcs) => vcs.review_requests(repo, name).await,
-                Err(e) => Err(e),
-            };
-            let reqs = match reqs {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!("review requests {name}: {e:#}");
-                    continue;
-                }
-            };
-            for info in reqs {
-                let key = review_key(name, info.id);
-                let known = self.db(|c| {
-                    Ok(c.query_row("SELECT 1 FROM issues WHERE key = ?1", [&key], |_| Ok(())).optional()?.is_some())
-                })?;
-                if !known {
-                    self.db(|c| enqueue_review(c, name, &info, "auto"))?;
-                }
+        let (found, errors) = all_requests(&self.root, &self.profile).await;
+        for (name, e) in errors {
+            eprintln!("review requests {name}: {e}");
+        }
+        for (name, info) in found {
+            let key = review_key(&name, info.id);
+            let known = self.db(|c| {
+                Ok(c.query_row("SELECT 1 FROM issues WHERE key = ?1", [&key], |_| Ok(())).optional()?.is_some())
+            })?;
+            if !known {
+                self.db(|c| enqueue_review(c, &name, &info, "auto"))?;
             }
         }
         Ok(())
     }
 }
 
-/// `dat review-requests`: open PRs where I'm a reviewer, across the profile's repos.
-pub async fn list_requests(root: &Path, profile: &crate::profile::Profile, conn: &Connection) -> Value {
-    let mut rows = vec![];
+/// Review requests across the profile's repos, all repos at once. The user
+/// lookup happens once per VCS kind, not per repo.
+pub async fn all_requests(root: &Path, profile: &crate::profile::Profile) -> (Vec<(String, PrInfo)>, Vec<(String, String)>) {
     let mut errors = vec![];
+    let mut me: BTreeMap<String, String> = BTreeMap::new();
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(12));
+    let mut set = tokio::task::JoinSet::new();
     for (name, repo) in &profile.repos {
-        let res = match Vcs::for_repo(root, repo) {
-            Ok(vcs) => vcs.review_requests(repo, name).await,
-            Err(e) => Err(e),
-        };
-        match res {
-            Ok(list) => {
-                for i in list {
-                    let key = review_key(name, i.id);
-                    let state: Option<String> = conn
-                        .query_row("SELECT state FROM issues WHERE key = ?1", [&key], |r| r.get(0))
-                        .optional()
-                        .ok()
-                        .flatten();
-                    rows.push(json!({"repo": name, "key": key, "team_state": state, "pr": i}));
-                }
+        let vcs = match Vcs::for_repo(root, repo) {
+            Ok(v) => v,
+            Err(e) => {
+                errors.push((name.clone(), format!("{e:#}")));
+                continue;
             }
-            Err(e) => errors.push(json!({"repo": name, "error": format!("{e:#}")})),
+        };
+        let who = match me.get(&repo.vcs) {
+            Some(w) => w.clone(),
+            None => match vcs.me().await {
+                Ok(w) => {
+                    me.insert(repo.vcs.clone(), w.clone());
+                    w
+                }
+                Err(e) => {
+                    errors.push((name.clone(), format!("{e:#}")));
+                    continue;
+                }
+            },
+        };
+        let (name, repo, sem) = (name.clone(), repo.clone(), sem.clone());
+        set.spawn(async move {
+            let _permit = sem.acquire().await;
+            let res = vcs.review_requests(&repo, &name, &who).await;
+            (name, res)
+        });
+    }
+    let mut found = vec![];
+    while let Some(r) = set.join_next().await {
+        match r {
+            Ok((name, Ok(list))) => found.extend(list.into_iter().map(|i| (name.clone(), i))),
+            Ok((name, Err(e))) => errors.push((name, format!("{e:#}"))),
+            Err(e) => errors.push(("?".into(), e.to_string())),
         }
     }
+    found.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.id.cmp(&b.1.id)));
+    (found, errors)
+}
+
+/// `dat review-requests`: open PRs where I'm a reviewer, across the profile's repos.
+pub async fn list_requests(root: &Path, profile: &crate::profile::Profile, conn: &Connection) -> Value {
+    let (found, errors) = all_requests(root, profile).await;
+    let rows: Vec<Value> = found
+        .into_iter()
+        .map(|(name, i)| {
+            let key = review_key(&name, i.id);
+            let state: Option<String> = conn
+                .query_row("SELECT state FROM issues WHERE key = ?1", [&key], |r| r.get(0))
+                .optional()
+                .ok()
+                .flatten();
+            json!({"repo": name, "key": key, "team_state": state, "pr": i})
+        })
+        .collect();
+    let errors: Vec<Value> = errors.into_iter().map(|(repo, error)| json!({"repo": repo, "error": error})).collect();
     json!({"requests": rows, "errors": errors})
 }
 

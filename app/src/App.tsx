@@ -43,18 +43,6 @@ export default function App() {
     }
   }, []);
 
-  // Usage only changes when agents run; re-read it when the last reading is old.
-  const credsRef = useRef<Cred[]>([]);
-  credsRef.current = creds;
-  useEffect(() => {
-    const check = () => {
-      const now = Date.now() / 1000;
-      if (credsRef.current.some((c) => !c.observed_at || now - c.observed_at > 600)) refreshCreds();
-    };
-    const first = setTimeout(check, 2000);
-    const t = setInterval(check, 60000);
-    return () => { clearTimeout(first); clearInterval(t); };
-  }, [refreshCreds]);
 
   const refresh = useCallback(async () => {
     try {
@@ -150,7 +138,7 @@ export default function App() {
           <>
             <div className="toolbar">
               <span className="muted">
-                Updated by agent runs and automatically every 10 min (one tiny Haiku call per credential).
+                Updated by every agent run. “Refresh now” re-reads it with one tiny Haiku call per credential.
                 {credError && <span className="error"> {credError}</span>}
               </span>
               <button disabled={refreshing} onClick={refreshCreds}>{refreshing ? "Refreshing…" : "Refresh now"}</button>

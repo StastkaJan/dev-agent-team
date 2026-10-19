@@ -136,3 +136,8 @@ Someone else's PR where I'm a reviewer: REVIEW_CONTEXT → REVIEW_LOOP → MY_RE
 - Jira via `acli` (OAuth browser login) when .env has no JIRA_TOKEN: search lists
   keys (acli search can't return comments/dates), then `view` per key, 8 at a
   time (~5 s for 13 tickets). Comment authorship checked: by_me correct.
+- Speed (2026-10-19): review requests across 25 repos in parallel, Bitbucket user
+  looked up once (30 s → 1.7 s); Jira accountId cached in data/cache/jira-me
+  (tickets 5.4 s → 2.3 s); Tickets/Reviews tabs show the last result from
+  data/cache/*.json instantly and refresh behind it. App no longer auto-runs the
+  Haiku credential probe; only "Refresh now" does (agent runs update usage anyway).

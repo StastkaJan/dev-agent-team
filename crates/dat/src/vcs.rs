@@ -203,8 +203,19 @@ impl Vcs {
 
     // ---------- review track (§3.5): PRs by others ----------
 
-    /// Open PRs in this repo where I'm a reviewer.
-    pub async fn review_requests(&self, repo: &Repo, name: &str) -> Result<Vec<PrInfo>> {
+    /// Who "me" is for `review_requests` (Bitbucket user uuid); look it up once.
+    pub async fn me(&self) -> Result<String> {
+        match self {
+            Vcs::Local { .. } => Ok("me".into()),
+            Vcs::Bitbucket { .. } => {
+                let me = self.bb(reqwest::Method::GET, "https://api.bitbucket.org/2.0/user".into(), None).await?;
+                Ok(me["uuid"].as_str().context("bitbucket user uuid")?.to_string())
+            }
+        }
+    }
+
+    /// Open PRs in this repo where `me` is a reviewer.
+    pub async fn review_requests(&self, repo: &Repo, name: &str, me: &str) -> Result<Vec<PrInfo>> {
         match self {
             Vcs::Local { dir } => {
                 let Ok(entries) = std::fs::read_dir(dir.join(name)) else { return Ok(vec![]) };
@@ -213,7 +224,7 @@ impl Vcs {
                     let p = e.path();
                     if p.extension().is_some_and(|x| x == "json") {
                         let rec: Value = serde_json::from_slice(&std::fs::read(&p)?)?;
-                        let mine = rec["reviewers"].as_array().is_some_and(|r| r.iter().any(|x| x == "me"));
+                        let mine = rec["reviewers"].as_array().is_some_and(|r| r.iter().any(|x| x == me));
                         if mine && rec["state"].as_str().unwrap_or("OPEN") == "OPEN" {
                             out.push(local_info(repo, &rec)?);
                         }
@@ -223,8 +234,7 @@ impl Vcs {
                 Ok(out)
             }
             Vcs::Bitbucket { .. } => {
-                let me = self.bb(reqwest::Method::GET, "https://api.bitbucket.org/2.0/user".into(), None).await?;
-                let uuid = me["uuid"].as_str().context("bitbucket user uuid")?;
+                let uuid = me;
                 let url = reqwest::Url::parse_with_params(
                     &format!("{API}/{}/{name}/pullrequests", repo.workspace),
                     &[("q", format!("reviewers.uuid=\"{uuid}\" AND state=\"OPEN\"")), ("pagelen", "50".into())],
