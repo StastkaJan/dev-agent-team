@@ -492,6 +492,48 @@ async fn refresh_creds() -> Result<(), String> {
     dat(vec!["creds".into(), "--refresh".into()]).await.map(|_| ())
 }
 
+#[derive(Serialize)]
+struct ModelUsage {
+    model: String,
+    jobs: i64,
+    input: i64,
+    output: i64,
+    cache_read: i64,
+    cache_write: i64,
+    cost_usd: f64,
+}
+
+/// Tokens and cost per model since `since` (unix seconds), from finished jobs.
+#[tauri::command]
+fn usage(since: i64) -> Result<Vec<ModelUsage>, String> {
+    let c = open()?;
+    let mut s = c
+        .prepare(
+            "SELECT m.key, COUNT(*),
+                    SUM(json_extract(m.value, '$.input')), SUM(json_extract(m.value, '$.output')),
+                    SUM(json_extract(m.value, '$.cache_read')), SUM(json_extract(m.value, '$.cache_write')),
+                    SUM(json_extract(m.value, '$.cost_usd'))
+             FROM events e, json_each(e.json, '$.models') m
+             WHERE e.kind = 'job_finished' AND e.ts >= ?1
+             GROUP BY m.key ORDER BY 7 DESC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = s
+        .query_map([since], |r| {
+            Ok(ModelUsage {
+                model: r.get(0)?,
+                jobs: r.get(1)?,
+                input: r.get(2)?,
+                output: r.get(3)?,
+                cache_read: r.get(4)?,
+                cache_write: r.get(5)?,
+                cost_usd: r.get(6)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
+}
+
 /// Last result of a slow list (tickets, review requests), so tabs open instantly.
 fn cache_path(name: &str) -> PathBuf {
     root().join("data/cache").join(format!("{name}.json"))
@@ -603,7 +645,7 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
-        .invoke_handler(tauri::generate_handler![inbox, answer, issues, creds, issue_detail, refresh_creds, open_url, tickets, start_ticket, job, review, submit_review, findings, ticket, log_ui_error, review_requests, start_review, cached])
+        .invoke_handler(tauri::generate_handler![inbox, answer, issues, creds, issue_detail, refresh_creds, open_url, tickets, start_ticket, job, review, submit_review, findings, ticket, log_ui_error, review_requests, start_review, cached, usage])
         .setup(|app| {
             // Only the release build (pages embedded) may start at login; enabling
             // rewrites the entry to this binary. Dev builds need the vite server.

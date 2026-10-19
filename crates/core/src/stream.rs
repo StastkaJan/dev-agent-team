@@ -62,6 +62,23 @@ fn tokens(model_usage: &serde_json::Value) -> Tokens {
     })
 }
 
+/// Per model: `{"<model>": {input, output, cache_read, cache_write, cost_usd}}`.
+pub fn per_model(model_usage: &serde_json::Value) -> serde_json::Value {
+    let n = |m: &serde_json::Value, k: &str| m[k].as_u64().unwrap_or(0);
+    model_usage
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(model, m)| {
+            (model.clone(), serde_json::json!({
+                "input": n(m, "inputTokens"), "output": n(m, "outputTokens"),
+                "cache_read": n(m, "cacheReadInputTokens"), "cache_write": n(m, "cacheCreationInputTokens"),
+                "cost_usd": m["costUSD"].as_f64().unwrap_or(0.0)}))
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Signal {
     RateLimit(RateLimitInfo),
@@ -76,6 +93,7 @@ pub enum Signal {
         structured_output: Option<serde_json::Value>,
         text: Option<String>,
         tokens: Tokens,
+        models: serde_json::Value,
     },
     Other,
 }
@@ -117,6 +135,7 @@ pub fn parse_line(line: &str) -> Signal {
             structured_output: raw.structured_output,
             text: raw.result,
             tokens: tokens(&raw.model_usage),
+            models: per_model(&raw.model_usage),
         },
         _ => Signal::Other,
     }

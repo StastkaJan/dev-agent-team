@@ -161,3 +161,4 @@ td.nowrap { white-space: nowrap; }
 .s-my_review { color: #ca8a04; }
 .line-comment.team { border-left: 3px solid var(--accent); }
 .outside { border-left: 4px solid var(--warn); }
+tr.total td { border-top: 2px solid var(--line); }

@@ -101,6 +101,7 @@ pub struct Outcome {
     pub text: Option<String>,
     pub cost_usd: f64,
     pub tokens: dat_core::stream::Tokens,
+    pub models: serde_json::Value,
     pub timed_out: bool,
 }
 
@@ -155,9 +156,10 @@ async fn spawn(job: &Job<'_>, schema: &str, prompt: &str, mut on_signal: impl Fn
                 Signal::ApiError { error, status, text } => {
                     out.error = Some(classify(error.as_deref(), status, &text));
                 }
-                Signal::Result { is_error, cost_usd, structured_output, text, tokens, .. } => {
+                Signal::Result { is_error, cost_usd, structured_output, text, tokens, models, .. } => {
                     out.is_error = is_error;
                     out.tokens = tokens;
+                    out.models = models;
                     out.cost_usd = cost_usd;
                     out.output = structured_output;
                     out.text = text;

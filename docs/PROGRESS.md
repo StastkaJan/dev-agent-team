@@ -141,3 +141,6 @@ Someone else's PR where I'm a reviewer: REVIEW_CONTEXT → REVIEW_LOOP → MY_RE
   (tickets 5.4 s → 2.3 s); Tickets/Reviews tabs show the last result from
   data/cache/*.json instantly and refresh behind it. App no longer auto-runs the
   Haiku credential probe; only "Refresh now" does (agent runs update usage anyway).
+- Usage tab (2026-10-19): tokens + cost per model (24 h / 7 d / 30 d / all) from
+  `job_finished.models` (per-model `modelUsage` of the CLI result; older events
+  backfilled from transcripts). Cost = API list-price equivalent.

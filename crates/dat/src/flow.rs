@@ -259,7 +259,7 @@ impl App {
                 db::save_cred_state(c, &state)?;
                 db::event(c, Some(key), Some(&job_id), "job_finished", &json!({
                     "role": role, "credential": cred_id, "error": out.error.as_ref().map(|e| format!("{e:?}")),
-                    "timed_out": out.timed_out, "cost_usd": out.cost_usd, "tokens": out.tokens, "output": out.output}))
+                    "timed_out": out.timed_out, "cost_usd": out.cost_usd, "tokens": out.tokens, "models": out.models, "output": out.output}))
             })?;
             match (&out.error, out.output) {
                 (Some(ErrorKind::Quota | ErrorKind::Auth), _) => {

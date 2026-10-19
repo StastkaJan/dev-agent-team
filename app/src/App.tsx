@@ -7,9 +7,10 @@ import Tickets from "./Tickets";
 import Findings from "./Findings";
 import Reviews from "./Reviews";
 import Workflows from "./Workflows";
+import Usage from "./Usage";
 import { ago, Link, num, time, until } from "./util";
 
-type Tab = "tickets" | "reviews" | "inbox" | "issues" | "workflows" | "findings" | "creds";
+type Tab = "tickets" | "reviews" | "inbox" | "issues" | "workflows" | "findings" | "usage" | "creds";
 
 const pct = (v: number | null) => (v == null ? "?" : `${Math.round(v * 100)}%`);
 /// A window whose reset time has passed is empty again.
@@ -97,6 +98,9 @@ export default function App() {
         <button className={tab === "findings" ? "on" : ""} onClick={() => setTab("findings")}>
           Findings
         </button>
+        <button className={tab === "usage" ? "on" : ""} onClick={() => setTab("usage")}>
+          Usage
+        </button>
         <button className={tab === "creds" ? "on" : ""} onClick={() => setTab("creds")}>
           Credentials
         </button>
@@ -106,6 +110,7 @@ export default function App() {
         {tab === "findings" && <Findings onOpenIssue={(key) => { setOpenIssue(key); setTab("issues"); }} />}
         {tab === "tickets" && <Tickets onOpenIssue={openIn} />}
         {tab === "reviews" && <Reviews issues={issues} onOpenIssue={openIn} />}
+        {tab === "usage" && <Usage />}
         {tab === "workflows" && <Workflows issues={issues} onOpenIssue={openIn} />}
         {tab === "inbox" &&
           (inbox.length === 0 ? (

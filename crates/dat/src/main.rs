@@ -268,7 +268,7 @@ async fn main() -> Result<()> {
                     Some(&job_id),
                     "job_finished",
                     &json!({"error": out.error.as_ref().map(|e| format!("{e:?}")), "timed_out": out.timed_out,
-                            "cost_usd": out.cost_usd, "tokens": out.tokens, "output": out.output}),
+                            "cost_usd": out.cost_usd, "tokens": out.tokens, "models": out.models, "output": out.output}),
                 )?;
                 match (&out.error, &out.output) {
                     (Some(ErrorKind::Quota) | Some(ErrorKind::Auth), _) => {
