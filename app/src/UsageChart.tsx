@@ -6,8 +6,10 @@ export interface UsagePoint {
   model: string;
   tokens: number;
   cost_usd: number;
+  /// Percentage points of a quota window (see quotaByModel).
+  quota?: number;
 }
-export type Metric = "cost_usd" | "tokens";
+export type Metric = "cost_usd" | "tokens" | "quota";
 export type Kind = "bars" | "lines";
 
 // Categorical slots (validated light + dark, see styles.css --series-*); a model
@@ -37,7 +39,7 @@ export default function UsageChart(props: { points: UsagePoint[]; start: number;
   const at = new Map<string, number>();
   for (const p of points) {
     const k = `${p.t}|${p.model}`;
-    at.set(k, (at.get(k) ?? 0) + (p[metric] as number));
+    at.set(k, (at.get(k) ?? 0) + (p[metric] ?? 0));
   }
   const value = (t: number, m: string) => at.get(`${t}|${m}`) ?? 0;
   const totals = buckets.map((t) => models.reduce((a, m) => a + value(t, m), 0));
@@ -51,7 +53,8 @@ export default function UsageChart(props: { points: UsagePoint[]; start: number;
   const band = plotW / Math.max(buckets.length, 1);
   const barW = Math.min(MAX_BAR, band * 0.7);
   const y = (v: number) => (max ? (v / max) * plotH : 0);
-  const fmt = (v: number) => (metric === "cost_usd" ? `$${v < 10 ? v.toFixed(2) : Math.round(v)}` : num(Math.round(v)));
+  const fmt = (v: number) => metric === "cost_usd" ? `$${v < 10 ? v.toFixed(2) : Math.round(v)}`
+    : metric === "quota" ? `${v === 0 ? 0 : v < 10 ? +v.toFixed(1) : Math.round(v)}%` : num(Math.round(v));
   const label = (t: number) => {
     const d = new Date(t * 1000);
     return bucket < 86400 ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
@@ -137,5 +140,5 @@ function col(x: number, y: number, w: number, h: number, r: number) {
 function niceMax(v: number) {
   if (v <= 0) return 1;
   const p = 10 ** Math.floor(Math.log10(v));
-  return ([1, 2, 2.5, 5, 10].find((m) => m * p >= v) ?? 10) * p;
+  return ([1, 2, 4, 5, 10].find((m) => m * p >= v) ?? 10) * p;
 }

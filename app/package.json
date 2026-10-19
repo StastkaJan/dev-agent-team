@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "check": "esbuild src/QuotaChart.tsx --bundle --format=esm --platform=node --outfile=.check/q.mjs --log-level=error && node scripts/quota-check.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

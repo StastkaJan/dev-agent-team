@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { until } from "./util";
+import type { UsagePoint } from "./UsageChart";
 
 export interface QuotaSample {
   ts: number;
@@ -136,4 +137,36 @@ export default function QuotaChart({ samples, start, end }: { samples: QuotaSamp
       </p>
     </div>
   );
+}
+
+export const OUTSIDE = "outside team";
+
+/// Quota a window actually rose per bucket, split across models by their cost
+/// share in that bucket (assumes quota use ~ API list cost). A rise in a bucket
+/// with no team jobs (your own sessions) shows as OUTSIDE.
+export function quotaByModel(usage: UsagePoint[], samples: QuotaSample[], key: "five_hour" | "seven_day",
+  reset: "five_hour_reset" | "seven_day_reset", bucket: number, offset: number): UsagePoint[] {
+  const bucketOf = (ts: number) => Math.floor((ts + offset) / bucket) * bucket - offset;
+  const rise = new Map<number, number>();
+  const byCred = new Map<string, QuotaSample[]>();
+  samples.forEach((s) => byCred.set(s.credential, [...(byCred.get(s.credential) ?? []), s]));
+  for (const list of byCred.values()) {
+    for (let i = 1; i < list.length; i++) {
+      const a = list[i - 1], b = list[i];
+      const av = a[key], bv = b[key];
+      if (bv == null) continue;
+      // new window (reset moved on): everything in it is new use
+      const fresh = a[reset] != null && b[reset] != null && b[reset]! > a[reset]!;
+      const d = fresh || av == null ? bv : Math.max(0, bv - av);
+      if (d > 0) rise.set(bucketOf(b.ts), (rise.get(bucketOf(b.ts)) ?? 0) + d * 100);
+    }
+  }
+  const out: UsagePoint[] = [];
+  for (const [t, d] of rise) {
+    const here = usage.filter((p) => p.t === t);
+    const cost = here.reduce((a, p) => a + p.cost_usd, 0);
+    if (cost <= 0) out.push({ t, model: OUTSIDE, tokens: 0, cost_usd: 0, quota: d });
+    else here.forEach((p) => out.push({ ...p, quota: (d * p.cost_usd) / cost }));
+  }
+  return out;
 }

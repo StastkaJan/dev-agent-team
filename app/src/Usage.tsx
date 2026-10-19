@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { num } from "./util";
-import QuotaChart, { type QuotaSample } from "./QuotaChart";
+import QuotaChart, { quotaByModel, type QuotaSample } from "./QuotaChart";
 import UsageChart, { type Kind, type Metric, type UsagePoint } from "./UsageChart";
 
 interface ModelUsage {
@@ -26,7 +26,13 @@ export default function Usage() {
   const [rows, setRows] = useState<ModelUsage[]>([]);
   const [points, setPoints] = useState<UsagePoint[]>([]);
   const [quota, setQuota] = useState<QuotaSample[]>([]);
-  const [metric, setMetric] = useState<Metric>("cost_usd");
+  const [metric, setMetric] = useState<Metric | "q5" | "q7">("cost_usd");
+  const quotaMetric = metric === "q5" || metric === "q7";
+  const shown = quotaMetric
+    ? quotaByModel(points, quota, metric === "q5" ? "five_hour" : "seven_day",
+        metric === "q5" ? "five_hour_reset" : "seven_day_reset", bucketFor(range), OFFSET)
+    : points;
+  const TITLE = { cost_usd: "Cost", tokens: "Tokens", q5: "5 h quota used", q7: "Weekly quota used", quota: "" };
   const [kind, setKind] = useState<Kind>(() => (localStorage.getItem("dat.usage.kind") as Kind) || "bars");
   const pickKind = (k: Kind) => { setKind(k); localStorage.setItem("dat.usage.kind", k); };
   const [error, setError] = useState<string | null>(null);
@@ -68,18 +74,27 @@ export default function Usage() {
       </section>
       <section className="chart-card">
         <div className="toolbar">
-          <h3>{metric === "cost_usd" ? "Cost" : "Tokens"} per {bucketFor(range) < 86400 ? "hour" : "day"} by model</h3>
+          <h3>{TITLE[metric]} per {bucketFor(range) < 86400 ? "hour" : "day"} by model</h3>
           <nav className="subnav inline">
             <button className={metric === "cost_usd" ? "on" : ""} onClick={() => setMetric("cost_usd")}>Cost</button>
             <button className={metric === "tokens" ? "on" : ""} onClick={() => setMetric("tokens")}>Tokens</button>
+            <button className={metric === "q5" ? "on" : ""} onClick={() => setMetric("q5")}>5 h %</button>
+            <button className={metric === "q7" ? "on" : ""} onClick={() => setMetric("q7")}>Weekly %</button>
             <span className="sep" />
             <button className={kind === "bars" ? "on" : ""} onClick={() => pickKind("bars")}>Bars</button>
             <button className={kind === "lines" ? "on" : ""} onClick={() => pickKind("lines")}>Lines</button>
           </nav>
         </div>
-        <UsageChart points={points} metric={metric} kind={kind} bucket={bucketFor(range)} offset={OFFSET}
+        <UsageChart points={shown} metric={quotaMetric ? "quota" : (metric as Metric)} kind={kind} bucket={bucketFor(range)} offset={OFFSET}
           start={range ? Math.floor(Date.now() / 1000) - range : Math.min(...points.map((p) => p.t), Date.now() / 1000)}
           end={Math.floor(Date.now() / 1000)} />
+        {quotaMetric && (
+          <p className="muted small">
+            Measured rise of the window per {bucketFor(range) < 86400 ? "hour" : "day"}, in percentage points, split across
+            models by their share of that period's cost (assumes quota use follows API cost). Rises without team jobs show
+            as “outside team” (your own Claude sessions); your sessions during team runs can't be separated.
+          </p>
+        )}
       </section>
       <table>
         <thead>

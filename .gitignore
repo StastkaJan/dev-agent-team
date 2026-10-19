@@ -7,3 +7,4 @@ app/dist/
 app/data/
 .env
 .setup-token.*
+app/.check/
