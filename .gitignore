@@ -1,7 +1,9 @@
 config/credentials.yaml
 data/
-secrets/
+secrets/  # pre-.env layout
 target/
 app/node_modules/
 app/dist/
 app/data/
+.env
+.setup-token.*

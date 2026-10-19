@@ -21,7 +21,7 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(name = "dat", about = "dev-agent-team orchestrator")]
 struct Cli {
-    /// Bundle root (config/, prompts/, schemas/, secrets/, data/).
+    /// Bundle root (.env, config/, prompts/, schemas/, data/).
     #[arg(long, env = "DAT_ROOT", default_value = ".")]
     root: PathBuf,
     #[command(subcommand)]
@@ -197,7 +197,7 @@ async fn main() -> Result<()> {
             for c in config::load_credentials(&root)? {
                 if refresh {
                     let mut s = db::cred_state(&conn, &c.id)?;
-                    runner::probe(&root, &c.id, &c.env_file(&root), |sig| pool::apply(&mut s, sig, db::now())).await?;
+                    runner::probe(&root, &c.id, &c.token(&root)?, |sig| pool::apply(&mut s, sig, db::now())).await?;
                     db::save_cred_state(&conn, &s)?;
                 }
                 let s = db::cred_state(&conn, &c.id)?;
@@ -256,7 +256,7 @@ async fn main() -> Result<()> {
                     agent,
                     worktree: worktree.as_deref(),
                     job_dir: &job_dir,
-                    env_file: &cred.env_file(&root),
+                    token: &cred.token(&root)?,
                     model_override: model.as_deref(),
                     proxy_key: &runner::random_key()?,
                 };

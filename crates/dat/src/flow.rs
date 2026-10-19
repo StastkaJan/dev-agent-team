@@ -248,7 +248,7 @@ impl App {
                 agent: &agent,
                 worktree: wt.as_deref(),
                 job_dir: &job_dir,
-                env_file: &cred.env_file(&self.root),
+                token: &cred.token(&self.root)?,
                 model_override: None,
                 proxy_key: &runner::random_key()?,
             };

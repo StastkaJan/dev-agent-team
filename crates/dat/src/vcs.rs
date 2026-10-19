@@ -2,7 +2,7 @@
 
 use crate::profile::Repo;
 use crate::git;
-use crate::tracker::{env_file, Comment};
+use crate::tracker::Comment;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -36,15 +36,12 @@ impl Vcs {
         match repo.vcs.as_str() {
             "local" => Ok(Vcs::Local { dir: root.join("data/local/prs") }),
             "bitbucket" => {
-                let path = root.join("secrets/bitbucket.env");
-                let auth = if path.exists() {
-                    let env = env_file(&path)?;
-                    let (Some(email), Some(token)) = (env.get("BITBUCKET_EMAIL"), env.get("BITBUCKET_TOKEN")) else {
-                        bail!("secrets/bitbucket.env needs BITBUCKET_EMAIL and BITBUCKET_TOKEN");
-                    };
-                    Some((email.clone(), token.clone()))
-                } else {
-                    None
+                let env = crate::config::secrets(root)?;
+                let get = |k: &str| env.get(k).filter(|v| !v.is_empty()).cloned();
+                let auth = match (get("BITBUCKET_EMAIL"), get("BITBUCKET_TOKEN")) {
+                    (Some(e), Some(t)) => Some((e, t)),
+                    (None, None) => None,
+                    _ => bail!(".env needs both BITBUCKET_EMAIL and BITBUCKET_TOKEN (or neither: bkt is used)"),
                 };
                 Ok(Vcs::Bitbucket { http: reqwest::Client::new(), auth })
             }
@@ -356,7 +353,7 @@ async fn bkt(method: reqwest::Method, url: &str, body: Option<Value>) -> Result<
     if let Some(b) = body {
         cmd.arg("-d").arg(b.to_string());
     }
-    let out = cmd.output().await.context("running bkt (install it or add secrets/bitbucket.env)")?;
+    let out = cmd.output().await.context("running bkt (install it, or set BITBUCKET_EMAIL/BITBUCKET_TOKEN in .env)")?;
     if !out.status.success() {
         bail!("bkt api {}: {}", u.path(), String::from_utf8_lossy(&out.stderr).trim().chars().take(300).collect::<String>());
     }

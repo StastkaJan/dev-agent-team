@@ -44,7 +44,7 @@ Both lifecycles are described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - Rust (stable), Node 24 (for the app)
 - Tauri v2 system packages for the app (webkit2gtk etc., see the Tauri docs)
 - A Claude subscription (or API key)
-- Bitbucket: the [`bkt`](https://github.com/avivsinai/bitbucket-cli) CLI logged in, or a token file
+- Bitbucket: the [`bkt`](https://github.com/avivsinai/bitbucket-cli) CLI logged in, or a token in `.env`
 - Jira Cloud API token (optional: without it the ticket track pauses, reviews still run)
 
 ## Setup
@@ -54,18 +54,14 @@ Both lifecycles are described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 docker build -t dat/agent-base images/agent-base
 docker build -f images/proxy/Dockerfile -t dat/proxy .
 
-# 2. Claude credential (log in with the account in the browser; the token is
-#    saved to secrets/<id>.env, no copy-paste)
+# 2. Secrets: one gitignored .env (see .env.example)
+cp .env.example .env && chmod 600 .env
+#    Claude login: log in in the browser, the token lands in .env as
+#    CLAUDE_TOKEN_SUB_A (no copy-paste)
 scripts/credentials-add.sh sub-a
 scripts/credentials-test.sh sub-a
-
-# 3. Service credentials (gitignored; never paste tokens into chats)
-cat > secrets/jira.env <<'X'
-JIRA_EMAIL=you@example.com
-JIRA_TOKEN=...
-X
-# Bitbucket: `bkt auth login` is enough. Or secrets/bitbucket.env with
-# BITBUCKET_EMAIL and BITBUCKET_TOKEN.
+#    Jira: fill JIRA_EMAIL / JIRA_TOKEN in .env. Bitbucket: `bkt auth login`
+#    is enough, or fill BITBUCKET_EMAIL / BITBUCKET_TOKEN.
 
 # 4. Profile: copy profiles/default to profiles/<you>/, set tracker, repos
 echo <you> > config/active_profile
@@ -99,7 +95,8 @@ After rebuilding the app, quit it from the tray and start it again.
 | `prompts/<role>.md`, `schemas/<role>.json` | Role instructions and output schema |
 | `profiles/<name>/profile.yaml` | Tracker, branch naming, PR rules, review rounds (`review:`) |
 | `profiles/<name>/repos.yaml` | Repos: VCS, checkout, base branch, layout, commands, UAT |
-| `config/credentials.yaml` | Optional: credential pool settings (default: every Claude token in `secrets/`) |
+| `.env` | All secrets: `CLAUDE_TOKEN_<ID>` per subscription, Jira, Bitbucket ([.env.example](.env.example)) |
+| `config/credentials.yaml` | Optional: credential pool settings (default: every `CLAUDE_TOKEN_<ID>` in `.env`) |
 
 Profiles deep-merge over `profiles/default`, so a profile only lists what differs.
 
@@ -123,7 +120,7 @@ crates/dat       orchestrator: flow.rs (ticket track), review.rs (review track),
 crates/proxy     egress proxy
 app/             Tauri v2 desktop app (React)
 config/ prompts/ schemas/ profiles/ images/ scripts/ docs/
-secrets/ data/   gitignored: tokens, state.db, worktrees, job transcripts
+data/ .env       gitignored: state.db, worktrees, job transcripts; secrets
 ```
 
 ## Caveats
@@ -131,8 +128,8 @@ secrets/ data/   gitignored: tokens, state.db, worktrees, job transcripts
 - Running subscriptions headlessly and rotating several of them may conflict
   with Anthropic's consumer terms. Check the current terms first. An API key is
   the compliant fallback (ARCHITECTURE.md §15).
-- The Claude token is passed to agent containers. VCS and Jira credentials
-  never are.
+- An agent container gets exactly one secret, its Claude token, passed by
+  variable name (not visible in `ps`). VCS and Jira credentials never leave the host.
 
 ## License
 

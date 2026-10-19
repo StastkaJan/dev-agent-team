@@ -5,10 +5,8 @@
 set -euo pipefail
 id=${1:?credential id, e.g. sub-a}
 root=$(cd "$(dirname "$0")/.." && pwd)
-dir=$root/secrets
-mkdir -p "$dir" && chmod 700 "$dir"
 umask 077
-log=$(mktemp "$dir/.setup-token.XXXXXX")
+log=$(mktemp "$root/.setup-token.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
 # Wide terminal so the token isn't wrapped in the recorded output.
@@ -24,5 +22,8 @@ if [[ ! $token =~ ^sk-ant-oat[0-9A-Za-z_-]{40,}$ ]]; then
     echo "not a setup-token token (got ${#token} chars starting '${token:0:10}'), nothing saved" >&2
     exit 1
 fi
-printf 'CLAUDE_CODE_OAUTH_TOKEN=%s\n' "$token" > "$dir/$id.env"
-echo "saved secrets/$id.env (${#token} chars)"
+key=CLAUDE_TOKEN_$(echo "$id" | tr 'a-z-' 'A-Z_')
+env=$root/.env
+touch "$env" && chmod 600 "$env"
+{ grep -v "^$key=" "$env" || true; printf '%s=%s\n' "$key" "$token"; } > "$env.tmp" && mv "$env.tmp" "$env"
+echo "saved $key in .env (${#token} chars)"

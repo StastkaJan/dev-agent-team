@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -120,13 +120,41 @@ fn yes() -> bool {
 }
 
 impl Credential {
-    pub fn env_file(&self, root: &Path) -> PathBuf {
-        root.join("secrets").join(format!("{}.env", self.id))
+    /// The only secret an agent container gets: (variable, value).
+    pub fn token(&self, root: &Path) -> Result<(String, String)> {
+        let key = token_key(&self.id);
+        let v = secrets(root)?.remove(&key).filter(|v| !v.is_empty())
+            .with_context(|| format!("{key} missing in .env (scripts/credentials-add.sh {})", self.id))?;
+        let var = if v.starts_with("sk-ant-api") { "ANTHROPIC_API_KEY" } else { "CLAUDE_CODE_OAUTH_TOKEN" };
+        Ok((var.into(), v))
     }
 }
 
-/// `config/credentials.yaml` if present, else every `secrets/*.env` as a
-/// subscription with defaults.
+fn token_key(id: &str) -> String {
+    format!("CLAUDE_TOKEN_{}", id.to_uppercase().replace('-', "_"))
+}
+
+/// All secrets in one place: `<root>/.env` (gitignored). Missing file = none.
+pub fn secrets(root: &Path) -> Result<HashMap<String, String>> {
+    let path = root.join(".env");
+    if !path.exists() {
+        return Ok(HashMap::new());
+    }
+    Ok(parse_env(&std::fs::read_to_string(path)?))
+}
+
+/// KEY=VALUE lines; `#` comments, blank lines and surrounding quotes allowed.
+pub fn parse_env(text: &str) -> HashMap<String, String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().trim_matches(|c| c == '"' || c == '\'').to_string()))
+        .collect()
+}
+
+/// `config/credentials.yaml` if present, else every `CLAUDE_TOKEN_<ID>` in .env
+/// as a subscription with defaults.
 pub fn load_credentials(root: &Path) -> Result<Vec<Credential>> {
     #[derive(Deserialize)]
     struct File {
@@ -137,14 +165,9 @@ pub fn load_credentials(root: &Path) -> Result<Vec<Credential>> {
         let f: File = serde_yaml::from_str(&std::fs::read_to_string(&path)?)?;
         return Ok(f.credentials.into_iter().filter(|c| c.enabled).collect());
     }
-    let mut ids: Vec<String> = std::fs::read_dir(root.join("secrets"))?
-        .filter_map(|e| e.ok()?.file_name().into_string().ok())
-        .filter_map(|n| n.strip_suffix(".env").map(str::to_string))
-        // jira.env / bitbucket.env live here too; only Claude logins are credentials.
-        .filter(|id| {
-            std::fs::read_to_string(root.join("secrets").join(format!("{id}.env")))
-                .is_ok_and(|s| s.lines().any(|l| l.starts_with("CLAUDE_CODE_OAUTH_TOKEN=") || l.starts_with("ANTHROPIC_API_KEY=")))
-        })
+    let mut ids: Vec<String> = secrets(root)?
+        .into_keys()
+        .filter_map(|k| k.strip_prefix("CLAUDE_TOKEN_").map(|id| id.to_lowercase().replace('_', "-")))
         .collect();
     ids.sort();
     Ok(ids
@@ -157,4 +180,23 @@ pub fn load_credentials(root: &Path) -> Result<Vec<Credential>> {
             enabled: true,
         })
         .collect())
+}
+
+#[cfg(test)]
+mod secrets_tests {
+    use super::*;
+
+    #[test]
+    fn env_file_and_credentials() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join(".env"),
+            "# c\nCLAUDE_TOKEN_SUB_A=sk-ant-oat-x\nCLAUDE_TOKEN_SUB_B=\"sk-ant-api-y\"\nJIRA_TOKEN=j\n\n").unwrap();
+        let ids: Vec<String> = load_credentials(tmp.path()).unwrap().into_iter().map(|c| c.id).collect();
+        assert_eq!(ids, ["sub-a", "sub-b"]);
+        let c = |id: &str| Credential { id: id.into(), kind: "subscription".into(), max_concurrent: 1,
+            reserve_for_human: false, enabled: true };
+        assert_eq!(c("sub-a").token(tmp.path()).unwrap(), ("CLAUDE_CODE_OAUTH_TOKEN".into(), "sk-ant-oat-x".into()));
+        assert_eq!(c("sub-b").token(tmp.path()).unwrap().0, "ANTHROPIC_API_KEY");
+        assert!(c("sub-c").token(tmp.path()).is_err());
+    }
 }

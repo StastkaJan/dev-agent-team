@@ -13,7 +13,8 @@ pub struct Job<'a> {
     pub worktree: Option<&'a Path>,
     /// Holds input.json, mounted read-only at /job.
     pub job_dir: &'a Path,
-    pub env_file: &'a Path,
+    /// (variable, value) of the Claude login; the value never appears in argv.
+    pub token: &'a (String, String),
     pub model_override: Option<&'a str>,
     /// Proxy username; maps to this job's egress allowlist.
     pub proxy_key: &'a str,
@@ -30,14 +31,14 @@ fn mount(host: &Path, target: &str, mode: &str) -> [String; 2] {
 }
 
 /// Hardened container basics shared by agent jobs and credential probes.
-fn base_args(name: &str, uid_gid: &str, env_file: &Path, proxy_key: &str) -> Vec<String> {
+fn base_args(name: &str, uid_gid: &str, token_var: &str, proxy_key: &str) -> Vec<String> {
     let mut args: Vec<String> = [
         "run", "--rm", "--init", "--name", &format!("dat-{name}"),
         "--user", uid_gid, "-e", "HOME=/tmp",
         "--read-only", "--tmpfs", "/tmp:exec,size=1g",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--memory", "4g", "--cpus", "2", "--pids-limit", "512",
-        "--env-file", &env_file.display().to_string(),
+        "-e", token_var,
         "--label", "dat.job", "--network", NETWORK,
         // telemetry, error reporting, auto-update: not on any allowlist anyway
         "-e", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
@@ -54,7 +55,7 @@ fn base_args(name: &str, uid_gid: &str, env_file: &Path, proxy_key: &str) -> Vec
 /// `docker run` arguments for a job. Pure, so the access rules are testable.
 pub fn docker_args(job: &Job, uid_gid: &str, schema: &str, role_prompt: &str) -> Vec<String> {
     let a = job.agent;
-    let mut args = base_args(job.id, uid_gid, job.env_file, job.proxy_key);
+    let mut args = base_args(job.id, uid_gid, &job.token.0, job.proxy_key);
 
     args.extend(mount(job.job_dir, "/job", "ro"));
     if let (Some(wt), mode) = (job.worktree, a.workspace.mode.as_str()) {
@@ -131,6 +132,7 @@ async fn spawn(job: &Job<'_>, schema: &str, prompt: &str, mut on_signal: impl Fn
     let uid_gid = format!("{}:{}", id("-u")?, id("-g")?);
     let mut child = tokio::process::Command::new("docker")
         .args(docker_args(job, &uid_gid, schema, prompt))
+        .env(&job.token.0, &job.token.1)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
@@ -183,20 +185,20 @@ async fn spawn(job: &Job<'_>, schema: &str, prompt: &str, mut on_signal: impl Fn
 
 /// Smallest real CLI call: its rate_limit_events carry the credential's
 /// current 5h/7d windows. Direct API calls with subscription tokens are refused.
-pub async fn probe(root: &Path, cred_id: &str, env_file: &Path, mut on_signal: impl FnMut(&Signal)) -> Result<()> {
+pub async fn probe(root: &Path, cred_id: &str, token: &(String, String), mut on_signal: impl FnMut(&Signal)) -> Result<()> {
     ensure_network(root)?;
     let key = random_key()?;
     let allow = root.join("data/proxy/allow").join(&key);
     std::fs::write(&allow, "api.anthropic.com")?;
     let uid_gid = format!("{}:{}", id("-u")?, id("-g")?);
-    let mut args = base_args(&format!("probe-{cred_id}-{}", &key[..6]), &uid_gid, env_file, &key);
+    let mut args = base_args(&format!("probe-{cred_id}-{}", &key[..6]), &uid_gid, &token.0, &key);
     args.extend(
         ["dat/agent-base", "-p", "ok", "--model", "haiku", "--output-format", "stream-json", "--verbose",
          "--max-turns", "1", "--tools", "", "--no-session-persistence", "--setting-sources", "user"]
             .map(String::from),
     );
     let name = args[args.iter().position(|a| a == "--name").unwrap() + 1].clone();
-    let cmd = tokio::process::Command::new("docker").args(&args).kill_on_drop(true).output();
+    let cmd = tokio::process::Command::new("docker").args(&args).env(&token.0, &token.1).kill_on_drop(true).output();
     let out = tokio::time::timeout(std::time::Duration::from_secs(120), cmd).await;
     let _ = std::fs::remove_file(&allow);
     let Ok(out) = out else {
@@ -298,7 +300,7 @@ mod tests {
             agent: a,
             worktree: wt,
             job_dir: Path::new("/d/jobs/j1"),
-            env_file: Path::new("/d/secrets/sub-a.env"),
+            token: &("CLAUDE_CODE_OAUTH_TOKEN".into(), "secret-value".into()),
             model_override: None,
             proxy_key: "k1",
         };
@@ -316,6 +318,7 @@ mod tests {
         assert!(s.contains("-v /d/jobs/j1:/job:ro"));
         assert!(s.contains("--network dat-agents"));
         assert!(s.contains("HTTPS_PROXY=http://k1:x@dat-proxy:3128"));
+        assert!(s.contains("-e CLAUDE_CODE_OAUTH_TOKEN ") && !s.contains("secret-value"));
     }
 
     #[test]

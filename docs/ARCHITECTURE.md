@@ -395,7 +395,7 @@ next tick.
 
 The orchestrator owns the pool and picks a credential per job.
 `config/credentials.yaml` (gitignored) lists entries;
-token values are in `secrets/`, written only by the CLI below:
+token values are in `.env` (`CLAUDE_TOKEN_<ID>`), written only by the CLI below:
 
 ```yaml
 credentials:
@@ -423,7 +423,7 @@ dat credentials add sub-b
 runs `claude setup-token` in a throwaway container, prints the login URL; log in
 **as the account for sub-b** (use a private browser window or separate browser
 profile so the session of sub-a isn't reused), paste the code back. The CLI
-captures the token straight into `secrets/sub-b.token` (`chmod 600`) without
+captures the token straight into `.env` (`CLAUDE_TOKEN_SUB_B`) (`chmod 600`) without
 echoing it. `dat credentials test sub-b` makes one haiku call.
 Tokens are long-lived but expire; an auth failure marks the credential `invalid`
 and puts a re-login item in the inbox.
@@ -525,7 +525,7 @@ the same chunk → `ESCALATED`. Quota waits do not count toward wall-clock budge
 - Pentester: own network with a sandbox target container, no internet, never
   live publisher sites.
 - Containers: non-root, read-only root FS, no Docker socket, CPU/memory limits.
-- `secrets/` and `config/credentials.yaml` gitignored, `chmod 600`, only the
+- `.env` and `config/credentials.yaml` gitignored, `chmod 600`, only the
   orchestrator mounts them.
 - Orchestrator API binds to `127.0.0.1` only; the app authenticates with a local
   token from `data/` so other local processes can't answer inbox items.
@@ -643,7 +643,7 @@ dev-agent-team/
   crates/dat/               orchestrator daemon + CLI, executors
   crates/proxy/             egress proxy
   app/                      Tauri v2 (src-tauri/ + React frontend)
-  secrets/                  gitignored
+  .env                      gitignored, all secrets
   data/                     state.db, worktrees/ (gitignored)
   docs/
 ```

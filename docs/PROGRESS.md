@@ -129,3 +129,7 @@ Someone else's PR where I'm a reviewer: REVIEW_CONTEXT → REVIEW_LOOP → MY_RE
 - `dat serve` starts without `secrets/jira.env`: issue track paused (logged),
   reviews run without the Jira ticket. Live check: `dat review-requests` → 6 PRs.
 - Sandbox leftovers CALC-2/3 set to DONE (repo `calc` isn't in r2b2).
+- Secrets moved to one gitignored `.env` (`CLAUDE_TOKEN_<ID>`, JIRA_*, BITBUCKET_*;
+  template `.env.example`); `secrets/` is gone (older notes above still say it).
+  Containers get only `-e CLAUDE_CODE_OAUTH_TOKEN` by name, value via the docker
+  process env.

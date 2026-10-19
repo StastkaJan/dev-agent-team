@@ -72,24 +72,14 @@ pub enum Tracker {
     Local { dir: PathBuf },
 }
 
-/// KEY=VALUE lines of a secrets/*.env file.
-pub fn env_file(path: &Path) -> Result<std::collections::HashMap<String, String>> {
-    let text = std::fs::read_to_string(path).with_context(|| format!("missing {}", path.display()))?;
-    Ok(text
-        .lines()
-        .filter_map(|l| l.split_once('='))
-        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
-        .collect())
-}
-
 impl Tracker {
     pub async fn connect(root: &Path, p: &profile::Profile) -> Result<Self> {
         match p.tracker.kind.as_str() {
             "local" => Ok(Tracker::Local { dir: root.join(&p.tracker.local_dir) }),
             "jira" => {
-                const HOW: &str = "Jira not connected: create secrets/jira.env with JIRA_EMAIL=<you> and \
-                    JIRA_TOKEN=<API token from https://id.atlassian.com/manage-profile/security/api-tokens>";
-                let env = env_file(&root.join("secrets/jira.env")).context(HOW)?;
+                const HOW: &str = "Jira not connected: set JIRA_EMAIL and JIRA_TOKEN in .env \
+                    (token: https://id.atlassian.com/manage-profile/security/api-tokens)";
+                let env = crate::config::secrets(root)?;
                 let get = |k: &str| env.get(k).filter(|v| !v.is_empty()).cloned();
                 let (Some(email), Some(token)) = (get("JIRA_EMAIL"), get("JIRA_TOKEN")) else {
                     bail!(HOW);
