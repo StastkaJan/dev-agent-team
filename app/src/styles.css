@@ -206,3 +206,23 @@ tr.total td { border-top: 2px solid var(--line); }
 .viz-tip .tip-total { border-top: 1px solid var(--line); margin-top: 4px; padding-top: 4px; font-weight: 600; }
 .viz-tip em { flex: 1; font-style: normal; }
 .viz-tip div { justify-content: flex-start; }
+.viz .line.s1 { stroke: var(--series-1); }
+.viz .dot.s1 { fill: var(--series-1); }
+.viz .line.s2 { stroke: var(--series-2); }
+.viz .dot.s2 { fill: var(--series-2); }
+.viz .line.s3 { stroke: var(--series-3); }
+.viz .dot.s3 { fill: var(--series-3); }
+.viz .line.s4 { stroke: var(--series-4); }
+.viz .dot.s4 { fill: var(--series-4); }
+.viz .line.s5 { stroke: var(--series-5); }
+.viz .dot.s5 { fill: var(--series-5); }
+.viz .line.s6 { stroke: var(--series-6); }
+.viz .dot.s6 { fill: var(--series-6); }
+.viz .line.s7 { stroke: var(--series-7); }
+.viz .dot.s7 { fill: var(--series-7); }
+.viz .line.s8 { stroke: var(--series-8); }
+.viz .dot.s8 { fill: var(--series-8); }
+.viz .line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; pointer-events: none; }
+.viz .dot { stroke: var(--panel); stroke-width: 2; pointer-events: none; }
+.subnav .sep { width: 1px; background: var(--line); margin: 0 4px; }
+.viz-tip div span { margin-left: auto; }

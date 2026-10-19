@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { num } from "./util";
-import UsageChart, { type Metric, type UsagePoint } from "./UsageChart";
+import UsageChart, { type Kind, type Metric, type UsagePoint } from "./UsageChart";
 
 interface ModelUsage {
   model: string;
@@ -25,6 +25,8 @@ export default function Usage() {
   const [rows, setRows] = useState<ModelUsage[]>([]);
   const [points, setPoints] = useState<UsagePoint[]>([]);
   const [metric, setMetric] = useState<Metric>("cost_usd");
+  const [kind, setKind] = useState<Kind>(() => (localStorage.getItem("dat.usage.kind") as Kind) || "bars");
+  const pickKind = (k: Kind) => { setKind(k); localStorage.setItem("dat.usage.kind", k); };
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -63,9 +65,12 @@ export default function Usage() {
           <nav className="subnav inline">
             <button className={metric === "cost_usd" ? "on" : ""} onClick={() => setMetric("cost_usd")}>Cost</button>
             <button className={metric === "tokens" ? "on" : ""} onClick={() => setMetric("tokens")}>Tokens</button>
+            <span className="sep" />
+            <button className={kind === "bars" ? "on" : ""} onClick={() => pickKind("bars")}>Bars</button>
+            <button className={kind === "lines" ? "on" : ""} onClick={() => pickKind("lines")}>Lines</button>
           </nav>
         </div>
-        <UsageChart points={points} metric={metric} bucket={bucketFor(range)} offset={OFFSET}
+        <UsageChart points={points} metric={metric} kind={kind} bucket={bucketFor(range)} offset={OFFSET}
           start={range ? Math.floor(Date.now() / 1000) - range : Math.min(...points.map((p) => p.t), Date.now() / 1000)}
           end={Math.floor(Date.now() / 1000)} />
       </section>

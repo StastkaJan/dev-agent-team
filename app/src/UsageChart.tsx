@@ -8,6 +8,7 @@ export interface UsagePoint {
   cost_usd: number;
 }
 export type Metric = "cost_usd" | "tokens";
+export type Kind = "bars" | "lines";
 
 // Categorical slots (validated light + dark, see styles.css --series-*); a model
 // keeps its slot whatever else is on screen.
@@ -23,8 +24,8 @@ const short = (m: string) => m.replace(/^claude-/, "");
 const W = 760, H = 220, L = 48, R = 8, T = 8, B = 24, GAP = 2, MAX_BAR = 24;
 
 /// Stacked columns per time bucket, one segment per model.
-export default function UsageChart(props: { points: UsagePoint[]; start: number; end: number; bucket: number; offset: number; metric: Metric }) {
-  const { points, bucket, metric } = props;
+export default function UsageChart(props: { points: UsagePoint[]; start: number; end: number; bucket: number; offset: number; metric: Metric; kind: Kind }) {
+  const { points, bucket, metric, kind } = props;
   const [hover, setHover] = useState<number | null>(null);
   const models = [...new Set(points.map((p) => p.model))];
   models.sort((a, b) => slot(a, models) - slot(b, models));
@@ -40,7 +41,10 @@ export default function UsageChart(props: { points: UsagePoint[]; start: number;
   }
   const value = (t: number, m: string) => at.get(`${t}|${m}`) ?? 0;
   const totals = buckets.map((t) => models.reduce((a, m) => a + value(t, m), 0));
-  const max = niceMax(Math.max(...totals, 0));
+  // stacked bars scale to the day's total; lines to the largest single model value
+  const peak = kind === "bars" ? Math.max(...totals, 0)
+    : Math.max(0, ...buckets.flatMap((t) => models.map((m) => value(t, m))));
+  const max = niceMax(peak);
   const ticks = [0, max / 2, max];
 
   const plotW = W - L - R, plotH = H - T - B;
@@ -75,10 +79,21 @@ export default function UsageChart(props: { points: UsagePoint[]; start: number;
               <text className="tick" x={L - 6} y={T + plotH - y(v) + 4} textAnchor="end">{fmt(v)}</text>
             </g>
           ))}
+          {kind === "lines" && models.map((m) => {
+            const xy = buckets.map((t, i) => [L + i * band + band / 2, T + plotH - y(value(t, m))]);
+            const [ex, ey] = xy[xy.length - 1];
+            return (
+              <g key={m}>
+                <polyline className={`line s${slot(m, models)}`} points={xy.map((p) => p.join(",")).join(" ")} />
+                <circle className={`dot s${slot(m, models)}`} cx={ex} cy={ey} r={4} />
+                {hover != null && <circle className={`dot s${slot(m, models)}`} cx={xy[hover][0]} cy={xy[hover][1]} r={4} />}
+              </g>
+            );
+          })}
           {buckets.map((t, i) => {
             const x = L + i * band + (band - barW) / 2;
             let base = T + plotH;
-            const segs = models.map((m) => ({ m, v: value(t, m) })).filter((s) => s.v > 0);
+            const segs = kind === "bars" ? models.map((m) => ({ m, v: value(t, m) })).filter((s) => s.v > 0) : [];
             return (
               <g key={t}>
                 {segs.map((s, si) => {
