@@ -29,6 +29,5 @@ PR records `data/local/prs/calc/<id>.json`.
 
 ## Gotchas
 - Never `pkill -f <pattern>` from a Bash call: the pattern is in that shell's own command line, so it kills itself (exit 144). Stop serve/app with `pkill -x dat` / `pkill -x dat-app`; others by PID.
-  (its own command line matches). Use `pkill -x dat` (matches the process name only).
 - Haiku is lenient on severity; judge prompt quality on sonnet/opus before tuning hard.
 - The state DB is shared with other profiles' issues; old e2e issues in PR_MONITOR just poll.
