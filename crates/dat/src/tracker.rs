@@ -87,10 +87,12 @@ impl Tracker {
         match p.tracker.kind.as_str() {
             "local" => Ok(Tracker::Local { dir: root.join(&p.tracker.local_dir) }),
             "jira" => {
-                let env = env_file(&root.join("secrets/jira.env"))?;
-                let (email, token) = (env.get("JIRA_EMAIL").cloned(), env.get("JIRA_TOKEN").cloned());
-                let (Some(email), Some(token)) = (email, token) else {
-                    bail!("secrets/jira.env needs JIRA_EMAIL and JIRA_TOKEN");
+                const HOW: &str = "Jira not connected: create secrets/jira.env with JIRA_EMAIL=<you> and \
+                    JIRA_TOKEN=<API token from https://id.atlassian.com/manage-profile/security/api-tokens>";
+                let env = env_file(&root.join("secrets/jira.env")).context(HOW)?;
+                let get = |k: &str| env.get(k).filter(|v| !v.is_empty()).cloned();
+                let (Some(email), Some(token)) = (get("JIRA_EMAIL"), get("JIRA_TOKEN")) else {
+                    bail!(HOW);
                 };
                 let http = reqwest::Client::new();
                 let base = p.tracker.base_url.trim_end_matches('/').to_string();
