@@ -200,6 +200,25 @@ impl App {
         })
     }
 
+    /// Tokens and cost per model spent on this issue so far (for inbox summaries).
+    pub(crate) fn models_used(&self, key: &str) -> Result<Value> {
+        self.db(|c| {
+            let mut s = c.prepare(
+                "SELECT m.key, COUNT(*), SUM(json_extract(m.value, '$.input')), SUM(json_extract(m.value, '$.output')),
+                        SUM(json_extract(m.value, '$.cache_read')), SUM(json_extract(m.value, '$.cache_write')),
+                        SUM(json_extract(m.value, '$.cost_usd'))
+                 FROM events e, json_each(e.json, '$.models') m
+                 WHERE e.team_id = ?1 AND e.kind = 'job_finished' GROUP BY m.key",
+            )?;
+            let rows = s.query_map([key], |r| {
+                Ok((r.get::<_, String>(0)?, json!({"jobs": r.get::<_, i64>(1)?, "input": r.get::<_, i64>(2)?,
+                    "output": r.get::<_, i64>(3)?, "cache_read": r.get::<_, i64>(4)?,
+                    "cache_write": r.get::<_, i64>(5)?, "cost_usd": r.get::<_, f64>(6)?})))
+            })?;
+            Ok(Value::Object(rows.collect::<rusqlite::Result<_>>()?))
+        })
+    }
+
     pub(crate) fn repo(&self, ctx: &Ctx) -> Result<&profile::Repo> {
         let name = ctx.repo.as_deref().context("no repo chosen")?;
         self.profile.repos.get(name).with_context(|| format!("repo {name} not in profile"))
@@ -744,7 +763,8 @@ impl App {
             ]);
             self.tracker.comment(key, &text).await?;
         }
-        self.inbox_add(key, "pr_ready", &format!("{key}: PR ready for your review"), json!({"url": pr.url}))?;
+        self.inbox_add(key, "pr_ready", &format!("{key}: PR ready for your review"),
+            json!({"url": pr.url, "models": self.models_used(key)?}))?;
         ctx.next_check = db::now() + PR_CHECK_SECS;
         Ok(IssueState::PrMonitor)
     }

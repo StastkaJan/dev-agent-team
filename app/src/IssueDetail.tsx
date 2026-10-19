@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { IssueDetail as Detail, Event } from "./types";
-import { ago, Link, num, time } from "./util";
+import { ago, Link, ModelUsage, num, time } from "./util";
 import JobView from "./JobView";
 import ReviewView from "./ReviewView";
 import Findings from "./Findings";
@@ -71,6 +71,7 @@ export default function IssueDetail({ issueKey, onBack }: { issueKey: string; on
             cache write {num(d.tokens.cache_write)})
           </span>
         </dd>
+        <dt>By model</dt><dd><ModelUsage models={d.models} /></dd>
       </dl>
 
       {issue.description && (
@@ -140,10 +141,12 @@ function TimelineRow({ e, onOpen }: { e: Event; onOpen: (id: string) => void }) 
       text = (
         <>
           <b>{x.role}</b> {x.error ? <span className="error">{x.error}</span> : out.status}
-          <span className="muted">
-            {" "}${(x.cost_usd ?? 0).toFixed(4)}
-            {x.tokens && ` · ${num(x.tokens.input + x.tokens.output + x.tokens.cache_read + x.tokens.cache_write)} tokens (out ${num(x.tokens.output)})`}
-          </span>
+          {x.models ? <> <ModelUsage models={x.models} /></> : (
+            <span className="muted">
+              {" "}${(x.cost_usd ?? 0).toFixed(4)}
+              {x.tokens && ` · ${num(x.tokens.input + x.tokens.output + x.tokens.cache_read + x.tokens.cache_write)} tokens (out ${num(x.tokens.output)})`}
+            </span>
+          )}
           {out.summary && <div className="muted">{out.summary}</div>}
         </>
       );

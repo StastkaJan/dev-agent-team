@@ -112,6 +112,8 @@ struct IssueDetail {
     events: Vec<Event>,
     cost_usd: f64,
     tokens: Value,
+    /// Per model: {model: {input, output, cache_read, cache_write, cost_usd, jobs}}.
+    models: Value,
 }
 
 fn open_inbox(c: &Connection) -> rusqlite::Result<Vec<InboxItem>> {
@@ -255,6 +257,7 @@ fn issue_detail(key: String) -> Result<IssueDetail, String> {
         .map_err(|e| e.to_string())?;
     let tokens = serde_json::json!({"input": input, "output": output, "cache_read": cache_read,
         "cache_write": cache_write, "total": input + output + cache_read + cache_write});
+    let models = issue_models(&c, &key).map_err(|e| e.to_string())?;
     Ok(IssueDetail {
         key,
         state,
@@ -265,7 +268,24 @@ fn issue_detail(key: String) -> Result<IssueDetail, String> {
         events,
         cost_usd,
         tokens,
+        models,
     })
+}
+
+fn issue_models(c: &Connection, key: &str) -> rusqlite::Result<Value> {
+    let mut s = c.prepare(
+        "SELECT m.key, COUNT(*), SUM(json_extract(m.value, '$.input')), SUM(json_extract(m.value, '$.output')),
+                SUM(json_extract(m.value, '$.cache_read')), SUM(json_extract(m.value, '$.cache_write')),
+                SUM(json_extract(m.value, '$.cost_usd'))
+         FROM events e, json_each(e.json, '$.models') m
+         WHERE e.team_id = ?1 AND e.kind = 'job_finished' GROUP BY m.key ORDER BY 7 DESC",
+    )?;
+    let rows = s.query_map([key], |r| {
+        Ok((r.get::<_, String>(0)?, serde_json::json!({"jobs": r.get::<_, i64>(1)?, "input": r.get::<_, i64>(2)?,
+            "output": r.get::<_, i64>(3)?, "cache_read": r.get::<_, i64>(4)?, "cache_write": r.get::<_, i64>(5)?,
+            "cost_usd": r.get::<_, f64>(6)?})))
+    })?;
+    Ok(Value::Object(rows.collect::<rusqlite::Result<_>>()?))
 }
 
 const MAX_BODY: usize = 4000;

@@ -35,3 +35,22 @@ export function Link({ url, label }: { url?: string | null; label?: string }) {
     </>
   );
 }
+
+type Usage = { input: number; output: number; cache_read: number; cache_write: number; cost_usd: number; jobs?: number };
+
+/// "opus-5-5 · 123.4k tokens (out 5.2k) · $0.42" per model.
+export function ModelUsage({ models }: { models?: Record<string, Usage> | null }) {
+  const list = Object.entries(models ?? {}).sort((a, b) => b[1].cost_usd - a[1].cost_usd);
+  if (list.length === 0) return null;
+  return (
+    <span className="models">
+      {list.map(([m, u]) => (
+        <span key={m} className="model-chip">
+          <b>{m.replace(/^claude-/, "")}</b>
+          {u.jobs != null && ` · ${u.jobs} job${u.jobs === 1 ? "" : "s"}`}
+          {` · ${num(u.input + u.output + u.cache_read + u.cache_write)} tokens (out ${num(u.output)}) · $${u.cost_usd.toFixed(u.cost_usd < 1 ? 4 : 2)}`}
+        </span>
+      ))}
+    </span>
+  );
+}

@@ -44,4 +44,5 @@ export interface IssueDetail {
   events: Event[];
   cost_usd: number;
   tokens: { input: number; output: number; cache_read: number; cache_write: number; total: number };
+  models: Record<string, { input: number; output: number; cache_read: number; cache_write: number; cost_usd: number; jobs: number }>;
 }

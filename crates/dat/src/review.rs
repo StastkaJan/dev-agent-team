@@ -432,7 +432,7 @@ impl App {
             summary.push_str(&format!(" {outside} finding(s) point outside the diff and won't be posted inline."));
         }
         ctx.inbox = Some(self.inbox_add(key, "pr_review", &format!("{key}: review drafted — {}", r.info.title),
-            json!({"url": r.info.url, "summary": summary, "findings": r.findings,
+            json!({"url": r.info.url, "summary": summary, "findings": r.findings, "models": self.models_used(key)?,
                    "how": "open the issue's Code review tab to edit and submit; `skip` = don't post"}))?);
         Ok(IssueState::MyReview)
     }

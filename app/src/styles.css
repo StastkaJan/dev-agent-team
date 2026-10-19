@@ -162,3 +162,6 @@ td.nowrap { white-space: nowrap; }
 .line-comment.team { border-left: 3px solid var(--accent); }
 .outside { border-left: 4px solid var(--warn); }
 tr.total td { border-top: 2px solid var(--line); }
+.models { display: inline-flex; flex-wrap: wrap; gap: 4px 6px; }
+.model-chip { font-size: 12px; padding: 0 8px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); color: var(--muted); }
+.model-chip b { color: var(--text); font-weight: 600; }
