@@ -35,6 +35,8 @@ export function windowLine(samples: QuotaSample[], key: "five_hour" | "seven_day
     const next = samples[i + 1]?.ts ?? end;
     if (r != null && r > s.ts && r < next) pts.push([r, v], [r, 0]);
   });
+  // the last value holds until now (or until its reset, already added above)
+  if (pts.length && pts[pts.length - 1][0] < end) pts.push([end, pts[pts.length - 1][1]]);
   return pts;
 }
 
@@ -50,7 +52,9 @@ export default function QuotaChart({ samples, start, end }: { samples: QuotaSamp
   const creds = [...new Set(samples.map((s) => s.credential))].sort();
   if (creds.length === 0) return <p className="muted">No quota readings yet (recorded with every agent run).</p>;
 
-  const lo = Math.max(start, Math.min(...samples.map((s) => s.ts)));
+  // the axis spans the chosen range; `start` 0 ("All") starts at the first reading
+  const first = Math.min(...samples.map((s) => s.ts));
+  const lo = start > 0 ? start : first;
   const plotW = W - L - R, plotH = H - T - B;
   const x = (t: number) => L + ((Math.max(t, lo) - lo) / Math.max(end - lo, 1)) * plotW;
   const y = (v: number) => T + plotH - v * plotH;
@@ -65,7 +69,12 @@ export default function QuotaChart({ samples, start, end }: { samples: QuotaSamp
     return span <= 2 * 86400 ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
       : d.toLocaleDateString([], { day: "numeric", month: "numeric" });
   };
-  const xTicks = Array.from({ length: 6 }, (_, i) => lo + (span * i) / 5);
+  // ticks on whole local hours/days, at most ~8
+  const off = -new Date().getTimezoneOffset() * 60;
+  const step = [3600, 7200, 4 * 3600, 6 * 3600, 12 * 3600, 86400, 2 * 86400, 7 * 86400, 30 * 86400]
+    .find((st) => span / st <= 8) ?? 30 * 86400;
+  const xTicks: number[] = [];
+  for (let t = Math.ceil((lo + off) / step) * step - off; t <= end; t += step) xTicks.push(t);
   const hoverT = hover == null ? null : lo + ((hover - L) / plotW) * span;
 
   return (
@@ -91,8 +100,9 @@ export default function QuotaChart({ samples, start, end }: { samples: QuotaSamp
             </g>
           ))}
           <line className="ref" x1={L} x2={W - R} y1={y(SATURATE_AT)} y2={y(SATURATE_AT)} />
-          {xTicks.map((t, i) => (
-            <text key={t} className="tick" x={x(t)} y={H - 6} textAnchor={i === 0 ? "start" : i === xTicks.length - 1 ? "end" : "middle"}>{fmtT(t)}</text>
+          {xTicks.map((t) => (
+            <text key={t} className="tick" x={x(t)} y={H - 6}
+              textAnchor={x(t) < L + 30 ? "start" : x(t) > W - R - 30 ? "end" : "middle"}>{fmtT(t)}</text>
           ))}
           {series.map((s) => {
             const p = s.pts.filter(([t]) => t >= lo);
@@ -125,6 +135,7 @@ export default function QuotaChart({ samples, start, end }: { samples: QuotaSamp
       <p className="muted small">
         Readings come with every agent run (and “Refresh now”); use outside the team (your own Claude sessions)
         shows up at the next reading.{" "}
+        {first > lo + (end - lo) * 0.02 && <>No readings before {new Date(first * 1000).toLocaleString([], { dateStyle: "short", timeStyle: "short" })}. </>}
         {creds.map((c) => {
           const s = samples.filter((x) => x.credential === c).at(-1)!;
           const now = Date.now() / 1000;
