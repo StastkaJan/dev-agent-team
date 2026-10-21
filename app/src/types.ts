@@ -17,6 +17,7 @@ export interface Issue {
   cost_usd: number;
   tokens: number;
   kind: "issue" | "review";
+  package: string;
 }
 export interface Cred {
   id: string;

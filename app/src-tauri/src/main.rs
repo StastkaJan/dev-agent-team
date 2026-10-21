@@ -60,6 +60,7 @@ struct Issue {
     tokens: i64,
     /// `issue` (my ticket) or `review` (someone else's PR, §3.5).
     kind: String,
+    package: String,
 }
 
 #[derive(Serialize)]
@@ -172,7 +173,8 @@ fn issues() -> Result<Vec<Issue>, String> {
                                + COALESCE(json_extract(e.json, '$.tokens.output'), 0)
                                + COALESCE(json_extract(e.json, '$.tokens.cache_read'), 0)
                                + COALESCE(json_extract(e.json, '$.tokens.cache_write'), 0)), 0),
-                    CASE WHEN json_type(i.ctx, '$.review') = 'object' THEN 'review' ELSE 'issue' END
+                    CASE WHEN json_type(i.ctx, '$.review') = 'object' THEN 'review' ELSE 'issue' END,
+                    COALESCE(json_extract(i.ctx, '$.package.id'), 'team')
              FROM issues i LEFT JOIN events e ON e.team_id = i.key AND e.kind = 'job_finished'
              GROUP BY i.key ORDER BY i.updated_at DESC",
         )
@@ -188,6 +190,7 @@ fn issues() -> Result<Vec<Issue>, String> {
                 cost_usd: r.get(5)?,
                 tokens: r.get(6)?,
                 kind: r.get(7)?,
+                package: r.get(8)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -695,13 +698,22 @@ async fn review_requests() -> Result<Value, String> {
 }
 
 #[tauri::command]
-async fn start_review(repo: String, id: u64) -> Result<(), String> {
-    dat(vec!["review".into(), repo, id.to_string()]).await.map(|_| ())
+async fn start_review(repo: String, id: u64, package: Option<String>, subagents: Option<bool>) -> Result<(), String> {
+    let mut args = vec!["review".into(), repo, id.to_string(), "--package".into(), package.unwrap_or_else(|| "team".into())];
+    if subagents == Some(true) { args.push("--subagents".into()); }
+    dat(args).await.map(|_| ())
 }
 
 #[tauri::command]
-async fn start_ticket(key: String) -> Result<(), String> {
-    dat(vec!["start".into(), key]).await.map(|_| ())
+async fn start_ticket(key: String, package: Option<String>, subagents: Option<bool>) -> Result<(), String> {
+    let mut args = vec!["start".into(), key, "--package".into(), package.unwrap_or_else(|| "team".into())];
+    if subagents == Some(true) { args.push("--subagents".into()); }
+    dat(args).await.map(|_| ())
+}
+
+#[tauri::command]
+async fn packages() -> Result<Value, String> {
+    serde_json::from_str(&dat(vec!["packages".into()]).await?).map_err(|e| e.to_string())
 }
 
 fn show_main(app: &AppHandle) {
@@ -761,7 +773,7 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
-        .invoke_handler(tauri::generate_handler![inbox, answer, issues, creds, issue_detail, refresh_creds, open_url, tickets, start_ticket, job, review, submit_review, findings, ticket, log_ui_error, review_requests, start_review, cached, usage, usage_series, quota_series])
+        .invoke_handler(tauri::generate_handler![inbox, answer, issues, creds, issue_detail, refresh_creds, open_url, tickets, start_ticket, job, review, submit_review, findings, ticket, log_ui_error, review_requests, start_review, packages, cached, usage, usage_series, quota_series])
         .setup(|app| {
             // Only the release build (pages embedded) may start at login; enabling
             // rewrites the entry to this binary. Dev builds need the vite server.

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { PackageSelect, defaultSelection } from "./Packages";
 import type { Issue } from "./types";
 import { ago, Link } from "./util";
 
@@ -12,6 +13,7 @@ interface Request {
 
 /// PRs by others where I'm a reviewer (§3.5): hand one to the team, follow its passes.
 export default function Reviews({ issues, onOpenIssue }: { issues: Issue[]; onOpenIssue: (key: string) => void }) {
+  const [selection, setSelection] = useState(defaultSelection);
   const [requests, setRequests] = useState<Request[] | null>(null);
   const [errors, setErrors] = useState<{ repo: string; error: string }[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
@@ -34,7 +36,7 @@ export default function Reviews({ issues, onOpenIssue }: { issues: Issue[]; onOp
   const start = async (r: Request) => {
     setBusy(r.key);
     try {
-      await invoke("start_review", { repo: r.repo, id: r.pr.id });
+      await invoke("start_review", { repo: r.repo, id: r.pr.id, ...selection });
       load();
     } catch (e) {
       setError(String(e));
@@ -50,6 +52,7 @@ export default function Reviews({ issues, onOpenIssue }: { issues: Issue[]; onOp
         <h3>Review requests</h3>
         <button disabled={loading} onClick={load}>{loading ? "Updating…" : "Reload"}</button>
       </div>
+      <PackageSelect capability="review" value={selection} onChange={setSelection} disabled={busy !== null} />
       {error && <div className="error">{error}</div>}
       {errors.map((e) => <div key={e.repo} className="muted small">{e.repo}: {e.error}</div>)}
       {requests === null ? <p className="muted">Loading…</p> : requests.length === 0 ? (

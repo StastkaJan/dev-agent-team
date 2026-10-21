@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { usePackages } from "./Packages";
 import type { Issue } from "./types";
 
 type Actor = "code" | "agents" | "you";
@@ -51,13 +52,37 @@ const REVIEW: Step[] = [
   { states: ["DONE"], title: "Done", actor: "code", what: "PR merged or declined." },
 ];
 
+const LIGHT_ISSUE: Step[] = [
+  ISSUE[0],
+  { states: ["TRIAGE", "NEEDS_INFO"], title: "Understand", actor: "agents", what: "The lead identifies the repo and acceptance criteria; asks only blocking questions." },
+  { states: ["PLANNING"], title: "Implement and check", actor: "agents", what: "One lead plans, edits source and tests, reviews its diff, and prepares PR text. Optional read-only helpers.", back: ["Host checks failures return to the lead; up to 4 attempts"] },
+  { states: ["PR_DRAFT"], title: "Create PR", actor: "code", what: "Publish the lead's result using the existing PR integration." },
+  { states: ["CI_WAIT", "UAT"], title: "CI", actor: "code", what: "Check the PR pipeline.", back: ["Failures return to the lead"] },
+  { states: ["PR_READY", "PR_MONITOR"], title: "Your review", actor: "you", what: "Review the PR in the app.", back: ["Requested changes return to the lead"] },
+  ISSUE[9],
+];
+const LIGHT_REVIEW: Step[] = [
+  REVIEW[0], REVIEW[1],
+  { states: ["REVIEW_LOOP"], title: "Review", actor: "agents", what: "One lead inspects the diff and affected code, verifies findings, and drafts comments. Optional read-only helpers." },
+  REVIEW[3], REVIEW[4], REVIEW[5],
+];
+
 const ANY = ["ESCALATED", "WAITING_QUOTA"];
 
 export default function Workflows({ issues, onOpenIssue }: { issues: Issue[]; onOpenIssue: (key: string) => void }) {
+  const { packages, error } = usePackages();
   return (
     <div className="workflows">
-      <Flow name="Ticket → PR" kind="issue" steps={ISSUE} issues={issues} onOpenIssue={onOpenIssue} />
-      <Flow name="Review someone else's PR" kind="review" steps={REVIEW} issues={issues} onOpenIssue={onOpenIssue} />
+      <p className="muted">Choose a package when starting a ticket or review. Each run keeps its package and version. Existing runs use Dev team.</p>
+      {error && <div className="error">{error}</div>}
+      {packages.map((p) => <section key={p.id}>
+        <h2>{p.name} · v{p.version}</h2>
+        <p>{p.description} {p.model && <span className="muted">Model: {p.model}.</span>}</p>
+        {p.capabilities.includes("ticket") && <Flow name="Ticket → PR" kind="issue"
+          steps={p.engine === "team" ? ISSUE : LIGHT_ISSUE} issues={issues.filter((i) => (i.package ?? "team") === p.id)} onOpenIssue={onOpenIssue} />}
+        {p.capabilities.includes("review") && <Flow name="Review someone else's PR" kind="review"
+          steps={p.engine === "team" ? REVIEW : LIGHT_REVIEW} issues={issues.filter((i) => (i.package ?? "team") === p.id)} onOpenIssue={onOpenIssue} />}
+      </section>)}
       <p className="muted small">
         Any step can go to <b>ESCALATED</b> (stuck, needs your direction) or <b>WAITING_QUOTA</b> (no credential left)
         and resumes where it left off. Legend: <span className="actor a-code">code</span>{" "}

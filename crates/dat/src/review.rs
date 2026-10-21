@@ -68,6 +68,10 @@ pub fn review_key(repo: &str, id: u64) -> String {
 
 /// Put a PR in front of the team; finished reviews start over.
 pub fn enqueue_review(c: &Connection, repo: &str, info: &PrInfo, via: &str) -> Result<String> {
+    enqueue_review_with_package(c, repo, info, via, None)
+}
+
+pub fn enqueue_review_with_package(c: &Connection, repo: &str, info: &PrInfo, via: &str, package: Option<crate::packages::Selection>) -> Result<String> {
     let key = review_key(repo, info.id);
     let state: Option<String> =
         c.query_row("SELECT state FROM issues WHERE key = ?1", [&key], |r| r.get(0)).optional()?;
@@ -75,6 +79,7 @@ pub fn enqueue_review(c: &Connection, repo: &str, info: &PrInfo, via: &str) -> R
         bail!("{key} is already with the team ({s})");
     }
     let ctx = Ctx {
+        package,
         repo: Some(repo.into()),
         review: Some(Review { info: info.clone(), ..Default::default() }),
         ..Default::default()
@@ -340,6 +345,50 @@ impl App {
         }
     }
 
+    pub(crate) async fn light_review(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
+        let r = Self::rv(ctx)?.clone();
+        if r.stage == "light_done" { return self.draft_ready(key, ctx); }
+        let wt = Self::wt(ctx)?;
+        let base = r.since.as_deref().unwrap_or(&r.merge_base);
+        let diff = git::diff(&wt, base, false)?;
+        let changed = git::changed_files(&wt, base)?;
+        let out = self.agent(key, ctx, "code_reviewer", json!({
+            "pr": Self::pr_json(&r), "ticket": Self::ticket_json(&r), "ci": r.ci,
+            "diff": diff, "changed_files": changed, "previous": r.previous,
+            "incremental": r.since.is_some(),
+        })).await?;
+        let anchors = new_side_lines(&diff);
+        let mut findings: Vec<Value> = vec![];
+        for mut f in out["payload"]["findings"].as_array().cloned().unwrap_or_default() {
+            if findings.iter().any(|old| same_claim(old, &f)) { continue; }
+            if !blocks(&f) && findings.iter().filter(|f| !blocks(f)).count() >= self.profile.review.max_nits { continue; }
+            f["id"] = json!(format!("light-{}", findings.len() + 1));
+            f["source"] = json!("lead");
+            f["anchor"] = json!(match anchors.get(f["file"].as_str().unwrap_or_default()) {
+                None => "outside_diff",
+                Some(lines) if f["line"].as_u64().is_some_and(|l| lines.contains(&l)) => "line",
+                Some(_) => "file",
+            });
+            f["comment"] = json!(format!("{}\n\n{}\n\n{}", f["claim"].as_str().unwrap_or_default(),
+                f["evidence"].as_str().unwrap_or_default(), f["suggestion"].as_str().unwrap_or_default()));
+            self.db(|c| {
+                c.execute("INSERT OR REPLACE INTO findings (id, team_id, repo, source_role, json, verdict_severity, status)
+                    VALUES (?1, ?2, ?3, 'lead', ?4, ?5, 'draft')",
+                    params![format!("{key}-{}", f["id"].as_str().unwrap()), key, ctx.repo, f.to_string(), f["severity"].as_str()])?;
+                Ok(())
+            })?;
+            findings.push(f);
+        }
+        let rv = Self::rv(ctx)?;
+        rv.round = 1;
+        rv.new_per_round = vec![findings.iter().filter(|f| blocks(f)).count()];
+        rv.findings = findings;
+        rv.stage = "light_done".into();
+        ctx.lead_output = Some(out);
+        self.save_ctx(key, ctx)?;
+        self.draft_ready(key, ctx)
+    }
+
     /// Each candidate in a fresh verifier context (real / relevant / important).
     async fn verify_round(&self, key: &str, ctx: &mut Ctx, diff: &str) -> Result<()> {
         let anchors = new_side_lines(diff);
@@ -421,6 +470,11 @@ impl App {
             "{major} blocker/major + {} nit after {} rounds (new per round: {:?}); CI {}.",
             r.findings.len() - major, r.round, r.new_per_round, r.ci
         );
+        if self.is_light(ctx)? {
+            summary = format!("{major} blocker/major + {} nit in one lead pass; CI {}. {}",
+                r.findings.len() - major, r.ci,
+                ctx.lead_output.as_ref().and_then(|o| o["summary"].as_str()).unwrap_or_default());
+        }
         if r.saturated {
             summary.push_str(" Still finding issues at the round cap: the PR probably needs rework.");
         }

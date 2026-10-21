@@ -55,7 +55,7 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
         ? verdict === "skip" ? "Skipped: nothing posted." : `Submitted: ${comments.length} comment(s) get posted, verdict ${verdict}.`
         : verdict === "approve"
         ? "Approved."
-        : "Changes requested. The manager re-plans with your comments and the PR is updated.");
+        : "Changes requested. The selected workflow addresses your comments and updates the PR.");
       setComments([]);
       setSummary("");
     } catch (e) {

@@ -38,6 +38,7 @@ struct RawAgent {
 
 #[derive(Debug, Clone)]
 pub struct Agent {
+    pub subagents: bool,
     pub role: String,
     pub image: String,
     pub model: String,
@@ -89,6 +90,7 @@ pub fn load_agents(root: &Path) -> Result<BTreeMap<String, Agent>> {
                 max_turns: a.max_turns.or(d.max_turns).unwrap_or(60),
                 output_schema: root
                     .join(a.output_schema.unwrap_or_else(|| format!("schemas/{role}.json"))),
+                subagents: false,
                 role: role.clone(),
             };
             Ok((role, agent))

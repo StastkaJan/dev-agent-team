@@ -1,0 +1,159 @@
+//! Local workflow bundles. Engines are host code; package files are configuration.
+use crate::config::{Agent, Workspace};
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Engine { Team, SingleAgent }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Capability { Ticket, Review }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Package {
+    pub id: String,
+    pub version: u32,
+    pub name: String,
+    pub description: String,
+    pub engine: Engine,
+    pub capabilities: Vec<Capability>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub subagents: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Selection {
+    pub id: String,
+    pub version: u32,
+    pub subagents: bool,
+}
+
+pub fn load(root: &Path, id: &str) -> Result<Package> {
+    ensure!(!id.is_empty() && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'), "invalid package id");
+    let dir = root.join("packages").join(id);
+    let p: Package = serde_json::from_str(&std::fs::read_to_string(dir.join("package.json"))?)
+        .with_context(|| format!("package {id}"))?;
+    ensure!(p.id == id && p.version > 0 && !p.name.trim().is_empty(), "invalid package metadata: {id}");
+    ensure!(!p.capabilities.is_empty(), "package {id} has no workflows");
+    if p.engine == Engine::Team {
+        ensure!(id == "team" && !p.subagents, "team engine is reserved for the existing workflows");
+    } else {
+        ensure!(p.model.as_ref().is_some_and(|m| !m.trim().is_empty()), "package {id} needs a model");
+        for stage in ["triage", "work", "review"] {
+            if (stage == "review" && !p.capabilities.contains(&Capability::Review))
+                || (stage != "review" && !p.capabilities.contains(&Capability::Ticket)) { continue; }
+            ensure!(dir.join(format!("{stage}.md")).is_file(), "package {id}: missing {stage}.md");
+        }
+    }
+    Ok(p)
+}
+
+pub fn list(root: &Path) -> Result<Vec<Package>> {
+    let mut packages = vec![];
+    for entry in std::fs::read_dir(root.join("packages"))? {
+        let path = entry?.path();
+        if path.join("package.json").is_file() {
+            packages.push(load(root, path.file_name().and_then(|s| s.to_str()).context("package name")?)?);
+        }
+    }
+    packages.sort_by_key(|p| (p.id != "team", p.name.clone()));
+    Ok(packages)
+}
+
+pub fn select(root: &Path, id: &str, capability: Capability, subagents: bool) -> Result<Selection> {
+    let p = load(root, id)?;
+    ensure!(p.capabilities.contains(&capability), "package {id} does not support {capability:?}");
+    ensure!(!subagents || p.subagents, "package {id} does not support subagents");
+    Ok(Selection { id: p.id, version: p.version, subagents })
+}
+
+impl Selection {
+    pub fn package(&self, root: &Path) -> Result<Package> {
+        let p = load(root, &self.id)?;
+        ensure!(p.version == self.version, "package {} version changed; restore version {} to resume this run", self.id, self.version);
+        ensure!(!self.subagents || p.subagents, "package no longer supports this run's subagents");
+        Ok(p)
+    }
+}
+
+impl Package {
+    pub fn agent(&self, root: &Path, role: &str, helpers: bool) -> Result<Agent> {
+        let (stage, schema, mode, tools): (&str, &str, &str, &[&str]) = match role {
+            "refiner" => ("triage", "refiner", "none", &["Read", "Grep", "Glob"]),
+            "lead" => ("work", "pr_writer", "rw", &["Read", "Grep", "Glob", "Edit", "Write", "Bash"]),
+            "code_reviewer" => ("review", "code_reviewer", "ro", &["Read", "Grep", "Glob"]),
+            _ => bail!("role {role} is not part of the single-agent engine"),
+        };
+        let helpers = helpers && stage != "triage";
+        Ok(Agent {
+            role: role.into(), image: "dat/agent-base".into(),
+            model: self.model.clone().context("package model")?,
+            prompt: root.join("packages").join(&self.id).join(format!("{stage}.md")),
+            output_schema: root.join("schemas").join(format!("{schema}.json")),
+            tools: tools.iter().map(|s| s.to_string()).collect(),
+            workspace: Workspace { mode: mode.into(), ..Default::default() },
+            egress: vec!["api.anthropic.com".into()],
+            timeout_secs: 2400, max_turns: 120, subagents: helpers,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn runs_keep_their_package_and_active_runs_cannot_switch() {
+        use crate::{db, flow, review, tracker, vcs};
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let tmp = tempfile::tempdir().unwrap();
+        let c = db::open(&tmp.path().join("state.db")).unwrap();
+        let issue: tracker::Issue = serde_json::from_str(r#"{"key":"PKG-1","summary":"test"}"#).unwrap();
+        let choice = select(&root, "opus-light", Capability::Ticket, true).unwrap();
+        flow::enqueue_with_package(&c, &issue, "test", Some(choice)).unwrap();
+        assert!(flow::enqueue(&c, &issue, "test").is_err());
+        let read = |key: &str| -> flow::Ctx {
+            let raw: String = c.query_row("SELECT ctx FROM issues WHERE key=?1", [key], |r| r.get(0)).unwrap();
+            serde_json::from_str(&raw).unwrap()
+        };
+        let selected = read(&issue.key).package.unwrap();
+        assert_eq!(selected.id, "opus-light");
+        assert!(selected.subagents);
+        assert_eq!(selected.version, 1);
+        c.execute("UPDATE issues SET state='DONE'", []).unwrap();
+        flow::enqueue(&c, &issue, "trigger").unwrap();
+        assert!(read(&issue.key).package.is_none());
+        let info = vcs::PrInfo { id: 7, title: "test".into(), ..Default::default() };
+        let choice = select(&root, "opus-light", Capability::Review, false).unwrap();
+        let key = review::enqueue_review_with_package(&c, "repo", &info, "test", Some(choice)).unwrap();
+        assert!(review::enqueue_review(&c, "repo", &info, "auto").is_err());
+        assert_eq!(read(&key).package.unwrap().id, "opus-light");
+    }
+
+    #[test]
+    fn packages_validate_selection_and_preserve_old_contexts() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let packages = list(&root).unwrap();
+        assert!(packages.iter().any(|p| p.id == "team"));
+        assert!(packages.iter().any(|p| p.id == "opus-light"));
+        assert!(select(&root, "team", Capability::Ticket, true).is_err());
+        assert!(load(&root, "../config").is_err());
+        assert!(load(&root, "unknown").is_err());
+        let mut selection = select(&root, "opus-light", Capability::Review, true).unwrap();
+        let p = selection.package(&root).unwrap();
+        let review = p.agent(&root, "code_reviewer", true).unwrap();
+        assert_eq!(review.workspace.mode, "ro");
+        assert!(!review.tools.contains(&"Bash".into()));
+        assert!(review.subagents);
+        assert!(!p.agent(&root, "refiner", true).unwrap().subagents);
+        selection.version += 1;
+        assert!(selection.package(&root).is_err());
+        let old: crate::flow::Ctx = serde_json::from_str("{}").unwrap();
+        assert!(old.package.is_none());
+    }
+}

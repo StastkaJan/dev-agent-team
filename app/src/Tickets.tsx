@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { PackageSelect, defaultSelection, type Selection } from "./Packages";
 import { ago, Link } from "./util";
 
 interface Ticket {
@@ -58,6 +59,7 @@ function loadView(): View {
 }
 
 export default function Tickets({ onOpenIssue }: { onOpenIssue: (key: string) => void }) {
+  const [selection, setSelection] = useState(defaultSelection);
   const [tickets, setTickets] = useState<Ticket[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -91,7 +93,7 @@ export default function Tickets({ onOpenIssue }: { onOpenIssue: (key: string) =>
 
   if (open) {
     const t = (tickets ?? []).find((x) => x.key === open);
-    return <TicketDetail ticketKey={open} row={t} onBack={() => setOpen(null)} onOpenIssue={onOpenIssue} onSent={load} />;
+    return <TicketDetail selection={selection} onSelection={setSelection} ticketKey={open} row={t} onBack={() => setOpen(null)} onOpenIssue={onOpenIssue} onSent={load} />;
   }
 
   const all = tickets ?? [];
@@ -144,6 +146,7 @@ export default function Tickets({ onOpenIssue }: { onOpenIssue: (key: string) =>
         {filtered ? <button onClick={() => setView(DEFAULT_VIEW)}>Reset</button> : null}
         <button disabled={loading} onClick={load}>{loading ? "Loading…" : "Reload"}</button>
       </div>
+      <PackageSelect capability="ticket" value={selection} onChange={setSelection} />
       <div className="filters">
         <span className="muted">Project</span>
         {projects.map((p) => (
@@ -208,7 +211,7 @@ export default function Tickets({ onOpenIssue }: { onOpenIssue: (key: string) =>
                     <span className="muted">–</span>
                   )}
                 </td>
-                <td className="right" onClick={(e) => e.stopPropagation()}><SendButton ticket={t} onSent={load} /></td>
+                <td className="right" onClick={(e) => e.stopPropagation()}><SendButton selection={selection} ticket={t} onSent={load} /></td>
               </tr>
             ))}
           </tbody>
@@ -219,7 +222,7 @@ export default function Tickets({ onOpenIssue }: { onOpenIssue: (key: string) =>
 }
 
 /// Two clicks: starting a run spends quota.
-function SendButton({ ticket, onSent }: { ticket: Ticket; onSent: () => void }) {
+function SendButton({ ticket, onSent, selection }: { ticket: Ticket; onSent: () => void; selection: Selection }) {
   const [armed, setArmed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -229,6 +232,7 @@ function SendButton({ ticket, onSent }: { ticket: Ticket; onSent: () => void }) 
     const t = setTimeout(() => setArmed(false), 4000);
     return () => clearTimeout(t);
   }, [armed]);
+  useEffect(() => setArmed(false), [selection]);
 
   const active = ticket.team_state && ticket.team_state !== "DONE";
   if (active) return null;
@@ -237,7 +241,7 @@ function SendButton({ ticket, onSent }: { ticket: Ticket; onSent: () => void }) 
     if (!armed) return setArmed(true);
     setBusy(true);
     try {
-      await invoke("start_ticket", { key: ticket.key });
+      await invoke("start_ticket", { key: ticket.key, ...selection });
       setError(null);
       onSent();
     } catch (e) {
@@ -270,6 +274,8 @@ interface FullTicket {
 }
 
 function TicketDetail(props: {
+  selection: Selection;
+  onSelection: (selection: Selection) => void;
   ticketKey: string;
   row?: Ticket;
   onBack: () => void;
@@ -304,7 +310,8 @@ function TicketDetail(props: {
                   <span className={`state s-${t.team_state.toLowerCase()}`}>{t.team_state}</span> open progress →
                 </a>
               ) : <span className="muted">not with the team</span>}{" "}
-              {props.row && <SendButton ticket={{ ...props.row, team_state: t.team_state }} onSent={() => { load(); props.onSent(); }} />}
+              {props.row && <PackageSelect capability="ticket" value={props.selection} onChange={props.onSelection} />}
+              {props.row && <SendButton selection={props.selection} ticket={{ ...props.row, team_state: t.team_state }} onSent={() => { load(); props.onSent(); }} />}
             </dd>
           </dl>
           <section>

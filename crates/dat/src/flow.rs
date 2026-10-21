@@ -38,6 +38,8 @@ impl std::error::Error for NoQuota {}
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Ctx {
+    pub package: Option<crate::packages::Selection>,
+    pub lead_output: Option<Value>,
     pub issue: Option<Issue>,
     pub repo: Option<String>,
     pub acceptance: Vec<String>,
@@ -69,6 +71,7 @@ pub struct App {
     pub root: PathBuf,
     pub profile: profile::Profile,
     pub agents: BTreeMap<String, Agent>,
+    pub model_override: Option<String>,
     pub creds: Vec<Credential>,
     pub conn: Mutex<Connection>,
     pub running: Mutex<HashMap<String, u32>>,
@@ -109,11 +112,15 @@ fn finding_blocks(f: &Value) -> bool {
 /// Put an issue in front of the team: new → DETECTED; finished → fresh run.
 /// Active issues are left alone.
 pub fn enqueue(c: &Connection, issue: &Issue, via: &str) -> Result<()> {
+    enqueue_with_package(c, issue, via, None)
+}
+
+pub fn enqueue_with_package(c: &Connection, issue: &Issue, via: &str, package: Option<crate::packages::Selection>) -> Result<()> {
     let state: Option<String> =
         c.query_row("SELECT state FROM issues WHERE key = ?1", [&issue.key], |r| r.get(0)).optional()?;
     match state.as_deref() {
         Some("DONE") | None => {
-            let ctx = Ctx { issue: Some(issue.clone()), ..Default::default() };
+            let ctx = Ctx { issue: Some(issue.clone()), package, ..Default::default() };
             c.execute(
                 "INSERT INTO issues (key, state, content_hash, ctx, created_at, updated_at)
                  VALUES (?1, 'DETECTED', ?2, ?3, ?4, ?4)
@@ -241,7 +248,12 @@ impl App {
     /// Run one agent job with credential selection, quota bookkeeping,
     /// auto-switch and the commit-per-rw-job rule. Returns the structured output.
     pub async fn agent(&self, key: &str, ctx: &mut Ctx, role: &str, input: Value) -> Result<Value> {
-        let mut agent = self.agents.get(role).with_context(|| format!("role {role} not configured"))?.clone();
+        let mut agent = match ctx.package.as_ref().map(|s| s.package(&self.root)).transpose()? {
+            Some(p) if p.engine == crate::packages::Engine::SingleAgent =>
+                p.agent(&self.root, role, ctx.package.as_ref().is_some_and(|s| s.subagents))?,
+            _ => self.agents.get(role).with_context(|| format!("role {role} not configured"))?.clone(),
+        };
+        if let Some(model) = &self.model_override { agent.model = model.clone(); }
         if let Ok(repo) = self.repo(ctx) {
             agent.workspace.readonly = agent.workspace.readonly.iter().map(|p| repo.expand(p)).collect();
             agent.workspace.writable = agent.workspace.writable.iter().map(|p| repo.expand(p)).collect();
@@ -357,7 +369,9 @@ impl App {
         }
         use IssueState::*;
         if changes_requested && matches!(state, CiWait | Uat | PrReady | PrMonitor | Escalated | Done) {
-            ctx.planning_rounds = ctx.planning_rounds.saturating_sub(1);
+            ctx.planning_rounds = if ctx.package.as_ref().is_some_and(|p| p.id != "team") {
+                0
+            } else { ctx.planning_rounds.saturating_sub(1) };
             return self.save(key, state, Planning, Some(state), &ctx);
         }
         let result = self.handle(key, state, &mut ctx).await;
@@ -380,11 +394,16 @@ impl App {
 
     async fn handle(&self, key: &str, state: IssueState, ctx: &mut Ctx) -> Result<IssueState> {
         use IssueState::*;
+        // Waiting states remain usable even if a package needs repairing.
+        if !matches!(state, NeedsInfo | PlanReview | Escalated | WaitingQuota | Done) {
+            if let Some(p) = &ctx.package { p.package(&self.root)?; }
+        }
         Ok(match state {
             Detected if ctx.review.is_some() => ReviewContext,
             Detected => Triage,
             Triage => self.triage(key, ctx).await?,
             NeedsInfo | PlanReview | Escalated => self.waiting_for_me(key, state, ctx)?,
+            Planning if self.is_light(ctx)? => self.light_work(key, ctx).await?,
             Planning => self.planning(key, ctx).await?,
             Chunks => self.chunks(key, ctx).await?,
             CodeReview | Verify => PrDraft,
@@ -399,10 +418,53 @@ impl App {
             }
             Done => Done,
             ReviewContext => self.review_context(key, ctx).await?,
+            ReviewLoop if self.is_light(ctx)? => self.light_review(key, ctx).await?,
             ReviewLoop => self.review_loop_rounds(key, ctx).await?,
             MyReview => self.my_review(key, ctx).await?,
             ReviewWatch => self.review_watch(key, ctx).await?,
         })
+    }
+
+    pub(crate) fn is_light(&self, ctx: &Ctx) -> Result<bool> {
+        Ok(ctx.package.as_ref().map(|s| s.package(&self.root)).transpose()?
+            .is_some_and(|p| p.engine == crate::packages::Engine::SingleAgent))
+    }
+
+    async fn light_work(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
+        if ctx.planning_rounds >= MAX_PLANNING_ROUNDS { bail!("lead reached the {MAX_PLANNING_ROUNDS}-attempt limit; needs direction"); }
+        self.ensure_worktree(key, ctx).await?;
+        let repo = self.repo(ctx)?.clone();
+        let wt = Self::wt(ctx)?;
+        // Save the attempt before the call so restarts cannot reset the retry cap.
+        ctx.planning_rounds += 1;
+        self.save_ctx(key, ctx)?;
+        let out = self.agent(key, ctx, "lead", json!({
+            "issue": ctx.issue, "acceptance_criteria": ctx.acceptance, "answers": ctx.answers,
+            "feedback": ctx.feedback, "previous_result": ctx.lead_output, "base_sha": ctx.base_sha,
+            "required_sections": repo.pr.required_sections, "fields": ctx.fields,
+            "commands": {"test": repo.commands.test, "lint": repo.commands.lint,
+                "typecheck": repo.commands.typecheck, "build": repo.commands.build},
+        })).await;
+        let out = match out {
+            Err(e) if e.downcast_ref::<NoQuota>().is_some() => {
+                ctx.planning_rounds -= 1;
+                return Err(e);
+            }
+            result => result?,
+        };
+        ctx.plan = Some(json!({"approach": out["summary"], "chunks": []}));
+        ctx.lead_output = Some(out);
+        ctx.feedback.clear();
+        self.save_ctx(key, ctx)?;
+        let results = gates::green(&self.root, &repo, &wt).await?;
+        for r in &results {
+            self.event(key, "gate", json!({"name": r.name, "ok": r.ok}))?;
+            if !r.ok { ctx.feedback.push(format!("{} failed:\n{}", r.name, r.output)); }
+        }
+        if !ctx.feedback.is_empty() {
+            return Ok(IssueState::Planning);
+        }
+        Ok(IssueState::PrDraft)
     }
 
     fn quota_available(&self) -> Result<bool> {
@@ -420,6 +482,9 @@ impl App {
         };
         ctx.inbox = None;
         let a = answer.trim();
+        if state == Escalated && ctx.package.as_ref().is_some_and(|p| p.id != "team") {
+            ctx.planning_rounds = 0; // An explicit retry/direction grants another bounded attempt.
+        }
         Ok(match state {
             NeedsInfo => {
                 ctx.answers.push(a.to_string());
@@ -704,9 +769,11 @@ impl App {
         let repo = self.repo(ctx)?.clone();
         let wt = Self::wt(ctx)?;
         let base = ctx.base_sha.clone().context("base_sha")?;
-        let out = self.agent(key, ctx, "pr_writer", json!({"issue": ctx.issue, "plan": ctx.plan,
+        let out = if self.is_light(ctx)? {
+            ctx.lead_output.clone().context("lead has not prepared a PR")?
+        } else { self.agent(key, ctx, "pr_writer", json!({"issue": ctx.issue, "plan": ctx.plan,
             "diff_stat": git::diff(&wt, &base, true)?, "diff": git::diff(&wt, &base, false)?,
-            "required_sections": repo.pr.required_sections, "fields": ctx.fields})).await?;
+            "required_sections": repo.pr.required_sections, "fields": ctx.fields})).await? };
         let p = &out["payload"];
         let text = |k: &str| p[k].as_str().unwrap_or_default().to_string();
         let issue_url = ctx.issue.as_ref().map(|i| i.url.clone()).unwrap_or_default();

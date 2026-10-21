@@ -88,10 +88,59 @@ dat creds [--refresh]                 # credential pool and usage
 
 After rebuilding the app, quit it from the tray and start it again.
 
+## Workflow packages
+
+Select a **Workflow package** in My tickets or Reviews before starting a run.
+The Workflows tab lists installed packages and shows each package's runs.
+
+- **Dev team** (`team`): the original workflows and model choices, still the
+  default for existing runs, CLI commands, trigger comments, and auto reviews.
+- **Opus light** (`opus-light`): Opus 5.5 handles ticket triage, then one lead
+  implements, tests, self-reviews, and prepares PR text. The host runs checks and
+  publishes through the existing integrations. PR reviews use one lead pass and
+  the existing editable drafts and submit action. Optional read-only subagents
+  use the same model; they are disabled unless selected for the run.
+
+```sh
+dat packages                                    # installed packages, JSON
+dat start PL-123 --package opus-light
+dat review video-player 1266 --package opus-light --subagents
+```
+
+A run records its package ID, version, and helper choice in its existing context;
+active runs cannot switch packages. No database migration is needed. A changed
+package version pauses its old runs with a clear error instead of switching their
+workflow. Keep a package version's files unchanged while runs use it; install a
+new variant under a new ID to run both side by side.
+
+Local bundles live in `packages/<id>/`: `package.json` declares identity, version,
+engine, supported capabilities (`ticket`, `review`), model, and helper support.
+Single-agent bundles provide `triage.md`/`work.md` for tickets and `review.md` for
+reviews, with optional `_common.md`. Copy `opus-light` and change the ID/model/
+prompts to add a variant without changing app code. Manifests are validated before
+starting; unknown capabilities and engines are rejected. The shared output
+schemas remain in `schemas/`.
+
+This first package API supports the built-in `team` and `single_agent` engines.
+New kinds of functionality need a host engine/capability and app support; packages
+do not load arbitrary executable code or UI. Credentials, isolation, gates,
+publishing, and inbox handling stay in the host.
+
+The lightweight engine uses stateless calls with persisted task context and prior
+results, not a persistent Claude chat session. Implementation/fix calls are capped
+at four until you give direction or retry; quota waits do not consume attempts.
+Helpers have only Read/Grep/Glob, no further delegation, and 30 turns each. The
+prompt requests at most two at once (an advisory limit); all helpers share the
+parent job's container timeout. `dat serve --max-jobs` limits host jobs, not helpers.
+
+Build both CLI and app after upgrading, then restart the app and orchestrator when
+current jobs finish. The new CLI is required by the package picker.
+
 ## Configuration
 
 | Where | What |
 |---|---|
+| `packages/<id>/` | Workflow package manifest and single-agent prompts |
 | `config/agents.yaml` | Roles: model, tools, workspace mounts, egress, limits |
 | `prompts/<role>.md`, `schemas/<role>.json` | Role instructions and output schema |
 | `profiles/<name>/profile.yaml` | Tracker, branch naming, PR rules, review rounds (`review:`) |

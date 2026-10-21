@@ -1,3 +1,4 @@
+mod packages;
 mod config;
 mod db;
 mod flow;
@@ -69,11 +70,25 @@ enum Cmd {
     /// One ticket with description and all comments, as JSON.
     Ticket { key: String },
     /// Hand a ticket to the dev team (same as the trigger comment).
-    Start { key: String },
+    Start {
+        key: String,
+        #[arg(long, default_value = "team")]
+        package: String,
+        #[arg(long)]
+        subagents: bool,
+    },
+    /// Installed workflow packages (JSON).
+    Packages,
     /// Open PRs where I'm a reviewer, across the profile's repos (JSON).
     ReviewRequests,
     /// Hand someone else's PR to the team for review (§3.5).
-    Review { repo: String, id: u64 },
+    Review {
+        repo: String, id: u64,
+        #[arg(long, default_value = "team")]
+        package: String,
+        #[arg(long)]
+        subagents: bool,
+    },
     /// Open items waiting for you.
     Inbox,
     /// Answer an inbox item: `approve`, `retry`, `stop`, or free text.
@@ -89,7 +104,7 @@ async fn main() -> Result<()> {
         Cmd::Serve { max_jobs, model } => {
             let profile = profile::load(&root, &profile::active_name(&root))?;
             let mut agents = config::load_agents(&root)?;
-            if let Some(m) = model {
+            if let Some(ref m) = model {
                 agents.values_mut().for_each(|a| a.model = m.clone());
             }
             // Reviews don't need the tracker (ticket lookup is optional); the issue track pauses.
@@ -110,6 +125,7 @@ async fn main() -> Result<()> {
                 root,
                 profile,
                 agents,
+                model_override: model,
                 tracker,
             };
             std::sync::Arc::new(app).serve().await?;
@@ -146,22 +162,25 @@ async fn main() -> Result<()> {
             v["team_state"] = json!(team);
             println!("{}", serde_json::to_string(&v)?);
         }
-        Cmd::Start { key } => {
+        Cmd::Packages => println!("{}", serde_json::to_string(&packages::list(&root)?)?),
+        Cmd::Start { key, package, subagents } => {
+            let selection = packages::select(&root, &package, packages::Capability::Ticket, subagents)?;
             let profile = profile::load(&root, &profile::active_name(&root))?;
             let tracker = tracker::Tracker::connect(&root, &profile).await?;
             let issue = tracker.get(&key).await?;
-            flow::enqueue(&conn, &issue, "manual")?;
+            flow::enqueue_with_package(&conn, &issue, "manual", Some(selection))?;
             println!("{key} handed to the team; `dat serve` picks it up within seconds");
         }
         Cmd::ReviewRequests => {
             let profile = profile::load(&root, &profile::active_name(&root))?;
             println!("{}", review::list_requests(&root, &profile, &conn).await);
         }
-        Cmd::Review { repo, id } => {
+        Cmd::Review { repo, id, package, subagents } => {
+            let selection = packages::select(&root, &package, packages::Capability::Review, subagents)?;
             let profile = profile::load(&root, &profile::active_name(&root))?;
             let r = profile.repos.get(&repo).with_context(|| format!("repo {repo} not in profile"))?;
             let info = vcs::Vcs::for_repo(&root, r)?.pr_info(r, &repo, id).await?;
-            let key = review::enqueue_review(&conn, &repo, &info, "manual")?;
+            let key = review::enqueue_review_with_package(&conn, &repo, &info, "manual", Some(selection))?;
             println!("{key} handed to the team for review; `dat serve` picks it up within seconds");
         }
         Cmd::Status => {
