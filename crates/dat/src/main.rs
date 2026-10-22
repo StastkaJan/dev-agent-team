@@ -79,6 +79,14 @@ enum Cmd {
     },
     /// Installed workflow packages (JSON).
     Packages,
+    /// Scaffold a single-agent workflow bundle without credentials or a database.
+    PackageNew {
+        id: String,
+        #[arg(long)]
+        model: String,
+    },
+    /// Validate all workflow bundles without credentials or a database (JSON).
+    PackageCheck,
     /// Open PRs where I'm a reviewer, across the profile's repos (JSON).
     ReviewRequests,
     /// Hand someone else's PR to the team for review (§3.5).
@@ -99,8 +107,21 @@ enum Cmd {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let root = std::fs::canonicalize(&cli.root)?;
+    match &cli.cmd {
+        Cmd::PackageNew { id, model } => {
+            let package = packages::create(&root, id, model)?;
+            println!("{}", serde_json::to_string(&package)?);
+            return Ok(());
+        }
+        Cmd::PackageCheck => {
+            println!("{}", serde_json::to_string(&packages::list(&root)?)?);
+            return Ok(());
+        }
+        _ => {}
+    }
     let conn = db::open(&root.join("data/state.db"))?;
     match cli.cmd {
+        Cmd::PackageNew { .. } | Cmd::PackageCheck => unreachable!(),
         Cmd::Serve { max_jobs, model } => {
             let profile = profile::load(&root, &profile::active_name(&root))?;
             let mut agents = config::load_agents(&root)?;

@@ -136,6 +136,12 @@ parent job's container timeout. `dat serve --max-jobs` limits host jobs, not hel
 Build both CLI and app after upgrading, then restart the app and orchestrator when
 current jobs finish. The new CLI is required by the package picker.
 
+Create your own bundle with `dat package-new my-workflow --model MODEL`, then run
+`dat package-check`. See [Package authoring](docs/PACKAGE_AUTHORING.md) for prompt
+contracts, Git hosting, installation, and the automatic draft-PR workflow. The
+repository's [dat-package skill](.agents/skills/dat-package/SKILL.md) handles this
+workflow in Codex and Claude Code.
+
 ## Configuration
 
 | Where | What |

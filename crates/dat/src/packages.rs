@@ -34,8 +34,13 @@ pub struct Selection {
     pub subagents: bool,
 }
 
-pub fn load(root: &Path, id: &str) -> Result<Package> {
+pub fn validate_id(id: &str) -> Result<()> {
     ensure!(!id.is_empty() && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'), "invalid package id");
+    Ok(())
+}
+
+pub fn load(root: &Path, id: &str) -> Result<Package> {
+    validate_id(id)?;
     let dir = root.join("packages").join(id);
     let p: Package = serde_json::from_str(&std::fs::read_to_string(dir.join("package.json"))?)
         .with_context(|| format!("package {id}"))?;
@@ -52,6 +57,43 @@ pub fn load(root: &Path, id: &str) -> Result<Package> {
         }
     }
     Ok(p)
+}
+
+/// Start from the maintained prompts, with the model chosen by the author.
+pub fn create(root: &Path, id: &str, model: &str) -> Result<Package> {
+    validate_id(id)?;
+    ensure!(id != "team", "team is reserved for the built-in engine");
+    ensure!(!model.trim().is_empty(), "package needs a model");
+    let dest = root.join("packages").join(id);
+    ensure!(!dest.exists(), "package already exists: {id}");
+    std::fs::create_dir_all(root.join("packages"))?;
+    let staging = tempfile::tempdir_in(root.join("packages"))?;
+    let dir = staging.path().join("packages").join(id);
+    std::fs::create_dir_all(&dir)?;
+    let package = Package {
+        id: id.into(), version: 1, name: id.into(),
+        description: "Single lead for ticket implementation and PR review.".into(),
+        engine: Engine::SingleAgent,
+        capabilities: vec![Capability::Ticket, Capability::Review],
+        model: Some(model.into()), subagents: false,
+    };
+    std::fs::write(dir.join("package.json"), serde_json::to_vec_pretty(&package)?)?;
+    for (name, prompt) in [
+        ("_common.md", include_str!("../../../packages/opus-light/_common.md")),
+        ("triage.md", include_str!("../../../packages/opus-light/triage.md")),
+        ("work.md", include_str!("../../../packages/opus-light/work.md")),
+        ("review.md", include_str!("../../../packages/opus-light/review.md")),
+    ] {
+        std::fs::write(dir.join(name), prompt)?;
+    }
+    load(staging.path(), id)?;
+    // create_dir reserves the destination without replacing a concurrently created bundle.
+    std::fs::create_dir(&dest)?;
+    if let Err(e) = std::fs::rename(&dir, &dest) {
+        let _ = std::fs::remove_dir(&dest);
+        return Err(e.into());
+    }
+    Ok(package)
 }
 
 pub fn list(root: &Path) -> Result<Vec<Package>> {
@@ -107,6 +149,26 @@ impl Package {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scaffold_is_valid_and_does_not_replace_existing_packages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        assert!(create(root, "../escape", "test-model").is_err());
+        assert!(create(root, "team", "test-model").is_err());
+        assert!(create(root, "custom", " ").is_err());
+        let package = create(root, "custom", "test-model").unwrap();
+        assert_eq!(package.version, 1);
+        assert_eq!(list(root).unwrap().len(), 1);
+        assert!(select(root, "custom", Capability::Ticket, false).is_ok());
+        assert!(select(root, "custom", Capability::Review, true).is_err());
+        let prompt = root.join("packages/custom/work.md");
+        std::fs::write(&prompt, "author edits").unwrap();
+        assert!(create(root, "custom", "another-model").is_err());
+        assert_eq!(std::fs::read_to_string(&prompt).unwrap(), "author edits");
+        std::fs::remove_file(&prompt).unwrap();
+        assert!(list(root).is_err());
+    }
+
     #[test]
     fn runs_keep_their_package_and_active_runs_cannot_switch() {
         use crate::{db, flow, review, tracker, vcs};
