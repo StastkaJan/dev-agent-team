@@ -5,6 +5,10 @@ For what happens under the hood, see [How it works](HOW_IT_WORKS.md).
 
 ## 1. Install
 
+The easiest way is a `.deb` or `.rpm` from the GitHub release page: see the
+README, "Prebuilt Linux x86_64 releases". It needs Docker, but no Rust, Node or
+build packages. To build from source instead:
+
 You need Linux (macOS should work, untested), Docker, Rust (stable), Node 24, pnpm 11
 and the [Tauri v2 system packages](https://v2.tauri.app/start/prerequisites/).
 

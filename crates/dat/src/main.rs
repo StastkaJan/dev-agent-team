@@ -26,8 +26,9 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(name = "dat", about = "dev-agent-team orchestrator")]
 struct Cli {
-    /// Bundle root (.env, config/, prompts/, schemas/, data/). Default: the current
-    /// directory if it is one, else the checkout this binary was built in.
+    /// Bundle root (.env, config/, prompts/, schemas/, data/). Default: ~/.local/share/dev-agent-team
+    /// for a deb/rpm install, else the current directory if it is one, else the checkout
+    /// this binary was built in.
     #[arg(long, env = "DAT_ROOT")]
     root: Option<PathBuf>,
     #[command(subcommand)]
@@ -139,6 +140,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let bundle = |d: &std::path::Path| d.join("profiles/default/profile.yaml").is_file();
     let root = cli.root.clone()
+        .or_else(dat_core::install::installed_root)
         .or_else(|| std::env::current_dir().ok().filter(|d| bundle(d)))
         .or_else(|| std::env::current_exe().ok()?.ancestors().find(|d| bundle(d)).map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("."));

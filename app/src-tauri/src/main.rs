@@ -17,12 +17,13 @@ use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 
-/// Bundle root: DAT_ROOT, else the checkout this binary sits in (target/release/dat-app),
-/// else the checkout it was built from.
+/// Bundle root: DAT_ROOT, else ~/.local/share/dev-agent-team for a deb/rpm install, else
+/// the checkout this binary sits in (target/release/dat-app), else the checkout it was built from.
 fn root() -> PathBuf {
     static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     ROOT.get_or_init(|| {
         std::env::var_os("DAT_ROOT").map(PathBuf::from)
+            .or_else(dat_core::install::installed_root)
             .or_else(|| std::env::current_exe().ok()?.ancestors().find(|d| d.join("profiles/default/profile.yaml").is_file()).map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")))
     }).clone()
@@ -524,7 +525,9 @@ fn open_url(app: AppHandle, url: String) -> Result<(), String> {
 }
 
 fn dat_bin(root: &std::path::Path) -> PathBuf {
-    ["target/release/dat", "target/debug/dat"].iter().map(|p| root.join(p))
+    // A deb/rpm install puts dat next to dat-app in /usr/bin.
+    let sibling = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("dat")));
+    ["target/release/dat", "target/debug/dat"].iter().map(|p| root.join(p)).chain(sibling)
         .find(|p| p.exists()).unwrap_or_else(|| PathBuf::from("dat"))
 }
 

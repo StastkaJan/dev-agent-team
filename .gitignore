@@ -11,3 +11,4 @@ app/data/
 app/.check/
 config/local/
 config/active_profile
+app/src-tauri/binaries/

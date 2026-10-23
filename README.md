@@ -118,15 +118,23 @@ dat creds [--refresh]                 # credential pool and usage
 After rebuilding the app, quit it from the tray and start it again.
 `scripts/update.sh` does the whole update: pull, rebuild, restart (see the manual).
 
-Prebuilt Linux x86_64 binaries: each `v*` tag publishes
-`dev-agent-team-<tag>-linux-x86_64.tar.gz` on the GitHub release page (built on
-Ubuntu 22.04, runs on 22.04+ and current Fedora; you still need the webkit2gtk-4.1
-runtime and Docker). Unpack every version into the **same** folder, e.g.
-`tar -xzf dev-agent-team-v0.2.0-linux-x86_64.tar.gz -C ~/.local/share`:
-`.env`, `data/` and `config/local/` live there and are not in the tarball.
-Then follow Setup from step 1, skipping step 5.
+Prebuilt Linux x86_64 releases: each `v*` tag publishes a `.deb`, an `.rpm` and a
+tarball on the GitHub release page (built on Ubuntu 22.04; tested on Ubuntu 22.04,
+24.04 and current Fedora). Tags with a suffix (`v0.2.0-alpha.1`) are pre-releases.
 
-Linux: `scripts/install-desktop.sh` adds an app menu entry for `dat-app` and runs
+- **deb / rpm** (recommended): `sudo apt install ./dev-agent-team-<tag>-amd64.deb` or
+  `sudo dnf install ./dev-agent-team-<tag>-x86_64.rpm`. Installs `dat-app` with an
+  app menu entry, `dat`, and a systemd user service; enable it with
+  `systemctl --user enable --now dat-serve`. Your folder is `~/.local/share/dev-agent-team`
+  (`.env`, `data/`, `config/local/`); the package refreshes its shipped files there
+  (profiles, prompts, schemas, ...) on each start, so edit those through Settings.
+  Build the images once from that folder: `dat doctor` prints the exact commands.
+- **tarball**: unpack every version into the **same** folder, e.g.
+  `tar -xzf dev-agent-team-<tag>-linux-x86_64.tar.gz -C ~/.local/share`
+  (`.env`, `data/` and `config/local/` live there and are not in the tarball), then
+  follow Setup from step 1, skipping step 5. You need the webkit2gtk-4.1 runtime.
+
+Linux, source checkout or tarball: `scripts/install-desktop.sh` adds an app menu entry for `dat-app` and runs
 `dat serve` as a systemd user service (`journalctl --user -u dat-serve -f` for logs,
 `--uninstall` to remove both).
 
