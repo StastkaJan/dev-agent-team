@@ -117,6 +117,14 @@ dat creds [--refresh]                 # credential pool and usage
 
 After rebuilding the app, quit it from the tray and start it again.
 
+Prebuilt Linux x86_64 binaries: each `v*` tag publishes
+`dev-agent-team-<tag>-linux-x86_64.tar.gz` on the GitHub release page (built on
+Ubuntu 22.04, runs on 22.04+ and current Fedora; you still need the webkit2gtk-4.1
+runtime and Docker). Unpack every version into the **same** folder, e.g.
+`tar -xzf dev-agent-team-v0.2.0-linux-x86_64.tar.gz -C ~/.local/share`:
+`.env`, `data/` and `config/local/` live there and are not in the tarball.
+Then follow Setup from step 1, skipping step 5.
+
 Linux: `scripts/install-desktop.sh` adds an app menu entry for `dat-app` and runs
 `dat serve` as a systemd user service (`journalctl --user -u dat-serve -f` for logs,
 `--uninstall` to remove both).
