@@ -7,11 +7,15 @@ interface Provider { id: string; name: string; configured: boolean; key?: string
 interface Turn { role: "user" | "assistant"; content: string; thinking?: string; thoughtMs?: number; meta?: string }
 type Event = { type: "text" | "thinking"; delta: string } | { type: "reset" };
 interface Done { credential?: string; cost_usd?: number }
+interface Thread { id: string; title: string; at: number; turns: Turn[] }
 
 const LEVELS = ["off", "low", "medium", "high"];
 /// Model, thinking and system prompt survive restarts like an editor setting.
 const saved = (k: string, d: string) => localStorage.getItem(`chat.${k}`) ?? d;
 const persist = (k: string, v: string) => localStorage.setItem(`chat.${k}`, v);
+// ponytail: whole history in one localStorage key, capped at 100 threads; move to state.db if it outgrows that.
+const loadThreads = (): Thread[] => { try { return JSON.parse(saved("threads", "[]")); } catch { return []; } };
+const titleOf = (turns: Turn[]) => turns.find((t) => t.role === "user")?.content.split("\n")[0] ?? "New thread";
 
 /// Zed-style agent thread: streamed markdown replies, thinking blocks, model picker in the composer.
 export default function Chat() {
@@ -21,7 +25,9 @@ export default function Chat() {
   const [thinking, setThinking] = useState(() => saved("thinking", "off"));
   const [system, setSystem] = useState(() => saved("system", ""));
   const [showSystem, setShowSystem] = useState(false);
-  const [turns, setTurns] = useState<Turn[]>([]);
+  const [threads, setThreads] = useState(loadThreads);
+  const [threadId, setThreadId] = useState<string | null>(() => saved("current", "") || null);
+  const [turns, setTurns] = useState<Turn[]>(() => threads.find((t) => t.id === threadId)?.turns ?? []);
   const [draft, setDraft] = useState("");
   const [live, setLive] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -34,6 +40,19 @@ export default function Chat() {
   useEffect(() => { loadProviders(); }, []);
   useEffect(() => { persist("provider", provider); persist("model", model); persist("thinking", thinking); persist("system", system); },
     [provider, model, thinking, system]);
+  // save finished turns; a thread gets its id with the first message
+  useEffect(() => {
+    // opened, not changed: keep its place and date
+    if (live || !turns.length || threads.some((t) => t.turns === turns)) return;
+    const id = threadId ?? crypto.randomUUID();
+    if (!threadId) setThreadId(id);
+    setThreads((ts) => {
+      const next = [{ id, title: titleOf(turns), at: Date.now(), turns }, ...ts.filter((t) => t.id !== id)].slice(0, 100);
+      persist("threads", JSON.stringify(next));
+      return next;
+    });
+  }, [turns, live]);
+  useEffect(() => { persist("current", threadId ?? ""); }, [threadId]);
   useLayoutEffect(() => {
     if (stick.current && thread.current) thread.current.scrollTop = thread.current.scrollHeight;
   }, [turns, live, error]);
@@ -85,9 +104,17 @@ export default function Chat() {
     const history = turns[turns.length - 1]?.role === "assistant" ? turns.slice(0, -1) : turns;
     if (history.length) run(history);
   };
-  const reset = () => { if (!live) { setTurns([]); setError(null); setEditing(null); input.current?.focus(); } };
+  const open = (t: Thread | null) => {
+    if (live) return;
+    stick.current = true;
+    setThreadId(t?.id ?? null); setTurns(t?.turns ?? []); setError(null); setEditing(null); input.current?.focus();
+  };
+  const remove = (id: string) => {
+    setThreads((ts) => { const next = ts.filter((t) => t.id !== id); persist("threads", JSON.stringify(next)); return next; });
+    if (id === threadId) open(null);
+  };
 
-  const title = turns.find((t) => t.role === "user")?.content.split("\n")[0] ?? "New thread";
+  const title = titleOf(turns);
   return (
     <div className="chat">
       <header className="chat-head">
@@ -95,7 +122,8 @@ export default function Chat() {
         <button className={`ghost${system ? " on" : ""}`} title="System prompt" onClick={() => setShowSystem(!showSystem)}>
           System prompt{system && " ·"}
         </button>
-        <button className="ghost icon" title="New thread" disabled={live} onClick={reset}><Icon d="M8 3v10M3 8h10" /></button>
+        <History threads={threads} current={threadId} disabled={live} onOpen={open} onRemove={remove} />
+        <button className="ghost icon" title="New thread" disabled={live} onClick={() => open(null)}><Icon d="M8 3v10M3 8h10" /></button>
       </header>
       {showSystem && <div className="chat-system">
         <textarea rows={3} autoFocus value={system} onChange={(e) => setSystem(e.target.value)}
@@ -152,6 +180,41 @@ export default function Chat() {
         </div>
       </div>
     </div>
+  );
+}
+
+function History({ threads, current, disabled, onOpen, onRemove }: {
+  threads: Thread[]; current: string | null; disabled: boolean; onOpen: (t: Thread) => void; onRemove: (id: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const q = query.trim().toLowerCase();
+  const hits = threads.filter((t) => !q || t.title.toLowerCase().includes(q)
+    || t.turns.some((x) => x.content.toLowerCase().includes(q)));
+  return (
+    <span className="chat-picker">
+      <button className="ghost" title="Past threads" disabled={disabled} onClick={() => setOpen(!open)}>History</button>
+      {open && <>
+        <div className="chat-backdrop" onClick={() => setOpen(false)} />
+        <div className="chat-popover down" role="listbox">
+          <input autoFocus placeholder="Search threads…" value={query} onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") setOpen(false);
+              if (e.key === "Enter" && hits[0]) { onOpen(hits[0]); setOpen(false); }
+            }} />
+          <div className="chat-popover-list">
+            {!hits.length && <div className="chat-popover-hint">{q ? "No matching thread" : "No threads yet"}</div>}
+            {hits.map((t) =>
+              <div key={t.id} className="chat-history-row">
+                <button className={t.id === current ? "on" : ""} title={t.title} onClick={() => { onOpen(t); setOpen(false); }}>
+                  <span className="chat-history-title">{t.title}</span><span className="muted small">{new Date(t.at).toLocaleString([], { dateStyle: "short", timeStyle: "short" })}</span>
+                </button>
+                <button className="ghost icon" title="Delete thread" onClick={() => onRemove(t.id)}><Icon d="M4 4l8 8M12 4l-8 8" /></button>
+              </div>)}
+          </div>
+        </div>
+      </>}
+    </span>
   );
 }
 

@@ -339,4 +339,10 @@ table.clickable tbody tr.flow-row { cursor: default; background: var(--bg); } .f
 .chat-popover-list button.on { color: var(--accent); font-weight: 600; }
 .chat-popover-group { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); padding: 8px 8px 2px; }
 .chat-popover-hint { font-size: 12px; color: var(--muted); padding: 2px 8px 4px; }
+.chat-popover.down { bottom: auto; top: calc(100% + 6px); left: auto; right: 0; width: 360px; }
+.chat-history-row { display: flex; align-items: center; }
+.chat-history-row button:first-child { flex: 1; min-width: 0; display: flex; gap: 8px; align-items: baseline; }
+.chat-history-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.chat-history-row .icon { flex: none; width: auto; opacity: 0.5; }
+.chat-history-row .icon:hover { opacity: 1; }
 .chat-popover-foot { border-top: 1px solid var(--line); border-radius: 0; color: var(--muted); padding: 6px 10px; }
