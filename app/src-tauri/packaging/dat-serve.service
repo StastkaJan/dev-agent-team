@@ -1,0 +1,13 @@
+# Installed by the deb/rpm package. Enable with: systemctl --user enable --now dat-serve
+[Unit]
+Description=dev-agent-team orchestrator (dat serve)
+After=network-online.target
+
+[Service]
+# Login shell: PATH from your profile (~/.local/bin, /snap/bin) for docker, git, acli, bkt, gh and glab.
+ExecStart=/bin/bash -lc "exec /usr/bin/dat serve"
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

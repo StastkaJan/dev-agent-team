@@ -1,0 +1,40 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "targets": [
+      "deb",
+      "rpm"
+    ],
+    "category": "DeveloperTool",
+    "shortDescription": "Code-driven dev team of Claude agents",
+    "longDescription": "Jira ticket to PR, and PR reviews, run by a team of Claude agents in Docker. Includes the dat CLI and a systemd user service for `dat serve`.",
+    "externalBin": [
+      "binaries/dat"
+    ],
+    "resources": {
+      "../../profiles/": "profiles/",
+      "../../prompts/": "prompts/",
+      "../../schemas/": "schemas/",
+      "../../packages/": "packages/",
+      "../../images/": "images/",
+      "../../scripts/": "scripts/",
+      "../../config/agents.yaml": "config/agents.yaml",
+      "../../.env.example": ".env.example",
+      "../../target/release/dat-proxy": "images/proxy/dat-proxy"
+    },
+    "linux": {
+      "deb": {
+        "desktopTemplate": "packaging/dat-app.desktop",
+        "files": {
+          "/usr/lib/systemd/user/dat-serve.service": "packaging/dat-serve.service"
+        }
+      },
+      "rpm": {
+        "desktopTemplate": "packaging/dat-app.desktop",
+        "files": {
+          "/usr/lib/systemd/user/dat-serve.service": "packaging/dat-serve.service"
+        }
+      }
+    }
+  }
+}
