@@ -27,7 +27,22 @@ PR records `data/local/prs/calc/<id>.json`.
 8. Incremental pass: commit on the PR branch, set `ctx.next_check = 0` for the
    key (watch polls every 600 s), expect `pr_updated` → `review_pass incremental: true`.
 
+## Issue track continuing an existing PR
+1. Colleague branch with partial work (as in review track step 1), PR record
+   `data/local/prs/calc/<id>.json` (`branch`, `body`, `state: OPEN`), optional
+   review notes in `<id>.comments.yaml` (list of `{by_me, author, body}`).
+2. Ticket `CALC-<n>.yaml` saying "continue PR local://calc/pr/<id>", comment `@claude go`.
+3. `DAT_PROFILE=e2e target/release/dat start CALC-<n> --package opus-light`, serve with `--model haiku`.
+4. Expect `existing_pr` event, PR record keeps its `body`, worktree `git log` = PR
+   commits + one squashed commit. Local VCS never pushes; push refspec is `local:pr-branch`.
+
 ## Gotchas
+- The app's own `dat serve` (other profile) shares `data/state.db` and also drives
+  e2e issues in parallel: stop it during e2e runs, or expect duplicate jobs/inbox items.
+- e2e serve re-detects every `data/local/issues/*.yaml` with a trigger comment that has
+  no `issues` row (old CALC-1/2/3 too), and `git worktree add -B` resets their
+  `e2e-CALC-*` branches. Clean up afterwards: DB rows (events/inbox/issues), new
+  `data/jobs/CALC-*`, worktrees, and restore branches from `git reflog`.
 - Never `pkill -f <pattern>` from a Bash call: the pattern is in that shell's own command line, so it kills itself (exit 144). Stop serve/app with `pkill -x dat` / `pkill -x dat-app`; others by PID.
 - Haiku is lenient on severity; judge prompt quality on sonnet/opus before tuning hard.
 - The state DB is shared with other profiles' issues; old e2e issues in PR_MONITOR just poll.

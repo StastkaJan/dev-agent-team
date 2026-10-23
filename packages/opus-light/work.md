@@ -9,3 +9,5 @@ Return PR-ready title, summary, changes, testing, and required sections using th
 output schema. Include actual commands/results and any unverified checks in
 testing. Do not claim CI passed. Subsequent calls carry your prior output and
 feedback so you can continue the same task without repeating completed work.
+When `existing_pr` is present, /work is checked out at that PR's branch: build on
+its code, and address its review comments where they concern this ticket.

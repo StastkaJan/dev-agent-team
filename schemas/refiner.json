@@ -36,6 +36,9 @@
      "additionalProperties": {
       "type": "string"
      }
+    },
+    "existing_pr": {
+     "type": "integer"
     }
    },
    "required": [

@@ -59,6 +59,9 @@ pub struct Ctx {
     pub baseline_ok: Option<bool>,
     pub pr: Option<Pr>,
     pub pr_body: Option<String>,
+    /// Open PR the issue continues (from triage): id, url, branch, title, description, comments.
+    /// Work starts from and pushes to its branch; its description is kept.
+    pub existing_pr: Option<Value>,
     pub planning_rounds: u32,
     pub next_check: i64,
     pub ci_since: i64,
@@ -360,7 +363,8 @@ impl App {
     }
 
     fn issue_json(ctx: &Ctx) -> Value {
-        json!({"issue": ctx.issue, "acceptance_criteria": ctx.acceptance, "answers": ctx.answers})
+        json!({"issue": ctx.issue, "acceptance_criteria": ctx.acceptance, "answers": ctx.answers,
+            "existing_pr": ctx.existing_pr})
     }
 
     // ---------- step ----------
@@ -512,6 +516,7 @@ impl App {
         let out = self.agent(key, ctx, "lead", json!({
             "issue": ctx.issue, "acceptance_criteria": ctx.acceptance, "answers": ctx.answers,
             "feedback": ctx.feedback, "previous_result": ctx.lead_output, "base_sha": ctx.base_sha,
+            "existing_pr": ctx.existing_pr,
             "required_sections": repo.pr.required_sections, "fields": ctx.fields,
             "commands": {"test": repo.commands.test, "lint": repo.commands.lint,
                 "typecheck": repo.commands.typecheck, "build": repo.commands.build},
@@ -566,16 +571,19 @@ impl App {
                 ctx.feedback.push(format!("Requester's plan review: {a}"));
                 Planning
             }
-            _ if a.eq_ignore_ascii_case("retry") && ctx.repo.is_none() && ctx.review.is_none() => Triage,
+            // Triage never finished, or nothing was built yet: re-triage (the refiner may
+            // now pick the repo or an existing PR to continue); a direction is an answer.
+            _ if ctx.review.is_none() && (ctx.repo.is_none() || state == Escalated && Self::untouched(ctx))
+                && !a.eq_ignore_ascii_case("stop") => {
+                if !a.eq_ignore_ascii_case("retry") {
+                    ctx.answers.push(a.to_string());
+                }
+                Triage
+            }
             _ if a.eq_ignore_ascii_case("retry") => self.load(key)?.1.unwrap_or(Triage),
             _ if a.eq_ignore_ascii_case("stop") => Done,
             // Reviews have no manager to direct: any other answer retries.
             _ if ctx.review.is_some() => self.load(key)?.1.unwrap_or(ReviewContext),
-            // Triage never finished (no repo yet): the direction is an answer for the refiner.
-            _ if ctx.repo.is_none() => {
-                ctx.answers.push(a.to_string());
-                Triage
-            }
             _ => {
                 ctx.feedback.push(format!("Requester's direction: {a}"));
                 Planning
@@ -593,6 +601,9 @@ impl App {
         ctx.repo = p["repo"].as_str().filter(|r| self.profile.repos.contains_key(*r)).map(String::from);
         ctx.acceptance = serde_json::from_value(p["acceptance_criteria"].clone()).unwrap_or_default();
         ctx.fields.extend(serde_json::from_value::<BTreeMap<String, String>>(p["fields"].clone()).unwrap_or_default());
+        if let (Some(id), Some(name), None, true) = (p["existing_pr"].as_u64(), ctx.repo.clone(), &ctx.existing_pr, Self::untouched(ctx)) {
+            self.adopt_pr(key, ctx, &name, id).await?;
+        }
         let missing: Vec<&String> =
             self.profile.pr.required_fields.iter().filter(|f| !ctx.fields.contains_key(*f)).collect();
         if p["ready"] == true && ctx.repo.is_some() && missing.is_empty() {
@@ -608,13 +619,53 @@ impl App {
         Ok(IssueState::NeedsInfo)
     }
 
+    /// Continue an open PR instead of opening a new one; closed or missing PRs are ignored.
+    async fn adopt_pr(&self, key: &str, ctx: &mut Ctx, name: &str, id: u64) -> Result<()> {
+        let repo = self.repo(ctx)?.clone();
+        let vcs = Vcs::for_repo(&self.root, &repo)?;
+        let info = match vcs.pr_info(&repo, name, id).await {
+            Ok(i) if i.state.eq_ignore_ascii_case("OPEN") && !i.branch.is_empty() => i,
+            other => {
+                self.event(key, "existing_pr", json!({"id": id, "ignored": format!("{:?}", other.map(|i| i.state))}))?;
+                return Ok(());
+            }
+        };
+        let comments = vcs.pr_comments(&repo, name, id).await.unwrap_or_default();
+        self.event(key, "existing_pr", json!({"id": id, "url": info.url, "branch": info.branch}))?;
+        ctx.pr = Some(Pr { id, url: info.url.clone() });
+        ctx.pr_body = Some(info.description.clone());
+        ctx.existing_pr = Some(json!({"id": id, "url": info.url, "branch": info.branch, "title": info.title,
+            "description": info.description, "comments": comments}));
+        // A worktree made from base before the PR was known: move it onto the PR branch.
+        if let (Some(wt), Some(branch)) = (ctx.worktree.clone(), ctx.branch.clone()) {
+            git::restart(&wt, &branch, &info.branch)?;
+            ctx.base_sha = Some(git::head(&wt)?);
+            ctx.baseline_ok = None;
+            let _ = std::fs::remove_file(self.root.join("data/worktrees").join(format!("{key}.setup-done")));
+        }
+        Ok(())
+    }
+
+    /// Nothing built or published yet: re-triaging loses no work.
+    fn untouched(ctx: &Ctx) -> bool {
+        ctx.pr.is_none() && match (&ctx.worktree, &ctx.base_sha) {
+            (None, _) => true,
+            (Some(w), Some(base)) => git::head(w).is_ok_and(|h| &h == base),
+            _ => false,
+        }
+    }
+
     async fn ensure_worktree(&self, key: &str, ctx: &mut Ctx) -> Result<()> {
         let repo = self.repo(ctx)?.clone();
         let wt = self.root.join("data/worktrees").join(key);
         if ctx.worktree.is_none() {
             let source = repo.ensure_source(&self.root, ctx.repo.as_deref().context("repository name")?).await?;
             let branch = self.profile.branch(key);
-            git::prepare(&source, &wt, &branch, &repo.base_branch()?)?;
+            let start = match ctx.existing_pr.as_ref().and_then(|p| p["branch"].as_str()) {
+                Some(pr_branch) => pr_branch.to_string(),
+                None => repo.base_branch()?,
+            };
+            git::prepare(&source, &wt, &branch, &start)?;
             ctx.base_sha = Some(git::head(&wt)?);
             ctx.branch = Some(branch);
             ctx.worktree = Some(wt.clone());
@@ -863,12 +914,15 @@ impl App {
         }
         git::squash(&wt, &base, &text("title"))?;
         let branch = ctx.branch.clone().context("branch")?;
+        let remote = ctx.existing_pr.as_ref().and_then(|p| p["branch"].as_str()).unwrap_or(&branch).to_string();
         if repo.vcs != "local" {
-            git::push(&wt, &branch)?;
+            git::push(&wt, &branch, &remote)?;
         }
         let vcs = Vcs::for_repo(&self.root, &repo)?;
         let draft = repo.has_uat() && self.profile.vcs_defaults.draft_until_uat;
         let pr = match &ctx.pr {
+            // Continued PR: keep its description (ctx.pr_body), just add commits.
+            Some(pr) if ctx.existing_pr.is_some() => pr.clone(),
             Some(pr) => {
                 vcs.update_pr(&repo, &repo_name, pr.id, &body, draft).await?;
                 pr.clone()
@@ -876,8 +930,10 @@ impl App {
             None => vcs.create_pr(&repo, &repo_name, &branch, &text("title"), &body, draft).await?,
         };
         self.event(key, "pr", json!({"url": pr.url, "draft": draft}))?;
+        if ctx.existing_pr.is_none() {
+            ctx.pr_body = Some(body);
+        }
         ctx.pr = Some(pr);
-        ctx.pr_body = Some(body);
         ctx.ci_since = db::now();
         ctx.next_check = db::now() + CI_CHECK_SECS;
         Ok(IssueState::CiWait)

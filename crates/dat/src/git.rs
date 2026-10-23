@@ -25,16 +25,26 @@ pub fn prepare(source: &Path, wt: &Path, branch: &str, base: &str) -> Result<()>
     if wt.join(".git").exists() {
         return Ok(());
     }
-    let has_origin = git(source, &["remote"])?.lines().any(|r| r == "origin");
-    let start = if has_origin {
-        git(source, &["fetch", "origin", &format!("+refs/heads/{base}:refs/remotes/origin/{base}")])?;
-        format!("origin/{base}")
-    } else {
-        base.to_string()
-    };
+    let start = fetch_start(source, base)?;
     std::fs::create_dir_all(wt.parent().context("worktree parent")?)?;
     git(source, &["worktree", "add", "-B", branch, &wt.display().to_string(), &start])?;
     Ok(())
+}
+
+/// Point an existing worktree's `branch` at freshly fetched `base` (discards its work).
+pub fn restart(wt: &Path, branch: &str, base: &str) -> Result<()> {
+    let start = fetch_start(wt, base)?;
+    git(wt, &["checkout", "-q", "-f", "-B", branch, &start])?;
+    git(wt, &["clean", "-qfd"])?;
+    Ok(())
+}
+
+fn fetch_start(repo: &Path, base: &str) -> Result<String> {
+    if !git(repo, &["remote"])?.lines().any(|r| r == "origin") {
+        return Ok(base.to_string());
+    }
+    git(repo, &["fetch", "origin", &format!("+refs/heads/{base}:refs/remotes/origin/{base}")])?;
+    Ok(format!("origin/{base}"))
 }
 
 pub fn head(wt: &Path) -> Result<String> {
@@ -80,8 +90,9 @@ pub fn squash(wt: &Path, base: &str, message: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn push(wt: &Path, branch: &str) -> Result<()> {
-    git(wt, &["push", "-q", "--force-with-lease", "-u", "origin", branch])?;
+/// `remote` differs from `branch` when continuing someone's existing PR branch.
+pub fn push(wt: &Path, branch: &str, remote: &str) -> Result<()> {
+    git(wt, &["push", "-q", "--force-with-lease", "-u", "origin", &format!("{branch}:{remote}")])?;
     Ok(())
 }
 
@@ -143,6 +154,16 @@ mod tests {
         let wt = tmp.path().join("worktree");
         prepare(&source, &wt, "ticket-1", &default_branch(&source).unwrap()).unwrap();
         assert_eq!(std::fs::read_to_string(wt.join("file")).unwrap(), "base");
+
+        // An open PR found later: the untouched worktree moves onto its branch.
+        git(&origin, &["checkout", "-qb", "pr-branch"]).unwrap();
+        std::fs::write(origin.join("file"), "pr").unwrap();
+        commit_all(&origin, "pr").unwrap();
+        std::fs::write(wt.join("stray"), "x").unwrap();
+        restart(&wt, "ticket-1", "pr-branch").unwrap();
+        assert_eq!(std::fs::read_to_string(wt.join("file")).unwrap(), "pr");
+        assert!(!wt.join("stray").exists());
+        assert_eq!(git(&wt, &["branch", "--show-current"]).unwrap(), "ticket-1");
     }
 
     #[test]
