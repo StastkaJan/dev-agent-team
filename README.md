@@ -45,7 +45,9 @@ Both lifecycles are described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 ## Requirements
 
 - Linux (macOS should work but is untested), Docker
-- Rust (stable), Node 24 (for the app)
+- Rust (stable), Node 24 and pnpm 11 for the app. Dependency build scripts are blocked
+  unless approved in `app/pnpm-workspace.yaml` (`allowBuilds`, only esbuild today);
+  an unapproved one fails `pnpm install` with `ERR_PNPM_IGNORED_BUILDS`.
 - Tauri v2 system packages for the app (without them the build fails with
   `webkit2gtk-4.1 ... was not found`):
   ```sh
@@ -92,7 +94,7 @@ echo <profile> > config/active_profile   # per machine, not in Git
 
 # 5. Build
 cargo build --release
-cd app && npm install && npx tauri build --no-bundle && cd ..
+cd app && pnpm install && pnpm tauri build --no-bundle && cd ..
 
 # 6. Check: every FIX line says what is missing and how to fix it
 target/release/dat doctor
@@ -299,7 +301,7 @@ Profiles deep-merge over `profiles/default`, so a profile only lists what differ
 
 ```sh
 cargo test                                         # unit tests
-cd app && npx tsc --noEmit                         # app types
+cd app && pnpm exec tsc --noEmit                    # app types
 ```
 
 End-to-end runs use the `e2e` profile: a sandbox repo with a local tracker

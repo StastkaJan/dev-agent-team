@@ -3,6 +3,7 @@ data/
 secrets/  # pre-.env layout
 target/
 app/node_modules/
+app/package-lock.json
 app/dist/
 app/data/
 .env

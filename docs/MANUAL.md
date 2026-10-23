@@ -5,7 +5,7 @@ For what happens under the hood, see [How it works](HOW_IT_WORKS.md).
 
 ## 1. Install
 
-You need Linux (macOS should work, untested), Docker, Rust (stable), Node 24
+You need Linux (macOS should work, untested), Docker, Rust (stable), Node 24, pnpm 11
 and the [Tauri v2 system packages](https://v2.tauri.app/start/prerequisites/).
 
 ```sh
@@ -17,7 +17,7 @@ docker build -f images/proxy/Dockerfile -t dat/proxy .
 
 # Build the CLI and the desktop app
 cargo build --release
-cd app && npm install && npx tauri build --no-bundle && cd ..
+cd app && pnpm install && pnpm tauri build --no-bundle && cd ..
 
 # Secrets file (owner-only)
 cp .env.example .env && chmod 600 .env
