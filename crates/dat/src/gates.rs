@@ -22,11 +22,13 @@ async fn run_cmd(root: &Path, repo: &Repo, wt: &Path, name: &str, cmd: &str) -> 
     let allow = root.join("data/proxy/allow").join(&key);
     let hosts: Vec<&str> = REGISTRIES.iter().copied().chain(repo.egress.iter().map(String::as_str)).collect();
     std::fs::write(&allow, hosts.join("\n"))?;
+    let container = format!("dat-gate-{key}");
+    let _cleanup = crate::runner::ContainerCleanup { name: container.clone(), allow };
     let proxy = format!("http://{key}:x@dat-proxy:3128");
     let uid = String::from_utf8(std::process::Command::new("id").arg("-u").output()?.stdout)?;
     let gid = String::from_utf8(std::process::Command::new("id").arg("-g").output()?.stdout)?;
     let out = tokio::process::Command::new("docker")
-        .args(["run", "--rm", "--init", "--network", NETWORK, "--user"])
+        .args(["run", "--rm", "--init", "--name", &container, "--label", "dat.job", "--network", NETWORK, "--user"])
         .arg(format!("{}:{}", uid.trim(), gid.trim()))
         .args(["-e", "HOME=/tmp", "--read-only", "--tmpfs", "/tmp:exec,size=2g"])
         .args(["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "4g", "--cpus", "2"])
@@ -34,9 +36,9 @@ async fn run_cmd(root: &Path, repo: &Repo, wt: &Path, name: &str, cmd: &str) -> 
         .args(["-e", &format!("https_proxy={proxy}"), "-e", &format!("http_proxy={proxy}")])
         .args(["-e", "CI=true", "-v", &format!("{}:/work:rw", wt.display()), "-w", "/work"])
         .args(["--entrypoint", "sh", &repo.image, "-c", cmd])
+        .kill_on_drop(true)
         .output()
         .await;
-    let _ = std::fs::remove_file(&allow);
     let out = out?;
     let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&out.stderr));

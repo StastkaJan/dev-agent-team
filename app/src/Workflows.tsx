@@ -71,18 +71,39 @@ const ANY = ["ESCALATED", "WAITING_QUOTA"];
 
 export default function Workflows({ issues, onOpenIssue }: { issues: Issue[]; onOpenIssue: (key: string) => void }) {
   const { packages, error } = usePackages();
+  const [open, setOpen] = useState<string | null>(null);
+  const rows = packages.flatMap((p) => [
+    ...(p.capabilities.includes("ticket") ? [{ p, kind: "issue" as const, name: "Ticket → PR", steps: p.engine === "team" ? ISSUE : LIGHT_ISSUE }] : []),
+    ...(p.capabilities.includes("review") ? [{ p, kind: "review" as const, name: "Review someone else's PR", steps: p.engine === "team" ? REVIEW : LIGHT_REVIEW }] : []),
+  ]);
   return (
     <div className="workflows">
-      <p className="muted">Choose a package when starting a ticket or review. Each run keeps its package and version. Existing runs use Dev team.</p>
+      <p className="muted">Choose a package when starting a ticket or review. Each run keeps its package and version. Click a row to see its flow.</p>
       {error && <div className="error">{error}</div>}
-      {packages.map((p) => <section key={p.id}>
-        <h2>{p.name} · v{p.version}</h2>
-        <p>{p.description} {p.model && <span className="muted">Model: {p.model}.</span>}</p>
-        {p.capabilities.includes("ticket") && <Flow name="Ticket → PR" kind="issue"
-          steps={p.engine === "team" ? ISSUE : LIGHT_ISSUE} issues={issues.filter((i) => (i.package ?? "team") === p.id)} onOpenIssue={onOpenIssue} />}
-        {p.capabilities.includes("review") && <Flow name="Review someone else's PR" kind="review"
-          steps={p.engine === "team" ? REVIEW : LIGHT_REVIEW} issues={issues.filter((i) => (i.package ?? "team") === p.id)} onOpenIssue={onOpenIssue} />}
-      </section>)}
+      <table className="clickable">
+        <thead><tr><th>Workflow</th><th>Package</th><th>Model</th><th>Steps</th><th>Running</th><th>Escalated / waiting</th></tr></thead>
+        <tbody>
+          {rows.map(({ p, kind, name, steps }) => {
+            const id = `${p.id}/${kind}`;
+            const mine = issues.filter((i) => (i.package ?? "team") === p.id && i.kind === kind);
+            const running = mine.filter((i) => i.state !== "DONE" && !ANY.includes(i.state)).length;
+            const stuck = mine.filter((i) => ANY.includes(i.state)).length;
+            return [
+              <tr key={id} onClick={() => setOpen(open === id ? null : id)}>
+                <td><span className="caret">{open === id ? "▾" : "▸"}</span> <b>{name}</b></td>
+                <td>{p.name} <span className="muted">v{p.version}</span><div className="muted small">{p.description}</div></td>
+                <td>{p.model ?? <span className="muted">default</span>}</td>
+                <td>{steps.length}</td>
+                <td>{running || <span className="muted">–</span>}</td>
+                <td>{stuck ? <span className="state s-escalated">{stuck}</span> : <span className="muted">–</span>}</td>
+              </tr>,
+              open === id && <tr key={`${id}-flow`} className="flow-row"><td colSpan={6}>
+                <Flow steps={steps} issues={mine} onOpenIssue={onOpenIssue} />
+              </td></tr>,
+            ];
+          })}
+        </tbody>
+      </table>
       <p className="muted small">
         Any step can go to <b>ESCALATED</b> (stuck, needs your direction) or <b>WAITING_QUOTA</b> (no credential left)
         and resumes where it left off. Legend: <span className="actor a-code">code</span>{" "}
@@ -92,14 +113,12 @@ export default function Workflows({ issues, onOpenIssue }: { issues: Issue[]; on
   );
 }
 
-function Flow(props: { name: string; kind: Issue["kind"]; steps: Step[]; issues: Issue[]; onOpenIssue: (k: string) => void }) {
+function Flow(props: { steps: Step[]; issues: Issue[]; onOpenIssue: (k: string) => void }) {
   const [open, setOpen] = useState<string | null>(null);
-  const mine = props.issues.filter((i) => i.kind === props.kind);
+  const mine = props.issues;
   const at = (s: Step) => mine.filter((i) => s.states.includes(i.state) && (i.state !== "DONE" || open === s.title));
-  const stuck = mine.filter((i) => ANY.includes(i.state));
   return (
     <section className="flow">
-      <h3>{props.name} {stuck.length > 0 && <span className="state s-escalated">{stuck.length} escalated / waiting</span>}</h3>
       <div className="lane">
         {props.steps.map((s, i) => {
           const here = at(s);

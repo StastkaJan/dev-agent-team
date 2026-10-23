@@ -24,6 +24,7 @@ pub enum Ci {
 }
 
 pub enum Vcs {
+    Hosted(crate::hosted_vcs::Hosted),
     /// `auth: None` → requests go through the `bkt` CLI and its login.
     Bitbucket { http: reqwest::Client, auth: Option<(String, String)> },
     Local { dir: PathBuf },
@@ -34,6 +35,7 @@ const API: &str = "https://api.bitbucket.org/2.0/repositories";
 impl Vcs {
     pub fn for_repo(root: &Path, repo: &Repo) -> Result<Self> {
         match repo.vcs.as_str() {
+            "github" | "gitlab" => Ok(Vcs::Hosted(crate::hosted_vcs::Hosted::new(root, repo)?)),
             "local" => Ok(Vcs::Local { dir: root.join("data/local/prs") }),
             "bitbucket" => {
                 let env = crate::config::secrets(root)?;
@@ -47,6 +49,10 @@ impl Vcs {
             }
             other => bail!("unknown vcs {other}"),
         }
+    }
+
+    pub fn fetch_ref(&self, id: u64, branch: &str) -> String {
+        match self { Vcs::Hosted(v) => v.fetch_ref(id), _ => branch.to_string() }
     }
 
     async fn bb(&self, method: reqwest::Method, url: String, body: Option<Value>) -> Result<Value> {
@@ -90,6 +96,7 @@ impl Vcs {
         draft: bool,
     ) -> Result<Pr> {
         match self {
+            Vcs::Hosted(v) => v.create_pr(repo, name, branch, title, body, draft).await,
             Vcs::Local { dir } => {
                 std::fs::create_dir_all(dir.join(name))?;
                 let id = std::fs::read_dir(dir.join(name))?
@@ -108,10 +115,10 @@ impl Vcs {
                 let v = self
                     .bb(
                         reqwest::Method::POST,
-                        format!("{API}/{}/{name}/pullrequests", repo.workspace),
+                        format!("{API}/{}/pullrequests", repo.remote(name)),
                         Some(json!({"title": title, "description": body, "draft": draft,
                             "source": {"branch": {"name": branch}},
-                            "destination": {"branch": {"name": repo.base}},
+                            "destination": {"branch": {"name": repo.base_branch()?}},
                             "close_source_branch": true})),
                     )
                     .await?;
@@ -125,6 +132,7 @@ impl Vcs {
 
     pub async fn update_pr(&self, repo: &Repo, name: &str, id: u64, body: &str, draft: bool) -> Result<()> {
         match self {
+            Vcs::Hosted(v) => v.update_pr(repo, name, id, body, draft).await,
             Vcs::Local { dir } => {
                 let path = Self::local_pr(dir, name, id);
                 let mut rec: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
@@ -135,7 +143,7 @@ impl Vcs {
                 Ok(())
             }
             Vcs::Bitbucket { .. } => {
-                let url = format!("{API}/{}/{name}/pullrequests/{id}", repo.workspace);
+                let url = format!("{API}/{}/pullrequests/{id}", repo.remote(name));
                 self.bb(reqwest::Method::PUT, url, Some(json!({"description": body, "draft": draft})))
                     .await?;
                 Ok(())
@@ -146,12 +154,13 @@ impl Vcs {
     /// OPEN | MERGED | DECLINED | SUPERSEDED
     pub async fn pr_state(&self, repo: &Repo, name: &str, id: u64) -> Result<String> {
         match self {
+            Vcs::Hosted(v) => Ok(v.pr_info(repo, name, id).await?.state),
             Vcs::Local { dir } => {
                 let rec: Value = serde_json::from_slice(&std::fs::read(Self::local_pr(dir, name, id))?)?;
                 Ok(rec["state"].as_str().unwrap_or("OPEN").to_string())
             }
             Vcs::Bitbucket { .. } => {
-                let url = format!("{API}/{}/{name}/pullrequests/{id}", repo.workspace);
+                let url = format!("{API}/{}/pullrequests/{id}", repo.remote(name));
                 let v = self.bb(reqwest::Method::GET, url, None).await?;
                 Ok(v["state"].as_str().unwrap_or("OPEN").to_string())
             }
@@ -161,6 +170,7 @@ impl Vcs {
     /// Comments on the PR; `by_me` is unknown for Bitbucket here (false).
     pub async fn pr_comments(&self, repo: &Repo, name: &str, id: u64) -> Result<Vec<Comment>> {
         match self {
+            Vcs::Hosted(v) => v.pr_comments(repo, name, id).await,
             Vcs::Local { dir } => {
                 let path = dir.join(name).join(format!("{id}.comments.yaml"));
                 if !path.exists() {
@@ -169,7 +179,7 @@ impl Vcs {
                 Ok(serde_yaml::from_str(&std::fs::read_to_string(path)?)?)
             }
             Vcs::Bitbucket { .. } => {
-                let url = format!("{API}/{}/{name}/pullrequests/{id}/comments?pagelen=100", repo.workspace);
+                let url = format!("{API}/{}/pullrequests/{id}/comments?pagelen=100", repo.remote(name));
                 let v = self.bb(reqwest::Method::GET, url, None).await?;
                 Ok(v["values"]
                     .as_array()
@@ -191,10 +201,11 @@ impl Vcs {
     /// Aggregate CI status of a commit (Bitbucket Pipelines reports here too).
     pub async fn ci(&self, repo: &Repo, name: &str, commit: &str) -> Result<Ci> {
         match self {
+            Vcs::Hosted(v) => v.ci(repo, name, commit).await,
             // Local repos have no CI; gates already ran.
             Vcs::Local { .. } => Ok(Ci::Success),
             Vcs::Bitbucket { .. } => {
-                let url = format!("{API}/{}/{name}/commit/{commit}/statuses?pagelen=50", repo.workspace);
+                let url = format!("{API}/{}/commit/{commit}/statuses?pagelen=50", repo.remote(name));
                 let v = self.bb(reqwest::Method::GET, url, None).await?;
                 Ok(aggregate(v["values"].as_array().map(Vec::as_slice).unwrap_or_default()))
             }
@@ -206,6 +217,7 @@ impl Vcs {
     /// Who "me" is for `review_requests` (Bitbucket user uuid); look it up once.
     pub async fn me(&self) -> Result<String> {
         match self {
+            Vcs::Hosted(v) => v.me().await,
             Vcs::Local { .. } => Ok("me".into()),
             Vcs::Bitbucket { .. } => {
                 let me = self.bb(reqwest::Method::GET, "https://api.bitbucket.org/2.0/user".into(), None).await?;
@@ -217,6 +229,7 @@ impl Vcs {
     /// Open PRs in this repo where `me` is a reviewer.
     pub async fn review_requests(&self, repo: &Repo, name: &str, me: &str) -> Result<Vec<PrInfo>> {
         match self {
+            Vcs::Hosted(v) => v.review_requests(repo, name, me).await,
             Vcs::Local { dir } => {
                 let Ok(entries) = std::fs::read_dir(dir.join(name)) else { return Ok(vec![]) };
                 let mut out = vec![];
@@ -236,7 +249,7 @@ impl Vcs {
             Vcs::Bitbucket { .. } => {
                 let uuid = me;
                 let url = reqwest::Url::parse_with_params(
-                    &format!("{API}/{}/{name}/pullrequests", repo.workspace),
+                    &format!("{API}/{}/pullrequests", repo.remote(name)),
                     &[("q", format!("reviewers.uuid=\"{uuid}\" AND state=\"OPEN\"")), ("pagelen", "50".into())],
                 )?;
                 let v = self.bb(reqwest::Method::GET, url.to_string(), None).await?;
@@ -247,9 +260,10 @@ impl Vcs {
 
     pub async fn pr_info(&self, repo: &Repo, name: &str, id: u64) -> Result<PrInfo> {
         match self {
+            Vcs::Hosted(v) => v.pr_info(repo, name, id).await,
             Vcs::Local { dir } => local_info(repo, &serde_json::from_slice(&std::fs::read(Self::local_pr(dir, name, id))?)?),
             Vcs::Bitbucket { .. } => {
-                let url = format!("{API}/{}/{name}/pullrequests/{id}", repo.workspace);
+                let url = format!("{API}/{}/pullrequests/{id}", repo.remote(name));
                 Ok(bb_info(&self.bb(reqwest::Method::GET, url, None).await?))
             }
         }
@@ -258,6 +272,7 @@ impl Vcs {
     /// Inline comment on the new side of the diff; `line: None` = file-level.
     pub async fn post_comment(&self, repo: &Repo, name: &str, id: u64, file: &str, line: Option<u64>, text: &str) -> Result<()> {
         match self {
+            Vcs::Hosted(v) => v.post_comment(repo, name, id, file, line, text).await,
             Vcs::Local { dir } => {
                 use std::io::Write;
                 let mut f = std::fs::OpenOptions::new().create(true).append(true)
@@ -270,7 +285,7 @@ impl Vcs {
                 if let Some(l) = line {
                     inline["to"] = l.into();
                 }
-                let url = format!("{API}/{}/{name}/pullrequests/{id}/comments", repo.workspace);
+                let url = format!("{API}/{}/pullrequests/{id}/comments", repo.remote(name));
                 self.bb(reqwest::Method::POST, url, Some(json!({"content": {"raw": text}, "inline": inline}))).await?;
                 Ok(())
             }
@@ -280,6 +295,7 @@ impl Vcs {
     /// `approve` | `request_changes`.
     pub async fn set_review(&self, repo: &Repo, name: &str, id: u64, verdict: &str) -> Result<()> {
         match self {
+            Vcs::Hosted(v) => v.set_review(repo, name, id, verdict).await,
             Vcs::Local { dir } => {
                 let path = Self::local_pr(dir, name, id);
                 let mut rec: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
@@ -293,7 +309,7 @@ impl Vcs {
                     "request_changes" => "request-changes",
                     other => bail!("unknown verdict {other}"),
                 };
-                let url = format!("{API}/{}/{name}/pullrequests/{id}/{action}", repo.workspace);
+                let url = format!("{API}/{}/pullrequests/{id}/{action}", repo.remote(name));
                 self.bb(reqwest::Method::POST, url, None).await?;
                 Ok(())
             }

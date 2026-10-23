@@ -8,3 +8,5 @@ app/data/
 .env
 .setup-token.*
 app/.check/
+config/local/
+config/active_profile

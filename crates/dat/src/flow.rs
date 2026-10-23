@@ -39,6 +39,8 @@ impl std::error::Error for NoQuota {}
 #[serde(default)]
 pub struct Ctx {
     pub package: Option<crate::packages::Selection>,
+    /// Free-text guidance from whoever started the run; passed to every agent.
+    pub instructions: Option<String>,
     pub lead_output: Option<Value>,
     pub issue: Option<Issue>,
     pub repo: Option<String>,
@@ -80,6 +82,19 @@ pub struct App {
     pub active: Mutex<HashSet<String>>,
 }
 
+struct RunningCredential<'a> {
+    running: &'a Mutex<HashMap<String, u32>>,
+    id: String,
+}
+
+impl Drop for RunningCredential<'_> {
+    fn drop(&mut self) {
+        let mut running = self.running.lock().unwrap();
+        let count = running.entry(self.id.clone()).or_default();
+        *count = count.saturating_sub(1);
+    }
+}
+
 pub fn state_str(s: IssueState) -> String {
     serde_json::to_value(s).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
 }
@@ -112,15 +127,16 @@ fn finding_blocks(f: &Value) -> bool {
 /// Put an issue in front of the team: new → DETECTED; finished → fresh run.
 /// Active issues are left alone.
 pub fn enqueue(c: &Connection, issue: &Issue, via: &str) -> Result<()> {
-    enqueue_with_package(c, issue, via, None)
+    enqueue_with_package(c, issue, via, None, None)
 }
 
-pub fn enqueue_with_package(c: &Connection, issue: &Issue, via: &str, package: Option<crate::packages::Selection>) -> Result<()> {
+pub fn enqueue_with_package(c: &Connection, issue: &Issue, via: &str, package: Option<crate::packages::Selection>, instructions: Option<String>) -> Result<()> {
     let state: Option<String> =
         c.query_row("SELECT state FROM issues WHERE key = ?1", [&issue.key], |r| r.get(0)).optional()?;
     match state.as_deref() {
         Some("DONE") | None => {
-            let ctx = Ctx { issue: Some(issue.clone()), package, ..Default::default() };
+            c.execute("DELETE FROM stop_requests WHERE key=?1", [&issue.key])?;
+            let ctx = Ctx { issue: Some(issue.clone()), package, instructions, ..Default::default() };
             c.execute(
                 "INSERT INTO issues (key, state, content_hash, ctx, created_at, updated_at)
                  VALUES (?1, 'DETECTED', ?2, ?3, ?4, ?4)
@@ -247,7 +263,10 @@ impl App {
 
     /// Run one agent job with credential selection, quota bookkeeping,
     /// auto-switch and the commit-per-rw-job rule. Returns the structured output.
-    pub async fn agent(&self, key: &str, ctx: &mut Ctx, role: &str, input: Value) -> Result<Value> {
+    pub async fn agent(&self, key: &str, ctx: &mut Ctx, role: &str, mut input: Value) -> Result<Value> {
+        if let (Some(text), Some(obj)) = (&ctx.instructions, input.as_object_mut()) {
+            obj.insert("requester_instructions".into(), json!(text));
+        }
         let mut agent = match ctx.package.as_ref().map(|s| s.package(&self.root)).transpose()? {
             Some(p) if p.engine == crate::packages::Engine::SingleAgent =>
                 p.agent(&self.root, role, ctx.package.as_ref().is_some_and(|s| s.subagents))?,
@@ -264,7 +283,10 @@ impl App {
         let job_id = format!("{key}-{role}-{}", &runner::random_key()?[..8]);
         let job_dir = runner::job_dir(&self.root, &job_id, &input)?;
 
-        for _ in 0..=self.creds.len() {
+        let mut transient_left: u64 = 3;
+        for _ in 0..=self.creds.len() + transient_left as usize {
+            // Also heals proxy DNS after a network change, so transient retries can succeed.
+            runner::ensure_network(&self.root)?;
             let checkpoint = match (&wt, writes) {
                 (Some(w), true) => Some(git::head(w)?),
                 _ => None,
@@ -281,6 +303,7 @@ impl App {
                 *running.entry(id.clone()).or_default() += 1;
                 id
             };
+            let reservation = RunningCredential { running: &self.running, id: cred_id.clone() };
             let cred = self.creds.iter().find(|c| c.id == cred_id).unwrap();
             let mut state = self.db(|c| db::cred_state(c, &cred_id))?;
             state.last_used_at = Some(db::now());
@@ -296,7 +319,7 @@ impl App {
                 proxy_key: &runner::random_key()?,
             };
             let out = runner::run(&job, |sig| pool::apply(&mut state, sig, db::now())).await;
-            *self.running.lock().unwrap().entry(cred_id.clone()).or_default() -= 1;
+            drop(reservation);
             let out = out?;
             self.db(|c| {
                 db::save_cred_state(c, &state)?;
@@ -310,6 +333,14 @@ impl App {
                         git::reset_to(w, sha)?;
                     }
                     ctx.sticky = None;
+                }
+                (Some(ErrorKind::Transient), _) if transient_left > 0 => {
+                    if let (Some(w), Some(sha)) = (&wt, &checkpoint) {
+                        git::reset_to(w, sha)?;
+                    }
+                    transient_left -= 1;
+                    // ponytail: fixed linear backoff (30/60/90 s); exponential if outages run longer.
+                    tokio::time::sleep(std::time::Duration::from_secs(30 * (3 - transient_left))).await;
                 }
                 (_, Some(output)) if !out.is_error && output["status"] == "blocked" => {
                     bail!("{role} blocked: {}", output["summary"].as_str().unwrap_or_default());
@@ -338,7 +369,7 @@ impl App {
     pub(crate) fn take_reviews(&self, key: &str) -> Result<Vec<Value>> {
         self.db(|c| {
             let mut s = c.prepare(
-                "SELECT id, answer_json FROM inbox WHERE team_id = ?1 AND kind = 'review' AND state = 'answered'",
+                "SELECT id, answer_json FROM inbox WHERE team_id = ?1 AND kind = 'review' AND state = 'answered' ORDER BY created_at, id",
             )?;
             let rows: Vec<(String, String)> =
                 s.query_map([key], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
@@ -349,8 +380,44 @@ impl App {
         })
     }
 
+    /// Cancellation wraps the whole step, including gates and semaphore waits.
+    async fn step_cancellable(&self, key: &str) -> Result<()> {
+        let cancelled = async {
+            loop {
+                if self.db(|c| Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM stop_requests WHERE key=?1)", [key], |r| r.get::<_, bool>(0))?))? {
+                    return anyhow::Ok(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            result = cancelled => result?,
+            result = self.step(key) => return result,
+        }
+        let (state, _, mut ctx) = self.load(key)?;
+        ctx.note = Some("Stopped by user".into());
+        // The step future and its containers have been dropped before closing the run.
+        self.db(|c| {
+            c.execute(
+                "INSERT INTO events (ts, team_id, job_id, kind, json)
+                 SELECT ?2, s.team_id, s.job_id, 'job_finished', json_object('role', json_extract(s.json, '$.role'), 'error', 'stopped by user')
+                 FROM events s WHERE s.team_id=?1 AND s.kind='job_started' AND s.job_id IS NOT NULL
+                 AND NOT EXISTS (SELECT 1 FROM events f WHERE f.kind='job_finished' AND f.job_id=s.job_id)",
+                params![key, db::now()],
+            )?;
+            Ok(())
+        })?;
+        self.save(key, state, IssueState::Done, Some(state), &ctx)?;
+        self.db(|c| { c.execute("DELETE FROM stop_requests WHERE key=?1", [key])?; Ok(()) })
+    }
+
     pub async fn step(&self, key: &str) -> Result<()> {
         let (state, prev, mut ctx) = self.load(key)?;
+        let features = self.profile.features();
+        if (ctx.review.is_some() && !features.reviews) || (ctx.review.is_none() && !features.coding) {
+            return Ok(());
+        }
         ctx.note = None;
         let mut changes_requested = false;
         // Review track consumes my reviews itself (MY_REVIEW posts them).
@@ -394,6 +461,10 @@ impl App {
 
     async fn handle(&self, key: &str, state: IssueState, ctx: &mut Ctx) -> Result<IssueState> {
         use IssueState::*;
+        if ctx.review.is_some() && matches!(state, ReviewLoop | MyReview | WaitingQuota | Escalated)
+            && self.review_closed(ctx).await? {
+            return Ok(Done);
+        }
         // Waiting states remain usable even if a package needs repairing.
         if !matches!(state, NeedsInfo | PlanReview | Escalated | WaitingQuota | Done) {
             if let Some(p) = &ctx.package { p.package(&self.root)?; }
@@ -495,10 +566,16 @@ impl App {
                 ctx.feedback.push(format!("Requester's plan review: {a}"));
                 Planning
             }
+            _ if a.eq_ignore_ascii_case("retry") && ctx.repo.is_none() && ctx.review.is_none() => Triage,
             _ if a.eq_ignore_ascii_case("retry") => self.load(key)?.1.unwrap_or(Triage),
             _ if a.eq_ignore_ascii_case("stop") => Done,
             // Reviews have no manager to direct: any other answer retries.
             _ if ctx.review.is_some() => self.load(key)?.1.unwrap_or(ReviewContext),
+            // Triage never finished (no repo yet): the direction is an answer for the refiner.
+            _ if ctx.repo.is_none() => {
+                ctx.answers.push(a.to_string());
+                Triage
+            }
             _ => {
                 ctx.feedback.push(format!("Requester's direction: {a}"));
                 Planning
@@ -535,15 +612,14 @@ impl App {
         let repo = self.repo(ctx)?.clone();
         let wt = self.root.join("data/worktrees").join(key);
         if ctx.worktree.is_none() {
-            let source = repo.source_path().context("repo has no `source` checkout in repos.yaml")?;
+            let source = repo.ensure_source(&self.root, ctx.repo.as_deref().context("repository name")?).await?;
             let branch = self.profile.branch(key);
-            git::prepare(&source, &wt, &branch, &repo.base)?;
+            git::prepare(&source, &wt, &branch, &repo.base_branch()?)?;
             ctx.base_sha = Some(git::head(&wt)?);
             ctx.branch = Some(branch);
             ctx.worktree = Some(wt.clone());
             self.save_ctx(key, ctx)?;
         }
-        runner::ensure_network(&self.root)?;
         let marker = self.root.join("data/worktrees").join(format!("{key}.setup-done"));
         if let Some(r) = gates::setup(&self.root, &repo, &wt, &marker).await? {
             self.event(key, "gate", json!({"name": r.name, "ok": r.ok}))?;
@@ -907,6 +983,10 @@ impl App {
         })?;
         for ctx in ctxs {
             let ctx: Ctx = serde_json::from_str(&ctx)?;
+            let features = self.profile.features();
+            if (ctx.review.is_some() && !features.reviews) || (ctx.review.is_none() && !features.coding) {
+                continue;
+            }
             if let Some(wt) = ctx.worktree.filter(|w| w.exists()) {
                 git::reset_to(&wt, &git::head(&wt)?)?;
             }
@@ -915,14 +995,24 @@ impl App {
     }
 
     pub async fn serve(self: Arc<Self>) -> Result<()> {
-        self.recover()?;
+        if self.profile.features().coding || self.profile.features().reviews { self.recover()?; }
+        let revision = crate::settings::revision(&self.root)?;
         let mut next_poll = 0;
         loop {
+            if crate::settings::revision(&self.root)? != revision {
+                if self.active.lock().unwrap().is_empty() {
+                    eprintln!("settings changed; reloading profile and credentials");
+                    return Ok(());
+                }
+                // Stop scheduling; let current steps persist their results first.
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                continue;
+            }
             if db::now() >= next_poll {
-                if let Err(e) = self.poll().await {
+                if let Err(e) = if self.profile.features().coding { self.poll().await } else { Ok(()) } {
                     eprintln!("poll failed: {e:#}");
                 }
-                if let Err(e) = self.poll_reviews().await {
+                if let Err(e) = if self.profile.features().reviews { self.poll_reviews().await } else { Ok(()) } {
                     eprintln!("review poll failed: {e:#}");
                 }
                 next_poll = db::now() + POLL_SECS;
@@ -938,7 +1028,7 @@ impl App {
                 }
                 let app = self.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = app.step(&key).await {
+                    if let Err(e) = app.step_cancellable(&key).await {
                         eprintln!("{key}: {e:#}");
                     }
                     app.active.lock().unwrap().remove(&key);
@@ -952,6 +1042,138 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn disabled_packages_leave_existing_runs_untouched() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = db::open(&tmp.path().join("state.db")).unwrap();
+        let issue = serde_json::from_str(r#"{"key":"PKG-1","summary":"test"}"#).unwrap();
+        enqueue(&conn, &issue, "test").unwrap();
+        let info = crate::vcs::PrInfo { id: 7, title: "test".into(), ..Default::default() };
+        let review = crate::review::enqueue_review(&conn, "repo", &info, "test").unwrap();
+        let app = App {
+            profile: profile::load(&root, "account-manager").unwrap(),
+            tracker: crate::tracker::Tracker::Local { dir: tmp.path().into() },
+            creds: vec![], agents: Default::default(), model_override: None,
+            conn: std::sync::Mutex::new(conn), running: Default::default(),
+            sem: tokio::sync::Semaphore::new(1), active: Default::default(), root,
+        };
+        for key in ["PKG-1", review.as_str()] {
+            let before = serde_json::to_value(app.load(key).unwrap().2).unwrap();
+            app.step(key).await.unwrap();
+            assert_eq!(serde_json::to_value(app.load(key).unwrap().2).unwrap(), before);
+            assert_eq!(app.load(key).unwrap().0, IssueState::Detected);
+        }
+    }
+
+    #[tokio::test]
+    async fn closed_prs_finish_resumed_reviews_without_jobs_or_posts() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = db::open(&tmp.path().join("state.db")).unwrap();
+        let app = App {
+            profile: profile::load(&root, "e2e").unwrap(),
+            tracker: Tracker::Local { dir: tmp.path().into() },
+            creds: vec![], agents: Default::default(), model_override: None,
+            conn: Mutex::new(conn), running: Default::default(),
+            sem: tokio::sync::Semaphore::new(1), active: Default::default(),
+            root: tmp.path().into(),
+        };
+        let dir = tmp.path().join("data/local/prs/calc");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut id = 0;
+        for status in ["MERGED", "DECLINED", "SUPERSEDED"] {
+            for state in [IssueState::ReviewContext, IssueState::ReviewLoop,
+                IssueState::WaitingQuota, IssueState::MyReview, IssueState::ReviewWatch] {
+                id += 1;
+                let info = crate::vcs::PrInfo { id, state: "OPEN".into(), ..Default::default() };
+                let key = app.db(|c| crate::review::enqueue_review(c, "calc", &info, "test")).unwrap();
+                let (_, _, mut ctx) = app.load(&key).unwrap();
+                ctx.inbox = Some(app.inbox_add(&key, "pr_review", "draft", json!({})).unwrap());
+                ctx.next_check = db::now() + PR_CHECK_SECS;
+                app.save_ctx(&key, &ctx).unwrap();
+                app.db(|c| {
+                    c.execute("UPDATE issues SET state=?2 WHERE key=?1", params![key, state_str(state)])?;
+                    if matches!(state, IssueState::MyReview | IssueState::ReviewWatch) {
+                        c.execute("INSERT OR REPLACE INTO inbox (id, team_id, kind, state, answer_json, created_at)
+                            VALUES ('submitted', ?1, 'review', 'answered', ?2, 0)",
+                            params![key, json!({"verdict":"approve"}).to_string()])?;
+                    }
+                    Ok(())
+                }).unwrap();
+                std::fs::write(dir.join(format!("{id}.json")), json!({
+                    "pr": {"id":id,"url":"local://calc/pr/7"}, "state":status,
+                }).to_string()).unwrap();
+                app.step(&key).await.unwrap();
+                let (next, _, ctx) = app.load(&key).unwrap();
+                assert_eq!(next, IssueState::Done, "{status}: {state:?}");
+                assert!(ctx.inbox.is_none());
+                app.db(|c| {
+                    assert_eq!(c.query_row("SELECT COUNT(*) FROM inbox WHERE state='open'", [], |r| r.get::<_, u32>(0))?, 0);
+                    assert_eq!(c.query_row("SELECT COUNT(*) FROM events WHERE kind IN ('job_started', 'review_posted')", [], |r| r.get::<_, u32>(0))?, 0);
+                    Ok(())
+                }).unwrap();
+            }
+        }
+        let info = crate::vcs::PrInfo { id: 99, state: "OPEN".into(), ..Default::default() };
+        let key = app.db(|c| crate::review::enqueue_review(c, "calc", &info, "test")).unwrap();
+        app.db(|c| { c.execute("UPDATE issues SET state='MY_REVIEW' WHERE key=?1", [&key])?; Ok(()) }).unwrap();
+        let path = dir.join("99.json");
+        std::fs::write(&path, json!({"pr":{"id":99,"url":"local://calc/pr/99"},"state":"OPEN"}).to_string()).unwrap();
+        app.step(&key).await.unwrap();
+        assert_eq!(app.load(&key).unwrap().0, IssueState::MyReview);
+        std::fs::remove_file(path).unwrap();
+        app.step(&key).await.unwrap();
+        assert_eq!(app.load(&key).unwrap().0, IssueState::Escalated);
+    }
+
+    #[tokio::test]
+    async fn stop_cancels_a_step_waiting_for_a_job_slot() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = db::open(&tmp.path().join("state.db")).unwrap();
+        let issue = serde_json::from_str(r#"{"key":"STOP-1","summary":"test"}"#).unwrap();
+        enqueue(&conn, &issue, "test").unwrap();
+        conn.execute("UPDATE issues SET state='TRIAGE'", []).unwrap();
+        let app = App {
+            profile: profile::load(&root, "default").unwrap(),
+            agents: crate::config::load_agents(&root).unwrap(),
+            tracker: Tracker::Local { dir: tmp.path().into() },
+            creds: vec![], model_override: None, conn: Mutex::new(conn),
+            running: Default::default(), sem: tokio::sync::Semaphore::new(0),
+            active: Default::default(), root,
+        };
+        let stop = async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            app.db(|c| {
+                db::event(c, Some("STOP-1"), Some("job-1"), "job_started", &json!({"role":"refiner"}))?;
+                c.execute("INSERT INTO inbox (id, team_id, state, created_at) VALUES ('question', 'STOP-1', 'open', 0)", [])?;
+                db::request_stop(c, "STOP-1")
+            }).unwrap();
+        };
+        let run = async { app.step_cancellable("STOP-1").await.unwrap(); };
+        tokio::time::timeout(std::time::Duration::from_secs(2), async { tokio::join!(run, stop); }).await.unwrap();
+        let (state, _, ctx) = app.load("STOP-1").unwrap();
+        assert_eq!(state, IssueState::Done);
+        assert_eq!(ctx.note.as_deref(), Some("Stopped by user"));
+        app.db(|c| {
+            assert_eq!(c.query_row("SELECT COUNT(*) FROM events WHERE kind='job_finished'", [], |r| r.get::<_, u32>(0))?, 1);
+            assert_eq!(c.query_row("SELECT state FROM inbox WHERE id='question'", [], |r| r.get::<_, String>(0))?, "closed");
+            assert_eq!(c.query_row("SELECT COUNT(*) FROM stop_requests", [], |r| r.get::<_, u32>(0))?, 0);
+            // A deliberate restart works after stopping.
+            enqueue(c, &issue, "manual")
+        }).unwrap();
+        assert_eq!(app.load("STOP-1").unwrap().0, IssueState::Detected);
+    }
+
+    #[test]
+    fn cancelled_jobs_release_their_credential_slot() {
+        let running = Mutex::new(HashMap::from([("credential".to_string(), 1)]));
+        let reservation = RunningCredential { running: &running, id: "credential".into() };
+        drop(reservation);
+        assert_eq!(running.lock().unwrap()["credential"], 0);
+    }
 
     #[test]
     fn review_to_feedback() {

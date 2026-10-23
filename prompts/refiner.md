@@ -17,4 +17,8 @@ Output:
 - `questions`: when not ready, the minimum the requester must answer
 - `fields`: values found for required fields (e.g. testing_url)
 
+Not ready (missing field, open question) is still status `done` with
+`ready: false` and `questions`, never `blocked`: questions go to the requester,
+`blocked` escalates to a human and loses your repo choice.
+
 Prefer asking over guessing when a guess would change what gets built.

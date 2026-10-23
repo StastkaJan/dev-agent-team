@@ -1,0 +1,965 @@
+//! Desktop settings. Secrets enter through stdin and never return to the UI.
+use crate::{app_packages::AppPackage, config, packages, profile};
+use anyhow::{bail, ensure, Context, Result};
+use rusqlite::Connection;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{collections::BTreeSet, io::Write, path::Path, process::Stdio};
+
+const SECRET_KEYS: &[&str] = &[
+    "GITHUB_TOKEN",
+    "GITLAB_TOKEN",
+    "BITBUCKET_EMAIL",
+    "BITBUCKET_TOKEN",
+    "JIRA_EMAIL",
+    "JIRA_TOKEN",
+];
+
+fn identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn atomic_write(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
+    let parent = path.parent().context("settings directory")?;
+    std::fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if private {
+            0o600
+        } else {
+            std::fs::metadata(path)
+                .map(|m| m.permissions().mode() & 0o777)
+                .unwrap_or(0o644)
+        };
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+fn document(path: &Path) -> Result<serde_yaml::Value> {
+    if !path.exists() {
+        return Ok(serde_yaml::Value::Mapping(Default::default()));
+    }
+    Ok(serde_yaml::from_str(&std::fs::read_to_string(path)?)?)
+}
+
+pub fn read(root: &Path) -> Result<Value> {
+    let name = profile::active_name(root);
+    ensure!(identifier(&name), "invalid profile name");
+    let p = profile::load(root, &name)?;
+    let env = config::secrets(root)?;
+    let mut keys: BTreeSet<String> = SECRET_KEYS.iter().map(|k| k.to_string()).collect();
+    keys.extend(
+        env.keys()
+            .filter(|k| k.starts_with("CLAUDE_TOKEN_"))
+            .cloned(),
+    );
+    let secrets: Vec<Value> = keys
+        .into_iter()
+        .map(|key| {
+            let configured = env.get(&key).is_some_and(|v| !v.is_empty());
+            json!({"key": key, "configured": configured})
+        })
+        .collect();
+    let repos: Vec<Value> = p
+        .repos
+        .iter()
+        .map(|(name, repo)| {
+            json!({
+                "name": name, "vcs": repo.vcs, "workspace": repo.workspace,
+                "project": repo.project, "api_url": repo.api_url, "source": repo.source,
+                "base": repo.base,
+            })
+        })
+        .collect();
+    let mut profiles = Vec::new();
+    for entry in std::fs::read_dir(root.join("profiles"))? {
+        let entry = entry?;
+        if entry.path().join("profile.yaml").is_file() {
+            if let Some(name) = entry.file_name().to_str().filter(|s| identifier(s)) {
+                profiles.push(name.to_string());
+            }
+        }
+    }
+    profiles.sort();
+    let mut installed = Vec::new();
+    let mut package_errors = Vec::new();
+    if root.join("packages").exists() {
+        for entry in std::fs::read_dir(root.join("packages"))? {
+            let entry = entry?;
+            let id = entry.file_name().to_string_lossy().into_owned();
+            if id.starts_with('.') || !entry.path().join("package.json").exists() {
+                continue;
+            }
+            match packages::load(root, &id) {
+                Ok(package) => {
+                    let mut value = serde_json::to_value(package)?;
+                    let source = entry.path().join("source.json");
+                    if source.exists() {
+                        value["source"] =
+                            serde_json::from_slice(&std::fs::read(source)?).unwrap_or(Value::Null);
+                    }
+                    installed.push(value);
+                }
+                Err(e) => package_errors.push(json!({"id": id, "error": format!("{e:#}")})),
+            }
+        }
+    }
+    installed.sort_by_key(|v| {
+        (
+            v["id"] != "team",
+            v["name"].as_str().unwrap_or_default().to_string(),
+        )
+    });
+    Ok(
+        json!({"profile": name, "profiles": profiles, "profile_from_env": std::env::var("DAT_PROFILE").is_ok(),
+        "app_packages": p.app_packages, "tracker": {"kind": p.tracker.kind, "base_url": p.tracker.base_url,
+            "backlog_jql": p.tracker.backlog_jql, "jql": p.tracker.jql, "trigger_keyword": p.tracker.trigger_keyword},
+        "review_auto": p.review.auto, "repos": repos, "overrides": profile::overlay_dir(root, &name).exists(), "secrets": secrets, "packages": installed, "package_errors": package_errors}),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Save {
+    profile: String,
+    app_packages: Vec<AppPackage>,
+    tracker: Tracker,
+    review_auto: bool,
+    repos: Vec<Repository>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Tracker {
+    kind: String,
+    base_url: String,
+    backlog_jql: String,
+    jql: String,
+    trigger_keyword: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Repository {
+    #[serde(default)]
+    name: String,
+    vcs: String,
+    #[serde(default)]
+    workspace: String,
+    project: String,
+    #[serde(default)]
+    api_url: String,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    base: String,
+}
+
+fn validate_api(url: &str) -> Result<()> {
+    let u = reqwest::Url::parse(url)?;
+    ensure!(
+        u.scheme() == "https"
+            && u.host_str().is_some()
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.query().is_none()
+            && u.fragment().is_none(),
+        "API URL must use HTTPS without credentials, query, or fragment"
+    );
+    Ok(())
+}
+
+pub async fn apply(root: &Path, conn: &Connection, action: &str, input: Value) -> Result<Value> {
+    match action {
+        "save" => {
+            let save: Save = serde_json::from_value(input)?;
+            let name = profile::active_name(root);
+            ensure!(
+                identifier(&name) && save.profile == name,
+                "profile changed; reload Settings before saving"
+            );
+            ensure!(
+                matches!(save.tracker.kind.as_str(), "jira" | "local"),
+                "unknown tracker"
+            );
+            if save.tracker.kind == "jira" {
+                validate_api(&save.tracker.base_url)?;
+            }
+            // Edits land in the personal overlay (config/local/<name>/), never in the team profile.
+            let local = profile::overlay_dir(root, &name);
+            let (team_doc, mut doc) = profile::layered(root, &name, "profile.yaml")?;
+            doc["app_packages"] = serde_yaml::to_value(&save.app_packages)?;
+            doc["tracker"]["kind"] = save.tracker.kind.into();
+            doc["tracker"]["base_url"] = save.tracker.base_url.into();
+            doc["tracker"]["backlog_jql"] = save.tracker.backlog_jql.into();
+            doc["tracker"]["jql"] = save.tracker.jql.into();
+            doc["tracker"]["trigger_keyword"] = save.tracker.trigger_keyword.into();
+            doc["review"]["auto"] = save.review_auto.into();
+            let _: profile::Profile = serde_yaml::from_value({
+                let mut merged = document(&root.join("profiles/default/profile.yaml"))?;
+                profile::merge(&mut merged, doc.clone());
+                merged["name"] = name.clone().into();
+                merged
+            })
+            .context("invalid settings")?;
+            let (team_repos, old) = profile::layered(root, &name, "repos.yaml")?;
+            let mut repos = serde_yaml::Value::Mapping(Default::default());
+            let previous = profile::load(root, &name)?;
+            let mut names: BTreeSet<String> = save.repos.iter().filter(|r| !r.name.is_empty()).map(|r| r.name.clone()).collect();
+            let mut saved_names = BTreeSet::new();
+            let mut remotes = BTreeSet::new();
+            for mut repo in save.repos {
+                repo.project = repo.project.trim().to_string();
+                repo.api_url = repo.api_url.trim().trim_end_matches('/').to_string();
+                if repo.vcs == "gitlab" && repo.project.contains("://") {
+                    validate_api(&repo.project).context("invalid GitLab repository URL")?;
+                    let url = reqwest::Url::parse(&repo.project)?;
+                    let api = format!("{}/api/v4", url.origin().ascii_serialization());
+                    ensure!(repo.api_url.is_empty() || repo.api_url == api,
+                        "GitLab repository URL and API URL must refer to the same instance");
+                    let project = url.path().trim_matches('/');
+                    ensure!(!project.split('/').any(|s| s == "-"), "use the GitLab repository URL, without a branch or merge request path");
+                    repo.project = project.strip_suffix(".git").unwrap_or(project).to_string();
+                    repo.api_url = api;
+                    repo.workspace.clear();
+                }
+                if repo.name.is_empty() {
+                    let slug = repo.project.rsplit('/').next().unwrap_or_default().replace('.', "-");
+                    ensure!(identifier(&slug), "enter a remote project before saving");
+                    let mut alias = slug.clone();
+                    if names.contains(&alias) { alias = format!("{}-{}", repo.vcs, repo.project.replace(['/', '.'], "-")); }
+                    let stem = alias.clone();
+                    let mut suffix = 2;
+                    while names.contains(&alias) { alias = format!("{stem}-{suffix}"); suffix += 1; }
+                    names.insert(alias.clone());
+                    repo.name = alias;
+                }
+                ensure!(identifier(&repo.name) && saved_names.insert(repo.name.clone()), "repository names must be unique and contain letters, digits, dashes, or underscores");
+                ensure!(
+                    matches!(
+                        repo.vcs.as_str(),
+                        "local" | "github" | "gitlab" | "bitbucket"
+                    ),
+                    "unknown PR provider"
+                );
+                ensure!(
+                    !repo.base.starts_with('-')
+                        && !repo.base.contains(char::is_whitespace),
+                    "invalid base branch"
+                );
+                if !repo.api_url.is_empty() {
+                    validate_api(&repo.api_url)?;
+                }
+                if repo.vcs != "local" {
+                    let remote = if repo.project.is_empty() {
+                        format!("{}/{}", repo.workspace, repo.name)
+                    } else {
+                        repo.project.clone()
+                    };
+                    ensure!(
+                        remote.split('/').count() >= 2
+                            && remote.split('/').all(|s| !s.is_empty()
+                                && s != "."
+                                && s != ".."
+                                && s.bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))),
+                        "remote project must be owner/repository or namespace/project"
+                    );
+                }
+                if repo.vcs != "local" {
+                    let remote = if repo.project.is_empty() { format!("{}/{}", repo.workspace, repo.name) } else { repo.project.clone() };
+                    ensure!(remotes.insert((repo.vcs.clone(), repo.api_url.clone(), remote.clone())), "repository is already configured");
+                    let unchanged = previous.repos.get(&repo.name).is_some_and(|before| before.vcs == repo.vcs && before.api_url == repo.api_url && before.remote(&repo.name) == remote);
+                    if !unchanged {
+                        // Back to the default checkout (source_dir or app-managed clone), resolved at load.
+                        repo.source = None;
+                        repo.base.clear();
+                    }
+                }
+                let mut value = old[&repo.name].clone();
+                if value.is_null() {
+                    value = serde_yaml::Value::Mapping(Default::default());
+                }
+                value["vcs"] = repo.vcs.into();
+                value["workspace"] = repo.workspace.into();
+                value["project"] = repo.project.into();
+                value["api_url"] = repo.api_url.into();
+                // Only a checkout path the user wrote by hand is kept; resolved defaults are machine-specific.
+                if repo.source.is_none() {
+                    if let Some(m) = value.as_mapping_mut() { m.remove("source"); }
+                }
+                value["base"] = repo.base.into();
+                let _: profile::Repo = serde_yaml::from_value(value.clone())?;
+                repos[&repo.name] = value;
+            }
+            let configured: std::collections::BTreeMap<String, profile::Repo> =
+                serde_yaml::from_value(repos.clone())?;
+            for (alias, before) in &previous.repos {
+                let same = configured.get(alias).is_some_and(|after| {
+                    before.vcs == after.vcs
+                        && before.remote(alias) == after.remote(alias)
+                        && before.api_url == after.api_url
+                        && before.base == after.base
+                });
+                if !same {
+                    let active: u64 = conn.query_row(
+                        "SELECT COUNT(*) FROM issues WHERE state != 'DONE' AND repo = ?1",
+                        [alias],
+                        |r| r.get(0),
+                    )?;
+                    ensure!(active == 0, "finish existing runs for {alias} before changing or removing its repository");
+                }
+            }
+            // Both documents are fully validated before either file is replaced.
+            std::fs::create_dir_all(&local)?;
+            for (file, team, mine) in [("repos.yaml", &team_repos, &repos), ("profile.yaml", &team_doc, &doc)] {
+                let path = local.join(file);
+                match profile::diff(team, mine) {
+                    Some(overlay) => atomic_write(&path, serde_yaml::to_string(&overlay)?.as_bytes(), false)?,
+                    None if path.exists() => std::fs::remove_file(&path)?,
+                    None => {}
+                }
+            }
+            read(root)
+        }
+        "profile" => {
+            let name = input["profile"].as_str().context("profile")?;
+            ensure!(
+                identifier(name)
+                    && root
+                        .join("profiles")
+                        .join(name)
+                        .join("profile.yaml")
+                        .is_file(),
+                "unknown profile"
+            );
+            ensure!(std::env::var("DAT_PROFILE").is_err(), "DAT_PROFILE overrides the active profile; remove it before switching profiles here");
+            profile::load(root, name)?;
+            let active: u64 = conn.query_row(
+                "SELECT COUNT(*) FROM issues WHERE state != 'DONE'",
+                [],
+                |r| r.get(0),
+            )?;
+            ensure!(
+                active == 0,
+                "finish or stop existing runs before switching profiles"
+            );
+            atomic_write(&root.join("config/active_profile"), name.as_bytes(), false)?;
+            read(root)
+        }
+        "doctor" => Ok(json!(doctor(root)?)),
+        "reset" => {
+            let name = profile::active_name(root);
+            ensure!(identifier(&name), "invalid profile name");
+            let active: u64 = conn.query_row("SELECT COUNT(*) FROM issues WHERE state != 'DONE'", [], |r| r.get(0))?;
+            ensure!(active == 0, "finish or stop existing runs before resetting to the team profile");
+            let dir = profile::overlay_dir(root, &name);
+            if dir.exists() {
+                std::fs::remove_dir_all(dir)?;
+            }
+            read(root)
+        }
+        "secret" => {
+            let key = input["key"].as_str().context("secret key")?;
+            let value = input["value"].as_str().context("secret value")?;
+            save_secret(root, key, value)?;
+            Ok(json!({"saved": true}))
+        }
+        "install" => install(root, input).await,
+        "remove" => {
+            let id = input["id"].as_str().context("package id")?;
+            packages::validate_id(id)?;
+            ensure!(
+                id != "team" && id != "opus-light",
+                "bundled packages cannot be removed"
+            );
+            let count: u64 = conn.query_row("SELECT COUNT(*) FROM issues WHERE state != 'DONE' AND json_extract(ctx, '$.package.id') = ?1", [id], |r| r.get(0))?;
+            ensure!(
+                count == 0,
+                "package is used by active runs; finish those runs before removing it"
+            );
+            std::fs::remove_dir_all(root.join("packages").join(id))?;
+            read(root)
+        }
+        _ => bail!("unknown settings action"),
+    }
+}
+
+fn save_secret(root: &Path, key: &str, value: &str) -> Result<()> {
+    ensure!(
+        SECRET_KEYS.contains(&key)
+            || key
+                .strip_prefix("CLAUDE_TOKEN_")
+                .is_some_and(|s| !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')),
+        "unsupported secret key"
+    );
+    ensure!(
+        !value
+            .chars()
+            .any(|c| c.is_control() || c == '\'' || c == '"')
+            && value.trim() == value,
+        "use a single-line token or email without quotes or surrounding spaces"
+    );
+    let path = root.join(".env");
+    let old = if path.exists() {
+        std::fs::read_to_string(&path)?
+    } else {
+        String::new()
+    };
+    let mut lines: Vec<&str> = old
+        .lines()
+        .filter(|line| line.split_once('=').is_none_or(|(k, _)| k.trim() != key))
+        .collect();
+    let entry = format!("{key}={value}");
+    if !value.is_empty() {
+        lines.push(&entry);
+    }
+    atomic_write(&path, format!("{}\n", lines.join("\n")).as_bytes(), true)?;
+    let pool_path = root.join("config/credentials.yaml");
+    if key.starts_with("CLAUDE_TOKEN_") && pool_path.exists() {
+        let mut pool = document(&pool_path)?;
+        let entries = pool["credentials"]
+            .as_sequence_mut()
+            .context("invalid credential pool")?;
+        let matches_key = |entry: &serde_yaml::Value| {
+            entry["id"].as_str().is_some_and(|id| {
+                format!("CLAUDE_TOKEN_{}", id.to_uppercase().replace('-', "_")) == key
+            })
+        };
+        if value.is_empty() {
+            entries.retain(|entry| !matches_key(entry));
+        } else if !entries.iter().any(matches_key) {
+            entries.push(serde_yaml::to_value(json!({"id": key.trim_start_matches("CLAUDE_TOKEN_").to_lowercase().replace('_', "-")}))?);
+        }
+        atomic_write(&pool_path, serde_yaml::to_string(&pool)?.as_bytes(), false)?;
+    }
+    Ok(())
+}
+
+async fn install(root: &Path, input: Value) -> Result<Value> {
+    let url = input["url"].as_str().context("Git URL")?;
+    validate_api(url)?;
+    let subdir = input["subdir"].as_str().unwrap_or("").trim_matches('/');
+    ensure!(
+        subdir.is_empty() || subdir.split('/').all(|s| identifier(s)),
+        "package subdirectory must contain simple directory names"
+    );
+    let revision = input["revision"].as_str().unwrap_or("");
+    let tmp = tempfile::tempdir()?;
+    let checkout = tmp.path().join("source");
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "protocol.file.allow=never",
+        "clone",
+        "--no-checkout",
+        "--depth",
+        "1",
+        "--single-branch",
+    ]);
+    if !revision.is_empty() {
+        cmd.arg("--branch").arg(revision);
+    }
+    cmd.arg("--")
+        .arg(url)
+        .arg(&checkout)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(120), cmd.output())
+        .await
+        .context("package download timed out")??;
+    ensure!(
+        output.status.success(),
+        "could not download package; check the HTTPS Git URL, branch/tag, and Git credentials"
+    );
+    install_checkout(root, url, subdir, &checkout)
+}
+
+fn install_checkout(root: &Path, url: &str, subdir: &str, checkout: &Path) -> Result<Value> {
+    let read_blob = |name: &str| -> Result<Option<Vec<u8>>> {
+        let path = if subdir.is_empty() {
+            name.to_string()
+        } else {
+            format!("{subdir}/{name}")
+        };
+        let tree = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&checkout)
+            .args(["ls-tree", "HEAD", "--", &path])
+            .output()?;
+        ensure!(tree.status.success(), "could not inspect package");
+        if tree.stdout.is_empty() {
+            return Ok(None);
+        }
+        ensure!(
+            tree.stdout.starts_with(b"100644 blob ") || tree.stdout.starts_with(b"100755 blob "),
+            "package files must be regular files"
+        );
+        let size = std::process::Command::new("git")
+            .arg("-C")
+            .arg(checkout)
+            .args(["cat-file", "-s", &format!("HEAD:{path}")])
+            .output()?;
+        let size: usize = String::from_utf8(size.stdout)?.trim().parse()?;
+        ensure!(size <= 1024 * 1024, "package file larger than 1 MB");
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(checkout)
+            .args(["show", &format!("HEAD:{path}")])
+            .output()?;
+        ensure!(
+            output.status.success() && output.stdout.len() <= 1024 * 1024,
+            "package file missing or larger than 1 MB"
+        );
+        Ok(Some(output.stdout))
+    };
+    let manifest =
+        read_blob("package.json")?.context("no package.json in the selected directory")?;
+    let package: packages::Package =
+        serde_json::from_slice(&manifest).context("invalid workflow package manifest")?;
+    ensure!(
+        package.engine == packages::Engine::SingleAgent,
+        "downloaded packages must use the single_agent engine"
+    );
+    packages::validate_id(&package.id)?;
+    let dest = root.join("packages").join(&package.id);
+    ensure!(
+        !dest.exists(),
+        "package already installed; publish a new ID for a different version"
+    );
+    std::fs::create_dir_all(root.join("packages"))?;
+    let staging = tempfile::tempdir_in(root.join("packages"))?;
+    let dir = staging.path().join("packages").join(&package.id);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("package.json"), manifest)?;
+    for file in ["_common.md", "triage.md", "work.md", "review.md"] {
+        if let Some(bytes) = read_blob(file)? {
+            std::fs::write(dir.join(file), bytes)?;
+        }
+    }
+    packages::load(staging.path(), &package.id)?;
+    let commit = std::process::Command::new("git")
+        .arg("-C")
+        .arg(checkout)
+        .args(["rev-parse", "HEAD"])
+        .output()?;
+    ensure!(
+        commit.status.success(),
+        "could not record installed revision"
+    );
+    std::fs::write(
+        dir.join("source.json"),
+        serde_json::to_vec_pretty(
+            &json!({"url": url, "subdir": subdir, "commit": String::from_utf8(commit.stdout)?.trim()}),
+        )?,
+    )?;
+    std::fs::rename(dir, dest)?;
+    read(root)
+}
+
+/// Configuration changes are applied after in-flight steps have saved their results.
+pub fn revision(root: &Path) -> Result<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let name = profile::active_name(root);
+    for path in [
+        "config/active_profile".into(),
+        "config/agents.yaml".into(),
+        "config/credentials.yaml".into(),
+        ".env".into(),
+        "profiles/default/profile.yaml".into(),
+        format!("profiles/{name}/profile.yaml"),
+        format!("profiles/{name}/repos.yaml"),
+        format!("config/local/{name}/profile.yaml"),
+        format!("config/local/{name}/repos.yaml"),
+    ] {
+        match std::fs::read(root.join(path)) {
+            Ok(bytes) => bytes.hash(&mut hasher),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0u8.hash(&mut hasher),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(hasher.finish())
+}
+
+/// Local setup check for a fresh machine: what is missing and the command that fixes it.
+/// Network logins (acli, bkt, gh, glab) are only checked for presence; "Test connections" calls them.
+pub fn doctor(root: &Path) -> Result<Vec<Value>> {
+    let ok = |name: &str, detail: String| json!({"name": name, "ok": true, "detail": detail});
+    let fail = |name: &str, detail: String| json!({"name": name, "ok": false, "detail": detail});
+    let runs = |cmd: &str, args: &[&str]| {
+        std::process::Command::new(cmd).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .status().is_ok_and(|s| s.success())
+    };
+    let mut out = Vec::new();
+    out.push(if runs("git", &["--version"]) { ok("Git", "installed".into()) } else { fail("Git", "install git".into()) });
+    let docker = runs("docker", &["info"]);
+    out.push(if docker { ok("Docker", "running".into()) }
+        else { fail("Docker", "install Docker and make sure your user can run `docker info`".into()) });
+    let name = profile::active_name(root);
+    let p = profile::load(root, &name)?;
+    let mut images: BTreeSet<(String, String)> = [
+        ("dat/agent-base".to_string(), "docker build -t dat/agent-base images/agent-base".to_string()),
+        ("dat/proxy".into(), "docker build -f images/proxy/Dockerfile -t dat/proxy .".into()),
+    ].into();
+    for repo in p.repos.values().filter(|r| r.image != "dat/agent-base") {
+        images.insert((repo.image.clone(), "build or pull it (repo `image:` in the profile)".into()));
+    }
+    for (image, fix) in images {
+        let label = format!("Image {image}");
+        out.push(if !docker { fail(&label, "needs Docker".into()) }
+            else if runs("docker", &["image", "inspect", &image]) { ok(&label, "present".into()) }
+            else { fail(&label, fix) });
+    }
+    let creds = config::load_credentials(root)?;
+    let usable = creds.iter().filter(|c| c.token(root).is_ok()).count();
+    out.push(if usable > 0 { ok("Claude subscriptions", format!("{usable} of {} with a token", creds.len())) }
+        else { fail("Claude subscriptions", "add one in the Subscriptions tab, or scripts/credentials-add.sh <name>".into()) });
+    let env = config::secrets(root)?;
+    let set = |k: &str| env.get(k).is_some_and(|v| !v.is_empty());
+    let cli = |tool: &str, login: &str, keys: &str| if runs(tool, &["--version"]) || runs(tool, &["version"]) {
+        ok("", format!("uses the `{tool}` login (`{login}`); Test connections verifies it"))
+    } else {
+        fail("", format!("set {keys} in Settings → Secrets, or install `{tool}` and run `{login}`"))
+    };
+    let mut named = |name: &str, mut v: Value| { v["name"] = name.into(); out.push(v); };
+    if p.tracker.kind == "jira" {
+        named("Jira", if set("JIRA_EMAIL") && set("JIRA_TOKEN") { ok("", "JIRA_EMAIL + JIRA_TOKEN".into()) }
+            else { cli("acli", "acli jira auth login --web", "JIRA_EMAIL and JIRA_TOKEN") });
+    }
+    let providers: BTreeSet<&str> = p.repos.values().map(|r| r.vcs.as_str()).collect();
+    for vcs in providers {
+        match vcs {
+            "github" | "gitlab" => {
+                let (label, host, key, tool) = if vcs == "github" { ("GitHub", "github.com", "GITHUB_TOKEN", "gh") } else { ("GitLab", "gitlab.com", "GITLAB_TOKEN", "glab") };
+                named(label, if set(key) { ok("", key.into()) }
+                    else if config::provider_token(root, vcs, host)?.is_some() { ok("", format!("uses the `{tool}` login")) }
+                    else { fail("", format!("set {key} in Settings → Secrets, or run `{tool} auth login`")) });
+            }
+            "bitbucket" => named("Bitbucket", if set("BITBUCKET_EMAIL") && set("BITBUCKET_TOKEN") { ok("", "BITBUCKET_EMAIL + BITBUCKET_TOKEN".into()) }
+                else { cli("bkt", "bkt auth login", "BITBUCKET_EMAIL and BITBUCKET_TOKEN") }),
+            _ => {}
+        }
+    }
+    let missing: Vec<&String> = p.repos.iter()
+        .filter(|(_, r)| r.vcs == "local" && !r.source_path().is_some_and(|s| s.exists()))
+        .map(|(n, _)| n).collect();
+    if !missing.is_empty() {
+        out.push(fail("Local repositories", format!("checkout missing for {}", missing.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "))));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("profiles/default")).unwrap();
+        std::fs::create_dir(tmp.path().join("packages")).unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        std::fs::copy(
+            root.join("profiles/default/profile.yaml"),
+            tmp.path().join("profiles/default/profile.yaml"),
+        )
+        .unwrap();
+        tmp
+    }
+
+    #[test]
+    fn secrets_are_private_not_echoed_and_cannot_inject_other_keys() {
+        let tmp = fixture();
+        atomic_write(
+            &tmp.path().join(".env"),
+            b"# preserved\nOTHER=keep\nGITHUB_TOKEN=old\nGITHUB_TOKEN=duplicate\n",
+            false,
+        )
+        .unwrap();
+        let before = revision(tmp.path()).unwrap();
+        save_secret(tmp.path(), "GITHUB_TOKEN", "example-private-token").unwrap();
+        let text = std::fs::read_to_string(tmp.path().join(".env")).unwrap();
+        assert!(text.contains("# preserved\nOTHER=keep\n"));
+        assert_eq!(text.matches("GITHUB_TOKEN=").count(), 1);
+        let exposed = read(tmp.path()).unwrap().to_string();
+        assert!(!exposed.contains("example-private-token"));
+        assert!(exposed.contains("configured"));
+        assert_ne!(before, revision(tmp.path()).unwrap());
+        assert!(save_secret(tmp.path(), "GITHUB_TOKEN", "x\nOTHER=injected").is_err());
+        assert!(save_secret(tmp.path(), "PATH", "x").is_err());
+        assert_eq!(
+            text,
+            std::fs::read_to_string(tmp.path().join(".env")).unwrap()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(tmp.path().join(".env"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        save_secret(tmp.path(), "GITHUB_TOKEN", "").unwrap();
+        assert!(!config::secrets(tmp.path())
+            .unwrap()
+            .contains_key("GITHUB_TOKEN"));
+    }
+
+    #[tokio::test]
+    async fn settings_preserve_repo_commands_and_reject_bad_saves_before_writing() {
+        let tmp = fixture();
+        let path = tmp.path().join("profiles/default/repos.yaml");
+        std::fs::write(&path, "calc:\n  vcs: github\n  workspace: org\n  source: /tmp/calc\n  base: main\n  commands:\n    test: npm test\n").unwrap();
+        let conn = crate::db::open(&tmp.path().join("state.db")).unwrap();
+        let mut data = read(tmp.path()).unwrap();
+        let payload = |data: &Value| json!({"profile": data["profile"], "app_packages": data["app_packages"], "tracker": data["tracker"], "review_auto": data["review_auto"], "repos": data["repos"]});
+        data["app_packages"] = json!([]);
+        apply(tmp.path(), &conn, "save", payload(&data))
+            .await
+            .unwrap();
+        assert_eq!(
+            profile::load(tmp.path(), "default").unwrap().repos["calc"]
+                .commands
+                .test
+                .as_deref(),
+            Some("npm test")
+        );
+        assert!(
+            !profile::load(tmp.path(), "default")
+                .unwrap()
+                .features()
+                .coding
+        );
+        let before = std::fs::read_to_string(&path).unwrap();
+        data["repos"][0]["project"] = "../unsafe".into();
+        assert!(apply(tmp.path(), &conn, "save", payload(&data))
+            .await
+            .is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        // The team profile is untouched; the change lives in the personal overlay.
+        assert!(document(&tmp.path().join("profiles/default/profile.yaml")).unwrap().get("app_packages").is_none());
+        let profile_path = tmp.path().join("config/local/default/profile.yaml");
+        assert!(document(&profile_path).unwrap()["app_packages"]
+            .as_sequence()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn provider_and_project_are_sufficient_for_new_repositories() {
+        let tmp = fixture();
+        let conn = crate::db::open(&tmp.path().join("state.db")).unwrap();
+        let data = read(tmp.path()).unwrap();
+        let mut input = json!({"profile": data["profile"], "app_packages": data["app_packages"], "tracker": data["tracker"], "review_auto": data["review_auto"],
+            "repos": [{"vcs": "github", "project": "team-a/calc"}, {"vcs": "gitlab", "project": "team-b/calc", "api_url": "https://gitlab.example.com/api/v4"}]});
+        apply(tmp.path(), &conn, "save", input.clone()).await.unwrap();
+        let profile = profile::load(tmp.path(), "default").unwrap();
+        assert_eq!(profile.repos.len(), 2);
+        for repo in profile.repos.values() {
+            assert!(repo.base.is_empty());
+            assert!(repo.source_path().unwrap().starts_with(tmp.path().join("data/repos")));
+        }
+        assert!(profile.repos.contains_key("calc"));
+        let gitlab = &profile.repos["gitlab-team-b-calc"];
+        assert_eq!(gitlab.api_url, "https://gitlab.example.com/api/v4");
+        assert!(gitlab.source_path().unwrap().starts_with(tmp.path().join("data/repos/gitlab/gitlab-example-com-443")));
+        // Machine-specific checkout paths never land in the shared profile.
+        assert!(!tmp.path().join("profiles/default/repos.yaml").exists());
+        let saved = std::fs::read_to_string(tmp.path().join("config/local/default/repos.yaml")).unwrap();
+        assert!(!saved.contains("source"), "{saved}");
+        input["repos"][1] = input["repos"][0].clone();
+        assert!(apply(tmp.path(), &conn, "save", input).await.is_err());
+        assert_eq!(profile::load(tmp.path(), "default").unwrap().repos.len(), 2);
+        std::fs::remove_dir_all(tmp.path().join("config/local")).unwrap();
+        // A teammate's checkout path that doesn't exist here falls back to a managed clone.
+        std::fs::write(tmp.path().join("profiles/default/repos.yaml"),
+            "calc:\n  vcs: github\n  project: team-a/calc\n  source: ~/not-on-this-machine/calc\n").unwrap();
+        let repo = &profile::load(tmp.path(), "default").unwrap().repos["calc"];
+        assert_eq!(repo.source_path().unwrap(), tmp.path().join("data/repos/github/team-a/calc.git"));
+        std::fs::write(tmp.path().join("profiles/default/repos.yaml"),
+            "calc:\n  vcs: local\n  source: sandbox/calc\n").unwrap();
+        let repo = &profile::load(tmp.path(), "default").unwrap().repos["calc"];
+        assert_eq!(repo.source_path().unwrap(), tmp.path().join("sandbox/calc"));
+    }
+
+    #[tokio::test]
+    async fn gitlab_repository_urls_set_the_instance_and_project() {
+        let tmp = fixture();
+        let conn = crate::db::open(&tmp.path().join("state.db")).unwrap();
+        let data = read(tmp.path()).unwrap();
+        let mut input = json!({"profile": data["profile"], "app_packages": data["app_packages"], "tracker": data["tracker"], "review_auto": data["review_auto"],
+            "repos": [{"vcs": "gitlab", "project": "https://gitlab.r2b2.cz/r2b2/ui"},
+                {"vcs": "gitlab", "project": " https://gitlab.r2b2.cz/group/subgroup/other.git/ "}]});
+        apply(tmp.path(), &conn, "save", input.clone()).await.unwrap();
+        let p = profile::load(tmp.path(), "default").unwrap();
+        assert_eq!(p.repos["ui"].project, "r2b2/ui");
+        assert_eq!(p.repos["ui"].api_url, "https://gitlab.r2b2.cz/api/v4");
+        assert_eq!(p.repos["other"].project, "group/subgroup/other");
+        for bad in ["http://gitlab.r2b2.cz/r2b2/ui", "https://user:secret@gitlab.r2b2.cz/r2b2/ui", "https://gitlab.r2b2.cz/r2b2/ui?token=secret", "https://gitlab.r2b2.cz/r2b2/ui/-/tree/main", "https://gitlab.r2b2.cz/r2b2/../ui"] {
+            input["repos"][0]["project"] = bad.into();
+            assert!(apply(tmp.path(), &conn, "save", input.clone()).await.is_err(), "{bad}");
+        }
+        input["repos"][0]["project"] = "https://gitlab.r2b2.cz/r2b2/ui".into();
+        input["repos"][0]["api_url"] = "https://gitlab.com/api/v4".into();
+        assert!(apply(tmp.path(), &conn, "save", input).await.is_err());
+        assert_eq!(profile::load(tmp.path(), "default").unwrap().repos["ui"].api_url, "https://gitlab.r2b2.cz/api/v4");
+    }
+
+    #[tokio::test]
+    async fn changing_gitlab_host_replaces_the_previous_checkout() {
+        let tmp = fixture();
+        let checkout = tmp.path().join("old-checkout");
+        std::fs::create_dir_all(checkout.join(".git")).unwrap();
+        std::fs::write(tmp.path().join("profiles/default/repos.yaml"), format!(
+            "calc:\n  vcs: gitlab\n  project: team/calc\n  api_url: https://old.example.com/api/v4\n  source: {}\n  base: main\n", checkout.display())).unwrap();
+        let conn = crate::db::open(&tmp.path().join("state.db")).unwrap();
+        let mut data = read(tmp.path()).unwrap();
+        data["repos"][0]["api_url"] = "https://new.example.com/api/v4".into();
+        let payload = |d: &Value| json!({"profile": d["profile"], "app_packages": d["app_packages"], "tracker": d["tracker"], "review_auto": d["review_auto"], "repos": d["repos"]});
+        apply(tmp.path(), &conn, "save", payload(&data)).await.unwrap();
+        let p = profile::load(tmp.path(), "default").unwrap();
+        assert_eq!(p.repos["calc"].source_path().unwrap(), tmp.path().join("data/repos/gitlab/new-example-com-443/team/calc.git"));
+        assert!(p.repos["calc"].base.is_empty());
+        assert!(checkout.join(".git").exists());
+        let mut invalid = read(tmp.path()).unwrap();
+        invalid["repos"][0]["api_url"] = "https://user:secret@gitlab.example.com/api/v4".into();
+        assert!(apply(tmp.path(), &conn, "save", payload(&invalid)).await.is_err());
+        assert_eq!(profile::load(tmp.path(), "default").unwrap().repos["calc"].api_url, "https://new.example.com/api/v4");
+    }
+
+    #[test]
+    fn explicit_pool_accepts_and_removes_new_claude_credentials() {
+        let tmp = fixture();
+        atomic_write(
+            &tmp.path().join("config/credentials.yaml"),
+            b"credentials: []\n",
+            false,
+        )
+        .unwrap();
+        save_secret(tmp.path(), "CLAUDE_TOKEN_WORK", "sk-ant-test").unwrap();
+        assert_eq!(config::load_credentials(tmp.path()).unwrap()[0].id, "work");
+        save_secret(tmp.path(), "CLAUDE_TOKEN_WORK", "").unwrap();
+        assert!(config::load_credentials(tmp.path()).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn installer_rejects_unsafe_sources_without_fetching() {
+        let tmp = fixture();
+        for url in [
+            "file:///tmp/pkg",
+            "ssh://git@github.com/team/pkg",
+            "https://user:secret@github.com/team/pkg",
+            "https://github.com/team/pkg?token=secret",
+        ] {
+            assert!(install(tmp.path(), json!({"url": url})).await.is_err());
+        }
+        assert!(install(
+            tmp.path(),
+            json!({"url": "https://github.com/team/pkg", "subdir": "../escape"})
+        )
+        .await
+        .is_err());
+    }
+}
+
+#[cfg(test)]
+mod install_tests {
+    use super::*;
+    fn git(path: &Path, args: &[&str]) {
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null"
+            ])
+            .args(args)
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+
+    #[test]
+    fn install_copies_only_validated_blobs_and_never_overwrites() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let root = tmp.path().join("host");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(root.join("profiles/default")).unwrap();
+        let bundle = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        std::fs::copy(
+            bundle.join("profiles/default/profile.yaml"),
+            root.join("profiles/default/profile.yaml"),
+        )
+        .unwrap();
+        git(&source, &["init", "-q"]);
+        let package = source.join("packages/custom");
+        std::fs::create_dir_all(&package).unwrap();
+        let mut manifest: Value = serde_json::from_slice(
+            &std::fs::read(bundle.join("packages/opus-light/package.json")).unwrap(),
+        )
+        .unwrap();
+        manifest["id"] = "custom".into();
+        std::fs::write(package.join("package.json"), manifest.to_string()).unwrap();
+        for file in ["triage.md", "work.md", "review.md"] {
+            std::fs::write(package.join(file), "prompt").unwrap();
+        }
+        std::fs::write(package.join("install.sh"), "must not run or be installed").unwrap();
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "-qm", "package"]);
+        install_checkout(
+            &root,
+            "https://github.com/team/packages",
+            "packages/custom",
+            &source,
+        )
+        .unwrap();
+        assert!(root.join("packages/custom/source.json").exists());
+        assert!(!root.join("packages/custom/install.sh").exists());
+        assert!(install_checkout(
+            &root,
+            "https://github.com/team/packages",
+            "packages/custom",
+            &source
+        )
+        .is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            manifest["id"] = "symlink".into();
+            std::fs::write(package.join("package.json"), manifest.to_string()).unwrap();
+            std::fs::remove_file(package.join("triage.md")).unwrap();
+            symlink("/etc/passwd", package.join("triage.md")).unwrap();
+            git(&source, &["add", "."]);
+            git(&source, &["commit", "-qm", "bad package"]);
+            assert!(install_checkout(
+                &root,
+                "https://github.com/team/packages",
+                "packages/custom",
+                &source
+            )
+            .is_err());
+            assert!(!root.join("packages/symlink").exists());
+        }
+    }
+}

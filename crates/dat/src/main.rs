@@ -1,3 +1,6 @@
+mod app_packages;
+mod settings;
+mod hosted_vcs;
 mod packages;
 mod config;
 mod db;
@@ -22,9 +25,10 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(name = "dat", about = "dev-agent-team orchestrator")]
 struct Cli {
-    /// Bundle root (.env, config/, prompts/, schemas/, data/).
-    #[arg(long, env = "DAT_ROOT", default_value = ".")]
-    root: PathBuf,
+    /// Bundle root (.env, config/, prompts/, schemas/, data/). Default: the current
+    /// directory if it is one, else the checkout this binary was built in.
+    #[arg(long, env = "DAT_ROOT")]
+    root: Option<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -76,7 +80,15 @@ enum Cmd {
         package: String,
         #[arg(long)]
         subagents: bool,
+        /// Extra guidance passed to every agent of this run.
+        #[arg(long)]
+        instructions: Option<String>,
     },
+    /// Stop a ticket or PR review run (the runner cancels its current step).
+    Stop { key: String },
+    /// Internal Git credential-helper protocol (tokens go directly to Git).
+    #[command(hide = true)]
+    GitCredential { #[arg(long)] provider: String, #[arg(long)] host: String, action: String },
     /// Installed workflow packages (JSON).
     Packages,
     /// Scaffold a single-agent workflow bundle without credentials or a database.
@@ -87,6 +99,15 @@ enum Cmd {
     },
     /// Validate all workflow bundles without credentials or a database (JSON).
     PackageCheck,
+    /// Enabled app features for the active profile (JSON).
+    AppPackages,
+    /// Check this machine's setup (Docker, images, logins) and print how to fix gaps.
+    Doctor,
+    /// Read settings, or apply a settings/secret/install operation from JSON on stdin.
+    Settings {
+        #[arg(long)]
+        action: Option<String>,
+    },
     /// Open PRs where I'm a reviewer, across the profile's repos (JSON).
     ReviewRequests,
     /// Hand someone else's PR to the team for review (§3.5).
@@ -96,6 +117,9 @@ enum Cmd {
         package: String,
         #[arg(long)]
         subagents: bool,
+        /// Extra guidance passed to every agent of this run.
+        #[arg(long)]
+        instructions: Option<String>,
     },
     /// Open items waiting for you.
     Inbox,
@@ -106,7 +130,15 @@ enum Cmd {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let root = std::fs::canonicalize(&cli.root)?;
+    let bundle = |d: &std::path::Path| d.join("profiles/default/profile.yaml").is_file();
+    let root = cli.root.clone()
+        .or_else(|| std::env::current_dir().ok().filter(|d| bundle(d)))
+        .or_else(|| std::env::current_exe().ok()?.ancestors().find(|d| bundle(d)).map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let root = std::fs::canonicalize(&root)?;
+    if let Cmd::GitCredential { provider, host, action } = &cli.cmd {
+        return config::git_credential(&root, provider, host, action);
+    }
     match &cli.cmd {
         Cmd::PackageNew { id, model } => {
             let package = packages::create(&root, id, model)?;
@@ -121,36 +153,43 @@ async fn main() -> Result<()> {
     }
     let conn = db::open(&root.join("data/state.db"))?;
     match cli.cmd {
-        Cmd::PackageNew { .. } | Cmd::PackageCheck => unreachable!(),
-        Cmd::Serve { max_jobs, model } => {
+        Cmd::GitCredential { .. } | Cmd::PackageNew { .. } | Cmd::PackageCheck => unreachable!(),
+        Cmd::Serve { max_jobs, model } => loop {
             let profile = profile::load(&root, &profile::active_name(&root))?;
-            let mut agents = config::load_agents(&root)?;
+            let automation = profile.features().coding || profile.features().reviews;
+            let mut agents = if automation { config::load_agents(&root)? } else { Default::default() };
             if let Some(ref m) = model {
                 agents.values_mut().for_each(|a| a.model = m.clone());
             }
             // Reviews don't need the tracker (ticket lookup is optional); the issue track pauses.
-            let tracker = match tracker::Tracker::connect(&root, &profile).await {
+            let tracker = if !automation {
+                tracker::Tracker::Local { dir: root.join("data/no-tracker") }
+            } else { match tracker::Tracker::connect(&root, &profile).await {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("tracker unavailable, issue track paused: {e:#}");
                     tracker::Tracker::Local { dir: root.join("data/no-tracker") }
                 }
+            }
             };
             eprintln!("dat serve: profile {}, tracker {}, {max_jobs} jobs", profile.name, profile.tracker.kind);
+            // ponytail: also closes a concurrent manual `dat run` job's start event; rare, display-only.
+            let orphans = db::close_orphan_jobs(&conn)?;
+            if orphans > 0 { eprintln!("closed {orphans} interrupted job(s)"); }
             let app = flow::App {
-                creds: config::load_credentials(&root)?,
-                conn: std::sync::Mutex::new(conn),
+                creds: if automation { config::load_credentials(&root)? } else { vec![] },
+                conn: std::sync::Mutex::new(db::open(&root.join("data/state.db"))?),
                 running: Default::default(),
                 sem: tokio::sync::Semaphore::new(max_jobs),
                 active: Default::default(),
-                root,
+                root: root.clone(),
                 profile,
                 agents,
-                model_override: model,
+                model_override: model.clone(),
                 tracker,
             };
             std::sync::Arc::new(app).serve().await?;
-        }
+        },
         Cmd::Tickets { json } => {
             let profile = profile::load(&root, &profile::active_name(&root))?;
             let tracker = tracker::Tracker::connect(&root, &profile).await?;
@@ -183,25 +222,61 @@ async fn main() -> Result<()> {
             v["team_state"] = json!(team);
             println!("{}", serde_json::to_string(&v)?);
         }
-        Cmd::Packages => println!("{}", serde_json::to_string(&packages::list(&root)?)?),
-        Cmd::Start { key, package, subagents } => {
+        Cmd::Doctor => {
+            let checks = settings::doctor(&root)?;
+            for c in &checks {
+                println!("{} {:<24} {}", if c["ok"] == true { "ok  " } else { "FIX " }, c["name"].as_str().unwrap_or_default(), c["detail"].as_str().unwrap_or_default());
+            }
+            if checks.iter().any(|c| c["ok"] != true) { std::process::exit(1); }
+        }
+        Cmd::Settings { action } => {
+            let result = if let Some(action) = action {
+                let input: serde_json::Value = serde_json::from_reader(std::io::stdin())?;
+                settings::apply(&root, &conn, &action, input).await?
+            } else { settings::read(&root)? };
+            println!("{}", result);
+        }
+        Cmd::AppPackages => {
+            let profile = profile::load(&root, &profile::active_name(&root))?;
+            println!("{}", serde_json::to_string(&profile.features())?);
+        }
+        Cmd::Packages => {
+            let features = profile::load(&root, &profile::active_name(&root))?.features();
+            let mut bundles = packages::list(&root)?;
+            for bundle in &mut bundles {
+                bundle.capabilities.retain(|c| match c {
+                    packages::Capability::Ticket => features.coding,
+                    packages::Capability::Review => features.reviews,
+                });
+            }
+            bundles.retain(|p| !p.capabilities.is_empty());
+            println!("{}", serde_json::to_string(&bundles)?);
+        }
+        Cmd::Stop { key } => {
+            db::request_stop(&conn, &key)?;
+            println!("Stop requested for {key}");
+        }
+        Cmd::Start { key, package, subagents, instructions } => {
             let selection = packages::select(&root, &package, packages::Capability::Ticket, subagents)?;
             let profile = profile::load(&root, &profile::active_name(&root))?;
+            anyhow::ensure!(profile.features().coding, "coding app package is disabled for this profile");
             let tracker = tracker::Tracker::connect(&root, &profile).await?;
             let issue = tracker.get(&key).await?;
-            flow::enqueue_with_package(&conn, &issue, "manual", Some(selection))?;
+            flow::enqueue_with_package(&conn, &issue, "manual", Some(selection), instructions.filter(|s| !s.trim().is_empty()))?;
             println!("{key} handed to the team; `dat serve` picks it up within seconds");
         }
         Cmd::ReviewRequests => {
             let profile = profile::load(&root, &profile::active_name(&root))?;
+            anyhow::ensure!(profile.features().reviews, "reviews app package is disabled for this profile");
             println!("{}", review::list_requests(&root, &profile, &conn).await);
         }
-        Cmd::Review { repo, id, package, subagents } => {
+        Cmd::Review { repo, id, package, subagents, instructions } => {
             let selection = packages::select(&root, &package, packages::Capability::Review, subagents)?;
             let profile = profile::load(&root, &profile::active_name(&root))?;
+            anyhow::ensure!(profile.features().reviews, "reviews app package is disabled for this profile");
             let r = profile.repos.get(&repo).with_context(|| format!("repo {repo} not in profile"))?;
             let info = vcs::Vcs::for_repo(&root, r)?.pr_info(r, &repo, id).await?;
-            let key = review::enqueue_review_with_package(&conn, &repo, &info, "manual", Some(selection))?;
+            let key = review::enqueue_review_with_package(&conn, &repo, &info, "manual", Some(selection), instructions.filter(|s| !s.trim().is_empty()))?;
             println!("{key} handed to the team for review; `dat serve` picks it up within seconds");
         }
         Cmd::Status => {

@@ -17,10 +17,15 @@ use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 
+/// Bundle root: DAT_ROOT, else the checkout this binary sits in (target/release/dat-app),
+/// else the checkout it was built from.
 fn root() -> PathBuf {
-    std::env::var_os("DAT_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")))
+    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        std::env::var_os("DAT_ROOT").map(PathBuf::from)
+            .or_else(|| std::env::current_exe().ok()?.ancestors().find(|d| d.join("profiles/default/profile.yaml").is_file()).map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")))
+    }).clone()
 }
 
 fn db_path() -> PathBuf {
@@ -404,12 +409,13 @@ struct Review {
     pr_body: Option<String>,
     /// Review track: team-drafted comments (verified findings) to prefill.
     pr_review: bool,
+    provider: Option<String>,
     drafts: Vec<Value>,
 }
 
 /// Branch diff for in-app review, straight from the team's worktree.
 #[tauri::command]
-fn review(key: String) -> Result<Review, String> {
+async fn review(key: String) -> Result<Review, String> {
     let ctx: Value = open()?
         .query_row("SELECT ctx FROM issues WHERE key = ?1", [&key], |r| r.get::<_, String>(0))
         .map_err(|e| format!("{key}: {e}"))
@@ -424,7 +430,11 @@ fn review(key: String) -> Result<Review, String> {
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).into_owned());
     }
+    let config = settings().await?;
+    let provider = config["repos"].as_array().and_then(|repos| repos.iter().find(|r| r["name"] == ctx["repo"]))
+        .and_then(|r| r["vcs"].as_str()).map(String::from);
     Ok(Review {
+        provider,
         diff: String::from_utf8_lossy(&out.stdout).into_owned(),
         base: base.to_string(),
         branch: ctx["branch"].as_str().map(String::from),
@@ -515,23 +525,43 @@ fn open_url(app: AppHandle, url: String) -> Result<(), String> {
 
 /// Run the orchestrator CLI; it holds the tracker credentials, the app doesn't.
 async fn dat(args: Vec<String>) -> Result<String, String> {
+    dat_input(args, None).await
+}
+
+async fn dat_input(args: Vec<String>, input: Option<String>) -> Result<String, String> {
     let root = root();
-    let bin = ["target/release/dat", "target/debug/dat"]
-        .iter()
-        .map(|p| root.join(p))
-        .find(|p| p.exists())
-        .unwrap_or_else(|| PathBuf::from("dat"));
+    let bin = ["target/release/dat", "target/debug/dat"].iter().map(|p| root.join(p))
+        .find(|p| p.exists()).unwrap_or_else(|| PathBuf::from("dat"));
     let out = tauri::async_runtime::spawn_blocking(move || {
-        std::process::Command::new(bin).arg("--root").arg(&root).args(args).output()
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().trim_start_matches("Error: ").to_string())
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        static SETTINGS_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = if input.is_some() { Some(SETTINGS_WRITE.lock().unwrap()) } else { None };
+        let mut child = Command::new(bin).arg("--root").arg(root).args(args)
+            .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        if let Some(input) = input {
+            child.stdin.take().unwrap().write_all(input.as_bytes())?;
+        }
+        child.wait_with_output()
+    }).await.map_err(|e| e.to_string())?.map_err(|e: std::io::Error| e.to_string())?;
+    if out.status.success() { Ok(String::from_utf8_lossy(&out.stdout).into_owned()) }
+    else { Err(String::from_utf8_lossy(&out.stderr).trim().trim_start_matches("Error: ").to_string()) }
+}
+
+#[tauri::command]
+async fn settings() -> Result<Value, String> {
+    serde_json::from_str(&dat(vec!["settings".into()]).await?).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn settings_action(action: String, input: Value) -> Result<Value, String> {
+    if !matches!(action.as_str(), "save" | "profile" | "reset" | "doctor" | "secret" | "install" | "remove") {
+        return Err("Unknown settings action".into());
     }
+    let value = serde_json::from_str(&dat_input(vec!["settings".into(), "--action".into(), action], Some(input.to_string())).await?)
+        .map_err(|e| e.to_string())?;
+    Ok(value)
 }
 
 /// Live usage via `dat creds --refresh` (one tiny Haiku call per credential).
@@ -576,6 +606,49 @@ fn usage(since: i64) -> Result<Vec<ModelUsage>, String> {
                 cache_read: r.get(4)?,
                 cache_write: r.get(5)?,
                 cost_usd: r.get(6)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
+}
+
+#[derive(Serialize)]
+struct ActionUsage {
+    run: Option<String>,
+    summary: Option<String>,
+    role: Option<String>,
+    jobs: i64,
+    tokens: i64,
+    cost_usd: f64,
+    last: i64,
+}
+
+/// Tokens and cost per run and agent role since `since`: what the spend was for.
+#[tauri::command]
+fn usage_actions(since: i64) -> Result<Vec<ActionUsage>, String> {
+    let c = open()?;
+    let mut s = c
+        .prepare(
+            "SELECT e.team_id, COALESCE(json_extract(i.ctx, '$.issue.summary'), json_extract(i.ctx, '$.review.info.title')),
+                    json_extract(e.json, '$.role'), COUNT(*),
+                    COALESCE(SUM(COALESCE(json_extract(e.json, '$.tokens.input'), 0) + COALESCE(json_extract(e.json, '$.tokens.output'), 0)
+                      + COALESCE(json_extract(e.json, '$.tokens.cache_read'), 0) + COALESCE(json_extract(e.json, '$.tokens.cache_write'), 0)), 0),
+                    COALESCE(SUM(json_extract(e.json, '$.cost_usd')), 0), MAX(e.ts)
+             FROM events e LEFT JOIN issues i ON i.key = e.team_id
+             WHERE e.kind = 'job_finished' AND e.ts >= ?1
+             GROUP BY e.team_id, json_extract(e.json, '$.role') ORDER BY 6 DESC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = s
+        .query_map([since], |r| {
+            Ok(ActionUsage {
+                run: r.get(0)?,
+                summary: r.get(1)?,
+                role: r.get(2)?,
+                jobs: r.get(3)?,
+                tokens: r.get(4)?,
+                cost_usd: r.get(5)?,
+                last: r.get(6)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -655,7 +728,15 @@ fn quota_series(since: i64) -> Result<Vec<QuotaSample>, String> {
 
 /// Last result of a slow list (tickets, review requests), so tabs open instantly.
 fn cache_path(name: &str) -> PathBuf {
-    root().join("data/cache").join(format!("{name}.json"))
+    let root = root();
+    let profile = std::env::var("DAT_PROFILE").ok().filter(|p| !p.is_empty())
+        .or_else(|| std::fs::read_to_string(root.join("config/active_profile")).ok())
+        .unwrap_or_else(|| "default".into());
+    let profile = profile.trim();
+    if profile.is_empty() || !profile.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') {
+        return root.join("data/cache/invalid-profile.json");
+    }
+    root.join("data/cache").join(profile).join(format!("{name}.json"))
 }
 
 fn save_cache(name: &str, v: &Value) {
@@ -698,17 +779,30 @@ async fn review_requests() -> Result<Value, String> {
 }
 
 #[tauri::command]
-async fn start_review(repo: String, id: u64, package: Option<String>, subagents: Option<bool>) -> Result<(), String> {
+async fn start_review(repo: String, id: u64, package: Option<String>, subagents: Option<bool>, instructions: Option<String>) -> Result<(), String> {
     let mut args = vec!["review".into(), repo, id.to_string(), "--package".into(), package.unwrap_or_else(|| "team".into())];
     if subagents == Some(true) { args.push("--subagents".into()); }
+    if let Some(text) = instructions.filter(|t| !t.trim().is_empty()) { args.extend(["--instructions".into(), text]); }
     dat(args).await.map(|_| ())
 }
 
 #[tauri::command]
-async fn start_ticket(key: String, package: Option<String>, subagents: Option<bool>) -> Result<(), String> {
+async fn stop_action(key: String) -> Result<(), String> {
+    dat(vec!["stop".into(), key]).await?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn start_ticket(key: String, package: Option<String>, subagents: Option<bool>, instructions: Option<String>) -> Result<(), String> {
     let mut args = vec!["start".into(), key, "--package".into(), package.unwrap_or_else(|| "team".into())];
     if subagents == Some(true) { args.push("--subagents".into()); }
+    if let Some(text) = instructions.filter(|t| !t.trim().is_empty()) { args.extend(["--instructions".into(), text]); }
     dat(args).await.map(|_| ())
+}
+
+#[tauri::command]
+async fn app_packages() -> Result<Value, String> {
+    serde_json::from_str(&dat(vec!["app-packages".into()]).await?).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -729,7 +823,17 @@ fn watch_inbox(app: AppHandle) {
     std::thread::spawn(move || {
         let mut seen: Option<HashSet<String>> = None;
         loop {
-            if let Ok(items) = open().and_then(|c| open_inbox(&c).map_err(|e| e.to_string())) {
+            let features = match tauri::async_runtime::block_on(app_packages()) {
+                Ok(features) => features,
+                Err(_) => { std::thread::sleep(Duration::from_secs(3)); continue; }
+            };
+            let coding = features["coding"].as_bool() == Some(true);
+            let reviews = features["reviews"].as_bool() == Some(true);
+            if let Ok(mut items) = open().and_then(|c| open_inbox(&c).map_err(|e| e.to_string())) {
+                let visible: HashSet<String> = issues().unwrap_or_default().into_iter()
+                    .filter(|issue| if issue.kind == "review" { reviews } else { coding })
+                    .map(|issue| issue.key).collect();
+                items.retain(|item| visible.contains(&item.issue));
                 let ids: HashSet<String> = items.iter().map(|i| i.id.clone()).collect();
                 match &seen {
                     // First pass: one summary instead of a burst for the backlog.
@@ -773,7 +877,7 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
-        .invoke_handler(tauri::generate_handler![inbox, answer, issues, creds, issue_detail, refresh_creds, open_url, tickets, start_ticket, job, review, submit_review, findings, ticket, log_ui_error, review_requests, start_review, packages, cached, usage, usage_series, quota_series])
+        .invoke_handler(tauri::generate_handler![inbox, answer, issues, creds, issue_detail, refresh_creds, open_url, tickets, start_ticket, stop_action, job, review, submit_review, findings, ticket, log_ui_error, review_requests, start_review, packages, app_packages, settings, settings_action, cached, usage, usage_actions, usage_series, quota_series])
         .setup(|app| {
             // Only the release build (pages embedded) may start at login; enabling
             // rewrites the entry to this binary. Dev builds need the vite server.

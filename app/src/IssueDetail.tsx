@@ -9,6 +9,8 @@ import Findings from "./Findings";
 export default function IssueDetail({ issueKey, onBack }: { issueKey: string; onBack: () => void }) {
   const [d, setD] = useState<Detail | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [stopping, setStopping] = useState(false);
+  const [stopError, setStopError] = useState<string | null>(null);
   const [job, setJob] = useState<string | null>(null);
   const [view, setView] = useState<"overview" | "review" | "findings">("overview");
 
@@ -21,6 +23,8 @@ export default function IssueDetail({ issueKey, onBack }: { issueKey: string; on
     const t = setInterval(load, 3000);
     return () => clearInterval(t);
   }, [issueKey]);
+
+  useEffect(() => { setStopping(false); setStopError(null); }, [issueKey]);
 
   if (error) return <div className="error">{error}</div>;
   if (!d) return <p className="muted">Loading…</p>;
@@ -36,7 +40,13 @@ export default function IssueDetail({ issueKey, onBack }: { issueKey: string; on
       <header className="detail-head">
         <h2>{d.key} <span className="title">{issue.summary}</span></h2>
         <span className={`state s-${d.state.toLowerCase()}`}>{d.state}</span>
+        {d.state !== "DONE" && <button disabled={stopping} onClick={async () => {
+          setStopping(true); setStopError(null);
+          try { await invoke("stop_action", { key: issueKey }); }
+          catch (e) { setStopError(String(e)); setStopping(false); }
+        }}>{stopping ? "Stopping…" : "Stop action"}</button>}
       </header>
+      {stopError && <div role="alert" className="error">{stopError}</div>}
       {ctx.note && <div className="note">{ctx.note}</div>}
       {running.map((e) => (
         <div key={e.job_id} className="running" onClick={() => setJob(e.job_id)}>

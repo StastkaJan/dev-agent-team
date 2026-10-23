@@ -12,6 +12,13 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(out.stdout)?.trim().to_string())
 }
 
+pub fn default_branch(source: &Path) -> Result<String> {
+    if let Ok(branch) = git(source, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]) {
+        return Ok(branch.trim_start_matches("origin/").to_string());
+    }
+    git(source, &["symbolic-ref", "--short", "HEAD"])
+}
+
 /// Create (or reuse) a worktree of `source` at `wt` on `branch`, from the
 /// freshly fetched base.
 pub fn prepare(source: &Path, wt: &Path, branch: &str, base: &str) -> Result<()> {
@@ -20,7 +27,7 @@ pub fn prepare(source: &Path, wt: &Path, branch: &str, base: &str) -> Result<()>
     }
     let has_origin = git(source, &["remote"])?.lines().any(|r| r == "origin");
     let start = if has_origin {
-        git(source, &["fetch", "origin", base])?;
+        git(source, &["fetch", "origin", &format!("+refs/heads/{base}:refs/remotes/origin/{base}")])?;
         format!("origin/{base}")
     } else {
         base.to_string()
@@ -83,8 +90,12 @@ pub fn push(wt: &Path, branch: &str) -> Result<()> {
 pub fn checkout_pr(source: &Path, wt: &Path, branch: &str, dest: &str) -> Result<(String, String)> {
     let has_origin = git(source, &["remote"])?.lines().any(|r| r == "origin");
     let (head_ref, dest_ref) = if has_origin {
-        git(source, &["fetch", "-q", "origin", branch, dest])?;
-        (format!("origin/{branch}"), format!("origin/{dest}"))
+        let key = wt.file_name().and_then(|s| s.to_str()).context("worktree name")?;
+        let head_ref = format!("refs/dat/{key}/head");
+        let dest_ref = format!("refs/dat/{key}/base");
+        let branch = if branch.starts_with("refs/") { branch.to_string() } else { format!("refs/heads/{branch}") };
+        git(source, &["fetch", "-q", "origin", &format!("+{branch}:{head_ref}"), &format!("+refs/heads/{dest}:{dest_ref}")])?;
+        (head_ref, dest_ref)
     } else {
         (branch.to_string(), dest.to_string())
     };
@@ -115,6 +126,48 @@ pub fn changed_files(wt: &Path, base: &str) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_bare_checkout_discovers_default_branch_and_prepares_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let origin = tmp.path().join("origin");
+        std::fs::create_dir(&origin).unwrap();
+        git(&origin, &["init", "-q", "-b", "trunk"]).unwrap();
+        git(&origin, &["config", "user.email", "test@example.invalid"]).unwrap();
+        git(&origin, &["config", "user.name", "Test"]).unwrap();
+        std::fs::write(origin.join("file"), "base").unwrap();
+        commit_all(&origin, "base").unwrap();
+        let source = tmp.path().join("managed.git");
+        git(tmp.path(), &["clone", "--bare", origin.to_str().unwrap(), source.to_str().unwrap()]).unwrap();
+        assert_eq!(default_branch(&source).unwrap(), "trunk");
+        let wt = tmp.path().join("worktree");
+        prepare(&source, &wt, "ticket-1", &default_branch(&source).unwrap()).unwrap();
+        assert_eq!(std::fs::read_to_string(wt.join("file")).unwrap(), "base");
+    }
+
+    #[test]
+    fn checkout_pr_fetches_provider_head_refs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let origin = tmp.path().join("origin");
+        std::fs::create_dir(&origin).unwrap();
+        git(&origin, &["init", "-q", "-b", "main"]).unwrap();
+        git(&origin, &["config", "user.email", "test@example.invalid"]).unwrap();
+        git(&origin, &["config", "user.name", "Test"]).unwrap();
+        std::fs::write(origin.join("file"), "base").unwrap();
+        let base = commit_all(&origin, "base").unwrap().unwrap();
+        git(&origin, &["checkout", "-qb", "fork-branch"]).unwrap();
+        std::fs::write(origin.join("file"), "fork change").unwrap();
+        let expected = commit_all(&origin, "change").unwrap().unwrap();
+        git(&origin, &["update-ref", "refs/pull/7/head", &expected]).unwrap();
+        git(&origin, &["checkout", "-q", "main"]).unwrap();
+        let source = tmp.path().join("clone");
+        git(tmp.path(), &["clone", "-q", origin.to_str().unwrap(), source.to_str().unwrap()]).unwrap();
+        let wt = tmp.path().join("repo-pr7");
+        let (head, merge_base) = checkout_pr(&source, &wt, "refs/pull/7/head", "main").unwrap();
+        assert_eq!(head, expected);
+        assert_eq!(merge_base, base);
+        assert_eq!(std::fs::read_to_string(wt.join("file")).unwrap(), "fork change");
+    }
 
     #[test]
     fn worktree_commit_and_reset() {

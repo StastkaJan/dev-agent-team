@@ -10,6 +10,7 @@ interface Review {
   pr_url: string | null;
   pr_body: string | null;
   pr_review: boolean;
+  provider?: string;
   drafts: any[];
 }
 interface Comment {
@@ -72,6 +73,7 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
 
   return (
     <div className="review">
+      {review.pr_review && review.provider === "gitlab" && <p className="muted">GitLab: “Request changes” removes your approval and posts a note; it does not set a blocking review verdict.</p>}
       <section>
         <div className="toolbar">
           <span>

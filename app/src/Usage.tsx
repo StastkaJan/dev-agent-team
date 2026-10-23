@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { num } from "./util";
+import { ago, num } from "./util";
 import QuotaChart, { quotaByModel, type QuotaSample } from "./QuotaChart";
 import UsageChart, { type Kind, type Metric, type UsagePoint } from "./UsageChart";
 
@@ -14,6 +14,16 @@ interface ModelUsage {
   cost_usd: number;
 }
 
+interface ActionUsage {
+  run: string | null;
+  summary: string | null;
+  role: string | null;
+  jobs: number;
+  tokens: number;
+  cost_usd: number;
+  last: number;
+}
+
 const RANGES: [string, number][] = [["24 h", 86400], ["7 days", 7 * 86400], ["30 days", 30 * 86400], ["All", 0]];
 
 const OFFSET = -new Date().getTimezoneOffset() * 60;
@@ -24,6 +34,8 @@ const bucketFor = (range: number) => (range && range <= 86400 ? 3600 : 86400);
 export default function Usage() {
   const [range, setRange] = useState(7 * 86400);
   const [rows, setRows] = useState<ModelUsage[]>([]);
+  const [actions, setActions] = useState<ActionUsage[]>([]);
+  const [byRun, setByRun] = useState(true);
   const [points, setPoints] = useState<UsagePoint[]>([]);
   const [quota, setQuota] = useState<QuotaSample[]>([]);
   const [metric, setMetric] = useState<Metric | "q5" | "q7">("cost_usd");
@@ -44,8 +56,9 @@ export default function Usage() {
         invoke<ModelUsage[]>("usage", { since }),
         invoke<UsagePoint[]>("usage_series", { since, bucket: bucketFor(range), offset: OFFSET }),
         invoke<QuotaSample[]>("quota_series", { since }),
+        invoke<ActionUsage[]>("usage_actions", { since }),
       ])
-        .then(([r, p, q]) => { setRows(r); setPoints(p); setQuota(q); setError(null); })
+        .then(([r, p, q, a]) => { setRows(r); setPoints(p); setQuota(q); setActions(a); setError(null); })
         .catch((e) => setError(String(e)));
     };
     load();
@@ -54,6 +67,13 @@ export default function Usage() {
   }, [range]);
 
   const sum = (k: keyof ModelUsage) => rows.reduce((a, r) => a + (r[k] as number), 0);
+  // Per run and role from the backend; "By action" folds runs together.
+  const actionRows = byRun ? actions : Object.values(actions.reduce<Record<string, ActionUsage>>((acc, a) => {
+    const k = a.role ?? "";
+    const t = acc[k] ??= { ...a, run: null, summary: null, jobs: 0, tokens: 0, cost_usd: 0, last: 0 };
+    t.jobs += a.jobs; t.tokens += a.tokens; t.cost_usd += a.cost_usd; t.last = Math.max(t.last, a.last);
+    return acc;
+  }, {})).sort((a, b) => b.cost_usd - a.cost_usd);
   const total = (r: ModelUsage) => r.input + r.output + r.cache_read + r.cache_write;
   return (
     <>
@@ -126,6 +146,31 @@ export default function Usage() {
               <td><b>${sum("cost_usd").toFixed(2)}</b></td>
             </tr>
           )}
+        </tbody>
+      </table>
+      <div className="toolbar">
+        <h3>What it was spent on</h3>
+        <nav className="subnav inline">
+          <button className={byRun ? "on" : ""} onClick={() => setByRun(true)}>By run</button>
+          <button className={!byRun ? "on" : ""} onClick={() => setByRun(false)}>By action</button>
+        </nav>
+      </div>
+      <table>
+        <thead>
+          <tr>{byRun && <th>Run</th>}<th>Action</th><th>Jobs</th><th>Tokens</th><th>Cost</th><th>Last</th></tr>
+        </thead>
+        <tbody>
+          {actionRows.length === 0 && <tr><td colSpan={6} className="muted">No agent jobs in this period.</td></tr>}
+          {actionRows.map((a) => (
+            <tr key={`${a.run}/${a.role}`}>
+              {byRun && <td>{a.run ?? <span className="muted">outside a run</span>}{a.summary && <div className="muted small">{a.summary}</div>}</td>}
+              <td><code>{a.role ?? "unknown"}</code></td>
+              <td>{a.jobs}</td>
+              <td>{num(a.tokens)}</td>
+              <td>${a.cost_usd.toFixed(2)}</td>
+              <td className="nowrap">{ago(a.last)}</td>
+            </tr>
+          ))}
         </tbody>
       </table>
     </>

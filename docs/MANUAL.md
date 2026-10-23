@@ -1,0 +1,203 @@
+# User manual
+
+How to install dev-agent-team on your machine and work with it day to day.
+For what happens under the hood, see [How it works](HOW_IT_WORKS.md).
+
+## 1. Install
+
+You need Linux (macOS should work, untested), Docker, Rust (stable), Node 24
+and the [Tauri v2 system packages](https://v2.tauri.app/start/prerequisites/).
+
+```sh
+git clone <this repository> dev-agent-team && cd dev-agent-team
+
+# Agent images (one-time, and after changes in images/)
+docker build -t dat/agent-base images/agent-base
+docker build -f images/proxy/Dockerfile -t dat/proxy .
+
+# Build the CLI and the desktop app
+cargo build --release
+cd app && npm install && npx tauri build --no-bundle && cd ..
+
+# Secrets file (owner-only)
+cp .env.example .env && chmod 600 .env
+```
+
+Check the setup at any time:
+
+```sh
+target/release/dat doctor
+```
+
+Every line marked `FIX` says what is missing and the command that fixes it. The
+same check is in the app under **Settings → Workspace → Setup check**.
+
+## 2. Connect your accounts
+
+Everything can be set from the app. Nothing needs to be typed into YAML.
+
+| What | Option A: token in Settings → Secrets | Option B: CLI login (no token stored) |
+|---|---|---|
+| Claude | **Subscriptions** tab → Add subscription | `scripts/credentials-add.sh <name>` (browser login) |
+| Jira | `JIRA_EMAIL` + `JIRA_TOKEN` | `acli jira auth login --web` |
+| Bitbucket | `BITBUCKET_EMAIL` + `BITBUCKET_TOKEN` | `bkt auth login` |
+| GitHub | `GITHUB_TOKEN` | `gh auth login` |
+| GitLab | `GITLAB_TOKEN` | `glab auth login` |
+
+A token in Settings wins over the CLI login. Leave both email and token empty to
+use the CLI. **Settings → Secrets** lists only the credentials your tracker and
+repositories need. A row reads "Not set: uses `acli` login" (or `bkt`, `gh`,
+`glab`) when the CLI fallback applies. Press **Test connections** to call Jira
+and every repository for real.
+
+Tokens are stored in `.env` in this folder (gitignored, owner-only). The app
+never shows a saved value again.
+
+Claude subscription tokens come from `claude setup-token`. API keys
+(`sk-ant-api…`) work too. Add as many subscriptions as you have. The team spreads
+work across them and switches when one runs out of quota.
+
+## 3. Pick your profile
+
+A **profile** describes a team's tracker and repositories. Profiles live in
+`profiles/<name>/` and are shared through Git:
+
+- `default`: base values every profile inherits.
+- `r2b2`, `account-manager`, …: team profiles.
+- `e2e`: local sandbox for testing.
+
+Choose yours in **Settings → Workspace → Active profile**. The choice is stored in
+`config/active_profile`, which is per machine and not in Git. `DAT_PROFILE=<name>`
+overrides it for one process.
+
+### Your changes stay yours
+
+Edits in Settings (tracker queries, packages, repositories) are saved to
+`config/local/<profile>/`, not to the team profile. That folder holds only what
+differs from the team version, so:
+
+- teammates' updates to `profiles/<name>/` still reach you after `git pull`,
+- your tweaks never show up as Git changes,
+- **Reset to team profile** (Settings → Workspace) drops your overrides.
+
+To change the profile for everybody, edit `profiles/<name>/*.yaml` and commit it.
+
+### Repositories and checkouts
+
+Add repositories in **Settings → Repositories**: a provider (GitHub, GitLab,
+Bitbucket Cloud) and the remote project (`owner/repo`, `group/sub/project`).
+
+The team works in its own Git worktrees. They are created from a checkout:
+
+- If the profile points at a local clone (`source:` or `vcs_defaults.source_dir`)
+  and that folder exists on your machine, it is used.
+- Otherwise the app clones the repository into `data/repos/` the first time it is
+  needed. It uses your provider token over HTTPS, or your SSH key when no token
+  is set.
+
+So a team profile can mention someone's local paths and still work for you.
+
+## 4. Run it
+
+```sh
+target/release/dat serve     # orchestrator: keep it running (terminal, tmux or a systemd user service)
+target/release/dat-app       # desktop app; closing the window hides it to the tray
+```
+
+`dat serve` does the work. The app shows state and takes your decisions. Both find
+this folder on their own when started from it (or from `target/release/`). Set
+`DAT_ROOT=/path/to/dev-agent-team` to run them from elsewhere.
+
+After pulling new code: rebuild (step 1), quit the app from the tray, stop
+`dat serve` when no job is running, then start both again.
+
+## 5. Daily work
+
+### My tickets
+
+Your tracker backlog (profile `backlog_jql`), with search and filters for project,
+priority, status and team state. Ticket runs that are in progress are listed at
+the top.
+
+- **Send to dev team** starts a run. Choose a workflow package, then optionally
+  turn on helpers and add instructions.
+- Or comment the trigger keyword (default `@claude`) on the ticket in Jira.
+  Only your own comments count.
+- Click a ticket for its description and comments. Click the team state to
+  follow the run.
+
+### Reviews
+
+Open PRs where you are a requested reviewer, across all repositories. Running
+team reviews are listed at the top.
+
+- **Review with team** starts a review run.
+- When it finishes, the inbox has a **PR review** item. Open the review to
+  edit, delete or add inline comments, then choose Approve, Request changes,
+  Comment only or Skip. Nothing is posted before you submit.
+- With `review.auto` on (Settings → Packages), new review requests start on
+  their own.
+
+### Inbox
+
+Everything that waits for you, with a desktop notification:
+
+| Item | What to do |
+|---|---|
+| Needs info | Answer the questions; triage continues |
+| Plan review | Approve or write corrections (big tickets only) |
+| Escalation | Give direction, **Retry**, or **Stop** |
+| PR ready | The PR is up for your review; dismiss when seen |
+| PR review | Open the drafted review (see Reviews) |
+
+### Run detail
+
+Click any run to see its state, timeline, every agent job (with the live
+transcript), findings, cost, tokens and estimated quota used. **Stop action**
+cancels the current step and ends the run. Files and commits are kept, but
+anything already posted remotely stays.
+
+### Workflows
+
+One row per workflow (package × ticket/review) with its model, number of steps,
+running runs and escalations. Click a row to see the flow step by step and which
+runs are at each step.
+
+### Usage
+
+Cost (API list-price equivalent) and tokens per model, the subscription quota
+over time, and **What it was spent on**: per run and action (agent role), or
+per action across all runs.
+
+### Subscriptions
+
+Each Claude subscription with its state and 5-hour and weekly quota. **Refresh
+now** re-reads the quota (one tiny Haiku call each). Add a subscription, or
+replace or remove its token, here.
+
+## 6. Workflow packages
+
+A package decides how a run works:
+
+- **Dev team** (`team`): specialist roles, tests first, multi-round review.
+- **Opus light** (`opus-light`): one Opus lead does the work, optionally with
+  read-only helpers.
+
+Install more from Git in **Settings → Packages**, or write your own: see
+[Package authoring](PACKAGE_AUTHORING.md).
+
+## 7. Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| Anything | `dat doctor` first |
+| App says "has `dat serve` run yet?" | Start `dat serve` once; it creates `data/state.db` |
+| `repository checkout is missing` | Local repo (`vcs: local`) without its folder. Hosted repos clone automatically |
+| `could not clone …` | No token and no SSH key for that host: add a token in Settings → Secrets |
+| `Jira not connected` | `acli jira auth login --web`, or set JIRA_EMAIL + JIRA_TOKEN |
+| `PR provider returned 401/403` | Token lacks access to that repository; check its scopes |
+| Run stuck in WAITING_QUOTA | All subscriptions are exhausted; it resumes when quota returns, or add a subscription |
+| Settings changes not picked up | `dat serve` reloads after the current steps finish |
+
+Logs: `dat serve` prints to its terminal. Agent transcripts are in
+`data/jobs/<job>/stream.jsonl`. All state is in `data/state.db` (SQLite).

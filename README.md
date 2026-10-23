@@ -15,6 +15,10 @@ Tauri desktop app shows the inbox, issues, reviews and workflows.
 
 Status: phase 1 plus the review track. See [docs/PROGRESS.md](docs/PROGRESS.md).
 
+**Docs:** [User manual](docs/MANUAL.md) (install, connect accounts, daily use) ·
+[How it works](docs/HOW_IT_WORKS.md) (overview) · [Architecture](docs/ARCHITECTURE.md)
+(full design) · [Package authoring](docs/PACKAGE_AUTHORING.md)
+
 ## How it works
 
 ```
@@ -45,6 +49,7 @@ Both lifecycles are described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - Tauri v2 system packages for the app (webkit2gtk etc., see the Tauri docs)
 - A Claude subscription (or API key)
 - Bitbucket: the [`bkt`](https://github.com/avivsinai/bitbucket-cli) CLI logged in, or a token in `.env`
+- GitHub / GitLab: `gh` / `glab` logged in, or a token in `.env`
 - Jira: [`acli`](https://developer.atlassian.com/cloud/acli/) logged in (`acli jira auth login --web`), or an API token in `.env`
   (without either the ticket track pauses; reviews still run)
 
@@ -63,13 +68,23 @@ scripts/credentials-add.sh sub-a
 scripts/credentials-test.sh sub-a
 #    Jira: `acli jira auth login --web` is enough, or fill JIRA_EMAIL / JIRA_TOKEN.
 #    Bitbucket: `bkt auth login` is enough, or fill BITBUCKET_EMAIL / BITBUCKET_TOKEN.
+#    GitHub / GitLab: `gh auth login` / `glab auth login`, or GITHUB_TOKEN / GITLAB_TOKEN.
 
-# 4. Profile: copy profiles/default to profiles/<you>/, set tracker, repos
-echo <you> > config/active_profile
+# 4. Profile: pick a team profile in the app (Settings → Workspace), or
+echo <profile> > config/active_profile   # per machine, not in Git
+#    Your Settings edits go to config/local/<profile>/ (not in Git), on top of
+#    the shared profiles/<profile>/.
+#    Repo checkouts: `source` / `vcs_defaults.source_dir` point at existing local
+#    clones and are optional. A path missing on this machine falls back to a clone
+#    the app manages in data/repos (HTTPS with the provider token from .env, else SSH
+#    keys). Relative `source` paths are relative to this folder.
 
 # 5. Build
 cargo build --release
 cd app && npm install && npx tauri build --no-bundle && cd ..
+
+# 6. Check: every FIX line says what is missing and how to fix it
+target/release/dat doctor
 ```
 
 ## Usage
@@ -79,6 +94,7 @@ target/release/dat serve              # the orchestrator loop (keep it running)
 target/release/dat-app                # desktop app (tray; closing the window hides it)
 
 dat tickets                           # my tickets (profile backlog_jql)
+dat stop PL-123                       # cancel a running ticket or review (requires dat serve)
 dat start PL-123                      # hand a ticket to the team (or comment the trigger keyword)
 dat review-requests                   # open PRs where I'm a reviewer
 dat review video-player 1266          # hand a PR to the team for review
@@ -87,6 +103,116 @@ dat creds [--refresh]                 # credential pool and usage
 ```
 
 After rebuilding the app, quit it from the tray and start it again.
+
+## App packages by role
+
+Ticket tracking is the shared core: every profile can browse, filter, and open
+its tickets, including descriptions and comments. Optional host app packages
+control the rest of the workspace:
+
+| App package | Adds |
+|---|---|
+| `coding` | Send tickets to the dev team, implementation runs, ticket-to-PR workflows |
+| `reviews` | PR review requests, review runs, findings, PR review workflows |
+
+Usage, Subscriptions, and Settings are always available in every workspace.
+Enabled automation packages also share the inbox.
+Set `app_packages` in `profiles/<name>/profile.yaml`:
+
+```yaml
+app_packages: []                  # Account manager / ticket tracking only
+# app_packages: [coding]          # Implementation only
+# app_packages: [reviews]         # Reviewer only
+# app_packages: [coding, reviews] # Developer (default when omitted)
+```
+
+`profiles/account-manager` provides the ticket-only starting point. Configure its
+tracker URL and query for your organization, then select it using `DAT_PROFILE`
+or `config/active_profile`. No repository setup, Docker, or Claude credential is
+needed for ticket tracking. The desktop app still needs the built `dat` CLI and
+tracker authentication. `dat serve` stays idle without loading agents or
+credentials when no automation packages are enabled.
+
+Use Settings → Packages to change packages. The runner reloads configuration
+after current steps finish. Disabled workflows are hidden, manual starts are rejected, automatic
+triggers are skipped, and existing runs stay stored without advancing. Desktop
+notifications follow the enabled packages. These are workspace features, not
+multi-user access controls; the local database is still shared.
+
+`dat app-packages` prints the active features. `dat packages` lists workflow
+bundles with only their enabled capabilities. App packages are built-in host
+modules; the workflow bundles below configure the engines within them. New
+business workflows need a host module and UI, rather than a coding prompt with a
+different role name.
+
+## Settings
+
+The **Settings** tab is available in every workspace:
+
+- **Workspace:** setup check (`dat doctor`), switch existing profiles, and configure
+  the Jira URL, ticket queries, and trigger keyword. Profile switching is blocked
+  while unfinished runs exist. Changes are saved as personal overrides in
+  `config/local/<profile>/`; **Reset to team profile** drops them.
+- **Packages:** enable Coding and PR reviews independently, configure automatic
+  reviews, and install workflow packages from an HTTPS Git URL. Select an optional
+  branch/tag and package subdirectory for repositories containing multiple bundles.
+  The installer records the exact commit and copies only the validated manifest and
+  prompts; it never runs install scripts, hooks, or downloaded application code.
+  Existing IDs cannot be overwritten, and packages used by active runs cannot be removed.
+- **Secrets:** the GitHub, GitLab, Bitbucket, and Jira credentials your tracker and
+  repositories use, edited inline. Unset rows show the CLI login used instead.
+  **Test connections** calls each service. Values travel to the CLI over stdin, stay in the
+  gitignored `.env` file with owner-only permissions, and are never returned to the UI.
+  Claude subscriptions are managed in the **Subscriptions** tab; new ones are also
+  added to an explicit credential pool when one exists.
+- **Repositories:** choose a PR provider and remote project, plus an optional API URL
+  for self-hosted instances (e.g. `https://gitlab.example.com/api/v4`). You can also
+  paste a full GitLab repository URL into Remote project; saving extracts the
+  project and API URL automatically. New entries
+  receive an automatic name and a managed checkout, cloned on first use with the
+  repository's default branch. Existing repository commands, layout, and other
+  advanced YAML settings are preserved. Repository changes are blocked while its runs are unfinished.
+
+The workspace updates after saving; the runner drains its current steps and reloads
+configuration and credentials. Keep `dat serve` running for automation. After
+upgrading to this version, rebuild and restart both the desktop app and CLI once.
+Managed checkouts use the provider credential saved in Settings for HTTPS Git
+operations, falling back to your existing SSH authentication when no token is set.
+Existing local checkouts keep their Git authentication.
+
+Open a running ticket or review and choose **Stop action** to cancel its current
+step and end the workflow. Keep `dat serve` running to process the request. Agent
+and check containers are removed, open inbox items are closed, and the run is marked
+DONE with “Stopped by user”. Worktree files and completed commits are kept.
+Stopping does not undo remote changes already sent. You can start a new run manually.
+
+### PR providers
+
+GitHub, GitLab, and Bitbucket Cloud support creating/updating PRs (merge requests
+on GitLab), draft status, review requests, comments, approvals, PR lifecycle state,
+and CI polling. Fork reviews fetch the provider's PR/MR head ref rather than
+assuming the source branch exists in the target repository.
+
+| Provider | Credential in Settings | Remote project | Optional API URL |
+|---|---|---|---|
+| GitHub | `GITHUB_TOKEN`, or `gh` login | `owner/repository` | `https://github.example/api/v3` |
+| GitLab | `GITLAB_TOKEN`, or `glab` login | `group/subgroup/project` | `https://gitlab.example/api/v4` |
+| Bitbucket Cloud | `BITBUCKET_EMAIL` + `BITBUCKET_TOKEN`, or `bkt` login | `workspace/repository` | Cloud endpoint |
+
+Use a GitHub token with repository contents, pull request, commit status, and
+checks access, or a GitLab personal access token with `api` access. Self-hosted
+instances share the configured token for their provider. GitLab requests changes
+by removing the user's prior approval and posting an explicit note; it does not
+set a blocking review verdict. This difference appears on the review screen.
+GitLab file-level feedback is posted as a note naming the file; line feedback uses
+diff discussions with revision SHAs. GitHub supports native line/file review
+comments and review verdicts. See the provider references for
+[GitHub PRs](https://docs.github.com/en/rest/pulls/pulls),
+[GitHub review comments](https://docs.github.com/en/rest/pulls/comments), and
+[GitLab MR discussions](https://docs.gitlab.com/api/discussions/).
+
+For YAML configuration, repositories may set `project` and `api_url`; when
+`project` is omitted, `workspace` plus the repository's configured name is used.
 
 ## Workflow packages
 
@@ -151,6 +277,8 @@ workflow in Codex and Claude Code.
 | `prompts/<role>.md`, `schemas/<role>.json` | Role instructions and output schema |
 | `profiles/<name>/profile.yaml` | Tracker, branch naming, PR rules, review rounds (`review:`) |
 | `profiles/<name>/repos.yaml` | Repos: VCS, checkout, base branch, layout, commands, UAT |
+| `config/local/<name>/` | Your Settings overrides of that profile (gitignored, diff only) |
+| `config/active_profile` | Active profile on this machine (gitignored) |
 | `.env` | All secrets: `CLAUDE_TOKEN_<ID>` per subscription, Jira, Bitbucket ([.env.example](.env.example)) |
 | `config/credentials.yaml` | Optional: credential pool settings (default: every `CLAUDE_TOKEN_<ID>` in `.env`) |
 

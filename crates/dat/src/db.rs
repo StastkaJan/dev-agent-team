@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS issues (
   key TEXT PRIMARY KEY, repo TEXT, status TEXT, state TEXT NOT NULL, prev_state TEXT,
   size TEXT, content_hash TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
   ctx TEXT NOT NULL DEFAULT '{}');
+CREATE TABLE IF NOT EXISTS stop_requests (key TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS teams (
   id TEXT PRIMARY KEY, issue_key TEXT, worktree TEXT, branch TEXT, state TEXT,
   created_at INTEGER NOT NULL, ended_at INTEGER);
@@ -74,6 +75,27 @@ pub fn event(
     Ok(())
 }
 
+/// Jobs started by a previous `dat serve` that never finished (killed or crashed):
+/// record them as interrupted so they stop showing as running.
+pub fn close_orphan_jobs(conn: &Connection) -> Result<usize> {
+    Ok(conn.execute(
+        "INSERT INTO events (ts, team_id, job_id, kind, json)
+         SELECT ?1, s.team_id, s.job_id, 'job_finished', json_object('role', json_extract(s.json, '$.role'), 'error', 'interrupted: dat serve stopped')
+         FROM events s WHERE s.kind = 'job_started' AND s.job_id IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM events f WHERE f.kind = 'job_finished' AND f.job_id = s.job_id)",
+        [now()],
+    )?)
+}
+
+/// Queue cancellation for the runner, including steps waiting for quota or input.
+pub fn request_stop(conn: &Connection, key: &str) -> Result<()> {
+    let state: String = conn.query_row("SELECT state FROM issues WHERE key=?1", [key], |r| r.get(0))?;
+    if state != "DONE" {
+        conn.execute("INSERT OR IGNORE INTO stop_requests (key) VALUES (?1)", [key])?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CredState {
     pub id: String,
@@ -135,4 +157,19 @@ pub fn save_cred_state(conn: &Connection, s: &CredState) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn orphan_jobs_get_closed_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = super::open(&tmp.path().join("state.db")).unwrap();
+        let role = serde_json::json!({"role": "verifier"});
+        super::event(&c, Some("T"), Some("a"), "job_started", &role).unwrap();
+        super::event(&c, Some("T"), Some("a"), "job_finished", &role).unwrap();
+        super::event(&c, Some("T"), Some("b"), "job_started", &role).unwrap();
+        assert_eq!(super::close_orphan_jobs(&c).unwrap(), 1);
+        assert_eq!(super::close_orphan_jobs(&c).unwrap(), 0);
+    }
 }

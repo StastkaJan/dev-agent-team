@@ -20,11 +20,26 @@ pub struct Job<'a> {
     pub proxy_key: &'a str,
 }
 
+/// Dropping a cancelled future must also stop Docker and revoke proxy access.
+pub(crate) struct ContainerCleanup {
+    pub name: String,
+    pub allow: PathBuf,
+}
+
+impl Drop for ContainerCleanup {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("docker").args(["rm", "-f", &self.name])
+            .stdout(Stdio::null()).stderr(Stdio::null()).status();
+        let _ = std::fs::remove_file(&self.allow);
+    }
+}
+
 pub const NETWORK: &str = "dat-agents";
 const PROXY: &str = "dat-proxy";
 
 const TASK: &str = "Your job input is in /job/input.json. Read it, do the job described by \
-your role, and finish by returning the structured output.";
+your role, and finish by returning the structured output. If the input has \
+`requester_instructions`, follow them where they fit your role.";
 
 fn mount(host: &Path, target: &str, mode: &str) -> [String; 2] {
     ["-v".into(), format!("{}:{target}:{mode}", host.display())]
@@ -141,9 +156,8 @@ pub async fn run(job: &Job<'_>, on_signal: impl FnMut(&Signal)) -> Result<Outcom
     }
     let allow = allow_dir(job.job_dir).join(job.proxy_key);
     std::fs::write(&allow, a.egress.join("\n"))?;
-    let result = spawn(job, &schema, &prompt, on_signal).await;
-    let _ = std::fs::remove_file(&allow);
-    result
+    let _cleanup = ContainerCleanup { name: format!("dat-{}", job.id), allow };
+    spawn(job, &schema, &prompt, on_signal).await
 }
 
 async fn spawn(job: &Job<'_>, schema: &str, prompt: &str, mut on_signal: impl FnMut(&Signal)) -> Result<Outcome> {

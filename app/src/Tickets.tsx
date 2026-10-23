@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { PackageSelect, defaultSelection, type Selection } from "./Packages";
-import { ago, Link } from "./util";
+import { StartButton } from "./Packages";
+import { ago, Link, Runs } from "./util";
+import type { Issue } from "./types";
 
 interface Ticket {
   key: string;
@@ -58,8 +59,7 @@ function loadView(): View {
   }
 }
 
-export default function Tickets({ onOpenIssue }: { onOpenIssue: (key: string) => void }) {
-  const [selection, setSelection] = useState(defaultSelection);
+export default function Tickets({ coding, issues, onOpenIssue }: { coding: boolean; issues: Issue[]; onOpenIssue: (key: string) => void }) {
   const [tickets, setTickets] = useState<Ticket[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -93,7 +93,7 @@ export default function Tickets({ onOpenIssue }: { onOpenIssue: (key: string) =>
 
   if (open) {
     const t = (tickets ?? []).find((x) => x.key === open);
-    return <TicketDetail selection={selection} onSelection={setSelection} ticketKey={open} row={t} onBack={() => setOpen(null)} onOpenIssue={onOpenIssue} onSent={load} />;
+    return <TicketDetail coding={coding} ticketKey={open} row={t} onBack={() => setOpen(null)} onOpenIssue={onOpenIssue} onSent={load} />;
   }
 
   const all = tickets ?? [];
@@ -111,20 +111,20 @@ export default function Tickets({ onOpenIssue }: { onOpenIssue: (key: string) =>
       (view.statuses.length === 0 || view.statuses.includes(t.status)) &&
       (view.projects.length === 0 || view.projects.includes(project(t.key))) &&
       (view.priorities.length === 0 || view.priorities.includes(prio(t))) &&
-      (view.team === "any" || (view.team === "with") === isActive(t)),
+      (!coding || view.team === "any" || (view.team === "with") === isActive(t)),
     )
     .sort((a, b) => {
       const c =
         view.sort === "key" ? keyCmp(a.t.key, b.t.key)
         : view.sort === "status" ? a.t.status.localeCompare(b.t.status)
         : view.sort === "summary" ? a.t.summary.localeCompare(b.t.summary)
-        : view.sort === "team" ? (a.t.team_state ?? "~").localeCompare(b.t.team_state ?? "~")
+        : view.sort === "team" && coding ? (a.t.team_state ?? "~").localeCompare(b.t.team_state ?? "~")
         : view.sort === "priority" ? (a.t.priority_rank ?? 99) - (b.t.priority_rank ?? 99)
         : view.sort === "created" ? emptyLast(a.t.created, b.t.created, view.desc)
         : view.sort === "updated" ? emptyLast(a.t.updated, b.t.updated, view.desc)
         : view.sort === "due" ? emptyLast(a.t.due, b.t.due, view.desc)
         : 0;
-      return (view.desc ? -1 : 1) * (c || a.i - b.i);
+      return (coding ? +isActive(b.t) - +isActive(a.t) : 0) || (view.desc ? -1 : 1) * (c || a.i - b.i);
     })
     .map(({ t }) => t);
 
@@ -137,8 +137,13 @@ export default function Tickets({ onOpenIssue }: { onOpenIssue: (key: string) =>
   const filtered = view.text || view.statuses.length || view.projects.length || view.priorities.length ||
     view.team !== "any" || view.sort !== "tracker";
 
+  const running = coding ? issues.filter((i) => i.kind === "issue" && i.state !== "DONE") : [];
   return (
     <>
+      {running.length > 0 && <>
+        <h3>Running</h3>
+        <Runs runs={running} label="Ticket" onOpen={onOpenIssue} />
+      </>}
       <div className="toolbar">
         <input className="search" placeholder="Search key, summary, status, labels…" value={view.text}
           onChange={(e) => setView({ text: e.target.value })} />
@@ -146,7 +151,6 @@ export default function Tickets({ onOpenIssue }: { onOpenIssue: (key: string) =>
         {filtered ? <button onClick={() => setView(DEFAULT_VIEW)}>Reset</button> : null}
         <button disabled={loading} onClick={load}>{loading ? "Loading…" : "Reload"}</button>
       </div>
-      <PackageSelect capability="ticket" value={selection} onChange={setSelection} />
       <div className="filters">
         <span className="muted">Project</span>
         {projects.map((p) => (
@@ -163,12 +167,12 @@ export default function Tickets({ onOpenIssue }: { onOpenIssue: (key: string) =>
           <button key={st} className={`chip ${view.statuses.includes(st) ? "on" : ""}`}
             onClick={() => setView({ statuses: toggle(view.statuses, st) })}>{st}</button>
         ))}
-        <span className="muted sep">Dev team</span>
+        {coding && <><span className="muted sep">Dev team</span>
         {(["any", "with", "without"] as TeamFilter[]).map((v) => (
           <button key={v} className={`chip ${view.team === v ? "on" : ""}`} onClick={() => setView({ team: v })}>
             {v === "any" ? "any" : v === "with" ? "with team" : "not with team"}
           </button>
-        ))}
+        ))}</>}
       </div>
       {error && <div className="error">{error}</div>}
       {tickets && shown.length === 0 && <p className="empty">No tickets match.</p>}
@@ -183,7 +187,7 @@ export default function Tickets({ onOpenIssue }: { onOpenIssue: (key: string) =>
               {header("due", "Due")}
               {header("updated", "Updated")}
               {header("created", "Created")}
-              {header("team", "Dev team")}
+              {coding && header("team", "Dev team")}
               <th className="sortable right" onClick={() => setView({ sort: "tracker", desc: false })}>
                 {view.sort === "tracker" ? "recently updated first" : "↺ tracker order"}
               </th>
@@ -202,7 +206,7 @@ export default function Tickets({ onOpenIssue }: { onOpenIssue: (key: string) =>
                 <td className={`nowrap ${overdue(t) ? "error" : ""}`} title={overdue(t) ? "overdue" : ""}>{day(t.due)}</td>
                 <td className="nowrap" title={t.updated}>{t.updated && !isNaN(+parse(t.updated)) ? ago(+parse(t.updated) / 1000) : ""}</td>
                 <td className="nowrap muted" title={t.created}>{day(t.created)}</td>
-                <td onClick={(e) => e.stopPropagation()}>
+                {coding && <td onClick={(e) => e.stopPropagation()}>
                   {t.team_state ? (
                     <a href="#" onClick={(e) => { e.preventDefault(); onOpenIssue(t.key); }}>
                       <span className={`state s-${t.team_state.toLowerCase()}`}>{t.team_state}</span>
@@ -210,8 +214,8 @@ export default function Tickets({ onOpenIssue }: { onOpenIssue: (key: string) =>
                   ) : (
                     <span className="muted">–</span>
                   )}
-                </td>
-                <td className="right" onClick={(e) => e.stopPropagation()}><SendButton selection={selection} ticket={t} onSent={load} /></td>
+                </td>}
+                <td className="right" onClick={(e) => e.stopPropagation()}>{coding && <SendButton ticket={t} onSent={load} />}</td>
               </tr>
             ))}
           </tbody>
@@ -221,45 +225,11 @@ export default function Tickets({ onOpenIssue }: { onOpenIssue: (key: string) =>
   );
 }
 
-/// Two clicks: starting a run spends quota.
-function SendButton({ ticket, onSent, selection }: { ticket: Ticket; onSent: () => void; selection: Selection }) {
-  const [armed, setArmed] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!armed) return;
-    const t = setTimeout(() => setArmed(false), 4000);
-    return () => clearTimeout(t);
-  }, [armed]);
-  useEffect(() => setArmed(false), [selection]);
-
-  const active = ticket.team_state && ticket.team_state !== "DONE";
-  if (active) return null;
-
-  const send = async () => {
-    if (!armed) return setArmed(true);
-    setBusy(true);
-    try {
-      await invoke("start_ticket", { key: ticket.key, ...selection });
-      setError(null);
-      onSent();
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(false);
-      setArmed(false);
-    }
-  };
-
-  return (
-    <>
-      <button className={armed ? "primary" : ""} disabled={busy} onClick={send}>
-        {busy ? "Sending…" : armed ? "Confirm" : ticket.team_state === "DONE" ? "Run again" : "Send to dev team"}
-      </button>
-      {error && <div className="error">{error}</div>}
-    </>
-  );
+function SendButton({ ticket, onSent }: { ticket: Ticket; onSent: () => void }) {
+  if (ticket.team_state && ticket.team_state !== "DONE") return null;
+  return <StartButton capability="ticket" label={ticket.team_state === "DONE" ? "Run again" : "Send to dev team"}
+    title={`${ticket.key}: ${ticket.summary}`}
+    onStart={async (selection) => { await invoke("start_ticket", { key: ticket.key, ...selection }); onSent(); }} />;
 }
 
 interface FullTicket {
@@ -274,8 +244,7 @@ interface FullTicket {
 }
 
 function TicketDetail(props: {
-  selection: Selection;
-  onSelection: (selection: Selection) => void;
+  coding: boolean;
   ticketKey: string;
   row?: Ticket;
   onBack: () => void;
@@ -303,16 +272,15 @@ function TicketDetail(props: {
           <dl className="facts">
             <dt>Ticket</dt><dd><Link url={t.url} /></dd>
             <dt>Labels</dt><dd>{t.labels.length ? t.labels.join(", ") : <span className="muted">none</span>}</dd>
-            <dt>Dev team</dt>
+            {props.coding && <><dt>Dev team</dt>
             <dd>
               {t.team_state ? (
                 <a href="#" onClick={(e) => { e.preventDefault(); props.onOpenIssue(t.key); }}>
                   <span className={`state s-${t.team_state.toLowerCase()}`}>{t.team_state}</span> open progress →
                 </a>
               ) : <span className="muted">not with the team</span>}{" "}
-              {props.row && <PackageSelect capability="ticket" value={props.selection} onChange={props.onSelection} />}
-              {props.row && <SendButton selection={props.selection} ticket={{ ...props.row, team_state: t.team_state }} onSent={() => { load(); props.onSent(); }} />}
-            </dd>
+              {props.row && <SendButton ticket={{ ...props.row, team_state: t.team_state }} onSent={() => { load(); props.onSent(); }} />}
+            </dd></>}
           </dl>
           <section>
             <h3>Description</h3>

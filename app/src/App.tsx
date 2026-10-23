@@ -1,65 +1,64 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { Cred, InboxItem, Issue } from "./types";
 import IssueDetail from "./IssueDetail";
 import Tickets from "./Tickets";
-import Findings from "./Findings";
 import Reviews from "./Reviews";
 import Workflows from "./Workflows";
 import Usage from "./Usage";
-import { ago, Link, ModelUsage, num, QuotaUsed, time, until } from "./util";
+import Settings from "./Settings";
+import Credentials from "./Credentials";
+import { ago, Link, ModelUsage, QuotaUsed } from "./util";
 
-type Tab = "tickets" | "reviews" | "inbox" | "issues" | "workflows" | "findings" | "usage" | "creds";
+type Tab = "tickets" | "reviews" | "inbox" | "workflows" | "usage" | "creds" | "settings";
 
-const pct = (v: number | null) => (v == null ? "?" : `${Math.round(v * 100)}%`);
-/// A window whose reset time has passed is empty again.
-const windowNow = (v: number | null, reset: number | null) =>
-  reset != null && reset <= Date.now() / 1000 ? 0 : v;
+interface AppFeatures { tickets: boolean; coding: boolean; reviews: boolean }
 
 export default function App() {
-  const [tab, setTab] = useState<Tab>("inbox");
+  const [features, setFeatures] = useState<AppFeatures | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const load = () => {
+    setError(null);
+    invoke<AppFeatures>("app_packages").then(setFeatures).catch((e) => setError(String(e)));
+  };
+  useEffect(() => {
+    load();
+    window.addEventListener("settings-changed", load);
+    return () => window.removeEventListener("settings-changed", load);
+  }, []);
+  if (!features) return <main>{error
+    ? <div className="error">{error} <button onClick={load}>Retry</button></div>
+    : <p className="muted">Loading app packages…</p>}</main>;
+  return <Workspace features={features} />;
+}
+
+function Workspace({ features }: { features: AppFeatures }) {
+  const automation = features.coding || features.reviews;
+  const [tab, setTab] = useState<Tab>(automation ? "inbox" : "tickets");
   const [inbox, setInbox] = useState<InboxItem[]>([]);
   const [issues, setIssues] = useState<Issue[]>([]);
   const [creds, setCreds] = useState<Cred[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [openIssue, setOpenIssue] = useState<string | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
-
-  const [credError, setCredError] = useState<string | null>(null);
-  const refreshingRef = useRef(false);
-  const refreshCreds = useCallback(async () => {
-    if (refreshingRef.current) return;
-    refreshingRef.current = true;
-    setRefreshing(true);
-    try {
-      await invoke("refresh_creds");
-      setCredError(null);
-      setCreds(await invoke<Cred[]>("creds"));
-    } catch (e) {
-      setCredError(String(e));
-    } finally {
-      refreshingRef.current = false;
-      setRefreshing(false);
-    }
-  }, []);
-
 
   const refresh = useCallback(async () => {
     try {
       const [i, s, c] = await Promise.all([
-        invoke<InboxItem[]>("inbox"),
-        invoke<Issue[]>("issues"),
+        automation ? invoke<InboxItem[]>("inbox") : Promise.resolve<InboxItem[]>([]),
+        automation ? invoke<Issue[]>("issues") : Promise.resolve<Issue[]>([]),
         invoke<Cred[]>("creds"),
       ]);
-      setInbox(i);
-      setIssues(s);
+      const visible = s.filter((issue) => issue.kind === "review" ? features.reviews : features.coding);
+      const keys = new Set(visible.map((issue) => issue.key));
+      setInbox(i.filter((item) => keys.has(item.issue)));
+      setIssues(visible);
       setCreds(c);
       setError(null);
     } catch (e) {
       setError(String(e));
     }
-  }, []);
+  }, [automation, features.coding, features.reviews]);
 
   useEffect(() => {
     refresh();
@@ -69,9 +68,11 @@ export default function App() {
       clearInterval(timer);
       unlisten.then((f) => f());
     };
-  }, [refresh]);
+  }, [refresh, automation]);
 
-  const openIn = (key: string) => { setOpenIssue(key); setTab("issues"); };
+  const openIn = (key: string) => setOpenIssue(key);
+  const go = (t: Tab) => { setTab(t); setOpenIssue(null); };
+  const shown = openIssue ? null : tab;
 
   useEffect(() => {
     document.title = inbox.length ? `(${inbox.length}) dev-agent-team` : "dev-agent-team";
@@ -80,118 +81,43 @@ export default function App() {
   return (
     <div className="app">
       <nav>
-        <button className={tab === "tickets" ? "on" : ""} onClick={() => setTab("tickets")}>
+        <button className={tab === "tickets" ? "on" : ""} onClick={() => go("tickets")}>
           My tickets
         </button>
-        <button className={tab === "reviews" ? "on" : ""} onClick={() => setTab("reviews")}>
+        {features.reviews && <button className={tab === "reviews" ? "on" : ""} onClick={() => go("reviews")}>
           Reviews
-        </button>
-        <button className={tab === "inbox" ? "on" : ""} onClick={() => setTab("inbox")}>
+        </button>}
+        {automation && <button className={tab === "inbox" ? "on" : ""} onClick={() => go("inbox")}>
           Inbox {inbox.length > 0 && <span className="badge">{inbox.length}</span>}
-        </button>
-        <button className={tab === "issues" ? "on" : ""} onClick={() => { setTab("issues"); setOpenIssue(null); }}>
-          Issues
-        </button>
-        <button className={tab === "workflows" ? "on" : ""} onClick={() => setTab("workflows")}>
+        </button>}
+        {automation && <button className={tab === "workflows" ? "on" : ""} onClick={() => go("workflows")}>
           Workflows
-        </button>
-        <button className={tab === "findings" ? "on" : ""} onClick={() => setTab("findings")}>
-          Findings
-        </button>
-        <button className={tab === "usage" ? "on" : ""} onClick={() => setTab("usage")}>
+        </button>}
+        <button className={tab === "usage" ? "on" : ""} onClick={() => go("usage")}>
           Usage
         </button>
-        <button className={tab === "creds" ? "on" : ""} onClick={() => setTab("creds")}>
-          Credentials
+        <button className={tab === "creds" ? "on" : ""} onClick={() => go("creds")}>
+          Subscriptions
         </button>
+        <button className={tab === "settings" ? "on" : ""} onClick={() => go("settings")}>Settings</button>
       </nav>
       {error && <div className="error">{error}</div>}
       <main>
-        {tab === "findings" && <Findings onOpenIssue={(key) => { setOpenIssue(key); setTab("issues"); }} />}
-        {tab === "tickets" && <Tickets onOpenIssue={openIn} />}
-        {tab === "reviews" && <Reviews issues={issues} onOpenIssue={openIn} />}
-        {tab === "usage" && <Usage />}
-        {tab === "workflows" && <Workflows issues={issues} onOpenIssue={openIn} />}
-        {tab === "inbox" &&
+        {shown === "settings" && <Settings />}
+        {shown === "tickets" && <Tickets coding={features.coding} issues={issues} onOpenIssue={openIn} />}
+        {shown === "reviews" && <Reviews issues={issues} onOpenIssue={openIn} />}
+        {shown === "usage" && <Usage />}
+        {shown === "workflows" && <Workflows issues={issues} onOpenIssue={openIn} />}
+        {shown === "inbox" &&
           (inbox.length === 0 ? (
             <p className="empty">Nothing needs you right now.</p>
           ) : (
             inbox.map((item) => <InboxCard key={item.id} item={item} onDone={refresh} onOpen={openIn} />)
           ))}
-        {tab === "issues" && openIssue && <IssueDetail issueKey={openIssue} onBack={() => setOpenIssue(null)} />}
-        {tab === "issues" && !openIssue && (
-          <table className="clickable">
-            <thead>
-              <tr><th>Issue</th><th>State</th><th>Repo</th><th>Summary</th><th>Tokens</th><th>Cost</th><th>Updated</th></tr>
-            </thead>
-            <tbody>
-              {issues.filter((i) => i.kind !== "review").map((i) => (
-                <tr key={i.key} onClick={() => setOpenIssue(i.key)}>
-                  <td>{i.key}</td>
-                  <td><span className={`state s-${i.state.toLowerCase()}`}>{i.state}</span></td>
-                  <td>{i.repo}</td>
-                  <td>{i.summary}</td>
-                  <td>{num(i.tokens)}</td>
-                  <td>${i.cost_usd.toFixed(3)}</td>
-                  <td>{ago(i.updated_at)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
-        {tab === "creds" && (
-          <>
-            <div className="toolbar">
-              <span className="muted">
-                Updated by every agent run. “Refresh now” re-reads it with one tiny Haiku call per credential.
-                {credError && <span className="error"> {credError}</span>}
-              </span>
-              <button disabled={refreshing} onClick={refreshCreds}>{refreshing ? "Refreshing…" : "Refresh now"}</button>
-            </div>
-            <table>
-              <thead>
-                <tr><th>Credential</th><th>State</th><th>5-hour window</th><th>Weekly window</th><th>Read</th></tr>
-              </thead>
-              <tbody>
-                {creds.map((c) => (
-                  <tr key={c.id}>
-                    <td>{c.id}</td>
-                    <td>
-                      <span className={`state s-${c.state}`}>{c.state}</span>
-                      {c.until && c.state !== "available" && <div className="muted">until {time(c.until)}</div>}
-                    </td>
-                    <td><Window v={windowNow(c.five_hour, c.five_hour_reset)} reset={c.five_hour_reset} /></td>
-                    <td><Window v={windowNow(c.seven_day, c.seven_day_reset)} reset={c.seven_day_reset} /></td>
-                    <td className={c.observed_at && Date.now() / 1000 - c.observed_at > 3600 ? "stale" : ""}>
-                      {c.observed_at ? ago(c.observed_at) : "never"}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </>
-        )}
+        {openIssue && <IssueDetail issueKey={openIssue} onBack={() => setOpenIssue(null)} />}
+        {shown === "creds" && <Credentials creds={creds} />}
       </main>
     </div>
-  );
-}
-
-function Window({ v, reset }: { v: number | null; reset: number | null }) {
-  return (
-    <div>
-      <Meter v={v} />
-      <div className="muted small">{reset ? `resets in ${until(reset)}` : ""}</div>
-    </div>
-  );
-}
-
-function Meter({ v }: { v: number | null }) {
-  const w = Math.min(100, Math.round((v ?? 0) * 100));
-  return (
-    <span className="meter-row">
-      <span className="meter"><span style={{ width: `${w}%` }} className={w >= 90 ? "hot" : ""} /></span>
-      <b>{pct(v)}</b>
-    </span>
   );
 }
 

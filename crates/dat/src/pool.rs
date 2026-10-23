@@ -175,4 +175,12 @@ mod tests {
         apply(&mut s, &auth, 0);
         assert_eq!(s.state, "invalid");
     }
+
+    #[test]
+    fn transient_errors_classified() {
+        assert_eq!(classify(Some("server_error"), None, "API Error: Connection dropped (ECONNRESET)"), ErrorKind::Transient);
+        assert_eq!(classify(None, Some(529), ""), ErrorKind::Transient);
+        assert_eq!(classify(None, None, "socket hang up"), ErrorKind::Transient);
+        assert_eq!(classify(None, None, "schema mismatch"), ErrorKind::Other);
+    }
 }

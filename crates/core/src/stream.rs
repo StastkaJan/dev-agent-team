@@ -187,6 +187,8 @@ pub enum ErrorKind {
     Quota,
     /// Credential must be re-created (`invalid` in the pool).
     Auth,
+    /// Server-side or network hiccup (5xx, overloaded, dropped connection): retry as-is.
+    Transient,
     Other,
 }
 
@@ -197,6 +199,14 @@ pub fn classify(error: Option<&str>, status: Option<u16>, text: &str) -> ErrorKi
         Some("authentication_failed") => ErrorKind::Auth,
         _ if status == Some(429) || t.contains("usage limit") => ErrorKind::Quota,
         _ if status == Some(401) || t.contains("not logged in") => ErrorKind::Auth,
+        Some("server_error" | "overloaded_error" | "api_error") => ErrorKind::Transient,
+        _ if status.is_some_and(|s| s >= 500)
+            || ["econnreset", "etimedout", "connection dropped", "socket hang up", "overloaded"]
+                .iter()
+                .any(|p| t.contains(p)) =>
+        {
+            ErrorKind::Transient
+        }
         _ => ErrorKind::Other,
     }
 }

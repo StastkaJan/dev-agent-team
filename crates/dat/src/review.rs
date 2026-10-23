@@ -68,18 +68,20 @@ pub fn review_key(repo: &str, id: u64) -> String {
 
 /// Put a PR in front of the team; finished reviews start over.
 pub fn enqueue_review(c: &Connection, repo: &str, info: &PrInfo, via: &str) -> Result<String> {
-    enqueue_review_with_package(c, repo, info, via, None)
+    enqueue_review_with_package(c, repo, info, via, None, None)
 }
 
-pub fn enqueue_review_with_package(c: &Connection, repo: &str, info: &PrInfo, via: &str, package: Option<crate::packages::Selection>) -> Result<String> {
+pub fn enqueue_review_with_package(c: &Connection, repo: &str, info: &PrInfo, via: &str, package: Option<crate::packages::Selection>, instructions: Option<String>) -> Result<String> {
     let key = review_key(repo, info.id);
     let state: Option<String> =
         c.query_row("SELECT state FROM issues WHERE key = ?1", [&key], |r| r.get(0)).optional()?;
     if let Some(s) = state.filter(|s| s != "DONE") {
         bail!("{key} is already with the team ({s})");
     }
+    c.execute("DELETE FROM stop_requests WHERE key=?1", [&key])?;
     let ctx = Ctx {
         package,
+        instructions,
         repo: Some(repo.into()),
         review: Some(Review { info: info.clone(), ..Default::default() }),
         ..Default::default()
@@ -223,6 +225,20 @@ impl App {
             "description": t.description, "url": t.url}))
     }
 
+    pub(crate) async fn review_closed(&self, ctx: &mut Ctx) -> Result<bool> {
+        let repo = self.repo(ctx)?;
+        let name = ctx.repo.as_deref().unwrap_or_default();
+        let id = ctx.review.as_ref().context("not a review")?.info.id;
+        let info = Vcs::for_repo(&self.root, repo)?.pr_info(repo, name, id).await?;
+        let closed = info.state != "OPEN";
+        if closed {
+            ctx.note = Some(format!("PR {}", info.state.to_lowercase()));
+            ctx.inbox = None;
+        }
+        Self::rv(ctx)?.info = info;
+        Ok(closed)
+    }
+
     pub(crate) async fn review_context(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
         let repo = self.repo(ctx)?.clone();
         let name = ctx.repo.clone().unwrap_or_default();
@@ -231,11 +247,13 @@ impl App {
         let info = vcs.pr_info(&repo, &name, r.info.id).await?;
         if info.state != "OPEN" {
             ctx.note = Some(format!("PR is {}", info.state));
+            ctx.inbox = None;
+            Self::rv(ctx)?.info = info;
             return Ok(IssueState::Done);
         }
-        let source = repo.source_path().context("repo has no `source` checkout in repos.yaml")?;
+        let source = repo.ensure_source(&self.root, &name).await?;
         let wt = self.root.join("data/worktrees").join(key);
-        let (head, base) = git::checkout_pr(&source, &wt, &info.branch, &info.dest)?;
+        let (head, base) = git::checkout_pr(&source, &wt, &vcs.fetch_ref(info.id, &info.branch), &info.dest)?;
         r.since = r.last_reviewed.clone().filter(|s| *s != head && git::is_ancestor(&source, s, &head));
         r.info = info;
         if r.ticket.is_none() {
@@ -279,6 +297,7 @@ impl App {
         let rules = self.profile.review.clone();
         let wt = Self::wt(ctx)?;
         loop {
+            if self.review_closed(ctx).await? { return Ok(IssueState::Done); }
             let r = Self::rv(ctx)?.clone();
             let base = r.since.clone().unwrap_or(r.merge_base.clone());
             let diff = git::diff(&wt, &base, false)?;
@@ -286,7 +305,7 @@ impl App {
                 git::changed_files(&wt, &base)?.into_iter().filter(|f| !ignored(f)).collect();
 
             if r.stage == "verify" {
-                self.verify_round(key, ctx, &diff).await?;
+                if self.verify_round(key, ctx, &diff).await? { return Ok(IssueState::Done); }
                 let r = Self::rv(ctx)?;
                 let new = r.new_per_round.last().copied().unwrap_or(0);
                 r.unread = changed.iter().filter(|f| !r.read.contains(*f)).cloned().collect();
@@ -297,6 +316,7 @@ impl App {
                 let event = json!({"round": r.round, "new": new, "unread": r.unread, "kept": r.findings.len()});
                 self.event(key, "review_round", event)?;
                 if let Some(saturated) = stop {
+                    if self.review_closed(ctx).await? { return Ok(IssueState::Done); }
                     Self::rv(ctx)?.saturated = saturated;
                     return self.draft_ready(key, ctx);
                 }
@@ -318,6 +338,7 @@ impl App {
                 changed.rotate_left(r.round as usize % n); // a different reading order each round
             }
             for (i, (role, lens, focus)) in jobs.iter().enumerate().skip(r.job_idx) {
+                if self.review_closed(ctx).await? { return Ok(IssueState::Done); }
                 let later = r.round > 0;
                 let input = json!({
                     "lens": lens, "focus": focus, "pr": Self::pr_json(&r), "ticket": Self::ticket_json(&r),
@@ -357,6 +378,7 @@ impl App {
             "diff": diff, "changed_files": changed, "previous": r.previous,
             "incremental": r.since.is_some(),
         })).await?;
+        if self.review_closed(ctx).await? { return Ok(IssueState::Done); }
         let anchors = new_side_lines(&diff);
         let mut findings: Vec<Value> = vec![];
         for mut f in out["payload"]["findings"].as_array().cloned().unwrap_or_default() {
@@ -390,7 +412,7 @@ impl App {
     }
 
     /// Each candidate in a fresh verifier context (real / relevant / important).
-    async fn verify_round(&self, key: &str, ctx: &mut Ctx, diff: &str) -> Result<()> {
+    async fn verify_round(&self, key: &str, ctx: &mut Ctx, diff: &str) -> Result<bool> {
         let anchors = new_side_lines(diff);
         let max_nits = self.profile.review.max_nits;
         {
@@ -401,7 +423,7 @@ impl App {
         }
         loop {
             let r = Self::rv(ctx)?.clone();
-            let Some(c) = r.candidates.first().cloned() else { return Ok(()) };
+            let Some(c) = r.candidates.first().cloned() else { return Ok(false) };
             if r.findings.iter().chain(&r.rejected).any(|k| same_claim(k, &c)) {
                 Self::rv(ctx)?.candidates.remove(0);
                 self.save_ctx(key, ctx)?;
@@ -414,6 +436,7 @@ impl App {
                 "pr": Self::pr_json(&r), "ticket": Self::ticket_json(&r), "diff": diff,
                 "known": r.findings.iter().map(brief).collect::<Vec<_>>(),
             });
+            if self.review_closed(ctx).await? { return Ok(true); }
             let out = self.agent(key, ctx, "verifier", input).await?;
             let v = &out["payload"];
             let mut f = c.clone();
@@ -506,19 +529,33 @@ impl App {
                 _ => {}
             }
         }
-        let Some(review) = self.take_reviews(key)?.pop() else { return Ok(IssueState::MyReview) };
-        self.event(key, "review", review.clone())?;
-        match review["verdict"].as_str().unwrap_or("") {
-            "skip" => self.pass_done(key, ctx, "skipped"),
-            v => {
-                let comments = review["comments"].as_array().cloned().unwrap_or_default();
-                self.post_review(key, ctx, v, &comments).await
-            }
+        let reviews = self.take_reviews(key)?;
+        if reviews.is_empty() {
+            return Ok(IssueState::MyReview);
         }
+        self.post_reviews(key, ctx, reviews).await
+    }
+
+    /// Every submitted review, oldest first: "Comment only" then "Approve" posts both.
+    async fn post_reviews(&self, key: &str, ctx: &mut Ctx, reviews: Vec<Value>) -> Result<IssueState> {
+        let mut state = IssueState::ReviewWatch;
+        for review in reviews {
+            self.event(key, "review", review.clone())?;
+            state = match review["verdict"].as_str().unwrap_or("") {
+                "skip" => self.pass_done(key, ctx, "skipped")?,
+                v => {
+                    let comments = review["comments"].as_array().cloned().unwrap_or_default();
+                    self.post_review(key, ctx, v, &comments).await?
+                }
+            };
+            if state == IssueState::Done { break; }
+        }
+        Ok(state)
     }
 
     /// Inline comments only (no summary comment); team-drafted ones carry the prefix.
     async fn post_review(&self, key: &str, ctx: &mut Ctx, verdict: &str, comments: &[Value]) -> Result<IssueState> {
+        if self.review_closed(ctx).await? { return Ok(IssueState::Done); }
         let repo = self.repo(ctx)?.clone();
         let name = ctx.repo.clone().unwrap_or_default();
         let vcs = Vcs::for_repo(&self.root, &repo)?;
@@ -567,6 +604,11 @@ impl App {
 
     /// New commits → another pass (incremental); merged/declined → done.
     pub(crate) async fn review_watch(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
+        // A review submitted while watching (e.g. Approve after the first pass) still gets posted.
+        let reviews = self.take_reviews(key)?;
+        if !reviews.is_empty() {
+            return self.post_reviews(key, ctx, reviews).await;
+        }
         if db::now() < ctx.next_check {
             return Ok(IssueState::ReviewWatch);
         }
@@ -575,8 +617,10 @@ impl App {
         let r = Self::rv(ctx)?.clone();
         let info = Vcs::for_repo(&self.root, &repo)?.pr_info(&repo, &name, r.info.id).await?;
         ctx.next_check = db::now() + PR_CHECK_SECS;
+        Self::rv(ctx)?.info = info.clone();
         if info.state != "OPEN" {
             ctx.note = Some(format!("PR {}", info.state.to_lowercase()));
+            ctx.inbox = None;
             return Ok(IssueState::Done);
         }
         let last = r.last_reviewed.unwrap_or_default();
@@ -624,11 +668,12 @@ pub async fn all_requests(root: &Path, profile: &crate::profile::Profile) -> (Ve
                 continue;
             }
         };
-        let who = match me.get(&repo.vcs) {
+        let account = format!("{}:{}", repo.vcs, repo.api_url);
+        let who = match me.get(&account) {
             Some(w) => w.clone(),
             None => match vcs.me().await {
                 Ok(w) => {
-                    me.insert(repo.vcs.clone(), w.clone());
+                    me.insert(account, w.clone());
                     w
                 }
                 Err(e) => {

@@ -49,6 +49,8 @@ pub struct PlanReview {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Profile {
     pub name: String,
+    #[serde(default = "crate::app_packages::defaults")]
+    pub app_packages: Vec<crate::app_packages::AppPackage>,
     pub tracker: Tracker,
     pub vcs_defaults: VcsDefaults,
     pub plan_review: PlanReview,
@@ -109,8 +111,14 @@ pub struct Commands {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Repo {
-    /// `bitbucket` or `local`.
+    /// `github`, `gitlab`, `bitbucket`, or `local`.
     pub vcs: String,
+    /// Remote owner/repository or GitLab namespace/project; defaults to workspace/name.
+    #[serde(default)]
+    pub project: String,
+    /// Optional self-hosted REST API base URL.
+    #[serde(default)]
+    pub api_url: String,
     /// Bitbucket workspace, e.g. carodaio.
     #[serde(default)]
     pub workspace: String,
@@ -135,6 +143,73 @@ pub struct Repo {
 }
 
 impl Repo {
+    pub fn remote(&self, name: &str) -> String {
+        if self.project.is_empty() { format!("{}/{name}", self.workspace) } else { self.project.clone() }
+    }
+
+    pub fn base_branch(&self) -> Result<String> {
+        if !self.base.is_empty() { return Ok(self.base.clone()); }
+        crate::git::default_branch(&self.source_path().context("repository checkout")?)
+    }
+
+    pub async fn ensure_source(&self, root: &Path, name: &str) -> Result<PathBuf> {
+        let source = self.source_path().context("repository checkout")?;
+        if source.join("HEAD").is_file() || source.join(".git").exists() { return Ok(source); }
+        anyhow::ensure!(!source.exists() && source.starts_with(root.join("data/repos")), "repository checkout is missing: {}", source.display());
+        let mut host = if !self.api_url.is_empty() {
+            let url = reqwest::Url::parse(&self.api_url)?;
+            let host = url.host_str().context("PR provider host")?;
+            url.port().map_or_else(|| host.to_string(), |port| format!("{host}:{port}"))
+        } else {
+            match self.vcs.as_str() {
+                "github" => "github.com".into(), "gitlab" => "gitlab.com".into(), "bitbucket" => "bitbucket.org".into(),
+                _ => anyhow::bail!("local repositories need an existing checkout"),
+            }
+        };
+        if host == "api.github.com" { host = "github.com".into(); }
+        let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+        let helper = if crate::config::git_auth(root, &self.vcs, &host)?.is_some() {
+            Some(format!("!{} --root {} git-credential --provider {} --host {}",
+                quote(&std::env::current_exe()?.to_string_lossy()), quote(&root.to_string_lossy()), quote(&self.vcs), quote(&host)))
+        } else { None };
+        let remote = if helper.is_some() { format!("https://{host}/{}.git", self.remote(name)) }
+            else { format!("git@{host}:{}.git", self.remote(name)) };
+        let parent = source.parent().context("repository directory")?;
+        std::fs::create_dir_all(parent)?;
+        let staging = tempfile::tempdir_in(parent)?;
+        let checkout = staging.path().join("repository");
+        let mut command = tokio::process::Command::new("git");
+        command.args(["-c", "core.hooksPath=/dev/null"]);
+        if let Some(helper) = &helper {
+            command.args(["-c", "credential.helper=", "-c", &format!("credential.helper={helper}")]);
+        }
+        command.args(["clone", "--bare", "--"]).arg(&remote).arg(&checkout)
+            .env("GIT_TERMINAL_PROMPT", "0").env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes").kill_on_drop(true);
+        let output = tokio::time::timeout(std::time::Duration::from_secs(120), command.output()).await.context("repository clone timed out")??;
+        anyhow::ensure!(output.status.success(), "could not clone {remote}; check your Git/SSH authentication");
+        if let Some(helper) = helper {
+            let configured = std::process::Command::new("git").arg("-C").arg(&checkout).args(["config", "--local", "--replace-all", "credential.helper", ""]).output()?;
+            anyhow::ensure!(configured.status.success(), "could not configure managed repository authentication");
+            let configured = std::process::Command::new("git").arg("-C").arg(&checkout).args(["config", "--local", "--add", "credential.helper", &helper]).output()?;
+            anyhow::ensure!(configured.status.success(), "could not configure managed repository authentication");
+        }
+        if let Err(error) = std::fs::rename(&checkout, &source) {
+            if !source.join("HEAD").is_file() { return Err(error.into()); }
+        }
+        Ok(source)
+    }
+
+    /// Checkout the app clones and owns: `<root>/data/repos/<vcs>[/<host-port>]/<remote>.git`.
+    pub fn managed_source(&self, root: &Path, name: &str) -> Result<PathBuf> {
+        let mut dir = root.join("data/repos").join(&self.vcs);
+        if !self.api_url.is_empty() {
+            let url = reqwest::Url::parse(&self.api_url)?;
+            let host = format!("{}-{}", url.host_str().context("provider host")?, url.port_or_known_default().unwrap_or(443));
+            dir = dir.join(host.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "-"));
+        }
+        Ok(dir.join(format!("{}.git", self.remote(name))))
+    }
+
     pub fn source_path(&self) -> Option<PathBuf> {
         let s = self.source.as_deref()?;
         Some(match s.strip_prefix("~/") {
@@ -172,11 +247,15 @@ fn agent_base() -> String {
     "dat/agent-base".into()
 }
 
-/// Deep-merge `over` into `base` (maps merge, everything else replaces).
-fn merge(base: &mut Value, over: Value) {
+/// Deep-merge `over` into `base` (maps merge, everything else replaces, `null` deletes).
+pub(crate) fn merge(base: &mut Value, over: Value) {
     match (base, over) {
         (Value::Mapping(b), Value::Mapping(o)) => {
             for (k, v) in o {
+                if v.is_null() {
+                    b.remove(&k);
+                    continue;
+                }
                 match b.get_mut(&k) {
                     Some(slot) => merge(slot, v),
                     None => {
@@ -187,6 +266,41 @@ fn merge(base: &mut Value, over: Value) {
         }
         (slot, v) => *slot = v,
     }
+}
+
+/// Smallest overlay that `merge`s `base` into `want`; `None` when equal.
+pub(crate) fn diff(base: &Value, want: &Value) -> Option<Value> {
+    match (base, want) {
+        (Value::Mapping(b), Value::Mapping(w)) => {
+            let mut out = serde_yaml::Mapping::new();
+            for (k, v) in w {
+                match b.get(k) {
+                    Some(old) => if let Some(d) = diff(old, v) { out.insert(k.clone(), d); },
+                    None => { out.insert(k.clone(), v.clone()); }
+                }
+            }
+            for k in b.keys().filter(|k| !w.contains_key(*k)) {
+                out.insert(k.clone(), Value::Null);
+            }
+            (!out.is_empty()).then_some(Value::Mapping(out))
+        }
+        (b, w) if b == w => None,
+        (_, w) => Some(w.clone()),
+    }
+}
+
+/// Personal Settings for a shared profile: `config/local/<name>/` (gitignored), holding
+/// only what differs from `profiles/<name>/`, so team profiles stay clean in Git.
+pub fn overlay_dir(root: &Path, name: &str) -> PathBuf {
+    root.join("config/local").join(name)
+}
+
+/// `file` (profile.yaml or repos.yaml) as the team wrote it, and with personal overrides.
+pub fn layered(root: &Path, name: &str, file: &str) -> Result<(Value, Value)> {
+    let team = read_yaml(&root.join("profiles").join(name).join(file))?;
+    let mut mine = team.clone();
+    merge(&mut mine, read_yaml(&overlay_dir(root, name).join(file))?);
+    Ok((team, mine))
 }
 
 fn read_yaml(path: &Path) -> Result<Value> {
@@ -208,10 +322,10 @@ pub fn active_name(root: &Path) -> String {
 pub fn load(root: &Path, name: &str) -> Result<Profile> {
     let dir = root.join("profiles").join(name);
     let mut doc = read_yaml(&root.join("profiles/default/profile.yaml"))?;
-    merge(&mut doc, read_yaml(&dir.join("profile.yaml"))?);
+    merge(&mut doc, layered(root, name, "profile.yaml")?.1);
     merge(&mut doc, Value::Mapping([("name".into(), name.into())].into_iter().collect()));
     let mut p: Profile = serde_yaml::from_value(doc).context("profile.yaml")?;
-    p.repos = serde_yaml::from_value(read_yaml(&dir.join("repos.yaml"))?).context("repos.yaml")?;
+    p.repos = serde_yaml::from_value(layered(root, name, "repos.yaml")?.1).context("repos.yaml")?;
     for (name, r) in p.repos.iter_mut() {
         if r.workspace.is_empty() {
             r.workspace = p.vcs_defaults.workspace.clone();
@@ -219,12 +333,28 @@ pub fn load(root: &Path, name: &str) -> Result<Profile> {
         if r.source.is_none() {
             r.source = p.vcs_defaults.source_dir.as_ref().map(|d| format!("{}/{name}", d.trim_end_matches('/')));
         }
+        // Relative paths are relative to the bundle root (e.g. the e2e sandbox).
+        if let Some(s) = r.source.as_deref().filter(|s| !s.starts_with('/') && !s.starts_with("~/")) {
+            r.source = Some(root.join(s).to_string_lossy().into_owned());
+        }
+        // A checkout that isn't on this machine (another user's path, or none set):
+        // the app clones and manages its own copy, so shared profiles stay portable.
+        let present = r.source_path().is_some_and(|s| s.join("HEAD").is_file() || s.join(".git").exists());
+        if r.vcs != "local" && !present {
+            if let Ok(managed) = r.managed_source(root, name) {
+                r.source = Some(managed.to_string_lossy().into_owned());
+            }
+        }
     }
     p.dir = dir;
     Ok(p)
 }
 
 impl Profile {
+    pub fn features(&self) -> crate::app_packages::Features {
+        crate::app_packages::features(&self.app_packages)
+    }
+
     /// Template from the profile, else from default.
     pub fn template(&self, root: &Path, name: &str) -> Result<String> {
         let own = self.dir.join("templates").join(name);
@@ -252,6 +382,17 @@ mod tests {
         let mut base: Value = serde_yaml::from_str("a: {x: 1, y: 2}\nb: [1]").unwrap();
         merge(&mut base, serde_yaml::from_str("a: {y: 3}\nb: [2]").unwrap());
         assert_eq!(base, serde_yaml::from_str::<Value>("a: {x: 1, y: 3}\nb: [2]").unwrap());
+        let mut d: Value = serde_yaml::from_str("a: {x: 1}").unwrap();
+        merge(&mut d, serde_yaml::from_str("a: {x: null}").unwrap());
+        assert_eq!(d, serde_yaml::from_str::<Value>("a: {}").unwrap());
+        let team: Value = serde_yaml::from_str("r1: {vcs: github, base: main}\nr2: {vcs: gitlab}").unwrap();
+        let want: Value = serde_yaml::from_str("r1: {vcs: github, base: dev}\nr3: {vcs: bitbucket}").unwrap();
+        let overlay = diff(&team, &want).unwrap();
+        assert_eq!(overlay, serde_yaml::from_str::<Value>("r1: {base: dev}\nr3: {vcs: bitbucket}\nr2: null").unwrap());
+        let mut merged = team.clone();
+        merge(&mut merged, overlay);
+        assert_eq!(merged, want);
+        assert!(diff(&want, &want).is_none());
         assert_eq!(render("shelly-{{issue_key}} {{other}}", &[("issue_key", "PL-1")]), "shelly-PL-1 {{other}}");
     }
 
@@ -266,5 +407,10 @@ mod tests {
         assert!(!p.repos["api-data"].has_uat());
         let d = load(&root, "default").unwrap();
         assert_eq!(d.tracker.trigger_keyword, "@claude");
+        assert!(d.features().coding && d.features().reviews);
+        let account = load(&root, "account-manager").unwrap();
+        assert!(account.features().tickets);
+        assert!(!account.features().coding && !account.features().reviews);
+        assert!(account.repos.is_empty());
     }
 }

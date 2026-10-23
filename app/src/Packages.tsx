@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
 export interface Package {
@@ -11,8 +11,7 @@ export interface Package {
   model: string | null;
   subagents: boolean;
 }
-export interface Selection { package: string; subagents: boolean }
-export const defaultSelection: Selection = { package: "team", subagents: false };
+export interface Selection { package: string; subagents: boolean; instructions?: string }
 
 export function usePackages() {
   const [packages, setPackages] = useState<Package[]>([]);
@@ -32,8 +31,8 @@ export function PackageSelect({ capability, value, onChange, disabled = false }:
   return <div className="package-select">
     <label>Workflow package {" "}
       <select disabled={disabled || !packages.length} value={value.package}
-        onChange={(e) => onChange({ package: e.target.value, subagents: false })}>
-        {!packages.length && <option value="team">Dev team (default)</option>}
+        onChange={(e) => onChange({ ...value, package: e.target.value, subagents: false })}>
+        <option value="" disabled>Choose…</option>
         {packages.filter((p) => p.capabilities.includes(capability)).map((p) =>
           <option key={p.id} value={p.id}>{p.name} · v{p.version}</option>)}
       </select>
@@ -45,4 +44,45 @@ export function PackageSelect({ capability, value, onChange, disabled = false }:
     {selected && <p className="muted small">{selected.description}</p>}
     {error && <div className="error">Packages: {error}</div>}
   </div>;
+}
+
+/// Button that opens a dialog: pick the package and add instructions, then start.
+export function StartButton({ capability, label, title, onStart }: {
+  capability: "ticket" | "review"; label: string; title: string;
+  onStart: (selection: Selection) => Promise<void>;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [selection, setSelection] = useState<Selection>({ package: "", subagents: false, instructions: "" });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const start = async () => {
+    setBusy(true);
+    try {
+      await onStart(selection);
+      dialog.current?.close();
+      setSelection({ package: "", subagents: false, instructions: "" });
+      setError(null);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return <>
+    <button onClick={() => dialog.current?.showModal()}>{label}</button>
+    <dialog ref={dialog} className="start-dialog" onClick={(e) => e.stopPropagation()}>
+      <h3>{title}</h3>
+      <PackageSelect capability={capability} value={selection} onChange={setSelection} disabled={busy} />
+      <label>Instructions for the agents (optional)
+        <textarea rows={5} value={selection.instructions} disabled={busy}
+          placeholder="e.g. focus on security; skip naming nits; the migration is intentional"
+          onChange={(e) => setSelection({ ...selection, instructions: e.target.value })} />
+      </label>
+      {error && <div className="error">{error}</div>}
+      <div className="dialog-actions">
+        <button disabled={busy} onClick={() => dialog.current?.close()}>Cancel</button>
+        <button className="primary" disabled={busy || !selection.package} onClick={start}>{busy ? "Starting…" : "Start"}</button>
+      </div>
+    </dialog>
+  </>;
 }

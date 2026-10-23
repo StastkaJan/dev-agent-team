@@ -65,3 +65,23 @@ export function QuotaUsed({ q }: { q?: [number, number] | null }) {
     </span>
   );
 }
+
+/// Team runs (tickets or reviews) as a clickable table.
+export function Runs({ runs, label, onOpen }: { runs: { key: string; state: string; summary: string | null; cost_usd: number; updated_at: number }[]; label: string; onOpen: (key: string) => void }) {
+  return (
+    <table className="clickable">
+      <thead><tr><th>{label}</th><th>State</th><th>Title</th><th>Cost</th><th>Updated</th></tr></thead>
+      <tbody>
+        {runs.map((i) => (
+          <tr key={i.key} onClick={() => onOpen(i.key)}>
+            <td>{i.key}</td>
+            <td><span className={`state s-${i.state.toLowerCase()}`}>{i.state}</span></td>
+            <td>{i.summary}</td>
+            <td>${i.cost_usd.toFixed(3)}</td>
+            <td>{ago(i.updated_at)}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}

@@ -177,7 +177,7 @@ mod tests {
         let c = db::open(&tmp.path().join("state.db")).unwrap();
         let issue: tracker::Issue = serde_json::from_str(r#"{"key":"PKG-1","summary":"test"}"#).unwrap();
         let choice = select(&root, "opus-light", Capability::Ticket, true).unwrap();
-        flow::enqueue_with_package(&c, &issue, "test", Some(choice)).unwrap();
+        flow::enqueue_with_package(&c, &issue, "test", Some(choice), Some("focus on X".into())).unwrap();
         assert!(flow::enqueue(&c, &issue, "test").is_err());
         let read = |key: &str| -> flow::Ctx {
             let raw: String = c.query_row("SELECT ctx FROM issues WHERE key=?1", [key], |r| r.get(0)).unwrap();
@@ -187,12 +187,13 @@ mod tests {
         assert_eq!(selected.id, "opus-light");
         assert!(selected.subagents);
         assert_eq!(selected.version, 1);
+        assert_eq!(read(&issue.key).instructions.as_deref(), Some("focus on X"));
         c.execute("UPDATE issues SET state='DONE'", []).unwrap();
         flow::enqueue(&c, &issue, "trigger").unwrap();
         assert!(read(&issue.key).package.is_none());
         let info = vcs::PrInfo { id: 7, title: "test".into(), ..Default::default() };
         let choice = select(&root, "opus-light", Capability::Review, false).unwrap();
-        let key = review::enqueue_review_with_package(&c, "repo", &info, "test", Some(choice)).unwrap();
+        let key = review::enqueue_review_with_package(&c, "repo", &info, "test", Some(choice), None).unwrap();
         assert!(review::enqueue_review(&c, "repo", &info, "auto").is_err());
         assert_eq!(read(&key).package.unwrap().id, "opus-light");
     }
