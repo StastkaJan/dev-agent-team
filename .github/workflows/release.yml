@@ -13,6 +13,8 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       ASSET: dev-agent-team-${{ github.ref_name }}-linux-x86_64.tar.gz
+      DEB: dev-agent-team-${{ github.ref_name }}-amd64.deb
+      RPM: dev-agent-team-${{ github.ref_name }}-x86_64.rpm
     steps:
       - uses: actions/checkout@v5
         with:
@@ -25,16 +27,28 @@ jobs:
             desktop-file-utils
       # pnpm version from app/package.json `packageManager`. Dependency build scripts
       # run only when approved in app/pnpm-workspace.yaml `allowBuilds`.
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           package_json_file: app/package.json
       - uses: actions/setup-node@v5
         with:
           node-version: 24
+      # v0.1.0-alpha.1: BASE=0.1.0, PRE=alpha.1. deb and rpm get versions that sort
+      # before the final 0.1.0 (0.1.0~alpha.1, 0.1.0-0.alpha.1); rpm rejects `-`.
+      - name: Version
+        run: |
+          ver=${GITHUB_REF_NAME#v}; base=${ver%%-*}; pre=${ver#"$base"}; pre=${pre#-}
+          if [[ -n $pre ]]; then release=0.$pre; else release=1; fi
+          printf 'BASE=%s\nPRE=%s\nRPM_RELEASE=%s\n' "$base" "$pre" "$release" >> "$GITHUB_ENV"
+      # The packages ship dat as a Tauri sidecar (binaries/dat-<target>) next to dat-app.
       - name: Build
         run: |
           cargo build --release --locked
-          cd app && pnpm install --frozen-lockfile && pnpm tauri build --no-bundle
+          mkdir -p app/src-tauri/binaries
+          cp target/release/dat "app/src-tauri/binaries/dat-$(rustc -vV | sed -n 's/host: //p')"
+          cd app && pnpm install --frozen-lockfile
+          pnpm tauri build --config src-tauri/tauri.packages.conf.json \
+            --config "{\"version\":\"$BASE\",\"bundle\":{\"linux\":{\"rpm\":{\"release\":\"$RPM_RELEASE\"}}}}"
       # The binaries find their files (profiles, prompts, images, ...) by walking up
       # from target/release, so the tarball is the tracked tree plus the binaries.
       - name: Package
@@ -44,11 +58,20 @@ jobs:
           mkdir -p "$RUNNER_TEMP/pkg/dev-agent-team/target/release"
           cp target/release/dat target/release/dat-app "$RUNNER_TEMP/pkg/dev-agent-team/target/release/"
           tar -czf "$ASSET" -C "$RUNNER_TEMP/pkg" dev-agent-team
+          cp target/release/bundle/rpm/*.rpm "$RPM"
+          deb=$(ls target/release/bundle/deb/*.deb)
+          if [[ -n $PRE ]]; then
+            dpkg-deb -R "$deb" "$RUNNER_TEMP/deb"
+            sed -i "s/^Version: .*/Version: $BASE~$PRE/" "$RUNNER_TEMP/deb/DEBIAN/control"
+            dpkg-deb --root-owner-group -b "$RUNNER_TEMP/deb" "$DEB"
+          else
+            cp "$deb" "$DEB"
+          fi
       # Smoke test of what users get: unpack, run dat, and install the desktop entry
       # and service unit into a scratch home. systemctl is stubbed (no user session
       # here); the generated files are validated instead, and the binary each one
       # starts (behind `bash -lc "exec '<path>' ..."`) must exist.
-      - name: Smoke test
+      - name: Smoke test tarball
         run: |
           home=$RUNNER_TEMP/home && mkdir -p "$home/bin"
           tar -xzf "$ASSET" -C "$home"
@@ -62,10 +85,24 @@ jobs:
             bin=$(sed -n "s/.*exec '\([^']*\)'.*/\1/p" "$home/$f")
             test -x "$bin" || { echo "$f starts '$bin', which is not executable"; exit 1; }
           done
+      # The packages: on this runner (Ubuntu 22.04, as a normal user), and in clean
+      # Ubuntu 24.04 and Fedora containers, which checks the dependencies resolve there.
+      - name: Smoke test packages
+        run: |
+          sudo apt-get install -y "./$DEB"
+          (cd / && dat app-packages)
+          test -f ~/.local/share/dev-agent-team/profiles/default/profile.yaml
+          desktop-file-validate /usr/share/applications/dev-agent-team.desktop
+          systemd-analyze verify /usr/lib/systemd/user/dat-serve.service
+          check='cd / && HOME=/tmp dat app-packages && if ldd /usr/bin/dat-app | grep "not found"; then exit 1; fi'
+          docker run --rm -v "$PWD:/pkg:ro" ubuntu:24.04 bash -ec \
+            "apt-get update -qq && apt-get install -y -qq /pkg/$DEB >/dev/null && $check"
+          docker run --rm -v "$PWD:/pkg:ro" fedora:latest bash -ec \
+            "dnf install -y -q /pkg/$RPM >/dev/null && $check"
       # A tag with a suffix (v0.1.0-alpha.1, v1.0.0-rc.2) is published as a pre-release.
       - name: Publish
         run: |
           pre=()
           if [[ $GITHUB_REF_NAME == *-* ]]; then pre=(--prerelease); fi
-          gh release create "$GITHUB_REF_NAME" "$ASSET" --repo "$GITHUB_REPOSITORY" \
+          gh release create "$GITHUB_REF_NAME" "$ASSET" "$DEB" "$RPM" --repo "$GITHUB_REPOSITORY" \
             --verify-tag --generate-notes "${pre[@]}"
