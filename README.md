@@ -45,8 +45,21 @@ Both lifecycles are described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 ## Requirements
 
 - Linux (macOS should work but is untested), Docker
-- Rust (stable), Node 24 (for the app)
-- Tauri v2 system packages for the app (webkit2gtk etc., see the Tauri docs)
+- Rust (stable), Node 24 and pnpm 11 for the app. Dependency build scripts are blocked
+  unless approved in `app/pnpm-workspace.yaml` (`allowBuilds`, only esbuild today);
+  an unapproved one fails `pnpm install` with `ERR_PNPM_IGNORED_BUILDS`.
+- Tauri v2 system packages for the app (without them the build fails with
+  `webkit2gtk-4.1 ... was not found`):
+  ```sh
+  # Fedora
+  sudo dnf install webkit2gtk4.1-devel openssl-devel curl wget file \
+    libappindicator-gtk3-devel librsvg2-devel libxdo-devel
+  sudo dnf group install c-development
+  # Debian / Ubuntu
+  sudo apt install libwebkit2gtk-4.1-dev build-essential curl wget file \
+    libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+  ```
+  Other distros: see the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
 - A Claude subscription (or API key)
 - Bitbucket: the [`bkt`](https://github.com/avivsinai/bitbucket-cli) CLI logged in, or a token in `.env`
 - GitHub / GitLab: `gh` / `glab` logged in, or a token in `.env`
@@ -81,7 +94,7 @@ echo <profile> > config/active_profile   # per machine, not in Git
 
 # 5. Build
 cargo build --release
-cd app && npm install && npx tauri build --no-bundle && cd ..
+cd app && pnpm install && pnpm tauri build --no-bundle && cd ..
 
 # 6. Check: every FIX line says what is missing and how to fix it
 target/release/dat doctor
@@ -103,6 +116,18 @@ dat creds [--refresh]                 # credential pool and usage
 ```
 
 After rebuilding the app, quit it from the tray and start it again.
+
+Prebuilt Linux x86_64 binaries: each `v*` tag publishes
+`dev-agent-team-<tag>-linux-x86_64.tar.gz` on the GitHub release page (built on
+Ubuntu 22.04, runs on 22.04+ and current Fedora; you still need the webkit2gtk-4.1
+runtime and Docker). Unpack every version into the **same** folder, e.g.
+`tar -xzf dev-agent-team-v0.2.0-linux-x86_64.tar.gz -C ~/.local/share`:
+`.env`, `data/` and `config/local/` live there and are not in the tarball.
+Then follow Setup from step 1, skipping step 5.
+
+Linux: `scripts/install-desktop.sh` adds an app menu entry for `dat-app` and runs
+`dat serve` as a systemd user service (`journalctl --user -u dat-serve -f` for logs,
+`--uninstall` to remove both).
 
 ## App packages by role
 
@@ -288,7 +313,7 @@ Profiles deep-merge over `profiles/default`, so a profile only lists what differ
 
 ```sh
 cargo test                                         # unit tests
-cd app && npx tsc --noEmit                         # app types
+cd app && pnpm exec tsc --noEmit                    # app types
 ```
 
 End-to-end runs use the `e2e` profile: a sandbox repo with a local tracker

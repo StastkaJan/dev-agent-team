@@ -64,9 +64,9 @@ Phase 1 remaining — blocked on the user:
 2. Tauri app (`app/`, 2026-10-16): tray (tooltip = waiting count, click opens,
    close hides), Inbox / Issues / Credentials tabs, per-kind actions, native
    notifications (replaced notify-send), autostart. Reads/writes state.db
-   directly. Daily use: release build `cd app && npx tauri build --no-bundle`
+   directly. Daily use: release build `cd app && pnpm tauri build --no-bundle`
    → target/release/dat-app (pages embedded; registers autostart). After a
-   rebuild, Quit from the tray and start again: closing the window only hides it. `npx tauri dev`
+   rebuild, Quit from the tray and start again: closing the window only hides it. `pnpm tauri dev`
    only while developing (needs vite; never registers autostart). UI errors →
    data/app-ui-errors.log. Default profile: config/active_profile (r2b2-preview).
    Issue detail view (state, links, description, criteria, plan progress,

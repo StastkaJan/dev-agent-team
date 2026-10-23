@@ -1,0 +1,66 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    # Oldest supported runner: binaries linked against its glibc and webkit2gtk-4.1
+    # run on newer distros (Ubuntu 22.04+, current Fedora), not the other way around.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ASSET: dev-agent-team-${{ github.ref_name }}-linux-x86_64.tar.gz
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Tauri system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential file \
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev \
+            desktop-file-utils
+      # pnpm version from app/package.json `packageManager`. Dependency build scripts
+      # run only when approved in app/pnpm-workspace.yaml `allowBuilds`.
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: app/package.json
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Build
+        run: |
+          cargo build --release --locked
+          cd app && pnpm install --frozen-lockfile && pnpm tauri build --no-bundle
+      # The binaries find their files (profiles, prompts, images, ...) by walking up
+      # from target/release, so the tarball is the tracked tree plus the binaries.
+      - name: Package
+        run: |
+          mkdir -p "$RUNNER_TEMP/pkg"
+          git archive --prefix=dev-agent-team/ HEAD | tar -x -C "$RUNNER_TEMP/pkg"
+          mkdir -p "$RUNNER_TEMP/pkg/dev-agent-team/target/release"
+          cp target/release/dat target/release/dat-app "$RUNNER_TEMP/pkg/dev-agent-team/target/release/"
+          tar -czf "$ASSET" -C "$RUNNER_TEMP/pkg" dev-agent-team
+      # Smoke test of what users get: unpack, run dat, and install the desktop entry
+      # and service unit into a scratch home. systemctl is stubbed (no user session
+      # here); the generated files are validated instead, and the binary each one
+      # starts (behind `bash -lc "exec '<path>' ..."`) must exist.
+      - name: Smoke test
+        run: |
+          home=$RUNNER_TEMP/home && mkdir -p "$home/bin"
+          tar -xzf "$ASSET" -C "$home"
+          (cd / && "$home/dev-agent-team/target/release/dat" app-packages)
+          printf '#!/bin/sh\necho "systemctl $*"\n' > "$home/bin/systemctl" && chmod +x "$home/bin/systemctl"
+          PATH=$home/bin:$PATH XDG_DATA_HOME=$home/data XDG_CONFIG_HOME=$home/config \
+            "$home/dev-agent-team/scripts/install-desktop.sh"
+          desktop-file-validate "$home/data/applications/dat-app.desktop"
+          systemd-analyze verify "$home/config/systemd/user/dat-serve.service"
+          for f in data/applications/dat-app.desktop config/systemd/user/dat-serve.service; do
+            bin=$(sed -n "s/.*exec '\([^']*\)'.*/\1/p" "$home/$f")
+            test -x "$bin" || { echo "$f starts '$bin', which is not executable"; exit 1; }
+          done
+      - name: Publish
+        run: gh release create "$GITHUB_REF_NAME" "$ASSET" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes

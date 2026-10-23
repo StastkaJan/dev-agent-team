@@ -5,7 +5,7 @@ For what happens under the hood, see [How it works](HOW_IT_WORKS.md).
 
 ## 1. Install
 
-You need Linux (macOS should work, untested), Docker, Rust (stable), Node 24
+You need Linux (macOS should work, untested), Docker, Rust (stable), Node 24, pnpm 11
 and the [Tauri v2 system packages](https://v2.tauri.app/start/prerequisites/).
 
 ```sh
@@ -17,7 +17,7 @@ docker build -f images/proxy/Dockerfile -t dat/proxy .
 
 # Build the CLI and the desktop app
 cargo build --release
-cd app && npm install && npx tauri build --no-bundle && cd ..
+cd app && pnpm install && pnpm tauri build --no-bundle && cd ..
 
 # Secrets file (owner-only)
 cp .env.example .env && chmod 600 .env
@@ -107,6 +107,11 @@ target/release/dat-app       # desktop app; closing the window hides it to the t
 `dat serve` does the work. The app shows state and takes your decisions. Both find
 this folder on their own when started from it (or from `target/release/`). Set
 `DAT_ROOT=/path/to/dev-agent-team` to run them from elsewhere.
+
+On Linux, `scripts/install-desktop.sh` does this for you: an app menu entry for
+`dat-app` and a systemd user service for `dat serve` that starts at login and
+restarts on failure. Logs: `journalctl --user -u dat-serve -f`. Restart after a
+rebuild: `systemctl --user restart dat-serve`. Remove both with `--uninstall`.
 
 After pulling new code: rebuild (step 1), quit the app from the tray, stop
 `dat serve` when no job is running, then start both again.
