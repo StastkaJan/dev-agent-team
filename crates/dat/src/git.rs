@@ -16,6 +16,12 @@ pub fn default_branch(source: &Path) -> Result<String> {
     if let Ok(branch) = git(source, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]) {
         return Ok(branch.trim_start_matches("origin/").to_string());
     }
+    // A working checkout's HEAD is whatever branch its user is on; ask the remote instead.
+    if let Ok(out) = git(source, &["ls-remote", "--symref", "origin", "HEAD"]) {
+        if let Some(branch) = out.lines().find_map(|l| l.strip_prefix("ref: refs/heads/")?.split_whitespace().next()) {
+            return Ok(branch.to_string());
+        }
+    }
     git(source, &["symbolic-ref", "--short", "HEAD"])
 }
 
@@ -137,6 +143,23 @@ pub fn changed_files(wt: &Path, base: &str) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn working_checkout_on_feature_branch_reports_remote_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let origin = tmp.path().join("origin");
+        std::fs::create_dir(&origin).unwrap();
+        git(&origin, &["init", "-q", "-b", "trunk"]).unwrap();
+        git(&origin, &["config", "user.email", "test@example.invalid"]).unwrap();
+        git(&origin, &["config", "user.name", "Test"]).unwrap();
+        std::fs::write(origin.join("file"), "base").unwrap();
+        commit_all(&origin, "base").unwrap();
+        let work = tmp.path().join("work");
+        git(tmp.path(), &["clone", "-q", origin.to_str().unwrap(), work.to_str().unwrap()]).unwrap();
+        git(&work, &["remote", "set-head", "origin", "-d"]).unwrap();
+        git(&work, &["checkout", "-qb", "my-feature"]).unwrap();
+        assert_eq!(default_branch(&work).unwrap(), "trunk");
+    }
 
     #[test]
     fn managed_bare_checkout_discovers_default_branch_and_prepares_worktree() {
