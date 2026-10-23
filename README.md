@@ -46,7 +46,18 @@ Both lifecycles are described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
 - Linux (macOS should work but is untested), Docker
 - Rust (stable), Node 24 (for the app)
-- Tauri v2 system packages for the app (webkit2gtk etc., see the Tauri docs)
+- Tauri v2 system packages for the app (without them the build fails with
+  `webkit2gtk-4.1 ... was not found`):
+  ```sh
+  # Fedora
+  sudo dnf install webkit2gtk4.1-devel openssl-devel curl wget file \
+    libappindicator-gtk3-devel librsvg2-devel libxdo-devel
+  sudo dnf group install c-development
+  # Debian / Ubuntu
+  sudo apt install libwebkit2gtk-4.1-dev build-essential curl wget file \
+    libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+  ```
+  Other distros: see the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
 - A Claude subscription (or API key)
 - Bitbucket: the [`bkt`](https://github.com/avivsinai/bitbucket-cli) CLI logged in, or a token in `.env`
 - GitHub / GitLab: `gh` / `glab` logged in, or a token in `.env`
