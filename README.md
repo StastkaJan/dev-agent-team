@@ -117,6 +117,10 @@ dat creds [--refresh]                 # credential pool and usage
 
 After rebuilding the app, quit it from the tray and start it again.
 
+Linux: `scripts/install-desktop.sh` adds an app menu entry for `dat-app` and runs
+`dat serve` as a systemd user service (`journalctl --user -u dat-serve -f` for logs,
+`--uninstall` to remove both).
+
 ## App packages by role
 
 Ticket tracking is the shared core: every profile can browse, filter, and open

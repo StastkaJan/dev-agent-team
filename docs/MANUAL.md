@@ -108,6 +108,11 @@ target/release/dat-app       # desktop app; closing the window hides it to the t
 this folder on their own when started from it (or from `target/release/`). Set
 `DAT_ROOT=/path/to/dev-agent-team` to run them from elsewhere.
 
+On Linux, `scripts/install-desktop.sh` does this for you: an app menu entry for
+`dat-app` and a systemd user service for `dat serve` that starts at login and
+restarts on failure. Logs: `journalctl --user -u dat-serve -f`. Restart after a
+rebuild: `systemctl --user restart dat-serve`. Remove both with `--uninstall`.
+
 After pulling new code: rebuild (step 1), quit the app from the tray, stop
 `dat serve` when no job is running, then start both again.
 
