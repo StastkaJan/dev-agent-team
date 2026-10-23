@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { parseDiff, type DiffFile, type DiffLine } from "./diff";
 import { Link } from "./util";
@@ -36,6 +36,8 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
   const [summary, setSummary] = useState("");
   const [sent, setSent] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  /// Comment the prev/next buttons last jumped to.
+  const [focus, setFocus] = useState<Comment | null>(null);
 
   const load = () =>
     invoke<Review>("review", { key: issueKey })
@@ -46,6 +48,21 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
   if (error) return <p className="muted">{error}</p>;
   if (!review) return <p className="muted">Loading diff…</p>;
   const files = parseDiff(review.diff);
+  // Diff order: file order, file-level comments first, then by line.
+  const ordered = files.flatMap((f) =>
+    comments.filter((c) => c.file === f.path).sort((a, b) => (a.line ?? -1) - (b.line ?? -1)));
+  const at = focus ? ordered.indexOf(focus) : -1;
+  const step = (d: 1 | -1) => {
+    if (!ordered.length) return;
+    setFocus(ordered[at < 0 ? (d > 0 ? 0 : ordered.length - 1) : (at + d + ordered.length) % ordered.length]);
+  };
+  const nav = (
+    <span className="comment-nav">
+      <span className="muted">{at >= 0 ? `${at + 1}/` : ""}{comments.length} line comment(s)</span>
+      <button disabled={!ordered.length} onClick={() => step(-1)} title="Previous comment">‹</button>
+      <button disabled={!ordered.length} onClick={() => step(1)} title="Next comment">›</button>
+    </span>
+  );
 
   type Verdict = "approve" | "request_changes" | "comment" | "skip";
   const submit = async (verdict: Verdict) => {
@@ -98,6 +115,7 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
           key={f.path}
           file={f}
           comments={comments.filter((c) => c.file === f.path)}
+          focus={focus?.file === f.path ? focus : null}
           draft={draft?.file === f.path ? draft : null}
           onLine={(line) => setDraft({ file: f.path, line, text: "" })}
           onDraft={(text) => draft && setDraft({ ...draft, text })}
@@ -115,7 +133,7 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
             Inline comments only, no summary comment. Comments drafted by the team are prefixed when posted. Nothing is posted before you submit.
           </p>
           <div className="actions">
-            <span className="muted">{comments.length} line comment(s)</span>
+            {nav}
             <button disabled={busy} onClick={() => submit("skip")}>Skip</button>
             <button disabled={busy || comments.length === 0} onClick={() => submit("comment")}>Comment only</button>
             <button disabled={busy} onClick={() => submit("approve")}>Approve</button>
@@ -129,7 +147,7 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
         {sent && <div className="ok">{sent}</div>}
         <textarea rows={3} placeholder="Overall comment for the team…" value={summary} onChange={(e) => setSummary(e.target.value)} />
         <div className="actions">
-          <span className="muted">{comments.length} line comment(s)</span>
+          {nav}
           <button disabled={busy} onClick={() => submit("approve")}>Approve</button>
           <button
             className="primary"
@@ -160,6 +178,7 @@ function OutsideDiff({ drafts }: { drafts: any[] }) {
 function FileDiff(props: {
   file: DiffFile;
   comments: Comment[];
+  focus: Comment | null;
   draft: Comment | null;
   onLine: (line: number) => void;
   onDraft: (text: string) => void;
@@ -168,18 +187,23 @@ function FileDiff(props: {
   onDelete: (c: Comment) => void;
   onEdit: (c: Comment) => void;
 }) {
-  const { file, comments, draft } = props;
+  const { file, comments, draft, focus } = props;
   const [open, setOpen] = useState(true);
+  const ref = useRef<HTMLElement>(null);
+  useEffect(() => { if (focus) setOpen(true); }, [focus]);
+  useEffect(() => {
+    if (focus && open) ref.current?.querySelector(".focused")?.scrollIntoView({ block: "center", behavior: "smooth" });
+  }, [focus, open]);
   const lineNo = (l: DiffLine) => l.new ?? l.old ?? 0;
   return (
-    <section className="file">
+    <section className="file" ref={ref}>
       <div className="file-head" onClick={() => setOpen(!open)}>
         <span className="caret">{open ? "▾" : "▸"}</span> <b>{file.path}</b>{" "}
         <span className="add-n">+{file.adds}</span> <span className="del-n">−{file.dels}</span>
         {comments.length > 0 && <span className="badge">{comments.length}</span>}
       </div>
       {open && comments.filter((c) => c.line == null).map((c, ci) => (
-        <div key={`f${ci}`} className="line-comment">
+        <div key={`f${ci}`} className={`line-comment${c === focus ? " focused" : ""}`}>
           <span className="muted small">file · </span>{c.text} <button onClick={() => props.onEdit(c)}>edit</button><button onClick={() => props.onDelete(c)}>remove</button>
         </div>
       ))}
@@ -207,7 +231,7 @@ function FileDiff(props: {
                   <code>{l.text || " "}</code>
                 </div>
                 {here.map((c, ci) => (
-                  <div key={ci} className="line-comment">
+                  <div key={ci} className={`line-comment${c === focus ? " focused" : ""}`}>
                     {c.source === "team" && <span className="muted small">team · {c.severity} · </span>}
                     {c.text} <button onClick={() => props.onEdit(c)}>edit</button><button onClick={() => props.onDelete(c)}>remove</button>
                   </div>

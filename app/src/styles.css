@@ -120,6 +120,8 @@ pre.json { white-space: pre-wrap; font: 12px/1.4 ui-monospace, monospace; margin
 .line-comment { margin: 4px 12px 8px 104px; padding: 8px 10px; border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 6px; background: var(--panel); font-size: 13px; }
 .line-comment button { font: inherit; font-size: 12px; margin-left: 8px; border: 0; background: none; color: var(--muted); cursor: pointer; }
 .line-comment.editing textarea { width: 100%; }
+.line-comment.focused { outline: 2px solid var(--accent); }
+.comment-nav { display: inline-flex; align-items: center; gap: 4px; margin-right: auto; }
 .verdict { position: sticky; bottom: 0; box-shadow: 0 -4px 12px rgba(0,0,0,0.08); }
 .verdict .actions { align-items: center; }
 .ok { color: #16a34a; margin-bottom: 8px; }
