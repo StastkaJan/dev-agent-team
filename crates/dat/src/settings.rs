@@ -615,9 +615,16 @@ pub fn doctor(root: &Path) -> Result<Vec<Value>> {
         else { fail("Docker", "install Docker and make sure your user can run `docker info`".into()) });
     let name = profile::active_name(root);
     let p = profile::load(root, &name)?;
+    let at = |p: &str| root.join(p).display().to_string();
+    // A deb/rpm install has no Rust sources: the proxy image wraps the shipped dat-proxy.
+    let proxy = if root.join("Cargo.toml").is_file() {
+        format!("docker build -f {} -t dat/proxy {}", at("images/proxy/Dockerfile"), root.display())
+    } else {
+        format!("docker build -f {} -t dat/proxy {}", at("images/proxy/prebuilt.Dockerfile"), at("images/proxy"))
+    };
     let mut images: BTreeSet<(String, String)> = [
-        ("dat/agent-base".to_string(), "docker build -t dat/agent-base images/agent-base".to_string()),
-        ("dat/proxy".into(), "docker build -f images/proxy/Dockerfile -t dat/proxy .".into()),
+        ("dat/agent-base".to_string(), format!("docker build -t dat/agent-base {}", at("images/agent-base"))),
+        ("dat/proxy".into(), proxy),
     ].into();
     for repo in p.repos.values().filter(|r| r.image != "dat/agent-base") {
         images.insert((repo.image.clone(), "build or pull it (repo `image:` in the profile)".into()));
