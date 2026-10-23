@@ -4,7 +4,7 @@
 use crate::profile::Repo;
 use crate::runner::{random_key, NETWORK};
 use anyhow::Result;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const REGISTRIES: &[&str] = &["registry.npmjs.org", "registry.yarnpkg.com", "repo.packagist.org"];
 const OUTPUT_TAIL: usize = 6000;
@@ -47,20 +47,61 @@ async fn run_cmd(root: &Path, repo: &Repo, wt: &Path, name: &str, cmd: &str) -> 
     Ok(GateResult { name: name.into(), ok: out.status.success(), output: text[start..].to_string() })
 }
 
-/// Setup once per worktree (marker file outside the repo tree).
-pub async fn setup(root: &Path, repo: &Repo, wt: &Path, marker: &Path) -> Result<Option<GateResult>> {
-    let Some(cmd) = &repo.commands.setup else { return Ok(None) };
-    if marker.exists() {
+/// Marker next to the worktree (outside the repo tree); holds the dependency stamp.
+pub fn marker(wt: &Path) -> PathBuf {
+    wt.with_extension("setup-done")
+}
+
+/// Manifests and lockfiles: setup reruns when they change (e.g. an agent added a dependency).
+fn deps_stamp(wt: &Path) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for f in ["package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "composer.json", "composer.lock"] {
+        std::fs::read(wt.join(f)).ok().hash(&mut h);
+    }
+    format!("{:x}", h.finish())
+}
+
+async fn run_host(wt: &Path, cmd: &str) -> Result<GateResult> {
+    let run = tokio::process::Command::new("sh").args(["-c", cmd]).current_dir(wt).kill_on_drop(true).output();
+    let (ok, mut text) = match tokio::time::timeout(std::time::Duration::from_secs(900), run).await {
+        Ok(out) => {
+            let out = out?;
+            (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
+        }
+        Err(_) => (false, "timed out after 900 s".into()),
+    };
+    let start = (text.len().saturating_sub(OUTPUT_TAIL)..text.len()).find(|i| text.is_char_boundary(*i)).unwrap_or(0);
+    text.drain(..start);
+    Ok(GateResult { name: "setup_host".into(), ok, output: text })
+}
+
+/// Install dependencies when the worktree is new or its manifests changed.
+pub async fn setup(root: &Path, repo: &Repo, wt: &Path) -> Result<Option<GateResult>> {
+    let c = &repo.commands;
+    let stamp = deps_stamp(wt);
+    if (c.setup_host.is_none() && c.setup.is_none())
+        || std::fs::read_to_string(marker(wt)).is_ok_and(|m| m == stamp)
+    {
         return Ok(None);
     }
-    let r = run_cmd(root, repo, wt, "setup", cmd).await?;
-    if r.ok {
-        std::fs::write(marker, "")?;
+    let mut r = None;
+    if let Some(cmd) = &c.setup_host {
+        r = Some(run_host(wt, cmd).await?);
     }
-    Ok(Some(r))
+    if let (Some(cmd), true) = (&c.setup, r.as_ref().is_none_or(|r| r.ok)) {
+        r = Some(run_cmd(root, repo, wt, "setup", cmd).await?);
+    }
+    if r.as_ref().is_some_and(|r| r.ok) {
+        std::fs::write(marker(wt), stamp)?;
+    }
+    Ok(r)
 }
 
 pub async fn tests(root: &Path, repo: &Repo, wt: &Path) -> Result<Option<GateResult>> {
+    if let Some(r) = setup(root, repo, wt).await?.filter(|r| !r.ok) {
+        return Ok(Some(r));
+    }
     match &repo.commands.test {
         Some(cmd) => run_cmd(root, repo, wt, "test", cmd).await.map(Some),
         None => Ok(None),
@@ -71,6 +112,9 @@ pub async fn tests(root: &Path, repo: &Repo, wt: &Path) -> Result<Option<GateRes
 pub async fn green(root: &Path, repo: &Repo, wt: &Path) -> Result<Vec<GateResult>> {
     let c = &repo.commands;
     let mut results = vec![];
+    if let Some(r) = setup(root, repo, wt).await?.filter(|r| !r.ok) {
+        return Ok(vec![r]);
+    }
     for (name, cmd) in [("lint", &c.lint), ("typecheck", &c.typecheck), ("test", &c.test), ("build", &c.build)] {
         if let Some(cmd) = cmd {
             let r = run_cmd(root, repo, wt, name, cmd).await?;
@@ -82,4 +126,24 @@ pub async fn green(root: &Path, repo: &Repo, wt: &Path) -> Result<Vec<GateResult
         }
     }
     Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn host_setup_reruns_only_when_manifests_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("KEY-1");
+        std::fs::create_dir(&wt).unwrap();
+        let repo: Repo = serde_yaml::from_str("vcs: local\ncommands: {setup_host: 'echo run >> ../count'}").unwrap();
+        let runs = || std::fs::read_to_string(tmp.path().join("count")).unwrap_or_default().lines().count();
+        assert!(setup(tmp.path(), &repo, &wt).await.unwrap().unwrap().ok);
+        assert!(setup(tmp.path(), &repo, &wt).await.unwrap().is_none());
+        assert_eq!(runs(), 1);
+        std::fs::write(wt.join("package-lock.json"), "{}").unwrap();
+        assert!(tests(tmp.path(), &repo, &wt).await.unwrap().is_none());
+        assert_eq!(runs(), 2);
+    }
 }

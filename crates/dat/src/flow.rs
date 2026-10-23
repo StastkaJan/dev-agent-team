@@ -62,6 +62,8 @@ pub struct Ctx {
     /// Open PR the issue continues (from triage): id, url, branch, title, description, comments.
     /// Work starts from and pushes to its branch; its description is kept.
     pub existing_pr: Option<Value>,
+    /// Tracker already has the "PR ready" comment (a retry must not post it twice).
+    pub pr_commented: bool,
     pub planning_rounds: u32,
     pub next_check: i64,
     pub ci_since: i64,
@@ -266,7 +268,13 @@ impl App {
 
     /// Run one agent job with credential selection, quota bookkeeping,
     /// auto-switch and the commit-per-rw-job rule. Returns the structured output.
-    pub async fn agent(&self, key: &str, ctx: &mut Ctx, role: &str, mut input: Value) -> Result<Value> {
+    pub async fn agent(&self, key: &str, ctx: &mut Ctx, role: &str, input: Value) -> Result<Value> {
+        self.agent_job(key, ctx, role, input, false).await
+    }
+
+    /// `finalize`: tool-less follow-up that only turns a finished run's final
+    /// report into the structured output.
+    async fn agent_job(&self, key: &str, ctx: &mut Ctx, role: &str, mut input: Value, finalize: bool) -> Result<Value> {
         if let (Some(text), Some(obj)) = (&ctx.instructions, input.as_object_mut()) {
             obj.insert("requester_instructions".into(), json!(text));
         }
@@ -276,6 +284,12 @@ impl App {
             _ => self.agents.get(role).with_context(|| format!("role {role} not configured"))?.clone(),
         };
         if let Some(model) = &self.model_override { agent.model = model.clone(); }
+        if finalize {
+            agent.tools = vec!["Read".into()]; // only for /job/input.json
+            agent.subagents = false;
+            agent.workspace = crate::config::Workspace { mode: "none".into(), ..Default::default() };
+            agent.max_turns = 2;
+        }
         if let Ok(repo) = self.repo(ctx) {
             agent.workspace.readonly = agent.workspace.readonly.iter().map(|p| repo.expand(p)).collect();
             agent.workspace.writable = agent.workspace.writable.iter().map(|p| repo.expand(p)).collect();
@@ -355,6 +369,20 @@ impl App {
                     ctx.sticky = Some(cred_id);
                     output["_job"] = job_id.into(); // transcript: data/jobs/<id>/stream.jsonl
                     return Ok(output);
+                }
+                // Finished its work but ended with prose instead of the structured output:
+                // keep the work, then ask (cheaply, no tools) for the output from its report.
+                (None, None) if !out.is_error && !finalize && out.text.as_deref().is_some_and(|t| !t.trim().is_empty()) => {
+                    if let (Some(w), true) = (&wt, writes) {
+                        git::commit_all(w, &format!("wip({role}): work before structured output"))?;
+                    }
+                    self.event(key, "finalize", json!({"role": role, "job": job_id}))?;
+                    return Box::pin(self.agent_job(key, ctx, role, json!({
+                        "note": "Your previous run did the job but ended without returning the structured output. \
+                            Its final report is in `final_report`. Do not redo the work: return the structured output \
+                            now, filled from that report.",
+                        "final_report": out.text,
+                    }), true)).await;
                 }
                 _ => bail!("{role} failed (timed_out={}): {}", out.timed_out, out.text.unwrap_or_default()),
             }
@@ -641,7 +669,7 @@ impl App {
             git::restart(&wt, &branch, &info.branch)?;
             ctx.base_sha = Some(git::head(&wt)?);
             ctx.baseline_ok = None;
-            let _ = std::fs::remove_file(self.root.join("data/worktrees").join(format!("{key}.setup-done")));
+            let _ = std::fs::remove_file(gates::marker(&wt));
         }
         Ok(())
     }
@@ -671,8 +699,7 @@ impl App {
             ctx.worktree = Some(wt.clone());
             self.save_ctx(key, ctx)?;
         }
-        let marker = self.root.join("data/worktrees").join(format!("{key}.setup-done"));
-        if let Some(r) = gates::setup(&self.root, &repo, &wt, &marker).await? {
+        if let Some(r) = gates::setup(&self.root, &repo, &wt).await? {
             self.event(key, "gate", json!({"name": r.name, "ok": r.ok}))?;
             if !r.ok {
                 bail!("setup failed:\n{}", r.output);
@@ -968,11 +995,13 @@ impl App {
         let pr = ctx.pr.clone().context("pr")?;
         let vcs = Vcs::for_repo(&self.root, &repo)?;
         vcs.update_pr(&repo, &name, pr.id, ctx.pr_body.as_deref().unwrap_or_default(), false).await?;
-        if self.profile.tracker.comment_on_pr {
+        if self.profile.tracker.comment_on_pr && !ctx.pr_commented {
             let text = profile::render(&self.profile.template(&self.root, "jira_comment.md")?, &[
                 ("pr_url", &pr.url), ("summary", ctx.plan.as_ref().and_then(|p| p["approach"].as_str()).unwrap_or("")),
             ]);
             self.tracker.comment(key, &text).await?;
+            ctx.pr_commented = true;
+            self.save_ctx(key, ctx)?;
         }
         self.inbox_add(key, "pr_ready", &format!("{key}: PR ready for your review"),
             json!({"url": pr.url, "models": self.models_used(key)?, "quota": self.quota_used(key)?}))?;

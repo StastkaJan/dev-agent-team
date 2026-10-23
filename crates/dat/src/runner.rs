@@ -113,7 +113,9 @@ pub fn docker_args(job: &Job, uid_gid: &str, schema: &str, role_prompt: &str) ->
     );
     if a.subagents {
         let mut lead_tools = a.tools.clone();
-        lead_tools.push("Agent(dat-helper)".into());
+        // A custom main agent only gets the tools listed here; without StructuredOutput
+        // it cannot return the --json-schema result and ends with prose.
+        lead_tools.extend(["Agent(dat-helper)".into(), "StructuredOutput".into()]);
         let agents = serde_json::json!({
             "dat-lead": {"description": "Workflow lead", "prompt": "Own the task and follow the supplied workflow instructions.",
                 "tools": lead_tools, "model": model},
@@ -363,7 +365,7 @@ mod tests {
         a.subagents = true;
         let args = args_for(&a, None);
         assert!(args.contains("--agent dat-lead"));
-        assert!(args.contains("Agent(dat-helper)"));
+        assert!(args.contains("Agent(dat-helper)") && args.contains("\"StructuredOutput\""));
         assert!(args.contains("CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1"));
         assert!(args.contains("\"tools\":[\"Read\",\"Grep\",\"Glob\"]"));
     }

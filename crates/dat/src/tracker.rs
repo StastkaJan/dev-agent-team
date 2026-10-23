@@ -215,7 +215,7 @@ impl Tracker {
                 Ok(())
             }
             Tracker::Acli { .. } => {
-                acli(&["jira", "workitem", "comment", "create", "--key", key, "--body", &to_adf(text).to_string()]).await?;
+                acli(&["jira", "workitem", "comment", "create", "--key", key, "--body", &to_adf(text).to_string(), "--json"]).await?;
                 Ok(())
             }
         }
