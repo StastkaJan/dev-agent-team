@@ -1,0 +1,281 @@
+import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Channel, invoke } from "@tauri-apps/api/core";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { blocks, inline } from "./markdown";
+
+interface Provider { id: string; name: string; configured: boolean; key?: string; models: string[] }
+interface Turn { role: "user" | "assistant"; content: string; thinking?: string; thoughtMs?: number; meta?: string }
+type Event = { type: "text" | "thinking"; delta: string } | { type: "reset" };
+interface Done { credential?: string; cost_usd?: number }
+
+const LEVELS = ["off", "low", "medium", "high"];
+/// Model, thinking and system prompt survive restarts like an editor setting.
+const saved = (k: string, d: string) => localStorage.getItem(`chat.${k}`) ?? d;
+const persist = (k: string, v: string) => localStorage.setItem(`chat.${k}`, v);
+
+/// Zed-style agent thread: streamed markdown replies, thinking blocks, model picker in the composer.
+export default function Chat() {
+  const [providers, setProviders] = useState<Provider[]>([]);
+  const [provider, setProvider] = useState(() => saved("provider", "claude"));
+  const [model, setModel] = useState(() => saved("model", "sonnet"));
+  const [thinking, setThinking] = useState(() => saved("thinking", "off"));
+  const [system, setSystem] = useState(() => saved("system", ""));
+  const [showSystem, setShowSystem] = useState(false);
+  const [turns, setTurns] = useState<Turn[]>([]);
+  const [draft, setDraft] = useState("");
+  const [live, setLive] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [editing, setEditing] = useState<number | null>(null);
+  const thread = useRef<HTMLDivElement>(null);
+  const stick = useRef(true);
+  const input = useRef<HTMLTextAreaElement>(null);
+
+  const loadProviders = () => invoke<Provider[]>("chat_providers").then(setProviders).catch((e) => setError(String(e)));
+  useEffect(() => { loadProviders(); }, []);
+  useEffect(() => { persist("provider", provider); persist("model", model); persist("thinking", thinking); persist("system", system); },
+    [provider, model, thinking, system]);
+  useLayoutEffect(() => {
+    if (stick.current && thread.current) thread.current.scrollTop = thread.current.scrollHeight;
+  }, [turns, live, error]);
+  useLayoutEffect(() => {
+    const t = input.current;
+    if (t) { t.style.height = "auto"; t.style.height = `${Math.min(t.scrollHeight, 240)}px`; }
+  }, [draft]);
+
+  const providerName = providers.find((p) => p.id === provider)?.name ?? provider;
+
+  const run = async (history: Turn[]) => {
+    stick.current = true;
+    setEditing(null); setError(null); setLive(true);
+    setTurns([...history, { role: "assistant", content: "" }]);
+    const started = Date.now();
+    const update = (f: (t: Turn) => Turn) => setTurns((ts) => [...ts.slice(0, -1), f(ts[ts.length - 1])]);
+    const onEvent = new Channel<Event>();
+    onEvent.onmessage = (e) => {
+      if (e.type === "reset") update((t) => ({ ...t, content: "", thinking: undefined, thoughtMs: undefined }));
+      else if (e.type === "thinking") update((t) => ({ ...t, thinking: (t.thinking ?? "") + e.delta }));
+      else update((t) => ({ ...t, content: t.content + e.delta,
+        thoughtMs: t.thinking && t.thoughtMs == null ? Date.now() - started : t.thoughtMs }));
+    };
+    try {
+      const done = await invoke<Done>("chat", {
+        request: { provider, model, system, thinking, messages: history.map(({ role, content }) => ({ role, content })) },
+        onEvent,
+      });
+      const meta = [model, done.credential && `via ${done.credential}`, done.cost_usd != null && `$${done.cost_usd.toFixed(4)}`]
+        .filter(Boolean).join(" · ");
+      update((t) => ({ ...t, meta }));
+    } catch (e) {
+      setError(String(e));
+      // keep whatever streamed before a stop; drop an empty reply
+      setTurns((ts) => ts[ts.length - 1].content ? ts : ts.slice(0, -1));
+    } finally {
+      setLive(false);
+      input.current?.focus();
+    }
+  };
+
+  const send = () => {
+    if (!draft.trim() || !model || live) return;
+    run([...turns, { role: "user", content: draft }]);
+    setDraft("");
+  };
+  const stop = () => invoke("chat_stop");
+  const retry = () => {
+    const history = turns[turns.length - 1]?.role === "assistant" ? turns.slice(0, -1) : turns;
+    if (history.length) run(history);
+  };
+  const reset = () => { if (!live) { setTurns([]); setError(null); setEditing(null); input.current?.focus(); } };
+
+  const title = turns.find((t) => t.role === "user")?.content.split("\n")[0] ?? "New thread";
+  return (
+    <div className="chat">
+      <header className="chat-head">
+        <span className="chat-title" title={title}>{title}</span>
+        <button className={`ghost${system ? " on" : ""}`} title="System prompt" onClick={() => setShowSystem(!showSystem)}>
+          System prompt{system && " ·"}
+        </button>
+        <button className="ghost icon" title="New thread" disabled={live} onClick={reset}><Icon d="M8 3v10M3 8h10" /></button>
+      </header>
+      {showSystem && <div className="chat-system">
+        <textarea rows={3} autoFocus value={system} onChange={(e) => setSystem(e.target.value)}
+          placeholder="Instructions sent with every message in this thread" />
+      </div>}
+
+      <div className="chat-thread" ref={thread}
+        onScroll={(e) => { const t = e.currentTarget; stick.current = t.scrollHeight - t.scrollTop - t.clientHeight < 40; }}>
+        {turns.length === 0 && <div className="chat-empty">
+          <h2>New thread</h2>
+          <p>{providerName} · {model}{thinking !== "off" && ` · thinking ${thinking}`}</p>
+          <p className="muted small">Enter to send · Shift+Enter for a new line · Esc to stop</p>
+        </div>}
+        {turns.map((t, i) => t.role === "user"
+          ? editing === i
+            ? <EditBox key={i} text={t.content} onCancel={() => setEditing(null)}
+                onSend={(text) => run([...turns.slice(0, i), { role: "user", content: text }])} />
+            : <div key={i} className="chat-user" title={live ? "" : "Click to edit"} onClick={() => !live && setEditing(i)}>{t.content}</div>
+          : <div key={i} className={`chat-assistant${i === turns.length - 1 ? " last" : ""}`}>
+              {t.thinking && <Thinking text={t.thinking} ms={t.thoughtMs} live={live && i === turns.length - 1 && !t.content} />}
+              <Markdown text={t.content} />
+              {live && i === turns.length - 1 && !t.content && !t.thinking && <span className="chat-pulse">Generating…</span>}
+              {!(live && i === turns.length - 1) && <div className="chat-actions">
+                <span className="muted">{t.meta}</span>
+                <button className="ghost icon" title="Copy" onClick={() => navigator.clipboard.writeText(t.content)}><Icon d="M5 5h8v8H5zM3 11V3h8" /></button>
+                {i === turns.length - 1 && <button className="ghost icon" title="Regenerate" onClick={retry}><Icon d="M13 8a5 5 0 1 1-1.5-3.5M13 3v2.5h-2.5" /></button>}
+              </div>}
+            </div>)}
+        {error && <div role="alert" className="chat-error">
+          <span>{error}</span>
+          {!live && turns.length > 0 && <button className="ghost" onClick={retry}>Retry</button>}
+        </div>}
+      </div>
+
+      <div className="chat-composer">
+        <textarea ref={input} rows={1} value={draft} autoFocus
+          placeholder={`Message ${model || "the model"}…`}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send(); }
+            if (e.key === "Escape" && live) stop();
+          }} />
+        <div className="chat-composer-bar">
+          <ModelPicker providers={providers} provider={provider} model={model} onReload={loadProviders}
+            onPick={(p, m) => { setProvider(p); setModel(m); input.current?.focus(); }} />
+          <button className={`ghost${thinking !== "off" ? " on" : ""}`} title="Thinking effort (click to change)"
+            onClick={() => setThinking(LEVELS[(LEVELS.indexOf(thinking) + 1) % LEVELS.length])}>
+            <Icon d="M6 13h4M6.5 11h3M8 2a4 4 0 0 0-2.5 7.1V11h5V9.1A4 4 0 0 0 8 2z" /> {thinking === "off" ? "Thinking off" : `Thinking ${thinking}`}
+          </button>
+          <span className="spacer" />
+          {live
+            ? <button className="chat-send stop" title="Stop (Esc)" onClick={stop}><Icon d="M4.5 4.5h7v7h-7z" fill /></button>
+            : <button className="chat-send" title="Send (Enter)" disabled={!draft.trim() || !model} onClick={send}><Icon d="M8 13V3M3.5 7.5 8 3l4.5 4.5" /></button>}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function EditBox({ text, onSend, onCancel }: { text: string; onSend: (t: string) => void; onCancel: () => void }) {
+  const [value, setValue] = useState(text);
+  return (
+    <div className="chat-user editing">
+      <textarea autoFocus rows={Math.min(10, value.split("\n").length + 1)} value={value} onChange={(e) => setValue(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); if (value.trim()) onSend(value); }
+          if (e.key === "Escape") onCancel();
+        }} />
+      <div className="chat-edit-bar">
+        <span className="muted small">Sending restarts the thread from here</span>
+        <button className="ghost" onClick={onCancel}>Cancel</button>
+        <button className="ghost on" disabled={!value.trim()} onClick={() => onSend(value)}>Send</button>
+      </div>
+    </div>
+  );
+}
+
+function Thinking({ text, ms, live }: { text: string; ms?: number; live: boolean }) {
+  const [open, setOpen] = useState<boolean | null>(null);
+  const shown = open ?? live;
+  return (
+    <div className="chat-thinking">
+      <button className="ghost" onClick={() => setOpen(!shown)}>
+        <span className={`chev${shown ? " open" : ""}`}>›</span>
+        {live ? <span className="chat-pulse">Thinking…</span> : ms != null ? `Thought for ${Math.max(1, Math.round(ms / 1000))}s` : "Thought"}
+      </button>
+      {shown && <div className="chat-thinking-body">{text}</div>}
+    </div>
+  );
+}
+
+function ModelPicker({ providers, provider, model, onPick, onReload }: {
+  providers: Provider[]; provider: string; model: string; onPick: (p: string, m: string) => void; onReload: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const q = query.trim().toLowerCase();
+  const pick = (p: string, m: string) => { onPick(p, m); setOpen(false); setQuery(""); };
+  const name = providers.find((p) => p.id === provider)?.name.replace(/ \(.*\)$/, "") ?? provider;
+  return (
+    <span className="chat-picker">
+      <button className="ghost" title="Change model" onClick={() => setOpen(!open)}>{name} · {model || "pick a model"} <span className="chev down">›</span></button>
+      {open && <>
+        <div className="chat-backdrop" onClick={() => setOpen(false)} />
+        <div className="chat-popover" role="listbox">
+          <input autoFocus placeholder="Search or type a model ID…" value={query} onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") setOpen(false);
+              if (e.key === "Enter" && q) {
+                const hit = providers.filter((p) => p.configured).flatMap((p) => p.models.filter((m) => m.toLowerCase().includes(q)).map((m) => [p.id, m]))[0];
+                pick(...((hit ?? [provider, query.trim()]) as [string, string]));
+              }
+            }} />
+          <div className="chat-popover-list">
+            {providers.map((p) => {
+              const models = p.models.filter((m) => m.toLowerCase().includes(q));
+              const custom = p.configured && q && !p.models.some((m) => m.toLowerCase() === q);
+              if (q && !models.length && !custom) return null;
+              return (
+                <Fragment key={p.id}>
+                  <div className="chat-popover-group">{p.name}</div>
+                  {!p.configured && <div className="chat-popover-hint">{p.key ? `Add ${p.key} in Settings → Secrets` : "Not running"}</div>}
+                  {p.configured && models.map((m) =>
+                    <button key={m} className={p.id === provider && m === model ? "on" : ""} onClick={() => pick(p.id, m)}>{m}</button>)}
+                  {custom && <button onClick={() => pick(p.id, query.trim())}>Use “{query.trim()}”</button>}
+                </Fragment>
+              );
+            })}
+          </div>
+          <button className="chat-popover-foot" onClick={onReload}>Reload providers</button>
+        </div>
+      </>}
+    </span>
+  );
+}
+
+function Markdown({ text }: { text: string }) {
+  return <>{blocks(text).map((b, i) => {
+    switch (b.kind) {
+      case "code": return <CodeBlock key={i} lang={b.lang} text={b.text} />;
+      case "h": { const H = `h${Math.min(b.level + 2, 6)}` as "h3"; return <H key={i}><Inl text={b.text} /></H>; }
+      case "ul": return <ul key={i}>{b.items.map((x, j) => <li key={j}><Inl text={x} /></li>)}</ul>;
+      case "ol": return <ol key={i}>{b.items.map((x, j) => <li key={j}><Inl text={x} /></li>)}</ol>;
+      case "quote": return <blockquote key={i}><Inl text={b.text} /></blockquote>;
+      case "hr": return <hr key={i} />;
+      case "table": return <table key={i} className="chat-table"><thead><tr>{b.head.map((c, j) => <th key={j}><Inl text={c} /></th>)}</tr></thead>
+        <tbody>{b.rows.map((r, j) => <tr key={j}>{r.map((c, k) => <td key={k}><Inl text={c} /></td>)}</tr>)}</tbody></table>;
+      default: return <p key={i}><Inl text={b.text} /></p>;
+    }
+  })}</>;
+}
+
+function Inl({ text }: { text: string }) {
+  return <>{inline(text).map((x, i) => {
+    switch (x.t) {
+      case "code": return <code key={i}>{x.text}</code>;
+      case "b": return <strong key={i}>{x.text}</strong>;
+      case "i": return <em key={i}>{x.text}</em>;
+      case "a": return <a key={i} href={x.href} onClick={(e) => { e.preventDefault(); openUrl(x.href); }}>{x.text}</a>;
+      default: return <Fragment key={i}>{x.text}</Fragment>;
+    }
+  })}</>;
+}
+
+function CodeBlock({ lang, text }: { lang: string; text: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className="chat-code">
+      <div className="chat-code-head">
+        <span>{lang || "text"}</span>
+        <button className="ghost" onClick={() => { navigator.clipboard.writeText(text); setCopied(true); setTimeout(() => setCopied(false), 1200); }}>
+          {copied ? "Copied" : "Copy"}
+        </button>
+      </div>
+      <pre><code>{text}</code></pre>
+    </div>
+  );
+}
+
+function Icon({ d, fill }: { d: string; fill?: boolean }) {
+  return <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" fill={fill ? "currentColor" : "none"}
+    stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d={d} /></svg>;
+}

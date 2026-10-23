@@ -8,7 +8,7 @@ interface Repository {
 }
 interface SettingsData {
   profile: string; profiles: string[]; profile_from_env: boolean;
-  app_packages: ("coding" | "reviews")[];
+  app_packages: ("coding" | "reviews" | "chat")[];
   tracker: { kind: string; base_url: string; backlog_jql: string; jql: string; trigger_keyword: string };
   review_auto: boolean; repos: Repository[]; overrides: boolean;
   secrets: { key: string; configured: boolean }[];
@@ -16,6 +16,12 @@ interface SettingsData {
   package_errors: { id: string; error: string }[];
 }
 const changed = () => window.dispatchEvent(new Event("settings-changed"));
+
+const APP_PACKAGES = {
+  coding: ["Coding", "Send tickets to the team and follow implementation workflows."],
+  reviews: ["PR reviews", "Review GitHub, GitLab, and Bitbucket changes."],
+  chat: ["Chat", "Chat with Claude (subscriptions) or OpenAI-compatible providers (keys in Secrets)."],
+} as const;
 
 export default function Settings() {
   const [data, setData] = useState<SettingsData | null>(null);
@@ -141,9 +147,9 @@ export default function Settings() {
       {section === "packages" && <>
         <section className="card"><h3>App packages</h3>
           <p>Ticket tracking is always available. Enable the parts you use.</p>
-          {(["coding", "reviews"] as const).map((id) => <label className="settings-check" key={id}>
+          {(["coding", "reviews", "chat"] as const).map((id) => <label className="settings-check" key={id}>
             <input type="checkbox" checked={data.app_packages.includes(id)} onChange={(e) => patch({ app_packages: e.target.checked ? [...data.app_packages, id] : data.app_packages.filter((p) => p !== id) })} />
-            <span><b>{id === "coding" ? "Coding" : "PR reviews"}</b> — {id === "coding" ? "Send tickets to the team and follow implementation workflows." : "Review GitHub, GitLab, and Bitbucket changes."}</span>
+            <span><b>{APP_PACKAGES[id][0]}</b> — {APP_PACKAGES[id][1]}</span>
           </label>)}
           <label className="settings-check"><input type="checkbox" checked={data.review_auto} disabled={!data.app_packages.includes("reviews")} onChange={(e) => patch({ review_auto: e.target.checked })} /> Automatically start new review requests</label>
         </section>

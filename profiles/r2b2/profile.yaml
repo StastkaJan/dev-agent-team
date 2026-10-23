@@ -14,5 +14,6 @@ pr:
 app_packages:
 - reviews
 - coding
+- chat
 review:
   auto: false

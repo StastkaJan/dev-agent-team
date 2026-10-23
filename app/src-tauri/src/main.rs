@@ -523,6 +523,11 @@ fn open_url(app: AppHandle, url: String) -> Result<(), String> {
     app.opener().open_path(page.display().to_string(), None::<&str>).map_err(|e| e.to_string())
 }
 
+fn dat_bin(root: &std::path::Path) -> PathBuf {
+    ["target/release/dat", "target/debug/dat"].iter().map(|p| root.join(p))
+        .find(|p| p.exists()).unwrap_or_else(|| PathBuf::from("dat"))
+}
+
 /// Run the orchestrator CLI; it holds the tracker credentials, the app doesn't.
 async fn dat(args: Vec<String>) -> Result<String, String> {
     dat_input(args, None).await
@@ -530,13 +535,13 @@ async fn dat(args: Vec<String>) -> Result<String, String> {
 
 async fn dat_input(args: Vec<String>, input: Option<String>) -> Result<String, String> {
     let root = root();
-    let bin = ["target/release/dat", "target/debug/dat"].iter().map(|p| root.join(p))
-        .find(|p| p.exists()).unwrap_or_else(|| PathBuf::from("dat"));
+    let bin = dat_bin(&root);
+    let writes_settings = input.is_some() && args.first().is_some_and(|a| a == "settings");
     let out = tauri::async_runtime::spawn_blocking(move || {
         use std::io::Write;
         use std::process::{Command, Stdio};
         static SETTINGS_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = if input.is_some() { Some(SETTINGS_WRITE.lock().unwrap()) } else { None };
+        let _guard = if writes_settings { Some(SETTINGS_WRITE.lock().unwrap()) } else { None };
         let mut child = Command::new(bin).arg("--root").arg(root).args(args)
             .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
@@ -801,6 +806,52 @@ async fn start_ticket(key: String, package: Option<String>, subagents: Option<bo
 }
 
 #[tauri::command]
+async fn chat_providers() -> Result<Value, String> {
+    serde_json::from_str(&dat(vec!["chat".into(), "--providers".into()]).await?).map_err(|e| e.to_string())
+}
+
+/// Running chat: dat's PID and, for Claude, its container.
+static CHAT: std::sync::Mutex<Option<(u32, Option<String>)>> = std::sync::Mutex::new(None);
+
+/// Streams a chat reply's deltas to `on_event`; dat holds the tokens and API keys, the app doesn't.
+#[tauri::command]
+async fn chat(request: Value, on_event: tauri::ipc::Channel<Value>) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::io::{BufRead, Read, Write};
+        use std::process::{Command, Stdio};
+        let root = root();
+        let mut child = Command::new(dat_bin(&root)).arg("--root").arg(&root).arg("chat")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+        *CHAT.lock().unwrap() = Some((child.id(), None));
+        child.stdin.take().unwrap().write_all(request.to_string().as_bytes()).map_err(|e| e.to_string())?;
+        let mut done = Value::Null;
+        for line in std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
+            let Ok(e) = serde_json::from_str::<Value>(&line) else { continue };
+            match e["type"].as_str() {
+                Some("started") => *CHAT.lock().unwrap() = Some((child.id(), e["container"].as_str().map(String::from))),
+                Some("done") => done = e,
+                _ => { let _ = on_event.send(e); }
+            }
+        }
+        let mut err = String::new();
+        let _ = child.stderr.take().unwrap().read_to_string(&mut err);
+        let ok = child.wait().map_err(|e| e.to_string())?.success();
+        *CHAT.lock().unwrap() = None;
+        if ok { Ok(done) } else { Err(err.trim().trim_start_matches("Error: ").to_string()) }
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn chat_stop() {
+    if let Some((pid, container)) = CHAT.lock().unwrap().take() {
+        if let Some(c) = container {
+            let _ = std::process::Command::new("docker").args(["rm", "-f", &c]).output();
+        }
+        let _ = std::process::Command::new("kill").arg(pid.to_string()).output();
+    }
+}
+
+#[tauri::command]
 async fn app_packages() -> Result<Value, String> {
     serde_json::from_str(&dat(vec!["app-packages".into()]).await?).map_err(|e| e.to_string())
 }
@@ -877,7 +928,7 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
-        .invoke_handler(tauri::generate_handler![inbox, answer, issues, creds, issue_detail, refresh_creds, open_url, tickets, start_ticket, stop_action, job, review, submit_review, findings, ticket, log_ui_error, review_requests, start_review, packages, app_packages, settings, settings_action, cached, usage, usage_actions, usage_series, quota_series])
+        .invoke_handler(tauri::generate_handler![inbox, answer, issues, creds, issue_detail, refresh_creds, open_url, tickets, start_ticket, stop_action, job, review, submit_review, findings, ticket, log_ui_error, review_requests, start_review, packages, app_packages, chat, chat_stop, chat_providers, settings, settings_action, cached, usage, usage_actions, usage_series, quota_series])
         .setup(|app| {
             // Only the release build (pages embedded) may start at login; enabling
             // rewrites the entry to this binary. Dev builds need the vite server.

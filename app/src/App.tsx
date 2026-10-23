@@ -9,11 +9,12 @@ import Workflows from "./Workflows";
 import Usage from "./Usage";
 import Settings from "./Settings";
 import Credentials from "./Credentials";
+import Chat from "./Chat";
 import { ago, Link, ModelUsage, QuotaUsed } from "./util";
 
-type Tab = "tickets" | "reviews" | "inbox" | "workflows" | "usage" | "creds" | "settings";
+type Tab = "tickets" | "reviews" | "chat" | "inbox" | "workflows" | "usage" | "creds" | "settings";
 
-interface AppFeatures { tickets: boolean; coding: boolean; reviews: boolean }
+interface AppFeatures { tickets: boolean; coding: boolean; reviews: boolean; chat: boolean }
 
 export default function App() {
   const [features, setFeatures] = useState<AppFeatures | null>(null);
@@ -87,6 +88,9 @@ function Workspace({ features }: { features: AppFeatures }) {
         {features.reviews && <button className={tab === "reviews" ? "on" : ""} onClick={() => go("reviews")}>
           Reviews
         </button>}
+        {features.chat && <button className={tab === "chat" ? "on" : ""} onClick={() => go("chat")}>
+          Chat
+        </button>}
         {automation && <button className={tab === "inbox" ? "on" : ""} onClick={() => go("inbox")}>
           Inbox {inbox.length > 0 && <span className="badge">{inbox.length}</span>}
         </button>}
@@ -106,6 +110,7 @@ function Workspace({ features }: { features: AppFeatures }) {
         {shown === "settings" && <Settings />}
         {shown === "tickets" && <Tickets coding={features.coding} issues={issues} onOpenIssue={openIn} />}
         {shown === "reviews" && <Reviews issues={issues} onOpenIssue={openIn} />}
+        {features.chat && <div className="chat-host" hidden={shown !== "chat"}><Chat /></div>}
         {shown === "usage" && <Usage />}
         {shown === "workflows" && <Workflows issues={issues} onOpenIssue={openIn} />}
         {shown === "inbox" &&

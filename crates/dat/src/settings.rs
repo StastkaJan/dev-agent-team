@@ -15,6 +15,10 @@ const SECRET_KEYS: &[&str] = &[
     "JIRA_TOKEN",
 ];
 
+fn chat_keys() -> impl Iterator<Item = &'static &'static str> {
+    crate::chat::PROVIDERS.iter().map(|p| &p.3).filter(|k| !k.is_empty())
+}
+
 fn identifier(s: &str) -> bool {
     !s.is_empty()
         && s.bytes()
@@ -56,7 +60,7 @@ pub fn read(root: &Path) -> Result<Value> {
     ensure!(identifier(&name), "invalid profile name");
     let p = profile::load(root, &name)?;
     let env = config::secrets(root)?;
-    let mut keys: BTreeSet<String> = SECRET_KEYS.iter().map(|k| k.to_string()).collect();
+    let mut keys: BTreeSet<String> = SECRET_KEYS.iter().chain(chat_keys()).map(|k| k.to_string()).collect();
     keys.extend(
         env.keys()
             .filter(|k| k.starts_with("CLAUDE_TOKEN_"))
@@ -395,6 +399,7 @@ pub async fn apply(root: &Path, conn: &Connection, action: &str, input: Value) -
 fn save_secret(root: &Path, key: &str, value: &str) -> Result<()> {
     ensure!(
         SECRET_KEYS.contains(&key)
+            || chat_keys().any(|k| *k == key)
             || key
                 .strip_prefix("CLAUDE_TOKEN_")
                 .is_some_and(|s| !s.is_empty()

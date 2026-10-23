@@ -3,10 +3,10 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum AppPackage { Coding, Reviews }
+pub enum AppPackage { Coding, Reviews, Chat }
 
 pub fn defaults() -> Vec<AppPackage> {
-    vec![AppPackage::Coding, AppPackage::Reviews]
+    vec![AppPackage::Coding, AppPackage::Reviews, AppPackage::Chat]
 }
 
 #[derive(Serialize)]
@@ -14,6 +14,7 @@ pub struct Features {
     pub tickets: bool,
     pub coding: bool,
     pub reviews: bool,
+    pub chat: bool,
 }
 
 pub fn features(packages: &[AppPackage]) -> Features {
@@ -21,6 +22,7 @@ pub fn features(packages: &[AppPackage]) -> Features {
         tickets: true,
         coding: packages.contains(&AppPackage::Coding),
         reviews: packages.contains(&AppPackage::Reviews),
+        chat: packages.contains(&AppPackage::Chat),
     }
 }
 
@@ -37,6 +39,7 @@ mod tests {
         ] {
             let f = features(&packages);
             assert!(f.tickets);
+            assert_eq!(f.chat, packages.contains(&AppPackage::Chat));
             assert_eq!((f.coding, f.reviews), (coding, reviews));
         }
         assert!(serde_json::from_str::<Vec<AppPackage>>(r#"["unknown"]"#).is_err());

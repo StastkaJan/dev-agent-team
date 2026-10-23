@@ -10,6 +10,10 @@ output contracts, install constraints, versioning, and hosting. Resolve these pa
 from the repository root, not the current shell directory. For another hosting
 repository, use this checkout's CLI with `--root <hosting-checkout>`.
 
+A request for a new app feature/screen ("package to chat…") is a host `AppPackage`
+(`crates/dat/src/app_packages.rs` + Settings toggle + nav tab), not a bundle; build it
+as host code. Enabling it for a user also needs `config/local/<profile>/profile.yaml`.
+
 Determine the package ID, intended behavior, ticket/review capabilities, and model
 from the request and existing configuration. Ask only for decisions that cannot
 be inferred. If the request needs a new state machine, integration, or UI, explain

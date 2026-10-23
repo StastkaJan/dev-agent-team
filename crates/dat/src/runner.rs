@@ -46,7 +46,7 @@ fn mount(host: &Path, target: &str, mode: &str) -> [String; 2] {
 }
 
 /// Hardened container basics shared by agent jobs and credential probes.
-fn base_args(name: &str, uid_gid: &str, token_var: &str, proxy_key: &str) -> Vec<String> {
+pub(crate) fn base_args(name: &str, uid_gid: &str, token_var: &str, proxy_key: &str) -> Vec<String> {
     let mut args: Vec<String> = [
         "run", "--rm", "--init", "--name", &format!("dat-{name}"),
         "--user", uid_gid, "-e", "HOME=/tmp",
@@ -247,7 +247,7 @@ pub async fn probe(root: &Path, cred_id: &str, token: &(String, String), mut on_
     Ok(())
 }
 
-fn id(flag: &str) -> Result<String> {
+pub(crate) fn id(flag: &str) -> Result<String> {
     let o = std::process::Command::new("id").arg(flag).output()?;
     Ok(String::from_utf8(o.stdout)?.trim().to_string())
 }

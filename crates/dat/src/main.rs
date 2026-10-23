@@ -1,4 +1,5 @@
 mod app_packages;
+mod chat;
 mod settings;
 mod hosted_vcs;
 mod packages;
@@ -120,6 +121,12 @@ enum Cmd {
         /// Extra guidance passed to every agent of this run.
         #[arg(long)]
         instructions: Option<String>,
+    },
+    /// Stream a chat reply as JSON lines; request JSON on stdin ({provider, model, system, thinking, messages}).
+    Chat {
+        /// List chat providers and their models instead (JSON).
+        #[arg(long)]
+        providers: bool,
     },
     /// Open items waiting for you.
     Inbox,
@@ -287,6 +294,21 @@ async fn main() -> Result<()> {
             for r in rows {
                 let (key, state, repo, at) = r?;
                 println!("{key:<12} {state:<14} {:<22} {}s ago", repo.unwrap_or_default(), db::now() - at);
+            }
+        }
+        Cmd::Chat { providers } => {
+            if providers {
+                println!("{}", chat::providers(&root).await?);
+            } else {
+                // JSON lines: streamed deltas, then {"type": "done", ...}.
+                let mut out = chat::reply(&root, &conn, serde_json::from_reader(std::io::stdin())?, |e| {
+                    use std::io::Write;
+                    let mut stdout = std::io::stdout().lock();
+                    let _ = writeln!(stdout, "{e}");
+                    let _ = stdout.flush();
+                }).await?;
+                out["type"] = "done".into();
+                println!("{out}");
             }
         }
         Cmd::Inbox => {
