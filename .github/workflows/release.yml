@@ -62,5 +62,10 @@ jobs:
             bin=$(sed -n "s/.*exec '\([^']*\)'.*/\1/p" "$home/$f")
             test -x "$bin" || { echo "$f starts '$bin', which is not executable"; exit 1; }
           done
+      # A tag with a suffix (v0.1.0-alpha.1, v1.0.0-rc.2) is published as a pre-release.
       - name: Publish
-        run: gh release create "$GITHUB_REF_NAME" "$ASSET" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+        run: |
+          pre=()
+          if [[ $GITHUB_REF_NAME == *-* ]]; then pre=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" "$ASSET" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes "${pre[@]}"
