@@ -113,8 +113,11 @@ On Linux, `scripts/install-desktop.sh` does this for you: an app menu entry for
 restarts on failure. Logs: `journalctl --user -u dat-serve -f`. Restart after a
 rebuild: `systemctl --user restart dat-serve`. Remove both with `--uninstall`.
 
-After pulling new code: rebuild (step 1), quit the app from the tray, stop
-`dat serve` when no job is running, then start both again.
+To update, run `scripts/update.sh`. It pulls, rebuilds `dat` and the app,
+rebuilds the Docker images whose sources changed, waits until no job is running,
+then restarts the `dat-serve` service and the app. `--now` skips the wait
+(running jobs are interrupted). By hand: rebuild (step 1), quit the app from the
+tray, stop `dat serve` when no job is running, then start both again.
 
 ## 5. Daily work
 

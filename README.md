@@ -116,6 +116,7 @@ dat creds [--refresh]                 # credential pool and usage
 ```
 
 After rebuilding the app, quit it from the tray and start it again.
+`scripts/update.sh` does the whole update: pull, rebuild, restart (see the manual).
 
 Prebuilt Linux x86_64 binaries: each `v*` tag publishes
 `dev-agent-team-<tag>-linux-x86_64.tar.gz` on the GitHub release page (built on
