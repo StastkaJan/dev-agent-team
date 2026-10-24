@@ -86,6 +86,18 @@ enum Cmd {
         #[arg(long)]
         instructions: Option<String>,
     },
+    /// Hand a chat thread to the dev team as a ticket-less run; the conversation comes on stdin.
+    StartChat {
+        /// One-line title of the work.
+        #[arg(long)]
+        summary: String,
+        #[arg(long, default_value = "team")]
+        package: String,
+        #[arg(long)]
+        subagents: bool,
+        #[arg(long)]
+        instructions: Option<String>,
+    },
     /// Stop a ticket or PR review run (the runner cancels its current step).
     Stop { key: String },
     /// Internal Git credential-helper protocol (tokens go directly to Git).
@@ -274,6 +286,22 @@ async fn main() -> Result<()> {
             flow::enqueue_with_package(&conn, &issue, "manual", Some(selection), instructions.filter(|s| !s.trim().is_empty()))?;
             println!("{key} handed to the team; `dat serve` picks it up within seconds");
         }
+        Cmd::StartChat { summary, package, subagents, instructions } => {
+            let selection = packages::select(&root, &package, packages::Capability::Ticket, subagents)?;
+            let profile = profile::load(&root, &profile::active_name(&root))?;
+            anyhow::ensure!(profile.features().coding, "coding app package is disabled for this profile");
+            let mut conversation = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut conversation)?;
+            let issue = tracker::Issue {
+                key: format!("{}{}", flow::CHAT_PREFIX, db::now()),
+                summary,
+                description: format!("Agreed in a chat between the developer and an assistant; implement what the conversation settles on.\n\n{conversation}"),
+                labels: vec![], comments: vec![], url: String::new(), status: String::new(), priority: String::new(),
+                priority_rank: None, created: String::new(), updated: String::new(), due: String::new(),
+            };
+            flow::enqueue_with_package(&conn, &issue, "chat", Some(selection), instructions.filter(|s| !s.trim().is_empty()))?;
+            println!("{}", issue.key);
+        }
         Cmd::ReviewRequests => {
             let profile = profile::load(&root, &profile::active_name(&root))?;
             anyhow::ensure!(profile.features().reviews, "reviews app package is disabled for this profile");
@@ -398,6 +426,7 @@ async fn main() -> Result<()> {
                     token: &cred.token(&root)?,
                     model_override: model.as_deref(),
                     proxy_key: &runner::random_key()?,
+                    refs: &[],
                 };
                 let out = runner::run(&job, |sig| pool::apply(&mut state, sig, db::now())).await?;
                 db::save_cred_state(&conn, &state)?;

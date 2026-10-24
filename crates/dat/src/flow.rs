@@ -21,6 +21,8 @@ const MAX_GATE_FIXES: usize = 3;
 const MAX_PLANNING_ROUNDS: u32 = 4;
 const POLL_SECS: i64 = 300;
 const CI_CHECK_SECS: i64 = 60;
+/// Key prefix of runs started from a chat thread; they have no tracker ticket.
+pub const CHAT_PREFIX: &str = "CHAT-";
 pub(crate) const PR_CHECK_SECS: i64 = 600;
 /// No CI status at all after this long → repo has no CI for the branch.
 const NO_CI_AFTER_SECS: i64 = 1800;
@@ -34,6 +36,16 @@ impl std::fmt::Display for NoQuota {
     }
 }
 impl std::error::Error for NoQuota {}
+
+/// Job hit its turn limit; whatever it wrote is committed as a wip commit.
+#[derive(Debug)]
+pub struct OutOfTurns(String);
+impl std::fmt::Display for OutOfTurns {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{} ran out of turns; its work so far is committed", self.0)
+    }
+}
+impl std::error::Error for OutOfTurns {}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -290,11 +302,22 @@ impl App {
             agent.workspace = crate::config::Workspace { mode: "none".into(), ..Default::default() };
             agent.max_turns = 2;
         }
+        if let (Ok(repo), Some(obj)) = (self.repo(ctx), input.as_object_mut()) {
+            let c = &repo.commands;
+            if (c.setup_host.is_some() || c.setup.is_some()) && agent.workspace.mode == "rw" && !finalize {
+                obj.insert("dependencies".into(), json!("Your sandbox has no network, so you cannot install packages. \
+                    To add, remove or upgrade a dependency, edit the manifest (package.json / composer.json) and keep going; \
+                    do not stop as blocked for that. After your job the orchestrator installs dependencies on the host, \
+                    which updates the lockfile and node_modules/vendor, then runs the gates. If a gate fails, you get another \
+                    round with the new packages installed. Code against the new API as far as you can read it (e.g. from /refs)."));
+            }
+        }
         if let Ok(repo) = self.repo(ctx) {
             agent.workspace.readonly = agent.workspace.readonly.iter().map(|p| repo.expand(p)).collect();
             agent.workspace.writable = agent.workspace.writable.iter().map(|p| repo.expand(p)).collect();
         }
         let wt = ctx.worktree.clone();
+        let refs = if agent.workspace.mode == "none" { vec![] } else { runner::refs(&self.root, &self.profile).await };
         let writes = agent.workspace.mode == "rw" || !agent.workspace.writable.is_empty();
         let _permit = self.sem.acquire().await?;
         let job_id = format!("{key}-{role}-{}", &runner::random_key()?[..8]);
@@ -334,6 +357,7 @@ impl App {
                 token: &cred.token(&self.root)?,
                 model_override: None,
                 proxy_key: &runner::random_key()?,
+                refs: &refs,
             };
             let out = runner::run(&job, |sig| pool::apply(&mut state, sig, db::now())).await;
             drop(reservation);
@@ -383,6 +407,12 @@ impl App {
                             now, filled from that report.",
                         "final_report": out.text,
                     }), true)).await;
+                }
+                _ if out.max_turns && !finalize => {
+                    if let (Some(w), true) = (&wt, writes) {
+                        git::commit_all(w, &format!("wip({role}): ran out of turns"))?;
+                    }
+                    return Err(OutOfTurns(role.into()).into());
                 }
                 _ => bail!("{role} failed (timed_out={}): {}", out.timed_out, out.text.unwrap_or_default()),
             }
@@ -553,6 +583,15 @@ impl App {
             Err(e) if e.downcast_ref::<NoQuota>().is_some() => {
                 ctx.planning_rounds -= 1;
                 return Err(e);
+            }
+            // Big tasks outgrow one job: continue from the committed work in the next round.
+            Err(e) if e.downcast_ref::<OutOfTurns>().is_some() => {
+                self.event(key, "out_of_turns", json!({"role": "lead"}))?;
+                ctx.feedback.push("Your previous run ran out of turns before finishing. Its changes are committed \
+                    (see `git diff` against base_sha in /work). Do not redo them: continue the remaining work, \
+                    then return the structured output.".into());
+                self.save_ctx(key, ctx)?;
+                return Ok(IssueState::Planning);
             }
             result => result?,
         };
@@ -995,7 +1034,7 @@ impl App {
         let pr = ctx.pr.clone().context("pr")?;
         let vcs = Vcs::for_repo(&self.root, &repo)?;
         vcs.update_pr(&repo, &name, pr.id, ctx.pr_body.as_deref().unwrap_or_default(), false).await?;
-        if self.profile.tracker.comment_on_pr && !ctx.pr_commented {
+        if self.profile.tracker.comment_on_pr && !ctx.pr_commented && !key.starts_with(CHAT_PREFIX) {
             let text = profile::render(&self.profile.template(&self.root, "jira_comment.md")?, &[
                 ("pr_url", &pr.url), ("summary", ctx.plan.as_ref().and_then(|p| p["approach"].as_str()).unwrap_or("")),
             ]);

@@ -52,18 +52,38 @@ pub fn marker(wt: &Path) -> PathBuf {
     wt.with_extension("setup-done")
 }
 
-/// Manifests and lockfiles: setup reruns when they change (e.g. an agent added a dependency).
+/// Manifests and lockfiles at the top or one level down (e.g. `frontend_v2/`): setup reruns
+/// when they change (e.g. an agent added a dependency).
 fn deps_stamp(wt: &Path) -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    for f in ["package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "composer.json", "composer.lock"] {
-        std::fs::read(wt.join(f)).ok().hash(&mut h);
+    let mut dirs = vec![wt.to_path_buf()];
+    let mut subdirs: Vec<PathBuf> = std::fs::read_dir(wt).into_iter().flatten().flatten().map(|e| e.path())
+        .filter(|p| p.is_dir() && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.') || n == "node_modules" || n == "vendor"))
+        .collect();
+    subdirs.sort();
+    dirs.extend(subdirs);
+    for d in dirs {
+        for f in ["package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "composer.json", "composer.lock"] {
+            std::fs::read(d.join(f)).ok().hash(&mut h);
+        }
     }
     format!("{:x}", h.finish())
 }
 
-async fn run_host(wt: &Path, cmd: &str) -> Result<GateResult> {
-    let run = tokio::process::Command::new("sh").args(["-c", cmd]).current_dir(wt).kill_on_drop(true).output();
+/// The repo provider's token (Settings → Secrets, else the gh/glab login) as GITHUB_TOKEN /
+/// GITLAB_TOKEN, so host setup can reach private package registries with the app's login.
+fn provider_env(root: &Path, repo: &Repo) -> Option<(&'static str, String)> {
+    let (key, default) = match repo.vcs.as_str() { "github" => ("GITHUB_TOKEN", "github.com"), "gitlab" => ("GITLAB_TOKEN", "gitlab.com"), _ => return None };
+    let url = reqwest::Url::parse(&repo.api_url).ok();
+    let host = match url.as_ref().and_then(|u| u.host_str()) { Some("api.github.com") | None => default, Some(h) => h };
+    crate::config::provider_token(root, &repo.vcs, host).ok().flatten().map(|t| (key, t))
+}
+
+async fn run_host(root: &Path, repo: &Repo, wt: &Path, cmd: &str) -> Result<GateResult> {
+    let mut command = tokio::process::Command::new("sh");
+    if let Some((key, token)) = provider_env(root, repo) { command.env(key, token); }
+    let run = command.args(["-c", cmd]).current_dir(wt).kill_on_drop(true).output();
     let (ok, mut text) = match tokio::time::timeout(std::time::Duration::from_secs(900), run).await {
         Ok(out) => {
             let out = out?;
@@ -87,7 +107,7 @@ pub async fn setup(root: &Path, repo: &Repo, wt: &Path) -> Result<Option<GateRes
     }
     let mut r = None;
     if let Some(cmd) = &c.setup_host {
-        r = Some(run_host(wt, cmd).await?);
+        r = Some(run_host(root, repo, wt, cmd).await?);
     }
     if let (Some(cmd), true) = (&c.setup, r.as_ref().is_none_or(|r| r.ok)) {
         r = Some(run_cmd(root, repo, wt, "setup", cmd).await?);
@@ -145,5 +165,9 @@ mod tests {
         std::fs::write(wt.join("package-lock.json"), "{}").unwrap();
         assert!(tests(tmp.path(), &repo, &wt).await.unwrap().is_none());
         assert_eq!(runs(), 2);
+        std::fs::create_dir(wt.join("frontend")).unwrap();
+        std::fs::write(wt.join("frontend/package.json"), "{}").unwrap();
+        assert!(tests(tmp.path(), &repo, &wt).await.unwrap().is_none());
+        assert_eq!(runs(), 3);
     }
 }

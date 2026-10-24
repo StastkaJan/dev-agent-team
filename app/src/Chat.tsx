@@ -2,6 +2,7 @@ import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { blocks, inline } from "./markdown";
+import { StartButton } from "./Packages";
 
 interface Provider { id: string; name: string; configured: boolean; key?: string; models: string[] }
 interface Turn { role: "user" | "assistant"; content: string; thinking?: string; thoughtMs?: number; meta?: string }
@@ -31,6 +32,7 @@ export default function Chat() {
   const [draft, setDraft] = useState("");
   const [live, setLive] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [editing, setEditing] = useState<number | null>(null);
   const thread = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
@@ -107,7 +109,7 @@ export default function Chat() {
   const open = (t: Thread | null) => {
     if (live) return;
     stick.current = true;
-    setThreadId(t?.id ?? null); setTurns(t?.turns ?? []); setError(null); setEditing(null); input.current?.focus();
+    setThreadId(t?.id ?? null); setTurns(t?.turns ?? []); setError(null); setNotice(null); setEditing(null); input.current?.focus();
   };
   const remove = (id: string) => {
     setThreads((ts) => { const next = ts.filter((t) => t.id !== id); persist("threads", JSON.stringify(next)); return next; });
@@ -122,6 +124,12 @@ export default function Chat() {
         <button className={`ghost${system ? " on" : ""}`} title="System prompt" onClick={() => setShowSystem(!showSystem)}>
           System prompt{system && " ·"}
         </button>
+        {turns.length > 0 && !live && <StartButton capability="ticket" label="Build & PR" title={`Build: ${title}`}
+          onStart={async (selection) => {
+            const conversation = turns.map((t) => `## ${t.role === "user" ? "Developer" : "Assistant"}\n\n${t.content}`).join("\n\n");
+            const key = await invoke<string>("start_chat", { summary: title, conversation, ...selection });
+            setNotice(`${key} handed to the dev team; follow it in My tickets → Running; questions and the PR land in the Inbox.`);
+          }} />}
         <History threads={threads} current={threadId} disabled={live} onOpen={open} onRemove={remove} />
         <button className="ghost icon" title="New thread" disabled={live} onClick={() => open(null)}><Icon d="M8 3v10M3 8h10" /></button>
       </header>
@@ -152,6 +160,7 @@ export default function Chat() {
                 {i === turns.length - 1 && <button className="ghost icon" title="Regenerate" onClick={retry}><Icon d="M13 8a5 5 0 1 1-1.5-3.5M13 3v2.5h-2.5" /></button>}
               </div>}
             </div>)}
+        {notice && <div role="status" className="chat-notice">{notice}</div>}
         {error && <div role="alert" className="chat-error">
           <span>{error}</span>
           {!live && turns.length > 0 && <button className="ghost" onClick={retry}>Retry</button>}

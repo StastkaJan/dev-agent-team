@@ -25,6 +25,28 @@ pub fn default_branch(source: &Path) -> Result<String> {
     git(source, &["symbolic-ref", "--short", "HEAD"])
 }
 
+/// Git dir shared by a checkout and its worktrees (the repository itself when bare).
+pub fn common_dir(source: &Path) -> Result<std::path::PathBuf> {
+    Ok(git(source, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?.into())
+}
+
+/// Fetch every branch of `dir` into `origin/*`, at most every 10 minutes (FETCH_HEAD's
+/// mtime is the stamp). A failed fetch keeps the stale refs and waits for the next window.
+pub async fn fetch_all(dir: &Path) -> Result<()> {
+    let stamp = dir.join("FETCH_HEAD");
+    let fresh = std::fs::metadata(&stamp).and_then(|m| m.modified()).ok()
+        .and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() < 600);
+    if fresh { return Ok(()); }
+    let run = tokio::process::Command::new("git").arg("--git-dir").arg(dir)
+        .args(["fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*"])
+        .env("GIT_TERMINAL_PROMPT", "0").env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes").kill_on_drop(true).output();
+    let out = tokio::time::timeout(std::time::Duration::from_secs(120), run).await;
+    std::fs::File::options().create(true).append(true).open(&stamp)?.set_modified(std::time::SystemTime::now())?;
+    let out = out.context("git fetch timed out")??;
+    if !out.status.success() { bail!("git fetch: {}", String::from_utf8_lossy(&out.stderr).trim()); }
+    Ok(())
+}
+
 /// Create (or reuse) a worktree of `source` at `wt` on `branch`, from the
 /// freshly fetched base.
 pub fn prepare(source: &Path, wt: &Path, branch: &str, base: &str) -> Result<()> {

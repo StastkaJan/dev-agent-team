@@ -809,6 +809,14 @@ async fn start_ticket(key: String, package: Option<String>, subagents: Option<bo
 }
 
 #[tauri::command]
+async fn start_chat(summary: String, conversation: String, package: Option<String>, subagents: Option<bool>, instructions: Option<String>) -> Result<String, String> {
+    let mut args = vec!["start-chat".into(), "--summary".into(), summary, "--package".into(), package.unwrap_or_else(|| "team".into())];
+    if subagents == Some(true) { args.push("--subagents".into()); }
+    if let Some(text) = instructions.filter(|t| !t.trim().is_empty()) { args.extend(["--instructions".into(), text]); }
+    dat_input(args, Some(conversation)).await.map(|key| key.trim().to_string())
+}
+
+#[tauri::command]
 async fn chat_providers() -> Result<Value, String> {
     serde_json::from_str(&dat(vec!["chat".into(), "--providers".into()]).await?).map_err(|e| e.to_string())
 }
@@ -931,7 +939,7 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
-        .invoke_handler(tauri::generate_handler![inbox, answer, issues, creds, issue_detail, refresh_creds, open_url, tickets, start_ticket, stop_action, job, review, submit_review, findings, ticket, log_ui_error, review_requests, start_review, packages, app_packages, chat, chat_stop, chat_providers, settings, settings_action, cached, usage, usage_actions, usage_series, quota_series])
+        .invoke_handler(tauri::generate_handler![inbox, answer, issues, creds, issue_detail, refresh_creds, open_url, tickets, start_ticket, start_chat, stop_action, job, review, submit_review, findings, ticket, log_ui_error, review_requests, start_review, packages, app_packages, chat, chat_stop, chat_providers, settings, settings_action, cached, usage, usage_actions, usage_series, quota_series])
         .setup(|app| {
             // Only the release build (pages embedded) may start at login; enabling
             // rewrites the entry to this binary. Dev builds need the vite server.
