@@ -310,13 +310,12 @@ workers:
 - **Docs:** a MANUAL chapter on workers (setup, the app, moving runs), HOW_IT_WORKS, and this
   spec.
 
-## 11. Open points for review
-- **`--max-jobs` meaning.** It now covers laptop-local jobs only, with per-worker limits
-  separate. Alternatively, keep one global cap on top.
-- **Shallow `depth: 20`** is a guess. Agents use `git log`/`blame` on recent history; deeper
-  history could be fetched on demand later.
-- **One daemon serving several laptops** is allowed. Laptops can't see each other's ops,
-  because op ids are random, but they share the worker's box budget.
+## 11. Resolved review points
+- **`--max-jobs`** covers laptop-local jobs only. Each worker has its own limit (§4.4). There is no
+  global cap on top.
+- **Shallow `depth: 20`** is the default. Deeper history can be fetched on demand later.
+- **One daemon serving several laptops** is supported. Op ids are random, so laptops don't see
+  each other's ops, and they share the worker's box budget and job limit.
 
 ## 12. Follow-ups
 - Moving the PR review track and chat to workers.
