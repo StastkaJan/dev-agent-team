@@ -283,7 +283,15 @@ When any repo has a `stack:`, `dat doctor` checks:
 - The `dat/box` and `dat/egress` images exist.
 - `data/worktrees` is on a `nosuid,nodev` mount.
 - Each `preload_images` entry exists locally.
-- No `setup_host` is set on a repo that has a box.
+- No `setup_host` is set on a repo that has a box (the profile loader rejects it).
+
+For every profile, `dat doctor` also fails when the Docker server is older than 28 (isolated
+gateways are needed for agent jobs too). It warns, without failing, when:
+
+- a repo without a box sets `setup_host` (it runs on the host in the agent-edited worktree;
+  prefer `setup`, which runs in a container);
+- a `--subnet` in a box repo's `stack.prepare` overlaps the `dat-agents` network or an
+  existing `dat-box-*` network.
 
 ## 8. Testing
 

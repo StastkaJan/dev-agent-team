@@ -204,10 +204,12 @@ async fn main() -> Result<()> {
     let conn = db::open(&root.join("data/state.db"))?;
     match cli.cmd {
         Cmd::GitCredential { .. } | Cmd::PackageNew { .. } | Cmd::PackageCheck => unreachable!(),
-        // Fail fast on a Docker without isolated gateways, rather than once per job.
-        Cmd::Serve { max_jobs, model } => { runner::require_isolated_gateways()?; loop {
+        Cmd::Serve { max_jobs, model } => { loop {
             let profile = profile::load(&root, &profile::active_name(&root))?;
             let automation = profile.features().coding || profile.features().reviews;
+            // Fail fast on a Docker without isolated gateways, rather than once per job.
+            // Only automation starts agent containers.
+            if automation { runner::require_isolated_gateways()?; }
             let mut agents = if automation { config::load_agents(&root)? } else { Default::default() };
             if let Some(ref m) = model {
                 agents.values_mut().for_each(|a| a.model = m.clone());
@@ -280,8 +282,9 @@ async fn main() -> Result<()> {
                 StackCmd::Gate { repo, gate, worktree, key, base } => {
                     let r = profile.repos.get(&repo).with_context(|| format!("unknown repository {repo}"))?.clone();
                     anyhow::ensure!(r.stack.is_some(), "{repo} has no `stack:`");
-                    let wt = std::fs::canonicalize(&worktree)?;
+                    let wt = std::fs::canonicalize(&worktree).with_context(|| format!("worktree {}", worktree.display()))?;
                     let key = key.unwrap_or_else(|| wt.file_name().unwrap_or_default().to_string_lossy().into_owned());
+                    stack::check_key(&key)?;
                     let base = match base {
                         Some(b) => Some(b),
                         None => r.base_branch().ok().and_then(|b| git::merge_base(&wt, &b).ok()),
@@ -295,20 +298,18 @@ async fn main() -> Result<()> {
                         "green" => gates::green(&t).await?,
                         other => bail!("unknown gate {other}: setup, test or green"),
                     };
-                    let mut failed = false;
-                    for r in &results {
-                        println!("{} {}\n{}", r.name, if r.ok { "ok" } else { "FAILED" }, r.output);
-                        failed |= !r.ok;
-                    }
-                    if failed { std::process::exit(1); }
+                    let code = gates::report(&results, &mut std::io::stdout())?;
+                    if code != 0 { std::process::exit(code); }
                 }
                 StackCmd::Ls => {
-                    for b in stack::list()? {
-                        println!("{}\t{}\t{:.1} GiB\t{}\t{}", b.key, b.repo, b.memory as f64 / (1u64 << 30) as f64, b.volume,
-                            if b.running { "running" } else { "stopped" });
-                    }
+                    let boxes = stack::list()?;
+                    for b in &boxes { println!("{}", stack::ls_line(b)); }
+                    println!("{}", stack::budget_line(&boxes, &stack::limits(&profile.boxes)?));
                 }
-                StackCmd::Down { key } => stack::teardown(&root, &key).await?,
+                StackCmd::Down { key } => match stack::down(&root, &key).await {
+                    Ok(line) => println!("{line}"),
+                    Err(e) => { eprintln!("{e:#}"); std::process::exit(1); }
+                },
                 StackCmd::Images { repo } => {
                     let r = profile.repos.get(&repo).with_context(|| format!("unknown repository {repo}"))?;
                     let src = r.source_path().context("repository has no `source` checkout")?;
@@ -319,7 +320,7 @@ async fn main() -> Result<()> {
         Cmd::Doctor => {
             let checks = settings::doctor(&root)?;
             for c in &checks {
-                println!("{} {:<24} {}", if c["ok"] == true { "ok  " } else { "FIX " }, c["name"].as_str().unwrap_or_default(), c["detail"].as_str().unwrap_or_default());
+                println!("{} {:<24} {}", if c["ok"] != true { "FIX " } else if c["warn"] == true { "warn" } else { "ok  " }, c["name"].as_str().unwrap_or_default(), c["detail"].as_str().unwrap_or_default());
             }
             if checks.iter().any(|c| c["ok"] != true) { std::process::exit(1); }
         }

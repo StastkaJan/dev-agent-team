@@ -580,6 +580,11 @@ stack:
             let err = bad(&format!("vcs: local\nstack: {{dockerfile: Dockerfile, files: ['{magic}']}}"));
             assert!(err.contains("pathspec"), "{magic}: {err}");
         }
+        for ctx in ["../elsewhere", "_docker/../../x", "/etc", "/abs/context", ""] {
+            let err = bad(&format!("vcs: local\nstack: {{dockerfile: Dockerfile, preload_images: [{{image: i, context: '{ctx}'}}]}}"));
+            assert!(err.contains("preload_images"), "{ctx:?}: {err}");
+        }
+        serde_yaml::from_str::<Repo>("vcs: local\nstack: {dockerfile: Dockerfile, preload_images: [{image: i, context: _docker/app}]}").unwrap().check_stack().unwrap();
         assert!(bad("vcs: local\nstack: {dockerfile: Dockerfile, memory: lots}").contains("memory"));
         assert!(serde_yaml::from_str::<Repo>("vcs: local\nstack: {dockerfile: D, typo: 1}").is_err());
         let plain: Repo = serde_yaml::from_str("vcs: local").unwrap();

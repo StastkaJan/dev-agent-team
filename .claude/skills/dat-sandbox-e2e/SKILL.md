@@ -49,17 +49,56 @@ PR records `data/local/prs/calc/<id>.json`.
 
 ## Stack box
 Checks that a repo with `stack:` gets a box per run.
-1. Create `data/sandbox/calcstack`: a git repo (master) with a node test (`test.js`,
-   `node:test`) and a `docker-compose.yml`: service `app` (`node:24-alpine`,
-   `command: sleep infinity`, `volumes: [".:/work"]`, `working_dir: /work`) plus
-   `redis` (`redis:7-alpine`).
-2. Add a local repo `calcstack` to `config/local/e2e/repos.yaml` (`vcs: local`,
+1. `data/` is gitignored, so recreate the sandbox repo `data/sandbox/calcstack` if it is missing
+   (branch master, one commit; `test.js` really uses the stack: redis answers PING over TCP):
+```
+mkdir -p data/sandbox/calcstack && cd data/sandbox/calcstack && git init -q -b master
+cat > docker-compose.yml <<'EOF'
+services:
+  app:
+    image: node:24-alpine
+    command: sleep infinity
+    volumes:
+      - .:/work
+    working_dir: /work
+    depends_on:
+      - redis
+  redis:
+    image: redis:7-alpine
+EOF
+cat > test.js <<'EOF'
+const test = require('node:test');
+const assert = require('node:assert');
+const net = require('node:net');
+
+const add = (a, b) => a + b;
+
+test('add', () => assert.strictEqual(add(2, 3), 5));
+
+// The stack is really up: the redis service answers PING on the compose network.
+test('redis is reachable and answers PING', async () => {
+  const reply = await new Promise((resolve, reject) => {
+    const s = net.connect(6379, 'redis');
+    s.setTimeout(10000, () => { s.destroy(); reject(new Error('redis:6379 timed out')); });
+    s.on('error', reject);
+    s.on('connect', () => s.write('PING\r\n'));
+    s.on('data', (d) => { s.end(); resolve(d.toString()); });
+  });
+  assert.match(reply, /PONG/);
+});
+EOF
+git add . && git commit -q -m "chore: sandbox repo" && cd -
+```
+2. The repo `calcstack` is already in `profiles/e2e/repos.yaml` (`vcs: local`,
    `source: data/sandbox/calcstack`, `base: master`,
-   `stack: {compose: docker-compose.yml, service: app}`,
-   `commands: {test: "node --test"}`).
+   `stack: {compose: docker-compose.yml, service: app}`, `commands: {test: "node --test"}`).
 3. Needs Sysbox, `dat/box` and `data/worktrees` mounted `nosuid,nodev` (`dat doctor`).
-4. Ticket in `data/local/issues/` for `calcstack`, then `dat start` + serve with `--model haiku`.
-5. Expect a `box_up` event once the first gate runs, and `box_down` (box gone from
-   `dat stack ls`) when the run reaches `CI_WAIT`. Without serve, try
-   `dat stack gate calcstack test --worktree <dir>` and `dat stack down <key>`.
+4. Box only, no Claude credentials needed (the worktree must live under `data/worktrees`):
+   `git -C data/sandbox/calcstack worktree add --detach $PWD/data/worktrees/calcstack-1`, then
+   `DAT_PROFILE=e2e target/debug/dat stack gate calcstack test --worktree data/worktrees/calcstack-1`
+   (exit 0, the redis test passes) and `DAT_PROFILE=e2e target/debug/dat stack down calcstack-1`.
+   Afterwards remove the worktree and the cache volume `dat-boxcache-calcstack-0`.
+5. Full flow (costs money): a ticket in `data/local/issues/` for `calcstack`, then `dat start` +
+   serve with `--model haiku`. Expect a `box_up` event once the first gate runs, and `box_down`
+   (box gone from `dat stack ls`) when the run reaches `CI_WAIT`.
 For the full aym check run `scripts/box-acceptance.sh`.
