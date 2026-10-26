@@ -731,6 +731,27 @@ fn host_dirty(wt: &Path, uid: u32) -> Result<Option<String>> {
     Ok(None)
 }
 
+/// Removes the empty mount-point files Docker created for `files:`. Agents can rewrite the
+/// worktree, so nothing here follows a symlink: no component of `rel` may be one, and the
+/// parent must canonicalize to a path inside the worktree.
+fn remove_placeholders(wt: &Path, rels: &[String]) {
+    let Ok(root) = wt.canonicalize() else { return };
+    for rel in rels {
+        let rel = Path::new(rel);
+        if !rel.components().all(|c| matches!(c, std::path::Component::Normal(_))) { continue; }
+        let mut at = wt.to_path_buf();
+        let no_links = rel.components().all(|c| {
+            at.push(c);
+            std::fs::symlink_metadata(&at).is_ok_and(|m| !m.file_type().is_symlink())
+        });
+        let p = wt.join(rel);
+        let inside = p.parent().and_then(|d| d.canonicalize().ok()).is_some_and(|d| d.starts_with(&root));
+        if no_links && inside && std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file() && m.len() == 0) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
 /// What teardown needs to finish after the container is gone; lives in the box dir until the
 /// worktree has verified clean.
 fn write_state(dir: &Path, wt: &Path, proxy_key: &str, managed: bool) -> Result<()> {
@@ -797,10 +818,7 @@ async fn teardown_locked(root: &Path, key: &str) -> Result<()> {
     // before the host check, which would flag them.
     if let Ok(list) = std::fs::read_to_string(dir.join("placeholders.json")) {
         let rels: Vec<String> = serde_json::from_str(&list).unwrap_or_default();
-        for rel in rels {
-            let p = Path::new(&wt).join(rel);
-            if std::fs::metadata(&p).is_ok_and(|m| m.is_file() && m.len() == 0) { let _ = std::fs::remove_file(&p); }
-        }
+        remove_placeholders(Path::new(&wt), &rels);
     }
     // A vanished worktree is clean; mounting it would make dockerd create a root-owned dir.
     if Path::new(&wt).exists() {
@@ -1113,6 +1131,29 @@ mod tests {
         std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o4755)).unwrap();
         assert_eq!(host_dirty(dir.path(), unsafe_uid()).unwrap(), Some(bad.display().to_string()));
         assert!(host_dirty(dir.path(), unsafe_uid() + 1).unwrap().is_some(), "wrong owner is dirty");
+    }
+
+    #[test]
+    fn placeholder_cleanup_stays_inside_the_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (wt, outside) = (tmp.path().join("wt"), tmp.path().join("outside"));
+        std::fs::create_dir_all(wt.join("config")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(wt.join(".env"), "").unwrap();
+        std::fs::write(wt.join("config/local.neon"), "").unwrap();
+        std::fs::write(wt.join("kept"), "not empty").unwrap();
+        // An agent swapped a parent directory for a symlink to somewhere outside.
+        std::fs::write(outside.join("victim"), "").unwrap();
+        std::os::unix::fs::symlink(&outside, wt.join("linked")).unwrap();
+        // ... or the placeholder itself for a symlink to an empty file outside.
+        std::fs::write(outside.join("victim2"), "").unwrap();
+        std::os::unix::fs::symlink(outside.join("victim2"), wt.join("leaf.env")).unwrap();
+        let rels = [".env", "config/local.neon", "kept", "linked/victim", "leaf.env", "../outside/victim", "missing"].map(String::from);
+        remove_placeholders(&wt, &rels);
+        assert!(!wt.join(".env").exists() && !wt.join("config/local.neon").exists());
+        assert!(wt.join("kept").exists(), "non-empty file removed");
+        assert!(outside.join("victim").exists(), "followed a symlinked parent out of the worktree");
+        assert!(outside.join("victim2").exists() && wt.join("leaf.env").symlink_metadata().is_ok(), "followed a symlinked placeholder");
     }
 
     #[test]
