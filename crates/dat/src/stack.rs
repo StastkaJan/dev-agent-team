@@ -334,7 +334,11 @@ pub async fn exec(t: &Target, name: &str, cmd: &str) -> Result<GateResult> {
         return Ok(failed);
     }
     let (ok, text) = docker_async(&exec_args(&t.key, stack, cmd), EXEC_TIMEOUT).await?;
-    if let Some(left) = sweep(&t.key).await? {
+    let swept = sweep(&t.key).await;
+    if !matches!(swept, Ok(None)) {
+        let _ = std::fs::remove_file(box_dir(&t.root, &t.key).join("ready")); // next call rebuilds
+    }
+    if let Some(left) = swept? {
         bail!("sweep left {left} unfixed in {}; refusing to continue", t.wt.display());
     }
     Ok(GateResult { name: name.into(), ok, output: crate::gates::tail(&text) })
@@ -344,7 +348,8 @@ pub async fn exec(t: &Target, name: &str, cmd: &str) -> Result<GateResult> {
 async fn ensure(t: &Target) -> Result<Option<GateResult>> {
     let name = box_name(&t.key);
     let running = docker(&["inspect", "-f", "{{.State.Running}}", &name])?;
-    if String::from_utf8_lossy(&running.stdout).trim() == "true" {
+    // Reuse only a box whose setup finished and whose last sweep was clean.
+    if String::from_utf8_lossy(&running.stdout).trim() == "true" && box_dir(&t.root, &t.key).join("ready").exists() {
         return Ok(None);
     }
     if running.status.success() {
@@ -379,6 +384,7 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
             Admit::Volume(volume) => {
                 crate::runner::ensure_network(&t.root)?;
                 std::fs::create_dir_all(&dir)?;
+                let _ = std::fs::remove_file(dir.join("ready"));
                 std::fs::write(dir.join("override.yml"), override_yaml(&[]))?;
                 std::fs::write(dir.join("docker-config.json"), docker_config(&format!("http://{proxy_key}:x@dat-proxy:3128")))?;
                 std::fs::write(dir.join("placeholders.json"), serde_json::to_string(&files.iter().map(|(_, r)| r).collect::<Vec<_>>())?)?;
@@ -458,6 +464,7 @@ async fn setup_box(t: &Target, stack: &Stack, dir: &Path, phases: &mut Vec<(Stri
     if let Some(left) = sweep(key).await? {
         bail!("sweep left {left} unfixed");
     }
+    std::fs::write(dir.join("ready"), "")?; // last step: only now may exec reuse this box
     Ok(())
 }
 
@@ -514,13 +521,27 @@ async fn preload(t: &Target, entry: &PreloadImage) -> Result<Value> {
     }
 }
 
-/// Inner stack down, worktree swept back to the host user, box and its proxy key removed.
-/// A sweep that leaves files behind keeps the box (for the reaper's retry and for inspection).
+/// First file under `wt` not owned by `uid` or with setuid/setgid, as seen by the host user.
+/// A non-zero exit (e.g. a root-owned directory we cannot traverse) counts as dirty.
+fn host_dirty(wt: &Path, uid: u32) -> Result<Option<String>> {
+    let out = std::process::Command::new("find").arg(wt)
+        .args(["(", "!", "-user", &uid.to_string(), "-o", "-perm", "/6000", ")", "-print", "-quit"]).output()?;
+    let first = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !first.is_empty() { return Ok(Some(first)); }
+    if !out.status.success() {
+        return Ok(Some(format!("{} (host check failed: {})", wt.display(), String::from_utf8_lossy(&out.stderr).trim())));
+    }
+    Ok(None)
+}
+
+/// Inner stack down, box removed, then the worktree verified from the host (as the host user)
+/// and fixed by a one-shot container if needed. Dirty after that is an error for the user.
 pub async fn teardown(root: &Path, key: &str) -> Result<()> {
     let Some(info) = list()?.into_iter().find(|b| b.key == key) else {
         let _ = std::fs::remove_dir_all(box_dir(root, key));
         return Ok(());
     };
+    let (uid, gid) = ids()?;
     let mut usable = info.running;
     if !info.running {
         let _ = docker(&["start", &box_name(key)]);
@@ -530,22 +551,21 @@ pub async fn teardown(root: &Path, key: &str) -> Result<()> {
         }
     }
     if usable {
-        let _ = in_box(key, RESET_SCRIPT, Duration::from_secs(300)).await;
-        match sweep(key).await {
-            Ok(None) => {}
-            Ok(Some(left)) => bail!("sweep left {left} unfixed; keeping {} for inspection and retry", box_name(key)),
-            Err(e) => eprintln!("teardown {key}: sweep not verified, removing the box anyway: {e:#}"),
+        match in_box(key, RESET_SCRIPT, Duration::from_secs(300)).await {
+            Ok((true, _)) => {}
+            Ok((false, out)) => eprintln!("teardown {key}: reset failed: {}", out.trim()),
+            Err(e) => eprintln!("teardown {key}: reset failed: {e:#}"),
         }
+        let _ = in_box(key, &sweep_script(uid, gid), Duration::from_secs(300)).await;
     } else {
         eprintln!("teardown {key}: box could not be started, removing it without a sweep");
     }
     let wt = String::from_utf8_lossy(&docker(&["inspect", "-f", "{{range .Mounts}}{{if eq .Destination \"/work\"}}{{.Source}}{{end}}{{end}}", &box_name(key)])?.stdout).trim().to_string();
+    // Remove first: after this no box process can still write into the worktree.
     let out = docker(&["rm", "-f", &box_name(key)])?;
     anyhow::ensure!(out.status.success(), "docker rm {}: {}", box_name(key), String::from_utf8_lossy(&out.stderr).trim());
-    if !info.proxy_key.is_empty() {
-        let _ = std::fs::remove_file(root.join("data/proxy/allow").join(&info.proxy_key));
-    }
-    // Docker created empty root-owned mount points for `files:` in the worktree.
+    // Docker created empty root-owned mount points for `files:` in the worktree; drop them
+    // before the host check, which would flag them.
     let dir = box_dir(root, key);
     if let (false, Ok(list)) = (wt.is_empty(), std::fs::read_to_string(dir.join("placeholders.json"))) {
         let rels: Vec<String> = serde_json::from_str(&list).unwrap_or_default();
@@ -553,6 +573,26 @@ pub async fn teardown(root: &Path, key: &str) -> Result<()> {
             let p = Path::new(&wt).join(rel);
             if std::fs::metadata(&p).is_ok_and(|m| m.is_file() && m.len() == 0) { let _ = std::fs::remove_file(&p); }
         }
+    }
+    if wt.is_empty() {
+        eprintln!("teardown {key}: no /work mount found, worktree not verified");
+    } else {
+        let mut dirty = host_dirty(Path::new(&wt), uid)?;
+        if dirty.is_some() {
+            let fix: Vec<String> = ["run", "--rm", "--runtime=sysbox-runc", "--network", "none", "-v"].map(String::from).into_iter()
+                .chain([format!("{wt}:/work")])
+                .chain(["--entrypoint", "sh", BOX_IMAGE, "-c"].map(String::from))
+                .chain([sweep_script(uid, gid)]).collect();
+            let (ok, text) = docker_async(&fix, Duration::from_secs(600)).await?;
+            if !ok { eprintln!("teardown {key}: fixer failed: {}", text.trim()); }
+            dirty = host_dirty(Path::new(&wt), uid)?;
+        }
+        if let Some(bad) = dirty {
+            bail!("worktree {wt} still has root-owned or setuid files after teardown of {key}: {bad}");
+        }
+    }
+    if !info.proxy_key.is_empty() {
+        let _ = std::fs::remove_file(root.join("data/proxy/allow").join(&info.proxy_key));
     }
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
@@ -731,6 +771,19 @@ mod tests {
         assert_eq!(sweep_check_script(1000), "find /work -xdev \\( ! -user 1000 -o -perm /6000 \\) -print -quit");
     }
 
+    #[test]
+    fn host_dirty_flags_setuid_and_passes_plain_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("plain"), "x").unwrap();
+        assert_eq!(host_dirty(dir.path(), unsafe_uid()).unwrap(), None);
+        let bad = dir.path().join("suid");
+        std::fs::write(&bad, "x").unwrap();
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o4755)).unwrap();
+        assert_eq!(host_dirty(dir.path(), unsafe_uid()).unwrap(), Some(bad.display().to_string()));
+        assert!(host_dirty(dir.path(), unsafe_uid() + 1).unwrap().is_some(), "wrong owner is dirty");
+    }
+
     fn box_tests_enabled() -> bool {
         let runtimes = std::process::Command::new("docker").args(["info", "--format", "{{json .Runtimes}}"]).output();
         std::env::var("DAT_BOX_TESTS").as_deref() == Ok("1")
@@ -768,7 +821,19 @@ mod tests {
         assert_eq!(m.uid(), unsafe_uid());
         assert_eq!(m.mode() & 0o6000, 0, "setuid survived the sweep");
 
+        // A file planted behind exec's back (no sweep ran) must still end up host-owned, no setuid.
+        let planted = std::process::Command::new("docker")
+            .args(["exec", &box_name("STK-1"), "sh", "-c", "cp /bin/busybox /work/late && chmod 4755 /work/late"]).output().unwrap();
+        assert!(planted.status.success());
+        assert!(host_dirty(&wt, unsafe_uid()).unwrap().is_some());
+        let proxy_key = list().unwrap().into_iter().find(|b| b.key == "STK-1").unwrap().proxy_key;
+        assert!(root.join("data/proxy/allow").join(&proxy_key).exists());
+
         teardown(&root, "STK-1").await.unwrap();
+        let m = std::fs::metadata(wt.join("late")).unwrap();
+        assert_eq!(m.uid(), unsafe_uid());
+        assert_eq!(m.mode() & 0o6000, 0, "setuid survived teardown");
+        assert!(!root.join("data/proxy/allow").join(&proxy_key).exists());
         assert!(!list().unwrap().iter().any(|b| b.key == "STK-1"));
         assert!(!root.join("data/boxes/STK-1").exists());
     }
