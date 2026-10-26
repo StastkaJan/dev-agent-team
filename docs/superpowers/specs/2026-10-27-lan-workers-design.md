@@ -1,0 +1,325 @@
+# LAN workers: issue-track runs on other machines
+
+Status: draft for review, 2026-10-27. Tracking: #6. Builds on stack boxes (#7, PR #8).
+
+## 1. Goal
+
+A ticket's run, meaning its agent jobs, gates and stack box, can execute on another machine
+on the LAN (a "worker"). Meanwhile the laptop keeps the state machine, the SQLite DB, the
+tracker and VCS credentials, push and PR creation, and the app.
+
+A worker is a Linux PC with Docker, Sysbox, git, sshd and `dat`:
+- It needs **no clone of the project and no git or tracker credentials.** The laptop ships
+  code, `files:` and per-job Claude tokens over SSH.
+- It may be someone's everyday PC that dat doesn't own, so dat never runs `sudo` there.
+- It can sit on an unstable network: short drops must not cost work.
+
+Non-goals for v1:
+- the PR review track, chat and package authoring (they stay on the laptop);
+- workers outside the LAN or behind NAT (SSH reachability is assumed);
+- Windows and macOS workers;
+- resuming an agent job in the middle of a job.
+
+## 2. Decisions
+
+| Topic | Decision |
+|---|---|
+| Split | The laptop orchestrates. A run is pinned to one machine (laptop or worker) for its lifetime, until it migrates. |
+| Code structure | An `Executor` trait: `LocalExecutor` is today's code, and `RemoteExecutor` sends each call as an RPC. On the worker, `dat worker` runs the same `LocalExecutor`. |
+| Transport | SSH plus stdio RPC (JSON lines). Auth and encryption come from SSH keys and sshd. |
+| Network drops | A detached worker daemon owns the work. Ops are durable and idempotent, and the laptop resumes them after reconnecting. |
+| Code sync | git's smart protocol tunnelled through the RPC. Shallow first fetch, incremental after that, and the agent's commits are fetched back. No bundles and no worker credentials. |
+| `files:` | Shipped from the laptop with each box, mounted read-only, deleted at teardown. |
+| Host images | Built on the worker from its fetched git history at the run's base commit, labelled with the context tree hash. |
+| Placement | Automatic, by free capacity. Per-repo `run_on: local \| workers \| any`; `dat start --on <machine>` overrides. |
+| Worker loss | Wait (`WAITING_WORKER`), then migrate from the last synced commit. |
+| Configuration | Workers live in the laptop's local layer only. They can be edited in the app (Settings → Workers) or in the file, which the app can open externally. |
+| v1 scope | The issue track (`flow.rs`) only. |
+
+## 3. Architecture
+
+```
+laptop: dat serve ── flow.rs ── App::executor(run) ─┬─ LocalExecutor (runner, gates, stack, git)
+   DB, tracker, VCS, push, app                       └─ RemoteExecutor(worker)
+                                                          │ ssh <target> dat worker rpc   (stdio pipe)
+                                                          ▼
+                                    worker: dat worker daemon (unix socket) ── LocalExecutor
+                                            data/worker/ops/<id>/{status,events.jsonl,result}
+```
+
+### 3.1 The `Executor` trait
+These are the operations the issue track performs on the machine that owns a run. They
+replace the direct calls from `flow.rs` to `runner::run`, `gates::*`, `stack::*` and the
+worktree `git::*` functions.
+
+- `capacity() -> Capacity`: box budget (total, used), running boxes, free job slots, Docker
+  and Sysbox health, and per repo whether it's runnable (images available or buildable).
+- `sync_code(repo, wants)` / `fetch_commits(repo, key, since) -> sha`: §5.
+- `prepare_worktree(key, repo, branch, start)`, `restart(key, branch, base)`, `forget(key)`.
+- `agent_job(JobSpec) -> stream<Signal> + Outcome`. `JobSpec` holds the agent config, role
+  prompt, schema, input JSON, token (variable and value), proxy key and refs.
+- `gate(Target, kind: setup | tests | green) -> stream<box event> + Vec<GateResult>`.
+- git on the worktree: `head`, `diff(base, stat)`, `changed_files(base)`, `commit_all(msg)`,
+  `reset_to(sha)`, `squash(base, msg)`.
+- `sweep(key)`, `teardown(key)`, `reap(keep)`.
+
+The laptop-side `RemoteExecutor` writes incoming `Signal`s to its own
+`data/jobs/<id>/stream.jsonl` and applies `pool::apply` locally, so the app's live transcript
+and quota tracking work unchanged.
+
+Not in the trait, because they stay on the laptop: `git::push`, the PR and tracker calls,
+`ensure_source`, the DB, the inbox and credential selection.
+
+### 3.2 The run's record
+- `ctx.worker: Option<String>` is the worker name; `None` means the laptop. It's set at
+  placement (§6) and changed only by migration (§7).
+- `ctx.synced_sha` is the last agent checkpoint the laptop has fetched back.
+
+The app shows the machine in the run detail, and `dat status` and `dat stack ls` gain a machine
+column.
+
+## 4. RPC protocol
+
+### 4.1 Processes
+- **`dat worker daemon`.** Runs detached on the worker. It is started by `dat worker rpc` with
+  `setsid` if it isn't running, or as a systemd user unit (`dat worker setup` offers one). It
+  listens on `data/worker/daemon.sock` (mode 0600). One daemon serves all laptops that
+  connect.
+- **`dat worker rpc`.** A thin pipe between stdio and the daemon socket. The laptop starts it
+  with
+  `ssh -o BatchMode=yes -o ServerAliveInterval=10 -o ServerAliveCountMax=2 <target> dat worker rpc --root <root>`.
+  When SSH drops, only this pipe dies.
+- **Transport for tests.** `RemoteExecutor` takes a pluggable command. Tests use
+  `dat worker rpc --root <dir>` without SSH (§10).
+
+### 4.2 Messages (one JSON object per line)
+- **Handshake:** `{"op":"hello","version":N,"client":"<laptop id>"}` →
+  `{"ok":{"version":N,"worker":"<name>"}}`. A mismatch fails with "update dat on <worker>".
+- **Start:** `{"start":{"id":"<uuid>","op":"<name>","args":{…}}}`. The laptop generates the id.
+  Starting an id the daemon already knows is deduplicated, and the daemon answers with the
+  op's current state.
+- **Follow:** `{"follow":{"id":"<uuid>","from_seq":S}}` returns the stored events with
+  `seq ≥ S`, then streams new ones as `{"event":{"id":…,"seq":n,"data":{…}}}`, ending with
+  `{"result":{"id":…,"ok":…}}` or `{"result":{"id":…,"err":"…"}}`.
+- **Cancel:** `{"cancel":{"id":"<uuid>"}}` kills the op's containers or processes and marks it
+  cancelled.
+- **Ping:** `{"ping":n}` → `{"pong":n}`, every 10 s.
+- **Bulk data** (`files:` contents, git tunnel bytes) travels as
+  `{"chunk":{"id":…,"seq":n,"b64":"…"}}`, up to 1 MiB per chunk.
+
+### 4.3 Durability and resume
+- Every op lives in `data/worker/ops/<id>/`:
+  - `status`: running, done, failed or cancelled;
+  - `events.jsonl`: append-only, with sequence numbers;
+  - `result`.
+
+  Secret material (tokens, `files:` contents) is never written there; only names and sizes are.
+- **Reconnect.** After a missed pong or EOF, the laptop reconnects with backoff (1, 2, 4 … 30 s),
+  sends `hello`, then `follow` for every op it still awaits, using its last seen `seq`. On the
+  laptop, events are applied once per (op, seq), so `stream.jsonl` gets no gaps and no
+  duplicates.
+- **Laptop restart.** Op ids are stored in the run's ctx (`ctx.remote_op`), so a restarted
+  `dat serve` resumes following them.
+- **Worker cleanup.** An op no client has followed for 24 h is cancelled and marked abandoned.
+  Op dirs older than 7 days are deleted.
+- **Daemon restart.** Ops still running are failed with `WorkerRestarted`, and their containers
+  are removed by the box reaper and `runner`'s orphan cleanup. The laptop handles this like a
+  failed job and redoes it from the last checkpoint.
+
+### 4.4 Concurrency and limits
+One SSH connection per worker carries all ops. The worker enforces its own limits:
+- the box budget, from its own `boxes:` settings;
+- its own `jobs:` limit, set by the laptop's worker entry but capped by the worker's local
+  config.
+
+`start` answers `busy` when the worker is out of slots, and the laptop's scheduler waits. The
+laptop's `--max-jobs` now limits laptop-local jobs only.
+
+## 5. Code sync
+
+- **Worker storage.** One shallow bare repo per repository: `data/repos/remote/<repo>.git`. It
+  is filled only through the tunnel.
+- **Laptop → worker** (`sync_code`). The worker runs
+  `git fetch --depth=<depth> --update-shallow ext::"dat worker relay <op>"` for the base commit,
+  the run's start point, and the existing PR branch if the run continues a PR. The relay pipes
+  git's protocol over RPC chunks to `git upload-pack <source>` on the laptop.
+  - **The first fetch** is shallow; `depth` defaults to 20, and the repo's `stack.history_depth`
+    can override it.
+  - **Later runs** send only the objects the worker lacks; git negotiates them.
+  - **A base older than the shallow boundary** makes the worker deepen just enough
+    (`--deepen`).
+- **Worker → laptop** (`fetch_commits`). After every agent checkpoint (`commit_all`), the
+  laptop runs `git fetch ext::"…" refs/heads/<run branch>:refs/dat/<key>` against
+  `git upload-pack` on the worker, through the same tunnel.
+  - **Only the run's branch** is fetched, so a worker can't change any other ref on the laptop.
+  - **After the fetch** the laptop sets `ctx.synced_sha`.
+  - **Push and PR creation** use the laptop's `refs/dat/<key>`.
+- **Failures.** A dropped transfer is simply retried: git discards partial packs and
+  renegotiates. `git fsck --connectivity-only` runs on the fetched tip before
+  `synced_sha` moves.
+- **Requirements:** `git` on the worker (doctor checks it). There are no credentials on the
+  worker, and it never contacts a forge itself.
+
+## 6. Images and `files:` on workers
+
+### 6.1 `files:`
+- **Resolved on the laptop.** When `ensure` needs a new box on a worker, the laptop resolves
+  `files:` from its own source checkout. All of today's rules apply: matches must be
+  gitignored in the source and in the run's branch, must be regular files, at most 50 per
+  pattern, and no magic pathspecs.
+- **Sent with the box op.** The contents travel as chunks in the `ensure` op. The worker
+  writes them to `data/boxes/<key>/files/` (dir 0700, files 0600) and mounts each one
+  read-only, at its worktree path, into the box only. They are deleted at teardown.
+
+### 6.2 Host images
+- **A `preload_images` entry with a `context`:**
+  1. The worker looks for an image labelled `dat.context=<tree hash of the context at the run's
+     base commit>`. If there is one, it's used.
+  2. Otherwise the worker builds one from its bare repo, outside any box:
+     `git archive <base> <context>` plus the shipped `files:` that live under the context
+     (e.g. aym's `_docker/app/injector.sh`), piped to
+     `docker build --label dat.context=<tree> --build-arg … -t <image> -`.
+- **Never from the branch.** Builds always use the **base** commit, never the agent's branch.
+  A branch-changed context still builds inside the box, exactly as today, so agent-written
+  Dockerfiles never run on the worker host.
+- **Disk.** Per image, only the newest three `dat.context` versions are kept.
+- **A plain entry** (no `context`) can't be built automatically. Capacity reports the repo as
+  not runnable on that worker until the image exists, and doctor says so.
+- **Box image.** `dat/box`, `dat/egress` and `dat/proxy` are built on the worker by
+  `dat worker setup` (§9).
+
+## 7. Placement and capacity
+
+### 7.1 Configuration (laptop, local layer only)
+```yaml
+# config/local/<profile>/profile.yaml
+workers:
+  desk-pc:
+    ssh: mrc@desk-pc.lan        # user@host[:port]
+    root: ~/dat-worker          # dat root on the worker
+    jobs: 3                     # agent jobs at once on that worker
+    drain: false                # true = no new runs; existing runs finish
+```
+- **The local layer only.** `workers` is refused in the team profile layer: profile load fails
+  with "workers belong in config/local/…".
+- **Per repo:** `run_on: local | workers | any`, default `any`. It is allowed in the team
+  profile, because it holds no machine names.
+
+### 7.2 Placing a run
+- **When.** A run is placed the first time it needs a machine: worktree creation in
+  Planning.
+- **Candidates:**
+  - machines allowed by `run_on` or `dat start --on <machine>`;
+  - only workers that are reachable, healthy and runnable for the repo;
+  - `drain: true` workers are excluded.
+- **Order.** Candidates are ordered by free box memory (stack repos) or free job slots
+  (others), then by fewest running runs. The laptop is a candidate under `local | any` and
+  is used when no worker qualifies.
+- **When nothing fits,** the run waits as today, with `box_waiting` or the job semaphore,
+  re-placing every minute.
+- **A pure function.** `place(run_on, override, capacities) -> Choice` emits a `placed` event
+  with the machine and the reason.
+
+### 7.3 Workers in the app (Settings → Workers)
+- **A table with one row per worker:**
+  - name, SSH target, root, jobs, drain;
+  - live status from `dat worker status --json`, refreshed every 30 s while the tab is open:
+    reachable (with round-trip time), dat version, Docker, Sysbox, box budget (used/total),
+    running boxes and jobs, and which repos are runnable.
+- **Edit in place.**
+  - Rows can be added, edited and removed inline.
+  - Validation: the name is a valid key; `ssh` matches `user@host[:port]`; the root is
+    absolute or `~/…`; jobs ≥ 1.
+  - Saving goes through `dat settings workers-save` (JSON on stdin), which writes only the
+    local layer. `dat serve` reloads through its config hash.
+  - If the file changed on disk since the form loaded, saving is refused with "changed outside
+    the app — reload".
+- **Per-row actions:**
+  - **Test connection** runs `dat worker check <name>`: SSH, the handshake, and the worker
+    doctor, with the results inline.
+  - **Set up** runs `dat worker setup <name>` (§9), streaming into a panel.
+  - **Drain/Undrain.**
+- **Open config file** opens `config/local/<profile>/profile.yaml` with the system editor
+  (the Tauri opener's `open_path`), for anything the form doesn't cover.
+- **The CLI matches:** `dat worker list | add | rm | check | setup | drain | status`.
+
+## 8. Worker loss and migration
+
+- **Reconnects are invisible.** The run stays attached through reconnects (§4.3).
+- **After `worker_timeout`** (default 15 min) without a connection, the run goes to the new
+  state `WAITING_WORKER`. It shows in the app and inbox as information, not an escalation.
+- **Migration.** After `migrate_after` (default 0 extra minutes), the run migrates:
+  1. **Place.** It is placed again (§7.2), excluding the lost worker.
+  2. **Reset.** The new machine syncs code (§5) and creates the worktree at `ctx.synced_sha`.
+     Work after that commit is redone; at most one agent job is lost. The old box isn't reused:
+     so the new machine builds a fresh box.
+  3. **Record.** `ctx.worker` changes, and a `migrated` event records from, to and synced_sha.
+- **Old worker returns.** The laptop cancels the run's ops there and sends `forget(key)`
+  (teardown plus worktree removal). The laptop's `refs/dat/<key>` is the only truth.
+- **No machine has room.** The run stays in `WAITING_WORKER` and escalates after 2 h.
+- **Manual moves.** `dat run move <key> --on <machine>` and `--local` move a run on demand,
+  for example before shutting a worker down. Both use the same migration path, and the old
+  worker is cleaned up immediately.
+
+## 9. Worker setup and doctor
+
+- **What a worker needs:**
+  - Linux, Docker ≥ 28, Sysbox, git and sshd, with the laptop's key in `authorized_keys`;
+  - `dat` at the laptop's version;
+  - a worker root with `data/worktrees` on a `nosuid,nodev` mount.
+- **`dat worker setup <name>`**, run on the laptop over SSH. It is idempotent:
+  - **Checks** every requirement and prints the exact fix: the Sysbox install hint, the mount
+    plus fstab line, `usermod -aG docker`. **dat never runs `sudo` there.**
+  - **Copies the laptop's `dat` binary** when the worker's version differs (same architecture
+    only, otherwise it prints how to install it).
+  - **Builds `dat/box`, `dat/egress` and `dat/proxy`** on the worker. Their Dockerfiles and
+    build contexts are shipped over RPC.
+  - **Starts the daemon,** and offers a systemd user unit.
+- **Worker-side settings.** `<root>/config/local/worker/profile.yaml` holds `boxes:` (budget,
+  max) and `jobs_max`. The worker's owner decides how much of their PC dat may use, and the
+  laptop can't raise it.
+- **The laptop's `dat doctor`** gains a Workers section: per worker, whether it is reachable,
+  its version, its health, and which repos are runnable.
+
+## 10. Testing
+
+- **Unit:**
+  - the RPC codec: framing, chunks, seq ordering, idempotent `start`, resume from `seq`,
+    version mismatch;
+  - `place()` over capacities and `run_on`;
+  - the migration decision;
+  - workers config validation, and the refusal in the team layer;
+  - `files:` shipping, with no contents written to op logs;
+  - the git tunnel's ref restriction (only the run branch accepted).
+- **Loopback e2e, on one machine, no SSH:**
+  - The `RemoteExecutor` command is `dat worker rpc --root <tmp worker root>`.
+  - A full issue-track run on the e2e sandbox: a calcstack box on the "worker", commits fetched
+    back, a push to the local VCS from the laptop root.
+  - **Fault injection:**
+    - kill the pipe mid-agent-job → resume, with no duplicate `stream.jsonl` lines;
+    - kill the daemon → the job is redone from the checkpoint;
+    - block reconnects longer than `worker_timeout` → `WAITING_WORKER` → migration to local.
+- **Flaky network:** a relay that drops the connection every N seconds during a run; the run
+  must still reach PR_DRAFT.
+- **A real LAN run:** a second PC running aym in `network: open` (recipe from PR #8).
+  Acceptance:
+  - the run reaches PR_DRAFT, with agent jobs and gates on the worker and the push from the
+    laptop;
+  - the worker has no clone of aym and no git credentials;
+  - `dat worker status` shows the box during the run.
+- **Docs:** a MANUAL chapter on workers (setup, the app, moving runs), HOW_IT_WORKS, and this
+  spec.
+
+## 11. Open points for review
+- **`--max-jobs` meaning.** It now covers laptop-local jobs only, with per-worker limits
+  separate. Alternatively, keep one global cap on top.
+- **Shallow `depth: 20`** is a guess. Agents use `git log`/`blame` on recent history; deeper
+  history could be fetched on demand later.
+- **One daemon serving several laptops** is allowed. Laptops can't see each other's ops,
+  because op ids are random, but they share the worker's box budget.
+
+## 12. Follow-ups
+- Moving the PR review track and chat to workers.
+- Resuming an agent job mid-job, with a checkpoint inside a Claude session.
+- Workers behind NAT or off the LAN: a relay, or the worker dialling the laptop.
+- macOS workers (Lima VM backend).
