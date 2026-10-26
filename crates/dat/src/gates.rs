@@ -9,6 +9,13 @@ use std::path::{Path, PathBuf};
 pub(crate) const REGISTRIES: &[&str] = &["registry.npmjs.org", "registry.yarnpkg.com", "repo.packagist.org"];
 const OUTPUT_TAIL: usize = 6000;
 
+/// Last OUTPUT_TAIL bytes, on a char boundary: what agents get on failure.
+pub(crate) fn tail(text: &str) -> String {
+    let start = text.len().saturating_sub(OUTPUT_TAIL);
+    let start = (start..text.len()).find(|i| text.is_char_boundary(*i)).unwrap_or(text.len());
+    text[start..].to_string()
+}
+
 #[derive(Debug)]
 pub struct GateResult {
     pub name: String,
@@ -42,9 +49,7 @@ async fn run_cmd(root: &Path, repo: &Repo, wt: &Path, name: &str, cmd: &str) -> 
     let out = out?;
     let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&out.stderr));
-    let start = text.len().saturating_sub(OUTPUT_TAIL);
-    let start = (start..text.len()).find(|i| text.is_char_boundary(*i)).unwrap_or(text.len());
-    Ok(GateResult { name: name.into(), ok: out.status.success(), output: text[start..].to_string() })
+    Ok(GateResult { name: name.into(), ok: out.status.success(), output: tail(&text) })
 }
 
 /// Marker next to the worktree (outside the repo tree); holds the dependency stamp.
@@ -84,16 +89,14 @@ async fn run_host(root: &Path, repo: &Repo, wt: &Path, cmd: &str) -> Result<Gate
     let mut command = tokio::process::Command::new("sh");
     if let Some((key, token)) = provider_env(root, repo) { command.env(key, token); }
     let run = command.args(["-c", cmd]).current_dir(wt).kill_on_drop(true).output();
-    let (ok, mut text) = match tokio::time::timeout(std::time::Duration::from_secs(900), run).await {
+    let (ok, text) = match tokio::time::timeout(std::time::Duration::from_secs(900), run).await {
         Ok(out) => {
             let out = out?;
             (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
         }
         Err(_) => (false, "timed out after 900 s".into()),
     };
-    let start = (text.len().saturating_sub(OUTPUT_TAIL)..text.len()).find(|i| text.is_char_boundary(*i)).unwrap_or(0);
-    text.drain(..start);
-    Ok(GateResult { name: "setup_host".into(), ok, output: text })
+    Ok(GateResult { name: "setup_host".into(), ok, output: tail(&text) })
 }
 
 /// Install dependencies when the worktree is new or its manifests changed.

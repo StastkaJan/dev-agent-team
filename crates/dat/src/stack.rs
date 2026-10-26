@@ -1,9 +1,13 @@
 //! Per-run Sysbox boxes for repos with a `stack:` (docs/superpowers/specs/2026-10-26-stack-boxes-design.md).
 //! No database: box state lives in Docker labels, so the same code can run on a LAN worker.
 
+use crate::gates::GateResult;
 use crate::profile::{PreloadImage, Repo, Stack};
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub const BOX_IMAGE: &str = "dat/box";
 /// Sysbox fakes these; ClickHouse (and others) abort on the empty sensor files.
@@ -217,7 +221,6 @@ pub fn mount_ok(dir: &Path) -> anyhow::Result<bool> {
 /// a regular file the source ignores and the run's branch still ignores: it's mounted over
 /// the worktree path inside the box, and must never be committed.
 pub fn resolve_files(source: &Path, wt: &Path, patterns: &[String]) -> anyhow::Result<Vec<(PathBuf, String)>> {
-    use anyhow::Context;
     anyhow::ensure!(patterns.is_empty() || source.join(".git").exists(), "`files:` needs a working checkout as `source` ({})", source.display());
     let mut out: Vec<(PathBuf, String)> = Vec::new();
     for pat in patterns {
@@ -252,6 +255,320 @@ pub fn sweep_check_script(uid: u32) -> String {
 /// Inner daemon back to images only: no containers, volumes or networks from a previous run.
 /// Chained with `&&` so the first failing step becomes the exit status.
 pub const RESET_SCRIPT: &str = "c=$(docker ps -aq) && { [ -z \"$c\" ] || docker rm -f $c >/dev/null; } && docker volume prune -af >/dev/null && docker network prune -f >/dev/null";
+
+pub type Sink = std::sync::Arc<dyn Fn(&str, Value) + Send + Sync>;
+
+pub fn noop_sink() -> Sink {
+    std::sync::Arc::new(|_, _| {})
+}
+
+/// Everything `stack.rs` needs for one run; owned, so it can travel to a worker later (#6).
+#[derive(Clone)]
+pub struct Target {
+    pub root: PathBuf,
+    pub key: String,
+    pub repo_name: String,
+    pub repo: Repo,
+    pub wt: PathBuf,
+    pub base_sha: Option<String>,
+    pub boxes: crate::profile::Boxes,
+    /// `serve` runs: the reaper may remove the box. `dat stack gate`: only `dat stack down`.
+    pub managed: bool,
+    /// Run events (box_up, box_waiting); the caller decides where they go.
+    pub sink: Sink,
+}
+
+const EXEC_TIMEOUT: Duration = Duration::from_secs(3600);
+const WAIT_LIMIT: Duration = Duration::from_secs(2 * 3600);
+
+fn docker(args: &[&str]) -> Result<std::process::Output> {
+    Ok(std::process::Command::new("docker").args(args).output()?)
+}
+
+async fn docker_async(args: &[String], timeout: Duration) -> Result<(bool, String)> {
+    let run = tokio::process::Command::new("docker").args(args).kill_on_drop(true).output();
+    match tokio::time::timeout(timeout, run).await {
+        Ok(out) => {
+            let out = out?;
+            Ok((out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)))
+        }
+        Err(_) => Ok((false, format!("timed out after {} s", timeout.as_secs()))),
+    }
+}
+
+/// `docker exec <box> sh -c <script>` as box root, in /work.
+async fn in_box(key: &str, script: &str, timeout: Duration) -> Result<(bool, String)> {
+    docker_async(&["exec".into(), "-w".into(), "/work".into(), box_name(key), "sh".into(), "-c".into(), script.into()], timeout).await
+}
+
+pub fn list() -> Result<Vec<BoxInfo>> {
+    let out = docker(&["ps", "-a", "--filter", "label=dat.box", "--format", PS_FORMAT])?;
+    anyhow::ensure!(out.status.success(), "docker ps: {}", String::from_utf8_lossy(&out.stderr).trim());
+    Ok(parse_ps(&String::from_utf8_lossy(&out.stdout)))
+}
+
+fn ids() -> Result<(u32, u32)> {
+    let id = |f: &str| -> Result<u32> { Ok(String::from_utf8(std::process::Command::new("id").arg(f).output()?.stdout)?.trim().parse()?) };
+    Ok((id("-u")?, id("-g")?))
+}
+
+fn box_dir(root: &Path, key: &str) -> PathBuf {
+    root.join("data/boxes").join(key)
+}
+
+/// Sweeps /work back to the host user, then checks. `Ok(Some(path))` is a file the sweep left
+/// behind; `Err` means the check itself could not run (host-safety: unverified is not clean).
+async fn sweep(key: &str) -> Result<Option<String>> {
+    let (uid, gid) = ids()?;
+    in_box(key, &sweep_script(uid, gid), Duration::from_secs(300)).await?;
+    let (ok, out) = in_box(key, &sweep_check_script(uid), Duration::from_secs(120)).await?;
+    anyhow::ensure!(ok, "sweep check could not run in {}: {}", box_name(key), out.trim());
+    let left = out.trim();
+    Ok((!left.is_empty()).then(|| left.to_string()))
+}
+
+/// Runs one gate command in the run's box, creating the box first if needed.
+pub async fn exec(t: &Target, name: &str, cmd: &str) -> Result<GateResult> {
+    let stack = t.repo.stack.as_ref().context("repository has no stack")?;
+    if let Some(failed) = ensure(t).await? {
+        return Ok(failed);
+    }
+    let (ok, text) = docker_async(&exec_args(&t.key, stack, cmd), EXEC_TIMEOUT).await?;
+    if let Some(left) = sweep(&t.key).await? {
+        bail!("sweep left {left} unfixed in {}; refusing to continue", t.wt.display());
+    }
+    Ok(GateResult { name: name.into(), ok, output: crate::gates::tail(&text) })
+}
+
+/// Box up and healthy. `Some(result)` is a failed box setup, reported as gate `box`.
+async fn ensure(t: &Target) -> Result<Option<GateResult>> {
+    let name = box_name(&t.key);
+    let running = docker(&["inspect", "-f", "{{.State.Running}}", &name])?;
+    if String::from_utf8_lossy(&running.stdout).trim() == "true" {
+        return Ok(None);
+    }
+    if running.status.success() {
+        teardown(&t.root, &t.key).await?; // stopped or half-built: start clean
+    }
+    let stack = t.repo.stack.as_ref().context("repository has no stack")?;
+    let worktrees = t.wt.parent().context("worktree parent")?;
+    anyhow::ensure!(mount_ok(worktrees)?, "{}", MOUNT_FIX.replace("<dir>", &worktrees.display().to_string()));
+    let files = match t.repo.source_path() {
+        Some(src) => resolve_files(&src, &t.wt, &stack.files)?,
+        None if stack.files.is_empty() => vec![],
+        None => bail!("`files:` needs the repository's `source` checkout"),
+    };
+    let memory = crate::profile::parse_bytes(&stack.memory)?;
+    let limits = limits(&t.boxes)?;
+    let dir = box_dir(&t.root, &t.key);
+    let started = Instant::now();
+    let mut waited = false;
+    let proxy_key = crate::runner::random_key()?;
+    // Admission and `docker run` under one lock, so two runs can't lease one volume.
+    loop {
+        std::fs::create_dir_all(t.root.join("data/boxes"))?;
+        let lock = std::fs::File::create(t.root.join("data/boxes/.admit.lock"))?;
+        lock.lock()?;
+        match admit(&list()?, &t.repo_name, stack, memory, &limits) {
+            Admit::Wait(reason) => {
+                drop(lock);
+                if !waited { (t.sink)("box_waiting", json!({"reason": reason})); waited = true; }
+                anyhow::ensure!(started.elapsed() < WAIT_LIMIT, "no box capacity for 2 hours: {reason}");
+                tokio::time::sleep(Duration::from_secs(15)).await;
+            }
+            Admit::Volume(volume) => {
+                crate::runner::ensure_network(&t.root)?;
+                std::fs::create_dir_all(&dir)?;
+                std::fs::write(dir.join("override.yml"), override_yaml(&[]))?;
+                std::fs::write(dir.join("docker-config.json"), docker_config(&format!("http://{proxy_key}:x@dat-proxy:3128")))?;
+                std::fs::write(dir.join("placeholders.json"), serde_json::to_string(&files.iter().map(|(_, r)| r).collect::<Vec<_>>())?)?;
+                std::fs::write(t.root.join("data/proxy/allow").join(&proxy_key), allowlist(&t.repo).join("\n"))?;
+                let spec = BoxSpec { key: &t.key, repo_name: &t.repo_name, stack, memory, wt: &t.wt, volume: &volume,
+                    proxy_key: &proxy_key, box_dir: &dir, files: &files, managed: t.managed };
+                let out = docker(&box_run_args(&spec).iter().map(String::as_str).collect::<Vec<_>>())?;
+                drop(lock);
+                anyhow::ensure!(out.status.success(), "box start failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+                break;
+            }
+        }
+    }
+    let waited_secs = started.elapsed().as_secs();
+    let mut phases: Vec<(String, f64)> = Vec::new();
+    let mut images: Vec<Value> = Vec::new();
+    match setup_box(t, stack, &dir, &mut phases, &mut images).await {
+        Ok(()) => {
+            (t.sink)("box_up", json!({"waited_secs": waited_secs, "phases": phases, "images": images}));
+            Ok(None)
+        }
+        Err(e) => {
+            let output = crate::gates::tail(&format!("{e:#}"));
+            (t.sink)("box_failed", json!({"phases": phases, "error": output}));
+            teardown(&t.root, &t.key).await?;
+            Ok(Some(GateResult { name: "box".into(), ok: false, output }))
+        }
+    }
+}
+
+async fn setup_box(t: &Target, stack: &Stack, dir: &Path, phases: &mut Vec<(String, f64)>, images: &mut Vec<Value>) -> Result<()> {
+    let key = &t.key;
+    let mut phase = |name: &str, since: Instant| phases.push((name.into(), since.elapsed().as_secs_f64()));
+    let step = |what: &'static str, (ok, out): (bool, String)| if ok { Ok(out) } else { Err(anyhow::anyhow!("{what} failed:\n{out}")) };
+
+    let since = Instant::now();
+    let mut ready = false;
+    for _ in 0..60 {
+        if docker(&["exec", &box_name(key), "docker", "info"])?.status.success() { ready = true; break; }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    anyhow::ensure!(ready, "inner dockerd did not start in 30 s");
+    step("docker config", in_box(key, "mkdir -p /root/.docker && cp /dat/docker-config.json /root/.docker/config.json", Duration::from_secs(30)).await?)?;
+    step("reset inner daemon", in_box(key, RESET_SCRIPT, Duration::from_secs(300)).await?)?;
+    phase("dockerd", since);
+
+    let since = Instant::now();
+    for entry in &stack.preload_images {
+        images.push(preload(t, entry).await?);
+    }
+    step("image prune", in_box(key, "docker image prune -f >/dev/null; docker builder prune -f --keep-storage 10GB >/dev/null", Duration::from_secs(600)).await?)?;
+    phase("images", since);
+
+    let since = Instant::now();
+    if let Some(df) = &stack.dockerfile {
+        step("docker build", in_box(key, &format!("docker build -q -f {} -t {DOCKERFILE_TAG} .", sh_quote(df)), Duration::from_secs(3600)).await?)?;
+    }
+    if let Some(compose) = &stack.compose {
+        let services = step("compose config", in_box(key, &format!("docker compose -f {} config --services", sh_quote(compose)), Duration::from_secs(60)).await?)?;
+        let services: Vec<String> = services.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+        std::fs::write(dir.join("override.yml"), override_yaml(&services))?;
+        step("compose build", in_box(key, &format!("docker compose -f {} -f /dat/override.yml build -q", sh_quote(compose)), Duration::from_secs(3600)).await?)?;
+    }
+    phase("build", since);
+
+    let since = Instant::now();
+    if let Some(prepare) = &stack.prepare {
+        step("prepare", in_box(key, prepare, Duration::from_secs(1800)).await?)?;
+    }
+    phase("prepare", since);
+
+    if let Some(compose) = &stack.compose {
+        let since = Instant::now();
+        step("compose up", in_box(key, &format!("docker compose -f {} -f /dat/override.yml up -d", sh_quote(compose)), Duration::from_secs(900)).await?)?;
+        phase("up", since);
+    }
+    if let Some(left) = sweep(key).await? {
+        bail!("sweep left {left} unfixed");
+    }
+    Ok(())
+}
+
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn host_id(reference: &str) -> Result<Option<String>> {
+    let out = docker(&["image", "inspect", "-f", "{{.Id}}", reference])?;
+    Ok(out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()))
+}
+
+fn host_labelled(image: &str, tree: &str) -> Result<Option<String>> {
+    let out = docker(&["images", "--no-trunc", "--filter", &format!("reference={image}"), "--filter", &format!("label=dat.context={tree}"), "--format", "{{.ID}}"])?;
+    Ok(String::from_utf8_lossy(&out.stdout).lines().next().map(String::from))
+}
+
+/// One `preload_images` entry into the box, tagged `<image>:latest`; drops its other versions there.
+async fn preload(t: &Target, entry: &PreloadImage) -> Result<Value> {
+    let image = entry.image();
+    let latest = host_id(&format!("{image}:latest"))?;
+    let (labelled, changed) = match entry {
+        PreloadImage::Built { context, .. } => {
+            let dirty = crate::git::path_dirty(&t.wt, context)?;
+            let labelled = if dirty { None } else { host_labelled(image, &crate::git::tree_hash(&t.wt, context)?)? };
+            let changed = match &t.base_sha { Some(base) => crate::git::path_changed(&t.wt, base, context)?, None => false };
+            (labelled, changed)
+        }
+        PreloadImage::Plain(_) => (None, false),
+    };
+    let tag = format!("{image}:latest");
+    let key = &t.key;
+    let fail = |what: &str, out: String| anyhow::anyhow!("{image}: {what} failed:\n{out}");
+    match resolve_source(entry, labelled, latest, changed)? {
+        ImageSource::Host(id) => {
+            let (present, _) = in_box(key, &format!("docker image inspect {id} >/dev/null 2>&1"), Duration::from_secs(30)).await?;
+            if !present {
+                let pipe = tokio::process::Command::new("sh").args(["-c", "docker save \"$1\" | docker exec -i \"$2\" docker load -q", "sh", &id, &box_name(key)])
+                    .kill_on_drop(true).output();
+                let out = tokio::time::timeout(Duration::from_secs(1800), pipe).await.context("image load timed out")??;
+                if !out.status.success() { return Err(fail("load", String::from_utf8_lossy(&out.stderr).into_owned())); }
+            }
+            let (ok, out) = in_box(key, &format!("docker tag {id} {} && for i in $(docker images --no-trunc -q {}); do [ \"$i\" = {id} ] || docker rmi -f \"$i\" >/dev/null; done",
+                sh_quote(&tag), sh_quote(image)), Duration::from_secs(120)).await?;
+            if !ok { return Err(fail("tag", out)); }
+            Ok(json!({"image": image, "source": "host", "id": id, "copied": !present}))
+        }
+        ImageSource::Build { context, build_args } => {
+            let args: String = build_args.iter().map(|(k, v)| format!(" --build-arg {}", sh_quote(&format!("{k}={v}")))).collect();
+            let (ok, out) = in_box(key, &format!("docker build -q -t {}{args} {}", sh_quote(&tag), sh_quote(&context)), Duration::from_secs(3600)).await?;
+            if !ok { return Err(fail("build", out)); }
+            Ok(json!({"image": image, "source": "build", "context": context}))
+        }
+    }
+}
+
+/// Inner stack down, worktree swept back to the host user, box and its proxy key removed.
+/// A sweep that leaves files behind keeps the box (for the reaper's retry and for inspection).
+pub async fn teardown(root: &Path, key: &str) -> Result<()> {
+    let Some(info) = list()?.into_iter().find(|b| b.key == key) else {
+        let _ = std::fs::remove_dir_all(box_dir(root, key));
+        return Ok(());
+    };
+    let mut usable = info.running;
+    if !info.running {
+        let _ = docker(&["start", &box_name(key)]);
+        for _ in 0..40 {
+            if docker(&["exec", &box_name(key), "docker", "info"])?.status.success() { usable = true; break; }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    if usable {
+        let _ = in_box(key, RESET_SCRIPT, Duration::from_secs(300)).await;
+        match sweep(key).await {
+            Ok(None) => {}
+            Ok(Some(left)) => bail!("sweep left {left} unfixed; keeping {} for inspection and retry", box_name(key)),
+            Err(e) => eprintln!("teardown {key}: sweep not verified, removing the box anyway: {e:#}"),
+        }
+    } else {
+        eprintln!("teardown {key}: box could not be started, removing it without a sweep");
+    }
+    let wt = String::from_utf8_lossy(&docker(&["inspect", "-f", "{{range .Mounts}}{{if eq .Destination \"/work\"}}{{.Source}}{{end}}{{end}}", &box_name(key)])?.stdout).trim().to_string();
+    let out = docker(&["rm", "-f", &box_name(key)])?;
+    anyhow::ensure!(out.status.success(), "docker rm {}: {}", box_name(key), String::from_utf8_lossy(&out.stderr).trim());
+    if !info.proxy_key.is_empty() {
+        let _ = std::fs::remove_file(root.join("data/proxy/allow").join(&info.proxy_key));
+    }
+    // Docker created empty root-owned mount points for `files:` in the worktree.
+    let dir = box_dir(root, key);
+    if let (false, Ok(list)) = (wt.is_empty(), std::fs::read_to_string(dir.join("placeholders.json"))) {
+        let rels: Vec<String> = serde_json::from_str(&list).unwrap_or_default();
+        for rel in rels {
+            let p = Path::new(&wt).join(rel);
+            if std::fs::metadata(&p).is_ok_and(|m| m.is_file() && m.len() == 0) { let _ = std::fs::remove_file(&p); }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// Removes every managed box whose run no longer needs one (`keep` says which runs do).
+pub async fn reap(root: &Path, keep: impl Fn(&str) -> bool) -> Result<Vec<String>> {
+    let mut removed = Vec::new();
+    for b in list()? {
+        if b.managed && !keep(&b.key) {
+            teardown(root, &b.key).await?;
+            removed.push(b.key);
+        }
+    }
+    Ok(removed)
+}
 
 #[cfg(test)]
 mod tests {
@@ -412,5 +729,51 @@ mod tests {
         assert!(RESET_SCRIPT.contains("&& docker volume prune -af"));
         assert!(!RESET_SCRIPT.contains("; docker"));
         assert_eq!(sweep_check_script(1000), "find /work -xdev \\( ! -user 1000 -o -perm /6000 \\) -print -quit");
+    }
+
+    fn box_tests_enabled() -> bool {
+        let runtimes = std::process::Command::new("docker").args(["info", "--format", "{{json .Runtimes}}"]).output();
+        std::env::var("DAT_BOX_TESTS").as_deref() == Ok("1")
+            && runtimes.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("sysbox-runc"))
+            && std::process::Command::new("docker").args(["image", "inspect", BOX_IMAGE]).output().is_ok_and(|o| o.status.success())
+    }
+
+    #[tokio::test]
+    async fn box_runs_compose_gates_isolated_and_cleans_up() {
+        if !box_tests_enabled() { eprintln!("skipped: set DAT_BOX_TESTS=1 with sysbox and dat/box"); return; }
+        // The shared dat-proxy reads allowlists from the checkout's data/proxy/allow.
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
+        let tmp = tempfile::tempdir().unwrap(); // /tmp is nosuid,nodev on Fedora/Ubuntu
+        let wt = tmp.path().join("STK-1");
+        std::fs::create_dir(&wt).unwrap();
+        std::fs::copy(root.join("crates/dat/tests/fixtures/stack/docker-compose.yml"), wt.join("docker-compose.yml")).unwrap();
+        let repo: Repo = serde_yaml::from_str("vcs: local\nstack: {compose: docker-compose.yml, service: app, memory: 1g, cpus: 1}").unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = events.clone();
+        let t = Target { root: root.clone(), key: "STK-1".into(), repo_name: "stk".into(), repo, wt: wt.clone(), base_sha: None,
+            boxes: crate::profile::Boxes { memory_budget: Some("4g".into()), max: 2 }, managed: false,
+            sink: std::sync::Arc::new(move |kind, _| seen.lock().unwrap().push(kind.to_string())) };
+
+        let r = exec(&t, "test", "echo PING | nc -w 2 redis 6379 | grep -q PONG && echo reachable").await.unwrap();
+        assert!(r.ok && r.output.contains("reachable"), "{}", r.output);
+        assert!(events.lock().unwrap().iter().any(|e| e == "box_up"));
+
+        let r = exec(&t, "egress", "nc -w 5 1.1.1.1 443 </dev/null").await.unwrap();
+        assert!(!r.ok, "inner container reached the internet: {}", r.output);
+
+        let r = exec(&t, "plant", "cp /bin/busybox /work/planted && chmod 4755 /work/planted").await.unwrap();
+        assert!(r.ok, "{}", r.output);
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(wt.join("planted")).unwrap();
+        assert_eq!(m.uid(), unsafe_uid());
+        assert_eq!(m.mode() & 0o6000, 0, "setuid survived the sweep");
+
+        teardown(&root, "STK-1").await.unwrap();
+        assert!(!list().unwrap().iter().any(|b| b.key == "STK-1"));
+        assert!(!root.join("data/boxes/STK-1").exists());
+    }
+
+    fn unsafe_uid() -> u32 {
+        String::from_utf8(std::process::Command::new("id").arg("-u").output().unwrap().stdout).unwrap().trim().parse().unwrap()
     }
 }
