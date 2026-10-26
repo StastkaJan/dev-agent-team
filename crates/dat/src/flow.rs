@@ -1135,6 +1135,20 @@ impl App {
         Ok(())
     }
 
+    /// Boxes that outlived a serve restart may have left root-owned files that would make
+    /// `recover`'s reset/clean fail. Best effort: a failure is logged, startup goes on.
+    async fn sweep_surviving_boxes(&self) {
+        let boxes = match crate::stack::list() {
+            Ok(b) => b,
+            Err(e) => return eprintln!("startup sweep: {e:#}"),
+        };
+        for b in boxes.into_iter().filter(|b| b.managed && b.running) {
+            if let Err(e) = crate::stack::sweep_now(&self.root, &b.key, &self.box_sink(&b.key)).await {
+                eprintln!("startup sweep of {}: {e:#}", b.key);
+            }
+        }
+    }
+
     /// After a crash/kill: jobs that were running are gone, their partial work
     /// too (HEAD is always the last finished job, §8.3). States re-run.
     fn recover(&self) -> Result<()> {
@@ -1189,7 +1203,10 @@ impl App {
     }
 
     pub async fn serve(self: Arc<Self>) -> Result<()> {
-        if self.profile.features().coding || self.profile.features().reviews { self.recover()?; }
+        if self.profile.features().coding || self.profile.features().reviews {
+            self.sweep_surviving_boxes().await;
+            self.recover()?;
+        }
         tokio::spawn(self.clone().reap_boxes());
         let revision = crate::settings::revision(&self.root)?;
         let mut next_poll = 0;
