@@ -396,19 +396,54 @@ fn docker(args: &[&str]) -> Result<std::process::Output> {
 }
 
 async fn docker_async(args: &[String], timeout: Duration) -> Result<(bool, String)> {
-    Ok(docker_timed(args, timeout).await?.unwrap_or_else(|| (false, format!("timed out after {} s", timeout.as_secs()))))
+    let (status, text) = docker_timed(args, timeout).await?;
+    Ok(match status {
+        Some(ok) => (ok, text),
+        None => (false, with_timeout_note(&text, &format!("timed out after {} s", timeout.as_secs()))),
+    })
 }
 
-/// `None` on timeout. Only the `docker` client is killed then; what it started keeps running.
-async fn docker_timed(args: &[String], timeout: Duration) -> Result<Option<(bool, String)>> {
-    let run = tokio::process::Command::new("docker").args(args).kill_on_drop(true).output();
-    match tokio::time::timeout(timeout, run).await {
-        Ok(out) => {
-            let out = out?;
-            Ok(Some((out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))))
-        }
-        Err(_) => Ok(None),
+/// Output so far, then the timeout note on its own line.
+fn with_timeout_note(text: &str, note: &str) -> String {
+    if text.is_empty() || text.ends_with('\n') { format!("{text}{note}") } else { format!("{text}\n{note}") }
+}
+
+/// (exit ok, stdout and stderr as they arrived); the status is `None` on timeout, and the text
+/// is then what the command printed so far. Only the `docker` client is killed on timeout;
+/// what it started keeps running.
+async fn docker_timed(args: &[String], timeout: Duration) -> Result<(Option<bool>, String)> {
+    use std::sync::{Arc, Mutex};
+    fn pump<R: tokio::io::AsyncRead + Unpin + Send + 'static>(r: Option<R>, buf: Arc<Mutex<Vec<u8>>>) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let Some(mut r) = r else { return };
+            let mut chunk = [0u8; 8192];
+            while let Ok(n @ 1..) = r.read(&mut chunk).await {
+                buf.lock().unwrap().extend_from_slice(&chunk[..n]);
+            }
+        })
     }
+    let mut child = tokio::process::Command::new("docker").args(args).kill_on_drop(true)
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()?;
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let (mut out, mut err) = (pump(child.stdout.take(), buf.clone()), pump(child.stderr.take(), buf.clone()));
+    let done = tokio::time::timeout(timeout, async {
+        let status = child.wait().await;
+        let _ = (&mut out).await;
+        let _ = (&mut err).await;
+        status
+    }).await;
+    let status = match done {
+        Ok(status) => Some(status?.success()),
+        Err(_) => {
+            let _ = child.start_kill();
+            out.abort();
+            err.abort();
+            None
+        }
+    };
+    let text = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
+    Ok((status, text))
 }
 
 /// Stops a timed-out gate inside the box: by marker, else (compose) by restarting its service.
@@ -553,8 +588,10 @@ async fn exec_timeout(t: &Target, name: &str, cmd: &str, timeout: Duration) -> R
     }
     let gate = crate::runner::random_key()?[..12].to_string();
     let (ok, text) = match docker_timed(&exec_args(&t.key, stack, cmd, &gate), timeout).await? {
-        Some(done) => done,
-        None => (false, format!("timed out after {} s; {}", timeout.as_secs(), kill_gate(&t.key, stack, &gate).await)),
+        (Some(ok), text) => (ok, text),
+        // The tail keeps what the gate printed before it hung; the note goes last.
+        (None, text) => (false, with_timeout_note(&text, &format!("timed out after {} s; {}", timeout.as_secs(),
+            kill_gate(&t.key, stack, &gate).await))),
     };
     settle_sweep(&t.root, &t.key, sweep(&t.key).await, &t.sink)?;
     Ok(GateResult { name: name.into(), ok, output: crate::gates::tail(&text) })
@@ -1198,6 +1235,13 @@ mod tests {
     }
 
     #[test]
+    fn timeout_note_follows_the_partial_output() {
+        assert_eq!(with_timeout_note("", "timed out"), "timed out");
+        assert_eq!(with_timeout_note("ran 3 tests\n", "timed out"), "ran 3 tests\ntimed out");
+        assert_eq!(with_timeout_note("ran 3 te", "timed out"), "ran 3 te\ntimed out");
+    }
+
+    #[test]
     fn a_dead_box_does_not_block_the_commit() {
         assert!(tolerate_sweep_error(false, false), "box gone: commit proceeds");
         assert!(!tolerate_sweep_error(false, true), "box alive but unsweepable: error");
@@ -1379,8 +1423,9 @@ mod tests {
         assert!(events.lock().unwrap().iter().any(|e| e == "box_up"));
 
         // A6: a timed-out gate's processes (a background child too) don't outlive it.
-        let r = exec_timeout(&t, "slow", "sleep 299 & sleep 299", Duration::from_secs(3)).await.unwrap();
+        let r = exec_timeout(&t, "slow", "echo PARTIAL-OUTPUT; sleep 299 & sleep 299", Duration::from_secs(3)).await.unwrap();
         assert!(!r.ok && r.output.contains("timed out") && r.output.contains("processes were killed"), "{}", r.output);
+        assert!(r.output.starts_with("PARTIAL-OUTPUT\n"), "partial output lost: {}", r.output);
         let r = exec(&t, "ps", "ps | grep '[s]leep 299'; true").await.unwrap();
         assert!(!r.output.contains("sleep 299"), "timed-out gate still running: {}", r.output);
 
