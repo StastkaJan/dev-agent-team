@@ -244,8 +244,14 @@ pub fn sweep_script(uid: u32, gid: u32) -> String {
     format!("find /work -xdev ! -user {uid} -exec chown -h {uid}:{gid} {{}} + ; find /work -xdev -perm /6000 -exec chmod u-s,g-s {{}} + ; true")
 }
 
+/// Prints the first file the sweep left wrong (owner not the host user, or setuid/setgid); empty = clean.
+pub fn sweep_check_script(uid: u32) -> String {
+    format!("find /work -xdev \\( ! -user {uid} -o -perm /6000 \\) -print -quit")
+}
+
 /// Inner daemon back to images only: no containers, volumes or networks from a previous run.
-pub const RESET_SCRIPT: &str = "c=$(docker ps -aq); [ -z \"$c\" ] || docker rm -f $c >/dev/null; docker volume prune -af >/dev/null; docker network prune -f >/dev/null";
+/// Chained with `&&` so the first failing step becomes the exit status.
+pub const RESET_SCRIPT: &str = "c=$(docker ps -aq) && { [ -z \"$c\" ] || docker rm -f $c >/dev/null; } && docker volume prune -af >/dev/null && docker network prune -f >/dev/null";
 
 #[cfg(test)]
 mod tests {
@@ -403,6 +409,8 @@ mod tests {
         let s = sweep_script(1000, 1000);
         assert!(s.contains("find /work -xdev ! -user 1000 -exec chown -h 1000:1000 {} +"));
         assert!(s.contains("find /work -xdev -perm /6000 -exec chmod u-s,g-s {} +"));
-        assert!(RESET_SCRIPT.contains("docker volume prune -af"));
+        assert!(RESET_SCRIPT.contains("&& docker volume prune -af"));
+        assert!(!RESET_SCRIPT.contains("; docker"));
+        assert_eq!(sweep_check_script(1000), "find /work -xdev \\( ! -user 1000 -o -perm /6000 \\) -print -quit");
     }
 }
