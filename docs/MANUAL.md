@@ -198,7 +198,87 @@ A package decides how a run works:
 Install more from Git in **Settings → Packages**, or write your own: see
 [Package authoring](PACKAGE_AUTHORING.md).
 
-## 7. Troubleshooting
+## 7. Project stacks (boxes)
+
+Some projects can only be tested with their whole docker-compose stack (database,
+queue, search, ...). Give such a repository a `stack:` block and every run gets its
+own **box**: a Sysbox container with its own Docker daemon. The stack runs inside
+it, and the gates (`setup`, `test`, ...) run through `compose exec`. Repositories
+without `stack:` behave as before.
+
+```yaml
+aym:
+  vcs: gitlab
+  project: r2b2/aym
+  stack:
+    compose: docker-compose.yml        # or `dockerfile: path/Dockerfile`
+    service: app                       # where gate commands run
+    workdir: /var/docker/backend       # optional
+    user: "1000"                       # optional, uid[:gid]
+    preload_images:                    # copied from this machine's image store
+      - ssp-rabbit
+      - {image: ssp-app, context: _docker/app, build_args: {DOCKER_UID: "1000"}}
+    files: [.env, .env.local, "backend/src/*/config/config.local.neon"]
+    prepare: |                         # runs in the box before `compose up`
+      docker network inspect intranet >/dev/null 2>&1 || docker network create intranet
+    memory: 10g                        # defaults 8g / 4 CPUs
+    cpus: 8
+    max_boxes: 2                       # per repository, default 2
+  egress: [repo.packagist.org]         # also applies to the box
+  commands:
+    test: php vendor/bin/codecept run
+```
+
+- `files:` are mounted read-only into the box from your source checkout. They never
+  appear in the worktree that agents see. Every match must be git-ignored.
+- A `preload_images` entry with a `context` follows the branch: if the branch changed
+  that folder, the image is built inside the box and never reaches your image store.
+  Otherwise your own image is copied in.
+
+### One-time worker setup
+
+1. Install [Sysbox](https://github.com/nestybox/sysbox) (runtime `sysbox-runc`).
+2. Build the box image: `docker build -t dat/box images/box`.
+3. Mount the worktrees folder `nosuid,nodev` (the box can write files as root there):
+   ```
+   mkdir -p data/worktrees
+   sudo mount --bind -o nosuid,nodev data/worktrees data/worktrees
+   ```
+   Add an fstab line to keep it across reboots. Box repos refuse to run without it.
+4. Build the project's own images on this machine as its README says, then
+   `dat stack images <repo>` prints the `docker build` commands (with the
+   `dat.context` label) for the `preload_images`.
+
+`dat doctor` checks all of this for repositories with `stack:`.
+
+### Limits
+
+Local settings (`config/local/<profile>/profile.yaml`):
+
+```yaml
+boxes:
+  memory_budget: 16g   # total `stack.memory` of running boxes; default half of RAM
+  max: 2               # boxes running at once on this machine
+```
+
+When a limit is reached the gate waits (`box_waiting` event) and retries on the next
+tick.
+
+### Commands
+
+| Command | Does |
+|---|---|
+| `dat stack gate <repo> <gate> --worktree <dir> [--key K] [--base SHA]` | Run `setup`, `test` or `green` in a box, creating it if needed |
+| `dat stack ls` | Boxes on this machine: key, repo, memory, cache volume, state |
+| `dat stack down <key>` | Remove a box and clean up its worktree |
+| `dat stack images <repo>` | Build commands for the preload images |
+
+Boxes made by `dat serve` are removed automatically once the run leaves the gate
+states. Boxes started by hand with `dat stack gate` are not touched by serve: remove
+them with `dat stack down <key>`. `scripts/box-acceptance.sh` runs a two-box
+acceptance test against an aym checkout.
+
+## 8. Troubleshooting
 
 | Symptom | Fix |
 |---|---|

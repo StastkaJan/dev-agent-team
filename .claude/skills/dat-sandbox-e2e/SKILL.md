@@ -46,3 +46,20 @@ PR records `data/local/prs/calc/<id>.json`.
 - Never `pkill -f <pattern>` from a Bash call: the pattern is in that shell's own command line, so it kills itself (exit 144). Stop serve/app with `pkill -x dat` / `pkill -x dat-app`; others by PID.
 - Haiku is lenient on severity; judge prompt quality on sonnet/opus before tuning hard.
 - The state DB is shared with other profiles' issues; old e2e issues in PR_MONITOR just poll.
+
+## Stack box
+Checks that a repo with `stack:` gets a box per run.
+1. Create `data/sandbox/calcstack`: a git repo (master) with a node test (`test.js`,
+   `node:test`) and a `docker-compose.yml`: service `app` (`node:24-alpine`,
+   `command: sleep infinity`, `volumes: [".:/work"]`, `working_dir: /work`) plus
+   `redis` (`redis:7-alpine`).
+2. Add a local repo `calcstack` to `config/local/e2e/repos.yaml` (`vcs: local`,
+   `source: data/sandbox/calcstack`, `base: master`,
+   `stack: {compose: docker-compose.yml, service: app}`,
+   `commands: {test: "node --test"}`).
+3. Needs Sysbox, `dat/box` and `data/worktrees` mounted `nosuid,nodev` (`dat doctor`).
+4. Ticket in `data/local/issues/` for `calcstack`, then `dat start` + serve with `--model haiku`.
+5. Expect a `box_up` event once the first gate runs, and `box_down` (box gone from
+   `dat stack ls`) when the run reaches `CI_WAIT`. Without serve, try
+   `dat stack gate calcstack test --worktree <dir>` and `dat stack down <key>`.
+For the full aym check run `scripts/box-acceptance.sh`.

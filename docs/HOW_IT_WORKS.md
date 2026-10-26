@@ -17,6 +17,7 @@ the [manual](MANUAL.md) covers day-to-day use.
 │   pool.rs    Claude subscription choice + quota                         │
 │   runner.rs  one `docker run` per agent call ──► agent container        │
 │   gates.rs   tests / lint / build in a container                        │
+│   stack.rs   per-run Sysbox box for repos with stack:                   │
 │        │                                         └─► dat/proxy (egress) │
 │        ▼                                                                │
 │   data/state.db (SQLite)  data/worktrees/  data/repos/  data/jobs/      │
@@ -100,6 +101,39 @@ Packages are data only: prompts and a manifest, never executable code. See
   (`egress:` in the role config). The key is removed when the job ends.
 - Containers run as your user, non-root, with resource limits and no Docker
   socket.
+
+## Stack boxes
+
+Repositories with a `stack:` block run their gates in a **box** instead of a plain
+gate container (`stack.rs`, see the [manual](MANUAL.md#7-project-stacks-boxes)).
+
+- **What runs where.** One box per run, `dat-box-<key>`: a Sysbox container with its
+  own Docker daemon (unix socket only) on the `dat-agents` network, so the proxy is
+  its only way out. The worktree is mounted at `/work`. Inside, the project's compose
+  stack runs, and each gate command is a `compose exec`. The stack stays up between
+  gates. Images come from a per-repo cache volume (leased by one box at a time) and
+  are preloaded from the worker's image store, or built in the box when the branch
+  changed the build context.
+- **State.** Nothing in SQLite. Docker labels on the box carry the key, repo, memory
+  and cache volume. `data/boxes/<key>/` holds `state.json`, `override.yml`,
+  `docker-config.json`, `placeholders.json` and `ready`. A box is reused only when it
+  is running and has `ready`. Progress shows up as events: `box_up` (phase timings and
+  image sources), `box_waiting`, `box_failed`, `box_down`, `box_teardown_failed`.
+- **Host safety.** Root in the box is the real root on the worktree, so: worktrees
+  must be on a `nosuid,nodev` mount; the box is swept (`chown`, drop setuid/setgid)
+  after gates and at teardown; no host execution of worktree content; no privileged
+  flags, Docker socket or published ports; `files:` are read-only mounts that never
+  enter the worktree.
+- **Teardown.** The inner daemon is reset, the box is swept from inside, then
+  `docker rm -f`. The host then checks the worktree: no file owned by someone else,
+  no setuid/setgid. If that fails, a one-shot network-less fixer box sweeps the tree
+  and the check runs again. If it is still dirty, teardown errors and the run
+  escalates.
+- **Reaper.** `serve` runs it every 60 s. It removes boxes that `serve` created
+  whose run is no longer in a gate state (Planning, Chunks, CodeReview, Verify). A
+  failing teardown is recorded as `box_teardown_failed` and the reaper carries on
+  with the next box. Boxes started by hand (`dat stack gate`) are never reaped; use
+  `dat stack down <key>`.
 
 ## Claude subscriptions and quota
 
