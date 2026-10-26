@@ -141,8 +141,10 @@ docker run -d --name dat-box-<key> --label dat.box=<key> --runtime=sysbox-runc
   (git, composer).
 - **Uplink, `open` mode:** egress container `dat-egress-<key>` (`images/egress`, alpine with iptables):
   `--network bridge --read-only --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW
-  --sysctl net.ipv4.ip_forward=1`, then connected to `dat-box-<key>`. Its rules: INPUT and
-  FORWARD policy DROP; forward to the uplink (the default-route interface) with
+  --security-opt no-new-privileges --sysctl net.ipv4.ip_forward=1
+  --sysctl net.ipv6.conf.all.forwarding=0 --sysctl net.ipv6.conf.all.disable_ipv6=1`, then
+  connected to `dat-box-<key>`. Its rules: ip6tables INPUT, FORWARD and OUTPUT policy DROP
+  (first, under `set -e`); INPUT and FORWARD policy DROP; forward to the uplink (the default-route interface) with
   MASQUERADE, except to private, loopback, link-local, CGNAT, benchmark and multicast
   ranges, the uplink's own subnet and the host's IPv4 addresses (`ip -o -4 addr`, for a
   worker with a public IP). After the box starts, and on every reuse, dat sets box root's
@@ -285,11 +287,26 @@ So:
      `files:` secrets, environment or source to arbitrary hosts; they can still reach
      the allowlisted ones (a `github.com` entry is an exfiltration path). Tools that
      ignore proxy variables (`pecl`, ssh git) fail.
-   - **`open`:** the uplink is the box's egress container, which forwards only to public
-     addresses, so boxes can't reach each other, agent containers, the LAN, VPNs or the
-     host, but any public host is reachable on any port. Anything in the box (code,
-     `files:`) can be sent anywhere public. For projects whose tools fight proxies
-     (aym: pecl, composer's git fallback, its GitLab npm registry).
+   - **`open`:** the uplink is the box's egress container, which forwards IPv4 only to
+     public addresses, so boxes can't reach each other, agent containers, the LAN,
+     private/CGNAT VPN ranges or the host, but any public host is reachable on any port.
+     Anything in the box (code, `files:`) can be sent anywhere public, from the user's
+     own public IP. For projects whose tools fight proxies (aym: pecl, composer's git
+     fallback, its GitLab npm registry). Limits of the block list:
+     - **IPv6:** the egress runs with `net.ipv6.conf.all.disable_ipv6=1` and
+       `forwarding=0`, and its script first sets ip6tables INPUT/FORWARD/OUTPUT to DROP
+       (`set -e`: no ip6tables, no egress), so no IPv6 leaves, whatever Docker's and the
+       kernel's defaults are. Host IPv6 addresses are therefore not listed.
+     - **Host addresses** are read (`ip -o -4 addr`) when the egress container starts. A
+       public IPv4 the host gets later is reachable until the egress is recreated.
+     - **Hairpin:** the router's WAN address is public, so port-forwarded services behind
+       it are reachable.
+     - **Host VPNs:** only private and CGNAT destinations are dropped; public ranges the
+       host routes through a VPN (full tunnel, public corporate ranges) are reachable.
+     - **DNS:** 1.1.1.1/8.8.8.8 are the default resolvers, not a limit; any public
+       resolver works, and DNS tunnelling is another exfiltration path.
+     - The egress container runs with `--security-opt no-new-privileges`, a read-only
+       root, and only `NET_ADMIN`/`NET_RAW`.
    - `egress:` applies to boxes in `proxy` mode and to agent containers in both modes;
      `network: open` with an `egress:` list is valid (the list then limits agents only).
      Agent containers always use `dat-proxy`.

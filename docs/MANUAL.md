@@ -262,11 +262,24 @@ aym:
   `network: open` with an `egress:` list is fine: `egress:` still limits that repo's
   agent containers.
 
-  In `open` mode the egress container drops everything to private addresses (`10/8`,
-  `172.16/12`, `192.168/16`, CGNAT, link-local, loopback) and to your machine's own
-  addresses, and DNS goes to public resolvers (1.1.1.1, 8.8.8.8). A host that is only
-  on a private network (an internal registry on a VPN) can't be reached from a box in
-  either mode.
+  What `open` blocks, exactly: the egress container drops traffic to private addresses
+  (`10/8`, `172.16/12`, `192.168/16`), CGNAT (`100.64/10`), link-local, loopback,
+  benchmark and multicast ranges, to its own uplink subnet, and to the IPv4 addresses
+  your machine had **when the egress container started**. All IPv6 is dropped. What it
+  does not block:
+  - a public IPv4 address your machine gets later (until the box's egress container is
+    recreated), and the machine's IPv6 addresses aren't listed (IPv6 is dropped as a whole);
+  - your router's public (WAN) address: hairpin traffic to it can reach services you
+    port-forward;
+  - public destinations your machine routes through a VPN (a full tunnel, or a
+    corporate VPN with public address ranges): only private and CGNAT VPN addresses are
+    blocked;
+  - DNS: 1.1.1.1 and 8.8.8.8 are only the default resolvers, any public resolver works,
+    and DNS tunnelling is one more way to send data out.
+
+  Traffic from an `open` box leaves from your own public IP address, as if you sent it.
+  A host that is only on a private network (an internal registry on a VPN) can't be
+  reached from a box in either mode.
 
 ### One-time worker setup
 

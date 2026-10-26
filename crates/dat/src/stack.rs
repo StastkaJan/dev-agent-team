@@ -340,18 +340,21 @@ pub fn egress_run_args(key: &str, host_addrs: &[String]) -> Vec<String> {
     a.push(egress_name(key));
     a.extend(["--label".into(), format!("dat.egress={key}")]);
     a.extend(["--network", "bridge", "--read-only", "--cap-drop", "ALL", "--cap-add", "NET_ADMIN", "--cap-add", "NET_RAW",
-        "--sysctl", "net.ipv4.ip_forward=1", "--memory", "64m", "--pids-limit", "32", "--entrypoint", "sh", EGRESS_IMAGE, "-c"].map(String::from));
+        "--security-opt", "no-new-privileges", "--sysctl", "net.ipv4.ip_forward=1",
+        // No IPv6 through the egress, whatever Docker's and the kernel's defaults are.
+        "--sysctl", "net.ipv6.conf.all.forwarding=0", "--sysctl", "net.ipv6.conf.all.disable_ipv6=1", "--memory", "64m", "--pids-limit", "32", "--entrypoint", "sh", EGRESS_IMAGE, "-c"].map(String::from));
     a.push(egress_script(host_addrs));
     a
 }
 
 /// Runs in the egress container: forwards and masquerades the box's traffic out of the uplink
 /// (the interface with the default route), except to `BLOCKED`, the uplink's own subnet and
-/// the host's addresses (a worker with a public IP). Nothing is accepted for the container
-/// itself. Prints `ready` once the rules are in.
+/// the host's IPv4 addresses at start (a worker with a public IP). Nothing is accepted for
+/// the container itself, and IPv6 is dropped in every direction (`set -e`: no ip6tables, no
+/// egress). Prints `ready` once the rules are in.
 pub fn egress_script(host_addrs: &[String]) -> String {
     let drops: Vec<String> = BLOCKED.iter().map(|n| n.to_string()).chain(host_addrs.iter().cloned()).collect();
-    format!("set -e; up=$(ip route show default | awk '{{print $5; exit}}'); [ -n \"$up\" ]; \
+    format!("set -e; ip6tables -P INPUT DROP; ip6tables -P FORWARD DROP; ip6tables -P OUTPUT DROP; up=$(ip route show default | awk '{{print $5; exit}}'); [ -n \"$up\" ]; \
         net=$(ip -4 route show dev \"$up\" scope link | awk '{{print $1; exit}}'); \
         iptables -P INPUT DROP; iptables -P FORWARD DROP; iptables -A INPUT -i lo -j ACCEPT; \
         iptables -A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT; \
@@ -1601,6 +1604,11 @@ mod tests {
         let script = a.last().unwrap();
         assert_eq!(script, &egress_script(&["203.0.113.7".into()]));
         assert!(script.contains("iptables -P INPUT DROP") && script.contains("iptables -P FORWARD DROP"), "{script}");
+        for want in ["--security-opt no-new-privileges", "--sysctl net.ipv6.conf.all.forwarding=0", "--sysctl net.ipv6.conf.all.disable_ipv6=1"] {
+            assert!(joined.contains(want), "missing {want:?} in {joined}");
+        }
+        // IPv6 policies first, under set -e, so a missing ip6tables fails closed before any accept.
+        assert!(script.starts_with("set -e; ip6tables -P INPUT DROP; ip6tables -P FORWARD DROP; ip6tables -P OUTPUT DROP;"), "{script}");
         for n in ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16", "127.0.0.0/8", "203.0.113.7", "$net"] {
             assert!(script.contains(&format!(" {n}")), "{n} not dropped: {script}");
         }
@@ -2066,6 +2074,11 @@ mod tests {
                 // Inner containers reach the public internet by name, on any port, with no proxy set.
                 let r = exec(&t, "egress", "env | grep -i _proxy=; nc -w 5 github.com 443 </dev/null && nc -w 5 github.com 22 </dev/null && echo OUT").await.unwrap();
                 assert!(r.output.contains("OUT") && !r.output.to_lowercase().contains("_proxy="), "{}", r.output);
+                let eg = egress_name(key);
+                assert_eq!(sh_out("docker", &["exec", &eg, "cat", "/proc/sys/net/ipv6/conf/all/forwarding"]), "0", "egress forwards IPv6");
+                assert_eq!(sh_out("docker", &["exec", &eg, "cat", "/proc/sys/net/ipv6/conf/all/disable_ipv6"]), "1", "egress has IPv6");
+                let v6 = sh_out("docker", &["exec", &eg, "ip6tables", "-S"]);
+                for p in ["-P INPUT DROP", "-P FORWARD DROP", "-P OUTPUT DROP"] { assert!(v6.contains(p), "{p} missing: {v6}"); }
             }
         }
 

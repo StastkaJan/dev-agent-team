@@ -472,8 +472,11 @@ pub fn ensure_network(root: &Path) -> Result<()> {
         let nets = out(&["network", "ls", "--filter", "label=dat.box", "--format", "{{.Name}}\t{{.Label \"dat.network\"}}"])?;
         for line in String::from_utf8_lossy(&nets.stdout).lines() {
             let (net, mode) = line.split_once('\t').unwrap_or((line, ""));
-            if net.trim().is_empty() || mode.trim() == "open" { continue; }
             let net = net.trim();
+            if net.is_empty() || mode.trim() == "open" { continue; }
+            // Unlabelled networks from the egress-only version: an egress container means `open`.
+            let egress = net.strip_prefix("dat-box-").map(|k| format!("dat-egress-{k}"));
+            if egress.is_some_and(|e| docker(&["inspect", &e]).unwrap_or(false)) { continue; }
             docker(&["network", "connect", net, PROXY])?;
         }
     } else if reconnect {

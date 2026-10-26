@@ -107,12 +107,23 @@ async fn read_head(client: &mut TcpStream, buf: &mut [u8], mut len: usize) -> Re
 /// auth scheme first (libcurl with CURLAUTH_ANY, so git) retry on the same connection.
 const AUTH_ROUNDS: usize = 3;
 
-async fn handle(mut client: TcpStream, dir: PathBuf) -> Result<()> {
+/// A client that sends no complete request head for this long is dropped, so idle or
+/// slow-loris connections don't pile up.
+const HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+async fn handle(client: TcpStream, dir: PathBuf) -> Result<()> {
+    handle_with(client, dir, HEAD_TIMEOUT).await
+}
+
+async fn handle_with(mut client: TcpStream, dir: PathBuf, head_timeout: std::time::Duration) -> Result<()> {
     let mut buf = vec![0u8; 8192];
     let mut len = 0;
     let mut rounds = 0;
     let (req, key, head_end, len) = loop {
-        let Some((head_end, read)) = read_head(&mut client, &mut buf, len).await? else { return Ok(()) };
+        let Ok(head) = tokio::time::timeout(head_timeout, read_head(&mut client, &mut buf, len)).await else {
+            return Ok(()); // idle: close
+        };
+        let Some((head_end, read)) = head? else { return Ok(()) };
         let req = match parse(&String::from_utf8_lossy(&buf[..head_end])) {
             Ok(r) => r,
             Err(e) => {
@@ -220,6 +231,22 @@ mod tests {
         assert!(!allowed(list, "evil-api.anthropic.com"));
         assert!(!allowed(list, "api.anthropic.com.evil.io"));
         assert!(!allowed("", "api.anthropic.com"));
+    }
+
+    #[tokio::test]
+    async fn an_idle_client_is_dropped() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            handle_with(listener.accept().await.unwrap().0, std::env::temp_dir(), std::time::Duration::from_millis(200)).await
+        });
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(b"CONNECT a.com:443 HTTP/1.1
+").await.unwrap(); // never finishes the head
+        let mut rest = Vec::new();
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), c.read_to_end(&mut rest)).await.expect("idle client not dropped").unwrap();
+        assert_eq!(n, 0, "{rest:?}");
+        server.await.unwrap().unwrap();
     }
 
     #[tokio::test]

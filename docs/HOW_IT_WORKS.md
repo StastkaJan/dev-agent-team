@@ -125,9 +125,14 @@ gate container (`stack.rs`, see the [manual](MANUAL.md#7-project-stacks-boxes)).
     variables has no way out.
   - `open`: the box's egress container, `dat-egress-<key>` (`NET_ADMIN`, forwarding
     on, nothing else), also sits on Docker's default bridge and masquerades the box's
-    traffic to the public internet. Its iptables drop every private, loopback,
-    link-local and CGNAT destination and the host's own addresses, so the LAN, VPNs,
-    other boxes and agent containers stay out of reach. dat sets the box's default
+    traffic to the public internet (IPv4 only: IPv6 is disabled and its policies are
+    DROP; `no-new-privileges`). Its iptables drop every private, loopback, link-local
+    and CGNAT destination and the host's IPv4 addresses as they were when it started,
+    so the LAN, private VPN ranges, other boxes and agent containers stay out of reach.
+    Public addresses are not: a public IPv4 the host gets later, the router's WAN
+    address (port forwards), public ranges routed through a host VPN, and any public DNS
+    resolver (the default ones, 1.1.1.1/8.8.8.8, aren't a limit; DNS tunnelling works).
+    Traffic leaves from the user's public IP. dat sets the box's default
     route to it and public resolvers (Docker's embedded DNS doesn't forward from
     internal networks) after every start, and recreates it when a gate finds it gone.
     No proxy and no allowlist: tools that ignore proxy variables work, and so does
