@@ -175,23 +175,64 @@ pub fn box_run_args(s: &BoxSpec) -> Vec<String> {
     a
 }
 
-/// `docker exec` arguments that run one gate command in the stack.
-pub fn exec_args(key: &str, stack: &Stack, cmd: &str) -> Vec<String> {
+fn compose_in_box(key: &str, compose: &str) -> Vec<String> {
+    ["exec", "-w", "/work", &box_name(key), "docker", "compose", "-f", compose, "-f", "/dat/override.yml"].map(String::from).to_vec()
+}
+
+/// `docker exec` arguments that run one gate command in the stack. `gate` marks its processes
+/// (compose: `DAT_GATE=<gate>` in the environment, which children inherit; Dockerfile: the
+/// inner container's name) so a timed-out gate can be killed (`kill_args`).
+pub fn exec_args(key: &str, stack: &Stack, cmd: &str, gate: &str) -> Vec<String> {
     let mut a: Vec<String> = vec!["exec".into(), "-w".into(), "/work".into(), box_name(key)];
     if let Some(compose) = &stack.compose {
-        a.extend(["docker", "compose", "-f", compose.as_str(), "-f", "/dat/override.yml", "exec", "-T"].map(String::from));
+        a = compose_in_box(key, compose);
+        a.extend(["exec".into(), "-T".into(), "-e".into(), format!("DAT_GATE={gate}")]);
         if let Some(u) = &stack.user { a.extend(["-u".into(), u.clone()]); }
         if let Some(w) = &stack.workdir { a.extend(["-w".into(), w.clone()]); }
         a.push(stack.service.clone().unwrap_or_default());
     } else {
         // The box's own network: the inner default bridge has no DNS for dat-proxy.
-        a.extend(["docker", "run", "--rm", "--network", "host", "-v", "/work:/work", "-w"].map(String::from));
+        a.extend(["docker", "run", "--rm", "--name", &gate_container(gate), "--network", "host", "-v", "/work:/work", "-w"].map(String::from));
         a.push(stack.workdir.clone().unwrap_or_else(|| "/work".into()));
         if let Some(u) = &stack.user { a.extend(["-u".into(), u.clone()]); }
         a.push(DOCKERFILE_TAG.into());
     }
     a.extend(["sh".into(), "-c".into(), cmd.into()]);
     a
+}
+
+fn gate_container(gate: &str) -> String {
+    format!("dat-gate-{gate}")
+}
+
+/// Kills every process in the service whose environment has `DAT_GATE=<gate>`; exits non-zero
+/// if it can't tell (no `tr`) or one survives, so the caller falls back to a restart. Only sh,
+/// tr, grep and kill: works in busybox and debian images. Two passes catch late forks.
+fn kill_script(gate: &str) -> String {
+    let marked = format!("tr '\\0' '\\n' < \"$p/environ\" 2>/dev/null | grep -qx 'DAT_GATE={gate}'");
+    format!("command -v tr >/dev/null || exit 1; for pass in 1 2; do for p in /proc/[0-9]*; do \
+        [ \"${{p#/proc/}}\" = \"$$\" ] && continue; {marked} && kill -9 \"${{p#/proc/}}\" 2>/dev/null; done; done; \
+        sleep 1; for p in /proc/[0-9]*; do [ -d \"$p\" ] || continue; {marked} && exit 1; done; exit 0")
+}
+
+/// `docker exec` arguments that stop a timed-out gate's processes in the box.
+pub fn kill_args(key: &str, stack: &Stack, gate: &str) -> Vec<String> {
+    match &stack.compose {
+        Some(compose) => {
+            let mut a = compose_in_box(key, compose);
+            a.extend(["exec", "-T", "-u", "0"].map(String::from));
+            a.extend([stack.service.clone().unwrap_or_default(), "sh".into(), "-c".into(), kill_script(gate)]);
+            a
+        }
+        None => vec!["exec".into(), box_name(key), "docker".into(), "rm".into(), "-f".into(), gate_container(gate)],
+    }
+}
+
+/// Fallback when `kill_args` fails for a compose stack: restart the gate's service.
+pub fn restart_args(key: &str, stack: &Stack) -> Option<Vec<String>> {
+    let mut a = compose_in_box(key, stack.compose.as_deref()?);
+    a.extend(["restart".into(), stack.service.clone().unwrap_or_default()]);
+    Some(a)
 }
 
 /// `localhost`, loopback and the compose services: in-stack HTTP must not go to the proxy.
@@ -355,13 +396,31 @@ fn docker(args: &[&str]) -> Result<std::process::Output> {
 }
 
 async fn docker_async(args: &[String], timeout: Duration) -> Result<(bool, String)> {
+    Ok(docker_timed(args, timeout).await?.unwrap_or_else(|| (false, format!("timed out after {} s", timeout.as_secs()))))
+}
+
+/// `None` on timeout. Only the `docker` client is killed then; what it started keeps running.
+async fn docker_timed(args: &[String], timeout: Duration) -> Result<Option<(bool, String)>> {
     let run = tokio::process::Command::new("docker").args(args).kill_on_drop(true).output();
     match tokio::time::timeout(timeout, run).await {
         Ok(out) => {
             let out = out?;
-            Ok((out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)))
+            Ok(Some((out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))))
         }
-        Err(_) => Ok((false, format!("timed out after {} s", timeout.as_secs()))),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Stops a timed-out gate inside the box: by marker, else (compose) by restarting its service.
+async fn kill_gate(key: &str, stack: &Stack, gate: &str) -> String {
+    let (ok, out) = docker_async(&kill_args(key, stack, gate), Duration::from_secs(60)).await.unwrap_or_else(|e| (false, format!("{e:#}")));
+    if ok { return "its processes were killed".into(); }
+    let Some(restart) = restart_args(key, stack) else { return format!("removing its container failed: {}", out.trim()) };
+    eprintln!("gate {gate} in {}: kill by marker failed ({}); restarting the service", box_name(key), out.trim());
+    match docker_async(&restart, Duration::from_secs(300)).await {
+        Ok((true, _)) => "its service was restarted".into(),
+        Ok((false, o)) => format!("restarting its service failed: {}", o.trim()),
+        Err(e) => format!("restarting its service failed: {e:#}"),
     }
 }
 
@@ -483,12 +542,20 @@ async fn sweep(key: &str) -> Result<Swept> {
 
 /// Runs one gate command in the run's box, creating the box first if needed.
 pub async fn exec(t: &Target, name: &str, cmd: &str) -> Result<GateResult> {
+    exec_timeout(t, name, cmd, EXEC_TIMEOUT).await
+}
+
+async fn exec_timeout(t: &Target, name: &str, cmd: &str, timeout: Duration) -> Result<GateResult> {
     let stack = t.repo.stack.as_ref().context("repository has no stack")?;
     let _lock = lock_key(&t.root, &t.key).await?;
     if let Some(failed) = ensure(t).await? {
         return Ok(failed);
     }
-    let (ok, text) = docker_async(&exec_args(&t.key, stack, cmd), EXEC_TIMEOUT).await?;
+    let gate = crate::runner::random_key()?[..12].to_string();
+    let (ok, text) = match docker_timed(&exec_args(&t.key, stack, cmd, &gate), timeout).await? {
+        Some(done) => done,
+        None => (false, format!("timed out after {} s; {}", timeout.as_secs(), kill_gate(&t.key, stack, &gate).await)),
+    };
     settle_sweep(&t.root, &t.key, sweep(&t.key).await, &t.sink)?;
     Ok(GateResult { name: name.into(), ok, output: crate::gates::tail(&text) })
 }
@@ -961,12 +1028,30 @@ mod tests {
     #[test]
     fn exec_args_for_compose_and_dockerfile() {
         let repo = compose_repo();
-        assert_eq!(exec_args("AYM-1", repo.stack.as_ref().unwrap(), "vendor/bin/codecept run"),
+        assert_eq!(exec_args("AYM-1", repo.stack.as_ref().unwrap(), "vendor/bin/codecept run", "g1"),
             ["exec", "-w", "/work", "dat-box-AYM-1", "docker", "compose", "-f", "docker-compose.yml", "-f", "/dat/override.yml",
-             "exec", "-T", "-u", "1000", "-w", "/var/docker/backend", "app", "sh", "-c", "vendor/bin/codecept run"]);
+             "exec", "-T", "-e", "DAT_GATE=g1", "-u", "1000", "-w", "/var/docker/backend", "app", "sh", "-c", "vendor/bin/codecept run"]);
         let df: Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: Dockerfile}").unwrap();
-        assert_eq!(exec_args("K", df.stack.as_ref().unwrap(), "make test"),
-            ["exec", "-w", "/work", "dat-box-K", "docker", "run", "--rm", "--network", "host", "-v", "/work:/work", "-w", "/work", DOCKERFILE_TAG, "sh", "-c", "make test"]);
+        assert_eq!(exec_args("K", df.stack.as_ref().unwrap(), "make test", "g2"),
+            ["exec", "-w", "/work", "dat-box-K", "docker", "run", "--rm", "--name", "dat-gate-g2", "--network", "host", "-v", "/work:/work",
+             "-w", "/work", DOCKERFILE_TAG, "sh", "-c", "make test"]);
+    }
+
+    #[test]
+    fn timed_out_gates_are_killed_by_marker() {
+        let repo = compose_repo();
+        let s = repo.stack.as_ref().unwrap();
+        let kill = kill_args("AYM-1", s, "g1");
+        assert_eq!(kill[..16], ["exec", "-w", "/work", "dat-box-AYM-1", "docker", "compose", "-f", "docker-compose.yml", "-f", "/dat/override.yml",
+             "exec", "-T", "-u", "0", "app", "sh"]);
+        assert_eq!(kill[16], "-c");
+        assert!(kill[17].contains("grep -qx 'DAT_GATE=g1'") && kill[17].contains("kill -9"), "{}", kill[17]);
+        assert_eq!(restart_args("AYM-1", s).unwrap(), ["exec", "-w", "/work", "dat-box-AYM-1", "docker", "compose", "-f", "docker-compose.yml",
+            "-f", "/dat/override.yml", "restart", "app"]);
+        let df: Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: Dockerfile}").unwrap();
+        let s = df.stack.as_ref().unwrap();
+        assert_eq!(kill_args("K", s, "g2"), ["exec", "dat-box-K", "docker", "rm", "-f", "dat-gate-g2"]);
+        assert!(restart_args("K", s).is_none());
     }
 
     #[test]
@@ -1222,6 +1307,12 @@ mod tests {
         let r = exec(&t, "test", "echo PING | nc -w 2 redis 6379 | grep -q PONG && echo reachable").await.unwrap();
         assert!(r.ok && r.output.contains("reachable"), "{}", r.output);
         assert!(events.lock().unwrap().iter().any(|e| e == "box_up"));
+
+        // A6: a timed-out gate's processes (a background child too) don't outlive it.
+        let r = exec_timeout(&t, "slow", "sleep 299 & sleep 299", Duration::from_secs(3)).await.unwrap();
+        assert!(!r.ok && r.output.contains("timed out") && r.output.contains("processes were killed"), "{}", r.output);
+        let r = exec(&t, "ps", "ps | grep '[s]leep 299'; true").await.unwrap();
+        assert!(!r.output.contains("sleep 299"), "timed-out gate still running: {}", r.output);
 
         let r = exec(&t, "egress", "nc -w 5 1.1.1.1 443 </dev/null").await.unwrap();
         assert!(!r.ok, "inner container reached the internet: {}", r.output);
