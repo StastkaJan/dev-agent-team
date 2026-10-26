@@ -251,8 +251,8 @@ workers:
 - **Migration.** After `migrate_after` (default 0 extra minutes), the run migrates:
   1. **Place.** It is placed again (§7.2), excluding the lost worker.
   2. **Reset.** The new machine syncs code (§5) and creates the worktree at `ctx.synced_sha`.
-     Work after that commit is redone; at most one agent job is lost. The old box isn't reused:
-     so the new machine builds a fresh box.
+     Work after that commit is redone; at most one agent job is lost. The old box isn't reused;
+     the new machine builds a fresh one.
   3. **Record.** `ctx.worker` changes, and a `migrated` event records from, to and synced_sha.
 - **Old worker returns.** The laptop cancels the run's ops there and sends `forget(key)`
   (teardown plus worktree removal). The laptop's `refs/dat/<key>` is the only truth.
