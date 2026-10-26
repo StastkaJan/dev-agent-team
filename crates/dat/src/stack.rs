@@ -1559,6 +1559,12 @@ mod tests {
         assert!(root.join("data/boxes/BAD/next_try").exists(), "the failure schedules a retry");
         // Once the backoff has passed, BACKOFF is tried again.
         drop(busy);
+        // A child that a parallel test is spawning holds a copy of `busy` (and its flock) until it execs.
+        let t0 = Instant::now();
+        while try_lock_key(root, "BUSY").unwrap().is_none() {
+            assert!(t0.elapsed() < Duration::from_secs(5), "BUSY stays locked after drop");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let again = std::sync::Mutex::new(Vec::new());
         let (removed, _) = reap_with(root, &boxes, |k| k == "KEPT", 1060, |key| { again.lock().unwrap().push(key); async { Ok(()) } }).await;
         assert!(removed.contains(&"BACKOFF".to_string()) && removed.contains(&"BUSY".to_string()), "{removed:?}");
