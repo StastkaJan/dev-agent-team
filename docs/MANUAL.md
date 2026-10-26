@@ -230,24 +230,35 @@ aym:
 ```
 
 - `files:` are mounted read-only into the box from your source checkout. They never
-  appear in the worktree that agents see. Every match must be git-ignored.
+  appear in the worktree that agent containers mount, so an agent holding a Claude
+  token never sees them. Every match must be git-ignored. This is not a guard against
+  exfiltration: gate commands are written by agents and run in the box, so a gate
+  could copy a secret into the worktree or print it. Put only test credentials there.
 - A `preload_images` entry with a `context` follows the branch: if the branch changed
   that folder, the image is built inside the box and never reaches your image store.
   Otherwise your own image is copied in.
+- Each box has its own internal network (`dat-box-<key>`) shared only with
+  `dat-proxy`, which is its only way out to the internet. Boxes can't reach each
+  other, agent containers, or ports the stack publishes inside another box. Inner
+  containers get the proxy variables, with the compose service names in `NO_PROXY`.
 
 ### One-time worker setup
 
-1. Install [Sysbox](https://github.com/nestybox/sysbox) (runtime `sysbox-runc`).
+1. Docker 26 or newer, and [Sysbox](https://github.com/nestybox/sysbox) (runtime
+   `sysbox-runc`).
 2. Build the box image: `docker build -t dat/box images/box`.
-3. Mount the worktrees folder `nosuid,nodev` (the box can write files as root there):
+3. Mount the worktrees folder `nosuid,nodev` (the box can write files as root there).
+   Use absolute paths; from the dat checkout:
    ```
    mkdir -p data/worktrees
-   sudo mount --bind -o nosuid,nodev data/worktrees data/worktrees
+   sudo mount --bind -o nosuid,nodev "$PWD/data/worktrees" "$PWD/data/worktrees"
+   echo "$PWD/data/worktrees $PWD/data/worktrees none bind,nosuid,nodev 0 0" | sudo tee -a /etc/fstab
    ```
-   Add an fstab line to keep it across reboots. Box repos refuse to run without it.
+   The fstab line keeps it across reboots. Box repos refuse to run without it.
 4. Build the project's own images on this machine as its README says, then
    `dat stack images <repo>` prints the `docker build` commands (with the
    `dat.context` label) for the `preload_images`.
+5. Set `boxes.memory_budget` (see Limits) so that each box repo's `stack.memory` fits.
 
 `dat doctor` checks all of this for repositories with `stack:`.
 
@@ -261,8 +272,24 @@ boxes:
   max: 2               # boxes running at once on this machine
 ```
 
-When a limit is reached the gate waits (`box_waiting` event) and retries on the next
-tick.
+When a limit is reached the gate waits: a `box_waiting` event names the boxes holding
+the capacity, and admission is retried every 15 s for up to 2 hours. A box that can
+never fit (its `stack.memory` is over the budget, or `max` is 0) fails at once, and
+the run escalates. Boxes left by `dat stack gate` count too; remove them with
+`dat stack down <key>`.
+
+Failures on the worker's side (inner daemon won't start, a preload image is missing,
+an image can't be loaded) escalate the run. Failures that may come from the branch
+(its Dockerfile or compose file, `prepare`, `compose up`) go back to the agent as the
+gate `box`.
+
+**Residual risk:** a repository's cache volumes are reused between runs, and box root
+can write to them. A previous run of the same repository could leave tampered layers or
+pulled images there for the next run. Preloaded images are matched by image ID, which
+doesn't re-verify their layers on disk. Runs of other repositories never share a volume.
+
+If `dat-proxy` restarts (dat restarts it when its DNS goes stale), running boxes lose
+the proxy until their next gate command reconnects it.
 
 ### Commands
 
@@ -275,7 +302,11 @@ tick.
 
 Boxes made by `dat serve` are removed automatically once the run leaves the gate
 states. Boxes started by hand with `dat stack gate` are not touched by serve: remove
-them with `dat stack down <key>`. `scripts/box-acceptance.sh` runs a two-box
+them with `dat stack down <key>`. Teardown checks the worktree from the host; if
+root-owned or setuid files are still there after a fixer pass, it fails. During a
+gate that escalates the run. From the reaper it is logged, recorded as
+`box_teardown_failed` (once per distinct error; the last one is in
+`data/boxes/<key>/last_error`), and retried every minute. `scripts/box-acceptance.sh` runs a two-box
 acceptance test against an aym checkout.
 
 ## 8. Troubleshooting

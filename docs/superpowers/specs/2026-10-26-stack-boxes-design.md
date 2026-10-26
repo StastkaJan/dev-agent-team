@@ -15,7 +15,9 @@ internet, or other runs.
 
 Non-goals: agents using the stack (they keep seeing gate results only), UAT/preview
 environments, VM backends, macOS boxes, focused gates and better failure output (a separate
-small spec).
+small spec). Also out of scope: protecting a run from an earlier run of the *same*
+repository. Its cache volume is reused and box root can write to it, so a previous run
+could leave tampered layers or images behind (accepted residual risk, see §6).
 
 ## 2. Decisions (from #6/#7 exploration)
 
@@ -101,7 +103,9 @@ ensure(key, repo, wt) ──► box exists & healthy? ──yes──► exec ga
   - fewer than `stack.max_boxes` boxes are running for this repository (default 2). This
     also sets how many cache volumes the repo has.
 
-  Otherwise the gate waits (`box_waiting` event) and retries on the next tick. Example: a
+  Otherwise the gate waits (`box_waiting` event, naming the boxes holding capacity) and
+  retries every 15 s, for up to 2 hours. A box that can never fit (memory over the
+  budget, `max` or `max_boxes` 0) fails at once. Example: a
   27 GB machine with aym at `memory: 10g` runs one aym box; a 64 GB worker runs two.
 - **The settings-reload path** (`serve` returns when settings change) must not tear down boxes.
 
@@ -109,7 +113,7 @@ ensure(key, repo, wt) ──► box exists & healthy? ──yes──► exec ga
 
 ```
 docker run -d --name dat-box-<key> --label dat.box=<key> --runtime=sysbox-runc
-  --network dat-agents                      # --internal: only dat-proxy is reachable
+  --network dat-box-<key>                   # own --internal network; dat-proxy is connected to it
   --memory <m> --cpus <c> --pids-limit 8192
   -e HTTPS_PROXY/HTTP_PROXY=http://<key>:x@dat-proxy:3128 (+ lowercase)
   -v <worktree>:/work
@@ -128,7 +132,11 @@ docker run -d --name dat-box-<key> --label dat.box=<key> --runtime=sysbox-runc
   `gates.rs`, and the repo's `egress`. It's written when the box is created and removed at
   teardown.
 - `docker-config.json` sets `proxies.default` so inner containers get the proxy variables.
-  They have no other way out.
+  They have no other way out. Its `noProxy` (and `NO_PROXY`/`no_proxy` in `override.yml`
+  for every service) lists `localhost`, `127.0.0.1` and the compose services, so in-stack
+  HTTP doesn't go to the proxy. dat drops `ndots:0` from the box's resolv.conf: inner
+  containers inherit it, and with ndots set the inner resolver doesn't forward the
+  single-label name `dat-proxy`.
 - `override.yml` is generated from `docker compose config --services`. Each service gets
   `tmpfs: [/sys/class/thermal, /sys/class/hwmon]`, because Sysbox fakes these files and
   ClickHouse crashes on them. dat owns this file, and the project's compose stays as the
@@ -244,6 +252,18 @@ So:
    the mount point. These paths are normally gitignored. The sweep fixes the owner, and
    `git::commit_all` must not pick them up, so dat checks every `files:` match against
    `git check-ignore` when the box is created and refuses any that aren't ignored.
+   This keeps secrets out of agent containers; it is not an exfiltration guard. Gate
+   commands are agent-written and could copy them into the worktree.
+6. **One network per box.** `dat-box-<key>` is `--internal` and holds only the box and
+   `dat-proxy`, so the proxy is the only way out, and boxes can't reach each other, agent
+   containers on `dat-agents`, or ports an inner dockerd publishes. On a shared bridge,
+   box root (with NET_RAW) could also spoof the proxy and read other runs' proxy keys.
+7. **Cache volumes are trusted per repository.** A reused volume is writable by box root,
+   so an earlier run of the same repository can tamper with cached layers or pulled
+   images. Accepted; volumes are never shared across repositories.
+8. **Teardown failures.** A teardown that leaves the worktree dirty escalates when it runs
+   from a gate. From the reaper it's logged, recorded as `box_teardown_failed` once per
+   distinct error (`data/boxes/<key>/last_error`), and retried every minute.
 
 ## 7. Doctor
 

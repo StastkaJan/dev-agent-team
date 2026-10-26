@@ -108,32 +108,54 @@ Repositories with a `stack:` block run their gates in a **box** instead of a pla
 gate container (`stack.rs`, see the [manual](MANUAL.md#7-project-stacks-boxes)).
 
 - **What runs where.** One box per run, `dat-box-<key>`: a Sysbox container with its
-  own Docker daemon (unix socket only) on the `dat-agents` network, so the proxy is
-  its only way out. The worktree is mounted at `/work`. Inside, the project's compose
+  own Docker daemon (unix socket only). Each box has its own internal network,
+  `dat-box-<key>`, with `dat-proxy` connected to it: the proxy is its only way out to
+  the internet, and it can't reach other boxes or agent containers. Inner containers
+  get the proxy from the box's Docker config, and `NO_PROXY` lists the compose
+  services. A `dat-proxy` restart drops it from the box networks; the next gate
+  command reconnects it. The worktree is mounted at `/work`. Inside, the project's compose
   stack runs, and each gate command is a `compose exec`. The stack stays up between
   gates. Images come from a per-repo cache volume (leased by one box at a time) and
   are preloaded from the worker's image store, or built in the box when the branch
   changed the build context.
 - **State.** Nothing in SQLite. Docker labels on the box carry the key, repo, memory
   and cache volume. `data/boxes/<key>/` holds `state.json`, `override.yml`,
-  `docker-config.json`, `placeholders.json` and `ready`. A box is reused only when it
-  is running and has `ready`. Progress shows up as events: `box_up` (phase timings and
-  image sources), `box_waiting`, `box_failed`, `box_down`, `box_teardown_failed`.
+  `docker-config.json`, `placeholders.json`, `ready` and, after a failed reaper
+  teardown, `last_error`. A box is reused only when it is running, has `ready`, and
+  its `state.json` names the same worktree. `data/boxes/<key>.lock` is held while a
+  gate runs in the box and during teardown. Progress shows up as events: `box_up`
+  (phase timings and image sources), `box_waiting`, `box_failed`, `box_down`,
+  `box_teardown_failed`.
+- **Admission.** Under `data/boxes/.admit.lock`, against `boxes.memory_budget`,
+  `boxes.max` and `stack.max_boxes`. If it doesn't fit, it retries every 15 s for up
+  to 2 hours, and `box_waiting` names the boxes holding capacity. A box that can never
+  fit fails at once.
+- **Failures.** Worker-side setup failures (inner daemon, Docker config, reset,
+  preload, image prune, mount check, `files:`, admission) are errors and escalate the
+  run. Failures the branch may cause (in-box builds, `compose config`, `prepare`,
+  `compose up`) become the failed gate `box` that the agent fixes. Either way the box
+  is torn down first.
 - **Host safety.** Root in the box is the real root on the worktree, so: worktrees
   must be on a `nosuid,nodev` mount; the box is swept (`chown`, drop setuid/setgid)
   after gates and at teardown; no host execution of worktree content; no privileged
   flags, Docker socket or published ports; `files:` are read-only mounts that never
-  enter the worktree.
+  enter the worktree agent containers mount. That keeps secrets away from agents
+  holding a Claude token; it does not stop a gate command (written by an agent) from
+  copying them. A repository's cache volume is reused and writable by box root, so a
+  previous run of the same repository could tamper with cached layers or images.
 - **Teardown.** The inner daemon is reset, the box is swept from inside, then
-  `docker rm -f`. The host then checks the worktree: no file owned by someone else,
-  no setuid/setgid. If that fails, a one-shot network-less fixer box sweeps the tree
-  and the check runs again. If it is still dirty, teardown errors and the run
-  escalates.
-- **Reaper.** `serve` runs it every 60 s. It removes boxes that `serve` created
-  whose run is no longer in a gate state (Planning, Chunks, CodeReview, Verify). A
-  failing teardown is recorded as `box_teardown_failed` and the reaper carries on
-  with the next box. Boxes started by hand (`dat stack gate`) are never reaped; use
-  `dat stack down <key>`.
+  `docker rm -f` and the box network is removed. The host then checks the worktree:
+  no file owned by someone else, no setuid/setgid. If that fails, a one-shot
+  network-less fixer box sweeps the tree and the check runs again. If it is still
+  dirty, teardown errors: from a gate (`ensure`) the run escalates.
+- **Reaper.** `serve` runs it in the background at startup and every 60 s. It
+  removes boxes that `serve` created whose run is no longer in a gate state
+  (Planning, Chunks, CodeReview, Verify), finishes leftover box dirs of such boxes
+  (managed only), and removes box networks nothing owns. A box whose lock is held is
+  skipped for that pass. A failing teardown is logged, recorded as
+  `box_teardown_failed` when its error differs from the last one, and retried every
+  minute; the reaper carries on with the next box. Boxes started by hand
+  (`dat stack gate`) are never reaped; use `dat stack down <key>`.
 
 ## Claude subscriptions and quota
 
