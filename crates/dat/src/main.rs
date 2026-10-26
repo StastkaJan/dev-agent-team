@@ -284,6 +284,7 @@ async fn main() -> Result<()> {
                     anyhow::ensure!(r.stack.is_some(), "{repo} has no `stack:`");
                     let wt = std::fs::canonicalize(&worktree).with_context(|| format!("worktree {}", worktree.display()))?;
                     let key = key.unwrap_or_else(|| wt.file_name().unwrap_or_default().to_string_lossy().into_owned());
+                    stack::check_key(&key)?;
                     let base = match base {
                         Some(b) => Some(b),
                         None => r.base_branch().ok().and_then(|b| git::merge_base(&wt, &b).ok()),

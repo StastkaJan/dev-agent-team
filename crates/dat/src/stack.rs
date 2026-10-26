@@ -498,11 +498,24 @@ fn ids() -> Result<(u32, u32)> {
 }
 
 fn box_dir(root: &Path, key: &str) -> PathBuf {
+    debug_assert!(valid_key(key), "unvalidated box key {key:?}");
     root.join("data/boxes").join(key)
+}
+
+/// Box keys name files under data/boxes and docker objects: ASCII alphanumerics, `-`, `_`, `.`
+/// only, no `..`.
+pub fn valid_key(k: &str) -> bool {
+    !k.is_empty() && !k.contains("..") && k.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+pub fn check_key(k: &str) -> Result<()> {
+    anyhow::ensure!(valid_key(k), "invalid box key {k:?}: use ASCII letters, digits, `-`, `_` and `.` (no `..`, no `/`)");
+    Ok(())
 }
 
 /// data/boxes/<key>.lock: held by `exec` and `teardown` so the reaper never races a live box.
 fn lock_file(root: &Path, key: &str) -> Result<std::fs::File> {
+    check_key(key)?;
     let dir = root.join("data/boxes");
     std::fs::create_dir_all(&dir)?;
     let p = dir.join(format!("{key}.lock"));
@@ -992,9 +1005,12 @@ async fn teardown(root: &Path, key: &str) -> Result<()> {
 /// `dat stack down <key>`: waits for a run using the box to finish its command. A key with neither a container nor a box dir
 /// is an error instead of a silent success. Returns the line to print.
 pub async fn down(root: &Path, key: &str) -> Result<String> {
+    check_key(key)?;
+    // Unknown keys must not leave a lock file behind: look before locking, then recheck under it.
+    let exists = || -> Result<bool> { Ok(list()?.iter().any(|b| b.key == key) || box_dir(root, key).exists()) };
+    down_report(key, exists()?)?;
     let _lock = lock_key(root, key).await?;
-    let existed = list()?.iter().any(|b| b.key == key) || box_dir(root, key).exists();
-    let line = down_report(key, existed)?;
+    let line = down_report(key, exists()?)?;
     teardown_locked(root, key).await?;
     Ok(line)
 }
@@ -1004,9 +1020,9 @@ fn down_report(key: &str, existed: bool) -> Result<String> {
     Ok(format!("removed {key}"))
 }
 
-fn worktree_unknown(key: &str, dir: &Path) -> String {
+fn worktree_unknown(key: &str) -> String {
     format!("teardown {key}: worktree unknown (no state.json, no /work mount), so it can't be verified; \
-        remove {} after checking the worktree yourself", dir.display())
+        remove data/boxes/{key} after checking the worktree yourself")
 }
 
 /// Inner stack down, box removed, then the worktree verified from the host (as the host user)
@@ -1053,7 +1069,7 @@ async fn teardown_locked(root: &Path, key: &str) -> Result<()> {
         anyhow::ensure!(out.status.success(), "docker rm {}: {}", box_name(key), String::from_utf8_lossy(&out.stderr).trim());
     }
     box_net_down(key)?;
-    anyhow::ensure!(!wt.is_empty(), "{}", worktree_unknown(key, &dir));
+    anyhow::ensure!(!wt.is_empty(), "{}", worktree_unknown(key));
     // Docker created empty root-owned mount points for `files:` in the worktree; drop them
     // before the host check, which would flag them.
     if let Ok(list) = std::fs::read_to_string(dir.join("placeholders.json")) {
@@ -1377,8 +1393,25 @@ mod tests {
     fn down_names_a_missing_box_and_the_manual_fix_for_an_unknown_worktree() {
         assert_eq!(down_report("K-1", true).unwrap(), "removed K-1");
         assert_eq!(down_report("K-2", false).unwrap_err().to_string(), "no box K-2");
-        let m = worktree_unknown("K-1", Path::new("/r/data/boxes/K-1"));
-        assert!(m.contains("remove /r/data/boxes/K-1 after checking the worktree yourself"), "{m}");
+        let m = worktree_unknown("K-1");
+        assert!(m.contains("remove data/boxes/K-1 after checking the worktree yourself"), "{m}");
+    }
+
+    #[test]
+    fn keys_are_plain_names() {
+        for k in ["AYM-1", "calcstack-1", "a_b.c", "K1"] { assert!(valid_key(k), "{k}"); }
+        for k in ["", "../x", "a/b", "..", "a..b", "a b", "k\u{e9}", "-/"] { assert!(!valid_key(k), "{k:?}"); }
+    }
+
+    #[tokio::test]
+    async fn down_on_an_unknown_key_leaves_no_lock_file() {
+        if std::process::Command::new("docker").arg("info").output().map_or(true, |o| !o.status.success()) { return; }
+        let root = tempfile::tempdir().unwrap();
+        let e = down(root.path(), "NOPE-UNKNOWN-1").await.unwrap_err().to_string();
+        assert_eq!(e, "no box NOPE-UNKNOWN-1");
+        assert!(!root.path().join("data/boxes").exists() || std::fs::read_dir(root.path().join("data/boxes")).unwrap().next().is_none());
+        assert!(down(root.path(), "../x").await.unwrap_err().to_string().contains("invalid box key"));
+        assert!(!root.path().join("data/x.lock").exists());
     }
 
     #[test]

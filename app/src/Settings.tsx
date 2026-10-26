@@ -132,8 +132,8 @@ export default function Settings() {
         <section className="card"><div className="toolbar"><h3>Setup check</h3><button onClick={checkSetup}>Check again</button></div>
           {!doctor ? <p className="muted">Checking…</p> : <table><tbody>{doctor.map((c) => <tr key={c.name}>
             <td className="nowrap">{c.name}</td>
-            <td><span className={c.ok ? "settings-configured" : "error"}>{!c.ok ? "Needs setup" : c.warn ? "Warning" : "OK"}</span></td>
-            <td className={c.ok ? "muted" : ""}>{c.detail}</td>
+            <td><span className={!c.ok ? "error" : c.warn ? "settings-warning" : "settings-configured"}>{!c.ok ? "Needs setup" : c.warn ? "Warning" : "OK"}</span></td>
+            <td className={c.ok && !c.warn ? "muted" : ""}>{c.detail}</td>
           </tr>)}</tbody></table>}
         </section>
         <section className="card"><h3>Ticket tracker</h3>
