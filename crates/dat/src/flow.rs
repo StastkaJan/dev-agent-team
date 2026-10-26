@@ -376,6 +376,10 @@ impl App {
                     "role": role, "credential": cred_id, "error": out.error.as_ref().map(|e| format!("{e:?}")),
                     "timed_out": out.timed_out, "cost_usd": out.cost_usd, "tokens": out.tokens, "models": out.models, "output": out.output}))
             })?;
+            // Every arm below runs host git on the worktree (commit_all or reset_to).
+            if wt.is_some() && writes {
+                self.sweep_box(key, ctx).await?;
+            }
             match (&out.error, out.output) {
                 (Some(ErrorKind::Quota | ErrorKind::Auth), _) => {
                     if let (Some(w), Some(sha)) = (&wt, &checkpoint) {
@@ -712,6 +716,7 @@ impl App {
             "description": info.description, "comments": comments}));
         // A worktree made from base before the PR was known: move it onto the PR branch.
         if let (Some(wt), Some(branch)) = (ctx.worktree.clone(), ctx.branch.clone()) {
+            self.sweep_box(key, ctx).await?; // baseline gates may have started a box
             git::restart(&wt, &branch, &info.branch)?;
             ctx.base_sha = Some(git::head(&wt)?);
             ctx.baseline_ok = None;
@@ -811,15 +816,27 @@ impl App {
 
     /// Gate target for this run; box events go to the run's event log.
     pub(crate) fn target(&self, key: &str, ctx: &Ctx) -> Result<crate::stack::Target> {
-        let (root, k) = (self.root.clone(), key.to_string());
-        let sink: crate::stack::Sink = Arc::new(move |kind, data| {
-            if let Ok(c) = db::open(&root.join("data/state.db")) { let _ = db::event(&c, Some(&k), None, kind, &data); }
-        });
         Ok(crate::stack::Target {
             root: self.root.clone(), key: key.into(), repo_name: ctx.repo.clone().context("repository name")?,
             repo: self.repo(ctx)?.clone(), wt: Self::wt(ctx)?, base_sha: ctx.base_sha.clone(),
-            boxes: self.profile.boxes.clone(), managed: true, sink,
+            boxes: self.profile.boxes.clone(), managed: true, sink: self.box_sink(key),
         })
+    }
+
+    fn box_sink(&self, key: &str) -> crate::stack::Sink {
+        let (root, k) = (self.root.clone(), key.to_string());
+        Arc::new(move |kind, data| {
+            if let Ok(c) = db::open(&root.join("data/state.db")) { let _ = db::event(&c, Some(&k), None, kind, &data); }
+        })
+    }
+
+    /// Box repos: a running stack may have created root-owned files since the last gate, which
+    /// would break host git (`add -A`, `clean`). Sweep before git touches the worktree.
+    async fn sweep_box(&self, key: &str, ctx: &Ctx) -> Result<()> {
+        if self.repo(ctx).is_ok_and(|r| r.stack.is_some()) {
+            crate::stack::sweep_now(&self.root, key, &self.box_sink(key)).await?;
+        }
+        Ok(())
     }
 
     pub(crate) fn wt(ctx: &Ctx) -> Result<PathBuf> {

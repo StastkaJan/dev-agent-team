@@ -489,18 +489,37 @@ pub async fn exec(t: &Target, name: &str, cmd: &str) -> Result<GateResult> {
         return Ok(failed);
     }
     let (ok, text) = docker_async(&exec_args(&t.key, stack, cmd), EXEC_TIMEOUT).await?;
-    let swept = sweep(&t.key).await;
+    settle_sweep(&t.root, &t.key, sweep(&t.key).await, &t.sink)?;
+    Ok(GateResult { name: name.into(), ok, output: crate::gates::tail(&text) })
+}
+
+/// A sweep's outcome for a running box: setuid/setgid left behind (or a sweep that could not
+/// run) is fatal and drops `ready`, so the next gate rebuilds the box; files a service
+/// re-created as root are a `box_sweep_incomplete` event.
+fn settle_sweep(root: &Path, key: &str, swept: Result<Swept>, sink: &Sink) -> Result<()> {
     if !matches!(swept, Ok(Swept { setuid: None, .. })) {
-        let _ = std::fs::remove_file(box_dir(&t.root, &t.key).join("ready")); // next call rebuilds
+        let _ = std::fs::remove_file(box_dir(root, key).join("ready")); // next call rebuilds
     }
     let swept = swept?;
     if let Some(left) = swept.setuid {
-        bail!("sweep left setuid/setgid {left} in {}; refusing to continue", t.wt.display());
+        bail!("sweep left setuid/setgid {left} in the worktree of {}; refusing to continue", box_name(key));
     }
     if let Some(left) = swept.owner {
-        (t.sink)("box_sweep_incomplete", json!({"path": left}));
+        sink("box_sweep_incomplete", json!({"path": left}));
     }
-    Ok(GateResult { name: name.into(), ok, output: crate::gates::tail(&text) })
+    Ok(())
+}
+
+/// Sweeps the worktree of a running box now, before the host runs git on it: a service may
+/// have created root-owned files since the last gate. No-op when no box runs for `key`. If
+/// the key lock is busy, an `exec` is running and sweeps when it finishes.
+pub async fn sweep_now(root: &Path, key: &str, sink: &Sink) -> Result<()> {
+    let running = docker(&["inspect", "-f", "{{.State.Running}}", &box_name(key)])?;
+    if String::from_utf8_lossy(&running.stdout).trim() != "true" {
+        return Ok(());
+    }
+    let Some(_lock) = try_lock_key(root, key)? else { return Ok(()) };
+    settle_sweep(root, key, sweep(key).await, sink)
 }
 
 /// Box up and healthy. `Some(result)` is a box setup failure the branch may have caused,
@@ -1249,6 +1268,21 @@ mod tests {
         let m = std::fs::metadata(wt.join("planted")).unwrap();
         assert_eq!(m.uid(), unsafe_uid());
         assert_eq!(m.mode() & 0o6000, 0, "setuid survived the sweep");
+
+        // A5: a root-only dir a running service made between gates breaks host git; sweep_now
+        // fixes it, unless an exec holds the key lock (that exec sweeps when it finishes).
+        let planted = std::process::Command::new("docker")
+            .args(["exec", &box_name("STK-1"), "sh", "-c", "mkdir -p /work/svc/cache && touch /work/svc/cache/x && chmod 700 /work/svc"]).output().unwrap();
+        assert!(planted.status.success());
+        assert!(host_dirty(&wt, unsafe_uid()).unwrap().is_some());
+        let held = lock_file(&root, "STK-1").unwrap();
+        held.lock().unwrap();
+        sweep_now(&root, "STK-1", &t.sink).await.unwrap();
+        assert!(host_dirty(&wt, unsafe_uid()).unwrap().is_some(), "swept while the key lock was held");
+        drop(held);
+        sweep_now(&root, "STK-1", &t.sink).await.unwrap();
+        assert_eq!(host_dirty(&wt, unsafe_uid()).unwrap(), None);
+        sweep_now(&root, "NO-SUCH-BOX", &t.sink).await.unwrap();
 
         // A file planted behind exec's back (no sweep ran) must still end up host-owned, no setuid.
         let planted = std::process::Command::new("docker")
