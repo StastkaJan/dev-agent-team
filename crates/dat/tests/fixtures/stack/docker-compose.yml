@@ -1,0 +1,11 @@
+# stack.rs integration test: one app, one dependency, unmodified compose.
+# The app mounts the worktree like a real project's compose does (gate commands write into it).
+services:
+  app:
+    image: busybox:1.36
+    command: sleep infinity
+    working_dir: /work
+    volumes:
+      - .:/work
+  redis:
+    image: redis:7-alpine

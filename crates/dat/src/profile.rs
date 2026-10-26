@@ -58,6 +58,8 @@ pub struct Profile {
     pub pr: PrRules,
     #[serde(default)]
     pub review: ReviewRules,
+    #[serde(default)]
+    pub boxes: Boxes,
     #[serde(skip)]
     pub dir: PathBuf,
     #[serde(skip)]
@@ -112,6 +114,114 @@ pub struct Commands {
     pub build: Option<String>,
 }
 
+/// Project-defined runtime for gates, run in a Sysbox box (stack.rs).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stack {
+    pub compose: Option<String>,
+    pub dockerfile: Option<String>,
+    /// Compose service the gate commands run in.
+    pub service: Option<String>,
+    pub workdir: Option<String>,
+    pub user: Option<String>,
+    #[serde(default)]
+    pub preload_images: Vec<PreloadImage>,
+    /// Gitignored files from the source checkout, mounted read-only into the box only.
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// Shell run in the box as box root before `compose up`.
+    pub prepare: Option<String>,
+    #[serde(default = "box_memory")]
+    pub memory: String,
+    #[serde(default = "box_cpus")]
+    pub cpus: f64,
+    #[serde(default = "two")]
+    pub max_boxes: usize,
+    /// How the box reaches the internet. The repo's `egress:` is the box allowlist in
+    /// `proxy` mode; in both modes it is the agent containers' allowlist.
+    #[serde(default)]
+    pub network: NetworkMode,
+}
+
+/// `stack.network`. `proxy`: through dat-proxy, allowlisted hosts only (registries plus the
+/// repo's `egress:`). `open`: the public internet through a per-box egress container, with
+/// private and host addresses dropped.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NetworkMode {
+    #[default]
+    Proxy,
+    Open,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub enum PreloadImage {
+    Plain(String),
+    /// Image built from `context`; a branch that changes the context builds it in its box.
+    Built { image: String, context: String, #[serde(default)] build_args: BTreeMap<String, String> },
+}
+
+impl PreloadImage {
+    pub fn image(&self) -> &str {
+        match self {
+            Self::Plain(i) | Self::Built { image: i, .. } => i,
+        }
+    }
+}
+
+/// Per-machine box limits; set them in the local profile layer.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Boxes {
+    /// Total `stack.memory` of running boxes, e.g. `16g`. Default: half of RAM.
+    pub memory_budget: Option<String>,
+    pub max: usize,
+}
+
+impl Default for Boxes {
+    fn default() -> Self {
+        Self { memory_budget: None, max: 2 }
+    }
+}
+
+impl Boxes {
+    pub fn check(&self) -> Result<()> {
+        if let Some(b) = &self.memory_budget { parse_bytes(b).context("`memory_budget`")?; }
+        anyhow::ensure!(self.max >= 1, "`max` must be at least 1");
+        Ok(())
+    }
+}
+
+/// `512m`, `1.5g`, `2048` (bytes).
+pub fn parse_bytes(s: &str) -> Result<u64> {
+    let s = s.trim().to_ascii_lowercase();
+    let (num, unit) = match s.char_indices().find(|(_, c)| c.is_ascii_alphabetic()) {
+        Some((i, _)) => s.split_at(i),
+        None => (s.as_str(), ""),
+    };
+    let mult: u64 = match unit {
+        "" | "b" => 1,
+        "k" => 1 << 10,
+        "m" => 1 << 20,
+        "g" => 1 << 30,
+        _ => anyhow::bail!("size {s:?}: use k, m or g"),
+    };
+    let n: f64 = num.parse().with_context(|| format!("size {s:?}"))?;
+    anyhow::ensure!(n > 0.0, "size {s:?} must be positive");
+    Ok((n * mult as f64) as u64)
+}
+
+fn box_memory() -> String {
+    "8g".into()
+}
+fn box_cpus() -> f64 {
+    4.0
+}
+fn two() -> usize {
+    2
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Repo {
     /// `github`, `gitlab`, `bitbucket`, or `local`.
@@ -143,9 +253,34 @@ pub struct Repo {
     pub uat: Value,
     #[serde(default)]
     pub egress: Vec<String>,
+    /// Gates run in a Sysbox box (stack.rs) instead of `image`.
+    #[serde(default)]
+    pub stack: Option<Stack>,
 }
 
 impl Repo {
+    pub fn check_stack(&self) -> Result<()> {
+        let Some(s) = &self.stack else { return Ok(()) };
+        anyhow::ensure!(s.compose.is_some() != s.dockerfile.is_some(), "set exactly one of `compose` or `dockerfile`");
+        anyhow::ensure!(s.compose.is_none() || s.service.is_some(), "`compose` needs `service` (where gate commands run)");
+        anyhow::ensure!(self.commands.setup_host.is_none(), "`setup_host` runs on the host; use `setup` (it runs in the box)");
+        parse_bytes(&s.memory).context("`memory`")?;
+        anyhow::ensure!(s.cpus > 0.0 && s.max_boxes > 0, "`cpus` and `max_boxes` must be positive");
+        let relative = |p: &str| !p.is_empty() && !p.starts_with('/') && !p.split('/').any(|c| c == "..");
+        anyhow::ensure!(s.files.iter().all(|f| relative(f)), "`files` must be relative paths inside the repository");
+        if let Some(f) = s.files.iter().find(|f| f.starts_with(':')) {
+            anyhow::bail!("`files`: {f:?} is a magic git pathspec; list file paths or globs");
+        }
+        anyhow::ensure!(
+            s.preload_images.iter().all(|i| match i {
+                PreloadImage::Built { context, .. } => relative(context),
+                PreloadImage::Plain(_) => true,
+            }),
+            "`preload_images` contexts must be relative paths inside the repository"
+        );
+        Ok(())
+    }
+
     pub fn remote(&self, name: &str) -> String {
         if self.project.is_empty() { format!("{}/{name}", self.workspace) } else { self.project.clone() }
     }
@@ -328,8 +463,10 @@ pub fn load(root: &Path, name: &str) -> Result<Profile> {
     merge(&mut doc, layered(root, name, "profile.yaml")?.1);
     merge(&mut doc, Value::Mapping([("name".into(), name.into())].into_iter().collect()));
     let mut p: Profile = serde_yaml::from_value(doc).context("profile.yaml")?;
+    p.boxes.check().context("profile.yaml: boxes")?;
     p.repos = serde_yaml::from_value(layered(root, name, "repos.yaml")?.1).context("repos.yaml")?;
     for (name, r) in p.repos.iter_mut() {
+        r.check_stack().with_context(|| format!("repository {name}: stack"))?;
         if r.workspace.is_empty() {
             r.workspace = p.vcs_defaults.workspace.clone();
         }
@@ -415,5 +552,73 @@ mod tests {
         assert!(account.features().tickets);
         assert!(!account.features().coding && !account.features().reviews);
         assert!(account.repos.is_empty());
+    }
+
+    #[test]
+    fn boxes_limits_validate() {
+        assert!(Boxes::default().check().is_ok());
+        assert!(Boxes { memory_budget: Some("16g".into()), max: 1 }.check().is_ok());
+        assert!(Boxes { memory_budget: Some("lots".into()), max: 2 }.check().is_err());
+        assert!(Boxes { memory_budget: None, max: 0 }.check().unwrap_err().to_string().contains("at least 1"));
+    }
+
+    #[test]
+    fn stack_config_parses_and_validates() {
+        let repo: Repo = serde_yaml::from_str(r#"
+vcs: gitlab
+stack:
+  compose: docker-compose.yml
+  service: app
+  workdir: /var/docker/backend
+  user: "1000"
+  preload_images:
+    - ssp-rabbit
+    - {image: ssp-app, context: _docker/app, build_args: {DOCKER_UID: "1000"}}
+  files: [.env, "backend/src/*/config/config.local.neon"]
+  prepare: mkdir -p .worktrees.d
+  memory: 10g
+  cpus: 8
+"#).unwrap();
+        repo.check_stack().unwrap();
+        let s = repo.stack.as_ref().unwrap();
+        assert_eq!(s.max_boxes, 2);
+        assert_eq!(s.preload_images[0], PreloadImage::Plain("ssp-rabbit".into()));
+        assert_eq!(s.preload_images[1].image(), "ssp-app");
+        assert_eq!(parse_bytes(&s.memory).unwrap(), 10 << 30);
+        assert_eq!(s.network, NetworkMode::Proxy, "proxy is the default");
+
+        let bad = |yaml: &str| serde_yaml::from_str::<Repo>(yaml).unwrap().check_stack().unwrap_err().to_string();
+        assert!(bad("vcs: local\nstack: {compose: a.yml, dockerfile: Dockerfile, service: app}").contains("exactly one"));
+        assert!(bad("vcs: local\nstack: {compose: a.yml}").contains("service"));
+        assert!(bad("vcs: local\ncommands: {setup_host: x}\nstack: {dockerfile: Dockerfile}").contains("setup_host"));
+        assert!(bad("vcs: local\nstack: {dockerfile: Dockerfile, files: [../etc/passwd]}").contains("files"));
+        for magic in [":(exclude)x", ":!x", ":/x"] {
+            let err = bad(&format!("vcs: local\nstack: {{dockerfile: Dockerfile, files: ['{magic}']}}"));
+            assert!(err.contains("pathspec"), "{magic}: {err}");
+        }
+        for ctx in ["../elsewhere", "_docker/../../x", "/etc", "/abs/context", ""] {
+            let err = bad(&format!("vcs: local\nstack: {{dockerfile: Dockerfile, preload_images: [{{image: i, context: '{ctx}'}}]}}"));
+            assert!(err.contains("preload_images"), "{ctx:?}: {err}");
+        }
+        serde_yaml::from_str::<Repo>("vcs: local\nstack: {dockerfile: Dockerfile, preload_images: [{image: i, context: _docker/app}]}").unwrap().check_stack().unwrap();
+        assert!(bad("vcs: local\nstack: {dockerfile: Dockerfile, memory: lots}").contains("memory"));
+        assert!(serde_yaml::from_str::<Repo>("vcs: local\nstack: {dockerfile: D, typo: 1}").is_err());
+        let plain: Repo = serde_yaml::from_str("vcs: local").unwrap();
+        plain.check_stack().unwrap();
+        let mode = |m: &str| serde_yaml::from_str::<Repo>(&format!("vcs: local\nstack: {{dockerfile: D, network: {m}}}")).map(|r| r.stack.unwrap().network);
+        assert_eq!(mode("proxy").unwrap(), NetworkMode::Proxy);
+        assert_eq!(mode("open").unwrap(), NetworkMode::Open);
+        for junk in ["direct", "Open", "''", "[open]"] { assert!(mode(junk).is_err(), "{junk} accepted"); }
+        // `egress:` with `open` is fine: it still applies to the agent containers.
+        serde_yaml::from_str::<Repo>("vcs: local\negress: [x.example]\nstack: {dockerfile: D, network: open}").unwrap().check_stack().unwrap();
+    }
+
+    #[test]
+    fn byte_sizes() {
+        assert_eq!(parse_bytes("512m").unwrap(), 512 << 20);
+        assert_eq!(parse_bytes("1.5g").unwrap(), 3 << 29);
+        assert_eq!(parse_bytes("2048").unwrap(), 2048);
+        assert!(parse_bytes("").is_err());
+        assert!(parse_bytes("8x").is_err());
     }
 }

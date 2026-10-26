@@ -46,3 +46,59 @@ PR records `data/local/prs/calc/<id>.json`.
 - Never `pkill -f <pattern>` from a Bash call: the pattern is in that shell's own command line, so it kills itself (exit 144). Stop serve/app with `pkill -x dat` / `pkill -x dat-app`; others by PID.
 - Haiku is lenient on severity; judge prompt quality on sonnet/opus before tuning hard.
 - The state DB is shared with other profiles' issues; old e2e issues in PR_MONITOR just poll.
+
+## Stack box
+Checks that a repo with `stack:` gets a box per run.
+1. `data/` is gitignored, so recreate the sandbox repo `data/sandbox/calcstack` if it is missing
+   (branch master, one commit; `test.js` really uses the stack: redis answers PING over TCP):
+```
+mkdir -p data/sandbox/calcstack && cd data/sandbox/calcstack && git init -q -b master
+cat > docker-compose.yml <<'EOF'
+services:
+  app:
+    image: node:24-alpine
+    command: sleep infinity
+    volumes:
+      - .:/work
+    working_dir: /work
+    depends_on:
+      - redis
+  redis:
+    image: redis:7-alpine
+EOF
+cat > test.js <<'EOF'
+const test = require('node:test');
+const assert = require('node:assert');
+const net = require('node:net');
+
+const add = (a, b) => a + b;
+
+test('add', () => assert.strictEqual(add(2, 3), 5));
+
+// The stack is really up: the redis service answers PING on the compose network.
+test('redis is reachable and answers PING', async () => {
+  const reply = await new Promise((resolve, reject) => {
+    const s = net.connect(6379, 'redis');
+    s.setTimeout(10000, () => { s.destroy(); reject(new Error('redis:6379 timed out')); });
+    s.on('error', reject);
+    s.on('connect', () => s.write('PING\r\n'));
+    s.on('data', (d) => { s.end(); resolve(d.toString()); });
+  });
+  assert.match(reply, /PONG/);
+});
+EOF
+git add . && git commit -q -m "chore: sandbox repo" && cd -
+```
+2. The repo `calcstack` is already in `profiles/e2e/repos.yaml` (`vcs: local`,
+   `source: data/sandbox/calcstack`, `base: master`,
+   `stack: {compose: docker-compose.yml, service: app}`, `commands: {test: "node --test"}`).
+3. Needs Sysbox, `dat/box` and `data/worktrees` mounted `nosuid,nodev` (`dat doctor`).
+4. Box only, no Claude credentials needed (the worktree must live under `data/worktrees`):
+   `git -C data/sandbox/calcstack worktree add --detach $PWD/data/worktrees/calcstack-1`, then
+   `DAT_PROFILE=e2e target/debug/dat stack gate calcstack test --worktree data/worktrees/calcstack-1`
+   (exit 0, the redis test passes) and `DAT_PROFILE=e2e target/debug/dat stack down calcstack-1`.
+   Afterwards remove the worktree and the cache volume `dat-boxcache-calcstack-0`.
+5. Full flow (costs money): a ticket in `data/local/issues/` for `calcstack`, then `dat start` +
+   serve with `--model haiku`. Expect a `box_up` event once the first gate runs, and `box_down`
+   (box gone from `dat stack ls`) when the run reaches `CI_WAIT`.
+For the full aym check run `scripts/box-acceptance.sh`.

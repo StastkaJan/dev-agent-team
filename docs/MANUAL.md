@@ -198,7 +198,168 @@ A package decides how a run works:
 Install more from Git in **Settings → Packages**, or write your own: see
 [Package authoring](PACKAGE_AUTHORING.md).
 
-## 7. Troubleshooting
+## 7. Project stacks (boxes)
+
+Some projects can only be tested with their whole docker-compose stack (database,
+queue, search, ...). Give such a repository a `stack:` block and every run gets its
+own **box**: a Sysbox container with its own Docker daemon. The stack runs inside
+it, and the gates (`setup`, `test`, ...) run through `compose exec`. Repositories
+without `stack:` behave as before.
+
+```yaml
+aym:
+  vcs: gitlab
+  project: r2b2/aym
+  stack:
+    compose: docker-compose.yml        # or `dockerfile: path/Dockerfile`
+    service: app                       # where gate commands run
+    workdir: /var/docker/backend       # optional
+    user: "1000"                       # optional, uid[:gid]
+    preload_images:                    # copied from this machine's image store
+      - ssp-rabbit
+      - {image: ssp-app, context: _docker/app, build_args: {DOCKER_UID: "1000"}}
+    files: [.env.local, "backend/src/*/config/config.local.neon"]
+    prepare: |                         # runs in the box before `compose up`
+      docker network inspect intranet >/dev/null 2>&1 || docker network create intranet
+    memory: 10g                        # defaults 8g / 4 CPUs
+    cpus: 8
+    max_boxes: 2                       # per repository, default 2
+    network: proxy                     # or `open`; default proxy (see below)
+  egress: [repo.packagist.org]         # agent containers; boxes too in `proxy` mode
+  commands:
+    test: php vendor/bin/codecept run
+```
+
+- `files:` are mounted read-only into the box from your source checkout. They never
+  appear in the worktree that agent containers mount, so an agent holding a Claude
+  token never sees them. Every match must be git-ignored. Entries are file paths or
+  globs: magic pathspecs (`:(exclude)…`, `:!…`) are refused, and so is an entry that
+  matches more than 50 files (a directory matches everything ignored below it). This is not a guard against
+  exfiltration: gate commands are written by agents and run in the box, so a gate
+  could copy a secret into the worktree or print it. Put only test credentials there.
+- A `preload_images` entry with a `context` follows the branch: if the branch changed
+  that folder, the image is built inside the box and never reaches your image store.
+  Otherwise your own image is copied in.
+- Each box has its own internal network (`dat-box-<key>`) with an isolated gateway, so
+  your LAN, VPNs, other boxes, agent containers and services listening on your machine
+  are out of reach in both modes. How the box reaches the internet is set per
+  repository by `stack.network`:
+
+  | | `proxy` (default) | `open` |
+  |---|---|---|
+  | Way out | `dat-proxy`, like agent containers | the box's egress container (`dat-egress-<key>`) |
+  | Reachable | Docker Hub, the package registries dat knows, and the repository's `egress:` hosts; HTTPS, plus plain HTTP GET/HEAD | any public host, any port |
+  | Tools | must honour `HTTPS_PROXY` (dat sets it in the box, for inner containers and builds, and keeps the compose services in `NO_PROXY`) | work as on your machine, no proxy settings |
+  | `egress:` | the box's allowlist (and the agents') | the agents' allowlist only |
+
+  **The trade-off.** Gate commands are written by agents and run in the box next to the
+  code and the `files:` secrets. In `proxy` mode they can only send that to the hosts
+  on the allowlist, so agent-written code can't ship your `.env` or the source to an
+  arbitrary server. In `open` mode they can, to any public host: choose it only for a
+  project whose tools fight proxies, and treat everything in its box as reachable by
+  anything a gate runs. aym is such a project: `pecl install` ignores the proxy, composer
+  falls back to `git clone` over ssh, and its npm registry is a GitLab host. Setting
+  `network: open` with an `egress:` list is fine: `egress:` still limits that repo's
+  agent containers.
+
+  What `open` blocks, exactly: the egress container drops traffic to private addresses
+  (`10/8`, `172.16/12`, `192.168/16`), CGNAT (`100.64/10`), link-local, loopback,
+  benchmark and multicast ranges, to its own uplink subnet, and to the IPv4 addresses
+  your machine had **when the egress container started**. All IPv6 is dropped. What it
+  does not block:
+  - a public IPv4 address your machine gets later (until the box's egress container is
+    recreated), and the machine's IPv6 addresses aren't listed (IPv6 is dropped as a whole);
+  - your router's public (WAN) address: hairpin traffic to it can reach services you
+    port-forward;
+  - public destinations your machine routes through a VPN (a full tunnel, or a
+    corporate VPN with public address ranges): only private and CGNAT VPN addresses are
+    blocked;
+  - DNS: 1.1.1.1 and 8.8.8.8 are only the default resolvers, any public resolver works,
+    and DNS tunnelling is one more way to send data out.
+
+  Traffic from an `open` box leaves from your own public IP address, as if you sent it.
+  A host that is only on a private network (an internal registry on a VPN) can't be
+  reached from a box in either mode.
+
+### One-time worker setup
+
+1. Docker 28 or newer (isolated network gateways), and [Sysbox](https://github.com/nestybox/sysbox) (runtime
+   `sysbox-runc`).
+2. Build the box image, `docker build -t dat/box images/box`, and for `network: open`
+   repositories also `docker build -t dat/egress images/egress`. The box Dockerfile pins the
+   inner Docker to a minor version and digest (`FROM docker:29.9.2-dind@sha256:…`). To
+   bump it, run `docker pull docker:<new>-dind`, read the digest with
+   `docker image inspect --format '{{index .RepoDigests 0}}' docker:<new>-dind`, edit both
+   in `images/box/Dockerfile`, rebuild, and run
+   `DAT_BOX_TESTS=1 cargo test -p dat box_runs_compose`.
+3. Mount the worktrees folder `nosuid,nodev` (the box can write files as root there).
+   Use absolute paths; from the dat checkout:
+   ```
+   mkdir -p data/worktrees
+   sudo mount --bind -o nosuid,nodev "$PWD/data/worktrees" "$PWD/data/worktrees"
+   echo "$PWD/data/worktrees $PWD/data/worktrees none bind,nosuid,nodev 0 0" | sudo tee -a /etc/fstab
+   ```
+   The fstab line keeps it across reboots. Box repos refuse to run without it.
+4. Build the project's own images on this machine as its README says, then
+   `dat stack images <repo>` prints the `docker build` commands (with the
+   `dat.context` label) for the `preload_images`.
+5. Set `boxes.memory_budget` (see Limits) so that each box repo's `stack.memory` fits.
+
+`dat doctor` checks all of this for repositories with `stack:`. It also fails on a
+Docker older than 28 for every profile, and warns (`warn`, exit code unchanged) when a
+`--subnet` in `stack.prepare` overlaps `dat-agents` or an existing `dat-box-*` network,
+or when a repo without a box sets `setup_host`.
+
+### Limits
+
+Local settings (`config/local/<profile>/profile.yaml`):
+
+```yaml
+boxes:
+  memory_budget: 16g   # total `stack.memory` of running boxes; default half of RAM
+  max: 2               # boxes running at once on this machine
+```
+
+When a limit is reached the gate waits: a `box_waiting` event names the boxes holding
+the capacity, and admission is retried every 15 s for up to 2 hours. A box that can
+never fit (its `stack.memory` is over the budget, or `max` is 0) fails at once, and
+the run escalates. Boxes left by `dat stack gate` count too; remove them with
+`dat stack down <key>`.
+
+Failures on the worker's side (inner daemon won't start, a preload image is missing,
+an image can't be loaded) escalate the run. Failures that may come from the branch
+(its Dockerfile or compose file, `prepare`, `compose up`) go back to the agent as the
+gate `box`.
+
+**Residual risk:** a repository's cache volumes are reused between runs, and box root
+can write to them. A previous run of the same repository could leave tampered layers or
+pulled images there for the next run. Preloaded images are matched by image ID, which
+doesn't re-verify their layers on disk. Runs of other repositories never share a volume.
+
+If an `open` box's egress container is gone, the next gate command recreates it and
+resets the box's route; a `proxy` box gets `dat-proxy` reconnected. Changing a repo's
+`stack.network` rebuilds its boxes on their next gate.
+
+### Commands
+
+| Command | Does |
+|---|---|
+| `dat stack gate <repo> <gate> --worktree <dir> [--key K] [--base SHA]` | Run `setup`, `test` or `green` in a box, creating it if needed |
+| `dat stack ls` | Boxes on this machine: key, repo, memory, cache volume, state (hand-started boxes are marked `(manual: dat stack down <key>)`), then a `budget X GiB, used Y GiB, boxes N/max` line |
+| `dat stack down <key>` | Remove a box and clean up its worktree; prints `removed <key>`, or `no box <key>` and exits 1 |
+| `dat stack images <repo>` | Build commands for the preload images |
+
+Boxes made by `dat serve` are removed automatically once the run leaves the gate
+states. Boxes started by hand with `dat stack gate` are not touched by serve: remove
+them with `dat stack down <key>`. Teardown checks the worktree from the host; if
+root-owned or setuid files are still there after a fixer pass, it fails. During a
+gate that escalates the run. From the reaper it is logged, recorded as
+`box_teardown_failed` (once per distinct error; the last one is in
+`data/boxes/<key>/last_error`), and retried after 1, 2, 4 … minutes, at most every
+30 minutes. `scripts/box-acceptance.sh` runs a two-box
+acceptance test against an aym checkout.
+
+## 8. Troubleshooting
 
 | Symptom | Fix |
 |---|---|

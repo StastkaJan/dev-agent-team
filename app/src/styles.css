@@ -261,6 +261,7 @@ tr.total td { border-top: 2px solid var(--line); }
 .settings-package p { margin: 4px 0 0; }
 .settings-secret-status > div { display: flex; gap: 16px; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid var(--line); }
 .settings-configured { color: #16a34a; }
+.settings-warning { color: var(--warn); }
 .settings-notice { padding: 10px 12px; background: var(--panel); border-left: 3px solid var(--accent); }
 nav { flex-wrap: wrap; }
 .start-dialog { background: var(--bg); color: var(--text); min-width: 420px; max-width: 600px; border: 1px solid #8884; border-radius: 8px; padding: 16px; }

@@ -3,11 +3,19 @@
 
 use crate::profile::Repo;
 use crate::runner::{random_key, NETWORK};
+use crate::stack::Target;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
-const REGISTRIES: &[&str] = &["registry.npmjs.org", "registry.yarnpkg.com", "repo.packagist.org"];
+pub(crate) const REGISTRIES: &[&str] = &["registry.npmjs.org", "registry.yarnpkg.com", "repo.packagist.org"];
 const OUTPUT_TAIL: usize = 6000;
+
+/// Last OUTPUT_TAIL bytes, on a char boundary: what agents get on failure.
+pub(crate) fn tail(text: &str) -> String {
+    let start = text.len().saturating_sub(OUTPUT_TAIL);
+    let start = (start..text.len()).find(|i| text.is_char_boundary(*i)).unwrap_or(text.len());
+    text[start..].to_string()
+}
 
 #[derive(Debug)]
 pub struct GateResult {
@@ -15,6 +23,16 @@ pub struct GateResult {
     pub ok: bool,
     /// Tail of combined stdout/stderr, fed back to agents on failure.
     pub output: String,
+}
+
+/// Prints each result for `dat stack gate`; the process exit code: 1 if any gate failed.
+pub fn report(results: &[GateResult], out: &mut impl std::io::Write) -> std::io::Result<i32> {
+    let mut code = 0;
+    for r in results {
+        writeln!(out, "{} {}\n{}", r.name, if r.ok { "ok" } else { "FAILED" }, r.output)?;
+        if !r.ok { code = 1; }
+    }
+    Ok(code)
 }
 
 async fn run_cmd(root: &Path, repo: &Repo, wt: &Path, name: &str, cmd: &str) -> Result<GateResult> {
@@ -42,9 +60,7 @@ async fn run_cmd(root: &Path, repo: &Repo, wt: &Path, name: &str, cmd: &str) -> 
     let out = out?;
     let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&out.stderr));
-    let start = text.len().saturating_sub(OUTPUT_TAIL);
-    let start = (start..text.len()).find(|i| text.is_char_boundary(*i)).unwrap_or(text.len());
-    Ok(GateResult { name: name.into(), ok: out.status.success(), output: text[start..].to_string() })
+    Ok(GateResult { name: name.into(), ok: out.status.success(), output: tail(&text) })
 }
 
 /// Marker next to the worktree (outside the repo tree); holds the dependency stamp.
@@ -84,21 +100,27 @@ async fn run_host(root: &Path, repo: &Repo, wt: &Path, cmd: &str) -> Result<Gate
     let mut command = tokio::process::Command::new("sh");
     if let Some((key, token)) = provider_env(root, repo) { command.env(key, token); }
     let run = command.args(["-c", cmd]).current_dir(wt).kill_on_drop(true).output();
-    let (ok, mut text) = match tokio::time::timeout(std::time::Duration::from_secs(900), run).await {
+    let (ok, text) = match tokio::time::timeout(std::time::Duration::from_secs(900), run).await {
         Ok(out) => {
             let out = out?;
             (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
         }
         Err(_) => (false, "timed out after 900 s".into()),
     };
-    let start = (text.len().saturating_sub(OUTPUT_TAIL)..text.len()).find(|i| text.is_char_boundary(*i)).unwrap_or(0);
-    text.drain(..start);
-    Ok(GateResult { name: "setup_host".into(), ok, output: text })
+    Ok(GateResult { name: "setup_host".into(), ok, output: tail(&text) })
+}
+
+async fn run(t: &Target, name: &str, cmd: &str) -> Result<GateResult> {
+    if t.repo.stack.is_some() {
+        crate::stack::exec(t, name, cmd).await
+    } else {
+        run_cmd(&t.root, &t.repo, &t.wt, name, cmd).await
+    }
 }
 
 /// Install dependencies when the worktree is new or its manifests changed.
-pub async fn setup(root: &Path, repo: &Repo, wt: &Path) -> Result<Option<GateResult>> {
-    let c = &repo.commands;
+pub async fn setup(t: &Target) -> Result<Option<GateResult>> {
+    let (c, wt) = (&t.repo.commands, t.wt.as_path());
     let stamp = deps_stamp(wt);
     if (c.setup_host.is_none() && c.setup.is_none())
         || std::fs::read_to_string(marker(wt)).is_ok_and(|m| m == stamp)
@@ -107,10 +129,10 @@ pub async fn setup(root: &Path, repo: &Repo, wt: &Path) -> Result<Option<GateRes
     }
     let mut r = None;
     if let Some(cmd) = &c.setup_host {
-        r = Some(run_host(root, repo, wt, cmd).await?);
+        r = Some(run_host(&t.root, &t.repo, wt, cmd).await?);
     }
     if let (Some(cmd), true) = (&c.setup, r.as_ref().is_none_or(|r| r.ok)) {
-        r = Some(run_cmd(root, repo, wt, "setup", cmd).await?);
+        r = Some(run(t, "setup", cmd).await?);
     }
     if r.as_ref().is_some_and(|r| r.ok) {
         std::fs::write(marker(wt), stamp)?;
@@ -118,26 +140,26 @@ pub async fn setup(root: &Path, repo: &Repo, wt: &Path) -> Result<Option<GateRes
     Ok(r)
 }
 
-pub async fn tests(root: &Path, repo: &Repo, wt: &Path) -> Result<Option<GateResult>> {
-    if let Some(r) = setup(root, repo, wt).await?.filter(|r| !r.ok) {
+pub async fn tests(t: &Target) -> Result<Option<GateResult>> {
+    if let Some(r) = setup(t).await?.filter(|r| !r.ok) {
         return Ok(Some(r));
     }
-    match &repo.commands.test {
-        Some(cmd) => run_cmd(root, repo, wt, "test", cmd).await.map(Some),
+    match &t.repo.commands.test {
+        Some(cmd) => run(t, "test", cmd).await.map(Some),
         None => Ok(None),
     }
 }
 
 /// Green gate: every configured check, stopping at the first failure.
-pub async fn green(root: &Path, repo: &Repo, wt: &Path) -> Result<Vec<GateResult>> {
-    let c = &repo.commands;
+pub async fn green(t: &Target) -> Result<Vec<GateResult>> {
+    let c = &t.repo.commands;
     let mut results = vec![];
-    if let Some(r) = setup(root, repo, wt).await?.filter(|r| !r.ok) {
+    if let Some(r) = setup(t).await?.filter(|r| !r.ok) {
         return Ok(vec![r]);
     }
     for (name, cmd) in [("lint", &c.lint), ("typecheck", &c.typecheck), ("test", &c.test), ("build", &c.build)] {
         if let Some(cmd) = cmd {
-            let r = run_cmd(root, repo, wt, name, cmd).await?;
+            let r = run(t, name, cmd).await?;
             let failed = !r.ok;
             results.push(r);
             if failed {
@@ -152,22 +174,36 @@ pub async fn green(root: &Path, repo: &Repo, wt: &Path) -> Result<Vec<GateResult
 mod tests {
     use super::*;
 
+    #[test]
+    fn stack_gate_exit_code_follows_the_results() {
+        let r = |name: &str, ok: bool| GateResult { name: name.into(), ok, output: format!("{name} output") };
+        let run = |rs: &[GateResult]| { let mut out = Vec::new(); let code = report(rs, &mut out).unwrap(); (code, String::from_utf8(out).unwrap()) };
+        assert_eq!(run(&[]), (0, String::new()), "no results is a pass");
+        assert_eq!(run(&[r("setup", true), r("test", true)]).0, 0);
+        let (code, out) = run(&[r("setup", true), r("test", false), r("green", true)]);
+        assert_eq!(code, 1, "one failed gate fails the command");
+        assert_eq!(out, "setup ok\nsetup output\ntest FAILED\ntest output\ngreen ok\ngreen output\n");
+        assert_eq!(run(&[r("box", false)]).0, 1);
+    }
+
     #[tokio::test]
     async fn host_setup_reruns_only_when_manifests_change() {
         let tmp = tempfile::tempdir().unwrap();
         let wt = tmp.path().join("KEY-1");
         std::fs::create_dir(&wt).unwrap();
         let repo: Repo = serde_yaml::from_str("vcs: local\ncommands: {setup_host: 'echo run >> ../count'}").unwrap();
+        let t = crate::stack::Target { root: tmp.path().into(), key: "KEY-1".into(), repo_name: "r".into(), repo, wt: wt.clone(),
+            base_sha: None, boxes: Default::default(), managed: false, sink: crate::stack::noop_sink() };
         let runs = || std::fs::read_to_string(tmp.path().join("count")).unwrap_or_default().lines().count();
-        assert!(setup(tmp.path(), &repo, &wt).await.unwrap().unwrap().ok);
-        assert!(setup(tmp.path(), &repo, &wt).await.unwrap().is_none());
+        assert!(setup(&t).await.unwrap().unwrap().ok);
+        assert!(setup(&t).await.unwrap().is_none());
         assert_eq!(runs(), 1);
         std::fs::write(wt.join("package-lock.json"), "{}").unwrap();
-        assert!(tests(tmp.path(), &repo, &wt).await.unwrap().is_none());
+        assert!(tests(&t).await.unwrap().is_none());
         assert_eq!(runs(), 2);
         std::fs::create_dir(wt.join("frontend")).unwrap();
         std::fs::write(wt.join("frontend/package.json"), "{}").unwrap();
-        assert!(tests(tmp.path(), &repo, &wt).await.unwrap().is_none());
+        assert!(tests(&t).await.unwrap().is_none());
         assert_eq!(runs(), 3);
     }
 }
