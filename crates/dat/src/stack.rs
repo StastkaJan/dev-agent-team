@@ -474,6 +474,20 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// Commands that build the worker's host images; labelled builds give exact matches.
+pub fn image_hints(repo: &Repo, source: &Path) -> Vec<String> {
+    let Some(stack) = &repo.stack else { return vec![] };
+    let src = source.display().to_string();
+    stack.preload_images.iter().map(|e| match e {
+        PreloadImage::Plain(i) => format!("docker image inspect {i} >/dev/null  # build it as the project's README says"),
+        PreloadImage::Built { image, context, build_args } => {
+            let args: String = build_args.iter().map(|(k, v)| format!("--build-arg {} ", sh_quote(&format!("{k}={v}")))).collect();
+            format!("docker build --label dat.context=$(git -C {} rev-parse HEAD:{}) {args}-t {image} {}",
+                sh_quote(&src), sh_quote(context), sh_quote(&format!("{src}/{context}")))
+        }
+    }).collect()
+}
+
 fn host_id(reference: &str) -> Result<Option<String>> {
     let out = docker(&["image", "inspect", "-f", "{{.Id}}", reference])?;
     Ok(out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()))
@@ -905,6 +919,16 @@ mod tests {
         assert_eq!(std::fs::metadata(wt.join("orphan")).unwrap().mode() & 0o6000, 0, "fixer did not clear setuid");
         assert!(!root.join("data/proxy/allow").join(&proxy_key).exists());
         assert!(!root.join("data/boxes/STK-1").exists());
+    }
+
+    #[test]
+    fn image_build_hints_label_the_context() {
+        let repo: Repo = serde_yaml::from_str("vcs: local\nstack: {compose: c.yml, service: app, preload_images: [ssp-rabbit, {image: ssp-app, context: _docker/app, build_args: {DOCKER_UID: '1000'}}]}").unwrap();
+        let hints = image_hints(&repo, Path::new("/src/aym"));
+        assert_eq!(hints, [
+            "docker image inspect ssp-rabbit >/dev/null  # build it as the project's README says".to_string(),
+            "docker build --label dat.context=$(git -C '/src/aym' rev-parse HEAD:'_docker/app') --build-arg 'DOCKER_UID=1000' -t ssp-app '/src/aym/_docker/app'".into(),
+        ]);
     }
 
     fn unsafe_uid() -> u32 {

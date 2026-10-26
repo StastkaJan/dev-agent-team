@@ -615,6 +615,7 @@ pub fn doctor(root: &Path) -> Result<Vec<Value>> {
         else { fail("Docker", "install Docker and make sure your user can run `docker info`".into()) });
     let name = profile::active_name(root);
     let p = profile::load(root, &name)?;
+    let box_repos: Vec<(&String, &profile::Repo)> = p.repos.iter().filter(|(_, r)| r.stack.is_some()).collect();
     let at = |p: &str| root.join(p).display().to_string();
     // A deb/rpm install has no Rust sources: the proxy image wraps the shipped dat-proxy.
     let proxy = if root.join("Cargo.toml").is_file() {
@@ -629,11 +630,34 @@ pub fn doctor(root: &Path) -> Result<Vec<Value>> {
     for repo in p.repos.values().filter(|r| r.image != "dat/agent-base") {
         images.insert((repo.image.clone(), "build or pull it (repo `image:` in the profile)".into()));
     }
+    if !box_repos.is_empty() {
+        images.insert((crate::stack::BOX_IMAGE.into(), format!("docker build -t {} {}", crate::stack::BOX_IMAGE, at("images/box"))));
+    }
     for (image, fix) in images {
         let label = format!("Image {image}");
         out.push(if !docker { fail(&label, "needs Docker".into()) }
             else if runs("docker", &["image", "inspect", &image]) { ok(&label, "present".into()) }
             else { fail(&label, fix) });
+    }
+    if !box_repos.is_empty() {
+        let runtimes = std::process::Command::new("docker").args(["info", "--format", "{{json .Runtimes}}"]).output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        out.push(if runtimes.contains("sysbox-runc") { ok("Sysbox", "runtime registered".into()) }
+            else { fail("Sysbox", "install Sysbox (https://github.com/nestybox/sysbox); on Fedora use the static binaries from the Ubuntu .deb and register `sysbox-runc` in /etc/docker/daemon.json".into()) });
+        let worktrees = root.join("data/worktrees");
+        std::fs::create_dir_all(&worktrees)?;
+        out.push(match crate::stack::mount_ok(&worktrees) {
+            Ok(true) => ok("Worktrees mount", "nosuid,nodev".into()),
+            Ok(false) => fail("Worktrees mount", crate::stack::MOUNT_FIX.replace("<dir>", &worktrees.display().to_string())),
+            Err(e) => fail("Worktrees mount", format!("{e:#}")),
+        });
+        for (name, r) in &box_repos {
+            for e in &r.stack.as_ref().unwrap().preload_images {
+                let label = format!("Box image {} ({name})", e.image());
+                out.push(if runs("docker", &["image", "inspect", e.image()]) { ok(&label, "present".into()) }
+                    else { fail(&label, format!("build it on this worker: `dat stack images {name}`")) });
+            }
+        }
     }
     let creds = config::load_credentials(root)?;
     let usable = creds.iter().filter(|c| c.token(root).is_ok()).count();

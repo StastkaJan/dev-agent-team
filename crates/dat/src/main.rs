@@ -38,6 +38,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Stack boxes (repos with `stack:`): run gates by hand, list, remove, image hints.
+    Stack {
+        #[command(subcommand)]
+        action: StackCmd,
+    },
     /// Credential pool with quota state.
     Creds {
         /// Re-read each credential's 5h/7d usage with a tiny Haiku call.
@@ -148,6 +153,29 @@ enum Cmd {
     Answer { id: String, text: Vec<String> },
 }
 
+#[derive(Subcommand)]
+enum StackCmd {
+    /// Run `setup`, `test` or `green` for a worktree in its box.
+    Gate {
+        repo: String,
+        gate: String,
+        #[arg(long)]
+        worktree: PathBuf,
+        /// Box key; default: the worktree folder name.
+        #[arg(long)]
+        key: Option<String>,
+        /// Base commit for image resolution; default: merge-base with the repo's base branch.
+        #[arg(long)]
+        base: Option<String>,
+    },
+    /// Boxes on this machine.
+    Ls,
+    /// Remove a box and sweep its worktree.
+    Down { key: String },
+    /// Build commands for the repo's preload images.
+    Images { repo: String },
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -244,6 +272,48 @@ async fn main() -> Result<()> {
             let mut v = serde_json::to_value(&issue)?;
             v["team_state"] = json!(team);
             println!("{}", serde_json::to_string(&v)?);
+        }
+        Cmd::Stack { action } => {
+            let profile = profile::load(&root, &profile::active_name(&root))?;
+            match action {
+                StackCmd::Gate { repo, gate, worktree, key, base } => {
+                    let r = profile.repos.get(&repo).with_context(|| format!("unknown repository {repo}"))?.clone();
+                    anyhow::ensure!(r.stack.is_some(), "{repo} has no `stack:`");
+                    let wt = std::fs::canonicalize(&worktree)?;
+                    let key = key.unwrap_or_else(|| wt.file_name().unwrap_or_default().to_string_lossy().into_owned());
+                    let base = match base {
+                        Some(b) => Some(b),
+                        None => r.base_branch().ok().and_then(|b| git::merge_base(&wt, &b).ok()),
+                    };
+                    let t = stack::Target { root: root.clone(), key, repo_name: repo, repo: r, wt, base_sha: base,
+                        boxes: profile.boxes.clone(), managed: false,
+                        sink: std::sync::Arc::new(|kind, data| eprintln!("{kind} {data}")) };
+                    let results = match gate.as_str() {
+                        "setup" => gates::setup(&t).await?.into_iter().collect::<Vec<_>>(),
+                        "test" => gates::tests(&t).await?.into_iter().collect(),
+                        "green" => gates::green(&t).await?,
+                        other => bail!("unknown gate {other}: setup, test or green"),
+                    };
+                    let mut failed = false;
+                    for r in &results {
+                        println!("{} {}\n{}", r.name, if r.ok { "ok" } else { "FAILED" }, r.output);
+                        failed |= !r.ok;
+                    }
+                    if failed { std::process::exit(1); }
+                }
+                StackCmd::Ls => {
+                    for b in stack::list()? {
+                        println!("{}\t{}\t{:.1} GiB\t{}\t{}", b.key, b.repo, b.memory as f64 / (1u64 << 30) as f64, b.volume,
+                            if b.running { "running" } else { "stopped" });
+                    }
+                }
+                StackCmd::Down { key } => stack::teardown(&root, &key).await?,
+                StackCmd::Images { repo } => {
+                    let r = profile.repos.get(&repo).with_context(|| format!("unknown repository {repo}"))?;
+                    let src = r.source_path().context("repository has no `source` checkout")?;
+                    for line in stack::image_hints(r, &src) { println!("{line}"); }
+                }
+            }
         }
         Cmd::Doctor => {
             let checks = settings::doctor(&root)?;

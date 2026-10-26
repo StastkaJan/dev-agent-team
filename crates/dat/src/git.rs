@@ -149,6 +149,10 @@ pub fn checkout_pr(source: &Path, wt: &Path, branch: &str, dest: &str) -> Result
     Ok((head, base))
 }
 
+pub fn merge_base(wt: &Path, branch: &str) -> Result<String> {
+    git(wt, &["merge-base", "HEAD", branch]).or_else(|_| git(wt, &["merge-base", "HEAD", &format!("origin/{branch}")]))
+}
+
 pub fn rev_parse(dir: &Path, rev: &str) -> Result<String> {
     git(dir, &["rev-parse", rev])
 }
