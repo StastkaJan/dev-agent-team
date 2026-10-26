@@ -315,7 +315,8 @@ them with `dat stack down <key>`. Teardown checks the worktree from the host; if
 root-owned or setuid files are still there after a fixer pass, it fails. During a
 gate that escalates the run. From the reaper it is logged, recorded as
 `box_teardown_failed` (once per distinct error; the last one is in
-`data/boxes/<key>/last_error`), and retried every minute. `scripts/box-acceptance.sh` runs a two-box
+`data/boxes/<key>/last_error`), and retried after 1, 2, 4 … minutes, at most every
+30 minutes. `scripts/box-acceptance.sh` runs a two-box
 acceptance test against an aym checkout.
 
 ## 8. Troubleshooting

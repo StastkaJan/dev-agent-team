@@ -263,7 +263,8 @@ So:
    images. Accepted; volumes are never shared across repositories.
 8. **Teardown failures.** A teardown that leaves the worktree dirty escalates when it runs
    from a gate. From the reaper it's logged, recorded as `box_teardown_failed` once per
-   distinct error (`data/boxes/<key>/last_error`), and retried every minute.
+   distinct error (`data/boxes/<key>/last_error`), and retried after 1, 2, 4 … minutes (at most 30;
+   `data/boxes/<key>/next_try`).
 
 ## 7. Doctor
 

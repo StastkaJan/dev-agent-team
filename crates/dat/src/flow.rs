@@ -118,6 +118,13 @@ pub fn state_str(s: IssueState) -> String {
     serde_json::to_value(s).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
 }
 
+/// Clears the flag when dropped, also during a panic.
+struct ClearOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for ClearOnDrop<'_> {
+    fn drop(&mut self) { self.0.store(false, std::sync::atomic::Ordering::SeqCst); }
+}
+
 /// States that run gates; a run's box is reaped in every other state (stack.rs).
 pub(crate) fn needs_box(state: IssueState) -> bool {
     use IssueState::*;
@@ -1157,6 +1164,8 @@ impl App {
     async fn reap_boxes(self: Arc<Self>) {
         use std::sync::atomic::Ordering;
         if self.reaping.swap(true, Ordering::SeqCst) { return; }
+        // Cleared on drop, so a panic in a pass can't switch the reaper off for good.
+        let _pass = ClearOnDrop(&self.reaping);
         let keep: Result<HashSet<String>> = self.db(|c| {
             let mut s = c.prepare("SELECT key, state FROM issues WHERE state != 'DONE'")?;
             let rows = s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
@@ -1167,7 +1176,7 @@ impl App {
             Ok(keep) => match crate::stack::reap(&self.root, |k| keep.contains(k)).await {
                 Ok((removed, failed)) => {
                     for key in removed { let _ = self.event(&key, "box_down", json!({})); }
-                    // Retried every pass; the event only when the error changes.
+                    // Retried with backoff (1, 2, 4 … 30 min); the event only when the error changes.
                     for (key, err, changed) in failed {
                         eprintln!("box reaper: {key}: {err}");
                         if changed { let _ = self.event(&key, "box_teardown_failed", json!({"error": err})); }
@@ -1177,7 +1186,6 @@ impl App {
             },
             Err(e) => eprintln!("box reaper: {e:#}"),
         }
-        self.reaping.store(false, Ordering::SeqCst);
     }
 
     pub async fn serve(self: Arc<Self>) -> Result<()> {
@@ -1239,6 +1247,18 @@ mod tests {
         for s in [Planning, Chunks, CodeReview, Verify] { assert!(needs_box(s), "{s:?}"); }
         for s in [Detected, Triage, NeedsInfo, PlanReview, PrDraft, CiWait, Uat, PrReady, PrMonitor, Done, Escalated, WaitingQuota,
                   ReviewContext, ReviewLoop, MyReview, ReviewWatch] { assert!(!needs_box(s), "{s:?}"); }
+    }
+
+    #[test]
+    fn reaper_flag_clears_after_a_panic() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let flag = AtomicBool::new(true);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _pass = ClearOnDrop(&flag);
+            panic!("reaper pass blew up");
+        }));
+        assert!(r.is_err());
+        assert!(!flag.load(Ordering::SeqCst));
     }
 
     use super::*;

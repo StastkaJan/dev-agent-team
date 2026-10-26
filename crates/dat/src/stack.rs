@@ -941,14 +941,39 @@ async fn teardown_locked(root: &Path, key: &str) -> Result<()> {
     Ok(())
 }
 
-/// Keeps the last teardown error in data/boxes/<key>/last_error; true if it differs from the
-/// previous one (so a retry every minute records one event per distinct failure).
-fn note_failure(root: &Path, key: &str, err: &str) -> bool {
+/// Reaper retry delay after `failures` consecutive failed teardowns: 1, 2, 4 … minutes, at most 30.
+pub fn backoff_secs(failures: u32) -> u64 {
+    (60u64 << failures.saturating_sub(1).min(5)).min(1800)
+}
+
+/// data/boxes/<key>/next_try: "<unix secs> <consecutive failures>".
+fn read_next_try(root: &Path, key: &str) -> Option<(u64, u32)> {
+    let s = std::fs::read_to_string(box_dir(root, key).join("next_try")).ok()?;
+    let mut f = s.split_whitespace();
+    Some((f.next()?.parse().ok()?, f.next()?.parse().ok()?))
+}
+
+/// False while a failed teardown of `key` backs off. A successful teardown removes the box dir,
+/// which resets it.
+fn reap_due(root: &Path, key: &str, now: u64) -> bool {
+    read_next_try(root, key).is_none_or(|(at, _)| now >= at)
+}
+
+/// Keeps the last teardown error in data/boxes/<key>/last_error and schedules the next try;
+/// true if the error differs from the previous one (one event per distinct failure).
+fn note_failure(root: &Path, key: &str, err: &str, now: u64) -> bool {
     let dir = box_dir(root, key);
+    let _ = std::fs::create_dir_all(&dir);
+    let failures = read_next_try(root, key).map_or(0, |(_, n)| n).saturating_add(1);
+    let _ = std::fs::write(dir.join("next_try"), format!("{} {failures}", now + backoff_secs(failures)));
     let p = dir.join("last_error");
     if std::fs::read_to_string(&p).is_ok_and(|s| s == err) { return false; }
-    let _ = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&p, err));
+    let _ = std::fs::write(&p, err);
     true
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 /// A reaper teardown that failed: (key, error, error text changed since the last attempt).
@@ -969,6 +994,7 @@ pub async fn reap(root: &Path, keep: impl Fn(&str) -> bool) -> Result<(Vec<Strin
         }
     }
     for key in candidates {
+        if !reap_due(root, &key, unix_now()) { continue; } // backing off after failures
         let result = match try_lock_key(root, &key) {
             Ok(None) => continue, // in use by a run right now
             Ok(Some(_lock)) => teardown_locked(root, &key).await,
@@ -978,7 +1004,7 @@ pub async fn reap(root: &Path, keep: impl Fn(&str) -> bool) -> Result<(Vec<Strin
             Ok(()) => removed.push(key),
             Err(e) => {
                 let err = format!("{e:#}");
-                let changed = note_failure(root, &key, &err);
+                let changed = note_failure(root, &key, &err, unix_now());
                 failed.push((key, err, changed));
             }
         }
@@ -1147,10 +1173,29 @@ mod tests {
         assert!((0..100).any(|_| try_lock_key(tmp.path(), "K-1").unwrap().is_some()
             || { std::thread::sleep(Duration::from_millis(10)); false }));
         assert!(tmp.path().join("data/boxes/K-1.lock").is_file());
-        assert!(note_failure(tmp.path(), "K-1", "dirty: a"));
-        assert!(!note_failure(tmp.path(), "K-1", "dirty: a"));
-        assert!(note_failure(tmp.path(), "K-1", "dirty: b"));
+        assert!(note_failure(tmp.path(), "K-1", "dirty: a", 1000));
+        assert!(!note_failure(tmp.path(), "K-1", "dirty: a", 1000));
+        assert!(note_failure(tmp.path(), "K-1", "dirty: b", 1000));
         assert_eq!(std::fs::read_to_string(tmp.path().join("data/boxes/K-1/last_error")).unwrap(), "dirty: b");
+    }
+
+    #[test]
+    fn failing_teardowns_back_off() {
+        let schedule: Vec<u64> = (1..=8).map(backoff_secs).collect();
+        assert_eq!(schedule, [60, 120, 240, 480, 960, 1800, 1800, 1800]);
+        assert_eq!(backoff_secs(u32::MAX), 1800);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        assert!(reap_due(root, "K-1", 0), "no failure yet: due");
+        note_failure(root, "K-1", "dirty", 1000);
+        assert!(!reap_due(root, "K-1", 1059) && reap_due(root, "K-1", 1060));
+        note_failure(root, "K-1", "dirty", 1060); // second failure: 2 minutes
+        assert!(!reap_due(root, "K-1", 1179) && reap_due(root, "K-1", 1180));
+        note_failure(root, "K-1", "other", 1180); // a new error still counts as a consecutive failure
+        assert!(!reap_due(root, "K-1", 1419) && reap_due(root, "K-1", 1420));
+        // Success removes the box dir, and with it the backoff.
+        std::fs::remove_dir_all(root.join("data/boxes/K-1")).unwrap();
+        assert!(reap_due(root, "K-1", 1180));
     }
 
     #[test]
