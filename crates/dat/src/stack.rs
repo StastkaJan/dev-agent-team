@@ -757,7 +757,7 @@ async fn setup_box(t: &Target, stack: &Stack, dir: &Path, proxy: &str, phases: &
     // From here on, failures may come from the branch (its Dockerfile, compose file, prepare).
     let since = Instant::now();
     if let Some(df) = &stack.dockerfile {
-        step("docker build", in_box(key, &format!("docker build --network host -q -f {} -t {DOCKERFILE_TAG} .", sh_quote(df)), Duration::from_secs(3600)).await?).map_err(SetupErr::Gate)?;
+        step("docker build", in_box(key, &build_cmd(Some(df), DOCKERFILE_TAG, &BTreeMap::new(), "."), Duration::from_secs(3600)).await?).map_err(SetupErr::Gate)?;
     }
     if let Some(compose) = &stack.compose {
         let config = step("compose config", in_box(key, &format!("docker compose -f {} config --format json", sh_quote(compose)), Duration::from_secs(60)).await?).map_err(SetupErr::Gate)?;
@@ -765,7 +765,7 @@ async fn setup_box(t: &Target, stack: &Stack, dir: &Path, proxy: &str, phases: &
         std::fs::write(dir.join("override.yml"), override_yaml(&services, &built))?;
         std::fs::write(dir.join("docker-config.json"), docker_config(proxy, &no_proxy(&services)))?;
         step("docker config", in_box(key, COPY_CONFIG, Duration::from_secs(30)).await?)?;
-        step("compose build", in_box(key, &format!("docker compose -f {} -f /dat/override.yml build -q", sh_quote(compose)), Duration::from_secs(3600)).await?).map_err(SetupErr::Gate)?;
+        step("compose build", in_box(key, &format!("docker compose --progress plain -f {} -f /dat/override.yml build", sh_quote(compose)), Duration::from_secs(3600)).await?).map_err(SetupErr::Gate)?;
     }
     phase("build", since);
 
@@ -789,6 +789,14 @@ async fn setup_box(t: &Target, stack: &Stack, dir: &Path, proxy: &str, phases: &
     }
     std::fs::write(dir.join("ready"), "")?; // last step: only now may exec reuse this box
     Ok(())
+}
+
+/// In-box `docker build` on the box's network. Plain progress, not `-q`: a failed build must
+/// show the failing step's own output (the gate keeps the tail), or the agent can't fix it.
+pub fn build_cmd(dockerfile: Option<&str>, tag: &str, build_args: &BTreeMap<String, String>, context: &str) -> String {
+    let file = dockerfile.map(|f| format!(" -f {}", sh_quote(f))).unwrap_or_default();
+    let args: String = build_args.iter().map(|(k, v)| format!(" --build-arg {}", sh_quote(&format!("{k}={v}")))).collect();
+    format!("docker build --network host --progress=plain{file} -t {}{args} {}", sh_quote(tag), sh_quote(context))
 }
 
 fn sh_quote(s: &str) -> String {
@@ -856,8 +864,7 @@ async fn preload(t: &Target, entry: &PreloadImage) -> Result<Value, SetupErr> {
             Ok(json!({"image": image, "source": "host", "id": id, "copied": !present}))
         }
         ImageSource::Build { context, build_args } => {
-            let args: String = build_args.iter().map(|(k, v)| format!(" --build-arg {}", sh_quote(&format!("{k}={v}")))).collect();
-            let (ok, out) = in_box(key, &format!("docker build --network host -q -t {}{args} {}", sh_quote(&tag), sh_quote(&context)), Duration::from_secs(3600)).await?;
+            let (ok, out) = in_box(key, &build_cmd(None, &tag, &build_args, &context), Duration::from_secs(3600)).await?;
             if !ok { return Err(SetupErr::Gate(fail("build", out))); } // the branch changed the context
             Ok(json!({"image": image, "source": "build", "context": context}))
         }
@@ -1083,6 +1090,15 @@ mod tests {
 
     fn compose_repo() -> Repo {
         serde_yaml::from_str("vcs: local\negress: [repo.packagist.org]\nstack: {compose: docker-compose.yml, service: app, user: '1000', workdir: /var/docker/backend, cpus: 8}").unwrap()
+    }
+
+    #[test]
+    fn build_cmd_shows_step_output() {
+        let args = BTreeMap::from([("DOCKER_UID".to_string(), "1000".to_string())]);
+        assert_eq!(build_cmd(None, "ssp-app:latest", &args, "_docker/app"),
+            "docker build --network host --progress=plain -t 'ssp-app:latest' --build-arg 'DOCKER_UID=1000' '_docker/app'");
+        let c = build_cmd(Some("ci/Dockerfile"), DOCKERFILE_TAG, &BTreeMap::new(), ".");
+        assert_eq!(c, "docker build --network host --progress=plain -f 'ci/Dockerfile' -t 'dat-stack:latest' '.'");
     }
 
     #[test]
