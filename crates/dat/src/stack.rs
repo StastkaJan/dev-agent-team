@@ -268,6 +268,8 @@ pub fn mount_ok(dir: &Path) -> anyhow::Result<bool> {
     Ok(mount_flags_ok(String::from_utf8_lossy(&out.stdout).trim()))
 }
 
+const MAX_FILES_PER_PATTERN: usize = 50;
+
 /// `files:` patterns → (file in the source checkout, path in the worktree). Each match must be
 /// a regular file the source ignores and the run's branch still ignores: it's mounted over
 /// the worktree path inside the box, and must never be committed.
@@ -275,10 +277,13 @@ pub fn resolve_files(source: &Path, wt: &Path, patterns: &[String]) -> anyhow::R
     anyhow::ensure!(patterns.is_empty() || source.join(".git").exists(), "`files:` needs a working checkout as `source` ({})", source.display());
     let mut out: Vec<(PathBuf, String)> = Vec::new();
     for pat in patterns {
+        anyhow::ensure!(!pat.starts_with(':'), "files: {pat:?} is a magic git pathspec; list file paths or globs");
         let ls = std::process::Command::new("git").arg("-C").arg(source)
             .args(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", pat]).output()?;
         anyhow::ensure!(ls.status.success(), "git ls-files {pat} in {}", source.display());
         let rels: Vec<String> = String::from_utf8(ls.stdout)?.split('\0').filter(|s| !s.is_empty()).map(String::from).collect();
+        // Patterns are pathspecs: a directory matches every ignored file below it.
+        anyhow::ensure!(rels.len() <= MAX_FILES_PER_PATTERN, "files: {pat} matched {} files; list files, not directories", rels.len());
         if rels.is_empty() {
             let tracked = std::process::Command::new("git").arg("-C").arg(source).args(["ls-files", "--", pat]).output()?;
             anyhow::ensure!(tracked.stdout.is_empty(),
@@ -1107,6 +1112,14 @@ mod tests {
         std::fs::write(src.join(".gitignore"), ".env\n*.env\n").unwrap();
         std::fs::write(wt.join(".gitignore"), ".env\n*.env\n").unwrap();
         assert!(resolve_files(&src, &wt, &["link.env".into()]).unwrap_err().to_string().contains("regular file"));
+        // A directory pattern is a pathspec that matches everything ignored below it.
+        std::fs::create_dir_all(src.join("vendor")).unwrap();
+        std::fs::write(src.join(".gitignore"), ".env\n*.env\nvendor/\n").unwrap();
+        std::fs::write(wt.join(".gitignore"), ".env\n*.env\nvendor/\n").unwrap();
+        for i in 0..51 { std::fs::write(src.join(format!("vendor/f{i}")), "x").unwrap(); }
+        let err = resolve_files(&src, &wt, &["vendor".into()]).unwrap_err().to_string();
+        assert!(err.contains("files: vendor matched 51 files; list files, not directories"), "{err}");
+        assert!(resolve_files(&src, &wt, &[":(exclude)x".into()]).unwrap_err().to_string().contains("pathspec"));
     }
 
     #[test]

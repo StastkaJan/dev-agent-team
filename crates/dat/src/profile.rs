@@ -253,6 +253,9 @@ impl Repo {
         anyhow::ensure!(s.cpus > 0.0 && s.max_boxes > 0, "`cpus` and `max_boxes` must be positive");
         let relative = |p: &str| !p.is_empty() && !p.starts_with('/') && !p.split('/').any(|c| c == "..");
         anyhow::ensure!(s.files.iter().all(|f| relative(f)), "`files` must be relative paths inside the repository");
+        if let Some(f) = s.files.iter().find(|f| f.starts_with(':')) {
+            anyhow::bail!("`files`: {f:?} is a magic git pathspec; list file paths or globs");
+        }
         anyhow::ensure!(
             s.preload_images.iter().all(|i| match i {
                 PreloadImage::Built { context, .. } => relative(context),
@@ -573,6 +576,10 @@ stack:
         assert!(bad("vcs: local\nstack: {compose: a.yml}").contains("service"));
         assert!(bad("vcs: local\ncommands: {setup_host: x}\nstack: {dockerfile: Dockerfile}").contains("setup_host"));
         assert!(bad("vcs: local\nstack: {dockerfile: Dockerfile, files: [../etc/passwd]}").contains("files"));
+        for magic in [":(exclude)x", ":!x", ":/x"] {
+            let err = bad(&format!("vcs: local\nstack: {{dockerfile: Dockerfile, files: ['{magic}']}}"));
+            assert!(err.contains("pathspec"), "{magic}: {err}");
+        }
         assert!(bad("vcs: local\nstack: {dockerfile: Dockerfile, memory: lots}").contains("memory"));
         assert!(serde_yaml::from_str::<Repo>("vcs: local\nstack: {dockerfile: D, typo: 1}").is_err());
         let plain: Repo = serde_yaml::from_str("vcs: local").unwrap();

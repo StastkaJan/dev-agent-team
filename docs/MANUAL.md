@@ -231,7 +231,9 @@ aym:
 
 - `files:` are mounted read-only into the box from your source checkout. They never
   appear in the worktree that agent containers mount, so an agent holding a Claude
-  token never sees them. Every match must be git-ignored. This is not a guard against
+  token never sees them. Every match must be git-ignored. Entries are file paths or
+  globs: magic pathspecs (`:(exclude)…`, `:!…`) are refused, and so is an entry that
+  matches more than 50 files (a directory matches everything ignored below it). This is not a guard against
   exfiltration: gate commands are written by agents and run in the box, so a gate
   could copy a secret into the worktree or print it. Put only test credentials there.
 - A `preload_images` entry with a `context` follows the branch: if the branch changed
