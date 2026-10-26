@@ -190,6 +190,51 @@ pub fn path_dirty(wt: &Path, path: &str) -> Result<bool> {
 mod tests {
     use super::*;
 
+    fn init_repo(dir: &Path, branch: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        git(dir, &["init", "-q", "-b", branch]).unwrap();
+        git(dir, &["config", "user.email", "test@example.invalid"]).unwrap();
+        git(dir, &["config", "user.name", "Test"]).unwrap();
+    }
+
+    #[test]
+    fn merge_base_uses_the_local_branch_then_origin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let origin = tmp.path().join("origin");
+        init_repo(&origin, "main");
+        std::fs::write(origin.join("f"), "1").unwrap();
+        let base = commit_all(&origin, "base").unwrap().unwrap();
+        // Local branch: the fork point, not main's tip.
+        git(&origin, &["checkout", "-qb", "feature"]).unwrap();
+        std::fs::write(origin.join("f"), "2").unwrap();
+        commit_all(&origin, "feature").unwrap();
+        git(&origin, &["checkout", "-q", "main"]).unwrap();
+        std::fs::write(origin.join("g"), "3").unwrap();
+        commit_all(&origin, "main moves on").unwrap();
+        git(&origin, &["checkout", "-q", "feature"]).unwrap();
+        assert_eq!(merge_base(&origin, "main").unwrap(), base);
+
+        // A clone has only origin/main, no local main: fall back to it.
+        let work = tmp.path().join("work");
+        git(tmp.path(), &["clone", "-q", "-b", "feature", origin.to_str().unwrap(), work.to_str().unwrap()]).unwrap();
+        assert!(git(&work, &["rev-parse", "--verify", "-q", "main"]).is_err());
+        assert_eq!(merge_base(&work, "main").unwrap(), base);
+    }
+
+    #[test]
+    fn merge_base_errors_without_a_common_ancestor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        init_repo(repo, "main");
+        std::fs::write(repo.join("f"), "1").unwrap();
+        commit_all(repo, "main").unwrap();
+        git(repo, &["checkout", "-q", "--orphan", "unrelated"]).unwrap();
+        std::fs::write(repo.join("f"), "2").unwrap();
+        commit_all(repo, "unrelated").unwrap();
+        assert!(merge_base(repo, "main").is_err());
+        assert!(merge_base(repo, "no-such-branch").is_err());
+    }
+
     #[test]
     fn working_checkout_on_feature_branch_reports_remote_default() {
         let tmp = tempfile::tempdir().unwrap();

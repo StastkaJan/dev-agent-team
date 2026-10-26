@@ -25,6 +25,16 @@ pub struct GateResult {
     pub output: String,
 }
 
+/// Prints each result for `dat stack gate`; the process exit code: 1 if any gate failed.
+pub fn report(results: &[GateResult], out: &mut impl std::io::Write) -> std::io::Result<i32> {
+    let mut code = 0;
+    for r in results {
+        writeln!(out, "{} {}\n{}", r.name, if r.ok { "ok" } else { "FAILED" }, r.output)?;
+        if !r.ok { code = 1; }
+    }
+    Ok(code)
+}
+
 async fn run_cmd(root: &Path, repo: &Repo, wt: &Path, name: &str, cmd: &str) -> Result<GateResult> {
     let key = random_key()?;
     let allow = root.join("data/proxy/allow").join(&key);
@@ -163,6 +173,18 @@ pub async fn green(t: &Target) -> Result<Vec<GateResult>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stack_gate_exit_code_follows_the_results() {
+        let r = |name: &str, ok: bool| GateResult { name: name.into(), ok, output: format!("{name} output") };
+        let run = |rs: &[GateResult]| { let mut out = Vec::new(); let code = report(rs, &mut out).unwrap(); (code, String::from_utf8(out).unwrap()) };
+        assert_eq!(run(&[]), (0, String::new()), "no results is a pass");
+        assert_eq!(run(&[r("setup", true), r("test", true)]).0, 0);
+        let (code, out) = run(&[r("setup", true), r("test", false), r("green", true)]);
+        assert_eq!(code, 1, "one failed gate fails the command");
+        assert_eq!(out, "setup ok\nsetup output\ntest FAILED\ntest output\ngreen ok\ngreen output\n");
+        assert_eq!(run(&[r("box", false)]).0, 1);
+    }
 
     #[tokio::test]
     async fn host_setup_reruns_only_when_manifests_change() {

@@ -295,12 +295,8 @@ async fn main() -> Result<()> {
                         "green" => gates::green(&t).await?,
                         other => bail!("unknown gate {other}: setup, test or green"),
                     };
-                    let mut failed = false;
-                    for r in &results {
-                        println!("{} {}\n{}", r.name, if r.ok { "ok" } else { "FAILED" }, r.output);
-                        failed |= !r.ok;
-                    }
-                    if failed { std::process::exit(1); }
+                    let code = gates::report(&results, &mut std::io::stdout())?;
+                    if code != 0 { std::process::exit(code); }
                 }
                 StackCmd::Ls => {
                     for b in stack::list()? {

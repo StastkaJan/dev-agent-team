@@ -539,6 +539,35 @@ enum SetupErr {
     Infra(anyhow::Error),
 }
 
+/// Every failure point of box setup. Whether the branch can cause it decides `SetupErr`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Dockerd, DockerConfig, ResolvConf, Reset, PreloadHost, PreloadLoad, PreloadTag, PreloadBuild, Prune,
+    InBoxBuild, ComposeConfig, ComposeBuild, Prepare, ComposeUp, FinalSweep,
+}
+
+impl Step {
+    fn label(self) -> &'static str {
+        match self {
+            Step::Dockerd => "inner dockerd", Step::DockerConfig => "docker config", Step::ResolvConf => "resolv.conf",
+            Step::Reset => "reset inner daemon", Step::PreloadHost => "preload host", Step::PreloadLoad => "load",
+            Step::PreloadTag => "tag", Step::PreloadBuild => "build", Step::Prune => "image prune",
+            Step::InBoxBuild => "docker build", Step::ComposeConfig => "compose config", Step::ComposeBuild => "compose build",
+            Step::Prepare => "prepare", Step::ComposeUp => "compose up", Step::FinalSweep => "final sweep",
+        }
+    }
+
+    /// Dockerfile, compose file, prepare and a rebuilt preload context come from the branch;
+    /// the rest is the worker's doing.
+    fn branch_caused(self) -> bool {
+        matches!(self, Step::InBoxBuild | Step::ComposeConfig | Step::ComposeBuild | Step::Prepare | Step::ComposeUp | Step::PreloadBuild)
+    }
+
+    fn fail(self, e: anyhow::Error) -> SetupErr {
+        if self.branch_caused() { SetupErr::Gate(e) } else { SetupErr::Infra(e) }
+    }
+}
+
 impl From<anyhow::Error> for SetupErr {
     fn from(e: anyhow::Error) -> Self { SetupErr::Infra(e) }
 }
@@ -644,18 +673,35 @@ fn box_running(key: &str) -> Result<bool> {
     Ok(String::from_utf8_lossy(&out.stdout).trim() == "true")
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Reuse { Yes, Rebuild, WrongWorktree }
+
+/// Reuse only a box whose setup finished (`ready`) and whose last sweep was clean; one that is
+/// stopped or has no `ready` is torn down and rebuilt. A reusable box must serve this worktree.
+fn reuse_decision(running: bool, ready: bool, owner: &str, wt: &Path) -> Reuse {
+    match (running && ready, Path::new(owner) == wt) {
+        (false, _) => Reuse::Rebuild,
+        (true, true) => Reuse::Yes,
+        (true, false) => Reuse::WrongWorktree,
+    }
+}
+
 /// Box up and healthy. `Some(result)` is a box setup failure the branch may have caused,
 /// reported as gate `box`; worker-side failures are `Err`. Caller holds the key lock.
 async fn ensure(t: &Target) -> Result<Option<GateResult>> {
     let name = box_name(&t.key);
     let running = docker(&["inspect", "-f", "{{.State.Running}}", &name])?;
     // Reuse only a box whose setup finished and whose last sweep was clean.
-    if String::from_utf8_lossy(&running.stdout).trim() == "true" && box_dir(&t.root, &t.key).join("ready").exists() {
-        let owner = read_state(&box_dir(&t.root, &t.key)).map(|s| s.0).unwrap_or_default();
-        anyhow::ensure!(Path::new(&owner) == t.wt, "box {name} serves worktree {owner:?}, not {}; `dat stack down {}` first", t.wt.display(), t.key);
-        crate::runner::ensure_network(&t.root)?;
-        box_net_up(&t.key)?;
-        return Ok(None);
+    let is_running = String::from_utf8_lossy(&running.stdout).trim() == "true";
+    let owner = read_state(&box_dir(&t.root, &t.key)).map(|s| s.0).unwrap_or_default();
+    match reuse_decision(is_running, box_dir(&t.root, &t.key).join("ready").exists(), &owner, &t.wt) {
+        Reuse::Yes => {
+            crate::runner::ensure_network(&t.root)?;
+            box_net_up(&t.key)?;
+            return Ok(None);
+        }
+        Reuse::WrongWorktree => bail!("box {name} serves worktree {owner:?}, not {}; `dat stack down {}` first", t.wt.display(), t.key),
+        Reuse::Rebuild => {}
     }
     if running.status.success() || box_dir(&t.root, &t.key).exists() {
         // Stopped, half-built, or a leftover dir from a failed teardown: verify and clean first.
@@ -732,7 +778,7 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
 async fn setup_box(t: &Target, stack: &Stack, dir: &Path, proxy: &str, phases: &mut Vec<(String, f64)>, images: &mut Vec<Value>) -> Result<(), SetupErr> {
     let key = &t.key;
     let mut phase = |name: &str, since: Instant| phases.push((name.into(), since.elapsed().as_secs_f64()));
-    let step = |what: &'static str, (ok, out): (bool, String)| if ok { Ok(out) } else { Err(anyhow::anyhow!("{what} failed:\n{out}")) };
+    let step = |s: Step, (ok, out): (bool, String)| if ok { Ok(out) } else { Err(s.fail(anyhow::anyhow!("{} failed:\n{out}", s.label()))) };
     const COPY_CONFIG: &str = "mkdir -p /root/.docker && cp /dat/docker-config.json /root/.docker/config.json";
 
     let since = Instant::now();
@@ -741,48 +787,48 @@ async fn setup_box(t: &Target, stack: &Stack, dir: &Path, proxy: &str, phases: &
         if docker(&["exec", &box_name(key), "docker", "info"])?.status.success() { ready = true; break; }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    if !ready { return Err(anyhow::anyhow!("inner dockerd did not start in 30 s").into()); }
-    step("docker config", in_box(key, COPY_CONFIG, Duration::from_secs(30)).await?)?;
-    step("resolv.conf", in_box(key, RESOLV_FIX, Duration::from_secs(30)).await?)?;
-    step("reset inner daemon", in_box(key, RESET_SCRIPT, Duration::from_secs(300)).await?)?;
+    if !ready { return Err(Step::Dockerd.fail(anyhow::anyhow!("inner dockerd did not start in 30 s"))); }
+    step(Step::DockerConfig, in_box(key, COPY_CONFIG, Duration::from_secs(30)).await?)?;
+    step(Step::ResolvConf, in_box(key, RESOLV_FIX, Duration::from_secs(30)).await?)?;
+    step(Step::Reset, in_box(key, RESET_SCRIPT, Duration::from_secs(300)).await?)?;
     phase("dockerd", since);
 
     let since = Instant::now();
     for entry in &stack.preload_images {
         images.push(preload(t, entry).await?);
     }
-    step("image prune", in_box(key, "docker image prune -f >/dev/null; docker builder prune -f --keep-storage 10GB >/dev/null", Duration::from_secs(600)).await?)?;
+    step(Step::Prune, in_box(key, "docker image prune -f >/dev/null; docker builder prune -f --keep-storage 10GB >/dev/null", Duration::from_secs(600)).await?)?;
     phase("images", since);
 
     // From here on, failures may come from the branch (its Dockerfile, compose file, prepare).
     let since = Instant::now();
     if let Some(df) = &stack.dockerfile {
-        step("docker build", in_box(key, &format!("docker build --network host -q -f {} -t {DOCKERFILE_TAG} .", sh_quote(df)), Duration::from_secs(3600)).await?).map_err(SetupErr::Gate)?;
+        step(Step::InBoxBuild, in_box(key, &format!("docker build --network host -q -f {} -t {DOCKERFILE_TAG} .", sh_quote(df)), Duration::from_secs(3600)).await?)?;
     }
     if let Some(compose) = &stack.compose {
-        let config = step("compose config", in_box(key, &format!("docker compose -f {} config --format json", sh_quote(compose)), Duration::from_secs(60)).await?).map_err(SetupErr::Gate)?;
-        let (services, built) = compose_services(&config).map_err(SetupErr::Gate)?;
+        let config = step(Step::ComposeConfig, in_box(key, &format!("docker compose -f {} config --format json", sh_quote(compose)), Duration::from_secs(60)).await?)?;
+        let (services, built) = compose_services(&config).map_err(|e| Step::ComposeConfig.fail(e))?;
         std::fs::write(dir.join("override.yml"), override_yaml(&services, &built))?;
         std::fs::write(dir.join("docker-config.json"), docker_config(proxy, &no_proxy(&services)))?;
-        step("docker config", in_box(key, COPY_CONFIG, Duration::from_secs(30)).await?)?;
-        step("compose build", in_box(key, &format!("docker compose -f {} -f /dat/override.yml build -q", sh_quote(compose)), Duration::from_secs(3600)).await?).map_err(SetupErr::Gate)?;
+        step(Step::DockerConfig, in_box(key, COPY_CONFIG, Duration::from_secs(30)).await?)?;
+        step(Step::ComposeBuild, in_box(key, &format!("docker compose -f {} -f /dat/override.yml build -q", sh_quote(compose)), Duration::from_secs(3600)).await?)?;
     }
     phase("build", since);
 
     let since = Instant::now();
     if let Some(prepare) = &stack.prepare {
-        step("prepare", in_box(key, prepare, Duration::from_secs(1800)).await?).map_err(SetupErr::Gate)?;
+        step(Step::Prepare, in_box(key, prepare, Duration::from_secs(1800)).await?)?;
     }
     phase("prepare", since);
 
     if let Some(compose) = &stack.compose {
         let since = Instant::now();
-        step("compose up", in_box(key, &format!("docker compose -f {} -f /dat/override.yml up -d", sh_quote(compose)), Duration::from_secs(900)).await?).map_err(SetupErr::Gate)?;
+        step(Step::ComposeUp, in_box(key, &format!("docker compose -f {} -f /dat/override.yml up -d", sh_quote(compose)), Duration::from_secs(900)).await?)?;
         phase("up", since);
     }
     let swept = sweep(key).await?;
     if let Some(left) = swept.setuid {
-        return Err(anyhow::anyhow!("sweep left setuid/setgid {left}").into());
+        return Err(Step::FinalSweep.fail(anyhow::anyhow!("sweep left setuid/setgid {left}")));
     }
     if let Some(left) = swept.owner {
         (t.sink)("box_sweep_incomplete", json!({"path": left}));
@@ -828,37 +874,38 @@ fn host_labelled(image: &str, tree: &str) -> Result<Option<String>> {
 /// One `preload_images` entry into the box, tagged `<image>:latest`; drops its other versions there.
 async fn preload(t: &Target, entry: &PreloadImage) -> Result<Value, SetupErr> {
     let image = entry.image();
-    let latest = host_id(&format!("{image}:latest"))?;
+    let host = |e: anyhow::Error| Step::PreloadHost.fail(e);
+    let latest = host_id(&format!("{image}:latest")).map_err(host)?;
     let (labelled, changed) = match entry {
         PreloadImage::Built { context, .. } => {
-            let dirty = crate::git::path_dirty(&t.wt, context)?;
-            let labelled = if dirty { None } else { host_labelled(image, &crate::git::tree_hash(&t.wt, context)?)? };
-            let changed = match &t.base_sha { Some(base) => crate::git::path_changed(&t.wt, base, context)?, None => false };
+            let dirty = crate::git::path_dirty(&t.wt, context).map_err(host)?;
+            let labelled = if dirty { None } else { host_labelled(image, &crate::git::tree_hash(&t.wt, context).map_err(host)?).map_err(host)? };
+            let changed = match &t.base_sha { Some(base) => crate::git::path_changed(&t.wt, base, context).map_err(host)?, None => false };
             (labelled, changed)
         }
         PreloadImage::Plain(_) => (None, false),
     };
     let tag = format!("{image}:latest");
     let key = &t.key;
-    let fail = |what: &str, out: String| anyhow::anyhow!("{image}: {what} failed:\n{out}");
-    match resolve_source(entry, labelled, latest, changed)? {
+    let fail = |s: Step, out: String| s.fail(anyhow::anyhow!("{image}: {} failed:\n{out}", s.label()));
+    match resolve_source(entry, labelled, latest, changed).map_err(host)? {
         ImageSource::Host(id) => {
             let (present, _) = in_box(key, &format!("docker image inspect {id} >/dev/null 2>&1"), Duration::from_secs(30)).await?;
             if !present {
                 let pipe = tokio::process::Command::new("sh").args(["-c", "docker save \"$1\" | docker exec -i \"$2\" docker load -q", "sh", &id, &box_name(key)])
                     .kill_on_drop(true).output();
                 let out = tokio::time::timeout(Duration::from_secs(1800), pipe).await.context("image load timed out")??;
-                if !out.status.success() { return Err(fail("load", String::from_utf8_lossy(&out.stderr).into_owned()).into()); }
+                if !out.status.success() { return Err(fail(Step::PreloadLoad, String::from_utf8_lossy(&out.stderr).into_owned())); }
             }
             let (ok, out) = in_box(key, &format!("docker tag {id} {} && for i in $(docker images --no-trunc -q {}); do [ \"$i\" = {id} ] || docker rmi -f \"$i\" >/dev/null; done",
                 sh_quote(&tag), sh_quote(image)), Duration::from_secs(120)).await?;
-            if !ok { return Err(fail("tag", out).into()); }
+            if !ok { return Err(fail(Step::PreloadTag, out)); }
             Ok(json!({"image": image, "source": "host", "id": id, "copied": !present}))
         }
         ImageSource::Build { context, build_args } => {
             let args: String = build_args.iter().map(|(k, v)| format!(" --build-arg {}", sh_quote(&format!("{k}={v}")))).collect();
             let (ok, out) = in_box(key, &format!("docker build --network host -q -t {}{args} {}", sh_quote(&tag), sh_quote(&context)), Duration::from_secs(3600)).await?;
-            if !ok { return Err(SetupErr::Gate(fail("build", out))); } // the branch changed the context
+            if !ok { return Err(fail(Step::PreloadBuild, out)); } // the branch changed the context
             Ok(json!({"image": image, "source": "build", "context": context}))
         }
     }
@@ -1034,12 +1081,11 @@ fn unix_now() -> u64 {
 /// A reaper teardown that failed: (key, error, error text changed since the last attempt).
 pub type ReapFailure = (String, String, bool);
 
-/// Removes every managed box whose run no longer needs one (`keep` says which runs do).
-/// Also finishes teardowns that removed the container but left the box dir (worktree was dirty),
-/// and removes box networks nothing owns any more. Skips boxes a run holds the lock for.
-pub async fn reap(root: &Path, keep: impl Fn(&str) -> bool) -> Result<(Vec<String>, Vec<ReapFailure>)> {
+/// The teardown loop of `reap`: tries every candidate and carries on past failures. `teardown`
+/// runs with the key lock held.
+async fn reap_with<F, Fut>(root: &Path, boxes: &[BoxInfo], keep: impl Fn(&str) -> bool, now: u64, teardown: F) -> (Vec<String>, Vec<ReapFailure>)
+where F: Fn(String) -> Fut, Fut: std::future::Future<Output = Result<()>> {
     let (mut removed, mut failed) = (Vec::new(), Vec::new());
-    let boxes = list()?;
     let mut candidates: Vec<String> = boxes.iter().filter(|b| b.managed && !keep(&b.key)).map(|b| b.key.clone()).collect();
     if let Ok(entries) = std::fs::read_dir(root.join("data/boxes")) {
         for e in entries.flatten() {
@@ -1049,21 +1095,30 @@ pub async fn reap(root: &Path, keep: impl Fn(&str) -> bool) -> Result<(Vec<Strin
         }
     }
     for key in candidates {
-        if !reap_due(root, &key, unix_now()) { continue; } // backing off after failures
+        if !reap_due(root, &key, now) { continue; } // backing off after failures
         let result = match try_lock_key(root, &key) {
             Ok(None) => continue, // in use by a run right now
-            Ok(Some(_lock)) => teardown_locked(root, &key).await,
+            Ok(Some(_lock)) => teardown(key.clone()).await,
             Err(e) => Err(e),
         };
         match result {
             Ok(()) => removed.push(key),
             Err(e) => {
                 let err = format!("{e:#}");
-                let changed = note_failure(root, &key, &err, unix_now());
+                let changed = note_failure(root, &key, &err, now);
                 failed.push((key, err, changed));
             }
         }
     }
+    (removed, failed)
+}
+
+/// Removes every managed box whose run no longer needs one (`keep` says which runs do).
+/// Also finishes teardowns that removed the container but left the box dir (worktree was dirty),
+/// and removes box networks nothing owns any more. Skips boxes a run holds the lock for.
+pub async fn reap(root: &Path, keep: impl Fn(&str) -> bool) -> Result<(Vec<String>, Vec<ReapFailure>)> {
+    let boxes = list()?;
+    let (removed, mut failed) = reap_with(root, &boxes, keep, unix_now(), |key| async move { teardown_locked(root, &key).await }).await;
     let nets = docker(&["network", "ls", "--filter", "label=dat.box", "--format", "{{.Label \"dat.box\"}}"])?;
     for key in String::from_utf8_lossy(&nets.stdout).lines().map(str::trim).filter(|k| !k.is_empty()) {
         if boxes.iter().any(|b| b.key == key) || box_dir(root, key).exists() { continue; }
@@ -1101,9 +1156,13 @@ mod tests {
             "-v /root/data/boxes/AYM-1:/dat:ro", "--entrypoint dockerd dat/box --host=unix:///var/run/docker.sock"] {
             assert!(a.contains(want), "missing {want:?} in {a}");
         }
-        for banned in ["--privileged", "docker.sock:", "-p ", "--network host", "tcp://", "dat-agents"] {
+        for banned in ["--privileged", "docker.sock:", "-p ", "--publish", "--cap-add", "--device", "--security-opt", "--userns=host",
+            "--network host", "tcp://", "dat-agents"] {
             assert!(!a.contains(banned), "{banned:?} in {a}");
         }
+        // Whatever the spelling, the box never joins the host network (exec_args does, inside the box).
+        let args = box_run_args(&spec);
+        assert!(args.windows(2).all(|w| !(w[0] == "--network" && w[1] == "host")) && !args.iter().any(|x| x == "--net=host" || x == "--network=host"), "{args:?}");
     }
 
     #[test]
@@ -1265,6 +1324,81 @@ mod tests {
         // Success removes the box dir, and with it the backoff.
         std::fs::remove_dir_all(root.join("data/boxes/K-1")).unwrap();
         assert!(reap_due(root, "K-1", 1180));
+    }
+
+    #[test]
+    fn setup_failures_split_into_worker_and_branch() {
+        use Step::*;
+        let worker = [Dockerd, DockerConfig, ResolvConf, Reset, PreloadHost, PreloadLoad, PreloadTag, Prune, FinalSweep];
+        let branch = [InBoxBuild, ComposeConfig, ComposeBuild, Prepare, ComposeUp, PreloadBuild];
+        for s in worker {
+            assert!(matches!(s.fail(anyhow::anyhow!("x")), SetupErr::Infra(_)), "{s:?} escalates");
+        }
+        for s in branch {
+            assert!(matches!(s.fail(anyhow::anyhow!("x")), SetupErr::Gate(_)), "{s:?} is gate `box`");
+        }
+        assert_eq!(worker.len() + branch.len(), 15, "a new Step needs a class here");
+    }
+
+    #[test]
+    fn a_box_is_reused_only_when_running_ready_and_on_this_worktree() {
+        let wt = Path::new("/wt/K-1");
+        assert_eq!(reuse_decision(true, true, "/wt/K-1", wt), Reuse::Yes);
+        assert_eq!(reuse_decision(true, true, "/wt/other", wt), Reuse::WrongWorktree);
+        assert_eq!(reuse_decision(true, true, "", wt), Reuse::WrongWorktree, "no state.json: unknown owner");
+        // Not ready (half-built, or a dirty sweep dropped the marker) or stopped: rebuild, whoever owns it.
+        for owner in ["/wt/K-1", "/wt/other", ""] {
+            assert_eq!(reuse_decision(true, false, owner, wt), Reuse::Rebuild, "running, no ready, owner {owner:?}");
+            assert_eq!(reuse_decision(false, true, owner, wt), Reuse::Rebuild, "stopped, owner {owner:?}");
+            assert_eq!(reuse_decision(false, false, owner, wt), Reuse::Rebuild);
+        }
+    }
+
+    #[test]
+    fn admission_waits_when_every_cache_volume_is_leased() {
+        let stack = compose_repo().stack.unwrap(); // max_boxes 2
+        let l = Limits { budget: 64 << 30, max: 5 };
+        // One box of ours, plus a foreign box that holds our other volume (a name collision).
+        let boxes = [info("A", "aym", 1, "dat-boxcache-aym-0"), info("B", "other", 1, "dat-boxcache-aym-1")];
+        let Admit::Wait(r) = admit(&boxes, "aym", &stack, 1 << 30, &l) else { panic!("should wait") };
+        assert!(r.contains("aym: all cache volumes leased") && r.contains("held by A, B"), "{r}");
+    }
+
+    fn state_dir(root: &Path, key: &str, managed: bool) {
+        let dir = root.join("data/boxes").join(key);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_state(&dir, Path::new("/wt"), "pk", managed).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_reaper_carries_on_past_failures() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut unmanaged = info("UNMANAGED", "r", 1, "v1");
+        unmanaged.managed = false;
+        let boxes = [info("BAD", "r", 1, "v0"), unmanaged, info("BUSY", "r", 1, "v2"), info("BACKOFF", "r", 1, "v3"),
+            info("KEPT", "r", 1, "v4"), info("GOOD", "r", 1, "v5")];
+        state_dir(root, "LEFTOVER", true); // container gone, dir left by a dirty teardown
+        state_dir(root, "LEFT-UNMANAGED", false);
+        state_dir(root, "BACKOFF", true);
+        note_failure(root, "BACKOFF", "dirty", 1000); // due at 1060
+        let busy = lock_file(root, "BUSY").unwrap();
+        busy.lock().unwrap();
+        let calls = std::sync::Mutex::new(Vec::new());
+        let (removed, failed) = reap_with(root, &boxes, |k| k == "KEPT", 1010, |key| {
+            calls.lock().unwrap().push(key.clone());
+            async move { if key == "BAD" { Err(anyhow::anyhow!("worktree dirty")) } else { Ok(()) } }
+        }).await;
+        assert_eq!(*calls.lock().unwrap(), ["BAD", "GOOD", "LEFTOVER"], "later teardowns still run after BAD failed");
+        assert_eq!(removed, ["GOOD", "LEFTOVER"]);
+        assert_eq!(failed, [("BAD".to_string(), "worktree dirty".to_string(), true)], "busy and backing off are not failures");
+        assert!(root.join("data/boxes/BAD/next_try").exists(), "the failure schedules a retry");
+        // Once the backoff has passed, BACKOFF is tried again.
+        drop(busy);
+        let again = std::sync::Mutex::new(Vec::new());
+        let (removed, _) = reap_with(root, &boxes, |k| k == "KEPT", 1060, |key| { again.lock().unwrap().push(key); async { Ok(()) } }).await;
+        assert!(removed.contains(&"BACKOFF".to_string()) && removed.contains(&"BUSY".to_string()), "{removed:?}");
+        assert!(!removed.contains(&"BAD".to_string()), "BAD now backs off");
     }
 
     #[test]

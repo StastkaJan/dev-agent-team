@@ -5,3 +5,9 @@ calc:
   layout: { src: src, tests: tests }
   commands: { test: "node --test" }
   uat: none
+calcstack:
+  vcs: local
+  source: data/sandbox/calcstack
+  base: master
+  commands: { test: "node --test" }
+  stack: { compose: docker-compose.yml, service: app }
