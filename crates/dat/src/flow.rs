@@ -1150,9 +1150,10 @@ impl App {
             Ok(keep) => match crate::stack::reap(&self.root, |k| keep.contains(k)).await {
                 Ok((removed, failed)) => {
                     for key in removed { let _ = self.event(&key, "box_down", json!({})); }
-                    for (key, err) in failed {
+                    // Retried every pass; the event only when the error changes.
+                    for (key, err, changed) in failed {
                         eprintln!("box reaper: {key}: {err}");
-                        let _ = self.event(&key, "box_teardown_failed", json!({"error": err}));
+                        if changed { let _ = self.event(&key, "box_teardown_failed", json!({"error": err})); }
                     }
                 }
                 Err(e) => eprintln!("box reaper: {e:#}"),
@@ -1164,7 +1165,7 @@ impl App {
 
     pub async fn serve(self: Arc<Self>) -> Result<()> {
         if self.profile.features().coding || self.profile.features().reviews { self.recover()?; }
-        self.clone().reap_boxes().await;
+        tokio::spawn(self.clone().reap_boxes());
         let revision = crate::settings::revision(&self.root)?;
         let mut next_poll = 0;
         let mut next_reap = db::now() + 60;

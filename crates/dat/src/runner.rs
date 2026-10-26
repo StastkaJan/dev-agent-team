@@ -38,7 +38,7 @@ impl Drop for ContainerCleanup {
 }
 
 pub const NETWORK: &str = "dat-agents";
-const PROXY: &str = "dat-proxy";
+pub(crate) const PROXY: &str = "dat-proxy";
 
 const TASK: &str = "Your job input is in /job/input.json. Read it, do the job described by \
 your role, and finish by returning the structured output. If the input has \

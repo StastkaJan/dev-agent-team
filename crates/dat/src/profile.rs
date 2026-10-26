@@ -170,6 +170,14 @@ impl Default for Boxes {
     }
 }
 
+impl Boxes {
+    pub fn check(&self) -> Result<()> {
+        if let Some(b) = &self.memory_budget { parse_bytes(b).context("`memory_budget`")?; }
+        anyhow::ensure!(self.max >= 1, "`max` must be at least 1");
+        Ok(())
+    }
+}
+
 /// `512m`, `1.5g`, `2048` (bytes).
 pub fn parse_bytes(s: &str) -> Result<u64> {
     let s = s.trim().to_ascii_lowercase();
@@ -437,6 +445,7 @@ pub fn load(root: &Path, name: &str) -> Result<Profile> {
     merge(&mut doc, layered(root, name, "profile.yaml")?.1);
     merge(&mut doc, Value::Mapping([("name".into(), name.into())].into_iter().collect()));
     let mut p: Profile = serde_yaml::from_value(doc).context("profile.yaml")?;
+    p.boxes.check().context("profile.yaml: boxes")?;
     p.repos = serde_yaml::from_value(layered(root, name, "repos.yaml")?.1).context("repos.yaml")?;
     for (name, r) in p.repos.iter_mut() {
         r.check_stack().with_context(|| format!("repository {name}: stack"))?;
@@ -525,6 +534,14 @@ mod tests {
         assert!(account.features().tickets);
         assert!(!account.features().coding && !account.features().reviews);
         assert!(account.repos.is_empty());
+    }
+
+    #[test]
+    fn boxes_limits_validate() {
+        assert!(Boxes::default().check().is_ok());
+        assert!(Boxes { memory_budget: Some("16g".into()), max: 1 }.check().is_ok());
+        assert!(Boxes { memory_budget: Some("lots".into()), max: 2 }.check().is_err());
+        assert!(Boxes { memory_budget: None, max: 0 }.check().unwrap_err().to_string().contains("at least 1"));
     }
 
     #[test]

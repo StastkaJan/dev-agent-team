@@ -599,6 +599,16 @@ pub fn revision(root: &Path) -> Result<u64> {
     Ok(hasher.finish())
 }
 
+/// Can this repo's box ever be admitted under the worker's box memory budget?
+fn box_memory_check(stack: &profile::Stack, budget: u64, profile: &str) -> Result<(bool, String)> {
+    let memory = profile::parse_bytes(&stack.memory)?;
+    let (need, have) = (crate::stack::gib(memory), crate::stack::gib(budget));
+    Ok(if memory <= budget { (true, format!("{need} of a {have} budget")) } else {
+        (false, format!("stack.memory {need} exceeds the box memory budget {have}; {}",
+            crate::stack::BUDGET_FIX.replace("<profile>", profile)))
+    })
+}
+
 /// Local setup check for a fresh machine: what is missing and the command that fixes it.
 /// Network logins (acli, bkt, gh, glab) are only checked for presence; "Test connections" calls them.
 pub fn doctor(root: &Path) -> Result<Vec<Value>> {
@@ -651,7 +661,10 @@ pub fn doctor(root: &Path) -> Result<Vec<Value>> {
             Ok(false) => fail("Worktrees mount", crate::stack::MOUNT_FIX.replace("<dir>", &worktrees.display().to_string())),
             Err(e) => fail("Worktrees mount", format!("{e:#}")),
         });
+        let budget = crate::stack::limits(&p.boxes)?.budget;
         for (name, r) in &box_repos {
+            let (fits, detail) = box_memory_check(r.stack.as_ref().unwrap(), budget, &p.name)?;
+            out.push(if fits { ok(&format!("Box memory ({name})"), detail) } else { fail(&format!("Box memory ({name})"), detail) });
             for e in &r.stack.as_ref().unwrap().preload_images {
                 let label = format!("Box image {} ({name})", e.image());
                 out.push(if runs("docker", &["image", "inspect", e.image()]) { ok(&label, "present".into()) }
@@ -701,6 +714,17 @@ pub fn doctor(root: &Path) -> Result<Vec<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn box_memory_must_fit_the_budget() {
+        let repo: profile::Repo = serde_yaml::from_str("vcs: local\nstack: {compose: c.yml, service: app, memory: 10g}").unwrap();
+        let stack = repo.stack.unwrap();
+        assert!(box_memory_check(&stack, 16 << 30, "e2e").unwrap().0);
+        let (fits, detail) = box_memory_check(&stack, 8 << 30, "e2e").unwrap();
+        assert!(!fits);
+        assert!(detail.contains("config/local/e2e/profile.yaml") && detail.contains("lower stack.memory"), "{detail}");
+    }
+
     fn fixture() -> tempfile::TempDir {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("profiles/default")).unwrap();
