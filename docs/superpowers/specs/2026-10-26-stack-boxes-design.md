@@ -82,11 +82,27 @@ ensure(key, repo, wt) ──► box exists & healthy? ──yes──► exec ga
 - **Teardown** happens when the run reaches a state with no gates (`CI_WAIT` onwards,
   `ESCALATED`, `WAITING_QUOTA`) or `DONE`. Teardown runs `compose down -v`, the sweep (§6),
   `docker rm -f`, and releases the cache volume. If a CI fix needs gates again, the box is
-  rebuilt; its cached images make that fast (about 10 s plus `prepare`/`setup`).
-- **Crash recovery:** `recover()` already removes `dat.job` containers. It also removes
-  `dat.box` containers, after running the sweep through a fresh box.
-- **Concurrency:** a global `max_boxes` in the profile (default 1) bounds boxes per machine,
-  separately from `--max-jobs`. A gate that can't get a box waits.
+  rebuilt; its cached images make that fast. The spike measured under 1 s for the box and
+  4–7 s for `compose up`. Then `prepare`, migrations and `setup` run again (`setup` is
+  skipped when the dependency stamp matches). That's tens of seconds against minutes of
+  tests, so teardown is tied to state rather than to an idle timer.
+- **Safety-net reaper:** each `serve` tick (at most once a minute) removes `dat.box`
+  containers whose run is `DONE`, gone, or in a state with no gates. Removal includes the
+  sweep (§6). It catches boxes left by crashes or missed transitions.
+- **Crash recovery:** `recover()` already removes `dat.job` containers. It also runs the
+  reaper once at startup.
+- **Concurrency is limited by worker resources,** separately from `--max-jobs`. A box
+  starts only if all of these hold:
+  - the sum of the `stack.memory` of running boxes plus the new one is within
+    `box_memory_budget`. That's a per-machine setting, by default 50% of total RAM; the
+    rest is left for the person using the PC. Boxes have hard `--memory` limits, so the
+    declared value is safe to budget with.
+  - fewer than `max_boxes` boxes are running on the machine (default 2).
+  - fewer than `stack.max_boxes` boxes are running for this repository (default 2). This
+    also sets how many cache volumes the repo has.
+
+  Otherwise the gate waits (`box_waiting` event) and retries on the next tick. Example: a
+  27 GB machine with aym at `memory: 10g` runs one aym box; a 64 GB worker runs two.
 - **The settings-reload path** (`serve` returns when settings change) must not tear down boxes.
 
 ### Box container
@@ -120,7 +136,7 @@ docker run -d --name dat-box-<key> --label dat.box=<key> --runtime=sysbox-runc
 
 ### Image cache
 
-- Cache volumes `dat-boxcache-<repo>-<n>`, with `n < max_boxes`, are leased exclusively by
+- Cache volumes `dat-boxcache-<repo>-<n>`, with `n < stack.max_boxes`, are leased exclusively by
   one box at a time. Two daemons can't share one `/var/lib/docker`. Leases live in SQLite
   (`box_leases`), so a crash doesn't leak them.
 - `preload_images` are loaded with `docker save <imgs> | docker exec -i box docker load`,
@@ -193,9 +209,9 @@ When any repo has a `stack:`, `dat doctor` checks:
 
 ## 9. Open points for review
 
-- The teardown trigger (states with no gates) versus an idle timer. Teardown on state is
-  simpler and frees memory sooner.
-- Default `max_boxes` = 1. aym needs about 3–4 GiB at idle and more under tests.
+- Resolved: teardown is tied to state, plus the reaper (§4).
+- Resolved: concurrency comes from the memory budget, `max_boxes` = 2 and
+  `stack.max_boxes` = 2 (§4).
 - Whether `preload_images` should also accept `build: <dir>` (build from the trusted
   checkout on the host), or whether aym should add `build:` sections to its compose file
   instead.
