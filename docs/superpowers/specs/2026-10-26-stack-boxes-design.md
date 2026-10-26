@@ -174,9 +174,13 @@ docker run -d --name dat-box-<key> --label dat.box=<key> --runtime=sysbox-runc
   owner can give a rebuilt host image the label (`docker build --label
   dat.context=$(git rev-parse HEAD:_docker/app) …`) to turn case 2 into the exact match of
   case 1. The `dat stack images <repo>` command prints the right build commands.
-- **Cache volume hygiene:** when a box takes a lease, it removes images in the volume that
-  aren't in the current resolved set and runs `docker builder prune --keep-storage <n>`
-  (default 10 GB). Disk stays bounded when branches alternate on one volume.
+- **Cache volume hygiene:** when a box takes a lease, it first resets the inner daemon:
+  every container is removed and every volume and network pruned, so no DB data or
+  `restart: unless-stopped` containers carry over from the previous run. Then, for each
+  `preload_images` repository, it removes versions other than the one just resolved, and
+  runs `docker image prune` and `docker builder prune --keep-storage 10GB`. Pulled images
+  (mariadb, clickhouse, …) stay cached. Disk stays bounded when branches alternate on one
+  volume.
 - Disk cost per repository: the host images plus `stack.max_boxes` copies, one per cache
   volume. For aym that's about 7 GB each. A pull-through registry can remove the copies
   later if disk becomes the limit.
