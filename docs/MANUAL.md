@@ -255,7 +255,12 @@ aym:
 
 1. Docker 28 or newer (isolated network gateways), and [Sysbox](https://github.com/nestybox/sysbox) (runtime
    `sysbox-runc`).
-2. Build the box image: `docker build -t dat/box images/box`.
+2. Build the box image: `docker build -t dat/box images/box`. The Dockerfile pins the
+   inner Docker to a minor version and digest (`FROM docker:29.9.2-dind@sha256:…`). To
+   bump it, run `docker pull docker:<new>-dind`, read the digest with
+   `docker image inspect --format '{{index .RepoDigests 0}}' docker:<new>-dind`, edit both
+   in `images/box/Dockerfile`, rebuild, and run
+   `DAT_BOX_TESTS=1 cargo test -p dat box_runs_compose`.
 3. Mount the worktrees folder `nosuid,nodev` (the box can write files as root there).
    Use absolute paths; from the dat checkout:
    ```
@@ -269,7 +274,10 @@ aym:
    `dat.context` label) for the `preload_images`.
 5. Set `boxes.memory_budget` (see Limits) so that each box repo's `stack.memory` fits.
 
-`dat doctor` checks all of this for repositories with `stack:`.
+`dat doctor` checks all of this for repositories with `stack:`. It also fails on a
+Docker older than 28 for every profile, and warns (`warn`, exit code unchanged) when a
+`--subnet` in `stack.prepare` overlaps `dat-agents` or an existing `dat-box-*` network,
+or when a repo without a box sets `setup_host`.
 
 ### Limits
 
@@ -305,8 +313,8 @@ the proxy until their next gate command reconnects it.
 | Command | Does |
 |---|---|
 | `dat stack gate <repo> <gate> --worktree <dir> [--key K] [--base SHA]` | Run `setup`, `test` or `green` in a box, creating it if needed |
-| `dat stack ls` | Boxes on this machine: key, repo, memory, cache volume, state |
-| `dat stack down <key>` | Remove a box and clean up its worktree |
+| `dat stack ls` | Boxes on this machine: key, repo, memory, cache volume, state (hand-started boxes are marked `(manual: dat stack down <key>)`), then a `budget X GiB, used Y GiB, boxes N/max` line |
+| `dat stack down <key>` | Remove a box and clean up its worktree; prints `removed <key>`, or `no box <key>` and exits 1 |
 | `dat stack images <repo>` | Build commands for the preload images |
 
 Boxes made by `dat serve` are removed automatically once the run leaves the gate

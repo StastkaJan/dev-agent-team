@@ -120,6 +120,18 @@ pub fn admit(boxes: &[BoxInfo], repo_name: &str, stack: &Stack, memory: u64, l: 
     }
 }
 
+/// One `dat stack ls` row.
+pub fn ls_line(b: &BoxInfo) -> String {
+    format!("{}\t{}\t{}\t{}\t{}{}", b.key, b.repo, gib(b.memory), b.volume, if b.running { "running" } else { "stopped" },
+        if b.managed { String::new() } else { format!("\t(manual: `dat stack down {}`)", b.key) })
+}
+
+/// The machine's box budget, for `dat stack ls`.
+pub fn budget_line(boxes: &[BoxInfo], l: &Limits) -> String {
+    let used: u64 = boxes.iter().map(|b| b.memory).sum();
+    format!("budget {}, used {}, boxes {}/{}", gib(l.budget), gib(used), boxes.len(), l.max)
+}
+
 pub const BUDGET_FIX: &str = "set boxes.memory_budget in config/local/<profile>/profile.yaml or lower stack.memory";
 
 pub struct BoxSpec<'a> {
@@ -335,12 +347,22 @@ pub fn resolve_files(source: &Path, wt: &Path, patterns: &[String]) -> anyhow::R
             let src = source.join(&rel);
             let meta = std::fs::symlink_metadata(&src).with_context(|| src.display().to_string())?;
             anyhow::ensure!(meta.is_file(), "files: {rel} must be a regular file");
-            let ignored = std::process::Command::new("git").arg("-C").arg(wt).args(["check-ignore", "-q", "--", &rel]).status()?;
-            anyhow::ensure!(ignored.success(), "files: {rel} is not ignored in the run's branch; it would be committed");
+            let ignored = std::process::Command::new("git").arg("-C").arg(wt).args(["check-ignore", "-q", "--", &rel]).output()?;
+            ignore_verdict(ignored.status.code(), &String::from_utf8_lossy(&ignored.stderr), &rel)?;
             if !out.iter().any(|(_, r)| r == &rel) { out.push((src, rel)); }
         }
     }
     Ok(out)
+}
+
+/// `git check-ignore -q` exit code: 0 ignored, 1 not ignored, anything else (128: not a
+/// repository, bad path) is a real error, not "not ignored".
+fn ignore_verdict(code: Option<i32>, stderr: &str, rel: &str) -> anyhow::Result<()> {
+    match code {
+        Some(0) => Ok(()),
+        Some(1) => anyhow::bail!("files: {rel} is not ignored in the run's branch; it would be committed"),
+        _ => anyhow::bail!("git check-ignore failed for {rel}: {}", stderr.trim()),
+    }
 }
 
 /// Run in the box as box root: worktree files back to the host user, no setuid/setgid.
@@ -560,7 +582,11 @@ impl Step {
     /// Dockerfile, compose file, prepare and a rebuilt preload context come from the branch;
     /// the rest is the worker's doing.
     fn branch_caused(self) -> bool {
-        matches!(self, Step::InBoxBuild | Step::ComposeConfig | Step::ComposeBuild | Step::Prepare | Step::ComposeUp | Step::PreloadBuild)
+        match self {
+            Step::InBoxBuild | Step::ComposeConfig | Step::ComposeBuild | Step::Prepare | Step::ComposeUp | Step::PreloadBuild => true,
+            Step::Dockerd | Step::DockerConfig | Step::ResolvConf | Step::Reset | Step::PreloadHost | Step::PreloadLoad
+            | Step::PreloadTag | Step::Prune | Step::FinalSweep => false,
+        }
     }
 
     fn fail(self, e: anyhow::Error) -> SetupErr {
@@ -956,10 +982,31 @@ fn read_state(dir: &Path) -> Option<(String, String, bool)> {
     Some((v["wt"].as_str()?.to_string(), v["proxy_key"].as_str()?.to_string(), v["managed"].as_bool().unwrap_or(false)))
 }
 
-/// `dat stack down`: waits for a run using the box to finish its command.
-pub async fn teardown(root: &Path, key: &str) -> Result<()> {
+/// Teardown under the key lock (waits for a run using the box to finish its command).
+#[cfg(test)]
+async fn teardown(root: &Path, key: &str) -> Result<()> {
     let _lock = lock_key(root, key).await?;
     teardown_locked(root, key).await
+}
+
+/// `dat stack down <key>`: waits for a run using the box to finish its command. A key with neither a container nor a box dir
+/// is an error instead of a silent success. Returns the line to print.
+pub async fn down(root: &Path, key: &str) -> Result<String> {
+    let _lock = lock_key(root, key).await?;
+    let existed = list()?.iter().any(|b| b.key == key) || box_dir(root, key).exists();
+    let line = down_report(key, existed)?;
+    teardown_locked(root, key).await?;
+    Ok(line)
+}
+
+fn down_report(key: &str, existed: bool) -> Result<String> {
+    anyhow::ensure!(existed, "no box {key}");
+    Ok(format!("removed {key}"))
+}
+
+fn worktree_unknown(key: &str, dir: &Path) -> String {
+    format!("teardown {key}: worktree unknown (no state.json, no /work mount), so it can't be verified; \
+        remove {} after checking the worktree yourself", dir.display())
 }
 
 /// Inner stack down, box removed, then the worktree verified from the host (as the host user)
@@ -1006,7 +1053,7 @@ async fn teardown_locked(root: &Path, key: &str) -> Result<()> {
         anyhow::ensure!(out.status.success(), "docker rm {}: {}", box_name(key), String::from_utf8_lossy(&out.stderr).trim());
     }
     box_net_down(key)?;
-    anyhow::ensure!(!wt.is_empty(), "teardown {key}: worktree unknown (no state.json, no /work mount); cannot verify it");
+    anyhow::ensure!(!wt.is_empty(), "{}", worktree_unknown(key, &dir));
     // Docker created empty root-owned mount points for `files:` in the worktree; drop them
     // before the host check, which would flag them.
     if let Ok(list) = std::fs::read_to_string(dir.join("placeholders.json")) {
@@ -1327,17 +1374,43 @@ mod tests {
     }
 
     #[test]
+    fn down_names_a_missing_box_and_the_manual_fix_for_an_unknown_worktree() {
+        assert_eq!(down_report("K-1", true).unwrap(), "removed K-1");
+        assert_eq!(down_report("K-2", false).unwrap_err().to_string(), "no box K-2");
+        let m = worktree_unknown("K-1", Path::new("/r/data/boxes/K-1"));
+        assert!(m.contains("remove /r/data/boxes/K-1 after checking the worktree yourself"), "{m}");
+    }
+
+    #[test]
+    fn check_ignore_exit_128_is_an_error_not_unignored() {
+        assert!(ignore_verdict(Some(0), "", "a").is_ok());
+        assert!(ignore_verdict(Some(1), "", "a").unwrap_err().to_string().contains("is not ignored"));
+        let e = ignore_verdict(Some(128), "fatal: not a git repository\n", ".env").unwrap_err().to_string();
+        assert_eq!(e, "git check-ignore failed for .env: fatal: not a git repository");
+    }
+
+    #[test]
+    fn ls_marks_manual_boxes_and_prints_the_budget() {
+        let mut b = info("K-1", "r", 2, "v0");
+        assert_eq!(ls_line(&b), "K-1\tr\t2.0 GiB\tv0\trunning");
+        b.managed = false;
+        assert!(ls_line(&b).ends_with("\t(manual: `dat stack down K-1`)"), "{}", ls_line(&b));
+        let l = Limits { budget: 8 << 30, max: 3 };
+        assert_eq!(budget_line(&[b, info("K-2", "r", 1, "v1")], &l), "budget 8.0 GiB, used 3.0 GiB, boxes 2/3");
+    }
+
+    #[test]
     fn setup_failures_split_into_worker_and_branch() {
         use Step::*;
         let worker = [Dockerd, DockerConfig, ResolvConf, Reset, PreloadHost, PreloadLoad, PreloadTag, Prune, FinalSweep];
         let branch = [InBoxBuild, ComposeConfig, ComposeBuild, Prepare, ComposeUp, PreloadBuild];
         for s in worker {
-            assert!(matches!(s.fail(anyhow::anyhow!("x")), SetupErr::Infra(_)), "{s:?} escalates");
+            assert!(matches!(s.fail(anyhow::anyhow!("x")), SetupErr::Infra(_)), "{s:?} is the worker's doing: it must escalate as Infra");
         }
         for s in branch {
-            assert!(matches!(s.fail(anyhow::anyhow!("x")), SetupErr::Gate(_)), "{s:?} is gate `box`");
+            assert!(matches!(s.fail(anyhow::anyhow!("x")), SetupErr::Gate(_)), "{s:?} may be the branch's doing: it must reach the agent as gate `box`");
         }
-        assert_eq!(worker.len() + branch.len(), 15, "a new Step needs a class here");
+        assert_eq!(worker.len() + branch.len(), 15, "this test's lists must cover every Step (add the new one to worker or branch)");
     }
 
     #[test]

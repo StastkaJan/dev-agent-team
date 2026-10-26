@@ -36,7 +36,7 @@ export default function Settings() {
   const [subdir, setSubdir] = useState("");
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [added, setAdded] = useState<string[]>([]);
-  const [doctor, setDoctor] = useState<{ name: string; ok: boolean; detail: string }[] | null>(null);
+  const [doctor, setDoctor] = useState<{ name: string; ok: boolean; warn?: boolean; detail: string }[] | null>(null);
   const [checks, setChecks] = useState<{ name: string; error: string | null }[] | null>(null);
 
   const load = useCallback(async () => {
@@ -47,7 +47,7 @@ export default function Settings() {
   }, []);
   useEffect(() => { load(); }, [load]);
   const checkSetup = useCallback(() => {
-    invoke<{ name: string; ok: boolean; detail: string }[]>("settings_action", { action: "doctor", input: {} })
+    invoke<{ name: string; ok: boolean; warn?: boolean; detail: string }[]>("settings_action", { action: "doctor", input: {} })
       .then(setDoctor).catch((e) => setError(String(e)));
   }, []);
   useEffect(() => { checkSetup(); }, [checkSetup]);
@@ -132,7 +132,7 @@ export default function Settings() {
         <section className="card"><div className="toolbar"><h3>Setup check</h3><button onClick={checkSetup}>Check again</button></div>
           {!doctor ? <p className="muted">Checking…</p> : <table><tbody>{doctor.map((c) => <tr key={c.name}>
             <td className="nowrap">{c.name}</td>
-            <td><span className={c.ok ? "settings-configured" : "error"}>{c.ok ? "OK" : "Needs setup"}</span></td>
+            <td><span className={c.ok ? "settings-configured" : "error"}>{!c.ok ? "Needs setup" : c.warn ? "Warning" : "OK"}</span></td>
             <td className={c.ok ? "muted" : ""}>{c.detail}</td>
           </tr>)}</tbody></table>}
         </section>

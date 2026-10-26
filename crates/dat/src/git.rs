@@ -172,8 +172,16 @@ pub fn tree_hash(wt: &Path, path: &str) -> Result<String> {
 }
 
 fn diff_quiet(wt: &Path, rev: &str, path: &str) -> Result<bool> {
-    let s = Command::new("git").arg("-C").arg(wt).args(["diff", "--quiet", rev, "--", path]).status()?;
-    match s.code() { Some(0) => Ok(false), Some(1) => Ok(true), _ => bail!("git diff {rev} -- {path} failed") }
+    let o = Command::new("git").arg("-C").arg(wt).args(["diff", "--quiet", rev, "--", path]).output()?;
+    diff_verdict(o.status.code(), &String::from_utf8_lossy(&o.stderr), rev, path)
+}
+
+fn diff_verdict(code: Option<i32>, stderr: &str, rev: &str, path: &str) -> Result<bool> {
+    match code {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        _ => bail!("git diff {rev} -- {path} failed (exit {}): {}", code.map_or("signal".to_string(), |c| c.to_string()), stderr.trim()),
+    }
 }
 
 /// Working tree differs from `base` under `path` (uncommitted changes included).
@@ -250,6 +258,14 @@ mod tests {
         git(&work, &["remote", "set-head", "origin", "-d"]).unwrap();
         git(&work, &["checkout", "-qb", "my-feature"]).unwrap();
         assert_eq!(default_branch(&work).unwrap(), "trunk");
+    }
+
+    #[test]
+    fn diff_errors_carry_the_exit_code_and_stderr() {
+        assert_eq!(diff_verdict(Some(0), "", "HEAD", "p").unwrap(), false);
+        assert_eq!(diff_verdict(Some(1), "", "HEAD", "p").unwrap(), true);
+        let e = diff_verdict(Some(128), "fatal: bad revision\n", "nope", "p").unwrap_err().to_string();
+        assert_eq!(e, "git diff nope -- p failed (exit 128): fatal: bad revision");
     }
 
     #[test]

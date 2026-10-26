@@ -349,13 +349,18 @@ pub fn docker_major(version: &str) -> Option<u32> {
 
 pub const MIN_DOCKER: u32 = 28;
 
+/// True if a `{{.Server.Version}}` is at least `MIN_DOCKER` ("29.0.0-rc.1" counts).
+pub fn docker_supported(version: &str) -> bool {
+    docker_major(version).is_some_and(|m| m >= MIN_DOCKER)
+}
+
 /// Fails with a clear message on a Docker too old for isolated gateways.
 pub(crate) fn require_isolated_gateways() -> Result<()> {
     let out = std::process::Command::new("docker").args(["version", "-f", "{{.Server.Version}}"]).output()?;
     let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    match docker_major(&v) {
-        Some(m) if m >= MIN_DOCKER => Ok(()),
-        _ => anyhow::bail!("Docker {MIN_DOCKER} or newer is needed (this daemon reports {v:?}): dat's internal \
+    match docker_supported(&v) {
+        true => Ok(()),
+        false => anyhow::bail!("Docker {MIN_DOCKER} or newer is needed (this daemon reports {v:?}): dat's internal \
             networks use gateway_mode_ipv4=isolated so containers can't reach services on the host"),
     }
 }
@@ -472,10 +477,28 @@ pub fn ensure_network(root: &Path) -> Result<()> {
     }
     // Docker snapshots DNS at container start; after the laptop changes network
     // the proxy can't resolve anything until restarted.
-    if !docker(&["exec", PROXY, "getent", "hosts", "api.anthropic.com"])? {
+    // Bounded: this runs under the network lock, and a wedged daemon must not stall every job.
+    if !docker_within(&["exec", PROXY, "getent", "hosts", "api.anthropic.com"], DNS_PROBE_SECS)? {
         docker(&["restart", PROXY])?;
     }
     Ok(())
+}
+
+const DNS_PROBE_SECS: u64 = 15;
+
+/// `docker <args>` succeeded within `secs`; a hung client is killed and counts as failure.
+fn docker_within(args: &[&str], secs: u64) -> Result<bool> {
+    let mut child = std::process::Command::new("docker").args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        if let Some(status) = child.try_wait()? { return Ok(status.success()); }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(false);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 }
 
 pub fn job_dir(root: &Path, job_id: &str, input: &serde_json::Value) -> Result<PathBuf> {
@@ -522,6 +545,12 @@ mod tests {
             refs: &[],
         };
         docker_args(&job, "1000:1000", "{}", "role").join(" ")
+    }
+
+    #[test]
+    fn docker_28_or_newer_is_supported() {
+        for v in ["28.0.0", "29.8.1", "29.0.0-rc.1", "30.1.0\n"] { assert!(docker_supported(v), "{v}"); }
+        for v in ["27.5.1", "20.10.24", "", "garbage"] { assert!(!docker_supported(v), "{v}"); }
     }
 
     #[test]

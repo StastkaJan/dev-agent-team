@@ -165,7 +165,8 @@ gate container (`stack.rs`, see the [manual](MANUAL.md#7-project-stacks-boxes)).
   skipped for that pass. A failing teardown is logged, recorded as
   `box_teardown_failed` when its error differs from the last one, and retried every
   minute; the reaper carries on with the next box. Boxes started by hand
-  (`dat stack gate`) are never reaped; use `dat stack down <key>`.
+  (`dat stack gate`) are never reaped; `dat stack ls` marks them `(manual: …)`, and
+  `dat stack down <key>` removes one.
 
 ## Claude subscriptions and quota
 

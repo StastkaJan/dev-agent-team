@@ -614,6 +614,8 @@ fn box_memory_check(stack: &profile::Stack, budget: u64, profile: &str) -> Resul
 pub fn doctor(root: &Path) -> Result<Vec<Value>> {
     let ok = |name: &str, detail: String| json!({"name": name, "ok": true, "detail": detail});
     let fail = |name: &str, detail: String| json!({"name": name, "ok": false, "detail": detail});
+    // Passes (ok) but is shown as a warning.
+    let warn = |name: &str, detail: String| json!({"name": name, "ok": true, "warn": true, "detail": detail});
     let runs = |cmd: &str, args: &[&str]| {
         std::process::Command::new(cmd).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
             .status().is_ok_and(|s| s.success())
@@ -624,6 +626,11 @@ pub fn doctor(root: &Path) -> Result<Vec<Value>> {
     out.push(if docker { ok("Docker", "running".into()) }
         else { fail("Docker", "install Docker and make sure your user can run `docker info`".into()) });
     if docker {
+        // Every profile: agent jobs need isolated gateways (ensure_network), not only box repos.
+        let version = std::process::Command::new("docker").args(["version", "--format", "{{.Server.Version}}"]).output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        out.push(if crate::runner::docker_supported(&version) { ok("Docker version", version) }
+            else { fail("Docker version", format!("Docker {} or newer is needed for isolated gateways (this daemon reports {version:?}); upgrade Docker", crate::runner::MIN_DOCKER)) });
         out.push(match crate::runner::agents_network_problem() {
             None => ok("Agent network", "isolated gateway (or created on the first job)".into()),
             Some(problem) => fail("Agent network", problem),
@@ -661,22 +668,36 @@ pub fn doctor(root: &Path) -> Result<Vec<Value>> {
         out.push(if runtimes.contains("sysbox-runc") { ok("Sysbox", "runtime registered".into()) }
             else { fail("Sysbox", "install Sysbox (https://github.com/nestybox/sysbox); on Fedora use the static binaries from the Ubuntu .deb and register `sysbox-runc` in /etc/docker/daemon.json".into()) });
         let worktrees = root.join("data/worktrees");
-        std::fs::create_dir_all(&worktrees)?;
-        out.push(match crate::stack::mount_ok(&worktrees) {
+        out.push(match std::fs::create_dir_all(&worktrees).map_err(anyhow::Error::from).and_then(|_| crate::stack::mount_ok(&worktrees)) {
             Ok(true) => ok("Worktrees mount", "nosuid,nodev".into()),
             Ok(false) => fail("Worktrees mount", crate::stack::MOUNT_FIX.replace("<dir>", &worktrees.display().to_string())),
-            Err(e) => fail("Worktrees mount", format!("{e:#}")),
+            Err(e) => fail("Worktrees mount", format!("{}: {e:#}", worktrees.display())),
         });
+        if docker {
+            let taken = existing_box_subnets();
+            for (name, r) in &box_repos {
+                let prepare = r.stack.as_ref().and_then(|s| s.prepare.as_deref()).unwrap_or_default();
+                for (a, b) in subnet_collisions(&prepare_subnets(prepare), &taken) {
+                    out.push(warn(&format!("Box subnet ({name})"), format!(
+                        "`prepare` creates {a}, which overlaps {b}; pick a different --subnet or the box's inner network can't route to it")));
+                }
+            }
+        }
         let budget = crate::stack::limits(&p.boxes)?.budget;
         for (name, r) in &box_repos {
             let (fits, detail) = box_memory_check(r.stack.as_ref().unwrap(), budget, &p.name)?;
             out.push(if fits { ok(&format!("Box memory ({name})"), detail) } else { fail(&format!("Box memory ({name})"), detail) });
             for e in &r.stack.as_ref().unwrap().preload_images {
                 let label = format!("Box image {} ({name})", e.image());
-                out.push(if runs("docker", &["image", "inspect", e.image()]) { ok(&label, "present".into()) }
+                out.push(if !docker { fail(&label, "needs Docker".into()) }
+                    else if runs("docker", &["image", "inspect", e.image()]) { ok(&label, "present".into()) }
                     else { fail(&label, format!("build it on this worker: `dat stack images {name}`")) });
             }
         }
+    }
+    for (name, _) in p.repos.iter().filter(|(_, r)| r.stack.is_none() && r.commands.setup_host.is_some()) {
+        out.push(warn(&format!("setup_host ({name})"),
+            "setup_host runs on the host in the agent-edited worktree; prefer setup (runs in a container)".into()));
     }
     let creds = config::load_credentials(root)?;
     let usable = creds.iter().filter(|c| c.token(root).is_ok()).count();
@@ -717,9 +738,69 @@ pub fn doctor(root: &Path) -> Result<Vec<Value>> {
     Ok(out)
 }
 
+/// `--subnet <cidr>` / `--subnet=<cidr>` values in a shell command line (a plain scan: no
+/// quoting rules beyond stripping quotes).
+pub(crate) fn prepare_subnets(prepare: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut words = prepare.split_whitespace();
+    while let Some(w) = words.next() {
+        let value = if w == "--subnet" { words.next() } else { w.strip_prefix("--subnet=") };
+        if let Some(v) = value {
+            found.push(v.trim_matches(|c| c == '"' || c == '\'' || c == ';').to_string());
+        }
+    }
+    found
+}
+
+/// IPv4 `a.b.c.d/len` to first and last address. IPv6 and junk give None.
+fn cidr_range(cidr: &str) -> Option<(u32, u32)> {
+    let (ip, len) = cidr.split_once('/')?;
+    let len: u32 = len.parse().ok().filter(|l| *l <= 32)?;
+    let addr: std::net::Ipv4Addr = ip.parse().ok()?;
+    let mask = if len == 0 { 0 } else { u32::MAX << (32 - len) };
+    let start = u32::from(addr) & mask;
+    Some((start, start | !mask))
+}
+
+pub(crate) fn cidr_overlap(a: &str, b: &str) -> bool {
+    match (cidr_range(a), cidr_range(b)) {
+        (Some((a0, a1)), Some((b0, b1))) => a0 <= b1 && b0 <= a1,
+        _ => false,
+    }
+}
+
+/// (prepared subnet, "network (cidr)") pairs that overlap.
+pub(crate) fn subnet_collisions(prepared: &[String], existing: &[(String, String)]) -> Vec<(String, String)> {
+    prepared.iter().flat_map(|p| existing.iter().filter(|(_, c)| cidr_overlap(p, c)).map(move |(n, c)| (p.clone(), format!("{n} ({c})")))).collect()
+}
+
+/// (network, subnet) for `dat-agents` and every `dat-box-*` network.
+fn existing_box_subnets() -> Vec<(String, String)> {
+    let docker = |args: &[&str]| std::process::Command::new("docker").args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let names = docker(&["network", "ls", "--format", "{{.Name}}"]);
+    let mut subnets = Vec::new();
+    for n in names.lines().map(str::trim).filter(|n| *n == crate::runner::NETWORK || n.starts_with("dat-box-")) {
+        let cidrs = docker(&["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}} {{end}}", n]);
+        subnets.extend(cidrs.split_whitespace().map(|c| (n.to_string(), c.to_string())));
+    }
+    subnets
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subnets_are_scanned_out_of_prepare_and_overlap_is_cidr_aware() {
+        let p = prepare_subnets("docker network create --subnet 10.20.0.0/16 a && docker network create --subnet=\"172.30.1.0/24\" b; x --subnet");
+        assert_eq!(p, ["10.20.0.0/16", "172.30.1.0/24"]);
+        assert!(cidr_overlap("10.20.0.0/16", "10.20.5.0/24") && cidr_overlap("10.20.5.0/24", "10.20.0.0/16"));
+        assert!(cidr_overlap("10.0.0.0/8", "10.255.255.255/32") && cidr_overlap("0.0.0.0/0", "192.168.1.0/24"));
+        assert!(!cidr_overlap("10.20.0.0/16", "10.21.0.0/16") && !cidr_overlap("172.30.1.0/24", "172.30.2.0/24"));
+        assert!(!cidr_overlap("fd00::/8", "fd00::/8") && !cidr_overlap("bogus", "10.0.0.0/8") && !cidr_overlap("10.0.0.0/33", "10.0.0.0/8"));
+        let hit = subnet_collisions(&["172.30.1.0/24".into()], &[("dat-agents".into(), "172.30.0.0/16".into()), ("dat-box-K".into(), "10.9.0.0/24".into())]);
+        assert_eq!(hit, [("172.30.1.0/24".to_string(), "dat-agents (172.30.0.0/16)".to_string())]);
+    }
 
     #[test]
     fn box_memory_must_fit_the_budget() {
