@@ -40,6 +40,8 @@ aym:
   vcs: local
   source: $AYM_SRC
   base: master
+  # In-box builds of a changed _docker/app (apt over plain HTTP, pecl, a GitHub clone).
+  egress: [deb.debian.org, pecl.php.net, github.com, "*.github.com", "*.githubusercontent.com"]
   stack:
     compose: docker-compose.yml
     service: app

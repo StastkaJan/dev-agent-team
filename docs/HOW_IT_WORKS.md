@@ -110,7 +110,10 @@ gate container (`stack.rs`, see the [manual](MANUAL.md#7-project-stacks-boxes)).
 - **What runs where.** One box per run, `dat-box-<key>`: a Sysbox container with its
   own Docker daemon (unix socket only). Each box has its own internal network,
   `dat-box-<key>`, with `dat-proxy` connected to it: the proxy is its only way out to
-  the internet, and it can't reach other boxes or agent containers. Inner containers
+  the internet, and it can't reach other boxes or agent containers. The proxy allows
+  HTTPS `CONNECT` to port 443 and plain-HTTP `GET`/`HEAD` to port 80 (package mirrors
+  such as `deb.debian.org`), both only to the allowlist: the registries plus the
+  repository's `egress:`. Inner containers
   get the proxy from the box's Docker config, and `NO_PROXY` lists the compose
   services. A `dat-proxy` restart drops it from the box networks; the next gate
   command reconnects it. The worktree is mounted at `/work`. Inside, the project's compose

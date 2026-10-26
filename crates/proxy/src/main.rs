@@ -1,8 +1,9 @@
 //! Egress proxy for agent containers (ARCHITECTURE.md §4.1).
 //!
-//! HTTPS CONNECT only. Clients authenticate with the per-job key as proxy
-//! username; `$ALLOW_DIR/<key>` lists allowed hosts, one per line
-//! (`*.example.com` matches subdomains). No file → everything denied.
+//! HTTPS via CONNECT to port 443, plus plain-HTTP GET/HEAD to port 80 (package mirrors such
+//! as deb.debian.org; apt verifies signatures). Clients authenticate with the per-job key as
+//! proxy username; `$ALLOW_DIR/<key>` lists allowed hosts, one per line (`*.example.com`
+//! matches subdomains). No file → everything denied.
 
 use anyhow::{bail, Context, Result};
 use base64::Engine;
@@ -15,24 +16,58 @@ struct Request {
     host: String,
     port: u16,
     key: Option<String>,
+    /// Plain HTTP: the request head to send upstream (origin-form, Host forced to the URI's
+    /// host, proxy headers stripped, `Connection: close`). `None` for CONNECT.
+    forward: Option<String>,
+}
+
+fn port_allowed(port: u16, plain_http: bool) -> bool {
+    if plain_http { port == 80 } else { port == 443 }
 }
 
 fn parse(head: &str) -> Result<Request> {
     let mut lines = head.split("\r\n");
     let mut first = lines.next().unwrap_or_default().split(' ');
-    if first.next() != Some("CONNECT") {
-        bail!("only CONNECT supported");
-    }
+    let method = first.next().unwrap_or_default();
     let target = first.next().context("missing target")?;
-    let (host, port) = target.rsplit_once(':').context("missing port")?;
-    let key = lines
+    let version = first.next().unwrap_or("HTTP/1.1");
+    let headers: Vec<&str> = lines.filter(|l| !l.is_empty()).collect();
+    let key = headers
+        .iter()
         .filter_map(|l| l.split_once(':'))
         .find(|(k, _)| k.trim().eq_ignore_ascii_case("proxy-authorization"))
         .and_then(|(_, v)| v.trim().strip_prefix("Basic ").map(str::to_string))
         .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b.trim()).ok())
         .and_then(|raw| String::from_utf8(raw).ok())
         .map(|creds| creds.split(':').next().unwrap_or_default().to_string());
-    Ok(Request { host: host.to_ascii_lowercase(), port: port.parse()?, key })
+    match method {
+        "CONNECT" => {
+            let (host, port) = target.rsplit_once(':').context("missing port")?;
+            Ok(Request { host: host.to_ascii_lowercase(), port: port.parse()?, key, forward: None })
+        }
+        "GET" | "HEAD" => {
+            let rest = target.strip_prefix("http://").context("plain HTTP needs an absolute http:// URI")?;
+            let (authority, path) = match rest.find('/') { Some(i) => rest.split_at(i), None => (rest, "/") };
+            anyhow::ensure!(!authority.is_empty() && !authority.contains(['@', '[']), "unsupported authority {authority:?}");
+            let (host, port) = match authority.rsplit_once(':') {
+                Some((h, p)) => (h.to_ascii_lowercase(), p.parse()?),
+                None => (authority.to_ascii_lowercase(), 80),
+            };
+            let host_header = if port == 80 { host.clone() } else { format!("{host}:{port}") };
+            let mut forward = format!("{method} {path} {version}\r\nHost: {host_header}\r\nConnection: close\r\n");
+            const DROP: &[&str] = &["host", "proxy-authorization", "proxy-connection", "connection", "keep-alive"];
+            for h in headers {
+                let name = h.split(':').next().unwrap_or_default().trim().to_ascii_lowercase();
+                if !DROP.contains(&name.as_str()) {
+                    forward += h;
+                    forward += "\r\n";
+                }
+            }
+            forward += "\r\n";
+            Ok(Request { host, port, key, forward: Some(forward) })
+        }
+        _ => bail!("only CONNECT, GET and HEAD supported"),
+    }
 }
 
 fn allowed(list: &str, host: &str) -> bool {
@@ -79,13 +114,20 @@ async fn handle(mut client: TcpStream, dir: PathBuf) -> Result<()> {
             .await?;
         return Ok(());
     };
-    let ok = req.port == 443 && allowlist(&dir, key).is_some_and(|l| allowed(&l, &req.host));
+    let ok = port_allowed(req.port, req.forward.is_some()) && allowlist(&dir, key).is_some_and(|l| allowed(&l, &req.host));
     println!("{} {key} {}:{}", if ok { "ALLOW" } else { "DENY " }, req.host, req.port);
     if !ok {
         client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").await?;
         return Ok(());
     }
     let mut upstream = TcpStream::connect((req.host.as_str(), req.port)).await?;
+    if let Some(forward) = &req.forward {
+        // One request per connection; only the response flows back, so nothing else the
+        // client sends on this socket reaches the upstream.
+        upstream.write_all(forward.as_bytes()).await?;
+        tokio::io::copy(&mut upstream, &mut client).await?;
+        return Ok(());
+    }
     client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
     // Bytes after the head belong to the tunnel (client may pipeline the TLS hello).
     upstream.write_all(&buf[head_end..len]).await?;
@@ -120,10 +162,33 @@ mod tests {
         let head = format!("CONNECT API.anthropic.com:443 HTTP/1.1\r\nHost: x\r\nProxy-Authorization: Basic {auth}\r\n\r\n");
         assert_eq!(
             parse(&head).unwrap(),
-            Request { host: "api.anthropic.com".into(), port: 443, key: Some("job-1".into()) }
+            Request { host: "api.anthropic.com".into(), port: 443, key: Some("job-1".into()), forward: None }
         );
         assert_eq!(parse("CONNECT a.com:443 HTTP/1.1\r\n\r\n").unwrap().key, None);
-        assert!(parse("GET http://a.com/ HTTP/1.1\r\n\r\n").is_err());
+        assert_eq!(parse("CONNECT a.com:443 HTTP/1.1\r\n\r\n").unwrap().forward, None);
+    }
+
+    #[test]
+    fn plain_http_get_is_rewritten_for_the_origin() {
+        let auth = base64::engine::general_purpose::STANDARD.encode("job-1:x");
+        let head = format!("GET http://Deb.Debian.org/debian/dists/bookworm/InRelease HTTP/1.1\r\nHost: evil.example\r\n\
+            Proxy-Authorization: Basic {auth}\r\nProxy-Connection: keep-alive\r\nConnection: keep-alive\r\nUser-Agent: apt\r\n\r\n");
+        let r = parse(&head).unwrap();
+        assert_eq!((r.host.as_str(), r.port, r.key.as_deref()), ("deb.debian.org", 80, Some("job-1")));
+        assert_eq!(r.forward.as_deref(), Some("GET /debian/dists/bookworm/InRelease HTTP/1.1\r\nHost: deb.debian.org\r\n\
+            Connection: close\r\nUser-Agent: apt\r\n\r\n"));
+        let r = parse("HEAD http://a.com:8080 HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!((r.port, r.forward.as_deref()), (8080, Some("HEAD / HTTP/1.1\r\nHost: a.com:8080\r\nConnection: close\r\n\r\n")));
+        assert!(parse("POST http://a.com/ HTTP/1.1\r\n\r\n").is_err());
+        assert!(parse("GET https://a.com/ HTTP/1.1\r\n\r\n").is_err());
+        assert!(parse("GET /relative HTTP/1.1\r\n\r\n").is_err());
+        assert!(parse("GET http://user@a.com/ HTTP/1.1\r\n\r\n").is_err());
+    }
+
+    #[test]
+    fn only_https_connect_and_plain_http_ports() {
+        assert!(port_allowed(443, false) && port_allowed(80, true));
+        assert!(!port_allowed(80, false) && !port_allowed(443, true) && !port_allowed(8080, true) && !port_allowed(22, false));
     }
 
     #[test]

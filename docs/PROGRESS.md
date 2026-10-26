@@ -15,7 +15,7 @@ Done (2026-10-15):
   non-root), per-role mounts (rw + ro overlay / ro + writable subdirs),
   `--json-schema` structured output, quota signals folded into SQLite, events
   logged, auto-switch to the next credential on quota/auth failure.
-- Egress: `dat-agents` internal network + `dat-proxy` (CONNECT only, per-job
+- Egress: `dat-agents` internal network + `dat-proxy` (CONNECT to 443, plain-HTTP GET/HEAD to 80; per-job
   key → `data/proxy/allow/<key>`, removed after job). Verified: direct egress
   blocked, unknown key / unlisted host denied, allowed host works.
 - Roles configured in `config/agents.yaml`; `scout` prompt + schema done and
