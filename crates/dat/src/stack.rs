@@ -289,10 +289,13 @@ pub fn sweep_script(uid: u32, gid: u32) -> String {
     format!("find /work -xdev ! -user {uid} -exec chown -h {uid}:{gid} {{}} + ; find /work -xdev -perm /6000 -exec chmod u-s,g-s {{}} + ; true")
 }
 
-/// Prints the first file the sweep left wrong (owner not the host user, or setuid/setgid); empty = clean.
-pub fn sweep_check_script(uid: u32) -> String {
-    format!("find /work -xdev \\( ! -user {uid} -o -perm /6000 \\) -print -quit")
+/// Prints the first file not owned by the host user; empty = clean.
+pub fn owner_check_script(uid: u32) -> String {
+    format!("find /work -xdev ! -user {uid} -print -quit")
 }
+
+/// Prints the first setuid/setgid file; empty = clean.
+pub const SETUID_CHECK: &str = "find /work -xdev -perm /6000 -print -quit";
 
 /// Inner daemon back to images only: no containers, volumes or networks from a previous run.
 /// Chained with `&&` so the first failing step becomes the exit status.
@@ -430,13 +433,30 @@ impl From<std::io::Error> for SetupErr {
 
 /// Sweeps /work back to the host user, then checks. `Ok(Some(path))` is a file the sweep left
 /// behind; `Err` means the check itself could not run (host-safety: unverified is not clean).
-async fn sweep(key: &str) -> Result<Option<String>> {
+/// What a sweep of a running box left behind. Setuid/setgid files are fatal. Files a running
+/// service re-created as root right after the sweep are not: teardown verifies the worktree
+/// from the host once the box is gone.
+struct Swept {
+    setuid: Option<String>,
+    owner: Option<String>,
+}
+
+async fn sweep(key: &str) -> Result<Swept> {
     let (uid, gid) = ids()?;
+    let check = |script: String| async move {
+        let (ok, out) = in_box(key, &script, Duration::from_secs(120)).await?;
+        anyhow::ensure!(ok, "sweep check could not run in {}: {}", box_name(key), out.trim());
+        let left = out.trim();
+        anyhow::Ok((!left.is_empty()).then(|| left.to_string()))
+    };
     in_box(key, &sweep_script(uid, gid), Duration::from_secs(300)).await?;
-    let (ok, out) = in_box(key, &sweep_check_script(uid), Duration::from_secs(120)).await?;
-    anyhow::ensure!(ok, "sweep check could not run in {}: {}", box_name(key), out.trim());
-    let left = out.trim();
-    Ok((!left.is_empty()).then(|| left.to_string()))
+    let mut owner = check(owner_check_script(uid)).await?;
+    if owner.is_some() {
+        tokio::time::sleep(Duration::from_secs(2)).await; // a starting service may still be writing
+        in_box(key, &sweep_script(uid, gid), Duration::from_secs(300)).await?;
+        owner = check(owner_check_script(uid)).await?;
+    }
+    Ok(Swept { setuid: check(SETUID_CHECK.into()).await?, owner })
 }
 
 /// Runs one gate command in the run's box, creating the box first if needed.
@@ -448,11 +468,15 @@ pub async fn exec(t: &Target, name: &str, cmd: &str) -> Result<GateResult> {
     }
     let (ok, text) = docker_async(&exec_args(&t.key, stack, cmd), EXEC_TIMEOUT).await?;
     let swept = sweep(&t.key).await;
-    if !matches!(swept, Ok(None)) {
+    if !matches!(swept, Ok(Swept { setuid: None, .. })) {
         let _ = std::fs::remove_file(box_dir(&t.root, &t.key).join("ready")); // next call rebuilds
     }
-    if let Some(left) = swept? {
-        bail!("sweep left {left} unfixed in {}; refusing to continue", t.wt.display());
+    let swept = swept?;
+    if let Some(left) = swept.setuid {
+        bail!("sweep left setuid/setgid {left} in {}; refusing to continue", t.wt.display());
+    }
+    if let Some(left) = swept.owner {
+        (t.sink)("box_sweep_incomplete", json!({"path": left}));
     }
     Ok(GateResult { name: name.into(), ok, output: crate::gates::tail(&text) })
 }
@@ -593,8 +617,12 @@ async fn setup_box(t: &Target, stack: &Stack, dir: &Path, proxy: &str, phases: &
         step("compose up", in_box(key, &format!("docker compose -f {} -f /dat/override.yml up -d", sh_quote(compose)), Duration::from_secs(900)).await?).map_err(SetupErr::Gate)?;
         phase("up", since);
     }
-    if let Some(left) = sweep(key).await? {
-        return Err(anyhow::anyhow!("sweep left {left} unfixed").into());
+    let swept = sweep(key).await?;
+    if let Some(left) = swept.setuid {
+        return Err(anyhow::anyhow!("sweep left setuid/setgid {left}").into());
+    }
+    if let Some(left) = swept.owner {
+        (t.sink)("box_sweep_incomplete", json!({"path": left}));
     }
     std::fs::write(dir.join("ready"), "")?; // last step: only now may exec reuse this box
     Ok(())
@@ -1043,7 +1071,8 @@ mod tests {
         assert!(s.contains("find /work -xdev -perm /6000 -exec chmod u-s,g-s {} +"));
         assert!(RESET_SCRIPT.contains("&& docker volume prune -af"));
         assert!(!RESET_SCRIPT.contains("; docker"));
-        assert_eq!(sweep_check_script(1000), "find /work -xdev \\( ! -user 1000 -o -perm /6000 \\) -print -quit");
+        assert_eq!(owner_check_script(1000), "find /work -xdev ! -user 1000 -print -quit");
+        assert_eq!(SETUID_CHECK, "find /work -xdev -perm /6000 -print -quit");
     }
 
     #[test]

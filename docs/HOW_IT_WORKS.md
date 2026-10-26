@@ -137,7 +137,10 @@ gate container (`stack.rs`, see the [manual](MANUAL.md#7-project-stacks-boxes)).
   is torn down first.
 - **Host safety.** Root in the box is the real root on the worktree, so: worktrees
   must be on a `nosuid,nodev` mount; the box is swept (`chown`, drop setuid/setgid)
-  after gates and at teardown; no host execution of worktree content; no privileged
+  after setup, after every gate and at teardown. While the stack runs, a setuid/setgid
+  leftover stops the run; a file a running service re-created as root right after the
+  sweep is only recorded (`box_sweep_incomplete`), because teardown checks the worktree
+  from the host once the box is gone. No host execution of worktree content; no privileged
   flags, Docker socket or published ports; `files:` are read-only mounts that never
   enter the worktree agent containers mount. That keeps secrets away from agents
   holding a Claude token; it does not stop a gate command (written by an agent) from
