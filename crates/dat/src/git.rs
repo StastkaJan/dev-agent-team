@@ -162,6 +162,26 @@ pub fn changed_files(wt: &Path, base: &str) -> Result<Vec<String>> {
     Ok(git(wt, &["diff", "--name-only", &format!("{base}...HEAD")])?.lines().map(String::from).collect())
 }
 
+/// Tree hash of `path` at HEAD: the identity of an image's build context.
+pub fn tree_hash(wt: &Path, path: &str) -> Result<String> {
+    git(wt, &["rev-parse", &format!("HEAD:{path}")])
+}
+
+fn diff_quiet(wt: &Path, rev: &str, path: &str) -> Result<bool> {
+    let s = Command::new("git").arg("-C").arg(wt).args(["diff", "--quiet", rev, "--", path]).status()?;
+    match s.code() { Some(0) => Ok(false), Some(1) => Ok(true), _ => bail!("git diff {rev} -- {path} failed") }
+}
+
+/// Working tree differs from `base` under `path` (uncommitted changes included).
+pub fn path_changed(wt: &Path, base: &str, path: &str) -> Result<bool> {
+    diff_quiet(wt, base, path)
+}
+
+/// Uncommitted changes under `path`.
+pub fn path_dirty(wt: &Path, path: &str) -> Result<bool> {
+    diff_quiet(wt, "HEAD", path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,5 +286,31 @@ mod tests {
         reset_to(&wt, &c).unwrap();
         assert!(!wt.join("junk.txt").exists());
         assert_eq!(std::fs::read_to_string(wt.join("b.txt")).unwrap(), "2");
+    }
+
+    #[test]
+    fn context_tree_hash_and_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path();
+        git(wt, &["init", "-q", "-b", "main"]).unwrap();
+        git(wt, &["config", "user.email", "test@example.invalid"]).unwrap();
+        git(wt, &["config", "user.name", "Test"]).unwrap();
+        std::fs::create_dir_all(wt.join("_docker/app")).unwrap();
+        std::fs::write(wt.join("_docker/app/Dockerfile"), "FROM alpine\n").unwrap();
+        std::fs::write(wt.join("README"), "x").unwrap();
+        commit_all(wt, "base").unwrap();
+        let base = head(wt).unwrap();
+        let tree = tree_hash(wt, "_docker/app").unwrap();
+        assert_eq!(tree.len(), 40);
+        std::fs::write(wt.join("README"), "y").unwrap();
+        commit_all(wt, "docs").unwrap();
+        assert!(!path_changed(wt, &base, "_docker/app").unwrap());
+        assert_eq!(tree_hash(wt, "_docker/app").unwrap(), tree);
+        std::fs::write(wt.join("_docker/app/Dockerfile"), "FROM alpine\nLABEL x=1\n").unwrap();
+        assert!(path_dirty(wt, "_docker/app").unwrap());
+        assert!(path_changed(wt, &base, "_docker/app").unwrap());
+        commit_all(wt, "dockerfile").unwrap();
+        assert!(!path_dirty(wt, "_docker/app").unwrap());
+        assert_ne!(tree_hash(wt, "_docker/app").unwrap(), tree);
     }
 }

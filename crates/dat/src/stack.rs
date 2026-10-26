@@ -1,7 +1,8 @@
 //! Per-run Sysbox boxes for repos with a `stack:` (docs/superpowers/specs/2026-10-26-stack-boxes-design.md).
 //! No database: box state lives in Docker labels, so the same code can run on a LAN worker.
 
-use crate::profile::{Repo, Stack};
+use crate::profile::{PreloadImage, Repo, Stack};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const BOX_IMAGE: &str = "dat/box";
@@ -176,6 +177,28 @@ pub fn allowlist(repo: &Repo) -> Vec<String> {
     DOCKER_HOSTS.iter().chain(crate::gates::REGISTRIES).map(|h| h.to_string()).chain(repo.egress.iter().cloned()).collect()
 }
 
+#[derive(Debug, PartialEq)]
+pub enum ImageSource {
+    /// Image ID in the worker's image store, preloaded into the box.
+    Host(String),
+    /// Branch changed the context: build it inside the box.
+    Build { context: String, build_args: BTreeMap<String, String> },
+}
+
+/// `labelled`: host image with `dat.context=<tree hash>`; `latest`: host `<image>:latest`;
+/// `changed`: the run's branch changed the context compared with its base.
+pub fn resolve_source(entry: &PreloadImage, labelled: Option<String>, latest: Option<String>, changed: bool) -> anyhow::Result<ImageSource> {
+    let missing = || anyhow::anyhow!("image {} is not on this worker; build it as the project's README says (see `dat stack images`)", entry.image());
+    match entry {
+        PreloadImage::Plain(_) => latest.map(ImageSource::Host).ok_or_else(missing),
+        PreloadImage::Built { context, build_args, .. } => match (labelled, changed) {
+            (Some(id), _) => Ok(ImageSource::Host(id)),
+            (None, false) => latest.map(ImageSource::Host).ok_or_else(missing),
+            (None, true) => Ok(ImageSource::Build { context: context.clone(), build_args: build_args.clone() }),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,5 +294,22 @@ mod tests {
         let l = limits(&crate::profile::Boxes { memory_budget: Some("16g".into()), max: 3 }).unwrap();
         assert_eq!((l.budget, l.max), (16 << 30, 3));
         assert!(limits(&Default::default()).unwrap().budget > 0);
+    }
+
+    #[test]
+    fn image_source_resolution() {
+        use crate::profile::PreloadImage;
+        let built = PreloadImage::Built { image: "ssp-app".into(), context: "_docker/app".into(), build_args: [("DOCKER_UID".into(), "1000".into())].into() };
+        let plain = PreloadImage::Plain("ssp-rabbit".into());
+        // exact label match wins, even if the context changed
+        assert_eq!(resolve_source(&built, Some("sha256:l".into()), Some("sha256:x".into()), true).unwrap(), ImageSource::Host("sha256:l".into()));
+        // unchanged context: the host's latest
+        assert_eq!(resolve_source(&built, None, Some("sha256:x".into()), false).unwrap(), ImageSource::Host("sha256:x".into()));
+        // changed context: build in the box
+        assert!(matches!(resolve_source(&built, None, Some("sha256:x".into()), true).unwrap(), ImageSource::Build { context, .. } if context == "_docker/app"));
+        assert_eq!(resolve_source(&plain, None, Some("sha256:r".into()), true).unwrap(), ImageSource::Host("sha256:r".into()));
+        let err = resolve_source(&plain, None, None, false).unwrap_err().to_string();
+        assert!(err.contains("ssp-rabbit") && err.contains("README"), "{err}");
+        assert!(resolve_source(&built, None, None, false).is_err());
     }
 }
