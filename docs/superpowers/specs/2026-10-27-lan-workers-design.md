@@ -328,9 +328,13 @@ These came up while writing Plan 1 against the current code.
   workers in Plan 1. Plan 2 syncs them shallowly through the same tunnel.
 - **The fetch-back ref is `refs/dat/run/<key>`,** not `refs/dat/<key>`. The review track already
   uses `refs/dat/<key>/head`, and git refuses a ref that is also a prefix.
-- **Tunnel details.** The laptop's `upload-pack` runs on the source's git dir with `--strict` and
-  `uploadpack.allowReachableSHA1InWant=true`, so the worker can fetch the start commit by SHA. The
-  tunnel speaks protocol v0, because git doesn't pass `GIT_PROTOCOL` to `ext::` commands.
+- **Tunnel details.**
+  - The laptop's `upload-pack` runs on the source's git dir with `--strict`. It exposes only temporary
+    `refs/dat-export/<attempt>/<sha>` refs, one per commit the worker needs, and hides everything else
+    (`uploadpack.hideRefs=refs/` plus `!refs/dat-export/<attempt>`). A worker therefore can't fetch
+    the laptop's other branches or history, by name or by SHA. The temporary refs are deleted afterwards.
+  - Fetch-back runs with `fetch.fsckObjects=true`.
+  - The tunnel speaks protocol v0, because git doesn't pass `GIT_PROTOCOL` to `ext::` commands.
 - **Shared Docker on the loopback e2e.** One machine means one Docker. The laptop's reaper never
   touches worker-owned boxes, the worker reaps only its own, and the test points the worker's
   allowlist dir at the shared proxy's.
