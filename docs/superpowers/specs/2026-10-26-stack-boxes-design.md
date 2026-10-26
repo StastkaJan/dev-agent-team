@@ -137,8 +137,10 @@ docker run -d --name dat-box-<key> --label dat.box=<key> --runtime=sysbox-runc
 ### Image cache
 
 - Cache volumes `dat-boxcache-<repo>-<n>`, with `n < stack.max_boxes`, are leased exclusively by
-  one box at a time. Two daemons can't share one `/var/lib/docker`. Leases live in SQLite
-  (`box_leases`), so a crash doesn't leak them.
+  one box at a time. Two daemons can't share one `/var/lib/docker`. A lease is the box
+  container's `dat.boxcache=<volume>` label, so it's held while the box exists and released
+  when the box is removed. A crash can't leak a lease without leaving a box behind for the
+  reaper to remove. There's no database table (§4a).
 - `preload_images` are loaded with `docker save <imgs> | docker exec -i box docker load`,
   but only when the image ID in the box differs from the worker's. That took about 70 s cold
   for about 7 GB, and is skipped when warm.
@@ -181,6 +183,27 @@ docker run -d --name dat-box-<key> --label dat.box=<key> --runtime=sysbox-runc
 - Pulled images go through the proxy and stay in the cache volume.
 - Everything else (registry mirror, warm-box snapshots) is out of scope until timings show
   a need.
+
+## 4a. The seam for remote workers (#6)
+
+This spec doesn't cover delivering work to other machines; #6 does. But `stack.rs` must be
+able to run unchanged on a worker that has no orchestrator database:
+
+- **No SQLite in `stack.rs`.** Box state lives in Docker labels on the box: `dat.box=<key>`,
+  `dat.repo=<repo>`, `dat.memory=<bytes>`, `dat.boxcache=<volume>`. Budget checks, leases
+  and the reaper are all computed from `docker ps --filter label=dat.box`. The reaper's
+  "is this run still active" check is a callback that the caller supplies.
+- **Its inputs are plain data:** the run key, the resolved `Repo`, the worktree path, the
+  base SHA, the host uid/gid and the box budget. Its outputs are `GateResult`s and a
+  `BoxReport` (per-phase timings and the image sources used). The caller turns those into
+  events, so on a worker they travel back to the laptop with the gate result.
+- **Everything happens on the machine that owns the worktree.** The box, cache volumes,
+  preloaded host images and `files:` all live there, so a run is pinned to one machine for
+  its lifetime.
+
+#6 then adds a `dat worker` process that runs `stack.rs`, `runner.rs` and the git
+operations for the runs pinned to it, plus pairing, transport and the laptop-side
+scheduler.
 
 ## 5. Gate flow changes
 
