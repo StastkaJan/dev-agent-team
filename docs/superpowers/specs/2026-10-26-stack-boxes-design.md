@@ -142,6 +142,13 @@ docker run -d --name dat-box-<key> --label dat.box=<key> --runtime=sysbox-runc
 - `preload_images` are loaded with `docker save <imgs> | docker exec -i box docker load`,
   but only when the image ID in the box differs from the worker's. That took about 70 s cold
   for about 7 GB, and is skipped when warm.
+- Images that the project builds locally (aym's `ssp-*`) are **built once per worker**, in the
+  worker's normal image store, following the project's README. dat doesn't build them.
+  Boxes only receive copies through `preload_images`. Building inside every box would
+  duplicate the build layers per cache volume.
+- Disk cost per repository: the host images plus `stack.max_boxes` copies, one per cache
+  volume. For aym that's about 7 GB each. A pull-through registry can remove the copies
+  later if disk becomes the limit.
 - Pulled images go through the proxy and stay in the cache volume.
 - Everything else (registry mirror, warm-box snapshots) is out of scope until timings show
   a need.
@@ -212,6 +219,20 @@ When any repo has a `stack:`, `dat doctor` checks:
 - Resolved: teardown is tied to state, plus the reaper (§4).
 - Resolved: concurrency comes from the memory budget, `max_boxes` = 2 and
   `stack.max_boxes` = 2 (§4).
-- Whether `preload_images` should also accept `build: <dir>` (build from the trusted
-  checkout on the host), or whether aym should add `build:` sections to its compose file
-  instead.
+- Resolved: images are built once per worker on its host and preloaded (§4, image cache).
+
+## 10. Follow-ups (separate specs)
+
+- **`stack_setup` agent.** It writes a repo's `stack:` recipe from the README, compose file,
+  Dockerfiles and scripts:
+  - it returns `prepare`, `commands`, the service settings and `files_needed` as JSON;
+  - dat tries the recipe in a box and feeds failures back, up to a cap, then escalates;
+  - a working recipe goes to the inbox for approval and is saved to that worker's
+    `config/local/<profile>/repos.yaml`;
+  - missing local config files become an inbox item naming the per-worker
+    `stack-files/<repo>/` folder to put them in.
+
+  It needs v1 working with hand-written recipes first; aym's recipe from the spike is its
+  reference target.
+- **Focused gates and better failure output** (from the agents-versus-gates discussion in #6).
+- **Remote workers** (#6), which reuse the box unchanged on LAN machines.
