@@ -241,6 +241,11 @@ aym:
   `dat-proxy`, which is its only way out to the internet. Boxes can't reach each
   other, agent containers, or ports the stack publishes inside another box. Inner
   containers get the proxy variables, with the compose service names in `NO_PROXY`.
+  The proxy allows HTTPS and plain-HTTP `GET` (package mirrors) to the registries and
+  the repository's `egress:` hosts. Image builds run on the box's network. Tools that
+  ignore the proxy variables have no way out: `pecl`, for example, needs
+  `pear config-set http_proxy "$http_proxy"` in the Dockerfile before an in-box build
+  can download.
 
 ### One-time worker setup
 

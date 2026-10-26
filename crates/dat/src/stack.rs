@@ -184,7 +184,8 @@ pub fn exec_args(key: &str, stack: &Stack, cmd: &str) -> Vec<String> {
         if let Some(w) = &stack.workdir { a.extend(["-w".into(), w.clone()]); }
         a.push(stack.service.clone().unwrap_or_default());
     } else {
-        a.extend(["docker", "run", "--rm", "-v", "/work:/work", "-w"].map(String::from));
+        // The box's own network: the inner default bridge has no DNS for dat-proxy.
+        a.extend(["docker", "run", "--rm", "--network", "host", "-v", "/work:/work", "-w"].map(String::from));
         a.push(stack.workdir.clone().unwrap_or_else(|| "/work".into()));
         if let Some(u) = &stack.user { a.extend(["-u".into(), u.clone()]); }
         a.push(DOCKERFILE_TAG.into());
@@ -199,14 +200,27 @@ pub fn no_proxy(services: &[String]) -> String {
 }
 
 /// dat-owned compose override; the project's compose file stays as the agent left it.
-pub fn override_yaml(services: &[String]) -> String {
+/// `built`: services with a `build:` section. Their RUN steps use the box's network: on the
+/// inner default bridge they can't resolve `dat-proxy`.
+pub fn override_yaml(services: &[String], built: &[String]) -> String {
     if services.is_empty() { return "services: {}\n".into(); }
     let np = no_proxy(services);
     let mut s = String::from("services:\n");
     for svc in services {
         s += &format!("  {svc}:\n    tmpfs: [{}]\n    environment: {{NO_PROXY: \"{np}\", no_proxy: \"{np}\"}}\n", MASKED.join(", "));
+        if built.contains(svc) {
+            s += "    build: {network: host}\n";
+        }
     }
     s
+}
+
+/// `docker compose config --format json` → (all services, services with a `build:`).
+pub fn compose_services(json: &str) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+    let v: Value = serde_json::from_str(json).context("compose config is not JSON")?;
+    let services = v["services"].as_object().context("compose config has no services")?;
+    let built = services.iter().filter(|(_, s)| s.get("build").is_some()).map(|(n, _)| n.clone()).collect();
+    Ok((services.keys().cloned().collect(), built))
 }
 
 /// Docker CLI config in the box: inner containers get the proxy, their only way out.
@@ -533,7 +547,7 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
                 let _ = std::fs::remove_file(dir.join("ready"));
                 write_state(&dir, &t.wt, &proxy_key, t.managed)?;
                 box_net_up(&t.key)?;
-                std::fs::write(dir.join("override.yml"), override_yaml(&[]))?;
+                std::fs::write(dir.join("override.yml"), override_yaml(&[], &[]))?;
                 std::fs::write(dir.join("docker-config.json"), docker_config(&proxy, &no_proxy(&[])))?;
                 std::fs::write(dir.join("placeholders.json"), serde_json::to_string(&files.iter().map(|(_, r)| r).collect::<Vec<_>>())?)?;
                 std::fs::write(t.root.join("data/proxy/allow").join(&proxy_key), allowlist(&t.repo).join("\n"))?;
@@ -594,12 +608,12 @@ async fn setup_box(t: &Target, stack: &Stack, dir: &Path, proxy: &str, phases: &
     // From here on, failures may come from the branch (its Dockerfile, compose file, prepare).
     let since = Instant::now();
     if let Some(df) = &stack.dockerfile {
-        step("docker build", in_box(key, &format!("docker build -q -f {} -t {DOCKERFILE_TAG} .", sh_quote(df)), Duration::from_secs(3600)).await?).map_err(SetupErr::Gate)?;
+        step("docker build", in_box(key, &format!("docker build --network host -q -f {} -t {DOCKERFILE_TAG} .", sh_quote(df)), Duration::from_secs(3600)).await?).map_err(SetupErr::Gate)?;
     }
     if let Some(compose) = &stack.compose {
-        let services = step("compose config", in_box(key, &format!("docker compose -f {} config --services", sh_quote(compose)), Duration::from_secs(60)).await?).map_err(SetupErr::Gate)?;
-        let services: Vec<String> = services.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
-        std::fs::write(dir.join("override.yml"), override_yaml(&services))?;
+        let config = step("compose config", in_box(key, &format!("docker compose -f {} config --format json", sh_quote(compose)), Duration::from_secs(60)).await?).map_err(SetupErr::Gate)?;
+        let (services, built) = compose_services(&config).map_err(SetupErr::Gate)?;
+        std::fs::write(dir.join("override.yml"), override_yaml(&services, &built))?;
         std::fs::write(dir.join("docker-config.json"), docker_config(proxy, &no_proxy(&services)))?;
         step("docker config", in_box(key, COPY_CONFIG, Duration::from_secs(30)).await?)?;
         step("compose build", in_box(key, &format!("docker compose -f {} -f /dat/override.yml build -q", sh_quote(compose)), Duration::from_secs(3600)).await?).map_err(SetupErr::Gate)?;
@@ -694,7 +708,7 @@ async fn preload(t: &Target, entry: &PreloadImage) -> Result<Value, SetupErr> {
         }
         ImageSource::Build { context, build_args } => {
             let args: String = build_args.iter().map(|(k, v)| format!(" --build-arg {}", sh_quote(&format!("{k}={v}")))).collect();
-            let (ok, out) = in_box(key, &format!("docker build -q -t {}{args} {}", sh_quote(&tag), sh_quote(&context)), Duration::from_secs(3600)).await?;
+            let (ok, out) = in_box(key, &format!("docker build --network host -q -t {}{args} {}", sh_quote(&tag), sh_quote(&context)), Duration::from_secs(3600)).await?;
             if !ok { return Err(SetupErr::Gate(fail("build", out))); } // the branch changed the context
             Ok(json!({"image": image, "source": "build", "context": context}))
         }
@@ -907,17 +921,27 @@ mod tests {
              "exec", "-T", "-u", "1000", "-w", "/var/docker/backend", "app", "sh", "-c", "vendor/bin/codecept run"]);
         let df: Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: Dockerfile}").unwrap();
         assert_eq!(exec_args("K", df.stack.as_ref().unwrap(), "make test"),
-            ["exec", "-w", "/work", "dat-box-K", "docker", "run", "--rm", "-v", "/work:/work", "-w", "/work", DOCKERFILE_TAG, "sh", "-c", "make test"]);
+            ["exec", "-w", "/work", "dat-box-K", "docker", "run", "--rm", "--network", "host", "-v", "/work:/work", "-w", "/work", DOCKERFILE_TAG, "sh", "-c", "make test"]);
+    }
+
+    #[test]
+    fn compose_services_and_which_build() {
+        let json = r#"{"name":"x","services":{"app":{"build":{"context":"."}},"redis":{"image":"redis:7"}}}"#;
+        assert_eq!(compose_services(json).unwrap(), (vec!["app".to_string(), "redis".into()], vec!["app".to_string()]));
+        assert!(compose_services("not json").is_err());
     }
 
     #[test]
     fn override_masks_sysfs_for_every_service() {
         let env = "    environment: {NO_PROXY: \"localhost,127.0.0.1,app,ch-1\", no_proxy: \"localhost,127.0.0.1,app,ch-1\"}\n";
-        assert_eq!(override_yaml(&["app".into(), "ch-1".into()]),
+        assert_eq!(override_yaml(&["app".into(), "ch-1".into()], &[]),
             format!("services:\n  app:\n    tmpfs: [/sys/class/thermal, /sys/class/hwmon]\n{env}  ch-1:\n    tmpfs: [/sys/class/thermal, /sys/class/hwmon]\n{env}"));
-        assert_eq!(override_yaml(&[]), "services: {}\n");
-        let parsed: serde_yaml::Value = serde_yaml::from_str(&override_yaml(&["app".into()])).unwrap();
-        assert_eq!(parsed["services"]["app"]["environment"]["no_proxy"], "localhost,127.0.0.1,app");
+        assert_eq!(override_yaml(&[], &[]), "services: {}\n");
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&override_yaml(&["app".into(), "db".into()], &["app".into()])).unwrap();
+        assert_eq!(parsed["services"]["app"]["environment"]["no_proxy"], "localhost,127.0.0.1,app,db");
+        // RUN steps on the inner default bridge can't resolve dat-proxy; the box's own network can.
+        assert_eq!(parsed["services"]["app"]["build"]["network"], "host");
+        assert!(parsed["services"]["db"].get("build").is_none());
     }
 
     #[test]

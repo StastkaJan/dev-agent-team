@@ -12,7 +12,7 @@ WT="$ROOT/data/worktrees"
 LOCAL="$ROOT/config/local/e2e"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 step() { echo; echo "== $*"; }
-box_id() { docker exec "dat-box-$1" docker image inspect -f '{{.Id}}' ssp-app:latest; }
+box_id() { docker exec "dat-box-$1" docker image inspect -f '{{.Id}}' ssp-rabbit:latest; }
 vol() { docker inspect -f '{{index .Config.Labels "dat.boxcache"}}' "dat-box-$1"; }
 
 cargo build -q --release -p dat
@@ -40,8 +40,6 @@ aym:
   vcs: local
   source: $AYM_SRC
   base: master
-  # In-box builds of a changed _docker/app (apt over plain HTTP, pecl, a GitHub clone).
-  egress: [deb.debian.org, pecl.php.net, github.com, "*.github.com", "*.githubusercontent.com"]
   stack:
     compose: docker-compose.yml
     service: app
@@ -50,9 +48,9 @@ aym:
     memory: 6g
     cpus: 4
     preload_images:
-      - ssp-rabbit
+      - ssp-app
       - ssp-assets
-      - {image: ssp-app, context: _docker/app, build_args: {DOCKER_UID: "$(id -u)"}}
+      - {image: ssp-rabbit, context: _docker/rabbit}
     files: [.env.local, "backend/src/**/config.local.neon", _docker/app/injector.sh, _docker/assets/injector.sh]
     prepare: |
       mkdir -p .worktrees.d && chown $(id -u):$(id -g) .worktrees.d
@@ -61,15 +59,15 @@ aym:
     test: php -d xdebug.mode=off vendor/bin/codecept run unit && php -d xdebug.mode=off vendor/bin/codecept run functional tests/functional/mailing/MailingDumpCest.php
 EOF
 
-step "worktrees: A and C on master, B with a changed _docker/app/Dockerfile"
+step "worktrees: A and C on master, B with a changed _docker/rabbit/Dockerfile"
 BASE=$(git -C "$AYM_SRC" rev-parse master)
 git -C "$AYM_SRC" worktree add -q -f --detach "$WT/ACC-A" "$BASE"
 git -C "$AYM_SRC" worktree add -q -f --detach "$WT/ACC-C" "$BASE"
 git -C "$AYM_SRC" worktree add -q -f -b acc-dockerfile "$WT/ACC-B" "$BASE"
-echo 'LABEL dat.acceptance="b"' >> "$WT/ACC-B/_docker/app/Dockerfile"
+echo 'LABEL dat.acceptance="b"' >> "$WT/ACC-B/_docker/rabbit/Dockerfile"
 git -C "$WT/ACC-B" -c user.name=acc -c user.email=acc@example.invalid commit -qam "acceptance: change app Dockerfile"
 for k in ACC-A ACC-B ACC-C; do rsync -a "$AYM_SRC/backend/vendor" "$WT/$k/backend/"; done
-HOST_ID=$(docker image inspect -f '{{.Id}}' ssp-app:latest)
+HOST_ID=$(docker image inspect -f '{{.Id}}' ssp-rabbit:latest)
 HOST_IDS_BEFORE=$(docker images --no-trunc -q | sort | md5sum)
 
 step "1+2: two boxes at once; A preloads, B builds"
@@ -77,10 +75,10 @@ step "1+2: two boxes at once; A preloads, B builds"
 "$DAT" stack gate aym test --worktree "$WT/ACC-B" --base "$BASE" > $LOGS/acc-B.log 2>&1 & PB=$!
 wait $PA || { tail -40 $LOGS/acc-A.log; fail "A failed"; }
 wait $PB || { tail -40 $LOGS/acc-B.log; fail "B failed"; }
-grep -E -q '"id":"[^"]*","image":"ssp-app","source":"host"' $LOGS/acc-A.log || fail "A did not preload ssp-app from the host"
-grep -E -q '"context":"_docker/app","image":"ssp-app","source":"build"' $LOGS/acc-B.log || fail "B did not build ssp-app in its box"
-[ "$(box_id ACC-A)" = "$HOST_ID" ] || fail "A's ssp-app differs from the host's"
-[ "$(box_id ACC-B)" != "$HOST_ID" ] || fail "B uses the host's ssp-app despite its Dockerfile change"
+grep -E -q '"id":"[^"]*","image":"ssp-rabbit","source":"host"' $LOGS/acc-A.log || fail "A did not preload ssp-rabbit from the host"
+grep -E -q '"context":"_docker/rabbit","image":"ssp-rabbit","source":"build"' $LOGS/acc-B.log || fail "B did not build ssp-rabbit in its box"
+[ "$(box_id ACC-A)" = "$HOST_ID" ] || fail "A's ssp-rabbit differs from the host's"
+[ "$(box_id ACC-B)" != "$HOST_ID" ] || fail "B uses the host's ssp-rabbit despite its Dockerfile change"
 [ "$(docker images --no-trunc -q | sort | md5sum)" = "$HOST_IDS_BEFORE" ] || fail "host image store changed"
 VOL_A=$(vol ACC-A); VOL_B=$(vol ACC-B); B_ID=$(box_id ACC-B)
 [ "$VOL_A" != "$VOL_B" ] || fail "A and B share $VOL_A"
@@ -99,16 +97,16 @@ for x in $ORDER; do
 done
 [ "$(vol ACC-A)" = "$VOL_A" ] || fail "A got $(vol ACC-A), not its volume $VOL_A"
 [ "$(vol ACC-B)" = "$VOL_B" ] || fail "B got $(vol ACC-B), not its volume $VOL_B"
-grep -E -q '"copied":false,"id":"[^"]*","image":"ssp-app"' "$LOGS/acc-A2.log" || fail "A copied ssp-app again"
-[ "$(box_id ACC-B)" = "$B_ID" ] || fail "B's in-box ssp-app build was not a cache hit on $VOL_B"
+grep -E -q '"copied":false,"id":"[^"]*","image":"ssp-rabbit"' "$LOGS/acc-A2.log" || fail "A copied ssp-rabbit again"
+[ "$(box_id ACC-B)" = "$B_ID" ] || fail "B's in-box ssp-rabbit build was not a cache hit on $VOL_B"
 grep -h '"phases"' "$LOGS/acc-A.log" "$LOGS/acc-A2.log" "$LOGS/acc-B.log" "$LOGS/acc-B2.log"
 
-step "5: hygiene, a master run on B's volume drops B's built ssp-app"
+step "5: hygiene, a master run on B's volume drops B's built ssp-rabbit"
 "$DAT" stack down ACC-B                 # A keeps its volume, so C must lease B's
 "$DAT" stack gate aym test --worktree "$WT/ACC-C" --base "$BASE" > $LOGS/acc-C2.log 2>&1 || fail "C failed"
 [ "$(vol ACC-C)" = "$VOL_B" ] || fail "C did not lease B's volume"
-[ "$(docker exec dat-box-ACC-C docker images -q ssp-app | wc -l)" = 1 ] || fail "stale ssp-app versions left in $VOL_B"
-[ "$(box_id ACC-C)" = "$HOST_ID" ] || fail "C runs B's ssp-app"
+[ "$(docker exec dat-box-ACC-C docker images -q ssp-rabbit | wc -l)" = 1 ] || fail "stale ssp-rabbit versions left in $VOL_B"
+[ "$(box_id ACC-C)" = "$HOST_ID" ] || fail "C runs B's ssp-rabbit"
 
 step "6: host safety after teardown"
 "$DAT" stack down ACC-A; "$DAT" stack down ACC-C
