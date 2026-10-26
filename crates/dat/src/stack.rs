@@ -136,6 +136,10 @@ pub struct BoxSpec<'a> {
     pub files: &'a [(PathBuf, String)],
     /// Created by `serve` (reaped automatically) rather than `dat stack gate`.
     pub managed: bool,
+    /// The host daemon's storage driver. The inner dockerd uses the same image store, so a
+    /// preloaded image keeps its ID (classic overlay2 IDs are config digests, containerd's
+    /// are manifest digests).
+    pub storage_driver: Option<&'a str>,
 }
 
 /// `docker run` arguments for a box. Pure, so the access rules are testable.
@@ -165,6 +169,9 @@ pub fn box_run_args(s: &BoxSpec) -> Vec<String> {
     }
     a.extend(["-v".into(), format!("{}:/dat:ro", s.box_dir.display())]);
     a.extend(["--entrypoint".into(), "dockerd".into(), BOX_IMAGE.into(), "--host=unix:///var/run/docker.sock".into()]);
+    if let Some(d) = s.storage_driver {
+        a.push(format!("--storage-driver={d}"));
+    }
     a
 }
 
@@ -481,6 +488,7 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
     let started = Instant::now();
     let mut waited = false;
     let proxy_key = crate::runner::random_key()?;
+    let driver = host_storage_driver()?;
     let proxy = format!("http://{proxy_key}:x@dat-proxy:3128");
     // Admission and `docker run` under one lock, so two runs can't lease one volume.
     loop {
@@ -506,7 +514,8 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
                 std::fs::write(dir.join("placeholders.json"), serde_json::to_string(&files.iter().map(|(_, r)| r).collect::<Vec<_>>())?)?;
                 std::fs::write(t.root.join("data/proxy/allow").join(&proxy_key), allowlist(&t.repo).join("\n"))?;
                 let spec = BoxSpec { key: &t.key, repo_name: &t.repo_name, stack, memory, wt: &t.wt, volume: &volume,
-                    proxy_key: &proxy_key, box_dir: &dir, files: &files, managed: t.managed };
+                    proxy_key: &proxy_key, box_dir: &dir, files: &files, managed: t.managed,
+                    storage_driver: driver.as_deref() };
                 let out = docker(&box_run_args(&spec).iter().map(String::as_str).collect::<Vec<_>>())?;
                 drop(lock);
                 anyhow::ensure!(out.status.success(), "box start failed: {}", String::from_utf8_lossy(&out.stderr).trim());
@@ -607,6 +616,12 @@ pub fn image_hints(repo: &Repo, source: &Path) -> Vec<String> {
                 sh_quote(&src), sh_quote(context), sh_quote(&format!("{src}/{context}")))
         }
     }).collect()
+}
+
+fn host_storage_driver() -> Result<Option<String>> {
+    let out = docker(&["info", "--format", "{{.Driver}}"])?;
+    anyhow::ensure!(out.status.success(), "docker info: {}", String::from_utf8_lossy(&out.stderr).trim());
+    Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|d| !d.is_empty()))
 }
 
 fn host_id(reference: &str) -> Result<Option<String>> {
@@ -840,8 +855,10 @@ mod tests {
         let repo = compose_repo();
         let files = vec![(PathBuf::from("/src/.env"), ".env".to_string())];
         let spec = BoxSpec { key: "AYM-1", repo_name: "aym", stack: repo.stack.as_ref().unwrap(), memory: 10 << 30,
-            wt: Path::new("/wt/AYM-1"), volume: "dat-boxcache-aym-0", proxy_key: "k123", box_dir: Path::new("/root/data/boxes/AYM-1"), files: &files, managed: true };
+            wt: Path::new("/wt/AYM-1"), volume: "dat-boxcache-aym-0", proxy_key: "k123", box_dir: Path::new("/root/data/boxes/AYM-1"), files: &files, managed: true,
+            storage_driver: Some("overlay2") };
         let a = box_run_args(&spec).join(" ");
+        assert!(a.ends_with("--host=unix:///var/run/docker.sock --storage-driver=overlay2"), "{a}");
         for want in ["--runtime=sysbox-runc", "--network dat-box-AYM-1", "--label dat.box=AYM-1", "--label dat.repo=aym",
             "--label dat.memory=10737418240", "--label dat.boxcache=dat-boxcache-aym-0", "--label dat.proxykey=k123", "--label dat.managed=true",
             "--memory 10737418240", "--cpus 8", "--pids-limit 8192", "-e HTTPS_PROXY=http://k123:x@dat-proxy:3128",
