@@ -581,12 +581,30 @@ fn settle_sweep(root: &Path, key: &str, swept: Result<Swept>, sink: &Sink) -> Re
 /// have created root-owned files since the last gate. No-op when no box runs for `key`. If
 /// the key lock is busy, an `exec` is running and sweeps when it finishes.
 pub async fn sweep_now(root: &Path, key: &str, sink: &Sink) -> Result<()> {
-    let running = docker(&["inspect", "-f", "{{.State.Running}}", &box_name(key)])?;
-    if String::from_utf8_lossy(&running.stdout).trim() != "true" {
+    if !box_running(key)? {
         return Ok(());
     }
     let Some(_lock) = try_lock_key(root, key)? else { return Ok(()) };
-    settle_sweep(root, key, sweep(key).await, sink)
+    let swept = sweep(key).await;
+    if tolerate_sweep_error(swept.is_ok(), box_running(key).unwrap_or(true)) {
+        // The box died (crash, OOM) between the check and the sweep: nothing writes as root
+        // any more, so let the caller's git run; teardown verifies the worktree from the host.
+        eprintln!("sweep of {} skipped: the box stopped ({:#})", box_name(key), swept.err().unwrap());
+        let _ = std::fs::remove_file(box_dir(root, key).join("ready"));
+        return Ok(());
+    }
+    settle_sweep(root, key, swept, sink)
+}
+
+/// A sweep that could not run is not an error once the box is gone. A sweep that ran and
+/// found setuid files is always fatal (`settle_sweep`).
+fn tolerate_sweep_error(sweep_ran: bool, still_running: bool) -> bool {
+    !sweep_ran && !still_running
+}
+
+fn box_running(key: &str) -> Result<bool> {
+    let out = docker(&["inspect", "-f", "{{.State.Running}}", &box_name(key)])?;
+    Ok(String::from_utf8_lossy(&out.stdout).trim() == "true")
 }
 
 /// Box up and healthy. `Some(result)` is a box setup failure the branch may have caused,
@@ -1177,6 +1195,13 @@ mod tests {
         assert!(!note_failure(tmp.path(), "K-1", "dirty: a", 1000));
         assert!(note_failure(tmp.path(), "K-1", "dirty: b", 1000));
         assert_eq!(std::fs::read_to_string(tmp.path().join("data/boxes/K-1/last_error")).unwrap(), "dirty: b");
+    }
+
+    #[test]
+    fn a_dead_box_does_not_block_the_commit() {
+        assert!(tolerate_sweep_error(false, false), "box gone: commit proceeds");
+        assert!(!tolerate_sweep_error(false, true), "box alive but unsweepable: error");
+        assert!(!tolerate_sweep_error(true, false) && !tolerate_sweep_error(true, true), "a sweep that ran is judged by settle_sweep");
     }
 
     #[test]
