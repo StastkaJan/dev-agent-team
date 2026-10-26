@@ -1,0 +1,201 @@
+# Stack boxes: gates against any project stack
+
+Status: draft for review, 2026-10-26. Tracking: #7. Prerequisite for #6 (remote workers).
+
+## 1. Goal
+
+Gates (setup, lint, typecheck, test, build) run against whatever runtime a repository
+declares: one image (works today), a Dockerfile, or a docker-compose project. Gates for the
+last two run inside a per-run **box**: a Sysbox system container with its own Docker
+daemon, where the project's compose file runs unmodified.
+
+The same code later runs on LAN workers (#6), and a worker can be someone's everyday PC.
+So agent-written code inside the stack must not reach the host, the PC owner's files, the
+internet, or other runs.
+
+Non-goals: agents using the stack (they keep seeing gate results only), UAT/preview
+environments, VM backends, macOS boxes, focused gates and better failure output (a separate
+small spec).
+
+## 2. Decisions (from #6/#7 exploration)
+
+| Topic | Decision |
+|---|---|
+| Who runs checks | dat's gate code. Agent containers never join the stack network. |
+| Runtime | Sysbox (`--runtime=sysbox-runc`). A comparison with VMs is in [stack-isolation-research.md](../../stack-isolation-research.md). |
+| Which repos use a box | `dockerfile:` and `compose:` repos. `image:` repos keep today's hardened `docker run`. |
+| `setup_host` | Deprecated: it runs on the host in the agent-edited worktree. `dat doctor` warns, and repos with a box reject it. |
+| Worker requirements | Linux, Docker, Sysbox, and the worktrees directory on a `nosuid,nodev` mount (§6). |
+
+## 3. Configuration
+
+New optional `stack:` block per repository in `repos.yaml`. Without it, nothing changes.
+
+```yaml
+aym:
+  vcs: gitlab
+  project: r2b2/aym
+  stack:
+    compose: docker-compose.yml        # path in the worktree; or `dockerfile: path/Dockerfile`
+    service: app                       # compose: where gate commands run (`compose exec`)
+    workdir: /var/docker/backend       # optional, working dir for commands in that service
+    user: "1000"                       # optional, uid[:gid] for commands
+    preload_images: [ssp-app, ssp-assets, ssp-rabbit]  # copied from the worker's own image store
+    files:                             # mounted read-only from the trusted source checkout,
+      - .env                           # into the box only; never in the worktree that agents see
+      - .env.local
+      - "backend/src/*/config/config.local.neon"
+    prepare: |                         # shell, runs inside the box as box root, before `compose up`
+      mkdir -p .worktrees.d && chown 1000:1000 .worktrees.d
+      docker network inspect intranet >/dev/null 2>&1 || docker network create --subnet 172.21.0.0/16 intranet
+    memory: 10g                        # box limits; defaults 8g / 4 CPUs
+    cpus: 8
+  egress: [repo.packagist.org, "*.github.com"]   # already exists; also applies to the box
+  commands:
+    setup: composer install --no-interaction
+    test: php -d xdebug.mode=off vendor/bin/codecept run
+```
+
+- `dockerfile:` repos: the box runs `docker build -f <path> .` (layer cache in the box's
+  cache volume) and then each command as `docker run --rm -v /work:/work -w /work <built> sh -c <cmd>`.
+- `compose:` repos: each command runs as
+  `docker compose -f <compose> -f /dat/override.yml exec -T [-u user] [-w workdir] <service> sh -c <cmd>`.
+- If the compose file has `build:` sections, `docker compose build` runs inside the box
+  during box setup.
+
+## 4. Box lifecycle
+
+New module `crates/dat/src/stack.rs`. `gates.rs` decides by the repo's `stack:` whether a
+command runs as today or through a box.
+
+```
+ensure(key, repo, wt) ──► box exists & healthy? ──yes──► exec gate command
+        │ no
+        ▼
+  lease cache volume ─► docker run sysbox box ─► wait for inner dockerd ─► preload images
+  ─► compose build (if any) ─► prepare ─► compose up -d ─► exec gate command
+```
+
+- **One box per run** (`dat-box-<key>`, label `dat.box=<key>`). It's created on the first
+  gate, and the stack keeps running between gates, so DB state, warm caches and vendor
+  folders carry over.
+- **Teardown** happens when the run reaches a state with no gates (`CI_WAIT` onwards,
+  `ESCALATED`, `WAITING_QUOTA`) or `DONE`. Teardown runs `compose down -v`, the sweep (§6),
+  `docker rm -f`, and releases the cache volume. If a CI fix needs gates again, the box is
+  rebuilt; its cached images make that fast (about 10 s plus `prepare`/`setup`).
+- **Crash recovery:** `recover()` already removes `dat.job` containers. It also removes
+  `dat.box` containers, after running the sweep through a fresh box.
+- **Concurrency:** a global `max_boxes` in the profile (default 1) bounds boxes per machine,
+  separately from `--max-jobs`. A gate that can't get a box waits.
+- **The settings-reload path** (`serve` returns when settings change) must not tear down boxes.
+
+### Box container
+
+```
+docker run -d --name dat-box-<key> --label dat.box=<key> --runtime=sysbox-runc
+  --network dat-agents                      # --internal: only dat-proxy is reachable
+  --memory <m> --cpus <c> --pids-limit 8192
+  -e HTTPS_PROXY/HTTP_PROXY=http://<key>:x@dat-proxy:3128 (+ lowercase)
+  -v <worktree>:/work
+  -v <cache volume>:/var/lib/docker
+  -v <source>/<file>:/work/<file>:ro        # one per `files:` match
+  -v data/boxes/<key>/override.yml:/dat/override.yml:ro
+  -v data/boxes/<key>/docker-config.json:/root/.docker/config.json:ro   # proxies for inner containers
+  --entrypoint dockerd dat/box --host=unix:///var/run/docker.sock
+```
+
+- `dat/box` is a small image built like `dat/proxy` and `dat/agent-base`
+  (`images/box/Dockerfile`, `FROM docker:<pinned>-dind`). It's checked by `dat doctor`.
+- **The inner daemon listens on a unix socket only.** The stock dind entrypoint would open
+  an unauthenticated API on `:2375`.
+- The proxy allowlist for the box key is the Docker registry hosts, `REGISTRIES` from
+  `gates.rs`, and the repo's `egress`. It's written when the box is created and removed at
+  teardown.
+- `docker-config.json` sets `proxies.default` so inner containers get the proxy variables.
+  They have no other way out.
+- `override.yml` is generated from `docker compose config --services`. Each service gets
+  `tmpfs: [/sys/class/thermal, /sys/class/hwmon]`, because Sysbox fakes these files and
+  ClickHouse crashes on them. dat owns this file, and the project's compose stays as the
+  agent left it.
+
+### Image cache
+
+- Cache volumes `dat-boxcache-<repo>-<n>`, with `n < max_boxes`, are leased exclusively by
+  one box at a time. Two daemons can't share one `/var/lib/docker`. Leases live in SQLite
+  (`box_leases`), so a crash doesn't leak them.
+- `preload_images` are loaded with `docker save <imgs> | docker exec -i box docker load`,
+  but only when the image ID in the box differs from the worker's. That took about 70 s cold
+  for about 7 GB, and is skipped when warm.
+- Pulled images go through the proxy and stay in the cache volume.
+- Everything else (registry mirror, warm-box snapshots) is out of scope until timings show
+  a need.
+
+## 5. Gate flow changes
+
+- `gates::setup`, `gates::tests` and `gates::green` keep their signatures and call
+  `stack::exec(…)` for box repos. `run_cmd` stays the path for `image:` repos.
+- The `deps_stamp` marker logic is unchanged: `setup` reruns when manifests change.
+- The gate result format is unchanged (`GateResult`, 6000-character tail).
+- A box setup failure (image load, build, `prepare`, `compose up`) becomes a
+  `GateResult { name: "box", ok: false }` with the tail of the failing step. The flow already
+  escalates setup failures with output.
+- Events: `box_up` (seconds per phase), `box_down`, so the Usage and run views can show box
+  overhead.
+
+## 6. Host safety (worker on someone's PC)
+
+Inside the box, root maps to the host's real root on the bind-mounted worktree. That's how
+Sysbox's idmapped mounts work, and aym needs it, because its entrypoint `chown`s the tree.
+So:
+
+1. **`nosuid,nodev` worktrees.** Box repos refuse to run unless `findmnt -T data/worktrees`
+   shows `nosuid` and `nodev`. `dat doctor` prints the one-time fix, for example
+   `sudo mount --bind -o nosuid,nodev data/worktrees data/worktrees` plus an fstab line.
+   Setuid bits on files the box created are then ignored by the host kernel.
+2. **Sweep after every gate and at teardown.** Inside the box (as box root): `chown -R
+   <host uid>:<host gid> /work` and `chmod -R u-s,g-s /work`. The host user can then reset,
+   delete and push the worktree. Without the sweep, root-owned files are left behind that
+   the user can't remove.
+3. **No host execution of worktree content.** `setup_host` is refused for box repos.
+4. **No privileged flags.** Only `--runtime=sysbox-runc`, plus memory, CPU and pid limits.
+   No Docker socket, no host network, no published ports.
+5. **`files:` are mounted read-only into the box, never copied into the worktree.** Agent
+   containers mount the worktree, so `.env` secrets would otherwise reach a container that
+   holds a Claude token. Docker creates an empty placeholder file in the host worktree as
+   the mount point. These paths are normally gitignored. The sweep fixes the owner, and
+   `git::commit_all` must not pick them up, so dat checks every `files:` match against
+   `git check-ignore` when the box is created and refuses any that aren't ignored.
+
+## 7. Doctor
+
+When any repo has a `stack:`, `dat doctor` checks:
+
+- `sysbox-runc` is listed in `docker info` runtimes. If not, it shows the install hint,
+  including the "static binaries from the Ubuntu `.deb`" route for Fedora.
+- The `dat/box` image exists.
+- `data/worktrees` is on a `nosuid,nodev` mount.
+- Each `preload_images` entry exists locally.
+- No `setup_host` is set on a repo that has a box.
+
+## 8. Testing
+
+- **Unit (pure, like `runner::docker_args`):** box `docker run` arguments, the exec command
+  for compose and Dockerfile repos, override generation from a service list, expansion of
+  `files:` patterns (no paths outside the checkout, no `..`), lease selection, and `stack:`
+  config parsing and validation.
+- **Integration, skipped when `sysbox-runc` is missing:** a two-service compose fixture
+  (`busybox` app plus `redis`) in `crates/dat/tests/`. It covers:
+  - egress: no route out, and the proxy works;
+  - the sweep leaves no root-owned or setuid files;
+  - teardown removes the box and releases its lease.
+- **e2e (`dat-sandbox-e2e` skill):** an e2e profile repo with a small compose stack (node
+  plus redis) runs the issue track end to end.
+
+## 9. Open points for review
+
+- The teardown trigger (states with no gates) versus an idle timer. Teardown on state is
+  simpler and frees memory sooner.
+- Default `max_boxes` = 1. aym needs about 3–4 GiB at idle and more under tests.
+- Whether `preload_images` should also accept `build: <dir>` (build from the trusted
+  checkout on the host), or whether aym should add `build:` sections to its compose file
+  instead.
