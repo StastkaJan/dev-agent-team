@@ -14,6 +14,7 @@ mod review;
 mod tracker;
 mod vcs;
 mod runner;
+mod stack;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};

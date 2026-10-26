@@ -6,7 +6,7 @@ use crate::runner::{random_key, NETWORK};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
-const REGISTRIES: &[&str] = &["registry.npmjs.org", "registry.yarnpkg.com", "repo.packagist.org"];
+pub(crate) const REGISTRIES: &[&str] = &["registry.npmjs.org", "registry.yarnpkg.com", "repo.packagist.org"];
 const OUTPUT_TAIL: usize = 6000;
 
 #[derive(Debug)]
