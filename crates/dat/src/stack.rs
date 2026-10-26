@@ -199,6 +199,54 @@ pub fn resolve_source(entry: &PreloadImage, labelled: Option<String>, latest: Op
     }
 }
 
+pub fn mount_flags_ok(options: &str) -> bool {
+    let o: Vec<&str> = options.split(',').collect();
+    o.contains(&"nosuid") && o.contains(&"nodev")
+}
+
+pub const MOUNT_FIX: &str = "box repos need the worktrees folder on a nosuid,nodev mount (box root writes files as host root): \
+    sudo mount --bind -o nosuid,nodev <dir> <dir>, and add `<dir> <dir> none bind,nosuid,nodev 0 0` to /etc/fstab";
+
+pub fn mount_ok(dir: &Path) -> anyhow::Result<bool> {
+    let out = std::process::Command::new("findmnt").args(["-n", "-o", "OPTIONS", "-T"]).arg(dir).output()?;
+    anyhow::ensure!(out.status.success(), "findmnt {} failed", dir.display());
+    Ok(mount_flags_ok(String::from_utf8_lossy(&out.stdout).trim()))
+}
+
+/// `files:` patterns → (file in the source checkout, path in the worktree). Each match must be
+/// a regular file the source ignores and the run's branch still ignores: it's mounted over
+/// the worktree path inside the box, and must never be committed.
+pub fn resolve_files(source: &Path, wt: &Path, patterns: &[String]) -> anyhow::Result<Vec<(PathBuf, String)>> {
+    use anyhow::Context;
+    anyhow::ensure!(patterns.is_empty() || source.join(".git").exists(), "`files:` needs a working checkout as `source` ({})", source.display());
+    let mut out: Vec<(PathBuf, String)> = Vec::new();
+    for pat in patterns {
+        let ls = std::process::Command::new("git").arg("-C").arg(source)
+            .args(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", pat]).output()?;
+        anyhow::ensure!(ls.status.success(), "git ls-files {pat} in {}", source.display());
+        let rels: Vec<String> = String::from_utf8(ls.stdout)?.split('\0').filter(|s| !s.is_empty()).map(String::from).collect();
+        anyhow::ensure!(!rels.is_empty(), "files: {pat:?} matched nothing ignored in {}", source.display());
+        for rel in rels {
+            let src = source.join(&rel);
+            let meta = std::fs::symlink_metadata(&src).with_context(|| src.display().to_string())?;
+            anyhow::ensure!(meta.is_file(), "files: {rel} must be a regular file");
+            let ignored = std::process::Command::new("git").arg("-C").arg(wt).args(["check-ignore", "-q", "--", &rel]).status()?;
+            anyhow::ensure!(ignored.success(), "files: {rel} is not ignored in the run's branch; it would be committed");
+            if !out.iter().any(|(_, r)| r == &rel) { out.push((src, rel)); }
+        }
+    }
+    Ok(out)
+}
+
+/// Run in the box as box root: worktree files back to the host user, no setuid/setgid.
+/// `-xdev` skips the read-only `files:` mounts.
+pub fn sweep_script(uid: u32, gid: u32) -> String {
+    format!("find /work -xdev ! -user {uid} -exec chown -h {uid}:{gid} {{}} + ; find /work -xdev -perm /6000 -exec chmod u-s,g-s {{}} + ; true")
+}
+
+/// Inner daemon back to images only: no containers, volumes or networks from a previous run.
+pub const RESET_SCRIPT: &str = "c=$(docker ps -aq); [ -z \"$c\" ] || docker rm -f $c >/dev/null; docker volume prune -af >/dev/null; docker network prune -f >/dev/null";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,5 +359,50 @@ mod tests {
         let err = resolve_source(&plain, None, None, false).unwrap_err().to_string();
         assert!(err.contains("ssp-rabbit") && err.contains("README"), "{err}");
         assert!(resolve_source(&built, None, None, false).is_err());
+    }
+
+    #[test]
+    fn mount_flags() {
+        assert!(mount_flags_ok("rw,nosuid,nodev,relatime"));
+        assert!(!mount_flags_ok("rw,relatime,seclabel,compress=zstd:1"));
+        assert!(!mount_flags_ok("rw,nosuid"));
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) {
+        assert!(std::process::Command::new("git").arg("-C").arg(dir).args(args).status().unwrap().success());
+    }
+
+    #[test]
+    fn files_must_be_ignored_regular_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, wt) = (tmp.path().join("src"), tmp.path().join("wt"));
+        for d in [&src, &wt] {
+            std::fs::create_dir_all(d.join("backend/src/a/config")).unwrap();
+            git_in(d, &["init", "-q"]);
+            std::fs::write(d.join(".gitignore"), ".env\n*.local.neon\n").unwrap();
+        }
+        std::fs::write(src.join(".env"), "SECRET=1").unwrap();
+        std::fs::write(src.join("backend/src/a/config/config.local.neon"), "x").unwrap();
+        std::fs::write(src.join("tracked.txt"), "t").unwrap();
+        let got = resolve_files(&src, &wt, &[".env".into(), "backend/src/*/config/config.local.neon".into()]).unwrap();
+        let rels: Vec<&str> = got.iter().map(|(_, r)| r.as_str()).collect();
+        assert_eq!(rels, [".env", "backend/src/a/config/config.local.neon"]);
+        assert_eq!(got[0].0, src.join(".env"));
+        assert!(resolve_files(&src, &wt, &["tracked.txt".into()]).unwrap_err().to_string().contains("matched nothing"));
+        std::fs::write(wt.join(".gitignore"), "").unwrap(); // the branch no longer ignores it
+        assert!(resolve_files(&src, &wt, &[".env".into()]).unwrap_err().to_string().contains("not ignored"));
+        std::fs::write(wt.join(".gitignore"), ".env\n").unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", src.join("link.env")).unwrap();
+        std::fs::write(src.join(".gitignore"), ".env\n*.env\n").unwrap();
+        std::fs::write(wt.join(".gitignore"), ".env\n*.env\n").unwrap();
+        assert!(resolve_files(&src, &wt, &["link.env".into()]).unwrap_err().to_string().contains("regular file"));
+    }
+
+    #[test]
+    fn sweep_script_fixes_owner_and_setuid_without_crossing_mounts() {
+        let s = sweep_script(1000, 1000);
+        assert!(s.contains("find /work -xdev ! -user 1000 -exec chown -h 1000:1000 {} +"));
+        assert!(s.contains("find /work -xdev -perm /6000 -exec chmod u-s,g-s {} +"));
+        assert!(RESET_SCRIPT.contains("docker volume prune -af"));
     }
 }
