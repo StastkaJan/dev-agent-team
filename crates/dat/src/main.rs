@@ -204,7 +204,8 @@ async fn main() -> Result<()> {
     let conn = db::open(&root.join("data/state.db"))?;
     match cli.cmd {
         Cmd::GitCredential { .. } | Cmd::PackageNew { .. } | Cmd::PackageCheck => unreachable!(),
-        Cmd::Serve { max_jobs, model } => loop {
+        // Fail fast on a Docker without isolated gateways, rather than once per job.
+        Cmd::Serve { max_jobs, model } => { runner::require_isolated_gateways()?; loop {
             let profile = profile::load(&root, &profile::active_name(&root))?;
             let automation = profile.features().coding || profile.features().reviews;
             let mut agents = if automation { config::load_agents(&root)? } else { Default::default() };
@@ -240,7 +241,7 @@ async fn main() -> Result<()> {
                 tracker,
             };
             std::sync::Arc::new(app).serve().await?;
-        },
+        } },
         Cmd::Tickets { json } => {
             let profile = profile::load(&root, &profile::active_name(&root))?;
             let tracker = tracker::Tracker::connect(&root, &profile).await?;
