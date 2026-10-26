@@ -52,7 +52,7 @@ aym:
       docker network inspect intranet >/dev/null 2>&1 || docker network create --subnet 172.21.0.0/16 intranet
     memory: 10g                        # box limits; defaults 8g / 4 CPUs
     cpus: 8
-  egress: [repo.packagist.org, "*.github.com"]   # already exists; also applies to the box
+  egress: [repo.packagist.org, "*.github.com"]   # agent containers only; boxes get the public internet (§6.6)
   commands:
     setup: composer install --no-interaction
     test: php -d xdebug.mode=off vendor/bin/codecept run
@@ -113,14 +113,12 @@ ensure(key, repo, wt) ──► box exists & healthy? ──yes──► exec ga
 
 ```
 docker run -d --name dat-box-<key> --label dat.box=<key> --runtime=sysbox-runc
-  --network dat-box-<key>                   # own --internal network, isolated gateway; dat-proxy (forwarding off) is on it
+  --network dat-box-<key>                   # own --internal network, isolated gateway; dat-egress-<key> is on it
   --memory <m> --cpus <c> --pids-limit 8192
-  -e HTTPS_PROXY/HTTP_PROXY=http://<key>:x@dat-proxy:3128 (+ lowercase)
   -v <worktree>:/work
   -v <cache volume>:/var/lib/docker
   -v <source>/<file>:/work/<file>:ro        # one per `files:` match
-  -v data/boxes/<key>/override.yml:/dat/override.yml:ro
-  -v data/boxes/<key>/docker-config.json:/root/.docker/config.json:ro   # proxies for inner containers
+  -v data/boxes/<key>:/dat:ro                # override.yml
   --entrypoint dockerd dat/box --host=unix:///var/run/docker.sock
 ```
 
@@ -128,15 +126,16 @@ docker run -d --name dat-box-<key> --label dat.box=<key> --runtime=sysbox-runc
   (`images/box/Dockerfile`, `FROM docker:<pinned>-dind`). It's checked by `dat doctor`.
 - **The inner daemon listens on a unix socket only.** The stock dind entrypoint would open
   an unauthenticated API on `:2375`.
-- The proxy allowlist for the box key is the Docker registry hosts, `REGISTRIES` from
-  `gates.rs`, and the repo's `egress`. It's written when the box is created and removed at
-  teardown.
-- `docker-config.json` sets `proxies.default` so inner containers get the proxy variables.
-  They have no other way out. Its `noProxy` (and `NO_PROXY`/`no_proxy` in `override.yml`
-  for every service) lists `localhost`, `127.0.0.1` and the compose services, so in-stack
-  HTTP doesn't go to the proxy. dat drops `ndots:0` from the box's resolv.conf: inner
-  containers inherit it, and with ndots set the inner resolver doesn't forward the
-  single-label name `dat-proxy`.
+- **Egress container** `dat-egress-<key>` (`images/egress`, alpine with iptables):
+  `--network bridge --read-only --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW
+  --sysctl net.ipv4.ip_forward=1`, then connected to `dat-box-<key>`. Its rules: INPUT and
+  FORWARD policy DROP; forward to the uplink (the default-route interface) with
+  MASQUERADE, except to private, loopback, link-local, CGNAT, benchmark and multicast
+  ranges, the uplink's own subnet and the host's IPv4 addresses (`ip -o -4 addr`, for a
+  worker with a public IP). After the box starts, and on every reuse, dat sets box root's
+  default route to the egress address and writes public resolvers (1.1.1.1, 8.8.8.8) to
+  its resolv.conf: Docker's embedded DNS doesn't forward from internal networks. Inner
+  containers and builds use that route and resolver with no proxy settings.
 - `override.yml` is generated from `docker compose config --services`. Each service gets
   `tmpfs: [/sys/class/thermal, /sys/class/hwmon]`, because Sysbox fakes these files and
   ClickHouse crashes on them. dat owns this file, and the project's compose stays as the
@@ -192,7 +191,7 @@ docker run -d --name dat-box-<key> --label dat.box=<key> --runtime=sysbox-runc
 - Disk cost per repository: the host images plus `stack.max_boxes` copies, one per cache
   volume. For aym that's about 7 GB each. A pull-through registry can remove the copies
   later if disk becomes the limit.
-- Pulled images go through the proxy and stay in the cache volume.
+- Pulled images come through the egress and stay in the cache volume.
 - Everything else (registry mirror, warm-box snapshots) is out of scope until timings show
   a need.
 
@@ -257,14 +256,16 @@ So:
    `git check-ignore` when the box is created and refuses any that aren't ignored.
    This keeps secrets out of agent containers; it is not an exfiltration guard. Gate
    commands are agent-written and could copy them into the worktree.
-6. **One network per box.** `dat-box-<key>` is `--internal` and holds only the box and
-   `dat-proxy`, so the proxy is the only way out, and boxes can't reach each other, agent
-   containers on `dat-agents`, or ports an inner dockerd publishes. On a shared bridge,
-   box root (with NET_RAW) could also spoof the proxy and read other runs' proxy keys.
+6. **One network per box, public internet only.** `dat-box-<key>` is `--internal` and
+   holds only the box and its egress container, so the egress is the only way out.
    Box networks and `dat-agents` use an isolated gateway (`gateway_mode_ipv4/ipv6=isolated`,
-   Docker 28+), so the host has no address on them and its services stay out of reach, and
-   `dat-proxy` runs with IP forwarding off, so box root (NET_ADMIN in its netns) can't route
-   through it.
+   Docker 28+), so the host has no address on them. The egress forwards only to public
+   addresses, so boxes can't reach each other, agent containers, the LAN, VPNs or the
+   host. Box root (NET_ADMIN in its netns) can change its own routes, but every path out
+   goes through the egress rules. Boxes have no hostname allowlist: a box holds no Claude
+   token, and an allowlist that must include `github.com` doesn't stop exfiltration of
+   the code or `files:` anyway, while it broke every tool that ignores proxy variables
+   (`pecl`, ssh git). Agent containers keep `dat-proxy` and its allowlist.
 7. **Cache volumes are trusted per repository.** A reused volume is writable by box root,
    so an earlier run of the same repository can tamper with cached layers or pulled
    images. Accepted; volumes are never shared across repositories.
@@ -279,7 +280,7 @@ When any repo has a `stack:`, `dat doctor` checks:
 
 - `sysbox-runc` is listed in `docker info` runtimes. If not, it shows the install hint,
   including the "static binaries from the Ubuntu `.deb`" route for Fedora.
-- The `dat/box` image exists.
+- The `dat/box` and `dat/egress` images exist.
 - `data/worktrees` is on a `nosuid,nodev` mount.
 - Each `preload_images` entry exists locally.
 - No `setup_host` is set on a repo that has a box.
@@ -292,7 +293,8 @@ When any repo has a `stack:`, `dat doctor` checks:
   config parsing and validation.
 - **Integration, skipped when `sysbox-runc` is missing:** a two-service compose fixture
   (`busybox` app plus `redis`) in `crates/dat/tests/`. It covers:
-  - egress: no route out, and the proxy works;
+  - egress: public hosts reachable on any port with no proxy set, host, LAN and
+    `dat-agents` peers not;
   - the sweep leaves no root-owned or setuid files;
   - teardown removes the box and releases its lease.
 - **Unit for image resolution:** a context hash match, unchanged versus base, and a changed
@@ -319,8 +321,8 @@ When any repo has a `stack:`, `dat doctor` checks:
   5. **Hygiene.** B's volume is next leased by a `master` run, which removes B's built
      `ssp-app` from that volume. The build cache stays within `--keep-storage`.
   6. **Host safety.** After teardown the worktrees contain no files owned by root or by
-     `600200000`, and no setuid files. There are no leftover `dat.box` containers, proxy
-     allowlist files or leases.
+     `600200000`, and no setuid files. There are no leftover `dat.box` containers, egress
+     containers or leases.
 - **e2e (`dat-sandbox-e2e` skill):** an e2e profile repo with a small compose stack (node
   plus redis) runs the issue track end to end.
 

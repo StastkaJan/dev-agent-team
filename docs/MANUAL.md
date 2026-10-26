@@ -224,7 +224,7 @@ aym:
     memory: 10g                        # defaults 8g / 4 CPUs
     cpus: 8
     max_boxes: 2                       # per repository, default 2
-  egress: [repo.packagist.org]         # also applies to the box
+  egress: [repo.packagist.org]         # agent containers only; boxes reach the public internet
   commands:
     test: php vendor/bin/codecept run
 ```
@@ -239,23 +239,24 @@ aym:
 - A `preload_images` entry with a `context` follows the branch: if the branch changed
   that folder, the image is built inside the box and never reaches your image store.
   Otherwise your own image is copied in.
-- Each box has its own internal network (`dat-box-<key>`) shared only with
-  `dat-proxy`, which is its only way out to the internet. Boxes can't reach each
-  other, agent containers, or ports the stack publishes inside another box. The
-  network's gateway is isolated, so services listening on your machine (on
-  `0.0.0.0`) are out of reach too, and the proxy doesn't forward packets. Inner
-  containers get the proxy variables, with the compose service names in `NO_PROXY`.
-  The proxy allows HTTPS and plain-HTTP `GET` (package mirrors) to the registries and
-  the repository's `egress:` hosts. Image builds run on the box's network. Tools that
-  ignore the proxy variables have no way out: `pecl`, for example, needs
-  `pear config-set http_proxy "$http_proxy"` in the Dockerfile before an in-box build
-  can download.
+- Each box has its own internal network (`dat-box-<key>`) shared only with its egress
+  container (`dat-egress-<key>`), which routes the box to the **public internet**: any
+  host, any port, no proxy settings, so `pecl`, ssh git and other tools work as they do
+  on your machine. It drops everything to private addresses (`10/8`, `172.16/12`,
+  `192.168/16`, CGNAT, link-local, loopback) and to your machine's own addresses, so
+  your LAN, VPNs, other boxes, agent containers and services listening on your machine
+  are out of reach. The network's gateway is isolated, so there is no other way out.
+  DNS goes to public resolvers (1.1.1.1, 8.8.8.8). A host that is only on a private
+  network (an internal registry on a VPN) can't be reached from a box. `egress:` does
+  not limit boxes: there is no allowlist, so treat what's in a box (the code, `files:`)
+  as reachable by anything a gate runs.
 
 ### One-time worker setup
 
 1. Docker 28 or newer (isolated network gateways), and [Sysbox](https://github.com/nestybox/sysbox) (runtime
    `sysbox-runc`).
-2. Build the box image: `docker build -t dat/box images/box`.
+2. Build the box images: `docker build -t dat/box images/box` and
+   `docker build -t dat/egress images/egress`.
 3. Mount the worktrees folder `nosuid,nodev` (the box can write files as root there).
    Use absolute paths; from the dat checkout:
    ```
@@ -297,8 +298,8 @@ can write to them. A previous run of the same repository could leave tampered la
 pulled images there for the next run. Preloaded images are matched by image ID, which
 doesn't re-verify their layers on disk. Runs of other repositories never share a volume.
 
-If `dat-proxy` restarts (dat restarts it when its DNS goes stale), running boxes lose
-the proxy until their next gate command reconnects it.
+If a box's egress container is gone, the next gate command recreates it and resets the
+box's route.
 
 ### Commands
 

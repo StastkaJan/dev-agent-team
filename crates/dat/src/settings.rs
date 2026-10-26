@@ -648,6 +648,7 @@ pub fn doctor(root: &Path) -> Result<Vec<Value>> {
     }
     if !box_repos.is_empty() {
         images.insert((crate::stack::BOX_IMAGE.into(), format!("docker build -t {} {}", crate::stack::BOX_IMAGE, at("images/box"))));
+        images.insert((crate::stack::EGRESS_IMAGE.into(), format!("docker build -t {} {}", crate::stack::EGRESS_IMAGE, at("images/egress"))));
     }
     for (image, fix) in images {
         let label = format!("Image {image}");

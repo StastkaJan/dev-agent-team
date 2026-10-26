@@ -113,21 +113,22 @@ gate container (`stack.rs`, see the [manual](MANUAL.md#7-project-stacks-boxes)).
 - **What runs where.** One box per run, `dat-box-<key>`: a Sysbox container with its
   own Docker daemon (unix socket only). Each box has its own internal network,
   `dat-box-<key>`, with an isolated gateway (no host address on it, so no host
-  services in reach) and `dat-proxy` connected to it: the proxy is its only way out to
-  the internet, and it can't reach other boxes or agent containers. The proxy allows
-  HTTPS `CONNECT` to port 443 and plain-HTTP `GET`/`HEAD` to port 80 (package mirrors
-  such as `deb.debian.org`), both only to the allowlist: the registries plus the
-  repository's `egress:`. Inner containers
-  get the proxy from the box's Docker config, and `NO_PROXY` lists the compose
-  services. A `dat-proxy` restart drops it from the box networks; the next gate
-  command reconnects it. The worktree is mounted at `/work`. Inside, the project's compose
+  services in reach) and the box's egress container, `dat-egress-<key>`, connected to it.
+  The egress container (`NET_ADMIN`, forwarding on, nothing else) also sits on Docker's
+  default bridge and masquerades the box's traffic to the public internet. Its iptables
+  drop every private, loopback, link-local and CGNAT destination and the host's own
+  addresses, so the LAN, VPNs, other boxes and agent containers stay out of reach. dat
+  sets the box's default route to it and public resolvers (Docker's embedded DNS
+  doesn't forward from internal networks) after every start, and recreates it when a
+  gate finds it gone. No proxy and no allowlist: tools that ignore proxy variables
+  work. The worktree is mounted at `/work`. Inside, the project's compose
   stack runs, and each gate command is a `compose exec`. The stack stays up between
   gates. Images come from a per-repo cache volume (leased by one box at a time) and
   are preloaded from the worker's image store, or built in the box when the branch
   changed the build context.
 - **State.** Nothing in SQLite. Docker labels on the box carry the key, repo, memory
   and cache volume. `data/boxes/<key>/` holds `state.json`, `override.yml`,
-  `docker-config.json`, `placeholders.json`, `ready` and, after a failed reaper
+  `placeholders.json`, `ready` and, after a failed reaper
   teardown, `last_error`. A box is reused only when it is running, has `ready`, and
   its `state.json` names the same worktree. `data/boxes/<key>.lock` is held while a
   gate runs in the box and during teardown. Progress shows up as events: `box_up`
@@ -154,14 +155,14 @@ gate container (`stack.rs`, see the [manual](MANUAL.md#7-project-stacks-boxes)).
   copying them. A repository's cache volume is reused and writable by box root, so a
   previous run of the same repository could tamper with cached layers or images.
 - **Teardown.** The inner daemon is reset, the box is swept from inside, then
-  `docker rm -f` and the box network is removed. The host then checks the worktree:
+  `docker rm -f`, and the egress container and box network are removed. The host then checks the worktree:
   no file owned by someone else, no setuid/setgid. If that fails, a one-shot
   network-less fixer box sweeps the tree and the check runs again. If it is still
   dirty, teardown errors: from a gate (`ensure`) the run escalates.
 - **Reaper.** `serve` runs it in the background at startup and every 60 s. It
   removes boxes that `serve` created whose run is no longer in a gate state
   (Planning, Chunks, CodeReview, Verify), finishes leftover box dirs of such boxes
-  (managed only), and removes box networks nothing owns. A box whose lock is held is
+  (managed only), and removes box networks and egress containers nothing owns. A box whose lock is held is
   skipped for that pass. A failing teardown is logged, recorded as
   `box_teardown_failed` when its error differs from the last one, and retried every
   minute; the reaper carries on with the next box. Boxes started by hand
