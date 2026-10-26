@@ -113,7 +113,7 @@ ensure(key, repo, wt) ──► box exists & healthy? ──yes──► exec ga
 
 ```
 docker run -d --name dat-box-<key> --label dat.box=<key> --runtime=sysbox-runc
-  --network dat-box-<key>                   # own --internal network; dat-proxy is connected to it
+  --network dat-box-<key>                   # own --internal network, isolated gateway; dat-proxy (forwarding off) is on it
   --memory <m> --cpus <c> --pids-limit 8192
   -e HTTPS_PROXY/HTTP_PROXY=http://<key>:x@dat-proxy:3128 (+ lowercase)
   -v <worktree>:/work
@@ -242,7 +242,10 @@ So:
 2. **Sweep after every gate and at teardown.** Inside the box (as box root): `chown -R
    <host uid>:<host gid> /work` and `chmod -R u-s,g-s /work`. The host user can then reset,
    delete and push the worktree. Without the sweep, root-owned files are left behind that
-   the user can't remove.
+   the user can't remove. A running box is also swept before host git touches its worktree
+   (`commit_all`/`reset_to` after an agent job, and at `serve` startup before recovery), and a gate
+   that times out is killed inside the box (compose: processes marked `DAT_GATE=<id>`;
+   Dockerfile: its `dat-gate-<id>` container), not only its `docker exec` client.
 3. **No host execution of worktree content.** `setup_host` is refused for box repos.
 4. **No privileged flags.** Only `--runtime=sysbox-runc`, plus memory, CPU and pid limits.
    No Docker socket, no host network, no published ports.
@@ -258,6 +261,10 @@ So:
    `dat-proxy`, so the proxy is the only way out, and boxes can't reach each other, agent
    containers on `dat-agents`, or ports an inner dockerd publishes. On a shared bridge,
    box root (with NET_RAW) could also spoof the proxy and read other runs' proxy keys.
+   Box networks and `dat-agents` use an isolated gateway (`gateway_mode_ipv4/ipv6=isolated`,
+   Docker 28+), so the host has no address on them and its services stay out of reach, and
+   `dat-proxy` runs with IP forwarding off, so box root (NET_ADMIN in its netns) can't route
+   through it.
 7. **Cache volumes are trusted per repository.** A reused volume is writable by box root,
    so an earlier run of the same repository can tamper with cached layers or pulled
    images. Accepted; volumes are never shared across repositories.
