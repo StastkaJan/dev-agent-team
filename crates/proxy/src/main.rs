@@ -85,36 +85,56 @@ fn allowlist(dir: &Path, key: &str) -> Option<String> {
     std::fs::read_to_string(dir.join(key)).ok()
 }
 
-async fn handle(mut client: TcpStream, dir: PathBuf) -> Result<()> {
-    let mut buf = vec![0u8; 8192];
-    let mut len = 0;
-    let head_end = loop {
-        let n = client.read(&mut buf[len..]).await?;
-        if n == 0 {
-            return Ok(());
-        }
-        len += n;
+/// Reads one request head into `buf` from `len` on; `None` if the client closed first.
+/// Returns (head end, bytes read).
+async fn read_head(client: &mut TcpStream, buf: &mut [u8], mut len: usize) -> Result<Option<(usize, usize)>> {
+    loop {
         if let Some(i) = buf[..len].windows(4).position(|w| w == b"\r\n\r\n") {
-            break i + 4;
+            return Ok(Some((i + 4, len)));
         }
         if len == buf.len() {
             bail!("request head too large");
         }
-    };
-    let req = match parse(&String::from_utf8_lossy(&buf[..head_end])) {
-        Ok(r) => r,
-        Err(e) => {
-            client.write_all(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n").await?;
-            return Err(e);
+        let n = client.read(&mut buf[len..]).await?;
+        if n == 0 {
+            return Ok(None);
         }
+        len += n;
+    }
+}
+
+/// Answers to requests without a key before one has to carry it. Clients that probe for the
+/// auth scheme first (libcurl with CURLAUTH_ANY, so git) retry on the same connection.
+const AUTH_ROUNDS: usize = 3;
+
+async fn handle(mut client: TcpStream, dir: PathBuf) -> Result<()> {
+    let mut buf = vec![0u8; 8192];
+    let mut len = 0;
+    let mut rounds = 0;
+    let (req, key, head_end, len) = loop {
+        let Some((head_end, read)) = read_head(&mut client, &mut buf, len).await? else { return Ok(()) };
+        let req = match parse(&String::from_utf8_lossy(&buf[..head_end])) {
+            Ok(r) => r,
+            Err(e) => {
+                client.write_all(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n").await?;
+                return Err(e);
+            }
+        };
+        if let Some(key) = req.key.clone() {
+            break (req, key, head_end, read);
+        }
+        rounds += 1;
+        if rounds > AUTH_ROUNDS {
+            println!("DENY  (no key) {}:{}", req.host, req.port);
+            client.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"dat\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+            return Ok(());
+        }
+        // Keep-alive with an empty body, so the client can resend with its key on this socket.
+        client.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"dat\"\r\nContent-Length: 0\r\n\r\n").await?;
+        buf.copy_within(head_end..read, 0);
+        len = read - head_end;
     };
-    let Some(key) = &req.key else {
-        client
-            .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"dat\"\r\n\r\n")
-            .await?;
-        return Ok(());
-    };
-    let ok = port_allowed(req.port, req.forward.is_some()) && allowlist(&dir, key).is_some_and(|l| allowed(&l, &req.host));
+    let ok = port_allowed(req.port, req.forward.is_some()) && allowlist(&dir, &key).is_some_and(|l| allowed(&l, &req.host));
     println!("{} {key} {}:{}", if ok { "ALLOW" } else { "DENY " }, req.host, req.port);
     if !ok {
         client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").await?;
@@ -200,6 +220,28 @@ mod tests {
         assert!(!allowed(list, "evil-api.anthropic.com"));
         assert!(!allowed(list, "api.anthropic.com.evil.io"));
         assert!(!allowed("", "api.anthropic.com"));
+    }
+
+    #[tokio::test]
+    async fn keyless_probe_gets_407_and_the_retry_is_served_on_the_same_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dir = std::env::temp_dir().join(format!("dat-proxy-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("k1"), "").unwrap(); // key exists, nothing allowed
+        let server = tokio::spawn(async move { handle(listener.accept().await.unwrap().0, dir).await });
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(b"CONNECT a.com:443 HTTP/1.1\r\nHost: a.com:443\r\n\r\n").await.unwrap();
+        let mut got = vec![0u8; 512];
+        let n = c.read(&mut got).await.unwrap();
+        let first = String::from_utf8_lossy(&got[..n]).to_string();
+        assert!(first.starts_with("HTTP/1.1 407") && first.contains("Content-Length: 0"), "{first}");
+        let auth = base64::engine::general_purpose::STANDARD.encode("k1:x");
+        c.write_all(format!("CONNECT a.com:443 HTTP/1.1\r\nProxy-Authorization: Basic {auth}\r\n\r\n").as_bytes()).await.unwrap();
+        let mut rest = String::new();
+        c.read_to_string(&mut rest).await.unwrap();
+        assert!(rest.starts_with("HTTP/1.1 403"), "{rest}");
+        server.await.unwrap().unwrap();
     }
 
     #[test]
