@@ -146,6 +146,35 @@ docker run -d --name dat-box-<key> --label dat.box=<key> --runtime=sysbox-runc
   worker's normal image store, following the project's README. dat doesn't build them.
   Boxes only receive copies through `preload_images`. Building inside every box would
   duplicate the build layers per cache volume.
+- **Branches can need different images.** A preload entry can name its build context:
+
+  ```yaml
+  preload_images:
+    - ssp-rabbit                          # plain: always the host's image as it is
+    - image: ssp-app
+      context: _docker/app                # build folder in the repo
+      build_args: { DOCKER_UID: "1000" }
+  ```
+
+  For an entry with a context, dat takes the run's **context tree hash**
+  (`git rev-parse HEAD:<context>`, exact and cheap) and resolves the image in this order:
+  1. The host has an image labelled `dat.context=<tree hash>`. dat preloads it and tags it
+     `<image>:latest` inside the box.
+  2. The branch didn't change the context compared with its base
+     (`git diff --quiet <base_sha> HEAD -- <context>`). dat preloads the host's
+     `<image>:latest`, as the plain form does.
+  3. The branch changed the context. dat **builds it inside the box**:
+     `docker build <context> --tag <image> --build-arg …`. The agent-edited Dockerfile only
+     ever runs in the box, and the build cache stays in that box's cache volume. A
+     branch-built image is never exported to the host store: it's untrusted.
+
+  Only branches that change a Dockerfile pay the extra space and build time. The worker
+  owner can give a rebuilt host image the label (`docker build --label
+  dat.context=$(git rev-parse HEAD:_docker/app) …`) to turn case 2 into the exact match of
+  case 1. The `dat stack images <repo>` command prints the right build commands.
+- **Cache volume hygiene:** when a box takes a lease, it removes images in the volume that
+  aren't in the current resolved set and runs `docker builder prune --keep-storage <n>`
+  (default 10 GB). Disk stays bounded when branches alternate on one volume.
 - Disk cost per repository: the host images plus `stack.max_boxes` copies, one per cache
   volume. For aym that's about 7 GB each. A pull-through registry can remove the copies
   later if disk becomes the limit.
@@ -211,6 +240,32 @@ When any repo has a `stack:`, `dat doctor` checks:
   - egress: no route out, and the proxy works;
   - the sweep leaves no root-owned or setuid files;
   - teardown removes the box and releases its lease.
+- **Unit for image resolution:** a context hash match, unchanged versus base, and a changed
+  context each pick the expected source (host label, host latest, in-box build).
+- **aym acceptance test (manual, scripted in `scripts/box-acceptance.sh`, run before
+  merging).** It needs a worker with Sysbox and aym's images built on the host. Box memory is
+  `6g`, so two boxes fit in the 50% budget of a 27 GB machine.
+  1. **Two boxes at once.** Run A uses `master`. Run B uses a branch that changes
+     `_docker/app/Dockerfile` (for example an added `LABEL` or a small package). Both run
+     `codecept run unit` and `MailingDumpCest` at the same time. They must pass with no
+     interference: separate DBs, KeyDB, Rabbit and ClickHouse, the same fixed IPs inside
+     each box, and port 80 in both.
+  2. **Image resolution.** A preloads the host's `ssp-app` (case 1 or 2), and its in-box
+     image ID equals the host's. B builds `ssp-app` inside the box (case 3), and the host's
+     image store is unchanged afterwards (same image IDs, no new tags).
+  3. **Reuse.** Tear both boxes down and recreate them:
+     - A skips the preload, because the image ID matches;
+     - B's build is a cache hit (layers reused, build in seconds);
+     - both pass again;
+     - `box_up` events record the per-phase times for cold and warm starts.
+  4. **A third run waits.** Starting a third aym run while A and B are up waits on the
+     budget or the repo's `max_boxes`, logs `box_waiting`, and starts when one box goes
+     down.
+  5. **Hygiene.** B's volume is next leased by a `master` run, which removes B's built
+     `ssp-app` from that volume. The build cache stays within `--keep-storage`.
+  6. **Host safety.** After teardown the worktrees contain no files owned by root or by
+     `600200000`, and no setuid files. There are no leftover `dat.box` containers, proxy
+     allowlist files or leases.
 - **e2e (`dat-sandbox-e2e` skill):** an e2e profile repo with a small compose stack (node
   plus redis) runs the issue track end to end.
 
