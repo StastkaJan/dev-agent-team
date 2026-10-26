@@ -2,7 +2,7 @@
 //! No database: box state lives in Docker labels, so the same code can run on a LAN worker.
 
 use crate::gates::GateResult;
-use crate::profile::{PreloadImage, Repo, Stack};
+use crate::profile::{NetworkMode, PreloadImage, Repo, Stack};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -14,6 +14,11 @@ pub const BOX_IMAGE: &str = "dat/box";
 pub const MASKED: &[&str] = &["/sys/class/thermal", "/sys/class/hwmon"];
 pub const DOCKERFILE_TAG: &str = "dat-stack:latest";
 pub const EGRESS_IMAGE: &str = "dat/egress";
+/// `proxy` boxes: allowed besides `gates::REGISTRIES` and the repo's `egress:`.
+const DOCKER_HOSTS: &[&str] = &["registry-1.docker.io", "auth.docker.io", "*.docker.com"];
+/// Box proxy keys (and so their allowlist files in data/proxy/allow) start with this; agent
+/// job keys don't, so the reaper can tell an orphaned box allowlist from a job's.
+const BOX_PROXY_KEY: &str = "box-";
 /// Docker's embedded DNS doesn't forward from internal networks, and the host's resolver is
 /// usually a private address the egress drops.
 // ponytail: fixed public resolvers; make them a `boxes:` setting if a network blocks these.
@@ -27,12 +32,13 @@ pub fn box_name(key: &str) -> String {
     format!("dat-box-{key}")
 }
 
-/// The box's own internal network: only the box and its egress container are on it.
+/// The box's own internal network: only the box and its uplink are on it, dat-proxy
+/// (`proxy`) or the box's egress container (`open`).
 pub fn box_network(key: &str) -> String {
     box_name(key)
 }
 
-/// Routes the box's traffic to the public internet (`egress_script`).
+/// `open` boxes: routes the box's traffic to the public internet (`egress_script`).
 pub fn egress_name(key: &str) -> String {
     format!("dat-egress-{key}")
 }
@@ -48,24 +54,27 @@ pub struct BoxInfo {
     pub repo: String,
     pub memory: u64,
     pub volume: String,
+    /// `dat.proxykey`: set on `proxy` boxes only, empty for `open` ones.
+    pub proxy_key: String,
     pub managed: bool,
     pub running: bool,
 }
 
 /// `docker ps -a --filter label=dat.box --format …` columns for `parse_ps`.
-pub const PS_FORMAT: &str = "{{.Label \"dat.box\"}}\t{{.Label \"dat.repo\"}}\t{{.Label \"dat.memory\"}}\t{{.Label \"dat.boxcache\"}}\t{{.Label \"dat.managed\"}}\t{{.State}}";
+pub const PS_FORMAT: &str = "{{.Label \"dat.box\"}}\t{{.Label \"dat.repo\"}}\t{{.Label \"dat.memory\"}}\t{{.Label \"dat.boxcache\"}}\t{{.Label \"dat.proxykey\"}}\t{{.Label \"dat.managed\"}}\t{{.State}}";
 
 pub fn parse_ps(out: &str) -> Vec<BoxInfo> {
     out.lines()
         .filter_map(|l| {
             let f: Vec<&str> = l.split('\t').collect();
-            (f.len() == 6 && !f[0].is_empty()).then(|| BoxInfo {
+            (f.len() == 7 && !f[0].is_empty()).then(|| BoxInfo {
                 key: f[0].into(),
                 repo: f[1].into(),
                 memory: f[2].parse().unwrap_or(0),
                 volume: f[3].into(),
-                managed: f[4] == "true",
-                running: f[5] == "running",
+                proxy_key: f[4].into(),
+                managed: f[5] == "true",
+                running: f[6] == "running",
             })
         })
         .collect()
@@ -152,7 +161,9 @@ pub struct BoxSpec<'a> {
     pub memory: u64,
     pub wt: &'a Path,
     pub volume: &'a str,
-    /// data/boxes/<key>: override.yml and docker-config.json, mounted at /dat.
+    /// `proxy` mode: the box's dat-proxy username (its allowlist). `None` in `open` mode.
+    pub proxy_key: Option<&'a str>,
+    /// data/boxes/<key>: override.yml and (proxy mode) docker-config.json, mounted at /dat.
     pub box_dir: &'a Path,
     /// (source file, path relative to the worktree)
     pub files: &'a [(PathBuf, String)],
@@ -178,6 +189,13 @@ pub fn box_run_args(s: &BoxSpec) -> Vec<String> {
         "--cpus".into(), s.stack.cpus.to_string(),
         "--pids-limit".into(), "8192".into(),
     ];
+    if let Some(key) = s.proxy_key {
+        a.extend(["--label".into(), format!("dat.proxykey={key}")]);
+        for var in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+            a.extend(["-e".into(), format!("{var}={}", proxy_url(key))]);
+        }
+        a.extend(["-e".into(), format!("NO_PROXY={}", no_proxy(&[]))]);
+    }
     a.extend(["-v".into(), format!("{}:/work", s.wt.display())]);
     a.extend(["-v".into(), format!("{}:/var/lib/docker", s.volume)]);
     for (src, rel) in s.files {
@@ -207,7 +225,7 @@ pub fn exec_args(key: &str, stack: &Stack, cmd: &str, gate: &str) -> Vec<String>
         if let Some(w) = &stack.workdir { a.extend(["-w".into(), w.clone()]); }
         a.push(stack.service.clone().unwrap_or_default());
     } else {
-        // The box's own network, like in-box builds.
+        // The box's own network, like in-box builds (the inner default bridge has no DNS for dat-proxy).
         a.extend(["docker", "run", "--rm", "--name", &gate_container(gate), "--network", "host", "-v", "/work:/work", "-w"].map(String::from));
         a.push(stack.workdir.clone().unwrap_or_else(|| "/work".into()));
         if let Some(u) = &stack.user { a.extend(["-u".into(), u.clone()]); }
@@ -251,14 +269,29 @@ pub fn restart_args(key: &str, stack: &Stack) -> Option<Vec<String>> {
     Some(a)
 }
 
+/// `proxy` boxes: dat-proxy with the box's key as username.
+pub fn proxy_url(key: &str) -> String {
+    format!("http://{key}:x@{}:3128", crate::runner::PROXY)
+}
+
+/// `localhost`, loopback and the compose services: in-stack HTTP must not go to the proxy.
+pub fn no_proxy(services: &[String]) -> String {
+    ["localhost", "127.0.0.1"].into_iter().map(String::from).chain(services.iter().cloned()).collect::<Vec<_>>().join(",")
+}
+
 /// dat-owned compose override; the project's compose file stays as the agent left it.
 /// `built`: services with a `build:` section; their RUN steps use the box's network, like
-/// the preload builds.
-pub fn override_yaml(services: &[String], built: &[String]) -> String {
+/// the preload builds (on the inner default bridge they can't resolve `dat-proxy`). `proxy`
+/// mode also keeps in-stack HTTP off the proxy (`NO_PROXY`).
+pub fn override_yaml(services: &[String], built: &[String], network: NetworkMode) -> String {
     if services.is_empty() { return "services: {}\n".into(); }
+    let env = match network {
+        NetworkMode::Proxy => { let np = no_proxy(services); format!("    environment: {{NO_PROXY: \"{np}\", no_proxy: \"{np}\"}}\n") }
+        NetworkMode::Open => String::new(),
+    };
     let mut s = String::from("services:\n");
     for svc in services {
-        s += &format!("  {svc}:\n    tmpfs: [{}]\n", MASKED.join(", "));
+        s += &format!("  {svc}:\n    tmpfs: [{}]\n{env}", MASKED.join(", "));
         if built.contains(svc) {
             s += "    build: {network: host}\n";
         }
@@ -274,7 +307,33 @@ pub fn compose_services(json: &str) -> anyhow::Result<(Vec<String>, Vec<String>)
     Ok((services.keys().cloned().collect(), built))
 }
 
-/// `docker run` arguments for a box's egress container. It starts on Docker's default bridge
+/// `proxy` boxes: Docker CLI config in the box; inner containers get the proxy, their only way out.
+pub fn docker_config(proxy: &str, no_proxy: &str) -> String {
+    serde_json::json!({"proxies": {"default": {"httpProxy": proxy, "httpsProxy": proxy, "noProxy": no_proxy}}}).to_string()
+}
+
+/// `proxy` boxes: the hosts dat-proxy lets the box reach.
+pub fn allowlist(repo: &Repo) -> Vec<String> {
+    DOCKER_HOSTS.iter().chain(crate::gates::REGISTRIES).map(|h| h.to_string()).chain(repo.egress.iter().cloned()).collect()
+}
+
+/// data/proxy/allow/<key>
+fn allowlist_path(root: &Path, proxy_key: &str) -> PathBuf {
+    root.join("data/proxy/allow").join(proxy_key)
+}
+
+/// Box allowlist files (names in data/proxy/allow) that no box claims any more. `live`: the
+/// proxy keys of existing boxes and box dirs. Agent job allowlists are never touched.
+fn orphan_allowlists(files: &[String], live: &[String]) -> Vec<String> {
+    files.iter().filter(|f| f.starts_with(BOX_PROXY_KEY) && !live.contains(f)).cloned().collect()
+}
+
+/// `dat doctor`: the egress image is needed only if some repo's boxes run `open`.
+pub fn needs_egress_image<'a>(repos: impl IntoIterator<Item = &'a Repo>) -> bool {
+    repos.into_iter().any(|r| r.stack.as_ref().is_some_and(|s| s.network == NetworkMode::Open))
+}
+
+/// `open` boxes: `docker run` arguments for a box's egress container. It starts on Docker's default bridge
 /// (its uplink); `box_net_up` then connects it to the box network.
 pub fn egress_run_args(key: &str, host_addrs: &[String]) -> Vec<String> {
     let mut a: Vec<String> = ["run", "-d", "--name"].map(String::from).to_vec();
@@ -414,7 +473,15 @@ pub const SETUID_CHECK: &str = "find /work -xdev -perm /6000 -print -quit";
 /// Chained with `&&` so the first failing step becomes the exit status.
 pub const RESET_SCRIPT: &str = "c=$(docker ps -aq) && { [ -z \"$c\" ] || docker rm -f $c >/dev/null; } && docker volume prune -af >/dev/null && docker network prune -f >/dev/null";
 
-pub type Sink = std::sync::Arc<dyn Fn(&str, Value) + Send + Sync>;
+/// `proxy` boxes: Docker writes `ndots:0` into the box's resolv.conf; inner containers inherit
+/// it, and an inner resolver with ndots set never forwards single-label names, so `dat-proxy`
+/// would not resolve there. Rewritten in place: it is a bind mount.
+pub const RESOLV_FIX: &str = "r=$(sed 's/ ndots:0//' /etc/resolv.conf) && printf '%s\\n' \"$r\" > /etc/resolv.conf";
+
+/// `proxy` boxes: the Docker CLI config dat wrote to /dat, installed for box root.
+const COPY_CONFIG: &str = "mkdir -p /root/.docker && cp /dat/docker-config.json /root/.docker/config.json";
+
+pub type Sink =std::sync::Arc<dyn Fn(&str, Value) + Send + Sync>;
 
 pub fn noop_sink() -> Sink {
     std::sync::Arc::new(|_, _| {})
@@ -437,7 +504,10 @@ pub struct Target {
 }
 
 const EXEC_TIMEOUT: Duration = Duration::from_secs(3600);
-const WAIT_LIMIT: Duration = Duration::from_secs(2 * 3600);
+/// How long a box waits for capacity, and how often it looks again. Short in unit tests, so
+/// a box test never waits hours on someone else's box.
+const WAIT_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 2 * 3600 });
+const WAIT_POLL: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 15 });
 
 fn docker(args: &[&str]) -> Result<std::process::Output> {
     Ok(std::process::Command::new("docker").args(args).output()?)
@@ -567,17 +637,47 @@ fn stderr(out: &std::process::Output) -> String {
     String::from_utf8_lossy(&out.stderr).trim().to_string()
 }
 
+/// A box's way out of its network (`box_net_up`).
+enum Uplink {
+    /// `proxy`: dat-proxy at this URL (with the box's key).
+    Proxy(String),
+    /// `open`: the egress container at this address, the box's default route.
+    Egress(String),
+}
+
+impl Uplink {
+    fn network(&self) -> NetworkMode {
+        match self { Uplink::Proxy(_) => NetworkMode::Proxy, Uplink::Egress(_) => NetworkMode::Open }
+    }
+}
+
 /// `dat-box-<key>`, internal with an isolated gateway (no host address on the bridge), with
-/// the box's egress container on it; both reused if they exist. Returns the egress
-/// container's address on that network: the box's default route.
-fn box_net_up(key: &str) -> Result<String> {
+/// the box's uplink on it: dat-proxy when the box has a proxy key, else its egress container.
+/// Both reused if they exist; the proxy is reconnected, as `ensure_network` may have
+/// recreated it.
+fn box_net_up(root: &Path, key: &str, proxy_key: Option<&str>) -> Result<Uplink> {
     let net = box_network(key);
     if !docker(&["network", "inspect", &net])?.status.success() {
         crate::runner::require_isolated_gateways()?;
-        let args = crate::runner::internal_network_args(&net, &[format!("dat.box={key}")]);
+        let mode = if proxy_key.is_some() { "proxy" } else { "open" };
+        let args = crate::runner::internal_network_args(&net, &[format!("dat.box={key}"), format!("dat.network={mode}")]);
         let out = docker(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
         anyhow::ensure!(out.status.success() || stderr(&out).contains("already exists"), "network create {net}: {}", stderr(&out));
     }
+    match proxy_key {
+        Some(k) => {
+            crate::runner::ensure_network(root)?;
+            let out = docker(&["network", "connect", &net, crate::runner::PROXY])?;
+            anyhow::ensure!(out.status.success() || stderr(&out).contains("already exists"), "connect {} to {net}: {}", crate::runner::PROXY, stderr(&out));
+            Ok(Uplink::Proxy(proxy_url(k)))
+        }
+        None => Ok(Uplink::Egress(egress_up(key, &net)?)),
+    }
+}
+
+/// The box's egress container, started if it isn't running and connected to `net`; returns
+/// its address there.
+fn egress_up(key: &str, net: &str) -> Result<String> {
     let eg = egress_name(key);
     let running = docker(&["inspect", "-f", "{{.State.Running}}", &eg])?;
     if String::from_utf8_lossy(&running.stdout).trim() != "true" {
@@ -592,7 +692,7 @@ fn box_net_up(key: &str) -> Result<String> {
         });
         anyhow::ensure!(ready, "egress {eg} did not set up its rules: {}", String::from_utf8_lossy(&docker(&["logs", &eg])?.stderr).trim());
     }
-    let out = docker(&["network", "connect", &net, &eg])?;
+    let out = docker(&["network", "connect", net, &eg])?;
     anyhow::ensure!(out.status.success() || stderr(&out).contains("already exists"), "connect {eg} to {net}: {}", stderr(&out));
     let ip = docker(&["inspect", "-f", &format!("{{{{(index .NetworkSettings.Networks \"{net}\").IPAddress}}}}"), &eg])?;
     let ip = String::from_utf8_lossy(&ip.stdout).trim().to_string();
@@ -607,9 +707,12 @@ async fn route_box(key: &str, egress_ip: &str) -> Result<()> {
     Ok(())
 }
 
+/// Removes the box network and whichever uplink the box had (either mode, either version).
 fn box_net_down(key: &str) -> Result<()> {
     let net = box_network(key);
     let gone = |e: &str| e.contains("not found") || e.contains("No such");
+    // Best effort: `network rm` below fails (active endpoints) if the proxy is still on it.
+    let _ = docker(&["network", "disconnect", "-f", &net, crate::runner::PROXY]);
     let out = docker(&["rm", "-f", &egress_name(key)])?;
     anyhow::ensure!(out.status.success() || gone(&stderr(&out)), "rm {}: {}", egress_name(key), stderr(&out));
     let out = docker(&["network", "rm", &net])?;
@@ -627,14 +730,15 @@ enum SetupErr {
 /// Every failure point of box setup. Whether the branch can cause it decides `SetupErr`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
-    Dockerd, Reset, PreloadHost, PreloadLoad, PreloadTag, PreloadBuild, Prune,
+    Dockerd, DockerConfig, ResolvConf, Reset, PreloadHost, PreloadLoad, PreloadTag, PreloadBuild, Prune,
     InBoxBuild, ComposeConfig, ComposeBuild, Prepare, ComposeUp, FinalSweep,
 }
 
 impl Step {
     fn label(self) -> &'static str {
         match self {
-            Step::Dockerd => "inner dockerd", Step::Reset => "reset inner daemon", Step::PreloadHost => "preload host", Step::PreloadLoad => "load",
+            Step::Dockerd => "inner dockerd", Step::DockerConfig => "docker config", Step::ResolvConf => "resolv.conf",
+            Step::Reset => "reset inner daemon", Step::PreloadHost => "preload host", Step::PreloadLoad => "load",
             Step::PreloadTag => "tag", Step::PreloadBuild => "build", Step::Prune => "image prune",
             Step::InBoxBuild => "docker build", Step::ComposeConfig => "compose config", Step::ComposeBuild => "compose build",
             Step::Prepare => "prepare", Step::ComposeUp => "compose up", Step::FinalSweep => "final sweep",
@@ -646,7 +750,7 @@ impl Step {
     fn branch_caused(self) -> bool {
         match self {
             Step::InBoxBuild | Step::ComposeConfig | Step::ComposeBuild | Step::Prepare | Step::ComposeUp | Step::PreloadBuild => true,
-            Step::Dockerd | Step::Reset | Step::PreloadHost | Step::PreloadLoad
+            Step::Dockerd | Step::DockerConfig | Step::ResolvConf | Step::Reset | Step::PreloadHost | Step::PreloadLoad
             | Step::PreloadTag | Step::Prune | Step::FinalSweep => false,
         }
     }
@@ -765,12 +869,14 @@ fn box_running(key: &str) -> Result<bool> {
 enum Reuse { Yes, Rebuild, WrongWorktree }
 
 /// Reuse only a box whose setup finished (`ready`) and whose last sweep was clean; one that is
-/// stopped or has no `ready` is torn down and rebuilt. A reusable box must serve this worktree.
-fn reuse_decision(running: bool, ready: bool, owner: &str, wt: &Path) -> Reuse {
+/// stopped or has no `ready` is torn down and rebuilt. A reusable box must serve this worktree,
+/// and is rebuilt if the repo's `stack.network` changed since it was made (`same_network`).
+fn reuse_decision(running: bool, ready: bool, owner: &str, wt: &Path, same_network: bool) -> Reuse {
     match (running && ready, Path::new(owner) == wt) {
         (false, _) => Reuse::Rebuild,
-        (true, true) => Reuse::Yes,
         (true, false) => Reuse::WrongWorktree,
+        (true, true) if same_network => Reuse::Yes,
+        (true, true) => Reuse::Rebuild,
     }
 }
 
@@ -781,10 +887,17 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
     let running = docker(&["inspect", "-f", "{{.State.Running}}", &name])?;
     // Reuse only a box whose setup finished and whose last sweep was clean.
     let is_running = String::from_utf8_lossy(&running.stdout).trim() == "true";
-    let owner = read_state(&box_dir(&t.root, &t.key)).map(|s| s.0).unwrap_or_default();
-    match reuse_decision(is_running, box_dir(&t.root, &t.key).join("ready").exists(), &owner, &t.wt) {
+    let stack = t.repo.stack.as_ref().context("repository has no stack")?;
+    let state = read_state(&box_dir(&t.root, &t.key));
+    let owner = state.as_ref().map(|s| s.wt.clone()).unwrap_or_default();
+    let same_network = state.as_ref().is_some_and(|s| s.network() == stack.network);
+    match reuse_decision(is_running, box_dir(&t.root, &t.key).join("ready").exists(), &owner, &t.wt, same_network) {
         Reuse::Yes => {
-            route_box(&t.key, &box_net_up(&t.key)?).await?; // the egress container may have been recreated
+            let proxy_key = state.and_then(|s| s.proxy_key);
+            // dat-proxy or the egress container may have been recreated since the last gate.
+            if let Uplink::Egress(ip) = box_net_up(&t.root, &t.key, proxy_key.as_deref())? {
+                route_box(&t.key, &ip).await?;
+            }
             return Ok(None);
         }
         Reuse::WrongWorktree => bail!("box {name} serves worktree {owner:?}, not {}; `dat stack down {}` first", t.wt.display(), t.key),
@@ -794,7 +907,6 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
         // Stopped, half-built, or a leftover dir from a failed teardown: verify and clean first.
         teardown_locked(&t.root, &t.key).await?;
     }
-    let stack = t.repo.stack.as_ref().context("repository has no stack")?;
     let worktrees = t.wt.parent().context("worktree parent")?;
     anyhow::ensure!(mount_ok(worktrees)?, "{}", MOUNT_FIX.replace("<dir>", &worktrees.display().to_string()));
     let files = match t.repo.source_path() {
@@ -808,8 +920,12 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
     let started = Instant::now();
     let mut waited = false;
     let driver = host_storage_driver()?;
+    let proxy_key = match stack.network {
+        NetworkMode::Proxy => Some(format!("{BOX_PROXY_KEY}{}", crate::runner::random_key()?)),
+        NetworkMode::Open => None,
+    };
     // Admission and `docker run` under one lock, so two runs can't lease one volume.
-    let egress_ip = loop {
+    let uplink = loop {
         std::fs::create_dir_all(t.root.join("data/boxes"))?;
         let lock = std::fs::File::create(t.root.join("data/boxes/.admit.lock"))?;
         lock.lock()?;
@@ -818,30 +934,30 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
             Admit::Wait(reason) => {
                 drop(lock);
                 if !waited { (t.sink)("box_waiting", json!({"reason": reason})); waited = true; }
-                anyhow::ensure!(started.elapsed() < WAIT_LIMIT, "no box capacity for 2 hours: {reason}");
-                tokio::time::sleep(Duration::from_secs(15)).await;
+                anyhow::ensure!(started.elapsed() < WAIT_LIMIT, "no box capacity for {} min: {reason}", WAIT_LIMIT.as_secs() / 60);
+                tokio::time::sleep(WAIT_POLL).await;
             }
             Admit::Volume(volume) => {
                 std::fs::create_dir_all(&dir)?;
                 let _ = std::fs::remove_file(dir.join("ready"));
-                write_state(&dir, &t.wt, t.managed)?;
-                let egress_ip = box_net_up(&t.key)?;
-                std::fs::write(dir.join("override.yml"), override_yaml(&[], &[]))?;
-                std::fs::write(dir.join("placeholders.json"), serde_json::to_string(&files.iter().map(|(_, r)| r).collect::<Vec<_>>())?)?;
+                // state.json first: the reaper treats an allowlist no state.json claims as orphaned.
+                write_state(&dir, &State { wt: t.wt.display().to_string(), proxy_key: proxy_key.clone(), managed: t.managed })?;
+                let uplink = box_net_up(&t.root, &t.key, proxy_key.as_deref())?;
+                write_box_files(&t.root, &dir, &t.repo, proxy_key.as_deref(), &files)?;
                 let spec = BoxSpec { key: &t.key, repo_name: &t.repo_name, stack, memory, wt: &t.wt, volume: &volume,
-                    box_dir: &dir, files: &files, managed: t.managed,
+                    proxy_key: proxy_key.as_deref(), box_dir: &dir, files: &files, managed: t.managed,
                     storage_driver: driver.as_deref() };
                 let out = docker(&box_run_args(&spec).iter().map(String::as_str).collect::<Vec<_>>())?;
                 drop(lock);
                 anyhow::ensure!(out.status.success(), "box start failed: {}", String::from_utf8_lossy(&out.stderr).trim());
-                break egress_ip;
+                break uplink;
             }
         }
     };
     let waited_secs = started.elapsed().as_secs();
     let mut phases: Vec<(String, f64)> = Vec::new();
     let mut images: Vec<Value> = Vec::new();
-    let (gate, e) = match setup_box(t, stack, &dir, &egress_ip, &mut phases, &mut images).await {
+    let (gate, e) = match setup_box(t, stack, &dir, &uplink, &mut phases, &mut images).await {
         Ok(()) => {
             (t.sink)("box_up", json!({"waited_secs": waited_secs, "phases": phases, "images": images}));
             return Ok(None);
@@ -857,7 +973,22 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
     if gate { Ok(Some(GateResult { name: "box".into(), ok: false, output })) } else { Err(e.context("box setup failed on this worker")) }
 }
 
-async fn setup_box(t: &Target, stack: &Stack, dir: &Path, egress_ip: &str, phases: &mut Vec<(String, f64)>, images: &mut Vec<Value>) -> Result<(), SetupErr> {
+/// The files dat mounts at /dat (override.yml, placeholders.json, and in `proxy` mode
+/// docker-config.json) plus, in `proxy` mode, the box's allowlist for dat-proxy.
+fn write_box_files(root: &Path, dir: &Path, repo: &Repo, proxy_key: Option<&str>, files: &[(PathBuf, String)]) -> Result<()> {
+    let network = if proxy_key.is_some() { NetworkMode::Proxy } else { NetworkMode::Open };
+    std::fs::write(dir.join("override.yml"), override_yaml(&[], &[], network))?;
+    std::fs::write(dir.join("placeholders.json"), serde_json::to_string(&files.iter().map(|(_, r)| r).collect::<Vec<_>>())?)?;
+    if let Some(k) = proxy_key {
+        std::fs::write(dir.join("docker-config.json"), docker_config(&proxy_url(k), &no_proxy(&[])))?;
+        let allow = allowlist_path(root, k);
+        std::fs::create_dir_all(allow.parent().context("allowlist dir")?)?;
+        std::fs::write(allow, allowlist(repo).join("\n"))?;
+    }
+    Ok(())
+}
+
+async fn setup_box(t: &Target, stack: &Stack, dir: &Path, uplink: &Uplink, phases: &mut Vec<(String, f64)>, images: &mut Vec<Value>) -> Result<(), SetupErr> {
     let key = &t.key;
     let mut phase = |name: &str, since: Instant| phases.push((name.into(), since.elapsed().as_secs_f64()));
     let step = |s: Step, (ok, out): (bool, String)| if ok { Ok(out) } else { Err(s.fail(anyhow::anyhow!("{} failed:\n{out}", s.label()))) };
@@ -869,7 +1000,13 @@ async fn setup_box(t: &Target, stack: &Stack, dir: &Path, egress_ip: &str, phase
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     if !ready { return Err(Step::Dockerd.fail(anyhow::anyhow!("inner dockerd did not start in 30 s"))); }
-    route_box(key, egress_ip).await?;
+    match uplink {
+        Uplink::Proxy(_) => {
+            step(Step::DockerConfig, in_box(key, COPY_CONFIG, Duration::from_secs(30)).await?)?;
+            step(Step::ResolvConf, in_box(key, RESOLV_FIX, Duration::from_secs(30)).await?)?;
+        }
+        Uplink::Egress(ip) => route_box(key, ip).await?,
+    }
     step(Step::Reset, in_box(key, RESET_SCRIPT, Duration::from_secs(300)).await?)?;
     phase("dockerd", since);
 
@@ -888,7 +1025,12 @@ async fn setup_box(t: &Target, stack: &Stack, dir: &Path, egress_ip: &str, phase
     if let Some(compose) = &stack.compose {
         let config = step(Step::ComposeConfig, in_box(key, &format!("docker compose -f {} config --format json", sh_quote(compose)), Duration::from_secs(60)).await?)?;
         let (services, built) = compose_services(&config).map_err(|e| Step::ComposeConfig.fail(e))?;
-        std::fs::write(dir.join("override.yml"), override_yaml(&services, &built))?;
+        std::fs::write(dir.join("override.yml"), override_yaml(&services, &built, uplink.network()))?;
+        if let Uplink::Proxy(proxy) = uplink {
+            // Service names bypass the proxy for inner containers too.
+            std::fs::write(dir.join("docker-config.json"), docker_config(proxy, &no_proxy(&services)))?;
+            step(Step::DockerConfig, in_box(key, COPY_CONFIG, Duration::from_secs(30)).await?)?;
+        }
         step(Step::ComposeBuild, in_box(key, &format!("docker compose --progress plain -f {} -f /dat/override.yml build", sh_quote(compose)), Duration::from_secs(3600)).await?)?;
     }
     phase("build", since);
@@ -1032,13 +1174,34 @@ fn remove_placeholders(wt: &Path, rels: &[String]) {
 
 /// What teardown needs to finish after the container is gone; lives in the box dir until the
 /// worktree has verified clean.
-fn write_state(dir: &Path, wt: &Path, managed: bool) -> Result<()> {
-    Ok(std::fs::write(dir.join("state.json"), json!({"wt": wt.display().to_string(), "managed": managed}).to_string())?)
+#[derive(Debug, Clone, PartialEq)]
+struct State {
+    wt: String,
+    /// `proxy` boxes only; the key names the box's allowlist file.
+    proxy_key: Option<String>,
+    managed: bool,
 }
 
-fn read_state(dir: &Path) -> Option<(String, bool)> {
+impl State {
+    /// The mode the box was made with: a proxy key means `proxy`.
+    fn network(&self) -> NetworkMode {
+        if self.proxy_key.is_some() { NetworkMode::Proxy } else { NetworkMode::Open }
+    }
+}
+
+fn write_state(dir: &Path, s: &State) -> Result<()> {
+    let mut v = json!({"wt": s.wt, "managed": s.managed});
+    if let Some(k) = &s.proxy_key { v["proxy_key"] = json!(k); }
+    Ok(std::fs::write(dir.join("state.json"), v.to_string())?)
+}
+
+fn read_state(dir: &Path) -> Option<State> {
     let v: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("state.json")).ok()?).ok()?;
-    Some((v["wt"].as_str()?.to_string(), v["managed"].as_bool().unwrap_or(false)))
+    Some(State {
+        wt: v["wt"].as_str()?.to_string(),
+        proxy_key: v["proxy_key"].as_str().filter(|k| !k.is_empty()).map(String::from),
+        managed: v["managed"].as_bool().unwrap_or(false),
+    })
 }
 
 /// Teardown under the key lock (waits for a run using the box to finish its command).
@@ -1083,10 +1246,15 @@ async fn teardown_locked(root: &Path, key: &str) -> Result<()> {
     }
     let (uid, gid) = ids()?;
     let state = read_state(&dir);
-    let mut wt = state.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+    let mut wt = state.as_ref().map(|s| s.wt.clone()).unwrap_or_default();
+    // `proxy` boxes (either version) have a key; `open` and egress-era boxes have none.
+    let mut proxy_key = state.as_ref().and_then(|s| s.proxy_key.clone()).unwrap_or_default();
     if let Some(info) = &info {
         if wt.is_empty() {
             wt = String::from_utf8_lossy(&docker(&["inspect", "-f", "{{range .Mounts}}{{if eq .Destination \"/work\"}}{{.Source}}{{end}}{{end}}", &box_name(key)])?.stdout).trim().to_string();
+        }
+        if proxy_key.is_empty() {
+            proxy_key = info.proxy_key.clone();
         }
         let mut usable = info.running;
         if !info.running {
@@ -1141,6 +1309,10 @@ async fn teardown_locked(root: &Path, key: &str) -> Result<()> {
             bail!("worktree {wt} still has root-owned or setuid files after teardown of {key}: {bad}");
         }
     }
+    // The key is a file name; dat-proxy itself only accepts these characters.
+    if !proxy_key.is_empty() && proxy_key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        let _ = std::fs::remove_file(allowlist_path(root, &proxy_key));
+    }
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
@@ -1193,7 +1365,7 @@ where F: Fn(String) -> Fut, Fut: std::future::Future<Output = Result<()>> {
         for e in entries.flatten() {
             let key = e.file_name().to_string_lossy().into_owned();
             if key.starts_with('.') || key.ends_with(".lock") || !e.path().is_dir() || boxes.iter().any(|b| b.key == key) { continue; }
-            if read_state(&e.path()).is_some_and(|s| s.1) && !keep(&key) { candidates.push(key); }
+            if read_state(&e.path()).is_some_and(|s| s.managed) && !keep(&key) { candidates.push(key); }
         }
     }
     for key in candidates {
@@ -1217,7 +1389,8 @@ where F: Fn(String) -> Fut, Fut: std::future::Future<Output = Result<()>> {
 
 /// Removes every managed box whose run no longer needs one (`keep` says which runs do).
 /// Also finishes teardowns that removed the container but left the box dir (worktree was dirty),
-/// and removes box networks nothing owns any more. Skips boxes a run holds the lock for.
+/// and removes box networks, egress containers and box allowlists nothing owns any more.
+/// Skips boxes a run holds the lock for.
 pub async fn reap(root: &Path, keep: impl Fn(&str) -> bool) -> Result<(Vec<String>, Vec<ReapFailure>)> {
     let boxes = list()?;
     let (removed, mut failed) = reap_with(root, &boxes, keep, unix_now(), |key| async move { teardown_locked(root, &key).await }).await;
@@ -1235,7 +1408,24 @@ pub async fn reap(root: &Path, keep: impl Fn(&str) -> bool) -> Result<(Vec<Strin
             }
         }
     }
+    reap_allowlists(root)?;
     Ok((removed, failed))
+}
+
+/// Removes `proxy` box allowlists no box claims (a teardown killed midway). File names are read
+/// before the live keys: a box writes state.json before its allowlist, so a new box's file is
+/// always claimed.
+fn reap_allowlists(root: &Path) -> Result<()> {
+    let Ok(entries) = std::fs::read_dir(root.join("data/proxy/allow")) else { return Ok(()) };
+    let files: Vec<String> = entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    let mut live: Vec<String> = list()?.into_iter().map(|b| b.proxy_key).collect();
+    if let Ok(dirs) = std::fs::read_dir(root.join("data/boxes")) {
+        live.extend(dirs.flatten().filter_map(|d| read_state(&d.path())?.proxy_key));
+    }
+    for f in orphan_allowlists(&files, &live) {
+        let _ = std::fs::remove_file(allowlist_path(root, &f));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1260,10 +1450,26 @@ mod tests {
     fn box_run_args_are_locked_down() {
         let repo = compose_repo();
         let files = vec![(PathBuf::from("/src/.env"), ".env".to_string())];
-        let spec = BoxSpec { key: "AYM-1", repo_name: "aym", stack: repo.stack.as_ref().unwrap(), memory: 10 << 30,
-            wt: Path::new("/wt/AYM-1"), volume: "dat-boxcache-aym-0", box_dir: Path::new("/root/data/boxes/AYM-1"), files: &files, managed: true,
+        let open = BoxSpec { key: "AYM-1", repo_name: "aym", stack: repo.stack.as_ref().unwrap(), memory: 10 << 30,
+            wt: Path::new("/wt/AYM-1"), volume: "dat-boxcache-aym-0", proxy_key: None, box_dir: Path::new("/root/data/boxes/AYM-1"), files: &files, managed: true,
             storage_driver: Some("overlay2") };
-        let a = box_run_args(&spec).join(" ");
+        let proxied = BoxSpec { proxy_key: Some("box-k123"), ..open };
+        for spec in [&open, &proxied] {
+            locked_down(spec);
+        }
+        // Open mode: no proxy at all.
+        let a = box_run_args(&open).join(" ");
+        assert!(!a.contains("PROXY") && !a.contains("proxykey") && !a.contains("dat-proxy"), "{a}");
+        // Proxy mode: the proxy env with the box's key, and the key label for teardown.
+        let a = box_run_args(&proxied).join(" ");
+        for want in ["--label dat.proxykey=box-k123", "-e HTTPS_PROXY=http://box-k123:x@dat-proxy:3128", "-e https_proxy=http://box-k123:x@dat-proxy:3128",
+            "-e HTTP_PROXY=http://box-k123:x@dat-proxy:3128", "-e http_proxy=http://box-k123:x@dat-proxy:3128", "-e NO_PROXY=localhost,127.0.0.1"] {
+            assert!(a.contains(want), "missing {want:?} in {a}");
+        }
+    }
+
+    fn locked_down(spec: &BoxSpec) {
+        let a = box_run_args(spec).join(" ");
         assert!(a.ends_with("--host=unix:///var/run/docker.sock --storage-driver=overlay2"), "{a}");
         for want in ["--runtime=sysbox-runc", "--network dat-box-AYM-1", "--label dat.box=AYM-1", "--label dat.repo=aym",
             "--label dat.memory=10737418240", "--label dat.boxcache=dat-boxcache-aym-0", "--label dat.managed=true",
@@ -1273,11 +1479,11 @@ mod tests {
             assert!(a.contains(want), "missing {want:?} in {a}");
         }
         for banned in ["--privileged", "docker.sock:", "-p ", "--publish", "--cap-add", "--device", "--security-opt", "--userns=host",
-            "--network host", "tcp://", "dat-agents", "PROXY"] {
+            "--network host", "tcp://", "dat-agents"] {
             assert!(!a.contains(banned), "{banned:?} in {a}");
         }
         // Whatever the spelling, the box never joins the host network (exec_args does, inside the box).
-        let args = box_run_args(&spec);
+        let args = box_run_args(spec);
         assert!(args.windows(2).all(|w| !(w[0] == "--network" && w[1] == "host")) && !args.iter().any(|x| x == "--net=host" || x == "--network=host"), "{args:?}");
     }
 
@@ -1319,12 +1525,68 @@ mod tests {
 
     #[test]
     fn override_masks_sysfs_for_every_service() {
-        assert_eq!(override_yaml(&["app".into(), "ch-1".into()], &[]),
+        use NetworkMode::*;
+        assert_eq!(override_yaml(&["app".into(), "ch-1".into()], &[], Open),
             "services:\n  app:\n    tmpfs: [/sys/class/thermal, /sys/class/hwmon]\n  ch-1:\n    tmpfs: [/sys/class/thermal, /sys/class/hwmon]\n");
-        assert_eq!(override_yaml(&[], &[]), "services: {}\n");
-        let parsed: serde_yaml::Value = serde_yaml::from_str(&override_yaml(&["app".into(), "db".into()], &["app".into()])).unwrap();
-        assert_eq!(parsed["services"]["app"]["build"]["network"], "host");
-        assert!(parsed["services"]["db"].get("build").is_none());
+        let env = "    environment: {NO_PROXY: \"localhost,127.0.0.1,app,ch-1\", no_proxy: \"localhost,127.0.0.1,app,ch-1\"}\n";
+        assert_eq!(override_yaml(&["app".into(), "ch-1".into()], &[], Proxy),
+            format!("services:\n  app:\n    tmpfs: [/sys/class/thermal, /sys/class/hwmon]\n{env}  ch-1:\n    tmpfs: [/sys/class/thermal, /sys/class/hwmon]\n{env}"));
+        for mode in [Proxy, Open] {
+            assert_eq!(override_yaml(&[], &[], mode), "services: {}\n");
+            let parsed: serde_yaml::Value = serde_yaml::from_str(&override_yaml(&["app".into(), "db".into()], &["app".into()], mode)).unwrap();
+            // RUN steps use the box's network: on the inner default bridge they can't resolve dat-proxy.
+            assert_eq!(parsed["services"]["app"]["build"]["network"], "host");
+            assert!(parsed["services"]["db"].get("build").is_none());
+            let np = &parsed["services"]["app"]["environment"]["no_proxy"];
+            match mode {
+                Proxy => assert_eq!(np, "localhost,127.0.0.1,app,db"),
+                Open => assert!(parsed["services"]["app"].get("environment").is_none(), "{parsed:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn proxy_config_and_allowlist() {
+        let c: serde_json::Value = serde_json::from_str(&docker_config(&proxy_url("box-k"), &no_proxy(&["redis".into()]))).unwrap();
+        assert_eq!(c["proxies"]["default"]["httpsProxy"], "http://box-k:x@dat-proxy:3128");
+        assert_eq!(c["proxies"]["default"]["noProxy"], "localhost,127.0.0.1,redis");
+        assert_eq!(no_proxy(&[]), "localhost,127.0.0.1");
+        let hosts = allowlist(&compose_repo());
+        for h in ["registry-1.docker.io", "auth.docker.io", "*.docker.com", "registry.npmjs.org", "repo.packagist.org"] {
+            assert!(hosts.iter().any(|x| x == h), "{h}");
+        }
+        // Only box allowlists nobody claims; agent job allowlists (no prefix) stay.
+        let files = ["box-a", "box-b", "0123abcd", "box-c"].map(String::from);
+        assert_eq!(orphan_allowlists(&files, &["box-b".into(), "".into()]), ["box-a", "box-c"]);
+    }
+
+    #[test]
+    fn box_files_and_allowlist_only_in_proxy_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, dir) = (tmp.path(), tmp.path().join("data/boxes/K-1"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = vec![(PathBuf::from("/src/.env"), ".env".to_string())];
+        write_box_files(root, &dir, &compose_repo(), None, &files).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("override.yml")).unwrap(), "services: {}\n");
+        assert_eq!(std::fs::read_to_string(dir.join("placeholders.json")).unwrap(), "[\".env\"]");
+        assert!(!dir.join("docker-config.json").exists(), "open mode wrote a proxy config");
+        assert!(!root.join("data/proxy/allow").exists(), "open mode wrote an allowlist");
+
+        write_box_files(root, &dir, &compose_repo(), Some("box-k1"), &files).unwrap();
+        let allow = std::fs::read_to_string(root.join("data/proxy/allow/box-k1")).unwrap();
+        assert_eq!(allow, allowlist(&compose_repo()).join("\n"));
+        assert!(allow.lines().any(|h| h == "repo.packagist.org"), "the repo's egress: is on the box allowlist");
+        let c: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("docker-config.json")).unwrap()).unwrap();
+        assert_eq!(c["proxies"]["default"]["httpProxy"], "http://box-k1:x@dat-proxy:3128");
+    }
+
+    #[test]
+    fn doctor_wants_the_egress_image_only_for_open_boxes() {
+        let proxied = compose_repo();
+        let open: Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: D, network: open}").unwrap();
+        let plain: Repo = serde_yaml::from_str("vcs: local").unwrap();
+        assert!(!needs_egress_image([&proxied, &plain]));
+        assert!(needs_egress_image([&proxied, &open]));
     }
 
     #[test]
@@ -1353,16 +1615,17 @@ mod tests {
     }
 
     fn info(key: &str, repo: &str, gib: u64, volume: &str) -> BoxInfo {
-        BoxInfo { key: key.into(), repo: repo.into(), memory: gib << 30, volume: volume.into(), managed: true, running: true }
+        BoxInfo { key: key.into(), repo: repo.into(), memory: gib << 30, volume: volume.into(), proxy_key: String::new(), managed: true, running: true }
     }
 
     #[test]
     fn parse_ps_reads_labels() {
-        let out = "AYM-1\taym\t10737418240\tdat-boxcache-aym-0\ttrue\trunning\nX-2\tcalc\t1024\tdat-boxcache-calc-0\tfalse\texited\n";
+        // An open box has no proxy key label: the column is empty.
+        let out = "AYM-1\taym\t10737418240\tdat-boxcache-aym-0\t\ttrue\trunning\nX-2\tcalc\t1024\tdat-boxcache-calc-0\tbox-k2\tfalse\texited\n";
         let b = parse_ps(out);
         assert_eq!(b.len(), 2);
         assert_eq!(b[0], info("AYM-1", "aym", 10, "dat-boxcache-aym-0"));
-        assert!(!b[1].running && !b[1].managed);
+        assert!(!b[1].running && !b[1].managed && b[1].proxy_key == "box-k2");
     }
 
     #[test]
@@ -1493,7 +1756,7 @@ mod tests {
     #[test]
     fn setup_failures_split_into_worker_and_branch() {
         use Step::*;
-        let worker = [Dockerd, Reset, PreloadHost, PreloadLoad, PreloadTag, Prune, FinalSweep];
+        let worker = [Dockerd, DockerConfig, ResolvConf, Reset, PreloadHost, PreloadLoad, PreloadTag, Prune, FinalSweep];
         let branch = [InBoxBuild, ComposeConfig, ComposeBuild, Prepare, ComposeUp, PreloadBuild];
         for s in worker {
             assert!(matches!(s.fail(anyhow::anyhow!("x")), SetupErr::Infra(_)), "{s:?} is the worker's doing: it must escalate as Infra");
@@ -1501,20 +1764,21 @@ mod tests {
         for s in branch {
             assert!(matches!(s.fail(anyhow::anyhow!("x")), SetupErr::Gate(_)), "{s:?} may be the branch's doing: it must reach the agent as gate `box`");
         }
-        assert_eq!(worker.len() + branch.len(), 13, "this test's lists must cover every Step (add the new one to worker or branch)");
+        assert_eq!(worker.len() + branch.len(), 15, "this test's lists must cover every Step (add the new one to worker or branch)");
     }
 
     #[test]
     fn a_box_is_reused_only_when_running_ready_and_on_this_worktree() {
         let wt = Path::new("/wt/K-1");
-        assert_eq!(reuse_decision(true, true, "/wt/K-1", wt), Reuse::Yes);
-        assert_eq!(reuse_decision(true, true, "/wt/other", wt), Reuse::WrongWorktree);
-        assert_eq!(reuse_decision(true, true, "", wt), Reuse::WrongWorktree, "no state.json: unknown owner");
+        assert_eq!(reuse_decision(true, true, "/wt/K-1", wt, true), Reuse::Yes);
+        assert_eq!(reuse_decision(true, true, "/wt/K-1", wt, false), Reuse::Rebuild, "stack.network changed: rebuild in the new mode");
+        assert_eq!(reuse_decision(true, true, "/wt/other", wt, true), Reuse::WrongWorktree);
+        assert_eq!(reuse_decision(true, true, "", wt, false), Reuse::WrongWorktree, "no state.json: unknown owner");
         // Not ready (half-built, or a dirty sweep dropped the marker) or stopped: rebuild, whoever owns it.
         for owner in ["/wt/K-1", "/wt/other", ""] {
-            assert_eq!(reuse_decision(true, false, owner, wt), Reuse::Rebuild, "running, no ready, owner {owner:?}");
-            assert_eq!(reuse_decision(false, true, owner, wt), Reuse::Rebuild, "stopped, owner {owner:?}");
-            assert_eq!(reuse_decision(false, false, owner, wt), Reuse::Rebuild);
+            assert_eq!(reuse_decision(true, false, owner, wt, true), Reuse::Rebuild, "running, no ready, owner {owner:?}");
+            assert_eq!(reuse_decision(false, true, owner, wt, true), Reuse::Rebuild, "stopped, owner {owner:?}");
+            assert_eq!(reuse_decision(false, false, owner, wt, true), Reuse::Rebuild);
         }
     }
 
@@ -1531,7 +1795,7 @@ mod tests {
     fn state_dir(root: &Path, key: &str, managed: bool) {
         let dir = root.join("data/boxes").join(key);
         std::fs::create_dir_all(&dir).unwrap();
-        write_state(&dir, Path::new("/wt"), managed).unwrap();
+        write_state(&dir, &State { wt: "/wt".into(), proxy_key: None, managed }).unwrap();
     }
 
     #[tokio::test]
@@ -1695,8 +1959,19 @@ mod tests {
     fn state_json_round_trips() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(read_state(dir.path()), None);
-        write_state(dir.path(), Path::new("/tmp/wt/STK-1"), true).unwrap();
-        assert_eq!(read_state(dir.path()), Some(("/tmp/wt/STK-1".into(), true)));
+        for proxy_key in [Some("box-abc".to_string()), None] {
+            let s = State { wt: "/tmp/wt/STK-1".into(), proxy_key: proxy_key.clone(), managed: true };
+            write_state(dir.path(), &s).unwrap();
+            assert_eq!(read_state(dir.path()), Some(s.clone()));
+            let raw = std::fs::read_to_string(dir.path().join("state.json")).unwrap();
+            assert_eq!(raw.contains("proxy_key"), proxy_key.is_some(), "{raw}");
+            assert_eq!(s.network(), if proxy_key.is_some() { NetworkMode::Proxy } else { NetworkMode::Open });
+        }
+        // Pre-egress boxes wrote a key, egress-era ones none: both read back.
+        std::fs::write(dir.path().join("state.json"), r#"{"wt":"/w","proxy_key":"abc","managed":true}"#).unwrap();
+        assert_eq!(read_state(dir.path()).unwrap().proxy_key.as_deref(), Some("abc"));
+        std::fs::write(dir.path().join("state.json"), r#"{"wt":"/w","managed":false}"#).unwrap();
+        assert_eq!(read_state(dir.path()).unwrap().network(), NetworkMode::Open);
     }
 
     fn box_tests_enabled() -> bool {
@@ -1707,20 +1982,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn box_runs_compose_gates_isolated_and_cleans_up() {
+    async fn proxy_box_runs_compose_gates_isolated_and_cleans_up() {
+        box_runs_compose_gates_isolated_and_cleans_up(NetworkMode::Proxy, "STK-P1").await;
+    }
+
+    #[tokio::test]
+    async fn open_box_runs_compose_gates_isolated_and_cleans_up() {
+        box_runs_compose_gates_isolated_and_cleans_up(NetworkMode::Open, "STK-O1").await;
+    }
+
+    /// Test boxes: small, with a budget that leaves room for both modes' tests at once.
+    const TEST_BOX_MEMORY: &str = "768m";
+    const TEST_BUDGET: &str = "8g";
+    const TEST_MAX: usize = 4;
+
+    /// Admission counts every box on the machine. Fail now, with the holders, rather than
+    /// wait on boxes this test didn't make (`WAIT_LIMIT` is short in tests, too).
+    fn require_capacity(t: &Target) {
+        let others: Vec<BoxInfo> = list().unwrap().into_iter().filter(|b| !b.key.starts_with("STK-")).collect();
+        let stack = t.repo.stack.as_ref().unwrap();
+        // Room for this box and the other mode's test box.
+        let need = crate::profile::parse_bytes(&stack.memory).unwrap() * 2;
+        let l = limits(&t.boxes).unwrap();
+        let used: u64 = others.iter().map(|b| b.memory).sum();
+        assert!(others.len() + 2 <= l.max && used + need <= l.budget,
+            "other boxes hold the budget ({}); `dat stack down` them or retry later: {:?}",
+            budget_line(&others, &l), others.iter().map(|b| b.key.as_str()).collect::<Vec<_>>());
+    }
+
+    async fn box_runs_compose_gates_isolated_and_cleans_up(mode: NetworkMode, key: &str) {
         if !box_tests_enabled() { eprintln!("skipped: set DAT_BOX_TESTS=1 with sysbox and dat/box"); return; }
-        // Box dirs and locks live under the checkout's data/boxes.
+        // Box dirs and locks live under the checkout's data/boxes; in proxy mode the shared
+        // dat-proxy reads allowlists from the checkout's data/proxy/allow.
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
         let tmp = tempfile::tempdir().unwrap(); // /tmp is nosuid,nodev on Fedora/Ubuntu
-        let wt = tmp.path().join("STK-1");
+        let wt = tmp.path().join(key);
         std::fs::create_dir(&wt).unwrap();
         std::fs::copy(root.join("crates/dat/tests/fixtures/stack/docker-compose.yml"), wt.join("docker-compose.yml")).unwrap();
-        let repo: Repo = serde_yaml::from_str("vcs: local\nstack: {compose: docker-compose.yml, service: app, memory: 1g, cpus: 1}").unwrap();
+        let network = match mode { NetworkMode::Proxy => "proxy", NetworkMode::Open => "open" };
+        let repo: Repo = serde_yaml::from_str(&format!(
+            "vcs: local\nstack: {{compose: docker-compose.yml, service: app, memory: {TEST_BOX_MEMORY}, cpus: 1, network: {network}}}")).unwrap();
         let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let seen = events.clone();
-        let t = Target { root: root.clone(), key: "STK-1".into(), repo_name: "stk".into(), repo, wt: wt.clone(), base_sha: None,
-            boxes: crate::profile::Boxes { memory_budget: Some("4g".into()), max: 2 }, managed: false,
+        // A repo of its own per mode: the two tests never compete for cache volumes.
+        let t = Target { root: root.clone(), key: key.into(), repo_name: format!("stk-{network}"), repo, wt: wt.clone(), base_sha: None,
+            boxes: crate::profile::Boxes { memory_budget: Some(TEST_BUDGET.into()), max: TEST_MAX }, managed: false,
             sink: std::sync::Arc::new(move |kind, _| seen.lock().unwrap().push(kind.to_string())) };
+        require_capacity(&t);
 
         let r = exec(&t, "test", "echo PING | nc -w 2 redis 6379 | grep -q PONG && echo reachable").await.unwrap();
         assert!(r.ok && r.output.contains("reachable"), "{}", r.output);
@@ -1733,31 +2041,55 @@ mod tests {
         let r = exec(&t, "ps", "ps | grep '[s]leep 299'; true").await.unwrap();
         assert!(!r.output.contains("sleep 299"), "timed-out gate still running: {}", r.output);
 
-        // Inner containers reach the public internet by name, on any port, with no proxy set.
-        let r = exec(&t, "egress", "env | grep -i _proxy=; nc -w 5 github.com 443 </dev/null && nc -w 5 github.com 22 </dev/null && echo OUT").await.unwrap();
-        assert!(r.output.contains("OUT") && !r.output.to_lowercase().contains("_proxy="), "{}", r.output);
+        match mode {
+            NetworkMode::Proxy => {
+                let r = exec(&t, "egress", "nc -w 5 1.1.1.1 443 </dev/null").await.unwrap();
+                assert!(!r.ok, "inner container reached the internet directly: {}", r.output);
+
+                // Inner containers get the proxy, and service names bypass it.
+                let r = exec(&t, "env", "env | grep -i _proxy=").await.unwrap();
+                assert!(r.ok && r.output.contains("HTTPS_PROXY=http://box-") && r.output.contains("@dat-proxy:3128"), "{}", r.output);
+                assert!(r.output.lines().any(|l| l.starts_with("NO_PROXY=") && l.split(',').any(|h| h == "redis")), "{}", r.output);
+
+                // An inner container reaches an allowed host through dat-proxy (busybox wget can't
+                // CONNECT, so speak it by hand); a host off the allowlist is refused.
+                let connect = |host: &str| format!("a=$(printf %s \"${{HTTPS_PROXY#http://}}\" | cut -d@ -f1 | base64) && \
+                    printf 'CONNECT {host}:443 HTTP/1.1\\r\\nHost: {host}:443\\r\\nProxy-Authorization: Basic %s\\r\\n\\r\\n' \"$a\" | nc -w 5 dat-proxy 3128 | head -1");
+                let r = exec(&t, "allowed", &connect("registry-1.docker.io")).await.unwrap();
+                assert!(r.output.contains("200 Connection Established"), "allowed fetch failed: {}", r.output);
+                let r = exec(&t, "denied", &connect("example.com")).await.unwrap();
+                assert!(r.output.contains("403"), "off-allowlist host not refused: {}", r.output);
+                let gone = std::process::Command::new("docker").args(["inspect", &egress_name(key)]).output().unwrap();
+                assert!(!gone.status.success(), "a proxy box got an egress container");
+            }
+            NetworkMode::Open => {
+                // Inner containers reach the public internet by name, on any port, with no proxy set.
+                let r = exec(&t, "egress", "env | grep -i _proxy=; nc -w 5 github.com 443 </dev/null && nc -w 5 github.com 22 </dev/null && echo OUT").await.unwrap();
+                assert!(r.output.contains("OUT") && !r.output.to_lowercase().contains("_proxy="), "{}", r.output);
+            }
+        }
 
         // The box has its own network: a peer on dat-agents is out of reach.
-        struct Peer;
+        struct Peer(String);
         impl Drop for Peer {
-            fn drop(&mut self) { let _ = std::process::Command::new("docker").args(["rm", "-f", "dat-boxtest-peer"]).output(); }
+            fn drop(&mut self) { let _ = std::process::Command::new("docker").args(["rm", "-f", &self.0]).output(); }
         }
-        let _peer = Peer;
-        let up = std::process::Command::new("docker").args(["run", "-d", "--name", "dat-boxtest-peer", "--network", crate::runner::NETWORK,
+        let peer = Peer(format!("dat-boxtest-peer-{}", key.to_lowercase()));
+        let up = std::process::Command::new("docker").args(["run", "-d", "--name", &peer.0, "--network", crate::runner::NETWORK,
             "busybox:1.36", "nc", "-lk", "-p", "8080", "-e", "true"]).output().unwrap();
         assert!(up.status.success(), "{}", String::from_utf8_lossy(&up.stderr));
         let ip = String::from_utf8(std::process::Command::new("docker")
-            .args(["inspect", "-f", "{{(index .NetworkSettings.Networks \"dat-agents\").IPAddress}}", "dat-boxtest-peer"]).output().unwrap().stdout).unwrap();
+            .args(["inspect", "-f", "{{(index .NetworkSettings.Networks \"dat-agents\").IPAddress}}", &peer.0]).output().unwrap().stdout).unwrap();
         let ip = ip.trim();
         let control = std::process::Command::new("docker").args(["run", "--rm", "--network", crate::runner::NETWORK, "busybox:1.36",
             "nc", "-w", "3", ip, "8080"]).stdin(std::process::Stdio::null()).output().unwrap();
         assert!(control.status.success(), "control: the peer is not reachable on dat-agents at all");
         let r = exec(&t, "peer", &format!("nc -w 3 {ip} 8080 </dev/null")).await.unwrap();
         assert!(!r.ok, "box reached a dat-agents peer: {}", r.output);
-        let nets = std::process::Command::new("docker").args(["inspect", "-f", "{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}", &box_name("STK-1")]).output().unwrap();
-        assert_eq!(String::from_utf8_lossy(&nets.stdout).trim(), box_network("STK-1"));
+        let nets = std::process::Command::new("docker").args(["inspect", "-f", "{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}", &box_name(key)]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&nets.stdout).trim(), box_network(key));
 
-        host_services_out_of_reach(&t).await;
+        host_services_out_of_reach(&t, mode).await;
 
         let r = exec(&t, "plant", "cp /bin/busybox /work/planted && chmod 4755 /work/planted").await.unwrap();
         assert!(r.ok, "{}", r.output);
@@ -1769,45 +2101,55 @@ mod tests {
         // A5: a root-only dir a running service made between gates breaks host git; sweep_now
         // fixes it, unless an exec holds the key lock (that exec sweeps when it finishes).
         let planted = std::process::Command::new("docker")
-            .args(["exec", &box_name("STK-1"), "sh", "-c", "mkdir -p /work/svc/cache && touch /work/svc/cache/x && chmod 700 /work/svc"]).output().unwrap();
+            .args(["exec", &box_name(key), "sh", "-c", "mkdir -p /work/svc/cache && touch /work/svc/cache/x && chmod 700 /work/svc"]).output().unwrap();
         assert!(planted.status.success());
         assert!(host_dirty(&wt, unsafe_uid()).unwrap().is_some());
-        let held = lock_file(&root, "STK-1").unwrap();
+        let held = lock_file(&root, key).unwrap();
         held.lock().unwrap();
-        sweep_now(&root, "STK-1", &t.sink).await.unwrap();
+        sweep_now(&root, key, &t.sink).await.unwrap();
         assert!(host_dirty(&wt, unsafe_uid()).unwrap().is_some(), "swept while the key lock was held");
         drop(held);
-        sweep_now(&root, "STK-1", &t.sink).await.unwrap();
+        sweep_now(&root, key, &t.sink).await.unwrap();
         assert_eq!(host_dirty(&wt, unsafe_uid()).unwrap(), None);
         sweep_now(&root, "NO-SUCH-BOX", &t.sink).await.unwrap();
 
         // A file planted behind exec's back (no sweep ran) must still end up host-owned, no setuid.
         let planted = std::process::Command::new("docker")
-            .args(["exec", &box_name("STK-1"), "sh", "-c", "cp /bin/busybox /work/late && chmod 4755 /work/late"]).output().unwrap();
+            .args(["exec", &box_name(key), "sh", "-c", "cp /bin/busybox /work/late && chmod 4755 /work/late"]).output().unwrap();
         assert!(planted.status.success());
         assert!(host_dirty(&wt, unsafe_uid()).unwrap().is_some());
-        teardown(&root, "STK-1").await.unwrap();
+        let allow_file = || list().unwrap().into_iter().find(|b| b.key == key).map(|b| b.proxy_key).filter(|k| !k.is_empty())
+            .map(|k| root.join("data/proxy/allow").join(k));
+        let allow = allow_file();
+        match mode {
+            NetworkMode::Proxy => assert!(allow.as_ref().is_some_and(|p| p.exists()), "proxy box without its allowlist: {allow:?}"),
+            NetworkMode::Open => assert!(allow.is_none(), "open box has a proxy key: {allow:?}"),
+        }
+        teardown(&root, key).await.unwrap();
         let m = std::fs::metadata(wt.join("late")).unwrap();
         assert_eq!(m.uid(), unsafe_uid());
         assert_eq!(m.mode() & 0o6000, 0, "setuid survived teardown");
-        assert!(!list().unwrap().iter().any(|b| b.key == "STK-1"));
-        assert!(!root.join("data/boxes/STK-1").exists());
-        let net_gone = || !std::process::Command::new("docker").args(["network", "inspect", &box_network("STK-1")]).output().unwrap().status.success();
+        assert!(allow.as_ref().is_none_or(|p| !p.exists()), "allowlist left behind");
+        assert!(!list().unwrap().iter().any(|b| b.key == key));
+        assert!(!root.join("data/boxes").join(key).exists());
+        let net_gone = || !std::process::Command::new("docker").args(["network", "inspect", &box_network(key)]).output().unwrap().status.success();
         assert!(net_gone(), "box network left behind");
-        let egress_gone = || !std::process::Command::new("docker").args(["inspect", &egress_name("STK-1")]).output().unwrap().status.success();
+        let egress_gone = || !std::process::Command::new("docker").args(["inspect", &egress_name(key)]).output().unwrap().status.success();
         assert!(egress_gone(), "egress container left behind");
 
         // Container gone (as after a teardown whose host check failed) but state.json kept:
         // a retry must still run the host check and the fixer, then clean up.
         let r = exec(&t, "again", "true").await.unwrap();
         assert!(r.ok, "{}", r.output);
-        assert!(std::process::Command::new("docker").args(["rm", "-f", &box_name("STK-1")]).output().unwrap().status.success());
+        let allow = allow_file();
+        assert!(std::process::Command::new("docker").args(["rm", "-f", &box_name(key)]).output().unwrap().status.success());
         std::fs::write(wt.join("orphan"), "x").unwrap();
         std::fs::set_permissions(wt.join("orphan"), std::os::unix::fs::PermissionsExt::from_mode(0o4755)).unwrap();
-        assert!(root.join("data/boxes/STK-1/state.json").exists());
-        teardown(&root, "STK-1").await.unwrap();
+        assert!(root.join("data/boxes").join(key).join("state.json").exists());
+        teardown(&root, key).await.unwrap();
         assert_eq!(std::fs::metadata(wt.join("orphan")).unwrap().mode() & 0o6000, 0, "fixer did not clear setuid");
-        assert!(!root.join("data/boxes/STK-1").exists());
+        assert!(allow.as_ref().is_none_or(|p| !p.exists()), "allowlist left behind after a retry (key from state.json)");
+        assert!(!root.join("data/boxes").join(key).exists());
         assert!(net_gone() && egress_gone(), "box network or egress left behind after a retry");
     }
 
@@ -1817,8 +2159,12 @@ mod tests {
 
     /// A1/A2: the networks have isolated gateways, and a service the host listens on (0.0.0.0)
     /// is out of reach through docker0's gateway and the LAN address, from an inner container,
-    /// from box root (through its egress or with an on-link default route), and from dat-agents.
-    async fn host_services_out_of_reach(t: &Target) {
+    /// from box root (through its uplink or with an on-link default route), and from dat-agents.
+    /// Proxy mode: dat-proxy doesn't forward packets and stays reachable from both networks.
+    async fn host_services_out_of_reach(t: &Target, mode: NetworkMode) {
+        if mode == NetworkMode::Proxy {
+            assert_eq!(sh_out("docker", &["exec", crate::runner::PROXY, "cat", "/proc/sys/net/ipv4/ip_forward"]), "0", "dat-proxy forwards packets");
+        }
         for net in [crate::runner::NETWORK.to_string(), box_network(&t.key)] {
             let opts = sh_out("docker", &["network", "inspect", "-f", "{{json .Options}}", &net]);
             assert!(crate::runner::is_isolated(&opts), "{net} has no isolated gateway: {opts}");
@@ -1853,6 +2199,14 @@ mod tests {
             "busybox:1.36", "sh", "-c", &probe]).output().unwrap();
         let out = String::from_utf8_lossy(&agents.stdout);
         assert!(agents.status.success() && !out.contains("REACHED"), "a dat-agents container reached the host: {out}");
+        if mode == NetworkMode::Proxy {
+            // The proxy is still reachable by name from both networks.
+            let r = exec(t, "proxy", "nc -w 3 dat-proxy 3128 </dev/null && echo OK").await.unwrap();
+            assert!(r.output.contains("OK"), "box lost the proxy: {}", r.output);
+            let agents = std::process::Command::new("docker").args(["run", "--rm", "--network", crate::runner::NETWORK,
+                "busybox:1.36", "sh", "-c", "nc -w 3 dat-proxy 3128 </dev/null && echo OK"]).output().unwrap();
+            assert!(String::from_utf8_lossy(&agents.stdout).contains("OK"), "dat-agents lost the proxy");
+        }
     }
 
     #[test]

@@ -137,6 +137,21 @@ pub struct Stack {
     pub cpus: f64,
     #[serde(default = "two")]
     pub max_boxes: usize,
+    /// How the box reaches the internet. The repo's `egress:` is the box allowlist in
+    /// `proxy` mode; in both modes it is the agent containers' allowlist.
+    #[serde(default)]
+    pub network: NetworkMode,
+}
+
+/// `stack.network`. `proxy`: through dat-proxy, allowlisted hosts only (registries plus the
+/// repo's `egress:`). `open`: the public internet through a per-box egress container, with
+/// private and host addresses dropped.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NetworkMode {
+    #[default]
+    Proxy,
+    Open,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -570,6 +585,7 @@ stack:
         assert_eq!(s.preload_images[0], PreloadImage::Plain("ssp-rabbit".into()));
         assert_eq!(s.preload_images[1].image(), "ssp-app");
         assert_eq!(parse_bytes(&s.memory).unwrap(), 10 << 30);
+        assert_eq!(s.network, NetworkMode::Proxy, "proxy is the default");
 
         let bad = |yaml: &str| serde_yaml::from_str::<Repo>(yaml).unwrap().check_stack().unwrap_err().to_string();
         assert!(bad("vcs: local\nstack: {compose: a.yml, dockerfile: Dockerfile, service: app}").contains("exactly one"));
@@ -589,6 +605,12 @@ stack:
         assert!(serde_yaml::from_str::<Repo>("vcs: local\nstack: {dockerfile: D, typo: 1}").is_err());
         let plain: Repo = serde_yaml::from_str("vcs: local").unwrap();
         plain.check_stack().unwrap();
+        let mode = |m: &str| serde_yaml::from_str::<Repo>(&format!("vcs: local\nstack: {{dockerfile: D, network: {m}}}")).map(|r| r.stack.unwrap().network);
+        assert_eq!(mode("proxy").unwrap(), NetworkMode::Proxy);
+        assert_eq!(mode("open").unwrap(), NetworkMode::Open);
+        for junk in ["direct", "Open", "''", "[open]"] { assert!(mode(junk).is_err(), "{junk} accepted"); }
+        // `egress:` with `open` is fine: it still applies to the agent containers.
+        serde_yaml::from_str::<Repo>("vcs: local\negress: [x.example]\nstack: {dockerfile: D, network: open}").unwrap().check_stack().unwrap();
     }
 
     #[test]

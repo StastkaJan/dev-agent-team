@@ -467,9 +467,13 @@ pub fn ensure_network(root: &Path) -> Result<()> {
             anyhow::bail!("failed to start {PROXY}");
         }
         docker(&["network", "connect", NETWORK, PROXY])?;
-        // A new proxy container is on none of the box networks; running boxes need it back.
-        let nets = out(&["network", "ls", "--filter", "label=dat.box", "--format", "{{.Name}}"])?;
-        for net in String::from_utf8_lossy(&nets.stdout).lines().map(str::trim).filter(|n| !n.is_empty()) {
+        // A new proxy container is on none of the box networks; running proxy-mode boxes need
+        // it back. `open` boxes reach the internet through their egress container instead.
+        let nets = out(&["network", "ls", "--filter", "label=dat.box", "--format", "{{.Name}}\t{{.Label \"dat.network\"}}"])?;
+        for line in String::from_utf8_lossy(&nets.stdout).lines() {
+            let (net, mode) = line.split_once('\t').unwrap_or((line, ""));
+            if net.trim().is_empty() || mode.trim() == "open" { continue; }
+            let net = net.trim();
             docker(&["network", "connect", net, PROXY])?;
         }
     } else if reconnect {
