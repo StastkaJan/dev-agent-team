@@ -352,8 +352,9 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
     if String::from_utf8_lossy(&running.stdout).trim() == "true" && box_dir(&t.root, &t.key).join("ready").exists() {
         return Ok(None);
     }
-    if running.status.success() {
-        teardown(&t.root, &t.key).await?; // stopped or half-built: start clean
+    if running.status.success() || box_dir(&t.root, &t.key).exists() {
+        // Stopped, half-built, or a leftover dir from a failed teardown: verify and clean first.
+        teardown(&t.root, &t.key).await?;
     }
     let stack = t.repo.stack.as_ref().context("repository has no stack")?;
     let worktrees = t.wt.parent().context("worktree parent")?;
@@ -385,6 +386,7 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
                 crate::runner::ensure_network(&t.root)?;
                 std::fs::create_dir_all(&dir)?;
                 let _ = std::fs::remove_file(dir.join("ready"));
+                write_state(&dir, &t.wt, &proxy_key, t.managed)?;
                 std::fs::write(dir.join("override.yml"), override_yaml(&[]))?;
                 std::fs::write(dir.join("docker-config.json"), docker_config(&format!("http://{proxy_key}:x@dat-proxy:3128")))?;
                 std::fs::write(dir.join("placeholders.json"), serde_json::to_string(&files.iter().map(|(_, r)| r).collect::<Vec<_>>())?)?;
@@ -534,77 +536,118 @@ fn host_dirty(wt: &Path, uid: u32) -> Result<Option<String>> {
     Ok(None)
 }
 
+/// What teardown needs to finish after the container is gone; lives in the box dir until the
+/// worktree has verified clean.
+fn write_state(dir: &Path, wt: &Path, proxy_key: &str, managed: bool) -> Result<()> {
+    Ok(std::fs::write(dir.join("state.json"), json!({"wt": wt.display().to_string(), "proxy_key": proxy_key, "managed": managed}).to_string())?)
+}
+
+fn read_state(dir: &Path) -> Option<(String, String, bool)> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("state.json")).ok()?).ok()?;
+    Some((v["wt"].as_str()?.to_string(), v["proxy_key"].as_str()?.to_string(), v["managed"].as_bool().unwrap_or(false)))
+}
+
 /// Inner stack down, box removed, then the worktree verified from the host (as the host user)
 /// and fixed by a one-shot container if needed. Dirty after that is an error for the user.
+/// Works from state.json when the container is already gone (a retry after a dirty Err).
 pub async fn teardown(root: &Path, key: &str) -> Result<()> {
-    let Some(info) = list()?.into_iter().find(|b| b.key == key) else {
-        let _ = std::fs::remove_dir_all(box_dir(root, key));
+    let dir = box_dir(root, key);
+    let info = list()?.into_iter().find(|b| b.key == key);
+    if info.is_none() && !dir.exists() {
         return Ok(());
-    };
+    }
     let (uid, gid) = ids()?;
-    let mut usable = info.running;
-    if !info.running {
-        let _ = docker(&["start", &box_name(key)]);
-        for _ in 0..40 {
-            if docker(&["exec", &box_name(key), "docker", "info"])?.status.success() { usable = true; break; }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+    let state = read_state(&dir);
+    let mut wt = state.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+    let mut proxy_key = state.as_ref().map(|s| s.1.clone()).unwrap_or_default();
+    if let Some(info) = &info {
+        if wt.is_empty() {
+            wt = String::from_utf8_lossy(&docker(&["inspect", "-f", "{{range .Mounts}}{{if eq .Destination \"/work\"}}{{.Source}}{{end}}{{end}}", &box_name(key)])?.stdout).trim().to_string();
         }
-    }
-    if usable {
-        match in_box(key, RESET_SCRIPT, Duration::from_secs(300)).await {
-            Ok((true, _)) => {}
-            Ok((false, out)) => eprintln!("teardown {key}: reset failed: {}", out.trim()),
-            Err(e) => eprintln!("teardown {key}: reset failed: {e:#}"),
+        if proxy_key.is_empty() {
+            proxy_key = info.proxy_key.clone();
         }
-        let _ = in_box(key, &sweep_script(uid, gid), Duration::from_secs(300)).await;
-    } else {
-        eprintln!("teardown {key}: box could not be started, removing it without a sweep");
+        let mut usable = info.running;
+        if !info.running {
+            let _ = docker(&["start", &box_name(key)]);
+            for _ in 0..40 {
+                if docker(&["exec", &box_name(key), "docker", "info"])?.status.success() { usable = true; break; }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+        if usable {
+            match in_box(key, RESET_SCRIPT, Duration::from_secs(300)).await {
+                Ok((true, _)) => {}
+                Ok((false, out)) => eprintln!("teardown {key}: reset failed: {}", out.trim()),
+                Err(e) => eprintln!("teardown {key}: reset failed: {e:#}"),
+            }
+            let _ = in_box(key, &sweep_script(uid, gid), Duration::from_secs(300)).await;
+        } else {
+            eprintln!("teardown {key}: box could not be started, removing it without a sweep");
+        }
+        // Remove first: after this no box process can still write into the worktree.
+        let out = docker(&["rm", "-f", &box_name(key)])?;
+        anyhow::ensure!(out.status.success(), "docker rm {}: {}", box_name(key), String::from_utf8_lossy(&out.stderr).trim());
     }
-    let wt = String::from_utf8_lossy(&docker(&["inspect", "-f", "{{range .Mounts}}{{if eq .Destination \"/work\"}}{{.Source}}{{end}}{{end}}", &box_name(key)])?.stdout).trim().to_string();
-    // Remove first: after this no box process can still write into the worktree.
-    let out = docker(&["rm", "-f", &box_name(key)])?;
-    anyhow::ensure!(out.status.success(), "docker rm {}: {}", box_name(key), String::from_utf8_lossy(&out.stderr).trim());
+    anyhow::ensure!(!wt.is_empty(), "teardown {key}: worktree unknown (no state.json, no /work mount); cannot verify it");
     // Docker created empty root-owned mount points for `files:` in the worktree; drop them
     // before the host check, which would flag them.
-    let dir = box_dir(root, key);
-    if let (false, Ok(list)) = (wt.is_empty(), std::fs::read_to_string(dir.join("placeholders.json"))) {
+    if let Ok(list) = std::fs::read_to_string(dir.join("placeholders.json")) {
         let rels: Vec<String> = serde_json::from_str(&list).unwrap_or_default();
         for rel in rels {
             let p = Path::new(&wt).join(rel);
             if std::fs::metadata(&p).is_ok_and(|m| m.is_file() && m.len() == 0) { let _ = std::fs::remove_file(&p); }
         }
     }
-    if wt.is_empty() {
-        eprintln!("teardown {key}: no /work mount found, worktree not verified");
-    } else {
+    // A vanished worktree is clean; mounting it would make dockerd create a root-owned dir.
+    if Path::new(&wt).exists() {
         let mut dirty = host_dirty(Path::new(&wt), uid)?;
         if dirty.is_some() {
-            let fix: Vec<String> = ["run", "--rm", "--runtime=sysbox-runc", "--network", "none", "-v"].map(String::from).into_iter()
+            let fixer = format!("dat-fix-{key}");
+            let fix: Vec<String> = ["run", "--rm", "--name"].map(String::from).into_iter()
+                .chain([fixer.clone()])
+                .chain(["--runtime=sysbox-runc", "--network", "none", "-v"].map(String::from))
                 .chain([format!("{wt}:/work")])
                 .chain(["--entrypoint", "sh", BOX_IMAGE, "-c"].map(String::from))
                 .chain([sweep_script(uid, gid)]).collect();
             let (ok, text) = docker_async(&fix, Duration::from_secs(600)).await?;
-            if !ok { eprintln!("teardown {key}: fixer failed: {}", text.trim()); }
+            if !ok {
+                eprintln!("teardown {key}: fixer failed: {}", text.trim());
+                let _ = docker(&["rm", "-f", &fixer]);
+            }
             dirty = host_dirty(Path::new(&wt), uid)?;
         }
         if let Some(bad) = dirty {
             bail!("worktree {wt} still has root-owned or setuid files after teardown of {key}: {bad}");
         }
     }
-    if !info.proxy_key.is_empty() {
-        let _ = std::fs::remove_file(root.join("data/proxy/allow").join(&info.proxy_key));
+    if !proxy_key.is_empty() {
+        let _ = std::fs::remove_file(root.join("data/proxy/allow").join(&proxy_key));
     }
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Removes every managed box whose run no longer needs one (`keep` says which runs do).
+/// Also finishes teardowns that removed the container but left the box dir (worktree was dirty).
 pub async fn reap(root: &Path, keep: impl Fn(&str) -> bool) -> Result<Vec<String>> {
     let mut removed = Vec::new();
-    for b in list()? {
+    let boxes = list()?;
+    for b in &boxes {
         if b.managed && !keep(&b.key) {
             teardown(root, &b.key).await?;
-            removed.push(b.key);
+            removed.push(b.key.clone());
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(root.join("data/boxes")) {
+        for e in entries.flatten() {
+            let key = e.file_name().to_string_lossy().into_owned();
+            if key.starts_with('.') || !e.path().is_dir() || boxes.iter().any(|b| b.key == key) { continue; }
+            let managed = read_state(&e.path()).is_some_and(|s| s.2);
+            if managed && !keep(&key) {
+                teardown(root, &key).await?;
+                removed.push(key);
+            }
         }
     }
     Ok(removed)
@@ -784,6 +827,14 @@ mod tests {
         assert!(host_dirty(dir.path(), unsafe_uid() + 1).unwrap().is_some(), "wrong owner is dirty");
     }
 
+    #[test]
+    fn state_json_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_state(dir.path()), None);
+        write_state(dir.path(), Path::new("/tmp/wt/STK-1"), "abc123", true).unwrap();
+        assert_eq!(read_state(dir.path()), Some(("/tmp/wt/STK-1".into(), "abc123".into(), true)));
+    }
+
     fn box_tests_enabled() -> bool {
         let runtimes = std::process::Command::new("docker").args(["info", "--format", "{{json .Runtimes}}"]).output();
         std::env::var("DAT_BOX_TESTS").as_deref() == Ok("1")
@@ -835,6 +886,20 @@ mod tests {
         assert_eq!(m.mode() & 0o6000, 0, "setuid survived teardown");
         assert!(!root.join("data/proxy/allow").join(&proxy_key).exists());
         assert!(!list().unwrap().iter().any(|b| b.key == "STK-1"));
+        assert!(!root.join("data/boxes/STK-1").exists());
+
+        // Container gone (as after a teardown whose host check failed) but state.json kept:
+        // a retry must still run the host check and the fixer, then clean up.
+        let r = exec(&t, "again", "true").await.unwrap();
+        assert!(r.ok, "{}", r.output);
+        let proxy_key = list().unwrap().into_iter().find(|b| b.key == "STK-1").unwrap().proxy_key;
+        assert!(std::process::Command::new("docker").args(["rm", "-f", &box_name("STK-1")]).output().unwrap().status.success());
+        std::fs::write(wt.join("orphan"), "x").unwrap();
+        std::fs::set_permissions(wt.join("orphan"), std::os::unix::fs::PermissionsExt::from_mode(0o4755)).unwrap();
+        assert!(root.join("data/boxes/STK-1/state.json").exists());
+        teardown(&root, "STK-1").await.unwrap();
+        assert_eq!(std::fs::metadata(wt.join("orphan")).unwrap().mode() & 0o6000, 0, "fixer did not clear setuid");
+        assert!(!root.join("data/proxy/allow").join(&proxy_key).exists());
         assert!(!root.join("data/boxes/STK-1").exists());
     }
 
