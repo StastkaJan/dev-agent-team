@@ -407,12 +407,15 @@ fn stderr(out: &std::process::Output) -> String {
     String::from_utf8_lossy(&out.stderr).trim().to_string()
 }
 
-/// `dat-box-<key>`, internal, with dat-proxy on it; reused if it exists. Also reconnects the
-/// proxy, which loses this network when `ensure_network` restarts it.
+/// `dat-box-<key>`, internal with an isolated gateway (no host address on the bridge), with
+/// dat-proxy on it; reused if it exists. Also reconnects the proxy, which loses this network
+/// when `ensure_network` recreates it.
 fn box_net_up(key: &str) -> Result<()> {
     let net = box_network(key);
     if !docker(&["network", "inspect", &net])?.status.success() {
-        let out = docker(&["network", "create", "--internal", "--label", &format!("dat.box={key}"), &net])?;
+        crate::runner::require_isolated_gateways()?;
+        let args = crate::runner::internal_network_args(&net, &[format!("dat.box={key}")]);
+        let out = docker(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
         anyhow::ensure!(out.status.success() || stderr(&out).contains("already exists"), "network create {net}: {}", stderr(&out));
     }
     let out = docker(&["network", "connect", &net, crate::runner::PROXY])?;
@@ -1184,6 +1187,8 @@ mod tests {
         let nets = std::process::Command::new("docker").args(["inspect", "-f", "{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}", &box_name("STK-1")]).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&nets.stdout).trim(), box_network("STK-1"));
 
+        host_services_out_of_reach(&t).await;
+
         let r = exec(&t, "plant", "cp /bin/busybox /work/planted && chmod 4755 /work/planted").await.unwrap();
         assert!(r.ok, "{}", r.output);
         use std::os::unix::fs::MetadataExt;
@@ -1223,6 +1228,57 @@ mod tests {
         assert!(!root.join("data/proxy/allow").join(&proxy_key).exists());
         assert!(!root.join("data/boxes/STK-1").exists());
         assert!(net_gone(), "box network left behind after a retry");
+    }
+
+    fn sh_out(cmd: &str, args: &[&str]) -> String {
+        String::from_utf8_lossy(&std::process::Command::new(cmd).args(args).output().unwrap().stdout).trim().to_string()
+    }
+
+    /// A1/A2: the proxy doesn't forward, the networks have isolated gateways, and a service the
+    /// host listens on (0.0.0.0) is out of reach through docker0's gateway and the LAN address,
+    /// from an inner container, from box root with an on-link default route, and from dat-agents.
+    async fn host_services_out_of_reach(t: &Target) {
+        assert_eq!(sh_out("docker", &["exec", crate::runner::PROXY, "cat", "/proc/sys/net/ipv4/ip_forward"]), "0", "dat-proxy forwards packets");
+        for net in [crate::runner::NETWORK.to_string(), box_network(&t.key)] {
+            let opts = sh_out("docker", &["network", "inspect", "-f", "{{json .Options}}", &net]);
+            assert!(crate::runner::is_isolated(&opts), "{net} has no isolated gateway: {opts}");
+        }
+        struct Server(std::process::Child);
+        impl Drop for Server {
+            fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
+        }
+        let port = std::net::TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port().to_string();
+        let tmp = tempfile::tempdir().unwrap();
+        let _server = Server(std::process::Command::new("python3").args(["-m", "http.server", "--bind", "0.0.0.0", &port])
+            .current_dir(tmp.path()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap());
+        let docker0 = sh_out("docker", &["network", "inspect", "bridge", "-f", "{{range .IPAM.Config}}{{.Gateway}}{{end}}"]);
+        let route = sh_out("ip", &["route", "get", "1.1.1.1"]);
+        let lan = route.split_whitespace().skip_while(|w| *w != "src").nth(1).unwrap_or_default().to_string();
+        assert!(!docker0.is_empty() && !lan.is_empty(), "docker0 {docker0:?}, LAN {lan:?}");
+        // Positive control: the host itself reaches the server on both addresses.
+        for ip in [&docker0, &lan] {
+            let up = (0..50).any(|_| std::net::TcpStream::connect(format!("{ip}:{port}")).is_ok()
+                || { std::thread::sleep(Duration::from_millis(100)); false });
+            assert!(up, "control: host can't reach its own server on {ip}:{port}");
+        }
+        for ip in [&docker0, &lan] {
+            let r = exec(t, "host", &format!("nc -w 3 {ip} {port} </dev/null && echo REACHED")).await.unwrap();
+            assert!(!r.ok && !r.output.contains("REACHED"), "inner container reached host {ip}:{port}: {}", r.output);
+        }
+        // Box root has NET_ADMIN in its netns: an on-link default route must not help either.
+        let probe = format!("ip route add default dev eth0 2>/dev/null; for ip in {docker0} {lan}; do nc -w 3 $ip {port} </dev/null && echo REACHED $ip; done; true");
+        let (_, out) = in_box(&t.key, &probe, Duration::from_secs(30)).await.unwrap();
+        assert!(!out.contains("REACHED"), "box root reached the host: {out}");
+        let agents = std::process::Command::new("docker").args(["run", "--rm", "--network", crate::runner::NETWORK, "--cap-add", "NET_ADMIN",
+            "busybox:1.36", "sh", "-c", &probe]).output().unwrap();
+        let out = String::from_utf8_lossy(&agents.stdout);
+        assert!(agents.status.success() && !out.contains("REACHED"), "a dat-agents container reached the host: {out}");
+        // The proxy is still reachable by name from both networks.
+        let r = exec(t, "proxy", "nc -w 3 dat-proxy 3128 </dev/null && echo OK").await.unwrap();
+        assert!(r.output.contains("OK"), "box lost the proxy: {}", r.output);
+        let agents = std::process::Command::new("docker").args(["run", "--rm", "--network", crate::runner::NETWORK,
+            "busybox:1.36", "sh", "-c", "nc -w 3 dat-proxy 3128 </dev/null && echo OK"]).output().unwrap();
+        assert!(String::from_utf8_lossy(&agents.stdout).contains("OK"), "dat-agents lost the proxy");
     }
 
     #[test]

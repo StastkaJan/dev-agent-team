@@ -239,7 +239,9 @@ aym:
   Otherwise your own image is copied in.
 - Each box has its own internal network (`dat-box-<key>`) shared only with
   `dat-proxy`, which is its only way out to the internet. Boxes can't reach each
-  other, agent containers, or ports the stack publishes inside another box. Inner
+  other, agent containers, or ports the stack publishes inside another box. The
+  network's gateway is isolated, so services listening on your machine (on
+  `0.0.0.0`) are out of reach too, and the proxy doesn't forward packets. Inner
   containers get the proxy variables, with the compose service names in `NO_PROXY`.
   The proxy allows HTTPS and plain-HTTP `GET` (package mirrors) to the registries and
   the repository's `egress:` hosts. Image builds run on the box's network. Tools that
@@ -249,7 +251,7 @@ aym:
 
 ### One-time worker setup
 
-1. Docker 26 or newer, and [Sysbox](https://github.com/nestybox/sysbox) (runtime
+1. Docker 28 or newer (isolated network gateways), and [Sysbox](https://github.com/nestybox/sysbox) (runtime
    `sysbox-runc`).
 2. Build the box image: `docker build -t dat/box images/box`.
 3. Mount the worktrees folder `nosuid,nodev` (the box can write files as root there).

@@ -44,7 +44,7 @@ Both lifecycles are described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
 ## Requirements
 
-- Linux (macOS should work but is untested), Docker
+- Linux (macOS should work but is untested), Docker 28 or newer (dat's internal networks use isolated gateways)
 - Rust (stable), Node 24 and pnpm 11 for the app. Dependency build scripts are blocked
   unless approved in `app/pnpm-workspace.yaml` (`allowBuilds`, only esbuild today);
   an unapproved one fails `pnpm install` with `ERR_PNPM_IGNORED_BUILDS`.

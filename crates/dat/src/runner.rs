@@ -315,6 +315,116 @@ pub fn random_key() -> Result<String> {
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
+/// Driver options for dat's internal networks. With an isolated gateway the host gets no
+/// address on the bridge, so containers can't reach host services (anything listening on
+/// 0.0.0.0) through the gateway IP. Docker 28 or newer.
+pub const ISOLATED_GATEWAY: [(&str, &str); 2] = [
+    ("com.docker.network.bridge.gateway_mode_ipv4", "isolated"),
+    ("com.docker.network.bridge.gateway_mode_ipv6", "isolated"),
+];
+
+/// `docker network create` arguments for an internal network with an isolated gateway.
+pub fn internal_network_args(name: &str, labels: &[String]) -> Vec<String> {
+    let mut a: Vec<String> = ["network", "create", "--internal"].map(String::from).to_vec();
+    for (k, v) in ISOLATED_GATEWAY {
+        a.extend(["-o".into(), format!("{k}={v}")]);
+    }
+    for l in labels {
+        a.extend(["--label".into(), l.clone()]);
+    }
+    a.push(name.into());
+    a
+}
+
+/// `docker network inspect -f '{{json .Options}}'` output: true if both gateways are isolated.
+pub fn is_isolated(options_json: &str) -> bool {
+    let v: serde_json::Value = serde_json::from_str(options_json.trim()).unwrap_or_default();
+    ISOLATED_GATEWAY.iter().all(|(k, want)| v[*k] == *want)
+}
+
+/// Major version of `docker version -f '{{.Server.Version}}'` (e.g. "29.0.1" → 29).
+pub fn docker_major(version: &str) -> Option<u32> {
+    version.trim().split('.').next()?.parse().ok()
+}
+
+pub const MIN_DOCKER: u32 = 28;
+
+/// Fails with a clear message on a Docker too old for isolated gateways.
+pub(crate) fn require_isolated_gateways() -> Result<()> {
+    let out = std::process::Command::new("docker").args(["version", "-f", "{{.Server.Version}}"]).output()?;
+    let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    match docker_major(&v) {
+        Some(m) if m >= MIN_DOCKER => Ok(()),
+        _ => anyhow::bail!("Docker {MIN_DOCKER} or newer is needed (this daemon reports {v:?}): dat's internal \
+            networks use gateway_mode_ipv4=isolated so containers can't reach services on the host"),
+    }
+}
+
+/// `docker run` arguments for dat-proxy. Forwarding is off: box root has NET_ADMIN in its own
+/// network namespace and could otherwise route through the proxy's addresses.
+pub fn proxy_run_args(allow: &Path) -> Vec<String> {
+    ["run", "-d", "--name", PROXY, "--restart", "unless-stopped", "--read-only", "--cap-drop", "ALL",
+        "--sysctl", "net.ipv4.ip_forward=0", "--sysctl", "net.ipv6.conf.all.forwarding=0", "-v"]
+        .map(String::from).into_iter()
+        .chain([format!("{}:/allow:ro", allow.display()), "dat/proxy".into()])
+        .collect()
+}
+
+/// `cat /proc/sys/net/ipv4/ip_forward /proc/sys/net/ipv6/conf/all/forwarding` stdout: every
+/// value that could be read is 0 (the IPv6 file is absent when IPv6 is off).
+pub fn forwarding_off(cat: &str) -> bool {
+    let vals: Vec<&str> = cat.split_whitespace().collect();
+    !vals.is_empty() && vals.iter().all(|v| *v == "0")
+}
+
+fn out(args: &[&str]) -> Result<std::process::Output> {
+    Ok(std::process::Command::new("docker").args(args).output()?)
+}
+
+/// dat-agents exists with an isolated gateway. An old one without it is recreated while no
+/// agent or gate container uses it. Returns true when dat-proxy must be (re)connected.
+fn ensure_agents_network(docker: impl Fn(&[&str]) -> Result<bool>) -> Result<bool> {
+    let inspect = out(&["network", "inspect", "-f", "{{json .Options}}", NETWORK])?;
+    if !inspect.status.success() {
+        require_isolated_gateways()?;
+        let args = internal_network_args(NETWORK, &[]);
+        let created = out(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
+        anyhow::ensure!(created.status.success() || String::from_utf8_lossy(&created.stderr).contains("already exists"),
+            "network create {NETWORK}: {}", String::from_utf8_lossy(&created.stderr).trim());
+        return Ok(true);
+    }
+    if is_isolated(&String::from_utf8_lossy(&inspect.stdout)) {
+        return Ok(false);
+    }
+    let jobs = out(&["ps", "-q", "--filter", &format!("network={NETWORK}"), "--filter", "label=dat.job"])?;
+    if !String::from_utf8_lossy(&jobs.stdout).trim().is_empty() {
+        eprintln!("warning: {NETWORK} has no isolated gateway, so containers on it can reach host services; \
+            agent jobs are running, so it is recreated on a later job");
+        return Ok(false);
+    }
+    require_isolated_gateways()?;
+    let _ = docker(&["network", "disconnect", "-f", NETWORK, PROXY]);
+    if !docker(&["network", "rm", NETWORK])? {
+        eprintln!("warning: {NETWORK} has no isolated gateway and could not be removed (other containers on it?); \
+            containers on it can reach host services");
+        return Ok(true);
+    }
+    let args = internal_network_args(NETWORK, &[]);
+    let created = out(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
+    anyhow::ensure!(created.status.success() || String::from_utf8_lossy(&created.stderr).contains("already exists"),
+        "network create {NETWORK}: {}", String::from_utf8_lossy(&created.stderr).trim());
+    eprintln!("recreated {NETWORK} with an isolated gateway");
+    Ok(true)
+}
+
+/// Doctor: `None` if dat-agents is missing (created on the first job) or isolated.
+pub fn agents_network_problem() -> Option<String> {
+    let inspect = out(&["network", "inspect", "-f", "{{json .Options}}", NETWORK]).ok()?;
+    (inspect.status.success() && !is_isolated(&String::from_utf8_lossy(&inspect.stdout))).then(|| format!(
+        "{NETWORK} has no isolated gateway, so agent containers can reach services on the host; dat recreates it \
+         on the next job that starts while no agent job runs (needs Docker {MIN_DOCKER}+)"))
+}
+
 /// Internal network + proxy container; idempotent, called before each job.
 pub fn ensure_network(root: &Path) -> Result<()> {
     let docker = |args: &[&str]| -> Result<bool> {
@@ -325,22 +435,24 @@ pub fn ensure_network(root: &Path) -> Result<()> {
             .status()?
             .success())
     };
-    if !docker(&["network", "inspect", NETWORK])? {
-        docker(&["network", "create", "--internal", NETWORK])?;
-    }
-    let running = std::process::Command::new("docker")
-        .args(["inspect", "-f", "{{.State.Running}}", PROXY])
-        .output()?;
-    if String::from_utf8_lossy(&running.stdout).trim() != "true" {
+    let reconnect = ensure_agents_network(docker)?;
+    let running = out(&["inspect", "-f", "{{.State.Running}}", PROXY])?;
+    let forwarding = out(&["exec", PROXY, "cat", "/proc/sys/net/ipv4/ip_forward", "/proc/sys/net/ipv6/conf/all/forwarding"])?;
+    if String::from_utf8_lossy(&running.stdout).trim() != "true" || !forwarding_off(&String::from_utf8_lossy(&forwarding.stdout)) {
         let allow = root.join("data/proxy/allow");
         std::fs::create_dir_all(&allow)?;
         docker(&["rm", "-f", PROXY])?;
-        let vol = format!("{}:/allow:ro", allow.display());
-        if !docker(&["run", "-d", "--name", PROXY, "--restart", "unless-stopped", "--read-only",
-            "--cap-drop", "ALL", "-v", &vol, "dat/proxy"])?
-        {
+        let args = proxy_run_args(&allow);
+        if !docker(&args.iter().map(String::as_str).collect::<Vec<_>>())? {
             anyhow::bail!("failed to start {PROXY}");
         }
+        docker(&["network", "connect", NETWORK, PROXY])?;
+        // A new proxy container is on none of the box networks; running boxes need it back.
+        let nets = out(&["network", "ls", "--filter", "label=dat.box", "--format", "{{.Name}}"])?;
+        for net in String::from_utf8_lossy(&nets.stdout).lines().map(str::trim).filter(|n| !n.is_empty()) {
+            docker(&["network", "connect", net, PROXY])?;
+        }
+    } else if reconnect {
         docker(&["network", "connect", NETWORK, PROXY])?;
     }
     // Docker snapshots DNS at container start; after the laptop changes network
@@ -395,6 +507,29 @@ mod tests {
             refs: &[],
         };
         docker_args(&job, "1000:1000", "{}", "role").join(" ")
+    }
+
+    #[test]
+    fn internal_networks_isolate_the_gateway() {
+        let a = internal_network_args("dat-box-K", &["dat.box=K".into()]).join(" ");
+        assert_eq!(a, "network create --internal -o com.docker.network.bridge.gateway_mode_ipv4=isolated \
+            -o com.docker.network.bridge.gateway_mode_ipv6=isolated --label dat.box=K dat-box-K");
+        assert!(is_isolated(r#"{"com.docker.network.bridge.gateway_mode_ipv4":"isolated","com.docker.network.bridge.gateway_mode_ipv6":"isolated"}"#));
+        assert!(!is_isolated("{}\n"));
+        assert!(!is_isolated(r#"{"com.docker.network.bridge.gateway_mode_ipv4":"isolated"}"#));
+        assert!(!is_isolated("null"));
+        assert_eq!(docker_major("29.8.1\n"), Some(29));
+        assert_eq!(docker_major("27.5.1"), Some(27));
+        assert_eq!(docker_major(""), None);
+    }
+
+    #[test]
+    fn proxy_does_not_forward() {
+        let a = proxy_run_args(Path::new("/d/proxy/allow")).join(" ");
+        assert!(a.contains("--sysctl net.ipv4.ip_forward=0 --sysctl net.ipv6.conf.all.forwarding=0"), "{a}");
+        assert!(a.contains("--cap-drop ALL") && a.ends_with("-v /d/proxy/allow:/allow:ro dat/proxy"), "{a}");
+        assert!(forwarding_off("0\n0\n") && forwarding_off("0\n"));
+        assert!(!forwarding_off("1\n0\n") && !forwarding_off("0\n1\n") && !forwarding_off(""));
     }
 
     #[test]

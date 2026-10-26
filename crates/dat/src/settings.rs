@@ -623,6 +623,12 @@ pub fn doctor(root: &Path) -> Result<Vec<Value>> {
     let docker = runs("docker", &["info"]);
     out.push(if docker { ok("Docker", "running".into()) }
         else { fail("Docker", "install Docker and make sure your user can run `docker info`".into()) });
+    if docker {
+        out.push(match crate::runner::agents_network_problem() {
+            None => ok("Agent network", "isolated gateway (or created on the first job)".into()),
+            Some(problem) => fail("Agent network", problem),
+        });
+    }
     let name = profile::active_name(root);
     let p = profile::load(root, &name)?;
     let box_repos: Vec<(&String, &profile::Repo)> = p.repos.iter().filter(|(_, r)| r.stack.is_some()).collect();

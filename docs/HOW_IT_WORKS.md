@@ -98,7 +98,10 @@ Packages are data only: prompts and a manifest, never executable code. See
 - Mounts come from the role config: read-only or writable parts of the worktree.
   For example, the implementer cannot edit `tests/`.
 - Network access goes through the `dat/proxy` container with a per-job allowlist
-  (`egress:` in the role config). The key is removed when the job ends.
+  (`egress:` in the role config). The key is removed when the job ends. Jobs sit on
+  `dat-agents`, an internal network with an isolated gateway (Docker 28+): the host
+  has no address on it, so jobs can't reach services listening on the host. The
+  proxy runs with IP forwarding off, so it is not a router either.
 - Containers run as your user, non-root, with resource limits and no Docker
   socket.
 
@@ -109,7 +112,8 @@ gate container (`stack.rs`, see the [manual](MANUAL.md#7-project-stacks-boxes)).
 
 - **What runs where.** One box per run, `dat-box-<key>`: a Sysbox container with its
   own Docker daemon (unix socket only). Each box has its own internal network,
-  `dat-box-<key>`, with `dat-proxy` connected to it: the proxy is its only way out to
+  `dat-box-<key>`, with an isolated gateway (no host address on it, so no host
+  services in reach) and `dat-proxy` connected to it: the proxy is its only way out to
   the internet, and it can't reach other boxes or agent containers. The proxy allows
   HTTPS `CONNECT` to port 443 and plain-HTTP `GET`/`HEAD` to port 80 (package mirrors
   such as `deb.debian.org`), both only to the allowlist: the registries plus the
