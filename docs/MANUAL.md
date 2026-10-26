@@ -224,7 +224,8 @@ aym:
     memory: 10g                        # defaults 8g / 4 CPUs
     cpus: 8
     max_boxes: 2                       # per repository, default 2
-  egress: [repo.packagist.org]         # agent containers only; boxes reach the public internet
+    network: proxy                     # or `open`; default proxy (see below)
+  egress: [repo.packagist.org]         # agent containers; boxes too in `proxy` mode
   commands:
     test: php vendor/bin/codecept run
 ```
@@ -239,24 +240,40 @@ aym:
 - A `preload_images` entry with a `context` follows the branch: if the branch changed
   that folder, the image is built inside the box and never reaches your image store.
   Otherwise your own image is copied in.
-- Each box has its own internal network (`dat-box-<key>`) shared only with its egress
-  container (`dat-egress-<key>`), which routes the box to the **public internet**: any
-  host, any port, no proxy settings, so `pecl`, ssh git and other tools work as they do
-  on your machine. It drops everything to private addresses (`10/8`, `172.16/12`,
-  `192.168/16`, CGNAT, link-local, loopback) and to your machine's own addresses, so
+- Each box has its own internal network (`dat-box-<key>`) with an isolated gateway, so
   your LAN, VPNs, other boxes, agent containers and services listening on your machine
-  are out of reach. The network's gateway is isolated, so there is no other way out.
-  DNS goes to public resolvers (1.1.1.1, 8.8.8.8). A host that is only on a private
-  network (an internal registry on a VPN) can't be reached from a box. `egress:` does
-  not limit boxes: there is no allowlist, so treat what's in a box (the code, `files:`)
-  as reachable by anything a gate runs.
+  are out of reach in both modes. How the box reaches the internet is set per
+  repository by `stack.network`:
+
+  | | `proxy` (default) | `open` |
+  |---|---|---|
+  | Way out | `dat-proxy`, like agent containers | the box's egress container (`dat-egress-<key>`) |
+  | Reachable | Docker Hub, the package registries dat knows, and the repository's `egress:` hosts; HTTPS, plus plain HTTP GET/HEAD | any public host, any port |
+  | Tools | must honour `HTTPS_PROXY` (dat sets it in the box, for inner containers and builds, and keeps the compose services in `NO_PROXY`) | work as on your machine, no proxy settings |
+  | `egress:` | the box's allowlist (and the agents') | the agents' allowlist only |
+
+  **The trade-off.** Gate commands are written by agents and run in the box next to the
+  code and the `files:` secrets. In `proxy` mode they can only send that to the hosts
+  on the allowlist, so agent-written code can't ship your `.env` or the source to an
+  arbitrary server. In `open` mode they can, to any public host: choose it only for a
+  project whose tools fight proxies, and treat everything in its box as reachable by
+  anything a gate runs. aym is such a project: `pecl install` ignores the proxy, composer
+  falls back to `git clone` over ssh, and its npm registry is a GitLab host. Setting
+  `network: open` with an `egress:` list is fine: `egress:` still limits that repo's
+  agent containers.
+
+  In `open` mode the egress container drops everything to private addresses (`10/8`,
+  `172.16/12`, `192.168/16`, CGNAT, link-local, loopback) and to your machine's own
+  addresses, and DNS goes to public resolvers (1.1.1.1, 8.8.8.8). A host that is only
+  on a private network (an internal registry on a VPN) can't be reached from a box in
+  either mode.
 
 ### One-time worker setup
 
 1. Docker 28 or newer (isolated network gateways), and [Sysbox](https://github.com/nestybox/sysbox) (runtime
    `sysbox-runc`).
-2. Build the box images: `docker build -t dat/box images/box` and
-   `docker build -t dat/egress images/egress`. The box Dockerfile pins the
+2. Build the box image, `docker build -t dat/box images/box`, and for `network: open`
+   repositories also `docker build -t dat/egress images/egress`. The box Dockerfile pins the
    inner Docker to a minor version and digest (`FROM docker:29.9.2-dind@sha256:…`). To
    bump it, run `docker pull docker:<new>-dind`, read the digest with
    `docker image inspect --format '{{index .RepoDigests 0}}' docker:<new>-dind`, edit both
@@ -306,8 +323,9 @@ can write to them. A previous run of the same repository could leave tampered la
 pulled images there for the next run. Preloaded images are matched by image ID, which
 doesn't re-verify their layers on disk. Runs of other repositories never share a volume.
 
-If a box's egress container is gone, the next gate command recreates it and resets the
-box's route.
+If an `open` box's egress container is gone, the next gate command recreates it and
+resets the box's route; a `proxy` box gets `dat-proxy` reconnected. Changing a repo's
+`stack.network` rebuilds its boxes on their next gate.
 
 ### Commands
 

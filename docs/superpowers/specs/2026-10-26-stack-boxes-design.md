@@ -52,7 +52,8 @@ aym:
       docker network inspect intranet >/dev/null 2>&1 || docker network create --subnet 172.21.0.0/16 intranet
     memory: 10g                        # box limits; defaults 8g / 4 CPUs
     cpus: 8
-  egress: [repo.packagist.org, "*.github.com"]   # agent containers only; boxes get the public internet (§6.6)
+    network: proxy                     # default; `open` for the public internet (§6.6)
+  egress: [repo.packagist.org, "*.github.com"]   # agent containers, and boxes in `proxy` mode (§6.6)
   commands:
     setup: composer install --no-interaction
     test: php -d xdebug.mode=off vendor/bin/codecept run
@@ -113,12 +114,13 @@ ensure(key, repo, wt) ──► box exists & healthy? ──yes──► exec ga
 
 ```
 docker run -d --name dat-box-<key> --label dat.box=<key> --runtime=sysbox-runc
-  --network dat-box-<key>                   # own --internal network, isolated gateway; dat-egress-<key> is on it
+  --network dat-box-<key>                   # own --internal network, isolated gateway; its uplink is on it
   --memory <m> --cpus <c> --pids-limit 8192
+  [--label dat.proxykey=<key> -e HTTPS_PROXY=… -e NO_PROXY=localhost,127.0.0.1]   # proxy mode only
   -v <worktree>:/work
   -v <cache volume>:/var/lib/docker
   -v <source>/<file>:/work/<file>:ro        # one per `files:` match
-  -v data/boxes/<key>:/dat:ro                # override.yml
+  -v data/boxes/<key>:/dat:ro                # override.yml, docker-config.json (proxy mode)
   --entrypoint dockerd dat/box --host=unix:///var/run/docker.sock
 ```
 
@@ -126,7 +128,18 @@ docker run -d --name dat-box-<key> --label dat.box=<key> --runtime=sysbox-runc
   (`images/box/Dockerfile`, `FROM docker:<pinned>-dind`). It's checked by `dat doctor`.
 - **The inner daemon listens on a unix socket only.** The stock dind entrypoint would open
   an unauthenticated API on `:2375`.
-- **Egress container** `dat-egress-<key>` (`images/egress`, alpine with iptables):
+- **Uplink, `proxy` mode (default):** `dat-proxy` is connected to `dat-box-<key>`. The box
+  gets its own proxy key (`box-<random>`), recorded in the `dat.proxykey` label and in
+  `state.json`, and the allowlist `data/proxy/allow/<key>`: Docker Hub, `gates::REGISTRIES`
+  and the repo's `egress:`. The proxy variables on the box cover the inner dockerd's
+  pulls; `docker-config.json` (copied to box root's `~/.docker/config.json`, rewritten
+  after `compose config` so `noProxy` lists the services) covers inner containers and
+  builds. Builds use `--network host` (the box's network): the inner default bridge can't
+  resolve `dat-proxy`. The ndots option Docker writes is removed from the box's
+  resolv.conf, or inner resolvers wouldn't forward `dat-proxy`. The proxy serves CONNECT
+  to 443 and plain-HTTP GET/HEAD to 80, and keeps the socket open after a 407 probe
+  (git, composer).
+- **Uplink, `open` mode:** egress container `dat-egress-<key>` (`images/egress`, alpine with iptables):
   `--network bridge --read-only --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW
   --sysctl net.ipv4.ip_forward=1`, then connected to `dat-box-<key>`. Its rules: INPUT and
   FORWARD policy DROP; forward to the uplink (the default-route interface) with
@@ -138,8 +151,13 @@ docker run -d --name dat-box-<key> --label dat.box=<key> --runtime=sysbox-runc
   containers and builds use that route and resolver with no proxy settings.
 - `override.yml` is generated from `docker compose config --services`. Each service gets
   `tmpfs: [/sys/class/thermal, /sys/class/hwmon]`, because Sysbox fakes these files and
-  ClickHouse crashes on them. dat owns this file, and the project's compose stays as the
-  agent left it.
+  ClickHouse crashes on them. Services with a `build:` get `build: {network: host}`. In
+  `proxy` mode every service also gets `NO_PROXY`/`no_proxy` with `localhost` and the
+  service names. dat owns this file, and the project's compose stays as the agent left it.
+- A box keeps the mode it was created with (a proxy key in `state.json` means `proxy`);
+  if the repo's `stack.network` changed, the next gate tears it down and rebuilds it.
+  Teardown handles both: it disconnects `dat-proxy`, removes the egress container if any,
+  removes the network and, once the worktree is clean, the allowlist file.
 
 ### Image cache
 
@@ -256,16 +274,25 @@ So:
    `git check-ignore` when the box is created and refuses any that aren't ignored.
    This keeps secrets out of agent containers; it is not an exfiltration guard. Gate
    commands are agent-written and could copy them into the worktree.
-6. **One network per box, public internet only.** `dat-box-<key>` is `--internal` and
-   holds only the box and its egress container, so the egress is the only way out.
+6. **One network per box; the repo picks the uplink (`stack.network`).** `dat-box-<key>`
+   is `--internal` and holds only the box and its uplink, so that is the only way out.
    Box networks and `dat-agents` use an isolated gateway (`gateway_mode_ipv4/ipv6=isolated`,
-   Docker 28+), so the host has no address on them. The egress forwards only to public
-   addresses, so boxes can't reach each other, agent containers, the LAN, VPNs or the
-   host. Box root (NET_ADMIN in its netns) can change its own routes, but every path out
-   goes through the egress rules. Boxes have no hostname allowlist: a box holds no Claude
-   token, and an allowlist that must include `github.com` doesn't stop exfiltration of
-   the code or `files:` anyway, while it broke every tool that ignores proxy variables
-   (`pecl`, ssh git). Agent containers keep `dat-proxy` and its allowlist.
+   Docker 28+), so the host has no address on them. Box root (NET_ADMIN in its netns) can
+   change its own routes, but no route leads anywhere except through the uplink.
+   - **`proxy` (default):** the uplink is `dat-proxy`, which doesn't forward packets and
+     only connects to the box's allowlist (registries plus the repo's `egress:`). Direct
+     IP traffic has no route. This stops agent-written gate commands from sending
+     `files:` secrets, environment or source to arbitrary hosts; they can still reach
+     the allowlisted ones (a `github.com` entry is an exfiltration path). Tools that
+     ignore proxy variables (`pecl`, ssh git) fail.
+   - **`open`:** the uplink is the box's egress container, which forwards only to public
+     addresses, so boxes can't reach each other, agent containers, the LAN, VPNs or the
+     host, but any public host is reachable on any port. Anything in the box (code,
+     `files:`) can be sent anywhere public. For projects whose tools fight proxies
+     (aym: pecl, composer's git fallback, its GitLab npm registry).
+   - `egress:` applies to boxes in `proxy` mode and to agent containers in both modes;
+     `network: open` with an `egress:` list is valid (the list then limits agents only).
+     Agent containers always use `dat-proxy`.
 7. **Cache volumes are trusted per repository.** A reused volume is writable by box root,
    so an earlier run of the same repository can tamper with cached layers or pulled
    images. Accepted; volumes are never shared across repositories.
@@ -280,7 +307,7 @@ When any repo has a `stack:`, `dat doctor` checks:
 
 - `sysbox-runc` is listed in `docker info` runtimes. If not, it shows the install hint,
   including the "static binaries from the Ubuntu `.deb`" route for Fedora.
-- The `dat/box` and `dat/egress` images exist.
+- The `dat/box` image exists, and `dat/egress` when a repo uses `network: open`.
 - `data/worktrees` is on a `nosuid,nodev` mount.
 - Each `preload_images` entry exists locally.
 - No `setup_host` is set on a repo that has a box (the profile loader rejects it).
@@ -300,9 +327,12 @@ gateways are needed for agent jobs too). It warns, without failing, when:
   `files:` patterns (no paths outside the checkout, no `..`), lease selection, and `stack:`
   config parsing and validation.
 - **Integration, skipped when `sysbox-runc` is missing:** a two-service compose fixture
-  (`busybox` app plus `redis`) in `crates/dat/tests/`. It covers:
-  - egress: public hosts reachable on any port with no proxy set, host, LAN and
-    `dat-agents` peers not;
+  (`busybox` app plus `redis`) in `crates/dat/tests/`, run once per network mode. It covers:
+  - `proxy`: an allowlisted host is reachable through dat-proxy (200), an off-list one is
+    refused (403), direct IP egress fails, `NO_PROXY` lists `redis`, and the allowlist file
+    is gone after teardown;
+  - `open`: public hosts reachable on any port (`github.com` 443 and 22) with no proxy set;
+  - both: host, LAN and `dat-agents` peers out of reach;
   - the sweep leaves no root-owned or setuid files;
   - teardown removes the box and releases its lease.
 - **Unit for image resolution:** a context hash match, unchanged versus base, and a changed

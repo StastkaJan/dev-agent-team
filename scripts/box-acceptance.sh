@@ -3,6 +3,12 @@
 # Needs: Sysbox, dat/box, aym's ssp-* images on this host, an aym checkout (AYM_SRC),
 # and data/worktrees on a nosuid,nodev mount. Uses profile e2e with a temporary local
 # repos.yaml (backed up and restored). Usage: scripts/box-acceptance.sh
+# Network: `proxy`, the default mode, on purpose. The only in-box build here (ssp-rabbit)
+# pulls from Docker Hub, which is on every box allowlist, and the test needs nothing else
+# (vendor/ is copied in). aym's real recipe uses `network: open` for pecl, composer's git
+# fallback and its GitLab npm registry; set NETWORK=open to run this script that way
+# (needs `docker build -t dat/egress images/egress`).
+NETWORK=${NETWORK:-proxy}
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 AYM_SRC=${AYM_SRC:-$HOME/Projects/r2b2/aym}
@@ -47,6 +53,7 @@ aym:
     user: "$(id -u)"
     memory: 6g
     cpus: 4
+    network: $NETWORK
     preload_images:
       - ssp-app
       - ssp-assets
@@ -116,4 +123,5 @@ for k in ACC-A ACC-B ACC-C; do
 done
 [ -z "$(docker ps -a --filter label=dat.box --format '{{.Names}}' | grep '^dat-box-ACC-')" ] || fail "ACC boxes left"
 [ -z "$(docker network ls --format '{{.Name}}' | grep '^dat-box-ACC-')" ] || fail "ACC box networks left"
+[ -z "$(docker ps -a --format '{{.Names}}' | grep '^dat-egress-ACC-')" ] || fail "ACC egress containers left"
 echo; echo "ACCEPTANCE PASSED"
