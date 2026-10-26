@@ -370,11 +370,20 @@ pub fn proxy_run_args(allow: &Path) -> Vec<String> {
         .collect()
 }
 
-/// `cat /proc/sys/net/ipv4/ip_forward /proc/sys/net/ipv6/conf/all/forwarding` stdout: every
-/// value that could be read is 0 (the IPv6 file is absent when IPv6 is off).
-pub fn forwarding_off(cat: &str) -> bool {
-    let vals: Vec<&str> = cat.split_whitespace().collect();
-    !vals.is_empty() && vals.iter().all(|v| *v == "0")
+/// `docker inspect -f PROXY_STATE dat-proxy`: the proxy's state and its configured sysctl.
+pub const PROXY_STATE: &str = "{{.State.Running}} {{index .HostConfig.Sysctls \"net.ipv4.ip_forward\"}}";
+
+/// True if the proxy must be (re)created: not running, or not started with forwarding off.
+/// Decided from static config, so a failing `docker exec` never recreates a working proxy.
+pub fn proxy_needs_recreate(state: &str) -> bool {
+    let f: Vec<&str> = state.split_whitespace().collect();
+    f != ["true", "0"]
+}
+
+/// `docker network inspect -f '{{range .Containers}}{{.Name}} {{end}}'`: containers other than
+/// dat-proxy. Any of them blocks recreating dat-agents.
+pub fn others_on_network(names: &str) -> Vec<&str> {
+    names.split_whitespace().filter(|n| *n != PROXY).collect()
 }
 
 fn out(args: &[&str]) -> Result<std::process::Output> {
@@ -396,10 +405,12 @@ fn ensure_agents_network(docker: impl Fn(&[&str]) -> Result<bool>) -> Result<boo
     if is_isolated(&String::from_utf8_lossy(&inspect.stdout)) {
         return Ok(false);
     }
-    let jobs = out(&["ps", "-q", "--filter", &format!("network={NETWORK}"), "--filter", "label=dat.job"])?;
-    if !String::from_utf8_lossy(&jobs.stdout).trim().is_empty() {
+    let attached = out(&["network", "inspect", "-f", "{{range .Containers}}{{.Name}} {{end}}", NETWORK])?;
+    let attached = String::from_utf8_lossy(&attached.stdout).into_owned();
+    let others = others_on_network(&attached);
+    if !others.is_empty() {
         eprintln!("warning: {NETWORK} has no isolated gateway, so containers on it can reach host services; \
-            agent jobs are running, so it is recreated on a later job");
+            it is recreated on a later job once nothing but {PROXY} is on it (now: {})", others.join(", "));
         return Ok(false);
     }
     require_isolated_gateways()?;
@@ -435,10 +446,14 @@ pub fn ensure_network(root: &Path) -> Result<()> {
             .status()?
             .success())
     };
+    // One caller at a time: the dat-agents migration and proxy (re)creation must not race
+    // another job's ensure_network (`network rm` under it, two `docker run --name dat-proxy`).
+    std::fs::create_dir_all(root.join("data"))?;
+    let lock = std::fs::File::create(root.join("data/.network.lock"))?;
+    lock.lock()?;
     let reconnect = ensure_agents_network(docker)?;
-    let running = out(&["inspect", "-f", "{{.State.Running}}", PROXY])?;
-    let forwarding = out(&["exec", PROXY, "cat", "/proc/sys/net/ipv4/ip_forward", "/proc/sys/net/ipv6/conf/all/forwarding"])?;
-    if String::from_utf8_lossy(&running.stdout).trim() != "true" || !forwarding_off(&String::from_utf8_lossy(&forwarding.stdout)) {
+    let state = out(&["inspect", "-f", PROXY_STATE, PROXY])?;
+    if proxy_needs_recreate(&String::from_utf8_lossy(&state.stdout)) {
         let allow = root.join("data/proxy/allow");
         std::fs::create_dir_all(&allow)?;
         docker(&["rm", "-f", PROXY])?;
@@ -528,8 +543,12 @@ mod tests {
         let a = proxy_run_args(Path::new("/d/proxy/allow")).join(" ");
         assert!(a.contains("--sysctl net.ipv4.ip_forward=0 --sysctl net.ipv6.conf.all.forwarding=0"), "{a}");
         assert!(a.contains("--cap-drop ALL") && a.ends_with("-v /d/proxy/allow:/allow:ro dat/proxy"), "{a}");
-        assert!(forwarding_off("0\n0\n") && forwarding_off("0\n"));
-        assert!(!forwarding_off("1\n0\n") && !forwarding_off("0\n1\n") && !forwarding_off(""));
+        assert!(!proxy_needs_recreate("true 0\n"));
+        // No sysctl configured (an old proxy), stopped, or missing (inspect prints nothing).
+        assert!(proxy_needs_recreate("true <no value>\n") && proxy_needs_recreate("true \n"));
+        assert!(proxy_needs_recreate("false 0") && proxy_needs_recreate("") && proxy_needs_recreate("true 1"));
+        assert_eq!(others_on_network("dat-proxy \n"), Vec::<&str>::new());
+        assert_eq!(others_on_network("dat-j1 dat-proxy dat-boxtest-peer "), ["dat-j1", "dat-boxtest-peer"]);
     }
 
     #[test]
