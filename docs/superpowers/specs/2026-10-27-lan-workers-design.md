@@ -317,6 +317,25 @@ workers:
 - **One daemon serving several laptops** is supported. Op ids are random, so laptops don't see
   each other's ops, and they share the worker's box budget and job limit.
 
+## 11a. Decisions from planning
+These came up while writing Plan 1 against the current code.
+
+- **Commit identity.** The worker's bare repo uses the laptop's `user.name`/`user.email`, sent with
+  `sync_code`, so commits look like local runs.
+- **`setup_host` on a worker run** is refused. It would run with the laptop user's git and npm
+  access on the worker. This is the same rule as for box repos.
+- **`/refs` mounts** (the profile's other repositories, read-only for agents) aren't available on
+  workers in Plan 1. Plan 2 syncs them shallowly through the same tunnel.
+- **The fetch-back ref is `refs/dat/run/<key>`,** not `refs/dat/<key>`. The review track already
+  uses `refs/dat/<key>/head`, and git refuses a ref that is also a prefix.
+- **Tunnel details.** The laptop's `upload-pack` runs on the source's git dir with `--strict` and
+  `uploadpack.allowReachableSHA1InWant=true`, so the worker can fetch the start commit by SHA. The
+  tunnel speaks protocol v0, because git doesn't pass `GIT_PROTOCOL` to `ext::` commands.
+- **Shared Docker on the loopback e2e.** One machine means one Docker. The laptop's reaper never
+  touches worker-owned boxes, the worker reaps only its own, and the test points the worker's
+  allowlist dir at the shared proxy's.
+- **`dat stack ls` machine column** moves to Plan 4, together with `dat worker status`.
+
 ## 12. Follow-ups
 - Moving the PR review track and chat to workers.
 - Resuming an agent job mid-job, with a checkpoint inside a Claude session.
