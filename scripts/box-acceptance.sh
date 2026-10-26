@@ -51,7 +51,7 @@ aym:
       - ssp-rabbit
       - ssp-assets
       - {image: ssp-app, context: _docker/app, build_args: {DOCKER_UID: "$(id -u)"}}
-    files: [.env, .env.local, "backend/src/**/config.local.neon"]
+    files: [.env.local, "backend/src/**/config.local.neon"]
     prepare: |
       mkdir -p .worktrees.d && chown $(id -u):$(id -g) .worktrees.d
       docker network inspect intranet >/dev/null 2>&1 || docker network create --subnet 172.21.0.0/16 intranet

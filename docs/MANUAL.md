@@ -218,7 +218,7 @@ aym:
     preload_images:                    # copied from this machine's image store
       - ssp-rabbit
       - {image: ssp-app, context: _docker/app, build_args: {DOCKER_UID: "1000"}}
-    files: [.env, .env.local, "backend/src/*/config/config.local.neon"]
+    files: [.env.local, "backend/src/*/config/config.local.neon"]
     prepare: |                         # runs in the box before `compose up`
       docker network inspect intranet >/dev/null 2>&1 || docker network create intranet
     memory: 10g                        # defaults 8g / 4 CPUs

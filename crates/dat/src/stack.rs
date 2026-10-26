@@ -258,7 +258,12 @@ pub fn resolve_files(source: &Path, wt: &Path, patterns: &[String]) -> anyhow::R
             .args(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", pat]).output()?;
         anyhow::ensure!(ls.status.success(), "git ls-files {pat} in {}", source.display());
         let rels: Vec<String> = String::from_utf8(ls.stdout)?.split('\0').filter(|s| !s.is_empty()).map(String::from).collect();
-        anyhow::ensure!(!rels.is_empty(), "files: {pat:?} matched nothing ignored in {}", source.display());
+        if rels.is_empty() {
+            let tracked = std::process::Command::new("git").arg("-C").arg(source).args(["ls-files", "--", pat]).output()?;
+            anyhow::ensure!(tracked.stdout.is_empty(),
+                "files: {pat:?} is tracked by git, so every worktree already has it; remove it from `files:`");
+            anyhow::bail!("files: {pat:?} matched nothing ignored in {}", source.display());
+        }
         for rel in rels {
             let src = source.join(&rel);
             let meta = std::fs::symlink_metadata(&src).with_context(|| src.display().to_string())?;
@@ -1002,6 +1007,9 @@ mod tests {
         assert_eq!(rels, [".env", "backend/src/a/config/config.local.neon"]);
         assert_eq!(got[0].0, src.join(".env"));
         assert!(resolve_files(&src, &wt, &["tracked.txt".into()]).unwrap_err().to_string().contains("matched nothing"));
+        git_in(&src, &["add", "tracked.txt"]);
+        let err = resolve_files(&src, &wt, &["tracked.txt".into()]).unwrap_err().to_string();
+        assert!(err.contains("tracked by git") && err.contains("remove it from `files:`"), "{err}");
         std::fs::write(wt.join(".gitignore"), "").unwrap(); // the branch no longer ignores it
         assert!(resolve_files(&src, &wt, &[".env".into()]).unwrap_err().to_string().contains("not ignored"));
         std::fs::write(wt.join(".gitignore"), ".env\n").unwrap();

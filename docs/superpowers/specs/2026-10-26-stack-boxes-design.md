@@ -44,8 +44,8 @@ aym:
     user: "1000"                       # optional, uid[:gid] for commands
     preload_images: [ssp-app, ssp-assets, ssp-rabbit]  # copied from the worker's own image store
     files:                             # mounted read-only from the trusted source checkout,
-      - .env                           # into the box only; never in the worktree that agents see
-      - .env.local
+      - .env.local                     # into the box only; never in the worktree that agents see
+                                       # (aym's .env is tracked, so every worktree already has it)
       - "backend/src/*/config/config.local.neon"
     prepare: |                         # shell, runs inside the box as box root, before `compose up`
       mkdir -p .worktrees.d && chown 1000:1000 .worktrees.d
