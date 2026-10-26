@@ -97,6 +97,8 @@ pub struct App {
     pub sem: tokio::sync::Semaphore,
     pub tracker: Tracker,
     pub active: Mutex<HashSet<String>>,
+    /// Set while a reaper pass runs, so passes don't overlap.
+    pub reaping: Arc<std::sync::atomic::AtomicBool>,
 }
 
 struct RunningCredential<'a> {
@@ -114,6 +116,12 @@ impl Drop for RunningCredential<'_> {
 
 pub fn state_str(s: IssueState) -> String {
     serde_json::to_value(s).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
+}
+
+/// States that run gates; a run's box is reaped in every other state (stack.rs).
+pub(crate) fn needs_box(state: IssueState) -> bool {
+    use IssueState::*;
+    matches!(state, Planning | Chunks | CodeReview | Verify)
 }
 
 pub fn parse_state(s: &str) -> Result<IssueState> {
@@ -567,7 +575,6 @@ impl App {
         if ctx.planning_rounds >= MAX_PLANNING_ROUNDS { bail!("lead reached the {MAX_PLANNING_ROUNDS}-attempt limit; needs direction"); }
         self.ensure_worktree(key, ctx).await?;
         let repo = self.repo(ctx)?.clone();
-        let wt = Self::wt(ctx)?;
         // Save the attempt before the call so restarts cannot reset the retry cap.
         ctx.planning_rounds += 1;
         self.save_ctx(key, ctx)?;
@@ -599,7 +606,7 @@ impl App {
         ctx.lead_output = Some(out);
         ctx.feedback.clear();
         self.save_ctx(key, ctx)?;
-        let results = gates::green(&self.root, &repo, &wt).await?;
+        let results = gates::green(&self.target(key, ctx)?).await?;
         for r in &results {
             self.event(key, "gate", json!({"name": r.name, "ok": r.ok}))?;
             if !r.ok { ctx.feedback.push(format!("{} failed:\n{}", r.name, r.output)); }
@@ -738,14 +745,14 @@ impl App {
             ctx.worktree = Some(wt.clone());
             self.save_ctx(key, ctx)?;
         }
-        if let Some(r) = gates::setup(&self.root, &repo, &wt).await? {
+        if let Some(r) = gates::setup(&self.target(key, ctx)?).await? {
             self.event(key, "gate", json!({"name": r.name, "ok": r.ok}))?;
             if !r.ok {
                 bail!("setup failed:\n{}", r.output);
             }
         }
         if ctx.baseline_ok.is_none() {
-            let ok = gates::tests(&self.root, &repo, &wt).await?.is_none_or(|r| r.ok);
+            let ok = gates::tests(&self.target(key, ctx)?).await?.is_none_or(|r| r.ok);
             ctx.baseline_ok = Some(ok);
             self.event(key, "gate", json!({"name": "baseline", "ok": ok}))?;
             self.save_ctx(key, ctx)?;
@@ -802,6 +809,19 @@ impl App {
         Ok(IssueState::CodeReview)
     }
 
+    /// Gate target for this run; box events go to the run's event log.
+    pub(crate) fn target(&self, key: &str, ctx: &Ctx) -> Result<crate::stack::Target> {
+        let (root, k) = (self.root.clone(), key.to_string());
+        let sink: crate::stack::Sink = Arc::new(move |kind, data| {
+            if let Ok(c) = db::open(&root.join("data/state.db")) { let _ = db::event(&c, Some(&k), None, kind, &data); }
+        });
+        Ok(crate::stack::Target {
+            root: self.root.clone(), key: key.into(), repo_name: ctx.repo.clone().context("repository name")?,
+            repo: self.repo(ctx)?.clone(), wt: Self::wt(ctx)?, base_sha: ctx.base_sha.clone(),
+            boxes: self.profile.boxes.clone(), managed: true, sink,
+        })
+    }
+
     pub(crate) fn wt(ctx: &Ctx) -> Result<PathBuf> {
         ctx.worktree.clone().context("no worktree")
     }
@@ -823,7 +843,7 @@ impl App {
                         let mut input = base(ctx);
                         input["findings"] = findings;
                         self.agent(key, ctx, "test_author", input).await?;
-                        let run = gates::tests(&self.root, &repo, &wt).await?;
+                        let run = gates::tests(&self.target(key, ctx)?).await?;
                         let passes = run.as_ref().is_none_or(|r| r.ok);
                         // Refactors: guard tests pin current behaviour, so they pass now.
                         // Behaviour changes: new tests must fail first (only meaningful
@@ -868,8 +888,7 @@ impl App {
     }
 
     async fn implement(&self, key: &str, ctx: &mut Ctx, chunk: &Value, repo: &profile::Repo) -> Result<()> {
-        let wt = Self::wt(ctx)?;
-        let failing = gates::tests(&self.root, repo, &wt).await?.map(|r| r.output).unwrap_or_default();
+        let failing = gates::tests(&self.target(key, ctx)?).await?.map(|r| r.output).unwrap_or_default();
         let mut input = json!({"chunk": chunk, "brief": ctx.brief, "failing": failing});
         for _ in 0..MAX_DEBATE_ROUNDS {
             let out = self.agent(key, ctx, "implementer", input.clone()).await?;
@@ -890,10 +909,9 @@ impl App {
         bail!("implementer kept disputing the tests")
     }
 
-    async fn green_fix(&self, key: &str, ctx: &mut Ctx, chunk: &Value, repo: &profile::Repo) -> Result<()> {
-        let wt = Self::wt(ctx)?;
+    async fn green_fix(&self, key: &str, ctx: &mut Ctx, chunk: &Value, _repo: &profile::Repo) -> Result<()> {
         for attempt in 0..=MAX_GATE_FIXES {
-            let results = gates::green(&self.root, repo, &wt).await?;
+            let results = gates::green(&self.target(key, ctx)?).await?;
             for r in &results {
                 self.event(key, "gate", json!({"name": r.name, "ok": r.ok}))?;
             }
@@ -1118,10 +1136,38 @@ impl App {
         Ok(())
     }
 
+    /// Removes boxes whose run is DONE, gone, or in a state without gates.
+    async fn reap_boxes(self: Arc<Self>) {
+        use std::sync::atomic::Ordering;
+        if self.reaping.swap(true, Ordering::SeqCst) { return; }
+        let keep: Result<HashSet<String>> = self.db(|c| {
+            let mut s = c.prepare("SELECT key, state FROM issues WHERE state != 'DONE'")?;
+            let rows = s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows.into_iter().filter(|(_, st)| parse_state(st).is_ok_and(needs_box)).map(|(k, _)| k).collect())
+        });
+        match keep {
+            Ok(keep) => match crate::stack::reap(&self.root, |k| keep.contains(k)).await {
+                Ok((removed, failed)) => {
+                    for key in removed { let _ = self.event(&key, "box_down", json!({})); }
+                    for (key, err) in failed {
+                        eprintln!("box reaper: {key}: {err}");
+                        let _ = self.event(&key, "box_teardown_failed", json!({"error": err}));
+                    }
+                }
+                Err(e) => eprintln!("box reaper: {e:#}"),
+            },
+            Err(e) => eprintln!("box reaper: {e:#}"),
+        }
+        self.reaping.store(false, Ordering::SeqCst);
+    }
+
     pub async fn serve(self: Arc<Self>) -> Result<()> {
         if self.profile.features().coding || self.profile.features().reviews { self.recover()?; }
+        self.clone().reap_boxes().await;
         let revision = crate::settings::revision(&self.root)?;
         let mut next_poll = 0;
+        let mut next_reap = db::now() + 60;
         loop {
             if crate::settings::revision(&self.root)? != revision {
                 if self.active.lock().unwrap().is_empty() {
@@ -1140,6 +1186,10 @@ impl App {
                     eprintln!("review poll failed: {e:#}");
                 }
                 next_poll = db::now() + POLL_SECS;
+            }
+            if db::now() >= next_reap {
+                next_reap = db::now() + 60;
+                tokio::spawn(self.clone().reap_boxes());
             }
             let keys: Vec<String> = self.db(|c| {
                 let mut s = c.prepare("SELECT key FROM issues WHERE state != 'DONE' ORDER BY created_at")?;
@@ -1165,6 +1215,14 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn boxes_only_live_in_gate_states() {
+        use IssueState::*;
+        for s in [Planning, Chunks, CodeReview, Verify] { assert!(needs_box(s), "{s:?}"); }
+        for s in [Detected, Triage, NeedsInfo, PlanReview, PrDraft, CiWait, Uat, PrReady, PrMonitor, Done, Escalated, WaitingQuota,
+                  ReviewContext, ReviewLoop, MyReview, ReviewWatch] { assert!(!needs_box(s), "{s:?}"); }
+    }
+
     use super::*;
 
     #[tokio::test]
@@ -1181,7 +1239,7 @@ mod tests {
             tracker: crate::tracker::Tracker::Local { dir: tmp.path().into() },
             creds: vec![], agents: Default::default(), model_override: None,
             conn: std::sync::Mutex::new(conn), running: Default::default(),
-            sem: tokio::sync::Semaphore::new(1), active: Default::default(), root,
+            sem: tokio::sync::Semaphore::new(1), active: Default::default(), reaping: Default::default(), root,
         };
         for key in ["PKG-1", review.as_str()] {
             let before = serde_json::to_value(app.load(key).unwrap().2).unwrap();
@@ -1201,7 +1259,7 @@ mod tests {
             tracker: Tracker::Local { dir: tmp.path().into() },
             creds: vec![], agents: Default::default(), model_override: None,
             conn: Mutex::new(conn), running: Default::default(),
-            sem: tokio::sync::Semaphore::new(1), active: Default::default(),
+            sem: tokio::sync::Semaphore::new(1), active: Default::default(), reaping: Default::default(),
             root: tmp.path().into(),
         };
         let dir = tmp.path().join("data/local/prs/calc");
@@ -1266,7 +1324,7 @@ mod tests {
             tracker: Tracker::Local { dir: tmp.path().into() },
             creds: vec![], model_override: None, conn: Mutex::new(conn),
             running: Default::default(), sem: tokio::sync::Semaphore::new(0),
-            active: Default::default(), root,
+            active: Default::default(), reaping: Default::default(), root,
         };
         let stop = async {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;

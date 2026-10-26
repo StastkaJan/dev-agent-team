@@ -630,13 +630,15 @@ pub async fn teardown(root: &Path, key: &str) -> Result<()> {
 
 /// Removes every managed box whose run no longer needs one (`keep` says which runs do).
 /// Also finishes teardowns that removed the container but left the box dir (worktree was dirty).
-pub async fn reap(root: &Path, keep: impl Fn(&str) -> bool) -> Result<Vec<String>> {
-    let mut removed = Vec::new();
+pub async fn reap(root: &Path, keep: impl Fn(&str) -> bool) -> Result<(Vec<String>, Vec<(String, String)>)> {
+    let (mut removed, mut failed) = (Vec::new(), Vec::new());
     let boxes = list()?;
     for b in &boxes {
         if b.managed && !keep(&b.key) {
-            teardown(root, &b.key).await?;
-            removed.push(b.key.clone());
+            match teardown(root, &b.key).await {
+                Ok(()) => removed.push(b.key.clone()),
+                Err(e) => failed.push((b.key.clone(), format!("{e:#}"))),
+            }
         }
     }
     if let Ok(entries) = std::fs::read_dir(root.join("data/boxes")) {
@@ -645,12 +647,14 @@ pub async fn reap(root: &Path, keep: impl Fn(&str) -> bool) -> Result<Vec<String
             if key.starts_with('.') || !e.path().is_dir() || boxes.iter().any(|b| b.key == key) { continue; }
             let managed = read_state(&e.path()).is_some_and(|s| s.2);
             if managed && !keep(&key) {
-                teardown(root, &key).await?;
-                removed.push(key);
+                match teardown(root, &key).await {
+                    Ok(()) => removed.push(key),
+                    Err(e) => failed.push((key, format!("{e:#}"))),
+                }
             }
         }
     }
-    Ok(removed)
+    Ok((removed, failed))
 }
 
 #[cfg(test)]

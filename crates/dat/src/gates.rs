@@ -3,6 +3,7 @@
 
 use crate::profile::Repo;
 use crate::runner::{random_key, NETWORK};
+use crate::stack::Target;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
@@ -99,9 +100,17 @@ async fn run_host(root: &Path, repo: &Repo, wt: &Path, cmd: &str) -> Result<Gate
     Ok(GateResult { name: "setup_host".into(), ok, output: tail(&text) })
 }
 
+async fn run(t: &Target, name: &str, cmd: &str) -> Result<GateResult> {
+    if t.repo.stack.is_some() {
+        crate::stack::exec(t, name, cmd).await
+    } else {
+        run_cmd(&t.root, &t.repo, &t.wt, name, cmd).await
+    }
+}
+
 /// Install dependencies when the worktree is new or its manifests changed.
-pub async fn setup(root: &Path, repo: &Repo, wt: &Path) -> Result<Option<GateResult>> {
-    let c = &repo.commands;
+pub async fn setup(t: &Target) -> Result<Option<GateResult>> {
+    let (c, wt) = (&t.repo.commands, t.wt.as_path());
     let stamp = deps_stamp(wt);
     if (c.setup_host.is_none() && c.setup.is_none())
         || std::fs::read_to_string(marker(wt)).is_ok_and(|m| m == stamp)
@@ -110,10 +119,10 @@ pub async fn setup(root: &Path, repo: &Repo, wt: &Path) -> Result<Option<GateRes
     }
     let mut r = None;
     if let Some(cmd) = &c.setup_host {
-        r = Some(run_host(root, repo, wt, cmd).await?);
+        r = Some(run_host(&t.root, &t.repo, wt, cmd).await?);
     }
     if let (Some(cmd), true) = (&c.setup, r.as_ref().is_none_or(|r| r.ok)) {
-        r = Some(run_cmd(root, repo, wt, "setup", cmd).await?);
+        r = Some(run(t, "setup", cmd).await?);
     }
     if r.as_ref().is_some_and(|r| r.ok) {
         std::fs::write(marker(wt), stamp)?;
@@ -121,26 +130,26 @@ pub async fn setup(root: &Path, repo: &Repo, wt: &Path) -> Result<Option<GateRes
     Ok(r)
 }
 
-pub async fn tests(root: &Path, repo: &Repo, wt: &Path) -> Result<Option<GateResult>> {
-    if let Some(r) = setup(root, repo, wt).await?.filter(|r| !r.ok) {
+pub async fn tests(t: &Target) -> Result<Option<GateResult>> {
+    if let Some(r) = setup(t).await?.filter(|r| !r.ok) {
         return Ok(Some(r));
     }
-    match &repo.commands.test {
-        Some(cmd) => run_cmd(root, repo, wt, "test", cmd).await.map(Some),
+    match &t.repo.commands.test {
+        Some(cmd) => run(t, "test", cmd).await.map(Some),
         None => Ok(None),
     }
 }
 
 /// Green gate: every configured check, stopping at the first failure.
-pub async fn green(root: &Path, repo: &Repo, wt: &Path) -> Result<Vec<GateResult>> {
-    let c = &repo.commands;
+pub async fn green(t: &Target) -> Result<Vec<GateResult>> {
+    let c = &t.repo.commands;
     let mut results = vec![];
-    if let Some(r) = setup(root, repo, wt).await?.filter(|r| !r.ok) {
+    if let Some(r) = setup(t).await?.filter(|r| !r.ok) {
         return Ok(vec![r]);
     }
     for (name, cmd) in [("lint", &c.lint), ("typecheck", &c.typecheck), ("test", &c.test), ("build", &c.build)] {
         if let Some(cmd) = cmd {
-            let r = run_cmd(root, repo, wt, name, cmd).await?;
+            let r = run(t, name, cmd).await?;
             let failed = !r.ok;
             results.push(r);
             if failed {
@@ -161,16 +170,18 @@ mod tests {
         let wt = tmp.path().join("KEY-1");
         std::fs::create_dir(&wt).unwrap();
         let repo: Repo = serde_yaml::from_str("vcs: local\ncommands: {setup_host: 'echo run >> ../count'}").unwrap();
+        let t = crate::stack::Target { root: tmp.path().into(), key: "KEY-1".into(), repo_name: "r".into(), repo, wt: wt.clone(),
+            base_sha: None, boxes: Default::default(), managed: false, sink: crate::stack::noop_sink() };
         let runs = || std::fs::read_to_string(tmp.path().join("count")).unwrap_or_default().lines().count();
-        assert!(setup(tmp.path(), &repo, &wt).await.unwrap().unwrap().ok);
-        assert!(setup(tmp.path(), &repo, &wt).await.unwrap().is_none());
+        assert!(setup(&t).await.unwrap().unwrap().ok);
+        assert!(setup(&t).await.unwrap().is_none());
         assert_eq!(runs(), 1);
         std::fs::write(wt.join("package-lock.json"), "{}").unwrap();
-        assert!(tests(tmp.path(), &repo, &wt).await.unwrap().is_none());
+        assert!(tests(&t).await.unwrap().is_none());
         assert_eq!(runs(), 2);
         std::fs::create_dir(wt.join("frontend")).unwrap();
         std::fs::write(wt.join("frontend/package.json"), "{}").unwrap();
-        assert!(tests(tmp.path(), &repo, &wt).await.unwrap().is_none());
+        assert!(tests(&t).await.unwrap().is_none());
         assert_eq!(runs(), 3);
     }
 }

@@ -204,6 +204,7 @@ async fn main() -> Result<()> {
                 running: Default::default(),
                 sem: tokio::sync::Semaphore::new(max_jobs),
                 active: Default::default(),
+                reaping: Default::default(),
                 root: root.clone(),
                 profile,
                 agents,
