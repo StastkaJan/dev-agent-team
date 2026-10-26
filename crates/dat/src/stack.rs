@@ -19,6 +19,80 @@ pub fn cache_volume(repo: &str, n: usize) -> String {
     format!("dat-boxcache-{safe}-{n}")
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoxInfo {
+    pub key: String,
+    pub repo: String,
+    pub memory: u64,
+    pub volume: String,
+    pub proxy_key: String,
+    pub managed: bool,
+    pub running: bool,
+}
+
+/// `docker ps -a --filter label=dat.box --format …` columns for `parse_ps`.
+pub const PS_FORMAT: &str = "{{.Label \"dat.box\"}}\t{{.Label \"dat.repo\"}}\t{{.Label \"dat.memory\"}}\t{{.Label \"dat.boxcache\"}}\t{{.Label \"dat.proxykey\"}}\t{{.Label \"dat.managed\"}}\t{{.State}}";
+
+pub fn parse_ps(out: &str) -> Vec<BoxInfo> {
+    out.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            (f.len() == 7 && !f[0].is_empty()).then(|| BoxInfo {
+                key: f[0].into(),
+                repo: f[1].into(),
+                memory: f[2].parse().unwrap_or(0),
+                volume: f[3].into(),
+                proxy_key: f[4].into(),
+                managed: f[5] == "true",
+                running: f[6] == "running",
+            })
+        })
+        .collect()
+}
+
+pub struct Limits {
+    pub budget: u64,
+    pub max: usize,
+}
+
+pub(crate) fn mem_total(meminfo: &str) -> Option<u64> {
+    let kb: u64 = meminfo.lines().find_map(|l| l.strip_prefix("MemTotal:"))?.trim().trim_end_matches("kB").trim().parse().ok()?;
+    Some(kb * 1024)
+}
+
+pub fn limits(b: &crate::profile::Boxes) -> anyhow::Result<Limits> {
+    let budget = match &b.memory_budget {
+        Some(s) => crate::profile::parse_bytes(s)?,
+        None => mem_total(&std::fs::read_to_string("/proc/meminfo").unwrap_or_default()).unwrap_or(8 << 30) / 2,
+    };
+    Ok(Limits { budget, max: b.max })
+}
+
+pub enum Admit {
+    /// Cache volume this box leases.
+    Volume(String),
+    /// Why it has to wait.
+    Wait(String),
+}
+
+pub fn admit(boxes: &[BoxInfo], repo_name: &str, stack: &Stack, memory: u64, l: &Limits) -> Admit {
+    let gib = |b: u64| format!("{:.1} GiB", b as f64 / (1u64 << 30) as f64);
+    if boxes.len() >= l.max {
+        return Admit::Wait(format!("{} of {} boxes running", boxes.len(), l.max));
+    }
+    let used: u64 = boxes.iter().map(|b| b.memory).sum();
+    if used + memory > l.budget {
+        return Admit::Wait(format!("box memory budget: {} in use + {} needed > {}", gib(used), gib(memory), gib(l.budget)));
+    }
+    if boxes.iter().filter(|b| b.repo == repo_name).count() >= stack.max_boxes {
+        return Admit::Wait(format!("{repo_name}: max_boxes {} reached", stack.max_boxes));
+    }
+    match (0..stack.max_boxes).map(|n| cache_volume(repo_name, n)).find(|v| !boxes.iter().any(|b| &b.volume == v)) {
+        Some(v) => Admit::Volume(v),
+        None => Admit::Wait(format!("{repo_name}: all cache volumes leased")),
+    }
+}
+
 pub struct BoxSpec<'a> {
     pub key: &'a str,
     pub repo_name: &'a str,
@@ -157,5 +231,45 @@ mod tests {
             assert!(hosts.iter().any(|x| x == h), "{h}");
         }
         assert_eq!(cache_volume("my repo/x", 1), "dat-boxcache-my-repo-x-1");
+    }
+
+    fn info(key: &str, repo: &str, gib: u64, volume: &str) -> BoxInfo {
+        BoxInfo { key: key.into(), repo: repo.into(), memory: gib << 30, volume: volume.into(), proxy_key: "k".into(), managed: true, running: true }
+    }
+
+    impl BoxInfo {
+        fn with_proxy(mut self, k: &str) -> Self { self.proxy_key = k.into(); self }
+    }
+
+    #[test]
+    fn parse_ps_reads_labels() {
+        let out = "AYM-1\taym\t10737418240\tdat-boxcache-aym-0\tk1\ttrue\trunning\nX-2\tcalc\t1024\tdat-boxcache-calc-0\tk2\tfalse\texited\n";
+        let b = parse_ps(out);
+        assert_eq!(b.len(), 2);
+        assert_eq!(b[0], info("AYM-1", "aym", 10, "dat-boxcache-aym-0").with_proxy("k1"));
+        assert!(!b[1].running && !b[1].managed);
+    }
+
+    #[test]
+    fn admission_respects_budget_count_and_repo_cap() {
+        let stack = compose_repo().stack.unwrap(); // max_boxes 2
+        let l = Limits { budget: 13 << 30, max: 2 };
+        assert!(matches!(admit(&[], "aym", &stack, 10 << 30, &l), Admit::Volume(v) if v == "dat-boxcache-aym-0"));
+        let one = [info("A", "aym", 10, "dat-boxcache-aym-0")];
+        assert!(matches!(admit(&one, "aym", &stack, 10 << 30, &l), Admit::Wait(r) if r.contains("budget")));
+        assert!(matches!(admit(&one, "aym", &stack, 3 << 30, &l), Admit::Volume(v) if v == "dat-boxcache-aym-1"));
+        let two = [info("A", "calc", 1, "dat-boxcache-calc-0"), info("B", "calc", 1, "dat-boxcache-calc-1")];
+        assert!(matches!(admit(&two, "aym", &stack, 1 << 30, &l), Admit::Wait(r) if r.contains("boxes running")));
+        let roomy = Limits { budget: 64 << 30, max: 5 };
+        let mine = [info("A", "aym", 1, "dat-boxcache-aym-0"), info("B", "aym", 1, "dat-boxcache-aym-1")];
+        assert!(matches!(admit(&mine, "aym", &stack, 1 << 30, &roomy), Admit::Wait(r) if r.contains("max_boxes")));
+    }
+
+    #[test]
+    fn budget_defaults_to_half_of_ram() {
+        assert_eq!(mem_total("MemTotal:       28490000 kB\nMemFree: 1 kB\n"), Some(28490000 * 1024));
+        let l = limits(&crate::profile::Boxes { memory_budget: Some("16g".into()), max: 3 }).unwrap();
+        assert_eq!((l.budget, l.max), (16 << 30, 3));
+        assert!(limits(&Default::default()).unwrap().budget > 0);
     }
 }
