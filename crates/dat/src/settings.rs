@@ -590,7 +590,11 @@ pub async fn apply(root: &Path, conn: &Connection, action: &str, input: Value) -
             atomic_write(&root.join("config/active_profile"), name.as_bytes(), false)?;
             read(root)
         }
-        "doctor" => Ok(json!(doctor(root)?)),
+        "doctor" => {
+            let mut rows = doctor(root)?;
+            rows.extend(doctor_workers(root).await?);
+            Ok(json!(rows))
+        }
         "reset" => {
             let name = profile::active_name(root);
             ensure!(identifier(&name), "invalid profile name");
@@ -845,6 +849,18 @@ fn box_memory_check(stack: &profile::Stack, budget: u64, profile: &str) -> Resul
 
 /// Local setup check for a fresh machine: what is missing and the command that fixes it.
 /// Network logins (acli, bkt, gh, glab) are only checked for presence; "Test connections" calls them.
+/// The Workers section of `dat doctor` (spec §9): per worker, whether it is reachable, its
+/// version, its health and which repositories can run there; each at most
+/// `worker::cli::STATUS_TIMEOUT`, all at once.
+pub async fn doctor_workers(root: &Path) -> Result<Vec<Value>> {
+    let p = profile::load(root, &profile::active_name(root))?;
+    if p.workers.is_empty() {
+        return Ok(vec![]);
+    }
+    let all = crate::worker::status::status_all(root, &p, &[], crate::worker::cli::STATUS_TIMEOUT).await;
+    Ok(all.iter().flat_map(crate::worker::status::doctor_rows).collect())
+}
+
 pub fn doctor(root: &Path) -> Result<Vec<Value>> {
     let ok = |name: &str, detail: String| json!({"name": name, "ok": true, "detail": detail});
     let fail = |name: &str, detail: String| json!({"name": name, "ok": false, "detail": detail});

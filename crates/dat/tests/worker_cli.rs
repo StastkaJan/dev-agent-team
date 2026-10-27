@@ -156,6 +156,21 @@ fn loopback(dir: &Path, worker: &Path) -> std::path::PathBuf {
 }
 
 #[test]
+fn doctor_and_stack_ls_include_the_workers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = fake_docker_path(tmp.path());
+    let w = tmp.path().join("worker");
+    let _stop = StopDaemon(&w);
+    let l = loopback(tmp.path(), &w);
+    let doc = dat(&l, &path).env_remove("DAT_PROFILE").arg("doctor").output().unwrap();
+    let out = String::from_utf8_lossy(&doc.stdout);
+    assert!(out.contains("Worker loop"), "{out}{}", String::from_utf8_lossy(&doc.stderr));
+    let ls = dat(&l, &path).env_remove("DAT_PROFILE").args(["stack", "ls"]).output().unwrap();
+    assert!(ls.status.success(), "{}", String::from_utf8_lossy(&ls.stderr));
+    assert!(String::from_utf8_lossy(&ls.stdout).lines().any(|l| l.starts_with("loop: budget ")), "{}", String::from_utf8_lossy(&ls.stdout));
+}
+
+#[test]
 fn dat_reports_its_version() {
     let out = Command::new(DAT).arg("--version").output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), format!("dat {}", env!("CARGO_PKG_VERSION")));

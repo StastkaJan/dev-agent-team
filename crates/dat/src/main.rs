@@ -462,8 +462,11 @@ async fn main() -> Result<()> {
                 }
                 StackCmd::Ls => {
                     let boxes = stack::list()?;
-                    for b in &boxes { println!("{}", stack::ls_line(b)); }
+                    for b in &boxes { println!("{}", stack::ls_line(stack::machine(&root, b), b)); }
                     println!("{}", stack::budget_line(&boxes, &stack::limits(&profile.boxes)?));
+                    for s in worker::status::status_all(&root, &profile, &[], worker::cli::STATUS_TIMEOUT).await {
+                        for line in worker::status::ls_lines(&s) { println!("{line}"); }
+                    }
                 }
                 StackCmd::Down { key } => match stack::down(&root, &key).await {
                     Ok(line) => println!("{line}"),
@@ -477,7 +480,8 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Doctor => {
-            let checks = settings::doctor(&root)?;
+            let mut checks = settings::doctor(&root)?;
+            checks.extend(settings::doctor_workers(&root).await?);
             for c in &checks {
                 println!("{} {:<24} {}", if c["ok"] != true { "FIX " } else if c["warn"] == true { "warn" } else { "ok  " }, c["name"].as_str().unwrap_or_default(), c["detail"].as_str().unwrap_or_default());
             }

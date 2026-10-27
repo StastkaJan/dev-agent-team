@@ -19,6 +19,7 @@ use crate::profile::{NetworkMode, PreloadImage, Profile, Worker};
 use crate::stack::{BoxInfo, Limits};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::{Output, Stdio};
@@ -575,6 +576,44 @@ pub async fn status_all(root: &Path, p: &Profile, only: &[String], limit: Durati
     })).collect()
 }
 
+/// `dat doctor`'s Workers section for one worker (spec §9).
+pub fn doctor_rows(s: &WorkerStatus) -> Vec<Value> {
+    let clean = super::cli::clean;
+    let name = format!("Worker {}", s.name);
+    let Some(c) = &s.capacity else {
+        return vec![json!({"name": name, "ok": true, "warn": true,
+            "detail": format!("{}; `dat worker check {}` says more", clean(s.error.as_deref().unwrap_or("unreachable")), s.name)})];
+    };
+    let failing: Vec<&Check> = c.checks.iter().filter(|x| !x.ok).collect();
+    let mut rows = vec![match failing.first() {
+        Some(f) => json!({"name": name, "ok": false, "detail": clean(&format!("{}: {} ({} check(s) fail; `dat worker setup {}` fixes what it can)",
+            f.name, f.detail, failing.len(), s.name))}),
+        None => json!({"name": name, "ok": true, "detail": clean(&summary(s))}),
+    }];
+    let no: Vec<String> = c.repos.iter().filter(|(_, r)| !r.ok).map(|(n, r)| format!("{n}: {}", r.why)).collect();
+    if !no.is_empty() {
+        let yes: Vec<&str> = c.repos.iter().filter(|(_, r)| r.ok).map(|(n, _)| n.as_str()).collect();
+        let tail = if yes.is_empty() { String::new() } else { format!("; runnable: {}", yes.join(", ")) };
+        rows.push(json!({"name": format!("{name} repos"), "ok": true, "warn": true, "detail": clean(&(no.join("; ") + &tail))}));
+    }
+    rows
+}
+
+/// `dat stack ls` rows for a worker: this laptop's boxes there, then its budget line.
+pub fn ls_lines(s: &WorkerStatus) -> Vec<String> {
+    let clean = super::cli::clean;
+    let Some(c) = &s.capacity else {
+        return vec![clean(&format!("{}: unreachable: {}", s.name, s.error.as_deref().unwrap_or("?")))];
+    };
+    let gib = crate::stack::gib;
+    let mut out: Vec<String> = c.boxes.mine.iter()
+        .map(|b| clean(&format!("{}\t{}\t{}\t{}\t-\t{}", s.name, b.key, b.repo, gib(b.memory), if b.running { "running" } else { "stopped" })))
+        .collect();
+    out.push(format!("{}: budget {}, used {}, boxes {}/{} ({} this laptop's)", s.name, gib(c.boxes.budget), gib(c.boxes.used),
+        c.boxes.running, c.boxes.max, c.boxes.mine.len()));
+    out
+}
+
 /// One line about a worker, for `dat worker status`, setup and doctor.
 pub fn summary(s: &WorkerStatus) -> String {
     let drain = if s.drain { "; draining" } else { "" };
@@ -603,9 +642,40 @@ pub fn summary(s: &WorkerStatus) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     const GB: u64 = 1 << 30;
+
+    fn seen(cap: Option<Capacity>, error: Option<&str>) -> WorkerStatus {
+        WorkerStatus { name: "desk".into(), jobs: 3, reachable: cap.is_some(), rtt_ms: Some(4), error: error.map(String::from), capacity: cap, drain: false }
+    }
+
+    #[test]
+    fn doctor_warns_about_an_unreachable_worker_and_fails_a_broken_one() {
+        let r = doctor_rows(&seen(None, Some("no answer within 15 s")));
+        assert_eq!((r.len(), r[0]["ok"].clone(), r[0]["warn"].clone()), (1, json!(true), json!(true)), "{r:?}");
+        assert!(r[0]["detail"].as_str().unwrap().contains("dat worker check desk"));
+        let mut cap = Capacity { version: "0.1.0".into(), docker: Some("29.1.2".into()), ..Default::default() };
+        cap.checks = vec![Check::ok("Docker", "29.1.2"), Check::fail("Sysbox", crate::stack::SYSBOX_FIX)];
+        cap.repos.insert("calc".into(), Runnable { ok: true, why: String::new() });
+        cap.repos.insert("aym".into(), Runnable { ok: false, why: "needs image ssp-app:latest".into() });
+        let r = doctor_rows(&seen(Some(cap), None));
+        assert_eq!((r[0]["name"].clone(), r[0]["ok"].clone()), (json!("Worker desk"), json!(false)));
+        assert!(r[0]["detail"].as_str().unwrap().starts_with("Sysbox: install Sysbox"), "{r:?}");
+        assert_eq!((r[1]["name"].clone(), r[1]["warn"].clone()), (json!("Worker desk repos"), json!(true)));
+        assert_eq!(r[1]["detail"], "aym: needs image ssp-app:latest; runnable: calc");
+    }
+
+    #[test]
+    fn stack_ls_lists_only_this_laptops_boxes_on_a_worker() {
+        let mut cap = Capacity::default();
+        cap.boxes = BoxLoad { budget: 16 * GB, used: 6 * GB, max: 2, running: 2,
+            mine: vec![MyBox { key: "K-1".into(), repo: "aym".into(), memory: 6 * GB, running: true }] };
+        assert_eq!(ls_lines(&seen(Some(cap), None)), [
+            "desk\tK-1\taym\t6.0 GiB\t-\trunning".to_string(),
+            "desk: budget 16.0 GiB, used 6.0 GiB, boxes 2/2 (1 this laptop's)".to_string(),
+        ]);
+        assert_eq!(ls_lines(&seen(None, Some("down"))), ["desk: unreachable: down"]);
+    }
 
     fn facts() -> Facts {
         Facts {
