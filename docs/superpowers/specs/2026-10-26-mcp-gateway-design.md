@@ -175,7 +175,11 @@ Results are capped on the **whole serialized result**, not just the text:
 - `images/mcp/Dockerfile` follows `images/proxy/Dockerfile` (`debian:bookworm-slim`, which
   includes `getent` for the DNS check), **plus `ca-certificates`**. The proxy only tunnels
   bytes, but the gateway terminates TLS to upstreams. An optional `ca_file` in `mcp.yaml`
-  adds a CA for LAN upstreams; it's copied into `data/mcp/etc/`. `dat doctor` checks that
+  adds a CA (PEM) for LAN upstreams. A relative path is resolved against the profile
+  directory (`config/local/<p>/<file>` if present, else `profiles/<p>/<file>`); an absolute
+  path is used as is. dat copies it to `data/mcp/etc/<server>.ca.pem` and writes that name
+  into `gateway.json`. `dat doctor` reports a missing or non-PEM file, and the gateway's
+  reload fails on an unreadable or invalid one (the running state is kept). `dat doctor` checks that
   the image exists.
 - Small modules:
   - `config` reads `etc/gateway.json` (the resolved server config, no secret values) and
@@ -344,10 +348,10 @@ From the Claude Code docs (CLI reference, permissions, MCP and env-var pages, ch
 ```json
 { "job": "j-123", "role": "log_checker",
   "tools": { "loki": ["query_logs", "list_labels"] },
-  "max_calls": 40, "expires": "2026-10-26T14:20:00Z" }
+  "max_calls": 40, "expires": 1793017200 }
 ```
 
-- `expires` is the job's start time plus `timeout_secs` plus a margin. It's a backstop if
+- `expires` is unix seconds: the job's start time plus `timeout_secs` plus a margin. It's a backstop if
   cleanup never ran.
 - **No reaper in dat.** The gateway treats an expired grant as absent. `/grants` is
   read-only for the gateway, so it doesn't delete the file. dat deletes grants at job
@@ -432,8 +436,11 @@ without telling the model, so a transport error would leave the agent confused.
 - dat closes the item when `health()` next reports the server ok.
 
 **Health is cached in the gateway.**
-- The gateway probes each upstream in the background, every 60 s and after any failed
-  call. `/healthz` returns that cached state and never probes upstreams on demand.
+- The gateway probes each upstream in the background, every 60 s, right after a reload
+  creates or replaces it, and once shortly after a failed call (one pending re-probe per
+  upstream). `/healthz` returns that cached state and never probes upstreams on demand.
+  At job start dat polls `/healthz` (500 ms, up to 15 s) while a needed server still says
+  `down: not connected yet`.
 - dat calls `health()` before MCP jobs. While any `mcp_*` inbox item is open, the `serve`
   tick also calls it, at most once a minute, so the item closes without waiting for a job.
 

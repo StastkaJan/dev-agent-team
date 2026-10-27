@@ -4,6 +4,9 @@
 #
 # IMPORTANT: run from the checkout whose `dat serve` / dat-proxy is live. The run creates the real
 # `dat-mcp` container and grants through that proxy's allow dir (data/proxy/allow of THIS checkout).
+# There is one global `dat-mcp` container and gateway config per machine: full mode rewrites the
+# live gateway's config (data/mcp/etc/ of this checkout). From a second checkout the gateway's
+# /reload answers 401 (different host token), so full mode fails there.
 #
 # Usage:
 #   scripts/mcp-e2e.sh --gateway-tests   run only the loki_fixture gateway test (host -> fixture proxy IP)

@@ -535,7 +535,10 @@ prefetch:
         args: { query: '{env="prod"} |= "level=error"', start: "-1h", end: "now", limit: 100 } }
 ```
 
-Other server keys: `headers`, `ca_file`. A tool is read-only or has `write: true`.
+Other server keys: `headers`, `ca_file` (a PEM CA for LAN upstreams; a relative path
+is looked up in `config/local/<p>/`, then `profiles/<p>/`; an absolute path is used as is;
+dat copies it to `data/mcp/etc/<server>.ca.pem`). `timeout_secs` must stay below 60 (the
+Claude CLI gives up on a tool call after ~60 s). A tool is read-only or has `write: true`.
 Relative prefetch times are resolved by dat.
 
 **Secrets**: bearer tokens go in `.env` under the key named in `auth.bearer`
@@ -555,7 +558,9 @@ log_checker:
 on a local 127.0.0.1 callback. Settings → MCP servers has a **Log in** button.
 
 **Status**: `dat mcp status [--json]` shows each server as `ok`, `down: <reason>`
-or `needs_login`, and whether a restart is pending. `dat doctor` adds rows for the
+or `needs_login`, and whether a restart is pending. It never starts the gateway:
+before the first MCP job (or with the gateway stopped) servers show
+`down: gateway not running`; without servers it prints `no MCP servers configured`. `dat doctor` adds rows for the
 image (`dat/mcp`), the MCP config, and the OAuth login state per server.
 
 **Inbox**: an "MCP server <name> unavailable" (`mcp_down`) or "Re-authorize <name>" (`mcp_login`) item (one per server) appears when a job's
@@ -568,9 +573,18 @@ is refused on a run pinned to a LAN worker.
 **Audit and files**: all under `data/mcp/`: `etc/` (generated config), `grants/`,
 `oauth/` (tokens) and `audit/<job>.jsonl` (one line per call).
 
+**One gateway per machine**: there is a single `dat-mcp` container (host port
+127.0.0.1:8781), configured from the `data/mcp/` of whichever checkout started it.
+A second checkout on the same machine has its own host token, so its `/reload`
+gets HTTP 401 and its MCP jobs fail; run MCP roles from one checkout only.
+`scripts/mcp-e2e.sh` in full mode rewrites the live gateway's config (`etc/`) the
+same way, so run it only from the checkout that owns the gateway.
+
 **Known limits**: loki-mcp v0.6.0 cannot run metric queries, so prefetch is capped
-raw log lines. A prebuilt (deb/rpm) image needs a binary built for glibc 2.36 or
-older (see `images/mcp/prebuilt.Dockerfile`). Fixture data ages; re-seed with
+raw log lines. A prebuilt (deb/rpm) image runs the shipped binary on Debian
+bookworm (glibc 2.36): CI release builds (ubuntu-22.04, glibc 2.35) are fine, but a
+binary built locally on a newer host must be built in `rust:1-bookworm` (see
+`images/mcp/prebuilt.Dockerfile`). Fixture data ages; re-seed with
 `scripts/loki-fixture.sh seed`. Testing: `scripts/loki-fixture.sh`,
 `scripts/mcp-gateway-probe.sh`, `scripts/mcp-e2e.sh`, and the manual checklist
 `scripts/mcp-acceptance.md`.
