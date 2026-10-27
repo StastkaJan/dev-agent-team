@@ -105,7 +105,7 @@ fn write_atomic(path: &Path, text: &str) -> Result<()> {
 }
 
 /// Op ids and job ids become path components: 1-128 chars of `[A-Za-z0-9_-]`, no dots.
-fn valid_id(s: &str) -> bool {
+pub(crate) fn valid_id(s: &str) -> bool {
     (1..=128).contains(&s.len()) && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
 }
 

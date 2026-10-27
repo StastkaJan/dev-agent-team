@@ -1,0 +1,179 @@
+//! Test doubles for the worker code: an executor that needs no Docker or Claude, and a raw
+//! protocol client.
+
+use crate::config::{Agent, Workspace};
+use crate::executor::{BoxFut, Executor, FetchSpec, GateKind, GateSpec, GitOp, GitOut, JobSpec, LineSink, Reaped, SyncSpec, WorktreeSpec};
+use crate::gates::GateResult;
+use crate::runner::Outcome;
+use crate::worker::proto::{self, Msg};
+use anyhow::bail;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+
+pub(crate) fn agent() -> Agent {
+    Agent {
+        subagents: false, role: "lead".into(), image: "dat/agent-base".into(), model: "haiku".into(),
+        prompt: "p.md".into(), tools: vec![], workspace: Workspace { mode: "none".into(), ..Default::default() },
+        egress: vec![], timeout_secs: 60, max_turns: 5, output_schema: "s.json".into(),
+    }
+}
+
+/// A job for `FakeExecutor`: prints `lines`, `gap_ms` apart, then returns `{"status":"done"}`.
+/// With `input.print_env = true` it first prints its token, as a careless agent would.
+pub(crate) fn fake_job(lines: &[&str], gap_ms: u64) -> JobSpec {
+    JobSpec {
+        id: "job-1".into(), agent: agent(), prompt: "p".into(), schema: "{}".into(),
+        input: json!({"lines": lines, "gap_ms": gap_ms, "output": {"status": "done"}}), worktree: None,
+        token: ("CLAUDE_CODE_OAUTH_TOKEN".into(), "sekrit-token".into()), proxy_key: "k".into(), refs: vec![],
+    }
+}
+
+/// Agent jobs from `fake_job` inputs, a gate that reports one box event, canned git, and a
+/// reap that echoes its `keep`.
+pub(crate) struct FakeExecutor;
+
+impl Executor for FakeExecutor {
+    fn worker(&self) -> Option<&str> {
+        None
+    }
+
+    fn sync_code<'a>(&'a self, _spec: &'a SyncSpec) -> BoxFut<'a, ()> {
+        Box::pin(async { bail!("fake executor: no code sync") })
+    }
+
+    fn fetch_commits<'a>(&'a self, _spec: &'a FetchSpec) -> BoxFut<'a, Option<String>> {
+        Box::pin(async { bail!("fake executor: no fetch-back") })
+    }
+
+    fn prepare_worktree<'a>(&'a self, spec: &'a WorktreeSpec) -> BoxFut<'a, PathBuf> {
+        Box::pin(async move { Ok(PathBuf::from("/fake/worktrees").join(&spec.key)) })
+    }
+
+    fn restart<'a>(&'a self, _wt: &'a Path, _branch: &'a str, _base: &'a str) -> BoxFut<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn forget<'a>(&'a self, _key: &'a str) -> BoxFut<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn agent_job<'a>(&'a self, spec: JobSpec, _op: &'a str, on_line: LineSink<'a>) -> BoxFut<'a, Outcome> {
+        Box::pin(async move {
+            if spec.input["print_env"] == true {
+                let env = format!("{}={}", spec.token.0, spec.token.1);
+                on_line(&env, &dat_core::stream::parse_line(&env));
+            }
+            let gap = spec.input["gap_ms"].as_u64().unwrap_or(0);
+            for line in spec.input["lines"].as_array().cloned().unwrap_or_default() {
+                let line = line.as_str().unwrap_or_default().to_string();
+                on_line(&line, &dat_core::stream::parse_line(&line));
+                tokio::time::sleep(Duration::from_millis(gap)).await;
+            }
+            Ok(Outcome { output: Some(spec.input["output"].clone()), ..Default::default() })
+        })
+    }
+
+    fn resume_job<'a>(&'a self, _op: &'a str, _job: &'a str, _on_line: LineSink<'a>) -> BoxFut<'a, Outcome> {
+        Box::pin(async { bail!("fake executor: nothing to resume") })
+    }
+
+    fn cancel<'a>(&'a self, _op: &'a str) -> BoxFut<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn gate<'a>(&'a self, _spec: &'a GateSpec, kind: GateKind, sink: crate::stack::Sink) -> BoxFut<'a, Vec<GateResult>> {
+        Box::pin(async move {
+            sink("box_up", json!({"waited_secs": 0}));
+            Ok(vec![GateResult { name: format!("{kind:?}").to_lowercase(), ok: true, output: String::new() }])
+        })
+    }
+
+    fn git<'a>(&'a self, _wt: &'a Path, op: GitOp) -> BoxFut<'a, GitOut> {
+        Box::pin(async move {
+            Ok(match op {
+                GitOp::Head => GitOut::Text("f00d".into()),
+                GitOp::Diff { .. } => GitOut::Text("diff".into()),
+                GitOp::ChangedFiles { .. } => GitOut::Files(vec![]),
+                GitOp::CommitAll { .. } => GitOut::Commit(Some("c0ffee".into())),
+                GitOp::ResetTo { .. } | GitOp::Squash { .. } => GitOut::Done,
+            })
+        })
+    }
+
+    fn sweep<'a>(&'a self, _key: &'a str, _sink: crate::stack::Sink) -> BoxFut<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn teardown<'a>(&'a self, _key: &'a str) -> BoxFut<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn reap<'a>(&'a self, keep: Vec<String>) -> BoxFut<'a, Reaped> {
+        Box::pin(async move { Ok(Reaped { removed: keep, failed: vec![] }) })
+    }
+}
+
+/// Speaks the protocol line by line, for daemon tests.
+pub(crate) struct Client {
+    lines: Lines<BufReader<OwnedReadHalf>>,
+    w: OwnedWriteHalf,
+}
+
+impl Client {
+    pub async fn connect(sock: &Path) -> Client {
+        let (r, w) = tokio::net::UnixStream::connect(sock).await.unwrap().into_split();
+        Client { lines: BufReader::new(r).lines(), w }
+    }
+
+    pub async fn hello_as(sock: &Path, client: &str) -> Client {
+        let mut c = Self::connect(sock).await;
+        c.send(&Msg::Hello { version: proto::VERSION, client: client.into() }).await;
+        assert!(matches!(c.recv().await, Some(Msg::Ok(_))));
+        c
+    }
+
+    pub async fn hello(sock: &Path) -> Client {
+        Self::hello_as(sock, "test").await
+    }
+
+    pub async fn send(&mut self, m: &Msg) {
+        proto::write_msg(&mut self.w, m).await.unwrap();
+    }
+
+    /// Raw bytes, for malformed input; the daemon may hang up before taking them all.
+    pub async fn send_raw(&mut self, bytes: &[u8]) {
+        let _ = self.w.write_all(bytes).await;
+        let _ = self.w.flush().await;
+    }
+
+    /// The next message, or `None` once the daemon closed the connection.
+    pub async fn recv(&mut self) -> Option<Msg> {
+        let line = tokio::time::timeout(Duration::from_secs(20), self.lines.next_line()).await.expect("no message within 20 s").unwrap();
+        line.map(|l| proto::decode(&l).unwrap())
+    }
+
+    /// Events of `id` until its result.
+    pub async fn follow_to_end(&mut self, id: &str) -> (Vec<(u64, Value)>, Result<Value, String>) {
+        let mut events = vec![];
+        loop {
+            match self.recv().await {
+                Some(Msg::Event { id: e, seq, data }) if e == id => events.push((seq, data)),
+                Some(Msg::Result { id: r, ok, err }) if r == id => {
+                    return (events, match err { Some(e) => Err(e), None => Ok(ok.unwrap_or(Value::Null)) });
+                }
+                Some(_) => {}
+                None => panic!("connection closed before the result of {id}"),
+            }
+        }
+    }
+
+    /// Starts `op` as `id` and follows it to its result.
+    pub async fn run(&mut self, id: &str, op: &str, args: Value) -> Result<Value, String> {
+        self.send(&Msg::Start { id: id.into(), op: op.into(), args }).await;
+        self.send(&Msg::Follow { id: id.into(), from_seq: 0 }).await;
+        self.follow_to_end(id).await.1
+    }
+}

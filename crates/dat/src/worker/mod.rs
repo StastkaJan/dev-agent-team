@@ -2,6 +2,9 @@
 //! laptop's `dat serve` and `dat worker daemon` on another machine.
 
 pub mod ops;
+pub mod daemon;
+#[cfg(test)]
+pub(crate) mod testing;
 pub mod proto;
 
 /// Result text of ops the daemon failed at startup; the laptop maps it to `WorkerRestarted`.

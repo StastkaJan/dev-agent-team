@@ -6,12 +6,14 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Protocol version; laptop and worker must match.
 pub const VERSION: u32 = 1;
 /// Bulk data (git tunnel bytes) per chunk, at most.
 pub const CHUNK_MAX: usize = 1 << 20;
+/// Longest incoming line a reader takes: a full chunk in base64 plus its envelope fits.
+pub const LINE_MAX: usize = 4 << 20;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -106,6 +108,39 @@ pub async fn write_msg<W: AsyncWrite + Unpin>(w: &mut W, m: &Msg) -> Result<()> 
     Ok(())
 }
 
+/// One line from a bounded reader.
+#[derive(Debug, PartialEq)]
+pub enum Line {
+    /// Without the newline; a last line without one counts too.
+    Text(String),
+    /// Longer than the cap: the reader stopped in the middle of it, so the stream is unusable.
+    TooLong,
+    Eof,
+}
+
+/// Reads one line of at most `max` bytes (newline excluded) without buffering more than that.
+pub async fn read_line_capped<R: AsyncBufRead + Unpin>(r: &mut R, max: usize) -> std::io::Result<Line> {
+    let mut buf = Vec::new();
+    loop {
+        let avail = r.fill_buf().await?;
+        if avail.is_empty() {
+            return Ok(if buf.is_empty() { Line::Eof } else { Line::Text(String::from_utf8_lossy(&buf).into_owned()) });
+        }
+        let (take, done) = match avail.iter().position(|b| *b == b'\n') {
+            Some(i) => (i, true),
+            None => (avail.len(), false),
+        };
+        if buf.len() + take > max {
+            return Ok(Line::TooLong);
+        }
+        buf.extend_from_slice(&avail[..take]);
+        r.consume(take + usize::from(done));
+        if done {
+            return Ok(Line::Text(String::from_utf8_lossy(&buf).into_owned()));
+        }
+    }
+}
+
 /// Applies each seq once and in order: replays after a reconnect are skipped.
 #[derive(Debug, Clone, Copy)]
 pub struct SeqGate {
@@ -191,6 +226,21 @@ mod tests {
         use base64::Engine;
         let too_big = base64::engine::general_purpose::STANDARD.encode(vec![0u8; CHUNK_MAX + 1]);
         assert!(unb64(&too_big).is_err());
+    }
+
+    #[tokio::test]
+    async fn lines_over_the_cap_are_refused() {
+        let mut r: &[u8] = b"abc\ndefgh\nij";
+        assert_eq!(read_line_capped(&mut r, 4).await.unwrap(), Line::Text("abc".into()));
+        assert_eq!(read_line_capped(&mut r, 4).await.unwrap(), Line::TooLong);
+        let mut r: &[u8] = b"abcd\nij";
+        assert_eq!(read_line_capped(&mut r, 4).await.unwrap(), Line::Text("abcd".into()), "exactly the cap is fine");
+        assert_eq!(read_line_capped(&mut r, 4).await.unwrap(), Line::Text("ij".into()));
+        assert_eq!(read_line_capped(&mut r, 4).await.unwrap(), Line::Eof);
+        // Across buffer refills: a 1-byte BufReader still stops at the cap.
+        let mut r = tokio::io::BufReader::with_capacity(1, &b"xxxxxxxxxx\n"[..]);
+        assert_eq!(read_line_capped(&mut r, 4).await.unwrap(), Line::TooLong);
+        assert!(LINE_MAX > 4 * CHUNK_MAX / 3 + 1024, "a full chunk fits");
     }
 
     #[test]
