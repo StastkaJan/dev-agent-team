@@ -703,6 +703,21 @@ async fn refresh_creds() -> Result<(), String> {
     dat(vec!["creds".into(), "--refresh".into()]).await.map(|_| ())
 }
 
+#[tauri::command]
+async fn mcp_status() -> Result<Value, String> {
+    serde_json::from_str(&dat(vec!["mcp".into(), "status".into(), "--json".into()]).await?).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn mcp_login_origins(server: String) -> Result<Vec<String>, String> {
+    serde_json::from_str(&dat(vec!["mcp".into(), "login".into(), server, "--origins-only".into()]).await?).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn mcp_login(server: String, origins: Vec<String>) -> Result<(), String> {
+    dat(vec!["mcp".into(), "login".into(), server, "--yes-origins".into(), origins.join(",")]).await.map(|_| ())
+}
+
 #[derive(Serialize)]
 struct ModelUsage {
     model: String,
@@ -1067,7 +1082,7 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
-        .invoke_handler(tauri::generate_handler![inbox, answer, issues, creds, issue_detail, refresh_creds, open_url, tickets, start_ticket, start_chat, stop_action, job, review, submit_review, findings, ticket, log_ui_error, review_requests, start_review, packages, app_packages, chat, chat_stop, chat_providers, settings, settings_action, worker_status, worker_check, worker_setup, open_config, cached, usage, usage_actions, usage_series, quota_series])
+        .invoke_handler(tauri::generate_handler![inbox, answer, issues, creds, issue_detail, refresh_creds, mcp_status, mcp_login_origins, mcp_login, open_url, tickets, start_ticket, start_chat, stop_action, job, review, submit_review, findings, ticket, log_ui_error, review_requests, start_review, packages, app_packages, chat, chat_stop, chat_providers, settings, settings_action, worker_status, worker_check, worker_setup, open_config, cached, usage, usage_actions, usage_series, quota_series])
         .setup(|app| {
             // Only the release build (pages embedded) may start at login; enabling
             // rewrites the entry to this binary. Dev builds need the vite server.

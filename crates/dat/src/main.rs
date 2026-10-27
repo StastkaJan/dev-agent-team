@@ -284,6 +284,9 @@ enum McpCmd {
         /// Skip the confirmation when the discovered origins match exactly.
         #[arg(long, value_delimiter = ',')]
         yes_origins: Option<Vec<String>>,
+        /// Print the discovered origins as JSON and exit without logging in.
+        #[arg(long)]
+        origins_only: bool,
     },
     /// Health and login state per upstream.
     Status {
@@ -624,8 +627,13 @@ async fn main() -> Result<()> {
                 println!("{out}");
             }
         }
-        Cmd::Mcp { cmd: McpCmd::Login { server, yes_origins } } => {
+        Cmd::Mcp { cmd: McpCmd::Login { server, yes_origins, origins_only } } => {
             let (origins, url, l) = mcp::login_start(&root, &server).await?;
+            if origins_only {
+                drop(l);
+                println!("{}", serde_json::to_string(&origins)?);
+                return Ok(());
+            }
             println!("{server} will be allowed to send you to these origins:");
             for o in &origins { println!("  {o}"); }
             let mut want = yes_origins.unwrap_or_default();
@@ -806,4 +814,17 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_login_origins_only_flag() {
+        let cli = Cli::try_parse_from(["dat", "mcp", "login", "aym", "--origins-only"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Mcp { cmd: McpCmd::Login { origins_only: true, yes_origins: None, .. } }));
+        let cli = Cli::try_parse_from(["dat", "mcp", "login", "aym", "--yes-origins", "a,b"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Mcp { cmd: McpCmd::Login { origins_only: false, yes_origins: Some(v), .. } } if v == ["a", "b"]));
+    }
 }
