@@ -1,6 +1,7 @@
 //! LAN workers (docs/superpowers/specs/2026-10-27-lan-workers-design.md): the RPC between the
 //! laptop's `dat serve` and `dat worker daemon` on another machine.
 
+pub mod ops;
 pub mod proto;
 
 /// Result text of ops the daemon failed at startup; the laptop maps it to `WorkerRestarted`.
