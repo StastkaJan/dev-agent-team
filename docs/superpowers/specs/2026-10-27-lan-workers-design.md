@@ -171,6 +171,10 @@ laptop's `--max-jobs` now limits laptop-local jobs only.
   runs before each gate op; the gate op carries only names, sizes and modes. The worker writes
   them to `data/boxes/<key>/files/` and mounts each one read-only, at its worktree path, into
   the box only. They are deleted when the box is torn down, forgotten or reaped.
+- **Checked, not re-resolved.** The worker can't re-run the laptop's `files:` patterns, so it
+  checks the shipped list itself: names, caps, modes, and that a repo with patterns ships files
+  and one without ships none. A laptop could ship other files than its patterns name, but only
+  into its own box, read-only.
 - **Modes.** The directory is 0700, so other users on the worker host can't reach the files.
   Each file keeps its source mode masked to 0755, as a local run would: in-box services
   running as another uid (aym's `www-data`) must read them, and build-context scripts keep
