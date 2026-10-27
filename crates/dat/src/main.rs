@@ -98,6 +98,9 @@ enum Cmd {
         /// Extra guidance passed to every agent of this run.
         #[arg(long)]
         instructions: Option<String>,
+        /// Run on this LAN worker (an entry of `workers:` in config/local/<profile>/profile.yaml).
+        #[arg(long)]
+        on: Option<String>,
     },
     /// Hand a chat thread to the dev team as a ticket-less run; the conversation comes on stdin.
     StartChat {
@@ -277,6 +280,8 @@ async fn main() -> Result<()> {
                 sem: tokio::sync::Semaphore::new(max_jobs),
                 active: Default::default(),
                 reaping: Default::default(),
+                remotes: Default::default(),
+                settled: Default::default(),
                 root: root.clone(),
                 profile,
                 agents,
@@ -392,14 +397,20 @@ async fn main() -> Result<()> {
             db::request_stop(&conn, &key)?;
             println!("Stop requested for {key}");
         }
-        Cmd::Start { key, package, subagents, instructions } => {
+        Cmd::Start { key, package, subagents, instructions, on } => {
             let selection = packages::select(&root, &package, packages::Capability::Ticket, subagents)?;
             let profile = profile::load(&root, &profile::active_name(&root))?;
             anyhow::ensure!(profile.features().coding, "coding app package is disabled for this profile");
+            if let Some(w) = &on { flow::check_worker(&profile, w)?; }
             let tracker = tracker::Tracker::connect(&root, &profile).await?;
             let issue = tracker.get(&key).await?;
-            flow::enqueue_with_package(&conn, &issue, "manual", Some(selection), instructions.filter(|s| !s.trim().is_empty()))?;
-            println!("{key} handed to the team; `dat serve` picks it up within seconds");
+            // One transaction: a running `dat serve` never sees the run before its machine is set.
+            let tx = conn.unchecked_transaction()?;
+            flow::enqueue_with_package(&tx, &issue, "manual", Some(selection), instructions.filter(|s| !s.trim().is_empty()))?;
+            if let Some(w) = &on { flow::pin_worker(&tx, &key, w)?; }
+            tx.commit()?;
+            let place = on.map(|w| format!(" on {w}")).unwrap_or_default();
+            println!("{key} handed to the team{place}; `dat serve` picks it up within seconds");
         }
         Cmd::StartChat { summary, package, subagents, instructions } => {
             let selection = packages::select(&root, &package, packages::Capability::Ticket, subagents)?;
@@ -432,13 +443,13 @@ async fn main() -> Result<()> {
             println!("{key} handed to the team for review; `dat serve` picks it up within seconds");
         }
         Cmd::Status => {
-            let mut s = conn.prepare("SELECT key, state, repo, updated_at FROM issues ORDER BY created_at")?;
+            let mut s = conn.prepare("SELECT key, state, repo, updated_at, json_extract(ctx, '$.worker') FROM issues ORDER BY created_at")?;
             let rows = s.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, i64>(3)?))
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, i64>(3)?, r.get::<_, Option<String>>(4)?))
             })?;
             for r in rows {
-                let (key, state, repo, at) = r?;
-                println!("{key:<12} {state:<14} {:<22} {}s ago", repo.unwrap_or_default(), db::now() - at);
+                let (key, state, repo, at, worker) = r?;
+                println!("{key:<12} {state:<14} {:<22} {:<12} {}s ago", repo.unwrap_or_default(), worker.unwrap_or_else(|| "local".into()), db::now() - at);
             }
         }
         Cmd::Chat { providers } => {

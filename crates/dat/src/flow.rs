@@ -86,6 +86,24 @@ pub struct Ctx {
     pub note: Option<String>,
     /// Set for the review track (someone else's PR), §3.5.
     pub review: Option<crate::review::Review>,
+    /// The worker that owns this run; `None` is this machine (spec §3.2). Set by `--on`.
+    pub worker: Option<String>,
+    /// The agent job running on the worker, so a restarted `dat serve` follows it again.
+    pub remote_op: Option<RemoteOp>,
+    /// The last checkpoint fetched back from the worker into `refs/dat/run/<key>`.
+    pub synced_sha: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteOp {
+    pub op: String,
+    pub job: String,
+    pub role: String,
+    pub credential: String,
+    /// Set once a restarted `dat serve` followed the op to its end; the next call of `role`
+    /// uses it instead of running the job again.
+    pub outcome: Option<crate::runner::Outcome>,
 }
 
 pub struct App {
@@ -101,6 +119,10 @@ pub struct App {
     pub active: Mutex<HashSet<String>>,
     /// Set while a reaper pass runs, so passes don't overlap.
     pub reaping: Arc<std::sync::atomic::AtomicBool>,
+    /// One connection manager per worker, made on first use.
+    pub remotes: Mutex<HashMap<String, Arc<crate::worker::remote::RemoteExecutor>>>,
+    /// Worker runs settled since this `dat serve` started (`settle_remote`, Task 10).
+    pub settled: Mutex<HashSet<String>>,
 }
 
 struct RunningCredential<'a> {
@@ -182,6 +204,22 @@ pub fn enqueue_with_package(c: &Connection, issue: &Issue, via: &str, package: O
         }
         Some(s) => bail!("{} is already with the team ({s})", issue.key),
     }
+}
+
+/// Rejects an unknown `--on` target before the run is enqueued.
+pub fn check_worker(profile: &profile::Profile, worker: &str) -> Result<()> {
+    anyhow::ensure!(profile.workers.contains_key(worker),
+        "unknown worker {worker}: add it under `workers:` in config/local/{}/profile.yaml", profile.name);
+    Ok(())
+}
+
+/// `dat start --on <worker>`: the run's machine, fixed before it first needs one (spec §3.2).
+pub fn pin_worker(c: &Connection, key: &str, worker: &str) -> Result<()> {
+    let ctx: String = c.query_row("SELECT ctx FROM issues WHERE key = ?1", [key], |r| r.get(0))?;
+    let mut ctx: Ctx = serde_json::from_str(&ctx)?;
+    ctx.worker = Some(worker.into());
+    c.execute("UPDATE issues SET ctx = ?2 WHERE key = ?1", params![key, serde_json::to_string(&ctx)?])?;
+    db::event(c, Some(key), None, "placed", &json!({"machine": worker, "reason": "dat start --on"}))
 }
 
 impl App {
@@ -832,8 +870,24 @@ impl App {
     }
 
     /// The machine that owns this run (spec §3.1).
-    pub(crate) fn executor(&self, _ctx: &Ctx) -> Result<Arc<dyn Executor>> {
-        Ok(Arc::new(LocalExecutor::new(&self.root, self.profile.boxes.clone())))
+    pub(crate) fn executor(&self, ctx: &Ctx) -> Result<Arc<dyn Executor>> {
+        match &ctx.worker {
+            None => Ok(Arc::new(LocalExecutor::new(&self.root, self.profile.boxes.clone()))),
+            Some(name) => Ok(self.remote(name)?),
+        }
+    }
+
+    pub(crate) fn remote(&self, name: &str) -> Result<Arc<crate::worker::remote::RemoteExecutor>> {
+        use crate::worker::remote::{RemoteExecutor, Transport};
+        let w = self.profile.workers.get(name)
+            .with_context(|| format!("worker {name} is not configured in config/local/{}/profile.yaml", self.profile.name))?;
+        let mut remotes = self.remotes.lock().unwrap();
+        if let Some(r) = remotes.get(name) {
+            return Ok(r.clone());
+        }
+        let r = Arc::new(RemoteExecutor::new(name, &self.root, Transport::Command(w.transport_argv()), w.jobs)?);
+        remotes.insert(name.into(), r.clone());
+        Ok(r)
     }
 
     /// Gate inputs for this run; the executor adds its root, box limits and sink.
@@ -1340,6 +1394,38 @@ mod tests {
 
     use super::*;
 
+    fn test_app(root: &std::path::Path, profile: profile::Profile, conn: Connection) -> App {
+        App {
+            profile, tracker: Tracker::Local { dir: root.into() }, creds: vec![], agents: Default::default(),
+            model_override: None, conn: Mutex::new(conn), running: Default::default(), sem: tokio::sync::Semaphore::new(1),
+            active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(), root: root.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn runs_pinned_to_a_worker_use_its_executor() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "workers:\n  desk: {ssh: mrc@desk-pc.lan, root: ~/dat-worker, jobs: 2}\n", "{}\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let issue: Issue = serde_json::from_str(r#"{"key":"W-1","summary":"test"}"#).unwrap();
+        enqueue(&conn, &issue, "test").unwrap();
+        pin_worker(&conn, "W-1", "desk").unwrap();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        let (_, _, ctx) = app.load("W-1").unwrap();
+        assert_eq!(ctx.worker.as_deref(), Some("desk"));
+        assert_eq!(app.executor(&ctx).unwrap().worker(), Some("desk"));
+        assert!(Arc::ptr_eq(&app.remote("desk").unwrap(), &app.remote("desk").unwrap()), "one connection manager per worker");
+        assert_eq!(app.executor(&Ctx::default()).unwrap().worker(), None);
+        let lost = Ctx { worker: Some("gone".into()), ..Default::default() };
+        assert!(app.executor(&lost).err().unwrap().to_string().contains("config/local/t/profile.yaml"));
+        assert!(check_worker(&app.profile, "gone").is_err() && check_worker(&app.profile, "desk").is_ok());
+        app.db(|c| {
+            let machine: String = c.query_row("SELECT json_extract(json, '$.machine') FROM events WHERE kind = 'placed'", [], |r| r.get(0))?;
+            assert_eq!(machine, "desk");
+            Ok(())
+        }).unwrap();
+    }
+
     #[tokio::test]
     async fn disabled_packages_leave_existing_runs_untouched() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1354,7 +1440,7 @@ mod tests {
             tracker: crate::tracker::Tracker::Local { dir: tmp.path().into() },
             creds: vec![], agents: Default::default(), model_override: None,
             conn: std::sync::Mutex::new(conn), running: Default::default(),
-            sem: tokio::sync::Semaphore::new(1), active: Default::default(), reaping: Default::default(), root,
+            sem: tokio::sync::Semaphore::new(1), active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(), root,
         };
         for key in ["PKG-1", review.as_str()] {
             let before = serde_json::to_value(app.load(key).unwrap().2).unwrap();
@@ -1374,7 +1460,7 @@ mod tests {
             tracker: Tracker::Local { dir: tmp.path().into() },
             creds: vec![], agents: Default::default(), model_override: None,
             conn: Mutex::new(conn), running: Default::default(),
-            sem: tokio::sync::Semaphore::new(1), active: Default::default(), reaping: Default::default(),
+            sem: tokio::sync::Semaphore::new(1), active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(),
             root: tmp.path().into(),
         };
         let dir = tmp.path().join("data/local/prs/calc");
@@ -1439,7 +1525,7 @@ mod tests {
             tracker: Tracker::Local { dir: tmp.path().into() },
             creds: vec![], model_override: None, conn: Mutex::new(conn),
             running: Default::default(), sem: tokio::sync::Semaphore::new(0),
-            active: Default::default(), reaping: Default::default(), root,
+            active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(), root,
         };
         let stop = async {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;

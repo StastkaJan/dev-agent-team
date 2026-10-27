@@ -60,6 +60,9 @@ pub struct Profile {
     pub review: ReviewRules,
     #[serde(default)]
     pub boxes: Boxes,
+    /// LAN workers (spec §7.1); only in config/local/<profile>/profile.yaml.
+    #[serde(default)]
+    pub workers: BTreeMap<String, Worker>,
     #[serde(skip)]
     pub dir: PathBuf,
     #[serde(skip)]
@@ -193,6 +196,83 @@ impl Boxes {
         if let Some(b) = &self.memory_budget { parse_bytes(b).context("`memory_budget`")?; }
         anyhow::ensure!(self.max >= 1, "`max` must be at least 1");
         Ok(())
+    }
+}
+
+/// A LAN worker this laptop can run issue-track runs on (spec §7.1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Worker {
+    /// `user@host[:port]`; required unless `command` is set.
+    #[serde(default)]
+    pub ssh: Option<String>,
+    /// The dat root on the worker: absolute or `~/…`.
+    pub root: String,
+    /// Agent jobs at once on that worker.
+    #[serde(default = "three")]
+    pub jobs: usize,
+    /// No new runs; existing runs finish (placement honours it, Plan 3).
+    #[serde(default)]
+    pub drain: bool,
+    /// Instead of ssh: argv of a process speaking the RPC on stdio, e.g. a loopback
+    /// `[dat, worker, rpc, --root, /tmp/w]`. Replaces the transport entirely (tests, unusual setups).
+    #[serde(default)]
+    pub command: Option<Vec<String>>,
+}
+
+fn three() -> usize {
+    3
+}
+
+/// `user@host[:port]` → (`user@host`, port). Nothing ssh could read as an option gets through.
+fn parse_ssh(s: &str) -> Result<(String, Option<u16>)> {
+    let usage = || format!("`ssh` {s:?}: use user@host[:port]");
+    anyhow::ensure!(!s.is_empty() && !s.starts_with('-') && !s.chars().any(|c| c.is_whitespace() || c.is_control()), usage());
+    let (user, rest) = s.split_once('@').with_context(usage)?;
+    let (host, port) = match rest.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p.parse::<u16>().ok().filter(|p| *p > 0).with_context(|| format!("`ssh` {s:?}: bad port"))?)),
+        None => (rest, None),
+    };
+    let plain = |t: &str, extra: char| !t.is_empty() && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == extra);
+    anyhow::ensure!(plain(user, '_') && plain(host, '.') && !host.starts_with('-') && !user.starts_with('-'), usage());
+    Ok((format!("{user}@{host}"), port))
+}
+
+impl Worker {
+    pub fn check(&self, name: &str) -> Result<()> {
+        // Names become data/workers/<name> on this machine.
+        anyhow::ensure!(crate::worker::ops::valid_id(name), "worker name {name:?}: use letters, digits, `-` and `_`");
+        if let Some(s) = &self.ssh {
+            parse_ssh(s)?;
+        }
+        match &self.command {
+            Some(c) => anyhow::ensure!(c.first().is_some_and(|p| !p.is_empty()), "`command` must not be empty"),
+            None => anyhow::ensure!(self.ssh.is_some(), "set `ssh: user@host[:port]`"),
+        }
+        // The root goes through the worker's login shell (ssh), so it stays shell-safe.
+        let safe = |c: char| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '~');
+        anyhow::ensure!(
+            (self.root.starts_with('/') || self.root.starts_with("~/")) && self.root.chars().all(safe) && !self.root.split('/').any(|c| c == ".."),
+            "`root` must be absolute or `~/…`, without spaces or shell characters: {:?}", self.root
+        );
+        anyhow::ensure!(self.jobs >= 1, "`jobs` must be at least 1");
+        Ok(())
+    }
+
+    /// The transport (spec §4.1): ssh to `dat worker rpc` on the worker, or `command`.
+    pub fn transport_argv(&self) -> Vec<String> {
+        if let Some(c) = &self.command {
+            return c.clone();
+        }
+        let (target, port) = parse_ssh(self.ssh.as_deref().unwrap_or_default()).unwrap_or_default();
+        let mut a: Vec<String> = ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2"]
+            .map(String::from).to_vec();
+        if let Some(p) = port {
+            a.extend(["-p".into(), p.to_string()]);
+        }
+        // `--`: the destination is never read as an option.
+        a.extend(["--".into(), target, "dat".into(), "worker".into(), "rpc".into(), "--root".into(), self.root.clone()]);
+        a
     }
 }
 
@@ -462,11 +542,19 @@ pub fn active_name(root: &Path) -> String {
 
 pub fn load(root: &Path, name: &str) -> Result<Profile> {
     let dir = root.join("profiles").join(name);
+    let (team, mine) = layered(root, name, "profile.yaml")?;
     let mut doc = read_yaml(&root.join("profiles/default/profile.yaml"))?;
-    merge(&mut doc, layered(root, name, "profile.yaml")?.1);
+    // Machine names and SSH targets are personal: never in a layer the team shares.
+    for (layer, file) in [(&doc, "profiles/default/profile.yaml".to_string()), (&team, format!("profiles/{name}/profile.yaml"))] {
+        anyhow::ensure!(layer.get("workers").is_none(), "{file}: workers belong in config/local/{name}/profile.yaml");
+    }
+    merge(&mut doc, mine);
     merge(&mut doc, Value::Mapping([("name".into(), name.into())].into_iter().collect()));
     let mut p: Profile = serde_yaml::from_value(doc).context("profile.yaml")?;
     p.boxes.check().context("profile.yaml: boxes")?;
+    for (n, w) in &p.workers {
+        w.check(n).with_context(|| format!("profile.yaml: workers.{n}"))?;
+    }
     p.repos = serde_yaml::from_value(layered(root, name, "repos.yaml")?.1).context("repos.yaml")?;
     for (name, r) in p.repos.iter_mut() {
         r.check_stack().with_context(|| format!("repository {name}: stack"))?;
@@ -516,9 +604,80 @@ pub fn render(template: &str, vars: &[(&str, &str)]) -> String {
         .fold(template.to_string(), |s, (k, v)| s.replace(&format!("{{{{{k}}}}}"), v))
 }
 
+/// A minimal bundle with profile `t`; `local` is its config/local/t/profile.yaml.
+#[cfg(test)]
+pub(crate) fn test_bundle(root: &Path, local: &str, repos: &str) {
+    std::fs::create_dir_all(root.join("profiles/default")).unwrap();
+    std::fs::write(root.join("profiles/default/profile.yaml"),
+        "tracker: {kind: local, trigger_keyword: '@claude'}\nvcs_defaults: {branch: 'w-{{issue_key}}'}\nplan_review: {max_chunks: 3}\n").unwrap();
+    std::fs::create_dir_all(root.join("profiles/t")).unwrap();
+    std::fs::write(root.join("profiles/t/repos.yaml"), repos).unwrap();
+    std::fs::create_dir_all(root.join("config/local/t")).unwrap();
+    std::fs::write(root.join("config/local/t/profile.yaml"), local).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workers_belong_in_the_local_layer() {
+        let tmp = tempfile::tempdir().unwrap();
+        test_bundle(tmp.path(), "{}\n", "{}\n");
+        let entry = "workers:\n  desk: {ssh: mrc@desk-pc.lan, root: ~/dat-worker}\n";
+        std::fs::write(tmp.path().join("profiles/t/profile.yaml"), entry).unwrap();
+        let e = load(tmp.path(), "t").unwrap_err().to_string();
+        assert!(e.contains("workers belong in config/local/t/profile.yaml"), "{e}");
+        std::fs::remove_file(tmp.path().join("profiles/t/profile.yaml")).unwrap();
+        let default = tmp.path().join("profiles/default/profile.yaml");
+        let base = std::fs::read_to_string(&default).unwrap();
+        std::fs::write(&default, format!("{base}{entry}")).unwrap();
+        let e = load(tmp.path(), "t").unwrap_err().to_string();
+        assert!(e.contains("profiles/default/profile.yaml: workers belong in config/local/t/profile.yaml"), "{e}");
+        std::fs::write(&default, base).unwrap();
+        std::fs::write(tmp.path().join("config/local/t/profile.yaml"), entry).unwrap();
+        let p = load(tmp.path(), "t").unwrap();
+        assert_eq!(p.workers["desk"].jobs, 3);
+        std::fs::write(tmp.path().join("config/local/t/profile.yaml"), "workers:\n  desk: {ssh: nohost, root: ~/w}\n").unwrap();
+        let e = format!("{:#}", load(tmp.path(), "t").unwrap_err());
+        assert!(e.contains("workers.desk") && e.contains("user@host"), "{e}");
+    }
+
+    #[test]
+    fn worker_entries_validate() {
+        let w = |yaml: &str| serde_yaml::from_str::<Worker>(yaml).unwrap();
+        assert!(w("{ssh: mrc@desk-pc.lan, root: ~/dat-worker}").check("desk-pc").is_ok());
+        assert!(w("{ssh: mrc@10.0.0.5:2222, root: /srv/dat, jobs: 1}").check("lab").is_ok());
+        assert!(w("{root: /tmp/w, command: [dat, worker, rpc, --root, /tmp/w]}").check("loop").is_ok());
+        let bad = |yaml: &str, name: &str| w(yaml).check(name).unwrap_err().to_string();
+        assert!(bad("{ssh: mrc@desk, root: ~/w}", "a b").contains("worker name"));
+        // Names become data/workers/<name>: no dots, no separators.
+        assert!(bad("{ssh: mrc@desk, root: ~/w}", "..").contains("worker name"));
+        assert!(bad("{ssh: mrc@desk, root: ~/w}", "a/b").contains("worker name"));
+        assert!(bad("{root: ~/w}", "x").contains("ssh"));
+        assert!(bad("{ssh: desk, root: ~/w}", "x").contains("user@host"));
+        assert!(bad("{ssh: 'mrc@desk:99999', root: ~/w}", "x").contains("port"));
+        assert!(bad("{ssh: mrc@-oProxyCommand=x, root: ~/w}", "x").contains("user@host"));
+        assert!(bad("{ssh: '-oProxyCommand=x@desk', root: ~/w}", "x").contains("user@host"));
+        assert!(bad("{ssh: '', root: ~/w}", "x").contains("user@host"));
+        assert!(bad("{ssh: 'mrc@desk pc', root: ~/w}", "x").contains("user@host"));
+        assert!(bad("{ssh: \"mrc@desk\\npc\", root: ~/w}", "x").contains("user@host"));
+        assert!(bad("{ssh: mrc@desk, root: dat}", "x").contains("root"));
+        assert!(bad("{ssh: mrc@desk, root: '~/my dat'}", "x").contains("root"));
+        assert!(bad("{ssh: mrc@desk, root: \"/w\\nx\"}", "x").contains("root"));
+        assert!(bad("{ssh: mrc@desk, root: ~/w, jobs: 0}", "x").contains("jobs"));
+        assert!(bad("{root: /w, command: []}", "x").contains("command"));
+        assert!(serde_yaml::from_str::<Worker>("{ssh: a@b, root: /w, typo: 1}").is_err());
+    }
+
+    #[test]
+    fn ssh_is_the_default_transport() {
+        let w: Worker = serde_yaml::from_str("{ssh: 'mrc@desk-pc.lan:2222', root: ~/dat-worker}").unwrap();
+        assert_eq!(w.transport_argv().join(" "),
+            "ssh -o BatchMode=yes -o ServerAliveInterval=10 -o ServerAliveCountMax=2 -p 2222 -- mrc@desk-pc.lan dat worker rpc --root ~/dat-worker");
+        let w: Worker = serde_yaml::from_str("{root: /tmp/w, command: [/bin/dat, worker, rpc, --root, /tmp/w]}").unwrap();
+        assert_eq!(w.transport_argv(), ["/bin/dat", "worker", "rpc", "--root", "/tmp/w"]);
+    }
 
     #[test]
     fn merge_and_render() {
