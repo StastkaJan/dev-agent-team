@@ -51,6 +51,8 @@ pub fn cache_volume(repo: &str, n: usize) -> String {
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoxInfo {
     pub key: String,
+    /// `dat.root-id` and `dat.root` as `<id>\t<path>` (`runner::root_match_columns`).
+    pub root: String,
     pub repo: String,
     pub memory: u64,
     pub volume: String,
@@ -61,14 +63,15 @@ pub struct BoxInfo {
 }
 
 /// `docker ps -a --filter label=dat.box --format …` columns for `parse_ps`.
-pub const PS_FORMAT: &str = "{{.Label \"dat.box\"}}\t{{.Label \"dat.repo\"}}\t{{.Label \"dat.memory\"}}\t{{.Label \"dat.boxcache\"}}\t{{.Label \"dat.proxykey\"}}\t{{.Label \"dat.managed\"}}\t{{.State}}";
+pub const PS_FORMAT: &str = "{{.Label \"dat.box\"}}\t{{.Label \"dat.repo\"}}\t{{.Label \"dat.memory\"}}\t{{.Label \"dat.boxcache\"}}\t{{.Label \"dat.proxykey\"}}\t{{.Label \"dat.managed\"}}\t{{.State}}\t{{.Label \"dat.root-id\"}}\t{{.Label \"dat.root\"}}";
 
 pub fn parse_ps(out: &str) -> Vec<BoxInfo> {
     out.lines()
         .filter_map(|l| {
             let f: Vec<&str> = l.split('\t').collect();
-            (f.len() == 7 && !f[0].is_empty()).then(|| BoxInfo {
+            ((f.len() == 7 || f.len() == 9) && !f[0].is_empty()).then(|| BoxInfo {
                 key: f[0].into(),
+                root: if f.len() == 9 { format!("{}\t{}", f[7], f[8]) } else { String::new() },
                 repo: f[1].into(),
                 memory: f[2].parse().unwrap_or(0),
                 volume: f[3].into(),
@@ -189,6 +192,8 @@ pub fn box_run_args(s: &BoxSpec) -> Vec<String> {
         "--cpus".into(), s.stack.cpus.to_string(),
         "--pids-limit".into(), "8192".into(),
     ];
+    // data/boxes/<key> is under the root: an agent start freezes only its own root's boxes.
+    a.extend(crate::runner::root_labels(s.box_dir.ancestors().nth(3).unwrap_or(s.box_dir)));
     if let Some(key) = s.proxy_key {
         a.extend(["--label".into(), format!("dat.proxykey={key}")]);
         for var in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
@@ -243,10 +248,75 @@ fn gate_container(gate: &str) -> String {
 /// if it can't tell (no `tr`) or one survives, so the caller falls back to a restart. Only sh,
 /// tr, grep and kill: works in busybox and debian images. Two passes catch late forks.
 fn kill_script(gate: &str) -> String {
-    let marked = format!("tr '\\0' '\\n' < \"$p/environ\" 2>/dev/null | grep -qx 'DAT_GATE={gate}'");
+    kill_marked(&format!("DAT_GATE={gate}"))
+}
+
+/// `kill_script` for every process with an environment line matching `line` (a `grep -x` regex).
+fn kill_marked(line: &str) -> String {
+    let marked = format!("tr '\\0' '\\n' < \"$p/environ\" 2>/dev/null | grep -qx '{line}'");
     format!("command -v tr >/dev/null || exit 1; for pass in 1 2; do for p in /proc/[0-9]*; do \
         [ \"${{p#/proc/}}\" = \"$$\" ] && continue; {marked} && kill -9 \"${{p#/proc/}}\" 2>/dev/null; done; done; \
         sleep 1; for p in /proc/[0-9]*; do [ -d \"$p\" ] || continue; {marked} && exit 1; done; exit 0")
+}
+
+/// Run in a box as `sh -c LEFTOVER_GATES sh <kill_marked script>`: removes every inner
+/// `dat-gate-*` container (Dockerfile stacks), then kills every gate process (any `DAT_GATE=`)
+/// in each running inner container (compose stacks). Exits non-zero unless all of it worked.
+/// Needs no knowledge of the box's stack: a dead daemon's state says nothing about its gates.
+const LEFTOVER_GATES: &str = "fail=0; gates=$(docker ps -aq --filter name=^dat-gate-) || fail=1; \
+    [ -z \"$gates\" ] || docker rm -f $gates >/dev/null || fail=1; \
+    cs=$(docker ps -q) || fail=1; \
+    for c in $cs; do docker exec -u 0 \"$c\" sh -c \"$1\" || fail=1; done; exit $fail";
+
+/// `docker exec` arguments that stop every gate still running in box `key`.
+fn leftover_gates_args(key: &str) -> Vec<String> {
+    vec!["exec".into(), box_name(key), "sh".into(), "-c".into(), LEFTOVER_GATES.into(), "sh".into(), kill_marked("DAT_GATE=.*")]
+}
+
+/// Stops the gate work a killed dat left running in this root's box `key`: once it is dead,
+/// nothing enforces those gates' timeouts, and the redo would run its gates beside them (and
+/// reset the worktree under them). When that can't be confirmed (docker failed or hung, a
+/// container without `sh` or `tr`), `ready` goes, so the next gate tears the box down and
+/// rebuilds it, which stops everything in it. Sync; the docker call is bounded by `limit`.
+/// Returns whether the gates were stopped.
+pub fn stop_leftover_gates_with(docker: &str, root: &Path, key: &str, limit: Duration) -> bool {
+    if !valid_key(key) {
+        return false;
+    }
+    let args = leftover_gates_args(key);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let stopped = crate::runner::docker_output_sync(docker, &args, limit).is_some_and(|(st, _)| st.success());
+    if !stopped {
+        eprintln!("{}: could not confirm that no gate of the previous dat still runs; it is rebuilt before its next gate", box_name(key));
+        let _ = std::fs::remove_file(box_dir(root, key).join("ready"));
+    }
+    stopped
+}
+
+/// `stop_leftover_gates_with` for each running box of this root (`root_match` says ours; with
+/// `unlabelled`, boxes without root labels count too). Another root's boxes are never touched.
+pub fn stop_all_leftover_gates_with(docker: &str, root: &Path, unlabelled: bool, limit: Duration) {
+    let format = format!("{{{{.Names}}}}\t{}", crate::runner::PS_ROOT_COLUMNS);
+    let ps = ["ps", "--filter", "label=dat.box", "--filter", "status=running", "--format", &format];
+    let Some((_, out)) = crate::runner::docker_output_sync(docker, &ps, crate::runner::FREEZE.call).filter(|(st, _)| st.success()) else {
+        // Can't tell which boxes run: every box of this root is rebuilt before its next gate.
+        eprintln!("docker ps of boxes failed; every box is rebuilt before its next gate");
+        for d in std::fs::read_dir(root.join("data/boxes")).into_iter().flatten().flatten() {
+            let _ = std::fs::remove_file(d.path().join("ready"));
+        }
+        return;
+    };
+    for line in out.lines() {
+        let (name, cols) = line.split_once('\t').unwrap_or((line, ""));
+        let ours = match crate::runner::root_match_columns(root, cols) {
+            crate::runner::RootMatch::Ours => true,
+            crate::runner::RootMatch::Theirs => false,
+            crate::runner::RootMatch::Unlabelled => unlabelled,
+        };
+        if let Some(key) = name.strip_prefix("dat-box-").filter(|k| ours && valid_key(k)) {
+            stop_leftover_gates_with(docker, root, key, limit);
+        }
+    }
 }
 
 /// `docker exec` arguments that stop a timed-out gate's processes in the box.
@@ -378,25 +448,103 @@ pub fn host_addrs(ip_addr: &str) -> Vec<String> {
     }).collect()
 }
 
+/// The Docker host's own IPv4 addresses, listed from the daemon's side: a short-lived
+/// `dat/egress` container on the host network runs `ip`. dat may run elsewhere (a remote
+/// `DOCKER_HOST` or context, or dat itself in a container), and the egress must drop the
+/// addresses of the machine its packets leave from. A snapshot: a later DHCP or VPN change
+/// reaches a box's egress only when the box next starts.
+fn docker_host_addrs() -> Result<Vec<String>> {
+    let name = format!("dat-addrs-{}", crate::runner::random_key()?);
+    let hint = "listing the Docker host's addresses (`docker run --network host --userns host dat/egress ip -o -4 addr show`)";
+    let mut child = std::process::Command::new("docker")
+        // `--userns host`: a daemon with `userns-remap` refuses host networking without it.
+        .args(["run", "--rm", "--name", &name, "--network", "host", "--userns", "host", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+            "--read-only", "--memory", "32m", "--pids-limit", "8", "--entrypoint", "ip", EGRESS_IMAGE, "-o", "-4", "addr", "show"])
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
+        .spawn().context(hint)?;
+    let deadline = Instant::now() + ADDRS_TIMEOUT;
+    while child.try_wait()?.is_none() {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = docker(&["rm", "-f", &name]);
+            anyhow::bail!("{hint}: timed out after {} s", ADDRS_TIMEOUT.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let out = child.wait_with_output()?;
+    anyhow::ensure!(out.status.success(), "{hint}: {}", String::from_utf8_lossy(&out.stderr).trim());
+    required_addrs(&String::from_utf8_lossy(&out.stdout)).context(hint)
+}
+
+const ADDRS_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long this process reuses the Docker host's address list: boxes starting together (under
+/// `.admit.lock`) run one lister, not one each.
+const ADDRS_TTL: Duration = Duration::from_secs(60);
+
+/// `docker_host_addrs`, reused for `ADDRS_TTL`.
+fn docker_host_addrs_cached() -> Result<Vec<String>> {
+    static CACHE: std::sync::Mutex<Option<(Instant, Vec<String>)>> = std::sync::Mutex::new(None);
+    cached_addrs(&CACHE, ADDRS_TTL, docker_host_addrs)
+}
+
+/// A fresh list in `cache`, or a new one from `list`. Only a non-empty list is kept: an error or
+/// an empty list fails this start, and the next one lists again.
+fn cached_addrs(cache: &std::sync::Mutex<Option<(Instant, Vec<String>)>>, ttl: Duration,
+    list: impl FnOnce() -> Result<Vec<String>>) -> Result<Vec<String>> {
+    let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, addrs)) = c.as_ref() {
+        if at.elapsed() < ttl {
+            return Ok(addrs.clone());
+        }
+    }
+    let addrs = list()?;
+    anyhow::ensure!(!addrs.is_empty(), "the Docker host has no IPv4 address listed; refusing to start an egress that drops none of them");
+    *c = Some((Instant::now(), addrs.clone()));
+    Ok(addrs)
+}
+
+/// `host_addrs`, failing closed: every host has at least 127.0.0.1, so an empty list means
+/// output we can't parse, and the egress would drop none of the host's addresses.
+fn required_addrs(ip_addr: &str) -> Result<Vec<String>> {
+    let addrs = host_addrs(ip_addr);
+    anyhow::ensure!(!addrs.is_empty(),
+        "no IPv4 address in `ip -o -4 addr show` output ({} bytes); refusing to start an egress that drops none of the host's addresses", ip_addr.len());
+    Ok(addrs)
+}
+
 #[derive(Debug, PartialEq)]
 pub enum ImageSource {
     /// Image ID in the worker's image store, preloaded into the box.
     Host(String),
     /// Branch changed the context: build it inside the box.
     Build { context: String, build_args: BTreeMap<String, String> },
+    /// Worker: no image of the base commit's context yet; build it on the host from the
+    /// worker's bare repo (spec §6.2).
+    HostBuild { context: String, build_args: BTreeMap<String, String> },
 }
 
-/// `labelled`: host image with `dat.context=<tree hash>`; `latest`: host `<image>:latest`;
-/// `changed`: the run's branch changed the context compared with its base.
-pub fn resolve_source(entry: &PreloadImage, labelled: Option<String>, latest: Option<String>, changed: bool) -> anyhow::Result<ImageSource> {
-    let missing = || anyhow::anyhow!("image {} is not on this worker; build it as the project's README says (see `dat stack images`)", entry.image());
+/// `labelled`: host image with `dat.context=<tree hash>` (the branch's HEAD here, the base
+/// commit's on a worker); `latest`: host `<image>:latest`; `changed`: the run's branch changed
+/// the context compared with its base; `on_worker`: the box is on a LAN worker (spec §6.2).
+pub fn resolve_source(entry: &PreloadImage, labelled: Option<String>, latest: Option<String>, changed: bool, on_worker: bool) -> anyhow::Result<ImageSource> {
+    let missing = || match (entry, on_worker) {
+        (PreloadImage::Plain(_), true) => anyhow::anyhow!("image {} is not on this worker, and a plain `preload_images` entry has no context \
+            to build it from: give it a `context`, or build it on the worker by hand", entry.image()),
+        _ => anyhow::anyhow!("image {} is not on this worker; build it as the project's README says (see `dat stack images`)", entry.image()),
+    };
     match entry {
         PreloadImage::Plain(_) => latest.map(ImageSource::Host).ok_or_else(missing),
-        PreloadImage::Built { context, build_args, .. } => match (labelled, changed) {
-            (Some(id), _) => Ok(ImageSource::Host(id)),
-            (None, false) => latest.map(ImageSource::Host).ok_or_else(missing),
-            (None, true) => Ok(ImageSource::Build { context: context.clone(), build_args: build_args.clone() }),
-        },
+        PreloadImage::Built { context, build_args, .. } => {
+            let in_box = || ImageSource::Build { context: context.clone(), build_args: build_args.clone() };
+            match (labelled, changed, on_worker) {
+                (_, true, true) => Ok(in_box()),
+                (Some(id), _, _) => Ok(ImageSource::Host(id)),
+                (None, false, true) => Ok(ImageSource::HostBuild { context: context.clone(), build_args: build_args.clone() }),
+                (None, false, false) => latest.map(ImageSource::Host).ok_or_else(missing),
+                (None, true, false) => Ok(in_box()),
+            }
+        }
     }
 }
 
@@ -416,22 +564,26 @@ pub fn mount_ok(dir: &Path) -> anyhow::Result<bool> {
 
 const MAX_FILES_PER_PATTERN: usize = 50;
 
-/// `files:` patterns → (file in the source checkout, path in the worktree). Each match must be
-/// a regular file the source ignores and the run's branch still ignores: it's mounted over
-/// the worktree path inside the box, and must never be committed.
-pub fn resolve_files(source: &Path, wt: &Path, patterns: &[String]) -> anyhow::Result<Vec<(PathBuf, String)>> {
-    anyhow::ensure!(patterns.is_empty() || source.join(".git").exists(), "`files:` needs a working checkout as `source` ({})", source.display());
+/// `files:` patterns → (file in the source checkout, path in the worktree): each match a
+/// regular file inside the checkout that the checkout ignores, at most 50 per pattern. The
+/// source's half of the rules; `check_branch_ignores` is the run's branch's half.
+pub fn resolve_source_files(source: &Path, patterns: &[String]) -> anyhow::Result<Vec<(PathBuf, String)>> {
+    if patterns.is_empty() {
+        return Ok(vec![]);
+    }
+    anyhow::ensure!(source.join(".git").exists(), "`files:` needs a working checkout as `source` ({})", source.display());
+    let inside = source.canonicalize().with_context(|| source.display().to_string())?;
     let mut out: Vec<(PathBuf, String)> = Vec::new();
     for pat in patterns {
         anyhow::ensure!(!pat.starts_with(':'), "files: {pat:?} is a magic git pathspec; list file paths or globs");
-        let ls = std::process::Command::new("git").arg("-C").arg(source)
+        let ls = crate::git::git_cmd(source)?
             .args(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", pat]).output()?;
         anyhow::ensure!(ls.status.success(), "git ls-files {pat} in {}", source.display());
         let rels: Vec<String> = String::from_utf8(ls.stdout)?.split('\0').filter(|s| !s.is_empty()).map(String::from).collect();
         // Patterns are pathspecs: a directory matches every ignored file below it.
         anyhow::ensure!(rels.len() <= MAX_FILES_PER_PATTERN, "files: {pat} matched {} files; list files, not directories", rels.len());
         if rels.is_empty() {
-            let tracked = std::process::Command::new("git").arg("-C").arg(source).args(["ls-files", "--", pat]).output()?;
+            let tracked = crate::git::git_cmd(source)?.args(["ls-files", "--", pat]).output()?;
             anyhow::ensure!(tracked.stdout.is_empty(),
                 "files: {pat:?} is tracked by git, so every worktree already has it; remove it from `files:`");
             anyhow::bail!("files: {pat:?} matched nothing ignored in {}", source.display());
@@ -439,13 +591,36 @@ pub fn resolve_files(source: &Path, wt: &Path, patterns: &[String]) -> anyhow::R
         for rel in rels {
             let src = source.join(&rel);
             let meta = std::fs::symlink_metadata(&src).with_context(|| src.display().to_string())?;
-            anyhow::ensure!(meta.is_file(), "files: {rel} must be a regular file");
-            let ignored = std::process::Command::new("git").arg("-C").arg(wt).args(["check-ignore", "-q", "--", &rel]).output()?;
-            ignore_verdict(ignored.status.code(), &String::from_utf8_lossy(&ignored.stderr), &rel)?;
+            anyhow::ensure!(meta.is_file(), "files: {rel:?} must be a regular file");
+            inside_checkout(&inside, &src, &rel)?;
             if !out.iter().any(|(_, r)| r == &rel) { out.push((src, rel)); }
         }
     }
     Ok(out)
+}
+
+/// A symlinked directory on the way would leave the checkout (`inside`, canonical). Git never
+/// lists a path through one today; this holds even if it did.
+fn inside_checkout(inside: &Path, src: &Path, rel: &str) -> anyhow::Result<()> {
+    let real = src.canonicalize().with_context(|| src.display().to_string())?;
+    anyhow::ensure!(real.starts_with(inside), "files: {rel:?} resolves outside {}", inside.display());
+    Ok(())
+}
+
+/// Each worktree path must still be ignored in the run's branch: a mounted file is never committed.
+pub fn check_branch_ignores(wt: &Path, rels: &[String]) -> anyhow::Result<()> {
+    for rel in rels {
+        let ignored = crate::git::git_cmd(wt)?.args(["check-ignore", "-q", "--", rel]).output()?;
+        ignore_verdict(ignored.status.code(), &String::from_utf8_lossy(&ignored.stderr), rel)?;
+    }
+    Ok(())
+}
+
+/// Both halves on one machine: the source checkout's files, still ignored in the worktree.
+pub fn resolve_files(source: &Path, wt: &Path, patterns: &[String]) -> anyhow::Result<Vec<(PathBuf, String)>> {
+    let files = resolve_source_files(source, patterns)?;
+    check_branch_ignores(wt, &files.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>())?;
+    Ok(files)
 }
 
 /// `git check-ignore -q` exit code: 0 ignored, 1 not ignored, anything else (128: not a
@@ -453,8 +628,8 @@ pub fn resolve_files(source: &Path, wt: &Path, patterns: &[String]) -> anyhow::R
 fn ignore_verdict(code: Option<i32>, stderr: &str, rel: &str) -> anyhow::Result<()> {
     match code {
         Some(0) => Ok(()),
-        Some(1) => anyhow::bail!("files: {rel} is not ignored in the run's branch; it would be committed"),
-        _ => anyhow::bail!("git check-ignore failed for {rel}: {}", stderr.trim()),
+        Some(1) => anyhow::bail!("files: {rel:?} is not ignored in the run's branch; it would be committed"),
+        _ => anyhow::bail!("git check-ignore failed for {rel:?}: {}", stderr.trim()),
     }
 }
 
@@ -486,8 +661,25 @@ const COPY_CONFIG: &str = "mkdir -p /root/.docker && cp /dat/docker-config.json 
 
 pub type Sink =std::sync::Arc<dyn Fn(&str, Value) + Send + Sync>;
 
+/// Every kind this module sends a `Sink`. A worker's box events become laptop event rows, so
+/// the laptop takes only these from it (`remote::forward_box`).
+pub const SINK_KINDS: [&str; 4] = ["box_up", "box_failed", "box_waiting", "box_sweep_incomplete"];
+
+#[cfg(test)]
 pub fn noop_sink() -> Sink {
     std::sync::Arc::new(|_, _| {})
+}
+
+/// What a worker's box takes from the laptop instead of a source checkout (spec §6): the
+/// staged `files:` and the bare repo its host images are built from. `None` on the laptop.
+#[derive(Clone, Debug)]
+pub struct Shipped {
+    /// `data/worker/files/<key>`, filled by the run's last `box_files` op.
+    pub staged: PathBuf,
+    /// The gate's manifest; the staged files must match it.
+    pub files: Vec<crate::executor::ShippedFile>,
+    /// `data/repos/remote/<repo>.git`, filled by code sync.
+    pub bare: PathBuf,
 }
 
 /// Everything `stack.rs` needs for one run; owned, so it can travel to a worker later (#6).
@@ -504,6 +696,8 @@ pub struct Target {
     pub managed: bool,
     /// Run events (box_up, box_waiting); the caller decides where they go.
     pub sink: Sink,
+    /// A worker's box inputs from the laptop; `None` on this machine.
+    pub shipped: Option<Shipped>,
 }
 
 const EXEC_TIMEOUT: Duration = Duration::from_secs(3600);
@@ -604,11 +798,12 @@ fn box_dir(root: &Path, key: &str) -> PathBuf {
 /// Box keys name files under data/boxes and docker objects: ASCII alphanumerics, `-`, `_`, `.`
 /// only, no `..`.
 pub fn valid_key(k: &str) -> bool {
-    !k.is_empty() && !k.contains("..") && k.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    // `<key>.gitdir` is a worktree's pin (git::pin_path).
+    !k.is_empty() && !k.contains("..") && !k.ends_with(".gitdir") && k.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 pub fn check_key(k: &str) -> Result<()> {
-    anyhow::ensure!(valid_key(k), "invalid box key {k:?}: use ASCII letters, digits, `-`, `_` and `.` (no `..`, no `/`)");
+    anyhow::ensure!(valid_key(k), "invalid box key {k:?}: use ASCII letters, digits, `-`, `_` and `.` (no `..`, no `/`, no `.gitdir` ending)");
     Ok(())
 }
 
@@ -685,8 +880,7 @@ fn egress_up(key: &str, net: &str) -> Result<String> {
     let running = docker(&["inspect", "-f", "{{.State.Running}}", &eg])?;
     if String::from_utf8_lossy(&running.stdout).trim() != "true" {
         let _ = docker(&["rm", "-f", &eg]);
-        let addrs = std::process::Command::new("ip").args(["-o", "-4", "addr", "show"]).output()?;
-        let args = egress_run_args(key, &host_addrs(&String::from_utf8_lossy(&addrs.stdout)));
+        let args = egress_run_args(key, &docker_host_addrs_cached()?);
         let out = docker(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
         anyhow::ensure!(out.status.success(), "egress start {eg}: {}", stderr(&out));
         let ready = (0..40).any(|_| {
@@ -733,7 +927,7 @@ enum SetupErr {
 /// Every failure point of box setup. Whether the branch can cause it decides `SetupErr`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
-    Dockerd, DockerConfig, ResolvConf, Reset, PreloadHost, PreloadLoad, PreloadTag, PreloadBuild, Prune,
+    Dockerd, DockerConfig, ResolvConf, Reset, PreloadHost, PreloadLoad, PreloadTag, PreloadBuild, WorkerBuild, Prune,
     InBoxBuild, ComposeConfig, ComposeBuild, Prepare, ComposeUp, FinalSweep,
 }
 
@@ -742,7 +936,7 @@ impl Step {
         match self {
             Step::Dockerd => "inner dockerd", Step::DockerConfig => "docker config", Step::ResolvConf => "resolv.conf",
             Step::Reset => "reset inner daemon", Step::PreloadHost => "preload host", Step::PreloadLoad => "load",
-            Step::PreloadTag => "tag", Step::PreloadBuild => "build", Step::Prune => "image prune",
+            Step::PreloadTag => "tag", Step::PreloadBuild => "build", Step::WorkerBuild => "worker build", Step::Prune => "image prune",
             Step::InBoxBuild => "docker build", Step::ComposeConfig => "compose config", Step::ComposeBuild => "compose build",
             Step::Prepare => "prepare", Step::ComposeUp => "compose up", Step::FinalSweep => "final sweep",
         }
@@ -754,7 +948,7 @@ impl Step {
         match self {
             Step::InBoxBuild | Step::ComposeConfig | Step::ComposeBuild | Step::Prepare | Step::ComposeUp | Step::PreloadBuild => true,
             Step::Dockerd | Step::DockerConfig | Step::ResolvConf | Step::Reset | Step::PreloadHost | Step::PreloadLoad
-            | Step::PreloadTag | Step::Prune | Step::FinalSweep => false,
+            | Step::PreloadTag | Step::WorkerBuild | Step::Prune | Step::FinalSweep => false,
         }
     }
 
@@ -883,6 +1077,38 @@ fn reuse_decision(running: bool, ready: bool, owner: &str, wt: &Path, same_netwo
     }
 }
 
+/// The files a new box mounts, decided before admission: resolved from the source checkout
+/// here, or on a worker the staged ones the laptop shipped. Either way, the run's branch must
+/// still ignore each one.
+fn box_files(t: &Target, stack: &Stack) -> Result<Vec<(PathBuf, String)>> {
+    match (&t.shipped, t.repo.source_path()) {
+        (Some(sh), _) => {
+            let staged = crate::worker::files::verify_staged(&sh.staged, &sh.files)?;
+            check_branch_ignores(&t.wt, &staged.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>())?;
+            Ok(staged)
+        }
+        (None, Some(src)) => resolve_files(&src, &t.wt, &stack.files),
+        (None, None) if stack.files.is_empty() => Ok(vec![]),
+        (None, None) => bail!("`files:` needs the repository's `source` checkout"),
+    }
+}
+
+/// What the box mounts. On a worker: copies in `data/boxes/<key>/files` (dir 0700, files their
+/// shipped mode), which teardown removes with the box dir (spec §6.1). Here: the source
+/// checkout's files. A worker re-verifies the staging under the caller's staging lock, so the
+/// copies are exactly the gate's manifest.
+fn mount_files(t: &Target, dir: &Path, files: &[(PathBuf, String)]) -> Result<Vec<(PathBuf, String)>> {
+    let Some(sh) = &t.shipped else { return Ok(files.to_vec()) };
+    let staged = crate::worker::files::verify_staged(&sh.staged, &sh.files)?;
+    if staged.is_empty() {
+        return Ok(vec![]);
+    }
+    let into = dir.join("files");
+    // Exclusive: a fresh box dir has none, and mkdir never follows a symlink planted there.
+    std::fs::create_dir(&into).with_context(|| format!("create {}", into.display()))?;
+    crate::worker::files::copy_into(&staged, &sh.files, &into)
+}
+
 /// Box up and healthy. `Some(result)` is a box setup failure the branch may have caused,
 /// reported as gate `box`; worker-side failures are `Err`. Caller holds the key lock.
 async fn ensure(t: &Target) -> Result<Option<GateResult>> {
@@ -912,11 +1138,7 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
     }
     let worktrees = t.wt.parent().context("worktree parent")?;
     anyhow::ensure!(mount_ok(worktrees)?, "{}", MOUNT_FIX.replace("<dir>", &worktrees.display().to_string()));
-    let files = match t.repo.source_path() {
-        Some(src) => resolve_files(&src, &t.wt, &stack.files)?,
-        None if stack.files.is_empty() => vec![],
-        None => bail!("`files:` needs the repository's `source` checkout"),
-    };
+    let files = box_files(t, stack)?;
     let memory = crate::profile::parse_bytes(&stack.memory)?;
     let limits = limits(&t.boxes)?;
     let dir = box_dir(&t.root, &t.key);
@@ -945,10 +1167,20 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
                 let _ = std::fs::remove_file(dir.join("ready"));
                 // state.json first: the reaper treats an allowlist no state.json claims as orphaned.
                 write_state(&dir, &State { wt: t.wt.display().to_string(), proxy_key: proxy_key.clone(), managed: t.managed })?;
+                // After state.json: a failed copy leaves a dir teardown can verify and clean.
+                let mounted = {
+                    // The staged files are read under the key's staging lock (and the gate's
+                    // turn, which the daemon holds): no removal or shipment lands mid-copy.
+                    let _staging = match &t.shipped {
+                        Some(sh) => Some(crate::worker::files::staging_lock(&sh.staged).await),
+                        None => None,
+                    };
+                    mount_files(t, &dir, &files)?
+                };
                 let uplink = box_net_up(&t.root, &t.key, proxy_key.as_deref())?;
-                write_box_files(&t.root, &dir, &t.repo, proxy_key.as_deref(), &files)?;
+                write_box_files(&t.root, &dir, &t.repo, proxy_key.as_deref(), &mounted)?;
                 let spec = BoxSpec { key: &t.key, repo_name: &t.repo_name, stack, memory, wt: &t.wt, volume: &volume,
-                    proxy_key: proxy_key.as_deref(), box_dir: &dir, files: &files, managed: t.managed,
+                    proxy_key: proxy_key.as_deref(), box_dir: &dir, files: &mounted, managed: t.managed,
                     storage_driver: driver.as_deref() };
                 let out = docker(&box_run_args(&spec).iter().map(String::as_str).collect::<Vec<_>>())?;
                 drop(lock);
@@ -1097,29 +1329,65 @@ fn host_id(reference: &str) -> Result<Option<String>> {
     Ok(out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()))
 }
 
-fn host_labelled(image: &str, tree: &str) -> Result<Option<String>> {
+pub(crate) fn host_labelled(image: &str, tree: &str) -> Result<Option<String>> {
     let out = docker(&["images", "--no-trunc", "--filter", &format!("reference={image}"), "--filter", &format!("label=dat.context={tree}"), "--format", "{{.ID}}"])?;
     Ok(String::from_utf8_lossy(&out.stdout).lines().next().map(String::from))
+}
+
+/// On a worker: the tree id of `context` at the run's base in the bare repo, or None when the
+/// worktree changed it since `base`. A changed context (one only the branch has, too) is built in
+/// the box as in a local run, so its base tree isn't needed.
+fn worker_base_context(bare: &Path, wt: &Path, base: &str, context: &str) -> Result<Option<String>> {
+    if crate::git::path_changed(wt, base, context)? {
+        return Ok(None);
+    }
+    crate::worker::images::context_tree(bare, base, context).map(Some)
 }
 
 /// One `preload_images` entry into the box, tagged `<image>:latest`; drops its other versions there.
 async fn preload(t: &Target, entry: &PreloadImage) -> Result<Value, SetupErr> {
     let image = entry.image();
     let host = |e: anyhow::Error| Step::PreloadHost.fail(e);
+    if t.shipped.is_some() {
+        // A laptop named this entry: never an option, a tag or a path outside the repository.
+        crate::worker::images::check_entry(entry).map_err(host)?;
+    }
     let latest = host_id(&format!("{image}:latest")).map_err(host)?;
-    let (labelled, changed) = match entry {
-        PreloadImage::Built { context, .. } => {
+    let (labelled, changed) = match (entry, &t.shipped) {
+        // A worker labels by the context at the run's base: its bare repo has none of the
+        // branch's work, and a context the branch changed is built in the box (spec §6.2).
+        (PreloadImage::Built { context, .. }, Some(sh)) => {
+            let base = t.base_sha.as_deref().context("a worker builds host images at the run's base commit, and the gate names none").map_err(host)?;
+            match worker_base_context(&sh.bare, &t.wt, base, context).map_err(host)? {
+                Some(tree) => (host_labelled(image, &tree).map_err(host)?, false),
+                None => (None, true),
+            }
+        }
+        (PreloadImage::Built { context, .. }, None) => {
             let dirty = crate::git::path_dirty(&t.wt, context).map_err(host)?;
             let labelled = if dirty { None } else { host_labelled(image, &crate::git::tree_hash(&t.wt, context).map_err(host)?).map_err(host)? };
             let changed = match &t.base_sha { Some(base) => crate::git::path_changed(&t.wt, base, context).map_err(host)?, None => false };
             (labelled, changed)
         }
-        PreloadImage::Plain(_) => (None, false),
+        (PreloadImage::Plain(_), _) => (None, false),
     };
     let tag = format!("{image}:latest");
     let key = &t.key;
     let fail = |s: Step, out: String| s.fail(anyhow::anyhow!("{image}: {} failed:\n{out}", s.label()));
-    match resolve_source(entry, labelled, latest, changed).map_err(host)? {
+    let (source, built) = match resolve_source(entry, labelled, latest, changed, t.shipped.is_some()).map_err(host)? {
+        ImageSource::HostBuild { context, build_args } => {
+            let sh = t.shipped.as_ref().context("only a worker builds host images").map_err(host)?;
+            let base = t.base_sha.as_deref().context("no base commit to build at").map_err(host)?;
+            // The box's own verified copies (`mount_files`), not the staging: a later shipment
+            // or a reap can't change what this build reads.
+            let files = crate::worker::files::staged_pairs(&box_dir(&t.root, key).join("files"), &sh.files);
+            let id = crate::worker::images::build(&t.root, &sh.bare, base, image, &context, &build_args, &files).await
+                .map_err(|e| Step::WorkerBuild.fail(e))?;
+            (ImageSource::Host(id), true)
+        }
+        s => (s, false),
+    };
+    match source {
         ImageSource::Host(id) => {
             let (present, _) = in_box(key, &format!("docker image inspect {id} >/dev/null 2>&1"), Duration::from_secs(30)).await?;
             if !present {
@@ -1131,13 +1399,14 @@ async fn preload(t: &Target, entry: &PreloadImage) -> Result<Value, SetupErr> {
             let (ok, out) = in_box(key, &format!("docker tag {id} {} && for i in $(docker images --no-trunc -q {}); do [ \"$i\" = {id} ] || docker rmi -f \"$i\" >/dev/null; done",
                 sh_quote(&tag), sh_quote(image)), Duration::from_secs(120)).await?;
             if !ok { return Err(fail(Step::PreloadTag, out)); }
-            Ok(json!({"image": image, "source": "host", "id": id, "copied": !present}))
+            Ok(json!({"image": image, "source": if built { "worker-build" } else { "host" }, "id": id, "copied": !present}))
         }
         ImageSource::Build { context, build_args } => {
             let (ok, out) = in_box(key, &build_cmd(None, &tag, &build_args, &context), Duration::from_secs(3600)).await?;
             if !ok { return Err(fail(Step::PreloadBuild, out)); } // the branch changed the context
             Ok(json!({"image": image, "source": "build", "context": context}))
         }
+        ImageSource::HostBuild { .. } => Err(host(anyhow::anyhow!("{image}: the worker build was not made"))),
     }
 }
 
@@ -1207,9 +1476,9 @@ fn read_state(dir: &Path) -> Option<State> {
     })
 }
 
-/// Teardown under the key lock (waits for a run using the box to finish its command).
-#[cfg(test)]
-async fn teardown(root: &Path, key: &str) -> Result<()> {
+/// Teardown under the key lock (waits for a run using the box to finish its command). Unlike
+/// `down`, a key with no box is not an error.
+pub async fn teardown(root: &Path, key: &str) -> Result<()> {
     let _lock = lock_key(root, key).await?;
     teardown_locked(root, key).await
 }
@@ -1393,26 +1662,42 @@ where F: Fn(String) -> Fut, Fut: std::future::Future<Output = Result<()>> {
 /// Removes every managed box whose run no longer needs one (`keep` says which runs do).
 /// Also finishes teardowns that removed the container but left the box dir (worktree was dirty),
 /// and removes box networks, egress containers and box allowlists nothing owns any more.
-/// Skips boxes a run holds the lock for.
-pub async fn reap(root: &Path, keep: impl Fn(&str) -> bool) -> Result<(Vec<String>, Vec<ReapFailure>)> {
-    let boxes = list()?;
-    let (removed, mut failed) = reap_with(root, &boxes, keep, unix_now(), |key| async move { teardown_locked(root, &key).await }).await;
+/// Skips boxes a run holds the lock for. `owned_only` (a worker daemon): only boxes this root
+/// made, and no orphan passes, since a laptop on the same Docker owns the rest.
+pub async fn reap(root: &Path, keep: impl Fn(&str) -> bool, owned_only: bool) -> Result<(Vec<String>, Vec<ReapFailure>)> {
+    let listed = list()?;
+    // Never another root's (one Docker, several roots); unlabelled ones as before.
+    let boxes: Vec<BoxInfo> = listed.iter()
+        .filter(|b| crate::runner::root_match_columns(root, &b.root) != crate::runner::RootMatch::Theirs)
+        .filter(|b| !owned_only || box_dir(root, &b.key).exists()).cloned().collect();
+    let (removed, mut failed) = reap_with(root, &boxes, &keep, unix_now(), |key| async move { teardown_locked(root, &key).await }).await;
+    if owned_only {
+        return Ok((removed, failed));
+    }
     let nets = docker(&["network", "ls", "--filter", "label=dat.box", "--format", "{{.Label \"dat.box\"}}"])?;
     let egress = docker(&["ps", "-a", "--filter", "label=dat.egress", "--format", "{{.Label \"dat.egress\"}}"])?;
-    let mut orphans: Vec<String> = [nets, egress].iter().flat_map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::trim).map(String::from).collect::<Vec<_>>())
-        .filter(|k| !k.is_empty()).collect();
-    orphans.sort();
-    orphans.dedup();
-    for key in orphans.iter().map(String::as_str) {
-        if boxes.iter().any(|b| b.key == key) || box_dir(root, key).exists() { continue; }
-        if let Ok(Some(_lock)) = try_lock_key(root, key) {
-            if !box_dir(root, key).exists() && !list()?.iter().any(|b| b.key == key) {
-                if let Err(e) = box_net_down(key) { failed.push((key.to_string(), format!("{e:#}"), false)); }
+    let labelled: Vec<String> = [nets, egress].iter()
+        .flat_map(|o| String::from_utf8_lossy(&o.stdout).lines().map(|l| l.trim().to_string()).collect::<Vec<_>>())
+        .collect();
+    for key in orphan_keys(labelled, &listed, |k| box_dir(root, k).exists(), &keep) {
+        if let Ok(Some(_lock)) = try_lock_key(root, &key) {
+            if !box_dir(root, &key).exists() && !list()?.iter().any(|b| b.key == key) {
+                if let Err(e) = box_net_down(&key) { failed.push((key.clone(), format!("{e:#}"), false)); }
             }
         }
     }
     reap_allowlists(root)?;
     Ok((removed, failed))
+}
+
+/// Keys with a box network or egress container but no box, no box dir, and not kept: a kept key
+/// may be a box being created, whose network exists before its container.
+fn orphan_keys(mut labelled: Vec<String>, boxes: &[BoxInfo], has_dir: impl Fn(&str) -> bool, keep: impl Fn(&str) -> bool) -> Vec<String> {
+    labelled.retain(|k| !k.is_empty());
+    labelled.sort();
+    labelled.dedup();
+    labelled.retain(|k| !boxes.iter().any(|b| &b.key == k) && !has_dir(k) && !keep(k));
+    labelled
 }
 
 /// Removes `proxy` box allowlists no box claims (a teardown killed midway). File names are read
@@ -1441,6 +1726,45 @@ mod tests {
     }
 
     #[test]
+    fn leftover_gates_go_in_every_inner_container() {
+        // The box side, against a fake inner docker: two gate containers, two services.
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path();
+        crate::worker::testing::write_script(&bin.join("docker"), "#!/bin/sh\n[ \"$1\" = noop ] && exit 0\n\
+            d=$(dirname \"$0\"); echo \"$*\" >> \"$d/inner.log\"\n\
+            case \"$*\" in 'ps -aq --filter name=^dat-gate-') echo g1; echo g2 ;; 'ps -q') echo s1; echo s2 ;; \
+            exec*) [ \"$4\" = \"$(cat \"$d/fail_in\" 2>/dev/null)\" ] && exit 1 ;; esac; exit 0\n");
+        let args = leftover_gates_args("K");
+        assert_eq!(&args[..5], ["exec", "dat-box-K", "sh", "-c", LEFTOVER_GATES]);
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let run = || std::process::Command::new("sh").args(&args[3..]).env("PATH", &path).status().unwrap().success();
+        assert!(run());
+        let log = std::fs::read_to_string(bin.join("inner.log")).unwrap();
+        assert!(log.contains("rm -f g1 g2\n"), "{log}");
+        for s in ["s1", "s2"] {
+            assert!(log.contains(&format!("exec -u 0 {s} sh -c {}", kill_marked("DAT_GATE=.*"))), "{s}: {log}");
+        }
+        std::fs::write(bin.join("fail_in"), "s1").unwrap();
+        assert!(!run(), "a container it could not clean fails the whole stop");
+        assert!(kill_marked("DAT_GATE=.*").contains("grep -qx 'DAT_GATE=.*'"));
+    }
+
+    #[test]
+    fn sink_kinds_lists_every_kind_this_module_emits() {
+        let src = include_str!("stack.rs");
+        let mut found = vec![];
+        for pat in ["sink)(\"", "sink(\""] {
+            for rest in src.split(pat).skip(1) {
+                found.push(rest.split('"').next().unwrap());
+            }
+        }
+        assert!(found.len() >= SINK_KINDS.len(), "{found:?}");
+        for k in found {
+            assert!(SINK_KINDS.contains(&k), "{k} is emitted but not in SINK_KINDS: a worker's {k} would be dropped");
+        }
+    }
+
+    #[test]
     fn build_cmd_shows_step_output() {
         let args = BTreeMap::from([("DOCKER_UID".to_string(), "1000".to_string())]);
         assert_eq!(build_cmd(None, "ssp-app:latest", &args, "_docker/app"),
@@ -1462,6 +1786,7 @@ mod tests {
         }
         // Open mode: no proxy at all.
         let a = box_run_args(&open).join(" ");
+        assert!(a.contains("--label dat.root=/root "), "the agent start freezes only its own root's boxes: {a}");
         assert!(!a.contains("PROXY") && !a.contains("proxykey") && !a.contains("dat-proxy"), "{a}");
         // Proxy mode: the proxy env with the box's key, and the key label for teardown.
         let a = box_run_args(&proxied).join(" ");
@@ -1622,8 +1947,50 @@ mod tests {
         assert_eq!(cache_volume("my repo/x", 1), "dat-boxcache-my-repo-x-1");
     }
 
+    #[test]
+    fn an_empty_host_address_list_is_an_error() {
+        let e = format!("{:#}", required_addrs("").unwrap_err());
+        assert!(e.contains("no IPv4 address"), "{e}");
+        assert!(required_addrs("2: eth0    inet6 fe80::1/64 scope link\n").is_err());
+        assert_eq!(required_addrs("1: lo    inet 127.0.0.1/8 scope host lo\n").unwrap(), ["127.0.0.1"]);
+    }
+
+    #[test]
+    fn host_addresses_are_reused_for_a_minute_and_failures_never() {
+        let cache = std::sync::Mutex::new(None);
+        let calls = std::cell::Cell::new(0);
+        let list = |r: Result<Vec<String>>| { calls.set(calls.get() + 1); r };
+        assert!(cached_addrs(&cache, ADDRS_TTL, || list(Err(anyhow::anyhow!("no docker")))).is_err());
+        assert!(cached_addrs(&cache, ADDRS_TTL, || list(Ok(vec![]))).is_err(), "an empty list fails closed");
+        assert!(cache.lock().unwrap().is_none(), "nothing kept from a failure");
+        let a = vec!["127.0.0.1".to_string()];
+        assert_eq!(cached_addrs(&cache, ADDRS_TTL, || list(Ok(a.clone()))).unwrap(), a);
+        assert_eq!(cached_addrs(&cache, ADDRS_TTL, || list(Err(anyhow::anyhow!("not run")))).unwrap(), a, "within the minute: no lister");
+        assert_eq!(calls.get(), 3);
+        let b = vec!["10.0.0.1".to_string()];
+        assert_eq!(cached_addrs(&cache, Duration::ZERO, || list(Ok(b.clone()))).unwrap(), b, "past it: listed again");
+        assert!(cached_addrs(&cache, Duration::ZERO, || list(Err(anyhow::anyhow!("gone")))).is_err(), "a failed relisting still fails");
+        assert_eq!(calls.get(), 5);
+    }
+
+    /// Real Docker: the addresses come from the daemon's host. Here dat and dockerd share a
+    /// netns, so they must equal this machine's own `ip` list, loopback and LAN source included.
+    #[test]
+    fn docker_host_addresses_come_from_the_daemon() {
+        if !box_tests_enabled() { eprintln!("skipped: set DAT_BOX_TESTS=1 with sysbox and dat/box"); return; }
+        let mut got = docker_host_addrs().unwrap();
+        let mut local = host_addrs(&sh_out("ip", &["-o", "-4", "addr", "show"]));
+        got.sort();
+        local.sort();
+        assert_eq!(got, local);
+        let route = sh_out("ip", &["route", "get", "1.1.1.1"]);
+        let lan = route.split_whitespace().skip_while(|w| *w != "src").nth(1).unwrap_or_default().to_string();
+        assert!(got.contains(&"127.0.0.1".to_string()) && got.contains(&lan), "{got:?} lacks 127.0.0.1 or the LAN {lan}");
+        assert!(sh_out("docker", &["ps", "-aq", "--filter", "name=dat-addrs-"]).is_empty(), "an address lister was left behind");
+    }
+
     fn info(key: &str, repo: &str, gib: u64, volume: &str) -> BoxInfo {
-        BoxInfo { key: key.into(), repo: repo.into(), memory: gib << 30, volume: volume.into(), proxy_key: String::new(), managed: true, running: true }
+        BoxInfo { key: key.into(), root: String::new(), repo: repo.into(), memory: gib << 30, volume: volume.into(), proxy_key: String::new(), managed: true, running: true }
     }
 
     #[test]
@@ -1729,7 +2096,7 @@ mod tests {
     #[test]
     fn keys_are_plain_names() {
         for k in ["AYM-1", "calcstack-1", "a_b.c", "K1"] { assert!(valid_key(k), "{k}"); }
-        for k in ["", "../x", "a/b", "..", "a..b", "a b", "k\u{e9}", "-/"] { assert!(!valid_key(k), "{k:?}"); }
+        for k in ["", "../x", "a/b", "..", "a..b", "a b", "k\u{e9}", "-/", "K-1.gitdir"] { assert!(!valid_key(k), "{k:?}"); }
     }
 
     #[tokio::test]
@@ -1748,7 +2115,7 @@ mod tests {
         assert!(ignore_verdict(Some(0), "", "a").is_ok());
         assert!(ignore_verdict(Some(1), "", "a").unwrap_err().to_string().contains("is not ignored"));
         let e = ignore_verdict(Some(128), "fatal: not a git repository\n", ".env").unwrap_err().to_string();
-        assert_eq!(e, "git check-ignore failed for .env: fatal: not a git repository");
+        assert_eq!(e, "git check-ignore failed for \".env\": fatal: not a git repository");
     }
 
     #[test]
@@ -1764,7 +2131,7 @@ mod tests {
     #[test]
     fn setup_failures_split_into_worker_and_branch() {
         use Step::*;
-        let worker = [Dockerd, DockerConfig, ResolvConf, Reset, PreloadHost, PreloadLoad, PreloadTag, Prune, FinalSweep];
+        let worker = [Dockerd, DockerConfig, ResolvConf, Reset, PreloadHost, PreloadLoad, PreloadTag, WorkerBuild, Prune, FinalSweep];
         let branch = [InBoxBuild, ComposeConfig, ComposeBuild, Prepare, ComposeUp, PreloadBuild];
         for s in worker {
             assert!(matches!(s.fail(anyhow::anyhow!("x")), SetupErr::Infra(_)), "{s:?} is the worker's doing: it must escalate as Infra");
@@ -1772,7 +2139,7 @@ mod tests {
         for s in branch {
             assert!(matches!(s.fail(anyhow::anyhow!("x")), SetupErr::Gate(_)), "{s:?} may be the branch's doing: it must reach the agent as gate `box`");
         }
-        assert_eq!(worker.len() + branch.len(), 15, "this test's lists must cover every Step (add the new one to worker or branch)");
+        assert_eq!(worker.len() + branch.len(), 16, "this test's lists must cover every Step (add the new one to worker or branch)");
     }
 
     #[test]
@@ -1856,16 +2223,49 @@ mod tests {
         use crate::profile::PreloadImage;
         let built = PreloadImage::Built { image: "ssp-app".into(), context: "_docker/app".into(), build_args: [("DOCKER_UID".into(), "1000".into())].into() };
         let plain = PreloadImage::Plain("ssp-rabbit".into());
-        // exact label match wins, even if the context changed
-        assert_eq!(resolve_source(&built, Some("sha256:l".into()), Some("sha256:x".into()), true).unwrap(), ImageSource::Host("sha256:l".into()));
-        // unchanged context: the host's latest
-        assert_eq!(resolve_source(&built, None, Some("sha256:x".into()), false).unwrap(), ImageSource::Host("sha256:x".into()));
-        // changed context: build in the box
-        assert!(matches!(resolve_source(&built, None, Some("sha256:x".into()), true).unwrap(), ImageSource::Build { context, .. } if context == "_docker/app"));
-        assert_eq!(resolve_source(&plain, None, Some("sha256:r".into()), true).unwrap(), ImageSource::Host("sha256:r".into()));
-        let err = resolve_source(&plain, None, None, false).unwrap_err().to_string();
+        let host = |s: &str| ImageSource::Host(s.into());
+        // This machine: an exact label wins even if the context changed; an unchanged context
+        // takes the host's latest; a changed one is built in the box.
+        assert_eq!(resolve_source(&built, Some("sha256:l".into()), Some("sha256:x".into()), true, false).unwrap(), host("sha256:l"));
+        assert_eq!(resolve_source(&built, None, Some("sha256:x".into()), false, false).unwrap(), host("sha256:x"));
+        assert!(matches!(resolve_source(&built, None, Some("sha256:x".into()), true, false).unwrap(), ImageSource::Build { context, .. } if context == "_docker/app"));
+        assert_eq!(resolve_source(&plain, None, Some("sha256:r".into()), true, false).unwrap(), host("sha256:r"));
+        let err = resolve_source(&plain, None, None, false, false).unwrap_err().to_string();
         assert!(err.contains("ssp-rabbit") && err.contains("README"), "{err}");
-        assert!(resolve_source(&built, None, None, false).is_err());
+        assert!(resolve_source(&built, None, None, false, false).is_err());
+        // A worker labels by the base commit, so a changed context always builds in the box; an
+        // unchanged one without its labelled image is built on the worker, never taken from latest.
+        assert!(matches!(resolve_source(&built, Some("sha256:l".into()), None, true, true).unwrap(), ImageSource::Build { .. }));
+        assert_eq!(resolve_source(&built, Some("sha256:l".into()), Some("sha256:x".into()), false, true).unwrap(), host("sha256:l"));
+        assert!(matches!(resolve_source(&built, None, Some("sha256:x".into()), false, true).unwrap(),
+            ImageSource::HostBuild { context, build_args } if context == "_docker/app" && build_args["DOCKER_UID"] == "1000"));
+        assert_eq!(resolve_source(&plain, None, Some("sha256:r".into()), false, true).unwrap(), host("sha256:r"));
+        let err = resolve_source(&plain, None, None, false, true).unwrap_err().to_string();
+        assert!(err.contains("not on this worker") && err.contains("context"), "{err}");
+    }
+
+    /// A context only the run's branch has is built in the box, as in a local run; the bare
+    /// repo's base commit is never asked for it.
+    #[test]
+    fn a_worker_builds_a_context_the_branch_changed_in_the_box() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("wt");
+        let base = crate::worker::testing::repo_with_commits(&wt, 1);
+        std::fs::create_dir_all(wt.join("_docker/app")).unwrap();
+        std::fs::write(wt.join("_docker/app/Dockerfile"), "FROM scratch\n").unwrap();
+        git_in(&wt, &["add", "."]);
+        git_in(&wt, &["commit", "-qm", "app"]);
+        let base2 = crate::worker::testing::git(&wt, &["rev-parse", "HEAD"]);
+        let bare = tmp.path().join("bare.git");
+        git_in(tmp.path(), &["clone", "-q", "--bare", wt.to_str().unwrap(), bare.to_str().unwrap()]);
+        std::fs::create_dir_all(wt.join("_docker/new")).unwrap();
+        std::fs::write(wt.join("_docker/new/Dockerfile"), "FROM scratch\n").unwrap();
+        git_in(&wt, &["add", "."]);
+        git_in(&wt, &["commit", "-qm", "branch only"]);
+        assert_eq!(worker_base_context(&bare, &wt, &base2, "_docker/new").unwrap(), None, "only the branch has it");
+        let tree = crate::worker::testing::git(&wt, &["rev-parse", &format!("{base2}:_docker/app")]);
+        assert_eq!(worker_base_context(&bare, &wt, &base2, "_docker/app").unwrap(), Some(tree), "unchanged: the base's tree");
+        assert_eq!(worker_base_context(&bare, &wt, &base, "_docker/app").unwrap(), None, "added since that base");
     }
 
     #[test]
@@ -1914,6 +2314,29 @@ mod tests {
         let err = resolve_files(&src, &wt, &["vendor".into()]).unwrap_err().to_string();
         assert!(err.contains("files: vendor matched 51 files; list files, not directories"), "{err}");
         assert!(resolve_files(&src, &wt, &[":(exclude)x".into()]).unwrap_err().to_string().contains("pathspec"));
+    }
+
+    #[test]
+    fn source_files_stay_inside_the_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        git_in(&src, &["init", "-q"]);
+        std::fs::write(src.join(".gitignore"), ".env\nout\n").unwrap();
+        std::fs::write(src.join(".env"), "A=1").unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "s").unwrap();
+        std::os::unix::fs::symlink(&outside, src.join("out")).unwrap();
+        assert_eq!(resolve_source_files(&src, &[".env".into()]).unwrap(), [(src.join(".env"), ".env".to_string())]);
+        assert!(resolve_source_files(&src, &["out/secret".into()]).is_err(), "never through a symlinked directory");
+        assert!(resolve_source_files(&src, &["out".into()]).unwrap_err().to_string().contains("regular file"));
+        assert!(resolve_source_files(&src, &[]).unwrap().is_empty());
+        // Git refuses `out/secret` itself; the canonical check stands behind it.
+        let inside = src.canonicalize().unwrap();
+        assert!(inside_checkout(&inside, &src.join(".env"), ".env").is_ok());
+        let e = inside_checkout(&inside, &src.join("out/secret"), "out/secret").unwrap_err().to_string();
+        assert!(e.contains("\"out/secret\" resolves outside"), "{e}");
     }
 
     #[test]
@@ -2035,7 +2458,7 @@ mod tests {
         // A repo of its own per mode: the two tests never compete for cache volumes.
         let t = Target { root: root.clone(), key: key.into(), repo_name: format!("stk-{network}"), repo, wt: wt.clone(), base_sha: None,
             boxes: crate::profile::Boxes { memory_budget: Some(TEST_BUDGET.into()), max: TEST_MAX }, managed: false,
-            sink: std::sync::Arc::new(move |kind, _| seen.lock().unwrap().push(kind.to_string())) };
+            sink: std::sync::Arc::new(move |kind, _| seen.lock().unwrap().push(kind.to_string())), shipped: None };
         require_capacity(&t);
 
         let r = exec(&t, "test", "echo PING | nc -w 2 redis 6379 | grep -q PONG && echo reachable").await.unwrap();
@@ -2234,5 +2657,54 @@ mod tests {
 
     fn unsafe_uid() -> u32 {
         String::from_utf8(std::process::Command::new("id").arg("-u").output().unwrap().stdout).unwrap().trim().parse().unwrap()
+    }
+
+    #[test]
+    fn orphan_networks_spare_kept_owned_and_live_keys() {
+        let b = |k: &str| BoxInfo { key: k.into(), root: String::new(), repo: "r".into(), memory: 0, volume: String::new(), proxy_key: String::new(), managed: true, running: true };
+        let labelled = ["live", "dir", "kept", "orphan", "orphan", ""].map(String::from).to_vec();
+        let got = orphan_keys(labelled, &[b("live")], |k| k == "dir", |k| k == "kept");
+        assert_eq!(got, ["orphan"], "a kept key may be a box being created: network first, container later");
+    }
+
+    #[test]
+    fn worker_boxes_mount_copies_of_the_shipped_files() {
+        use crate::executor::ShippedFile;
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        // Outside data/worktrees, so host git needs no pin here.
+        let wt = root.join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        git_in(&wt, &["init", "-q"]);
+        std::fs::write(wt.join(".gitignore"), ".env.local\n").unwrap();
+        let files = vec![ShippedFile { rel: ".env.local".into(), size: 6, mode: 0o640, src: PathBuf::new() }];
+        crate::worker::files::stage(root, "K-1", &files, b"A=1\nB=").unwrap();
+        let repo: Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: Dockerfile, files: [.env.local]}").unwrap();
+        let shipped = Shipped { staged: crate::worker::files::staged_dir(root, "K-1").unwrap(), files: files.clone(),
+            bare: root.join("data/repos/remote/aym.git") };
+        let t = Target { root: root.into(), key: "K-1".into(), repo_name: "aym".into(), repo, wt: wt.clone(), base_sha: None,
+            boxes: Default::default(), managed: true, sink: noop_sink(), shipped: Some(shipped) };
+        let stack = t.repo.stack.clone().unwrap();
+        let found = box_files(&t, &stack).unwrap();
+        assert_eq!(found, [(root.join("data/worker/files/K-1/0"), ".env.local".to_string())]);
+        let dir = root.join("data/boxes/K-1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mounted = mount_files(&t, &dir, &found).unwrap();
+        assert_eq!(mounted, [(dir.join("files/0"), ".env.local".to_string())]);
+        assert_eq!(std::fs::read(dir.join("files/0")).unwrap(), b"A=1\nB=");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&dir.join("files")), mode(&dir.join("files/0"))), (0o700, 0o640), "the dir is private, the file keeps its mode");
+        // A branch that stops ignoring the file gets no box.
+        std::fs::write(wt.join(".gitignore"), "").unwrap();
+        assert!(box_files(&t, &stack).unwrap_err().to_string().contains("not ignored"));
+        // Neither does a gate whose manifest isn't what was staged.
+        std::fs::write(wt.join(".gitignore"), ".env.local\n").unwrap();
+        let mut other = t.clone();
+        other.shipped.as_mut().unwrap().files[0].size = 7;
+        assert!(box_files(&other, &stack).unwrap_err().to_string().contains("not the ones this gate names"));
+        // On this machine nothing is copied: the source checkout's files are mounted.
+        let here = Target { shipped: None, ..t.clone() };
+        assert_eq!(mount_files(&here, &dir, &found).unwrap(), found);
     }
 }

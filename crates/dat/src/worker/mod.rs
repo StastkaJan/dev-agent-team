@@ -1,0 +1,72 @@
+//! LAN workers (docs/superpowers/specs/2026-10-27-lan-workers-design.md): the RPC between the
+//! laptop's `dat serve` and `dat worker daemon` on another machine.
+
+pub mod ops;
+pub mod daemon;
+pub mod files;
+pub mod images;
+pub mod pipe;
+#[cfg(test)]
+pub(crate) mod testing;
+pub mod proto;
+pub mod remote;
+pub mod tunnel;
+
+/// Result text of ops the daemon failed at startup; the laptop maps it to `WorkerRestarted`.
+pub const RESTARTED: &str = "WorkerRestarted: the worker's dat daemon restarted while this op ran";
+
+/// The worker's daemon restarted while an op ran: the laptop redoes the job from its checkpoint.
+#[derive(Debug)]
+pub struct WorkerRestarted;
+
+impl std::fmt::Display for WorkerRestarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(RESTARTED)
+    }
+}
+impl std::error::Error for WorkerRestarted {}
+
+/// The worker speaks another protocol version; never retried.
+#[derive(Debug)]
+pub struct VersionMismatch {
+    pub worker: String,
+    pub theirs: u32,
+}
+
+impl std::fmt::Display for VersionMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "update dat on {}: it speaks protocol {}, this dat speaks {}", self.worker, self.theirs, proto::VERSION)
+    }
+}
+impl std::error::Error for VersionMismatch {}
+
+/// No connection to the worker for longer than the reconnect limit (Plan 3 turns this into
+/// WAITING_WORKER; in Plan 1 the run escalates).
+#[derive(Debug)]
+pub struct WorkerLost {
+    pub worker: String,
+    pub secs: u64,
+    pub last: String,
+}
+
+impl std::fmt::Display for WorkerLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "worker {} unreachable for {} s: {}", self.worker, self.secs, self.last)
+    }
+}
+impl std::error::Error for WorkerLost {}
+
+/// This machine's name, for the handshake.
+pub fn hostname() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|s| s.trim().to_string())
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "localhost".into())
+}
+
+/// A remote call ended with a verdict about its op (a result, a failure, a daemon restart),
+/// not with a lost connection: only then may the laptop forget the op.
+pub fn settled_err(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<WorkerLost>().is_none() && e.downcast_ref::<VersionMismatch>().is_none()
+}

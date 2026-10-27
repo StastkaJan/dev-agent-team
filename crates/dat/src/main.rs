@@ -5,6 +5,7 @@ mod hosted_vcs;
 mod packages;
 mod config;
 mod db;
+mod executor;
 mod flow;
 mod gates;
 mod git;
@@ -15,6 +16,7 @@ mod tracker;
 mod vcs;
 mod runner;
 mod stack;
+mod worker;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -30,7 +32,7 @@ struct Cli {
     /// Bundle root (.env, config/, prompts/, schemas/, data/). Default: ~/.local/share/dev-agent-team
     /// for a deb/rpm install, else the current directory if it is one, else the checkout
     /// this binary was built in.
-    #[arg(long, env = "DAT_ROOT")]
+    #[arg(long, env = "DAT_ROOT", global = true)]
     root: Option<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
@@ -42,6 +44,11 @@ enum Cmd {
     Stack {
         #[command(subcommand)]
         action: StackCmd,
+    },
+    /// LAN worker processes (run on the worker; the laptop starts `rpc` over SSH).
+    Worker {
+        #[command(subcommand)]
+        action: WorkerCmd,
     },
     /// Credential pool with quota state.
     Creds {
@@ -91,6 +98,9 @@ enum Cmd {
         /// Extra guidance passed to every agent of this run.
         #[arg(long)]
         instructions: Option<String>,
+        /// Run on this LAN worker (an entry of `workers:` in config/local/<profile>/profile.yaml).
+        #[arg(long)]
+        on: Option<String>,
     },
     /// Hand a chat thread to the dev team as a ticket-less run; the conversation comes on stdin.
     StartChat {
@@ -176,9 +186,37 @@ enum StackCmd {
     Images { repo: String },
 }
 
+#[derive(Subcommand)]
+enum WorkerCmd {
+    /// Serve ops on data/worker/daemon.sock; started on demand by `rpc`.
+    Daemon,
+    /// Pipe stdio to the daemon socket, starting the daemon if needed.
+    Rpc,
+    /// git ext:: transport helper: pipes git's protocol into a dat tunnel socket.
+    #[command(hide = true)]
+    Relay {
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(long)]
+        id: String,
+    },
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    // git runs the relay inside a repository, which is no dat root: nothing to resolve.
+    if let Cmd::Worker { action: WorkerCmd::Relay { socket, id } } = &cli.cmd {
+        return worker::pipe::relay(socket, id);
+    }
+    // A worker root is always named (the laptop passes it): no guessing a bundle on a worker.
+    // It may not exist yet the first time the laptop connects.
+    if let Cmd::Worker { .. } = &cli.cmd {
+        // Git here runs on content a laptop chose: never with the worker owner's git config.
+        dat_core::git::set_worker_mode();
+        let Some(r) = &cli.root else { bail!("dat worker needs --root <dir> (or DAT_ROOT): the worker's dat root") };
+        std::fs::create_dir_all(r)?;
+    }
     let bundle = |d: &std::path::Path| d.join("profiles/default/profile.yaml").is_file();
     let root = cli.root.clone()
         .or_else(dat_core::install::installed_root)
@@ -186,6 +224,14 @@ async fn main() -> Result<()> {
         .or_else(|| std::env::current_exe().ok()?.ancestors().find(|d| bundle(d)).map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("."));
     let root = std::fs::canonicalize(&root)?;
+    // A worker has no bundle, no DB and no profile.
+    if let Cmd::Worker { action } = &cli.cmd {
+        return match action {
+            WorkerCmd::Daemon => worker::daemon::run(&root).await,
+            WorkerCmd::Rpc => worker::pipe::rpc(&root),
+            WorkerCmd::Relay { .. } => unreachable!("dispatched above"),
+        };
+    }
     if let Cmd::GitCredential { provider, host, action } = &cli.cmd {
         return config::git_credential(&root, provider, host, action);
     }
@@ -203,7 +249,7 @@ async fn main() -> Result<()> {
     }
     let conn = db::open(&root.join("data/state.db"))?;
     match cli.cmd {
-        Cmd::GitCredential { .. } | Cmd::PackageNew { .. } | Cmd::PackageCheck => unreachable!(),
+        Cmd::GitCredential { .. } | Cmd::PackageNew { .. } | Cmd::PackageCheck | Cmd::Worker { .. } => unreachable!(),
         Cmd::Serve { max_jobs, model } => { loop {
             let profile = profile::load(&root, &profile::active_name(&root))?;
             let automation = profile.features().coding || profile.features().reviews;
@@ -236,6 +282,8 @@ async fn main() -> Result<()> {
                 sem: tokio::sync::Semaphore::new(max_jobs),
                 active: Default::default(),
                 reaping: Default::default(),
+                remotes: Default::default(),
+                settled: Default::default(),
                 root: root.clone(),
                 profile,
                 agents,
@@ -290,7 +338,7 @@ async fn main() -> Result<()> {
                         None => r.base_branch().ok().and_then(|b| git::merge_base(&wt, &b).ok()),
                     };
                     let t = stack::Target { root: root.clone(), key, repo_name: repo, repo: r, wt, base_sha: base,
-                        boxes: profile.boxes.clone(), managed: false,
+                        boxes: profile.boxes.clone(), managed: false, shipped: None,
                         sink: std::sync::Arc::new(|kind, data| eprintln!("{kind} {data}")) };
                     let results = match gate.as_str() {
                         "setup" => gates::setup(&t).await?.into_iter().collect::<Vec<_>>(),
@@ -351,14 +399,16 @@ async fn main() -> Result<()> {
             db::request_stop(&conn, &key)?;
             println!("Stop requested for {key}");
         }
-        Cmd::Start { key, package, subagents, instructions } => {
+        Cmd::Start { key, package, subagents, instructions, on } => {
             let selection = packages::select(&root, &package, packages::Capability::Ticket, subagents)?;
             let profile = profile::load(&root, &profile::active_name(&root))?;
             anyhow::ensure!(profile.features().coding, "coding app package is disabled for this profile");
+            if let Some(w) = &on { flow::check_worker(&profile, w)?; }
             let tracker = tracker::Tracker::connect(&root, &profile).await?;
             let issue = tracker.get(&key).await?;
-            flow::enqueue_with_package(&conn, &issue, "manual", Some(selection), instructions.filter(|s| !s.trim().is_empty()))?;
-            println!("{key} handed to the team; `dat serve` picks it up within seconds");
+            flow::start_manual(&conn, &issue, selection, instructions.filter(|s| !s.trim().is_empty()), on.as_deref())?;
+            let place = on.map(|w| format!(" on {w}")).unwrap_or_default();
+            println!("{key} handed to the team{place}; `dat serve` picks it up within seconds");
         }
         Cmd::StartChat { summary, package, subagents, instructions } => {
             let selection = packages::select(&root, &package, packages::Capability::Ticket, subagents)?;
@@ -391,13 +441,13 @@ async fn main() -> Result<()> {
             println!("{key} handed to the team for review; `dat serve` picks it up within seconds");
         }
         Cmd::Status => {
-            let mut s = conn.prepare("SELECT key, state, repo, updated_at FROM issues ORDER BY created_at")?;
+            let mut s = conn.prepare("SELECT key, state, repo, updated_at, json_extract(ctx, '$.worker') FROM issues ORDER BY created_at")?;
             let rows = s.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, i64>(3)?))
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, i64>(3)?, r.get::<_, Option<String>>(4)?))
             })?;
             for r in rows {
-                let (key, state, repo, at) = r?;
-                println!("{key:<12} {state:<14} {:<22} {}s ago", repo.unwrap_or_default(), db::now() - at);
+                let (key, state, repo, at, worker) = r?;
+                println!("{key:<12} {state:<14} {:<22} {:<12} {}s ago", repo.unwrap_or_default(), worker.unwrap_or_else(|| "local".into()), db::now() - at);
             }
         }
         Cmd::Chat { providers } => {
@@ -470,7 +520,7 @@ async fn main() -> Result<()> {
             };
             let worktree = worktree.map(std::fs::canonicalize).transpose()?;
             let creds = config::load_credentials(&root)?;
-            let job_id = format!("{role}-{}", db::now());
+            let job_id = format!("{role}-{}-{}", db::now(), &runner::random_key()?[..8]);
             let job_dir = runner::job_dir(&root, &job_id, &input)?;
             let team = team.as_deref();
             runner::ensure_network(&root)?;

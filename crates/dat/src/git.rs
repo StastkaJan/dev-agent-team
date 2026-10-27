@@ -1,11 +1,98 @@
 //! Worktree per team; the orchestrator is the only git writer that pushes.
 
-use anyhow::{bail, Context, Result};
-use std::path::Path;
+use anyhow::{bail, ensure, Context, Result};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
+pub use dat_core::git::pin_path;
+use dat_core::git::hardened;
+
+/// Host git in `dir`, hardened, and pinned to the recorded git dir when `dir` is one of
+/// dat's worktrees. A dat worktree without a pin gets one if its `.git` is trustworthy;
+/// otherwise this refuses.
+pub fn git_cmd(dir: &Path) -> Result<Command> {
+    Ok(dat_core::git::cmd_in(dir, pinned_git_dir(dir)?.as_deref())?)
+}
+
+/// `data/worktrees/chat` holds the chat's worktrees (and their pins): no run may use it.
+fn check_run_worktree(wt: &Path) -> Result<()> {
+    let reserved = wt.parent().is_some_and(|p| p.ends_with("data/worktrees")) && wt.file_name().is_some_and(|n| n == "chat");
+    ensure!(!reserved, "the key `chat` is reserved for dat's chat worktrees");
+    Ok(())
+}
+
+/// A worktree dat creates: `data/worktrees/<key>` or `data/worktrees/chat/<repo>`.
+fn dat_worktree(dir: &Path) -> bool {
+    dir.parent().is_some_and(|p| p.ends_with("data/worktrees") || p.ends_with("data/worktrees/chat"))
+}
+
+/// The pinned git dir of `wt`; None for anything but a dat worktree.
+pub fn pinned_git_dir(wt: &Path) -> Result<Option<PathBuf>> {
+    if let Some(git_dir) = dat_core::git::read_pin(wt).with_context(|| pin_path(wt).display().to_string())? {
+        return Ok(Some(git_dir));
+    }
+    if !dat_worktree(wt) {
+        return Ok(None);
+    }
+    let key = wt.file_name().unwrap_or_default().to_string_lossy();
+    let git_dir = trusted_git_dir(wt).with_context(|| format!("worktree {key} has an untrusted .git; recreate it"))?;
+    write_pin(wt, &git_dir)?;
+    Ok(Some(git_dir))
+}
+
+/// The git dir a pre-pin worktree's `.git` names, if git's own records agree: a regular
+/// `.git` file naming an admin dir outside the worktree, in a `worktrees` dir, whose
+/// backlink names this worktree's `.git`.
+fn trusted_git_dir(wt: &Path) -> Result<PathBuf> {
+    let dot_git = wt.join(".git");
+    ensure!(std::fs::symlink_metadata(&dot_git)?.is_file(), ".git is not a regular file");
+    let text = std::fs::read_to_string(&dot_git)?;
+    let named = text.strip_prefix("gitdir:").map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n'))
+        .context(".git is not a gitdir link")?;
+    let git_dir = std::fs::canonicalize(wt.join(named))?;
+    let wt_real = std::fs::canonicalize(wt)?;
+    ensure!(!git_dir.starts_with(&wt_real), ".git points inside the worktree");
+    // Agents write only below `data` (their worktrees, jobs, boxes): an admin dir there was
+    // planted, unless it's in a repository dat manages itself.
+    let data = wt.ancestors().find(|a| a.ends_with("data/worktrees")).and_then(Path::parent).context("not a dat worktree")?;
+    let data = std::fs::canonicalize(data)?;
+    ensure!(!git_dir.starts_with(&data) || git_dir.starts_with(data.join("repos")), ".git points at an admin dir inside dat's data");
+    ensure!(git_dir.parent().and_then(Path::file_name).is_some_and(|n| n == "worktrees"), ".git does not name a worktree admin dir");
+    let back = std::fs::read_to_string(git_dir.join("gitdir"))?;
+    let back = std::fs::canonicalize(git_dir.join(back.trim()))?;
+    ensure!(back == std::fs::canonicalize(&dot_git)?, "the admin dir belongs to another worktree");
+    // Git's layout, `<common>/worktrees/<name>`: commondir must name that same common dir, or
+    // an admin dir could hand git a planted repository (and its config).
+    let common = git_dir.parent().and_then(Path::parent).context("admin dir without a common dir")?;
+    let named = std::fs::read_to_string(git_dir.join("commondir"))?;
+    ensure!(std::fs::canonicalize(git_dir.join(named.trim()))? == common, "the admin dir names another common dir");
+    ensure!(!common.starts_with(&data) || common.starts_with(data.join("repos")), "the common dir is inside dat's data");
+    Ok(git_dir)
+}
+
+/// Atomically (re)writes `wt`'s pin.
+fn write_pin(wt: &Path, git_dir: &Path) -> Result<()> {
+    let pin = pin_path(wt);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.subsec_nanos();
+    let mut tmp = pin.clone().into_os_string();
+    tmp.push(format!(".{}-{nanos}.tmp", std::process::id()));
+    std::fs::write(&tmp, git_dir.as_os_str().as_bytes())?;
+    std::fs::rename(&tmp, &pin).inspect_err(|_| { let _ = std::fs::remove_file(&tmp); })?;
+    Ok(())
+}
+
+/// Pins a worktree git just created: its `.git` is still git's own.
+fn pin_new(wt: &Path) -> Result<()> {
+    let out = hardened().arg("-C").arg(wt).args(["rev-parse", "--absolute-git-dir"]).output()?;
+    ensure!(out.status.success(), "git rev-parse --absolute-git-dir: {}", String::from_utf8_lossy(&out.stderr).trim());
+    let mut dir = out.stdout;
+    while dir.last() == Some(&b'\n') { dir.pop(); }
+    write_pin(wt, Path::new(std::ffi::OsStr::from_bytes(&dir)))
+}
+
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git").arg("-C").arg(dir).args(args).output()?;
+    let out = git_cmd(dir)?.args(args).output()?;
     if !out.status.success() {
         bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -37,8 +124,8 @@ pub async fn fetch_all(dir: &Path) -> Result<()> {
     let fresh = std::fs::metadata(&stamp).and_then(|m| m.modified()).ok()
         .and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() < 600);
     if fresh { return Ok(()); }
-    let run = tokio::process::Command::new("git").arg("--git-dir").arg(dir)
-        .args(["fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*"])
+    let run = tokio::process::Command::from(hardened())
+        .arg("--git-dir").arg(dir).args(["fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*"])
         .env("GIT_TERMINAL_PROMPT", "0").env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes").kill_on_drop(true).output();
     let out = tokio::time::timeout(std::time::Duration::from_secs(120), run).await;
     std::fs::File::options().create(true).append(true).open(&stamp)?.set_modified(std::time::SystemTime::now())?;
@@ -50,13 +137,52 @@ pub async fn fetch_all(dir: &Path) -> Result<()> {
 /// Create (or reuse) a worktree of `source` at `wt` on `branch`, from the
 /// freshly fetched base.
 pub fn prepare(source: &Path, wt: &Path, branch: &str, base: &str) -> Result<()> {
-    if wt.join(".git").exists() {
+    check_run_worktree(wt)?;
+    if existing(wt)? {
         return Ok(());
     }
     let start = fetch_start(source, base)?;
     std::fs::create_dir_all(wt.parent().context("worktree parent")?)?;
+    clear_stale(source, wt)?;
     git(source, &["worktree", "add", "-B", branch, &wt.display().to_string(), &start])?;
-    Ok(())
+    pin_new(wt)
+}
+
+/// Whether `wt` exists, to be reused. A path that exists without a `.git` (an agent may delete
+/// it), or with an untrusted one and no pin, is refused: only a missing path is (re)created.
+fn existing(wt: &Path) -> Result<bool> {
+    if std::fs::symlink_metadata(wt).is_err() {
+        return Ok(false);
+    }
+    let key = wt.file_name().unwrap_or_default().to_string_lossy();
+    ensure!(std::fs::symlink_metadata(wt.join(".git")).is_ok(), "worktree {key} has an untrusted .git; recreate it");
+    pinned_git_dir(wt)?;
+    Ok(true)
+}
+
+/// Before creating the missing `wt`: drop the registration of a worktree at `wt` deleted
+/// without git (it would block `worktree add`) and any pin it left. Like `git worktree prune`,
+/// but only for `wt`: the user's own worktrees on an unmounted disk keep theirs.
+fn clear_stale(source: &Path, wt: &Path) -> Result<()> {
+    let name = wt.file_name().context("worktree name")?;
+    let parent = std::fs::canonicalize(wt.parent().context("worktree parent")?)?;
+    let ours = parent.join(name).join(".git");
+    if let Ok(entries) = std::fs::read_dir(common_dir(source)?.join("worktrees")) {
+        for admin in entries.flatten().map(|e| e.path()) {
+            let named = std::fs::read_to_string(admin.join("gitdir")).unwrap_or_default();
+            // Absolute, or relative to the admin dir (worktree.useRelativePaths); `wt` is gone,
+            // so resolve its parent only.
+            let named = admin.join(named.trim());
+            let resolved = named.parent().and_then(|w| Some(std::fs::canonicalize(w.parent()?).ok()?.join(w.file_name()?).join(".git")));
+            if named == wt.join(".git") || resolved.is_some_and(|p| p == ours) {
+                std::fs::remove_dir_all(&admin)?;
+            }
+        }
+    }
+    match std::fs::remove_file(pin_path(wt)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
 }
 
 /// Point an existing worktree's `branch` at freshly fetched `base` (discards its work).
@@ -86,7 +212,7 @@ pub fn commit_all(wt: &Path, message: &str) -> Result<Option<String>> {
     if git(wt, &["status", "--porcelain"])?.is_empty() {
         return Ok(None);
     }
-    git(wt, &["-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", message])?;
+    git(wt, &["commit", "-q", "-m", message])?;
     head(wt).map(Some)
 }
 
@@ -97,24 +223,26 @@ pub fn reset_to(wt: &Path, sha: &str) -> Result<()> {
     Ok(())
 }
 
+/// Every diff of an agent-written tree passes `--no-ext-diff --no-textconv`: its
+/// `.gitattributes` could otherwise pick any diff driver the host user's git config defines.
 pub fn diff(wt: &Path, base: &str, stat: bool) -> Result<String> {
     let range = format!("{base}...HEAD");
     if stat {
-        git(wt, &["diff", "--stat", &range])
+        git(wt, &["diff", "--no-ext-diff", "--no-textconv", "--stat", &range])
     } else {
-        git(wt, &["diff", &range])
+        git(wt, &["diff", "--no-ext-diff", "--no-textconv", &range])
     }
 }
 
 /// Diff of `branch` against its merge base with `base`, from any checkout of the repo.
 pub fn diff_refs(repo: &Path, base: &str, branch: &str) -> Result<String> {
-    git(repo, &["diff", &format!("{base}...{branch}")])
+    git(repo, &["diff", "--no-ext-diff", "--no-textconv", &format!("{base}...{branch}")])
 }
 
 /// Collapse the WIP commits since `base` into one.
 pub fn squash(wt: &Path, base: &str, message: &str) -> Result<()> {
     git(wt, &["reset", "-q", "--soft", base])?;
-    git(wt, &["-c", "core.hooksPath=/dev/null", "commit", "-q", "--allow-empty", "-m", message])?;
+    git(wt, &["commit", "-q", "--allow-empty", "-m", message])?;
     Ok(())
 }
 
@@ -127,6 +255,7 @@ pub fn push(wt: &Path, branch: &str, remote: &str) -> Result<()> {
 /// Detached worktree at the head of someone else's PR branch. Returns
 /// (head sha, merge base with `dest`).
 pub fn checkout_pr(source: &Path, wt: &Path, branch: &str, dest: &str) -> Result<(String, String)> {
+    check_run_worktree(wt)?;
     let has_origin = git(source, &["remote"])?.lines().any(|r| r == "origin");
     let (head_ref, dest_ref) = if has_origin {
         let key = wt.file_name().and_then(|s| s.to_str()).context("worktree name")?;
@@ -139,11 +268,13 @@ pub fn checkout_pr(source: &Path, wt: &Path, branch: &str, dest: &str) -> Result
         (branch.to_string(), dest.to_string())
     };
     let head = git(source, &["rev-parse", &head_ref])?;
-    if wt.join(".git").exists() {
+    if existing(wt)? {
         git(wt, &["checkout", "-q", "--detach", &head])?;
     } else {
         std::fs::create_dir_all(wt.parent().context("worktree parent")?)?;
+        clear_stale(source, wt)?;
         git(source, &["worktree", "add", "-q", "--detach", &wt.display().to_string(), &head])?;
+        pin_new(wt)?;
     }
     let base = git(source, &["merge-base", &dest_ref, &head])?;
     Ok((head, base))
@@ -158,12 +289,11 @@ pub fn rev_parse(dir: &Path, rev: &str) -> Result<String> {
 }
 
 pub fn is_ancestor(dir: &Path, a: &str, b: &str) -> bool {
-    Command::new("git").arg("-C").arg(dir).args(["merge-base", "--is-ancestor", a, b])
-        .status().is_ok_and(|s| s.success())
+    git_cmd(dir).and_then(|mut c| Ok(c.args(["merge-base", "--is-ancestor", a, b]).status()?)).is_ok_and(|s| s.success())
 }
 
 pub fn changed_files(wt: &Path, base: &str) -> Result<Vec<String>> {
-    Ok(git(wt, &["diff", "--name-only", &format!("{base}...HEAD")])?.lines().map(String::from).collect())
+    Ok(git(wt, &["diff", "--no-ext-diff", "--no-textconv", "--name-only", &format!("{base}...HEAD")])?.lines().map(String::from).collect())
 }
 
 /// Tree hash of `path` at HEAD: the identity of an image's build context.
@@ -172,7 +302,7 @@ pub fn tree_hash(wt: &Path, path: &str) -> Result<String> {
 }
 
 fn diff_quiet(wt: &Path, rev: &str, path: &str) -> Result<bool> {
-    let o = Command::new("git").arg("-C").arg(wt).args(["diff", "--quiet", rev, "--", path]).output()?;
+    let o = git_cmd(wt)?.args(["diff", "--no-ext-diff", "--no-textconv", "--quiet", rev, "--", path]).output()?;
     diff_verdict(o.status.code(), &String::from_utf8_lossy(&o.stderr), rev, path)
 }
 
@@ -192,6 +322,136 @@ pub fn path_changed(wt: &Path, base: &str, path: &str) -> Result<bool> {
 /// Uncommitted changes under `path`.
 pub fn path_dirty(wt: &Path, path: &str) -> Result<bool> {
     diff_quiet(wt, "HEAD", path)
+}
+
+/// Removes a linked worktree and its registration in the repository. A worktree that is
+/// already gone is fine.
+/// Its pin goes with it. One with an untrusted `.git` or a pinned admin dir that is gone is
+/// just deleted (no git runs in it).
+pub fn remove_worktree(wt: &Path) -> Result<()> {
+    let orphan = matches!(dat_core::git::read_pin(wt), Ok(Some(d)) if !d.is_dir());
+    if std::fs::symlink_metadata(wt).is_ok() && orphan {
+        std::fs::remove_dir_all(wt)?;
+    } else if std::fs::symlink_metadata(wt).is_ok() {
+        match common_dir(wt) {
+            Ok(common) => {
+                let out = hardened().arg("--git-dir").arg(&common).args(["worktree", "remove", "--force"]).arg(wt).output()?;
+                if !out.status.success() {
+                    std::fs::remove_dir_all(wt)?;
+                    let _ = hardened().arg("--git-dir").arg(&common).args(["worktree", "prune"]).output();
+                }
+            }
+            Err(e) if dat_worktree(wt) && pinned_git_dir(wt).is_err() => {
+                eprintln!("git: deleting {} without git: {e:#}", wt.display());
+                std::fs::remove_dir_all(wt)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    match std::fs::remove_file(pin_path(wt)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+/// A full commit id (SHA-1 or SHA-256), as a worker accepts revisions from the laptop: never a
+/// name or anything that could pass for an option.
+pub fn valid_sha(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// A branch name git accepts and that can't pass for an option, as `refs/heads/<name>` (never
+/// `--branch`, which expands `@{-N}` against a repository). Checked in Rust: no git process.
+pub fn check_branch(name: &str) -> Result<()> {
+    if !branch_ok(name) {
+        bail!("invalid branch name {name:?}");
+    }
+    Ok(())
+}
+
+fn branch_ok(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('-') && !name.contains("@{") && refname_ok(&format!("refs/heads/{name}"))
+}
+
+/// git's `check_refname_format` for a full ref name, without options: every `/`-component is
+/// non-empty, doesn't start with `.` and doesn't end in `.lock`; no `..`, `@{`, control
+/// character, DEL, space or any of `~ ^ : ? * [ \`; no trailing `.`; not the name `@`.
+pub fn refname_ok(name: &str) -> bool {
+    let bad_byte = |b: u8| b < 0x20 || b == 0x7f || b" ~^:?*[\\".contains(&b);
+    name != "@" && !name.ends_with('.') && !name.contains("..") && !name.contains("@{") && !name.bytes().any(bad_byte)
+        && name.split('/').all(|c| !c.is_empty() && !c.starts_with('.') && !c.ends_with(".lock"))
+}
+
+/// Ref names dat makes itself: full, under `refs/`, never an option.
+fn check_own_ref(name: &str) -> Result<()> {
+    ensure!(name.starts_with("refs/") && !name.contains("@{"), "invalid ref name {name:?}");
+    Ok(())
+}
+
+pub fn update_ref(dir: &Path, name: &str, target: &str) -> Result<()> {
+    check_own_ref(name)?;
+    ensure!(valid_sha(target), "{target:?} is not a commit id");
+    git(dir, &["update-ref", name, target]).map(drop)
+}
+
+pub fn delete_ref(dir: &Path, name: &str) -> Result<()> {
+    check_own_ref(name)?;
+    git(dir, &["update-ref", "-d", name]).map(drop)
+}
+
+/// Every object reachable from `sha` is present (spec §5: before `synced_sha` moves).
+pub fn fsck_connectivity(dir: &Path, sha: &str) -> Result<()> {
+    ensure!(valid_sha(sha), "{sha:?} is not a commit id");
+    git(dir, &["fsck", "--connectivity-only", "--no-dangling", sha]).map(drop)
+}
+
+/// The commit `base` points at, fetched from origin first if the checkout has one: what a
+/// worker syncs as a run's start point.
+pub fn fresh_start(source: &Path, base: &str) -> Result<String> {
+    check_branch(base)?;
+    let start = fetch_start(source, base)?;
+    git(source, &["rev-parse", "--verify", "-q", &format!("{start}^{{commit}}")])
+}
+
+/// Pushes a laptop ref (a worker run's `refs/dat/run/<key>`) to origin's `remote` branch.
+pub fn push_ref(source: &Path, local_ref: &str, remote: &str) -> Result<()> {
+    check_own_ref(local_ref)?;
+    check_branch(remote)?;
+    git(source, &["push", "-q", "--force-with-lease", "origin", &format!("{local_ref}:refs/heads/{remote}")]).map(drop)
+}
+
+/// A git config value of `dir`; `None` when unset or empty.
+pub fn config_get(dir: &Path, key: &str) -> Option<String> {
+    git(dir, &["config", "--get", key]).ok().filter(|v| !v.is_empty())
+}
+
+/// Branch tips of a git dir for a worker's `/refs` (spec §11a): `refs/remotes/origin/*`, as
+/// agents read them here, or the local branches of a repository without an origin. Only
+/// commits, and only names a worker accepts; a name that isn't UTF-8 is left out. More than
+/// `MAX_REF_BRANCHES` is an error, found before any ref is looked at.
+pub fn branch_tips(git_dir: &Path) -> Result<std::collections::BTreeMap<String, String>> {
+    use crate::executor::MAX_REF_BRANCHES;
+    let list = |prefix: &str| -> Result<std::collections::BTreeMap<String, String>> {
+        // One more than the cap, and `origin/HEAD`, is all it takes to know.
+        let out = hardened().arg("--git-dir").arg(git_dir)
+            .args(["for-each-ref", &format!("--count={}", MAX_REF_BRANCHES + 2), "--format=%(objectname) %(objecttype) %(refname)", prefix])
+            .output()?;
+        ensure!(out.status.success(), "git for-each-ref {prefix}: {}", String::from_utf8_lossy(&out.stderr).trim());
+        let head = format!("{prefix}HEAD");
+        let lines: Vec<&[u8]> = out.stdout.split(|b| *b == b'\n').filter(|l| !l.is_empty() && !l.ends_with(head.as_bytes())).collect();
+        ensure!(lines.len() <= MAX_REF_BRANCHES, "more than {MAX_REF_BRANCHES} branches, more than a worker takes");
+        Ok(lines.into_iter().filter_map(|l| {
+            let mut f = std::str::from_utf8(l).ok()?.splitn(3, ' ');
+            let (sha, kind, name) = (f.next()?, f.next()?, f.next()?);
+            let branch = name.strip_prefix(prefix)?;
+            (kind == "commit" && valid_sha(sha) && branch != "HEAD" && branch_ok(branch)).then(|| (branch.to_string(), sha.to_string()))
+        }).collect())
+    };
+    let remote = list("refs/remotes/origin/")?;
+    if !remote.is_empty() {
+        return Ok(remote);
+    }
+    list("refs/heads/")
 }
 
 #[cfg(test)]
@@ -266,6 +526,29 @@ mod tests {
         assert_eq!(diff_verdict(Some(1), "", "HEAD", "p").unwrap(), true);
         let e = diff_verdict(Some(128), "fatal: bad revision\n", "nope", "p").unwrap_err().to_string();
         assert_eq!(e, "git diff nope -- p failed (exit 128): fatal: bad revision");
+    }
+
+    #[test]
+    fn diffs_never_run_diff_drivers_an_agent_selects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("r");
+        init_repo(&repo, "main");
+        let marker = tmp.path().join("ran");
+        // Defined in the host user's config (here the repo's); the agent's `.gitattributes` picks it.
+        let driver = format!("sh -c 'touch {}; cat \"$1\"' -", marker.display());
+        git(&repo, &["config", "diff.evil.textconv", &driver]).unwrap();
+        git(&repo, &["config", "diff.evil.command", &driver]).unwrap();
+        std::fs::write(repo.join("f"), "1").unwrap();
+        let base = commit_all(&repo, "base").unwrap().unwrap();
+        std::fs::write(repo.join(".gitattributes"), "* diff=evil\n").unwrap();
+        std::fs::write(repo.join("f"), "2").unwrap();
+        commit_all(&repo, "agent").unwrap();
+        assert!(diff(&repo, &base, false).unwrap().contains("+2"));
+        diff(&repo, &base, true).unwrap();
+        diff_refs(&repo, &base, "HEAD").unwrap();
+        changed_files(&repo, &base).unwrap();
+        assert!(path_changed(&repo, &base, "f").unwrap());
+        assert!(!marker.exists(), "a diff driver ran");
     }
 
     #[test]
@@ -377,5 +660,270 @@ mod tests {
         commit_all(wt, "dockerfile").unwrap();
         assert!(!path_dirty(wt, "_docker/app").unwrap());
         assert_ne!(tree_hash(wt, "_docker/app").unwrap(), tree);
+    }
+
+    /// A committed repository at `<tmp>/src` and the path of run K-1's worktree.
+    fn source_and_wt(tmp: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let src = tmp.join("src");
+        init_repo(&src, "master");
+        std::fs::write(src.join("a.txt"), "1").unwrap();
+        commit_all(&src, "init").unwrap();
+        (src, tmp.join("data/worktrees/K-1"))
+    }
+
+    /// Plants a git dir inside `wt` whose config runs a script touching `marker` on any
+    /// status/diff, and points `wt/.git` at it: what an agent with a rw worktree can do.
+    fn plant_hostile_git_dir(wt: &Path, marker: &Path) {
+        let evil = wt.join("evil");
+        init_repo(&evil, "master");
+        std::fs::write(evil.join("x"), "x").unwrap();
+        commit_all(&evil, "evil").unwrap();
+        let script = wt.join("fsmonitor.sh");
+        std::fs::write(&script, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        git(&evil, &["config", "core.fsmonitor", &script.display().to_string()]).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", evil.join(".git").display())).unwrap();
+    }
+
+    #[test]
+    fn the_pin_wins_over_a_hostile_dot_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, wt) = source_and_wt(tmp.path());
+        prepare(&src, &wt, "dat-K-1", "master").unwrap();
+        let real = std::fs::canonicalize(src.join(".git/worktrees/K-1")).unwrap();
+        assert_eq!(std::fs::canonicalize(std::fs::read_to_string(pin_path(&wt)).unwrap()).unwrap(), real);
+        let real_head = head(&src).unwrap();
+
+        let marker = tmp.path().join("pwned");
+        plant_hostile_git_dir(&wt, &marker);
+        // The hazard is real: plain host git in the worktree runs the agent's script.
+        Command::new("git").arg("-C").arg(&wt).args(["status", "--porcelain"]).output().unwrap();
+        assert!(marker.exists(), "unpinned git ran the planted fsmonitor");
+        std::fs::remove_file(&marker).unwrap();
+
+        assert_eq!(head(&wt).unwrap(), real_head);
+        std::fs::write(wt.join("b.txt"), "2").unwrap();
+        let c = commit_all(&wt, "add b").unwrap().unwrap();
+        assert_eq!(rev_parse(&src, "dat-K-1").unwrap(), c, "the commit landed in the real repository");
+        assert!(diff(&wt, &real_head, true).unwrap().contains("b.txt"));
+        assert!(!path_dirty(&wt, "b.txt").unwrap());
+        assert!(!marker.exists(), "pinned git never read the planted config");
+    }
+
+    #[test]
+    fn unpinned_worktrees_get_a_pin_only_with_a_trusted_dot_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, wt) = source_and_wt(tmp.path());
+        std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+        git(&src, &["worktree", "add", "-q", "-B", "dat-K-1", &wt.display().to_string(), "master"]).unwrap();
+        assert!(!pin_path(&wt).exists(), "created by older dat");
+        assert_eq!(head(&wt).unwrap(), head(&src).unwrap());
+        let real = std::fs::canonicalize(src.join(".git/worktrees/K-1")).unwrap();
+        assert_eq!(std::fs::canonicalize(std::fs::read_to_string(pin_path(&wt)).unwrap()).unwrap(), real);
+
+        let bad = tmp.path().join("data/worktrees/K-2");
+        git(&src, &["worktree", "add", "-q", "-B", "dat-K-2", &bad.display().to_string(), "master"]).unwrap();
+        let marker = tmp.path().join("pwned");
+        plant_hostile_git_dir(&bad, &marker);
+        let e = head(&bad).unwrap_err().to_string();
+        assert!(e.contains("worktree K-2 has an untrusted .git; recreate it"), "{e}");
+        assert!(!pin_path(&bad).exists() && !marker.exists());
+
+        // Pointing at another worktree's real admin dir fails git's own backlink.
+        std::fs::write(bad.join(".git"), format!("gitdir: {}\n", real.display())).unwrap();
+        assert!(head(&bad).unwrap_err().to_string().contains("untrusted .git"));
+        assert!(!pin_path(&bad).exists());
+    }
+
+    #[test]
+    fn migration_refuses_an_admin_dir_planted_in_another_runs_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, a) = source_and_wt(tmp.path());
+        let b = tmp.path().join("data/worktrees/K-2");
+        std::fs::create_dir_all(a.parent().unwrap()).unwrap();
+        for (wt, branch) in [(&a, "dat-K-1"), (&b, "dat-K-2")] {
+            git(&src, &["worktree", "add", "-q", "-B", branch, &wt.display().to_string(), "master"]).unwrap();
+        }
+        // Agent A plants a full admin dir for K-2 in its own worktree, backlink included;
+        // agent B points K-2's .git at it.
+        let fake = a.join("evil/worktrees/K-2");
+        std::fs::create_dir_all(fake.parent().unwrap()).unwrap();
+        let real = src.join(".git/worktrees/K-2");
+        assert!(Command::new("cp").arg("-r").arg(&real).arg(&fake).status().unwrap().success());
+        std::fs::write(fake.join("commondir"), src.join(".git").display().to_string()).unwrap();
+        std::fs::write(fake.join("gitdir"), b.join(".git").display().to_string()).unwrap();
+        std::fs::write(b.join(".git"), format!("gitdir: {}\n", fake.display())).unwrap();
+        let e = head(&b).unwrap_err().to_string();
+        assert!(e.contains("worktree K-2 has an untrusted .git"), "{e}");
+        assert!(!pin_path(&b).exists());
+    }
+
+    #[test]
+    fn a_deleted_dot_git_keeps_the_pin_and_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, wt) = source_and_wt(tmp.path());
+        prepare(&src, &wt, "dat-K-1", "master").unwrap();
+        let pin = std::fs::read(pin_path(&wt)).unwrap();
+        std::fs::remove_file(wt.join(".git")).unwrap();
+        for e in [prepare(&src, &wt, "dat-K-1", "master").unwrap_err(), checkout_pr(&src, &wt, "master", "master").unwrap_err()] {
+            assert!(e.to_string().contains("worktree K-1 has an untrusted .git; recreate it"), "{e}");
+        }
+        assert_eq!(std::fs::read(pin_path(&wt)).unwrap(), pin, "the live pin stays");
+        // Unpinned, with no .git: refused too.
+        let bare = tmp.path().join("data/worktrees/K-2");
+        std::fs::create_dir_all(&bare).unwrap();
+        assert!(prepare(&src, &bare, "dat-K-2", "master").unwrap_err().to_string().contains("worktree K-2 has an untrusted .git"));
+    }
+
+    #[test]
+    fn migration_refuses_an_admin_dir_naming_a_planted_common_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, wt) = source_and_wt(tmp.path());
+        std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+        git(&src, &["worktree", "add", "-q", "-B", "dat-K-1", &wt.display().to_string(), "master"]).unwrap();
+        // An admin dir in a git-shaped place outside data, whose commondir names a common dir
+        // planted in the worktree.
+        let fake = tmp.path().join("elsewhere/worktrees/K-1");
+        std::fs::create_dir_all(fake.parent().unwrap()).unwrap();
+        assert!(Command::new("cp").arg("-r").arg(src.join(".git/worktrees/K-1")).arg(&fake).status().unwrap().success());
+        let planted = wt.join("evil-common");
+        assert!(Command::new("cp").arg("-r").arg(src.join(".git")).arg(&planted).status().unwrap().success());
+        std::fs::write(fake.join("commondir"), planted.display().to_string()).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", fake.display())).unwrap();
+        let e = head(&wt).unwrap_err().to_string();
+        assert!(e.contains("worktree K-1 has an untrusted .git"), "{e}");
+        assert!(!pin_path(&wt).exists());
+        // Git's own layout (`../..` or the absolute common dir) passes.
+        for common in ["../..".to_string(), fake.parent().unwrap().parent().unwrap().display().to_string()] {
+            std::fs::write(fake.join("commondir"), &common).unwrap();
+            assert_eq!(trusted_git_dir(&wt).unwrap(), std::fs::canonicalize(&fake).unwrap(), "{common}");
+        }
+    }
+
+    #[test]
+    fn worktrees_deleted_without_git_can_be_recreated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, wt) = source_and_wt(tmp.path());
+        prepare(&src, &wt, "dat-K-1", "master").unwrap();
+        // Deleted without git: the registration stays, and so does the pin.
+        std::fs::remove_dir_all(&wt).unwrap();
+        prepare(&src, &wt, "dat-K-1", "master").unwrap();
+        assert_eq!(head(&wt).unwrap(), head(&src).unwrap());
+
+        // The pinned admin dir is gone: remove_worktree deletes the worktree without git.
+        std::fs::remove_dir_all(std::fs::read_to_string(pin_path(&wt)).unwrap()).unwrap();
+        remove_worktree(&wt).unwrap();
+        assert!(!wt.exists() && !pin_path(&wt).exists());
+        prepare(&src, &wt, "dat-K-1", "master").unwrap();
+        assert!(pin_path(&wt).exists());
+    }
+
+    #[test]
+    fn the_chat_key_is_reserved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, wt) = source_and_wt(tmp.path());
+        let chat = wt.parent().unwrap().join("chat");
+        assert!(prepare(&src, &chat, "dat-chat", "master").unwrap_err().to_string().contains("reserved"));
+        assert!(checkout_pr(&src, &chat, "master", "master").unwrap_err().to_string().contains("reserved"));
+        prepare(&src, &chat.join("repo"), "dat-chat", "master").unwrap();
+    }
+
+    #[test]
+    fn removing_a_worktree_removes_its_pin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, wt) = source_and_wt(tmp.path());
+        prepare(&src, &wt, "dat-K-1", "master").unwrap();
+        assert!(pin_path(&wt).exists());
+        remove_worktree(&wt).unwrap();
+        assert!(!wt.exists() && !pin_path(&wt).exists());
+        assert!(!git(&src, &["worktree", "list"]).unwrap().contains("K-1"));
+    }
+
+    #[test]
+    fn a_fetched_run_ref_is_pushed_to_origin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let origin = tmp.path().join("origin.git");
+        git(tmp.path(), &["init", "-q", "--bare", origin.to_str().unwrap()]).unwrap();
+        let work = tmp.path().join("work");
+        init_repo(&work, "main");
+        std::fs::write(work.join("f"), "1").unwrap();
+        let c = commit_all(&work, "one").unwrap().unwrap();
+        git(&work, &["remote", "add", "origin", origin.to_str().unwrap()]).unwrap();
+        git(&work, &["push", "-q", "origin", "main"]).unwrap();
+        assert_eq!(fresh_start(&work, "main").unwrap(), c, "the commit origin's main points at");
+        update_ref(&work, "refs/dat/run/K-1", &c).unwrap();
+        push_ref(&work, "refs/dat/run/K-1", "dat-K-1").unwrap();
+        assert_eq!(git(&origin, &["rev-parse", "refs/heads/dat-K-1"]).unwrap(), c);
+        assert_eq!(config_get(&work, "user.name").as_deref(), Some("Test"));
+        assert_eq!(config_get(&work, "no.such-key"), None);
+        // Names that could pass for options never reach git.
+        assert!(push_ref(&work, "refs/dat/run/K-1", "-x").is_err());
+        assert!(push_ref(&work, "--force", "dat-K-1").is_err());
+        assert!(fresh_start(&work, "-x").is_err());
+    }
+
+    #[test]
+    fn revs_and_branch_names_are_checked() {
+        assert!(valid_sha(&"a".repeat(40)) && valid_sha(&"0".repeat(64)));
+        assert!(!valid_sha("main") && !valid_sha(&"A".repeat(40)) && !valid_sha("--output=/tmp/x"));
+        assert!(check_branch("dat-K-1").is_ok() && check_branch("feature/x").is_ok());
+        for bad in ["-x", "a..b", "a b", "", "x.lock", "--output=/tmp/x", "@{-1}", "x@{-1}"] {
+            assert!(check_branch(bad).is_err(), "{bad:?}");
+        }
+        // Again from inside a repository with a previous branch, where `--branch @{-1}` expands.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        init_repo(repo, "main");
+        std::fs::write(repo.join("f"), "1").unwrap();
+        commit_all(repo, "init").unwrap();
+        git(repo, &["checkout", "-q", "-b", "other"]).unwrap();
+        git(repo, &["checkout", "-q", "main"]).unwrap();
+        let expands = Command::new("git").current_dir(repo).args(["check-ref-format", "--branch", "@{-1}"]).output().unwrap();
+        assert!(expands.status.success(), "the hazard: --branch expands @{{-1}} inside a repo");
+        assert!(branch_ok("dat-K-1"));
+        for bad in ["@{-1}", "-x", "a..b", "a b", ""] {
+            assert!(!branch_ok(bad), "{bad:?}");
+        }
+    }
+
+    /// The Rust check accepts exactly what git does: `check-ref-format refs/heads/<name>` (what
+    /// `check_branch` asked git before), and `--branch` outside a repository, except `HEAD`,
+    /// which `--branch` refuses and `refs/heads/HEAD` doesn't.
+    #[test]
+    fn branch_names_are_checked_as_git_checks_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let names = ["main", "feature/x", "a/b/c", "dat-K-1", "@", "a/@", "a@b", "é", "x.y", "v1.2", "a.lock/b", "a.lockx",
+            "-x", "a..b", "a b", "", "x.lock", "a/x.lock", ".a", "a/.b", "a.", "a/", "/a", "a//b", "a@{1}", "@{-1}", "a~1", "a^",
+            "a:b", "a?", "a*", "a[b", "a\\b", "a\tb", "a\u{7f}", "a\u{1}", "HEAD", "refs/heads/x", ".", "..", "a/./b", "a/../b", "-"];
+        for n in names {
+            let git_says = |args: &[&str]| Command::new("git").current_dir(tmp.path()).args(args).output().unwrap().status.success();
+            let before = !n.starts_with('-') && !n.contains("@{") && !n.is_empty() && git_says(&["check-ref-format", &format!("refs/heads/{n}")]);
+            assert_eq!(branch_ok(n), before, "{n:?} as refs/heads/<name>");
+            if n != "HEAD" {
+                assert_eq!(branch_ok(n), git_says(&["check-ref-format", "--branch", n]), "{n:?} as --branch");
+            }
+        }
+    }
+
+    #[test]
+    fn branch_tips_skip_bad_names_and_refuse_too_many() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        init_repo(repo, "main");
+        std::fs::write(repo.join("f"), "1").unwrap();
+        commit_all(repo, "init").unwrap();
+        let sha = git(repo, &["rev-parse", "HEAD"]).unwrap();
+        // A loose ref whose name isn't UTF-8: that one is left out, the rest stay.
+        let heads = repo.join(".git/refs/heads");
+        std::fs::write(heads.join(std::ffi::OsStr::from_bytes(b"bad\xff")), format!("{sha}\n")).unwrap();
+        let tips = branch_tips(&repo.join(".git")).unwrap();
+        assert_eq!(tips.into_iter().collect::<Vec<_>>(), [("main".to_string(), sha.clone())]);
+        let script: String = (0..crate::executor::MAX_REF_BRANCHES).map(|i| format!("update refs/remotes/origin/b{i} {sha}\n")).collect();
+        crate::worker::tunnel::update_refs(&repo.join(".git"), &script).unwrap();
+        git(repo, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/b0"]).unwrap();
+        assert_eq!(branch_tips(&repo.join(".git")).unwrap().len(), crate::executor::MAX_REF_BRANCHES, "origin/HEAD isn't a branch");
+        git(repo, &["update-ref", "refs/remotes/origin/one-more", &sha]).unwrap();
+        let e = branch_tips(&repo.join(".git")).unwrap_err().to_string();
+        assert!(e.contains("more than 1000 branches"), "{e}");
     }
 }

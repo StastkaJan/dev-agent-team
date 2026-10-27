@@ -1,0 +1,352 @@
+//! Test doubles for the worker code: an executor that needs no Docker or Claude, and a raw
+//! protocol client.
+
+use crate::config::{Agent, Workspace};
+use crate::executor::{BoxFut, Executor, FetchSpec, GateKind, GateSpec, GitOp, GitOut, JobSpec, LineSink, Reaped, SyncSpec, WorktreeSpec};
+use crate::gates::GateResult;
+use crate::runner::Outcome;
+use crate::worker::proto::{self, Msg};
+use anyhow::bail;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+
+pub(crate) fn agent() -> Agent {
+    Agent {
+        subagents: false, role: "lead".into(), image: "dat/agent-base".into(), model: "haiku".into(),
+        prompt: "p.md".into(), tools: vec![], workspace: Workspace { mode: "none".into(), ..Default::default() },
+        egress: vec![], timeout_secs: 60, max_turns: 5, output_schema: "s.json".into(),
+    }
+}
+
+/// A job for `FakeExecutor`: prints `lines`, `gap_ms` apart, then returns `{"status":"done"}`.
+/// With `input.print_env = true` it first prints its token, as a careless agent would.
+pub(crate) fn fake_job(lines: &[&str], gap_ms: u64) -> JobSpec {
+    JobSpec {
+        id: "job-1".into(), agent: agent(), prompt: "p".into(), schema: "{}".into(),
+        input: json!({"lines": lines, "gap_ms": gap_ms, "output": {"status": "done"}}), worktree: None,
+        token: ("CLAUDE_CODE_OAUTH_TOKEN".into(), "sekrit-token".into()), proxy_key: "k".into(), refs: vec![], ref_names: vec![],
+    }
+}
+
+/// Agent jobs from `fake_job` inputs, a gate that reports one box event, canned git, and a
+/// reap that echoes its `keep`.
+pub(crate) struct FakeExecutor;
+
+impl Executor for FakeExecutor {
+    fn worker(&self) -> Option<&str> {
+        None
+    }
+
+    fn sync_code<'a>(&'a self, _spec: &'a SyncSpec) -> BoxFut<'a, ()> {
+        Box::pin(async { bail!("fake executor: no code sync") })
+    }
+
+    fn fetch_commits<'a>(&'a self, _spec: &'a FetchSpec) -> BoxFut<'a, Option<String>> {
+        Box::pin(async { bail!("fake executor: no fetch-back") })
+    }
+
+    fn prepare_worktree<'a>(&'a self, spec: &'a WorktreeSpec) -> BoxFut<'a, PathBuf> {
+        Box::pin(async move { Ok(PathBuf::from("/fake/worktrees").join(&spec.key)) })
+    }
+
+    fn restart<'a>(&'a self, _wt: &'a Path, _branch: &'a str, _base: &'a str) -> BoxFut<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn forget<'a>(&'a self, _key: &'a str) -> BoxFut<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn agent_job<'a>(&'a self, spec: JobSpec, _op: &'a str, on_line: LineSink<'a>) -> BoxFut<'a, Outcome> {
+        Box::pin(async move {
+            if spec.input["print_env"] == true {
+                let env = format!("{}={}", spec.token.0, spec.token.1);
+                on_line(&env, &dat_core::stream::parse_line(&env));
+            }
+            if spec.input["panic_with_token"] == true {
+                panic!("agent panicked holding {}", spec.token.1);
+            }
+            if spec.input["fail_with_token"] == true {
+                bail!("agent died holding {}", spec.token.1);
+            }
+            let gap = spec.input["gap_ms"].as_u64().unwrap_or(0);
+            for line in spec.input["lines"].as_array().cloned().unwrap_or_default() {
+                let line = line.as_str().unwrap_or_default().to_string();
+                on_line(&line, &dat_core::stream::parse_line(&line));
+                tokio::time::sleep(Duration::from_millis(gap)).await;
+            }
+            let mut output = spec.input["output"].clone();
+            if spec.input["echo_token"] == true {
+                output["note"] = json!(format!("my token is {}", spec.token.1));
+                output["nested"] = json!([{"t": spec.token.1.clone()}]);
+            }
+            if spec.input["echo_refs"] == true {
+                output["refs"] = json!(spec.refs);
+            }
+            Ok(Outcome { output: Some(output), ..Default::default() })
+        })
+    }
+
+    fn resume_job<'a>(&'a self, _op: &'a str, _job: &'a str, _on_line: LineSink<'a>) -> BoxFut<'a, Outcome> {
+        Box::pin(async { bail!("fake executor: nothing to resume") })
+    }
+
+    fn cancel<'a>(&'a self, _op: &'a str) -> BoxFut<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Its result's `output` is the repo `source` it was given.
+    fn gate<'a>(&'a self, spec: &'a GateSpec, kind: GateKind, sink: crate::stack::Sink) -> BoxFut<'a, Vec<GateResult>> {
+        Box::pin(async move {
+            sink("box_up", json!({"waited_secs": 0}));
+            let output = spec.repo.source.clone().unwrap_or_default();
+            Ok(vec![GateResult { name: format!("{kind:?}").to_lowercase(), ok: true, output }])
+        })
+    }
+
+    fn git<'a>(&'a self, _wt: &'a Path, op: GitOp) -> BoxFut<'a, GitOut> {
+        Box::pin(async move {
+            Ok(match op {
+                GitOp::Head => GitOut::Text("f00d".into()),
+                GitOp::Diff { .. } => GitOut::Text("diff".into()),
+                GitOp::CommitAll { .. } => GitOut::Commit(Some("c0ffee".into())),
+                GitOp::ResetTo { .. } | GitOp::Squash { .. } => GitOut::Done,
+            })
+        })
+    }
+
+    fn sweep<'a>(&'a self, _key: &'a str, _sink: crate::stack::Sink) -> BoxFut<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn teardown<'a>(&'a self, _key: &'a str) -> BoxFut<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn reap<'a>(&'a self, keep: Vec<String>) -> BoxFut<'a, Reaped> {
+        Box::pin(async move { Ok(Reaped { removed: keep, failed: vec![] }) })
+    }
+}
+
+/// The real `LocalExecutor` for git and gates, but agent jobs that write `agent.txt` (holding
+/// the job id) and print `input.script_lines` lines `input.gap_ms` apart instead of starting
+/// Claude: the issue track can run on an in-process worker.
+pub(crate) struct ScriptedExecutor(pub crate::executor::LocalExecutor);
+
+impl Executor for ScriptedExecutor {
+    fn worker(&self) -> Option<&str> {
+        None
+    }
+
+    fn sync_code<'a>(&'a self, spec: &'a SyncSpec) -> BoxFut<'a, ()> {
+        self.0.sync_code(spec)
+    }
+
+    fn fetch_commits<'a>(&'a self, spec: &'a FetchSpec) -> BoxFut<'a, Option<String>> {
+        self.0.fetch_commits(spec)
+    }
+
+    fn prepare_worktree<'a>(&'a self, spec: &'a WorktreeSpec) -> BoxFut<'a, PathBuf> {
+        self.0.prepare_worktree(spec)
+    }
+
+    fn restart<'a>(&'a self, wt: &'a Path, branch: &'a str, base: &'a str) -> BoxFut<'a, ()> {
+        self.0.restart(wt, branch, base)
+    }
+
+    fn forget<'a>(&'a self, key: &'a str) -> BoxFut<'a, ()> {
+        self.0.forget(key)
+    }
+
+    fn agent_job<'a>(&'a self, spec: JobSpec, _op: &'a str, on_line: LineSink<'a>) -> BoxFut<'a, Outcome> {
+        Box::pin(async move {
+            if let Some(wt) = &spec.worktree {
+                std::fs::write(wt.join("agent.txt"), &spec.id)?;
+            }
+            let gap = spec.input["gap_ms"].as_u64().unwrap_or(0);
+            for i in 0..spec.input["script_lines"].as_u64().unwrap_or(1) {
+                let line = json!({"type": "assistant", "message": {"content": [{"type": "text", "text": format!("step {i}")}]}}).to_string();
+                on_line(&line, &dat_core::stream::parse_line(&line));
+                tokio::time::sleep(Duration::from_millis(gap)).await;
+            }
+            Ok(Outcome { output: Some(json!({"status": "done", "summary": "scripted"})), ..Default::default() })
+        })
+    }
+
+    fn resume_job<'a>(&'a self, op: &'a str, job: &'a str, on_line: LineSink<'a>) -> BoxFut<'a, Outcome> {
+        self.0.resume_job(op, job, on_line)
+    }
+
+    fn cancel<'a>(&'a self, op: &'a str) -> BoxFut<'a, ()> {
+        self.0.cancel(op)
+    }
+
+    fn gate<'a>(&'a self, spec: &'a GateSpec, kind: GateKind, sink: crate::stack::Sink) -> BoxFut<'a, Vec<GateResult>> {
+        self.0.gate(spec, kind, sink)
+    }
+
+    fn git<'a>(&'a self, wt: &'a Path, op: GitOp) -> BoxFut<'a, GitOut> {
+        self.0.git(wt, op)
+    }
+
+    fn sweep<'a>(&'a self, key: &'a str, sink: crate::stack::Sink) -> BoxFut<'a, ()> {
+        self.0.sweep(key, sink)
+    }
+
+    fn teardown<'a>(&'a self, key: &'a str) -> BoxFut<'a, ()> {
+        self.0.teardown(key)
+    }
+
+    fn reap<'a>(&'a self, keep: Vec<String>) -> BoxFut<'a, Reaped> {
+        self.0.reap(keep)
+    }
+}
+
+/// Speaks the protocol line by line, for daemon tests.
+pub(crate) struct Client {
+    lines: Lines<BufReader<OwnedReadHalf>>,
+    w: OwnedWriteHalf,
+}
+
+impl Client {
+    pub async fn connect(sock: &Path) -> Client {
+        let (r, w) = tokio::net::UnixStream::connect(sock).await.unwrap().into_split();
+        Client { lines: BufReader::new(r).lines(), w }
+    }
+
+    pub async fn hello_as(sock: &Path, client: &str) -> Client {
+        let mut c = Self::connect(sock).await;
+        c.send(&Msg::Hello { version: proto::VERSION, client: client.into() }).await;
+        assert!(matches!(c.recv().await, Some(Msg::Ok(_))));
+        c
+    }
+
+    pub async fn hello(sock: &Path) -> Client {
+        Self::hello_as(sock, "test").await
+    }
+
+    pub async fn send(&mut self, m: &Msg) {
+        proto::write_msg(&mut self.w, m).await.unwrap();
+    }
+
+    /// Raw bytes, for malformed input; the daemon may hang up before taking them all.
+    pub async fn send_raw(&mut self, bytes: &[u8]) {
+        let _ = self.w.write_all(bytes).await;
+        let _ = self.w.flush().await;
+    }
+
+    /// The next message, or `None` once the daemon closed the connection.
+    pub async fn recv(&mut self) -> Option<Msg> {
+        let line = tokio::time::timeout(Duration::from_secs(20), self.lines.next_line()).await.expect("no message within 20 s").unwrap();
+        line.map(|l| proto::decode(&l).unwrap())
+    }
+
+    /// Events of `id` until its result.
+    pub async fn follow_to_end(&mut self, id: &str) -> (Vec<(u64, Value)>, Result<Value, String>) {
+        let mut events = vec![];
+        loop {
+            match self.recv().await {
+                Some(Msg::Event { id: e, seq, data }) if e == id => events.push((seq, data)),
+                Some(Msg::Result { id: r, ok, err }) if r == id => {
+                    return (events, match err { Some(e) => Err(e), None => Ok(ok.unwrap_or(Value::Null)) });
+                }
+                Some(_) => {}
+                None => panic!("connection closed before the result of {id}"),
+            }
+        }
+    }
+
+    /// Starts `op` as `id` and follows it to its result.
+    pub async fn run(&mut self, id: &str, op: &str, args: Value) -> Result<Value, String> {
+        self.send(&Msg::Start { id: id.into(), op: op.into(), args }).await;
+        self.send(&Msg::Follow { id: id.into(), from_seq: 0 }).await;
+        self.follow_to_end(id).await.1
+    }
+}
+
+/// Every file below `dir`, for tests that grep what a root holds.
+pub(crate) fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut out = vec![];
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() { out.extend(files_under(&p)); } else { out.push(p); }
+    }
+    out
+}
+
+/// target/debug/dat. Unit tests run from target/debug/deps/dat-<hash>; cargo builds the binary
+/// beside it because the package has integration tests (crates/dat/tests/).
+pub(crate) fn test_dat_exe() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let dat = exe.parent().and_then(Path::parent).unwrap().join("dat");
+    assert!(dat.is_file(), "{} is missing: run `cargo test -p dat`, which builds it for crates/dat/tests", dat.display());
+    dat
+}
+
+/// Kills the `dat worker daemon` of a root when dropped.
+pub(crate) struct StopDaemon(pub PathBuf);
+
+impl Drop for StopDaemon {
+    fn drop(&mut self) {
+        if let Ok(pid) = std::fs::read_to_string(self.0.join("data/worker/daemon.pid")) {
+            let _ = std::process::Command::new("kill").arg(pid.trim()).status();
+        }
+    }
+}
+
+/// A `docker` in `dir` that logs its arguments to `dir/docker.log`, prints `dir/ps_out` for
+/// `ps` and does nothing else. Returns a `PATH` with it first, for the `dat` processes a test
+/// starts: they must never touch the host's Docker.
+pub(crate) fn fake_docker_path(dir: &Path) -> String {
+    write_script(&dir.join("docker"), FAKE_DOCKER);
+    let _ = std::fs::remove_file(dir.join("docker.log"));
+    format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default())
+}
+
+/// An executable shell script at `path`, run once (with `noop`) so it is known to exec: a
+/// parallel test forking right now holds it open for writing until it execs (ETXTBSY).
+pub(crate) fn write_script(path: &Path, script: &str) {
+    std::fs::write(path, script).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for _ in 0..200 {
+        match std::process::Command::new(path).arg("noop").status() {
+            Err(e) if e.raw_os_error() == Some(26) => std::thread::sleep(Duration::from_millis(10)),
+            r => {
+                r.unwrap();
+                break;
+            }
+        }
+    }
+}
+
+/// `git -C dir args…`; panics on failure.
+pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// A repository on `master` with `n` commits; returns HEAD.
+pub(crate) fn repo_with_commits(dir: &Path, n: usize) -> String {
+    std::fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "-q", "-b", "master"]);
+    git(dir, &["config", "user.email", "t@example.invalid"]);
+    git(dir, &["config", "user.name", "t"]);
+    for i in 0..n {
+        std::fs::write(dir.join("f"), i.to_string()).unwrap();
+        git(dir, &["add", "f"]);
+        git(dir, &["commit", "-qm", &format!("c{i}")]);
+    }
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+const FAKE_DOCKER: &str = r#"#!/bin/sh
+d=$(dirname "$0")
+echo "$*" >> "$d/docker.log"
+if [ "$1" = ps ] && [ -e "$d/ps_out" ]; then cat "$d/ps_out"; fi
+exit 0
+"#;

@@ -102,3 +102,103 @@ git add . && git commit -q -m "chore: sandbox repo" && cd -
    serve with `--model haiku`. Expect a `box_up` event once the first gate runs, and `box_down`
    (box gone from `dat stack ls`) when the run reaches `CI_WAIT`.
 For the full aym check run `scripts/box-acceptance.sh`.
+
+## LAN worker loopback
+Checks that an issue-track run works on a worker (spec 2026-10-27-lan-workers-design.md §10),
+with a second dat root on this machine instead of SSH. Needs everything the Stack box section
+needs, plus `flock`, `python3` and `setsid` (not the script's: `dat worker rpc` starts the
+daemon with it). Costs a few Haiku jobs.
+1. `DAT_WORKER_E2E=1 scripts/worker-loopback-e2e.sh` (without the variable it only prints
+   `skipped`). Both roots are temporary: a laptop root `/tmp/dat-laptop.*` (links to this
+   checkout's bundle and `.env`, a clone of `data/sandbox/calcstack`, its own `data/state.db`)
+   and a worker root `/tmp/dat-worker.*`. The laptop's `config/local/e2e/profile.yaml` has a
+   `loop` worker with an absolute argv,
+   `command: [<checkout>/target/debug/dat, --root, /tmp/dat-worker.XXXXXX, worker, rpc]`. This
+   checkout's DB, config and the app's `dat serve` are not touched; no need to stop it.
+2. During the lead's job it kills the pipe (`<laptop>/data/workers/loop/rpc.pid`) and expects a
+   new live pipe pid on the worker root, the laptop's transcript to grow past its length at the
+   kill, and then to equal the worker's with no line twice (snapshotted, as the redo appends).
+   Then it plants a marker file in the worker's worktree and kills the daemon
+   (`<worker root>/data/worker/daemon.pid`); it expects `job_finished` with
+   `error: worker restarted`, a rerun of the same job id, the marker gone and HEAD unchanged
+   (the redo reset to its checkpoint). Pids are signalled only if `/proc/<pid>/cmdline` names
+   the temp root; any wait fails at once on `ESCALATED`.
+3. Pass: the run reaches `CI_WAIT` or later, `box_up` was logged, `refs/dat/run/<key>` and
+   `e2e-<key>` in the laptop's calcstack clone equal `ctx.synced_sha`, transcripts on both roots
+   match (one line of difference is tolerated at a kill), no token is on the worker's disk, and
+   the worker reaps the box. At exit it removes both roots, every container labelled with their
+   `dat.root-id`, the run's box network and a new `dat-boxcache-calcstack-*` volume, and prints
+   the leftover check.
+4. `KEEP=1` keeps both roots (logs: `<laptop>/data/e2e-worker.log`,
+   `<worker root>/data/worker/daemon.log`); clean up by hand afterwards. On failure without
+   `KEEP` the two logs are copied to `/tmp/dat-loopback-<key>` (mode 700).
+Gotchas: one Docker serves all roots, so both temp roots link `data/proxy` to this checkout's
+(the single `dat-proxy` mounts `data/proxy/allow` from here). A `dat serve` built before
+`dat.root-id` reaps every managed box on the Docker host every minute; the script holds this
+checkout's `data/boxes/<key>.lock` for the run so such a serve skips the box (the holder exits
+once the script's shell is gone).
+
+## LAN worker aym acceptance
+A real aym run on a worker over real ssh (spec 2026-10-27-lan-workers-design.md §6, §10, §11a):
+`files:` shipping, a worker-built host image, a plain preload image, `/refs` and the push from
+the laptop side. Costs Haiku jobs and ~10 GB of box cache.
+1. The worker is the `dat-poc-worker` container (made once, not by the script): sshd on
+   127.0.0.1:2222 for your user with the key `/tmp/dat-poc/id_poc` and host key in
+   `/tmp/dat-poc/known_hosts` (nothing goes to `~/.ssh`); this checkout's `target/debug` at
+   `/opt/dat` (`dat` on PATH, so `cargo build` updates it); the Docker socket and CLI; the worker
+   root `/tmp/dat-poc-worker` (tmpfs, so `nosuid,nodev`) and this checkout's `data/proxy` at the
+   same paths inside and out, with `/tmp/dat-poc-worker/data/proxy` a link to the latter (one
+   Docker, one dat-proxy). Override with `DAT_POC_DIR`, `DAT_WORKER_SSH_HOST`,
+   `DAT_WORKER_SSH_PORT`; another `DAT_WORKER_ROOT` is refused unless
+   `DAT_WORKER_AYM_FORCE_ROOT=1`.
+2. `DAT_WORKER_AYM=1 scripts/worker-aym-acceptance.sh` (without the variable it only prints
+   `skipped`). The laptop side is a temp root `/tmp/dat-aymw-laptop.*` (links to the bundle and
+   `.env`, its own DB) holding a clone of `~/Projects/r2b2/aym` (`AYM_SRC`) with the ignored files
+   `files:` names copied by `cp`, plus a canary `docker.sh.log`; its `config/local/e2e/` has worker
+   `poc` (`command: [ssh, -i, …, dat, --root, <W>, worker, rpc]`) and repository `aymw`. This
+   checkout's `config/` is never edited; the app's `dat serve` can keep running.
+3. Pass:
+   - the run reaches `CI_WAIT` or later; `e2e-<key>` = `refs/dat/run/<key>` = `ctx.synced_sha`
+     in the laptop's clone, with a local PR record;
+   - the box carries the worker's `dat.root` and `dat.root-id`; every agent job has its
+     transcript under the worker root;
+   - shipped files sit in `data/boxes/<key>/files` (0700, files within 0755), staging 0700;
+     each is a bind mount with `RW: false` (`docker inspect`) whose bytes (by hash, never shown)
+     and exec bit match the clone's; they are absent from the agents' worktree;
+   - `ssp-app` comes from the host store; `ssp-assets` has `source: worker-build`, with an image
+     made during this run and labelled `dat.context=<master:_docker/assets>`;
+   - the worker's `/refs` copy is shallow at master; its code repository has no remote; no
+     `.env`, credential file or Claude token is under the worker root;
+   - the canary is in no op store, daemon log, transcript, serve log or DB before teardown, and
+     nowhere in either root's `data/` (except the clone) after it; an unreadable path fails the
+     scan;
+   - box, files and staging go at teardown;
+   - `ssp-*:latest`, the aym checkout, this checkout's `config/` and the host's `intranet`
+     network are unchanged (the box's `prepare` makes `intranet` in its own dockerd). If the
+     `aym-*` containers or the host networks change, that is only a warning, unless one carries
+     this run's labels.
+4. At exit it removes only this run's things:
+   - the temp root and its containers;
+   - the containers with this run's box, egress, job or fixer names;
+   - the box's network and allowlist;
+   - new `dat-boxcache-aymw-*` volumes;
+   - new `ssp-*:dat-*` tags and the base images the builds pulled;
+   - the lock;
+   - in the worker's `data/`, only the paths the run created (a snapshot to depth 3). A
+     top-level dir goes only with `rmdir`.
+
+   The leftover check also looks for `*<key>*` under `data/`. `KEEP=1` keeps everything,
+   including the lock file and the allowlist in this checkout. On failure, the serve and daemon
+   logs and the events go to `/tmp/dat-aymw-<key>` (0700). Gate and job output there, like
+   `FAIL: escalated: <note>`, is the repo's own and could hold secrets: delete it when you are
+   done.
+Gotchas: aym's ignored files hold real tokens (`GITLAB_NPM_TOKEN`); never print them. The app
+container runs `composer install` itself in the box (`network: open`), so the first `test` gate
+waits for `vendor/autoload.php`. GitHub serves `phpstan`'s 108 MB zip slowly (~150-400 KiB/s
+here) and composer gives a download 300 s, so the app container may restart a few times
+before `vendor/` is complete. Each restart kills the running `test` gate (it fails with empty
+output) and the lead gets another turn, so expect 2-4 lead jobs. An open box's egress lists the
+Docker host's addresses with `ip` in a short-lived `dat/egress` container on the host network,
+so the worker itself needs no iproute2. The canary is not in `backend/log`: the app's `command.sh`
+chowns and chmods that dir recursively, which a read-only file breaks. The script holds this
+checkout's `data/boxes/<key>.lock`, as the loopback does, against an older serve's reaper.

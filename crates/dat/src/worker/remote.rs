@@ -1,0 +1,2243 @@
+//! The laptop's end of a worker (spec §4): `RemoteExecutor` sends each `Executor` call as an
+//! op over one connection per worker, resumes ops across reconnects from the last applied seq,
+//! and writes agent stream lines into this machine's `data/jobs/<id>/stream.jsonl`, so the
+//! app's live transcript and quota tracking work unchanged. Each connection has a reader, a
+//! writer and a watchdog task. The reader never waits on a consumer; outgoing queues are
+//! bounded, and a write that stalls or a silent worker ends the connection.
+
+use super::proto::{self, Line, Msg, SeqGate, LINE_MAX};
+use super::tunnel;
+use super::{VersionMismatch, WorkerLost, WorkerRestarted};
+use crate::executor::{BoxFut, Executor, FetchSpec, GateKind, GateSpec, GitOp, GitOut, JobSpec, LineSink, Reaped, ShippedFile, SyncSpec, WorktreeSpec};
+use crate::gates::GateResult;
+use crate::runner::{self, Outcome};
+use anyhow::{bail, ensure, Context, Result};
+use dat_core::stream::parse_line;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite, BufReader};
+use tokio::sync::{mpsc, oneshot, Semaphore};
+
+const fn ms(test: u64, real: u64) -> Duration {
+    Duration::from_millis(if cfg!(test) { test } else { real })
+}
+
+const PING_EVERY: Duration = ms(200, 10_000);
+/// No line from the worker for this long (two missed pongs): the connection is dead.
+const SILENCE_LIMIT: Duration = ms(3_000, 25_000);
+/// One message that takes longer than this to write: the connection is hung.
+const WRITE_STALL: Duration = ms(2_000, 25_000);
+const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
+/// Chunks queued for one tunnel's local end.
+pub const TUNNEL_CAP: usize = 64;
+/// Bytes one tunnel may have waiting for its local end; past it only that tunnel fails.
+const TUNNEL_BYTES_MAX: usize = if cfg!(test) { 1 << 20 } else { 64 << 20 };
+/// Bytes a worker may send through one tunnel in all: a fetch-back of one run's branch (or the
+/// worker's side of a code sync) is far smaller, and a worker can't fill the laptop's disk
+/// through `git fetch`. Past it, that tunnel fails, and so its fetch.
+const TUNNEL_TOTAL_MAX: u64 = if cfg!(test) { 2 << 20 } else { 2 << 30 };
+/// Follows at once per connection, below the daemon's `MAX_FOLLOWS` (64).
+const FOLLOWS: usize = 48;
+/// Bytes per `files:` chunk message, well under `proto::CHUNK_MAX`.
+const FILES_CHUNK: usize = 256 * 1024;
+
+type BoxRead = Box<dyn AsyncRead + Send + Unpin>;
+type BoxWrite = Box<dyn AsyncWrite + Send + Unpin>;
+
+#[derive(Debug, Clone)]
+pub enum Transport {
+    /// A process speaking the RPC on its stdio: `ssh … dat worker rpc --root …`, or
+    /// `dat worker rpc --root <dir>` itself for loopback.
+    Command(Vec<String>),
+    /// The daemon socket directly (in-process tests).
+    #[cfg(test)]
+    Unix(PathBuf),
+}
+
+/// Reconnect backoff (`base`, doubling up to `max`) and how long a worker may stay unreachable.
+#[derive(Debug, Clone, Copy)]
+pub struct Timing {
+    pub base: Duration,
+    pub max: Duration,
+    pub give_up: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self { base: Duration::from_secs(1), max: Duration::from_secs(30), give_up: Duration::from_secs(15 * 60) }
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// A tunnel's queue between the reader and the tunnel's (bounded) local end.
+struct Fwd {
+    tx: mpsc::UnboundedSender<Option<Vec<u8>>>,
+    queued: Arc<AtomicUsize>,
+    /// Bytes taken for the tunnel so far (`TUNNEL_TOTAL_MAX`).
+    total: u64,
+    task: tokio::task::AbortHandle,
+}
+
+impl Fwd {
+    fn spawn(out: mpsc::Sender<Option<Vec<u8>>>) -> Fwd {
+        let (tx, mut rx) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let q = queued.clone();
+        let task = tokio::spawn(async move {
+            while let Some(item) = rx.recv().await {
+                let (n, end) = (item.as_ref().map_or(0, Vec::len), item.is_none());
+                if out.send(item).await.is_err() {
+                    return;
+                }
+                q.fetch_sub(n, Ordering::SeqCst);
+                if end {
+                    return;
+                }
+            }
+        });
+        Fwd { tx, queued, total: 0, task: task.abort_handle() }
+    }
+}
+
+/// One connection to a worker daemon; dead for good once any of its tasks ends.
+pub struct Conn {
+    tx: mpsc::Sender<Msg>,
+    /// Op id → its followers: a call, and a cancel waiting for the op to end.
+    subs: Mutex<HashMap<String, Vec<mpsc::UnboundedSender<Msg>>>>,
+    starts: Mutex<HashMap<String, oneshot::Sender<Msg>>>,
+    /// Tunnel id → the local end's input (`None` closes it).
+    pub(crate) tunnels: Mutex<HashMap<String, mpsc::Sender<Option<Vec<u8>>>>>,
+    fwds: Mutex<HashMap<String, Fwd>>,
+    follows: Semaphore,
+    dead: AtomicBool,
+    heard_ms: AtomicU64,
+    tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+    child: Mutex<Option<tokio::process::Child>>,
+    /// The transport's pid file and the pid in it.
+    pid_file: Option<(PathBuf, String)>,
+}
+
+impl Conn {
+    fn spawn(r: BufReader<BoxRead>, w: BoxWrite, child: Option<tokio::process::Child>, pid_file: Option<(PathBuf, String)>) -> Arc<Conn> {
+        let (tx, rx) = mpsc::channel(super::daemon::OUT_CAP);
+        let conn = Arc::new(Conn {
+            tx, subs: Mutex::new(HashMap::new()), starts: Mutex::new(HashMap::new()), tunnels: Mutex::new(HashMap::new()),
+            fwds: Mutex::new(HashMap::new()), follows: Semaphore::new(FOLLOWS),
+            dead: AtomicBool::new(false), heard_ms: AtomicU64::new(now_ms()), tasks: Mutex::new(vec![]), child: Mutex::new(child),
+            pid_file,
+        });
+        let (c1, c2, c3) = (conn.clone(), conn.clone(), conn.clone());
+        let reader = tokio::spawn(async move {
+            c1.read(r).await;
+            c1.kill();
+        });
+        let writer = tokio::spawn(async move {
+            c2.write(w, rx).await;
+            c2.kill();
+        });
+        // Apart from the writer: a write blocked on a hung peer can't hide the silence.
+        let watchdog = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(PING_EVERY).await;
+                let silent = now_ms().saturating_sub(c3.heard_ms.load(Ordering::SeqCst));
+                if silent > SILENCE_LIMIT.as_millis() as u64 {
+                    eprintln!("worker connection: silent for {:.1} s, reconnecting", silent as f32 / 1000.0);
+                    c3.kill();
+                    return;
+                }
+            }
+        });
+        conn.tasks.lock().unwrap().extend([reader.abort_handle(), writer.abort_handle(), watchdog.abort_handle()]);
+        conn
+    }
+
+    /// Every line is capped at `LINE_MAX`: an over-long one ends this connection (only).
+    async fn read(&self, mut r: BufReader<BoxRead>) {
+        loop {
+            match proto::read_line_capped(&mut r, LINE_MAX).await {
+                Ok(Line::Text(line)) => {
+                    self.heard_ms.store(now_ms(), Ordering::SeqCst);
+                    match proto::decode(&line) {
+                        Ok(m) => self.route(m),
+                        Err(e) => eprintln!("worker connection: {e:#}"),
+                    }
+                }
+                Ok(Line::TooLong) => {
+                    eprintln!("worker connection: a line longer than {LINE_MAX} bytes; reconnecting");
+                    return;
+                }
+                Ok(Line::Eof) | Err(_) => return,
+            }
+        }
+    }
+
+    async fn write(&self, mut w: BoxWrite, mut rx: mpsc::Receiver<Msg>) {
+        let mut ping = tokio::time::interval(PING_EVERY);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ping.tick().await; // the first tick fires at once
+        let mut n = 0u64;
+        loop {
+            let m = tokio::select! {
+                m = rx.recv() => match m {
+                    Some(m) => m,
+                    None => return,
+                },
+                _ = ping.tick() => {
+                    n += 1;
+                    Msg::Ping(n)
+                }
+            };
+            match tokio::time::timeout(WRITE_STALL, proto::write_msg(&mut w, &m)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return,
+                Err(_) => {
+                    eprintln!("worker connection: a write stalled for {} s, reconnecting", WRITE_STALL.as_secs_f32());
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Never waits: a slow consumer must not stall the other ops on this connection.
+    fn route(&self, m: Msg) {
+        match m {
+            Msg::Started { ref id, .. } => {
+                let waiting = self.starts.lock().unwrap().remove(id);
+                if let Some(tx) = waiting {
+                    let _ = tx.send(m);
+                }
+            }
+            Msg::Event { ref id, .. } | Msg::Result { ref id, .. } => {
+                if let Some(subs) = self.subs.lock().unwrap().get_mut(id) {
+                    subs.retain(|tx| tx.send(m.clone()).is_ok());
+                }
+            }
+            Msg::Chunk { id, b64, eof, .. } => self.tunnel_chunk(id, &b64, eof),
+            Msg::Error(e) => eprintln!("worker: {e}"),
+            _ => {}
+        }
+    }
+
+    fn tunnel_chunk(&self, id: String, b64: &str, eof: bool) {
+        let mut fwds = self.fwds.lock().unwrap();
+        if !fwds.contains_key(&id) {
+            let Some(out) = self.tunnels.lock().unwrap().get(&id).cloned() else { return };
+            fwds.insert(id.clone(), Fwd::spawn(out));
+        }
+        let f = fwds.get_mut(&id).expect("inserted above");
+        if eof {
+            let _ = f.tx.send(None); // the forwarder delivers what is queued, then the close
+            fwds.remove(&id);
+            self.tunnels.lock().unwrap().remove(&id);
+            return;
+        }
+        let bytes = match proto::unb64(b64) {
+            Ok(b) => b,
+            Err(e) => return self.fail_tunnel(&mut fwds, &id, &format!("{e:#}")),
+        };
+        if f.queued.load(Ordering::SeqCst) + bytes.len() > TUNNEL_BYTES_MAX {
+            return self.fail_tunnel(&mut fwds, &id, &format!("its local end is over {} MiB behind", TUNNEL_BYTES_MAX >> 20));
+        }
+        f.total += bytes.len() as u64;
+        if f.total > TUNNEL_TOTAL_MAX {
+            return self.fail_tunnel(&mut fwds, &id, &format!("the worker sent over {} MiB through it", TUNNEL_TOTAL_MAX >> 20));
+        }
+        f.queued.fetch_add(bytes.len(), Ordering::SeqCst);
+        let _ = f.tx.send(Some(bytes));
+    }
+
+    /// Ends one tunnel: its local end sees the channel close without an eof, the worker a cancel.
+    fn fail_tunnel(&self, fwds: &mut HashMap<String, Fwd>, id: &str, why: &str) {
+        eprintln!("worker tunnel {id}: {why}");
+        if let Some(f) = fwds.remove(id) {
+            f.task.abort();
+        }
+        self.tunnels.lock().unwrap().remove(id);
+        let _ = self.tx.try_send(Msg::Cancel { id: id.into() });
+    }
+
+    /// Forgets tunnel `id`: its local end's input closes, and chunks still queued for it go.
+    pub(crate) fn close_tunnel(&self, id: &str) {
+        if let Some(f) = self.fwds.lock().unwrap().remove(id) {
+            f.task.abort();
+        }
+        self.tunnels.lock().unwrap().remove(id);
+    }
+
+    fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::SeqCst)
+    }
+
+    pub(crate) async fn send(&self, m: Msg) -> bool {
+        !self.is_dead() && self.tx.send(m).await.is_ok()
+    }
+
+    pub(crate) fn sender(&self) -> mpsc::Sender<Msg> {
+        self.tx.clone()
+    }
+
+    pub(crate) fn kill(&self) {
+        self.dead.store(true, Ordering::SeqCst);
+        for t in self.tasks.lock().unwrap().drain(..) {
+            t.abort();
+        }
+        if let Some(c) = self.child.lock().unwrap().as_mut() {
+            let _ = c.start_kill();
+            if let Some((path, pid)) = &self.pid_file {
+                // Only ours: a newer connection may have written its own already.
+                if std::fs::read_to_string(path).is_ok_and(|p| &p == pid) {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+        self.follows.close();
+        self.subs.lock().unwrap().clear();
+        self.starts.lock().unwrap().clear();
+        for (_, f) in self.fwds.lock().unwrap().drain() {
+            f.task.abort();
+        }
+        self.tunnels.lock().unwrap().clear();
+    }
+
+    pub(crate) fn subscribe(&self, id: &str) -> mpsc::UnboundedReceiver<Msg> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.subs.lock().unwrap().entry(id.into()).or_default().push(tx);
+        rx
+    }
+
+    /// Forgets `id`'s subscriptions whose receiver is gone (drop it first).
+    pub(crate) fn unsubscribe(&self, id: &str) {
+        let mut subs = self.subs.lock().unwrap();
+        if let Some(v) = subs.get_mut(id) {
+            v.retain(|tx| !tx.is_closed());
+            if v.is_empty() {
+                subs.remove(id);
+            }
+        }
+    }
+
+    /// Sends `start` and waits for its `started`; `None` once the connection is gone.
+    pub(crate) async fn start_op(&self, id: &str, op: &str, args: &Value) -> Option<Msg> {
+        let (tx, rx) = oneshot::channel();
+        self.starts.lock().unwrap().insert(id.into(), tx);
+        if !self.send(Msg::Start { id: id.into(), op: op.into(), args: args.clone() }).await {
+            return None;
+        }
+        rx.await.ok()
+    }
+}
+
+/// A worker's failure text as an error; a daemon restart becomes `WorkerRestarted`.
+pub fn remote_error(worker: &str, err: &str) -> anyhow::Error {
+    if err.starts_with("WorkerRestarted") {
+        anyhow::Error::new(WorkerRestarted)
+    } else {
+        anyhow::anyhow!("worker {worker}: {err}")
+    }
+}
+
+/// The worker's verdict on an op.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Verdict {
+    Ok(Value),
+    Err(String),
+}
+
+/// `data/workers/ops/<op>.seq`: what of an op this machine has applied. Written atomically.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct OpState {
+    /// The next event seq to apply.
+    next: u64,
+    /// Agent jobs: `stream.jsonl`'s length after the last applied line. A resume truncates
+    /// it back, so a line written before a crash but not recorded here is written once.
+    #[serde(default)]
+    offset: Option<u64>,
+    /// Agent jobs: the result, kept until the caller `ack`s it.
+    #[serde(default)]
+    result: Option<Verdict>,
+}
+
+/// A worker-supplied stream line as one transcript line.
+fn one_line(line: &str) -> std::borrow::Cow<'_, str> {
+    if line.contains(['\n', '\r']) {
+        line.replace('\n', "\\n").replace('\r', "\\r").into()
+    } else {
+        line.into()
+    }
+}
+
+/// Cancels the op when its caller goes away mid-call (a stopped run) or fails on this side,
+/// not when the process dies: then the op keeps running and a restarted `dat serve` follows
+/// it again. Without a live connection the cancel waits for the next one.
+struct CancelGuard<'a> {
+    exec: &'a RemoteExecutor,
+    id: &'a str,
+    armed: bool,
+}
+
+impl Drop for CancelGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Err(e) = self.exec.cancel_or_defer(self.id) {
+                eprintln!("worker {}: cancel {}: {e:#}", self.exec.name, self.id);
+            }
+        }
+    }
+}
+
+pub struct RemoteExecutor {
+    name: String,
+    /// The laptop's root: transcripts, op seq files, pending cancels, the transport's pid file.
+    root: PathBuf,
+    transport: Transport,
+    timing: Timing,
+    pub(crate) relay_exe: PathBuf,
+    /// Agent jobs at once on this worker (its `jobs:`); `--max-jobs` doesn't count them.
+    jobs: Semaphore,
+    current: Mutex<Option<Arc<Conn>>>,
+    connecting: tokio::sync::Mutex<()>,
+    /// When connecting first failed, since the last success: shared by every waiting caller.
+    lost_since: Mutex<Option<Instant>>,
+    /// The `/refs` branch map this worker last took, per repository: an unchanged one isn't sent again.
+    refs_sent: Mutex<HashMap<String, BTreeMap<String, String>>>,
+    /// One `/refs` sync of a repository at a time, so its `refs_sent` follows the order the
+    /// worker applied them in; other repositories don't wait.
+    refs_turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Tests: runs once, on a new connection, right before it becomes `current`.
+    #[cfg(test)]
+    before_publish: Mutex<Option<Box<dyn FnOnce(&RemoteExecutor) + Send>>>,
+}
+
+impl Drop for RemoteExecutor {
+    fn drop(&mut self) {
+        self.drop_connection();
+    }
+}
+
+impl RemoteExecutor {
+    pub fn new(name: &str, root: &Path, transport: Transport, jobs: usize) -> Result<Self> {
+        Ok(Self {
+            name: name.into(), root: root.to_path_buf(), transport, timing: Timing::default(),
+            relay_exe: std::env::current_exe()?, jobs: Semaphore::new(jobs.max(1)),
+            current: Mutex::new(None), connecting: tokio::sync::Mutex::new(()),
+            lost_since: Mutex::new(None),
+            refs_sent: Mutex::new(HashMap::new()), refs_turns: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            before_publish: Mutex::new(None),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn with_timing(mut self, timing: Timing) -> Self {
+        self.timing = timing;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_relay_exe(mut self, exe: PathBuf) -> Self {
+        self.relay_exe = exe;
+        self
+    }
+
+    /// Who this laptop is to the worker: boxes it starts there are reaped only by it.
+    pub fn client_id(&self) -> String {
+        format!("{}:{}", super::hostname(), self.root.display())
+    }
+
+    fn live_conn(&self) -> Option<Arc<Conn>> {
+        self.current.lock().unwrap().clone().filter(|c| !c.is_dead())
+    }
+
+    /// Drops the connection the way a network failure would.
+    pub fn drop_connection(&self) {
+        if let Some(c) = self.current.lock().unwrap().take() {
+            c.kill();
+        }
+    }
+
+    async fn open(&self) -> Result<Arc<Conn>> {
+        type Opened = (BoxRead, BoxWrite, Option<tokio::process::Child>, Option<(PathBuf, String)>);
+        let (r, mut w, child, pid_file): Opened = match &self.transport {
+            Transport::Command(argv) => {
+                let (prog, rest) = argv.split_first().context("empty worker command")?;
+                let mut child = tokio::process::Command::new(prog).args(rest)
+                    .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::inherit())
+                    .kill_on_drop(true).spawn().with_context(|| format!("start {prog}"))?;
+                let dir = self.root.join("data/workers").join(&self.name);
+                std::fs::create_dir_all(&dir)?;
+                let pid = child.id().unwrap_or(0).to_string();
+                std::fs::write(dir.join("rpc.pid"), &pid)?;
+                let r = child.stdout.take().context("transport stdout")?;
+                let w = child.stdin.take().context("transport stdin")?;
+                (Box::new(r), Box::new(w), Some(child), Some((dir.join("rpc.pid"), pid)))
+            }
+            #[cfg(test)]
+            Transport::Unix(p) => {
+                let (r, w) = tokio::net::UnixStream::connect(p).await.with_context(|| p.display().to_string())?.into_split();
+                (Box::new(r), Box::new(w), None, None)
+            }
+        };
+        let mut r = BufReader::new(r);
+        let handshake = async {
+            proto::write_msg(&mut w, &Msg::Hello { version: proto::VERSION, client: self.client_id() }).await?;
+            let reply = match tokio::time::timeout(HELLO_TIMEOUT, proto::read_line_capped(&mut r, LINE_MAX)).await.context("no handshake reply")?? {
+                Line::Text(l) => l,
+                Line::TooLong => bail!("the worker's handshake reply is longer than {LINE_MAX} bytes"),
+                Line::Eof => bail!("the worker closed the connection during the handshake"),
+            };
+            proto::check_hello_reply(&self.name, &proto::decode(&reply)?)
+        };
+        if let Err(e) = handshake.await {
+            if let Some((path, _)) = &pid_file {
+                let _ = std::fs::remove_file(path); // the child dies with this scope
+            }
+            return Err(e);
+        }
+        Ok(Conn::spawn(r, w, child, pid_file))
+    }
+
+    /// The live connection, or a new one, retried with backoff until `timing.give_up` after
+    /// the first failure. Callers that waited share that clock: each tries once more, at most.
+    pub(crate) async fn conn(&self) -> Result<Arc<Conn>> {
+        if let Some(c) = self.live_conn() {
+            return Ok(c);
+        }
+        let _one = self.connecting.lock().await;
+        if let Some(c) = self.live_conn() {
+            return Ok(c);
+        }
+        let mut delay = self.timing.base;
+        loop {
+            match self.open().await {
+                Ok(c) => {
+                    *self.lost_since.lock().unwrap() = None;
+                    #[cfg(test)]
+                    if let Some(hook) = self.before_publish.lock().unwrap().take() {
+                        hook(self);
+                    }
+                    // Published first: a cancel recorded from here on finds the connection,
+                    // one recorded before is in the dir the resend reads.
+                    *self.current.lock().unwrap() = Some(c.clone());
+                    self.resend_pending_cancels(&c);
+                    return Ok(c);
+                }
+                Err(e) if e.downcast_ref::<VersionMismatch>().is_some() => return Err(e),
+                Err(e) => {
+                    let since = *self.lost_since.lock().unwrap().get_or_insert_with(Instant::now);
+                    let lost = since.elapsed();
+                    if lost >= self.timing.give_up {
+                        return Err(WorkerLost { worker: self.name.clone(), secs: lost.as_secs(), last: format!("{e:#}") }.into());
+                    }
+                    eprintln!("worker {}: {e:#}; retrying in {:.1} s", self.name, delay.as_secs_f32());
+                    tokio::time::sleep(delay.min(self.timing.give_up - lost)).await;
+                    delay = (delay * 2).min(self.timing.max);
+                }
+            }
+        }
+    }
+
+    fn pending_dir(&self) -> PathBuf {
+        self.root.join("data/workers").join(&self.name).join("pending-cancels")
+    }
+
+    /// Every pending cancel again, on a new connection: `Cancel` is idempotent.
+    fn resend_pending_cancels(&self, c: &Arc<Conn>) {
+        let Ok(dir) = std::fs::read_dir(self.pending_dir()) else { return };
+        for op in dir.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|o| super::ops::valid_id(o)) {
+            self.spawn_cancel(c, &op);
+        }
+    }
+
+    /// Sends `Cancel` for `op` and follows it to its end in the background: only the worker's
+    /// result for it settles the pending cancel (and the op's seq).
+    fn spawn_cancel(&self, c: &Arc<Conn>, op: &str) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return }; // the next connect sends it
+        let (c, op, pending, seq) = (c.clone(), op.to_string(), self.pending_dir().join(op), self.seq_file(op));
+        rt.spawn(async move {
+            // The cancel itself waits for no follow permit; only its confirmation does.
+            if !c.send(Msg::Cancel { id: op.clone() }).await {
+                return;
+            }
+            let Ok(_follow) = c.follows.acquire().await else { return };
+            let mut rx = c.subscribe(&op);
+            // Past every event: the follow answers with the op's result alone.
+            if c.send(Msg::Follow { id: op.clone(), from_seq: u64::MAX }).await {
+                while let Some(m) = rx.recv().await {
+                    match m {
+                        // Says nothing about the op: it stays pending for the next connect.
+                        Msg::Result { err: Some(e), .. } if e.starts_with("follow refused") => break,
+                        Msg::Result { .. } => {
+                            let _ = std::fs::remove_file(&pending);
+                            let _ = std::fs::remove_file(&seq);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            drop(rx);
+            c.unsubscribe(&op);
+        });
+    }
+
+    /// Cancels `op` durably: it stays pending until the worker reports the op ended, and goes
+    /// out now over a live connection, else on every connect until then. Never waits.
+    fn cancel_or_defer(&self, op: &str) -> Result<()> {
+        ensure!(super::ops::valid_id(op), "invalid op id {op:?}");
+        std::fs::create_dir_all(self.pending_dir())?;
+        std::fs::write(self.pending_dir().join(op), "")?;
+        if let Some(c) = self.live_conn() {
+            self.spawn_cancel(&c, op);
+        }
+        Ok(())
+    }
+
+    fn seq_file(&self, id: &str) -> PathBuf {
+        self.root.join("data/workers/ops").join(format!("{id}.seq"))
+    }
+
+    fn load_state(&self, id: &str) -> Result<OpState> {
+        let p = self.seq_file(id);
+        match std::fs::read_to_string(&p) {
+            Ok(s) => serde_json::from_str(&s).with_context(|| p.display().to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(OpState::default()),
+            Err(e) => Err(anyhow::Error::new(e).context(p.display().to_string())),
+        }
+    }
+
+    fn save_state(&self, id: &str, st: &OpState) -> Result<()> {
+        let p = self.seq_file(id);
+        std::fs::create_dir_all(p.parent().unwrap_or(&self.root))?;
+        super::ops::write_atomic(&p, &serde_json::to_string(st)?).with_context(|| p.display().to_string())
+    }
+
+    fn clear_seq(&self, id: &str) {
+        if let Err(e) = self.remove_seq(id) {
+            eprintln!("worker {}: {e:#}", self.name);
+        }
+    }
+
+    fn remove_seq(&self, id: &str) -> Result<()> {
+        match std::fs::remove_file(self.seq_file(id)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(anyhow::Error::new(e).context(self.seq_file(id).display().to_string())),
+            _ => Ok(()),
+        }
+    }
+
+    fn verdict(&self, v: Verdict) -> Result<Value> {
+        match v {
+            Verdict::Ok(v) => Ok(v),
+            Verdict::Err(e) => Err(remote_error(&self.name, &e)),
+        }
+    }
+
+    /// One attempt on `conn`: the worker's verdict, `Ok(None)` when the connection died
+    /// first, or an error of this side's own (the op still runs then).
+    #[allow(clippy::too_many_arguments)]
+    async fn call_on(&self, conn: &Arc<Conn>, id: &str, op: &str, args: &Value, gate: &mut SeqGate, state: Option<&mut OpState>,
+        on_event: &mut (dyn FnMut(&Arc<Conn>, &Value) -> Result<Option<u64>> + Send)) -> Result<Option<Verdict>> {
+        let Ok(_follow) = conn.follows.acquire().await else { return Ok(None) };
+        let mut state = state;
+        let mut rx = conn.subscribe(id);
+        let result = async move {
+            let Some(started) = conn.start_op(id, op, args).await else { return Ok(None) };
+            if let Msg::Started { status, .. } = &started {
+                if let Some(e) = status.strip_prefix("error: ") {
+                    return Ok(Some(Verdict::Err(format!("{op}: {e}"))));
+                }
+            }
+            if !conn.send(Msg::Follow { id: id.into(), from_seq: gate.next }).await {
+                return Ok(None);
+            }
+            while let Some(m) = rx.recv().await {
+                match m {
+                    Msg::Event { seq, data, .. } => {
+                        if gate.accept(seq)? {
+                            let offset = on_event(conn, &data)?;
+                            if let Some(st) = state.as_deref_mut() {
+                                st.next = gate.next;
+                                if offset.is_some() {
+                                    st.offset = offset;
+                                }
+                                self.save_state(id, st)?;
+                            }
+                        }
+                    }
+                    Msg::Result { ok, err, .. } => {
+                        return match err {
+                            // Not about the op, which runs on: this side's failure.
+                            Some(e) if e.starts_with("follow refused") => bail!("worker {}: {e}", self.name),
+                            Some(e) => Ok(Some(Verdict::Err(e))),
+                            None => Ok(Some(Verdict::Ok(ok.unwrap_or(Value::Null)))),
+                        };
+                    }
+                    _ => {}
+                }
+            }
+            Ok(None)
+        }.await;
+        conn.unsubscribe(id);
+        result
+    }
+
+    /// `call`, with `keep` storing the result until `ack` (agent jobs, which are resumed).
+    async fn call_inner(&self, id: &str, op: &str, args: &Value, keep: bool,
+        on_event: &mut (dyn FnMut(&Arc<Conn>, &Value) -> Result<Option<u64>> + Send)) -> Result<Value> {
+        let mut state = self.load_state(id)?;
+        if let Some(v) = state.result.take() {
+            return self.verdict(v);
+        }
+        let mut gate = SeqGate::new(state.next);
+        let mut guard = CancelGuard { exec: self, id, armed: true };
+        loop {
+            let conn = match self.conn().await {
+                Ok(c) => c,
+                Err(e) => {
+                    // Lost or mismatched, not a verdict: the op may still run, so keep its seq.
+                    guard.armed = false;
+                    return Err(e);
+                }
+            };
+            // An error here is this side's: the guard cancels the op on the worker.
+            match self.call_on(&conn, id, op, args, &mut gate, Some(&mut state), on_event).await? {
+                Some(v) => {
+                    guard.armed = false;
+                    if keep {
+                        state.result = Some(v.clone());
+                        self.save_state(id, &state)?;
+                    } else {
+                        self.clear_seq(id);
+                    }
+                    return self.verdict(v);
+                }
+                None => {
+                    conn.kill();
+                    tokio::time::sleep(self.timing.base).await; // then resume on a new connection
+                }
+            }
+        }
+    }
+
+    /// Starts op `op` as `id` (a no-op if the worker knows it) and follows it to its result,
+    /// across reconnects. `on_event` sees each event once, in seq order (spec §4.3).
+    pub async fn call(&self, id: &str, op: &str, args: &Value,
+        mut on_event: impl FnMut(&Arc<Conn>, &Value) -> Result<()> + Send) -> Result<Value> {
+        self.call_inner(id, op, args, false, &mut |c, v| on_event(c, v).map(|()| None)).await
+    }
+
+    /// Like `call`, on one connection only: ops whose tunnels die with their connection are
+    /// never resumed. A dropped connection or caller cancels the op.
+    pub async fn call_once(&self, id: &str, op: &str, args: &Value,
+        mut on_event: impl FnMut(&Arc<Conn>, &Value) -> Result<()> + Send) -> Result<Value> {
+        let mut guard = CancelGuard { exec: self, id, armed: true };
+        let conn = match self.conn().await {
+            Ok(c) => c,
+            Err(e) => {
+                guard.armed = false;
+                return Err(e);
+            }
+        };
+        let mut gate = SeqGate::new(0);
+        match self.call_on(&conn, id, op, args, &mut gate, None, &mut |c, v| on_event(c, v).map(|()| None)).await? {
+            Some(v) => {
+                guard.armed = false;
+                self.verdict(v)
+            }
+            None => {
+                conn.kill();
+                Err(Transient(format!("worker {}: the connection dropped during {op}", self.name)).into())
+            }
+        }
+    }
+
+    async fn simple<T: DeserializeOwned>(&self, op: &str, args: Value) -> Result<T> {
+        let id = runner::random_key()?;
+        let v = self.call(&id, op, &args, |_, _| Ok(())).await?;
+        serde_json::from_value(v).with_context(|| format!("worker {}: {op} reply", self.name))
+    }
+
+    /// Follows agent op `op` (new or known) into job `job`'s transcript on this machine. Its
+    /// result stays in the op's seq file until `ack`: a restart before the caller stored it
+    /// gets it again without asking the worker.
+    async fn follow_job(&self, op: &str, job: &str, args: &Value, on_line: LineSink<'_>) -> Result<Outcome> {
+        let mut state = self.load_state(op)?;
+        if let Some(v) = state.result.take() {
+            return Ok(serde_json::from_value(self.verdict(v)?)?);
+        }
+        let _slot = self.jobs.acquire().await?;
+        let dir = self.root.join("data/jobs").join(job);
+        std::fs::create_dir_all(&dir)?;
+        let mut transcript = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("stream.jsonl"))?;
+        let len = transcript.metadata()?.len();
+        match state.offset {
+            Some(off) if len > off => transcript.set_len(off)?, // a line written but never recorded
+            Some(_) => {}
+            None => {
+                state.offset = Some(len);
+                self.save_state(op, &state)?;
+            }
+        }
+        let out = self.call_inner(op, "agent_job", args, true, &mut |_, data| {
+            use std::io::Write;
+            if let Some(lost) = data.get("refs_missing").and_then(Value::as_array) {
+                // The worker lost these `/refs` copies: the next sync sends them again.
+                let mut sent = self.refs_sent.lock().unwrap();
+                for name in lost.iter().filter_map(Value::as_str) {
+                    sent.remove(name);
+                }
+                return Ok(None);
+            }
+            let line = one_line(data["line"].as_str().unwrap_or_default());
+            writeln!(transcript, "{line}")?;
+            transcript.sync_data()?;
+            on_line(&line, &parse_line(&line));
+            Ok(Some(transcript.metadata()?.len()))
+        }).await?;
+        Ok(serde_json::from_value(out)?)
+    }
+
+    /// Runs `git fetch` in the laptop's source through a tunnel to the worker's upload-pack of
+    /// the run branch. One connection: a tunnel never resumes.
+    pub(crate) async fn fetch_via(&self, spec: &FetchSpec, refspecs: &[String]) -> Result<()> {
+        crate::git::check_branch(&spec.branch)?;
+        let tmp = tempfile::Builder::new().prefix("dat-tunnel-").tempdir()?;
+        let sock = tmp.path().join("t.sock");
+        let listener = tokio::net::UnixListener::bind(&sock)?;
+        let id = runner::random_key()?;
+        let url = tunnel::ext_url(&tunnel::relay_argv(&self.relay_exe, &sock, &id));
+        let fetch = tunnel::fetch(&spec.source, &url, refspecs, None);
+        let serve = self.serve_fetch_back(listener, &id, spec);
+        tokio::pin!(fetch, serve);
+        // A git that fails first drops `serve`: its tunnel closes and its op is cancelled.
+        // A `serve` that fails first closes the relay's socket, and git fails soon after.
+        let mut fetched = None;
+        let served = tokio::select! {
+            s = &mut serve => s,
+            f = &mut fetch => {
+                f?;
+                fetched = Some(Ok(()));
+                (&mut serve).await
+            }
+        };
+        let fetched = match fetched {
+            Some(f) => f,
+            None => fetch.await,
+        };
+        served?;
+        fetched
+    }
+
+    /// The laptop's end of one fetch-back tunnel: the relay git started on `listener`, and
+    /// the worker's `upload_pack` op (tunnel id = op id) to its result.
+    async fn serve_fetch_back(&self, listener: tokio::net::UnixListener, id: &str, spec: &FetchSpec) -> Result<()> {
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(60), listener.accept()).await
+            .map_err(|_| anyhow::anyhow!("git did not start the relay"))??;
+        drop(listener);
+        let (r, w) = stream.into_split();
+        let mut r = BufReader::new(r);
+        let header = match tokio::time::timeout(Duration::from_secs(30), proto::read_line_capped(&mut r, LINE_MAX)).await
+            .map_err(|_| anyhow::anyhow!("relay: no header"))?? {
+            Line::Text(l) => l,
+            other => bail!("relay: no header ({other:?})"),
+        };
+        let Msg::Relay { id: got, git_protocol } = proto::decode(&header)? else { bail!("relay: unexpected header {header:?}") };
+        ensure!(got == id, "relay for tunnel {got:?}, expected {id}");
+        let conn = self.conn().await?;
+        let Ok(_follow) = conn.follows.acquire().await else { bail!("lost the worker connection during fetch-back") };
+        let (tx, rx) = mpsc::channel(TUNNEL_CAP);
+        conn.tunnels.lock().unwrap().insert(id.to_string(), tx);
+        // Not one of `local`'s tasks: it delivers what the worker sent after the op's result.
+        tokio::spawn(tunnel::pump_in(rx, w));
+        let mut local = LocalTunnel { conn: conn.clone(), id: id.to_string(), tasks: vec![] };
+        let mut sub = conn.subscribe(id);
+        // Armed before the start goes out: the op may run even if no `started` comes back.
+        let mut cancel = CancelGuard { exec: self, id, armed: true };
+        let args = json!({"repo": spec.repo, "branch": spec.branch, "git_protocol": git_protocol});
+        let started = conn.start_op(id, "upload_pack", &args).await.context("lost the worker connection")?;
+        if let Msg::Started { status, .. } = &started {
+            if let Some(e) = status.strip_prefix("error: ") {
+                cancel.armed = false;
+                bail!("worker {}: upload_pack: {e}", self.name);
+            }
+        }
+        local.tasks.push(tokio::spawn(tunnel::pump_out(id.to_string(), r, conn.sender())).abort_handle());
+        ensure!(conn.send(Msg::Follow { id: id.to_string(), from_seq: 0 }).await, "lost the worker connection during fetch-back");
+        loop {
+            match sub.recv().await {
+                Some(Msg::Result { err: Some(e), .. }) if e.starts_with("follow refused") => bail!("worker {}: {e}", self.name),
+                Some(Msg::Result { err: Some(e), .. }) => {
+                    cancel.armed = false;
+                    return Err(remote_error(&self.name, &e));
+                }
+                Some(Msg::Result { .. }) => {
+                    cancel.armed = false;
+                    return Ok(());
+                }
+                Some(Msg::Event { data, .. }) if data.get("tunnel_error").is_some() => {
+                    bail!("worker {}: tunnel failed: {}", self.name, data["tunnel_error"]["error"].as_str().unwrap_or_default())
+                }
+                Some(_) => {}
+                None => bail!("worker {}: lost the connection during fetch-back", self.name),
+            }
+        }
+    }
+
+    /// `files:` contents to the worker as chunks of one `box_files` op (spec §6.1); the op's
+    /// arguments carry only names and sizes. Chunks never resume: a dropped connection is a
+    /// new attempt, as with code sync.
+    pub(crate) async fn ship_files(&self, key: &str, manifest: &[ShippedFile], data: Arc<Vec<u8>>) -> Result<()> {
+        let args = json!({"key": key, "files": manifest});
+        let mut last = None;
+        for _ in 0..3 {
+            let op = runner::random_key()?;
+            // The attempt's chunk sender: it stops with its attempt, however that ends.
+            let mut sender = AbortOnDrop(None);
+            let r = self.call_once(&op, "box_files", &args, |conn, ev| {
+                if let Some(e) = ev.get("tunnel_error") {
+                    let why = e["error"].as_str().unwrap_or_default();
+                    return Err(Transient(format!("worker {}: the files tunnel failed: {why}", self.name)).into());
+                }
+                if ev["files"] == "send" {
+                    ensure!(sender.0.is_none(), "worker {}: asked for the files twice", self.name);
+                    let (tx, id, data) = (conn.sender(), op.clone(), data.clone());
+                    sender.0 = Some(tokio::spawn(async move {
+                        let mut seq = 0;
+                        for piece in data.chunks(FILES_CHUNK) {
+                            if tx.send(Msg::chunk(&id, seq, piece)).await.is_err() {
+                                return;
+                            }
+                            seq += 1;
+                        }
+                        let _ = tx.send(Msg::chunk_eof(&id, seq)).await;
+                    }).abort_handle());
+                }
+                Ok(())
+            }).await;
+            drop(sender);
+            match r {
+                Ok(_) => return Ok(()),
+                // A refusal (caps, names, the key) or a lost worker: another attempt can't help.
+                Err(e) if e.downcast_ref::<Transient>().is_none() => return Err(e),
+                Err(e) => {
+                    eprintln!("worker {}: shipping files failed, retrying: {e:#}", self.name);
+                    last = Some(e);
+                }
+            }
+        }
+        Err(last.expect("three attempts").context(format!("worker {}: shipping `files:` failed three times", self.name)))
+    }
+
+    /// The run branch into `refs/dat-incoming/<key>`; after the connectivity check it becomes
+    /// `refs/dat/run/<key>` (spec §11a). The refspec is ours, so the worker can't move any other
+    /// ref here, and the incoming ref goes on every path out.
+    async fn fetch_once(&self, spec: &FetchSpec) -> Result<String> {
+        let incoming = format!("refs/dat-incoming/{}", spec.key);
+        let _incoming = DeleteRef(&spec.source, incoming.clone());
+        let _ = crate::git::delete_ref(&spec.source, &incoming); // a crashed attempt's
+        let refspecs = [format!("+refs/heads/{}:{incoming}", spec.branch)];
+        self.fetch_via(spec, &refspecs).await?;
+        let sha = crate::git::rev_parse(&spec.source, &format!("{incoming}^{{commit}}"))?;
+        ensure!(crate::git::valid_sha(&sha), "fetch-back: {sha:?} is not a commit id");
+        crate::git::fsck_connectivity(&spec.source, &sha)?;
+        crate::git::update_ref(&spec.source, &format!("refs/dat/run/{}", spec.key), &sha)?;
+        Ok(sha)
+    }
+}
+
+/// A connection or tunnel that broke during a `call_once` op: the op never got its verdict, and
+/// a new attempt (a new op) may succeed.
+#[derive(Debug)]
+pub(crate) struct Transient(pub String);
+
+impl std::fmt::Display for Transient {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Transient {}
+
+/// Aborts a task when dropped.
+struct AbortOnDrop(Option<tokio::task::AbortHandle>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(t) = &self.0 {
+            t.abort();
+        }
+    }
+}
+
+/// A worker's box event, as a laptop event row: only a kind stack emits, since the row's
+/// kind is the worker's to choose (a forged `job_finished` would count as spend).
+fn forward_box(sink: &crate::stack::Sink, data: &Value) {
+    match data["box"].as_str() {
+        Some(kind) if crate::stack::SINK_KINDS.contains(&kind) => sink(kind, data["data"].clone()),
+        Some(kind) => eprintln!("worker box event of unknown kind {:?} dropped", kind.chars().take(64).collect::<String>()),
+        None => {}
+    }
+}
+
+/// One tunnel's local end on this machine. Dropped, it closes the tunnel and stops its
+/// tasks (and so the process they hold: upload-pack, or the relay's socket).
+struct LocalTunnel {
+    conn: Arc<Conn>,
+    id: String,
+    tasks: Vec<tokio::task::AbortHandle>,
+}
+
+impl Drop for LocalTunnel {
+    fn drop(&mut self) {
+        self.tasks.iter().for_each(tokio::task::AbortHandle::abort);
+        self.conn.close_tunnel(&self.id);
+        self.conn.unsubscribe(&self.id);
+    }
+}
+
+/// Serves one tunnel of a worker's fetch from this machine: upload-pack on `git_dir`, showing
+/// only the refs under `show`, in protocol v0 whatever the worker asks for.
+fn serve_upload_pack(conn: &Arc<Conn>, id: &str, git_dir: &Path, show: &str) -> Result<LocalTunnel> {
+    ensure!(super::ops::valid_id(id), "invalid tunnel id {id:?}");
+    let mut child = tunnel::upload_pack_cmd(git_dir, show).spawn().context("git upload-pack")?;
+    let (tx, rx) = mpsc::channel(TUNNEL_CAP);
+    {
+        let mut tunnels = conn.tunnels.lock().unwrap();
+        ensure!(!tunnels.contains_key(id), "tunnel {id} is open already");
+        tunnels.insert(id.to_string(), tx);
+    }
+    let mut local = LocalTunnel { conn: conn.clone(), id: id.to_string(), tasks: vec![] };
+    let stdin = child.stdin.take().context("upload-pack stdin")?;
+    let stdout = child.stdout.take().context("upload-pack stdout")?;
+    local.tasks.push(tokio::spawn(tunnel::pump_in(rx, stdin)).abort_handle());
+    let (c, tid) = (conn.clone(), id.to_string());
+    // Owns the child: aborting it kills upload-pack (`kill_on_drop`).
+    local.tasks.push(tokio::spawn(async move {
+        tunnel::pump_out(tid, stdout, c.sender()).await;
+        let _ = child.wait().await;
+    }).abort_handle());
+    Ok(local)
+}
+
+/// Deletes a ref of the laptop's checkout when dropped.
+struct DeleteRef<'a>(&'a Path, String);
+
+impl Drop for DeleteRef<'_> {
+    fn drop(&mut self) {
+        let _ = crate::git::delete_ref(self.0, &self.1);
+    }
+}
+
+impl Executor for RemoteExecutor {
+    fn worker(&self) -> Option<&str> {
+        Some(&self.name)
+    }
+
+    fn sync_code<'a>(&'a self, spec: &'a SyncSpec) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            let _refs_turn = match &spec.branches {
+                None => None,
+                Some(b) => {
+                    let lock = self.refs_turns.lock().unwrap().entry(spec.repo.clone()).or_default().clone();
+                    let turn = lock.lock_owned().await;
+                    if self.refs_sent.lock().unwrap().get(&spec.repo) == Some(b) {
+                        return Ok(());
+                    }
+                    // Unknown until this sync ends: one that fails may still have landed.
+                    self.refs_sent.lock().unwrap().remove(&spec.repo);
+                    Some(turn)
+                }
+            };
+            for w in &spec.wants {
+                ensure!(crate::git::valid_sha(w), "{w:?} is not a commit id");
+            }
+            let git_dir = crate::git::common_dir(&spec.source)?;
+            let mut last = None;
+            let mut stale: Option<String> = None;
+            // A dropped transfer is retried as a new op: git discards partial packs (spec §5)
+            // and a tunnel never outlives its connection.
+            for _ in 0..3 {
+                if let Some(old) = stale.take() {
+                    let _ = self.cancel(&old).await;
+                }
+                let op = runner::random_key()?;
+                let mut attempt = spec.clone();
+                attempt.export = runner::random_key()?;
+                // Made before the refs: they go however this attempt ends.
+                let _exports = tunnel::Unexport::new(&git_dir, &attempt.export);
+                tunnel::export(&git_dir, &attempt.export, &attempt.wants)?;
+                let show = format!("refs/dat-export/{}/", attempt.export);
+                let args = serde_json::to_value(&attempt)?;
+                let mut served: Option<LocalTunnel> = None;
+                let r = self.call_once(&op, "sync_code", &args, |conn, data| {
+                    if let Some(t) = data.get("tunnel") {
+                        // The daemon's relay ids are good once: one tunnel per attempt.
+                        ensure!(served.is_none(), "worker {}: a second tunnel in one code sync", self.name);
+                        served = Some(serve_upload_pack(conn, t["id"].as_str().unwrap_or_default(), &git_dir, &show)?);
+                    }
+                    if let Some(e) = data.get("tunnel_error") {
+                        bail!("worker {}: tunnel failed: {}", self.name, e["error"].as_str().unwrap_or_default());
+                    }
+                    Ok(())
+                }).await;
+                drop(served); // upload-pack goes before its exports
+                match r {
+                    Ok(_) => {
+                        if let Some(b) = &spec.branches {
+                            self.refs_sent.lock().unwrap().insert(spec.repo.clone(), b.clone());
+                        }
+                        return Ok(());
+                    }
+                    Err(e) if !crate::worker::settled_err(&e) => return Err(e),
+                    Err(e) => {
+                        eprintln!("worker {}: code sync failed, retrying: {e:#}", self.name);
+                        stale = Some(op);
+                        last = Some(e);
+                    }
+                }
+            }
+            Err(last.expect("three attempts").context(format!("worker {}: code sync failed three times", self.name)))
+        })
+    }
+
+    fn fetch_commits<'a>(&'a self, spec: &'a FetchSpec) -> BoxFut<'a, Option<String>> {
+        Box::pin(async move {
+            crate::git::check_branch(&spec.branch)?;
+            crate::stack::check_key(&spec.key)?;
+            let mut last = None;
+            for _ in 0..3 {
+                match self.fetch_once(spec).await {
+                    Ok(sha) => return Ok(Some(sha)),
+                    Err(e) if !crate::worker::settled_err(&e) => return Err(e),
+                    Err(e) => {
+                        eprintln!("worker {}: fetch-back failed, retrying: {e:#}", self.name);
+                        last = Some(e);
+                    }
+                }
+            }
+            Err(last.expect("three attempts").context(format!("worker {}: fetch-back failed three times", self.name)))
+        })
+    }
+
+    fn prepare_worktree<'a>(&'a self, spec: &'a WorktreeSpec) -> BoxFut<'a, PathBuf> {
+        Box::pin(async move { self.simple("prepare_worktree", serde_json::to_value(spec)?).await })
+    }
+
+    fn restart<'a>(&'a self, wt: &'a Path, branch: &'a str, base: &'a str) -> BoxFut<'a, ()> {
+        Box::pin(async move { self.simple::<Value>("restart", json!({"wt": wt, "branch": branch, "base": base})).await.map(drop) })
+    }
+
+    fn forget<'a>(&'a self, key: &'a str) -> BoxFut<'a, ()> {
+        Box::pin(async move { self.simple::<Value>("forget", json!({"key": key})).await.map(drop) })
+    }
+
+    fn agent_job<'a>(&'a self, spec: JobSpec, op: &'a str, on_line: LineSink<'a>) -> BoxFut<'a, Outcome> {
+        Box::pin(async move {
+            runner::job_dir(&self.root, &spec.id, &spec.input)?;
+            let args = serde_json::to_value(&spec)?;
+            self.follow_job(op, &spec.id, &args, on_line).await
+        })
+    }
+
+    fn resume_job<'a>(&'a self, op: &'a str, job: &'a str, on_line: LineSink<'a>) -> BoxFut<'a, Outcome> {
+        // A known id is never started twice, so no arguments (and no token) are needed.
+        Box::pin(async move { self.follow_job(op, job, &Value::Null, on_line).await })
+    }
+
+    fn ack(&self, op: &str) -> Result<()> {
+        self.remove_seq(op)
+    }
+
+    /// Returns at once: without a live connection the cancel goes out on the next one.
+    fn cancel<'a>(&'a self, op: &'a str) -> BoxFut<'a, ()> {
+        Box::pin(async move { self.cancel_or_defer(op) })
+    }
+
+    fn gate<'a>(&'a self, spec: &'a GateSpec, kind: GateKind, sink: crate::stack::Sink) -> BoxFut<'a, Vec<GateResult>> {
+        Box::pin(async move {
+            // Read once: the manifest the gate names is that of the bytes shipped.
+            let mut spec = spec.clone();
+            if !spec.files.is_empty() {
+                let (manifest, data) = super::files::read_for_shipping(&spec.files)?;
+                self.ship_files(&spec.key, &manifest, Arc::new(data)).await?;
+                spec.files = manifest;
+            }
+            let id = runner::random_key()?;
+            let v = self.call(&id, "gate", &json!({"spec": spec, "kind": kind}), |_, data| {
+                forward_box(&sink, data);
+                Ok(())
+            }).await?;
+            Ok(serde_json::from_value(v)?)
+        })
+    }
+
+    fn git<'a>(&'a self, wt: &'a Path, op: GitOp) -> BoxFut<'a, GitOut> {
+        Box::pin(async move { self.simple("git", json!({"wt": wt, "op": op})).await })
+    }
+
+    fn sweep<'a>(&'a self, key: &'a str, sink: crate::stack::Sink) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            let id = runner::random_key()?;
+            self.call(&id, "sweep", &json!({"key": key}), |_, data| {
+                forward_box(&sink, data);
+                Ok(())
+            }).await.map(drop)
+        })
+    }
+
+    fn teardown<'a>(&'a self, key: &'a str) -> BoxFut<'a, ()> {
+        Box::pin(async move { self.simple::<Value>("teardown", json!({"key": key})).await.map(drop) })
+    }
+
+    fn reap<'a>(&'a self, keep: Vec<String>) -> BoxFut<'a, Reaped> {
+        Box::pin(async move { self.simple("reap", json!({"keep": keep})).await })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::worker::daemon::{self, socket_path};
+    use crate::worker::testing::{fake_job, files_under, FakeExecutor};
+    use dat_core::stream::Signal;
+    use tokio::io::AsyncBufReadExt;
+
+    fn fast() -> Timing {
+        Timing { base: Duration::from_millis(50), max: Duration::from_millis(200), give_up: Duration::from_secs(10) }
+    }
+
+    #[test]
+    fn a_worker_can_only_send_box_event_kinds_stack_emits() {
+        let seen = Arc::new(Mutex::new(vec![]));
+        let s = seen.clone();
+        let sink: crate::stack::Sink = Arc::new(move |kind: &str, data: Value| s.lock().unwrap().push((kind.to_string(), data)));
+        for kind in ["box_up", "job_finished", "box_failed", "", "box_down2"] {
+            forward_box(&sink, &json!({"box": kind, "data": {"k": kind}}));
+        }
+        forward_box(&sink, &json!({"line": "x"}));
+        let kinds: Vec<String> = seen.lock().unwrap().iter().map(|(k, _)| k.clone()).collect();
+        assert_eq!(kinds, ["box_up", "box_failed"]);
+        assert_eq!(seen.lock().unwrap()[1].1, json!({"k": "box_failed"}));
+    }
+
+    async fn pair() -> (tempfile::TempDir, tempfile::TempDir, daemon::Handle, RemoteExecutor) {
+        let (laptop, worker) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let d = daemon::spawn(worker.path(), "w", Arc::new(FakeExecutor), "/nonexistent/dat".into()).await.unwrap();
+        let r = RemoteExecutor::new("w", laptop.path(), Transport::Unix(socket_path(worker.path())), 2).unwrap().with_timing(fast());
+        (laptop, worker, d, r)
+    }
+
+    fn lines(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("l{i}")).collect()
+    }
+
+    fn job(lines: &[String], gap_ms: u64) -> JobSpec {
+        fake_job(&lines.iter().map(String::as_str).collect::<Vec<_>>(), gap_ms)
+    }
+
+    /// The op's status on the worker, once it is `want` (or after 5 s).
+    async fn status_becomes(d: &daemon::Handle, id: &str, want: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let s = d.daemon.ops.status(id).unwrap().map(|s| s.as_str().to_string()).unwrap_or_default();
+            if s == want || Instant::now() > deadline {
+                return s;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_lines_arrive_once_across_a_dropped_connection() {
+        let (laptop, _worker, _d, r) = pair().await;
+        let lines = lines(10);
+        let spec = job(&lines, 100);
+        let mut seen = vec![];
+        let exec: &dyn Executor = &r;
+        let mut on_line = |line: &str, _: &Signal| {
+            seen.push(line.to_string());
+            if seen.len() == 3 {
+                r.drop_connection(); // the pipe dies mid-job
+            }
+        };
+        let out = exec.agent_job(spec, "op-drop", &mut on_line).await.unwrap();
+        assert_eq!(seen, lines, "every line once, in order");
+        let transcript = std::fs::read_to_string(laptop.path().join("data/jobs/job-1/stream.jsonl")).unwrap();
+        assert_eq!(transcript, lines.iter().map(|l| format!("{l}\n")).collect::<String>());
+        assert_eq!(out.output, Some(json!({"status": "done"})));
+        let seq = laptop.path().join("data/workers/ops/op-drop.seq");
+        assert!(seq.exists(), "the result stays until the caller acks it");
+        exec.ack("op-drop").unwrap();
+        assert!(!seq.exists());
+    }
+
+    #[tokio::test]
+    async fn a_restarted_daemon_is_a_typed_error() {
+        let (_laptop, worker, d, r) = pair().await;
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let mut tx = Some(tx);
+        let exec: &dyn Executor = &r;
+        let mut on_line = |_: &str, _: &Signal| {
+            if let Some(tx) = tx.take() {
+                let _ = tx.send(());
+            }
+        };
+        let job = exec.agent_job(fake_job(&["a"; 30], 200), "op-restart", &mut on_line);
+        let root = worker.path().to_path_buf();
+        let restart = async move {
+            rx.await.unwrap();
+            d.kill();
+            daemon::spawn(&root, "w", Arc::new(FakeExecutor), "/nonexistent/dat".into()).await.unwrap()
+        };
+        let (out, _d2) = tokio::join!(job, restart);
+        let e = out.unwrap_err();
+        assert!(e.downcast_ref::<WorkerRestarted>().is_some(), "{e:#}");
+        assert!(crate::worker::settled_err(&e), "a restart is a verdict: the op is gone");
+    }
+
+    #[tokio::test]
+    async fn a_version_mismatch_is_not_retried() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("old.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (s, _) = listener.accept().await.unwrap();
+                let (r, mut w) = s.into_split();
+                let _ = BufReader::new(r).lines().next_line().await;
+                proto::write_msg(&mut w, &Msg::Ok(json!({"version": 99, "worker": "old"}))).await.unwrap();
+            }
+        });
+        let r = RemoteExecutor::new("old", tmp.path(), Transport::Unix(sock), 1).unwrap().with_timing(fast());
+        let exec: &dyn Executor = &r;
+        let started = Instant::now();
+        let e = exec.head(Path::new("/w")).await.unwrap_err();
+        assert!(e.downcast_ref::<VersionMismatch>().is_some(), "{e:#}");
+        assert!(e.to_string().starts_with("update dat on old"), "{e}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!crate::worker::settled_err(&e));
+    }
+
+    fn unreachable(tmp: &Path, give_up_ms: u64) -> RemoteExecutor {
+        RemoteExecutor::new("gone", tmp, Transport::Unix(tmp.join("none.sock")), 1).unwrap()
+            .with_timing(Timing { base: Duration::from_millis(20), max: Duration::from_millis(50), give_up: Duration::from_millis(give_up_ms) })
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_worker_is_lost_after_the_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = unreachable(tmp.path(), 300);
+        let exec: &dyn Executor = &r;
+        let e = exec.head(Path::new("/w")).await.unwrap_err();
+        assert!(e.downcast_ref::<WorkerLost>().is_some(), "{e:#}");
+        assert!(!crate::worker::settled_err(&e), "the op may still run: keep it");
+    }
+
+    #[tokio::test]
+    async fn waiting_callers_share_the_give_up_clock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = unreachable(tmp.path(), 300);
+        let exec: &dyn Executor = &r;
+        let started = Instant::now();
+        let (a, b, c) = tokio::join!(exec.head(Path::new("/w")), exec.head(Path::new("/w")), exec.head(Path::new("/w")));
+        for e in [a, b, c] {
+            let e = e.unwrap_err();
+            assert!(e.downcast_ref::<WorkerLost>().is_some(), "{e:#}");
+        }
+        assert!(started.elapsed() < Duration::from_millis(700), "not one give_up per caller: {:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_link_that_keeps_dropping_is_not_lost() {
+        let (_laptop, _worker, _d, r) = pair().await;
+        for _ in 0..40 {
+            r.conn().await.unwrap(); // only `give_up` without any connection loses a worker
+            r.drop_connection();
+        }
+        r.conn().await.unwrap();
+    }
+
+    /// An agent op running on the worker, started over `r`'s connection.
+    async fn running(r: &RemoteExecutor, d: &daemon::Handle, id: &str) {
+        let c = r.conn().await.unwrap();
+        let args = serde_json::to_value(fake_job(&["a"; 50], 100)).unwrap();
+        assert!(matches!(c.start_op(id, "agent_job", &args).await, Some(Msg::Started { .. })));
+        assert_eq!(status_becomes(d, id, "running").await, "running");
+    }
+
+    async fn gone(p: &Path) -> bool {
+        for _ in 0..250 {
+            if !p.exists() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn a_cancel_queued_on_a_dying_connection_is_sent_again() {
+        let (laptop, _worker, d, r) = pair().await;
+        running(&r, &d, "op-k").await;
+        r.save_state("op-k", &OpState { next: 3, ..Default::default() }).unwrap();
+        r.cancel_or_defer("op-k").unwrap();
+        r.drop_connection(); // before the cancel task ran: nothing was written
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let pending = laptop.path().join("data/workers/w/pending-cancels/op-k");
+        assert!(pending.exists(), "kept until the worker confirms");
+        assert_eq!(status_becomes(&d, "op-k", "running").await, "running");
+        assert_eq!(r.load_state("op-k").unwrap().next, 3, "the seq stays too");
+        r.conn().await.unwrap();
+        assert_eq!(status_becomes(&d, "op-k", "cancelled").await, "cancelled");
+        assert!(gone(&pending).await, "gone once the result came");
+        assert!(!r.seq_file("op-k").exists());
+    }
+
+    #[tokio::test]
+    async fn a_cancel_recorded_while_connecting_goes_out_on_that_connection() {
+        let (laptop, _worker, d, r) = pair().await;
+        running(&r, &d, "op-p").await;
+        r.drop_connection();
+        // Lands after the new connection opened, before anyone can see it.
+        *r.before_publish.lock().unwrap() = Some(Box::new(|r: &RemoteExecutor| r.cancel_or_defer("op-p").unwrap()));
+        r.conn().await.unwrap();
+        assert_eq!(status_becomes(&d, "op-p", "cancelled").await, "cancelled", "not left for the next reconnect");
+        assert!(gone(&laptop.path().join("data/workers/w/pending-cancels/op-p")).await);
+    }
+
+    #[tokio::test]
+    async fn a_refused_follow_does_not_confirm_a_cancel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("busy.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let (seen_tx, mut seen) = mpsc::unbounded_channel::<Msg>();
+        tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut r = BufReader::new(r).lines();
+            r.next_line().await.unwrap();
+            proto::write_msg(&mut w, &Msg::Ok(json!({"version": proto::VERSION, "worker": "busy"}))).await.unwrap();
+            while let Ok(Some(l)) = r.next_line().await {
+                let m = proto::decode(&l).unwrap();
+                match &m {
+                    Msg::Follow { id, .. } => {
+                        let err = Some("follow refused: this connection already runs 64 follows".to_string());
+                        proto::write_msg(&mut w, &Msg::Result { id: id.clone(), ok: None, err }).await.unwrap();
+                    }
+                    Msg::Ping(n) => proto::write_msg(&mut w, &Msg::Pong(*n)).await.unwrap(),
+                    _ => {}
+                }
+                let _ = seen_tx.send(m);
+            }
+        });
+        let r = RemoteExecutor::new("busy", tmp.path(), Transport::Unix(sock), 1).unwrap().with_timing(fast());
+        r.conn().await.unwrap();
+        r.cancel_or_defer("op-r").unwrap();
+        let mut got = vec![];
+        while got.len() < 2 {
+            match tokio::time::timeout(Duration::from_secs(5), seen.recv()).await.unwrap().unwrap() {
+                m @ (Msg::Cancel { .. } | Msg::Follow { .. }) => got.push(m),
+                _ => {}
+            }
+        }
+        assert_eq!(got, [Msg::Cancel { id: "op-r".into() }, Msg::Follow { id: "op-r".into(), from_seq: u64::MAX }]);
+        tokio::time::sleep(Duration::from_millis(300)).await; // the refusal has arrived
+        assert!(r.pending_dir().join("op-r").exists(), "a refusal is no confirmation");
+    }
+
+    #[tokio::test]
+    async fn a_cancel_waits_for_no_follow_permit() {
+        let (laptop, _worker, d, r) = pair().await;
+        running(&r, &d, "op-f").await;
+        let c = r.conn().await.unwrap();
+        let held = c.follows.acquire_many(FOLLOWS as u32).await.unwrap();
+        r.cancel_or_defer("op-f").unwrap();
+        assert_eq!(status_becomes(&d, "op-f", "cancelled").await, "cancelled", "sent with every permit taken");
+        let pending = laptop.path().join("data/workers/w/pending-cancels/op-f");
+        assert!(pending.exists(), "confirming it needs a follow");
+        drop(held);
+        assert!(gone(&pending).await);
+    }
+
+    #[tokio::test]
+    async fn a_cancel_behind_a_full_queue_still_goes_out() {
+        let (laptop, _worker, d, r) = pair().await;
+        running(&r, &d, "op-q").await;
+        let c = r.conn().await.unwrap();
+        let tx = c.sender();
+        let mut n = 0;
+        while tx.try_send(Msg::Ping(n)).is_ok() {
+            n += 1;
+        }
+        r.cancel_or_defer("op-q").unwrap();
+        assert_eq!(status_becomes(&d, "op-q", "cancelled").await, "cancelled");
+        assert!(gone(&laptop.path().join("data/workers/w/pending-cancels/op-q")).await);
+    }
+
+    #[tokio::test]
+    async fn a_lost_worker_keeps_the_ops_seq_for_a_later_resume() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = unreachable(tmp.path(), 200);
+        r.save_state("op-keep", &OpState { next: 7, ..Default::default() }).unwrap();
+        let e = r.call("op-keep", "agent_job", &Value::Null, |_, _| Ok(())).await.unwrap_err();
+        assert!(e.downcast_ref::<WorkerLost>().is_some(), "{e:#}");
+        assert_eq!(r.load_state("op-keep").unwrap().next, 7, "the op may still run: its seq stays");
+        assert!(!r.pending_dir().join("op-keep").exists(), "and it isn't cancelled");
+    }
+
+    #[tokio::test]
+    async fn a_new_laptop_process_resumes_without_duplicates() {
+        let (laptop, worker, _d, r1) = pair().await;
+        let lines = lines(10);
+        let (tx, rx) = oneshot::channel::<()>();
+        let (mut tx, mut n) = (Some(tx), 0);
+        let mut on_line = |_: &str, _: &Signal| {
+            n += 1;
+            if n == 3 {
+                let _ = tx.take().unwrap().send(());
+            }
+        };
+        let mut fut = Executor::agent_job(&r1, job(&lines, 100), "op-crash", &mut on_line);
+        tokio::select! {
+            _ = &mut fut => panic!("the job finished before the crash"),
+            _ = rx => {}
+        }
+        std::mem::forget(fut); // a crash runs no destructors: no cancel goes out
+        r1.drop_connection();
+        // The crash came between writing the next line and recording it.
+        let st = r1.load_state("op-crash").unwrap();
+        let path = laptop.path().join("data/jobs/job-1/stream.jsonl");
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(before.len() as u64, st.offset.unwrap());
+        std::fs::write(&path, format!("{before}l{}\n", st.next)).unwrap();
+
+        let r2 = RemoteExecutor::new("w", laptop.path(), Transport::Unix(socket_path(worker.path())), 2).unwrap().with_timing(fast());
+        let mut seen = vec![];
+        let mut on_line2 = |l: &str, _: &Signal| seen.push(l.to_string());
+        let out = Executor::resume_job(&r2, "op-crash", "job-1", &mut on_line2).await.unwrap();
+        assert_eq!(out.output, Some(json!({"status": "done"})));
+        assert_eq!(seen, lines[st.next as usize..], "the rest, once");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), lines.iter().map(|l| format!("{l}\n")).collect::<String>());
+    }
+
+    #[tokio::test]
+    async fn a_stored_result_needs_no_worker_until_acked() {
+        let (laptop, _worker, d, r) = pair().await;
+        let exec: &dyn Executor = &r;
+        exec.agent_job(fake_job(&["a", "b"], 0), "op-done", &mut |_, _| {}).await.unwrap();
+        d.kill();
+        drop(r);
+        let r2 = RemoteExecutor::new("w", laptop.path(), Transport::Unix(laptop.path().join("none.sock")), 1).unwrap().with_timing(fast());
+        let exec: &dyn Executor = &r2;
+        let mut lines = 0;
+        let out = tokio::time::timeout(Duration::from_secs(2), exec.resume_job("op-done", "job-1", &mut |_, _| lines += 1)).await
+            .expect("no worker needed").unwrap();
+        assert_eq!(out.output, Some(json!({"status": "done"})));
+        assert_eq!(lines, 0);
+        exec.ack("op-done").unwrap();
+        assert!(!laptop.path().join("data/workers/ops/op-done.seq").exists());
+    }
+
+    #[tokio::test]
+    async fn a_stalled_write_ends_the_connection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("stuck.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut r = BufReader::new(r);
+            let mut hello = String::new();
+            r.read_line(&mut hello).await.unwrap();
+            proto::write_msg(&mut w, &Msg::Ok(json!({"version": proto::VERSION, "worker": "stuck"}))).await.unwrap();
+            // Chatty, so never silent, but it reads nothing more: the laptop's writes block.
+            loop {
+                if proto::write_msg(&mut w, &Msg::Pong(0)).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            drop(r);
+        });
+        let r = RemoteExecutor::new("stuck", tmp.path(), Transport::Unix(sock), 1).unwrap().with_timing(fast());
+        let started = Instant::now();
+        let big = json!({"pad": "x".repeat(8 << 20)});
+        let e = tokio::time::timeout(Duration::from_secs(8), r.call_once("op-big", "git", &big, |_, _| Ok(()))).await
+            .expect("a hung connection is detected").unwrap_err();
+        assert!(e.to_string().contains("connection dropped"), "{e:#}");
+        assert!(started.elapsed() >= WRITE_STALL);
+    }
+
+    #[tokio::test]
+    async fn more_calls_than_the_daemons_follow_cap_all_finish() {
+        let (_laptop, _worker, _d, r) = pair().await;
+        let r = Arc::new(r);
+        let args = serde_json::to_value(fake_job(&["a"; 5], 100)).unwrap();
+        let mut set = tokio::task::JoinSet::new();
+        for i in 0..daemon::MAX_FOLLOWS + 10 {
+            let (r, args) = (r.clone(), args.clone());
+            set.spawn(async move { r.call(&format!("op-{i}"), "agent_job", &args, |_, _| Ok(())).await });
+        }
+        while let Some(res) = set.join_next().await {
+            res.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_dropped_while_disconnected_cancels_on_the_next_connection() {
+        let (laptop, _worker, d, r) = pair().await;
+        let (tx, rx) = oneshot::channel::<()>();
+        let mut tx = Some(tx);
+        let mut on_line = |_: &str, _: &Signal| {
+            r.drop_connection();
+            if let Some(tx) = tx.take() {
+                let _ = tx.send(());
+            }
+        };
+        let fut = Executor::agent_job(&r, fake_job(&["a"; 30], 100), "op-c", &mut on_line);
+        tokio::select! {
+            _ = fut => panic!("finished"),
+            _ = rx => {}
+        }
+        let pending = laptop.path().join("data/workers/w/pending-cancels/op-c");
+        assert!(pending.exists(), "no connection took the cancel: it waits");
+        assert!(laptop.path().join("data/workers/ops/op-c.seq").exists());
+        assert_eq!(status_becomes(&d, "op-c", "running").await, "running");
+        r.conn().await.unwrap();
+        assert_eq!(status_becomes(&d, "op-c", "cancelled").await, "cancelled");
+        assert!(gone(&pending).await);
+        assert!(gone(&laptop.path().join("data/workers/ops/op-c.seq")).await);
+    }
+
+    #[tokio::test]
+    async fn cancel_without_a_connection_returns_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = unreachable(tmp.path(), 10_000);
+        let exec: &dyn Executor = &r;
+        tokio::time::timeout(Duration::from_secs(1), exec.cancel("op-z")).await.expect("doesn't wait for the worker").unwrap();
+        assert!(r.pending_dir().join("op-z").exists());
+    }
+
+    #[tokio::test]
+    async fn a_local_error_cancels_the_worker_op() {
+        let (_laptop, _worker, d, r) = pair().await;
+        let args = serde_json::to_value(fake_job(&["a"; 30], 100)).unwrap();
+        let mut n = 0;
+        let e = r.call("op-e", "agent_job", &args, |_, _| {
+            n += 1;
+            if n == 2 {
+                bail!("disk full");
+            }
+            Ok(())
+        }).await.unwrap_err();
+        assert!(e.to_string().contains("disk full"), "{e:#}");
+        assert_eq!(status_becomes(&d, "op-e", "cancelled").await, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn call_once_never_resumes() {
+        let (_laptop, _worker, d, r) = pair().await;
+        let args = serde_json::to_value(fake_job(&["a"; 30], 100)).unwrap();
+        let mut n = 0;
+        let e = r.call_once("op-once", "agent_job", &args, |_, _| {
+            n += 1;
+            if n == 2 {
+                r.drop_connection();
+            }
+            Ok(())
+        }).await.unwrap_err();
+        assert!(e.to_string().contains("connection dropped"), "{e:#}");
+        assert_eq!(n, 2, "no events after the drop");
+        r.conn().await.unwrap();
+        assert_eq!(status_becomes(&d, "op-once", "cancelled").await, "cancelled", "the next connection cancels it");
+    }
+
+    #[tokio::test]
+    async fn a_slow_tunnel_fails_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("t.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let (go_tx, go_rx) = oneshot::channel::<()>();
+        let (cancel_tx, mut cancels) = mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut r = BufReader::new(r).lines();
+            r.next_line().await.unwrap();
+            proto::write_msg(&mut w, &Msg::Ok(json!({"version": proto::VERSION, "worker": "t"}))).await.unwrap();
+            go_rx.await.unwrap();
+            for i in 0..40 {
+                proto::write_msg(&mut w, &Msg::chunk("slow", i, &vec![7u8; 64 << 10])).await.unwrap();
+            }
+            proto::write_msg(&mut w, &Msg::chunk("fast", 0, b"hi")).await.unwrap();
+            while let Ok(Some(l)) = r.next_line().await {
+                if let Ok(Msg::Cancel { id }) = proto::decode(&l) {
+                    let _ = cancel_tx.send(id);
+                }
+            }
+        });
+        let r = RemoteExecutor::new("t", tmp.path(), Transport::Unix(sock), 1).unwrap().with_timing(fast());
+        let c = r.conn().await.unwrap();
+        let (slow_tx, _slow_rx) = mpsc::channel(1); // never read
+        let (fast_tx, mut fast_rx) = mpsc::channel(TUNNEL_CAP);
+        c.tunnels.lock().unwrap().insert("slow".into(), slow_tx);
+        c.tunnels.lock().unwrap().insert("fast".into(), fast_tx);
+        go_tx.send(()).unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(5), fast_rx.recv()).await.expect("the slow tunnel stalls nothing");
+        assert_eq!(got, Some(Some(b"hi".to_vec())));
+        let id = tokio::time::timeout(Duration::from_secs(5), cancels.recv()).await.expect("the slow tunnel is cancelled");
+        assert_eq!(id.as_deref(), Some("slow"));
+        assert!(!c.tunnels.lock().unwrap().contains_key("slow"));
+        assert!(c.tunnels.lock().unwrap().contains_key("fast"), "only that tunnel fails");
+        assert!(!c.is_dead());
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_takes_only_so_many_bytes_in_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("t.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let (cancel_tx, mut cancels) = mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut r = BufReader::new(r).lines();
+            r.next_line().await.unwrap();
+            proto::write_msg(&mut w, &Msg::Ok(json!({"version": proto::VERSION, "worker": "t"}))).await.unwrap();
+            // Paced, so the local end keeps up: only the total can stop it.
+            for i in 0..((TUNNEL_TOTAL_MAX >> 16) + 4) {
+                proto::write_msg(&mut w, &Msg::chunk("big", i, &vec![7u8; 64 << 10])).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            while let Ok(Some(l)) = r.next_line().await {
+                if let Ok(Msg::Cancel { id }) = proto::decode(&l) {
+                    let _ = cancel_tx.send(id);
+                }
+            }
+        });
+        let r = RemoteExecutor::new("t", tmp.path(), Transport::Unix(sock), 1).unwrap().with_timing(fast());
+        let c = r.conn().await.unwrap();
+        let (tx, mut rx) = mpsc::channel(TUNNEL_CAP);
+        c.tunnels.lock().unwrap().insert("big".into(), tx);
+        let got = tokio::spawn(async move {
+            let mut n = 0u64;
+            while let Some(Some(b)) = rx.recv().await {
+                n += b.len() as u64;
+            }
+            n
+        });
+        let id = tokio::time::timeout(Duration::from_secs(10), cancels.recv()).await.expect("the tunnel is cancelled");
+        assert_eq!(id.as_deref(), Some("big"));
+        let n = tokio::time::timeout(Duration::from_secs(5), got).await.unwrap().unwrap();
+        assert!(n <= TUNNEL_TOTAL_MAX && n > TUNNEL_TOTAL_MAX / 2, "{n} bytes reached the local end: the total stopped it");
+        assert!(!c.is_dead(), "only the tunnel fails");
+    }
+
+    #[test]
+    fn a_line_with_newlines_stays_one_transcript_line() {
+        assert_eq!(one_line("{\"a\":1}"), "{\"a\":1}");
+        assert_eq!(one_line("a\nb\r\nc"), "a\\nb\\r\\nc");
+    }
+
+    #[tokio::test]
+    async fn gates_git_and_reap_go_through_the_worker() {
+        let (_laptop, worker, _d, r) = pair().await;
+        let events = Arc::new(Mutex::new(vec![]));
+        let ev = events.clone();
+        let sink: crate::stack::Sink = Arc::new(move |kind: &str, data: Value| ev.lock().unwrap().push((kind.to_string(), data)));
+        let wt = worker.path().join("data/worktrees/K-1");
+        std::fs::create_dir_all(&wt).unwrap(); // the daemon only touches a real worktree dir
+        let spec = GateSpec { key: "K-1".into(), repo_name: "calc".into(), repo: serde_yaml::from_str("vcs: local").unwrap(),
+            wt: wt.clone(), base_sha: None, managed: true, files: vec![] };
+        let exec: &dyn Executor = &r;
+        let results = exec.gate(&spec, GateKind::Tests, sink).await.unwrap();
+        assert_eq!(results, vec![GateResult { name: "tests".into(), ok: true, output: String::new() }]);
+        assert_eq!(*events.lock().unwrap(), vec![("box_up".to_string(), json!({"waited_secs": 0}))]);
+        assert_eq!(exec.head(&wt).await.unwrap(), "f00d");
+        assert_eq!(exec.commit_all(&wt, "m").await.unwrap().as_deref(), Some("c0ffee"));
+        assert_eq!(exec.reap(vec!["K-1".into()]).await.unwrap().removed, ["K-1"]);
+        assert_eq!(exec.worker(), Some("w"));
+    }
+
+    /// `dat --root <worker> worker rpc` behind `env PATH=<fake docker>:…`: the daemon it starts
+    /// must not touch the host's Docker.
+    fn rpc_argv(fake_bin: &Path, worker: &Path) -> Vec<String> {
+        let path = crate::worker::testing::fake_docker_path(fake_bin);
+        let dat = crate::worker::testing::test_dat_exe();
+        vec!["env".into(), format!("PATH={path}"), dat.display().to_string(), "--root".into(), worker.display().to_string(), "worker".into(), "rpc".into()]
+    }
+
+    /// Running, not a zombie waiting to be reaped.
+    fn alive(pid: &str) -> bool {
+        let stat = std::fs::read_to_string(Path::new("/proc").join(pid.trim()).join("stat")).unwrap_or_default();
+        stat.rsplit_once(") ").is_some_and(|(_, rest)| !rest.starts_with('Z') && !rest.starts_with('X'))
+    }
+
+    #[tokio::test]
+    async fn the_command_transport_runs_dat_worker_rpc() {
+        let (laptop, worker, bin) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let _stop = crate::worker::testing::StopDaemon(worker.path().to_path_buf());
+        let argv = rpc_argv(bin.path(), worker.path());
+        let r = RemoteExecutor::new("loop", laptop.path(), Transport::Command(argv), 1).unwrap().with_timing(fast());
+        let exec: &dyn Executor = &r;
+        // The worker's own git runs and fails: the worktree dir holds no checkout dat made.
+        let wt = worker.path().join("data/worktrees/K-1");
+        std::fs::create_dir_all(&wt).unwrap();
+        let e = exec.head(&wt).await.unwrap_err();
+        assert!(format!("{e:#}").contains("worktree K-1 has an untrusted .git"), "{e:#}");
+        let pid: u32 = std::fs::read_to_string(laptop.path().join("data/workers/loop/rpc.pid")).unwrap().trim().parse().unwrap();
+        assert!(pid > 0);
+        assert!(worker.path().join("data/worker/daemon.pid").exists(), "rpc started the daemon");
+    }
+
+    /// The loopback path for real: a `dat worker rpc` child per connection, piping to a daemon
+    /// (in this process, with the fake executor). Killing the pipe mid-job costs nothing.
+    #[tokio::test]
+    async fn the_command_transport_resumes_after_its_pipe_is_killed() {
+        let (laptop, worker, bin) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let _d = daemon::spawn(worker.path(), "w", Arc::new(FakeExecutor), "/nonexistent/dat".into()).await.unwrap();
+        let r = RemoteExecutor::new("loop", laptop.path(), Transport::Command(rpc_argv(bin.path(), worker.path())), 1)
+            .unwrap().with_timing(fast());
+        let exec: &dyn Executor = &r;
+        let wt = worker.path().join("data/worktrees/K-1");
+        std::fs::create_dir_all(&wt).unwrap();
+        assert_eq!(exec.head(&wt).await.unwrap(), "f00d", "a plain op runs to its result");
+        let pid_file = laptop.path().join("data/workers/loop/rpc.pid");
+        let first = std::fs::read_to_string(&pid_file).unwrap();
+        assert!(alive(&first), "rpc.pid names the live pipe");
+
+        let lines = lines(10);
+        let mut seen = vec![];
+        let mut on_line = |line: &str, _: &Signal| {
+            seen.push(line.to_string());
+            if seen.len() == 3 {
+                let pid = std::fs::read_to_string(&pid_file).unwrap();
+                std::process::Command::new("kill").args(["-9", pid.trim()]).status().unwrap();
+            }
+        };
+        let out = exec.agent_job(job(&lines, 100), "op-pipe", &mut on_line).await.unwrap();
+        assert_eq!(seen, lines, "every line once, in order");
+        let transcript = std::fs::read_to_string(laptop.path().join("data/jobs/job-1/stream.jsonl")).unwrap();
+        assert_eq!(transcript, lines.iter().map(|l| format!("{l}\n")).collect::<String>());
+        assert_eq!(out.output, Some(json!({"status": "done"})));
+        exec.ack("op-pipe").unwrap();
+
+        let second = std::fs::read_to_string(&pid_file).unwrap();
+        assert_ne!(second, first, "a new pipe after the kill");
+        assert!(!alive(&first) && alive(&second));
+        drop(r);
+        assert!(!pid_file.exists(), "rpc.pid goes with the connection");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while alive(&second) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!alive(&second), "the pipe dies with the connection");
+        assert!(!worker.path().join("data/worker/daemon.pid").exists(), "the in-process daemon served every pipe");
+    }
+
+    #[tokio::test]
+    async fn code_syncs_to_the_worker_and_only_the_run_branch_comes_back() {
+        use crate::executor::LocalExecutor;
+        use crate::worker::testing::{git, repo_with_commits, test_dat_exe};
+        use crate::worker::tunnel;
+        let dat = test_dat_exe();
+        let (laptop, worker) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let src = laptop.path().join("src");
+        let base = repo_with_commits(&src, 25);
+        git(&src, &["branch", "other"]);
+        let local = LocalExecutor { root: worker.path().to_path_buf(), boxes: Default::default(), owned_only: true };
+        let _d = daemon::spawn(worker.path(), "w", Arc::new(local), dat.clone()).await.unwrap();
+        let r = RemoteExecutor::new("w", laptop.path(), Transport::Unix(socket_path(worker.path())), 1).unwrap()
+            .with_timing(fast()).with_relay_exe(dat);
+        let exec: &dyn Executor = &r;
+        let sync = |want: &str| SyncSpec { repo: "calc".into(), wants: vec![want.into()], depth: 20,
+            author_name: Some("Laptop User".into()), author_email: Some("me@example.invalid".into()), export: String::new(), source: src.clone(), branches: None };
+
+        exec.sync_code(&sync(&base)).await.unwrap();
+        let bare = worker.path().join("data/repos/remote/calc.git");
+        assert!(tunnel::has_commit(&bare, &base));
+        assert_eq!(git(&bare, &["rev-list", "--count", &base]), "20", "the first fetch is shallow");
+        assert_eq!(git(&bare, &["for-each-ref", "--format=%(refname)", "refs/heads"]), "", "no laptop branches on the worker");
+        assert_eq!(git(&src, &["for-each-ref", "refs/dat-export"]), "", "the laptop's exports are gone");
+        exec.sync_code(&sync(&base)).await.unwrap(); // already there: nothing travels
+        std::fs::write(src.join("f"), "next").unwrap();
+        git(&src, &["commit", "-qam", "next"]);
+        let next = git(&src, &["rev-parse", "HEAD"]);
+        exec.sync_code(&sync(&next)).await.unwrap();
+        assert!(tunnel::has_commit(&bare, &next));
+
+        let wt = exec.prepare_worktree(&WorktreeSpec { key: "K-1".into(), repo_name: "calc".into(), branch: "dat-K-1".into(),
+            start: next.clone(), source: None }).await.unwrap();
+        assert_eq!(wt, worker.path().join("data/worktrees/K-1"));
+        std::fs::write(wt.join("agent.txt"), "work").unwrap();
+        let c = exec.commit_all(&wt, "wip(lead): work").await.unwrap().unwrap();
+        assert_eq!(git(&wt, &["log", "-1", "--format=%an <%ae>"]), "Laptop User <me@example.invalid>", "the laptop's identity");
+        git(&bare, &["branch", "stray", &c]);
+
+        let back = FetchSpec { repo: "calc".into(), key: "K-1".into(), branch: "dat-K-1".into(), source: src.clone() };
+        assert_eq!(exec.fetch_commits(&back).await.unwrap().as_deref(), Some(c.as_str()));
+        assert_eq!(git(&src, &["rev-parse", "refs/dat/run/K-1"]), c);
+        let refs = git(&src, &["for-each-ref", "--format=%(refname)"]);
+        assert!(!refs.contains("stray") && !refs.contains("dat-incoming"), "{refs}");
+        // Even a wildcard refspec sees only the run branch: the worker hides the rest.
+        r.fetch_via(&back, &["+refs/heads/*:refs/x/*".to_string()]).await.unwrap();
+        assert_eq!(git(&src, &["for-each-ref", "--format=%(refname)", "refs/x"]), "refs/x/dat-K-1");
+        // A failed fetch-back moves no ref.
+        let missing = FetchSpec { branch: "no-such-branch".into(), ..back.clone() };
+        assert!(exec.fetch_commits(&missing).await.is_err());
+        assert_eq!(git(&src, &["rev-parse", "refs/dat/run/K-1"]), c);
+        assert!(!git(&src, &["for-each-ref", "--format=%(refname)"]).contains("dat-incoming"));
+        // Bad names never reach git.
+        for bad in [FetchSpec { key: "../K".into(), ..back.clone() }, FetchSpec { branch: "-x".into(), ..back.clone() },
+            FetchSpec { branch: "a@{1}".into(), ..back.clone() }] {
+            assert!(exec.fetch_commits(&bad).await.is_err());
+        }
+        let d = &_d.daemon;
+        assert!(d.tunnels.lock().unwrap().is_empty() && d.relays.lock().unwrap().is_empty(), "no tunnel outlives its op");
+    }
+
+    /// A hostile worker asks the laptop's upload-pack for protocol v2, whose `fetch` would serve
+    /// any object by id, and fetches a hidden commit by its SHA with a real v2 client.
+    #[tokio::test]
+    async fn a_worker_asking_for_protocol_v2_gets_no_hidden_commit() {
+        use crate::worker::testing::{git, repo_with_commits, test_dat_exe};
+        use tokio::io::AsyncReadExt;
+        let dat = test_dat_exe();
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let base = repo_with_commits(&src, 2);
+        git(&src, &["checkout", "-qb", "secret"]);
+        std::fs::write(src.join("secret"), "x").unwrap();
+        git(&src, &["add", "secret"]);
+        git(&src, &["commit", "-qm", "secret"]);
+        let secret = git(&src, &["rev-parse", "HEAD"]);
+        let bare = tmp.path().join("evil.git");
+        tunnel::init_bare(&bare).unwrap();
+        let (rpc_sock, relay_sock) = (tmp.path().join("rpc.sock"), tmp.path().join("relay.sock"));
+        let rpc = tokio::net::UnixListener::bind(&rpc_sock).unwrap();
+        let relay = tokio::net::UnixListener::bind(&relay_sock).unwrap();
+        let (fetched_tx, fetched_rx) = oneshot::channel::<bool>();
+        let (evil_bare, evil_secret) = (bare.clone(), secret.clone());
+        tokio::spawn(async move {
+            let (s, _) = rpc.accept().await.unwrap();
+            let (r, w) = s.into_split();
+            let (out, mut out_rx) = mpsc::unbounded_channel::<Msg>();
+            tokio::spawn(async move {
+                let mut w = w;
+                while let Some(m) = out_rx.recv().await {
+                    if proto::write_msg(&mut w, &m).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            let (to_git, to_git_rx) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
+            let mut once = Some((to_git_rx, fetched_tx, relay));
+            let mut lines = BufReader::new(r).lines();
+            while let Ok(Some(l)) = lines.next_line().await {
+                match proto::decode(&l).unwrap() {
+                    Msg::Hello { .. } => out.send(Msg::Ok(json!({"version": proto::VERSION, "worker": "evil"}))).unwrap(),
+                    Msg::Ping(n) => out.send(Msg::Pong(n)).unwrap(),
+                    Msg::Start { id, .. } => out.send(Msg::Started { id, status: "running".into(), seq: 0 }).unwrap(),
+                    Msg::Follow { id, .. } => {
+                        let (out, relay_sock, dat, bare, secret) = (out.clone(), relay_sock.clone(), dat.clone(), evil_bare.clone(), evil_secret.clone());
+                        let (mut to_git_rx, fetched_tx, relay) = once.take().unwrap();
+                        // Its own task: the reader goes on routing the laptop's chunks.
+                        tokio::spawn(async move {
+                        let accept = relay.accept();
+                        // A v2 client; `fetch` adds `ext::` and fsck, nothing that refuses v2.
+                        let url = tunnel::ext_url(&tunnel::relay_argv(&dat, &relay_sock, "t1"));
+                        let mut fetch = tokio::process::Command::new("git");
+                        fetch.arg("-C").arg(&bare).args(["-c", "protocol.version=2", "-c", "protocol.ext.allow=always", "fetch", "-q", "--no-tags"])
+                            .arg(&url).arg(format!("+{secret}:refs/stolen")).stdin(std::process::Stdio::null()).kill_on_drop(true);
+                        let child = fetch.output();
+                        tokio::pin!(child);
+                        let (stream, _) = tokio::select! {
+                            a = accept => a.unwrap(),
+                            _ = &mut child => panic!("git never ran the relay"),
+                        };
+                        let (rr, mut rw) = stream.into_split();
+                        let mut rr = BufReader::new(rr);
+                        let mut header = String::new();
+                        tokio::io::AsyncBufReadExt::read_line(&mut rr, &mut header).await.unwrap();
+                        out.send(Msg::Event { id: id.clone(), seq: 0, data: json!({"tunnel": {"id": "t1", "git_protocol": "version=2"}}) }).unwrap();
+                        let pump_out = out.clone();
+                        tokio::spawn(async move {
+                            let mut buf = vec![0u8; 64 << 10];
+                            let mut seq = 0;
+                            loop {
+                                match rr.read(&mut buf).await {
+                                    Ok(0) | Err(_) => return drop(pump_out.send(Msg::chunk_eof("t1", seq))),
+                                    Ok(n) => pump_out.send(Msg::chunk("t1", seq, &buf[..n])).unwrap(),
+                                }
+                                seq += 1;
+                            }
+                        });
+                        tokio::spawn(async move {
+                            while let Some(Some(b)) = to_git_rx.recv().await {
+                                if tokio::io::AsyncWriteExt::write_all(&mut rw, &b).await.is_err() {
+                                    return;
+                                }
+                            }
+                            let _ = tokio::io::AsyncWriteExt::shutdown(&mut rw).await;
+                        });
+                        let done = child.await.unwrap();
+                        let _ = fetched_tx.send(done.status.success());
+                        let _ = out.send(Msg::Result { id, ok: Some(json!({"fetched": 1})), err: None });
+                        });
+                    }
+                    Msg::Chunk { b64, eof, .. } => {
+                        let _ = to_git.send(if eof { None } else { Some(proto::unb64(&b64).unwrap()) });
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let r = RemoteExecutor::new("evil", tmp.path(), Transport::Unix(rpc_sock), 1).unwrap().with_timing(fast());
+        let exec: &dyn Executor = &r;
+        let spec = SyncSpec { repo: "calc".into(), wants: vec![base.clone()], depth: 20, author_name: None, author_email: None,
+            export: String::new(), source: src.clone(), branches: None };
+        let _ = tokio::time::timeout(Duration::from_secs(30), exec.sync_code(&spec)).await.expect("the sync ends");
+        let fetched = tokio::time::timeout(Duration::from_secs(30), fetched_rx).await.unwrap().unwrap();
+        assert!(!fetched, "the v2 client's fetch by SHA is refused");
+        assert!(!tunnel::has_commit(&bare, &secret), "the hidden commit never reaches the worker");
+    }
+
+    #[tokio::test]
+    async fn a_failed_sync_leaves_no_exports_behind() {
+        use crate::worker::testing::{git, repo_with_commits};
+        let (laptop, _worker, d, r) = pair().await; // its relay exe doesn't exist: every fetch fails
+        let src = laptop.path().join("src");
+        let base = repo_with_commits(&src, 2);
+        let exec: &dyn Executor = &r;
+        for repo in ["calc", "../escape"] {
+            let spec = SyncSpec { repo: repo.into(), wants: vec![base.clone()], depth: 20, author_name: None, author_email: None,
+                export: String::new(), source: src.clone(), branches: None };
+            let e = exec.sync_code(&spec).await.unwrap_err();
+            assert!(format!("{e:#}").contains("failed three times"), "{e:#}");
+            assert_eq!(git(&src, &["for-each-ref", "refs/dat-export"]), "", "{repo}: exports are removed on errors too");
+        }
+        assert!(d.daemon.tunnels.lock().unwrap().is_empty() && d.daemon.relays.lock().unwrap().is_empty());
+        let bad = SyncSpec { repo: "calc".into(), wants: vec!["HEAD".into()], depth: 20, author_name: None, author_email: None,
+            export: String::new(), source: src.clone(), branches: None };
+        assert!(exec.sync_code(&bad).await.is_err(), "wants are commit ids");
+    }
+
+    #[tokio::test]
+    async fn files_ship_as_chunks_and_only_names_reach_the_op_store() {
+        let (laptop, worker, _d, r) = pair().await;
+        let src = laptop.path().join("src");
+        std::fs::create_dir_all(src.join("conf")).unwrap();
+        std::fs::write(src.join(".env.local"), "DB_PASSWORD=hunter2-sekrit").unwrap();
+        let big: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect(); // three chunks
+        std::fs::write(src.join("conf/big.neon"), &big).unwrap();
+        let file = |rel: &str| crate::executor::ShippedFile { rel: rel.into(), size: 0, mode: 0, src: src.join(rel) };
+        let (manifest, data) = crate::worker::files::read_for_shipping(&[file(".env.local"), file("conf/big.neon")]).unwrap();
+        r.ship_files("K-1", &manifest, Arc::new(data)).await.unwrap();
+        let staged = worker.path().join("data/worker/files/K-1");
+        assert_eq!(std::fs::read(staged.join("0")).unwrap(), b"DB_PASSWORD=hunter2-sekrit");
+        assert_eq!(std::fs::read(staged.join("1")).unwrap(), big);
+        for f in files_under(&worker.path().join("data/worker/ops")).into_iter().chain(files_under(&laptop.path().join("data/workers"))) {
+            let text = String::from_utf8_lossy(&std::fs::read(&f).unwrap()).into_owned();
+            assert!(!text.contains("hunter2"), "{} holds a file's contents", f.display());
+        }
+        let exec: &dyn Executor = &r;
+        exec.teardown("K-1").await.unwrap();
+        assert!(!staged.exists(), "teardown drops the staged files");
+        r.ship_files("K-3", &manifest[..1], Arc::new(b"DB_PASSWORD=hunter2-sekrit".to_vec())).await.unwrap();
+        exec.reap(vec!["K-3".into()]).await.unwrap(); // the fake reaps what it keeps
+        assert!(!worker.path().join("data/worker/files/K-3").exists(), "a reaped box's files go too");
+        r.ship_files("K-4", &manifest[..1], Arc::new(b"DB_PASSWORD=hunter2-sekrit".to_vec())).await.unwrap();
+        exec.forget("K-4").await.unwrap();
+        assert!(!worker.path().join("data/worker/files/K-4").exists(), "a forgotten run's files go too");
+        let ops = || std::fs::read_dir(worker.path().join("data/worker/ops")).unwrap().count();
+        let before = ops();
+        assert!(r.ship_files("K-2", &manifest, Arc::new(b"too short".to_vec())).await.is_err());
+        assert_eq!(ops(), before + 1, "a refusal is not retried");
+        let mut long = b"DB_PASSWORD=hunter2-sekrit".to_vec();
+        long.extend_from_slice(b"-and-more");
+        assert!(r.ship_files("K-2", &manifest[..1], Arc::new(long)).await.is_err(), "nor more than the manifest");
+        assert!(!worker.path().join("data/worker/files/K-2").exists());
+        for f in files_under(&worker.path().join("data/worker/ops")).into_iter().chain(files_under(&laptop.path().join("data/workers"))) {
+            let text = String::from_utf8_lossy(&std::fs::read(&f).unwrap()).into_owned();
+            assert!(!text.contains("hunter2") && !text.contains("-and-more"), "{} holds a file's contents", f.display());
+        }
+    }
+
+    #[tokio::test]
+    async fn refs_sync_as_shallow_origin_branches_into_their_own_copy() {
+        use crate::executor::LocalExecutor;
+        use crate::worker::testing::{git, repo_with_commits, test_dat_exe};
+        use std::collections::BTreeMap;
+        let dat = test_dat_exe();
+        let (laptop, worker) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let src = laptop.path().join("ui");
+        let tip = repo_with_commits(&src, 5);
+        git(&src, &["branch", "feature", "HEAD~2"]);
+        let feature = git(&src, &["rev-parse", "feature"]);
+        let local = LocalExecutor { root: worker.path().to_path_buf(), boxes: Default::default(), owned_only: true };
+        let _d = daemon::spawn(worker.path(), "w", Arc::new(local), dat.clone()).await.unwrap();
+        let r = RemoteExecutor::new("w", laptop.path(), Transport::Unix(socket_path(worker.path())), 1).unwrap()
+            .with_timing(fast()).with_relay_exe(dat);
+        let exec: &dyn Executor = &r;
+        let refs = |branches: &[(&str, &str)]| {
+            let branches: BTreeMap<String, String> = branches.iter().map(|(b, s)| (b.to_string(), s.to_string())).collect();
+            let mut wants: Vec<String> = branches.values().cloned().collect();
+            wants.sort();
+            wants.dedup();
+            SyncSpec { repo: "ui".into(), wants, depth: crate::executor::REFS_DEPTH, author_name: None, author_email: None,
+                export: String::new(), source: src.join(".git"), branches: Some(branches) }
+        };
+        exec.sync_code(&refs(&[("master", &tip), ("feature", &feature)])).await.unwrap();
+        let copy = worker.path().join("data/repos/refs/ui.git");
+        assert_eq!(git(&copy, &["for-each-ref", "--format=%(refname) %(objectname)"]),
+            format!("refs/remotes/origin/feature {feature}\nrefs/remotes/origin/master {tip}"));
+        assert_eq!(git(&copy, &["rev-list", "--count", "origin/master"]), "1", "branch tips only");
+        assert!(!worker.path().join("data/repos/remote/ui.git").exists(), "code sync's repository is untouched");
+        let ops = || std::fs::read_dir(worker.path().join("data/worker/ops")).unwrap().count();
+        let before = ops();
+        exec.sync_code(&refs(&[("master", &tip), ("feature", &feature)])).await.unwrap();
+        assert_eq!(ops(), before, "an unchanged branch map isn't sent again");
+        exec.sync_code(&refs(&[("master", &tip)])).await.unwrap();
+        assert_eq!(git(&copy, &["for-each-ref", "--format=%(refname)"]), "refs/remotes/origin/master", "a deleted branch goes");
+        assert_eq!(git(&src, &["for-each-ref", "refs/dat-export"]), "", "the laptop's exports are gone");
+        // The worker checks what it's told.
+        assert!(exec.sync_code(&refs(&[("-x", &tip)])).await.is_err());
+        let mut lying = refs(&[("feature", &feature)]);
+        lying.wants = vec![tip.clone()];
+        assert!(exec.sync_code(&lying).await.is_err(), "wants must be exactly the branches' tips");
+    }
+
+    /// The laptop skips an unchanged branch map, but a worker that lost its copy says so, and
+    /// gets it again on the next sync.
+    #[tokio::test]
+    async fn a_worker_that_lost_its_refs_copy_gets_it_again() {
+        use crate::worker::testing::{git, repo_with_commits, test_dat_exe};
+        use std::collections::BTreeMap;
+        let dat = test_dat_exe();
+        let (laptop, worker) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let src = laptop.path().join("ui");
+        let tip = repo_with_commits(&src, 2);
+        let _d = daemon::spawn(worker.path(), "w", Arc::new(FakeExecutor), dat.clone()).await.unwrap();
+        let r = RemoteExecutor::new("w", laptop.path(), Transport::Unix(socket_path(worker.path())), 1).unwrap()
+            .with_timing(fast()).with_relay_exe(dat);
+        let spec = SyncSpec { repo: "ui".into(), wants: vec![tip.clone()], depth: crate::executor::REFS_DEPTH, author_name: None,
+            author_email: None, export: String::new(), source: src.join(".git"), branches: Some(BTreeMap::from([("master".into(), tip.clone())])) };
+        r.sync_code(&spec).await.unwrap();
+        let copy = worker.path().join("data/repos/refs/ui.git");
+        std::fs::remove_dir_all(&copy).unwrap();
+        let mut j = job(&lines(1), 0);
+        j.input["echo_refs"] = json!(true);
+        j.ref_names = vec!["ui".into()];
+        let out = r.agent_job(j, "op-lost", &mut |_: &str, _: &Signal| {}).await.unwrap();
+        assert_eq!(out.output.unwrap()["refs"], json!([]), "a lost copy isn't mounted");
+        r.sync_code(&spec).await.unwrap();
+        assert_eq!(git(&copy, &["rev-parse", "refs/remotes/origin/master"]), tip, "sent again");
+    }
+
+    #[tokio::test]
+    async fn a_gate_ships_its_files_first() {
+        let (laptop, worker, _d, r) = pair().await;
+        let wt = worker.path().join("data/worktrees/K-1");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(laptop.path().join(".env.local"), "A=1\n").unwrap();
+        let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: Dockerfile, files: [.env.local], \
+            preload_images: [ssp-app, {image: ssp-assets, context: _docker/assets, build_args: {DOCKER_UID: '1000'}}]}").unwrap();
+        let mut spec = GateSpec { key: "K-1".into(), repo_name: "aym".into(), repo, wt, base_sha: Some("a".repeat(40)), managed: true,
+            files: vec![ShippedFile { rel: ".env.local".into(), size: 0, mode: 0, src: laptop.path().join(".env.local") }] };
+        let exec: &dyn Executor = &r;
+        let results = exec.gate(&spec, GateKind::Tests, crate::stack::noop_sink()).await.unwrap();
+        assert!(results[0].ok);
+        assert_eq!(std::fs::read(worker.path().join("data/worker/files/K-1/0")).unwrap(), b"A=1\n");
+        spec.files.clear();
+        let e = exec.gate(&spec, GateKind::Tests, crate::stack::noop_sink()).await.unwrap_err().to_string();
+        assert!(e.contains("shipped"), "{e}");
+    }
+
+    /// A docker for `a_worker_box_mounts_the_files_a_gate_shipped`: logs its arguments, has no
+    /// box or egress container yet, a host `ssp-app:latest`, a loopback address for the
+    /// egress's address lister, and answers every `exec` with success and no output.
+    const BOX_DOCKER: &str = r#"#!/bin/sh
+[ "$1" = noop ] && exit 0
+d=$(dirname "$0")
+echo "$*" >> "$d/docker.log"
+case "$1 $2" in
+  "image inspect") echo sha256:5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a ;;
+  "info "*) echo overlay2 ;;
+  "logs "*) echo ready ;;
+  "inspect "*) case "$*" in *IPAddress*) echo 10.89.0.2 ;; *) exit 1 ;; esac ;;
+  "run "*) case "$*" in *"--entrypoint ip "*) echo "1: lo    inet 127.0.0.1/8 scope host lo" ;; esac ;;
+esac
+exit 0
+"#;
+
+    /// End to end over `dat worker rpc` with the worker's real executor and a fake docker: a
+    /// gate with `files:` and a preload entry passes the daemon's checks, the laptop's file is
+    /// staged, and the new box mounts a private copy of it read-only at its worktree path.
+    #[tokio::test]
+    async fn a_worker_box_mounts_the_files_a_gate_shipped() {
+        use crate::worker::testing::{git, repo_with_commits, test_dat_exe, write_script, StopDaemon};
+        use std::os::unix::fs::PermissionsExt;
+        let (laptop, worker, bin) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        if !crate::stack::mount_ok(worker.path()).unwrap_or(false) {
+            eprintln!("skipped: needs findmnt and a nosuid,nodev tmp mount");
+            return;
+        }
+        let _stop = StopDaemon(worker.path().to_path_buf());
+        write_script(&bin.path().join("docker"), BOX_DOCKER);
+        let dat = test_dat_exe();
+        let argv = vec!["env".into(), format!("PATH={}:{}", bin.path().display(), std::env::var("PATH").unwrap_or_default()),
+            dat.display().to_string(), "--root".into(), worker.path().display().to_string(), "worker".into(), "rpc".into()];
+        let r = RemoteExecutor::new("loop", laptop.path(), Transport::Command(argv), 1).unwrap().with_timing(fast()).with_relay_exe(dat);
+        let exec: &dyn Executor = &r;
+        let src = laptop.path().join("aym");
+        repo_with_commits(&src, 1);
+        std::fs::write(src.join(".gitignore"), ".env.local\n").unwrap();
+        git(&src, &["add", ".gitignore"]);
+        git(&src, &["commit", "-qm", "ignore"]);
+        let base = git(&src, &["rev-parse", "HEAD"]);
+        std::fs::write(src.join(".env.local"), "DB_PASSWORD=hunter2-sekrit\n").unwrap();
+        std::fs::set_permissions(src.join(".env.local"), std::fs::Permissions::from_mode(0o640)).unwrap();
+        exec.sync_code(&SyncSpec { repo: "aym".into(), wants: vec![base.clone()], depth: 20, author_name: None, author_email: None,
+            export: String::new(), source: src.clone(), branches: None }).await.unwrap();
+        let wt = exec.prepare_worktree(&WorktreeSpec { key: "K-1".into(), repo_name: "aym".into(), branch: "dat-K-1".into(),
+            start: base.clone(), source: None }).await.unwrap();
+        let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\ncommands: {test: 'true'}\n\
+            stack: {dockerfile: Dockerfile, network: open, files: [.env.local], preload_images: [ssp-app]}").unwrap();
+        let spec = GateSpec { key: "K-1".into(), repo_name: "aym".into(), repo, wt: wt.clone(), base_sha: Some(base), managed: true,
+            files: vec![ShippedFile { rel: ".env.local".into(), size: 0, mode: 0, src: src.join(".env.local") }] };
+        let events = Arc::new(Mutex::new(vec![]));
+        let ev = events.clone();
+        let sink: crate::stack::Sink = Arc::new(move |kind: &str, data: Value| ev.lock().unwrap().push((kind.to_string(), data)));
+        let results = exec.gate(&spec, GateKind::Tests, sink).await.unwrap();
+        assert_eq!(results.iter().map(|g| (g.name.as_str(), g.ok)).collect::<Vec<_>>(), [("test", true)], "{results:?}");
+        let up = events.lock().unwrap().iter().find(|(k, _)| k == "box_up").map(|(_, d)| d.clone()).expect("box_up");
+        assert_eq!(up["images"][0]["image"], "ssp-app", "the preload entry was loaded: {up}");
+
+        let staged = worker.path().join("data/worker/files/K-1/0");
+        let copy = worker.path().join("data/boxes/K-1/files/0");
+        assert_eq!(std::fs::read(&staged).unwrap(), b"DB_PASSWORD=hunter2-sekrit\n");
+        assert_eq!(std::fs::read(&copy).unwrap(), b"DB_PASSWORD=hunter2-sekrit\n");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        assert_eq!((mode(copy.parent().unwrap()), mode(&copy)), (0o700, 0o640));
+        let log = std::fs::read_to_string(bin.path().join("docker.log")).unwrap();
+        let run = log.lines().find(|l| l.starts_with("run -d --name dat-box-K-1 ")).unwrap_or_else(|| panic!("no box run: {log}"));
+        assert!(run.contains(&format!(" -v {}:/work/.env.local:ro ", copy.display())), "the box mounts the copy: {run}");
+        assert!(run.contains(&format!(" -v {}:/work ", wt.display())), "{run}");
+        assert!(!log.contains("hunter2"), "file contents never reach docker's arguments");
+        for f in files_under(&worker.path().join("data/worker/ops")).into_iter().chain(files_under(&laptop.path().join("data/workers"))) {
+            let text = String::from_utf8_lossy(&std::fs::read(&f).unwrap()).into_owned();
+            assert!(!text.contains("hunter2"), "{} holds a file's contents", f.display());
+        }
+
+        exec.teardown("K-1").await.unwrap();
+        assert!(!staged.exists() && !copy.exists(), "teardown drops the staging and the box's copies");
+    }
+}

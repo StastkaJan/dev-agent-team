@@ -424,8 +424,14 @@ async fn review(key: String) -> Result<Review, String> {
     let (Some(wt), Some(base)) = (ctx["worktree"].as_str(), ctx["base_sha"].as_str()) else {
         return Err("no code yet: the team hasn't started this issue's worktree".into());
     };
-    let out = std::process::Command::new("git")
-        .args(["-C", wt, "diff", "--no-color", "-U5", &format!("{base}...HEAD")])
+    if let Some(worker) = ctx["worker"].as_str() {
+        return Err(format!("this run's worktree is on worker {worker}; review it there"));
+    }
+    // The agent can rewrite the worktree's .git: git runs on its pinned git dir, without
+    // external diff drivers or textconv.
+    let out = dat_core::git::pinned_cmd(std::path::Path::new(wt))
+        .map_err(|e| e.to_string())?
+        .args(["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-U5", &format!("{base}...HEAD")])
         .output()
         .map_err(|e| e.to_string())?;
     if !out.status.success() {

@@ -17,7 +17,7 @@ pub(crate) fn tail(text: &str) -> String {
     text[start..].to_string()
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GateResult {
     pub name: String,
     pub ok: bool,
@@ -46,7 +46,9 @@ async fn run_cmd(root: &Path, repo: &Repo, wt: &Path, name: &str, cmd: &str) -> 
     let uid = String::from_utf8(std::process::Command::new("id").arg("-u").output()?.stdout)?;
     let gid = String::from_utf8(std::process::Command::new("id").arg("-g").output()?.stdout)?;
     let out = tokio::process::Command::new("docker")
-        .args(["run", "--rm", "--init", "--name", &container, "--label", "dat.job", "--network", NETWORK, "--user"])
+        .args(["run", "--rm", "--init", "--name", &container, "--label", "dat.job"])
+        .args(crate::runner::root_labels(root))
+        .args(["--network", NETWORK, "--user"])
         .arg(format!("{}:{}", uid.trim(), gid.trim()))
         .args(["-e", "HOME=/tmp", "--read-only", "--tmpfs", "/tmp:exec,size=2g"])
         .args(["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "4g", "--cpus", "2"])
@@ -99,6 +101,10 @@ fn provider_env(root: &Path, repo: &Repo) -> Option<(&'static str, String)> {
 async fn run_host(root: &Path, repo: &Repo, wt: &Path, cmd: &str) -> Result<GateResult> {
     let mut command = tokio::process::Command::new("sh");
     if let Some((key, token)) = provider_env(root, repo) { command.env(key, token); }
+    // git in the command (npm/yarn git deps) runs no hooks or fsmonitor. Config from the env,
+    // not GIT_DIR: the command's own clones must still discover their repositories.
+    command.envs([("GIT_CONFIG_COUNT", "2"), ("GIT_CONFIG_KEY_0", "core.fsmonitor"), ("GIT_CONFIG_VALUE_0", "false"),
+        ("GIT_CONFIG_KEY_1", "core.hooksPath"), ("GIT_CONFIG_VALUE_1", "/dev/null")]);
     let run = command.args(["-c", cmd]).current_dir(wt).kill_on_drop(true).output();
     let (ok, text) = match tokio::time::timeout(std::time::Duration::from_secs(900), run).await {
         Ok(out) => {
@@ -187,13 +193,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn host_setup_git_is_hardened_and_still_clones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = |dir: &Path, args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(dir).args(args).status().unwrap().success());
+        let src = tmp.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        git(&src, &["init", "-q", "-b", "master"]);
+        git(&src, &["-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init"]);
+        let wt = tmp.path().join("data/worktrees/KEY-1");
+        crate::git::prepare(&src, &wt, "dat-KEY-1", "master").unwrap();
+        let repo: Repo = serde_yaml::from_str("vcs: local").unwrap();
+        // What npm does for a git dependency, from inside the worktree.
+        let cmd = format!("git clone -q {} dep && env | grep '^GIT_CONFIG' | sort", src.display());
+        let r = run_host(tmp.path(), &repo, &wt, &cmd).await.unwrap();
+        assert!(r.ok, "{}", r.output);
+        assert!(wt.join("dep/.git").is_dir());
+        assert_eq!(r.output.trim(), "GIT_CONFIG_COUNT=2\nGIT_CONFIG_KEY_0=core.fsmonitor\nGIT_CONFIG_KEY_1=core.hooksPath\n\
+            GIT_CONFIG_VALUE_0=false\nGIT_CONFIG_VALUE_1=/dev/null");
+        let config = std::fs::read_to_string(src.join(".git/config")).unwrap();
+        assert!(!config.contains("remote"), "the source repo's config is untouched: {config}");
+    }
+
+    #[tokio::test]
     async fn host_setup_reruns_only_when_manifests_change() {
         let tmp = tempfile::tempdir().unwrap();
         let wt = tmp.path().join("KEY-1");
         std::fs::create_dir(&wt).unwrap();
         let repo: Repo = serde_yaml::from_str("vcs: local\ncommands: {setup_host: 'echo run >> ../count'}").unwrap();
         let t = crate::stack::Target { root: tmp.path().into(), key: "KEY-1".into(), repo_name: "r".into(), repo, wt: wt.clone(),
-            base_sha: None, boxes: Default::default(), managed: false, sink: crate::stack::noop_sink() };
+            base_sha: None, boxes: Default::default(), managed: false, sink: crate::stack::noop_sink(), shipped: None };
         let runs = || std::fs::read_to_string(tmp.path().join("count")).unwrap_or_default().lines().count();
         assert!(setup(&t).await.unwrap().unwrap().ok);
         assert!(setup(&t).await.unwrap().is_none());

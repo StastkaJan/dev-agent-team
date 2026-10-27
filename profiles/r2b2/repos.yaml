@@ -31,8 +31,8 @@ api-campaigns:
     tests: test
   commands:
     # Host install: private bitbucket: deps need the user's SSH key; no package scripts run.
-    # husky install: the repo's pre-push hook (npm test, on the host) runs on dat's push.
-    setup_host: npm ci --ignore-scripts --no-audit --no-fund && npx husky install
+    # dat's push runs no repo hooks (husky's pre-push included); the test gate runs in a container.
+    setup_host: npm ci --ignore-scripts --no-audit --no-fund
     lint: npm run prettier-test
     test: npm run unit-test && mkdir -p dist && npm run pacing-test
 api-data:
