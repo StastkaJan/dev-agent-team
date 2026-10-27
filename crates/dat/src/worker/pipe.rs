@@ -19,7 +19,7 @@ pub fn rpc(root: &Path) -> Result<()> {
         Ok(s) => s,
         Err(_) => {
             start_daemon(root)?;
-            wait_for(&sock, Duration::from_secs(15), root)?
+            wait_for(&sock, DAEMON_START, root)?
         }
     };
     pipe_stdio(stream)
@@ -48,13 +48,18 @@ fn start_daemon(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// How long a new daemon may take to bind: it first cleans up after the last one, a bounded
+/// docker call per box of its root (`daemon::remove_stale_with`). Polled, so the pipe connects
+/// as soon as it binds.
+const DAEMON_START: Duration = Duration::from_secs(90);
+
 fn wait_for(sock: &Path, limit: Duration, root: &Path) -> Result<UnixStream> {
     let since = Instant::now();
     loop {
         match UnixStream::connect(sock) {
             Ok(s) => return Ok(s),
             Err(e) if since.elapsed() >= limit => {
-                anyhow::bail!("dat worker daemon did not come up ({e}); see {}", root.join("data/worker/daemon.log").display())
+                anyhow::bail!("dat worker daemon did not listen within {} s ({e}); see {}", limit.as_secs(), root.join("data/worker/daemon.log").display())
             }
             Err(_) => std::thread::sleep(Duration::from_millis(100)),
         }

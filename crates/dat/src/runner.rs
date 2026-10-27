@@ -808,7 +808,7 @@ pub const PROXY_STATE: &str = "{{.State.Running}} {{index .HostConfig.Sysctls \"
 /// `docker inspect -f PROXY_ALLOW dat-proxy`: the host directory mounted at `/allow`.
 pub const PROXY_ALLOW: &str = "{{range .Mounts}}{{if eq .Destination \"/allow\"}}{{.Source}}{{end}}{{end}}";
 
-/// Why a running dat-proxy that mounts `mounted` at `/allow` can't serve the root whose
+/// Why a dat-proxy (running or not) that mounts `mounted` at `/allow` can't serve the root whose
 /// allowlist dir is `ours`; `None` when it is that very directory, by path or (through a
 /// symlink or bind mount) by device and inode. One dat-proxy serves a Docker host, so one dat
 /// root's allowlists: every other root on the host must share its `data/proxy` (spec §11a).
@@ -824,7 +824,7 @@ pub fn proxy_allow_problem(ours: &Path, mounted: &str) -> Option<String> {
         return None;
     }
     if mounted.is_empty() {
-        return Some(format!("{PROXY} runs on this Docker host but mounts no allowlist dir at /allow; it isn't dat's. \
+        return Some(format!("{PROXY} exists on this Docker host but mounts no allowlist dir at /allow; it isn't dat's. \
             Remove it (`docker rm -f {PROXY}`) and dat recreates it"));
     }
     let owner = theirs.parent().and_then(Path::parent).and_then(Path::parent).unwrap_or(theirs);
@@ -833,6 +833,28 @@ pub fn proxy_allow_problem(ours: &Path, mounted: &str) -> Option<String> {
         so every agent's egress here would be denied. One dat root per Docker host owns {PROXY}: make {} a symlink to \
         (or a bind mount of) {}, or stop that root's dat and `docker rm -f {PROXY}`", owner.display(), ours.display(),
         shared.display(), theirs.parent().unwrap_or(theirs).display()))
+}
+
+/// What `ensure_network` does about dat-proxy.
+#[derive(Debug, PartialEq)]
+pub enum ProxyAction {
+    Keep,
+    /// None exists, or this root's needs recreating.
+    Create,
+    /// It is another root's (or not dat's): never removed or recreated from here.
+    Refuse(String),
+}
+
+/// `exists`: `docker inspect dat-proxy` found a container, running or not; `state` is its
+/// `PROXY_STATE`, `mounted` its `PROXY_ALLOW`. Only a proxy mounting `ours` may be recreated.
+pub fn proxy_action(ours: &Path, exists: bool, state: &str, mounted: &str) -> ProxyAction {
+    if !exists {
+        return ProxyAction::Create;
+    }
+    if let Some(problem) = proxy_allow_problem(ours, mounted) {
+        return ProxyAction::Refuse(problem);
+    }
+    if proxy_needs_recreate(state) { ProxyAction::Create } else { ProxyAction::Keep }
 }
 
 /// True if the proxy must be (re)created: not running, or not started with forwarding off.
@@ -914,20 +936,16 @@ pub fn ensure_network(root: &Path) -> Result<()> {
     let lock = std::fs::File::create(root.join("data/.network.lock"))?;
     lock.lock()?;
     let reconnect = ensure_agents_network(docker)?;
-    let state = out(&["inspect", "-f", PROXY_STATE, PROXY])?;
     let allow = root.join("data/proxy/allow");
     std::fs::create_dir_all(&allow)?;
-    if !proxy_needs_recreate(&String::from_utf8_lossy(&state.stdout)) {
-        // Running: maybe another root's, reading its allowlists, never this root's. Not
-        // recreated under that root's jobs: refused, loudly.
-        let mounted = out(&["inspect", "-f", PROXY_ALLOW, PROXY])?;
-        if mounted.status.success() {
-            if let Some(problem) = proxy_allow_problem(&allow, String::from_utf8_lossy(&mounted.stdout).trim_end()) {
-                anyhow::bail!(problem);
-            }
-        }
+    let inspect = out(&["inspect", "-f", &format!("{PROXY_STATE}\t{PROXY_ALLOW}"), PROXY])?;
+    let text = String::from_utf8_lossy(&inspect.stdout);
+    let (state, mounted) = text.trim_end_matches(['\r', '\n']).split_once('\t').unwrap_or((&text, ""));
+    let action = proxy_action(&allow, inspect.status.success(), state, mounted);
+    if let ProxyAction::Refuse(problem) = action {
+        anyhow::bail!(problem);
     }
-    if proxy_needs_recreate(&String::from_utf8_lossy(&state.stdout)) {
+    if action == ProxyAction::Create {
         docker(&["rm", "-f", PROXY])?;
         let args = proxy_run_args(&allow);
         if !docker(&args.iter().map(String::as_str).collect::<Vec<_>>())? {
@@ -1076,6 +1094,16 @@ mod tests {
         std::os::unix::fs::symlink(other_root.join("data/proxy"), shared_root.join("data/proxy")).unwrap();
         assert_eq!(proxy_allow_problem(&shared_root.join("data/proxy/allow"), &other.display().to_string()), None);
         assert_eq!(proxy_allow_problem(&other, &shared_root.join("data/proxy/allow").display().to_string()), None);
+        // What ensure_network does: only a missing proxy, or this root's, is (re)created.
+        let (o, t) = (ours.display().to_string(), other.display().to_string());
+        assert_eq!(proxy_action(&ours, false, "", ""), ProxyAction::Create, "no container");
+        assert_eq!(proxy_action(&ours, true, "false 0", &o), ProxyAction::Create, "ours, stopped");
+        assert_eq!(proxy_action(&ours, true, "true <no value>", &o), ProxyAction::Create, "ours, an old proxy");
+        assert_eq!(proxy_action(&ours, true, "true 0", &o), ProxyAction::Keep);
+        for state in ["false 0", "true <no value>", "true 0"] {
+            assert!(matches!(proxy_action(&ours, true, state, &t), ProxyAction::Refuse(e) if e.contains("symlink")), "theirs, {state}");
+            assert!(matches!(proxy_action(&ours, true, state, ""), ProxyAction::Refuse(_)), "no /allow, {state}");
+        }
     }
 
     #[test]

@@ -1615,11 +1615,14 @@ impl App {
             Ok(r) => r,
             Err(e) => return eprintln!("startup sweep: {e:#}"),
         };
-        // Gates the dead dat ran in its boxes still run in there; its runs redo them.
-        let local: Vec<String> = boxes.iter()
+        // Gates the dead dat ran in its boxes still run in there; its runs redo them. Once per
+        // process: `serve` runs again on every settings reload, while this process's gates run.
+        static KILLED_LEFTOVERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let first = !KILLED_LEFTOVERS.swap(true, std::sync::atomic::Ordering::SeqCst);
+        let local: Vec<String> = if !first { vec![] } else { boxes.iter()
             .filter(|b| b.running && !remote.contains(&b.key))
             .filter(|b| crate::runner::root_match_columns(&self.root, &b.root) != crate::runner::RootMatch::Theirs)
-            .map(|b| b.key.clone()).collect();
+            .map(|b| b.key.clone()).collect() };
         let root = self.root.clone();
         let _ = tokio::task::spawn_blocking(move || for key in local {
             crate::stack::stop_leftover_gates_with("docker", &root, &key, std::time::Duration::from_secs(60));
