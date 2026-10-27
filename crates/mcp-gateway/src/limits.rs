@@ -22,7 +22,8 @@ fn per_unit(u: TimeUnit) -> i128 {
     match u { TimeUnit::Rfc3339 | TimeUnit::S => 1_000_000_000, TimeUnit::Ms => 1_000_000, TimeUnit::Ns => 1 }
 }
 
-/// Instants are bounded to the year 9999 so later i128 arithmetic cannot overflow.
+/// Bounds the magnitude of an instant around the Unix epoch (about a year-9999 span either
+/// way) so later i128 arithmetic cannot overflow.
 const MAX_ABS_NS: i128 = 253_402_300_799 * 1_000_000_000;
 
 fn read_time(v: &Value, unit: TimeUnit) -> Option<i128> {
@@ -33,7 +34,7 @@ fn read_time(v: &Value, unit: TimeUnit) -> Option<i128> {
             n.checked_mul(per_unit(unit))?
         }
     };
-    (ns.abs() <= MAX_ABS_NS).then_some(ns)
+    (-MAX_ABS_NS..=MAX_ABS_NS).contains(&ns).then_some(ns)
 }
 
 fn write_time(arg: &str, ns: i128, unit: TimeUnit, ty: Option<&str>) -> Result<Value, String> {
@@ -199,6 +200,9 @@ mod tests {
             {"start": "a", "end": "b", "unit": "s", "max": "6h", "default": "1h"}})).unwrap();
         let e = apply(&l, &Map::new(), json!({"a": huge}).as_object().unwrap().clone(), NOW).unwrap_err();
         assert!(e.contains("'a' must be unix seconds"), "{e}");
+        let min = "-170141183460469231731687303715884105728";
+        let e = run(json!({"start": min})).unwrap_err();
+        assert!(e.contains("'start' must be unix nanoseconds"), "{e}");
         let e = run(json!({"start": huge})).unwrap_err();
         assert!(e.contains("'start' must be unix nanoseconds"), "{e}");
     }
