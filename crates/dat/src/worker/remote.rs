@@ -8,7 +8,7 @@
 use super::proto::{self, Line, Msg, SeqGate, LINE_MAX};
 use super::tunnel;
 use super::{VersionMismatch, WorkerLost, WorkerRestarted};
-use crate::executor::{BoxFut, Executor, FetchSpec, GateKind, GateSpec, GitOp, GitOut, JobSpec, LineSink, Reaped, SyncSpec, WorktreeSpec};
+use crate::executor::{BoxFut, Executor, FetchSpec, GateKind, GateSpec, GitOp, GitOut, JobSpec, LineSink, Reaped, ShippedFile, SyncSpec, WorktreeSpec};
 use crate::gates::GateResult;
 use crate::runner::{self, Outcome};
 use anyhow::{bail, ensure, Context, Result};
@@ -44,6 +44,8 @@ const TUNNEL_BYTES_MAX: usize = if cfg!(test) { 1 << 20 } else { 64 << 20 };
 const TUNNEL_TOTAL_MAX: u64 = if cfg!(test) { 2 << 20 } else { 2 << 30 };
 /// Follows at once per connection, below the daemon's `MAX_FOLLOWS` (64).
 const FOLLOWS: usize = 48;
+/// Bytes per `files:` chunk message, well under `proto::CHUNK_MAX`.
+const FILES_CHUNK: usize = 256 * 1024;
 
 type BoxRead = Box<dyn AsyncRead + Send + Unpin>;
 type BoxWrite = Box<dyn AsyncWrite + Send + Unpin>;
@@ -876,6 +878,48 @@ impl RemoteExecutor {
         }
     }
 
+    /// `files:` contents to the worker as chunks of one `box_files` op (spec §6.1); the op's
+    /// arguments carry only names and sizes. Chunks never resume: a dropped connection is a
+    /// new attempt, as with code sync.
+    pub(crate) async fn ship_files(&self, key: &str, manifest: &[ShippedFile], data: Arc<Vec<u8>>) -> Result<()> {
+        let args = json!({"key": key, "files": manifest});
+        let mut last = None;
+        for _ in 0..3 {
+            let op = runner::random_key()?;
+            let mut sent = false;
+            let r = self.call_once(&op, "box_files", &args, |conn, ev| {
+                if let Some(e) = ev.get("tunnel_error") {
+                    bail!("worker {}: shipping files failed: {}", self.name, e["error"].as_str().unwrap_or_default());
+                }
+                if ev["files"] == "send" {
+                    ensure!(!sent, "worker {}: asked for the files twice", self.name);
+                    sent = true;
+                    let (tx, id, data) = (conn.sender(), op.clone(), data.clone());
+                    tokio::spawn(async move {
+                        let mut seq = 0;
+                        for piece in data.chunks(FILES_CHUNK) {
+                            if tx.send(Msg::chunk(&id, seq, piece)).await.is_err() {
+                                return;
+                            }
+                            seq += 1;
+                        }
+                        let _ = tx.send(Msg::chunk_eof(&id, seq)).await;
+                    });
+                }
+                Ok(())
+            }).await;
+            match r {
+                Ok(_) => return Ok(()),
+                Err(e) if !crate::worker::settled_err(&e) => return Err(e),
+                Err(e) => {
+                    eprintln!("worker {}: shipping files failed, retrying: {e:#}", self.name);
+                    last = Some(e);
+                }
+            }
+        }
+        Err(last.expect("three attempts").context(format!("worker {}: shipping `files:` failed three times", self.name)))
+    }
+
     /// The run branch into `refs/dat-incoming/<key>`; after the connectivity check it becomes
     /// `refs/dat/run/<key>` (spec §11a). The refspec is ours, so the worker can't move any other
     /// ref here, and the incoming ref goes on every path out.
@@ -1061,6 +1105,13 @@ impl Executor for RemoteExecutor {
 
     fn gate<'a>(&'a self, spec: &'a GateSpec, kind: GateKind, sink: crate::stack::Sink) -> BoxFut<'a, Vec<GateResult>> {
         Box::pin(async move {
+            // Read once: the manifest the gate names is that of the bytes shipped.
+            let mut spec = spec.clone();
+            if !spec.files.is_empty() {
+                let (manifest, data) = super::files::read_for_shipping(&spec.files)?;
+                self.ship_files(&spec.key, &manifest, Arc::new(data)).await?;
+                spec.files = manifest;
+            }
             let id = runner::random_key()?;
             let v = self.call(&id, "gate", &json!({"spec": spec, "kind": kind}), |_, data| {
                 forward_box(&sink, data);
@@ -1919,5 +1970,52 @@ mod tests {
         let bad = SyncSpec { repo: "calc".into(), wants: vec!["HEAD".into()], depth: 20, author_name: None, author_email: None,
             export: String::new(), source: src.clone() };
         assert!(exec.sync_code(&bad).await.is_err(), "wants are commit ids");
+    }
+
+    fn files_under(dir: &Path) -> Vec<PathBuf> {
+        let mut out = vec![];
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() { out.extend(files_under(&p)); } else { out.push(p); }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn files_ship_as_chunks_and_only_names_reach_the_op_store() {
+        let (laptop, worker, _d, r) = pair().await;
+        let src = laptop.path().join("src");
+        std::fs::create_dir_all(src.join("conf")).unwrap();
+        std::fs::write(src.join(".env.local"), "DB_PASSWORD=hunter2-sekrit").unwrap();
+        let big: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect(); // three chunks
+        std::fs::write(src.join("conf/big.neon"), &big).unwrap();
+        let file = |rel: &str| crate::executor::ShippedFile { rel: rel.into(), size: 0, src: src.join(rel) };
+        let (manifest, data) = crate::worker::files::read_for_shipping(&[file(".env.local"), file("conf/big.neon")]).unwrap();
+        r.ship_files("K-1", &manifest, Arc::new(data)).await.unwrap();
+        let staged = worker.path().join("data/worker/files/K-1");
+        assert_eq!(std::fs::read(staged.join("0")).unwrap(), b"DB_PASSWORD=hunter2-sekrit");
+        assert_eq!(std::fs::read(staged.join("1")).unwrap(), big);
+        for f in files_under(&worker.path().join("data/worker/ops")).into_iter().chain(files_under(&laptop.path().join("data/workers"))) {
+            let text = String::from_utf8_lossy(&std::fs::read(&f).unwrap()).into_owned();
+            assert!(!text.contains("hunter2"), "{} holds a file's contents", f.display());
+        }
+        let exec: &dyn Executor = &r;
+        exec.teardown("K-1").await.unwrap();
+        assert!(!staged.exists(), "teardown drops the staged files");
+        r.ship_files("K-3", &manifest[..1], Arc::new(b"DB_PASSWORD=hunter2-sekrit".to_vec())).await.unwrap();
+        exec.reap(vec!["K-3".into()]).await.unwrap(); // the fake reaps what it keeps
+        assert!(!worker.path().join("data/worker/files/K-3").exists(), "a reaped box's files go too");
+        r.ship_files("K-4", &manifest[..1], Arc::new(b"DB_PASSWORD=hunter2-sekrit".to_vec())).await.unwrap();
+        exec.forget("K-4").await.unwrap();
+        assert!(!worker.path().join("data/worker/files/K-4").exists(), "a forgotten run's files go too");
+        assert!(r.ship_files("K-2", &manifest, Arc::new(b"too short".to_vec())).await.is_err());
+        let mut long = b"DB_PASSWORD=hunter2-sekrit".to_vec();
+        long.extend_from_slice(b"-and-more");
+        assert!(r.ship_files("K-2", &manifest[..1], Arc::new(long)).await.is_err(), "nor more than the manifest");
+        assert!(!worker.path().join("data/worker/files/K-2").exists());
+        for f in files_under(&worker.path().join("data/worker/ops")).into_iter().chain(files_under(&laptop.path().join("data/workers"))) {
+            let text = String::from_utf8_lossy(&std::fs::read(&f).unwrap()).into_owned();
+            assert!(!text.contains("hunter2") && !text.contains("-and-more"), "{} holds a file's contents", f.display());
+        }
     }
 }

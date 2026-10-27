@@ -76,12 +76,18 @@ pub(crate) struct Tunnel {
     seq_in: SeqGate,
     /// The op the tunnel serves: it hears when the tunnel fails.
     op: String,
+    /// Bytes this tunnel may still take, when capped (`box_files`: its manifest's total). A
+    /// chunk past it fails the tunnel before it is queued, so nothing past the cap is buffered.
+    budget: Option<u64>,
 }
 
 /// How long a chunk may wait for a tunnel's local end before that tunnel fails. The session's
 /// reader waits meanwhile (backpressure to the laptop), so this stays well below the laptop's
 /// silence limit.
 const TUNNEL_STALL: Duration = Duration::from_millis(if cfg!(test) { 1_000 } else { 15_000 });
+
+/// How long `box_files` waits for each chunk before the shipment fails.
+const FILES_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
 
 /// The laptop's `git_protocol` is ignored, if sent: the tunnel speaks protocol v0 (see `tunnel`).
 #[derive(Deserialize)]
@@ -186,6 +192,8 @@ async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: Path
         let (r, lost) = (root.to_path_buf(), restarted.clone());
         tokio::task::spawn_blocking(move || remove_stale_with(&docker, &r, &lost)).await?;
     }
+    // A daemon killed while staging left contents no teardown removes; no op runs yet.
+    super::files::sweep_incoming(root);
     let sock = socket_path(root);
     let _ = std::fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock).with_context(|| format!("listen on {}", sock.display()))?;
@@ -365,6 +373,12 @@ struct KeyArgs {
 #[derive(Deserialize)]
 struct ReapArgs {
     keep: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct BoxFilesArgs {
+    key: String,
+    files: Vec<crate::executor::ShippedFile>,
 }
 
 fn args<T: serde::de::DeserializeOwned>(op: &str, v: Value) -> Result<T> {
@@ -732,6 +746,7 @@ impl Daemon {
             "gate" => {
                 let mut g: GateArgs = args(&op, a)?;
                 crate::stack::check_key(&g.spec.key)?;
+                super::files::check_manifest(&g.spec.files)?;
                 self.own_worktree(&g.spec.wt, Some(&g.spec.key), &owner.client).await?;
                 let repo = &mut g.spec.repo;
                 repo.source = None; // the laptop's checkout; nothing of it is here
@@ -787,9 +802,16 @@ impl Daemon {
                     _ => exec.teardown(&k.key).await?,
                 }
                 // Forget removes the worktree: the key is free. A torn-down box's run goes on.
+                // The box's `files:` go with it (spec §6.1); the next box gets a new shipment.
                 match op.as_str() {
-                    "forget" => self.release(&k.key, &owner.client, true).await,
-                    "teardown" => self.release(&k.key, &owner.client, false).await,
+                    "forget" => {
+                        super::files::remove_staged(&self.root, &k.key);
+                        self.release(&k.key, &owner.client, true).await
+                    }
+                    "teardown" => {
+                        super::files::remove_staged(&self.root, &k.key);
+                        self.release(&k.key, &owner.client, false).await
+                    }
                     _ => {}
                 }
                 Value::Null
@@ -805,12 +827,14 @@ impl Daemon {
                 keep.dedup();
                 let reaped = exec.reap(keep).await?;
                 for k in reaped.removed.iter().filter(|k| crate::stack::valid_key(k)) {
+                    super::files::remove_staged(&self.root, k);
                     self.release_locked(k, &owner.client, false);
                 }
                 serde_json::to_value(reaped)?
             }
             "sync_code" => self.sync(&id, args(&op, a)?, owner.id).await?,
             "upload_pack" => self.upload_pack(&id, args(&op, a)?, owner).await?,
+            "box_files" => self.box_files(&id, args(&op, a)?, owner).await?,
             other => bail!("unknown op {other}"),
         })
     }
@@ -846,7 +870,7 @@ impl Daemon {
             // Under the tunnels lock: `end_session` either sees this tunnel or ran before the check.
             let mut tunnels = self.tunnels.lock().unwrap();
             ensure!(self.sessions.lock().unwrap().contains_key(&op_session), "tunnel {id}: its session is gone");
-            tunnels.insert(id.clone(), Tunnel { to_local: tx, from_local: Some(Box::new(r)), owner: None, op_session, seq_in: SeqGate::new(0), op: op.clone() });
+            tunnels.insert(id.clone(), Tunnel { to_local: tx, from_local: Some(Box::new(r)), owner: None, op_session, seq_in: SeqGate::new(0), op: op.clone(), budget: None });
         }
         tokio::spawn(tunnel::pump_in(rx, w));
         self.emit(&op, json!({"tunnel": {"id": id, "git_protocol": git_protocol}}))
@@ -884,22 +908,31 @@ impl Daemon {
                 None => None,
                 Some(t) => {
                     let fresh = t.seq_in.accept(seq);
+                    let mut over = false;
                     if let Ok(true) = fresh {
                         if let Some(r) = t.from_local.take() {
                             t.owner = Some(me.id);
                             tokio::spawn(tunnel::pump_out(id.to_string(), r, me.tx.clone()));
                         }
+                        // A capped tunnel counts each chunk before it is queued.
+                        if let (Some(left), Some(d)) = (t.budget.as_mut(), &data) {
+                            match left.checked_sub(d.len() as u64) {
+                                Some(rest) => *left = rest,
+                                None => over = true,
+                            }
+                        }
                     }
-                    Some((fresh, t.to_local.clone()))
+                    Some((fresh, t.to_local.clone(), over))
                 }
             }
         };
         match found {
             None if !eof => me.send(Msg::chunk_eof(id, 0)).await, // gone: stop the laptop's end
-            None | Some((Ok(false), _)) => {}
+            None | Some((Ok(false), _, _)) => {}
+            Some((Ok(true), _, true)) => self.drop_tunnel(me.id, id, "more bytes than its manifest declares"),
             // Waits briefly while the local end is behind: backpressure, through the socket, to
             // the laptop. A local end that stays stuck fails its tunnel alone.
-            Some((Ok(true), tx)) => match tx.try_send(data) {
+            Some((Ok(true), tx, false)) => match tx.try_send(data) {
                 Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
                 Err(mpsc::error::TrySendError::Full(data)) => {
                     if let Err(e) = tx.send_timeout(data, TUNNEL_STALL).await {
@@ -909,7 +942,7 @@ impl Daemon {
                     }
                 }
             },
-            Some((Err(e), _)) => self.drop_tunnel(me.id, id, &format!("{e:#}")),
+            Some((Err(e), _, _)) => self.drop_tunnel(me.id, id, &format!("{e:#}")),
         }
     }
 
@@ -959,7 +992,7 @@ impl Daemon {
         let (tx, rx) = mpsc::channel(super::remote::TUNNEL_CAP);
         let _cleanup = TunnelCleanup { daemon: self, id: id.to_string() };
         self.tunnels.lock().unwrap().insert(id.to_string(), Tunnel {
-            to_local: tx, from_local: None, owner: Some(owner.id), op_session: owner.id, seq_in: SeqGate::new(0), op: id.to_string(),
+            to_local: tx, from_local: None, owner: Some(owner.id), op_session: owner.id, seq_in: SeqGate::new(0), op: id.to_string(), budget: None,
         });
         tokio::spawn(tunnel::pump_in(rx, child.stdin.take().context("upload-pack stdin")?));
         let pump = tokio::spawn(tunnel::pump_out(id.to_string(), child.stdout.take().context("upload-pack stdout")?, owner.tx.clone()));
@@ -968,6 +1001,52 @@ impl Daemon {
         let status = status?;
         ensure!(status.success(), "git upload-pack exited with {status}");
         Ok(Value::Null)
+    }
+
+    /// Laptop → worker `files:` of one box (spec §6.1): names and sizes in the arguments, the
+    /// contents as this op's chunks, staged in `data/worker/files/<key>` for the box's next
+    /// (re)build. The op is a tunnel of its own session, so no other session can feed it, and
+    /// its byte budget is the manifest's total: a chunk past it fails the op before it is
+    /// buffered. Nothing of the contents reaches the op's events, result or this log.
+    ///
+    /// Staging holds `key`'s turn, the lock a gate holds around `exec.gate`, where the box is
+    /// (re)built from the staged files (`verify_staged` → `copy_into`): a box is never made of
+    /// two shipments. The turn is taken once every byte is here, so a slow laptop never holds it.
+    async fn box_files(&self, id: &str, a: BoxFilesArgs, owner: Session) -> Result<Value> {
+        crate::stack::check_key(&a.key)?;
+        super::files::check_manifest(&a.files)?;
+        ensure!(super::ops::valid_id(id), "invalid tunnel id {id:?}");
+        self.claim(&a.key, &owner.client).await?;
+        let total: u64 = a.files.iter().map(|f| f.size).sum();
+        let (tx, mut rx) = mpsc::channel(super::remote::TUNNEL_CAP);
+        let cleanup = TunnelCleanup { daemon: self, id: id.to_string() };
+        {
+            // Under the tunnels lock: `end_session` either sees this tunnel or ran before the check.
+            let mut tunnels = self.tunnels.lock().unwrap();
+            ensure!(self.sessions.lock().unwrap().contains_key(&owner.id), "box files: the session is gone");
+            tunnels.insert(id.to_string(), Tunnel {
+                to_local: tx, from_local: None, owner: Some(owner.id), op_session: owner.id, seq_in: SeqGate::new(0),
+                op: id.to_string(), budget: Some(total),
+            });
+        }
+        self.emit(id, json!({"files": "send"}))?;
+        // Grows with what arrives, never with what was declared; at most `total` bytes.
+        let mut data = Vec::new();
+        loop {
+            match tokio::time::timeout(FILES_WAIT, rx.recv()).await {
+                Err(_) => bail!("box files: nothing arrived for {} s", FILES_WAIT.as_secs()),
+                Ok(None) => bail!("box files: the shipment stopped after {} of {total} bytes", data.len()),
+                Ok(Some(None)) => break,
+                Ok(Some(Some(bytes))) => {
+                    ensure!((data.len() + bytes.len()) as u64 <= total, "box files: more than the manifest's {total} bytes");
+                    data.extend_from_slice(&bytes);
+                }
+            }
+        }
+        drop(cleanup); // every byte is here: later chunks find the tunnel gone
+        let _turn = self.turn(&a.key).await;
+        super::files::stage(&self.root, &a.key, &a.files, &data)?;
+        Ok(json!({"files": a.files.len(), "bytes": total}))
     }
 
     /// Stored events from `from`, then live ones, then the result.
@@ -1430,7 +1509,7 @@ exit 0
         let mut b = Client::hello_as(&sock, "laptop-b").await;
         let sa = 1u64; // sessions are numbered in connection order: `a` is the first
         let (tx, mut rx) = mpsc::channel(4);
-        d.daemon.tunnels.lock().unwrap().insert("t1".into(), Tunnel { to_local: tx, from_local: None, owner: Some(sa), op_session: sa, seq_in: SeqGate::new(0), op: "op".into() });
+        d.daemon.tunnels.lock().unwrap().insert("t1".into(), Tunnel { to_local: tx, from_local: None, owner: Some(sa), op_session: sa, seq_in: SeqGate::new(0), op: "op".into(), budget: None });
         b.send(&Msg::chunk("t1", 0, b"evil")).await;
         assert_eq!(b.recv().await, Some(Msg::chunk_eof("t1", 0)), "another session's tunnel is unknown to it");
         assert!(rx.try_recv().is_err());
@@ -1443,7 +1522,7 @@ exit 0
         assert!(!d.daemon.tunnels.lock().unwrap().contains_key("t1"));
         // Relay ids are good once, and only while their session lives.
         let (tx, _rx) = mpsc::channel(4);
-        d.daemon.tunnels.lock().unwrap().insert("t2".into(), Tunnel { to_local: tx, from_local: None, owner: None, op_session: sa, seq_in: SeqGate::new(0), op: "op".into() });
+        d.daemon.tunnels.lock().unwrap().insert("t2".into(), Tunnel { to_local: tx, from_local: None, owner: None, op_session: sa, seq_in: SeqGate::new(0), op: "op".into(), budget: None });
         d.daemon.relays.lock().unwrap().insert("t3".into(), ("op".into(), sa));
         drop(a);
         for _ in 0..100 {
@@ -1470,7 +1549,7 @@ exit 0
         assert!(matches!(c.recv().await, Some(Msg::Started { .. })));
         let (tx, _never_read) = mpsc::channel(1);
         let (ok_tx, mut ok_rx) = mpsc::channel(4);
-        let tunnel = |to_local| Tunnel { to_local, from_local: None, owner: Some(sid), op_session: sid, seq_in: SeqGate::new(0), op: "j1".into() };
+        let tunnel = |to_local| Tunnel { to_local, from_local: None, owner: Some(sid), op_session: sid, seq_in: SeqGate::new(0), op: "j1".into(), budget: None };
         d.daemon.tunnels.lock().unwrap().insert("stuck".into(), tunnel(tx));
         d.daemon.tunnels.lock().unwrap().insert("fine".into(), tunnel(ok_tx));
         let started = std::time::Instant::now();
@@ -1717,5 +1796,120 @@ exit 0
         std::fs::write(tmp.path().join("config/local/worker/profile.yaml"), "boxes: {max: 0}\n").unwrap();
         assert!(run(tmp.path()).await.is_err());
         assert!(!tmp.path().join("data/worker/daemon.pid").exists());
+    }
+
+    #[tokio::test]
+    async fn box_files_take_exactly_the_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let mut c = Client::hello(&socket_path(tmp.path())).await;
+        c.send(&start("f1", "box_files", json!({"key": "K-1", "files": [{"rel": ".env", "size": 10}]}))).await;
+        c.send(&Msg::Follow { id: "f1".into(), from_seq: 0 }).await;
+        loop {
+            match c.recv().await {
+                Some(Msg::Event { data, .. }) if data == json!({"files": "send"}) => break,
+                Some(_) => {}
+                None => panic!("the daemon hung up before asking for the files"),
+            }
+        }
+        c.send(&Msg::chunk("f1", 0, b"short")).await;
+        c.send(&Msg::chunk_eof("f1", 1)).await;
+        let (_, r) = c.follow_to_end("f1").await;
+        let e = r.unwrap_err();
+        assert!(e.contains("5 bytes arrived"), "{e}");
+        assert!(!tmp.path().join("data/worker/files/K-1").exists());
+        // Paths that leave the worktree, or sizes over the caps: refused before any byte moves.
+        let big = crate::worker::files::MAX_FILE_BYTES + 1;
+        for (id, files) in [("f2", json!([{"rel": "../x", "size": 1}])), ("f3", json!([{"rel": "a", "size": big}])),
+            ("f4", json!([{"rel": "a:b", "size": 1}]))] {
+            let e = c.run(id, "box_files", json!({"key": "K-1", "files": files})).await.unwrap_err();
+            assert!(e.contains("files:"), "{id}: {e}");
+        }
+        assert!(c.run("f5", "box_files", json!({"key": "../K", "files": []})).await.unwrap_err().contains("invalid box key"));
+    }
+
+    /// Starts `box_files` as `id` and waits for its `{"files": "send"}`.
+    async fn files_asked(c: &mut Client, id: &str, files: Value) {
+        c.send(&start(id, "box_files", json!({"key": "K-1", "files": files}))).await;
+        c.send(&Msg::Follow { id: id.into(), from_seq: 0 }).await;
+        loop {
+            match c.recv().await {
+                Some(Msg::Event { id: e, data, .. }) if e == id && data == json!({"files": "send"}) => return,
+                Some(_) => {}
+                None => panic!("the daemon hung up before asking for the files"),
+            }
+        }
+    }
+
+    fn files_under(dir: &Path) -> Vec<PathBuf> {
+        let mut out = vec![];
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() { out.extend(files_under(&p)); } else { out.push(p); }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn box_files_are_capped_as_chunks_arrive_and_fed_by_their_session_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let sock = socket_path(tmp.path());
+        let mut a = Client::hello(&sock).await;
+        let mut b = Client::hello(&sock).await;
+        // A laptop that declares 4 bytes and sends more: the chunk is refused before it is queued.
+        files_asked(&mut a, "g1", json!([{"rel": ".env", "size": 4}])).await;
+        a.send(&Msg::chunk("g1", 0, b"CANARY-overflow-sekrit")).await;
+        let (events, r) = a.follow_to_end("g1").await;
+        let e = r.unwrap_err();
+        assert!(e.contains("stopped after 0 of 4 bytes"), "{e}");
+        assert!(events.iter().any(|(_, v)| v["tunnel_error"]["error"] == "more bytes than its manifest declares"), "{events:?}");
+        assert!(!tmp.path().join("data/worker/files/K-1").exists());
+        // Another session's chunks are no chunks of this op.
+        files_asked(&mut a, "g2", json!([{"rel": ".env", "size": 4}])).await;
+        b.send(&Msg::chunk("g2", 0, b"EVIL")).await;
+        assert_eq!(b.recv().await, Some(Msg::chunk_eof("g2", 0)), "the op is unknown to another session");
+        a.send(&Msg::chunk("g2", 0, b"A=1\n")).await;
+        a.send(&Msg::chunk_eof("g2", 1)).await;
+        let (_, r) = a.follow_to_end("g2").await;
+        assert_eq!(r.unwrap(), json!({"files": 1, "bytes": 4}));
+        assert_eq!(std::fs::read(tmp.path().join("data/worker/files/K-1/0")).unwrap(), b"A=1\n");
+        // A key of another laptop is refused before anything is asked for.
+        let mut other = Client::hello_as(&sock, "laptop-b").await;
+        let e = other.run("g3", "box_files", json!({"key": "K-1", "files": []})).await.unwrap_err();
+        assert!(e.contains("another laptop"), "{e}");
+        // Contents never reach the op store: events, results, errors.
+        for f in files_under(&tmp.path().join("data/worker/ops")) {
+            let text = String::from_utf8_lossy(&std::fs::read(&f).unwrap()).into_owned();
+            assert!(!text.contains("CANARY") && !text.contains("EVIL") && !text.contains("A=1"), "{} holds contents", f.display());
+        }
+    }
+
+    #[tokio::test]
+    async fn staging_takes_the_keys_turn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let mut c = Client::hello(&socket_path(tmp.path())).await;
+        // A gate of K-1 holds its turn: the shipment waits until it is over.
+        let turn = d.daemon.turn("K-1").await;
+        files_asked(&mut c, "h1", json!([{"rel": ".env", "size": 3}])).await;
+        c.send(&Msg::chunk("h1", 0, b"A=1")).await;
+        c.send(&Msg::chunk_eof("h1", 1)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(d.daemon.ops.status("h1").unwrap(), Some(Status::Running));
+        assert!(!tmp.path().join("data/worker/files/K-1").exists(), "nothing staged during another's turn");
+        drop(turn);
+        assert_eq!(c.follow_to_end("h1").await.1.unwrap(), json!({"files": 1, "bytes": 3}));
+        assert!(tmp.path().join("data/worker/files/K-1/0").is_file());
+    }
+
+    #[tokio::test]
+    async fn a_starting_daemon_drops_half_staged_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let half = tmp.path().join("data/worker/files-incoming/ship-x");
+        std::fs::create_dir_all(&half).unwrap();
+        std::fs::write(half.join("0"), "A=1").unwrap();
+        let _d = up(tmp.path()).await;
+        assert!(!tmp.path().join("data/worker/files-incoming").exists());
     }
 }

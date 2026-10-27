@@ -191,6 +191,13 @@ pub fn copy_into(staged: &[(PathBuf, String)], dir: &Path) -> Result<Vec<(PathBu
     }).collect()
 }
 
+/// Drops every half-staged shipment (`data/worker/files-incoming`). The daemon calls it at
+/// start, before its socket binds, so no `stage` runs: a daemon killed partway through one
+/// left it there.
+pub fn sweep_incoming(root: &Path) {
+    let _ = std::fs::remove_dir_all(root.join("data/worker/files-incoming"));
+}
+
 /// Drops a run's staged files (box teardown, forget, reap).
 pub fn remove_staged(root: &Path, key: &str) {
     if let Ok(d) = staged_dir(root, key) {

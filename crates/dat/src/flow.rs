@@ -5,7 +5,7 @@
 use crate::config::{Agent, Credential};
 use crate::tracker::{Issue, Tracker};
 use crate::vcs::{Ci, Pr, Vcs};
-use crate::executor::{Executor, FetchSpec, GateKind, GateSpec, JobSpec, LocalExecutor, SyncSpec, WorktreeSpec, DEFAULT_HISTORY_DEPTH};
+use crate::executor::{Executor, FetchSpec, GateKind, GateSpec, JobSpec, LocalExecutor, ShippedFile, SyncSpec, WorktreeSpec, DEFAULT_HISTORY_DEPTH};
 use crate::gates::GateResult;
 use crate::{db, git, pool, profile, runner};
 use anyhow::{bail, Context, Result};
@@ -1098,11 +1098,26 @@ impl App {
         Ok(r)
     }
 
-    /// Gate inputs for this run; the executor adds its root, box limits and sink.
+    /// Gate inputs for this run; the executor adds its root, box limits and sink. A worker has
+    /// no checkout: there `files:` are resolved here and shipped (spec §6.1), and the laptop's
+    /// `source` path stays here.
     pub(crate) fn gate_spec(&self, key: &str, ctx: &Ctx) -> Result<GateSpec> {
+        let mut repo = self.repo(ctx)?.clone();
+        let files = match (&ctx.worker, &repo.stack) {
+            (Some(_), Some(st)) if !st.files.is_empty() => {
+                let source = repo.source_path().context("`files:` need the repository's `source` checkout")?;
+                crate::stack::resolve_source_files(&source, &st.files)?.into_iter()
+                    .map(|(src, rel)| Ok(ShippedFile { size: std::fs::metadata(&src)?.len(), rel, src }))
+                    .collect::<Result<Vec<_>>>()?
+            }
+            _ => vec![],
+        };
+        if ctx.worker.is_some() {
+            repo.source = None; // the worker drops it too; it means nothing there
+        }
         Ok(GateSpec {
-            key: key.into(), repo_name: ctx.repo.clone().context("repository name")?, repo: self.repo(ctx)?.clone(),
-            wt: Self::wt(ctx)?, base_sha: ctx.base_sha.clone(), managed: true, files: vec![],
+            key: key.into(), repo_name: ctx.repo.clone().context("repository name")?, repo,
+            wt: Self::wt(ctx)?, base_sha: ctx.base_sha.clone(), managed: true, files,
         })
     }
 
@@ -2494,5 +2509,25 @@ mod tests {
             "comments": [{"file": "src/calc.js", "line": 12, "text": "duplicate check"}, {"file": "tests/a.js", "text": "x"}]});
         assert_eq!(review_feedback(&r),
             "Requester's code review — changes requested: Use one guard\n- src/calc.js:12: duplicate check\n- tests/a.js:?: x");
+    }
+
+    #[test]
+    fn worker_gates_carry_file_names_and_sizes_never_contents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        crate::worker::testing::repo_with_commits(&src, 1);
+        std::fs::write(src.join(".gitignore"), ".env.local\n").unwrap();
+        std::fs::write(src.join(".env.local"), "TOKEN=sekrit").unwrap();
+        profile::test_bundle(tmp.path(), "workers:\n  w: {root: /unused, command: ['true']}\n",
+            &format!("aym: {{vcs: local, source: '{}', base: master, stack: {{dockerfile: Dockerfile, files: [.env.local]}}}}\n", src.display()));
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        let mut ctx = Ctx { repo: Some("aym".into()), worktree: Some(tmp.path().join("wt")), ..Default::default() };
+        assert!(app.gate_spec("A-1", &ctx).unwrap().files.is_empty(), "a run here resolves its own files");
+        ctx.worker = Some("w".into());
+        let spec = app.gate_spec("A-1", &ctx).unwrap();
+        assert_eq!(spec.files.iter().map(|f| (f.rel.as_str(), f.size)).collect::<Vec<_>>(), [(".env.local", 12)]);
+        let sent = serde_json::to_string(&spec).unwrap();
+        assert!(!sent.contains("sekrit") && !sent.contains(&src.display().to_string()), "{sent}");
     }
 }
