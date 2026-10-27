@@ -144,8 +144,6 @@ pub struct Daemon {
     /// `FILES_AT_ONCE` permits: one per `box_files` shipment, from asking for its bytes until
     /// they are staged (or dropped).
     files_slots: Arc<Semaphore>,
-    /// Key → held while its staged files are written or removed (`staging_lock`).
-    staging: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// The `docker` this daemon cleans up and thaws this root's boxes with. `None` in
     /// in-process tests: they must not touch the host's real containers.
     host_docker: Option<String>,
@@ -217,7 +215,7 @@ async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: Path
         sessions: Mutex::new(HashMap::new()), next_session: AtomicU64::new(1),
         worktrees, owners_lock: tokio::sync::Mutex::new(()), turns: Mutex::new(HashMap::new()),
         jobs_lock: Mutex::new(()), host_docker,
-        files_slots: Arc::new(Semaphore::new(FILES_AT_ONCE)), staging: Mutex::new(HashMap::new()),
+        files_slots: Arc::new(Semaphore::new(FILES_AT_ONCE)),
     });
     let d = daemon.clone();
     let accept = tokio::spawn(async move {
@@ -688,9 +686,10 @@ impl Daemon {
     /// `key`'s staged files are written (`box_files`, which holds the key's turn too) or removed
     /// (teardown, forget, reap) under this lock, so a removal never lands before a racing
     /// shipment's rename. Removals don't take the turn: that would wait behind a running job.
+    /// The lock lives in `files::staging_lock`, by staging dir, so a worker box's
+    /// `stack::ensure` copies the staged files under it too.
     async fn staging_lock(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
-        let lock = self.staging.lock().unwrap().entry(key.to_string()).or_default().clone();
-        lock.lock_owned().await
+        super::files::staging_lock(&self.root.join("data/worker/files").join(key)).await
     }
 
     /// Drops `key`'s staged files (spec §6.1: they go with the box).
@@ -1065,8 +1064,8 @@ impl Daemon {
     /// buffered. Nothing of the contents reaches the op's events, result or this log.
     ///
     /// Staging holds `key`'s turn, the lock a gate holds around `exec.gate`, where the box is
-    /// (re)built from the staged files (`verify_staged` → `copy_into`): a box is never made of
-    /// two shipments. The turn is taken once every byte is here, so a slow laptop never holds it.
+    /// (re)built from the staged files (`verify_staged` → `copy_into`, which `stack::ensure` runs
+    /// under the key's staging lock as well): a box is never made of two shipments. The turn is taken once every byte is here, so a slow laptop never holds it.
     async fn box_files(&self, id: &str, a: BoxFilesArgs, owner: Session) -> Result<Value> {
         crate::stack::check_key(&a.key)?;
         super::files::check_manifest(&a.files)?;
@@ -1976,6 +1975,24 @@ exit 0
         drop(turn);
         assert_eq!(std::fs::read(tmp.path().join("data/worker/files/K-1/0")).unwrap(), b"A=1");
         assert_eq!(d.daemon.files_slots.available_permits(), FILES_AT_ONCE, "every slot is back");
+    }
+
+    #[tokio::test]
+    async fn a_worker_box_copies_under_the_daemons_staging_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        // `stack::ensure` locks by the executor's staging dir; the daemon by key. One lock.
+        let staged = super::super::files::staged_dir(tmp.path(), "K-1").unwrap();
+        let held = d.daemon.staging_lock("K-1").await;
+        let wait = tokio::time::timeout(Duration::from_millis(200), super::super::files::staging_lock(&staged));
+        assert!(wait.await.is_err(), "a box copy waits for a removal or shipment in progress");
+        drop(held);
+        let copy = super::super::files::staging_lock(&staged).await;
+        assert!(tokio::time::timeout(Duration::from_millis(200), d.daemon.drop_staged("K-1")).await.is_err(), "and vice versa");
+        drop(copy);
+        let other = super::super::files::staging_lock(&super::super::files::staged_dir(tmp.path(), "K-2").unwrap()).await;
+        d.daemon.drop_staged("K-1").await;
+        drop(other);
     }
 
     #[tokio::test]

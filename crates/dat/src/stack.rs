@@ -592,6 +592,18 @@ pub fn noop_sink() -> Sink {
     std::sync::Arc::new(|_, _| {})
 }
 
+/// What a worker's box takes from the laptop instead of a source checkout (spec §6): the
+/// staged `files:` and the bare repo its host images are built from. `None` on the laptop.
+#[derive(Clone, Debug)]
+pub struct Shipped {
+    /// `data/worker/files/<key>`, filled by the run's last `box_files` op.
+    pub staged: PathBuf,
+    /// The gate's manifest; the staged files must match it.
+    pub files: Vec<crate::executor::ShippedFile>,
+    /// `data/repos/remote/<repo>.git`, filled by code sync.
+    pub bare: PathBuf,
+}
+
 /// Everything `stack.rs` needs for one run; owned, so it can travel to a worker later (#6).
 #[derive(Clone)]
 pub struct Target {
@@ -606,6 +618,8 @@ pub struct Target {
     pub managed: bool,
     /// Run events (box_up, box_waiting); the caller decides where they go.
     pub sink: Sink,
+    /// A worker's box inputs from the laptop; `None` on this machine.
+    pub shipped: Option<Shipped>,
 }
 
 const EXEC_TIMEOUT: Duration = Duration::from_secs(3600);
@@ -986,6 +1000,39 @@ fn reuse_decision(running: bool, ready: bool, owner: &str, wt: &Path, same_netwo
     }
 }
 
+/// The files a new box mounts, decided before admission: resolved from the source checkout
+/// here, or on a worker the staged ones the laptop shipped. Either way, the run's branch must
+/// still ignore each one.
+fn box_files(t: &Target, stack: &Stack) -> Result<Vec<(PathBuf, String)>> {
+    match (&t.shipped, t.repo.source_path()) {
+        (Some(sh), _) => {
+            let staged = crate::worker::files::verify_staged(&sh.staged, &sh.files)?;
+            check_branch_ignores(&t.wt, &staged.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>())?;
+            Ok(staged)
+        }
+        (None, Some(src)) => resolve_files(&src, &t.wt, &stack.files),
+        (None, None) if stack.files.is_empty() => Ok(vec![]),
+        (None, None) => bail!("`files:` needs the repository's `source` checkout"),
+    }
+}
+
+/// What the box mounts: on a worker, private copies in `data/boxes/<key>/files` (0700, files
+/// 0600), which teardown removes with the box dir (spec §6.1); here, the source checkout's files
+/// themselves. A worker re-verifies the staging first, so the copies are exactly the shipment
+/// `box_files` checked; its caller holds the staging lock across both.
+fn mount_files(t: &Target, dir: &Path, files: &[(PathBuf, String)]) -> Result<Vec<(PathBuf, String)>> {
+    let Some(sh) = &t.shipped else { return Ok(files.to_vec()) };
+    let staged = crate::worker::files::verify_staged(&sh.staged, &sh.files)?;
+    anyhow::ensure!(staged == files, "the staged `files:` changed since this box was admitted");
+    if staged.is_empty() {
+        return Ok(vec![]);
+    }
+    let into = dir.join("files");
+    // Exclusive: a fresh box dir has none, and mkdir never follows a symlink planted there.
+    std::fs::create_dir(&into).with_context(|| format!("create {}", into.display()))?;
+    crate::worker::files::copy_into(&staged, &into)
+}
+
 /// Box up and healthy. `Some(result)` is a box setup failure the branch may have caused,
 /// reported as gate `box`; worker-side failures are `Err`. Caller holds the key lock.
 async fn ensure(t: &Target) -> Result<Option<GateResult>> {
@@ -1015,11 +1062,7 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
     }
     let worktrees = t.wt.parent().context("worktree parent")?;
     anyhow::ensure!(mount_ok(worktrees)?, "{}", MOUNT_FIX.replace("<dir>", &worktrees.display().to_string()));
-    let files = match t.repo.source_path() {
-        Some(src) => resolve_files(&src, &t.wt, &stack.files)?,
-        None if stack.files.is_empty() => vec![],
-        None => bail!("`files:` needs the repository's `source` checkout"),
-    };
+    let files = box_files(t, stack)?;
     let memory = crate::profile::parse_bytes(&stack.memory)?;
     let limits = limits(&t.boxes)?;
     let dir = box_dir(&t.root, &t.key);
@@ -1048,10 +1091,20 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
                 let _ = std::fs::remove_file(dir.join("ready"));
                 // state.json first: the reaper treats an allowlist no state.json claims as orphaned.
                 write_state(&dir, &State { wt: t.wt.display().to_string(), proxy_key: proxy_key.clone(), managed: t.managed })?;
+                // After state.json: a failed copy leaves a dir teardown can verify and clean.
+                let mounted = {
+                    // The staged files are read under the key's staging lock (and the gate's
+                    // turn, which the daemon holds): no removal or shipment lands mid-copy.
+                    let _staging = match &t.shipped {
+                        Some(sh) => Some(crate::worker::files::staging_lock(&sh.staged).await),
+                        None => None,
+                    };
+                    mount_files(t, &dir, &files)?
+                };
                 let uplink = box_net_up(&t.root, &t.key, proxy_key.as_deref())?;
-                write_box_files(&t.root, &dir, &t.repo, proxy_key.as_deref(), &files)?;
+                write_box_files(&t.root, &dir, &t.repo, proxy_key.as_deref(), &mounted)?;
                 let spec = BoxSpec { key: &t.key, repo_name: &t.repo_name, stack, memory, wt: &t.wt, volume: &volume,
-                    proxy_key: proxy_key.as_deref(), box_dir: &dir, files: &files, managed: t.managed,
+                    proxy_key: proxy_key.as_deref(), box_dir: &dir, files: &mounted, managed: t.managed,
                     storage_driver: driver.as_deref() };
                 let out = docker(&box_run_args(&spec).iter().map(String::as_str).collect::<Vec<_>>())?;
                 drop(lock);
@@ -2217,7 +2270,7 @@ mod tests {
         // A repo of its own per mode: the two tests never compete for cache volumes.
         let t = Target { root: root.clone(), key: key.into(), repo_name: format!("stk-{network}"), repo, wt: wt.clone(), base_sha: None,
             boxes: crate::profile::Boxes { memory_budget: Some(TEST_BUDGET.into()), max: TEST_MAX }, managed: false,
-            sink: std::sync::Arc::new(move |kind, _| seen.lock().unwrap().push(kind.to_string())) };
+            sink: std::sync::Arc::new(move |kind, _| seen.lock().unwrap().push(kind.to_string())), shipped: None };
         require_capacity(&t);
 
         let r = exec(&t, "test", "echo PING | nc -w 2 redis 6379 | grep -q PONG && echo reachable").await.unwrap();
@@ -2424,5 +2477,46 @@ mod tests {
         let labelled = ["live", "dir", "kept", "orphan", "orphan", ""].map(String::from).to_vec();
         let got = orphan_keys(labelled, &[b("live")], |k| k == "dir", |k| k == "kept");
         assert_eq!(got, ["orphan"], "a kept key may be a box being created: network first, container later");
+    }
+
+    #[test]
+    fn worker_boxes_mount_copies_of_the_shipped_files() {
+        use crate::executor::ShippedFile;
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        // Outside data/worktrees, so host git needs no pin here.
+        let wt = root.join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        git_in(&wt, &["init", "-q"]);
+        std::fs::write(wt.join(".gitignore"), ".env.local\n").unwrap();
+        let files = vec![ShippedFile { rel: ".env.local".into(), size: 6, src: PathBuf::new() }];
+        crate::worker::files::stage(root, "K-1", &files, b"A=1\nB=").unwrap();
+        let repo: Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: Dockerfile, files: [.env.local]}").unwrap();
+        let shipped = Shipped { staged: crate::worker::files::staged_dir(root, "K-1").unwrap(), files: files.clone(),
+            bare: root.join("data/repos/remote/aym.git") };
+        let t = Target { root: root.into(), key: "K-1".into(), repo_name: "aym".into(), repo, wt: wt.clone(), base_sha: None,
+            boxes: Default::default(), managed: true, sink: noop_sink(), shipped: Some(shipped) };
+        let stack = t.repo.stack.clone().unwrap();
+        let found = box_files(&t, &stack).unwrap();
+        assert_eq!(found, [(root.join("data/worker/files/K-1/0"), ".env.local".to_string())]);
+        let dir = root.join("data/boxes/K-1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mounted = mount_files(&t, &dir, &found).unwrap();
+        assert_eq!(mounted, [(dir.join("files/0"), ".env.local".to_string())]);
+        assert_eq!(std::fs::read(dir.join("files/0")).unwrap(), b"A=1\nB=");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&dir.join("files")), mode(&dir.join("files/0"))), (0o700, 0o600));
+        // A branch that stops ignoring the file gets no box.
+        std::fs::write(wt.join(".gitignore"), "").unwrap();
+        assert!(box_files(&t, &stack).unwrap_err().to_string().contains("not ignored"));
+        // Neither does a gate whose manifest isn't what was staged.
+        std::fs::write(wt.join(".gitignore"), ".env.local\n").unwrap();
+        let mut other = t.clone();
+        other.shipped.as_mut().unwrap().files[0].size = 7;
+        assert!(box_files(&other, &stack).unwrap_err().to_string().contains("not the ones this gate names"));
+        // On this machine nothing is copied: the source checkout's files are mounted.
+        let here = Target { shipped: None, ..t.clone() };
+        assert_eq!(mount_files(&here, &dir, &found).unwrap(), found);
     }
 }

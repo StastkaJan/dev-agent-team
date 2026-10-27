@@ -221,7 +221,8 @@ pub struct LocalExecutor {
     pub root: PathBuf,
     /// This machine's box limits: the laptop profile's, or a worker's own config/local/worker.
     pub boxes: Boxes,
-    /// Worker daemon: reap only boxes this root made; a laptop on the same Docker has its own.
+    /// A worker daemon's executor: it reaps only boxes this root made, and its boxes take
+    /// `files:` and host images from what the laptop shipped (spec §6).
     pub owned_only: bool,
 }
 
@@ -324,9 +325,17 @@ impl Executor for LocalExecutor {
 
     fn gate<'a>(&'a self, spec: &'a GateSpec, kind: GateKind, sink: stack::Sink) -> BoxFut<'a, Vec<GateResult>> {
         Box::pin(async move {
+            let shipped = match self.owned_only {
+                true => Some(stack::Shipped {
+                    staged: crate::worker::files::staged_dir(&self.root, &spec.key)?,
+                    files: spec.files.clone(),
+                    bare: self.bare_repo(&spec.repo_name)?,
+                }),
+                false => None,
+            };
             let t = stack::Target {
                 root: self.root.clone(), key: spec.key.clone(), repo_name: spec.repo_name.clone(), repo: spec.repo.clone(),
-                wt: spec.wt.clone(), base_sha: spec.base_sha.clone(), boxes: self.boxes.clone(), managed: spec.managed, sink,
+                wt: spec.wt.clone(), base_sha: spec.base_sha.clone(), boxes: self.boxes.clone(), managed: spec.managed, sink, shipped,
             };
             Ok(match kind {
                 GateKind::Setup => gates::setup(&t).await?.into_iter().collect(),
@@ -432,5 +441,33 @@ mod tests {
         exec.forget("K-1").await.unwrap();
         assert!(!wt.exists());
         assert!(!git(&src, &["worktree", "list"]).contains("K-1"));
+    }
+
+    #[tokio::test]
+    async fn a_worker_executors_boxes_take_the_shipped_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        git(&wt, &["init", "-q"]);
+        std::fs::write(wt.join(".gitignore"), ".env.local\n").unwrap();
+        // No such box exists, so `ensure` builds one and decides its files first.
+        let key = format!("T3-{}", crate::runner::random_key().unwrap());
+        let repo: crate::profile::Repo = serde_yaml::from_str(
+            "vcs: local\ncommands: {setup: 'true'}\nstack: {dockerfile: Dockerfile, files: [.env.local]}").unwrap();
+        let files = vec![ShippedFile { rel: ".env.local".into(), size: 3, src: PathBuf::new() }];
+        let spec = GateSpec { key: key.clone(), repo_name: "aym".into(), repo, wt, base_sha: None, managed: true, files: files.clone() };
+        let gate = |owned_only| {
+            let exec = LocalExecutor { root: tmp.path().to_path_buf(), boxes: Default::default(), owned_only };
+            let spec = spec.clone();
+            async move { exec.gate(&spec, GateKind::Setup, stack::noop_sink()).await.unwrap_err().to_string() }
+        };
+        let e = gate(true).await;
+        assert!(e.contains("no `files:` were shipped"), "a worker's box takes the staged files: {e}");
+        crate::worker::files::stage(tmp.path(), &key, &[ShippedFile { size: 2, ..files[0].clone() }], b"A=").unwrap();
+        let e = gate(true).await;
+        assert!(e.contains("not the ones this gate names"), "{e}");
+        let e = gate(false).await;
+        assert!(e.contains("needs the repository's `source` checkout"), "here, the source checkout's: {e}");
+        assert!(!tmp.path().join("data/boxes").join(&key).exists(), "no box dir before the files check out");
     }
 }

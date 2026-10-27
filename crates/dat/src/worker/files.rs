@@ -88,6 +88,17 @@ pub fn staged_dir(root: &Path, key: &str) -> Result<PathBuf> {
     Ok(root.join("data/worker/files").join(key))
 }
 
+/// The lock a key's staged files are written, removed and copied into a box under: the daemon's
+/// `box_files`, teardown, forget and reap, and a worker box's `stack::ensure`. One per staging
+/// dir in this process, so the daemon and its executor share it without knowing each other.
+pub async fn staging_lock(staged: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock, Mutex};
+    static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
+    let lock = LOCKS.lock().unwrap().entry(staged.to_path_buf()).or_default().clone();
+    lock.lock_owned().await
+}
+
 /// Reads a regular file, never through a symlink: the opened file must be the one
 /// `symlink_metadata` saw. Reads at most one byte past the cap, so a file that grew is caught
 /// by the caller's size checks without reading it all.
@@ -108,6 +119,8 @@ fn read_regular(p: &Path) -> Result<Vec<u8>> {
 fn write_private(p: &Path, bytes: &[u8]) -> Result<()> {
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(p)
         .with_context(|| p.display().to_string())?;
+    // Exactly 0600 whatever the umask; on the fd, so never through a path.
+    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     f.write_all(bytes)?;
     f.sync_all()?;
     Ok(())
