@@ -109,7 +109,7 @@ pub async fn staging_lock(staged: &Path) -> tokio::sync::OwnedMutexGuard<()> {
 /// `symlink_metadata` saw. Reads at most one byte past the cap, so a file that grew is caught
 /// by the caller's size checks without reading it all. Also returns `symlink_metadata`'s
 /// permission bits, masked with `MODE_MASK`.
-fn read_regular(p: &Path) -> Result<(Vec<u8>, u32)> {
+pub(crate) fn read_regular(p: &Path) -> Result<(Vec<u8>, u32)> {
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
     let link = std::fs::symlink_metadata(p)?;

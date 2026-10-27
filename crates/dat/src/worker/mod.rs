@@ -4,6 +4,7 @@
 pub mod ops;
 pub mod daemon;
 pub mod files;
+pub mod images;
 pub mod pipe;
 #[cfg(test)]
 pub(crate) mod testing;

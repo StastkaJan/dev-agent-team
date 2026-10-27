@@ -454,19 +454,32 @@ pub enum ImageSource {
     Host(String),
     /// Branch changed the context: build it inside the box.
     Build { context: String, build_args: BTreeMap<String, String> },
+    /// Worker: no image of the base commit's context yet; build it on the host from the
+    /// worker's bare repo (spec §6.2).
+    HostBuild { context: String, build_args: BTreeMap<String, String> },
 }
 
-/// `labelled`: host image with `dat.context=<tree hash>`; `latest`: host `<image>:latest`;
-/// `changed`: the run's branch changed the context compared with its base.
-pub fn resolve_source(entry: &PreloadImage, labelled: Option<String>, latest: Option<String>, changed: bool) -> anyhow::Result<ImageSource> {
-    let missing = || anyhow::anyhow!("image {} is not on this worker; build it as the project's README says (see `dat stack images`)", entry.image());
+/// `labelled`: host image with `dat.context=<tree hash>` (the branch's HEAD here, the base
+/// commit's on a worker); `latest`: host `<image>:latest`; `changed`: the run's branch changed
+/// the context compared with its base; `on_worker`: the box is on a LAN worker (spec §6.2).
+pub fn resolve_source(entry: &PreloadImage, labelled: Option<String>, latest: Option<String>, changed: bool, on_worker: bool) -> anyhow::Result<ImageSource> {
+    let missing = || match (entry, on_worker) {
+        (PreloadImage::Plain(_), true) => anyhow::anyhow!("image {} is not on this worker, and a plain `preload_images` entry has no context \
+            to build it from: give it a `context`, or build it on the worker by hand", entry.image()),
+        _ => anyhow::anyhow!("image {} is not on this worker; build it as the project's README says (see `dat stack images`)", entry.image()),
+    };
     match entry {
         PreloadImage::Plain(_) => latest.map(ImageSource::Host).ok_or_else(missing),
-        PreloadImage::Built { context, build_args, .. } => match (labelled, changed) {
-            (Some(id), _) => Ok(ImageSource::Host(id)),
-            (None, false) => latest.map(ImageSource::Host).ok_or_else(missing),
-            (None, true) => Ok(ImageSource::Build { context: context.clone(), build_args: build_args.clone() }),
-        },
+        PreloadImage::Built { context, build_args, .. } => {
+            let in_box = || ImageSource::Build { context: context.clone(), build_args: build_args.clone() };
+            match (labelled, changed, on_worker) {
+                (_, true, true) => Ok(in_box()),
+                (Some(id), _, _) => Ok(ImageSource::Host(id)),
+                (None, false, true) => Ok(ImageSource::HostBuild { context: context.clone(), build_args: build_args.clone() }),
+                (None, false, false) => latest.map(ImageSource::Host).ok_or_else(missing),
+                (None, true, false) => Ok(in_box()),
+            }
+        }
     }
 }
 
@@ -850,7 +863,7 @@ enum SetupErr {
 /// Every failure point of box setup. Whether the branch can cause it decides `SetupErr`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
-    Dockerd, DockerConfig, ResolvConf, Reset, PreloadHost, PreloadLoad, PreloadTag, PreloadBuild, Prune,
+    Dockerd, DockerConfig, ResolvConf, Reset, PreloadHost, PreloadLoad, PreloadTag, PreloadBuild, WorkerBuild, Prune,
     InBoxBuild, ComposeConfig, ComposeBuild, Prepare, ComposeUp, FinalSweep,
 }
 
@@ -859,7 +872,7 @@ impl Step {
         match self {
             Step::Dockerd => "inner dockerd", Step::DockerConfig => "docker config", Step::ResolvConf => "resolv.conf",
             Step::Reset => "reset inner daemon", Step::PreloadHost => "preload host", Step::PreloadLoad => "load",
-            Step::PreloadTag => "tag", Step::PreloadBuild => "build", Step::Prune => "image prune",
+            Step::PreloadTag => "tag", Step::PreloadBuild => "build", Step::WorkerBuild => "worker build", Step::Prune => "image prune",
             Step::InBoxBuild => "docker build", Step::ComposeConfig => "compose config", Step::ComposeBuild => "compose build",
             Step::Prepare => "prepare", Step::ComposeUp => "compose up", Step::FinalSweep => "final sweep",
         }
@@ -871,7 +884,7 @@ impl Step {
         match self {
             Step::InBoxBuild | Step::ComposeConfig | Step::ComposeBuild | Step::Prepare | Step::ComposeUp | Step::PreloadBuild => true,
             Step::Dockerd | Step::DockerConfig | Step::ResolvConf | Step::Reset | Step::PreloadHost | Step::PreloadLoad
-            | Step::PreloadTag | Step::Prune | Step::FinalSweep => false,
+            | Step::PreloadTag | Step::WorkerBuild | Step::Prune | Step::FinalSweep => false,
         }
     }
 
@@ -1252,7 +1265,7 @@ fn host_id(reference: &str) -> Result<Option<String>> {
     Ok(out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()))
 }
 
-fn host_labelled(image: &str, tree: &str) -> Result<Option<String>> {
+pub(crate) fn host_labelled(image: &str, tree: &str) -> Result<Option<String>> {
     let out = docker(&["images", "--no-trunc", "--filter", &format!("reference={image}"), "--filter", &format!("label=dat.context={tree}"), "--format", "{{.ID}}"])?;
     Ok(String::from_utf8_lossy(&out.stdout).lines().next().map(String::from))
 }
@@ -1261,20 +1274,44 @@ fn host_labelled(image: &str, tree: &str) -> Result<Option<String>> {
 async fn preload(t: &Target, entry: &PreloadImage) -> Result<Value, SetupErr> {
     let image = entry.image();
     let host = |e: anyhow::Error| Step::PreloadHost.fail(e);
+    if t.shipped.is_some() {
+        // A laptop named this entry: never an option, a tag or a path outside the repository.
+        crate::worker::images::check_entry(entry).map_err(host)?;
+    }
     let latest = host_id(&format!("{image}:latest")).map_err(host)?;
-    let (labelled, changed) = match entry {
-        PreloadImage::Built { context, .. } => {
+    let (labelled, changed) = match (entry, &t.shipped) {
+        // A worker labels by the context at the run's base: its bare repo has none of the
+        // branch's work, and a context the branch changed is built in the box (spec §6.2).
+        (PreloadImage::Built { context, .. }, Some(sh)) => {
+            let base = t.base_sha.as_deref().context("a worker builds host images at the run's base commit, and the gate names none").map_err(host)?;
+            let tree = crate::worker::images::context_tree(&sh.bare, base, context).map_err(host)?;
+            (host_labelled(image, &tree).map_err(host)?, crate::git::path_changed(&t.wt, base, context).map_err(host)?)
+        }
+        (PreloadImage::Built { context, .. }, None) => {
             let dirty = crate::git::path_dirty(&t.wt, context).map_err(host)?;
             let labelled = if dirty { None } else { host_labelled(image, &crate::git::tree_hash(&t.wt, context).map_err(host)?).map_err(host)? };
             let changed = match &t.base_sha { Some(base) => crate::git::path_changed(&t.wt, base, context).map_err(host)?, None => false };
             (labelled, changed)
         }
-        PreloadImage::Plain(_) => (None, false),
+        (PreloadImage::Plain(_), _) => (None, false),
     };
     let tag = format!("{image}:latest");
     let key = &t.key;
     let fail = |s: Step, out: String| s.fail(anyhow::anyhow!("{image}: {} failed:\n{out}", s.label()));
-    match resolve_source(entry, labelled, latest, changed).map_err(host)? {
+    let (source, built) = match resolve_source(entry, labelled, latest, changed, t.shipped.is_some()).map_err(host)? {
+        ImageSource::HostBuild { context, build_args } => {
+            let sh = t.shipped.as_ref().context("only a worker builds host images").map_err(host)?;
+            let base = t.base_sha.as_deref().context("no base commit to build at").map_err(host)?;
+            // The box's own verified copies (`mount_files`), not the staging: a later shipment
+            // or a reap can't change what this build reads.
+            let files = crate::worker::files::staged_pairs(&box_dir(&t.root, key).join("files"), &sh.files);
+            let id = crate::worker::images::build(&t.root, &sh.bare, base, image, &context, &build_args, &files).await
+                .map_err(|e| Step::WorkerBuild.fail(e))?;
+            (ImageSource::Host(id), true)
+        }
+        s => (s, false),
+    };
+    match source {
         ImageSource::Host(id) => {
             let (present, _) = in_box(key, &format!("docker image inspect {id} >/dev/null 2>&1"), Duration::from_secs(30)).await?;
             if !present {
@@ -1286,13 +1323,14 @@ async fn preload(t: &Target, entry: &PreloadImage) -> Result<Value, SetupErr> {
             let (ok, out) = in_box(key, &format!("docker tag {id} {} && for i in $(docker images --no-trunc -q {}); do [ \"$i\" = {id} ] || docker rmi -f \"$i\" >/dev/null; done",
                 sh_quote(&tag), sh_quote(image)), Duration::from_secs(120)).await?;
             if !ok { return Err(fail(Step::PreloadTag, out)); }
-            Ok(json!({"image": image, "source": "host", "id": id, "copied": !present}))
+            Ok(json!({"image": image, "source": if built { "worker-build" } else { "host" }, "id": id, "copied": !present}))
         }
         ImageSource::Build { context, build_args } => {
             let (ok, out) = in_box(key, &build_cmd(None, &tag, &build_args, &context), Duration::from_secs(3600)).await?;
             if !ok { return Err(fail(Step::PreloadBuild, out)); } // the branch changed the context
             Ok(json!({"image": image, "source": "build", "context": context}))
         }
+        ImageSource::HostBuild { .. } => Err(host(anyhow::anyhow!("{image}: the worker build was not made"))),
     }
 }
 
@@ -1975,7 +2013,7 @@ mod tests {
     #[test]
     fn setup_failures_split_into_worker_and_branch() {
         use Step::*;
-        let worker = [Dockerd, DockerConfig, ResolvConf, Reset, PreloadHost, PreloadLoad, PreloadTag, Prune, FinalSweep];
+        let worker = [Dockerd, DockerConfig, ResolvConf, Reset, PreloadHost, PreloadLoad, PreloadTag, WorkerBuild, Prune, FinalSweep];
         let branch = [InBoxBuild, ComposeConfig, ComposeBuild, Prepare, ComposeUp, PreloadBuild];
         for s in worker {
             assert!(matches!(s.fail(anyhow::anyhow!("x")), SetupErr::Infra(_)), "{s:?} is the worker's doing: it must escalate as Infra");
@@ -1983,7 +2021,7 @@ mod tests {
         for s in branch {
             assert!(matches!(s.fail(anyhow::anyhow!("x")), SetupErr::Gate(_)), "{s:?} may be the branch's doing: it must reach the agent as gate `box`");
         }
-        assert_eq!(worker.len() + branch.len(), 15, "this test's lists must cover every Step (add the new one to worker or branch)");
+        assert_eq!(worker.len() + branch.len(), 16, "this test's lists must cover every Step (add the new one to worker or branch)");
     }
 
     #[test]
@@ -2067,16 +2105,25 @@ mod tests {
         use crate::profile::PreloadImage;
         let built = PreloadImage::Built { image: "ssp-app".into(), context: "_docker/app".into(), build_args: [("DOCKER_UID".into(), "1000".into())].into() };
         let plain = PreloadImage::Plain("ssp-rabbit".into());
-        // exact label match wins, even if the context changed
-        assert_eq!(resolve_source(&built, Some("sha256:l".into()), Some("sha256:x".into()), true).unwrap(), ImageSource::Host("sha256:l".into()));
-        // unchanged context: the host's latest
-        assert_eq!(resolve_source(&built, None, Some("sha256:x".into()), false).unwrap(), ImageSource::Host("sha256:x".into()));
-        // changed context: build in the box
-        assert!(matches!(resolve_source(&built, None, Some("sha256:x".into()), true).unwrap(), ImageSource::Build { context, .. } if context == "_docker/app"));
-        assert_eq!(resolve_source(&plain, None, Some("sha256:r".into()), true).unwrap(), ImageSource::Host("sha256:r".into()));
-        let err = resolve_source(&plain, None, None, false).unwrap_err().to_string();
+        let host = |s: &str| ImageSource::Host(s.into());
+        // This machine: an exact label wins even if the context changed; an unchanged context
+        // takes the host's latest; a changed one is built in the box.
+        assert_eq!(resolve_source(&built, Some("sha256:l".into()), Some("sha256:x".into()), true, false).unwrap(), host("sha256:l"));
+        assert_eq!(resolve_source(&built, None, Some("sha256:x".into()), false, false).unwrap(), host("sha256:x"));
+        assert!(matches!(resolve_source(&built, None, Some("sha256:x".into()), true, false).unwrap(), ImageSource::Build { context, .. } if context == "_docker/app"));
+        assert_eq!(resolve_source(&plain, None, Some("sha256:r".into()), true, false).unwrap(), host("sha256:r"));
+        let err = resolve_source(&plain, None, None, false, false).unwrap_err().to_string();
         assert!(err.contains("ssp-rabbit") && err.contains("README"), "{err}");
-        assert!(resolve_source(&built, None, None, false).is_err());
+        assert!(resolve_source(&built, None, None, false, false).is_err());
+        // A worker labels by the base commit, so a changed context always builds in the box; an
+        // unchanged one without its labelled image is built on the worker, never taken from latest.
+        assert!(matches!(resolve_source(&built, Some("sha256:l".into()), None, true, true).unwrap(), ImageSource::Build { .. }));
+        assert_eq!(resolve_source(&built, Some("sha256:l".into()), Some("sha256:x".into()), false, true).unwrap(), host("sha256:l"));
+        assert!(matches!(resolve_source(&built, None, Some("sha256:x".into()), false, true).unwrap(),
+            ImageSource::HostBuild { context, build_args } if context == "_docker/app" && build_args["DOCKER_UID"] == "1000"));
+        assert_eq!(resolve_source(&plain, None, Some("sha256:r".into()), false, true).unwrap(), host("sha256:r"));
+        let err = resolve_source(&plain, None, None, false, true).unwrap_err().to_string();
+        assert!(err.contains("not on this worker") && err.contains("context"), "{err}");
     }
 
     #[test]
