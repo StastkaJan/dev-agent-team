@@ -194,6 +194,37 @@ pub fn path_dirty(wt: &Path, path: &str) -> Result<bool> {
     diff_quiet(wt, "HEAD", path)
 }
 
+/// Removes a linked worktree and its registration in the repository. A worktree that is
+/// already gone is fine.
+pub fn remove_worktree(wt: &Path) -> Result<()> {
+    if !wt.exists() {
+        return Ok(());
+    }
+    let common = common_dir(wt)?;
+    let out = Command::new("git").arg("--git-dir").arg(&common).args(["worktree", "remove", "--force"]).arg(wt).output()?;
+    if !out.status.success() {
+        std::fs::remove_dir_all(wt)?;
+        let _ = Command::new("git").arg("--git-dir").arg(&common).args(["worktree", "prune"]).output();
+    }
+    Ok(())
+}
+
+/// A full commit id (SHA-1 or SHA-256), as a worker accepts revisions from the laptop: never a
+/// name or anything that could pass for an option.
+pub fn valid_sha(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// A branch name git accepts and that can't pass for an option.
+pub fn check_branch(name: &str) -> Result<()> {
+    let ok = !name.starts_with('-')
+        && Command::new("git").args(["check-ref-format", "--branch", name]).output().is_ok_and(|o| o.status.success());
+    if !ok {
+        bail!("invalid branch name {name:?}");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,5 +408,15 @@ mod tests {
         commit_all(wt, "dockerfile").unwrap();
         assert!(!path_dirty(wt, "_docker/app").unwrap());
         assert_ne!(tree_hash(wt, "_docker/app").unwrap(), tree);
+    }
+
+    #[test]
+    fn revs_and_branch_names_are_checked() {
+        assert!(valid_sha(&"a".repeat(40)) && valid_sha(&"0".repeat(64)));
+        assert!(!valid_sha("main") && !valid_sha(&"A".repeat(40)) && !valid_sha("--output=/tmp/x"));
+        assert!(check_branch("dat-K-1").is_ok() && check_branch("feature/x").is_ok());
+        for bad in ["-x", "a..b", "a b", "", "x.lock", "--output=/tmp/x"] {
+            assert!(check_branch(bad).is_err(), "{bad:?}");
+        }
     }
 }

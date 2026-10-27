@@ -1393,26 +1393,39 @@ where F: Fn(String) -> Fut, Fut: std::future::Future<Output = Result<()>> {
 /// Removes every managed box whose run no longer needs one (`keep` says which runs do).
 /// Also finishes teardowns that removed the container but left the box dir (worktree was dirty),
 /// and removes box networks, egress containers and box allowlists nothing owns any more.
-/// Skips boxes a run holds the lock for.
-pub async fn reap(root: &Path, keep: impl Fn(&str) -> bool) -> Result<(Vec<String>, Vec<ReapFailure>)> {
-    let boxes = list()?;
-    let (removed, mut failed) = reap_with(root, &boxes, keep, unix_now(), |key| async move { teardown_locked(root, &key).await }).await;
+/// Skips boxes a run holds the lock for. `owned_only` (a worker daemon): only boxes this root
+/// made, and no orphan passes, since a laptop on the same Docker owns the rest.
+pub async fn reap(root: &Path, keep: impl Fn(&str) -> bool, owned_only: bool) -> Result<(Vec<String>, Vec<ReapFailure>)> {
+    let listed = list()?;
+    let boxes: Vec<BoxInfo> = listed.iter().filter(|b| !owned_only || box_dir(root, &b.key).exists()).cloned().collect();
+    let (removed, mut failed) = reap_with(root, &boxes, &keep, unix_now(), |key| async move { teardown_locked(root, &key).await }).await;
+    if owned_only {
+        return Ok((removed, failed));
+    }
     let nets = docker(&["network", "ls", "--filter", "label=dat.box", "--format", "{{.Label \"dat.box\"}}"])?;
     let egress = docker(&["ps", "-a", "--filter", "label=dat.egress", "--format", "{{.Label \"dat.egress\"}}"])?;
-    let mut orphans: Vec<String> = [nets, egress].iter().flat_map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::trim).map(String::from).collect::<Vec<_>>())
-        .filter(|k| !k.is_empty()).collect();
-    orphans.sort();
-    orphans.dedup();
-    for key in orphans.iter().map(String::as_str) {
-        if boxes.iter().any(|b| b.key == key) || box_dir(root, key).exists() { continue; }
-        if let Ok(Some(_lock)) = try_lock_key(root, key) {
-            if !box_dir(root, key).exists() && !list()?.iter().any(|b| b.key == key) {
-                if let Err(e) = box_net_down(key) { failed.push((key.to_string(), format!("{e:#}"), false)); }
+    let labelled: Vec<String> = [nets, egress].iter()
+        .flat_map(|o| String::from_utf8_lossy(&o.stdout).lines().map(|l| l.trim().to_string()).collect::<Vec<_>>())
+        .collect();
+    for key in orphan_keys(labelled, &listed, |k| box_dir(root, k).exists(), &keep) {
+        if let Ok(Some(_lock)) = try_lock_key(root, &key) {
+            if !box_dir(root, &key).exists() && !list()?.iter().any(|b| b.key == key) {
+                if let Err(e) = box_net_down(&key) { failed.push((key.clone(), format!("{e:#}"), false)); }
             }
         }
     }
     reap_allowlists(root)?;
     Ok((removed, failed))
+}
+
+/// Keys with a box network or egress container but no box, no box dir, and not kept: a kept key
+/// may be a box being created, whose network exists before its container.
+fn orphan_keys(mut labelled: Vec<String>, boxes: &[BoxInfo], has_dir: impl Fn(&str) -> bool, keep: impl Fn(&str) -> bool) -> Vec<String> {
+    labelled.retain(|k| !k.is_empty());
+    labelled.sort();
+    labelled.dedup();
+    labelled.retain(|k| !boxes.iter().any(|b| &b.key == k) && !has_dir(k) && !keep(k));
+    labelled
 }
 
 /// Removes `proxy` box allowlists no box claims (a teardown killed midway). File names are read
@@ -2234,5 +2247,13 @@ mod tests {
 
     fn unsafe_uid() -> u32 {
         String::from_utf8(std::process::Command::new("id").arg("-u").output().unwrap().stdout).unwrap().trim().parse().unwrap()
+    }
+
+    #[test]
+    fn orphan_networks_spare_kept_owned_and_live_keys() {
+        let b = |k: &str| BoxInfo { key: k.into(), repo: "r".into(), memory: 0, volume: String::new(), proxy_key: String::new(), managed: true, running: true };
+        let labelled = ["live", "dir", "kept", "orphan", "orphan", ""].map(String::from).to_vec();
+        let got = orphan_keys(labelled, &[b("live")], |k| k == "dir", |k| k == "kept");
+        assert_eq!(got, ["orphan"], "a kept key may be a box being created: network first, container later");
     }
 }

@@ -1,0 +1,426 @@
+//! The operations the issue track runs on the machine that owns a run (spec §3.1).
+//! `LocalExecutor` is this machine and wraps runner/gates/stack/git unchanged;
+//! `worker::remote::RemoteExecutor` sends each call to a LAN worker, whose daemon runs a
+//! `LocalExecutor` of its own. Push, PRs, the tracker and the DB never go through here.
+
+use crate::config::Agent;
+use crate::gates::{self, GateResult};
+use crate::profile::{Boxes, Repo};
+use crate::runner::{self, Outcome};
+use crate::{git, stack};
+use anyhow::{bail, ensure, Result};
+use dat_core::stream::Signal;
+use serde::{Deserialize, Serialize};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+
+pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
+/// Each raw stream line of an agent job, with its parsed signal.
+pub type LineSink<'a> = &'a mut (dyn FnMut(&str, &Signal) + Send + 'a);
+
+/// Commits of history in a worker's first fetch of a repository (spec §5).
+pub const DEFAULT_HISTORY_DEPTH: u32 = 20;
+
+/// One agent job, owned and serializable: it may run on another machine. `prompt` and
+/// `schema` are text because that machine has no copy of prompts/ and schemas/. `token` is
+/// sent to a worker but never written to its disk (spec §4.3).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct JobSpec {
+    pub id: String,
+    pub agent: Agent,
+    pub prompt: String,
+    pub schema: String,
+    pub input: serde_json::Value,
+    /// The run's worktree on the executing machine.
+    pub worktree: Option<PathBuf>,
+    pub token: (String, String),
+    pub proxy_key: String,
+    /// (repo name, git dir) on the executing machine, mounted at /refs/<name>.
+    pub refs: Vec<(String, PathBuf)>,
+}
+
+/// A gate run's inputs; the executor adds its own root, box limits and event sink.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GateSpec {
+    pub key: String,
+    pub repo_name: String,
+    pub repo: Repo,
+    pub wt: PathBuf,
+    pub base_sha: Option<String>,
+    pub managed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GateKind {
+    Setup,
+    Tests,
+    Green,
+}
+
+/// Git on a run's worktree (spec §3.1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitOp {
+    Head,
+    Diff { base: String, stat: bool },
+    ChangedFiles { base: String },
+    CommitAll { message: String },
+    ResetTo { sha: String },
+    Squash { base: String, message: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitOut {
+    Text(String),
+    Files(Vec<String>),
+    Commit(Option<String>),
+    Done,
+}
+
+impl GitOut {
+    fn text(self) -> Result<String> {
+        match self {
+            GitOut::Text(t) => Ok(t),
+            other => bail!("git: expected text, got {other:?}"),
+        }
+    }
+
+    fn done(self) -> Result<()> {
+        match self {
+            GitOut::Done => Ok(()),
+            other => bail!("git: expected done, got {other:?}"),
+        }
+    }
+}
+
+/// A run's worktree at `start`. `source` is this machine's checkout; a worker has none and
+/// uses the bare repository the git tunnel filled (`start` is then a synced commit).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeSpec {
+    pub key: String,
+    pub repo_name: String,
+    pub branch: String,
+    pub start: String,
+    #[serde(skip)]
+    pub source: Option<PathBuf>,
+}
+
+/// Laptop → worker code sync (spec §5): the commits a worker needs, at history `depth`.
+/// The author identity is the laptop's, so the run's commits look the same on either machine.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncSpec {
+    pub repo: String,
+    pub wants: Vec<String>,
+    pub depth: u32,
+    pub author_name: Option<String>,
+    pub author_email: Option<String>,
+    /// The laptop exports exactly `wants` as `refs/dat-export/<export>/<sha>` for one attempt;
+    /// its upload-pack shows nothing else (filled by `RemoteExecutor`).
+    #[serde(default)]
+    pub export: String,
+    /// The laptop's checkout, served by `git upload-pack`.
+    #[serde(skip)]
+    pub source: PathBuf,
+}
+
+/// Worker → laptop: the run branch into the laptop's `refs/dat/run/<key>`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FetchSpec {
+    pub repo: String,
+    pub key: String,
+    pub branch: String,
+    #[serde(skip)]
+    pub source: PathBuf,
+}
+
+/// What a reaper pass removed, and its failures as (key, error, error changed).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Reaped {
+    pub removed: Vec<String>,
+    pub failed: Vec<(String, String, bool)>,
+}
+
+pub trait Executor: Send + Sync {
+    /// The worker's name; `None` is this machine.
+    fn worker(&self) -> Option<&str>;
+    /// Makes `spec.wants` present on the executing machine. No-op here: the source is local.
+    fn sync_code<'a>(&'a self, spec: &'a SyncSpec) -> BoxFut<'a, ()>;
+    /// Fetches the run branch back; the fetched commit, or `None` when nothing travels.
+    fn fetch_commits<'a>(&'a self, spec: &'a FetchSpec) -> BoxFut<'a, Option<String>>;
+    fn prepare_worktree<'a>(&'a self, spec: &'a WorktreeSpec) -> BoxFut<'a, PathBuf>;
+    /// Points the worktree's branch at `base` (discarding its work); setup reruns after.
+    fn restart<'a>(&'a self, wt: &'a Path, branch: &'a str, base: &'a str) -> BoxFut<'a, ()>;
+    /// Box teardown plus worktree removal (Plan 3's migration cleans an old worker with it).
+    fn forget<'a>(&'a self, key: &'a str) -> BoxFut<'a, ()>;
+    /// Runs one agent job. `op` is the caller's id for it: a worker resumes the same op after
+    /// a reconnect or a laptop restart.
+    fn agent_job<'a>(&'a self, spec: JobSpec, op: &'a str, on_line: LineSink<'a>) -> BoxFut<'a, Outcome>;
+    /// Follows agent op `op` (job `job`), started before a `dat serve` restart, to its outcome.
+    fn resume_job<'a>(&'a self, op: &'a str, job: &'a str, on_line: LineSink<'a>) -> BoxFut<'a, Outcome>;
+    /// Stops an op started by an earlier `agent_job` call. No-op here.
+    fn cancel<'a>(&'a self, op: &'a str) -> BoxFut<'a, ()>;
+    fn gate<'a>(&'a self, spec: &'a GateSpec, kind: GateKind, sink: stack::Sink) -> BoxFut<'a, Vec<GateResult>>;
+    fn git<'a>(&'a self, wt: &'a Path, op: GitOp) -> BoxFut<'a, GitOut>;
+    /// Sweeps a running box's worktree before host git touches it (stack repos only).
+    fn sweep<'a>(&'a self, key: &'a str, sink: stack::Sink) -> BoxFut<'a, ()>;
+    fn teardown<'a>(&'a self, key: &'a str) -> BoxFut<'a, ()>;
+    /// Removes every box except those of `keep`.
+    fn reap<'a>(&'a self, keep: Vec<String>) -> BoxFut<'a, Reaped>;
+}
+
+impl<'e> dyn Executor + 'e {
+    pub async fn head(&self, wt: &Path) -> Result<String> {
+        self.git(wt, GitOp::Head).await?.text()
+    }
+
+    pub async fn diff(&self, wt: &Path, base: &str, stat: bool) -> Result<String> {
+        self.git(wt, GitOp::Diff { base: base.into(), stat }).await?.text()
+    }
+
+    pub async fn changed_files(&self, wt: &Path, base: &str) -> Result<Vec<String>> {
+        match self.git(wt, GitOp::ChangedFiles { base: base.into() }).await? {
+            GitOut::Files(f) => Ok(f),
+            other => bail!("git changed_files: unexpected {other:?}"),
+        }
+    }
+
+    pub async fn commit_all(&self, wt: &Path, message: &str) -> Result<Option<String>> {
+        match self.git(wt, GitOp::CommitAll { message: message.into() }).await? {
+            GitOut::Commit(c) => Ok(c),
+            other => bail!("git commit_all: unexpected {other:?}"),
+        }
+    }
+
+    pub async fn reset_to(&self, wt: &Path, sha: &str) -> Result<()> {
+        self.git(wt, GitOp::ResetTo { sha: sha.into() }).await?.done()
+    }
+
+    pub async fn squash(&self, wt: &Path, base: &str, message: &str) -> Result<()> {
+        self.git(wt, GitOp::Squash { base: base.into(), message: message.into() }).await?.done()
+    }
+}
+
+/// This machine: today's runner, gates, stack and git code.
+#[derive(Debug, Clone)]
+pub struct LocalExecutor {
+    pub root: PathBuf,
+    /// This machine's box limits: the laptop profile's, or a worker's own config/local/worker.
+    pub boxes: Boxes,
+    /// Worker daemon: reap only boxes this root made; a laptop on the same Docker has its own.
+    pub owned_only: bool,
+}
+
+impl LocalExecutor {
+    pub fn new(root: &Path, boxes: Boxes) -> Self {
+        Self { root: root.to_path_buf(), boxes, owned_only: false }
+    }
+
+    /// The bare repository a worker fills through the git tunnel (spec §5).
+    pub fn bare_repo(&self, repo: &str) -> Result<PathBuf> {
+        stack::check_key(repo)?;
+        Ok(self.root.join("data/repos/remote").join(format!("{repo}.git")))
+    }
+
+    fn worktree(&self, key: &str) -> PathBuf {
+        self.root.join("data/worktrees").join(key)
+    }
+
+    fn has_box(&self, key: &str) -> bool {
+        self.root.join("data/boxes").join(key).exists()
+            || stack::list().map(|boxes| boxes.iter().any(|b| b.key == key)).unwrap_or(false)
+    }
+}
+
+impl Executor for LocalExecutor {
+    fn worker(&self) -> Option<&str> {
+        None
+    }
+
+    fn sync_code<'a>(&'a self, _spec: &'a SyncSpec) -> BoxFut<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn fetch_commits<'a>(&'a self, _spec: &'a FetchSpec) -> BoxFut<'a, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn prepare_worktree<'a>(&'a self, spec: &'a WorktreeSpec) -> BoxFut<'a, PathBuf> {
+        Box::pin(async move {
+            let source = match &spec.source {
+                Some(s) => s.clone(),
+                None => {
+                    let bare = self.bare_repo(&spec.repo_name)?;
+                    ensure!(bare.join("HEAD").is_file(), "repository {} was never synced to this worker", spec.repo_name);
+                    bare
+                }
+            };
+            let wt = self.worktree(&spec.key);
+            git::prepare(&source, &wt, &spec.branch, &spec.start)?;
+            Ok(wt)
+        })
+    }
+
+    fn restart<'a>(&'a self, wt: &'a Path, branch: &'a str, base: &'a str) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            git::restart(wt, branch, base)?;
+            let _ = std::fs::remove_file(gates::marker(wt));
+            Ok(())
+        })
+    }
+
+    fn forget<'a>(&'a self, key: &'a str) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            if self.has_box(key) {
+                stack::teardown(&self.root, key).await?;
+            }
+            let wt = self.worktree(key);
+            git::remove_worktree(&wt)?;
+            let _ = std::fs::remove_file(gates::marker(&wt));
+            Ok(())
+        })
+    }
+
+    fn agent_job<'a>(&'a self, spec: JobSpec, _op: &'a str, on_line: LineSink<'a>) -> BoxFut<'a, Outcome> {
+        Box::pin(async move {
+            // Also heals proxy DNS after a network change, so transient retries can succeed.
+            runner::ensure_network(&self.root)?;
+            let job_dir = runner::job_dir(&self.root, &spec.id, &spec.input)?;
+            let job = runner::Job {
+                id: &spec.id,
+                agent: &spec.agent,
+                worktree: spec.worktree.as_deref(),
+                job_dir: &job_dir,
+                token: &spec.token,
+                model_override: None,
+                proxy_key: &spec.proxy_key,
+                refs: &spec.refs,
+            };
+            runner::run_with(&job, &spec.schema, &spec.prompt, |line, signal| on_line(line, signal)).await
+        })
+    }
+
+    fn resume_job<'a>(&'a self, _op: &'a str, job: &'a str, _on_line: LineSink<'a>) -> BoxFut<'a, Outcome> {
+        Box::pin(async move { bail!("job {job} ran on this machine; it did not survive the restart") })
+    }
+
+    fn cancel<'a>(&'a self, _op: &'a str) -> BoxFut<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn gate<'a>(&'a self, spec: &'a GateSpec, kind: GateKind, sink: stack::Sink) -> BoxFut<'a, Vec<GateResult>> {
+        Box::pin(async move {
+            let t = stack::Target {
+                root: self.root.clone(), key: spec.key.clone(), repo_name: spec.repo_name.clone(), repo: spec.repo.clone(),
+                wt: spec.wt.clone(), base_sha: spec.base_sha.clone(), boxes: self.boxes.clone(), managed: spec.managed, sink,
+            };
+            Ok(match kind {
+                GateKind::Setup => gates::setup(&t).await?.into_iter().collect(),
+                GateKind::Tests => gates::tests(&t).await?.into_iter().collect(),
+                GateKind::Green => gates::green(&t).await?,
+            })
+        })
+    }
+
+    fn git<'a>(&'a self, wt: &'a Path, op: GitOp) -> BoxFut<'a, GitOut> {
+        Box::pin(async move {
+            Ok(match op {
+                GitOp::Head => GitOut::Text(git::head(wt)?),
+                GitOp::Diff { base, stat } => GitOut::Text(git::diff(wt, &base, stat)?),
+                GitOp::ChangedFiles { base } => GitOut::Files(git::changed_files(wt, &base)?),
+                GitOp::CommitAll { message } => GitOut::Commit(git::commit_all(wt, &message)?),
+                GitOp::ResetTo { sha } => {
+                    git::reset_to(wt, &sha)?;
+                    GitOut::Done
+                }
+                GitOp::Squash { base, message } => {
+                    git::squash(wt, &base, &message)?;
+                    GitOut::Done
+                }
+            })
+        })
+    }
+
+    fn sweep<'a>(&'a self, key: &'a str, sink: stack::Sink) -> BoxFut<'a, ()> {
+        Box::pin(async move { stack::sweep_now(&self.root, key, &sink).await })
+    }
+
+    fn teardown<'a>(&'a self, key: &'a str) -> BoxFut<'a, ()> {
+        Box::pin(async move { stack::teardown(&self.root, key).await })
+    }
+
+    fn reap<'a>(&'a self, keep: Vec<String>) -> BoxFut<'a, Reaped> {
+        Box::pin(async move {
+            let (removed, failed) = stack::reap(&self.root, |k| keep.iter().any(|x| x == k), self.owned_only).await?;
+            Ok(Reaped { removed, failed })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use std::sync::Arc;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    #[test]
+    fn git_ops_round_trip_as_json() {
+        for op in [GitOp::Head, GitOp::Diff { base: "b".into(), stat: true }, GitOp::ChangedFiles { base: "b".into() },
+            GitOp::CommitAll { message: "m".into() }, GitOp::ResetTo { sha: "s".into() }, GitOp::Squash { base: "b".into(), message: "m".into() }] {
+            let back: GitOp = serde_json::from_value(serde_json::to_value(&op).unwrap()).unwrap();
+            assert_eq!(back, op);
+        }
+        let spec = WorktreeSpec { key: "K".into(), repo_name: "r".into(), branch: "b".into(), start: "s".into(), source: Some("/laptop/src".into()) };
+        let sent = serde_json::to_value(&spec).unwrap();
+        assert!(sent.get("source").is_none(), "the laptop's paths stay on the laptop: {sent}");
+    }
+
+    #[tokio::test]
+    async fn local_executor_runs_the_worktree_git_of_a_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        git(&src, &["init", "-q", "-b", "master"]);
+        git(&src, &["config", "user.email", "t@example.invalid"]);
+        git(&src, &["config", "user.name", "t"]);
+        std::fs::write(src.join("a.txt"), "1").unwrap();
+        git(&src, &["add", "."]);
+        git(&src, &["commit", "-qm", "init"]);
+
+        let exec: Arc<dyn Executor> = Arc::new(LocalExecutor::new(tmp.path(), Default::default()));
+        assert_eq!(exec.worker(), None);
+        let spec = WorktreeSpec { key: "K-1".into(), repo_name: "r".into(), branch: "dat-K-1".into(), start: "master".into(), source: Some(src.clone()) };
+        let wt = exec.prepare_worktree(&spec).await.unwrap();
+        assert_eq!(wt, tmp.path().join("data/worktrees/K-1"));
+        let base = exec.head(&wt).await.unwrap();
+        assert_eq!(exec.commit_all(&wt, "nothing").await.unwrap(), None);
+        std::fs::write(wt.join("b.txt"), "2").unwrap();
+        let c = exec.commit_all(&wt, "add b").await.unwrap().unwrap();
+        assert_eq!(exec.changed_files(&wt, &base).await.unwrap(), ["b.txt"]);
+        assert!(exec.diff(&wt, &base, true).await.unwrap().contains("b.txt"));
+        std::fs::write(wt.join("junk"), "x").unwrap();
+        exec.reset_to(&wt, &c).await.unwrap();
+        assert!(!wt.join("junk").exists());
+        std::fs::write(wt.join("c.txt"), "3").unwrap();
+        exec.commit_all(&wt, "add c").await.unwrap();
+        exec.squash(&wt, &base, "one commit").await.unwrap();
+        assert_eq!(git(&wt, &["rev-list", "--count", &format!("{base}..HEAD")]), "1");
+
+        std::fs::write(crate::gates::marker(&wt), "stamp").unwrap();
+        exec.restart(&wt, "dat-K-1", "master").await.unwrap();
+        assert_eq!(exec.head(&wt).await.unwrap(), base);
+        assert!(!crate::gates::marker(&wt).exists(), "a restarted worktree reinstalls its dependencies");
+
+        exec.forget("K-1").await.unwrap();
+        assert!(!wt.exists());
+        assert!(!git(&src, &["worktree", "list"]).contains("K-1"));
+    }
+}

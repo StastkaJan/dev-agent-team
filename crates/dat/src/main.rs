@@ -5,6 +5,7 @@ mod hosted_vcs;
 mod packages;
 mod config;
 mod db;
+mod executor;
 mod flow;
 mod gates;
 mod git;

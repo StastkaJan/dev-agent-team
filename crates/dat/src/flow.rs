@@ -5,10 +5,12 @@
 use crate::config::{Agent, Credential};
 use crate::tracker::{Issue, Tracker};
 use crate::vcs::{Ci, Pr, Vcs};
-use crate::{db, gates, git, pool, profile, runner};
+use crate::executor::{Executor, GateKind, GateSpec, JobSpec, LocalExecutor, WorktreeSpec};
+use crate::gates::GateResult;
+use crate::{db, git, pool, profile, runner};
 use anyhow::{bail, Context, Result};
 use dat_core::model::IssueState;
-use dat_core::stream::ErrorKind;
+use dat_core::stream::{ErrorKind, Signal};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -331,19 +333,20 @@ impl App {
             agent.workspace.readonly = agent.workspace.readonly.iter().map(|p| repo.expand(p)).collect();
             agent.workspace.writable = agent.workspace.writable.iter().map(|p| repo.expand(p)).collect();
         }
+        let exec = self.executor(ctx)?;
         let wt = ctx.worktree.clone();
         let refs = if agent.workspace.mode == "none" { vec![] } else { runner::refs(&self.root, &self.profile).await };
         let writes = agent.workspace.mode == "rw" || !agent.workspace.writable.is_empty();
         let _permit = self.sem.acquire().await?;
         let job_id = format!("{key}-{role}-{}", &runner::random_key()?[..8]);
-        let job_dir = runner::job_dir(&self.root, &job_id, &input)?;
+        // This machine's copy of input.json and the transcript (the app reads them here).
+        runner::job_dir(&self.root, &job_id, &input)?;
+        let (prompt, schema) = runner::load_prompt(&agent)?;
 
         let mut transient_left: u64 = 3;
         for _ in 0..=self.creds.len() + transient_left as usize {
-            // Also heals proxy DNS after a network change, so transient retries can succeed.
-            runner::ensure_network(&self.root)?;
             let checkpoint = match (&wt, writes) {
-                (Some(w), true) => Some(git::head(w)?),
+                (Some(w), true) => Some(exec.head(w).await?),
                 _ => None,
             };
             let cred_id = {
@@ -364,17 +367,13 @@ impl App {
             state.last_used_at = Some(db::now());
             self.db(|c| db::event(c, Some(key), Some(&job_id), "job_started", &json!({"role": role, "credential": cred_id})))?;
 
-            let job = runner::Job {
-                id: &job_id,
-                agent: &agent,
-                worktree: wt.as_deref(),
-                job_dir: &job_dir,
-                token: &cred.token(&self.root)?,
-                model_override: None,
-                proxy_key: &runner::random_key()?,
-                refs: &refs,
+            let spec = JobSpec {
+                id: job_id.clone(), agent: agent.clone(), prompt: prompt.clone(), schema: schema.clone(),
+                input: input.clone(), worktree: wt.clone(), token: cred.token(&self.root)?,
+                proxy_key: runner::random_key()?, refs: refs.clone(),
             };
-            let out = runner::run(&job, |sig| pool::apply(&mut state, sig, db::now())).await;
+            let op = runner::random_key()?;
+            let out = exec.agent_job(spec, &op, &mut |_: &str, sig: &Signal| pool::apply(&mut state, sig, db::now())).await;
             drop(reservation);
             let out = out?;
             self.db(|c| {
@@ -390,13 +389,13 @@ impl App {
             match (&out.error, out.output) {
                 (Some(ErrorKind::Quota | ErrorKind::Auth), _) => {
                     if let (Some(w), Some(sha)) = (&wt, &checkpoint) {
-                        git::reset_to(w, sha)?;
+                        exec.reset_to(w, sha).await?;
                     }
                     ctx.sticky = None;
                 }
                 (Some(ErrorKind::Transient), _) if transient_left > 0 => {
                     if let (Some(w), Some(sha)) = (&wt, &checkpoint) {
-                        git::reset_to(w, sha)?;
+                        exec.reset_to(w, sha).await?;
                     }
                     transient_left -= 1;
                     // ponytail: fixed linear backoff (30/60/90 s); exponential if outages run longer.
@@ -407,7 +406,7 @@ impl App {
                 }
                 (_, Some(mut output)) if !out.is_error => {
                     if let (Some(w), true) = (&wt, writes) {
-                        git::commit_all(w, &format!("wip({role}): {}", output["summary"].as_str().unwrap_or("")))?;
+                        exec.commit_all(w, &format!("wip({role}): {}", output["summary"].as_str().unwrap_or(""))).await?;
                     }
                     ctx.sticky = Some(cred_id);
                     output["_job"] = job_id.into(); // transcript: data/jobs/<id>/stream.jsonl
@@ -417,7 +416,7 @@ impl App {
                 // keep the work, then ask (cheaply, no tools) for the output from its report.
                 (None, None) if !out.is_error && !finalize && out.text.as_deref().is_some_and(|t| !t.trim().is_empty()) => {
                     if let (Some(w), true) = (&wt, writes) {
-                        git::commit_all(w, &format!("wip({role}): work before structured output"))?;
+                        exec.commit_all(w, &format!("wip({role}): work before structured output")).await?;
                     }
                     self.event(key, "finalize", json!({"role": role, "job": job_id}))?;
                     return Box::pin(self.agent_job(key, ctx, role, json!({
@@ -429,7 +428,7 @@ impl App {
                 }
                 _ if out.max_turns && !finalize => {
                     if let (Some(w), true) = (&wt, writes) {
-                        git::commit_all(w, &format!("wip({role}): ran out of turns"))?;
+                        exec.commit_all(w, &format!("wip({role}): ran out of turns")).await?;
                     }
                     return Err(OutOfTurns(role.into()).into());
                 }
@@ -617,7 +616,7 @@ impl App {
         ctx.lead_output = Some(out);
         ctx.feedback.clear();
         self.save_ctx(key, ctx)?;
-        let results = gates::green(&self.target(key, ctx)?).await?;
+        let results = self.run_gate(key, ctx, GateKind::Green).await?;
         for r in &results {
             self.event(key, "gate", json!({"name": r.name, "ok": r.ok}))?;
             if !r.ok { ctx.feedback.push(format!("{} failed:\n{}", r.name, r.output)); }
@@ -724,10 +723,10 @@ impl App {
         // A worktree made from base before the PR was known: move it onto the PR branch.
         if let (Some(wt), Some(branch)) = (ctx.worktree.clone(), ctx.branch.clone()) {
             self.sweep_box(key, ctx).await?; // baseline gates may have started a box
-            git::restart(&wt, &branch, &info.branch)?;
-            ctx.base_sha = Some(git::head(&wt)?);
+            let exec = self.executor(ctx)?;
+            exec.restart(&wt, &branch, &info.branch).await?;
+            ctx.base_sha = Some(exec.head(&wt).await?);
             ctx.baseline_ok = None;
-            let _ = std::fs::remove_file(gates::marker(&wt));
         }
         Ok(())
     }
@@ -743,28 +742,31 @@ impl App {
 
     async fn ensure_worktree(&self, key: &str, ctx: &mut Ctx) -> Result<()> {
         let repo = self.repo(ctx)?.clone();
-        let wt = self.root.join("data/worktrees").join(key);
         if ctx.worktree.is_none() {
-            let source = repo.ensure_source(&self.root, ctx.repo.as_deref().context("repository name")?).await?;
+            let name = ctx.repo.clone().context("repository name")?;
+            let source = repo.ensure_source(&self.root, &name).await?;
             let branch = self.profile.branch(key);
             let start = match ctx.existing_pr.as_ref().and_then(|p| p["branch"].as_str()) {
                 Some(pr_branch) => pr_branch.to_string(),
                 None => repo.base_branch()?,
             };
-            git::prepare(&source, &wt, &branch, &start)?;
-            ctx.base_sha = Some(git::head(&wt)?);
+            let exec = self.executor(ctx)?;
+            let wt = exec.prepare_worktree(&WorktreeSpec {
+                key: key.into(), repo_name: name, branch: branch.clone(), start, source: Some(source),
+            }).await?;
+            ctx.base_sha = Some(exec.head(&wt).await?);
             ctx.branch = Some(branch);
-            ctx.worktree = Some(wt.clone());
+            ctx.worktree = Some(wt);
             self.save_ctx(key, ctx)?;
         }
-        if let Some(r) = gates::setup(&self.target(key, ctx)?).await? {
+        if let Some(r) = self.run_gate(key, ctx, GateKind::Setup).await?.into_iter().next() {
             self.event(key, "gate", json!({"name": r.name, "ok": r.ok}))?;
             if !r.ok {
                 bail!("setup failed:\n{}", r.output);
             }
         }
         if ctx.baseline_ok.is_none() {
-            let ok = gates::tests(&self.target(key, ctx)?).await?.is_none_or(|r| r.ok);
+            let ok = self.run_gate(key, ctx, GateKind::Tests).await?.into_iter().next().is_none_or(|r| r.ok);
             ctx.baseline_ok = Some(ok);
             self.event(key, "gate", json!({"name": "baseline", "ok": ok}))?;
             self.save_ctx(key, ctx)?;
@@ -821,13 +823,23 @@ impl App {
         Ok(IssueState::CodeReview)
     }
 
-    /// Gate target for this run; box events go to the run's event log.
-    pub(crate) fn target(&self, key: &str, ctx: &Ctx) -> Result<crate::stack::Target> {
-        Ok(crate::stack::Target {
-            root: self.root.clone(), key: key.into(), repo_name: ctx.repo.clone().context("repository name")?,
-            repo: self.repo(ctx)?.clone(), wt: Self::wt(ctx)?, base_sha: ctx.base_sha.clone(),
-            boxes: self.profile.boxes.clone(), managed: true, sink: self.box_sink(key),
+    /// The machine that owns this run (spec §3.1).
+    pub(crate) fn executor(&self, _ctx: &Ctx) -> Result<Arc<dyn Executor>> {
+        Ok(Arc::new(LocalExecutor::new(&self.root, self.profile.boxes.clone())))
+    }
+
+    /// Gate inputs for this run; the executor adds its root, box limits and sink.
+    pub(crate) fn gate_spec(&self, key: &str, ctx: &Ctx) -> Result<GateSpec> {
+        Ok(GateSpec {
+            key: key.into(), repo_name: ctx.repo.clone().context("repository name")?, repo: self.repo(ctx)?.clone(),
+            wt: Self::wt(ctx)?, base_sha: ctx.base_sha.clone(), managed: true,
         })
+    }
+
+    /// Runs a gate on the run's machine; box events go to the run's event log.
+    pub(crate) async fn run_gate(&self, key: &str, ctx: &Ctx, kind: GateKind) -> Result<Vec<GateResult>> {
+        let spec = self.gate_spec(key, ctx)?;
+        self.executor(ctx)?.gate(&spec, kind, self.box_sink(key)).await
     }
 
     fn box_sink(&self, key: &str) -> crate::stack::Sink {
@@ -841,7 +853,7 @@ impl App {
     /// would break host git (`add -A`, `clean`). Sweep before git touches the worktree.
     async fn sweep_box(&self, key: &str, ctx: &Ctx) -> Result<()> {
         if self.repo(ctx).is_ok_and(|r| r.stack.is_some()) {
-            crate::stack::sweep_now(&self.root, key, &self.box_sink(key)).await?;
+            self.executor(ctx)?.sweep(key, self.box_sink(key)).await?;
         }
         Ok(())
     }
@@ -858,7 +870,7 @@ impl App {
         loop {
             match ctx.chunk_step.as_str() {
                 "" => {
-                    ctx.chunk_base = Some(git::head(&wt)?);
+                    ctx.chunk_base = Some(self.executor(ctx)?.head(&wt).await?);
                     ctx.chunk_step = if chunk["tests"] == false { "tests_approved" } else { "write_tests" }.into();
                 }
                 "write_tests" => {
@@ -867,7 +879,7 @@ impl App {
                         let mut input = base(ctx);
                         input["findings"] = findings;
                         self.agent(key, ctx, "test_author", input).await?;
-                        let run = gates::tests(&self.target(key, ctx)?).await?;
+                        let run = self.run_gate(key, ctx, GateKind::Tests).await?.into_iter().next();
                         let passes = run.as_ref().is_none_or(|r| r.ok);
                         // Refactors: guard tests pin current behaviour, so they pass now.
                         // Behaviour changes: new tests must fail first (only meaningful
@@ -912,7 +924,7 @@ impl App {
     }
 
     async fn implement(&self, key: &str, ctx: &mut Ctx, chunk: &Value, repo: &profile::Repo) -> Result<()> {
-        let failing = gates::tests(&self.target(key, ctx)?).await?.map(|r| r.output).unwrap_or_default();
+        let failing = self.run_gate(key, ctx, GateKind::Tests).await?.into_iter().next().map(|r| r.output).unwrap_or_default();
         let mut input = json!({"chunk": chunk, "brief": ctx.brief, "failing": failing});
         for _ in 0..MAX_DEBATE_ROUNDS {
             let out = self.agent(key, ctx, "implementer", input.clone()).await?;
@@ -935,7 +947,7 @@ impl App {
 
     async fn green_fix(&self, key: &str, ctx: &mut Ctx, chunk: &Value, _repo: &profile::Repo) -> Result<()> {
         for attempt in 0..=MAX_GATE_FIXES {
-            let results = gates::green(&self.target(key, ctx)?).await?;
+            let results = self.run_gate(key, ctx, GateKind::Green).await?;
             for r in &results {
                 self.event(key, "gate", json!({"name": r.name, "ok": r.ok}))?;
             }
@@ -966,12 +978,13 @@ impl App {
     /// Reviewer ↔ author rounds, capped; unresolved → manager tiebreak (§3.3).
     async fn review_loop(&self, key: &str, ctx: &mut Ctx, chunk: &Value, reviewer: &str, author: &str, green: bool) -> Result<()> {
         let wt = Self::wt(ctx)?;
+        let exec = self.executor(ctx)?;
         let repo = self.repo(ctx)?.clone();
         let since = ctx.chunk_base.clone().context("chunk_base")?;
         let mut responses = Value::Null;
         let mut open: Vec<Value> = vec![];
         for _ in 0..=MAX_DEBATE_ROUNDS {
-            let diff = git::diff(&wt, &since, false)?;
+            let diff = exec.diff(&wt, &since, false).await?;
             let r = self.agent(key, ctx, reviewer, json!({"chunk": chunk, "diff": diff, "responses": responses})).await?;
             let findings: Vec<Value> = r["payload"]["findings"].as_array().cloned().unwrap_or_default();
             self.defer_nits(key, ctx, reviewer, &findings)?;
@@ -986,7 +999,7 @@ impl App {
             }
         }
         let t = self.agent(key, ctx, "manager_tiebreak", json!({"chunk": chunk,
-            "dispute": {"findings": open, "responses": responses, "diff": git::diff(&wt, &since, false)?},
+            "dispute": {"findings": open, "responses": responses, "diff": exec.diff(&wt, &since, false).await?},
             "kind": format!("{reviewer} vs {author}")})).await?;
         if t["payload"]["decision"] == "reviewer" {
             self.agent(key, ctx, author, json!({"chunk": chunk, "brief": ctx.brief, "instruction": t["payload"]["instruction"]})).await?;
@@ -1004,10 +1017,11 @@ impl App {
         let repo = self.repo(ctx)?.clone();
         let wt = Self::wt(ctx)?;
         let base = ctx.base_sha.clone().context("base_sha")?;
+        let exec = self.executor(ctx)?;
         let out = if self.is_light(ctx)? {
             ctx.lead_output.clone().context("lead has not prepared a PR")?
         } else { self.agent(key, ctx, "pr_writer", json!({"issue": ctx.issue, "plan": ctx.plan,
-            "diff_stat": git::diff(&wt, &base, true)?, "diff": git::diff(&wt, &base, false)?,
+            "diff_stat": exec.diff(&wt, &base, true).await?, "diff": exec.diff(&wt, &base, false).await?,
             "required_sections": repo.pr.required_sections, "fields": ctx.fields})).await? };
         let p = &out["payload"];
         let text = |k: &str| p[k].as_str().unwrap_or_default().to_string();
@@ -1020,7 +1034,7 @@ impl App {
             let content = p["sections"][section].as_str().unwrap_or("").trim().to_string();
             body.push_str(&format!("\n\n{section}\n{content}\n"));
         }
-        git::squash(&wt, &base, &text("title"))?;
+        exec.squash(&wt, &base, &text("title")).await?;
         let branch = ctx.branch.clone().context("branch")?;
         let remote = ctx.existing_pr.as_ref().and_then(|p| p["branch"].as_str()).unwrap_or(&branch).to_string();
         if repo.vcs != "local" {
@@ -1053,7 +1067,7 @@ impl App {
         }
         let repo = self.repo(ctx)?.clone();
         let name = ctx.repo.clone().unwrap_or_default();
-        let head = git::head(&Self::wt(ctx)?)?;
+        let head = self.executor(ctx)?.head(&Self::wt(ctx)?).await?;
         let ci = Vcs::for_repo(&self.root, &repo)?.ci(&repo, &name, &head).await?;
         ctx.next_check = db::now() + CI_CHECK_SECS;
         Ok(match ci {
@@ -1187,7 +1201,7 @@ impl App {
             Ok(rows.into_iter().filter(|(_, st)| parse_state(st).is_ok_and(needs_box)).map(|(k, _)| k).collect())
         });
         match keep {
-            Ok(keep) => match crate::stack::reap(&self.root, |k| keep.contains(k)).await {
+            Ok(keep) => match crate::stack::reap(&self.root, |k| keep.contains(k), false).await {
                 Ok((removed, failed)) => {
                     for key in removed { let _ = self.event(&key, "box_down", json!({})); }
                     // Retried with backoff (1, 2, 4 … 30 min); the event only when the error changes.
