@@ -169,3 +169,31 @@ async fn tool_list_failure_fails_closed() {
     let audit = std::fs::read_to_string(g.dir.path().join("audit/j4.jsonl")).unwrap();
     assert_eq!(audit.matches("\"status\":\"upstream_error\"").count(), 2, "{audit}");
 }
+
+#[tokio::test]
+async fn host_listener() {
+    let up = fake::start_bearer("tok-upstream-12345678").await;
+    let g = fake::Gateway::start(&up, json!({"job": "j3", "role": "r", "tools": {"loki": ["query"]}, "max_calls": 5})).await;
+    let c = reqwest::Client::new();
+    // agent key and no token -> 401
+    assert_eq!(c.get(format!("{}/healthz", g.host)).bearer_auth(&g.key).send().await.unwrap().status(), 401);
+    assert_eq!(c.get(format!("{}/healthz", g.host)).send().await.unwrap().status(), 401);
+    let h: Value = c.get(format!("{}/healthz", g.host)).bearer_auth(&g.host_token).send().await.unwrap().json().await.unwrap();
+    assert!(h["loki"].is_string());
+    // prefetch: no agent limits, audit via=prefetch in the job's file
+    let p: Value = c.post(format!("{}/prefetch/snap", g.host)).bearer_auth(&g.host_token)
+        .json(&json!({"job": "j3", "role": "r"})).send().await.unwrap().json().await.unwrap();
+    assert_eq!(p["big"]["ok"], true);
+    assert!(p["big"]["data"].as_str().unwrap().contains("\"limit\":5000"));
+    assert!(std::fs::read_to_string(g.dir.path().join("audit/j3.jsonl")).unwrap().contains("\"via\":\"prefetch\""));
+    // oauth routes exist (501 until Task 8) and are token-protected
+    let o = c.post(format!("{}/oauth/loki/start", g.host)).bearer_auth(&g.host_token).json(&json!({})).send().await.unwrap();
+    assert_eq!(o.status(), 501);
+    assert_eq!(c.post(format!("{}/oauth/loki/start", g.host)).json(&json!({})).send().await.unwrap().status(), 401);
+    // reload picks up a changed secret without restart
+    std::fs::write(g.dir.path().join("etc/secrets.json"), r#"{"LOKI":"wrong-token-xxxxxxxx"}"#).unwrap();
+    let r = c.post(format!("{}/reload", g.host)).bearer_auth(&g.host_token).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let (_, v) = rpc(&format!("{}/loki", g.agent), Some(&g.key), "tools/call", json!({"name": "query", "arguments": {}})).await;
+    assert!(v["result"]["content"][0]["text"].as_str().unwrap().contains("unavailable"));
+}

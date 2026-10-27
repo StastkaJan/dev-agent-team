@@ -1,7 +1,7 @@
 //! In-process fake upstream MCP server and gateway harness for the integration tests.
 
 use axum::{body::Body, extract::Request, middleware::Next, response::Response};
-use dat_mcp::{agent_api, state::State};
+use dat_mcp::{agent_api, host_api, state::State};
 use rmcp::{
     handler::server::ServerHandler,
     model::*,
@@ -121,6 +121,7 @@ pub async fn start_bearer(token: &str) -> Upstream {
 
 pub struct Gateway {
     pub agent: String,
+    pub host: String,
     pub key: String,
     pub host_token: String,
     pub dir: tempfile::TempDir,
@@ -136,7 +137,7 @@ impl Gateway {
             "secret_echo": {},
             "stats": {"read_only": true},
             "mutate": {},
-        }}}});
+        }}}, "prefetch": {"snap": [{"as": "big", "server": "loki", "tool": "query", "args": {"limit": 5000}}]}});
         std::fs::write(p("etc/gateway.json"), cfg.to_string()).unwrap();
         std::fs::write(p("etc/secrets.json"), json!({"LOKI": up.token}).to_string()).unwrap();
         let host_token = "host-token-0123456789abcdef".to_string();
@@ -149,8 +150,12 @@ impl Gateway {
         let state = State::load(p("etc"), p("grants"), p("oauth"), p("audit")).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let agent = format!("http://{}", listener.local_addr().unwrap());
-        let app = agent_api::router(state);
+        let app = agent_api::router(state.clone());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        Gateway { agent, key, host_token, dir }
+        let hl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = format!("http://{}", hl.local_addr().unwrap());
+        let happ = host_api::router(state);
+        tokio::spawn(async move { axum::serve(hl, happ).await.unwrap() });
+        Gateway { agent, host, key, host_token, dir }
     }
 }

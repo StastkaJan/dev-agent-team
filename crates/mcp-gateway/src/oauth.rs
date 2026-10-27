@@ -17,6 +17,17 @@ impl OauthServer {
     }
 }
 
+type St = axum::extract::State<std::sync::Arc<crate::state::State>>;
+type Stub = (http::StatusCode, axum::Json<serde_json::Value>);
+
+fn not_yet() -> Stub {
+    (http::StatusCode::NOT_IMPLEMENTED, axum::Json(serde_json::json!({"error": "OAuth arrives in Task 8"})))
+}
+
+pub async fn start(_: St, _: axum::extract::Path<String>, _: axum::Json<serde_json::Value>) -> Stub { not_yet() }
+
+pub async fn finish(_: St, _: axum::extract::Path<String>, _: axum::Json<serde_json::Value>) -> Stub { not_yet() }
+
 pub fn source(_dir: &Path, name: &str, _cfg: &OauthCfg) -> anyhow::Result<TokenSource> {
     anyhow::bail!("{name}: OAuth arrives in Task 8")
 }
