@@ -322,7 +322,11 @@ impl Daemon {
                         drop(permit);
                     });
                 }
-                Err(_) => me.send(Msg::Error(format!("follow {id}: this connection already runs {MAX_FOLLOWS} follows"))).await,
+                // Tagged with the id, so the caller waiting on it hears; the op itself runs on.
+                Err(_) => {
+                    let err = format!("follow refused: this connection already runs {MAX_FOLLOWS} follows");
+                    me.send(Msg::Result { id, ok: None, err: Some(err) }).await
+                }
             },
             Msg::Cancel { id } => {
                 if let Err(e) = self.cancel(&id) {
@@ -993,8 +997,9 @@ mod tests {
         }
         loop {
             match c.recv().await {
-                Some(Msg::Error(e)) => {
-                    assert!(e.contains("follows"), "{e}");
+                Some(Msg::Result { id, err: Some(e), .. }) => {
+                    assert_eq!(id, "f1");
+                    assert!(e.starts_with("follow refused") && e.contains("follows"), "{e}");
                     break;
                 }
                 Some(_) => {}

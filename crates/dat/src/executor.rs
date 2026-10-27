@@ -160,6 +160,11 @@ pub trait Executor: Send + Sync {
     fn agent_job<'a>(&'a self, spec: JobSpec, op: &'a str, on_line: LineSink<'a>) -> BoxFut<'a, Outcome>;
     /// Follows agent op `op` (job `job`), started before a `dat serve` restart, to its outcome.
     fn resume_job<'a>(&'a self, op: &'a str, job: &'a str, on_line: LineSink<'a>) -> BoxFut<'a, Outcome>;
+    /// The caller has stored agent op `op`'s outcome: the executor may forget it. Until then a
+    /// `resume_job` returns the same outcome again. No-op here.
+    fn ack(&self, _op: &str) -> Result<()> {
+        Ok(())
+    }
     /// Stops an op started by an earlier `agent_job` call. No-op here.
     fn cancel<'a>(&'a self, op: &'a str) -> BoxFut<'a, ()>;
     fn gate<'a>(&'a self, spec: &'a GateSpec, kind: GateKind, sink: stack::Sink) -> BoxFut<'a, Vec<GateResult>>;

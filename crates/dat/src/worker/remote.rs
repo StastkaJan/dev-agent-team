@@ -1,32 +1,46 @@
 //! The laptop's end of a worker (spec §4): `RemoteExecutor` sends each `Executor` call as an
 //! op over one connection per worker, resumes ops across reconnects from the last applied seq,
 //! and writes agent stream lines into this machine's `data/jobs/<id>/stream.jsonl`, so the
-//! app's live transcript and quota tracking work unchanged. Each connection has a reader task
-//! and a writer task; queues are bounded, so a stuck peer slows its senders instead of growing.
+//! app's live transcript and quota tracking work unchanged. Each connection has a reader, a
+//! writer and a watchdog task. The reader never waits on a consumer; outgoing queues are
+//! bounded, and a write that stalls or a silent worker ends the connection.
 
 use super::proto::{self, Line, Msg, SeqGate, LINE_MAX};
 use super::{VersionMismatch, WorkerLost, WorkerRestarted};
 use crate::executor::{BoxFut, Executor, FetchSpec, GateKind, GateSpec, GitOp, GitOut, JobSpec, LineSink, Reaped, SyncSpec, WorktreeSpec};
 use crate::gates::GateResult;
 use crate::runner::{self, Outcome};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use dat_core::stream::parse_line;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Semaphore};
 
-const PING_EVERY: Duration = Duration::from_secs(10);
+const fn ms(test: u64, real: u64) -> Duration {
+    Duration::from_millis(if cfg!(test) { test } else { real })
+}
+
+const PING_EVERY: Duration = ms(200, 10_000);
 /// No line from the worker for this long (two missed pongs): the connection is dead.
-const SILENCE_LIMIT: Duration = Duration::from_secs(25);
+const SILENCE_LIMIT: Duration = ms(3_000, 25_000);
+/// One message that takes longer than this to write: the connection is hung.
+const WRITE_STALL: Duration = ms(2_000, 25_000);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
 /// Chunks queued for one tunnel's local end.
 pub const TUNNEL_CAP: usize = 64;
+/// Bytes one tunnel may have waiting for its local end; past it only that tunnel fails.
+const TUNNEL_BYTES_MAX: usize = if cfg!(test) { 1 << 20 } else { 64 << 20 };
+/// Follows at once per connection, below the daemon's `MAX_FOLLOWS` (64).
+const FOLLOWS: usize = 48;
+/// Connections within `Timing::give_up`: past this the link is flapping and the worker is lost.
+const MAX_CONNECTS: usize = 30;
 
 type BoxRead = Box<dyn AsyncRead + Send + Unpin>;
 type BoxWrite = Box<dyn AsyncWrite + Send + Unpin>;
@@ -58,27 +72,61 @@ fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
-/// One connection to a worker daemon; dead for good once either of its tasks ends.
+/// A tunnel's queue between the reader and the tunnel's (bounded) local end.
+struct Fwd {
+    tx: mpsc::UnboundedSender<Option<Vec<u8>>>,
+    queued: Arc<AtomicUsize>,
+    task: tokio::task::AbortHandle,
+}
+
+impl Fwd {
+    fn spawn(out: mpsc::Sender<Option<Vec<u8>>>) -> Fwd {
+        let (tx, mut rx) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let q = queued.clone();
+        let task = tokio::spawn(async move {
+            while let Some(item) = rx.recv().await {
+                let (n, end) = (item.as_ref().map_or(0, Vec::len), item.is_none());
+                if out.send(item).await.is_err() {
+                    return;
+                }
+                q.fetch_sub(n, Ordering::SeqCst);
+                if end {
+                    return;
+                }
+            }
+        });
+        Fwd { tx, queued, task: task.abort_handle() }
+    }
+}
+
+/// One connection to a worker daemon; dead for good once any of its tasks ends.
 pub struct Conn {
     tx: mpsc::Sender<Msg>,
     subs: Mutex<HashMap<String, mpsc::UnboundedSender<Msg>>>,
     starts: Mutex<HashMap<String, oneshot::Sender<Msg>>>,
     /// Tunnel id → the local end's input (`None` closes it).
     pub(crate) tunnels: Mutex<HashMap<String, mpsc::Sender<Option<Vec<u8>>>>>,
+    fwds: Mutex<HashMap<String, Fwd>>,
+    follows: Semaphore,
     dead: AtomicBool,
     heard_ms: AtomicU64,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     child: Mutex<Option<tokio::process::Child>>,
+    /// The transport's pid file and the pid in it.
+    pid_file: Option<(PathBuf, String)>,
 }
 
 impl Conn {
-    fn spawn(r: BufReader<BoxRead>, w: BoxWrite, child: Option<tokio::process::Child>) -> Arc<Conn> {
+    fn spawn(r: BufReader<BoxRead>, w: BoxWrite, child: Option<tokio::process::Child>, pid_file: Option<(PathBuf, String)>) -> Arc<Conn> {
         let (tx, rx) = mpsc::channel(super::daemon::OUT_CAP);
         let conn = Arc::new(Conn {
             tx, subs: Mutex::new(HashMap::new()), starts: Mutex::new(HashMap::new()), tunnels: Mutex::new(HashMap::new()),
+            fwds: Mutex::new(HashMap::new()), follows: Semaphore::new(FOLLOWS),
             dead: AtomicBool::new(false), heard_ms: AtomicU64::new(now_ms()), tasks: Mutex::new(vec![]), child: Mutex::new(child),
+            pid_file,
         });
-        let (c1, c2) = (conn.clone(), conn.clone());
+        let (c1, c2, c3) = (conn.clone(), conn.clone(), conn.clone());
         let reader = tokio::spawn(async move {
             c1.read(r).await;
             c1.kill();
@@ -87,7 +135,19 @@ impl Conn {
             c2.write(w, rx).await;
             c2.kill();
         });
-        conn.tasks.lock().unwrap().extend([reader.abort_handle(), writer.abort_handle()]);
+        // Apart from the writer: a write blocked on a hung peer can't hide the silence.
+        let watchdog = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(PING_EVERY).await;
+                let silent = now_ms().saturating_sub(c3.heard_ms.load(Ordering::SeqCst));
+                if silent > SILENCE_LIMIT.as_millis() as u64 {
+                    eprintln!("worker connection: silent for {:.1} s, reconnecting", silent as f32 / 1000.0);
+                    c3.kill();
+                    return;
+                }
+            }
+        });
+        conn.tasks.lock().unwrap().extend([reader.abort_handle(), writer.abort_handle(), watchdog.abort_handle()]);
         conn
     }
 
@@ -98,7 +158,7 @@ impl Conn {
                 Ok(Line::Text(line)) => {
                     self.heard_ms.store(now_ms(), Ordering::SeqCst);
                     match proto::decode(&line) {
-                        Ok(m) => self.route(m).await,
+                        Ok(m) => self.route(m),
                         Err(e) => eprintln!("worker connection: {e:#}"),
                     }
                 }
@@ -113,28 +173,33 @@ impl Conn {
 
     async fn write(&self, mut w: BoxWrite, mut rx: mpsc::Receiver<Msg>) {
         let mut ping = tokio::time::interval(PING_EVERY);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ping.tick().await; // the first tick fires at once
         let mut n = 0u64;
         loop {
-            tokio::select! {
+            let m = tokio::select! {
                 m = rx.recv() => match m {
-                    Some(m) => if proto::write_msg(&mut w, &m).await.is_err() { return },
+                    Some(m) => m,
                     None => return,
                 },
                 _ = ping.tick() => {
-                    let silent = now_ms().saturating_sub(self.heard_ms.load(Ordering::SeqCst));
-                    if silent > SILENCE_LIMIT.as_millis() as u64 {
-                        eprintln!("worker connection: silent for {} s, reconnecting", silent / 1000);
-                        return;
-                    }
                     n += 1;
-                    if proto::write_msg(&mut w, &Msg::Ping(n)).await.is_err() { return }
+                    Msg::Ping(n)
+                }
+            };
+            match tokio::time::timeout(WRITE_STALL, proto::write_msg(&mut w, &m)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return,
+                Err(_) => {
+                    eprintln!("worker connection: a write stalled for {} s, reconnecting", WRITE_STALL.as_secs_f32());
+                    return;
                 }
             }
         }
     }
 
-    async fn route(&self, m: Msg) {
+    /// Never waits: a slow consumer must not stall the other ops on this connection.
+    fn route(&self, m: Msg) {
         match m {
             Msg::Started { ref id, .. } => {
                 let waiting = self.starts.lock().unwrap().remove(id);
@@ -148,27 +213,44 @@ impl Conn {
                     let _ = tx.send(m);
                 }
             }
-            Msg::Chunk { id, b64, eof, .. } => {
-                let local = if eof { self.tunnels.lock().unwrap().remove(&id) } else { self.tunnels.lock().unwrap().get(&id).cloned() };
-                let Some(tx) = local else { return };
-                if eof {
-                    let _ = tx.send(None).await;
-                    return;
-                }
-                match proto::unb64(&b64) {
-                    // Waits while the local end is behind: backpressure, through the socket, to the worker.
-                    Ok(bytes) => {
-                        let _ = tx.send(Some(bytes)).await;
-                    }
-                    Err(e) => {
-                        eprintln!("worker tunnel {id}: {e:#}");
-                        self.tunnels.lock().unwrap().remove(&id); // only this tunnel fails
-                    }
-                }
-            }
+            Msg::Chunk { id, b64, eof, .. } => self.tunnel_chunk(id, &b64, eof),
             Msg::Error(e) => eprintln!("worker: {e}"),
             _ => {}
         }
+    }
+
+    fn tunnel_chunk(&self, id: String, b64: &str, eof: bool) {
+        let mut fwds = self.fwds.lock().unwrap();
+        if !fwds.contains_key(&id) {
+            let Some(out) = self.tunnels.lock().unwrap().get(&id).cloned() else { return };
+            fwds.insert(id.clone(), Fwd::spawn(out));
+        }
+        let f = &fwds[&id];
+        if eof {
+            let _ = f.tx.send(None); // the forwarder delivers what is queued, then the close
+            fwds.remove(&id);
+            self.tunnels.lock().unwrap().remove(&id);
+            return;
+        }
+        let bytes = match proto::unb64(b64) {
+            Ok(b) => b,
+            Err(e) => return self.fail_tunnel(&mut fwds, &id, &format!("{e:#}")),
+        };
+        if f.queued.load(Ordering::SeqCst) + bytes.len() > TUNNEL_BYTES_MAX {
+            return self.fail_tunnel(&mut fwds, &id, &format!("its local end is over {} MiB behind", TUNNEL_BYTES_MAX >> 20));
+        }
+        f.queued.fetch_add(bytes.len(), Ordering::SeqCst);
+        let _ = f.tx.send(Some(bytes));
+    }
+
+    /// Ends one tunnel: its local end sees the channel close without an eof, the worker a cancel.
+    fn fail_tunnel(&self, fwds: &mut HashMap<String, Fwd>, id: &str, why: &str) {
+        eprintln!("worker tunnel {id}: {why}");
+        if let Some(f) = fwds.remove(id) {
+            f.task.abort();
+        }
+        self.tunnels.lock().unwrap().remove(id);
+        let _ = self.tx.try_send(Msg::Cancel { id: id.into() });
     }
 
     fn is_dead(&self) -> bool {
@@ -190,9 +272,19 @@ impl Conn {
         }
         if let Some(c) = self.child.lock().unwrap().as_mut() {
             let _ = c.start_kill();
+            if let Some((path, pid)) = &self.pid_file {
+                // Only ours: a newer connection may have written its own already.
+                if std::fs::read_to_string(path).is_ok_and(|p| &p == pid) {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
         }
+        self.follows.close();
         self.subs.lock().unwrap().clear();
         self.starts.lock().unwrap().clear();
+        for (_, f) in self.fwds.lock().unwrap().drain() {
+            f.task.abort();
+        }
         self.tunnels.lock().unwrap().clear();
     }
 
@@ -226,8 +318,40 @@ pub fn remote_error(worker: &str, err: &str) -> anyhow::Error {
     }
 }
 
-/// Cancels the op when its caller goes away mid-call (a stopped run), not when the process dies:
-/// then the op keeps running and a restarted `dat serve` follows it again.
+/// The worker's verdict on an op.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Verdict {
+    Ok(Value),
+    Err(String),
+}
+
+/// `data/workers/ops/<op>.seq`: what of an op this machine has applied. Written atomically.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct OpState {
+    /// The next event seq to apply.
+    next: u64,
+    /// Agent jobs: `stream.jsonl`'s length after the last applied line. A resume truncates
+    /// it back, so a line written before a crash but not recorded here is written once.
+    #[serde(default)]
+    offset: Option<u64>,
+    /// Agent jobs: the result, kept until the caller `ack`s it.
+    #[serde(default)]
+    result: Option<Verdict>,
+}
+
+/// A worker-supplied stream line as one transcript line.
+fn one_line(line: &str) -> std::borrow::Cow<'_, str> {
+    if line.contains(['\n', '\r']) {
+        line.replace('\n', "\\n").replace('\r', "\\r").into()
+    } else {
+        line.into()
+    }
+}
+
+/// Cancels the op when its caller goes away mid-call (a stopped run) or fails on this side,
+/// not when the process dies: then the op keeps running and a restarted `dat serve` follows
+/// it again. Without a live connection the cancel waits for the next one.
 struct CancelGuard<'a> {
     exec: &'a RemoteExecutor,
     id: &'a str,
@@ -237,25 +361,28 @@ struct CancelGuard<'a> {
 impl Drop for CancelGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            if let Some(c) = self.exec.live_conn() {
-                let _ = c.tx.try_send(Msg::Cancel { id: self.id.into() });
+            if let Err(e) = self.exec.cancel_or_defer(self.id) {
+                eprintln!("worker {}: cancel {}: {e:#}", self.exec.name, self.id);
             }
-            self.exec.clear_seq(self.id);
         }
     }
 }
 
 pub struct RemoteExecutor {
     name: String,
-    /// The laptop's root: transcripts, op seq files, the transport's pid file.
+    /// The laptop's root: transcripts, op seq files, pending cancels, the transport's pid file.
     root: PathBuf,
     transport: Transport,
     timing: Timing,
     pub(crate) relay_exe: PathBuf,
     /// Agent jobs at once on this worker (its `jobs:`); `--max-jobs` doesn't count them.
-    jobs: tokio::sync::Semaphore,
+    jobs: Semaphore,
     current: Mutex<Option<Arc<Conn>>>,
     connecting: tokio::sync::Mutex<()>,
+    /// When connecting first failed, since the last success: shared by every waiting caller.
+    lost_since: Mutex<Option<Instant>>,
+    /// Recent successful connects, for flapping.
+    connects: Mutex<VecDeque<Instant>>,
 }
 
 impl Drop for RemoteExecutor {
@@ -268,8 +395,9 @@ impl RemoteExecutor {
     pub fn new(name: &str, root: &Path, transport: Transport, jobs: usize) -> Result<Self> {
         Ok(Self {
             name: name.into(), root: root.to_path_buf(), transport, timing: Timing::default(),
-            relay_exe: std::env::current_exe()?, jobs: tokio::sync::Semaphore::new(jobs.max(1)),
+            relay_exe: std::env::current_exe()?, jobs: Semaphore::new(jobs.max(1)),
             current: Mutex::new(None), connecting: tokio::sync::Mutex::new(()),
+            lost_since: Mutex::new(None), connects: Mutex::new(VecDeque::new()),
         })
     }
 
@@ -300,6 +428,7 @@ impl RemoteExecutor {
     }
 
     async fn open(&self) -> Result<Arc<Conn>> {
+        let mut pid_file = None;
         let (r, mut w, child): (BoxRead, BoxWrite, Option<tokio::process::Child>) = match &self.transport {
             Transport::Command(argv) => {
                 let (prog, rest) = argv.split_first().context("empty worker command")?;
@@ -308,7 +437,9 @@ impl RemoteExecutor {
                     .kill_on_drop(true).spawn().with_context(|| format!("start {prog}"))?;
                 let dir = self.root.join("data/workers").join(&self.name);
                 std::fs::create_dir_all(&dir)?;
-                std::fs::write(dir.join("rpc.pid"), child.id().unwrap_or(0).to_string())?;
+                let pid = child.id().unwrap_or(0).to_string();
+                std::fs::write(dir.join("rpc.pid"), &pid)?;
+                pid_file = Some((dir.join("rpc.pid"), pid));
                 let r = child.stdout.take().context("transport stdout")?;
                 let w = child.stdin.take().context("transport stdin")?;
                 (Box::new(r), Box::new(w), Some(child))
@@ -319,17 +450,42 @@ impl RemoteExecutor {
             }
         };
         let mut r = BufReader::new(r);
-        proto::write_msg(&mut w, &Msg::Hello { version: proto::VERSION, client: self.client_id() }).await?;
-        let reply = match tokio::time::timeout(HELLO_TIMEOUT, proto::read_line_capped(&mut r, LINE_MAX)).await.context("no handshake reply")?? {
-            Line::Text(l) => l,
-            Line::TooLong => bail!("the worker's handshake reply is longer than {LINE_MAX} bytes"),
-            Line::Eof => bail!("the worker closed the connection during the handshake"),
+        let handshake = async {
+            proto::write_msg(&mut w, &Msg::Hello { version: proto::VERSION, client: self.client_id() }).await?;
+            let reply = match tokio::time::timeout(HELLO_TIMEOUT, proto::read_line_capped(&mut r, LINE_MAX)).await.context("no handshake reply")?? {
+                Line::Text(l) => l,
+                Line::TooLong => bail!("the worker's handshake reply is longer than {LINE_MAX} bytes"),
+                Line::Eof => bail!("the worker closed the connection during the handshake"),
+            };
+            proto::check_hello_reply(&self.name, &proto::decode(&reply)?)
         };
-        proto::check_hello_reply(&self.name, &proto::decode(&reply)?)?;
-        Ok(Conn::spawn(r, w, child))
+        if let Err(e) = handshake.await {
+            if let Some((path, _)) = &pid_file {
+                let _ = std::fs::remove_file(path); // the child dies with this scope
+            }
+            return Err(e);
+        }
+        Ok(Conn::spawn(r, w, child, pid_file))
     }
 
-    /// The live connection, or a new one, retried with backoff for `timing.give_up`.
+    /// Too many connections lately: the link drops as fast as it comes back.
+    fn check_flapping(&self) -> Result<()> {
+        let mut c = self.connects.lock().unwrap();
+        while c.front().is_some_and(|t| t.elapsed() >= self.timing.give_up) {
+            c.pop_front();
+        }
+        if c.len() >= MAX_CONNECTS {
+            let secs = c.front().map_or(0, |t| t.elapsed().as_secs());
+            return Err(WorkerLost {
+                worker: self.name.clone(), secs,
+                last: format!("{} connections in {secs} s: the link keeps dropping", c.len()),
+            }.into());
+        }
+        Ok(())
+    }
+
+    /// The live connection, or a new one, retried with backoff until `timing.give_up` after
+    /// the first failure. Callers that waited share that clock: each tries once more, at most.
     pub(crate) async fn conn(&self) -> Result<Arc<Conn>> {
         if let Some(c) = self.live_conn() {
             return Ok(c);
@@ -338,54 +494,113 @@ impl RemoteExecutor {
         if let Some(c) = self.live_conn() {
             return Ok(c);
         }
-        let since = Instant::now();
         let mut delay = self.timing.base;
         loop {
+            self.check_flapping()?;
             match self.open().await {
                 Ok(c) => {
+                    *self.lost_since.lock().unwrap() = None;
+                    self.connects.lock().unwrap().push_back(Instant::now());
+                    self.send_pending_cancels(&c).await;
                     *self.current.lock().unwrap() = Some(c.clone());
                     return Ok(c);
                 }
                 Err(e) if e.downcast_ref::<VersionMismatch>().is_some() => return Err(e),
                 Err(e) => {
-                    if since.elapsed() >= self.timing.give_up {
-                        return Err(WorkerLost { worker: self.name.clone(), secs: since.elapsed().as_secs(), last: format!("{e:#}") }.into());
+                    let since = *self.lost_since.lock().unwrap().get_or_insert_with(Instant::now);
+                    let lost = since.elapsed();
+                    if lost >= self.timing.give_up {
+                        return Err(WorkerLost { worker: self.name.clone(), secs: lost.as_secs(), last: format!("{e:#}") }.into());
                     }
                     eprintln!("worker {}: {e:#}; retrying in {:.1} s", self.name, delay.as_secs_f32());
-                    tokio::time::sleep(delay).await;
+                    tokio::time::sleep(delay.min(self.timing.give_up - lost)).await;
                     delay = (delay * 2).min(self.timing.max);
                 }
             }
         }
     }
 
+    fn pending_dir(&self) -> PathBuf {
+        self.root.join("data/workers").join(&self.name).join("pending-cancels")
+    }
+
+    async fn send_pending_cancels(&self, c: &Conn) {
+        let Ok(dir) = std::fs::read_dir(self.pending_dir()) else { return };
+        for op in dir.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|o| super::ops::valid_id(o)) {
+            if !c.send(Msg::Cancel { id: op.clone() }).await {
+                return;
+            }
+            let _ = std::fs::remove_file(self.pending_dir().join(&op));
+            self.clear_seq(&op);
+        }
+    }
+
+    /// Cancels `op` now if a live connection takes it, else on the next connection.
+    fn cancel_or_defer(&self, op: &str) -> Result<()> {
+        if let Some(c) = self.live_conn() {
+            if c.tx.try_send(Msg::Cancel { id: op.into() }).is_ok() {
+                self.clear_seq(op);
+                return Ok(());
+            }
+        }
+        ensure!(super::ops::valid_id(op), "invalid op id {op:?}");
+        std::fs::create_dir_all(self.pending_dir())?;
+        std::fs::write(self.pending_dir().join(op), "")?;
+        Ok(())
+    }
+
     fn seq_file(&self, id: &str) -> PathBuf {
         self.root.join("data/workers/ops").join(format!("{id}.seq"))
     }
 
-    fn load_seq(&self, id: &str) -> u64 {
-        std::fs::read_to_string(self.seq_file(id)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0)
+    fn load_state(&self, id: &str) -> Result<OpState> {
+        let p = self.seq_file(id);
+        match std::fs::read_to_string(&p) {
+            Ok(s) => serde_json::from_str(&s).with_context(|| p.display().to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(OpState::default()),
+            Err(e) => Err(anyhow::Error::new(e).context(p.display().to_string())),
+        }
     }
 
-    fn save_seq(&self, id: &str, next: u64) {
+    fn save_state(&self, id: &str, st: &OpState) -> Result<()> {
         let p = self.seq_file(id);
-        let _ = std::fs::create_dir_all(p.parent().unwrap_or(&self.root));
-        let _ = std::fs::write(p, next.to_string());
+        std::fs::create_dir_all(p.parent().unwrap_or(&self.root))?;
+        super::ops::write_atomic(&p, &serde_json::to_string(st)?).with_context(|| p.display().to_string())
     }
 
     fn clear_seq(&self, id: &str) {
-        let _ = std::fs::remove_file(self.seq_file(id));
+        if let Err(e) = self.remove_seq(id) {
+            eprintln!("worker {}: {e:#}", self.name);
+        }
     }
 
-    /// One attempt on `conn`; `Ok(None)` when the connection died before the result.
-    async fn call_on(&self, conn: &Arc<Conn>, id: &str, op: &str, args: &Value, gate: &mut SeqGate,
-        on_event: &mut (dyn FnMut(&Arc<Conn>, &Value) -> Result<()> + Send)) -> Result<Option<Value>> {
+    fn remove_seq(&self, id: &str) -> Result<()> {
+        match std::fs::remove_file(self.seq_file(id)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(anyhow::Error::new(e).context(self.seq_file(id).display().to_string())),
+            _ => Ok(()),
+        }
+    }
+
+    fn verdict(&self, v: Verdict) -> Result<Value> {
+        match v {
+            Verdict::Ok(v) => Ok(v),
+            Verdict::Err(e) => Err(remote_error(&self.name, &e)),
+        }
+    }
+
+    /// One attempt on `conn`: the worker's verdict, `Ok(None)` when the connection died
+    /// first, or an error of this side's own (the op still runs then).
+    #[allow(clippy::too_many_arguments)]
+    async fn call_on(&self, conn: &Arc<Conn>, id: &str, op: &str, args: &Value, gate: &mut SeqGate, state: Option<&mut OpState>,
+        on_event: &mut (dyn FnMut(&Arc<Conn>, &Value) -> Result<Option<u64>> + Send)) -> Result<Option<Verdict>> {
+        let Ok(_follow) = conn.follows.acquire().await else { return Ok(None) };
+        let mut state = state;
         let mut rx = conn.subscribe(id);
         let result = async {
             let Some(started) = conn.start_op(id, op, args).await else { return Ok(None) };
             if let Msg::Started { status, .. } = &started {
                 if let Some(e) = status.strip_prefix("error: ") {
-                    bail!("worker {}: {op}: {e}", self.name);
+                    return Ok(Some(Verdict::Err(format!("{op}: {e}"))));
                 }
             }
             if !conn.send(Msg::Follow { id: id.into(), from_seq: gate.next }).await {
@@ -395,14 +610,22 @@ impl RemoteExecutor {
                 match m {
                     Msg::Event { seq, data, .. } => {
                         if gate.accept(seq)? {
-                            on_event(conn, &data)?;
-                            self.save_seq(id, gate.next);
+                            let offset = on_event(conn, &data)?;
+                            if let Some(st) = state.as_deref_mut() {
+                                st.next = gate.next;
+                                if offset.is_some() {
+                                    st.offset = offset;
+                                }
+                                self.save_state(id, st)?;
+                            }
                         }
                     }
                     Msg::Result { ok, err, .. } => {
                         return match err {
-                            Some(e) => Err(remote_error(&self.name, &e)),
-                            None => Ok(Some(ok.unwrap_or(Value::Null))),
+                            // Not about the op, which runs on: this side's failure.
+                            Some(e) if e.starts_with("follow refused") => bail!("worker {}: {e}", self.name),
+                            Some(e) => Ok(Some(Verdict::Err(e))),
+                            None => Ok(Some(Verdict::Ok(ok.unwrap_or(Value::Null)))),
                         };
                     }
                     _ => {}
@@ -414,11 +637,14 @@ impl RemoteExecutor {
         result
     }
 
-    /// Starts op `op` as `id` (a no-op if the worker knows it) and follows it to its result,
-    /// across reconnects. `on_event` sees each event once, in seq order (spec §4.3).
-    pub async fn call(&self, id: &str, op: &str, args: &Value,
-        mut on_event: impl FnMut(&Arc<Conn>, &Value) -> Result<()> + Send) -> Result<Value> {
-        let mut gate = SeqGate::new(self.load_seq(id));
+    /// `call`, with `keep` storing the result until `ack` (agent jobs, which are resumed).
+    async fn call_inner(&self, id: &str, op: &str, args: &Value, keep: bool,
+        on_event: &mut (dyn FnMut(&Arc<Conn>, &Value) -> Result<Option<u64>> + Send)) -> Result<Value> {
+        let mut state = self.load_state(id)?;
+        if let Some(v) = state.result.take() {
+            return self.verdict(v);
+        }
+        let mut gate = SeqGate::new(state.next);
         let mut guard = CancelGuard { exec: self, id, armed: true };
         loop {
             let conn = match self.conn().await {
@@ -429,33 +655,51 @@ impl RemoteExecutor {
                     return Err(e);
                 }
             };
-            match self.call_on(&conn, id, op, args, &mut gate, &mut on_event).await {
-                Ok(Some(v)) => {
+            // An error here is this side's: the guard cancels the op on the worker.
+            match self.call_on(&conn, id, op, args, &mut gate, Some(&mut state), on_event).await? {
+                Some(v) => {
                     guard.armed = false;
-                    self.clear_seq(id);
-                    return Ok(v);
+                    if keep {
+                        state.result = Some(v.clone());
+                        self.save_state(id, &state)?;
+                    } else {
+                        self.clear_seq(id);
+                    }
+                    return self.verdict(v);
                 }
-                Ok(None) => {
+                None => {
                     conn.kill();
                     tokio::time::sleep(self.timing.base).await; // then resume on a new connection
-                }
-                Err(e) => {
-                    guard.armed = false;
-                    self.clear_seq(id);
-                    return Err(e);
                 }
             }
         }
     }
 
+    /// Starts op `op` as `id` (a no-op if the worker knows it) and follows it to its result,
+    /// across reconnects. `on_event` sees each event once, in seq order (spec §4.3).
+    pub async fn call(&self, id: &str, op: &str, args: &Value,
+        mut on_event: impl FnMut(&Arc<Conn>, &Value) -> Result<()> + Send) -> Result<Value> {
+        self.call_inner(id, op, args, false, &mut |c, v| on_event(c, v).map(|()| None)).await
+    }
+
     /// Like `call`, on one connection only: ops whose tunnels die with their connection are
-    /// never resumed; the caller cancels and starts a new one.
+    /// never resumed. A dropped connection or caller cancels the op.
     pub async fn call_once(&self, id: &str, op: &str, args: &Value,
         mut on_event: impl FnMut(&Arc<Conn>, &Value) -> Result<()> + Send) -> Result<Value> {
-        let conn = self.conn().await?;
+        let mut guard = CancelGuard { exec: self, id, armed: true };
+        let conn = match self.conn().await {
+            Ok(c) => c,
+            Err(e) => {
+                guard.armed = false;
+                return Err(e);
+            }
+        };
         let mut gate = SeqGate::new(0);
-        match self.call_on(&conn, id, op, args, &mut gate, &mut on_event).await? {
-            Some(v) => Ok(v),
+        match self.call_on(&conn, id, op, args, &mut gate, None, &mut |c, v| on_event(c, v).map(|()| None)).await? {
+            Some(v) => {
+                guard.armed = false;
+                self.verdict(v)
+            }
             None => {
                 conn.kill();
                 bail!("worker {}: the connection dropped during {op}", self.name)
@@ -469,18 +713,34 @@ impl RemoteExecutor {
         serde_json::from_value(v).with_context(|| format!("worker {}: {op} reply", self.name))
     }
 
-    /// Follows agent op `op` (new or known) into job `job`'s transcript on this machine.
+    /// Follows agent op `op` (new or known) into job `job`'s transcript on this machine. Its
+    /// result stays in the op's seq file until `ack`: a restart before the caller stored it
+    /// gets it again without asking the worker.
     async fn follow_job(&self, op: &str, job: &str, args: &Value, on_line: LineSink<'_>) -> Result<Outcome> {
+        let mut state = self.load_state(op)?;
+        if let Some(v) = state.result.take() {
+            return Ok(serde_json::from_value(self.verdict(v)?)?);
+        }
         let _slot = self.jobs.acquire().await?;
         let dir = self.root.join("data/jobs").join(job);
         std::fs::create_dir_all(&dir)?;
         let mut transcript = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("stream.jsonl"))?;
-        let out = self.call(op, "agent_job", args, |_, data| {
+        let len = transcript.metadata()?.len();
+        match state.offset {
+            Some(off) if len > off => transcript.set_len(off)?, // a line written but never recorded
+            Some(_) => {}
+            None => {
+                state.offset = Some(len);
+                self.save_state(op, &state)?;
+            }
+        }
+        let out = self.call_inner(op, "agent_job", args, true, &mut |_, data| {
             use std::io::Write;
-            let line = data["line"].as_str().unwrap_or_default();
+            let line = one_line(data["line"].as_str().unwrap_or_default());
             writeln!(transcript, "{line}")?;
-            on_line(line, &parse_line(line));
-            Ok(())
+            transcript.sync_data()?;
+            on_line(&line, &parse_line(&line));
+            Ok(Some(transcript.metadata()?.len()))
         }).await?;
         Ok(serde_json::from_value(out)?)
     }
@@ -530,12 +790,13 @@ impl Executor for RemoteExecutor {
         Box::pin(async move { self.follow_job(op, job, &Value::Null, on_line).await })
     }
 
+    fn ack(&self, op: &str) -> Result<()> {
+        self.remove_seq(op)
+    }
+
+    /// Returns at once: without a live connection the cancel goes out on the next one.
     fn cancel<'a>(&'a self, op: &'a str) -> BoxFut<'a, ()> {
-        Box::pin(async move {
-            self.conn().await?.send(Msg::Cancel { id: op.into() }).await;
-            self.clear_seq(op);
-            Ok(())
-        })
+        Box::pin(async move { self.cancel_or_defer(op) })
     }
 
     fn gate<'a>(&'a self, spec: &'a GateSpec, kind: GateKind, sink: crate::stack::Sink) -> BoxFut<'a, Vec<GateResult>> {
@@ -591,11 +852,31 @@ mod tests {
         (laptop, worker, d, r)
     }
 
+    fn lines(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("l{i}")).collect()
+    }
+
+    fn job(lines: &[String], gap_ms: u64) -> JobSpec {
+        fake_job(&lines.iter().map(String::as_str).collect::<Vec<_>>(), gap_ms)
+    }
+
+    /// The op's status on the worker, once it is `want` (or after 5 s).
+    async fn status_becomes(d: &daemon::Handle, id: &str, want: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let s = d.daemon.ops.status(id).unwrap().map(|s| s.as_str().to_string()).unwrap_or_default();
+            if s == want || Instant::now() > deadline {
+                return s;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     #[tokio::test]
     async fn stream_lines_arrive_once_across_a_dropped_connection() {
         let (laptop, _worker, _d, r) = pair().await;
-        let lines: Vec<String> = (0..10).map(|i| format!("l{i}")).collect();
-        let spec = fake_job(&lines.iter().map(String::as_str).collect::<Vec<_>>(), 100);
+        let lines = lines(10);
+        let spec = job(&lines, 100);
         let mut seen = vec![];
         let exec: &dyn Executor = &r;
         let mut on_line = |line: &str, _: &Signal| {
@@ -609,7 +890,10 @@ mod tests {
         let transcript = std::fs::read_to_string(laptop.path().join("data/jobs/job-1/stream.jsonl")).unwrap();
         assert_eq!(transcript, lines.iter().map(|l| format!("{l}\n")).collect::<String>());
         assert_eq!(out.output, Some(json!({"status": "done"})));
-        assert!(!laptop.path().join("data/workers/ops/op-drop.seq").exists());
+        let seq = laptop.path().join("data/workers/ops/op-drop.seq");
+        assert!(seq.exists(), "the result stays until the caller acks it");
+        exec.ack("op-drop").unwrap();
+        assert!(!seq.exists());
     }
 
     #[tokio::test]
@@ -659,11 +943,15 @@ mod tests {
         assert!(!crate::worker::settled_err(&e));
     }
 
+    fn unreachable(tmp: &Path, give_up_ms: u64) -> RemoteExecutor {
+        RemoteExecutor::new("gone", tmp, Transport::Unix(tmp.join("none.sock")), 1).unwrap()
+            .with_timing(Timing { base: Duration::from_millis(20), max: Duration::from_millis(50), give_up: Duration::from_millis(give_up_ms) })
+    }
+
     #[tokio::test]
     async fn an_unreachable_worker_is_lost_after_the_limit() {
         let tmp = tempfile::tempdir().unwrap();
-        let r = RemoteExecutor::new("gone", tmp.path(), Transport::Unix(tmp.path().join("none.sock")), 1).unwrap()
-            .with_timing(Timing { base: Duration::from_millis(20), max: Duration::from_millis(50), give_up: Duration::from_millis(300) });
+        let r = unreachable(tmp.path(), 300);
         let exec: &dyn Executor = &r;
         let e = exec.head(Path::new("/w")).await.unwrap_err();
         assert!(e.downcast_ref::<WorkerLost>().is_some(), "{e:#}");
@@ -671,14 +959,253 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn waiting_callers_share_the_give_up_clock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = unreachable(tmp.path(), 300);
+        let exec: &dyn Executor = &r;
+        let started = Instant::now();
+        let (a, b, c) = tokio::join!(exec.head(Path::new("/w")), exec.head(Path::new("/w")), exec.head(Path::new("/w")));
+        for e in [a, b, c] {
+            let e = e.unwrap_err();
+            assert!(e.downcast_ref::<WorkerLost>().is_some(), "{e:#}");
+        }
+        assert!(started.elapsed() < Duration::from_millis(700), "not one give_up per caller: {:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_flapping_worker_is_lost() {
+        let (_laptop, _worker, _d, r) = pair().await;
+        for _ in 0..MAX_CONNECTS {
+            r.conn().await.unwrap();
+            r.drop_connection();
+        }
+        let e = r.conn().await.err().expect("one connection too many");
+        assert!(e.downcast_ref::<WorkerLost>().is_some(), "{e:#}");
+        assert!(e.to_string().contains("keeps dropping"), "{e}");
+    }
+
+    #[tokio::test]
     async fn a_lost_worker_keeps_the_ops_seq_for_a_later_resume() {
         let tmp = tempfile::tempdir().unwrap();
-        let r = RemoteExecutor::new("gone", tmp.path(), Transport::Unix(tmp.path().join("none.sock")), 1).unwrap()
-            .with_timing(Timing { base: Duration::from_millis(20), max: Duration::from_millis(50), give_up: Duration::from_millis(200) });
-        r.save_seq("op-keep", 7);
+        let r = unreachable(tmp.path(), 200);
+        r.save_state("op-keep", &OpState { next: 7, ..Default::default() }).unwrap();
         let e = r.call("op-keep", "agent_job", &Value::Null, |_, _| Ok(())).await.unwrap_err();
         assert!(e.downcast_ref::<WorkerLost>().is_some(), "{e:#}");
-        assert_eq!(r.load_seq("op-keep"), 7, "the op may still run: its seq stays");
+        assert_eq!(r.load_state("op-keep").unwrap().next, 7, "the op may still run: its seq stays");
+        assert!(!r.pending_dir().join("op-keep").exists(), "and it isn't cancelled");
+    }
+
+    #[tokio::test]
+    async fn a_new_laptop_process_resumes_without_duplicates() {
+        let (laptop, worker, _d, r1) = pair().await;
+        let lines = lines(10);
+        let (tx, rx) = oneshot::channel::<()>();
+        let (mut tx, mut n) = (Some(tx), 0);
+        let mut on_line = |_: &str, _: &Signal| {
+            n += 1;
+            if n == 3 {
+                let _ = tx.take().unwrap().send(());
+            }
+        };
+        let mut fut = Executor::agent_job(&r1, job(&lines, 100), "op-crash", &mut on_line);
+        tokio::select! {
+            _ = &mut fut => panic!("the job finished before the crash"),
+            _ = rx => {}
+        }
+        std::mem::forget(fut); // a crash runs no destructors: no cancel goes out
+        r1.drop_connection();
+        // The crash came between writing the next line and recording it.
+        let st = r1.load_state("op-crash").unwrap();
+        let path = laptop.path().join("data/jobs/job-1/stream.jsonl");
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(before.len() as u64, st.offset.unwrap());
+        std::fs::write(&path, format!("{before}l{}\n", st.next)).unwrap();
+
+        let r2 = RemoteExecutor::new("w", laptop.path(), Transport::Unix(socket_path(worker.path())), 2).unwrap().with_timing(fast());
+        let mut seen = vec![];
+        let mut on_line2 = |l: &str, _: &Signal| seen.push(l.to_string());
+        let out = Executor::resume_job(&r2, "op-crash", "job-1", &mut on_line2).await.unwrap();
+        assert_eq!(out.output, Some(json!({"status": "done"})));
+        assert_eq!(seen, lines[st.next as usize..], "the rest, once");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), lines.iter().map(|l| format!("{l}\n")).collect::<String>());
+    }
+
+    #[tokio::test]
+    async fn a_stored_result_needs_no_worker_until_acked() {
+        let (laptop, _worker, d, r) = pair().await;
+        let exec: &dyn Executor = &r;
+        exec.agent_job(fake_job(&["a", "b"], 0), "op-done", &mut |_, _| {}).await.unwrap();
+        d.kill();
+        drop(r);
+        let r2 = RemoteExecutor::new("w", laptop.path(), Transport::Unix(laptop.path().join("none.sock")), 1).unwrap().with_timing(fast());
+        let exec: &dyn Executor = &r2;
+        let mut lines = 0;
+        let out = tokio::time::timeout(Duration::from_secs(2), exec.resume_job("op-done", "job-1", &mut |_, _| lines += 1)).await
+            .expect("no worker needed").unwrap();
+        assert_eq!(out.output, Some(json!({"status": "done"})));
+        assert_eq!(lines, 0);
+        exec.ack("op-done").unwrap();
+        assert!(!laptop.path().join("data/workers/ops/op-done.seq").exists());
+    }
+
+    #[tokio::test]
+    async fn a_stalled_write_ends_the_connection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("stuck.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut r = BufReader::new(r);
+            let mut hello = String::new();
+            r.read_line(&mut hello).await.unwrap();
+            proto::write_msg(&mut w, &Msg::Ok(json!({"version": proto::VERSION, "worker": "stuck"}))).await.unwrap();
+            // Chatty, so never silent, but it reads nothing more: the laptop's writes block.
+            loop {
+                if proto::write_msg(&mut w, &Msg::Pong(0)).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            drop(r);
+        });
+        let r = RemoteExecutor::new("stuck", tmp.path(), Transport::Unix(sock), 1).unwrap().with_timing(fast());
+        let started = Instant::now();
+        let big = json!({"pad": "x".repeat(8 << 20)});
+        let e = tokio::time::timeout(Duration::from_secs(8), r.call_once("op-big", "git", &big, |_, _| Ok(()))).await
+            .expect("a hung connection is detected").unwrap_err();
+        assert!(e.to_string().contains("connection dropped"), "{e:#}");
+        assert!(started.elapsed() >= WRITE_STALL);
+    }
+
+    #[tokio::test]
+    async fn more_calls_than_the_daemons_follow_cap_all_finish() {
+        let (_laptop, _worker, _d, r) = pair().await;
+        let r = Arc::new(r);
+        let args = serde_json::to_value(fake_job(&["a"; 5], 100)).unwrap();
+        let mut set = tokio::task::JoinSet::new();
+        for i in 0..daemon::MAX_FOLLOWS + 10 {
+            let (r, args) = (r.clone(), args.clone());
+            set.spawn(async move { r.call(&format!("op-{i}"), "agent_job", &args, |_, _| Ok(())).await });
+        }
+        while let Some(res) = set.join_next().await {
+            res.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_dropped_while_disconnected_cancels_on_the_next_connection() {
+        let (laptop, _worker, d, r) = pair().await;
+        let (tx, rx) = oneshot::channel::<()>();
+        let mut tx = Some(tx);
+        let mut on_line = |_: &str, _: &Signal| {
+            r.drop_connection();
+            if let Some(tx) = tx.take() {
+                let _ = tx.send(());
+            }
+        };
+        let fut = Executor::agent_job(&r, fake_job(&["a"; 30], 100), "op-c", &mut on_line);
+        tokio::select! {
+            _ = fut => panic!("finished"),
+            _ = rx => {}
+        }
+        let pending = laptop.path().join("data/workers/w/pending-cancels/op-c");
+        assert!(pending.exists(), "no connection took the cancel: it waits");
+        assert!(laptop.path().join("data/workers/ops/op-c.seq").exists());
+        assert_eq!(status_becomes(&d, "op-c", "running").await, "running");
+        r.conn().await.unwrap();
+        assert_eq!(status_becomes(&d, "op-c", "cancelled").await, "cancelled");
+        assert!(!pending.exists());
+        assert!(!laptop.path().join("data/workers/ops/op-c.seq").exists());
+    }
+
+    #[tokio::test]
+    async fn cancel_without_a_connection_returns_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = unreachable(tmp.path(), 10_000);
+        let exec: &dyn Executor = &r;
+        tokio::time::timeout(Duration::from_secs(1), exec.cancel("op-z")).await.expect("doesn't wait for the worker").unwrap();
+        assert!(r.pending_dir().join("op-z").exists());
+    }
+
+    #[tokio::test]
+    async fn a_local_error_cancels_the_worker_op() {
+        let (_laptop, _worker, d, r) = pair().await;
+        let args = serde_json::to_value(fake_job(&["a"; 30], 100)).unwrap();
+        let mut n = 0;
+        let e = r.call("op-e", "agent_job", &args, |_, _| {
+            n += 1;
+            if n == 2 {
+                bail!("disk full");
+            }
+            Ok(())
+        }).await.unwrap_err();
+        assert!(e.to_string().contains("disk full"), "{e:#}");
+        assert_eq!(status_becomes(&d, "op-e", "cancelled").await, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn call_once_never_resumes() {
+        let (_laptop, _worker, d, r) = pair().await;
+        let args = serde_json::to_value(fake_job(&["a"; 30], 100)).unwrap();
+        let mut n = 0;
+        let e = r.call_once("op-once", "agent_job", &args, |_, _| {
+            n += 1;
+            if n == 2 {
+                r.drop_connection();
+            }
+            Ok(())
+        }).await.unwrap_err();
+        assert!(e.to_string().contains("connection dropped"), "{e:#}");
+        assert_eq!(n, 2, "no events after the drop");
+        r.conn().await.unwrap();
+        assert_eq!(status_becomes(&d, "op-once", "cancelled").await, "cancelled", "the next connection cancels it");
+    }
+
+    #[tokio::test]
+    async fn a_slow_tunnel_fails_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("t.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let (go_tx, go_rx) = oneshot::channel::<()>();
+        let (cancel_tx, mut cancels) = mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut r = BufReader::new(r).lines();
+            r.next_line().await.unwrap();
+            proto::write_msg(&mut w, &Msg::Ok(json!({"version": proto::VERSION, "worker": "t"}))).await.unwrap();
+            go_rx.await.unwrap();
+            for i in 0..40 {
+                proto::write_msg(&mut w, &Msg::chunk("slow", i, &vec![7u8; 64 << 10])).await.unwrap();
+            }
+            proto::write_msg(&mut w, &Msg::chunk("fast", 0, b"hi")).await.unwrap();
+            while let Ok(Some(l)) = r.next_line().await {
+                if let Ok(Msg::Cancel { id }) = proto::decode(&l) {
+                    let _ = cancel_tx.send(id);
+                }
+            }
+        });
+        let r = RemoteExecutor::new("t", tmp.path(), Transport::Unix(sock), 1).unwrap().with_timing(fast());
+        let c = r.conn().await.unwrap();
+        let (slow_tx, _slow_rx) = mpsc::channel(1); // never read
+        let (fast_tx, mut fast_rx) = mpsc::channel(TUNNEL_CAP);
+        c.tunnels.lock().unwrap().insert("slow".into(), slow_tx);
+        c.tunnels.lock().unwrap().insert("fast".into(), fast_tx);
+        go_tx.send(()).unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(5), fast_rx.recv()).await.expect("the slow tunnel stalls nothing");
+        assert_eq!(got, Some(Some(b"hi".to_vec())));
+        let id = tokio::time::timeout(Duration::from_secs(5), cancels.recv()).await.expect("the slow tunnel is cancelled");
+        assert_eq!(id.as_deref(), Some("slow"));
+        assert!(!c.tunnels.lock().unwrap().contains_key("slow"));
+        assert!(c.tunnels.lock().unwrap().contains_key("fast"), "only that tunnel fails");
+        assert!(!c.is_dead());
+    }
+
+    #[test]
+    fn a_line_with_newlines_stays_one_transcript_line() {
+        assert_eq!(one_line("{\"a\":1}"), "{\"a\":1}");
+        assert_eq!(one_line("a\nb\r\nc"), "a\\nb\\r\\nc");
     }
 
     #[tokio::test]
