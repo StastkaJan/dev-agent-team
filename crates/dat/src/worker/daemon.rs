@@ -9,7 +9,7 @@ use super::ops::{Meta, OpResult, OpStore, Status};
 use super::proto::{self, Line, Msg, SeqGate, LINE_MAX};
 use super::tunnel;
 use crate::executor::{Executor, GateKind, GateSpec, GitOp, JobSpec, LocalExecutor, SyncSpec, WorktreeSpec};
-use crate::profile::Boxes;
+use crate::profile::{Boxes, PreloadImage};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use dat_core::stream::Signal;
 use serde::Deserialize;
@@ -828,6 +828,9 @@ impl Daemon {
                         for entry in &st.preload_images {
                             check_image("preload", entry.image())?;
                             super::images::check_entry(entry)?;
+                            // A worker builds from its own repo at the run's base, never the branch.
+                            ensure!(g.spec.base_sha.is_some() || matches!(entry, PreloadImage::Plain(_)),
+                                "preload image {} is built at the run's base commit, and this gate names no base commit", entry.image());
                         }
                     }
                     None => ensure!(g.spec.files.is_empty(), "`files:` were shipped for a repository without a stack"),
@@ -1484,14 +1487,14 @@ mod tests {
         let ok = run("r0", "vcs: local\nsource: /home/me/calc").await.unwrap();
         assert_eq!(ok[0]["output"], "", "the laptop's checkout path means nothing here");
         for (id, yaml, want) in [
-            ("r1", "vcs: local\nstack: {dockerfile: Dockerfile, files: [.env]}", "shipped"),
-            ("r2", "vcs: local\nstack: {dockerfile: Dockerfile, preload_images: [--privileged]}", "image"),
-            ("r2b", "vcs: local\nstack: {dockerfile: Dockerfile, preload_images: ['redis:7']}", "image"),
-            ("r2c", "vcs: local\nstack: {dockerfile: Dockerfile, preload_images: [{image: app, context: ../up}]}", "context"),
-            ("r2d", "vcs: local\nstack: {dockerfile: Dockerfile, preload_images: [{image: app, context: ctx, build_args: {'A B': x}}]}", "build arg"),
+            ("r1", "vcs: local\nstack: {dockerfile: Dockerfile, files: [.env]}", "must come with the files the laptop shipped"),
+            ("r2", "vcs: local\nstack: {dockerfile: Dockerfile, preload_images: [--privileged]}", "preload image \"--privileged\" is not an image name"),
+            ("r2b", "vcs: local\nstack: {dockerfile: Dockerfile, preload_images: ['redis:7']}", "is not a local image name"),
+            ("r2c", "vcs: local\nstack: {dockerfile: Dockerfile, preload_images: [{image: app, context: ../up}]}", "is not a plain relative path in the repository"),
+            ("r2d", "vcs: local\nstack: {dockerfile: Dockerfile, preload_images: [{image: app, context: ctx, build_args: {'A B': x}}]}", "is not a valid ARG name"),
             ("r3", "vcs: local\nstack: {dockerfile: Dockerfile, compose: c.yml, service: app}", "exactly one"),
-            ("r4", "vcs: local\nimage: --privileged", "image"),
-            ("r5", "vcs: local\nimage: 'node -v /:/h'", "image"),
+            ("r4", "vcs: local\nimage: --privileged", "repo image \"--privileged\" is not an image name"),
+            ("r5", "vcs: local\nimage: 'node -v /:/h'", "repo image \"node -v /:/h\" is not an image name"),
         ] {
             let e = run(id, yaml).await.unwrap_err();
             assert!(e.contains(want), "{id}: {e}");
@@ -1523,38 +1526,52 @@ mod tests {
         let many: Vec<Value> = (0..=MAX_FILES).map(|i| file(&format!("f{i}"), 1, 0o644)).collect();
         let heavy: Vec<Value> = (0..9).map(|i| file(&format!("f{i}"), MAX_FILE_BYTES, 0o644)).collect();
         let image = |entry: &str| format!("vcs: local\nstack: {{dockerfile: Dockerfile, preload_images: [{entry}]}}");
+        let based = |yaml: &str| {
+            let mut g = with(yaml, json!([]));
+            g["spec"]["base_sha"] = json!("a".repeat(40));
+            g
+        };
+        let path = "is not a plain relative path inside the repository";
+        let context = "is not a plain relative path in the repository";
+        let mode = "it must be owner-readable, within 755";
+        let local = "is not a local image name";
         let cases = [
             // `files:` names
-            ("n1", with(files_repo, json!([file("../x", 1, 0o644)])), "not a plain relative path"),
-            ("n2", with(files_repo, json!([file("/etc/passwd", 1, 0o644)])), "not a plain relative path"),
-            ("n3", with(files_repo, json!([file(".git/config", 1, 0o644)])), "not a plain relative path"),
-            ("n4", with(files_repo, json!([file("a:b", 1, 0o644)])), "not a plain relative path"),
-            ("n5", with(files_repo, json!([file("a", 1, 0o644), file("a/b", 1, 0o644)])), "overlap"),
+            ("n1", with(files_repo, json!([file("../x", 1, 0o644)])), path),
+            ("n2", with(files_repo, json!([file("/etc/passwd", 1, 0o644)])), path),
+            ("n3", with(files_repo, json!([file(".git/config", 1, 0o644)])), path),
+            ("n4", with(files_repo, json!([file("a:b", 1, 0o644)])), path),
+            ("n5", with(files_repo, json!([file("a", 1, 0o644), file("a/b", 1, 0o644)])), "files: \"a\" and \"a/b\" overlap"),
             // sizes and counts
-            ("s1", with(files_repo, json!([file(".env", MAX_FILE_BYTES + 1, 0o644)])), "per file"),
-            ("s2", with(files_repo, json!(heavy)), "in all"),
-            ("s3", with(files_repo, json!(many)), "per box"),
+            ("s1", with(files_repo, json!([file(".env", MAX_FILE_BYTES + 1, 0o644)])), "bytes; at most 1048576 per file"),
+            ("s2", with(files_repo, json!(heavy)), "bytes in all; at most 8388608 per box"),
+            ("s3", with(files_repo, json!(many)), "files: 201 files; at most 200 per box"),
             // modes
-            ("m1", with(files_repo, json!([file(".env", 1, 0o4755)])), "mode"),
-            ("m2", with(files_repo, json!([file(".env", 1, 0o666)])), "mode"),
-            ("m3", with(files_repo, json!([file(".env", 1, 0)])), "mode"),
+            ("m1", with(files_repo, json!([file(".env", 1, 0o4755)])), mode),
+            ("m2", with(files_repo, json!([file(".env", 1, 0o666)])), mode),
+            ("m3", with(files_repo, json!([file(".env", 1, 0)])), mode),
             // image refs
-            ("i1", with(&image("--privileged"), json!([])), "image"),
-            ("i2", with(&image("'redis:7'"), json!([])), "not a local image name"),
-            ("i3", with(&image("Upper"), json!([])), "not a local image name"),
-            ("i4", with(&image("'app@sha256:ab'"), json!([])), "not a local image name"),
-            ("i5", with(&image("{image: '-x', context: ctx}"), json!([])), "image"),
+            ("i1", with(&image("--privileged"), json!([])), "preload image \"--privileged\" is not an image name"),
+            ("i2", with(&image("'redis:7'"), json!([])), local),
+            ("i3", with(&image("Upper"), json!([])), local),
+            ("i4", with(&image("'app@sha256:ab'"), json!([])), local),
+            ("i5", with(&image("{image: '-x', context: ctx}"), json!([])), "preload image \"-x\" is not an image name"),
+            ("i6", with(&image("'registry.example/../x'"), json!([])), local),
+            ("i7", with(&image("'a/./b'"), json!([])), local),
             // context paths
-            ("c1", with(&image("{image: app, context: ../up}"), json!([])), "context"),
-            ("c2", with(&image("{image: app, context: /etc}"), json!([])), "context"),
-            ("c3", with(&image("{image: app, context: a/../b}"), json!([])), "context"),
-            ("c4", with(&image("{image: app, context: 'a:b'}"), json!([])), "context"),
+            ("c1", with(&image("{image: app, context: ../up}"), json!([])), context),
+            ("c2", with(&image("{image: app, context: /etc}"), json!([])), context),
+            ("c3", with(&image("{image: app, context: a/../b}"), json!([])), context),
+            ("c4", with(&image("{image: app, context: 'a:b'}"), json!([])), context),
+            // a built entry needs the run's base commit; a plain one doesn't
+            ("b1", with(&image("{image: app, context: ctx}"), json!([])), "preload image app is built at the run's base commit, and this gate names no base commit"),
+            ("b2", based(&image("{image: app, context: '../x'}")), context),
             // `setup_host`, even with a valid shipment
             ("h1", with("vcs: local\ncommands: {setup_host: npm ci}\nstack: {dockerfile: Dockerfile, files: [.env]}",
-                json!([file(".env", 1, 0o644)])), "setup_host"),
+                json!([file(".env", 1, 0o644)])), "`setup_host` runs with the laptop's credentials; not on a worker"),
             // files without their shipment, and a shipment without its stack
-            ("x1", with(files_repo, json!([])), "shipped"),
-            ("x2", with("vcs: local", json!([file(".env", 1, 0o644)])), "without a stack"),
+            ("x1", with(files_repo, json!([])), "must come with the files the laptop shipped"),
+            ("x2", with("vcs: local", json!([file(".env", 1, 0o644)])), "`files:` were shipped for a repository without a stack"),
         ];
         for (id, args, want) in cases {
             c.send(&start(id, "gate", args)).await;
@@ -1567,9 +1584,17 @@ mod tests {
         // The same gate with a good manifest and good entries reaches the executor.
         let good = "vcs: local\nstack: {dockerfile: Dockerfile, files: [.env], \
             preload_images: [ssp-app, {image: ssp-assets, context: _docker/assets, build_args: {DOCKER_UID: '1000'}}]}";
-        c.send(&start("ok", "gate", with(good, json!([file(".env", 1, 0o640)])))).await;
+        let mut g = with(good, json!([file(".env", 1, 0o640)]));
+        g["spec"]["base_sha"] = json!("a".repeat(40));
+        c.send(&start("ok", "gate", g)).await;
         c.send(&Msg::Follow { id: "ok".into(), from_seq: 0 }).await;
         let (events, r) = c.follow_to_end("ok").await;
+        assert!(r.unwrap()[0]["ok"].as_bool().unwrap());
+        assert!(!events.is_empty(), "the executor ran it");
+        // Plain entries only: no base commit needed.
+        c.send(&start("ok2", "gate", with(&image("ssp-app"), json!([])))).await;
+        c.send(&Msg::Follow { id: "ok2".into(), from_seq: 0 }).await;
+        let (events, r) = c.follow_to_end("ok2").await;
         assert!(r.unwrap()[0]["ok"].as_bool().unwrap());
         assert!(!events.is_empty(), "the executor ran it");
     }

@@ -18,12 +18,16 @@ const BUILD_TIMEOUT: Duration = Duration::from_secs(3600);
 /// Shipped-file lines shorter than this stay in build logs: too common to hide anything.
 const REDACT_MIN: usize = 4;
 
-/// A local image name a laptop may name: a lowercase repository path, no tag or digest (dat
-/// adds `:latest` or `:dat-<tree>`), never an option.
+/// Characters in a laptop-named image: room for `:dat-<tree>` and the lock file's `.lock`.
+const MAX_IMAGE_NAME: usize = 200;
+
+/// A local image name a laptop may name: a lowercase repository path of non-empty parts, none
+/// of them `.` or `..`, no tag or digest (dat adds `:latest` or `:dat-<tree>`), never an option.
 pub fn check_image_name(image: &str) -> Result<()> {
-    let ok = !image.is_empty() && image.len() <= 255 && !image.starts_with(['-', '.', '/']) && !image.ends_with('/')
-        && !image.contains("//") && image.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-/".contains(&b));
-    ensure!(ok, "preload image {image:?} is not a local image name (lowercase letters, digits, `._-/`, no tag)");
+    let ok = image.len() <= MAX_IMAGE_NAME && !image.starts_with(['-', '.'])
+        && image.split('/').all(|p| !p.is_empty() && p != "." && p != "..")
+        && image.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-/".contains(&b));
+    ensure!(ok, "preload image {image:?} is not a local image name (lowercase letters, digits, `._-/`, no tag, at most {MAX_IMAGE_NAME} characters)");
     Ok(())
 }
 
@@ -337,9 +341,12 @@ mod tests {
         assert!(check_entry(&PreloadImage::Plain("ssp-app".into())).is_ok());
         assert!(check_entry(&built("registry.local/team/ssp-assets", "_docker/assets", &[("DOCKER_UID", "1000")])).is_ok());
         assert!(check_entry(&built("app", ".", &[])).is_ok(), "the whole repository");
-        for bad in ["--privileged", "redis:7", "App", "a b", "img@sha256:00", "/abs", "a//b", ""] {
+        let long = "a".repeat(201);
+        for bad in ["--privileged", "redis:7", "App", "a b", "img@sha256:00", "/abs", "a//b", "", "a/../b", "a/./b", "a/..", "a/.",
+            "registry.example/../x", &long] {
             assert!(check_entry(&PreloadImage::Plain(bad.into())).is_err(), "{bad:?}");
         }
+        assert!(check_entry(&PreloadImage::Plain("a".repeat(200))).is_ok(), "200 characters is the cap");
         for ctx in ["../up", "/abs", "a/../b", "a/./b", "", "a:b"] {
             assert!(check_entry(&built("app", ctx, &[])).is_err(), "{ctx:?}");
         }

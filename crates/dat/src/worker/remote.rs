@@ -2150,7 +2150,7 @@ mod tests {
         std::fs::write(laptop.path().join(".env.local"), "A=1\n").unwrap();
         let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: Dockerfile, files: [.env.local], \
             preload_images: [ssp-app, {image: ssp-assets, context: _docker/assets, build_args: {DOCKER_UID: '1000'}}]}").unwrap();
-        let mut spec = GateSpec { key: "K-1".into(), repo_name: "aym".into(), repo, wt, base_sha: None, managed: true,
+        let mut spec = GateSpec { key: "K-1".into(), repo_name: "aym".into(), repo, wt, base_sha: Some("a".repeat(40)), managed: true,
             files: vec![ShippedFile { rel: ".env.local".into(), size: 0, mode: 0, src: laptop.path().join(".env.local") }] };
         let exec: &dyn Executor = &r;
         let results = exec.gate(&spec, GateKind::Tests, crate::stack::noop_sink()).await.unwrap();
