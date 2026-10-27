@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -47,6 +47,9 @@ pub(crate) struct Session {
     pub tx: mpsc::Sender<Msg>,
     /// At most `MAX_FOLLOWS` follows at once on this connection.
     follows: Arc<Semaphore>,
+    /// One `status` answer at a time on this connection, from the ask until its reply is
+    /// queued: a laptop that asks and never reads holds one answer, never a pile of them.
+    status: Arc<Semaphore>,
 }
 
 impl Session {
@@ -152,6 +155,8 @@ pub struct Daemon {
     files_slots: Arc<Semaphore>,
     /// Status answers being prepared at once: each runs a few bounded docker calls.
     status_slots: Arc<Semaphore>,
+    /// Status answers spawned and not yet queued, every session's.
+    pub(crate) status_pending: AtomicUsize,
     /// The `docker` this daemon cleans up and thaws this root's boxes with. `None` in
     /// in-process tests: they must not touch the host's real containers.
     host_docker: Option<String>,
@@ -226,7 +231,7 @@ async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: Path
         worktrees, owners_lock: tokio::sync::Mutex::new(()), turns: Mutex::new(HashMap::new()),
         jobs_lock: Mutex::new(()), host_docker,
         files_slots: Arc::new(Semaphore::new(FILES_AT_ONCE)),
-        status_slots: Arc::new(Semaphore::new(STATUS_AT_ONCE)),
+        status_slots: Arc::new(Semaphore::new(STATUS_AT_ONCE)), status_pending: AtomicUsize::new(0),
     });
     let d = daemon.clone();
     let accept = tokio::spawn(async move {
@@ -575,7 +580,7 @@ impl Daemon {
             }
         });
         self.sessions.lock().unwrap().entry(sid).or_default().push(writer.abort_handle());
-        let me = Session { id: sid, client, tx, follows: Arc::new(Semaphore::new(MAX_FOLLOWS)) };
+        let me = Session { id: sid, client, tx, follows: Arc::new(Semaphore::new(MAX_FOLLOWS)), status: Arc::new(Semaphore::new(1)) };
         loop {
             match proto::read_line_capped(&mut r, LINE_MAX).await? {
                 Line::Eof => return Ok(()),
@@ -624,20 +629,7 @@ impl Daemon {
             }
             Msg::Ping(n) => me.send(Msg::Pong(n)).await,
             Msg::Chunk { id, seq, b64, eof } => self.chunk_in(me, &id, seq, &b64, eof).await,
-            Msg::Status(args) => match self.status_slots.clone().try_acquire_owned() {
-                Err(_) => me.send(Msg::Error("status: two answers are being prepared already; ask again".into())).await,
-                Ok(permit) => {
-                    let (this, tx, client) = (self.clone(), me.tx.clone(), me.client.clone());
-                    tokio::spawn(async move {
-                        let reply = match this.answer_status(&client, args).await {
-                            Ok(c) => Msg::Capacity(serde_json::to_value(c).unwrap_or(Value::Null)),
-                            Err(e) => Msg::Error(format!("status: {e:#}")),
-                        };
-                        drop(permit);
-                        let _ = tx.send(reply).await;
-                    });
-                }
-            },
+            Msg::Status(args) => self.status(me, args).await,
             other => me.send(Msg::Error(format!("unexpected message {other:?}"))).await,
         }
     }
@@ -893,7 +885,33 @@ impl Daemon {
         (all, mine)
     }
 
-    /// `status` for `client` (spec §7.3); a bad question is refused without echoing it.
+    /// Answers `status` off the reader (proto `Msg::Status`): every reply is a `capacity`
+    /// tagged with the ask's id. Refused at once while this connection has an answer in flight,
+    /// or while `STATUS_AT_ONCE` answers are being prepared worker-wide.
+    async fn status(self: &Arc<Self>, me: &Session, args: Value) {
+        use super::status::Capacity;
+        let id = args.get("id").and_then(Value::as_u64).unwrap_or(0);
+        let reply = |c: Capacity| Msg::Capacity(serde_json::to_value(c).unwrap_or(Value::Null));
+        let refuse = |why: &str| reply(Capacity::refused(id, format!("status: {why}")));
+        let Ok(mine) = me.status.clone().try_acquire_owned() else {
+            return me.send(refuse("status already in progress on this connection")).await;
+        };
+        let Ok(slot) = self.status_slots.clone().try_acquire_owned() else {
+            return me.send(refuse("two answers are being prepared already; ask again")).await;
+        };
+        self.status_pending.fetch_add(1, Ordering::SeqCst);
+        let (this, tx, client) = (self.clone(), me.tx.clone(), me.client.clone());
+        tokio::spawn(async move {
+            let c = this.answer_status(&client, args).await.unwrap_or_else(|e| Capacity::refused(id, format!("status: {e:#}")));
+            drop(slot);
+            let _ = tx.send(reply(c)).await;
+            this.status_pending.fetch_sub(1, Ordering::SeqCst);
+            drop(mine);
+        });
+    }
+
+    /// `status` for `client` (spec §7.3). An error may quote the asker's own values; never the
+    /// worker's files or Docker output.
     async fn answer_status(&self, client: &str, args: Value) -> Result<super::status::Capacity> {
         let args: super::status::StatusArgs = serde_json::from_value(args).map_err(|_| anyhow!("bad arguments"))?;
         super::status::check_args(&args)?;
@@ -2512,8 +2530,13 @@ exit 0
                 None => panic!("closed"),
             }
         }
-        b.send(&Msg::Status(json!({"repos": [{"name": "../x"}]}))).await;
-        assert!(matches!(b.recv().await, Some(Msg::Error(e)) if e.starts_with("status:")));
+        b.send(&Msg::Status(json!({"id": 9, "repos": [{"name": "../x"}]}))).await;
+        let Some(Msg::Capacity(v)) = b.recv().await else { panic!("no reply") };
+        assert_eq!(v["id"], 9);
+        assert!(v["error"].as_str().unwrap().starts_with("status:"), "{v}");
+        b.send(&Msg::Status(json!({"id": 10, "bogus": true}))).await;
+        let Some(Msg::Capacity(v)) = b.recv().await else { panic!("no reply") };
+        assert_eq!((v["id"].as_u64(), v["error"].as_str()), (Some(10), Some("status: bad arguments")));
     }
 
     #[tokio::test]
@@ -2523,8 +2546,10 @@ exit 0
         std::fs::create_dir_all(tmp.path().join("config/local/worker")).unwrap();
         std::fs::write(tmp.path().join("config/local/worker/profile.yaml"), "jobs_max: sekrit-value\n").unwrap();
         let mut c = Client::hello_as(&socket_path(tmp.path()), "laptop").await;
-        c.send(&Msg::Status(json!({}))).await;
-        let Some(Msg::Error(e)) = c.recv().await else { panic!("no error") };
+        c.send(&Msg::Status(json!({"id": 3}))).await;
+        let Some(Msg::Capacity(v)) = c.recv().await else { panic!("no reply") };
+        assert_eq!(v["id"], 3);
+        let e = v["error"].as_str().unwrap().to_string();
         assert!(e.starts_with("status:") && e.contains("jobs_max"), "{e}");
         assert!(!e.contains("sekrit") && !e.contains(&tmp.path().display().to_string()), "{e}");
     }
@@ -2540,5 +2565,98 @@ exit 0
         assert_eq!(worker_jobs_max(tmp.path()).unwrap(), Some(2));
         std::fs::write(tmp.path().join("config/local/worker/profile.yaml"), "jobs_max: 0\n").unwrap();
         assert!(worker_jobs_max(tmp.path()).is_err());
+    }
+
+    /// A fake docker for status: `version` answers, `ps` lists boxes `MINE-1` and `CANARY-THEIRS`
+    /// of `root`. With a `hang` file beside it, `version` answers after 4.5 s and the rest
+    /// hangs: 4.5 s plus a whole `PROBE_LIMIT` is past `GATHER_LIMIT`, so only the deadline
+    /// keeps the answer at 8 s.
+    fn status_docker(dir: &Path, root: &Path) -> String {
+        let docker = dir.join("docker");
+        crate::worker::testing::write_script(&docker, &format!(r#"#!/bin/sh
+d=$(dirname "$0")
+[ "$1" = noop ] && exit 0
+[ "$1" = version ] && echo x >> "$d/versions"
+if [ -e "$d/hang" ]; then
+  [ "$1" = version ] && {{ sleep 4.5; echo 29.1.2; exit 0; }}
+  exec sleep 60
+fi
+case "$*" in
+  *status=*) exit 0 ;;
+  version*) echo 29.1.2 ;;
+  *label=dat.box*) printf 'MINE-1\tcalc\t1024\tv1\t\ttrue\trunning\t\t{root}\nCANARY-THEIRS\tcalc\t2048\tv2\t\ttrue\trunning\t\t{root}\n' ;;
+esac
+exit 0
+"#, root = root.display()));
+        docker.display().to_string()
+    }
+
+    #[tokio::test]
+    async fn status_names_another_laptops_box_only_as_a_count() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, bin) = (tmp.path().join("w"), tmp.path().join("bin"));
+        std::fs::create_dir_all(&bin).unwrap();
+        let _d = spawn_with_docker(&root, Arc::new(FakeExecutor), &status_docker(&bin, &root)).await.unwrap();
+        let owners = root.join("data/worker/owners");
+        std::fs::create_dir_all(&owners).unwrap();
+        std::fs::write(owners.join("MINE-1"), "laptop-a").unwrap();
+        std::fs::write(owners.join("CANARY-THEIRS"), "laptop-canary").unwrap();
+        let mut a = Client::hello_as(&socket_path(&root), "laptop-a").await;
+        a.send(&Msg::Status(json!({"id": 1}))).await;
+        let Some(Msg::Capacity(v)) = a.recv().await else { panic!("no capacity") };
+        let cap: super::super::status::Capacity = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!((cap.id, cap.docker.as_deref(), cap.boxes.running, cap.boxes.used), (1, Some("29.1.2"), 2, 3072));
+        assert_eq!(cap.boxes.mine.iter().map(|m| m.key.as_str()).collect::<Vec<_>>(), ["MINE-1"]);
+        let text = v.to_string();
+        assert!(!text.contains("CANARY") && !text.contains("laptop-canary"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_docker_that_hangs_after_version_is_cut_at_the_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, bin) = (tmp.path().join("w"), tmp.path().join("bin"));
+        std::fs::create_dir_all(&bin).unwrap();
+        let _d = spawn_with_docker(&root, Arc::new(FakeExecutor), &status_docker(&bin, &root)).await.unwrap();
+        std::fs::write(bin.join("hang"), "").unwrap();
+        let mut c = Client::hello_as(&socket_path(&root), "laptop").await;
+        let t = std::time::Instant::now();
+        c.send(&Msg::Status(json!({"id": 5, "repos": [{"name": "calc", "image": "node:20"}]}))).await;
+        let Some(Msg::Capacity(v)) = c.recv().await else { panic!("no capacity") };
+        let took = t.elapsed();
+        assert!(took < super::super::status::GATHER_LIMIT + Duration::from_millis(800), "{took:?}");
+        let cap: super::super::status::Capacity = serde_json::from_value(v).unwrap();
+        assert_eq!((cap.id, cap.error.as_str(), cap.docker.as_deref()), (5, "", Some("29.1.2")));
+        let sysbox = cap.checks.iter().find(|c| c.name == "Sysbox").unwrap();
+        assert!(!sysbox.ok && sysbox.detail.contains("timed out"), "{sysbox:?}");
+        assert!(cap.checks.iter().any(|c| c.name == "Boxes" && !c.ok));
+        assert!(!cap.repos["calc"].ok && cap.repos["calc"].why.contains("timed out"), "{:?}", cap.repos);
+    }
+
+    #[tokio::test]
+    async fn a_laptop_that_asks_and_never_reads_holds_one_status_answer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, bin) = (tmp.path().join("w"), tmp.path().join("bin"));
+        std::fs::create_dir_all(&bin).unwrap();
+        let d = spawn_with_docker(&root, Arc::new(FakeExecutor), &status_docker(&bin, &root)).await.unwrap();
+        let mut c = Client::hello_as(&socket_path(&root), "laptop").await;
+        // Never reads: the session's queue and socket fill, then its reader waits.
+        let flood = tokio::spawn(async move {
+            for id in 0..50_000u64 {
+                c.send(&Msg::Status(json!({"id": id}))).await;
+            }
+            c
+        });
+        let versions = || std::fs::read_to_string(bin.join("versions")).unwrap_or_default().lines().count();
+        let mut seen = vec![];
+        for _ in 0..6 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(d.daemon.status_pending.load(Ordering::SeqCst) <= 1, "one answer in flight per session");
+            seen.push(versions());
+        }
+        assert!(!flood.is_finished(), "the daemon stopped reading the flood");
+        assert_eq!(seen[3], seen[5], "no more probes run once the session is full: {seen:?}");
+        assert!(seen[5] <= OUT_CAP + 2, "{seen:?}");
+        assert_eq!(d.daemon.status_slots.available_permits(), STATUS_AT_ONCE, "a waiting reply holds no worker-wide slot");
+        flood.abort();
     }
 }

@@ -5,6 +5,14 @@
 //! and jobs (the asking laptop's boxes by key, other laptops' as counts), which of the asked
 //! repositories can run, and doctor checks. It holds no path outside the worker root, and no
 //! raw Docker error text.
+//!
+//! `runnable` answers for the image names the laptop sends (agent, gate and preload images),
+//! so a laptop can learn whether any named `repo:tag` exists on the worker, dat's or not.
+//! Spec §7.3 (runnable repositories) and §11a (laptops cooperate) allow that; the reply never
+//! lists the worker's images itself.
+//!
+//! Every probe is bounded by `PROBE_LIMIT` and all of `gather` by `GATHER_LIMIT`: what hasn't
+//! answered by then is reported as timed out, and the answer still goes out.
 
 use crate::stack::{BoxInfo, Limits};
 use anyhow::{ensure, Result};
@@ -13,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::{Output, Stdio};
 use std::time::Duration;
+use tokio::time::Instant;
 
 /// Images `dat worker setup` builds on a worker.
 pub const SETUP_IMAGES: &[&str] = &["dat/box", "dat/egress", "dat/proxy", "dat/agent-base"];
@@ -26,11 +35,16 @@ const PROXY_IMAGE: &str = "dat/proxy";
 /// A repository name's length, at most.
 const MAX_NAME: usize = 128;
 /// One Docker or tool call while gathering facts, at most.
-const PROBE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+const PROBE_LIMIT: Duration = Duration::from_secs(5);
+/// All of `gather`, at most: well inside the laptop's 15 s wait, ssh and hello included.
+pub const GATHER_LIMIT: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StatusArgs {
+    /// The laptop's number for this ask, echoed in the answer; 0 when it sends none.
+    #[serde(default)]
+    pub id: u64,
     /// Images of the laptop's agent roles (config/agents.yaml).
     #[serde(default)]
     pub agent_images: Vec<String>,
@@ -65,6 +79,11 @@ pub struct StackNeeds {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Capacity {
+    /// The ask's `id`.
+    pub id: u64,
+    /// Set when the worker couldn't answer (`status: …`); every other field is then empty.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub error: String,
     /// dat's package version on the worker.
     pub version: String,
     pub protocol: u32,
@@ -120,6 +139,13 @@ pub struct Runnable {
     pub why: String,
 }
 
+impl Capacity {
+    /// The answer to ask `id` that the worker refused or failed.
+    pub fn refused(id: u64, error: String) -> Capacity {
+        Capacity { id, error, ..Default::default() }
+    }
+}
+
 /// A doctor row, shaped like `settings::doctor`'s.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -160,6 +186,10 @@ pub struct Facts {
     pub mount_ok: Option<bool>,
     pub git: bool,
     pub setsid: bool,
+    /// Probes that didn't answer within their limit or `GATHER_LIMIT`: `git`, `setsid`,
+    /// `findmnt`, `docker version`, `docker info`, `docker images`, `docker ps`,
+    /// `docker image inspect`.
+    pub timed_out: BTreeSet<&'static str>,
 }
 
 /// `image` with `:latest` unless it names a tag or digest.
@@ -196,10 +226,38 @@ pub fn check_args(a: &StatusArgs) -> Result<()> {
     Ok(())
 }
 
-async fn output(prog: &str, args: &[&str]) -> Option<Output> {
+enum Probe {
+    Done(Output),
+    /// Couldn't start (not installed), or nothing to probe.
+    Failed,
+    TimedOut,
+}
+
+/// `prog args`, killed at `PROBE_LIMIT` or at `deadline`, whichever comes first.
+async fn output(prog: &str, args: &[&str], deadline: Instant) -> Probe {
+    let now = Instant::now();
+    if now >= deadline {
+        return Probe::TimedOut;
+    }
     let mut c = tokio::process::Command::new(prog);
     c.args(args).stdin(Stdio::null()).kill_on_drop(true);
-    tokio::time::timeout(PROBE_LIMIT, c.output()).await.ok()?.ok()
+    match tokio::time::timeout_at(deadline.min(now + PROBE_LIMIT), c.output()).await {
+        Err(_) => Probe::TimedOut,
+        Ok(Ok(o)) => Probe::Done(o),
+        Ok(Err(_)) => Probe::Failed,
+    }
+}
+
+/// The probe's output, whether it succeeded or not; a timeout is noted under `name`.
+fn seen(timed_out: &mut BTreeSet<&'static str>, name: &'static str, p: Probe) -> Option<Output> {
+    match p {
+        Probe::Done(o) => Some(o),
+        Probe::Failed => None,
+        Probe::TimedOut => {
+            timed_out.insert(name);
+            None
+        }
+    }
 }
 
 fn stdout(o: &Output) -> String {
@@ -207,33 +265,32 @@ fn stdout(o: &Output) -> String {
 }
 
 /// The facts behind a status answer. `docker` is `None` in in-process tests: they must not
-/// touch the host's Docker. Every call is bounded by `PROBE_LIMIT`, and independent ones run
-/// together, so a hung Docker costs a status answer at most three limits.
+/// touch the host's Docker. Each call is bounded by `PROBE_LIMIT`, independent ones run
+/// together, and the whole is cut at `GATHER_LIMIT`: what is late goes to `timed_out`.
 pub async fn gather(docker: Option<&str>, root: &Path) -> Facts {
-    let ran = |o: &Option<Output>| o.as_ref().is_some_and(|o| o.status.success());
+    let deadline = Instant::now() + GATHER_LIMIT;
     let wt = root.join("data/worktrees");
     let made = std::fs::create_dir_all(&wt).is_ok();
     let wt_arg = wt.to_string_lossy().into_owned();
-    let version = async {
-        match docker {
-            Some(d) => output(d, &["version", "--format", "{{.Server.Version}}"]).await,
-            None => None,
-        }
-    };
     let (git, setsid, mount, version) = tokio::join!(
-        output("git", &["--version"]),
-        output("setsid", &["--version"]),
-        async { if made { output("findmnt", &["-n", "-o", "OPTIONS", "-T", &wt_arg]).await } else { None } },
-        version,
+        output("git", &["--version"], deadline),
+        output("setsid", &["--version"], deadline),
+        async { if made { output("findmnt", &["-n", "-o", "OPTIONS", "-T", &wt_arg], deadline).await } else { Probe::Failed } },
+        async {
+            match docker {
+                Some(d) => output(d, &["version", "--format", "{{.Server.Version}}"], deadline).await,
+                None => Probe::Failed,
+            }
+        },
     );
-    let mut f = Facts {
-        git: ran(&git),
-        setsid: ran(&setsid),
-        mount_ok: mount.filter(|o| o.status.success()).map(|o| crate::stack::mount_flags_ok(&stdout(&o))),
-        ..Default::default()
-    };
+    let mut f = Facts::default();
+    let t = &mut f.timed_out;
+    let ok = |o: Option<Output>| o.filter(|o| o.status.success());
+    f.git = ok(seen(t, "git", git)).is_some();
+    f.setsid = ok(seen(t, "setsid", setsid)).is_some();
+    f.mount_ok = ok(seen(t, "findmnt", mount)).map(|o| crate::stack::mount_flags_ok(&stdout(&o)));
     let Some(d) = docker else { return f };
-    match version {
+    match seen(t, "docker version", version) {
         Some(o) if o.status.success() => f.docker = Some(stdout(&o)).filter(|v| !v.is_empty() && v.len() <= 64),
         // Only whether it says "permission denied": Docker's own text never leaves the worker.
         Some(o) => f.docker_denied = String::from_utf8_lossy(&o.stderr).to_lowercase().contains("permission denied"),
@@ -243,18 +300,17 @@ pub async fn gather(docker: Option<&str>, root: &Path) -> Facts {
         return f;
     }
     let (info, images, ps) = tokio::join!(
-        output(d, &["info", "--format", "{{json .Runtimes}}"]),
-        output(d, &["images", "--format", "{{.Repository}}:{{.Tag}}"]),
-        output(d, &["ps", "-a", "--filter", "label=dat.box", "--format", crate::stack::PS_FORMAT]),
+        output(d, &["info", "--format", "{{json .Runtimes}}"], deadline),
+        output(d, &["images", "--format", "{{.Repository}}:{{.Tag}}"], deadline),
+        output(d, &["ps", "-a", "--filter", "label=dat.box", "--format", crate::stack::PS_FORMAT], deadline),
     );
-    let ok = |o: Option<Output>| o.filter(|o| o.status.success());
-    if let Some(o) = ok(info) {
+    if let Some(o) = ok(seen(t, "docker info", info)) {
         f.sysbox = stdout(&o).contains("sysbox-runc");
     }
-    if let Some(o) = ok(images) {
+    if let Some(o) = ok(seen(t, "docker images", images)) {
         f.tags = stdout(&o).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty() && !l.contains("<none>")).collect();
     }
-    if let Some(o) = ok(ps) {
+    if let Some(o) = ok(seen(t, "docker ps", ps)) {
         f.boxes = crate::stack::parse_ps(&String::from_utf8_lossy(&o.stdout)).into_iter()
             .filter(|b| crate::runner::root_match_columns(root, &b.root) == crate::runner::RootMatch::Ours)
             .collect();
@@ -264,7 +320,7 @@ pub async fn gather(docker: Option<&str>, root: &Path) -> Facts {
     if !present.is_empty() {
         let mut a = vec!["image", "inspect", "-f", "{{index .Config.Labels \"dat.setup\"}}"];
         a.extend(&present);
-        let out = ok(output(d, &a).await).map(|o| stdout(&o)).unwrap_or_default();
+        let out = ok(seen(&mut f.timed_out, "docker image inspect", output(d, &a, deadline).await)).map(|o| stdout(&o)).unwrap_or_default();
         let mut labels = out.lines();
         for img in present {
             // `dat worker setup` writes a hex digest; anything else is shown as no label.
@@ -280,7 +336,13 @@ pub async fn gather(docker: Option<&str>, root: &Path) -> Facts {
 pub fn runnable(n: &RepoNeeds, agent_images: &[String], f: &Facts, budget: u64) -> Runnable {
     let no = |why: String| Runnable { ok: false, why };
     if f.docker.is_none() {
+        if f.timed_out.contains("docker version") {
+            return no("the worker's Docker didn't answer `docker version` in time".into());
+        }
         return no("Docker isn't running for the worker's user".into());
+    }
+    if f.timed_out.contains("docker images") {
+        return no("the worker's Docker didn't list its images in time (`docker images` timed out)".into());
     }
     let has = |img: &str| f.tags.contains(&tagged(img));
     let hint = |img: &str| if SETUP_IMAGES.contains(&img) { "`dat worker setup` builds it" } else { "build or pull it on the worker" };
@@ -299,6 +361,9 @@ pub fn runnable(n: &RepoNeeds, agent_images: &[String], f: &Facts, budget: u64) 
         return no(format!("needs image {} ({})", tagged(missing), hint(missing)));
     }
     if let Some(s) = &n.stack {
+        if !f.sysbox && f.timed_out.contains("docker info") {
+            return no("couldn't check for Sysbox, which its box needs: `docker info` timed out".into());
+        }
         if !f.sysbox {
             return no("needs Sysbox for its box".into());
         }
@@ -317,25 +382,37 @@ pub fn runnable(n: &RepoNeeds, agent_images: &[String], f: &Facts, budget: u64) 
 
 /// The worker doctor (spec §9): each requirement, with the exact fix. dat runs none of them.
 pub fn checks(f: &Facts, worktrees: &Path) -> Vec<Check> {
+    let late = |probe: &str| f.timed_out.contains(probe);
     let mut out = vec![match (&f.docker, f.docker_denied) {
+        (None, _) if late("docker version") => Check::fail("Docker", "`docker version` timed out: Docker isn't answering; check `systemctl status docker`"),
         (Some(v), _) if crate::runner::docker_supported(v) => Check::ok("Docker", v.clone()),
         (Some(v), _) => Check::fail("Docker", format!("Docker {} or newer is needed (this daemon reports {v:?}); upgrade Docker", crate::runner::MIN_DOCKER)),
         (None, true) => Check::fail("Docker", "this user can't use Docker: `sudo usermod -aG docker $USER`, then log in again"),
         (None, false) => Check::fail("Docker", "install Docker and start it: `sudo systemctl enable --now docker`"),
     }];
-    out.push(if f.sysbox { Check::ok("Sysbox", "runtime registered") } else { Check::fail("Sysbox", crate::stack::SYSBOX_FIX) });
-    out.push(if f.git { Check::ok("Git", "installed") } else { Check::fail("Git", "install git") });
-    out.push(if f.setsid { Check::ok("setsid", "installed") } else { Check::fail("setsid", "install util-linux, whose setsid starts the daemon") });
+    out.push(if f.sysbox { Check::ok("Sysbox", "runtime registered") }
+        else if late("docker info") { Check::fail("Sysbox", "`docker info` timed out, so Sysbox couldn't be checked") }
+        else { Check::fail("Sysbox", crate::stack::SYSBOX_FIX) });
+    out.push(if f.git { Check::ok("Git", "installed") }
+        else if late("git") { Check::fail("Git", "`git --version` timed out") }
+        else { Check::fail("Git", "install git") });
+    out.push(if f.setsid { Check::ok("setsid", "installed") }
+        else if late("setsid") { Check::fail("setsid", "`setsid --version` timed out") }
+        else { Check::fail("setsid", "install util-linux, whose setsid starts the daemon") });
     let dir = worktrees.display().to_string();
     out.push(match f.mount_ok {
         Some(true) => Check::ok("Worktrees mount", "nosuid,nodev"),
         Some(false) => Check::fail("Worktrees mount", crate::stack::MOUNT_FIX.replace("<dir>", &dir)),
-        None => Check::fail("Worktrees mount", format!("couldn't check the mount of {dir}: install util-linux (findmnt)")),
+        None => Check::fail("Worktrees mount", format!("couldn't check the mount of {dir}: findmnt failed or timed out")),
     });
     for img in SETUP_IMAGES {
         let name = format!("Image {img}");
         out.push(if f.tags.contains(&tagged(img)) { Check::ok(&name, "present") }
+            else if late("docker images") { Check::fail(&name, "`docker images` timed out, so it couldn't be checked") }
             else { Check::fail(&name, "missing: run `dat worker setup <name>` on the laptop") });
+    }
+    if late("docker ps") {
+        out.push(Check::fail("Boxes", "`docker ps` timed out: the box counts are unknown"));
     }
     out
 }
@@ -356,6 +433,8 @@ pub fn capacity(f: &Facts, args: &StatusArgs, l: &Limits, jobs: Jobs, ops: usize
             .collect(),
     };
     Capacity {
+        id: args.id,
+        error: String::new(),
         version: env!("CARGO_PKG_VERSION").into(),
         protocol: super::proto::VERSION,
         arch: std::env::consts::ARCH.into(),
@@ -446,6 +525,12 @@ mod tests {
         assert!(m.detail.contains("sudo mount --bind -o nosuid,nodev /home/u/w/data/worktrees") && m.detail.contains("/etc/fstab"), "{}", m.detail);
         assert!(find(Facts { sysbox: false, ..facts() }, "Sysbox").detail.contains("sysbox-runc"));
         assert!(!find(Facts { git: false, ..facts() }, "Git").ok);
+        assert!(find(Facts { mount_ok: None, ..facts() }, "Worktrees mount").detail.contains("findmnt failed or timed out"));
+        let late = Facts { sysbox: false, tags: Default::default(), timed_out: ["docker info", "docker images", "docker ps"].into(), ..facts() };
+        assert!(find(late.clone(), "Sysbox").detail.contains("timed out"));
+        assert!(find(late.clone(), "Image dat/box").detail.contains("timed out"));
+        assert!(!find(late.clone(), "Boxes").ok);
+        assert!(runnable(&needs(None), &[], &late, GB).why.contains("timed out"));
         assert!(!find(Facts { tags: Default::default(), ..facts() }, "Image dat/box").ok);
     }
 
@@ -484,7 +569,11 @@ esac
         let t = std::time::Instant::now();
         let f = gather(Some(&docker), &tmp.path().join("w")).await;
         assert!(f.docker.is_none() && !f.docker_denied);
-        assert!(t.elapsed() < PROBE_LIMIT * 2, "{:?}", t.elapsed());
+        assert!(t.elapsed() < PROBE_LIMIT + Duration::from_secs(1), "{:?}", t.elapsed());
+        assert!(f.timed_out.contains("docker version"), "{:?}", f.timed_out);
+        let d = checks(&f, Path::new("/w")).into_iter().find(|c| c.name == "Docker").unwrap();
+        assert!(d.detail.contains("timed out"), "{}", d.detail);
+        assert!(runnable(&needs(None), &[], &f, GB).why.contains("in time"));
         let docker = fake_docker(tmp.path(), "echo 'Got permission denied while trying to connect to unix:///secret/path' >&2; exit 1\n");
         let f = gather(Some(&docker), &tmp.path().join("w")).await;
         assert!(f.docker.is_none() && f.docker_denied);
@@ -495,6 +584,11 @@ esac
     #[test]
     fn status_questions_are_bounded() {
         let check = |v: serde_json::Value| check_args(&serde_json::from_value(v).unwrap());
+        let a: StatusArgs = serde_json::from_value(json!({"id": 7})).unwrap();
+        assert_eq!((a.id, serde_json::from_value::<StatusArgs>(json!({})).unwrap().id), (7, 0), "a missing id is 0");
+        let c = capacity(&facts(), &a, &Limits { budget: GB, max: 1 }, Jobs::default(), 0, &[], "me", Path::new("/w"));
+        assert_eq!((c.id, c.error.as_str()), (7, ""));
+        assert!(!serde_json::to_string(&c).unwrap().contains("\"error\""), "no error field on an answer");
         assert!(check(json!({"agent_images": ["dat/agent-base"], "repos": [
             {"name": "calc", "image": "node:20", "stack": {"memory": 1, "open": false, "plain": ["ssp-app"]}}]})).is_ok());
         assert!(check(json!({"repos": [{"name": "a/b"}]})).is_err());
