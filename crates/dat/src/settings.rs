@@ -161,6 +161,30 @@ fn parse_workers(path: &Path, text: &str) -> Result<BTreeMap<String, profile::Wo
     })
 }
 
+/// The `workers:` value of a local profile.yaml, when it has a non-empty one.
+fn local_workers(path: &Path, bytes: &[u8]) -> Result<Option<serde_yaml::Value>> {
+    let text = utf8(path, Some(bytes))?;
+    let doc: serde_yaml::Value = if text.trim().is_empty() { serde_yaml::Value::Null }
+        else { serde_yaml::from_str(text).with_context(|| format!("{} isn't valid YAML; fix or remove it by hand", path.display()))? };
+    Ok(doc.get("workers").filter(|w| w.as_mapping().is_some_and(|m| !m.is_empty())).cloned())
+}
+
+/// The local layer overrides the team profile: it holds more than a `workers:` block.
+fn has_overrides(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    entries.flatten().any(|e| {
+        if e.file_name() != "profile.yaml" {
+            return true;
+        }
+        let Ok(text) = std::fs::read_to_string(e.path()) else { return true };
+        match serde_yaml::from_str::<serde_yaml::Value>(&text) {
+            Ok(serde_yaml::Value::Mapping(m)) => m.keys().any(|k| k.as_str() != Some("workers")),
+            Ok(serde_yaml::Value::Null) => false,
+            _ => true,
+        }
+    })
+}
+
 /// Held while a settings file is checked and replaced, across processes (the app, the CLI).
 pub(crate) fn settings_lock(root: &Path) -> Result<std::fs::File> {
     let dir = root.join("data");
@@ -358,7 +382,7 @@ pub fn read(root: &Path) -> Result<Value> {
         json!({"profile": name, "profiles": profiles, "profile_from_env": std::env::var("DAT_PROFILE").is_ok(),
         "app_packages": p.app_packages, "tracker": {"kind": p.tracker.kind, "base_url": p.tracker.base_url,
             "backlog_jql": p.tracker.backlog_jql, "jql": p.tracker.jql, "trigger_keyword": p.tracker.trigger_keyword},
-        "review_auto": p.review.auto, "repos": repos, "overrides": profile::overlay_dir(root, &name).exists(), "secrets": secrets, "packages": installed, "package_errors": package_errors}),
+        "review_auto": p.review.auto, "repos": repos, "overrides": has_overrides(&profile::overlay_dir(root, &name)), "secrets": secrets, "packages": installed, "package_errors": package_errors}),
     )
 }
 
@@ -428,6 +452,8 @@ pub async fn apply(root: &Path, conn: &Connection, action: &str, input: Value) -
                 validate_api(&save.tracker.base_url)?;
             }
             // Edits land in the personal overlay (config/local/<name>/), never in the team profile.
+            // Locked before the read: a `dat worker add` meanwhile must not be overwritten.
+            let _lock = settings_lock(root)?;
             let local = profile::overlay_dir(root, &name);
             let (team_doc, mut doc) = profile::layered(root, &name, "profile.yaml")?;
             doc["app_packages"] = serde_yaml::to_value(&save.app_packages)?;
@@ -553,7 +579,6 @@ pub async fn apply(root: &Path, conn: &Connection, action: &str, input: Value) -
                 }
             }
             // Both documents are fully validated before either file is replaced.
-            let _lock = settings_lock(root)?;
             std::fs::create_dir_all(&local)?;
             for (file, team, mine) in [("repos.yaml", &team_repos, &repos), ("profile.yaml", &team_doc, &doc)] {
                 let path = local.join(file);
@@ -596,9 +621,22 @@ pub async fn apply(root: &Path, conn: &Connection, action: &str, input: Value) -
             ensure!(identifier(&name), "invalid profile name");
             let active: u64 = conn.query_row("SELECT COUNT(*) FROM issues WHERE state != 'DONE'", [], |r| r.get(0))?;
             ensure!(active == 0, "finish or stop existing runs before resetting to the team profile");
+            let _lock = settings_lock(root)?;
             let dir = profile::overlay_dir(root, &name);
+            // Workers are machines, not overrides: the local `workers:` block stays.
+            let path = dir.join("profile.yaml");
+            let workers = match read_bytes(&path)? {
+                Some(b) => local_workers(&path, &b)?,
+                None => None,
+            };
             if dir.exists() {
-                std::fs::remove_dir_all(dir)?;
+                std::fs::remove_dir_all(&dir)?;
+            }
+            if let Some(w) = workers {
+                std::fs::create_dir_all(&dir)?;
+                let mut top = serde_yaml::Mapping::new();
+                top.insert("workers".into(), w);
+                atomic_write(&path, serde_yaml::to_string(&top)?.as_bytes(), false)?;
             }
             read(root)
         }
@@ -1382,6 +1420,64 @@ mod tests {
             .as_sequence()
             .unwrap()
             .is_empty());
+    }
+
+    /// `apply(action)` on its own thread, started while the test holds `settings_lock`.
+    fn apply_on_a_thread(root: &Path, action: &'static str, input: Value) -> std::thread::JoinHandle<Result<Value>> {
+        let root = root.to_path_buf();
+        std::thread::spawn(move || {
+            let conn = crate::db::open(&root.join("state.db")).unwrap();
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+                .block_on(apply(&root, &conn, action, input))
+        })
+    }
+
+    #[test]
+    fn reset_waits_for_the_lock_and_keeps_the_workers() {
+        let tmp = fixture();
+        let local = tmp.path().join("config/local/default");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(local.join("profile.yaml"), "review: {auto: true}\n# mine\nworkers:\n  desk: {ssh: mrc@desk.lan, root: ~/w, jobs: 2}\n").unwrap();
+        std::fs::write(local.join("repos.yaml"), "calc: {vcs: local, source: /tmp/calc}\n").unwrap();
+        assert_eq!(read(tmp.path()).unwrap()["overrides"], true);
+        let lock = settings_lock(tmp.path()).unwrap();
+        let reset = apply_on_a_thread(tmp.path(), "reset", json!({}));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!reset.is_finished() && local.join("repos.yaml").exists(), "reset waits for settings_lock");
+        drop(lock);
+        let after = reset.join().unwrap().unwrap();
+        assert!(!local.join("repos.yaml").exists());
+        let p = profile::load(tmp.path(), "default").unwrap();
+        assert!(!p.review.auto, "the overrides are gone");
+        assert_eq!(p.workers["desk"].jobs, 2, "the workers stay");
+        let text = std::fs::read_to_string(local.join("profile.yaml")).unwrap();
+        assert!(text.starts_with("workers:") && !text.contains("review"), "{text}");
+        assert_eq!(after["overrides"], false, "a workers-only local file overrides nothing");
+        // Without workers, the local layer goes entirely.
+        std::fs::write(local.join("profile.yaml"), "review: {auto: true}\n").unwrap();
+        let conn = crate::db::open(&tmp.path().join("state.db")).unwrap();
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+            .block_on(apply(tmp.path(), &conn, "reset", json!({}))).unwrap();
+        assert!(!local.exists());
+    }
+
+    #[test]
+    fn a_settings_save_reads_the_file_under_the_lock() {
+        let tmp = fixture();
+        let local = tmp.path().join("config/local/default");
+        let data = read(tmp.path()).unwrap();
+        let payload = json!({"profile": data["profile"], "app_packages": [], "tracker": data["tracker"], "review_auto": true, "repos": data["repos"]});
+        let lock = settings_lock(tmp.path()).unwrap();
+        let save = apply_on_a_thread(tmp.path(), "save", payload);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        // A `dat worker add` holding the lock meanwhile.
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(local.join("profile.yaml"), "workers:\n  desk: {ssh: mrc@desk.lan, root: ~/w}\n").unwrap();
+        drop(lock);
+        save.join().unwrap().unwrap();
+        let p = profile::load(tmp.path(), "default").unwrap();
+        assert!(p.review.auto, "the save landed");
+        assert!(p.workers.contains_key("desk"), "and kept the worker added before it took the lock");
     }
 
     #[tokio::test]
