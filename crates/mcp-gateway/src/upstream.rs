@@ -78,6 +78,11 @@ impl Upstream {
 
     async fn connect(&self) -> Result<Arc<Client>, String> {
         let mut slot = self.client.lock().await;
+        // Until a new login replaces this upstream, contact neither the server nor its token endpoint.
+        if matches!(&self.source, TokenSource::Oauth(o) if o.needs_login()) {
+            *slot = None;
+            return Err("authorization needed: run dat mcp login".into());
+        }
         if let Some(c) = slot.as_ref().filter(|c| !c.is_closed()) { return Ok(c.clone()); }
         let mut conf = StreamableHttpClientTransportConfig::with_uri(self.cfg.url.as_str());
         conf.custom_headers = self.cfg.headers.iter().filter_map(|(k, v)| Some((k.parse().ok()?, v.parse().ok()?))).collect();
@@ -102,6 +107,7 @@ impl Upstream {
     }
 
     fn fail(&self, e: String) -> String {
+        if let TokenSource::Oauth(o) = &self.source { o.observe(&e); }
         let needs_login = matches!(&self.source, TokenSource::Oauth(o) if o.needs_login());
         self.set_health(if needs_login { Health::NeedsLogin } else { Health::Down(e.clone()) });
         e

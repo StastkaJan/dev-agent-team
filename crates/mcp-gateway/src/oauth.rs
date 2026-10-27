@@ -57,7 +57,12 @@ fn write_atomic(path: &FsPath, data: &[u8]) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("oauth");
     let tmp = path.with_file_name(format!(".{name}.tmp"));
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+    // A stale temp file would keep its old mode: `mode()` applies only on creation.
+    match std::fs::remove_file(&tmp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
     f.write_all(data)?;
     f.sync_all()?;
     std::fs::rename(tmp, path)
@@ -129,9 +134,27 @@ pub struct OauthServer {
 }
 
 impl OauthServer {
+    /// No login, a rejected login, or an expired access token with no refresh token.
     pub fn needs_login(&self) -> bool {
         let Some(s) = &self.store else { return true };
-        s.rejected.load(Ordering::SeqCst) || s.current().and_then(|f| f.credentials).and_then(|c| c.token_response).is_none()
+        if s.rejected.load(Ordering::SeqCst) { return true }
+        let Some(c) = s.current().and_then(|f| f.credentials) else { return true };
+        let Some(t) = &c.token_response else { return true };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+        let expired = matches!((t.expires_in(), c.token_received_at), (Some(e), Some(at)) if at + e.as_secs() <= now);
+        t.refresh_token().is_none() && expired
+    }
+
+    /// Classify an upstream failure (spec §8 "invalid_grant or similar"). rmcp calls the store's
+    /// rejection hook only for `invalid_grant`; a rejected client, or a 401 while there is no
+    /// refresh token to recover with, also needs a new login.
+    pub fn observe(&self, err: &str) {
+        let Some(s) = &self.store else { return };
+        let no_refresh = s.current().and_then(|f| f.credentials).and_then(|c| c.token_response)
+            .is_none_or(|t| t.refresh_token().is_none());
+        let client_rejected = ["invalid_client", "unauthorized_client"].iter().any(|k| err.contains(k));
+        let auth_required = ["Auth required", "authorization required", "AuthRequired"].iter().any(|k| err.contains(k));
+        if client_rejected || (no_refresh && auth_required) { s.rejected.store(true, Ordering::SeqCst); }
     }
 
     /// Same login as `other` (read at a later reload): the file is unchanged since this server
@@ -189,8 +212,9 @@ struct Pending {
     state: String,
 }
 
-fn pending() -> &'static tokio::sync::Mutex<HashMap<String, Pending>> {
-    static PENDING: OnceLock<tokio::sync::Mutex<HashMap<String, Pending>>> = OnceLock::new();
+/// Logins in progress, keyed by token file path (one gateway state per oauth dir).
+fn pending() -> &'static tokio::sync::Mutex<HashMap<PathBuf, Pending>> {
+    static PENDING: OnceLock<tokio::sync::Mutex<HashMap<PathBuf, Pending>>> = OnceLock::new();
     PENDING.get_or_init(Default::default)
 }
 
@@ -239,7 +263,7 @@ pub async fn start(S(st): S<Arc<State>>, Path(server): Path<String>, Json(r): Js
     match res {
         Ok((p, url)) => {
             let reply = json!({"origins": p.origins, "authorize_url": url});
-            pending().lock().await.insert(server, p);
+            pending().lock().await.insert(st.oauth_dir.join(format!("{server}.json")), p);
             (StatusCode::OK, Json(reply))
         }
         Err(e) => fail(StatusCode::BAD_GATEWAY, st.redactor().apply(&e.to_string())),
@@ -250,16 +274,16 @@ pub async fn start(S(st): S<Arc<State>>, Path(server): Path<String>, Json(r): Js
 pub struct FinishReq { code: String, state: String, accepted_origins: Vec<String> }
 
 pub async fn finish(S(st): S<Arc<State>>, Path(server): Path<String>, Json(r): Json<FinishReq>) -> Reply {
+    let path = st.oauth_dir.join(format!("{server}.json"));
     let mut all = pending().lock().await;
-    let Some(p) = all.get(&server) else { return fail(StatusCode::BAD_REQUEST, "no login in progress") };
+    let Some(p) = all.get(&path) else { return fail(StatusCode::BAD_REQUEST, "no login in progress") };
     let mut accepted = r.accepted_origins.clone();
     accepted.sort();
     accepted.dedup();
     if accepted != p.origins { return fail(StatusCode::BAD_REQUEST, "origins not confirmed") }
     if r.state != p.state { return fail(StatusCode::BAD_REQUEST, "state does not match the login in progress") }
-    let mut p = all.remove(&server).expect("checked above");
+    let mut p = all.remove(&path).expect("checked above");
     drop(all);
-    let path = st.oauth_dir.join(format!("{server}.json"));
     let base = OauthFile { metadata: p.metadata, client: p.client, credentials: None, origins: p.origins, resource: p.resource };
     p.manager.set_credential_store(FileStore { path: path.clone(), base, last: Default::default(), rejected: Default::default(), login: true });
     // Held across the exchange: a refresh in flight finishes first, then this login overwrites it.

@@ -124,6 +124,8 @@ pub async fn start_bearer(token: &str) -> Upstream {
 pub struct OauthUpstream {
     pub url: String,
     revoked: Arc<AtomicBool>,
+    refresh_error: Arc<std::sync::Mutex<&'static str>>,
+    token_calls: Arc<AtomicUsize>,
 }
 
 impl OauthUpstream {
@@ -142,9 +144,18 @@ impl OauthUpstream {
 
     /// Revoke the grant: access tokens stop working and every later refresh is `invalid_grant`.
     pub fn revoke(&self) { self.revoked.store(true, Ordering::SeqCst); }
+
+    /// Like `revoke`, but refreshes fail with this OAuth error code instead (e.g. `invalid_client`).
+    pub fn revoke_with(&self, code: &'static str) { *self.refresh_error.lock().unwrap() = code; self.revoke(); }
+
+    /// Requests to the token endpoint so far.
+    pub fn token_calls(&self) -> usize { self.token_calls.load(Ordering::SeqCst) }
 }
 
-pub async fn start_oauth() -> OauthUpstream {
+pub async fn start_oauth() -> OauthUpstream { start_oauth_with(true).await }
+
+/// `refresh: false`: the authorization server issues no refresh tokens.
+pub async fn start_oauth_with(refresh: bool) -> OauthUpstream {
     use axum::{routing::{get, post}, Form, Json};
     type FormMap = std::collections::HashMap<String, String>;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -171,7 +182,9 @@ pub async fn start_oauth() -> OauthUpstream {
         let (o, u) = (o1.clone(), u1.clone());
         async move { Json(json!({"resource": u, "authorization_servers": [o]})) }
     };
-    let rv = revoked.clone();
+    let refresh_error = Arc::new(std::sync::Mutex::new("invalid_grant"));
+    let token_calls = Arc::new(AtomicUsize::new(0));
+    let (rv, re, tc) = (revoked.clone(), refresh_error.clone(), token_calls.clone());
     let app = mcp
         .route("/.well-known/oauth-protected-resource/mcp", get(prm.clone()))
         .route("/.well-known/oauth-protected-resource", get(prm))
@@ -187,10 +200,15 @@ pub async fn start_oauth() -> OauthUpstream {
             (http::StatusCode::CREATED, Json(json!({"client_id": "client-1", "redirect_uris": r["redirect_uris"]})))
         }))
         .route("/token", post(move |Form(f): Form<FormMap>| {
-            let rv = rv.clone();
+            let (rv, re) = (rv.clone(), re.clone());
+            tc.fetch_add(1, Ordering::SeqCst);
             async move {
-                let tok = |a: &str, r: &str, exp: u64| (http::StatusCode::OK, Json(json!({
-                    "access_token": a, "token_type": "Bearer", "refresh_token": r, "expires_in": exp})));
+                let tok = |a: &str, r: &str, exp: u64| {
+                    let mut t = json!({"access_token": a, "token_type": "Bearer", "expires_in": exp});
+                    if refresh { t["refresh_token"] = r.into(); }
+                    (http::StatusCode::OK, Json(t))
+                };
+                let error = *re.lock().unwrap();
                 let field = |k: &str| f.get(k).map(String::as_str);
                 match field("grant_type") {
                     Some("authorization_code") if field("code") == Some("code-1") && f.contains_key("code_verifier") =>
@@ -198,12 +216,12 @@ pub async fn start_oauth() -> OauthUpstream {
                     // rotation: r1 is spent, r2 replaces it
                     Some("refresh_token") if !rv.load(Ordering::SeqCst) && field("refresh_token") == Some("r1") =>
                         tok("a2", "r2", 3600),
-                    _ => (http::StatusCode::BAD_REQUEST, Json(json!({"error": "invalid_grant"}))),
+                    _ => (http::StatusCode::BAD_REQUEST, Json(json!({"error": error}))),
                 }
             }
         }));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    OauthUpstream { url, revoked }
+    OauthUpstream { url, revoked, refresh_error, token_calls }
 }
 
 pub struct Gateway {
