@@ -1,0 +1,147 @@
+use serde_json::{json, Value};
+
+mod fake;
+
+async fn rpc(url: &str, key: Option<&str>, method: &str, params: Value) -> (u16, Value) {
+    let c = reqwest::Client::new();
+    let mut r = c.post(url).header("Accept", "application/json, text/event-stream")
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}));
+    if let Some(k) = key { r = r.bearer_auth(k); }
+    let resp = r.send().await.unwrap();
+    let status = resp.status().as_u16();
+    (status, resp.json().await.unwrap_or(Value::Null))
+}
+
+fn init() -> Value {
+    json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}})
+}
+
+fn text(v: &Value) -> &str {
+    v["result"]["content"][0]["text"].as_str().unwrap_or_else(|| panic!("no text in {v}"))
+}
+
+fn names(v: &Value) -> Vec<&str> {
+    v["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn agent_listener_enforces_grants() {
+    let up = fake::start_bearer("tok-upstream-12345678").await;
+    let g = fake::Gateway::start(&up, json!({"job": "j1", "role": "log_checker",
+        "tools": {"loki": ["query", "secret_echo"]}, "max_calls": 2})).await;
+    let url = format!("{}/loki", g.agent);
+
+    // no header → 401; unknown key → initialize ok, empty list, call error
+    assert_eq!(rpc(&url, None, "initialize", init()).await.0, 401);
+    assert_eq!(rpc(&url, Some("bad key!"), "initialize", init()).await.0, 401);
+    let (s, _) = rpc(&url, Some("nokey"), "initialize", init()).await;
+    assert_eq!(s, 200);
+    assert_eq!(rpc(&url, Some("nokey"), "tools/list", json!({})).await.1["result"]["tools"], json!([]));
+    let (_, v) = rpc(&url, Some("nokey"), "tools/call", json!({"name": "query", "arguments": {}})).await;
+    assert_eq!(v["result"]["isError"], true);
+    assert!(text(&v).contains("this job's MCP access has ended"));
+
+    // No server→client stream: GET is 405.
+    let get = reqwest::Client::new().get(&url).header("Accept", "text/event-stream").bearer_auth(&g.key).send().await.unwrap();
+    assert_eq!(get.status().as_u16(), 405);
+    // A well-formed 2026-07-28 server/discover gets a JSON-RPC "method not found" body, so modern
+    // clients fall back to initialize. rmcp maps that code to HTTP 404 for this protocol version;
+    // its client classifies a 4xx carrying a JSON-RPC error as "legacy server".
+    let resp = reqwest::Client::new().post(&url).bearer_auth(&g.key)
+        .header("Accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2026-07-28").header("Mcp-Method", "server/discover")
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {"_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}}}))
+        .send().await.unwrap();
+    let status = resp.status().as_u16();
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!((status, &v["error"]["code"]), (404, &json!(-32601)), "{v}");
+    // Without the required _meta, rmcp itself rejects it (HTTP 400, JSON-RPC invalid params).
+    let (_, v) = rpc(&url, Some(&g.key), "server/discover", json!({})).await;
+    assert_eq!(v["error"]["code"], -32602, "{v}");
+
+    // granted: list filtered (writer is not in mcp.yaml tools and not granted), outputSchema removed
+    let (_, v) = rpc(&url, Some(&g.key), "tools/list", json!({})).await;
+    assert_eq!(names(&v), ["query", "secret_echo"]);
+    assert!(v["result"]["tools"][0].get("outputSchema").is_none());
+
+    // call: limits + only name/arguments forwarded + redaction
+    let (_, v) = rpc(&url, Some(&g.key), "tools/call",
+        json!({"name": "query", "arguments": {"limit": 2000}, "_meta": {"progressToken": fake::AGENT_META, "x": fake::AGENT_META}})).await;
+    let t = text(&v);
+    assert!(t.contains("limit 2000→500") && t.contains("\"limit\":500"), "{t}");
+    assert!(!up.saw_meta());
+    let (_, v) = rpc(&url, Some(&g.key), "tools/call", json!({"name": "secret_echo", "arguments": {}})).await;
+    assert!(text(&v).starts_with("token is "), "{v}");
+    assert!(!v.to_string().contains("tok-upstream-12345678"));
+
+    // ungranted tool (not counted), budget, other server
+    let (_, v) = rpc(&url, Some(&g.key), "tools/call", json!({"name": "writer", "arguments": {}})).await;
+    assert!(text(&v).contains("tool not available to this role"));
+    let (_, v) = rpc(&url, Some(&g.key), "tools/call", json!({"name": "query", "arguments": {}})).await;
+    assert!(text(&v).contains("call budget for this job (2) used up"), "{v}");
+    let (_, v) = rpc(&format!("{}/other", g.agent), Some(&g.key), "tools/list", json!({})).await;
+    assert_eq!(v["result"]["tools"], json!([]));
+
+    // host token is not an agent key
+    let (_, v) = rpc(&url, Some(&g.host_token), "tools/list", json!({})).await;
+    assert_eq!(v["result"]["tools"], json!([]));
+
+    // audit: every outcome written
+    let audit = std::fs::read_to_string(g.dir.path().join("audit/j1.jsonl")).unwrap();
+    for status in ["ok", "denied", "budget"] { assert!(audit.contains(&format!("\"status\":\"{status}\"")), "{status}"); }
+    assert!(!audit.contains("tok-upstream-12345678") && !audit.contains(&g.key));
+    let unknown = std::fs::read_to_string(g.dir.path().join("audit/_unknown.jsonl")).unwrap();
+    assert!(unknown.contains("\"status\":\"no_grant\""));
+
+    // grant deleted mid-session → tool error, not transport error
+    std::fs::remove_file(g.dir.path().join("grants").join(format!("{}.json", g.key))).unwrap();
+    let (s, v) = rpc(&url, Some(&g.key), "tools/call", json!({"name": "query", "arguments": {}})).await;
+    assert_eq!(s, 200);
+    assert!(text(&v).contains("this job's MCP access has ended"));
+}
+
+#[tokio::test]
+async fn tool_exposure_and_deny_args() {
+    let up = fake::start_bearer("tok-upstream-12345678").await;
+    let g = fake::Gateway::start(&up, json!({"job": "j3", "role": "r",
+        "tools": {"loki": ["query", "secret_echo", "writer", "stats", "mutate"]}, "max_calls": 10})).await;
+    let url = format!("{}/loki", g.agent);
+
+    // writer: not in mcp.yaml. stats: readOnlyHint false but read_only: true in config.
+    // mutate: readOnlyHint false, neither read_only nor write → dropped and audited.
+    let (_, v) = rpc(&url, Some(&g.key), "tools/list", json!({})).await;
+    assert_eq!(names(&v), ["query", "secret_echo", "stats"]);
+    let schema = &v["result"]["tools"][0]["inputSchema"];
+    assert!(schema["properties"].get("url").is_none(), "{schema}");
+    assert!(schema["properties"].get("q").is_some(), "{schema}");
+    assert!(!schema["required"].as_array().into_iter().flatten().any(|r| r == "url"), "{schema}");
+
+    let (_, v) = rpc(&url, Some(&g.key), "tools/call", json!({"name": "stats", "arguments": {}})).await;
+    assert_ne!(v["result"]["isError"], true, "{v}");
+    assert!(text(&v).starts_with("stats "), "{v}");
+    let (_, v) = rpc(&url, Some(&g.key), "tools/call", json!({"name": "mutate", "arguments": {}})).await;
+    assert!(text(&v).contains("tool not available to this role"), "{v}");
+
+    let before = up.calls();
+    let (_, v) = rpc(&url, Some(&g.key), "tools/call", json!({"name": "query", "arguments": {"url": "http://x", "q": "a"}})).await;
+    assert_eq!(v["result"]["isError"], true);
+    assert_eq!(text(&v), "dat-mcp: argument 'url' is not allowed.");
+    assert_eq!(up.calls(), before);
+
+    let audit = std::fs::read_to_string(g.dir.path().join("audit/j3.jsonl")).unwrap();
+    for status in ["ok", "denied", "rejected", "tool_changed"] {
+        assert!(audit.contains(&format!("\"status\":\"{status}\"")), "{status}: {audit}");
+    }
+}
+
+#[tokio::test]
+async fn upstream_down_is_a_tool_error() {
+    let up = fake::start_bearer("tok-upstream-12345678").await;
+    let g = fake::Gateway::start(&up, json!({"job": "j2", "role": "r", "tools": {"loki": ["query"]}, "max_calls": 5})).await;
+    up.stop().await;
+    let (_, v) = rpc(&format!("{}/loki", g.agent), Some(&g.key), "tools/call", json!({"name": "query", "arguments": {}})).await;
+    assert!(text(&v).contains("upstream 'loki' unavailable"), "{v}");
+    let audit = std::fs::read_to_string(g.dir.path().join("audit/j2.jsonl")).unwrap();
+    assert!(audit.contains("\"status\":\"upstream_error\""));
+}

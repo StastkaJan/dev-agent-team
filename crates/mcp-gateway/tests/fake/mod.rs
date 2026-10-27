@@ -1,0 +1,149 @@
+//! In-process fake upstream MCP server and gateway harness for the integration tests.
+
+use axum::{body::Body, extract::Request, middleware::Next, response::Response};
+use dat_mcp::{agent_api, state::State};
+use rmcp::{
+    handler::server::ServerHandler,
+    model::*,
+    service::RequestContext,
+    transport::streamable_http_server::{session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService},
+    ErrorData as McpError, RoleServer,
+};
+use serde_json::{json, Map, Value};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+#[derive(Clone)]
+struct Fake {
+    token: String,
+    calls: Arc<AtomicUsize>,
+}
+
+fn obj(v: Value) -> Map<String, Value> {
+    v.as_object().unwrap().clone()
+}
+
+fn tool(name: &'static str, schema: Value, read_only: bool) -> Tool {
+    Tool::new(name, format!("upstream {name}"), obj(schema))
+        .with_annotations(ToolAnnotations::new().read_only(read_only))
+        .with_raw_output_schema(Arc::new(obj(json!({"type": "object"}))))
+}
+
+impl ServerHandler for Fake {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+    }
+
+    async fn list_tools(&self, _: Option<PaginatedRequestParams>, _: RequestContext<RoleServer>) -> Result<ListToolsResult, McpError> {
+        let any = json!({"type": "object", "properties": {}});
+        Ok(ListToolsResult::with_all_items(vec![
+            tool("query", json!({"type": "object", "properties": {"limit": {"type": "integer"}, "url": {"type": "string"},
+                "q": {"type": "string"}}, "required": ["url"]}), true),
+            tool("secret_echo", any.clone(), true),
+            tool("writer", any.clone(), false),
+            // readOnlyHint false, but mcp.yaml marks it read_only: true, so it is exposable
+            tool("stats", any.clone(), false),
+            // readOnlyHint false and neither read_only nor write in mcp.yaml, so it is dropped
+            tool("mutate", any, false),
+        ]))
+    }
+
+    async fn call_tool(&self, req: CallToolRequestParams, _: RequestContext<RoleServer>) -> Result<CallToolResponse, McpError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let text = match req.name.as_ref() {
+            "secret_echo" => format!("token is {}", self.token),
+            other => format!("{other} {}", Value::Object(req.arguments.unwrap_or_default())),
+        };
+        Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into())
+    }
+}
+
+/// Put this in agent-supplied `_meta`; the fake records whether it ever reaches the upstream.
+pub const AGENT_META: &str = "agent-meta-sentinel";
+
+pub struct Upstream {
+    pub url: String,
+    pub token: String,
+    saw_meta: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
+    calls: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Upstream {
+    pub fn saw_meta(&self) -> bool { self.saw_meta.load(Ordering::SeqCst) }
+    pub fn calls(&self) -> usize { self.calls.load(Ordering::SeqCst) }
+    /// Aborting the accept loop leaves already-open keep-alive connections running, so the
+    /// middleware also answers 503 from now on.
+    pub async fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.task.abort();
+    }
+}
+
+pub async fn start_bearer(token: &str) -> Upstream {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fake = Fake { token: token.into(), calls: calls.clone() };
+    let svc = StreamableHttpService::new(move || Ok(fake.clone()), Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig::default().with_legacy_session_mode(false).with_json_response(true));
+    let saw_meta = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::new(AtomicBool::new(false));
+    let (want, meta, stop) = (format!("Bearer {token}"), saw_meta.clone(), stopped.clone());
+    let app = axum::Router::new().nest_service("/mcp", svc).layer(axum::middleware::from_fn(move |req: Request, next: Next| {
+        let (want, meta, stop) = (want.clone(), meta.clone(), stop.clone());
+        async move {
+            if stop.load(Ordering::SeqCst) {
+                return Response::builder().status(503).body(Body::empty()).unwrap();
+            }
+            if req.headers().get("authorization").and_then(|h| h.to_str().ok()) != Some(want.as_str()) {
+                return Response::builder().status(401).body(Body::empty()).unwrap();
+            }
+            let (parts, body) = req.into_parts();
+            let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            let s = String::from_utf8_lossy(&bytes);
+            // rmcp's client adds its own `_meta.progressToken`, so look for the agent's marker.
+            if s.contains(AGENT_META) { meta.store(true, Ordering::SeqCst); }
+            next.run(Request::from_parts(parts, Body::from(bytes))).await
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Upstream { url, token: token.into(), saw_meta, stopped, calls, task }
+}
+
+pub struct Gateway {
+    pub agent: String,
+    pub key: String,
+    pub host_token: String,
+    pub dir: tempfile::TempDir,
+}
+
+impl Gateway {
+    pub async fn start(up: &Upstream, mut grant: Value) -> Gateway {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |s: &str| dir.path().join(s);
+        for d in ["etc", "grants", "oauth"] { std::fs::create_dir_all(p(d)).unwrap(); }
+        let cfg = json!({"servers": {"loki": {"url": up.url, "auth": {"bearer": "LOKI"}, "tools": {
+            "query": {"limits": {"args": {"limit": {"max": 500, "default": 100}}}, "deny_args": ["url"]},
+            "secret_echo": {},
+            "stats": {"read_only": true},
+            "mutate": {},
+        }}}});
+        std::fs::write(p("etc/gateway.json"), cfg.to_string()).unwrap();
+        std::fs::write(p("etc/secrets.json"), json!({"LOKI": up.token}).to_string()).unwrap();
+        let host_token = "host-token-0123456789abcdef".to_string();
+        std::fs::write(p("etc/host.token"), format!("{host_token}\n")).unwrap();
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let key = format!("k{nanos}-{}", grant["job"].as_str().unwrap());
+        grant["expires"] = (dat_mcp::audit::now() + 600).into();
+        std::fs::write(p(&format!("grants/{key}.json")), grant.to_string()).unwrap();
+        // audit/ is deliberately not created: State::load must create it.
+        let state = State::load(p("etc"), p("grants"), p("oauth"), p("audit")).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let agent = format!("http://{}", listener.local_addr().unwrap());
+        let app = agent_api::router(state);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Gateway { agent, key, host_token, dir }
+    }
+}

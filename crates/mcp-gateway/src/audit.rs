@@ -32,7 +32,8 @@ impl Audit {
             }
         };
         let f = std::fs::OpenOptions::new().create(true).append(true).open(self.dir.join(file));
-        if let Ok(mut f) = f { let _ = writeln!(f, "{line}"); }
+        // One write_all per line: O_APPEND keeps concurrent lines from interleaving.
+        if let Ok(mut f) = f { let _ = f.write_all(format!("{line}\n").as_bytes()); }
     }
 }
 
