@@ -805,6 +805,36 @@ pub fn proxy_run_args(allow: &Path) -> Vec<String> {
 /// `docker inspect -f PROXY_STATE dat-proxy`: the proxy's state and its configured sysctl.
 pub const PROXY_STATE: &str = "{{.State.Running}} {{index .HostConfig.Sysctls \"net.ipv4.ip_forward\"}}";
 
+/// `docker inspect -f PROXY_ALLOW dat-proxy`: the host directory mounted at `/allow`.
+pub const PROXY_ALLOW: &str = "{{range .Mounts}}{{if eq .Destination \"/allow\"}}{{.Source}}{{end}}{{end}}";
+
+/// Why a running dat-proxy that mounts `mounted` at `/allow` can't serve the root whose
+/// allowlist dir is `ours`; `None` when it is that very directory, by path or (through a
+/// symlink or bind mount) by device and inode. One dat-proxy serves a Docker host, so one dat
+/// root's allowlists: every other root on the host must share its `data/proxy` (spec §11a).
+pub fn proxy_allow_problem(ours: &Path, mounted: &str) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let theirs = Path::new(mounted);
+    let same = |a: &Path, b: &Path| {
+        let canon = |p: &Path| std::fs::canonicalize(p).ok();
+        let inode = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+        canon(a).is_some_and(|c| Some(c) == canon(b)) || inode(a).is_some_and(|i| Some(i) == inode(b))
+    };
+    if !mounted.is_empty() && same(ours, theirs) {
+        return None;
+    }
+    if mounted.is_empty() {
+        return Some(format!("{PROXY} runs on this Docker host but mounts no allowlist dir at /allow; it isn't dat's. \
+            Remove it (`docker rm -f {PROXY}`) and dat recreates it"));
+    }
+    let owner = theirs.parent().and_then(Path::parent).and_then(Path::parent).unwrap_or(theirs);
+    let shared = ours.parent().unwrap_or(ours);
+    Some(format!("{PROXY} on this Docker host reads the allowlists of the dat root at {} ({mounted}), not this root's ({}), \
+        so every agent's egress here would be denied. One dat root per Docker host owns {PROXY}: make {} a symlink to \
+        (or a bind mount of) {}, or stop that root's dat and `docker rm -f {PROXY}`", owner.display(), ours.display(),
+        shared.display(), theirs.parent().unwrap_or(theirs).display()))
+}
+
 /// True if the proxy must be (re)created: not running, or not started with forwarding off.
 /// Decided from static config, so a failing `docker exec` never recreates a working proxy.
 pub fn proxy_needs_recreate(state: &str) -> bool {
@@ -885,9 +915,19 @@ pub fn ensure_network(root: &Path) -> Result<()> {
     lock.lock()?;
     let reconnect = ensure_agents_network(docker)?;
     let state = out(&["inspect", "-f", PROXY_STATE, PROXY])?;
+    let allow = root.join("data/proxy/allow");
+    std::fs::create_dir_all(&allow)?;
+    if !proxy_needs_recreate(&String::from_utf8_lossy(&state.stdout)) {
+        // Running: maybe another root's, reading its allowlists, never this root's. Not
+        // recreated under that root's jobs: refused, loudly.
+        let mounted = out(&["inspect", "-f", PROXY_ALLOW, PROXY])?;
+        if mounted.status.success() {
+            if let Some(problem) = proxy_allow_problem(&allow, String::from_utf8_lossy(&mounted.stdout).trim_end()) {
+                anyhow::bail!(problem);
+            }
+        }
+    }
     if proxy_needs_recreate(&String::from_utf8_lossy(&state.stdout)) {
-        let allow = root.join("data/proxy/allow");
-        std::fs::create_dir_all(&allow)?;
         docker(&["rm", "-f", PROXY])?;
         let args = proxy_run_args(&allow);
         if !docker(&args.iter().map(String::as_str).collect::<Vec<_>>())? {
@@ -1012,6 +1052,30 @@ mod tests {
         assert!(proxy_needs_recreate("false 0") && proxy_needs_recreate("") && proxy_needs_recreate("true 1"));
         assert_eq!(others_on_network("dat-proxy \n"), Vec::<&str>::new());
         assert_eq!(others_on_network("dat-j1 dat-proxy dat-boxtest-peer "), ["dat-j1", "dat-boxtest-peer"]);
+    }
+
+    #[test]
+    fn a_running_proxy_must_read_this_roots_allowlists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (ours_root, other_root, shared_root) = (tmp.path().join("ours"), tmp.path().join("other"), tmp.path().join("shared"));
+        let ours = ours_root.join("data/proxy/allow");
+        let other = other_root.join("data/proxy/allow");
+        std::fs::create_dir_all(&ours).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        assert_eq!(proxy_allow_problem(&ours, &ours.display().to_string()), None);
+        assert_eq!(proxy_allow_problem(&ours, &format!("{}/data/../data/proxy/allow", ours_root.display())), None);
+        // Another root's: refused, naming that root and what to share.
+        let e = proxy_allow_problem(&ours, &other.display().to_string()).unwrap();
+        assert!(e.contains(&format!("dat root at {}", other_root.display())), "{e}");
+        assert!(e.contains(&format!("make {} a symlink to", ours_root.join("data/proxy").display())), "{e}");
+        assert!(e.contains(&other_root.join("data/proxy").display().to_string()), "{e}");
+        assert!(proxy_allow_problem(&ours, "").unwrap().contains("no allowlist dir"));
+        assert!(proxy_allow_problem(&ours, "/nonexistent/data/proxy/allow").is_some());
+        // A root whose data/proxy is a link to the owner's shares its allowlists: fine.
+        std::fs::create_dir_all(shared_root.join("data")).unwrap();
+        std::os::unix::fs::symlink(other_root.join("data/proxy"), shared_root.join("data/proxy")).unwrap();
+        assert_eq!(proxy_allow_problem(&shared_root.join("data/proxy/allow"), &other.display().to_string()), None);
+        assert_eq!(proxy_allow_problem(&other, &shared_root.join("data/proxy/allow").display().to_string()), None);
     }
 
     #[test]
