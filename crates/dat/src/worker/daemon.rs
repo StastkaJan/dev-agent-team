@@ -181,10 +181,10 @@ async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: Path
     let worktrees = vec![given.clone(), std::fs::canonicalize(&given)?];
     let restarted = ops.fail_running()?;
     if let Some(docker) = host_docker.clone() {
+        // A box the old daemon froze when it died; first, so the cleanup sees it running.
+        thaw(&host_docker, root).await;
         let (r, lost) = (root.to_path_buf(), restarted.clone());
         tokio::task::spawn_blocking(move || remove_stale_with(&docker, &r, &lost)).await?;
-        // A box the old daemon froze when it died.
-        thaw(&host_docker, root).await;
     }
     let sock = socket_path(root);
     let _ = std::fs::remove_file(&sock);
@@ -315,7 +315,12 @@ fn remove_stale_with(docker: &str, root: &Path, restarted: &[(String, Meta)]) {
             let _ = std::fs::remove_file(root.join("data/proxy/allow").join(key));
         }
     }
+    // Gates the dead daemon ran in this root's boxes run on in there, untimed.
+    crate::stack::stop_all_leftover_gates_with(docker, root, false, LEFTOVER_GATES_LIMIT);
 }
+
+/// Each box's stop of leftover gates: a kill pass per inner container, a second apart.
+const LEFTOVER_GATES_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 60 });
 
 /// The worker owner's box limits (spec §9): `boxes:` in `<root>/config/local/worker/profile.yaml`.
 /// The laptop can't raise them.
@@ -1362,6 +1367,37 @@ exit 0
     }
 
     #[tokio::test]
+    async fn a_restarted_daemon_stops_gates_left_in_its_own_boxes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, bin) = (tmp.path().join("root"), tmp.path().join("bin"));
+        std::fs::create_dir_all(&bin).unwrap();
+        let docker = host_docker(&bin);
+        let id = crate::runner::root_id(&root).unwrap();
+        let running = [
+            format!("dat-box-I1-OK\t{id}\t"),
+            format!("dat-box-I1-FAIL\t{id}\t"),
+            "dat-box-I1-THEIRS\tanother-root\t".to_string(),
+            "dat-box-I1-OLD\t\t".to_string(),
+        ];
+        std::fs::write(bin.join("running_out"), running.join("\n") + "\n").unwrap();
+        std::fs::write(bin.join("exec_fails"), "dat-box-I1-FAIL\n").unwrap();
+        let ready = |k: &str| root.join("data/boxes").join(k).join("ready");
+        for k in ["I1-OK", "I1-FAIL", "I1-THEIRS", "I1-OLD"] {
+            std::fs::create_dir_all(ready(k).parent().unwrap()).unwrap();
+            std::fs::write(ready(k), "").unwrap();
+        }
+        let _d = spawn_with_docker(&root, Arc::new(FakeExecutor), &docker).await.unwrap();
+        let log = std::fs::read_to_string(bin.join("docker.log")).unwrap();
+        let execs: Vec<&str> = log.lines().filter(|l| l.starts_with("exec ")).collect();
+        assert_eq!(execs.iter().map(|l| l.split(' ').nth(1).unwrap()).collect::<Vec<_>>(), ["dat-box-I1-OK", "dat-box-I1-FAIL"],
+            "only this root's boxes; never another root's or an unlabelled one: {log}");
+        assert!(execs[0].contains("name=^dat-gate-") && execs[0].contains("DAT_GATE=.*"), "{}", execs[0]);
+        assert!(ready("I1-OK").exists(), "its gates were stopped: the box is reused");
+        assert!(!ready("I1-FAIL").exists(), "not confirmed stopped: the next gate rebuilds the box");
+        assert!(ready("I1-THEIRS").exists() && ready("I1-OLD").exists());
+    }
+
+    #[tokio::test]
     async fn a_panicking_op_fails_without_its_panic_message() {
         let tmp = tempfile::tempdir().unwrap();
         let d = up(tmp.path()).await;
@@ -1671,7 +1707,7 @@ exit 0
         crate::worker::testing::write_script(&fail, "#!/bin/sh\n[ \"$1\" = noop ] && exit 0\necho \"$*\" >> \"$(dirname \"$0\")/docker.log\"\nexit 1\n");
         remove_stale_with(&fail.display().to_string(), tmp.path(), &[]);
         let log = std::fs::read_to_string(tmp.path().join("docker.log")).unwrap();
-        assert_eq!(log.lines().count(), 1, "only the ps: {log}");
+        assert!(log.lines().count() == 2 && log.lines().all(|l| l.starts_with("ps ")), "only the two ps: {log}");
     }
 
     #[tokio::test]

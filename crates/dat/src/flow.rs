@@ -1615,6 +1615,15 @@ impl App {
             Ok(r) => r,
             Err(e) => return eprintln!("startup sweep: {e:#}"),
         };
+        // Gates the dead dat ran in its boxes still run in there; its runs redo them.
+        let local: Vec<String> = boxes.iter()
+            .filter(|b| b.running && !remote.contains(&b.key))
+            .filter(|b| crate::runner::root_match_columns(&self.root, &b.root) != crate::runner::RootMatch::Theirs)
+            .map(|b| b.key.clone()).collect();
+        let root = self.root.clone();
+        let _ = tokio::task::spawn_blocking(move || for key in local {
+            crate::stack::stop_leftover_gates_with("docker", &root, &key, std::time::Duration::from_secs(60));
+        }).await;
         for key in startup_sweep_keys(&self.root, boxes, &remote) {
             if let Err(e) = crate::stack::sweep_now(&self.root, &key, &self.box_sink(&key)).await {
                 eprintln!("startup sweep of {key}: {e:#}");
