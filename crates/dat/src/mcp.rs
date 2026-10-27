@@ -344,12 +344,33 @@ pub async fn prefetch(root: &Path, cfg: &GatewayConfig, set: &str, job: &str, ro
     host_call(root, reqwest::Method::POST, &format!("/prefetch/{set}"), Some(serde_json::json!({"job": job, "role": role}))).await
 }
 
-/// Parses `GET /cb?code=..&state=..` from the first request line of the OAuth redirect.
-pub fn parse_callback(head: &str) -> Option<(String, String)> {
+#[derive(Debug, PartialEq)]
+pub enum Callback {
+    Code { code: String, state: String },
+    Error { error: String, description: Option<String> },
+}
+
+/// Classifies the first request line of the OAuth redirect; None for anything but `/cb?...`.
+pub fn parse_cb(head: &str) -> Option<Callback> {
     let path = head.lines().next()?.split(' ').nth(1)?;
     let q = path.strip_prefix("/cb?")?;
     let get = |k: &str| q.split('&').find_map(|kv| kv.strip_prefix(&format!("{k}="))).map(pct_decode);
-    Some((get("code")?, get("state")?))
+    if let Some(error) = get("error") {
+        return Some(Callback::Error { error, description: get("error_description") });
+    }
+    Some(Callback::Code { code: get("code")?, state: get("state")? })
+}
+
+/// Parses `GET /cb?code=..&state=..` from the first request line of the OAuth redirect.
+pub fn parse_callback(head: &str) -> Option<(String, String)> {
+    match parse_cb(head)? {
+        Callback::Code { code, state } => Some((code, state)),
+        Callback::Error { .. } => None,
+    }
+}
+
+fn hex(b: u8) -> Option<u8> {
+    match b { b'0'..=b'9' => Some(b - b'0'), b'a'..=b'f' => Some(b - b'a' + 10), b'A'..=b'F' => Some(b - b'A' + 10), _ => None }
 }
 
 fn pct_decode(s: &str) -> String {
@@ -358,7 +379,7 @@ fn pct_decode(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) { out.push(v); i += 3; continue; }
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) { out.push(h * 16 + l); i += 3; continue; }
         }
         out.push(if b[i] == b'+' { b' ' } else { b[i] });
         i += 1;
@@ -382,14 +403,24 @@ pub async fn login_finish(root: &Path, server: &str, l: tokio::net::TcpListener,
     use anyhow::Context;
     let (code, state) = tokio::time::timeout(std::time::Duration::from_secs(300), async {
         loop {
-            let (mut s, _) = l.accept().await?;
+            let Ok((mut s, _)) = l.accept().await else { continue };
             let mut buf = vec![0u8; 8192];
-            let n = s.read(&mut buf).await?;
-            if let Some(cs) = parse_callback(&String::from_utf8_lossy(&buf[..n])) {
-                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<p>Logged in. You can close this tab.</p>").await?;
-                return anyhow::Ok(cs);
+            let n = match tokio::time::timeout(std::time::Duration::from_secs(5), s.read(&mut buf)).await {
+                Ok(Ok(n)) => n,
+                _ => continue,
+            };
+            let reply = |body: &str, status: &str| format!("HTTP/1.1 {status}\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n{body}");
+            match parse_cb(&String::from_utf8_lossy(&buf[..n])) {
+                Some(Callback::Code { code, state }) => {
+                    let _ = s.write_all(reply("<p>Logged in. You can close this tab.</p>", "200 OK").as_bytes()).await;
+                    return anyhow::Ok((code, state));
+                }
+                Some(Callback::Error { error, description }) => {
+                    let _ = s.write_all(reply("<p>Login failed. You can close this tab.</p>", "200 OK").as_bytes()).await;
+                    bail!("authorization failed: {error}{}", description.map(|d| format!(" ({d})")).unwrap_or_default());
+                }
+                None => { let _ = s.write_all(reply("", "404 Not Found").as_bytes()).await; }
             }
-            s.write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n").await?;
         }
     }).await.context("no browser callback within 5 minutes")??;
     host_call(root, reqwest::Method::POST, &format!("/oauth/{server}/finish"),
@@ -400,6 +431,20 @@ pub async fn login_finish(root: &Path, server: &str, l: tokio::net::TcpListener,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callback_decoding_is_byte_safe() {
+        assert_eq!(parse_callback("GET /cb?code=%a\u{e9}&state=x HTTP/1.1"), Some(("%a\u{e9}".into(), "x".into())));
+        assert_eq!(parse_callback("GET /cb?code=%zz&state=x HTTP/1.1"), Some(("%zz".into(), "x".into())));
+        assert_eq!(parse_callback("GET /cb?code=%+1&state=x HTTP/1.1"), Some(("% 1".into(), "x".into())));
+    }
+
+    #[test]
+    fn callback_error_is_classified() {
+        assert_eq!(parse_cb("GET /cb?error=access_denied&error_description=No+thanks&state=s HTTP/1.1"),
+            Some(Callback::Error { error: "access_denied".into(), description: Some("No thanks".into()) }));
+        assert_eq!(parse_cb("GET /cb?code=c&state=s HTTP/1.1"), Some(Callback::Code { code: "c".into(), state: "s".into() }));
+    }
 
     #[test]
     fn parses_callback() {

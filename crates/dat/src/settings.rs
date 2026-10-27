@@ -995,14 +995,20 @@ pub fn doctor(root: &Path) -> Result<Vec<Value>> {
             "setup_host runs on the host in the agent-edited worktree; prefer setup (runs in a container)".into()));
     }
     if uses_mcp {
-        let mcp_cfg = crate::mcp::load(root, &name)?;
+        let mcp_cfg = crate::mcp::load(root, &name);
+        if let Err(e) = &mcp_cfg {
+            out.push(fail("MCP config", format!("{e:#}")));
+        }
+        let mcp_cfg = mcp_cfg.unwrap_or_default();
         let problems = crate::mcp::validate(&mcp_cfg, &config::secrets(root)?);
         // config/agents.yaml is global; a profile without MCP servers never runs MCP roles.
         let roles: Vec<String> = if mcp_cfg.servers.is_empty() { vec![] } else {
             agents.values().filter_map(|a| crate::mcp::resolve_tools(&mcp_cfg, a).err().map(|e| e.to_string())).collect()
         };
         let all: Vec<String> = problems.into_iter().chain(roles).collect();
-        out.push(if all.is_empty() { ok("MCP config", "ok".into()) } else { fail("MCP config", all.join("; ")) });
+        if !out.iter().any(|c| c["name"] == "MCP config") {
+            out.push(if all.is_empty() { ok("MCP config", "ok".into()) } else { fail("MCP config", all.join("; ")) });
+        }
         for (s, sc) in &mcp_cfg.servers {
             if matches!(sc.auth, dat_core::mcp::Auth::Oauth(_)) {
                 let label = format!("MCP {s}");
