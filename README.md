@@ -71,6 +71,7 @@ Both lifecycles are described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 ```sh
 # 1. Images
 docker build -t dat/agent-base images/agent-base
+docker build -t dat/agent-playwright images/agent-playwright
 docker build -f images/proxy/Dockerfile -t dat/proxy .
 
 # 2. Secrets: one gitignored .env (see .env.example)

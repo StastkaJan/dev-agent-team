@@ -66,6 +66,7 @@ pub fn context_for(root: &Path, image: &str, proxy_bin: &Path) -> Result<Context
         "dat/box" => ustar(&[("Dockerfile", 0o644, &read("images/box/Dockerfile")?)]),
         "dat/egress" => ustar(&[("Dockerfile", 0o644, &read("images/egress/Dockerfile")?)]),
         "dat/agent-base" => ustar(&[("Dockerfile", 0o644, &read("images/agent-base/Dockerfile")?)]),
+        "dat/agent-playwright" => ustar(&[("Dockerfile", 0o644, &read("images/agent-playwright/Dockerfile")?)]),
         "dat/proxy" => {
             let bin = std::fs::read(proxy_bin).with_context(|| proxy_bin.display().to_string())?;
             ustar(&[("Dockerfile", 0o644, &read("images/proxy/prebuilt.Dockerfile")?), ("dat-proxy", 0o755, &bin)])

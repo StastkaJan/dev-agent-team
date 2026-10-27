@@ -215,7 +215,7 @@ see plan `2026-10-27-lan-workers-4-app-cli.md`, Task 8). No Claude quota. Output
 `/tmp/dat-worker-setup/`.
 
 Two modes, because the container shares this machine's Docker (and a running `dat serve` uses
-`dat/box`, `dat/egress`, `dat/proxy` and `dat/agent-base`):
+`dat/box`, `dat/egress`, `dat/proxy`, `dat/agent-base` and `dat/agent-playwright`):
 - **check** (the default): both setups run with `--images check`, so nothing is built. An
   out-of-date image is a `warn` step; no step may fail, no build log may appear and the second
   run must not copy dat. The script records the four image ids first and fails if any changed.

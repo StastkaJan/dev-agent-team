@@ -7,11 +7,11 @@
 #
 # It runs only with DAT_WORKER_SETUP=1, in one of two modes:
 # - default (check): both setup runs use `--images check`, so nothing is built. The container
-#   shares this machine's Docker, whose dat/box, dat/egress, dat/proxy and dat/agent-base a
-#   running `dat serve` may use; an out-of-date image is only a `warn` step. The script records
-#   the four image ids first and fails if any changed.
+#   shares this machine's Docker, whose dat/box, dat/egress, dat/proxy, dat/agent-base and
+#   dat/agent-playwright a running `dat serve` may use; an out-of-date image is only a `warn`
+#   step. The script records the five image ids first and fails if any changed.
 # - DAT_WORKER_SETUP_BUILD=1 as well (build): the first setup builds what is missing or out of
-#   date, which retags those four names on this machine's Docker too (same Dockerfiles; the
+#   date, which retags those five names on this machine's Docker too (same Dockerfiles; the
 #   previous images stay by id); the second must find every image up to date.
 #
 # The laptop side is a temp root (/tmp/dat-setup-laptop.*) with links to this checkout's bundle
@@ -22,7 +22,7 @@
 # stopped at the end.
 set -euo pipefail
 if [ "${DAT_WORKER_SETUP:-}" != 1 ]; then
-  echo "skipped: set DAT_WORKER_SETUP=1 (dat worker check, setup --images check and status on the dat-poc-worker container; add DAT_WORKER_SETUP_BUILD=1 to build dat's four images on this machine's Docker)"
+  echo "skipped: set DAT_WORKER_SETUP=1 (dat worker check, setup --images check and status on the dat-poc-worker container; add DAT_WORKER_SETUP_BUILD=1 to build dat's five images on this machine's Docker)"
   exit 0
 fi
 cd "$(dirname "$0")/.."
@@ -58,7 +58,7 @@ cleanup() {
   if [ -n "$L" ]; then rm -rf "$L"; fi
 }
 trap cleanup EXIT
-image_ids() { for i in dat/box dat/egress dat/proxy dat/agent-base; do echo "$i $(docker image inspect -f '{{.Id}}' "$i" 2>/dev/null || echo -)"; done; }
+image_ids() { for i in dat/box dat/egress dat/proxy dat/agent-base dat/agent-playwright; do echo "$i $(docker image inspect -f '{{.Id}}' "$i" 2>/dev/null || echo -)"; done; }
 chromium_found() {
   [ -n "${CHROME:-}" ] && [ -x "$CHROME" ] && return 0
   ls "$HOME"/.cache/ms-playwright/chromium-*/chrome-linux64/chrome >/dev/null 2>&1 && return 0
@@ -124,7 +124,7 @@ py 'import json,sys; L=[json.loads(l) for l in open(sys.argv[1])]
 last={x["step"]: x for x in L if "step" in x}
 assert last["dat"]["state"]=="ok" and "copied" not in last["dat"]["detail"], last["dat"]
 if sys.argv[2]=="build":
-    for i in ["dat/box","dat/egress","dat/proxy","dat/agent-base"]: assert last["image "+i]["detail"]=="up to date", last["image "+i]
+    for i in ["dat/box","dat/egress","dat/proxy","dat/agent-base","dat/agent-playwright"]: assert last["image "+i]["detail"]=="up to date", last["image "+i]
     assert not any("log" in x for x in L), "something was built again"' "$OUT/setup-2.jsonl" "$MODE" \
   || die "setup is not idempotent: $(cat "$OUT/setup-2.jsonl")"
 ok "dat worker setup again: dat not copied$([ "$MODE" = build ] && echo ', every image up to date, nothing built')"
@@ -134,7 +134,7 @@ d worker status --json > "$OUT/status.json"
 py 'import json,sys; v=json.load(open(sys.argv[1]))[0]; c=v["capacity"]
 assert v["name"]=="poc" and v["reachable"] and v.get("rtt_ms") is not None, v
 assert c["docker"] and c["sysbox"], c
-assert set(c["images"])=={"dat/box","dat/egress","dat/proxy","dat/agent-base"}, c["images"]
+assert set(c["images"])=={"dat/box","dat/egress","dat/proxy","dat/agent-base","dat/agent-playwright"}, c["images"]
 if sys.argv[2]=="build": assert all(c["images"].values()), c["images"]
 assert all(x["ok"] for x in c["checks"]), [x for x in c["checks"] if not x["ok"]]' "$OUT/status.json" "$MODE" \
   || die "status: $(cat "$OUT/status.json")"
@@ -166,6 +166,6 @@ echo "images after (by id):"
 echo "$IDS_AFTER"
 if [ "$MODE" = check ]; then
   [ "$IDS_BEFORE" = "$IDS_AFTER" ] || die "check mode changed an image on this machine's Docker"
-  ok "check mode: dat's four images unchanged"
+  ok "check mode: dat's five images unchanged"
 fi
 echo "PASS"
