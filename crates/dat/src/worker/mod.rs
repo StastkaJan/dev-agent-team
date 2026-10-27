@@ -6,6 +6,7 @@ pub mod daemon;
 #[cfg(test)]
 pub(crate) mod testing;
 pub mod proto;
+pub mod remote;
 
 /// Result text of ops the daemon failed at startup; the laptop maps it to `WorkerRestarted`.
 pub const RESTARTED: &str = "WorkerRestarted: the worker's dat daemon restarted while this op ran";
@@ -58,4 +59,10 @@ pub fn hostname() -> String {
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "localhost".into())
+}
+
+/// A remote call ended with a verdict about its op (a result, a failure, a daemon restart),
+/// not with a lost connection: only then may the laptop forget the op.
+pub fn settled_err(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<WorkerLost>().is_none() && e.downcast_ref::<VersionMismatch>().is_none()
 }
