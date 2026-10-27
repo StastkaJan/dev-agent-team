@@ -122,6 +122,15 @@ fn root_is_a_global_flag() {
 }
 
 #[test]
+fn worker_processes_need_a_root() {
+    for cmd in ["daemon", "rpc"] {
+        let out = Command::new(DAT).args(["worker", cmd]).env_remove("DAT_ROOT").stdin(Stdio::null()).output().unwrap();
+        assert!(!out.status.success(), "{cmd}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("needs --root"), "{cmd}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+#[test]
 fn worker_help_hides_the_relay() {
     let out = Command::new(DAT).args(["worker", "--help"]).output().unwrap();
     let help = String::from_utf8_lossy(&out.stdout);

@@ -36,6 +36,8 @@ pub fn relay(socket: &Path, id: &str) -> Result<()> {
 
 /// Detached from this pipe's session (`setsid`), so it outlives SSH; output to daemon.log.
 /// Two pipes may both start one: the second daemon finds the lock taken and exits.
+/// `setsid` doesn't leave the login's cgroup: under logind `KillUserProcesses=yes` the daemon
+/// dies with the SSH session unless the worker user has `loginctl enable-linger`.
 fn start_daemon(root: &Path) -> Result<()> {
     let dir = root.join("data/worker");
     std::fs::create_dir_all(&dir)?;
@@ -73,7 +75,11 @@ fn pipe_stdio(stream: UnixStream) -> Result<()> {
     loop {
         let n = match down.read(&mut buf) {
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Ok(0) | Err(_) => return Ok(()),
+            Ok(0) => return Ok(()),
+            Err(e) => {
+                eprintln!("dat worker: socket read: {e}");
+                return Err(anyhow::Error::new(e).context("socket read"));
+            }
             Ok(n) => n,
         };
         out.write_all(&buf[..n])?;

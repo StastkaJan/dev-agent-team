@@ -51,6 +51,8 @@ pub fn cache_volume(repo: &str, n: usize) -> String {
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoxInfo {
     pub key: String,
+    /// `dat.root-id` and `dat.root` as `<id>\t<path>` (`runner::root_match_columns`).
+    pub root: String,
     pub repo: String,
     pub memory: u64,
     pub volume: String,
@@ -61,14 +63,15 @@ pub struct BoxInfo {
 }
 
 /// `docker ps -a --filter label=dat.box --format …` columns for `parse_ps`.
-pub const PS_FORMAT: &str = "{{.Label \"dat.box\"}}\t{{.Label \"dat.repo\"}}\t{{.Label \"dat.memory\"}}\t{{.Label \"dat.boxcache\"}}\t{{.Label \"dat.proxykey\"}}\t{{.Label \"dat.managed\"}}\t{{.State}}";
+pub const PS_FORMAT: &str = "{{.Label \"dat.box\"}}\t{{.Label \"dat.repo\"}}\t{{.Label \"dat.memory\"}}\t{{.Label \"dat.boxcache\"}}\t{{.Label \"dat.proxykey\"}}\t{{.Label \"dat.managed\"}}\t{{.State}}\t{{.Label \"dat.root-id\"}}\t{{.Label \"dat.root\"}}";
 
 pub fn parse_ps(out: &str) -> Vec<BoxInfo> {
     out.lines()
         .filter_map(|l| {
             let f: Vec<&str> = l.split('\t').collect();
-            (f.len() == 7 && !f[0].is_empty()).then(|| BoxInfo {
+            ((f.len() == 7 || f.len() == 9) && !f[0].is_empty()).then(|| BoxInfo {
                 key: f[0].into(),
+                root: if f.len() == 9 { format!("{}\t{}", f[7], f[8]) } else { String::new() },
                 repo: f[1].into(),
                 memory: f[2].parse().unwrap_or(0),
                 volume: f[3].into(),
@@ -185,12 +188,12 @@ pub fn box_run_args(s: &BoxSpec) -> Vec<String> {
         "--label".into(), format!("dat.memory={}", s.memory),
         "--label".into(), format!("dat.boxcache={}", s.volume),
         "--label".into(), format!("dat.managed={}", s.managed),
-        // data/boxes/<key> is under the root: an agent start freezes only its own root's boxes.
-        "--label".into(), crate::runner::root_label(s.box_dir.ancestors().nth(3).unwrap_or(s.box_dir)),
         "--memory".into(), s.memory.to_string(),
         "--cpus".into(), s.stack.cpus.to_string(),
         "--pids-limit".into(), "8192".into(),
     ];
+    // data/boxes/<key> is under the root: an agent start freezes only its own root's boxes.
+    a.extend(crate::runner::root_labels(s.box_dir.ancestors().nth(3).unwrap_or(s.box_dir)));
     if let Some(key) = s.proxy_key {
         a.extend(["--label".into(), format!("dat.proxykey={key}")]);
         for var in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
@@ -1400,7 +1403,10 @@ where F: Fn(String) -> Fut, Fut: std::future::Future<Output = Result<()>> {
 /// made, and no orphan passes, since a laptop on the same Docker owns the rest.
 pub async fn reap(root: &Path, keep: impl Fn(&str) -> bool, owned_only: bool) -> Result<(Vec<String>, Vec<ReapFailure>)> {
     let listed = list()?;
-    let boxes: Vec<BoxInfo> = listed.iter().filter(|b| !owned_only || box_dir(root, &b.key).exists()).cloned().collect();
+    // Never another root's (one Docker, several roots); unlabelled ones as before.
+    let boxes: Vec<BoxInfo> = listed.iter()
+        .filter(|b| crate::runner::root_match_columns(root, &b.root) != crate::runner::RootMatch::Theirs)
+        .filter(|b| !owned_only || box_dir(root, &b.key).exists()).cloned().collect();
     let (removed, mut failed) = reap_with(root, &boxes, &keep, unix_now(), |key| async move { teardown_locked(root, &key).await }).await;
     if owned_only {
         return Ok((removed, failed));
@@ -1640,7 +1646,7 @@ mod tests {
     }
 
     fn info(key: &str, repo: &str, gib: u64, volume: &str) -> BoxInfo {
-        BoxInfo { key: key.into(), repo: repo.into(), memory: gib << 30, volume: volume.into(), proxy_key: String::new(), managed: true, running: true }
+        BoxInfo { key: key.into(), root: String::new(), repo: repo.into(), memory: gib << 30, volume: volume.into(), proxy_key: String::new(), managed: true, running: true }
     }
 
     #[test]
@@ -2255,7 +2261,7 @@ mod tests {
 
     #[test]
     fn orphan_networks_spare_kept_owned_and_live_keys() {
-        let b = |k: &str| BoxInfo { key: k.into(), repo: "r".into(), memory: 0, volume: String::new(), proxy_key: String::new(), managed: true, running: true };
+        let b = |k: &str| BoxInfo { key: k.into(), root: String::new(), repo: "r".into(), memory: 0, volume: String::new(), proxy_key: String::new(), managed: true, running: true };
         let labelled = ["live", "dir", "kept", "orphan", "orphan", ""].map(String::from).to_vec();
         let got = orphan_keys(labelled, &[b("live")], |k| k == "dir", |k| k == "kept");
         assert_eq!(got, ["orphan"], "a kept key may be a box being created: network first, container later");

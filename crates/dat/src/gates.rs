@@ -46,7 +46,9 @@ async fn run_cmd(root: &Path, repo: &Repo, wt: &Path, name: &str, cmd: &str) -> 
     let uid = String::from_utf8(std::process::Command::new("id").arg("-u").output()?.stdout)?;
     let gid = String::from_utf8(std::process::Command::new("id").arg("-g").output()?.stdout)?;
     let out = tokio::process::Command::new("docker")
-        .args(["run", "--rm", "--init", "--name", &container, "--label", "dat.job", "--label", &crate::runner::root_label(root), "--network", NETWORK, "--user"])
+        .args(["run", "--rm", "--init", "--name", &container, "--label", "dat.job"])
+        .args(crate::runner::root_labels(root))
+        .args(["--network", NETWORK, "--user"])
         .arg(format!("{}:{}", uid.trim(), gid.trim()))
         .args(["-e", "HOME=/tmp", "--read-only", "--tmpfs", "/tmp:exec,size=2g"])
         .args(["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "4g", "--cpus", "2"])

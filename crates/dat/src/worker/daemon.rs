@@ -130,7 +130,7 @@ async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: Path
     // host's real boxes (unlabelled ones count as every root's).
     if !cfg!(test) {
         let r = root.to_path_buf();
-        for b in tokio::task::spawn_blocking(move || crate::runner::thaw_stranded(&r)).await? {
+        for b in tokio::task::spawn_blocking(move || crate::runner::thaw_stranded(&r, false)).await? {
             eprintln!("worker daemon: thawed {b}: it was left frozen");
         }
     }
@@ -178,9 +178,18 @@ pub async fn run(root: &Path) -> Result<()> {
         eprintln!("dat worker daemon already runs for {}", root.display());
         return Ok(());
     };
-    std::fs::write(root.join("data/worker/daemon.pid"), std::process::id().to_string())?;
+    // Config first: a daemon that can't start leaves no pid file naming a dead process.
     let exec = Arc::new(LocalExecutor { root: root.to_path_buf(), boxes: worker_boxes(root)?, owned_only: true });
-    let handle = serve(root, &crate::worker::hostname(), exec, std::env::current_exe()?, true).await?;
+    let relay_exe = std::env::current_exe()?;
+    let pid_file = root.join("data/worker/daemon.pid");
+    std::fs::write(&pid_file, std::process::id().to_string())?;
+    let handle = match serve(root, &crate::worker::hostname(), exec, relay_exe, true).await {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = std::fs::remove_file(&pid_file);
+            return Err(e);
+        }
+    };
     for (id, meta) in &handle.restarted {
         eprintln!("op {id} ({}) failed: the daemon restarted", meta.op);
     }
@@ -209,16 +218,25 @@ fn remove_stale(root: &Path, restarted: &[(String, Meta)]) {
 
 fn remove_stale_with(docker: &str, root: &Path, restarted: &[(String, Meta)]) {
     let limit = crate::runner::FREEZE.call;
-    // Canonical on both sides: `/a/b`, `/a/b/` and a symlink to it are one root. A container
-    // without the label is never this cleanup's to remove.
-    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.components().collect());
-    let ours = canon(root);
-    let ps = ["ps", "-a", "--filter", "label=dat.job", "--format", "{{.ID}} {{.Label \"dat.root\"}}"];
-    if let Some((_, out)) = crate::runner::docker_output_sync(docker, &ps, limit).filter(|(st, _)| st.success()) {
+    // By root id, else by the canonical absolute path (`runner::root_match`). A container
+    // without either label is never this cleanup's to remove.
+    let format = format!("{{{{.ID}}}}\t{}", crate::runner::PS_ROOT_COLUMNS);
+    let ps = ["ps", "-a", "--filter", "label=dat.job", "--format", &format];
+    let listed = match crate::runner::docker_output_sync(docker, &ps, limit) {
+        Some((st, out)) if st.success() => Some(out),
+        Some((st, _)) => {
+            eprintln!("worker daemon: docker ps failed ({st}); stale containers stay");
+            None
+        }
+        None => {
+            eprintln!("worker daemon: docker ps did not finish; stale containers stay");
+            None
+        }
+    };
+    if let Some(out) = listed {
         for line in out.lines() {
-            let (id, label) = line.split_once(' ').unwrap_or((line, ""));
-            let label = label.trim_end_matches(['\r', '\n']);
-            if id.is_empty() || label.trim().is_empty() || label == "<no value>" || canon(Path::new(label)) != ours {
+            let (id, cols) = line.split_once('\t').unwrap_or((line, ""));
+            if id.is_empty() || crate::runner::root_match_columns(root, cols) != crate::runner::RootMatch::Ours {
                 continue;
             }
             match crate::runner::docker_output_sync(docker, &["rm", "-f", id], limit) {
@@ -1267,14 +1285,20 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::create_dir_all(&other).unwrap();
         crate::worker::testing::fake_docker_path(&bin);
+        let id = crate::runner::root_id(&root).unwrap();
         let ps = [
-            format!("c1 {}", root.display()),
-            format!("c2 {}/", root.display()),
-            format!("c3 {}", tmp.path().join("link").display()),
-            "c4 ".to_string(),
-            "c5 <no value>".to_string(),
-            format!("c6 {}", other.display()),
-            format!("c7 {}/../worker root", other.display()),
+            format!("c1\t\t{}", root.display()),
+            format!("c2\t\t{}/", root.display()),
+            format!("c3\t\t{}", tmp.path().join("link").display()),
+            "c4\t\t".to_string(),
+            "c5\t\t<no value>".to_string(),
+            format!("c6\t\t{}", other.display()),
+            format!("c7\t\t{}/../worker root", other.display()),
+            // The id decides when there is one: another root's id at this very path stays.
+            format!("c8\t{id}\t/somewhere/else"),
+            format!("c9\tanother-roots-id\t{}", root.display()),
+            // A relative path never matches, wherever the daemon runs.
+            "c10\t\tworker root".to_string(),
         ];
         std::fs::write(bin.join("ps_out"), ps.join("\n") + "\n").unwrap();
         std::fs::write(root.join("data/proxy/allow/pk1"), "x").unwrap();
@@ -1283,8 +1307,27 @@ mod tests {
         remove_stale_with(&bin.join("docker").display().to_string(), &root, &[("a1".into(), lost)]);
         let log = std::fs::read_to_string(bin.join("docker.log")).unwrap();
         let removed: Vec<&str> = log.lines().filter_map(|l| l.strip_prefix("rm -f ")).collect();
-        assert_eq!(removed, ["c1", "c2", "c3", "c7"], "{log}");
+        assert_eq!(removed, ["c1", "c2", "c3", "c7", "c8"], "{log}");
         assert!(!root.join("data/proxy/allow/pk1").exists(), "the lost job's allowlist");
         assert!(root.join("data/proxy/allow/pk2").exists());
+    }
+
+    #[test]
+    fn a_failing_docker_ps_is_logged_and_removes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fail = tmp.path().join("docker");
+        crate::worker::testing::write_script(&fail, "#!/bin/sh\n[ \"$1\" = noop ] && exit 0\necho \"$*\" >> \"$(dirname \"$0\")/docker.log\"\nexit 1\n");
+        remove_stale_with(&fail.display().to_string(), tmp.path(), &[]);
+        let log = std::fs::read_to_string(tmp.path().join("docker.log")).unwrap();
+        assert_eq!(log.lines().count(), 1, "only the ps: {log}");
+    }
+
+    #[tokio::test]
+    async fn a_bad_worker_profile_leaves_no_pid_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("config/local/worker")).unwrap();
+        std::fs::write(tmp.path().join("config/local/worker/profile.yaml"), "boxes: {max: 0}\n").unwrap();
+        assert!(run(tmp.path()).await.is_err());
+        assert!(!tmp.path().join("data/worker/daemon.pid").exists());
     }
 }

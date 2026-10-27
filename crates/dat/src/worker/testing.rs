@@ -212,13 +212,19 @@ impl Drop for StopDaemon {
 /// `ps` and does nothing else. Returns a `PATH` with it first, for the `dat` processes a test
 /// starts: they must never touch the host's Docker.
 pub(crate) fn fake_docker_path(dir: &Path) -> String {
-    let script = dir.join("docker");
-    std::fs::write(&script, FAKE_DOCKER).unwrap();
+    write_script(&dir.join("docker"), FAKE_DOCKER);
+    let _ = std::fs::remove_file(dir.join("docker.log"));
+    format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default())
+}
+
+/// An executable shell script at `path`, run once (with `noop`) so it is known to exec: a
+/// parallel test forking right now holds it open for writing until it execs (ETXTBSY).
+pub(crate) fn write_script(path: &Path, script: &str) {
+    std::fs::write(path, script).unwrap();
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    // A parallel test forking right now holds the script open for writing until it execs.
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     for _ in 0..200 {
-        match std::process::Command::new(&script).arg("noop").status() {
+        match std::process::Command::new(path).arg("noop").status() {
             Err(e) if e.raw_os_error() == Some(26) => std::thread::sleep(Duration::from_millis(10)),
             r => {
                 r.unwrap();
@@ -226,8 +232,6 @@ pub(crate) fn fake_docker_path(dir: &Path) -> String {
             }
         }
     }
-    let _ = std::fs::remove_file(dir.join("docker.log"));
-    format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default())
 }
 
 const FAKE_DOCKER: &str = r#"#!/bin/sh

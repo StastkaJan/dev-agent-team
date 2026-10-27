@@ -112,7 +112,7 @@ pub fn docker_args(job: &Job, uid_gid: &str, schema: &str, role_prompt: &str) ->
     let mut args = base_args(job.id, uid_gid, &job.token.0, job.proxy_key);
     // job_dir is <root>/data/jobs/<id>.
     if let Some(root) = job.job_dir.ancestors().nth(3) {
-        args.extend(["--label".into(), root_label(root)]);
+        args.extend(root_labels(root));
     }
 
     args.extend(mount(job.job_dir, "/job", "ro"));
@@ -245,6 +245,83 @@ pub fn root_label(root: &Path) -> String {
     format!("dat.root={}", root.display())
 }
 
+/// Label holding the root's id (`root_id`): two roots with one path (in different mount
+/// namespaces, on one Docker) still tell their containers apart.
+pub const ROOT_ID_LABEL: &str = "dat.root-id";
+
+/// `docker ps --format` columns `<root id>\t<root path>`, for `root_match_columns`; the path
+/// goes last, since it may hold spaces.
+pub const PS_ROOT_COLUMNS: &str = "{{.Label \"dat.root-id\"}}\t{{.Label \"dat.root\"}}";
+
+/// This root's random id, from `<root>/data/root-id`, created once: the file appears complete
+/// (a hard link of a written temp file), and of two creators the first one wins.
+pub fn root_id(root: &Path) -> Result<String> {
+    let path = root.join("data/root-id");
+    let read = || std::fs::read_to_string(&path).map(|s| s.trim().to_string());
+    if let Ok(id) = read() {
+        if !id.is_empty() {
+            return Ok(id);
+        }
+    }
+    std::fs::create_dir_all(root.join("data"))?;
+    let tmp = root.join(format!("data/.root-id.{}", random_key()?));
+    std::fs::write(&tmp, random_key()?)?;
+    let linked = std::fs::hard_link(&tmp, &path);
+    let _ = std::fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e).with_context(|| format!("create {}", path.display())),
+    }
+    let id = read().with_context(|| format!("read {}", path.display()))?;
+    anyhow::ensure!(!id.is_empty(), "{} is empty", path.display());
+    Ok(id)
+}
+
+/// `--label` arguments naming `root` on a container: its path, and its id when it has one.
+pub fn root_labels(root: &Path) -> Vec<String> {
+    let mut args = vec!["--label".to_string(), root_label(root)];
+    match root_id(root) {
+        Ok(id) => args.extend(["--label".to_string(), format!("{ROOT_ID_LABEL}={id}")]),
+        Err(e) => eprintln!("root id of {}: {e:#}; labelling by path only", root.display()),
+    }
+    args
+}
+
+/// Whose a container is, by its `dat.root-id` and `dat.root` labels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootMatch {
+    Ours,
+    Theirs,
+    /// Neither label: each caller keeps its own rule for those.
+    Unlabelled,
+}
+
+/// An id label decides alone; without one, the canonical absolute `dat.root` path does (a
+/// relative one never matches). Empty and `<no value>` (`index` of a missing label) are none.
+pub fn root_match(root: &Path, id: &str, path: &str) -> RootMatch {
+    let blank = |s: &str| matches!(s.trim(), "" | "<no value>");
+    if !blank(id) {
+        return if root_id(root).is_ok_and(|ours| ours == id.trim()) { RootMatch::Ours } else { RootMatch::Theirs };
+    }
+    if blank(path) {
+        return RootMatch::Unlabelled;
+    }
+    let label = Path::new(path.trim_end_matches(['\r', '\n']));
+    if !label.is_absolute() {
+        return RootMatch::Theirs;
+    }
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.components().collect());
+    if canon(label) == canon(root) { RootMatch::Ours } else { RootMatch::Theirs }
+}
+
+/// `root_match` of a `<root id>\t<root path>` column pair (`PS_ROOT_COLUMNS`); without a tab,
+/// the text is the path alone.
+pub fn root_match_columns(root: &Path, cols: &str) -> RootMatch {
+    let (id, path) = cols.split_once('\t').unwrap_or(("", cols));
+    root_match(root, id, path)
+}
+
 /// Runs the job; `on_signal` sees every stream signal as it arrives (quota updates).
 pub async fn run(job: &Job<'_>, mut on_signal: impl FnMut(&Signal)) -> Result<Outcome> {
     let (prompt, schema) = load_prompt(job.agent)?;
@@ -272,7 +349,8 @@ pub(crate) const FREEZE: FreezeLimits = FreezeLimits {
 };
 
 /// `docker inspect` format of a box: running, paused, and the dat root that started it.
-pub(crate) const BOX_STATE: &str = "{{.State.Running}} {{.State.Paused}} {{index .Config.Labels \"dat.root\"}}";
+/// The root columns are `<id>\t<path>` (`root_match_columns`).
+pub(crate) const BOX_STATE: &str = "{{.State.Running}} {{.State.Paused}} {{index .Config.Labels \"dat.root-id\"}}\t{{index .Config.Labels \"dat.root\"}}";
 
 /// One docker call, killed after `limit` or when the caller is cancelled.
 async fn docker_call(docker: &str, args: &[&str], limit: std::time::Duration) -> Result<std::process::Output> {
@@ -335,31 +413,38 @@ pub(crate) fn docker_output_sync(docker: &str, args: &[&str], limit: std::time::
 pub(crate) static ACTIVE_FREEZES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// A `dat.root` label value is `root`'s: equal, or none (a box from before the label, when
-/// there was only one root). `<no value>` is what `index` prints for a missing label.
-fn root_label_is(label: &str, root: &str) -> bool {
-    matches!(label.trim(), "" | "<no value>") || label.trim() == root
+/// A box's root labels (`root_match_columns`) are `root`'s, or it has none (a box from before
+/// the label, when there was only one root).
+fn root_label_is(cols: &str, root: &str) -> bool {
+    root_match_columns(Path::new(root), cols) != RootMatch::Theirs
 }
 
 /// Unpauses this root's paused boxes that no freeze of this process holds: frozen by a dat
 /// that crashed or was killed mid-freeze, or by a `docker pause` the daemon handled after its
 /// freeze had already given up and unpaused. Returns the boxes it thawed. Sync, each docker
 /// call bounded.
-pub fn thaw_stranded(root: &Path) -> Vec<String> {
-    thaw_stranded_with("docker", root, FREEZE.call)
+/// `unlabelled`: boxes without root labels count as this root's (a worker daemon passes false:
+/// it never touches those).
+pub fn thaw_stranded(root: &Path, unlabelled: bool) -> Vec<String> {
+    thaw_stranded_with("docker", root, unlabelled, FREEZE.call)
 }
 
-pub(crate) fn thaw_stranded_with(docker: &str, root: &Path, limit: std::time::Duration) -> Vec<String> {
-    let root = root.display().to_string();
+pub(crate) fn thaw_stranded_with(docker: &str, root: &Path, unlabelled: bool, limit: std::time::Duration) -> Vec<String> {
+    let format = format!("{{{{.Names}}}}\t{PS_ROOT_COLUMNS}");
     let Some((st, out)) = docker_output_sync(docker, &["ps", "--filter", "label=dat.box", "--filter", "status=paused",
-        "--format", "{{.Names}} {{.Label \"dat.root\"}}"], limit) else { return vec![] };
+        "--format", &format], limit) else { return vec![] };
     if !st.success() {
         return vec![];
     }
     let mut thawed = vec![];
     for line in out.lines() {
-        let (name, label) = line.split_once(' ').unwrap_or((line, ""));
-        if !name.starts_with("dat-box-") || !root_label_is(label, &root) || ACTIVE_FREEZES.lock().unwrap().contains(name) {
+        let (name, cols) = line.split_once('\t').unwrap_or((line, ""));
+        let ours = match root_match_columns(root, cols) {
+            RootMatch::Ours => true,
+            RootMatch::Theirs => false,
+            RootMatch::Unlabelled => unlabelled,
+        };
+        if !name.starts_with("dat-box-") || !ours || ACTIVE_FREEZES.lock().unwrap().contains(name) {
             continue;
         }
         if docker_output_sync(docker, &["unpause", name], limit).is_some_and(|(st, _)| st.success()) {
@@ -1172,7 +1257,10 @@ exit 0
         let tmp = tempfile::tempdir().unwrap();
         let (wt, job_dir) = fake_root(tmp.path());
         // `index` of a missing label prints `<no value>`.
-        for (state, paused) in [("true false <no value>", true), ("true false ", true), ("true false /another/root", false)] {
+        let id = root_id(tmp.path()).unwrap();
+        let (mine, theirs) = (format!("true false {id}\t/moved"), format!("true false another-id\t{}", tmp.path().display()));
+        for (state, paused) in [("true false <no value>", true), ("true false ", true), ("true false /another/root", false),
+            ("true false <no value>\t<no value>", true), (mine.as_str(), true), (theirs.as_str(), false)] {
             let (docker, log) = fake_docker(tmp.path(), state, "running");
             run_fake(&docker, FAST, &wt, &job_dir).await.unwrap();
             let c = calls(&log);
@@ -1281,15 +1369,37 @@ exit 0
         let tmp = tempfile::tempdir().unwrap();
         let (docker, log) = fake_docker(tmp.path(), "", "running");
         let root = tmp.path().display().to_string();
+        let id = root_id(tmp.path()).unwrap();
         std::fs::write(tmp.path().join("ps_out"), format!(
-            "dat-box-T5-THAW-A {root}\ndat-box-T5-THAW-B {root}\ndat-box-T5-THAW-C /another/root\ndat-box-T5-THAW-D \ndat-box-T5-THAW-E <no value>\n")).unwrap();
+            "dat-box-T5-THAW-A\t\t{root}\ndat-box-T5-THAW-B\t\t{root}\ndat-box-T5-THAW-C\t\t/another/root\ndat-box-T5-THAW-D\t\t\n\
+             dat-box-T5-THAW-E\t<no value>\t<no value>\ndat-box-T5-THAW-F\tanother-id\t{root}\ndat-box-T5-THAW-G\t{id}\t/moved\n")).unwrap();
         ACTIVE_FREEZES.lock().unwrap().insert("dat-box-T5-THAW-B".into());
-        let thawed = thaw_stranded_with(&docker, tmp.path(), FAST.call);
+        let thawed = thaw_stranded_with(&docker, tmp.path(), true, FAST.call);
         ACTIVE_FREEZES.lock().unwrap().remove("dat-box-T5-THAW-B");
-        assert_eq!(thawed, ["dat-box-T5-THAW-A", "dat-box-T5-THAW-D", "dat-box-T5-THAW-E"]);
+        assert_eq!(thawed, ["dat-box-T5-THAW-A", "dat-box-T5-THAW-D", "dat-box-T5-THAW-E", "dat-box-T5-THAW-G"]);
         let unpauses: Vec<_> = calls(&log).into_iter().filter(|c| c.starts_with("unpause")).collect();
-        assert_eq!(unpauses, ["unpause dat-box-T5-THAW-A", "unpause dat-box-T5-THAW-D", "unpause dat-box-T5-THAW-E"]);
+        assert_eq!(unpauses, ["unpause dat-box-T5-THAW-A", "unpause dat-box-T5-THAW-D", "unpause dat-box-T5-THAW-E", "unpause dat-box-T5-THAW-G"]);
         assert!(calls(&log)[0].starts_with("ps --filter label=dat.box --filter status=paused"), "{:?}", calls(&log));
+        // A worker daemon leaves unlabelled boxes alone.
+        std::fs::remove_file(&log).unwrap();
+        assert_eq!(thaw_stranded_with(&docker, tmp.path(), false, FAST.call), ["dat-box-T5-THAW-A", "dat-box-T5-THAW-B", "dat-box-T5-THAW-G"]);
+    }
+
+    #[test]
+    fn a_root_id_is_made_once_and_decides_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = root_id(tmp.path()).unwrap();
+        assert_eq!(id.len(), 32);
+        assert_eq!(root_id(tmp.path()).unwrap(), id, "made once");
+        let path = tmp.path().display().to_string();
+        assert_eq!(root_match(tmp.path(), &id, "/elsewhere"), RootMatch::Ours);
+        assert_eq!(root_match(tmp.path(), "another-roots-id", &path), RootMatch::Theirs, "same path, other root");
+        assert_eq!(root_match(tmp.path(), "", &format!("{path}/")), RootMatch::Ours);
+        assert_eq!(root_match(tmp.path(), "<no value>", "<no value>"), RootMatch::Unlabelled);
+        let rel = tmp.path().file_name().unwrap().to_str().unwrap().to_string();
+        assert_eq!(root_match(tmp.path(), "", &rel), RootMatch::Theirs, "a relative path never matches");
+        let a = root_labels(tmp.path()).join(" ");
+        assert!(a.contains(&format!("--label dat.root-id={id}")) && a.contains(&format!("--label dat.root={path}")), "{a}");
     }
 
     #[tokio::test]

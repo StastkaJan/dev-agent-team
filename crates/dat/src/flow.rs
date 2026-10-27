@@ -1175,7 +1175,7 @@ impl App {
     /// (`runner::thaw_stranded`); a frozen box would otherwise be reused as if it ran.
     async fn thaw_stranded_boxes(&self) {
         let root = self.root.clone();
-        match tokio::task::spawn_blocking(move || crate::runner::thaw_stranded(&root)).await {
+        match tokio::task::spawn_blocking(move || crate::runner::thaw_stranded(&root, true)).await {
             Ok(thawed) => for b in thawed { eprintln!("thawed {b}: it was left frozen"); },
             Err(e) => eprintln!("thaw of frozen boxes: {e}"),
         }
@@ -1184,9 +1184,12 @@ impl App {
     /// After a crash/kill: jobs that were running are gone, their partial work
     /// too (HEAD is always the last finished job, §8.3). States re-run.
     fn recover(&self) -> Result<()> {
-        let ids = std::process::Command::new("docker").args(["ps", "-aq", "--filter", "label=dat.job"]).output()?;
-        for id in String::from_utf8_lossy(&ids.stdout).split_whitespace() {
-            let _ = std::process::Command::new("docker").args(["rm", "-f", id]).output();
+        // Only this root's: a loopback worker on the same Docker runs its own. Unlabelled ones
+        // predate the labels, when there was one root.
+        let format = format!("{{{{.ID}}}}\t{}", crate::runner::PS_ROOT_COLUMNS);
+        let out = std::process::Command::new("docker").args(["ps", "-a", "--filter", "label=dat.job", "--format", &format]).output()?;
+        for id in jobs_to_recover(&self.root, &String::from_utf8_lossy(&out.stdout)) {
+            let _ = std::process::Command::new("docker").args(["rm", "-f", &id]).output();
         }
         let ctxs: Vec<String> = self.db(|c| {
             let mut s = c.prepare("SELECT ctx FROM issues WHERE state != 'DONE'")?;
@@ -1291,8 +1294,30 @@ impl App {
     }
 }
 
+/// `docker ps` lines `<id>\t<root id>\t<root path>` of `dat.job` containers: those a restarted
+/// `root` removes. Another root's stay; unlabelled ones go (they predate the labels).
+fn jobs_to_recover(root: &std::path::Path, ps: &str) -> Vec<String> {
+    ps.lines()
+        .filter_map(|l| {
+            let (id, cols) = l.split_once('\t').unwrap_or((l, ""));
+            let ours = crate::runner::root_match_columns(root, cols) != crate::runner::RootMatch::Theirs;
+            (ours && !id.trim().is_empty()).then(|| id.trim().to_string())
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recover_removes_only_this_roots_jobs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let id = crate::runner::root_id(root).unwrap();
+        let path = root.display();
+        let ps = format!("a\t{id}\t{path}\nb\t\t{path}/\nc\t\t\nd\tsomeone-else\t{path}\ne\t\t/another/root\nf\t\trelative/path\n");
+        assert_eq!(super::jobs_to_recover(root, &ps), ["a", "b", "c"]);
+    }
+
     #[test]
     fn boxes_only_live_in_gate_states() {
         use IssueState::*;

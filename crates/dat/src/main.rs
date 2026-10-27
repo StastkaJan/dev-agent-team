@@ -206,8 +206,10 @@ async fn main() -> Result<()> {
     if let Cmd::Worker { action: WorkerCmd::Relay { socket, id } } = &cli.cmd {
         return worker::pipe::relay(socket, id);
     }
-    // A worker root may not exist yet the first time the laptop connects.
-    if let (Cmd::Worker { .. }, Some(r)) = (&cli.cmd, &cli.root) {
+    // A worker root is always named (the laptop passes it): no guessing a bundle on a worker.
+    // It may not exist yet the first time the laptop connects.
+    if let Cmd::Worker { .. } = &cli.cmd {
+        let Some(r) = &cli.root else { bail!("dat worker needs --root <dir> (or DAT_ROOT): the worker's dat root") };
         std::fs::create_dir_all(r)?;
     }
     let bundle = |d: &std::path::Path| d.join("profiles/default/profile.yaml").is_file();
