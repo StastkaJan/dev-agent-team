@@ -347,7 +347,7 @@ mod tests {
         assert_eq!(c.worker, "w");
         assert!(c.rtt < Duration::from_secs(5));
         let cap = c.status(&StatusArgs::default()).await.unwrap();
-        assert_eq!(cap.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(cap.version, crate::worker::version());
         let reaped = c.call("reap", json!({"keep": ["K-1"]}), None, |_| {}).await.unwrap();
         assert!(reaped.to_string().contains("K-1"), "{reaped}");
         let e = c.call("nope", json!({}), None, |_| {}).await.unwrap_err().to_string();

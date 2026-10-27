@@ -80,6 +80,16 @@ pub fn digest(bytes: &[u8]) -> String {
     format!("{h:016x}")
 }
 
+/// This build's version: the crate version plus a digest of this binary, so setup copies a
+/// rebuild with an unchanged crate version too, and restarts a daemon running an older one.
+pub fn version() -> &'static str {
+    static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let v = env!("CARGO_PKG_VERSION");
+        std::env::current_exe().and_then(std::fs::read).map_or(v.into(), |b| format!("{v}+{}", digest(&b)))
+    })
+}
+
 /// Who this laptop is to a worker (`hello`): boxes it starts there are reaped only by it.
 pub fn client_id(root: &std::path::Path) -> String {
     format!("{}:{}", hostname(), root.display())

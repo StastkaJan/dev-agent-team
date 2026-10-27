@@ -273,6 +273,13 @@ impl WorkerCmd {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Not clap's: hashing the binary on every start would slow each `dat` run.
+    if let [_, v] = &std::env::args().collect::<Vec<_>>()[..] {
+        if v == "--version" || v == "-V" {
+            println!("dat {}", worker::version());
+            return Ok(());
+        }
+    }
     let cli = Cli::parse();
     // git runs the relay inside a repository, which is no dat root: nothing to resolve.
     if let Cmd::Worker { action: WorkerCmd::Relay { socket, id } } = &cli.cmd {

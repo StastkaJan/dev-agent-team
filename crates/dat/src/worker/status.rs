@@ -442,7 +442,7 @@ pub fn capacity(f: &Facts, args: &StatusArgs, l: &Limits, jobs: Jobs, ops: usize
     Capacity {
         id: args.id,
         error: String::new(),
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: super::version().into(),
         protocol: super::proto::VERSION,
         arch: std::env::consts::ARCH.into(),
         docker: f.docker.clone(),
@@ -773,7 +773,7 @@ mod tests {
         assert_eq!(c.boxes.mine.iter().map(|m| m.key.as_str()).collect::<Vec<_>>(), ["MINE-1", "MINE-2"]);
         let text = serde_json::to_string(&c).unwrap();
         assert!(!text.contains("THEIRS") && !text.contains("them"), "{text}");
-        assert_eq!((c.version.as_str(), c.protocol), (env!("CARGO_PKG_VERSION"), crate::worker::proto::VERSION));
+        assert_eq!((c.version.as_str(), c.protocol), (crate::worker::version(), crate::worker::proto::VERSION));
     }
 
     #[test]

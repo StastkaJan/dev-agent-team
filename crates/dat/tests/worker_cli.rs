@@ -172,8 +172,16 @@ fn doctor_and_stack_ls_include_the_workers() {
 
 #[test]
 fn dat_reports_its_version() {
+    let v = version();
+    let (crate_version, build) = v.split_once('+').unwrap_or_else(|| panic!("no build digest: {v}"));
+    assert_eq!(crate_version, env!("CARGO_PKG_VERSION"));
+    assert!(build.len() == 16 && build.bytes().all(|b| b.is_ascii_hexdigit()), "{v}");
+}
+
+/// What `dat --version` prints, without the `dat ` prefix.
+fn version() -> String {
     let out = Command::new(DAT).arg("--version").output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), format!("dat {}", env!("CARGO_PKG_VERSION")));
+    String::from_utf8_lossy(&out.stdout).trim().strip_prefix("dat ").unwrap().to_string()
 }
 
 #[test]
@@ -188,7 +196,7 @@ fn status_and_check_reach_a_loopback_worker() {
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v[0]["name"], "loop");
     assert_eq!(v[0]["reachable"], true, "{v}");
-    assert_eq!(v[0]["capacity"]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(v[0]["capacity"]["version"], version().as_str());
     assert!(v[0]["capacity"]["docker"].is_null(), "the fake docker reports no server: {v}");
     assert!(v[0]["capacity"].get("id").is_none(), "the ask's id stays internal: {v}");
     let out = dat(&l, &path).env_remove("DAT_PROFILE").args(["worker", "check", "--json", "loop"]).output().unwrap();

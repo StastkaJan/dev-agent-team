@@ -2541,7 +2541,7 @@ exit 0
         b.send(&Msg::Status(ask.clone())).await;
         let Some(Msg::Capacity(v)) = b.recv().await else { panic!("no capacity") };
         let cap: super::super::status::Capacity = serde_json::from_value(v.clone()).unwrap();
-        assert_eq!((cap.version.as_str(), cap.protocol), (env!("CARGO_PKG_VERSION"), proto::VERSION));
+        assert_eq!((cap.version.as_str(), cap.protocol), (crate::worker::version(), proto::VERSION));
         assert_eq!((cap.jobs.running, cap.jobs.mine, cap.jobs.max, cap.ops), (1, 0, Some(4), 1));
         assert_eq!(cap.boxes.max, 3);
         assert!(cap.docker.is_none(), "in-process daemons never ask the host's Docker");
