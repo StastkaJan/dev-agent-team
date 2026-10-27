@@ -322,8 +322,13 @@ These came up while writing Plan 1 against the current code.
 
 - **Commit identity.** The worker's bare repo uses the laptop's `user.name`/`user.email`, sent with
   `sync_code`, so commits look like local runs.
-- **`setup_host` on a worker run** is refused. It would run with the laptop user's git and npm
-  access on the worker. This is the same rule as for box repos.
+- **Workers never run commands on their host.** `setup_host` exists to use the laptop user's own
+  git/npm credentials, and a worker has none, so worker runs use only the repo's `setup:`. That runs
+  in the repo's image container, or in the box, behind the proxy.
+  - A repo whose setup needs private credentials gets them as a box's `files:` (e.g. an `.npmrc`
+    with a token), like aym's `GITLAB_NPM_TOKEN`.
+  - A repo that has only `setup_host` can't run on workers. `--on` refuses it with this advice,
+    placement skips workers for it (Plan 3), and doctor says why (Plan 4).
 - **`/refs` mounts** (the profile's other repositories, read-only for agents) aren't available on
   workers in Plan 1. Plan 2 syncs them shallowly through the same tunnel.
 - **The fetch-back ref is `refs/dat/run/<key>`,** not `refs/dat/<key>`. The review track already

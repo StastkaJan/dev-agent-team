@@ -5606,7 +5606,8 @@ pub(crate) fn check_remote_repo(name: &str, repo: &profile::Repo, worker: &str) 
             "repository {name} uses `files:` or `preload_images`, which worker {worker} can't run yet; start it without --on");
     }
     anyhow::ensure!(repo.commands.setup_host.is_none(),
-        "repository {name} has `setup_host`, which needs this machine's credentials; start it without --on");
+        "repository {name} has `setup_host`, which runs on the host with this machine's credentials, and workers never run commands on their host. \
+         Move the setup to `setup:` (it runs in a container), with private credentials as a box's `files:`, or start it without --on");
     Ok(())
 }
 
