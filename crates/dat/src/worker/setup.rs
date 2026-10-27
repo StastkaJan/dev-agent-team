@@ -125,9 +125,11 @@ pub struct Probe {
     pub root: Option<String>,
     /// The daemon's socket exists (a daemon may run).
     pub socket: bool,
+    /// `$HOME` resolved (`/home` may be a link to `/var/home`), as `dat_path` is.
+    pub home_real: Option<String>,
 }
 
-/// Seven lines; `-` for what isn't there. `root` goes in unquoted: it passed `Worker::check`,
+/// Eight lines; `-` for what isn't there. `root` goes in unquoted: it passed `Worker::check`,
 /// and a `~/…` root must expand. `dat` is quoted here (`shell_path`).
 pub fn probe_script(dat: &str, root: &str) -> String {
     let d = shell_path(dat);
@@ -135,17 +137,18 @@ pub fn probe_script(dat: &str, root: &str) -> String {
         p=$(command -v {d} 2>/dev/null) && readlink -f \"$p\" || echo -; \
         v=$({d} --version 2>/dev/null) && echo \"$v\" | head -n 1 || echo -; \
         (cd {root} 2>/dev/null && pwd -P) || echo -; \
-        test -S {root}/data/worker/daemon.sock && echo socket || echo -")
+        test -S {root}/data/worker/daemon.sock && echo socket || echo -; \
+        (cd \"$HOME\" 2>/dev/null && pwd -P) || echo -")
 }
 
 pub fn parse_probe(out: &str) -> Result<Probe> {
     let l: Vec<&str> = out.lines().map(str::trim).collect();
-    ensure!(l.len() == 7, "the worker answered {} lines where 7 were expected: does its login shell print something for ssh commands?", l.len());
+    ensure!(l.len() == 8, "the worker answered {} lines where 8 were expected: does its login shell print something for ssh commands?", l.len());
     let opt = |s: &str| (s != "-" && !s.is_empty()).then(|| s.to_string());
     Ok(Probe {
         os: l[0].into(), arch: l[1].into(), home: l[2].into(), dat_path: opt(l[3]),
         dat_version: opt(l[4]).map(|v| v.strip_prefix("dat ").unwrap_or(&v).to_string()),
-        root: opt(l[5]), socket: l[6] == "socket",
+        root: opt(l[5]), socket: l[6] == "socket", home_real: opt(l[7]),
     })
 }
 
@@ -159,7 +162,9 @@ pub enum DatPlan {
 }
 
 /// dat at `version` on the worker: copied only for the same `arch`, and only to
-/// `~/.local/bin/dat` or under the worker root (spec §9).
+/// `~/.local/bin/dat` or under the worker root (spec §9). A dat found in `~/.local/bin` (as
+/// `$HOME` reads or resolved, since `dat_path` is resolved) is replaced by a copy at
+/// `~/.local/bin/dat` itself, never at what a link there points to.
 pub fn plan_dat(p: &Probe, version: &str, arch: &str, exe: &str) -> DatPlan {
     if p.dat_version.as_deref() == Some(version) {
         return DatPlan::UpToDate;
@@ -171,13 +176,49 @@ pub fn plan_dat(p: &Probe, version: &str, arch: &str, exe: &str) -> DatPlan {
     if !p.home.starts_with('/') {
         return DatPlan::Refuse("the worker's $HOME is not set for ssh commands, so setup has nowhere to put dat".into());
     }
-    let local_bin = format!("{}/.local/bin/", p.home.trim_end_matches('/'));
+    let bin = |home: &str| format!("{}/.local/bin/", home.trim_end_matches('/'));
+    let local_dat = format!("{}dat", bin(&p.home));
+    let in_local_bin = |path: &str| [Some(&p.home), p.home_real.as_ref()].into_iter().flatten().any(|h| path.starts_with(&bin(h)));
     let under_root = |path: &str| p.root.as_ref().is_some_and(|r| path.starts_with(&format!("{}/", r.trim_end_matches('/'))));
     match &p.dat_path {
-        None => DatPlan::Copy(format!("{local_bin}dat")),
-        Some(path) if path.starts_with(&local_bin) || under_root(path) => DatPlan::Copy(path.clone()),
+        None => DatPlan::Copy(local_dat),
+        Some(path) if in_local_bin(path) => DatPlan::Copy(local_dat),
+        Some(path) if under_root(path) => DatPlan::Copy(path.clone()),
         Some(path) => DatPlan::Refuse(format!("the worker has {have} at {path}, outside ~/.local/bin and the worker root, so setup doesn't replace it: \
             install dat {version} there yourself (this laptop's is {exe})")),
+    }
+}
+
+/// What the worker's running daemon answered before setup touched it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Daemon {
+    Answered { version: String, ops: usize },
+    /// No status answer: an older dat (another protocol, or no `status`), or a stuck daemon.
+    Silent,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum DaemonPlan {
+    Keep,
+    Stop,
+    /// Stale but busy or silent: it keeps running; the text says how to restart it.
+    Warn(String),
+}
+
+/// Whether setup stops the worker's running daemon, so that the next connection starts the
+/// worker's dat. `asked` is `None` with `--restart`, which always stops it. Otherwise a daemon
+/// that runs another dat than `here` (the worker's dat now), predates a `copied` dat, or can't
+/// answer is stopped when idle; a busy or silent one is left running, with the advice.
+pub fn daemon_plan(name: &str, here: &str, copied: bool, asked: Option<&Daemon>) -> DaemonPlan {
+    let restart = format!("`dat worker setup {name} --restart` restarts it (its running ops fail, and their laptops redo those jobs)");
+    match asked {
+        None => DaemonPlan::Stop,
+        Some(Daemon::Answered { version, ops }) if copied || version != here => match ops {
+            0 => DaemonPlan::Stop,
+            n => DaemonPlan::Warn(format!("the daemon still runs dat {version}, the worker's dat is now {here}, and {n} op(s) run: {restart}")),
+        },
+        Some(Daemon::Answered { .. }) => DaemonPlan::Keep,
+        Some(Daemon::Silent) => DaemonPlan::Warn(format!("the running daemon doesn't answer dat {here} (an older dat?): {restart}")),
     }
 }
 
@@ -335,31 +376,26 @@ pub async fn run(root: &Path, p: &Profile, name: &str, opts: &Opts, emit: &mut d
             s.ok("dat", &format!("dat {here} copied to {dest}"));
         }
     }
-    // 3. The daemon: a new dat needs a new one.
-    if copied && probe.socket {
-        let idle = opts.restart || {
-            let asked = tokio::time::timeout(Duration::from_secs(30), async {
+    // 3. The daemon runs the worker's dat: one that runs another (dat was just copied, or a
+    // package upgraded it underneath) or can't answer status (an older dat) is restarted.
+    if probe.socket {
+        let asked = if opts.restart { None } else {
+            let a = tokio::time::timeout(Duration::from_secs(30), async {
                 let mut c = ToolConn::connect(name, w, &client).await?;
                 c.status(&Default::default()).await
             }).await;
-            match asked {
-                Ok(Ok(cap)) if cap.ops == 0 => true,
-                Ok(Ok(cap)) => {
-                    s.warn("daemon", &format!("the daemon still runs the old dat, with {} op(s): `dat worker setup {name} --restart` restarts it \
-                        (its running ops fail, and their laptops redo those jobs)", cap.ops));
-                    false
-                }
-                _ => {
-                    s.warn("daemon", &format!("the daemon still runs the old dat and doesn't answer this one: `dat worker setup {name} --restart` restarts it"));
-                    false
-                }
-            }
+            Some(match a {
+                Ok(Ok(cap)) => Daemon::Answered { version: cap.version, ops: cap.ops },
+                _ => Daemon::Silent,
+            })
         };
-        if idle {
-            match sh(w, &stop_daemon_script(&w.root), None, SHELL_TIMEOUT).await {
+        match daemon_plan(name, here, copied, asked.as_ref()) {
+            DaemonPlan::Keep => {}
+            DaemonPlan::Warn(why) => s.warn("daemon", &why),
+            DaemonPlan::Stop => match sh(w, &stop_daemon_script(&w.root), None, SHELL_TIMEOUT).await {
                 Ok(_) => s.ok("daemon", "stopped the old daemon"),
                 Err(e) => s.warn("daemon", &format!("couldn't stop the old daemon: {e:#}")),
-            }
+            },
         }
     }
     s.run("daemon", "connecting (this starts the daemon if it isn't running)");
@@ -539,7 +575,7 @@ pub async fn build_on(w: &Worker, ctx: &Context, emit: &(dyn Fn(&str) + Send + S
 
 /// Runs `cmd` (a `build_argv`) with `ctx.tar` on its stdin, passing its stdout lines to `emit`.
 /// It leads its own process group, killed when this is dropped or times out. A failure quotes
-/// the tail of its stderr, `secrets` redacted.
+/// the tail of its stderr. Both the lines and the tail have `secrets` redacted.
 pub async fn build_with(mut cmd: tokio::process::Command, ctx: &Context, secrets: &[String],
     emit: &(dyn Fn(&str) + Send + Sync)) -> Result<()> {
     use std::process::Stdio;
@@ -567,7 +603,9 @@ pub async fn build_with(mut cmd: tokio::process::Command, ctx: &Context, secrets
             }
             tail
         };
-        let (_, read, tail) = tokio::join!(send, crate::worker::images::pump(out, emit, &lines), tail);
+        // Build output lines lose the transport's secrets too, as the stderr tail does.
+        let redacted = |l: &str| emit(&secrets.iter().fold(l.to_string(), |l, s| crate::runner::redact(&l, s)));
+        let (_, read, tail) = tokio::join!(send, crate::worker::images::pump(out, &redacted, &lines), tail);
         if read.is_err() {
             let _ = child.0.start_kill();
         }
@@ -623,11 +661,28 @@ mod tests {
         assert!(context_for(&root, "ssp-app", bin.path()).is_err());
     }
 
+    /// What `dat` gets when a login shell (`sh` here) runs `remote`, the string ssh sends, with
+    /// HOME=/h and `dat` at `dat_rel` under it (a stub that prints its arguments).
+    fn remote_args(remote: &str, dat_rel: &str) -> String {
+        let tmp = tempfile::tempdir().unwrap();
+        let stub = tmp.path().join(dat_rel);
+        std::fs::create_dir_all(stub.parent().unwrap()).unwrap();
+        crate::worker::testing::write_script(&stub, "#!/bin/sh\nprintf '%s|' \"$@\"\n");
+        // `~` is /h in the script; the stub lives at <tmp>/<dat_rel>, reached through PATH or HOME.
+        let home = tmp.path().to_str().unwrap();
+        let out = std::process::Command::new("sh").arg("-c").arg(remote).env("HOME", home)
+            .env("PATH", format!("{home}:{}", std::env::var("PATH").unwrap_or_default())).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).replace(home, "/h")
+    }
+
     #[test]
     fn setup_builds_through_the_owners_shell() {
         let w: crate::profile::Worker = serde_yaml::from_str("{ssh: 'mrc@desk:2222', root: ~/w}").unwrap();
         let a = build_argv(&w, "dat/box", "0123456789abcdef").unwrap();
-        assert_eq!(a.last().unwrap(), "'dat' --root ~/w worker setup-image 'dat/box' '0123456789abcdef'", "the tilde expands there");
+        // ssh's login shell gets `sh -c <script>`; the inner sh expands the tilde.
+        assert_eq!(a.last().unwrap(), "sh -c ''\\''dat'\\'' --root ~/w worker setup-image '\\''dat/box'\\'' '\\''0123456789abcdef'\\'''");
+        assert_eq!(remote_args(a.last().unwrap(), "dat"), "--root|/h/w|worker|setup-image|dat/box|0123456789abcdef|", "the tilde expands there");
         assert_eq!(a[..a.len() - 1], ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-p", "2222", "--", "mrc@desk"]);
         let lo: crate::profile::Worker = serde_yaml::from_str("{root: /tmp/w, command: [/x/dat, worker, rpc, --root, /tmp/w]}").unwrap();
         assert_eq!(build_argv(&lo, "dat/egress", "0123456789abcdef").unwrap(),
@@ -659,7 +714,8 @@ mod tests {
         let got = std::sync::Mutex::new(Vec::new());
         let emit = |l: &str| got.lock().unwrap().push(l.to_string());
         build_with(cmd("0", &ctx.digest), &ctx, &[], &emit).await.unwrap();
-        assert_eq!(got.into_inner().unwrap(), ["#1 step one"]);
+        build_with(cmd("0", &ctx.digest), &ctx, &["step one".into()], &emit).await.unwrap();
+        assert_eq!(got.into_inner().unwrap(), ["#1 step one", "#1 <redacted>"], "build lines are redacted too");
         assert_eq!(std::fs::read(bin.join("ctx.tar")).unwrap(), ctx.tar, "the context reached docker build's stdin");
         let log = std::fs::read_to_string(bin.join("docker.log")).unwrap();
         assert!(log.contains(&format!("--label dat.setup={} ", ctx.digest)) && log.trim_end().ends_with("-t dat/agent-base -"), "{log}");
@@ -672,15 +728,15 @@ mod tests {
 
     fn probe(dat_path: Option<&str>, version: Option<&str>, arch: &str) -> Probe {
         Probe { os: "Linux".into(), arch: arch.into(), home: "/home/u".into(), dat_path: dat_path.map(String::from),
-            dat_version: version.map(String::from), root: Some("/home/u/dat-worker".into()), socket: false }
+            dat_version: version.map(String::from), root: Some("/home/u/dat-worker".into()), socket: false, home_real: Some("/home/u".into()) }
     }
 
     #[test]
-    fn the_probe_reads_seven_lines() {
-        let p = parse_probe("Linux\nx86_64\n/home/u\n/home/u/.local/bin/dat\ndat 0.1.0\n/home/u/dat-worker\nsocket\n").unwrap();
+    fn the_probe_reads_eight_lines() {
+        let p = parse_probe("Linux\nx86_64\n/home/u\n/home/u/.local/bin/dat\ndat 0.1.0\n/home/u/dat-worker\nsocket\n/home/u\n").unwrap();
         assert_eq!(p, Probe { socket: true, ..probe(Some("/home/u/.local/bin/dat"), Some("0.1.0"), "x86_64") });
-        let none = parse_probe("Linux\naarch64\n/home/u\n-\n-\n-\n-\n").unwrap();
-        assert_eq!((none.dat_path, none.dat_version, none.root, none.socket), (None, None, None, false));
+        let none = parse_probe("Linux\naarch64\n/home/u\n-\n-\n-\n-\n-\n").unwrap();
+        assert_eq!((none.dat_path, none.dat_version, none.root, none.socket, none.home_real), (None, None, None, false, None));
         assert!(parse_probe("Welcome!\nLinux\n").unwrap_err().to_string().contains("login shell"));
     }
 
@@ -699,6 +755,55 @@ mod tests {
         assert!(why.contains("aarch64") && why.contains("x86_64"), "{why}");
         let DatPlan::Refuse(why) = plan_dat(&Probe { home: String::new(), ..probe(None, None, "x86_64") }, "0.1.0", "x86_64", exe) else { panic!() };
         assert!(why.contains("$HOME"), "{why}");
+    }
+
+    #[test]
+    fn dat_in_local_bin_is_replaced_at_local_bin_dat_itself() {
+        let exe = "/laptop/dat";
+        // `/home` links to `/var/home`: `readlink -f` gives the resolved form.
+        let linked = Probe { home_real: Some("/var/home/u".into()), root: Some("/var/home/u/dat-worker".into()),
+            ..probe(Some("/var/home/u/.local/bin/dat"), Some("0.0.9"), "x86_64") };
+        assert_eq!(plan_dat(&linked, "0.1.0", "x86_64", exe), DatPlan::Copy("/home/u/.local/bin/dat".into()));
+        // ~/.local/bin/dat links to a versioned file: the link is replaced, its target kept.
+        assert_eq!(plan_dat(&probe(Some("/home/u/.local/bin/dat-0.0.9"), Some("0.0.9"), "x86_64"), "0.1.0", "x86_64", exe),
+            DatPlan::Copy("/home/u/.local/bin/dat".into()));
+        let DatPlan::Refuse(_) = plan_dat(&Probe { home_real: None, ..linked }, "0.1.0", "x86_64", exe) else {
+            panic!("without the resolved home, /var/home/u/.local/bin is not known to be ~/.local/bin")
+        };
+    }
+
+    #[test]
+    fn the_copy_replaces_a_link_not_its_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("dat-0.0.9"), b"old").unwrap();
+        std::os::unix::fs::symlink("dat-0.0.9", bin.join("dat")).unwrap();
+        let out = std::process::Command::new("sh").arg("-c").arg(copy_script(bin.join("dat").to_str().unwrap()))
+            .stdin(std::process::Stdio::piped()).spawn().and_then(|mut c| {
+                use std::io::Write;
+                c.stdin.take().unwrap().write_all(b"new")?;
+                c.wait_with_output()
+            }).unwrap();
+        assert!(out.status.success());
+        assert_eq!(std::fs::read(bin.join("dat-0.0.9")).unwrap(), b"old");
+        assert_eq!(std::fs::read(bin.join("dat")).unwrap(), b"new");
+        assert!(!std::fs::symlink_metadata(bin.join("dat")).unwrap().file_type().is_symlink());
+    }
+
+    #[test]
+    fn a_stale_daemon_restarts_even_when_dat_is_current() {
+        let at = |v: &str, ops| Daemon::Answered { version: v.into(), ops };
+        assert_eq!(daemon_plan("desk", "0.2.0", false, Some(&at("0.2.0", 0))), DaemonPlan::Keep, "a current daemon stays");
+        assert_eq!(daemon_plan("desk", "0.2.0", false, Some(&at("0.2.0", 3))), DaemonPlan::Keep);
+        // A package upgrade under a running daemon, or the run after a busy copy: no copy now.
+        assert_eq!(daemon_plan("desk", "0.2.0", false, Some(&at("0.1.0", 0))), DaemonPlan::Stop);
+        assert_eq!(daemon_plan("desk", "0.2.0", true, Some(&at("0.2.0", 0))), DaemonPlan::Stop, "it predates the copy");
+        let DaemonPlan::Warn(why) = daemon_plan("desk", "0.2.0", false, Some(&at("0.1.0", 2))) else { panic!() };
+        assert!(why.contains("dat 0.1.0") && why.contains("2 op(s)") && why.contains("`dat worker setup desk --restart`"), "{why}");
+        let DaemonPlan::Warn(why) = daemon_plan("desk", "0.2.0", false, Some(&Daemon::Silent)) else { panic!() };
+        assert!(why.contains("`dat worker setup desk --restart`"), "{why}");
+        assert_eq!(daemon_plan("desk", "0.2.0", false, None), DaemonPlan::Stop, "--restart always stops it");
     }
 
     #[test]
@@ -738,6 +843,7 @@ mod tests {
         assert_eq!(p.dat_version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
         assert_eq!(p.root.as_deref(), Some(std::fs::canonicalize(&root).unwrap().to_str().unwrap()));
         assert!(!p.socket);
+        assert_eq!(p.home_real, std::fs::canonicalize(std::env::var("HOME").unwrap()).ok().map(|h| h.display().to_string()));
     }
 
     #[test]
@@ -748,7 +854,10 @@ mod tests {
         assert_eq!(shell_path("~bob/dat"), "'~bob/dat'", "only the caller's own home");
         let w: crate::profile::Worker = serde_yaml::from_str("{root: ~/w, command: [ssh, u@h, ~/bin/dat, worker, rpc]}").unwrap();
         let a = build_argv(&w, "dat/box", "0123456789abcdef").unwrap();
-        assert_eq!(a, ["ssh", "u@h", "~/'bin/dat' --root ~/w worker setup-image 'dat/box' '0123456789abcdef'"]);
+        assert_eq!(a[..2], ["ssh", "u@h"]);
+        assert_eq!(a[2], format!("sh -c {}", crate::profile::login_quote("~/'bin/dat' --root ~/w worker setup-image 'dat/box' '0123456789abcdef'")));
+        // Through the extra quoting layer, the inner sh still expands both tildes.
+        assert_eq!(remote_args(&a[2], "bin/dat"), "--root|/h/w|worker|setup-image|dat/box|0123456789abcdef|");
         let out = std::process::Command::new("sh").arg("-c").arg(format!("printf %s {}", shell_path("~/a b/it's")))
             .env("HOME", "/h").output().unwrap();
         assert_eq!(out.stdout, b"/h/a b/it's");

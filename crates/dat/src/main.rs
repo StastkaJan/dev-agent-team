@@ -238,7 +238,7 @@ enum WorkerCmd {
         /// JSON lines: steps, build output, then {"done": true, "ok": …}.
         #[arg(long)]
         json: bool,
-        /// Restart the worker's daemon after updating dat, even with ops running there.
+        /// Restart the worker's daemon, even with ops running there and dat already current.
         #[arg(long)]
         restart: bool,
         /// Also install a systemd user unit for the daemon.

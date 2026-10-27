@@ -28,6 +28,11 @@ pub fn check_image_name(image: &str) -> Result<()> {
         && image.split('/').all(|p| !p.is_empty() && p != "." && p != "..")
         && image.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-/".contains(&b));
     ensure!(ok, "preload image {image:?} is not a local image name (lowercase letters, digits, `._-/`, no tag, at most {MAX_IMAGE_NAME} characters)");
+    // dat's own images (and their build locks, `data/worker/build/<image with _>.lock`) are
+    // setup's: a laptop's preload never tags or contends for them.
+    let lock = image.replace('/', "_");
+    ensure!(!super::status::SETUP_IMAGES.iter().any(|s| *s == image || s.replace('/', "_") == lock),
+        "preload image {image:?} is reserved for dat's own images ({}): rename it", super::status::SETUP_IMAGES.join(", "));
     Ok(())
 }
 
@@ -558,6 +563,18 @@ mod tests {
         }
         for (k, v) in [("A B", "x"), ("1A", "x"), ("--x", "y"), ("OK", "\0")] {
             assert!(check_entry(&built("app", "ctx", &[(k, v)])).is_err(), "{k:?}={v:?}");
+        }
+    }
+
+    #[test]
+    fn a_preload_never_takes_dats_own_image_names() {
+        for image in super::super::status::SETUP_IMAGES.iter().copied().chain(["dat_egress", "dat_box"]) {
+            let e = check_image_name(image).unwrap_err().to_string();
+            assert!(e.contains("reserved for dat's own images"), "{image}: {e}");
+            assert!(check_entry(&PreloadImage::Built { image: image.into(), context: "ctx".into(), build_args: Default::default() }).is_err(), "{image}");
+        }
+        for ok in ["dat/boxes", "team/dat/box", "dat-egress", "mydat/proxy"] {
+            assert!(check_image_name(ok).is_ok(), "{ok}");
         }
     }
 

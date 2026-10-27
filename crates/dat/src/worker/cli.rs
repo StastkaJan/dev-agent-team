@@ -102,7 +102,9 @@ fn connection_fix(name: &str, w: &Worker, e: &str) -> String {
         Some(t) => format!("{what}: `{cmd} {t}`"),
         None => format!("{what} (the worker's `command:` decides how)"),
     };
-    let fix = if e.contains("update dat on") { format!("`dat worker setup {name}`") }
+    let fix = if e.contains("update dat on") {
+            format!("`dat worker setup {name}`; an old daemon that doesn't answer stays until `dat worker setup {name} --restart` (its running ops fail)")
+        }
         else if w.command.is_some() && e.contains("can't start its transport") { "check the worker's `command:`: its program didn't start".into() }
         else if e.contains("Permission denied") { ssh("add this laptop's ssh key to the worker", "ssh-copy-id") }
         else if e.contains("Host key verification failed") { ssh("accept the worker's host key once", "ssh") }
@@ -128,7 +130,8 @@ pub async fn check_rows(root: &Path, p: &Profile, name: &str, w: &Worker, limit:
         Ok(Ok(mut cap)) => {
             let here = env!("CARGO_PKG_VERSION");
             rows.push(if cap.version == here { Check::ok("dat", format!("{} (protocol {})", cap.version, cap.protocol)) }
-                else { Check::warn("dat", format!("{} on the worker, {here} here: `dat worker setup {name}` updates it", cap.version)) });
+                else { Check::warn("dat", format!("{} on the worker, {here} here: `dat worker setup {name}` updates it and restarts an idle daemon \
+                    (`dat worker setup {name} --restart` also stops running ops)", cap.version)) });
             rows.append(&mut cap.checks);
             cap.repos.extend(own);
             for (repo, r) in &cap.repos {

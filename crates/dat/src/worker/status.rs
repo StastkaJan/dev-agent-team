@@ -201,12 +201,16 @@ pub fn tagged(image: &str) -> String {
     if image.contains('@') || last.contains(':') { image.to_string() } else { format!("{image}:latest") }
 }
 
+/// An agent or gate image name a status question may carry.
+fn image_name_ok(i: &str) -> bool {
+    !i.is_empty() && i.len() <= 256 && !i.starts_with('-') && !i.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 pub fn check_args(a: &StatusArgs) -> Result<()> {
     ensure!(a.repos.len() <= MAX_REPOS && a.agent_images.len() <= MAX_AGENT_IMAGES,
         "at most {MAX_REPOS} repositories and {MAX_AGENT_IMAGES} agent images");
     let image = |i: &str| -> Result<()> {
-        ensure!(!i.is_empty() && i.len() <= 256 && !i.starts_with('-') && !i.chars().any(|c| c.is_whitespace() || c.is_control()),
-            "{i:?} is not an image name");
+        ensure!(image_name_ok(i), "{i:?} is not an image name");
         Ok(())
     };
     for i in &a.agent_images {
@@ -506,9 +510,28 @@ pub fn laptop_needs(root: &Path, p: &Profile) -> (StatusArgs, BTreeMap<String, R
             open: st.network == NetworkMode::Open,
             plain: st.preload_images.iter().filter_map(|e| match e { PreloadImage::Plain(i) => Some(i.clone()), _ => None }).collect(),
         });
-        args.repos.push(RepoNeeds { name: name.clone(), image: stack.is_none().then(|| r.image.clone()), stack });
+        let gate = stack.is_none().then(|| r.image.clone());
+        if let Some(why) = unaskable(gate.as_deref(), stack.as_ref()) {
+            own.insert(name.clone(), Runnable { ok: false, why });
+            continue;
+        }
+        args.repos.push(RepoNeeds { name: name.clone(), image: gate, stack });
     }
     (args, own)
+}
+
+/// Why `check_args` on the worker would refuse a repository's images, which would refuse the
+/// whole question: `None` when it can be asked about.
+fn unaskable(gate: Option<&str>, stack: Option<&StackNeeds>) -> Option<String> {
+    if let Some(i) = gate.filter(|i| !image_name_ok(i)) {
+        return Some(format!("its image {i:?} is not an image name a worker takes"));
+    }
+    let plain = stack.map_or(&[][..], |s| &s.plain[..]);
+    if plain.len() > MAX_PLAIN {
+        return Some(format!("it has {} plain preload images; a worker checks at most {MAX_PLAIN}", plain.len()));
+    }
+    plain.iter().find_map(|i| crate::worker::images::check_image_name(i).err()
+        .map(|e| format!("{e:#}, so a worker can't take it: preload a local image (pull and tag it on the worker, or build it from a context)")))
 }
 
 /// One worker's status within `limit`: reachable once the handshake works, then its answer.
@@ -885,5 +908,23 @@ esac
         assert_eq!(args.repos.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["calc"]);
         assert_eq!(args.agent_images, ["dat/agent-base"], "no config/agents.yaml: the default image");
         assert!(!own["web"].ok && own["web"].why.contains("setup_host"));
+    }
+
+    #[test]
+    fn repos_a_worker_cannot_take_are_judged_on_the_laptop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let many: Vec<String> = (0..=MAX_PLAIN).map(|i| format!("p{i}")).collect();
+        crate::profile::test_bundle(tmp.path(), "{}\n", &format!(
+            "calc: {{vcs: local, source: /x}}\n\
+             reg: {{vcs: local, source: /y, stack: {{dockerfile: Dockerfile, preload_images: [redis, 'registry.local:5000/team/redis']}}}}\n\
+             many: {{vcs: local, source: /z, stack: {{dockerfile: Dockerfile, preload_images: [{}]}}}}\n\
+             odd: {{vcs: local, source: /o, image: 'node 20'}}\n", many.join(", ")));
+        let p = crate::profile::load(tmp.path(), "t").unwrap();
+        let (args, own) = laptop_needs(tmp.path(), &p);
+        assert_eq!(args.repos.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["calc"]);
+        check_args(&args).expect("the worker takes the rest of the question");
+        assert!(!own["reg"].ok && own["reg"].why.contains("registry.local:5000/team/redis"), "{:?}", own["reg"]);
+        assert!(!own["many"].ok && own["many"].why.contains("33 plain preload images"), "{:?}", own["many"]);
+        assert!(!own["odd"].ok && own["odd"].why.contains("node 20"), "{:?}", own["odd"]);
     }
 }

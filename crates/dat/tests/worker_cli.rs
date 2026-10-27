@@ -204,6 +204,30 @@ fn status_and_check_reach_a_loopback_worker() {
 }
 
 #[test]
+fn a_repo_the_worker_cannot_take_leaves_status_for_the_others() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = fake_docker_path(tmp.path());
+    let w = tmp.path().join("worker");
+    let _stop = StopDaemon(&w);
+    let l = loopback(tmp.path(), &w);
+    let many: Vec<String> = (0..33).map(|i| format!("p{i}")).collect();
+    std::fs::write(l.join("config/local/t/repos.yaml"), format!(
+        "calc: {{vcs: local, source: /x}}\n\
+         reg: {{vcs: local, source: /y, stack: {{dockerfile: Dockerfile, preload_images: ['registry.local:5000/team/redis']}}}}\n\
+         many: {{vcs: local, source: /z, stack: {{dockerfile: Dockerfile, preload_images: [{}]}}}}\n", many.join(", "))).unwrap();
+    let out = dat(&l, &path).env_remove("DAT_PROFILE").args(["worker", "status", "--json"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(v[0]["error"].is_null(), "{v}");
+    let repos = &v[0]["capacity"]["repos"];
+    assert!(repos["calc"].is_object(), "the worker judged calc: {v}");
+    assert_eq!((repos["reg"]["ok"].clone(), repos["many"]["ok"].clone()), (serde_json::json!(false), serde_json::json!(false)), "{v}");
+    let check = dat(&l, &path).env_remove("DAT_PROFILE").args(["worker", "check", "--json", "loop"]).output().unwrap();
+    let c: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
+    assert!(c["checks"].as_array().unwrap().iter().any(|r| r["name"] == "Repo calc"), "{c}");
+}
+
+#[test]
 fn worker_add_drain_rm_keep_the_rest_of_the_file() {
     let tmp = tempfile::tempdir().unwrap();
     let path = fake_docker_path(tmp.path());
@@ -300,6 +324,35 @@ fn setup_reaches_a_loopback_worker_and_says_what_it_cannot_fix() {
     assert_eq!(last("systemd")["state"], "info", "{text}");
     assert_eq!(lines.last().unwrap(), &serde_json::json!({"done": true, "ok": false}));
     assert!(w.join("data/worker/daemon.pid").exists(), "setup started the daemon");
+}
+
+#[test]
+fn setup_restart_restarts_a_current_daemon() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = fake_docker_path(tmp.path());
+    let w = tmp.path().join("worker");
+    let _stop = StopDaemon(&w);
+    let l = loopback(tmp.path(), &w);
+    let setup = |extra: &[&str]| -> Vec<serde_json::Value> {
+        let out = dat(&l, &path).env_remove("DAT_PROFILE").args(["worker", "setup", "--json"]).args(extra).arg("loop").output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    };
+    let pid = || std::fs::read_to_string(w.join("data/worker/daemon.pid")).unwrap().trim().to_string();
+    let stopped = |lines: &[serde_json::Value]| lines.iter().any(|v| v["step"] == "daemon" && v["detail"] == "stopped the old daemon");
+    let first = setup(&[]);
+    assert!(!stopped(&first), "no daemon ran: {first:?}");
+    let a = pid();
+    // dat is current on the worker (the loopback runs this very dat) and so is its daemon.
+    let again = setup(&[]);
+    assert!(!stopped(&again), "a current idle daemon stays: {again:?}");
+    assert_eq!(pid(), a);
+    let restarted = setup(&["--restart"]);
+    assert!(stopped(&restarted), "{restarted:?}");
+    let b = pid();
+    assert_ne!(a, b, "--restart restarts it although no dat was copied");
+    let alive = |p: &str| Command::new("kill").args(["-0", p]).stderr(Stdio::null()).status().unwrap().success();
+    assert!(!alive(&a) && alive(&b));
 }
 
 #[test]

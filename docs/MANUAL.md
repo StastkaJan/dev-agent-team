@@ -391,8 +391,9 @@ or use Settings → Workers in the app.
 2. It copies this laptop's `dat` to the worker when the versions differ. It copies only for
    the same CPU architecture, and only to `~/.local/bin/dat` or into the worker root. A `dat`
    anywhere else stays as it is, and setup tells you what to install.
-3. It starts the worker's daemon. After updating `dat` it restarts the old daemon, but only
-   when no ops are running there; `--restart` restarts it regardless.
+3. It starts the worker's daemon. A daemon still running another `dat` (setup just copied
+   one, or a package upgrade replaced it) or too old to answer is restarted, but only when
+   no ops are running there; `--restart` restarts it regardless, even when `dat` is current.
 4. It builds `dat/box`, `dat/egress`, `dat/proxy` and `dat/agent-base` on the worker from
    this laptop's `images/`. Each build context is piped over your own ssh login to the
    worker, never over the daemon's connection. Images that are already up to date (their
