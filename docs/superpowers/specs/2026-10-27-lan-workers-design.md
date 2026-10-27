@@ -344,6 +344,18 @@ These came up while writing Plan 1 against the current code.
   touches worker-owned boxes, the worker reaps only its own, and the test points the worker's
   allowlist dir at the shared proxy's.
 - **`dat stack ls` machine column** moves to Plan 4, together with `dat worker status`.
+- **Laptops sharing a worker are trusted to cooperate.** A laptop names itself in `hello`, and keys and
+  job ids go to whoever claims them first. So a laptop can lock another one out of names it doesn't
+  use, or claim to be another laptop. Laptops naming the same repo share its cache volumes. Laptops
+  choose `network` and `managed`.
+  - What the worker guarantees is the boundary between a laptop and the worker's **host**: no host
+    code execution, and no host file reads or writes outside its own data dirs.
+  - It does not guarantee isolation between laptops that act against each other. Give hostile
+    laptops separate workers, or separate worker roots.
+- **Agent-written processes in a box can't race the agent container's mounts.** The run's box is
+  paused while an agent container is created, then resumed. Every host git call on a worktree uses
+  the git dir pinned when the worktree was created, never the worktree's agent-writable `.git` file
+  (Task 5b).
 
 ## 12. Follow-ups
 - Moving the PR review track and chat to workers.
