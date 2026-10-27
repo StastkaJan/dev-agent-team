@@ -96,9 +96,22 @@ impl EventReader {
 
 fn write_atomic(path: &Path, text: &str) -> Result<()> {
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text)?;
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// Op ids and job ids become path components: 1-128 chars of `[A-Za-z0-9_-]`, no dots.
+fn valid_id(s: &str) -> bool {
+    (1..=128).contains(&s.len()) && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+fn mtime_secs(p: &Path) -> Option<i64> {
+    let t = std::fs::metadata(p).ok()?.modified().ok()?;
+    Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64)
 }
 
 impl OpStore {
@@ -109,21 +122,35 @@ impl OpStore {
     }
 
     fn path(&self, id: &str) -> Result<PathBuf> {
-        ensure!(crate::stack::valid_key(id), "invalid op id {id:?}");
+        ensure!(valid_id(id), "invalid op id {id:?}");
         Ok(self.dir.join(id))
     }
 
     /// False when `id` already exists: the caller answers with its state instead (dedupe).
+    /// The op dir appears under its final name complete, by a rename.
     pub fn create(&self, id: &str, meta: &Meta) -> Result<bool> {
         let p = self.path(id)?;
-        match std::fs::create_dir(&p) {
+        if let Some(job) = &meta.job {
+            ensure!(valid_id(job), "invalid job id {job:?}");
+        }
+        let _one = self.verdict.lock().unwrap();
+        if p.exists() {
+            return Ok(false);
+        }
+        let tmp = self.dir.join(format!(".tmp-{id}"));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir(&tmp).with_context(|| tmp.display().to_string())?;
+        write_atomic(&tmp.join("meta.json"), &serde_json::to_string(meta)?)?;
+        std::fs::write(tmp.join("events.jsonl"), "")?;
+        write_atomic(&tmp.join("status"), Status::Running.as_str())?;
+        match std::fs::rename(&tmp, &p) {
             Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+            Err(_) if p.exists() => {
+                let _ = std::fs::remove_dir_all(&tmp);
+                return Ok(false);
+            }
             Err(e) => return Err(e).with_context(|| p.display().to_string()),
         }
-        std::fs::write(p.join("meta.json"), serde_json::to_string(meta)?)?;
-        std::fs::write(p.join("events.jsonl"), "")?;
-        write_atomic(&p.join("status"), Status::Running.as_str())?;
         self.next.lock().unwrap().insert(id.into(), 0);
         Ok(true)
     }
@@ -141,21 +168,35 @@ impl OpStore {
         Ok(serde_json::from_str(&std::fs::read_to_string(self.path(id)?.join("meta.json"))?)?)
     }
 
+    /// Counts the newline-terminated events of an op's log; a torn last line (a crash in
+    /// the middle of a write) is cut off, so the next append starts on a clean line.
+    fn recover(&self, id: &str) -> Result<u64> {
+        let p = self.path(id)?.join("events.jsonl");
+        let bytes = std::fs::read(&p).unwrap_or_default();
+        let keep = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        if keep < bytes.len() {
+            let f = std::fs::OpenOptions::new().write(true).open(&p)?;
+            f.set_len(keep as u64)?;
+            f.sync_all()?;
+        }
+        Ok(bytes[..keep].iter().filter(|b| **b == b'\n').count() as u64)
+    }
+
     pub fn next_seq(&self, id: &str) -> Result<u64> {
         if let Some(n) = self.next.lock().unwrap().get(id) {
             return Ok(*n);
         }
-        let text = std::fs::read_to_string(self.path(id)?.join("events.jsonl")).unwrap_or_default();
-        Ok(text.lines().count() as u64)
+        self.recover(id)
     }
 
-    /// Appends one event and returns its seq.
+    /// Appends one event and returns its seq. An op with a verdict takes no more events.
     pub fn append(&self, id: &str, data: &Value) -> Result<u64> {
         let p = self.path(id)?.join("events.jsonl");
         let mut next = self.next.lock().unwrap();
+        ensure!(!self.status(id)?.is_some_and(Status::terminal), "op {id} is finished");
         let seq = match next.get(id) {
             Some(n) => *n,
-            None => std::fs::read_to_string(&p).unwrap_or_default().lines().count() as u64,
+            None => self.recover(id)?,
         };
         let mut f = std::fs::OpenOptions::new().append(true).open(&p).with_context(|| p.display().to_string())?;
         f.write_all(format!("{}\n", json!({"seq": seq, "data": data})).as_bytes())?;
@@ -196,9 +237,16 @@ impl OpStore {
         }))
     }
 
-    /// A client followed the op at `now` (unix seconds).
+    /// A client followed the op at `now` (unix seconds). A deleted op is not an error.
     pub fn touch(&self, id: &str, now: i64) -> Result<()> {
-        Ok(std::fs::write(self.path(id)?.join("followed"), now.to_string())?)
+        let p = self.path(id)?;
+        if !p.is_dir() {
+            return Ok(());
+        }
+        match write_atomic(&p.join("followed"), &now.to_string()) {
+            Err(_) if !p.is_dir() => Ok(()),
+            r => r,
+        }
     }
 
     fn ids(&self) -> Result<Vec<String>> {
@@ -206,42 +254,71 @@ impl OpStore {
             .flatten()
             .filter(|e| e.path().is_dir())
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|id| crate::stack::valid_key(id))
+            .filter(|id| valid_id(id))
             .collect();
         ids.sort();
         Ok(ids)
     }
 
     /// Daemon startup: ops still marked running died with the old process (spec §4.3).
+    /// An op dir without a readable meta is failed too, but not reported (no job to clean).
     pub fn fail_running(&self) -> Result<Vec<(String, Meta)>> {
         let mut failed = vec![];
         for id in self.ids()? {
             if self.status(&id)? == Some(Status::Running) {
                 self.finish(&id, &Err(crate::worker::RESTARTED.into()), Status::Failed)?;
-                failed.push((id.clone(), self.meta(&id)?));
+                if let Ok(meta) = self.meta(&id) {
+                    failed.push((id, meta));
+                }
             }
         }
         Ok(failed)
     }
 
-    /// Deletes op dirs older than `KEEP_SECS`; returns running ops nobody followed for
-    /// `ABANDON_AFTER_SECS`, for the daemon to cancel and mark abandoned.
+    /// Deletes finished op dirs older than `KEEP_SECS` (and the job dir no remaining op
+    /// uses); returns running ops nobody followed for `ABANDON_AFTER_SECS`, or older than
+    /// `KEEP_SECS`, for the daemon to cancel and mark abandoned. Running ops are never deleted.
     pub fn cleanup(&self, now: i64) -> Result<Vec<String>> {
         let mut abandoned = vec![];
+        let mut deleted_jobs: Vec<String> = vec![];
+        let mut kept_jobs: Vec<String> = vec![];
         for id in self.ids()? {
-            let Ok(meta) = self.meta(&id) else { continue };
-            if now - meta.created > KEEP_SECS {
-                let _ = std::fs::remove_dir_all(self.path(&id)?);
-                if let Some(job) = meta.job.filter(|j| crate::stack::valid_key(j)) {
-                    let _ = std::fs::remove_dir_all(self.root.join("data/jobs").join(job));
+            let p = self.path(&id)?;
+            let status = self.status(&id)?.unwrap_or(Status::Running);
+            let Ok(meta) = self.meta(&id) else {
+                // No readable meta: age by the dir's mtime.
+                if mtime_secs(&p).is_some_and(|m| now - m > KEEP_SECS) {
+                    let _ = std::fs::remove_dir_all(&p);
                 }
                 continue;
+            };
+            let job = meta.job.clone().filter(|j| valid_id(j));
+            if status.terminal() && now - meta.created > KEEP_SECS {
+                let _ = std::fs::remove_dir_all(&p);
+                deleted_jobs.extend(job);
+                continue;
             }
-            let followed = std::fs::read_to_string(self.path(&id)?.join("followed")).ok()
-                .and_then(|s| s.trim().parse::<i64>().ok())
-                .unwrap_or(meta.created);
-            if self.status(&id)? == Some(Status::Running) && now - followed > ABANDON_AFTER_SECS {
-                abandoned.push(id);
+            kept_jobs.extend(job);
+            if status == Status::Running {
+                let followed = std::fs::read_to_string(p.join("followed")).ok()
+                    .and_then(|s| s.trim().parse::<i64>().ok())
+                    .unwrap_or(meta.created);
+                if now - followed > ABANDON_AFTER_SECS || now - meta.created > KEEP_SECS {
+                    abandoned.push(id);
+                }
+            }
+        }
+        for job in deleted_jobs.iter().filter(|j| !kept_jobs.contains(j)) {
+            let _ = std::fs::remove_dir_all(self.root.join("data/jobs").join(job));
+        }
+        // Half-created ops from a crash.
+        if let Ok(rd) = std::fs::read_dir(&self.dir) {
+            for e in rd.flatten() {
+                let stale = e.file_name().to_string_lossy().starts_with(".tmp-")
+                    && mtime_secs(&e.path()).is_some_and(|m| now - m > 3600);
+                if stale {
+                    let _ = std::fs::remove_dir_all(e.path());
+                }
             }
         }
         Ok(abandoned)
@@ -314,20 +391,74 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_abandons_unfollowed_ops_and_deletes_old_ones() {
+    fn cleanup_abandons_unfollowed_ops_and_deletes_old_finished_ones() {
         let tmp = tempfile::tempdir().unwrap();
         let s = OpStore::new(tmp.path()).unwrap();
         let now = 10_000_000;
+        let job_dir = tmp.path().join("data/jobs/K-1-lead-ab");
+        std::fs::create_dir_all(&job_dir).unwrap();
         s.create("old", &meta(now - KEEP_SECS - 1)).unwrap();
-        std::fs::create_dir_all(tmp.path().join("data/jobs/K-1-lead-ab")).unwrap();
+        s.finish("old", &Ok(json!(null)), Status::Done).unwrap();
         s.create("stale", &meta(now - ABANDON_AFTER_SECS - 1)).unwrap();
         s.create("watched", &meta(now - ABANDON_AFTER_SECS - 1)).unwrap();
         s.touch("watched", now - 60).unwrap();
         s.create("fresh", &meta(now)).unwrap();
-        assert_eq!(s.cleanup(now).unwrap(), ["stale"]);
-        assert_eq!(s.status("old").unwrap(), None, "op dirs older than 7 days are deleted");
-        assert!(!tmp.path().join("data/jobs/K-1-lead-ab").exists(), "with the job dir of their transcript");
+        // Old but still running (and followed): never deleted; shares the job id with "old".
+        s.create("ancient", &meta(now - KEEP_SECS - 1)).unwrap();
+        s.touch("ancient", now - 60).unwrap();
+        assert_eq!(s.cleanup(now).unwrap(), ["ancient", "stale"]);
+        assert_eq!(s.status("old").unwrap(), None, "finished op dirs older than 7 days are deleted");
+        assert_eq!(s.status("ancient").unwrap(), Some(Status::Running));
+        assert!(job_dir.exists(), "a remaining op still uses the job dir");
         assert_eq!(s.status("watched").unwrap(), Some(Status::Running));
+        for id in ["ancient", "stale", "watched", "fresh"] {
+            s.finish(id, &Err("x".into()), Status::Abandoned).unwrap();
+        }
+        s.cleanup(now + KEEP_SECS + 10).unwrap();
+        assert!(!job_dir.exists(), "the job dir goes with its last op");
+    }
+
+    #[test]
+    fn a_job_id_cannot_point_outside_data_jobs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = OpStore::new(tmp.path()).unwrap();
+        let mut m = meta(0);
+        m.job = Some(".".into());
+        assert!(s.create("a1", &m).is_err());
+    }
+
+    #[test]
+    fn a_torn_tail_is_cut_and_finished_ops_take_no_events() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = OpStore::new(tmp.path()).unwrap();
+        s.create("a1", &meta(0)).unwrap();
+        s.append("a1", &json!(0)).unwrap();
+        s.append("a1", &json!(1)).unwrap();
+        let events = tmp.path().join("data/worker/ops/a1/events.jsonl");
+        use std::io::Write;
+        write!(std::fs::OpenOptions::new().append(true).open(&events).unwrap(), "{{\"seq\":2,\"da").unwrap();
+        let s2 = OpStore::new(tmp.path()).unwrap();
+        assert_eq!(s2.next_seq("a1").unwrap(), 2);
+        assert_eq!(s2.append("a1", &json!(2)).unwrap(), 2);
+        let got = s2.reader("a1").unwrap().read_new().unwrap();
+        assert_eq!(got.iter().map(|(q, _)| *q).collect::<Vec<_>>(), [0, 1, 2]);
+        s2.finish("a1", &Ok(json!(null)), Status::Done).unwrap();
+        assert!(s2.append("a1", &json!(3)).is_err());
+    }
+
+    #[test]
+    fn half_created_and_meta_less_dirs_are_tolerated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = OpStore::new(tmp.path()).unwrap();
+        let ops = tmp.path().join("data/worker/ops");
+        std::fs::create_dir_all(ops.join("broken")).unwrap();
+        std::fs::create_dir_all(ops.join(".tmp-x")).unwrap();
+        assert!(s.fail_running().unwrap().is_empty());
+        assert_eq!(s.status("broken").unwrap(), Some(Status::Failed));
+        assert!(s.cleanup(4_000_000_000).unwrap().is_empty());
+        assert!(!ops.join("broken").exists());
+        assert!(!ops.join(".tmp-x").exists());
+        s.touch("gone", 1).unwrap();
     }
 
     #[test]
@@ -336,5 +467,8 @@ mod tests {
         let s = OpStore::new(tmp.path()).unwrap();
         assert!(s.create("../escape", &meta(0)).is_err());
         assert!(s.create("a/b", &meta(0)).is_err());
+        for bad in [".", "..", ""] {
+            assert!(s.create(bad, &meta(0)).is_err(), "{bad:?}");
+        }
     }
 }
