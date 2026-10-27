@@ -293,10 +293,10 @@ pub async fn ensure_gateway(root: &Path, cfg: &GatewayConfig) -> Result<()> {
     Ok(())
 }
 
-/// Request timeout: 10 s for /reload and /healthz. Prefetch runs upstream calls (up to ~50 s each),
+/// Request timeout: 10 s for /reload and /healthz, 60 s for the OAuth token exchange. Prefetch runs upstream calls (up to ~50 s each),
 /// so it gets a flat 300 s.
 fn call_timeout(path: &str) -> std::time::Duration {
-    std::time::Duration::from_secs(if path.starts_with("/prefetch/") { 300 } else { 10 })
+    std::time::Duration::from_secs(if path.starts_with("/prefetch/") { 300 } else if path.starts_with("/oauth/") { 60 } else { 10 })
 }
 
 async fn host_call(root: &Path, method: reqwest::Method, path: &str, body: Option<serde_json::Value>) -> Result<serde_json::Value> {
@@ -344,9 +344,69 @@ pub async fn prefetch(root: &Path, cfg: &GatewayConfig, set: &str, job: &str, ro
     host_call(root, reqwest::Method::POST, &format!("/prefetch/{set}"), Some(serde_json::json!({"job": job, "role": role}))).await
 }
 
+/// Parses `GET /cb?code=..&state=..` from the first request line of the OAuth redirect.
+pub fn parse_callback(head: &str) -> Option<(String, String)> {
+    let path = head.lines().next()?.split(' ').nth(1)?;
+    let q = path.strip_prefix("/cb?")?;
+    let get = |k: &str| q.split('&').find_map(|kv| kv.strip_prefix(&format!("{k}="))).map(pct_decode);
+    Some((get("code")?, get("state")?))
+}
+
+fn pct_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) { out.push(v); i += 3; continue; }
+        }
+        out.push(if b[i] == b'+' { b' ' } else { b[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Starts an OAuth login: returns the origins to confirm, the authorize URL and the loopback listener.
+pub async fn login_start(root: &Path, server: &str) -> Result<(Vec<String>, String, tokio::net::TcpListener)> {
+    let cfg = load(root, &crate::profile::active_name(root))?;
+    ensure_gateway(root, &cfg).await?;
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let redirect = format!("http://127.0.0.1:{}/cb", l.local_addr()?.port());
+    let v = host_call(root, reqwest::Method::POST, &format!("/oauth/{server}/start"), Some(serde_json::json!({"redirect_uri": redirect}))).await?;
+    Ok((serde_json::from_value(v["origins"].clone())?, v["authorize_url"].as_str().unwrap_or_default().into(), l))
+}
+
+/// Waits for the browser callback (5 min) and completes the exchange with the confirmed origins.
+pub async fn login_finish(root: &Path, server: &str, l: tokio::net::TcpListener, accepted: Vec<String>) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use anyhow::Context;
+    let (code, state) = tokio::time::timeout(std::time::Duration::from_secs(300), async {
+        loop {
+            let (mut s, _) = l.accept().await?;
+            let mut buf = vec![0u8; 8192];
+            let n = s.read(&mut buf).await?;
+            if let Some(cs) = parse_callback(&String::from_utf8_lossy(&buf[..n])) {
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<p>Logged in. You can close this tab.</p>").await?;
+                return anyhow::Ok(cs);
+            }
+            s.write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n").await?;
+        }
+    }).await.context("no browser callback within 5 minutes")??;
+    host_call(root, reqwest::Method::POST, &format!("/oauth/{server}/finish"),
+        Some(serde_json::json!({"code": code, "state": state, "accepted_origins": accepted}))).await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_callback() {
+        assert_eq!(parse_callback("GET /cb?code=abc&state=x%2Fy HTTP/1.1\r\n"), Some(("abc".into(), "x/y".into())));
+        assert_eq!(parse_callback("GET /other HTTP/1.1\r\n"), None);
+        assert_eq!(parse_callback("GET /cb?code=a%2&state=s HTTP/1.1\r\n"), Some(("a%2".into(), "s".into())));
+    }
 
     fn cfg() -> GatewayConfig {
         serde_yaml::from_str("servers:\n  loki:\n    url: http://x\n    auth: {bearer: MCP_LOKI_TOKEN}\n    tools: {q: {}, l: {}}\nprefetch:\n  snap: [{as: a, server: loki, tool: q}]").unwrap()

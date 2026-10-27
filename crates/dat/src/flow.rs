@@ -722,7 +722,7 @@ impl App {
             match st {
                 "ok" => { self.db(|c| { db::inbox_close(c, &k, "mcp_down")?; db::inbox_close(c, &k, "mcp_login") })?; }
                 "needs_login" => self.db(|c| db::inbox_once(c, &k, "mcp_login", &format!("Re-authorize {s}"),
-                    &json!({"how": format!("run `dat mcp login {s}` (or Settings -> MCP)")})))?,
+                    &json!({"reason": format!("run `dat mcp login {s}` (or Settings → MCP)")})))?,
                 _ => self.db(|c| db::inbox_once(c, &k, "mcp_down", &format!("MCP server {s} unavailable"), &json!({"reason": st})))?,
             }
         }

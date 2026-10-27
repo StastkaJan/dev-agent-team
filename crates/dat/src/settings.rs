@@ -932,6 +932,16 @@ pub fn doctor(root: &Path) -> Result<Vec<Value>> {
         ("dat/agent-base".to_string(), format!("docker build -t dat/agent-base {}", at("images/agent-base"))),
         ("dat/proxy".into(), proxy),
     ].into();
+    let agents = config::load_agents(root).unwrap_or_default();
+    let uses_mcp = agents.values().any(|a| !a.mcp.is_empty() || a.prefetch.is_some());
+    if uses_mcp {
+        let mcp_image = if root.join("Cargo.toml").is_file() {
+            format!("docker build -f {} -t dat/mcp {}", at("images/mcp/Dockerfile"), root.display())
+        } else {
+            format!("docker build -f {} -t dat/mcp {}", at("images/mcp/prebuilt.Dockerfile"), at("images/mcp"))
+        };
+        images.insert(("dat/mcp".into(), mcp_image));
+    }
     for repo in p.repos.values().filter(|r| r.image != "dat/agent-base") {
         images.insert((repo.image.clone(), "build or pull it (repo `image:` in the profile)".into()));
     }
@@ -983,6 +993,23 @@ pub fn doctor(root: &Path) -> Result<Vec<Value>> {
     for (name, _) in p.repos.iter().filter(|(_, r)| r.stack.is_none() && r.commands.setup_host.is_some()) {
         out.push(warn(&format!("setup_host ({name})"),
             "setup_host runs on the host in the agent-edited worktree; prefer setup (runs in a container)".into()));
+    }
+    if uses_mcp {
+        let mcp_cfg = crate::mcp::load(root, &name)?;
+        let problems = crate::mcp::validate(&mcp_cfg, &config::secrets(root)?);
+        // config/agents.yaml is global; a profile without MCP servers never runs MCP roles.
+        let roles: Vec<String> = if mcp_cfg.servers.is_empty() { vec![] } else {
+            agents.values().filter_map(|a| crate::mcp::resolve_tools(&mcp_cfg, a).err().map(|e| e.to_string())).collect()
+        };
+        let all: Vec<String> = problems.into_iter().chain(roles).collect();
+        out.push(if all.is_empty() { ok("MCP config", "ok".into()) } else { fail("MCP config", all.join("; ")) });
+        for (s, sc) in &mcp_cfg.servers {
+            if matches!(sc.auth, dat_core::mcp::Auth::Oauth(_)) {
+                let label = format!("MCP {s}");
+                out.push(if root.join(format!("data/mcp/oauth/{s}.json")).exists() { ok(&label, "logged in".into()) }
+                    else { fail(&label, format!("run `dat mcp login {s}`")) });
+            }
+        }
     }
     let creds = config::load_credentials(root)?;
     let usable = creds.iter().filter(|c| c.token(root).is_ok()).count();

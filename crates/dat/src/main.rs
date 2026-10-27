@@ -164,6 +164,11 @@ enum Cmd {
         #[arg(long)]
         providers: bool,
     },
+    /// MCP gateway: upstream login and status.
+    Mcp {
+        #[command(subcommand)]
+        cmd: McpCmd,
+    },
     /// Open items waiting for you.
     Inbox,
     /// Answer an inbox item: `approve`, `retry`, `stop`, or free text.
@@ -266,6 +271,22 @@ enum WorkerCmd {
     /// Starts a worker's daemon if it isn't running.
     Status {
         names: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum McpCmd {
+    /// Authorize an OAuth upstream (opens the browser).
+    Login {
+        server: String,
+        /// Skip the confirmation when the discovered origins match exactly.
+        #[arg(long, value_delimiter = ',')]
+        yes_origins: Option<Vec<String>>,
+    },
+    /// Health and login state per upstream.
+    Status {
         #[arg(long)]
         json: bool,
     },
@@ -601,6 +622,39 @@ async fn main() -> Result<()> {
                 }).await?;
                 out["type"] = "done".into();
                 println!("{out}");
+            }
+        }
+        Cmd::Mcp { cmd: McpCmd::Login { server, yes_origins } } => {
+            let (origins, url, l) = mcp::login_start(&root, &server).await?;
+            println!("{server} will be allowed to send you to these origins:");
+            for o in &origins { println!("  {o}"); }
+            let mut want = yes_origins.unwrap_or_default();
+            want.sort();
+            let mut have = origins.clone();
+            have.sort();
+            if want != have {
+                eprint!("Trust these origins for {server}? [y/N] ");
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line)?;
+                if !line.trim().eq_ignore_ascii_case("y") { bail!("login cancelled"); }
+            }
+            for opener in ["xdg-open", "open"] {
+                if std::process::Command::new(opener).arg(&url).stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()) { break; }
+            }
+            println!("Open this URL if the browser did not start:\n{url}");
+            mcp::login_finish(&root, &server, l, origins).await?;
+            db::inbox_close(&conn, &format!("mcp:{server}"), "mcp_login")?;
+            println!("{server}: logged in");
+        }
+        Cmd::Mcp { cmd: McpCmd::Status { json } } => {
+            let health = mcp::health(&root).await?;
+            let pending = mcp::restart_pending(&root).is_some();
+            if json {
+                println!("{}", json!({"servers": health, "restart_pending": pending}));
+            } else {
+                for (s, st) in &health { println!("{s:<24} {st}"); }
+                if pending { println!("restart pending (new image)"); }
             }
         }
         Cmd::Inbox => {
