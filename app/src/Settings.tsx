@@ -225,7 +225,8 @@ export default function Settings() {
         <div className="settings-row"><button onClick={() => patch({ repos: [...data.repos, { name: "", vcs: "github", workspace: "", project: "", api_url: "", source: null, base: "" }] })}>Add repository</button></div>
         {data.repos.some((r) => r.vcs === "gitlab") && <p className="muted">GitLab “Request changes” removes your approval and posts a note. It does not set a blocking review verdict.</p>}
       </section>}
-      {section === "workers" && <Workers />}
+      {/* Always mounted: unsaved worker edits and a running setup survive a tab switch. */}
+      <div hidden={section !== "workers"}><Workers active={section === "workers"} /></div>
     </fieldset>
   </div>;
 }

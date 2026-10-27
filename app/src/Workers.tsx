@@ -40,7 +40,9 @@ function StatusCell({ s }: { s?: WorkerStatus }) {
   </div>;
 }
 
-export default function Workers() {
+/** Stays mounted while Settings shows other tabs (`active` false), so edits and a running
+ * setup survive a tab switch; status polls only while it is shown. */
+export default function Workers({ active }: { active: boolean }) {
   const [data, setData] = useState<WorkersData | null>(null);
   const [rows, setRows] = useState<WorkerRow[]>([]);
   const [dirty, setDirty] = useState(false);
@@ -51,6 +53,7 @@ export default function Workers() {
   const [checks, setChecks] = useState<Record<string, CheckReport | string | null>>({});
   const [setup, setSetup] = useState<{ name: string; lines: SetupLine[]; done: boolean; ok?: boolean } | null>(null);
   const polling = useRef(false);
+  const pending = useRef(false);
   const dirtyRef = useRef(false);
   dirtyRef.current = dirty;
 
@@ -60,18 +63,30 @@ export default function Workers() {
       setData(d); setRows(d.workers); setDirty(false); setError(null);
     } catch (e) { setError(String(e)); }
   }, []);
+  // A refresh asked for while a poll is in flight runs once that poll ends, so a just-saved
+  // worker doesn't wait for the next tick.
   const refresh = useCallback(async () => {
-    if (polling.current) return;
+    if (polling.current) { pending.current = true; return; }
     polling.current = true;
     try {
-      const all = await invoke<WorkerStatus[]>("worker_status");
-      setStatus(Object.fromEntries(all.map((s) => [s.name, s])));
-    } catch (e) { setError(String(e)); }
-    finally { polling.current = false; }
+      do {
+        pending.current = false;
+        try {
+          const all = await invoke<WorkerStatus[]>("worker_status");
+          setStatus(Object.fromEntries(all.map((s) => [s.name, s])));
+        } catch (e) { setError(String(e)); }
+      } while (pending.current);
+    } finally { polling.current = false; }
   }, []);
   useEffect(() => { load(); }, [load]);
-  // Live status while this tab is open; `dat worker status` bounds each worker to 15 s.
-  useEffect(() => { refresh(); const t = window.setInterval(refresh, 30_000); return () => window.clearInterval(t); }, [refresh]);
+  // Live status while this tab is shown (once on showing, then every 30 s); `dat worker status`
+  // bounds each worker to 15 s.
+  useEffect(() => {
+    if (!active) return;
+    refresh();
+    const t = window.setInterval(refresh, 30_000);
+    return () => window.clearInterval(t);
+  }, [active, refresh]);
   // Other tabs' saves rewrite the same file: take them in unless this form has edits.
   useEffect(() => {
     const reload = () => { if (!dirtyRef.current) load(); };
@@ -141,12 +156,12 @@ export default function Workers() {
         const report = checks[r.name];
         return <Fragment key={i}>
           <tr>
-            <td><input aria-label="Worker name" value={r.name} onChange={(e) => edit(i, { name: e.target.value })} /></td>
+            <td><input className="name" disabled={busy} aria-label="Worker name" value={r.name} onChange={(e) => edit(i, { name: e.target.value })} /></td>
             <td>{r.command
               ? <span className="muted" title={r.command.join(" ")}>custom <code>command:</code></span>
-              : <input aria-label="SSH target" placeholder="user@host[:port]" value={r.ssh ?? ""} onChange={(e) => edit(i, { ssh: e.target.value || null })} />}</td>
-            <td><input aria-label="Worker root" value={r.root} onChange={(e) => edit(i, { root: e.target.value })} /></td>
-            <td><input className="jobs" aria-label="Jobs at once" type="number" min={1} value={r.jobs} onChange={(e) => edit(i, { jobs: Number(e.target.value) })} /></td>
+              : <input className="ssh" disabled={busy} aria-label="SSH target" placeholder="user@host[:port]" value={r.ssh ?? ""} onChange={(e) => edit(i, { ssh: e.target.value || null })} />}</td>
+            <td><input className="root" disabled={busy} aria-label="Worker root" value={r.root} onChange={(e) => edit(i, { root: e.target.value })} /></td>
+            <td><input className="jobs" disabled={busy} aria-label="Jobs at once" type="number" min={1} value={r.jobs} onChange={(e) => edit(i, { jobs: Number(e.target.value) })} /></td>
             <td>{r.drain && <div className="settings-warning">Draining</div>}
               {saved(r.name) && !dirty ? <StatusCell s={status[r.name]} /> : <span className="muted">Save to see its status</span>}</td>
             <td><div className="settings-worker-actions">
@@ -154,7 +169,7 @@ export default function Workers() {
               <button disabled={dirty || !saved(r.name) || setupRunning} onClick={() => runSetup(r.name)}>Set up</button>
               <button disabled={dirty || busy || !saved(r.name)} onClick={() => save(rows.map((w, n) => n === i ? { ...w, drain: !w.drain } : w),
                 r.drain ? `${r.name} takes new runs again.` : `${r.name} is draining: no new runs; its runs finish.`)}>{r.drain ? "Undrain" : "Drain"}</button>
-              <button onClick={() => { setRows(rows.filter((_, n) => n !== i)); setDirty(true); }}>Remove</button>
+              <button disabled={busy} onClick={() => { setRows(rows.filter((_, n) => n !== i)); setDirty(true); }}>Remove</button>
             </div></td>
           </tr>
           {problems[i] && <tr><td colSpan={6} className="settings-field-error">{problems[i]}</td></tr>}
@@ -169,7 +184,7 @@ export default function Workers() {
       })}</tbody>
     </table>
     <div className="settings-row">
-      <button onClick={() => { setRows([...rows, blank()]); setDirty(true); }}>Add worker</button>
+      <button disabled={busy} onClick={() => { setRows([...rows, blank()]); setDirty(true); }}>Add worker</button>
       {dirty && <span className="muted">Save before testing or setting up a worker.</span>}
     </div>
     {setup && <div className="settings-worker-setup">

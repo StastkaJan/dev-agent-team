@@ -633,12 +633,28 @@ async fn worker_setup(name: String, on_event: tauri::ipc::Channel<Value>) -> Res
             let Ok(e) = serde_json::from_str::<Value>(&line) else { continue };
             if e["done"] == true { done = e; } else { let _ = on_event.send(e); }
         }
-        let ok = child.wait().map_err(|e| e.to_string())?.success();
+        let status = child.wait().map_err(|e| e.to_string())?;
         let err = drain.join().unwrap_or_default();
-        if ok && !done.is_null() { Ok(done) } else { Err(err.trim().trim_start_matches("Error: ").to_string()) }
+        if status.success() && !done.is_null() { Ok(done) } else { Err(setup_failure(&status.to_string(), &err)) }
     }).await.map_err(|e| e.to_string());
     RUNNING.lock().unwrap().retain(|x| x != &name);
     result?
+}
+
+/// Why a `dat worker setup` ended without its `done` line: the exit status and the end of
+/// dat's own stderr (at most 2 KiB).
+fn setup_failure(status: &str, stderr: &str) -> String {
+    let err = stderr.trim().trim_start_matches("Error: ");
+    let mut cut = err.len().saturating_sub(2048);
+    while !err.is_char_boundary(cut) { cut += 1; }
+    let tail = &err[cut..];
+    let mut msg = format!("dat worker setup ended without a result ({status})");
+    if !tail.is_empty() {
+        msg.push_str(": ");
+        if cut > 0 { msg.push('…'); }
+        msg.push_str(tail);
+    }
+    msg
 }
 
 /// Open config file: the active profile's local file in the system editor, made first if
@@ -1082,6 +1098,15 @@ mod tests {
         }
         assert!(local_profile_file(std::path::Path::new("/r"), "a/b").is_err());
         assert_eq!(local_profile_file(std::path::Path::new("/r"), "e2e").unwrap(), std::path::Path::new("/r/config/local/e2e/profile.yaml"));
+    }
+
+    #[test]
+    fn a_setup_without_a_result_says_why() {
+        assert_eq!(setup_failure("exit status: 1", ""), "dat worker setup ended without a result (exit status: 1)");
+        assert_eq!(setup_failure("exit status: 1", "Error: no such worker x\n"), "dat worker setup ended without a result (exit status: 1): no such worker x");
+        let long = format!("{}é{}", "a".repeat(10), "b".repeat(2047));
+        let m = setup_failure("signal: 9", &long);
+        assert!(m.ends_with(&"b".repeat(2047)) && m.contains(": …"), "{m}");
     }
 
     #[test]
