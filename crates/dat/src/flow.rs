@@ -375,7 +375,15 @@ impl App {
             let op = runner::random_key()?;
             let out = exec.agent_job(spec, &op, &mut |_: &str, sig: &Signal| pool::apply(&mut state, sig, db::now())).await;
             drop(reservation);
-            let out = out?;
+            let out = match out {
+                Ok(out) => out,
+                Err(e) => {
+                    // Close the job_started above, or the app shows a job that never ends.
+                    self.db(|c| db::event(c, Some(key), Some(&job_id), "job_finished", &json!({
+                        "role": role, "credential": cred_id, "error": format!("{e:#}"), "cost_usd": 0.0})))?;
+                    return Err(e);
+                }
+            };
             self.db(|c| {
                 db::save_cred_state(c, &state)?;
                 db::event(c, Some(key), Some(&job_id), "job_finished", &json!({

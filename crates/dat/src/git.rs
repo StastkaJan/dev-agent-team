@@ -215,14 +215,23 @@ pub fn valid_sha(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// A branch name git accepts and that can't pass for an option.
+/// A branch name git accepts and that can't pass for an option. Checked as `refs/heads/<name>`:
+/// `--branch` would expand `@{-N}` against the cwd's repository.
 pub fn check_branch(name: &str) -> Result<()> {
-    let ok = !name.starts_with('-')
-        && Command::new("git").args(["check-ref-format", "--branch", name]).output().is_ok_and(|o| o.status.success());
-    if !ok {
+    if !branch_ok(name, None) {
         bail!("invalid branch name {name:?}");
     }
     Ok(())
+}
+
+/// `check_branch`, with git run in `cwd` (tests pin that the result doesn't depend on it).
+fn branch_ok(name: &str, cwd: Option<&Path>) -> bool {
+    let mut cmd = Command::new("git");
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    !name.is_empty() && !name.starts_with('-') && !name.contains("@{")
+        && cmd.arg("check-ref-format").arg(format!("refs/heads/{name}")).output().is_ok_and(|o| o.status.success())
 }
 
 #[cfg(test)]
@@ -415,8 +424,22 @@ mod tests {
         assert!(valid_sha(&"a".repeat(40)) && valid_sha(&"0".repeat(64)));
         assert!(!valid_sha("main") && !valid_sha(&"A".repeat(40)) && !valid_sha("--output=/tmp/x"));
         assert!(check_branch("dat-K-1").is_ok() && check_branch("feature/x").is_ok());
-        for bad in ["-x", "a..b", "a b", "", "x.lock", "--output=/tmp/x"] {
+        for bad in ["-x", "a..b", "a b", "", "x.lock", "--output=/tmp/x", "@{-1}", "x@{-1}"] {
             assert!(check_branch(bad).is_err(), "{bad:?}");
+        }
+        // Again from inside a repository with a previous branch, where `--branch @{-1}` expands.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        init_repo(repo, "main");
+        std::fs::write(repo.join("f"), "1").unwrap();
+        commit_all(repo, "init").unwrap();
+        git(repo, &["checkout", "-q", "-b", "other"]).unwrap();
+        git(repo, &["checkout", "-q", "main"]).unwrap();
+        let expands = Command::new("git").current_dir(repo).args(["check-ref-format", "--branch", "@{-1}"]).output().unwrap();
+        assert!(expands.status.success(), "the hazard: --branch expands @{{-1}} inside a repo");
+        assert!(branch_ok("dat-K-1", Some(repo)));
+        for bad in ["@{-1}", "-x", "a..b", "a b", ""] {
+            assert!(!branch_ok(bad, Some(repo)), "{bad:?} inside a repo");
         }
     }
 }
