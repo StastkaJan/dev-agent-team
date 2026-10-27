@@ -386,6 +386,9 @@ pub struct RemoteExecutor {
     connecting: tokio::sync::Mutex<()>,
     /// When connecting first failed, since the last success: shared by every waiting caller.
     lost_since: Mutex<Option<Instant>>,
+    /// Tests: runs once, on a new connection, right before it becomes `current`.
+    #[cfg(test)]
+    before_publish: Mutex<Option<Box<dyn FnOnce(&RemoteExecutor) + Send>>>,
 }
 
 impl Drop for RemoteExecutor {
@@ -401,6 +404,8 @@ impl RemoteExecutor {
             relay_exe: std::env::current_exe()?, jobs: Semaphore::new(jobs.max(1)),
             current: Mutex::new(None), connecting: tokio::sync::Mutex::new(()),
             lost_since: Mutex::new(None),
+            #[cfg(test)]
+            before_publish: Mutex::new(None),
         })
     }
 
@@ -486,8 +491,14 @@ impl RemoteExecutor {
             match self.open().await {
                 Ok(c) => {
                     *self.lost_since.lock().unwrap() = None;
-                    self.resend_pending_cancels(&c);
+                    #[cfg(test)]
+                    if let Some(hook) = self.before_publish.lock().unwrap().take() {
+                        hook(self);
+                    }
+                    // Published first: a cancel recorded from here on finds the connection,
+                    // one recorded before is in the dir the resend reads.
                     *self.current.lock().unwrap() = Some(c.clone());
+                    self.resend_pending_cancels(&c);
                     return Ok(c);
                 }
                 Err(e) if e.downcast_ref::<VersionMismatch>().is_some() => return Err(e),
@@ -523,15 +534,24 @@ impl RemoteExecutor {
         let Ok(rt) = tokio::runtime::Handle::try_current() else { return }; // the next connect sends it
         let (c, op, pending, seq) = (c.clone(), op.to_string(), self.pending_dir().join(op), self.seq_file(op));
         rt.spawn(async move {
+            // The cancel itself waits for no follow permit; only its confirmation does.
+            if !c.send(Msg::Cancel { id: op.clone() }).await {
+                return;
+            }
             let Ok(_follow) = c.follows.acquire().await else { return };
             let mut rx = c.subscribe(&op);
             // Past every event: the follow answers with the op's result alone.
-            if c.send(Msg::Cancel { id: op.clone() }).await && c.send(Msg::Follow { id: op.clone(), from_seq: u64::MAX }).await {
+            if c.send(Msg::Follow { id: op.clone(), from_seq: u64::MAX }).await {
                 while let Some(m) = rx.recv().await {
-                    if matches!(m, Msg::Result { .. }) {
-                        let _ = std::fs::remove_file(&pending);
-                        let _ = std::fs::remove_file(&seq);
-                        break;
+                    match m {
+                        // Says nothing about the op: it stays pending for the next connect.
+                        Msg::Result { err: Some(e), .. } if e.starts_with("follow refused") => break,
+                        Msg::Result { .. } => {
+                            let _ = std::fs::remove_file(&pending);
+                            let _ = std::fs::remove_file(&seq);
+                            break;
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1019,6 +1039,72 @@ mod tests {
         assert_eq!(status_becomes(&d, "op-k", "cancelled").await, "cancelled");
         assert!(gone(&pending).await, "gone once the result came");
         assert!(!r.seq_file("op-k").exists());
+    }
+
+    #[tokio::test]
+    async fn a_cancel_recorded_while_connecting_goes_out_on_that_connection() {
+        let (laptop, _worker, d, r) = pair().await;
+        running(&r, &d, "op-p").await;
+        r.drop_connection();
+        // Lands after the new connection opened, before anyone can see it.
+        *r.before_publish.lock().unwrap() = Some(Box::new(|r: &RemoteExecutor| r.cancel_or_defer("op-p").unwrap()));
+        r.conn().await.unwrap();
+        assert_eq!(status_becomes(&d, "op-p", "cancelled").await, "cancelled", "not left for the next reconnect");
+        assert!(gone(&laptop.path().join("data/workers/w/pending-cancels/op-p")).await);
+    }
+
+    #[tokio::test]
+    async fn a_refused_follow_does_not_confirm_a_cancel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("busy.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let (seen_tx, mut seen) = mpsc::unbounded_channel::<Msg>();
+        tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut r = BufReader::new(r).lines();
+            r.next_line().await.unwrap();
+            proto::write_msg(&mut w, &Msg::Ok(json!({"version": proto::VERSION, "worker": "busy"}))).await.unwrap();
+            while let Ok(Some(l)) = r.next_line().await {
+                let m = proto::decode(&l).unwrap();
+                match &m {
+                    Msg::Follow { id, .. } => {
+                        let err = Some("follow refused: this connection already runs 64 follows".to_string());
+                        proto::write_msg(&mut w, &Msg::Result { id: id.clone(), ok: None, err }).await.unwrap();
+                    }
+                    Msg::Ping(n) => proto::write_msg(&mut w, &Msg::Pong(*n)).await.unwrap(),
+                    _ => {}
+                }
+                let _ = seen_tx.send(m);
+            }
+        });
+        let r = RemoteExecutor::new("busy", tmp.path(), Transport::Unix(sock), 1).unwrap().with_timing(fast());
+        r.conn().await.unwrap();
+        r.cancel_or_defer("op-r").unwrap();
+        let mut got = vec![];
+        while got.len() < 2 {
+            match tokio::time::timeout(Duration::from_secs(5), seen.recv()).await.unwrap().unwrap() {
+                m @ (Msg::Cancel { .. } | Msg::Follow { .. }) => got.push(m),
+                _ => {}
+            }
+        }
+        assert_eq!(got, [Msg::Cancel { id: "op-r".into() }, Msg::Follow { id: "op-r".into(), from_seq: u64::MAX }]);
+        tokio::time::sleep(Duration::from_millis(300)).await; // the refusal has arrived
+        assert!(r.pending_dir().join("op-r").exists(), "a refusal is no confirmation");
+    }
+
+    #[tokio::test]
+    async fn a_cancel_waits_for_no_follow_permit() {
+        let (laptop, _worker, d, r) = pair().await;
+        running(&r, &d, "op-f").await;
+        let c = r.conn().await.unwrap();
+        let held = c.follows.acquire_many(FOLLOWS as u32).await.unwrap();
+        r.cancel_or_defer("op-f").unwrap();
+        assert_eq!(status_becomes(&d, "op-f", "cancelled").await, "cancelled", "sent with every permit taken");
+        let pending = laptop.path().join("data/workers/w/pending-cancels/op-f");
+        assert!(pending.exists(), "confirming it needs a follow");
+        drop(held);
+        assert!(gone(&pending).await);
     }
 
     #[tokio::test]
