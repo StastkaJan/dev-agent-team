@@ -70,6 +70,7 @@ export default function IssueDetail({ issueKey, onBack }: { issueKey: string; on
         <dt>Repo</dt><dd>{ctx.repo ?? <span className="muted">not chosen</span>}</dd>
         <dt>Branch</dt><dd><code>{ctx.branch ?? "–"}</code></dd>
         <dt>Worktree</dt><dd><code>{ctx.worktree ?? "–"}</code></dd>
+        <dt>Machine</dt><dd>{ctx.worker ? <>worker <code>{ctx.worker}</code></> : "this laptop"}</dd>
         {d.prev_state && <><dt>Previous state</dt><dd>{d.prev_state}</dd></>}
         <dt>Started</dt><dd>{time(d.created_at)}</dd>
         <dt>Last change</dt><dd>{ago(d.updated_at)}</dd>

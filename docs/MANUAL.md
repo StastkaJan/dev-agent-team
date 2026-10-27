@@ -421,6 +421,24 @@ boxes:
 jobs_max: 2   # reported by `dat worker status`; enforced once runs are placed automatically
 ```
 
+### In the app
+
+Settings → Workers lists your workers. You can add, edit and remove them in place, and
+**Save workers** writes only the `workers:` block of your local file. If that file changed on
+disk since the tab loaded (an editor, or `dat worker add`), the save is refused with
+"changed outside the app — reload". **Open config file** opens the file itself, for anything
+the form doesn't cover.
+
+While the tab is open, each worker's status refreshes every 30 seconds: reachable (and the
+round trip), dat's version, Docker, Sysbox, boxes and jobs, and which repositories can run
+there. Each row has these actions:
+
+- **Test connection** runs `dat worker check` and shows its results under the row.
+- **Set up** runs `dat worker setup` and streams it into a panel.
+- **Drain** or **Undrain** saves the worker's `drain:` flag.
+
+The run detail shows each run's machine: this laptop, or a worker.
+
 ### Commands
 
 | Command | What it does |

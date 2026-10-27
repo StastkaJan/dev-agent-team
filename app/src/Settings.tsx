@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { Package } from "./Packages";
+import Workers from "./Workers";
 
 interface Repository {
   name: string; vcs: string; workspace: string; project: string;
@@ -106,10 +107,10 @@ export default function Settings() {
   return <div className="settings">
     <div className="toolbar">
       <div><h2>Settings</h2><span className="muted">Workspace: {data.profile}</span></div>
-      <button className="primary" disabled={busy || !dirty} onClick={save}>{busy ? "Working…" : dirty ? "Save changes" : "Saved"}</button>
+      {section !== "workers" && <button className="primary" disabled={busy || !dirty} onClick={save}>{busy ? "Working…" : dirty ? "Save changes" : "Saved"}</button>}
     </div>
     <div className="settings-tabs" role="tablist" aria-label="Settings sections">
-      {[["workspace", "Workspace"], ["packages", "Packages"], ["secrets", "Secrets"], ["repositories", "Repositories"]].map(([id, label]) =>
+      {[["workspace", "Workspace"], ["packages", "Packages"], ["secrets", "Secrets"], ["repositories", "Repositories"], ["workers", "Workers"]].map(([id, label]) =>
         <button key={id} role="tab" aria-selected={section === id} className={section === id ? "on" : ""} onClick={() => setSection(id)}>{label}</button>)}
     </div>
     {error && <div role="alert" className="error">{error}</div>}
@@ -224,6 +225,7 @@ export default function Settings() {
         <div className="settings-row"><button onClick={() => patch({ repos: [...data.repos, { name: "", vcs: "github", workspace: "", project: "", api_url: "", source: null, base: "" }] })}>Add repository</button></div>
         {data.repos.some((r) => r.vcs === "gitlab") && <p className="muted">GitLab “Request changes” removes your approval and posts a note. It does not set a blocking review verdict.</p>}
       </section>}
+      {section === "workers" && <Workers />}
     </fieldset>
   </div>;
 }
