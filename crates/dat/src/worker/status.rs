@@ -464,8 +464,17 @@ pub struct WorkerStatus {
     pub rtt_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// The worker's answer, without the ask's `id` (internal to the connection).
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "without_id")]
     pub capacity: Option<Capacity>,
+}
+
+fn without_id<S: serde::Serializer>(c: &Option<Capacity>, s: S) -> std::result::Result<S::Ok, S::Error> {
+    let mut v = serde_json::to_value(c).map_err(serde::ser::Error::custom)?;
+    if let Some(m) = v.as_object_mut() {
+        m.remove("id");
+    }
+    v.serialize(s)
 }
 
 /// What the laptop asks a worker about its repositories, and the verdicts it gives itself:
@@ -502,13 +511,27 @@ pub fn laptop_needs(root: &Path, p: &Profile) -> (StatusArgs, BTreeMap<String, R
 }
 
 /// One worker's status within `limit`: reachable once the handshake works, then its answer.
+/// A worker on another protocol version answered: it is reachable, with "update dat on …".
+///
+/// `rpc` on the worker starts its daemon when none runs (and that daemon runs its stale
+/// cleanup), so a probe, and the app polling status, brings back a daemon the user stopped.
+///
+/// One deadline covers the whole probe. With `STATUS_TIMEOUT` (15 s): ssh's connect (at most
+/// its `ConnectTimeout=10`, a LAN takes milliseconds), auth, hello and ping, then the worker's
+/// gather, cut at its 8 s `GATHER_LIMIT`. A connect slower than about 7 s turns the worker's
+/// answer into "no answer within 15 s".
 pub async fn probe(name: &str, w: &Worker, args: &StatusArgs, own: &BTreeMap<String, Runnable>, client: &str, limit: Duration) -> WorkerStatus {
     let mut s = WorkerStatus { name: name.into(), drain: w.drain, jobs: w.jobs, ..Default::default() };
     let deadline = Instant::now() + limit;
     let late = || format!("no answer within {} s (a daemon that is just starting can take up to 90 s)", limit.as_secs());
-    let mut c = match tokio::time::timeout_at(deadline, ToolConn::open(name, &w.transport_argv(), client)).await {
+    let mut c = match tokio::time::timeout_at(deadline, ToolConn::connect(name, w, client)).await {
         Err(_) => {
             s.error = Some(late());
+            return s;
+        }
+        Ok(Err(e)) if e.downcast_ref::<super::VersionMismatch>().is_some() => {
+            s.reachable = true;
+            s.error = Some(e.to_string());
             return s;
         }
         Ok(Err(e)) => {
@@ -728,6 +751,25 @@ esac
         let many: Vec<serde_json::Value> = (0..65).map(|i| json!({"name": format!("r{i}")})).collect();
         assert!(check(json!({"repos": many})).is_err());
         assert!(serde_json::from_value::<StatusArgs>(json!({"repos": [], "paths": ["/etc"]})).is_err(), "unknown fields are refused");
+    }
+
+    #[tokio::test]
+    async fn an_outdated_worker_is_reachable_and_says_update() {
+        let tmp = tempfile::tempdir().unwrap();
+        crate::profile::test_bundle(tmp.path(),
+            "workers:\n  old: {root: /tmp/o, command: [sh, -c, 'read l; echo \"{\\\"ok\\\":{\\\"version\\\":99,\\\"worker\\\":\\\"old\\\"}}\"; sleep 5']}\n", "{}\n");
+        let p = crate::profile::load(tmp.path(), "t").unwrap();
+        let all = status_all(tmp.path(), &p, &[], Duration::from_secs(3)).await;
+        assert!(all[0].reachable, "{:?}", all[0]);
+        assert!(all[0].error.as_deref().unwrap().starts_with("update dat on old"), "{:?}", all[0]);
+        assert!(summary(&all[0]).starts_with("reachable, no status: update dat on old"), "{}", summary(&all[0]));
+    }
+
+    #[test]
+    fn status_json_hides_the_ask_id() {
+        let s = WorkerStatus { name: "w".into(), capacity: Some(Capacity { id: 7, version: "1".into(), ..Default::default() }), ..Default::default() };
+        let v = serde_json::to_value(&s).unwrap();
+        assert!(v["capacity"].get("id").is_none() && v["capacity"]["version"] == "1", "{v}");
     }
 
     #[tokio::test]

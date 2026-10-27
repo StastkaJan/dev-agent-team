@@ -175,6 +175,7 @@ fn status_and_check_reach_a_loopback_worker() {
     assert_eq!(v[0]["reachable"], true, "{v}");
     assert_eq!(v[0]["capacity"]["version"], env!("CARGO_PKG_VERSION"));
     assert!(v[0]["capacity"]["docker"].is_null(), "the fake docker reports no server: {v}");
+    assert!(v[0]["capacity"].get("id").is_none(), "the ask's id stays internal: {v}");
     let out = dat(&l, &path).env_remove("DAT_PROFILE").args(["worker", "check", "--json", "loop"]).output().unwrap();
     assert!(out.status.success(), "--json reports failures in its output: {}", String::from_utf8_lossy(&out.stderr));
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();

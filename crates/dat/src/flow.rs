@@ -236,6 +236,16 @@ pub fn start_manual(c: &Connection, issue: &Issue, package: crate::packages::Sel
     Ok(())
 }
 
+/// `dat start --on <worker>`: the worker is checked again and the run pinned under the
+/// settings lock, the one `dat worker rm` saves under, so the worker can't be removed in
+/// between. The lock is held only for a profile read and one transaction.
+pub fn start_on(root: &Path, profile_name: &str, c: &Connection, issue: &Issue, package: crate::packages::Selection,
+    instructions: Option<String>, worker: &str) -> Result<()> {
+    let _lock = crate::settings::settings_lock(root)?;
+    check_worker(&profile::load(root, profile_name)?, worker)?;
+    start_manual(c, issue, package, instructions, Some(worker))
+}
+
 /// Rejects an unknown `--on` target before the run is enqueued.
 pub fn check_worker(profile: &profile::Profile, worker: &str) -> Result<()> {
     anyhow::ensure!(profile.workers.contains_key(worker),
@@ -1947,6 +1957,25 @@ mod tests {
         let issue: Issue = serde_json::from_str(r#"{"key":"W-2","summary":"test"}"#).unwrap();
         assert!(start_manual(&conn, &issue, pkg(), None, Some("desk")).is_err());
         assert_eq!(placed(&conn), 1);
+    }
+
+    #[test]
+    fn start_on_rechecks_the_worker_under_the_settings_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "workers:\n  desk: {ssh: mrc@desk-pc.lan, root: ~/dat-worker}\n", "{}\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let issue: Issue = serde_json::from_str(r#"{"key":"W-3","summary":"test"}"#).unwrap();
+        let pkg = crate::packages::Selection { id: "team".into(), version: 1, subagents: false };
+        // `dat worker rm desk` holds the lock and removes the worker meanwhile.
+        let rm = crate::settings::settings_lock(tmp.path()).unwrap();
+        let root = tmp.path().to_path_buf();
+        let started = std::thread::spawn(move || start_on(&root, "t", &conn, &issue, pkg, None, "desk").map(|_| ()));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!started.is_finished(), "start waits for the lock");
+        std::fs::write(tmp.path().join("config/local/t/profile.yaml"), "{}\n").unwrap();
+        drop(rm);
+        let e = started.join().unwrap().unwrap_err().to_string();
+        assert!(e.contains("unknown worker desk"), "{e}");
     }
 
     #[tokio::test]

@@ -162,7 +162,7 @@ fn parse_workers(path: &Path, text: &str) -> Result<BTreeMap<String, profile::Wo
 }
 
 /// Held while a settings file is checked and replaced, across processes (the app, the CLI).
-fn settings_lock(root: &Path) -> Result<std::fs::File> {
+pub(crate) fn settings_lock(root: &Path) -> Result<std::fs::File> {
     let dir = root.join("data");
     std::fs::create_dir_all(&dir)?;
     let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("settings.lock"))?;

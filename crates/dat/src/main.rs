@@ -200,7 +200,8 @@ enum WorkerCmd {
         #[arg(long)]
         id: String,
     },
-    /// This laptop's workers (config/local/<profile>/profile.yaml).
+    /// This laptop's workers (config/local/<profile>/profile.yaml). `--json` includes each
+    /// `command:` argv as saved (your own config; the app's form edits it).
     List {
         #[arg(long)]
         json: bool,
@@ -247,6 +248,7 @@ enum WorkerCmd {
         undo: bool,
     },
     /// Live status of the workers (all, or those named), each within 15 s, in parallel.
+    /// Starts a worker's daemon if it isn't running.
     Status {
         names: Vec<String>,
         #[arg(long)]
@@ -483,7 +485,11 @@ async fn main() -> Result<()> {
             if let Some(w) = &on { flow::check_worker(&profile, w)?; }
             let tracker = tracker::Tracker::connect(&root, &profile).await?;
             let issue = tracker.get(&key).await?;
-            flow::start_manual(&conn, &issue, selection, instructions.filter(|s| !s.trim().is_empty()), on.as_deref())?;
+            let instructions = instructions.filter(|s| !s.trim().is_empty());
+            match &on {
+                Some(w) => flow::start_on(&root, &profile.name, &conn, &issue, selection, instructions, w)?,
+                None => flow::start_manual(&conn, &issue, selection, instructions, None)?,
+            }
             let place = on.map(|w| format!(" on {w}")).unwrap_or_default();
             println!("{key} handed to the team{place}; `dat serve` picks it up within seconds");
         }

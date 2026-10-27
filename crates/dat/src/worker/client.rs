@@ -1,10 +1,16 @@
 //! Short-lived connections for `dat worker status | check | setup` (spec §7.3, §9): one
 //! transport process, a handshake, then questions in turn. Unlike `RemoteExecutor`, a
 //! `ToolConn` keeps nothing on this machine (no pid file, seq files or pending cancels) and never
-//! reconnects. Its caller bounds it with a timeout, and dropping it kills its transport.
+//! reconnects. Its caller bounds it with a timeout. Dropping it, or the future opening it,
+//! kills the transport's whole process group, so a `command:` wrapper leaves no child behind.
+//!
+//! The transport's stderr tail goes into errors: ssh says there why it failed. A `command:`
+//! transport may print its own arguments, so for those the tail is redacted first
+//! (`transport_secrets`).
 
 use super::proto::{self, Line, Msg, LINE_MAX};
 use super::status::{Capacity, StatusArgs};
+use crate::profile::Worker;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use std::process::Stdio;
@@ -12,15 +18,93 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader};
 use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
 
 /// Bytes of the transport's stderr kept for an error (ssh says why it failed there).
 const STDERR_TAIL: usize = 2048;
+/// `command:` arguments shorter than this aren't redacted (`-p`, `rpc` would mangle the text).
+const SECRET_MIN: usize = 6;
 /// Bytes per shipped chunk, as `RemoteExecutor` ships `files:`.
 #[allow(dead_code)] // used by `call`
 const CHUNK: usize = 256 * 1024;
 
 type BoxRead = Box<dyn AsyncRead + Send + Unpin>;
 type BoxWrite = Box<dyn AsyncWrite + Send + Unpin>;
+
+/// What a `command:` transport's stderr is redacted of: each argument after the program of
+/// at least `SECRET_MIN` characters (and the value of a `--flag=value` one), and the job
+/// token variables' values when set here. Nothing for ssh: its argv holds no secret.
+pub fn transport_secrets(w: &Worker) -> Vec<String> {
+    let Some(c) = &w.command else { return vec![] };
+    let mut s = Vec::new();
+    for a in c.iter().skip(1) {
+        s.push(a.clone());
+        if let Some((_, v)) = a.split_once('=') {
+            s.push(v.to_string());
+        }
+    }
+    s.extend(crate::runner::TOKEN_VARS.iter().filter_map(|v| std::env::var(v).ok()));
+    s.retain(|x| x.chars().count() >= SECRET_MIN);
+    s.sort();
+    s.dedup();
+    // Longest first: a secret holding another is redacted whole.
+    s.sort_by_key(|x| std::cmp::Reverse(x.len()));
+    s
+}
+
+/// The raw stderr bytes kept: the tail plus room to cut a secret the cut split.
+fn tail_cap(secrets: &[String]) -> usize {
+    // A partial secret may decode to up to 3 bytes per raw byte (U+FFFD).
+    STDERR_TAIL + 3 * secrets.iter().map(String::len).max().unwrap_or(0)
+}
+
+/// The stderr tail as text, every secret redacted. A full buffer was cut at its start, maybe
+/// inside a secret: that start goes too, after the whole secrets are redacted.
+fn render(raw: &[u8], cap: usize, secrets: &[String]) -> String {
+    let mut s = String::from_utf8_lossy(raw).into_owned();
+    for x in secrets {
+        s = crate::runner::redact(&s, x);
+    }
+    if raw.len() >= cap && !secrets.is_empty() {
+        let mut i = (cap - STDERR_TAIL).min(s.len());
+        while !s.is_char_boundary(i) {
+            i += 1;
+        }
+        s = s[i..].to_string();
+    }
+    s.trim().to_string()
+}
+
+/// The transport, killed with its process group when dropped (it leads its own group).
+struct Group(tokio::process::Child);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        // The child is never waited on, so its pid (the group id) can't be reused yet.
+        if let Some(pid) = self.0.id() {
+            let _ = std::process::Command::new("kill").args(["-KILL", "--", &format!("-{pid}")])
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        }
+        // `kill_on_drop` still kills the child itself, should it lead no group.
+    }
+}
+
+/// Aborts its task when dropped, unless disarmed.
+struct AbortOnDrop(Option<AbortHandle>);
+
+impl AbortOnDrop {
+    fn disarm(mut self) -> AbortHandle {
+        self.0.take().expect("armed")
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.abort();
+        }
+    }
+}
 
 pub struct ToolConn {
     /// The worker's own name, from the handshake.
@@ -30,10 +114,13 @@ pub struct ToolConn {
     tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
     stderr: Arc<Mutex<Vec<u8>>>,
+    /// What `stderr` is redacted of, and its size limit.
+    secrets: Vec<String>,
+    tail_cap: usize,
     /// The last status ask's id; replies are matched by it.
     asked: u64,
-    _child: Option<tokio::process::Child>,
-    tasks: Vec<tokio::task::AbortHandle>,
+    _child: Option<Group>,
+    tasks: Vec<AbortHandle>,
 }
 
 impl Drop for ToolConn {
@@ -45,18 +132,31 @@ impl Drop for ToolConn {
 }
 
 impl ToolConn {
+    /// Opens worker `w`'s transport (`Worker::transport_argv`), its stderr redacted of
+    /// `transport_secrets`. Every caller that has a `Worker` uses this.
+    pub async fn connect(name: &str, w: &Worker, client: &str) -> Result<ToolConn> {
+        Self::open_redacting(name, &w.transport_argv(), client, transport_secrets(w)).await
+    }
+
     /// Starts `argv`, the worker's transport, and shakes hands as `client`. Errors never quote
-    /// `argv`: a `command:` may carry a token.
+    /// `argv`. Its stderr is not redacted: use `connect` for a `command:` worker.
+    #[allow(dead_code)] // the plan's interface; tests and `connect` share its body
     pub async fn open(name: &str, argv: &[String], client: &str) -> Result<ToolConn> {
+        Self::open_redacting(name, argv, client, vec![]).await
+    }
+
+    async fn open_redacting(name: &str, argv: &[String], client: &str, secrets: Vec<String>) -> Result<ToolConn> {
         let (prog, rest) = argv.split_first().context("empty worker command")?;
         let mut child = tokio::process::Command::new(prog).args(rest)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
-            .kill_on_drop(true).spawn().with_context(|| format!("worker {name}: can't start its transport"))?;
+            .process_group(0).kill_on_drop(true).spawn().with_context(|| format!("worker {name}: can't start its transport"))?;
         let r = child.stdout.take().context("transport stdout")?;
         let w = child.stdin.take().context("transport stdin")?;
         let mut err = child.stderr.take().context("transport stderr")?;
+        let child = Group(child);
+        let cap = tail_cap(&secrets);
         let stderr = Arc::new(Mutex::new(Vec::new()));
-        let tail = {
+        let mut tail = {
             let s = stderr.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 1024];
@@ -66,27 +166,39 @@ impl ToolConn {
                     }
                     let mut t = s.lock().unwrap();
                     t.extend_from_slice(&buf[..n]);
-                    let over = t.len().saturating_sub(STDERR_TAIL);
+                    let over = t.len().saturating_sub(cap);
                     t.drain(..over);
                 }
             })
         };
-        match Self::over(name, Box::new(r), Box::new(w), client, Some(child), stderr.clone()).await {
+        // Cancelled (the caller's timeout) or failed: the tail task goes too.
+        let guard = AbortOnDrop(Some(tail.abort_handle()));
+        let opened = Self::over_group(name, Box::new(r), Box::new(w), client, Some(child), stderr.clone()).await;
+        match opened {
             Ok(mut c) => {
-                c.tasks.push(tail.abort_handle());
+                c.secrets = secrets;
+                c.tail_cap = cap;
+                c.tasks.push(guard.disarm());
                 Ok(c)
             }
+            Err(e) if e.downcast_ref::<super::VersionMismatch>().is_some() => Err(e),
             Err(e) => {
-                // The transport is dead (its child dropped): its last words are in stderr.
-                let _ = tokio::time::timeout(Duration::from_millis(500), tail).await;
-                let said = String::from_utf8_lossy(&stderr.lock().unwrap()).trim().to_string();
+                // The transport is dead (its group killed): its last words are in stderr.
+                let _ = tokio::time::timeout(Duration::from_millis(500), &mut tail).await;
+                let said = render(&stderr.lock().unwrap(), cap, &secrets);
                 Err(if said.is_empty() { e } else { anyhow!("{e:#}: {said}") })
             }
         }
     }
 
     /// The handshake and a ping over any byte stream (in-process tests use the daemon socket).
-    pub async fn over(name: &str, r: BoxRead, mut w: BoxWrite, client: &str, child: Option<tokio::process::Child>,
+    #[allow(dead_code)] // the plan's interface; tests use it
+    pub async fn over(name: &str, r: BoxRead, w: BoxWrite, client: &str, child: Option<tokio::process::Child>,
+        stderr: Arc<Mutex<Vec<u8>>>) -> Result<ToolConn> {
+        Self::over_group(name, r, w, client, child.map(Group), stderr).await
+    }
+
+    async fn over_group(name: &str, r: BoxRead, mut w: BoxWrite, client: &str, child: Option<Group>,
         stderr: Arc<Mutex<Vec<u8>>>) -> Result<ToolConn> {
         let mut r = BufReader::new(r);
         let closed = || format!("worker {name}: the connection closed during the handshake");
@@ -115,8 +227,8 @@ impl ToolConn {
                 }
             }
         });
-        let mut c = ToolConn { worker, rtt: Duration::ZERO, tx, rx, stderr, asked: 0, _child: child,
-            tasks: vec![writer.abort_handle(), reader.abort_handle()] };
+        let mut c = ToolConn { worker, rtt: Duration::ZERO, tx, rx, stderr, secrets: vec![], tail_cap: STDERR_TAIL, asked: 0,
+            _child: child, tasks: vec![writer.abort_handle(), reader.abort_handle()] };
         let sent = Instant::now();
         c.send(Msg::Ping(1)).await?;
         while !matches!(c.recv().await?, Msg::Pong(1)) {}
@@ -136,7 +248,7 @@ impl ToolConn {
     }
 
     fn closed(&self) -> anyhow::Error {
-        let said = String::from_utf8_lossy(&self.stderr.lock().unwrap()).trim().to_string();
+        let said = render(&self.stderr.lock().unwrap(), self.tail_cap, &self.secrets);
         if said.is_empty() { anyhow!("worker {}: the connection closed", self.worker) }
         else { anyhow!("worker {}: the connection closed: {said}", self.worker) }
     }
@@ -279,6 +391,32 @@ mod tests {
         let mut c = scripted(|_| vec![Msg::Error("rpc: unknown message: unknown variant `status`".into())]).await;
         let e = c.status(&StatusArgs::default()).await.unwrap_err().to_string();
         assert!(e.starts_with("update dat on w"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_transport_leaves_no_process_behind() {
+        let marker = format!("sleep 60.{}", std::process::id());
+        let argv = ["sh".to_string(), "-c".into(), format!("{marker}; echo done")];
+        let alive = || std::process::Command::new("pgrep").args(["-f", &marker]).output().unwrap().status.success();
+        let hang = tokio::time::timeout(Duration::from_secs(1), ToolConn::open("w", &argv, "laptop")).await;
+        assert!(hang.is_err());
+        let until = Instant::now() + Duration::from_secs(3);
+        while alive() && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!alive(), "the transport's children die with it");
+    }
+
+    #[test]
+    fn a_cut_tail_never_shows_part_of_a_secret() {
+        let secrets = vec!["s3cret-token-value".to_string()];
+        let cap = tail_cap(&secrets);
+        // The buffer kept only the end: it starts inside a copy of the secret.
+        let rest = "tail says s3cret-token-value";
+        let full = format!("{}{}{rest}", &secrets[0][3..], "y".repeat(cap - (secrets[0].len() - 3) - rest.len()));
+        let said = render(full.as_bytes(), cap, &secrets);
+        assert!(!said.contains("token-value") && said.ends_with("tail says <redacted>"), "{said}");
+        assert_eq!(render(b"plain ssh text\n", STDERR_TAIL, &[]), "plain ssh text");
     }
 
     #[tokio::test]

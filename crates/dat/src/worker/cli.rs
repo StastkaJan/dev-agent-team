@@ -1,5 +1,13 @@
 //! The laptop's `dat worker` commands (spec §7.3): list, add, rm, drain, check, status. `setup`
 //! is `worker::setup`.
+//!
+//! - `list --json` prints the workers as saved, `command:` argv included: it is this user's own
+//!   local config, and the app's form edits those values. The human `list` hides the argv.
+//! - `status` and `check` reach the worker through `dat worker rpc`, which starts the worker's
+//!   daemon when none runs (that daemon runs its stale cleanup first): asking, or the app
+//!   polling, brings back a daemon the user stopped.
+//! - Worker-supplied text (details, versions, errors) loses its control characters before it
+//!   is printed for a human (`clean`); JSON escapes it anyway.
 
 use super::client::ToolConn;
 use super::status::{self, Check};
@@ -11,8 +19,10 @@ use serde_json::json;
 use std::path::Path;
 use std::time::Duration;
 
-/// `dat worker status`, `dat doctor`, `dat stack ls`: per worker, all in parallel. Above the
-/// worker's 8 s `status::GATHER_LIMIT`, with room for ssh and the handshake.
+/// `dat worker status`, `dat doctor`, `dat stack ls`: per worker, all in parallel. One deadline
+/// covers connect (ssh's `ConnectTimeout=10` at most; milliseconds on a LAN), auth, hello and
+/// ping, then the worker's gather, which it cuts at its 8 s `status::GATHER_LIMIT`: a connect
+/// under about 7 s leaves the full 8 s for the answer.
 pub const STATUS_TIMEOUT: Duration = Duration::from_secs(15);
 /// `dat worker check`: a daemon the check starts may take 90 s to listen.
 pub const CHECK_TIMEOUT: Duration = Duration::from_secs(120);
@@ -21,6 +31,12 @@ fn rows(v: &serde_json::Value) -> Result<Vec<WorkerRow>> {
     Ok(serde_json::from_value(v["workers"].clone())?)
 }
 
+/// Text from a worker (or a file) for a terminal: no control characters but `\n` and `\t`.
+pub fn clean(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
+}
+
+/// With `json`, the workers as saved, `command:` included (see the module doc).
 pub fn list(root: &Path, json: bool) -> Result<()> {
     let v = settings::workers_read(root)?;
     if json {
@@ -33,7 +49,7 @@ pub fn list(root: &Path, json: bool) -> Result<()> {
     }
     for r in rows {
         // A `command:` argv may carry a token: never printed.
-        println!("{:<16} {:<30} {:<24} jobs {}{}", r.name, r.ssh.unwrap_or_else(|| "(command)".into()), r.root, r.jobs,
+        println!("{:<16} {:<30} {:<24} jobs {}{}", r.name, clean(&r.ssh.unwrap_or_else(|| "(command)".into())), r.root, r.jobs,
             if r.drain { "  draining" } else { "" });
     }
     Ok(())
@@ -94,7 +110,7 @@ fn connection_fix(name: &str, w: &Worker, e: &str) -> String {
 pub async fn check_rows(root: &Path, p: &Profile, name: &str, w: &Worker, limit: Duration) -> Vec<Check> {
     let (args, own) = status::laptop_needs(root, p);
     let deadline = tokio::time::Instant::now() + limit;
-    let mut c = match tokio::time::timeout_at(deadline, ToolConn::open(name, &w.transport_argv(), &super::client_id(root))).await {
+    let mut c = match tokio::time::timeout_at(deadline, ToolConn::connect(name, w, &super::client_id(root))).await {
         Err(_) => return vec![Check::fail("Connection", format!("no handshake within {} s", limit.as_secs()))],
         Ok(Err(e)) => return vec![Check::fail("Connection", connection_fix(name, w, &format!("{e:#}")))],
         Ok(Ok(c)) => c,
@@ -128,7 +144,7 @@ pub async fn check(root: &Path, name: &str, json: bool) -> Result<bool> {
         println!("{}", json!({"name": name, "ok": ok, "checks": rows}));
     } else {
         for r in &rows {
-            println!("{} {:<24} {}", if !r.ok { "FIX " } else if r.warn { "warn" } else { "ok  " }, r.name, r.detail);
+            println!("{} {:<24} {}", if !r.ok { "FIX " } else if r.warn { "warn" } else { "ok  " }, clean(&r.name), clean(&r.detail));
         }
     }
     Ok(ok || json)
@@ -148,7 +164,7 @@ pub async fn status(root: &Path, names: &[String], json: bool) -> Result<()> {
             println!("no workers: `dat worker add <name> --ssh user@host --worker-root ~/dat-worker`");
         }
         for s in &all {
-            println!("{:<16} {}", s.name, status::summary(s));
+            println!("{:<16} {}", s.name, clean(&status::summary(s)));
         }
     }
     Ok(())
@@ -186,5 +202,24 @@ mod tests {
         assert!(!rows[0].detail.contains("s3cret") && !rows[0].detail.contains("/nonexistent"), "{}", rows[0].detail);
         let all = status::status_all(tmp.path(), &p, &[], Duration::from_secs(5)).await;
         assert!(!all[0].error.as_deref().unwrap().contains("s3cret"), "{:?}", all[0]);
+    }
+
+    #[tokio::test]
+    async fn a_command_that_prints_its_token_is_redacted() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(),
+            "workers:\n  pc: {root: /tmp/pc, command: [sh, -c, 'echo \"bad token $0\" >&2; exit 1', s3cret-token-value]}\n", "{}\n");
+        let p = profile::load(tmp.path(), "t").unwrap();
+        let rows = check_rows(tmp.path(), &p, "pc", &p.workers["pc"], Duration::from_secs(5)).await;
+        assert!(!rows[0].ok && rows[0].detail.contains("bad token <redacted>"), "{}", rows[0].detail);
+        assert!(!rows[0].detail.contains("s3cret"), "{}", rows[0].detail);
+        let all = status::status_all(tmp.path(), &p, &[], Duration::from_secs(5)).await;
+        let json = serde_json::to_string(&all).unwrap();
+        assert!(json.contains("bad token <redacted>") && !json.contains("s3cret"), "{json}");
+    }
+
+    #[test]
+    fn worker_text_loses_its_terminal_escapes() {
+        assert_eq!(clean("dat\u{1b}[2J 1.0\r\n\tok\u{7}"), "dat[2J 1.0\n\tok");
     }
 }
