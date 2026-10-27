@@ -1647,7 +1647,7 @@ mod tests {
         let wt = worker.path().join("data/worktrees/K-1");
         std::fs::create_dir_all(&wt).unwrap(); // the daemon only touches a real worktree dir
         let spec = GateSpec { key: "K-1".into(), repo_name: "calc".into(), repo: serde_yaml::from_str("vcs: local").unwrap(),
-            wt: wt.clone(), base_sha: None, managed: true };
+            wt: wt.clone(), base_sha: None, managed: true, files: vec![] };
         let exec: &dyn Executor = &r;
         let results = exec.gate(&spec, GateKind::Tests, sink).await.unwrap();
         assert_eq!(results, vec![GateResult { name: "tests".into(), ok: true, output: String::new() }]);

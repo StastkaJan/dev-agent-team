@@ -486,11 +486,15 @@ pub fn mount_ok(dir: &Path) -> anyhow::Result<bool> {
 
 const MAX_FILES_PER_PATTERN: usize = 50;
 
-/// `files:` patterns → (file in the source checkout, path in the worktree). Each match must be
-/// a regular file the source ignores and the run's branch still ignores: it's mounted over
-/// the worktree path inside the box, and must never be committed.
-pub fn resolve_files(source: &Path, wt: &Path, patterns: &[String]) -> anyhow::Result<Vec<(PathBuf, String)>> {
-    anyhow::ensure!(patterns.is_empty() || source.join(".git").exists(), "`files:` needs a working checkout as `source` ({})", source.display());
+/// `files:` patterns → (file in the source checkout, path in the worktree): each match a
+/// regular file inside the checkout that the checkout ignores, at most 50 per pattern. The
+/// source's half of the rules; `check_branch_ignores` is the run's branch's half.
+pub fn resolve_source_files(source: &Path, patterns: &[String]) -> anyhow::Result<Vec<(PathBuf, String)>> {
+    if patterns.is_empty() {
+        return Ok(vec![]);
+    }
+    anyhow::ensure!(source.join(".git").exists(), "`files:` needs a working checkout as `source` ({})", source.display());
+    let inside = source.canonicalize().with_context(|| source.display().to_string())?;
     let mut out: Vec<(PathBuf, String)> = Vec::new();
     for pat in patterns {
         anyhow::ensure!(!pat.starts_with(':'), "files: {pat:?} is a magic git pathspec; list file paths or globs");
@@ -510,12 +514,29 @@ pub fn resolve_files(source: &Path, wt: &Path, patterns: &[String]) -> anyhow::R
             let src = source.join(&rel);
             let meta = std::fs::symlink_metadata(&src).with_context(|| src.display().to_string())?;
             anyhow::ensure!(meta.is_file(), "files: {rel} must be a regular file");
-            let ignored = crate::git::git_cmd(wt)?.args(["check-ignore", "-q", "--", &rel]).output()?;
-            ignore_verdict(ignored.status.code(), &String::from_utf8_lossy(&ignored.stderr), &rel)?;
+            // A symlinked directory on the way would leave the checkout.
+            let real = src.canonicalize().with_context(|| src.display().to_string())?;
+            anyhow::ensure!(real.starts_with(&inside), "files: {rel} resolves outside {}", source.display());
             if !out.iter().any(|(_, r)| r == &rel) { out.push((src, rel)); }
         }
     }
     Ok(out)
+}
+
+/// Each worktree path must still be ignored in the run's branch: a mounted file is never committed.
+pub fn check_branch_ignores(wt: &Path, rels: &[String]) -> anyhow::Result<()> {
+    for rel in rels {
+        let ignored = crate::git::git_cmd(wt)?.args(["check-ignore", "-q", "--", rel]).output()?;
+        ignore_verdict(ignored.status.code(), &String::from_utf8_lossy(&ignored.stderr), rel)?;
+    }
+    Ok(())
+}
+
+/// Both halves on one machine: the source checkout's files, still ignored in the worktree.
+pub fn resolve_files(source: &Path, wt: &Path, patterns: &[String]) -> anyhow::Result<Vec<(PathBuf, String)>> {
+    let files = resolve_source_files(source, patterns)?;
+    check_branch_ignores(wt, &files.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>())?;
+    Ok(files)
 }
 
 /// `git check-ignore -q` exit code: 0 ignored, 1 not ignored, anything else (128: not a
@@ -2046,6 +2067,24 @@ mod tests {
         let err = resolve_files(&src, &wt, &["vendor".into()]).unwrap_err().to_string();
         assert!(err.contains("files: vendor matched 51 files; list files, not directories"), "{err}");
         assert!(resolve_files(&src, &wt, &[":(exclude)x".into()]).unwrap_err().to_string().contains("pathspec"));
+    }
+
+    #[test]
+    fn source_files_stay_inside_the_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        git_in(&src, &["init", "-q"]);
+        std::fs::write(src.join(".gitignore"), ".env\nout\n").unwrap();
+        std::fs::write(src.join(".env"), "A=1").unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "s").unwrap();
+        std::os::unix::fs::symlink(&outside, src.join("out")).unwrap();
+        assert_eq!(resolve_source_files(&src, &[".env".into()]).unwrap(), [(src.join(".env"), ".env".to_string())]);
+        assert!(resolve_source_files(&src, &["out/secret".into()]).is_err(), "never through a symlinked directory");
+        assert!(resolve_source_files(&src, &["out".into()]).unwrap_err().to_string().contains("regular file"));
+        assert!(resolve_source_files(&src, &[]).unwrap().is_empty());
     }
 
     #[test]

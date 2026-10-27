@@ -49,6 +49,22 @@ pub struct GateSpec {
     pub wt: PathBuf,
     pub base_sha: Option<String>,
     pub managed: bool,
+    /// Worker runs of a repo with `files:`: what the laptop resolved from its checkout.
+    /// `RemoteExecutor::gate` ships the contents first. Empty for runs on this machine.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<ShippedFile>,
+}
+
+/// One `files:` match a worker's box gets (spec §6.1). Only its name and size travel in op
+/// arguments; the contents go as chunks of a `box_files` op and never reach the op store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShippedFile {
+    /// Path in the worktree, where the box mounts it read-only.
+    pub rel: String,
+    pub size: u64,
+    /// The laptop's copy in its source checkout; never sent.
+    #[serde(skip)]
+    pub src: PathBuf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

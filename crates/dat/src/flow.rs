@@ -1102,7 +1102,7 @@ impl App {
     pub(crate) fn gate_spec(&self, key: &str, ctx: &Ctx) -> Result<GateSpec> {
         Ok(GateSpec {
             key: key.into(), repo_name: ctx.repo.clone().context("repository name")?, repo: self.repo(ctx)?.clone(),
-            wt: Self::wt(ctx)?, base_sha: ctx.base_sha.clone(), managed: true,
+            wt: Self::wt(ctx)?, base_sha: ctx.base_sha.clone(), managed: true, files: vec![],
         })
     }
 

@@ -1,0 +1,301 @@
+//! `files:` for boxes on a worker (spec §6.1). The laptop resolves them from its checkout and
+//! ships the contents as chunks of a `box_files` op. The worker stages them in
+//! `data/worker/files/<key>` (0700, files 0600, named by index, never by a path the laptop
+//! sent), copies them into `data/boxes/<key>/files` for a new box, and mounts each one read-only
+//! at its worktree path. Names and sizes may be logged; contents never are.
+
+use crate::executor::ShippedFile;
+use anyhow::{ensure, Context, Result};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+/// One file at most: `.env`s and configs, not data.
+pub const MAX_FILE_BYTES: u64 = 1 << 20;
+/// Files per box.
+pub const MAX_FILES: usize = 200;
+pub const MAX_TOTAL_BYTES: u64 = 8 << 20;
+const MANIFEST: &str = "manifest.json";
+
+/// A worktree path a box mounts a file at: relative, plain parts only (no `..`, `.`, empty or
+/// absolute ones), and nothing `docker run -v` would split on (`:`, `,`).
+pub fn check_rel(rel: &str) -> Result<()> {
+    let plain = !rel.starts_with('/') && rel.split('/').all(|p| !p.is_empty() && p != "." && p != "..");
+    let odd = rel.starts_with(':') || rel.chars().any(|c| c.is_control() || c == ':' || c == ',');
+    ensure!(plain && !odd, "files: {rel:?} is not a plain relative path inside the repository");
+    Ok(())
+}
+
+/// Count, sizes and names of a manifest. No file may sit below another (`a` and `a/b`): their
+/// mounts would collide.
+pub fn check_manifest(files: &[ShippedFile]) -> Result<()> {
+    ensure!(files.len() <= MAX_FILES, "files: {} files; at most {MAX_FILES} per box", files.len());
+    let nested = |a: &str, b: &str| b.strip_prefix(a).is_some_and(|r| r.starts_with('/'));
+    let mut total = 0u64;
+    for (i, f) in files.iter().enumerate() {
+        check_rel(&f.rel)?;
+        ensure!(f.size <= MAX_FILE_BYTES, "files: {} is {} bytes; at most {MAX_FILE_BYTES} per file", f.rel, f.size);
+        total += f.size;
+        for g in &files[..i] {
+            ensure!(g.rel != f.rel && !nested(&g.rel, &f.rel) && !nested(&f.rel, &g.rel), "files: {} and {} overlap", g.rel, f.rel);
+        }
+    }
+    ensure!(total <= MAX_TOTAL_BYTES, "files: {total} bytes in all; at most {MAX_TOTAL_BYTES} per box");
+    Ok(())
+}
+
+/// Laptop: reads every file once, so the sizes sent are those of the bytes shipped. Returns the
+/// manifest and the contents, concatenated in manifest order.
+pub fn read_for_shipping(files: &[ShippedFile]) -> Result<(Vec<ShippedFile>, Vec<u8>)> {
+    let mut manifest = Vec::with_capacity(files.len());
+    let mut data = Vec::new();
+    for f in files {
+        let meta = std::fs::symlink_metadata(&f.src).with_context(|| f.src.display().to_string())?;
+        ensure!(meta.is_file(), "files: {} must be a regular file", f.rel);
+        ensure!(meta.len() <= MAX_FILE_BYTES, "files: {} is {} bytes; at most {MAX_FILE_BYTES} per file", f.rel, meta.len());
+        let bytes = read_regular(&f.src).with_context(|| f.src.display().to_string())?;
+        manifest.push(ShippedFile { rel: f.rel.clone(), size: bytes.len() as u64, src: f.src.clone() });
+        data.extend_from_slice(&bytes);
+    }
+    check_manifest(&manifest)?;
+    Ok((manifest, data))
+}
+
+/// `data/worker/files/<key>`: what the run's last `box_files` op left for its next box.
+pub fn staged_dir(root: &Path, key: &str) -> Result<PathBuf> {
+    crate::stack::check_key(key)?;
+    Ok(root.join("data/worker/files").join(key))
+}
+
+/// Reads a regular file, never through a symlink: the opened file must be the one
+/// `symlink_metadata` saw. Reads at most one byte past the cap, so a file that grew is caught
+/// by the caller's size checks without reading it all.
+fn read_regular(p: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let link = std::fs::symlink_metadata(p)?;
+    ensure!(link.is_file(), "{} is not a regular file", p.display());
+    let f = std::fs::File::open(p)?;
+    let meta = f.metadata()?;
+    ensure!(meta.is_file() && (meta.dev(), meta.ino()) == (link.dev(), link.ino()), "{} changed while it was opened", p.display());
+    let mut bytes = Vec::with_capacity(meta.len().min(MAX_FILE_BYTES) as usize);
+    f.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Creates `p` afresh, mode 0600. `create_new` (O_EXCL) never follows or reuses a planted symlink.
+fn write_private(p: &Path, bytes: &[u8]) -> Result<()> {
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(p)
+        .with_context(|| p.display().to_string())?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    Ok(())
+}
+
+/// A real directory, mode 0700. A symlink in its place is refused, never chmod-ed through.
+fn private_dir(d: &Path) -> Result<()> {
+    std::fs::create_dir_all(d).with_context(|| d.display().to_string())?;
+    let meta = std::fs::symlink_metadata(d).with_context(|| d.display().to_string())?;
+    ensure!(meta.is_dir(), "{} must be a directory, not a symlink", d.display());
+    std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+/// Names and sizes only: what may be written next to the contents, and logged.
+fn names(files: &[ShippedFile]) -> Vec<(String, u64)> {
+    files.iter().map(|f| (f.rel.clone(), f.size)).collect()
+}
+
+/// Writes one shipment, all or nothing: file `i` of the manifest as `<i>`, plus the manifest.
+/// A previous shipment of `key` is replaced; a box already made from it keeps its own copies.
+pub fn stage(root: &Path, key: &str, files: &[ShippedFile], data: &[u8]) -> Result<()> {
+    check_manifest(files)?;
+    let total: u64 = files.iter().map(|f| f.size).sum();
+    ensure!(data.len() as u64 == total, "files: {} bytes arrived, the manifest has {total}", data.len());
+    let dest = staged_dir(root, key)?;
+    let incoming = root.join("data/worker/files-incoming");
+    private_dir(dest.parent().context("staging dir")?)?;
+    private_dir(&incoming)?;
+    let tmp = tempfile::Builder::new().prefix("ship-").tempdir_in(&incoming)?;
+    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700))?;
+    let mut at = 0usize;
+    for (i, f) in files.iter().enumerate() {
+        let end = at + f.size as usize;
+        write_private(&tmp.path().join(i.to_string()), &data[at..end])?;
+        at = end;
+    }
+    write_private(&tmp.path().join(MANIFEST), serde_json::to_string(&names(files))?.as_bytes())?;
+    // Removes a symlink planted at `dest` itself, never what it points to.
+    let _ = std::fs::remove_dir_all(&dest);
+    // On failure `tmp` is dropped and removed: nothing half-written stays in files-incoming.
+    std::fs::rename(tmp.path(), &dest).with_context(|| format!("stage the files of {key}"))?;
+    let _ = tmp.keep();
+    Ok(())
+}
+
+/// The staged files of a box, checked against the gate's manifest: (file, worktree path).
+pub fn verify_staged(staged: &Path, want: &[ShippedFile]) -> Result<Vec<(PathBuf, String)>> {
+    if want.is_empty() {
+        return Ok(vec![]);
+    }
+    check_manifest(want)?;
+    let text = std::fs::read_to_string(staged.join(MANIFEST))
+        .context("no `files:` were shipped for this box; the laptop sends them before each gate")?;
+    let have: Vec<(String, u64)> = serde_json::from_str(&text).context("staged files manifest")?;
+    ensure!(have == names(want), "the staged `files:` are not the ones this gate names; the laptop ships them again before the next gate");
+    want.iter().enumerate().map(|(i, f)| {
+        let p = staged.join(i.to_string());
+        let meta = std::fs::symlink_metadata(&p).with_context(|| format!("staged {}", f.rel))?;
+        ensure!(meta.is_file() && meta.len() == f.size, "staged {} is damaged", f.rel);
+        Ok((p, f.rel.clone()))
+    }).collect()
+}
+
+/// `verify_staged`'s pairs without reading the disk, for a box that `verify_staged` checked.
+pub fn staged_pairs(staged: &Path, files: &[ShippedFile]) -> Vec<(PathBuf, String)> {
+    files.iter().enumerate().map(|(i, f)| (staged.join(i.to_string()), f.rel.clone())).collect()
+}
+
+/// Copies staged files into a new box's `files` dir (0700, files 0600). The box mounts these
+/// copies, so a later shipment never changes a running box.
+pub fn copy_into(staged: &[(PathBuf, String)], dir: &Path) -> Result<Vec<(PathBuf, String)>> {
+    private_dir(dir)?;
+    staged.iter().enumerate().map(|(i, (src, rel))| {
+        let dst = dir.join(i.to_string());
+        let bytes = read_regular(src).with_context(|| format!("staged {rel}"))?;
+        // Removes a symlink planted at `dst` itself; `write_private` then creates a fresh file.
+        let _ = std::fs::remove_file(&dst);
+        write_private(&dst, &bytes)?;
+        Ok((dst, rel.clone()))
+    }).collect()
+}
+
+/// Drops a run's staged files (box teardown, forget, reap).
+pub fn remove_staged(root: &Path, key: &str) {
+    if let Ok(d) = staged_dir(root, key) {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn f(rel: &str, size: u64) -> ShippedFile {
+        ShippedFile { rel: rel.into(), size, src: PathBuf::new() }
+    }
+
+    fn mode(p: &Path) -> u32 {
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn names_are_plain_relative_paths() {
+        for ok in [".env.local", "backend/src/a/config/config.local.neon", "_docker/app/injector.sh", "-odd.txt"] {
+            assert!(check_rel(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "/etc/passwd", "../x", "a/../../x", "a/./b", "a//b", "a/", ":(exclude)x", "a:b", "a,ro", "a\nb"] {
+            assert!(check_rel(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn manifests_are_capped_and_never_overlap() {
+        assert!(check_manifest(&[f(".env", 3), f("conf/a.neon", MAX_FILE_BYTES)]).is_ok());
+        assert!(check_manifest(&[f("a", MAX_FILE_BYTES + 1)]).unwrap_err().to_string().contains("per file"));
+        let many: Vec<ShippedFile> = (0..=MAX_FILES).map(|i| f(&format!("f{i}"), 1)).collect();
+        assert!(check_manifest(&many).unwrap_err().to_string().contains("per box"));
+        let heavy: Vec<ShippedFile> = (0..9).map(|i| f(&format!("f{i}"), MAX_FILE_BYTES)).collect();
+        assert!(check_manifest(&heavy).unwrap_err().to_string().contains("in all"));
+        assert!(check_manifest(&[f("a", 1), f("a", 1)]).unwrap_err().to_string().contains("overlap"));
+        assert!(check_manifest(&[f("conf", 1), f("conf/a", 1)]).unwrap_err().to_string().contains("overlap"));
+        assert!(check_manifest(&[f("conf", 1), f("conf.d/a", 1)]).is_ok(), "a shared prefix is no overlap");
+    }
+
+    #[test]
+    fn a_shipment_is_staged_privately_and_replaced_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = [f(".env.local", 6), f("conf/a.neon", 3)];
+        stage(tmp.path(), "K-1", &files, b"A=1\nB=xyz").unwrap();
+        let dir = staged_dir(tmp.path(), "K-1").unwrap();
+        assert_eq!(dir, tmp.path().join("data/worker/files/K-1"));
+        assert_eq!(std::fs::read(dir.join("0")).unwrap(), b"A=1\nB=");
+        assert_eq!(std::fs::read(dir.join("1")).unwrap(), b"xyz");
+        assert_eq!((mode(&dir), mode(&dir.join("0")), mode(&dir.join("1"))), (0o700, 0o600, 0o600));
+        let manifest = std::fs::read_to_string(dir.join("manifest.json")).unwrap();
+        assert!(manifest.contains("conf/a.neon") && !manifest.contains("xyz"), "names and sizes only: {manifest}");
+        assert_eq!(verify_staged(&dir, &files).unwrap(),
+            [(dir.join("0"), ".env.local".to_string()), (dir.join("1"), "conf/a.neon".to_string())]);
+        assert_eq!(staged_pairs(&dir, &files), verify_staged(&dir, &files).unwrap());
+        let e = verify_staged(&dir, &[f(".env.local", 7), f("conf/a.neon", 3)]).unwrap_err().to_string();
+        assert!(e.contains("not the ones this gate names"), "{e}");
+        assert!(stage(tmp.path(), "K-1", &files, b"short").is_err(), "the bytes must match the manifest");
+        stage(tmp.path(), "K-1", &[f(".env.local", 2)], b"Z=").unwrap();
+        assert!(!dir.join("1").exists(), "a new shipment replaces the old one whole");
+        assert!(stage(tmp.path(), "../K", &[f("a", 1)], b"x").is_err());
+        assert!(verify_staged(&tmp.path().join("nothing"), &[]).unwrap().is_empty(), "no files, no staging needed");
+        let e = verify_staged(&tmp.path().join("nothing"), &[f("a", 1)]).unwrap_err().to_string();
+        assert!(e.contains("no `files:` were shipped"), "{e}");
+        remove_staged(tmp.path(), "K-1");
+        assert!(!dir.exists());
+        assert_eq!(std::fs::read_dir(tmp.path().join("data/worker/files-incoming")).unwrap().count(), 0, "nothing half-written stays");
+    }
+
+    #[test]
+    fn boxes_get_private_copies() {
+        let tmp = tempfile::tempdir().unwrap();
+        stage(tmp.path(), "K-1", &[f(".env", 3)], b"A=1").unwrap();
+        let staged = verify_staged(&staged_dir(tmp.path(), "K-1").unwrap(), &[f(".env", 3)]).unwrap();
+        let dir = tmp.path().join("data/boxes/K-1/files");
+        let copies = copy_into(&staged, &dir).unwrap();
+        assert_eq!(copies, [(dir.join("0"), ".env".to_string())]);
+        assert_eq!(std::fs::read(dir.join("0")).unwrap(), b"A=1");
+        assert_eq!((mode(&dir), mode(&dir.join("0"))), (0o700, 0o600));
+        stage(tmp.path(), "K-1", &[f(".env", 3)], b"B=2").unwrap();
+        assert_eq!(std::fs::read(dir.join("0")).unwrap(), b"A=1", "a later shipment leaves a made box alone");
+    }
+
+    #[test]
+    fn planted_symlinks_are_never_followed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let victim = tmp.path().join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        // A staged file swapped for a symlink is refused, both when verified and when copied.
+        stage(tmp.path(), "K-1", &[f(".env", 3)], b"A=1").unwrap();
+        let dir = staged_dir(tmp.path(), "K-1").unwrap();
+        std::fs::remove_file(dir.join("0")).unwrap();
+        std::os::unix::fs::symlink(&victim, dir.join("0")).unwrap();
+        assert!(verify_staged(&dir, &[f(".env", 4)]).is_err());
+        let boxdir = tmp.path().join("box");
+        assert!(copy_into(&staged_pairs(&dir, &[f(".env", 3)]), &boxdir).is_err());
+        // A symlink planted where a box copy goes is replaced, never written through.
+        stage(tmp.path(), "K-1", &[f(".env", 3)], b"A=1").unwrap();
+        std::os::unix::fs::symlink(&victim, boxdir.join("0")).unwrap();
+        copy_into(&staged_pairs(&dir, &[f(".env", 3)]), &boxdir).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        assert!(std::fs::symlink_metadata(boxdir.join("0")).unwrap().is_file());
+        // A symlinked staging root is refused, never chmod-ed through.
+        let other = tempfile::tempdir().unwrap();
+        let outside = other.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir_all(other.path().join("data/worker")).unwrap();
+        std::os::unix::fs::symlink(&outside, other.path().join("data/worker/files")).unwrap();
+        assert!(stage(other.path(), "K-1", &[f(".env", 3)], b"A=1").is_err());
+        assert_eq!(mode(&outside), 0o755);
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn the_laptop_ships_what_it_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join(".env"), "A=1").unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", tmp.path().join("link")).unwrap();
+        let src = |n: &str| ShippedFile { rel: n.into(), size: 0, src: tmp.path().join(n) };
+        let (manifest, data) = read_for_shipping(&[src(".env")]).unwrap();
+        assert_eq!((manifest[0].size, data), (3, b"A=1".to_vec()));
+        assert!(read_for_shipping(&[src("link")]).unwrap_err().to_string().contains("regular file"));
+        assert_eq!(serde_json::to_string(&manifest).unwrap(), r#"[{"rel":".env","size":3}]"#, "the laptop's paths stay here");
+    }
+}
