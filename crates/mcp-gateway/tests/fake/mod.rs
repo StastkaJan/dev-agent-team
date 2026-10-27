@@ -225,6 +225,8 @@ pub async fn start_oauth_with(refresh: bool) -> OauthUpstream {
 }
 
 pub struct Gateway {
+    /// Name of the tool with `limits.time_range` (set by `start_url`, empty otherwise).
+    pub query_tool: String,
     pub agent: String,
     pub host: String,
     pub key: String,
@@ -241,6 +243,35 @@ impl Gateway {
             "mutate": {},
         }}}, "prefetch": {"snap": [{"as": "big", "server": "loki", "tool": "query", "args": {"limit": 5000}}]}});
         Self::start_with(cfg, json!({"LOKI": up.token}), grant).await
+    }
+
+    /// profiles/e2e/mcp.yaml against a real upstream at `url` (the Loki fixture's auth proxy).
+    /// Relative prefetch times are resolved like `dat` does before writing gateway.json.
+    pub async fn start_url(url: &str, token: &str, mut grant: Value) -> Gateway {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../profiles/e2e/mcp.yaml");
+        let mut cfg: dat_core::mcp::GatewayConfig = serde_yaml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        cfg.servers.get_mut("loki").unwrap().url = url.into();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let rfc = |secs: i64| {
+            time::OffsetDateTime::from_unix_timestamp(secs).unwrap()
+                .format(&time::format_description::well_known::Rfc3339).unwrap()
+        };
+        let tools = cfg.servers["loki"].tools.clone();
+        for e in cfg.prefetch.values_mut().flatten() {
+            let tr = tools[&e.tool].limits.time_range.clone().expect("prefetch tool has a time_range");
+            for name in [&tr.start, &tr.end] {
+                let Some(s) = e.args.get(name).and_then(|v| v.as_str()).map(String::from) else { continue };
+                let secs = if s == "now" { now } else {
+                    now - dat_core::mcp::parse_duration(s.strip_prefix('-').unwrap()).unwrap() as i64
+                };
+                e.args.insert(name.clone(), rfc(secs).into());
+            }
+        }
+        grant["tools"] = json!({"loki": tools.keys().collect::<Vec<_>>()});
+        let query_tool = tools.iter().find(|(_, t)| t.limits.time_range.is_some()).map(|(n, _)| n.clone()).unwrap();
+        let mut g = Self::start_with(serde_json::to_value(&cfg).unwrap(), json!({"MCP_LOKI_TOKEN": token}), grant).await;
+        g.query_tool = query_tool;
+        g
     }
 
     /// One OAuth server `aym` (DCR, default scopes) with the read-only tool `query`.
@@ -271,6 +302,6 @@ impl Gateway {
         let host = format!("http://{}", hl.local_addr().unwrap());
         let happ = host_api::router(state);
         tokio::spawn(async move { axum::serve(hl, happ).await.unwrap() });
-        Gateway { agent, host, key, host_token, dir }
+        Gateway { query_tool: String::new(), agent, host, key, host_token, dir }
     }
 }

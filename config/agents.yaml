@@ -41,3 +41,11 @@ agents:
     workspace: { mode: none }
   pr_writer:      { model: haiku, max_turns: 15 }
   curator:        { model: sonnet }
+  log_checker:
+    model: sonnet
+    tools: [Read]
+    workspace: { mode: none }
+    egress: [api.anthropic.com]
+    mcp: ["loki:*"]
+    prefetch: log_snapshot
+    mcp_max_calls: 30

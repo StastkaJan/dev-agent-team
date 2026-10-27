@@ -285,3 +285,37 @@ async fn oauth_rejected_client_needs_login() {
     assert_eq!(text(&v), "dat-mcp: authorization for 'aym' expired; the operator has been notified.", "{v}");
     assert_eq!(health(&g).await["aym"], "needs_login");
 }
+
+/// Runs only with DAT_MCP_FIXTURE_URL set (scripts/mcp-e2e.sh --gateway-tests): the fixture's
+/// loki-mcp-auth is reachable on the dat-mcp-out network, not published to localhost.
+#[tokio::test]
+async fn loki_fixture() {
+    let Ok(url) = std::env::var("DAT_MCP_FIXTURE_URL") else { eprintln!("skipped: set DAT_MCP_FIXTURE_URL"); return; };
+    let g = fake::Gateway::start_url(&url, "fixture-loki-token-0123456789",
+        json!({"job": "jl", "role": "log_checker", "max_calls": 10})).await;
+    let q = g.query_tool.clone();
+    let agent = format!("{}/loki", g.agent);
+    // The seed puts the bulk lines 2 h before seeding; the time_range max is 6 h, so a 5h50m
+    // window sees them for ~3 h after seeding (re-seed with `loki-fixture.sh down && up && seed`).
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let rfc = |s: i64| time::OffsetDateTime::from_unix_timestamp(s).unwrap()
+        .format(&time::format_description::well_known::Rfc3339).unwrap();
+    let (start, end) = (rfc(now - 5 * 3600 - 3000), rfc(now));
+    let (_, v) = rpc(&agent, Some(&g.key), "tools/call",
+        json!({"name": q, "arguments": {"query": "{app=\"bulk\"}", "limit": 5000, "start": start, "end": end}})).await;
+    assert!(text(&v).contains("limit 5000→500"), "{v}");
+    let (_, v) = rpc(&agent, Some(&g.key), "tools/call",
+        json!({"name": q, "arguments": {"query": "{app=\"search\"} |= \"token\"", "limit": 10, "start": start, "end": end}})).await;
+    let t = v.to_string();
+    assert!(!t.contains("fixture-loki-token-0123456789") && t.contains("[redacted]"), "{t}");
+    let p: Value = reqwest::Client::new().post(format!("{}/prefetch/log_snapshot", g.host)).bearer_auth(&g.host_token)
+        .json(&json!({"job": "jl", "role": "log_checker"})).send().await.unwrap().json().await.unwrap();
+    assert!(p["errors_last_hour"]["data"].as_str().unwrap_or_else(|| panic!("{p}")).contains("checkout"), "{p}");
+    assert!(p["errors_baseline_7d"]["data"].is_string(), "{p}");
+
+    // bulk window: 1000 lines of 1.1 KB, 2 h before seeding, far over the 64 KB result cap
+    rpc(&agent, Some(&g.key), "tools/call", json!({"name": q, "arguments": {
+        "query": "{app=\"bulk\"}", "limit": 500, "start": start, "end": end}})).await;
+    let audit = std::fs::read_to_string(g.dir.path().join("audit/jl.jsonl")).unwrap();
+    assert!(audit.contains("\"truncated\":true"), "{audit}");
+}
