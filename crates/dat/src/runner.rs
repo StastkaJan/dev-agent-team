@@ -305,7 +305,7 @@ pub(crate) fn docker_call_sync(docker: &str, args: &[&str], limit: std::time::Du
 struct BoxState {
     running: bool,
     paused: bool,
-    /// Started by this dat root (its `dat.root` label).
+    /// Started by this dat root: its `dat.root` label, or none (a box from before the label).
     ours: bool,
 }
 
@@ -317,7 +317,13 @@ async fn box_state(docker: &str, name: &str, root: &str, limit: std::time::Durat
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let mut it = text.trim().splitn(3, ' ');
-    Ok(Some(BoxState { running: it.next() == Some("true"), paused: it.next() == Some("true"), ours: it.next() == Some(root) }))
+    let (running, paused) = (it.next() == Some("true"), it.next() == Some("true"));
+    // No label: the box predates it, when there was only one root, so it is this root's.
+    let ours = match it.next().map(str::trim).unwrap_or_default() {
+        "" | "<no value>" => true,
+        label => label == root,
+    };
+    Ok(Some(BoxState { running, paused, ours }))
 }
 
 /// Pulls `image` unless it is here, so a slow pull never happens while a box is frozen.
@@ -1052,11 +1058,26 @@ exit 0
         let tmp = tempfile::tempdir().unwrap();
         let (wt, job_dir) = fake_root(tmp.path());
         let root = tmp.path().display();
-        for state in [format!("false false {root}"), format!("true true {root}"), "true false /another/root".into(), "true false <no value>".into()] {
+        for state in [format!("false false {root}"), format!("true true {root}"), "true false /another/root".into()] {
             let (docker, log) = fake_docker(tmp.path(), &state, "running");
             run_fake(&docker, FAST, &wt, &job_dir).await.unwrap();
             assert_eq!(calls(&log), ["image inspect dat/agent-base".to_string(), box_inspect(), "rm -f dat-t5-freeze-j1".into(), "run".into()],
                 "box {state}");
+            std::fs::remove_file(&log).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_box_from_before_the_root_label_is_frozen_but_another_roots_is_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (wt, job_dir) = fake_root(tmp.path());
+        // `index` of a missing label prints `<no value>`.
+        for (state, paused) in [("true false <no value>", true), ("true false ", true), ("true false /another/root", false)] {
+            let (docker, log) = fake_docker(tmp.path(), state, "running");
+            run_fake(&docker, FAST, &wt, &job_dir).await.unwrap();
+            let c = calls(&log);
+            assert_eq!(c.contains(&"pause dat-box-K-1".to_string()), paused, "box {state:?}: {c:?}");
+            assert_eq!(c.contains(&"unpause dat-box-K-1".to_string()), paused, "box {state:?}: {c:?}");
             std::fs::remove_file(&log).unwrap();
         }
     }
