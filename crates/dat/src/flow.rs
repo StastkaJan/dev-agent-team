@@ -5,7 +5,7 @@
 use crate::config::{Agent, Credential};
 use crate::tracker::{Issue, Tracker};
 use crate::vcs::{Ci, Pr, Vcs};
-use crate::executor::{Executor, GateKind, GateSpec, JobSpec, LocalExecutor, WorktreeSpec};
+use crate::executor::{Executor, FetchSpec, GateKind, GateSpec, JobSpec, LocalExecutor, SyncSpec, WorktreeSpec, DEFAULT_HISTORY_DEPTH};
 use crate::gates::GateResult;
 use crate::{db, git, pool, profile, runner};
 use anyhow::{bail, Context, Result};
@@ -15,7 +15,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 const MAX_DEBATE_ROUNDS: usize = 2;
@@ -210,6 +210,9 @@ pub fn enqueue_with_package(c: &Connection, issue: &Issue, via: &str, package: O
 /// `dat serve` never sees the run before its machine is set, and a concurrent writer makes us
 /// wait (busy_timeout) instead of failing a read-to-write upgrade with SQLITE_BUSY.
 pub fn start_manual(c: &Connection, issue: &Issue, package: crate::packages::Selection, instructions: Option<String>, on: Option<&str>) -> Result<()> {
+    if let Some(w) = on {
+        check_run_key(&issue.key, w)?;
+    }
     let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
     enqueue_with_package(&tx, issue, "manual", Some(package), instructions)?;
     if let Some(w) = on {
@@ -226,13 +229,80 @@ pub fn check_worker(profile: &profile::Profile, worker: &str) -> Result<()> {
     Ok(())
 }
 
+/// Longest run key a worker takes: its job ids (`<key>-<role>-<8 chars>`) stay within the
+/// worker's 128-character ids.
+const MAX_WORKER_KEY: usize = 64;
+
+/// A worker names files and ops after the run key (and job ids made from it): only
+/// `[A-Za-z0-9_-]`, no dots (`worker::ops::valid_id`).
+pub(crate) fn check_run_key(key: &str, worker: &str) -> Result<()> {
+    anyhow::ensure!(key.len() <= MAX_WORKER_KEY && crate::worker::ops::valid_id(key),
+        "run {key:?} can't run on worker {worker}: worker run keys are at most {MAX_WORKER_KEY} ASCII letters, digits, `-` and `_` \
+         (no dots); start it without --on");
+    Ok(())
+}
+
 /// `dat start --on <worker>`: the run's machine, fixed before it first needs one (spec §3.2).
 pub fn pin_worker(c: &Connection, key: &str, worker: &str) -> Result<()> {
+    check_run_key(key, worker)?;
     let ctx: String = c.query_row("SELECT ctx FROM issues WHERE key = ?1", [key], |r| r.get(0))?;
     let mut ctx: Ctx = serde_json::from_str(&ctx)?;
     ctx.worker = Some(worker.into());
     c.execute("UPDATE issues SET ctx = ?2 WHERE key = ?1", params![key, serde_json::to_string(&ctx)?])?;
     db::event(c, Some(key), None, "placed", &json!({"machine": worker, "reason": "dat start --on"}))
+}
+
+/// What workers can't run yet (spec §6 comes with Plan 2, and §11a): `files:` and host images
+/// need this machine's checkout, and `setup_host` runs with this machine's Git and npm access.
+pub(crate) fn check_remote_repo(name: &str, repo: &profile::Repo, worker: &str) -> Result<()> {
+    if let Some(s) = &repo.stack {
+        anyhow::ensure!(s.files.is_empty() && s.preload_images.is_empty(),
+            "repository {name} uses `files:` or `preload_images`, which worker {worker} can't run yet; start it without --on");
+    }
+    anyhow::ensure!(repo.commands.setup_host.is_none(),
+        "repository {name} has `setup_host`, which runs on the host with this machine's credentials, and workers never run commands on their host. \
+         Move the setup to `setup:` (it runs in a container), with private credentials as a box's `files:`, or start it without --on");
+    Ok(())
+}
+
+/// How long after a worker's last run finished the reaper still asks it to clean up.
+const REAP_ASK_SECS: i64 = 86_400;
+
+/// From (key, state, worker, updated_at) of every run: the box keys this machine's reaper keeps,
+/// and the workers to ask, each with the keys whose boxes stay there. Worker runs are never
+/// reaped here: on a Docker the laptop shares with a worker (loopback) their boxes look local.
+pub(crate) fn box_keep(rows: &[(String, String, Option<String>, i64)], now: i64) -> (HashSet<String>, BTreeMap<String, Vec<String>>) {
+    let mut local = HashSet::new();
+    let mut workers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (key, state, worker, updated) in rows {
+        let live = parse_state(state).is_ok_and(needs_box);
+        match worker {
+            Some(w) => {
+                local.insert(key.clone());
+                if state != "DONE" || now - updated < REAP_ASK_SECS {
+                    let keep = workers.entry(w.clone()).or_default();
+                    if live {
+                        keep.push(key.clone());
+                    }
+                }
+            }
+            None if live => {
+                local.insert(key.clone());
+            }
+            None => {}
+        }
+    }
+    (local, workers)
+}
+
+/// The boxes a starting `dat serve` sweeps: this root's (or unlabelled) running managed boxes,
+/// minus worker runs' (a loopback worker on this Docker sweeps its own).
+fn startup_sweep_keys(root: &Path, boxes: Vec<crate::stack::BoxInfo>, remote: &HashSet<String>) -> Vec<String> {
+    boxes.into_iter()
+        .filter(|b| b.managed && b.running && !remote.contains(&b.key))
+        .filter(|b| crate::runner::root_match_columns(root, &b.root) != crate::runner::RootMatch::Theirs)
+        .map(|b| b.key)
+        .collect()
 }
 
 impl App {
@@ -385,11 +455,39 @@ impl App {
             agent.workspace.writable = agent.workspace.writable.iter().map(|p| repo.expand(p)).collect();
         }
         let exec = self.executor(ctx)?;
+        let remote = exec.worker().is_some();
         let wt = ctx.worktree.clone();
-        let refs = if agent.workspace.mode == "none" { vec![] } else { runner::refs(&self.root, &self.profile).await };
+        // A worker has no clones of the profile's other repositories, and this machine's paths
+        // mean nothing there: never any /refs (spec §11a; the daemon refuses them).
+        let refs = if agent.workspace.mode == "none" || remote { vec![] } else { runner::refs(&self.root, &self.profile).await };
         let writes = agent.workspace.mode == "rw" || !agent.workspace.writable.is_empty();
-        let _permit = self.sem.acquire().await?;
-        let job_id = format!("{key}-{role}-{}", &runner::random_key()?[..8]);
+        // `--max-jobs` limits this machine's jobs; a worker's `jobs:` limits its own.
+        let _permit = if remote { None } else { Some(self.sem.acquire().await?) };
+        // An op without a verdict (a lost worker, or a restart `settle_remote` didn't see) is
+        // followed to its end first: never cancelled, as it may not have started.
+        if ctx.remote_op.as_ref().is_some_and(|r| r.outcome.is_none()) {
+            self.settle_op(key, ctx, &*exec).await?;
+        }
+        // A settled op's outcome stands in for this call if the role matches; anything else is
+        // stale: its job ends here and its uncommitted work goes.
+        let mut settled: Option<(RemoteOp, crate::runner::Outcome)> = None;
+        if let Some(r) = ctx.remote_op.clone() {
+            match r.outcome.clone() {
+                Some(out) if remote && r.role == role => settled = Some((r, out)),
+                _ => {
+                    self.db(|c| db::event(c, Some(key), Some(&r.job), "job_finished", &json!({
+                        "role": r.role, "credential": r.credential, "error": "stale: settled after a restart for another step", "cost_usd": 0.0})))?;
+                    ctx.remote_op = None;
+                    self.save_ctx(key, ctx)?;
+                    exec.ack(&r.op)?;
+                    self.discard_work(key, ctx, &*exec).await?;
+                }
+            }
+        }
+        let job_id = match &settled {
+            Some((r, _)) => r.job.clone(),
+            None => format!("{key}-{role}-{}", &runner::random_key()?[..8]),
+        };
         // This machine's copy of input.json and the transcript (the app reads them here).
         runner::job_dir(&self.root, &job_id, &input)?;
         let (prompt, schema) = runner::load_prompt(&agent)?;
@@ -400,38 +498,78 @@ impl App {
                 (Some(w), true) => Some(exec.head(w).await?),
                 _ => None,
             };
-            let cred_id = {
-                let states: HashMap<_, _> = self.db(|c| {
-                    self.creds.iter().map(|cr| Ok((cr.id.clone(), db::cred_state(c, &cr.id)?))).collect()
-                })?;
-                let mut running = self.running.lock().unwrap();
-                let Some(id) = pool::select(&self.creds, &states, &running, ctx.sticky.as_deref(), db::now())
-                else {
-                    return Err(NoQuota.into());
-                };
-                *running.entry(id.clone()).or_default() += 1;
-                id
-            };
-            let reservation = RunningCredential { running: &self.running, id: cred_id.clone() };
-            let cred = self.creds.iter().find(|c| c.id == cred_id).unwrap();
-            let mut state = self.db(|c| db::cred_state(c, &cred_id))?;
-            state.last_used_at = Some(db::now());
-            self.db(|c| db::event(c, Some(key), Some(&job_id), "job_started", &json!({"role": role, "credential": cred_id})))?;
+            let (cred_id, state, op, out) = match settled.take() {
+                Some((r, out)) => {
+                    let state = self.db(|c| db::cred_state(c, &r.credential))?;
+                    self.db(|c| db::event(c, Some(key), Some(&job_id), "job_started",
+                        &json!({"role": role, "credential": r.credential, "resumed": true})))?;
+                    (r.credential, state, Some(r.op), Ok(out))
+                }
+                None => {
+                    let cred_id = {
+                        let states: HashMap<_, _> = self.db(|c| {
+                            self.creds.iter().map(|cr| Ok((cr.id.clone(), db::cred_state(c, &cr.id)?))).collect()
+                        })?;
+                        let mut running = self.running.lock().unwrap();
+                        let Some(id) = pool::select(&self.creds, &states, &running, ctx.sticky.as_deref(), db::now())
+                        else {
+                            return Err(NoQuota.into());
+                        };
+                        *running.entry(id.clone()).or_default() += 1;
+                        id
+                    };
+                    let reservation = RunningCredential { running: &self.running, id: cred_id.clone() };
+                    let cred = self.creds.iter().find(|c| c.id == cred_id).unwrap();
+                    let mut state = self.db(|c| db::cred_state(c, &cred_id))?;
+                    state.last_used_at = Some(db::now());
+                    self.db(|c| db::event(c, Some(key), Some(&job_id), "job_started", &json!({"role": role, "credential": cred_id})))?;
 
-            let spec = JobSpec {
-                id: job_id.clone(), agent: agent.clone(), prompt: prompt.clone(), schema: schema.clone(),
-                input: input.clone(), worktree: wt.clone(), token: cred.token(&self.root)?,
-                proxy_key: runner::random_key()?, refs: refs.clone(),
+                    let spec = JobSpec {
+                        id: job_id.clone(), agent: agent.clone(), prompt: prompt.clone(), schema: schema.clone(),
+                        input: input.clone(), worktree: wt.clone(), token: cred.token(&self.root)?,
+                        proxy_key: runner::random_key()?, refs: refs.clone(),
+                    };
+                    let op = runner::random_key()?;
+                    if remote {
+                        // Saved first: a restarted serve follows this op instead of starting over.
+                        // At most one op per run (and so per job) is ever live.
+                        ctx.remote_op = Some(RemoteOp { op: op.clone(), job: job_id.clone(), role: role.into(), credential: cred_id.clone(), outcome: None });
+                        self.save_ctx(key, ctx)?;
+                    }
+                    let out = exec.agent_job(spec, &op, &mut |_: &str, sig: &Signal| pool::apply(&mut state, sig, db::now())).await;
+                    drop(reservation);
+                    (cred_id, state, remote.then_some(op), out)
+                }
             };
-            let op = runner::random_key()?;
-            let out = exec.agent_job(spec, &op, &mut |_: &str, sig: &Signal| pool::apply(&mut state, sig, db::now())).await;
-            drop(reservation);
             let out = match out {
                 Ok(out) => out,
                 Err(e) => {
+                    let restarted = e.downcast_ref::<crate::worker::WorkerRestarted>().is_some();
                     // Close the job_started above, or the app shows a job that never ends.
-                    self.db(|c| db::event(c, Some(key), Some(&job_id), "job_finished", &json!({
-                        "role": role, "credential": cred_id, "error": format!("{e:#}"), "cost_usd": 0.0})))?;
+                    self.db(|c| {
+                        if restarted {
+                            db::save_cred_state(c, &state)?;
+                        }
+                        let error = if restarted { "worker restarted".to_string() } else { format!("{e:#}") };
+                        db::event(c, Some(key), Some(&job_id), "job_finished", &json!({
+                            "role": role, "credential": cred_id, "error": error, "cost_usd": 0.0}))
+                    })?;
+                    // Forget the op only on a verdict about it: a lost worker may still run it,
+                    // and the next attempt follows it then.
+                    if crate::worker::settled_err(&e) {
+                        self.forget_op(key, ctx, &*exec, op.as_deref())?;
+                    }
+                    // The worker's daemon restarted under the job: redo it from the checkpoint (spec §4.3).
+                    if restarted && transient_left > 0 {
+                        if let (Some(w), true) = (&wt, writes) {
+                            self.sweep_box(key, ctx).await?;
+                            if let Some(sha) = &checkpoint {
+                                exec.reset_to(w, sha).await?;
+                            }
+                        }
+                        transient_left -= 1;
+                        continue;
+                    }
                     return Err(e);
                 }
             };
@@ -441,6 +579,7 @@ impl App {
                     "role": role, "credential": cred_id, "error": out.error.as_ref().map(|e| format!("{e:?}")),
                     "timed_out": out.timed_out, "cost_usd": out.cost_usd, "tokens": out.tokens, "models": out.models, "output": out.output}))
             })?;
+            self.forget_op(key, ctx, &*exec, op.as_deref())?;
             // Every arm below runs host git on the worktree (commit_all or reset_to).
             if wt.is_some() && writes {
                 self.sweep_box(key, ctx).await?;
@@ -465,7 +604,7 @@ impl App {
                 }
                 (_, Some(mut output)) if !out.is_error => {
                     if let (Some(w), true) = (&wt, writes) {
-                        exec.commit_all(w, &format!("wip({role}): {}", output["summary"].as_str().unwrap_or(""))).await?;
+                        self.checkpoint(key, ctx, &*exec, w, &format!("wip({role}): {}", output["summary"].as_str().unwrap_or(""))).await?;
                     }
                     ctx.sticky = Some(cred_id);
                     output["_job"] = job_id.into(); // transcript: data/jobs/<id>/stream.jsonl
@@ -475,7 +614,7 @@ impl App {
                 // keep the work, then ask (cheaply, no tools) for the output from its report.
                 (None, None) if !out.is_error && !finalize && out.text.as_deref().is_some_and(|t| !t.trim().is_empty()) => {
                     if let (Some(w), true) = (&wt, writes) {
-                        exec.commit_all(w, &format!("wip({role}): work before structured output")).await?;
+                        self.checkpoint(key, ctx, &*exec, w, &format!("wip({role}): work before structured output")).await?;
                     }
                     self.event(key, "finalize", json!({"role": role, "job": job_id}))?;
                     return Box::pin(self.agent_job(key, ctx, role, json!({
@@ -487,7 +626,7 @@ impl App {
                 }
                 _ if out.max_turns && !finalize => {
                     if let (Some(w), true) = (&wt, writes) {
-                        exec.commit_all(w, &format!("wip({role}): ran out of turns")).await?;
+                        self.checkpoint(key, ctx, &*exec, w, &format!("wip({role}): ran out of turns")).await?;
                     }
                     return Err(OutOfTurns(role.into()).into());
                 }
@@ -536,6 +675,13 @@ impl App {
         }
         let (state, _, mut ctx) = self.load(key)?;
         ctx.note = Some("Stopped by user".into());
+        // A worker run's op: the dropped call cancelled it, but its result may have been
+        // stored before (a cancel racing the follow). The run is over: ack it either way.
+        if let Some(r) = ctx.remote_op.take() {
+            if let Err(e) = self.executor(&ctx).and_then(|exec| exec.ack(&r.op)) {
+                eprintln!("{key}: ack {}: {e:#}", r.op);
+            }
+        }
         // The step future and its containers have been dropped before closing the run.
         self.db(|c| {
             c.execute(
@@ -600,6 +746,8 @@ impl App {
 
     async fn handle(&self, key: &str, state: IssueState, ctx: &mut Ctx) -> Result<IssueState> {
         use IssueState::*;
+        // A worker run after a serve restart: settle its op or its worktree before anything else.
+        self.settle_remote(key, state, ctx).await?;
         if ctx.review.is_some() && matches!(state, ReviewLoop | MyReview | WaitingQuota | Escalated)
             && self.review_closed(ctx).await? {
             return Ok(Done);
@@ -783,8 +931,12 @@ impl App {
         if let (Some(wt), Some(branch)) = (ctx.worktree.clone(), ctx.branch.clone()) {
             self.sweep_box(key, ctx).await?; // baseline gates may have started a box
             let exec = self.executor(ctx)?;
-            exec.restart(&wt, &branch, &info.branch).await?;
+            let start = self.start_point(&*exec, name, &repo, &info.branch).await?;
+            exec.restart(&wt, &branch, &start).await?;
             ctx.base_sha = Some(exec.head(&wt).await?);
+            if exec.worker().is_some() {
+                ctx.synced_sha = ctx.base_sha.clone();
+            }
             ctx.baseline_ok = None;
         }
         Ok(())
@@ -794,6 +946,8 @@ impl App {
     fn untouched(ctx: &Ctx) -> bool {
         ctx.pr.is_none() && match (&ctx.worktree, &ctx.base_sha) {
             (None, _) => true,
+            // A worker's worktree is on another machine: its last fetched checkpoint tells.
+            (Some(_), Some(base)) if ctx.worker.is_some() => ctx.synced_sha.as_ref().is_none_or(|s| s == base),
             (Some(w), Some(base)) => git::head(w).is_ok_and(|h| &h == base),
             _ => false,
         }
@@ -810,10 +964,18 @@ impl App {
                 None => repo.base_branch()?,
             };
             let exec = self.executor(ctx)?;
+            if let Some(worker) = exec.worker() {
+                check_run_key(key, worker)?;
+                check_remote_repo(&name, &repo, worker)?;
+            }
+            let start = self.start_point(&*exec, &name, &repo, &start).await?;
             let wt = exec.prepare_worktree(&WorktreeSpec {
                 key: key.into(), repo_name: name, branch: branch.clone(), start, source: Some(source),
             }).await?;
             ctx.base_sha = Some(exec.head(&wt).await?);
+            if exec.worker().is_some() {
+                ctx.synced_sha = ctx.base_sha.clone();
+            }
             ctx.branch = Some(branch);
             ctx.worktree = Some(wt);
             self.save_ctx(key, ctx)?;
@@ -931,6 +1093,162 @@ impl App {
             self.executor(ctx)?.sweep(key, self.box_sink(key)).await?;
         }
         Ok(())
+    }
+
+    /// A verdict about agent op `op` is persisted (its job's `job_finished`): the run forgets
+    /// the op, then the executor its stored result. In that order: no run ever names an op
+    /// whose result is gone, so an acked op is never resumed.
+    fn forget_op(&self, key: &str, ctx: &mut Ctx, exec: &dyn Executor, op: Option<&str>) -> Result<()> {
+        if ctx.remote_op.is_some() {
+            ctx.remote_op = None;
+            self.save_ctx(key, ctx)?;
+        }
+        match op {
+            Some(op) => exec.ack(op),
+            None => Ok(()),
+        }
+    }
+
+    /// Drops uncommitted work in the run's worktree (a lost or stale job's), as `recover` does
+    /// for runs on this machine.
+    async fn discard_work(&self, key: &str, ctx: &Ctx, exec: &dyn Executor) -> Result<()> {
+        if let Some(w) = ctx.worktree.clone() {
+            self.sweep_box(key, ctx).await?;
+            let head = exec.head(&w).await?;
+            exec.reset_to(&w, &head).await?;
+        }
+        Ok(())
+    }
+
+    /// Follows the run's agent op that has no verdict yet to its end. Its outcome is stored in
+    /// `ctx.remote_op` (the next call of its role uses it), then acked; an op the worker no
+    /// longer has (a daemon restart, a cleaned-up op) is lost and its job redone. A lost worker
+    /// is an error, and the op stays for the next attempt.
+    async fn settle_op(&self, key: &str, ctx: &mut Ctx, exec: &dyn Executor) -> Result<()> {
+        let Some(r) = ctx.remote_op.clone().filter(|r| r.outcome.is_none()) else { return Ok(()) };
+        let mut cred = self.db(|c| db::cred_state(c, &r.credential))?;
+        let out = exec.resume_job(&r.op, &r.job, &mut |_: &str, sig: &Signal| pool::apply(&mut cred, sig, db::now())).await;
+        match out {
+            Ok(o) => {
+                self.db(|c| db::save_cred_state(c, &cred))?;
+                ctx.remote_op = Some(RemoteOp { outcome: Some(o), ..r.clone() });
+                self.save_ctx(key, ctx)?;
+            }
+            Err(e) if !crate::worker::settled_err(&e) => return Err(e),
+            Err(e) => {
+                let error = format!("{e:#}");
+                self.db(|c| {
+                    db::event(c, Some(key), Some(&r.job), "job_lost", &json!({"job": r.job, "role": r.role, "error": error}))?;
+                    // Its job_started (before the restart) gets its end; the redo is a new job.
+                    db::event(c, Some(key), Some(&r.job), "job_finished", &json!({
+                        "role": r.role, "credential": r.credential, "error": format!("lost: {error}"), "cost_usd": 0.0}))
+                })?;
+                ctx.remote_op = None;
+                self.save_ctx(key, ctx)?;
+                exec.ack(&r.op)?;
+                return self.discard_work(key, ctx, exec).await;
+            }
+        }
+        exec.ack(&r.op)
+    }
+
+    /// After a `dat serve` restart, before anything touches a worker run's worktree: follow the
+    /// agent op it left running to its end (the next call of that role uses the outcome), or,
+    /// with no op, drop uncommitted work (once per run per serve). Waiting states never need
+    /// the worker: an op left there is followed once the run moves on.
+    pub(crate) async fn settle_remote(&self, key: &str, state: IssueState, ctx: &mut Ctx) -> Result<()> {
+        use IssueState::*;
+        if ctx.worker.is_none() {
+            return Ok(());
+        }
+        let waiting = matches!(state, NeedsInfo | PlanReview | Escalated | WaitingQuota | Done | CiWait | Uat | PrReady | PrMonitor);
+        let pending = !waiting && ctx.remote_op.as_ref().is_some_and(|r| r.outcome.is_none());
+        let uses_worktree = ctx.worktree.is_some() && matches!(state, Planning | Chunks | CodeReview | Verify | PrDraft);
+        let fresh = !self.settled.lock().unwrap().contains(key);
+        if !(pending || uses_worktree && fresh) {
+            return Ok(());
+        }
+        let exec = self.executor(ctx)?;
+        if pending {
+            self.settle_op(key, ctx, &*exec).await?;
+        } else if ctx.remote_op.is_none() {
+            self.discard_work(key, ctx, &*exec).await?;
+        }
+        self.settled.lock().unwrap().insert(key.to_string());
+        Ok(())
+    }
+
+    /// Commits the agent's work; for a worker run, also fetches it back (spec §5).
+    async fn checkpoint(&self, key: &str, ctx: &mut Ctx, exec: &dyn Executor, wt: &Path, message: &str) -> Result<()> {
+        exec.commit_all(wt, message).await?;
+        self.fetch_back(key, ctx, exec).await
+    }
+
+    /// Worker runs: the run branch into this machine's `refs/dat/run/<key>`, then `synced_sha`.
+    async fn fetch_back(&self, key: &str, ctx: &mut Ctx, exec: &dyn Executor) -> Result<()> {
+        if exec.worker().is_none() {
+            return Ok(());
+        }
+        let spec = FetchSpec {
+            repo: ctx.repo.clone().context("repository name")?, key: key.into(), branch: ctx.branch.clone().context("branch")?,
+            source: self.repo(ctx)?.source_path().context("repository checkout")?,
+        };
+        if let Some(sha) = exec.fetch_commits(&spec).await? {
+            if ctx.synced_sha.as_ref() != Some(&sha) {
+                self.event(key, "synced", json!({"sha": sha, "worker": exec.worker()}))?;
+            }
+            ctx.synced_sha = Some(sha);
+            self.save_ctx(key, ctx)?;
+        }
+        Ok(())
+    }
+
+    /// Where a worktree starts or restarts: the branch itself here; for a worker, this
+    /// machine's fresh commit of it, synced there first with the repository's base (a
+    /// continued PR's diffs and merge bases need it) (spec §5).
+    async fn start_point(&self, exec: &dyn Executor, name: &str, repo: &profile::Repo, branch: &str) -> Result<String> {
+        if exec.worker().is_none() {
+            return Ok(branch.to_string());
+        }
+        let source = repo.source_path().context("repository checkout")?;
+        let sha = git::fresh_start(&source, branch)?;
+        let mut wants = vec![sha.clone()];
+        let base = repo.base_branch()?;
+        if base != branch {
+            let b = git::fresh_start(&source, &base)?;
+            if b != sha {
+                wants.push(b);
+            }
+        }
+        let depth = repo.stack.as_ref().and_then(|s| s.history_depth).unwrap_or(DEFAULT_HISTORY_DEPTH);
+        exec.sync_code(&SyncSpec {
+            repo: name.into(), wants, depth,
+            author_name: git::config_get(&source, "user.name"), author_email: git::config_get(&source, "user.email"),
+            export: String::new(), source,
+        }).await?;
+        Ok(sha)
+    }
+
+    /// The squashed run branch where the PR expects it. Push and PR stay on this machine; a
+    /// worker run's commits come from `refs/dat/run/<key>` (spec §3.1, §11a).
+    async fn publish(&self, key: &str, ctx: &mut Ctx, repo: &profile::Repo, exec: &dyn Executor) -> Result<()> {
+        let branch = ctx.branch.clone().context("branch")?;
+        let remote = ctx.existing_pr.as_ref().and_then(|p| p["branch"].as_str()).unwrap_or(&branch).to_string();
+        if exec.worker().is_none() {
+            if repo.vcs != "local" {
+                git::push(&Self::wt(ctx)?, &branch, &remote)?;
+            }
+            return Ok(());
+        }
+        self.fetch_back(key, ctx, exec).await?;
+        let sha = ctx.synced_sha.clone().context("nothing was fetched back from the worker")?;
+        let source = repo.source_path().context("repository checkout")?;
+        if repo.vcs == "local" {
+            // The local VCS reads PR branches from the source checkout.
+            git::update_ref(&source, &format!("refs/heads/{branch}"), &sha)
+        } else {
+            git::push_ref(&source, &format!("refs/dat/run/{key}"), &remote)
+        }
     }
 
     pub(crate) fn wt(ctx: &Ctx) -> Result<PathBuf> {
@@ -1110,11 +1428,8 @@ impl App {
             body.push_str(&format!("\n\n{section}\n{content}\n"));
         }
         exec.squash(&wt, &base, &text("title")).await?;
+        self.publish(key, ctx, &repo, &*exec).await?;
         let branch = ctx.branch.clone().context("branch")?;
-        let remote = ctx.existing_pr.as_ref().and_then(|p| p["branch"].as_str()).unwrap_or(&branch).to_string();
-        if repo.vcs != "local" {
-            git::push(&wt, &branch, &remote)?;
-        }
         let vcs = Vcs::for_repo(&self.root, &repo)?;
         let draft = repo.has_uat() && self.profile.vcs_defaults.draft_until_uat;
         let pr = match &ctx.pr {
@@ -1142,7 +1457,11 @@ impl App {
         }
         let repo = self.repo(ctx)?.clone();
         let name = ctx.repo.clone().unwrap_or_default();
-        let head = self.executor(ctx)?.head(&Self::wt(ctx)?).await?;
+        // A worker run's PR carries what was fetched back; the worker may be off by now.
+        let head = match &ctx.worker {
+            Some(_) => ctx.synced_sha.clone().context("synced_sha")?,
+            None => self.executor(ctx)?.head(&Self::wt(ctx)?).await?,
+        };
         let ci = Vcs::for_repo(&self.root, &repo)?.ci(&repo, &name, &head).await?;
         ctx.next_check = db::now() + CI_CHECK_SECS;
         Ok(match ci {
@@ -1226,14 +1545,25 @@ impl App {
 
     /// Boxes that outlived a serve restart may have left root-owned files that would make
     /// `recover`'s reset/clean fail. Best effort: a failure is logged, startup goes on.
+    /// Worker runs' boxes are the worker's (a loopback worker shares this Docker).
     async fn sweep_surviving_boxes(&self) {
         let boxes = match crate::stack::list() {
             Ok(b) => b,
             Err(e) => return eprintln!("startup sweep: {e:#}"),
         };
-        for b in boxes.into_iter().filter(|b| b.managed && b.running) {
-            if let Err(e) = crate::stack::sweep_now(&self.root, &b.key, &self.box_sink(&b.key)).await {
-                eprintln!("startup sweep of {}: {e:#}", b.key);
+        let remote: Result<HashSet<String>> = self.db(|c| {
+            let mut s = c.prepare("SELECT key FROM issues WHERE json_extract(ctx, '$.worker') IS NOT NULL")?;
+            let rows = s.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        });
+        // Without knowing which runs are a worker's, none is swept.
+        let remote = match remote {
+            Ok(r) => r,
+            Err(e) => return eprintln!("startup sweep: {e:#}"),
+        };
+        for key in startup_sweep_keys(&self.root, boxes, &remote) {
+            if let Err(e) = crate::stack::sweep_now(&self.root, &key, &self.box_sink(&key)).await {
+                eprintln!("startup sweep of {key}: {e:#}");
             }
         }
     }
@@ -1269,6 +1599,9 @@ impl App {
             if (ctx.review.is_some() && !features.reviews) || (ctx.review.is_none() && !features.coding) {
                 continue;
             }
+            if ctx.worker.is_some() {
+                continue; // the worker's worktree: settled on the run's first step (`settle_remote`)
+            }
             if let Some(wt) = ctx.worktree.filter(|w| w.exists()) {
                 git::reset_to(&wt, &git::head(&wt)?)?;
             }
@@ -1276,32 +1609,53 @@ impl App {
         Ok(())
     }
 
-    /// Removes boxes whose run is DONE, gone, or in a state without gates.
+    /// Removes boxes whose run is DONE, gone, or in a state without gates; each worker reaps
+    /// its own runs' boxes (and only this laptop's) on request.
     async fn reap_boxes(self: Arc<Self>) {
         use std::sync::atomic::Ordering;
         if self.reaping.swap(true, Ordering::SeqCst) { return; }
         // Cleared on drop, so a panic in a pass can't switch the reaper off for good.
         let _pass = ClearOnDrop(&self.reaping);
         self.thaw_stranded_boxes().await;
-        let keep: Result<HashSet<String>> = self.db(|c| {
-            let mut s = c.prepare("SELECT key, state FROM issues WHERE state != 'DONE'")?;
-            let rows = s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(rows.into_iter().filter(|(_, st)| parse_state(st).is_ok_and(needs_box)).map(|(k, _)| k).collect())
+        let rows: Result<Vec<(String, String, Option<String>, i64)>> = self.db(|c| {
+            let mut s = c.prepare("SELECT key, state, json_extract(ctx, '$.worker'), updated_at FROM issues")?;
+            let rows = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
         });
-        match keep {
-            Ok(keep) => match crate::stack::reap(&self.root, |k| keep.contains(k), false).await {
-                Ok((removed, failed)) => {
-                    for key in removed { let _ = self.event(&key, "box_down", json!({})); }
-                    // Retried with backoff (1, 2, 4 … 30 min); the event only when the error changes.
-                    for (key, err, changed) in failed {
-                        eprintln!("box reaper: {key}: {err}");
-                        if changed { let _ = self.event(&key, "box_teardown_failed", json!({"error": err})); }
+        let rows = match rows {
+            Ok(r) => r,
+            Err(e) => return eprintln!("box reaper: {e:#}"),
+        };
+        let (keep, workers) = box_keep(&rows, db::now());
+        match crate::stack::reap(&self.root, |k| keep.contains(k), false).await {
+            Ok((removed, failed)) => {
+                for key in removed { let _ = self.event(&key, "box_down", json!({})); }
+                // Retried with backoff (1, 2, 4 … 30 min); the event only when the error changes.
+                for (key, err, changed) in failed {
+                    eprintln!("box reaper: {key}: {err}");
+                    if changed { let _ = self.event(&key, "box_teardown_failed", json!({"error": err})); }
+                }
+            }
+            Err(e) => eprintln!("box reaper: {e:#}"),
+        }
+        for (name, keep) in workers {
+            let reaped = match self.remote(&name) {
+                Ok(r) => match tokio::time::timeout(std::time::Duration::from_secs(60), r.reap(keep)).await {
+                    Ok(r) => r,
+                    Err(_) => Err(anyhow::anyhow!("no answer within 60 s")),
+                },
+                Err(e) => Err(e),
+            };
+            match reaped {
+                Ok(r) => {
+                    for key in r.removed { let _ = self.event(&key, "box_down", json!({"worker": name})); }
+                    for (key, err, changed) in r.failed {
+                        eprintln!("box reaper on {name}: {key}: {err}");
+                        if changed { let _ = self.event(&key, "box_teardown_failed", json!({"error": err, "worker": name})); }
                     }
                 }
-                Err(e) => eprintln!("box reaper: {e:#}"),
-            },
-            Err(e) => eprintln!("box reaper: {e:#}"),
+                Err(e) => eprintln!("box reaper on {name}: {e:#}"),
+            }
         }
     }
 
@@ -1598,6 +1952,346 @@ mod tests {
         let reservation = RunningCredential { running: &running, id: "credential".into() };
         drop(reservation);
         assert_eq!(running.lock().unwrap()["credential"], 0);
+    }
+
+    #[test]
+    fn box_keep_splits_this_machine_from_workers() {
+        let now = 1_000_000;
+        let row = |k: &str, s: &str, w: Option<&str>, at: i64| (k.to_string(), s.to_string(), w.map(String::from), at);
+        let (local, workers) = box_keep(&[row("L-1", "CHUNKS", None, now), row("L-2", "PR_DRAFT", None, now),
+            row("R-1", "PLANNING", Some("desk"), now), row("R-2", "DONE", Some("desk"), now - 60),
+            row("R-3", "CI_WAIT", Some("lab"), now), row("R-4", "DONE", Some("old"), now - 3 * 86_400)], now);
+        assert_eq!(local, HashSet::from(["L-1", "R-1", "R-2", "R-3", "R-4"].map(String::from)),
+            "boxes of worker runs are never reaped here (a shared Docker would show them)");
+        assert_eq!(workers, BTreeMap::from([("desk".to_string(), vec!["R-1".to_string()]), ("lab".to_string(), vec![])]),
+            "a worker with only long-finished runs isn't asked");
+    }
+
+    #[test]
+    fn the_startup_sweep_leaves_worker_runs_and_other_roots_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let ours = format!("{}\t{}", crate::runner::root_id(root).unwrap(), root.display());
+        let b = |key: &str, root: &str, managed: bool, running: bool| crate::stack::BoxInfo {
+            key: key.into(), root: root.into(), repo: String::new(), memory: 0, volume: String::new(), proxy_key: String::new(), managed, running,
+        };
+        let boxes = vec![b("L-1", &ours, true, true), b("R-1", &ours, true, true), b("T-1", "someone-else\t/other", true, true),
+            b("U-1", "", true, true), b("L-2", &ours, true, false), b("L-3", &ours, false, true)];
+        let remote = HashSet::from(["R-1".to_string()]);
+        assert_eq!(startup_sweep_keys(root, boxes, &remote), ["L-1", "U-1"]);
+    }
+
+    #[test]
+    fn workers_take_repos_without_files_host_images_or_host_setup() {
+        let repo = |y: &str| serde_yaml::from_str::<profile::Repo>(y).unwrap();
+        assert!(check_remote_repo("calcstack", &repo("vcs: local\nstack: {compose: c.yml, service: app}"), "desk").is_ok());
+        assert!(check_remote_repo("calc", &repo("vcs: local\ncommands: {test: x}"), "desk").is_ok());
+        let e = check_remote_repo("aym", &repo("vcs: local\nstack: {compose: c.yml, service: app, files: [.env]}"), "desk").unwrap_err().to_string();
+        assert!(e.contains("files") && e.contains("desk"), "{e}");
+        assert!(check_remote_repo("aym", &repo("vcs: local\nstack: {compose: c.yml, service: app, preload_images: [x]}"), "desk").is_err());
+        assert!(check_remote_repo("web", &repo("vcs: local\ncommands: {setup_host: npm ci}"), "desk").unwrap_err().to_string().contains("setup_host"));
+    }
+
+    #[test]
+    fn run_keys_a_worker_cant_name_are_refused_at_placement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = db::open(&tmp.path().join("state.db")).unwrap();
+        let pkg = || crate::packages::Selection { id: "team".into(), version: 1, subagents: false };
+        let long = "W".repeat(65);
+        for key in ["W.1", "W/1", long.as_str()] {
+            let issue: Issue = serde_json::from_value(json!({"key": key, "summary": "test"})).unwrap();
+            let e = start_manual(&conn, &issue, pkg(), None, Some("desk")).unwrap_err().to_string();
+            assert!(e.contains("can't run on worker desk") && e.contains(key), "{e}");
+            let rows: u32 = conn.query_row("SELECT COUNT(*) FROM issues WHERE key = ?1", [key], |r| r.get(0)).unwrap();
+            assert_eq!(rows, 0, "nothing enqueued for {key}");
+        }
+        // This machine takes them as before.
+        let issue: Issue = serde_json::from_str(r#"{"key":"W.1","summary":"test"}"#).unwrap();
+        start_manual(&conn, &issue, pkg(), None, None).unwrap();
+    }
+
+    #[test]
+    fn untouched_reads_the_synced_commit_on_a_worker() {
+        let mut ctx = Ctx { worker: Some("desk".into()), worktree: Some("/elsewhere/K-1".into()), base_sha: Some("b".into()),
+            synced_sha: Some("b".into()), ..Default::default() };
+        assert!(App::untouched(&ctx));
+        ctx.synced_sha = Some("c".into());
+        assert!(!App::untouched(&ctx));
+        ctx.synced_sha = None;
+        assert!(App::untouched(&ctx));
+    }
+
+    fn transcript(laptop: &std::path::Path, job: &str) -> String {
+        std::fs::read_to_string(laptop.join("data/jobs").join(job).join("stream.jsonl")).unwrap_or_default()
+    }
+
+    /// Op seq files on the laptop: every agent outcome stored is acked, so none stay behind.
+    fn unacked_ops(laptop: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(laptop.join("data/workers/ops")).into_iter().flatten().flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned()).collect()
+    }
+
+    /// A laptop root with repo `calc` (local VCS) and worker `w`, served by an in-process
+    /// daemon whose executor is real except for agent jobs (`ScriptedExecutor`). Nothing here
+    /// runs Docker: the repo has no stack or commands, and scripted jobs start no container.
+    struct WorkerRun {
+        laptop: tempfile::TempDir,
+        worker: tempfile::TempDir,
+        src: PathBuf,
+        base: String,
+        dat: PathBuf,
+        daemon: Option<crate::worker::daemon::Handle>,
+    }
+
+    impl WorkerRun {
+        async fn spawn_daemon(worker: &std::path::Path, dat: &std::path::Path) -> crate::worker::daemon::Handle {
+            let local = LocalExecutor { root: worker.to_path_buf(), boxes: Default::default(), owned_only: true };
+            crate::worker::daemon::spawn(worker, "w", Arc::new(crate::worker::testing::ScriptedExecutor(local)), dat.to_path_buf()).await.unwrap()
+        }
+
+        async fn new() -> WorkerRun {
+            let dat = crate::worker::testing::test_dat_exe();
+            let (laptop, worker) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let src = laptop.path().join("src");
+            let base = crate::worker::testing::repo_with_commits(&src, 3);
+            profile::test_bundle(laptop.path(), "workers:\n  w: {root: /unused, command: ['true']}\n",
+                &format!("calc: {{vcs: local, source: '{}', base: master}}\n", src.display()));
+            std::fs::write(laptop.path().join(".env"), "CLAUDE_TOKEN_C1=tok-test\n").unwrap();
+            std::fs::create_dir_all(laptop.path().join("prompts")).unwrap();
+            std::fs::write(laptop.path().join("prompts/lead.md"), "Lead.").unwrap();
+            std::fs::write(laptop.path().join("lead.json"), "{}").unwrap();
+            let daemon = Some(Self::spawn_daemon(worker.path(), &dat).await);
+            WorkerRun { laptop, worker, src, base, dat, daemon }
+        }
+
+        fn socket(&self) -> PathBuf {
+            crate::worker::daemon::socket_path(self.worker.path())
+        }
+
+        /// A fresh `App` on the laptop root, as a (re)started `dat serve` makes it.
+        fn app(&self) -> App {
+            self.app_giving_up_after(10_000)
+        }
+
+        fn app_giving_up_after(&self, give_up_ms: u64) -> App {
+            use crate::worker::remote::{RemoteExecutor, Timing, Transport};
+            let ms = std::time::Duration::from_millis;
+            let remote = RemoteExecutor::new("w", self.laptop.path(), Transport::Unix(self.socket()), 1).unwrap()
+                .with_relay_exe(self.dat.clone()).with_timing(Timing { base: ms(50), max: ms(200), give_up: ms(give_up_ms) });
+            let conn = db::open(&self.laptop.path().join("data/state.db")).unwrap();
+            let mut app = test_app(self.laptop.path(), profile::load(self.laptop.path(), "t").unwrap(), conn);
+            let mut lead = crate::worker::testing::agent();
+            lead.workspace.mode = "rw".into();
+            lead.prompt = self.laptop.path().join("prompts/lead.md");
+            lead.output_schema = self.laptop.path().join("lead.json");
+            app.agents.insert("lead".into(), lead);
+            app.creds = vec![Credential { id: "c1".into(), kind: "subscription".into(), max_concurrent: 2, reserve_for_human: false, enabled: true }];
+            app.remotes.lock().unwrap().insert("w".into(), Arc::new(remote));
+            app
+        }
+
+        /// Run W-1 on the worker, with its worktree made.
+        async fn started(&self, app: &App) -> Ctx {
+            let issue: Issue = serde_json::from_str(r#"{"key":"W-1","summary":"test"}"#).unwrap();
+            app.db(|c| enqueue(c, &issue, "test")).unwrap();
+            let mut ctx = Ctx { repo: Some("calc".into()), worker: Some("w".into()), ..Default::default() };
+            app.ensure_worktree("W-1", &mut ctx).await.unwrap();
+            app.save_ctx("W-1", &ctx).unwrap();
+            ctx
+        }
+    }
+
+    #[tokio::test]
+    async fn a_worker_run_syncs_code_runs_a_job_and_fetches_it_back() {
+        let w = WorkerRun::new().await;
+        let app = w.app();
+        let mut ctx = w.started(&app).await;
+        let wt = ctx.worktree.clone().unwrap();
+        assert!(wt.starts_with(w.worker.path()), "the worktree lives on the worker: {}", wt.display());
+        assert_eq!(ctx.base_sha.as_deref(), Some(w.base.as_str()));
+        assert_eq!(ctx.synced_sha, ctx.base_sha);
+        assert!(App::untouched(&ctx));
+
+        // The lead is rw, so on this machine it would get /refs of every repository: the daemon
+        // refuses any, so this job passing shows none were sent.
+        let out = app.agent("W-1", &mut ctx, "lead", json!({})).await.unwrap();
+        assert_eq!(out["summary"], "scripted");
+        let job = out["_job"].as_str().unwrap().to_string();
+        let synced = ctx.synced_sha.clone().unwrap();
+        assert_ne!(synced, w.base);
+        assert_eq!(crate::worker::testing::git(&w.src, &["rev-parse", "refs/dat/run/W-1"]), synced);
+        assert_eq!(crate::worker::testing::git(&w.src, &["show", "refs/dat/run/W-1:agent.txt"]), job);
+        assert!(ctx.remote_op.is_none());
+        assert!(!App::untouched(&ctx));
+        assert!(transcript(w.laptop.path(), &job).contains("step 0"), "the laptop has the worker's transcript");
+        assert_eq!(unacked_ops(w.laptop.path()), Vec::<String>::new(), "the outcome was acked");
+
+        // A failed fetch-back leaves synced_sha where it was.
+        let exec = app.executor(&ctx).unwrap();
+        let mut broken = ctx.clone();
+        broken.branch = Some("no-such-branch".into());
+        assert!(app.fetch_back("W-1", &mut broken, &*exec).await.is_err());
+        assert_eq!(broken.synced_sha.as_deref(), Some(synced.as_str()));
+
+        let repo = app.repo(&ctx).unwrap().clone();
+        exec.squash(&wt, &w.base, "feat: scripted").await.unwrap();
+        app.publish("W-1", &mut ctx, &repo, &*exec).await.unwrap();
+        assert_eq!(Some(crate::worker::testing::git(&w.src, &["rev-parse", "refs/heads/w-W-1"])), ctx.synced_sha);
+        assert_eq!(crate::worker::testing::git(&w.src, &["log", "-1", "--format=%s", "refs/heads/w-W-1"]), "feat: scripted");
+        app.db(|c| {
+            let synced: u32 = c.query_row("SELECT COUNT(*) FROM events WHERE kind = 'synced' AND json_extract(json, '$.worker') = 'w'", [], |r| r.get(0))?;
+            assert_eq!(synced, 2, "the job's checkpoint and the squash");
+            Ok(())
+        }).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restarted_serve_resumes_the_job_left_running_on_the_worker() {
+        let w = WorkerRun::new().await;
+        let app = w.app();
+        let mut ctx = w.started(&app).await;
+        let input = json!({"script_lines": 6, "gap_ms": 150});
+        let job = {
+            let mut fut = Box::pin(app.agent("W-1", &mut ctx, "lead", input.clone()));
+            let job = loop {
+                tokio::select! {
+                    _ = &mut fut => panic!("the job ended before the simulated restart"),
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+                }
+                if let Some(r) = app.load("W-1").unwrap().2.remote_op {
+                    if transcript(w.laptop.path(), &r.job).lines().count() >= 2 {
+                        break r.job;
+                    }
+                }
+            };
+            std::mem::forget(fut); // a crash: no destructor runs, so the op isn't cancelled
+            job
+        };
+        let app2 = w.app();
+        let (state, _, mut ctx) = app2.load("W-1").unwrap();
+        app2.settle_remote("W-1", state, &mut ctx).await.unwrap();
+        assert!(ctx.remote_op.as_ref().is_some_and(|r| r.outcome.is_some()), "followed to its end");
+        assert_eq!(unacked_ops(w.laptop.path()), Vec::<String>::new(), "acked once stored in ctx");
+        // Settled once: the stored outcome is never resumed again.
+        let before = serde_json::to_value(&ctx).unwrap();
+        app2.settle_remote("W-1", state, &mut ctx).await.unwrap();
+        assert_eq!(serde_json::to_value(&ctx).unwrap(), before);
+        let out = app2.agent("W-1", &mut ctx, "lead", input).await.unwrap();
+        assert_eq!(out["_job"], job.as_str(), "the settled outcome stands in for the call");
+        assert_eq!(transcript(w.laptop.path(), &job).lines().count(), 6, "every line once");
+        assert!(ctx.remote_op.is_none());
+        assert_eq!(crate::worker::testing::git(&w.src, &["show", "refs/dat/run/W-1:agent.txt"]), job);
+        app2.db(|c| {
+            let resumed: u32 = c.query_row("SELECT COUNT(*) FROM events WHERE job_id = ?1 AND kind = 'job_started' AND json_extract(json, '$.resumed')", [&job], |r| r.get(0))?;
+            assert_eq!(resumed, 1);
+            Ok(())
+        }).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_lost_worker_keeps_the_op_and_the_retry_follows_it() {
+        let w = WorkerRun::new().await;
+        let app = w.app_giving_up_after(600);
+        let mut ctx = w.started(&app).await;
+        // Settled already in this serve: a pending op is followed all the same.
+        app.settled.lock().unwrap().insert("W-1".into());
+        let input = json!({"script_lines": 8, "gap_ms": 150});
+        let hidden = w.worker.path().join("hidden.sock");
+        let cut = async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                if let Some(r) = app.load("W-1").unwrap().2.remote_op {
+                    if transcript(w.laptop.path(), &r.job).lines().count() >= 2 {
+                        break;
+                    }
+                }
+            }
+            // The worker's daemon runs on; this laptop just can't reach it.
+            std::fs::rename(w.socket(), &hidden).unwrap();
+            app.remote("w").unwrap().drop_connection();
+        };
+        let (out, ()) = tokio::join!(app.agent("W-1", &mut ctx, "lead", input.clone()), cut);
+        let e = out.unwrap_err();
+        assert!(e.downcast_ref::<crate::worker::WorkerLost>().is_some(), "{e:#}");
+        let r = ctx.remote_op.clone().expect("no verdict about the op: kept");
+        assert!(r.outcome.is_none());
+        assert_eq!(app.load("W-1").unwrap().2.remote_op.map(|r| r.op), Some(r.op.clone()));
+
+        std::fs::rename(&hidden, w.socket()).unwrap();
+        let (state, _, _) = app.load("W-1").unwrap();
+        app.settle_remote("W-1", state, &mut ctx).await.unwrap();
+        assert!(ctx.remote_op.as_ref().is_some_and(|r| r.outcome.is_some()));
+        let out = app.agent("W-1", &mut ctx, "lead", input).await.unwrap();
+        assert_eq!(out["_job"], r.job.as_str(), "the same job, not a second one");
+        assert_eq!(transcript(w.laptop.path(), &r.job).lines().count(), 8, "every line once");
+        let status = w.daemon.as_ref().unwrap().daemon.ops.status(&r.op).unwrap().map(|s| s.as_str().to_string());
+        assert_eq!(status.as_deref(), Some("done"), "never cancelled");
+        assert_eq!(unacked_ops(w.laptop.path()), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_daemon_restart_redoes_the_job_from_its_checkpoint() {
+        let mut w = WorkerRun::new().await;
+        let app = w.app();
+        let mut ctx = w.started(&app).await;
+        let daemon = w.daemon.take().unwrap();
+        let (laptop, worker, dat) = (w.laptop.path().to_path_buf(), w.worker.path().to_path_buf(), w.dat.clone());
+        let app_ref = &app;
+        let restart = async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                if let Some(r) = app_ref.load("W-1").unwrap().2.remote_op {
+                    if transcript(&laptop, &r.job).lines().count() >= 2 {
+                        break;
+                    }
+                }
+            }
+            daemon.kill();
+            WorkerRun::spawn_daemon(&worker, &dat).await
+        };
+        let (out, d2) = tokio::join!(app.agent("W-1", &mut ctx, "lead", json!({"script_lines": 8, "gap_ms": 150})), restart);
+        w.daemon = Some(d2);
+        let out = out.unwrap();
+        let job = out["_job"].as_str().unwrap().to_string();
+        app.db(|c| {
+            let count = |kind: &str| c.query_row("SELECT COUNT(*) FROM events WHERE job_id = ?1 AND kind = ?2", params![job, kind], |r| r.get::<_, u32>(0));
+            assert_eq!(count("job_started")?, 2, "started again after the restart");
+            let lost: String = c.query_row("SELECT json_extract(json, '$.error') FROM events WHERE job_id = ?1 AND kind = 'job_finished' ORDER BY seq LIMIT 1", [&job], |r| r.get(0))?;
+            assert_eq!(lost, "worker restarted");
+            Ok(())
+        }).unwrap();
+        assert_eq!(crate::worker::testing::git(&w.src, &["show", "refs/dat/run/W-1:agent.txt"]), job);
+        // Two ops appended to one transcript, each line of each once: the redo's eight last.
+        let lines: Vec<String> = transcript(w.laptop.path(), &job).lines().map(String::from).collect();
+        assert!(lines.len() >= 10, "{lines:?}");
+        for (i, l) in lines[lines.len() - 8..].iter().enumerate() {
+            assert!(l.contains(&format!("step {i}")), "{l}");
+        }
+        assert_eq!(unacked_ops(w.laptop.path()), Vec::<String>::new(), "the restarted op's verdict was acked too");
+    }
+
+    #[tokio::test]
+    async fn a_stopped_worker_run_acks_its_op() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "workers:\n  w: {root: /unused, command: ['true']}\n", "{}\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let issue: Issue = serde_json::from_str(r#"{"key":"S-1","summary":"test"}"#).unwrap();
+        enqueue(&conn, &issue, "test").unwrap();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        // A result stored for the op after its cancel went out (a cancel racing the follow).
+        let seq = tmp.path().join("data/workers/ops/op-s.seq");
+        std::fs::create_dir_all(seq.parent().unwrap()).unwrap();
+        std::fs::write(&seq, r#"{"next":3,"offset":10,"result":{"err":"cancelled"}}"#).unwrap();
+        let (_, _, mut ctx) = app.load("S-1").unwrap();
+        ctx.worker = Some("w".into());
+        ctx.remote_op = Some(RemoteOp { op: "op-s".into(), job: "S-1-lead-x".into(), role: "lead".into(), credential: "c1".into(), outcome: None });
+        app.save_ctx("S-1", &ctx).unwrap();
+        app.db(|c| db::request_stop(c, "S-1")).unwrap();
+        app.step_cancellable("S-1").await.unwrap();
+        let (state, _, ctx) = app.load("S-1").unwrap();
+        assert_eq!(state, IssueState::Done);
+        assert!(ctx.remote_op.is_none());
+        assert!(!seq.exists(), "acked");
     }
 
     #[test]
