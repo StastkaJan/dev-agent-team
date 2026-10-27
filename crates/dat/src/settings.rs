@@ -70,11 +70,46 @@ pub struct WorkerRow {
     pub command: Option<Vec<String>>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 struct WorkersSave {
+    profile: String,
     revision: String,
     workers: Vec<WorkerRow>,
+}
+
+/// `input` as a workers save. Errors name where the JSON is wrong, never the values in it
+/// (a `command` argv could carry a token).
+fn parse_workers_save(input: Value) -> Result<WorkersSave> {
+    fn at<T: serde::de::DeserializeOwned>(v: Option<&Value>, path: &str) -> Result<T> {
+        serde_json::from_value(v.cloned().unwrap_or(Value::Null)).map_err(|_| anyhow::anyhow!("invalid workers JSON at {path}"))
+    }
+    fn keys(v: &serde_json::Map<String, Value>, allowed: &[&str], path: &str) -> Result<()> {
+        // The key itself is input too, so it isn't named.
+        ensure!(v.keys().all(|k| allowed.contains(&k.as_str())), "invalid workers JSON at {path}: unknown field");
+        Ok(())
+    }
+    let top = input.as_object().ok_or_else(|| anyhow::anyhow!("invalid workers JSON at $"))?;
+    keys(top, &["profile", "revision", "workers"], "$")?;
+    let items: Vec<Value> = at(top.get("workers"), "$.workers")?;
+    let mut workers = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let p = format!("$.workers[{i}]");
+        let row = item.as_object().ok_or_else(|| anyhow::anyhow!("invalid workers JSON at {p}"))?;
+        keys(row, &["name", "ssh", "root", "jobs", "drain", "command"], &p)?;
+        workers.push(WorkerRow {
+            name: at(row.get("name"), &format!("{p}.name"))?,
+            ssh: at(row.get("ssh"), &format!("{p}.ssh"))?,
+            root: at(row.get("root"), &format!("{p}.root"))?,
+            jobs: at(row.get("jobs"), &format!("{p}.jobs"))?,
+            drain: at::<Option<bool>>(row.get("drain"), &format!("{p}.drain"))?.unwrap_or(false),
+            command: at(row.get("command"), &format!("{p}.command"))?,
+        });
+    }
+    Ok(WorkersSave {
+        profile: at(top.get("profile"), "$.profile")?,
+        revision: at(top.get("revision"), "$.revision")?,
+        workers,
+    })
 }
 
 /// Workers live only in config/local/<profile>/profile.yaml (spec §7.1).
@@ -84,17 +119,43 @@ fn workers_file(root: &Path) -> Result<(String, PathBuf)> {
     Ok((name.clone(), profile::overlay_dir(root, &name).join("profile.yaml")))
 }
 
-/// What a form loaded, so a save can tell the file changed since: the digest of its bytes.
-pub fn file_revision(path: &Path) -> Result<String> {
+/// The file's bytes, `None` when it is missing.
+fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
     match std::fs::read(path) {
-        Ok(b) => Ok(crate::worker::digest(&b)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok("none".into()),
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
 }
 
-fn read_workers(path: &Path) -> Result<BTreeMap<String, profile::Worker>> {
-    Ok(match document(path)?.get("workers") {
+/// What a form loaded, so a save can tell the file changed since: a digest of the profile's
+/// name and the file's bytes, or of the name and "missing". Two profiles never share one.
+fn workers_revision(profile: &str, bytes: Option<&[u8]>) -> String {
+    let mut b = profile.as_bytes().to_vec();
+    b.push(0);
+    match bytes {
+        Some(x) => {
+            b.push(b'f');
+            b.extend_from_slice(x);
+        }
+        None => b.push(b'-'),
+    }
+    crate::worker::digest(&b)
+}
+
+/// The revision of `profile`'s local file at `path` as it is now.
+#[cfg(test)]
+pub fn file_revision(profile: &str, path: &Path) -> Result<String> {
+    Ok(workers_revision(profile, read_bytes(path)?.as_deref()))
+}
+
+fn utf8<'a>(path: &Path, bytes: Option<&'a [u8]>) -> Result<&'a str> {
+    std::str::from_utf8(bytes.unwrap_or_default()).with_context(|| format!("{}: not UTF-8", path.display()))
+}
+
+fn parse_workers(path: &Path, text: &str) -> Result<BTreeMap<String, profile::Worker>> {
+    let doc: serde_yaml::Value = if text.trim().is_empty() { serde_yaml::Value::Null } else { serde_yaml::from_str(text)? };
+    Ok(match doc.get("workers") {
         Some(v) => serde_yaml::from_value(v.clone()).with_context(|| format!("{}: workers", path.display()))?,
         None => BTreeMap::new(),
     })
@@ -111,22 +172,27 @@ fn settings_lock(root: &Path) -> Result<std::fs::File> {
 
 pub fn workers_read(root: &Path) -> Result<Value> {
     let (name, path) = workers_file(root)?;
-    let rows: Vec<WorkerRow> = read_workers(&path)?
+    // One read: the rows and the revision come from the same bytes.
+    let bytes = read_bytes(&path)?;
+    let rows: Vec<WorkerRow> = parse_workers(&path, utf8(&path, bytes.as_deref())?)?
         .into_iter()
         .map(|(n, w)| WorkerRow { name: n, ssh: w.ssh, root: w.root, jobs: w.jobs, drain: w.drain, command: w.command })
         .collect();
-    Ok(json!({"profile": name, "file": path.display().to_string(), "exists": path.exists(),
-        "revision": file_revision(&path)?, "workers": rows}))
+    Ok(json!({"profile": name, "file": path.display().to_string(), "exists": bytes.is_some(),
+        "revision": workers_revision(&name, bytes.as_deref()), "workers": rows}))
 }
 
 /// `text` with its top-level `workers:` block replaced by `block`, or removed, and every
 /// other line kept as it is. A file with no other keys (empty, comments, `{}`) gets the block
 /// after its comments. A file left without keys gets `{}`, since an empty overlay would
-/// replace the whole profile.
+/// replace the whole profile. A CRLF file gets the block with CRLF.
 pub(crate) fn splice_workers(text: &str, block: Option<&str>) -> String {
-    let block = block.unwrap_or("");
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let block = block.unwrap_or("").replace("\r\n", "\n").replace('\n', eol);
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let key = |l: &str| !l.starts_with([' ', '\t', '#']) && !l.trim().is_empty();
+    // `---`, `...` and `%` directives hold no setting: a file with only those is empty.
+    let content = |l: &str| key(l) && !matches!(l.trim_end(), "---" | "...") && !l.starts_with('%');
     let indented = |l: &str| l.starts_with([' ', '\t']) && !l.trim().is_empty();
     let is_workers = |l: &str| l.strip_prefix("workers:").is_some_and(|r| r.trim().is_empty() || r.starts_with([' ', '\t', '#']));
     let mut out = if let Some(start) = lines.iter().position(|l| is_workers(l)) {
@@ -139,34 +205,37 @@ pub(crate) fn splice_workers(text: &str, block: Option<&str>) -> String {
                 end = i + 1;
             }
         }
-        [lines[..start].concat(), block.to_string(), lines[end..].concat()].concat()
+        [lines[..start].concat(), block, lines[end..].concat()].concat()
     } else if lines.iter().all(|l| !key(l) || l.trim() == "{}") {
         let kept: String = lines.iter().filter(|l| l.trim() != "{}").copied().collect();
-        let sep = if kept.is_empty() || kept.ends_with('\n') { "" } else { "\n" };
+        let sep = if kept.is_empty() || kept.ends_with('\n') { "" } else { eol };
         format!("{kept}{sep}{block}")
     } else {
-        let sep = if text.ends_with('\n') { "" } else { "\n" };
+        let sep = if text.ends_with('\n') { "" } else { eol };
         format!("{text}{sep}{block}")
     };
-    if !out.lines().any(key) {
+    if !out.lines().any(content) {
         if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
+            out.push_str(eol);
         }
-        out.push_str("{}\n");
+        out.push_str("{}");
+        out.push_str(eol);
     }
     out
 }
 
-/// The splice changed nothing but `workers`, and `workers` reads back as `want`.
+/// The splice changed nothing but `workers`, `workers` reads back as `want`, and the new
+/// file is a mapping (a null overlay would replace the whole profile).
 fn verify_splice(old: &str, new: &str, want: &BTreeMap<String, profile::Worker>) -> Result<()> {
-    let parse = |t: &str| -> Result<serde_yaml::Mapping> {
+    let parse = |t: &str| -> Result<Option<serde_yaml::Mapping>> {
         match serde_yaml::from_str::<serde_yaml::Value>(t)? {
-            serde_yaml::Value::Mapping(m) => Ok(m),
-            serde_yaml::Value::Null => Ok(Default::default()),
+            serde_yaml::Value::Mapping(m) => Ok(Some(m)),
+            serde_yaml::Value::Null => Ok(None),
             _ => bail!("the file is not a YAML mapping"),
         }
     };
-    let (mut before, mut after) = (parse(old)?, parse(new)?);
+    let mut before = if old.trim().is_empty() { Default::default() } else { parse(old)?.unwrap_or_default() };
+    let mut after = parse(new)?.context("the file would be left empty")?;
     let got: BTreeMap<String, profile::Worker> = match after.remove("workers") {
         Some(v) => serde_yaml::from_value(v)?,
         None => BTreeMap::new(),
@@ -178,7 +247,7 @@ fn verify_splice(old: &str, new: &str, want: &BTreeMap<String, profile::Worker>)
 }
 
 pub fn workers_save(root: &Path, conn: &Connection, input: Value) -> Result<Value> {
-    let save: WorkersSave = serde_json::from_value(input).context("workers: bad input")?;
+    let save = parse_workers_save(input)?;
     let (name, path) = workers_file(root)?;
     let mut want = BTreeMap::new();
     for r in save.workers {
@@ -187,8 +256,14 @@ pub fn workers_save(root: &Path, conn: &Connection, input: Value) -> Result<Valu
         ensure!(want.insert(r.name.clone(), w).is_none(), "two workers are named {}", r.name);
     }
     let _lock = settings_lock(root)?;
-    ensure!(file_revision(&path)? == save.revision, "config/local/{name}/profile.yaml changed outside the app — reload");
-    for (n, old) in read_workers(&path)? {
+    // One read under the lock: the revision check and the splice see the same bytes.
+    let bytes = read_bytes(&path)?;
+    ensure!(
+        save.profile == name && workers_revision(&name, bytes.as_deref()) == save.revision,
+        "config/local/{name}/profile.yaml changed outside the app — reload"
+    );
+    let text = utf8(&path, bytes.as_deref())?;
+    for (n, old) in parse_workers(&path, text)? {
         if want.get(&n).is_some_and(|w| w.root == old.root) {
             continue;
         }
@@ -196,11 +271,6 @@ pub fn workers_save(root: &Path, conn: &Connection, input: Value) -> Result<Valu
             "SELECT COUNT(*) FROM issues WHERE state != 'DONE' AND json_extract(ctx, '$.worker') = ?1", [&n], |r| r.get(0))?;
         ensure!(unfinished == 0, "worker {n} has {unfinished} unfinished run(s): let them finish before removing it or changing its root");
     }
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e.into()),
-    };
     let block = if want.is_empty() {
         None
     } else {
@@ -209,8 +279,8 @@ pub fn workers_save(root: &Path, conn: &Connection, input: Value) -> Result<Valu
         top.insert("workers".into(), serde_yaml::Value::Mapping(workers));
         Some(serde_yaml::to_string(&top)?)
     };
-    let new = splice_workers(&text, block.as_deref());
-    verify_splice(&text, &new, &want).context("can't change `workers:` in this file safely; edit it by hand (Open config file)")?;
+    let new = splice_workers(text, block.as_deref());
+    verify_splice(text, &new, &want).context("can't change `workers:` in this file safely; edit it by hand (Open config file)")?;
     std::fs::create_dir_all(path.parent().context("profile directory")?)?;
     atomic_write(&path, new.as_bytes(), false)?;
     workers_read(root)
@@ -483,6 +553,7 @@ pub async fn apply(root: &Path, conn: &Connection, action: &str, input: Value) -
                 }
             }
             // Both documents are fully validated before either file is replaced.
+            let _lock = settings_lock(root)?;
             std::fs::create_dir_all(&local)?;
             for (file, team, mine) in [("repos.yaml", &team_repos, &repos), ("profile.yaml", &team_doc, &doc)] {
                 let path = local.join(file);
@@ -992,8 +1063,8 @@ mod tests {
         let default = std::fs::read(tmp.path().join("profiles/default/profile.yaml")).unwrap();
         let read = workers_read(tmp.path()).unwrap();
         assert_eq!(read["workers"][0]["name"], "old");
-        assert_eq!(read["revision"], file_revision(&path).unwrap());
-        let saved = workers_save(tmp.path(), &conn, json!({"revision": read["revision"], "workers": [
+        assert_eq!(read["revision"], file_revision("t", &path).unwrap());
+        let saved = workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": read["revision"], "workers": [
             {"name": "desk", "ssh": "mrc@desk.lan:2222", "root": "~/dat-worker", "jobs": 2, "drain": true, "command": null}]})).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.starts_with("# my laptop\nboxes:\n  max: 1 # small box budget\nworkers:\n"), "{text}");
@@ -1003,7 +1074,7 @@ mod tests {
         assert_eq!(p.workers["desk"], profile::Worker { ssh: Some("mrc@desk.lan:2222".into()), root: "~/dat-worker".into(), jobs: 2, drain: true, command: None });
         assert_eq!(p.boxes.max, 1);
         assert!(p.review.auto);
-        assert_eq!(saved["revision"], file_revision(&path).unwrap());
+        assert_eq!(saved["revision"], file_revision("t", &path).unwrap());
         // Only the local layer is written.
         assert_eq!(std::fs::read(tmp.path().join("profiles/t/repos.yaml")).unwrap(), repos);
         assert_eq!(std::fs::read(tmp.path().join("profiles/default/profile.yaml")).unwrap(), default);
@@ -1016,7 +1087,7 @@ mod tests {
         let read = workers_read(tmp.path()).unwrap();
         let path = tmp.path().join("config/local/t/profile.yaml");
         std::fs::write(&path, "workers:\n  desk: {ssh: mrc@desk.lan, root: ~/w, jobs: 1}\n").unwrap();
-        let e = workers_save(tmp.path(), &conn, json!({"revision": read["revision"], "workers": []})).unwrap_err().to_string();
+        let e = workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": read["revision"], "workers": []})).unwrap_err().to_string();
         assert_eq!(e, "config/local/t/profile.yaml changed outside the app — reload");
         assert!(std::fs::read_to_string(&path).unwrap().contains("jobs: 1"));
     }
@@ -1028,19 +1099,19 @@ mod tests {
         let stale = "config/local/t/profile.yaml changed outside the app — reload";
         let read = workers_read(tmp.path()).unwrap();
         std::fs::remove_file(&path).unwrap();
-        let e = workers_save(tmp.path(), &conn, json!({"revision": read["revision"], "workers": []})).unwrap_err().to_string();
+        let e = workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": read["revision"], "workers": []})).unwrap_err().to_string();
         assert_eq!(e, stale);
         assert!(!path.exists());
         let read = workers_read(tmp.path()).unwrap();
-        assert_eq!((read["revision"].as_str(), read["exists"].as_bool()), (Some("none"), Some(false)));
+        assert_eq!((read["revision"].as_str(), read["exists"].as_bool()), (Some(workers_revision("t", None).as_str()), Some(false)));
         std::fs::write(&path, "boxes: {max: 1}\n").unwrap();
-        let e = workers_save(tmp.path(), &conn, json!({"revision": "none", "workers": [worker_row("desk", "mrc@desk.lan", "~/w")]}))
+        let e = workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": workers_revision("t", None), "workers": [worker_row("desk", "mrc@desk.lan", "~/w")]}))
             .unwrap_err().to_string();
         assert_eq!(e, stale);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "boxes: {max: 1}\n");
         // A missing file is created on save, with only the workers block.
         std::fs::remove_file(&path).unwrap();
-        workers_save(tmp.path(), &conn, json!({"revision": "none", "workers": [worker_row("desk", "mrc@desk.lan", "~/w")]})).unwrap();
+        workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": workers_revision("t", None), "workers": [worker_row("desk", "mrc@desk.lan", "~/w")]})).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "workers:\n  desk:\n    ssh: mrc@desk.lan\n    root: ~/w\n    jobs: 3\n");
     }
 
@@ -1048,22 +1119,134 @@ mod tests {
     fn workers_save_validates_and_keeps_workers_with_runs() {
         let (tmp, conn) = workers_bundle("workers:\n  desk: {ssh: mrc@desk.lan, root: ~/w}\n");
         let rev = || workers_read(tmp.path()).unwrap()["revision"].clone();
-        let e = format!("{:#}", workers_save(tmp.path(), &conn, json!({"revision": rev(), "workers": [worker_row("x", "nohost", "~/w")]})).unwrap_err());
+        let e = format!("{:#}", workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": rev(), "workers": [worker_row("x", "nohost", "~/w")]})).unwrap_err());
         assert!(e.contains("worker x") && e.contains("user@host"), "{e}");
-        let e = workers_save(tmp.path(), &conn, json!({"revision": rev(), "workers": [worker_row("x", "a@b", "~/w"), worker_row("x", "a@c", "~/v")]})).unwrap_err().to_string();
+        let e = workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": rev(), "workers": [worker_row("x", "a@b", "~/w"), worker_row("x", "a@c", "~/v")]})).unwrap_err().to_string();
         assert!(e.contains("two workers are named x"), "{e}");
-        assert!(workers_save(tmp.path(), &conn, json!({"revision": rev(), "workers": [], "extra": 1})).is_err(), "unknown fields are refused");
+        assert!(workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": rev(), "workers": [], "extra": 1})).is_err(), "unknown fields are refused");
         conn.execute("INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('K-1', 'IMPLEMENTING', 0, 0, '{\"worker\":\"desk\"}')", []).unwrap();
         for workers in [json!([]), json!([worker_row("desk", "mrc@desk.lan", "~/other")])] {
-            let e = workers_save(tmp.path(), &conn, json!({"revision": rev(), "workers": workers})).unwrap_err().to_string();
+            let e = workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": rev(), "workers": workers})).unwrap_err().to_string();
             assert!(e.contains("worker desk has 1 unfinished run"), "{e}");
         }
         // A new address and drain are fine with runs there.
         let mut row = worker_row("desk", "mrc@10.0.0.9", "~/w");
         row["drain"] = json!(true);
-        workers_save(tmp.path(), &conn, json!({"revision": rev(), "workers": [row]})).unwrap();
+        workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": rev(), "workers": [row]})).unwrap();
         let w = &profile::load(tmp.path(), "t").unwrap().workers["desk"];
         assert!(w.drain && w.ssh.as_deref() == Some("mrc@10.0.0.9"));
+    }
+
+    #[test]
+    fn workers_save_is_bound_to_the_profile_it_loaded() {
+        let (tmp, conn) = workers_bundle("{}\n");
+        let t_path = tmp.path().join("config/local/t/profile.yaml");
+        let u_path = tmp.path().join("config/local/u/profile.yaml");
+        std::fs::remove_file(&t_path).unwrap();
+        let read = workers_read(tmp.path()).unwrap();
+        assert_eq!(read["profile"], "t");
+        // Missing or identical files of two profiles still have different revisions.
+        assert_ne!(workers_revision("t", None), workers_revision("u", None));
+        assert_ne!(workers_revision("t", Some(b"{}\n")), workers_revision("u", Some(b"{}\n")));
+        assert_ne!(workers_revision("t", None), workers_revision("t", Some(b"")));
+        std::fs::write(tmp.path().join("config/active_profile"), "u").unwrap();
+        let stale = "config/local/u/profile.yaml changed outside the app — reload";
+        let row = [worker_row("desk", "mrc@desk.lan", "~/w")];
+        for profile in ["t", "u"] {
+            let e = workers_save(tmp.path(), &conn, json!({"profile": profile, "revision": read["revision"], "workers": row})).unwrap_err();
+            assert_eq!(e.to_string(), stale);
+        }
+        let e = workers_save(tmp.path(), &conn, json!({"revision": read["revision"], "workers": row})).unwrap_err();
+        assert_eq!(e.to_string(), "invalid workers JSON at $.profile");
+        assert!(!u_path.exists() && !t_path.exists());
+        let read = workers_read(tmp.path()).unwrap();
+        assert_eq!(read["profile"], "u");
+        workers_save(tmp.path(), &conn, json!({"profile": "u", "revision": read["revision"], "workers": row})).unwrap();
+        assert!(u_path.exists() && !t_path.exists());
+    }
+
+    #[test]
+    fn bad_workers_json_names_the_place_not_the_value() {
+        let (tmp, conn) = workers_bundle("{}\n");
+        let rev = workers_read(tmp.path()).unwrap()["revision"].clone();
+        let mut row = worker_row("desk", "mrc@desk.lan", "~/w");
+        let cases = [
+            (json!({"profile": "t", "revision": rev, "workers": [{"jobs": "sk-SECRET"}]}), "$.workers[0]"),
+            (json!({"profile": "t", "revision": rev, "workers": "sk-SECRET"}), "$.workers"),
+            (json!({"profile": "t", "revision": rev, "workers": [], "sk-SECRET": 1}), "$"),
+            (json!({"profile": "t", "revision": rev, "workers": [], "extra": "sk-SECRET"}), "$: unknown field"),
+            (json!({"profile": "t", "revision": rev, "workers": [{"name": "desk", "root": "/w", "jobs": 1, "sk-SECRET": 1}]}), "$.workers[0]: unknown field"),
+            (json!(["sk-SECRET"]), "$"),
+        ];
+        for (input, at) in cases {
+            let e = format!("{:#}", workers_save(tmp.path(), &conn, input).unwrap_err());
+            assert!(e.starts_with(&format!("invalid workers JSON at {at}")) && !e.contains("SECRET"), "{e}");
+        }
+        for (field, bad, at) in [("jobs", json!("sk-SECRET"), "jobs"), ("command", json!(["dat", 1, "sk-SECRET"]), "command"), ("ssh", json!(["sk-SECRET"]), "ssh")] {
+            row[field] = bad;
+            let e = format!("{:#}", workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": rev, "workers": [row.clone()]})).unwrap_err());
+            assert_eq!(e, format!("invalid workers JSON at $.workers[0].{at}"));
+            row = worker_row("desk", "mrc@desk.lan", "~/w");
+        }
+    }
+
+    #[test]
+    fn a_crlf_file_stays_crlf() {
+        let (tmp, conn) = workers_bundle("boxes:\r\n  max: 1\r\nworkers:\r\n  old: {ssh: mrc@old.lan, root: /w}\r\nreview:\r\n  auto: true\r\n");
+        let read = workers_read(tmp.path()).unwrap();
+        workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": read["revision"], "workers": [worker_row("desk", "mrc@desk.lan", "~/w")]})).unwrap();
+        let text = std::fs::read_to_string(tmp.path().join("config/local/t/profile.yaml")).unwrap();
+        assert!(!text.replace("\r\n", "").contains('\n'), "{text:?}");
+        assert!(text.starts_with("boxes:\r\n  max: 1\r\nworkers:\r\n  desk:\r\n") && text.ends_with("review:\r\n  auto: true\r\n"), "{text:?}");
+        let p = profile::load(tmp.path(), "t").unwrap();
+        assert!(p.review.auto && p.boxes.max == 1 && p.workers.contains_key("desk"));
+        assert_eq!(splice_workers("a: 1\r\n", None), "a: 1\r\n");
+        assert_eq!(splice_workers("# c\r\nworkers: {}\r\n", None), "# c\r\n{}\r\n");
+    }
+
+    #[test]
+    fn removing_the_last_worker_never_leaves_a_null_overlay() {
+        // A null overlay replaces the whole profile: `profile::load` then fails.
+        let (tmp, conn) = workers_bundle("---\n");
+        assert!(profile::load(tmp.path(), "t").is_err());
+        for local in ["---\nworkers:\n  desk: {ssh: mrc@desk.lan, root: ~/w}\n", "%YAML 1.1\n---\nworkers:\n  desk: {ssh: mrc@desk.lan, root: ~/w}\n"] {
+            let path = tmp.path().join("config/local/t/profile.yaml");
+            std::fs::write(&path, local).unwrap();
+            let read = workers_read(tmp.path()).unwrap();
+            workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": read["revision"], "workers": []})).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains("{}\n"), "{text:?}");
+            let p = profile::load(tmp.path(), "t").unwrap();
+            assert!(p.workers.is_empty() && p.tracker.kind == "local");
+        }
+    }
+
+    #[test]
+    fn layouts_the_splice_cannot_handle_are_refused_untouched() {
+        let unsafe_edit = "can't change `workers:` in this file safely";
+        let w = "{ssh: mrc@desk.lan, root: ~/w}";
+        for (local, refused_by_verify) in [
+            // Flow style whose closing brace sits at column 0.
+            (format!("workers: {{\n  desk: {w}\n}}\nboxes: {{max: 1}}\n"), true),
+            // An anchor on the block, used elsewhere.
+            (format!("workers: &w\n  desk: {w}\nreview: {{auto: true}}\nextra: *w\n"), true),
+            // A multi-line quoted string with a line that looks like a `workers:` key.
+            ("note: \"one\nworkers: two\n  three\"\nboxes: {max: 1}\n".to_string(), true),
+            // Several documents.
+            (format!("workers:\n  desk: {w}\n---\nboxes: {{max: 1}}\n"), false),
+        ] {
+            let (tmp, conn) = workers_bundle(&local);
+            let path = tmp.path().join("config/local/t/profile.yaml");
+            let rev = file_revision("t", &path).unwrap();
+            if refused_by_verify {
+                // The file reads: only the parse-after check stops the save.
+                assert_eq!(workers_read(tmp.path()).unwrap()["revision"], rev, "{local}");
+            }
+            let e = format!("{:#}", workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": rev,
+                "workers": [worker_row("lab", "mrc@lab.lan", "/srv/dat")]})).unwrap_err());
+            assert_eq!(e.contains(unsafe_edit), refused_by_verify, "{local}: {e}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), local);
+        }
     }
 
     #[test]
