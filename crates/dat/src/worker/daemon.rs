@@ -205,6 +205,8 @@ async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: Path
     }
     // A daemon killed while staging left contents no teardown removes; no op runs yet.
     super::files::sweep_incoming(root);
+    // Likewise a host build's context (`data/worker/build/ctx-*`), which holds shipped files.
+    super::images::sweep_contexts(root);
     let sock = socket_path(root);
     let _ = std::fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock).with_context(|| format!("listen on {}", sock.display()))?;

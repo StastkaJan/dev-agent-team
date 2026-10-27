@@ -123,11 +123,86 @@ fn stage_extra(work: &Path, files: &[(PathBuf, String)]) -> Result<Vec<(PathBuf,
     }).collect()
 }
 
+/// Every path tracked under `context` at `base` (blobs, symlinks, submodules), from the root.
+fn tracked_paths(bare: &Path, base: &str, context: &str) -> Result<Vec<String>> {
+    let mut cmd = dat_core::git::hardened();
+    cmd.arg("--literal-pathspecs").arg("--git-dir").arg(bare).args(["ls-tree", "-r", "-z", "--name-only", base]);
+    let p = tree_path(context);
+    if !p.is_empty() {
+        cmd.args(["--", p]);
+    }
+    let out = cmd.output()?;
+    ensure!(out.status.success(), "git ls-tree {base}: {}", String::from_utf8_lossy(&out.stderr).trim());
+    Ok(String::from_utf8_lossy(&out.stdout).split('\0').filter(|p| !p.is_empty()).map(String::from).collect())
+}
+
+/// The first shipped path that is a tracked path, lies under one (a file or symlink), or holds
+/// one (a tracked dir): the tar's later entry would shadow the base commit's.
+pub fn overlay_conflict(tracked: &[String], shipped: &[String]) -> Option<String> {
+    let under = |a: &str, b: &str| a.len() > b.len() && a.starts_with(b) && a.as_bytes()[b.len()] == b'/';
+    shipped.iter().find(|s| tracked.iter().any(|t| t == *s || under(s, t) || under(t, s))).cloned()
+}
+
+/// Drops build contexts a killed daemon left (copies of shipped files). The daemon calls it at
+/// start, before its socket binds, so no build runs; the image locks stay.
+pub fn sweep_contexts(root: &Path) {
+    let Ok(dir) = std::fs::read_dir(root.join("data/worker/build")) else { return };
+    for e in dir.flatten() {
+        if e.file_name().to_string_lossy().starts_with("ctx-") {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+/// The last `cap` bytes of a build's output, so an hour of `--progress=plain` never sits in memory.
+pub struct LogTail {
+    buf: std::collections::VecDeque<u8>,
+    cap: usize,
+    cut: bool,
+}
+
+impl LogTail {
+    pub fn new(cap: usize) -> Self {
+        Self { buf: std::collections::VecDeque::with_capacity(cap), cap, cut: false }
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend(bytes);
+        if self.buf.len() > self.cap {
+            self.buf.drain(..self.buf.len() - self.cap);
+            self.cut = true;
+        }
+    }
+
+    /// The kept text; a line cut at the start is dropped, as it may be half a shipped secret
+    /// that redaction would no longer recognise.
+    pub fn text(&self) -> String {
+        let (a, b) = self.buf.as_slices();
+        let text = String::from_utf8_lossy(&[a, b].concat()).into_owned();
+        match (self.cut, text.find('\n')) {
+            (false, _) => text,
+            (true, Some(i)) => text[i + 1..].to_string(),
+            (true, None) => String::new(),
+        }
+    }
+}
+
+const LOG_TAIL_BYTES: usize = 64 << 10;
+
 /// The build context: the bare repo's `<base>:<context>` as a tar in `work` (0700), plus the
 /// shipped files under the context.
 pub fn context_tar(bare: &Path, base: &str, context: &str, files: &[(PathBuf, String)], work: &Path) -> Result<PathBuf> {
     ensure!(crate::git::valid_sha(base), "{base:?} is not a commit id");
-    let extra = stage_extra(work, &under_context(files, context))?;
+    let inside = under_context(files, context);
+    if !inside.is_empty() {
+        let prefix = match tree_path(context) { "" => String::new(), c => format!("{c}/") };
+        let shipped: Vec<String> = inside.iter().map(|(_, r)| format!("{prefix}{r}")).collect();
+        if let Some(rel) = overlay_conflict(&tracked_paths(bare, base, context)?, &shipped) {
+            anyhow::bail!("shipped file {rel} would replace a path tracked at {base} in the build context {context}: \
+                a worker builds the base commit's context, so `files:` may only add untracked paths");
+        }
+    }
+    let extra = stage_extra(work, &inside)?;
     let tar = work.join("context.tar");
     // `tar.umask=022`: entries are 0644 or 0755 (git's default 002 would make them group-writable).
     let out = dat_core::git::hardened().args(["-c", "tar.umask=022", "--git-dir"]).arg(bare)
@@ -141,7 +216,9 @@ pub fn context_tar(bare: &Path, base: &str, context: &str, files: &[(PathBuf, St
 /// the laptop chose. No secrets, SSH agents, entitlements or mounts either. `root_labels`
 /// (`runner::root_labels`) say which dat root built it.
 pub fn docker_build_args(image: &str, tree: &str, build_args: &BTreeMap<String, String>, root_labels: &[String]) -> Vec<String> {
-    let mut a: Vec<String> = ["build", "--progress=plain", "--label"].map(String::from).to_vec();
+    // `--builder default`: the docker driver on the local daemon, never a remote or
+    // container builder the worker's owner selected.
+    let mut a: Vec<String> = ["build", "--builder", "default", "--progress=plain", "--label"].map(String::from).to_vec();
     a.push(format!("dat.context={tree}"));
     a.extend(root_labels.iter().cloned());
     a.extend(["-t".into(), format!("{image}:{}", dat_tag(tree))]);
@@ -209,14 +286,32 @@ pub async fn build(root: &Path, bare: &Path, base: &str, image: &str, context: &
     let contents: Vec<String> = under_context(files, context).iter()
         .filter_map(|(p, _)| crate::worker::files::read_regular(p).ok())
         .map(|(b, _)| String::from_utf8_lossy(&b).into_owned()).collect();
-    let run = tokio::process::Command::new("docker").args(docker_build_args(image, &tree, build_args, &crate::runner::root_labels(root)))
+    let mut child = tokio::process::Command::new("docker").args(docker_build_args(image, &tree, build_args, &crate::runner::root_labels(root)))
+        .env_remove("DOCKER_CONTEXT").env_remove("BUILDX_BUILDER")
         .stdin(std::fs::File::open(&tar)?).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
-        .kill_on_drop(true).output();
-    let out = tokio::time::timeout(BUILD_TIMEOUT, run).await
+        .kill_on_drop(true).spawn()?;
+    let (stdout, stderr) = (child.stdout.take().context("build stdout")?, child.stderr.take().context("build stderr")?);
+    let log = std::sync::Mutex::new(LogTail::new(LOG_TAIL_BYTES));
+    let drain = |mut r: Box<dyn tokio::io::AsyncRead + Unpin + Send>| {
+        let log = &log;
+        async move {
+            use tokio::io::AsyncReadExt;
+            let mut buf = vec![0u8; 8192];
+            while let Ok(n) = r.read(&mut buf).await {
+                if n == 0 { break; }
+                log.lock().unwrap_or_else(|e| e.into_inner()).push(&buf[..n]);
+            }
+        }
+    };
+    let run = async {
+        tokio::join!(drain(Box::new(stdout)), drain(Box::new(stderr)));
+        child.wait().await
+    };
+    let status = tokio::time::timeout(BUILD_TIMEOUT, run).await
         .map_err(|_| anyhow!("docker build of {image} timed out after {} s", BUILD_TIMEOUT.as_secs()))??;
     drop(work);
-    if !out.status.success() {
-        let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    if !status.success() {
+        let log = log.lock().unwrap_or_else(|e| e.into_inner()).text();
         let log = crate::gates::tail(&redact_contents(&log, &contents));
         return Err(anyhow!("docker build of {image} from {base}:{context} on this worker failed:\n{log}"));
     }
@@ -354,7 +449,7 @@ mod tests {
         let root = ["--label".to_string(), "dat.root=/w".into(), "--label".into(), "dat.root-id=r1".into()];
         let args = docker_build_args("ssp-assets", &tree, &BTreeMap::from([("DOCKER_UID".to_string(), "1000".to_string())]), &root);
         let label = format!("dat.context={tree}");
-        let want = ["build", "--progress=plain", "--label", label.as_str(), "--label", "dat.root=/w", "--label", "dat.root-id=r1",
+        let want = ["build", "--builder", "default", "--progress=plain", "--label", label.as_str(), "--label", "dat.root=/w", "--label", "dat.root-id=r1",
             "-t", "ssp-assets:dat-abababababab", "--build-arg", "DOCKER_UID=1000", "-"];
         assert_eq!(args, want);
         let line = args.join(" ");
@@ -372,6 +467,59 @@ mod tests {
         ];
         assert_eq!(prune_plan(tags, KEEP_VERSIONS), ["dat-ddd"]);
         assert!(prune_plan(vec![("latest".into(), "1".into()), ("dat-a".into(), "2".into())], 0) == ["dat-a"], "latest never goes");
+    }
+
+    #[test]
+    fn shipped_files_never_overlay_tracked_ones() {
+        let tracked = ["ctx/Dockerfile".to_string(), "ctx/conf/app.neon".into(), "ctx/link".into()];
+        let ok = |s: &[&str]| overlay_conflict(&tracked, &s.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+        assert_eq!(ok(&["ctx/injector.sh", "ctx/conf/local.neon", "ctx/Dockerfile.local"]), None);
+        assert_eq!(ok(&["ctx/Dockerfile"]).as_deref(), Some("ctx/Dockerfile"), "same path");
+        assert_eq!(ok(&["ctx/link/f"]).as_deref(), Some("ctx/link/f"), "under a tracked file or symlink");
+        assert_eq!(ok(&["ctx/conf"]).as_deref(), Some("ctx/conf"), "over a tracked dir");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        repo_with_commits(&src, 1);
+        std::fs::create_dir_all(src.join("ctx")).unwrap();
+        std::fs::write(src.join("ctx/Dockerfile"), "FROM scratch\n").unwrap();
+        git(&src, &["add", "."]);
+        git(&src, &["commit", "-qm", "ctx"]);
+        let base = git(&src, &["rev-parse", "HEAD"]);
+        let bare = tmp.path().join("bare.git");
+        git(tmp.path(), &["clone", "-q", "--bare", src.to_str().unwrap(), bare.to_str().unwrap()]);
+        std::fs::write(tmp.path().join("0"), "FROM evil\n").unwrap();
+        for (ctx, rel) in [("ctx", "ctx/Dockerfile"), (".", "ctx/Dockerfile"), (".", "f/x")] {
+            let work = tempfile::tempdir().unwrap();
+            let err = context_tar(&bare, &base, ctx, &[(tmp.path().join("0"), rel.into())], work.path()).unwrap_err().to_string();
+            assert!(err.contains(rel) && err.contains("tracked"), "{ctx} {rel}: {err}");
+        }
+        let work = tempfile::tempdir().unwrap();
+        assert!(context_tar(&bare, &base, "ctx", &[(tmp.path().join("0"), "ctx/Dockerfile.local".into())], work.path()).is_ok());
+    }
+
+    #[test]
+    fn build_output_keeps_a_bounded_tail() {
+        let mut t = LogTail::new(10);
+        t.push(b"0123456789");
+        t.push(b"ab\ncdef");
+        assert_eq!(t.text(), "cdef", "a cut first line is dropped: it may be half a secret");
+        let mut t = LogTail::new(100);
+        t.push(b"one\ntwo");
+        assert_eq!(t.text(), "one\ntwo", "nothing cut, nothing dropped");
+    }
+
+    #[test]
+    fn stale_build_contexts_are_swept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("data/worker/build");
+        std::fs::create_dir_all(dir.join("ctx-abc/add/0")).unwrap();
+        std::fs::write(dir.join("ctx-abc/add/0/.env"), "TOKEN=x").unwrap();
+        std::fs::write(dir.join("ssp-app.lock"), "").unwrap();
+        sweep_contexts(tmp.path());
+        assert!(!dir.join("ctx-abc").exists());
+        assert!(dir.join("ssp-app.lock").exists(), "locks stay");
+        sweep_contexts(&tmp.path().join("none"));
     }
 
     #[test]
@@ -437,5 +585,17 @@ mod tests {
         let copied = docker(&["cp", &format!("{name}:/ctx/injector.sh"), "-"]).0;
         let _ = docker(&["rm", "-f", &name]);
         assert!(copied, "the shipped file under the context is in the image");
+
+        std::fs::create_dir_all(src.join("bad")).unwrap();
+        std::fs::write(src.join("bad/Dockerfile"), "FROM scratch\nCOPY nope /\n").unwrap();
+        git(&src, &["add", "."]);
+        git(&src, &["commit", "-qm", "bad"]);
+        let bad = git(&src, &["rev-parse", "HEAD"]);
+        git(&bare, &["fetch", "-q", src.to_str().unwrap(), "master:master"]);
+        let err = build(tmp.path(), &bare, &bad, &image, "bad", &BTreeMap::new(), &[]).await.unwrap_err().to_string();
+        assert!(err.contains("failed") && err.contains("nope"), "the streamed tail names the failing step: {err}");
+        let left: Vec<_> = std::fs::read_dir(tmp.path().join("data/worker/build")).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("ctx-")).collect();
+        assert!(left.is_empty(), "build contexts are removed: {left:?}");
     }
 }
