@@ -52,6 +52,7 @@ export default function Workers({ active }: { active: boolean }) {
   const [status, setStatus] = useState<Record<string, WorkerStatus>>({});
   const [checks, setChecks] = useState<Record<string, CheckReport | string | null>>({});
   const [setup, setSetup] = useState<{ name: string; lines: SetupLine[]; done: boolean; ok?: boolean } | null>(null);
+  const help = useRef<HTMLDialogElement>(null);
   const polling = useRef(false);
   const pending = useRef(false);
   const dirtyRef = useRef(false);
@@ -141,6 +142,7 @@ export default function Workers({ active }: { active: boolean }) {
   return <section className="card settings-workers">
     <div className="toolbar"><h3>Workers</h3>
       <div className="settings-row">
+        <button onClick={() => help.current?.showModal()}>How to add a PC</button>
         <button onClick={openFile}>Open config file</button>
         <button onClick={refresh}>Refresh status</button>
         <button className="primary" disabled={busy || !dirty || problems.some(Boolean)}
@@ -192,5 +194,26 @@ export default function Workers({ active }: { active: boolean }) {
       <pre className="settings-worker-log">{setup.lines.map((l) => "log" in l ? `    ${l.log}` : `${MARK[l.state] ?? "·"} ${l.step}: ${l.detail}`).join("\n")}</pre>
     </div>}
     <p className="muted">Set up checks a worker over SSH, copies this laptop’s dat when the versions differ, builds dat’s images there and starts its daemon. It never runs sudo: it prints the commands that need it. A drained worker takes no new runs; the runs already there finish.</p>
+    <dialog ref={help} className="start-dialog help-dialog" onClick={(e) => e.stopPropagation()}>
+      <h3>How to add a PC</h3>
+      <h4>Before you start (on the PC, once)</h4>
+      <ol>
+        <li>Log in over ssh with a key, no password: <code>ssh-copy-id you@&lt;pc-ip&gt;</code>, then run <code>ssh you@&lt;pc-ip&gt;</code> once by hand to accept the host key. Set up uses <code>BatchMode=yes</code>, so it can’t answer prompts.</li>
+        <li>Linux, with the same CPU architecture as this laptop (e.g. both x86_64).</li>
+        <li>Docker 28 or newer usable by your user (<code>sudo usermod -aG docker $USER</code>, then log in again), Sysbox and git.</li>
+        <li>A worker folder whose <code>data/worktrees</code> is on a <code>nosuid,nodev</code> mount. Set up prints the exact <code>mount</code> and fstab lines; <code>/tmp</code> usually already qualifies.</li>
+      </ol>
+      <h4>Add it here</h4>
+      <p><strong>Add worker</strong>, then fill in Name, SSH target (<code>you@&lt;pc-ip&gt;</code> or <code>you@&lt;pc-ip&gt;:port</code>), Root (e.g. <code>~/dat-worker</code>) and Jobs, and press <strong>Save workers</strong>.</p>
+      <h4>Then press Set up</h4>
+      <p>It copies this laptop’s dat to <code>~/.local/bin/dat</code> (same architecture only), starts the worker’s daemon, checks Docker, Sysbox, git and the mount and prints a fix for anything missing, and builds dat’s images there. It never runs sudo: it prints the commands that need it. Running it again is safe.</p>
+      <h4>If dat isn’t found after the copy</h4>
+      <p>The PC’s <code>~/.local/bin</code> isn’t on PATH for ssh commands (common on Debian and Ubuntu). Add <code>export PATH="$HOME/.local/bin:$PATH"</code> to the PC’s <code>~/.bashrc</code>, or use <strong>Open config file</strong> and give the worker a <code>command:</code> with dat’s full path:</p>
+      <pre>command: [ssh, you@&lt;pc-ip&gt;, /home/you/.local/bin/dat, --root, /home/you/dat-worker, worker, rpc]</pre>
+      <h4>Drain</h4>
+      <p>A drained worker takes no new runs; the runs already there finish. Undrain takes new runs again.</p>
+      <p className="muted small">More in docs/MANUAL.md, chapter 8 (LAN workers).</p>
+      <div className="dialog-actions"><button onClick={() => help.current?.close()}>Close</button></div>
+    </dialog>
   </section>;
 }

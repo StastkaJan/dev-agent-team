@@ -365,6 +365,19 @@ A worker is another Linux PC on your network that runs a ticket's agent jobs, ga
 box for this laptop. The laptop keeps the tracker, the database, your git credentials, the
 push and the pull request. The worker gets no clone of your project and no credentials.
 
+### Before you start
+
+On the PC, once:
+
+1. Make ssh log in with a key, no password: `ssh-copy-id you@<pc-ip>`, then run
+   `ssh you@<pc-ip>` once by hand to accept the host key. Setup uses `BatchMode=yes`, so it
+   can't answer prompts.
+2. It is Linux with the same CPU architecture as this laptop (for example both x86_64).
+3. Docker 28 or newer is usable by your user (`sudo usermod -aG docker $USER`, then log in
+   again). Sysbox and git are installed.
+4. The worker folder has `data/worktrees` on a `nosuid,nodev` mount. Setup prints the exact
+   `mount` and `/etc/fstab` lines; `/tmp` usually already qualifies.
+
 ### Add a worker
 
 Workers are yours only. They live in `config/local/<profile>/profile.yaml`, never in a team
@@ -392,8 +405,10 @@ or use Settings → Workers in the app.
    the same CPU architecture, and only to `~/.local/bin/dat` or into the worker root. A `dat`
    anywhere else stays as it is, and setup tells you what to install.
 3. It starts the worker's daemon. A daemon still running another `dat` (setup just copied
-   one, or a package upgrade replaced it) or too old to answer is restarted, but only when
-   no ops are running there; `--restart` restarts it regardless, even when `dat` is current.
+   one, or a package upgrade replaced it) is restarted only when no ops are running there;
+   otherwise setup warns and leaves it. A daemon too old to answer status is not restarted
+   automatically: setup warns, and `--restart` restarts it. `--restart` also restarts a
+   daemon regardless of running ops, even when `dat` is current.
 4. It builds `dat/box`, `dat/egress`, `dat/proxy` and `dat/agent-base` on the worker from
    this laptop's `images/`. Each build context is piped over your own ssh login to the
    worker, never over the daemon's connection. Images that are already up to date (their
@@ -408,6 +423,15 @@ Setup never runs `sudo`. When something needs it, setup prints the exact command
 - the Sysbox install;
 - `sudo mount --bind -o nosuid,nodev <root>/data/worktrees <root>/data/worktrees`, plus
   its `/etc/fstab` line.
+
+If setup can't find `dat` after the copy, the PC's `~/.local/bin` isn't on PATH for ssh
+commands (common on Debian and Ubuntu). Add `export PATH="$HOME/.local/bin:$PATH"` to the
+PC's `~/.bashrc`, or give the worker a `command:` with dat's full path (open the config file
+in the app, or edit `profile.yaml`):
+
+```yaml
+command: [ssh, you@<pc-ip>, /home/you/.local/bin/dat, --root, /home/you/dat-worker, worker, rpc]
+```
 
 `dat worker check desk-pc` runs the same checks without changing anything. `dat doctor`
 has a line per worker.
@@ -428,7 +452,8 @@ Settings → Workers lists your workers. You can add, edit and remove them in pl
 **Save workers** writes only the `workers:` block of your local file. If that file changed on
 disk since the tab loaded (an editor, or `dat worker add`), the save is refused with
 "changed outside the app — reload". **Open config file** opens the file itself, for anything
-the form doesn't cover.
+the form doesn't cover. **How to add a PC** opens a short checklist of what the PC needs
+and the steps above.
 
 While the tab is open, each worker's status refreshes every 30 seconds: reachable (and the
 round trip), dat's version, Docker, Sysbox, boxes and jobs, and which repositories can run

@@ -268,6 +268,9 @@ nav { flex-wrap: wrap; }
 .start-dialog::backdrop { background: #0006; }
 .start-dialog label { display: block; margin-top: 8px; }
 .start-dialog textarea { display: block; width: 100%; box-sizing: border-box; margin-top: 4px; font: inherit; }
+.help-dialog { max-width: 680px; max-height: 85vh; overflow-y: auto; }
+.help-dialog h4 { margin: 14px 0 4px; }
+.help-dialog pre { white-space: pre-wrap; word-break: break-all; margin: 6px 0; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
 .add-sub { justify-content: flex-start; } .add-sub input { padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); font: inherit; min-width: 220px; }
 table.clickable tbody tr.flow-row { cursor: default; background: var(--bg); } .flow-row .flow { border: 0; background: none; padding: 4px 0; }
