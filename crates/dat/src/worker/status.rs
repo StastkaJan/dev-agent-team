@@ -578,7 +578,7 @@ pub async fn status_all(root: &Path, p: &Profile, only: &[String], limit: Durati
 
 /// `dat doctor`'s Workers section for one worker (spec §9).
 pub fn doctor_rows(s: &WorkerStatus) -> Vec<Value> {
-    let clean = super::cli::clean;
+    let clean = super::cli::field;
     let name = format!("Worker {}", s.name);
     let Some(c) = &s.capacity else {
         return vec![json!({"name": name, "ok": true, "warn": true,
@@ -586,28 +586,28 @@ pub fn doctor_rows(s: &WorkerStatus) -> Vec<Value> {
     };
     let failing: Vec<&Check> = c.checks.iter().filter(|x| !x.ok).collect();
     let mut rows = vec![match failing.first() {
-        Some(f) => json!({"name": name, "ok": false, "detail": clean(&format!("{}: {} ({} check(s) fail; `dat worker setup {}` fixes what it can)",
-            f.name, f.detail, failing.len(), s.name))}),
+        Some(f) => json!({"name": name, "ok": false, "detail": format!("{}: {} ({} check(s) fail; `dat worker setup {}` fixes what it can)",
+            clean(&f.name), clean(&f.detail), failing.len(), s.name)}),
         None => json!({"name": name, "ok": true, "detail": clean(&summary(s))}),
     }];
-    let no: Vec<String> = c.repos.iter().filter(|(_, r)| !r.ok).map(|(n, r)| format!("{n}: {}", r.why)).collect();
+    let no: Vec<String> = c.repos.iter().filter(|(_, r)| !r.ok).map(|(n, r)| format!("{}: {}", clean(n), clean(&r.why))).collect();
     if !no.is_empty() {
-        let yes: Vec<&str> = c.repos.iter().filter(|(_, r)| r.ok).map(|(n, _)| n.as_str()).collect();
+        let yes: Vec<String> = c.repos.iter().filter(|(_, r)| r.ok).map(|(n, _)| clean(n)).collect();
         let tail = if yes.is_empty() { String::new() } else { format!("; runnable: {}", yes.join(", ")) };
-        rows.push(json!({"name": format!("{name} repos"), "ok": true, "warn": true, "detail": clean(&(no.join("; ") + &tail))}));
+        rows.push(json!({"name": format!("{name} repos"), "ok": true, "warn": true, "detail": no.join("; ") + &tail}));
     }
     rows
 }
 
 /// `dat stack ls` rows for a worker: this laptop's boxes there, then its budget line.
 pub fn ls_lines(s: &WorkerStatus) -> Vec<String> {
-    let clean = super::cli::clean;
+    let clean = super::cli::field;
     let Some(c) = &s.capacity else {
-        return vec![clean(&format!("{}: unreachable: {}", s.name, s.error.as_deref().unwrap_or("?")))];
+        return vec![format!("{}: unreachable: {}", s.name, clean(s.error.as_deref().unwrap_or("?")))];
     };
     let gib = crate::stack::gib;
     let mut out: Vec<String> = c.boxes.mine.iter()
-        .map(|b| clean(&format!("{}\t{}\t{}\t{}\t-\t{}", s.name, b.key, b.repo, gib(b.memory), if b.running { "running" } else { "stopped" })))
+        .map(|b| format!("{}\t{}\t{}\t{}\t-\t{}", s.name, clean(&b.key), clean(&b.repo), gib(b.memory), if b.running { "running" } else { "stopped" }))
         .collect();
     out.push(format!("{}: budget {}, used {}, boxes {}/{} ({} this laptop's)", s.name, gib(c.boxes.budget), gib(c.boxes.used),
         c.boxes.running, c.boxes.max, c.boxes.mine.len()));
@@ -663,6 +663,24 @@ mod tests {
         assert!(r[0]["detail"].as_str().unwrap().starts_with("Sysbox: install Sysbox"), "{r:?}");
         assert_eq!((r[1]["name"].clone(), r[1]["warn"].clone()), (json!("Worker desk repos"), json!(true)));
         assert_eq!(r[1]["detail"], "aym: needs image ssp-app:latest; runnable: calc");
+    }
+
+    #[test]
+    fn worker_text_cannot_forge_rows_or_columns() {
+        let mut cap = Capacity::default();
+        cap.checks = vec![Check::fail("Dock\ner", "bad\tcol\nFIX  fake")];
+        cap.repos.insert("a\nb".into(), Runnable { ok: false, why: "x\ty\nz".into() });
+        cap.boxes.mine = vec![MyBox { key: "K\n1".into(), repo: "r\tr".into(), memory: GB, running: true }];
+        let st = seen(Some(cap), None);
+        for r in doctor_rows(&st) {
+            for k in ["name", "detail"] {
+                assert!(!r[k].as_str().unwrap().contains(['\n', '\t']), "{r:?}");
+            }
+        }
+        let l = ls_lines(&st);
+        assert_eq!(l[0], "desk\tK 1\tr r\t1.0 GiB\t-\trunning");
+        assert!(!seen(None, Some("a\nb\tc")).error.is_none());
+        assert_eq!(ls_lines(&seen(None, Some("a\nb\tc"))), ["desk: unreachable: a b c"]);
     }
 
     #[test]

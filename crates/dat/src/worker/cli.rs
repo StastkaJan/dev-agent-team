@@ -36,6 +36,12 @@ pub fn clean(s: &str) -> String {
     s.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
 }
 
+/// One worker-supplied field inside a line or row: `clean`, and no newline, carriage return or
+/// tab either, so it cannot forge rows or shift columns.
+pub fn field(s: &str) -> String {
+    clean(s).replace(['\n', '\r', '\t'], " ")
+}
+
 /// With `json`, the workers as saved, `command:` included (see the module doc).
 pub fn list(root: &Path, json: bool) -> Result<()> {
     let v = settings::workers_read(root)?;
