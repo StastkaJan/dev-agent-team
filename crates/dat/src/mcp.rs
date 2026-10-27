@@ -1,14 +1,25 @@
 //! dat side of the MCP gateway (spec §4.3): mcp.yaml, validation, gateway lifecycle, grants, prefetch, login.
 
 use crate::config::Agent;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use dat_core::mcp::{Auth, GatewayConfig};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
+/// The profile's merged mcp.yaml. A relative `ca_file` is resolved against the profile
+/// directory: `config/local/<p>/<file>` if it exists, else `profiles/<p>/<file>`; afterwards
+/// every `ca_file` is an absolute path on the host (dat copies it into `data/mcp/etc/`).
 pub fn load(root: &Path, profile: &str) -> Result<GatewayConfig> {
     let (_, merged) = crate::profile::layered(root, profile, "mcp.yaml")?;
-    Ok(serde_yaml::from_value(merged)?)
+    let mut cfg: GatewayConfig = serde_yaml::from_value(merged)?;
+    for s in cfg.servers.values_mut() {
+        let Some(f) = &s.ca_file else { continue };
+        if Path::new(f).is_absolute() { continue; }
+        let local = crate::profile::overlay_dir(root, profile).join(f);
+        let p = if local.exists() { local } else { root.join("profiles").join(profile).join(f) };
+        s.ca_file = Some(p.display().to_string());
+    }
+    Ok(cfg)
 }
 
 /// Role references checked at job start (spec §5): `*` expands to every listed tool.
@@ -36,6 +47,17 @@ pub fn validate(cfg: &GatewayConfig, secrets: &HashMap<String, String>) -> Vec<S
         if !dat_core::mcp::valid_key(name) { problems.push(format!("server name {name:?}: letters, digits and - only")); }
         if let Auth::Bearer(k) = &s.auth {
             if secrets.get(k).is_none_or(|v| v.is_empty()) { problems.push(format!("{name}: {k} missing in .env")); }
+        }
+        if s.timeout_secs >= 60 {
+            problems.push(format!("{name}: timeout_secs {} must be below the Claude CLI's ~60 s tool timeout", s.timeout_secs));
+        }
+        if let Some(f) = &s.ca_file {
+            match std::fs::read(f) {
+                Err(e) => problems.push(format!("{name}: ca_file {f}: {e}")),
+                Ok(b) if !reqwest::Certificate::from_pem_bundle(&b).is_ok_and(|c| !c.is_empty()) =>
+                    problems.push(format!("{name}: ca_file {f}: no PEM certificate")),
+                Ok(_) => {}
+            }
         }
     }
     for (set, entries) in &cfg.prefetch {
@@ -86,6 +108,11 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     drop(f);
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// The host token if `ensure_gateway` created one; never creates it.
+pub fn read_host_token(root: &Path) -> Option<String> {
+    std::fs::read_to_string(dir(root, "etc/host.token")).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
 }
 
 pub fn host_token(root: &Path) -> Result<String> {
@@ -229,9 +256,18 @@ pub fn restart_pending(root: &Path) -> Option<String> {
     std::fs::read_to_string(pending_path(root)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-/// gateway.json always holds every prefetch set with relative times resolved.
+/// The file name a server's `ca_file` is copied to in `data/mcp/etc/`.
+fn ca_name(server: &str) -> String {
+    format!("{server}.ca.pem")
+}
+
+/// gateway.json always holds every prefetch set with relative times resolved, and `ca_file`
+/// as the copy's file name in etc/.
 fn resolved_config(cfg: &GatewayConfig, now: u64) -> GatewayConfig {
     let mut c = cfg.clone();
+    for (name, s) in c.servers.iter_mut() {
+        if s.ca_file.is_some() { s.ca_file = Some(ca_name(name)); }
+    }
     for e in c.prefetch.values_mut().flatten() {
         if let Some(t) = cfg.servers.get(&e.server).and_then(|s| s.tools.get(&e.tool)) {
             e.args = resolve_relative(&e.args, &t.limits, now);
@@ -253,6 +289,12 @@ pub async fn ensure_gateway(root: &Path, cfg: &GatewayConfig) -> Result<()> {
         _ => None,
     }).collect();
     let now = crate::db::now() as u64;
+    for (name, s) in &cfg.servers {
+        if let Some(f) = &s.ca_file {
+            let pem = std::fs::read(f).with_context(|| format!("{name}: ca_file {f}"))?;
+            write_atomic(&dir(root, &format!("etc/{}", ca_name(name))), &pem)?;
+        }
+    }
     write_atomic(&dir(root, "etc/gateway.json"), &serde_json::to_vec(&resolved_config(cfg, now))?)?;
     write_atomic(&dir(root, "etc/secrets.json"), &serde_json::to_vec(&secrets)?)?;
     host_token(root)?;
@@ -300,8 +342,12 @@ fn call_timeout(path: &str) -> std::time::Duration {
 }
 
 async fn host_call(root: &Path, method: reqwest::Method, path: &str, body: Option<serde_json::Value>) -> Result<serde_json::Value> {
+    host_call_with(&host_token(root)?, method, path, body).await
+}
+
+async fn host_call_with(token: &str, method: reqwest::Method, path: &str, body: Option<serde_json::Value>) -> Result<serde_json::Value> {
     let client = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(2)).timeout(call_timeout(path)).build()?;
-    let mut r = client.request(method, format!("{HOST}{path}")).bearer_auth(host_token(root)?);
+    let mut r = client.request(method, format!("{HOST}{path}")).bearer_auth(token);
     if let Some(b) = body {
         r = r.json(&b);
     }
@@ -330,6 +376,58 @@ async fn reload(root: &Path) -> Result<()> {
 
 pub async fn health(root: &Path) -> Result<BTreeMap<String, String>> {
     Ok(serde_json::from_value(host_call(root, reqwest::Method::GET, "/healthz", None).await?)?)
+}
+
+/// The label a fresh upstream has until its first probe finishes.
+const NOT_CONNECTED: &str = "down: not connected yet";
+const GATEWAY_DOWN: &str = "down: gateway not running";
+
+/// Needed servers that are not `ok`, as `name (label)`.
+pub fn unhealthy(need: &[&String], health: &BTreeMap<String, String>) -> Vec<String> {
+    need.iter().filter(|s| health.get(s.as_str()).map(String::as_str) != Some("ok"))
+        .map(|s| format!("{s} ({})", health.get(s.as_str()).map(String::as_str).unwrap_or("unknown"))).collect()
+}
+
+/// Poll `fetch` every `every`, up to `max`, while a needed server is still "not connected yet"
+/// (the gateway probes new upstreams right after a reload; this waits for that probe).
+async fn settle<F, Fut>(need: &[&String], mut fetch: F, every: std::time::Duration, max: std::time::Duration)
+    -> Result<BTreeMap<String, String>>
+where F: FnMut() -> Fut, Fut: std::future::Future<Output = Result<BTreeMap<String, String>>> {
+    let until = tokio::time::Instant::now() + max;
+    loop {
+        let h = fetch().await?;
+        let pending = need.iter().any(|s| h.get(s.as_str()).map(String::as_str) == Some(NOT_CONNECTED));
+        if !pending || tokio::time::Instant::now() + every > until { return Ok(h); }
+        tokio::time::sleep(every).await;
+    }
+}
+
+/// Health of the gateway's servers once every needed one has finished its first probe
+/// (500 ms polls, up to 15 s). Shared by job start (flow) and `dat run`.
+pub async fn needed_health(root: &Path, need: &[&String]) -> Result<BTreeMap<String, String>> {
+    settle(need, || health(root), std::time::Duration::from_millis(500), std::time::Duration::from_secs(15)).await
+}
+
+/// `dat mcp status`: one label per configured server. Never starts the gateway or creates
+/// files; a gateway that isn't set up or doesn't answer reports every server as not running.
+pub async fn status(root: &Path, cfg: &GatewayConfig) -> BTreeMap<String, String> {
+    if cfg.servers.is_empty() { return BTreeMap::new(); }
+    let live: Option<BTreeMap<String, String>> = match read_host_token(root) {
+        None => None,
+        Some(t) => host_call_with(&t, reqwest::Method::GET, "/healthz", None).await.ok()
+            .and_then(|v| serde_json::from_value(v).ok()),
+    };
+    status_labels(cfg, live.as_ref())
+}
+
+fn status_labels(cfg: &GatewayConfig, live: Option<&BTreeMap<String, String>>) -> BTreeMap<String, String> {
+    cfg.servers.keys().map(|s| {
+        let label = match live {
+            None => GATEWAY_DOWN.to_string(),
+            Some(h) => h.get(s).cloned().unwrap_or_else(|| "down: not loaded by the gateway yet".into()),
+        };
+        (s.clone(), label)
+    }).collect()
 }
 
 pub async fn prefetch(root: &Path, cfg: &GatewayConfig, set: &str, job: &str, role: &str) -> Result<serde_json::Value> {
@@ -400,7 +498,6 @@ pub async fn login_start(root: &Path, server: &str) -> Result<(Vec<String>, Stri
 /// Waits for the browser callback (5 min) and completes the exchange with the confirmed origins.
 pub async fn login_finish(root: &Path, server: &str, l: tokio::net::TcpListener, accepted: Vec<String>) -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use anyhow::Context;
     let (code, state) = tokio::time::timeout(std::time::Duration::from_secs(300), async {
         loop {
             let Ok((mut s, _)) = l.accept().await else { continue };
@@ -548,6 +645,78 @@ mod tests {
         assert_eq!(r.prefetch["a"][0].args["s"], "6400");
         assert_eq!(r.prefetch["a"][0].args["e"], "10000");
         assert_eq!(r.prefetch["b"][0].args["s"], "2800");
+    }
+
+    #[test]
+    fn validate_reports_timeout_and_ca_file() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = cfg();
+        let secrets: HashMap<String, String> = [("MCP_LOKI_TOKEN".to_string(), "t".to_string())].into();
+        assert!(validate(&c, &secrets).is_empty());
+        let loki = c.servers.get_mut("loki").unwrap();
+        loki.timeout_secs = 60;
+        loki.ca_file = Some(d.path().join("missing.pem").display().to_string());
+        let p = validate(&c, &secrets).join("; ");
+        assert!(p.contains("loki: timeout_secs 60 must be below the Claude CLI's ~60 s tool timeout"), "{p}");
+        assert!(p.contains("loki: ca_file") && p.contains("missing.pem"), "{p}");
+        std::fs::write(d.path().join("missing.pem"), "not pem").unwrap();
+        assert!(validate(&c, &secrets).join("; ").contains("no PEM certificate"));
+    }
+
+    #[test]
+    fn ca_file_is_profile_relative_and_copied_by_name() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("profiles/p")).unwrap();
+        std::fs::create_dir_all(d.path().join("config/local/p")).unwrap();
+        std::fs::write(d.path().join("profiles/p/mcp.yaml"),
+            "servers:\n  a: {url: http://a, ca_file: team.pem, tools: {q: {}}}\n  b: {url: http://b, ca_file: mine.pem, tools: {q: {}}}\n  c: {url: http://c, ca_file: /etc/ssl/x.pem, tools: {q: {}}}").unwrap();
+        std::fs::write(d.path().join("config/local/p/mine.pem"), "x").unwrap();
+        let c = load(d.path(), "p").unwrap();
+        assert_eq!(c.servers["a"].ca_file.as_deref(), Some(d.path().join("profiles/p/team.pem").to_str().unwrap()));
+        assert_eq!(c.servers["b"].ca_file.as_deref(), Some(d.path().join("config/local/p/mine.pem").to_str().unwrap()));
+        assert_eq!(c.servers["c"].ca_file.as_deref(), Some("/etc/ssl/x.pem"));
+        let r = resolved_config(&c, 0);
+        assert_eq!(r.servers["a"].ca_file.as_deref(), Some("a.ca.pem"));
+        assert_eq!(r.servers["c"].ca_file.as_deref(), Some("c.ca.pem"));
+    }
+
+    #[tokio::test]
+    async fn settle_waits_only_for_not_connected_yet() {
+        let (loki, other) = ("loki".to_string(), "other".to_string());
+        let ms = std::time::Duration::from_millis;
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let labels = |n: usize| -> BTreeMap<String, String> {
+            let l = if n < 2 { NOT_CONNECTED } else { "ok" };
+            [("loki".to_string(), l.to_string()), ("other".to_string(), NOT_CONNECTED.to_string())].into()
+        };
+        let fetch = || { let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst); async move { Ok(labels(n)) } };
+        let h = settle(&[&loki], fetch, ms(1), ms(1000)).await.unwrap();
+        assert_eq!(h["loki"], "ok");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        // an unneeded server never delays; a real down reason is final at once
+        calls.store(5, std::sync::atomic::Ordering::SeqCst);
+        let fetch = || { let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst); async move { Ok(labels(n)) } };
+        settle(&[&loki], fetch, ms(1), ms(1000)).await.unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 6);
+        // gives up after max with the last answer
+        let fetch = || async { Ok(labels(0)) };
+        let h = settle(&[&other], fetch, ms(5), ms(20)).await.unwrap();
+        assert_eq!(h["other"], NOT_CONNECTED);
+        assert_eq!(unhealthy(&[&loki, &other], &labels(0)), [format!("loki ({NOT_CONNECTED})"), format!("other ({NOT_CONNECTED})")]);
+    }
+
+    #[tokio::test]
+    async fn status_without_servers_or_gateway_touches_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(status(d.path(), &GatewayConfig::default()).await.is_empty());
+        // servers but no host token: the gateway was never set up
+        let s = status(d.path(), &cfg()).await;
+        assert_eq!(s["loki"], GATEWAY_DOWN);
+        assert!(!d.path().join("data").exists(), "status must not create files");
+        let live: BTreeMap<String, String> = [("loki".to_string(), "ok".to_string()), ("gone".to_string(), "ok".to_string())].into();
+        let l = status_labels(&cfg(), Some(&live));
+        assert_eq!(l.len(), 1);
+        assert_eq!(l["loki"], "ok");
     }
 
     #[test]

@@ -656,10 +656,14 @@ async fn main() -> Result<()> {
             println!("{server}: logged in");
         }
         Cmd::Mcp { cmd: McpCmd::Status { json } } => {
-            let health = mcp::health(&root).await?;
-            let pending = mcp::restart_pending(&root).is_some();
+            // Read-only: never starts the gateway or creates files (Settings polls this).
+            let cfg = mcp::load(&root, &profile::active_name(&root))?;
+            let health = mcp::status(&root, &cfg).await;
+            let pending = !health.is_empty() && mcp::restart_pending(&root).is_some();
             if json {
                 println!("{}", json!({"servers": health, "restart_pending": pending}));
+            } else if health.is_empty() {
+                println!("no MCP servers configured");
             } else {
                 for (s, st) in &health { println!("{s:<24} {st}"); }
                 if pending { println!("restart pending (new image)"); }
@@ -737,9 +741,8 @@ async fn main() -> Result<()> {
                 let pre = agent.prefetch.as_ref().map(|p| &cfg.prefetch[p]);
                 need.extend(pre.into_iter().flatten().map(|e| &e.server));
                 need.sort(); need.dedup();
-                let health = mcp::health(&root).await?;
-                let bad: Vec<String> = need.iter().filter(|s| health.get(s.as_str()).map(String::as_str) != Some("ok"))
-                    .map(|s| format!("{s} ({})", health.get(s.as_str()).map(String::as_str).unwrap_or("unknown"))).collect();
+                let health = mcp::needed_health(&root, &need).await?;
+                let bad = mcp::unhealthy(&need, &health);
                 if !bad.is_empty() { bail!("MCP unavailable: {}", bad.join(", ")); }
                 if let (Some(set), Some(obj)) = (&agent.prefetch, input.as_object_mut()) {
                     obj.insert("mcp_prefetch".into(), mcp::prefetch(&root, &cfg, set, &job_id, &agent.role).await?);

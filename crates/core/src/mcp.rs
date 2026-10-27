@@ -27,7 +27,8 @@ pub struct ServerCfg {
     /// answers first.
     #[serde(default = "fifty")]
     pub timeout_secs: u64,
-    /// File name inside `data/mcp/etc/` (dat copies it there).
+    /// Extra CA (PEM) for the upstream. In mcp.yaml: a path relative to the profile directory
+    /// (or absolute); in gateway.json: the copy's file name inside `data/mcp/etc/`.
     #[serde(default)]
     pub ca_file: Option<String>,
     pub tools: BTreeMap<String, ToolCfg>,

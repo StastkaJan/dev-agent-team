@@ -713,9 +713,8 @@ impl App {
         let pre = agent.prefetch.as_ref().map(|p| &cfg.prefetch[p]);
         need.extend(pre.into_iter().flatten().map(|e| &e.server));
         need.sort(); need.dedup();
-        let health = crate::mcp::health(&self.root).await?;
-        let bad: Vec<String> = need.iter().filter(|s| health.get(s.as_str()).map(String::as_str) != Some("ok"))
-            .map(|s| format!("{s} ({})", health.get(s.as_str()).map(String::as_str).unwrap_or("unknown"))).collect();
+        let health = crate::mcp::needed_health(&self.root, &need).await?;
+        let bad = crate::mcp::unhealthy(&need, &health);
         for s in &need {
             let st = health.get(s.as_str()).map(String::as_str).unwrap_or("unknown");
             let k = format!("mcp:{s}");
