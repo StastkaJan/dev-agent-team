@@ -1,0 +1,9 @@
+:8080 {
+	@authed header Authorization "Bearer fixture-loki-token-0123456789"
+	handle @authed {
+		# grafana/loki-mcp v0.6.0 serves streamable HTTP on /stream; /mcp is its legacy SSE endpoint.
+		rewrite /mcp /stream
+		reverse_proxy loki-mcp:8080
+	}
+	respond 401
+}
