@@ -281,7 +281,7 @@ impl ToolConn {
 
     /// Op `op` on this connection, to its result; `on_event` sees each event. When an event
     /// is `{"context": "send"}`, `data` goes as chunks of the op.
-    #[allow(dead_code)] // `dat worker setup` (Task 5) ships its build contexts with it
+    #[allow(dead_code)] // only tests call ops: setup builds over the owner's shell, not an op
     pub async fn call(&mut self, op: &str, args: Value, data: Option<Arc<Vec<u8>>>, mut on_event: impl FnMut(&Value)) -> Result<Value> {
         let id = crate::runner::random_key()?;
         self.send(Msg::Start { id: id.clone(), op: op.into(), args }).await?;

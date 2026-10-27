@@ -244,6 +244,10 @@ enum WorkerCmd {
         /// Also install a systemd user unit for the daemon.
         #[arg(long)]
         systemd: bool,
+        /// `build` builds dat's images that are missing or out of date on the worker; `check`
+        /// only reports them.
+        #[arg(long, value_enum, default_value_t = worker::setup::ImageMode::Build)]
+        images: worker::setup::ImageMode,
     },
     /// No new runs on a worker; its runs finish (`--undo` takes runs again).
     Drain {
@@ -298,12 +302,24 @@ async fn main() -> Result<()> {
                 WorkerCmd::Daemon => worker::daemon::run(&root).await,
                 WorkerCmd::Rpc => worker::pipe::rpc(&root),
                 // `docker` from PATH, as the daemon's host builds use.
+                // A failed write means the laptop is gone (ssh died): the build stops, docker
+                // killed with the dropped future, and its image lock goes.
                 WorkerCmd::SetupImage { image, digest } => {
-                    let out = |line: &str| {
-                        use std::io::Write;
-                        let _ = writeln!(std::io::stdout(), "{line}");
+                    let gone = std::sync::Arc::new(tokio::sync::Notify::new());
+                    let out = {
+                        let gone = gone.clone();
+                        move |line: &str| {
+                            use std::io::Write;
+                            let mut o = std::io::stdout().lock();
+                            if writeln!(o, "{line}").and_then(|_| o.flush()).is_err() {
+                                gone.notify_one();
+                            }
+                        }
                     };
-                    worker::images::setup_image(&root, "docker", image, digest, std::io::stdin().lock(), &out).await
+                    tokio::select! {
+                        r = worker::images::setup_image(&root, "docker", image, digest, std::io::stdin().lock(), &out) => r,
+                        _ = gone.notified() => bail!("nobody reads the build output any more: stopped the build of {image}"),
+                    }
                 }
                 _ => unreachable!("dispatched above"),
             };
@@ -338,7 +354,11 @@ async fn main() -> Result<()> {
                 }
             }
             WorkerCmd::Status { names, json } => worker::cli::status(&root, &names, json).await?,
-            WorkerCmd::Setup { .. } => bail!("dat worker setup comes in Task 5"),
+            WorkerCmd::Setup { name, json, restart, systemd, images } => {
+                if !worker::setup::run_cli(&root, &name, json, worker::setup::Opts { restart, systemd, images }).await? {
+                    std::process::exit(1);
+                }
+            }
             WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::Relay { .. } | WorkerCmd::SetupImage { .. } => unreachable!("dispatched above"),
         },
         Cmd::Serve { max_jobs, model } => { loop {

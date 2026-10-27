@@ -192,6 +192,28 @@ gate container (`stack.rs`, see the [manual](MANUAL.md#7-project-stacks-boxes)).
   (`dat stack gate`) are never reaped; `dat stack ls` marks them `(manual: …)`, and
   `dat stack down <key>` removes one.
 
+## LAN workers
+
+A run can be pinned to a worker (`ctx.worker`). Its executor is then a `RemoteExecutor`,
+which speaks JSON lines over `ssh <worker> dat worker rpc` to the worker's daemon (spec
+`docs/superpowers/specs/2026-10-27-lan-workers-design.md`).
+
+The CLI and the app use short `ToolConn` connections that leave no state on the laptop:
+
+- `dat worker status` sends a non-durable `status` message and gets back a `capacity`
+  answer: dat's version, Docker, Sysbox, boxes, jobs, runnable repositories and doctor
+  checks. The asking laptop's boxes appear by name, other laptops' only as counts.
+- `dat worker setup` checks the worker through its owner's shell, copies `dat` when the
+  versions differ, and pipes each of dat's image contexts over that shell to the hidden
+  `dat worker setup-image` on the worker. Contexts never travel over the RPC: a laptop that
+  can only reach `dat worker rpc` must not plant `dat/egress`, which runs with the host's
+  network (spec §11a). `--json` streams `{"step", "state", "detail"}` lines and build
+  output as `{"log"}`, ending with `{"done": true, "ok": …}`; the app reads that stream.
+
+Workers are configured only in `config/local/<profile>/profile.yaml`. Settings → Workers
+rewrites just the `workers:` block of that file, and refuses to save over a file that changed
+since the form loaded.
+
 ## Claude subscriptions and quota
 
 `pool.rs` picks a subscription for each job. It skips exhausted ones and

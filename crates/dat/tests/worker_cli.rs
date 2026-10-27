@@ -264,3 +264,110 @@ fn setup_image_builds_from_stdin_and_streams_the_build() {
     let out = run("dat/proxy", "0123456789abcdef", "0");
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("doesn't match its digest"));
 }
+
+#[test]
+fn setup_reaches_a_loopback_worker_and_says_what_it_cannot_fix() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = fake_docker_path(tmp.path());
+    let w = tmp.path().join("worker");
+    let _stop = StopDaemon(&w);
+    let l = loopback(tmp.path(), &w);
+    let out = dat(&l, &path).env_remove("DAT_PROFILE").args(["worker", "setup", "--json", "loop"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let lines: Vec<serde_json::Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let last = |step: &str| lines.iter().rev().find(|v| v["step"] == step).unwrap_or_else(|| panic!("no {step} in {text}")).clone();
+    assert_eq!(last("shell")["state"], "ok", "{text}");
+    assert_eq!(last("dat")["state"], "ok", "the loopback runs this very dat: {text}");
+    assert_eq!(last("daemon")["state"], "ok", "{text}");
+    assert_eq!(last("Docker")["state"], "fail", "{text}");
+    assert_eq!(last("images")["state"], "fail", "{text}");
+    assert_eq!(last("systemd")["state"], "info", "{text}");
+    assert_eq!(lines.last().unwrap(), &serde_json::json!({"done": true, "ok": false}));
+    assert!(w.join("data/worker/daemon.pid").exists(), "setup started the daemon");
+}
+
+#[test]
+fn setup_in_check_mode_reports_stale_images_and_builds_none() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    // Docker 28 with no images; every call is logged, and a build would be too.
+    let docker = bin.join("docker");
+    std::fs::write(&docker, "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$*\" >> \"$d/docker.log\"\n\
+        case \"$1\" in version) echo 28.0.0;; info) echo '{}';; build) cat > /dev/null;; esac\nexit 0\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let w = tmp.path().join("worker");
+    let _stop = StopDaemon(&w);
+    let l = loopback(tmp.path(), &w);
+    // This checkout's image contexts, and a stand-in dat-proxy binary.
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../images");
+    for f in ["box/Dockerfile", "egress/Dockerfile", "agent-base/Dockerfile", "proxy/prebuilt.Dockerfile"] {
+        let to = l.join("images").join(f);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::copy(src.join(f), &to).unwrap();
+    }
+    std::fs::write(l.join("images/proxy/dat-proxy"), b"proxy").unwrap();
+    let out = dat(&l, &path).env_remove("DAT_PROFILE").args(["worker", "setup", "--json", "--images", "check", "loop"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let lines: Vec<serde_json::Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines.iter().rev().find(|v| v["step"] == "Docker").unwrap()["state"], "ok", "{text}");
+    for image in ["dat/box", "dat/egress", "dat/proxy", "dat/agent-base"] {
+        let step = format!("image {image}");
+        let rows: Vec<_> = lines.iter().filter(|v| v["step"] == step.as_str()).collect();
+        assert_eq!(rows.len(), 1, "one row, no build: {text}");
+        assert_eq!(rows[0]["state"], "warn", "{text}");
+        assert!(rows[0]["detail"].as_str().unwrap().contains("--images build"), "{text}");
+    }
+    assert!(!lines.iter().any(|v| v.get("log").is_some()), "{text}");
+    let log = std::fs::read_to_string(bin.join("docker.log")).unwrap();
+    assert!(log.contains("version") && !log.lines().any(|l| l.starts_with("build")), "{log}");
+}
+
+#[test]
+fn setup_image_stops_the_build_when_nobody_reads_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let docker = bin.join("docker");
+    // A build that talks forever; it writes its pid first.
+    std::fs::write(&docker, "#!/bin/sh\nd=$(dirname \"$0\")\necho $$ > \"$d/docker.pid\"\ncat > /dev/null\n\
+        while :; do echo '#1 still building'; sleep 0.05; done\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let w = tmp.path().join("worker");
+    let tar = context_tar(tmp.path());
+    let mut child = dat(&w, &path).args(["worker", "setup-image", "dat/box", &digest(&tar)])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(&tar).unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    out.read_line(&mut line).unwrap();
+    assert_eq!(line, "#1 still building\n");
+    drop(out);
+    let pid = std::fs::read_to_string(bin.join("docker.pid")).unwrap().trim().to_string();
+    let kill_docker = || Command::new("kill").args(["-KILL", &pid]).stderr(Stdio::null()).status();
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if start.elapsed() > std::time::Duration::from_secs(10) {
+            let _ = child.kill();
+            let _ = kill_docker();
+            panic!("setup-image kept building with nobody reading");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert!(!status.success());
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let alive = Command::new("kill").args(["-0", &pid]).stderr(Stdio::null()).status().unwrap().success();
+    if alive {
+        let _ = kill_docker();
+    }
+    assert!(!alive, "docker build was killed");
+}

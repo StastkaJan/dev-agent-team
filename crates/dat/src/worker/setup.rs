@@ -4,13 +4,14 @@
 //! setup-image`, never over the RPC, whose laptops may build no image the worker host runs
 //! (§11a). It never runs `sudo`; it prints the fixes that need it.
 
-// Building blocks only: `dat worker setup` (Plan 4 Task 5) uses them; drop this then.
-#![allow(dead_code)]
-
-use anyhow::{bail, Context as _, Result};
+use super::client::{transport_secrets, Group, ToolConn};
+use super::status::{WorkerStatus, SETUP_IMAGES};
+use crate::profile::{self, Profile, Worker};
+use anyhow::{anyhow, bail, ensure, Context as _, Result};
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-
-use crate::profile::Worker;
+use std::process::Stdio;
+use std::time::Duration;
 
 /// One image's build context, as the tar a worker builds it from (`dat.setup=<digest>`).
 pub struct Context {
@@ -79,6 +80,439 @@ pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// A path as one shell word that still expands a leading `~/` (the caller's home) there:
+/// `~/bin/dat` → `~/'bin/dat'`. Any other path is quoted whole.
+pub fn shell_path(s: &str) -> String {
+    match s.strip_prefix("~/") {
+        Some(rest) if !rest.is_empty() => format!("~/{}", shell_quote(rest)),
+        _ => shell_quote(s),
+    }
+}
+
+const SHELL_TIMEOUT: Duration = Duration::from_secs(60);
+const COPY_TIMEOUT: Duration = Duration::from_secs(600);
+/// Connecting may start a daemon, which can take 90 s to listen.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// What setup does about dat's images on the worker.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum ImageMode {
+    /// Build each image that is missing or whose `dat.setup` label isn't this laptop's context.
+    #[default]
+    Build,
+    /// Only report them; never build (a worker sharing this machine's Docker keeps its images).
+    Check,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Opts {
+    pub restart: bool,
+    pub systemd: bool,
+    pub images: ImageMode,
+}
+
+/// What the probe script learned about the worker.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Probe {
+    pub os: String,
+    pub arch: String,
+    pub home: String,
+    /// `command -v <dat>`, resolved.
+    pub dat_path: Option<String>,
+    /// Its `--version`, without the `dat ` prefix.
+    pub dat_version: Option<String>,
+    /// The worker root, resolved; `None` before it exists.
+    pub root: Option<String>,
+    /// The daemon's socket exists (a daemon may run).
+    pub socket: bool,
+}
+
+/// Seven lines; `-` for what isn't there. `root` goes in unquoted: it passed `Worker::check`,
+/// and a `~/…` root must expand. `dat` is quoted here (`shell_path`).
+pub fn probe_script(dat: &str, root: &str) -> String {
+    let d = shell_path(dat);
+    format!("uname -s; uname -m; echo \"$HOME\"; \
+        p=$(command -v {d} 2>/dev/null) && readlink -f \"$p\" || echo -; \
+        v=$({d} --version 2>/dev/null) && echo \"$v\" | head -n 1 || echo -; \
+        (cd {root} 2>/dev/null && pwd -P) || echo -; \
+        test -S {root}/data/worker/daemon.sock && echo socket || echo -")
+}
+
+pub fn parse_probe(out: &str) -> Result<Probe> {
+    let l: Vec<&str> = out.lines().map(str::trim).collect();
+    ensure!(l.len() == 7, "the worker answered {} lines where 7 were expected: does its login shell print something for ssh commands?", l.len());
+    let opt = |s: &str| (s != "-" && !s.is_empty()).then(|| s.to_string());
+    Ok(Probe {
+        os: l[0].into(), arch: l[1].into(), home: l[2].into(), dat_path: opt(l[3]),
+        dat_version: opt(l[4]).map(|v| v.strip_prefix("dat ").unwrap_or(&v).to_string()),
+        root: opt(l[5]), socket: l[6] == "socket",
+    })
+}
+
+#[derive(Debug, PartialEq)]
+pub enum DatPlan {
+    UpToDate,
+    /// Copy this laptop's dat to this path on the worker.
+    Copy(String),
+    /// Setup can't; the text says what to do.
+    Refuse(String),
+}
+
+/// dat at `version` on the worker: copied only for the same `arch`, and only to
+/// `~/.local/bin/dat` or under the worker root (spec §9).
+pub fn plan_dat(p: &Probe, version: &str, arch: &str, exe: &str) -> DatPlan {
+    if p.dat_version.as_deref() == Some(version) {
+        return DatPlan::UpToDate;
+    }
+    let have = p.dat_version.as_deref().map_or("no dat".to_string(), |v| format!("dat {v}"));
+    if p.arch != arch {
+        return DatPlan::Refuse(format!("the worker has {have} and is {}, this laptop's dat {version} is {arch}: install dat {version} for {} on the worker yourself", p.arch, p.arch));
+    }
+    if !p.home.starts_with('/') {
+        return DatPlan::Refuse("the worker's $HOME is not set for ssh commands, so setup has nowhere to put dat".into());
+    }
+    let local_bin = format!("{}/.local/bin/", p.home.trim_end_matches('/'));
+    let under_root = |path: &str| p.root.as_ref().is_some_and(|r| path.starts_with(&format!("{}/", r.trim_end_matches('/'))));
+    match &p.dat_path {
+        None => DatPlan::Copy(format!("{local_bin}dat")),
+        Some(path) if path.starts_with(&local_bin) || under_root(path) => DatPlan::Copy(path.clone()),
+        Some(path) => DatPlan::Refuse(format!("the worker has {have} at {path}, outside ~/.local/bin and the worker root, so setup doesn't replace it: \
+            install dat {version} there yourself (this laptop's is {exe})")),
+    }
+}
+
+/// stdin to `dest`, mode 0755, renamed into place.
+pub fn copy_script(dest: &str) -> String {
+    let d = shell_quote(dest);
+    format!("set -e; t={d}.dat-setup.$$; mkdir -p \"$(dirname {d})\"; cat > \"$t\"; chmod 755 \"$t\"; mv -f \"$t\" {d}")
+}
+
+/// Stops the root's daemon if its pid file names one whose command line has the root.
+pub fn stop_daemon_script(root: &str) -> String {
+    format!("r=$(cd {root} 2>/dev/null && pwd -P) || exit 0; p=$(cat \"$r/data/worker/daemon.pid\" 2>/dev/null) || exit 0; \
+        case $p in ''|*[!0-9]*) exit 0;; esac; tr '\\0' '\\n' < /proc/$p/cmdline 2>/dev/null | grep -qxF -- \"$r\" || exit 0; \
+        kill \"$p\"; for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 \"$p\" 2>/dev/null || exit 0; sleep 1; done; \
+        echo 'the old daemon did not stop within 10 s' >&2; exit 1")
+}
+
+pub fn systemd_unit(dat: &str, root: &str) -> String {
+    format!("[Unit]\nDescription=dat worker daemon for {root}\n\n[Service]\nExecStart={dat} --root {root} worker daemon\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n")
+}
+
+/// Installs `unit` as ~/.config/systemd/user/dat-worker.service unless a different one is there.
+pub fn systemd_script(unit: &str) -> String {
+    format!("set -e; command -v systemctl >/dev/null || {{ echo 'no systemctl on the worker' >&2; exit 1; }}; \
+        d=\"$HOME/.config/systemd/user\"; mkdir -p \"$d\"; f=\"$d/dat-worker.service\"; n=$(mktemp); printf '%s' {u} > \"$n\"; \
+        if [ -e \"$f\" ] && ! cmp -s \"$n\" \"$f\"; then rm -f \"$n\"; echo \"$f exists and differs; remove it or edit it by hand\" >&2; exit 1; fi; \
+        mv -f \"$n\" \"$f\"; systemctl --user daemon-reload; systemctl --user enable --now dat-worker.service", u = shell_quote(unit))
+}
+
+/// `script` in the worker's shell, its stdout; or the last lines of its stderr as the error, a
+/// `command:` worker's arguments redacted. Its process group dies with it or on the timeout.
+async fn sh(w: &Worker, script: &str, stdin: Option<&Path>, limit: Duration) -> Result<String> {
+    use tokio::io::AsyncReadExt;
+    let argv = w.shell_argv(script).context("this worker's `command:` gives setup no shell")?;
+    let (prog, rest) = argv.split_first().context("empty shell command")?;
+    let mut cmd = tokio::process::Command::new(prog);
+    cmd.args(rest).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0).kill_on_drop(true);
+    match stdin {
+        Some(p) => cmd.stdin(std::fs::File::open(p)?),
+        None => cmd.stdin(Stdio::null()),
+    };
+    let mut child = cmd.spawn().context("can't start the worker's shell")?;
+    let (mut o, mut e) = (child.stdout.take().context("stdout")?, child.stderr.take().context("stderr")?);
+    let mut child = Group(child);
+    let run = async {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let (a, b) = tokio::join!(o.read_to_end(&mut out), e.read_to_end(&mut err));
+        a?;
+        b?;
+        let status = child.0.wait().await?;
+        anyhow::Ok((status, out, err))
+    };
+    let (status, out, err) = tokio::time::timeout(limit, run).await.map_err(|_| anyhow!("no answer within {} s", limit.as_secs()))??;
+    if !status.success() {
+        let mut err = String::from_utf8_lossy(&err).into_owned();
+        for s in transport_secrets(w) {
+            err = crate::runner::redact(&err, &s);
+        }
+        let err = super::cli::clean(&err);
+        let tail: Vec<&str> = err.lines().rev().take(5).collect::<Vec<_>>().into_iter().rev().collect();
+        bail!("{} ({})", if tail.is_empty() { "failed".to_string() } else { tail.join(" / ") }, status);
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// The steps as they happen; `ok` turns false at the first `fail`.
+struct Steps<'a> {
+    emit: &'a mut dyn FnMut(Value),
+    ok: bool,
+}
+
+impl Steps<'_> {
+    fn put(&mut self, step: &str, state: &str, detail: &str) {
+        if state == "fail" {
+            self.ok = false;
+        }
+        (self.emit)(json!({"step": step, "state": state, "detail": detail}));
+    }
+    fn run(&mut self, step: &str, d: &str) { self.put(step, "run", d) }
+    fn ok(&mut self, step: &str, d: &str) { self.put(step, "ok", d) }
+    fn warn(&mut self, step: &str, d: &str) { self.put(step, "warn", d) }
+    fn fail(&mut self, step: &str, d: &str) { self.put(step, "fail", d) }
+    fn info(&mut self, step: &str, d: &str) { self.put(step, "info", d) }
+}
+
+/// A path a unit file's `ExecStart=` takes as one word.
+fn unit_word(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+'))
+}
+
+/// `dat worker setup <name>`, each step to `emit` as `{"step", "state", "detail"}` and build
+/// output as `{"log"}`; true when no step failed.
+pub async fn run(root: &Path, p: &Profile, name: &str, opts: &Opts, emit: &mut dyn FnMut(Value)) -> Result<bool> {
+    let w = p.workers.get(name).with_context(|| format!("unknown worker {name}: `dat worker list`"))?;
+    let mut s = Steps { emit, ok: true };
+    if let Err(e) = w.check(name) {
+        s.fail("shell", &format!("{e:#}"));
+        return Ok(false);
+    }
+    let here = env!("CARGO_PKG_VERSION");
+    let client = super::client_id(root);
+    let probe_now = || async { sh(w, &probe_script(&dat_of(w), &w.root), None, SHELL_TIMEOUT).await.and_then(|o| parse_probe(&o)) };
+    // 1. A shell on the worker.
+    if w.worker_dat().is_none() {
+        s.fail("shell", "this worker's `command:` has no `dat … worker rpc` in it, so setup can't run commands there: set it up by hand (docs/MANUAL.md, LAN workers)");
+        return Ok(false);
+    }
+    let dat = dat_of(w);
+    s.run("shell", "probing the worker");
+    let probe = match probe_now().await {
+        Ok(pr) => pr,
+        Err(e) => {
+            let fix = match w.ssh_args() {
+                Some(t) => format!("check `ssh {t} true` works without a password (`ssh-copy-id {t}`)"),
+                None => "check that the worker's `command:` works without a prompt".into(),
+            };
+            s.fail("shell", &format!("{e:#}; {fix}"));
+            return Ok(false);
+        }
+    };
+    if probe.os != "Linux" {
+        s.fail("shell", &format!("workers run Linux; this one runs {}", probe.os));
+        return Ok(false);
+    }
+    s.ok("shell", &format!("{} {}", probe.os, probe.arch));
+    // 2. dat at this laptop's version.
+    let exe = std::env::current_exe()?;
+    let mut copied = false;
+    match plan_dat(&probe, here, std::env::consts::ARCH, &exe.display().to_string()) {
+        DatPlan::UpToDate => s.ok("dat", &format!("dat {here} at {}", probe.dat_path.as_deref().unwrap_or("?"))),
+        DatPlan::Refuse(why) => {
+            s.fail("dat", &why);
+            return Ok(false);
+        }
+        DatPlan::Copy(dest) => {
+            s.run("dat", &format!("copying dat {here} to {dest}"));
+            if let Err(e) = sh(w, &copy_script(&dest), Some(&exe), COPY_TIMEOUT).await {
+                s.fail("dat", &format!("copying to {dest} failed: {e:#}"));
+                return Ok(false);
+            }
+            let again = match probe_now().await {
+                Ok(a) => a,
+                Err(e) => {
+                    s.fail("dat", &format!("copied dat to {dest}, but the worker's shell stopped answering: {e:#}"));
+                    return Ok(false);
+                }
+            };
+            if again.dat_version.as_deref() != Some(here) {
+                s.fail("dat", &format!("copied dat to {dest}, but `{dat}` on the worker is still {}: put ~/.local/bin on the PATH of ssh commands \
+                    (in ~/.bashrc, above its interactive check), or set the worker's `command:` to the full path",
+                    again.dat_version.as_deref().map_or("missing".to_string(), |v| format!("dat {v}"))));
+                return Ok(false);
+            }
+            copied = true;
+            s.ok("dat", &format!("dat {here} copied to {dest}"));
+        }
+    }
+    // 3. The daemon: a new dat needs a new one.
+    if copied && probe.socket {
+        let idle = opts.restart || {
+            let asked = tokio::time::timeout(Duration::from_secs(30), async {
+                let mut c = ToolConn::connect(name, w, &client).await?;
+                c.status(&Default::default()).await
+            }).await;
+            match asked {
+                Ok(Ok(cap)) if cap.ops == 0 => true,
+                Ok(Ok(cap)) => {
+                    s.warn("daemon", &format!("the daemon still runs the old dat, with {} op(s): `dat worker setup {name} --restart` restarts it \
+                        (its running ops fail, and their laptops redo those jobs)", cap.ops));
+                    false
+                }
+                _ => {
+                    s.warn("daemon", &format!("the daemon still runs the old dat and doesn't answer this one: `dat worker setup {name} --restart` restarts it"));
+                    false
+                }
+            }
+        };
+        if idle {
+            match sh(w, &stop_daemon_script(&w.root), None, SHELL_TIMEOUT).await {
+                Ok(_) => s.ok("daemon", "stopped the old daemon"),
+                Err(e) => s.warn("daemon", &format!("couldn't stop the old daemon: {e:#}")),
+            }
+        }
+    }
+    s.run("daemon", "connecting (this starts the daemon if it isn't running)");
+    let mut conn = match tokio::time::timeout(CONNECT_TIMEOUT, ToolConn::connect(name, w, &client)).await {
+        Err(_) => {
+            s.fail("daemon", &format!("no handshake within {} s; see data/worker/daemon.log in the worker root", CONNECT_TIMEOUT.as_secs()));
+            return Ok(false);
+        }
+        Ok(Err(e)) => {
+            s.fail("daemon", &format!("{e:#}"));
+            return Ok(false);
+        }
+        Ok(Ok(c)) => c,
+    };
+    s.ok("daemon", &format!("running; {} ms round trip", conn.rtt.as_millis()));
+    // 4. The worker's own checks (images come next).
+    let (args, own) = super::status::laptop_needs(root, p);
+    let cap = match tokio::time::timeout(CONNECT_TIMEOUT, conn.status(&args)).await {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
+            s.fail("status", &format!("{e:#}"));
+            return Ok(false);
+        }
+        Err(_) => {
+            s.fail("status", &format!("no answer within {} s", CONNECT_TIMEOUT.as_secs()));
+            return Ok(false);
+        }
+    };
+    for c in cap.checks.iter().filter(|c| !c.name.starts_with("Image ")) {
+        s.put(&c.name, if !c.ok { "fail" } else if c.warn { "warn" } else { "ok" }, &c.detail);
+    }
+    // 5. dat's images, built on the worker from this laptop's contexts, piped over the
+    // owner's shell (`build_on`), never over the RPC (§11a).
+    if !cap.docker.as_deref().is_some_and(crate::runner::docker_supported) {
+        s.fail("images", "skipped: Docker isn't usable on the worker (see above)");
+    } else {
+        for image in SETUP_IMAGES {
+            let step = format!("image {image}");
+            let ctx = if *image == "dat/proxy" && probe.arch != std::env::consts::ARCH {
+                Err(anyhow!("this laptop's dat-proxy is {}, the worker is {}: build dat/proxy there from a dat checkout \
+                    (`docker build -f images/proxy/Dockerfile -t dat/proxy .`)", std::env::consts::ARCH, probe.arch))
+            } else {
+                proxy_binary(root).or_else(|e| if *image == "dat/proxy" { Err(e) } else { Ok(PathBuf::new()) })
+                    .and_then(|bin| context_for(root, image, &bin))
+            };
+            let ctx = match ctx {
+                Ok(c) => c,
+                Err(e) => {
+                    s.fail(&step, &format!("{e:#}"));
+                    continue;
+                }
+            };
+            let label = cap.images.get(*image);
+            if label.is_some_and(|l| *l == ctx.digest) {
+                s.ok(&step, "up to date");
+                continue;
+            }
+            let what = if label.is_some() { "out of date" } else { "missing" };
+            if opts.images == ImageMode::Check {
+                s.warn(&step, &format!("{what}: `dat worker setup {name} --images build` builds it"));
+                continue;
+            }
+            s.run(&step, &format!("{what}: building on the worker ({} KiB context)", ctx.tar.len() >> 10));
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let build = async move {
+                let log = |l: &str| {
+                    let _ = tx.send(l.to_string());
+                };
+                build_on(w, &ctx, &log).await
+                // `tx` goes here, which ends the forwarding below.
+            };
+            let emit = &mut s.emit;
+            let forward = async {
+                while let Some(l) = rx.recv().await {
+                    emit(json!({"log": l}));
+                }
+            };
+            let (built, ()) = tokio::join!(build, forward);
+            match built {
+                Ok(()) => s.ok(&step, "built"),
+                Err(e) => s.fail(&step, &format!("{e:#}")),
+            }
+        }
+    }
+    // 6. A systemd user unit, if asked for.
+    if opts.systemd {
+        match probe_now().await {
+            Err(e) => s.fail("systemd", &format!("the worker's shell stopped answering: {e:#}")),
+            Ok(now) => match (now.dat_path, now.root) {
+                (Some(d), Some(r)) if unit_word(&d) && unit_word(&r) => match sh(w, &systemd_script(&systemd_unit(&d, &r)), None, SHELL_TIMEOUT).await {
+                    Ok(_) => s.ok("systemd", "dat-worker.service enabled; `loginctl enable-linger` on the worker keeps it running after you log out"),
+                    Err(e) => s.fail("systemd", &format!("{e:#}")),
+                },
+                _ => s.fail("systemd", "dat's or the root's path has characters a unit file can't take; write the unit by hand"),
+            },
+        }
+    } else {
+        s.info("systemd", &format!("optional: `dat worker setup {name} --systemd` runs the daemon as a systemd user unit; \
+            `loginctl enable-linger` on the worker keeps it running after you log out"));
+    }
+    // 7. Where the worker stands now.
+    let mut cap = match tokio::time::timeout(CONNECT_TIMEOUT, conn.status(&args)).await {
+        Ok(Ok(c)) => c,
+        _ => cap,
+    };
+    cap.repos.extend(own);
+    let st = WorkerStatus { name: name.into(), drain: w.drain, jobs: w.jobs, reachable: true,
+        rtt_ms: Some(conn.rtt.as_millis() as u64), error: None, capacity: Some(cap) };
+    let state = if s.ok { "ok" } else { "warn" };
+    s.put("status", state, &super::status::summary(&st));
+    Ok(s.ok)
+}
+
+/// The `dat` a worker's transport runs (callers check `worker_dat` first).
+fn dat_of(w: &Worker) -> String {
+    w.worker_dat().unwrap_or_else(|| "dat".into())
+}
+
+/// `dat worker setup` on the terminal, or as JSON lines ending with `{"done": true, "ok": …}`
+/// (with `"error"` when setup couldn't start). With `json` the exit code is 0 either way.
+pub async fn run_cli(root: &Path, name: &str, json: bool, opts: Opts) -> Result<bool> {
+    let mut print = |v: Value| {
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        if json {
+            let _ = writeln!(out, "{v}");
+        } else if let Some(l) = v["log"].as_str() {
+            let _ = writeln!(out, "      {}", super::cli::clean(l));
+        } else {
+            let tag = match v["state"].as_str() { Some("ok") => "ok  ", Some("fail") => "FIX ", Some("warn") => "warn", Some("run") => "... ", _ => "    " };
+            let _ = writeln!(out, "{tag} {:<22} {}", super::cli::clean(v["step"].as_str().unwrap_or_default()),
+                super::cli::clean(v["detail"].as_str().unwrap_or_default()));
+        }
+        let _ = out.flush();
+    };
+    let ran = match profile::load(root, &profile::active_name(root)) {
+        Ok(p) => run(root, &p, name, &opts, &mut print).await,
+        Err(e) => Err(e),
+    };
+    match (ran, json) {
+        (Ok(ok), true) => {
+            println!("{}", json!({"done": true, "ok": ok}));
+            Ok(true)
+        }
+        (Ok(ok), false) => Ok(ok),
+        (Err(e), true) => {
+            println!("{}", json!({"done": true, "ok": false, "error": format!("{e:#}")}));
+            Ok(true)
+        }
+        (Err(e), false) => Err(e),
+    }
+}
+
 /// A setup build over the owner's shell, at most: the worker's own build limit plus slack.
 const BUILD_ON_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(35 * 60);
 /// Bytes of the shell's stderr a failed build quotes, at most.
@@ -87,11 +521,11 @@ const BUILD_ERR_TAIL: usize = 2048;
 /// argv that builds `image` on worker `w` from a context on its stdin, through the owner's
 /// shell (`Worker::shell_argv`): `<dat> --root <root> worker setup-image <image> <digest>`. The
 /// root goes in unquoted, as in the probe: `Worker::check` keeps it shell-safe, and a `~/…`
-/// root must expand there. `None` for an invalid entry or a `command:` with no `dat`.
+/// root must expand there; so does a `~/…` dat (`shell_path`). `None` for an invalid entry or a `command:` with no `dat`.
 pub fn build_argv(w: &Worker, image: &str, digest: &str) -> Option<Vec<String>> {
     w.check("setup").ok()?;
     let dat = w.worker_dat()?;
-    w.shell_argv(&format!("{} --root {} worker setup-image {} {}", shell_quote(&dat), w.root, shell_quote(image), shell_quote(digest)))
+    w.shell_argv(&format!("{} --root {} worker setup-image {} {}", shell_path(&dat), w.root, shell_quote(image), shell_quote(digest)))
 }
 
 /// Builds `ctx` on worker `w` over its owner's shell, each build output line to `emit`.
@@ -234,6 +668,91 @@ mod tests {
         assert!(e.contains("the build of dat/agent-base on the worker failed") && e.contains("docker build of dat/<redacted> failed"), "{e}");
         let e = build_with(cmd("0", "0123456789abcdef"), &ctx, &[], &quiet).await.unwrap_err().to_string();
         assert!(e.contains("doesn't match its digest"), "{e}");
+    }
+
+    fn probe(dat_path: Option<&str>, version: Option<&str>, arch: &str) -> Probe {
+        Probe { os: "Linux".into(), arch: arch.into(), home: "/home/u".into(), dat_path: dat_path.map(String::from),
+            dat_version: version.map(String::from), root: Some("/home/u/dat-worker".into()), socket: false }
+    }
+
+    #[test]
+    fn the_probe_reads_seven_lines() {
+        let p = parse_probe("Linux\nx86_64\n/home/u\n/home/u/.local/bin/dat\ndat 0.1.0\n/home/u/dat-worker\nsocket\n").unwrap();
+        assert_eq!(p, Probe { socket: true, ..probe(Some("/home/u/.local/bin/dat"), Some("0.1.0"), "x86_64") });
+        let none = parse_probe("Linux\naarch64\n/home/u\n-\n-\n-\n-\n").unwrap();
+        assert_eq!((none.dat_path, none.dat_version, none.root, none.socket), (None, None, None, false));
+        assert!(parse_probe("Welcome!\nLinux\n").unwrap_err().to_string().contains("login shell"));
+    }
+
+    #[test]
+    fn dat_is_copied_only_to_its_own_places_and_for_the_same_arch() {
+        let exe = "/laptop/dat";
+        assert_eq!(plan_dat(&probe(Some("/usr/bin/dat"), Some("0.1.0"), "x86_64"), "0.1.0", "x86_64", exe), DatPlan::UpToDate);
+        assert_eq!(plan_dat(&probe(None, None, "x86_64"), "0.1.0", "x86_64", exe), DatPlan::Copy("/home/u/.local/bin/dat".into()));
+        assert_eq!(plan_dat(&probe(Some("/home/u/.local/bin/dat"), Some("0.0.9"), "x86_64"), "0.1.0", "x86_64", exe),
+            DatPlan::Copy("/home/u/.local/bin/dat".into()));
+        assert_eq!(plan_dat(&probe(Some("/home/u/dat-worker/bin/dat"), None, "x86_64"), "0.1.0", "x86_64", exe),
+            DatPlan::Copy("/home/u/dat-worker/bin/dat".into()));
+        let DatPlan::Refuse(why) = plan_dat(&probe(Some("/usr/bin/dat"), Some("0.0.9"), "x86_64"), "0.1.0", "x86_64", exe) else { panic!() };
+        assert!(why.contains("/usr/bin/dat") && why.contains("doesn't replace it"), "{why}");
+        let DatPlan::Refuse(why) = plan_dat(&probe(None, None, "aarch64"), "0.1.0", "x86_64", exe) else { panic!() };
+        assert!(why.contains("aarch64") && why.contains("x86_64"), "{why}");
+        let DatPlan::Refuse(why) = plan_dat(&Probe { home: String::new(), ..probe(None, None, "x86_64") }, "0.1.0", "x86_64", exe) else { panic!() };
+        assert!(why.contains("$HOME"), "{why}");
+    }
+
+    #[test]
+    fn setup_scripts_never_run_sudo() {
+        let unit = systemd_unit("/home/u/.local/bin/dat", "/home/u/dat-worker");
+        assert!(unit.contains("ExecStart=/home/u/.local/bin/dat --root /home/u/dat-worker worker daemon"), "{unit}");
+        for s in [probe_script("dat", "~/w"), copy_script("/home/u/.local/bin/dat"), stop_daemon_script("~/w"), systemd_script(&unit)] {
+            assert!(!s.contains("sudo"), "{s}");
+        }
+    }
+
+    #[test]
+    fn the_copy_lands_atomically_with_the_exec_bit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::write(&src, b"#!/bin/sh\necho hi\n").unwrap();
+        let dest = tmp.path().join("bin dir/dat");
+        let out = std::process::Command::new("sh").arg("-c").arg(copy_script(dest.to_str().unwrap()))
+            .stdin(std::fs::File::open(&src).unwrap()).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(std::fs::read(&dest).unwrap(), std::fs::read(&src).unwrap());
+        assert_eq!(std::fs::read_dir(dest.parent().unwrap()).unwrap().count(), 1, "no temp file is left");
+    }
+
+    #[test]
+    fn the_probe_script_runs_in_a_shell() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("w");
+        std::fs::create_dir_all(&root).unwrap();
+        let dat = crate::worker::testing::test_dat_exe();
+        let out = std::process::Command::new("sh").arg("-c").arg(probe_script(dat.to_str().unwrap(), root.to_str().unwrap())).output().unwrap();
+        let p = parse_probe(&String::from_utf8_lossy(&out.stdout)).unwrap();
+        assert_eq!(p.os, "Linux");
+        assert_eq!(p.arch, std::env::consts::ARCH);
+        assert_eq!(p.dat_version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+        assert_eq!(p.root.as_deref(), Some(std::fs::canonicalize(&root).unwrap().to_str().unwrap()));
+        assert!(!p.socket);
+    }
+
+    #[test]
+    fn a_home_relative_dat_expands_on_the_worker() {
+        assert_eq!(shell_path("~/bin/dat"), "~/'bin/dat'");
+        assert_eq!(shell_path("/x y/dat"), "'/x y/dat'");
+        assert_eq!(shell_path("~"), "'~'");
+        assert_eq!(shell_path("~bob/dat"), "'~bob/dat'", "only the caller's own home");
+        let w: crate::profile::Worker = serde_yaml::from_str("{root: ~/w, command: [ssh, u@h, ~/bin/dat, worker, rpc]}").unwrap();
+        let a = build_argv(&w, "dat/box", "0123456789abcdef").unwrap();
+        assert_eq!(a, ["ssh", "u@h", "~/'bin/dat' --root ~/w worker setup-image 'dat/box' '0123456789abcdef'"]);
+        let out = std::process::Command::new("sh").arg("-c").arg(format!("printf %s {}", shell_path("~/a b/it's")))
+            .env("HOME", "/h").output().unwrap();
+        assert_eq!(out.stdout, b"/h/a b/it's");
+        assert!(probe_script("~/bin/dat", "~/w").contains("command -v ~/'bin/dat'"));
     }
 
     #[test]

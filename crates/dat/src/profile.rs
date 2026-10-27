@@ -293,7 +293,6 @@ impl Worker {
     /// ssh prefix takes the script as one argument; no prefix runs `sh -c` on this machine
     /// (loopback); any other prefix runs `sh -c` through it. `None` when a `command:` has no
     /// such `dat`.
-    #[allow(dead_code)] // `dat worker setup` (Plan 4 Task 5) uses it
     pub fn shell_argv(&self, script: &str) -> Option<Vec<String>> {
         let Some(c) = &self.command else {
             let (target, port) = parse_ssh(self.ssh.as_deref()?).ok()?;
