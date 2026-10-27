@@ -341,6 +341,10 @@ These came up while writing Plan 1 against the current code.
     builder, and shipped `files:` may add files to the context but never replace tracked ones.
 - **`/refs` mounts** (the profile's other repositories, read-only for agents) aren't available on
   workers in Plan 1. Plan 2 syncs them shallowly through the same tunnel.
+  - Depth 1 is what an honest worker asks for. The laptop exports every branch tip of each profile
+    repo (its `origin/*` tips, or its local heads when it has no origin), so a hostile worker can
+    deepen and read the full history of those branches. That is the same trust as code sync: a
+    worker sees what it is sent and its ancestry, and nothing outside the profile's repos.
 - **The fetch-back ref is `refs/dat/run/<key>`,** not `refs/dat/<key>`. The review track already
   uses `refs/dat/<key>/head`, and git refuses a ref that is also a prefix.
 - **Tunnel details.**
