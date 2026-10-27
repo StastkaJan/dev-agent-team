@@ -148,8 +148,9 @@ the laptop side. Costs Haiku jobs and ~10 GB of box cache.
    `/opt/dat` (`dat` on PATH, so `cargo build` updates it); the Docker socket and CLI; the worker
    root `/tmp/dat-poc-worker` (tmpfs, so `nosuid,nodev`) and this checkout's `data/proxy` at the
    same paths inside and out, with `/tmp/dat-poc-worker/data/proxy` a link to the latter (one
-   Docker, one dat-proxy). Override with `DAT_WORKER_ROOT`, `DAT_POC_DIR`,
-   `DAT_WORKER_SSH_HOST`, `DAT_WORKER_SSH_PORT`.
+   Docker, one dat-proxy). Override with `DAT_POC_DIR`, `DAT_WORKER_SSH_HOST`,
+   `DAT_WORKER_SSH_PORT`; another `DAT_WORKER_ROOT` is refused unless
+   `DAT_WORKER_AYM_FORCE_ROOT=1`.
 2. `DAT_WORKER_AYM=1 scripts/worker-aym-acceptance.sh` (without the variable it only prints
    `skipped`). The laptop side is a temp root `/tmp/dat-aymw-laptop.*` (links to the bundle and
    `.env`, its own DB) holding a clone of `~/Projects/r2b2/aym` (`AYM_SRC`) with the ignored files
@@ -161,27 +162,43 @@ the laptop side. Costs Haiku jobs and ~10 GB of box cache.
      in the laptop's clone, with a local PR record;
    - the box carries the worker's `dat.root` and `dat.root-id`; every agent job has its
      transcript under the worker root;
-   - shipped files sit in `data/boxes/<key>/files` (0700, files within 0755), staging 0700,
-     read-only in the box, absent from the agents' worktree;
-   - `ssp-app` comes from the host store, `ssp-assets` is labelled
-     `dat.context=<master:_docker/assets>`;
+   - shipped files sit in `data/boxes/<key>/files` (0700, files within 0755), staging 0700;
+     each is a bind mount with `RW: false` (`docker inspect`) whose bytes (by hash, never shown)
+     and exec bit match the clone's; they are absent from the agents' worktree;
+   - `ssp-app` comes from the host store; `ssp-assets` has `source: worker-build`, with an image
+     made during this run and labelled `dat.context=<master:_docker/assets>`;
    - the worker's `/refs` copy is shallow at master; its code repository has no remote; no
      `.env`, credential file or Claude token is under the worker root;
-   - the canary is in no op store, daemon log, transcript, serve log or DB;
+   - the canary is in no op store, daemon log, transcript, serve log or DB before teardown, and
+     nowhere in either root's `data/` (except the clone) after it; an unreadable path fails the
+     scan;
    - box, files and staging go at teardown;
-   - `ssp-*:latest`, the `aym-*` containers, the aym checkout, this checkout's `config/` and the
-     host's `intranet` network are unchanged (the box's `prepare` makes `intranet` in its own
-     dockerd).
-4. At exit it removes the temp root, every container of both roots' `dat.root-id`, the box's
-   network and allowlist, new `dat-boxcache-aymw-*` volumes, new `ssp-*:dat-*` tags and base
-   images the builds pulled, the lock, and returns the worker root's `data/` to what it held
-   before. `KEEP=1` keeps all of it; on failure the logs and events go to `/tmp/dat-aymw-<key>`.
+   - `ssp-*:latest`, the aym checkout, this checkout's `config/` and the host's `intranet`
+     network are unchanged (the box's `prepare` makes `intranet` in its own dockerd). If the
+     `aym-*` containers or the host networks change, that is only a warning, unless one carries
+     this run's labels.
+4. At exit it removes only this run's things:
+   - the temp root and its containers;
+   - the containers with this run's box, egress, job or fixer names;
+   - the box's network and allowlist;
+   - new `dat-boxcache-aymw-*` volumes;
+   - new `ssp-*:dat-*` tags and the base images the builds pulled;
+   - the lock;
+   - in the worker's `data/`, only the paths the run created (a snapshot to depth 3). A
+     top-level dir goes only with `rmdir`.
+
+   The leftover check also looks for `*<key>*` under `data/`. `KEEP=1` keeps everything,
+   including the lock file and the allowlist in this checkout. On failure, the serve and daemon
+   logs and the events go to `/tmp/dat-aymw-<key>` (0700). Gate and job output there, like
+   `FAIL: escalated: <note>`, is the repo's own and could hold secrets: delete it when you are
+   done.
 Gotchas: aym's ignored files hold real tokens (`GITLAB_NPM_TOKEN`); never print them. The app
 container runs `composer install` itself in the box (`network: open`), so the first `test` gate
 waits for `vendor/autoload.php`. GitHub serves `phpstan`'s 108 MB zip slowly (~150-400 KiB/s
 here) and composer gives a download 300 s, so the app container may restart a few times
 before `vendor/` is complete. Each restart kills the running `test` gate (it fails with empty
-output) and the lead gets another turn, so expect 2-4 lead jobs. The worker needs `ip`
-(iproute2) for `network: open` boxes; the PoC image lacked it (`dnf install iproute`). The canary is not in `backend/log`: the app's `command.sh`
+output) and the lead gets another turn, so expect 2-4 lead jobs. An open box's egress lists the
+Docker host's addresses with `ip` in a short-lived `dat/egress` container on the host network,
+so the worker itself needs no iproute2. The canary is not in `backend/log`: the app's `command.sh`
 chowns and chmods that dir recursively, which a read-only file breaks. The script holds this
 checkout's `data/boxes/<key>.lock`, as the loopback does, against an older serve's reaper.

@@ -44,8 +44,8 @@ CANARY=DAT-CANARY-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
 CANARY_REL=docker.sh.log
 PATTERNS=(.env.local "backend/src/**/config.local.neon" _docker/app/injector.sh _docker/assets/injector.sh)
 # Set as they are made; the trap copes with any of them still empty.
-L='' SRC='' SERVE='' LOCKER='' TOKENS='' W_BEFORE='' WD_BEFORE='' W_ID='' L_ID='' PROXYKEY=''
-VOLS_BEFORE='' VOLS_READ='' TAGS_BEFORE='' TAGS_READ='' ALLOW_BEFORE=''
+L='' SRC='' SERVE='' LOCKER='' TOKENS='' W_BEFORE='' WSNAP='' WSNAP_READ='' W_ID='' L_ID='' PROXYKEY=''
+VOLS_BEFORE='' VOLS_READ='' TAGS_BEFORE='' TAGS_READ='' ALLOW_BEFORE='' IDS_BEFORE=''
 
 sql() { python3 -I -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); [print(*r, sep="\t") for r in c.execute(sys.argv[2], sys.argv[3:])]' "$L/data/state.db" "$@"; }
 die() { echo "FAIL: $*" >&2; exit 1; }
@@ -77,10 +77,43 @@ image_tags() { docker images --format '{{.Repository}}:{{.Tag}}' | grep -v '<non
 aym_containers() { docker ps -a --filter name='^aym-' --format '{{.ID}} {{.State}} {{.Image}}' | sort; }
 checkout_state() { git -C "$AYM_SRC" --no-optional-locks status --porcelain=v1 | md5sum; git -C "$AYM_SRC" for-each-ref --format='%(refname) %(objectname)' | md5sum; }
 config_state() { (cd "$ROOT" && find config -type f -print0 | sort -z | xargs -0 md5sum | md5sum); }
-root_ids() { for id in "$L_ID" "$W_ID"; do [ -n "$id" ] && echo "$id"; done; true; }
-leftovers() { # containers of this run's roots or key
-  { for id in $(root_ids); do docker ps -aq --filter "label=dat.root-id=$id"; done
-    docker ps -aq --filter "label=dat.box=$KEY"; docker ps -aq --filter "label=dat.egress=$KEY"; } | sort -u
+leftovers() { # containers of this run only: the temp laptop root's, and the worker's by this run's key
+  { [ -n "$L_ID" ] && docker ps -aq --filter "label=dat.root-id=$L_ID"
+    docker ps -aq --filter "label=dat.box=$KEY"; docker ps -aq --filter "label=dat.egress=$KEY"
+    docker ps -aq --filter label=dat.job --filter "name=dat-$KEY-"; docker ps -aq --filter "name=dat-fix-$KEY"; } | sort -u
+}
+# Paths in the worker's data/ to depth 3 (data/worker/ops/<op>, data/jobs/<job>, …).
+wsnap() { (cd "$W/data" && find . -mindepth 1 -maxdepth 3 2>/dev/null | sort); }
+depth() { local s=${1//[!\/]/}; echo "${#s}"; }
+# Box root may have left root-owned files: those go through a throwaway container.
+wrm() { rm -rf "$1" 2>/dev/null || docker run --rm --network none --entrypoint rm -v "$W/data:$W/data" dat/box -rf "$1" >/dev/null 2>&1; }
+# Only what this run made in the worker's data/: each new path whose parent was there before
+# (or is a new top-level dir) goes whole; a new top-level entry itself only with rmdir, once
+# emptied. Nothing that existed before the run is removed.
+clean_worker() {
+  local p parent new
+  new=$(comm -13 <(echo "$WSNAP") <(wsnap))
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    parent=$(dirname "$p")
+    if [ "$(depth "$p")" = 1 ]; then
+      if [ -d "$W/data/$p" ] && [ ! -L "$W/data/$p" ]; then rmdir "$W/data/$p" 2>/dev/null; else rm -f "$W/data/$p"; fi
+    elif [ "$(depth "$parent")" = 1 ] || grep -qxF -- "$parent" <<<"$WSNAP"; then
+      wrm "$W/data/$p"
+    fi
+  done < <(echo "$new" | awk -F/ '{print NF "\t" $0}' | sort -rn | cut -f2-)
+}
+# The canary's bytes in none of <roots> (the clone, data/sandbox, is skipped). Unreadable paths
+# fail the scan instead of being skipped. Prints file names, never contents.
+canary_scan() { # <when> <roots…>
+  local when=$1 r hits errs rc; shift
+  local roots=(); for r in "$@"; do [ -e "$r" ] && roots+=("$r"); done
+  hits=$(mktemp /tmp/dat-aymw-scan.XXXXXX); errs=$(mktemp /tmp/dat-aymw-scan.XXXXXX)
+  rc=0; grep -rlaF --devices=skip --exclude-dir=sandbox -- "$CANARY" "${roots[@]}" >"$hits" 2>"$errs" || rc=$?
+  if [ -s "$hits" ]; then r=$(tr '\n' ' ' < "$hits"); rm -f "$hits" "$errs"; die "$when: a shipped file's contents reached $r"; fi
+  if [ -s "$errs" ] || [ "$rc" -gt 1 ]; then r=$(head -5 "$errs" | tr '\n' ' '); rm -f "$hits" "$errs"; die "$when: the canary scan could not read everything (exit $rc): $r"; fi
+  rm -f "$hits" "$errs"
+  ok "$when: canary in none of ${roots[*]} (data/sandbox, the clone, excluded)"
 }
 # The base images the two context builds may pull (removed afterwards if this run pulled them).
 base_images() { [ -n "$SRC" ] && for c in _docker/assets _docker/rabbit; do git -C "$SRC" show "master:$c/Dockerfile" | awk 'toupper($1) == "FROM" {print $2}'; done; true; }
@@ -89,11 +122,10 @@ cleanup() {
   local rc=$? p f
   set +e
   [ -z "$L_ID" ] && [ -n "$L" ] && L_ID=$(cat "$L/data/root-id" 2>/dev/null)
-  [ -z "$W_ID" ] && [ -n "$WD_BEFORE" ] && ! grep -qxF root-id <<<"$WD_BEFORE" && W_ID=$(cat "$W/data/root-id" 2>/dev/null)
   [ -n "$TOKENS" ] && rm -f "$TOKENS"
   [ -n "$SERVE" ] && { kill "$SERVE" 2>/dev/null; wait "$SERVE" 2>/dev/null; }
   if [ -n "$L" ] && p=$(pid_on "$L/data/workers/poc/rpc.pid" "$W"); then kill "$p" 2>/dev/null; fi
-  [ -n "$W_BEFORE$WD_BEFORE" ] && stop_daemon
+  [ -n "$WSNAP_READ" ] && stop_daemon
   if [ "${KEEP:-}" = 1 ]; then
     echo "kept: laptop root $L, run $KEY, worker data under $W, box cache, images (lock $LOCK held by pid $LOCKER until this shell's pid $$ is gone)"
     return
@@ -125,38 +157,30 @@ cleanup() {
   fi
   [ -n "$LOCKER" ] && kill "$LOCKER" 2>/dev/null
   rm -f "$LOCK"
-  # The worker root goes back to what it held before the run (the controller's data/proxy link).
-  # Box root may have left root-owned files there: those go through a throwaway container.
-  if [ -n "$WD_BEFORE" ]; then
-    for f in "$W"/data/* "$W"/data/.[!.]*; do
-      [ -e "$f" ] || [ -L "$f" ] || continue
-      grep -qxF -- "$(basename "$f")" <<<"$WD_BEFORE" && continue
-      rm -rf "$f" 2>/dev/null || docker run --rm --network none --entrypoint rm -v "$W/data:$W/data" dat/box -rf "$f" >/dev/null 2>&1
-    done
-  fi
-  if [ -n "$W_BEFORE" ]; then
-    for f in "$W"/* "$W"/.[!.]*; do
-      [ -e "$f" ] || [ -L "$f" ] || continue
-      grep -qxF -- "$(basename "$f")" <<<"$W_BEFORE" || rm -rf "$f"
-    done
-  fi
+  [ -n "$WSNAP_READ" ] && clean_worker
   [ -n "$L" ] && rm -rf "$L"
-  local left=""
-  for id in $(root_ids); do left+=$(docker ps -aq --filter "label=dat.root-id=$id"); done
-  left+=$(docker ps -aq --filter "label=dat.box=$KEY")$(docker network ls -q --filter "label=dat.box=$KEY")
+  local left="" wleft
+  left+=$(leftovers)$(docker network ls -q --filter "label=dat.box=$KEY")
+  if [ -n "$WSNAP_READ" ]; then
+    wleft=$(comm -13 <(echo "$WSNAP") <(wsnap); find "$W/data/" -maxdepth 4 -name "*$KEY*" 2>/dev/null)
+    [ -n "$wleft" ] && left+=" in $W/data: $(echo "$wleft" | sort -u | tr '\n' ' ')"
+    [ "$(ls -A "$W")" = "$W_BEFORE" ] || left+=" new in $W: $(comm -13 <(echo "$W_BEFORE") <(ls -A "$W") | tr '\n' ' ')"
+  fi
   [ -n "$VOLS_READ" ] && left+=$(comm -13 <(echo "$VOLS_BEFORE" | sort) <(docker volume ls -q --filter "name=dat-boxcache-$REPO-" | sort))
   [ -e "$LOCK" ] && left+=" $LOCK"
   [ -n "$L" ] && [ -e "$L" ] && left+=" $L"
-  [ -n "$WD_BEFORE" ] && [ "$(ls -A "$W/data")" != "$WD_BEFORE" ] && left+=" $W/data:$(ls -A "$W/data" | tr '\n' ' ')"
   [[ $PROXYKEY =~ ^box-[0-9a-f]+$ ]] && [ -e "$ROOT/data/proxy/allow/$PROXYKEY" ] && left+=" allow/$PROXYKEY"
   if [ -n "$left" ]; then echo "cleanup: leftovers of $KEY remain: $left" >&2; rc=1
-  else echo "cleanup: no containers, networks, cache volumes, lock, allowlist or roots of $KEY remain; $W/data holds only: $(ls -A "$W/data" | tr '\n' ' ')"; fi
+  else echo "cleanup: no containers, networks, cache volumes, lock, allowlist or roots of $KEY remain${WSNAP_READ:+; $W/data holds only: $(ls -A "$W/data" | tr '\n' ' ')}"; fi
   [ -n "$ALLOW_BEFORE" ] && echo "cleanup: allowlists new since the start (another serve's or this run's): $(comm -13 <(echo "$ALLOW_BEFORE") <(ls "$ROOT/data/proxy/allow" | sort) | tr '\n' ' ')"
   exit "$rc"
 }
 trap cleanup EXIT
 
 # Preconditions. Fixing them needs sudo or recreating the PoC container: the script does neither.
+# Cleanup removes what this run made in the worker root; only the PoC's throwaway root by default.
+[ "$W" = /tmp/dat-poc-worker ] || [ "${DAT_WORKER_AYM_FORCE_ROOT:-}" = 1 ] \
+  || die "DAT_WORKER_ROOT=$W is not the PoC's /tmp/dat-poc-worker; set DAT_WORKER_AYM_FORCE_ROOT=1 to run (and clean up) there"
 [ -d "$AYM_SRC/.git" ] || die "AYM_SRC=$AYM_SRC is not an aym checkout"
 docker info --format '{{json .Runtimes}}' | grep -q sysbox-runc || die "Sysbox is needed: the worker shares this Docker"
 for i in dat/box dat/egress ssp-app; do
@@ -173,7 +197,7 @@ opts=$(wssh "findmnt -no OPTIONS --target '$W/data'")
 [ "$(readlink "$W/data/proxy")" = "$ROOT/data/proxy" ] || die "$W/data/proxy must be a link to $ROOT/data/proxy"
 wssh "test -d '$ROOT/data/proxy/allow'" || die "the worker can't see $ROOT/data/proxy; mount it at the same path in the container"
 wssh "test ! -e '$W/data/worker/daemon.pid'" || die "$W/data/worker/daemon.pid exists: a daemon of an earlier run may still be there"
-W_BEFORE=$(ls -A "$W") WD_BEFORE=$(ls -A "$W/data")
+W_BEFORE=$(ls -A "$W") WSNAP=$(wsnap) && WSNAP_READ=1
 
 # The worker runs this build: its /opt/dat is target/debug.
 cargo build -q -p dat
@@ -224,7 +248,7 @@ CONFIG_BEFORE=$(config_state)
 INTRANET_BEFORE=$(docker network inspect -f '{{.Id}}' intranet 2>/dev/null || echo -)
 NETS_BEFORE=$(docker network ls -q | sort)
 TAGS_BEFORE=$(image_tags) && TAGS_READ=1
-SERVE_PIDS_BEFORE=$(pgrep -x dat | sort)
+IDS_BEFORE=$(docker images -aq --no-trunc | sort -u)
 
 # Worker `poc` (real ssh, the PoC key; nothing is written to ~/.ssh) and repository aymw, in the
 # laptop root's local layer.
@@ -302,28 +326,41 @@ done
 STAGE=$W/data/worker/files/$KEY
 [ "$(stat -c %a "$STAGE")" = 700 ] || die "the staging dir $STAGE is not 0700"
 [ "$(docker exec "$BOX" cat "/work/$CANARY_REL")" = "$CANARY" ] || die "the box doesn't see the shipped canary"
-if docker exec "$BOX" sh -c ": > /work/$CANARY_REL" 2>/dev/null; then die "a shipped file is writable in the box"; fi
-[ "$(docker exec "$BOX" cat "/work/$CANARY_REL")" = "$CANARY" ] || die "the canary changed in the box"
+# Each copy is a read-only bind mount at its worktree path, with the clone's bytes (by hash,
+# never shown) and exec bit, on the host and as the box sees it.
+sha() { sha256sum | cut -d' ' -f1; }
+mounts=$(docker inspect -f '{{range .Mounts}}{{.Source}}|{{.Destination}}|{{.RW}}{{"\n"}}{{end}}' "$BOX" | grep -F "$BOXF/" || true)
+[ "$(grep -c . <<<"$mounts")" = "$SHIPPED" ] || die "the box mounts $(grep -c . <<<"$mounts") files from $BOXF, $SHIPPED were shipped"
+while IFS='|' read -r msrc mdst mrw; do
+  rel=${mdst#/work/}
+  [ "$mrw" = false ] || die "the box mounts $rel read-write"
+  [ -f "$SRC/$rel" ] || die "the box mounts $rel, which the clone doesn't have"
+  cmp -s "$SRC/$rel" "$msrc" || die "the box's copy of $rel differs from the clone's"
+  [ "$(sha < "$SRC/$rel")" = "$(docker exec "$BOX" cat "$mdst" | sha)" ] || die "the box reads other bytes at $mdst"
+  { [ -x "$SRC/$rel" ] && [ -x "$msrc" ]; } || { [ ! -x "$SRC/$rel" ] && [ ! -x "$msrc" ]; } || die "$rel's exec bit differs from the clone's"
+done <<<"$mounts"
 WT=$(sql "SELECT json_extract(ctx, '$.worktree') FROM issues WHERE key = ?" "$KEY")
-[[ $WT == "$W"/data/worktrees/* ]] || die "the run's worktree $WT is not on the worker"
+[[ $WT == "$W"/data/worktrees/* ]] && [ -d "$WT" ] || die "the run's worktree $WT is not on the worker"
 for rel in "$CANARY_REL" .env.local _docker/assets/injector.sh; do
   [ ! -s "$WT/$rel" ] || die "the shipped $rel is in the worktree agents mount"
 done
-ok "$n shipped files in $BOXF (0700, files within 0755), staging 0700, read-only in the box, absent from the worktree $WT"
+ok "$n shipped files in $BOXF (0700, files within 0755), staging 0700; $SHIPPED read-only mounts (RW false) matching the clone by hash and exec bit; absent from the worktree $WT"
 
-# Images: ssp-assets labelled by the base commit's context, built on the worker unless one
-# already was; ssp-app plain from the shared store.
+# Images: ssp-assets built on the worker during this run, labelled by the base commit's
+# context (its build needs the shipped injector.sh); ssp-app plain from the shared store.
 IMAGES=$(sql "SELECT json_extract(json, '$.images') FROM events WHERE team_id = ? AND kind = 'box_up' ORDER BY seq LIMIT 1" "$KEY")
-python3 -I - "$IMAGES" <<'PY'
+ASSETS=$(python3 -I - "$IMAGES" <<'PY'
 import json, sys
 by = {i["image"]: i for i in json.loads(sys.argv[1])}
 assert by["ssp-app"]["source"] == "host", by.get("ssp-app")
-for image in ("ssp-assets", "ssp-rabbit"):
-    assert by[image]["source"] in ("worker-build", "host"), by.get(image)
-print("ok: box_up images:", json.dumps(sorted(by.values(), key=lambda i: i["image"])))
+assert by["ssp-assets"]["source"] == "worker-build", by.get("ssp-assets")
+assert by["ssp-rabbit"]["source"] in ("worker-build", "host"), by.get("ssp-rabbit")
+print(by["ssp-assets"]["id"])
 PY
-ASSETS=$(docker images -q --filter reference=ssp-assets --filter "label=dat.context=$TREE" | head -1)
-[ -n "$ASSETS" ] || die "no ssp-assets labelled dat.context=$TREE"
+) || die "box_up images are not as expected: $IMAGES"
+ok "box_up images: $IMAGES"
+[ "$(docker image inspect -f '{{index .Config.Labels "dat.context"}}' "$ASSETS")" = "$TREE" ] || die "the box's ssp-assets $ASSETS is not labelled dat.context=$TREE"
+! grep -qxF -- "$ASSETS" <<<"$IDS_BEFORE" || die "the box's ssp-assets $ASSETS existed before this run: not built by it"
 ok "ssp-assets $ASSETS labelled dat.context=$TREE, tags: $(docker image inspect -f '{{join .RepoTags " "}}' "$ASSETS"), root label: $(docker image inspect -f '{{index .Config.Labels "dat.root"}}' "$ASSETS")"
 
 # The run reaches its PR on the laptop.
@@ -361,11 +398,8 @@ REFS=$W/data/repos/refs/$REPO.git
 [ -f "$REFS/shallow" ] || die "the /refs copy is not shallow"
 ok "/refs copy $REFS: origin/master = $MASTER, shallow"
 # File contents reach no op store, log, DB or transcript (the canary needs no secret).
-if grep -rqsaF "$CANARY" "$W/data/worker/ops" "$W/data/worker/daemon.log" "$W/data/jobs" \
-     "$L/data/workers" "$L/data/jobs" "$L/data/e2e-aym-worker.log" "$L/data/state.db"; then
-  die "a shipped file's contents reached an op store, a log, a transcript or the DB"
-fi
-ok "canary in none of $W/data/worker/{ops,daemon.log}, $W/data/jobs, $L/data/{workers,jobs,state.db}, the serve log"
+canary_scan "before teardown" "$W/data/worker/ops" "$W/data/worker/daemon.log" "$W/data/jobs" \
+  "$L/data/workers" "$L/data/jobs" "$L/data/e2e-aym-worker.log" "$L/data/state.db"
 
 # Teardown takes the box, its files and the staged ones.
 box_gone() { [ -z "$(docker ps -aq --filter "label=dat.box=$KEY")" ]; }
@@ -375,16 +409,21 @@ wait_for "the worker to reap the box" 600 box_gone
 torn_down() { [ ! -e "$W/data/boxes/$KEY" ] && [ ! -e "$STAGE" ]; }
 wait_for "data/boxes/$KEY and the staged files to go after the box" 900 torn_down
 ok "box, $W/data/boxes/$KEY and $STAGE gone after teardown"
+# With the box's copies and the staging gone, the canary is nowhere in either root.
+canary_scan "after teardown" "$W/data" "$L/data"
 
-# Nothing of the user's moved.
+# Nothing of the user's moved. The aym-* containers and host networks can change by the
+# user's own hand during a long run: only a sign of this run there fails.
 [ "$(ssp_latest)" = "$LATEST_BEFORE" ] || die "an ssp-*:latest image changed"
-[ "$(aym_containers)" = "$AYM_BEFORE" ] || die "the aym-* containers changed"
 [ "$(checkout_state)" = "$CHECKOUT_BEFORE" ] || die "the aym checkout changed"
 [ "$(config_state)" = "$CONFIG_BEFORE" ] || die "this checkout's config/ changed"
 [ "$(docker network inspect -f '{{.Id}}' intranet 2>/dev/null || echo -)" = "$INTRANET_BEFORE" ] || die "the host's intranet network changed"
+ours=$(docker ps -aq --filter name='^aym-' --filter "label=dat.root-id=$W_ID"; docker ps -aq --filter name='^aym-' --filter "label=dat.box=$KEY")
+[ -z "$ours" ] || die "host aym-* containers carry this run's labels: $ours"
+[ "$(aym_containers)" = "$AYM_BEFORE" ] || echo "warning: the host's aym-* containers changed during the run (none with this run's labels)"
+[ -z "$(docker network ls -q --filter "label=dat.box=$KEY")" ] || die "the run's box network remains"
 new_nets=$(comm -13 <(echo "$NETS_BEFORE") <(docker network ls -q | sort))
-[ -z "$new_nets" ] || die "new host networks remain: $new_nets"
-[ "$(pgrep -x dat | sort)" = "$SERVE_PIDS_BEFORE" ] || echo "note: the set of running dat processes changed"
-ok "ssp-*:latest, aym-* containers, the aym checkout, this checkout's config/ and the host intranet network unchanged"
+[ -z "$new_nets" ] || echo "warning: new host networks (none with this run's labels): $new_nets"
+ok "ssp-*:latest, the aym checkout, this checkout's config/ and the host intranet network unchanged; no host aym-* container or network of this run"
 
 echo "PASS: $KEY ran on worker poc (ssh -p $SSH_PORT $SSH_HOST): files shipped and torn down, ssp-assets labelled $TREE, /refs synced, published from refs/dat/run/$KEY"
