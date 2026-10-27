@@ -89,12 +89,15 @@ pub fn decode(line: &str) -> Result<Msg> {
     let v: Value = serde_json::from_str(line.trim()).context("rpc: not a JSON line")?;
     if v["op"] == "hello" {
         let version = v["version"].as_u64().context("rpc: hello without a version")?;
-        return Ok(Msg::Hello { version: version as u32, client: v["client"].as_str().unwrap_or_default().into() });
+        let version = u32::try_from(version).context("rpc: hello version out of range")?;
+        return Ok(Msg::Hello { version, client: v["client"].as_str().unwrap_or_default().into() });
     }
     serde_json::from_value(v).context("rpc: unknown message")
 }
 
 pub fn unb64(s: &str) -> Result<Vec<u8>> {
+    // Checked before decoding: padded base64 of `CHUNK_MAX` bytes is at most this long.
+    ensure!(s.len() <= CHUNK_MAX.div_ceil(3) * 4, "rpc: chunk of {} base64 bytes is over the 1 MiB limit", s.len());
     let data = B64.decode(s).context("rpc: chunk is not base64")?;
     ensure!(data.len() <= CHUNK_MAX, "rpc: chunk of {} bytes is over the 1 MiB limit", data.len());
     Ok(data)
@@ -167,7 +170,7 @@ impl SeqGate {
 pub fn check_hello_reply(worker: &str, reply: &Msg) -> Result<String> {
     match reply {
         Msg::Ok(v) => {
-            let theirs = v["version"].as_u64().unwrap_or(0) as u32;
+            let theirs = v["version"].as_u64().map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX));
             if theirs != VERSION {
                 return Err(crate::worker::VersionMismatch { worker: worker.into(), theirs }.into());
             }
@@ -215,6 +218,7 @@ mod tests {
         assert!(decode("not json").is_err());
         assert!(decode(r#"{"bogus":1}"#).is_err());
         assert!(decode(r#"{"op":"hello"}"#).is_err(), "hello needs a version");
+        assert!(decode(r#"{"op":"hello","version":4294967297}"#).is_err(), "a version past u32 does not wrap to 1");
     }
 
     #[test]
@@ -226,6 +230,8 @@ mod tests {
         use base64::Engine;
         let too_big = base64::engine::general_purpose::STANDARD.encode(vec![0u8; CHUNK_MAX + 1]);
         assert!(unb64(&too_big).is_err());
+        let long = "A".repeat(CHUNK_MAX.div_ceil(3) * 4 + 4);
+        assert!(unb64(&long).unwrap_err().to_string().contains("base64 bytes"), "refused before decoding");
     }
 
     #[tokio::test]
