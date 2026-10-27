@@ -334,6 +334,11 @@ These came up while writing Plan 1 against the current code.
     with a token), like aym's `GITLAB_NPM_TOKEN`.
   - A repo that has only `setup_host` can't run on workers. `--on` refuses it with this advice,
     placement skips workers for it (Plan 3), and doctor says why (Plan 4).
+  - The one exception is §6.2's host image build. It runs a Dockerfile from the base commit, which
+    is the project's committed code, exactly as `preload_images` does on the laptop. Such a build
+    can `FROM` any image the worker can pull, and can reach the worker's LAN over Docker's default
+    bridge. It gets no host network, mounts, socket, secrets or SSH, it is pinned to the default
+    builder, and shipped `files:` may add files to the context but never replace tracked ones.
 - **`/refs` mounts** (the profile's other repositories, read-only for agents) aren't available on
   workers in Plan 1. Plan 2 syncs them shallowly through the same tunnel.
 - **The fetch-back ref is `refs/dat/run/<key>`,** not `refs/dat/<key>`. The review track already
