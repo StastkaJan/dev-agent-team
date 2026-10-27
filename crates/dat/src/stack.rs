@@ -448,13 +448,43 @@ pub fn host_addrs(ip_addr: &str) -> Vec<String> {
     }).collect()
 }
 
-/// `<ip> -o -4 addr show`, which must run: without it the egress would drop none of the host's
-/// own addresses.
-fn list_addrs(ip: &str) -> Result<String> {
-    let hint = || format!("listing this machine's addresses with `{ip} -o -4 addr show` (install iproute2)");
-    let out = std::process::Command::new(ip).args(["-o", "-4", "addr", "show"]).output().with_context(hint)?;
-    anyhow::ensure!(out.status.success(), "{}: {}", hint(), String::from_utf8_lossy(&out.stderr).trim());
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+/// The Docker host's own IPv4 addresses, listed from the daemon's side: a short-lived
+/// `dat/egress` container on the host network runs `ip`. dat may run elsewhere (a remote
+/// `DOCKER_HOST` or context, or dat itself in a container), and the egress must drop the
+/// addresses of the machine its packets leave from. A snapshot: a later DHCP or VPN change
+/// reaches a box's egress only when the box next starts.
+fn docker_host_addrs() -> Result<Vec<String>> {
+    let name = format!("dat-addrs-{}", crate::runner::random_key()?);
+    let hint = "listing the Docker host's addresses (`docker run --network host dat/egress ip -o -4 addr show`)";
+    let mut child = std::process::Command::new("docker")
+        .args(["run", "--rm", "--name", &name, "--network", "host", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+            "--read-only", "--memory", "32m", "--pids-limit", "8", "--entrypoint", "ip", EGRESS_IMAGE, "-o", "-4", "addr", "show"])
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
+        .spawn().context(hint)?;
+    let deadline = Instant::now() + ADDRS_TIMEOUT;
+    while child.try_wait()?.is_none() {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = docker(&["rm", "-f", &name]);
+            anyhow::bail!("{hint}: timed out after {} s", ADDRS_TIMEOUT.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let out = child.wait_with_output()?;
+    anyhow::ensure!(out.status.success(), "{hint}: {}", String::from_utf8_lossy(&out.stderr).trim());
+    required_addrs(&String::from_utf8_lossy(&out.stdout)).context(hint)
+}
+
+const ADDRS_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// `host_addrs`, failing closed: every host has at least 127.0.0.1, so an empty list means
+/// output we can't parse, and the egress would drop none of the host's addresses.
+fn required_addrs(ip_addr: &str) -> Result<Vec<String>> {
+    let addrs = host_addrs(ip_addr);
+    anyhow::ensure!(!addrs.is_empty(),
+        "no IPv4 address in `ip -o -4 addr show` output ({} bytes); refusing to start an egress that drops none of the host's addresses", ip_addr.len());
+    Ok(addrs)
 }
 
 #[derive(Debug, PartialEq)]
@@ -824,7 +854,7 @@ fn egress_up(key: &str, net: &str) -> Result<String> {
     let running = docker(&["inspect", "-f", "{{.State.Running}}", &eg])?;
     if String::from_utf8_lossy(&running.stdout).trim() != "true" {
         let _ = docker(&["rm", "-f", &eg]);
-        let args = egress_run_args(key, &host_addrs(&list_addrs("ip")?));
+        let args = egress_run_args(key, &docker_host_addrs()?);
         let out = docker(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
         anyhow::ensure!(out.status.success(), "egress start {eg}: {}", stderr(&out));
         let ready = (0..40).any(|_| {
@@ -1880,12 +1910,27 @@ mod tests {
     }
 
     #[test]
-    fn host_addresses_fail_loudly_without_a_working_ip() {
-        let e = format!("{:#}", list_addrs("/nonexistent/dat-no-ip").unwrap_err());
-        assert!(e.contains("install iproute2") && e.contains("No such file"), "{e}");
-        // An `ip` that fails would leave the host's addresses reachable from the box.
-        let e = format!("{:#}", list_addrs("false").unwrap_err());
-        assert!(e.contains("listing this machine's addresses"), "{e}");
+    fn an_empty_host_address_list_is_an_error() {
+        let e = format!("{:#}", required_addrs("").unwrap_err());
+        assert!(e.contains("no IPv4 address"), "{e}");
+        assert!(required_addrs("2: eth0    inet6 fe80::1/64 scope link\n").is_err());
+        assert_eq!(required_addrs("1: lo    inet 127.0.0.1/8 scope host lo\n").unwrap(), ["127.0.0.1"]);
+    }
+
+    /// Real Docker: the addresses come from the daemon's host. Here dat and dockerd share a
+    /// netns, so they must equal this machine's own `ip` list, loopback and LAN source included.
+    #[test]
+    fn docker_host_addresses_come_from_the_daemon() {
+        if !box_tests_enabled() { eprintln!("skipped: set DAT_BOX_TESTS=1 with sysbox and dat/box"); return; }
+        let mut got = docker_host_addrs().unwrap();
+        let mut local = host_addrs(&sh_out("ip", &["-o", "-4", "addr", "show"]));
+        got.sort();
+        local.sort();
+        assert_eq!(got, local);
+        let route = sh_out("ip", &["route", "get", "1.1.1.1"]);
+        let lan = route.split_whitespace().skip_while(|w| *w != "src").nth(1).unwrap_or_default().to_string();
+        assert!(got.contains(&"127.0.0.1".to_string()) && got.contains(&lan), "{got:?} lacks 127.0.0.1 or the LAN {lan}");
+        assert!(sh_out("docker", &["ps", "-aq", "--filter", "name=dat-addrs-"]).is_empty(), "an address lister was left behind");
     }
 
     fn info(key: &str, repo: &str, gib: u64, volume: &str) -> BoxInfo {

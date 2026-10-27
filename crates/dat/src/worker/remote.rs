@@ -2162,8 +2162,8 @@ mod tests {
     }
 
     /// A docker for `a_worker_box_mounts_the_files_a_gate_shipped`: logs its arguments, has no
-    /// box or egress container yet, a host `ssp-app:latest`, and answers every `exec` with
-    /// success and no output (a clean sweep).
+    /// box or egress container yet, a host `ssp-app:latest`, a loopback address for the
+    /// egress's address lister, and answers every `exec` with success and no output.
     const BOX_DOCKER: &str = r#"#!/bin/sh
 [ "$1" = noop ] && exit 0
 d=$(dirname "$0")
@@ -2173,6 +2173,7 @@ case "$1 $2" in
   "info "*) echo overlay2 ;;
   "logs "*) echo ready ;;
   "inspect "*) case "$*" in *IPAddress*) echo 10.89.0.2 ;; *) exit 1 ;; esac ;;
+  "run "*) case "$*" in *"--entrypoint ip "*) echo "1: lo    inet 127.0.0.1/8 scope host lo" ;; esac ;;
 esac
 exit 0
 "#;
