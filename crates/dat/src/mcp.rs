@@ -70,11 +70,20 @@ pub fn gateway_args(root: &Path, uid_gid: &str, image_id: &str) -> Vec<String> {
     a
 }
 
+fn mkdir_private(d: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(d)?;
+    Ok(())
+}
+
 fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, data)?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    f.write_all(data)?;
+    drop(f);
     std::fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -84,7 +93,7 @@ pub fn host_token(root: &Path) -> Result<String> {
     if let Ok(t) = std::fs::read_to_string(&p) {
         return Ok(t.trim().to_string());
     }
-    std::fs::create_dir_all(p.parent().unwrap())?;
+    mkdir_private(p.parent().unwrap())?;
     let t = crate::runner::random_key()?;
     write_atomic(&p, t.as_bytes())?;
     Ok(t)
@@ -95,17 +104,23 @@ pub fn write_grant(root: &Path, key: &str, g: &dat_core::mcp::Grant) -> Result<(
         bail!("bad grant key");
     }
     let d = dir(root, "grants");
-    std::fs::create_dir_all(&d)?;
+    mkdir_private(&d)?;
     write_atomic(&d.join(format!("{key}.json")), &serde_json::to_vec(g)?)
 }
 
 pub fn sweep_expired_grants(root: &Path, now: u64) -> Result<usize> {
     let mut n = 0;
     for e in std::fs::read_dir(dir(root, "grants")).into_iter().flatten().flatten() {
+        if e.path().extension().is_none_or(|x| x != "json") {
+            continue; // in-flight .tmp writes
+        }
         let g: Option<dat_core::mcp::Grant> = std::fs::read(e.path()).ok().and_then(|b| serde_json::from_slice(&b).ok());
         if g.is_none_or(|g| g.expires <= now) {
-            std::fs::remove_file(e.path())?;
-            n += 1;
+            match std::fs::remove_file(e.path()) {
+                Ok(()) => n += 1,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => eprintln!("dat-mcp: sweeping {}: {err}", e.path().display()),
+            }
         }
     }
     Ok(n)
@@ -161,17 +176,63 @@ fn docker(args: &[&str]) -> Result<std::process::Output> {
 }
 
 /// Cross-process lock: dat serve, dat run, dat mcp login and the app are separate processes.
-fn lock(root: &Path) -> Result<std::fs::File> {
+/// The blocking flock runs on the blocking pool so it never stalls a runtime worker.
+async fn lock(root: &Path) -> Result<std::fs::File> {
     for sub in ["etc", "grants", "oauth", "audit"] {
-        std::fs::create_dir_all(dir(root, sub))?;
+        mkdir_private(&dir(root, sub))?;
     }
-    let f = std::fs::File::create(dir(root, ".lock"))?;
-    f.lock()?; // released on drop
-    Ok(f)
+    let path = dir(root, ".lock");
+    tokio::task::spawn_blocking(move || -> Result<std::fs::File> {
+        let f = std::fs::File::create(path)?;
+        f.lock()?; // released on drop
+        Ok(f)
+    }).await?
+}
+
+/// Whether `docker network connect` failed only because the container is already attached.
+fn connect_benign(stderr: &str) -> bool {
+    stderr.contains("already exists")
+}
+
+fn ensure_connected() -> Result<()> {
+    let out = docker(&["network", "connect", "--alias", GATEWAY, crate::runner::NETWORK, GATEWAY])?;
+    let err = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() && !connect_benign(&err) {
+        bail!("connecting dat-mcp to {}: {err}", crate::runner::NETWORK);
+    }
+    Ok(())
+}
+
+fn docker_ok(args: &[&str]) -> Result<()> {
+    let out = docker(args)?;
+    if !out.status.success() {
+        bail!("docker {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr));
+    }
+    Ok(())
+}
+
+fn pending_path(root: &Path) -> std::path::PathBuf {
+    dir(root, "restart_pending")
+}
+
+/// New image id waiting for running jobs to finish before the gateway is recreated.
+pub fn restart_pending(root: &Path) -> Option<String> {
+    std::fs::read_to_string(pending_path(root)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// gateway.json always holds every prefetch set with relative times resolved.
+fn resolved_config(cfg: &GatewayConfig, now: u64) -> GatewayConfig {
+    let mut c = cfg.clone();
+    for e in c.prefetch.values_mut().flatten() {
+        if let Some(t) = cfg.servers.get(&e.server).and_then(|s| s.tools.get(&e.tool)) {
+            e.args = resolve_relative(&e.args, &t.limits, now);
+        }
+    }
+    c
 }
 
 pub async fn ensure_gateway(root: &Path, cfg: &GatewayConfig) -> Result<()> {
-    let _lock = lock(root)?;
+    let _lock = lock(root).await?;
     crate::runner::ensure_network(root)?;
     if !docker(&["network", "inspect", OUT_NET])?.status.success() {
         docker(&["network", "create", OUT_NET])?;
@@ -182,7 +243,8 @@ pub async fn ensure_gateway(root: &Path, cfg: &GatewayConfig) -> Result<()> {
         Auth::Bearer(k) => env.get(k).map(|v| (k.as_str(), v.as_str())),
         _ => None,
     }).collect();
-    write_atomic(&dir(root, "etc/gateway.json"), &serde_json::to_vec(cfg)?)?;
+    let now = crate::db::now() as u64;
+    write_atomic(&dir(root, "etc/gateway.json"), &serde_json::to_vec(&resolved_config(cfg, now))?)?;
     write_atomic(&dir(root, "etc/secrets.json"), &serde_json::to_vec(&secrets)?)?;
     host_token(root)?;
     let image = String::from_utf8(docker(&["image", "inspect", "-f", "{{.Id}}", "dat/mcp"])?.stdout)?.trim().to_string();
@@ -191,10 +253,12 @@ pub async fn ensure_gateway(root: &Path, cfg: &GatewayConfig) -> Result<()> {
     }
     let label = String::from_utf8(docker(&["inspect", "-f", "{{index .Config.Labels \"dat.mcp.image\"}} {{.State.Running}}", GATEWAY])?.stdout)?;
     let (have, running) = label.trim().split_once(' ').unwrap_or(("", "false"));
-    let now = crate::db::now() as u64;
     if !have.is_empty() && have != image {
         if unexpired_grants(root, now) {
-            eprintln!("dat-mcp: restart pending (new image), jobs still running");
+            if restart_pending(root).as_deref() != Some(image.as_str()) {
+                write_atomic(&pending_path(root), image.as_bytes())?;
+                eprintln!("dat-mcp: restart pending (new image), jobs still running");
+            }
         } else {
             docker(&["rm", "-f", GATEWAY])?;
         }
@@ -206,20 +270,29 @@ pub async fn ensure_gateway(root: &Path, cfg: &GatewayConfig) -> Result<()> {
         if !out.status.success() && !String::from_utf8_lossy(&out.stderr).contains("is already in use") {
             bail!("starting dat-mcp: {}", String::from_utf8_lossy(&out.stderr));
         }
-        docker(&["network", "connect", "--alias", GATEWAY, crate::runner::NETWORK, GATEWAY])?;
+        let _ = std::fs::remove_file(pending_path(root));
     } else if running != "true" {
-        docker(&["start", GATEWAY])?;
+        docker_ok(&["start", GATEWAY])?;
     }
+    ensure_connected()?;
     reload(root).await?;
     if !unexpired_grants(root, now) && !docker(&["exec", GATEWAY, "getent", "hosts", "example.com"])?.status.success() {
-        docker(&["restart", GATEWAY])?;
+        docker_ok(&["restart", GATEWAY])?;
+        ensure_connected()?;
         reload(root).await?;
     }
     Ok(())
 }
 
+/// Request timeout: 10 s for /reload and /healthz. Prefetch runs upstream calls (up to ~50 s each),
+/// so it gets a flat 300 s.
+fn call_timeout(path: &str) -> std::time::Duration {
+    std::time::Duration::from_secs(if path.starts_with("/prefetch/") { 300 } else { 10 })
+}
+
 async fn host_call(root: &Path, method: reqwest::Method, path: &str, body: Option<serde_json::Value>) -> Result<serde_json::Value> {
-    let mut r = reqwest::Client::new().request(method, format!("{HOST}{path}")).bearer_auth(host_token(root)?);
+    let client = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(2)).timeout(call_timeout(path)).build()?;
+    let mut r = client.request(method, format!("{HOST}{path}")).bearer_auth(host_token(root)?);
     if let Some(b) = body {
         r = r.json(&b);
     }
@@ -251,17 +324,14 @@ pub async fn health(root: &Path) -> Result<BTreeMap<String, String>> {
 }
 
 pub async fn prefetch(root: &Path, cfg: &GatewayConfig, set: &str, job: &str, role: &str) -> Result<serde_json::Value> {
-    // relative times resolved here, in each tool's unit; the gateway passes prefetch args through
-    let _lock = lock(root)?;
-    let mut c = cfg.clone();
-    let now = crate::db::now() as u64;
-    for e in c.prefetch.get_mut(set).into_iter().flatten() {
-        if let Some(t) = cfg.servers.get(&e.server).and_then(|s| s.tools.get(&e.tool)) {
-            e.args = resolve_relative(&e.args, &t.limits, now);
-        }
+    // Relative times are resolved here, in each tool's unit; the gateway passes prefetch args through.
+    // The lock covers only write + reload, never the long /prefetch call.
+    {
+        let _lock = lock(root).await?;
+        let now = crate::db::now() as u64;
+        write_atomic(&dir(root, "etc/gateway.json"), &serde_json::to_vec(&resolved_config(cfg, now))?)?;
+        reload(root).await?;
     }
-    write_atomic(&dir(root, "etc/gateway.json"), &serde_json::to_vec(&c)?)?;
-    reload(root).await?;
     host_call(root, reqwest::Method::POST, &format!("/prefetch/{set}"), Some(serde_json::json!({"job": job, "role": role}))).await
 }
 
@@ -349,5 +419,33 @@ mod tests {
         assert_eq!(host_token(d.path()).unwrap(), t);
         let m = std::fs::metadata(d.path().join("data/mcp/etc/host.token")).unwrap().permissions().mode();
         assert_eq!(m & 0o777, 0o600);
+    }
+
+    #[test]
+    fn connect_errors_benign_only_when_already_attached() {
+        assert!(connect_benign("Error response from daemon: endpoint with name dat-mcp already exists in network dat-agents"));
+        assert!(!connect_benign("Error response from daemon: No such container: dat-mcp"));
+    }
+
+    #[test]
+    fn resolved_config_covers_every_set() {
+        let c: GatewayConfig = serde_yaml::from_str("servers:\n  l:\n    url: http://x\n    tools:\n      q: {limits: {time_range: {start: s, end: e, unit: s, max: 6h, default: 1h}}}\nprefetch:\n  a: [{as: x, server: l, tool: q, args: {s: -1h, e: now}}]\n  b: [{as: y, server: l, tool: q, args: {s: -2h}}]").unwrap();
+        let r = resolved_config(&c, 10_000);
+        assert_eq!(r.prefetch["a"][0].args["s"], "6400");
+        assert_eq!(r.prefetch["a"][0].args["e"], "10000");
+        assert_eq!(r.prefetch["b"][0].args["s"], "2800");
+    }
+
+    #[test]
+    fn sweep_skips_tmp_and_pending_marker_reads() {
+        let d = tempfile::tempdir().unwrap();
+        let gd = d.path().join("data/mcp/grants");
+        std::fs::create_dir_all(&gd).unwrap();
+        std::fs::write(gd.join("x.tmp"), "partial").unwrap();
+        assert_eq!(sweep_expired_grants(d.path(), 100).unwrap(), 0);
+        assert!(gd.join("x.tmp").exists());
+        assert_eq!(restart_pending(d.path()), None);
+        std::fs::write(d.path().join("data/mcp/restart_pending"), "sha256:n\n").unwrap();
+        assert_eq!(restart_pending(d.path()).as_deref(), Some("sha256:n"));
     }
 }

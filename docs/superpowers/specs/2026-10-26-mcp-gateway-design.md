@@ -97,7 +97,8 @@ prefetch:
 
 - `auth` is one of `bearer: <ENV_KEY>`, `oauth: {…}` or absent (no auth).
 - **Prefetch args are trusted config, not agent input.**
-  - The gateway resolves relative times (`-1h`, `now`) into the tool's declared `unit`.
+  - dat resolves relative times (`-1h`, `now`) into the tool's declared `unit` before writing
+    `gateway.json`; the gateway passes prefetch args through.
   - Prefetch calls skip arg limits, because a 7-day baseline exceeds the agent's 6 h window
     by design.
   - `max_result_bytes` and redaction still apply.
