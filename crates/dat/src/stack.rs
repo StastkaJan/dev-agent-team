@@ -455,9 +455,10 @@ pub fn host_addrs(ip_addr: &str) -> Vec<String> {
 /// reaches a box's egress only when the box next starts.
 fn docker_host_addrs() -> Result<Vec<String>> {
     let name = format!("dat-addrs-{}", crate::runner::random_key()?);
-    let hint = "listing the Docker host's addresses (`docker run --network host dat/egress ip -o -4 addr show`)";
+    let hint = "listing the Docker host's addresses (`docker run --network host --userns host dat/egress ip -o -4 addr show`)";
     let mut child = std::process::Command::new("docker")
-        .args(["run", "--rm", "--name", &name, "--network", "host", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        // `--userns host`: a daemon with `userns-remap` refuses host networking without it.
+        .args(["run", "--rm", "--name", &name, "--network", "host", "--userns", "host", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--read-only", "--memory", "32m", "--pids-limit", "8", "--entrypoint", "ip", EGRESS_IMAGE, "-o", "-4", "addr", "show"])
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
         .spawn().context(hint)?;
@@ -477,6 +478,31 @@ fn docker_host_addrs() -> Result<Vec<String>> {
 }
 
 const ADDRS_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long this process reuses the Docker host's address list: boxes starting together (under
+/// `.admit.lock`) run one lister, not one each.
+const ADDRS_TTL: Duration = Duration::from_secs(60);
+
+/// `docker_host_addrs`, reused for `ADDRS_TTL`.
+fn docker_host_addrs_cached() -> Result<Vec<String>> {
+    static CACHE: std::sync::Mutex<Option<(Instant, Vec<String>)>> = std::sync::Mutex::new(None);
+    cached_addrs(&CACHE, ADDRS_TTL, docker_host_addrs)
+}
+
+/// A fresh list in `cache`, or a new one from `list`. Only a non-empty list is kept: an error or
+/// an empty list fails this start, and the next one lists again.
+fn cached_addrs(cache: &std::sync::Mutex<Option<(Instant, Vec<String>)>>, ttl: Duration,
+    list: impl FnOnce() -> Result<Vec<String>>) -> Result<Vec<String>> {
+    let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, addrs)) = c.as_ref() {
+        if at.elapsed() < ttl {
+            return Ok(addrs.clone());
+        }
+    }
+    let addrs = list()?;
+    anyhow::ensure!(!addrs.is_empty(), "the Docker host has no IPv4 address listed; refusing to start an egress that drops none of them");
+    *c = Some((Instant::now(), addrs.clone()));
+    Ok(addrs)
+}
 
 /// `host_addrs`, failing closed: every host has at least 127.0.0.1, so an empty list means
 /// output we can't parse, and the egress would drop none of the host's addresses.
@@ -854,7 +880,7 @@ fn egress_up(key: &str, net: &str) -> Result<String> {
     let running = docker(&["inspect", "-f", "{{.State.Running}}", &eg])?;
     if String::from_utf8_lossy(&running.stdout).trim() != "true" {
         let _ = docker(&["rm", "-f", &eg]);
-        let args = egress_run_args(key, &docker_host_addrs()?);
+        let args = egress_run_args(key, &docker_host_addrs_cached()?);
         let out = docker(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
         anyhow::ensure!(out.status.success(), "egress start {eg}: {}", stderr(&out));
         let ready = (0..40).any(|_| {
@@ -1927,6 +1953,24 @@ mod tests {
         assert!(e.contains("no IPv4 address"), "{e}");
         assert!(required_addrs("2: eth0    inet6 fe80::1/64 scope link\n").is_err());
         assert_eq!(required_addrs("1: lo    inet 127.0.0.1/8 scope host lo\n").unwrap(), ["127.0.0.1"]);
+    }
+
+    #[test]
+    fn host_addresses_are_reused_for_a_minute_and_failures_never() {
+        let cache = std::sync::Mutex::new(None);
+        let calls = std::cell::Cell::new(0);
+        let list = |r: Result<Vec<String>>| { calls.set(calls.get() + 1); r };
+        assert!(cached_addrs(&cache, ADDRS_TTL, || list(Err(anyhow::anyhow!("no docker")))).is_err());
+        assert!(cached_addrs(&cache, ADDRS_TTL, || list(Ok(vec![]))).is_err(), "an empty list fails closed");
+        assert!(cache.lock().unwrap().is_none(), "nothing kept from a failure");
+        let a = vec!["127.0.0.1".to_string()];
+        assert_eq!(cached_addrs(&cache, ADDRS_TTL, || list(Ok(a.clone()))).unwrap(), a);
+        assert_eq!(cached_addrs(&cache, ADDRS_TTL, || list(Err(anyhow::anyhow!("not run")))).unwrap(), a, "within the minute: no lister");
+        assert_eq!(calls.get(), 3);
+        let b = vec!["10.0.0.1".to_string()];
+        assert_eq!(cached_addrs(&cache, Duration::ZERO, || list(Ok(b.clone()))).unwrap(), b, "past it: listed again");
+        assert!(cached_addrs(&cache, Duration::ZERO, || list(Err(anyhow::anyhow!("gone")))).is_err(), "a failed relisting still fails");
+        assert_eq!(calls.get(), 5);
     }
 
     /// Real Docker: the addresses come from the daemon's host. Here dat and dockerd share a
