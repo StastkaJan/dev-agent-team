@@ -432,14 +432,6 @@ struct BoxFilesArgs {
     files: Vec<crate::executor::ShippedFile>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SetupImageArgs {
-    image: String,
-    size: u64,
-    digest: String,
-}
-
 fn args<T: serde::de::DeserializeOwned>(op: &str, v: Value) -> Result<T> {
     serde_json::from_value(v).with_context(|| format!("{op}: bad arguments"))
 }
@@ -1055,7 +1047,6 @@ impl Daemon {
             "sync_code" => self.sync(&id, args(&op, a)?, owner.id).await?,
             "upload_pack" => self.upload_pack(&id, args(&op, a)?, owner).await?,
             "box_files" => self.box_files(&id, args(&op, a)?, owner).await?,
-            "setup_image" => self.setup_image(&id, args(&op, a)?, owner).await?,
             other => bail!("unknown op {other}"),
         })
     }
@@ -1338,32 +1329,6 @@ impl Daemon {
         }
         drop(cleanup); // every byte is here: later chunks find the tunnel gone
         Ok((data, slot))
-    }
-
-    /// `dat worker setup`'s image builds (spec §9): one of dat's own four images, from a
-    /// context the laptop ships, labelled `dat.setup=<digest>` so a later setup can skip it.
-    /// The same rules as §6.2's host builds; any laptop of this worker may run it (§11a).
-    async fn setup_image(self: &Arc<Self>, id: &str, a: SetupImageArgs, owner: Session) -> Result<Value> {
-        ensure!(super::status::SETUP_IMAGES.contains(&a.image.as_str()), "setup_image: {:?} is not one of dat's images", a.image);
-        ensure!((1..=super::images::SETUP_CONTEXT_MAX).contains(&a.size),
-            "setup_image: a {} byte context; at most {} MiB", a.size, super::images::SETUP_CONTEXT_MAX >> 20);
-        ensure!(a.digest.len() == 16 && a.digest.bytes().all(|b| b.is_ascii_hexdigit()), "setup_image: bad digest");
-        ensure!(super::ops::valid_id(id), "invalid tunnel id {id:?}");
-        let docker = self.host_docker.clone().context("setup_image: this daemon has no Docker")?;
-        let (data, slot) = self.receive_upload(id, &owner, a.size, json!({"context": "send"}), "setup context").await?;
-        ensure!(super::digest(&data) == a.digest, "setup_image: the context doesn't match its digest");
-        let dir = self.root.join("data/worker/build");
-        std::fs::create_dir_all(&dir)?;
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-        }
-        let tar = tempfile::Builder::new().prefix("ctx-setup-").suffix(".tar").tempfile_in(&dir)?;
-        std::fs::write(tar.path(), &data)?;
-        drop((data, slot));
-        let emit = self.emitter(id);
-        super::images::setup_build(&docker, &self.root, &a.image, &a.digest, tar.path(), &emit).await?;
-        Ok(json!({"image": a.image, "digest": a.digest}))
     }
 
     /// Stored events from `from`, then live ones, then the result.
@@ -2296,7 +2261,9 @@ exit 0
     }
 
     #[tokio::test]
-    async fn setup_images_are_dats_own_built_from_the_shipped_context() {
+    async fn the_daemon_builds_no_laptop_shipped_images() {
+        // Setup builds over the owner's shell (`dat worker setup-image`), never over the RPC:
+        // a laptop-shipped dat/egress would run on the worker host (spec §11a).
         let tmp = tempfile::tempdir().unwrap();
         let bin = tempfile::tempdir().unwrap();
         crate::worker::testing::fake_docker_path(bin.path());
@@ -2305,28 +2272,11 @@ exit 0
         let (r, w) = tokio::net::UnixStream::connect(socket_path(tmp.path())).await.unwrap().into_split();
         let mut c = crate::worker::client::ToolConn::over("w", Box::new(r), Box::new(w), "laptop", None, Default::default()).await.unwrap();
         let tar = Arc::new(crate::worker::setup::ustar(&[("Dockerfile", 0o644, b"FROM alpine:3.20\n".as_slice())]));
-        let digest = crate::worker::digest(&tar);
-        let ask = |image: &str, size: usize, digest: &str| json!({"image": image, "size": size, "digest": digest});
-        for (args, why) in [
-            (ask("ssp-app", tar.len(), &digest), "not one of dat's images"),
-            (ask("dat/box", 65 << 20, &digest), "at most 64 MiB"),
-            (ask("dat/box", tar.len(), "zz"), "bad digest"),
-        ] {
-            let e = c.call("setup_image", args, Some(tar.clone()), |_| {}).await.unwrap_err().to_string();
-            assert!(e.contains(why), "{e}");
-        }
-        let e = c.call("setup_image", ask("dat/box", tar.len(), "0123456789abcdef"), Some(tar.clone()), |_| {}).await.unwrap_err().to_string();
-        assert!(e.contains("doesn't match its digest"), "{e}");
-        let mut asked = false;
-        c.call("setup_image", ask("dat/box", tar.len(), &digest), Some(tar.clone()), |ev| asked |= ev["context"] == "send").await.unwrap();
-        assert!(asked);
-        let log = std::fs::read_to_string(bin.path().join("docker.log")).unwrap();
-        let build = log.lines().find(|l| l.starts_with("build ")).unwrap();
-        assert!(build.starts_with(&format!("build --builder default --progress=plain --label dat.setup={digest} --label dat.root=")), "{build}");
-        assert!(build.ends_with(" -t dat/box -") && !build.contains("--network"), "{build}");
-        let left: Vec<String> = std::fs::read_dir(tmp.path().join("data/worker/build")).unwrap().flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("ctx-")).collect();
-        assert!(left.is_empty(), "the context goes after the build: {left:?}");
+        let args = json!({"image": "dat/egress", "size": tar.len(), "digest": crate::worker::digest(&tar)});
+        let e = c.call("setup_image", args, Some(tar), |_| {}).await.unwrap_err().to_string();
+        assert!(e.contains("unknown op setup_image"), "{e}");
+        let log = std::fs::read_to_string(bin.path().join("docker.log")).unwrap_or_default();
+        assert!(!log.lines().any(|l| l.starts_with("build ")), "{log}");
     }
 
     #[tokio::test]

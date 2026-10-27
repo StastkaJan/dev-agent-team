@@ -76,7 +76,7 @@ fn render(raw: &[u8], cap: usize, secrets: &[String]) -> String {
 }
 
 /// The transport, killed with its process group when dropped (it leads its own group).
-struct Group(tokio::process::Child);
+pub(crate) struct Group(pub(crate) tokio::process::Child);
 
 impl Drop for Group {
     fn drop(&mut self) {

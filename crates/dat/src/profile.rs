@@ -238,12 +238,11 @@ fn parse_ssh(s: &str) -> Result<(String, Option<u16>)> {
     Ok((format!("{user}@{host}"), port))
 }
 
-/// Where the transport's `dat` sits in a `command:`: the first argument named `dat` (by file
-/// name) that a later `worker` `rpc` pair follows.
-#[allow(dead_code)] // `dat worker setup` (Plan 4 Task 5) uses it
+/// Where the transport's `dat` sits in a `command:`: the last argument named `dat` (by file
+/// name) before the first `worker` `rpc` pair. Not the first: an ssh key may be `/keys/dat`.
 fn command_dat(c: &[String]) -> Option<usize> {
-    (0..c.len()).find(|&i| Path::new(&c[i]).file_name().is_some_and(|f| f == "dat")
-        && c[i + 1..].windows(2).any(|p| p[0] == "worker" && p[1] == "rpc"))
+    let rpc = c.windows(2).position(|p| p[0] == "worker" && p[1] == "rpc")?;
+    (0..rpc).rev().find(|&i| Path::new(&c[i]).file_name().is_some_and(|f| f == "dat"))
 }
 
 impl Worker {
@@ -282,7 +281,6 @@ impl Worker {
     }
 
     /// The `dat` the transport runs on the worker: `dat` over ssh, a `command:`'s own otherwise.
-    #[allow(dead_code)] // `dat worker setup` (Plan 4 Task 5) uses it
     pub fn worker_dat(&self) -> Option<String> {
         match &self.command {
             None => Some("dat".into()),
@@ -705,6 +703,9 @@ mod tests {
         assert_eq!(lo.worker_dat().as_deref(), Some("/x/target/debug/dat"));
         let dx: Worker = serde_yaml::from_str("{root: /w, command: [docker, exec, -i, box, dat, worker, rpc, --root, /w]}").unwrap();
         assert_eq!(dx.shell_argv("true").unwrap(), ["docker", "exec", "-i", "box", "sh", "-c", "true"]);
+        let key: Worker = serde_yaml::from_str("{root: /w, command: [ssh, -i, /keys/dat, u@h, dat, worker, rpc, --root, /w]}").unwrap();
+        assert_eq!(key.shell_argv("true").unwrap(), ["ssh", "-i", "/keys/dat", "u@h", "true"]);
+        assert_eq!(key.worker_dat().as_deref(), Some("dat"));
         let odd: Worker = serde_yaml::from_str("{root: /w, command: [nc, host, '9000']}").unwrap();
         assert!(odd.shell_argv("true").is_none() && odd.worker_dat().is_none());
     }

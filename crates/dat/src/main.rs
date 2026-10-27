@@ -200,6 +200,10 @@ enum WorkerCmd {
         #[arg(long)]
         id: String,
     },
+    /// Build one of dat's images from a context tar on stdin, labelled `dat.setup=<digest>`
+    /// (on the worker, through its owner's shell: `dat worker setup` runs it).
+    #[command(hide = true)]
+    SetupImage { image: String, digest: String },
     /// This laptop's workers (config/local/<profile>/profile.yaml). `--json` includes each
     /// `command:` argv as saved (your own config; the app's form edits it).
     List {
@@ -259,7 +263,7 @@ enum WorkerCmd {
 impl WorkerCmd {
     /// Runs on the worker, with the worker's root: no bundle, no profile, no DB.
     fn on_worker(&self) -> bool {
-        matches!(self, WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::Relay { .. })
+        matches!(self, WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::Relay { .. } | WorkerCmd::SetupImage { .. })
     }
 }
 
@@ -293,6 +297,14 @@ async fn main() -> Result<()> {
             return match action {
                 WorkerCmd::Daemon => worker::daemon::run(&root).await,
                 WorkerCmd::Rpc => worker::pipe::rpc(&root),
+                // `docker` from PATH, as the daemon's host builds use.
+                WorkerCmd::SetupImage { image, digest } => {
+                    let out = |line: &str| {
+                        use std::io::Write;
+                        let _ = writeln!(std::io::stdout(), "{line}");
+                    };
+                    worker::images::setup_image(&root, "docker", image, digest, std::io::stdin().lock(), &out).await
+                }
                 _ => unreachable!("dispatched above"),
             };
         }
@@ -327,7 +339,7 @@ async fn main() -> Result<()> {
             }
             WorkerCmd::Status { names, json } => worker::cli::status(&root, &names, json).await?,
             WorkerCmd::Setup { .. } => bail!("dat worker setup comes in Task 5"),
-            WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::Relay { .. } => unreachable!("dispatched above"),
+            WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::Relay { .. } | WorkerCmd::SetupImage { .. } => unreachable!("dispatched above"),
         },
         Cmd::Serve { max_jobs, model } => { loop {
             let profile = profile::load(&root, &profile::active_name(&root))?;

@@ -123,19 +123,19 @@ fn root_is_a_global_flag() {
 
 #[test]
 fn worker_processes_need_a_root() {
-    for cmd in ["daemon", "rpc"] {
-        let out = Command::new(DAT).args(["worker", cmd]).env_remove("DAT_ROOT").stdin(Stdio::null()).output().unwrap();
+    for cmd in ["daemon", "rpc", "setup-image dat/box 0123456789abcdef"] {
+        let out = Command::new(DAT).arg("worker").args(cmd.split(' ')).env_remove("DAT_ROOT").stdin(Stdio::null()).output().unwrap();
         assert!(!out.status.success(), "{cmd}");
         assert!(String::from_utf8_lossy(&out.stderr).contains("needs --root"), "{cmd}: {}", String::from_utf8_lossy(&out.stderr));
     }
 }
 
 #[test]
-fn worker_help_hides_the_relay() {
+fn worker_help_hides_the_relay_and_setup_image() {
     let out = Command::new(DAT).args(["worker", "--help"]).output().unwrap();
     let help = String::from_utf8_lossy(&out.stdout);
     assert!(help.contains("daemon") && help.contains("rpc"), "{help}");
-    assert!(!help.contains("relay"), "{help}");
+    assert!(!help.contains("relay") && !help.contains("setup-image"), "{help}");
 }
 
 /// A laptop bundle with profile `t`, whose local layer is `local`.
@@ -210,4 +210,57 @@ fn worker_add_drain_rm_keep_the_rest_of_the_file() {
     assert!(!bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("user@host"));
     run(&["worker", "rm", "desk"]);
     assert!(file().starts_with(head) && !file().contains("desk"), "{}", file());
+}
+
+/// A ustar of one `Dockerfile` (what `setup::ustar` writes), built here with `tar`.
+fn context_tar(dir: &Path) -> Vec<u8> {
+    let ctx = dir.join("ctx");
+    std::fs::create_dir_all(&ctx).unwrap();
+    std::fs::write(ctx.join("Dockerfile"), "FROM alpine:3.20\n").unwrap();
+    let out = Command::new("tar").args(["--format=ustar", "-cf", "-", "-C"]).arg(&ctx).arg("Dockerfile").output().unwrap();
+    assert!(out.status.success());
+    out.stdout
+}
+
+/// The worker's digest of `bytes` (FNV-1a 64, hex), as `worker::digest`.
+fn digest(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
+#[test]
+fn setup_image_builds_from_stdin_and_streams_the_build() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let docker = bin.join("docker");
+    std::fs::write(&docker, "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$*\" >> \"$d/docker.log\"\ncat > /dev/null\necho '#1 step one'\nexit ${FAIL:-0}\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let w = tmp.path().join("worker");
+    let tar = context_tar(tmp.path());
+    let d = digest(&tar);
+    let run = |image: &str, digest: &str, fail: &str| {
+        let mut child = dat(&w, &path).args(["worker", "setup-image", image, digest]).env("FAIL", fail)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let _ = child.stdin.take().unwrap().write_all(&tar);
+        child.wait_with_output().unwrap()
+    };
+    let out = run("dat/proxy", &d, "0");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "#1 step one\n");
+    let log = std::fs::read_to_string(bin.join("docker.log")).unwrap();
+    assert!(log.contains(&format!("--label dat.setup={d} ")) && log.trim_end().ends_with("-t dat/proxy -"), "{log}");
+    let out = run("dat/proxy", &d, "1");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("docker build of dat/proxy failed"), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = run("ssp-app", &d, "0");
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("not one of dat's images"));
+    let out = run("dat/proxy", "0123456789abcdef", "0");
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("doesn't match its digest"));
 }
