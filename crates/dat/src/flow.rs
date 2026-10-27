@@ -109,9 +109,15 @@ pub struct RemoteOp {
     pub input: Option<String>,
 }
 
-/// A stable digest of an agent call's input (FNV-1a of its JSON).
+/// A stable digest of an agent call's input (FNV-1a of its JSON). Gate output is left out: a
+/// restarted step re-runs its gates over the kept job's uncommitted work, so it differs.
 fn input_digest(input: &Value) -> String {
-    format!("{:016x}", crate::tracker::fnv1a(input.to_string().as_bytes()))
+    let mut stable = input.clone();
+    if let Some(o) = stable.as_object_mut() {
+        o.remove("failing");
+        o.remove("gate_failure");
+    }
+    format!("{:016x}", crate::tracker::fnv1a(stable.to_string().as_bytes()))
 }
 
 pub struct App {
@@ -1777,6 +1783,15 @@ fn jobs_to_recover(root: &std::path::Path, ps: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn input_digest_ignores_gate_output() {
+        use serde_json::json;
+        let a = super::input_digest(&json!({"chunk": 1, "brief": "b", "failing": "t1 failed in 3.1s"}));
+        let b = super::input_digest(&json!({"chunk": 1, "brief": "b", "failing": "t1 failed in 2.9s"}));
+        assert_eq!(a, b, "a restarted step's re-run gates still find the kept outcome");
+        assert_ne!(a, super::input_digest(&json!({"chunk": 2, "brief": "b", "failing": ""})));
+    }
+
     #[test]
     fn recover_removes_only_this_roots_jobs() {
         let tmp = tempfile::tempdir().unwrap();
