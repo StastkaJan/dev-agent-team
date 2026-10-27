@@ -58,11 +58,13 @@ servers:
     auth: { bearer: MCP_LOKI_TOKEN }           # name of a .env key; value never in YAML
     headers: { X-Scope-OrgID: prod }           # optional, non-secret
     max_result_bytes: 65536                    # default 64 KiB, whole serialized result
-    timeout_secs: 60                           # per upstream call, default 60
+    timeout_secs: 60                           # per upstream call, default 50
     tools:                                     # only listed tools can ever be granted
       list_labels: {}
       query_logs:
         description: "Run a LogQL query over at most 6 hours."   # optional override
+        read_only: true      # upstream doesn't declare readOnlyHint; operator asserts it
+        deny_args: [url, token, password]   # stripped from the schema, refused in calls
         limits:
           args:
             limit: { max: 500, default: 100 }  # integer; injected when missing
@@ -99,8 +101,9 @@ prefetch:
   - Prefetch calls skip arg limits, because a 7-day baseline exceeds the agent's 6 h window
     by design.
   - `max_result_bytes` and redaction still apply.
-- **Read-only by default.** A tool whose upstream annotations don't say
-  `readOnlyHint: true` can only be listed with `write: true`. `dat doctor` reports a
+- **Read-only by default.** A tool is exposable when the upstream annotation says
+  `readOnlyHint: true`, or the operator sets `read_only: true`, or (for real write tools)
+  `write: true`. `dat doctor` reports a
   missing flag as an error, and the gateway checks again on every tool-list fetch (§6). No
   role in v1 needs a write tool.
 
