@@ -448,6 +448,12 @@ mod tests {
     #[tokio::test]
     async fn a_worker_executors_boxes_take_the_shipped_files() {
         let tmp = tempfile::tempdir().unwrap();
+        // `ensure` asks docker for the box and findmnt for the worktrees' mount before the files.
+        let docker = std::process::Command::new("docker").arg("--version").output().is_ok_and(|o| o.status.success());
+        if !docker || !stack::mount_ok(tmp.path()).unwrap_or(false) {
+            eprintln!("skipped: needs the docker CLI, findmnt and a nosuid,nodev tmp mount");
+            return;
+        }
         let wt = tmp.path().join("wt");
         std::fs::create_dir_all(&wt).unwrap();
         git(&wt, &["init", "-q"]);

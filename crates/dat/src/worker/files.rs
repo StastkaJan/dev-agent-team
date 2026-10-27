@@ -212,11 +212,15 @@ pub fn staged_pairs(staged: &Path, files: &[ShippedFile]) -> Vec<(PathBuf, Strin
 
 /// Copies staged files into a new box's `files` dir (0700), each with its staged mode (within
 /// `MODE_MASK`). The box mounts these copies, so a later shipment never changes a running box.
-pub fn copy_into(staged: &[(PathBuf, String)], dir: &Path) -> Result<Vec<(PathBuf, String)>> {
+/// Each must be the gate's manifest entry (`want`) by name and size, or nothing is copied past it.
+pub fn copy_into(staged: &[(PathBuf, String)], want: &[ShippedFile], dir: &Path) -> Result<Vec<(PathBuf, String)>> {
+    ensure!(staged.len() == want.len(), "files: {} staged, the gate names {}", staged.len(), want.len());
     private_dir(dir)?;
-    staged.iter().enumerate().map(|(i, (src, rel))| {
+    staged.iter().zip(want).enumerate().map(|(i, ((src, rel), w))| {
+        ensure!(*rel == w.rel, "staged {rel:?} is not the gate's {:?}", w.rel);
         let dst = dir.join(i.to_string());
         let (bytes, mode) = read_regular(src).with_context(|| format!("staged {rel:?}"))?;
+        ensure!(bytes.len() as u64 == w.size, "staged {rel:?} is {} bytes, the gate's manifest has {}", bytes.len(), w.size);
         // Removes a symlink planted at `dst` itself; `write_file` then creates a fresh file.
         let _ = std::fs::remove_file(&dst);
         write_file(&dst, &bytes, mode)?;
@@ -360,12 +364,18 @@ mod tests {
         stage(tmp.path(), "K-1", &[f(".env", 3)], b"A=1").unwrap();
         let staged = verify_staged(&staged_dir(tmp.path(), "K-1").unwrap(), &[f(".env", 3)]).unwrap();
         let dir = tmp.path().join("data/boxes/K-1/files");
-        let copies = copy_into(&staged, &dir).unwrap();
+        let copies = copy_into(&staged, &[f(".env", 3)], &dir).unwrap();
         assert_eq!(copies, [(dir.join("0"), ".env".to_string())]);
         assert_eq!(std::fs::read(dir.join("0")).unwrap(), b"A=1");
         assert_eq!((mode(&dir), mode(&dir.join("0"))), (0o700, 0o600));
         stage(tmp.path(), "K-1", &[f(".env", 3)], b"B=2").unwrap();
         assert_eq!(std::fs::read(dir.join("0")).unwrap(), b"A=1", "a later shipment leaves a made box alone");
+        // Copies are checked against the manifest themselves, not only by an earlier verify.
+        let pairs = staged_pairs(&staged_dir(tmp.path(), "K-1").unwrap(), &[f(".env", 3)]);
+        let e = copy_into(&pairs, &[f(".env", 4)], &tmp.path().join("b2")).unwrap_err().to_string();
+        assert!(e.contains("3 bytes, the gate's manifest has 4"), "{e}");
+        assert!(copy_into(&pairs, &[f(".other", 3)], &tmp.path().join("b3")).is_err(), "names must match");
+        assert!(copy_into(&pairs, &[], &tmp.path().join("b4")).is_err(), "counts must match");
     }
 
     #[test]
@@ -380,11 +390,11 @@ mod tests {
         std::os::unix::fs::symlink(&victim, dir.join("0")).unwrap();
         assert!(verify_staged(&dir, &[f(".env", 4)]).is_err());
         let boxdir = tmp.path().join("box");
-        assert!(copy_into(&staged_pairs(&dir, &[f(".env", 3)]), &boxdir).is_err());
+        assert!(copy_into(&staged_pairs(&dir, &[f(".env", 3)]), &[f(".env", 3)], &boxdir).is_err());
         // A symlink planted where a box copy goes is replaced, never written through.
         stage(tmp.path(), "K-1", &[f(".env", 3)], b"A=1").unwrap();
         std::os::unix::fs::symlink(&victim, boxdir.join("0")).unwrap();
-        copy_into(&staged_pairs(&dir, &[f(".env", 3)]), &boxdir).unwrap();
+        copy_into(&staged_pairs(&dir, &[f(".env", 3)]), &[f(".env", 3)], &boxdir).unwrap();
         assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
         assert!(std::fs::symlink_metadata(boxdir.join("0")).unwrap().is_file());
         // A symlinked staging root is refused, never chmod-ed through.
@@ -414,7 +424,7 @@ mod tests {
         stage(tmp.path(), "K-1", &manifest, &data).unwrap();
         let staged = staged_dir(tmp.path(), "K-1").unwrap();
         let boxdir = tmp.path().join("data/boxes/K-1/files");
-        copy_into(&verify_staged(&staged, &manifest).unwrap(), &boxdir).unwrap();
+        copy_into(&verify_staged(&staged, &manifest).unwrap(), &manifest, &boxdir).unwrap();
         for d in [&staged, &boxdir] {
             assert_eq!(mode(d), 0o700, "{} stays private to the worker user", d.display());
             let modes: Vec<u32> = (0..4).map(|i| mode(&d.join(i.to_string()))).collect();

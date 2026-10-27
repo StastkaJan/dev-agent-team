@@ -1107,11 +1107,8 @@ impl App {
             (Some(_), Some(st)) if !st.files.is_empty() => {
                 let source = repo.source_path().context("`files:` need the repository's `source` checkout")?;
                 crate::stack::resolve_source_files(&source, &st.files)?.into_iter()
-                    .map(|(src, rel)| {
-                        use std::os::unix::fs::PermissionsExt;
-                        let meta = std::fs::metadata(&src)?;
-                        Ok(ShippedFile { size: meta.len(), mode: meta.permissions().mode() & crate::worker::files::MODE_MASK, rel, src })
-                    })
+                    // The mode shipped is `read_for_shipping`'s, which reads each file once.
+                    .map(|(src, rel)| Ok(ShippedFile { size: std::fs::metadata(&src)?.len(), mode: 0, rel, src }))
                     .collect::<Result<Vec<_>>>()?
             }
             _ => vec![],

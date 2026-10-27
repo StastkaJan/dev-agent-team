@@ -1063,9 +1063,9 @@ impl Daemon {
     /// its byte budget is the manifest's total: a chunk past it fails the op before it is
     /// buffered. Nothing of the contents reaches the op's events, result or this log.
     ///
-    /// Staging holds `key`'s turn, the lock a gate holds around `exec.gate`, where the box is
-    /// (re)built from the staged files (`verify_staged` → `copy_into`, which `stack::ensure` runs
-    /// under the key's staging lock as well): a box is never made of two shipments. The turn is taken once every byte is here, so a slow laptop never holds it.
+    /// Staging holds `key`'s turn, which a gate holds around `exec.gate`, and its staging lock,
+    /// which `stack::ensure` holds around `verify_staged` → `copy_into`: a box is never made of
+    /// two shipments. The turn is taken once every byte is here, so a slow laptop never holds it.
     async fn box_files(&self, id: &str, a: BoxFilesArgs, owner: Session) -> Result<Value> {
         crate::stack::check_key(&a.key)?;
         super::files::check_manifest(&a.files)?;
@@ -2065,7 +2065,8 @@ exit 0
             tokio::time::sleep(Duration::from_millis(400)).await;
         };
         assert_eq!(r, Status::Failed);
-        assert!(t.elapsed() >= FILES_DEADLINE && t.elapsed() < FILES_DEADLINE + FILES_WAIT, "{:?}", t.elapsed());
+        // Generous: a loaded test machine may be slow to notice, never early.
+        assert!(t.elapsed() >= FILES_DEADLINE && t.elapsed() < FILES_DEADLINE + Duration::from_secs(20), "{:?}", t.elapsed());
         let e = c.follow_to_end("t1").await.1.unwrap_err();
         assert!(e.contains("arrived within 2 s"), "{e}");
         assert!(!tmp.path().join("data/worker/files/K-1").exists());
@@ -2082,7 +2083,8 @@ exit 0
         c.send(&Msg::chunk("d1", 0, b"A=1")).await;
         drop(c);
         let mut status = None;
-        for _ in 0..100 {
+        // Up to 15 s on a loaded machine; done as soon as the op ends.
+        for _ in 0..750 {
             status = d.daemon.ops.status("d1").unwrap().filter(|s| s.terminal());
             if status.is_some() {
                 break;

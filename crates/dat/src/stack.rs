@@ -1016,21 +1016,20 @@ fn box_files(t: &Target, stack: &Stack) -> Result<Vec<(PathBuf, String)>> {
     }
 }
 
-/// What the box mounts: on a worker, private copies in `data/boxes/<key>/files` (0700; each file
-/// with its shipped mode, masked 0755), which teardown removes with the box dir (spec §6.1); here, the source checkout's files
-/// themselves. A worker re-verifies the staging first, so the copies are exactly the shipment
-/// `box_files` checked; its caller holds the staging lock across both.
+/// What the box mounts. On a worker: copies in `data/boxes/<key>/files` (dir 0700, files their
+/// shipped mode), which teardown removes with the box dir (spec §6.1). Here: the source
+/// checkout's files. A worker re-verifies the staging under the caller's staging lock, so the
+/// copies are exactly the gate's manifest.
 fn mount_files(t: &Target, dir: &Path, files: &[(PathBuf, String)]) -> Result<Vec<(PathBuf, String)>> {
     let Some(sh) = &t.shipped else { return Ok(files.to_vec()) };
     let staged = crate::worker::files::verify_staged(&sh.staged, &sh.files)?;
-    anyhow::ensure!(staged == files, "the staged `files:` changed since this box was admitted");
     if staged.is_empty() {
         return Ok(vec![]);
     }
     let into = dir.join("files");
     // Exclusive: a fresh box dir has none, and mkdir never follows a symlink planted there.
     std::fs::create_dir(&into).with_context(|| format!("create {}", into.display()))?;
-    crate::worker::files::copy_into(&staged, &into)
+    crate::worker::files::copy_into(&staged, &sh.files, &into)
 }
 
 /// Box up and healthy. `Some(result)` is a box setup failure the branch may have caused,
