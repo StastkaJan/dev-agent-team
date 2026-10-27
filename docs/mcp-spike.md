@@ -44,5 +44,6 @@ Tools (`tests/fixtures/loki/tools.json`): `loki_query`, `loki_label_names`, `lok
 
 - The CLI request on the MCP URL path: `POST` for JSON-RPC and `GET` (SSE) for server push. The stub
   answered the SSE `GET` with 404 and the CLI continued, so a 405 from the gateway is expected to be fine too.
+- Metric queries fail: `loki_query` with `sum by (app) (count_over_time(...))` returns `query execution failed: json: cannot unmarshal number into Go struct field LokiEntry.data.result.values of type string`. loki-mcp v0.6.0 only parses log streams, so prefetch snapshots are capped raw-line samples, not rates.
 - Seeded fixture: the 7-day baseline starts at `now - 7d + 1h` because Loki rejects samples older than 7 days.
 - Fixture images: `grafana/loki:3.5.0`, `caddy:2.10-alpine`, `curlimages/curl:8.11.1`, `python:3.13-slim`.

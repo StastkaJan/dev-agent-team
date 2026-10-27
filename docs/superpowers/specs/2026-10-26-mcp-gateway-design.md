@@ -671,6 +671,10 @@ This spec doesn't build the remote path, but it must not block it:
   them.
 - **`dat mcp call`**, a debugging CLI, if it turns out to be needed.
 - **Resources and prompts**, if a use case needs them.
+- **Metric prefetch.** grafana/loki-mcp v0.6.0 can't return Loki metric (matrix) results
+  ("cannot unmarshal number"), so v1 prefetch snapshots are capped raw-line samples, not error
+  rates. Real spike detection needs a loki-mcp version with metric support or a gateway-side
+  aggregation.
 
 ## 13. Open points for review
 

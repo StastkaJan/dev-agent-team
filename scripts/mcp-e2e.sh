@@ -40,12 +40,20 @@ if [ "$mode" = gateway ]; then
   [ -n "$ip" ] || fail "no dat-mcp-out address for $proxy"
   url="http://$ip:8080/mcp"
   if curl -s -m 3 -o /dev/null "http://$ip:8080/"; then
-    DAT_MCP_FIXTURE_URL=$url cargo test -q -p dat-mcp --test gateway loki_fixture
+    DAT_MCP_FIXTURE_URL=$url cargo test -q -p dat-mcp --test gateway loki_fixture || {
+      echo "FAIL loki_fixture. Fixture data ages out of the test windows after ~1-3 h; re-seed with:" >&2
+      echo "  scripts/loki-fixture.sh down && scripts/loki-fixture.sh up && scripts/loki-fixture.sh seed" >&2
+      exit 1
+    }
   else
     # Fallback when the host cannot reach the bridge: run inside a container on dat-mcp-out.
     docker run --rm --network dat-mcp-out -v "$root:/src:ro" -v dat-mcp-e2e-target:/target -e CARGO_TARGET_DIR=/target \
       -w /src -e DAT_MCP_FIXTURE_URL="http://loki-mcp-auth:8080/mcp" rust:1-bookworm \
-      cargo test -q -p dat-mcp --test gateway loki_fixture
+      cargo test -q -p dat-mcp --test gateway loki_fixture || {
+      echo "FAIL loki_fixture. Fixture data ages out after ~1-3 h; re-seed with:" >&2
+      echo "  scripts/loki-fixture.sh down && scripts/loki-fixture.sh up && scripts/loki-fixture.sh seed" >&2
+      exit 1
+    }
   fi
   echo PASS
   exit 0
