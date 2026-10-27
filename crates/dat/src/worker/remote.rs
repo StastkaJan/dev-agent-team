@@ -2141,4 +2141,102 @@ mod tests {
         r.sync_code(&spec).await.unwrap();
         assert_eq!(git(&copy, &["rev-parse", "refs/remotes/origin/master"]), tip, "sent again");
     }
+
+    #[tokio::test]
+    async fn a_gate_ships_its_files_first() {
+        let (laptop, worker, _d, r) = pair().await;
+        let wt = worker.path().join("data/worktrees/K-1");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(laptop.path().join(".env.local"), "A=1\n").unwrap();
+        let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: Dockerfile, files: [.env.local], \
+            preload_images: [ssp-app, {image: ssp-assets, context: _docker/assets, build_args: {DOCKER_UID: '1000'}}]}").unwrap();
+        let mut spec = GateSpec { key: "K-1".into(), repo_name: "aym".into(), repo, wt, base_sha: None, managed: true,
+            files: vec![ShippedFile { rel: ".env.local".into(), size: 0, mode: 0, src: laptop.path().join(".env.local") }] };
+        let exec: &dyn Executor = &r;
+        let results = exec.gate(&spec, GateKind::Tests, crate::stack::noop_sink()).await.unwrap();
+        assert!(results[0].ok);
+        assert_eq!(std::fs::read(worker.path().join("data/worker/files/K-1/0")).unwrap(), b"A=1\n");
+        spec.files.clear();
+        let e = exec.gate(&spec, GateKind::Tests, crate::stack::noop_sink()).await.unwrap_err().to_string();
+        assert!(e.contains("shipped"), "{e}");
+    }
+
+    /// A docker for `a_worker_box_mounts_the_files_a_gate_shipped`: logs its arguments, has no
+    /// box or egress container yet, a host `ssp-app:latest`, and answers every `exec` with
+    /// success and no output (a clean sweep).
+    const BOX_DOCKER: &str = r#"#!/bin/sh
+[ "$1" = noop ] && exit 0
+d=$(dirname "$0")
+echo "$*" >> "$d/docker.log"
+case "$1 $2" in
+  "image inspect") echo sha256:5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a ;;
+  "info "*) echo overlay2 ;;
+  "logs "*) echo ready ;;
+  "inspect "*) case "$*" in *IPAddress*) echo 10.89.0.2 ;; *) exit 1 ;; esac ;;
+esac
+exit 0
+"#;
+
+    /// End to end over `dat worker rpc` with the worker's real executor and a fake docker: a
+    /// gate with `files:` and a preload entry passes the daemon's checks, the laptop's file is
+    /// staged, and the new box mounts a private copy of it read-only at its worktree path.
+    #[tokio::test]
+    async fn a_worker_box_mounts_the_files_a_gate_shipped() {
+        use crate::worker::testing::{git, repo_with_commits, test_dat_exe, write_script, StopDaemon};
+        use std::os::unix::fs::PermissionsExt;
+        let (laptop, worker, bin) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        if !crate::stack::mount_ok(worker.path()).unwrap_or(false) {
+            eprintln!("skipped: needs findmnt and a nosuid,nodev tmp mount");
+            return;
+        }
+        let _stop = StopDaemon(worker.path().to_path_buf());
+        write_script(&bin.path().join("docker"), BOX_DOCKER);
+        let dat = test_dat_exe();
+        let argv = vec!["env".into(), format!("PATH={}:{}", bin.path().display(), std::env::var("PATH").unwrap_or_default()),
+            dat.display().to_string(), "--root".into(), worker.path().display().to_string(), "worker".into(), "rpc".into()];
+        let r = RemoteExecutor::new("loop", laptop.path(), Transport::Command(argv), 1).unwrap().with_timing(fast()).with_relay_exe(dat);
+        let exec: &dyn Executor = &r;
+        let src = laptop.path().join("aym");
+        repo_with_commits(&src, 1);
+        std::fs::write(src.join(".gitignore"), ".env.local\n").unwrap();
+        git(&src, &["add", ".gitignore"]);
+        git(&src, &["commit", "-qm", "ignore"]);
+        let base = git(&src, &["rev-parse", "HEAD"]);
+        std::fs::write(src.join(".env.local"), "DB_PASSWORD=hunter2-sekrit\n").unwrap();
+        std::fs::set_permissions(src.join(".env.local"), std::fs::Permissions::from_mode(0o640)).unwrap();
+        exec.sync_code(&SyncSpec { repo: "aym".into(), wants: vec![base.clone()], depth: 20, author_name: None, author_email: None,
+            export: String::new(), source: src.clone(), branches: None }).await.unwrap();
+        let wt = exec.prepare_worktree(&WorktreeSpec { key: "K-1".into(), repo_name: "aym".into(), branch: "dat-K-1".into(),
+            start: base.clone(), source: None }).await.unwrap();
+        let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\ncommands: {test: 'true'}\n\
+            stack: {dockerfile: Dockerfile, network: open, files: [.env.local], preload_images: [ssp-app]}").unwrap();
+        let spec = GateSpec { key: "K-1".into(), repo_name: "aym".into(), repo, wt: wt.clone(), base_sha: Some(base), managed: true,
+            files: vec![ShippedFile { rel: ".env.local".into(), size: 0, mode: 0, src: src.join(".env.local") }] };
+        let events = Arc::new(Mutex::new(vec![]));
+        let ev = events.clone();
+        let sink: crate::stack::Sink = Arc::new(move |kind: &str, data: Value| ev.lock().unwrap().push((kind.to_string(), data)));
+        let results = exec.gate(&spec, GateKind::Tests, sink).await.unwrap();
+        assert_eq!(results.iter().map(|g| (g.name.as_str(), g.ok)).collect::<Vec<_>>(), [("test", true)], "{results:?}");
+        let up = events.lock().unwrap().iter().find(|(k, _)| k == "box_up").map(|(_, d)| d.clone()).expect("box_up");
+        assert_eq!(up["images"][0]["image"], "ssp-app", "the preload entry was loaded: {up}");
+
+        let staged = worker.path().join("data/worker/files/K-1/0");
+        let copy = worker.path().join("data/boxes/K-1/files/0");
+        assert_eq!(std::fs::read(&staged).unwrap(), b"DB_PASSWORD=hunter2-sekrit\n");
+        assert_eq!(std::fs::read(&copy).unwrap(), b"DB_PASSWORD=hunter2-sekrit\n");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        assert_eq!((mode(copy.parent().unwrap()), mode(&copy)), (0o700, 0o640));
+        let log = std::fs::read_to_string(bin.path().join("docker.log")).unwrap();
+        let run = log.lines().find(|l| l.starts_with("run -d --name dat-box-K-1 ")).unwrap_or_else(|| panic!("no box run: {log}"));
+        assert!(run.contains(&format!(" -v {}:/work/.env.local:ro ", copy.display())), "the box mounts the copy: {run}");
+        assert!(run.contains(&format!(" -v {}:/work ", wt.display())), "{run}");
+        assert!(!log.contains("hunter2"), "file contents never reach docker's arguments");
+        for f in files_under(&worker.path().join("data/worker/ops")).into_iter().chain(files_under(&laptop.path().join("data/workers"))) {
+            let text = String::from_utf8_lossy(&std::fs::read(&f).unwrap()).into_owned();
+            assert!(!text.contains("hunter2"), "{} holds a file's contents", f.display());
+        }
+
+        exec.teardown("K-1").await.unwrap();
+        assert!(!staged.exists() && !copy.exists(), "teardown drops the staging and the box's copies");
+    }
 }

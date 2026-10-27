@@ -266,13 +266,11 @@ pub fn pin_worker(c: &Connection, key: &str, worker: &str) -> Result<()> {
     db::event(c, Some(key), None, "placed", &json!({"machine": worker, "reason": "dat start --on"}))
 }
 
-/// What workers can't run yet (spec §6 comes with Plan 2, and §11a): `files:` and host images
-/// need this machine's checkout, and `setup_host` runs with this machine's Git and npm access.
+/// What workers can't run (spec §11a): `setup_host` runs with this machine's Git and npm
+/// access, and workers never run commands on their host. `files:` and host images travel
+/// with the run (spec §6).
 pub(crate) fn check_remote_repo(name: &str, repo: &profile::Repo, worker: &str) -> Result<()> {
-    if let Some(s) = &repo.stack {
-        anyhow::ensure!(s.files.is_empty() && s.preload_images.is_empty(),
-            "repository {name} uses `files:` or `preload_images`, which worker {worker} can't run yet; start it without --on");
-    }
+    let _ = worker;
     anyhow::ensure!(repo.commands.setup_host.is_none(),
         "repository {name} has `setup_host`, which runs on the host with this machine's credentials, and workers never run commands on their host. \
          Move the setup to `setup:` (it runs in a container), with private credentials as a box's `files:`, or start it without --on");
@@ -2111,14 +2109,14 @@ mod tests {
     }
 
     #[test]
-    fn workers_take_repos_without_files_host_images_or_host_setup() {
+    fn workers_take_files_and_host_images_but_not_host_setup() {
         let repo = |y: &str| serde_yaml::from_str::<profile::Repo>(y).unwrap();
         assert!(check_remote_repo("calcstack", &repo("vcs: local\nstack: {compose: c.yml, service: app}"), "desk").is_ok());
         assert!(check_remote_repo("calc", &repo("vcs: local\ncommands: {test: x}"), "desk").is_ok());
-        let e = check_remote_repo("aym", &repo("vcs: local\nstack: {compose: c.yml, service: app, files: [.env]}"), "desk").unwrap_err().to_string();
-        assert!(e.contains("files") && e.contains("desk"), "{e}");
-        assert!(check_remote_repo("aym", &repo("vcs: local\nstack: {compose: c.yml, service: app, preload_images: [x]}"), "desk").is_err());
-        assert!(check_remote_repo("web", &repo("vcs: local\ncommands: {setup_host: npm ci}"), "desk").unwrap_err().to_string().contains("setup_host"));
+        assert!(check_remote_repo("aym", &repo("vcs: local\nstack: {compose: c.yml, service: app, files: [.env]}"), "desk").is_ok());
+        assert!(check_remote_repo("aym", &repo("vcs: local\nstack: {compose: c.yml, service: app, preload_images: [x, {image: y, context: ctx}]}"), "desk").is_ok());
+        let e = check_remote_repo("web", &repo("vcs: local\ncommands: {setup_host: npm ci}"), "desk").unwrap_err().to_string();
+        assert!(e.contains("setup_host") && e.contains("files:"), "{e}");
     }
 
     #[test]

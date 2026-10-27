@@ -818,9 +818,19 @@ impl Daemon {
                 let repo = &mut g.spec.repo;
                 repo.source = None; // the laptop's checkout; nothing of it is here
                 ensure!(repo.commands.setup_host.is_none(), "`setup_host` runs with the laptop's credentials; not on a worker");
-                if let Some(st) = &repo.stack {
-                    ensure!(st.files.is_empty(), "stack `files` come from the laptop's checkout: not on workers yet");
-                    ensure!(st.preload_images.is_empty(), "stack `preload_images`: not on workers yet");
+                // `files:` come as the manifest of what the laptop shipped (checked above); host
+                // images are built here only for local image names, plain contexts and ARG names
+                // (spec §6).
+                match &repo.stack {
+                    Some(st) => {
+                        ensure!(st.files.is_empty() == g.spec.files.is_empty(),
+                            "stack `files:` must come with the files the laptop shipped ({} patterns, {} files)", st.files.len(), g.spec.files.len());
+                        for entry in &st.preload_images {
+                            check_image("preload", entry.image())?;
+                            super::images::check_entry(entry)?;
+                        }
+                    }
+                    None => ensure!(g.spec.files.is_empty(), "`files:` were shipped for a repository without a stack"),
                 }
                 repo.check_stack()?;
                 check_image("repo", &repo.image)?;
@@ -1474,8 +1484,11 @@ mod tests {
         let ok = run("r0", "vcs: local\nsource: /home/me/calc").await.unwrap();
         assert_eq!(ok[0]["output"], "", "the laptop's checkout path means nothing here");
         for (id, yaml, want) in [
-            ("r1", "vcs: local\nstack: {dockerfile: Dockerfile, files: [.env]}", "not on workers yet"),
-            ("r2", "vcs: local\nstack: {dockerfile: Dockerfile, preload_images: [redis:7]}", "not on workers yet"),
+            ("r1", "vcs: local\nstack: {dockerfile: Dockerfile, files: [.env]}", "shipped"),
+            ("r2", "vcs: local\nstack: {dockerfile: Dockerfile, preload_images: [--privileged]}", "image"),
+            ("r2b", "vcs: local\nstack: {dockerfile: Dockerfile, preload_images: ['redis:7']}", "image"),
+            ("r2c", "vcs: local\nstack: {dockerfile: Dockerfile, preload_images: [{image: app, context: ../up}]}", "context"),
+            ("r2d", "vcs: local\nstack: {dockerfile: Dockerfile, preload_images: [{image: app, context: ctx, build_args: {'A B': x}}]}", "build arg"),
             ("r3", "vcs: local\nstack: {dockerfile: Dockerfile, compose: c.yml, service: app}", "exactly one"),
             ("r4", "vcs: local\nimage: --privileged", "image"),
             ("r5", "vcs: local\nimage: 'node -v /:/h'", "image"),
@@ -1487,6 +1500,78 @@ mod tests {
         let mut job = fake_job(&["x"], 0);
         job.agent.image = "--privileged".into();
         assert!(c.run("r6", "agent_job", serde_json::to_value(&job).unwrap()).await.unwrap_err().contains("image"));
+        let mut g = gate_args(tmp.path(), "K-1", "K-1", "vcs: local");
+        g["spec"]["files"] = json!([{"rel": ".env", "size": 3, "mode": 420}]);
+        assert!(c.run("r7", "gate", g).await.unwrap_err().contains("without a stack"));
+    }
+
+    /// Every kind of bad `files:` manifest or preload entry is refused by the daemon itself:
+    /// the executor never sees the spec (the fake one would send `box_up`).
+    #[tokio::test]
+    async fn gate_files_and_images_are_checked_before_the_executor() {
+        use crate::worker::files::{MAX_FILES, MAX_FILE_BYTES};
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let mut c = Client::hello(&socket_path(tmp.path())).await;
+        let files_repo = "vcs: local\nstack: {dockerfile: Dockerfile, files: [.env]}";
+        let file = |rel: &str, size: u64, mode: u32| json!({"rel": rel, "size": size, "mode": mode});
+        let with = |yaml: &str, files: Value| {
+            let mut g = gate_args(tmp.path(), "K-1", "K-1", yaml);
+            g["spec"]["files"] = files;
+            g
+        };
+        let many: Vec<Value> = (0..=MAX_FILES).map(|i| file(&format!("f{i}"), 1, 0o644)).collect();
+        let heavy: Vec<Value> = (0..9).map(|i| file(&format!("f{i}"), MAX_FILE_BYTES, 0o644)).collect();
+        let image = |entry: &str| format!("vcs: local\nstack: {{dockerfile: Dockerfile, preload_images: [{entry}]}}");
+        let cases = [
+            // `files:` names
+            ("n1", with(files_repo, json!([file("../x", 1, 0o644)])), "not a plain relative path"),
+            ("n2", with(files_repo, json!([file("/etc/passwd", 1, 0o644)])), "not a plain relative path"),
+            ("n3", with(files_repo, json!([file(".git/config", 1, 0o644)])), "not a plain relative path"),
+            ("n4", with(files_repo, json!([file("a:b", 1, 0o644)])), "not a plain relative path"),
+            ("n5", with(files_repo, json!([file("a", 1, 0o644), file("a/b", 1, 0o644)])), "overlap"),
+            // sizes and counts
+            ("s1", with(files_repo, json!([file(".env", MAX_FILE_BYTES + 1, 0o644)])), "per file"),
+            ("s2", with(files_repo, json!(heavy)), "in all"),
+            ("s3", with(files_repo, json!(many)), "per box"),
+            // modes
+            ("m1", with(files_repo, json!([file(".env", 1, 0o4755)])), "mode"),
+            ("m2", with(files_repo, json!([file(".env", 1, 0o666)])), "mode"),
+            ("m3", with(files_repo, json!([file(".env", 1, 0)])), "mode"),
+            // image refs
+            ("i1", with(&image("--privileged"), json!([])), "image"),
+            ("i2", with(&image("'redis:7'"), json!([])), "not a local image name"),
+            ("i3", with(&image("Upper"), json!([])), "not a local image name"),
+            ("i4", with(&image("'app@sha256:ab'"), json!([])), "not a local image name"),
+            ("i5", with(&image("{image: '-x', context: ctx}"), json!([])), "image"),
+            // context paths
+            ("c1", with(&image("{image: app, context: ../up}"), json!([])), "context"),
+            ("c2", with(&image("{image: app, context: /etc}"), json!([])), "context"),
+            ("c3", with(&image("{image: app, context: a/../b}"), json!([])), "context"),
+            ("c4", with(&image("{image: app, context: 'a:b'}"), json!([])), "context"),
+            // `setup_host`, even with a valid shipment
+            ("h1", with("vcs: local\ncommands: {setup_host: npm ci}\nstack: {dockerfile: Dockerfile, files: [.env]}",
+                json!([file(".env", 1, 0o644)])), "setup_host"),
+            // files without their shipment, and a shipment without its stack
+            ("x1", with(files_repo, json!([])), "shipped"),
+            ("x2", with("vcs: local", json!([file(".env", 1, 0o644)])), "without a stack"),
+        ];
+        for (id, args, want) in cases {
+            c.send(&start(id, "gate", args)).await;
+            c.send(&Msg::Follow { id: id.into(), from_seq: 0 }).await;
+            let (events, r) = c.follow_to_end(id).await;
+            let e = r.expect_err(id);
+            assert!(e.contains(want), "{id}: {e}");
+            assert!(events.is_empty(), "{id}: the executor saw the spec: {events:?}");
+        }
+        // The same gate with a good manifest and good entries reaches the executor.
+        let good = "vcs: local\nstack: {dockerfile: Dockerfile, files: [.env], \
+            preload_images: [ssp-app, {image: ssp-assets, context: _docker/assets, build_args: {DOCKER_UID: '1000'}}]}";
+        c.send(&start("ok", "gate", with(good, json!([file(".env", 1, 0o640)])))).await;
+        c.send(&Msg::Follow { id: "ok".into(), from_seq: 0 }).await;
+        let (events, r) = c.follow_to_end("ok").await;
+        assert!(r.unwrap()[0]["ok"].as_bool().unwrap());
+        assert!(!events.is_empty(), "the executor ran it");
     }
 
     #[tokio::test]
