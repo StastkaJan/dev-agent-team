@@ -64,6 +64,16 @@ pub enum Msg {
         #[serde(default)]
         git_protocol: String,
     },
+    /// The laptop asks for the worker's status (`worker::status::StatusArgs`); not an op, so
+    /// nothing is stored. `{"status": {"id": N, …}}`: `N` is the laptop's number for the ask
+    /// (a missing id is 0). Match the reply by that id, not by order: refusals come back at
+    /// once, ahead of answers still being prepared, and a reply can outlive a laptop's wait.
+    /// A daemon too old to know `status` answers `{"error": "rpc: unknown message…"}` with no
+    /// id: the laptop reports "update dat on <worker>".
+    Status(Value),
+    /// The answer to `status`: a `worker::status::Capacity` with the ask's `id`. When the
+    /// worker refused or failed the ask, its `error` holds why (`status: …`).
+    Capacity(Value),
 }
 
 impl Msg {
@@ -211,6 +221,8 @@ mod tests {
         wire(&Msg::chunk("t", 0, b"hi"), r#"{"chunk":{"id":"t","seq":0,"b64":"aGk="}}"#);
         wire(&Msg::chunk_eof("t", 1), r#"{"chunk":{"id":"t","seq":1,"eof":true}}"#);
         wire(&Msg::Relay { id: "t".into(), git_protocol: "version=2".into() }, r#"{"relay":{"id":"t","git_protocol":"version=2"}}"#);
+        wire(&Msg::Status(json!({"repos": []})), r#"{"status":{"repos":[]}}"#);
+        wire(&Msg::Capacity(json!({"version": "0.1.0"})), r#"{"capacity":{"version":"0.1.0"}}"#);
     }
 
     #[test]

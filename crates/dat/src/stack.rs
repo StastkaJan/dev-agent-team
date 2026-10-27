@@ -143,9 +143,18 @@ pub fn admit(boxes: &[BoxInfo], repo_name: &str, stack: &Stack, memory: u64, l: 
     }
 }
 
+/// `dat stack ls`'s machine column for a box on this Docker: this root's (or unlabelled) is
+/// `local`; another root's (a worker daemon sharing this Docker) is `other-root`.
+pub fn machine(root: &Path, b: &BoxInfo) -> &'static str {
+    match crate::runner::root_match_columns(root, &b.root) {
+        crate::runner::RootMatch::Theirs => "other-root",
+        _ => "local",
+    }
+}
+
 /// One `dat stack ls` row.
-pub fn ls_line(b: &BoxInfo) -> String {
-    format!("{}\t{}\t{}\t{}\t{}{}", b.key, b.repo, gib(b.memory), b.volume, if b.running { "running" } else { "stopped" },
+pub fn ls_line(machine: &str, b: &BoxInfo) -> String {
+    format!("{machine}\t{}\t{}\t{}\t{}\t{}{}", b.key, b.repo, gib(b.memory), b.volume, if b.running { "running" } else { "stopped" },
         if b.managed { String::new() } else { format!("\t(manual: `dat stack down {}`)", b.key) })
 }
 
@@ -555,6 +564,8 @@ pub fn mount_flags_ok(options: &str) -> bool {
 
 pub const MOUNT_FIX: &str = "box repos need the worktrees folder on a nosuid,nodev mount (box root writes files as host root): \
     sudo mount --bind -o nosuid,nodev <dir> <dir>, and add `<dir> <dir> none bind,nosuid,nodev 0 0` to /etc/fstab";
+
+pub const SYSBOX_FIX: &str = "install Sysbox (https://github.com/nestybox/sysbox); on Fedora use the static binaries from the Ubuntu .deb and register `sysbox-runc` in /etc/docker/daemon.json";
 
 pub fn mount_ok(dir: &Path) -> anyhow::Result<bool> {
     let out = std::process::Command::new("findmnt").args(["-n", "-o", "OPTIONS", "-T"]).arg(dir).output()?;
@@ -2119,11 +2130,23 @@ mod tests {
     }
 
     #[test]
+    fn boxes_of_another_root_on_this_docker_say_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut b = info("K-1", "r", 2, "v0");
+        b.root = String::new();
+        assert_eq!(machine(tmp.path(), &b), "local");
+        b.root = format!("<no value>\t{}", tmp.path().display());
+        assert_eq!(machine(tmp.path(), &b), "local");
+        b.root = "someone-else\t/elsewhere".into();
+        assert_eq!(machine(tmp.path(), &b), "other-root");
+    }
+
+    #[test]
     fn ls_marks_manual_boxes_and_prints_the_budget() {
         let mut b = info("K-1", "r", 2, "v0");
-        assert_eq!(ls_line(&b), "K-1\tr\t2.0 GiB\tv0\trunning");
+        assert_eq!(ls_line("local", &b), "local\tK-1\tr\t2.0 GiB\tv0\trunning");
         b.managed = false;
-        assert!(ls_line(&b).ends_with("\t(manual: `dat stack down K-1`)"), "{}", ls_line(&b));
+        assert!(ls_line("local", &b).ends_with("\t(manual: `dat stack down K-1`)"), "{}", ls_line("local", &b));
         let l = Limits { budget: 8 << 30, max: 3 };
         assert_eq!(budget_line(&[b, info("K-2", "r", 1, "v1")], &l), "budget 8.0 GiB, used 3.0 GiB, boxes 2/3");
     }

@@ -8,7 +8,7 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "tauri": "tauri",
-    "check": "esbuild src/QuotaChart.tsx --bundle --format=esm --platform=node --outfile=.check/q.mjs --log-level=error && node scripts/quota-check.mjs && esbuild src/markdown.ts --bundle --format=esm --platform=node --outfile=.check/md.mjs --log-level=error && node scripts/markdown-check.mjs"
+    "check": "esbuild src/QuotaChart.tsx --bundle --format=esm --platform=node --outfile=.check/q.mjs --log-level=error && node scripts/quota-check.mjs && esbuild src/markdown.ts --bundle --format=esm --platform=node --outfile=.check/md.mjs --log-level=error && node scripts/markdown-check.mjs && esbuild src/workers.ts --bundle --format=esm --platform=node --outfile=.check/workers.mjs --log-level=error && node scripts/workers-check.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
@@ -21,6 +21,7 @@
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "@vitejs/plugin-react": "^5",
+    "esbuild": "0.28.2",
     "typescript": "^5",
     "vite": "^7"
   }

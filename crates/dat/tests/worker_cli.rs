@@ -123,17 +123,319 @@ fn root_is_a_global_flag() {
 
 #[test]
 fn worker_processes_need_a_root() {
-    for cmd in ["daemon", "rpc"] {
-        let out = Command::new(DAT).args(["worker", cmd]).env_remove("DAT_ROOT").stdin(Stdio::null()).output().unwrap();
+    for cmd in ["daemon", "rpc", "setup-image dat/box 0123456789abcdef"] {
+        let out = Command::new(DAT).arg("worker").args(cmd.split(' ')).env_remove("DAT_ROOT").stdin(Stdio::null()).output().unwrap();
         assert!(!out.status.success(), "{cmd}");
         assert!(String::from_utf8_lossy(&out.stderr).contains("needs --root"), "{cmd}: {}", String::from_utf8_lossy(&out.stderr));
     }
 }
 
 #[test]
-fn worker_help_hides_the_relay() {
+fn worker_help_hides_the_relay_and_setup_image() {
     let out = Command::new(DAT).args(["worker", "--help"]).output().unwrap();
     let help = String::from_utf8_lossy(&out.stdout);
     assert!(help.contains("daemon") && help.contains("rpc"), "{help}");
-    assert!(!help.contains("relay"), "{help}");
+    assert!(!help.contains("relay") && !help.contains("setup-image"), "{help}");
+}
+
+/// A laptop bundle with profile `t`, whose local layer is `local`.
+fn laptop(dir: &Path, local: &str) -> std::path::PathBuf {
+    let l = dir.join("laptop");
+    std::fs::create_dir_all(l.join("profiles/default")).unwrap();
+    std::fs::write(l.join("profiles/default/profile.yaml"),
+        "tracker: {kind: local, trigger_keyword: '@claude'}\nvcs_defaults: {branch: 'w-{{issue_key}}'}\nplan_review: {max_chunks: 3}\n").unwrap();
+    std::fs::create_dir_all(l.join("config/local/t")).unwrap();
+    std::fs::write(l.join("config/active_profile"), "t").unwrap();
+    std::fs::write(l.join("config/local/t/profile.yaml"), local).unwrap();
+    l
+}
+
+/// `laptop` with worker `loop`: `dat worker rpc` on `worker`, no ssh.
+fn loopback(dir: &Path, worker: &Path) -> std::path::PathBuf {
+    laptop(dir, &format!("workers:\n  loop:\n    root: {w}\n    command: [{DAT}, worker, rpc, --root, {w}]\n", w = worker.display()))
+}
+
+#[test]
+fn doctor_and_stack_ls_include_the_workers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = fake_docker_path(tmp.path());
+    let w = tmp.path().join("worker");
+    let _stop = StopDaemon(&w);
+    let l = loopback(tmp.path(), &w);
+    let doc = dat(&l, &path).env_remove("DAT_PROFILE").arg("doctor").output().unwrap();
+    let out = String::from_utf8_lossy(&doc.stdout);
+    assert!(out.contains("Worker loop"), "{out}{}", String::from_utf8_lossy(&doc.stderr));
+    let ls = dat(&l, &path).env_remove("DAT_PROFILE").args(["stack", "ls"]).output().unwrap();
+    assert!(ls.status.success(), "{}", String::from_utf8_lossy(&ls.stderr));
+    assert!(String::from_utf8_lossy(&ls.stdout).lines().any(|l| l.starts_with("loop: budget ")), "{}", String::from_utf8_lossy(&ls.stdout));
+}
+
+#[test]
+fn dat_reports_its_version() {
+    let out = Command::new(DAT).arg("--version").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), format!("dat {}", env!("CARGO_PKG_VERSION")));
+}
+
+#[test]
+fn status_and_check_reach_a_loopback_worker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = fake_docker_path(tmp.path());
+    let w = tmp.path().join("worker");
+    let _stop = StopDaemon(&w);
+    let l = loopback(tmp.path(), &w);
+    let out = dat(&l, &path).env_remove("DAT_PROFILE").args(["worker", "status", "--json"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v[0]["name"], "loop");
+    assert_eq!(v[0]["reachable"], true, "{v}");
+    assert_eq!(v[0]["capacity"]["version"], env!("CARGO_PKG_VERSION"));
+    assert!(v[0]["capacity"]["docker"].is_null(), "the fake docker reports no server: {v}");
+    assert!(v[0]["capacity"].get("id").is_none(), "the ask's id stays internal: {v}");
+    let out = dat(&l, &path).env_remove("DAT_PROFILE").args(["worker", "check", "--json", "loop"]).output().unwrap();
+    assert!(out.status.success(), "--json reports failures in its output: {}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false, "no Docker on this worker: {v}");
+    assert_eq!(v["checks"][0]["name"], "Connection");
+    assert_eq!(v["checks"][0]["ok"], true, "{v}");
+    assert!(v["checks"].as_array().unwrap().iter().any(|c| c["name"] == "Docker" && c["ok"] == false), "{v}");
+    let human = dat(&l, &path).env_remove("DAT_PROFILE").args(["worker", "check", "loop"]).output().unwrap();
+    assert_eq!(human.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&human.stdout).contains("FIX  Docker"), "{}", String::from_utf8_lossy(&human.stdout));
+}
+
+#[test]
+fn a_repo_the_worker_cannot_take_leaves_status_for_the_others() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = fake_docker_path(tmp.path());
+    let w = tmp.path().join("worker");
+    let _stop = StopDaemon(&w);
+    let l = loopback(tmp.path(), &w);
+    let many: Vec<String> = (0..33).map(|i| format!("p{i}")).collect();
+    std::fs::write(l.join("config/local/t/repos.yaml"), format!(
+        "calc: {{vcs: local, source: /x}}\n\
+         reg: {{vcs: local, source: /y, stack: {{dockerfile: Dockerfile, preload_images: ['registry.local:5000/team/redis']}}}}\n\
+         many: {{vcs: local, source: /z, stack: {{dockerfile: Dockerfile, preload_images: [{}]}}}}\n", many.join(", "))).unwrap();
+    let out = dat(&l, &path).env_remove("DAT_PROFILE").args(["worker", "status", "--json"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(v[0]["error"].is_null(), "{v}");
+    let repos = &v[0]["capacity"]["repos"];
+    assert!(repos["calc"].is_object(), "the worker judged calc: {v}");
+    assert_eq!((repos["reg"]["ok"].clone(), repos["many"]["ok"].clone()), (serde_json::json!(false), serde_json::json!(false)), "{v}");
+    let check = dat(&l, &path).env_remove("DAT_PROFILE").args(["worker", "check", "--json", "loop"]).output().unwrap();
+    let c: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
+    assert!(c["checks"].as_array().unwrap().iter().any(|r| r["name"] == "Repo calc"), "{c}");
+}
+
+#[test]
+fn worker_add_drain_rm_keep_the_rest_of_the_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = fake_docker_path(tmp.path());
+    let head = "# my settings\nboxes:\n  max: 1 # one box\n";
+    let l = laptop(tmp.path(), head);
+    let run = |args: &[&str]| {
+        let o = dat(&l, &path).env_remove("DAT_PROFILE").args(args).output().unwrap();
+        assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    let file = || std::fs::read_to_string(l.join("config/local/t/profile.yaml")).unwrap();
+    run(&["worker", "add", "desk", "--ssh", "mrc@desk.lan", "--worker-root", "~/dat-worker", "--jobs", "2"]);
+    run(&["worker", "drain", "desk"]);
+    assert!(file().starts_with(head), "{}", file());
+    let list: serde_json::Value = serde_json::from_str(&run(&["worker", "list", "--json"])).unwrap();
+    assert_eq!((list["workers"][0]["drain"].clone(), list["workers"][0]["jobs"].clone()), (serde_json::json!(true), serde_json::json!(2)));
+    assert!(run(&["worker", "list"]).contains("desk"));
+    let bad = dat(&l, &path).env_remove("DAT_PROFILE").args(["worker", "add", "x", "--ssh", "nohost", "--worker-root", "~/w"]).output().unwrap();
+    assert!(!bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("user@host"));
+    run(&["worker", "rm", "desk"]);
+    assert!(file().starts_with(head) && !file().contains("desk"), "{}", file());
+}
+
+/// A ustar of one `Dockerfile` (what `setup::ustar` writes), built here with `tar`.
+fn context_tar(dir: &Path) -> Vec<u8> {
+    let ctx = dir.join("ctx");
+    std::fs::create_dir_all(&ctx).unwrap();
+    std::fs::write(ctx.join("Dockerfile"), "FROM alpine:3.20\n").unwrap();
+    let out = Command::new("tar").args(["--format=ustar", "-cf", "-", "-C"]).arg(&ctx).arg("Dockerfile").output().unwrap();
+    assert!(out.status.success());
+    out.stdout
+}
+
+/// The worker's digest of `bytes` (FNV-1a 64, hex), as `worker::digest`.
+fn digest(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
+#[test]
+fn setup_image_builds_from_stdin_and_streams_the_build() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let docker = bin.join("docker");
+    std::fs::write(&docker, "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$*\" >> \"$d/docker.log\"\ncat > /dev/null\necho '#1 step one'\nexit ${FAIL:-0}\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let w = tmp.path().join("worker");
+    let tar = context_tar(tmp.path());
+    let d = digest(&tar);
+    let run = |image: &str, digest: &str, fail: &str| {
+        let mut child = dat(&w, &path).args(["worker", "setup-image", image, digest]).env("FAIL", fail)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let _ = child.stdin.take().unwrap().write_all(&tar);
+        child.wait_with_output().unwrap()
+    };
+    let out = run("dat/proxy", &d, "0");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "#1 step one\n");
+    let log = std::fs::read_to_string(bin.join("docker.log")).unwrap();
+    assert!(log.contains(&format!("--label dat.setup={d} ")) && log.trim_end().ends_with("-t dat/proxy -"), "{log}");
+    let out = run("dat/proxy", &d, "1");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("docker build of dat/proxy failed"), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = run("ssp-app", &d, "0");
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("not one of dat's images"));
+    let out = run("dat/proxy", "0123456789abcdef", "0");
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("doesn't match its digest"));
+}
+
+#[test]
+fn setup_reaches_a_loopback_worker_and_says_what_it_cannot_fix() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = fake_docker_path(tmp.path());
+    let w = tmp.path().join("worker");
+    let _stop = StopDaemon(&w);
+    let l = loopback(tmp.path(), &w);
+    let out = dat(&l, &path).env_remove("DAT_PROFILE").args(["worker", "setup", "--json", "loop"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let lines: Vec<serde_json::Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let last = |step: &str| lines.iter().rev().find(|v| v["step"] == step).unwrap_or_else(|| panic!("no {step} in {text}")).clone();
+    assert_eq!(last("shell")["state"], "ok", "{text}");
+    assert_eq!(last("dat")["state"], "ok", "the loopback runs this very dat: {text}");
+    assert_eq!(last("daemon")["state"], "ok", "{text}");
+    assert_eq!(last("Docker")["state"], "fail", "{text}");
+    assert_eq!(last("images")["state"], "fail", "{text}");
+    assert_eq!(last("systemd")["state"], "info", "{text}");
+    assert_eq!(lines.last().unwrap(), &serde_json::json!({"done": true, "ok": false}));
+    assert!(w.join("data/worker/daemon.pid").exists(), "setup started the daemon");
+}
+
+#[test]
+fn setup_restart_restarts_a_current_daemon() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = fake_docker_path(tmp.path());
+    let w = tmp.path().join("worker");
+    let _stop = StopDaemon(&w);
+    let l = loopback(tmp.path(), &w);
+    let setup = |extra: &[&str]| -> Vec<serde_json::Value> {
+        let out = dat(&l, &path).env_remove("DAT_PROFILE").args(["worker", "setup", "--json"]).args(extra).arg("loop").output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    };
+    let pid = || std::fs::read_to_string(w.join("data/worker/daemon.pid")).unwrap().trim().to_string();
+    let stopped = |lines: &[serde_json::Value]| lines.iter().any(|v| v["step"] == "daemon" && v["detail"] == "stopped the old daemon");
+    let first = setup(&[]);
+    assert!(!stopped(&first), "no daemon ran: {first:?}");
+    let a = pid();
+    // dat is current on the worker (the loopback runs this very dat) and so is its daemon.
+    let again = setup(&[]);
+    assert!(!stopped(&again), "a current idle daemon stays: {again:?}");
+    assert_eq!(pid(), a);
+    let restarted = setup(&["--restart"]);
+    assert!(stopped(&restarted), "{restarted:?}");
+    let b = pid();
+    assert_ne!(a, b, "--restart restarts it although no dat was copied");
+    let alive = |p: &str| Command::new("kill").args(["-0", p]).stderr(Stdio::null()).status().unwrap().success();
+    assert!(!alive(&a) && alive(&b));
+}
+
+#[test]
+fn setup_in_check_mode_reports_stale_images_and_builds_none() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    // Docker 28 with no images; every call is logged, and a build would be too.
+    let docker = bin.join("docker");
+    std::fs::write(&docker, "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$*\" >> \"$d/docker.log\"\n\
+        case \"$1\" in version) echo 28.0.0;; info) echo '{}';; build) cat > /dev/null;; esac\nexit 0\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let w = tmp.path().join("worker");
+    let _stop = StopDaemon(&w);
+    let l = loopback(tmp.path(), &w);
+    // This checkout's image contexts, and a stand-in dat-proxy binary.
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../images");
+    for f in ["box/Dockerfile", "egress/Dockerfile", "agent-base/Dockerfile", "proxy/prebuilt.Dockerfile"] {
+        let to = l.join("images").join(f);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::copy(src.join(f), &to).unwrap();
+    }
+    std::fs::write(l.join("images/proxy/dat-proxy"), b"proxy").unwrap();
+    let out = dat(&l, &path).env_remove("DAT_PROFILE").args(["worker", "setup", "--json", "--images", "check", "loop"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let lines: Vec<serde_json::Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines.iter().rev().find(|v| v["step"] == "Docker").unwrap()["state"], "ok", "{text}");
+    for image in ["dat/box", "dat/egress", "dat/proxy", "dat/agent-base"] {
+        let step = format!("image {image}");
+        let rows: Vec<_> = lines.iter().filter(|v| v["step"] == step.as_str()).collect();
+        assert_eq!(rows.len(), 1, "one row, no build: {text}");
+        assert_eq!(rows[0]["state"], "warn", "{text}");
+        assert!(rows[0]["detail"].as_str().unwrap().contains("--images build"), "{text}");
+    }
+    assert!(!lines.iter().any(|v| v.get("log").is_some()), "{text}");
+    let log = std::fs::read_to_string(bin.join("docker.log")).unwrap();
+    assert!(log.contains("version") && !log.lines().any(|l| l.starts_with("build")), "{log}");
+}
+
+#[test]
+fn setup_image_stops_the_build_when_nobody_reads_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let docker = bin.join("docker");
+    // A build that talks forever; it writes its pid first.
+    std::fs::write(&docker, "#!/bin/sh\nd=$(dirname \"$0\")\necho $$ > \"$d/docker.pid\"\ncat > /dev/null\n\
+        while :; do echo '#1 still building'; sleep 0.05; done\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let w = tmp.path().join("worker");
+    let tar = context_tar(tmp.path());
+    let mut child = dat(&w, &path).args(["worker", "setup-image", "dat/box", &digest(&tar)])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(&tar).unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    out.read_line(&mut line).unwrap();
+    assert_eq!(line, "#1 still building\n");
+    drop(out);
+    let pid = std::fs::read_to_string(bin.join("docker.pid")).unwrap().trim().to_string();
+    let kill_docker = || Command::new("kill").args(["-KILL", &pid]).stderr(Stdio::null()).status();
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if start.elapsed() > std::time::Duration::from_secs(10) {
+            let _ = child.kill();
+            let _ = kill_docker();
+            panic!("setup-image kept building with nobody reading");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert!(!status.success());
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let alive = Command::new("kill").args(["-0", &pid]).stderr(Stdio::null()).status().unwrap().success();
+    if alive {
+        let _ = kill_docker();
+    }
+    assert!(!alive, "docker build was killed");
 }

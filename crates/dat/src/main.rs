@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "dat", about = "dev-agent-team orchestrator")]
+#[command(name = "dat", version, about = "dev-agent-team orchestrator")]
 struct Cli {
     /// Bundle root (.env, config/, prompts/, schemas/, data/). Default: ~/.local/share/dev-agent-team
     /// for a deb/rpm install, else the current directory if it is one, else the checkout
@@ -45,7 +45,7 @@ enum Cmd {
         #[command(subcommand)]
         action: StackCmd,
     },
-    /// LAN worker processes (run on the worker; the laptop starts `rpc` over SSH).
+    /// LAN workers: this laptop's list, checks, setup and status; the daemon and its pipe on a worker.
     Worker {
         #[command(subcommand)]
         action: WorkerCmd,
@@ -188,9 +188,9 @@ enum StackCmd {
 
 #[derive(Subcommand)]
 enum WorkerCmd {
-    /// Serve ops on data/worker/daemon.sock; started on demand by `rpc`.
+    /// Serve ops on data/worker/daemon.sock; started on demand by `rpc` (on the worker).
     Daemon,
-    /// Pipe stdio to the daemon socket, starting the daemon if needed.
+    /// Pipe stdio to the daemon socket, starting the daemon if needed (on the worker).
     Rpc,
     /// git ext:: transport helper: pipes git's protocol into a dat tunnel socket.
     #[command(hide = true)]
@@ -200,6 +200,75 @@ enum WorkerCmd {
         #[arg(long)]
         id: String,
     },
+    /// Build one of dat's images from a context tar on stdin, labelled `dat.setup=<digest>`
+    /// (on the worker, through its owner's shell: `dat worker setup` runs it).
+    #[command(hide = true)]
+    SetupImage { image: String, digest: String },
+    /// This laptop's workers (config/local/<profile>/profile.yaml). `--json` includes each
+    /// `command:` argv as saved (your own config; the app's form edits it).
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a worker reached over ssh.
+    Add {
+        name: String,
+        /// user@host[:port]
+        #[arg(long)]
+        ssh: String,
+        /// dat's folder on the worker: absolute or ~/…
+        #[arg(long)]
+        worker_root: String,
+        /// Agent jobs at once on that worker.
+        #[arg(long, default_value_t = 3)]
+        jobs: usize,
+    },
+    /// Remove a worker (refused while unfinished runs use it).
+    Rm { name: String },
+    /// Reach a worker, shake hands and run its doctor.
+    Check {
+        name: String,
+        /// JSON, with failures in the output (exit code 0).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Prepare a worker over ssh: dat, images, daemon. Idempotent; never runs sudo.
+    Setup {
+        name: String,
+        /// JSON lines: steps, build output, then {"done": true, "ok": …}.
+        #[arg(long)]
+        json: bool,
+        /// Restart the worker's daemon, even with ops running there and dat already current.
+        #[arg(long)]
+        restart: bool,
+        /// Also install a systemd user unit for the daemon.
+        #[arg(long)]
+        systemd: bool,
+        /// `build` builds dat's images that are missing or out of date on the worker; `check`
+        /// only reports them.
+        #[arg(long, value_enum, default_value_t = worker::setup::ImageMode::Build)]
+        images: worker::setup::ImageMode,
+    },
+    /// No new runs on a worker; its runs finish (`--undo` takes runs again).
+    Drain {
+        name: String,
+        #[arg(long)]
+        undo: bool,
+    },
+    /// Live status of the workers (all, or those named), each within 15 s, in parallel.
+    /// Starts a worker's daemon if it isn't running.
+    Status {
+        names: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+impl WorkerCmd {
+    /// Runs on the worker, with the worker's root: no bundle, no profile, no DB.
+    fn on_worker(&self) -> bool {
+        matches!(self, WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::Relay { .. } | WorkerCmd::SetupImage { .. })
+    }
 }
 
 #[tokio::main]
@@ -211,11 +280,13 @@ async fn main() -> Result<()> {
     }
     // A worker root is always named (the laptop passes it): no guessing a bundle on a worker.
     // It may not exist yet the first time the laptop connects.
-    if let Cmd::Worker { .. } = &cli.cmd {
-        // Git here runs on content a laptop chose: never with the worker owner's git config.
-        dat_core::git::set_worker_mode();
-        let Some(r) = &cli.root else { bail!("dat worker needs --root <dir> (or DAT_ROOT): the worker's dat root") };
-        std::fs::create_dir_all(r)?;
+    if let Cmd::Worker { action } = &cli.cmd {
+        if action.on_worker() {
+            // Git here runs on content a laptop chose: never with the worker owner's git config.
+            dat_core::git::set_worker_mode();
+            let Some(r) = &cli.root else { bail!("dat worker needs --root <dir> (or DAT_ROOT): the worker's dat root") };
+            std::fs::create_dir_all(r)?;
+        }
     }
     let bundle = |d: &std::path::Path| d.join("profiles/default/profile.yaml").is_file();
     let root = cli.root.clone()
@@ -226,11 +297,33 @@ async fn main() -> Result<()> {
     let root = std::fs::canonicalize(&root)?;
     // A worker has no bundle, no DB and no profile.
     if let Cmd::Worker { action } = &cli.cmd {
-        return match action {
-            WorkerCmd::Daemon => worker::daemon::run(&root).await,
-            WorkerCmd::Rpc => worker::pipe::rpc(&root),
-            WorkerCmd::Relay { .. } => unreachable!("dispatched above"),
-        };
+        if action.on_worker() {
+            return match action {
+                WorkerCmd::Daemon => worker::daemon::run(&root).await,
+                WorkerCmd::Rpc => worker::pipe::rpc(&root),
+                // `docker` from PATH, as the daemon's host builds use.
+                // A failed write means the laptop is gone (ssh died): the build stops, docker
+                // killed with the dropped future, and its image lock goes.
+                WorkerCmd::SetupImage { image, digest } => {
+                    let gone = std::sync::Arc::new(tokio::sync::Notify::new());
+                    let out = {
+                        let gone = gone.clone();
+                        move |line: &str| {
+                            use std::io::Write;
+                            let mut o = std::io::stdout().lock();
+                            if writeln!(o, "{line}").and_then(|_| o.flush()).is_err() {
+                                gone.notify_one();
+                            }
+                        }
+                    };
+                    tokio::select! {
+                        r = worker::images::setup_image(&root, "docker", image, digest, std::io::stdin().lock(), &out) => r,
+                        _ = gone.notified() => bail!("nobody reads the build output any more: stopped the build of {image}"),
+                    }
+                }
+                _ => unreachable!("dispatched above"),
+            };
+        }
     }
     if let Cmd::GitCredential { provider, host, action } = &cli.cmd {
         return config::git_credential(&root, provider, host, action);
@@ -249,7 +342,25 @@ async fn main() -> Result<()> {
     }
     let conn = db::open(&root.join("data/state.db"))?;
     match cli.cmd {
-        Cmd::GitCredential { .. } | Cmd::PackageNew { .. } | Cmd::PackageCheck | Cmd::Worker { .. } => unreachable!(),
+        Cmd::GitCredential { .. } | Cmd::PackageNew { .. } | Cmd::PackageCheck => unreachable!(),
+        Cmd::Worker { action } => match action {
+            WorkerCmd::List { json } => worker::cli::list(&root, json)?,
+            WorkerCmd::Add { name, ssh, worker_root, jobs } => worker::cli::add(&root, &conn, &name, &ssh, &worker_root, jobs)?,
+            WorkerCmd::Rm { name } => worker::cli::rm(&root, &conn, &name)?,
+            WorkerCmd::Drain { name, undo } => worker::cli::drain(&root, &conn, &name, !undo)?,
+            WorkerCmd::Check { name, json } => {
+                if !worker::cli::check(&root, &name, json).await? {
+                    std::process::exit(1);
+                }
+            }
+            WorkerCmd::Status { names, json } => worker::cli::status(&root, &names, json).await?,
+            WorkerCmd::Setup { name, json, restart, systemd, images } => {
+                if !worker::setup::run_cli(&root, &name, json, worker::setup::Opts { restart, systemd, images }).await? {
+                    std::process::exit(1);
+                }
+            }
+            WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::Relay { .. } | WorkerCmd::SetupImage { .. } => unreachable!("dispatched above"),
+        },
         Cmd::Serve { max_jobs, model } => { loop {
             let profile = profile::load(&root, &profile::active_name(&root))?;
             let automation = profile.features().coding || profile.features().reviews;
@@ -351,8 +462,11 @@ async fn main() -> Result<()> {
                 }
                 StackCmd::Ls => {
                     let boxes = stack::list()?;
-                    for b in &boxes { println!("{}", stack::ls_line(b)); }
+                    for b in &boxes { println!("{}", stack::ls_line(stack::machine(&root, b), b)); }
                     println!("{}", stack::budget_line(&boxes, &stack::limits(&profile.boxes)?));
+                    for s in worker::status::status_all(&root, &profile, &[], worker::cli::STATUS_TIMEOUT).await {
+                        for line in worker::status::ls_lines(&s) { println!("{line}"); }
+                    }
                 }
                 StackCmd::Down { key } => match stack::down(&root, &key).await {
                     Ok(line) => println!("{line}"),
@@ -366,7 +480,8 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Doctor => {
-            let checks = settings::doctor(&root)?;
+            let mut checks = settings::doctor(&root)?;
+            checks.extend(settings::doctor_workers(&root).await?);
             for c in &checks {
                 println!("{} {:<24} {}", if c["ok"] != true { "FIX " } else if c["warn"] == true { "warn" } else { "ok  " }, c["name"].as_str().unwrap_or_default(), c["detail"].as_str().unwrap_or_default());
             }
@@ -406,7 +521,11 @@ async fn main() -> Result<()> {
             if let Some(w) = &on { flow::check_worker(&profile, w)?; }
             let tracker = tracker::Tracker::connect(&root, &profile).await?;
             let issue = tracker.get(&key).await?;
-            flow::start_manual(&conn, &issue, selection, instructions.filter(|s| !s.trim().is_empty()), on.as_deref())?;
+            let instructions = instructions.filter(|s| !s.trim().is_empty());
+            match &on {
+                Some(w) => flow::start_on(&root, &profile.name, &conn, &issue, selection, instructions, w)?,
+                None => flow::start_manual(&conn, &issue, selection, instructions, None)?,
+            }
             let place = on.map(|w| format!(" on {w}")).unwrap_or_default();
             println!("{key} handed to the team{place}; `dat serve` picks it up within seconds");
         }

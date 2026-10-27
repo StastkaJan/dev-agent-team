@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -47,6 +47,9 @@ pub(crate) struct Session {
     pub tx: mpsc::Sender<Msg>,
     /// At most `MAX_FOLLOWS` follows at once on this connection.
     follows: Arc<Semaphore>,
+    /// One `status` answer at a time on this connection, from the ask until its reply is
+    /// queued: a laptop that asks and never reads holds one answer, never a pile of them.
+    status: Arc<Semaphore>,
 }
 
 impl Session {
@@ -94,6 +97,8 @@ const FILES_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 
 /// `box_files` shipments buffered at once on this worker, all laptops together: each holds at
 /// most `files::MAX_TOTAL_BYTES` (8 MiB), so 32 MiB in all.
 const FILES_AT_ONCE: usize = 4;
+/// `status` answers prepared at once on this worker, all laptops together.
+const STATUS_AT_ONCE: usize = 2;
 /// Staged files of a key with no box, untouched this long, go at the next reap.
 const STAGED_STALE: Duration = Duration::from_secs(3600);
 /// Staged files and box file copies of a key with no box container, untouched this long, go
@@ -148,6 +153,10 @@ pub struct Daemon {
     /// `FILES_AT_ONCE` permits: one per `box_files` shipment, from asking for its bytes until
     /// they are staged (or dropped).
     files_slots: Arc<Semaphore>,
+    /// Status answers being prepared at once: each runs a few bounded docker calls.
+    status_slots: Arc<Semaphore>,
+    /// Status answers spawned and not yet queued, every session's.
+    pub(crate) status_pending: AtomicUsize,
     /// The `docker` this daemon cleans up and thaws this root's boxes with. `None` in
     /// in-process tests: they must not touch the host's real containers.
     host_docker: Option<String>,
@@ -222,6 +231,7 @@ async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: Path
         worktrees, owners_lock: tokio::sync::Mutex::new(()), turns: Mutex::new(HashMap::new()),
         jobs_lock: Mutex::new(()), host_docker,
         files_slots: Arc::new(Semaphore::new(FILES_AT_ONCE)),
+        status_slots: Arc::new(Semaphore::new(STATUS_AT_ONCE)), status_pending: AtomicUsize::new(0),
     });
     let d = daemon.clone();
     let accept = tokio::spawn(async move {
@@ -367,6 +377,24 @@ pub fn worker_boxes(root: &Path) -> Result<Boxes> {
     };
     boxes.check().with_context(|| format!("{}: boxes", p.display()))?;
     Ok(boxes)
+}
+
+/// The worker owner's cap on agent jobs at once (spec §4.4, §9): `jobs_max` beside `boxes:`.
+/// Reported in status; Plan 3 enforces it.
+pub fn worker_jobs_max(root: &Path) -> Result<Option<usize>> {
+    let p = root.join("config/local/worker/profile.yaml");
+    if !p.exists() {
+        return Ok(None);
+    }
+    let doc: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(&p)?).with_context(|| p.display().to_string())?;
+    match doc.get("jobs_max") {
+        None => Ok(None),
+        Some(v) => {
+            let n: usize = serde_yaml::from_value(v.clone()).with_context(|| format!("{}: jobs_max", p.display()))?;
+            ensure!(n >= 1, "{}: jobs_max must be at least 1", p.display());
+            Ok(Some(n))
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -552,7 +580,7 @@ impl Daemon {
             }
         });
         self.sessions.lock().unwrap().entry(sid).or_default().push(writer.abort_handle());
-        let me = Session { id: sid, client, tx, follows: Arc::new(Semaphore::new(MAX_FOLLOWS)) };
+        let me = Session { id: sid, client, tx, follows: Arc::new(Semaphore::new(MAX_FOLLOWS)), status: Arc::new(Semaphore::new(1)) };
         loop {
             match proto::read_line_capped(&mut r, LINE_MAX).await? {
                 Line::Eof => return Ok(()),
@@ -601,6 +629,7 @@ impl Daemon {
             }
             Msg::Ping(n) => me.send(Msg::Pong(n)).await,
             Msg::Chunk { id, seq, b64, eof } => self.chunk_in(me, &id, seq, &b64, eof).await,
+            Msg::Status(args) => self.status(me, args).await,
             other => me.send(Msg::Error(format!("unexpected message {other:?}"))).await,
         }
     }
@@ -836,6 +865,65 @@ impl Daemon {
         std::fs::read_dir(self.owners_dir()).into_iter().flatten().flatten()
             .filter_map(|e| Some((e.file_name().to_str()?.to_string(), std::fs::read_to_string(e.path()).ok()?)))
             .collect()
+    }
+
+    /// Agent jobs running here, every laptop's, and those of `client`'s.
+    fn job_counts(&self, client: &str) -> (usize, usize) {
+        let ids: Vec<String> = self.live.lock().unwrap().keys().cloned().collect();
+        let (mut all, mut mine) = (0, 0);
+        for id in ids {
+            let Ok(meta) = self.ops.meta(&id) else { continue };
+            if meta.op != "agent_job" {
+                continue;
+            }
+            all += 1;
+            let owner = |j: &String| std::fs::read_to_string(self.root.join("data/jobs").join(j).join(".owner")).ok();
+            if meta.job.as_ref().and_then(owner).is_some_and(|o| o == client) {
+                mine += 1;
+            }
+        }
+        (all, mine)
+    }
+
+    /// Answers `status` off the reader (proto `Msg::Status`): every reply is a `capacity`
+    /// tagged with the ask's id. Refused at once while this connection has an answer in flight,
+    /// or while `STATUS_AT_ONCE` answers are being prepared worker-wide.
+    async fn status(self: &Arc<Self>, me: &Session, args: Value) {
+        use super::status::Capacity;
+        let id = args.get("id").and_then(Value::as_u64).unwrap_or(0);
+        let reply = |c: Capacity| Msg::Capacity(serde_json::to_value(c).unwrap_or(Value::Null));
+        let refuse = |why: &str| reply(Capacity::refused(id, format!("status: {why}")));
+        let Ok(mine) = me.status.clone().try_acquire_owned() else {
+            return me.send(refuse("status already in progress on this connection")).await;
+        };
+        let Ok(slot) = self.status_slots.clone().try_acquire_owned() else {
+            return me.send(refuse("two answers are being prepared already; ask again")).await;
+        };
+        self.status_pending.fetch_add(1, Ordering::SeqCst);
+        let (this, tx, client) = (self.clone(), me.tx.clone(), me.client.clone());
+        tokio::spawn(async move {
+            let c = this.answer_status(&client, args).await.unwrap_or_else(|e| Capacity::refused(id, format!("status: {e:#}")));
+            drop(slot);
+            let _ = tx.send(reply(c)).await;
+            this.status_pending.fetch_sub(1, Ordering::SeqCst);
+            drop(mine);
+        });
+    }
+
+    /// `status` for `client` (spec §7.3). An error may quote the asker's own values; never the
+    /// worker's files or Docker output.
+    async fn answer_status(&self, client: &str, args: Value) -> Result<super::status::Capacity> {
+        let args: super::status::StatusArgs = serde_json::from_value(args).map_err(|_| anyhow!("bad arguments"))?;
+        super::status::check_args(&args)?;
+        // Named, not quoted: a YAML error holds the file's text and the worker's own path.
+        let (limits, max) = worker_boxes(&self.root).and_then(|b| crate::stack::limits(&b))
+            .and_then(|l| Ok((l, worker_jobs_max(&self.root)?)))
+            .map_err(|_| anyhow!("the worker's config/local/worker/profile.yaml has an invalid `boxes:` or `jobs_max`; fix it on the worker"))?;
+        let facts = super::status::gather(self.host_docker.as_deref(), &self.root).await;
+        let (running, mine) = self.job_counts(client);
+        let jobs = super::status::Jobs { running, mine, max };
+        let ops = self.live.lock().unwrap().len();
+        Ok(super::status::capacity(&facts, &args, &limits, jobs, ops, &self.owners(), client, &self.root.join("data/worktrees")))
     }
 
     async fn run_op(self: Arc<Self>, id: String, op: String, a: Value, owner: Session) -> Result<Value> {
@@ -1183,43 +1271,8 @@ impl Daemon {
         super::files::check_manifest(&a.files)?;
         ensure!(super::ops::valid_id(id), "invalid tunnel id {id:?}");
         self.claim(&a.key, &owner.client).await?;
-        // A slot before any byte is asked for: at most `FILES_AT_ONCE` buffers on this worker.
-        let slot = tokio::time::timeout(FILES_WAIT, self.files_slots.clone().acquire_owned()).await
-            .map_err(|_| anyhow!("box files: {FILES_AT_ONCE} shipments at once already on this worker for {} s; try again later", FILES_WAIT.as_secs()))??;
         let total: u64 = a.files.iter().map(|f| f.size).sum();
-        let (tx, mut rx) = mpsc::channel(super::remote::TUNNEL_CAP);
-        let cleanup = TunnelCleanup { daemon: self, id: id.to_string() };
-        {
-            // Under the tunnels lock: `end_session` either sees this tunnel or ran before the check.
-            let mut tunnels = self.tunnels.lock().unwrap();
-            ensure!(self.sessions.lock().unwrap().contains_key(&owner.id), "box files: the session is gone");
-            tunnels.insert(id.to_string(), Tunnel {
-                to_local: tx, from_local: None, owner: Some(owner.id), op_session: owner.id, seq_in: SeqGate::new(0),
-                op: id.to_string(), budget: Some(total),
-            });
-        }
-        self.emit(id, json!({"files": "send"}))?;
-        // Grows with what arrives, never with what was declared; at most `total` bytes.
-        let mut data = Vec::new();
-        // Set by the first chunk: the whole transfer has `FILES_DEADLINE`, each chunk `FILES_WAIT`.
-        let mut deadline: Option<tokio::time::Instant> = None;
-        loop {
-            let wait = deadline.map_or(FILES_WAIT, |d| d.saturating_duration_since(tokio::time::Instant::now()).min(FILES_WAIT));
-            match tokio::time::timeout(wait, rx.recv()).await {
-                Err(_) if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) => {
-                    bail!("box files: only {} of {total} bytes arrived within {} s", data.len(), FILES_DEADLINE.as_secs())
-                }
-                Err(_) => bail!("box files: nothing arrived for {} s", FILES_WAIT.as_secs()),
-                Ok(None) => bail!("box files: the shipment stopped after {} of {total} bytes", data.len()),
-                Ok(Some(None)) => break,
-                Ok(Some(Some(bytes))) => {
-                    deadline.get_or_insert_with(|| tokio::time::Instant::now() + FILES_DEADLINE);
-                    ensure!((data.len() + bytes.len()) as u64 <= total, "box files: more than the manifest's {total} bytes");
-                    data.extend_from_slice(&bytes);
-                }
-            }
-        }
-        drop(cleanup); // every byte is here: later chunks find the tunnel gone
+        let (data, slot) = self.receive_upload(id, &owner, total, json!({"files": "send"}), "box files").await?;
         let turn = tokio::time::timeout(FILES_DEADLINE, self.turn(&a.key)).await
             .map_err(|_| anyhow!("box files: {} stayed busy with a gate or job for {} s", a.key, FILES_DEADLINE.as_secs()))?;
         let staging = self.staging_lock(&a.key).await;
@@ -1232,6 +1285,50 @@ impl Daemon {
             super::files::stage(&root, &key, &files, &data)
         }).await??;
         Ok(json!({"files": n, "bytes": total}))
+    }
+
+    /// Bytes a laptop ships as chunks of op `id` on `owner`'s session, at most `total`. A slot
+    /// of `FILES_AT_ONCE` comes first, so a worker buffers at most that many shipments; then
+    /// `ask` goes out as the op's event, and the chunks must come within `FILES_WAIT` each and
+    /// `FILES_DEADLINE` in all. The slot is returned, to be held until the bytes are stored.
+    async fn receive_upload(&self, id: &str, owner: &Session, total: u64, ask: Value, what: &str)
+        -> Result<(Vec<u8>, tokio::sync::OwnedSemaphorePermit)> {
+        let slot = tokio::time::timeout(FILES_WAIT, self.files_slots.clone().acquire_owned()).await
+            .map_err(|_| anyhow!("{what}: {FILES_AT_ONCE} shipments at once already on this worker for {} s; try again later", FILES_WAIT.as_secs()))??;
+        let (tx, mut rx) = mpsc::channel(super::remote::TUNNEL_CAP);
+        let cleanup = TunnelCleanup { daemon: self, id: id.to_string() };
+        {
+            // Under the tunnels lock: `end_session` either sees this tunnel or ran before the check.
+            let mut tunnels = self.tunnels.lock().unwrap();
+            ensure!(self.sessions.lock().unwrap().contains_key(&owner.id), "{what}: the session is gone");
+            tunnels.insert(id.to_string(), Tunnel {
+                to_local: tx, from_local: None, owner: Some(owner.id), op_session: owner.id, seq_in: SeqGate::new(0),
+                op: id.to_string(), budget: Some(total),
+            });
+        }
+        self.emit(id, ask)?;
+        // Grows with what arrives, never with what was declared; at most `total` bytes.
+        let mut data = Vec::new();
+        // Set by the first chunk: the whole transfer has `FILES_DEADLINE`, each chunk `FILES_WAIT`.
+        let mut deadline: Option<tokio::time::Instant> = None;
+        loop {
+            let wait = deadline.map_or(FILES_WAIT, |d| d.saturating_duration_since(tokio::time::Instant::now()).min(FILES_WAIT));
+            match tokio::time::timeout(wait, rx.recv()).await {
+                Err(_) if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) => {
+                    bail!("{what}: only {} of {total} bytes arrived within {} s", data.len(), FILES_DEADLINE.as_secs())
+                }
+                Err(_) => bail!("{what}: nothing arrived for {} s", FILES_WAIT.as_secs()),
+                Ok(None) => bail!("{what}: the shipment stopped after {} of {total} bytes", data.len()),
+                Ok(Some(None)) => break,
+                Ok(Some(Some(bytes))) => {
+                    deadline.get_or_insert_with(|| tokio::time::Instant::now() + FILES_DEADLINE);
+                    ensure!((data.len() + bytes.len()) as u64 <= total, "{what}: more than the declared {total} bytes");
+                    data.extend_from_slice(&bytes);
+                }
+            }
+        }
+        drop(cleanup); // every byte is here: later chunks find the tunnel gone
+        Ok((data, slot))
     }
 
     /// Stored events from `from`, then live ones, then the result.
@@ -2164,6 +2261,25 @@ exit 0
     }
 
     #[tokio::test]
+    async fn the_daemon_builds_no_laptop_shipped_images() {
+        // Setup builds over the owner's shell (`dat worker setup-image`), never over the RPC:
+        // a laptop-shipped dat/egress would run on the worker host (spec §11a).
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        crate::worker::testing::fake_docker_path(bin.path());
+        let docker = bin.path().join("docker");
+        let _d = spawn_with_docker(tmp.path(), Arc::new(FakeExecutor), docker.to_str().unwrap()).await.unwrap();
+        let (r, w) = tokio::net::UnixStream::connect(socket_path(tmp.path())).await.unwrap().into_split();
+        let mut c = crate::worker::client::ToolConn::over("w", Box::new(r), Box::new(w), "laptop", None, Default::default()).await.unwrap();
+        let tar = Arc::new(crate::worker::setup::ustar(&[("Dockerfile", 0o644, b"FROM alpine:3.20\n".as_slice())]));
+        let args = json!({"image": "dat/egress", "size": tar.len(), "digest": crate::worker::digest(&tar)});
+        let e = c.call("setup_image", args, Some(tar), |_| {}).await.unwrap_err().to_string();
+        assert!(e.contains("unknown op setup_image"), "{e}");
+        let log = std::fs::read_to_string(bin.path().join("docker.log")).unwrap_or_default();
+        assert!(!log.lines().any(|l| l.starts_with("build ")), "{log}");
+    }
+
+    #[tokio::test]
     async fn staging_takes_the_keys_turn() {
         let tmp = tempfile::tempdir().unwrap();
         let d = up(tmp.path()).await;
@@ -2406,5 +2522,169 @@ exit 0
         assert_eq!(out["output"]["refs"], json!([["ui", copy]]));
         job.ref_names = vec!["../../etc".into()];
         assert!(c.run("j2", "agent_job", serde_json::to_value(&job).unwrap()).await.unwrap_err().contains("invalid box key"));
+    }
+
+    #[tokio::test]
+    async fn status_names_only_the_asking_laptops_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("config/local/worker")).unwrap();
+        std::fs::write(tmp.path().join("config/local/worker/profile.yaml"), "boxes: {max: 3}\njobs_max: 4\n").unwrap();
+        let _d = up(tmp.path()).await;
+        let sock = socket_path(tmp.path());
+        let mut a = Client::hello_as(&sock, "laptop-a").await;
+        let mut job = serde_json::to_value(fake_job(&["l1", "l2", "l3", "l4"], 300)).unwrap();
+        job["id"] = json!("job-of-a");
+        a.send(&start("op-of-a", "agent_job", job)).await;
+        assert!(matches!(a.recv().await, Some(Msg::Started { .. })));
+        let ask = json!({"agent_images": ["dat/agent-base"], "repos": [{"name": "calc", "image": "dat/agent-base"}]});
+        let mut b = Client::hello_as(&sock, "laptop-b").await;
+        b.send(&Msg::Status(ask.clone())).await;
+        let Some(Msg::Capacity(v)) = b.recv().await else { panic!("no capacity") };
+        let cap: super::super::status::Capacity = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!((cap.version.as_str(), cap.protocol), (env!("CARGO_PKG_VERSION"), proto::VERSION));
+        assert_eq!((cap.jobs.running, cap.jobs.mine, cap.jobs.max, cap.ops), (1, 0, Some(4), 1));
+        assert_eq!(cap.boxes.max, 3);
+        assert!(cap.docker.is_none(), "in-process daemons never ask the host's Docker");
+        assert!(!cap.repos["calc"].ok && cap.repos["calc"].why.contains("Docker"), "{:?}", cap.repos);
+        let text = v.to_string();
+        for private in ["job-of-a", "op-of-a", "laptop-a", "sekrit-token"] {
+            assert!(!text.contains(private), "{private} in {text}");
+        }
+        a.send(&Msg::Status(ask)).await;
+        loop {
+            match a.recv().await {
+                Some(Msg::Capacity(v)) => break assert_eq!(v["jobs"]["mine"], 1),
+                Some(_) => continue,
+                None => panic!("closed"),
+            }
+        }
+        b.send(&Msg::Status(json!({"id": 9, "repos": [{"name": "../x"}]}))).await;
+        let Some(Msg::Capacity(v)) = b.recv().await else { panic!("no reply") };
+        assert_eq!(v["id"], 9);
+        assert!(v["error"].as_str().unwrap().starts_with("status:"), "{v}");
+        b.send(&Msg::Status(json!({"id": 10, "bogus": true}))).await;
+        let Some(Msg::Capacity(v)) = b.recv().await else { panic!("no reply") };
+        assert_eq!((v["id"].as_u64(), v["error"].as_str()), (Some(10), Some("status: bad arguments")));
+    }
+
+    #[tokio::test]
+    async fn a_bad_worker_profile_fails_status_without_quoting_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        std::fs::create_dir_all(tmp.path().join("config/local/worker")).unwrap();
+        std::fs::write(tmp.path().join("config/local/worker/profile.yaml"), "jobs_max: sekrit-value\n").unwrap();
+        let mut c = Client::hello_as(&socket_path(tmp.path()), "laptop").await;
+        c.send(&Msg::Status(json!({"id": 3}))).await;
+        let Some(Msg::Capacity(v)) = c.recv().await else { panic!("no reply") };
+        assert_eq!(v["id"], 3);
+        let e = v["error"].as_str().unwrap().to_string();
+        assert!(e.starts_with("status:") && e.contains("jobs_max"), "{e}");
+        assert!(!e.contains("sekrit") && !e.contains(&tmp.path().display().to_string()), "{e}");
+    }
+
+    #[test]
+    fn the_worker_owner_caps_jobs() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(worker_jobs_max(tmp.path()).unwrap(), None);
+        std::fs::create_dir_all(tmp.path().join("config/local/worker")).unwrap();
+        std::fs::write(tmp.path().join("config/local/worker/profile.yaml"), "boxes: {max: 1}\n").unwrap();
+        assert_eq!(worker_jobs_max(tmp.path()).unwrap(), None);
+        std::fs::write(tmp.path().join("config/local/worker/profile.yaml"), "jobs_max: 2\n").unwrap();
+        assert_eq!(worker_jobs_max(tmp.path()).unwrap(), Some(2));
+        std::fs::write(tmp.path().join("config/local/worker/profile.yaml"), "jobs_max: 0\n").unwrap();
+        assert!(worker_jobs_max(tmp.path()).is_err());
+    }
+
+    /// A fake docker for status: `version` answers, `ps` lists boxes `MINE-1` and `CANARY-THEIRS`
+    /// of `root`. With a `hang` file beside it, `version` answers after 4.5 s and the rest
+    /// hangs: 4.5 s plus a whole `PROBE_LIMIT` is past `GATHER_LIMIT`, so only the deadline
+    /// keeps the answer at 8 s.
+    fn status_docker(dir: &Path, root: &Path) -> String {
+        let docker = dir.join("docker");
+        crate::worker::testing::write_script(&docker, &format!(r#"#!/bin/sh
+d=$(dirname "$0")
+[ "$1" = noop ] && exit 0
+[ "$1" = version ] && echo x >> "$d/versions"
+if [ -e "$d/hang" ]; then
+  [ "$1" = version ] && {{ sleep 4.5; echo 29.1.2; exit 0; }}
+  exec sleep 60
+fi
+case "$*" in
+  *status=*) exit 0 ;;
+  version*) echo 29.1.2 ;;
+  *label=dat.box*) printf 'MINE-1\tcalc\t1024\tv1\t\ttrue\trunning\t\t{root}\nCANARY-THEIRS\tcalc\t2048\tv2\t\ttrue\trunning\t\t{root}\n' ;;
+esac
+exit 0
+"#, root = root.display()));
+        docker.display().to_string()
+    }
+
+    #[tokio::test]
+    async fn status_names_another_laptops_box_only_as_a_count() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, bin) = (tmp.path().join("w"), tmp.path().join("bin"));
+        std::fs::create_dir_all(&bin).unwrap();
+        let _d = spawn_with_docker(&root, Arc::new(FakeExecutor), &status_docker(&bin, &root)).await.unwrap();
+        let owners = root.join("data/worker/owners");
+        std::fs::create_dir_all(&owners).unwrap();
+        std::fs::write(owners.join("MINE-1"), "laptop-a").unwrap();
+        std::fs::write(owners.join("CANARY-THEIRS"), "laptop-canary").unwrap();
+        let mut a = Client::hello_as(&socket_path(&root), "laptop-a").await;
+        a.send(&Msg::Status(json!({"id": 1}))).await;
+        let Some(Msg::Capacity(v)) = a.recv().await else { panic!("no capacity") };
+        let cap: super::super::status::Capacity = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!((cap.id, cap.docker.as_deref(), cap.boxes.running, cap.boxes.used), (1, Some("29.1.2"), 2, 3072));
+        assert_eq!(cap.boxes.mine.iter().map(|m| m.key.as_str()).collect::<Vec<_>>(), ["MINE-1"]);
+        let text = v.to_string();
+        assert!(!text.contains("CANARY") && !text.contains("laptop-canary"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_docker_that_hangs_after_version_is_cut_at_the_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, bin) = (tmp.path().join("w"), tmp.path().join("bin"));
+        std::fs::create_dir_all(&bin).unwrap();
+        let _d = spawn_with_docker(&root, Arc::new(FakeExecutor), &status_docker(&bin, &root)).await.unwrap();
+        std::fs::write(bin.join("hang"), "").unwrap();
+        let mut c = Client::hello_as(&socket_path(&root), "laptop").await;
+        let t = std::time::Instant::now();
+        c.send(&Msg::Status(json!({"id": 5, "repos": [{"name": "calc", "image": "node:20"}]}))).await;
+        let Some(Msg::Capacity(v)) = c.recv().await else { panic!("no capacity") };
+        let took = t.elapsed();
+        assert!(took < super::super::status::GATHER_LIMIT + Duration::from_millis(1_500), "{took:?}");
+        let cap: super::super::status::Capacity = serde_json::from_value(v).unwrap();
+        assert_eq!((cap.id, cap.error.as_str(), cap.docker.as_deref()), (5, "", Some("29.1.2")));
+        let sysbox = cap.checks.iter().find(|c| c.name == "Sysbox").unwrap();
+        assert!(!sysbox.ok && sysbox.detail.contains("timed out"), "{sysbox:?}");
+        assert!(cap.checks.iter().any(|c| c.name == "Boxes" && !c.ok));
+        assert!(!cap.repos["calc"].ok && cap.repos["calc"].why.contains("timed out"), "{:?}", cap.repos);
+    }
+
+    #[tokio::test]
+    async fn a_laptop_that_asks_and_never_reads_holds_one_status_answer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, bin) = (tmp.path().join("w"), tmp.path().join("bin"));
+        std::fs::create_dir_all(&bin).unwrap();
+        let d = spawn_with_docker(&root, Arc::new(FakeExecutor), &status_docker(&bin, &root)).await.unwrap();
+        let mut c = Client::hello_as(&socket_path(&root), "laptop").await;
+        // Never reads: the session's queue and socket fill, then its reader waits.
+        let flood = tokio::spawn(async move {
+            for id in 0..50_000u64 {
+                c.send(&Msg::Status(json!({"id": id}))).await;
+            }
+            c
+        });
+        let versions = || std::fs::read_to_string(bin.join("versions")).unwrap_or_default().lines().count();
+        let mut seen = vec![];
+        for _ in 0..6 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(d.daemon.status_pending.load(Ordering::SeqCst) <= 1, "one answer in flight per session");
+            seen.push(versions());
+        }
+        assert!(!flood.is_finished(), "the daemon stopped reading the flood");
+        assert_eq!(seen[3], seen[5], "no more probes run once the session is full: {seen:?}");
+        assert!(seen[5] <= OUT_CAP + 2, "{seen:?}");
+        assert_eq!(d.daemon.status_slots.available_permits(), STATUS_AT_ONCE, "a waiting reply holds no worker-wide slot");
+        flood.abort();
     }
 }

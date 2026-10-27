@@ -570,12 +570,115 @@ async fn settings() -> Result<Value, String> {
 
 #[tauri::command]
 async fn settings_action(action: String, input: Value) -> Result<Value, String> {
-    if !matches!(action.as_str(), "save" | "profile" | "reset" | "doctor" | "secret" | "install" | "remove") {
+    if !matches!(action.as_str(), "save" | "profile" | "reset" | "doctor" | "secret" | "install" | "remove" | "workers" | "workers-save") {
         return Err("Unknown settings action".into());
     }
     let value = serde_json::from_str(&dat_input(vec!["settings".into(), "--action".into(), action], Some(input.to_string())).await?)
         .map_err(|e| e.to_string())?;
     Ok(value)
+}
+
+/// Worker names reach dat as argv after `--`; this keeps them to dat's own rule.
+fn worker_name(name: &str) -> Result<(), String> {
+    if (1..=128).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') { Ok(()) }
+    else { Err(format!("invalid worker name {name:?}")) }
+}
+
+/// config/local/<profile>/profile.yaml: where workers live (spec §7.1).
+fn local_profile_file(root: &std::path::Path, profile: &str) -> Result<PathBuf, String> {
+    if profile.is_empty() || !profile.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err("invalid profile name".into());
+    }
+    Ok(root.join("config/local").join(profile).join("profile.yaml"))
+}
+
+/// Live status of every worker (`dat worker status --json`): each within 15 s, in parallel.
+#[tauri::command]
+async fn worker_status() -> Result<Value, String> {
+    serde_json::from_str(&dat(vec!["worker".into(), "status".into(), "--json".into()]).await?).map_err(|e| e.to_string())
+}
+
+/// Test connection: `dat worker check --json`, failures in the result.
+#[tauri::command]
+async fn worker_check(name: String) -> Result<Value, String> {
+    worker_name(&name)?;
+    serde_json::from_str(&dat(vec!["worker".into(), "check".into(), "--json".into(), "--".into(), name]).await?).map_err(|e| e.to_string())
+}
+
+/// Streams `dat worker setup --json` into `on_event`; one setup per worker at a time. Returns
+/// the final `{"done": true, "ok": …}` line (with `"error"` when setup couldn't start).
+#[tauri::command]
+async fn worker_setup(name: String, on_event: tauri::ipc::Channel<Value>) -> Result<Value, String> {
+    worker_name(&name)?;
+    static RUNNING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    {
+        let mut running = RUNNING.lock().unwrap();
+        if running.contains(&name) {
+            return Err(format!("{name} is already being set up"));
+        }
+        running.push(name.clone());
+    }
+    let n = name.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        use std::io::{BufRead, Read};
+        use std::process::{Command, Stdio};
+        let root = root();
+        let mut child = Command::new(dat_bin(&root)).arg("--root").arg(&root).args(["worker", "setup", "--json", "--"]).arg(&n)
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+        // stderr is drained alongside, so a chatty one can't fill its pipe and stall setup.
+        let mut stderr = child.stderr.take().unwrap();
+        let drain = std::thread::spawn(move || { let mut s = String::new(); let _ = stderr.read_to_string(&mut s); s });
+        let mut done = Value::Null;
+        for line in std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
+            let Ok(e) = serde_json::from_str::<Value>(&line) else { continue };
+            if e["done"] == true { done = e; } else { let _ = on_event.send(e); }
+        }
+        let status = child.wait().map_err(|e| e.to_string())?;
+        let err = drain.join().unwrap_or_default();
+        if status.success() && !done.is_null() { Ok(done) } else { Err(setup_failure(&status.to_string(), &err)) }
+    }).await.map_err(|e| e.to_string());
+    RUNNING.lock().unwrap().retain(|x| x != &name);
+    result?
+}
+
+/// Why a `dat worker setup` ended without its `done` line: the exit status and the end of
+/// dat's own stderr (at most 2 KiB).
+fn setup_failure(status: &str, stderr: &str) -> String {
+    let err = stderr.trim().trim_start_matches("Error: ");
+    let mut cut = err.len().saturating_sub(2048);
+    while !err.is_char_boundary(cut) { cut += 1; }
+    let tail = &err[cut..];
+    let mut msg = format!("dat worker setup ended without a result ({status})");
+    if !tail.is_empty() {
+        msg.push_str(": ");
+        if cut > 0 { msg.push('…'); }
+        msg.push_str(tail);
+    }
+    msg
+}
+
+/// Open config file: the active profile's local file in the system editor, made first if
+/// missing (as `{}`: an empty overlay would replace the whole profile).
+#[tauri::command]
+fn open_config(app: AppHandle) -> Result<String, String> {
+    let root = root();
+    let profile = std::env::var("DAT_PROFILE").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| {
+        std::fs::read_to_string(root.join("config/active_profile")).map(|s| s.trim().to_string()).unwrap_or_else(|_| "default".into())
+    });
+    let file = local_profile_file(&root, &profile)?;
+    if !file.exists() {
+        use std::io::Write;
+        std::fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
+        // create_new: never clobber a file a save wrote in between.
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&file) {
+            Ok(mut f) => f.write_all(format!("# Your settings for profile {profile}, on top of profiles/{profile}/profile.yaml; not in Git.\n{{}}\n").as_bytes())
+                .map_err(|e| e.to_string())?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    app.opener().open_path(file.display().to_string(), None::<&str>).map_err(|e| e.to_string())?;
+    Ok(file.display().to_string())
 }
 
 /// Live usage via `dat creds --refresh` (one tiny Haiku call per credential).
@@ -945,7 +1048,7 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
-        .invoke_handler(tauri::generate_handler![inbox, answer, issues, creds, issue_detail, refresh_creds, open_url, tickets, start_ticket, start_chat, stop_action, job, review, submit_review, findings, ticket, log_ui_error, review_requests, start_review, packages, app_packages, chat, chat_stop, chat_providers, settings, settings_action, cached, usage, usage_actions, usage_series, quota_series])
+        .invoke_handler(tauri::generate_handler![inbox, answer, issues, creds, issue_detail, refresh_creds, open_url, tickets, start_ticket, start_chat, stop_action, job, review, submit_review, findings, ticket, log_ui_error, review_requests, start_review, packages, app_packages, chat, chat_stop, chat_providers, settings, settings_action, worker_status, worker_check, worker_setup, open_config, cached, usage, usage_actions, usage_series, quota_series])
         .setup(|app| {
             // Only the release build (pages embedded) may start at login; enabling
             // rewrites the entry to this binary. Dev builds need the vite server.
@@ -986,6 +1089,25 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_names_are_checked_before_they_reach_dat() {
+        assert!(worker_name("desk-pc_2").is_ok());
+        for bad in ["", "a b", "a/b", "x;y", &"x".repeat(129)] {
+            assert!(worker_name(bad).is_err(), "{bad:?}");
+        }
+        assert!(local_profile_file(std::path::Path::new("/r"), "a/b").is_err());
+        assert_eq!(local_profile_file(std::path::Path::new("/r"), "e2e").unwrap(), std::path::Path::new("/r/config/local/e2e/profile.yaml"));
+    }
+
+    #[test]
+    fn a_setup_without_a_result_says_why() {
+        assert_eq!(setup_failure("exit status: 1", ""), "dat worker setup ended without a result (exit status: 1)");
+        assert_eq!(setup_failure("exit status: 1", "Error: no such worker x\n"), "dat worker setup ended without a result (exit status: 1): no such worker x");
+        let long = format!("{}é{}", "a".repeat(10), "b".repeat(2047));
+        let m = setup_failure("signal: 9", &long);
+        assert!(m.ends_with(&"b".repeat(2047)) && m.contains(": …"), "{m}");
+    }
 
     #[test]
     fn transcript_entries() {

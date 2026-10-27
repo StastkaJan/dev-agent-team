@@ -224,6 +224,25 @@ fn three() -> usize {
     3
 }
 
+/// `s` as one word for both a POSIX shell and fish: single-quoted runs, with each `'` and `\`
+/// outside them as `\'` and `\\` (fish reads a backslash inside single quotes, sh doesn't).
+pub(crate) fn login_quote(s: &str) -> String {
+    let mut out = String::from("'");
+    for c in s.chars() {
+        match c {
+            '\'' | '\\' => {
+                out.push('\'');
+                out.push('\\');
+                out.push(c);
+                out.push('\'');
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
 /// `user@host[:port]` → (`user@host`, port). Nothing ssh could read as an option gets through.
 fn parse_ssh(s: &str) -> Result<(String, Option<u16>)> {
     let usage = || format!("`ssh` {s:?}: use user@host[:port]");
@@ -236,6 +255,13 @@ fn parse_ssh(s: &str) -> Result<(String, Option<u16>)> {
     let plain = |t: &str, extra: char| !t.is_empty() && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == extra);
     anyhow::ensure!(plain(user, '_') && plain(host, '.') && !host.starts_with('-') && !user.starts_with('-'), usage());
     Ok((format!("{user}@{host}"), port))
+}
+
+/// Where the transport's `dat` sits in a `command:`: the last argument named `dat` (by file
+/// name) before the first `worker` `rpc` pair. Not the first: an ssh key may be `/keys/dat`.
+fn command_dat(c: &[String]) -> Option<usize> {
+    let rpc = c.windows(2).position(|p| p[0] == "worker" && p[1] == "rpc")?;
+    (0..rpc).rev().find(|&i| Path::new(&c[i]).file_name().is_some_and(|f| f == "dat"))
 }
 
 impl Worker {
@@ -261,6 +287,51 @@ impl Worker {
         Ok(())
     }
 
+    /// `[-p <port>] user@host` for the fixes dat prints (`ssh-copy-id …`); `None` for `command:`.
+    pub fn ssh_args(&self) -> Option<String> {
+        if self.command.is_some() {
+            return None;
+        }
+        let (target, port) = parse_ssh(self.ssh.as_deref()?).ok()?;
+        Some(match port {
+            Some(p) => format!("-p {p} {target}"),
+            None => target,
+        })
+    }
+
+    /// The `dat` the transport runs on the worker: `dat` over ssh, a `command:`'s own otherwise.
+    pub fn worker_dat(&self) -> Option<String> {
+        match &self.command {
+            None => Some("dat".into()),
+            Some(c) => command_dat(c).map(|i| c[i].clone()),
+        }
+    }
+
+    /// argv that runs `script` in a shell where the transport runs `dat` (setup, spec §9): ssh
+    /// with the transport's options, or a `command:`'s part before its `dat … worker rpc`. ssh
+    /// hands the remote login shell one string, which may be fish or another non-POSIX shell,
+    /// so an ssh prefix gets `sh -c <script>`, the script quoted for both (`login_quote`); no
+    /// prefix runs `sh -c` on this machine (loopback); any other prefix runs `sh -c` through
+    /// it, as argv. `None` when a `command:` has no such `dat`.
+    pub fn shell_argv(&self, script: &str) -> Option<Vec<String>> {
+        let remote = || format!("sh -c {}", login_quote(script));
+        let Some(c) = &self.command else {
+            let (target, port) = parse_ssh(self.ssh.as_deref()?).ok()?;
+            let mut a: Vec<String> = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"].map(String::from).to_vec();
+            if let Some(p) = port {
+                a.extend(["-p".into(), p.to_string()]);
+            }
+            a.extend(["--".into(), target, remote()]);
+            return Some(a);
+        };
+        let mut a = c[..command_dat(c)?].to_vec();
+        match a.first() {
+            Some(p) if Path::new(p).file_name().is_some_and(|f| f == "ssh") => a.push(remote()),
+            _ => a.extend(["sh".into(), "-c".into(), script.into()]),
+        }
+        Some(a)
+    }
+
     /// The transport (spec §4.1): ssh to `dat worker rpc` on the worker, or `command`.
     pub fn transport_argv(&self) -> Vec<String> {
         if let Some(c) = &self.command {
@@ -275,6 +346,23 @@ impl Worker {
         // `--`: the destination is never read as an option.
         a.extend(["--".into(), target, "dat".into(), "worker".into(), "rpc".into(), "--root".into(), self.root.clone()]);
         a
+    }
+
+    /// This entry as the YAML a save writes: only the fields that are set, `jobs` always.
+    pub fn to_yaml(&self) -> Value {
+        let mut m = serde_yaml::Mapping::new();
+        if let Some(s) = &self.ssh {
+            m.insert("ssh".into(), s.as_str().into());
+        }
+        m.insert("root".into(), self.root.as_str().into());
+        m.insert("jobs".into(), Value::Number(serde_yaml::Number::from(self.jobs as u64)));
+        if self.drain {
+            m.insert("drain".into(), true.into());
+        }
+        if let Some(c) = &self.command {
+            m.insert("command".into(), Value::Sequence(c.iter().map(|a| a.as_str().into()).collect()));
+        }
+        Value::Mapping(m)
     }
 }
 
@@ -623,6 +711,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn setup_runs_shell_commands_where_the_transport_goes() {
+        let w: Worker = serde_yaml::from_str("{ssh: 'mrc@desk:2222', root: ~/w}").unwrap();
+        // ssh hands the login shell (maybe fish) one string: it runs `sh -c <script>`.
+        assert_eq!(w.shell_argv("uname -m").unwrap(), ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-p", "2222", "--", "mrc@desk", "sh -c 'uname -m'"]);
+        assert_eq!(w.worker_dat().as_deref(), Some("dat"));
+        let poc: Worker = serde_yaml::from_str("{root: /tmp/w, command: [ssh, -i, /k, -p, '2222', --, u@h, dat, --root, /tmp/w, worker, rpc]}").unwrap();
+        assert_eq!(poc.shell_argv("true").unwrap(), ["ssh", "-i", "/k", "-p", "2222", "--", "u@h", "sh -c 'true'"]);
+        assert_eq!(poc.worker_dat().as_deref(), Some("dat"));
+        let lo: Worker = serde_yaml::from_str("{root: /tmp/w, command: [/x/target/debug/dat, worker, rpc, --root, /tmp/w]}").unwrap();
+        assert_eq!(lo.shell_argv("true").unwrap(), ["sh", "-c", "true"]);
+        assert_eq!(lo.worker_dat().as_deref(), Some("/x/target/debug/dat"));
+        let dx: Worker = serde_yaml::from_str("{root: /w, command: [docker, exec, -i, box, dat, worker, rpc, --root, /w]}").unwrap();
+        assert_eq!(dx.shell_argv("true").unwrap(), ["docker", "exec", "-i", "box", "sh", "-c", "true"]);
+        let key: Worker = serde_yaml::from_str("{root: /w, command: [ssh, -i, /keys/dat, u@h, dat, worker, rpc, --root, /w]}").unwrap();
+        assert_eq!(key.shell_argv("true").unwrap(), ["ssh", "-i", "/keys/dat", "u@h", "sh -c 'true'"]);
+        assert_eq!(key.worker_dat().as_deref(), Some("dat"));
+        let odd: Worker = serde_yaml::from_str("{root: /w, command: [nc, host, '9000']}").unwrap();
+        assert!(odd.shell_argv("true").is_none() && odd.worker_dat().is_none());
+    }
+
+    #[test]
+    fn a_login_shell_hands_the_script_to_sh_unchanged() {
+        let script = r#"printf '%s|' ~/w "a'b" 'c\d' "$HOME" \e; echo"#;
+        let w: Worker = serde_yaml::from_str("{ssh: u@h, root: ~/w}").unwrap();
+        let remote = w.shell_argv(script).unwrap().pop().unwrap();
+        assert!(remote.starts_with("sh -c '"), "{remote}");
+        // The login shell reads the string, then the inner sh expands `~` and `$HOME`.
+        let run = |login: &str| std::process::Command::new(login).arg("-c").arg(&remote).env("HOME", "/h").output();
+        let out = run("sh").unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "/h/w|a'b|c\\d|/h|e|\n", "{}", String::from_utf8_lossy(&out.stderr));
+        if let Ok(fish) = run("fish") {
+            assert_eq!(String::from_utf8_lossy(&fish.stdout), "/h/w|a'b|c\\d|/h|e|\n", "fish: {}", String::from_utf8_lossy(&fish.stderr));
+        }
+    }
+
+    #[test]
     fn workers_belong_in_the_local_layer() {
         let tmp = tempfile::tempdir().unwrap();
         test_bundle(tmp.path(), "{}\n", "{}\n");
@@ -643,6 +767,31 @@ mod tests {
         std::fs::write(tmp.path().join("config/local/t/profile.yaml"), "workers:\n  desk: {ssh: nohost, root: ~/w}\n").unwrap();
         let e = format!("{:#}", load(tmp.path(), "t").unwrap_err());
         assert!(e.contains("workers.desk") && e.contains("user@host"), "{e}");
+    }
+
+    #[test]
+    fn worker_validation_cases_shared_with_the_app() {
+        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!("../tests/fixtures/workers/cases.json")).unwrap();
+        assert!(cases.len() > 30);
+        for c in cases {
+            let w: Worker = serde_json::from_value(c["worker"].clone()).unwrap();
+            let got = w.check(c["name"].as_str().unwrap());
+            match c["error"].as_str() {
+                None => assert!(got.is_ok(), "{c}: {got:?}"),
+                Some(want) => assert!(got.as_ref().is_err_and(|e| e.to_string().contains(want)), "{c}: {got:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn workers_serialize_only_what_is_set() {
+        let w: Worker = serde_yaml::from_str("{ssh: mrc@desk.lan, root: ~/w}").unwrap();
+        let back: Worker = serde_yaml::from_value(w.to_yaml()).unwrap();
+        assert_eq!(back, w);
+        let text = serde_yaml::to_string(&w.to_yaml()).unwrap();
+        assert!(text.contains("jobs: 3") && !text.contains("drain") && !text.contains("command"), "{text}");
+        let c: Worker = serde_yaml::from_str("{root: /w, drain: true, command: [dat, worker, rpc]}").unwrap();
+        assert_eq!(serde_yaml::from_value::<Worker>(c.to_yaml()).unwrap(), c);
     }
 
     #[test]
