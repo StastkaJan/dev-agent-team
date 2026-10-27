@@ -142,7 +142,7 @@ export default function Workers({ active }: { active: boolean }) {
   return <section className="card settings-workers">
     <div className="toolbar"><h3>Workers</h3>
       <div className="settings-row">
-        <button onClick={() => help.current?.showModal()}>How to add a PC</button>
+        <button onClick={() => { help.current?.showModal(); help.current?.scrollTo(0, 0); }}>How to add a PC</button>
         <button onClick={openFile}>Open config file</button>
         <button onClick={refresh}>Refresh status</button>
         <button className="primary" disabled={busy || !dirty || problems.some(Boolean)}
