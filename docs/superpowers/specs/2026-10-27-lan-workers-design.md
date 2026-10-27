@@ -336,19 +336,24 @@ These came up while writing Plan 1 against the current code.
 - **Tunnel details.**
   - The laptop's `upload-pack` runs on the source's git dir with `--strict`. It exposes only temporary
     `refs/dat-export/<attempt>/<sha>` refs, one per commit the worker needs, and hides everything else
-    (`uploadpack.hideRefs=refs/` plus `!refs/dat-export/<attempt>`). A worker therefore can't fetch
-    the laptop's other branches or history, by name or by SHA. The temporary refs are deleted afterwards.
-  - **Deviation from §5: `hideRefs` and export refs instead of `allowReachableSHA1InWant`.** The
-    laptop's upload-pack sets `uploadpack.hideRefs` and makes per-attempt export refs, so a worker can
-    fetch only the commits it was sent. All three `allow*SHA1InWant` options are passed as `false`
-    on the command line, where the repository's own config can't turn them back on. The tunnel
-    always speaks protocol v0: upload-pack never gets a `GIT_PROTOCOL` from the other side, because
-    v2's `fetch` serves any object by id, hidden or not. Each attempt's export refs are removed when
-    it ends, errors included. The worker keeps synced commits reachable as `refs/dat-sync/<sha>`.
-    Fetch-back goes into `refs/dat-incoming/<key>` and moves to `refs/dat/run/<key>` only after the
-    connectivity check.
-  - Fetch-back runs with `fetch.fsckObjects=true`.
-  - The tunnel speaks protocol v0, because git doesn't pass `GIT_PROTOCOL` to `ext::` commands.
+    (`uploadpack.hideRefs=refs/`, `uploadpack.hideRefs=HEAD`, then `!refs/dat-export/<attempt>`).
+    All three `allow*SHA1InWant` options are passed as `false`. These are command-line `-c` options,
+    which the repository's own config can't override. A worker therefore can fetch only the commits it
+    was sent and their history. It can't fetch the laptop's other branches, or history not reachable
+    from the commits it was sent, by name or by SHA. §5 doesn't say how upload-pack is restricted;
+    this is how.
+  - Each attempt's export refs are deleted when it ends, errors included. The worker keeps synced
+    commits reachable as `refs/dat-sync/<sha>`.
+  - **The tunnel always speaks protocol v0.** upload-pack never gets a `GIT_PROTOCOL` from the other
+    side, because v2's `fetch` serves any object by id, hidden or not. git sets none for `ext::`
+    commands anyway.
+  - **Accepted probing limits.** Plain upload-pack still answers some questions about what it hides.
+    A worker can use `deepen` (`--deepen`/`--depth`) to get as much of the sent commits' history as
+    it likes. `deepen-not <ref>` tells it whether a guessed ref name exists, even a hidden one, and
+    whether that ref is related to a sent commit. `have` and `shallow` lines tell it whether a SHA it
+    already knows exists. None of these lets it fetch anything else.
+  - Fetch-back goes into `refs/dat-incoming/<key>` with `fetch.fsckObjects=true`. It moves to
+    `refs/dat/run/<key>` only after the connectivity check.
 - **Shared Docker on the loopback e2e.** One machine means one Docker. The laptop's reaper never
   touches worker-owned boxes, the worker reaps only its own, and the test points the worker's
   allowlist dir at the shared proxy's.

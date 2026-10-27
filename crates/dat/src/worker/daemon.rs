@@ -72,16 +72,20 @@ pub(crate) struct Tunnel {
     /// only it may send the tunnel's chunks.
     op_session: u64,
     seq_in: SeqGate,
+    /// The op the tunnel serves: it hears when the tunnel fails.
+    op: String,
 }
 
+/// How long a chunk may wait for a tunnel's local end before that tunnel fails. The session's
+/// reader waits meanwhile (backpressure to the laptop), so this stays well below the laptop's
+/// silence limit.
+const TUNNEL_STALL: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 5_000 });
+
+/// The laptop's `git_protocol` is ignored, if sent: the tunnel speaks protocol v0 (see `tunnel`).
 #[derive(Deserialize)]
 struct UploadArgs {
     repo: String,
     branch: String,
-    /// Ignored: the tunnel speaks protocol v0 (see `tunnel`).
-    #[serde(default)]
-    #[allow(dead_code)]
-    git_protocol: String,
 }
 
 /// Removes a tunnel (and its pending relay) when its op ends, however it ends.
@@ -796,16 +800,26 @@ impl Daemon {
             // Under the tunnels lock: `end_session` either sees this tunnel or ran before the check.
             let mut tunnels = self.tunnels.lock().unwrap();
             ensure!(self.sessions.lock().unwrap().contains_key(&op_session), "tunnel {id}: its session is gone");
-            tunnels.insert(id.clone(), Tunnel { to_local: tx, from_local: Some(Box::new(r)), owner: None, op_session, seq_in: SeqGate::new(0) });
+            tunnels.insert(id.clone(), Tunnel { to_local: tx, from_local: Some(Box::new(r)), owner: None, op_session, seq_in: SeqGate::new(0), op: op.clone() });
         }
         tokio::spawn(tunnel::pump_in(rx, w));
         self.emit(&op, json!({"tunnel": {"id": id, "git_protocol": git_protocol}}))
     }
 
-    /// A bad chunk fails its tunnel (and so the git using it), never the session.
-    fn drop_tunnel(&self, id: &str, why: &str) {
-        self.tunnels.lock().unwrap().remove(id);
-        eprintln!("worker daemon: tunnel {id} dropped: {why}");
+    /// A bad or stalled chunk fails its tunnel (and so the git using it), never the session.
+    /// Only the session the tunnel belongs to can fail it. Its op hears why.
+    fn drop_tunnel(&self, session: u64, id: &str, why: &str) {
+        let gone = {
+            let mut tunnels = self.tunnels.lock().unwrap();
+            match tunnels.get(id) {
+                Some(t) if t.op_session == session => tunnels.remove(id),
+                _ => None,
+            }
+        };
+        if let Some(t) = gone {
+            eprintln!("worker daemon: tunnel {id} dropped: {why}");
+            let _ = self.emit(&t.op, json!({"tunnel_error": {"id": id, "error": why}}));
+        }
     }
 
     async fn chunk_in(&self, me: &Session, id: &str, seq: u64, b64: &str, eof: bool) {
@@ -814,7 +828,7 @@ impl Daemon {
         } else {
             match proto::unb64(b64) {
                 Ok(d) => Some(d),
-                Err(e) => return self.drop_tunnel(id, &format!("{e:#}")),
+                Err(e) => return self.drop_tunnel(me.id, id, &format!("{e:#}")),
             }
         };
         let found = {
@@ -837,11 +851,19 @@ impl Daemon {
         match found {
             None if !eof => me.send(Msg::chunk_eof(id, 0)).await, // gone: stop the laptop's end
             None | Some((Ok(false), _)) => {}
-            // Waits while the local end is behind: backpressure, through the socket, to the laptop.
-            Some((Ok(true), tx)) => {
-                let _ = tx.send(data).await;
-            }
-            Some((Err(e), _)) => self.drop_tunnel(id, &format!("{e:#}")),
+            // Waits briefly while the local end is behind: backpressure, through the socket, to
+            // the laptop. A local end that stays stuck fails its tunnel alone.
+            Some((Ok(true), tx)) => match tx.try_send(data) {
+                Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+                Err(mpsc::error::TrySendError::Full(data)) => {
+                    if let Err(e) = tx.send_timeout(data, TUNNEL_STALL).await {
+                        if matches!(e, mpsc::error::SendTimeoutError::Timeout(_)) {
+                            self.drop_tunnel(me.id, id, &format!("its local end took nothing for {} ms", TUNNEL_STALL.as_millis()));
+                        }
+                    }
+                }
+            },
+            Some((Err(e), _)) => self.drop_tunnel(me.id, id, &format!("{e:#}")),
         }
     }
 
@@ -891,7 +913,7 @@ impl Daemon {
         let (tx, rx) = mpsc::channel(super::remote::TUNNEL_CAP);
         let _cleanup = TunnelCleanup { daemon: self, id: id.to_string() };
         self.tunnels.lock().unwrap().insert(id.to_string(), Tunnel {
-            to_local: tx, from_local: None, owner: Some(owner.id), op_session: owner.id, seq_in: SeqGate::new(0),
+            to_local: tx, from_local: None, owner: Some(owner.id), op_session: owner.id, seq_in: SeqGate::new(0), op: id.to_string(),
         });
         tokio::spawn(tunnel::pump_in(rx, child.stdin.take().context("upload-pack stdin")?));
         let pump = tokio::spawn(tunnel::pump_out(id.to_string(), child.stdout.take().context("upload-pack stdout")?, owner.tx.clone()));
@@ -1280,7 +1302,7 @@ mod tests {
         let mut b = Client::hello_as(&sock, "laptop-b").await;
         let sa = 1u64; // sessions are numbered in connection order: `a` is the first
         let (tx, mut rx) = mpsc::channel(4);
-        d.daemon.tunnels.lock().unwrap().insert("t1".into(), Tunnel { to_local: tx, from_local: None, owner: Some(sa), op_session: sa, seq_in: SeqGate::new(0) });
+        d.daemon.tunnels.lock().unwrap().insert("t1".into(), Tunnel { to_local: tx, from_local: None, owner: Some(sa), op_session: sa, seq_in: SeqGate::new(0), op: "op".into() });
         b.send(&Msg::chunk("t1", 0, b"evil")).await;
         assert_eq!(b.recv().await, Some(Msg::chunk_eof("t1", 0)), "another session's tunnel is unknown to it");
         assert!(rx.try_recv().is_err());
@@ -1293,7 +1315,7 @@ mod tests {
         assert!(!d.daemon.tunnels.lock().unwrap().contains_key("t1"));
         // Relay ids are good once, and only while their session lives.
         let (tx, _rx) = mpsc::channel(4);
-        d.daemon.tunnels.lock().unwrap().insert("t2".into(), Tunnel { to_local: tx, from_local: None, owner: None, op_session: sa, seq_in: SeqGate::new(0) });
+        d.daemon.tunnels.lock().unwrap().insert("t2".into(), Tunnel { to_local: tx, from_local: None, owner: None, op_session: sa, seq_in: SeqGate::new(0), op: "op".into() });
         d.daemon.relays.lock().unwrap().insert("t3".into(), ("op".into(), sa));
         drop(a);
         for _ in 0..100 {
@@ -1307,6 +1329,42 @@ mod tests {
         let mut relay = Client::connect(&sock).await;
         relay.send(&Msg::Relay { id: "t3".into(), git_protocol: String::new() }).await;
         assert_eq!(relay.recv().await, None, "an unknown relay is hung up on");
+    }
+
+    #[tokio::test]
+    async fn a_stalled_tunnel_fails_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let mut c = Client::hello(&socket_path(tmp.path())).await;
+        let sid = 1u64;
+        // The tunnel's op: an agent job that runs a while.
+        c.send(&start("j1", "agent_job", serde_json::to_value(fake_job(&["x"; 50], 100)).unwrap())).await;
+        assert!(matches!(c.recv().await, Some(Msg::Started { .. })));
+        let (tx, _never_read) = mpsc::channel(1);
+        let (ok_tx, mut ok_rx) = mpsc::channel(4);
+        let tunnel = |to_local| Tunnel { to_local, from_local: None, owner: Some(sid), op_session: sid, seq_in: SeqGate::new(0), op: "j1".into() };
+        d.daemon.tunnels.lock().unwrap().insert("stuck".into(), tunnel(tx));
+        d.daemon.tunnels.lock().unwrap().insert("fine".into(), tunnel(ok_tx));
+        let started = std::time::Instant::now();
+        for seq in 0..3 {
+            c.send(&Msg::chunk("stuck", seq, b"data")).await;
+        }
+        c.send(&Msg::chunk("fine", 0, b"hi")).await;
+        c.send(&Msg::Ping(7)).await;
+        loop {
+            match c.recv().await {
+                Some(Msg::Pong(7)) => break,
+                Some(Msg::Chunk { id, eof: true, .. }) => assert_eq!(id, "stuck", "a later chunk finds the stuck tunnel gone"),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!(started.elapsed() < TUNNEL_STALL * 4, "the session goes on after one bounded wait: {:?}", started.elapsed());
+        assert_eq!(tokio::time::timeout(Duration::from_secs(5), ok_rx.recv()).await.unwrap(), Some(Some(b"hi".to_vec())), "the other tunnel works");
+        assert!(!d.daemon.tunnels.lock().unwrap().contains_key("stuck"));
+        assert!(d.daemon.tunnels.lock().unwrap().contains_key("fine"));
+        assert_eq!(c.run("r1", "reap", json!({"keep": []})).await.unwrap()["removed"], json!([]), "and other ops too");
+        let events = d.daemon.ops.reader("j1").unwrap().read_new().unwrap();
+        assert!(events.iter().any(|(_, e)| e["tunnel_error"]["id"] == "stuck"), "the tunnel's op hears why: {events:?}");
     }
 
     #[tokio::test]

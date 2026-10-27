@@ -854,6 +854,9 @@ impl RemoteExecutor {
                     cancel.armed = false;
                     return Ok(());
                 }
+                Some(Msg::Event { data, .. }) if data.get("tunnel_error").is_some() => {
+                    bail!("worker {}: tunnel failed: {}", self.name, data["tunnel_error"]["error"].as_str().unwrap_or_default())
+                }
                 Some(_) => {}
                 None => bail!("worker {}: lost the connection during fetch-back", self.name),
             }
@@ -965,6 +968,9 @@ impl Executor for RemoteExecutor {
                         // The daemon's relay ids are good once: one tunnel per attempt.
                         ensure!(served.is_none(), "worker {}: a second tunnel in one code sync", self.name);
                         served = Some(serve_upload_pack(conn, t["id"].as_str().unwrap_or_default(), &git_dir, &show)?);
+                    }
+                    if let Some(e) = data.get("tunnel_error") {
+                        bail!("worker {}: tunnel failed: {}", self.name, e["error"].as_str().unwrap_or_default());
                     }
                     Ok(())
                 }).await;
@@ -1715,6 +1721,112 @@ mod tests {
         }
         let d = &_d.daemon;
         assert!(d.tunnels.lock().unwrap().is_empty() && d.relays.lock().unwrap().is_empty(), "no tunnel outlives its op");
+    }
+
+    /// A hostile worker asks the laptop's upload-pack for protocol v2, whose `fetch` would serve
+    /// any object by id, and fetches a hidden commit by its SHA with a real v2 client.
+    #[tokio::test]
+    async fn a_worker_asking_for_protocol_v2_gets_no_hidden_commit() {
+        use crate::worker::testing::{git, repo_with_commits, test_dat_exe};
+        use tokio::io::AsyncReadExt;
+        let dat = test_dat_exe();
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let base = repo_with_commits(&src, 2);
+        git(&src, &["checkout", "-qb", "secret"]);
+        std::fs::write(src.join("secret"), "x").unwrap();
+        git(&src, &["add", "secret"]);
+        git(&src, &["commit", "-qm", "secret"]);
+        let secret = git(&src, &["rev-parse", "HEAD"]);
+        let bare = tmp.path().join("evil.git");
+        tunnel::init_bare(&bare).unwrap();
+        let (rpc_sock, relay_sock) = (tmp.path().join("rpc.sock"), tmp.path().join("relay.sock"));
+        let rpc = tokio::net::UnixListener::bind(&rpc_sock).unwrap();
+        let relay = tokio::net::UnixListener::bind(&relay_sock).unwrap();
+        let (fetched_tx, fetched_rx) = oneshot::channel::<bool>();
+        let (evil_bare, evil_secret) = (bare.clone(), secret.clone());
+        tokio::spawn(async move {
+            let (s, _) = rpc.accept().await.unwrap();
+            let (r, w) = s.into_split();
+            let (out, mut out_rx) = mpsc::unbounded_channel::<Msg>();
+            tokio::spawn(async move {
+                let mut w = w;
+                while let Some(m) = out_rx.recv().await {
+                    if proto::write_msg(&mut w, &m).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            let (to_git, to_git_rx) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
+            let mut once = Some((to_git_rx, fetched_tx, relay));
+            let mut lines = BufReader::new(r).lines();
+            while let Ok(Some(l)) = lines.next_line().await {
+                match proto::decode(&l).unwrap() {
+                    Msg::Hello { .. } => out.send(Msg::Ok(json!({"version": proto::VERSION, "worker": "evil"}))).unwrap(),
+                    Msg::Ping(n) => out.send(Msg::Pong(n)).unwrap(),
+                    Msg::Start { id, .. } => out.send(Msg::Started { id, status: "running".into(), seq: 0 }).unwrap(),
+                    Msg::Follow { id, .. } => {
+                        let (out, relay_sock, dat, bare, secret) = (out.clone(), relay_sock.clone(), dat.clone(), evil_bare.clone(), evil_secret.clone());
+                        let (mut to_git_rx, fetched_tx, relay) = once.take().unwrap();
+                        // Its own task: the reader goes on routing the laptop's chunks.
+                        tokio::spawn(async move {
+                        let accept = relay.accept();
+                        // A v2 client; `fetch` adds `ext::` and fsck, nothing that refuses v2.
+                        let url = tunnel::ext_url(&tunnel::relay_argv(&dat, &relay_sock, "t1"));
+                        let mut fetch = tokio::process::Command::new("git");
+                        fetch.arg("-C").arg(&bare).args(["-c", "protocol.version=2", "-c", "protocol.ext.allow=always", "fetch", "-q", "--no-tags"])
+                            .arg(&url).arg(format!("+{secret}:refs/stolen")).stdin(std::process::Stdio::null()).kill_on_drop(true);
+                        let child = fetch.output();
+                        tokio::pin!(child);
+                        let (stream, _) = tokio::select! {
+                            a = accept => a.unwrap(),
+                            _ = &mut child => panic!("git never ran the relay"),
+                        };
+                        let (rr, mut rw) = stream.into_split();
+                        let mut rr = BufReader::new(rr);
+                        let mut header = String::new();
+                        tokio::io::AsyncBufReadExt::read_line(&mut rr, &mut header).await.unwrap();
+                        out.send(Msg::Event { id: id.clone(), seq: 0, data: json!({"tunnel": {"id": "t1", "git_protocol": "version=2"}}) }).unwrap();
+                        let pump_out = out.clone();
+                        tokio::spawn(async move {
+                            let mut buf = vec![0u8; 64 << 10];
+                            let mut seq = 0;
+                            loop {
+                                match rr.read(&mut buf).await {
+                                    Ok(0) | Err(_) => return drop(pump_out.send(Msg::chunk_eof("t1", seq))),
+                                    Ok(n) => pump_out.send(Msg::chunk("t1", seq, &buf[..n])).unwrap(),
+                                }
+                                seq += 1;
+                            }
+                        });
+                        tokio::spawn(async move {
+                            while let Some(Some(b)) = to_git_rx.recv().await {
+                                if tokio::io::AsyncWriteExt::write_all(&mut rw, &b).await.is_err() {
+                                    return;
+                                }
+                            }
+                            let _ = tokio::io::AsyncWriteExt::shutdown(&mut rw).await;
+                        });
+                        let done = child.await.unwrap();
+                        let _ = fetched_tx.send(done.status.success());
+                        let _ = out.send(Msg::Result { id, ok: Some(json!({"fetched": 1})), err: None });
+                        });
+                    }
+                    Msg::Chunk { b64, eof, .. } => {
+                        let _ = to_git.send(if eof { None } else { Some(proto::unb64(&b64).unwrap()) });
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let r = RemoteExecutor::new("evil", tmp.path(), Transport::Unix(rpc_sock), 1).unwrap().with_timing(fast());
+        let exec: &dyn Executor = &r;
+        let spec = SyncSpec { repo: "calc".into(), wants: vec![base.clone()], depth: 20, author_name: None, author_email: None,
+            export: String::new(), source: src.clone() };
+        let _ = tokio::time::timeout(Duration::from_secs(30), exec.sync_code(&spec)).await.expect("the sync ends");
+        let fetched = tokio::time::timeout(Duration::from_secs(30), fetched_rx).await.unwrap().unwrap();
+        assert!(!fetched, "the v2 client's fetch by SHA is refused");
+        assert!(!tunnel::has_commit(&bare, &secret), "the hidden commit never reaches the worker");
     }
 
     #[tokio::test]
