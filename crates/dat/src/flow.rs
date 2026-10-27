@@ -248,8 +248,9 @@ pub fn start_on(root: &Path, profile_name: &str, c: &Connection, issue: &Issue, 
 
 /// Rejects an unknown `--on` target before the run is enqueued.
 pub fn check_worker(profile: &profile::Profile, worker: &str) -> Result<()> {
-    anyhow::ensure!(profile.workers.contains_key(worker),
-        "unknown worker {worker}: add it under `workers:` in config/local/{}/profile.yaml", profile.name);
+    let w = profile.workers.get(worker).with_context(||
+        format!("unknown worker {worker}: add it under `workers:` in config/local/{}/profile.yaml", profile.name))?;
+    anyhow::ensure!(!w.drain, "worker {worker} is draining: it takes no new runs (`dat worker drain {worker} --undo` takes them again)");
     Ok(())
 }
 
@@ -1976,6 +1977,20 @@ mod tests {
         drop(rm);
         let e = started.join().unwrap().unwrap_err().to_string();
         assert!(e.contains("unknown worker desk"), "{e}");
+    }
+
+    #[test]
+    fn a_drained_worker_takes_no_new_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "workers:\n  desk: {ssh: mrc@desk-pc.lan, root: ~/dat-worker, drain: true}\n", "{}\n");
+        let p = profile::load(tmp.path(), "t").unwrap();
+        let e = check_worker(&p, "desk").unwrap_err().to_string();
+        assert!(e.contains("worker desk is draining") && e.contains("dat worker drain desk --undo"), "{e}");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let issue: Issue = serde_json::from_str(r#"{"key":"W-4","summary":"test"}"#).unwrap();
+        let pkg = crate::packages::Selection { id: "team".into(), version: 1, subagents: false };
+        let e = start_on(tmp.path(), "t", &conn, &issue, pkg, None, "desk").map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains("is draining"), "{e}");
     }
 
     #[tokio::test]
