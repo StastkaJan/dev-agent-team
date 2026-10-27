@@ -432,6 +432,14 @@ struct BoxFilesArgs {
     files: Vec<crate::executor::ShippedFile>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetupImageArgs {
+    image: String,
+    size: u64,
+    digest: String,
+}
+
 fn args<T: serde::de::DeserializeOwned>(op: &str, v: Value) -> Result<T> {
     serde_json::from_value(v).with_context(|| format!("{op}: bad arguments"))
 }
@@ -1047,6 +1055,7 @@ impl Daemon {
             "sync_code" => self.sync(&id, args(&op, a)?, owner.id).await?,
             "upload_pack" => self.upload_pack(&id, args(&op, a)?, owner).await?,
             "box_files" => self.box_files(&id, args(&op, a)?, owner).await?,
+            "setup_image" => self.setup_image(&id, args(&op, a)?, owner).await?,
             other => bail!("unknown op {other}"),
         })
     }
@@ -1271,43 +1280,8 @@ impl Daemon {
         super::files::check_manifest(&a.files)?;
         ensure!(super::ops::valid_id(id), "invalid tunnel id {id:?}");
         self.claim(&a.key, &owner.client).await?;
-        // A slot before any byte is asked for: at most `FILES_AT_ONCE` buffers on this worker.
-        let slot = tokio::time::timeout(FILES_WAIT, self.files_slots.clone().acquire_owned()).await
-            .map_err(|_| anyhow!("box files: {FILES_AT_ONCE} shipments at once already on this worker for {} s; try again later", FILES_WAIT.as_secs()))??;
         let total: u64 = a.files.iter().map(|f| f.size).sum();
-        let (tx, mut rx) = mpsc::channel(super::remote::TUNNEL_CAP);
-        let cleanup = TunnelCleanup { daemon: self, id: id.to_string() };
-        {
-            // Under the tunnels lock: `end_session` either sees this tunnel or ran before the check.
-            let mut tunnels = self.tunnels.lock().unwrap();
-            ensure!(self.sessions.lock().unwrap().contains_key(&owner.id), "box files: the session is gone");
-            tunnels.insert(id.to_string(), Tunnel {
-                to_local: tx, from_local: None, owner: Some(owner.id), op_session: owner.id, seq_in: SeqGate::new(0),
-                op: id.to_string(), budget: Some(total),
-            });
-        }
-        self.emit(id, json!({"files": "send"}))?;
-        // Grows with what arrives, never with what was declared; at most `total` bytes.
-        let mut data = Vec::new();
-        // Set by the first chunk: the whole transfer has `FILES_DEADLINE`, each chunk `FILES_WAIT`.
-        let mut deadline: Option<tokio::time::Instant> = None;
-        loop {
-            let wait = deadline.map_or(FILES_WAIT, |d| d.saturating_duration_since(tokio::time::Instant::now()).min(FILES_WAIT));
-            match tokio::time::timeout(wait, rx.recv()).await {
-                Err(_) if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) => {
-                    bail!("box files: only {} of {total} bytes arrived within {} s", data.len(), FILES_DEADLINE.as_secs())
-                }
-                Err(_) => bail!("box files: nothing arrived for {} s", FILES_WAIT.as_secs()),
-                Ok(None) => bail!("box files: the shipment stopped after {} of {total} bytes", data.len()),
-                Ok(Some(None)) => break,
-                Ok(Some(Some(bytes))) => {
-                    deadline.get_or_insert_with(|| tokio::time::Instant::now() + FILES_DEADLINE);
-                    ensure!((data.len() + bytes.len()) as u64 <= total, "box files: more than the manifest's {total} bytes");
-                    data.extend_from_slice(&bytes);
-                }
-            }
-        }
-        drop(cleanup); // every byte is here: later chunks find the tunnel gone
+        let (data, slot) = self.receive_upload(id, &owner, total, json!({"files": "send"}), "box files").await?;
         let turn = tokio::time::timeout(FILES_DEADLINE, self.turn(&a.key)).await
             .map_err(|_| anyhow!("box files: {} stayed busy with a gate or job for {} s", a.key, FILES_DEADLINE.as_secs()))?;
         let staging = self.staging_lock(&a.key).await;
@@ -1320,6 +1294,76 @@ impl Daemon {
             super::files::stage(&root, &key, &files, &data)
         }).await??;
         Ok(json!({"files": n, "bytes": total}))
+    }
+
+    /// Bytes a laptop ships as chunks of op `id` on `owner`'s session, at most `total`. A slot
+    /// of `FILES_AT_ONCE` comes first, so a worker buffers at most that many shipments; then
+    /// `ask` goes out as the op's event, and the chunks must come within `FILES_WAIT` each and
+    /// `FILES_DEADLINE` in all. The slot is returned, to be held until the bytes are stored.
+    async fn receive_upload(&self, id: &str, owner: &Session, total: u64, ask: Value, what: &str)
+        -> Result<(Vec<u8>, tokio::sync::OwnedSemaphorePermit)> {
+        let slot = tokio::time::timeout(FILES_WAIT, self.files_slots.clone().acquire_owned()).await
+            .map_err(|_| anyhow!("{what}: {FILES_AT_ONCE} shipments at once already on this worker for {} s; try again later", FILES_WAIT.as_secs()))??;
+        let (tx, mut rx) = mpsc::channel(super::remote::TUNNEL_CAP);
+        let cleanup = TunnelCleanup { daemon: self, id: id.to_string() };
+        {
+            // Under the tunnels lock: `end_session` either sees this tunnel or ran before the check.
+            let mut tunnels = self.tunnels.lock().unwrap();
+            ensure!(self.sessions.lock().unwrap().contains_key(&owner.id), "{what}: the session is gone");
+            tunnels.insert(id.to_string(), Tunnel {
+                to_local: tx, from_local: None, owner: Some(owner.id), op_session: owner.id, seq_in: SeqGate::new(0),
+                op: id.to_string(), budget: Some(total),
+            });
+        }
+        self.emit(id, ask)?;
+        // Grows with what arrives, never with what was declared; at most `total` bytes.
+        let mut data = Vec::new();
+        // Set by the first chunk: the whole transfer has `FILES_DEADLINE`, each chunk `FILES_WAIT`.
+        let mut deadline: Option<tokio::time::Instant> = None;
+        loop {
+            let wait = deadline.map_or(FILES_WAIT, |d| d.saturating_duration_since(tokio::time::Instant::now()).min(FILES_WAIT));
+            match tokio::time::timeout(wait, rx.recv()).await {
+                Err(_) if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) => {
+                    bail!("{what}: only {} of {total} bytes arrived within {} s", data.len(), FILES_DEADLINE.as_secs())
+                }
+                Err(_) => bail!("{what}: nothing arrived for {} s", FILES_WAIT.as_secs()),
+                Ok(None) => bail!("{what}: the shipment stopped after {} of {total} bytes", data.len()),
+                Ok(Some(None)) => break,
+                Ok(Some(Some(bytes))) => {
+                    deadline.get_or_insert_with(|| tokio::time::Instant::now() + FILES_DEADLINE);
+                    ensure!((data.len() + bytes.len()) as u64 <= total, "{what}: more than the declared {total} bytes");
+                    data.extend_from_slice(&bytes);
+                }
+            }
+        }
+        drop(cleanup); // every byte is here: later chunks find the tunnel gone
+        Ok((data, slot))
+    }
+
+    /// `dat worker setup`'s image builds (spec §9): one of dat's own four images, from a
+    /// context the laptop ships, labelled `dat.setup=<digest>` so a later setup can skip it.
+    /// The same rules as §6.2's host builds; any laptop of this worker may run it (§11a).
+    async fn setup_image(self: &Arc<Self>, id: &str, a: SetupImageArgs, owner: Session) -> Result<Value> {
+        ensure!(super::status::SETUP_IMAGES.contains(&a.image.as_str()), "setup_image: {:?} is not one of dat's images", a.image);
+        ensure!((1..=super::images::SETUP_CONTEXT_MAX).contains(&a.size),
+            "setup_image: a {} byte context; at most {} MiB", a.size, super::images::SETUP_CONTEXT_MAX >> 20);
+        ensure!(a.digest.len() == 16 && a.digest.bytes().all(|b| b.is_ascii_hexdigit()), "setup_image: bad digest");
+        ensure!(super::ops::valid_id(id), "invalid tunnel id {id:?}");
+        let docker = self.host_docker.clone().context("setup_image: this daemon has no Docker")?;
+        let (data, slot) = self.receive_upload(id, &owner, a.size, json!({"context": "send"}), "setup context").await?;
+        ensure!(super::digest(&data) == a.digest, "setup_image: the context doesn't match its digest");
+        let dir = self.root.join("data/worker/build");
+        std::fs::create_dir_all(&dir)?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let tar = tempfile::Builder::new().prefix("ctx-setup-").suffix(".tar").tempfile_in(&dir)?;
+        std::fs::write(tar.path(), &data)?;
+        drop((data, slot));
+        let emit = self.emitter(id);
+        super::images::setup_build(&docker, &self.root, &a.image, &a.digest, tar.path(), &emit).await?;
+        Ok(json!({"image": a.image, "digest": a.digest}))
     }
 
     /// Stored events from `from`, then live ones, then the result.
@@ -2249,6 +2293,40 @@ exit 0
             let text = String::from_utf8_lossy(&std::fs::read(&f).unwrap()).into_owned();
             assert!(!text.contains("CANARY") && !text.contains("EVIL") && !text.contains("A=1"), "{} holds contents", f.display());
         }
+    }
+
+    #[tokio::test]
+    async fn setup_images_are_dats_own_built_from_the_shipped_context() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        crate::worker::testing::fake_docker_path(bin.path());
+        let docker = bin.path().join("docker");
+        let _d = spawn_with_docker(tmp.path(), Arc::new(FakeExecutor), docker.to_str().unwrap()).await.unwrap();
+        let (r, w) = tokio::net::UnixStream::connect(socket_path(tmp.path())).await.unwrap().into_split();
+        let mut c = crate::worker::client::ToolConn::over("w", Box::new(r), Box::new(w), "laptop", None, Default::default()).await.unwrap();
+        let tar = Arc::new(crate::worker::setup::ustar(&[("Dockerfile", 0o644, b"FROM alpine:3.20\n".as_slice())]));
+        let digest = crate::worker::digest(&tar);
+        let ask = |image: &str, size: usize, digest: &str| json!({"image": image, "size": size, "digest": digest});
+        for (args, why) in [
+            (ask("ssp-app", tar.len(), &digest), "not one of dat's images"),
+            (ask("dat/box", 65 << 20, &digest), "at most 64 MiB"),
+            (ask("dat/box", tar.len(), "zz"), "bad digest"),
+        ] {
+            let e = c.call("setup_image", args, Some(tar.clone()), |_| {}).await.unwrap_err().to_string();
+            assert!(e.contains(why), "{e}");
+        }
+        let e = c.call("setup_image", ask("dat/box", tar.len(), "0123456789abcdef"), Some(tar.clone()), |_| {}).await.unwrap_err().to_string();
+        assert!(e.contains("doesn't match its digest"), "{e}");
+        let mut asked = false;
+        c.call("setup_image", ask("dat/box", tar.len(), &digest), Some(tar.clone()), |ev| asked |= ev["context"] == "send").await.unwrap();
+        assert!(asked);
+        let log = std::fs::read_to_string(bin.path().join("docker.log")).unwrap();
+        let build = log.lines().find(|l| l.starts_with("build ")).unwrap();
+        assert!(build.starts_with(&format!("build --builder default --progress=plain --label dat.setup={digest} --label dat.root=")), "{build}");
+        assert!(build.ends_with(" -t dat/box -") && !build.contains("--network"), "{build}");
+        let left: Vec<String> = std::fs::read_dir(tmp.path().join("data/worker/build")).unwrap().flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("ctx-")).collect();
+        assert!(left.is_empty(), "the context goes after the build: {left:?}");
     }
 
     #[tokio::test]

@@ -153,7 +153,8 @@ pub fn sweep_contexts(root: &Path) {
     let Ok(dir) = std::fs::read_dir(root.join("data/worker/build")) else { return };
     for e in dir.flatten() {
         if e.file_name().to_string_lossy().starts_with("ctx-") {
-            let _ = std::fs::remove_dir_all(e.path());
+            let p = e.path();
+            let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
         }
     }
 }
@@ -231,6 +232,78 @@ pub fn docker_build_args(image: &str, tree: &str, build_args: &BTreeMap<String, 
     }
     a.push("-".into());
     a
+}
+
+/// A setup context's size, at most: Dockerfiles, plus a dat-proxy binary.
+pub const SETUP_CONTEXT_MAX: u64 = 64 << 20;
+/// One setup image's build, at most (dat/box pulls docker:dind).
+const SETUP_BUILD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Build output lines a setup op emits, at most.
+const SETUP_LOG_LINES: usize = 4000;
+
+/// `docker build` of a setup context on stdin: §6.2's rules (default builder, no network flag,
+/// no mounts, secrets or SSH), tagged as dat's own image.
+pub fn setup_build_args(image: &str, digest: &str, root_labels: &[String]) -> Vec<String> {
+    let mut a: Vec<String> = ["build", "--builder", "default", "--progress=plain", "--label"].map(String::from).to_vec();
+    a.push(format!("dat.setup={digest}"));
+    a.extend(root_labels.iter().cloned());
+    a.extend(["-t".into(), image.into(), "-".into()]);
+    a
+}
+
+/// Bytes of one build output line an event keeps, at most; the rest of the line is dropped.
+const SETUP_LOG_LINE_BYTES: usize = 4096;
+
+/// Emits `r`'s lines as `{"log": line}`, each cut to `SETUP_LOG_LINE_BYTES`, at most
+/// `SETUP_LOG_LINES` across both streams; reads (and drops) the rest so the build never blocks.
+async fn pump(r: impl tokio::io::AsyncRead + Unpin, emit: &(dyn Fn(serde_json::Value) + Send + Sync), lines: &std::sync::atomic::AtomicUsize) {
+    use tokio::io::AsyncBufReadExt;
+    let mut r = tokio::io::BufReader::new(r);
+    let mut line = Vec::new();
+    let flush = |line: &mut Vec<u8>| {
+        if lines.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < SETUP_LOG_LINES {
+            emit(serde_json::json!({"log": String::from_utf8_lossy(line).trim_end_matches('\r')}));
+        }
+        line.clear();
+    };
+    loop {
+        let buf = match r.fill_buf().await {
+            Ok([]) | Err(_) => break,
+            Ok(b) => b,
+        };
+        let (part, end) = match buf.iter().position(|&b| b == b'\n') {
+            Some(i) => (&buf[..i], Some(i + 1)),
+            None => (buf, None),
+        };
+        line.extend_from_slice(&part[..part.len().min(SETUP_LOG_LINE_BYTES.saturating_sub(line.len()))]);
+        let used = end.unwrap_or(buf.len());
+        r.consume(used);
+        if end.is_some() {
+            flush(&mut line);
+        }
+    }
+    if !line.is_empty() {
+        flush(&mut line);
+    }
+}
+
+/// Builds setup image `image` from `tar`, each output line an event.
+pub async fn setup_build(docker: &str, root: &Path, image: &str, digest: &str, tar: &Path,
+    emit: &(dyn Fn(serde_json::Value) + Send + Sync)) -> Result<()> {
+    let mut child = tokio::process::Command::new(docker).args(setup_build_args(image, digest, &crate::runner::root_labels(root)))
+        .env_remove("DOCKER_CONTEXT").env_remove("BUILDX_BUILDER")
+        .stdin(std::fs::File::open(tar)?).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
+        .kill_on_drop(true).spawn()?;
+    let (out, err) = (child.stdout.take().context("build stdout")?, child.stderr.take().context("build stderr")?);
+    let lines = std::sync::atomic::AtomicUsize::new(0);
+    let run = async {
+        tokio::join!(pump(out, emit, &lines), pump(err, emit, &lines));
+        child.wait().await
+    };
+    let status = tokio::time::timeout(SETUP_BUILD_TIMEOUT, run).await
+        .map_err(|_| anyhow!("docker build of {image} timed out after {} min", SETUP_BUILD_TIMEOUT.as_secs() / 60))??;
+    ensure!(status.success(), "docker build of {image} failed ({status}); its output is above");
+    Ok(())
 }
 
 /// From (tag, created) of an image's labelled tags: the `dat-*` tags beyond the newest `keep`.
@@ -333,6 +406,33 @@ mod tests {
     use super::*;
     use crate::profile::PreloadImage;
     use crate::worker::testing::{git, repo_with_commits};
+
+    #[tokio::test]
+    async fn setup_build_output_is_cut_per_line() {
+        let mut out = b"one\r\n".to_vec();
+        out.extend(std::iter::repeat_n(b'x', 3 * SETUP_LOG_LINE_BYTES));
+        out.extend(b"\nlast");
+        let got = std::sync::Mutex::new(Vec::new());
+        let emit = |v: serde_json::Value| got.lock().unwrap().push(v["log"].as_str().unwrap().to_string());
+        pump(out.as_slice(), &emit, &std::sync::atomic::AtomicUsize::new(0)).await;
+        let got = got.into_inner().unwrap();
+        assert_eq!(got.len(), 3);
+        assert_eq!((got[0].as_str(), got[1].len(), got[2].as_str()), ("one", SETUP_LOG_LINE_BYTES, "last"));
+        let none = |_: serde_json::Value| panic!("over the line budget");
+        pump(b"a\nb\n".as_slice(), &none, &std::sync::atomic::AtomicUsize::new(SETUP_LOG_LINES)).await;
+    }
+
+    #[test]
+    fn a_starting_daemon_sweeps_context_files_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("data/worker/build");
+        std::fs::create_dir_all(dir.join("ctx-abc")).unwrap();
+        std::fs::write(dir.join("ctx-setup-1.tar"), b"x").unwrap();
+        std::fs::write(dir.join("dat_box.lock"), b"").unwrap();
+        sweep_contexts(tmp.path());
+        let left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(left, ["dat_box.lock"]);
+    }
 
     #[test]
     fn laptop_named_images_are_checked() {

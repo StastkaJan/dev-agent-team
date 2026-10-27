@@ -238,6 +238,14 @@ fn parse_ssh(s: &str) -> Result<(String, Option<u16>)> {
     Ok((format!("{user}@{host}"), port))
 }
 
+/// Where the transport's `dat` sits in a `command:`: the first argument named `dat` (by file
+/// name) that a later `worker` `rpc` pair follows.
+#[allow(dead_code)] // `dat worker setup` (Plan 4 Task 5) uses it
+fn command_dat(c: &[String]) -> Option<usize> {
+    (0..c.len()).find(|&i| Path::new(&c[i]).file_name().is_some_and(|f| f == "dat")
+        && c[i + 1..].windows(2).any(|p| p[0] == "worker" && p[1] == "rpc"))
+}
+
 impl Worker {
     pub fn check(&self, name: &str) -> Result<()> {
         // Names become data/workers/<name> on this machine.
@@ -271,6 +279,39 @@ impl Worker {
             Some(p) => format!("-p {p} {target}"),
             None => target,
         })
+    }
+
+    /// The `dat` the transport runs on the worker: `dat` over ssh, a `command:`'s own otherwise.
+    #[allow(dead_code)] // `dat worker setup` (Plan 4 Task 5) uses it
+    pub fn worker_dat(&self) -> Option<String> {
+        match &self.command {
+            None => Some("dat".into()),
+            Some(c) => command_dat(c).map(|i| c[i].clone()),
+        }
+    }
+
+    /// argv that runs `script` in a shell where the transport runs `dat` (setup, spec §9): ssh
+    /// with the transport's options, or a `command:`'s part before its `dat … worker rpc`. An
+    /// ssh prefix takes the script as one argument; no prefix runs `sh -c` on this machine
+    /// (loopback); any other prefix runs `sh -c` through it. `None` when a `command:` has no
+    /// such `dat`.
+    #[allow(dead_code)] // `dat worker setup` (Plan 4 Task 5) uses it
+    pub fn shell_argv(&self, script: &str) -> Option<Vec<String>> {
+        let Some(c) = &self.command else {
+            let (target, port) = parse_ssh(self.ssh.as_deref()?).ok()?;
+            let mut a: Vec<String> = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"].map(String::from).to_vec();
+            if let Some(p) = port {
+                a.extend(["-p".into(), p.to_string()]);
+            }
+            a.extend(["--".into(), target, script.into()]);
+            return Some(a);
+        };
+        let mut a = c[..command_dat(c)?].to_vec();
+        match a.first() {
+            Some(p) if Path::new(p).file_name().is_some_and(|f| f == "ssh") => a.push(script.into()),
+            _ => a.extend(["sh".into(), "-c".into(), script.into()]),
+        }
+        Some(a)
     }
 
     /// The transport (spec §4.1): ssh to `dat worker rpc` on the worker, or `command`.
@@ -650,6 +691,23 @@ pub(crate) fn test_bundle(root: &Path, local: &str, repos: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_runs_shell_commands_where_the_transport_goes() {
+        let w: Worker = serde_yaml::from_str("{ssh: 'mrc@desk:2222', root: ~/w}").unwrap();
+        assert_eq!(w.shell_argv("uname -m").unwrap(), ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-p", "2222", "--", "mrc@desk", "uname -m"]);
+        assert_eq!(w.worker_dat().as_deref(), Some("dat"));
+        let poc: Worker = serde_yaml::from_str("{root: /tmp/w, command: [ssh, -i, /k, -p, '2222', --, u@h, dat, --root, /tmp/w, worker, rpc]}").unwrap();
+        assert_eq!(poc.shell_argv("true").unwrap(), ["ssh", "-i", "/k", "-p", "2222", "--", "u@h", "true"]);
+        assert_eq!(poc.worker_dat().as_deref(), Some("dat"));
+        let lo: Worker = serde_yaml::from_str("{root: /tmp/w, command: [/x/target/debug/dat, worker, rpc, --root, /tmp/w]}").unwrap();
+        assert_eq!(lo.shell_argv("true").unwrap(), ["sh", "-c", "true"]);
+        assert_eq!(lo.worker_dat().as_deref(), Some("/x/target/debug/dat"));
+        let dx: Worker = serde_yaml::from_str("{root: /w, command: [docker, exec, -i, box, dat, worker, rpc, --root, /w]}").unwrap();
+        assert_eq!(dx.shell_argv("true").unwrap(), ["docker", "exec", "-i", "box", "sh", "-c", "true"]);
+        let odd: Worker = serde_yaml::from_str("{root: /w, command: [nc, host, '9000']}").unwrap();
+        assert!(odd.shell_argv("true").is_none() && odd.worker_dat().is_none());
+    }
 
     #[test]
     fn workers_belong_in_the_local_layer() {
