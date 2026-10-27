@@ -234,6 +234,27 @@ pub(crate) fn write_script(path: &Path, script: &str) {
     }
 }
 
+/// `git -C dir args…`; panics on failure.
+pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// A repository on `master` with `n` commits; returns HEAD.
+pub(crate) fn repo_with_commits(dir: &Path, n: usize) -> String {
+    std::fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "-q", "-b", "master"]);
+    git(dir, &["config", "user.email", "t@example.invalid"]);
+    git(dir, &["config", "user.name", "t"]);
+    for i in 0..n {
+        std::fs::write(dir.join("f"), i.to_string()).unwrap();
+        git(dir, &["add", "f"]);
+        git(dir, &["commit", "-qm", &format!("c{i}")]);
+    }
+    git(dir, &["rev-parse", "HEAD"])
+}
+
 const FAKE_DOCKER: &str = r#"#!/bin/sh
 d=$(dirname "$0")
 echo "$*" >> "$d/docker.log"

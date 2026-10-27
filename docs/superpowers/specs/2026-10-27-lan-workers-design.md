@@ -338,6 +338,15 @@ These came up while writing Plan 1 against the current code.
     `refs/dat-export/<attempt>/<sha>` refs, one per commit the worker needs, and hides everything else
     (`uploadpack.hideRefs=refs/` plus `!refs/dat-export/<attempt>`). A worker therefore can't fetch
     the laptop's other branches or history, by name or by SHA. The temporary refs are deleted afterwards.
+  - **Deviation from §5: `hideRefs` and export refs instead of `allowReachableSHA1InWant`.** The
+    laptop's upload-pack sets `uploadpack.hideRefs` and makes per-attempt export refs, so a worker can
+    fetch only the commits it was sent. All three `allow*SHA1InWant` options are passed as `false`
+    on the command line, where the repository's own config can't turn them back on. The tunnel
+    always speaks protocol v0: upload-pack never gets a `GIT_PROTOCOL` from the other side, because
+    v2's `fetch` serves any object by id, hidden or not. Each attempt's export refs are removed when
+    it ends, errors included. The worker keeps synced commits reachable as `refs/dat-sync/<sha>`.
+    Fetch-back goes into `refs/dat-incoming/<key>` and moves to `refs/dat/run/<key>` only after the
+    connectivity check.
   - Fetch-back runs with `fetch.fsckObjects=true`.
   - The tunnel speaks protocol v0, because git doesn't pass `GIT_PROTOCOL` to `ext::` commands.
 - **Shared Docker on the loopback e2e.** One machine means one Docker. The laptop's reaper never

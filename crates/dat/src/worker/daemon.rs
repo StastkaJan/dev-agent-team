@@ -6,8 +6,9 @@
 //! Everything an op gets from a laptop is checked here before the executor sees it.
 
 use super::ops::{Meta, OpResult, OpStore, Status};
-use super::proto::{self, Line, Msg, LINE_MAX};
-use crate::executor::{Executor, GateKind, GateSpec, GitOp, JobSpec, LocalExecutor, WorktreeSpec};
+use super::proto::{self, Line, Msg, SeqGate, LINE_MAX};
+use super::tunnel;
+use crate::executor::{Executor, GateKind, GateSpec, GitOp, JobSpec, LocalExecutor, SyncSpec, WorktreeSpec};
 use crate::profile::Boxes;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use dat_core::stream::Signal;
@@ -59,6 +60,43 @@ struct Live {
     task: AbortHandle,
 }
 
+/// One git tunnel end on this worker: a relay socket (the worker's fetch) or upload-pack
+/// (the laptop's fetch-back).
+pub(crate) struct Tunnel {
+    /// Bytes for the local end; `None` closes its input.
+    to_local: mpsc::Sender<Option<Vec<u8>>>,
+    /// The local end's output, pumped to the session that sends this tunnel's first chunk.
+    from_local: Option<Box<dyn AsyncRead + Send + Unpin>>,
+    owner: Option<u64>,
+    /// The session that started the tunnel's op: the tunnel dies with it, owner or not, and
+    /// only it may send the tunnel's chunks.
+    op_session: u64,
+    seq_in: SeqGate,
+}
+
+#[derive(Deserialize)]
+struct UploadArgs {
+    repo: String,
+    branch: String,
+    /// Ignored: the tunnel speaks protocol v0 (see `tunnel`).
+    #[serde(default)]
+    #[allow(dead_code)]
+    git_protocol: String,
+}
+
+/// Removes a tunnel (and its pending relay) when its op ends, however it ends.
+struct TunnelCleanup<'a> {
+    daemon: &'a Daemon,
+    id: String,
+}
+
+impl Drop for TunnelCleanup<'_> {
+    fn drop(&mut self) {
+        self.daemon.relays.lock().unwrap().remove(&self.id);
+        self.daemon.tunnels.lock().unwrap().remove(&self.id);
+    }
+}
+
 pub struct Daemon {
     pub root: PathBuf,
     name: String,
@@ -67,6 +105,9 @@ pub struct Daemon {
     /// `dat` binary git runs as the tunnel relay (code sync).
     relay_exe: PathBuf,
     live: Mutex<HashMap<String, Live>>,
+    pub(crate) tunnels: Mutex<HashMap<String, Tunnel>>,
+    /// Tunnel id → (the `sync_code` op whose git fetch will run the relay, its session).
+    pub(crate) relays: Mutex<HashMap<String, (String, u64)>>,
     /// Session id → its reader and writer tasks.
     sessions: Mutex<HashMap<u64, Vec<AbortHandle>>>,
     next_session: AtomicU64,
@@ -140,7 +181,8 @@ async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: Path
     std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))?;
     let daemon = Arc::new(Daemon {
         root: root.to_path_buf(), name: name.into(), exec, ops, relay_exe,
-        live: Mutex::new(HashMap::new()), sessions: Mutex::new(HashMap::new()), next_session: AtomicU64::new(1),
+        live: Mutex::new(HashMap::new()), tunnels: Mutex::new(HashMap::new()), relays: Mutex::new(HashMap::new()),
+        sessions: Mutex::new(HashMap::new()), next_session: AtomicU64::new(1),
         worktrees, owners_lock: tokio::sync::Mutex::new(()), turns: Mutex::new(HashMap::new()),
         jobs_lock: Mutex::new(()),
     });
@@ -349,6 +391,9 @@ impl Daemon {
         if let Some(tasks) = self.sessions.lock().unwrap().remove(&id) {
             tasks.iter().for_each(AbortHandle::abort); // the writer goes with the reader
         }
+        // Tunnels never outlive their connection: both gits fail, the laptop starts a new op.
+        self.relays.lock().unwrap().retain(|_, (_, s)| *s != id);
+        self.tunnels.lock().unwrap().retain(|_, t| t.owner != Some(id) && t.op_session != id);
     }
 
     async fn session(self: Arc<Self>, sid: u64, stream: UnixStream) -> Result<()> {
@@ -375,6 +420,7 @@ impl Daemon {
                 }
                 self.rpc_loop(sid, client, r, w).await
             }
+            Msg::Relay { id, git_protocol } => self.relay_session(id, git_protocol, r, w),
             other => bail!("expected hello, got {other:?}"),
         }
     }
@@ -456,6 +502,7 @@ impl Daemon {
                 }
             }
             Msg::Ping(n) => me.send(Msg::Pong(n)).await,
+            Msg::Chunk { id, seq, b64, eof } => self.chunk_in(me, &id, seq, &b64, eof).await,
             other => me.send(Msg::Error(format!("unexpected message {other:?}"))).await,
         }
     }
@@ -712,6 +759,8 @@ impl Daemon {
                 }
                 serde_json::to_value(reaped)?
             }
+            "sync_code" => self.sync(&id, args(&op, a)?, owner.id).await?,
+            "upload_pack" => self.upload_pack(&id, args(&op, a)?, owner).await?,
             other => bail!("unknown op {other}"),
         })
     }
@@ -736,6 +785,121 @@ impl Daemon {
         let secret = spec.token.1.clone();
         let mut sink = |line: &str, _: &Signal| emit(json!({"line": crate::runner::redact(line, &secret)}));
         Ok(serde_json::to_value(self.exec.agent_job(spec, id, &mut sink).await?)?)
+    }
+
+    /// A relay process git started for a `sync_code` fetch: register its tunnel and tell the
+    /// laptop, which starts upload-pack and sends the first chunk. Each relay id is good once.
+    fn relay_session(&self, id: String, git_protocol: String, r: BufReader<OwnedReadHalf>, w: OwnedWriteHalf) -> Result<()> {
+        let (op, op_session) = self.relays.lock().unwrap().remove(&id).with_context(|| format!("relay for unknown tunnel {id:?}"))?;
+        let (tx, rx) = mpsc::channel(super::remote::TUNNEL_CAP);
+        {
+            // Under the tunnels lock: `end_session` either sees this tunnel or ran before the check.
+            let mut tunnels = self.tunnels.lock().unwrap();
+            ensure!(self.sessions.lock().unwrap().contains_key(&op_session), "tunnel {id}: its session is gone");
+            tunnels.insert(id.clone(), Tunnel { to_local: tx, from_local: Some(Box::new(r)), owner: None, op_session, seq_in: SeqGate::new(0) });
+        }
+        tokio::spawn(tunnel::pump_in(rx, w));
+        self.emit(&op, json!({"tunnel": {"id": id, "git_protocol": git_protocol}}))
+    }
+
+    /// A bad chunk fails its tunnel (and so the git using it), never the session.
+    fn drop_tunnel(&self, id: &str, why: &str) {
+        self.tunnels.lock().unwrap().remove(id);
+        eprintln!("worker daemon: tunnel {id} dropped: {why}");
+    }
+
+    async fn chunk_in(&self, me: &Session, id: &str, seq: u64, b64: &str, eof: bool) {
+        let data = if eof {
+            None
+        } else {
+            match proto::unb64(b64) {
+                Ok(d) => Some(d),
+                Err(e) => return self.drop_tunnel(id, &format!("{e:#}")),
+            }
+        };
+        let found = {
+            let mut tunnels = self.tunnels.lock().unwrap();
+            // Another session's tunnel is no tunnel to this one.
+            match tunnels.get_mut(id).filter(|t| t.op_session == me.id) {
+                None => None,
+                Some(t) => {
+                    let fresh = t.seq_in.accept(seq);
+                    if let Ok(true) = fresh {
+                        if let Some(r) = t.from_local.take() {
+                            t.owner = Some(me.id);
+                            tokio::spawn(tunnel::pump_out(id.to_string(), r, me.tx.clone()));
+                        }
+                    }
+                    Some((fresh, t.to_local.clone()))
+                }
+            }
+        };
+        match found {
+            None if !eof => me.send(Msg::chunk_eof(id, 0)).await, // gone: stop the laptop's end
+            None | Some((Ok(false), _)) => {}
+            // Waits while the local end is behind: backpressure, through the socket, to the laptop.
+            Some((Ok(true), tx)) => {
+                let _ = tx.send(data).await;
+            }
+            Some((Err(e), _)) => self.drop_tunnel(id, &format!("{e:#}")),
+        }
+    }
+
+    /// Laptop → worker (spec §5): fetch the wanted commits into the bare repo, by the export
+    /// refs the laptop made for this attempt, through a tunnel to its upload-pack. Shallow at
+    /// `depth` the first time; later fetches send only what git negotiates as missing.
+    /// `refs/dat-sync/<sha>` keeps each synced commit reachable.
+    async fn sync(&self, op: &str, spec: SyncSpec, session: u64) -> Result<Value> {
+        ensure!(spec.depth >= 1, "sync: depth must be at least 1");
+        ensure!(super::ops::valid_id(&spec.export), "sync: invalid export id {:?}", spec.export);
+        for w in &spec.wants {
+            commit_id(w)?;
+        }
+        let bare = LocalExecutor::new(&self.root, Default::default()).bare_repo(&spec.repo)?;
+        tunnel::init_bare(&bare)?;
+        // Commits made here carry the laptop user's identity, as local runs do (spec §11a).
+        for (key, value) in [("user.name", &spec.author_name), ("user.email", &spec.author_email)] {
+            if let Some(v) = value {
+                tunnel::set_config(&bare, key, v)?;
+            }
+        }
+        let missing: Vec<&String> = spec.wants.iter().filter(|w| !tunnel::has_commit(&bare, w)).collect();
+        if missing.is_empty() {
+            return Ok(json!({"fetched": 0}));
+        }
+        let tid = format!("{op}-t");
+        ensure!(super::ops::valid_id(&tid), "sync: op id {op:?} is too long for a tunnel id");
+        let _cleanup = TunnelCleanup { daemon: self, id: tid.clone() };
+        self.relays.lock().unwrap().insert(tid.clone(), (op.to_string(), session));
+        let url = tunnel::ext_url(&tunnel::relay_argv(&self.relay_exe, &socket_path(&self.root), &tid));
+        let refspecs: Vec<String> = missing.iter().map(|w| format!("+refs/dat-export/{}/{w}:refs/dat-sync/{w}", spec.export)).collect();
+        tunnel::fetch(&bare, &url, &refspecs, Some(spec.depth)).await?;
+        for w in &missing {
+            ensure!(tunnel::has_commit(&bare, w), "sync: {w} still missing after the fetch");
+        }
+        Ok(json!({"fetched": missing.len()}))
+    }
+
+    /// Worker → laptop: upload-pack on the bare repo, showing only the run's branch; its
+    /// stdio is tunnel `id` of the session that started the op.
+    async fn upload_pack(&self, id: &str, a: UploadArgs, owner: Session) -> Result<Value> {
+        let bare = LocalExecutor::new(&self.root, Default::default()).bare_repo(&a.repo)?;
+        ensure!(bare.join("HEAD").is_file(), "repository {} was never synced to this worker", a.repo);
+        crate::git::check_branch(&a.branch)?;
+        ensure!(super::ops::valid_id(id), "invalid tunnel id {id:?}");
+        let mut child = tunnel::upload_pack_cmd(&bare, &format!("refs/heads/{}", a.branch)).spawn().context("git upload-pack")?;
+        let (tx, rx) = mpsc::channel(super::remote::TUNNEL_CAP);
+        let _cleanup = TunnelCleanup { daemon: self, id: id.to_string() };
+        self.tunnels.lock().unwrap().insert(id.to_string(), Tunnel {
+            to_local: tx, from_local: None, owner: Some(owner.id), op_session: owner.id, seq_in: SeqGate::new(0),
+        });
+        tokio::spawn(tunnel::pump_in(rx, child.stdin.take().context("upload-pack stdin")?));
+        let pump = tokio::spawn(tunnel::pump_out(id.to_string(), child.stdout.take().context("upload-pack stdout")?, owner.tx.clone()));
+        let status = child.wait().await;
+        let _ = pump.await;
+        let status = status?;
+        ensure!(status.success(), "git upload-pack exited with {status}");
+        Ok(Value::Null)
     }
 
     /// Stored events from `from`, then live ones, then the result.
@@ -1105,6 +1269,44 @@ mod tests {
         let t = std::time::Instant::now();
         assert_eq!(c.recv().await, None);
         assert!(t.elapsed() >= HELLO_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn tunnels_take_chunks_from_their_own_session_only_and_die_with_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let sock = socket_path(tmp.path());
+        let mut a = Client::hello_as(&sock, "laptop-a").await;
+        let mut b = Client::hello_as(&sock, "laptop-b").await;
+        let sa = 1u64; // sessions are numbered in connection order: `a` is the first
+        let (tx, mut rx) = mpsc::channel(4);
+        d.daemon.tunnels.lock().unwrap().insert("t1".into(), Tunnel { to_local: tx, from_local: None, owner: Some(sa), op_session: sa, seq_in: SeqGate::new(0) });
+        b.send(&Msg::chunk("t1", 0, b"evil")).await;
+        assert_eq!(b.recv().await, Some(Msg::chunk_eof("t1", 0)), "another session's tunnel is unknown to it");
+        assert!(rx.try_recv().is_err());
+        a.send(&Msg::chunk("t1", 0, b"ok")).await;
+        assert_eq!(tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap(), Some(Some(b"ok".to_vec())));
+        // A bad chunk fails the tunnel, not the session.
+        a.send(&Msg::Chunk { id: "t1".into(), seq: 1, b64: "!!".into(), eof: false }).await;
+        a.send(&Msg::Ping(1)).await;
+        assert_eq!(a.recv().await, Some(Msg::Pong(1)));
+        assert!(!d.daemon.tunnels.lock().unwrap().contains_key("t1"));
+        // Relay ids are good once, and only while their session lives.
+        let (tx, _rx) = mpsc::channel(4);
+        d.daemon.tunnels.lock().unwrap().insert("t2".into(), Tunnel { to_local: tx, from_local: None, owner: None, op_session: sa, seq_in: SeqGate::new(0) });
+        d.daemon.relays.lock().unwrap().insert("t3".into(), ("op".into(), sa));
+        drop(a);
+        for _ in 0..100 {
+            if d.daemon.tunnels.lock().unwrap().is_empty() && d.daemon.relays.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(d.daemon.tunnels.lock().unwrap().is_empty(), "the tunnel died with its session");
+        assert!(d.daemon.relays.lock().unwrap().is_empty(), "and so did its pending relay");
+        let mut relay = Client::connect(&sock).await;
+        relay.send(&Msg::Relay { id: "t3".into(), git_protocol: String::new() }).await;
+        assert_eq!(relay.recv().await, None, "an unknown relay is hung up on");
     }
 
     #[tokio::test]

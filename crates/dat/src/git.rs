@@ -377,6 +377,29 @@ fn branch_ok(name: &str, cwd: Option<&Path>) -> bool {
         && cmd.arg("check-ref-format").arg(format!("refs/heads/{name}")).output().is_ok_and(|o| o.status.success())
 }
 
+/// Ref names dat makes itself: full, under `refs/`, never an option.
+fn check_own_ref(name: &str) -> Result<()> {
+    ensure!(name.starts_with("refs/") && !name.contains("@{"), "invalid ref name {name:?}");
+    Ok(())
+}
+
+pub fn update_ref(dir: &Path, name: &str, target: &str) -> Result<()> {
+    check_own_ref(name)?;
+    ensure!(valid_sha(target), "{target:?} is not a commit id");
+    git(dir, &["update-ref", name, target]).map(drop)
+}
+
+pub fn delete_ref(dir: &Path, name: &str) -> Result<()> {
+    check_own_ref(name)?;
+    git(dir, &["update-ref", "-d", name]).map(drop)
+}
+
+/// Every object reachable from `sha` is present (spec §5: before `synced_sha` moves).
+pub fn fsck_connectivity(dir: &Path, sha: &str) -> Result<()> {
+    ensure!(valid_sha(sha), "{sha:?} is not a commit id");
+    git(dir, &["fsck", "--connectivity-only", "--no-dangling", sha]).map(drop)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

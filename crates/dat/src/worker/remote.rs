@@ -6,6 +6,7 @@
 //! bounded, and a write that stalls or a silent worker ends the connection.
 
 use super::proto::{self, Line, Msg, SeqGate, LINE_MAX};
+use super::tunnel;
 use super::{VersionMismatch, WorkerLost, WorkerRestarted};
 use crate::executor::{BoxFut, Executor, FetchSpec, GateKind, GateSpec, GitOp, GitOut, JobSpec, LineSink, Reaped, SyncSpec, WorktreeSpec};
 use crate::gates::GateResult;
@@ -249,6 +250,14 @@ impl Conn {
         }
         self.tunnels.lock().unwrap().remove(id);
         let _ = self.tx.try_send(Msg::Cancel { id: id.into() });
+    }
+
+    /// Forgets tunnel `id`: its local end's input closes, and chunks still queued for it go.
+    pub(crate) fn close_tunnel(&self, id: &str) {
+        if let Some(f) = self.fwds.lock().unwrap().remove(id) {
+            f.task.abort();
+        }
+        self.tunnels.lock().unwrap().remove(id);
     }
 
     fn is_dead(&self) -> bool {
@@ -767,6 +776,105 @@ impl RemoteExecutor {
         }).await?;
         Ok(serde_json::from_value(out)?)
     }
+
+    /// Runs `git fetch` in the laptop's source through a tunnel to the worker's upload-pack of
+    /// the run branch. One connection: a tunnel never resumes.
+    pub(crate) async fn fetch_via(&self, spec: &FetchSpec, refspecs: &[String]) -> Result<()> {
+        crate::git::check_branch(&spec.branch)?;
+        let tmp = tempfile::Builder::new().prefix("dat-tunnel-").tempdir()?;
+        let sock = tmp.path().join("t.sock");
+        let listener = tokio::net::UnixListener::bind(&sock)?;
+        let id = runner::random_key()?;
+        let url = tunnel::ext_url(&tunnel::relay_argv(&self.relay_exe, &sock, &id));
+        let fetch = tunnel::fetch(&spec.source, &url, refspecs, None);
+        let serve = self.serve_fetch_back(listener, &id, spec);
+        tokio::pin!(fetch, serve);
+        // A git that fails first drops `serve`: its tunnel closes and its op is cancelled.
+        // A `serve` that fails first closes the relay's socket, and git fails soon after.
+        let mut fetched = None;
+        let served = tokio::select! {
+            s = &mut serve => s,
+            f = &mut fetch => {
+                f?;
+                fetched = Some(Ok(()));
+                (&mut serve).await
+            }
+        };
+        let fetched = match fetched {
+            Some(f) => f,
+            None => fetch.await,
+        };
+        served?;
+        fetched
+    }
+
+    /// The laptop's end of one fetch-back tunnel: the relay git started on `listener`, and
+    /// the worker's `upload_pack` op (tunnel id = op id) to its result.
+    async fn serve_fetch_back(&self, listener: tokio::net::UnixListener, id: &str, spec: &FetchSpec) -> Result<()> {
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(60), listener.accept()).await
+            .map_err(|_| anyhow::anyhow!("git did not start the relay"))??;
+        drop(listener);
+        let (r, w) = stream.into_split();
+        let mut r = BufReader::new(r);
+        let header = match tokio::time::timeout(Duration::from_secs(30), proto::read_line_capped(&mut r, LINE_MAX)).await
+            .map_err(|_| anyhow::anyhow!("relay: no header"))?? {
+            Line::Text(l) => l,
+            other => bail!("relay: no header ({other:?})"),
+        };
+        let Msg::Relay { id: got, git_protocol } = proto::decode(&header)? else { bail!("relay: unexpected header {header:?}") };
+        ensure!(got == id, "relay for tunnel {got:?}, expected {id}");
+        let conn = self.conn().await?;
+        let Ok(_follow) = conn.follows.acquire().await else { bail!("lost the worker connection during fetch-back") };
+        let (tx, rx) = mpsc::channel(TUNNEL_CAP);
+        conn.tunnels.lock().unwrap().insert(id.to_string(), tx);
+        // Not one of `local`'s tasks: it delivers what the worker sent after the op's result.
+        tokio::spawn(tunnel::pump_in(rx, w));
+        let mut local = LocalTunnel { conn: conn.clone(), id: id.to_string(), tasks: vec![] };
+        let mut sub = conn.subscribe(id);
+        // Armed before the start goes out: the op may run even if no `started` comes back.
+        let mut cancel = CancelGuard { exec: self, id, armed: true };
+        let args = json!({"repo": spec.repo, "branch": spec.branch, "git_protocol": git_protocol});
+        let started = conn.start_op(id, "upload_pack", &args).await.context("lost the worker connection")?;
+        if let Msg::Started { status, .. } = &started {
+            if let Some(e) = status.strip_prefix("error: ") {
+                cancel.armed = false;
+                bail!("worker {}: upload_pack: {e}", self.name);
+            }
+        }
+        local.tasks.push(tokio::spawn(tunnel::pump_out(id.to_string(), r, conn.sender())).abort_handle());
+        ensure!(conn.send(Msg::Follow { id: id.to_string(), from_seq: 0 }).await, "lost the worker connection during fetch-back");
+        loop {
+            match sub.recv().await {
+                Some(Msg::Result { err: Some(e), .. }) if e.starts_with("follow refused") => bail!("worker {}: {e}", self.name),
+                Some(Msg::Result { err: Some(e), .. }) => {
+                    cancel.armed = false;
+                    return Err(remote_error(&self.name, &e));
+                }
+                Some(Msg::Result { .. }) => {
+                    cancel.armed = false;
+                    return Ok(());
+                }
+                Some(_) => {}
+                None => bail!("worker {}: lost the connection during fetch-back", self.name),
+            }
+        }
+    }
+
+    /// The run branch into `refs/dat-incoming/<key>`; after the connectivity check it becomes
+    /// `refs/dat/run/<key>` (spec §11a). The refspec is ours, so the worker can't move any other
+    /// ref here, and the incoming ref goes on every path out.
+    async fn fetch_once(&self, spec: &FetchSpec) -> Result<String> {
+        let incoming = format!("refs/dat-incoming/{}", spec.key);
+        let _incoming = DeleteRef(&spec.source, incoming.clone());
+        let _ = crate::git::delete_ref(&spec.source, &incoming); // a crashed attempt's
+        let refspecs = [format!("+refs/heads/{}:{incoming}", spec.branch)];
+        self.fetch_via(spec, &refspecs).await?;
+        let sha = crate::git::rev_parse(&spec.source, &format!("{incoming}^{{commit}}"))?;
+        ensure!(crate::git::valid_sha(&sha), "fetch-back: {sha:?} is not a commit id");
+        crate::git::fsck_connectivity(&spec.source, &sha)?;
+        crate::git::update_ref(&spec.source, &format!("refs/dat/run/{}", spec.key), &sha)?;
+        Ok(sha)
+    }
 }
 
 fn forward_box(sink: &crate::stack::Sink, data: &Value) {
@@ -775,17 +883,123 @@ fn forward_box(sink: &crate::stack::Sink, data: &Value) {
     }
 }
 
+/// One tunnel's local end on this machine. Dropped, it closes the tunnel and stops its
+/// tasks (and so the process they hold: upload-pack, or the relay's socket).
+struct LocalTunnel {
+    conn: Arc<Conn>,
+    id: String,
+    tasks: Vec<tokio::task::AbortHandle>,
+}
+
+impl Drop for LocalTunnel {
+    fn drop(&mut self) {
+        self.tasks.iter().for_each(tokio::task::AbortHandle::abort);
+        self.conn.close_tunnel(&self.id);
+        self.conn.unsubscribe(&self.id);
+    }
+}
+
+/// Serves one tunnel of a worker's fetch from this machine: upload-pack on `git_dir`, showing
+/// only the refs under `show`, in protocol v0 whatever the worker asks for.
+fn serve_upload_pack(conn: &Arc<Conn>, id: &str, git_dir: &Path, show: &str) -> Result<LocalTunnel> {
+    ensure!(super::ops::valid_id(id), "invalid tunnel id {id:?}");
+    let mut child = tunnel::upload_pack_cmd(git_dir, show).spawn().context("git upload-pack")?;
+    let (tx, rx) = mpsc::channel(TUNNEL_CAP);
+    {
+        let mut tunnels = conn.tunnels.lock().unwrap();
+        ensure!(!tunnels.contains_key(id), "tunnel {id} is open already");
+        tunnels.insert(id.to_string(), tx);
+    }
+    let mut local = LocalTunnel { conn: conn.clone(), id: id.to_string(), tasks: vec![] };
+    let stdin = child.stdin.take().context("upload-pack stdin")?;
+    let stdout = child.stdout.take().context("upload-pack stdout")?;
+    local.tasks.push(tokio::spawn(tunnel::pump_in(rx, stdin)).abort_handle());
+    let (c, tid) = (conn.clone(), id.to_string());
+    // Owns the child: aborting it kills upload-pack (`kill_on_drop`).
+    local.tasks.push(tokio::spawn(async move {
+        tunnel::pump_out(tid, stdout, c.sender()).await;
+        let _ = child.wait().await;
+    }).abort_handle());
+    Ok(local)
+}
+
+/// Deletes a ref of the laptop's checkout when dropped.
+struct DeleteRef<'a>(&'a Path, String);
+
+impl Drop for DeleteRef<'_> {
+    fn drop(&mut self) {
+        let _ = crate::git::delete_ref(self.0, &self.1);
+    }
+}
+
 impl Executor for RemoteExecutor {
     fn worker(&self) -> Option<&str> {
         Some(&self.name)
     }
 
-    fn sync_code<'a>(&'a self, _spec: &'a SyncSpec) -> BoxFut<'a, ()> {
-        Box::pin(async move { bail!("worker {}: code sync is not available yet", self.name) })
+    fn sync_code<'a>(&'a self, spec: &'a SyncSpec) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            for w in &spec.wants {
+                ensure!(crate::git::valid_sha(w), "{w:?} is not a commit id");
+            }
+            let git_dir = crate::git::common_dir(&spec.source)?;
+            let mut last = None;
+            let mut stale: Option<String> = None;
+            // A dropped transfer is retried as a new op: git discards partial packs (spec §5)
+            // and a tunnel never outlives its connection.
+            for _ in 0..3 {
+                if let Some(old) = stale.take() {
+                    let _ = self.cancel(&old).await;
+                }
+                let op = runner::random_key()?;
+                let mut attempt = spec.clone();
+                attempt.export = runner::random_key()?;
+                // Made before the refs: they go however this attempt ends.
+                let _exports = tunnel::Unexport::new(&git_dir, &attempt.export);
+                tunnel::export(&git_dir, &attempt.export, &attempt.wants)?;
+                let show = format!("refs/dat-export/{}/", attempt.export);
+                let args = serde_json::to_value(&attempt)?;
+                let mut served: Option<LocalTunnel> = None;
+                let r = self.call_once(&op, "sync_code", &args, |conn, data| {
+                    if let Some(t) = data.get("tunnel") {
+                        // The daemon's relay ids are good once: one tunnel per attempt.
+                        ensure!(served.is_none(), "worker {}: a second tunnel in one code sync", self.name);
+                        served = Some(serve_upload_pack(conn, t["id"].as_str().unwrap_or_default(), &git_dir, &show)?);
+                    }
+                    Ok(())
+                }).await;
+                drop(served); // upload-pack goes before its exports
+                match r {
+                    Ok(_) => return Ok(()),
+                    Err(e) if !crate::worker::settled_err(&e) => return Err(e),
+                    Err(e) => {
+                        eprintln!("worker {}: code sync failed, retrying: {e:#}", self.name);
+                        stale = Some(op);
+                        last = Some(e);
+                    }
+                }
+            }
+            Err(last.expect("three attempts").context(format!("worker {}: code sync failed three times", self.name)))
+        })
     }
 
-    fn fetch_commits<'a>(&'a self, _spec: &'a FetchSpec) -> BoxFut<'a, Option<String>> {
-        Box::pin(async move { bail!("worker {}: fetch-back is not available yet", self.name) })
+    fn fetch_commits<'a>(&'a self, spec: &'a FetchSpec) -> BoxFut<'a, Option<String>> {
+        Box::pin(async move {
+            crate::git::check_branch(&spec.branch)?;
+            crate::stack::check_key(&spec.key)?;
+            let mut last = None;
+            for _ in 0..3 {
+                match self.fetch_once(spec).await {
+                    Ok(sha) => return Ok(Some(sha)),
+                    Err(e) if !crate::worker::settled_err(&e) => return Err(e),
+                    Err(e) => {
+                        eprintln!("worker {}: fetch-back failed, retrying: {e:#}", self.name);
+                        last = Some(e);
+                    }
+                }
+            }
+            Err(last.expect("three attempts").context(format!("worker {}: fetch-back failed three times", self.name)))
+        })
     }
 
     fn prepare_worktree<'a>(&'a self, spec: &'a WorktreeSpec) -> BoxFut<'a, PathBuf> {
@@ -1440,5 +1654,86 @@ mod tests {
         }
         assert!(!alive(&second), "the pipe dies with the connection");
         assert!(!worker.path().join("data/worker/daemon.pid").exists(), "the in-process daemon served every pipe");
+    }
+
+    #[tokio::test]
+    async fn code_syncs_to_the_worker_and_only_the_run_branch_comes_back() {
+        use crate::executor::LocalExecutor;
+        use crate::worker::testing::{git, repo_with_commits, test_dat_exe};
+        use crate::worker::tunnel;
+        let dat = test_dat_exe();
+        let (laptop, worker) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let src = laptop.path().join("src");
+        let base = repo_with_commits(&src, 25);
+        git(&src, &["branch", "other"]);
+        let local = LocalExecutor { root: worker.path().to_path_buf(), boxes: Default::default(), owned_only: true };
+        let _d = daemon::spawn(worker.path(), "w", Arc::new(local), dat.clone()).await.unwrap();
+        let r = RemoteExecutor::new("w", laptop.path(), Transport::Unix(socket_path(worker.path())), 1).unwrap()
+            .with_timing(fast()).with_relay_exe(dat);
+        let exec: &dyn Executor = &r;
+        let sync = |want: &str| SyncSpec { repo: "calc".into(), wants: vec![want.into()], depth: 20,
+            author_name: Some("Laptop User".into()), author_email: Some("me@example.invalid".into()), export: String::new(), source: src.clone() };
+
+        exec.sync_code(&sync(&base)).await.unwrap();
+        let bare = worker.path().join("data/repos/remote/calc.git");
+        assert!(tunnel::has_commit(&bare, &base));
+        assert_eq!(git(&bare, &["rev-list", "--count", &base]), "20", "the first fetch is shallow");
+        assert_eq!(git(&bare, &["for-each-ref", "--format=%(refname)", "refs/heads"]), "", "no laptop branches on the worker");
+        assert_eq!(git(&src, &["for-each-ref", "refs/dat-export"]), "", "the laptop's exports are gone");
+        exec.sync_code(&sync(&base)).await.unwrap(); // already there: nothing travels
+        std::fs::write(src.join("f"), "next").unwrap();
+        git(&src, &["commit", "-qam", "next"]);
+        let next = git(&src, &["rev-parse", "HEAD"]);
+        exec.sync_code(&sync(&next)).await.unwrap();
+        assert!(tunnel::has_commit(&bare, &next));
+
+        let wt = exec.prepare_worktree(&WorktreeSpec { key: "K-1".into(), repo_name: "calc".into(), branch: "dat-K-1".into(),
+            start: next.clone(), source: None }).await.unwrap();
+        assert_eq!(wt, worker.path().join("data/worktrees/K-1"));
+        std::fs::write(wt.join("agent.txt"), "work").unwrap();
+        let c = exec.commit_all(&wt, "wip(lead): work").await.unwrap().unwrap();
+        assert_eq!(git(&wt, &["log", "-1", "--format=%an <%ae>"]), "Laptop User <me@example.invalid>", "the laptop's identity");
+        git(&bare, &["branch", "stray", &c]);
+
+        let back = FetchSpec { repo: "calc".into(), key: "K-1".into(), branch: "dat-K-1".into(), source: src.clone() };
+        assert_eq!(exec.fetch_commits(&back).await.unwrap().as_deref(), Some(c.as_str()));
+        assert_eq!(git(&src, &["rev-parse", "refs/dat/run/K-1"]), c);
+        let refs = git(&src, &["for-each-ref", "--format=%(refname)"]);
+        assert!(!refs.contains("stray") && !refs.contains("dat-incoming"), "{refs}");
+        // Even a wildcard refspec sees only the run branch: the worker hides the rest.
+        r.fetch_via(&back, &["+refs/heads/*:refs/x/*".to_string()]).await.unwrap();
+        assert_eq!(git(&src, &["for-each-ref", "--format=%(refname)", "refs/x"]), "refs/x/dat-K-1");
+        // A failed fetch-back moves no ref.
+        let missing = FetchSpec { branch: "no-such-branch".into(), ..back.clone() };
+        assert!(exec.fetch_commits(&missing).await.is_err());
+        assert_eq!(git(&src, &["rev-parse", "refs/dat/run/K-1"]), c);
+        assert!(!git(&src, &["for-each-ref", "--format=%(refname)"]).contains("dat-incoming"));
+        // Bad names never reach git.
+        for bad in [FetchSpec { key: "../K".into(), ..back.clone() }, FetchSpec { branch: "-x".into(), ..back.clone() },
+            FetchSpec { branch: "a@{1}".into(), ..back.clone() }] {
+            assert!(exec.fetch_commits(&bad).await.is_err());
+        }
+        let d = &_d.daemon;
+        assert!(d.tunnels.lock().unwrap().is_empty() && d.relays.lock().unwrap().is_empty(), "no tunnel outlives its op");
+    }
+
+    #[tokio::test]
+    async fn a_failed_sync_leaves_no_exports_behind() {
+        use crate::worker::testing::{git, repo_with_commits};
+        let (laptop, _worker, d, r) = pair().await; // its relay exe doesn't exist: every fetch fails
+        let src = laptop.path().join("src");
+        let base = repo_with_commits(&src, 2);
+        let exec: &dyn Executor = &r;
+        for repo in ["calc", "../escape"] {
+            let spec = SyncSpec { repo: repo.into(), wants: vec![base.clone()], depth: 20, author_name: None, author_email: None,
+                export: String::new(), source: src.clone() };
+            let e = exec.sync_code(&spec).await.unwrap_err();
+            assert!(format!("{e:#}").contains("failed three times"), "{e:#}");
+            assert_eq!(git(&src, &["for-each-ref", "refs/dat-export"]), "", "{repo}: exports are removed on errors too");
+        }
+        assert!(d.daemon.tunnels.lock().unwrap().is_empty() && d.daemon.relays.lock().unwrap().is_empty());
+        let bad = SyncSpec { repo: "calc".into(), wants: vec!["HEAD".into()], depth: 20, author_name: None, author_email: None,
+            export: String::new(), source: src.clone() };
+        assert!(exec.sync_code(&bad).await.is_err(), "wants are commit ids");
     }
 }

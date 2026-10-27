@@ -8,6 +8,7 @@ pub mod pipe;
 pub(crate) mod testing;
 pub mod proto;
 pub mod remote;
+pub mod tunnel;
 
 /// Result text of ops the daemon failed at startup; the laptop maps it to `WorkerRestarted`.
 pub const RESTARTED: &str = "WorkerRestarted: the worker's dat daemon restarted while this op ran";
