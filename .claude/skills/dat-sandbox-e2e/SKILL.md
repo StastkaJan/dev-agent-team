@@ -102,3 +102,29 @@ git add . && git commit -q -m "chore: sandbox repo" && cd -
    serve with `--model haiku`. Expect a `box_up` event once the first gate runs, and `box_down`
    (box gone from `dat stack ls`) when the run reaches `CI_WAIT`.
 For the full aym check run `scripts/box-acceptance.sh`.
+
+## LAN worker loopback
+Checks that an issue-track run works on a worker (spec 2026-10-27-lan-workers-design.md §10),
+with a second dat root on this machine instead of SSH. Needs everything the Stack box section
+needs, plus `setsid`, `flock` and `python3`. Costs a few Haiku jobs.
+1. `DAT_WORKER_E2E=1 scripts/worker-loopback-e2e.sh` (without the variable it only prints
+   `skipped`). Both roots are temporary: a laptop root `/tmp/dat-laptop.*` (links to this
+   checkout's bundle and `.env`, a clone of `data/sandbox/calcstack`, its own `data/state.db`)
+   and a worker root `/tmp/dat-worker.*`. The laptop's `config/local/e2e/profile.yaml` has a
+   `loop` worker with `command: [target/debug/dat, --root <worker root>, worker, rpc]`. This
+   checkout's DB, config and the app's `dat serve` are not touched; no need to stop it.
+2. During the lead's job it kills the pipe (`<laptop>/data/workers/loop/rpc.pid`) and expects
+   the job to go on, then kills the daemon (`<worker root>/data/worker/daemon.pid`) and expects
+   `job_finished` with `error: worker restarted` and a rerun of the same job id.
+3. Pass: the run reaches `CI_WAIT` or later, `box_up` was logged, `refs/dat/run/<key>` and
+   `e2e-<key>` in the laptop's calcstack clone equal `ctx.synced_sha`, transcripts on both roots
+   match (one line of difference is tolerated at a kill), no token is on the worker's disk, and
+   the worker reaps the box. At exit it removes both roots, every container labelled with their
+   `dat.root-id`, the run's box network and a new `dat-boxcache-calcstack-*` volume, and prints
+   the leftover check.
+4. `KEEP=1` keeps both roots (logs: `<laptop>/data/e2e-worker.log`,
+   `<worker root>/data/worker/daemon.log`) and the lock holder; clean up by hand afterwards.
+Gotchas: one Docker serves all roots, so both temp roots link `data/proxy` to this checkout's
+(the single `dat-proxy` mounts `data/proxy/allow` from here). A `dat serve` built before
+`dat.root-id` reaps every managed box on the Docker host every minute; the script holds this
+checkout's `data/boxes/<key>.lock` for the run so such a serve skips the box.
