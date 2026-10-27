@@ -202,3 +202,25 @@ Docker host's addresses with `ip` in a short-lived `dat/egress` container on the
 so the worker itself needs no iproute2. The canary is not in `backend/log`: the app's `command.sh`
 chowns and chmods that dir recursively, which a read-only file breaks. The script holds this
 checkout's `data/boxes/<key>.lock`, as the loopback does, against an older serve's reaper.
+
+## LAN worker setup acceptance
+
+`DAT_WORKER_SETUP=1 scripts/worker-setup-acceptance.sh`: `dat worker check`, `setup` (twice) and
+`status` against the `dat-poc-worker` container over its `command:` ssh transport
+(127.0.0.1:2222, `/tmp/dat-poc/id_poc`, root `/tmp/dat-poc-worker`); `dat stack ls` and
+`dat doctor` must list worker `poc`. It then screenshots Settings → Workers through a mocked
+bridge fed with that JSON (`/tmp/pw/workers-accept-shot.mjs`, scratch, with `playwright-core`
+in `/tmp/pw`; Chromium from `$CHROME`, `~/.cache/ms-playwright` or `/usr/bin/chromium-browser`;
+see plan `2026-10-27-lan-workers-4-app-cli.md`, Task 8). No Claude quota. Output and PNGs:
+`/tmp/dat-worker-setup/`.
+
+Two modes, because the container shares this machine's Docker (and a running `dat serve` uses
+`dat/box`, `dat/egress`, `dat/proxy` and `dat/agent-base`):
+- **check** (the default): both setups run with `--images check`, so nothing is built. An
+  out-of-date image is a `warn` step; no step may fail, no build log may appear and the second
+  run must not copy dat. The script records the four image ids first and fails if any changed.
+- **build** (`DAT_WORKER_SETUP_BUILD=1` as well): the first setup builds what is missing or out
+  of date, which retags those four names here too (the previous images stay by id); the second
+  must find every image "up to date" with no build log, and `status` must show a label on each.
+
+It stops the worker daemon only if this run started it.
