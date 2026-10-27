@@ -1,6 +1,6 @@
 # MCP gateway: agents use MCP servers without holding credentials
 
-Status: draft for review, 2026-10-26 (revised after adversarial review, §13). Related: #6
+Status: draft for review, 2026-10-26 (revised after two adversarial reviews, §13). Related: #6
 (remote workers) for the relay seam (§9).
 
 ## 1. Goal
@@ -37,15 +37,15 @@ Non-goals for v1:
 | Where the gateway runs | **Centrally, on the main host.** Remote workers reach it through a relay (§9). Secrets live in one place. MCP traffic is small next to the Anthropic API traffic `dat-proxy` already relays. The gateway is a policy choke point by design. |
 | Upstream transport | Remote streamable HTTP only in v1. stdio is a follow-up. |
 | Endpoint layout | **One endpoint per upstream server**: `http://dat-mcp:8080/<server>`. Tool names stay `mcp__<server>__<tool>`, and failures stay isolated per server. |
-| Listeners | **Two.** The agent listener (`:8080`) serves only MCP for agents, authenticated by a per-job `mcp_key`. The host listener (`:8781`, published on `127.0.0.1` only) serves prefetch, health, reload and the OAuth hand-off, authenticated by a host token. A credential for one listener is rejected on the other (§4.2). |
+| Listeners | **Two.** The agent listener (`:8080`) serves only MCP for agents, authenticated by a per-job `mcp_key`. The host listener (`:8781`, published on `127.0.0.1` only) serves prefetch, health, reload and the OAuth hand-off, authenticated by a host token. A credential for one listener is rejected on the other. The tokens are the control, not interface binding (§4.2). |
 | Agent credential | A **separate per-job `mcp_key`**, not the `proxy_key`. It's passed by env and expanded in the MCP header, so it never appears in argv (§5.2). |
 | Prefetch path | **Through the gateway**, as one host-listener call per query set. Upstream credentials, connections, limits and audit exist only in the gateway, and dat needs no MCP client. |
 | Where upstreams are defined | `profiles/<p>/mcp.yaml`, overridable in `config/local/<p>/mcp.yaml`, the same layering as `repos.yaml`. |
-| Secrets | Static tokens in `<root>/.env`, read through the existing `config::secrets()`. OAuth tokens in `data/mcp/oauth/<server>.json` (0600). **The gateway is the only writer** of the OAuth files (§8). |
+| Secrets | Static tokens in `<root>/.env`, read through the existing `config::secrets()`. dat copies the ones the gateway needs into `data/mcp/etc/secrets.json` (0600), never into container env. OAuth tokens in `data/mcp/oauth/<server>.json` (0600). **The gateway is the only writer** of the OAuth files (§8). |
 | OAuth UX | `dat mcp login <server>` on the CLI, and a button in the app that runs the same code. PKCE with a loopback redirect. The operator confirms and pins the discovered origins. The gateway refreshes tokens. |
 | Grants | Files, like the proxy allowlists: `data/mcp/grants/<mcp_key>.json`. A control API for remote workers comes later behind the same trait (§9). |
 | Tool enforcement | **The gateway is the only enforcement point.** `--tools` doesn't filter MCP tools (§5.3), and under `bypassPermissions` the `--allowedTools` rules don't restrict anything. |
-| Gateway or upstream unhealthy | **Wait, like quota.** A `WaitingMcp` state, retried each tick, with one deduplicated inbox item per server and no escalation per issue (§7). |
+| Gateway or upstream unhealthy | **v1: the job fails before it starts and escalates normally**, plus one deduplicated inbox item per server (§7). No issue-track role uses MCP in v1. A waiting state (`WaitingMcp`) is designed together with the scheduled flow, its real consumer (§12). |
 
 ## 3. Configuration
 
@@ -129,13 +129,17 @@ against the merged `mcp.yaml` of the active profile and fails with the role name
 
 Limits are applied before the upstream call, in this order:
 
-1. **Type check.** A limited arg with the wrong type, or a time value the declared `unit`
-   can't parse, is **rejected** with a tool error naming the expected format. Examples: the
-   string `"2000"` for an integer, or `now-24h` for `ns`. The gateway doesn't guess.
+1. **Type check.** The arg's JSON type comes from the tool's `inputSchema`. Loki tools,
+   for example, often take nanoseconds as strings. The value format comes from `unit`. A
+   limited arg with the wrong type, or a time value the declared `unit` can't parse, is
+   **rejected** with a tool error naming the expected format. Examples: `"abc"` for an
+   integer, or `now-24h` for `ns`. The gateway doesn't guess.
 2. **Defaults.**
    - A missing limited arg is injected with its `default`.
-   - A missing `end` becomes now.
-   - A missing `start` becomes `end - default`.
+   - Neither `start` nor `end` given: `end` = now and `start` = `end - default`.
+   - Only `end` given: `start` = `end - default`.
+   - Only `start` given: `end` = `min(start + max, now)`. The agent gets the window it asked
+     for, starting where it asked.
 
    The upstream's own defaults therefore never apply to a limited arg.
 3. **Clamp.**
@@ -165,10 +169,13 @@ Results are capped on the **whole serialized result**, not just the text:
 - Rust, like `crates/proxy`. It uses `rmcp` for the streamable-HTTP server toward agents and
   the streamable-HTTP client toward upstreams.
 - `images/mcp/Dockerfile` follows `images/proxy/Dockerfile` (`debian:bookworm-slim`, which
-  includes `getent` for the DNS check). `dat doctor` checks that the image exists.
+  includes `getent` for the DNS check), **plus `ca-certificates`**. The proxy only tunnels
+  bytes, but the gateway terminates TLS to upstreams. An optional `ca_file` in `mcp.yaml`
+  adds a CA for LAN upstreams; it's copied into `data/mcp/etc/`. `dat doctor` checks that
+  the image exists.
 - Small modules:
-  - `config` reads the resolved server config, which dat writes as `data/mcp/gateway.json`
-    with no secret values;
+  - `config` reads `etc/gateway.json` (the resolved server config, no secret values) and
+    `etc/secrets.json` at boot and on every `/reload`;
   - `grants` holds the `GrantStore` trait, with a file implementation;
   - `limits` holds the pure functions type-check, defaults, clamp, cap and redact;
   - `upstream` keeps one client session per server, fetches `tools/list` once per session,
@@ -180,51 +187,46 @@ Results are capped on the **whole serialized result**, not just the text:
 ### 4.2 Container and listeners
 
 ```
-docker create --name dat-mcp --restart unless-stopped --read-only --cap-drop ALL
+docker run -d --name dat-mcp --restart unless-stopped --read-only --cap-drop ALL
   --security-opt no-new-privileges --memory 512m --cpus 1
   --user <host uid>:<host gid>                # owns data/mcp/*; umask 077 in the binary
-  --label dat.mcp.env=<hash of image id + secret VALUES from .env>
+  --label dat.mcp.image=<image id>
   --network dat-mcp-out                       # normal bridge: upstream traffic
   -p 127.0.0.1:8781:8781                      # host listener
-  -e DAT_MCP_HOST_TOKEN -e MCP_LOKI_TOKEN …   # values via process env, never in argv
-  -v data/mcp/gateway.json:/etc/dat-mcp/gateway.json:ro
+  -v data/mcp/etc:/etc/dat-mcp:ro             # gateway.json, secrets.json, host.token, ca files
   -v data/mcp/grants:/grants:ro
   -v data/mcp/oauth:/oauth:rw                 # gateway is the only writer
   -v data/mcp/audit:/audit:rw
   dat/mcp
 docker network connect --alias dat-mcp dat-agents dat-mcp
-docker start dat-mcp                          # both networks exist before the listeners bind
 ```
 
-- **Agent listener `:8080`.**
-  - It binds to the container's address on `dat-agents`, which the gateway resolves at
-    startup.
-  - It serves only `POST /<server>`, and accepts only a `Bearer <mcp_key>` that has a
-    grant file.
-  - The host token is rejected here.
-- **Host listener `:8781`.**
-  - It binds to the container's address on `dat-mcp-out`. Agents can't route there, because
-    `dat-agents` is `--internal`.
-  - Every request needs `Bearer <host token>`. The token is in `data/mcp/host.token`
-    (0600), created by dat and given to the gateway by env.
-  - Agent keys are rejected here.
-  - Endpoints:
+- **No secret is in container env or labels.** `docker inspect` shows nothing sensitive.
+- **The `etc` directory is mounted, not single files.** dat writes each file atomically (a
+  temp file in the same directory, then rename), and the gateway sees the new file on
+  `/reload`. A single-file bind mount would keep the old inode.
+- **Both listeners bind to `0.0.0.0`. The tokens are the control:**
+  - **Agent listener `:8080`.** It serves only `POST /<server>` and accepts only a
+    `Bearer <mcp_key>` that has a grant file. The host token is rejected here.
+  - **Host listener `:8781`.** Every request needs `Bearer <host token>`. The token is in
+    `etc/host.token` (0600) and is created by dat. Agent keys are rejected here. Endpoints:
     - `GET /healthz`
     - `POST /prefetch/<set>` with body `{ job, role }`
     - `POST /reload`
     - `PUT /oauth/<server>` (§8)
 
-  So a leaked agent key is useless on the host port, and the host token never reaches an
-  agent.
-- **`runner::ensure_gateway(root)`** is serialized by a process-wide lock, because jobs run
-  concurrently (`flow.rs`, the `max_jobs` semaphore).
-  1. Writes `gateway.json`, then calls `POST /reload`. Config changes never restart the
-     gateway.
-  2. Creates the container if it's missing or not running.
-  3. Recreates it only when the `dat.mcp.env` label differs (a new image or a changed secret
-     value) **and no grant files exist**, meaning no MCP job is running. Otherwise it records
-     a `mcp_restart_pending` event and tries again on the next call. `dat mcp status` shows
-     it.
+  An agent that reaches `:8781` (over `dat-agents`) holds no token for it. A leaked agent
+  key is useless on the host port. The host token never reaches an agent.
+- **`runner::ensure_gateway(root)`** is serialized across processes with `flock` on
+  `data/mcp/.lock`. `dat serve`, `dat run`, `dat mcp login` and the app are separate
+  processes. Steps:
+  1. If the container is missing or stopped, create or start it. A name conflict from a
+     concurrent `docker run` counts as success.
+  2. Write `etc/*` atomically, then `POST /reload`. Config and secret changes never restart
+     the gateway.
+  3. Recreate the container only when `dat.mcp.image` differs from the current `dat/mcp`
+     image ID **and no unexpired grant exists**. Otherwise record `mcp_restart_pending`, which
+     `dat mcp status` shows, and try again on the next call.
   4. The DNS check from `ensure_network` (`getent`, then restart on failure) follows the
      same idle-only rule.
 
@@ -249,8 +251,8 @@ docker start dat-mcp                          # both networks exist before the l
 - `runner.rs`: new args for MCP roles (§5.2). `ContainerCleanup` also deletes the grant.
 - CLI: `dat mcp login <server>` and `dat mcp status` (health, login state, pending
   restart, last error). The app's login button calls the same `login` code.
-- `flow.rs`: an `McpUnavailable` error mapped to a `WaitingMcp` state, the same way
-  `NoQuota` maps to `WaitingQuota` (§7).
+- `flow.rs`: none in v1 beyond the deduplicating `inbox_add` variant (§7). An
+  `McpUnavailable` error takes the existing escalation path.
 
 ## 5. Job flow
 
@@ -258,13 +260,24 @@ docker start dat-mcp                          # both networks exist before the l
 job needs mcp/prefetch? ──no──► unchanged
         │ yes
         ▼
-ensure_gateway ─► health(): required servers ok? ──no──► Err(McpUnavailable) → WaitingMcp
+ensure_gateway ─► health(): required servers ok? ──no──► Err(McpUnavailable) → escalation
         │ yes
         ▼
-prefetch: POST /prefetch/<set> ─► input.json.mcp_prefetch
+prefetch: POST /prefetch/<set> ─► input merged ─► runner::job_dir writes input.json
         ▼
-write grant <mcp_key>.json ─► docker run … --mcp-config … ─► cleanup: rm grant
+per attempt: new mcp_key, write grant ─► docker run … --mcp-config … ─► cleanup: rm grant
 ```
+
+**Validation at job start.** `load_agents` stays profile-independent. A role's `mcp:` and
+`prefetch:` references are checked against the active profile's `mcp.yaml` when its job
+starts. A failure escalates with the role name. `dat doctor` runs the same check for every
+role up front. A role that references a server the profile lacks never stops `serve` from
+starting.
+
+**Retries.** `input.json` is written once, before the credential and transient retry loop
+in `flow.rs`. So prefetch runs once per job, before `runner::job_dir`. Each attempt in the
+retry loop gets a fresh `mcp_key` and grant. `expires` is computed when the attempt starts,
+after any backoff sleep, and `mcp_max_calls` counts per attempt.
 
 ### 5.1 Prefetch
 
@@ -281,8 +294,8 @@ write grant <mcp_key>.json ─► docker run … --mcp-config … ─► cleanup
 
 - A single failed entry doesn't fail the job. The role prompt says what to do with a
   missing snapshot (`log_checker`: report a monitoring gap).
-- If a server needed by the set is unhealthy, the step goes to `WaitingMcp` like any other
-  required server.
+- If a server needed by the set is unhealthy, the job fails before it starts, the same as
+  for any other required server (§7).
 
 ### 5.2 Agent container args
 
@@ -334,8 +347,9 @@ From the Claude Code docs (CLI reference, permissions, MCP and env-var pages, ch
   cleanup never ran.
 - **No reaper in dat.** The gateway treats an expired grant as absent. `/grants` is
   read-only for the gateway, so it doesn't delete the file. dat deletes grants at job
-  cleanup, and `recover()` deletes every grant file at startup, the same way it removes
-  stale `dat.job` containers.
+  cleanup, and `recover()` (in `flow.rs`) deletes **only expired** grant files. A concurrent
+  `dat run` job's grant survives a `serve` restart. This is new code: `recover()` doesn't
+  sweep proxy allowlists today.
 
 ## 6. Gateway request handling
 
@@ -362,11 +376,13 @@ Agent listener, per request to `POST /<server>`:
    1. check the grant and the tool;
    2. check `max_calls`;
    3. apply the limits (§3.3);
-   4. call the upstream with credentials and `timeout_secs`;
+   4. call the upstream with credentials and `timeout_secs`. **Only `name` and `arguments`
+      are forwarded.** Agent-supplied headers, `_meta` and `progressToken` are dropped;
    5. cap the result (§3.3);
    6. **redact** every known secret value from the result and error text. That covers
-      bearer tokens and OAuth access and refresh tokens, each in raw, base64 and
-      URL-encoded form;
+      bearer tokens, OAuth access and refresh tokens, the DCR `client_secret` and the host
+      token, each in raw, base64 and URL-encoded form, plus `base64(user:token)` for Basic
+      auth;
    7. write the audit line.
 
    **The audit line is written for every outcome**, including `denied`, `budget`,
@@ -383,8 +399,12 @@ afterwards. The job view reads it from there.
  "args":{…after limits…},"notes":["limit 2000→500"],"status":"ok","bytes":65536,"truncated":true,"ms":840}
 ```
 
-Calls with no grant go to `audit/_unknown.jsonl`, at most one line per key per minute.
-Audit lines never contain request headers or secret values.
+Calls with no grant go to `audit/_unknown.jsonl`, with a global rate limit of 60 lines a
+minute. That's a single counter, so there's no per-key map for an agent spraying keys to
+grow. Audit lines never contain request headers or secret values.
+
+**Retention:** v1 doesn't prune `data/mcp/audit/`. Pruning follows whatever later prunes
+`data/jobs`.
 
 ## 7. Failure behaviour
 
@@ -394,9 +414,9 @@ without telling the model, so a transport error would leave the agent confused.
 
 | Situation | Agent sees | Host side |
 |---|---|---|
-| Gateway or a required upstream unhealthy at job start | — (job not started) | `ensure_gateway` starts the gateway if needed. If `health()` still fails, the step returns `McpUnavailable`. The issue goes to **`WaitingMcp`** and is retried each tick, like `WaitingQuota`. There's one global inbox item, `mcp_down` for that server. |
+| Gateway or a required upstream unhealthy at job start | — (job not started) | `ensure_gateway` starts the gateway if needed. If `health()` still fails, the step returns `McpUnavailable`, which takes the existing escalation path. There's also one global inbox item, `mcp_down` for that server. |
 | Upstream unreachable or 5xx during a job | `dat-mcp: upstream 'loki' unavailable (timeout). Retry at most once; otherwise report the monitoring gap in your output.` | audit `status: upstream_error` |
-| OAuth refresh failed | `dat-mcp: authorization for 'aym' expired; the operator has been notified.` | health shows `needs_login`. There's one global inbox item, `mcp_login` for that server ("re-authorize aym: `dat mcp login aym`"). Jobs needing aym wait in `WaitingMcp`. |
+| OAuth refresh failed | `dat-mcp: authorization for 'aym' expired; the operator has been notified.` | health shows `needs_login`. There's one global inbox item, `mcp_login` for that server ("re-authorize aym: `dat mcp login aym`"). New jobs needing aym fail before they start (row 1). |
 | `max_calls` reached | `dat-mcp: call budget for this job (40) used up. Finish with what you have.` | audit `status: budget` |
 | Grant expired or deleted mid-job | `dat-mcp: this job's MCP access has ended.` | audit `status: no_grant` |
 | Limited arg unparseable | `dat-mcp: 'end' must be unix nanoseconds (got "now-24h").` | audit `status: rejected` |
@@ -406,7 +426,12 @@ without telling the model, so a transport error would leave the agent confused.
 - `inbox_add` gets a deduplicating variant. Its key is `mcp:<server>` (the existing
   `team_id` column). It adds nothing when an open item with the same key and kind exists.
 - dat closes the item when `health()` next reports the server ok.
-- Waiting issues resume on their next tick.
+
+**Health is cached in the gateway.**
+- The gateway probes each upstream in the background, every 60 s and after any failed
+  call. `/healthz` returns that cached state and never probes upstreams on demand.
+- dat calls `health()` before MCP jobs. While any `mcp_*` inbox item is open, the `serve`
+  tick also calls it, at most once a minute, so the item closes without waiting for a job.
 
 ## 8. OAuth
 
@@ -457,9 +482,11 @@ This spec doesn't build the remote path, but it must not block it:
 - **No upstream secret in agent containers.**
   - An agent holds only its `mcp_key`. It's passed by env and absent from argv, and it's
     valid only on the agent listener, for its grant, until the job ends.
+  - Accepted risk: a role with Bash can read the key from its env and echo it into its
+    output. That gains nothing beyond the job's own grant, and the key dies with the job.
   - A compromised agent container can call only its granted read tools, within limits and
     the call budget.
-  - It can't reach the host listener: that's on another network and needs another token.
+  - It can't use the host listener, which needs the host token.
 - **Untrusted results.**
   - Log lines, tool descriptions and inputSchema property descriptions are
     prompt-injection vectors.
@@ -476,13 +503,13 @@ This spec doesn't build the remote path, but it must not block it:
     Pinning them is a follow-up (§12).
 - **Gateway surface.**
   - The host listener is published on loopback only and requires the host token.
-  - The agent listener sits only on `dat-agents`.
+  - The agent listener is reachable from `dat-agents` (and `dat-mcp-out`), and only accepts per-job keys.
   - Outbound traffic goes only to configured and pinned origins, with no cross-origin
     redirects.
   - The container is read-only, runs as the host user and has no capabilities.
   - Secrets are redacted from everything returned, in raw and encoded forms.
 - **Residual risk.** A local process running as the host user can read `.env`,
-  `data/mcp/host.token` and the OAuth files directly. That's the existing trust boundary
+  `data/mcp/etc/` and the OAuth files directly. That's the existing trust boundary
   for `.env` (ARCHITECTURE.md §9).
 - **ARCHITECTURE.md §9** gets a line: "MCP upstream credentials exist only in the dat-mcp
   gateway; agents get a per-job key bound to a tool grant."
@@ -494,36 +521,47 @@ This spec doesn't build the remote path, but it must not block it:
   - `NO_PROXY=dat-mcp` is honoured for MCP HTTP. If it isn't, the request reaches
     `dat-proxy`, which answers 405 to anything but CONNECT. The fallback is to drop
     `HTTP_PROXY`/`http_proxy` for MCP roles, since the gateway URL is plain HTTP.
-  - `${DAT_MCP_KEY}` is expanded in an `http` server's `headers`.
+  - `${DAT_MCP_KEY}` is expanded in an `http` server's `headers`. Also check whether
+    names that look like credentials really expand to empty, which isn't quoted from the
+    docs.
   - How Claude Code reacts to HTTP 401 (does it try OAuth?), 5xx, and a stateless server
     with no `Mcp-Session-Id`.
   - `system/init` `mcp_servers` shows a failed status when the gateway is down. dat logs it
     as a warning event.
   - Behaviour at `MAX_MCP_OUTPUT_TOKENS`, to confirm the `max_result_bytes` default.
-  - The CLI's per-request timeout (at least 60 s) against the upstream `timeout_secs`. The
-    gateway must answer first.
+  - The CLI's per-request timeout (believed to be at least 60 s; unverified) against the
+    upstream `timeout_secs`. The gateway must answer first.
+  - Claude Code's behaviour when `tools/list` is empty, and whether it ever lists tools
+    again without `listChanged`.
   - `--strict-mcp-config` plus `--setting-sources user` loads no other MCP config.
   - Whether deny rules apply under `bypassPermissions`. This is informational only; it
     doesn't change §5.3.
-  - The publish `127.0.0.1:8781` reaches a listener bound to the container's `dat-mcp-out`
-    address, and that listener can't be reached from `dat-agents`. If it can, the host token
-    remains the control.
+  - The publish `127.0.0.1:8781` works on a container with two networks, on the
+    installed Docker version (26+ has gateway priority). Record whether `:8781` is reachable
+    from `dat-agents`. The host token is the control either way.
+  - Atomic rename into the mounted `etc/` directory is seen by the gateway on `/reload`.
+  - Two processes running `ensure_gateway` at once end with one container.
+  - TLS from inside the gateway image to a public upstream, and to a LAN upstream with
+    `ca_file`.
   - `rmcp` (pinned version) supports a stateless JSON-response server and the HTTP client
     the design needs. If it doesn't, plan the gaps.
 - **Unit (pure):**
   - `docker_args` with and without `mcp`: the key is not in argv, `--strict-mcp-config` and
     `NO_PROXY` are present;
-  - the gateway `docker run` args: `--user`, the loopback-only publish, no secret values in
-    argv;
+  - the gateway `docker run` args: `--user`, the loopback-only publish, no secret in argv,
+    env or labels;
   - grant JSON;
-  - limits: type rejection, default injection, a missing start or end, a one-sided range,
-    `start > end`, each `unit`, numeric clamp;
+  - limits: type rejection against `inputSchema`, default injection, start only (keeps the
+    requested window), end only, `start > end`, each `unit`, numeric clamp;
   - result capping with text only, text plus `structuredContent`, `structuredContent` only,
     image parts and embedded resources;
   - redaction in raw, base64 and URL-encoded forms;
   - `mcp.yaml` and `agents.yaml` validation (unknown server or tool, a `write` tool without
     the flag, a missing `.env` key);
-  - the recreate decision (env label changed, with and without existing grants).
+  - the recreate decision: image changed, with an unexpired grant, with only expired
+    grants;
+  - `recover()` deletes expired grants only;
+  - job-start validation of `mcp:` against a profile without that server.
 - **Integration (`crates/mcp-gateway/tests`):** an in-test fake upstream on `rmcp`, in two
   variants:
   - static bearer;
@@ -538,17 +576,20 @@ This spec doesn't build the remote path, but it must not block it:
   - an expired grant, and a grant deleted mid-session;
   - an agent key on the host listener;
   - the host token on the agent listener;
-  - the host listener unreachable from a container on `dat-agents`.
+  - a container on `dat-agents` with no host token gets 401 on every host-listener endpoint.
 
-  Also: an origin not in the config or pins is refused, and a cross-origin redirect is
-  refused.
+  Also:
+  - an origin not in the config or pins is refused, and a cross-origin redirect is refused;
+  - an agent `_meta` or header isn't forwarded upstream;
+  - `/reload` with changed secrets takes effect without a restart.
 - **dat-side integration:**
-  - two concurrent `ensure_gateway` calls create one container;
-  - an env change while a grant exists defers the recreate;
-  - `McpUnavailable` leads to `WaitingMcp` and resumes on health, with one deduplicated
-    inbox item.
-- **e2e (`dat-sandbox-e2e`, Haiku):** a `log_checker` run against a fake Loki-style
-  upstream whose canned logs contain an injection line. Required results:
+  - two concurrent `ensure_gateway` calls from two processes create one container;
+  - an image change while a grant exists defers the recreate;
+  - `McpUnavailable` escalates, with one deduplicated inbox item per server that closes on
+    the next healthy check.
+- **e2e: `dat run --role log_checker`** (Haiku), against a fake Loki-style upstream whose
+  canned logs contain an injection line. `dat-sandbox-e2e` only drives the issue and PR
+  tracks, and no issue-track role uses MCP in v1. Required results:
   - `input.json` contains `mcp_prefetch`;
   - the output validates against the findings-only schema;
   - every audit line for the job is `ok` or `denied`;
@@ -561,13 +602,14 @@ This spec doesn't build the remote path, but it must not block it:
     confirmation;
   - one granted read call from an agent job;
   - token refresh after expiry;
-  - after revoking the token upstream, `needs_login`, the inbox item, and a job waiting in
-    `WaitingMcp`.
+  - after revoking the token upstream, `needs_login`, the inbox item, and a new job
+    failing before it starts.
 
 ## 12. Follow-ups (separate specs)
 
 - **Scheduled `log_checker` flow.** A cron-like trigger in `serve` and the role prompt and
-  schema. Findings above a severity threshold become a tracker issue, deduplicated against
+  schema. It also designs the MCP-outage waiting state (`WaitingMcp` or the scheduled flow's
+  equivalent). Findings above a severity threshold become a tracker issue, deduplicated against
   open ones; findings below it go to a digest.
 - **stdio upstreams**, either as children of the gateway or as one container per server.
 - **Worker relay and control API** (#6, §9).
@@ -596,7 +638,24 @@ Resolved after the adversarial review (2026-10-26):
 - `structuredContent`, non-text parts and `outputSchema` are handled (§3.3, §6).
 - Expired grants get tool errors, not 401 (§6.1).
 - Limits have explicit type, default, one-sided-range and unit rules (§3.3).
-- Health failures go to `WaitingMcp` with deduplicated global inbox items. There's no
-  reaper; grants are swept by `expires` and `recover()` (§5.4, §7).
+- Health failures get deduplicated global inbox items. There's no reaper; grants are
+  swept by `expires` and `recover()` (§5.4, §7).
 - Cut from v1: `dat mcp call`, the `worker` field (added with #6), configurable
   concurrency, and the tool-list TTL cache.
+
+Resolved after the second review (2026-10-27):
+- Config and secrets live in a mounted `etc/` directory and are re-read on `/reload`.
+  Nothing secret is in container env or labels, and only an image change recreates the
+  gateway (§4.2).
+- `ensure_gateway` uses `flock` across processes, and `recover()` deletes only expired
+  grants (§4.2, §5.4).
+- `WaitingMcp` is deferred to the scheduled flow. v1 escalates (§2, §7).
+- Health is cached in the gateway (§7).
+- Role references are validated at job start, not in `load_agents` (§5).
+- The gateway image has a CA bundle and an optional extra CA (§4.1).
+- Listeners bind to `0.0.0.0`, and tokens are the control (§4.2).
+- Start-only ranges keep the requested window, and arg types come from `inputSchema` (§3.3).
+- Only `name` and `arguments` are forwarded. The redaction set is broader, and the
+  unknown-key audit has a global rate limit (§6).
+- Prefetch runs once per job, and each attempt gets its own key, `expires` and budget (§5).
+- Audit retention is stated (§6). The agent reading its own key is an accepted risk (§10).
