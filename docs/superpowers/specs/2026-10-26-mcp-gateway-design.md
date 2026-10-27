@@ -213,7 +213,7 @@ docker network connect --alias dat-mcp dat-agents dat-mcp
     - `GET /healthz`
     - `POST /prefetch/<set>` with body `{ job, role }`
     - `POST /reload`
-    - `PUT /oauth/<server>` (§8)
+    - `POST /oauth/<server>/start` and `POST /oauth/<server>/finish` (§8)
 
   An agent that reaches `:8781` (over `dat-agents`) holds no token for it. A leaked agent
   key is useless on the host port. The host token never reaches an agent.
@@ -435,22 +435,31 @@ without telling the model, so a transport error would leave the agent confused.
 
 ## 8. OAuth
 
-`dat mcp login <server>` runs on the host, and the app button calls the same code:
+`dat mcp login <server>` runs on the host, and the app button calls the same code. All OAuth
+client code lives in the gateway, which is also the only writer of the token file. dat only
+relays (a design choice from planning: `rmcp`'s OAuth client uses `reqwest` 0.13, while dat
+stays on 0.12 with no MCP dependencies).
 
-1. Discovery: the protected-resource metadata of the server URL, then the
-   authorization-server metadata.
-2. **Origin pinning.** dat shows the discovered origins of the authorization server, the
-   token endpoint and the registration endpoint. Each one is usually different from the MCP
-   URL. The operator confirms them: `y/N` in the CLI, a dialog in the app. The confirmed
-   origins are stored with the tokens, and they're the only extra origins the gateway may
-   dial for this server. The token endpoint is called without following redirects.
-3. Client: the configured `client_id`, or else dynamic client registration.
-4. PKCE authorization-code flow with a loopback redirect
-   `http://127.0.0.1:<random port>/cb`. dat opens the browser and prints the URL.
-5. dat sends the result (tokens, registration, pinned origins) to the gateway:
-   `PUT /oauth/<server>` on the host listener. **The gateway is the only writer** of
-   `data/mcp/oauth/<server>.json`. It writes atomically (a temp file in the same directory,
-   then rename) and replaces its in-memory state.
+1. dat picks a loopback port and calls `POST /oauth/<server>/start` with
+   `redirect_uri = http://127.0.0.1:<port>/cb`. The gateway:
+   - runs discovery (the protected-resource metadata, then the authorization-server
+     metadata);
+   - registers a client by dynamic client registration, or uses the configured `client_id`;
+   - returns the authorize URL (PKCE) and the origins of the authorization, token and
+     registration endpoints.
+2. **Origin pinning.** dat shows the origins. Each one is usually different from the MCP URL.
+   The operator confirms them: `y/N` in the CLI, a dialog in the app.
+3. dat opens the browser, prints the URL, and serves the loopback callback once.
+4. dat calls `POST /oauth/<server>/finish` with the code, the state and the confirmed origins.
+   The gateway:
+   - refuses if they differ from what it discovered;
+   - exchanges the code;
+   - writes `data/mcp/oauth/<server>.json` atomically (a temp file in the same directory,
+     then rename), with the metadata, client, tokens and pinned origins;
+   - reloads.
+
+   The pinned origins are the only extra origins the gateway may dial for this server, and
+   it doesn't follow redirects.
 
 The gateway refreshes access tokens before they expire. It serializes refreshes per server,
 and when the server rotates refresh tokens it persists the new one before using the new
@@ -597,7 +606,7 @@ This spec doesn't build the remote path, but it must not block it:
   - static bearer;
   - OAuth with a mock authorization server: discovery, registration, expiry and refresh,
     refresh-token rotation, a revoked refresh token leading to `needs_login`, and a
-    `PUT /oauth` arriving during a refresh.
+    a login `finish` arriving during a refresh.
 
   **Deterministic denial tests over raw HTTP** with real keys:
   - an ungranted tool;

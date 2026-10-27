@@ -1889,16 +1889,11 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 ### Task 8: OAuth in the gateway (login start/finish, refresh, `needs_login`)
 
-**Spec change in this task:** spec §8 moves the OAuth exchange into the gateway. dat calls
-`POST /oauth/<server>/start`, shows the discovered origins, opens the browser, catches the
-loopback redirect, and calls `POST /oauth/<server>/finish`. The gateway is the only process
-with an OAuth client and the only writer of the token file. Update §8 and the endpoint list
-in §4.2 in this task's commit.
+Spec §4.2 and §8 already describe this flow: `start` and `finish` on the host listener, and the gateway as the only OAuth client.
 
 **Files:**
 - Modify: `crates/mcp-gateway/src/oauth.rs` (replace the stub)
 - Modify: `crates/mcp-gateway/tests/gateway.rs` (an OAuth mock)
-- Modify: `docs/superpowers/specs/2026-10-26-mcp-gateway-design.md` §4.2, §8
 
 **Interfaces:**
 - Produces:
@@ -2186,30 +2181,10 @@ it in `same`.
 Run: `cargo test -q -p dat-mcp`
 Expected: all pass.
 
-- [ ] **Step 5: Update the spec**
-
-In §4.2, replace `PUT /oauth/<server> (§8)` with
-`POST /oauth/<server>/start` and `POST /oauth/<server>/finish` (§8). In §8, replace steps 1–5
-with:
-
-```markdown
-1. dat picks a loopback port and calls `POST /oauth/<server>/start` with
-   `redirect_uri = http://127.0.0.1:<port>/cb`. The gateway runs discovery (protected-resource,
-   then authorization-server metadata), registers the client (DCR) or uses the configured
-   `client_id`, and returns the authorize URL and the origins of the authorization, token and
-   registration endpoints.
-2. **Origin pinning.** dat shows the origins; the operator confirms (`y/N` in the CLI, a dialog in
-   the app).
-3. dat opens the browser and serves the loopback callback once.
-4. dat calls `POST /oauth/<server>/finish` with the code, the state and the confirmed origins. The
-   gateway refuses if they differ from what it discovered, exchanges the code (PKCE), and writes
-   `data/mcp/oauth/<server>.json` atomically: metadata, client, tokens and pinned origins.
-```
-
-- [ ] **Step 6: Commit**
+- [ ] **Step 5: Commit**
 
 ```bash
-git add crates/mcp-gateway docs/superpowers/specs/2026-10-26-mcp-gateway-design.md
+git add crates/mcp-gateway
 git commit -m "feat(mcp): OAuth upstreams with login, refresh and needs_login
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
