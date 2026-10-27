@@ -448,6 +448,15 @@ pub fn host_addrs(ip_addr: &str) -> Vec<String> {
     }).collect()
 }
 
+/// `<ip> -o -4 addr show`, which must run: without it the egress would drop none of the host's
+/// own addresses.
+fn list_addrs(ip: &str) -> Result<String> {
+    let hint = || format!("listing this machine's addresses with `{ip} -o -4 addr show` (install iproute2)");
+    let out = std::process::Command::new(ip).args(["-o", "-4", "addr", "show"]).output().with_context(hint)?;
+    anyhow::ensure!(out.status.success(), "{}: {}", hint(), String::from_utf8_lossy(&out.stderr).trim());
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 #[derive(Debug, PartialEq)]
 pub enum ImageSource {
     /// Image ID in the worker's image store, preloaded into the box.
@@ -815,8 +824,7 @@ fn egress_up(key: &str, net: &str) -> Result<String> {
     let running = docker(&["inspect", "-f", "{{.State.Running}}", &eg])?;
     if String::from_utf8_lossy(&running.stdout).trim() != "true" {
         let _ = docker(&["rm", "-f", &eg]);
-        let addrs = std::process::Command::new("ip").args(["-o", "-4", "addr", "show"]).output()?;
-        let args = egress_run_args(key, &host_addrs(&String::from_utf8_lossy(&addrs.stdout)));
+        let args = egress_run_args(key, &host_addrs(&list_addrs("ip")?));
         let out = docker(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
         anyhow::ensure!(out.status.success(), "egress start {eg}: {}", stderr(&out));
         let ready = (0..40).any(|_| {
@@ -1869,6 +1877,15 @@ mod tests {
         let ip = "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever\n3: wlp1s0    inet 192.168.88.15/24 brd 192.168.88.255 scope global\n";
         assert_eq!(host_addrs(ip), ["127.0.0.1", "192.168.88.15"]);
         assert_eq!(cache_volume("my repo/x", 1), "dat-boxcache-my-repo-x-1");
+    }
+
+    #[test]
+    fn host_addresses_fail_loudly_without_a_working_ip() {
+        let e = format!("{:#}", list_addrs("/nonexistent/dat-no-ip").unwrap_err());
+        assert!(e.contains("install iproute2") && e.contains("No such file"), "{e}");
+        // An `ip` that fails would leave the host's addresses reachable from the box.
+        let e = format!("{:#}", list_addrs("false").unwrap_err());
+        assert!(e.contains("listing this machine's addresses"), "{e}");
     }
 
     fn info(key: &str, repo: &str, gib: u64, volume: &str) -> BoxInfo {
