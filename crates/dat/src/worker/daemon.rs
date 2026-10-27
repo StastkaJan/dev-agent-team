@@ -79,7 +79,7 @@ pub(crate) struct Tunnel {
 /// How long a chunk may wait for a tunnel's local end before that tunnel fails. The session's
 /// reader waits meanwhile (backpressure to the laptop), so this stays well below the laptop's
 /// silence limit.
-const TUNNEL_STALL: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 5_000 });
+const TUNNEL_STALL: Duration = Duration::from_millis(if cfg!(test) { 1_000 } else { 15_000 });
 
 /// The laptop's `git_protocol` is ignored, if sent: the tunnel speaks protocol v0 (see `tunnel`).
 #[derive(Deserialize)]
