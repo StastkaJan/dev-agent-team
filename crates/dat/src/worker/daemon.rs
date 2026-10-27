@@ -2021,7 +2021,12 @@ exit 0
         assert_eq!(ops.status("r1").unwrap(), Some(Status::Running));
         assert!(!socket_path(tmp.path()).exists());
         drop(held);
-        assert!(lock_root(tmp.path()).unwrap().is_some(), "free once its holder is gone");
+        // A child that a parallel test is spawning holds a copy of the lock's fd until it execs.
+        let t0 = std::time::Instant::now();
+        while lock_root(tmp.path()).unwrap().is_none() {
+            assert!(t0.elapsed() < Duration::from_secs(5), "free once its holder is gone");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
