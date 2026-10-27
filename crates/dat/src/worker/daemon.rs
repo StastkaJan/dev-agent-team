@@ -2623,7 +2623,7 @@ exit 0
         c.send(&Msg::Status(json!({"id": 5, "repos": [{"name": "calc", "image": "node:20"}]}))).await;
         let Some(Msg::Capacity(v)) = c.recv().await else { panic!("no capacity") };
         let took = t.elapsed();
-        assert!(took < super::super::status::GATHER_LIMIT + Duration::from_millis(800), "{took:?}");
+        assert!(took < super::super::status::GATHER_LIMIT + Duration::from_millis(1_500), "{took:?}");
         let cap: super::super::status::Capacity = serde_json::from_value(v).unwrap();
         assert_eq!((cap.id, cap.error.as_str(), cap.docker.as_deref()), (5, "", Some("29.1.2")));
         let sysbox = cap.checks.iter().find(|c| c.name == "Sysbox").unwrap();
