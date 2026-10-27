@@ -96,6 +96,10 @@ const FILES_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 
 const FILES_AT_ONCE: usize = 4;
 /// Staged files of a key with no box, untouched this long, go at the next reap.
 const STAGED_STALE: Duration = Duration::from_secs(3600);
+/// Staged files and box file copies of a key with no box container, untouched this long, go
+/// at the daemon's hourly cleanup, whoever owns the key: a laptop that never comes back sends
+/// no reap, and every other laptop's reap keeps its keys.
+const FILES_ORPHANED: Duration = Duration::from_secs(24 * 3600);
 
 /// The laptop's `git_protocol` is ignored, if sent: the tunnel speaks protocol v0 (see `tunnel`).
 #[derive(Deserialize)]
@@ -283,6 +287,11 @@ pub async fn run(root: &Path) -> Result<()> {
                 }
             }
             Err(e) => eprintln!("op cleanup: {e:#}"),
+        }
+        match tokio::task::spawn_blocking(crate::stack::list).await {
+            Ok(Ok(boxes)) => handle.daemon.drop_orphaned_files(&boxes.into_iter().map(|b| b.key).collect::<Vec<_>>()).await,
+            Ok(Err(e)) => eprintln!("files cleanup: listing boxes: {e:#}"),
+            Err(e) => eprintln!("files cleanup: {e}"),
         }
     }
 }
@@ -734,6 +743,35 @@ impl Daemon {
             let _staging = self.staging_lock(&key).await;
             if stale(&key) {
                 super::files::remove_staged(&self.root, &key);
+            }
+        }
+    }
+
+    /// `FILES_ORPHANED` staged files and box file copies (`data/boxes/<key>/files`) of keys
+    /// without a container in `live` and whose turn is free (no job, gate or shipment of the key
+    /// runs), under the key's staging lock. Ownership doesn't count: staging is sent again
+    /// before every gate, and copies are only read by a box that exists.
+    async fn drop_orphaned_files(&self, live: &[String]) {
+        let old = |p: &Path| std::fs::symlink_metadata(p).and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age >= FILES_ORPHANED));
+        let names = |dir: &str| -> Vec<String> {
+            std::fs::read_dir(self.root.join(dir)).into_iter().flatten().flatten()
+                .filter_map(|e| e.file_name().to_str().map(String::from)).collect()
+        };
+        let mut keys = names("data/worker/files");
+        keys.extend(names("data/boxes"));
+        keys.sort();
+        keys.dedup();
+        for key in keys.into_iter().filter(|k| crate::stack::valid_key(k) && !live.contains(k)) {
+            let lock = self.turns.lock().unwrap().entry(key.clone()).or_default().clone();
+            let Ok(_turn) = lock.try_lock_owned() else { continue };
+            let _staging = self.staging_lock(&key).await;
+            if old(&self.root.join("data/worker/files").join(&key)) {
+                super::files::remove_staged(&self.root, &key);
+            }
+            let copies = self.root.join("data/boxes").join(&key).join("files");
+            if old(&copies) {
+                let _ = std::fs::remove_dir_all(&copies);
             }
         }
     }
@@ -2301,6 +2339,41 @@ exit 0
         assert!(!staged("K-old").exists(), "an hour old, no box: gone");
         assert!(staged("K-new").exists(), "a fresh shipment stays for its gate");
         assert!(staged("K-box").exists(), "a box's files stay while it lives");
+    }
+
+    /// A laptop that never comes back sends no reap, and the others' reaps keep its keys: the
+    /// hourly cleanup drops day-old staging and box copies of keys without a box container.
+    #[tokio::test]
+    async fn day_old_files_of_keys_without_a_box_go_whoever_owns_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let f = [crate::executor::ShippedFile { rel: ".env".into(), size: 3, mode: 0o644, src: PathBuf::new() }];
+        let staged = |k: &str| tmp.path().join("data/worker/files").join(k);
+        let copies = |k: &str| tmp.path().join("data/boxes").join(k).join("files");
+        let age = |p: &Path, secs: u64| {
+            let t = std::time::SystemTime::now() - Duration::from_secs(secs);
+            std::fs::File::open(p).unwrap().set_modified(t).unwrap();
+        };
+        for k in ["K-gone", "K-new", "K-live", "K-busy"] {
+            crate::worker::files::stage(tmp.path(), k, &f, b"A=1").unwrap();
+            std::fs::create_dir_all(copies(k)).unwrap();
+            std::fs::write(copies(k).join("0"), "A=1").unwrap();
+            if k != "K-new" {
+                age(&staged(k), 25 * 3600);
+                age(&copies(k), 25 * 3600);
+            }
+        }
+        d.daemon.claim("K-gone", "laptop-that-left").await.unwrap();
+        let busy = d.daemon.turn("K-busy").await;
+        d.daemon.drop_orphaned_files(&["K-live".to_string()]).await;
+        assert!(!staged("K-gone").exists() && !copies("K-gone").exists(), "a day old, no box: gone, though a laptop owns it");
+        assert!(tmp.path().join("data/boxes/K-gone").is_dir(), "only the copies go; the box dir is the stack's");
+        assert!(staged("K-new").exists() && copies("K-new").exists(), "fresh ones stay");
+        assert!(staged("K-live").exists() && copies("K-live").exists(), "a live box keeps its files");
+        assert!(staged("K-busy").exists() && copies("K-busy").exists(), "a key whose job, gate or shipment runs keeps them");
+        drop(busy);
+        d.daemon.drop_orphaned_files(&[]).await;
+        assert!(!staged("K-busy").exists() && !copies("K-busy").exists());
     }
 
     #[tokio::test]
