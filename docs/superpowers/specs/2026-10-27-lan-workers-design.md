@@ -387,6 +387,11 @@ These came up while writing Plan 1 against the current code.
     retries or escalates.
   - Deferred (Plan 3): give networks, egress containers and box allowlists root labels or prefixes,
     and have the orphan passes skip other roots' (as `reap` does for boxes).
+- **An `open` box's egress drops the Docker host's own addresses,** listed from the daemon's side
+  (a short `--network host` container), not from wherever dat runs. That holds for a remote
+  `DOCKER_HOST`, a docker context, or dat itself in a container (the PoC). The list is a snapshot
+  taken when the egress starts: after a DHCP or VPN change, the next box start picks it up. An empty
+  list is an error, never an egress that drops nothing.
 - **A daemon restart stops the gates it left behind.** Gates run inside the box, and nothing times
   them out once their daemon is dead. Before it listens, a new daemon removes every inner `dat-gate-*`
   container in each running box of its own root. It also kills every process with `DAT_GATE=` in its
