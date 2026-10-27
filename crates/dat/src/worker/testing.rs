@@ -66,13 +66,21 @@ impl Executor for FakeExecutor {
                 let env = format!("{}={}", spec.token.0, spec.token.1);
                 on_line(&env, &dat_core::stream::parse_line(&env));
             }
+            if spec.input["fail_with_token"] == true {
+                bail!("agent died holding {}", spec.token.1);
+            }
             let gap = spec.input["gap_ms"].as_u64().unwrap_or(0);
             for line in spec.input["lines"].as_array().cloned().unwrap_or_default() {
                 let line = line.as_str().unwrap_or_default().to_string();
                 on_line(&line, &dat_core::stream::parse_line(&line));
                 tokio::time::sleep(Duration::from_millis(gap)).await;
             }
-            Ok(Outcome { output: Some(spec.input["output"].clone()), ..Default::default() })
+            let mut output = spec.input["output"].clone();
+            if spec.input["echo_token"] == true {
+                output["note"] = json!(format!("my token is {}", spec.token.1));
+                output["nested"] = json!([{"t": spec.token.1.clone()}]);
+            }
+            Ok(Outcome { output: Some(output), ..Default::default() })
         })
     }
 
@@ -84,10 +92,12 @@ impl Executor for FakeExecutor {
         Box::pin(async { Ok(()) })
     }
 
-    fn gate<'a>(&'a self, _spec: &'a GateSpec, kind: GateKind, sink: crate::stack::Sink) -> BoxFut<'a, Vec<GateResult>> {
+    /// Its result's `output` is the repo `source` it was given.
+    fn gate<'a>(&'a self, spec: &'a GateSpec, kind: GateKind, sink: crate::stack::Sink) -> BoxFut<'a, Vec<GateResult>> {
         Box::pin(async move {
             sink("box_up", json!({"waited_secs": 0}));
-            Ok(vec![GateResult { name: format!("{kind:?}").to_lowercase(), ok: true, output: String::new() }])
+            let output = spec.repo.source.clone().unwrap_or_default();
+            Ok(vec![GateResult { name: format!("{kind:?}").to_lowercase(), ok: true, output }])
         })
     }
 

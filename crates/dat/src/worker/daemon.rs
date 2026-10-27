@@ -8,7 +8,7 @@
 use super::ops::{Meta, OpResult, OpStore, Status};
 use super::proto::{self, Line, Msg, LINE_MAX};
 use crate::executor::{Executor, GateKind, GateSpec, GitOp, JobSpec, WorktreeSpec};
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use dat_core::stream::Signal;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -20,11 +20,15 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::{AbortHandle, JoinHandle};
 
 /// Messages queued for one connection; producers (followers, tunnel pumps) wait when it's full.
 pub const OUT_CAP: usize = 256;
+/// A connection that sends no `hello` within this long is dropped.
+pub const HELLO_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+/// Follows one connection may run at once.
+pub const MAX_FOLLOWS: usize = 64;
 
 pub fn socket_path(root: &Path) -> PathBuf {
     root.join("data/worker/daemon.sock")
@@ -37,6 +41,8 @@ pub(crate) struct Session {
     /// The laptop's id from `hello`: boxes it starts are its own.
     pub client: String,
     pub tx: mpsc::Sender<Msg>,
+    /// At most `MAX_FOLLOWS` follows at once on this connection.
+    follows: Arc<Semaphore>,
 }
 
 impl Session {
@@ -63,6 +69,11 @@ pub struct Daemon {
     /// Session id → its reader and writer tasks.
     sessions: Mutex<HashMap<u64, Vec<AbortHandle>>>,
     next_session: AtomicU64,
+    /// `data/worktrees` as given and resolved: a worktree's parent is exactly one of them.
+    worktrees: Vec<PathBuf>,
+    /// Held across owner-file writes and a reap's snapshot of them, so a reap can't take a box
+    /// that is being claimed.
+    owners_lock: tokio::sync::Mutex<()>,
 }
 
 pub struct Handle {
@@ -93,6 +104,9 @@ pub async fn spawn(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: 
     std::fs::create_dir_all(&dir)?;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
     let ops = OpStore::new(root)?;
+    let given = root.join("data/worktrees");
+    std::fs::create_dir_all(&given)?;
+    let worktrees = vec![given.clone(), std::fs::canonicalize(&given)?];
     let restarted = ops.fail_running()?;
     let sock = socket_path(root);
     let _ = std::fs::remove_file(&sock);
@@ -101,6 +115,7 @@ pub async fn spawn(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: 
     let daemon = Arc::new(Daemon {
         root: root.to_path_buf(), name: name.into(), exec, ops, relay_exe,
         live: Mutex::new(HashMap::new()), sessions: Mutex::new(HashMap::new()), next_session: AtomicU64::new(1),
+        worktrees, owners_lock: tokio::sync::Mutex::new(()),
     });
     let d = daemon.clone();
     let accept = tokio::spawn(async move {
@@ -160,6 +175,22 @@ async fn drain<R: AsyncRead + Unpin>(r: R) {
     let _ = tokio::time::timeout(Duration::from_secs(1), tokio::io::copy(&mut r.take(LINE_MAX as u64), &mut tokio::io::sink())).await;
 }
 
+/// Image names reach `docker run` as arguments: no options, no splitting.
+fn check_image(what: &str, image: &str) -> Result<()> {
+    ensure!(!image.starts_with('-') && !image.chars().any(char::is_whitespace), "{what} image {image:?} is not an image name");
+    Ok(())
+}
+
+/// Every string in `v` (keys too) with `secret` blanked.
+fn redact_value(v: Value, secret: &str) -> Value {
+    match v {
+        Value::String(t) => Value::String(crate::runner::redact(&t, secret)),
+        Value::Array(a) => Value::Array(a.into_iter().map(|x| redact_value(x, secret)).collect()),
+        Value::Object(o) => Value::Object(o.into_iter().map(|(k, x)| (crate::runner::redact(&k, secret), redact_value(x, secret))).collect()),
+        other => other,
+    }
+}
+
 fn commit_id(rev: &str) -> Result<()> {
     ensure!(crate::git::valid_sha(rev), "{rev:?} is not a commit id");
     Ok(())
@@ -187,7 +218,10 @@ impl Daemon {
     async fn session(self: Arc<Self>, sid: u64, stream: UnixStream) -> Result<()> {
         let (r, mut w) = stream.into_split();
         let mut r = BufReader::new(r);
-        let first = match proto::read_line_capped(&mut r, LINE_MAX).await? {
+        let first = tokio::time::timeout(HELLO_TIMEOUT, proto::read_line_capped(&mut r, LINE_MAX))
+            .await
+            .map_err(|_| anyhow!("no hello within {} s", HELLO_TIMEOUT.as_secs()))?;
+        let first = match first? {
             Line::Eof => return Ok(()),
             Line::Text(l) => l,
             Line::TooLong => {
@@ -238,7 +272,7 @@ impl Daemon {
             }
         });
         self.sessions.lock().unwrap().entry(sid).or_default().push(writer.abort_handle());
-        let me = Session { id: sid, client, tx };
+        let me = Session { id: sid, client, tx, follows: Arc::new(Semaphore::new(MAX_FOLLOWS)) };
         loop {
             match proto::read_line_capped(&mut r, LINE_MAX).await? {
                 Line::Eof => return Ok(()),
@@ -266,9 +300,16 @@ impl Daemon {
                 let reply = self.start(me, id, op, args);
                 me.send(reply).await;
             }
-            Msg::Follow { id, from_seq } => {
-                tokio::spawn(self.clone().follow(id, from_seq, me.tx.clone()));
-            }
+            Msg::Follow { id, from_seq } => match me.follows.clone().try_acquire_owned() {
+                Ok(permit) => {
+                    let (this, tx) = (self.clone(), me.tx.clone());
+                    tokio::spawn(async move {
+                        this.follow(id, from_seq, tx).await;
+                        drop(permit);
+                    });
+                }
+                Err(_) => me.send(Msg::Error(format!("follow {id}: this connection already runs {MAX_FOLLOWS} follows"))).await,
+            },
             Msg::Cancel { id } => {
                 if let Err(e) = self.cancel(&id) {
                     me.send(Msg::Error(format!("cancel {id}: {e:#}"))).await;
@@ -346,15 +387,59 @@ impl Daemon {
         Arc::new(move |kind: &str, data: Value| emit(json!({"box": kind, "data": data})))
     }
 
-    /// The laptop names worktrees by path; only this worker's own may be touched.
-    fn own_worktree(&self, wt: &Path) -> Result<()> {
+    /// The laptop names worktrees by path; only a run's own may be touched: a real directory
+    /// right in `data/worktrees`, named by a box key (`key`, when the op names one too), of
+    /// a run no other laptop owns. Anything below one is the agent's to plant symlinks in.
+    async fn own_worktree(&self, wt: &Path, key: Option<&str>, client: &str) -> Result<()> {
+        let not = || format!("{} is not a worktree of this worker", wt.display());
         let plain = wt.components().all(|c| matches!(c, Component::RootDir | Component::Normal(_)));
-        ensure!(plain && wt.starts_with(self.root.join("data/worktrees")), "{} is not a worktree of this worker", wt.display());
-        Ok(())
+        ensure!(plain && wt.parent().is_some_and(|p| self.worktrees.iter().any(|d| d == p)), not());
+        let name = wt.file_name().and_then(|n| n.to_str()).filter(|n| crate::stack::valid_key(n)).ok_or_else(|| anyhow!(not()))?;
+        ensure!(std::fs::symlink_metadata(wt).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()), not());
+        if let Some(k) = key {
+            ensure!(k == name, "{} is not the worktree of {k}", wt.display());
+        }
+        self.check_owner(name, client).await
     }
 
     fn owners_dir(&self) -> PathBuf {
         self.root.join("data/worker/owners")
+    }
+
+    fn owner_of(&self, key: &str) -> Option<String> {
+        std::fs::read_to_string(self.owners_dir().join(key)).ok()
+    }
+
+    /// Refuses `key` when another client owns it.
+    async fn check_owner(&self, key: &str, client: &str) -> Result<()> {
+        let _one = self.owners_lock.lock().await;
+        self.check_owner_locked(key, client)
+    }
+
+    fn check_owner_locked(&self, key: &str, client: &str) -> Result<()> {
+        if let Some(o) = self.owner_of(key) {
+            ensure!(o == client, "box/run {key} belongs to another laptop");
+        }
+        Ok(())
+    }
+
+    /// Makes `client` the owner of `key` unless another client is.
+    async fn claim(&self, key: &str, client: &str) -> Result<()> {
+        let _one = self.owners_lock.lock().await;
+        self.check_owner_locked(key, client)?;
+        if self.owner_of(key).is_none() {
+            std::fs::create_dir_all(self.owners_dir())?;
+            std::fs::write(self.owners_dir().join(key), client)?;
+        }
+        Ok(())
+    }
+
+    /// Frees `key` if `client` owns it.
+    async fn release(&self, key: &str, client: &str) {
+        let _one = self.owners_lock.lock().await;
+        if self.owner_of(key).as_deref() == Some(client) {
+            let _ = std::fs::remove_file(self.owners_dir().join(key));
+        }
     }
 
     /// Box key → the client that started it.
@@ -368,37 +453,34 @@ impl Daemon {
         let exec = self.exec.clone();
         Ok(match op.as_str() {
             "agent_job" => {
-                let spec: JobSpec = args(&op, a)?;
-                // Both name files on this host (data/jobs/<id>, the proxy allowlist) and a container.
-                crate::stack::check_key(&spec.id)?;
-                // The op store records it to clean up after a restart: no dots there.
-                ensure!(super::ops::valid_id(&spec.id), "invalid job id {:?}: use ASCII letters, digits, `-` and `_`", spec.id);
-                crate::stack::check_key(&spec.proxy_key)?;
-                ensure!(spec.refs.is_empty(), "/refs mounts can't come from the laptop: its paths mean nothing here");
-                if let Some(wt) = &spec.worktree {
-                    self.own_worktree(wt)?;
-                    crate::runner::check_workspace(&spec.agent, wt)?;
-                }
-                let emit = self.emitter(&id);
+                // A serde error could quote a value, the token among them.
+                let spec: JobSpec = serde_json::from_value(a).map_err(|_| anyhow!("bad agent_job args"))?;
                 let secret = spec.token.1.clone();
-                let mut sink = |line: &str, _: &Signal| emit(json!({"line": crate::runner::redact(line, &secret)}));
-                serde_json::to_value(exec.agent_job(spec, &id, &mut sink).await?)?
+                let out = self.agent_job(&id, spec, &owner).await.map_err(|e| anyhow!(crate::runner::redact(&format!("{e:#}"), &secret)))?;
+                redact_value(out, &secret)
             }
             "gate" => {
-                let g: GateArgs = args(&op, a)?;
+                let mut g: GateArgs = args(&op, a)?;
                 crate::stack::check_key(&g.spec.key)?;
-                self.own_worktree(&g.spec.wt)?;
-                ensure!(g.spec.repo.commands.setup_host.is_none(), "`setup_host` runs with the laptop's credentials; not on a worker");
+                self.own_worktree(&g.spec.wt, Some(&g.spec.key), &owner.client).await?;
+                let repo = &mut g.spec.repo;
+                repo.source = None; // the laptop's checkout; nothing of it is here
+                ensure!(repo.commands.setup_host.is_none(), "`setup_host` runs with the laptop's credentials; not on a worker");
+                if let Some(st) = &repo.stack {
+                    ensure!(st.files.is_empty(), "stack `files` come from the laptop's checkout: not on workers yet");
+                    ensure!(st.preload_images.is_empty(), "stack `preload_images`: not on workers yet");
+                }
+                repo.check_stack()?;
+                check_image("repo", &repo.image)?;
                 if let Some(base) = &g.spec.base_sha {
                     commit_id(base)?;
                 }
-                std::fs::create_dir_all(self.owners_dir())?;
-                std::fs::write(self.owners_dir().join(&g.spec.key), &owner.client)?;
+                self.claim(&g.spec.key, &owner.client).await?;
                 serde_json::to_value(exec.gate(&g.spec, g.kind, self.box_sink(&id)).await?)?
             }
             "git" => {
                 let g: GitArgs = args(&op, a)?;
-                self.own_worktree(&g.wt)?;
+                self.own_worktree(&g.wt, None, &owner.client).await?;
                 match &g.op {
                     GitOp::Diff { base, .. } | GitOp::ChangedFiles { base } | GitOp::Squash { base, .. } => commit_id(base)?,
                     GitOp::ResetTo { sha } => commit_id(sha)?,
@@ -411,12 +493,13 @@ impl Daemon {
                 crate::stack::check_key(&spec.key)?;
                 crate::git::check_branch(&spec.branch)?;
                 commit_id(&spec.start)?;
+                self.claim(&spec.key, &owner.client).await?;
                 spec.source = None; // a worker only has the bare repo the tunnel filled
                 serde_json::to_value(exec.prepare_worktree(&spec).await?)?
             }
             "restart" => {
                 let r: RestartArgs = args(&op, a)?;
-                self.own_worktree(&r.wt)?;
+                self.own_worktree(&r.wt, None, &owner.client).await?;
                 crate::git::check_branch(&r.branch)?;
                 commit_id(&r.base)?;
                 exec.restart(&r.wt, &r.branch, &r.base).await?;
@@ -425,18 +508,20 @@ impl Daemon {
             "forget" | "sweep" | "teardown" => {
                 let k: KeyArgs = args(&op, a)?;
                 crate::stack::check_key(&k.key)?;
+                self.check_owner(&k.key, &owner.client).await?;
                 match op.as_str() {
                     "forget" => exec.forget(&k.key).await?,
                     "sweep" => exec.sweep(&k.key, self.box_sink(&id)).await?,
                     _ => exec.teardown(&k.key).await?,
                 }
                 if op != "sweep" {
-                    let _ = std::fs::remove_file(self.owners_dir().join(&k.key));
+                    self.release(&k.key, &owner.client).await;
                 }
                 Value::Null
             }
             "reap" => {
                 let r: ReapArgs = args(&op, a)?;
+                let _one = self.owners_lock.lock().await;
                 // Only this laptop's boxes go: every box another client started stays.
                 let mut keep = r.keep;
                 keep.extend(self.owners().into_iter().filter(|(_, c)| c != &owner.client).map(|(k, _)| k));
@@ -444,7 +529,7 @@ impl Daemon {
                 keep.dedup();
                 let reaped = exec.reap(keep).await?;
                 for k in &reaped.removed {
-                    if crate::stack::valid_key(k) && std::fs::read_to_string(self.owners_dir().join(k)).is_ok_and(|c| c == owner.client) {
+                    if crate::stack::valid_key(k) && self.owner_of(k).is_some_and(|c| c == owner.client) {
                         let _ = std::fs::remove_file(self.owners_dir().join(k));
                     }
                 }
@@ -452,6 +537,24 @@ impl Daemon {
             }
             other => bail!("unknown op {other}"),
         })
+    }
+
+    async fn agent_job(self: &Arc<Self>, id: &str, spec: JobSpec, owner: &Session) -> Result<Value> {
+        // Both name files on this host (data/jobs/<id>, the proxy allowlist) and a container.
+        crate::stack::check_key(&spec.id)?;
+        // The op store records it to clean up after a restart: no dots there.
+        ensure!(super::ops::valid_id(&spec.id), "invalid job id {:?}: use ASCII letters, digits, `-` and `_`", spec.id);
+        crate::stack::check_key(&spec.proxy_key)?;
+        check_image("agent", &spec.agent.image)?;
+        ensure!(spec.refs.is_empty(), "/refs mounts can't come from the laptop: its paths mean nothing here");
+        if let Some(wt) = &spec.worktree {
+            self.own_worktree(wt, None, &owner.client).await?;
+            crate::runner::check_workspace(&spec.agent, wt)?;
+        }
+        let emit = self.emitter(id);
+        let secret = spec.token.1.clone();
+        let mut sink = |line: &str, _: &Signal| emit(json!({"line": crate::runner::redact(line, &secret)}));
+        Ok(serde_json::to_value(self.exec.agent_job(spec, id, &mut sink).await?)?)
     }
 
     /// Stored events from `from`, then live ones, then the result.
@@ -530,6 +633,14 @@ mod tests {
 
     async fn up(root: &Path) -> Handle {
         spawn(root, "test-worker", Arc::new(FakeExecutor), PathBuf::from("/nonexistent/dat")).await.unwrap()
+    }
+
+    /// A real worktree dir `key` and `gate` args for it under key `spec_key`.
+    fn gate_args(root: &Path, spec_key: &str, key: &str, repo_yaml: &str) -> Value {
+        let wt = root.join("data/worktrees").join(key);
+        std::fs::create_dir_all(&wt).unwrap();
+        let repo: crate::profile::Repo = serde_yaml::from_str(repo_yaml).unwrap();
+        json!({"spec": {"key": spec_key, "repo_name": "calc", "repo": repo, "wt": wt, "base_sha": null, "managed": true}, "kind": "tests"})
     }
 
     fn start(id: &str, op: &str, args: Value) -> Msg {
@@ -665,11 +776,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let _d = up(tmp.path()).await;
         let sock = socket_path(tmp.path());
-        let gate = |key: &str| {
-            let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local").unwrap();
-            json!({"spec": {"key": key, "repo_name": "calc", "repo": repo, "wt": tmp.path().join("data/worktrees").join(key),
-                "base_sha": null, "managed": true}, "kind": "tests"})
-        };
+        let gate = |key: &str| gate_args(tmp.path(), key, key, "vcs: local");
         let (mut a, mut b) = (Client::hello_as(&sock, "laptop-a").await, Client::hello_as(&sock, "laptop-b").await);
         a.run("g1", "gate", gate("K-A")).await.unwrap();
         b.run("g2", "gate", gate("K-B")).await.unwrap();
@@ -700,5 +807,144 @@ mod tests {
         let mut c = Client::hello(&sock).await;
         c.send(&Msg::Ping(2)).await;
         assert_eq!(c.recv().await, Some(Msg::Pong(2)));
+    }
+
+    #[tokio::test]
+    async fn only_a_real_worktree_dir_is_a_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let wts = tmp.path().join("data/worktrees");
+        let wt = wts.join("K-1");
+        std::fs::create_dir_all(wt.join("sub")).unwrap();
+        std::os::unix::fs::symlink("/", wt.join("evil")).unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, wts.join("L-1")).unwrap();
+        let mut c = Client::hello(&socket_path(tmp.path())).await;
+        let head = |p: &Path| json!({"wt": p, "op": "head"});
+        assert_eq!(c.run("w0", "git", head(&wt)).await.unwrap(), json!({"text": "f00d"}), "the worktree itself is fine");
+        for (i, p) in [wt.join("evil"), wt.join("sub"), wts.clone(), wts.join("L-1"), wts.join("K-9"), wts.join("K-1/../K-1")].iter().enumerate() {
+            let e = c.run(&format!("w{}", i + 1), "git", head(p)).await.unwrap_err();
+            assert!(e.contains("is not a worktree of this worker"), "{}: {e}", p.display());
+        }
+        // A symlink inside a worktree must not reach a box either.
+        let mut g = gate_args(tmp.path(), "K-1", "K-1", "vcs: local");
+        g["spec"]["wt"] = json!(wt.join("evil"));
+        assert!(c.run("w10", "gate", g).await.unwrap_err().contains("is not a worktree of this worker"));
+        let e = c.run("w11", "gate", gate_args(tmp.path(), "K-2", "K-1", "vcs: local")).await.unwrap_err();
+        assert!(e.contains("is not the worktree of K-2"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn gate_repos_are_checked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let mut c = Client::hello(&socket_path(tmp.path())).await;
+        let mut run = async |id: &str, yaml: &str| c.run(id, "gate", gate_args(tmp.path(), "K-1", "K-1", yaml)).await;
+        let ok = run("r0", "vcs: local\nsource: /home/me/calc").await.unwrap();
+        assert_eq!(ok[0]["output"], "", "the laptop's checkout path means nothing here");
+        for (id, yaml, want) in [
+            ("r1", "vcs: local\nstack: {dockerfile: Dockerfile, files: [.env]}", "not on workers yet"),
+            ("r2", "vcs: local\nstack: {dockerfile: Dockerfile, preload_images: [redis:7]}", "not on workers yet"),
+            ("r3", "vcs: local\nstack: {dockerfile: Dockerfile, compose: c.yml, service: app}", "exactly one"),
+            ("r4", "vcs: local\nimage: --privileged", "image"),
+            ("r5", "vcs: local\nimage: 'node -v /:/h'", "image"),
+        ] {
+            let e = run(id, yaml).await.unwrap_err();
+            assert!(e.contains(want), "{id}: {e}");
+        }
+        drop(run);
+        let mut job = fake_job(&["x"], 0);
+        job.agent.image = "--privileged".into();
+        assert!(c.run("r6", "agent_job", serde_json::to_value(&job).unwrap()).await.unwrap_err().contains("image"));
+    }
+
+    #[tokio::test]
+    async fn one_laptop_cannot_touch_another_laptops_boxes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let sock = socket_path(tmp.path());
+        let (mut a, mut b) = (Client::hello_as(&sock, "laptop-a").await, Client::hello_as(&sock, "laptop-b").await);
+        let owner = tmp.path().join("data/worker/owners/K-A");
+        a.run("o1", "gate", gate_args(tmp.path(), "K-A", "K-A", "vcs: local")).await.unwrap();
+        let theirs = |r: Result<Value, String>| assert!(r.unwrap_err().contains("K-A belongs to another laptop"));
+        theirs(b.run("o2", "gate", gate_args(tmp.path(), "K-A", "K-A", "vcs: local")).await);
+        for (i, op) in ["teardown", "forget", "sweep"].iter().enumerate() {
+            theirs(b.run(&format!("o3{i}"), op, json!({"key": "K-A"})).await);
+        }
+        theirs(b.run("o4", "prepare_worktree", json!({"key": "K-A", "repo_name": "calc", "branch": "dat-K-A", "start": "a".repeat(40)})).await);
+        let wt = tmp.path().join("data/worktrees/K-A");
+        theirs(b.run("o5", "git", json!({"wt": wt, "op": "head"})).await);
+        theirs(b.run("o6", "restart", json!({"wt": wt, "branch": "dat-K-A", "base": "a".repeat(40)})).await);
+        let mut job = fake_job(&["x"], 0);
+        job.worktree = Some(wt.clone());
+        theirs(b.run("o7", "agent_job", serde_json::to_value(&job).unwrap()).await);
+        assert_eq!(std::fs::read_to_string(&owner).unwrap(), "laptop-a");
+        a.run("o8", "git", json!({"wt": wt, "op": "head"})).await.unwrap();
+        a.run("o9", "teardown", json!({"key": "K-A"})).await.unwrap();
+        assert!(!owner.exists(), "the owner's teardown frees the key");
+        b.run("o10", "prepare_worktree", json!({"key": "K-A", "repo_name": "calc", "branch": "dat-K-A", "start": "a".repeat(40)})).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&owner).unwrap(), "laptop-b", "a new run claims it");
+    }
+
+    #[tokio::test]
+    async fn results_and_errors_never_hold_the_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let mut c = Client::hello(&socket_path(tmp.path())).await;
+        let mut job = fake_job(&[], 0);
+        job.input["echo_token"] = json!(true);
+        let ok = c.run("t1", "agent_job", serde_json::to_value(&job).unwrap()).await.unwrap();
+        assert_eq!(ok["output"]["note"], "my token is <redacted>");
+        assert_eq!(ok["output"]["nested"], json!([{"t": "<redacted>"}]));
+        let mut job = fake_job(&[], 0);
+        job.input["fail_with_token"] = json!(true);
+        assert_eq!(c.run("t2", "agent_job", serde_json::to_value(&job).unwrap()).await.unwrap_err(), "agent died holding <redacted>");
+        let bad = json!({"id": "job-1", "token": ["CLAUDE_CODE_OAUTH_TOKEN", "sekrit-token"], "agent": "sekrit-token"});
+        assert_eq!(c.run("t3", "agent_job", bad).await.unwrap_err(), "bad agent_job args");
+        for id in ["t1", "t2", "t3"] {
+            for f in std::fs::read_dir(tmp.path().join("data/worker/ops").join(id)).unwrap().flatten() {
+                assert!(!std::fs::read_to_string(f.path()).unwrap().contains("sekrit-token"), "{} holds the token", f.path().display());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_without_hello_is_dropped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let mut c = Client::connect(&socket_path(tmp.path())).await;
+        let t = std::time::Instant::now();
+        assert_eq!(c.recv().await, None);
+        assert!(t.elapsed() >= HELLO_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn follows_per_connection_are_capped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let mut c = Client::hello(&socket_path(tmp.path())).await;
+        c.send(&start("f1", "agent_job", serde_json::to_value(fake_job(&["x"; 50], 200)).unwrap())).await;
+        c.recv().await;
+        for _ in 0..=MAX_FOLLOWS {
+            c.send(&Msg::Follow { id: "f1".into(), from_seq: 0 }).await;
+        }
+        loop {
+            match c.recv().await {
+                Some(Msg::Error(e)) => {
+                    assert!(e.contains("follows"), "{e}");
+                    break;
+                }
+                Some(_) => {}
+                None => panic!("closed"),
+            }
+        }
+        c.send(&Msg::Cancel { id: "f1".into() }).await;
+        c.send(&Msg::Ping(9)).await;
+        loop {
+            if c.recv().await == Some(Msg::Pong(9)) {
+                break;
+            }
+        }
     }
 }
