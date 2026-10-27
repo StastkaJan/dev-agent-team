@@ -2,6 +2,8 @@
 //! laptop's `dat serve` and `dat worker daemon` on another machine.
 
 pub mod ops;
+pub mod cli;
+pub mod client;
 pub mod daemon;
 pub mod files;
 pub mod images;
@@ -75,6 +77,11 @@ pub fn digest(bytes: &[u8]) -> String {
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     format!("{h:016x}")
+}
+
+/// Who this laptop is to a worker (`hello`): boxes it starts there are reaped only by it.
+pub fn client_id(root: &std::path::Path) -> String {
+    format!("{}:{}", hostname(), root.display())
 }
 
 /// A remote call ended with a verdict about its op (a result, a failure, a daemon restart),

@@ -261,6 +261,18 @@ impl Worker {
         Ok(())
     }
 
+    /// `[-p <port>] user@host` for the fixes dat prints (`ssh-copy-id …`); `None` for `command:`.
+    pub fn ssh_args(&self) -> Option<String> {
+        if self.command.is_some() {
+            return None;
+        }
+        let (target, port) = parse_ssh(self.ssh.as_deref()?).ok()?;
+        Some(match port {
+            Some(p) => format!("-p {p} {target}"),
+            None => target,
+        })
+    }
+
     /// The transport (spec §4.1): ssh to `dat worker rpc` on the worker, or `command`.
     pub fn transport_argv(&self) -> Vec<String> {
         if let Some(c) = &self.command {

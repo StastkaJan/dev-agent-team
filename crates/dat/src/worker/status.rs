@@ -14,6 +14,8 @@
 //! Every probe is bounded by `PROBE_LIMIT` and all of `gather` by `GATHER_LIMIT`: what hasn't
 //! answered by then is reported as timed out, and the answer still goes out.
 
+use super::client::ToolConn;
+use crate::profile::{NetworkMode, PreloadImage, Profile, Worker};
 use crate::stack::{BoxInfo, Limits};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
@@ -448,6 +450,133 @@ pub fn capacity(f: &Facts, args: &StatusArgs, l: &Limits, jobs: Jobs, ops: usize
         checks: checks(f, worktrees),
     }
 }
+
+/// One worker as `dat worker status` reports it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkerStatus {
+    pub name: String,
+    pub drain: bool,
+    /// The laptop's `jobs:` for this worker.
+    pub jobs: usize,
+    pub reachable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<Capacity>,
+}
+
+/// What the laptop asks a worker about its repositories, and the verdicts it gives itself:
+/// a repository with `setup_host` never runs on a worker (spec §11a).
+pub fn laptop_needs(root: &Path, p: &Profile) -> (StatusArgs, BTreeMap<String, Runnable>) {
+    let agent_images: BTreeSet<String> = crate::config::load_agents(root)
+        .map(|a| a.into_values().map(|a| a.image).collect())
+        .unwrap_or_else(|_| ["dat/agent-base".to_string()].into());
+    let mut args = StatusArgs { id: 0, agent_images: agent_images.into_iter().take(MAX_AGENT_IMAGES).collect(), repos: vec![] };
+    let mut own = BTreeMap::new();
+    for (name, r) in p.repos.iter() {
+        if r.commands.setup_host.is_some() {
+            own.insert(name.clone(), Runnable { ok: false,
+                why: "`setup_host` runs with your own git and npm credentials, so this repository runs on the laptop only".into() });
+            continue;
+        }
+        // The worker refuses a whole question with a name it can't take: judge those here.
+        if name.len() > MAX_NAME || !crate::stack::valid_key(name) {
+            own.insert(name.clone(), Runnable { ok: false, why: "its name can't be sent to a worker (use letters, digits, `-`, `_` and `.`)".into() });
+            continue;
+        }
+        if args.repos.len() == MAX_REPOS {
+            own.insert(name.clone(), Runnable { ok: false, why: format!("only {MAX_REPOS} repositories are asked about at once") });
+            continue;
+        }
+        let stack = r.stack.as_ref().map(|st| StackNeeds {
+            memory: crate::profile::parse_bytes(&st.memory).unwrap_or(u64::MAX),
+            open: st.network == NetworkMode::Open,
+            plain: st.preload_images.iter().filter_map(|e| match e { PreloadImage::Plain(i) => Some(i.clone()), _ => None }).collect(),
+        });
+        args.repos.push(RepoNeeds { name: name.clone(), image: stack.is_none().then(|| r.image.clone()), stack });
+    }
+    (args, own)
+}
+
+/// One worker's status within `limit`: reachable once the handshake works, then its answer.
+pub async fn probe(name: &str, w: &Worker, args: &StatusArgs, own: &BTreeMap<String, Runnable>, client: &str, limit: Duration) -> WorkerStatus {
+    let mut s = WorkerStatus { name: name.into(), drain: w.drain, jobs: w.jobs, ..Default::default() };
+    let deadline = Instant::now() + limit;
+    let late = || format!("no answer within {} s (a daemon that is just starting can take up to 90 s)", limit.as_secs());
+    let mut c = match tokio::time::timeout_at(deadline, ToolConn::open(name, &w.transport_argv(), client)).await {
+        Err(_) => {
+            s.error = Some(late());
+            return s;
+        }
+        Ok(Err(e)) => {
+            s.error = Some(format!("{e:#}"));
+            return s;
+        }
+        Ok(Ok(c)) => c,
+    };
+    s.reachable = true;
+    s.rtt_ms = Some(c.rtt.as_millis() as u64);
+    match tokio::time::timeout_at(deadline, c.status(args)).await {
+        Err(_) => s.error = Some(late()),
+        Ok(Err(e)) => s.error = Some(format!("{e:#}")),
+        Ok(Ok(mut cap)) => {
+            cap.repos.extend(own.clone());
+            s.capacity = Some(cap);
+        }
+    }
+    s
+}
+
+/// Every worker of `p` (or those in `only`), in parallel, each within `limit`.
+pub async fn status_all(root: &Path, p: &Profile, only: &[String], limit: Duration) -> Vec<WorkerStatus> {
+    let (args, own) = laptop_needs(root, p);
+    let client = super::client_id(root);
+    let mut set = tokio::task::JoinSet::new();
+    let picked: Vec<(String, Worker)> = p.workers.iter().filter(|(n, _)| only.is_empty() || only.contains(n))
+        .map(|(n, w)| (n.clone(), w.clone())).collect();
+    for (i, (name, w)) in picked.iter().cloned().enumerate() {
+        let (args, own, client) = (args.clone(), own.clone(), client.clone());
+        set.spawn(async move { (i, probe(&name, &w, &args, &own, &client, limit).await) });
+    }
+    let mut out: Vec<Option<WorkerStatus>> = vec![None; picked.len()];
+    while let Some(r) = set.join_next().await {
+        if let Ok((i, s)) = r {
+            out[i] = Some(s);
+        }
+    }
+    out.into_iter().zip(picked).map(|(s, (name, w))| s.unwrap_or(WorkerStatus {
+        name, drain: w.drain, jobs: w.jobs, error: Some("the status probe failed".into()), ..Default::default()
+    })).collect()
+}
+
+/// One line about a worker, for `dat worker status`, setup and doctor.
+pub fn summary(s: &WorkerStatus) -> String {
+    let drain = if s.drain { "; draining" } else { "" };
+    let Some(c) = &s.capacity else {
+        return format!("{}: {}{drain}", if s.reachable { "reachable, no status" } else { "unreachable" }, s.error.as_deref().unwrap_or("?"));
+    };
+    let gib = crate::stack::gib;
+    let docker = c.docker.as_deref().map_or("no Docker".to_string(), |v| format!("Docker {v}"));
+    let mut line = format!("reachable in {} ms, dat {}, {docker}, {}, boxes {}/{} ({} of {}), jobs {}/{} from here ({} on the worker{})",
+        s.rtt_ms.unwrap_or(0), c.version, if c.sysbox { "Sysbox" } else { "no Sysbox" }, c.boxes.running, c.boxes.max,
+        gib(c.boxes.used), gib(c.boxes.budget), c.jobs.mine, s.jobs, c.jobs.running,
+        c.jobs.max.map_or(String::new(), |m| format!(", max {m}")));
+    let names = |ok: bool| c.repos.iter().filter(|(_, r)| r.ok == ok).map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
+    if !names(true).is_empty() {
+        line += &format!("; runnable: {}", names(true));
+    }
+    if !names(false).is_empty() {
+        line += &format!("; not runnable: {}", names(false));
+    }
+    let failing = c.checks.iter().filter(|x| !x.ok).count();
+    if failing > 0 {
+        line += &format!("; {failing} check(s) fail (`dat worker check {}`)", s.name);
+    }
+    line + drain
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,5 +728,32 @@ esac
         let many: Vec<serde_json::Value> = (0..65).map(|i| json!({"name": format!("r{i}")})).collect();
         assert!(check(json!({"repos": many})).is_err());
         assert!(serde_json::from_value::<StatusArgs>(json!({"repos": [], "paths": ["/etc"]})).is_err(), "unknown fields are refused");
+    }
+
+    #[tokio::test]
+    async fn one_dead_worker_does_not_stall_the_others() {
+        let tmp = tempfile::tempdir().unwrap();
+        crate::profile::test_bundle(tmp.path(),
+            "workers:\n  hangs: {root: /tmp/h, command: [sleep, '30']}\n  dies: {root: /tmp/d, command: ['false']}\n", "{}\n");
+        let p = crate::profile::load(tmp.path(), "t").unwrap();
+        let started = std::time::Instant::now();
+        let all = status_all(tmp.path(), &p, &[], Duration::from_secs(1)).await;
+        assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+        assert_eq!(all.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["dies", "hangs"]);
+        assert!(all.iter().all(|s| !s.reachable && s.capacity.is_none()));
+        assert!(all[1].error.as_deref().unwrap().contains("no answer within 1 s"), "{:?}", all[1]);
+        assert!(summary(&all[0]).starts_with("unreachable: "), "{}", summary(&all[0]));
+    }
+
+    #[test]
+    fn setup_host_repos_stay_on_the_laptop() {
+        let tmp = tempfile::tempdir().unwrap();
+        crate::profile::test_bundle(tmp.path(), "{}\n",
+            "calc: {vcs: local, source: /x}\nweb: {vcs: local, source: /y, commands: {setup_host: npm ci --ignore-scripts}}\n");
+        let p = crate::profile::load(tmp.path(), "t").unwrap();
+        let (args, own) = laptop_needs(tmp.path(), &p);
+        assert_eq!(args.repos.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["calc"]);
+        assert_eq!(args.agent_images, ["dat/agent-base"], "no config/agents.yaml: the default image");
+        assert!(!own["web"].ok && own["web"].why.contains("setup_host"));
     }
 }

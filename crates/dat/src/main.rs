@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "dat", about = "dev-agent-team orchestrator")]
+#[command(name = "dat", version, about = "dev-agent-team orchestrator")]
 struct Cli {
     /// Bundle root (.env, config/, prompts/, schemas/, data/). Default: ~/.local/share/dev-agent-team
     /// for a deb/rpm install, else the current directory if it is one, else the checkout
@@ -45,7 +45,7 @@ enum Cmd {
         #[command(subcommand)]
         action: StackCmd,
     },
-    /// LAN worker processes (run on the worker; the laptop starts `rpc` over SSH).
+    /// LAN workers: this laptop's list, checks, setup and status; the daemon and its pipe on a worker.
     Worker {
         #[command(subcommand)]
         action: WorkerCmd,
@@ -188,9 +188,9 @@ enum StackCmd {
 
 #[derive(Subcommand)]
 enum WorkerCmd {
-    /// Serve ops on data/worker/daemon.sock; started on demand by `rpc`.
+    /// Serve ops on data/worker/daemon.sock; started on demand by `rpc` (on the worker).
     Daemon,
-    /// Pipe stdio to the daemon socket, starting the daemon if needed.
+    /// Pipe stdio to the daemon socket, starting the daemon if needed (on the worker).
     Rpc,
     /// git ext:: transport helper: pipes git's protocol into a dat tunnel socket.
     #[command(hide = true)]
@@ -200,6 +200,65 @@ enum WorkerCmd {
         #[arg(long)]
         id: String,
     },
+    /// This laptop's workers (config/local/<profile>/profile.yaml).
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a worker reached over ssh.
+    Add {
+        name: String,
+        /// user@host[:port]
+        #[arg(long)]
+        ssh: String,
+        /// dat's folder on the worker: absolute or ~/…
+        #[arg(long)]
+        worker_root: String,
+        /// Agent jobs at once on that worker.
+        #[arg(long, default_value_t = 3)]
+        jobs: usize,
+    },
+    /// Remove a worker (refused while unfinished runs use it).
+    Rm { name: String },
+    /// Reach a worker, shake hands and run its doctor.
+    Check {
+        name: String,
+        /// JSON, with failures in the output (exit code 0).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Prepare a worker over ssh: dat, images, daemon. Idempotent; never runs sudo.
+    Setup {
+        name: String,
+        /// JSON lines: steps, build output, then {"done": true, "ok": …}.
+        #[arg(long)]
+        json: bool,
+        /// Restart the worker's daemon after updating dat, even with ops running there.
+        #[arg(long)]
+        restart: bool,
+        /// Also install a systemd user unit for the daemon.
+        #[arg(long)]
+        systemd: bool,
+    },
+    /// No new runs on a worker; its runs finish (`--undo` takes runs again).
+    Drain {
+        name: String,
+        #[arg(long)]
+        undo: bool,
+    },
+    /// Live status of the workers (all, or those named), each within 15 s, in parallel.
+    Status {
+        names: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+impl WorkerCmd {
+    /// Runs on the worker, with the worker's root: no bundle, no profile, no DB.
+    fn on_worker(&self) -> bool {
+        matches!(self, WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::Relay { .. })
+    }
 }
 
 #[tokio::main]
@@ -211,11 +270,13 @@ async fn main() -> Result<()> {
     }
     // A worker root is always named (the laptop passes it): no guessing a bundle on a worker.
     // It may not exist yet the first time the laptop connects.
-    if let Cmd::Worker { .. } = &cli.cmd {
-        // Git here runs on content a laptop chose: never with the worker owner's git config.
-        dat_core::git::set_worker_mode();
-        let Some(r) = &cli.root else { bail!("dat worker needs --root <dir> (or DAT_ROOT): the worker's dat root") };
-        std::fs::create_dir_all(r)?;
+    if let Cmd::Worker { action } = &cli.cmd {
+        if action.on_worker() {
+            // Git here runs on content a laptop chose: never with the worker owner's git config.
+            dat_core::git::set_worker_mode();
+            let Some(r) = &cli.root else { bail!("dat worker needs --root <dir> (or DAT_ROOT): the worker's dat root") };
+            std::fs::create_dir_all(r)?;
+        }
     }
     let bundle = |d: &std::path::Path| d.join("profiles/default/profile.yaml").is_file();
     let root = cli.root.clone()
@@ -226,11 +287,13 @@ async fn main() -> Result<()> {
     let root = std::fs::canonicalize(&root)?;
     // A worker has no bundle, no DB and no profile.
     if let Cmd::Worker { action } = &cli.cmd {
-        return match action {
-            WorkerCmd::Daemon => worker::daemon::run(&root).await,
-            WorkerCmd::Rpc => worker::pipe::rpc(&root),
-            WorkerCmd::Relay { .. } => unreachable!("dispatched above"),
-        };
+        if action.on_worker() {
+            return match action {
+                WorkerCmd::Daemon => worker::daemon::run(&root).await,
+                WorkerCmd::Rpc => worker::pipe::rpc(&root),
+                _ => unreachable!("dispatched above"),
+            };
+        }
     }
     if let Cmd::GitCredential { provider, host, action } = &cli.cmd {
         return config::git_credential(&root, provider, host, action);
@@ -249,7 +312,21 @@ async fn main() -> Result<()> {
     }
     let conn = db::open(&root.join("data/state.db"))?;
     match cli.cmd {
-        Cmd::GitCredential { .. } | Cmd::PackageNew { .. } | Cmd::PackageCheck | Cmd::Worker { .. } => unreachable!(),
+        Cmd::GitCredential { .. } | Cmd::PackageNew { .. } | Cmd::PackageCheck => unreachable!(),
+        Cmd::Worker { action } => match action {
+            WorkerCmd::List { json } => worker::cli::list(&root, json)?,
+            WorkerCmd::Add { name, ssh, worker_root, jobs } => worker::cli::add(&root, &conn, &name, &ssh, &worker_root, jobs)?,
+            WorkerCmd::Rm { name } => worker::cli::rm(&root, &conn, &name)?,
+            WorkerCmd::Drain { name, undo } => worker::cli::drain(&root, &conn, &name, !undo)?,
+            WorkerCmd::Check { name, json } => {
+                if !worker::cli::check(&root, &name, json).await? {
+                    std::process::exit(1);
+                }
+            }
+            WorkerCmd::Status { names, json } => worker::cli::status(&root, &names, json).await?,
+            WorkerCmd::Setup { .. } => bail!("dat worker setup comes in Task 5"),
+            WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::Relay { .. } => unreachable!("dispatched above"),
+        },
         Cmd::Serve { max_jobs, model } => { loop {
             let profile = profile::load(&root, &profile::active_name(&root))?;
             let automation = profile.features().coding || profile.features().reviews;

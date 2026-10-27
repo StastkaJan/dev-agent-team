@@ -137,3 +137,76 @@ fn worker_help_hides_the_relay() {
     assert!(help.contains("daemon") && help.contains("rpc"), "{help}");
     assert!(!help.contains("relay"), "{help}");
 }
+
+/// A laptop bundle with profile `t`, whose local layer is `local`.
+fn laptop(dir: &Path, local: &str) -> std::path::PathBuf {
+    let l = dir.join("laptop");
+    std::fs::create_dir_all(l.join("profiles/default")).unwrap();
+    std::fs::write(l.join("profiles/default/profile.yaml"),
+        "tracker: {kind: local, trigger_keyword: '@claude'}\nvcs_defaults: {branch: 'w-{{issue_key}}'}\nplan_review: {max_chunks: 3}\n").unwrap();
+    std::fs::create_dir_all(l.join("config/local/t")).unwrap();
+    std::fs::write(l.join("config/active_profile"), "t").unwrap();
+    std::fs::write(l.join("config/local/t/profile.yaml"), local).unwrap();
+    l
+}
+
+/// `laptop` with worker `loop`: `dat worker rpc` on `worker`, no ssh.
+fn loopback(dir: &Path, worker: &Path) -> std::path::PathBuf {
+    laptop(dir, &format!("workers:\n  loop:\n    root: {w}\n    command: [{DAT}, worker, rpc, --root, {w}]\n", w = worker.display()))
+}
+
+#[test]
+fn dat_reports_its_version() {
+    let out = Command::new(DAT).arg("--version").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), format!("dat {}", env!("CARGO_PKG_VERSION")));
+}
+
+#[test]
+fn status_and_check_reach_a_loopback_worker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = fake_docker_path(tmp.path());
+    let w = tmp.path().join("worker");
+    let _stop = StopDaemon(&w);
+    let l = loopback(tmp.path(), &w);
+    let out = dat(&l, &path).env_remove("DAT_PROFILE").args(["worker", "status", "--json"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v[0]["name"], "loop");
+    assert_eq!(v[0]["reachable"], true, "{v}");
+    assert_eq!(v[0]["capacity"]["version"], env!("CARGO_PKG_VERSION"));
+    assert!(v[0]["capacity"]["docker"].is_null(), "the fake docker reports no server: {v}");
+    let out = dat(&l, &path).env_remove("DAT_PROFILE").args(["worker", "check", "--json", "loop"]).output().unwrap();
+    assert!(out.status.success(), "--json reports failures in its output: {}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false, "no Docker on this worker: {v}");
+    assert_eq!(v["checks"][0]["name"], "Connection");
+    assert_eq!(v["checks"][0]["ok"], true, "{v}");
+    assert!(v["checks"].as_array().unwrap().iter().any(|c| c["name"] == "Docker" && c["ok"] == false), "{v}");
+    let human = dat(&l, &path).env_remove("DAT_PROFILE").args(["worker", "check", "loop"]).output().unwrap();
+    assert_eq!(human.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&human.stdout).contains("FIX  Docker"), "{}", String::from_utf8_lossy(&human.stdout));
+}
+
+#[test]
+fn worker_add_drain_rm_keep_the_rest_of_the_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = fake_docker_path(tmp.path());
+    let head = "# my settings\nboxes:\n  max: 1 # one box\n";
+    let l = laptop(tmp.path(), head);
+    let run = |args: &[&str]| {
+        let o = dat(&l, &path).env_remove("DAT_PROFILE").args(args).output().unwrap();
+        assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    let file = || std::fs::read_to_string(l.join("config/local/t/profile.yaml")).unwrap();
+    run(&["worker", "add", "desk", "--ssh", "mrc@desk.lan", "--worker-root", "~/dat-worker", "--jobs", "2"]);
+    run(&["worker", "drain", "desk"]);
+    assert!(file().starts_with(head), "{}", file());
+    let list: serde_json::Value = serde_json::from_str(&run(&["worker", "list", "--json"])).unwrap();
+    assert_eq!((list["workers"][0]["drain"].clone(), list["workers"][0]["jobs"].clone()), (serde_json::json!(true), serde_json::json!(2)));
+    assert!(run(&["worker", "list"]).contains("desk"));
+    let bad = dat(&l, &path).env_remove("DAT_PROFILE").args(["worker", "add", "x", "--ssh", "nohost", "--worker-root", "~/w"]).output().unwrap();
+    assert!(!bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("user@host"));
+    run(&["worker", "rm", "desk"]);
+    assert!(file().starts_with(head) && !file().contains("desk"), "{}", file());
+}

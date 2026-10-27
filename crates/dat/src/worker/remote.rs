@@ -451,7 +451,7 @@ impl RemoteExecutor {
 
     /// Who this laptop is to the worker: boxes it starts there are reaped only by it.
     pub fn client_id(&self) -> String {
-        format!("{}:{}", super::hostname(), self.root.display())
+        super::client_id(&self.root)
     }
 
     fn live_conn(&self) -> Option<Arc<Conn>> {
