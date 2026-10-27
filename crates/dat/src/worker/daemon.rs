@@ -77,6 +77,8 @@ pub struct Daemon {
     /// Worktree key → held for a whole agent job or gate, so one can't swap a workspace path
     /// for a symlink between another's checks and its mounts.
     turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Held while a job dir's `.owner` is checked and written.
+    jobs_lock: Mutex<()>,
 }
 
 pub struct Handle {
@@ -119,6 +121,7 @@ pub async fn spawn(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: 
         root: root.to_path_buf(), name: name.into(), exec, ops, relay_exe,
         live: Mutex::new(HashMap::new()), sessions: Mutex::new(HashMap::new()), next_session: AtomicU64::new(1),
         worktrees, owners_lock: tokio::sync::Mutex::new(()), turns: Mutex::new(HashMap::new()),
+        jobs_lock: Mutex::new(()),
     });
     let d = daemon.clone();
     let accept = tokio::spawn(async move {
@@ -339,7 +342,10 @@ impl Daemon {
                 if let Some(o) = args.as_object_mut() {
                     o.insert("proxy_key".into(), json!(key));
                 }
-                (args["id"].as_str().filter(|j| super::ops::valid_id(j)).map(String::from), Some(key))
+                // Only a job id this laptop owns goes into the meta a restart cleans up after;
+                // `run_op` fails the op otherwise.
+                let job = args["id"].as_str().filter(|j| super::ops::valid_id(j) && self.claim_job(j, &me.client).is_ok());
+                (job.map(String::from), Some(key))
             }
             _ => (None, None),
         };
@@ -464,8 +470,8 @@ impl Daemon {
     }
 
     /// `data/jobs/<job>` is the laptop's that used it first (its `.owner` file).
-    async fn claim_job(&self, job: &str, client: &str) -> Result<()> {
-        let _one = self.owners_lock.lock().await;
+    fn claim_job(&self, job: &str, client: &str) -> Result<()> {
+        let _one = self.jobs_lock.lock().unwrap();
         let dir = self.root.join("data/jobs").join(job);
         if let Ok(o) = std::fs::read_to_string(dir.join(".owner")) {
             ensure!(o == client, "job {job} belongs to another laptop");
@@ -514,12 +520,13 @@ impl Daemon {
             }
             "git" => {
                 let g: GitArgs = args(&op, a)?;
-                self.own_worktree(&g.wt, None, &owner.client).await?;
+                let key = self.own_worktree(&g.wt, None, &owner.client).await?;
                 match &g.op {
                     GitOp::Diff { base, .. } | GitOp::ChangedFiles { base } | GitOp::Squash { base, .. } => commit_id(base)?,
                     GitOp::ResetTo { sha } => commit_id(sha)?,
                     GitOp::Head | GitOp::CommitAll { .. } => {}
                 }
+                let _turn = self.turn(&key).await;
                 serde_json::to_value(exec.git(&g.wt, g.op).await?)?
             }
             "prepare_worktree" => {
@@ -533,9 +540,10 @@ impl Daemon {
             }
             "restart" => {
                 let r: RestartArgs = args(&op, a)?;
-                self.own_worktree(&r.wt, None, &owner.client).await?;
+                let key = self.own_worktree(&r.wt, None, &owner.client).await?;
                 crate::git::check_branch(&r.branch)?;
                 commit_id(&r.base)?;
+                let _turn = self.turn(&key).await;
                 exec.restart(&r.wt, &r.branch, &r.base).await?;
                 Value::Null
             }
@@ -589,7 +597,7 @@ impl Daemon {
             _turn = Some(self.turn(&key).await);
             crate::runner::check_workspace(&spec.agent, wt)?;
         }
-        self.claim_job(&spec.id, &owner.client).await?;
+        self.claim_job(&spec.id, &owner.client)?;
         let emit = self.emitter(id);
         let secret = spec.token.1.clone();
         let mut sink = |line: &str, _: &Signal| emit(json!({"line": crate::runner::redact(line, &secret)}));
@@ -1062,13 +1070,46 @@ mod tests {
     #[tokio::test]
     async fn a_job_id_belongs_to_the_laptop_that_used_it_first() {
         let tmp = tempfile::tempdir().unwrap();
-        let _d = up(tmp.path()).await;
+        let d = up(tmp.path()).await;
         let sock = socket_path(tmp.path());
         let (mut a, mut b) = (Client::hello_as(&sock, "laptop-a").await, Client::hello_as(&sock, "laptop-b").await);
         let job = serde_json::to_value(fake_job(&["x"], 0)).unwrap();
         a.run("j1", "agent_job", job.clone()).await.unwrap();
         assert_eq!(std::fs::read_to_string(tmp.path().join("data/jobs/job-1/.owner")).unwrap(), "laptop-a");
         a.run("j2", "agent_job", job.clone()).await.unwrap();
-        assert!(b.run("j3", "agent_job", job).await.unwrap_err().contains("job job-1 belongs to another laptop"));
+        // B's op never names A's job: a restart would otherwise remove A's container.
+        let mut slow = fake_job(&["x"; 20], 200);
+        slow.id = "job-1".into();
+        b.send(&start("j3", "agent_job", serde_json::to_value(&slow).unwrap())).await;
+        assert!(matches!(b.recv().await, Some(Msg::Started { .. })));
+        assert_eq!(d.daemon.ops.meta("j3").unwrap().job, None);
+        b.send(&Msg::Follow { id: "j3".into(), from_seq: 0 }).await;
+        assert!(b.follow_to_end("j3").await.1.unwrap_err().contains("job job-1 belongs to another laptop"));
+    }
+
+    #[tokio::test]
+    async fn git_and_restart_wait_for_the_worktrees_turn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let wt = tmp.path().join("data/worktrees/K-1");
+        std::fs::create_dir_all(&wt).unwrap();
+        let mut c = Client::hello(&socket_path(tmp.path())).await;
+        let mut job = fake_job(&["x"; 5], 100);
+        job.worktree = Some(wt.clone());
+        c.send(&start("s1", "agent_job", serde_json::to_value(&job).unwrap())).await;
+        c.send(&Msg::Follow { id: "s1".into(), from_seq: 0 }).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        c.send(&start("g1", "git", json!({"wt": wt, "op": {"reset_to": {"sha": "a".repeat(40)}}}))).await;
+        c.send(&Msg::Follow { id: "g1".into(), from_seq: 0 }).await;
+        c.send(&start("g2", "restart", json!({"wt": wt, "branch": "dat-K-1", "base": "a".repeat(40)}))).await;
+        c.send(&Msg::Follow { id: "g2".into(), from_seq: 0 }).await;
+        let mut order = vec![];
+        while order.len() < 3 {
+            if let Some(Msg::Result { id, err, .. }) = c.recv().await {
+                assert_eq!(err, None, "{id}");
+                order.push(id);
+            }
+        }
+        assert_eq!(order[0], "s1", "git and restart waited for the job: {order:?}");
     }
 }
