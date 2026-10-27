@@ -65,6 +65,17 @@ pub fn hostname() -> String {
         .unwrap_or_else(|| "localhost".into())
 }
 
+/// FNV-1a 64 of `bytes` as 16 hex digits: the local profile file's revision (settings) and a
+/// setup context's `dat.setup` label. The same on every build and machine, unlike `DefaultHasher`.
+pub fn digest(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
 /// A remote call ended with a verdict about its op (a result, a failure, a daemon restart),
 /// not with a lost connection: only then may the laptop forget the op.
 pub fn settled_err(e: &anyhow::Error) -> bool {

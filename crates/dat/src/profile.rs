@@ -276,6 +276,23 @@ impl Worker {
         a.extend(["--".into(), target, "dat".into(), "worker".into(), "rpc".into(), "--root".into(), self.root.clone()]);
         a
     }
+
+    /// This entry as the YAML a save writes: only the fields that are set, `jobs` always.
+    pub fn to_yaml(&self) -> Value {
+        let mut m = serde_yaml::Mapping::new();
+        if let Some(s) = &self.ssh {
+            m.insert("ssh".into(), s.as_str().into());
+        }
+        m.insert("root".into(), self.root.as_str().into());
+        m.insert("jobs".into(), Value::Number(serde_yaml::Number::from(self.jobs as u64)));
+        if self.drain {
+            m.insert("drain".into(), true.into());
+        }
+        if let Some(c) = &self.command {
+            m.insert("command".into(), Value::Sequence(c.iter().map(|a| a.as_str().into()).collect()));
+        }
+        Value::Mapping(m)
+    }
 }
 
 /// `512m`, `1.5g`, `2048` (bytes).
@@ -643,6 +660,31 @@ mod tests {
         std::fs::write(tmp.path().join("config/local/t/profile.yaml"), "workers:\n  desk: {ssh: nohost, root: ~/w}\n").unwrap();
         let e = format!("{:#}", load(tmp.path(), "t").unwrap_err());
         assert!(e.contains("workers.desk") && e.contains("user@host"), "{e}");
+    }
+
+    #[test]
+    fn worker_validation_cases_shared_with_the_app() {
+        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!("../tests/fixtures/workers/cases.json")).unwrap();
+        assert!(cases.len() > 30);
+        for c in cases {
+            let w: Worker = serde_json::from_value(c["worker"].clone()).unwrap();
+            let got = w.check(c["name"].as_str().unwrap());
+            match c["error"].as_str() {
+                None => assert!(got.is_ok(), "{c}: {got:?}"),
+                Some(want) => assert!(got.as_ref().is_err_and(|e| e.to_string().contains(want)), "{c}: {got:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn workers_serialize_only_what_is_set() {
+        let w: Worker = serde_yaml::from_str("{ssh: mrc@desk.lan, root: ~/w}").unwrap();
+        let back: Worker = serde_yaml::from_value(w.to_yaml()).unwrap();
+        assert_eq!(back, w);
+        let text = serde_yaml::to_string(&w.to_yaml()).unwrap();
+        assert!(text.contains("jobs: 3") && !text.contains("drain") && !text.contains("command"), "{text}");
+        let c: Worker = serde_yaml::from_str("{root: /w, drain: true, command: [dat, worker, rpc]}").unwrap();
+        assert_eq!(serde_yaml::from_value::<Worker>(c.to_yaml()).unwrap(), c);
     }
 
     #[test]
