@@ -66,6 +66,9 @@ impl Executor for FakeExecutor {
                 let env = format!("{}={}", spec.token.0, spec.token.1);
                 on_line(&env, &dat_core::stream::parse_line(&env));
             }
+            if spec.input["panic_with_token"] == true {
+                panic!("agent panicked holding {}", spec.token.1);
+            }
             if spec.input["fail_with_token"] == true {
                 bail!("agent died holding {}", spec.token.1);
             }

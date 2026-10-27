@@ -379,6 +379,22 @@ fn redact_value(v: Value, secret: &str) -> Value {
     }
 }
 
+/// `fut`, with a panic in it as `Err(())`: a panicking op still finishes (failed), so its
+/// followers hear, instead of waiting for the hourly cleanup. The panic hook already printed it.
+struct CatchPanic<F>(std::pin::Pin<Box<F>>);
+
+impl<F: std::future::Future> std::future::Future for CatchPanic<F> {
+    type Output = Result<F::Output, ()>;
+
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+        let fut = self.get_mut().0.as_mut();
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fut.poll(cx))) {
+            Ok(p) => p.map(Ok),
+            Err(_) => std::task::Poll::Ready(Err(())),
+        }
+    }
+}
+
 fn commit_id(rev: &str) -> Result<()> {
     ensure!(crate::git::valid_sha(rev), "{rev:?} is not a commit id");
     Ok(())
@@ -550,7 +566,12 @@ impl Daemon {
         let mut live = self.live.lock().unwrap();
         let (this, owner, task_id) = (self.clone(), me.clone(), id.clone());
         let task = tokio::spawn(async move {
-            let result: OpResult = this.clone().run_op(task_id.clone(), op, args, owner).await.map_err(|e| format!("{e:#}"));
+            let run = CatchPanic(Box::pin(this.clone().run_op(task_id.clone(), op, args, owner)));
+            let result: OpResult = match run.await {
+                Ok(r) => r.map_err(|e| format!("{e:#}")),
+                // Without the payload: it could quote anything, the job's token among it.
+                Err(()) => Err("the op panicked on the worker; its daemon log says where".into()),
+            };
             let status = if result.is_ok() { Status::Done } else { Status::Failed };
             if let Err(e) = this.ops.finish(&task_id, &result, status) {
                 eprintln!("worker daemon: op {task_id}: {e:#}");
@@ -1287,6 +1308,20 @@ mod tests {
                 assert!(!std::fs::read_to_string(f.path()).unwrap().contains("sekrit-token"), "{} holds the token", f.path().display());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_panicking_op_fails_without_its_panic_message() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let mut c = Client::hello(&socket_path(tmp.path())).await;
+        let mut job = fake_job(&[], 0);
+        job.input["panic_with_token"] = json!(true);
+        let e = c.run("p1", "agent_job", serde_json::to_value(&job).unwrap()).await.unwrap_err();
+        assert!(e.contains("panicked") && !e.contains("sekrit-token"), "{e}");
+        assert_eq!(d.daemon.ops.status("p1").unwrap(), Some(Status::Failed));
+        assert!(!d.daemon.live.lock().unwrap().contains_key("p1"), "no longer live");
+        c.run("p2", "agent_job", serde_json::to_value(fake_job(&["x"], 0)).unwrap()).await.unwrap();
     }
 
     #[tokio::test]
