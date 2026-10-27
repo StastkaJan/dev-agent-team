@@ -426,14 +426,14 @@ pub fn resolve_files(source: &Path, wt: &Path, patterns: &[String]) -> anyhow::R
     let mut out: Vec<(PathBuf, String)> = Vec::new();
     for pat in patterns {
         anyhow::ensure!(!pat.starts_with(':'), "files: {pat:?} is a magic git pathspec; list file paths or globs");
-        let ls = std::process::Command::new("git").arg("-C").arg(source)
+        let ls = crate::git::git_cmd(source)?
             .args(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", pat]).output()?;
         anyhow::ensure!(ls.status.success(), "git ls-files {pat} in {}", source.display());
         let rels: Vec<String> = String::from_utf8(ls.stdout)?.split('\0').filter(|s| !s.is_empty()).map(String::from).collect();
         // Patterns are pathspecs: a directory matches every ignored file below it.
         anyhow::ensure!(rels.len() <= MAX_FILES_PER_PATTERN, "files: {pat} matched {} files; list files, not directories", rels.len());
         if rels.is_empty() {
-            let tracked = std::process::Command::new("git").arg("-C").arg(source).args(["ls-files", "--", pat]).output()?;
+            let tracked = crate::git::git_cmd(source)?.args(["ls-files", "--", pat]).output()?;
             anyhow::ensure!(tracked.stdout.is_empty(),
                 "files: {pat:?} is tracked by git, so every worktree already has it; remove it from `files:`");
             anyhow::bail!("files: {pat:?} matched nothing ignored in {}", source.display());
@@ -442,7 +442,7 @@ pub fn resolve_files(source: &Path, wt: &Path, patterns: &[String]) -> anyhow::R
             let src = source.join(&rel);
             let meta = std::fs::symlink_metadata(&src).with_context(|| src.display().to_string())?;
             anyhow::ensure!(meta.is_file(), "files: {rel} must be a regular file");
-            let ignored = std::process::Command::new("git").arg("-C").arg(wt).args(["check-ignore", "-q", "--", &rel]).output()?;
+            let ignored = crate::git::git_cmd(wt)?.args(["check-ignore", "-q", "--", &rel]).output()?;
             ignore_verdict(ignored.status.code(), &String::from_utf8_lossy(&ignored.stderr), &rel)?;
             if !out.iter().any(|(_, r)| r == &rel) { out.push((src, rel)); }
         }
@@ -606,11 +606,12 @@ fn box_dir(root: &Path, key: &str) -> PathBuf {
 /// Box keys name files under data/boxes and docker objects: ASCII alphanumerics, `-`, `_`, `.`
 /// only, no `..`.
 pub fn valid_key(k: &str) -> bool {
-    !k.is_empty() && !k.contains("..") && k.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    // `<key>.gitdir` is a worktree's pin (git::pin_path).
+    !k.is_empty() && !k.contains("..") && !k.ends_with(".gitdir") && k.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 pub fn check_key(k: &str) -> Result<()> {
-    anyhow::ensure!(valid_key(k), "invalid box key {k:?}: use ASCII letters, digits, `-`, `_` and `.` (no `..`, no `/`)");
+    anyhow::ensure!(valid_key(k), "invalid box key {k:?}: use ASCII letters, digits, `-`, `_` and `.` (no `..`, no `/`, no `.gitdir` ending)");
     Ok(())
 }
 
@@ -1745,7 +1746,7 @@ mod tests {
     #[test]
     fn keys_are_plain_names() {
         for k in ["AYM-1", "calcstack-1", "a_b.c", "K1"] { assert!(valid_key(k), "{k}"); }
-        for k in ["", "../x", "a/b", "..", "a..b", "a b", "k\u{e9}", "-/"] { assert!(!valid_key(k), "{k:?}"); }
+        for k in ["", "../x", "a/b", "..", "a..b", "a b", "k\u{e9}", "-/", "K-1.gitdir"] { assert!(!valid_key(k), "{k:?}"); }
     }
 
     #[tokio::test]

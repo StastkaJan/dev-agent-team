@@ -67,10 +67,11 @@ pub async fn refs(root: &Path, profile: &crate::profile::Profile) -> Vec<(String
     refs
 }
 
-/// Common git dir of a linked worktree (`gitdir: <common>/worktrees/<name>` in its .git file).
+/// Common git dir of a linked worktree, from its pin (`<common>/worktrees/<name>`), never from
+/// the agent-writable .git file.
 fn worktree_git_dir(wt: &Path) -> Option<PathBuf> {
-    let link = std::fs::read_to_string(wt.join(".git")).ok()?;
-    let dir = Path::new(link.strip_prefix("gitdir:")?.trim()).parent()?;
+    let git_dir = crate::git::pinned_git_dir(wt).ok()??;
+    let dir = git_dir.parent()?;
     (dir.file_name()? == "worktrees").then(|| dir.parent().map(Path::to_path_buf)).flatten()
 }
 
@@ -977,11 +978,36 @@ mod tests {
     #[test]
     fn linked_worktree_git_dir_is_mounted_at_its_host_path() {
         let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join(".git"), "gitdir: /src/aym/.git/worktrees/K-1\n").unwrap();
+        let wt = tmp.path().join("K-1");
+        std::fs::create_dir(&wt).unwrap();
+        std::fs::write(crate::git::pin_path(&wt), "/src/aym/.git/worktrees/K-1").unwrap();
+        // The agent-writable .git file is never read for the mount.
+        std::fs::write(wt.join(".git"), "gitdir: /etc/worktrees/K-1\n").unwrap();
         let a = agent("rw", &[], &[]);
-        assert!(args_for(&a, Some(tmp.path())).contains("-v /src/aym/.git:/src/aym/.git:ro"));
+        let s = args_for(&a, Some(&wt));
+        assert!(s.contains("-v /src/aym/.git:/src/aym/.git:ro") && !s.contains("/etc"), "{s}");
         let a = agent("none", &[], &[]);
-        assert!(!args_for(&a, Some(tmp.path())).contains("/src/aym/.git"));
+        assert!(!args_for(&a, Some(&wt)).contains("/src/aym/.git"));
+    }
+
+    #[test]
+    fn mounts_follow_the_pin_not_a_rewritten_dot_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = |dir: &Path, args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(dir).args(args).status().unwrap().success());
+        let src = tmp.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        git(&src, &["init", "-q", "-b", "master"]);
+        git(&src, &["-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init"]);
+        let wt = tmp.path().join("data/worktrees/K-1");
+        crate::git::prepare(&src, &wt, "dat-K-1", "master").unwrap();
+        let evil = wt.join("evil/worktrees/K-1");
+        std::fs::create_dir_all(&evil).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", evil.display())).unwrap();
+        let common = worktree_git_dir(&wt).unwrap();
+        assert_eq!(std::fs::canonicalize(common).unwrap(), std::fs::canonicalize(src.join(".git")).unwrap());
+        // No pin and an untrusted .git: nothing is mounted.
+        std::fs::remove_file(crate::git::pin_path(&wt)).unwrap();
+        assert_eq!(worktree_git_dir(&wt), None);
     }
 
     #[test]
