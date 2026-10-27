@@ -1,6 +1,6 @@
 //! Agent listener :8080 — one stateless MCP endpoint per upstream server (spec §6).
 
-use crate::{cap, limits, state::State};
+use crate::{cap, limits, state::State, upstream::{Health, Upstream}};
 use dat_core::mcp::{Grant, ToolCfg};
 use rmcp::{handler::server::ServerHandler, model::*, service::RequestContext, ErrorData as McpError, RoleServer,
     transport::streamable_http_server::{session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService}};
@@ -56,7 +56,11 @@ impl Handler {
 
 }
 
-fn unavailable(state: &State, server: &str, reason: &str) -> CallToolResult {
+/// Upstream failure text (spec §7); the OAuth text when the server needs a login.
+fn unavailable(state: &State, up: &Upstream, server: &str, reason: &str) -> CallToolResult {
+    if up.health() == Health::NeedsLogin {
+        return err(format!("dat-mcp: authorization for '{server}' expired; the operator has been notified."));
+    }
     err(format!("dat-mcp: upstream '{server}' unavailable ({}). Retry at most once; otherwise report the monitoring gap in your output.",
         state.redactor().apply(reason)))
 }
@@ -131,7 +135,7 @@ impl ServerHandler for Handler {
         let schema = match up.tools().await {
             Err(e) => {
                 audit(Some(&g.job), "upstream_error", base);
-                return Ok(unavailable(&self.state, &self.server, &e).into());
+                return Ok(unavailable(&self.state, &up, &self.server, &e).into());
             }
             Ok(ts) => match ts.into_iter().find(|t| t.name == tool).filter(|t| exposable(t, &tc)) {
                 Some(t) => (*t.input_schema).clone(),
@@ -182,7 +186,7 @@ pub async fn run_call(state: &State, server: &str, tool: &str, args: Map<String,
             line["status"] = "upstream_error".into();
             line["ms"] = (started.elapsed().as_millis() as u64).into();
             state.audit.write(job, line);
-            return unavailable(state, server, &e);
+            return unavailable(state, &up, server, &e);
         }
     };
     let (capped, info) = cap::cap(result, sc.max_result_bytes, &notes, &state.redactor());

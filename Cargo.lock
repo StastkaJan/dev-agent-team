@@ -918,10 +918,12 @@ name = "dat-mcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "dat-core",
  "http",
+ "oauth2",
  "reqwest 0.13.5",
  "rmcp",
  "serde",

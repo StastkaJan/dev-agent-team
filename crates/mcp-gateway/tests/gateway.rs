@@ -186,9 +186,10 @@ async fn host_listener() {
     assert_eq!(p["big"]["ok"], true);
     assert!(p["big"]["data"].as_str().unwrap().contains("\"limit\":5000"));
     assert!(std::fs::read_to_string(g.dir.path().join("audit/j3.jsonl")).unwrap().contains("\"via\":\"prefetch\""));
-    // oauth routes exist (501 until Task 8) and are token-protected
-    let o = c.post(format!("{}/oauth/loki/start", g.host)).bearer_auth(&g.host_token).json(&json!({})).send().await.unwrap();
-    assert_eq!(o.status(), 501);
+    // oauth routes are token-protected; loki is not an OAuth server
+    let o = c.post(format!("{}/oauth/loki/start", g.host)).bearer_auth(&g.host_token)
+        .json(&json!({"redirect_uri": "http://127.0.0.1:9/cb"})).send().await.unwrap();
+    assert_eq!(o.status(), 400);
     assert_eq!(c.post(format!("{}/oauth/loki/start", g.host)).json(&json!({})).send().await.unwrap().status(), 401);
     // reload picks up a changed secret without restart
     std::fs::write(g.dir.path().join("etc/secrets.json"), r#"{"LOKI":"wrong-token-xxxxxxxx"}"#).unwrap();
@@ -196,4 +197,43 @@ async fn host_listener() {
     assert_eq!(r.status(), 200);
     let (_, v) = rpc(&format!("{}/loki", g.agent), Some(&g.key), "tools/call", json!({"name": "query", "arguments": {}})).await;
     assert!(v["result"]["content"][0]["text"].as_str().unwrap().contains("unavailable"));
+}
+
+#[tokio::test]
+async fn oauth_login_refresh_and_needs_login() {
+    let up = fake::start_oauth().await;
+    let g = fake::Gateway::start_oauth(&up, json!({"job": "j4", "role": "r", "tools": {"aym": ["query"]}, "max_calls": 9})).await;
+    let c = reqwest::Client::new();
+    let h: Value = c.get(format!("{}/healthz", g.host)).bearer_auth(&g.host_token).send().await.unwrap().json().await.unwrap();
+    assert_eq!(h["aym"], "needs_login");
+
+    let s: Value = c.post(format!("{}/oauth/aym/start", g.host)).bearer_auth(&g.host_token)
+        .json(&json!({"redirect_uri": "http://127.0.0.1:9/cb"})).send().await.unwrap().json().await.unwrap();
+    assert_eq!(s["origins"], json!([up.origin()]), "{s}");
+    let (code, state) = up.authorize(s["authorize_url"].as_str().unwrap()).await; // follows the URL, returns code+state
+    // wrong origin confirmation is refused
+    let bad = c.post(format!("{}/oauth/aym/finish", g.host)).bearer_auth(&g.host_token)
+        .json(&json!({"code": code, "state": state, "accepted_origins": ["https://evil"]})).send().await.unwrap();
+    assert_eq!(bad.status(), 400);
+    let ok = c.post(format!("{}/oauth/aym/finish", g.host)).bearer_auth(&g.host_token)
+        .json(&json!({"code": code, "state": state, "accepted_origins": [up.origin()]})).send().await.unwrap();
+    assert_eq!(ok.status(), 200);
+    let file = g.dir.path().join("oauth/aym.json");
+    assert!(std::fs::read_to_string(&file).unwrap().contains("r1"));
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+
+    // a call works; after expiry the gateway refreshes (rotation persisted)
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let (_, v) = rpc(&format!("{}/aym", g.agent), Some(&g.key), "tools/call", json!({"name": "query", "arguments": {}})).await;
+    assert_ne!(v["result"]["isError"], true, "{v}");
+    assert!(std::fs::read_to_string(&file).unwrap().contains("r2"));
+
+    // revoke → needs_login and the §7 text
+    up.revoke();
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let (_, v) = rpc(&format!("{}/aym", g.agent), Some(&g.key), "tools/call", json!({"name": "query", "arguments": {}})).await;
+    assert!(v["result"]["content"][0]["text"].as_str().unwrap().contains("authorization for 'aym' expired"), "{v}");
+    let h: Value = c.get(format!("{}/healthz", g.host)).bearer_auth(&g.host_token).send().await.unwrap().json().await.unwrap();
+    assert_eq!(h["aym"], "needs_login");
 }

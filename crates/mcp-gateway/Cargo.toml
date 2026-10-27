@@ -15,6 +15,8 @@ axum = "0.8"
 http = "1"
 tower = { version = "0.5", features = ["util"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+oauth2 = { version = "5", default-features = false }
+async-trait = "0.1"
 time = { version = "0.3", features = ["parsing", "formatting"] }
 
 [dev-dependencies]

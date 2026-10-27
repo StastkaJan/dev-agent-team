@@ -119,6 +119,93 @@ pub async fn start_bearer(token: &str) -> Upstream {
     Upstream { url, token: token.into(), saw_meta, stopped, fail_list, calls, task }
 }
 
+/// Mock OAuth upstream: authorization server (discovery, DCR, token) and an MCP endpoint that
+/// accepts only the access tokens it issued, until revoked.
+pub struct OauthUpstream {
+    pub url: String,
+    revoked: Arc<AtomicBool>,
+}
+
+impl OauthUpstream {
+    pub fn origin(&self) -> String { self.url.trim_end_matches("/mcp").to_string() }
+
+    /// Play the browser: check the authorize URL and return (code, state) as the callback gets them.
+    pub async fn authorize(&self, url: &str) -> (String, String) {
+        assert!(url.starts_with(&format!("{}/authorize?", self.origin())), "{url}");
+        let u = reqwest::Url::parse(url).unwrap();
+        let q: std::collections::HashMap<String, String> = u.query_pairs().into_owned().collect();
+        assert_eq!(q["response_type"], "code");
+        assert_eq!(q["code_challenge_method"], "S256");
+        assert_eq!(q["client_id"], "client-1");
+        ("code-1".into(), q["state"].clone())
+    }
+
+    /// Revoke the grant: access tokens stop working and every later refresh is `invalid_grant`.
+    pub fn revoke(&self) { self.revoked.store(true, Ordering::SeqCst); }
+}
+
+pub async fn start_oauth() -> OauthUpstream {
+    use axum::{routing::{get, post}, Form, Json};
+    type FormMap = std::collections::HashMap<String, String>;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let url = format!("{origin}/mcp");
+    let revoked = Arc::new(AtomicBool::new(false));
+    let fake = Fake { token: "unused".into(), calls: Arc::new(AtomicUsize::new(0)) };
+    let svc = StreamableHttpService::new(move || Ok(fake.clone()), Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig::default().with_legacy_session_mode(false).with_json_response(true));
+    let rv = revoked.clone();
+    let mcp = axum::Router::new().nest_service("/mcp", svc).layer(axum::middleware::from_fn(move |req: Request, next: Next| {
+        let rv = rv.clone();
+        async move {
+            let auth = req.headers().get("authorization").and_then(|h| h.to_str().ok()).unwrap_or_default();
+            if rv.load(Ordering::SeqCst) || !["Bearer a1", "Bearer a2"].contains(&auth) {
+                return Response::builder().status(401)
+                    .header("www-authenticate", r#"Bearer error="invalid_token""#).body(Body::empty()).unwrap();
+            }
+            next.run(req).await
+        }
+    }));
+    let (o1, o2, u1) = (origin.clone(), origin.clone(), url.clone());
+    let prm = move || {
+        let (o, u) = (o1.clone(), u1.clone());
+        async move { Json(json!({"resource": u, "authorization_servers": [o]})) }
+    };
+    let rv = revoked.clone();
+    let app = mcp
+        .route("/.well-known/oauth-protected-resource/mcp", get(prm.clone()))
+        .route("/.well-known/oauth-protected-resource", get(prm))
+        .route("/.well-known/oauth-authorization-server", get(move || {
+            let o = o2.clone();
+            async move { Json(json!({
+                "issuer": o, "authorization_endpoint": format!("{o}/authorize"), "token_endpoint": format!("{o}/token"),
+                "registration_endpoint": format!("{o}/register"), "response_types_supported": ["code"],
+                "code_challenge_methods_supported": ["S256"], "grant_types_supported": ["authorization_code", "refresh_token"],
+            })) }
+        }))
+        .route("/register", post(|Json(r): Json<Value>| async move {
+            (http::StatusCode::CREATED, Json(json!({"client_id": "client-1", "redirect_uris": r["redirect_uris"]})))
+        }))
+        .route("/token", post(move |Form(f): Form<FormMap>| {
+            let rv = rv.clone();
+            async move {
+                let tok = |a: &str, r: &str, exp: u64| (http::StatusCode::OK, Json(json!({
+                    "access_token": a, "token_type": "Bearer", "refresh_token": r, "expires_in": exp})));
+                let field = |k: &str| f.get(k).map(String::as_str);
+                match field("grant_type") {
+                    Some("authorization_code") if field("code") == Some("code-1") && f.contains_key("code_verifier") =>
+                        tok("a1", "r1", 1),
+                    // rotation: r1 is spent, r2 replaces it
+                    Some("refresh_token") if !rv.load(Ordering::SeqCst) && field("refresh_token") == Some("r1") =>
+                        tok("a2", "r2", 3600),
+                    _ => (http::StatusCode::BAD_REQUEST, Json(json!({"error": "invalid_grant"}))),
+                }
+            }
+        }));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    OauthUpstream { url, revoked }
+}
+
 pub struct Gateway {
     pub agent: String,
     pub host: String,
@@ -128,18 +215,28 @@ pub struct Gateway {
 }
 
 impl Gateway {
-    pub async fn start(up: &Upstream, mut grant: Value) -> Gateway {
-        let dir = tempfile::tempdir().unwrap();
-        let p = |s: &str| dir.path().join(s);
-        for d in ["etc", "grants", "oauth"] { std::fs::create_dir_all(p(d)).unwrap(); }
+    pub async fn start(up: &Upstream, grant: Value) -> Gateway {
         let cfg = json!({"servers": {"loki": {"url": up.url, "auth": {"bearer": "LOKI"}, "tools": {
             "query": {"limits": {"args": {"limit": {"max": 500, "default": 100}}}, "deny_args": ["url"]},
             "secret_echo": {},
             "stats": {"read_only": true},
             "mutate": {},
         }}}, "prefetch": {"snap": [{"as": "big", "server": "loki", "tool": "query", "args": {"limit": 5000}}]}});
+        Self::start_with(cfg, json!({"LOKI": up.token}), grant).await
+    }
+
+    /// One OAuth server `aym` (DCR, default scopes) with the read-only tool `query`.
+    pub async fn start_oauth(up: &OauthUpstream, grant: Value) -> Gateway {
+        let cfg = json!({"servers": {"aym": {"url": up.url, "auth": {"oauth": {}}, "tools": {"query": {}}}}});
+        Self::start_with(cfg, json!({}), grant).await
+    }
+
+    async fn start_with(cfg: Value, secrets: Value, mut grant: Value) -> Gateway {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |s: &str| dir.path().join(s);
+        for d in ["etc", "grants", "oauth"] { std::fs::create_dir_all(p(d)).unwrap(); }
         std::fs::write(p("etc/gateway.json"), cfg.to_string()).unwrap();
-        std::fs::write(p("etc/secrets.json"), json!({"LOKI": up.token}).to_string()).unwrap();
+        std::fs::write(p("etc/secrets.json"), secrets.to_string()).unwrap();
         let host_token = "host-token-0123456789abcdef".to_string();
         std::fs::write(p("etc/host.token"), format!("{host_token}\n")).unwrap();
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();

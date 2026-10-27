@@ -42,15 +42,22 @@ impl Upstream {
         if let Some(ca) = cfg.ca_file.as_ref().and_then(|f| std::fs::read(etc.join(f)).ok()) {
             if let Ok(cert) = reqwest::Certificate::from_pem(&ca) { b = b.add_root_certificate(cert); }
         }
+        let health = match &source {
+            TokenSource::Oauth(o) if o.needs_login() => Health::NeedsLogin,
+            _ => Health::Down("not connected yet".into()),
+        };
         Upstream { name: name.into(), cfg, source, http: b.build().expect("http client"), client: AsyncMutex::new(None),
-            tools: Mutex::new(None), sem: Semaphore::new(4), health: Mutex::new(Health::Down("not connected yet".into())) }
+            tools: Mutex::new(None), sem: Semaphore::new(4), health: Mutex::new(health) }
     }
+
+    /// The upstream's HTTP client (no redirects, configured CA); OAuth login uses it too.
+    pub fn http(&self) -> reqwest::Client { self.http.clone() }
 
     pub fn same(&self, cfg: &ServerCfg, source: &TokenSource) -> bool {
         self.cfg == *cfg && match (&self.source, source) {
             (TokenSource::None, TokenSource::None) => true,
             (TokenSource::Static(a), TokenSource::Static(b)) => a == b,
-            (TokenSource::Oauth(a), TokenSource::Oauth(b)) => Arc::ptr_eq(a, b),
+            (TokenSource::Oauth(a), TokenSource::Oauth(b)) => a.same(b),
             _ => false,
         }
     }
