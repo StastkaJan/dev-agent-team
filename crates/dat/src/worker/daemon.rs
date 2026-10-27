@@ -420,7 +420,7 @@ impl Daemon {
         let not = || format!("{} is not a worktree of this worker", wt.display());
         let plain = wt.components().all(|c| matches!(c, Component::RootDir | Component::Normal(_)));
         ensure!(plain && wt.parent().is_some_and(|p| self.worktrees.iter().any(|d| d == p)), not());
-        let name = wt.file_name().and_then(|n| n.to_str()).filter(|n| crate::stack::valid_key(n)).ok_or_else(|| anyhow!(not()))?;
+        let name = wt.file_name().and_then(|n| n.to_str()).filter(|n| crate::stack::valid_key(n) && *n != "chat").ok_or_else(|| anyhow!(not()))?;
         ensure!(std::fs::symlink_metadata(wt).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()), not());
         if let Some(k) = key {
             ensure!(k == name, "{} is not the worktree of {k}", wt.display());

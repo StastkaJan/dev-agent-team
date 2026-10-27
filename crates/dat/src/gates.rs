@@ -99,6 +99,10 @@ fn provider_env(root: &Path, repo: &Repo) -> Option<(&'static str, String)> {
 async fn run_host(root: &Path, repo: &Repo, wt: &Path, cmd: &str) -> Result<GateResult> {
     let mut command = tokio::process::Command::new("sh");
     if let Some((key, token)) = provider_env(root, repo) { command.env(key, token); }
+    // git in the command (husky, npm git deps) must not read the agent-writable .git either.
+    if let Some(git_dir) = crate::git::pinned_git_dir(wt)? {
+        command.env("GIT_DIR", git_dir).env("GIT_WORK_TREE", std::path::absolute(wt)?).env_remove("GIT_COMMON_DIR");
+    }
     let run = command.args(["-c", cmd]).current_dir(wt).kill_on_drop(true).output();
     let (ok, text) = match tokio::time::timeout(std::time::Duration::from_secs(900), run).await {
         Ok(out) => {
@@ -184,6 +188,18 @@ mod tests {
         assert_eq!(code, 1, "one failed gate fails the command");
         assert_eq!(out, "setup ok\nsetup output\ntest FAILED\ntest output\ngreen ok\ngreen output\n");
         assert_eq!(run(&[r("box", false)]).0, 1);
+    }
+
+    #[tokio::test]
+    async fn host_setup_runs_git_on_the_pinned_git_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("KEY-1");
+        std::fs::create_dir(&wt).unwrap();
+        std::fs::write(crate::git::pin_path(&wt), "/src/.git/worktrees/KEY-1").unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: /evil\n").unwrap();
+        let repo: Repo = serde_yaml::from_str("vcs: local").unwrap();
+        let r = run_host(tmp.path(), &repo, &wt, "echo \"$GIT_DIR $GIT_WORK_TREE\"").await.unwrap();
+        assert_eq!(r.output.trim(), format!("/src/.git/worktrees/KEY-1 {}", wt.display()));
     }
 
     #[tokio::test]

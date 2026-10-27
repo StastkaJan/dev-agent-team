@@ -1,36 +1,25 @@
 //! Worktree per team; the orchestrator is the only git writer that pushes.
 
 use anyhow::{bail, ensure, Context, Result};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// `<wt>.gitdir`: the worktree's absolute git dir, recorded when dat created it, before any
-/// agent ran in it. Agents mount the worktree, never its parent, so they can rewrite `.git`
-/// but not this; host git runs with `GIT_DIR` from here and never reads `.git`.
-pub fn pin_path(wt: &Path) -> PathBuf {
-    let mut p = wt.as_os_str().to_owned();
-    p.push(".gitdir");
-    p.into()
-}
-
-/// Host git that ignores repository hooks and fsmonitor commands.
-fn hardened() -> Command {
-    let mut cmd = Command::new("git");
-    cmd.args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]);
-    cmd
-}
+pub use dat_core::git::pin_path;
+use dat_core::git::hardened;
 
 /// Host git in `dir`, hardened, and pinned to the recorded git dir when `dir` is one of
 /// dat's worktrees. A dat worktree without a pin gets one if its `.git` is trustworthy;
 /// otherwise this refuses.
 pub fn git_cmd(dir: &Path) -> Result<Command> {
-    let mut cmd = hardened();
-    cmd.arg("-C").arg(dir);
-    if let Some(git_dir) = pinned_git_dir(dir)? {
-        cmd.env("GIT_DIR", git_dir).env("GIT_WORK_TREE", std::path::absolute(dir)?).env_remove("GIT_COMMON_DIR");
-    }
-    Ok(cmd)
+    Ok(dat_core::git::cmd_in(dir, pinned_git_dir(dir)?.as_deref())?)
+}
+
+/// `data/worktrees/chat` holds the chat's worktrees (and their pins): no run may use it.
+fn check_run_worktree(wt: &Path) -> Result<()> {
+    let reserved = wt.parent().is_some_and(|p| p.ends_with("data/worktrees")) && wt.file_name().is_some_and(|n| n == "chat");
+    ensure!(!reserved, "the key `chat` is reserved for dat's chat worktrees");
+    Ok(())
 }
 
 /// A worktree dat creates: `data/worktrees/<key>` or `data/worktrees/chat/<repo>`.
@@ -40,11 +29,8 @@ fn dat_worktree(dir: &Path) -> bool {
 
 /// The pinned git dir of `wt`; None for anything but a dat worktree.
 pub fn pinned_git_dir(wt: &Path) -> Result<Option<PathBuf>> {
-    let pin = pin_path(wt);
-    match std::fs::read(&pin) {
-        Ok(bytes) => return Ok(Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_context(|| pin.display().to_string()),
+    if let Some(git_dir) = dat_core::git::read_pin(wt).with_context(|| pin_path(wt).display().to_string())? {
+        return Ok(Some(git_dir));
     }
     if !dat_worktree(wt) {
         return Ok(None);
@@ -67,6 +53,11 @@ fn trusted_git_dir(wt: &Path) -> Result<PathBuf> {
     let git_dir = std::fs::canonicalize(wt.join(named))?;
     let wt_real = std::fs::canonicalize(wt)?;
     ensure!(!git_dir.starts_with(&wt_real), ".git points inside the worktree");
+    // Agents write only below `data` (their worktrees, jobs, boxes): an admin dir there was
+    // planted, unless it's in a repository dat manages itself.
+    let data = wt.ancestors().find(|a| a.ends_with("data/worktrees")).and_then(Path::parent).context("not a dat worktree")?;
+    let data = std::fs::canonicalize(data)?;
+    ensure!(!git_dir.starts_with(&data) || git_dir.starts_with(data.join("repos")), ".git points at an admin dir inside dat's data");
     ensure!(git_dir.parent().and_then(Path::file_name).is_some_and(|n| n == "worktrees"), ".git does not name a worktree admin dir");
     let back = std::fs::read_to_string(git_dir.join("gitdir"))?;
     let back = std::fs::canonicalize(git_dir.join(back.trim()))?;
@@ -140,13 +131,37 @@ pub async fn fetch_all(dir: &Path) -> Result<()> {
 /// Create (or reuse) a worktree of `source` at `wt` on `branch`, from the
 /// freshly fetched base.
 pub fn prepare(source: &Path, wt: &Path, branch: &str, base: &str) -> Result<()> {
+    check_run_worktree(wt)?;
     if wt.join(".git").exists() {
         return Ok(());
     }
     let start = fetch_start(source, base)?;
     std::fs::create_dir_all(wt.parent().context("worktree parent")?)?;
+    clear_stale(source, wt)?;
     git(source, &["worktree", "add", "-B", branch, &wt.display().to_string(), &start])?;
     pin_new(wt)
+}
+
+/// Before creating `wt`: drop the registration of a worktree at `wt` deleted without git (it
+/// would block `worktree add`) and any pin it left. Like `git worktree prune`, but only for
+/// `wt`: the user's own worktrees on an unmounted disk keep theirs.
+fn clear_stale(source: &Path, wt: &Path) -> Result<()> {
+    if std::fs::symlink_metadata(wt).is_err() {
+        let parent = std::fs::canonicalize(wt.parent().context("worktree parent")?)?;
+        let ours = [wt.join(".git"), parent.join(wt.file_name().context("worktree name")?).join(".git")];
+        if let Ok(entries) = std::fs::read_dir(common_dir(source)?.join("worktrees")) {
+            for admin in entries.flatten().map(|e| e.path()) {
+                let named = std::fs::read_to_string(admin.join("gitdir")).unwrap_or_default();
+                if ours.iter().any(|p| p == Path::new(named.trim())) {
+                    std::fs::remove_dir_all(&admin)?;
+                }
+            }
+        }
+    }
+    match std::fs::remove_file(pin_path(wt)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
 }
 
 /// Point an existing worktree's `branch` at freshly fetched `base` (discards its work).
@@ -217,6 +232,7 @@ pub fn push(wt: &Path, branch: &str, remote: &str) -> Result<()> {
 /// Detached worktree at the head of someone else's PR branch. Returns
 /// (head sha, merge base with `dest`).
 pub fn checkout_pr(source: &Path, wt: &Path, branch: &str, dest: &str) -> Result<(String, String)> {
+    check_run_worktree(wt)?;
     let has_origin = git(source, &["remote"])?.lines().any(|r| r == "origin");
     let (head_ref, dest_ref) = if has_origin {
         let key = wt.file_name().and_then(|s| s.to_str()).context("worktree name")?;
@@ -233,6 +249,7 @@ pub fn checkout_pr(source: &Path, wt: &Path, branch: &str, dest: &str) -> Result
         git(wt, &["checkout", "-q", "--detach", &head])?;
     } else {
         std::fs::create_dir_all(wt.parent().context("worktree parent")?)?;
+        clear_stale(source, wt)?;
         git(source, &["worktree", "add", "-q", "--detach", &wt.display().to_string(), &head])?;
         pin_new(wt)?;
     }
@@ -286,9 +303,13 @@ pub fn path_dirty(wt: &Path, path: &str) -> Result<bool> {
 
 /// Removes a linked worktree and its registration in the repository. A worktree that is
 /// already gone is fine.
-/// Its pin goes with it. One with an untrusted `.git` is just deleted (no git runs in it).
+/// Its pin goes with it. One with an untrusted `.git` or a pinned admin dir that is gone is
+/// just deleted (no git runs in it).
 pub fn remove_worktree(wt: &Path) -> Result<()> {
-    if std::fs::symlink_metadata(wt).is_ok() {
+    let orphan = matches!(dat_core::git::read_pin(wt), Ok(Some(d)) if !d.is_dir());
+    if std::fs::symlink_metadata(wt).is_ok() && orphan {
+        std::fs::remove_dir_all(wt)?;
+    } else if std::fs::symlink_metadata(wt).is_ok() {
         match common_dir(wt) {
             Ok(common) => {
                 let out = hardened().arg("--git-dir").arg(&common).args(["worktree", "remove", "--force"]).arg(wt).output()?;
@@ -591,6 +612,57 @@ mod tests {
         std::fs::write(bad.join(".git"), format!("gitdir: {}\n", real.display())).unwrap();
         assert!(head(&bad).unwrap_err().to_string().contains("untrusted .git"));
         assert!(!pin_path(&bad).exists());
+    }
+
+    #[test]
+    fn migration_refuses_an_admin_dir_planted_in_another_runs_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, a) = source_and_wt(tmp.path());
+        let b = tmp.path().join("data/worktrees/K-2");
+        std::fs::create_dir_all(a.parent().unwrap()).unwrap();
+        for (wt, branch) in [(&a, "dat-K-1"), (&b, "dat-K-2")] {
+            git(&src, &["worktree", "add", "-q", "-B", branch, &wt.display().to_string(), "master"]).unwrap();
+        }
+        // Agent A plants a full admin dir for K-2 in its own worktree, backlink included;
+        // agent B points K-2's .git at it.
+        let fake = a.join("evil/worktrees/K-2");
+        std::fs::create_dir_all(fake.parent().unwrap()).unwrap();
+        let real = src.join(".git/worktrees/K-2");
+        assert!(Command::new("cp").arg("-r").arg(&real).arg(&fake).status().unwrap().success());
+        std::fs::write(fake.join("commondir"), src.join(".git").display().to_string()).unwrap();
+        std::fs::write(fake.join("gitdir"), b.join(".git").display().to_string()).unwrap();
+        std::fs::write(b.join(".git"), format!("gitdir: {}\n", fake.display())).unwrap();
+        let e = head(&b).unwrap_err().to_string();
+        assert!(e.contains("worktree K-2 has an untrusted .git"), "{e}");
+        assert!(!pin_path(&b).exists());
+    }
+
+    #[test]
+    fn worktrees_deleted_without_git_can_be_recreated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, wt) = source_and_wt(tmp.path());
+        prepare(&src, &wt, "dat-K-1", "master").unwrap();
+        // Deleted without git: the registration stays, and so does the pin.
+        std::fs::remove_dir_all(&wt).unwrap();
+        prepare(&src, &wt, "dat-K-1", "master").unwrap();
+        assert_eq!(head(&wt).unwrap(), head(&src).unwrap());
+
+        // The pinned admin dir is gone: remove_worktree deletes the worktree without git.
+        std::fs::remove_dir_all(std::fs::read_to_string(pin_path(&wt)).unwrap()).unwrap();
+        remove_worktree(&wt).unwrap();
+        assert!(!wt.exists() && !pin_path(&wt).exists());
+        prepare(&src, &wt, "dat-K-1", "master").unwrap();
+        assert!(pin_path(&wt).exists());
+    }
+
+    #[test]
+    fn the_chat_key_is_reserved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, wt) = source_and_wt(tmp.path());
+        let chat = wt.parent().unwrap().join("chat");
+        assert!(prepare(&src, &chat, "dat-chat", "master").unwrap_err().to_string().contains("reserved"));
+        assert!(checkout_pr(&src, &chat, "master", "master").unwrap_err().to_string().contains("reserved"));
+        prepare(&src, &chat.join("repo"), "dat-chat", "master").unwrap();
     }
 
     #[test]
