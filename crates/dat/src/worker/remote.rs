@@ -16,7 +16,7 @@ use dat_core::stream::parse_line;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -408,6 +408,10 @@ pub struct RemoteExecutor {
     connecting: tokio::sync::Mutex<()>,
     /// When connecting first failed, since the last success: shared by every waiting caller.
     lost_since: Mutex<Option<Instant>>,
+    /// The `/refs` branch map this worker last took, per repository: an unchanged one isn't sent again.
+    refs_sent: Mutex<HashMap<String, BTreeMap<String, String>>>,
+    /// One `/refs` sync at a time, so `refs_sent` follows the order the worker applied them in.
+    refs_turn: tokio::sync::Mutex<()>,
     /// Tests: runs once, on a new connection, right before it becomes `current`.
     #[cfg(test)]
     before_publish: Mutex<Option<Box<dyn FnOnce(&RemoteExecutor) + Send>>>,
@@ -426,6 +430,7 @@ impl RemoteExecutor {
             relay_exe: std::env::current_exe()?, jobs: Semaphore::new(jobs.max(1)),
             current: Mutex::new(None), connecting: tokio::sync::Mutex::new(()),
             lost_since: Mutex::new(None),
+            refs_sent: Mutex::new(HashMap::new()), refs_turn: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             before_publish: Mutex::new(None),
         })
@@ -783,6 +788,14 @@ impl RemoteExecutor {
         }
         let out = self.call_inner(op, "agent_job", args, true, &mut |_, data| {
             use std::io::Write;
+            if let Some(lost) = data.get("refs_missing").and_then(Value::as_array) {
+                // The worker lost these `/refs` copies: the next sync sends them again.
+                let mut sent = self.refs_sent.lock().unwrap();
+                for name in lost.iter().filter_map(Value::as_str) {
+                    sent.remove(name);
+                }
+                return Ok(None);
+            }
             let line = one_line(data["line"].as_str().unwrap_or_default());
             writeln!(transcript, "{line}")?;
             transcript.sync_data()?;
@@ -1029,6 +1042,18 @@ impl Executor for RemoteExecutor {
 
     fn sync_code<'a>(&'a self, spec: &'a SyncSpec) -> BoxFut<'a, ()> {
         Box::pin(async move {
+            let _refs_turn = match &spec.branches {
+                None => None,
+                Some(b) => {
+                    let turn = self.refs_turn.lock().await;
+                    if self.refs_sent.lock().unwrap().get(&spec.repo) == Some(b) {
+                        return Ok(());
+                    }
+                    // Unknown until this sync ends: one that fails may still have landed.
+                    self.refs_sent.lock().unwrap().remove(&spec.repo);
+                    Some(turn)
+                }
+            };
             for w in &spec.wants {
                 ensure!(crate::git::valid_sha(w), "{w:?} is not a commit id");
             }
@@ -1063,7 +1088,12 @@ impl Executor for RemoteExecutor {
                 }).await;
                 drop(served); // upload-pack goes before its exports
                 match r {
-                    Ok(_) => return Ok(()),
+                    Ok(_) => {
+                        if let Some(b) = &spec.branches {
+                            self.refs_sent.lock().unwrap().insert(spec.repo.clone(), b.clone());
+                        }
+                        return Ok(());
+                    }
                     Err(e) if !crate::worker::settled_err(&e) => return Err(e),
                     Err(e) => {
                         eprintln!("worker {}: code sync failed, retrying: {e:#}", self.name);
@@ -1827,7 +1857,7 @@ mod tests {
             .with_timing(fast()).with_relay_exe(dat);
         let exec: &dyn Executor = &r;
         let sync = |want: &str| SyncSpec { repo: "calc".into(), wants: vec![want.into()], depth: 20,
-            author_name: Some("Laptop User".into()), author_email: Some("me@example.invalid".into()), export: String::new(), source: src.clone() };
+            author_name: Some("Laptop User".into()), author_email: Some("me@example.invalid".into()), export: String::new(), source: src.clone(), branches: None };
 
         exec.sync_code(&sync(&base)).await.unwrap();
         let bare = worker.path().join("data/repos/remote/calc.git");
@@ -1971,7 +2001,7 @@ mod tests {
         let r = RemoteExecutor::new("evil", tmp.path(), Transport::Unix(rpc_sock), 1).unwrap().with_timing(fast());
         let exec: &dyn Executor = &r;
         let spec = SyncSpec { repo: "calc".into(), wants: vec![base.clone()], depth: 20, author_name: None, author_email: None,
-            export: String::new(), source: src.clone() };
+            export: String::new(), source: src.clone(), branches: None };
         let _ = tokio::time::timeout(Duration::from_secs(30), exec.sync_code(&spec)).await.expect("the sync ends");
         let fetched = tokio::time::timeout(Duration::from_secs(30), fetched_rx).await.unwrap().unwrap();
         assert!(!fetched, "the v2 client's fetch by SHA is refused");
@@ -1987,14 +2017,14 @@ mod tests {
         let exec: &dyn Executor = &r;
         for repo in ["calc", "../escape"] {
             let spec = SyncSpec { repo: repo.into(), wants: vec![base.clone()], depth: 20, author_name: None, author_email: None,
-                export: String::new(), source: src.clone() };
+                export: String::new(), source: src.clone(), branches: None };
             let e = exec.sync_code(&spec).await.unwrap_err();
             assert!(format!("{e:#}").contains("failed three times"), "{e:#}");
             assert_eq!(git(&src, &["for-each-ref", "refs/dat-export"]), "", "{repo}: exports are removed on errors too");
         }
         assert!(d.daemon.tunnels.lock().unwrap().is_empty() && d.daemon.relays.lock().unwrap().is_empty());
         let bad = SyncSpec { repo: "calc".into(), wants: vec!["HEAD".into()], depth: 20, author_name: None, author_email: None,
-            export: String::new(), source: src.clone() };
+            export: String::new(), source: src.clone(), branches: None };
         assert!(exec.sync_code(&bad).await.is_err(), "wants are commit ids");
     }
 
@@ -2037,5 +2067,76 @@ mod tests {
             let text = String::from_utf8_lossy(&std::fs::read(&f).unwrap()).into_owned();
             assert!(!text.contains("hunter2") && !text.contains("-and-more"), "{} holds a file's contents", f.display());
         }
+    }
+
+    #[tokio::test]
+    async fn refs_sync_as_shallow_origin_branches_into_their_own_copy() {
+        use crate::executor::LocalExecutor;
+        use crate::worker::testing::{git, repo_with_commits, test_dat_exe};
+        use std::collections::BTreeMap;
+        let dat = test_dat_exe();
+        let (laptop, worker) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let src = laptop.path().join("ui");
+        let tip = repo_with_commits(&src, 5);
+        git(&src, &["branch", "feature", "HEAD~2"]);
+        let feature = git(&src, &["rev-parse", "feature"]);
+        let local = LocalExecutor { root: worker.path().to_path_buf(), boxes: Default::default(), owned_only: true };
+        let _d = daemon::spawn(worker.path(), "w", Arc::new(local), dat.clone()).await.unwrap();
+        let r = RemoteExecutor::new("w", laptop.path(), Transport::Unix(socket_path(worker.path())), 1).unwrap()
+            .with_timing(fast()).with_relay_exe(dat);
+        let exec: &dyn Executor = &r;
+        let refs = |branches: &[(&str, &str)]| {
+            let branches: BTreeMap<String, String> = branches.iter().map(|(b, s)| (b.to_string(), s.to_string())).collect();
+            let mut wants: Vec<String> = branches.values().cloned().collect();
+            wants.sort();
+            wants.dedup();
+            SyncSpec { repo: "ui".into(), wants, depth: crate::executor::REFS_DEPTH, author_name: None, author_email: None,
+                export: String::new(), source: src.join(".git"), branches: Some(branches) }
+        };
+        exec.sync_code(&refs(&[("master", &tip), ("feature", &feature)])).await.unwrap();
+        let copy = worker.path().join("data/repos/refs/ui.git");
+        assert_eq!(git(&copy, &["for-each-ref", "--format=%(refname) %(objectname)"]),
+            format!("refs/remotes/origin/feature {feature}\nrefs/remotes/origin/master {tip}"));
+        assert_eq!(git(&copy, &["rev-list", "--count", "origin/master"]), "1", "branch tips only");
+        assert!(!worker.path().join("data/repos/remote/ui.git").exists(), "code sync's repository is untouched");
+        let ops = || std::fs::read_dir(worker.path().join("data/worker/ops")).unwrap().count();
+        let before = ops();
+        exec.sync_code(&refs(&[("master", &tip), ("feature", &feature)])).await.unwrap();
+        assert_eq!(ops(), before, "an unchanged branch map isn't sent again");
+        exec.sync_code(&refs(&[("master", &tip)])).await.unwrap();
+        assert_eq!(git(&copy, &["for-each-ref", "--format=%(refname)"]), "refs/remotes/origin/master", "a deleted branch goes");
+        assert_eq!(git(&src, &["for-each-ref", "refs/dat-export"]), "", "the laptop's exports are gone");
+        // The worker checks what it's told.
+        assert!(exec.sync_code(&refs(&[("-x", &tip)])).await.is_err());
+        let mut lying = refs(&[("feature", &feature)]);
+        lying.wants = vec![tip.clone()];
+        assert!(exec.sync_code(&lying).await.is_err(), "wants must be exactly the branches' tips");
+    }
+
+    /// The laptop skips an unchanged branch map, but a worker that lost its copy says so, and
+    /// gets it again on the next sync.
+    #[tokio::test]
+    async fn a_worker_that_lost_its_refs_copy_gets_it_again() {
+        use crate::worker::testing::{git, repo_with_commits, test_dat_exe};
+        use std::collections::BTreeMap;
+        let dat = test_dat_exe();
+        let (laptop, worker) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let src = laptop.path().join("ui");
+        let tip = repo_with_commits(&src, 2);
+        let _d = daemon::spawn(worker.path(), "w", Arc::new(FakeExecutor), dat.clone()).await.unwrap();
+        let r = RemoteExecutor::new("w", laptop.path(), Transport::Unix(socket_path(worker.path())), 1).unwrap()
+            .with_timing(fast()).with_relay_exe(dat);
+        let spec = SyncSpec { repo: "ui".into(), wants: vec![tip.clone()], depth: crate::executor::REFS_DEPTH, author_name: None,
+            author_email: None, export: String::new(), source: src.join(".git"), branches: Some(BTreeMap::from([("master".into(), tip.clone())])) };
+        r.sync_code(&spec).await.unwrap();
+        let copy = worker.path().join("data/repos/refs/ui.git");
+        std::fs::remove_dir_all(&copy).unwrap();
+        let mut j = job(&lines(1), 0);
+        j.input["echo_refs"] = json!(true);
+        j.ref_names = vec!["ui".into()];
+        let out = r.agent_job(j, "op-lost", &mut |_: &str, _: &Signal| {}).await.unwrap();
+        assert_eq!(out.output.unwrap()["refs"], json!([]), "a lost copy isn't mounted");
+        r.sync_code(&spec).await.unwrap();
+        assert_eq!(git(&copy, &["rev-parse", "refs/remotes/origin/master"]), tip, "sent again");
     }
 }

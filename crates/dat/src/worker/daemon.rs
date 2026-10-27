@@ -14,7 +14,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use dat_core::stream::Signal;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -443,6 +443,23 @@ impl<F: std::future::Future> std::future::Future for CatchPanic<F> {
 
 fn commit_id(rev: &str) -> Result<()> {
     ensure!(crate::git::valid_sha(rev), "{rev:?} is not a commit id");
+    Ok(())
+}
+
+/// A `/refs` sync names at most `MAX_REF_BRANCHES` valid branches, and wants exactly their tips.
+fn check_ref_branches(branches: &BTreeMap<String, String>, wants: &[String]) -> Result<()> {
+    ensure!(branches.len() <= crate::executor::MAX_REF_BRANCHES, "refs: {} branches; at most {}", branches.len(), crate::executor::MAX_REF_BRANCHES);
+    for (b, sha) in branches {
+        crate::git::check_branch(b)?;
+        commit_id(sha)?;
+    }
+    let mut want: Vec<&String> = wants.iter().collect();
+    want.sort();
+    want.dedup();
+    let mut named: Vec<&String> = branches.values().collect();
+    named.sort();
+    named.dedup();
+    ensure!(want == named, "refs: the wanted commits are not the branches' tips");
     Ok(())
 }
 
@@ -904,6 +921,9 @@ impl Daemon {
         crate::runner::check_token_var(&spec.token.0)?;
         check_image("agent", &spec.agent.image)?;
         ensure!(spec.refs.is_empty(), "/refs mounts can't come from the laptop: its paths mean nothing here");
+        let mut spec = spec;
+        spec.refs = self.ref_mounts(&spec.ref_names)?;
+        let lost: Vec<String> = spec.ref_names.iter().filter(|n| !spec.refs.iter().any(|(m, _)| m == *n)).cloned().collect();
         let mut _turn = None;
         if let Some(wt) = &spec.worktree {
             let key = self.own_worktree(wt, None, &owner.client).await?;
@@ -913,8 +933,28 @@ impl Daemon {
         self.claim_job(&spec.id, &owner.client)?;
         let emit = self.emitter(id);
         let secret = spec.token.1.clone();
+        if !lost.is_empty() {
+            // The laptop skips unchanged `/refs`: these it must send again.
+            emit(json!({"refs_missing": lost}));
+        }
         let mut sink = |line: &str, _: &Signal| emit(json!({"line": crate::runner::redact(line, &secret)}));
         Ok(serde_json::to_value(self.exec.agent_job(spec, id, &mut sink).await?)?)
+    }
+
+    /// The laptop names the `/refs` it synced; this worker mounts its own copies of those that
+    /// exist (spec §11a): real directories, never symlinks out of `data/repos/refs`.
+    fn ref_mounts(&self, names: &[String]) -> Result<Vec<(String, PathBuf)>> {
+        ensure!(names.len() <= 256, "{} /refs repositories; at most 256", names.len());
+        let local = LocalExecutor::new(&self.root, Default::default());
+        let mut out: Vec<(String, PathBuf)> = vec![];
+        for n in names {
+            let dir = local.refs_repo(n)?;
+            let real_dir = std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir());
+            if real_dir && dir.join("HEAD").is_file() && !out.iter().any(|(m, _)| m == n) {
+                out.push((n.clone(), dir));
+            }
+        }
+        Ok(out)
     }
 
     /// A relay process git started for a `sync_code` fetch: register its tunnel and tell the
@@ -1005,34 +1045,51 @@ impl Daemon {
     /// Laptop → worker (spec §5): fetch the wanted commits into the bare repo, by the export
     /// refs the laptop made for this attempt, through a tunnel to its upload-pack. Shallow at
     /// `depth` the first time; later fetches send only what git negotiates as missing.
-    /// `refs/dat-sync/<sha>` keeps each synced commit reachable.
+    /// `refs/dat-sync/<sha>` keeps each synced commit reachable. A `/refs` sync (`branches`) goes
+    /// to the repository's own copy instead, at depth 1, whose branches it then sets (spec §11a).
     async fn sync(&self, op: &str, spec: SyncSpec, session: u64) -> Result<Value> {
         ensure!(spec.depth >= 1, "sync: depth must be at least 1");
         ensure!(super::ops::valid_id(&spec.export), "sync: invalid export id {:?}", spec.export);
         for w in &spec.wants {
             commit_id(w)?;
         }
-        let bare = LocalExecutor::new(&self.root, Default::default()).bare_repo(&spec.repo)?;
+        let local = LocalExecutor::new(&self.root, Default::default());
+        // `/refs` copies are shared by every run: one sync of a repository at a time.
+        let mut _turn = None;
+        let bare = match &spec.branches {
+            None => local.bare_repo(&spec.repo)?,
+            Some(b) => {
+                ensure!(spec.depth == crate::executor::REFS_DEPTH, "refs: depth must be {}", crate::executor::REFS_DEPTH);
+                check_ref_branches(b, &spec.wants)?;
+                let dir = local.refs_repo(&spec.repo)?;
+                _turn = Some(self.turn(&format!("refs:{}", spec.repo)).await);
+                dir
+            }
+        };
         tunnel::init_bare(&bare)?;
-        // Commits made here carry the laptop user's identity, as local runs do (spec §11a).
-        for (key, value) in [("user.name", &spec.author_name), ("user.email", &spec.author_email)] {
-            if let Some(v) = value {
-                tunnel::set_config(&bare, key, v)?;
+        if spec.branches.is_none() {
+            // Commits made here carry the laptop user's identity, as local runs do (spec §11a).
+            for (key, value) in [("user.name", &spec.author_name), ("user.email", &spec.author_email)] {
+                if let Some(v) = value {
+                    tunnel::set_config(&bare, key, v)?;
+                }
             }
         }
         let missing: Vec<&String> = spec.wants.iter().filter(|w| !tunnel::has_commit(&bare, w)).collect();
-        if missing.is_empty() {
-            return Ok(json!({"fetched": 0}));
+        if !missing.is_empty() {
+            let tid = format!("{op}-t");
+            ensure!(super::ops::valid_id(&tid), "sync: op id {op:?} is too long for a tunnel id");
+            let _cleanup = TunnelCleanup { daemon: self, id: tid.clone() };
+            self.relays.lock().unwrap().insert(tid.clone(), (op.to_string(), session));
+            let url = tunnel::ext_url(&tunnel::relay_argv(&self.relay_exe, &socket_path(&self.root), &tid));
+            let refspecs: Vec<String> = missing.iter().map(|w| format!("+refs/dat-export/{}/{w}:refs/dat-sync/{w}", spec.export)).collect();
+            tunnel::fetch(&bare, &url, &refspecs, Some(spec.depth)).await?;
+            for w in &missing {
+                ensure!(tunnel::has_commit(&bare, w), "sync: {w} still missing after the fetch");
+            }
         }
-        let tid = format!("{op}-t");
-        ensure!(super::ops::valid_id(&tid), "sync: op id {op:?} is too long for a tunnel id");
-        let _cleanup = TunnelCleanup { daemon: self, id: tid.clone() };
-        self.relays.lock().unwrap().insert(tid.clone(), (op.to_string(), session));
-        let url = tunnel::ext_url(&tunnel::relay_argv(&self.relay_exe, &socket_path(&self.root), &tid));
-        let refspecs: Vec<String> = missing.iter().map(|w| format!("+refs/dat-export/{}/{w}:refs/dat-sync/{w}", spec.export)).collect();
-        tunnel::fetch(&bare, &url, &refspecs, Some(spec.depth)).await?;
-        for w in &missing {
-            ensure!(tunnel::has_commit(&bare, w), "sync: {w} still missing after the fetch");
+        if let Some(b) = &spec.branches {
+            tunnel::set_origin_branches(&bare, b)?;
         }
         Ok(json!({"fetched": missing.len()}))
     }
@@ -2142,5 +2199,22 @@ exit 0
         std::fs::write(half.join("0"), "A=1").unwrap();
         let _d = up(tmp.path()).await;
         assert!(!tmp.path().join("data/worker/files-incoming").exists());
+    }
+
+    #[tokio::test]
+    async fn agents_mount_only_this_workers_own_refs_copies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let copy = tmp.path().join("data/repos/refs/ui.git");
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::write(copy.join("HEAD"), "ref: refs/heads/master\n").unwrap();
+        let mut c = Client::hello(&socket_path(tmp.path())).await;
+        let mut job = fake_job(&["x"], 0);
+        job.input["echo_refs"] = json!(true);
+        job.ref_names = vec!["ui".into(), "never-synced".into()];
+        let out = c.run("j1", "agent_job", serde_json::to_value(&job).unwrap()).await.unwrap();
+        assert_eq!(out["output"]["refs"], json!([["ui", copy]]));
+        job.ref_names = vec!["../../etc".into()];
+        assert!(c.run("j2", "agent_job", serde_json::to_value(&job).unwrap()).await.unwrap_err().contains("invalid box key"));
     }
 }

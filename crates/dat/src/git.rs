@@ -422,6 +422,28 @@ pub fn config_get(dir: &Path, key: &str) -> Option<String> {
     git(dir, &["config", "--get", key]).ok().filter(|v| !v.is_empty())
 }
 
+/// Branch tips of a git dir for a worker's `/refs` (spec §11a): `refs/remotes/origin/*`, as
+/// agents read them here, or the local branches of a repository without an origin. Only
+/// commits, and only names a worker accepts.
+pub fn branch_tips(git_dir: &Path) -> Result<std::collections::BTreeMap<String, String>> {
+    let list = |prefix: &str| -> Result<std::collections::BTreeMap<String, String>> {
+        let out = hardened().arg("--git-dir").arg(git_dir)
+            .args(["for-each-ref", "--format=%(objectname) %(objecttype) %(refname)", prefix]).output()?;
+        ensure!(out.status.success(), "git for-each-ref {prefix}: {}", String::from_utf8_lossy(&out.stderr).trim());
+        Ok(String::from_utf8(out.stdout)?.lines().filter_map(|l| {
+            let mut f = l.splitn(3, ' ');
+            let (sha, kind, name) = (f.next()?, f.next()?, f.next()?);
+            let branch = name.strip_prefix(prefix)?;
+            (kind == "commit" && valid_sha(sha) && branch != "HEAD" && branch_ok(branch, None)).then(|| (branch.to_string(), sha.to_string()))
+        }).collect())
+    };
+    let remote = list("refs/remotes/origin/")?;
+    if !remote.is_empty() {
+        return Ok(remote);
+    }
+    list("refs/heads/")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

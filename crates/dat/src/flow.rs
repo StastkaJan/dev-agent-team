@@ -5,7 +5,7 @@
 use crate::config::{Agent, Credential};
 use crate::tracker::{Issue, Tracker};
 use crate::vcs::{Ci, Pr, Vcs};
-use crate::executor::{Executor, FetchSpec, GateKind, GateSpec, JobSpec, LocalExecutor, ShippedFile, SyncSpec, WorktreeSpec, DEFAULT_HISTORY_DEPTH};
+use crate::executor::{Executor, FetchSpec, GateKind, GateSpec, JobSpec, LocalExecutor, ShippedFile, SyncSpec, WorktreeSpec, DEFAULT_HISTORY_DEPTH, MAX_REF_BRANCHES, REFS_DEPTH};
 use crate::gates::GateResult;
 use crate::{db, git, pool, profile, runner};
 use anyhow::{bail, Context, Result};
@@ -471,9 +471,13 @@ impl App {
         let exec = self.executor(ctx)?;
         let remote = exec.worker().is_some();
         let wt = ctx.worktree.clone();
-        // A worker has no clones of the profile's other repositories, and this machine's paths
-        // mean nothing there: never any /refs (spec §11a; the daemon refuses them).
-        let refs = if agent.workspace.mode == "none" || remote { vec![] } else { runner::refs(&self.root, &self.profile).await };
+        // A worker gets /refs as its own shallow copies, synced here and named; this machine's
+        // paths mean nothing there, and the daemon refuses them (spec §11a).
+        let (refs, ref_names) = match (agent.workspace.mode == "none", remote) {
+            (true, _) => (vec![], vec![]),
+            (false, false) => (runner::refs(&self.root, &self.profile).await, vec![]),
+            (false, true) => (vec![], self.sync_refs(&*exec).await),
+        };
         let writes = agent.workspace.mode == "rw" || !agent.workspace.writable.is_empty();
         // `--max-jobs` limits this machine's jobs; a worker's `jobs:` limits its own.
         let _permit = if remote { None } else { Some(self.sem.acquire().await?) };
@@ -550,7 +554,7 @@ impl App {
                     let spec = JobSpec {
                         id: job_id.clone(), agent: agent.clone(), prompt: prompt.clone(), schema: schema.clone(),
                         input: input.clone(), worktree: wt.clone(), token: cred.token(&self.root)?,
-                        proxy_key: runner::random_key()?, refs: refs.clone(),
+                        proxy_key: runner::random_key()?, refs: refs.clone(), ref_names: ref_names.clone(),
                     };
                     let op = runner::random_key()?;
                     if remote {
@@ -1287,9 +1291,40 @@ impl App {
         exec.sync_code(&SyncSpec {
             repo: name.into(), wants, depth,
             author_name: git::config_get(&source, "user.name"), author_email: git::config_get(&source, "user.email"),
-            export: String::new(), source,
+            export: String::new(), source, branches: None,
         }).await?;
         Ok(sha)
+    }
+
+    /// Worker runs: every profile repository's branch tips into the worker's own read-only
+    /// `/refs` copy, through the tunnel (spec §11a). Returns the names synced. One that fails is
+    /// left out, as one that fails to fetch is left stale here.
+    async fn sync_refs(&self, exec: &dyn Executor) -> Vec<String> {
+        let mut names = vec![];
+        for (name, dir) in runner::refs(&self.root, &self.profile).await {
+            let branches = match git::branch_tips(&dir) {
+                Ok(b) if b.is_empty() => continue,
+                Ok(b) if b.len() > MAX_REF_BRANCHES => {
+                    eprintln!("refs: {name} has {} branches, more than a worker takes ({MAX_REF_BRANCHES}); left out", b.len());
+                    continue;
+                }
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("refs: {name}: {e:#}");
+                    continue;
+                }
+            };
+            let mut wants: Vec<String> = branches.values().cloned().collect();
+            wants.sort();
+            wants.dedup();
+            let spec = SyncSpec { repo: name.clone(), wants, depth: REFS_DEPTH, author_name: None, author_email: None,
+                export: String::new(), source: dir, branches: Some(branches) };
+            match exec.sync_code(&spec).await {
+                Ok(()) => names.push(name),
+                Err(e) => eprintln!("refs: {name} not synced to worker {}: {e:#}", exec.worker().unwrap_or_default()),
+            }
+        }
+        names
     }
 
     /// The squashed run branch where the PR expects it. Push and PR stay on this machine; a
@@ -2478,6 +2513,18 @@ mod tests {
             assert!(l.contains(&format!("step {i}")), "{l}");
         }
         assert_eq!(unacked_ops(w.laptop.path()), Vec::<String>::new(), "the restarted op's verdict was acked too");
+    }
+
+    #[tokio::test]
+    async fn worker_agents_get_the_profiles_repositories_as_their_own_refs() {
+        let w = WorkerRun::new().await;
+        let app = w.app();
+        let mut ctx = w.started(&app).await;
+        app.agent("W-1", &mut ctx, "lead", json!({})).await.unwrap();
+        let copy = w.worker.path().join("data/repos/refs/calc.git");
+        assert_eq!(crate::worker::testing::git(&copy, &["rev-parse", "refs/remotes/origin/master"]), w.base,
+            "a repository without an origin shows its local branches");
+        assert!(copy.join("shallow").is_file(), "tips only");
     }
 
     #[tokio::test]

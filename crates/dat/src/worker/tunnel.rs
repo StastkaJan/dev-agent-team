@@ -6,7 +6,8 @@
 //! upload-pack never gets one from the other side (v2's `fetch` serves hidden objects by id).
 
 use super::proto::Msg;
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -58,6 +59,40 @@ pub fn set_config(git_dir: &Path, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// One `git update-ref --stdin` transaction (`update`/`delete` lines): all of it or nothing,
+/// one process however many refs.
+pub fn update_refs(git_dir: &Path, script: &str) -> Result<()> {
+    use std::io::Write;
+    let mut child = host_git().arg("--git-dir").arg(git_dir).args(["update-ref", "--stdin"])
+        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
+    child.stdin.take().context("update-ref stdin")?.write_all(script.as_bytes())?;
+    let out = child.wait_with_output()?;
+    ensure!(out.status.success(), "git update-ref: {}", String::from_utf8_lossy(&out.stderr).trim());
+    Ok(())
+}
+
+/// A `/refs` copy's branches become exactly `branches`, as `refs/remotes/origin/<branch>`, and
+/// the fetch's `refs/dat-sync/*` go. Callers check names and commits first. One transaction;
+/// git refuses to make `a/b` in the one that deletes `a`, so then the deletes go first.
+pub fn set_origin_branches(git_dir: &Path, branches: &BTreeMap<String, String>) -> Result<()> {
+    let out = host_git().arg("--git-dir").arg(git_dir)
+        .args(["for-each-ref", "--format=%(refname)", "refs/remotes/origin/", "refs/dat-sync/"]).output()?;
+    ensure!(out.status.success(), "git for-each-ref: {}", String::from_utf8_lossy(&out.stderr).trim());
+    let mut deletes = String::new();
+    for name in String::from_utf8_lossy(&out.stdout).lines() {
+        if !name.strip_prefix("refs/remotes/origin/").is_some_and(|b| branches.contains_key(b)) {
+            deletes.push_str(&format!("delete {name}\n"));
+        }
+    }
+    let updates: String = branches.iter().map(|(b, sha)| format!("update refs/remotes/origin/{b} {sha}\n")).collect();
+    if update_refs(git_dir, &format!("{deletes}{updates}")).is_ok() {
+        return Ok(());
+    }
+    ensure!(!deletes.is_empty(), "git update-ref: the branches don't apply");
+    update_refs(git_dir, &deletes)?;
+    update_refs(git_dir, &updates)
+}
+
 /// `refs/dat-export/<export>/<sha>` for each want: the only refs the laptop's upload-pack
 /// shows for this sync attempt. Pair it with an `Unexport` made first.
 pub fn export(git_dir: &Path, export: &str, wants: &[String]) -> Result<()> {
@@ -65,11 +100,8 @@ pub fn export(git_dir: &Path, export: &str, wants: &[String]) -> Result<()> {
     for w in wants {
         ensure!(crate::git::valid_sha(w), "{w:?} is not a commit id");
     }
-    for w in wants {
-        let out = host_git().arg("--git-dir").arg(git_dir).args(["update-ref", &format!("refs/dat-export/{export}/{w}"), w]).output()?;
-        ensure!(out.status.success(), "export {w}: {}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(())
+    let script: String = wants.iter().map(|w| format!("update refs/dat-export/{export}/{w} {w}\n")).collect();
+    update_refs(git_dir, &script).context("export")
 }
 
 pub fn unexport(git_dir: &Path, export: &str) {
@@ -78,8 +110,9 @@ pub fn unexport(git_dir: &Path, export: &str) {
     }
     let Ok(out) = host_git().arg("--git-dir").arg(git_dir)
         .args(["for-each-ref", "--format=%(refname)", &format!("refs/dat-export/{export}/")]).output() else { return };
-    for name in String::from_utf8_lossy(&out.stdout).lines() {
-        let _ = host_git().arg("--git-dir").arg(git_dir).args(["update-ref", "-d", name]).output();
+    let script: String = String::from_utf8_lossy(&out.stdout).lines().map(|name| format!("delete {name}\n")).collect();
+    if !script.is_empty() {
+        let _ = update_refs(git_dir, &script);
     }
 }
 
@@ -283,6 +316,19 @@ mod tests {
         for off in ["uploadpack.allowAnySHA1InWant=false", "uploadpack.allowReachableSHA1InWant=false", "uploadpack.allowTipSHA1InWant=false"] {
             assert!(args.iter().any(|a| a == off), "{off} in {args:?}");
         }
+    }
+
+    #[test]
+    fn origin_branches_are_set_exactly_even_when_a_branch_becomes_a_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let tip = repo_with_commits(&src, 1);
+        let git_dir = crate::git::common_dir(&src).unwrap();
+        git(&src, &["update-ref", &format!("refs/dat-sync/{tip}"), &tip]);
+        set_origin_branches(&git_dir, &BTreeMap::from([("a".to_string(), tip.clone()), ("b".to_string(), tip.clone())])).unwrap();
+        assert_eq!(git(&src, &["for-each-ref", "--format=%(refname)", "refs/remotes", "refs/dat-sync"]), "refs/remotes/origin/a\nrefs/remotes/origin/b");
+        set_origin_branches(&git_dir, &BTreeMap::from([("a/b".to_string(), tip.clone())])).unwrap();
+        assert_eq!(git(&src, &["for-each-ref", "--format=%(refname)", "refs/remotes"]), "refs/remotes/origin/a/b");
     }
 
     #[test]

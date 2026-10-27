@@ -11,6 +11,7 @@ use crate::{git, stack};
 use anyhow::{bail, ensure, Result};
 use dat_core::stream::Signal;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -21,6 +22,10 @@ pub type LineSink<'a> = &'a mut (dyn FnMut(&str, &Signal) + Send + 'a);
 
 /// Commits of history in a worker's first fetch of a repository (spec §5).
 pub const DEFAULT_HISTORY_DEPTH: u32 = 20;
+/// History of a worker's `/refs` copies: branch tips only (spec §11a).
+pub const REFS_DEPTH: u32 = 1;
+/// Branches per repository a worker's `/refs` takes.
+pub const MAX_REF_BRANCHES: usize = 1000;
 
 /// One agent job, owned and serializable: it may run on another machine. `prompt` and
 /// `schema` are text because that machine has no copy of prompts/ and schemas/. `token` is
@@ -38,6 +43,10 @@ pub struct JobSpec {
     pub proxy_key: String,
     /// (repo name, git dir) on the executing machine, mounted at /refs/<name>.
     pub refs: Vec<(String, PathBuf)>,
+    /// Worker runs: the profile repositories synced to the worker's `/refs` (spec §11a). The
+    /// worker mounts its own copies of them. Empty on this machine, which uses `refs`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ref_names: Vec<String>,
 }
 
 /// A gate run's inputs; the executor adds its own root, box limits and event sink.
@@ -140,6 +149,10 @@ pub struct SyncSpec {
     /// The laptop's checkout, served by `git upload-pack`.
     #[serde(skip)]
     pub source: PathBuf,
+    /// A `/refs` sync (spec §11a): branch → commit, the worker's `refs/remotes/origin/<branch>`
+    /// in `data/repos/refs/<repo>.git`. `None` is code sync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branches: Option<BTreeMap<String, String>>,
 }
 
 /// Worker → laptop: the run branch into the laptop's `refs/dat/run/<key>`.
@@ -237,6 +250,12 @@ impl LocalExecutor {
     pub fn bare_repo(&self, repo: &str) -> Result<PathBuf> {
         stack::check_key(repo)?;
         Ok(self.root.join("data/repos/remote").join(format!("{repo}.git")))
+    }
+
+    /// A profile repository's read-only `/refs` copy on a worker (spec §11a).
+    pub fn refs_repo(&self, repo: &str) -> Result<PathBuf> {
+        stack::check_key(repo)?;
+        Ok(self.root.join("data/repos/refs").join(format!("{repo}.git")))
     }
 
     fn worktree(&self, key: &str) -> PathBuf {

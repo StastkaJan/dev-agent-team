@@ -27,7 +27,7 @@ pub(crate) fn fake_job(lines: &[&str], gap_ms: u64) -> JobSpec {
     JobSpec {
         id: "job-1".into(), agent: agent(), prompt: "p".into(), schema: "{}".into(),
         input: json!({"lines": lines, "gap_ms": gap_ms, "output": {"status": "done"}}), worktree: None,
-        token: ("CLAUDE_CODE_OAUTH_TOKEN".into(), "sekrit-token".into()), proxy_key: "k".into(), refs: vec![],
+        token: ("CLAUDE_CODE_OAUTH_TOKEN".into(), "sekrit-token".into()), proxy_key: "k".into(), refs: vec![], ref_names: vec![],
     }
 }
 
@@ -82,6 +82,9 @@ impl Executor for FakeExecutor {
             if spec.input["echo_token"] == true {
                 output["note"] = json!(format!("my token is {}", spec.token.1));
                 output["nested"] = json!([{"t": spec.token.1.clone()}]);
+            }
+            if spec.input["echo_refs"] == true {
+                output["refs"] = json!(spec.refs);
             }
             Ok(Outcome { output: Some(output), ..Default::default() })
         })
