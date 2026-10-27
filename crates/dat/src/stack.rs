@@ -513,14 +513,20 @@ pub fn resolve_source_files(source: &Path, patterns: &[String]) -> anyhow::Resul
         for rel in rels {
             let src = source.join(&rel);
             let meta = std::fs::symlink_metadata(&src).with_context(|| src.display().to_string())?;
-            anyhow::ensure!(meta.is_file(), "files: {rel} must be a regular file");
-            // A symlinked directory on the way would leave the checkout.
-            let real = src.canonicalize().with_context(|| src.display().to_string())?;
-            anyhow::ensure!(real.starts_with(&inside), "files: {rel} resolves outside {}", source.display());
+            anyhow::ensure!(meta.is_file(), "files: {rel:?} must be a regular file");
+            inside_checkout(&inside, &src, &rel)?;
             if !out.iter().any(|(_, r)| r == &rel) { out.push((src, rel)); }
         }
     }
     Ok(out)
+}
+
+/// A symlinked directory on the way would leave the checkout (`inside`, canonical). Git never
+/// lists a path through one today; this holds even if it did.
+fn inside_checkout(inside: &Path, src: &Path, rel: &str) -> anyhow::Result<()> {
+    let real = src.canonicalize().with_context(|| src.display().to_string())?;
+    anyhow::ensure!(real.starts_with(inside), "files: {rel:?} resolves outside {}", inside.display());
+    Ok(())
 }
 
 /// Each worktree path must still be ignored in the run's branch: a mounted file is never committed.
@@ -544,8 +550,8 @@ pub fn resolve_files(source: &Path, wt: &Path, patterns: &[String]) -> anyhow::R
 fn ignore_verdict(code: Option<i32>, stderr: &str, rel: &str) -> anyhow::Result<()> {
     match code {
         Some(0) => Ok(()),
-        Some(1) => anyhow::bail!("files: {rel} is not ignored in the run's branch; it would be committed"),
-        _ => anyhow::bail!("git check-ignore failed for {rel}: {}", stderr.trim()),
+        Some(1) => anyhow::bail!("files: {rel:?} is not ignored in the run's branch; it would be committed"),
+        _ => anyhow::bail!("git check-ignore failed for {rel:?}: {}", stderr.trim()),
     }
 }
 
@@ -1901,7 +1907,7 @@ mod tests {
         assert!(ignore_verdict(Some(0), "", "a").is_ok());
         assert!(ignore_verdict(Some(1), "", "a").unwrap_err().to_string().contains("is not ignored"));
         let e = ignore_verdict(Some(128), "fatal: not a git repository\n", ".env").unwrap_err().to_string();
-        assert_eq!(e, "git check-ignore failed for .env: fatal: not a git repository");
+        assert_eq!(e, "git check-ignore failed for \".env\": fatal: not a git repository");
     }
 
     #[test]
@@ -2085,6 +2091,11 @@ mod tests {
         assert!(resolve_source_files(&src, &["out/secret".into()]).is_err(), "never through a symlinked directory");
         assert!(resolve_source_files(&src, &["out".into()]).unwrap_err().to_string().contains("regular file"));
         assert!(resolve_source_files(&src, &[]).unwrap().is_empty());
+        // Git refuses `out/secret` itself; the canonical check stands behind it.
+        let inside = src.canonicalize().unwrap();
+        assert!(inside_checkout(&inside, &src.join(".env"), ".env").is_ok());
+        let e = inside_checkout(&inside, &src.join("out/secret"), "out/secret").unwrap_err().to_string();
+        assert!(e.contains("\"out/secret\" resolves outside"), "{e}");
     }
 
     #[test]

@@ -16,12 +16,28 @@ pub const MAX_FILE_BYTES: u64 = 1 << 20;
 pub const MAX_FILES: usize = 200;
 pub const MAX_TOTAL_BYTES: u64 = 8 << 20;
 const MANIFEST: &str = "manifest.json";
+/// Bytes per path component (NAME_MAX) and per worktree path.
+const MAX_COMPONENT_BYTES: usize = 255;
+const MAX_REL_BYTES: usize = 1024;
 
-/// A worktree path a box mounts a file at: relative, plain parts only (no `..`, `.`, empty or
-/// absolute ones), and nothing `docker run -v` would split on (`:`, `,`).
+/// `.git` in any case, and with trailing dots or spaces (which some filesystems drop).
+fn is_git_dir(part: &str) -> bool {
+    part.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".git")
+}
+
+/// Bidi embeddings, overrides and isolates, and the line and paragraph separators: they can
+/// make a logged name read as something else.
+fn is_spoofing(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}')
+}
+
+/// A worktree path a box mounts a file at: relative, plain parts only (no `..`, `.`, `.git`,
+/// empty or absolute ones), at most 255 bytes a part and 1024 in all, and nothing
+/// `docker run -v` would split on (`:`, `,`) or a log would misprint (controls, bidi).
 pub fn check_rel(rel: &str) -> Result<()> {
-    let plain = !rel.starts_with('/') && rel.split('/').all(|p| !p.is_empty() && p != "." && p != "..");
-    let odd = rel.starts_with(':') || rel.chars().any(|c| c.is_control() || c == ':' || c == ',');
+    let plain = !rel.starts_with('/') && rel.len() <= MAX_REL_BYTES
+        && rel.split('/').all(|p| !p.is_empty() && p != "." && p != ".." && !is_git_dir(p) && p.len() <= MAX_COMPONENT_BYTES);
+    let odd = rel.starts_with(':') || rel.chars().any(|c| c.is_control() || is_spoofing(c) || c == ':' || c == ',');
     ensure!(plain && !odd, "files: {rel:?} is not a plain relative path inside the repository");
     Ok(())
 }
@@ -34,10 +50,10 @@ pub fn check_manifest(files: &[ShippedFile]) -> Result<()> {
     let mut total = 0u64;
     for (i, f) in files.iter().enumerate() {
         check_rel(&f.rel)?;
-        ensure!(f.size <= MAX_FILE_BYTES, "files: {} is {} bytes; at most {MAX_FILE_BYTES} per file", f.rel, f.size);
+        ensure!(f.size <= MAX_FILE_BYTES, "files: {:?} is {} bytes; at most {MAX_FILE_BYTES} per file", f.rel, f.size);
         total += f.size;
         for g in &files[..i] {
-            ensure!(g.rel != f.rel && !nested(&g.rel, &f.rel) && !nested(&f.rel, &g.rel), "files: {} and {} overlap", g.rel, f.rel);
+            ensure!(g.rel != f.rel && !nested(&g.rel, &f.rel) && !nested(&f.rel, &g.rel), "files: {:?} and {:?} overlap", g.rel, f.rel);
         }
     }
     ensure!(total <= MAX_TOTAL_BYTES, "files: {total} bytes in all; at most {MAX_TOTAL_BYTES} per box");
@@ -47,12 +63,17 @@ pub fn check_manifest(files: &[ShippedFile]) -> Result<()> {
 /// Laptop: reads every file once, so the sizes sent are those of the bytes shipped. Returns the
 /// manifest and the contents, concatenated in manifest order.
 pub fn read_for_shipping(files: &[ShippedFile]) -> Result<(Vec<ShippedFile>, Vec<u8>)> {
+    // Count first, and a running total: an oversized shipment fails before it is all read.
+    ensure!(files.len() <= MAX_FILES, "files: {} files; at most {MAX_FILES} per box", files.len());
     let mut manifest = Vec::with_capacity(files.len());
     let mut data = Vec::new();
     for f in files {
+        check_rel(&f.rel)?;
         let meta = std::fs::symlink_metadata(&f.src).with_context(|| f.src.display().to_string())?;
-        ensure!(meta.is_file(), "files: {} must be a regular file", f.rel);
-        ensure!(meta.len() <= MAX_FILE_BYTES, "files: {} is {} bytes; at most {MAX_FILE_BYTES} per file", f.rel, meta.len());
+        ensure!(meta.is_file(), "files: {:?} must be a regular file", f.rel);
+        ensure!(meta.len() <= MAX_FILE_BYTES, "files: {:?} is {} bytes; at most {MAX_FILE_BYTES} per file", f.rel, meta.len());
+        let total = data.len() as u64 + meta.len();
+        ensure!(total <= MAX_TOTAL_BYTES, "files: {total} bytes in all by {:?}; at most {MAX_TOTAL_BYTES} per box", f.rel);
         let bytes = read_regular(&f.src).with_context(|| f.src.display().to_string())?;
         manifest.push(ShippedFile { rel: f.rel.clone(), size: bytes.len() as u64, src: f.src.clone() });
         data.extend_from_slice(&bytes);
@@ -145,8 +166,8 @@ pub fn verify_staged(staged: &Path, want: &[ShippedFile]) -> Result<Vec<(PathBuf
     ensure!(have == names(want), "the staged `files:` are not the ones this gate names; the laptop ships them again before the next gate");
     want.iter().enumerate().map(|(i, f)| {
         let p = staged.join(i.to_string());
-        let meta = std::fs::symlink_metadata(&p).with_context(|| format!("staged {}", f.rel))?;
-        ensure!(meta.is_file() && meta.len() == f.size, "staged {} is damaged", f.rel);
+        let meta = std::fs::symlink_metadata(&p).with_context(|| format!("staged {:?}", f.rel))?;
+        ensure!(meta.is_file() && meta.len() == f.size, "staged {:?} is damaged", f.rel);
         Ok((p, f.rel.clone()))
     }).collect()
 }
@@ -162,7 +183,7 @@ pub fn copy_into(staged: &[(PathBuf, String)], dir: &Path) -> Result<Vec<(PathBu
     private_dir(dir)?;
     staged.iter().enumerate().map(|(i, (src, rel))| {
         let dst = dir.join(i.to_string());
-        let bytes = read_regular(src).with_context(|| format!("staged {rel}"))?;
+        let bytes = read_regular(src).with_context(|| format!("staged {rel:?}"))?;
         // Removes a symlink planted at `dst` itself; `write_private` then creates a fresh file.
         let _ = std::fs::remove_file(&dst);
         write_private(&dst, &bytes)?;
@@ -198,6 +219,57 @@ mod tests {
         for bad in ["", "/etc/passwd", "../x", "a/../../x", "a/./b", "a//b", "a/", ":(exclude)x", "a:b", "a,ro", "a\nb"] {
             assert!(check_rel(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn names_never_reach_git_or_spoof_a_log() {
+        for bad in [".git", ".GIT", ".Git/config", "a/.git/x", ".git.", ".git ", ".git. .", "\u{202E}txt.env", "a\u{2066}b", "a\u{2028}b", "a\u{2029}b"] {
+            assert!(check_rel(bad).is_err(), "{bad:?}");
+        }
+        for ok in [".gitignore", ".github/x", "a.git", "x/.git2"] {
+            assert!(check_rel(ok).is_ok(), "{ok}");
+        }
+        let part = "a".repeat(255);
+        assert!(check_rel(&part).is_ok());
+        assert!(check_rel(&"a".repeat(256)).is_err(), "255 bytes a part");
+        let long = [part.as_str(); 4].join("/"); // 1023 bytes
+        let at = |extra: &str| format!("{extra}/{}", &long[2..]); // 1021 bytes after the `/`
+        assert_eq!(at("bb").len(), 1024);
+        assert!(check_rel(&at("bb")).is_ok(), "exactly 1024 bytes");
+        assert!(check_rel(&at("bbb")).is_err(), "at most 1024 bytes in all");
+        let e = check_manifest(&[f("a\u{1b}[2J", 1)]).unwrap_err().to_string();
+        assert!(!e.contains('\u{1b}'), "names are printed escaped: {e}");
+    }
+
+    #[test]
+    fn caps_hold_at_their_exact_edges() {
+        let files = |n: usize, size: u64| (0..n).map(|i| f(&format!("f{i}"), size)).collect::<Vec<_>>();
+        assert!(check_manifest(&files(MAX_FILES, 1)).is_ok());
+        assert!(check_manifest(&files(MAX_FILES + 1, 1)).unwrap_err().to_string().contains("per box"));
+        assert!(check_manifest(&files(8, MAX_FILE_BYTES)).is_ok(), "exactly 8 MiB");
+        let mut over = files(8, MAX_FILE_BYTES);
+        over.push(f("last", 1));
+        assert!(check_manifest(&over).unwrap_err().to_string().contains("in all"));
+    }
+
+    #[test]
+    fn the_laptop_stops_reading_at_a_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mb = vec![b'x'; MAX_FILE_BYTES as usize];
+        let src = |n: String| ShippedFile { rel: n.clone(), size: 0, src: tmp.path().join(n) };
+        let mut all = vec![];
+        for i in 0..8 {
+            std::fs::write(tmp.path().join(format!("f{i}")), &mb).unwrap();
+            all.push(src(format!("f{i}")));
+        }
+        let (_, data) = read_for_shipping(&all).unwrap();
+        assert_eq!(data.len() as u64, MAX_TOTAL_BYTES, "exactly 8 MiB ships");
+        std::fs::write(tmp.path().join("last"), "x").unwrap();
+        all.push(src("last".into()));
+        assert!(read_for_shipping(&all).unwrap_err().to_string().contains("in all"));
+        // Too many files fail before any is read: these don't even exist.
+        let many: Vec<ShippedFile> = (0..=MAX_FILES).map(|i| src(format!("missing{i}"))).collect();
+        assert!(read_for_shipping(&many).unwrap_err().to_string().contains("per box"));
     }
 
     #[test]
