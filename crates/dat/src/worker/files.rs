@@ -1,8 +1,10 @@
 //! `files:` for boxes on a worker (spec §6.1). The laptop resolves them from its checkout and
 //! ships the contents as chunks of a `box_files` op. The worker stages them in
-//! `data/worker/files/<key>` (0700, files 0600, named by index, never by a path the laptop
-//! sent), copies them into `data/boxes/<key>/files` for a new box, and mounts each one read-only
-//! at its worktree path. Names and sizes may be logged; contents never are.
+//! `data/worker/files/<key>` (0700, named by index, never by a path the laptop sent), copies
+//! them into `data/boxes/<key>/files` (0700) for a new box, and mounts each one read-only at its
+//! worktree path. Each file keeps its source's mode masked with 0755: a box's non-root services
+//! (aym's `www-data`) read it, and an `injector.sh` stays executable; the 0700 dirs keep it
+//! from other users of the worker host. Names, sizes and modes may be logged; contents never are.
 
 use crate::executor::ShippedFile;
 use anyhow::{ensure, Context, Result};
@@ -15,6 +17,9 @@ pub const MAX_FILE_BYTES: u64 = 1 << 20;
 /// Files per box.
 pub const MAX_FILES: usize = 200;
 pub const MAX_TOTAL_BYTES: u64 = 8 << 20;
+/// The permission bits a shipped file may keep: no setuid, setgid or sticky bit, no group or
+/// other write.
+pub const MODE_MASK: u32 = 0o755;
 const MANIFEST: &str = "manifest.json";
 /// Bytes per path component (NAME_MAX) and per worktree path.
 const MAX_COMPONENT_BYTES: usize = 255;
@@ -51,6 +56,7 @@ pub fn check_manifest(files: &[ShippedFile]) -> Result<()> {
     for (i, f) in files.iter().enumerate() {
         check_rel(&f.rel)?;
         ensure!(f.size <= MAX_FILE_BYTES, "files: {:?} is {} bytes; at most {MAX_FILE_BYTES} per file", f.rel, f.size);
+        ensure!(f.mode & !MODE_MASK == 0 && f.mode & 0o400 != 0, "files: {:?} has mode {:o}; it must be owner-readable, within {MODE_MASK:o}", f.rel, f.mode);
         total += f.size;
         for g in &files[..i] {
             ensure!(g.rel != f.rel && !nested(&g.rel, &f.rel) && !nested(&f.rel, &g.rel), "files: {:?} and {:?} overlap", g.rel, f.rel);
@@ -74,8 +80,8 @@ pub fn read_for_shipping(files: &[ShippedFile]) -> Result<(Vec<ShippedFile>, Vec
         ensure!(meta.len() <= MAX_FILE_BYTES, "files: {:?} is {} bytes; at most {MAX_FILE_BYTES} per file", f.rel, meta.len());
         let total = data.len() as u64 + meta.len();
         ensure!(total <= MAX_TOTAL_BYTES, "files: {total} bytes in all by {:?}; at most {MAX_TOTAL_BYTES} per box", f.rel);
-        let bytes = read_regular(&f.src).with_context(|| f.src.display().to_string())?;
-        manifest.push(ShippedFile { rel: f.rel.clone(), size: bytes.len() as u64, src: f.src.clone() });
+        let (bytes, mode) = read_regular(&f.src).with_context(|| f.src.display().to_string())?;
+        manifest.push(ShippedFile { rel: f.rel.clone(), size: bytes.len() as u64, mode, src: f.src.clone() });
         data.extend_from_slice(&bytes);
     }
     check_manifest(&manifest)?;
@@ -101,8 +107,9 @@ pub async fn staging_lock(staged: &Path) -> tokio::sync::OwnedMutexGuard<()> {
 
 /// Reads a regular file, never through a symlink: the opened file must be the one
 /// `symlink_metadata` saw. Reads at most one byte past the cap, so a file that grew is caught
-/// by the caller's size checks without reading it all.
-fn read_regular(p: &Path) -> Result<Vec<u8>> {
+/// by the caller's size checks without reading it all. Also returns `symlink_metadata`'s
+/// permission bits, masked with `MODE_MASK`.
+fn read_regular(p: &Path) -> Result<(Vec<u8>, u32)> {
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
     let link = std::fs::symlink_metadata(p)?;
@@ -112,10 +119,23 @@ fn read_regular(p: &Path) -> Result<Vec<u8>> {
     ensure!(meta.is_file() && (meta.dev(), meta.ino()) == (link.dev(), link.ino()), "{} changed while it was opened", p.display());
     let mut bytes = Vec::with_capacity(meta.len().min(MAX_FILE_BYTES) as usize);
     f.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
-    Ok(bytes)
+    Ok((bytes, link.permissions().mode() & MODE_MASK))
 }
 
-/// Creates `p` afresh, mode 0600. `create_new` (O_EXCL) never follows or reuses a planted symlink.
+/// Creates `p` afresh with `mode` (within `MODE_MASK`). `create_new` (O_EXCL) never follows or
+/// reuses a planted symlink.
+fn write_file(p: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    let mode = mode & MODE_MASK;
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(p)
+        .with_context(|| p.display().to_string())?;
+    // Exactly `mode` whatever the umask; on the fd, so never through a path.
+    f.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    Ok(())
+}
+
+/// Creates `p` afresh, mode 0600: dat's own files next to the shipped ones.
 fn write_private(p: &Path, bytes: &[u8]) -> Result<()> {
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(p)
         .with_context(|| p.display().to_string())?;
@@ -135,9 +155,9 @@ fn private_dir(d: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Names and sizes only: what may be written next to the contents, and logged.
-fn names(files: &[ShippedFile]) -> Vec<(String, u64)> {
-    files.iter().map(|f| (f.rel.clone(), f.size)).collect()
+/// Names, sizes and modes only: what may be written next to the contents, and logged.
+fn names(files: &[ShippedFile]) -> Vec<(String, u64, u32)> {
+    files.iter().map(|f| (f.rel.clone(), f.size, f.mode)).collect()
 }
 
 /// Writes one shipment, all or nothing: file `i` of the manifest as `<i>`, plus the manifest.
@@ -155,7 +175,7 @@ pub fn stage(root: &Path, key: &str, files: &[ShippedFile], data: &[u8]) -> Resu
     let mut at = 0usize;
     for (i, f) in files.iter().enumerate() {
         let end = at + f.size as usize;
-        write_private(&tmp.path().join(i.to_string()), &data[at..end])?;
+        write_file(&tmp.path().join(i.to_string()), &data[at..end], f.mode)?;
         at = end;
     }
     write_private(&tmp.path().join(MANIFEST), serde_json::to_string(&names(files))?.as_bytes())?;
@@ -175,12 +195,12 @@ pub fn verify_staged(staged: &Path, want: &[ShippedFile]) -> Result<Vec<(PathBuf
     check_manifest(want)?;
     let text = std::fs::read_to_string(staged.join(MANIFEST))
         .context("no `files:` were shipped for this box; the laptop sends them before each gate")?;
-    let have: Vec<(String, u64)> = serde_json::from_str(&text).context("staged files manifest")?;
+    let have: Vec<(String, u64, u32)> = serde_json::from_str(&text).context("staged files manifest")?;
     ensure!(have == names(want), "the staged `files:` are not the ones this gate names; the laptop ships them again before the next gate");
     want.iter().enumerate().map(|(i, f)| {
         let p = staged.join(i.to_string());
         let meta = std::fs::symlink_metadata(&p).with_context(|| format!("staged {:?}", f.rel))?;
-        ensure!(meta.is_file() && meta.len() == f.size, "staged {:?} is damaged", f.rel);
+        ensure!(meta.is_file() && meta.len() == f.size && meta.permissions().mode() & 0o7777 == f.mode, "staged {:?} is damaged", f.rel);
         Ok((p, f.rel.clone()))
     }).collect()
 }
@@ -190,16 +210,16 @@ pub fn staged_pairs(staged: &Path, files: &[ShippedFile]) -> Vec<(PathBuf, Strin
     files.iter().enumerate().map(|(i, f)| (staged.join(i.to_string()), f.rel.clone())).collect()
 }
 
-/// Copies staged files into a new box's `files` dir (0700, files 0600). The box mounts these
-/// copies, so a later shipment never changes a running box.
+/// Copies staged files into a new box's `files` dir (0700), each with its staged mode (within
+/// `MODE_MASK`). The box mounts these copies, so a later shipment never changes a running box.
 pub fn copy_into(staged: &[(PathBuf, String)], dir: &Path) -> Result<Vec<(PathBuf, String)>> {
     private_dir(dir)?;
     staged.iter().enumerate().map(|(i, (src, rel))| {
         let dst = dir.join(i.to_string());
-        let bytes = read_regular(src).with_context(|| format!("staged {rel:?}"))?;
-        // Removes a symlink planted at `dst` itself; `write_private` then creates a fresh file.
+        let (bytes, mode) = read_regular(src).with_context(|| format!("staged {rel:?}"))?;
+        // Removes a symlink planted at `dst` itself; `write_file` then creates a fresh file.
         let _ = std::fs::remove_file(&dst);
-        write_private(&dst, &bytes)?;
+        write_file(&dst, &bytes, mode)?;
         Ok((dst, rel.clone()))
     }).collect()
 }
@@ -224,7 +244,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     fn f(rel: &str, size: u64) -> ShippedFile {
-        ShippedFile { rel: rel.into(), size, src: PathBuf::new() }
+        ShippedFile { rel: rel.into(), size, mode: 0o600, src: PathBuf::new() }
     }
 
     fn mode(p: &Path) -> u32 {
@@ -276,7 +296,7 @@ mod tests {
     fn the_laptop_stops_reading_at_a_cap() {
         let tmp = tempfile::tempdir().unwrap();
         let mb = vec![b'x'; MAX_FILE_BYTES as usize];
-        let src = |n: String| ShippedFile { rel: n.clone(), size: 0, src: tmp.path().join(n) };
+        let src = |n: String| ShippedFile { rel: n.clone(), size: 0, mode: 0, src: tmp.path().join(n) };
         let mut all = vec![];
         for i in 0..8 {
             std::fs::write(tmp.path().join(format!("f{i}")), &mb).unwrap();
@@ -380,14 +400,49 @@ mod tests {
     }
 
     #[test]
+    fn shipped_files_keep_their_source_mode_masked_0755() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = |n: &str, m: u32| {
+            let p = tmp.path().join(n);
+            std::fs::write(&p, n).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(m)).unwrap();
+            ShippedFile { rel: n.into(), size: 0, mode: 0, src: p }
+        };
+        let all = [src("plain.env", 0o644), src("injector.sh", 0o755), src("setuid.sh", 0o4755), src("shared.env", 0o666)];
+        let (manifest, data) = read_for_shipping(&all).unwrap();
+        assert_eq!(manifest.iter().map(|f| f.mode).collect::<Vec<_>>(), [0o644, 0o755, 0o755, 0o644]);
+        stage(tmp.path(), "K-1", &manifest, &data).unwrap();
+        let staged = staged_dir(tmp.path(), "K-1").unwrap();
+        let boxdir = tmp.path().join("data/boxes/K-1/files");
+        copy_into(&verify_staged(&staged, &manifest).unwrap(), &boxdir).unwrap();
+        for d in [&staged, &boxdir] {
+            assert_eq!(mode(d), 0o700, "{} stays private to the worker user", d.display());
+            let modes: Vec<u32> = (0..4).map(|i| mode(&d.join(i.to_string()))).collect();
+            assert_eq!(modes, [0o644, 0o755, 0o755, 0o644], "{}", d.display());
+            let raw = std::fs::metadata(d.join("2")).unwrap().permissions().mode();
+            assert_eq!(raw & 0o7000, 0, "no setuid, setgid or sticky bit");
+        }
+        // A staged file whose mode changed no longer matches the gate.
+        std::fs::set_permissions(staged.join("0"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(verify_staged(&staged, &manifest).unwrap_err().to_string().contains("damaged"));
+        // The worker refuses modes a laptop could only send by hand.
+        for bad in [0o4755, 0o666, 0o1755, 0o200, 0] {
+            let e = check_manifest(&[ShippedFile { mode: bad, ..f("a", 1) }]).unwrap_err().to_string();
+            assert!(e.contains("mode"), "{bad:o}: {e}");
+        }
+        assert!(check_manifest(&[ShippedFile { mode: 0o400, ..f("a", 1) }]).is_ok());
+    }
+
+    #[test]
     fn the_laptop_ships_what_it_read() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join(".env"), "A=1").unwrap();
+        std::fs::set_permissions(tmp.path().join(".env"), std::fs::Permissions::from_mode(0o640)).unwrap();
         std::os::unix::fs::symlink("/etc/passwd", tmp.path().join("link")).unwrap();
-        let src = |n: &str| ShippedFile { rel: n.into(), size: 0, src: tmp.path().join(n) };
+        let src = |n: &str| ShippedFile { rel: n.into(), size: 0, mode: 0, src: tmp.path().join(n) };
         let (manifest, data) = read_for_shipping(&[src(".env")]).unwrap();
         assert_eq!((manifest[0].size, data), (3, b"A=1".to_vec()));
         assert!(read_for_shipping(&[src("link")]).unwrap_err().to_string().contains("regular file"));
-        assert_eq!(serde_json::to_string(&manifest).unwrap(), r#"[{"rel":".env","size":3}]"#, "the laptop's paths stay here");
+        assert_eq!(serde_json::to_string(&manifest).unwrap(), r#"[{"rel":".env","size":3,"mode":416}]"#, "the laptop's paths stay here");
     }
 }

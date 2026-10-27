@@ -1016,8 +1016,8 @@ fn box_files(t: &Target, stack: &Stack) -> Result<Vec<(PathBuf, String)>> {
     }
 }
 
-/// What the box mounts: on a worker, private copies in `data/boxes/<key>/files` (0700, files
-/// 0600), which teardown removes with the box dir (spec §6.1); here, the source checkout's files
+/// What the box mounts: on a worker, private copies in `data/boxes/<key>/files` (0700; each file
+/// with its shipped mode, masked 0755), which teardown removes with the box dir (spec §6.1); here, the source checkout's files
 /// themselves. A worker re-verifies the staging first, so the copies are exactly the shipment
 /// `box_files` checked; its caller holds the staging lock across both.
 fn mount_files(t: &Target, dir: &Path, files: &[(PathBuf, String)]) -> Result<Vec<(PathBuf, String)>> {
@@ -2490,7 +2490,7 @@ mod tests {
         std::fs::create_dir_all(&wt).unwrap();
         git_in(&wt, &["init", "-q"]);
         std::fs::write(wt.join(".gitignore"), ".env.local\n").unwrap();
-        let files = vec![ShippedFile { rel: ".env.local".into(), size: 6, src: PathBuf::new() }];
+        let files = vec![ShippedFile { rel: ".env.local".into(), size: 6, mode: 0o640, src: PathBuf::new() }];
         crate::worker::files::stage(root, "K-1", &files, b"A=1\nB=").unwrap();
         let repo: Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: Dockerfile, files: [.env.local]}").unwrap();
         let shipped = Shipped { staged: crate::worker::files::staged_dir(root, "K-1").unwrap(), files: files.clone(),
@@ -2506,7 +2506,7 @@ mod tests {
         assert_eq!(mounted, [(dir.join("files/0"), ".env.local".to_string())]);
         assert_eq!(std::fs::read(dir.join("files/0")).unwrap(), b"A=1\nB=");
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!((mode(&dir.join("files")), mode(&dir.join("files/0"))), (0o700, 0o600));
+        assert_eq!((mode(&dir.join("files")), mode(&dir.join("files/0"))), (0o700, 0o640), "the dir is private, the file keeps its mode");
         // A branch that stops ignoring the file gets no box.
         std::fs::write(wt.join(".gitignore"), "").unwrap();
         assert!(box_files(&t, &stack).unwrap_err().to_string().contains("not ignored"));

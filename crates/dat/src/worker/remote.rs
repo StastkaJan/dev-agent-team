@@ -2006,7 +2006,7 @@ mod tests {
         std::fs::write(src.join(".env.local"), "DB_PASSWORD=hunter2-sekrit").unwrap();
         let big: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect(); // three chunks
         std::fs::write(src.join("conf/big.neon"), &big).unwrap();
-        let file = |rel: &str| crate::executor::ShippedFile { rel: rel.into(), size: 0, src: src.join(rel) };
+        let file = |rel: &str| crate::executor::ShippedFile { rel: rel.into(), size: 0, mode: 0, src: src.join(rel) };
         let (manifest, data) = crate::worker::files::read_for_shipping(&[file(".env.local"), file("conf/big.neon")]).unwrap();
         r.ship_files("K-1", &manifest, Arc::new(data)).await.unwrap();
         let staged = worker.path().join("data/worker/files/K-1");

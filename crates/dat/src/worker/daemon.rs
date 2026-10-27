@@ -1876,7 +1876,7 @@ exit 0
         let tmp = tempfile::tempdir().unwrap();
         let _d = up(tmp.path()).await;
         let mut c = Client::hello(&socket_path(tmp.path())).await;
-        c.send(&start("f1", "box_files", json!({"key": "K-1", "files": [{"rel": ".env", "size": 10}]}))).await;
+        c.send(&start("f1", "box_files", json!({"key": "K-1", "files": [{"rel": ".env", "size": 10, "mode": 420}]}))).await;
         c.send(&Msg::Follow { id: "f1".into(), from_seq: 0 }).await;
         loop {
             match c.recv().await {
@@ -1893,8 +1893,8 @@ exit 0
         assert!(!tmp.path().join("data/worker/files/K-1").exists());
         // Paths that leave the worktree, or sizes over the caps: refused before any byte moves.
         let big = crate::worker::files::MAX_FILE_BYTES + 1;
-        for (id, files) in [("f2", json!([{"rel": "../x", "size": 1}])), ("f3", json!([{"rel": "a", "size": big}])),
-            ("f4", json!([{"rel": "a:b", "size": 1}]))] {
+        for (id, files) in [("f2", json!([{"rel": "../x", "size": 1, "mode": 420}])), ("f3", json!([{"rel": "a", "size": big, "mode": 420}])),
+            ("f4", json!([{"rel": "a:b", "size": 1, "mode": 420}]))] {
             let e = c.run(id, "box_files", json!({"key": "K-1", "files": files})).await.unwrap_err();
             assert!(e.contains("files:"), "{id}: {e}");
         }
@@ -1922,7 +1922,7 @@ exit 0
         let mut a = Client::hello(&sock).await;
         let mut b = Client::hello(&sock).await;
         // A laptop that declares 4 bytes and sends more: the chunk is refused before it is queued.
-        files_asked(&mut a, "g1", json!([{"rel": ".env", "size": 4}])).await;
+        files_asked(&mut a, "g1", json!([{"rel": ".env", "size": 4, "mode": 420}])).await;
         a.send(&Msg::chunk("g1", 0, b"CANARY-overflow-sekrit")).await;
         let (events, r) = a.follow_to_end("g1").await;
         let e = r.unwrap_err();
@@ -1930,7 +1930,7 @@ exit 0
         assert!(events.iter().any(|(_, v)| v["tunnel_error"]["error"] == "more bytes than its manifest declares"), "{events:?}");
         assert!(!tmp.path().join("data/worker/files/K-1").exists());
         // Another session's chunks are no chunks of this op.
-        files_asked(&mut a, "g2", json!([{"rel": ".env", "size": 4}])).await;
+        files_asked(&mut a, "g2", json!([{"rel": ".env", "size": 4, "mode": 420}])).await;
         b.send(&Msg::chunk("g2", 0, b"EVIL")).await;
         assert_eq!(b.recv().await, Some(Msg::chunk_eof("g2", 0)), "the op is unknown to another session");
         a.send(&Msg::chunk("g2", 0, b"A=1\n")).await;
@@ -1956,7 +1956,7 @@ exit 0
         let mut c = Client::hello(&socket_path(tmp.path())).await;
         // A gate of K-1 holds its turn: the shipment waits until it is over.
         let turn = d.daemon.turn("K-1").await;
-        files_asked(&mut c, "h1", json!([{"rel": ".env", "size": 3}])).await;
+        files_asked(&mut c, "h1", json!([{"rel": ".env", "size": 3, "mode": 420}])).await;
         c.send(&Msg::chunk("h1", 0, b"A=1")).await;
         c.send(&Msg::chunk_eof("h1", 1)).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1967,7 +1967,7 @@ exit 0
         assert!(tmp.path().join("data/worker/files/K-1/0").is_file());
         // A key that stays busy: the shipment gives up after its deadline, its buffer with it.
         let turn = d.daemon.turn("K-1").await;
-        files_asked(&mut c, "h2", json!([{"rel": ".env", "size": 3}])).await;
+        files_asked(&mut c, "h2", json!([{"rel": ".env", "size": 3, "mode": 420}])).await;
         c.send(&Msg::chunk("h2", 0, b"B=2")).await;
         c.send(&Msg::chunk_eof("h2", 1)).await;
         let e = c.follow_to_end("h2").await.1.unwrap_err();
@@ -2002,7 +2002,7 @@ exit 0
         let mut c = Client::hello(&socket_path(tmp.path())).await;
         // Four shipments in flight (any laptops'): a fifth waits for a slot, without asking for bytes.
         let busy = d.daemon.files_slots.clone().acquire_many_owned(FILES_AT_ONCE as u32).await.unwrap();
-        c.send(&start("s1", "box_files", json!({"key": "K-1", "files": [{"rel": ".env", "size": 3}]}))).await;
+        c.send(&start("s1", "box_files", json!({"key": "K-1", "files": [{"rel": ".env", "size": 3, "mode": 420}]}))).await;
         c.send(&Msg::Follow { id: "s1".into(), from_seq: 0 }).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(d.daemon.ops.next_seq("s1").unwrap(), 0, "no bytes are asked for while every slot is taken");
@@ -2020,7 +2020,7 @@ exit 0
         // And one that never gets a slot fails after `FILES_WAIT`, saying why.
         let busy = d.daemon.files_slots.clone().acquire_many_owned(FILES_AT_ONCE as u32).await.unwrap();
         let t = std::time::Instant::now();
-        let e = c.run("s2", "box_files", json!({"key": "K-1", "files": [{"rel": ".env", "size": 3}]})).await.unwrap_err();
+        let e = c.run("s2", "box_files", json!({"key": "K-1", "files": [{"rel": ".env", "size": 3, "mode": 420}]})).await.unwrap_err();
         assert!(e.contains("4 shipments at once"), "{e}");
         assert!(t.elapsed() >= FILES_WAIT);
         drop(busy);
@@ -2028,11 +2028,11 @@ exit 0
         let mut ids = vec![];
         for i in 0..FILES_AT_ONCE {
             let id = format!("p{i}");
-            files_asked(&mut c, &id, json!([{"rel": ".env", "size": 3}])).await;
+            files_asked(&mut c, &id, json!([{"rel": ".env", "size": 3, "mode": 420}])).await;
             ids.push(id);
         }
         assert_eq!(d.daemon.files_slots.available_permits(), 0);
-        c.send(&start("p9", "box_files", json!({"key": "K-1", "files": [{"rel": ".env", "size": 3}]}))).await;
+        c.send(&start("p9", "box_files", json!({"key": "K-1", "files": [{"rel": ".env", "size": 3, "mode": 420}]}))).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(d.daemon.ops.next_seq("p9").unwrap(), 0, "the fifth waits");
         for id in &ids {
@@ -2040,7 +2040,7 @@ exit 0
             c.send(&Msg::chunk_eof(id, 1)).await;
             assert!(c.follow_to_end(id).await.1.is_ok());
         }
-        files_asked(&mut c, "p9", json!([{"rel": ".env", "size": 3}])).await;
+        files_asked(&mut c, "p9", json!([{"rel": ".env", "size": 3, "mode": 420}])).await;
         c.send(&Msg::chunk("p9", 0, b"A=1")).await;
         c.send(&Msg::chunk_eof("p9", 1)).await;
         assert!(c.follow_to_end("p9").await.1.is_ok());
@@ -2052,7 +2052,7 @@ exit 0
         let tmp = tempfile::tempdir().unwrap();
         let d = up(tmp.path()).await;
         let mut c = Client::hello(&socket_path(tmp.path())).await;
-        files_asked(&mut c, "t1", json!([{"rel": ".env", "size": 100}])).await;
+        files_asked(&mut c, "t1", json!([{"rel": ".env", "size": 100, "mode": 420}])).await;
         let t = std::time::Instant::now();
         // A byte every 400 ms: each well inside `FILES_WAIT`, the whole far past `FILES_DEADLINE`.
         let mut seq = 0;
@@ -2078,7 +2078,7 @@ exit 0
         let d = up(tmp.path()).await;
         let sock = socket_path(tmp.path());
         let mut c = Client::hello(&sock).await;
-        files_asked(&mut c, "d1", json!([{"rel": ".env", "size": 6}])).await;
+        files_asked(&mut c, "d1", json!([{"rel": ".env", "size": 6, "mode": 420}])).await;
         c.send(&Msg::chunk("d1", 0, b"A=1")).await;
         drop(c);
         let mut status = None;
@@ -2098,7 +2098,7 @@ exit 0
         let incoming = tmp.path().join("data/worker/files-incoming");
         assert!(!incoming.exists() || std::fs::read_dir(&incoming).unwrap().count() == 0, "nothing half-staged");
         // The laptop's retry is a new op on a new connection.
-        files_asked(&mut c, "d2", json!([{"rel": ".env", "size": 6}])).await;
+        files_asked(&mut c, "d2", json!([{"rel": ".env", "size": 6, "mode": 420}])).await;
         c.send(&Msg::chunk("d2", 0, b"A=1")).await;
         c.send(&Msg::chunk("d2", 1, b"B=2")).await;
         c.send(&Msg::chunk_eof("d2", 2)).await;
@@ -2112,7 +2112,7 @@ exit 0
         let tmp = tempfile::tempdir().unwrap();
         let _d = up(tmp.path()).await;
         let mut c = Client::hello(&socket_path(tmp.path())).await;
-        let f = [crate::executor::ShippedFile { rel: ".env".into(), size: 3, src: PathBuf::new() }];
+        let f = [crate::executor::ShippedFile { rel: ".env".into(), size: 3, mode: 0o644, src: PathBuf::new() }];
         let staged = |k: &str| tmp.path().join("data/worker/files").join(k);
         let age = |k: &str, secs: u64| {
             let t = std::time::SystemTime::now() - Duration::from_secs(secs);

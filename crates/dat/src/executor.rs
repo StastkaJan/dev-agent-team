@@ -55,13 +55,15 @@ pub struct GateSpec {
     pub files: Vec<ShippedFile>,
 }
 
-/// One `files:` match a worker's box gets (spec §6.1). Only its name and size travel in op
-/// arguments; the contents go as chunks of a `box_files` op and never reach the op store.
+/// One `files:` match a worker's box gets (spec §6.1). Only its name, size and mode travel in
+/// op arguments; the contents go as chunks of a `box_files` op and never reach the op store.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShippedFile {
     /// Path in the worktree, where the box mounts it read-only.
     pub rel: String,
     pub size: u64,
+    /// Permission bits: the source file's, masked with `files::MODE_MASK` (0755).
+    pub mode: u32,
     /// The laptop's copy in its source checkout; never sent.
     #[serde(skip)]
     pub src: PathBuf,
@@ -454,7 +456,7 @@ mod tests {
         let key = format!("T3-{}", crate::runner::random_key().unwrap());
         let repo: crate::profile::Repo = serde_yaml::from_str(
             "vcs: local\ncommands: {setup: 'true'}\nstack: {dockerfile: Dockerfile, files: [.env.local]}").unwrap();
-        let files = vec![ShippedFile { rel: ".env.local".into(), size: 3, src: PathBuf::new() }];
+        let files = vec![ShippedFile { rel: ".env.local".into(), size: 3, mode: 0o644, src: PathBuf::new() }];
         let spec = GateSpec { key: key.clone(), repo_name: "aym".into(), repo, wt, base_sha: None, managed: true, files: files.clone() };
         let gate = |owned_only| {
             let exec = LocalExecutor { root: tmp.path().to_path_buf(), boxes: Default::default(), owned_only };
