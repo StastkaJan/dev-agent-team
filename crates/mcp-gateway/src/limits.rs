@@ -22,23 +22,34 @@ fn per_unit(u: TimeUnit) -> i128 {
     match u { TimeUnit::Rfc3339 | TimeUnit::S => 1_000_000_000, TimeUnit::Ms => 1_000_000, TimeUnit::Ns => 1 }
 }
 
+/// Instants are bounded to the year 9999 so later i128 arithmetic cannot overflow.
+const MAX_ABS_NS: i128 = 253_402_300_799 * 1_000_000_000;
+
 fn read_time(v: &Value, unit: TimeUnit) -> Option<i128> {
-    match unit {
-        TimeUnit::Rfc3339 => OffsetDateTime::parse(v.as_str()?, &Rfc3339).ok().map(|t| t.unix_timestamp_nanos()),
+    let ns = match unit {
+        TimeUnit::Rfc3339 => OffsetDateTime::parse(v.as_str()?, &Rfc3339).ok()?.unix_timestamp_nanos(),
         _ => {
             let n: i128 = match v { Value::String(s) => s.parse().ok()?, Value::Number(n) => n.as_i64()? as i128, _ => return None };
-            Some(n * per_unit(unit))
+            n.checked_mul(per_unit(unit))?
         }
-    }
+    };
+    (ns.abs() <= MAX_ABS_NS).then_some(ns)
 }
 
-fn write_time(ns: i128, unit: TimeUnit, ty: Option<&str>) -> Value {
+fn write_time(arg: &str, ns: i128, unit: TimeUnit, ty: Option<&str>) -> Result<Value, String> {
+    let bad = || format!("dat-mcp: '{arg}' must be {} (computed value is out of range).", unit_name(unit));
     match unit {
-        TimeUnit::Rfc3339 => OffsetDateTime::from_unix_timestamp_nanos(ns)
-            .map(|t| Value::String(t.format(&Rfc3339).unwrap_or_default())).unwrap_or(Value::Null),
+        TimeUnit::Rfc3339 => {
+            let t = OffsetDateTime::from_unix_timestamp_nanos(ns).map_err(|_| bad())?;
+            Ok(Value::String(t.format(&Rfc3339).map_err(|_| bad())?))
+        }
         _ => {
             let n = ns / per_unit(unit);
-            if matches!(ty, Some("integer" | "number")) { Value::from(n as i64) } else { Value::String(n.to_string()) }
+            if matches!(ty, Some("integer" | "number")) {
+                Ok(Value::from(i64::try_from(n).map_err(|_| bad())?))
+            } else {
+                Ok(Value::String(n.to_string()))
+            }
         }
     }
 }
@@ -75,9 +86,19 @@ pub fn apply(limits: &Limits, schema: &Map<String, Value>, mut args: Map<String,
             }
         };
         let (start, end) = match (read(&t.start)?, read(&t.end)?) {
-            (None, None) => (now_ns - default, now_ns),
-            (None, Some(e)) => (e - default, e),
-            (Some(s), None) => (s, (s + max).min(now_ns)),
+            (None, None) => {
+                notes.push(format!("time range defaulted to last {}", human(default)));
+                (now_ns - default, now_ns)
+            }
+            (None, Some(e)) => {
+                notes.push(format!("{} defaulted to {} before {}", t.start, human(default), t.end));
+                (e - default, e)
+            }
+            (Some(s), None) => {
+                let e = (s + max).min(now_ns);
+                notes.push(format!("{} defaulted to {}", t.end, if e == now_ns { "now".to_string() } else { format!("{} after {}", human(max), t.start) }));
+                (s, e)
+            }
             (Some(s), Some(e)) => (s, e),
         };
         if start > end { return Err("dat-mcp: start is after end.".into()); }
@@ -85,8 +106,10 @@ pub fn apply(limits: &Limits, schema: &Map<String, Value>, mut args: Map<String,
             notes.push(format!("time range {}→{} ending at end", human(end - start), human(max)));
             end - max
         } else { start };
-        args.insert(t.start.clone(), write_time(start, t.unit, schema_type(schema, &t.start)));
-        args.insert(t.end.clone(), write_time(end, t.unit, schema_type(schema, &t.end)));
+        let sv = write_time(&t.start, start, t.unit, schema_type(schema, &t.start))?;
+        let ev = write_time(&t.end, end, t.unit, schema_type(schema, &t.end))?;
+        args.insert(t.start.clone(), sv);
+        args.insert(t.end.clone(), ev);
     }
     Ok(Applied { args, notes })
 }
@@ -120,6 +143,7 @@ mod tests {
         assert_eq!(a.args["end"], NOW.to_string());
         assert_eq!(a.args["start"], (NOW - H).to_string());
         assert_eq!(a.args["query"], "{app=\"x\"}");
+        assert!(a.notes.iter().any(|n| n == "time range defaulted to last 1h"), "{:?}", a.notes);
     }
 
     #[test]
@@ -137,14 +161,18 @@ mod tests {
         let a = run(json!({"start": start.to_string()})).unwrap();
         assert_eq!(a.args["start"], start.to_string());
         assert_eq!(a.args["end"], (start + 6 * H).to_string());
+        assert!(a.notes.iter().any(|n| n == "end defaulted to 6h after start"), "{:?}", a.notes);
         let recent = NOW - H;
-        assert_eq!(run(json!({"start": recent.to_string()})).unwrap().args["end"], NOW.to_string());
+        let a = run(json!({"start": recent.to_string()})).unwrap();
+        assert_eq!(a.args["end"], NOW.to_string());
+        assert!(a.notes.iter().any(|n| n == "end defaulted to now"), "{:?}", a.notes);
     }
 
     #[test]
     fn end_only_and_rejections() {
         let a = run(json!({"end": (NOW - 10 * H).to_string()})).unwrap();
         assert_eq!(a.args["start"], (NOW - 11 * H).to_string());
+        assert!(a.notes.iter().any(|n| n == "start defaulted to 1h before end"), "{:?}", a.notes);
         assert!(run(json!({"end": "now-24h"})).unwrap_err().contains("'end' must be unix nanoseconds"));
         assert!(run(json!({"limit": "abc"})).unwrap_err().contains("'limit' must be an integer"));
         assert!(run(json!({"start": NOW.to_string(), "end": (NOW - H).to_string()})).unwrap_err().contains("start is after end"));
@@ -162,5 +190,28 @@ mod tests {
             {"start": "a", "end": "b", "unit": "rfc3339", "max": "6h", "default": "1h"}})).unwrap();
         let a = apply(&l, &Map::new(), Map::new(), NOW).unwrap();
         assert_eq!(a.args["b"], "2027-01-15T08:00:00Z");
+    }
+
+    #[test]
+    fn extreme_values_are_rejected_not_wrapped() {
+        let huge = "170141183460469231731687303715884105727";
+        let l: Limits = serde_json::from_value(json!({"time_range":
+            {"start": "a", "end": "b", "unit": "s", "max": "6h", "default": "1h"}})).unwrap();
+        let e = apply(&l, &Map::new(), json!({"a": huge}).as_object().unwrap().clone(), NOW).unwrap_err();
+        assert!(e.contains("'a' must be unix seconds"), "{e}");
+        let e = run(json!({"start": huge})).unwrap_err();
+        assert!(e.contains("'start' must be unix nanoseconds"), "{e}");
+    }
+
+    #[test]
+    fn out_of_range_output_is_an_error() {
+        let e = write_time("b", i128::MAX, TimeUnit::Rfc3339, None).unwrap_err();
+        assert!(e.contains("'b'") && e.contains("out of range"), "{e}");
+        // ns since epoch near year 9999 overflows i64 for an integer-typed arg.
+        let l: Limits = serde_json::from_value(json!({"time_range":
+            {"start": "a", "end": "b", "unit": "ns", "max": "6h", "default": "1h"}})).unwrap();
+        let s = json!({"properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}}).as_object().unwrap().clone();
+        let e = apply(&l, &s, json!({"b": "253402300799000000000"}).as_object().unwrap().clone(), NOW).unwrap_err();
+        assert!(e.contains("out of range"), "{e}");
     }
 }
