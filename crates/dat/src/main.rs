@@ -325,6 +325,11 @@ async fn main() -> Result<()> {
             };
         }
     }
+    // Else an empty profile fails on its first field (e.g. on a worker, which has only the binary).
+    if !bundle(&root) {
+        bail!("{} is no dat bundle (no profiles/default/profile.yaml): pass --root <bundle>, \
+               or run this on the laptop (a worker only runs `dat worker daemon|rpc`)", root.display());
+    }
     if let Cmd::GitCredential { provider, host, action } = &cli.cmd {
         return config::git_credential(&root, provider, host, action);
     }
