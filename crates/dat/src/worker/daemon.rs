@@ -1047,6 +1047,8 @@ impl Daemon {
     /// `depth` the first time; later fetches send only what git negotiates as missing.
     /// `refs/dat-sync/<sha>` keeps each synced commit reachable. A `/refs` sync (`branches`) goes
     /// to the repository's own copy instead, at depth 1, whose branches it then sets (spec §11a).
+    /// Depth 1 is this worker's own rule: the laptop's upload-pack serves any `deepen`, so a
+    /// hostile worker could take the exported tips' whole history.
     async fn sync(&self, op: &str, spec: SyncSpec, session: u64) -> Result<Value> {
         ensure!(spec.depth >= 1, "sync: depth must be at least 1");
         ensure!(super::ops::valid_id(&spec.export), "sync: invalid export id {:?}", spec.export);

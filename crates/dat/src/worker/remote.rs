@@ -410,8 +410,9 @@ pub struct RemoteExecutor {
     lost_since: Mutex<Option<Instant>>,
     /// The `/refs` branch map this worker last took, per repository: an unchanged one isn't sent again.
     refs_sent: Mutex<HashMap<String, BTreeMap<String, String>>>,
-    /// One `/refs` sync at a time, so `refs_sent` follows the order the worker applied them in.
-    refs_turn: tokio::sync::Mutex<()>,
+    /// One `/refs` sync of a repository at a time, so its `refs_sent` follows the order the
+    /// worker applied them in; other repositories don't wait.
+    refs_turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Tests: runs once, on a new connection, right before it becomes `current`.
     #[cfg(test)]
     before_publish: Mutex<Option<Box<dyn FnOnce(&RemoteExecutor) + Send>>>,
@@ -430,7 +431,7 @@ impl RemoteExecutor {
             relay_exe: std::env::current_exe()?, jobs: Semaphore::new(jobs.max(1)),
             current: Mutex::new(None), connecting: tokio::sync::Mutex::new(()),
             lost_since: Mutex::new(None),
-            refs_sent: Mutex::new(HashMap::new()), refs_turn: tokio::sync::Mutex::new(()),
+            refs_sent: Mutex::new(HashMap::new()), refs_turns: Mutex::new(HashMap::new()),
             #[cfg(test)]
             before_publish: Mutex::new(None),
         })
@@ -1045,7 +1046,8 @@ impl Executor for RemoteExecutor {
             let _refs_turn = match &spec.branches {
                 None => None,
                 Some(b) => {
-                    let turn = self.refs_turn.lock().await;
+                    let lock = self.refs_turns.lock().unwrap().entry(spec.repo.clone()).or_default().clone();
+                    let turn = lock.lock_owned().await;
                     if self.refs_sent.lock().unwrap().get(&spec.repo) == Some(b) {
                         return Ok(());
                     }

@@ -65,9 +65,12 @@ pub fn update_refs(git_dir: &Path, script: &str) -> Result<()> {
     use std::io::Write;
     let mut child = host_git().arg("--git-dir").arg(git_dir).args(["update-ref", "--stdin"])
         .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
-    child.stdin.take().context("update-ref stdin")?.write_all(script.as_bytes())?;
+    // A git that stops at a bad line closes its stdin: its stderr says why, not the broken pipe.
+    let wrote = child.stdin.take().context("update-ref stdin")?.write_all(script.as_bytes());
     let out = child.wait_with_output()?;
-    ensure!(out.status.success(), "git update-ref: {}", String::from_utf8_lossy(&out.stderr).trim());
+    let why: String = String::from_utf8_lossy(&out.stderr).trim().chars().take(1000).collect();
+    ensure!(out.status.success(), "git update-ref: {why}");
+    wrote.context("git update-ref stdin")?;
     Ok(())
 }
 
@@ -110,9 +113,13 @@ pub fn unexport(git_dir: &Path, export: &str) {
     }
     let Ok(out) = host_git().arg("--git-dir").arg(git_dir)
         .args(["for-each-ref", "--format=%(refname)", &format!("refs/dat-export/{export}/")]).output() else { return };
-    let script: String = String::from_utf8_lossy(&out.stdout).lines().map(|name| format!("delete {name}\n")).collect();
-    if !script.is_empty() {
-        let _ = update_refs(git_dir, &script);
+    let names = String::from_utf8_lossy(&out.stdout);
+    let script: String = names.lines().map(|name| format!("delete {name}\n")).collect();
+    if !script.is_empty() && update_refs(git_dir, &script).is_err() {
+        // One ref that won't go (a held lock) mustn't keep the others: each on its own.
+        for name in names.lines() {
+            let _ = host_git().arg("--git-dir").arg(git_dir).args(["update-ref", "-d", name]).output();
+        }
     }
 }
 
@@ -329,6 +336,38 @@ mod tests {
         assert_eq!(git(&src, &["for-each-ref", "--format=%(refname)", "refs/remotes", "refs/dat-sync"]), "refs/remotes/origin/a\nrefs/remotes/origin/b");
         set_origin_branches(&git_dir, &BTreeMap::from([("a/b".to_string(), tip.clone())])).unwrap();
         assert_eq!(git(&src, &["for-each-ref", "--format=%(refname)", "refs/remotes"]), "refs/remotes/origin/a/b");
+    }
+
+    #[test]
+    fn a_refused_ref_update_says_why() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let tip = repo_with_commits(&src, 1);
+        let git_dir = crate::git::common_dir(&src).unwrap();
+        // Long enough that git is gone before the rest is written.
+        let script = format!("bogus\n{}", format!("update refs/y {tip}\n").repeat(20_000));
+        let e = format!("{:#}", update_refs(&git_dir, &script).unwrap_err());
+        assert!(e.contains("git update-ref: fatal") && !e.contains("Broken pipe"), "{e}");
+        assert!(e.len() < 1100, "capped: {} bytes", e.len());
+        assert_eq!(git(&src, &["for-each-ref", "refs/y"]), "", "all or nothing");
+    }
+
+    #[test]
+    fn unexport_removes_what_it_can_when_the_transaction_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let tip = repo_with_commits(&src, 2);
+        let old = git(&src, &["rev-parse", "HEAD~1"]);
+        let git_dir = crate::git::common_dir(&src).unwrap();
+        export(&git_dir, "e1", &[tip.clone(), old.clone()]).unwrap();
+        // A held lock on one export fails the transaction.
+        let lock = git_dir.join(format!("refs/dat-export/e1/{tip}.lock"));
+        std::fs::write(&lock, "").unwrap();
+        unexport(&git_dir, "e1");
+        assert_eq!(git(&src, &["for-each-ref", "--format=%(refname)", "refs/dat-export"]), format!("refs/dat-export/e1/{tip}"));
+        std::fs::remove_file(&lock).unwrap();
+        unexport(&git_dir, "e1");
+        assert_eq!(git(&src, &["for-each-ref", "refs/dat-export"]), "");
     }
 
     #[test]

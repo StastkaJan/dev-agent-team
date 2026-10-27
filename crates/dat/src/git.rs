@@ -360,23 +360,26 @@ pub fn valid_sha(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// A branch name git accepts and that can't pass for an option. Checked as `refs/heads/<name>`:
-/// `--branch` would expand `@{-N}` against the cwd's repository.
+/// A branch name git accepts and that can't pass for an option, as `refs/heads/<name>` (never
+/// `--branch`, which expands `@{-N}` against a repository). Checked in Rust: no git process.
 pub fn check_branch(name: &str) -> Result<()> {
-    if !branch_ok(name, None) {
+    if !branch_ok(name) {
         bail!("invalid branch name {name:?}");
     }
     Ok(())
 }
 
-/// `check_branch`, with git run in `cwd` (tests pin that the result doesn't depend on it).
-fn branch_ok(name: &str, cwd: Option<&Path>) -> bool {
-    let mut cmd = Command::new("git");
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
-    !name.is_empty() && !name.starts_with('-') && !name.contains("@{")
-        && cmd.arg("check-ref-format").arg(format!("refs/heads/{name}")).output().is_ok_and(|o| o.status.success())
+fn branch_ok(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('-') && !name.contains("@{") && refname_ok(&format!("refs/heads/{name}"))
+}
+
+/// git's `check_refname_format` for a full ref name, without options: every `/`-component is
+/// non-empty, doesn't start with `.` and doesn't end in `.lock`; no `..`, `@{`, control
+/// character, DEL, space or any of `~ ^ : ? * [ \`; no trailing `.`; not the name `@`.
+pub fn refname_ok(name: &str) -> bool {
+    let bad_byte = |b: u8| b < 0x20 || b == 0x7f || b" ~^:?*[\\".contains(&b);
+    name != "@" && !name.ends_with('.') && !name.contains("..") && !name.contains("@{") && !name.bytes().any(bad_byte)
+        && name.split('/').all(|c| !c.is_empty() && !c.starts_with('.') && !c.ends_with(".lock"))
 }
 
 /// Ref names dat makes itself: full, under `refs/`, never an option.
@@ -424,17 +427,24 @@ pub fn config_get(dir: &Path, key: &str) -> Option<String> {
 
 /// Branch tips of a git dir for a worker's `/refs` (spec §11a): `refs/remotes/origin/*`, as
 /// agents read them here, or the local branches of a repository without an origin. Only
-/// commits, and only names a worker accepts.
+/// commits, and only names a worker accepts; a name that isn't UTF-8 is left out. More than
+/// `MAX_REF_BRANCHES` is an error, found before any ref is looked at.
 pub fn branch_tips(git_dir: &Path) -> Result<std::collections::BTreeMap<String, String>> {
+    use crate::executor::MAX_REF_BRANCHES;
     let list = |prefix: &str| -> Result<std::collections::BTreeMap<String, String>> {
+        // One more than the cap, and `origin/HEAD`, is all it takes to know.
         let out = hardened().arg("--git-dir").arg(git_dir)
-            .args(["for-each-ref", "--format=%(objectname) %(objecttype) %(refname)", prefix]).output()?;
+            .args(["for-each-ref", &format!("--count={}", MAX_REF_BRANCHES + 2), "--format=%(objectname) %(objecttype) %(refname)", prefix])
+            .output()?;
         ensure!(out.status.success(), "git for-each-ref {prefix}: {}", String::from_utf8_lossy(&out.stderr).trim());
-        Ok(String::from_utf8(out.stdout)?.lines().filter_map(|l| {
-            let mut f = l.splitn(3, ' ');
+        let head = format!("{prefix}HEAD");
+        let lines: Vec<&[u8]> = out.stdout.split(|b| *b == b'\n').filter(|l| !l.is_empty() && !l.ends_with(head.as_bytes())).collect();
+        ensure!(lines.len() <= MAX_REF_BRANCHES, "more than {MAX_REF_BRANCHES} branches, more than a worker takes");
+        Ok(lines.into_iter().filter_map(|l| {
+            let mut f = std::str::from_utf8(l).ok()?.splitn(3, ' ');
             let (sha, kind, name) = (f.next()?, f.next()?, f.next()?);
             let branch = name.strip_prefix(prefix)?;
-            (kind == "commit" && valid_sha(sha) && branch != "HEAD" && branch_ok(branch, None)).then(|| (branch.to_string(), sha.to_string()))
+            (kind == "commit" && valid_sha(sha) && branch != "HEAD" && branch_ok(branch)).then(|| (branch.to_string(), sha.to_string()))
         }).collect())
     };
     let remote = list("refs/remotes/origin/")?;
@@ -870,9 +880,50 @@ mod tests {
         git(repo, &["checkout", "-q", "main"]).unwrap();
         let expands = Command::new("git").current_dir(repo).args(["check-ref-format", "--branch", "@{-1}"]).output().unwrap();
         assert!(expands.status.success(), "the hazard: --branch expands @{{-1}} inside a repo");
-        assert!(branch_ok("dat-K-1", Some(repo)));
+        assert!(branch_ok("dat-K-1"));
         for bad in ["@{-1}", "-x", "a..b", "a b", ""] {
-            assert!(!branch_ok(bad, Some(repo)), "{bad:?} inside a repo");
+            assert!(!branch_ok(bad), "{bad:?}");
         }
+    }
+
+    /// The Rust check accepts exactly what git does: `check-ref-format refs/heads/<name>` (what
+    /// `check_branch` asked git before), and `--branch` outside a repository, except `HEAD`,
+    /// which `--branch` refuses and `refs/heads/HEAD` doesn't.
+    #[test]
+    fn branch_names_are_checked_as_git_checks_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let names = ["main", "feature/x", "a/b/c", "dat-K-1", "@", "a/@", "a@b", "é", "x.y", "v1.2", "a.lock/b", "a.lockx",
+            "-x", "a..b", "a b", "", "x.lock", "a/x.lock", ".a", "a/.b", "a.", "a/", "/a", "a//b", "a@{1}", "@{-1}", "a~1", "a^",
+            "a:b", "a?", "a*", "a[b", "a\\b", "a\tb", "a\u{7f}", "a\u{1}", "HEAD", "refs/heads/x", ".", "..", "a/./b", "a/../b", "-"];
+        for n in names {
+            let git_says = |args: &[&str]| Command::new("git").current_dir(tmp.path()).args(args).output().unwrap().status.success();
+            let before = !n.starts_with('-') && !n.contains("@{") && !n.is_empty() && git_says(&["check-ref-format", &format!("refs/heads/{n}")]);
+            assert_eq!(branch_ok(n), before, "{n:?} as refs/heads/<name>");
+            if n != "HEAD" {
+                assert_eq!(branch_ok(n), git_says(&["check-ref-format", "--branch", n]), "{n:?} as --branch");
+            }
+        }
+    }
+
+    #[test]
+    fn branch_tips_skip_bad_names_and_refuse_too_many() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        init_repo(repo, "main");
+        std::fs::write(repo.join("f"), "1").unwrap();
+        commit_all(repo, "init").unwrap();
+        let sha = git(repo, &["rev-parse", "HEAD"]).unwrap();
+        // A loose ref whose name isn't UTF-8: that one is left out, the rest stay.
+        let heads = repo.join(".git/refs/heads");
+        std::fs::write(heads.join(std::ffi::OsStr::from_bytes(b"bad\xff")), format!("{sha}\n")).unwrap();
+        let tips = branch_tips(&repo.join(".git")).unwrap();
+        assert_eq!(tips.into_iter().collect::<Vec<_>>(), [("main".to_string(), sha.clone())]);
+        let script: String = (0..crate::executor::MAX_REF_BRANCHES).map(|i| format!("update refs/remotes/origin/b{i} {sha}\n")).collect();
+        crate::worker::tunnel::update_refs(&repo.join(".git"), &script).unwrap();
+        git(repo, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/b0"]).unwrap();
+        assert_eq!(branch_tips(&repo.join(".git")).unwrap().len(), crate::executor::MAX_REF_BRANCHES, "origin/HEAD isn't a branch");
+        git(repo, &["update-ref", "refs/remotes/origin/one-more", &sha]).unwrap();
+        let e = branch_tips(&repo.join(".git")).unwrap_err().to_string();
+        assert!(e.contains("more than 1000 branches"), "{e}");
     }
 }

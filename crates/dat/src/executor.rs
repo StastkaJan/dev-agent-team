@@ -22,7 +22,9 @@ pub type LineSink<'a> = &'a mut (dyn FnMut(&str, &Signal) + Send + 'a);
 
 /// Commits of history in a worker's first fetch of a repository (spec §5).
 pub const DEFAULT_HISTORY_DEPTH: u32 = 20;
-/// History of a worker's `/refs` copies: branch tips only (spec §11a).
+/// History of a worker's `/refs` copies: branch tips only (spec §11a). The worker enforces it
+/// on itself; the laptop can't. A hostile worker can deepen its fetch and get the whole
+/// history of every exported tip, i.e. of every profile repository's branches.
 pub const REFS_DEPTH: u32 = 1;
 /// Branches per repository a worker's `/refs` takes.
 pub const MAX_REF_BRANCHES: usize = 1000;

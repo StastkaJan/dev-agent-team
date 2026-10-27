@@ -5,7 +5,7 @@
 use crate::config::{Agent, Credential};
 use crate::tracker::{Issue, Tracker};
 use crate::vcs::{Ci, Pr, Vcs};
-use crate::executor::{Executor, FetchSpec, GateKind, GateSpec, JobSpec, LocalExecutor, ShippedFile, SyncSpec, WorktreeSpec, DEFAULT_HISTORY_DEPTH, MAX_REF_BRANCHES, REFS_DEPTH};
+use crate::executor::{Executor, FetchSpec, GateKind, GateSpec, JobSpec, LocalExecutor, ShippedFile, SyncSpec, WorktreeSpec, DEFAULT_HISTORY_DEPTH, REFS_DEPTH};
 use crate::gates::GateResult;
 use crate::{db, git, pool, profile, runner};
 use anyhow::{bail, Context, Result};
@@ -476,7 +476,7 @@ impl App {
         let (refs, ref_names) = match (agent.workspace.mode == "none", remote) {
             (true, _) => (vec![], vec![]),
             (false, false) => (runner::refs(&self.root, &self.profile).await, vec![]),
-            (false, true) => (vec![], self.sync_refs(&*exec).await),
+            (false, true) => (vec![], self.sync_refs(key, &*exec).await),
         };
         let writes = agent.workspace.mode == "rw" || !agent.workspace.writable.is_empty();
         // `--max-jobs` limits this machine's jobs; a worker's `jobs:` limits its own.
@@ -1298,19 +1298,22 @@ impl App {
 
     /// Worker runs: every profile repository's branch tips into the worker's own read-only
     /// `/refs` copy, through the tunnel (spec §11a). Returns the names synced. One that fails is
-    /// left out, as one that fails to fetch is left stale here.
-    async fn sync_refs(&self, exec: &dyn Executor) -> Vec<String> {
+    /// left out, as one that fails to fetch is left stale here, with a `refs_skipped` event
+    /// saying why.
+    async fn sync_refs(&self, key: &str, exec: &dyn Executor) -> Vec<String> {
         let mut names = vec![];
+        let skipped = |repo: &str, reason: String| {
+            eprintln!("refs: {repo} left out of worker {}: {reason}", exec.worker().unwrap_or_default());
+            if let Err(e) = self.event(key, "refs_skipped", json!({"repo": repo, "reason": reason})) {
+                eprintln!("refs: event lost: {e:#}");
+            }
+        };
         for (name, dir) in runner::refs(&self.root, &self.profile).await {
             let branches = match git::branch_tips(&dir) {
                 Ok(b) if b.is_empty() => continue,
-                Ok(b) if b.len() > MAX_REF_BRANCHES => {
-                    eprintln!("refs: {name} has {} branches, more than a worker takes ({MAX_REF_BRANCHES}); left out", b.len());
-                    continue;
-                }
                 Ok(b) => b,
                 Err(e) => {
-                    eprintln!("refs: {name}: {e:#}");
+                    skipped(&name, format!("{e:#}"));
                     continue;
                 }
             };
@@ -1321,7 +1324,7 @@ impl App {
                 export: String::new(), source: dir, branches: Some(branches) };
             match exec.sync_code(&spec).await {
                 Ok(()) => names.push(name),
-                Err(e) => eprintln!("refs: {name} not synced to worker {}: {e:#}", exec.worker().unwrap_or_default()),
+                Err(e) => skipped(&name, format!("{e:#}")),
             }
         }
         names
@@ -2525,6 +2528,21 @@ mod tests {
         assert_eq!(crate::worker::testing::git(&copy, &["rev-parse", "refs/remotes/origin/master"]), w.base,
             "a repository without an origin shows its local branches");
         assert!(copy.join("shallow").is_file(), "tips only");
+    }
+
+    #[tokio::test]
+    async fn a_repository_left_out_of_a_workers_refs_says_why() {
+        let w = WorkerRun::new().await;
+        let base = w.base.clone();
+        let script: String = (0..=crate::executor::MAX_REF_BRANCHES).map(|i| format!("update refs/heads/b{i} {base}\n")).collect();
+        crate::worker::tunnel::update_refs(&w.src.join(".git"), &script).unwrap();
+        let app = w.app();
+        let mut ctx = w.started(&app).await;
+        app.agent("W-1", &mut ctx, "lead", json!({})).await.unwrap();
+        assert!(!w.worker.path().join("data/repos/refs/calc.git").exists());
+        let reason: String = app.db(|c| Ok(c.query_row(
+            "SELECT json_extract(json, '$.reason') FROM events WHERE kind = 'refs_skipped' AND json_extract(json, '$.repo') = 'calc'", [], |r| r.get(0))?)).unwrap();
+        assert!(reason.contains("more than 1000 branches"), "{reason}");
     }
 
     #[tokio::test]
