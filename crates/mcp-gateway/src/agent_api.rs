@@ -54,15 +54,11 @@ impl Handler {
         self.tool_cfg(tool).is_some() && g.tools.get(&self.server).is_some_and(|t| t.iter().any(|x| x == tool))
     }
 
-    /// Upstream still describes the tool as exposable. If the upstream can't be listed, the
-    /// call goes ahead and reports the outage itself.
-    async fn exposed(&self, tool: &str, tc: &ToolCfg) -> bool {
-        let Some(up) = self.state.upstream(&self.server) else { return false };
-        match up.tools().await {
-            Ok(ts) => ts.iter().find(|t| t.name == tool).is_some_and(|t| exposable(t, tc)),
-            Err(_) => true,
-        }
-    }
+}
+
+fn unavailable(state: &State, server: &str, reason: &str) -> CallToolResult {
+    err(format!("dat-mcp: upstream '{server}' unavailable ({}). Retry at most once; otherwise report the monitoring gap in your output.",
+        state.redactor().apply(reason)))
 }
 
 impl ServerHandler for Handler {
@@ -72,6 +68,19 @@ impl ServerHandler for Handler {
 
     async fn discover(&self, _: RequestContext<RoleServer>) -> Result<DiscoverResult, McpError> {
         Err(McpError::method_not_found::<DiscoverRequestMethod>())
+    }
+
+    async fn list_prompts(&self, _: Option<PaginatedRequestParams>, _: RequestContext<RoleServer>) -> Result<ListPromptsResult, McpError> {
+        Err(McpError::method_not_found::<ListPromptsRequestMethod>())
+    }
+
+    async fn list_resources(&self, _: Option<PaginatedRequestParams>, _: RequestContext<RoleServer>) -> Result<ListResourcesResult, McpError> {
+        Err(McpError::method_not_found::<ListResourcesRequestMethod>())
+    }
+
+    async fn list_resource_templates(&self, _: Option<PaginatedRequestParams>, _: RequestContext<RoleServer>)
+        -> Result<ListResourceTemplatesResult, McpError> {
+        Err(McpError::method_not_found::<ListResourceTemplatesRequestMethod>())
     }
 
     async fn complete(&self, _: CompleteRequestParams, _: RequestContext<RoleServer>) -> Result<CompleteResult, McpError> {
@@ -110,24 +119,42 @@ impl ServerHandler for Handler {
             return Ok(err(NO_GRANT).into());
         };
         let base = json!({"job": g.job, "role": g.role});
-        let tc = self.tool_cfg(&tool).filter(|_| self.allowed(&g, &tool));
-        let ok = match &tc { Some(tc) => self.exposed(&tool, tc).await, None => false };
-        if !ok {
+        let Some(tc) = self.tool_cfg(&tool).filter(|_| self.allowed(&g, &tool)) else {
             audit(Some(&g.job), "denied", base);
             return Ok(err(DENIED).into());
-        }
+        };
+        let Some(up) = self.state.upstream(&self.server) else {
+            audit(Some(&g.job), "denied", base);
+            return Ok(err(DENIED).into());
+        };
+        // Fail closed: without the upstream's current tool list, exposure can't be checked.
+        let schema = match up.tools().await {
+            Err(e) => {
+                audit(Some(&g.job), "upstream_error", base);
+                return Ok(unavailable(&self.state, &self.server, &e).into());
+            }
+            Ok(ts) => match ts.into_iter().find(|t| t.name == tool).filter(|t| exposable(t, &tc)) {
+                Some(t) => (*t.input_schema).clone(),
+                None => {
+                    audit(Some(&g.job), "denied", base);
+                    return Ok(err(DENIED).into());
+                }
+            },
+        };
         if !self.state.counters.take(&key, g.max_calls) {
             audit(Some(&g.job), "budget", base);
             return Ok(err(format!("dat-mcp: call budget for this job ({}) used up. Finish with what you have.", g.max_calls)).into());
         }
-        Ok(run_call(&self.state, &self.server, &tool, req.arguments.unwrap_or_default(), true, Some(&g)).await.into())
+        Ok(run_call(&self.state, &self.server, &tool, req.arguments.unwrap_or_default(), Some(schema), Some(&g)).await.into())
     }
 }
 
 /// Shared by agent calls and prefetch: deny_args and limits (agent only), upstream call, cap
-/// (which redacts), audit.
-pub async fn run_call(state: &State, server: &str, tool: &str, args: Map<String, Value>, agent: bool,
-                      g: Option<&Grant>) -> CallToolResult {
+/// (which redacts), audit. Agent calls pass the tool's input schema (`Some`), already fetched
+/// for the exposure check, so the upstream is not listed again; prefetch passes `None`.
+pub async fn run_call(state: &State, server: &str, tool: &str, args: Map<String, Value>,
+                      agent_schema: Option<Map<String, Value>>, g: Option<&Grant>) -> CallToolResult {
+    let agent = agent_schema.is_some();
     let job = g.map(|g| g.job.as_str());
     let cfg = state.cfg.read().unwrap().clone();
     let Some((sc, up)) = cfg.servers.get(server).zip(state.upstream(server)) else { return err(DENIED) };
@@ -135,14 +162,12 @@ pub async fn run_call(state: &State, server: &str, tool: &str, args: Map<String,
     let started = std::time::Instant::now();
     let mut line = json!({"job": job, "role": g.map(|g| &g.role), "via": if agent { "agent" } else { "prefetch" },
         "server": server, "tool": tool});
-    let (args, notes) = if agent {
+    let (args, notes) = if let Some(schema) = agent_schema {
         if let Some(d) = tc.deny_args.iter().find(|d| args.contains_key(d.as_str())) {
             line["status"] = "rejected".into();
             state.audit.write(job, line);
             return err(format!("dat-mcp: argument '{d}' is not allowed."));
         }
-        let schema = up.tools().await.ok().and_then(|ts| ts.into_iter().find(|t| t.name == tool))
-            .map(|t| (*t.input_schema).clone()).unwrap_or_default();
         let now_ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as i128;
         match limits::apply(&tc.limits, &schema, args, now_ns) {
             Ok(a) => (a.args, a.notes),
@@ -157,8 +182,7 @@ pub async fn run_call(state: &State, server: &str, tool: &str, args: Map<String,
             line["status"] = "upstream_error".into();
             line["ms"] = (started.elapsed().as_millis() as u64).into();
             state.audit.write(job, line);
-            return err(format!("dat-mcp: upstream '{server}' unavailable ({}). Retry at most once; otherwise report the monitoring gap in your output.",
-                state.redactor().apply(&e)));
+            return unavailable(state, server, &e);
         }
     };
     let (capped, info) = cap::cap(result, sc.max_result_bytes, &notes, &state.redactor());

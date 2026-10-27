@@ -56,6 +56,11 @@ async fn agent_listener_enforces_grants() {
     let status = resp.status().as_u16();
     let v: Value = resp.json().await.unwrap();
     assert_eq!((status, &v["error"]["code"]), (404, &json!(-32601)), "{v}");
+    // Resources, prompts and completions are not proxied (spec §6.5).
+    for m in ["resources/list", "resources/templates/list", "prompts/list"] {
+        let (_, v) = rpc(&url, Some(&g.key), m, json!({})).await;
+        assert_eq!(v["error"]["code"], -32601, "{m}: {v}");
+    }
     // Without the required _meta, rmcp itself rejects it (HTTP 400, JSON-RPC invalid params).
     let (_, v) = rpc(&url, Some(&g.key), "server/discover", json!({})).await;
     assert_eq!(v["error"]["code"], -32602, "{v}");
@@ -144,4 +149,23 @@ async fn upstream_down_is_a_tool_error() {
     assert!(text(&v).contains("upstream 'loki' unavailable"), "{v}");
     let audit = std::fs::read_to_string(g.dir.path().join("audit/j2.jsonl")).unwrap();
     assert!(audit.contains("\"status\":\"upstream_error\""));
+}
+
+#[tokio::test]
+async fn tool_list_failure_fails_closed() {
+    let up = fake::start_bearer("tok-upstream-12345678").await;
+    up.fail_list();
+    let g = fake::Gateway::start(&up, json!({"job": "j4", "role": "r", "tools": {"loki": ["query", "mutate"]}, "max_calls": 5})).await;
+    let url = format!("{}/loki", g.agent);
+    // mutate is not exposable (readOnlyHint false, no flag) and query is; neither may run blind.
+    for tool in ["mutate", "query"] {
+        let (_, v) = rpc(&url, Some(&g.key), "tools/call", json!({"name": tool, "arguments": {}})).await;
+        assert_eq!(v["result"]["isError"], true, "{v}");
+        assert!(text(&v).starts_with("dat-mcp: upstream 'loki' unavailable ("), "{v}");
+        assert!(text(&v).ends_with("Retry at most once; otherwise report the monitoring gap in your output."), "{v}");
+        assert!(!text(&v).contains("tok-upstream-12345678"));
+    }
+    assert_eq!(up.calls(), 0);
+    let audit = std::fs::read_to_string(g.dir.path().join("audit/j4.jsonl")).unwrap();
+    assert_eq!(audit.matches("\"status\":\"upstream_error\"").count(), 2, "{audit}");
 }

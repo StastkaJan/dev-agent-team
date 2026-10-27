@@ -66,6 +66,7 @@ pub struct Upstream {
     pub token: String,
     saw_meta: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
+    fail_list: Arc<AtomicBool>,
     calls: Arc<AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -73,6 +74,8 @@ pub struct Upstream {
 impl Upstream {
     pub fn saw_meta(&self) -> bool { self.saw_meta.load(Ordering::SeqCst) }
     pub fn calls(&self) -> usize { self.calls.load(Ordering::SeqCst) }
+    /// From now on tools/list answers HTTP 500 while tools/call keeps working.
+    pub fn fail_list(&self) { self.fail_list.store(true, Ordering::SeqCst); }
     /// Aborting the accept loop leaves already-open keep-alive connections running, so the
     /// middleware also answers 503 from now on.
     pub async fn stop(&self) {
@@ -88,9 +91,10 @@ pub async fn start_bearer(token: &str) -> Upstream {
         StreamableHttpServerConfig::default().with_legacy_session_mode(false).with_json_response(true));
     let saw_meta = Arc::new(AtomicBool::new(false));
     let stopped = Arc::new(AtomicBool::new(false));
-    let (want, meta, stop) = (format!("Bearer {token}"), saw_meta.clone(), stopped.clone());
+    let fail_list = Arc::new(AtomicBool::new(false));
+    let (want, meta, stop, fail) = (format!("Bearer {token}"), saw_meta.clone(), stopped.clone(), fail_list.clone());
     let app = axum::Router::new().nest_service("/mcp", svc).layer(axum::middleware::from_fn(move |req: Request, next: Next| {
-        let (want, meta, stop) = (want.clone(), meta.clone(), stop.clone());
+        let (want, meta, stop, fail) = (want.clone(), meta.clone(), stop.clone(), fail.clone());
         async move {
             if stop.load(Ordering::SeqCst) {
                 return Response::builder().status(503).body(Body::empty()).unwrap();
@@ -103,13 +107,16 @@ pub async fn start_bearer(token: &str) -> Upstream {
             let s = String::from_utf8_lossy(&bytes);
             // rmcp's client adds its own `_meta.progressToken`, so look for the agent's marker.
             if s.contains(AGENT_META) { meta.store(true, Ordering::SeqCst); }
+            if fail.load(Ordering::SeqCst) && s.contains("\"tools/list\"") {
+                return Response::builder().status(500).body(Body::empty()).unwrap();
+            }
             next.run(Request::from_parts(parts, Body::from(bytes))).await
         }
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
     let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    Upstream { url, token: token.into(), saw_meta, stopped, calls, task }
+    Upstream { url, token: token.into(), saw_meta, stopped, fail_list, calls, task }
 }
 
 pub struct Gateway {
