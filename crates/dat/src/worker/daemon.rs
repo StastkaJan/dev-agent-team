@@ -74,6 +74,9 @@ pub struct Daemon {
     /// Held across owner-file writes and a reap's snapshot of them, so a reap can't take a box
     /// that is being claimed.
     owners_lock: tokio::sync::Mutex<()>,
+    /// Worktree key → held for a whole agent job or gate, so one can't swap a workspace path
+    /// for a symlink between another's checks and its mounts.
+    turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 pub struct Handle {
@@ -115,7 +118,7 @@ pub async fn spawn(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: 
     let daemon = Arc::new(Daemon {
         root: root.to_path_buf(), name: name.into(), exec, ops, relay_exe,
         live: Mutex::new(HashMap::new()), sessions: Mutex::new(HashMap::new()), next_session: AtomicU64::new(1),
-        worktrees, owners_lock: tokio::sync::Mutex::new(()),
+        worktrees, owners_lock: tokio::sync::Mutex::new(()), turns: Mutex::new(HashMap::new()),
     });
     let d = daemon.clone();
     let accept = tokio::spawn(async move {
@@ -324,11 +327,20 @@ impl Daemon {
     fn start(self: &Arc<Self>, me: &Session, id: String, op: String, args: Value) -> Msg {
         // Recorded for a restarted daemon's cleanup, so only names it may use; `run_op` refuses
         // the job when they aren't valid.
+        let mut args = args;
         let (job, proxy_key) = match op.as_str() {
-            "agent_job" => (
-                args["id"].as_str().filter(|j| super::ops::valid_id(j)).map(String::from),
-                args["proxy_key"].as_str().filter(|k| crate::stack::valid_key(k)).map(String::from),
-            ),
+            "agent_job" => {
+                // The proxy key names an allowlist file of this worker: the daemon picks it, so
+                // no laptop can name (or overwrite) another job's.
+                let key = match crate::runner::random_key() {
+                    Ok(k) => k,
+                    Err(e) => return Msg::Started { id, status: format!("error: proxy key: {e:#}"), seq: 0 },
+                };
+                if let Some(o) = args.as_object_mut() {
+                    o.insert("proxy_key".into(), json!(key));
+                }
+                (args["id"].as_str().filter(|j| super::ops::valid_id(j)).map(String::from), Some(key))
+            }
             _ => (None, None),
         };
         let meta = Meta { op: op.clone(), created: crate::db::now(), job, proxy_key };
@@ -390,7 +402,7 @@ impl Daemon {
     /// The laptop names worktrees by path; only a run's own may be touched: a real directory
     /// right in `data/worktrees`, named by a box key (`key`, when the op names one too), of
     /// a run no other laptop owns. Anything below one is the agent's to plant symlinks in.
-    async fn own_worktree(&self, wt: &Path, key: Option<&str>, client: &str) -> Result<()> {
+    async fn own_worktree(&self, wt: &Path, key: Option<&str>, client: &str) -> Result<String> {
         let not = || format!("{} is not a worktree of this worker", wt.display());
         let plain = wt.components().all(|c| matches!(c, Component::RootDir | Component::Normal(_)));
         ensure!(plain && wt.parent().is_some_and(|p| self.worktrees.iter().any(|d| d == p)), not());
@@ -399,7 +411,14 @@ impl Daemon {
         if let Some(k) = key {
             ensure!(k == name, "{} is not the worktree of {k}", wt.display());
         }
-        self.check_owner(name, client).await
+        self.claim(name, client).await?;
+        Ok(name.to_string())
+    }
+
+    /// Waits for `key`'s turn; agent jobs and gates on one worktree run one after the other.
+    async fn turn(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = self.turns.lock().unwrap().entry(key.to_string()).or_default().clone();
+        lock.lock_owned().await
     }
 
     fn owners_dir(&self) -> PathBuf {
@@ -408,12 +427,6 @@ impl Daemon {
 
     fn owner_of(&self, key: &str) -> Option<String> {
         std::fs::read_to_string(self.owners_dir().join(key)).ok()
-    }
-
-    /// Refuses `key` when another client owns it.
-    async fn check_owner(&self, key: &str, client: &str) -> Result<()> {
-        let _one = self.owners_lock.lock().await;
-        self.check_owner_locked(key, client)
     }
 
     fn check_owner_locked(&self, key: &str, client: &str) -> Result<()> {
@@ -434,12 +447,33 @@ impl Daemon {
         Ok(())
     }
 
-    /// Frees `key` if `client` owns it.
-    async fn release(&self, key: &str, client: &str) {
+    fn worktree_exists(&self, key: &str) -> bool {
+        std::fs::symlink_metadata(self.root.join("data/worktrees").join(key)).is_ok()
+    }
+
+    /// Frees `key` if `client` owns it; with `always` false only once its worktree is gone.
+    async fn release(&self, key: &str, client: &str, always: bool) {
         let _one = self.owners_lock.lock().await;
-        if self.owner_of(key).as_deref() == Some(client) {
+        self.release_locked(key, client, always);
+    }
+
+    fn release_locked(&self, key: &str, client: &str, always: bool) {
+        if self.owner_of(key).as_deref() == Some(client) && (always || !self.worktree_exists(key)) {
             let _ = std::fs::remove_file(self.owners_dir().join(key));
         }
+    }
+
+    /// `data/jobs/<job>` is the laptop's that used it first (its `.owner` file).
+    async fn claim_job(&self, job: &str, client: &str) -> Result<()> {
+        let _one = self.owners_lock.lock().await;
+        let dir = self.root.join("data/jobs").join(job);
+        if let Ok(o) = std::fs::read_to_string(dir.join(".owner")) {
+            ensure!(o == client, "job {job} belongs to another laptop");
+            return Ok(());
+        }
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join(".owner"), client)?;
+        Ok(())
     }
 
     /// Box key → the client that started it.
@@ -475,7 +509,7 @@ impl Daemon {
                 if let Some(base) = &g.spec.base_sha {
                     commit_id(base)?;
                 }
-                self.claim(&g.spec.key, &owner.client).await?;
+                let _turn = self.turn(&g.spec.key).await;
                 serde_json::to_value(exec.gate(&g.spec, g.kind, self.box_sink(&id)).await?)?
             }
             "git" => {
@@ -508,14 +542,17 @@ impl Daemon {
             "forget" | "sweep" | "teardown" => {
                 let k: KeyArgs = args(&op, a)?;
                 crate::stack::check_key(&k.key)?;
-                self.check_owner(&k.key, &owner.client).await?;
+                self.claim(&k.key, &owner.client).await?;
                 match op.as_str() {
                     "forget" => exec.forget(&k.key).await?,
                     "sweep" => exec.sweep(&k.key, self.box_sink(&id)).await?,
                     _ => exec.teardown(&k.key).await?,
                 }
-                if op != "sweep" {
-                    self.release(&k.key, &owner.client).await;
+                // Forget removes the worktree: the key is free. A torn-down box's run goes on.
+                match op.as_str() {
+                    "forget" => self.release(&k.key, &owner.client, true).await,
+                    "teardown" => self.release(&k.key, &owner.client, false).await,
+                    _ => {}
                 }
                 Value::Null
             }
@@ -528,10 +565,8 @@ impl Daemon {
                 keep.sort();
                 keep.dedup();
                 let reaped = exec.reap(keep).await?;
-                for k in &reaped.removed {
-                    if crate::stack::valid_key(k) && self.owner_of(k).is_some_and(|c| c == owner.client) {
-                        let _ = std::fs::remove_file(self.owners_dir().join(k));
-                    }
+                for k in reaped.removed.iter().filter(|k| crate::stack::valid_key(k)) {
+                    self.release_locked(k, &owner.client, false);
                 }
                 serde_json::to_value(reaped)?
             }
@@ -545,12 +580,16 @@ impl Daemon {
         // The op store records it to clean up after a restart: no dots there.
         ensure!(super::ops::valid_id(&spec.id), "invalid job id {:?}: use ASCII letters, digits, `-` and `_`", spec.id);
         crate::stack::check_key(&spec.proxy_key)?;
+        crate::runner::check_token_var(&spec.token.0)?;
         check_image("agent", &spec.agent.image)?;
         ensure!(spec.refs.is_empty(), "/refs mounts can't come from the laptop: its paths mean nothing here");
+        let mut _turn = None;
         if let Some(wt) = &spec.worktree {
-            self.own_worktree(wt, None, &owner.client).await?;
+            let key = self.own_worktree(wt, None, &owner.client).await?;
+            _turn = Some(self.turn(&key).await);
             crate::runner::check_workspace(&spec.agent, wt)?;
         }
+        self.claim_job(&spec.id, &owner.client).await?;
         let emit = self.emitter(id);
         let secret = spec.token.1.clone();
         let mut sink = |line: &str, _: &Signal| emit(json!({"line": crate::runner::redact(line, &secret)}));
@@ -714,7 +753,9 @@ mod tests {
         let d2 = up(tmp.path()).await;
         assert_eq!(d2.restarted.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["a3"]);
         let meta = &d2.restarted[0].1;
-        assert_eq!((meta.job.as_deref(), meta.proxy_key.as_deref()), (Some("job-1"), Some("k")), "what the restart must clean up");
+        assert_eq!(meta.job.as_deref(), Some("job-1"), "what the restart must clean up");
+        let pk = meta.proxy_key.as_deref().unwrap();
+        assert!(pk.len() == 32 && pk != "k", "the daemon's own proxy key, not the laptop's: {pk}");
         let mut c = Client::hello(&socket_path(tmp.path())).await;
         c.send(&Msg::Follow { id: "a3".into(), from_seq: 0 }).await;
         let (_, result) = c.follow_to_end("a3").await;
@@ -742,7 +783,7 @@ mod tests {
     #[tokio::test]
     async fn the_worker_guards_its_own_trust_boundary() {
         let tmp = tempfile::tempdir().unwrap();
-        let _d = up(tmp.path()).await;
+        let d = up(tmp.path()).await;
         let wt = tmp.path().join("data/worktrees/K-1");
         std::fs::create_dir_all(&wt).unwrap();
         let mut c = Client::hello(&socket_path(tmp.path())).await;
@@ -767,7 +808,9 @@ mod tests {
         assert!(err(c.run("b9", "agent_job", serde_json::to_value(&job).unwrap()).await).contains("invalid box key"));
         let mut job = fake_job(&["x"], 0);
         job.proxy_key = "../allow".into();
-        assert!(err(c.run("b10", "agent_job", serde_json::to_value(&job).unwrap()).await).contains("invalid box key"));
+        c.run("b10", "agent_job", serde_json::to_value(&job).unwrap()).await.unwrap();
+        let pk = d.daemon.ops.meta("b10").unwrap().proxy_key.unwrap();
+        assert!(crate::stack::valid_key(&pk) && pk != "../allow", "the laptop's proxy key is ignored: {pk}");
         assert!(!tmp.path().join("escape").exists(), "a job id must not create directories outside data/jobs");
     }
 
@@ -882,7 +925,10 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&owner).unwrap(), "laptop-a");
         a.run("o8", "git", json!({"wt": wt, "op": "head"})).await.unwrap();
         a.run("o9", "teardown", json!({"key": "K-A"})).await.unwrap();
-        assert!(!owner.exists(), "the owner's teardown frees the key");
+        assert_eq!(std::fs::read_to_string(&owner).unwrap(), "laptop-a", "teardown keeps the claim: the worktree is still there");
+        theirs(b.run("o9b", "gate", gate_args(tmp.path(), "K-A", "K-A", "vcs: local")).await);
+        a.run("o9c", "forget", json!({"key": "K-A"})).await.unwrap();
+        assert!(!owner.exists(), "the owner's forget frees the key");
         b.run("o10", "prepare_worktree", json!({"key": "K-A", "repo_name": "calc", "branch": "dat-K-A", "start": "a".repeat(40)})).await.unwrap();
         assert_eq!(std::fs::read_to_string(&owner).unwrap(), "laptop-b", "a new run claims it");
     }
@@ -946,5 +992,83 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn only_the_token_variables_reach_docker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let mut c = Client::hello(&socket_path(tmp.path())).await;
+        for (i, var) in ["LD_PRELOAD", "PATH", "", "DOCKER_HOST"].iter().enumerate() {
+            let mut job = fake_job(&["x"], 0);
+            job.token.0 = var.to_string();
+            let e = c.run(&format!("v{i}"), "agent_job", serde_json::to_value(&job).unwrap()).await.unwrap_err();
+            assert!(e.contains("token variable"), "{var}: {e}");
+        }
+        let mut job = fake_job(&["x"], 0);
+        job.token.0 = "ANTHROPIC_API_KEY".into();
+        c.run("v9", "agent_job", serde_json::to_value(&job).unwrap()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn jobs_and_gates_on_one_worktree_take_turns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let wt = tmp.path().join("data/worktrees/K-1");
+        std::fs::create_dir_all(&wt).unwrap();
+        let mut c = Client::hello(&socket_path(tmp.path())).await;
+        let t = std::time::Instant::now();
+        for id in ["s1", "s2"] {
+            let mut job = fake_job(&["x"; 5], 100);
+            job.id = format!("job-{id}");
+            job.worktree = Some(wt.clone());
+            c.send(&start(id, "agent_job", serde_json::to_value(&job).unwrap())).await;
+            c.send(&Msg::Follow { id: id.into(), from_seq: 0 }).await;
+        }
+        let mut done = vec![];
+        while done.len() < 2 {
+            if let Some(Msg::Result { id, err, .. }) = c.recv().await {
+                assert_eq!(err, None, "{id}");
+                done.push((id, t.elapsed()));
+            }
+        }
+        assert!(done[1].1 >= Duration::from_millis(1000), "the second job waited for the first: {done:?}");
+        assert!(done[1].1 - done[0].1 >= Duration::from_millis(450), "{done:?}");
+    }
+
+    #[tokio::test]
+    async fn every_key_a_laptop_touches_becomes_its_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let sock = socket_path(tmp.path());
+        let (mut a, mut b) = (Client::hello_as(&sock, "laptop-a").await, Client::hello_as(&sock, "laptop-b").await);
+        let owner = |k: &str| std::fs::read_to_string(tmp.path().join("data/worker/owners").join(k)).ok();
+        let wt = tmp.path().join("data/worktrees/K-U");
+        std::fs::create_dir_all(&wt).unwrap();
+        b.run("u1", "git", json!({"wt": wt, "op": "head"})).await.unwrap();
+        assert_eq!(owner("K-U").as_deref(), Some("laptop-b"), "git claims an unowned worktree");
+        assert!(a.run("u2", "git", json!({"wt": wt, "op": "head"})).await.unwrap_err().contains("belongs to another laptop"));
+        a.run("u3", "sweep", json!({"key": "K-S"})).await.unwrap();
+        assert_eq!(owner("K-S").as_deref(), Some("laptop-a"), "sweep claims an unowned key");
+        // Reap frees a key only once its worktree is gone.
+        a.run("u4", "gate", gate_args(tmp.path(), "K-R", "K-R", "vcs: local")).await.unwrap();
+        a.run("u5", "prepare_worktree", json!({"key": "K-G", "repo_name": "calc", "branch": "dat-K-G", "start": "a".repeat(40)})).await.unwrap();
+        let reaped = a.run("u6", "reap", json!({"keep": ["K-G", "K-R"]})).await.unwrap();
+        assert_eq!(reaped["removed"], json!(["K-G", "K-R", "K-U"]), "the fake echoes keep");
+        assert_eq!(owner("K-R").as_deref(), Some("laptop-a"), "K-R's worktree is still there");
+        assert_eq!(owner("K-G"), None, "K-G has no worktree");
+    }
+
+    #[tokio::test]
+    async fn a_job_id_belongs_to_the_laptop_that_used_it_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let sock = socket_path(tmp.path());
+        let (mut a, mut b) = (Client::hello_as(&sock, "laptop-a").await, Client::hello_as(&sock, "laptop-b").await);
+        let job = serde_json::to_value(fake_job(&["x"], 0)).unwrap();
+        a.run("j1", "agent_job", job.clone()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(tmp.path().join("data/jobs/job-1/.owner")).unwrap(), "laptop-a");
+        a.run("j2", "agent_job", job.clone()).await.unwrap();
+        assert!(b.run("j3", "agent_job", job).await.unwrap_err().contains("job job-1 belongs to another laptop"));
     }
 }

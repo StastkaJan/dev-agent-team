@@ -225,6 +225,15 @@ pub fn check_workspace(a: &Agent, wt: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The only environment variables a job's token may travel in (`Credential::token`): it is
+/// set on the host's `docker` process, where `LD_PRELOAD` or `DOCKER_HOST` would be code.
+pub const TOKEN_VARS: [&str; 2] = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"];
+
+pub fn check_token_var(var: &str) -> Result<()> {
+    anyhow::ensure!(TOKEN_VARS.contains(&var), "token variable {var:?} is not one of {}", TOKEN_VARS.join(", "));
+    Ok(())
+}
+
 /// `line` with `secret` (the job's token) blanked, before it is stored or forwarded.
 pub fn redact(line: &str, secret: &str) -> String {
     if secret.is_empty() { line.to_string() } else { line.replace(secret, "<redacted>") }
@@ -246,6 +255,7 @@ pub async fn run(job: &Job<'_>, mut on_signal: impl FnMut(&Signal)) -> Result<Ou
 /// its signal: a worker forwards the raw lines into the laptop's transcript.
 pub async fn run_with(job: &Job<'_>, schema: &str, prompt: &str, on_line: impl FnMut(&str, &Signal)) -> Result<Outcome> {
     let a = job.agent;
+    check_token_var(&job.token.0)?;
     if let Some(wt) = job.worktree {
         check_workspace(a, wt)?;
         // Bind sources must exist, else docker creates them root-owned.
@@ -728,6 +738,18 @@ mod tests {
     fn tokens_are_blanked_in_stream_lines() {
         assert_eq!(redact(r#"{"env":"T=sekrit"}"#, "sekrit"), r#"{"env":"T=<redacted>"}"#);
         assert_eq!(redact("plain", ""), "plain");
+    }
+
+    #[tokio::test]
+    async fn only_token_variables_go_into_the_docker_env() {
+        let a = agent("none", &[], &[]);
+        for var in ["LD_PRELOAD", "PATH", ""] {
+            let token = (var.to_string(), "v".to_string());
+            let job = Job { id: "j1", agent: &a, worktree: None, job_dir: Path::new("/nonexistent/data/jobs/j1"),
+                token: &token, model_override: None, proxy_key: "k1", refs: &[] };
+            let e = run_with(&job, "{}", "p", |_, _| {}).await.unwrap_err();
+            assert!(e.to_string().contains("token variable"), "{var}: {e}");
+        }
     }
 
     #[test]
