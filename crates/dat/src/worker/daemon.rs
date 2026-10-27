@@ -23,7 +23,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, watch, Semaphore};
-use tokio::task::{AbortHandle, JoinHandle};
+use tokio::task::AbortHandle;
+#[cfg(test)]
+use tokio::task::JoinHandle;
 
 /// Messages queued for one connection; producers (followers, tunnel pumps) wait when it's full.
 pub const OUT_CAP: usize = 256;
@@ -129,11 +131,13 @@ pub struct Daemon {
 
 pub struct Handle {
     pub daemon: Arc<Daemon>,
+    #[cfg(test)]
     accept: JoinHandle<()>,
     /// Ops the previous daemon left running, now failed with `WorkerRestarted`.
     pub restarted: Vec<(String, Meta)>,
 }
 
+#[cfg(test)]
 impl Handle {
     /// Stops like SIGKILL would: no more connections, sessions dropped, op tasks aborted,
     /// nothing written. A daemon spawned on the same root afterwards fails those ops.
@@ -202,7 +206,9 @@ async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: Path
             }
         }
     });
-    Ok(Handle { daemon, accept, restarted })
+    #[cfg(not(test))]
+    drop(accept); // the task runs on, detached
+    Ok(Handle { daemon, #[cfg(test)] accept, restarted })
 }
 
 /// `data/worker/daemon.lock`, held: `None` when another daemon of `root` holds it.
@@ -707,7 +713,7 @@ impl Daemon {
                 let g: GitArgs = args(&op, a)?;
                 let key = self.own_worktree(&g.wt, None, &owner.client).await?;
                 match &g.op {
-                    GitOp::Diff { base, .. } | GitOp::ChangedFiles { base } | GitOp::Squash { base, .. } => commit_id(base)?,
+                    GitOp::Diff { base, .. } | GitOp::Squash { base, .. } => commit_id(base)?,
                     GitOp::ResetTo { sha } => commit_id(sha)?,
                     GitOp::Head | GitOp::CommitAll { .. } => {}
                 }

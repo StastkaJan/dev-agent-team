@@ -50,6 +50,7 @@ pub enum Transport {
     /// `dat worker rpc --root <dir>` itself for loopback.
     Command(Vec<String>),
     /// The daemon socket directly (in-process tests).
+    #[cfg(test)]
     Unix(PathBuf),
 }
 
@@ -418,11 +419,13 @@ impl RemoteExecutor {
         })
     }
 
+    #[cfg(test)]
     pub fn with_timing(mut self, timing: Timing) -> Self {
         self.timing = timing;
         self
     }
 
+    #[cfg(test)]
     pub fn with_relay_exe(mut self, exe: PathBuf) -> Self {
         self.relay_exe = exe;
         self
@@ -445,8 +448,8 @@ impl RemoteExecutor {
     }
 
     async fn open(&self) -> Result<Arc<Conn>> {
-        let mut pid_file = None;
-        let (r, mut w, child): (BoxRead, BoxWrite, Option<tokio::process::Child>) = match &self.transport {
+        type Opened = (BoxRead, BoxWrite, Option<tokio::process::Child>, Option<(PathBuf, String)>);
+        let (r, mut w, child, pid_file): Opened = match &self.transport {
             Transport::Command(argv) => {
                 let (prog, rest) = argv.split_first().context("empty worker command")?;
                 let mut child = tokio::process::Command::new(prog).args(rest)
@@ -456,14 +459,14 @@ impl RemoteExecutor {
                 std::fs::create_dir_all(&dir)?;
                 let pid = child.id().unwrap_or(0).to_string();
                 std::fs::write(dir.join("rpc.pid"), &pid)?;
-                pid_file = Some((dir.join("rpc.pid"), pid));
                 let r = child.stdout.take().context("transport stdout")?;
                 let w = child.stdin.take().context("transport stdin")?;
-                (Box::new(r), Box::new(w), Some(child))
+                (Box::new(r), Box::new(w), Some(child), Some((dir.join("rpc.pid"), pid)))
             }
+            #[cfg(test)]
             Transport::Unix(p) => {
                 let (r, w) = tokio::net::UnixStream::connect(p).await.with_context(|| p.display().to_string())?.into_split();
-                (Box::new(r), Box::new(w), None)
+                (Box::new(r), Box::new(w), None, None)
             }
         };
         let mut r = BufReader::new(r);

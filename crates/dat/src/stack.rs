@@ -491,6 +491,7 @@ const COPY_CONFIG: &str = "mkdir -p /root/.docker && cp /dat/docker-config.json 
 
 pub type Sink =std::sync::Arc<dyn Fn(&str, Value) + Send + Sync>;
 
+#[cfg(test)]
 pub fn noop_sink() -> Sink {
     std::sync::Arc::new(|_, _| {})
 }

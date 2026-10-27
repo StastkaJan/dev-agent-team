@@ -65,7 +65,6 @@ pub enum GateKind {
 pub enum GitOp {
     Head,
     Diff { base: String, stat: bool },
-    ChangedFiles { base: String },
     CommitAll { message: String },
     ResetTo { sha: String },
     Squash { base: String, message: String },
@@ -75,7 +74,6 @@ pub enum GitOp {
 #[serde(rename_all = "snake_case")]
 pub enum GitOut {
     Text(String),
-    Files(Vec<String>),
     Commit(Option<String>),
     Done,
 }
@@ -183,13 +181,6 @@ impl<'e> dyn Executor + 'e {
 
     pub async fn diff(&self, wt: &Path, base: &str, stat: bool) -> Result<String> {
         self.git(wt, GitOp::Diff { base: base.into(), stat }).await?.text()
-    }
-
-    pub async fn changed_files(&self, wt: &Path, base: &str) -> Result<Vec<String>> {
-        match self.git(wt, GitOp::ChangedFiles { base: base.into() }).await? {
-            GitOut::Files(f) => Ok(f),
-            other => bail!("git changed_files: unexpected {other:?}"),
-        }
     }
 
     pub async fn commit_all(&self, wt: &Path, message: &str) -> Result<Option<String>> {
@@ -334,7 +325,6 @@ impl Executor for LocalExecutor {
             Ok(match op {
                 GitOp::Head => GitOut::Text(git::head(wt)?),
                 GitOp::Diff { base, stat } => GitOut::Text(git::diff(wt, &base, stat)?),
-                GitOp::ChangedFiles { base } => GitOut::Files(git::changed_files(wt, &base)?),
                 GitOp::CommitAll { message } => GitOut::Commit(git::commit_all(wt, &message)?),
                 GitOp::ResetTo { sha } => {
                     git::reset_to(wt, &sha)?;
@@ -378,7 +368,7 @@ mod tests {
 
     #[test]
     fn git_ops_round_trip_as_json() {
-        for op in [GitOp::Head, GitOp::Diff { base: "b".into(), stat: true }, GitOp::ChangedFiles { base: "b".into() },
+        for op in [GitOp::Head, GitOp::Diff { base: "b".into(), stat: true },
             GitOp::CommitAll { message: "m".into() }, GitOp::ResetTo { sha: "s".into() }, GitOp::Squash { base: "b".into(), message: "m".into() }] {
             let back: GitOp = serde_json::from_value(serde_json::to_value(&op).unwrap()).unwrap();
             assert_eq!(back, op);
@@ -409,7 +399,6 @@ mod tests {
         assert_eq!(exec.commit_all(&wt, "nothing").await.unwrap(), None);
         std::fs::write(wt.join("b.txt"), "2").unwrap();
         let c = exec.commit_all(&wt, "add b").await.unwrap().unwrap();
-        assert_eq!(exec.changed_files(&wt, &base).await.unwrap(), ["b.txt"]);
         assert!(exec.diff(&wt, &base, true).await.unwrap().contains("b.txt"));
         std::fs::write(wt.join("junk"), "x").unwrap();
         exec.reset_to(&wt, &c).await.unwrap();

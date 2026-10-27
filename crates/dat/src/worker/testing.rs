@@ -106,7 +106,6 @@ impl Executor for FakeExecutor {
             Ok(match op {
                 GitOp::Head => GitOut::Text("f00d".into()),
                 GitOp::Diff { .. } => GitOut::Text("diff".into()),
-                GitOp::ChangedFiles { .. } => GitOut::Files(vec![]),
                 GitOp::CommitAll { .. } => GitOut::Commit(Some("c0ffee".into())),
                 GitOp::ResetTo { .. } | GitOp::Squash { .. } => GitOut::Done,
             })
