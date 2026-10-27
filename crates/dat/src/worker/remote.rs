@@ -38,6 +38,10 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
 pub const TUNNEL_CAP: usize = 64;
 /// Bytes one tunnel may have waiting for its local end; past it only that tunnel fails.
 const TUNNEL_BYTES_MAX: usize = if cfg!(test) { 1 << 20 } else { 64 << 20 };
+/// Bytes a worker may send through one tunnel in all: a fetch-back of one run's branch (or the
+/// worker's side of a code sync) is far smaller, and a worker can't fill the laptop's disk
+/// through `git fetch`. Past it, that tunnel fails, and so its fetch.
+const TUNNEL_TOTAL_MAX: u64 = if cfg!(test) { 2 << 20 } else { 2 << 30 };
 /// Follows at once per connection, below the daemon's `MAX_FOLLOWS` (64).
 const FOLLOWS: usize = 48;
 
@@ -76,6 +80,8 @@ fn now_ms() -> u64 {
 struct Fwd {
     tx: mpsc::UnboundedSender<Option<Vec<u8>>>,
     queued: Arc<AtomicUsize>,
+    /// Bytes taken for the tunnel so far (`TUNNEL_TOTAL_MAX`).
+    total: u64,
     task: tokio::task::AbortHandle,
 }
 
@@ -96,7 +102,7 @@ impl Fwd {
                 }
             }
         });
-        Fwd { tx, queued, task: task.abort_handle() }
+        Fwd { tx, queued, total: 0, task: task.abort_handle() }
     }
 }
 
@@ -225,7 +231,7 @@ impl Conn {
             let Some(out) = self.tunnels.lock().unwrap().get(&id).cloned() else { return };
             fwds.insert(id.clone(), Fwd::spawn(out));
         }
-        let f = &fwds[&id];
+        let f = fwds.get_mut(&id).expect("inserted above");
         if eof {
             let _ = f.tx.send(None); // the forwarder delivers what is queued, then the close
             fwds.remove(&id);
@@ -238,6 +244,10 @@ impl Conn {
         };
         if f.queued.load(Ordering::SeqCst) + bytes.len() > TUNNEL_BYTES_MAX {
             return self.fail_tunnel(&mut fwds, &id, &format!("its local end is over {} MiB behind", TUNNEL_BYTES_MAX >> 20));
+        }
+        f.total += bytes.len() as u64;
+        if f.total > TUNNEL_TOTAL_MAX {
+            return self.fail_tunnel(&mut fwds, &id, &format!("the worker sent over {} MiB through it", TUNNEL_TOTAL_MAX >> 20));
         }
         f.queued.fetch_add(bytes.len(), Ordering::SeqCst);
         let _ = f.tx.send(Some(bytes));
@@ -1579,6 +1589,47 @@ mod tests {
         assert!(!c.tunnels.lock().unwrap().contains_key("slow"));
         assert!(c.tunnels.lock().unwrap().contains_key("fast"), "only that tunnel fails");
         assert!(!c.is_dead());
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_takes_only_so_many_bytes_in_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("t.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let (cancel_tx, mut cancels) = mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut r = BufReader::new(r).lines();
+            r.next_line().await.unwrap();
+            proto::write_msg(&mut w, &Msg::Ok(json!({"version": proto::VERSION, "worker": "t"}))).await.unwrap();
+            // Paced, so the local end keeps up: only the total can stop it.
+            for i in 0..((TUNNEL_TOTAL_MAX >> 16) + 4) {
+                proto::write_msg(&mut w, &Msg::chunk("big", i, &vec![7u8; 64 << 10])).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            while let Ok(Some(l)) = r.next_line().await {
+                if let Ok(Msg::Cancel { id }) = proto::decode(&l) {
+                    let _ = cancel_tx.send(id);
+                }
+            }
+        });
+        let r = RemoteExecutor::new("t", tmp.path(), Transport::Unix(sock), 1).unwrap().with_timing(fast());
+        let c = r.conn().await.unwrap();
+        let (tx, mut rx) = mpsc::channel(TUNNEL_CAP);
+        c.tunnels.lock().unwrap().insert("big".into(), tx);
+        let got = tokio::spawn(async move {
+            let mut n = 0u64;
+            while let Some(Some(b)) = rx.recv().await {
+                n += b.len() as u64;
+            }
+            n
+        });
+        let id = tokio::time::timeout(Duration::from_secs(10), cancels.recv()).await.expect("the tunnel is cancelled");
+        assert_eq!(id.as_deref(), Some("big"));
+        let n = tokio::time::timeout(Duration::from_secs(5), got).await.unwrap().unwrap();
+        assert!(n <= TUNNEL_TOTAL_MAX && n > TUNNEL_TOTAL_MAX / 2, "{n} bytes reached the local end: the total stopped it");
+        assert!(!c.is_dead(), "only the tunnel fails");
     }
 
     #[test]
