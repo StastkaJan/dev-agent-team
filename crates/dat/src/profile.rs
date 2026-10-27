@@ -2,7 +2,7 @@
 //! is merged under the active profile key by key.
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -66,7 +66,7 @@ pub struct Profile {
     pub repos: BTreeMap<String, Repo>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PrRules {
     #[serde(default)]
     pub required_fields: Vec<String>,
@@ -94,7 +94,7 @@ impl Default for ReviewRules {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Layout {
     #[serde(default = "src")]
     pub src: String,
@@ -102,7 +102,7 @@ pub struct Layout {
     pub tests: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Commands {
     /// Runs on the host in the worktree, with the user's own git/npm access (private
     /// dependencies), before `setup`. Must not run package scripts (e.g. `npm ci --ignore-scripts`).
@@ -115,7 +115,7 @@ pub struct Commands {
 }
 
 /// Project-defined runtime for gates, run in a Sysbox box (stack.rs).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Stack {
     pub compose: Option<String>,
@@ -141,12 +141,15 @@ pub struct Stack {
     /// `proxy` mode; in both modes it is the agent containers' allowlist.
     #[serde(default)]
     pub network: NetworkMode,
+    /// Commits of history a worker fetches the first time (spec §5); default 20.
+    #[serde(default)]
+    pub history_depth: Option<u32>,
 }
 
 /// `stack.network`. `proxy`: through dat-proxy, allowlisted hosts only (registries plus the
 /// repo's `egress:`). `open`: the public internet through a per-box egress container, with
 /// private and host addresses dropped.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NetworkMode {
     #[default]
@@ -154,7 +157,7 @@ pub enum NetworkMode {
     Open,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum PreloadImage {
     Plain(String),
@@ -171,7 +174,7 @@ impl PreloadImage {
 }
 
 /// Per-machine box limits; set them in the local profile layer.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Boxes {
     /// Total `stack.memory` of running boxes, e.g. `16g`. Default: half of RAM.
@@ -222,7 +225,7 @@ fn two() -> usize {
     2
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Repo {
     /// `github`, `gitlab`, `bitbucket`, or `local`.
     pub vcs: String,
@@ -620,5 +623,26 @@ stack:
         assert_eq!(parse_bytes("2048").unwrap(), 2048);
         assert!(parse_bytes("").is_err());
         assert!(parse_bytes("8x").is_err());
+    }
+
+    #[test]
+    fn repos_round_trip_as_json_for_workers() {
+        let repo: Repo = serde_yaml::from_str(r#"
+vcs: gitlab
+source: /src/aym
+uat: {url: "https://uat"}
+commands: {test: "npm test"}
+stack:
+  compose: docker-compose.yml
+  service: app
+  preload_images: [ssp-rabbit, {image: ssp-app, context: _docker/app, build_args: {UID: "1000"}}]
+  network: open
+  history_depth: 50
+"#).unwrap();
+        let back: Repo = serde_json::from_value(serde_json::to_value(&repo).unwrap()).unwrap();
+        assert_eq!(format!("{back:?}"), format!("{repo:?}"));
+        assert_eq!(back.stack.unwrap().history_depth, Some(50));
+        let plain: Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: D}").unwrap();
+        assert_eq!(plain.stack.unwrap().history_depth, None);
     }
 }

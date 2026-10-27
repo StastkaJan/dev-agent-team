@@ -110,6 +110,10 @@ pub(crate) fn base_args(name: &str, uid_gid: &str, token_var: &str, proxy_key: &
 pub fn docker_args(job: &Job, uid_gid: &str, schema: &str, role_prompt: &str) -> Vec<String> {
     let a = job.agent;
     let mut args = base_args(job.id, uid_gid, &job.token.0, job.proxy_key);
+    // job_dir is <root>/data/jobs/<id>.
+    if let Some(root) = job.job_dir.ancestors().nth(3) {
+        args.extend(["--label".into(), root_label(root)]);
+    }
 
     args.extend(mount(job.job_dir, "/job", "ro"));
     if let (Some(wt), mode) = (job.worktree, a.workspace.mode.as_str()) {
@@ -177,7 +181,7 @@ pub fn docker_args(job: &Job, uid_gid: &str, schema: &str, role_prompt: &str) ->
     args
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Outcome {
     pub output: Option<serde_json::Value>,
     pub is_error: bool,
@@ -191,9 +195,9 @@ pub struct Outcome {
     pub max_turns: bool,
 }
 
-/// Runs the job; `on_signal` sees every stream signal as it arrives (quota updates).
-pub async fn run(job: &Job<'_>, on_signal: impl FnMut(&Signal)) -> Result<Outcome> {
-    let a = job.agent;
+/// Role prompt (with the sibling `_common.md` appended) and output schema of `a`, as text, so
+/// a job can run on a machine without this checkout's prompts/ and schemas/.
+pub fn load_prompt(a: &Agent) -> Result<(String, String)> {
     let schema = std::fs::read_to_string(&a.output_schema)
         .with_context(|| format!("schema {}", a.output_schema.display()))?;
     let mut prompt = std::fs::read_to_string(&a.prompt)
@@ -201,7 +205,49 @@ pub async fn run(job: &Job<'_>, on_signal: impl FnMut(&Signal)) -> Result<Outcom
     if let Ok(common) = std::fs::read_to_string(a.prompt.with_file_name("_common.md")) {
         prompt = format!("{prompt}\n\n{common}");
     }
+    Ok((prompt, schema))
+}
+
+/// Workspace sub-paths are relative and without `..`, and no part of one may be a symlink in the
+/// worktree: an agent could otherwise point it at a host directory for the next job to mount.
+pub fn check_workspace(a: &Agent, wt: &Path) -> Result<()> {
+    for p in a.workspace.readonly.iter().chain(&a.workspace.writable) {
+        let rel = Path::new(p);
+        anyhow::ensure!(!p.is_empty() && rel.components().all(|c| matches!(c, std::path::Component::Normal(_))),
+            "workspace path {p:?} must be relative, without `..`");
+        let mut at = wt.to_path_buf();
+        for c in rel.components() {
+            at.push(c);
+            anyhow::ensure!(!std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink()),
+                "workspace path {p:?}: {} is a symlink", at.display());
+        }
+    }
+    Ok(())
+}
+
+/// `line` with `secret` (the job's token) blanked, before it is stored or forwarded.
+pub fn redact(line: &str, secret: &str) -> String {
+    if secret.is_empty() { line.to_string() } else { line.replace(secret, "<redacted>") }
+}
+
+/// Docker label of the containers a dat root starts: a loopback worker shares the laptop's
+/// Docker, and each side cleans up only its own.
+pub fn root_label(root: &Path) -> String {
+    format!("dat.root={}", root.display())
+}
+
+/// Runs the job; `on_signal` sees every stream signal as it arrives (quota updates).
+pub async fn run(job: &Job<'_>, mut on_signal: impl FnMut(&Signal)) -> Result<Outcome> {
+    let (prompt, schema) = load_prompt(job.agent)?;
+    run_with(job, &schema, &prompt, |_, signal| on_signal(signal)).await
+}
+
+/// `run` with the prompt and schema already loaded. `on_line` sees each raw stream line with
+/// its signal: a worker forwards the raw lines into the laptop's transcript.
+pub async fn run_with(job: &Job<'_>, schema: &str, prompt: &str, on_line: impl FnMut(&str, &Signal)) -> Result<Outcome> {
+    let a = job.agent;
     if let Some(wt) = job.worktree {
+        check_workspace(a, wt)?;
         // Bind sources must exist, else docker creates them root-owned.
         for p in a.workspace.readonly.iter().chain(&a.workspace.writable) {
             std::fs::create_dir_all(wt.join(p))?;
@@ -210,10 +256,10 @@ pub async fn run(job: &Job<'_>, on_signal: impl FnMut(&Signal)) -> Result<Outcom
     let allow = allow_dir(job.job_dir).join(job.proxy_key);
     std::fs::write(&allow, a.egress.join("\n"))?;
     let _cleanup = ContainerCleanup { name: format!("dat-{}", job.id), allow };
-    spawn(job, &schema, &prompt, on_signal).await
+    spawn(job, schema, prompt, on_line).await
 }
 
-async fn spawn(job: &Job<'_>, schema: &str, prompt: &str, mut on_signal: impl FnMut(&Signal)) -> Result<Outcome> {
+async fn spawn(job: &Job<'_>, schema: &str, prompt: &str, mut on_line: impl FnMut(&str, &Signal)) -> Result<Outcome> {
     let a = job.agent;
     let uid_gid = format!("{}:{}", id("-u")?, id("-g")?);
     let mut child = tokio::process::Command::new("docker")
@@ -234,9 +280,10 @@ async fn spawn(job: &Job<'_>, schema: &str, prompt: &str, mut on_signal: impl Fn
     let read = async {
         while let Some(line) = lines.next_line().await? {
             use std::io::Write;
+            let line = redact(&line, &job.token.1);
             writeln!(transcript, "{line}")?;
             let signal = parse_line(&line);
-            on_signal(&signal);
+            on_line(&line, &signal);
             match signal {
                 Signal::ApiError { error, status, text } => {
                     out.error = Some(classify(error.as_deref(), status, &text));
@@ -643,5 +690,65 @@ mod tests {
         assert!(args_for(&a, Some(tmp.path())).contains("-v /src/aym/.git:/src/aym/.git:ro"));
         let a = agent("none", &[], &[]);
         assert!(!args_for(&a, Some(tmp.path())).contains("/src/aym/.git"));
+    }
+
+    #[test]
+    fn prompt_gets_the_common_part_and_the_schema_travels_as_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("prompts")).unwrap();
+        std::fs::write(tmp.path().join("prompts/lead.md"), "Lead.").unwrap();
+        std::fs::write(tmp.path().join("prompts/_common.md"), "Shared.").unwrap();
+        std::fs::write(tmp.path().join("s.json"), "{\"type\":\"object\"}").unwrap();
+        let mut a = agent("rw", &[], &[]);
+        a.prompt = tmp.path().join("prompts/lead.md");
+        a.output_schema = tmp.path().join("s.json");
+        let (prompt, schema) = load_prompt(&a).unwrap();
+        assert_eq!(prompt, "Lead.\n\nShared.");
+        assert_eq!(schema, "{\"type\":\"object\"}");
+        a.output_schema = tmp.path().join("missing.json");
+        assert!(load_prompt(&a).unwrap_err().to_string().contains("missing.json"));
+    }
+
+    #[test]
+    fn workspace_paths_stay_inside_the_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("wt");
+        std::fs::create_dir_all(wt.join("tests")).unwrap();
+        assert!(check_workspace(&agent("rw", &["tests"], &["tests/qa"]), &wt).is_ok(), "missing paths are created later");
+        for bad in ["../outside", "/etc", "tests/../../x", ""] {
+            assert!(check_workspace(&agent("rw", &[bad], &[]), &wt).is_err(), "{bad:?}");
+        }
+        // An agent replaced a mounted sub-path with a link to a host directory.
+        std::os::unix::fs::symlink("/etc", wt.join("src")).unwrap();
+        let e = check_workspace(&agent("ro", &[], &["src/conf"]), &wt).unwrap_err().to_string();
+        assert!(e.contains("symlink"), "{e}");
+    }
+
+    #[test]
+    fn tokens_are_blanked_in_stream_lines() {
+        assert_eq!(redact(r#"{"env":"T=sekrit"}"#, "sekrit"), r#"{"env":"T=<redacted>"}"#);
+        assert_eq!(redact("plain", ""), "plain");
+    }
+
+    #[test]
+    fn containers_carry_their_root() {
+        let a = agent("rw", &[], &[]);
+        let job = Job { id: "j1", agent: &a, worktree: None, job_dir: Path::new("/r/data/jobs/j1"),
+            token: &("T".to_string(), "v".to_string()), model_override: None, proxy_key: "k1", refs: &[] };
+        assert!(docker_args(&job, "1000:1000", "{}", "role").join(" ").contains("--label dat.root=/r "));
+    }
+
+    #[test]
+    fn outcome_and_agent_round_trip_as_json() {
+        let out = Outcome {
+            output: Some(serde_json::json!({"status": "done"})), is_error: true, error: Some(ErrorKind::Transient),
+            text: Some("t".into()), cost_usd: 0.25, tokens: dat_core::stream::Tokens { input: 1, output: 2, cache_read: 3, cache_write: 4 },
+            models: serde_json::json!({"haiku": {}}), timed_out: false, max_turns: true,
+        };
+        let back: Outcome = serde_json::from_value(serde_json::to_value(&out).unwrap()).unwrap();
+        assert_eq!(format!("{back:?}"), format!("{out:?}"));
+        let a = agent("ro", &["tests"], &["tests/qa"]);
+        let back: Agent = serde_json::from_value(serde_json::to_value(&a).unwrap()).unwrap();
+        assert_eq!(format!("{back:?}"), format!("{a:?}"));
     }
 }

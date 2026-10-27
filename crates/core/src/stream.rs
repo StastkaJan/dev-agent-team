@@ -38,7 +38,7 @@ pub struct RateLimitInfo {
 }
 
 /// Token counts of a whole run, summed over all models it used.
-#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct Tokens {
     pub input: u64,
     pub output: u64,
@@ -182,7 +182,7 @@ pub fn quota(info: &RateLimitInfo, saturate_at: f64) -> Quota {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ErrorKind {
     Quota,
     /// Credential must be re-created (`invalid` in the pool).

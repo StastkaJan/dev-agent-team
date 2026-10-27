@@ -1207,9 +1207,9 @@ fn read_state(dir: &Path) -> Option<State> {
     })
 }
 
-/// Teardown under the key lock (waits for a run using the box to finish its command).
-#[cfg(test)]
-async fn teardown(root: &Path, key: &str) -> Result<()> {
+/// Teardown under the key lock (waits for a run using the box to finish its command). Unlike
+/// `down`, a key with no box is not an error.
+pub async fn teardown(root: &Path, key: &str) -> Result<()> {
     let _lock = lock_key(root, key).await?;
     teardown_locked(root, key).await
 }

@@ -1,11 +1,11 @@
 //! `config/agents.yaml` and the credential list.
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Workspace {
     /// `ro`, `rw` or `none`.
     #[serde(default = "ro")]
@@ -36,7 +36,7 @@ struct RawAgent {
     output_schema: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Agent {
     pub subagents: bool,
     pub role: String,
