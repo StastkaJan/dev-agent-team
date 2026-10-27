@@ -659,13 +659,31 @@ async fn main() -> Result<()> {
         Cmd::Run { role, input, worktree, team, model } => {
             let agents = config::load_agents(&root)?;
             let agent = agents.get(&role).with_context(|| format!("unknown role {role}"))?;
-            let input: serde_json::Value = match std::fs::read_to_string(&input) {
+            let mut input: serde_json::Value = match std::fs::read_to_string(&input) {
                 Ok(s) => serde_json::from_str(&s)?,
                 Err(_) => serde_json::from_str(&input).context("--input is neither file nor JSON")?,
             };
             let worktree = worktree.map(std::fs::canonicalize).transpose()?;
             let creds = config::load_credentials(&root)?;
             let job_id = format!("{role}-{}-{}", db::now(), &runner::random_key()?[..8]);
+            let mcp_tools = if agent.mcp.is_empty() && agent.prefetch.is_none() { None } else {
+                let profile = profile::load(&root, &profile::active_name(&root))?;
+                let cfg = mcp::load(&root, &profile.name)?;
+                let tools = mcp::resolve_tools(&cfg, agent)?;
+                mcp::ensure_gateway(&root, &cfg).await?;
+                let mut need: Vec<&String> = tools.keys().collect();
+                let pre = agent.prefetch.as_ref().map(|p| &cfg.prefetch[p]);
+                need.extend(pre.into_iter().flatten().map(|e| &e.server));
+                need.sort(); need.dedup();
+                let health = mcp::health(&root).await?;
+                let bad: Vec<String> = need.iter().filter(|s| health.get(s.as_str()).map(String::as_str) != Some("ok"))
+                    .map(|s| format!("{s} ({})", health.get(s.as_str()).map(String::as_str).unwrap_or("unknown"))).collect();
+                if !bad.is_empty() { bail!("MCP unavailable: {}", bad.join(", ")); }
+                if let (Some(set), Some(obj)) = (&agent.prefetch, input.as_object_mut()) {
+                    obj.insert("mcp_prefetch".into(), mcp::prefetch(&root, &cfg, set, &job_id, &agent.role).await?);
+                }
+                Some(tools)
+            };
             let job_dir = runner::job_dir(&root, &job_id, &input)?;
             let team = team.as_deref();
             runner::ensure_network(&root)?;
@@ -687,6 +705,10 @@ async fn main() -> Result<()> {
                 state.last_used_at = Some(db::now());
                 db::event(&conn, team, Some(&job_id), "job_started", &json!({"role": role, "credential": cred_id}))?;
 
+                let mcp_job = match &mcp_tools {
+                    Some(tools) => Some(mcp::grant_for(&root, &job_id, agent, tools)?),
+                    None => None,
+                };
                 let job = runner::Job {
                     id: &job_id,
                     agent,
@@ -696,7 +718,7 @@ async fn main() -> Result<()> {
                     model_override: model.as_deref(),
                     proxy_key: &runner::random_key()?,
                     refs: &[],
-                    mcp: None,
+                    mcp: mcp_job.as_ref(),
                 };
                 let out = runner::run(&job, |sig| pool::apply(&mut state, sig, db::now())).await?;
                 db::save_cred_state(&conn, &state)?;

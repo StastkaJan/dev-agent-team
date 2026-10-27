@@ -108,6 +108,15 @@ pub fn write_grant(root: &Path, key: &str, g: &dat_core::mcp::Grant) -> Result<(
     write_atomic(&d.join(format!("{key}.json")), &serde_json::to_vec(g)?)
 }
 
+/// Per-attempt grant for a job: fresh key, expires after the job timeout plus slack.
+pub fn grant_for(root: &Path, job_id: &str, a: &Agent, tools: &BTreeMap<String, Vec<String>>) -> Result<crate::runner::McpJob> {
+    let key = crate::runner::random_key()?;
+    write_grant(root, &key, &dat_core::mcp::Grant {
+        job: job_id.into(), role: a.role.clone(), tools: tools.clone(), max_calls: a.mcp_max_calls,
+        expires: crate::db::now() as u64 + a.timeout_secs + 300 })?;
+    Ok(crate::runner::McpJob { key, servers: tools.keys().cloned().collect() })
+}
+
 pub fn sweep_expired_grants(root: &Path, now: u64) -> Result<usize> {
     let mut n = 0;
     for e in std::fs::read_dir(dir(root, "grants")).into_iter().flatten().flatten() {

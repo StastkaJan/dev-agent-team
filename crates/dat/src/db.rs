@@ -159,8 +159,36 @@ pub fn save_cred_state(conn: &Connection, s: &CredState) -> Result<()> {
     Ok(())
 }
 
+/// Insert an open inbox item unless one with the same `(team_id=key, kind)` is already open.
+pub fn inbox_once(c: &Connection, key: &str, kind: &str, title: &str, body: &serde_json::Value) -> Result<()> {
+    let open: i64 = c.query_row("SELECT COUNT(*) FROM inbox WHERE team_id=?1 AND kind=?2 AND state='open'",
+        params![key, kind], |r| r.get(0))?;
+    if open == 0 {
+        c.execute("INSERT INTO inbox (id, team_id, kind, title, body_json, state, created_at) VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6)",
+            params![format!("{key}-{kind}-{}", now()), key, kind, title, body.to_string(), now()])?;
+    }
+    Ok(())
+}
+
+pub fn inbox_close(c: &Connection, key: &str, kind: &str) -> Result<()> {
+    c.execute("UPDATE inbox SET state='closed' WHERE team_id=?1 AND kind=?2 AND state='open'", params![key, kind])?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inbox_once_dedupes_and_closes() {
+        let d = tempfile::tempdir().unwrap();
+        let c = super::open(&d.path().join("s.db")).unwrap();
+        let body = serde_json::json!({});
+        super::inbox_once(&c, "mcp:loki", "mcp_down", "loki down", &body).unwrap();
+        super::inbox_once(&c, "mcp:loki", "mcp_down", "loki down", &body).unwrap();
+        let open = || c.query_row("SELECT COUNT(*) FROM inbox WHERE team_id='mcp:loki' AND state='open'", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(open(), 1);
+        super::inbox_close(&c, "mcp:loki", "mcp_down").unwrap();
+        assert_eq!(open(), 0);
+    }
     #[test]
     fn orphan_jobs_get_closed_once() {
         let tmp = tempfile::tempdir().unwrap();

@@ -39,6 +39,16 @@ impl std::fmt::Display for NoQuota {
 }
 impl std::error::Error for NoQuota {}
 
+/// An MCP server a role needs is down or needs login; escalates like any failed job.
+#[derive(Debug)]
+pub struct McpUnavailable(pub String);
+impl std::fmt::Display for McpUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "MCP unavailable: {}", self.0)
+    }
+}
+impl std::error::Error for McpUnavailable {}
+
 /// Job hit its turn limit; whatever it wrote is committed as a wip commit.
 #[derive(Debug)]
 pub struct OutOfTurns(String);
@@ -464,6 +474,8 @@ impl App {
             agent.subagents = false;
             agent.workspace = crate::config::Workspace { mode: "none".into(), ..Default::default() };
             agent.max_turns = 2;
+            agent.mcp.clear();
+            agent.prefetch = None;
         }
         if let (Ok(repo), Some(obj)) = (self.repo(ctx), input.as_object_mut()) {
             let c = &repo.commands;
@@ -519,6 +531,12 @@ impl App {
             Some((r, _)) => r.job.clone(),
             None => format!("{key}-{role}-{}", &runner::random_key()?[..8]),
         };
+        // The gateway and its grants live on this machine; a worker's agents cannot reach it.
+        let uses_mcp = !agent.mcp.is_empty() || agent.prefetch.is_some();
+        if let (true, Some(w)) = (uses_mcp, exec.worker()) {
+            bail!("role {role} uses MCP servers, which run on this machine only; this run is on worker {w}");
+        }
+        let mcp_tools = self.mcp_prepare(&agent, &job_id, &mut input).await?;
         // This machine's copy of input.json and the transcript (the app reads them here).
         runner::job_dir(&self.root, &job_id, &input)?;
         let (prompt, schema) = runner::load_prompt(&agent)?;
@@ -566,6 +584,10 @@ impl App {
                         id: job_id.clone(), agent: agent.clone(), prompt: prompt.clone(), schema: schema.clone(),
                         input: input.clone(), worktree: wt.clone(), token: cred.token(&self.root)?,
                         proxy_key: runner::random_key()?, refs: refs.clone(), ref_names: ref_names.clone(),
+                        mcp: match &mcp_tools {
+                            Some(tools) => Some(crate::mcp::grant_for(&self.root, &job_id, &agent, tools)?),
+                            None => None,
+                        },
                     };
                     let op = runner::random_key()?;
                     if remote {
@@ -678,6 +700,55 @@ impl App {
             }
         }
         Err(NoQuota.into())
+    }
+
+    /// Validate MCP references, make sure the gateway runs and every needed server is healthy
+    /// (opening/closing one deduplicated global inbox item per server), then run the prefetch.
+    async fn mcp_prepare(&self, agent: &Agent, job_id: &str, input: &mut Value) -> Result<Option<BTreeMap<String, Vec<String>>>> {
+        if agent.mcp.is_empty() && agent.prefetch.is_none() { return Ok(None); }
+        let cfg = crate::mcp::load(&self.root, &self.profile.name)?;
+        let tools = crate::mcp::resolve_tools(&cfg, agent)?;
+        crate::mcp::ensure_gateway(&self.root, &cfg).await?;
+        let mut need: Vec<&String> = tools.keys().collect();
+        let pre = agent.prefetch.as_ref().map(|p| &cfg.prefetch[p]);
+        need.extend(pre.into_iter().flatten().map(|e| &e.server));
+        need.sort(); need.dedup();
+        let health = crate::mcp::health(&self.root).await?;
+        let bad: Vec<String> = need.iter().filter(|s| health.get(s.as_str()).map(String::as_str) != Some("ok"))
+            .map(|s| format!("{s} ({})", health.get(s.as_str()).map(String::as_str).unwrap_or("unknown"))).collect();
+        for s in &need {
+            let st = health.get(s.as_str()).map(String::as_str).unwrap_or("unknown");
+            let k = format!("mcp:{s}");
+            match st {
+                "ok" => { self.db(|c| { db::inbox_close(c, &k, "mcp_down")?; db::inbox_close(c, &k, "mcp_login") })?; }
+                "needs_login" => self.db(|c| db::inbox_once(c, &k, "mcp_login", &format!("Re-authorize {s}"),
+                    &json!({"how": format!("run `dat mcp login {s}` (or Settings -> MCP)")})))?,
+                _ => self.db(|c| db::inbox_once(c, &k, "mcp_down", &format!("MCP server {s} unavailable"), &json!({"reason": st})))?,
+            }
+        }
+        if !bad.is_empty() { return Err(McpUnavailable(bad.join(", ")).into()); }
+        if let (Some(set), Some(obj)) = (&agent.prefetch, input.as_object_mut()) {
+            obj.insert("mcp_prefetch".into(), crate::mcp::prefetch(&self.root, &cfg, set, job_id, &agent.role).await?);
+        }
+        Ok(Some(tools))
+    }
+
+    /// Close open MCP inbox items whose server reports ok again.
+    async fn mcp_recheck(&self) -> Result<()> {
+        let open: i64 = self.db(|c| Ok(c.query_row(
+            "SELECT COUNT(*) FROM inbox WHERE state='open' AND kind IN ('mcp_down','mcp_login')", [], |r| r.get(0))?))?;
+        if open == 0 { return Ok(()); }
+        let health = crate::mcp::health(&self.root).await?;
+        self.db(|c| {
+            for (s, st) in &health {
+                if st == "ok" {
+                    let k = format!("mcp:{s}");
+                    db::inbox_close(c, &k, "mcp_down")?;
+                    db::inbox_close(c, &k, "mcp_login")?;
+                }
+            }
+            Ok(())
+        })
     }
 
     fn issue_json(ctx: &Ctx) -> Value {
@@ -1820,6 +1891,7 @@ impl App {
         for id in jobs_to_recover(&self.root, &String::from_utf8_lossy(&out.stdout)) {
             let _ = std::process::Command::new("docker").args(["rm", "-f", &id]).output();
         }
+        crate::mcp::sweep_expired_grants(&self.root, db::now() as u64)?;
         let ctxs: Vec<String> = self.db(|c| {
             let mut s = c.prepare("SELECT ctx FROM issues WHERE state != 'DONE'")?;
             let rows = s.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
@@ -1902,6 +1974,7 @@ impl App {
         let revision = crate::settings::revision(&self.root)?;
         let mut next_poll = 0;
         let mut next_reap = db::now() + 60;
+        let mut next_mcp_check = 0;
         loop {
             if crate::settings::revision(&self.root)? != revision {
                 if self.active.lock().unwrap().is_empty() {
@@ -1924,6 +1997,12 @@ impl App {
             if db::now() >= next_reap {
                 next_reap = db::now() + 60;
                 tokio::spawn(self.clone().reap_boxes());
+            }
+            if db::now() >= next_mcp_check {
+                next_mcp_check = db::now() + 60;
+                if let Err(e) = self.mcp_recheck().await {
+                    eprintln!("mcp health check failed: {e:#}");
+                }
             }
             let keys: Vec<String> = self.db(|c| {
                 let mut s = c.prepare("SELECT key FROM issues WHERE state != 'DONE' ORDER BY created_at")?;

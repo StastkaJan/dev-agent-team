@@ -26,6 +26,7 @@ pub struct Job<'a> {
 }
 
 /// MCP access for one job attempt (spec §5.2).
+#[derive(Clone)]
 pub struct McpJob {
     pub key: String,
     pub servers: Vec<String>,
