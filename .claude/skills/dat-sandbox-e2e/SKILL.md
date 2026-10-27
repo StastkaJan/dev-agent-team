@@ -137,3 +137,51 @@ Gotchas: one Docker serves all roots, so both temp roots link `data/proxy` to th
 `dat.root-id` reaps every managed box on the Docker host every minute; the script holds this
 checkout's `data/boxes/<key>.lock` for the run so such a serve skips the box (the holder exits
 once the script's shell is gone).
+
+## LAN worker aym acceptance
+A real aym run on a worker over real ssh (spec 2026-10-27-lan-workers-design.md §6, §10, §11a):
+`files:` shipping, a worker-built host image, a plain preload image, `/refs` and the push from
+the laptop side. Costs Haiku jobs and ~10 GB of box cache.
+1. The worker is the `dat-poc-worker` container (made once, not by the script): sshd on
+   127.0.0.1:2222 for your user with the key `/tmp/dat-poc/id_poc` and host key in
+   `/tmp/dat-poc/known_hosts` (nothing goes to `~/.ssh`); this checkout's `target/debug` at
+   `/opt/dat` (`dat` on PATH, so `cargo build` updates it); the Docker socket and CLI; the worker
+   root `/tmp/dat-poc-worker` (tmpfs, so `nosuid,nodev`) and this checkout's `data/proxy` at the
+   same paths inside and out, with `/tmp/dat-poc-worker/data/proxy` a link to the latter (one
+   Docker, one dat-proxy). Override with `DAT_WORKER_ROOT`, `DAT_POC_DIR`,
+   `DAT_WORKER_SSH_HOST`, `DAT_WORKER_SSH_PORT`.
+2. `DAT_WORKER_AYM=1 scripts/worker-aym-acceptance.sh` (without the variable it only prints
+   `skipped`). The laptop side is a temp root `/tmp/dat-aymw-laptop.*` (links to the bundle and
+   `.env`, its own DB) holding a clone of `~/Projects/r2b2/aym` (`AYM_SRC`) with the ignored files
+   `files:` names copied by `cp`, plus a canary `docker.sh.log`; its `config/local/e2e/` has worker
+   `poc` (`command: [ssh, -i, …, dat, --root, <W>, worker, rpc]`) and repository `aymw`. This
+   checkout's `config/` is never edited; the app's `dat serve` can keep running.
+3. Pass:
+   - the run reaches `CI_WAIT` or later; `e2e-<key>` = `refs/dat/run/<key>` = `ctx.synced_sha`
+     in the laptop's clone, with a local PR record;
+   - the box carries the worker's `dat.root` and `dat.root-id`; every agent job has its
+     transcript under the worker root;
+   - shipped files sit in `data/boxes/<key>/files` (0700, files within 0755), staging 0700,
+     read-only in the box, absent from the agents' worktree;
+   - `ssp-app` comes from the host store, `ssp-assets` is labelled
+     `dat.context=<master:_docker/assets>`;
+   - the worker's `/refs` copy is shallow at master; its code repository has no remote; no
+     `.env`, credential file or Claude token is under the worker root;
+   - the canary is in no op store, daemon log, transcript, serve log or DB;
+   - box, files and staging go at teardown;
+   - `ssp-*:latest`, the `aym-*` containers, the aym checkout, this checkout's `config/` and the
+     host's `intranet` network are unchanged (the box's `prepare` makes `intranet` in its own
+     dockerd).
+4. At exit it removes the temp root, every container of both roots' `dat.root-id`, the box's
+   network and allowlist, new `dat-boxcache-aymw-*` volumes, new `ssp-*:dat-*` tags and base
+   images the builds pulled, the lock, and returns the worker root's `data/` to what it held
+   before. `KEEP=1` keeps all of it; on failure the logs and events go to `/tmp/dat-aymw-<key>`.
+Gotchas: aym's ignored files hold real tokens (`GITLAB_NPM_TOKEN`); never print them. The app
+container runs `composer install` itself in the box (`network: open`), so the first `test` gate
+waits for `vendor/autoload.php`. GitHub serves `phpstan`'s 108 MB zip slowly (~150-400 KiB/s
+here) and composer gives a download 300 s, so the app container may restart a few times
+before `vendor/` is complete. Each restart kills the running `test` gate (it fails with empty
+output) and the lead gets another turn, so expect 2-4 lead jobs. The worker needs `ip`
+(iproute2) for `network: open` boxes; the PoC image lacked it (`dnf install iproute`). The canary is not in `backend/log`: the app's `command.sh`
+chowns and chmods that dir recursively, which a read-only file breaks. The script holds this
+checkout's `data/boxes/<key>.lock`, as the loopback does, against an older serve's reaper.
