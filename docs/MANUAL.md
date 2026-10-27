@@ -507,7 +507,75 @@ the terminal: dat runs it in its own process group, so a password or passphrase 
 it until the timeout. Use non-interactive auth, for example ssh with `-o BatchMode=yes` and a
 key in your agent.
 
-## 9. Troubleshooting
+## 9. MCP servers
+
+Roles can query MCP servers (logs, metrics) through the `dat-mcp` gateway. Build
+its image once: `docker build -f images/mcp/Dockerfile -t dat/mcp .`
+
+**Configure** servers in `profiles/<p>/mcp.yaml`; override it in
+`config/local/<p>/mcp.yaml` (`profiles/e2e/mcp.yaml` is a working example):
+
+```yaml
+servers:
+  loki:
+    url: https://loki-mcp.example.com/mcp
+    auth: { bearer: MCP_LOKI_TOKEN }     # or { oauth: { scopes: [...] } }
+    max_result_bytes: 65536              # per result, default 64 KiB
+    timeout_secs: 50
+    tools:
+      loki_query:
+        read_only: true                  # you assert it when the server has no readOnlyHint
+        deny_args: [url, token, password]
+        limits:
+          args: { limit: { max: 500, default: 100 } }
+          time_range: { start: start, end: end, unit: rfc3339, max: 6h, default: 1h }
+prefetch:
+  log_snapshot:
+    - { as: errors_last_hour, server: loki, tool: loki_query,
+        args: { query: '{env="prod"} |= "level=error"', start: "-1h", end: "now", limit: 100 } }
+```
+
+Other server keys: `headers`, `ca_file`. A tool is read-only or has `write: true`.
+Relative prefetch times are resolved by dat.
+
+**Secrets**: bearer tokens go in `.env` under the key named in `auth.bearer`
+(e.g. `MCP_LOKI_TOKEN=...`). Only the gateway reads them, never agents.
+
+**Give a role access** in `agents.yaml`:
+
+```yaml
+log_checker:
+  mcp: ["loki:loki_query", "loki:*"]   # "server:tool" or "server:*"
+  prefetch: log_snapshot               # a set from mcp.yaml
+  mcp_max_calls: 30                    # default 30
+```
+
+**OAuth servers**: `dat mcp login <server>` lists the origins it will contact
+(confirm, or pass `--yes-origins a,b`), opens your browser and catches the login
+on a local 127.0.0.1 callback. Settings → MCP servers has a **Log in** button.
+
+**Status**: `dat mcp status [--json]` shows each server as `ok`, `down: <reason>`
+or `needs_login`, and whether a restart is pending. `dat doctor` adds rows for the
+image (`dat/mcp`), the MCP config, and the OAuth login state per server.
+
+**Inbox**: an `MCP down` or `MCP login` item (one per server) appears when a job's
+server is unhealthy. In v1 that job escalates instead of waiting. The item closes
+by itself once the server is healthy again.
+
+**Workers**: the gateway runs on this machine only, so a role with `mcp:` or `prefetch:`
+is refused on a run pinned to a LAN worker.
+
+**Audit and files**: all under `data/mcp/`: `etc/` (generated config), `grants/`,
+`oauth/` (tokens) and `audit/<job>.jsonl` (one line per call).
+
+**Known limits**: loki-mcp v0.6.0 cannot run metric queries, so prefetch is capped
+raw log lines. A prebuilt (deb/rpm) image needs a binary built for glibc 2.36 or
+older (see `images/mcp/prebuilt.Dockerfile`). Fixture data ages; re-seed with
+`scripts/loki-fixture.sh seed`. Testing: `scripts/loki-fixture.sh`,
+`scripts/mcp-gateway-probe.sh`, `scripts/mcp-e2e.sh`, and the manual checklist
+`scripts/mcp-acceptance.md`.
+
+## 10. Troubleshooting
 
 | Symptom | Fix |
 |---|---|
