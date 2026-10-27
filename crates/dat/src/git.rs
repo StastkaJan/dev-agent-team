@@ -62,6 +62,12 @@ fn trusted_git_dir(wt: &Path) -> Result<PathBuf> {
     let back = std::fs::read_to_string(git_dir.join("gitdir"))?;
     let back = std::fs::canonicalize(git_dir.join(back.trim()))?;
     ensure!(back == std::fs::canonicalize(&dot_git)?, "the admin dir belongs to another worktree");
+    // Git's layout, `<common>/worktrees/<name>`: commondir must name that same common dir, or
+    // an admin dir could hand git a planted repository (and its config).
+    let common = git_dir.parent().and_then(Path::parent).context("admin dir without a common dir")?;
+    let named = std::fs::read_to_string(git_dir.join("commondir"))?;
+    ensure!(std::fs::canonicalize(git_dir.join(named.trim()))? == common, "the admin dir names another common dir");
+    ensure!(!common.starts_with(&data) || common.starts_with(data.join("repos")), "the common dir is inside dat's data");
     Ok(git_dir)
 }
 
@@ -132,7 +138,7 @@ pub async fn fetch_all(dir: &Path) -> Result<()> {
 /// freshly fetched base.
 pub fn prepare(source: &Path, wt: &Path, branch: &str, base: &str) -> Result<()> {
     check_run_worktree(wt)?;
-    if wt.join(".git").exists() {
+    if existing(wt)? {
         return Ok(());
     }
     let start = fetch_start(source, base)?;
@@ -142,19 +148,34 @@ pub fn prepare(source: &Path, wt: &Path, branch: &str, base: &str) -> Result<()>
     pin_new(wt)
 }
 
-/// Before creating `wt`: drop the registration of a worktree at `wt` deleted without git (it
-/// would block `worktree add`) and any pin it left. Like `git worktree prune`, but only for
-/// `wt`: the user's own worktrees on an unmounted disk keep theirs.
-fn clear_stale(source: &Path, wt: &Path) -> Result<()> {
+/// Whether `wt` exists, to be reused. A path that exists without a `.git` (an agent may delete
+/// it), or with an untrusted one and no pin, is refused: only a missing path is (re)created.
+fn existing(wt: &Path) -> Result<bool> {
     if std::fs::symlink_metadata(wt).is_err() {
-        let parent = std::fs::canonicalize(wt.parent().context("worktree parent")?)?;
-        let ours = [wt.join(".git"), parent.join(wt.file_name().context("worktree name")?).join(".git")];
-        if let Ok(entries) = std::fs::read_dir(common_dir(source)?.join("worktrees")) {
-            for admin in entries.flatten().map(|e| e.path()) {
-                let named = std::fs::read_to_string(admin.join("gitdir")).unwrap_or_default();
-                if ours.iter().any(|p| p == Path::new(named.trim())) {
-                    std::fs::remove_dir_all(&admin)?;
-                }
+        return Ok(false);
+    }
+    let key = wt.file_name().unwrap_or_default().to_string_lossy();
+    ensure!(std::fs::symlink_metadata(wt.join(".git")).is_ok(), "worktree {key} has an untrusted .git; recreate it");
+    pinned_git_dir(wt)?;
+    Ok(true)
+}
+
+/// Before creating the missing `wt`: drop the registration of a worktree at `wt` deleted
+/// without git (it would block `worktree add`) and any pin it left. Like `git worktree prune`,
+/// but only for `wt`: the user's own worktrees on an unmounted disk keep theirs.
+fn clear_stale(source: &Path, wt: &Path) -> Result<()> {
+    let name = wt.file_name().context("worktree name")?;
+    let parent = std::fs::canonicalize(wt.parent().context("worktree parent")?)?;
+    let ours = parent.join(name).join(".git");
+    if let Ok(entries) = std::fs::read_dir(common_dir(source)?.join("worktrees")) {
+        for admin in entries.flatten().map(|e| e.path()) {
+            let named = std::fs::read_to_string(admin.join("gitdir")).unwrap_or_default();
+            // Absolute, or relative to the admin dir (worktree.useRelativePaths); `wt` is gone,
+            // so resolve its parent only.
+            let named = admin.join(named.trim());
+            let resolved = named.parent().and_then(|w| Some(std::fs::canonicalize(w.parent()?).ok()?.join(w.file_name()?).join(".git")));
+            if named == wt.join(".git") || resolved.is_some_and(|p| p == ours) {
+                std::fs::remove_dir_all(&admin)?;
             }
         }
     }
@@ -245,7 +266,7 @@ pub fn checkout_pr(source: &Path, wt: &Path, branch: &str, dest: &str) -> Result
         (branch.to_string(), dest.to_string())
     };
     let head = git(source, &["rev-parse", &head_ref])?;
-    if wt.join(".git").exists() {
+    if existing(wt)? {
         git(wt, &["checkout", "-q", "--detach", &head])?;
     } else {
         std::fs::create_dir_all(wt.parent().context("worktree parent")?)?;
@@ -635,6 +656,48 @@ mod tests {
         let e = head(&b).unwrap_err().to_string();
         assert!(e.contains("worktree K-2 has an untrusted .git"), "{e}");
         assert!(!pin_path(&b).exists());
+    }
+
+    #[test]
+    fn a_deleted_dot_git_keeps_the_pin_and_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, wt) = source_and_wt(tmp.path());
+        prepare(&src, &wt, "dat-K-1", "master").unwrap();
+        let pin = std::fs::read(pin_path(&wt)).unwrap();
+        std::fs::remove_file(wt.join(".git")).unwrap();
+        for e in [prepare(&src, &wt, "dat-K-1", "master").unwrap_err(), checkout_pr(&src, &wt, "master", "master").unwrap_err()] {
+            assert!(e.to_string().contains("worktree K-1 has an untrusted .git; recreate it"), "{e}");
+        }
+        assert_eq!(std::fs::read(pin_path(&wt)).unwrap(), pin, "the live pin stays");
+        // Unpinned, with no .git: refused too.
+        let bare = tmp.path().join("data/worktrees/K-2");
+        std::fs::create_dir_all(&bare).unwrap();
+        assert!(prepare(&src, &bare, "dat-K-2", "master").unwrap_err().to_string().contains("worktree K-2 has an untrusted .git"));
+    }
+
+    #[test]
+    fn migration_refuses_an_admin_dir_naming_a_planted_common_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, wt) = source_and_wt(tmp.path());
+        std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+        git(&src, &["worktree", "add", "-q", "-B", "dat-K-1", &wt.display().to_string(), "master"]).unwrap();
+        // An admin dir in a git-shaped place outside data, whose commondir names a common dir
+        // planted in the worktree.
+        let fake = tmp.path().join("elsewhere/worktrees/K-1");
+        std::fs::create_dir_all(fake.parent().unwrap()).unwrap();
+        assert!(Command::new("cp").arg("-r").arg(src.join(".git/worktrees/K-1")).arg(&fake).status().unwrap().success());
+        let planted = wt.join("evil-common");
+        assert!(Command::new("cp").arg("-r").arg(src.join(".git")).arg(&planted).status().unwrap().success());
+        std::fs::write(fake.join("commondir"), planted.display().to_string()).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", fake.display())).unwrap();
+        let e = head(&wt).unwrap_err().to_string();
+        assert!(e.contains("worktree K-1 has an untrusted .git"), "{e}");
+        assert!(!pin_path(&wt).exists());
+        // Git's own layout (`../..` or the absolute common dir) passes.
+        for common in ["../..".to_string(), fake.parent().unwrap().parent().unwrap().display().to_string()] {
+            std::fs::write(fake.join("commondir"), &common).unwrap();
+            assert_eq!(trusted_git_dir(&wt).unwrap(), std::fs::canonicalize(&fake).unwrap(), "{common}");
+        }
     }
 
     #[test]
