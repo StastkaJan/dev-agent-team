@@ -404,11 +404,7 @@ async fn main() -> Result<()> {
             if let Some(w) = &on { flow::check_worker(&profile, w)?; }
             let tracker = tracker::Tracker::connect(&root, &profile).await?;
             let issue = tracker.get(&key).await?;
-            // One transaction: a running `dat serve` never sees the run before its machine is set.
-            let tx = conn.unchecked_transaction()?;
-            flow::enqueue_with_package(&tx, &issue, "manual", Some(selection), instructions.filter(|s| !s.trim().is_empty()))?;
-            if let Some(w) = &on { flow::pin_worker(&tx, &key, w)?; }
-            tx.commit()?;
+            flow::start_manual(&conn, &issue, selection, instructions.filter(|s| !s.trim().is_empty()), on.as_deref())?;
             let place = on.map(|w| format!(" on {w}")).unwrap_or_default();
             println!("{key} handed to the team{place}; `dat serve` picks it up within seconds");
         }

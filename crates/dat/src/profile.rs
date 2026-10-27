@@ -252,8 +252,10 @@ impl Worker {
         // The root goes through the worker's login shell (ssh), so it stays shell-safe.
         let safe = |c: char| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '~');
         anyhow::ensure!(
-            (self.root.starts_with('/') || self.root.starts_with("~/")) && self.root.chars().all(safe) && !self.root.split('/').any(|c| c == ".."),
-            "`root` must be absolute or `~/…`, without spaces or shell characters: {:?}", self.root
+            (self.root.starts_with('/') || self.root.starts_with("~/")) && self.root.chars().all(safe) && !self.root.split('/').any(|c| c == "..")
+                // At least one real directory: never the worker's home or `/` itself.
+                && self.root.split('/').skip(1).any(|c| !c.is_empty() && c != "."),
+            "`root` must be a directory below `/` or `~/`, without spaces or shell characters: {:?}", self.root
         );
         anyhow::ensure!(self.jobs >= 1, "`jobs` must be at least 1");
         Ok(())
@@ -265,7 +267,7 @@ impl Worker {
             return c.clone();
         }
         let (target, port) = parse_ssh(self.ssh.as_deref().unwrap_or_default()).unwrap_or_default();
-        let mut a: Vec<String> = ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2"]
+        let mut a: Vec<String> = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2"]
             .map(String::from).to_vec();
         if let Some(p) = port {
             a.extend(["-p".into(), p.to_string()]);
@@ -665,6 +667,11 @@ mod tests {
         assert!(bad("{ssh: mrc@desk, root: dat}", "x").contains("root"));
         assert!(bad("{ssh: mrc@desk, root: '~/my dat'}", "x").contains("root"));
         assert!(bad("{ssh: mrc@desk, root: \"/w\\nx\"}", "x").contains("root"));
+        // The worker's home or filesystem root is never the dat root.
+        for root in ["/", "~/", "//", "~//", "/./", "~/."] {
+            assert!(bad(&format!("{{ssh: mrc@desk, root: '{root}'}}"), "x").contains("root"), "{root}");
+        }
+        assert!(w("{ssh: mrc@desk, root: /w/}").check("x").is_ok());
         assert!(bad("{ssh: mrc@desk, root: ~/w, jobs: 0}", "x").contains("jobs"));
         assert!(bad("{root: /w, command: []}", "x").contains("command"));
         assert!(serde_yaml::from_str::<Worker>("{ssh: a@b, root: /w, typo: 1}").is_err());
@@ -674,7 +681,7 @@ mod tests {
     fn ssh_is_the_default_transport() {
         let w: Worker = serde_yaml::from_str("{ssh: 'mrc@desk-pc.lan:2222', root: ~/dat-worker}").unwrap();
         assert_eq!(w.transport_argv().join(" "),
-            "ssh -o BatchMode=yes -o ServerAliveInterval=10 -o ServerAliveCountMax=2 -p 2222 -- mrc@desk-pc.lan dat worker rpc --root ~/dat-worker");
+            "ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 -p 2222 -- mrc@desk-pc.lan dat worker rpc --root ~/dat-worker");
         let w: Worker = serde_yaml::from_str("{root: /tmp/w, command: [/bin/dat, worker, rpc, --root, /tmp/w]}").unwrap();
         assert_eq!(w.transport_argv(), ["/bin/dat", "worker", "rpc", "--root", "/tmp/w"]);
     }

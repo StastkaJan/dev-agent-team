@@ -206,6 +206,19 @@ pub fn enqueue_with_package(c: &Connection, issue: &Issue, via: &str, package: O
     }
 }
 
+/// `dat start [--on <worker>]`: enqueue and pin in one IMMEDIATE transaction, so a running
+/// `dat serve` never sees the run before its machine is set, and a concurrent writer makes us
+/// wait (busy_timeout) instead of failing a read-to-write upgrade with SQLITE_BUSY.
+pub fn start_manual(c: &Connection, issue: &Issue, package: crate::packages::Selection, instructions: Option<String>, on: Option<&str>) -> Result<()> {
+    let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+    enqueue_with_package(&tx, issue, "manual", Some(package), instructions)?;
+    if let Some(w) = on {
+        pin_worker(&tx, &issue.key, w)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// Rejects an unknown `--on` target before the run is enqueued.
 pub fn check_worker(profile: &profile::Profile, worker: &str) -> Result<()> {
     anyhow::ensure!(profile.workers.contains_key(worker),
@@ -1424,6 +1437,35 @@ mod tests {
             assert_eq!(machine, "desk");
             Ok(())
         }).unwrap();
+    }
+
+    #[test]
+    fn start_on_enqueues_pins_and_places_together() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("state.db");
+        let conn = db::open(&path).unwrap();
+        let issue: Issue = serde_json::from_str(r#"{"key":"W-2","summary":"test"}"#).unwrap();
+        let pkg = || crate::packages::Selection { id: "team".into(), version: 1, subagents: false };
+        // A serve writing at the same moment: we wait for its lock instead of failing with SQLITE_BUSY.
+        let other = db::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        other.execute("INSERT INTO issues (key, state, ctx, created_at, updated_at) VALUES ('X-1', 'DONE', '{}', 0, 0)", []).unwrap();
+        let started = std::thread::spawn(move || {
+            start_manual(&conn, &issue, pkg(), None, Some("desk")).map(|_| conn)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        other.execute_batch("COMMIT").unwrap();
+        let conn = started.join().unwrap().unwrap();
+        let (state, worker, package): (String, Option<String>, Option<String>) = conn.query_row(
+            "SELECT state, json_extract(ctx, '$.worker'), json_extract(ctx, '$.package.id') FROM issues WHERE key = 'W-2'", [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!((state.as_str(), worker.as_deref(), package.as_deref()), ("DETECTED", Some("desk"), Some("team")));
+        let placed = |c: &Connection| c.query_row("SELECT COUNT(*) FROM events WHERE kind = 'placed' AND team_id = 'W-2'", [], |r| r.get::<_, u32>(0)).unwrap();
+        assert_eq!(placed(&conn), 1);
+        // A failed start writes nothing: no second placement for a run already with the team.
+        let issue: Issue = serde_json::from_str(r#"{"key":"W-2","summary":"test"}"#).unwrap();
+        assert!(start_manual(&conn, &issue, pkg(), None, Some("desk")).is_err());
+        assert_eq!(placed(&conn), 1);
     }
 
     #[tokio::test]
