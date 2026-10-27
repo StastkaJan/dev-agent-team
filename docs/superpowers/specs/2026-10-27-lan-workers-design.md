@@ -167,9 +167,14 @@ laptop's `--max-jobs` now limits laptop-local jobs only.
   `files:` from its own source checkout. All of today's rules apply: matches must be
   gitignored in the source and in the run's branch, must be regular files, at most 50 per
   pattern, and no magic pathspecs.
-- **Sent with the box op.** The contents travel as chunks in the `ensure` op. The worker
-  writes them to `data/boxes/<key>/files/` (dir 0700, files 0600) and mounts each one
-  read-only, at its worktree path, into the box only. They are deleted at teardown.
+- **Sent before the gate op.** The contents travel as chunks in a separate `box_files` op that
+  runs before each gate op; the gate op carries only names, sizes and modes. The worker writes
+  them to `data/boxes/<key>/files/` and mounts each one read-only, at its worktree path, into
+  the box only. They are deleted when the box is torn down, forgotten or reaped.
+- **Modes.** The directory is 0700, so other users on the worker host can't reach the files.
+  Each file keeps its source mode masked to 0755, as a local run would: in-box services
+  running as another uid (aym's `www-data`) must read them, and build-context scripts keep
+  their exec bit. Setuid, setgid, sticky and group/other write are never shipped.
 
 ### 6.2 Host images
 - **A `preload_images` entry with a `context`:**
