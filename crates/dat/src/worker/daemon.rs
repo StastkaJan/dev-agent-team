@@ -876,13 +876,14 @@ impl Daemon {
                 keep.dedup();
                 let reaped = exec.reap(keep.clone()).await?;
                 let removed: Vec<&String> = reaped.removed.iter().filter(|k| crate::stack::valid_key(k)).collect();
+                // Staged files go before the key is released, as in teardown: once released,
+                // another laptop may claim it and stage its own. No cycle: `stage` never waits
+                // for the owners lock while it holds the staging lock.
                 for k in &removed {
+                    self.drop_staged(k).await;
                     self.release_locked(k, &owner.client, false);
                 }
-                drop(one); // staging locks are taken without it: no claim waits on them
-                for k in removed {
-                    self.drop_staged(k).await;
-                }
+                drop(one);
                 self.drop_stale_staged(&keep).await;
                 serde_json::to_value(reaped)?
             }
