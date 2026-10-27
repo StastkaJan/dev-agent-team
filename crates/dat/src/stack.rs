@@ -1308,6 +1308,16 @@ pub(crate) fn host_labelled(image: &str, tree: &str) -> Result<Option<String>> {
     Ok(String::from_utf8_lossy(&out.stdout).lines().next().map(String::from))
 }
 
+/// On a worker: the tree id of `context` at the run's base in the bare repo, or None when the
+/// worktree changed it since `base`. A changed context (one only the branch has, too) is built in
+/// the box as in a local run, so its base tree isn't needed.
+fn worker_base_context(bare: &Path, wt: &Path, base: &str, context: &str) -> Result<Option<String>> {
+    if crate::git::path_changed(wt, base, context)? {
+        return Ok(None);
+    }
+    crate::worker::images::context_tree(bare, base, context).map(Some)
+}
+
 /// One `preload_images` entry into the box, tagged `<image>:latest`; drops its other versions there.
 async fn preload(t: &Target, entry: &PreloadImage) -> Result<Value, SetupErr> {
     let image = entry.image();
@@ -1322,8 +1332,10 @@ async fn preload(t: &Target, entry: &PreloadImage) -> Result<Value, SetupErr> {
         // branch's work, and a context the branch changed is built in the box (spec §6.2).
         (PreloadImage::Built { context, .. }, Some(sh)) => {
             let base = t.base_sha.as_deref().context("a worker builds host images at the run's base commit, and the gate names none").map_err(host)?;
-            let tree = crate::worker::images::context_tree(&sh.bare, base, context).map_err(host)?;
-            (host_labelled(image, &tree).map_err(host)?, crate::git::path_changed(&t.wt, base, context).map_err(host)?)
+            match worker_base_context(&sh.bare, &t.wt, base, context).map_err(host)? {
+                Some(tree) => (host_labelled(image, &tree).map_err(host)?, false),
+                None => (None, true),
+            }
         }
         (PreloadImage::Built { context, .. }, None) => {
             let dirty = crate::git::path_dirty(&t.wt, context).map_err(host)?;
@@ -2186,6 +2198,30 @@ mod tests {
         assert_eq!(resolve_source(&plain, None, Some("sha256:r".into()), false, true).unwrap(), host("sha256:r"));
         let err = resolve_source(&plain, None, None, false, true).unwrap_err().to_string();
         assert!(err.contains("not on this worker") && err.contains("context"), "{err}");
+    }
+
+    /// A context only the run's branch has is built in the box, as in a local run; the bare
+    /// repo's base commit is never asked for it.
+    #[test]
+    fn a_worker_builds_a_context_the_branch_changed_in_the_box() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("wt");
+        let base = crate::worker::testing::repo_with_commits(&wt, 1);
+        std::fs::create_dir_all(wt.join("_docker/app")).unwrap();
+        std::fs::write(wt.join("_docker/app/Dockerfile"), "FROM scratch\n").unwrap();
+        git_in(&wt, &["add", "."]);
+        git_in(&wt, &["commit", "-qm", "app"]);
+        let base2 = crate::worker::testing::git(&wt, &["rev-parse", "HEAD"]);
+        let bare = tmp.path().join("bare.git");
+        git_in(tmp.path(), &["clone", "-q", "--bare", wt.to_str().unwrap(), bare.to_str().unwrap()]);
+        std::fs::create_dir_all(wt.join("_docker/new")).unwrap();
+        std::fs::write(wt.join("_docker/new/Dockerfile"), "FROM scratch\n").unwrap();
+        git_in(&wt, &["add", "."]);
+        git_in(&wt, &["commit", "-qm", "branch only"]);
+        assert_eq!(worker_base_context(&bare, &wt, &base2, "_docker/new").unwrap(), None, "only the branch has it");
+        let tree = crate::worker::testing::git(&wt, &["rev-parse", &format!("{base2}:_docker/app")]);
+        assert_eq!(worker_base_context(&bare, &wt, &base2, "_docker/app").unwrap(), Some(tree), "unchanged: the base's tree");
+        assert_eq!(worker_base_context(&bare, &wt, &base, "_docker/app").unwrap(), None, "added since that base");
     }
 
     #[test]
