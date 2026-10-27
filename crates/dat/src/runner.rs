@@ -215,6 +215,8 @@ pub fn check_workspace(a: &Agent, wt: &Path) -> Result<()> {
         let rel = Path::new(p);
         anyhow::ensure!(!p.is_empty() && rel.components().all(|c| matches!(c, std::path::Component::Normal(_))),
             "workspace path {p:?} must be relative, without `..`");
+        // It goes into `-v src:dst:mode`, where `:` and `,` are separators.
+        anyhow::ensure!(!p.contains([':', ',']), "workspace path {p:?} must not contain `:` or `,`");
         let mut at = wt.to_path_buf();
         for c in rel.components() {
             at.push(c);
@@ -1118,7 +1120,7 @@ mod tests {
         let wt = tmp.path().join("wt");
         std::fs::create_dir_all(wt.join("tests")).unwrap();
         assert!(check_workspace(&agent("rw", &["tests"], &["tests/qa"]), &wt).is_ok(), "missing paths are created later");
-        for bad in ["../outside", "/etc", "tests/../../x", ""] {
+        for bad in ["../outside", "/etc", "tests/../../x", "", "a:/etc", "x:/y:rw", "a,b"] {
             assert!(check_workspace(&agent("rw", &[bad], &[]), &wt).is_err(), "{bad:?}");
         }
         // An agent replaced a mounted sub-path with a link to a host directory.

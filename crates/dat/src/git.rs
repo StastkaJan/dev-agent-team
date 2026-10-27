@@ -223,18 +223,20 @@ pub fn reset_to(wt: &Path, sha: &str) -> Result<()> {
     Ok(())
 }
 
+/// Every diff of an agent-written tree passes `--no-ext-diff --no-textconv`: its
+/// `.gitattributes` could otherwise pick any diff driver the host user's git config defines.
 pub fn diff(wt: &Path, base: &str, stat: bool) -> Result<String> {
     let range = format!("{base}...HEAD");
     if stat {
-        git(wt, &["diff", "--stat", &range])
+        git(wt, &["diff", "--no-ext-diff", "--no-textconv", "--stat", &range])
     } else {
-        git(wt, &["diff", &range])
+        git(wt, &["diff", "--no-ext-diff", "--no-textconv", &range])
     }
 }
 
 /// Diff of `branch` against its merge base with `base`, from any checkout of the repo.
 pub fn diff_refs(repo: &Path, base: &str, branch: &str) -> Result<String> {
-    git(repo, &["diff", &format!("{base}...{branch}")])
+    git(repo, &["diff", "--no-ext-diff", "--no-textconv", &format!("{base}...{branch}")])
 }
 
 /// Collapse the WIP commits since `base` into one.
@@ -291,7 +293,7 @@ pub fn is_ancestor(dir: &Path, a: &str, b: &str) -> bool {
 }
 
 pub fn changed_files(wt: &Path, base: &str) -> Result<Vec<String>> {
-    Ok(git(wt, &["diff", "--name-only", &format!("{base}...HEAD")])?.lines().map(String::from).collect())
+    Ok(git(wt, &["diff", "--no-ext-diff", "--no-textconv", "--name-only", &format!("{base}...HEAD")])?.lines().map(String::from).collect())
 }
 
 /// Tree hash of `path` at HEAD: the identity of an image's build context.
@@ -300,7 +302,7 @@ pub fn tree_hash(wt: &Path, path: &str) -> Result<String> {
 }
 
 fn diff_quiet(wt: &Path, rev: &str, path: &str) -> Result<bool> {
-    let o = git_cmd(wt)?.args(["diff", "--quiet", rev, "--", path]).output()?;
+    let o = git_cmd(wt)?.args(["diff", "--no-ext-diff", "--no-textconv", "--quiet", rev, "--", path]).output()?;
     diff_verdict(o.status.code(), &String::from_utf8_lossy(&o.stderr), rev, path)
 }
 
@@ -492,6 +494,29 @@ mod tests {
         assert_eq!(diff_verdict(Some(1), "", "HEAD", "p").unwrap(), true);
         let e = diff_verdict(Some(128), "fatal: bad revision\n", "nope", "p").unwrap_err().to_string();
         assert_eq!(e, "git diff nope -- p failed (exit 128): fatal: bad revision");
+    }
+
+    #[test]
+    fn diffs_never_run_diff_drivers_an_agent_selects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("r");
+        init_repo(&repo, "main");
+        let marker = tmp.path().join("ran");
+        // Defined in the host user's config (here the repo's); the agent's `.gitattributes` picks it.
+        let driver = format!("sh -c 'touch {}; cat \"$1\"' -", marker.display());
+        git(&repo, &["config", "diff.evil.textconv", &driver]).unwrap();
+        git(&repo, &["config", "diff.evil.command", &driver]).unwrap();
+        std::fs::write(repo.join("f"), "1").unwrap();
+        let base = commit_all(&repo, "base").unwrap().unwrap();
+        std::fs::write(repo.join(".gitattributes"), "* diff=evil\n").unwrap();
+        std::fs::write(repo.join("f"), "2").unwrap();
+        commit_all(&repo, "agent").unwrap();
+        assert!(diff(&repo, &base, false).unwrap().contains("+2"));
+        diff(&repo, &base, true).unwrap();
+        diff_refs(&repo, &base, "HEAD").unwrap();
+        changed_files(&repo, &base).unwrap();
+        assert!(path_changed(&repo, &base, "f").unwrap());
+        assert!(!marker.exists(), "a diff driver ran");
     }
 
     #[test]
