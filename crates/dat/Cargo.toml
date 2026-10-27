@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 dat-core = { path = "../core" }
 anyhow = { workspace = true }
+base64 = { workspace = true }
 clap = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }

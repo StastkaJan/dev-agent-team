@@ -15,6 +15,7 @@ mod tracker;
 mod vcs;
 mod runner;
 mod stack;
+mod worker;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};

@@ -788,6 +788,7 @@ name = "dat"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "clap",
  "dat-core",
  "reqwest 0.12.28",
