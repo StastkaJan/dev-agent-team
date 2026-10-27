@@ -149,11 +149,11 @@ laptop's `--max-jobs` now limits laptop-local jobs only.
   - **A base older than the shallow boundary** makes the worker deepen just enough
     (`--deepen`).
 - **Worker → laptop** (`fetch_commits`). After every agent checkpoint (`commit_all`), the
-  laptop runs `git fetch ext::"…" refs/heads/<run branch>:refs/dat/<key>` against
+  laptop runs `git fetch ext::"…" refs/heads/<run branch>:refs/dat/run/<key>` against
   `git upload-pack` on the worker, through the same tunnel.
   - **Only the run's branch** is fetched, so a worker can't change any other ref on the laptop.
   - **After the fetch** the laptop sets `ctx.synced_sha`.
-  - **Push and PR creation** use the laptop's `refs/dat/<key>`.
+  - **Push and PR creation** use the laptop's `refs/dat/run/<key>`.
 - **Failures.** A dropped transfer is simply retried: git discards partial packs and
   renegotiates. `git fsck --connectivity-only` runs on the fetched tip before
   `synced_sha` moves.
@@ -255,7 +255,7 @@ workers:
      the new machine builds a fresh one.
   3. **Record.** `ctx.worker` changes, and a `migrated` event records from, to and synced_sha.
 - **Old worker returns.** The laptop cancels the run's ops there and sends `forget(key)`
-  (teardown plus worktree removal). The laptop's `refs/dat/<key>` is the only truth.
+  (teardown plus worktree removal). The laptop's `refs/dat/run/<key>` is the only truth.
 - **No machine has room.** The run stays in `WAITING_WORKER` and escalates after 2 h.
 - **Manual moves.** `dat run move <key> --on <machine>` and `--local` move a run on demand,
   for example before shutting a worker down. Both use the same migration path, and the old
@@ -357,6 +357,28 @@ These came up while writing Plan 1 against the current code.
 - **Shared Docker on the loopback e2e.** One machine means one Docker. The laptop's reaper never
   touches worker-owned boxes, the worker reaps only its own, and the test points the worker's
   allowlist dir at the shared proxy's.
+- **One dat root per Docker host owns `dat-proxy`.** There is one `dat-proxy` per Docker host, and it
+  mounts one root's `data/proxy/allow`. Every other root on that host must share that root's
+  `data/proxy`, as a symlink or a bind mount. This covers a worker daemon on a PC that also runs its
+  own `dat serve`, and the loopback e2e. If the running proxy mounts some other directory, dat refuses
+  to start jobs. The error names the owning root and says what to share. dat never recreates the proxy
+  out from under another root.
+  - Even with a shared `data/proxy`, roots on one Docker host still share box network, egress
+    container and allowlist names. A laptop's orphan pass can remove another root's box network or
+    fresh allowlist while that root is creating a box. One box creation then fails, and its run
+    retries or escalates.
+  - Deferred (Plan 3): give networks, egress containers and box allowlists root labels or prefixes,
+    and have the orphan passes skip other roots' (as `reap` does for boxes).
+- **A daemon restart stops the gates it left behind.** Gates run inside the box, and nothing times
+  them out once their daemon is dead. Before it listens, a new daemon removes every inner `dat-gate-*`
+  container in each running box of its own root. It also kills every process with `DAT_GATE=` in its
+  environment, in every inner container. If it can't confirm that worked, it drops the box's `ready`
+  marker, so the next gate rebuilds the box. `dat serve` does the same at start for its local boxes.
+  The daemon thaws its root's stranded (paused) boxes at start and on every `reap`, like the laptop's
+  reaper.
+- **What a worker sends back is bounded.** Every message line is capped at `LINE_MAX`. A worker can
+  send at most 2 GiB through one tunnel; past that the tunnel and its fetch fail. A fetch-back of a
+  run branch is far smaller. Event counts per op and transcript size aren't capped yet.
 - **`dat stack ls` machine column** moves to Plan 4, together with `dat worker status`.
 - **Laptops sharing a worker are trusted to cooperate.** A laptop names itself in `hello`, and keys and
   job ids go to whoever claims them first. So a laptop can lock another one out of names it doesn't
