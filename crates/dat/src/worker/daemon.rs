@@ -127,6 +127,9 @@ pub struct Daemon {
     turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Held while a job dir's `.owner` is checked and written.
     jobs_lock: Mutex<()>,
+    /// The `docker` this daemon cleans up and thaws this root's boxes with. `None` in
+    /// in-process tests: they must not touch the host's real containers.
+    host_docker: Option<String>,
 }
 
 pub struct Handle {
@@ -156,12 +159,18 @@ impl Handle {
 /// In-process daemons are for tests; `run` is the real one.
 #[cfg(test)]
 pub async fn spawn(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: PathBuf) -> Result<Handle> {
-    serve(root, name, exec, relay_exe, false).await
+    serve(root, name, exec, relay_exe, None).await
 }
 
-/// `spawn`; with `clean_stale`, what the previous daemon left behind goes too (`remove_stale`),
+/// `spawn` with a (fake) host docker: stale cleanup, thaws.
+#[cfg(test)]
+async fn spawn_with_docker(root: &Path, exec: Arc<dyn Executor>, docker: &str) -> Result<Handle> {
+    serve(root, "test-worker", exec, PathBuf::from("/nonexistent/dat"), Some(docker.into())).await
+}
+
+/// `spawn`; with `host_docker`, what the previous daemon left behind goes too (`remove_stale`),
 /// before the socket binds, so no new op can race those leftovers.
-async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: PathBuf, clean_stale: bool) -> Result<Handle> {
+async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: PathBuf, host_docker: Option<String>) -> Result<Handle> {
     use std::os::unix::fs::PermissionsExt;
     let dir = root.join("data/worker");
     std::fs::create_dir_all(&dir)?;
@@ -171,17 +180,11 @@ async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: Path
     std::fs::create_dir_all(&given)?;
     let worktrees = vec![given.clone(), std::fs::canonicalize(&given)?];
     let restarted = ops.fail_running()?;
-    if clean_stale {
+    if let Some(docker) = host_docker.clone() {
         let (r, lost) = (root.to_path_buf(), restarted.clone());
-        tokio::task::spawn_blocking(move || remove_stale(&r, &lost)).await?;
-    }
-    // A box the old daemon froze when it died. Not in unit tests: they must not touch the
-    // host's real boxes (unlabelled ones count as every root's).
-    if !cfg!(test) {
-        let r = root.to_path_buf();
-        for b in tokio::task::spawn_blocking(move || crate::runner::thaw_stranded(&r, false)).await? {
-            eprintln!("worker daemon: thawed {b}: it was left frozen");
-        }
+        tokio::task::spawn_blocking(move || remove_stale_with(&docker, &r, &lost)).await?;
+        // A box the old daemon froze when it died.
+        thaw(&host_docker, root).await;
     }
     let sock = socket_path(root);
     let _ = std::fs::remove_file(&sock);
@@ -192,7 +195,7 @@ async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: Path
         live: Mutex::new(HashMap::new()), tunnels: Mutex::new(HashMap::new()), relays: Mutex::new(HashMap::new()),
         sessions: Mutex::new(HashMap::new()), next_session: AtomicU64::new(1),
         worktrees, owners_lock: tokio::sync::Mutex::new(()), turns: Mutex::new(HashMap::new()),
-        jobs_lock: Mutex::new(()),
+        jobs_lock: Mutex::new(()), host_docker,
     });
     let d = daemon.clone();
     let accept = tokio::spawn(async move {
@@ -235,7 +238,7 @@ pub async fn run(root: &Path) -> Result<()> {
     let relay_exe = std::env::current_exe()?;
     let pid_file = root.join("data/worker/daemon.pid");
     std::fs::write(&pid_file, std::process::id().to_string())?;
-    let handle = match serve(root, &crate::worker::hostname(), exec, relay_exe, true).await {
+    let handle = match serve(root, &crate::worker::hostname(), exec, relay_exe, Some("docker".into())).await {
         Ok(h) => h,
         Err(e) => {
             let _ = std::fs::remove_file(&pid_file);
@@ -248,6 +251,7 @@ pub async fn run(root: &Path) -> Result<()> {
     eprintln!("dat worker daemon: {} on {}", crate::worker::hostname(), socket_path(root).display());
     loop {
         tokio::time::sleep(Duration::from_secs(3600)).await;
+        thaw(&handle.daemon.host_docker, root).await;
         match handle.daemon.ops.cleanup(crate::db::now()) {
             Ok(ids) => {
                 for id in ids {
@@ -261,13 +265,22 @@ pub async fn run(root: &Path) -> Result<()> {
     }
 }
 
+/// Unpauses this root's boxes that a late `docker pause` or a dead daemon left frozen
+/// (`runner::thaw_stranded`; never unlabelled ones, which may be a laptop's). As on the laptop,
+/// at start and on every reap: a frozen box fails every gate exec into it.
+async fn thaw(docker: &Option<String>, root: &Path) {
+    let Some(docker) = docker.clone() else { return };
+    let r = root.to_path_buf();
+    let thawed = tokio::task::spawn_blocking(move || crate::runner::thaw_stranded_with(&docker, &r, false, crate::runner::FREEZE.call)).await;
+    match thawed {
+        Ok(boxes) => boxes.iter().for_each(|b| eprintln!("worker daemon: thawed {b}: it was left frozen")),
+        Err(e) => eprintln!("worker daemon: thaw of frozen boxes: {e}"),
+    }
+}
+
 /// What a killed daemon leaves behind (its `ContainerCleanup`s never ran): this root's agent and
 /// gate containers, all stale since no op runs yet, and the allowlists of the agent jobs it lost.
 /// Only this root's: a loopback laptop shares the Docker and the allowlist dir.
-fn remove_stale(root: &Path, restarted: &[(String, Meta)]) {
-    remove_stale_with("docker", root, restarted)
-}
-
 fn remove_stale_with(docker: &str, root: &Path, restarted: &[(String, Meta)]) {
     let limit = crate::runner::FREEZE.call;
     // By root id, else by the canonical absolute path (`runner::root_match`). A container
@@ -778,6 +791,7 @@ impl Daemon {
             }
             "reap" => {
                 let r: ReapArgs = args(&op, a)?;
+                thaw(&self.host_docker, &self.root).await;
                 let _one = self.owners_lock.lock().await;
                 // Only this laptop's boxes go: every box another client started stays.
                 let mut keep = r.keep;
@@ -1308,6 +1322,43 @@ mod tests {
                 assert!(!std::fs::read_to_string(f.path()).unwrap().contains("sekrit-token"), "{} holds the token", f.path().display());
             }
         }
+    }
+
+    /// A docker that logs its calls; `ps … status=paused` prints `paused_out`, `ps … status=running`
+    /// prints `running_out`, and `exec <box> …` fails for the boxes listed in `exec_fails`.
+    fn host_docker(dir: &Path) -> String {
+        let docker = dir.join("docker");
+        crate::worker::testing::write_script(&docker, r#"#!/bin/sh
+d=$(dirname "$0")
+[ "$1" = noop ] && exit 0
+echo "$*" >> "$d/docker.log"
+case "$*" in
+  *status=paused*) [ -e "$d/paused_out" ] && cat "$d/paused_out" ;;
+  *status=running*) [ -e "$d/running_out" ] && cat "$d/running_out" ;;
+  exec\ *) grep -qx "$2" "$d/exec_fails" 2>/dev/null && exit 1 ;;
+esac
+exit 0
+"#);
+        docker.display().to_string()
+    }
+
+    #[tokio::test]
+    async fn every_reap_thaws_this_roots_stranded_boxes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, bin) = (tmp.path().join("root"), tmp.path().join("bin"));
+        std::fs::create_dir_all(&bin).unwrap();
+        let docker = host_docker(&bin);
+        let _d = spawn_with_docker(&root, Arc::new(FakeExecutor), &docker).await.unwrap();
+        let log = || std::fs::read_to_string(bin.join("docker.log")).unwrap_or_default();
+        assert!(!log().contains("unpause"), "nothing was paused at start: {}", log());
+        // A late pause, after the daemon started: only a reap can thaw it now.
+        let id = crate::runner::root_id(&root).unwrap();
+        let paused = [format!("dat-box-I2-OURS\t{id}\t"), "dat-box-I2-THEIRS\tanother-root\t".into(), "dat-box-I2-OLD\t\t".into()];
+        std::fs::write(bin.join("paused_out"), paused.join("\n") + "\n").unwrap();
+        let mut c = Client::hello(&socket_path(&root)).await;
+        c.run("r1", "reap", json!({"keep": []})).await.unwrap();
+        let unpaused: Vec<String> = log().lines().filter_map(|l| l.strip_prefix("unpause ").map(String::from)).collect();
+        assert_eq!(unpaused, ["dat-box-I2-OURS"], "never another root's, nor an unlabelled one: {}", log());
     }
 
     #[tokio::test]
