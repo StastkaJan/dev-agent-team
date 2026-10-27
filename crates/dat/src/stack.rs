@@ -185,6 +185,8 @@ pub fn box_run_args(s: &BoxSpec) -> Vec<String> {
         "--label".into(), format!("dat.memory={}", s.memory),
         "--label".into(), format!("dat.boxcache={}", s.volume),
         "--label".into(), format!("dat.managed={}", s.managed),
+        // data/boxes/<key> is under the root: an agent start freezes only its own root's boxes.
+        "--label".into(), crate::runner::root_label(s.box_dir.ancestors().nth(3).unwrap_or(s.box_dir)),
         "--memory".into(), s.memory.to_string(),
         "--cpus".into(), s.stack.cpus.to_string(),
         "--pids-limit".into(), "8192".into(),
@@ -1475,6 +1477,7 @@ mod tests {
         }
         // Open mode: no proxy at all.
         let a = box_run_args(&open).join(" ");
+        assert!(a.contains("--label dat.root=/root "), "the agent start freezes only its own root's boxes: {a}");
         assert!(!a.contains("PROXY") && !a.contains("proxykey") && !a.contains("dat-proxy"), "{a}");
         // Proxy mode: the proxy env with the box's key, and the key label for teardown.
         let a = box_run_args(&proxied).join(" ");

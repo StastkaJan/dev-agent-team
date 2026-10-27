@@ -31,8 +31,7 @@ pub(crate) struct ContainerCleanup {
 
 impl Drop for ContainerCleanup {
     fn drop(&mut self) {
-        let _ = std::process::Command::new("docker").args(["rm", "-f", &self.name])
-            .stdout(Stdio::null()).stderr(Stdio::null()).status();
+        docker_call_sync("docker", &["rm", "-f", &self.name], FREEZE.call);
         let _ = std::fs::remove_file(&self.allow);
     }
 }
@@ -251,46 +250,126 @@ pub async fn run(job: &Job<'_>, mut on_signal: impl FnMut(&Signal)) -> Result<Ou
     run_with(job, &schema, &prompt, |_, signal| on_signal(signal)).await
 }
 
-/// Longest a run's box stays frozen while an agent container starts.
-const FREEZE_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Time limits of the box freeze around an agent start.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FreezeLimits {
+    /// Each `docker inspect`, `pause` and `rm`.
+    pub call: std::time::Duration,
+    /// The agent container's create and start, while the box is frozen.
+    pub start: std::time::Duration,
+    /// The synchronous `docker unpause` of a dropped freeze.
+    pub unpause: std::time::Duration,
+    /// Pulling a missing agent image, before anything is frozen.
+    pub pull: std::time::Duration,
+}
+
+pub(crate) const FREEZE: FreezeLimits = FreezeLimits {
+    call: std::time::Duration::from_secs(15),
+    start: std::time::Duration::from_secs(30),
+    unpause: std::time::Duration::from_secs(30),
+    pull: std::time::Duration::from_secs(15 * 60),
+};
+
+/// `docker inspect` format of a box: running, paused, and the dat root that started it.
+pub(crate) const BOX_STATE: &str = "{{.State.Running}} {{.State.Paused}} {{index .Config.Labels \"dat.root\"}}";
+
+/// One docker call, killed after `limit` or when the caller is cancelled.
+async fn docker_call(docker: &str, args: &[&str], limit: std::time::Duration) -> Result<std::process::Output> {
+    let child = tokio::process::Command::new(docker).args(args)
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn()?;
+    match tokio::time::timeout(limit, child.wait_with_output()).await {
+        Ok(out) => Ok(out?),
+        Err(_) => anyhow::bail!("docker {} timed out after {limit:?}", args.first().copied().unwrap_or_default()),
+    }
+}
+
+/// `docker_call` for `Drop`: synchronous, and a hung docker is killed after `limit` rather
+/// than holding the thread.
+pub(crate) fn docker_call_sync(docker: &str, args: &[&str], limit: std::time::Duration) {
+    let Ok(mut c) = std::process::Command::new(docker).args(args)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return };
+    let until = std::time::Instant::now() + limit;
+    loop {
+        match c.try_wait() {
+            Ok(None) if std::time::Instant::now() < until => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Ok(None) => {
+                let _ = c.kill();
+                let _ = c.wait();
+                return;
+            }
+            _ => return,
+        }
+    }
+}
+
+struct BoxState {
+    running: bool,
+    paused: bool,
+    /// Started by this dat root (its `dat.root` label).
+    ours: bool,
+}
+
+/// `None`: no such box.
+async fn box_state(docker: &str, name: &str, root: &str, limit: std::time::Duration) -> Result<Option<BoxState>> {
+    let out = docker_call(docker, &["inspect", "-f", BOX_STATE, name], limit).await?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut it = text.trim().splitn(3, ' ');
+    Ok(Some(BoxState { running: it.next() == Some("true"), paused: it.next() == Some("true"), ours: it.next() == Some(root) }))
+}
+
+/// Pulls `image` unless it is here, so a slow pull never happens while a box is frozen.
+async fn ensure_image(docker: &str, image: &str, limits: FreezeLimits) -> Result<()> {
+    anyhow::ensure!(!image.starts_with('-') && !image.chars().any(char::is_whitespace), "agent image {image:?} is not an image name");
+    if docker_call(docker, &["image", "inspect", image], limits.call).await?.status.success() {
+        return Ok(());
+    }
+    anyhow::ensure!(docker_call(docker, &["pull", image], limits.pull).await?.status.success(), "docker pull {image} failed");
+    Ok(())
+}
 
 /// The run's box (`dat-box-<key>`, the worktree's name), paused while an agent container is
 /// created: the box mounts the worktree read-write, and a process in it could otherwise swap a
 /// workspace path for a symlink between `check_workspace` and docker resolving the bind
-/// source. Dropping it unpauses synchronously, so an error, panic or cancel never leaves the
-/// box frozen.
+/// source. Armed before `docker pause` runs; dropping it unpauses (synchronously, bounded), so
+/// an error, panic, hang or cancel never leaves the box frozen.
 pub(crate) struct BoxFreeze {
     pub(crate) docker: String,
     pub(crate) paused: Option<String>,
+    pub(crate) unpause_limit: std::time::Duration,
 }
 
 impl BoxFreeze {
-    /// Pauses `name` if it is running (and not paused already).
-    pub(crate) async fn pause(docker: &str, name: &str) -> Result<Self> {
-        let state = || async {
-            let out = tokio::process::Command::new(docker).args(["inspect", "-f", "{{.State.Running}} {{.State.Paused}}", name])
-                .stderr(Stdio::null()).output().await?;
-            anyhow::Ok(out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true false")
-        };
-        let mut f = Self { docker: docker.into(), paused: None };
-        if !state().await? {
-            return Ok(f);
+    fn none(docker: &str, limits: FreezeLimits) -> Self {
+        Self { docker: docker.into(), paused: None, unpause_limit: limits.unpause }
+    }
+
+    /// Pauses `name` if it is running, not paused already, and this root's (`root`: the
+    /// `dat.root` label value); two roots sharing one Docker never freeze each other's boxes.
+    async fn pause(docker: &str, name: &str, root: &str, limits: FreezeLimits) -> Result<Self> {
+        let mut f = Self::none(docker, limits);
+        match box_state(docker, name, root, limits.call).await? {
+            Some(s) if s.running && !s.paused && s.ours => {}
+            _ => return Ok(f),
         }
-        let ok = tokio::process::Command::new(docker).args(["pause", name])
-            .stdout(Stdio::null()).stderr(Stdio::null()).status().await?.success();
-        // A box that stopped in between needs no freezing; a running one that won't pause
-        // stops the job.
-        anyhow::ensure!(ok || !state().await?, "docker pause {name} failed: the run's box can't be frozen while the agent starts");
-        if ok {
-            f.paused = Some(name.into());
+        // Armed first: a cancel or timeout in the middle of the pause still unpauses (an
+        // unpause of a box that isn't paused is harmless).
+        f.paused = Some(name.into());
+        if !docker_call(docker, &["pause", name], limits.call).await?.status.success() {
+            match box_state(docker, name, root, limits.call).await? {
+                Some(s) if s.paused => {} // frozen all the same
+                Some(s) if s.running => anyhow::bail!("docker pause {name} failed: the run's box can't be frozen while the agent starts"),
+                _ => f.paused = None, // gone
+            }
         }
         Ok(f)
     }
 
     pub(crate) fn unpause(&mut self) {
         if let Some(name) = self.paused.take() {
-            let _ = std::process::Command::new(&self.docker).args(["unpause", &name])
-                .stdout(Stdio::null()).stderr(Stdio::null()).status();
+            docker_call_sync(&self.docker, &["unpause", &name], self.unpause_limit);
         }
     }
 }
@@ -301,40 +380,67 @@ impl Drop for BoxFreeze {
     }
 }
 
-/// Waits until `container` runs or ended (its mounts are resolved then), `exited` says the
-/// `docker run` process is gone (true), or `limit` passed (false).
-async fn wait_started(docker: &str, container: &str, mut exited: impl FnMut() -> bool, limit: std::time::Duration) -> bool {
+/// An agent's `docker run` until its container runs. Dropped before that (a cancel), it
+/// removes the container and waits for the process, retrying the removal once it is gone;
+/// it is declared after the `BoxFreeze`, so all of this happens before the box thaws.
+struct Starting<'a> {
+    docker: &'a str,
+    name: &'a str,
+    child: Option<tokio::process::Child>,
+    limit: std::time::Duration,
+}
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else { return };
+        docker_call_sync(self.docker, &["rm", "-f", self.name], self.limit);
+        let until = std::time::Instant::now() + self.limit;
+        while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = child.start_kill();
+        docker_call_sync(self.docker, &["rm", "-f", self.name], self.limit);
+    }
+}
+
+/// Waits until `container` runs or ended (its mounts are resolved then) or the `docker run`
+/// process is gone (true), or `limit` passed (false). The deadline bounds every poll too.
+async fn wait_started(docker: &str, container: &str, child: &mut tokio::process::Child, limit: std::time::Duration) -> bool {
     let until = std::time::Instant::now() + limit;
-    while std::time::Instant::now() < until {
-        let out = tokio::process::Command::new(docker).args(["inspect", "-f", "{{.State.Status}}", container])
-            .stderr(Stdio::null()).output().await;
-        if out.is_ok_and(|o| matches!(String::from_utf8_lossy(&o.stdout).trim(), "running" | "paused" | "exited" | "dead")) || exited() {
+    loop {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        let out = docker_call(docker, &["inspect", "-f", "{{.State.Status}}", container], left).await;
+        if out.is_ok_and(|o| matches!(String::from_utf8_lossy(&o.stdout).trim(), "running" | "paused" | "exited" | "dead"))
+            || child.try_wait().is_ok_and(|s| s.is_some())
+        {
             return true;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tokio::time::sleep(left.min(std::time::Duration::from_millis(100))).await;
     }
-    false
 }
 
 /// `run` with the prompt and schema already loaded. `on_line` sees each raw stream line with
 /// its signal: a worker forwards the raw lines into the laptop's transcript.
 pub async fn run_with(job: &Job<'_>, schema: &str, prompt: &str, on_line: impl FnMut(&str, &Signal)) -> Result<Outcome> {
-    run_with_docker("docker", job, schema, prompt, on_line).await
+    run_with_docker("docker", FREEZE, job, schema, prompt, on_line).await
 }
 
-async fn run_with_docker(docker: &str, job: &Job<'_>, schema: &str, prompt: &str, on_line: impl FnMut(&str, &Signal)) -> Result<Outcome> {
-    run_with_docker_limit(docker, FREEZE_LIMIT, job, schema, prompt, on_line).await
-}
-
-async fn run_with_docker_limit(docker: &str, limit: std::time::Duration, job: &Job<'_>, schema: &str, prompt: &str,
+async fn run_with_docker(docker: &str, limits: FreezeLimits, job: &Job<'_>, schema: &str, prompt: &str,
     on_line: impl FnMut(&str, &Signal)) -> Result<Outcome> {
     let a = job.agent;
     check_token_var(&job.token.0)?;
     let run_box = job.worktree.and_then(|wt| wt.file_name()?.to_str().filter(|k| crate::stack::valid_key(k)).map(crate::stack::box_name));
-    let mut freeze = match &run_box {
-        Some(b) => BoxFreeze::pause(docker, b).await?,
-        None => BoxFreeze { docker: docker.into(), paused: None },
-    };
+    let mut freeze = BoxFreeze::none(docker, limits);
+    if let Some(b) = &run_box {
+        ensure_image(docker, &a.image, limits).await?;
+        // job_dir is <root>/data/jobs/<id>.
+        if let Some(root) = job.job_dir.ancestors().nth(3) {
+            freeze = BoxFreeze::pause(docker, b, &root.display().to_string(), limits).await?;
+        }
+    }
     if let Some(wt) = job.worktree {
         check_workspace(a, wt)?;
         // Bind sources must exist, else docker creates them root-owned.
@@ -346,25 +452,29 @@ async fn run_with_docker_limit(docker: &str, limit: std::time::Duration, job: &J
     std::fs::write(&allow, a.egress.join("\n"))?;
     let name = format!("dat-{}", job.id);
     let _cleanup = ContainerCleanup { name: name.clone(), allow };
+    // A container a killed start left `created` would block the name.
+    let _ = docker_call(docker, &["rm", "-f", &name], limits.call).await;
     let uid_gid = format!("{}:{}", id("-u")?, id("-g")?);
-    let mut child = tokio::process::Command::new(docker)
+    let child = tokio::process::Command::new(docker)
         .args(docker_args(job, &uid_gid, schema, prompt))
         .env(&job.token.0, &job.token.1)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()?;
-    if !wait_started(docker, &name, || child.try_wait().is_ok_and(|s| s.is_some()), limit).await {
+    let mut starting = Starting { docker, name: &name, child: Some(child), limit: limits.call };
+    let started = wait_started(docker, &name, starting.child.as_mut().expect("just set"), limits.start).await;
+    let mut child = starting.child.take().expect("just set");
+    if !started {
         // Never thaw the box while this container could still resolve its mounts: it goes
         // first, and so does the `docker run` that could still create it.
-        let rm = || tokio::process::Command::new(docker).args(["rm", "-f", &name]).stdout(Stdio::null()).stderr(Stdio::null()).status();
-        let _ = rm().await;
-        if tokio::time::timeout(std::time::Duration::from_secs(10), child.wait()).await.is_err() {
+        let _ = docker_call(docker, &["rm", "-f", &name], limits.call).await;
+        if tokio::time::timeout(limits.call, child.wait()).await.is_err() {
             let _ = child.kill().await;
-            let _ = rm().await;
         }
+        let _ = docker_call(docker, &["rm", "-f", &name], limits.call).await;
         freeze.unpause();
-        anyhow::bail!("agent container did not start within {} s; box was kept frozen until it was removed", limit.as_secs());
+        anyhow::bail!("agent container did not start within {} s; box was kept frozen until it was removed", limits.start.as_secs());
     }
     freeze.unpause();
     read(docker, job, child, on_line).await
@@ -833,47 +943,52 @@ mod tests {
         assert_eq!(redact("plain", ""), "plain");
     }
 
-    /// A `docker` that logs its calls; `box_state` answers inspect of the box, and `on_pause`
-    /// runs when the box is paused.
-    fn fake_docker(dir: &Path, box_state: &str, on_pause: &str) -> (String, PathBuf) {
-        let log = dir.join("docker.log");
+    /// A fake `docker` in `dir`, configured by files next to it: `box_state` (inspect of the
+    /// box; `HANG` hangs), `agent_state` (`running`, or `created`: `run` then waits for `rm -f`),
+    /// `image_present`, `on_pause` / `on_unpause` (sourced). It logs every call to `docker.log`,
+    /// except the agent container's status polls. The script is the same for every test; its
+    /// first run is retried while another test's fork still holds it open (ETXTBSY).
+    fn fake_docker(dir: &Path, box_state: &str, agent_state: &str) -> (String, PathBuf) {
+        const SCRIPT: &str = r#"#!/bin/sh
+d=$(dirname "$0"); log="$d/docker.log"
+[ "$1" = noop ] && exit 0
+case "$1 $4" in
+  'inspect dat-box-'*)
+    echo "$*" >> "$log"
+    [ "$(cat "$d/box_state")" = HANG ] && exec sleep 60
+    cat "$d/box_state"; exit 0;;
+  inspect*) grep -q '^run ' "$log" 2>/dev/null || exit 1; cat "$d/agent_state"; exit 0;;
+esac
+echo "$*" >> "$log"
+case "$1" in
+  image) [ -e "$d/image_present" ] || exit 1;;
+  pull) touch "$d/image_present";;
+  pause) [ -e "$d/on_pause" ] && . "$d/on_pause";;
+  unpause) [ -e "$d/on_unpause" ] && . "$d/on_unpause";;
+  rm) grep -q '^run ' "$log" && touch "$d/removed";;
+  run)
+    if [ "$(cat "$d/agent_state")" = running ]; then sleep 0.3
+    else while [ ! -e "$d/removed" ]; do sleep 0.05; done; fi;;
+esac
+exit 0
+"#;
         let script = dir.join("docker");
-        std::fs::write(&script, format!(
-            // The agent container exists once `run` was called (else: no such container,
-            // unlogged, as the poll retries it).
-            "#!/bin/sh\nlog='{}'\ncase \"$1 $4\" in\n  'inspect dat-box-'*) echo '{box_state}';;\n  inspect*) grep -q '^run ' \"$log\" 2>/dev/null || exit 1; echo running;;\n  pause*) {on_pause} ;;\n  run*) echo \"$*\" >> \"$log\"; sleep 0.3; exit 0;;\nesac\necho \"$*\" >> \"$log\"\nexit 0\n",
-            log.display())).unwrap();
+        std::fs::write(&script, SCRIPT).unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        (script.display().to_string(), log)
-    }
-
-    /// A `docker` whose agent container never gets past `created`: `run` waits until `rm -f`.
-    fn stuck_docker(dir: &Path) -> (String, PathBuf) {
-        let log = dir.join("docker.log");
-        let script = dir.join("docker");
-        std::fs::write(&script, format!(
-            "#!/bin/sh\nlog='{0}'\ncase \"$1 $4\" in\n  'inspect dat-box-'*) echo 'true false';;\n  inspect*) echo created; exit 0;;\n  rm*) touch '{0}.removed';;\n  run*) echo \"$*\" >> \"$log\"; while [ ! -e '{0}.removed' ]; do sleep 0.05; done; exit 0;;\nesac\necho \"$*\" >> \"$log\"\nexit 0\n",
-            log.display())).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        (script.display().to_string(), log)
-    }
-
-    #[tokio::test]
-    async fn an_agent_that_never_starts_is_removed_before_the_box_thaws() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (wt, job_dir) = fake_root(tmp.path());
-        let a = agent("rw", &["ro"], &[]);
-        let token = ("CLAUDE_CODE_OAUTH_TOKEN".to_string(), "v".to_string());
-        let job = Job { id: "t5-freeze-j1", agent: &a, worktree: Some(&wt), job_dir: &job_dir,
-            token: &token, model_override: None, proxy_key: "k1", refs: &[] };
-        let (docker, log) = stuck_docker(tmp.path());
-        let limit = std::time::Duration::from_millis(500);
-        let e = run_with_docker_limit(&docker, limit, &job, "{}", "p", |_, _| {}).await.unwrap_err();
-        assert!(e.to_string().contains("did not start within") && e.to_string().contains("kept frozen until it was removed"), "{e}");
-        assert_eq!(calls(&log), ["inspect -f {{.State.Running}} {{.State.Paused}} dat-box-K-1", "pause dat-box-K-1", "run",
-            "rm -f dat-t5-freeze-j1", "unpause dat-box-K-1"], "the container goes before the box thaws");
+        std::fs::write(dir.join("box_state"), box_state).unwrap();
+        std::fs::write(dir.join("agent_state"), agent_state).unwrap();
+        std::fs::write(dir.join("image_present"), "").unwrap();
+        for _ in 0..200 {
+            match std::process::Command::new(&script).arg("noop").status() {
+                Err(e) if e.raw_os_error() == Some(26) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                r => {
+                    r.unwrap();
+                    break;
+                }
+            }
+        }
+        (script.display().to_string(), dir.join("docker.log"))
     }
 
     /// The fake docker's calls, `run …` shortened to `run`.
@@ -892,55 +1007,152 @@ mod tests {
         (wt, job_dir)
     }
 
+    /// The box is running, unpaused and this root's.
+    fn ours(dir: &Path) -> String {
+        format!("true false {}", dir.display())
+    }
+
+    const FAST: FreezeLimits = FreezeLimits {
+        call: std::time::Duration::from_secs(3), start: std::time::Duration::from_secs(5),
+        unpause: std::time::Duration::from_secs(3), pull: std::time::Duration::from_secs(3),
+    };
+
+    fn box_inspect() -> String {
+        format!("inspect -f {BOX_STATE} dat-box-K-1")
+    }
+
+    async fn run_fake(docker: &str, limits: FreezeLimits, wt: &Path, job_dir: &Path) -> Result<Outcome> {
+        let a = agent("rw", &["ro"], &[]);
+        let token = ("CLAUDE_CODE_OAUTH_TOKEN".to_string(), "v".to_string());
+        let job = Job { id: "t5-freeze-j1", agent: &a, worktree: Some(wt), job_dir,
+            token: &token, model_override: None, proxy_key: "k1", refs: &[] };
+        run_with_docker(docker, limits, &job, "{}", "p", |_, _| {}).await
+    }
+
     #[tokio::test]
     async fn the_runs_box_is_frozen_from_the_workspace_check_until_the_agent_runs() {
         let tmp = tempfile::tempdir().unwrap();
         let (wt, job_dir) = fake_root(tmp.path());
-        let a = agent("rw", &["ro"], &[]);
-        let token = ("CLAUDE_CODE_OAUTH_TOKEN".to_string(), "v".to_string());
-        let job = Job { id: "t5-freeze-j1", agent: &a, worktree: Some(&wt), job_dir: &job_dir,
-            token: &token, model_override: None, proxy_key: "k1", refs: &[] };
-
-        let (docker, log) = fake_docker(tmp.path(), "true false", "true");
-        run_with_docker(&docker, &job, "{}", "p", |_, _| {}).await.unwrap();
-        assert_eq!(calls(&log), [
-            "inspect -f {{.State.Running}} {{.State.Paused}} dat-box-K-1", "pause dat-box-K-1", "run",
-            "inspect -f {{.State.Status}} dat-t5-freeze-j1", "unpause dat-box-K-1",
-        ]);
+        let (docker, log) = fake_docker(tmp.path(), &ours(tmp.path()), "running");
+        run_fake(&docker, FAST, &wt, &job_dir).await.unwrap();
+        assert_eq!(calls(&log), ["image inspect dat/agent-base".to_string(), box_inspect(), "pause dat-box-K-1".into(),
+            "rm -f dat-t5-freeze-j1".into(), "run".into(), "unpause dat-box-K-1".into()]);
 
         // The box swaps a workspace path for a symlink just before it is frozen: the check,
         // which runs after the pause, sees it; the box is unpaused on the error path too.
         std::fs::remove_file(&log).unwrap();
-        let swap = format!("rmdir '{0}' && ln -s / '{0}'", wt.join("ro").display());
-        let (docker, log) = fake_docker(tmp.path(), "true false", &swap);
-        let e = run_with_docker(&docker, &job, "{}", "p", |_, _| {}).await.unwrap_err();
+        std::fs::write(tmp.path().join("on_pause"), format!("rmdir '{0}' && ln -s / '{0}'", wt.join("ro").display())).unwrap();
+        let e = run_fake(&docker, FAST, &wt, &job_dir).await.unwrap_err();
         assert!(e.to_string().contains("is a symlink"), "{e}");
-        assert_eq!(calls(&log), ["inspect -f {{.State.Running}} {{.State.Paused}} dat-box-K-1", "pause dat-box-K-1", "unpause dat-box-K-1"]);
+        assert_eq!(calls(&log), ["image inspect dat/agent-base".to_string(), box_inspect(), "pause dat-box-K-1".into(), "unpause dat-box-K-1".into()]);
     }
 
     #[tokio::test]
-    async fn without_a_running_box_nothing_is_paused() {
+    async fn only_this_roots_running_box_is_paused() {
         let tmp = tempfile::tempdir().unwrap();
         let (wt, job_dir) = fake_root(tmp.path());
-        let a = agent("rw", &["ro"], &[]);
-        let token = ("CLAUDE_CODE_OAUTH_TOKEN".to_string(), "v".to_string());
-        let job = Job { id: "t5-freeze-j1", agent: &a, worktree: Some(&wt), job_dir: &job_dir,
-            token: &token, model_override: None, proxy_key: "k1", refs: &[] };
-        for state in ["false false", "true true"] {
-            let (docker, log) = fake_docker(tmp.path(), state, "true");
-            run_with_docker(&docker, &job, "{}", "p", |_, _| {}).await.unwrap();
-            assert_eq!(calls(&log), ["inspect -f {{.State.Running}} {{.State.Paused}} dat-box-K-1", "run",
-                "inspect -f {{.State.Status}} dat-t5-freeze-j1"], "box {state}");
+        let root = tmp.path().display();
+        for state in [format!("false false {root}"), format!("true true {root}"), "true false /another/root".into(), "true false <no value>".into()] {
+            let (docker, log) = fake_docker(tmp.path(), &state, "running");
+            run_fake(&docker, FAST, &wt, &job_dir).await.unwrap();
+            assert_eq!(calls(&log), ["image inspect dat/agent-base".to_string(), box_inspect(), "rm -f dat-t5-freeze-j1".into(), "run".into()],
+                "box {state}");
             std::fs::remove_file(&log).unwrap();
         }
     }
 
-    #[test]
-    fn a_dropped_freeze_unpauses() {
+    #[tokio::test]
+    async fn a_missing_image_is_pulled_before_the_box_is_frozen() {
         let tmp = tempfile::tempdir().unwrap();
-        let (docker, log) = fake_docker(tmp.path(), "true false", "true");
-        drop(BoxFreeze { docker, paused: Some("dat-box-K-1".into()) });
+        let (wt, job_dir) = fake_root(tmp.path());
+        let (docker, log) = fake_docker(tmp.path(), &ours(tmp.path()), "running");
+        std::fs::remove_file(tmp.path().join("image_present")).unwrap();
+        run_fake(&docker, FAST, &wt, &job_dir).await.unwrap();
+        assert_eq!(calls(&log)[..4], ["image inspect dat/agent-base".to_string(), "pull dat/agent-base".into(), box_inspect(), "pause dat-box-K-1".into()]);
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_never_starts_is_removed_before_the_box_thaws() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (wt, job_dir) = fake_root(tmp.path());
+        let (docker, log) = fake_docker(tmp.path(), &ours(tmp.path()), "created");
+        let limits = FreezeLimits { start: std::time::Duration::from_millis(500), ..FAST };
+        let e = run_fake(&docker, limits, &wt, &job_dir).await.unwrap_err();
+        assert!(e.to_string().contains("did not start within") && e.to_string().contains("kept frozen until it was removed"), "{e}");
+        assert_eq!(calls(&log)[2..], ["pause dat-box-K-1", "rm -f dat-t5-freeze-j1", "run", "rm -f dat-t5-freeze-j1",
+            "rm -f dat-t5-freeze-j1", "unpause dat-box-K-1"], "the container goes (twice) before the box thaws");
+    }
+
+    #[tokio::test]
+    async fn a_cancel_while_the_agent_starts_removes_it_before_the_box_thaws() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (wt, job_dir) = fake_root(tmp.path());
+        let (docker, log) = fake_docker(tmp.path(), &ours(tmp.path()), "created");
+        let r = tokio::time::timeout(std::time::Duration::from_millis(800), run_fake(&docker, FAST, &wt, &job_dir)).await;
+        assert!(r.is_err(), "cancelled while waiting for the start");
+        assert_eq!(calls(&log)[2..], ["pause dat-box-K-1", "rm -f dat-t5-freeze-j1", "run", "rm -f dat-t5-freeze-j1",
+            "rm -f dat-t5-freeze-j1", "unpause dat-box-K-1"]);
+    }
+
+    #[tokio::test]
+    async fn a_cancel_in_the_middle_of_the_pause_still_unpauses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (wt, job_dir) = fake_root(tmp.path());
+        let (docker, log) = fake_docker(tmp.path(), &ours(tmp.path()), "running");
+        std::fs::write(tmp.path().join("on_pause"), "exec sleep 60").unwrap();
+        let r = tokio::time::timeout(std::time::Duration::from_millis(500), run_fake(&docker, FAST, &wt, &job_dir)).await;
+        assert!(r.is_err());
+        assert_eq!(calls(&log)[2..], ["pause dat-box-K-1", "unpause dat-box-K-1"]);
+    }
+
+    #[tokio::test]
+    async fn hung_docker_calls_fail_the_job_and_the_box_still_thaws() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (wt, job_dir) = fake_root(tmp.path());
+        let short = FreezeLimits { call: std::time::Duration::from_millis(300), ..FAST };
+        // A hung pause: the job fails, and the guard (armed before the pause) unpauses.
+        let (docker, log) = fake_docker(tmp.path(), &ours(tmp.path()), "running");
+        std::fs::write(tmp.path().join("on_pause"), "exec sleep 60").unwrap();
+        let t = std::time::Instant::now();
+        let e = run_fake(&docker, short, &wt, &job_dir).await.unwrap_err();
+        assert!(e.to_string().contains("timed out"), "{e}");
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(calls(&log)[2..], ["pause dat-box-K-1", "unpause dat-box-K-1"]);
+        // A hung inspect: nothing was paused.
+        std::fs::remove_file(&log).unwrap();
+        std::fs::write(tmp.path().join("box_state"), "HANG").unwrap();
+        let e = run_fake(&docker, short, &wt, &job_dir).await.unwrap_err();
+        assert!(e.to_string().contains("timed out"), "{e}");
+        assert_eq!(calls(&log), ["image inspect dat/agent-base".to_string(), box_inspect()]);
+    }
+
+    #[tokio::test]
+    async fn a_pause_that_failed_but_froze_the_box_is_undone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (wt, job_dir) = fake_root(tmp.path());
+        let (docker, log) = fake_docker(tmp.path(), &ours(tmp.path()), "running");
+        std::fs::write(tmp.path().join("on_pause"), format!("echo 'true true {}' > \"$d/box_state\"; exit 1", tmp.path().display())).unwrap();
+        run_fake(&docker, FAST, &wt, &job_dir).await.unwrap();
+        assert_eq!(calls(&log).last().unwrap(), "unpause dat-box-K-1");
+        // A running box that won't pause stops the job (and gets a harmless unpause).
+        std::fs::remove_file(&log).unwrap();
+        std::fs::write(tmp.path().join("box_state"), ours(tmp.path())).unwrap();
+        std::fs::write(tmp.path().join("on_pause"), "exit 1").unwrap();
+        let e = run_fake(&docker, FAST, &wt, &job_dir).await.unwrap_err();
+        assert!(e.to_string().contains("docker pause dat-box-K-1 failed"), "{e}");
+        assert!(!calls(&log).contains(&"run".to_string()));
+    }
+
+    #[test]
+    fn a_dropped_freeze_unpauses_and_a_hung_unpause_is_killed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (docker, log) = fake_docker(tmp.path(), "", "running");
+        drop(BoxFreeze { docker: docker.clone(), paused: Some("dat-box-K-1".into()), unpause_limit: FAST.unpause });
         assert_eq!(calls(&log), ["unpause dat-box-K-1"]);
+        std::fs::write(tmp.path().join("on_unpause"), "exec sleep 60").unwrap();
+        let t = std::time::Instant::now();
+        drop(BoxFreeze { docker, paused: Some("dat-box-K-1".into()), unpause_limit: std::time::Duration::from_millis(300) });
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "a hung unpause doesn't hold the thread");
     }
 
     #[tokio::test]
