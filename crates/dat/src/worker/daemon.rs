@@ -86,8 +86,16 @@ pub(crate) struct Tunnel {
 /// silence limit.
 const TUNNEL_STALL: Duration = Duration::from_millis(if cfg!(test) { 1_000 } else { 15_000 });
 
-/// How long `box_files` waits for each chunk before the shipment fails.
+/// How long `box_files` waits for each chunk, and for a free shipment slot, before it fails.
 const FILES_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
+/// A shipment's whole transfer, from its first chunk, and its wait for the key's turn: 8 MiB
+/// takes seconds on a LAN, so a laptop that trickles can't hold its buffer for long.
+const FILES_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 120 });
+/// `box_files` shipments buffered at once on this worker, all laptops together: each holds at
+/// most `files::MAX_TOTAL_BYTES` (8 MiB), so 32 MiB in all.
+const FILES_AT_ONCE: usize = 4;
+/// Staged files of a key with no box, untouched this long, go at the next reap.
+const STAGED_STALE: Duration = Duration::from_secs(3600);
 
 /// The laptop's `git_protocol` is ignored, if sent: the tunnel speaks protocol v0 (see `tunnel`).
 #[derive(Deserialize)]
@@ -133,6 +141,11 @@ pub struct Daemon {
     turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Held while a job dir's `.owner` is checked and written.
     jobs_lock: Mutex<()>,
+    /// `FILES_AT_ONCE` permits: one per `box_files` shipment, from asking for its bytes until
+    /// they are staged (or dropped).
+    files_slots: Arc<Semaphore>,
+    /// Key → held while its staged files are written or removed (`staging_lock`).
+    staging: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// The `docker` this daemon cleans up and thaws this root's boxes with. `None` in
     /// in-process tests: they must not touch the host's real containers.
     host_docker: Option<String>,
@@ -204,6 +217,7 @@ async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: Path
         sessions: Mutex::new(HashMap::new()), next_session: AtomicU64::new(1),
         worktrees, owners_lock: tokio::sync::Mutex::new(()), turns: Mutex::new(HashMap::new()),
         jobs_lock: Mutex::new(()), host_docker,
+        files_slots: Arc::new(Semaphore::new(FILES_AT_ONCE)), staging: Mutex::new(HashMap::new()),
     });
     let d = daemon.clone();
     let accept = tokio::spawn(async move {
@@ -671,6 +685,41 @@ impl Daemon {
         lock.lock_owned().await
     }
 
+    /// `key`'s staged files are written (`box_files`, which holds the key's turn too) or removed
+    /// (teardown, forget, reap) under this lock, so a removal never lands before a racing
+    /// shipment's rename. Removals don't take the turn: that would wait behind a running job.
+    async fn staging_lock(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = self.staging.lock().unwrap().entry(key.to_string()).or_default().clone();
+        lock.lock_owned().await
+    }
+
+    /// Drops `key`'s staged files (spec §6.1: they go with the box).
+    async fn drop_staged(&self, key: &str) {
+        let _staging = self.staging_lock(key).await;
+        super::files::remove_staged(&self.root, key);
+    }
+
+    /// Staged files no box was made from: keys this reap doesn't keep, without a box dir,
+    /// untouched for `STAGED_STALE` (a shipment the gate then refused, or a run that ended).
+    async fn drop_stale_staged(&self, keep: &[String]) {
+        let stale = |key: &str| {
+            let dir = self.root.join("data/worker/files").join(key);
+            let old = std::fs::symlink_metadata(&dir).and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().is_ok_and(|age| age >= STAGED_STALE));
+            old && !self.root.join("data/boxes").join(key).exists()
+        };
+        let keys: Vec<String> = std::fs::read_dir(self.root.join("data/worker/files")).into_iter().flatten().flatten()
+            .filter_map(|e| e.file_name().to_str().map(String::from))
+            .filter(|k| crate::stack::valid_key(k) && !keep.contains(k))
+            .collect();
+        for key in keys {
+            let _staging = self.staging_lock(&key).await;
+            if stale(&key) {
+                super::files::remove_staged(&self.root, &key);
+            }
+        }
+    }
+
     fn owners_dir(&self) -> PathBuf {
         self.root.join("data/worker/owners")
     }
@@ -805,11 +854,11 @@ impl Daemon {
                 // The box's `files:` go with it (spec §6.1); the next box gets a new shipment.
                 match op.as_str() {
                     "forget" => {
-                        super::files::remove_staged(&self.root, &k.key);
+                        self.drop_staged(&k.key).await;
                         self.release(&k.key, &owner.client, true).await
                     }
                     "teardown" => {
-                        super::files::remove_staged(&self.root, &k.key);
+                        self.drop_staged(&k.key).await;
                         self.release(&k.key, &owner.client, false).await
                     }
                     _ => {}
@@ -819,17 +868,22 @@ impl Daemon {
             "reap" => {
                 let r: ReapArgs = args(&op, a)?;
                 thaw(&self.host_docker, &self.root).await;
-                let _one = self.owners_lock.lock().await;
+                let one = self.owners_lock.lock().await;
                 // Only this laptop's boxes go: every box another client started stays.
                 let mut keep = r.keep;
                 keep.extend(self.owners().into_iter().filter(|(_, c)| c != &owner.client).map(|(k, _)| k));
                 keep.sort();
                 keep.dedup();
-                let reaped = exec.reap(keep).await?;
-                for k in reaped.removed.iter().filter(|k| crate::stack::valid_key(k)) {
-                    super::files::remove_staged(&self.root, k);
+                let reaped = exec.reap(keep.clone()).await?;
+                let removed: Vec<&String> = reaped.removed.iter().filter(|k| crate::stack::valid_key(k)).collect();
+                for k in &removed {
                     self.release_locked(k, &owner.client, false);
                 }
+                drop(one); // staging locks are taken without it: no claim waits on them
+                for k in removed {
+                    self.drop_staged(k).await;
+                }
+                self.drop_stale_staged(&keep).await;
                 serde_json::to_value(reaped)?
             }
             "sync_code" => self.sync(&id, args(&op, a)?, owner.id).await?,
@@ -1017,6 +1071,9 @@ impl Daemon {
         super::files::check_manifest(&a.files)?;
         ensure!(super::ops::valid_id(id), "invalid tunnel id {id:?}");
         self.claim(&a.key, &owner.client).await?;
+        // A slot before any byte is asked for: at most `FILES_AT_ONCE` buffers on this worker.
+        let slot = tokio::time::timeout(FILES_WAIT, self.files_slots.clone().acquire_owned()).await
+            .map_err(|_| anyhow!("box files: {FILES_AT_ONCE} shipments at once already on this worker for {} s; try again later", FILES_WAIT.as_secs()))??;
         let total: u64 = a.files.iter().map(|f| f.size).sum();
         let (tx, mut rx) = mpsc::channel(super::remote::TUNNEL_CAP);
         let cleanup = TunnelCleanup { daemon: self, id: id.to_string() };
@@ -1032,21 +1089,37 @@ impl Daemon {
         self.emit(id, json!({"files": "send"}))?;
         // Grows with what arrives, never with what was declared; at most `total` bytes.
         let mut data = Vec::new();
+        // Set by the first chunk: the whole transfer has `FILES_DEADLINE`, each chunk `FILES_WAIT`.
+        let mut deadline: Option<tokio::time::Instant> = None;
         loop {
-            match tokio::time::timeout(FILES_WAIT, rx.recv()).await {
+            let wait = deadline.map_or(FILES_WAIT, |d| d.saturating_duration_since(tokio::time::Instant::now()).min(FILES_WAIT));
+            match tokio::time::timeout(wait, rx.recv()).await {
+                Err(_) if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) => {
+                    bail!("box files: only {} of {total} bytes arrived within {} s", data.len(), FILES_DEADLINE.as_secs())
+                }
                 Err(_) => bail!("box files: nothing arrived for {} s", FILES_WAIT.as_secs()),
                 Ok(None) => bail!("box files: the shipment stopped after {} of {total} bytes", data.len()),
                 Ok(Some(None)) => break,
                 Ok(Some(Some(bytes))) => {
+                    deadline.get_or_insert_with(|| tokio::time::Instant::now() + FILES_DEADLINE);
                     ensure!((data.len() + bytes.len()) as u64 <= total, "box files: more than the manifest's {total} bytes");
                     data.extend_from_slice(&bytes);
                 }
             }
         }
         drop(cleanup); // every byte is here: later chunks find the tunnel gone
-        let _turn = self.turn(&a.key).await;
-        super::files::stage(&self.root, &a.key, &a.files, &data)?;
-        Ok(json!({"files": a.files.len(), "bytes": total}))
+        let turn = tokio::time::timeout(FILES_DEADLINE, self.turn(&a.key)).await
+            .map_err(|_| anyhow!("box files: {} stayed busy with a gate or job for {} s", a.key, FILES_DEADLINE.as_secs()))?;
+        let staging = self.staging_lock(&a.key).await;
+        let (root, key, n) = (self.root.clone(), a.key.clone(), a.files.len());
+        let files = a.files;
+        // Disk work off the runtime. The locks and the slot go with it: they are held until it
+        // is done, even if this op is cancelled meanwhile.
+        tokio::task::spawn_blocking(move || {
+            let _held = (turn, staging, slot);
+            super::files::stage(&root, &key, &files, &data)
+        }).await??;
+        Ok(json!({"files": n, "bytes": total}))
     }
 
     /// Stored events from `from`, then live ones, then the result.
@@ -1121,7 +1194,7 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::worker::testing::{fake_job, Client, FakeExecutor};
+    use crate::worker::testing::{fake_job, files_under, Client, FakeExecutor};
 
     async fn up(root: &Path) -> Handle {
         spawn(root, "test-worker", Arc::new(FakeExecutor), PathBuf::from("/nonexistent/dat")).await.unwrap()
@@ -1841,15 +1914,6 @@ exit 0
         }
     }
 
-    fn files_under(dir: &Path) -> Vec<PathBuf> {
-        let mut out = vec![];
-        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            let p = e.path();
-            if p.is_dir() { out.extend(files_under(&p)); } else { out.push(p); }
-        }
-        out
-    }
-
     #[tokio::test]
     async fn box_files_are_capped_as_chunks_arrive_and_fed_by_their_session_only() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1901,6 +1965,151 @@ exit 0
         drop(turn);
         assert_eq!(c.follow_to_end("h1").await.1.unwrap(), json!({"files": 1, "bytes": 3}));
         assert!(tmp.path().join("data/worker/files/K-1/0").is_file());
+        // A key that stays busy: the shipment gives up after its deadline, its buffer with it.
+        let turn = d.daemon.turn("K-1").await;
+        files_asked(&mut c, "h2", json!([{"rel": ".env", "size": 3}])).await;
+        c.send(&Msg::chunk("h2", 0, b"B=2")).await;
+        c.send(&Msg::chunk_eof("h2", 1)).await;
+        let e = c.follow_to_end("h2").await.1.unwrap_err();
+        assert!(e.contains("stayed busy"), "{e}");
+        drop(turn);
+        assert_eq!(std::fs::read(tmp.path().join("data/worker/files/K-1/0")).unwrap(), b"A=1");
+        assert_eq!(d.daemon.files_slots.available_permits(), FILES_AT_ONCE, "every slot is back");
+    }
+
+    #[tokio::test]
+    async fn shipments_at_once_are_capped_worker_wide() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let mut c = Client::hello(&socket_path(tmp.path())).await;
+        // Four shipments in flight (any laptops'): a fifth waits for a slot, without asking for bytes.
+        let busy = d.daemon.files_slots.clone().acquire_many_owned(FILES_AT_ONCE as u32).await.unwrap();
+        c.send(&start("s1", "box_files", json!({"key": "K-1", "files": [{"rel": ".env", "size": 3}]}))).await;
+        c.send(&Msg::Follow { id: "s1".into(), from_seq: 0 }).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(d.daemon.ops.next_seq("s1").unwrap(), 0, "no bytes are asked for while every slot is taken");
+        drop(busy);
+        loop {
+            match c.recv().await {
+                Some(Msg::Event { data, .. }) if data == json!({"files": "send"}) => break,
+                Some(_) => {}
+                None => panic!("hung up"),
+            }
+        }
+        c.send(&Msg::chunk("s1", 0, b"A=1")).await;
+        c.send(&Msg::chunk_eof("s1", 1)).await;
+        assert!(c.follow_to_end("s1").await.1.is_ok());
+        // And one that never gets a slot fails after `FILES_WAIT`, saying why.
+        let busy = d.daemon.files_slots.clone().acquire_many_owned(FILES_AT_ONCE as u32).await.unwrap();
+        let t = std::time::Instant::now();
+        let e = c.run("s2", "box_files", json!({"key": "K-1", "files": [{"rel": ".env", "size": 3}]})).await.unwrap_err();
+        assert!(e.contains("4 shipments at once"), "{e}");
+        assert!(t.elapsed() >= FILES_WAIT);
+        drop(busy);
+        // Real shipments take slots: five at once, the fifth waits for one to end.
+        let mut ids = vec![];
+        for i in 0..FILES_AT_ONCE {
+            let id = format!("p{i}");
+            files_asked(&mut c, &id, json!([{"rel": ".env", "size": 3}])).await;
+            ids.push(id);
+        }
+        assert_eq!(d.daemon.files_slots.available_permits(), 0);
+        c.send(&start("p9", "box_files", json!({"key": "K-1", "files": [{"rel": ".env", "size": 3}]}))).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(d.daemon.ops.next_seq("p9").unwrap(), 0, "the fifth waits");
+        for id in &ids {
+            c.send(&Msg::chunk(id, 0, b"A=1")).await;
+            c.send(&Msg::chunk_eof(id, 1)).await;
+            assert!(c.follow_to_end(id).await.1.is_ok());
+        }
+        files_asked(&mut c, "p9", json!([{"rel": ".env", "size": 3}])).await;
+        c.send(&Msg::chunk("p9", 0, b"A=1")).await;
+        c.send(&Msg::chunk_eof("p9", 1)).await;
+        assert!(c.follow_to_end("p9").await.1.is_ok());
+        assert_eq!(d.daemon.files_slots.available_permits(), FILES_AT_ONCE);
+    }
+
+    #[tokio::test]
+    async fn a_trickling_shipment_fails_at_its_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let mut c = Client::hello(&socket_path(tmp.path())).await;
+        files_asked(&mut c, "t1", json!([{"rel": ".env", "size": 100}])).await;
+        let t = std::time::Instant::now();
+        // A byte every 400 ms: each well inside `FILES_WAIT`, the whole far past `FILES_DEADLINE`.
+        let mut seq = 0;
+        let r = loop {
+            c.send(&Msg::chunk("t1", seq, b"x")).await;
+            seq += 1;
+            if let Some(s) = d.daemon.ops.status("t1").unwrap().filter(|s| s.terminal()) {
+                break s;
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        };
+        assert_eq!(r, Status::Failed);
+        assert!(t.elapsed() >= FILES_DEADLINE && t.elapsed() < FILES_DEADLINE + FILES_WAIT, "{:?}", t.elapsed());
+        let e = c.follow_to_end("t1").await.1.unwrap_err();
+        assert!(e.contains("arrived within 2 s"), "{e}");
+        assert!(!tmp.path().join("data/worker/files/K-1").exists());
+        assert_eq!(d.daemon.files_slots.available_permits(), FILES_AT_ONCE, "its slot is back");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_connection_fails_its_shipment_and_a_retry_succeeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let sock = socket_path(tmp.path());
+        let mut c = Client::hello(&sock).await;
+        files_asked(&mut c, "d1", json!([{"rel": ".env", "size": 6}])).await;
+        c.send(&Msg::chunk("d1", 0, b"A=1")).await;
+        drop(c);
+        let mut status = None;
+        for _ in 0..100 {
+            status = d.daemon.ops.status("d1").unwrap().filter(|s| s.terminal());
+            if status.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(status, Some(Status::Failed));
+        let mut c = Client::hello(&sock).await;
+        c.send(&Msg::Follow { id: "d1".into(), from_seq: 0 }).await;
+        let e = c.follow_to_end("d1").await.1.unwrap_err();
+        assert!(e.contains("stopped after 3 of 6 bytes"), "{e}");
+        assert!(!tmp.path().join("data/worker/files/K-1").exists());
+        let incoming = tmp.path().join("data/worker/files-incoming");
+        assert!(!incoming.exists() || std::fs::read_dir(&incoming).unwrap().count() == 0, "nothing half-staged");
+        // The laptop's retry is a new op on a new connection.
+        files_asked(&mut c, "d2", json!([{"rel": ".env", "size": 6}])).await;
+        c.send(&Msg::chunk("d2", 0, b"A=1")).await;
+        c.send(&Msg::chunk("d2", 1, b"B=2")).await;
+        c.send(&Msg::chunk_eof("d2", 2)).await;
+        assert_eq!(c.follow_to_end("d2").await.1.unwrap(), json!({"files": 1, "bytes": 6}));
+        assert_eq!(std::fs::read(tmp.path().join("data/worker/files/K-1/0")).unwrap(), b"A=1B=2");
+        assert_eq!(d.daemon.files_slots.available_permits(), FILES_AT_ONCE);
+    }
+
+    #[tokio::test]
+    async fn reaps_drop_stale_staged_files_of_keys_without_a_box() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let mut c = Client::hello(&socket_path(tmp.path())).await;
+        let f = [crate::executor::ShippedFile { rel: ".env".into(), size: 3, src: PathBuf::new() }];
+        let staged = |k: &str| tmp.path().join("data/worker/files").join(k);
+        let age = |k: &str, secs: u64| {
+            let t = std::time::SystemTime::now() - Duration::from_secs(secs);
+            std::fs::File::open(staged(k)).unwrap().set_modified(t).unwrap();
+        };
+        for k in ["K-old", "K-new", "K-box"] {
+            crate::worker::files::stage(tmp.path(), k, &f, b"A=1").unwrap();
+        }
+        age("K-old", 2 * 3600);
+        age("K-box", 2 * 3600);
+        std::fs::create_dir_all(tmp.path().join("data/boxes/K-box")).unwrap();
+        c.run("r1", "reap", json!({"keep": []})).await.unwrap();
+        assert!(!staged("K-old").exists(), "an hour old, no box: gone");
+        assert!(staged("K-new").exists(), "a fresh shipment stays for its gate");
+        assert!(staged("K-box").exists(), "a box's files stay while it lives");
     }
 
     #[tokio::test]

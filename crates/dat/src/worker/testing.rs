@@ -264,6 +264,16 @@ impl Client {
     }
 }
 
+/// Every file below `dir`, for tests that grep what a root holds.
+pub(crate) fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut out = vec![];
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() { out.extend(files_under(&p)); } else { out.push(p); }
+    }
+    out
+}
+
 /// target/debug/dat. Unit tests run from target/debug/deps/dat-<hash>; cargo builds the binary
 /// beside it because the package has integration tests (crates/dat/tests/).
 pub(crate) fn test_dat_exe() -> PathBuf {

@@ -749,7 +749,7 @@ impl RemoteExecutor {
             }
             None => {
                 conn.kill();
-                bail!("worker {}: the connection dropped during {op}", self.name)
+                Err(Transient(format!("worker {}: the connection dropped during {op}", self.name)).into())
             }
         }
     }
@@ -886,16 +886,17 @@ impl RemoteExecutor {
         let mut last = None;
         for _ in 0..3 {
             let op = runner::random_key()?;
-            let mut sent = false;
+            // The attempt's chunk sender: it stops with its attempt, however that ends.
+            let mut sender = AbortOnDrop(None);
             let r = self.call_once(&op, "box_files", &args, |conn, ev| {
                 if let Some(e) = ev.get("tunnel_error") {
-                    bail!("worker {}: shipping files failed: {}", self.name, e["error"].as_str().unwrap_or_default());
+                    let why = e["error"].as_str().unwrap_or_default();
+                    return Err(Transient(format!("worker {}: the files tunnel failed: {why}", self.name)).into());
                 }
                 if ev["files"] == "send" {
-                    ensure!(!sent, "worker {}: asked for the files twice", self.name);
-                    sent = true;
+                    ensure!(sender.0.is_none(), "worker {}: asked for the files twice", self.name);
                     let (tx, id, data) = (conn.sender(), op.clone(), data.clone());
-                    tokio::spawn(async move {
+                    sender.0 = Some(tokio::spawn(async move {
                         let mut seq = 0;
                         for piece in data.chunks(FILES_CHUNK) {
                             if tx.send(Msg::chunk(&id, seq, piece)).await.is_err() {
@@ -904,13 +905,15 @@ impl RemoteExecutor {
                             seq += 1;
                         }
                         let _ = tx.send(Msg::chunk_eof(&id, seq)).await;
-                    });
+                    }).abort_handle());
                 }
                 Ok(())
             }).await;
+            drop(sender);
             match r {
                 Ok(_) => return Ok(()),
-                Err(e) if !crate::worker::settled_err(&e) => return Err(e),
+                // A refusal (caps, names, the key) or a lost worker: another attempt can't help.
+                Err(e) if e.downcast_ref::<Transient>().is_none() => return Err(e),
                 Err(e) => {
                     eprintln!("worker {}: shipping files failed, retrying: {e:#}", self.name);
                     last = Some(e);
@@ -934,6 +937,29 @@ impl RemoteExecutor {
         crate::git::fsck_connectivity(&spec.source, &sha)?;
         crate::git::update_ref(&spec.source, &format!("refs/dat/run/{}", spec.key), &sha)?;
         Ok(sha)
+    }
+}
+
+/// A connection or tunnel that broke during a `call_once` op: the op never got its verdict, and
+/// a new attempt (a new op) may succeed.
+#[derive(Debug)]
+pub(crate) struct Transient(pub String);
+
+impl std::fmt::Display for Transient {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Transient {}
+
+/// Aborts a task when dropped.
+struct AbortOnDrop(Option<tokio::task::AbortHandle>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(t) = &self.0 {
+            t.abort();
+        }
     }
 }
 
@@ -1148,7 +1174,7 @@ impl Executor for RemoteExecutor {
 mod tests {
     use super::*;
     use crate::worker::daemon::{self, socket_path};
-    use crate::worker::testing::{fake_job, FakeExecutor};
+    use crate::worker::testing::{fake_job, files_under, FakeExecutor};
     use dat_core::stream::Signal;
     use tokio::io::AsyncBufReadExt;
 
@@ -1972,15 +1998,6 @@ mod tests {
         assert!(exec.sync_code(&bad).await.is_err(), "wants are commit ids");
     }
 
-    fn files_under(dir: &Path) -> Vec<PathBuf> {
-        let mut out = vec![];
-        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            let p = e.path();
-            if p.is_dir() { out.extend(files_under(&p)); } else { out.push(p); }
-        }
-        out
-    }
-
     #[tokio::test]
     async fn files_ship_as_chunks_and_only_names_reach_the_op_store() {
         let (laptop, worker, _d, r) = pair().await;
@@ -2008,7 +2025,10 @@ mod tests {
         r.ship_files("K-4", &manifest[..1], Arc::new(b"DB_PASSWORD=hunter2-sekrit".to_vec())).await.unwrap();
         exec.forget("K-4").await.unwrap();
         assert!(!worker.path().join("data/worker/files/K-4").exists(), "a forgotten run's files go too");
+        let ops = || std::fs::read_dir(worker.path().join("data/worker/ops")).unwrap().count();
+        let before = ops();
         assert!(r.ship_files("K-2", &manifest, Arc::new(b"too short".to_vec())).await.is_err());
+        assert_eq!(ops(), before + 1, "a refusal is not retried");
         let mut long = b"DB_PASSWORD=hunter2-sekrit".to_vec();
         long.extend_from_slice(b"-and-more");
         assert!(r.ship_files("K-2", &manifest[..1], Arc::new(long)).await.is_err(), "nor more than the manifest");
