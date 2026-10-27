@@ -18,6 +18,7 @@ pub(crate) fn agent() -> Agent {
         subagents: false, role: "lead".into(), image: "dat/agent-base".into(), model: "haiku".into(),
         prompt: "p.md".into(), tools: vec![], workspace: Workspace { mode: "none".into(), ..Default::default() },
         egress: vec![], timeout_secs: 60, max_turns: 5, output_schema: "s.json".into(),
+        mcp: vec![], prefetch: None, mcp_max_calls: 30,
     }
 }
 

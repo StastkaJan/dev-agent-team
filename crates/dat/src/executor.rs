@@ -340,6 +340,7 @@ impl Executor for LocalExecutor {
                 model_override: None,
                 proxy_key: &spec.proxy_key,
                 refs: &spec.refs,
+                mcp: None,
             };
             runner::run_with(&job, &spec.schema, &spec.prompt, |line, signal| on_line(line, signal)).await
         })

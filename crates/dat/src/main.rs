@@ -9,6 +9,7 @@ mod executor;
 mod flow;
 mod gates;
 mod git;
+mod mcp;
 mod pool;
 mod profile;
 mod review;
@@ -695,6 +696,7 @@ async fn main() -> Result<()> {
                     model_override: model.as_deref(),
                     proxy_key: &runner::random_key()?,
                     refs: &[],
+                    mcp: None,
                 };
                 let out = runner::run(&job, |sig| pool::apply(&mut state, sig, db::now())).await?;
                 db::save_cred_state(&conn, &state)?;
