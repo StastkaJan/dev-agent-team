@@ -883,9 +883,13 @@ impl RemoteExecutor {
     }
 }
 
+/// A worker's box event, as a laptop event row: only a kind stack emits, since the row's
+/// kind is the worker's to choose (a forged `job_finished` would count as spend).
 fn forward_box(sink: &crate::stack::Sink, data: &Value) {
-    if let Some(kind) = data["box"].as_str() {
-        sink(kind, data["data"].clone());
+    match data["box"].as_str() {
+        Some(kind) if crate::stack::SINK_KINDS.contains(&kind) => sink(kind, data["data"].clone()),
+        Some(kind) => eprintln!("worker box event of unknown kind {:?} dropped", kind.chars().take(64).collect::<String>()),
+        None => {}
     }
 }
 
@@ -1089,6 +1093,20 @@ mod tests {
 
     fn fast() -> Timing {
         Timing { base: Duration::from_millis(50), max: Duration::from_millis(200), give_up: Duration::from_secs(10) }
+    }
+
+    #[test]
+    fn a_worker_can_only_send_box_event_kinds_stack_emits() {
+        let seen = Arc::new(Mutex::new(vec![]));
+        let s = seen.clone();
+        let sink: crate::stack::Sink = Arc::new(move |kind: &str, data: Value| s.lock().unwrap().push((kind.to_string(), data)));
+        for kind in ["box_up", "job_finished", "box_failed", "", "box_down2"] {
+            forward_box(&sink, &json!({"box": kind, "data": {"k": kind}}));
+        }
+        forward_box(&sink, &json!({"line": "x"}));
+        let kinds: Vec<String> = seen.lock().unwrap().iter().map(|(k, _)| k.clone()).collect();
+        assert_eq!(kinds, ["box_up", "box_failed"]);
+        assert_eq!(seen.lock().unwrap()[1].1, json!({"k": "box_failed"}));
     }
 
     async fn pair() -> (tempfile::TempDir, tempfile::TempDir, daemon::Handle, RemoteExecutor) {

@@ -491,6 +491,10 @@ const COPY_CONFIG: &str = "mkdir -p /root/.docker && cp /dat/docker-config.json 
 
 pub type Sink =std::sync::Arc<dyn Fn(&str, Value) + Send + Sync>;
 
+/// Every kind this module sends a `Sink`. A worker's box events become laptop event rows, so
+/// the laptop takes only these from it (`remote::forward_box`).
+pub const SINK_KINDS: [&str; 4] = ["box_up", "box_failed", "box_waiting", "box_sweep_incomplete"];
+
 #[cfg(test)]
 pub fn noop_sink() -> Sink {
     std::sync::Arc::new(|_, _| {})
@@ -1461,6 +1465,21 @@ mod tests {
 
     fn compose_repo() -> Repo {
         serde_yaml::from_str("vcs: local\negress: [repo.packagist.org]\nstack: {compose: docker-compose.yml, service: app, user: '1000', workdir: /var/docker/backend, cpus: 8}").unwrap()
+    }
+
+    #[test]
+    fn sink_kinds_lists_every_kind_this_module_emits() {
+        let src = include_str!("stack.rs");
+        let mut found = vec![];
+        for pat in ["sink)(\"", "sink(\""] {
+            for rest in src.split(pat).skip(1) {
+                found.push(rest.split('"').next().unwrap());
+            }
+        }
+        assert!(found.len() >= SINK_KINDS.len(), "{found:?}");
+        for k in found {
+            assert!(SINK_KINDS.contains(&k), "{k} is emitted but not in SINK_KINDS: a worker's {k} would be dropped");
+        }
     }
 
     #[test]
