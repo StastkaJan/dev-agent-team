@@ -472,7 +472,7 @@ async fn main() -> Result<()> {
             };
             let worktree = worktree.map(std::fs::canonicalize).transpose()?;
             let creds = config::load_credentials(&root)?;
-            let job_id = format!("{role}-{}", db::now());
+            let job_id = format!("{role}-{}-{}", db::now(), &runner::random_key()?[..8]);
             let job_dir = runner::job_dir(&root, &job_id, &input)?;
             let team = team.as_deref();
             runner::ensure_network(&root)?;

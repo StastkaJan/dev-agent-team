@@ -113,6 +113,14 @@ pub async fn spawn(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: 
     std::fs::create_dir_all(&given)?;
     let worktrees = vec![given.clone(), std::fs::canonicalize(&given)?];
     let restarted = ops.fail_running()?;
+    // A box the old daemon froze when it died. Not in unit tests: they must not touch the
+    // host's real boxes (unlabelled ones count as every root's).
+    if !cfg!(test) {
+        let r = root.to_path_buf();
+        for b in tokio::task::spawn_blocking(move || crate::runner::thaw_stranded(&r)).await? {
+            eprintln!("worker daemon: thawed {b}: it was left frozen");
+        }
+    }
     let sock = socket_path(root);
     let _ = std::fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock).with_context(|| format!("listen on {}", sock.display()))?;

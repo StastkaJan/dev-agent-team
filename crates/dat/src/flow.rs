@@ -1171,6 +1171,16 @@ impl App {
         }
     }
 
+    /// Unpauses this root's boxes a crashed dat or a late `docker pause` left frozen
+    /// (`runner::thaw_stranded`); a frozen box would otherwise be reused as if it ran.
+    async fn thaw_stranded_boxes(&self) {
+        let root = self.root.clone();
+        match tokio::task::spawn_blocking(move || crate::runner::thaw_stranded(&root)).await {
+            Ok(thawed) => for b in thawed { eprintln!("thawed {b}: it was left frozen"); },
+            Err(e) => eprintln!("thaw of frozen boxes: {e}"),
+        }
+    }
+
     /// After a crash/kill: jobs that were running are gone, their partial work
     /// too (HEAD is always the last finished job, §8.3). States re-run.
     fn recover(&self) -> Result<()> {
@@ -1202,6 +1212,7 @@ impl App {
         if self.reaping.swap(true, Ordering::SeqCst) { return; }
         // Cleared on drop, so a panic in a pass can't switch the reaper off for good.
         let _pass = ClearOnDrop(&self.reaping);
+        self.thaw_stranded_boxes().await;
         let keep: Result<HashSet<String>> = self.db(|c| {
             let mut s = c.prepare("SELECT key, state FROM issues WHERE state != 'DONE'")?;
             let rows = s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
@@ -1225,6 +1236,8 @@ impl App {
     }
 
     pub async fn serve(self: Arc<Self>) -> Result<()> {
+        // Before the sweep, which only sees running (not paused) boxes.
+        self.thaw_stranded_boxes().await;
         if self.profile.features().coding || self.profile.features().reviews {
             self.sweep_surviving_boxes().await;
             self.recover()?;

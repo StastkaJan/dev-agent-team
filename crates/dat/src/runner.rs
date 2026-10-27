@@ -302,6 +302,72 @@ pub(crate) fn docker_call_sync(docker: &str, args: &[&str], limit: std::time::Du
     }
 }
 
+/// `docker_call_sync` with the exit status and stdout; `None` when docker didn't start or was
+/// killed at `limit`.
+fn docker_output_sync(docker: &str, args: &[&str], limit: std::time::Duration) -> Option<(std::process::ExitStatus, String)> {
+    let mut c = std::process::Command::new(docker).args(args)
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut stdout = c.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = std::io::Read::read_to_string(&mut stdout, &mut s);
+        s
+    });
+    let until = std::time::Instant::now() + limit;
+    let status = loop {
+        match c.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if std::time::Instant::now() < until => std::thread::sleep(std::time::Duration::from_millis(10)),
+            _ => {
+                let _ = c.kill();
+                let _ = c.wait();
+                break None;
+            }
+        }
+    };
+    let out = reader.join().unwrap_or_default();
+    Some((status?, out))
+}
+
+/// Boxes a `BoxFreeze` of this process holds paused (armed before the pause, cleared once the
+/// unpause ran, whatever it answered). `thaw_stranded` leaves these alone.
+pub(crate) static ACTIVE_FREEZES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// A `dat.root` label value is `root`'s: equal, or none (a box from before the label, when
+/// there was only one root). `<no value>` is what `index` prints for a missing label.
+fn root_label_is(label: &str, root: &str) -> bool {
+    matches!(label.trim(), "" | "<no value>") || label.trim() == root
+}
+
+/// Unpauses this root's paused boxes that no freeze of this process holds: frozen by a dat
+/// that crashed or was killed mid-freeze, or by a `docker pause` the daemon handled after its
+/// freeze had already given up and unpaused. Returns the boxes it thawed. Sync, each docker
+/// call bounded.
+pub fn thaw_stranded(root: &Path) -> Vec<String> {
+    thaw_stranded_with("docker", root, FREEZE.call)
+}
+
+pub(crate) fn thaw_stranded_with(docker: &str, root: &Path, limit: std::time::Duration) -> Vec<String> {
+    let root = root.display().to_string();
+    let Some((st, out)) = docker_output_sync(docker, &["ps", "--filter", "label=dat.box", "--filter", "status=paused",
+        "--format", "{{.Names}} {{.Label \"dat.root\"}}"], limit) else { return vec![] };
+    if !st.success() {
+        return vec![];
+    }
+    let mut thawed = vec![];
+    for line in out.lines() {
+        let (name, label) = line.split_once(' ').unwrap_or((line, ""));
+        if !name.starts_with("dat-box-") || !root_label_is(label, &root) || ACTIVE_FREEZES.lock().unwrap().contains(name) {
+            continue;
+        }
+        if docker_output_sync(docker, &["unpause", name], limit).is_some_and(|(st, _)| st.success()) {
+            thawed.push(name.to_string());
+        }
+    }
+    thawed
+}
+
 struct BoxState {
     running: bool,
     paused: bool,
@@ -319,10 +385,7 @@ async fn box_state(docker: &str, name: &str, root: &str, limit: std::time::Durat
     let mut it = text.trim().splitn(3, ' ');
     let (running, paused) = (it.next() == Some("true"), it.next() == Some("true"));
     // No label: the box predates it, when there was only one root, so it is this root's.
-    let ours = match it.next().map(str::trim).unwrap_or_default() {
-        "" | "<no value>" => true,
-        label => label == root,
-    };
+    let ours = root_label_is(it.next().unwrap_or_default(), root);
     Ok(Some(BoxState { running, paused, ours }))
 }
 
@@ -363,19 +426,29 @@ impl BoxFreeze {
         // Armed first: a cancel or timeout in the middle of the pause still unpauses (an
         // unpause of a box that isn't paused is harmless).
         f.paused = Some(name.into());
+        ACTIVE_FREEZES.lock().unwrap().insert(name.into());
         if !docker_call(docker, &["pause", name], limits.call).await?.status.success() {
             match box_state(docker, name, root, limits.call).await? {
                 Some(s) if s.paused => {} // frozen all the same
                 Some(s) if s.running => anyhow::bail!("docker pause {name} failed: the run's box can't be frozen while the agent starts"),
-                _ => f.paused = None, // gone
+                _ => f.disarm(), // gone
             }
         }
         Ok(f)
     }
 
+    fn disarm(&mut self) {
+        if let Some(name) = self.paused.take() {
+            ACTIVE_FREEZES.lock().unwrap().remove(&name);
+        }
+    }
+
+    /// Unpauses, then drops the box from `ACTIVE_FREEZES` even if docker answered "not
+    /// paused": a pause the daemon handles after this is thawed by the next `thaw_stranded`.
     pub(crate) fn unpause(&mut self) {
         if let Some(name) = self.paused.take() {
             docker_call_sync(&self.docker, &["unpause", &name], self.unpause_limit);
+            ACTIVE_FREEZES.lock().unwrap().remove(&name);
         }
     }
 }
@@ -951,7 +1024,7 @@ mod tests {
 
     /// A fake `docker` in `dir`, configured by files next to it: `box_state` (inspect of the
     /// box; `HANG` hangs), `agent_state` (`running`, or `created`: `run` then waits for `rm -f`),
-    /// `image_present`, `on_pause` / `on_unpause` (sourced). It logs every call to `docker.log`,
+    /// `image_present`, `ps_out` (what `ps` prints), `on_pause` / `on_unpause` (sourced). It logs every call to `docker.log`,
     /// except the agent container's status polls. The script is the same for every test; its
     /// first run is retried while another test's fork still holds it open (ETXTBSY).
     fn fake_docker(dir: &Path, box_state: &str, agent_state: &str) -> (String, PathBuf) {
@@ -969,6 +1042,7 @@ echo "$*" >> "$log"
 case "$1" in
   image) [ -e "$d/image_present" ] || exit 1;;
   pull) touch "$d/image_present";;
+  ps) [ -e "$d/ps_out" ] && cat "$d/ps_out";;
   pause) [ -e "$d/on_pause" ] && . "$d/on_pause";;
   unpause) [ -e "$d/on_unpause" ] && . "$d/on_unpause";;
   rm) grep -q '^run ' "$log" && touch "$d/removed";;
@@ -1174,6 +1248,34 @@ exit 0
         let t = std::time::Instant::now();
         drop(BoxFreeze { docker, paused: Some("dat-box-K-1".into()), unpause_limit: std::time::Duration::from_millis(300) });
         assert!(t.elapsed() < std::time::Duration::from_secs(5), "a hung unpause doesn't hold the thread");
+    }
+
+    #[test]
+    fn stranded_boxes_of_this_root_are_thawed_unless_a_freeze_holds_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (docker, log) = fake_docker(tmp.path(), "", "running");
+        let root = tmp.path().display().to_string();
+        std::fs::write(tmp.path().join("ps_out"), format!(
+            "dat-box-T5-THAW-A {root}\ndat-box-T5-THAW-B {root}\ndat-box-T5-THAW-C /another/root\ndat-box-T5-THAW-D \ndat-box-T5-THAW-E <no value>\n")).unwrap();
+        ACTIVE_FREEZES.lock().unwrap().insert("dat-box-T5-THAW-B".into());
+        let thawed = thaw_stranded_with(&docker, tmp.path(), FAST.call);
+        ACTIVE_FREEZES.lock().unwrap().remove("dat-box-T5-THAW-B");
+        assert_eq!(thawed, ["dat-box-T5-THAW-A", "dat-box-T5-THAW-D", "dat-box-T5-THAW-E"]);
+        let unpauses: Vec<_> = calls(&log).into_iter().filter(|c| c.starts_with("unpause")).collect();
+        assert_eq!(unpauses, ["unpause dat-box-T5-THAW-A", "unpause dat-box-T5-THAW-D", "unpause dat-box-T5-THAW-E"]);
+        assert!(calls(&log)[0].starts_with("ps --filter label=dat.box --filter status=paused"), "{:?}", calls(&log));
+    }
+
+    #[tokio::test]
+    async fn a_freeze_whose_unpause_finds_the_box_not_paused_is_no_longer_active() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (docker, log) = fake_docker(tmp.path(), &ours(tmp.path()), "running");
+        std::fs::write(tmp.path().join("on_unpause"), "echo 'Error: container is not paused' >&2; exit 1").unwrap();
+        let f = BoxFreeze::pause(&docker, "dat-box-T5-NP", &tmp.path().display().to_string(), FAST).await.unwrap();
+        assert!(ACTIVE_FREEZES.lock().unwrap().contains("dat-box-T5-NP"));
+        drop(f);
+        assert!(calls(&log).contains(&"unpause dat-box-T5-NP".to_string()));
+        assert!(!ACTIVE_FREEZES.lock().unwrap().contains("dat-box-T5-NP"), "a late pause is left to the next reap");
     }
 
     #[tokio::test]
