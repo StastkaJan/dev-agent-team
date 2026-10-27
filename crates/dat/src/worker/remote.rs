@@ -15,7 +15,7 @@ use dat_core::stream::parse_line;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -39,8 +39,6 @@ pub const TUNNEL_CAP: usize = 64;
 const TUNNEL_BYTES_MAX: usize = if cfg!(test) { 1 << 20 } else { 64 << 20 };
 /// Follows at once per connection, below the daemon's `MAX_FOLLOWS` (64).
 const FOLLOWS: usize = 48;
-/// Connections within `Timing::give_up`: past this the link is flapping and the worker is lost.
-const MAX_CONNECTS: usize = 30;
 
 type BoxRead = Box<dyn AsyncRead + Send + Unpin>;
 type BoxWrite = Box<dyn AsyncWrite + Send + Unpin>;
@@ -103,7 +101,8 @@ impl Fwd {
 /// One connection to a worker daemon; dead for good once any of its tasks ends.
 pub struct Conn {
     tx: mpsc::Sender<Msg>,
-    subs: Mutex<HashMap<String, mpsc::UnboundedSender<Msg>>>,
+    /// Op id → its followers: a call, and a cancel waiting for the op to end.
+    subs: Mutex<HashMap<String, Vec<mpsc::UnboundedSender<Msg>>>>,
     starts: Mutex<HashMap<String, oneshot::Sender<Msg>>>,
     /// Tunnel id → the local end's input (`None` closes it).
     pub(crate) tunnels: Mutex<HashMap<String, mpsc::Sender<Option<Vec<u8>>>>>,
@@ -208,9 +207,8 @@ impl Conn {
                 }
             }
             Msg::Event { ref id, .. } | Msg::Result { ref id, .. } => {
-                let sub = self.subs.lock().unwrap().get(id).cloned();
-                if let Some(tx) = sub {
-                    let _ = tx.send(m);
+                if let Some(subs) = self.subs.lock().unwrap().get_mut(id) {
+                    subs.retain(|tx| tx.send(m.clone()).is_ok());
                 }
             }
             Msg::Chunk { id, b64, eof, .. } => self.tunnel_chunk(id, &b64, eof),
@@ -290,12 +288,19 @@ impl Conn {
 
     pub(crate) fn subscribe(&self, id: &str) -> mpsc::UnboundedReceiver<Msg> {
         let (tx, rx) = mpsc::unbounded_channel();
-        self.subs.lock().unwrap().insert(id.into(), tx);
+        self.subs.lock().unwrap().entry(id.into()).or_default().push(tx);
         rx
     }
 
+    /// Forgets `id`'s subscriptions whose receiver is gone (drop it first).
     pub(crate) fn unsubscribe(&self, id: &str) {
-        self.subs.lock().unwrap().remove(id);
+        let mut subs = self.subs.lock().unwrap();
+        if let Some(v) = subs.get_mut(id) {
+            v.retain(|tx| !tx.is_closed());
+            if v.is_empty() {
+                subs.remove(id);
+            }
+        }
     }
 
     /// Sends `start` and waits for its `started`; `None` once the connection is gone.
@@ -381,8 +386,6 @@ pub struct RemoteExecutor {
     connecting: tokio::sync::Mutex<()>,
     /// When connecting first failed, since the last success: shared by every waiting caller.
     lost_since: Mutex<Option<Instant>>,
-    /// Recent successful connects, for flapping.
-    connects: Mutex<VecDeque<Instant>>,
 }
 
 impl Drop for RemoteExecutor {
@@ -397,7 +400,7 @@ impl RemoteExecutor {
             name: name.into(), root: root.to_path_buf(), transport, timing: Timing::default(),
             relay_exe: std::env::current_exe()?, jobs: Semaphore::new(jobs.max(1)),
             current: Mutex::new(None), connecting: tokio::sync::Mutex::new(()),
-            lost_since: Mutex::new(None), connects: Mutex::new(VecDeque::new()),
+            lost_since: Mutex::new(None),
         })
     }
 
@@ -468,22 +471,6 @@ impl RemoteExecutor {
         Ok(Conn::spawn(r, w, child, pid_file))
     }
 
-    /// Too many connections lately: the link drops as fast as it comes back.
-    fn check_flapping(&self) -> Result<()> {
-        let mut c = self.connects.lock().unwrap();
-        while c.front().is_some_and(|t| t.elapsed() >= self.timing.give_up) {
-            c.pop_front();
-        }
-        if c.len() >= MAX_CONNECTS {
-            let secs = c.front().map_or(0, |t| t.elapsed().as_secs());
-            return Err(WorkerLost {
-                worker: self.name.clone(), secs,
-                last: format!("{} connections in {secs} s: the link keeps dropping", c.len()),
-            }.into());
-        }
-        Ok(())
-    }
-
     /// The live connection, or a new one, retried with backoff until `timing.give_up` after
     /// the first failure. Callers that waited share that clock: each tries once more, at most.
     pub(crate) async fn conn(&self) -> Result<Arc<Conn>> {
@@ -496,12 +483,10 @@ impl RemoteExecutor {
         }
         let mut delay = self.timing.base;
         loop {
-            self.check_flapping()?;
             match self.open().await {
                 Ok(c) => {
                     *self.lost_since.lock().unwrap() = None;
-                    self.connects.lock().unwrap().push_back(Instant::now());
-                    self.send_pending_cancels(&c).await;
+                    self.resend_pending_cancels(&c);
                     *self.current.lock().unwrap() = Some(c.clone());
                     return Ok(c);
                 }
@@ -524,28 +509,46 @@ impl RemoteExecutor {
         self.root.join("data/workers").join(&self.name).join("pending-cancels")
     }
 
-    async fn send_pending_cancels(&self, c: &Conn) {
+    /// Every pending cancel again, on a new connection: `Cancel` is idempotent.
+    fn resend_pending_cancels(&self, c: &Arc<Conn>) {
         let Ok(dir) = std::fs::read_dir(self.pending_dir()) else { return };
         for op in dir.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|o| super::ops::valid_id(o)) {
-            if !c.send(Msg::Cancel { id: op.clone() }).await {
-                return;
-            }
-            let _ = std::fs::remove_file(self.pending_dir().join(&op));
-            self.clear_seq(&op);
+            self.spawn_cancel(c, &op);
         }
     }
 
-    /// Cancels `op` now if a live connection takes it, else on the next connection.
-    fn cancel_or_defer(&self, op: &str) -> Result<()> {
-        if let Some(c) = self.live_conn() {
-            if c.tx.try_send(Msg::Cancel { id: op.into() }).is_ok() {
-                self.clear_seq(op);
-                return Ok(());
+    /// Sends `Cancel` for `op` and follows it to its end in the background: only the worker's
+    /// result for it settles the pending cancel (and the op's seq).
+    fn spawn_cancel(&self, c: &Arc<Conn>, op: &str) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return }; // the next connect sends it
+        let (c, op, pending, seq) = (c.clone(), op.to_string(), self.pending_dir().join(op), self.seq_file(op));
+        rt.spawn(async move {
+            let Ok(_follow) = c.follows.acquire().await else { return };
+            let mut rx = c.subscribe(&op);
+            // Past every event: the follow answers with the op's result alone.
+            if c.send(Msg::Cancel { id: op.clone() }).await && c.send(Msg::Follow { id: op.clone(), from_seq: u64::MAX }).await {
+                while let Some(m) = rx.recv().await {
+                    if matches!(m, Msg::Result { .. }) {
+                        let _ = std::fs::remove_file(&pending);
+                        let _ = std::fs::remove_file(&seq);
+                        break;
+                    }
+                }
             }
-        }
+            drop(rx);
+            c.unsubscribe(&op);
+        });
+    }
+
+    /// Cancels `op` durably: it stays pending until the worker reports the op ended, and goes
+    /// out now over a live connection, else on every connect until then. Never waits.
+    fn cancel_or_defer(&self, op: &str) -> Result<()> {
         ensure!(super::ops::valid_id(op), "invalid op id {op:?}");
         std::fs::create_dir_all(self.pending_dir())?;
         std::fs::write(self.pending_dir().join(op), "")?;
+        if let Some(c) = self.live_conn() {
+            self.spawn_cancel(&c, op);
+        }
         Ok(())
     }
 
@@ -596,7 +599,7 @@ impl RemoteExecutor {
         let Ok(_follow) = conn.follows.acquire().await else { return Ok(None) };
         let mut state = state;
         let mut rx = conn.subscribe(id);
-        let result = async {
+        let result = async move {
             let Some(started) = conn.start_op(id, op, args).await else { return Ok(None) };
             if let Msg::Started { status, .. } = &started {
                 if let Some(e) = status.strip_prefix("error: ") {
@@ -973,15 +976,64 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_flapping_worker_is_lost() {
+    async fn a_link_that_keeps_dropping_is_not_lost() {
         let (_laptop, _worker, _d, r) = pair().await;
-        for _ in 0..MAX_CONNECTS {
-            r.conn().await.unwrap();
+        for _ in 0..40 {
+            r.conn().await.unwrap(); // only `give_up` without any connection loses a worker
             r.drop_connection();
         }
-        let e = r.conn().await.err().expect("one connection too many");
-        assert!(e.downcast_ref::<WorkerLost>().is_some(), "{e:#}");
-        assert!(e.to_string().contains("keeps dropping"), "{e}");
+        r.conn().await.unwrap();
+    }
+
+    /// An agent op running on the worker, started over `r`'s connection.
+    async fn running(r: &RemoteExecutor, d: &daemon::Handle, id: &str) {
+        let c = r.conn().await.unwrap();
+        let args = serde_json::to_value(fake_job(&["a"; 50], 100)).unwrap();
+        assert!(matches!(c.start_op(id, "agent_job", &args).await, Some(Msg::Started { .. })));
+        assert_eq!(status_becomes(d, id, "running").await, "running");
+    }
+
+    async fn gone(p: &Path) -> bool {
+        for _ in 0..250 {
+            if !p.exists() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn a_cancel_queued_on_a_dying_connection_is_sent_again() {
+        let (laptop, _worker, d, r) = pair().await;
+        running(&r, &d, "op-k").await;
+        r.save_state("op-k", &OpState { next: 3, ..Default::default() }).unwrap();
+        r.cancel_or_defer("op-k").unwrap();
+        r.drop_connection(); // before the cancel task ran: nothing was written
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let pending = laptop.path().join("data/workers/w/pending-cancels/op-k");
+        assert!(pending.exists(), "kept until the worker confirms");
+        assert_eq!(status_becomes(&d, "op-k", "running").await, "running");
+        assert_eq!(r.load_state("op-k").unwrap().next, 3, "the seq stays too");
+        r.conn().await.unwrap();
+        assert_eq!(status_becomes(&d, "op-k", "cancelled").await, "cancelled");
+        assert!(gone(&pending).await, "gone once the result came");
+        assert!(!r.seq_file("op-k").exists());
+    }
+
+    #[tokio::test]
+    async fn a_cancel_behind_a_full_queue_still_goes_out() {
+        let (laptop, _worker, d, r) = pair().await;
+        running(&r, &d, "op-q").await;
+        let c = r.conn().await.unwrap();
+        let tx = c.sender();
+        let mut n = 0;
+        while tx.try_send(Msg::Ping(n)).is_ok() {
+            n += 1;
+        }
+        r.cancel_or_defer("op-q").unwrap();
+        assert_eq!(status_becomes(&d, "op-q", "cancelled").await, "cancelled");
+        assert!(gone(&laptop.path().join("data/workers/w/pending-cancels/op-q")).await);
     }
 
     #[tokio::test]
@@ -1115,8 +1167,8 @@ mod tests {
         assert_eq!(status_becomes(&d, "op-c", "running").await, "running");
         r.conn().await.unwrap();
         assert_eq!(status_becomes(&d, "op-c", "cancelled").await, "cancelled");
-        assert!(!pending.exists());
-        assert!(!laptop.path().join("data/workers/ops/op-c.seq").exists());
+        assert!(gone(&pending).await);
+        assert!(gone(&laptop.path().join("data/workers/ops/op-c.seq")).await);
     }
 
     #[tokio::test]
