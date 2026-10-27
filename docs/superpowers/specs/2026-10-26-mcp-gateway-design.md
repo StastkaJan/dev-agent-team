@@ -58,7 +58,7 @@ servers:
     auth: { bearer: MCP_LOKI_TOKEN }           # name of a .env key; value never in YAML
     headers: { X-Scope-OrgID: prod }           # optional, non-secret
     max_result_bytes: 65536                    # default 64 KiB, whole serialized result
-    timeout_secs: 60                           # per upstream call, default 50
+    timeout_secs: 50                           # per upstream call, default 50
     tools:                                     # only listed tools can ever be granted
       list_labels: {}
       query_logs:

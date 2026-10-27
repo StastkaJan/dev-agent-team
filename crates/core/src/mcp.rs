@@ -48,19 +48,41 @@ pub enum Auth {
     Oauth(OauthCfg),
 }
 
+/// Keeps "key present with null" distinct from "key absent", so `oauth:` with no value is an
+/// error rather than silently becoming `Auth::None`.
+fn present<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct AuthWire {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    bearer: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    oauth: Option<OauthCfg>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    bearer: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    oauth: Option<Option<OauthCfg>>,
 }
 
 impl TryFrom<AuthWire> for Auth {
     type Error = String;
     fn try_from(w: AuthWire) -> Result<Self, String> {
-        match (w.bearer, w.oauth) {
+        let bearer = match w.bearer {
+            None => None,
+            Some(None) => return Err("auth.bearer must not be null (name a .env key)".into()),
+            Some(Some(k)) => Some(k),
+        };
+        let oauth = match w.oauth {
+            None => None,
+            Some(None) => {
+                return Err("auth.oauth must not be null (write `oauth: {}` for defaults)".into())
+            }
+            Some(Some(o)) => Some(o),
+        };
+        match (bearer, oauth) {
             (None, None) => Ok(Auth::None),
             (Some(k), None) => Ok(Auth::Bearer(k)),
             (None, Some(o)) => Ok(Auth::Oauth(o)),
@@ -73,8 +95,8 @@ impl From<Auth> for AuthWire {
     fn from(a: Auth) -> Self {
         match a {
             Auth::None => AuthWire::default(),
-            Auth::Bearer(k) => AuthWire { bearer: Some(k), oauth: None },
-            Auth::Oauth(o) => AuthWire { bearer: None, oauth: Some(o) },
+            Auth::Bearer(k) => AuthWire { bearer: Some(Some(k)), oauth: None },
+            Auth::Oauth(o) => AuthWire { bearer: None, oauth: Some(Some(o)) },
         }
     }
 }
@@ -231,5 +253,80 @@ prefetch:
         assert_eq!(parse_duration("7d"), Ok(604800));
         assert_eq!(parse_duration("45s"), Ok(45));
         assert!(parse_duration("6").is_err() && parse_duration("h").is_err());
+    }
+
+    fn server(auth: Auth) -> ServerCfg {
+        ServerCfg {
+            url: "http://x".into(),
+            auth,
+            headers: BTreeMap::new(),
+            max_result_bytes: 65536,
+            timeout_secs: 50,
+            ca_file: None,
+            tools: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn auth_round_trips_through_json() {
+        for auth in [
+            Auth::None,
+            Auth::Bearer("MCP_LOKI_TOKEN".into()),
+            Auth::Oauth(OauthCfg { scopes: vec!["read".into()], client_id: Some("c1".into()) }),
+        ] {
+            let s = server(auth.clone());
+            let json = serde_json::to_string(&s).unwrap();
+            let back: ServerCfg = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.auth, auth, "{json}");
+            assert_eq!(back, s);
+        }
+    }
+
+    #[test]
+    fn gateway_config_round_trips_through_json() {
+        let c: GatewayConfig = serde_yaml::from_str(r#"
+servers:
+  loki:
+    url: https://mcp.example.com/loki
+    auth: { bearer: MCP_LOKI_TOKEN }
+    tools:
+      query_logs:
+        read_only: true
+        deny_args: [url]
+        limits:
+          args: { limit: { max: 500, default: 100 } }
+          time_range: { start: start, end: end, unit: ns, max: 6h, default: 1h }
+  aym:
+    url: https://aym.r2b2.cz/api/mcp
+    auth: { oauth: { scopes: [read] } }
+    tools: { some_read_tool: {} }
+prefetch:
+  log_snapshot:
+    - { as: now, server: loki, tool: query_logs, args: { query: x } }
+"#).unwrap();
+        let json = serde_json::to_string(&c).unwrap();
+        let back: GatewayConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, c);
+    }
+
+    #[test]
+    fn auth_rejects_both_bearer_and_oauth() {
+        let y = serde_yaml::from_str::<ServerCfg>("url: http://x\ntools: {}\nauth: { bearer: A, oauth: {} }");
+        assert!(y.is_err());
+        let j = serde_json::from_str::<ServerCfg>(r#"{"url":"http://x","tools":{},"auth":{"bearer":"A","oauth":{}}}"#);
+        assert!(j.is_err());
+    }
+
+    #[test]
+    fn auth_rejects_null_values() {
+        for yaml in ["auth: { oauth: }", "auth: { oauth: ~ }", "auth: { bearer: }", "auth: { bearer: ~ }"] {
+            let src = format!("url: http://x\ntools: {{}}\n{yaml}");
+            let err = serde_yaml::from_str::<ServerCfg>(&src).unwrap_err().to_string();
+            assert!(err.contains("must not be null"), "{yaml}: {err}");
+        }
+        let err = serde_json::from_str::<ServerCfg>(r#"{"url":"http://x","tools":{},"auth":{"oauth":null}}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("oauth") && err.contains("must not be null"), "{err}");
     }
 }
