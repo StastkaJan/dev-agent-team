@@ -185,6 +185,8 @@ async fn host_listener() {
         .json(&json!({"job": "j3", "role": "r"})).send().await.unwrap().json().await.unwrap();
     assert_eq!(p["big"]["ok"], true);
     assert!(p["big"]["data"].as_str().unwrap().contains("\"limit\":5000"));
+    // mutate is in mcp.yaml but not exposable: prefetch applies the same rule as agents
+    assert_eq!(p["bad"], json!({"ok": false, "error": "dat-mcp: tool not available to this role."}), "{p}");
     assert!(std::fs::read_to_string(g.dir.path().join("audit/j3.jsonl")).unwrap().contains("\"via\":\"prefetch\""));
     // oauth routes are token-protected; loki is not an OAuth server
     let o = c.post(format!("{}/oauth/loki/start", g.host)).bearer_auth(&g.host_token)
@@ -241,6 +243,103 @@ async fn oauth_login_refresh_and_needs_login() {
     let (_, v) = rpc(&format!("{}/aym", g.agent), Some(&g.key), "tools/call", json!({"name": "query", "arguments": {}})).await;
     assert!(text(&v).contains("authorization for 'aym' expired"), "{v}");
     assert_eq!(up.token_calls(), before);
+}
+
+/// Poll /healthz until `server` reports `want` or `secs` pass; returns the last label.
+async fn wait_health(g: &fake::Gateway, server: &str, want: &str, secs: u64) -> String {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        let h = health(g).await[server].as_str().unwrap_or_default().to_string();
+        if h == want || std::time::Instant::now() >= until { return h; }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Poll /healthz until `server` has a real down reason (not the initial placeholder).
+async fn wait_down(g: &fake::Gateway, server: &str) -> String {
+    for _ in 0..50 {
+        let h = health(g).await[server].as_str().unwrap_or_default().to_string();
+        if h.starts_with("down: ") && h != "down: not connected yet" { return h; }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("{server} never went down");
+}
+
+#[tokio::test]
+async fn reload_probes_new_upstreams_at_once() {
+    let up = fake::start_bearer("tok-upstream-12345678").await;
+    let g = fake::Gateway::start(&up, json!({"job": "j7", "role": "r", "tools": {"loki": ["query"]}, "max_calls": 5})).await;
+    // the upstream created at load is probed without the minute loop (not running here)
+    assert_eq!(wait_health(&g, "loki", "ok", 5).await, "ok");
+    std::fs::write(g.dir.path().join("etc/secrets.json"), r#"{"LOKI":"wrong-token-xxxxxxxx"}"#).unwrap();
+    let c = reqwest::Client::new();
+    assert_eq!(c.post(format!("{}/reload", g.host)).bearer_auth(&g.host_token).send().await.unwrap().status(), 200);
+    let down = wait_down(&g, "loki").await;
+    assert!(!down.contains("wrong-token-xxxxxxxx"), "{down}");
+    std::fs::write(g.dir.path().join("etc/secrets.json"), format!(r#"{{"LOKI":"{}"}}"#, up.token)).unwrap();
+    assert_eq!(c.post(format!("{}/reload", g.host)).bearer_auth(&g.host_token).send().await.unwrap().status(), 200);
+    assert_eq!(wait_health(&g, "loki", "ok", 5).await, "ok");
+}
+
+#[tokio::test]
+async fn failed_call_schedules_a_reprobe() {
+    let up = fake::start_bearer("tok-upstream-12345678").await;
+    up.fail_list();
+    let g = fake::Gateway::start(&up, json!({"job": "j8", "role": "r", "tools": {"loki": ["query"]}, "max_calls": 5})).await;
+    wait_down(&g, "loki").await;
+    let (_, v) = rpc(&format!("{}/loki", g.agent), Some(&g.key), "tools/call", json!({"name": "query", "arguments": {}})).await;
+    assert!(text(&v).contains("unavailable"), "{v}");
+    up.set_fail_list(false);
+    // the failed call scheduled one probe (REPROBE_DELAY), well before the minute loop
+    assert_eq!(wait_health(&g, "loki", "ok", 2 * dat_mcp::upstream::REPROBE_DELAY.as_secs() + 3).await, "ok");
+}
+
+#[tokio::test]
+async fn agent_call_is_bounded_by_timeout_secs() {
+    let up = fake::start_bearer("tok-upstream-12345678").await;
+    up.fail_list();
+    let cfg = json!({"servers": {"loki": {"url": up.url, "auth": {"bearer": "LOKI"}, "timeout_secs": 1,
+        "tools": {"query": {}}}}});
+    let g = fake::Gateway::start_with(cfg, json!({"LOKI": up.token}), json!({"job": "j9", "role": "r",
+        "tools": {"loki": ["query"]}, "max_calls": 5})).await;
+    // The load probe fails, so the call lists tools itself: 700 ms list + 700 ms call, each
+    // under timeout_secs, together over it.
+    wait_down(&g, "loki").await;
+    up.set_fail_list(false);
+    up.set_delay_ms(700);
+    let started = std::time::Instant::now();
+    let (_, v) = rpc(&format!("{}/loki", g.agent), Some(&g.key), "tools/call", json!({"name": "query", "arguments": {}})).await;
+    assert_eq!(text(&v), "dat-mcp: upstream 'loki' unavailable (timeout). Retry at most once; otherwise report the monitoring gap in your output.", "{v}");
+    assert!(started.elapsed() < std::time::Duration::from_millis(1300), "{:?}", started.elapsed());
+}
+
+#[tokio::test]
+async fn reload_rejects_bad_ca_file() {
+    let up = fake::start_bearer("tok-upstream-12345678").await;
+    let g = fake::Gateway::start(&up, json!({"job": "j10", "role": "r", "tools": {"loki": ["query"]}, "max_calls": 5})).await;
+    let etc = g.dir.path().join("etc");
+    let mut cfg: Value = serde_json::from_str(&std::fs::read_to_string(etc.join("gateway.json")).unwrap()).unwrap();
+    cfg["servers"]["loki"]["ca_file"] = "loki.ca.pem".into();
+    std::fs::write(etc.join("gateway.json"), cfg.to_string()).unwrap();
+    let c = reqwest::Client::new();
+    let reload = || async {
+        let r = c.post(format!("{}/reload", g.host)).bearer_auth(&g.host_token).send().await.unwrap();
+        (r.status().as_u16(), r.json::<Value>().await.unwrap())
+    };
+    // missing file
+    let (s, v) = reload().await;
+    assert_eq!(s, 500, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("loki: ca_file"), "{v}");
+    // not PEM, and PEM armour around garbage
+    for bad in ["not a certificate", "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"] {
+        std::fs::write(etc.join("loki.ca.pem"), bad).unwrap();
+        let (s, v) = reload().await;
+        assert_eq!(s, 500, "{bad}: {v}");
+        assert!(v["error"].as_str().unwrap().contains("loki: ca_file"), "{v}");
+    }
+    // the running state is untouched: calls still work
+    let (_, v) = rpc(&format!("{}/loki", g.agent), Some(&g.key), "tools/call", json!({"name": "query", "arguments": {}})).await;
+    assert_ne!(v["result"]["isError"], true, "{v}");
 }
 
 /// Log in through the host API; returns the token file path.

@@ -4,7 +4,7 @@ use dat_core::mcp::ServerCfg;
 use rmcp::{model::{CallToolRequestParams, Tool}, service::RunningService, transport::{
     streamable_http_client::StreamableHttpClientTransportConfig, StreamableHttpClientTransport}, RoleClient, ServiceExt};
 use serde_json::{Map, Value};
-use std::sync::{Arc, Mutex};
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
@@ -25,6 +25,10 @@ impl serde::Serialize for Health {
 
 type Client = RunningService<RoleClient, ()>;
 
+/// Delay before the probe a failed call schedules (spec §7: "probe after any failed call").
+/// One pending re-probe per upstream at a time, so a burst of failures probes once.
+pub const REPROBE_DELAY: Duration = Duration::from_secs(2);
+
 pub struct Upstream {
     pub name: String,
     pub cfg: ServerCfg,
@@ -34,27 +38,38 @@ pub struct Upstream {
     tools: Mutex<Option<Vec<Tool>>>,
     sem: Semaphore,
     health: Mutex<Health>,
+    /// PEM bytes of the extra CA (`ca_file`), compared on reload.
+    ca: Option<Vec<u8>>,
+    me: Weak<Upstream>,
+    reprobe_pending: AtomicBool,
+    probing: AtomicBool,
 }
 
 impl Upstream {
-    pub fn new(name: &str, cfg: ServerCfg, source: TokenSource, etc: &std::path::Path) -> Self {
+    /// `ca`: the PEM bundle named by `ca_file`, already read by the caller. An unparsable
+    /// bundle is an error, never silently ignored.
+    pub fn new(name: &str, cfg: ServerCfg, source: TokenSource, ca: Option<Vec<u8>>) -> Result<Arc<Self>, String> {
         let mut b = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
-        if let Some(ca) = cfg.ca_file.as_ref().and_then(|f| std::fs::read(etc.join(f)).ok()) {
-            if let Ok(cert) = reqwest::Certificate::from_pem(&ca) { b = b.add_root_certificate(cert); }
+        if let Some(pem) = &ca {
+            let certs = reqwest::Certificate::from_pem_bundle(pem).map_err(|e| format!("{name}: ca_file: {e}"))?;
+            if certs.is_empty() { return Err(format!("{name}: ca_file: no PEM certificate found")); }
+            for c in certs { b = b.add_root_certificate(c); }
         }
+        let http = b.build().map_err(|e| format!("{name}: ca_file: {e}"))?;
         let health = match &source {
             TokenSource::Oauth(o) if o.needs_login() => Health::NeedsLogin,
             _ => Health::Down("not connected yet".into()),
         };
-        Upstream { name: name.into(), cfg, source, http: b.build().expect("http client"), client: AsyncMutex::new(None),
-            tools: Mutex::new(None), sem: Semaphore::new(4), health: Mutex::new(health) }
+        Ok(Arc::new_cyclic(|me| Upstream { name: name.into(), cfg, source, http, client: AsyncMutex::new(None),
+            tools: Mutex::new(None), sem: Semaphore::new(4), health: Mutex::new(health), ca, me: me.clone(),
+            reprobe_pending: AtomicBool::new(false), probing: AtomicBool::new(false) }))
     }
 
     /// The upstream's HTTP client (no redirects, configured CA); OAuth login uses it too.
     pub fn http(&self) -> reqwest::Client { self.http.clone() }
 
-    pub fn same(&self, cfg: &ServerCfg, source: &TokenSource) -> bool {
-        self.cfg == *cfg && match (&self.source, source) {
+    pub fn same(&self, cfg: &ServerCfg, source: &TokenSource, ca: &Option<Vec<u8>>) -> bool {
+        self.cfg == *cfg && self.ca == *ca && match (&self.source, source) {
             (TokenSource::None, TokenSource::None) => true,
             (TokenSource::Static(a), TokenSource::Static(b)) => a == b,
             (TokenSource::Oauth(a), TokenSource::Oauth(b)) => a.same(b),
@@ -110,7 +125,26 @@ impl Upstream {
         if let TokenSource::Oauth(o) = &self.source { o.observe(&e); }
         let needs_login = matches!(&self.source, TokenSource::Oauth(o) if o.needs_login());
         self.set_health(if needs_login { Health::NeedsLogin } else { Health::Down(e.clone()) });
+        if !needs_login { self.schedule_reprobe(); }
         e
+    }
+
+    /// After a failed call, probe again shortly so health recovers without waiting for the
+    /// minute loop. Probes do not schedule themselves, and only one re-probe is pending.
+    fn schedule_reprobe(&self) {
+        if self.probing.load(Ordering::SeqCst) || self.reprobe_pending.swap(true, Ordering::SeqCst) { return; }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            self.reprobe_pending.store(false, Ordering::SeqCst);
+            return;
+        };
+        let me = self.me.clone();
+        rt.spawn(async move {
+            tokio::time::sleep(REPROBE_DELAY).await;
+            // A reload may have replaced (and dropped) this upstream meanwhile.
+            let Some(u) = me.upgrade() else { return };
+            u.reprobe_pending.store(false, Ordering::SeqCst);
+            u.probe().await;
+        });
     }
 
     pub async fn tools(&self) -> Result<Vec<Tool>, String> {
@@ -135,7 +169,17 @@ impl Upstream {
 
     /// Background probe (spec §7): a fresh tools/list.
     pub async fn probe(&self) {
+        self.probing.store(true, Ordering::SeqCst);
         *self.tools.lock().unwrap() = None;
         let _ = self.tools().await;
+        self.probing.store(false, Ordering::SeqCst);
+    }
+
+    /// Run [`Self::probe`] in the background (no-op outside a tokio runtime).
+    pub fn spawn_probe(self: &Arc<Self>) {
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let u = self.clone();
+            rt.spawn(async move { u.probe().await });
+        }
     }
 }

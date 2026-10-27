@@ -40,19 +40,35 @@ impl State {
         let token = String::from_utf8(read("host.token")?).context("etc/host.token")?.trim().to_string();
         let old = self.upstreams.read().unwrap().clone();
         let mut ups = HashMap::new();
+        let mut fresh = vec![];
         for (name, sc) in &cfg.servers {
             let source = match &sc.auth {
                 Auth::None => TokenSource::None,
                 Auth::Bearer(k) => TokenSource::Static(secrets.get(k).cloned().with_context(|| format!("{name}: secret {k} missing"))?),
                 Auth::Oauth(o) => crate::oauth::source(&self.oauth_dir, name, o)?,
             };
-            let keep = old.get(name).filter(|u| u.same(sc, &source)).cloned();
-            ups.insert(name.clone(), keep.unwrap_or_else(|| Arc::new(Upstream::new(name, sc.clone(), source, &self.etc))));
+            let ca = match &sc.ca_file {
+                Some(f) if f.contains('/') || f.starts_with('.') => anyhow::bail!("{name}: ca_file {f:?} must be a file name in etc/"),
+                Some(f) => Some(read(f).with_context(|| format!("{name}: ca_file"))?),
+                None => None,
+            };
+            let up = match old.get(name).filter(|u| u.same(sc, &source, &ca)) {
+                Some(u) => u.clone(),
+                None => {
+                    let u = Upstream::new(name, sc.clone(), source, ca).map_err(anyhow::Error::msg)?;
+                    fresh.push(u.clone());
+                    u
+                }
+            };
+            ups.insert(name.clone(), up);
         }
         *self.upstreams.write().unwrap() = ups;
         *self.cfg.write().unwrap() = Arc::new(cfg);
         *self.secrets.write().unwrap() = Arc::new(secrets);
         *self.host_token.write().unwrap() = token;
+        // New or replaced upstreams start as "not connected yet": probe them now rather than
+        // at the next minute tick, so /healthz right after a reload is current (spec §7).
+        for u in fresh { u.spawn_probe(); }
         Ok(())
     }
 

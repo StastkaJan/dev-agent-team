@@ -1,6 +1,6 @@
 //! Host listener :8781, published on 127.0.0.1 only; every route needs the host token (spec §4.2).
 
-use crate::{agent_api::run_call, state::State};
+use crate::{agent_api::{exposed_schema, run_call}, state::State};
 use axum::{extract::{Path, State as S}, http::{HeaderMap, StatusCode}, response::IntoResponse, routing::{get, post}, Json, Router};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -32,7 +32,9 @@ pub fn router(state: Arc<State>) -> Router {
 
 async fn healthz(S(st): S<Arc<State>>) -> Json<Value> {
     let ups = st.upstreams.read().unwrap().clone();
-    Json(Value::Object(ups.iter().map(|(n, u)| (n.clone(), Value::String(u.health().label()))).collect()))
+    // Down reasons are raw upstream error text and end up in inbox items and status output.
+    let r = st.redactor();
+    Json(Value::Object(ups.iter().map(|(n, u)| (n.clone(), Value::String(r.apply(&u.health().label())))).collect()))
 }
 
 async fn reload(S(st): S<Arc<State>>) -> impl IntoResponse {
@@ -53,7 +55,11 @@ async fn prefetch(S(st): S<Arc<State>>, Path(set): Path<String>, Json(r): Json<P
     let g = dat_core::mcp::Grant { job: r.job, role: format!("prefetch:{set}:{}", r.role), tools: Default::default(), max_calls: 0, expires: 0 };
     let mut out = serde_json::Map::new();
     for e in entries {
-        let res = run_call(&st, &e.server, &e.tool, e.args.clone(), None, Some(&g)).await;
+        // Same exposure rule as agent calls (spec §6.3); prefetch skips only the agent limits.
+        let res = match exposed_schema(&st, &e.server, &e.tool).await {
+            Err(e) => e.result(),
+            Ok(_) => run_call(&st, &e.server, &e.tool, e.args.clone(), None, Some(&g)).await,
+        };
         let v = serde_json::to_value(&res).unwrap_or_default();
         let text = v["content"][0]["text"].as_str().unwrap_or_default().to_string();
         out.insert(e.name.clone(), if v["isError"] == true { json!({"ok": false, "error": text}) } else { json!({"ok": true, "data": text}) });

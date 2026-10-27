@@ -10,13 +10,22 @@ use rmcp::{
     ErrorData as McpError, RoleServer,
 };
 use serde_json::{json, Map, Value};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 #[derive(Clone)]
 struct Fake {
     token: String,
     calls: Arc<AtomicUsize>,
+    /// Milliseconds tools/list and tools/call sleep before answering.
+    delay: Arc<AtomicU64>,
+}
+
+impl Fake {
+    async fn wait(&self) {
+        let ms = self.delay.load(Ordering::SeqCst);
+        if ms > 0 { tokio::time::sleep(std::time::Duration::from_millis(ms)).await; }
+    }
 }
 
 fn obj(v: Value) -> Map<String, Value> {
@@ -35,6 +44,7 @@ impl ServerHandler for Fake {
     }
 
     async fn list_tools(&self, _: Option<PaginatedRequestParams>, _: RequestContext<RoleServer>) -> Result<ListToolsResult, McpError> {
+        self.wait().await;
         let any = json!({"type": "object", "properties": {}});
         Ok(ListToolsResult::with_all_items(vec![
             tool("query", json!({"type": "object", "properties": {"limit": {"type": "integer"}, "url": {"type": "string"},
@@ -49,6 +59,7 @@ impl ServerHandler for Fake {
     }
 
     async fn call_tool(&self, req: CallToolRequestParams, _: RequestContext<RoleServer>) -> Result<CallToolResponse, McpError> {
+        self.wait().await;
         self.calls.fetch_add(1, Ordering::SeqCst);
         let text = match req.name.as_ref() {
             "secret_echo" => format!("token is {}", self.token),
@@ -68,6 +79,7 @@ pub struct Upstream {
     stopped: Arc<AtomicBool>,
     fail_list: Arc<AtomicBool>,
     calls: Arc<AtomicUsize>,
+    delay: Arc<AtomicU64>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -75,7 +87,10 @@ impl Upstream {
     pub fn saw_meta(&self) -> bool { self.saw_meta.load(Ordering::SeqCst) }
     pub fn calls(&self) -> usize { self.calls.load(Ordering::SeqCst) }
     /// From now on tools/list answers HTTP 500 while tools/call keeps working.
-    pub fn fail_list(&self) { self.fail_list.store(true, Ordering::SeqCst); }
+    pub fn fail_list(&self) { self.set_fail_list(true); }
+    pub fn set_fail_list(&self, on: bool) { self.fail_list.store(on, Ordering::SeqCst); }
+    /// tools/list and tools/call sleep this long before answering.
+    pub fn set_delay_ms(&self, ms: u64) { self.delay.store(ms, Ordering::SeqCst); }
     /// Aborting the accept loop leaves already-open keep-alive connections running, so the
     /// middleware also answers 503 from now on.
     pub async fn stop(&self) {
@@ -86,7 +101,8 @@ impl Upstream {
 
 pub async fn start_bearer(token: &str) -> Upstream {
     let calls = Arc::new(AtomicUsize::new(0));
-    let fake = Fake { token: token.into(), calls: calls.clone() };
+    let delay = Arc::new(AtomicU64::new(0));
+    let fake = Fake { token: token.into(), calls: calls.clone(), delay: delay.clone() };
     let svc = StreamableHttpService::new(move || Ok(fake.clone()), Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default().with_legacy_session_mode(false).with_json_response(true));
     let saw_meta = Arc::new(AtomicBool::new(false));
@@ -116,7 +132,7 @@ pub async fn start_bearer(token: &str) -> Upstream {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
     let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    Upstream { url, token: token.into(), saw_meta, stopped, fail_list, calls, task }
+    Upstream { url, token: token.into(), saw_meta, stopped, fail_list, calls, delay, task }
 }
 
 /// Mock OAuth upstream: authorization server (discovery, DCR, token) and an MCP endpoint that
@@ -162,7 +178,7 @@ pub async fn start_oauth_with(refresh: bool) -> OauthUpstream {
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let url = format!("{origin}/mcp");
     let revoked = Arc::new(AtomicBool::new(false));
-    let fake = Fake { token: "unused".into(), calls: Arc::new(AtomicUsize::new(0)) };
+    let fake = Fake { token: "unused".into(), calls: Arc::new(AtomicUsize::new(0)), delay: Default::default() };
     let svc = StreamableHttpService::new(move || Ok(fake.clone()), Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default().with_legacy_session_mode(false).with_json_response(true));
     let rv = revoked.clone();
@@ -241,7 +257,8 @@ impl Gateway {
             "secret_echo": {},
             "stats": {"read_only": true},
             "mutate": {},
-        }}}, "prefetch": {"snap": [{"as": "big", "server": "loki", "tool": "query", "args": {"limit": 5000}}]}});
+        }}}, "prefetch": {"snap": [{"as": "big", "server": "loki", "tool": "query", "args": {"limit": 5000}},
+            {"as": "bad", "server": "loki", "tool": "mutate"}]}});
         Self::start_with(cfg, json!({"LOKI": up.token}), grant).await
     }
 
@@ -280,7 +297,7 @@ impl Gateway {
         Self::start_with(cfg, json!({}), grant).await
     }
 
-    async fn start_with(cfg: Value, secrets: Value, mut grant: Value) -> Gateway {
+    pub async fn start_with(cfg: Value, secrets: Value, mut grant: Value) -> Gateway {
         let dir = tempfile::tempdir().unwrap();
         let p = |s: &str| dir.path().join(s);
         for d in ["etc", "grants", "oauth"] { std::fs::create_dir_all(p(d)).unwrap(); }

@@ -123,39 +123,75 @@ impl ServerHandler for Handler {
             return Ok(err(NO_GRANT).into());
         };
         let base = json!({"job": g.job, "role": g.role});
-        let Some(tc) = self.tool_cfg(&tool).filter(|_| self.allowed(&g, &tool)) else {
+        if !self.allowed(&g, &tool) {
             audit(Some(&g.job), "denied", base);
             return Ok(err(DENIED).into());
-        };
+        }
         let Some(up) = self.state.upstream(&self.server) else {
             audit(Some(&g.job), "denied", base);
             return Ok(err(DENIED).into());
         };
-        // Fail closed: without the upstream's current tool list, exposure can't be checked.
-        let schema = match up.tools().await {
-            Err(e) => {
-                audit(Some(&g.job), "upstream_error", base);
-                return Ok(unavailable(&self.state, &up, &self.server, &e).into());
-            }
-            Ok(ts) => match ts.into_iter().find(|t| t.name == tool).filter(|t| exposable(t, &tc)) {
-                Some(t) => (*t.input_schema).clone(),
-                None => {
-                    audit(Some(&g.job), "denied", base);
-                    return Ok(err(DENIED).into());
+        // One bound for the whole call (tool list + upstream call): the Claude CLI gives up
+        // on a tool call after ~60 s, and the gateway must answer first (spec §7).
+        let limit = std::time::Duration::from_secs(up.cfg.timeout_secs);
+        let call = async {
+            // Fail closed: without the upstream's current tool list, exposure can't be checked.
+            let schema = match exposed_schema(&self.state, &self.server, &tool).await {
+                Ok(s) => s,
+                Err(e) => {
+                    audit(Some(&g.job), e.status(), base.clone());
+                    return e.result();
                 }
-            },
+            };
+            if !self.state.counters.take(&key, g.max_calls) {
+                audit(Some(&g.job), "budget", base.clone());
+                return err(format!("dat-mcp: call budget for this job ({}) used up. Finish with what you have.", g.max_calls));
+            }
+            run_call(&self.state, &self.server, &tool, req.arguments.unwrap_or_default(), Some(schema), Some(&g)).await
         };
-        if !self.state.counters.take(&key, g.max_calls) {
-            audit(Some(&g.job), "budget", base);
-            return Ok(err(format!("dat-mcp: call budget for this job ({}) used up. Finish with what you have.", g.max_calls)).into());
+        match tokio::time::timeout(limit, call).await {
+            Ok(r) => Ok(r.into()),
+            Err(_) => {
+                audit(Some(&g.job), "upstream_error", json!({"job": g.job, "role": g.role, "error": "timeout"}));
+                Ok(unavailable(&self.state, &up, &self.server, "timeout").into())
+            }
         }
-        Ok(run_call(&self.state, &self.server, &tool, req.arguments.unwrap_or_default(), Some(schema), Some(&g)).await.into())
+    }
+}
+
+/// Why a tool can't be called right now.
+pub enum NotExposed {
+    /// Missing upstream, not in mcp.yaml, not listed upstream, or not exposable.
+    Denied,
+    /// The tool list could not be fetched (fail closed); carries the §7 text.
+    Unavailable(CallToolResult),
+}
+
+impl NotExposed {
+    pub fn status(&self) -> &'static str {
+        match self { NotExposed::Denied => "denied", NotExposed::Unavailable(_) => "upstream_error" }
+    }
+
+    pub fn result(self) -> CallToolResult {
+        match self { NotExposed::Denied => err(DENIED), NotExposed::Unavailable(r) => r }
+    }
+}
+
+/// The tool's input schema if the upstream currently lists it and it is exposable (spec §6.3).
+/// Used by agent calls and prefetch alike.
+pub async fn exposed_schema(state: &State, server: &str, tool: &str) -> Result<Map<String, Value>, NotExposed> {
+    let tc = state.cfg.read().unwrap().servers.get(server).and_then(|s| s.tools.get(tool).cloned());
+    let (Some(tc), Some(up)) = (tc, state.upstream(server)) else { return Err(NotExposed::Denied) };
+    match up.tools().await {
+        Err(e) => Err(NotExposed::Unavailable(unavailable(state, &up, server, &e))),
+        Ok(ts) => ts.into_iter().find(|t| t.name == tool).filter(|t| exposable(t, &tc))
+            .map(|t| (*t.input_schema).clone()).ok_or(NotExposed::Denied),
     }
 }
 
 /// Shared by agent calls and prefetch: deny_args and limits (agent only), upstream call, cap
-/// (which redacts), audit. Agent calls pass the tool's input schema (`Some`), already fetched
-/// for the exposure check, so the upstream is not listed again; prefetch passes `None`.
+/// (which redacts), audit. Callers check exposure first ([`exposed_schema`]). Agent calls pass
+/// the tool's input schema (`Some`) so the agent limits apply; prefetch passes `None`.
 pub async fn run_call(state: &State, server: &str, tool: &str, args: Map<String, Value>,
                       agent_schema: Option<Map<String, Value>>, g: Option<&Grant>) -> CallToolResult {
     let agent = agent_schema.is_some();
