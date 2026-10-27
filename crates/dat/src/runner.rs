@@ -305,7 +305,7 @@ pub(crate) fn docker_call_sync(docker: &str, args: &[&str], limit: std::time::Du
 
 /// `docker_call_sync` with the exit status and stdout; `None` when docker didn't start or was
 /// killed at `limit`.
-fn docker_output_sync(docker: &str, args: &[&str], limit: std::time::Duration) -> Option<(std::process::ExitStatus, String)> {
+pub(crate) fn docker_output_sync(docker: &str, args: &[&str], limit: std::time::Duration) -> Option<(std::process::ExitStatus, String)> {
     let mut c = std::process::Command::new(docker).args(args)
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let mut stdout = c.stdout.take()?;

@@ -1365,4 +1365,80 @@ mod tests {
         assert_eq!(exec.reap(vec!["K-1".into()]).await.unwrap().removed, ["K-1"]);
         assert_eq!(exec.worker(), Some("w"));
     }
+
+    /// `dat --root <worker> worker rpc` behind `env PATH=<fake docker>:…`: the daemon it starts
+    /// must not touch the host's Docker.
+    fn rpc_argv(fake_bin: &Path, worker: &Path) -> Vec<String> {
+        let path = crate::worker::testing::fake_docker_path(fake_bin);
+        let dat = crate::worker::testing::test_dat_exe();
+        vec!["env".into(), format!("PATH={path}"), dat.display().to_string(), "--root".into(), worker.display().to_string(), "worker".into(), "rpc".into()]
+    }
+
+    /// Running, not a zombie waiting to be reaped.
+    fn alive(pid: &str) -> bool {
+        let stat = std::fs::read_to_string(Path::new("/proc").join(pid.trim()).join("stat")).unwrap_or_default();
+        stat.rsplit_once(") ").is_some_and(|(_, rest)| !rest.starts_with('Z') && !rest.starts_with('X'))
+    }
+
+    #[tokio::test]
+    async fn the_command_transport_runs_dat_worker_rpc() {
+        let (laptop, worker, bin) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let _stop = crate::worker::testing::StopDaemon(worker.path().to_path_buf());
+        let argv = rpc_argv(bin.path(), worker.path());
+        let r = RemoteExecutor::new("loop", laptop.path(), Transport::Command(argv), 1).unwrap().with_timing(fast());
+        let exec: &dyn Executor = &r;
+        // The worker's own git runs and fails: the worktree dir holds no checkout dat made.
+        let wt = worker.path().join("data/worktrees/K-1");
+        std::fs::create_dir_all(&wt).unwrap();
+        let e = exec.head(&wt).await.unwrap_err();
+        assert!(format!("{e:#}").contains("worktree K-1 has an untrusted .git"), "{e:#}");
+        let pid: u32 = std::fs::read_to_string(laptop.path().join("data/workers/loop/rpc.pid")).unwrap().trim().parse().unwrap();
+        assert!(pid > 0);
+        assert!(worker.path().join("data/worker/daemon.pid").exists(), "rpc started the daemon");
+    }
+
+    /// The loopback path for real: a `dat worker rpc` child per connection, piping to a daemon
+    /// (in this process, with the fake executor). Killing the pipe mid-job costs nothing.
+    #[tokio::test]
+    async fn the_command_transport_resumes_after_its_pipe_is_killed() {
+        let (laptop, worker, bin) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let _d = daemon::spawn(worker.path(), "w", Arc::new(FakeExecutor), "/nonexistent/dat".into()).await.unwrap();
+        let r = RemoteExecutor::new("loop", laptop.path(), Transport::Command(rpc_argv(bin.path(), worker.path())), 1)
+            .unwrap().with_timing(fast());
+        let exec: &dyn Executor = &r;
+        let wt = worker.path().join("data/worktrees/K-1");
+        std::fs::create_dir_all(&wt).unwrap();
+        assert_eq!(exec.head(&wt).await.unwrap(), "f00d", "a plain op runs to its result");
+        let pid_file = laptop.path().join("data/workers/loop/rpc.pid");
+        let first = std::fs::read_to_string(&pid_file).unwrap();
+        assert!(alive(&first), "rpc.pid names the live pipe");
+
+        let lines = lines(10);
+        let mut seen = vec![];
+        let mut on_line = |line: &str, _: &Signal| {
+            seen.push(line.to_string());
+            if seen.len() == 3 {
+                let pid = std::fs::read_to_string(&pid_file).unwrap();
+                std::process::Command::new("kill").args(["-9", pid.trim()]).status().unwrap();
+            }
+        };
+        let out = exec.agent_job(job(&lines, 100), "op-pipe", &mut on_line).await.unwrap();
+        assert_eq!(seen, lines, "every line once, in order");
+        let transcript = std::fs::read_to_string(laptop.path().join("data/jobs/job-1/stream.jsonl")).unwrap();
+        assert_eq!(transcript, lines.iter().map(|l| format!("{l}\n")).collect::<String>());
+        assert_eq!(out.output, Some(json!({"status": "done"})));
+        exec.ack("op-pipe").unwrap();
+
+        let second = std::fs::read_to_string(&pid_file).unwrap();
+        assert_ne!(second, first, "a new pipe after the kill");
+        assert!(!alive(&first) && alive(&second));
+        drop(r);
+        assert!(!pid_file.exists(), "rpc.pid goes with the connection");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while alive(&second) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!alive(&second), "the pipe dies with the connection");
+        assert!(!worker.path().join("data/worker/daemon.pid").exists(), "the in-process daemon served every pipe");
+    }
 }

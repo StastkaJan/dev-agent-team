@@ -32,7 +32,7 @@ struct Cli {
     /// Bundle root (.env, config/, prompts/, schemas/, data/). Default: ~/.local/share/dev-agent-team
     /// for a deb/rpm install, else the current directory if it is one, else the checkout
     /// this binary was built in.
-    #[arg(long, env = "DAT_ROOT")]
+    #[arg(long, env = "DAT_ROOT", global = true)]
     root: Option<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
@@ -44,6 +44,11 @@ enum Cmd {
     Stack {
         #[command(subcommand)]
         action: StackCmd,
+    },
+    /// LAN worker processes (run on the worker; the laptop starts `rpc` over SSH).
+    Worker {
+        #[command(subcommand)]
+        action: WorkerCmd,
     },
     /// Credential pool with quota state.
     Creds {
@@ -178,9 +183,33 @@ enum StackCmd {
     Images { repo: String },
 }
 
+#[derive(Subcommand)]
+enum WorkerCmd {
+    /// Serve ops on data/worker/daemon.sock; started on demand by `rpc`.
+    Daemon,
+    /// Pipe stdio to the daemon socket, starting the daemon if needed.
+    Rpc,
+    /// git ext:: transport helper: pipes git's protocol into a dat tunnel socket.
+    #[command(hide = true)]
+    Relay {
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(long)]
+        id: String,
+    },
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    // git runs the relay inside a repository, which is no dat root: nothing to resolve.
+    if let Cmd::Worker { action: WorkerCmd::Relay { socket, id } } = &cli.cmd {
+        return worker::pipe::relay(socket, id);
+    }
+    // A worker root may not exist yet the first time the laptop connects.
+    if let (Cmd::Worker { .. }, Some(r)) = (&cli.cmd, &cli.root) {
+        std::fs::create_dir_all(r)?;
+    }
     let bundle = |d: &std::path::Path| d.join("profiles/default/profile.yaml").is_file();
     let root = cli.root.clone()
         .or_else(dat_core::install::installed_root)
@@ -188,6 +217,14 @@ async fn main() -> Result<()> {
         .or_else(|| std::env::current_exe().ok()?.ancestors().find(|d| bundle(d)).map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("."));
     let root = std::fs::canonicalize(&root)?;
+    // A worker has no bundle, no DB and no profile.
+    if let Cmd::Worker { action } = &cli.cmd {
+        return match action {
+            WorkerCmd::Daemon => worker::daemon::run(&root).await,
+            WorkerCmd::Rpc => worker::pipe::rpc(&root),
+            WorkerCmd::Relay { .. } => unreachable!("dispatched above"),
+        };
+    }
     if let Cmd::GitCredential { provider, host, action } = &cli.cmd {
         return config::git_credential(&root, provider, host, action);
     }
@@ -205,7 +242,7 @@ async fn main() -> Result<()> {
     }
     let conn = db::open(&root.join("data/state.db"))?;
     match cli.cmd {
-        Cmd::GitCredential { .. } | Cmd::PackageNew { .. } | Cmd::PackageCheck => unreachable!(),
+        Cmd::GitCredential { .. } | Cmd::PackageNew { .. } | Cmd::PackageCheck | Cmd::Worker { .. } => unreachable!(),
         Cmd::Serve { max_jobs, model } => { loop {
             let profile = profile::load(&root, &profile::active_name(&root))?;
             let automation = profile.features().coding || profile.features().reviews;

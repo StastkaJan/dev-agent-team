@@ -187,3 +187,52 @@ impl Client {
         self.follow_to_end(id).await.1
     }
 }
+
+/// target/debug/dat. Unit tests run from target/debug/deps/dat-<hash>; cargo builds the binary
+/// beside it because the package has integration tests (crates/dat/tests/).
+pub(crate) fn test_dat_exe() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let dat = exe.parent().and_then(Path::parent).unwrap().join("dat");
+    assert!(dat.is_file(), "{} is missing: run `cargo test -p dat`, which builds it for crates/dat/tests", dat.display());
+    dat
+}
+
+/// Kills the `dat worker daemon` of a root when dropped.
+pub(crate) struct StopDaemon(pub PathBuf);
+
+impl Drop for StopDaemon {
+    fn drop(&mut self) {
+        if let Ok(pid) = std::fs::read_to_string(self.0.join("data/worker/daemon.pid")) {
+            let _ = std::process::Command::new("kill").arg(pid.trim()).status();
+        }
+    }
+}
+
+/// A `docker` in `dir` that logs its arguments to `dir/docker.log`, prints `dir/ps_out` for
+/// `ps` and does nothing else. Returns a `PATH` with it first, for the `dat` processes a test
+/// starts: they must never touch the host's Docker.
+pub(crate) fn fake_docker_path(dir: &Path) -> String {
+    let script = dir.join("docker");
+    std::fs::write(&script, FAKE_DOCKER).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // A parallel test forking right now holds the script open for writing until it execs.
+    for _ in 0..200 {
+        match std::process::Command::new(&script).arg("noop").status() {
+            Err(e) if e.raw_os_error() == Some(26) => std::thread::sleep(Duration::from_millis(10)),
+            r => {
+                r.unwrap();
+                break;
+            }
+        }
+    }
+    let _ = std::fs::remove_file(dir.join("docker.log"));
+    format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default())
+}
+
+const FAKE_DOCKER: &str = r#"#!/bin/sh
+d=$(dirname "$0")
+echo "$*" >> "$d/docker.log"
+if [ "$1" = ps ] && [ -e "$d/ps_out" ]; then cat "$d/ps_out"; fi
+exit 0
+"#;

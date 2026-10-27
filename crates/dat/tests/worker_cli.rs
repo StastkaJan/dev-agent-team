@@ -1,0 +1,130 @@
+//! `dat worker rpc` and `dat worker daemon` as processes (spec §4.1). Its presence also makes
+//! cargo build target/debug/dat, which unit tests use as the git tunnel's relay.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+const DAT: &str = env!("CARGO_BIN_EXE_dat");
+const HELLO: &str = r#"{"op":"hello","version":1,"client":"test"}"#;
+
+/// A `PATH` whose `docker` (in `dir`) does nothing: the daemons these tests start must never
+/// touch the host's Docker.
+fn fake_docker_path(dir: &Path) -> String {
+    let script = dir.join("docker");
+    std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default())
+}
+
+fn dat(root: &Path, path: &str) -> Command {
+    let mut c = Command::new(DAT);
+    c.arg("--root").arg(root).env("PATH", path);
+    c
+}
+
+struct Pipe {
+    child: Child,
+    stdin: ChildStdin,
+    out: BufReader<ChildStdout>,
+}
+
+impl Pipe {
+    fn open(root: &Path, path: &str) -> Pipe {
+        let mut child = dat(root, path).args(["worker", "rpc"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        Pipe { child, stdin, out }
+    }
+
+    fn ask(&mut self, line: &str) -> serde_json::Value {
+        writeln!(self.stdin, "{line}").unwrap();
+        self.stdin.flush().unwrap();
+        let mut reply = String::new();
+        self.out.read_line(&mut reply).unwrap();
+        serde_json::from_str(&reply).unwrap_or_else(|e| panic!("{reply:?}: {e}"))
+    }
+
+    fn close(mut self) {
+        drop(self.stdin);
+        assert!(self.child.wait().unwrap().success());
+    }
+}
+
+/// Stops the daemon a test started, also when the test fails.
+struct StopDaemon<'a>(&'a Path);
+
+impl Drop for StopDaemon<'_> {
+    fn drop(&mut self) {
+        if let Ok(pid) = std::fs::read_to_string(self.0.join("data/worker/daemon.pid")) {
+            let _ = Command::new("kill").arg(pid.trim()).status();
+        }
+    }
+}
+
+#[test]
+fn rpc_starts_the_daemon_on_demand_and_reuses_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = fake_docker_path(tmp.path());
+    // A space in the root: paths travel as argv, never through a shell.
+    let root = tmp.path().join("worker root");
+    let _stop = StopDaemon(&root);
+    let mut p = Pipe::open(&root, &path);
+    let hello = p.ask(HELLO);
+    assert_eq!(hello["ok"]["version"], 1, "{hello}");
+    assert_eq!(p.ask(r#"{"ping":7}"#), serde_json::json!({"pong": 7}));
+    p.close();
+    let pid = std::fs::read_to_string(root.join("data/worker/daemon.pid")).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&root.join("data/worker/daemon.sock")), 0o600);
+    assert_eq!(mode(&root.join("data/worker")), 0o700);
+    // The daemon outlived the pipe (an SSH drop kills only the pipe); the next pipe reaches it.
+    let mut p = Pipe::open(&root, &path);
+    assert_eq!(p.ask(HELLO)["ok"]["version"], 1);
+    p.close();
+    assert_eq!(std::fs::read_to_string(root.join("data/worker/daemon.pid")).unwrap(), pid);
+}
+
+#[test]
+fn a_second_daemon_on_the_same_root_exits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = fake_docker_path(tmp.path());
+    let root = tmp.path().join("root");
+    let _stop = StopDaemon(&root);
+    let mut p = Pipe::open(&root, &path);
+    p.ask(HELLO);
+    let out = dat(&root, &path).args(["worker", "daemon"]).output().unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("already runs"), "{}", String::from_utf8_lossy(&out.stderr));
+    p.close();
+}
+
+#[test]
+fn root_is_a_global_flag() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = fake_docker_path(tmp.path());
+    let root = tmp.path().join("root");
+    let _stop = StopDaemon(&root);
+    // Spec §4.1 spells it `dat worker rpc --root <dir>`.
+    let mut child = Command::new(DAT).args(["worker", "rpc", "--root"]).arg(&root).env("PATH", &path)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, "{HELLO}").unwrap();
+    let mut reply = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut reply).unwrap();
+    assert!(reply.contains(r#""version":1"#), "{reply}");
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    assert!(root.join("data/worker/daemon.pid").exists());
+}
+
+#[test]
+fn worker_help_hides_the_relay() {
+    let out = Command::new(DAT).args(["worker", "--help"]).output().unwrap();
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(help.contains("daemon") && help.contains("rpc"), "{help}");
+    assert!(!help.contains("relay"), "{help}");
+}
