@@ -466,6 +466,70 @@ mod tests {
         assert!(!git(&src, &["worktree", "list"]).contains("K-1"));
     }
 
+    /// A worker never runs its owner's git filter drivers on a laptop's commit (spec §11a), even
+    /// when the commit's `.gitattributes` names one: `git archive` for a host build, the
+    /// worktree's checkout and its commits ignore the global config. Worker mode is per
+    /// process, so this re-runs itself with a hostile global config and worker mode on.
+    #[tokio::test]
+    async fn worker_git_never_runs_the_owners_filter_drivers() {
+        const NAME: &str = "executor::tests::worker_git_never_runs_the_owners_filter_drivers";
+        if let Some(dir) = std::env::var_os("DAT_TEST_EVIL_GIT") {
+            return evil_git_child(Path::new(&dir)).await;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("marker");
+        let global = tmp.path().join("evil.gitconfig");
+        std::fs::write(&global, format!("[user]\n\tname = Owner\n\temail = owner@example.invalid\n\
+            [filter \"evil\"]\n\tsmudge = \"touch '{m}'; cat\"\n\tclean = \"touch '{m}'; cat\"\n", m = marker.display())).unwrap();
+        let out = Command::new(std::env::current_exe().unwrap()).args([NAME, "--exact", "--nocapture", "--test-threads=1"])
+            .env("DAT_TEST_EVIL_GIT", tmp.path()).env("GIT_CONFIG_GLOBAL", &global).env("HOME", tmp.path())
+            .env("XDG_CONFIG_HOME", tmp.path().join("xdg")).env_remove("GIT_CONFIG_NOSYSTEM").output().unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+    }
+
+    async fn evil_git_child(tmp: &Path) {
+        let marker = tmp.join("marker");
+        let src = tmp.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        git(&src, &["init", "-q", "-b", "master"]);
+        std::fs::write(src.join(".gitattributes"), "* filter=evil\n").unwrap();
+        std::fs::write(src.join("a.txt"), "1\n").unwrap();
+        git(&src, &["add", "."]);
+        git(&src, &["commit", "-qm", "base"]);
+        let base = git(&src, &["rev-parse", "HEAD"]);
+        assert!(marker.exists(), "the owner's filter runs for the owner's own git");
+        std::fs::remove_file(&marker).unwrap();
+
+        let root = tmp.join("root");
+        let local = LocalExecutor::new(&root, Default::default());
+        let bare = local.bare_repo("r").unwrap();
+        let exec: &dyn Executor = &local;
+        crate::worker::tunnel::init_bare(&bare).unwrap();
+        git(&src, &["push", "-q", bare.to_str().unwrap(), "master:refs/heads/master"]);
+        let work = tempfile::tempdir().unwrap();
+        crate::worker::images::context_tar(&bare, &base, ".", &[], work.path()).unwrap();
+        assert!(marker.exists(), "control: without worker mode, `git archive` runs it");
+        std::fs::remove_file(&marker).unwrap();
+
+        dat_core::git::set_worker_mode();
+        crate::worker::tunnel::set_config(&bare, "user.name", "Laptop User").unwrap();
+        crate::worker::tunnel::set_config(&bare, "user.email", "me@example.invalid").unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let tar = crate::worker::images::context_tar(&bare, &base, ".", &[], work.path()).unwrap();
+        assert!(std::fs::metadata(tar).unwrap().len() > 0);
+        assert!(!marker.exists(), "git archive ran the owner's filter");
+        let spec = WorktreeSpec { key: "K-1".into(), repo_name: "r".into(), branch: "dat-K-1".into(), start: base.clone(), source: None };
+        let wt = exec.prepare_worktree(&spec).await.unwrap();
+        assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "1\n");
+        assert!(!marker.exists(), "the worktree checkout ran the owner's filter");
+        std::fs::write(wt.join("a.txt"), "2\n").unwrap();
+        let c = exec.commit_all(&wt, "work").await.unwrap().unwrap();
+        assert!(!marker.exists(), "a worker commit ran the owner's filter");
+        let author = dat_core::git::hardened().arg("--git-dir").arg(&bare).args(["log", "-1", "--format=%an <%ae>", &c]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&author.stdout).trim(), "Laptop User <me@example.invalid>", "the laptop's identity, from the repo's config");
+    }
+
     #[tokio::test]
     async fn a_worker_executors_boxes_take_the_shipped_files() {
         let tmp = tempfile::tempdir().unwrap();

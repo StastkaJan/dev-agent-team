@@ -409,6 +409,10 @@ These came up while writing Plan 1 against the current code.
   choose `network` and `managed`.
   - What the worker guarantees is the boundary between a laptop and the worker's **host**: no host
     code execution, and no host file reads or writes outside its own data dirs.
+  - So git in `dat worker` processes ignores the worker owner's system and global git config and
+    attributes file (`dat_core::git::set_worker_mode`): a laptop's `.gitattributes` can't pick the
+    owner's filter drivers (`git lfs install`), and only the repository config dat writes applies.
+    Commits on a worker carry the laptop user's identity, which the sync writes there.
   - It does not guarantee isolation between laptops that act against each other. Give hostile
     laptops separate workers, or separate worker roots.
 - **Agent-written processes in a box can't race the agent container's mounts.** The run's box is

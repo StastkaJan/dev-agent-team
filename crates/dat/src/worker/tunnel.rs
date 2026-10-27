@@ -17,11 +17,14 @@ use tokio::sync::mpsc;
 /// Bytes per chunk message, well under `proto::CHUNK_MAX`.
 const PUMP_BUF: usize = 64 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(1800);
-/// Host git ignores repository hooks and fsmonitor commands (as `dat_core::git::hardened`).
-const HARDENED: [&str; 4] = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"];
-
+/// Host git ignores repository hooks and fsmonitor commands, and on a worker the owner's
+/// config (`dat_core::git::hardened`).
 fn host_git() -> std::process::Command {
     dat_core::git::hardened()
+}
+
+fn host_git_async() -> tokio::process::Command {
+    tokio::process::Command::from(host_git())
 }
 
 /// `ext::` URL running `argv` (git splits on spaces; `% ` is a space, `%%` a percent sign).
@@ -145,8 +148,8 @@ impl Drop for Unexport {
 /// arrival; FETCH_HEAD stays untouched (it is the laptop's `fetch_all` stamp). `ext::` is
 /// allowed for this one command only, no hook runs, and no submodule is fetched.
 pub async fn fetch(dir: &Path, url: &str, refspecs: &[String], depth: Option<u32>) -> Result<()> {
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.args(HARDENED).arg("-C").arg(dir)
+    let mut cmd = host_git_async();
+    cmd.arg("-C").arg(dir)
         .args(["-c", "protocol.ext.allow=always", "-c", "fetch.fsckObjects=true",
             "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules"]);
     if let Some(d) = depth {
@@ -159,14 +162,14 @@ pub async fn fetch(dir: &Path, url: &str, refspecs: &[String], depth: Option<u32
     Ok(())
 }
 
-/// Arguments of `git` for one tunnel's upload-pack, advertising only refs under `show` (the
+/// Arguments of hardened `git` for one tunnel's upload-pack, advertising only refs under `show` (the
 /// run branch on a worker, one attempt's exports on the laptop). Without
 /// `allow*SHA1InWant`, nothing else can be asked for by commit; these come last on the command
 /// line, so the repository's own config can't turn them back on. `hideRefs=refs/` doesn't
 /// cover `HEAD`, which would leave the checked-out branch tip fetchable, so `HEAD` is hidden
 /// too. `--strict`: `git_dir` is the git dir itself, no `.git` lookup.
 pub fn upload_pack_args(git_dir: &Path, show: &str) -> Vec<String> {
-    let mut args: Vec<String> = HARDENED.map(String::from).to_vec();
+    let mut args: Vec<String> = vec![];
     for c in ["uploadpack.allowAnySHA1InWant=false", "uploadpack.allowReachableSHA1InWant=false", "uploadpack.allowTipSHA1InWant=false",
         "uploadpack.allowRefInWant=false", "uploadpack.hideRefs=refs/", "uploadpack.hideRefs=HEAD"] {
         args.extend(["-c".to_string(), c.to_string()]);
@@ -179,7 +182,7 @@ pub fn upload_pack_args(git_dir: &Path, show: &str) -> Vec<String> {
 /// `git upload-pack` for one tunnel, its stdio piped. Always protocol v0: v2's `fetch` takes
 /// any object id, hidden refs or not, so `GIT_PROTOCOL` never reaches it from the other side.
 pub fn upload_pack_cmd(git_dir: &Path, show: &str) -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::new("git");
+    let mut cmd = host_git_async();
     cmd.args(upload_pack_args(git_dir, show)).env_remove("GIT_PROTOCOL")
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
     cmd

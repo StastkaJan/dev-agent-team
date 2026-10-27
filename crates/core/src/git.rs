@@ -23,10 +23,30 @@ pub fn read_pin(wt: &Path) -> io::Result<Option<PathBuf>> {
     }
 }
 
-/// Host git that ignores repository hooks and fsmonitor commands.
+static WORKER_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// This process is a LAN worker's (`dat worker …`): from now on `hardened` git ignores the
+/// worker owner's system and global config. On a worker, git runs on content a laptop chose,
+/// and that config could name filter drivers (`git lfs install`), credential helpers or hooks
+/// the laptop's `.gitattributes` picks. Only the repository's own config stays, which dat writes.
+pub fn set_worker_mode() {
+    WORKER_MODE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn worker_mode() -> bool {
+    WORKER_MODE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Host git that ignores repository hooks and fsmonitor commands; in worker mode also the
+/// system and global config, the global attributes file and `-c` settings from the environment.
 pub fn hardened() -> Command {
     let mut cmd = Command::new("git");
     cmd.args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]);
+    if worker_mode() {
+        cmd.args(["-c", "core.attributesFile=/dev/null"])
+            .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env_remove("GIT_CONFIG_PARAMETERS").env_remove("GIT_CONFIG_COUNT");
+    }
     cmd
 }
 

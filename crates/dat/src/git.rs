@@ -124,7 +124,7 @@ pub async fn fetch_all(dir: &Path) -> Result<()> {
     let fresh = std::fs::metadata(&stamp).and_then(|m| m.modified()).ok()
         .and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() < 600);
     if fresh { return Ok(()); }
-    let run = tokio::process::Command::new("git").args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"])
+    let run = tokio::process::Command::from(hardened())
         .arg("--git-dir").arg(dir).args(["fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*"])
         .env("GIT_TERMINAL_PROMPT", "0").env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes").kill_on_drop(true).output();
     let out = tokio::time::timeout(std::time::Duration::from_secs(120), run).await;

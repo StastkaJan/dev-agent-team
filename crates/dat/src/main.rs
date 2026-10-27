@@ -212,6 +212,8 @@ async fn main() -> Result<()> {
     // A worker root is always named (the laptop passes it): no guessing a bundle on a worker.
     // It may not exist yet the first time the laptop connects.
     if let Cmd::Worker { .. } = &cli.cmd {
+        // Git here runs on content a laptop chose: never with the worker owner's git config.
+        dat_core::git::set_worker_mode();
         let Some(r) = &cli.root else { bail!("dat worker needs --root <dir> (or DAT_ROOT): the worker's dat root") };
         std::fs::create_dir_all(r)?;
     }
