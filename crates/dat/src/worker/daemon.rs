@@ -94,6 +94,8 @@ const FILES_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 
 /// `box_files` shipments buffered at once on this worker, all laptops together: each holds at
 /// most `files::MAX_TOTAL_BYTES` (8 MiB), so 32 MiB in all.
 const FILES_AT_ONCE: usize = 4;
+/// `status` answers prepared at once on this worker, all laptops together.
+const STATUS_AT_ONCE: usize = 2;
 /// Staged files of a key with no box, untouched this long, go at the next reap.
 const STAGED_STALE: Duration = Duration::from_secs(3600);
 /// Staged files and box file copies of a key with no box container, untouched this long, go
@@ -148,6 +150,8 @@ pub struct Daemon {
     /// `FILES_AT_ONCE` permits: one per `box_files` shipment, from asking for its bytes until
     /// they are staged (or dropped).
     files_slots: Arc<Semaphore>,
+    /// Status answers being prepared at once: each runs a few bounded docker calls.
+    status_slots: Arc<Semaphore>,
     /// The `docker` this daemon cleans up and thaws this root's boxes with. `None` in
     /// in-process tests: they must not touch the host's real containers.
     host_docker: Option<String>,
@@ -222,6 +226,7 @@ async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: Path
         worktrees, owners_lock: tokio::sync::Mutex::new(()), turns: Mutex::new(HashMap::new()),
         jobs_lock: Mutex::new(()), host_docker,
         files_slots: Arc::new(Semaphore::new(FILES_AT_ONCE)),
+        status_slots: Arc::new(Semaphore::new(STATUS_AT_ONCE)),
     });
     let d = daemon.clone();
     let accept = tokio::spawn(async move {
@@ -367,6 +372,24 @@ pub fn worker_boxes(root: &Path) -> Result<Boxes> {
     };
     boxes.check().with_context(|| format!("{}: boxes", p.display()))?;
     Ok(boxes)
+}
+
+/// The worker owner's cap on agent jobs at once (spec §4.4, §9): `jobs_max` beside `boxes:`.
+/// Reported in status; Plan 3 enforces it.
+pub fn worker_jobs_max(root: &Path) -> Result<Option<usize>> {
+    let p = root.join("config/local/worker/profile.yaml");
+    if !p.exists() {
+        return Ok(None);
+    }
+    let doc: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(&p)?).with_context(|| p.display().to_string())?;
+    match doc.get("jobs_max") {
+        None => Ok(None),
+        Some(v) => {
+            let n: usize = serde_yaml::from_value(v.clone()).with_context(|| format!("{}: jobs_max", p.display()))?;
+            ensure!(n >= 1, "{}: jobs_max must be at least 1", p.display());
+            Ok(Some(n))
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -601,6 +624,20 @@ impl Daemon {
             }
             Msg::Ping(n) => me.send(Msg::Pong(n)).await,
             Msg::Chunk { id, seq, b64, eof } => self.chunk_in(me, &id, seq, &b64, eof).await,
+            Msg::Status(args) => match self.status_slots.clone().try_acquire_owned() {
+                Err(_) => me.send(Msg::Error("status: two answers are being prepared already; ask again".into())).await,
+                Ok(permit) => {
+                    let (this, tx, client) = (self.clone(), me.tx.clone(), me.client.clone());
+                    tokio::spawn(async move {
+                        let reply = match this.answer_status(&client, args).await {
+                            Ok(c) => Msg::Capacity(serde_json::to_value(c).unwrap_or(Value::Null)),
+                            Err(e) => Msg::Error(format!("status: {e:#}")),
+                        };
+                        drop(permit);
+                        let _ = tx.send(reply).await;
+                    });
+                }
+            },
             other => me.send(Msg::Error(format!("unexpected message {other:?}"))).await,
         }
     }
@@ -836,6 +873,39 @@ impl Daemon {
         std::fs::read_dir(self.owners_dir()).into_iter().flatten().flatten()
             .filter_map(|e| Some((e.file_name().to_str()?.to_string(), std::fs::read_to_string(e.path()).ok()?)))
             .collect()
+    }
+
+    /// Agent jobs running here, every laptop's, and those of `client`'s.
+    fn job_counts(&self, client: &str) -> (usize, usize) {
+        let ids: Vec<String> = self.live.lock().unwrap().keys().cloned().collect();
+        let (mut all, mut mine) = (0, 0);
+        for id in ids {
+            let Ok(meta) = self.ops.meta(&id) else { continue };
+            if meta.op != "agent_job" {
+                continue;
+            }
+            all += 1;
+            let owner = |j: &String| std::fs::read_to_string(self.root.join("data/jobs").join(j).join(".owner")).ok();
+            if meta.job.as_ref().and_then(owner).is_some_and(|o| o == client) {
+                mine += 1;
+            }
+        }
+        (all, mine)
+    }
+
+    /// `status` for `client` (spec §7.3); a bad question is refused without echoing it.
+    async fn answer_status(&self, client: &str, args: Value) -> Result<super::status::Capacity> {
+        let args: super::status::StatusArgs = serde_json::from_value(args).map_err(|_| anyhow!("bad arguments"))?;
+        super::status::check_args(&args)?;
+        // Named, not quoted: a YAML error holds the file's text and the worker's own path.
+        let (limits, max) = worker_boxes(&self.root).and_then(|b| crate::stack::limits(&b))
+            .and_then(|l| Ok((l, worker_jobs_max(&self.root)?)))
+            .map_err(|_| anyhow!("the worker's config/local/worker/profile.yaml has an invalid `boxes:` or `jobs_max`; fix it on the worker"))?;
+        let facts = super::status::gather(self.host_docker.as_deref(), &self.root).await;
+        let (running, mine) = self.job_counts(client);
+        let jobs = super::status::Jobs { running, mine, max };
+        let ops = self.live.lock().unwrap().len();
+        Ok(super::status::capacity(&facts, &args, &limits, jobs, ops, &self.owners(), client, &self.root.join("data/worktrees")))
     }
 
     async fn run_op(self: Arc<Self>, id: String, op: String, a: Value, owner: Session) -> Result<Value> {
@@ -2406,5 +2476,69 @@ exit 0
         assert_eq!(out["output"]["refs"], json!([["ui", copy]]));
         job.ref_names = vec!["../../etc".into()];
         assert!(c.run("j2", "agent_job", serde_json::to_value(&job).unwrap()).await.unwrap_err().contains("invalid box key"));
+    }
+
+    #[tokio::test]
+    async fn status_names_only_the_asking_laptops_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("config/local/worker")).unwrap();
+        std::fs::write(tmp.path().join("config/local/worker/profile.yaml"), "boxes: {max: 3}\njobs_max: 4\n").unwrap();
+        let _d = up(tmp.path()).await;
+        let sock = socket_path(tmp.path());
+        let mut a = Client::hello_as(&sock, "laptop-a").await;
+        let mut job = serde_json::to_value(fake_job(&["l1", "l2", "l3", "l4"], 300)).unwrap();
+        job["id"] = json!("job-of-a");
+        a.send(&start("op-of-a", "agent_job", job)).await;
+        assert!(matches!(a.recv().await, Some(Msg::Started { .. })));
+        let ask = json!({"agent_images": ["dat/agent-base"], "repos": [{"name": "calc", "image": "dat/agent-base"}]});
+        let mut b = Client::hello_as(&sock, "laptop-b").await;
+        b.send(&Msg::Status(ask.clone())).await;
+        let Some(Msg::Capacity(v)) = b.recv().await else { panic!("no capacity") };
+        let cap: super::super::status::Capacity = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!((cap.version.as_str(), cap.protocol), (env!("CARGO_PKG_VERSION"), proto::VERSION));
+        assert_eq!((cap.jobs.running, cap.jobs.mine, cap.jobs.max, cap.ops), (1, 0, Some(4), 1));
+        assert_eq!(cap.boxes.max, 3);
+        assert!(cap.docker.is_none(), "in-process daemons never ask the host's Docker");
+        assert!(!cap.repos["calc"].ok && cap.repos["calc"].why.contains("Docker"), "{:?}", cap.repos);
+        let text = v.to_string();
+        for private in ["job-of-a", "op-of-a", "laptop-a", "sekrit-token"] {
+            assert!(!text.contains(private), "{private} in {text}");
+        }
+        a.send(&Msg::Status(ask)).await;
+        loop {
+            match a.recv().await {
+                Some(Msg::Capacity(v)) => break assert_eq!(v["jobs"]["mine"], 1),
+                Some(_) => continue,
+                None => panic!("closed"),
+            }
+        }
+        b.send(&Msg::Status(json!({"repos": [{"name": "../x"}]}))).await;
+        assert!(matches!(b.recv().await, Some(Msg::Error(e)) if e.starts_with("status:")));
+    }
+
+    #[tokio::test]
+    async fn a_bad_worker_profile_fails_status_without_quoting_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        std::fs::create_dir_all(tmp.path().join("config/local/worker")).unwrap();
+        std::fs::write(tmp.path().join("config/local/worker/profile.yaml"), "jobs_max: sekrit-value\n").unwrap();
+        let mut c = Client::hello_as(&socket_path(tmp.path()), "laptop").await;
+        c.send(&Msg::Status(json!({}))).await;
+        let Some(Msg::Error(e)) = c.recv().await else { panic!("no error") };
+        assert!(e.starts_with("status:") && e.contains("jobs_max"), "{e}");
+        assert!(!e.contains("sekrit") && !e.contains(&tmp.path().display().to_string()), "{e}");
+    }
+
+    #[test]
+    fn the_worker_owner_caps_jobs() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(worker_jobs_max(tmp.path()).unwrap(), None);
+        std::fs::create_dir_all(tmp.path().join("config/local/worker")).unwrap();
+        std::fs::write(tmp.path().join("config/local/worker/profile.yaml"), "boxes: {max: 1}\n").unwrap();
+        assert_eq!(worker_jobs_max(tmp.path()).unwrap(), None);
+        std::fs::write(tmp.path().join("config/local/worker/profile.yaml"), "jobs_max: 2\n").unwrap();
+        assert_eq!(worker_jobs_max(tmp.path()).unwrap(), Some(2));
+        std::fs::write(tmp.path().join("config/local/worker/profile.yaml"), "jobs_max: 0\n").unwrap();
+        assert!(worker_jobs_max(tmp.path()).is_err());
     }
 }

@@ -903,7 +903,7 @@ pub fn doctor(root: &Path) -> Result<Vec<Value>> {
         let runtimes = std::process::Command::new("docker").args(["info", "--format", "{{json .Runtimes}}"]).output()
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
         out.push(if runtimes.contains("sysbox-runc") { ok("Sysbox", "runtime registered".into()) }
-            else { fail("Sysbox", "install Sysbox (https://github.com/nestybox/sysbox); on Fedora use the static binaries from the Ubuntu .deb and register `sysbox-runc` in /etc/docker/daemon.json".into()) });
+            else { fail("Sysbox", crate::stack::SYSBOX_FIX.into()) });
         let worktrees = root.join("data/worktrees");
         out.push(match std::fs::create_dir_all(&worktrees).map_err(anyhow::Error::from).and_then(|_| crate::stack::mount_ok(&worktrees)) {
             Ok(true) => ok("Worktrees mount", "nosuid,nodev".into()),

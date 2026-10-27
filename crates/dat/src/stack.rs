@@ -556,6 +556,8 @@ pub fn mount_flags_ok(options: &str) -> bool {
 pub const MOUNT_FIX: &str = "box repos need the worktrees folder on a nosuid,nodev mount (box root writes files as host root): \
     sudo mount --bind -o nosuid,nodev <dir> <dir>, and add `<dir> <dir> none bind,nosuid,nodev 0 0` to /etc/fstab";
 
+pub const SYSBOX_FIX: &str = "install Sysbox (https://github.com/nestybox/sysbox); on Fedora use the static binaries from the Ubuntu .deb and register `sysbox-runc` in /etc/docker/daemon.json";
+
 pub fn mount_ok(dir: &Path) -> anyhow::Result<bool> {
     let out = std::process::Command::new("findmnt").args(["-n", "-o", "OPTIONS", "-T"]).arg(dir).output()?;
     anyhow::ensure!(out.status.success(), "findmnt {} failed", dir.display());

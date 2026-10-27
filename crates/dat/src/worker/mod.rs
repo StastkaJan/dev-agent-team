@@ -10,6 +10,7 @@ pub mod pipe;
 pub(crate) mod testing;
 pub mod proto;
 pub mod remote;
+pub mod status;
 pub mod tunnel;
 
 /// Result text of ops the daemon failed at startup; the laptop maps it to `WorkerRestarted`.
