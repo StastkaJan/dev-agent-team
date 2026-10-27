@@ -104,6 +104,14 @@ pub struct RemoteOp {
     /// Set once a restarted `dat serve` followed the op to its end; the next call of `role`
     /// uses it instead of running the job again.
     pub outcome: Option<crate::runner::Outcome>,
+    /// `input_digest` of the call's input: a settled outcome stands in only for the same call
+    /// (a reviewer's later round has other input). `None` in ops saved before it existed.
+    pub input: Option<String>,
+}
+
+/// A stable digest of an agent call's input (FNV-1a of its JSON).
+fn input_digest(input: &Value) -> String {
+    format!("{:016x}", crate::tracker::fnv1a(input.to_string().as_bytes()))
 }
 
 pub struct App {
@@ -468,12 +476,14 @@ impl App {
         if ctx.remote_op.as_ref().is_some_and(|r| r.outcome.is_none()) {
             self.settle_op(key, ctx, &*exec).await?;
         }
-        // A settled op's outcome stands in for this call if the role matches; anything else is
-        // stale: its job ends here and its uncommitted work goes.
+        // A settled op's outcome stands in for this call if it was the same call (role and
+        // input); anything else is stale: its job ends here and its uncommitted work goes.
+        let digest = input_digest(&input);
         let mut settled: Option<(RemoteOp, crate::runner::Outcome)> = None;
         if let Some(r) = ctx.remote_op.clone() {
+            let same_call = r.role == role && r.input.as_ref().is_none_or(|d| d == &digest);
             match r.outcome.clone() {
-                Some(out) if remote && r.role == role => settled = Some((r, out)),
+                Some(out) if remote && same_call => settled = Some((r, out)),
                 _ => {
                     self.db(|c| db::event(c, Some(key), Some(&r.job), "job_finished", &json!({
                         "role": r.role, "credential": r.credential, "error": "stale: settled after a restart for another step", "cost_usd": 0.0})))?;
@@ -498,12 +508,19 @@ impl App {
                 (Some(w), true) => Some(exec.head(w).await?),
                 _ => None,
             };
-            let (cred_id, state, op, out) = match settled.take() {
+            // `recorded`: a crash came after this op's `job_finished` but before the run forgot
+            // the op; its events (and quota) are not written twice.
+            let (cred_id, state, op, recorded, out) = match settled.take() {
                 Some((r, out)) => {
                     let state = self.db(|c| db::cred_state(c, &r.credential))?;
-                    self.db(|c| db::event(c, Some(key), Some(&job_id), "job_started",
-                        &json!({"role": role, "credential": r.credential, "resumed": true})))?;
-                    (r.credential, state, Some(r.op), Ok(out))
+                    let recorded = self.db(|c| Ok(c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM events WHERE job_id = ?1 AND kind = 'job_finished' AND json_extract(json, '$.op') = ?2)",
+                        params![job_id, r.op], |row| row.get::<_, bool>(0))?))?;
+                    if !recorded {
+                        self.db(|c| db::event(c, Some(key), Some(&job_id), "job_started",
+                            &json!({"role": role, "credential": r.credential, "resumed": true})))?;
+                    }
+                    (r.credential, state, Some(r.op), recorded, Ok(out))
                 }
                 None => {
                     let cred_id = {
@@ -533,18 +550,21 @@ impl App {
                     if remote {
                         // Saved first: a restarted serve follows this op instead of starting over.
                         // At most one op per run (and so per job) is ever live.
-                        ctx.remote_op = Some(RemoteOp { op: op.clone(), job: job_id.clone(), role: role.into(), credential: cred_id.clone(), outcome: None });
+                        ctx.remote_op = Some(RemoteOp { op: op.clone(), job: job_id.clone(), role: role.into(), credential: cred_id.clone(), outcome: None,
+                            input: Some(digest.clone()) });
                         self.save_ctx(key, ctx)?;
                     }
                     let out = exec.agent_job(spec, &op, &mut |_: &str, sig: &Signal| pool::apply(&mut state, sig, db::now())).await;
                     drop(reservation);
-                    (cred_id, state, remote.then_some(op), out)
+                    (cred_id, state, remote.then_some(op), false, out)
                 }
             };
             let out = match out {
                 Ok(out) => out,
                 Err(e) => {
                     let restarted = e.downcast_ref::<crate::worker::WorkerRestarted>().is_some();
+                    // A verdict names its op; a lost worker's error doesn't (the op runs on).
+                    let verdict = op.as_ref().filter(|_| crate::worker::settled_err(&e));
                     // Close the job_started above, or the app shows a job that never ends.
                     self.db(|c| {
                         if restarted {
@@ -552,7 +572,7 @@ impl App {
                         }
                         let error = if restarted { "worker restarted".to_string() } else { format!("{e:#}") };
                         db::event(c, Some(key), Some(&job_id), "job_finished", &json!({
-                            "role": role, "credential": cred_id, "error": error, "cost_usd": 0.0}))
+                            "role": role, "credential": cred_id, "error": error, "cost_usd": 0.0, "op": verdict}))
                     })?;
                     // Forget the op only on a verdict about it: a lost worker may still run it,
                     // and the next attempt follows it then.
@@ -573,12 +593,15 @@ impl App {
                     return Err(e);
                 }
             };
-            self.db(|c| {
-                db::save_cred_state(c, &state)?;
-                db::event(c, Some(key), Some(&job_id), "job_finished", &json!({
-                    "role": role, "credential": cred_id, "error": out.error.as_ref().map(|e| format!("{e:?}")),
-                    "timed_out": out.timed_out, "cost_usd": out.cost_usd, "tokens": out.tokens, "models": out.models, "output": out.output}))
-            })?;
+            if !recorded {
+                self.db(|c| {
+                    db::save_cred_state(c, &state)?;
+                    db::event(c, Some(key), Some(&job_id), "job_finished", &json!({
+                        "role": role, "credential": cred_id, "error": out.error.as_ref().map(|e| format!("{e:?}")),
+                        "timed_out": out.timed_out, "cost_usd": out.cost_usd, "tokens": out.tokens, "models": out.models,
+                        "output": out.output, "op": op}))
+                })?;
+            }
             self.forget_op(key, ctx, &*exec, op.as_deref())?;
             // Every arm below runs host git on the worktree (commit_all or reset_to).
             if wt.is_some() && writes {
@@ -676,12 +699,9 @@ impl App {
         let (state, _, mut ctx) = self.load(key)?;
         ctx.note = Some("Stopped by user".into());
         // A worker run's op: the dropped call cancelled it, but its result may have been
-        // stored before (a cancel racing the follow). The run is over: ack it either way.
-        if let Some(r) = ctx.remote_op.take() {
-            if let Err(e) = self.executor(&ctx).and_then(|exec| exec.ack(&r.op)) {
-                eprintln!("{key}: ack {}: {e:#}", r.op);
-            }
-        }
+        // stored before (a cancel racing the follow). The run is over: acked either way, once
+        // the cleared ctx is saved.
+        let op = ctx.remote_op.take();
         // The step future and its containers have been dropped before closing the run.
         self.db(|c| {
             c.execute(
@@ -694,6 +714,11 @@ impl App {
             Ok(())
         })?;
         self.save(key, state, IssueState::Done, Some(state), &ctx)?;
+        if let Some(r) = op {
+            if let Err(e) = self.executor(&ctx).and_then(|exec| exec.ack(&r.op)) {
+                eprintln!("{key}: ack {}: {e:#}", r.op);
+            }
+        }
         self.db(|c| { c.execute("DELETE FROM stop_requests WHERE key=?1", [key])?; Ok(()) })
     }
 
@@ -975,6 +1000,8 @@ impl App {
             ctx.base_sha = Some(exec.head(&wt).await?);
             if exec.worker().is_some() {
                 ctx.synced_sha = ctx.base_sha.clone();
+                // Made by this serve: nothing of a previous one to settle.
+                self.settled.lock().unwrap().insert(key.to_string());
             }
             ctx.branch = Some(branch);
             ctx.worktree = Some(wt);
@@ -1154,8 +1181,9 @@ impl App {
 
     /// After a `dat serve` restart, before anything touches a worker run's worktree: follow the
     /// agent op it left running to its end (the next call of that role uses the outcome), or,
-    /// with no op, drop uncommitted work (once per run per serve). Waiting states never need
-    /// the worker: an op left there is followed once the run moves on.
+    /// with no op, drop uncommitted work, as `recover` does here. Only after a restart: a
+    /// worktree this serve made (or saw settled) keeps what setup and the gates wrote. Waiting
+    /// states never need the worker: an op left there is followed once the run moves on.
     pub(crate) async fn settle_remote(&self, key: &str, state: IssueState, ctx: &mut Ctx) -> Result<()> {
         use IssueState::*;
         if ctx.worker.is_none() {
@@ -1163,18 +1191,31 @@ impl App {
         }
         let waiting = matches!(state, NeedsInfo | PlanReview | Escalated | WaitingQuota | Done | CiWait | Uat | PrReady | PrMonitor);
         let pending = !waiting && ctx.remote_op.as_ref().is_some_and(|r| r.outcome.is_none());
-        let uses_worktree = ctx.worktree.is_some() && matches!(state, Planning | Chunks | CodeReview | Verify | PrDraft);
         let fresh = !self.settled.lock().unwrap().contains(key);
-        if !(pending || uses_worktree && fresh) {
+        let mark = || { self.settled.lock().unwrap().insert(key.to_string()); };
+        if pending {
+            let exec = self.executor(ctx)?;
+            self.settle_op(key, ctx, &*exec).await?;
+            mark();
             return Ok(());
         }
-        let exec = self.executor(ctx)?;
-        if pending {
-            self.settle_op(key, ctx, &*exec).await?;
-        } else if ctx.remote_op.is_none() {
+        if !fresh {
+            return Ok(());
+        }
+        // The first step of this serve that sees the run. Its worktree is made only by
+        // `ensure_worktree`, which marks the run settled: one that exists now is a prior serve's.
+        if ctx.worktree.is_none() {
+            mark();
+            return Ok(());
+        }
+        if !matches!(state, Planning | Chunks | CodeReview | Verify | PrDraft) {
+            return Ok(()); // left for the first step that uses the worktree
+        }
+        if ctx.remote_op.is_none() {
+            let exec = self.executor(ctx)?;
             self.discard_work(key, ctx, &*exec).await?;
         }
-        self.settled.lock().unwrap().insert(key.to_string());
+        mark();
         Ok(())
     }
 
@@ -1243,6 +1284,13 @@ impl App {
         self.fetch_back(key, ctx, exec).await?;
         let sha = ctx.synced_sha.clone().context("nothing was fetched back from the worker")?;
         let source = repo.source_path().context("repository checkout")?;
+        // The worker owns only the run's commits: what it hands back must build on the run's
+        // start (for a continued PR, the PR head it was synced from), or the push would drop
+        // history it was never given.
+        let base = ctx.base_sha.clone().context("base_sha")?;
+        anyhow::ensure!(git::valid_sha(&base) && git::is_ancestor(&source, &base, &sha),
+            "worker {}: refusing to publish {sha} for {key}: it does not contain the run's start {base}",
+            exec.worker().unwrap_or_default());
         if repo.vcs == "local" {
             // The local VCS reads PR branches from the source checkout.
             git::update_ref(&source, &format!("refs/heads/{branch}"), &sha)
@@ -2099,6 +2147,125 @@ mod tests {
             app.save_ctx("W-1", &ctx).unwrap();
             ctx
         }
+
+        /// Starts a `lead` job and "crashes" `app` once the laptop has two of its lines: no
+        /// destructor runs, so the op isn't cancelled. Returns the job id.
+        async fn crash_mid_job(&self, app: &App, ctx: &mut Ctx, input: Value) -> String {
+            let mut fut = Box::pin(app.agent("W-1", ctx, "lead", input));
+            let job = loop {
+                tokio::select! {
+                    _ = &mut fut => panic!("the job ended before the simulated restart"),
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+                }
+                if let Some(r) = app.load("W-1").unwrap().2.remote_op {
+                    if transcript(self.laptop.path(), &r.job).lines().count() >= 2 {
+                        break r.job;
+                    }
+                }
+            };
+            std::mem::forget(fut);
+            job
+        }
+    }
+
+    #[tokio::test]
+    async fn a_worker_run_keeps_setup_output_without_a_restart() {
+        let w = WorkerRun::new().await;
+        let app = w.app();
+        let issue: Issue = serde_json::from_str(r#"{"key":"W-1","summary":"test"}"#).unwrap();
+        app.db(|c| enqueue(c, &issue, "test")).unwrap();
+        // The first Planning step: settled before its worktree exists, then made.
+        let mut ctx = Ctx { repo: Some("calc".into()), worker: Some("w".into()), ..Default::default() };
+        app.settle_remote("W-1", IssueState::Planning, &mut ctx).await.unwrap();
+        app.ensure_worktree("W-1", &mut ctx).await.unwrap();
+        app.save_ctx("W-1", &ctx).unwrap();
+        // What a `setup:` gate leaves (vendor/, node_modules/): untracked, uncommitted.
+        let wt = ctx.worktree.clone().unwrap();
+        std::fs::create_dir_all(wt.join("vendor")).unwrap();
+        std::fs::write(wt.join("vendor/autoload.php"), "<?php").unwrap();
+        for state in [IssueState::Planning, IssueState::Chunks] {
+            app.settle_remote("W-1", state, &mut ctx).await.unwrap();
+            assert!(wt.join("vendor/autoload.php").exists(), "no restart, nothing discarded ({state:?})");
+        }
+        // A restarted serve while waiting doesn't touch the worker; its first worktree step
+        // drops what the old serve left.
+        let app2 = w.app();
+        app2.settle_remote("W-1", IssueState::Escalated, &mut ctx).await.unwrap();
+        assert!(wt.join("vendor/autoload.php").exists());
+        app2.settle_remote("W-1", IssueState::Planning, &mut ctx).await.unwrap();
+        assert!(!wt.join("vendor").exists(), "after a restart, as `recover` does here");
+    }
+
+    #[tokio::test]
+    async fn publish_refuses_worker_history_without_the_runs_start() {
+        let w = WorkerRun::new().await;
+        let app = w.app();
+        let mut ctx = w.started(&app).await;
+        let wt = ctx.worktree.clone().unwrap();
+        // The worker replaces the run branch with a commit that has no parent.
+        let git = crate::worker::testing::git;
+        let rogue = git(&wt, &["commit-tree", "HEAD^{tree}", "-m", "rogue"]);
+        git(&wt, &["reset", "-q", "--hard", &rogue]);
+        let exec = app.executor(&ctx).unwrap();
+        let repo = app.repo(&ctx).unwrap().clone();
+        let e = app.publish("W-1", &mut ctx, &repo, &*exec).await.unwrap_err().to_string();
+        assert!(e.contains("does not contain the run's start") && e.contains(&w.base), "{e}");
+        assert_eq!(ctx.synced_sha.as_deref(), Some(rogue.as_str()), "fetched, but not published");
+        let out = std::process::Command::new("git").arg("-C").arg(&w.src).args(["rev-parse", "--verify", "-q", "refs/heads/w-W-1"]).output().unwrap();
+        assert!(!out.status.success(), "no PR branch was made");
+    }
+
+    #[tokio::test]
+    async fn a_settled_outcome_stands_in_only_for_the_same_call() {
+        let w = WorkerRun::new().await;
+        let app = w.app();
+        let mut ctx = w.started(&app).await;
+        let job = w.crash_mid_job(&app, &mut ctx, json!({"script_lines": 4, "gap_ms": 100, "round": 1})).await;
+        let app2 = w.app();
+        let (state, _, mut ctx) = app2.load("W-1").unwrap();
+        app2.settle_remote("W-1", state, &mut ctx).await.unwrap();
+        // The same role, another round: a new job.
+        let out = app2.agent("W-1", &mut ctx, "lead", json!({"script_lines": 1, "round": 2})).await.unwrap();
+        assert_ne!(out["_job"], job.as_str());
+        app2.db(|c| {
+            let stale: String = c.query_row("SELECT json_extract(json, '$.error') FROM events WHERE job_id = ?1 AND kind = 'job_finished'", [&job], |r| r.get(0))?;
+            assert!(stale.starts_with("stale"), "{stale}");
+            Ok(())
+        }).unwrap();
+        assert_eq!(unacked_ops(w.laptop.path()), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_crash_after_the_jobs_end_was_recorded_records_it_once() {
+        let w = WorkerRun::new().await;
+        let app = w.app();
+        let mut ctx = w.started(&app).await;
+        let input = json!({"script_lines": 2});
+        let out = app.agent("W-1", &mut ctx, "lead", input.clone()).await.unwrap();
+        let job = out["_job"].as_str().unwrap().to_string();
+        let op: String = app.db(|c| Ok(c.query_row("SELECT json_extract(json, '$.op') FROM events WHERE job_id = ?1 AND kind = 'job_finished'", [&job], |r| r.get(0))?)).unwrap();
+        // As if the serve died after `job_finished`, before the run forgot the op: ctx still
+        // names it, and its stored result is still there.
+        ctx.remote_op = Some(RemoteOp { op: op.clone(), job: job.clone(), role: "lead".into(), credential: "c1".into(), outcome: None,
+            input: Some(input_digest(&input)) });
+        app.save_ctx("W-1", &ctx).unwrap();
+        let stored = crate::runner::Outcome { output: Some(json!({"status": "done", "summary": "scripted"})), ..Default::default() };
+        std::fs::write(w.laptop.path().join("data/workers/ops").join(format!("{op}.seq")),
+            json!({"next": 2, "offset": 0, "result": {"ok": stored}}).to_string()).unwrap();
+        let app2 = w.app();
+        let (state, _, mut ctx) = app2.load("W-1").unwrap();
+        app2.settle_remote("W-1", state, &mut ctx).await.unwrap();
+        let out = app2.agent("W-1", &mut ctx, "lead", input).await.unwrap();
+        assert_eq!(out["_job"], job.as_str());
+        app2.db(|c| {
+            for kind in ["job_started", "job_finished"] {
+                let n: u32 = c.query_row("SELECT COUNT(*) FROM events WHERE job_id = ?1 AND kind = ?2", params![job, kind], |r| r.get(0))?;
+                assert_eq!(n, 1, "{kind} once: quota counts the job once");
+            }
+            Ok(())
+        }).unwrap();
+        assert!(ctx.remote_op.is_none());
+        assert_eq!(unacked_ops(w.laptop.path()), Vec::<String>::new());
     }
 
     #[tokio::test]
@@ -2284,7 +2451,7 @@ mod tests {
         std::fs::write(&seq, r#"{"next":3,"offset":10,"result":{"err":"cancelled"}}"#).unwrap();
         let (_, _, mut ctx) = app.load("S-1").unwrap();
         ctx.worker = Some("w".into());
-        ctx.remote_op = Some(RemoteOp { op: "op-s".into(), job: "S-1-lead-x".into(), role: "lead".into(), credential: "c1".into(), outcome: None });
+        ctx.remote_op = Some(RemoteOp { op: "op-s".into(), job: "S-1-lead-x".into(), role: "lead".into(), credential: "c1".into(), ..Default::default() });
         app.save_ctx("S-1", &ctx).unwrap();
         app.db(|c| db::request_stop(c, "S-1")).unwrap();
         app.step_cancellable("S-1").await.unwrap();

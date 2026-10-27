@@ -63,7 +63,7 @@ impl Issue {
 }
 
 /// Stable across Rust versions, unlike DefaultHasher; hashes are persisted.
-fn fnv1a(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf29ce484222325, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3))
 }
 
