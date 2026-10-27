@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # MCP gateway e2e: Loki fixture + dat/mcp image, then either the gateway tests or a real
-# `dat run --role log_checker` against the fixture.
+# `dat run log_checker --input '{}'` against the fixture.
 #
 # IMPORTANT: run from the checkout whose `dat serve` / dat-proxy is live. The run creates the real
 # `dat-mcp` container and grants through that proxy's allow dir (data/proxy/allow of THIS checkout).

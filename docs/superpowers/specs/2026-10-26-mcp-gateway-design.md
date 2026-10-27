@@ -639,7 +639,7 @@ This spec doesn't build the remote path, but it must not block it:
   - an image change while a grant exists defers the recreate;
   - `McpUnavailable` escalates, with one deduplicated inbox item per server that closes on
     the next healthy check.
-- **e2e: `dat run --role log_checker`** (Haiku), against the seeded Loki fixture through
+- **e2e: `dat run log_checker --input '{}'`** (Haiku), against the seeded Loki fixture through
   the real gateway. `dat-sandbox-e2e` only drives the issue and PR tracks, and no
   issue-track role uses MCP in v1. Required results:
   - `input.json` contains `mcp_prefetch`;

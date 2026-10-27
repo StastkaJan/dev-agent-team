@@ -558,7 +558,7 @@ on a local 127.0.0.1 callback. Settings → MCP servers has a **Log in** button.
 or `needs_login`, and whether a restart is pending. `dat doctor` adds rows for the
 image (`dat/mcp`), the MCP config, and the OAuth login state per server.
 
-**Inbox**: an `MCP down` or `MCP login` item (one per server) appears when a job's
+**Inbox**: an "MCP server <name> unavailable" (`mcp_down`) or "Re-authorize <name>" (`mcp_login`) item (one per server) appears when a job's
 server is unhealthy. In v1 that job escalates instead of waiting. The item closes
 by itself once the server is healthy again.
 
