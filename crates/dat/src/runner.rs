@@ -302,17 +302,18 @@ impl Drop for BoxFreeze {
 }
 
 /// Waits until `container` runs or ended (its mounts are resolved then), `exited` says the
-/// `docker run` process is gone, or `limit` passed.
-async fn wait_started(docker: &str, container: &str, mut exited: impl FnMut() -> bool, limit: std::time::Duration) {
+/// `docker run` process is gone (true), or `limit` passed (false).
+async fn wait_started(docker: &str, container: &str, mut exited: impl FnMut() -> bool, limit: std::time::Duration) -> bool {
     let until = std::time::Instant::now() + limit;
     while std::time::Instant::now() < until {
         let out = tokio::process::Command::new(docker).args(["inspect", "-f", "{{.State.Status}}", container])
             .stderr(Stdio::null()).output().await;
         if out.is_ok_and(|o| matches!(String::from_utf8_lossy(&o.stdout).trim(), "running" | "paused" | "exited" | "dead")) || exited() {
-            return;
+            return true;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
+    false
 }
 
 /// `run` with the prompt and schema already loaded. `on_line` sees each raw stream line with
@@ -322,6 +323,11 @@ pub async fn run_with(job: &Job<'_>, schema: &str, prompt: &str, on_line: impl F
 }
 
 async fn run_with_docker(docker: &str, job: &Job<'_>, schema: &str, prompt: &str, on_line: impl FnMut(&str, &Signal)) -> Result<Outcome> {
+    run_with_docker_limit(docker, FREEZE_LIMIT, job, schema, prompt, on_line).await
+}
+
+async fn run_with_docker_limit(docker: &str, limit: std::time::Duration, job: &Job<'_>, schema: &str, prompt: &str,
+    on_line: impl FnMut(&str, &Signal)) -> Result<Outcome> {
     let a = job.agent;
     check_token_var(&job.token.0)?;
     let run_box = job.worktree.and_then(|wt| wt.file_name()?.to_str().filter(|k| crate::stack::valid_key(k)).map(crate::stack::box_name));
@@ -348,7 +354,18 @@ async fn run_with_docker(docker: &str, job: &Job<'_>, schema: &str, prompt: &str
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()?;
-    wait_started(docker, &name, || child.try_wait().is_ok_and(|s| s.is_some()), FREEZE_LIMIT).await;
+    if !wait_started(docker, &name, || child.try_wait().is_ok_and(|s| s.is_some()), limit).await {
+        // Never thaw the box while this container could still resolve its mounts: it goes
+        // first, and so does the `docker run` that could still create it.
+        let rm = || tokio::process::Command::new(docker).args(["rm", "-f", &name]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        let _ = rm().await;
+        if tokio::time::timeout(std::time::Duration::from_secs(10), child.wait()).await.is_err() {
+            let _ = child.kill().await;
+            let _ = rm().await;
+        }
+        freeze.unpause();
+        anyhow::bail!("agent container did not start within {} s; box was kept frozen until it was removed", limit.as_secs());
+    }
     freeze.unpause();
     read(docker, job, child, on_line).await
 }
@@ -829,6 +846,34 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         (script.display().to_string(), log)
+    }
+
+    /// A `docker` whose agent container never gets past `created`: `run` waits until `rm -f`.
+    fn stuck_docker(dir: &Path) -> (String, PathBuf) {
+        let log = dir.join("docker.log");
+        let script = dir.join("docker");
+        std::fs::write(&script, format!(
+            "#!/bin/sh\nlog='{0}'\ncase \"$1 $4\" in\n  'inspect dat-box-'*) echo 'true false';;\n  inspect*) echo created; exit 0;;\n  rm*) touch '{0}.removed';;\n  run*) echo \"$*\" >> \"$log\"; while [ ! -e '{0}.removed' ]; do sleep 0.05; done; exit 0;;\nesac\necho \"$*\" >> \"$log\"\nexit 0\n",
+            log.display())).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (script.display().to_string(), log)
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_never_starts_is_removed_before_the_box_thaws() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (wt, job_dir) = fake_root(tmp.path());
+        let a = agent("rw", &["ro"], &[]);
+        let token = ("CLAUDE_CODE_OAUTH_TOKEN".to_string(), "v".to_string());
+        let job = Job { id: "t5-freeze-j1", agent: &a, worktree: Some(&wt), job_dir: &job_dir,
+            token: &token, model_override: None, proxy_key: "k1", refs: &[] };
+        let (docker, log) = stuck_docker(tmp.path());
+        let limit = std::time::Duration::from_millis(500);
+        let e = run_with_docker_limit(&docker, limit, &job, "{}", "p", |_, _| {}).await.unwrap_err();
+        assert!(e.to_string().contains("did not start within") && e.to_string().contains("kept frozen until it was removed"), "{e}");
+        assert_eq!(calls(&log), ["inspect -f {{.State.Running}} {{.State.Paused}} dat-box-K-1", "pause dat-box-K-1", "run",
+            "rm -f dat-t5-freeze-j1", "unpause dat-box-K-1"], "the container goes before the box thaws");
     }
 
     /// The fake docker's calls, `run …` shortened to `run`.
