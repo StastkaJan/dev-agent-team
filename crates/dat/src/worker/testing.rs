@@ -126,6 +126,80 @@ impl Executor for FakeExecutor {
     }
 }
 
+/// The real `LocalExecutor` for git and gates, but agent jobs that write `agent.txt` (holding
+/// the job id) and print `input.script_lines` lines `input.gap_ms` apart instead of starting
+/// Claude: the issue track can run on an in-process worker.
+pub(crate) struct ScriptedExecutor(pub crate::executor::LocalExecutor);
+
+impl Executor for ScriptedExecutor {
+    fn worker(&self) -> Option<&str> {
+        None
+    }
+
+    fn sync_code<'a>(&'a self, spec: &'a SyncSpec) -> BoxFut<'a, ()> {
+        self.0.sync_code(spec)
+    }
+
+    fn fetch_commits<'a>(&'a self, spec: &'a FetchSpec) -> BoxFut<'a, Option<String>> {
+        self.0.fetch_commits(spec)
+    }
+
+    fn prepare_worktree<'a>(&'a self, spec: &'a WorktreeSpec) -> BoxFut<'a, PathBuf> {
+        self.0.prepare_worktree(spec)
+    }
+
+    fn restart<'a>(&'a self, wt: &'a Path, branch: &'a str, base: &'a str) -> BoxFut<'a, ()> {
+        self.0.restart(wt, branch, base)
+    }
+
+    fn forget<'a>(&'a self, key: &'a str) -> BoxFut<'a, ()> {
+        self.0.forget(key)
+    }
+
+    fn agent_job<'a>(&'a self, spec: JobSpec, _op: &'a str, on_line: LineSink<'a>) -> BoxFut<'a, Outcome> {
+        Box::pin(async move {
+            if let Some(wt) = &spec.worktree {
+                std::fs::write(wt.join("agent.txt"), &spec.id)?;
+            }
+            let gap = spec.input["gap_ms"].as_u64().unwrap_or(0);
+            for i in 0..spec.input["script_lines"].as_u64().unwrap_or(1) {
+                let line = json!({"type": "assistant", "message": {"content": [{"type": "text", "text": format!("step {i}")}]}}).to_string();
+                on_line(&line, &dat_core::stream::parse_line(&line));
+                tokio::time::sleep(Duration::from_millis(gap)).await;
+            }
+            Ok(Outcome { output: Some(json!({"status": "done", "summary": "scripted"})), ..Default::default() })
+        })
+    }
+
+    fn resume_job<'a>(&'a self, op: &'a str, job: &'a str, on_line: LineSink<'a>) -> BoxFut<'a, Outcome> {
+        self.0.resume_job(op, job, on_line)
+    }
+
+    fn cancel<'a>(&'a self, op: &'a str) -> BoxFut<'a, ()> {
+        self.0.cancel(op)
+    }
+
+    fn gate<'a>(&'a self, spec: &'a GateSpec, kind: GateKind, sink: crate::stack::Sink) -> BoxFut<'a, Vec<GateResult>> {
+        self.0.gate(spec, kind, sink)
+    }
+
+    fn git<'a>(&'a self, wt: &'a Path, op: GitOp) -> BoxFut<'a, GitOut> {
+        self.0.git(wt, op)
+    }
+
+    fn sweep<'a>(&'a self, key: &'a str, sink: crate::stack::Sink) -> BoxFut<'a, ()> {
+        self.0.sweep(key, sink)
+    }
+
+    fn teardown<'a>(&'a self, key: &'a str) -> BoxFut<'a, ()> {
+        self.0.teardown(key)
+    }
+
+    fn reap<'a>(&'a self, keep: Vec<String>) -> BoxFut<'a, Reaped> {
+        self.0.reap(keep)
+    }
+}
+
 /// Speaks the protocol line by line, for daemon tests.
 pub(crate) struct Client {
     lines: Lines<BufReader<OwnedReadHalf>>,

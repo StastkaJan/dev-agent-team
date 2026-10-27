@@ -400,6 +400,26 @@ pub fn fsck_connectivity(dir: &Path, sha: &str) -> Result<()> {
     git(dir, &["fsck", "--connectivity-only", "--no-dangling", sha]).map(drop)
 }
 
+/// The commit `base` points at, fetched from origin first if the checkout has one: what a
+/// worker syncs as a run's start point.
+pub fn fresh_start(source: &Path, base: &str) -> Result<String> {
+    check_branch(base)?;
+    let start = fetch_start(source, base)?;
+    git(source, &["rev-parse", "--verify", "-q", &format!("{start}^{{commit}}")])
+}
+
+/// Pushes a laptop ref (a worker run's `refs/dat/run/<key>`) to origin's `remote` branch.
+pub fn push_ref(source: &Path, local_ref: &str, remote: &str) -> Result<()> {
+    check_own_ref(local_ref)?;
+    check_branch(remote)?;
+    git(source, &["push", "-q", "--force-with-lease", "origin", &format!("{local_ref}:refs/heads/{remote}")]).map(drop)
+}
+
+/// A git config value of `dir`; `None` when unset or empty.
+pub fn config_get(dir: &Path, key: &str) -> Option<String> {
+    git(dir, &["config", "--get", key]).ok().filter(|v| !v.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -760,6 +780,29 @@ mod tests {
         remove_worktree(&wt).unwrap();
         assert!(!wt.exists() && !pin_path(&wt).exists());
         assert!(!git(&src, &["worktree", "list"]).unwrap().contains("K-1"));
+    }
+
+    #[test]
+    fn a_fetched_run_ref_is_pushed_to_origin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let origin = tmp.path().join("origin.git");
+        git(tmp.path(), &["init", "-q", "--bare", origin.to_str().unwrap()]).unwrap();
+        let work = tmp.path().join("work");
+        init_repo(&work, "main");
+        std::fs::write(work.join("f"), "1").unwrap();
+        let c = commit_all(&work, "one").unwrap().unwrap();
+        git(&work, &["remote", "add", "origin", origin.to_str().unwrap()]).unwrap();
+        git(&work, &["push", "-q", "origin", "main"]).unwrap();
+        assert_eq!(fresh_start(&work, "main").unwrap(), c, "the commit origin's main points at");
+        update_ref(&work, "refs/dat/run/K-1", &c).unwrap();
+        push_ref(&work, "refs/dat/run/K-1", "dat-K-1").unwrap();
+        assert_eq!(git(&origin, &["rev-parse", "refs/heads/dat-K-1"]).unwrap(), c);
+        assert_eq!(config_get(&work, "user.name").as_deref(), Some("Test"));
+        assert_eq!(config_get(&work, "no.such-key"), None);
+        // Names that could pass for options never reach git.
+        assert!(push_ref(&work, "refs/dat/run/K-1", "-x").is_err());
+        assert!(push_ref(&work, "--force", "dat-K-1").is_err());
+        assert!(fresh_start(&work, "-x").is_err());
     }
 
     #[test]
