@@ -147,6 +147,12 @@ enum Cmd {
         package: String,
         #[arg(long)]
         subagents: bool,
+        /// Add the package's Codex model as a second reviewer (light review; skipped without a Codex credential).
+        #[arg(long)]
+        codex: bool,
+        /// Review with Codex only.
+        #[arg(long, requires = "codex")]
+        no_claude: bool,
         /// Extra guidance passed to every agent of this run.
         #[arg(long)]
         instructions: Option<String>,
@@ -562,8 +568,8 @@ async fn main() -> Result<()> {
             anyhow::ensure!(profile.features().reviews, "reviews app package is disabled for this profile");
             println!("{}", review::list_requests(&root, &profile, &conn).await);
         }
-        Cmd::Review { repo, id, package, subagents, instructions } => {
-            let selection = packages::select(&root, &package, packages::Capability::Review, subagents)?;
+        Cmd::Review { repo, id, package, subagents, codex, no_claude, instructions } => {
+            let selection = packages::select_review(&root, &package, subagents, !no_claude, codex)?;
             let profile = profile::load(&root, &profile::active_name(&root))?;
             anyhow::ensure!(profile.features().reviews, "reviews app package is disabled for this profile");
             let r = profile.repos.get(&repo).with_context(|| format!("repo {repo} not in profile"))?;
@@ -617,9 +623,16 @@ async fn main() -> Result<()> {
         }
         Cmd::Creds { refresh } => {
             for c in config::load_credentials(&root)? {
-                if refresh && !c.codex {
+                if refresh {
                     let mut s = db::cred_state(&conn, &c.id)?;
-                    runner::probe(&root, &c.id, &c.token(&root)?, |sig| pool::apply(&mut s, sig, db::now())).await?;
+                    let token = c.token(&root)?;
+                    if !c.codex {
+                        runner::probe(&root, &c.id, &token, |sig| pool::apply(&mut s, sig, db::now())).await?;
+                    } else if token.0 == "CODEX_AUTH_JSON" {
+                        // An OpenAI API key has no plan windows to read.
+                        let info = config::chatgpt_usage(&token.1).with_context(|| c.id.clone())?;
+                        pool::apply(&mut s, &dat_core::stream::Signal::RateLimit(info), db::now());
+                    }
                     db::save_cred_state(&conn, &s)?;
                 }
                 let s = db::cred_state(&conn, &c.id)?;

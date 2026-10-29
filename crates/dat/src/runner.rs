@@ -671,6 +671,10 @@ async fn run_with_docker(docker: &str, limits: FreezeLimits, job: &Job<'_>, sche
     let mut out = read(docker, job, child, on_line).await?;
     if codex {
         out.output = out.output.map(|o| from_strict(o, &serde_json::from_str(schema).unwrap_or_default()));
+        // Codex reports tokens but no per-model breakdown or cost.
+        let mut usage = serde_json::to_value(out.tokens)?;
+        usage["cost_usd"] = 0.0.into();
+        out.models = serde_json::json!({ model: usage });
     }
     Ok(out)
 }

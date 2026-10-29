@@ -282,6 +282,7 @@ impl App {
         r.read.clear();
         r.new_per_round.clear();
         r.unread.clear();
+        ctx.lead_output = None;
         ctx.worktree = Some(wt);
         ctx.base_sha = Some(base);
         ctx.pr = Some(Pr { id: r.info.id, url: r.info.url.clone() });
@@ -373,19 +374,40 @@ impl App {
         let base = r.since.as_deref().unwrap_or(&r.merge_base);
         let diff = git::diff(&wt, base, false)?;
         let changed = git::changed_files(&wt, base)?;
-        let out = self.agent(key, ctx, "code_reviewer", json!({
+        let input = json!({
             "pr": Self::pr_json(&r), "ticket": Self::ticket_json(&r), "ci": r.ci,
             "diff": diff, "changed_files": changed, "previous": r.previous,
             "incremental": r.since.is_some(),
-        })).await?;
+        });
+        let sel = ctx.package.clone().context("light review without a package")?;
+        // A finished reviewer's findings wait in `candidates` (`job_idx` counts reviewers),
+        // so a restart doesn't run it again.
+        let reviewers = [(sel.claude, "code_reviewer", "lead", "Claude"), (sel.codex, "codex_reviewer", "codex", "Codex")];
+        for (i, (on, role, source, name)) in reviewers.into_iter().enumerate().skip(r.job_idx) {
+            if !on { continue; }
+            let summary = if role == "codex_reviewer" && !self.creds.iter().any(|c| c.codex) {
+                "skipped, no Codex credential.".to_string()
+            } else {
+                let out = self.agent(key, ctx, role, input.clone()).await?;
+                for mut f in out["payload"]["findings"].as_array().cloned().unwrap_or_default() {
+                    f["source"] = json!(source);
+                    Self::rv(ctx)?.candidates.push(f);
+                }
+                out["summary"].as_str().unwrap_or_default().to_string()
+            };
+            let before = ctx.lead_output.as_ref().and_then(|o| o["summary"].as_str()).map(|s| format!("{s} ")).unwrap_or_default();
+            ctx.lead_output = Some(json!({"summary": format!("{before}{name}: {summary}")}));
+            Self::rv(ctx)?.job_idx = i + 1;
+            self.save_ctx(key, ctx)?;
+        }
         if self.review_closed(ctx).await? { return Ok(IssueState::Done); }
         let anchors = new_side_lines(&diff);
         let mut findings: Vec<Value> = vec![];
-        for mut f in out["payload"]["findings"].as_array().cloned().unwrap_or_default() {
+        // ponytail: dedupe by exact claim text; Claude and Codex word the same issue differently, so both drafts show.
+        for mut f in std::mem::take(&mut Self::rv(ctx)?.candidates) {
             if findings.iter().any(|old| same_claim(old, &f)) { continue; }
             if !blocks(&f) && findings.iter().filter(|f| !blocks(f)).count() >= self.profile.review.max_nits { continue; }
             f["id"] = json!(format!("light-{}", findings.len() + 1));
-            f["source"] = json!("lead");
             f["anchor"] = json!(match anchors.get(f["file"].as_str().unwrap_or_default()) {
                 None => "outside_diff",
                 Some(lines) if f["line"].as_u64().is_some_and(|l| lines.contains(&l)) => "line",
@@ -395,8 +417,8 @@ impl App {
                 f["evidence"].as_str().unwrap_or_default(), f["suggestion"].as_str().unwrap_or_default()));
             self.db(|c| {
                 c.execute("INSERT OR REPLACE INTO findings (id, team_id, repo, source_role, json, verdict_severity, status)
-                    VALUES (?1, ?2, ?3, 'lead', ?4, ?5, 'draft')",
-                    params![format!("{key}-{}", f["id"].as_str().unwrap()), key, ctx.repo, f.to_string(), f["severity"].as_str()])?;
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'draft')",
+                    params![format!("{key}-{}", f["id"].as_str().unwrap()), key, ctx.repo, f["source"].as_str(), f.to_string(), f["severity"].as_str()])?;
                 Ok(())
             })?;
             findings.push(f);
@@ -406,7 +428,6 @@ impl App {
         rv.new_per_round = vec![findings.iter().filter(|f| blocks(f)).count()];
         rv.findings = findings;
         rv.stage = "light_done".into();
-        ctx.lead_output = Some(out);
         self.save_ctx(key, ctx)?;
         self.draft_ready(key, ctx)
     }
@@ -494,7 +515,7 @@ impl App {
             r.findings.len() - major, r.round, r.new_per_round, r.ci
         );
         if self.is_light(ctx)? {
-            summary = format!("{major} blocker/major + {} nit in one lead pass; CI {}. {}",
+            summary = format!("{major} blocker/major + {} nit in one light pass; CI {}. {}",
                 r.findings.len() - major, r.ci,
                 ctx.lead_output.as_ref().and_then(|o| o["summary"].as_str()).unwrap_or_default());
         }

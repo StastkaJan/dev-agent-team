@@ -411,7 +411,7 @@ impl App {
                         SUM(json_extract(m.value, '$.cache_read')), SUM(json_extract(m.value, '$.cache_write')),
                         SUM(json_extract(m.value, '$.cost_usd'))
                  FROM events e, json_each(e.json, '$.models') m
-                 WHERE e.team_id = ?1 AND e.kind = 'job_finished' GROUP BY m.key",
+                 WHERE e.team_id = ?1 AND e.kind = 'job_finished' AND json_type(e.json, '$.models') = 'object' GROUP BY m.key",
             )?;
             let rows = s.query_map([key], |r| {
                 Ok((r.get::<_, String>(0)?, json!({"jobs": r.get::<_, i64>(1)?, "input": r.get::<_, i64>(2)?,
@@ -2010,6 +2010,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn models_used_skips_jobs_without_a_model_breakdown() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "{}\n", "{}\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        db::event(&conn, Some("M-1"), Some("j1"), "job_finished", &json!({"models": {"opus": {"input": 1, "output": 2, "cache_read": 0, "cache_write": 0, "cost_usd": 0.5}}})).unwrap();
+        db::event(&conn, Some("M-1"), Some("j2"), "job_finished", &json!({"models": null})).unwrap();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        assert_eq!(app.models_used("M-1").unwrap()["opus"]["jobs"], 1);
+    }
+
     #[tokio::test]
     async fn runs_pinned_to_a_worker_use_its_executor() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2040,7 +2051,7 @@ mod tests {
         let path = tmp.path().join("state.db");
         let conn = db::open(&path).unwrap();
         let issue: Issue = serde_json::from_str(r#"{"key":"W-2","summary":"test"}"#).unwrap();
-        let pkg = || crate::packages::Selection { id: "team".into(), version: 1, subagents: false };
+        let pkg = || crate::packages::Selection { id: "team".into(), version: 1, subagents: false, claude: true, codex: false };
         // A serve writing at the same moment: we wait for its lock instead of failing with SQLITE_BUSY.
         let other = db::open(&path).unwrap();
         other.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -2069,7 +2080,7 @@ mod tests {
         profile::test_bundle(tmp.path(), "workers:\n  desk: {ssh: mrc@desk-pc.lan, root: ~/dat-worker}\n", "{}\n");
         let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
         let issue: Issue = serde_json::from_str(r#"{"key":"W-3","summary":"test"}"#).unwrap();
-        let pkg = crate::packages::Selection { id: "team".into(), version: 1, subagents: false };
+        let pkg = crate::packages::Selection { id: "team".into(), version: 1, subagents: false, claude: true, codex: false };
         // `dat worker rm desk` holds the lock and removes the worker meanwhile.
         let rm = crate::settings::settings_lock(tmp.path()).unwrap();
         let root = tmp.path().to_path_buf();
@@ -2091,7 +2102,7 @@ mod tests {
         assert!(e.contains("worker desk is draining") && e.contains("dat worker drain desk --undo"), "{e}");
         let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
         let issue: Issue = serde_json::from_str(r#"{"key":"W-4","summary":"test"}"#).unwrap();
-        let pkg = crate::packages::Selection { id: "team".into(), version: 1, subagents: false };
+        let pkg = crate::packages::Selection { id: "team".into(), version: 1, subagents: false, claude: true, codex: false };
         let e = start_on(tmp.path(), "t", &conn, &issue, pkg, None, "desk").map(|_| ()).unwrap_err().to_string();
         assert!(e.contains("is draining"), "{e}");
     }
@@ -2322,7 +2333,7 @@ mod tests {
     fn run_keys_a_worker_cant_name_are_refused_at_placement() {
         let tmp = tempfile::tempdir().unwrap();
         let conn = db::open(&tmp.path().join("state.db")).unwrap();
-        let pkg = || crate::packages::Selection { id: "team".into(), version: 1, subagents: false };
+        let pkg = || crate::packages::Selection { id: "team".into(), version: 1, subagents: false, claude: true, codex: false };
         let long = "W".repeat(65);
         for key in ["W.1", "W/1", long.as_str()] {
             let issue: Issue = serde_json::from_value(json!({"key": key, "summary": "test"})).unwrap();

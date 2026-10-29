@@ -75,6 +75,11 @@ checks, publishing, and inbox handling. Ticket/PR text is task data. Preserve
 blocked reporting and honest testing results. Work/fix calls are stateless with
 persisted prior output and feedback; prompts must support resuming work.
 
+`codex_model` (optional, e.g. `"gpt-6.1-sol"`) adds a Codex reviewer to `review`:
+the start dialog then offers Claude and Codex checkboxes (`dat review --codex`,
+`--no-claude` for Codex only). Both run `review.md` and their findings are merged.
+The Codex pass is skipped when no Codex credential is set up. Codex runs no helpers.
+
 `subagents: true` advertises optional read-only helpers for work and review, not
 triage. The user must also select helpers for the run. Helpers cannot delegate
 further and share the parent timeout; the at-most-two instruction is advisory.

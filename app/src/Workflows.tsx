@@ -67,7 +67,7 @@ const LIGHT_ISSUE: Step[] = [
 ];
 const LIGHT_REVIEW: Step[] = [
   REVIEW[0], REVIEW[1],
-  { states: ["REVIEW_LOOP"], title: "Review", actor: "agents", what: "One lead inspects the diff and affected code, verifies findings, and drafts comments. Optional read-only helpers." },
+  { states: ["REVIEW_LOOP"], title: "Review", actor: "agents", what: "One lead inspects the diff and affected code, verifies findings, and drafts comments. Optional read-only helpers. Claude, Codex or both, picked per run; Codex is skipped without a Codex credential." },
   REVIEW[3], REVIEW[4], REVIEW[5],
 ];
 
@@ -96,7 +96,7 @@ export default function Workflows({ issues, onOpenIssue }: { issues: Issue[]; on
               <tr key={id} onClick={() => setOpen(open === id ? null : id)}>
                 <td><span className="caret">{open === id ? "▾" : "▸"}</span> <b>{name}</b></td>
                 <td>{p.name} <span className="muted">v{p.version}</span><div className="muted small">{p.description}</div></td>
-                <td>{p.model ?? <span className="muted">default</span>}</td>
+                <td>{p.model ?? <span className="muted">default</span>}{p.codex_model && <div className="muted small">+ {p.codex_model}</div>}</td>
                 <td>{steps.length}</td>
                 <td>{running || <span className="muted">–</span>}</td>
                 <td>{stuck ? <span className="state s-escalated">{stuck}</span> : <span className="muted">–</span>}</td>
