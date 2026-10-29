@@ -147,7 +147,9 @@ impl Gateway {
 
     pub async fn start_with(sock: &Path, job_id: String, target: Target, spec: ShellSpec, run: Runner, restart: Restarter) -> Result<Gateway> {
         use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-        let baseline = guard::take(&target.wt, &spec.readonly, spec.whole_ro, &spec.writable).context("recording read-only paths")?;
+        let (wt, s, store) = (target.wt.clone(), spec.clone(), guard_store(sock)?);
+        let baseline = tokio::task::spawn_blocking(move || guard::take(&wt, &s.readonly, s.whole_ro, &s.writable, &store)).await?
+            .context("recording read-only paths")?;
         if std::fs::symlink_metadata(sock).is_ok_and(|m| m.file_type().is_socket()) {
             std::fs::remove_file(sock).with_context(|| format!("removing stale {}", sock.display()))?;
         }
@@ -234,7 +236,23 @@ pub struct Closed {
     pub restart_errors: Vec<String>,
 }
 
-async fn close(ctx: &Ctx) -> Result<Closed> {
+/// The guard's file copies: next to the socket's private directory, not in it (that one is
+/// mounted into the agent's container).
+fn guard_store(sock: &Path) -> Result<PathBuf> {
+    let dir = sock.parent().context("the socket's directory")?;
+    let mut name = dir.file_name().context("the socket's directory")?.to_os_string();
+    name.push(".guard");
+    Ok(dir.with_file_name(name))
+}
+
+/// `baseline.restore`, off the async runtime: it reads and writes files.
+async fn restore(ctx: &Arc<Ctx>) -> (Vec<String>, Option<anyhow::Error>) {
+    let c = ctx.clone();
+    tokio::task::spawn_blocking(move || c.baseline.restore(&c.target.wt)).await
+        .unwrap_or_else(|e| (vec![], Some(anyhow::anyhow!("restoring: {e}"))))
+}
+
+async fn close(ctx: &Arc<Ctx>) -> Result<Closed> {
     let _turn = ctx.turn.lock().await;
     let t = &ctx.target;
     let lock = stack::lock_key(&t.root, &t.key).await;
@@ -248,7 +266,7 @@ async fn close(ctx: &Ctx) -> Result<Closed> {
             Err(e) => restart_errors.push(format!("restarting {svc}: {e:#}")),
         }
     }
-    let (reverted, err) = ctx.baseline.restore(&t.wt);
+    let (reverted, err) = restore(ctx).await;
     drop(lock);
     if let Some(e) = err { errs.push(format!("restoring read-only paths: {e:#}")); }
     (t.sink)("box_shell_closed", json!({"job_id": ctx.job_id, "reverted": reverted, "restarted": restarted,
@@ -411,7 +429,7 @@ async fn serve(conn: UnixStream, ctx: Arc<Ctx>) {
             // A cancelled call frees the key lock only once it is killed: restore after that.
             let lock = stack::lock_key(&t.root, &t.key).await;
             if let Err(e) = &lock { add_error(&mut d, format!("box lock: {e:#}")); }
-            let (reverted, err) = ctx.baseline.restore(&t.wt);
+            let (reverted, err) = restore(&ctx).await;
             drop(lock);
             d.reverted = reverted;
             if let Some(e) = err { add_error(&mut d, format!("restoring read-only paths: {e:#}")); }
@@ -944,7 +962,6 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_tells_a_failed_restart_from_a_failed_restore() {
-        use std::os::unix::fs::PermissionsExt;
         let wt = repo();
         let restart: Restarter = Arc::new(|_, svc| Box::pin(async move { anyhow::bail!("compose restart {svc}: box gone") }));
         let dir = tempfile::tempdir().unwrap();
@@ -959,13 +976,41 @@ mod tests {
         assert_eq!(closed.restart_errors.len(), 1);
         assert!(closed.restart_errors[0].contains("box gone"), "{:?}", closed.restart_errors);
         // A failed restore is an error.
-        let gw = Gateway::start_with(&sock, "j".into(), t.clone(), spec(&t, &["tests"]), runner(|_| Box::pin(async { ok(0) })), restart).await.unwrap();
-        std::fs::create_dir_all(wt.path().join("tests/sub")).unwrap();
-        std::fs::write(wt.path().join("tests/sub/n.php"), "n").unwrap();
-        std::fs::set_permissions(wt.path().join("tests/sub"), std::fs::Permissions::from_mode(0o555)).unwrap();
+        add_backend(wt.path());
+        let gw = Gateway::start_with(&sock, "j".into(), t.clone(), spec(&t, &["tests", "backend/tests"]), runner(|_| Box::pin(async { ok(0) })), restart).await.unwrap();
+        let _host = point_backend_away(wt.path());
         let r = gw.shutdown().await;
-        std::fs::set_permissions(wt.path().join("tests/sub"), std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(format!("{:#}", r.err().unwrap()).contains("tests/sub/n.php"));
+        assert!(format!("{:#}", r.err().unwrap()).contains("backend/tests/t.php"));
+    }
+
+    /// Final review I3: the guard's copies are next to the socket's directory (which the agent's
+    /// container mounts), not in it, private, and gone once the shell is closed.
+    #[tokio::test]
+    async fn the_guard_store_is_beside_the_socket_dir_and_goes_with_the_shell() {
+        use std::os::unix::fs::PermissionsExt;
+        let wt = repo();
+        let (gw, sock, _ev, dir) = start(wt.path(), "", &["tests"], runner(|_| Box::pin(async { ok(0) }))).await;
+        let store = guard_store(&sock).unwrap();
+        assert_eq!(store.parent(), dir.path().parent());
+        assert_eq!(std::fs::metadata(&store).unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(std::fs::read_dir(&store).unwrap().count() > 0);
+        gw.shutdown().await.unwrap();
+        assert!(!store.exists());
+    }
+
+    /// `backend/tests/t.php`, for a read-only `backend/tests`.
+    fn add_backend(wt: &Path) {
+        std::fs::create_dir_all(wt.join("backend/tests")).unwrap();
+        std::fs::write(wt.join("backend/tests/t.php"), "T").unwrap();
+    }
+
+    /// Makes `backend` (writable) a symlink out of the worktree: the guard can't restore
+    /// `backend/tests` through it, so the restore fails.
+    fn point_backend_away(wt: &Path) -> tempfile::TempDir {
+        let host = tempfile::tempdir().unwrap();
+        std::fs::rename(wt.join("backend"), wt.join("old-backend")).unwrap();
+        std::os::unix::fs::symlink(host.path(), wt.join("backend")).unwrap();
+        host
     }
 
     #[tokio::test]
@@ -994,21 +1039,19 @@ mod tests {
 
     #[tokio::test]
     async fn failed_restore_still_reports_what_it_reverted() {
-        use std::os::unix::fs::PermissionsExt;
         let wt = repo();
-        let run = runner(|c| Box::pin(async move {
-            let w = &c.target.wt;
-            std::fs::create_dir_all(w.join("tests/sub")).unwrap();
-            std::fs::write(w.join("tests/sub/n.php"), "n").unwrap();
-            std::fs::set_permissions(w.join("tests/sub"), std::fs::Permissions::from_mode(0o555)).unwrap();
-            std::fs::write(w.join("tests/a.php"), "X").unwrap();
+        add_backend(wt.path());
+        let host = Arc::new(Mutex::new(None));
+        let h = host.clone();
+        let run = runner(move |c| { let h = h.clone(); Box::pin(async move {
+            *h.lock().unwrap() = Some(point_backend_away(&c.target.wt));
+            std::fs::write(c.target.wt.join("tests/a.php"), "X").unwrap();
             ok(0)
-        }));
-        let (_gw, sock, _ev, _d) = start(wt.path(), "", &["tests"], run).await;
+        }) });
+        let (_gw, sock, _ev, _d) = start(wt.path(), "", &["tests", "backend/tests"], run).await;
         let last = call(&sock, json!({"command": "x"})).await.pop().unwrap();
-        std::fs::set_permissions(wt.path().join("tests/sub"), std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(last["reverted"], json!(["tests/a.php"]));
-        assert!(last["error"].as_str().unwrap().contains("tests/sub/n.php"), "{last}");
+        assert!(last["error"].as_str().unwrap().contains("backend/tests/t.php"), "{last}");
     }
 
     #[tokio::test]
