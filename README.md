@@ -16,7 +16,7 @@ Tauri desktop app shows the inbox, issues, reviews and workflows.
 Status: phase 1 plus the review track. See [docs/PROGRESS.md](docs/PROGRESS.md).
 
 **Docs:** [User manual](docs/MANUAL.md) (install, connect accounts, daily use) ·
-[How it works](docs/HOW_IT_WORKS.md) (overview) · [Architecture](docs/ARCHITECTURE.md)
+[Features](docs/features/README.md) (list + flow charts) · [How it works](docs/HOW_IT_WORKS.md) (overview) · [Architecture](docs/ARCHITECTURE.md)
 (full design) · [Package authoring](docs/PACKAGE_AUTHORING.md)
 
 ## How it works
