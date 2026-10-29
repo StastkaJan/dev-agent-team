@@ -87,7 +87,8 @@ stateDiagram-v2
   VERIFY --> LOCAL_REVIEW
   LOCAL_REVIEW --> PLANNING: I request changes
   LOCAL_REVIEW --> PR_DRAFT: I approve (vcs_defaults.review_before_pr)
-  PR_DRAFT --> CI_WAIT: push + draft PR
+  PR_DRAFT --> PLANNING: base moved, gates fail after rebase
+  PR_DRAFT --> CI_WAIT: rebase on newest base, gates green, push + draft PR
   CI_WAIT --> PLANNING: real pipeline failure
   CI_WAIT --> UAT: pipeline green + testing URL
   UAT --> PLANNING: confirmed UAT findings

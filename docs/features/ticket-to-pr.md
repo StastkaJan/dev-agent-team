@@ -38,7 +38,8 @@ stateDiagram-v2
   VERIFY --> LOCAL_REVIEW
   LOCAL_REVIEW --> PLANNING: you request changes
   LOCAL_REVIEW --> PR_DRAFT: you approve
-  PR_DRAFT --> CI_WAIT: push + draft PR
+  PR_DRAFT --> PLANNING: base moved, gates fail after rebase
+  PR_DRAFT --> CI_WAIT: rebase on newest base, gates green, push + draft PR
   CI_WAIT --> PLANNING: real pipeline failure
   CI_WAIT --> UAT: green + testing URL
   UAT --> PLANNING: confirmed UAT findings
@@ -105,7 +106,7 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-  P[PR_DRAFT: squash, push, open draft PR] --> W[CI_WAIT: poll pipeline]
+  P[PR_DRAFT: rebase on newest base, re-run gates if it moved, squash, push, open draft PR] --> W[CI_WAIT: poll pipeline]
   W --> Q{pipeline}
   Q -- failed, known flaky --> RR[rerun once] --> W
   Q -- failed, real --> PL[PLANNING with failing log]

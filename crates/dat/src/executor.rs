@@ -97,6 +97,7 @@ pub enum GitOp {
     CommitAll { message: String },
     ResetTo { sha: String },
     Squash { base: String, message: String },
+    Rebase { from: String, onto: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -225,6 +226,12 @@ impl<'e> dyn Executor + 'e {
 
     pub async fn reset_to(&self, wt: &Path, sha: &str) -> Result<()> {
         self.git(wt, GitOp::ResetTo { sha: sha.into() }).await?.done()
+    }
+
+    /// Conflicting paths; empty when the commits since `from` now sit on `onto`.
+    pub async fn rebase(&self, wt: &Path, from: &str, onto: &str) -> Result<Vec<String>> {
+        let out = self.git(wt, GitOp::Rebase { from: from.into(), onto: onto.into() }).await?.text()?;
+        Ok(out.lines().map(String::from).collect())
     }
 
     pub async fn squash(&self, wt: &Path, base: &str, message: &str) -> Result<()> {
@@ -382,6 +389,7 @@ impl Executor for LocalExecutor {
                     git::squash(wt, &base, &message)?;
                     GitOut::Done
                 }
+                GitOp::Rebase { from, onto } => GitOut::Text(git::rebase(wt, &from, &onto)?.join("\n")),
             })
         })
     }

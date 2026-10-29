@@ -1562,7 +1562,49 @@ impl App {
 
     // ---------- PR ----------
 
+    /// The run's commits on the newest tip of the branch it started from, green there too, so
+    /// the push neither conflicts nor fails CI over a base that moved. Planning again when the
+    /// gates fail on the new base; a conflict needs a human.
+    async fn rebase(&self, key: &str, ctx: &mut Ctx) -> Result<Option<IssueState>> {
+        let name = ctx.repo.clone().context("repo")?;
+        let repo = self.repo(ctx)?.clone();
+        let wt = Self::wt(ctx)?;
+        let from = ctx.base_sha.clone().context("base_sha")?;
+        let target = match ctx.existing_pr.as_ref().and_then(|p| p["branch"].as_str()) {
+            Some(b) => b.to_string(),
+            None => repo.base_branch()?,
+        };
+        let exec = self.executor(ctx)?;
+        let onto = match exec.worker() {
+            Some(_) => self.start_point(&*exec, &name, &repo, &target).await?,
+            None => git::fresh_start(&repo.source_path().context("repository checkout")?, &target)?,
+        };
+        if onto == from {
+            return Ok(None);
+        }
+        let conflicts = exec.rebase(&wt, &from, &onto).await?;
+        if !conflicts.is_empty() {
+            bail!("{target} moved and conflicts with this run's changes in: {}. Rebase {} onto {target}, \
+                resolve, then `retry`.", conflicts.join(", "), ctx.branch.clone().unwrap_or_default());
+        }
+        ctx.base_sha = Some(onto.clone());
+        self.event(key, "rebased", json!({"onto": onto, "branch": target}))?;
+        self.save_ctx(key, ctx)?;
+        let mut failed = false;
+        for r in self.run_gate(key, ctx, GateKind::Green).await? {
+            self.event(key, "gate", json!({"name": r.name, "ok": r.ok}))?;
+            if !r.ok {
+                failed = true;
+                ctx.feedback.push(format!("After rebasing onto the newest {target}, {} failed:\n{}", r.name, r.output));
+            }
+        }
+        Ok(failed.then_some(IssueState::Planning))
+    }
+
     async fn pr_draft(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
+        if let Some(next) = self.rebase(key, ctx).await? {
+            return Ok(next);
+        }
         let repo_name = ctx.repo.clone().context("repo")?;
         let repo = self.repo(ctx)?.clone();
         let wt = Self::wt(ctx)?;

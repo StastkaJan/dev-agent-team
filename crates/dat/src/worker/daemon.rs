@@ -975,6 +975,10 @@ impl Daemon {
                 match &g.op {
                     GitOp::Diff { base, .. } | GitOp::Squash { base, .. } => commit_id(base)?,
                     GitOp::ResetTo { sha } => commit_id(sha)?,
+                    GitOp::Rebase { from, onto } => {
+                        commit_id(from)?;
+                        commit_id(onto)?;
+                    }
                     GitOp::Head | GitOp::CommitAll { .. } => {}
                 }
                 let _turn = self.turn(&key).await;

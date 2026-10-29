@@ -246,6 +246,21 @@ pub fn squash(wt: &Path, base: &str, message: &str) -> Result<()> {
     Ok(())
 }
 
+/// Replay the commits since `from` onto `onto`. A conflict aborts the rebase and returns the
+/// conflicting paths; empty when the rebase went through.
+// ponytail: merge drivers an agent's `.gitattributes` names still come from the host's config
+// (worker mode drops it); force `merge=text` through `info/attributes` if that ever matters.
+pub fn rebase(wt: &Path, from: &str, onto: &str) -> Result<Vec<String>> {
+    let Err(e) = git(wt, &["rebase", "-q", "--autostash", "--onto", onto, from]) else {
+        return Ok(vec![]);
+    };
+    let files = git(wt, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
+    if git(wt, &["rebase", "--abort"]).is_err() || files.is_empty() {
+        return Err(e);
+    }
+    Ok(files.lines().map(String::from).collect())
+}
+
 /// `remote` differs from `branch` when continuing someone's existing PR branch.
 pub fn push(wt: &Path, branch: &str, remote: &str) -> Result<()> {
     git(wt, &["push", "-q", "--force-with-lease", "-u", "origin", &format!("{branch}:{remote}")])?;
@@ -634,6 +649,34 @@ mod tests {
         reset_to(&wt, &c).unwrap();
         assert!(!wt.join("junk.txt").exists());
         assert_eq!(std::fs::read_to_string(wt.join("b.txt")).unwrap(), "2");
+    }
+
+    #[test]
+    fn rebase_moves_the_run_onto_a_newer_base_and_aborts_on_conflict() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        init_repo(&src, "main");
+        std::fs::write(src.join("a.txt"), "1").unwrap();
+        commit_all(&src, "init").unwrap();
+        let wt = tmp.path().join("wt/RB-1");
+        prepare(&src, &wt, "dat-RB-1", "main").unwrap();
+        let base = head(&wt).unwrap();
+        std::fs::write(wt.join("b.txt"), "run").unwrap();
+        commit_all(&wt, "run").unwrap();
+        std::fs::write(wt.join("gate-output"), "untracked").unwrap();
+
+        std::fs::write(src.join("c.txt"), "moved").unwrap();
+        let onto = commit_all(&src, "main moved").unwrap().unwrap();
+        assert!(rebase(&wt, &base, &onto).unwrap().is_empty());
+        assert!(is_ancestor(&wt, &onto, &head(&wt).unwrap()));
+        assert!(wt.join("b.txt").exists() && wt.join("c.txt").exists());
+
+        std::fs::write(wt.join("a.txt"), "run").unwrap();
+        let mine = commit_all(&wt, "run edits a").unwrap().unwrap();
+        std::fs::write(src.join("a.txt"), "main").unwrap();
+        let theirs = commit_all(&src, "main edits a").unwrap().unwrap();
+        assert_eq!(rebase(&wt, &onto, &theirs).unwrap(), ["a.txt"]);
+        assert_eq!(head(&wt).unwrap(), mine, "a conflict leaves the run as it was");
     }
 
     #[test]
