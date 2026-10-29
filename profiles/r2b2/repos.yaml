@@ -167,6 +167,15 @@ sales-agent:
   workspace: carodaio
   project: ''
   api_url: ''
+  image: ghcr.io/astral-sh/uv:python3.12-bookworm  # non-slim: some unit tests shell out to git
+  egress: [pypi.org, files.pythonhosted.org]
+  commands:
+    # Mirrors bitbucket-pipelines.yml static + unit steps; the gate container has 4g/2 cpus,
+    # so pytest runs 2 workers (each holds the full app import, ~1GB).
+    setup: uv sync --frozen --group dev
+    lint: uv run ruff format --check . && uv run ruff check .
+    typecheck: uv run mypy src/ --config-file=mypy.ini
+    test: uv run pytest tests/unit/ tests/r2b2/unit/ -n 2 -p no:randomly -q
 showcases:
   vcs: bitbucket
   uat: none
