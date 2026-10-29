@@ -84,7 +84,9 @@ fn parent(root: &Path, rel: &str, create: bool) -> Result<Option<(OwnedFd, Strin
     let mut parts: Vec<&str> = rel.split('/').filter(|c| !c.is_empty() && *c != ".").collect();
     let name = parts.pop().with_context(|| format!("{rel:?}: no file name"))?;
     ensure!(name != ".." && !parts.contains(&".."), "{rel:?}: `..` in a path");
-    let mut dir = rustix::fs::open(root, DIR, Mode::empty()).with_context(|| root.display().to_string())?;
+    // `root` is dat's own path, which may itself be a symlink.
+    let mut dir = rustix::fs::open(root, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
+        .with_context(|| root.display().to_string())?;
     for (i, c) in parts.iter().enumerate() {
         let mut next = rustix::fs::openat(&dir, *c, DIR, Mode::empty());
         if create && matches!(next, Err(Errno::NOENT)) {
@@ -482,6 +484,18 @@ mod tests {
         let (_, err) = s.restore(p);
         assert!(err.is_some());
         assert!(fs::read_dir(host.path()).unwrap().next().is_none(), "wrote outside the worktree");
+    }
+
+    #[test]
+    fn a_symlinked_worktree_path_works() {
+        let d = repo();
+        let via = tempfile::tempdir().unwrap();
+        let wt = via.path().join("wt");
+        std::os::unix::fs::symlink(d.path(), &wt).unwrap();
+        let s = take(&wt, &ro(&["tests"]), false, &[]).unwrap();
+        fs::write(wt.join("tests/a.php"), "X").unwrap();
+        assert_eq!(ok(s.restore(&wt)), ["tests/a.php"]);
+        assert_eq!(fs::read_to_string(wt.join("tests/a.php")).unwrap(), "A");
     }
 
     #[test]
