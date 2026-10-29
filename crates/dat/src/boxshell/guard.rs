@@ -1,13 +1,18 @@
 //! Write-limit guard: snapshot a role's read-only paths before a shell call, revert any change after it.
+//! Paths are read and written one component at a time from the worktree, never through a
+//! symlink: a command in the box can't point dat at a file outside the worktree.
 
-use anyhow::{ensure, Result};
-use std::os::unix::fs::PermissionsExt;
+use anyhow::{bail, ensure, Context, Result};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+use rustix::io::Errno;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
-/// What one path held: file bytes + unix mode, a symlink's target, or nothing.
+/// What one path held: file bytes + unix mode, or a symlink's target.
 #[derive(Debug, PartialEq)]
-enum Entry { File(Vec<u8>, u32), Link(std::path::PathBuf) }
+enum Entry { File(Vec<u8>, u32), Link(PathBuf) }
 
 pub struct Snapshot {
     paths: Vec<String>,
@@ -15,8 +20,9 @@ pub struct Snapshot {
     /// Writable paths inside the read-only ones (a `mode: ro` role's `writable`): never checked.
     except: Vec<String>,
     files: BTreeMap<String, Option<Entry>>,
-    /// Ignore-rule files outside the read-only paths, as `take` saw them: `restore` lists with these rules.
-    rules: Vec<(PathBuf, Option<Vec<u8>>)>,
+    /// Ignore-rule files outside the read-only paths, as `take` saw them (a directory, the path
+    /// under it): `restore` lists with these rules.
+    rules: Vec<(PathBuf, String, Option<Entry>)>,
 }
 
 fn ls(wt: &Path, flags: &[&str], specs: &[String]) -> Result<Vec<String>> {
@@ -48,36 +54,143 @@ fn ro_ignore_files(wt: &Path, paths: &[String], whole: bool, except: &[String]) 
     ls(wt, &[], &excluding(specs, except))
 }
 
-/// Rule files that reach the read-only paths from outside them: ancestor `.gitignore`s and `info/exclude`.
-fn outside_rules(wt: &Path, paths: &[String]) -> Result<Vec<PathBuf>> {
+/// Rule files that reach the read-only paths from outside them: ancestor `.gitignore`s and
+/// `info/exclude`. Each as (directory, path under it): the worktree when inside it, else (a
+/// linked worktree's git dir, out of the box's reach) the file's own directory.
+fn outside_rules(wt: &Path, paths: &[String]) -> Result<Vec<(PathBuf, String)>> {
     let mut v: Vec<PathBuf> = paths.iter().flat_map(|p| Path::new(p).ancestors().skip(1).map(|a| wt.join(a).join(".gitignore")).collect::<Vec<_>>()).collect();
     let out = crate::git::git_cmd(wt)?.args(["rev-parse", "--git-path", "info/exclude"]).output()?;
     ensure!(out.status.success(), "git rev-parse --git-path: {}", String::from_utf8_lossy(&out.stderr).trim());
     v.push(wt.join(String::from_utf8(out.stdout)?.trim()));
     v.sort();
     v.dedup();
-    Ok(v)
+    v.into_iter().map(|p| {
+        let (root, rel) = match p.strip_prefix(wt) {
+            Ok(rel) => (wt.to_path_buf(), rel.to_path_buf()),
+            Err(_) => (p.parent().context("rule file dir")?.to_path_buf(), PathBuf::from(p.file_name().context("rule file name")?)),
+        };
+        Ok((root, rel.to_str().context("non-UTF-8 rule file path")?.to_string()))
+    }).collect()
 }
 
-fn read_raw(p: &Path) -> Option<Vec<u8>> { std::fs::read(p).ok() }
+const DIR: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY).union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
 
-fn put_raw(p: &Path, c: &Option<Vec<u8>>) -> Result<()> {
-    match c {
-        Some(b) => { if let Some(d) = p.parent() { std::fs::create_dir_all(d)?; } std::fs::write(p, b)?; }
-        None => { let _ = std::fs::remove_file(p); }
+/// The directory holding `rel` under `root`, and `rel`'s last component, opened one component
+/// at a time without following symlinks. `None` when a component is missing or isn't a real
+/// directory; with `create`, missing ones are made and any other is an error.
+fn parent(root: &Path, rel: &str, create: bool) -> Result<Option<(OwnedFd, String)>> {
+    let mut parts: Vec<&str> = rel.split('/').filter(|c| !c.is_empty() && *c != ".").collect();
+    let name = parts.pop().with_context(|| format!("{rel:?}: no file name"))?;
+    ensure!(name != ".." && !parts.contains(&".."), "{rel:?}: `..` in a path");
+    let mut dir = rustix::fs::open(root, DIR, Mode::empty()).with_context(|| root.display().to_string())?;
+    for (i, c) in parts.iter().enumerate() {
+        let mut next = rustix::fs::openat(&dir, *c, DIR, Mode::empty());
+        if create && matches!(next, Err(Errno::NOENT)) {
+            next = match rustix::fs::mkdirat(&dir, *c, Mode::from_raw_mode(0o755)) {
+                Ok(()) | Err(Errno::EXIST) => rustix::fs::openat(&dir, *c, DIR, Mode::empty()),
+                Err(e) => Err(e),
+            };
+        }
+        dir = match next {
+            Ok(d) => d,
+            Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) if !create => return Ok(None),
+            Err(Errno::LOOP | Errno::NOTDIR) => bail!("{} is not a directory (a symlink?): not writing through it", parts[..=i].join("/")),
+            Err(e) => return Err(e).with_context(|| parts[..=i].join("/")),
+        };
+    }
+    Ok(Some((dir, name.to_string())))
+}
+
+/// What `name` in `dir` holds, never through a symlink. Other file types count as nothing.
+fn read_at(dir: &OwnedFd, name: &str) -> Result<Option<Entry>> {
+    let st = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => st,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    match FileType::from_raw_mode(st.st_mode) {
+        FileType::Symlink => {
+            use std::os::unix::ffi::OsStringExt;
+            let t = rustix::fs::readlinkat(dir, name, vec![])?.into_bytes();
+            Ok(Some(Entry::Link(std::ffi::OsString::from_vec(t).into())))
+        }
+        FileType::RegularFile => {
+            // NONBLOCK: a fifo swapped in after the stat can't hang the open.
+            let fd = rustix::fs::openat(dir, name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK, Mode::empty())?;
+            let st = rustix::fs::fstat(&fd)?;
+            ensure!(FileType::from_raw_mode(st.st_mode) == FileType::RegularFile, "{name} changed while it was opened");
+            // ponytail: whole files held in memory; stream to a temp dir if read-only trees get large.
+            let mut bytes = vec![];
+            std::fs::File::from(fd).read_to_end(&mut bytes)?;
+            Ok(Some(Entry::File(bytes, st.st_mode & 0o7777)))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The current state of `rel` under `root`: None when absent, behind a symlink or a
+/// non-directory, or a directory (git never lists one as a file).
+fn read(root: &Path, rel: &str) -> Result<Option<Entry>> {
+    match parent(root, rel, false)? {
+        Some((d, n)) => read_at(&d, &n),
+        None => Ok(None),
+    }
+}
+
+/// Removes `name` from `dir` (a directory with everything in it), never through a symlink.
+fn remove_at<N: rustix::path::Arg + Copy>(dir: &OwnedFd, name: N) -> Result<()> {
+    let st = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => st,
+        Err(Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+        return Ok(rustix::fs::unlinkat(dir, name, AtFlags::empty())?);
+    }
+    let sub = rustix::fs::openat(dir, name, DIR, Mode::empty())?;
+    for e in rustix::fs::Dir::read_from(&sub)? {
+        let e = e?;
+        if !matches!(e.file_name().to_bytes(), b"." | b"..") { remove_at(&sub, e.file_name())?; }
+    }
+    Ok(rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR)?)
+}
+
+/// Makes `rel` under `root` hold `want`, whatever it holds now.
+fn set(root: &Path, rel: &str, want: Option<&Entry>) -> Result<()> {
+    if let Some((d, n)) = parent(root, rel, false)? { remove_at(&d, n.as_str())?; }
+    let Some(want) = want else { return Ok(()) };
+    let (d, n) = parent(root, rel, true)?.context("parent directory")?;
+    match want {
+        Entry::Link(t) => rustix::fs::symlinkat(t.as_path(), &d, n.as_str())?,
+        Entry::File(bytes, mode) => {
+            // EXCL + NOFOLLOW: whatever was planted here since the removal is not written through.
+            let fd = rustix::fs::openat(&d, n.as_str(), OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600))?;
+            rustix::fs::fchmod(&fd, Mode::from_raw_mode(*mode))?;
+            std::fs::File::from(fd).write_all(bytes)?;
+        }
     }
     Ok(())
 }
 
-/// The current state of `rel`: None when absent (or a directory, which git never lists as a file).
-fn read(wt: &Path, rel: &str) -> Result<Option<Entry>> {
-    let path = wt.join(rel);
-    let Ok(meta) = std::fs::symlink_metadata(&path) else { return Ok(None) };
-    let t = meta.file_type();
-    if t.is_symlink() { return Ok(Some(Entry::Link(std::fs::read_link(&path)?))); }
-    if !t.is_file() { return Ok(None); }
-    // ponytail: whole files held in memory; stream to a temp dir if read-only trees get large.
-    Ok(Some(Entry::File(std::fs::read(&path)?, meta.permissions().mode() & 0o7777)))
+/// Renames whatever `rel` under `root` holds to a name next to it; `None` when it holds nothing.
+fn move_aside(root: &Path, rel: &str) -> Result<Option<String>> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let Some((d, n)) = parent(root, rel, false)? else { return Ok(None) };
+    if matches!(rustix::fs::statat(&d, n.as_str(), AtFlags::SYMLINK_NOFOLLOW), Err(Errno::NOENT)) { return Ok(None); }
+    let aside = format!(".{n}.dat-guard-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed));
+    rustix::fs::renameat(&d, n.as_str(), &d, aside.as_str()).with_context(|| format!("moving {rel} aside"))?;
+    Ok(Some(aside))
+}
+
+/// Undoes `move_aside`: drops what `rel` holds now and renames `aside` back.
+fn move_back(root: &Path, rel: &str, aside: Option<&str>) -> Result<()> {
+    set(root, rel, None)?;
+    let Some(aside) = aside else { return Ok(()) };
+    let (d, n) = parent(root, rel, false)?.with_context(|| format!("{rel}: its directory is gone"))?;
+    rustix::fs::renameat(&d, aside, &d, n.as_str()).with_context(|| format!("moving {rel} back"))?;
+    Ok(())
 }
 
 /// `except`: paths under the read-only ones that stay writable (`tests/qa` of a `mode: ro` qa).
@@ -85,7 +198,8 @@ pub fn take(wt: &Path, readonly: &[String], whole: bool, except: &[String]) -> R
     let mut names = list(wt, readonly, whole, except)?;
     names.extend(ro_ignore_files(wt, readonly, whole, except)?);
     let files = names.into_iter().map(|p| Ok((p.clone(), read(wt, &p)?))).collect::<Result<_>>()?;
-    let rules = outside_rules(wt, if whole { &[] } else { readonly })?.into_iter().map(|p| { let c = read_raw(&p); (p, c) }).collect();
+    let rules = outside_rules(wt, if whole { &[] } else { readonly })?.into_iter()
+        .map(|(root, rel)| { let e = read(&root, &rel)?; Ok((root, rel, e)) }).collect::<Result<_>>()?;
     Ok(Snapshot { paths: readonly.to_vec(), whole, except: except.to_vec(), files, rules })
 }
 
@@ -95,24 +209,7 @@ impl Snapshot {
         let want = self.files.get(rel).and_then(Option::as_ref);
         // An unreadable file counts as changed.
         if matches!(read(wt, rel), Ok(ref c) if c.as_ref() == want) { return Ok(false); }
-        let path = wt.join(rel);
-        match std::fs::symlink_metadata(&path) {
-            Ok(m) if m.is_dir() => std::fs::remove_dir_all(&path)?,
-            Ok(_) => std::fs::remove_file(&path)?,
-            Err(_) => {}
-        }
-        match want {
-            None => {}
-            Some(Entry::Link(t)) => {
-                std::fs::create_dir_all(path.parent().unwrap())?;
-                std::os::unix::fs::symlink(t, &path)?;
-            }
-            Some(Entry::File(bytes, mode)) => {
-                std::fs::create_dir_all(path.parent().unwrap())?;
-                std::fs::write(&path, bytes)?;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(*mode))?;
-            }
-        }
+        set(wt, rel, want)?;
         Ok(true)
     }
 
@@ -127,11 +224,12 @@ impl Snapshot {
     }
 
     fn restore_into(&self, wt: &Path, changed: &mut BTreeSet<String>) -> Result<()> {
-        let mut errs = vec![];
+        // By path: one the first pass can't fix and the second does is not an error.
+        let mut errs = BTreeMap::new();
         let mut go = |rel: String, snap: &Snapshot| match snap.fix(wt, &rel) {
-            Ok(true) => { changed.insert(rel); }
-            Ok(false) => {}
-            Err(e) => errs.push(format!("{rel}: {e}")),
+            Ok(true) => { errs.remove(&rel); changed.insert(rel); }
+            Ok(false) => { errs.remove(&rel); }
+            Err(e) => { errs.insert(rel, e); }
         };
         // Ignore files under the read-only paths first, so a new one can't hide files from the listing.
         let mut ig = ro_ignore_files(wt, &self.paths, self.whole, &self.except)?;
@@ -139,20 +237,29 @@ impl Snapshot {
         ig.sort();
         ig.dedup();
         for rel in ig { go(rel, self); }
-        // List with the take-time rules outside the read-only paths, then put the current ones back.
-        let now: Vec<_> = self.rules.iter().map(|(p, _)| (p, read_raw(p))).collect();
+        // List with the take-time rules outside the read-only paths. Today's are moved aside
+        // meanwhile, never read: one may be a symlink to anywhere.
+        let mut aside = vec![];
         let mut applied = Ok(());
-        for (p, c) in &self.rules { if let Err(e) = put_raw(p, c) { applied = Err(e); break; } }
+        for (root, rel, want) in &self.rules {
+            match move_aside(root, rel) {
+                Ok(a) => aside.push((root, rel, a)),
+                Err(e) => { applied = Err(e); break; }
+            }
+            if let Err(e) = set(root, rel, want.as_ref()) { applied = Err(e); break; }
+        }
         let listed = applied.and_then(|_| list(wt, &self.paths, self.whole, &self.except));
         let mut back = Ok(());
-        for (p, c) in &now { if let Err(e) = put_raw(p, c) { back = Err(e); } }
+        for (root, rel, a) in aside.iter().rev() {
+            if let Err(e) = move_back(root, rel, a.as_deref()) { back = Err(e); }
+        }
         let mut all = listed?;
         back?;
         all.extend(self.files.keys().cloned());
         all.sort();
         all.dedup();
         for rel in all { go(rel, self); }
-        ensure!(errs.is_empty(), "could not restore: {}", errs.join("; "));
+        ensure!(errs.is_empty(), "could not restore: {}", errs.iter().map(|(r, e)| format!("{r}: {e:#}")).collect::<Vec<_>>().join("; "));
         Ok(())
     }
 }
@@ -318,6 +425,59 @@ mod tests {
         assert_eq!(ok(s.restore(d.path())), ["tests/a.php", "tests/b.php"]);
         assert_eq!(fs::read_to_string(d.path().join("tests/b.php")).unwrap(), "B");
         assert_eq!(fs::read_to_string(d.path().join("tests/a.php")).unwrap(), "A");
+    }
+
+    /// Every regular file under `dir` (no symlinks followed) holding `needle`.
+    fn files_holding(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
+        let mut hits = vec![];
+        for e in fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            let t = fs::symlink_metadata(&p).unwrap().file_type();
+            if t.is_dir() { hits.extend(files_holding(&p, needle)); }
+            else if t.is_file() && fs::read(&p).unwrap().windows(needle.len()).any(|w| w == needle) { hits.push(p); }
+        }
+        hits
+    }
+
+    #[test]
+    fn a_symlinked_outside_rule_file_never_copies_its_target_in() {
+        use std::os::unix::fs::symlink;
+        let host = tempfile::tempdir().unwrap();
+        fs::write(host.path().join("id_ed25519"), "HOST-PRIVATE-KEY-BYTES").unwrap();
+        let d = repo();
+        let p = d.path();
+        fs::create_dir_all(p.join("backend/tests")).unwrap();
+        fs::write(p.join("backend/tests/t.php"), "T").unwrap();
+        let s = take(p, &ro(&["backend/tests"]), false, &[]).unwrap();
+        symlink(host.path().join("id_ed25519"), p.join("backend/.gitignore")).unwrap();
+        // A symlinked rule file at take time is not read through either.
+        let s2 = take(p, &ro(&["backend/tests"]), false, &[]).unwrap();
+        fs::remove_file(p.join("backend/.gitignore")).unwrap();
+        fs::write(p.join("backend/.gitignore"), "x\n").unwrap();
+        s2.restore(p);
+        symlink(host.path().join("id_ed25519"), p.join("backend/.gitignore2")).unwrap();
+        fs::remove_file(p.join("backend/.gitignore")).unwrap();
+        fs::rename(p.join("backend/.gitignore2"), p.join("backend/.gitignore")).unwrap();
+        s.restore(p);
+        assert!(files_holding(p, b"HOST-PRIVATE-KEY-BYTES").is_empty());
+        assert!(fs::symlink_metadata(p.join("backend/.gitignore")).unwrap().file_type().is_symlink());
+    }
+
+    #[test]
+    fn never_writes_through_a_symlinked_directory() {
+        use std::os::unix::fs::symlink;
+        let host = tempfile::tempdir().unwrap();
+        let d = repo();
+        let p = d.path();
+        fs::create_dir_all(p.join("backend/tests")).unwrap();
+        fs::write(p.join("backend/tests/t.php"), "T").unwrap();
+        let s = take(p, &ro(&["backend/tests"]), false, &[]).unwrap();
+        // `backend` (writable) now points outside the worktree.
+        fs::rename(p.join("backend"), p.join("old")).unwrap();
+        symlink(host.path(), p.join("backend")).unwrap();
+        let (_, err) = s.restore(p);
+        assert!(err.is_some());
+        assert!(fs::read_dir(host.path()).unwrap().next().is_none(), "wrote outside the worktree");
     }
 
     #[test]
