@@ -21,9 +21,9 @@ pub struct Snapshot {
     /// Writable paths inside the read-only ones (a `mode: ro` role's `writable`): never checked.
     except: Vec<String>,
     files: BTreeMap<String, Option<Entry>>,
-    /// Ignore-rule files outside the read-only paths, as `take` saw them (a directory, the path
-    /// under it): `restore` lists with these rules.
-    rules: Vec<(PathBuf, String, Option<Entry>)>,
+    /// Ignore-rule files in the worktree outside the read-only paths, as `take` saw them:
+    /// `restore` lists with these rules.
+    rules: Vec<(String, Option<Entry>)>,
 }
 
 fn ls(wt: &Path, flags: &[&str], specs: &[String]) -> Result<Vec<String>> {
@@ -56,23 +56,19 @@ fn ro_ignore_files(wt: &Path, paths: &[String], whole: bool, except: &[String]) 
     ls(wt, &[], &excluding(specs, except))
 }
 
-/// Rule files that reach the read-only paths from outside them: ancestor `.gitignore`s and
-/// `info/exclude`. Each as (directory, path under it): the worktree when inside it, else (a
-/// linked worktree's git dir, out of the box's reach) the file's own directory.
-fn outside_rules(wt: &Path, paths: &[String]) -> Result<Vec<(PathBuf, String)>> {
-    let mut v: Vec<PathBuf> = paths.iter().flat_map(|p| Path::new(p).ancestors().skip(1).map(|a| wt.join(a).join(".gitignore")).collect::<Vec<_>>()).collect();
+/// Rule files in the worktree that reach the read-only paths from outside them: ancestor
+/// `.gitignore`s and, in a repository's own checkout, `.git/info/exclude`. A linked worktree's
+/// `info/exclude` is in the common git dir: shared with the user's checkout and every other
+/// run, and out of the box's reach, so it is never touched.
+fn outside_rules(wt: &Path, paths: &[String]) -> Result<Vec<String>> {
+    let mut v: Vec<PathBuf> = paths.iter().flat_map(|p| Path::new(p).ancestors().skip(1).map(|a| a.join(".gitignore")).collect::<Vec<_>>()).collect();
     let out = crate::git::git_cmd(wt)?.args(["rev-parse", "--git-path", "info/exclude"]).output()?;
     ensure!(out.status.success(), "git rev-parse --git-path: {}", String::from_utf8_lossy(&out.stderr).trim());
-    v.push(wt.join(String::from_utf8(out.stdout)?.trim()));
+    let ex = wt.join(String::from_utf8(out.stdout)?.trim());
+    if let Ok(rel) = ex.strip_prefix(wt) { v.push(rel.to_path_buf()); }
     v.sort();
     v.dedup();
-    v.into_iter().map(|p| {
-        let (root, rel) = match p.strip_prefix(wt) {
-            Ok(rel) => (wt.to_path_buf(), rel.to_path_buf()),
-            Err(_) => (p.parent().context("rule file dir")?.to_path_buf(), PathBuf::from(p.file_name().context("rule file name")?)),
-        };
-        Ok((root, rel.to_str().context("non-UTF-8 rule file path")?.to_string()))
-    }).collect()
+    v.into_iter().map(|p| Ok(p.to_str().context("non-UTF-8 rule file path")?.to_string())).collect()
 }
 
 const DIR: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY).union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
@@ -205,7 +201,7 @@ pub fn take(wt: &Path, readonly: &[String], whole: bool, except: &[String]) -> R
     let files = names.into_iter().map(|p| Ok((p.clone(), read(wt, &p)?))).collect::<Result<_>>()?;
     let rules = outside_rules(wt, if whole { &[] } else { readonly })?.into_iter()
         // A directory in a rule file's place holds no rules: the same as none.
-        .map(|(root, rel)| { let e = read(&root, &rel)?.filter(|e| *e != Entry::Dir); Ok((root, rel, e)) }).collect::<Result<_>>()?;
+        .map(|rel| { let e = read(wt, &rel)?.filter(|e| *e != Entry::Dir); Ok((rel, e)) }).collect::<Result<_>>()?;
     Ok(Snapshot { paths: readonly.to_vec(), whole, except: except.to_vec(), files, rules })
 }
 
@@ -247,17 +243,17 @@ impl Snapshot {
         // meanwhile, never read: one may be a symlink to anywhere.
         let mut aside = vec![];
         let mut applied = Ok(());
-        for (root, rel, want) in &self.rules {
-            match move_aside(root, rel) {
-                Ok(a) => aside.push((root, rel, a)),
+        for (rel, want) in &self.rules {
+            match move_aside(wt, rel) {
+                Ok(a) => aside.push((rel, a)),
                 Err(e) => { applied = Err(e); break; }
             }
-            if let Err(e) = set(root, rel, want.as_ref()) { applied = Err(e); break; }
+            if let Err(e) = set(wt, rel, want.as_ref()) { applied = Err(e); break; }
         }
         let listed = applied.and_then(|_| list(wt, &self.paths, self.whole, &self.except));
         let mut back = Ok(());
-        for (root, rel, a) in aside.iter().rev() {
-            if let Err(e) = move_back(root, rel, a.as_deref()) { back = Err(e); }
+        for (rel, a) in aside.iter().rev() {
+            if let Err(e) = move_back(wt, rel, a.as_deref()) { back = Err(e); }
         }
         let mut all = listed?;
         back?;
@@ -408,6 +404,31 @@ mod tests {
         assert_eq!(ok(s.restore(d.path())), ["tests/evil.php"]);
         assert!(!d.path().join("tests/evil.php").exists());
         assert_eq!(fs::read_to_string(d.path().join(".git/info/exclude")).unwrap(), "evil.php\n");
+    }
+
+    /// The common git dir's `info/exclude` is shared with the user's checkout and every other
+    /// run, and out of the box's reach: restore never renames or rewrites it.
+    #[test]
+    fn a_linked_worktree_never_touches_the_common_info_exclude() {
+        use std::os::unix::fs::MetadataExt;
+        let d = repo();
+        let links = tempfile::tempdir().unwrap();
+        let wt = links.path().join("wt");
+        assert!(Command::new("git").arg("-C").arg(d.path()).args(["worktree", "add", "-q"]).arg(&wt).status().unwrap().success());
+        let info = d.path().join(".git/info");
+        fs::create_dir_all(&info).unwrap();
+        fs::write(info.join("exclude"), "local-notes\n").unwrap();
+        let s = take(&wt, &ro(&["tests"]), false, &[]).unwrap();
+        fs::write(wt.join("tests/a.php"), "X").unwrap();
+        let (dir_before, file_before) = (fs::metadata(&info).unwrap(), fs::metadata(info.join("exclude")).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(ok(s.restore(&wt)), ["tests/a.php"]);
+        let (dir_after, file_after) = (fs::metadata(&info).unwrap(), fs::metadata(info.join("exclude")).unwrap());
+        assert_eq!((dir_after.mtime(), dir_after.mtime_nsec()), (dir_before.mtime(), dir_before.mtime_nsec()), "info/ was written to");
+        assert_eq!((file_after.ctime(), file_after.ctime_nsec(), file_after.ino()), (file_before.ctime(), file_before.ctime_nsec(), file_before.ino()),
+            "info/exclude was renamed or rewritten");
+        assert_eq!(fs::read_to_string(info.join("exclude")).unwrap(), "local-notes\n");
+        assert_eq!(fs::read_dir(&info).unwrap().count(), 1);
     }
 
     #[test]
