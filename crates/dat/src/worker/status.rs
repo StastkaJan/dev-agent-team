@@ -27,7 +27,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 /// Images `dat worker setup` builds on a worker.
-pub const SETUP_IMAGES: &[&str] = &["dat/box", "dat/egress", "dat/proxy", "dat/agent-base"];
+pub const SETUP_IMAGES: &[&str] = &["dat/box", "dat/egress", "dat/proxy", "dat/agent-base", "dat/agent-playwright"];
 /// Repositories one status question may name.
 pub const MAX_REPOS: usize = 64;
 /// Plain preload images per repository.
@@ -442,7 +442,7 @@ pub fn capacity(f: &Facts, args: &StatusArgs, l: &Limits, jobs: Jobs, ops: usize
     Capacity {
         id: args.id,
         error: String::new(),
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: super::version().into(),
         protocol: super::proto::VERSION,
         arch: std::env::consts::ARCH.into(),
         docker: f.docker.clone(),
@@ -721,7 +721,7 @@ mod tests {
     fn facts() -> Facts {
         Facts {
             docker: Some("29.1.2".into()), sysbox: true, mount_ok: Some(true), git: true, setsid: true,
-            tags: ["dat/agent-base:latest", "dat/proxy:latest", "dat/box:latest", "dat/egress:latest", "ssp-app:latest", "node:20"]
+            tags: ["dat/agent-base:latest", "dat/agent-playwright:latest", "dat/proxy:latest", "dat/box:latest", "dat/egress:latest", "ssp-app:latest", "node:20"]
                 .map(String::from).into(),
             ..Default::default()
         }
@@ -773,7 +773,7 @@ mod tests {
         assert_eq!(c.boxes.mine.iter().map(|m| m.key.as_str()).collect::<Vec<_>>(), ["MINE-1", "MINE-2"]);
         let text = serde_json::to_string(&c).unwrap();
         assert!(!text.contains("THEIRS") && !text.contains("them"), "{text}");
-        assert_eq!((c.version.as_str(), c.protocol), (env!("CARGO_PKG_VERSION"), crate::worker::proto::VERSION));
+        assert_eq!((c.version.as_str(), c.protocol), (crate::worker::version(), crate::worker::proto::VERSION));
     }
 
     #[test]

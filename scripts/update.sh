@@ -23,6 +23,9 @@ missing() { ! docker image inspect "$1" >/dev/null 2>&1; }
 if changed images/agent-base || missing dat/agent-base; then
     docker build -t dat/agent-base images/agent-base
 fi
+if changed images/agent-playwright || missing dat/agent-playwright; then
+    docker build -t dat/agent-playwright images/agent-playwright
+fi
 if changed images/proxy crates/proxy Cargo.lock || missing dat/proxy; then
     docker build -f images/proxy/Dockerfile -t dat/proxy .
 fi

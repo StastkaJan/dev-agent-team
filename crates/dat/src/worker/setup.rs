@@ -66,6 +66,7 @@ pub fn context_for(root: &Path, image: &str, proxy_bin: &Path) -> Result<Context
         "dat/box" => ustar(&[("Dockerfile", 0o644, &read("images/box/Dockerfile")?)]),
         "dat/egress" => ustar(&[("Dockerfile", 0o644, &read("images/egress/Dockerfile")?)]),
         "dat/agent-base" => ustar(&[("Dockerfile", 0o644, &read("images/agent-base/Dockerfile")?)]),
+        "dat/agent-playwright" => ustar(&[("Dockerfile", 0o644, &read("images/agent-playwright/Dockerfile")?)]),
         "dat/proxy" => {
             let bin = std::fs::read(proxy_bin).with_context(|| proxy_bin.display().to_string())?;
             ustar(&[("Dockerfile", 0o644, &read("images/proxy/prebuilt.Dockerfile")?), ("dat-proxy", 0o755, &bin)])
@@ -318,7 +319,7 @@ pub async fn run(root: &Path, p: &Profile, name: &str, opts: &Opts, emit: &mut d
         s.fail("shell", &format!("{e:#}"));
         return Ok(false);
     }
-    let here = env!("CARGO_PKG_VERSION");
+    let here = super::version();
     let client = super::client_id(root);
     let probe_now = || async { sh(w, &probe_script(&dat_of(w), &w.root), None, SHELL_TIMEOUT).await.and_then(|o| parse_probe(&o)) };
     // 1. A shell on the worker.
@@ -840,7 +841,7 @@ mod tests {
         let p = parse_probe(&String::from_utf8_lossy(&out.stdout)).unwrap();
         assert_eq!(p.os, "Linux");
         assert_eq!(p.arch, std::env::consts::ARCH);
-        assert_eq!(p.dat_version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+        assert_eq!(p.dat_version.as_deref(), Some(format!("{}+{}", env!("CARGO_PKG_VERSION"), crate::worker::digest(&std::fs::read(&dat).unwrap())).as_str()));
         assert_eq!(p.root.as_deref(), Some(std::fs::canonicalize(&root).unwrap().to_str().unwrap()));
         assert!(!p.socket);
         assert_eq!(p.home_real, std::fs::canonicalize(std::env::var("HOME").unwrap()).ok().map(|h| h.display().to_string()));

@@ -17,6 +17,7 @@ git clone <this repository> dev-agent-team && cd dev-agent-team
 
 # Agent images (one-time, and after changes in images/)
 docker build -t dat/agent-base images/agent-base
+docker build -t dat/agent-playwright images/agent-playwright
 docker build -f images/proxy/Dockerfile -t dat/proxy .
 
 # Build the CLI and the desktop app
@@ -409,7 +410,8 @@ or use Settings → Workers in the app.
    otherwise setup warns and leaves it. A daemon too old to answer status is not restarted
    automatically: setup warns, and `--restart` restarts it. `--restart` also restarts a
    daemon regardless of running ops, even when `dat` is current.
-4. It builds `dat/box`, `dat/egress`, `dat/proxy` and `dat/agent-base` on the worker from
+4. It builds `dat/box`, `dat/egress`, `dat/proxy`, `dat/agent-base` and
+   `dat/agent-playwright` on the worker from
    this laptop's `images/`. Each build context is piped over your own ssh login to the
    worker, never over the daemon's connection. Images that are already up to date (their
    `dat.setup` label matches this laptop's context) are skipped. `--images check` only

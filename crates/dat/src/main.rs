@@ -273,6 +273,13 @@ impl WorkerCmd {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Not clap's: hashing the binary on every start would slow each `dat` run.
+    if let [_, v] = &std::env::args().collect::<Vec<_>>()[..] {
+        if v == "--version" || v == "-V" {
+            println!("dat {}", worker::version());
+            return Ok(());
+        }
+    }
     let cli = Cli::parse();
     // git runs the relay inside a repository, which is no dat root: nothing to resolve.
     if let Cmd::Worker { action: WorkerCmd::Relay { socket, id } } = &cli.cmd {
@@ -324,6 +331,11 @@ async fn main() -> Result<()> {
                 _ => unreachable!("dispatched above"),
             };
         }
+    }
+    // Else an empty profile fails on its first field (e.g. on a worker, which has only the binary).
+    if !bundle(&root) {
+        bail!("{} is no dat bundle (no profiles/default/profile.yaml): pass --root <bundle>, \
+               or run this on the laptop (a worker only runs `dat worker daemon|rpc`)", root.display());
     }
     if let Cmd::GitCredential { provider, host, action } = &cli.cmd {
         return config::git_credential(&root, provider, host, action);
