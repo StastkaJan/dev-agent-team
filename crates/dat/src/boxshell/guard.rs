@@ -10,9 +10,10 @@ use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
-/// What one path held: file bytes + unix mode, or a symlink's target.
+/// What one path held: file bytes + unix mode, a symlink's target, or a directory git lists as
+/// one entry (a nested repository: what's in it isn't compared).
 #[derive(Debug, PartialEq)]
-enum Entry { File(Vec<u8>, u32), Link(PathBuf) }
+enum Entry { File(Vec<u8>, u32), Link(PathBuf), Dir }
 
 pub struct Snapshot {
     paths: Vec<String>,
@@ -31,7 +32,8 @@ fn ls(wt: &Path, flags: &[&str], specs: &[String]) -> Result<Vec<String>> {
     if !specs.is_empty() { cmd.arg("--").args(specs); }
     let out = cmd.output()?;
     ensure!(out.status.success(), "git ls-files: {}", String::from_utf8_lossy(&out.stderr).trim());
-    out.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| Ok(String::from_utf8(p.to_vec())?)).collect()
+    // A nested repository comes as `dir/`: one entry, named without the slash.
+    out.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| Ok(String::from_utf8(p.to_vec())?.trim_end_matches('/').to_string())).collect()
 }
 
 /// `specs` minus the `except` paths; with only exclusions git lists the whole tree.
@@ -101,7 +103,7 @@ fn parent(root: &Path, rel: &str, create: bool) -> Result<Option<(OwnedFd, Strin
     Ok(Some((dir, name.to_string())))
 }
 
-/// What `name` in `dir` holds, never through a symlink. Other file types count as nothing.
+/// What `name` in `dir` holds, never through a symlink. Fifos, sockets and devices count as nothing.
 fn read_at(dir: &OwnedFd, name: &str) -> Result<Option<Entry>> {
     let st = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(st) => st,
@@ -124,12 +126,12 @@ fn read_at(dir: &OwnedFd, name: &str) -> Result<Option<Entry>> {
             std::fs::File::from(fd).read_to_end(&mut bytes)?;
             Ok(Some(Entry::File(bytes, st.st_mode & 0o7777)))
         }
+        FileType::Directory => Ok(Some(Entry::Dir)),
         _ => Ok(None),
     }
 }
 
-/// The current state of `rel` under `root`: None when absent, behind a symlink or a
-/// non-directory, or a directory (git never lists one as a file).
+/// The current state of `rel` under `root`: None when absent or behind a symlink or a non-directory.
 fn read(root: &Path, rel: &str) -> Result<Option<Entry>> {
     match parent(root, rel, false)? {
         Some((d, n)) => read_at(&d, &n),
@@ -162,6 +164,7 @@ fn set(root: &Path, rel: &str, want: Option<&Entry>) -> Result<()> {
     let (d, n) = parent(root, rel, true)?.context("parent directory")?;
     match want {
         Entry::Link(t) => rustix::fs::symlinkat(t.as_path(), &d, n.as_str())?,
+        Entry::Dir => rustix::fs::mkdirat(&d, n.as_str(), Mode::from_raw_mode(0o755))?,
         Entry::File(bytes, mode) => {
             // EXCL + NOFOLLOW: whatever was planted here since the removal is not written through.
             let fd = rustix::fs::openat(&d, n.as_str(), OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -199,7 +202,8 @@ pub fn take(wt: &Path, readonly: &[String], whole: bool, except: &[String]) -> R
     names.extend(ro_ignore_files(wt, readonly, whole, except)?);
     let files = names.into_iter().map(|p| Ok((p.clone(), read(wt, &p)?))).collect::<Result<_>>()?;
     let rules = outside_rules(wt, if whole { &[] } else { readonly })?.into_iter()
-        .map(|(root, rel)| { let e = read(&root, &rel)?; Ok((root, rel, e)) }).collect::<Result<_>>()?;
+        // A directory in a rule file's place holds no rules: the same as none.
+        .map(|(root, rel)| { let e = read(&root, &rel)?.filter(|e| *e != Entry::Dir); Ok((root, rel, e)) }).collect::<Result<_>>()?;
     Ok(Snapshot { paths: readonly.to_vec(), whole, except: except.to_vec(), files, rules })
 }
 
@@ -478,6 +482,30 @@ mod tests {
         let (_, err) = s.restore(p);
         assert!(err.is_some());
         assert!(fs::read_dir(host.path()).unwrap().next().is_none(), "wrote outside the worktree");
+    }
+
+    #[test]
+    fn a_new_nested_repo_under_readonly_is_removed() {
+        let d = repo();
+        let p = d.path();
+        let s = take(p, &ro(&["tests"]), false, &[]).unwrap();
+        assert!(Command::new("git").args(["init", "-q"]).arg(p.join("tests/extra")).status().unwrap().success());
+        fs::write(p.join("tests/extra/evil.php"), "e").unwrap();
+        assert_eq!(ok(s.restore(p)), ["tests/extra"]);
+        assert!(!p.join("tests/extra").exists());
+        assert!(ok(s.restore(p)).is_empty());
+    }
+
+    #[test]
+    fn a_directory_in_place_of_a_file_is_replaced() {
+        let d = repo();
+        let p = d.path();
+        let s = take(p, &ro(&["tests"]), false, &[]).unwrap();
+        fs::remove_file(p.join("tests/a.php")).unwrap();
+        fs::create_dir_all(p.join("tests/a.php/x")).unwrap();
+        assert!(Command::new("git").args(["init", "-q"]).arg(p.join("tests/a.php")).status().unwrap().success());
+        assert_eq!(ok(s.restore(p)), ["tests/a.php"]);
+        assert_eq!(fs::read_to_string(p.join("tests/a.php")).unwrap(), "A");
     }
 
     #[test]
