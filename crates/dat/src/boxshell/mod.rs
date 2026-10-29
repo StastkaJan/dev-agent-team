@@ -61,8 +61,7 @@ struct Request {
 /// Restarts a compose service in the box: `stack::restart_service`, or a fake in tests.
 pub type Restarter = Arc<dyn Fn(Target, String) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send + Sync>;
 
-/// Extra time a call gets past its own timeout for output still on its way to the client; a
-/// client that has not taken it by then is treated as gone.
+/// How long the client gets to take each write; one that has not taken it by then is treated as gone.
 const CALL_GRACE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 
 struct Ctx {
@@ -274,6 +273,11 @@ impl Done {
     }
 }
 
+/// False when the client is gone or didn't take the bytes within `CALL_GRACE`.
+async fn send(wr: &mut tokio::net::unix::OwnedWriteHalf, b: &[u8]) -> bool {
+    matches!(tokio::time::timeout(CALL_GRACE, wr.write_all(b)).await, Ok(Ok(())))
+}
+
 fn add_error(d: &mut Done, e: String) {
     d.error = Some(match d.error.take() { Some(prev) => format!("{prev}; {e}"), None => e });
 }
@@ -283,7 +287,7 @@ async fn serve(conn: UnixStream, ctx: Arc<Ctx>) {
     let mut rd = BufReader::new(rd);
     let req = match read_request(&mut rd).await {
         Ok(r) => r,
-        Err(e) => { let _ = wr.write_all(Done { error: Some(e), ..Done::default() }.line().as_bytes()).await; return; }
+        Err(e) => { send(&mut wr, Done { error: Some(e), ..Done::default() }.line().as_bytes()).await; return; }
     };
     // Queued calls wait here, before anything is recorded or run.
     let _turn = ctx.turn.lock().await;
@@ -309,20 +313,20 @@ async fn serve(conn: UnixStream, ctx: Arc<Ctx>) {
             if let Some(svc) = req.service.clone().or_else(|| t.repo.stack.as_ref().and_then(|s| s.service.clone())) {
                 ctx.services.lock().unwrap().insert(svc);
             }
-            let limit = call.timeout + CALL_GRACE;
             // `None`: the client went away or stopped reading. Dropping `run` cancels the call
-            // (stack::shell kills it, then sweeps, then frees the key lock).
-            let res = tokio::time::timeout(limit, async {
+            // (stack::shell kills it, then sweeps, then frees the key lock). The command's own
+            // timeout is stack::shell's: waiting for the lock or a box start doesn't count.
+            let res = {
                 let mut run = (ctx.run)(call);
                 let mut probe = [0u8; 256];
                 loop {
                     tokio::select! {
-                        Some(l) = rx.recv() => if wr.write_all(l.as_bytes()).await.is_err() { break None },
+                        Some(l) = rx.recv() => if !send(&mut wr, l.as_bytes()).await { break None },
                         r = rd.read(&mut probe) => if !matches!(r, Ok(1..)) { break None },
                         r = &mut run => break Some(r),
                     }
                 }
-            }).await.unwrap_or(None);
+            };
             output_bytes = { let mut o = out.lock().unwrap(); o.finish(); o.bytes };
             match res {
                 None => { gone = true; d.error = Some("cancelled: the client disconnected or stopped reading".into()); }
@@ -350,7 +354,9 @@ async fn serve(conn: UnixStream, ctx: Arc<Ctx>) {
     let mut rest = String::new();
     while let Ok(l) = rx.try_recv() { rest.push_str(&l); }
     rest.push_str(&d.line());
-    let _ = wr.write_all(rest.as_bytes()).await;
+    // The next call may start while this client takes its tail.
+    drop(_turn);
+    send(&mut wr, rest.as_bytes()).await;
 }
 
 #[cfg(test)]
@@ -788,5 +794,43 @@ mod tests {
         std::fs::set_permissions(wt.path().join("tests/sub"), std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(last["reverted"], json!(["tests/a.php"]));
         assert!(last["error"].as_str().unwrap().contains("tests/sub/n.php"), "{last}");
+    }
+
+    #[tokio::test]
+    async fn slow_box_start_is_not_a_disconnect() {
+        let wt = repo();
+        // Longer than the command's timeout plus CALL_GRACE, before any output (lock wait, box start).
+        let run = runner(|mut c| Box::pin(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            (c.on_out)(b"ok\n");
+            ok(0)
+        }));
+        let (_gw, sock, _ev, _d) = start(wt.path(), "", &[], run).await;
+        let lines = call(&sock, json!({"command": "x", "timeout": 1})).await;
+        assert_eq!(outs(&lines), "ok\n");
+        let last = lines.last().unwrap();
+        assert_eq!((last["exit"].clone(), last["error"].clone()), (json!(0), Value::Null), "{last}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stalled_client_does_not_block_the_next_call() {
+        let wt = repo();
+        let run = runner(|mut c| Box::pin(async move {
+            if c.command == "big" {
+                let line = [b"b".repeat(1023), b"\n".to_vec()].concat();
+                for _ in 0..2048 { (c.on_out)(&line); }
+            }
+            ok(0)
+        }));
+        let (_gw, sock, _ev, _d) = start(wt.path(), "", &[], run).await;
+        // Sends its request, then reads nothing at all.
+        let (_r, mut w) = UnixStream::connect(&sock).await.unwrap().into_split();
+        w.write_all(b"{\"command\":\"big\"}\n").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let t0 = Instant::now();
+        let lines = tokio::time::timeout(Duration::from_secs(10), call(&sock, json!({"command": "small"}))).await.expect("second call blocked");
+        assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+        assert_eq!(lines.last().unwrap()["exit"], json!(0));
+        drop(w);
     }
 }
