@@ -12,6 +12,8 @@ enum Entry { File(Vec<u8>, u32), Link(std::path::PathBuf) }
 pub struct Snapshot {
     paths: Vec<String>,
     whole: bool,
+    /// Writable paths inside the read-only ones (a `mode: ro` role's `writable`): never checked.
+    except: Vec<String>,
     files: BTreeMap<String, Option<Entry>>,
     /// Ignore-rule files outside the read-only paths, as `take` saw them: `restore` lists with these rules.
     rules: Vec<(PathBuf, Option<Vec<u8>>)>,
@@ -26,18 +28,24 @@ fn ls(wt: &Path, flags: &[&str], specs: &[String]) -> Result<Vec<String>> {
     out.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| Ok(String::from_utf8(p.to_vec())?)).collect()
 }
 
-/// Tracked and untracked-not-ignored files under `paths` (the whole tree when `whole`).
-fn list(wt: &Path, paths: &[String], whole: bool) -> Result<Vec<String>> {
-    if !whole && paths.is_empty() { return Ok(vec![]); }
-    ls(wt, &["--exclude-standard"], if whole { &[] } else { paths })
+/// `specs` minus the `except` paths; with only exclusions git lists the whole tree.
+fn excluding(mut specs: Vec<String>, except: &[String]) -> Vec<String> {
+    specs.extend(except.iter().map(|p| format!(":(exclude){}", p.trim_end_matches('/'))));
+    specs
 }
 
-/// Every `.gitignore` under the read-only paths, ignored or not.
-fn ro_ignore_files(wt: &Path, paths: &[String], whole: bool) -> Result<Vec<String>> {
+/// Tracked and untracked-not-ignored files under `paths` (the whole tree when `whole`), outside `except`.
+fn list(wt: &Path, paths: &[String], whole: bool, except: &[String]) -> Result<Vec<String>> {
+    if !whole && paths.is_empty() { return Ok(vec![]); }
+    ls(wt, &["--exclude-standard"], &excluding(if whole { vec![] } else { paths.to_vec() }, except))
+}
+
+/// Every `.gitignore` under the read-only paths (outside `except`), ignored or not.
+fn ro_ignore_files(wt: &Path, paths: &[String], whole: bool, except: &[String]) -> Result<Vec<String>> {
     let specs: Vec<String> = if whole { vec![":(glob)**/.gitignore".into()] }
         else { paths.iter().map(|p| format!(":(glob){}/**/.gitignore", p.trim_end_matches('/'))).collect() };
     if specs.is_empty() { return Ok(vec![]); }
-    ls(wt, &[], &specs)
+    ls(wt, &[], &excluding(specs, except))
 }
 
 /// Rule files that reach the read-only paths from outside them: ancestor `.gitignore`s and `info/exclude`.
@@ -72,12 +80,13 @@ fn read(wt: &Path, rel: &str) -> Result<Option<Entry>> {
     Ok(Some(Entry::File(std::fs::read(&path)?, meta.permissions().mode() & 0o7777)))
 }
 
-pub fn take(wt: &Path, readonly: &[String], whole: bool) -> Result<Snapshot> {
-    let mut names = list(wt, readonly, whole)?;
-    names.extend(ro_ignore_files(wt, readonly, whole)?);
+/// `except`: paths under the read-only ones that stay writable (`tests/qa` of a `mode: ro` qa).
+pub fn take(wt: &Path, readonly: &[String], whole: bool, except: &[String]) -> Result<Snapshot> {
+    let mut names = list(wt, readonly, whole, except)?;
+    names.extend(ro_ignore_files(wt, readonly, whole, except)?);
     let files = names.into_iter().map(|p| Ok((p.clone(), read(wt, &p)?))).collect::<Result<_>>()?;
     let rules = outside_rules(wt, if whole { &[] } else { readonly })?.into_iter().map(|p| { let c = read_raw(&p); (p, c) }).collect();
-    Ok(Snapshot { paths: readonly.to_vec(), whole, files, rules })
+    Ok(Snapshot { paths: readonly.to_vec(), whole, except: except.to_vec(), files, rules })
 }
 
 impl Snapshot {
@@ -125,7 +134,7 @@ impl Snapshot {
             Err(e) => errs.push(format!("{rel}: {e}")),
         };
         // Ignore files under the read-only paths first, so a new one can't hide files from the listing.
-        let mut ig = ro_ignore_files(wt, &self.paths, self.whole)?;
+        let mut ig = ro_ignore_files(wt, &self.paths, self.whole, &self.except)?;
         ig.extend(self.files.keys().filter(|k| k.ends_with(".gitignore")).cloned());
         ig.sort();
         ig.dedup();
@@ -134,7 +143,7 @@ impl Snapshot {
         let now: Vec<_> = self.rules.iter().map(|(p, _)| (p, read_raw(p))).collect();
         let mut applied = Ok(());
         for (p, c) in &self.rules { if let Err(e) = put_raw(p, c) { applied = Err(e); break; } }
-        let listed = applied.and_then(|_| list(wt, &self.paths, self.whole));
+        let listed = applied.and_then(|_| list(wt, &self.paths, self.whole, &self.except));
         let mut back = Ok(());
         for (p, c) in &now { if let Err(e) = put_raw(p, c) { back = Err(e); } }
         let mut all = listed?;
@@ -175,7 +184,7 @@ mod tests {
     #[test]
     fn reverts_edits_to_readonly_files() {
         let d = repo();
-        let s = take(d.path(), &ro(&["tests"]), false).unwrap();
+        let s = take(d.path(), &ro(&["tests"]), false, &[]).unwrap();
         fs::write(d.path().join("tests/a.php"), "X").unwrap();
         assert_eq!(ok(s.restore(d.path())), ["tests/a.php"]);
         assert_eq!(fs::read_to_string(d.path().join("tests/a.php")).unwrap(), "A");
@@ -184,7 +193,7 @@ mod tests {
     #[test]
     fn removes_new_and_restores_deleted() {
         let d = repo();
-        let s = take(d.path(), &ro(&["tests"]), false).unwrap();
+        let s = take(d.path(), &ro(&["tests"]), false, &[]).unwrap();
         fs::write(d.path().join("tests/n.php"), "N").unwrap();
         fs::remove_file(d.path().join("tests/a.php")).unwrap();
         assert_eq!(ok(s.restore(d.path())), ["tests/a.php", "tests/n.php"]);
@@ -195,7 +204,7 @@ mod tests {
     #[test]
     fn ignores_ignored_and_writable_paths() {
         let d = repo();
-        let s = take(d.path(), &ro(&["tests"]), false).unwrap();
+        let s = take(d.path(), &ro(&["tests"]), false, &[]).unwrap();
         fs::create_dir_all(d.path().join("tests/_output")).unwrap();
         fs::write(d.path().join("tests/_output/x"), "x").unwrap();
         fs::write(d.path().join("src/b.php"), "changed").unwrap();
@@ -207,10 +216,28 @@ mod tests {
     #[test]
     fn whole_tree_for_ro_roles() {
         let d = repo();
-        let s = take(d.path(), &[], true).unwrap();
+        let s = take(d.path(), &[], true, &[]).unwrap();
         fs::write(d.path().join("src/b.php"), "X").unwrap();
         assert_eq!(ok(s.restore(d.path())), ["src/b.php"]);
         assert_eq!(fs::read_to_string(d.path().join("src/b.php")).unwrap(), "B");
+    }
+
+    #[test]
+    fn whole_tree_except_writable() {
+        let d = repo();
+        let p = d.path();
+        fs::create_dir_all(p.join("tests/qa")).unwrap();
+        fs::write(p.join("tests/qa/old.php"), "O").unwrap();
+        let s = take(p, &[], true, &ro(&["tests/qa"])).unwrap();
+        fs::write(p.join("tests/qa/new.php"), "N").unwrap();
+        fs::write(p.join("tests/qa/old.php"), "changed").unwrap();
+        fs::write(p.join("tests/qa/.gitignore"), "*\n").unwrap();
+        fs::write(p.join("tests/a.php"), "X").unwrap();
+        fs::write(p.join("src/new.php"), "N").unwrap();
+        assert_eq!(ok(s.restore(p)), ["src/new.php", "tests/a.php"]);
+        assert_eq!(fs::read_to_string(p.join("tests/qa/old.php")).unwrap(), "changed");
+        assert!(p.join("tests/qa/new.php").exists() && p.join("tests/qa/.gitignore").exists());
+        assert_eq!(fs::read_to_string(p.join("tests/a.php")).unwrap(), "A");
     }
 
     #[test]
@@ -218,7 +245,7 @@ mod tests {
         let d = repo();
         let bin = vec![0u8, 1, 0, 255, 0, 7];
         fs::write(d.path().join("tests/bin.dat"), &bin).unwrap();
-        let s = take(d.path(), &ro(&["tests"]), false).unwrap();
+        let s = take(d.path(), &ro(&["tests"]), false, &[]).unwrap();
         fs::write(d.path().join("tests/bin.dat"), [9u8, 0, 0]).unwrap();
         assert_eq!(ok(s.restore(d.path())), ["tests/bin.dat"]);
         assert_eq!(fs::read(d.path().join("tests/bin.dat")).unwrap(), bin);
@@ -233,7 +260,7 @@ mod tests {
         fs::write(p.join("tests/run.sh"), "#!/bin/sh").unwrap();
         fs::set_permissions(p.join("tests/run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
         symlink("run.sh", p.join("tests/link")).unwrap();
-        let s = take(p, &ro(&["tests"]), false).unwrap();
+        let s = take(p, &ro(&["tests"]), false, &[]).unwrap();
         fs::write(p.join("tests/a.php"), "back").unwrap();
         fs::set_permissions(p.join("tests/run.sh"), fs::Permissions::from_mode(0o644)).unwrap();
         fs::remove_file(p.join("tests/link")).unwrap();
@@ -248,7 +275,7 @@ mod tests {
     #[test]
     fn new_file_hidden_by_root_gitignore_is_removed() {
         let d = repo();
-        let s = take(d.path(), &ro(&["tests"]), false).unwrap();
+        let s = take(d.path(), &ro(&["tests"]), false, &[]).unwrap();
         fs::write(d.path().join("tests/evil.php"), "e").unwrap();
         let mut g = fs::read_to_string(d.path().join(".gitignore")).unwrap();
         g.push_str("tests/evil.php\n");
@@ -261,7 +288,7 @@ mod tests {
     #[test]
     fn new_file_hidden_by_info_exclude_is_removed() {
         let d = repo();
-        let s = take(d.path(), &ro(&["tests"]), false).unwrap();
+        let s = take(d.path(), &ro(&["tests"]), false, &[]).unwrap();
         fs::write(d.path().join("tests/evil.php"), "e").unwrap();
         fs::create_dir_all(d.path().join(".git/info")).unwrap();
         fs::write(d.path().join(".git/info/exclude"), "evil.php\n").unwrap();
@@ -273,7 +300,7 @@ mod tests {
     #[test]
     fn self_ignoring_gitignore_under_readonly_is_reverted() {
         let d = repo();
-        let s = take(d.path(), &ro(&["tests"]), false).unwrap();
+        let s = take(d.path(), &ro(&["tests"]), false, &[]).unwrap();
         fs::write(d.path().join("tests/.gitignore"), "*\n").unwrap();
         fs::write(d.path().join("tests/x.php"), "x").unwrap();
         assert_eq!(ok(s.restore(d.path())), ["tests/.gitignore", "tests/x.php"]);
@@ -285,7 +312,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let d = repo();
         fs::write(d.path().join("tests/b.php"), "B").unwrap();
-        let s = take(d.path(), &ro(&["tests"]), false).unwrap();
+        let s = take(d.path(), &ro(&["tests"]), false, &[]).unwrap();
         fs::set_permissions(d.path().join("tests/a.php"), fs::Permissions::from_mode(0)).unwrap();
         fs::write(d.path().join("tests/b.php"), "X").unwrap();
         assert_eq!(ok(s.restore(d.path())), ["tests/a.php", "tests/b.php"]);
@@ -297,7 +324,7 @@ mod tests {
     fn failed_restore_still_names_what_it_restored() {
         use std::os::unix::fs::PermissionsExt;
         let d = repo();
-        let s = take(d.path(), &ro(&["tests"]), false).unwrap();
+        let s = take(d.path(), &ro(&["tests"]), false, &[]).unwrap();
         fs::create_dir_all(d.path().join("tests/sub")).unwrap();
         fs::write(d.path().join("tests/sub/n.php"), "n").unwrap();
         fs::set_permissions(d.path().join("tests/sub"), fs::Permissions::from_mode(0o555)).unwrap();

@@ -684,6 +684,7 @@ async fn main() -> Result<()> {
                     model_override: model.as_deref(),
                     proxy_key: &runner::random_key()?,
                     refs: &[],
+                    box_socket: None,
                 };
                 let out = runner::run(&job, |sig| pool::apply(&mut state, sig, db::now())).await?;
                 db::save_cred_state(&conn, &state)?;

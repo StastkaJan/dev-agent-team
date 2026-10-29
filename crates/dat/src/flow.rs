@@ -8,6 +8,7 @@ use crate::vcs::{Ci, Pr, Vcs};
 use crate::executor::{Executor, FetchSpec, GateKind, GateSpec, JobSpec, LocalExecutor, ShippedFile, SyncSpec, WorktreeSpec, DEFAULT_HISTORY_DEPTH, REFS_DEPTH};
 use crate::gates::GateResult;
 use crate::{db, git, pool, profile, runner};
+use crate::boxshell::ShellSpec;
 use anyhow::{bail, Context, Result};
 use dat_core::model::IssueState;
 use dat_core::stream::{ErrorKind, Signal};
@@ -481,6 +482,7 @@ impl App {
         }
         let exec = self.executor(ctx)?;
         let remote = exec.worker().is_some();
+        let (shell, stack_note) = self.box_shell(key, ctx, &mut agent, remote)?;
         let wt = ctx.worktree.clone();
         // A worker gets /refs as its own shallow copies, synced here and named; this machine's
         // paths mean nothing there, and the daemon refuses them (spec §11a).
@@ -521,7 +523,8 @@ impl App {
         };
         // This machine's copy of input.json and the transcript (the app reads them here).
         runner::job_dir(&self.root, &job_id, &input)?;
-        let (prompt, schema) = runner::load_prompt(&agent)?;
+        let (mut prompt, schema) = runner::load_prompt(&agent)?;
+        if !stack_note.is_empty() { prompt = format!("{prompt}\n\n{stack_note}"); }
 
         let mut transient_left: u64 = 3;
         for _ in 0..=self.creds.len() + transient_left as usize {
@@ -565,7 +568,7 @@ impl App {
                     let spec = JobSpec {
                         id: job_id.clone(), agent: agent.clone(), prompt: prompt.clone(), schema: schema.clone(),
                         input: input.clone(), worktree: wt.clone(), token: cred.token(&self.root)?,
-                        proxy_key: runner::random_key()?, refs: refs.clone(), ref_names: ref_names.clone(),
+                        proxy_key: runner::random_key()?, refs: refs.clone(), ref_names: ref_names.clone(), shell: shell.clone(),
                     };
                     let op = runner::random_key()?;
                     if remote {
@@ -1151,6 +1154,29 @@ impl App {
         Ok(r)
     }
 
+    /// The job's box shell (spec §4.2) and its stack note (§7, empty for a repo without `stack:`
+    /// or a role without a workspace). A job with a shell gets at least 45 min: box creation
+    /// runs inside its first call. Worker jobs get none yet.
+    pub(crate) fn box_shell(&self, key: &str, ctx: &Ctx, agent: &mut Agent, remote: bool) -> Result<(Option<ShellSpec>, String)> {
+        let Ok(repo) = self.repo(ctx) else { return Ok((None, String::new())) };
+        if repo.stack.is_none() || agent.workspace.mode == "none" { return Ok((None, String::new())); }
+        let state = self.db(|c| Ok(c.query_row("SELECT state FROM issues WHERE key = ?1", [key], |r| r.get::<_, String>(0)).optional()?))?;
+        let allowed = !remote && state.is_some_and(|s| parse_state(&s).is_ok_and(|s| crate::boxshell::shell_allowed(repo, agent, s)));
+        let shell = match allowed {
+            true => Some(ShellSpec {
+                gate: self.gate_spec(key, ctx)?,
+                readonly: agent.workspace.readonly.clone(),
+                whole_ro: agent.workspace.mode == "ro",
+                writable: agent.workspace.writable.clone(),
+            }),
+            false => None,
+        };
+        if shell.is_some() { agent.timeout_secs = agent.timeout_secs.max(2700); }
+        let services = shell.as_ref().and_then(|s| crate::boxshell::compose_services(&s.gate.wt, repo));
+        let note = crate::boxshell::stack_note(repo, services.as_deref(), shell.is_some());
+        Ok((shell, note))
+    }
+
     /// Gate inputs for this run; the executor adds its root, box limits and sink. A worker has
     /// no checkout: there `files:` are resolved here and shipped (spec §6.1), and the laptop's
     /// `source` path stays here.
@@ -1182,10 +1208,7 @@ impl App {
     }
 
     fn box_sink(&self, key: &str) -> crate::stack::Sink {
-        let (root, k) = (self.root.clone(), key.to_string());
-        Arc::new(move |kind, data| {
-            if let Ok(c) = db::open(&root.join("data/state.db")) { let _ = db::event(&c, Some(&k), None, kind, &data); }
-        })
+        crate::executor::event_sink(&self.root, key)
     }
 
     /// Box repos: a running stack may have created root-owned files since the last gate, which
@@ -2008,6 +2031,65 @@ mod tests {
             model_override: None, conn: Mutex::new(conn), running: Default::default(), sem: tokio::sync::Semaphore::new(1),
             active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(), root: root.into(),
         }
+    }
+
+    #[test]
+    fn flow_raises_timeout_for_shell_jobs() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "{}\n", "shell:\n  vcs: local\n  commands: {test: vendor/bin/codecept run}\n  \
+            stack: {compose: c.yml, service: app, agent_shell: true}\nplain: {vcs: local, stack: {compose: c.yml, service: app}}\nbare: {vcs: local}\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let issue: Issue = serde_json::from_str(r#"{"key":"S-1","summary":"test"}"#).unwrap();
+        enqueue(&conn, &issue, "test").unwrap();
+        let set_state = |c: &Connection, s: IssueState| c.execute("UPDATE issues SET state=?1 WHERE key='S-1'", [state_str(s)]).unwrap();
+        set_state(&conn, IssueState::Chunks);
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        let wt = tmp.path().join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join("c.yml"), "services:\n  app: {image: php}\n  db: {image: mariadb}\n").unwrap();
+        let ctx = |repo: &str| Ctx { repo: Some(repo.into()), worktree: Some(wt.clone()), ..Default::default() };
+        let agent = |mode: &str, readonly: &[&str], writable: &[&str]| Agent {
+            subagents: false, role: "r".into(), image: "i".into(), model: "sonnet".into(), prompt: "p.md".into(),
+            tools: vec!["Read".into(), "Bash".into()],
+            workspace: crate::config::Workspace { mode: mode.into(), readonly: readonly.iter().map(|s| s.to_string()).collect(),
+                writable: writable.iter().map(|s| s.to_string()).collect() },
+            egress: vec!["api.anthropic.com".into()], timeout_secs: 1200, max_turns: 10, output_schema: "s.json".into(),
+        };
+
+        let mut a = agent("rw", &["tests"], &[]);
+        let (spec, note) = app.box_shell("S-1", &ctx("shell"), &mut a, false).unwrap();
+        let spec = spec.expect("an implementer in Chunks of an agent_shell repo");
+        assert_eq!(a.timeout_secs, 2700);
+        assert_eq!((spec.readonly, spec.whole_ro, spec.writable), (vec!["tests".to_string()], false, vec![]));
+        assert_eq!((spec.gate.key.as_str(), spec.gate.wt.as_path()), ("S-1", wt.as_path()));
+        assert!(note.contains("dat-box") && note.contains("codecept") && note.contains("services: app, db"), "{note}");
+        // A longer timeout stays.
+        let mut a = agent("rw", &[], &[]);
+        a.timeout_secs = 4000;
+        app.box_shell("S-1", &ctx("shell"), &mut a, false).unwrap();
+        assert_eq!(a.timeout_secs, 4000);
+        // qa: the whole tree, apart from what it may write.
+        let mut a = agent("ro", &[], &["tests/qa"]);
+        let spec = app.box_shell("S-1", &ctx("shell"), &mut a, false).unwrap().0.unwrap();
+        assert_eq!((spec.whole_ro, spec.writable), (true, vec!["tests/qa".to_string()]));
+
+        let unchanged = |repo: &str, remote: bool| {
+            let mut a = agent("rw", &["tests"], &[]);
+            let (spec, note) = app.box_shell("S-1", &ctx(repo), &mut a, remote).unwrap();
+            assert!(spec.is_none() && a.timeout_secs == 1200, "{repo} remote={remote}");
+            note
+        };
+        let note = unchanged("plain", false);
+        assert!(note.contains("gate_failure") && !note.contains("dat-box"), "{note}");
+        assert_eq!(unchanged("bare", false), "");
+        // Worker jobs get their box shell later (the daemon serves it).
+        assert!(!unchanged("shell", true).contains("dat-box"));
+        // No box in this state.
+        app.db(|c| { set_state(c, IssueState::ReviewLoop); Ok(()) }).unwrap();
+        assert!(!unchanged("shell", false).contains("dat-box"));
+        // A role without a workspace gets no note.
+        let mut a = agent("none", &[], &[]);
+        assert_eq!(app.box_shell("S-1", &ctx("plain"), &mut a, false).unwrap().1, "");
     }
 
     #[tokio::test]

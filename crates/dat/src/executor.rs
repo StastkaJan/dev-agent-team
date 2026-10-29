@@ -49,6 +49,10 @@ pub struct JobSpec {
     /// worker mounts its own copies of them. Empty on this machine, which uses `refs`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ref_names: Vec<String>,
+    /// The job's box shell (`agent_shell` repos, `boxshell::shell_allowed`): the executor serves
+    /// it on a per-job socket for the job's lifetime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<crate::boxshell::ShellSpec>,
 }
 
 /// A gate run's inputs; the executor adds its own root, box limits and event sink.
@@ -239,6 +243,64 @@ impl<'e> dyn Executor + 'e {
     }
 }
 
+/// Longest unix socket path `bind` takes (`sun_path` is 108 bytes with its NUL).
+pub const MAX_SOCKET_PATH: usize = 107;
+
+/// A new private (0700) directory for job `job_id`'s box shell socket `box.sock`:
+/// `<root>/data/jobs/<job_id>.box`, or `<root>/data/b/<random>` when that socket path would be
+/// over `MAX_SOCKET_PATH`; an error when both are.
+pub fn box_socket_dir(root: &Path, job_id: &str) -> Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let fits = |d: &Path| d.join("box.sock").as_os_str().len() <= MAX_SOCKET_PATH;
+    let mut dir = root.join("data/jobs").join(format!("{job_id}.box"));
+    if !fits(&dir) {
+        dir = root.join("data/b").join(&runner::random_key()?[..8]);
+        ensure!(fits(&dir), "the box shell socket path {} is too long for a unix socket (at most {MAX_SOCKET_PATH} bytes): \
+            use a shorter dat root (--root)", dir.join("box.sock").display());
+    }
+    std::fs::create_dir_all(dir.parent().expect("under root"))?;
+    // A leftover from a crashed job is replaced.
+    if dir.exists() { std::fs::remove_dir_all(&dir)?; }
+    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    Ok(dir)
+}
+
+/// Box events of run `key` into this root's event log (a gate's or a box shell's sink).
+pub fn event_sink(root: &Path, key: &str) -> stack::Sink {
+    let (root, k) = (root.to_path_buf(), key.to_string());
+    std::sync::Arc::new(move |kind, data| {
+        if let Ok(c) = crate::db::open(&root.join("data/state.db")) { let _ = crate::db::event(&c, Some(&k), None, kind, &data); }
+    })
+}
+
+/// A job's box shell: its gateway, on a socket in a private directory that goes with it.
+pub struct BoxShell {
+    gw: Option<crate::boxshell::Gateway>,
+    dir: PathBuf,
+}
+
+impl BoxShell {
+    pub fn sock(&self) -> &Path {
+        self.gw.as_ref().expect("open until closed").sock()
+    }
+
+    /// `Gateway::shutdown`, then the directory goes.
+    pub async fn close(mut self) -> Result<crate::boxshell::Closed> {
+        let closed = self.gw.take().expect("closed once").shutdown().await;
+        let _ = std::fs::remove_dir_all(&self.dir);
+        closed
+    }
+}
+
+impl Drop for BoxShell {
+    fn drop(&mut self) {
+        // A cancelled job: the gateway closes itself in the background.
+        drop(self.gw.take());
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 /// This machine: today's runner, gates, stack and git code.
 #[derive(Debug, Clone)]
 pub struct LocalExecutor {
@@ -274,6 +336,70 @@ impl LocalExecutor {
     fn has_box(&self, key: &str) -> bool {
         self.root.join("data/boxes").join(key).exists()
             || stack::list().map(|boxes| boxes.iter().any(|b| b.key == key)).unwrap_or(false)
+    }
+
+    fn target(&self, spec: &GateSpec, sink: stack::Sink) -> Result<stack::Target> {
+        let shipped = match self.owned_only {
+            true => Some(stack::Shipped {
+                staged: crate::worker::files::staged_dir(&self.root, &spec.key)?,
+                files: spec.files.clone(),
+                bare: self.bare_repo(&spec.repo_name)?,
+            }),
+            false => None,
+        };
+        Ok(stack::Target {
+            root: self.root.clone(), key: spec.key.clone(), repo_name: spec.repo_name.clone(), repo: spec.repo.clone(),
+            wt: spec.wt.clone(), base_sha: spec.base_sha.clone(), boxes: self.boxes.clone(), managed: spec.managed, sink, shipped,
+        })
+    }
+
+    /// Starts job `job_id`'s box shell; box events go to `sink`.
+    pub async fn open_shell(&self, job_id: &str, spec: &crate::boxshell::ShellSpec, sink: stack::Sink) -> Result<BoxShell> {
+        let dir = box_socket_dir(&self.root, job_id)?;
+        let started = crate::boxshell::Gateway::start(&dir.join("box.sock"), job_id.into(), self.target(&spec.gate, sink)?, spec.clone()).await;
+        match started {
+            Ok(gw) => Ok(BoxShell { gw: Some(gw), dir }),
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                Err(e.context("starting the box shell"))
+            }
+        }
+    }
+
+    /// `agent_job` with box events to `sink`. With `spec.shell` the gateway runs from before
+    /// the container starts until after it exits, and the outcome returns only once it has
+    /// put the read-only paths back: if it can't, the job fails.
+    pub async fn run_agent(&self, spec: JobSpec, on_line: LineSink<'_>, sink: stack::Sink) -> Result<Outcome> {
+        // Also heals proxy DNS after a network change, so transient retries can succeed.
+        runner::ensure_network(&self.root)?;
+        let job_dir = runner::job_dir(&self.root, &spec.id, &spec.input)?;
+        let shell = match &spec.shell {
+            Some(s) => Some(self.open_shell(&spec.id, s, sink).await?),
+            None => None,
+        };
+        let job = runner::Job {
+            id: &spec.id,
+            agent: &spec.agent,
+            worktree: spec.worktree.as_deref(),
+            job_dir: &job_dir,
+            token: &spec.token,
+            model_override: None,
+            proxy_key: &spec.proxy_key,
+            refs: &spec.refs,
+            box_socket: shell.as_ref().map(BoxShell::sock),
+        };
+        let out = runner::run_with(&job, &spec.schema, &spec.prompt, |line, signal| on_line(line, signal)).await;
+        let Some(shell) = shell else { return out };
+        match shell.close().await {
+            Ok(closed) => {
+                for e in closed.restart_errors { eprintln!("box shell {}: {e}", spec.id); }
+                out
+            }
+            Err(e) => Err(match out {
+                Ok(_) => e,
+                Err(job) => e.context(format!("the job failed too: {job:#}")),
+            }),
+        }
     }
 }
 
@@ -328,20 +454,8 @@ impl Executor for LocalExecutor {
 
     fn agent_job<'a>(&'a self, spec: JobSpec, _op: &'a str, on_line: LineSink<'a>) -> BoxFut<'a, Outcome> {
         Box::pin(async move {
-            // Also heals proxy DNS after a network change, so transient retries can succeed.
-            runner::ensure_network(&self.root)?;
-            let job_dir = runner::job_dir(&self.root, &spec.id, &spec.input)?;
-            let job = runner::Job {
-                id: &spec.id,
-                agent: &spec.agent,
-                worktree: spec.worktree.as_deref(),
-                job_dir: &job_dir,
-                token: &spec.token,
-                model_override: None,
-                proxy_key: &spec.proxy_key,
-                refs: &spec.refs,
-            };
-            runner::run_with(&job, &spec.schema, &spec.prompt, |line, signal| on_line(line, signal)).await
+            let sink = match &spec.shell { Some(s) => event_sink(&self.root, &s.gate.key), None => std::sync::Arc::new(|_: &str, _| {}) };
+            self.run_agent(spec, on_line, sink).await
         })
     }
 
@@ -355,18 +469,7 @@ impl Executor for LocalExecutor {
 
     fn gate<'a>(&'a self, spec: &'a GateSpec, kind: GateKind, sink: stack::Sink) -> BoxFut<'a, Vec<GateResult>> {
         Box::pin(async move {
-            let shipped = match self.owned_only {
-                true => Some(stack::Shipped {
-                    staged: crate::worker::files::staged_dir(&self.root, &spec.key)?,
-                    files: spec.files.clone(),
-                    bare: self.bare_repo(&spec.repo_name)?,
-                }),
-                false => None,
-            };
-            let t = stack::Target {
-                root: self.root.clone(), key: spec.key.clone(), repo_name: spec.repo_name.clone(), repo: spec.repo.clone(),
-                wt: spec.wt.clone(), base_sha: spec.base_sha.clone(), boxes: self.boxes.clone(), managed: spec.managed, sink, shipped,
-            };
+            let t = self.target(spec, sink)?;
             Ok(match kind {
                 GateKind::Setup => gates::setup(&t).await?.into_iter().collect(),
                 GateKind::Tests => gates::tests(&t).await?.into_iter().collect(),
@@ -536,6 +639,49 @@ mod tests {
         assert!(!marker.exists(), "a worker commit ran the owner's filter");
         let author = dat_core::git::hardened().arg("--git-dir").arg(&bare).args(["log", "-1", "--format=%an <%ae>", &c]).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&author.stdout).trim(), "Laptop User <me@example.invalid>", "the laptop's identity, from the repo's config");
+    }
+
+    fn shell_spec(wt: &Path) -> crate::boxshell::ShellSpec {
+        let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\nstack: {compose: c.yml, service: app, agent_shell: true}").unwrap();
+        let gate = GateSpec { key: "K-1".into(), repo_name: "r".into(), repo, wt: wt.into(), base_sha: None, managed: true, files: vec![] };
+        crate::boxshell::ShellSpec { gate, readonly: vec!["tests".into()], whole_ro: false, writable: vec![] }
+    }
+
+    #[tokio::test]
+    async fn socket_dir_is_private() {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("wt");
+        std::fs::create_dir_all(wt.join("tests")).unwrap();
+        git(&wt, &["init", "-q"]);
+        std::fs::write(wt.join("tests/a.php"), "A").unwrap();
+        let exec = LocalExecutor::new(tmp.path(), Default::default());
+        let shell = exec.open_shell("K-1-implementer-0123abcd", &shell_spec(&wt), stack::noop_sink()).await.unwrap();
+        let dir = tmp.path().join("data/jobs/K-1-implementer-0123abcd.box");
+        assert_eq!(shell.sock(), dir.join("box.sock"));
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(std::fs::symlink_metadata(shell.sock()).unwrap().file_type().is_socket());
+        std::fs::write(wt.join("tests/a.php"), "X").unwrap();
+        assert_eq!(shell.close().await.unwrap().reverted, ["tests/a.php"]);
+        assert!(!dir.exists(), "the socket's directory goes with the job");
+    }
+
+    #[test]
+    fn long_roots_get_a_shorter_socket_path_or_a_clear_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let id = "AYM-12345-test_author-0123abcd";
+        let short = box_socket_dir(tmp.path(), id).unwrap();
+        assert_eq!(short, tmp.path().join(format!("data/jobs/{id}.box")));
+        // Too long for <root>/data/jobs/<id>.box/box.sock, short enough for <root>/data/b/<8>/box.sock.
+        let root = tmp.path().join("r".repeat(MAX_SOCKET_PATH - tmp.path().as_os_str().len() - 30));
+        let dir = box_socket_dir(&root, id).unwrap();
+        assert!(dir.starts_with(root.join("data/b")), "{}", dir.display());
+        assert!(dir.join("box.sock").as_os_str().len() <= MAX_SOCKET_PATH);
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        let root = tmp.path().join("r".repeat(MAX_SOCKET_PATH));
+        let e = box_socket_dir(&root, id).unwrap_err().to_string();
+        assert!(e.contains("too long") && e.contains("--root"), "{e}");
     }
 
     #[tokio::test]

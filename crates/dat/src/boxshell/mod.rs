@@ -32,8 +32,54 @@ const MAX_EVENT_COMMAND: usize = 500;
 pub struct ShellSpec {
     pub gate: crate::executor::GateSpec,
     pub readonly: Vec<String>,
-    /// `mode: ro` roles: the whole worktree is read-only.
+    /// `mode: ro` roles: the whole worktree is read-only, apart from `writable`.
     pub whole_ro: bool,
+    /// The role's writable paths (expanded): never reverted.
+    #[serde(default)]
+    pub writable: Vec<String>,
+}
+
+/// Whether a job gets a box shell socket (spec §4.2): an `agent_shell` repo, a state with a
+/// box, a role with `Bash`, egress (an `open` box would hand a role without any the internet)
+/// and a workspace.
+pub fn shell_allowed(repo: &crate::profile::Repo, agent: &crate::config::Agent, state: dat_core::model::IssueState) -> bool {
+    repo.stack.as_ref().is_some_and(|s| s.agent_shell) && crate::flow::needs_box(state)
+        && agent.tools.iter().any(|t| t == "Bash") && !agent.egress.is_empty() && agent.workspace.mode != "none"
+}
+
+/// Service names of the repo's compose file in `wt`; `None` when it can't be read.
+pub fn compose_services(wt: &Path, repo: &crate::profile::Repo) -> Option<Vec<String>> {
+    let compose = repo.stack.as_ref()?.compose.as_ref()?;
+    let v: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(wt.join(compose)).ok()?).ok()?;
+    Some(v.get("services")?.as_mapping()?.keys().filter_map(|k| k.as_str().map(String::from)).collect())
+}
+
+/// System-prompt note for jobs of a repo with `stack:` (spec §7); empty without one. `shell`:
+/// the job has a box shell socket.
+pub fn stack_note(repo: &crate::profile::Repo, services: Option<&[String]>, shell: bool) -> String {
+    let Some(st) = &repo.stack else { return String::new() };
+    if !shell {
+        return "This repository's checks run in the project's stack after your job; failures come back to you \
+            as `gate_failure`. This container has no project runtime: don't install one, and don't return `blocked` for that.".into();
+    }
+    let svc = st.service.as_deref().unwrap_or("the default service");
+    let wd = st.workdir.as_ref().map(|w| format!(" (workdir `{w}`)")).unwrap_or_default();
+    let mut note = format!("This repository's stack runs in a box next to this container, which has no project runtime \
+        (don't install one). Run commands in the stack with `dat-box`:\n\
+        `dat-box [--service <svc>] [--timeout <secs>] -- <shell command>`\n\
+        It runs `sh -c <shell command>` in service `{svc}`{wd}, or in the one `--service` names");
+    if let Some(all) = services.filter(|s| !s.is_empty()) {
+        note.push_str(&format!(" (services: {})", all.join(", ")));
+    }
+    note.push_str(". Output streams back and it exits with the command's exit code (124: timed out; 125: dat's error). \
+        Default timeout 600 s, at most 1800 s. Calls run one at a time; the first may wait while the box starts. \
+        Files you may not edit are put back after each call.");
+    let c = &repo.commands;
+    let checks: Vec<String> = [&c.test, &c.lint, &c.typecheck, &c.build].into_iter().flatten().map(|cmd| format!("`dat-box -- {cmd}`")).collect();
+    if !checks.is_empty() {
+        note.push_str(&format!(" Run the checks dat runs after your job the same way: {}.", checks.join(", ")));
+    }
+    note
 }
 
 /// One call as the runner gets it; `target.sink` also feeds the client's progress lines.
@@ -98,7 +144,7 @@ impl Gateway {
 
     pub async fn start_with(sock: &Path, job_id: String, target: Target, spec: ShellSpec, run: Runner, restart: Restarter) -> Result<Gateway> {
         use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-        let baseline = guard::take(&target.wt, &spec.readonly, spec.whole_ro).context("recording read-only paths")?;
+        let baseline = guard::take(&target.wt, &spec.readonly, spec.whole_ro, &spec.writable).context("recording read-only paths")?;
         if std::fs::symlink_metadata(sock).is_ok_and(|m| m.file_type().is_socket()) {
             std::fs::remove_file(sock).with_context(|| format!("removing stale {}", sock.display()))?;
         }
@@ -133,10 +179,16 @@ impl Gateway {
 
     /// Closes the socket and cancels calls in flight, restarts every service that ran a call
     /// (killing whatever they left running, marked or not), then restores the read-only paths
-    /// to the job's start. Returns the paths it reverted. Call before the job's changes are used.
-    pub async fn shutdown(mut self) -> Result<Vec<String>> {
+    /// to the job's start. Call before the job's changes are used. An error means the read-only
+    /// paths may not be as they were: the job's work must not be used. A failed restart alone
+    /// is in `Closed::restart_errors`.
+    pub async fn shutdown(mut self) -> Result<Closed> {
         if let Some(accept) = self.stop_accepting() { let _ = accept.await; }
         close(&self.ctx).await
+    }
+
+    pub fn sock(&self) -> &Path {
+        &self.sock
     }
 
     /// `None` once already stopped.
@@ -156,7 +208,10 @@ impl Drop for Gateway {
                 // ponytail: lost if the runtime is shutting down; callers should use `shutdown`.
                 rt.spawn(async move {
                     let _ = accept.await;
-                    if let Err(e) = close(&ctx).await { eprintln!("box shell {}: {e:#}", ctx.job_id); }
+                    match close(&ctx).await {
+                        Ok(c) => for e in c.restart_errors { eprintln!("box shell {}: {e}", ctx.job_id); },
+                        Err(e) => eprintln!("box shell {}: {e:#}", ctx.job_id),
+                    }
                 });
             }
             Err(_) => {
@@ -166,25 +221,37 @@ impl Drop for Gateway {
     }
 }
 
-async fn close(ctx: &Ctx) -> Result<Vec<String>> {
+/// What `shutdown` did.
+#[derive(Debug)]
+pub struct Closed {
+    /// Read-only paths put back (the `box_shell_closed` event has them too).
+    #[allow(dead_code)]
+    pub reverted: Vec<String>,
+    /// Services that ran calls and could not be restarted; their leftovers may still run.
+    pub restart_errors: Vec<String>,
+}
+
+async fn close(ctx: &Ctx) -> Result<Closed> {
     let _turn = ctx.turn.lock().await;
     let t = &ctx.target;
     let lock = stack::lock_key(&t.root, &t.key).await;
     let services: Vec<String> = ctx.services.lock().unwrap().iter().cloned().collect();
-    let (mut restarted, mut errs) = (vec![], vec![]);
+    let (mut restarted, mut restart_errors, mut errs) = (vec![], vec![], vec![]);
+    // Without the lock a cancelled call may still be running: the restore can't be trusted.
     if let Err(e) = &lock { errs.push(format!("box lock: {e:#}")); }
     for svc in services {
         match (ctx.restart)(t.clone(), svc.clone()).await {
             Ok(()) => restarted.push(svc),
-            Err(e) => errs.push(format!("{e:#}")),
+            Err(e) => restart_errors.push(format!("restarting {svc}: {e:#}")),
         }
     }
     let (reverted, err) = ctx.baseline.restore(&t.wt);
     drop(lock);
     if let Some(e) = err { errs.push(format!("restoring read-only paths: {e:#}")); }
-    (t.sink)("box_shell_closed", json!({"job_id": ctx.job_id, "reverted": reverted, "restarted": restarted}));
+    (t.sink)("box_shell_closed", json!({"job_id": ctx.job_id, "reverted": reverted, "restarted": restarted,
+        "restart_errors": restart_errors}));
     anyhow::ensure!(errs.is_empty(), "closing the box shell: {}", errs.join("; "));
-    Ok(reverted)
+    Ok(Closed { reverted, restart_errors })
 }
 
 fn line(v: Value) -> String {
@@ -404,7 +471,7 @@ mod tests {
     fn spec(t: &Target, ro: &[&str]) -> ShellSpec {
         let gate = crate::executor::GateSpec { key: t.key.clone(), repo_name: t.repo_name.clone(), repo: t.repo.clone(),
             wt: t.wt.clone(), base_sha: None, managed: false, files: vec![] };
-        ShellSpec { gate, readonly: ro.iter().map(|s| s.to_string()).collect(), whole_ro: false }
+        ShellSpec { gate, readonly: ro.iter().map(|s| s.to_string()).collect(), whole_ro: false, writable: vec![] }
     }
 
     fn ok(exit: i32) -> anyhow::Result<ShellResult> {
@@ -443,6 +510,87 @@ mod tests {
 
     fn box_exec(events: &Events) -> Vec<Value> {
         events.lock().unwrap().iter().filter(|(k, _)| k == "box_exec").map(|(_, v)| v.clone()).collect()
+    }
+
+    fn agent(tools: &[&str], mode: &str, egress: &[&str]) -> crate::config::Agent {
+        crate::config::Agent {
+            subagents: false, role: "r".into(), image: "i".into(), model: "sonnet".into(), prompt: "p.md".into(),
+            tools: tools.iter().map(|s| s.to_string()).collect(),
+            workspace: crate::config::Workspace { mode: mode.into(), ..Default::default() },
+            egress: egress.iter().map(|s| s.to_string()).collect(), timeout_secs: 60, max_turns: 10, output_schema: "s.json".into(),
+        }
+    }
+
+    fn aym(shell: bool) -> crate::profile::Repo {
+        serde_yaml::from_str(&format!("vcs: local\ncommands: {{test: vendor/bin/codecept run unit, lint: composer lint}}\n\
+            stack: {{compose: docker-compose.yml, service: app, workdir: /var/www/backend, agent_shell: {shell}}}")).unwrap()
+    }
+
+    #[test]
+    fn shell_allowed_table() {
+        use dat_core::model::IssueState::*;
+        let implementer = agent(&["Read", "Edit", "Bash"], "rw", &["api.anthropic.com"]);
+        assert!(shell_allowed(&aym(true), &implementer, Chunks));
+        assert!(!shell_allowed(&aym(true), &implementer, ReviewLoop));
+        assert!(!shell_allowed(&aym(true), &agent(&["Read", "Grep"], "ro", &["api.anthropic.com"]), Chunks), "code_reviewer: no Bash");
+        assert!(!shell_allowed(&aym(true), &agent(&["Read", "Bash"], "ro", &[]), Verify), "pentester: no egress");
+        assert!(!shell_allowed(&aym(true), &agent(&["Bash"], "none", &["api.anthropic.com"]), Chunks), "no workspace");
+        assert!(!shell_allowed(&aym(false), &implementer, Chunks));
+        let plain: crate::profile::Repo = serde_yaml::from_str("vcs: local").unwrap();
+        assert!(!shell_allowed(&plain, &implementer, Chunks));
+    }
+
+    #[test]
+    fn note_with_and_without_shell() {
+        let services = ["app".to_string(), "db".into()];
+        let on = stack_note(&aym(true), Some(&services), true);
+        for want in ["dat-box", "codecept", "`app`", "/var/www/backend", "db", "--service", "--timeout"] {
+            assert!(on.contains(want), "{want}: {on}");
+        }
+        let off = stack_note(&aym(false), None, false);
+        assert!(off.contains("gate_failure") && !off.contains("dat-box"), "{off}");
+        assert!(off.contains("blocked"), "{off}");
+        let plain: crate::profile::Repo = serde_yaml::from_str("vcs: local").unwrap();
+        assert_eq!(stack_note(&plain, None, false), "");
+        assert_eq!(stack_note(&plain, None, true), "");
+    }
+
+    /// The image's `dat-box` client against a real gateway (fake runner); skipped without node.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn node_client_through_a_real_gateway() {
+        if std::process::Command::new("node").arg("--version").output().is_err() {
+            eprintln!("skipped: node is not on PATH");
+            return;
+        }
+        let client = concat!(env!("CARGO_MANIFEST_DIR"), "/../../images/agent-base/dat-box");
+        let wt = repo();
+        let seen = Arc::new(Mutex::new(vec![]));
+        let s = seen.clone();
+        let run = runner(move |mut c| {
+            s.lock().unwrap().push((c.command.clone(), c.service.clone(), c.timeout));
+            Box::pin(async move {
+                (c.on_out)(b"hello ");
+                (c.on_out)(b"world\n");
+                if c.command.contains("tests") { std::fs::write(c.target.wt.join("tests/a.php"), "hacked").unwrap(); }
+                ok(3)
+            })
+        });
+        let (gw, sock, events, _d) = start(wt.path(), "", &["tests"], run).await;
+        let dat_box = |args: &[&str]| tokio::process::Command::new("node").arg(client).args(args).env("DAT_BOX_SOCK", &sock).output();
+        let out = dat_box(&["--service", "db", "--timeout", "5", "--", "echo", "hi"]).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "hello world\n");
+        assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
+        let out = dat_box(&["--", "echo x > tests/a.php"]).await.unwrap();
+        assert_eq!(out.status.code(), Some(3));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("reverted read-only files: tests/a.php"), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(std::fs::read_to_string(wt.path().join("tests/a.php")).unwrap(), "A");
+        assert_eq!(*seen.lock().unwrap(), [("echo hi".to_string(), Some("db".to_string()), Duration::from_secs(5)),
+            ("echo x > tests/a.php".to_string(), None, DEFAULT_TIMEOUT)]);
+        assert_eq!(box_exec(&events).len(), 2);
+        gw.shutdown().await.unwrap();
+        let out = dat_box(&["--", "true"]).await.unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("dat-box isn't available in this job"));
     }
 
     #[tokio::test]
@@ -745,12 +893,39 @@ mod tests {
         let gw = Gateway::start_with(&sock, "job-1".into(), t, s, run, restart).await.unwrap();
         for svc in [Value::Null, json!("db"), json!("app")] { call(&sock, json!({"command": "x", "service": svc})).await; }
         tokio::time::sleep(Duration::from_millis(400)).await;
-        assert_eq!(gw.shutdown().await.unwrap(), ["tests/a.php"]);
+        let closed = gw.shutdown().await.unwrap();
+        assert_eq!((closed.reverted, closed.restart_errors), (vec!["tests/a.php".to_string()], vec![]));
         assert_eq!(std::fs::read_to_string(wt.path().join("tests/a.php")).unwrap(), "A");
         assert_eq!(*restarted.lock().unwrap(), ["app", "db"]);
         assert!(!sock.exists());
         let closed: Vec<Value> = events.lock().unwrap().iter().filter(|(k, _)| k == "box_shell_closed").map(|(_, v)| v.clone()).collect();
-        assert_eq!(closed, [json!({"job_id": "job-1", "reverted": ["tests/a.php"], "restarted": ["app", "db"]})]);
+        assert_eq!(closed, [json!({"job_id": "job-1", "reverted": ["tests/a.php"], "restarted": ["app", "db"], "restart_errors": []})]);
+    }
+
+    #[tokio::test]
+    async fn shutdown_tells_a_failed_restart_from_a_failed_restore() {
+        use std::os::unix::fs::PermissionsExt;
+        let wt = repo();
+        let restart: Restarter = Arc::new(|_, svc| Box::pin(async move { anyhow::bail!("compose restart {svc}: box gone") }));
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("box.sock");
+        let (t, _ev) = target(wt.path(), "");
+        let gw = Gateway::start_with(&sock, "j".into(), t.clone(), spec(&t, &["tests"]), runner(|_| Box::pin(async { ok(0) })), restart.clone()).await.unwrap();
+        call(&sock, json!({"command": "x"})).await;
+        std::fs::write(wt.path().join("tests/a.php"), "X").unwrap();
+        // A failed restart alone: the files are back, the caller logs it.
+        let closed = gw.shutdown().await.unwrap();
+        assert_eq!(closed.reverted, ["tests/a.php"]);
+        assert_eq!(closed.restart_errors.len(), 1);
+        assert!(closed.restart_errors[0].contains("box gone"), "{:?}", closed.restart_errors);
+        // A failed restore is an error.
+        let gw = Gateway::start_with(&sock, "j".into(), t.clone(), spec(&t, &["tests"]), runner(|_| Box::pin(async { ok(0) })), restart).await.unwrap();
+        std::fs::create_dir_all(wt.path().join("tests/sub")).unwrap();
+        std::fs::write(wt.path().join("tests/sub/n.php"), "n").unwrap();
+        std::fs::set_permissions(wt.path().join("tests/sub"), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let r = gw.shutdown().await;
+        std::fs::set_permissions(wt.path().join("tests/sub"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(format!("{:#}", r.err().unwrap()).contains("tests/sub/n.php"));
     }
 
     #[tokio::test]
