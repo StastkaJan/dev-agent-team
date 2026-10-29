@@ -83,7 +83,38 @@ impl LineRedactor {
         }
     }
 
-    /// Flushes the unfinished tail, redacted.
+    /// Flushes what can't be the start of a secret of a long unfinished line, redacted. Holds
+    /// back less than the longest secret (and an unfinished UTF-8 character), so a secret
+    /// split across this flush is still caught. Not the end of the stream: that's `finish`.
+    pub fn flush(&mut self) -> Vec<u8> {
+        let buf = std::mem::take(&mut self.partial);
+        let mut out = Vec::with_capacity(buf.len());
+        // `lit`: bytes at the end of `out` copied as they were.
+        let (mut i, mut lit) = (0, 0);
+        'scan: while i < buf.len() {
+            let rest = &buf[i..];
+            for s in self.secrets.iter().map(String::as_bytes) {
+                if rest.starts_with(s) {
+                    out.extend_from_slice(MARK.as_bytes());
+                    (i, lit) = (i + s.len(), 0);
+                    continue 'scan;
+                }
+                if rest.len() < s.len() && s.starts_with(rest) { break 'scan; }
+            }
+            out.push(buf[i]);
+            (i, lit) = (i + 1, lit + 1);
+        }
+        let tail = &out[out.len() - lit.min(3)..];
+        if let Some(p) = tail.iter().rposition(|b| *b >= 0xC0) {
+            let want = match tail[p] { 0xF0.. => 4, 0xE0.. => 3, _ => 2 };
+            let k = tail.len() - p;
+            if k < want { out.truncate(out.len() - k); i -= k; }
+        }
+        self.partial = buf[i..].to_vec();
+        out
+    }
+
+    /// Flushes the unfinished tail, redacted: the end of the stream.
     pub fn finish(&mut self) -> Vec<u8> {
         let rest = std::mem::take(&mut self.partial);
         self.clean(&rest)
@@ -132,6 +163,21 @@ mod tests {
         assert_eq!(got, [r#"ab\"cd\\efAgh"#, r#"ab"cd\efAgh"#]);
         assert_eq!(redact(r#"value ab"cd\efAgh end"#, &got), "value [redacted] end");
         assert_eq!(redact(r#"{"token":"ab\"cd\\efAgh"}"#, &got), r#"{"token":"[redacted]"}"#);
+    }
+
+    #[test]
+    fn flush_holds_back_a_possible_secret_start() {
+        let mut r = LineRedactor::new(vec!["glpat-abcdefgh12345".into(), "other-secret".into()]);
+        assert!(r.push("é glpat-abcdefgh12345 x glpat-ab".as_bytes()).is_empty());
+        let mut out = r.flush();
+        assert_eq!(String::from_utf8(out.clone()).unwrap(), "é [redacted] x ");
+        out.extend(r.push(b"cdefgh12345 \xc3"));
+        out.extend(r.flush());
+        out.extend(r.push(b"\xa9 other-"));
+        out.extend(r.flush());
+        out.extend(r.push(b"secret\n"));
+        out.extend(r.finish());
+        assert_eq!(String::from_utf8(out).unwrap(), "é [redacted] x [redacted] é [redacted]\n");
     }
 
     #[test]

@@ -283,8 +283,12 @@ impl Out {
         let r = self.red.push(b);
         self.held = if r.is_empty() { self.held + b.len() } else { 0 };
         self.send(&r);
-        // A line longer than everything we may send: flush it; its tail is cut anyway.
-        if self.held > MAX_STREAM { let r = self.red.finish(); self.send(&r); }
+        // A line longer than everything we may send: flush what can't start a secret.
+        if self.held > MAX_STREAM {
+            let r = self.red.flush();
+            self.held = 0;
+            self.send(&r);
+        }
     }
 
     fn finish(&mut self) {
@@ -559,6 +563,26 @@ mod tests {
         let plain: crate::profile::Repo = serde_yaml::from_str("vcs: local").unwrap();
         assert_eq!(stack_note(&plain, None, false), "");
         assert_eq!(stack_note(&plain, None, true), "");
+    }
+
+    /// Codex review: a newline-free line past `MAX_STREAM` whose secrets shrink to `[redacted]`,
+    /// then a secret split across the forced flush, fed in 8 KiB reads like `stack::shell`'s.
+    #[test]
+    fn a_forced_flush_never_splits_a_secret() {
+        let secret = "glpat-abcdefghijklmnopqrstuvwxyz1234567890";
+        let (tx, mut rx) = unbounded_channel();
+        let mut out = Out { red: LineRedactor::new(vec![secret.into()]), tx, bytes: 0, held: 0, sent: 0, cut: false };
+        let split = MAX_STREAM + 8192;
+        let mut data = secret.repeat((split - 8) / secret.len()).into_bytes();
+        data.resize(split - 8, b'x');
+        data.extend(secret.as_bytes());
+        data.extend(b" tail\n");
+        for c in data.chunks(8192) { out.push(c); }
+        out.finish();
+        let mut got = String::new();
+        while let Ok(l) = rx.try_recv() { got.push_str(serde_json::from_str::<Value>(&l).unwrap()["out"].as_str().unwrap()); }
+        assert!(!got.contains(secret) && !got.contains("glpat-"), "secret leaked");
+        assert!(got.ends_with("x[redacted] tail\n"), "{}", &got[got.len().saturating_sub(40)..]);
     }
 
     /// The image's `dat-box` client against a real gateway (fake runner); skipped without node.
