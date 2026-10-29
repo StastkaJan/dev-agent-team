@@ -66,16 +66,19 @@ pub fn stack_note(repo: &crate::profile::Repo, services: Option<&[String]>, shel
     let wd = st.workdir.as_ref().map(|w| format!(" (workdir `{w}`)")).unwrap_or_default();
     let mut note = format!("This repository's stack runs in a box next to this container, which has no project runtime \
         (don't install one). Run commands in the stack with `dat-box`:\n\
-        `dat-box [--service <svc>] [--timeout <secs>] -- <shell command>`\n\
-        It runs `sh -c <shell command>` in service `{svc}`{wd}, or in the one `--service` names");
+        `dat-box [--service <svc>] [--timeout <secs>] -- '<shell command>'`\n\
+        Pass the shell command as ONE quoted argument, e.g. `dat-box -- 'composer install && vendor/bin/phpunit'` \
+        (unquoted, `&&` and the rest would run here). It runs `sh -c <shell command>` in service `{svc}`{wd}, \
+        or in the one `--service` names");
     if let Some(all) = services.filter(|s| !s.is_empty()) {
         note.push_str(&format!(" (services: {})", all.join(", ")));
     }
     note.push_str(". Output streams back and it exits with the command's exit code (124: timed out; 125: dat's error). \
-        Default timeout 600 s, at most 1800 s. Calls run one at a time; the first may wait while the box starts. \
+        `--timeout` defaults to 480 s, at most 1680 s. Calls run one at a time, and a cold box can take minutes to start \
+        on the first call: for `--timeout N`, set your Bash tool timeout to at least (N+120)*1000 ms (at most 1800000). \
         Files you may not edit are put back after each call.");
     let c = &repo.commands;
-    let checks: Vec<String> = [&c.test, &c.lint, &c.typecheck, &c.build].into_iter().flatten().map(|cmd| format!("`dat-box -- {cmd}`")).collect();
+    let checks: Vec<String> = [&c.test, &c.lint, &c.typecheck, &c.build].into_iter().flatten().map(|cmd| format!("`dat-box -- '{cmd}'`")).collect();
     if !checks.is_empty() {
         note.push_str(&format!(" Run the checks dat runs after your job the same way: {}.", checks.join(", ")));
     }
@@ -544,9 +547,12 @@ mod tests {
     fn note_with_and_without_shell() {
         let services = ["app".to_string(), "db".into()];
         let on = stack_note(&aym(true), Some(&services), true);
-        for want in ["dat-box", "codecept", "`app`", "/var/www/backend", "db", "--service", "--timeout"] {
+        for want in ["dat-box", "codecept", "`app`", "/var/www/backend", "db", "--service", "--timeout",
+            "ONE quoted argument", "`dat-box -- 'composer install && vendor/bin/phpunit'`", "`dat-box -- 'vendor/bin/codecept run unit'`",
+            "cold box can take minutes to start", "(N+120)*1000", "1800000", "480 s", "1680 s"] {
             assert!(on.contains(want), "{want}: {on}");
         }
+        assert!(!on.contains("600 s") && !on.contains("at most 1800 s"), "{on}");
         let off = stack_note(&aym(false), None, false);
         assert!(off.contains("gate_failure") && !off.contains("dat-box"), "{off}");
         assert!(off.contains("blocked"), "{off}");
@@ -585,7 +591,7 @@ mod tests {
         assert!(String::from_utf8_lossy(&out.stderr).contains("reverted read-only files: tests/a.php"), "{}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(std::fs::read_to_string(wt.path().join("tests/a.php")).unwrap(), "A");
         assert_eq!(*seen.lock().unwrap(), [("echo hi".to_string(), Some("db".to_string()), Duration::from_secs(5)),
-            ("echo x > tests/a.php".to_string(), None, DEFAULT_TIMEOUT)]);
+            ("echo x > tests/a.php".to_string(), None, Duration::from_secs(480))]);
         assert_eq!(box_exec(&events).len(), 2);
         gw.shutdown().await.unwrap();
         let out = dat_box(&["--", "true"]).await.unwrap();
