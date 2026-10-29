@@ -15,6 +15,7 @@ mod review;
 mod tracker;
 mod vcs;
 mod redact;
+mod boxshell;
 mod runner;
 mod stack;
 mod worker;
