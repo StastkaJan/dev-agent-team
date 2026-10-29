@@ -1,4 +1,5 @@
-//! One agent job = one throwaway container running `claude -p` (ARCHITECTURE.md §4).
+//! One agent job = one throwaway container running `claude -p`, or `codex exec` for OpenAI
+//! models (ARCHITECTURE.md §4).
 
 use crate::config::Agent;
 use anyhow::{Context, Result};
@@ -38,6 +39,8 @@ impl Drop for ContainerCleanup {
 
 pub const NETWORK: &str = "dat-agents";
 pub(crate) const PROXY: &str = "dat-proxy";
+
+const CODEX_START: &str = r#"if [ -n "$CODEX_AUTH_JSON" ]; then mkdir -p "$HOME/.codex" && printf %s "$CODEX_AUTH_JSON" > "$HOME/.codex/auth.json" || exit 1; fi; unset CODEX_AUTH_JSON; exec codex "$@""#;
 
 const TASK: &str = "Your job input is in /job/input.json. Read it, do the job described by \
 your role, and finish by returning the structured output. If the input has \
@@ -152,15 +155,24 @@ pub fn docker_args(job: &Job, uid_gid: &str, schema: &str, role_prompt: &str) ->
         args.extend(["-e".into(), format!("CLAUDE_CODE_SUBAGENT_MODEL={}", job.model_override.unwrap_or(&a.model)),
             "-e".into(), "CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1".into()]);
     }
+    let model = job.model_override.unwrap_or(&a.model);
+    let role_prompt = if refs.is_empty() { role_prompt.to_string() } else { format!("{role_prompt}\n\n{}", refs_note(refs)) };
+    if crate::config::is_codex(model) {
+        // The container is the sandbox; tools and max_turns have no Codex equivalent, the
+        // mounts and the timeout bound it. The schema is /job/schema.json (`strict_schema`).
+        // A ChatGPT login (`CODEX_AUTH_JSON`) goes to $HOME/.codex/auth.json, never into argv.
+        args.extend(["--entrypoint", "sh", "-w", "/work", &a.image, "-c", CODEX_START, "codex", "exec", "--json", "-m", model,
+            "--output-schema", "/job/schema.json", "--skip-git-repo-check", "--ephemeral",
+            "--dangerously-bypass-approvals-and-sandbox", "--", &format!("{role_prompt}\n\n{TASK}")].map(String::from));
+        return args;
+    }
     args.extend(["-w".into(), "/work".into(), a.image.clone()]);
 
-    let model = job.model_override.unwrap_or(&a.model);
     // +1: returning the structured output is itself a tool turn.
     let turns = (a.max_turns + 1).to_string();
     let mut tool_names = a.tools.clone();
     if a.subagents { tool_names.push("Agent".into()); }
     let tools = tool_names.join(",");
-    let role_prompt = if refs.is_empty() { role_prompt.to_string() } else { format!("{role_prompt}\n\n{}", refs_note(refs)) };
     args.extend(
         [
             "-p", TASK, "--model", model, "--output-format", "stream-json", "--verbose",
@@ -235,7 +247,7 @@ pub fn check_workspace(a: &Agent, wt: &Path) -> Result<()> {
 
 /// The only environment variables a job's token may travel in (`Credential::token`): it is
 /// set on the host's `docker` process, where `LD_PRELOAD` or `DOCKER_HOST` would be code.
-pub const TOKEN_VARS: [&str; 2] = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"];
+pub const TOKEN_VARS: [&str; 4] = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "CODEX_API_KEY", "CODEX_AUTH_JSON"];
 
 pub fn check_token_var(var: &str) -> Result<()> {
     anyhow::ensure!(TOKEN_VARS.contains(&var), "token variable {var:?} is not one of {}", TOKEN_VARS.join(", "));
@@ -621,8 +633,14 @@ async fn run_with_docker(docker: &str, limits: FreezeLimits, job: &Job<'_>, sche
             std::fs::create_dir_all(wt.join(p))?;
         }
     }
+    let model = job.model_override.unwrap_or(&a.model);
+    let codex = crate::config::is_codex(model);
+    anyhow::ensure!(!(codex && a.subagents), "{model}: helper subagents need a Claude model");
+    if codex {
+        std::fs::write(job.job_dir.join("schema.json"), strict_schema(&serde_json::from_str(schema)?).to_string())?;
+    }
     let allow = allow_dir(job.job_dir).join(job.proxy_key);
-    std::fs::write(&allow, a.egress.join("\n"))?;
+    std::fs::write(&allow, egress(&a.egress, model).join("\n"))?;
     let name = format!("dat-{}", job.id);
     let _cleanup = ContainerCleanup { name: name.clone(), allow };
     // A container a killed start left `created` would block the name.
@@ -650,7 +668,77 @@ async fn run_with_docker(docker: &str, limits: FreezeLimits, job: &Job<'_>, sche
         anyhow::bail!("agent container did not start within {} s; box was kept frozen until it was removed", limits.start.as_secs());
     }
     freeze.unpause();
-    read(docker, job, child, on_line).await
+    let mut out = read(docker, job, child, on_line).await?;
+    if codex {
+        out.output = out.output.map(|o| from_strict(o, &serde_json::from_str(schema).unwrap_or_default()));
+    }
+    Ok(out)
+}
+
+/// `egress` with the model's API hosts in place of the other one's: the allowlists name
+/// api.anthropic.com, and a Codex model needs OpenAI's instead.
+fn egress(egress: &[String], model: &str) -> Vec<String> {
+    let api = ["api.anthropic.com", "api.openai.com", "chatgpt.com"];
+    let mut hosts: Vec<String> = egress.iter().filter(|h| !api.contains(&h.as_str())).cloned().collect();
+    if egress.iter().any(|h| api.contains(&h.as_str())) {
+        hosts.splice(0..0, crate::config::api_hosts(model).iter().map(|h| h.to_string()));
+    }
+    hosts
+}
+
+/// OpenAI's strict structured output needs every property required, `additionalProperties:
+/// false`, and no maps: optional properties become nullable, and a map (`additionalProperties`
+/// schema) a list of `{key, value}`. `from_strict` turns the output back.
+pub fn strict_schema(s: &serde_json::Value) -> serde_json::Value {
+    use serde_json::{json, Value};
+    let Some(o) = s.as_object() else { return s.clone() };
+    if let (Some(v), None) = (o.get("additionalProperties").filter(|v| v.is_object()), o.get("properties")) {
+        return json!({"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["key", "value"],
+            "properties": {"key": {"type": "string"}, "value": strict_schema(v)}}});
+    }
+    let mut o = o.clone();
+    if let Some(items) = o.get("items") {
+        o.insert("items".into(), strict_schema(items));
+    }
+    if let Some(props) = o.get("properties").and_then(Value::as_object) {
+        let required = |k: &str| s["required"].as_array().is_some_and(|r| r.iter().any(|x| x == k));
+        let props: serde_json::Map<_, _> = props.iter().map(|(k, v)| {
+            let mut v = strict_schema(v);
+            if !required(k) {
+                match v.get("type").cloned() {
+                    Some(Value::String(t)) => v["type"] = json!([t, "null"]),
+                    Some(Value::Array(mut t)) if !t.contains(&json!("null")) => { t.push(json!("null")); v["type"] = t.into() }
+                    _ => {}
+                }
+                if let Some(e) = v.get_mut("enum").and_then(Value::as_array_mut).filter(|e| !e.contains(&Value::Null)) {
+                    e.push(Value::Null);
+                }
+            }
+            (k.clone(), v)
+        }).collect();
+        o.insert("required".into(), props.keys().cloned().collect());
+        o.insert("properties".into(), props.into());
+        o.insert("additionalProperties".into(), false.into());
+    }
+    o.into()
+}
+
+/// Output of a `strict_schema` back in the shape of `s`: no nulls for optional properties, maps
+/// as objects.
+pub fn from_strict(v: serde_json::Value, s: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match v {
+        Value::Array(list) if s["additionalProperties"].is_object() && s.get("properties").is_none() => list.into_iter()
+            .filter_map(|e| Some((e["key"].as_str()?.to_string(), from_strict(e["value"].clone(), &s["additionalProperties"]))))
+            .collect::<serde_json::Map<_, _>>().into(),
+        Value::Array(list) => list.into_iter().map(|e| from_strict(e, &s["items"])).collect(),
+        Value::Object(o) => {
+            let required = |k: &str| s["required"].as_array().is_some_and(|r| r.iter().any(|x| x == k));
+            o.into_iter().filter(|(k, v)| !v.is_null() || required(k))
+                .map(|(k, v)| { let v = from_strict(v, &s["properties"][&k]); (k, v) }).collect::<serde_json::Map<_, _>>().into()
+        }
+        v => v,
+    }
 }
 
 async fn read(docker: &str, job: &Job<'_>, mut child: tokio::process::Child, mut on_line: impl FnMut(&str, &Signal)) -> Result<Outcome> {
@@ -673,6 +761,9 @@ async fn read(docker: &str, job: &Job<'_>, mut child: tokio::process::Child, mut
             match signal {
                 Signal::ApiError { error, status, text } => {
                     out.error = Some(classify(error.as_deref(), status, &text));
+                    // Claude follows with a `Result` that overrides this; Codex ends here.
+                    out.is_error = true;
+                    out.text = Some(text);
                 }
                 Signal::Result { is_error, subtype, cost_usd, structured_output, text, tokens, models } => {
                     out.is_error = is_error;
@@ -683,6 +774,7 @@ async fn read(docker: &str, job: &Job<'_>, mut child: tokio::process::Child, mut
                     out.output = structured_output;
                     out.text = text;
                 }
+                Signal::Usage(tokens) => out.tokens = tokens,
                 _ => {}
             }
         }
@@ -1124,6 +1216,43 @@ mod tests {
         assert!(s.contains("--network dat-agents"));
         assert!(s.contains("HTTPS_PROXY=http://k1:x@dat-proxy:3128"));
         assert!(s.contains("-e CLAUDE_CODE_OAUTH_TOKEN ") && !s.contains("secret-value"));
+    }
+
+    #[test]
+    fn codex_models_run_codex_exec() {
+        let mut a = agent("ro", &[], &[]);
+        a.model = "gpt-6.1-sol".into();
+        let s = args_for(&a, Some(Path::new("/wt")));
+        assert!(s.contains("-v /wt:/work:ro") && s.contains("--cap-drop ALL") && s.contains("HTTPS_PROXY=http://k1:x@dat-proxy:3128"), "{s}");
+        assert!(s.contains(&format!("--entrypoint sh -w /work dat/agent-base -c {CODEX_START} codex exec --json -m gpt-6.1-sol --output-schema /job/schema.json")), "{s}");
+        assert!(s.ends_with(&format!("-- role\n\n{TASK}")) && !s.contains("--max-turns"), "{s}");
+        let hosts = |m| egress(&["api.anthropic.com".into(), "registry.npmjs.org".into()], m);
+        assert_eq!(hosts("gpt-6.1-sol"), ["api.openai.com", "chatgpt.com", "registry.npmjs.org"]);
+        assert!(egress(&[], "gpt-6.1-sol").is_empty(), "no API access stays none");
+        assert_eq!(hosts("sonnet"), ["api.anthropic.com", "registry.npmjs.org"]);
+    }
+
+    #[test]
+    fn strict_schemas_round_trip() {
+        use serde_json::json;
+        for f in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas")).unwrap() {
+            let s: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(f.unwrap().path()).unwrap()).unwrap();
+            let strict = strict_schema(&s).to_string();
+            assert!(!strict.contains(r#""additionalProperties":{"#), "{strict}");
+        }
+        let s = json!({"type": "object", "required": ["a"], "properties": {
+            "a": {"type": "string"}, "b": {"type": "integer"}, "c": {"enum": ["x"]},
+            "m": {"type": "object", "additionalProperties": {"type": "string"}},
+            "l": {"type": "array", "items": {"type": "object", "properties": {"d": {"type": ["string", "null"]}}}}}});
+        let strict = strict_schema(&s);
+        assert_eq!(strict["required"], json!(["a", "b", "c", "l", "m"]));
+        assert_eq!(strict["additionalProperties"], json!(false));
+        assert_eq!(strict["properties"]["b"]["type"], json!(["integer", "null"]));
+        assert_eq!(strict["properties"]["c"]["enum"], json!(["x", null]));
+        assert_eq!(strict["properties"]["m"]["type"], json!(["array", "null"]));
+        assert_eq!(strict["properties"]["l"]["items"]["properties"]["d"]["type"], json!(["string", "null"]));
+        let out = json!({"a": "1", "b": null, "c": "x", "m": [{"key": "k", "value": "v"}], "l": [{"d": null}]});
+        assert_eq!(from_strict(out, &s), json!({"a": "1", "c": "x", "m": {"k": "v"}, "l": [{}]}));
     }
 
     #[test]

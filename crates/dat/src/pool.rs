@@ -16,9 +16,11 @@ fn usable(s: &CredState, now: i64) -> bool {
     }
 }
 
-/// Pick a credential for a new job, or None → job waits for quota.
+/// Pick a credential for a new job, or None → job waits for quota. `codex`: only OpenAI keys
+/// (true) or only Claude logins (false); `None` takes either.
 pub fn select(
     creds: &[Credential],
+    codex: Option<bool>,
     states: &HashMap<String, CredState>,
     running: &HashMap<String, u32>,
     sticky: Option<&str>,
@@ -27,7 +29,7 @@ pub fn select(
     let busy = |id: &str| running.get(id).copied().unwrap_or(0);
     let free = |c: &Credential| {
         let cap = if c.reserve_for_human { 1 } else { c.max_concurrent };
-        states.get(&c.id).is_none_or(|s| usable(s, now)) && busy(&c.id) < cap
+        codex.is_none_or(|x| x == c.codex) && states.get(&c.id).is_none_or(|s| usable(s, now)) && busy(&c.id) < cap
     };
     let (normal, reserve): (Vec<&Credential>, Vec<&Credential>) =
         creds.iter().filter(|c| free(c)).partition(|c| !c.reserve_for_human);
@@ -114,6 +116,7 @@ mod tests {
             max_concurrent: max,
             reserve_for_human: reserve,
             enabled: true,
+            codex: false,
         }
     }
 
@@ -128,22 +131,26 @@ mod tests {
         let none: HashMap<String, CredState> = HashMap::new();
         let idle: HashMap<String, u32> = HashMap::new();
         // most free slots wins
-        assert_eq!(select(&creds, &none, &idle, None, 0).as_deref(), Some("b"));
+        assert_eq!(select(&creds, None, &none, &idle, None, 0).as_deref(), Some("b"));
         // sticky wins while it has room
-        assert_eq!(select(&creds, &none, &idle, Some("a"), 0).as_deref(), Some("a"));
+        assert_eq!(select(&creds, None, &none, &idle, Some("a"), 0).as_deref(), Some("a"));
         // full credential is skipped even if sticky
         let running = HashMap::from([("a".to_string(), 2)]);
-        assert_eq!(select(&creds, &none, &running, Some("a"), 0).as_deref(), Some("b"));
+        assert_eq!(select(&creds, None, &none, &running, Some("a"), 0).as_deref(), Some("b"));
         // exhausted until later → skipped; reserve used only as last resort, max 1 job
         let states = HashMap::from([st("a", "exhausted", Some(100)), st("b", "saturating", Some(100))]);
-        assert_eq!(select(&creds, &states, &idle, None, 50).as_deref(), Some("me"));
+        assert_eq!(select(&creds, None, &states, &idle, None, 50).as_deref(), Some("me"));
         let running = HashMap::from([("me".to_string(), 1)]);
-        assert_eq!(select(&creds, &states, &running, None, 50), None);
+        assert_eq!(select(&creds, None, &states, &running, None, 50), None);
         // reset time passed → usable again
-        assert_eq!(select(&creds, &states, &idle, None, 100).as_deref(), Some("b"));
+        assert_eq!(select(&creds, None, &states, &idle, None, 100).as_deref(), Some("b"));
         // invalid never comes back on its own
         let states = HashMap::from([st("a", "invalid", None), st("b", "invalid", None)]);
-        assert_eq!(select(&creds, &states, &idle, None, 1 << 40).as_deref(), Some("me"));
+        assert_eq!(select(&creds, None, &states, &idle, None, 1 << 40).as_deref(), Some("me"));
+        // Codex models take only OpenAI keys, Claude models only Claude logins
+        let creds = [cred("a", 2, false), Credential { codex: true, ..cred("oai", 1, false) }];
+        assert_eq!(select(&creds, Some(true), &none, &idle, Some("a"), 0).as_deref(), Some("oai"));
+        assert_eq!(select(&creds, Some(false), &none, &HashMap::from([("a".to_string(), 2)]), None, 0), None);
     }
 
     #[test]

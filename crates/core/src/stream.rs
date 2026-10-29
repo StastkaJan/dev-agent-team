@@ -1,5 +1,5 @@
-//! Parsing of `claude -p --output-format stream-json` lines into the signals the
-//! scheduler cares about: quota state per credential and the job result.
+//! Parsing of `claude -p --output-format stream-json` and `codex exec --json` lines into the
+//! signals the scheduler cares about: quota state per credential and the job result.
 
 use serde::Deserialize;
 
@@ -95,6 +95,8 @@ pub enum Signal {
         tokens: Tokens,
         models: serde_json::Value,
     },
+    /// Codex: token counts of the run, after its last `Result`.
+    Usage(Tokens),
     Other,
 }
 
@@ -118,7 +120,13 @@ struct Raw {
 }
 
 pub fn parse_line(line: &str) -> Signal {
-    let Ok(raw) = serde_json::from_str::<Raw>(line) else {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+        return Signal::Other;
+    };
+    if let Some(s) = parse_codex(&v) {
+        return s;
+    }
+    let Ok(raw) = serde_json::from_value::<Raw>(v) else {
         return Signal::Other;
     };
     match raw.kind.as_str() {
@@ -139,6 +147,44 @@ pub fn parse_line(line: &str) -> Signal {
         },
         _ => Signal::Other,
     }
+}
+
+/// `codex exec --json` events (types Claude never uses). Each agent message is a `Result`, the
+/// last one wins; with `--output-schema` the final one is the JSON output. Plain `error` events
+/// are retries and warnings: only `turn.failed` ends the run.
+fn parse_codex(v: &serde_json::Value) -> Option<Signal> {
+    let n = |k: &str| v["usage"][k].as_u64().unwrap_or(0);
+    Some(match v["type"].as_str()? {
+        "item.completed" if v["item"]["type"] == "agent_message" => {
+            let text = v["item"]["text"].as_str().unwrap_or_default();
+            Signal::Result {
+                is_error: false,
+                subtype: "success".into(),
+                cost_usd: 0.0,
+                structured_output: serde_json::from_str(text).ok().filter(serde_json::Value::is_object),
+                text: Some(text.into()),
+                tokens: Tokens::default(),
+                models: serde_json::Value::Null,
+            }
+        }
+        "turn.completed" => Signal::Usage(Tokens {
+            input: n("input_tokens").saturating_sub(n("cached_input_tokens")),
+            output: n("output_tokens"),
+            cache_read: n("cached_input_tokens"),
+            cache_write: n("cache_write_input_tokens"),
+        }),
+        "turn.failed" => {
+            let text = v["error"]["message"].as_str().unwrap_or_default().to_string();
+            // The message is the API's JSON error body, or prose like "unexpected status 401 …".
+            let status = serde_json::from_str::<serde_json::Value>(&text).ok()
+                .and_then(|m| m["status"].as_u64())
+                .or_else(|| text.split("status ").nth(1)?.get(..3)?.parse().ok())
+                .and_then(|s| u16::try_from(s).ok());
+            Signal::ApiError { error: None, status, text }
+        }
+        "thread.started" | "turn.started" | "item.started" | "item.updated" | "item.completed" | "error" => Signal::Other,
+        _ => return None,
+    })
 }
 
 fn message_text(message: &serde_json::Value) -> String {

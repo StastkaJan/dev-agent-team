@@ -62,3 +62,27 @@ fn result_tokens_sum_all_models() {
     assert_eq!(models["claude-haiku-5-5"]["cost_usd"], 0.004);
     assert_eq!(models["claude-sonnet-5-5"]["cost_usd"], 0.0);
 }
+
+#[test]
+fn codex_run() {
+    let s = signals("codex.jsonl");
+    assert_eq!(s[0], Signal::Other);
+    let Signal::Result { is_error: false, structured_output: Some(out), .. } = &s[3] else { panic!("{:?}", s[3]) };
+    assert_eq!(out["status"], "done");
+    let Signal::Usage(t) = &s[4] else { panic!("{:?}", s[4]) };
+    assert_eq!((t.input, t.cache_read, t.output), (100, 18000, 55));
+
+    let Signal::ApiError { status, text, .. } = parse_line(r#"{"type":"turn.failed","error":{"message":"{\"error\":{\"type\":\"invalid_request_error\"},\"status\":429}"}}"#)
+    else { panic!() };
+    assert_eq!(classify(None, status, &text), ErrorKind::Quota);
+    let Signal::ApiError { status, .. } = parse_line(r#"{"type":"turn.failed","error":{"message":"unexpected status 401 Unauthorized: bad key"}}"#)
+    else { panic!() };
+    assert_eq!(status, Some(401));
+    let Signal::ApiError { status, text, .. } = parse_line(r#"{"type":"turn.failed","error":{"message":"You’ve hit your usage limit. Upgrade to Pro, or try again at 1:01 PM."}}"#)
+    else { panic!() };
+    assert_eq!(classify(None, status, &text), ErrorKind::Quota);
+    // Prose (an interim message) is a result without output; retries are not errors.
+    assert!(matches!(parse_line(r#"{"type":"item.completed","item":{"type":"agent_message","text":"Looking."}}"#),
+        Signal::Result { structured_output: None, .. }));
+    assert_eq!(parse_line(r#"{"type":"error","message":"Reconnecting... 1/5"}"#), Signal::Other);
+}

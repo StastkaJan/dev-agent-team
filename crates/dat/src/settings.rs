@@ -318,7 +318,7 @@ pub fn read(root: &Path) -> Result<Value> {
     let mut keys: BTreeSet<String> = SECRET_KEYS.iter().chain(chat_keys()).map(|k| k.to_string()).collect();
     keys.extend(
         env.keys()
-            .filter(|k| k.starts_with("CLAUDE_TOKEN_"))
+            .filter(|k| config::token_id(k).is_some())
             .cloned(),
     );
     let secrets: Vec<Value> = keys
@@ -668,15 +668,15 @@ pub async fn apply(root: &Path, conn: &Connection, action: &str, input: Value) -
     }
 }
 
-fn save_secret(root: &Path, key: &str, value: &str) -> Result<()> {
+pub(crate) fn save_secret(root: &Path, key: &str, value: &str) -> Result<()> {
     ensure!(
         SECRET_KEYS.contains(&key)
             || chat_keys().any(|k| *k == key)
-            || key
-                .strip_prefix("CLAUDE_TOKEN_")
+            || [config::CLAUDE_PREFIX, config::CODEX_PREFIX].iter().any(|p| key
+                .strip_prefix(p)
                 .is_some_and(|s| !s.is_empty()
                     && s.bytes()
-                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')),
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'))),
         "unsupported secret key"
     );
     ensure!(
@@ -702,20 +702,18 @@ fn save_secret(root: &Path, key: &str, value: &str) -> Result<()> {
     }
     atomic_write(&path, format!("{}\n", lines.join("\n")).as_bytes(), true)?;
     let pool_path = root.join("config/credentials.yaml");
-    if key.starts_with("CLAUDE_TOKEN_") && pool_path.exists() {
+    if let (Some((id, _)), true) = (config::token_id(key), pool_path.exists()) {
         let mut pool = document(&pool_path)?;
         let entries = pool["credentials"]
             .as_sequence_mut()
             .context("invalid credential pool")?;
         let matches_key = |entry: &serde_yaml::Value| {
-            entry["id"].as_str().is_some_and(|id| {
-                format!("CLAUDE_TOKEN_{}", id.to_uppercase().replace('-', "_")) == key
-            })
+            entry["id"].as_str().is_some_and(|e| e == id)
         };
         if value.is_empty() {
             entries.retain(|entry| !matches_key(entry));
         } else if !entries.iter().any(matches_key) {
-            entries.push(serde_yaml::to_value(json!({"id": key.trim_start_matches("CLAUDE_TOKEN_").to_lowercase().replace('_', "-")}))?);
+            entries.push(serde_yaml::to_value(json!({"id": id}))?);
         }
         atomic_write(&pool_path, serde_yaml::to_string(&pool)?.as_bytes(), false)?;
     }

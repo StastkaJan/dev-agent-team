@@ -109,6 +109,9 @@ pub struct Credential {
     pub reserve_for_human: bool,
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// A Codex login (`CODEX_TOKEN_<ID>`), for Codex models (`is_codex`); set on load.
+    #[serde(skip)]
+    pub codex: bool,
 }
 
 fn subscription() -> String {
@@ -124,16 +127,114 @@ fn yes() -> bool {
 impl Credential {
     /// The only secret an agent container gets: (variable, value).
     pub fn token(&self, root: &Path) -> Result<(String, String)> {
-        let key = token_key(&self.id);
+        let key = token_key(&self.id, self.codex);
+        let flag = if self.codex { "--codex " } else { "" };
         let v = secrets(root)?.remove(&key).filter(|v| !v.is_empty())
-            .with_context(|| format!("{key} missing in .env (scripts/credentials-add.sh {})", self.id))?;
-        let var = if v.starts_with("sk-ant-api") { "ANTHROPIC_API_KEY" } else { "CLAUDE_CODE_OAUTH_TOKEN" };
+            .with_context(|| format!("{key} missing in .env (scripts/credentials-add.sh {flag}{})", self.id))?;
+        let var = match (self.codex, v.starts_with(CHATGPT), v.starts_with("sk-ant-api")) {
+            (true, true, _) => return Ok(("CODEX_AUTH_JSON".into(), chatgpt_auth(root, &key)?)),
+            (true, false, _) => "CODEX_API_KEY",
+            (false, _, true) => "ANTHROPIC_API_KEY",
+            (false, _, false) => "CLAUDE_CODE_OAUTH_TOKEN",
+        };
         Ok((var.into(), v))
     }
 }
 
-fn token_key(id: &str) -> String {
-    format!("CLAUDE_TOKEN_{}", id.to_uppercase().replace('-', "_"))
+/// .env key prefixes of credentials: a Claude login or API key, a Codex ChatGPT login or
+/// OpenAI API key.
+pub const CLAUDE_PREFIX: &str = "CLAUDE_TOKEN_";
+pub const CODEX_PREFIX: &str = "CODEX_TOKEN_";
+
+/// (credential id, codex) of a credential's .env key.
+pub fn token_id(key: &str) -> Option<(String, bool)> {
+    let (rest, codex) = match key.strip_prefix(CODEX_PREFIX) {
+        Some(rest) => (rest, true),
+        None => (key.strip_prefix(CLAUDE_PREFIX)?, false),
+    };
+    Some((rest.to_lowercase().replace('_', "-"), codex))
+}
+
+/// Prefix of a ChatGPT-plan Codex login in .env: the base64url (no padding) of the auth.json
+/// `codex login` wrote.
+pub const CHATGPT: &str = "codex-chatgpt:";
+const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+/// An access token that expires sooner than this is refreshed before a job gets it.
+const MIN_TOKEN_SECS: i64 = 6 * 3600;
+
+static CHATGPT_REFRESH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// auth.json for an agent container. The host keeps the login's refresh token and refreshes
+/// it; a container gets the access token only, so parallel jobs (or workers) never spend one
+/// refresh token twice, which makes OpenAI revoke the login.
+// ponytail: in-process lock; two dat processes refreshing at once still collide (re-add the login), file lock if that bites.
+/// Whether `id` is a Codex credential: its key is `CODEX_TOKEN_<ID>`.
+fn codex_id(env: &HashMap<String, String>, id: &str) -> Result<bool> {
+    let has = |codex| env.get(&token_key(id, codex)).is_some_and(|v| !v.is_empty());
+    anyhow::ensure!(!(has(true) && has(false)), "credential {id} is in .env twice, as {} and {}", token_key(id, false), token_key(id, true));
+    Ok(has(true))
+}
+
+fn chatgpt_auth(root: &Path, key: &str) -> Result<String> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+    let _lock = CHATGPT_REFRESH.lock().unwrap_or_else(|e| e.into_inner());
+    let raw = secrets(root)?.remove(key).unwrap_or_default();
+    let mut auth: serde_json::Value = serde_json::from_slice(&B64.decode(raw.trim_start_matches(CHATGPT))?)
+        .with_context(|| format!("{key}: not a Codex ChatGPT login"))?;
+    let exp = jwt_exp(auth["tokens"]["access_token"].as_str().unwrap_or_default());
+    if exp.unwrap_or(0) < crate::db::now() + MIN_TOKEN_SECS {
+        for (k, v) in refresh_chatgpt(auth["tokens"]["refresh_token"].as_str().unwrap_or_default())
+            .with_context(|| format!("{key}: ChatGPT login refresh failed; add it again (scripts/credentials-add.sh --codex)"))?
+        {
+            auth["tokens"][k] = v.into();
+        }
+        crate::settings::save_secret(root, key, &format!("{CHATGPT}{}", B64.encode(auth.to_string())))?;
+    }
+    auth["tokens"]["refresh_token"] = "".into();
+    Ok(auth.to_string())
+}
+
+/// `exp` claim of a JWT, unverified.
+fn jwt_exp(jwt: &str) -> Option<i64> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+    let claims: serde_json::Value = serde_json::from_slice(&B64.decode(jwt.split('.').nth(1)?).ok()?).ok()?;
+    claims["exp"].as_i64()
+}
+
+/// Codex's own refresh call; curl reads the body from stdin, so no token is in argv.
+fn refresh_chatgpt(refresh_token: &str) -> Result<Vec<(&'static str, String)>> {
+    use std::io::Write;
+    anyhow::ensure!(!refresh_token.is_empty(), "no refresh token");
+    let body = serde_json::json!({"client_id": CODEX_CLIENT_ID, "grant_type": "refresh_token",
+        "refresh_token": refresh_token, "scope": "openid profile email"});
+    let mut child = std::process::Command::new("curl")
+        .args(["-sS", "--fail-with-body", "--max-time", "30", "-H", "Content-Type: application/json",
+            "--data-binary", "@-", "https://auth.openai.com/oauth/token"])
+        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
+        .spawn().context("curl")?;
+    child.stdin.take().context("stdin")?.write_all(body.to_string().as_bytes())?;
+    let out = child.wait_with_output()?;
+    let reply: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    anyhow::ensure!(out.status.success(), "{} {}", reply["error"], String::from_utf8_lossy(&out.stderr).trim());
+    let tokens: Vec<_> = ["id_token", "access_token", "refresh_token"].into_iter()
+        .filter_map(|k| Some((k, reply[k].as_str()?.to_string()))).collect();
+    anyhow::ensure!(tokens.iter().any(|(k, _)| *k == "access_token"), "no access token in the reply");
+    Ok(tokens)
+}
+
+/// Models run by the Codex CLI instead of Claude Code.
+// ponytail: name heuristic; an explicit `cli:` per agent if OpenAI names stop starting with gpt-.
+pub fn is_codex(model: &str) -> bool {
+    model.starts_with("gpt-") || model.contains("codex")
+}
+
+/// The model API hosts an agent needs on its egress allowlist (a ChatGPT plan uses chatgpt.com).
+pub fn api_hosts(model: &str) -> &'static [&'static str] {
+    if is_codex(model) { &["api.openai.com", "chatgpt.com"] } else { &["api.anthropic.com"] }
+}
+
+pub fn token_key(id: &str, codex: bool) -> String {
+    format!("{}{}", if codex { CODEX_PREFIX } else { CLAUDE_PREFIX }, id.to_uppercase().replace('-', "_"))
 }
 
 /// All secrets in one place: `<root>/.env` (gitignored). Missing file = none.
@@ -155,8 +256,8 @@ pub fn parse_env(text: &str) -> HashMap<String, String> {
         .collect()
 }
 
-/// `config/credentials.yaml` if present, else every `CLAUDE_TOKEN_<ID>` in .env
-/// as a subscription with defaults.
+/// `config/credentials.yaml` if present, else every `CLAUDE_TOKEN_<ID>` and `CODEX_TOKEN_<ID>`
+/// in .env as a subscription with defaults. One id has one kind.
 pub fn load_credentials(root: &Path) -> Result<Vec<Credential>> {
     #[derive(Deserialize)]
     struct File {
@@ -165,23 +266,25 @@ pub fn load_credentials(root: &Path) -> Result<Vec<Credential>> {
     let path = root.join("config/credentials.yaml");
     if path.exists() {
         let f: File = serde_yaml::from_str(&std::fs::read_to_string(&path)?)?;
-        return Ok(f.credentials.into_iter().filter(|c| c.enabled).collect());
+        let env = secrets(root)?;
+        return f.credentials.into_iter().filter(|c| c.enabled)
+            .map(|c| Ok(Credential { codex: codex_id(&env, &c.id)?, ..c }))
+            .collect();
     }
-    let mut ids: Vec<String> = secrets(root)?
-        .into_keys()
-        .filter_map(|k| k.strip_prefix("CLAUDE_TOKEN_").map(|id| id.to_lowercase().replace('_', "-")))
-        .collect();
+    let env = secrets(root)?;
+    let mut ids: Vec<String> = env.keys().filter_map(|k| token_id(k)).map(|(id, _)| id).collect();
     ids.sort();
-    Ok(ids
-        .into_iter()
-        .map(|id| Credential {
+    ids.dedup();
+    ids.into_iter()
+        .map(|id| Ok(Credential {
+            codex: codex_id(&env, &id)?,
             id,
             kind: subscription(),
             max_concurrent: two(),
             reserve_for_human: false,
             enabled: true,
-        })
-        .collect())
+        }))
+        .collect()
 }
 
 #[cfg(test)]
@@ -192,14 +295,40 @@ mod secrets_tests {
     fn env_file_and_credentials() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join(".env"),
-            "# c\nCLAUDE_TOKEN_SUB_A=sk-ant-oat-x\nCLAUDE_TOKEN_SUB_B=\"sk-ant-api-y\"\nJIRA_TOKEN=j\n\n").unwrap();
-        let ids: Vec<String> = load_credentials(tmp.path()).unwrap().into_iter().map(|c| c.id).collect();
-        assert_eq!(ids, ["sub-a", "sub-b"]);
+            "# c\nCLAUDE_TOKEN_SUB_A=sk-ant-oat-x\nCLAUDE_TOKEN_SUB_B=\"sk-ant-api-y\"\nCODEX_TOKEN_OAI=sk-proj-z\nJIRA_TOKEN=j\n\n").unwrap();
+        let creds: Vec<(String, bool)> = load_credentials(tmp.path()).unwrap().into_iter().map(|c| (c.id, c.codex)).collect();
+        assert_eq!(creds, [("oai".into(), true), ("sub-a".into(), false), ("sub-b".into(), false)]);
         let c = |id: &str| Credential { id: id.into(), kind: "subscription".into(), max_concurrent: 1,
-            reserve_for_human: false, enabled: true };
+            reserve_for_human: false, enabled: true, codex: false };
+        assert_eq!(Credential { codex: true, ..c("oai") }.token(tmp.path()).unwrap().0, "CODEX_API_KEY");
+        assert_eq!(token_id("CODEX_TOKEN_MY_PLAN"), Some(("my-plan".into(), true)));
+        assert_eq!(token_id("JIRA_TOKEN"), None);
+        assert!(is_codex("gpt-6.1-sol") && is_codex("codex-mini") && !is_codex("sonnet") && !is_codex("claude-opus-5-5"));
         assert_eq!(c("sub-a").token(tmp.path()).unwrap(), ("CLAUDE_CODE_OAUTH_TOKEN".into(), "sk-ant-oat-x".into()));
         assert_eq!(c("sub-b").token(tmp.path()).unwrap().0, "ANTHROPIC_API_KEY");
         assert!(c("sub-c").token(tmp.path()).is_err());
+        std::fs::write(tmp.path().join(".env"), "CLAUDE_TOKEN_X=a\nCODEX_TOKEN_X=b\n").unwrap();
+        assert!(load_credentials(tmp.path()).is_err(), "one id, two kinds");
+    }
+
+    #[test]
+    fn chatgpt_login_reaches_a_container_without_its_refresh_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = |id: &str| Credential { id: id.into(), kind: "subscription".into(), max_concurrent: 1,
+            reserve_for_human: false, enabled: true, codex: false };
+        // A ChatGPT login: the container's copy has no refresh token.
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+        let jwt = format!("h.{}.s", B64.encode(r#"{"exp":99999999999}"#));
+        let auth = serde_json::json!({"auth_mode": "chatgpt", "tokens": {"access_token": jwt, "refresh_token": "rt", "account_id": "a"},
+            "last_refresh": "2026-10-22T08:31:11Z"});
+        std::fs::write(tmp.path().join(".env"), format!("CODEX_TOKEN_PLAN={CHATGPT}{}\n", B64.encode(auth.to_string()))).unwrap();
+        assert!(load_credentials(tmp.path()).unwrap()[0].codex);
+        let (var, value) = Credential { codex: true, ..c("plan") }.token(tmp.path()).unwrap();
+        let copy: serde_json::Value = serde_json::from_str(&value).unwrap();
+        assert_eq!(var, "CODEX_AUTH_JSON");
+        assert_eq!((copy["tokens"]["access_token"].as_str(), copy["tokens"]["refresh_token"].as_str()), (Some(jwt.as_str()), Some("")));
+        assert_eq!(copy["last_refresh"], auth["last_refresh"]);
+        assert_eq!(jwt_exp(&jwt), Some(99999999999));
     }
 }
 

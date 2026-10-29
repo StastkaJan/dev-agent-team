@@ -181,7 +181,7 @@ async fn claude(root: &Path, conn: &Connection, req: &Request, mut emit: impl Fn
     runner::ensure_network(root)?;
     for attempt in 0..creds.len().max(1) {
         let states: HashMap<_, _> = creds.iter().map(|c| Ok((c.id.clone(), db::cred_state(conn, &c.id)?))).collect::<Result<_>>()?;
-        let Some(cred_id) = pool::select(&creds, &states, &HashMap::new(), None, db::now()) else {
+        let Some(cred_id) = pool::select(&creds, Some(false), &states, &HashMap::new(), None, db::now()) else {
             bail!("no Claude subscription available (quota or none configured)");
         };
         let cred = creds.iter().find(|c| c.id == cred_id).unwrap();

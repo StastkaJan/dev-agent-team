@@ -85,7 +85,7 @@ export default function Settings() {
     ...(data && needs[data.tracker.kind]?.includes(key) ? ["Jira"] : []),
     ...(data?.repos.filter((r) => needs[r.vcs]?.includes(key)).map((r) => r.name || r.project || "new repository") ?? []),
   ];
-  const others = data?.secrets.filter((s) => !s.key.startsWith("CLAUDE_TOKEN_")) ?? [];
+  const others = data?.secrets.filter((s) => !s.key.startsWith("CLAUDE_TOKEN_") && !s.key.startsWith("CODEX_TOKEN_")) ?? [];
   const secretRows = others.filter((s) => usedBy(s.key).length || s.configured || added.includes(s.key)).map((s) => ({ ...s, usedBy: usedBy(s.key) }));
   const addable = others.filter((s) => !secretRows.some((r) => r.key === s.key)).map((s) => s.key);
 

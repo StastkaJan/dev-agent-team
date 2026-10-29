@@ -7,12 +7,15 @@ const pct = (v: number | null) => (v == null ? "?" : `${Math.round(v * 100)}%`);
 /// A window whose reset time has passed is empty again.
 const windowNow = (v: number | null, reset: number | null) =>
   reset != null && reset <= Date.now() / 1000 ? 0 : v;
-/// Subscription id ⇄ its .env key (same mapping as config.rs token_key).
-const tokenKey = (id: string) => `CLAUDE_TOKEN_${id.toUpperCase().replace(/-/g, "_")}`;
-const idOf = (key: string) => key.slice("CLAUDE_TOKEN_".length).toLowerCase().replace(/_/g, "-");
+/// Subscription id ⇄ its .env key (same mapping as config.rs token_key / token_id): Claude
+/// logins are CLAUDE_TOKEN_<ID>, Codex ones (scripts/credentials-add.sh --codex) CODEX_TOKEN_<ID>.
+const PREFIXES = ["CLAUDE_TOKEN_", "CODEX_TOKEN_"];
+const isTokenKey = (key: string) => PREFIXES.some((p) => key.startsWith(p));
+const idOf = (key: string) => key.slice(key.indexOf("_TOKEN_") + "_TOKEN_".length).toLowerCase().replace(/_/g, "-");
 
 /// Claude subscriptions: live quota per credential, plus add / replace token / remove.
 export default function Credentials({ creds }: { creds: Cred[] }) {
+  // .env keys of the configured tokens.
   const [tokens, setTokens] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState("");
@@ -26,7 +29,7 @@ export default function Credentials({ creds }: { creds: Cred[] }) {
 
   const loadTokens = useCallback(() =>
     invoke<{ secrets: { key: string; configured: boolean }[] }>("settings")
-      .then((d) => setTokens(d.secrets.filter((s) => s.key.startsWith("CLAUDE_TOKEN_") && s.configured).map((s) => idOf(s.key))))
+      .then((d) => setTokens(d.secrets.filter((s) => isTokenKey(s.key) && s.configured).map((s) => s.key)))
       .catch((e) => setError(String(e))), []);
   useEffect(() => { loadTokens(); }, [loadTokens]);
 
@@ -42,7 +45,7 @@ export default function Credentials({ creds }: { creds: Cred[] }) {
   const save = async (id: string, token: string, message: string) => {
     setBusy(true); setError(null); setNotice("");
     try {
-      await invoke("settings_action", { action: "secret", input: { key: tokenKey(id), value: token } });
+      await invoke("settings_action", { action: "secret", input: { key: keyOf(id), value: token } });
       setEditing(null); setValue(""); setNewId(""); setNewToken("");
       setNotice(message);
       await loadTokens();
@@ -50,8 +53,9 @@ export default function Credentials({ creds }: { creds: Cred[] }) {
     finally { setBusy(false); }
   };
 
+  const keyOf = (id: string) => tokens.find((k) => idOf(k) === id) ?? `CLAUDE_TOKEN_${id.toUpperCase().replace(/-/g, "_")}`;
   const validId = /^[a-z0-9][a-z0-9-]*$/.test(newId);
-  const ids = [...new Set([...creds.map((c) => c.id), ...tokens])].sort();
+  const ids = [...new Set([...creds.map((c) => c.id), ...tokens.map(idOf)])].sort();
   return (
     <>
       <div className="toolbar">
@@ -68,10 +72,11 @@ export default function Credentials({ creds }: { creds: Cred[] }) {
           {ids.length === 0 && <tr><td colSpan={6} className="muted">No subscriptions yet. Add one below.</td></tr>}
           {ids.map((id) => {
             const c = creds.find((x) => x.id === id);
-            const hasToken = tokens.includes(id);
+            const hasToken = tokens.some((k) => idOf(k) === id);
+            const codex = keyOf(id).startsWith("CODEX_TOKEN_");
             return (
               <tr key={id}>
-                <td>{id}</td>
+                <td>{id}{codex && <span className="muted"> (Codex)</span>}</td>
                 <td>
                   {c ? <span className={`state s-${c.state}`}>{c.state}</span> : <span className="muted">new</span>}
                   {c?.until && c.state !== "available" && <div className="muted">until {time(c.until)}</div>}
