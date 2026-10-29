@@ -26,6 +26,9 @@ const ISSUE: Step[] = [
     back: ["Reviewer ⇄ author max 2 rounds, then manager tiebreak", "Gate failures: up to 3 fix rounds"] },
   { states: ["CODE_REVIEW", "VERIFY"], title: "Code review", actor: "agents", planned: true,
     what: "Whole-change review loop (same as the review track) + QA/pentest; passes straight through for now." },
+  { states: ["LOCAL_REVIEW"], title: "Before PR", actor: "you",
+    what: "Review the branch in the Code review tab. Nothing is pushed yet. Off with profile vcs_defaults.review_before_pr: false.",
+    back: ["Request changes → manager re-plans"] },
   { states: ["PR_DRAFT"], title: "PR", actor: "agents", what: "pr_writer fills the template; squash, push, draft PR." },
   { states: ["CI_WAIT"], title: "CI", actor: "code", what: "Waits for the PR pipeline.", back: ["Red pipeline → back to Plan"] },
   { states: ["UAT"], title: "UAT", actor: "agents", planned: true, what: "Acceptance criteria on the testing URL in a browser." },
@@ -56,10 +59,11 @@ const LIGHT_ISSUE: Step[] = [
   ISSUE[0],
   { states: ["TRIAGE", "NEEDS_INFO"], title: "Understand", actor: "agents", what: "The lead identifies the repo and acceptance criteria; asks only blocking questions." },
   { states: ["PLANNING"], title: "Implement and check", actor: "agents", what: "One lead plans, edits source and tests, reviews its diff, and prepares PR text. Optional read-only helpers.", back: ["Host checks failures return to the lead; up to 4 attempts"] },
+  ISSUE[5],
   { states: ["PR_DRAFT"], title: "Create PR", actor: "code", what: "Publish the lead's result using the existing PR integration." },
   { states: ["CI_WAIT", "UAT"], title: "CI", actor: "code", what: "Check the PR pipeline.", back: ["Failures return to the lead"] },
   { states: ["PR_READY", "PR_MONITOR"], title: "Your review", actor: "you", what: "Review the PR in the app.", back: ["Requested changes return to the lead"] },
-  ISSUE[9],
+  ISSUE[10],
 ];
 const LIGHT_REVIEW: Step[] = [
   REVIEW[0], REVIEW[1],

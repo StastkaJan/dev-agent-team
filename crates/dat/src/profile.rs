@@ -37,6 +37,9 @@ pub struct VcsDefaults {
     pub source_dir: Option<String>,
     #[serde(default = "yes")]
     pub draft_until_uat: bool,
+    /// Stop in LOCAL_REVIEW before pushing: I approve the branch in the app first.
+    #[serde(default = "yes")]
+    pub review_before_pr: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

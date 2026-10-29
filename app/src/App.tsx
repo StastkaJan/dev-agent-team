@@ -173,6 +173,7 @@ function InboxCard({ item, onDone, onOpen }: { item: InboxItem; onDone: () => vo
           onChange={(e) => setText(e.target.value)}
           placeholder={
             item.kind === "plan_review" ? "Corrections for the manager…"
+              : item.kind === "local_review" ? "Changes you want before the PR…"
               : item.kind === "escalation" ? "Direction for the manager…"
               : "Your answer…"
           }
@@ -181,6 +182,12 @@ function InboxCard({ item, onDone, onOpen }: { item: InboxItem; onDone: () => vo
       )}
       <div className="actions">
         {item.kind === "plan_review" && <button disabled={busy} onClick={() => send("approve")}>Approve</button>}
+        {item.kind === "local_review" && (
+          <>
+            <button onClick={() => onOpen(item.issue)}>Open code review</button>
+            <button disabled={busy} onClick={() => send("approve")}>Approve, open PR</button>
+          </>
+        )}
         {item.kind === "escalation" && (
           <>
             <button disabled={busy} onClick={() => send("retry")}>Retry</button>

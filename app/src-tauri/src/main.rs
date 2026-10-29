@@ -1035,6 +1035,7 @@ fn watch_inbox(app: AppHandle) {
 fn hint(kind: &str) -> &'static str {
     match kind {
         "plan_review" => "Plan ready: approve or correct",
+        "local_review" => "Code ready: review it before the PR",
         "needs_info" => "Questions before work can start",
         "escalation" => "Agents are stuck and need direction",
         "pr_ready" => "PR is ready for your review",

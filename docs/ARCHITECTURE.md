@@ -84,7 +84,9 @@ stateDiagram-v2
   CODE_REVIEW --> PLANNING: confirmed findings
   CODE_REVIEW --> VERIFY
   VERIFY --> PLANNING: confirmed QA/pentest findings
-  VERIFY --> PR_DRAFT
+  VERIFY --> LOCAL_REVIEW
+  LOCAL_REVIEW --> PLANNING: I request changes
+  LOCAL_REVIEW --> PR_DRAFT: I approve (vcs_defaults.review_before_pr)
   PR_DRAFT --> CI_WAIT: push + draft PR
   CI_WAIT --> PLANNING: real pipeline failure
   CI_WAIT --> UAT: pipeline green + testing URL

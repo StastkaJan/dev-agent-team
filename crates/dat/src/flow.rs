@@ -1,5 +1,5 @@
 //! Issue state machine and `dat serve` loop (ARCHITECTURE.md §3, §5, §8).
-//! Phase 1 path: TRIAGE → PLANNING → [PLAN_REVIEW] → CHUNKS → PR_DRAFT →
+//! Phase 1 path: TRIAGE → PLANNING → [PLAN_REVIEW] → CHUNKS → [LOCAL_REVIEW] → PR_DRAFT →
 //! CI_WAIT → PR_READY → PR_MONITOR → DONE. Code review, QA, UAT: later phases.
 
 use crate::config::{Agent, Credential};
@@ -751,6 +751,7 @@ impl App {
         }
         ctx.note = None;
         let mut changes_requested = false;
+        let mut approved = false;
         // Review track consumes my reviews itself (MY_REVIEW posts them).
         let reviews = if ctx.review.is_some() { vec![] } else { self.take_reviews(key)? };
         for review in reviews {
@@ -759,6 +760,7 @@ impl App {
                 ctx.feedback.push(review_feedback(&review));
                 changes_requested = true;
             } else {
+                approved |= review["verdict"] == "approve";
                 self.db(|c| {
                     c.execute("UPDATE inbox SET state='closed' WHERE team_id=?1 AND kind='pr_ready' AND state='open'", [key])?;
                     Ok(())
@@ -766,7 +768,18 @@ impl App {
             }
         }
         use IssueState::*;
-        if changes_requested && matches!(state, CiWait | Uat | PrReady | PrMonitor | Escalated | Done) {
+        // The Code review tab answers LOCAL_REVIEW as well as its inbox item does.
+        if state == LocalReview && (changes_requested || approved) {
+            self.db(|c| {
+                c.execute("UPDATE inbox SET state='closed' WHERE team_id=?1 AND kind='local_review' AND state='open'", [key])?;
+                Ok(())
+            })?;
+            ctx.inbox = None;
+            if !changes_requested {
+                return self.save(key, state, PrDraft, Some(state), &ctx);
+            }
+        }
+        if changes_requested && matches!(state, LocalReview | CiWait | Uat | PrReady | PrMonitor | Escalated | Done) {
             ctx.planning_rounds = if ctx.package.as_ref().is_some_and(|p| p.id != "team") {
                 0
             } else { ctx.planning_rounds.saturating_sub(1) };
@@ -799,18 +812,18 @@ impl App {
             return Ok(Done);
         }
         // Waiting states remain usable even if a package needs repairing.
-        if !matches!(state, NeedsInfo | PlanReview | Escalated | WaitingQuota | Done) {
+        if !matches!(state, NeedsInfo | PlanReview | LocalReview | Escalated | WaitingQuota | Done) {
             if let Some(p) = &ctx.package { p.package(&self.root)?; }
         }
         Ok(match state {
             Detected if ctx.review.is_some() => ReviewContext,
             Detected => Triage,
             Triage => self.triage(key, ctx).await?,
-            NeedsInfo | PlanReview | Escalated => self.waiting_for_me(key, state, ctx)?,
+            NeedsInfo | PlanReview | LocalReview | Escalated => self.waiting_for_me(key, state, ctx)?,
             Planning if self.is_light(ctx)? => self.light_work(key, ctx).await?,
             Planning => self.planning(key, ctx).await?,
             Chunks => self.chunks(key, ctx).await?,
-            CodeReview | Verify => PrDraft,
+            CodeReview | Verify => self.before_pr(key, ctx)?,
             PrDraft => self.pr_draft(key, ctx).await?,
             CiWait => self.ci_wait(key, ctx).await?,
             Uat => PrReady,
@@ -877,7 +890,17 @@ impl App {
         if !ctx.feedback.is_empty() {
             return Ok(IssueState::Planning);
         }
-        Ok(IssueState::PrDraft)
+        self.before_pr(key, ctx)
+    }
+
+    /// PR_DRAFT, or LOCAL_REVIEW first when the profile wants the branch looked at before a push.
+    fn before_pr(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
+        if !self.profile.vcs_defaults.review_before_pr {
+            return Ok(IssueState::PrDraft);
+        }
+        ctx.inbox = Some(self.inbox_add(key, "local_review", &format!("{key}: code ready, review before PR"),
+            json!({"how": "check the Code review tab; answer `approve` to push and open the PR, or give corrections"}))?);
+        Ok(IssueState::LocalReview)
     }
 
     fn quota_available(&self) -> Result<bool> {
@@ -906,6 +929,11 @@ impl App {
             PlanReview if a.eq_ignore_ascii_case("approve") => Chunks,
             PlanReview => {
                 ctx.feedback.push(format!("Requester's plan review: {a}"));
+                Planning
+            }
+            LocalReview if a.eq_ignore_ascii_case("approve") => PrDraft,
+            LocalReview => {
+                ctx.feedback.push(format!("Requester's code review — changes requested: {a}"));
                 Planning
             }
             // Triage never finished, or nothing was built yet: re-triage (the refiner may
@@ -1236,7 +1264,7 @@ impl App {
         if ctx.worker.is_none() {
             return Ok(());
         }
-        let waiting = matches!(state, NeedsInfo | PlanReview | Escalated | WaitingQuota | Done | CiWait | Uat | PrReady | PrMonitor);
+        let waiting = matches!(state, NeedsInfo | PlanReview | LocalReview | Escalated | WaitingQuota | Done | CiWait | Uat | PrReady | PrMonitor);
         let pending = !waiting && ctx.remote_op.as_ref().is_some_and(|r| r.outcome.is_none());
         let fresh = !self.settled.lock().unwrap().contains(key);
         let mark = || { self.settled.lock().unwrap().insert(key.to_string()); };
@@ -1911,7 +1939,7 @@ mod tests {
     fn boxes_only_live_in_gate_states() {
         use IssueState::*;
         for s in [Planning, Chunks, CodeReview, Verify] { assert!(needs_box(s), "{s:?}"); }
-        for s in [Detected, Triage, NeedsInfo, PlanReview, PrDraft, CiWait, Uat, PrReady, PrMonitor, Done, Escalated, WaitingQuota,
+        for s in [Detected, Triage, NeedsInfo, PlanReview, LocalReview, PrDraft, CiWait, Uat, PrReady, PrMonitor, Done, Escalated, WaitingQuota,
                   ReviewContext, ReviewLoop, MyReview, ReviewWatch] { assert!(!needs_box(s), "{s:?}"); }
     }
 
@@ -2045,6 +2073,58 @@ mod tests {
             assert_eq!(serde_json::to_value(app.load(key).unwrap().2).unwrap(), before);
             assert_eq!(app.load(key).unwrap().0, IssueState::Detected);
         }
+    }
+
+    #[tokio::test]
+    async fn local_review_waits_for_my_verdict_before_the_pr() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = db::open(&tmp.path().join("state.db")).unwrap();
+        for k in ["LR-1", "LR-2", "LR-3"] {
+            enqueue(&conn, &serde_json::from_str(&format!(r#"{{"key":"{k}","summary":"test"}}"#)).unwrap(), "test").unwrap();
+        }
+        let app = App {
+            profile: profile::load(&root, "default").unwrap(),
+            tracker: Tracker::Local { dir: tmp.path().into() },
+            creds: vec![], agents: Default::default(), model_override: None,
+            conn: Mutex::new(conn), running: Default::default(),
+            sem: tokio::sync::Semaphore::new(1), active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(),
+            root: tmp.path().into(),
+        };
+        let open = |key: &str| app.db(|c| Ok(c.query_row(
+            "SELECT COUNT(*) FROM inbox WHERE team_id=?1 AND kind='local_review' AND state='open'", [key], |r| r.get::<_, u32>(0))?)).unwrap();
+        let wait = |key: &str| {
+            let (_, _, mut ctx) = app.load(key).unwrap();
+            assert_eq!(app.before_pr(key, &mut ctx).unwrap(), IssueState::LocalReview);
+            app.save(key, IssueState::Detected, IssueState::LocalReview, None, &ctx).unwrap();
+            assert_eq!(open(key), 1);
+        };
+        let review = |key: &str, verdict: &str| app.db(|c| {
+            c.execute("INSERT INTO inbox (id, team_id, kind, state, answer_json, created_at) VALUES (?1, ?2, 'review', 'answered', ?3, 0)",
+                params![format!("{key}-review"), key, json!({"verdict": verdict, "summary": "rename x"}).to_string()])?;
+            Ok(())
+        }).unwrap();
+
+        wait("LR-1");
+        app.step("LR-1").await.unwrap();
+        assert_eq!(app.load("LR-1").unwrap().0, IssueState::LocalReview, "nothing is pushed without me");
+        review("LR-1", "approve");
+        app.step("LR-1").await.unwrap();
+        assert_eq!(app.load("LR-1").unwrap().0, IssueState::PrDraft);
+        assert_eq!(open("LR-1"), 0);
+
+        wait("LR-2");
+        review("LR-2", "request_changes");
+        app.step("LR-2").await.unwrap();
+        let (state, _, ctx) = app.load("LR-2").unwrap();
+        assert_eq!(state, IssueState::Planning);
+        assert!(ctx.feedback[0].contains("rename x") && ctx.inbox.is_none() && open("LR-2") == 0);
+
+        wait("LR-3");
+        let id = app.load("LR-3").unwrap().2.inbox.unwrap();
+        app.db(|c| { c.execute("UPDATE inbox SET state='answered', answer_json='approve' WHERE id=?1", [&id])?; Ok(()) }).unwrap();
+        app.step("LR-3").await.unwrap();
+        assert_eq!(app.load("LR-3").unwrap().0, IssueState::PrDraft);
     }
 
     #[tokio::test]

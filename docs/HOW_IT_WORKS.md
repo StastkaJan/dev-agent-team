@@ -51,7 +51,7 @@ hard caps. Hitting a cap escalates to your inbox instead of looping forever.
 
 ```
 DETECTED → TRIAGE ⇄ NEEDS_INFO → PLANNING ⇄ PLAN_REVIEW → CHUNKS
-        → CODE_REVIEW → VERIFY → PR_DRAFT → CI_WAIT → UAT → PR_READY → PR_MONITOR → DONE
+        → CODE_REVIEW → VERIFY → [LOCAL_REVIEW] → PR_DRAFT → CI_WAIT → UAT → PR_READY → PR_MONITOR → DONE
 ```
 
 A run starts from **Send to dev team**, from `dat start`, or from your trigger

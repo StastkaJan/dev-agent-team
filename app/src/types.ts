@@ -3,7 +3,7 @@
 export interface InboxItem {
   id: string;
   issue: string;
-  kind: "plan_review" | "needs_info" | "escalation" | "pr_ready" | "pr_review" | string;
+  kind: "plan_review" | "local_review" | "needs_info" | "escalation" | "pr_ready" | "pr_review" | string;
   title: string;
   body: any;
   created_at: number;

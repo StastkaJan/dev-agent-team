@@ -4,3 +4,4 @@ tracker:
   comment_on_pr: true
 vcs_defaults:
   branch: "e2e-{{issue_key}}"
+  review_before_pr: false

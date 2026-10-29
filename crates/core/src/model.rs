@@ -14,6 +14,8 @@ pub enum IssueState {
     Chunks,
     CodeReview,
     Verify,
+    /// Branch is done locally; I review it in the app before anything is pushed.
+    LocalReview,
     PrDraft,
     CiWait,
     Uat,

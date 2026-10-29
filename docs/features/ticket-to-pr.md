@@ -10,6 +10,8 @@
 - Planning: splits work into chunks; big tickets pause for your plan approval.
 - Tests-first chunk loop: test author, test reviewer, implementer, gates, chunk reviewer.
 - Code review and per-finding verification before anything is fixed.
+- Stops before pushing so you review the branch in the app's Code review tab
+  (approve, or request changes; off with `vcs_defaults.review_before_pr: false`).
 - Pushes the branch, opens a draft PR, waits for CI, resolves the testing URL, runs UAT, marks the PR ready.
 - Monitors the PR for review comments and merge.
 - Ticket-less runs from a chat thread (`dat start-chat`).
@@ -33,7 +35,9 @@ stateDiagram-v2
   CODE_REVIEW --> PLANNING: confirmed findings
   CODE_REVIEW --> VERIFY
   VERIFY --> PLANNING: confirmed QA / pentest findings
-  VERIFY --> PR_DRAFT
+  VERIFY --> LOCAL_REVIEW
+  LOCAL_REVIEW --> PLANNING: you request changes
+  LOCAL_REVIEW --> PR_DRAFT: you approve
   PR_DRAFT --> CI_WAIT: push + draft PR
   CI_WAIT --> PLANNING: real pipeline failure
   CI_WAIT --> UAT: green + testing URL
