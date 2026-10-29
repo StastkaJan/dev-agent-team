@@ -338,7 +338,10 @@ pub(crate) fn write_script(path: &Path, script: &str) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     for _ in 0..200 {
-        match std::process::Command::new(path).arg("noop").status() {
+        // Null stdio: a script that doesn't know `noop` must not wait on the test's stdin.
+        let probe = std::process::Command::new(path).arg("noop")
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+        match probe {
             Err(e) if e.raw_os_error() == Some(26) => std::thread::sleep(Duration::from_millis(10)),
             r => {
                 r.unwrap();
@@ -370,6 +373,7 @@ pub(crate) fn repo_with_commits(dir: &Path, n: usize) -> String {
 }
 
 const FAKE_DOCKER: &str = r#"#!/bin/sh
+[ "$1" = noop ] && exit 0
 d=$(dirname "$0")
 echo "$*" >> "$d/docker.log"
 if [ "$1" = ps ] && [ -e "$d/ps_out" ]; then cat "$d/ps_out"; fi
