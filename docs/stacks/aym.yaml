@@ -1,0 +1,33 @@
+# aym repo block for scripts/setup-stack.sh: `scripts/setup-stack.sh aym docs/stacks/aym.yaml ~/Projects/r2b2/aym`
+# $SOURCE, $UID and $GID are filled in by the script.
+vcs: gitlab
+workspace: ''
+project: r2b2/aym
+api_url: https://gitlab.r2b2.cz/api/v4
+base: master
+stack:
+  compose: docker-compose.yml
+  service: app
+  workdir: /var/docker/backend
+  user: "$UID"
+  memory: 8g
+  cpus: 4
+  # pecl ignores the proxy, composer falls back to git over ssh, npm registry on GitLab
+  network: open
+  preload_images:
+    - ssp-app      # build both as aym's README says
+    - ssp-assets
+    - {image: ssp-rabbit, context: _docker/rabbit}
+  files: [.env.local, "backend/src/**/config.local.neon", _docker/app/injector.sh, _docker/assets/injector.sh]
+  # composer's download cache, kept between runs in the box cache volume
+  cache: {app: [/root/.cache/composer]}
+  prepare: |
+    mkdir -p .worktrees.d && chown $UID:$GID .worktrees.d
+    docker network inspect intranet >/dev/null 2>&1 || docker network create --subnet 172.21.0.0/16 intranet
+egress: [repo.packagist.org, gitlab.r2b2.cz]
+commands:
+  # every new box's app container runs composer install on start; wait for it (20 min cap)
+  test: >-
+    i=0; until [ -f vendor/bin/codecept ] && ! pgrep -f "composer install" >/dev/null;
+    do i=$((i+1)); [ $i -lt 600 ] || { echo "composer install still running after 20 min" >&2; exit 1; }; sleep 2; done;
+    php -d xdebug.mode=off vendor/bin/codecept run unit

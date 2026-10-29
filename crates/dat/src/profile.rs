@@ -150,6 +150,10 @@ pub struct Stack {
     /// Commits of history a worker fetches the first time (spec §5); default 20.
     #[serde(default)]
     pub history_depth: Option<u32>,
+    /// Compose service → container dirs kept between runs (e.g. a package manager's cache),
+    /// bind-mounted from the repo's box cache volume.
+    #[serde(default)]
+    pub cache: BTreeMap<String, Vec<String>>,
 }
 
 /// `stack.network`. `proxy`: through dat-proxy, allowlisted hosts only (registries plus the
@@ -454,6 +458,9 @@ impl Repo {
             }),
             "`preload_images` contexts must be relative paths inside the repository"
         );
+        anyhow::ensure!(s.cache.is_empty() || s.compose.is_some(), "`cache` needs `compose`");
+        let absolute = |p: &str| p.starts_with('/') && p != "/" && !p.split('/').any(|c| c == "..") && !p.contains([':', '"', '\\']);
+        anyhow::ensure!(s.cache.values().flatten().all(|p| absolute(p)), "`cache` paths must be absolute container paths");
         Ok(())
     }
 
@@ -930,6 +937,12 @@ stack:
         assert_eq!(mode("proxy").unwrap(), NetworkMode::Proxy);
         assert_eq!(mode("open").unwrap(), NetworkMode::Open);
         for junk in ["direct", "Open", "''", "[open]"] { assert!(mode(junk).is_err(), "{junk} accepted"); }
+        serde_yaml::from_str::<Repo>("vcs: local\nstack: {compose: c.yml, service: app, cache: {app: [/root/.cache/composer]}}").unwrap().check_stack().unwrap();
+        for p in ["root/.cache", "/", "/a/../etc", "/a:b", "''"] {
+            let err = bad(&format!("vcs: local\nstack: {{compose: c.yml, service: app, cache: {{app: ['{p}']}}}}"));
+            assert!(err.contains("cache"), "{p:?}: {err}");
+        }
+        assert!(bad("vcs: local\nstack: {dockerfile: D, cache: {app: [/x]}}").contains("compose"));
         // `egress:` with `open` is fine: it still applies to the agent containers.
         serde_yaml::from_str::<Repo>("vcs: local\negress: [x.example]\nstack: {dockerfile: D, network: open}").unwrap().check_stack().unwrap();
     }

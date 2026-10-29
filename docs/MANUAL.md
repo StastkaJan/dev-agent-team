@@ -235,6 +235,7 @@ aym:
       - ssp-rabbit
       - {image: ssp-app, context: _docker/app, build_args: {DOCKER_UID: "1000"}}
     files: [.env.local, "backend/src/*/config/config.local.neon"]
+    cache: {app: [/root/.cache/composer]}  # service dirs kept between runs (package caches)
     prepare: |                         # runs in the box before `compose up`
       docker network inspect intranet >/dev/null 2>&1 || docker network create intranet
     memory: 10g                        # defaults 8g / 4 CPUs
@@ -321,6 +322,28 @@ aym:
    `dat.context` label) for the `preload_images`.
 5. Set `boxes.memory_budget` (see Limits) so that each box repo's `stack.memory` fits.
 
+### Setting up a compose project
+
+1. Clone the project and get it running on this machine as its README says: build its images,
+   and put its git-ignored config (`.env.local`, local config files, ...) in place.
+2. Write its repo block in a YAML file, like [`docs/stacks/aym.yaml`](stacks/aym.yaml):
+   - `compose`, `service` (where tests run) and `workdir` from the project's compose file;
+   - `preload_images`: every image the compose file uses that is built locally, not pulled;
+     give one a `context` when the branch may change its Dockerfile;
+   - `files`: the git-ignored files the stack needs;
+   - `prepare`: anything the compose file expects to exist already, such as external networks;
+   - `network: open` only if its tools ignore `HTTPS_PROXY` (see the trade-off above);
+   - `commands`: `test` (and `setup`, `lint`, ...) as run inside `service`.
+
+   `$UID`, `$GID` and `$SOURCE` in the file are filled in by the script below.
+3. Run `scripts/setup-stack.sh <repo> <block.yaml> <checkout>`. It merges the block into
+   `config/local/<profile>/repos.yaml` (other repos stay), checks that each `files:` entry
+   exists in the checkout, does steps 2 and 4 of the worker setup, prints the step 3 commands
+   if the mount is missing, and runs `dat doctor`. Re-run it without the block once the repo
+   is configured.
+4. Try a gate by hand on a worktree of the base branch:
+   `dat stack gate <repo> test --worktree <dir>`, then `dat stack down <key>`.
+
 `dat doctor` checks all of this for repositories with `stack:`. It also fails on a
 Docker older than 28 for every profile, and warns (`warn`, exit code unchanged) when a
 `--subnet` in `stack.prepare` overlaps `dat-agents` or an existing `dat-box-*` network,
@@ -350,7 +373,9 @@ gate `box`.
 **Residual risk:** a repository's cache volumes are reused between runs, and box root
 can write to them. A previous run of the same repository could leave tampered layers or
 pulled images there for the next run. Preloaded images are matched by image ID, which
-doesn't re-verify their layers on disk. Runs of other repositories never share a volume.
+doesn't re-verify their layers on disk. The `cache:` dirs live in the same volume, so a run
+can leave tampered packages there for the next run of that repository. Runs of other
+repositories never share a volume.
 
 If an `open` box's egress container is gone, the next gate command recreates it and
 resets the box's route; a `proxy` box gets `dat-proxy` reconnected. Changing a repo's

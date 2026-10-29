@@ -168,6 +168,9 @@ function TimelineRow({ e, onOpen }: { e: Event; onOpen: (id: string) => void }) 
     case "gate":
       text = <>gate <b>{x.name}</b> {x.ok ? "✓" : <span className="error">failed</span>}</>;
       break;
+    case "gate_started":
+      text = <span className="muted">gate <b>{x.name}</b> running…</span>;
+      break;
     case "pr":
       text = <>PR <Link url={x.url} /> {x.draft && <span className="muted">(draft)</span>}</>;
       break;

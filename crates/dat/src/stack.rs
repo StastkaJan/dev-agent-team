@@ -358,11 +358,15 @@ pub fn no_proxy(services: &[String]) -> String {
     ["localhost", "127.0.0.1"].into_iter().map(String::from).chain(services.iter().cloned()).collect::<Vec<_>>().join(",")
 }
 
+const CACHE_DIR: &str = "/var/lib/docker/dat-cache";
+
 /// dat-owned compose override; the project's compose file stays as the agent left it.
 /// `built`: services with a `build:` section; their RUN steps use the box's network, like
 /// the preload builds (on the inner default bridge they can't resolve `dat-proxy`). `proxy`
-/// mode also keeps in-stack HTTP off the proxy (`NO_PROXY`).
-pub fn override_yaml(services: &[String], built: &[String], network: NetworkMode) -> String {
+/// mode also keeps in-stack HTTP off the proxy (`NO_PROXY`). `cache`: `stack.cache`, bind
+/// mounts from /var/lib/docker/dat-cache (the box cache volume; RESET_SCRIPT prunes only
+/// Docker volumes, so these dirs outlive the run).
+pub fn override_yaml(services: &[String], built: &[String], network: NetworkMode, cache: &BTreeMap<String, Vec<String>>) -> String {
     if services.is_empty() { return "services: {}\n".into(); }
     let env = match network {
         NetworkMode::Proxy => { let np = no_proxy(services); format!("    environment: {{NO_PROXY: \"{np}\", no_proxy: \"{np}\"}}\n") }
@@ -373,6 +377,12 @@ pub fn override_yaml(services: &[String], built: &[String], network: NetworkMode
         s += &format!("  {svc}:\n    tmpfs: [{}]\n{env}", MASKED.join(", "));
         if built.contains(svc) {
             s += "    build: {network: host}\n";
+        }
+        if let Some(paths) = cache.get(svc) {
+            let dir: String = svc.chars().map(|c| if c.is_ascii_alphanumeric() || "_.-".contains(c) { c } else { '-' }).collect();
+            let mounts: Vec<String> = paths.iter().enumerate()
+                .map(|(i, p)| Value::from(format!("{CACHE_DIR}/{dir}/{i}:{p}")).to_string()).collect();
+            s += &format!("    volumes: [{}]\n", mounts.join(", "));
         }
     }
     s
@@ -674,7 +684,8 @@ pub type Sink =std::sync::Arc<dyn Fn(&str, Value) + Send + Sync>;
 
 /// Every kind this module sends a `Sink`. A worker's box events become laptop event rows, so
 /// the laptop takes only these from it (`remote::forward_box`).
-pub const SINK_KINDS: [&str; 4] = ["box_up", "box_failed", "box_waiting", "box_sweep_incomplete"];
+/// gates.rs sends `gate_started` through the same sink.
+pub const SINK_KINDS: [&str; 5] = ["box_up", "box_failed", "box_waiting", "box_sweep_incomplete", "gate_started"];
 
 #[cfg(test)]
 pub fn noop_sink() -> Sink {
@@ -1223,7 +1234,7 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
 /// docker-config.json) plus, in `proxy` mode, the box's allowlist for dat-proxy.
 fn write_box_files(root: &Path, dir: &Path, repo: &Repo, proxy_key: Option<&str>, files: &[(PathBuf, String)]) -> Result<()> {
     let network = if proxy_key.is_some() { NetworkMode::Proxy } else { NetworkMode::Open };
-    std::fs::write(dir.join("override.yml"), override_yaml(&[], &[], network))?;
+    std::fs::write(dir.join("override.yml"), override_yaml(&[], &[], network, &BTreeMap::new()))?;
     std::fs::write(dir.join("placeholders.json"), serde_json::to_string(&files.iter().map(|(_, r)| r).collect::<Vec<_>>())?)?;
     if let Some(k) = proxy_key {
         std::fs::write(dir.join("docker-config.json"), docker_config(&proxy_url(k), &no_proxy(&[])))?;
@@ -1271,7 +1282,10 @@ async fn setup_box(t: &Target, stack: &Stack, dir: &Path, uplink: &Uplink, phase
     if let Some(compose) = &stack.compose {
         let config = step(Step::ComposeConfig, in_box(key, &format!("docker compose -f {} config --format json", sh_quote(compose)), Duration::from_secs(60)).await?)?;
         let (services, built) = compose_services(&config).map_err(|e| Step::ComposeConfig.fail(e))?;
-        std::fs::write(dir.join("override.yml"), override_yaml(&services, &built, uplink.network()))?;
+        if let Some(svc) = stack.cache.keys().find(|s| !services.contains(s)) {
+            return Err(Step::ComposeConfig.fail(anyhow::anyhow!("`stack.cache`: the compose file has no service {svc:?}")));
+        }
+        std::fs::write(dir.join("override.yml"), override_yaml(&services, &built, uplink.network(), &stack.cache))?;
         if let Uplink::Proxy(proxy) = uplink {
             // Service names bypass the proxy for inner containers too.
             std::fs::write(dir.join("docker-config.json"), docker_config(proxy, &no_proxy(&services)))?;
@@ -1865,14 +1879,15 @@ mod tests {
     #[test]
     fn override_masks_sysfs_for_every_service() {
         use NetworkMode::*;
-        assert_eq!(override_yaml(&["app".into(), "ch-1".into()], &[], Open),
+        let none = BTreeMap::new();
+        assert_eq!(override_yaml(&["app".into(), "ch-1".into()], &[], Open, &none),
             "services:\n  app:\n    tmpfs: [/sys/class/thermal, /sys/class/hwmon]\n  ch-1:\n    tmpfs: [/sys/class/thermal, /sys/class/hwmon]\n");
         let env = "    environment: {NO_PROXY: \"localhost,127.0.0.1,app,ch-1\", no_proxy: \"localhost,127.0.0.1,app,ch-1\"}\n";
-        assert_eq!(override_yaml(&["app".into(), "ch-1".into()], &[], Proxy),
+        assert_eq!(override_yaml(&["app".into(), "ch-1".into()], &[], Proxy, &none),
             format!("services:\n  app:\n    tmpfs: [/sys/class/thermal, /sys/class/hwmon]\n{env}  ch-1:\n    tmpfs: [/sys/class/thermal, /sys/class/hwmon]\n{env}"));
         for mode in [Proxy, Open] {
-            assert_eq!(override_yaml(&[], &[], mode), "services: {}\n");
-            let parsed: serde_yaml::Value = serde_yaml::from_str(&override_yaml(&["app".into(), "db".into()], &["app".into()], mode)).unwrap();
+            assert_eq!(override_yaml(&[], &[], mode, &none), "services: {}\n");
+            let parsed: serde_yaml::Value = serde_yaml::from_str(&override_yaml(&["app".into(), "db".into()], &["app".into()], mode, &none)).unwrap();
             // RUN steps use the box's network: on the inner default bridge they can't resolve dat-proxy.
             assert_eq!(parsed["services"]["app"]["build"]["network"], "host");
             assert!(parsed["services"]["db"].get("build").is_none());
@@ -1882,6 +1897,16 @@ mod tests {
                 Open => assert!(parsed["services"]["app"].get("environment").is_none(), "{parsed:?}"),
             }
         }
+    }
+
+    #[test]
+    fn override_mounts_cache_dirs_from_the_cache_volume() {
+        let cache = BTreeMap::from([("app".to_string(), vec!["/root/.cache/composer".to_string(), "/tmp/x".into()])]);
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&override_yaml(&["app".into(), "db".into()], &[], NetworkMode::Open, &cache)).unwrap();
+        assert_eq!(parsed["services"]["app"]["volumes"][0], "/var/lib/docker/dat-cache/app/0:/root/.cache/composer");
+        assert_eq!(parsed["services"]["app"]["volumes"][1], "/var/lib/docker/dat-cache/app/1:/tmp/x");
+        assert!(parsed["services"]["db"].get("volumes").is_none());
+        assert!(!RESET_SCRIPT.contains("dat-cache"), "the reset keeps cache dirs");
     }
 
     #[test]
