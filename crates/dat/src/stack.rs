@@ -1055,7 +1055,7 @@ async fn exec_timeout(t: &Target, name: &str, cmd: &str, timeout: Duration) -> R
             kill_gate(&t.key, stack, &gate).await))),
     };
     settle_sweep(&t.root, &t.key, sweep(&t.key).await, &t.sink)?;
-    let secrets = crate::redact::secrets(&box_files(t, stack)?);
+    let secrets = box_secrets(t, stack)?;
     Ok(GateResult { name: name.into(), ok, output: finish_output(&text, &secrets) })
 }
 
@@ -1251,6 +1251,17 @@ pub fn box_files(t: &Target, stack: &Stack) -> Result<Vec<(PathBuf, String)>> {
     }
 }
 
+/// Secret values to scrub from what the box prints: of the files a new box would mount and,
+/// on a worker, of the copies the running box mounted at its start (`mount_files`), which a
+/// later shipment doesn't change.
+pub fn box_secrets(t: &Target, stack: &Stack) -> Result<Vec<String>> {
+    let mut files = box_files(t, stack)?;
+    if let Ok(d) = std::fs::read_dir(box_dir(&t.root, &t.key).join("files")) {
+        files.extend(d.flatten().map(|e| (e.path(), String::new())));
+    }
+    Ok(crate::redact::secrets(&files))
+}
+
 /// What the box mounts. On a worker: copies in `data/boxes/<key>/files` (dir 0700, files their
 /// shipped mode), which teardown removes with the box dir (spec §6.1). Here: the source
 /// checkout's files. A worker re-verifies the staging under the caller's staging lock, so the
@@ -1308,7 +1319,7 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
         NetworkMode::Open => None,
     };
     // Admission and `docker run` under one lock, so two runs can't lease one volume.
-    let uplink = loop {
+    let (uplink, secrets) = loop {
         std::fs::create_dir_all(t.root.join("data/boxes"))?;
         let lock = std::fs::File::create(t.root.join("data/boxes/.admit.lock"))?;
         lock.lock()?;
@@ -1335,6 +1346,8 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
                     };
                     mount_files(t, &dir, &files)?
                 };
+                // Setup output may print them (`prepare`): scrubbed from every failure below.
+                let secrets = crate::redact::secrets(&[files.clone(), mounted.clone()].concat());
                 let uplink = box_net_up(&t.root, &t.key, proxy_key.as_deref())?;
                 write_box_files(&t.root, &dir, &t.repo, proxy_key.as_deref(), &mounted)?;
                 let spec = BoxSpec { key: &t.key, repo_name: &t.repo_name, stack, memory, wt: &t.wt, volume: &volume,
@@ -1342,8 +1355,8 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
                     storage_driver: driver.as_deref() };
                 let out = docker(&box_run_args(&spec).iter().map(String::as_str).collect::<Vec<_>>())?;
                 drop(lock);
-                anyhow::ensure!(out.status.success(), "box start failed: {}", String::from_utf8_lossy(&out.stderr).trim());
-                break uplink;
+                anyhow::ensure!(out.status.success(), "box start failed: {}", crate::redact::redact(String::from_utf8_lossy(&out.stderr).trim(), &secrets));
+                break (uplink, secrets);
             }
         }
     };
@@ -1358,12 +1371,20 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
         Err(SetupErr::Gate(e)) => (true, e),
         Err(SetupErr::Infra(e)) => (false, e),
     };
-    let output = crate::gates::tail(&format!("{e:#}"));
-    (t.sink)("box_failed", json!({"phases": phases, "error": output, "escalated": !gate}));
+    let output = setup_failed(&t.sink, &phases, gate, &e, &secrets);
     if let Err(te) = teardown_locked(&t.root, &t.key).await {
         return Err(te.context(format!("teardown after a failed box setup ({output})")));
     }
-    if gate { Ok(Some(GateResult { name: "box".into(), ok: false, output })) } else { Err(e.context("box setup failed on this worker")) }
+    if gate { return Ok(Some(GateResult { name: "box".into(), ok: false, output })); }
+    bail!("box setup failed on this worker: {}", crate::redact::redact(&format!("{e:#}"), &secrets))
+}
+
+/// Reports a failed box setup as `box_failed`; returns the error as the agent and the event
+/// see it: scrubbed, then tailed.
+fn setup_failed(sink: &Sink, phases: &[(String, f64)], gate: bool, e: &anyhow::Error, secrets: &[String]) -> String {
+    let output = finish_output(&format!("{e:#}"), secrets);
+    sink("box_failed", json!({"phases": phases, "error": output, "escalated": !gate}));
+    output
 }
 
 /// The files dat mounts at /dat (override.yml, placeholders.json, and in `proxy` mode
@@ -2976,6 +2997,49 @@ mod tests {
         // On this machine nothing is copied: the source checkout's files are mounted.
         let here = Target { shipped: None, ..t.clone() };
         assert_eq!(mount_files(&here, &dir, &found).unwrap(), found);
+    }
+
+    /// Codex review: a reused worker box keeps the files it mounted at its start; the laptop
+    /// has shipped new ones since. Both are scrubbed.
+    #[test]
+    fn redaction_covers_what_a_reused_box_mounted() {
+        use crate::executor::ShippedFile;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let wt = root.join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        git_in(&wt, &["init", "-q"]);
+        std::fs::write(wt.join(".gitignore"), ".env.local\n").unwrap();
+        let files = vec![ShippedFile { rel: ".env.local".into(), size: 23, mode: 0o640, src: PathBuf::new() }];
+        crate::worker::files::stage(root, "K-1", &files, b"TOKEN=old-secret-123456").unwrap();
+        let repo: Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: Dockerfile, files: [.env.local]}").unwrap();
+        let shipped = Shipped { staged: crate::worker::files::staged_dir(root, "K-1").unwrap(), files,
+            bare: root.join("data/repos/remote/aym.git") };
+        let t = Target { root: root.into(), key: "K-1".into(), repo_name: "aym".into(), repo, wt, base_sha: None,
+            boxes: Default::default(), managed: true, sink: noop_sink(), shipped: Some(shipped.clone()) };
+        let stack = t.repo.stack.clone().unwrap();
+        let dir = box_dir(root, "K-1");
+        std::fs::create_dir_all(&dir).unwrap();
+        mount_files(&t, &dir, &box_files(&t, &stack).unwrap()).unwrap();
+        crate::worker::files::stage(root, "K-1", &shipped.files, b"TOKEN=new-secret-654321").unwrap();
+        let got = box_secrets(&t, &stack).unwrap();
+        assert!(got.contains(&"old-secret-123456".to_string()) && got.contains(&"new-secret-654321".to_string()), "{got:?}");
+    }
+
+    /// Codex review: `prepare` printed a mounted token, then failed.
+    #[test]
+    fn setup_failures_are_scrubbed_before_the_tail_and_the_event() {
+        let secret = "glpat-abcdefgh12345";
+        let events: std::sync::Arc<std::sync::Mutex<Vec<Value>>> = Default::default();
+        let ev = events.clone();
+        let sink: Sink = std::sync::Arc::new(move |_: &str, v: Value| ev.lock().unwrap().push(v));
+        // The tail cuts into the first copy: a fragment must not survive either.
+        let e = anyhow::anyhow!("prepare failed:\n{secret}{}\nTOKEN={secret}", "y".repeat(5990));
+        let out = setup_failed(&sink, &[], true, &e, &[secret.to_string()]);
+        let event = events.lock().unwrap()[0].to_string();
+        for text in [&out, &event] {
+            assert!(!text.contains(&secret[10..]) && text.contains("TOKEN=[redacted]"), "{}", &text[text.len().saturating_sub(60)..]);
+        }
     }
 
     #[tokio::test]

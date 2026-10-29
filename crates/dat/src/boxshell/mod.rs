@@ -5,7 +5,7 @@
 
 pub mod guard;
 
-use crate::redact::{redact, secrets, LineRedactor};
+use crate::redact::{redact, redact_json, LineRedactor};
 use crate::stack::{self, ShellResult, Sink, Target};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -307,7 +307,8 @@ impl Out {
     }
 }
 
-/// The target's sink, plus box progress as `[dat]` lines to the client.
+/// The target's sink, plus box progress as `[dat]` lines to the client. Event data is scrubbed
+/// too: stack scrubs what it sends, this is the second line.
 fn progress_sink(orig: Sink, tx: UnboundedSender<String>, secrets: Vec<String>) -> Sink {
     Arc::new(move |kind: &str, data: Value| {
         let msg = match kind {
@@ -316,7 +317,7 @@ fn progress_sink(orig: Sink, tx: UnboundedSender<String>, secrets: Vec<String>) 
             "box_failed" => Some("box failed".to_string()),
             _ => None,
         };
-        orig(kind, data);
+        orig(kind, redact_json(data, &secrets));
         if let Some(m) = msg { let _ = tx.send(out_line(redact(&format!("[dat] {m}\n"), &secrets).as_bytes())); }
     })
 }
@@ -370,7 +371,7 @@ async fn serve(conn: UnixStream, ctx: Arc<Ctx>) {
     let (tx, mut rx) = unbounded_channel::<String>();
     let mut d = Done::default();
     let (mut secrets_, mut output_bytes, mut gone) = (vec![], 0, false);
-    let found = t.repo.stack.as_ref().context("repository has no stack").and_then(|s| stack::box_files(t, s)).map(|f| secrets(&f));
+    let found = t.repo.stack.as_ref().context("repository has no stack").and_then(|s| stack::box_secrets(t, s));
     match found {
         Err(e) => d.error = Some(format!("{e:#}")),
         Ok(s) => {
@@ -583,6 +584,15 @@ mod tests {
         while let Ok(l) = rx.try_recv() { got.push_str(serde_json::from_str::<Value>(&l).unwrap()["out"].as_str().unwrap()); }
         assert!(!got.contains(secret) && !got.contains("glpat-"), "secret leaked");
         assert!(got.ends_with("x[redacted] tail\n"), "{}", &got[got.len().saturating_sub(40)..]);
+    }
+
+    #[test]
+    fn progress_events_reach_the_sink_scrubbed() {
+        let (t, events) = target(Path::new("/nowhere"), "");
+        let (tx, _rx) = unbounded_channel();
+        let sink = progress_sink(t.sink.clone(), tx, vec!["glpat-abcdefgh12345".into()]);
+        sink("box_failed", json!({"error": "prepare failed:\nTOKEN=glpat-abcdefgh12345", "phases": [["prepare", 1.0]]}));
+        assert_eq!(events.lock().unwrap()[0].1["error"], "prepare failed:\nTOKEN=[redacted]");
     }
 
     /// The image's `dat-box` client against a real gateway (fake runner); skipped without node.

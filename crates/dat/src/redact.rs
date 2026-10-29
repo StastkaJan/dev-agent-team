@@ -56,6 +56,17 @@ pub fn redact(text: &str, secrets: &[String]) -> String {
     secrets.iter().fold(text.to_string(), |t, s| t.replace(s.as_str(), MARK))
 }
 
+/// `redact` on every string in `v`, keys too.
+pub fn redact_json(v: serde_json::Value, secrets: &[String]) -> serde_json::Value {
+    use serde_json::Value;
+    match v {
+        Value::String(s) => Value::String(redact(&s, secrets)),
+        Value::Array(a) => Value::Array(a.into_iter().map(|v| redact_json(v, secrets)).collect()),
+        Value::Object(o) => Value::Object(o.into_iter().map(|(k, v)| (redact(&k, secrets), redact_json(v, secrets))).collect()),
+        v => v,
+    }
+}
+
 /// Redacts a byte stream line by line, holding back a partial line so a secret split across
 /// chunks is still caught.
 pub struct LineRedactor {
