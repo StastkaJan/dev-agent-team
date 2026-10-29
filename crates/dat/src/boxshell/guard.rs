@@ -107,11 +107,17 @@ impl Snapshot {
         Ok(true)
     }
 
-    /// Put every changed path back as `take` saw it; returns the sorted paths it changed.
-    /// Files are judged by the ignore rules of `take` time; a path that can't be restored
-    /// doesn't stop the others, and all of them are named in the final error.
-    pub fn restore(&self, wt: &Path) -> Result<Vec<String>> {
+    /// Put every changed path back as `take` saw it. Returns the sorted paths it changed, also
+    /// when it fails part way: then with the error. Files are judged by the ignore rules of `take`
+    /// time; a path that can't be restored doesn't stop the others, and all of them are named in
+    /// the error. The snapshot can be restored against any number of times.
+    pub fn restore(&self, wt: &Path) -> (Vec<String>, Option<anyhow::Error>) {
         let mut changed = BTreeSet::new();
+        let err = self.restore_into(wt, &mut changed).err();
+        (changed.into_iter().collect(), err)
+    }
+
+    fn restore_into(&self, wt: &Path, changed: &mut BTreeSet<String>) -> Result<()> {
         let mut errs = vec![];
         let mut go = |rel: String, snap: &Snapshot| match snap.fix(wt, &rel) {
             Ok(true) => { changed.insert(rel); }
@@ -138,7 +144,7 @@ impl Snapshot {
         all.dedup();
         for rel in all { go(rel, self); }
         ensure!(errs.is_empty(), "could not restore: {}", errs.join("; "));
-        Ok(changed.into_iter().collect())
+        Ok(())
     }
 }
 
@@ -161,13 +167,17 @@ mod tests {
         d
     }
     fn ro(p: &[&str]) -> Vec<String> { p.iter().map(|s| s.to_string()).collect() }
+    fn ok((changed, err): (Vec<String>, Option<anyhow::Error>)) -> Vec<String> {
+        assert!(err.is_none(), "{err:?}");
+        changed
+    }
 
     #[test]
     fn reverts_edits_to_readonly_files() {
         let d = repo();
         let s = take(d.path(), &ro(&["tests"]), false).unwrap();
         fs::write(d.path().join("tests/a.php"), "X").unwrap();
-        assert_eq!(s.restore(d.path()).unwrap(), ["tests/a.php"]);
+        assert_eq!(ok(s.restore(d.path())), ["tests/a.php"]);
         assert_eq!(fs::read_to_string(d.path().join("tests/a.php")).unwrap(), "A");
     }
 
@@ -177,7 +187,7 @@ mod tests {
         let s = take(d.path(), &ro(&["tests"]), false).unwrap();
         fs::write(d.path().join("tests/n.php"), "N").unwrap();
         fs::remove_file(d.path().join("tests/a.php")).unwrap();
-        assert_eq!(s.restore(d.path()).unwrap(), ["tests/a.php", "tests/n.php"]);
+        assert_eq!(ok(s.restore(d.path())), ["tests/a.php", "tests/n.php"]);
         assert!(!d.path().join("tests/n.php").exists());
         assert_eq!(fs::read_to_string(d.path().join("tests/a.php")).unwrap(), "A");
     }
@@ -189,7 +199,7 @@ mod tests {
         fs::create_dir_all(d.path().join("tests/_output")).unwrap();
         fs::write(d.path().join("tests/_output/x"), "x").unwrap();
         fs::write(d.path().join("src/b.php"), "changed").unwrap();
-        assert!(s.restore(d.path()).unwrap().is_empty());
+        assert!(ok(s.restore(d.path())).is_empty());
         assert!(d.path().join("tests/_output/x").exists());
         assert_eq!(fs::read_to_string(d.path().join("src/b.php")).unwrap(), "changed");
     }
@@ -199,7 +209,7 @@ mod tests {
         let d = repo();
         let s = take(d.path(), &[], true).unwrap();
         fs::write(d.path().join("src/b.php"), "X").unwrap();
-        assert_eq!(s.restore(d.path()).unwrap(), ["src/b.php"]);
+        assert_eq!(ok(s.restore(d.path())), ["src/b.php"]);
         assert_eq!(fs::read_to_string(d.path().join("src/b.php")).unwrap(), "B");
     }
 
@@ -210,7 +220,7 @@ mod tests {
         fs::write(d.path().join("tests/bin.dat"), &bin).unwrap();
         let s = take(d.path(), &ro(&["tests"]), false).unwrap();
         fs::write(d.path().join("tests/bin.dat"), [9u8, 0, 0]).unwrap();
-        assert_eq!(s.restore(d.path()).unwrap(), ["tests/bin.dat"]);
+        assert_eq!(ok(s.restore(d.path())), ["tests/bin.dat"]);
         assert_eq!(fs::read(d.path().join("tests/bin.dat")).unwrap(), bin);
     }
 
@@ -229,7 +239,7 @@ mod tests {
         fs::remove_file(p.join("tests/link")).unwrap();
         fs::write(p.join("tests/real"), "secret").unwrap();
         symlink("real", p.join("tests/link")).unwrap();
-        assert_eq!(s.restore(p).unwrap(), ["tests/a.php", "tests/link", "tests/real", "tests/run.sh"]);
+        assert_eq!(ok(s.restore(p)), ["tests/a.php", "tests/link", "tests/real", "tests/run.sh"]);
         assert!(!p.join("tests/a.php").exists());
         assert_eq!(fs::metadata(p.join("tests/run.sh")).unwrap().permissions().mode() & 0o777, 0o755);
         assert_eq!(fs::read_link(p.join("tests/link")).unwrap(), Path::new("run.sh"));
@@ -243,7 +253,7 @@ mod tests {
         let mut g = fs::read_to_string(d.path().join(".gitignore")).unwrap();
         g.push_str("tests/evil.php\n");
         fs::write(d.path().join(".gitignore"), &g).unwrap();
-        assert_eq!(s.restore(d.path()).unwrap(), ["tests/evil.php"]);
+        assert_eq!(ok(s.restore(d.path())), ["tests/evil.php"]);
         assert!(!d.path().join("tests/evil.php").exists());
         assert_eq!(fs::read_to_string(d.path().join(".gitignore")).unwrap(), g);
     }
@@ -255,7 +265,7 @@ mod tests {
         fs::write(d.path().join("tests/evil.php"), "e").unwrap();
         fs::create_dir_all(d.path().join(".git/info")).unwrap();
         fs::write(d.path().join(".git/info/exclude"), "evil.php\n").unwrap();
-        assert_eq!(s.restore(d.path()).unwrap(), ["tests/evil.php"]);
+        assert_eq!(ok(s.restore(d.path())), ["tests/evil.php"]);
         assert!(!d.path().join("tests/evil.php").exists());
         assert_eq!(fs::read_to_string(d.path().join(".git/info/exclude")).unwrap(), "evil.php\n");
     }
@@ -266,7 +276,7 @@ mod tests {
         let s = take(d.path(), &ro(&["tests"]), false).unwrap();
         fs::write(d.path().join("tests/.gitignore"), "*\n").unwrap();
         fs::write(d.path().join("tests/x.php"), "x").unwrap();
-        assert_eq!(s.restore(d.path()).unwrap(), ["tests/.gitignore", "tests/x.php"]);
+        assert_eq!(ok(s.restore(d.path())), ["tests/.gitignore", "tests/x.php"]);
         assert!(!d.path().join("tests/.gitignore").exists() && !d.path().join("tests/x.php").exists());
     }
 
@@ -278,8 +288,24 @@ mod tests {
         let s = take(d.path(), &ro(&["tests"]), false).unwrap();
         fs::set_permissions(d.path().join("tests/a.php"), fs::Permissions::from_mode(0)).unwrap();
         fs::write(d.path().join("tests/b.php"), "X").unwrap();
-        assert_eq!(s.restore(d.path()).unwrap(), ["tests/a.php", "tests/b.php"]);
+        assert_eq!(ok(s.restore(d.path())), ["tests/a.php", "tests/b.php"]);
         assert_eq!(fs::read_to_string(d.path().join("tests/b.php")).unwrap(), "B");
+        assert_eq!(fs::read_to_string(d.path().join("tests/a.php")).unwrap(), "A");
+    }
+
+    #[test]
+    fn failed_restore_still_names_what_it_restored() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = repo();
+        let s = take(d.path(), &ro(&["tests"]), false).unwrap();
+        fs::create_dir_all(d.path().join("tests/sub")).unwrap();
+        fs::write(d.path().join("tests/sub/n.php"), "n").unwrap();
+        fs::set_permissions(d.path().join("tests/sub"), fs::Permissions::from_mode(0o555)).unwrap();
+        fs::write(d.path().join("tests/a.php"), "X").unwrap();
+        let (changed, err) = s.restore(d.path());
+        fs::set_permissions(d.path().join("tests/sub"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(changed, ["tests/a.php"]);
+        assert!(err.unwrap().to_string().contains("tests/sub/n.php"));
         assert_eq!(fs::read_to_string(d.path().join("tests/a.php")).unwrap(), "A");
     }
 }

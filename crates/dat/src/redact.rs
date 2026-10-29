@@ -53,8 +53,10 @@ impl LineRedactor {
 
     /// Redacted complete lines of what has arrived so far; the unfinished tail is kept.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        let held = self.partial.len();
         self.partial.extend_from_slice(chunk);
-        match self.partial.iter().rposition(|&b| b == b'\n') {
+        // Only the new bytes can hold a newline: a long unfinished line isn't rescanned per chunk.
+        match chunk.iter().rposition(|&b| b == b'\n').map(|i| held + i) {
             Some(i) => {
                 let rest = self.partial.split_off(i + 1);
                 let done = std::mem::replace(&mut self.partial, rest);

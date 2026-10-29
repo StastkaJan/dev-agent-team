@@ -705,8 +705,8 @@ pub type Sink =std::sync::Arc<dyn Fn(&str, Value) + Send + Sync>;
 
 /// Every kind this module sends a `Sink`. A worker's box events become laptop event rows, so
 /// the laptop takes only these from it (`remote::forward_box`).
-/// gates.rs sends `gate_started` and boxshell `box_exec` through the same sink.
-pub const SINK_KINDS: [&str; 6] = ["box_up", "box_failed", "box_waiting", "box_sweep_incomplete", "gate_started", "box_exec"];
+/// gates.rs sends `gate_started` and boxshell `box_exec`/`box_shell_closed` through the same sink.
+pub const SINK_KINDS: [&str; 7] = ["box_up", "box_failed", "box_waiting", "box_sweep_incomplete", "gate_started", "box_exec", "box_shell_closed"];
 
 #[cfg(test)]
 pub fn noop_sink() -> Sink {
@@ -859,7 +859,7 @@ fn lock_file(root: &Path, key: &str) -> Result<std::fs::File> {
     std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&p).with_context(|| p.display().to_string())
 }
 
-async fn lock_key(root: &Path, key: &str) -> Result<std::fs::File> {
+pub(crate) async fn lock_key(root: &Path, key: &str) -> Result<std::fs::File> {
     let f = lock_file(root, key)?;
     tokio::task::spawn_blocking(move || f.lock().map(|_| f)).await?.with_context(|| format!("box lock {key}"))
 }
@@ -1155,6 +1155,17 @@ pub async fn shell(t: &Target, service: Option<&str>, cmd: &str, timeout: Durati
     let secs = started.elapsed().as_secs_f64();
     settle_sweep(&t.root, &t.key, sweep(&t.key).await, &t.sink)?;
     Ok(ShellResult { exit: status.and_then(|s| s.code()), timed_out, secs })
+}
+
+/// Restarts compose service `svc` in the box, killing every process in it (box shell
+/// shutdown). The caller holds the key lock.
+pub async fn restart_service(t: &Target, svc: &str) -> Result<()> {
+    let mut stack = t.repo.stack.clone().context("repository has no stack")?;
+    stack.service = Some(svc.into());
+    let args = restart_args(&t.key, &stack).context("the box shell needs a compose stack")?;
+    let (ok, out) = docker_async(&args, Duration::from_secs(300)).await?;
+    anyhow::ensure!(ok, "restarting {svc} in {}: {}", box_name(&t.key), out.trim());
+    Ok(())
 }
 
 /// A gate's output as the agent sees it: scrubbed first (so a secret cut by the tail leaves no fragment), then tailed.
@@ -3022,6 +3033,18 @@ mod tests {
         assert_eq!((r.exit, r.timed_out), (Some(0), false));
         assert_eq!(out, b"hi\n");
         assert!(r.secs < 10.0, "{} s (call {took:?})", r.secs);
+    }
+
+    #[tokio::test]
+    async fn shell_restart_service_kills_leftovers() {
+        let Some((t, _tmp)) = shell_target("STK-S4").await else { return };
+        let r = shell(&t, None, "unset DAT_GATE; nohup sleep 300 >/dev/null 2>&1 &", Duration::from_secs(120), &mut |_| {}).await;
+        let restarted = match r { Ok(_) => restart_service(&t, "app").await, Err(e) => Err(e) };
+        let ps = exec(&t, "ps", "ps | grep '[s]leep 300'; true").await;
+        teardown(&t.root, &t.key).await.unwrap();
+        restarted.unwrap();
+        let ps = ps.unwrap();
+        assert!(!ps.output.contains("sleep 300"), "still running: {}", ps.output);
     }
 
     #[tokio::test]

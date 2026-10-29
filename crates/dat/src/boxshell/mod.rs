@@ -10,6 +10,7 @@ use crate::stack::{self, ShellResult, Sink, Target};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -57,17 +58,33 @@ struct Request {
     timeout: Option<u64>,
 }
 
+/// Restarts a compose service in the box: `stack::restart_service`, or a fake in tests.
+pub type Restarter = Arc<dyn Fn(Target, String) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send + Sync>;
+
+/// Extra time a call gets past its own timeout for output still on its way to the client; a
+/// client that has not taken it by then is treated as gone.
+const CALL_GRACE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+
 struct Ctx {
     job_id: String,
     target: Target,
-    spec: ShellSpec,
     run: Runner,
+    restart: Restarter,
+    /// The read-only paths at job start: every call and the shutdown restore against it, so a
+    /// background writer that outlives its call is still caught.
+    baseline: guard::Snapshot,
+    /// One call at a time, from its start through its restore. Lock order: this, then the key lock.
+    turn: tokio::sync::Mutex<()>,
+    /// Services that ran at least one call: shutdown restarts them.
+    services: Mutex<BTreeSet<String>>,
 }
 
-/// A job's socket. Dropping it stops accepting, cancels calls in flight and removes the socket.
+/// A job's socket. `shutdown` closes it; dropping it does the same in the background (best effort).
 pub struct Gateway {
     sock: PathBuf,
-    accept: tokio::task::JoinHandle<()>,
+    ctx: Arc<Ctx>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    accept: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Gateway {
@@ -76,34 +93,99 @@ impl Gateway {
             let mut on_out = c.on_out;
             stack::shell(&c.target, c.service.as_deref(), &c.command, c.timeout, &mut *on_out).await
         }));
-        Self::start_with(sock, job_id, target, spec, run).await
+        let restart: Restarter = Arc::new(|t: Target, svc: String| Box::pin(async move { stack::restart_service(&t, &svc).await }));
+        Self::start_with(sock, job_id, target, spec, run, restart).await
     }
 
-    pub async fn start_with(sock: &Path, job_id: String, target: Target, spec: ShellSpec, run: Runner) -> Result<Gateway> {
+    pub async fn start_with(sock: &Path, job_id: String, target: Target, spec: ShellSpec, run: Runner, restart: Restarter) -> Result<Gateway> {
         use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        let baseline = guard::take(&target.wt, &spec.readonly, spec.whole_ro).context("recording read-only paths")?;
         if std::fs::symlink_metadata(sock).is_ok_and(|m| m.file_type().is_socket()) {
             std::fs::remove_file(sock).with_context(|| format!("removing stale {}", sock.display()))?;
         }
         let listener = UnixListener::bind(sock).with_context(|| format!("binding {}", sock.display()))?;
         std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o600))?;
-        let ctx = Arc::new(Ctx { job_id, target, spec, run });
+        let ctx = Arc::new(Ctx { job_id, target, run, restart, baseline, turn: Default::default(), services: Default::default() });
+        let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+        let c = ctx.clone();
         let accept = tokio::spawn(async move {
-            // Dropped with this task (Gateway::drop): aborts every call in flight.
             let mut calls = tokio::task::JoinSet::new();
-            while let Ok((conn, _)) = listener.accept().await {
-                while calls.try_join_next().is_some() {}
-                calls.spawn(serve(conn, ctx.clone()));
+            loop {
+                tokio::select! {
+                    _ = &mut stopped => break,
+                    r = listener.accept() => match r {
+                        Ok((conn, _)) => {
+                            while calls.try_join_next().is_some() {}
+                            calls.spawn(serve(conn, c.clone()));
+                        }
+                        Err(e) => {
+                            eprintln!("box shell {}: accept: {e}", c.job_id);
+                            let _ = (&mut stopped).await;
+                            break;
+                        }
+                    },
+                }
             }
+            // Cancels the calls in flight: each drops its run future (stack::shell kills it).
+            calls.shutdown().await;
         });
-        Ok(Gateway { sock: sock.into(), accept })
+        Ok(Gateway { sock: sock.into(), ctx, stop: Some(stop), accept: Some(accept) })
+    }
+
+    /// Closes the socket and cancels calls in flight, restarts every service that ran a call
+    /// (killing whatever they left running, marked or not), then restores the read-only paths
+    /// to the job's start. Returns the paths it reverted. Call before the job's changes are used.
+    pub async fn shutdown(mut self) -> Result<Vec<String>> {
+        if let Some(accept) = self.stop_accepting() { let _ = accept.await; }
+        close(&self.ctx).await
+    }
+
+    /// `None` once already stopped.
+    fn stop_accepting(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        let _ = std::fs::remove_file(&self.sock);
+        if let Some(s) = self.stop.take() { let _ = s.send(()); }
+        self.accept.take()
     }
 }
 
 impl Drop for Gateway {
     fn drop(&mut self) {
-        self.accept.abort();
-        let _ = std::fs::remove_file(&self.sock);
+        let Some(accept) = self.stop_accepting() else { return };
+        let ctx = self.ctx.clone();
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => {
+                // ponytail: lost if the runtime is shutting down; callers should use `shutdown`.
+                rt.spawn(async move {
+                    let _ = accept.await;
+                    if let Err(e) = close(&ctx).await { eprintln!("box shell {}: {e:#}", ctx.job_id); }
+                });
+            }
+            Err(_) => {
+                if let (_, Some(e)) = ctx.baseline.restore(&ctx.target.wt) { eprintln!("box shell {}: {e:#}", ctx.job_id); }
+            }
+        }
     }
+}
+
+async fn close(ctx: &Ctx) -> Result<Vec<String>> {
+    let _turn = ctx.turn.lock().await;
+    let t = &ctx.target;
+    let lock = stack::lock_key(&t.root, &t.key).await;
+    let services: Vec<String> = ctx.services.lock().unwrap().iter().cloned().collect();
+    let (mut restarted, mut errs) = (vec![], vec![]);
+    if let Err(e) = &lock { errs.push(format!("box lock: {e:#}")); }
+    for svc in services {
+        match (ctx.restart)(t.clone(), svc.clone()).await {
+            Ok(()) => restarted.push(svc),
+            Err(e) => errs.push(format!("{e:#}")),
+        }
+    }
+    let (reverted, err) = ctx.baseline.restore(&t.wt);
+    drop(lock);
+    if let Some(e) = err { errs.push(format!("restoring read-only paths: {e:#}")); }
+    (t.sink)("box_shell_closed", json!({"job_id": ctx.job_id, "reverted": reverted, "restarted": restarted}));
+    anyhow::ensure!(errs.is_empty(), "closing the box shell: {}", errs.join("; "));
+    Ok(reverted)
 }
 
 fn line(v: Value) -> String {
@@ -152,23 +234,6 @@ impl Out {
     }
 }
 
-/// Restores the write limits when a call ends any way other than `finish` (the gateway dropped).
-struct Restore(Option<guard::Snapshot>, PathBuf);
-
-impl Restore {
-    fn finish(mut self) -> Result<Vec<String>> {
-        self.0.take().unwrap().restore(&self.1)
-    }
-}
-
-impl Drop for Restore {
-    fn drop(&mut self) {
-        if let Some(Err(e)) = self.0.take().map(|s| s.restore(&self.1)) {
-            eprintln!("box shell: restoring read-only paths in {}: {e:#}", self.1.display());
-        }
-    }
-}
-
 /// The target's sink, plus box progress as `[dat]` lines to the client.
 fn progress_sink(orig: Sink, tx: UnboundedSender<String>, secrets: Vec<String>) -> Sink {
     Arc::new(move |kind: &str, data: Value| {
@@ -209,6 +274,10 @@ impl Done {
     }
 }
 
+fn add_error(d: &mut Done, e: String) {
+    d.error = Some(match d.error.take() { Some(prev) => format!("{prev}; {e}"), None => e });
+}
+
 async fn serve(conn: UnixStream, ctx: Arc<Ctx>) {
     let (rd, mut wr) = conn.into_split();
     let mut rd = BufReader::new(rd);
@@ -216,19 +285,18 @@ async fn serve(conn: UnixStream, ctx: Arc<Ctx>) {
         Ok(r) => r,
         Err(e) => { let _ = wr.write_all(Done { error: Some(e), ..Done::default() }.line().as_bytes()).await; return; }
     };
+    // Queued calls wait here, before anything is recorded or run.
+    let _turn = ctx.turn.lock().await;
     let started = Instant::now();
     let t = &ctx.target;
     let (tx, mut rx) = unbounded_channel::<String>();
     let mut d = Done::default();
     let (mut secrets_, mut output_bytes, mut gone) = (vec![], 0, false);
-    let prepared = t.repo.stack.as_ref().context("repository has no stack")
-        .and_then(|s| stack::box_files(t, s)).map(|f| secrets(&f))
-        .and_then(|s| Ok((guard::take(&t.wt, &ctx.spec.readonly, ctx.spec.whole_ro).context("write limits")?, s)));
-    match prepared {
+    let found = t.repo.stack.as_ref().context("repository has no stack").and_then(|s| stack::box_files(t, s)).map(|f| secrets(&f));
+    match found {
         Err(e) => d.error = Some(format!("{e:#}")),
-        Ok((snap, s)) => {
+        Ok(s) => {
             secrets_ = s;
-            let restore = Restore(Some(snap), t.wt.clone());
             let out = Arc::new(Mutex::new(Out { red: LineRedactor::new(secrets_.clone()), tx: tx.clone(), bytes: 0, held: 0, sent: 0, cut: false }));
             let o = out.clone();
             let call = ShellCall {
@@ -238,8 +306,13 @@ async fn serve(conn: UnixStream, ctx: Arc<Ctx>) {
                 timeout: Duration::from_secs(req.timeout.map_or(DEFAULT_TIMEOUT.as_secs(), |s| s.clamp(1, MAX_TIMEOUT.as_secs()))),
                 on_out: Box::new(move |b| o.lock().unwrap().push(b)),
             };
-            let res = {
-                // Dropping `run` (disconnect, Gateway::drop) cancels the call: stack::shell kills it.
+            if let Some(svc) = req.service.clone().or_else(|| t.repo.stack.as_ref().and_then(|s| s.service.clone())) {
+                ctx.services.lock().unwrap().insert(svc);
+            }
+            let limit = call.timeout + CALL_GRACE;
+            // `None`: the client went away or stopped reading. Dropping `run` cancels the call
+            // (stack::shell kills it, then sweeps, then frees the key lock).
+            let res = tokio::time::timeout(limit, async {
                 let mut run = (ctx.run)(call);
                 let mut probe = [0u8; 256];
                 loop {
@@ -249,20 +322,20 @@ async fn serve(conn: UnixStream, ctx: Arc<Ctx>) {
                         r = &mut run => break Some(r),
                     }
                 }
-            };
-            let mut o = out.lock().unwrap();
-            o.finish();
-            output_bytes = o.bytes;
-            drop(o);
+            }).await.unwrap_or(None);
+            output_bytes = { let mut o = out.lock().unwrap(); o.finish(); o.bytes };
             match res {
-                None => { gone = true; d.error = Some("client disconnected".into()); }
+                None => { gone = true; d.error = Some("cancelled: the client disconnected or stopped reading".into()); }
                 Some(Ok(r)) => { d.exit = r.exit; d.timed_out = r.timed_out; d.secs = r.secs; }
                 Some(Err(e)) => d.error = Some(format!("{e:#}")),
             }
-            match restore.finish() {
-                Ok(p) => d.reverted = p,
-                Err(e) => d.error = Some([d.error.take(), Some(format!("restoring read-only paths: {e:#}"))].into_iter().flatten().collect::<Vec<_>>().join("; ")),
-            }
+            // A cancelled call frees the key lock only once it is killed: restore after that.
+            let lock = stack::lock_key(&t.root, &t.key).await;
+            if let Err(e) = &lock { add_error(&mut d, format!("box lock: {e:#}")); }
+            let (reverted, err) = ctx.baseline.restore(&t.wt);
+            drop(lock);
+            d.reverted = reverted;
+            if let Some(e) = err { add_error(&mut d, format!("restoring read-only paths: {e:#}")); }
         }
     }
     if d.secs == 0.0 { d.secs = started.elapsed().as_secs_f64(); }
@@ -316,7 +389,8 @@ mod tests {
         let sink: Sink = Arc::new(move |k: &str, v: Value| ev.lock().unwrap().push((k.into(), v)));
         let repo: crate::profile::Repo = serde_yaml::from_str(&format!(
             "vcs: local\nsource: {}\nstack: {{compose: c.yml, service: app{stack_extra}}}", wt.display())).unwrap();
-        let t = Target { root: wt.into(), key: "BS-1".into(), repo_name: "r".into(), repo, wt: wt.into(), base_sha: None,
+        // Key lock files go under .git, out of the worktree's listings.
+        let t = Target { root: wt.join(".git"), key: "BS-1".into(), repo_name: "r".into(), repo, wt: wt.into(), base_sha: None,
             boxes: Default::default(), managed: false, sink, shipped: None };
         (t, events)
     }
@@ -333,12 +407,14 @@ mod tests {
 
     fn runner(f: impl Fn(ShellCall) -> RunFut + Send + Sync + 'static) -> Runner { Arc::new(f) }
 
+    fn no_restart() -> Restarter { Arc::new(|_, _| Box::pin(async { Ok(()) })) }
+
     async fn start(wt: &Path, stack_extra: &str, ro: &[&str], run: Runner) -> (Gateway, PathBuf, Events, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("box.sock");
         let (t, events) = target(wt, stack_extra);
         let s = spec(&t, ro);
-        let gw = Gateway::start_with(&sock, "job-1".into(), t, s, run).await.unwrap();
+        let gw = Gateway::start_with(&sock, "job-1".into(), t, s, run, no_restart()).await.unwrap();
         (gw, sock, events, dir)
     }
 
@@ -596,14 +672,121 @@ mod tests {
         std::fs::write(&sock, "").unwrap();
         let (t, _ev) = target(wt.path(), "");
         let s = spec(&t, &[]);
-        assert!(Gateway::start_with(&sock, "j".into(), t.clone(), s.clone(), runner(|_| Box::pin(async { ok(0) }))).await.is_err(),
+        assert!(Gateway::start_with(&sock, "j".into(), t.clone(), s.clone(), runner(|_| Box::pin(async { ok(0) })), no_restart()).await.is_err(),
             "a non-socket file is not ours to remove");
         std::fs::remove_file(&sock).unwrap();
         // A stale socket from a previous run is replaced.
         drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
-        let gw = Gateway::start_with(&sock, "j".into(), t, s, runner(|_| Box::pin(async { ok(0) }))).await.unwrap();
+        let gw = Gateway::start_with(&sock, "j".into(), t, s, runner(|_| Box::pin(async { ok(0) })), no_restart()).await.unwrap();
         assert_eq!(std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777, 0o600);
         drop(gw);
         assert!(!sock.exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn overlapping_calls_keep_the_original() {
+        let wt = repo();
+        let run = runner(|c| Box::pin(async move {
+            if c.command == "A" {
+                std::fs::write(c.target.wt.join("tests/a.php"), "hacked").unwrap();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            ok(0)
+        }));
+        let (_gw, sock, _ev, _d) = start(wt.path(), "", &["tests"], run).await;
+        let b = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            call(&sock, json!({"command": "B"})).await
+        };
+        let (a, _b) = tokio::join!(call(&sock, json!({"command": "A"})), b);
+        assert_eq!(a.last().unwrap()["reverted"], json!(["tests/a.php"]));
+        assert_eq!(std::fs::read_to_string(wt.path().join("tests/a.php")).unwrap(), "A");
+    }
+
+    #[tokio::test]
+    async fn delayed_writer_is_reverted_by_the_next_call() {
+        let wt = repo();
+        let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let run = runner(move |c| {
+            if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                let f = c.target.wt.join("tests/a.php");
+                std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(300)); std::fs::write(f, "late").unwrap(); });
+            }
+            Box::pin(async { ok(0) })
+        });
+        let (_gw, sock, _ev, _d) = start(wt.path(), "", &["tests"], run).await;
+        assert_eq!(call(&sock, json!({"command": "(sleep 0.3; echo late > tests/a.php) &"})).await.last().unwrap()["reverted"], json!([]));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(call(&sock, json!({"command": "true"})).await.last().unwrap()["reverted"], json!(["tests/a.php"]));
+        assert_eq!(std::fs::read_to_string(wt.path().join("tests/a.php")).unwrap(), "A");
+    }
+
+    #[tokio::test]
+    async fn shutdown_restores_and_restarts() {
+        let wt = repo();
+        let restarted = Arc::new(Mutex::new(vec![]));
+        let r = restarted.clone();
+        let restart: Restarter = Arc::new(move |_, svc| { r.lock().unwrap().push(svc); Box::pin(async { Ok(()) }) });
+        let run = runner(|c| {
+            let f = c.target.wt.join("tests/a.php");
+            std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(200)); std::fs::write(f, "late").unwrap(); });
+            Box::pin(async { ok(0) })
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("box.sock");
+        let (t, events) = target(wt.path(), "");
+        let s = spec(&t, &["tests"]);
+        let gw = Gateway::start_with(&sock, "job-1".into(), t, s, run, restart).await.unwrap();
+        for svc in [Value::Null, json!("db"), json!("app")] { call(&sock, json!({"command": "x", "service": svc})).await; }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(gw.shutdown().await.unwrap(), ["tests/a.php"]);
+        assert_eq!(std::fs::read_to_string(wt.path().join("tests/a.php")).unwrap(), "A");
+        assert_eq!(*restarted.lock().unwrap(), ["app", "db"]);
+        assert!(!sock.exists());
+        let closed: Vec<Value> = events.lock().unwrap().iter().filter(|(k, _)| k == "box_shell_closed").map(|(_, v)| v.clone()).collect();
+        assert_eq!(closed, [json!({"job_id": "job-1", "reverted": ["tests/a.php"], "restarted": ["app", "db"]})]);
+    }
+
+    #[tokio::test]
+    async fn client_that_stops_reading_is_cancelled() {
+        let wt = repo();
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let d = dropped.clone();
+        let run = runner(move |mut c| { let d = d.clone(); Box::pin(async move {
+            let _f = Flag(d);
+            for _ in 0..2048 { (c.on_out)(&[b'y'; 1024]); }
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            ok(0)
+        }) });
+        let (_gw, sock, events, _d) = start(wt.path(), "", &[], run).await;
+        let conn = UnixStream::connect(&sock).await.unwrap();
+        let (_r, mut w) = conn.into_split();
+        w.write_all(b"{\"command\":\"yes\",\"timeout\":1}\n").await.unwrap();
+        let t0 = Instant::now();
+        while !dropped.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(t0.elapsed() < Duration::from_secs(5), "a client that doesn't read holds the call");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(box_exec(&events).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_restore_still_reports_what_it_reverted() {
+        use std::os::unix::fs::PermissionsExt;
+        let wt = repo();
+        let run = runner(|c| Box::pin(async move {
+            let w = &c.target.wt;
+            std::fs::create_dir_all(w.join("tests/sub")).unwrap();
+            std::fs::write(w.join("tests/sub/n.php"), "n").unwrap();
+            std::fs::set_permissions(w.join("tests/sub"), std::fs::Permissions::from_mode(0o555)).unwrap();
+            std::fs::write(w.join("tests/a.php"), "X").unwrap();
+            ok(0)
+        }));
+        let (_gw, sock, _ev, _d) = start(wt.path(), "", &["tests"], run).await;
+        let last = call(&sock, json!({"command": "x"})).await.pop().unwrap();
+        std::fs::set_permissions(wt.path().join("tests/sub"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(last["reverted"], json!(["tests/a.php"]));
+        assert!(last["error"].as_str().unwrap().contains("tests/sub/n.php"), "{last}");
     }
 }
