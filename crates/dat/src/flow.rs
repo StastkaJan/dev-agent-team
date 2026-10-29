@@ -1159,7 +1159,7 @@ impl App {
         let files = match (&ctx.worker, &repo.stack) {
             (Some(_), Some(st)) if !st.files.is_empty() => {
                 let source = repo.source_path().context("`files:` need the repository's `source` checkout")?;
-                crate::stack::resolve_source_files(&source, &st.files)?.into_iter()
+                crate::stack::resolve_source_files(&source, &st.patterns())?.into_iter()
                     // The mode shipped is `read_for_shipping`'s, which reads each file once.
                     .map(|(src, rel)| Ok(ShippedFile { size: std::fs::metadata(&src)?.len(), mode: 0, rel, src }))
                     .collect::<Result<Vec<_>>>()?

@@ -33,7 +33,7 @@ if block:
 if "stack" not in entry:
     sys.exit(f"{repo} has no `stack:` in {path}: pass a block.yaml")
 print(entry.get("source", ""))
-print(*entry["stack"].get("files", []), sep="\n")
+print(*(f["path"] if isinstance(f, dict) else f for f in entry["stack"].get("files", [])), sep="\n")
 EOF
 )
 

@@ -1109,8 +1109,8 @@ fn box_files(t: &Target, stack: &Stack) -> Result<Vec<(PathBuf, String)>> {
             check_branch_ignores(&t.wt, &staged.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>())?;
             Ok(staged)
         }
-        (None, Some(src)) => resolve_files(&src, &t.wt, &stack.files),
-        (None, None) if stack.files.is_empty() => Ok(vec![]),
+        (None, Some(src)) => resolve_files(&src, &t.wt, &stack.patterns()),
+        (None, None) if stack.patterns().is_empty() => Ok(vec![]),
         (None, None) => bail!("`files:` needs the repository's `source` checkout"),
     }
 }

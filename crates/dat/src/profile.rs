@@ -134,7 +134,10 @@ pub struct Stack {
     pub preload_images: Vec<PreloadImage>,
     /// Gitignored files from the source checkout, mounted read-only into the box only.
     #[serde(default)]
-    pub files: Vec<String>,
+    pub files: Vec<FileEntry>,
+    /// Agents run shell commands in the box through a per-job socket (needs `compose`).
+    #[serde(default)]
+    pub agent_shell: bool,
     /// Shell run in the box as box root before `compose up`.
     pub prepare: Option<String>,
     #[serde(default = "box_memory")]
@@ -154,6 +157,44 @@ pub struct Stack {
     /// bind-mounted from the repo's box cache volume.
     #[serde(default)]
     pub cache: BTreeMap<String, Vec<String>>,
+}
+
+/// A `stack.files` entry: a git-ignored pattern from the checkout, or one file from outside it
+/// (`from`, `~` expanded) mounted at `path`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum FileEntry {
+    Pattern(String),
+    Mapped { path: String, from: String },
+}
+
+impl Stack {
+    /// Every entry's repo-relative path or glob.
+    pub fn patterns(&self) -> Vec<String> {
+        self.files.iter().map(|f| match f { FileEntry::Pattern(p) | FileEntry::Mapped { path: p, .. } => p.clone() }).collect()
+    }
+
+    /// The `{path, from}` entries, `from` with a leading `~` expanded.
+    pub fn mapped(&self) -> Vec<(String, PathBuf)> {
+        let home = std::env::var("HOME").unwrap_or_default();
+        self.files.iter().filter_map(|f| match f {
+            FileEntry::Mapped { path, from } => Some((path.clone(), match from.strip_prefix("~/") {
+                Some(rest) => Path::new(&home).join(rest),
+                None if from == "~" => PathBuf::from(&home),
+                None => PathBuf::from(from),
+            })),
+            FileEntry::Pattern(_) => None,
+        }).collect()
+    }
+}
+
+/// A `files: {from}` source must be a regular file only its owner can touch.
+pub fn check_from_file(p: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let m = std::fs::metadata(p).with_context(|| format!("files `from` {}", p.display()))?;
+    anyhow::ensure!(m.is_file(), "files `from` {} must be a regular file", p.display());
+    anyhow::ensure!(m.permissions().mode() & 0o177 == 0, "files `from` {} must have mode 0600 or 0400", p.display());
+    Ok(())
 }
 
 /// `stack.network`. `proxy`: through dat-proxy, allowlisted hosts only (registries plus the
@@ -447,8 +488,12 @@ impl Repo {
         parse_bytes(&s.memory).context("`memory`")?;
         anyhow::ensure!(s.cpus > 0.0 && s.max_boxes > 0, "`cpus` and `max_boxes` must be positive");
         let relative = |p: &str| !p.is_empty() && !p.starts_with('/') && !p.split('/').any(|c| c == "..");
-        anyhow::ensure!(s.files.iter().all(|f| relative(f)), "`files` must be relative paths inside the repository");
-        if let Some(f) = s.files.iter().find(|f| f.starts_with(':')) {
+        let patterns = s.patterns();
+        anyhow::ensure!(patterns.iter().all(|f| relative(f)), "`files` must be relative paths inside the repository");
+        if let Some(f) = s.files.iter().find_map(|f| match f { FileEntry::Mapped { path, .. } if path.contains(['*', '?', '[']) => Some(path), _ => None }) {
+            anyhow::bail!("`files`: {f:?} maps a single file; no globs in `path` of a `from` entry");
+        }
+        if let Some(f) = patterns.iter().find(|f| f.starts_with(':')) {
             anyhow::bail!("`files`: {f:?} is a magic git pathspec; list file paths or globs");
         }
         anyhow::ensure!(
@@ -459,6 +504,7 @@ impl Repo {
             "`preload_images` contexts must be relative paths inside the repository"
         );
         anyhow::ensure!(s.cache.is_empty() || s.compose.is_some(), "`cache` needs `compose`");
+        anyhow::ensure!(!s.agent_shell || s.compose.is_some(), "agent_shell needs `compose`");
         let absolute = |p: &str| p.starts_with('/') && p != "/" && !p.split('/').any(|c| c == "..") && !p.contains([':', '"', '\\']);
         anyhow::ensure!(s.cache.values().flatten().all(|p| absolute(p)), "`cache` paths must be absolute container paths");
         Ok(())
@@ -888,6 +934,50 @@ mod tests {
         assert!(Boxes { memory_budget: Some("16g".into()), max: 1 }.check().is_ok());
         assert!(Boxes { memory_budget: Some("lots".into()), max: 2 }.check().is_err());
         assert!(Boxes { memory_budget: None, max: 0 }.check().unwrap_err().to_string().contains("at least 1"));
+    }
+
+    fn stack_repo(extra: &str) -> Repo {
+        serde_yaml::from_str(&format!("vcs: gitlab\nstack:\n  service: app\n{extra}")).unwrap()
+    }
+
+    #[test]
+    fn stack_files_take_path_from_entries() {
+        let r = stack_repo("  compose: c.yml\n  files: [.env.local, {path: .env.box, from: ~/x}]\n");
+        r.check_stack().unwrap();
+        let s = r.stack.unwrap();
+        assert_eq!(s.patterns(), [".env.local", ".env.box"]);
+        let m = s.mapped();
+        assert_eq!(m.len(), 1);
+        assert!(m[0].1.starts_with(std::env::var("HOME").unwrap()));
+    }
+
+    #[test]
+    fn agent_shell_needs_compose() {
+        let e = stack_repo("  dockerfile: D\n  agent_shell: true\n").check_stack().unwrap_err().to_string();
+        assert!(e.contains("agent_shell needs `compose`"), "{e}");
+        stack_repo("  compose: c.yml\n  agent_shell: true\n").check_stack().unwrap();
+    }
+
+    #[test]
+    fn mapped_path_has_no_glob() {
+        let e = stack_repo("  compose: c.yml\n  files: [{path: 'a/*.env', from: x}]\n").check_stack().unwrap_err().to_string();
+        assert!(e.contains("no globs"), "{e}");
+    }
+
+    #[test]
+    fn from_file_must_be_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("s");
+        std::fs::write(&f, "x").unwrap();
+        let mode = |m| std::fs::set_permissions(&f, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o644);
+        assert!(check_from_file(&f).unwrap_err().to_string().contains("mode 0600 or 0400"));
+        mode(0o600);
+        check_from_file(&f).unwrap();
+        mode(0o400);
+        check_from_file(&f).unwrap();
+        assert!(check_from_file(d.path()).is_err());
     }
 
     #[test]
