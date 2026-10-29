@@ -869,6 +869,23 @@ pub fn revision(root: &Path) -> Result<u64> {
     Ok(hasher.finish())
 }
 
+/// The `agent_shell` rows of `dat doctor` for one repo: a warning listing what agents can read
+/// and a failure per `from` file that is missing or open to others.
+fn agent_shell_rows(name: &str, stack: &profile::Stack) -> Vec<Value> {
+    if !stack.agent_shell { return Vec::new(); }
+    let label = format!("Agent shell ({name})");
+    let mut rows = vec![json!({"name": label, "ok": true, "warn": true, "detail": format!(
+        "agents can read: {}; put only dev values and scoped tokens there (or use `{{path, from}}`)",
+        if stack.files.is_empty() { "no `files:`".to_string() } else { stack.patterns().join(", ") })})];
+    for (path, from) in stack.mapped() {
+        if let Err(e) = profile::check_from_file(&from) {
+            rows.push(json!({"name": format!("Box file {path} ({name})"), "ok": false, "detail": format!(
+                "{e:#}; fix: chmod 600 {}", from.display())}));
+        }
+    }
+    rows
+}
+
 /// Can this repo's box ever be admitted under the worker's box memory budget?
 fn box_memory_check(stack: &profile::Stack, budget: u64, profile: &str) -> Result<(bool, String)> {
     let memory = profile::parse_bytes(&stack.memory)?;
@@ -972,6 +989,7 @@ pub fn doctor(root: &Path) -> Result<Vec<Value>> {
         for (name, r) in &box_repos {
             let (fits, detail) = box_memory_check(r.stack.as_ref().unwrap(), budget, &p.name)?;
             out.push(if fits { ok(&format!("Box memory ({name})"), detail) } else { fail(&format!("Box memory ({name})"), detail) });
+            out.extend(agent_shell_rows(name, r.stack.as_ref().unwrap()));
             for e in &r.stack.as_ref().unwrap().preload_images {
                 let label = format!("Box image {} ({name})", e.image());
                 out.push(if !docker { fail(&label, "needs Docker".into()) }
@@ -1323,6 +1341,29 @@ mod tests {
         let (fits, detail) = box_memory_check(&stack, 8 << 30, "e2e").unwrap();
         assert!(!fits);
         assert!(detail.contains("config/local/e2e/profile.yaml") && detail.contains("lower stack.memory"), "{detail}");
+    }
+
+    #[test]
+    fn agent_shell_warns_what_agents_can_read_and_checks_from_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let from = d.path().join("box.env.local");
+        std::fs::write(&from, "X=1\n").unwrap();
+        let stack = |yaml: &str| serde_yaml::from_str::<profile::Repo>(yaml).unwrap().stack.unwrap();
+        let yaml = format!("vcs: local\nstack: {{compose: c.yml, service: app, agent_shell: true, files: [{{path: .env.local, from: {}}}, \"a/*.neon\"]}}", from.display());
+        let s = stack(&yaml);
+        std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let rows = agent_shell_rows("aym", &s);
+        let w = rows.iter().find(|r| r["warn"] == true).expect("warn row");
+        assert_eq!(w["name"], "Agent shell (aym)");
+        let detail = w["detail"].as_str().unwrap();
+        assert!(detail.contains("agents can read") && detail.contains(".env.local") && detail.contains("a/*.neon"), "{detail}");
+        let f = rows.iter().find(|r| r["ok"] == false).expect("FIX row");
+        assert!(f["detail"].as_str().unwrap().contains("mode 0600 or 0400"), "{f}");
+        std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(agent_shell_rows("aym", &s).iter().all(|r| r["ok"] == true));
+        let off = stack("vcs: local\nstack: {compose: c.yml, service: app, files: [.env.local]}");
+        assert!(agent_shell_rows("aym", &off).is_empty());
     }
 
     fn fixture() -> tempfile::TempDir {

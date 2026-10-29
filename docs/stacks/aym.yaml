@@ -18,7 +18,14 @@ stack:
     - ssp-app      # build both as aym's README says
     - ssp-assets
     - {image: ssp-rabbit, context: _docker/rabbit}
-  files: [.env.local, "backend/src/**/config.local.neon", _docker/app/injector.sh, _docker/assets/injector.sh]
+  # agents run shell commands in the box (`dat-box`); they can read every file below, so
+  # .env.local comes from a box-only copy (mode 0600) holding a read-only deploy token
+  agent_shell: true
+  files:
+    - {path: .env.local, from: ~/.config/dat/aym/box.env.local}
+    - "backend/src/**/config.local.neon"
+    - _docker/app/injector.sh
+    - _docker/assets/injector.sh
   # composer's download cache, kept between runs in the box cache volume
   cache: {app: [/root/.cache/composer]}
   prepare: |

@@ -298,6 +298,57 @@ aym:
   A host that is only on a private network (an internal registry on a VPN) can't be
   reached from a box in either mode.
 
+### Agent shell (`agent_shell`)
+
+Normally agents only see their gates' results after a job. With `agent_shell: true` (needs
+`compose`) the agents that have the `Bash` tool and an egress allowlist (not the pentester,
+which has none) can run commands in their run's stack while they work, with `dat-box`:
+
+```
+dat-box [--service <svc>] [--timeout <secs>] -- '<shell command>'
+```
+
+- The command is **one quoted argument**. It runs as `sh -c` through `compose exec` in the
+  service (default `stack.service`, with its `workdir` and `user`) and streams its output;
+  the exit code is the command's (124 timed out, 125 a dat error).
+- The default `--timeout` is 480 s and the most is 1680 s. That leaves 120 s under the agent's own
+  Bash limits, which dat raises to 600000 / 1800000 ms for these jobs.
+- The first call of a run starts the box (images, `compose up`), which can take minutes; the
+  client shows the box progress while it waits. Calls of a run go one at a time, together
+  with the gates.
+- The agent's role keeps its write limits. After every call, files under the role's
+  read-only paths (`{tests}` for the implementer, `{src}` for the test author, the whole
+  tree except the writable paths for `mode: ro` roles) that were changed, created or deleted
+  are put back, and the client says which. Git-ignored files are not checked. Known limit:
+  a repository that already sits nested under a read-only path is not checked inside.
+- When the job ends the services the agent touched are restarted, so a half-finished
+  experiment doesn't leak into the next gate.
+- Each call shows in the run timeline (`$ command in service: exit N (Ns)`, with
+  `reverted: …`), and the job end as `box shell closed`. Events carry the command
+  (redacted, 500 characters), never the output.
+
+**Secrets.** `agent_shell` makes every file in `files:` readable by agents, and by any code
+they write; with `network: open` that code can send them to any public host. Put only dev
+values and scoped tokens there. Two helps:
+
+- A `files:` entry can be `{path: .env.local, from: ~/.config/dat/aym/box.env.local}`: the
+  box mounts the file `from` (on this machine, a regular file, mode 0600 or 0400) at `path`
+  instead of the checkout's one. Make it a copy of `.env.local` holding only box-safe
+  values, e.g. a read-only deploy token instead of your personal one. `path` must be
+  git-ignored and has no globs. `dat doctor` and box start refuse a `from` with other modes.
+- Before output reaches an agent (shell output and gate failures) dat replaces secret-looking
+  values of the `files:` with `[redacted]`: values of `KEY=VALUE`, `key: value` and
+  `"key": "value"` lines, at least 8 characters and not a number, boolean or path. JSON
+  strings are decoded first. This catches stack traces and config dumps, not deliberate
+  encoding; PHP `json_encode` output with escaped slashes (`\/`) is not matched.
+
+`dat doctor` prints a `warn` per `agent_shell` repo listing the files agents can read.
+
+On a worker, the box shell runs in the worker daemon next to the agent container; a job's
+`files:` (including `from` files) are shipped before it starts, so edits made during a job
+apply from the next one. The socket lives under `data/jobs/<id>.box` (`data/b/<hex>` when
+that path would be too long) and goes away with the job.
+
 ### One-time worker setup
 
 1. Docker 28 or newer (isolated network gateways), and [Sysbox](https://github.com/nestybox/sysbox) (runtime
@@ -330,7 +381,7 @@ aym:
    - `compose`, `service` (where tests run) and `workdir` from the project's compose file;
    - `preload_images`: every image the compose file uses that is built locally, not pulled;
      give one a `context` when the branch may change its Dockerfile;
-   - `files`: the git-ignored files the stack needs;
+   - `files`: the git-ignored files the stack needs (`{path, from}` for a box-only copy);
    - `prepare`: anything the compose file expects to exist already, such as external networks;
    - `network: open` only if its tools ignore `HTTPS_PROXY` (see the trade-off above);
    - `commands`: `test` (and `setup`, `lint`, ...) as run inside `service`.
