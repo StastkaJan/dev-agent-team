@@ -4,24 +4,41 @@ use std::path::PathBuf;
 
 const MARK: &str = "[redacted]";
 
-/// Secret values found in the source files: `KEY=VALUE`, `key: value` and `"key": "value"`
-/// lines. Short, numeric, boolean, path-like and local-host values are not secrets.
-/// Unreadable files are skipped. Longest first, deduplicated.
+/// Secret values found in the source files: every string of a JSON file (decoded, at any
+/// depth); in other files `KEY=VALUE`, `key: value` and `"key": "value"` lines. Short,
+/// numeric, boolean, path-like and local-host values are not secrets. Unreadable files are
+/// skipped. Longest first, deduplicated.
 pub fn secrets(files: &[(PathBuf, String)]) -> Vec<String> {
     let mut out: Vec<String> = vec![];
+    let mut add = |v: &str| if keep(v) && !out.iter().any(|s| s == v) { out.push(v.to_string()) };
     for (src, _) in files {
         let Ok(bytes) = std::fs::read(src) else { continue };
+        if let Ok(v @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) = serde_json::from_slice(&bytes) {
+            json_strings(&v, &mut add);
+            continue;
+        }
         for line in String::from_utf8_lossy(&bytes).lines() {
             let Some(i) = line.find(['=', ':']) else { continue };
             let v = line[i + 1..].trim().trim_end_matches(',').trim();
-            let v = v.trim_matches(|c| c == '"' || c == '\'');
-            if keep(v) && !out.iter().any(|s| s == v) {
-                out.push(v.to_string());
-            }
+            add(v.trim_matches(|c| c == '"' || c == '\''));
         }
     }
     out.sort_by_key(|s| std::cmp::Reverse(s.len()));
     out
+}
+
+fn json_strings(v: &serde_json::Value, add: &mut impl FnMut(&str)) {
+    match v {
+        serde_json::Value::String(s) => {
+            add(s);
+            // Also as a JSON dump of it would print it, escapes and all.
+            let enc = serde_json::Value::String(s.clone()).to_string();
+            add(&enc[1..enc.len() - 1]);
+        }
+        serde_json::Value::Array(a) => a.iter().for_each(|v| json_strings(v, add)),
+        serde_json::Value::Object(o) => o.values().for_each(|v| json_strings(v, add)),
+        _ => {}
+    }
 }
 
 fn keep(v: &str) -> bool {
@@ -97,6 +114,24 @@ mod tests {
         let got = secrets(&files);
         assert_eq!(got, ["glpat-abcdefgh12345", "s3cr3t-value", "k-123456789"]);
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn collects_decoded_json_strings() {
+        let d = tempfile::tempdir().unwrap();
+        let f = |n: &str, c: &str| {
+            std::fs::write(d.path().join(n), c).unwrap();
+            (d.path().join(n), n.to_string())
+        };
+        let one = f("one.json", r#"{"apiKey":"glpat-abcdefghijklmnopqrstuvwxyz1234567890"}"#);
+        assert_eq!(secrets(&[one]), ["glpat-abcdefghijklmnopqrstuvwxyz1234567890"]);
+        let many = f("many.json", r#"{"user":"deploy-bot-1","db":{"password":"p4ss-w0rd-xyz","port":5432},"keys":["k-aaaaaaaaaa"],"debug":true}"#);
+        assert_eq!(secrets(&[many]), ["p4ss-w0rd-xyz", "k-aaaaaaaaaa", "deploy-bot-1"]);
+        let esc = f("esc.json", r#"{"token":"ab\"cd\\ef\u0041gh"}"#);
+        let got = secrets(&[esc]);
+        assert_eq!(got, [r#"ab\"cd\\efAgh"#, r#"ab"cd\efAgh"#]);
+        assert_eq!(redact(r#"value ab"cd\efAgh end"#, &got), "value [redacted] end");
+        assert_eq!(redact(r#"{"token":"ab\"cd\\efAgh"}"#, &got), r#"{"token":"[redacted]"}"#);
     }
 
     #[test]
