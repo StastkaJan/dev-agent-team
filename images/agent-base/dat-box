@@ -43,44 +43,51 @@ timeout = Math.min(timeout === null ? DEFAULT_TIMEOUT : timeout, max);
 
 const sock = process.env.DAT_BOX_SOCK || '/run/dat/box.sock';
 const c = net.createConnection(sock);
+let buf = '', ended = false;
+
+// Ends the call; node exits once stdout and stderr have drained (process.exit would drop what
+// a slow reader hasn't taken yet).
+function end(code) {
+  ended = true;
+  process.exitCode = code;
+  c.destroy();
+}
+
 c.on('error', (e) => {
-  if (!final) {
+  if (!ended) {
     process.stderr.write(`dat-box isn't available in this job (${e.code || e.message}); checks run in the project's stack after your job\n`);
-    process.exit(2);
+    end(2);
   }
 });
 c.on('connect', () => c.write(JSON.stringify({ command: cmd, service, timeout }) + '\n'));
 
-let buf = '', final = null;
 c.setEncoding('utf8');
 c.on('data', (d) => {
   buf += d;
   let i;
-  while ((i = buf.indexOf('\n')) >= 0) {
+  while (!ended && (i = buf.indexOf('\n')) >= 0) {
     const line = buf.slice(0, i);
     buf = buf.slice(i + 1);
     if (!line) continue;
     let m;
     try { m = JSON.parse(line); } catch {
       process.stderr.write('[dat] bad reply from gateway\n');
-      process.exit(125);
+      end(125);
+      return;
     }
     if ('out' in m) (m.out.startsWith('[dat] ') ? process.stderr : process.stdout).write(m.out);
-    else { final = m; c.destroy(); finish(); }
+    else end(finish(m));
   }
 });
 c.on('close', () => {
-  if (!final) { process.stderr.write('dat-box: the connection closed before the command finished\n'); process.exit(125); }
+  if (!ended) { process.stderr.write('dat-box: the connection closed before the command finished\n'); end(125); }
 });
 
-function finish() {
-  const f = final;
+// Reports the final line; returns the exit code.
+function finish(f) {
   if (f.reverted && f.reverted.length) process.stderr.write(`dat-box: reverted read-only files: ${f.reverted.join(', ')}\n`);
   if (f.error) process.stderr.write(`dat-box: ${f.error}\n`);
-  let code;
-  if (f.timed_out) { process.stderr.write(`dat-box: timed out after ${Math.round(f.secs)} s\n`); code = 124; }
-  else if (f.exit === null || f.exit === undefined) code = 125;
-  else code = f.exit;
-  // Let stdout drain before exiting.
-  process.stdout.write('', () => process.exit(code));
+  if (f.timed_out) { process.stderr.write(`dat-box: timed out after ${Math.round(f.secs)} s\n`); return 124; }
+  if (f.exit === null || f.exit === undefined) return 125;
+  return f.exit;
 }

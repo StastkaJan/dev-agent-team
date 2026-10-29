@@ -151,3 +151,22 @@ test('missing socket, bad args, help', async () => {
   assert.match(r.out, /one quoted argument/);
   assert.match(r.out, /Default timeout 480 s, at most 1680 s/);
 });
+
+// Codex review: exiting right after the final line dropped stderr still queued for a slow reader.
+test('large stderr reaches a slow reader in full', async () => {
+  const big = '[dat] ' + 'e'.repeat(1_000_000) + '\n';
+  const s = await server([{ out: big }, final({ exit: 0, reverted: ['tests/a.php'] })]);
+  const r = await new Promise((resolve) => {
+    const p = spawn(process.execPath, [CLIENT, '--', 'true'], { env: { ...process.env, DAT_BOX_SOCK: s.sock } });
+    let err = '', code = null, left = 2;
+    const done = () => --left || resolve({ code, err });
+    p.stderr.on('data', (d) => (err += d)).on('end', done).pause();
+    setTimeout(() => p.stderr.resume(), 300);
+    p.stdout.resume();
+    p.on('exit', (c) => { code = c; done(); });
+  });
+  s.close();
+  assert.equal(r.code, 0);
+  assert.equal(r.err.length, big.length + 'dat-box: reverted read-only files: tests/a.php\n'.length);
+  assert.ok(r.err.startsWith(big));
+});
