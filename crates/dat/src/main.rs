@@ -14,6 +14,7 @@ mod profile;
 mod review;
 mod tracker;
 mod vcs;
+mod redact;
 mod runner;
 mod stack;
 mod worker;

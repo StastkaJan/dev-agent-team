@@ -1052,7 +1052,13 @@ async fn exec_timeout(t: &Target, name: &str, cmd: &str, timeout: Duration) -> R
             kill_gate(&t.key, stack, &gate).await))),
     };
     settle_sweep(&t.root, &t.key, sweep(&t.key).await, &t.sink)?;
-    Ok(GateResult { name: name.into(), ok, output: crate::gates::tail(&text) })
+    let secrets = crate::redact::secrets(&box_files(t, stack)?);
+    Ok(GateResult { name: name.into(), ok, output: finish_output(&text, &secrets) })
+}
+
+/// A gate's output as the agent sees it: tailed, with the mounted files' values scrubbed.
+fn finish_output(text: &str, secrets: &[String]) -> String {
+    crate::redact::redact(&crate::gates::tail(text), secrets)
 }
 
 /// A sweep's outcome for a running box: setuid/setgid left behind (or a sweep that could not
@@ -1762,6 +1768,12 @@ fn reap_allowlists(root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gate_output_is_redacted() {
+        let out = finish_output("npm ERR glpat-abcdefgh12345 denied", &["glpat-abcdefgh12345".to_string()]);
+        assert!(out.contains("[redacted]") && !out.contains("glpat-"), "{out}");
+    }
+
     use std::path::PathBuf;
 
     fn compose_repo() -> Repo {
