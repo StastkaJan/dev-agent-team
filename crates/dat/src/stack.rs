@@ -1056,9 +1056,9 @@ async fn exec_timeout(t: &Target, name: &str, cmd: &str, timeout: Duration) -> R
     Ok(GateResult { name: name.into(), ok, output: finish_output(&text, &secrets) })
 }
 
-/// A gate's output as the agent sees it: tailed, with the mounted files' values scrubbed.
+/// A gate's output as the agent sees it: scrubbed first (so a secret cut by the tail leaves no fragment), then tailed.
 fn finish_output(text: &str, secrets: &[String]) -> String {
-    crate::redact::redact(&crate::gates::tail(text), secrets)
+    crate::gates::tail(&crate::redact::redact(text, secrets))
 }
 
 /// A sweep's outcome for a running box: setuid/setgid left behind (or a sweep that could not
@@ -1768,6 +1768,14 @@ fn reap_allowlists(root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_secret_cut_by_the_tail_leaves_no_fragment() {
+        let secret = "SECRETVALUE-abcdefgh";
+        let text = format!("{secret}{}", "y".repeat(5990)); // tail cuts 10 bytes into the secret
+        let out = finish_output(&text, &[secret.to_string()]);
+        assert!(!out.contains(&secret[10..]) && !out.contains(&secret[10..14]), "{}", &out[..30]);
+    }
+
     #[test]
     fn gate_output_is_redacted() {
         let out = finish_output("npm ERR glpat-abcdefgh12345 denied", &["glpat-abcdefgh12345".to_string()]);
