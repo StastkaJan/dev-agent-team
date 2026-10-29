@@ -1,0 +1,73 @@
+#!/usr/bin/env node
+// Runs a shell command in the run's box through the job's dat socket (spec §4.1).
+// Protocol: one request line, then {"out"} lines, then a final {"exit", ...} line.
+// The write side stays open until the end: the gateway reads EOF as a disconnect.
+'use strict';
+const net = require('node:net');
+
+const USAGE = 'usage: dat-box [--service <svc>] [--timeout <secs>] -- <shell command>\n' +
+  '  Runs <shell command> with sh -c in the project\'s stack (default service unless --service).\n' +
+  '  Default timeout 600 s, at most 1800 s. Exit code is the command\'s; 124 timed out, 125 dat error.\n';
+
+function fail(msg) { process.stderr.write(`dat-box: ${msg}\n${USAGE}`); process.exit(2); }
+
+const argv = process.argv.slice(2);
+let service = null, timeout = null, cmd = null;
+for (let i = 0; i < argv.length; i++) {
+  const a = argv[i];
+  if (a === '--help' || a === '-h') { process.stdout.write(USAGE); process.exit(0); }
+  else if (a === '--') { cmd = argv.slice(i + 1).join(' '); break; }
+  else if (a === '--service') { service = argv[++i]; if (!service) fail('--service needs a name'); }
+  else if (a === '--timeout') {
+    const v = argv[++i];
+    if (!/^[1-9][0-9]*$/.test(v || '')) fail(`--timeout needs a positive number of seconds, got ${JSON.stringify(v)}`);
+    timeout = Number(v);
+  }
+  else fail(`unknown option ${JSON.stringify(a)}`);
+}
+if (!cmd || !cmd.trim()) fail('no command given (put it after --)');
+const cap = Number(process.env.DAT_BOX_CAP || 0);
+if (cap > 0 && (timeout === null || timeout > cap)) {
+  if (timeout !== null) process.stderr.write(`dat-box: timeout capped at ${cap} s in this job\n`);
+  timeout = cap;
+}
+
+const sock = process.env.DAT_BOX_SOCK || '/run/dat/box.sock';
+const c = net.createConnection(sock);
+c.on('error', (e) => {
+  if (!final) {
+    process.stderr.write(`dat-box isn't available in this job (${e.code || e.message}); checks run in the project's stack after your job\n`);
+    process.exit(2);
+  }
+});
+c.on('connect', () => c.write(JSON.stringify({ command: cmd, service, timeout }) + '\n'));
+
+let buf = '', final = null;
+c.setEncoding('utf8');
+c.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\n')) >= 0) {
+    const line = buf.slice(0, i);
+    buf = buf.slice(i + 1);
+    if (!line) continue;
+    const m = JSON.parse(line);
+    if ('out' in m) (m.out.startsWith('[dat] ') ? process.stderr : process.stdout).write(m.out);
+    else { final = m; c.destroy(); finish(); }
+  }
+});
+c.on('close', () => {
+  if (!final) { process.stderr.write('dat-box: the connection closed before the command finished\n'); process.exit(125); }
+});
+
+function finish() {
+  const f = final;
+  if (f.reverted && f.reverted.length) process.stderr.write(`dat-box: reverted read-only files: ${f.reverted.join(', ')}\n`);
+  if (f.error) process.stderr.write(`dat-box: ${f.error}\n`);
+  let code;
+  if (f.timed_out) { process.stderr.write(`dat-box: timed out after ${Math.round(f.secs)} s\n`); code = 124; }
+  else if (f.exit === null || f.exit === undefined) code = 125;
+  else code = f.exit;
+  // Let stdout drain before exiting.
+  process.stdout.write('', () => process.exit(code));
+}
