@@ -56,6 +56,11 @@ impl Vcs {
     }
 
     async fn bb(&self, method: reqwest::Method, url: String, body: Option<Value>) -> Result<Value> {
+        let text = self.bb_text(method, url, body).await?;
+        Ok(if text.trim().is_empty() { Value::Null } else { serde_json::from_str(&text)? })
+    }
+
+    async fn bb_text(&self, method: reqwest::Method, url: String, body: Option<Value>) -> Result<String> {
         let Vcs::Bitbucket { http, auth } = self else { unreachable!() };
         let Some((email, token)) = auth else { return bkt(method, &url, body).await };
         let mut req = http.request(method, url).basic_auth(email, Some(token));
@@ -68,7 +73,7 @@ impl Vcs {
         if !status.is_success() {
             bail!("bitbucket {status}: {}", text.chars().take(300).collect::<String>());
         }
-        Ok(if text.is_empty() { Value::Null } else { serde_json::from_str(&text)? })
+        Ok(text)
     }
 
     fn local_pr(dir: &Path, name: &str, id: u64) -> PathBuf {
@@ -210,6 +215,29 @@ impl Vcs {
                 Ok(aggregate(v["values"].as_array().map(Vec::as_slice).unwrap_or_default()))
             }
         }
+    }
+
+    /// Tail of the failed job's log behind a `Ci::Failed` URL, so the fixing agent sees
+    /// why CI failed. Best effort: "" for other CI systems or when the log is unreachable.
+    pub async fn ci_log(&self, repo: &Repo, name: &str, url: &str) -> String {
+        let log = match self {
+            Vcs::Hosted(v) => v.ci_log(repo, name, url).await,
+            Vcs::Local { .. } => return String::new(),
+            Vcs::Bitbucket { .. } => self.pipeline_log(repo, name, url).await,
+        };
+        log.map(|l| crate::gates::tail(&l)).unwrap_or_default()
+    }
+
+    /// Bitbucket Pipelines: log of the first failed step of the build in the status URL.
+    async fn pipeline_log(&self, repo: &Repo, name: &str, url: &str) -> Result<String> {
+        let build = job_id(url, "/results/").context("not a Pipelines URL")?;
+        let steps = format!("{API}/{}/pipelines/{build}/steps", repo.remote(name));
+        let v = self.bb(reqwest::Method::GET, format!("{steps}?pagelen=100"), None).await?;
+        let step = v["values"].as_array().into_iter().flatten()
+            .find(|s| matches!(s["state"]["result"]["name"].as_str(), Some("FAILED" | "ERROR")))
+            .and_then(|s| s["uuid"].as_str())
+            .context("no failed step")?;
+        self.bb_text(reqwest::Method::GET, format!("{steps}/{step}/log"), None).await
     }
 
     // ---------- review track (§3.5): PRs by others ----------
@@ -369,7 +397,7 @@ fn local_info(repo: &Repo, rec: &Value) -> Result<PrInfo> {
 }
 
 /// Same request through `bkt api` (uses the CLI's own Bitbucket login).
-async fn bkt(method: reqwest::Method, url: &str, body: Option<Value>) -> Result<Value> {
+async fn bkt(method: reqwest::Method, url: &str, body: Option<Value>) -> Result<String> {
     let u = reqwest::Url::parse(url)?;
     let mut cmd = tokio::process::Command::new("bkt");
     cmd.args(["api", u.path(), "-X", method.as_str()]);
@@ -383,8 +411,13 @@ async fn bkt(method: reqwest::Method, url: &str, body: Option<Value>) -> Result<
     if !out.status.success() {
         bail!("bkt api {}: {}", u.path(), String::from_utf8_lossy(&out.stderr).trim().chars().take(300).collect::<String>());
     }
-    let text = String::from_utf8(out.stdout)?;
-    Ok(if text.trim().is_empty() { Value::Null } else { serde_json::from_str(&text)? })
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Number after `marker` in a CI page URL: `.../job/123`, `.../-/jobs/123`, `...#!/results/123`.
+pub(crate) fn job_id(url: &str, marker: &str) -> Option<u64> {
+    let rest = url.rsplit_once(marker)?.1;
+    rest[..rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len())].parse().ok()
 }
 
 fn esc(s: &str) -> String {
@@ -461,6 +494,14 @@ mod tests {
         assert!(html.contains(r#"<div class="add">+new &lt;i&gt;</div>"#));
         assert!(html.contains(r#"<div class="del">-old</div>"#));
         assert!(html.contains(r#"<div class="">+++ b/x</div>"#));
+    }
+
+    #[test]
+    fn ci_job_ids() {
+        assert_eq!(job_id("https://github.com/o/r/actions/runs/9/job/123", "/job/"), Some(123));
+        assert_eq!(job_id("https://gitlab.com/g/p/-/jobs/77", "/-/jobs/"), Some(77));
+        assert_eq!(job_id("https://bitbucket.org/w/r/addon/pipelines/home#!/results/42", "/results/"), Some(42));
+        assert_eq!(job_id("https://ci.example/build", "/job/"), None);
     }
 
     #[test]

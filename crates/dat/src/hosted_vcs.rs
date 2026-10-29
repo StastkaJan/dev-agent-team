@@ -80,17 +80,19 @@ impl Hosted {
             .await
     }
 
-    async fn request_url(&self, method: Method, url: String, body: Option<Value>) -> Result<Value> {
-        let mut req = self.http.request(method, url);
+    fn authed(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         if self.provider == Provider::Github {
-            req = req
-                .bearer_auth(&self.token)
+            req.bearer_auth(&self.token)
                 .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", "2022-11-28");
+                .header("X-GitHub-Api-Version", "2022-11-28")
         } else {
             // Bearer covers personal, project and OAuth (glab login) tokens alike.
-            req = req.bearer_auth(&self.token);
+            req.bearer_auth(&self.token)
         }
+    }
+
+    async fn request_url(&self, method: Method, url: String, body: Option<Value>) -> Result<Value> {
+        let mut req = self.authed(self.http.request(method, url));
         if let Some(body) = body {
             req = req.json(&body);
         }
@@ -445,6 +447,23 @@ impl Hosted {
             }
         }
         Ok(ci_status(&statuses))
+    }
+
+    /// Raw log of the failed job behind a `Ci::Failed` URL (Actions job / GitLab job page).
+    pub async fn ci_log(&self, repo: &Repo, name: &str, url: &str) -> Result<String> {
+        let base = self.repo_path(repo, name);
+        let path = match self.provider {
+            Provider::Github => format!("{base}/actions/jobs/{}/logs", crate::vcs::job_id(url, "/job/").context("not an Actions job URL")?),
+            Provider::Gitlab => format!("{base}/jobs/{}/trace", crate::vcs::job_id(url, "/-/jobs/").context("not a GitLab job URL")?),
+        };
+        let res = self.authed(self.http.get(format!("{}{path}", self.api))).send().await?;
+        // GitHub answers with a redirect to a short-lived signed URL; the token stays here.
+        let res = match res.headers().get(reqwest::header::LOCATION) {
+            Some(to) if res.status().is_redirection() => self.http.get(to.to_str()?).send().await?,
+            _ => res,
+        };
+        ensure!(res.status().is_success(), "CI log request returned {}", res.status());
+        Ok(res.text().await?)
     }
 }
 
