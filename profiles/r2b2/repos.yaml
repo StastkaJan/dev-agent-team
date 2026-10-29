@@ -127,6 +127,13 @@ integrations:
   project: ''
   api_url: ''
   base: master
+api-inview-revenue-grafana:
+  vcs: bitbucket
+  uat: none
+  workspace: carodaio
+  project: ''
+  api_url: ''
+  base: master
 inview-grafana:
   vcs: bitbucket
   uat: none
