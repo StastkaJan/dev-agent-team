@@ -230,14 +230,17 @@ fn compose_in_box(key: &str, compose: &str) -> Vec<String> {
 /// `docker exec` arguments that run one gate command in the stack. `gate` marks its processes
 /// (compose: `DAT_GATE=<gate>` in the environment, which children inherit; Dockerfile: the
 /// inner container's name) so a timed-out gate can be killed (`kill_args`).
-pub fn exec_args(key: &str, stack: &Stack, cmd: &str, gate: &str) -> Vec<String> {
+/// `service`: another compose service (no stack `user`/`workdir`); `None`: the stack's own.
+pub fn exec_args(key: &str, stack: &Stack, cmd: &str, gate: &str, service: Option<&str>) -> Vec<String> {
     let mut a: Vec<String> = vec!["exec".into(), "-w".into(), "/work".into(), box_name(key)];
     if let Some(compose) = &stack.compose {
         a = compose_in_box(key, compose);
         a.extend(["exec".into(), "-T".into(), "-e".into(), format!("DAT_GATE={gate}")]);
-        if let Some(u) = &stack.user { a.extend(["-u".into(), u.clone()]); }
-        if let Some(w) = &stack.workdir { a.extend(["-w".into(), w.clone()]); }
-        a.push(stack.service.clone().unwrap_or_default());
+        if service.is_none() {
+            if let Some(u) = &stack.user { a.extend(["-u".into(), u.clone()]); }
+            if let Some(w) = &stack.workdir { a.extend(["-w".into(), w.clone()]); }
+        }
+        a.push(service.map(String::from).or_else(|| stack.service.clone()).unwrap_or_default());
     } else {
         // The box's own network, like in-box builds (the inner default bridge has no DNS for dat-proxy).
         a.extend(["docker", "run", "--rm", "--name", &gate_container(gate), "--network", "host", "-v", "/work:/work", "-w"].map(String::from));
@@ -1045,7 +1048,7 @@ async fn exec_timeout(t: &Target, name: &str, cmd: &str, timeout: Duration) -> R
         return Ok(failed);
     }
     let gate = crate::runner::random_key()?[..12].to_string();
-    let (ok, text) = match docker_timed(&exec_args(&t.key, stack, cmd, &gate), timeout).await? {
+    let (ok, text) = match docker_timed(&exec_args(&t.key, stack, cmd, &gate, None), timeout).await? {
         (Some(ok), text) => (ok, text),
         // The tail keeps what the gate printed before it hung; the note goes last.
         (None, text) => (false, with_timeout_note(&text, &format!("timed out after {} s; {}", timeout.as_secs(),
@@ -1054,6 +1057,82 @@ async fn exec_timeout(t: &Target, name: &str, cmd: &str, timeout: Duration) -> R
     settle_sweep(&t.root, &t.key, sweep(&t.key).await, &t.sink)?;
     let secrets = crate::redact::secrets(&box_files(t, stack)?);
     Ok(GateResult { name: name.into(), ok, output: finish_output(&text, &secrets) })
+}
+
+/// What `shell` reports; the output went to the caller as it arrived.
+#[derive(Debug)]
+pub struct ShellResult {
+    pub exit: Option<i32>,
+    pub timed_out: bool,
+    pub secs: f64,
+}
+
+/// Kills the in-box command when `shell`'s future is dropped before it finished.
+struct KillOnDrop(Option<Vec<String>>);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if let Some(args) = self.0.take() {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            crate::runner::docker_call_sync("docker", &args, Duration::from_secs(60));
+        }
+    }
+}
+
+/// Runs `cmd` as `sh -c` in a compose service of the box (`None`: the stack's service), passing
+/// stdout and stderr merged to `on_out` as they arrive. Returns when `sh` exits, not when
+/// background children close the pipes. Dropping the future kills the command and frees the lock.
+pub async fn shell(t: &Target, service: Option<&str>, cmd: &str, timeout: Duration, on_out: &mut (dyn FnMut(&[u8]) + Send)) -> Result<ShellResult> {
+    let stack = t.repo.stack.as_ref().context("repository has no stack")?;
+    anyhow::ensure!(stack.compose.is_some(), "the box shell needs a compose stack");
+    let _lock = lock_key(&t.root, &t.key).await?;
+    if let Some(failed) = ensure(t).await? {
+        bail!("{}", failed.output);
+    }
+    let mut marked = stack.clone(); // kill_args/restart_args act on `stack.service`
+    if let Some(s) = service { marked.service = Some(s.into()); }
+    let gate = crate::runner::random_key()?[..12].to_string();
+    let mut guard = KillOnDrop(Some(kill_args(&t.key, &marked, &gate)));
+    let started = Instant::now();
+    let args = exec_args(&t.key, stack, cmd, &gate, service);
+    let mut child = tokio::process::Command::new("docker").args(&args).kill_on_drop(true)
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()?;
+    // Bounded: a command printing faster than the caller reads is slowed, not buffered.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+    fn pump<R: tokio::io::AsyncRead + Unpin + Send + 'static>(r: Option<R>, tx: tokio::sync::mpsc::Sender<Vec<u8>>) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let Some(mut r) = r else { return };
+            let mut chunk = vec![0u8; 8192];
+            while let Ok(n @ 1..) = r.read(&mut chunk).await {
+                if tx.send(chunk[..n].to_vec()).await.is_err() { break; }
+            }
+        })
+    }
+    let pumps = [pump(child.stdout.take(), tx.clone()), pump(child.stderr.take(), tx)];
+    let deadline = tokio::time::Instant::now() + timeout;
+    let status = {
+        let mut wait = std::pin::pin!(child.wait());
+        loop {
+            tokio::select! {
+                Some(c) = rx.recv() => on_out(&c),
+                s = &mut wait => break Some(s?),
+                _ = tokio::time::sleep_until(deadline) => break None,
+            }
+        }
+    };
+    // `sh` is done (or killed): hand over what is buffered, but don't wait for background children.
+    let _ = tokio::time::timeout(Duration::from_secs(1), async { while let Some(c) = rx.recv().await { on_out(&c); } }).await;
+    for p in &pumps { p.abort(); }
+    let timed_out = status.is_none();
+    if timed_out {
+        let _ = child.start_kill();
+        kill_gate(&t.key, &marked, &gate).await;
+    }
+    guard.0 = None;
+    let secs = started.elapsed().as_secs_f64();
+    settle_sweep(&t.root, &t.key, sweep(&t.key).await, &t.sink)?;
+    Ok(ShellResult { exit: status.and_then(|s| s.code()), timed_out, secs })
 }
 
 /// A gate's output as the agent sees it: scrubbed first (so a secret cut by the tail leaves no fragment), then tailed.
@@ -1881,13 +1960,24 @@ mod tests {
     #[test]
     fn exec_args_for_compose_and_dockerfile() {
         let repo = compose_repo();
-        assert_eq!(exec_args("AYM-1", repo.stack.as_ref().unwrap(), "vendor/bin/codecept run", "g1"),
+        assert_eq!(exec_args("AYM-1", repo.stack.as_ref().unwrap(), "vendor/bin/codecept run", "g1", None),
             ["exec", "-w", "/work", "dat-box-AYM-1", "docker", "compose", "-f", "docker-compose.yml", "-f", "/dat/override.yml",
              "exec", "-T", "-e", "DAT_GATE=g1", "-u", "1000", "-w", "/var/docker/backend", "app", "sh", "-c", "vendor/bin/codecept run"]);
         let df: Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: Dockerfile}").unwrap();
-        assert_eq!(exec_args("K", df.stack.as_ref().unwrap(), "make test", "g2"),
+        assert_eq!(exec_args("K", df.stack.as_ref().unwrap(), "make test", "g2", None),
             ["exec", "-w", "/work", "dat-box-K", "docker", "run", "--rm", "--name", "dat-gate-g2", "--network", "host", "-v", "/work:/work",
              "-w", "/work", DOCKERFILE_TAG, "sh", "-c", "make test"]);
+    }
+
+    #[test]
+    fn exec_args_for_another_service() {
+        let repo = compose_repo();
+        let stack = repo.stack.as_ref().unwrap();
+        let a = exec_args("K", stack, "ls", "g1", Some("db"));
+        assert!(a.windows(2).any(|w| w == ["exec", "-T"]) && a.iter().any(|x| x == "db"), "{a:?}");
+        assert!(!a.iter().skip(8).any(|x| x == "-w" || x == "-u"), "{a:?}");
+        assert_eq!(a.last().unwrap(), "ls");
+        assert!(exec_args("K", stack, "ls", "g1", None).contains(&"-u".to_string()));
     }
 
     #[test]
@@ -2853,5 +2943,64 @@ mod tests {
         // On this machine nothing is copied: the source checkout's files are mounted.
         let here = Target { shipped: None, ..t.clone() };
         assert_eq!(mount_files(&here, &dir, &found).unwrap(), found);
+    }
+
+    /// A box for the shell tests: the fixture's compose, open network, unique key.
+    async fn shell_target(key: &str) -> Option<(Target, tempfile::TempDir)> {
+        if !box_tests_enabled() { eprintln!("skipped: set DAT_BOX_TESTS=1 with sysbox and dat/box"); return None; }
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join(key);
+        std::fs::create_dir(&wt).unwrap();
+        std::fs::copy(root.join("crates/dat/tests/fixtures/stack/docker-compose.yml"), wt.join("docker-compose.yml")).unwrap();
+        let repo: Repo = serde_yaml::from_str(&format!(
+            "vcs: local\nstack: {{compose: docker-compose.yml, service: app, memory: {TEST_BOX_MEMORY}, cpus: 1, network: open}}")).unwrap();
+        let t = Target { root, key: key.into(), repo_name: "stk-shell".into(), repo, wt, base_sha: None,
+            boxes: crate::profile::Boxes { memory_budget: Some(TEST_BUDGET.into()), max: TEST_MAX }, managed: false, sink: noop_sink(), shipped: None };
+        require_capacity(&t);
+        Some((t, tmp))
+    }
+
+    #[tokio::test]
+    async fn shell_streams_and_returns_exit() {
+        let Some((t, _tmp)) = shell_target("STK-S1").await else { return };
+        let mut chunks = Vec::<Vec<u8>>::new();
+        let r = shell(&t, None, "echo a; sleep 1; echo b; exit 3", Duration::from_secs(60), &mut |c| chunks.push(c.to_vec())).await;
+        teardown(&t.root, &t.key).await.unwrap();
+        let r = r.unwrap();
+        assert_eq!(r.exit, Some(3));
+        assert!(!r.timed_out);
+        assert!(chunks.len() >= 2, "{chunks:?}");
+        assert_eq!(chunks.concat(), b"a\nb\n");
+    }
+
+    #[tokio::test]
+    async fn shell_background_process_does_not_hang() {
+        let Some((t, _tmp)) = shell_target("STK-S2").await else { return };
+        let mut out = Vec::new();
+        let started = Instant::now();
+        let r = shell(&t, None, "sleep 300 & echo hi", Duration::from_secs(60), &mut |c| out.extend_from_slice(c)).await;
+        let took = started.elapsed();
+        teardown(&t.root, &t.key).await.unwrap();
+        let r = r.unwrap();
+        assert_eq!((r.exit, r.timed_out), (Some(0), false));
+        assert_eq!(out, b"hi\n");
+        assert!(r.secs < 10.0, "{} s (call {took:?})", r.secs);
+    }
+
+    #[tokio::test]
+    async fn shell_dropped_call_kills_command() {
+        let Some((t, _tmp)) = shell_target("STK-S3").await else { return };
+        // Box up first so the 1 s below is spent in the command.
+        shell(&t, None, "true", Duration::from_secs(120), &mut |_| {}).await.unwrap();
+        let mut sink = |_: &[u8]| {};
+        let fut = shell(&t, None, "sleep 60", Duration::from_secs(120), &mut sink);
+        assert!(tokio::time::timeout(Duration::from_secs(1), fut).await.is_err());
+        let _lock = tokio::time::timeout(Duration::from_secs(5), lock_key(&t.root, &t.key)).await.expect("lock not released").unwrap();
+        drop(_lock);
+        let r = exec(&t, "ps", "ps | grep '[s]leep 60'; true").await;
+        teardown(&t.root, &t.key).await.unwrap();
+        let r = r.unwrap();
+        assert!(!r.output.contains("sleep 60"), "still running: {}", r.output);
     }
 }
