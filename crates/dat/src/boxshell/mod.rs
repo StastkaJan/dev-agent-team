@@ -1,1 +1,609 @@
+//! The agent box shell gateway (spec §4.2): a per-job unix socket. Each connection is one
+//! call: a request line `{"command", "service", "timeout"}`, then `{"out": …}` lines
+//! (redacted, at most `MAX_STREAM` bytes), then `{"exit", "timed_out", "secs", "reverted",
+//! "error"}`. The client keeps its write half open while it waits: EOF on it cancels the call.
+
 pub mod guard;
+
+use crate::redact::{redact, secrets, LineRedactor};
+use crate::stack::{self, ShellResult, Sink, Target};
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
+pub const MAX_TIMEOUT: Duration = Duration::from_secs(1800);
+/// Output bytes a call streams to the client; the rest is counted, not sent.
+pub const MAX_STREAM: usize = 1024 * 1024;
+const MAX_REQUEST: usize = 64 * 1024;
+const MAX_EVENT_COMMAND: usize = 500;
+
+/// What a job's gateway needs besides its target: the run's gate (for workers) and the role's write limits.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ShellSpec {
+    pub gate: crate::executor::GateSpec,
+    pub readonly: Vec<String>,
+    /// `mode: ro` roles: the whole worktree is read-only.
+    pub whole_ro: bool,
+}
+
+/// One call as the runner gets it; `target.sink` also feeds the client's progress lines.
+pub struct ShellCall {
+    pub target: Target,
+    pub service: Option<String>,
+    pub command: String,
+    pub timeout: Duration,
+    pub on_out: Box<dyn FnMut(&[u8]) + Send>,
+}
+
+pub type RunFut = Pin<Box<dyn Future<Output = Result<ShellResult>> + Send>>;
+/// Runs a call in the box: `stack::shell`, or a fake in tests. Dropping the future cancels it.
+pub type Runner = Arc<dyn Fn(ShellCall) -> RunFut + Send + Sync>;
+
+#[derive(Deserialize)]
+struct Request {
+    command: String,
+    #[serde(default)]
+    service: Option<String>,
+    #[serde(default)]
+    timeout: Option<u64>,
+}
+
+struct Ctx {
+    job_id: String,
+    target: Target,
+    spec: ShellSpec,
+    run: Runner,
+}
+
+/// A job's socket. Dropping it stops accepting, cancels calls in flight and removes the socket.
+pub struct Gateway {
+    sock: PathBuf,
+    accept: tokio::task::JoinHandle<()>,
+}
+
+impl Gateway {
+    pub async fn start(sock: &Path, job_id: String, target: Target, spec: ShellSpec) -> Result<Gateway> {
+        let run: Runner = Arc::new(|c: ShellCall| Box::pin(async move {
+            let mut on_out = c.on_out;
+            stack::shell(&c.target, c.service.as_deref(), &c.command, c.timeout, &mut *on_out).await
+        }));
+        Self::start_with(sock, job_id, target, spec, run).await
+    }
+
+    pub async fn start_with(sock: &Path, job_id: String, target: Target, spec: ShellSpec, run: Runner) -> Result<Gateway> {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        if std::fs::symlink_metadata(sock).is_ok_and(|m| m.file_type().is_socket()) {
+            std::fs::remove_file(sock).with_context(|| format!("removing stale {}", sock.display()))?;
+        }
+        let listener = UnixListener::bind(sock).with_context(|| format!("binding {}", sock.display()))?;
+        std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o600))?;
+        let ctx = Arc::new(Ctx { job_id, target, spec, run });
+        let accept = tokio::spawn(async move {
+            // Dropped with this task (Gateway::drop): aborts every call in flight.
+            let mut calls = tokio::task::JoinSet::new();
+            while let Ok((conn, _)) = listener.accept().await {
+                while calls.try_join_next().is_some() {}
+                calls.spawn(serve(conn, ctx.clone()));
+            }
+        });
+        Ok(Gateway { sock: sock.into(), accept })
+    }
+}
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        self.accept.abort();
+        let _ = std::fs::remove_file(&self.sock);
+    }
+}
+
+fn line(v: Value) -> String {
+    format!("{v}\n")
+}
+
+fn out_line(bytes: &[u8]) -> String {
+    line(json!({"out": String::from_utf8_lossy(bytes)}))
+}
+
+/// The call's output on its way to the client: redacted by line, cut at `MAX_STREAM`.
+struct Out {
+    red: LineRedactor,
+    tx: UnboundedSender<String>,
+    bytes: u64,
+    /// Bytes pushed since the redactor last let a line through.
+    held: usize,
+    sent: usize,
+    cut: bool,
+}
+
+impl Out {
+    fn push(&mut self, b: &[u8]) {
+        self.bytes += b.len() as u64;
+        if self.cut { return; }
+        let r = self.red.push(b);
+        self.held = if r.is_empty() { self.held + b.len() } else { 0 };
+        self.send(&r);
+        // A line longer than everything we may send: flush it; its tail is cut anyway.
+        if self.held > MAX_STREAM { let r = self.red.finish(); self.send(&r); }
+    }
+
+    fn finish(&mut self) {
+        if !self.cut { let r = self.red.finish(); self.send(&r); }
+    }
+
+    fn send(&mut self, b: &[u8]) {
+        if b.is_empty() || self.cut { return; }
+        let n = b.len().min(MAX_STREAM - self.sent);
+        if n > 0 { let _ = self.tx.send(out_line(&b[..n])); }
+        self.sent += n;
+        if n < b.len() {
+            self.cut = true;
+            let _ = self.tx.send(out_line(b"\n[dat] output truncated at 1 MiB; the command's further output was dropped\n"));
+        }
+    }
+}
+
+/// Restores the write limits when a call ends any way other than `finish` (the gateway dropped).
+struct Restore(Option<guard::Snapshot>, PathBuf);
+
+impl Restore {
+    fn finish(mut self) -> Result<Vec<String>> {
+        self.0.take().unwrap().restore(&self.1)
+    }
+}
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        if let Some(Err(e)) = self.0.take().map(|s| s.restore(&self.1)) {
+            eprintln!("box shell: restoring read-only paths in {}: {e:#}", self.1.display());
+        }
+    }
+}
+
+/// The target's sink, plus box progress as `[dat]` lines to the client.
+fn progress_sink(orig: Sink, tx: UnboundedSender<String>, secrets: Vec<String>) -> Sink {
+    Arc::new(move |kind: &str, data: Value| {
+        let msg = match kind {
+            "box_waiting" => Some("waiting for box capacity…".to_string()),
+            "box_up" => Some("box up".to_string()),
+            "box_failed" => Some("box failed".to_string()),
+            _ => None,
+        };
+        orig(kind, data);
+        if let Some(m) = msg { let _ = tx.send(out_line(redact(&format!("[dat] {m}\n"), &secrets).as_bytes())); }
+    })
+}
+
+async fn read_request(rd: &mut BufReader<tokio::net::unix::OwnedReadHalf>) -> std::result::Result<Request, String> {
+    let mut buf = vec![];
+    (&mut *rd).take(MAX_REQUEST as u64 + 1).read_until(b'\n', &mut buf).await.map_err(|e| format!("reading the request: {e}"))?;
+    if buf.last() != Some(&b'\n') {
+        return Err(if buf.len() > MAX_REQUEST { "request over 64 KiB".into() } else { "request must end with a newline".into() });
+    }
+    let req: Request = serde_json::from_slice(&buf).map_err(|e| format!("bad request: {e}"))?;
+    if req.command.trim().is_empty() { return Err("empty command".into()); }
+    Ok(req)
+}
+
+#[derive(Default)]
+struct Done {
+    exit: Option<i32>,
+    timed_out: bool,
+    secs: f64,
+    reverted: Vec<String>,
+    error: Option<String>,
+}
+
+impl Done {
+    fn line(&self) -> String {
+        line(json!({"exit": self.exit, "timed_out": self.timed_out, "secs": self.secs, "reverted": self.reverted, "error": self.error}))
+    }
+}
+
+async fn serve(conn: UnixStream, ctx: Arc<Ctx>) {
+    let (rd, mut wr) = conn.into_split();
+    let mut rd = BufReader::new(rd);
+    let req = match read_request(&mut rd).await {
+        Ok(r) => r,
+        Err(e) => { let _ = wr.write_all(Done { error: Some(e), ..Done::default() }.line().as_bytes()).await; return; }
+    };
+    let started = Instant::now();
+    let t = &ctx.target;
+    let (tx, mut rx) = unbounded_channel::<String>();
+    let mut d = Done::default();
+    let (mut secrets_, mut output_bytes, mut gone) = (vec![], 0, false);
+    let prepared = t.repo.stack.as_ref().context("repository has no stack")
+        .and_then(|s| stack::box_files(t, s)).map(|f| secrets(&f))
+        .and_then(|s| Ok((guard::take(&t.wt, &ctx.spec.readonly, ctx.spec.whole_ro).context("write limits")?, s)));
+    match prepared {
+        Err(e) => d.error = Some(format!("{e:#}")),
+        Ok((snap, s)) => {
+            secrets_ = s;
+            let restore = Restore(Some(snap), t.wt.clone());
+            let out = Arc::new(Mutex::new(Out { red: LineRedactor::new(secrets_.clone()), tx: tx.clone(), bytes: 0, held: 0, sent: 0, cut: false }));
+            let o = out.clone();
+            let call = ShellCall {
+                target: Target { sink: progress_sink(t.sink.clone(), tx.clone(), secrets_.clone()), ..t.clone() },
+                service: req.service.clone(),
+                command: req.command.clone(),
+                timeout: Duration::from_secs(req.timeout.map_or(DEFAULT_TIMEOUT.as_secs(), |s| s.clamp(1, MAX_TIMEOUT.as_secs()))),
+                on_out: Box::new(move |b| o.lock().unwrap().push(b)),
+            };
+            let res = {
+                // Dropping `run` (disconnect, Gateway::drop) cancels the call: stack::shell kills it.
+                let mut run = (ctx.run)(call);
+                let mut probe = [0u8; 256];
+                loop {
+                    tokio::select! {
+                        Some(l) = rx.recv() => if wr.write_all(l.as_bytes()).await.is_err() { break None },
+                        r = rd.read(&mut probe) => if !matches!(r, Ok(1..)) { break None },
+                        r = &mut run => break Some(r),
+                    }
+                }
+            };
+            let mut o = out.lock().unwrap();
+            o.finish();
+            output_bytes = o.bytes;
+            drop(o);
+            match res {
+                None => { gone = true; d.error = Some("client disconnected".into()); }
+                Some(Ok(r)) => { d.exit = r.exit; d.timed_out = r.timed_out; d.secs = r.secs; }
+                Some(Err(e)) => d.error = Some(format!("{e:#}")),
+            }
+            match restore.finish() {
+                Ok(p) => d.reverted = p,
+                Err(e) => d.error = Some([d.error.take(), Some(format!("restoring read-only paths: {e:#}"))].into_iter().flatten().collect::<Vec<_>>().join("; ")),
+            }
+        }
+    }
+    if d.secs == 0.0 { d.secs = started.elapsed().as_secs_f64(); }
+    d.error = d.error.map(|e| redact(&e, &secrets_));
+    (t.sink)("box_exec", json!({
+        "job_id": ctx.job_id, "service": req.service,
+        "command": redact(&req.command, &secrets_).chars().take(MAX_EVENT_COMMAND).collect::<String>(),
+        "exit": d.exit, "timed_out": d.timed_out, "secs": d.secs, "output_bytes": output_bytes, "reverted": d.reverted,
+    }));
+    if gone { return; }
+    drop(tx);
+    let mut rest = String::new();
+    while let Ok(l) = rx.try_recv() { rest.push_str(&l); }
+    rest.push_str(&d.line());
+    let _ = wr.write_all(rest.as_bytes()).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stack::{Sink, Target};
+    use serde_json::{json, Value};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    type Events = Arc<Mutex<Vec<(String, Value)>>>;
+
+    fn git(dir: &Path, args: &[&str]) {
+        assert!(std::process::Command::new("git").arg("-C").arg(dir).args(args).status().unwrap().success());
+    }
+
+    /// A committed repo with tests/a.php, src/b.php and `.env.local` ignored.
+    fn repo() -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        for (f, c) in [("tests/a.php", "A"), ("src/b.php", "B"), (".gitignore", ".env.local\n")] {
+            std::fs::create_dir_all(d.path().join(f).parent().unwrap()).unwrap();
+            std::fs::write(d.path().join(f), c).unwrap();
+        }
+        git(d.path(), &["init", "-q"]);
+        git(d.path(), &["add", "."]);
+        git(d.path(), &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "i"]);
+        d
+    }
+
+    fn target(wt: &Path, stack_extra: &str) -> (Target, Events) {
+        let events: Events = Arc::default();
+        let ev = events.clone();
+        let sink: Sink = Arc::new(move |k: &str, v: Value| ev.lock().unwrap().push((k.into(), v)));
+        let repo: crate::profile::Repo = serde_yaml::from_str(&format!(
+            "vcs: local\nsource: {}\nstack: {{compose: c.yml, service: app{stack_extra}}}", wt.display())).unwrap();
+        let t = Target { root: wt.into(), key: "BS-1".into(), repo_name: "r".into(), repo, wt: wt.into(), base_sha: None,
+            boxes: Default::default(), managed: false, sink, shipped: None };
+        (t, events)
+    }
+
+    fn spec(t: &Target, ro: &[&str]) -> ShellSpec {
+        let gate = crate::executor::GateSpec { key: t.key.clone(), repo_name: t.repo_name.clone(), repo: t.repo.clone(),
+            wt: t.wt.clone(), base_sha: None, managed: false, files: vec![] };
+        ShellSpec { gate, readonly: ro.iter().map(|s| s.to_string()).collect(), whole_ro: false }
+    }
+
+    fn ok(exit: i32) -> anyhow::Result<ShellResult> {
+        Ok(ShellResult { exit: Some(exit), timed_out: false, secs: 0.1 })
+    }
+
+    fn runner(f: impl Fn(ShellCall) -> RunFut + Send + Sync + 'static) -> Runner { Arc::new(f) }
+
+    async fn start(wt: &Path, stack_extra: &str, ro: &[&str], run: Runner) -> (Gateway, PathBuf, Events, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("box.sock");
+        let (t, events) = target(wt, stack_extra);
+        let s = spec(&t, ro);
+        let gw = Gateway::start_with(&sock, "job-1".into(), t, s, run).await.unwrap();
+        (gw, sock, events, dir)
+    }
+
+    /// Sends `req`, returns every response line; the write half stays open until the server closes.
+    async fn call_raw(sock: &Path, req: &[u8]) -> Vec<Value> {
+        let (r, mut w) = UnixStream::connect(sock).await.unwrap().into_split();
+        w.write_all(req).await.unwrap();
+        let mut lines = BufReader::new(r).lines();
+        let mut out = vec![];
+        while let Some(l) = lines.next_line().await.unwrap() { out.push(serde_json::from_str(&l).unwrap()); }
+        drop(w);
+        out
+    }
+
+    async fn call(sock: &Path, req: Value) -> Vec<Value> { call_raw(sock, format!("{req}\n").as_bytes()).await }
+
+    fn outs(lines: &[Value]) -> String {
+        lines.iter().filter_map(|l| l["out"].as_str()).collect()
+    }
+
+    fn box_exec(events: &Events) -> Vec<Value> {
+        events.lock().unwrap().iter().filter(|(k, _)| k == "box_exec").map(|(_, v)| v.clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn call_round_trip() {
+        let wt = repo();
+        let run = runner(|mut c| Box::pin(async move { (c.on_out)(b"x\n"); ok(0) }));
+        let (_gw, sock, events, _d) = start(wt.path(), "", &[], run).await;
+        let lines = call(&sock, json!({"command": "echo x", "service": null, "timeout": null})).await;
+        assert_eq!(lines[0], json!({"out": "x\n"}));
+        let last = lines.last().unwrap();
+        assert_eq!((last["exit"].clone(), last["timed_out"].clone(), last["error"].clone()), (json!(0), json!(false), Value::Null));
+        assert_eq!(last["reverted"], json!([]));
+        let ev = box_exec(&events);
+        assert_eq!(ev.len(), 1, "{ev:?}");
+        assert_eq!((ev[0]["exit"].clone(), ev[0]["job_id"].clone(), ev[0]["command"].clone()), (json!(0), json!("job-1"), json!("echo x")));
+        assert_eq!(ev[0]["output_bytes"], json!(2));
+        assert!(ev[0].get("out").is_none() && !ev[0].to_string().contains("x\\n"), "{}", ev[0]);
+    }
+
+    #[tokio::test]
+    async fn timeout_is_clamped() {
+        let wt = repo();
+        let seen = Arc::new(Mutex::new(vec![]));
+        let s = seen.clone();
+        let run = runner(move |c| { s.lock().unwrap().push(c.timeout); Box::pin(async { ok(0) }) });
+        let (_gw, sock, _ev, _d) = start(wt.path(), "", &[], run).await;
+        call(&sock, json!({"command": "true", "timeout": 99999})).await;
+        call(&sock, json!({"command": "true", "timeout": null})).await;
+        call(&sock, json!({"command": "true", "timeout": 5})).await;
+        assert_eq!(*seen.lock().unwrap(), [MAX_TIMEOUT, DEFAULT_TIMEOUT, Duration::from_secs(5)]);
+        assert_eq!((DEFAULT_TIMEOUT.as_secs(), MAX_TIMEOUT.as_secs()), (600, 1800));
+    }
+
+    #[tokio::test]
+    async fn output_capped_at_one_mib() {
+        let wt = repo();
+        let run = runner(|mut c| Box::pin(async move {
+            let line = [b"a".repeat(1023), b"\n".to_vec()].concat();
+            for _ in 0..5 * 1024 { (c.on_out)(&line); }
+            ok(0)
+        }));
+        let (_gw, sock, events, _d) = start(wt.path(), "", &[], run).await;
+        let lines = call(&sock, json!({"command": "cat dump"})).await;
+        let notes = lines.iter().filter(|l| l["out"].as_str().is_some_and(|s| s.contains("output truncated"))).count();
+        assert_eq!(notes, 1);
+        let data: usize = lines.iter().filter_map(|l| l["out"].as_str()).filter(|s| !s.contains("output truncated")).map(str::len).sum();
+        assert!(data <= MAX_STREAM, "{data}");
+        assert_eq!(lines.last().unwrap()["exit"], json!(0));
+        assert_eq!(box_exec(&events)[0]["output_bytes"], json!(5 * 1024 * 1024));
+    }
+
+    #[tokio::test]
+    async fn output_without_newlines_is_capped_too() {
+        let wt = repo();
+        let run = runner(|mut c| Box::pin(async move {
+            for _ in 0..3 * 1024 { (c.on_out)(&[b'z'; 1024]); }
+            ok(0)
+        }));
+        let (_gw, sock, _ev, _d) = start(wt.path(), "", &[], run).await;
+        let lines = call(&sock, json!({"command": "cat bin"})).await;
+        let data: usize = lines.iter().filter_map(|l| l["out"].as_str()).filter(|s| !s.contains("output truncated")).map(str::len).sum();
+        assert!(data <= MAX_STREAM && data > 0, "{data}");
+        assert!(outs(&lines).contains("output truncated"));
+    }
+
+    #[tokio::test]
+    async fn secret_never_reaches_client_or_event() {
+        use std::os::unix::fs::PermissionsExt;
+        let wt = repo();
+        let secret = "s3cr3tTokenValue42xyz";
+        let fdir = tempfile::tempdir().unwrap();
+        let from = fdir.path().join("box.env");
+        std::fs::write(&from, format!("API_TOKEN={secret}\n")).unwrap();
+        std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let s = secret.to_string();
+        let run = runner(move |mut c| { let s = s.clone(); Box::pin(async move {
+            // Split across chunks, then again in a box error.
+            (c.on_out)(format!("token={}", &s[..5]).as_bytes());
+            (c.on_out)(format!("{}\n", &s[5..]).as_bytes());
+            anyhow::bail!("failed with {s}")
+        }) });
+        let extra = format!(", files: [{{path: .env.local, from: {}}}]", from.display());
+        let (_gw, sock, events, _d) = start(wt.path(), &extra, &[], run).await;
+        let lines = call(&sock, json!({"command": format!("curl -H 'x: {secret}' host")})).await;
+        let all = serde_json::to_string(&lines).unwrap();
+        assert!(!all.contains(secret) && !all.contains("s3cr3"), "{all}");
+        assert!(outs(&lines).contains("[redacted]"), "{all}");
+        let ev = serde_json::to_string(&events.lock().unwrap().iter().map(|(_, v)| v.clone()).collect::<Vec<_>>()).unwrap();
+        assert!(!ev.contains(secret), "{ev}");
+        assert!(box_exec(&events)[0]["command"].as_str().unwrap().contains("[redacted]"));
+    }
+
+    #[tokio::test]
+    async fn long_command_is_cut_in_the_event() {
+        let wt = repo();
+        let run = runner(|_| Box::pin(async { ok(0) }));
+        let (_gw, sock, events, _d) = start(wt.path(), "", &[], run).await;
+        call(&sock, json!({"command": "é".repeat(800)})).await;
+        assert_eq!(box_exec(&events)[0]["command"].as_str().unwrap().chars().count(), 500);
+    }
+
+    #[tokio::test]
+    async fn reverted_paths_reported() {
+        let wt = repo();
+        let run = runner(|c| Box::pin(async move {
+            std::fs::write(c.target.wt.join("tests/a.php"), "hacked").unwrap();
+            std::fs::write(c.target.wt.join("src/b.php"), "fine").unwrap();
+            ok(1)
+        }));
+        let (_gw, sock, events, _d) = start(wt.path(), "", &["tests"], run).await;
+        let lines = call(&sock, json!({"command": "edit"})).await;
+        let last = lines.last().unwrap();
+        assert_eq!((last["reverted"].clone(), last["exit"].clone()), (json!(["tests/a.php"]), json!(1)));
+        assert_eq!(std::fs::read_to_string(wt.path().join("tests/a.php")).unwrap(), "A");
+        assert_eq!(std::fs::read_to_string(wt.path().join("src/b.php")).unwrap(), "fine");
+        assert_eq!(box_exec(&events)[0]["reverted"], json!(["tests/a.php"]));
+    }
+
+    #[tokio::test]
+    async fn reverted_after_failed_call() {
+        let wt = repo();
+        let run = runner(|c| Box::pin(async move {
+            std::fs::remove_file(c.target.wt.join("tests/a.php")).unwrap();
+            anyhow::bail!("box broke")
+        }));
+        let (_gw, sock, _ev, _d) = start(wt.path(), "", &["tests"], run).await;
+        let last = call(&sock, json!({"command": "rm"})).await.pop().unwrap();
+        assert_eq!(last["reverted"], json!(["tests/a.php"]));
+        assert!(wt.path().join("tests/a.php").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_calls_queue() {
+        let wt = repo();
+        let held = Arc::new(tokio::sync::Mutex::new(()));
+        let run = runner(move |mut c| { let held = held.clone(); Box::pin(async move {
+            let _g = held.lock().await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            (c.on_out)(b"done\n");
+            ok(0)
+        }) });
+        let (_gw, sock, _ev, _d) = start(wt.path(), "", &[], run).await;
+        let t0 = Instant::now();
+        let (a, b) = tokio::join!(call(&sock, json!({"command": "a"})), call(&sock, json!({"command": "b"})));
+        assert!(t0.elapsed() >= Duration::from_secs(2), "{:?}", t0.elapsed());
+        for l in [a, b] {
+            assert_eq!(outs(&l), "done\n");
+            assert_eq!((l.last().unwrap()["exit"].clone(), l.last().unwrap()["error"].clone()), (json!(0), Value::Null));
+        }
+    }
+
+    struct Flag(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Flag {
+        fn drop(&mut self) { self.0.store(true, std::sync::atomic::Ordering::SeqCst); }
+    }
+
+    #[tokio::test]
+    async fn disconnect_cancels() {
+        let wt = repo();
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let d = dropped.clone();
+        let run = runner(move |mut c| { let d = d.clone(); Box::pin(async move {
+            let _f = Flag(d);
+            (c.on_out)(b"first\n");
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            ok(0)
+        }) });
+        let (_gw, sock, events, _d) = start(wt.path(), "", &[], run).await;
+        let (r, mut w) = UnixStream::connect(&sock).await.unwrap().into_split();
+        w.write_all(b"{\"command\":\"sleep 30\"}\n").await.unwrap();
+        let mut lines = BufReader::new(r).lines();
+        assert!(lines.next_line().await.unwrap().unwrap().contains("first"));
+        drop((lines, w));
+        let t0 = Instant::now();
+        while !dropped.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(t0.elapsed() < Duration::from_secs(1), "run future not dropped");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(box_exec(&events)[0]["exit"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn box_progress_reaches_client() {
+        let wt = repo();
+        let run = runner(|mut c| Box::pin(async move {
+            (c.target.sink)("box_waiting", json!({"reason": "memory"}));
+            (c.target.sink)("box_up", json!({"waited_secs": 1}));
+            (c.on_out)(b"cmd\n");
+            ok(0)
+        }));
+        let (_gw, sock, events, _d) = start(wt.path(), "", &[], run).await;
+        let lines = call(&sock, json!({"command": "x"})).await;
+        assert_eq!(&lines[..3], &[json!({"out": "[dat] waiting for box capacity…\n"}), json!({"out": "[dat] box up\n"}), json!({"out": "cmd\n"})]);
+        let kinds: Vec<String> = events.lock().unwrap().iter().map(|(k, _)| k.clone()).collect();
+        assert_eq!(kinds, ["box_waiting", "box_up", "box_exec"]);
+    }
+
+    #[tokio::test]
+    async fn box_failure_is_a_failed_call() {
+        let wt = repo();
+        let run = runner(|_| Box::pin(async { anyhow::bail!("inner docker daemon did not start") }));
+        let (_gw, sock, events, _d) = start(wt.path(), "", &[], run).await;
+        let last = call(&sock, json!({"command": "x"})).await.pop().unwrap();
+        assert_eq!(last["exit"], Value::Null);
+        assert!(last["error"].as_str().unwrap().contains("inner docker daemon did not start"), "{last}");
+        assert_eq!(box_exec(&events)[0]["exit"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn bad_requests_get_an_error_line() {
+        let wt = repo();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = calls.clone();
+        let run = runner(move |_| { n.fetch_add(1, std::sync::atomic::Ordering::SeqCst); Box::pin(async { ok(0) }) });
+        let (_gw, sock, events, _d) = start(wt.path(), "", &[], run).await;
+        let big = format!("{{\"command\":\"{}\"}}\n", "a".repeat(70 * 1024));
+        for req in [b"not json\n".to_vec(), b"{\"command\":\"\"}\n".to_vec(), big.into_bytes()] {
+            let lines = call_raw(&sock, &req).await;
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0]["error"].is_string() && lines[0]["exit"].is_null(), "{lines:?}");
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(box_exec(&events).is_empty());
+    }
+
+    #[tokio::test]
+    async fn socket_is_private_and_removed_on_drop() {
+        use std::os::unix::fs::PermissionsExt;
+        let wt = repo();
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("box.sock");
+        std::fs::write(&sock, "").unwrap();
+        let (t, _ev) = target(wt.path(), "");
+        let s = spec(&t, &[]);
+        assert!(Gateway::start_with(&sock, "j".into(), t.clone(), s.clone(), runner(|_| Box::pin(async { ok(0) }))).await.is_err(),
+            "a non-socket file is not ours to remove");
+        std::fs::remove_file(&sock).unwrap();
+        // A stale socket from a previous run is replaced.
+        drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+        let gw = Gateway::start_with(&sock, "j".into(), t, s, runner(|_| Box::pin(async { ok(0) }))).await.unwrap();
+        assert_eq!(std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777, 0o600);
+        drop(gw);
+        assert!(!sock.exists());
+    }
+}

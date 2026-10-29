@@ -705,8 +705,8 @@ pub type Sink =std::sync::Arc<dyn Fn(&str, Value) + Send + Sync>;
 
 /// Every kind this module sends a `Sink`. A worker's box events become laptop event rows, so
 /// the laptop takes only these from it (`remote::forward_box`).
-/// gates.rs sends `gate_started` through the same sink.
-pub const SINK_KINDS: [&str; 5] = ["box_up", "box_failed", "box_waiting", "box_sweep_incomplete", "gate_started"];
+/// gates.rs sends `gate_started` and boxshell `box_exec` through the same sink.
+pub const SINK_KINDS: [&str; 6] = ["box_up", "box_failed", "box_waiting", "box_sweep_incomplete", "gate_started", "box_exec"];
 
 #[cfg(test)]
 pub fn noop_sink() -> Sink {
@@ -1067,14 +1067,36 @@ pub struct ShellResult {
     pub secs: f64,
 }
 
-/// Kills the in-box command when `shell`'s future is dropped before it finished.
-struct KillOnDrop(Option<Vec<String>>);
+/// Holds the key lock for `shell`; when the call is dropped before it finished, kills the
+/// in-box command and sweeps before the lock goes. Inside a runtime that work runs as a task,
+/// off the dropping thread; without one, the kill blocks (no sweep).
+struct ShellGuard {
+    lock: Option<std::fs::File>,
+    /// Set while the command may still run.
+    armed: Option<(PathBuf, String, Stack, String, Sink)>,
+}
 
-impl Drop for KillOnDrop {
+impl Drop for ShellGuard {
     fn drop(&mut self) {
-        if let Some(args) = self.0.take() {
-            let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            crate::runner::docker_call_sync("docker", &args, Duration::from_secs(60));
+        let Some((root, key, stack, gate, sink)) = self.armed.take() else { return };
+        let lock = self.lock.take();
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => {
+                rt.spawn(async move {
+                    let note = kill_gate(&key, &stack, &gate).await;
+                    if note.contains("failed") { eprintln!("dropped shell call in {}: {note}", box_name(&key)); }
+                    if let Err(e) = settle_sweep(&root, &key, sweep(&key).await, &sink) {
+                        eprintln!("dropped shell call in {}: {e:#}", box_name(&key));
+                    }
+                    drop(lock);
+                });
+            }
+            Err(_) => {
+                let args = kill_args(&key, &stack, &gate);
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                crate::runner::docker_call_sync("docker", &args, Duration::from_secs(60));
+                drop(lock);
+            }
         }
     }
 }
@@ -1085,14 +1107,14 @@ impl Drop for KillOnDrop {
 pub async fn shell(t: &Target, service: Option<&str>, cmd: &str, timeout: Duration, on_out: &mut (dyn FnMut(&[u8]) + Send)) -> Result<ShellResult> {
     let stack = t.repo.stack.as_ref().context("repository has no stack")?;
     anyhow::ensure!(stack.compose.is_some(), "the box shell needs a compose stack");
-    let _lock = lock_key(&t.root, &t.key).await?;
+    let lock = lock_key(&t.root, &t.key).await?;
     if let Some(failed) = ensure(t).await? {
         bail!("{}", failed.output);
     }
     let mut marked = stack.clone(); // kill_args/restart_args act on `stack.service`
     if let Some(s) = service { marked.service = Some(s.into()); }
     let gate = crate::runner::random_key()?[..12].to_string();
-    let mut guard = KillOnDrop(Some(kill_args(&t.key, &marked, &gate)));
+    let mut guard = ShellGuard { lock: Some(lock), armed: Some((t.root.clone(), t.key.clone(), marked.clone(), gate.clone(), t.sink.clone())) };
     let started = Instant::now();
     let args = exec_args(&t.key, stack, cmd, &gate, service);
     let mut child = tokio::process::Command::new("docker").args(&args).kill_on_drop(true)
@@ -1129,7 +1151,7 @@ pub async fn shell(t: &Target, service: Option<&str>, cmd: &str, timeout: Durati
         let _ = child.start_kill();
         kill_gate(&t.key, &marked, &gate).await;
     }
-    guard.0 = None;
+    guard.armed = None;
     let secs = started.elapsed().as_secs_f64();
     settle_sweep(&t.root, &t.key, sweep(&t.key).await, &t.sink)?;
     Ok(ShellResult { exit: status.and_then(|s| s.code()), timed_out, secs })
@@ -1205,7 +1227,7 @@ fn reuse_decision(running: bool, ready: bool, owner: &str, wt: &Path, same_netwo
 /// The files a new box mounts, decided before admission: resolved from the source checkout
 /// here, or on a worker the staged ones the laptop shipped. Either way, the run's branch must
 /// still ignore each one.
-fn box_files(t: &Target, stack: &Stack) -> Result<Vec<(PathBuf, String)>> {
+pub fn box_files(t: &Target, stack: &Stack) -> Result<Vec<(PathBuf, String)>> {
     match (&t.shipped, t.repo.source_path()) {
         (Some(sh), _) => {
             let staged = crate::worker::files::verify_staged(&sh.staged, &sh.files)?;
@@ -1893,7 +1915,7 @@ mod tests {
 
     #[test]
     fn sink_kinds_lists_every_kind_this_module_emits() {
-        let src = include_str!("stack.rs");
+        let src = [include_str!("stack.rs"), include_str!("boxshell/mod.rs")].concat();
         let mut found = vec![];
         for pat in ["sink)(\"", "sink(\""] {
             for rest in src.split(pat).skip(1) {
@@ -2943,6 +2965,20 @@ mod tests {
         // On this machine nothing is copied: the source checkout's files are mounted.
         let here = Target { shipped: None, ..t.clone() };
         assert_eq!(mount_files(&here, &dir, &found).unwrap(), found);
+    }
+
+    #[tokio::test]
+    async fn dropped_shell_guard_frees_the_lock_off_thread() {
+        // No box named STK-G1 exists: the kill and the sweep fail fast, and the lock still goes.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let stack: Stack = serde_yaml::from_str("compose: c.yml\nservice: app").unwrap();
+        let lock = lock_key(&root, "STK-G1").await.unwrap();
+        let t0 = Instant::now();
+        drop(ShellGuard { lock: Some(lock), armed: Some((root.clone(), "STK-G1".into(), stack, "g".into(), noop_sink())) });
+        assert!(t0.elapsed() < Duration::from_millis(200), "drop blocked for {:?}", t0.elapsed());
+        assert!(try_lock_key(&root, "STK-G1").unwrap().is_none(), "lock released before the kill ran");
+        tokio::time::timeout(Duration::from_secs(30), lock_key(&root, "STK-G1")).await.expect("lock not released").unwrap();
     }
 
     /// A box for the shell tests: the fixture's compose, open network, unique key.
