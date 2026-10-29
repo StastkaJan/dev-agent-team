@@ -578,7 +578,7 @@ impl App {
                             input: Some(digest.clone()) });
                         self.save_ctx(key, ctx)?;
                     }
-                    let out = exec.agent_job(spec, &op, &mut |_: &str, sig: &Signal| pool::apply(&mut state, sig, db::now())).await;
+                    let out = exec.agent_job(spec, &op, &mut |_: &str, sig: &Signal| pool::apply(&mut state, sig, db::now()), self.box_sink(key)).await;
                     drop(reservation);
                     (cred_id, state, remote.then_some(op), false, out)
                 }
@@ -1156,12 +1156,13 @@ impl App {
 
     /// The job's box shell (spec §4.2) and its stack note (§7, empty for a repo without `stack:`
     /// or a role without a workspace). A job with a shell gets at least 45 min: box creation
-    /// runs inside its first call. Worker jobs get none yet.
+    /// runs inside its first call. A worker job's shell runs on the worker (`remote`), whose
+    /// compose services are read from the laptop's checkout.
     pub(crate) fn box_shell(&self, key: &str, ctx: &Ctx, agent: &mut Agent, remote: bool) -> Result<(Option<ShellSpec>, String)> {
         let Ok(repo) = self.repo(ctx) else { return Ok((None, String::new())) };
         if repo.stack.is_none() || agent.workspace.mode == "none" { return Ok((None, String::new())); }
         let state = self.db(|c| Ok(c.query_row("SELECT state FROM issues WHERE key = ?1", [key], |r| r.get::<_, String>(0)).optional()?))?;
-        let allowed = !remote && state.is_some_and(|s| parse_state(&s).is_ok_and(|s| crate::boxshell::shell_allowed(repo, agent, s)));
+        let allowed = state.is_some_and(|s| parse_state(&s).is_ok_and(|s| crate::boxshell::shell_allowed(repo, agent, s)));
         let shell = match allowed {
             true => Some(ShellSpec {
                 gate: self.gate_spec(key, ctx)?,
@@ -1172,7 +1173,8 @@ impl App {
             false => None,
         };
         if shell.is_some() { agent.timeout_secs = agent.timeout_secs.max(2700); }
-        let services = shell.as_ref().and_then(|s| crate::boxshell::compose_services(&s.gate.wt, repo));
+        let services_in = match remote { true => repo.source_path(), false => shell.as_ref().map(|s| s.gate.wt.clone()) };
+        let services = services_in.filter(|_| shell.is_some()).and_then(|wt| crate::boxshell::compose_services(&wt, repo));
         let note = crate::boxshell::stack_note(repo, services.as_deref(), shell.is_some());
         Ok((shell, note))
     }
@@ -1252,7 +1254,7 @@ impl App {
     async fn settle_op(&self, key: &str, ctx: &mut Ctx, exec: &dyn Executor) -> Result<()> {
         let Some(r) = ctx.remote_op.clone().filter(|r| r.outcome.is_none()) else { return Ok(()) };
         let mut cred = self.db(|c| db::cred_state(c, &r.credential))?;
-        let out = exec.resume_job(&r.op, &r.job, &mut |_: &str, sig: &Signal| pool::apply(&mut cred, sig, db::now())).await;
+        let out = exec.resume_job(&r.op, &r.job, &mut |_: &str, sig: &Signal| pool::apply(&mut cred, sig, db::now()), self.box_sink(key)).await;
         match out {
             Ok(o) => {
                 self.db(|c| db::save_cred_state(c, &cred))?;
@@ -2082,8 +2084,13 @@ mod tests {
         let note = unchanged("plain", false);
         assert!(note.contains("gate_failure") && !note.contains("dat-box"), "{note}");
         assert_eq!(unchanged("bare", false), "");
-        // Worker jobs get their box shell later (the daemon serves it).
-        assert!(!unchanged("shell", true).contains("dat-box"));
+        // Worker jobs get one too (the daemon serves it), without the laptop's checkout.
+        let mut a = agent("rw", &["tests"], &[]);
+        let on_worker = Ctx { worker: Some("desk".into()), ..ctx("shell") };
+        let (spec, note) = app.box_shell("S-1", &on_worker, &mut a, true).unwrap();
+        let spec = spec.expect("a worker job of an agent_shell repo");
+        assert!(a.timeout_secs == 2700 && note.contains("dat-box"), "{note}");
+        assert!(spec.gate.repo.source.is_none() && spec.gate.files.is_empty());
         // No box in this state.
         app.db(|c| { set_state(c, IssueState::ReviewLoop); Ok(()) }).unwrap();
         assert!(!unchanged("shell", false).contains("dat-box"));

@@ -192,10 +192,10 @@ pub trait Executor: Send + Sync {
     /// Box teardown plus worktree removal (Plan 3's migration cleans an old worker with it).
     fn forget<'a>(&'a self, key: &'a str) -> BoxFut<'a, ()>;
     /// Runs one agent job. `op` is the caller's id for it: a worker resumes the same op after
-    /// a reconnect or a laptop restart.
-    fn agent_job<'a>(&'a self, spec: JobSpec, op: &'a str, on_line: LineSink<'a>) -> BoxFut<'a, Outcome>;
+    /// a reconnect or a laptop restart. Its box shell's events (`spec.shell`) go to `sink`.
+    fn agent_job<'a>(&'a self, spec: JobSpec, op: &'a str, on_line: LineSink<'a>, sink: stack::Sink) -> BoxFut<'a, Outcome>;
     /// Follows agent op `op` (job `job`), started before a `dat serve` restart, to its outcome.
-    fn resume_job<'a>(&'a self, op: &'a str, job: &'a str, on_line: LineSink<'a>) -> BoxFut<'a, Outcome>;
+    fn resume_job<'a>(&'a self, op: &'a str, job: &'a str, on_line: LineSink<'a>, sink: stack::Sink) -> BoxFut<'a, Outcome>;
     /// The caller has stored agent op `op`'s outcome: the executor may forget it. Until then a
     /// `resume_job` returns the same outcome again. No-op here.
     fn ack(&self, _op: &str) -> Result<()> {
@@ -452,14 +452,11 @@ impl Executor for LocalExecutor {
         })
     }
 
-    fn agent_job<'a>(&'a self, spec: JobSpec, _op: &'a str, on_line: LineSink<'a>) -> BoxFut<'a, Outcome> {
-        Box::pin(async move {
-            let sink = match &spec.shell { Some(s) => event_sink(&self.root, &s.gate.key), None => std::sync::Arc::new(|_: &str, _| {}) };
-            self.run_agent(spec, on_line, sink).await
-        })
+    fn agent_job<'a>(&'a self, spec: JobSpec, _op: &'a str, on_line: LineSink<'a>, sink: stack::Sink) -> BoxFut<'a, Outcome> {
+        Box::pin(self.run_agent(spec, on_line, sink))
     }
 
-    fn resume_job<'a>(&'a self, _op: &'a str, job: &'a str, _on_line: LineSink<'a>) -> BoxFut<'a, Outcome> {
+    fn resume_job<'a>(&'a self, _op: &'a str, job: &'a str, _on_line: LineSink<'a>, _sink: stack::Sink) -> BoxFut<'a, Outcome> {
         Box::pin(async move { bail!("job {job} ran on this machine; it did not survive the restart") })
     }
 
@@ -645,6 +642,23 @@ mod tests {
         let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\nstack: {compose: c.yml, service: app, agent_shell: true}").unwrap();
         let gate = GateSpec { key: "K-1".into(), repo_name: "r".into(), repo, wt: wt.into(), base_sha: None, managed: true, files: vec![] };
         crate::boxshell::ShellSpec { gate, readonly: vec!["tests".into()], whole_ro: false, writable: vec![] }
+    }
+
+    /// A shell travels to a worker in the job's arguments; a job without one is sent as before
+    /// (no `shell` key), and an older laptop's job, without the key, still parses.
+    #[test]
+    fn jobspec_with_shell_round_trips() {
+        let mut job = crate::worker::testing::fake_job(&["x"], 0);
+        let plain = serde_json::to_value(&job).unwrap();
+        assert!(plain.get("shell").is_none(), "{plain}");
+        assert!(serde_json::from_value::<JobSpec>(plain).unwrap().shell.is_none());
+        job.shell = Some(shell_spec(Path::new("/w/data/worktrees/K-1")));
+        let v = serde_json::to_value(&job).unwrap();
+        let back: JobSpec = serde_json::from_value(v.clone()).unwrap();
+        let shell = back.shell.as_ref().expect("the shell survives");
+        assert_eq!((shell.gate.key.as_str(), shell.readonly.as_slice(), shell.whole_ro), ("K-1", &["tests".to_string()][..], false));
+        assert!(shell.gate.repo.stack.as_ref().unwrap().agent_shell);
+        assert_eq!(serde_json::to_value(&back).unwrap(), v);
     }
 
     #[tokio::test]

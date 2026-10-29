@@ -2,7 +2,7 @@
 //! protocol client.
 
 use crate::config::{Agent, Workspace};
-use crate::executor::{BoxFut, Executor, FetchSpec, GateKind, GateSpec, GitOp, GitOut, JobSpec, LineSink, Reaped, SyncSpec, WorktreeSpec};
+use crate::executor::{BoxFut, Executor, FetchSpec, GateKind, GateSpec, GitOp, GitOut, JobSpec, LineSink, Reaped, ShippedFile, SyncSpec, WorktreeSpec};
 use crate::gates::GateResult;
 use crate::runner::Outcome;
 use crate::worker::proto::{self, Msg};
@@ -31,7 +31,24 @@ pub(crate) fn fake_job(lines: &[&str], gap_ms: u64) -> JobSpec {
     }
 }
 
-/// Agent jobs from `fake_job` inputs, a gate that reports one box event, canned git, and a
+/// A `fake_job` with a box shell on worktree `wt` (key K-1) of an `agent_shell` repo, whose
+/// `files:` the laptop resolved to `files`: a role the shell is for (Bash, egress, a workspace).
+pub(crate) fn shell_job(wt: &Path, files: Vec<ShippedFile>) -> JobSpec {
+    let mut job = fake_job(&["x"], 0);
+    job.agent.tools = vec!["Bash".into()];
+    job.agent.egress = vec!["registry.npmjs.org".into()];
+    job.agent.workspace = Workspace { mode: "rw".into(), readonly: vec!["tests".into()], writable: vec![] };
+    job.worktree = Some(wt.into());
+    let stack = if files.is_empty() { "{compose: c.yml, service: app, agent_shell: true}" }
+        else { "{compose: c.yml, service: app, agent_shell: true, files: [.env.local]}" };
+    let repo: crate::profile::Repo = serde_yaml::from_str(&format!("vcs: local\nstack: {stack}")).unwrap();
+    let gate = GateSpec { key: "K-1".into(), repo_name: "aym".into(), repo, wt: wt.into(), base_sha: None, managed: true, files };
+    job.shell = Some(crate::boxshell::ShellSpec { gate, readonly: vec!["tests".into()], whole_ro: false, writable: vec![] });
+    job
+}
+
+/// Agent jobs from `fake_job` inputs (a job with a shell reports one `box_exec`; with
+/// `input.staged_probe` its output's `staged` says whether that path existed when it started), a gate that reports one box event, canned git, and a
 /// reap that echoes its `keep`.
 pub(crate) struct FakeExecutor;
 
@@ -60,8 +77,12 @@ impl Executor for FakeExecutor {
         Box::pin(async { Ok(()) })
     }
 
-    fn agent_job<'a>(&'a self, spec: JobSpec, _op: &'a str, on_line: LineSink<'a>) -> BoxFut<'a, Outcome> {
+    fn agent_job<'a>(&'a self, spec: JobSpec, _op: &'a str, on_line: LineSink<'a>, sink: crate::stack::Sink) -> BoxFut<'a, Outcome> {
         Box::pin(async move {
+            let staged = spec.input["staged_probe"].as_str().map(|p| Path::new(p).exists());
+            if spec.shell.is_some() {
+                sink("box_exec", json!({"job": spec.id, "command": "echo ok", "exit": 0}));
+            }
             if spec.input["print_env"] == true {
                 let env = format!("{}={}", spec.token.0, spec.token.1);
                 on_line(&env, &dat_core::stream::parse_line(&env));
@@ -86,11 +107,14 @@ impl Executor for FakeExecutor {
             if spec.input["echo_refs"] == true {
                 output["refs"] = json!(spec.refs);
             }
+            if let Some(s) = staged {
+                output["staged"] = json!(s);
+            }
             Ok(Outcome { output: Some(output), ..Default::default() })
         })
     }
 
-    fn resume_job<'a>(&'a self, _op: &'a str, _job: &'a str, _on_line: LineSink<'a>) -> BoxFut<'a, Outcome> {
+    fn resume_job<'a>(&'a self, _op: &'a str, _job: &'a str, _on_line: LineSink<'a>, _sink: crate::stack::Sink) -> BoxFut<'a, Outcome> {
         Box::pin(async { bail!("fake executor: nothing to resume") })
     }
 
@@ -162,7 +186,7 @@ impl Executor for ScriptedExecutor {
         self.0.forget(key)
     }
 
-    fn agent_job<'a>(&'a self, spec: JobSpec, _op: &'a str, on_line: LineSink<'a>) -> BoxFut<'a, Outcome> {
+    fn agent_job<'a>(&'a self, spec: JobSpec, _op: &'a str, on_line: LineSink<'a>, _sink: crate::stack::Sink) -> BoxFut<'a, Outcome> {
         Box::pin(async move {
             if let Some(wt) = &spec.worktree {
                 std::fs::write(wt.join("agent.txt"), &spec.id)?;
@@ -177,8 +201,8 @@ impl Executor for ScriptedExecutor {
         })
     }
 
-    fn resume_job<'a>(&'a self, op: &'a str, job: &'a str, on_line: LineSink<'a>) -> BoxFut<'a, Outcome> {
-        self.0.resume_job(op, job, on_line)
+    fn resume_job<'a>(&'a self, op: &'a str, job: &'a str, on_line: LineSink<'a>, sink: crate::stack::Sink) -> BoxFut<'a, Outcome> {
+        self.0.resume_job(op, job, on_line, sink)
     }
 
     fn cancel<'a>(&'a self, op: &'a str) -> BoxFut<'a, ()> {
