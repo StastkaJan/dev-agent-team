@@ -588,7 +588,7 @@ const MAX_FILES_PER_PATTERN: usize = 50;
 /// `files:` patterns → (file in the source checkout, path in the worktree): each match a
 /// regular file inside the checkout that the checkout ignores, at most 50 per pattern. The
 /// source's half of the rules; `check_branch_ignores` is the run's branch's half.
-pub fn resolve_source_files(source: &Path, patterns: &[String]) -> anyhow::Result<Vec<(PathBuf, String)>> {
+fn resolve_patterns(source: &Path, patterns: &[String]) -> anyhow::Result<Vec<(PathBuf, String)>> {
     if patterns.is_empty() {
         return Ok(vec![]);
     }
@@ -637,9 +637,27 @@ pub fn check_branch_ignores(wt: &Path, rels: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The stack's `files:` as (file to mount, path in the worktree): patterns from the source
+/// checkout, then each `{path, from}` entry's own `from` file (absolute, private), which
+/// replaces any checkout copy of that path.
+pub fn resolve_source_files(source: &Path, stack: &Stack) -> anyhow::Result<Vec<(PathBuf, String)>> {
+    let patterns: Vec<String> = stack.files.iter().filter_map(|f| match f {
+        crate::profile::FileEntry::Pattern(p) => Some(p.clone()),
+        _ => None,
+    }).collect();
+    let mut out = resolve_patterns(source, &patterns)?;
+    for (path, from) in stack.mapped() {
+        anyhow::ensure!(from.is_absolute(), "files: {path:?} `from` {} must be an absolute path (is HOME set?)", from.display());
+        crate::profile::check_from_file(&from)?;
+        out.retain(|(_, r)| r != &path);
+        out.push((from, path));
+    }
+    Ok(out)
+}
+
 /// Both halves on one machine: the source checkout's files, still ignored in the worktree.
-pub fn resolve_files(source: &Path, wt: &Path, patterns: &[String]) -> anyhow::Result<Vec<(PathBuf, String)>> {
-    let files = resolve_source_files(source, patterns)?;
+pub fn resolve_files(source: &Path, wt: &Path, stack: &Stack) -> anyhow::Result<Vec<(PathBuf, String)>> {
+    let files = resolve_source_files(source, stack)?;
     check_branch_ignores(wt, &files.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>())?;
     Ok(files)
 }
@@ -1109,7 +1127,7 @@ fn box_files(t: &Target, stack: &Stack) -> Result<Vec<(PathBuf, String)>> {
             check_branch_ignores(&t.wt, &staged.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>())?;
             Ok(staged)
         }
-        (None, Some(src)) => resolve_files(&src, &t.wt, &stack.patterns()),
+        (None, Some(src)) => resolve_files(&src, &t.wt, stack),
         (None, None) if stack.patterns().is_empty() => Ok(vec![]),
         (None, None) => bail!("`files:` needs the repository's `source` checkout"),
     }
@@ -2327,6 +2345,67 @@ mod tests {
         assert!(std::process::Command::new("git").arg("-C").arg(dir).args(args).status().unwrap().success());
     }
 
+    fn stk(pats: &[&str]) -> Stack {
+        let files = pats.iter().map(|p| crate::profile::FileEntry::Pattern(p.to_string())).collect();
+        Stack { files, ..mapped_stack(&[]) }
+    }
+
+    fn mapped_stack(m: &[(&str, &Path)]) -> Stack {
+        let files: Vec<String> = m.iter().map(|(p, f)| format!("{{path: {p}, from: {}}}", f.display())).collect();
+        serde_yaml::from_str(&format!("compose: c.yml\nfiles: [{}]\n", files.join(", "))).unwrap()
+    }
+
+    /// A git repo ignoring `.env.local` (checkout has "A" if `checkout`) and a 0600 `from` file with "B".
+    fn mapped_fixture(ignore: bool, checkout: bool, mode: u32) -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, wt) = (tmp.path().join("src"), tmp.path().join("wt"));
+        for d in [&src, &wt] {
+            std::fs::create_dir_all(d).unwrap();
+            git_in(d, &["init", "-q"]);
+            std::fs::write(d.join(".gitignore"), if ignore { ".env.local\n" } else { "" }).unwrap();
+        }
+        if checkout { std::fs::write(src.join(".env.local"), "A").unwrap(); }
+        let from = tmp.path().join("box.env");
+        std::fs::write(&from, "B").unwrap();
+        std::fs::set_permissions(&from, std::fs::Permissions::from_mode(mode)).unwrap();
+        (tmp, src, wt, from)
+    }
+
+    #[test]
+    fn mapped_file_mounts_from_its_own_source() {
+        let (_t, src, wt, from) = mapped_fixture(true, true, 0o600);
+        let got = resolve_files(&src, &wt, &mapped_stack(&[(".env.local", &from)])).unwrap();
+        assert_eq!(got, [(from, ".env.local".to_string())]);
+    }
+
+    #[test]
+    fn mapped_file_must_be_ignored() {
+        let (_t, src, wt, from) = mapped_fixture(false, false, 0o600);
+        let err = resolve_files(&src, &wt, &mapped_stack(&[(".env.local", &from)])).unwrap_err().to_string();
+        assert!(err.contains(".env.local") && err.contains("not ignored"), "{err}");
+    }
+
+    #[test]
+    fn mapped_file_mode_checked() {
+        let (_t, src, wt, from) = mapped_fixture(true, true, 0o644);
+        assert!(resolve_files(&src, &wt, &mapped_stack(&[(".env.local", &from)])).unwrap_err().to_string().contains("0600"));
+    }
+
+    #[test]
+    fn mapped_file_without_checkout_copy() {
+        let (_t, src, wt, from) = mapped_fixture(true, false, 0o400);
+        let got = resolve_files(&src, &wt, &mapped_stack(&[(".env.local", &from)])).unwrap();
+        assert_eq!(got, [(from, ".env.local".to_string())]);
+    }
+
+    #[test]
+    fn mapped_file_from_must_be_absolute() {
+        let (_t, src, wt, _) = mapped_fixture(true, true, 0o600);
+        let err = resolve_files(&src, &wt, &mapped_stack(&[(".env.local", Path::new("rel/box.env"))])).unwrap_err().to_string();
+        assert!(err.contains(".env.local") && err.contains("absolute"), "{err}");
+    }
+
     #[test]
     fn files_must_be_ignored_regular_files() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2339,29 +2418,29 @@ mod tests {
         std::fs::write(src.join(".env"), "SECRET=1").unwrap();
         std::fs::write(src.join("backend/src/a/config/config.local.neon"), "x").unwrap();
         std::fs::write(src.join("tracked.txt"), "t").unwrap();
-        let got = resolve_files(&src, &wt, &[".env".into(), "backend/src/*/config/config.local.neon".into()]).unwrap();
+        let got = resolve_files(&src, &wt, &stk(&[".env", "backend/src/*/config/config.local.neon"])).unwrap();
         let rels: Vec<&str> = got.iter().map(|(_, r)| r.as_str()).collect();
         assert_eq!(rels, [".env", "backend/src/a/config/config.local.neon"]);
         assert_eq!(got[0].0, src.join(".env"));
-        assert!(resolve_files(&src, &wt, &["tracked.txt".into()]).unwrap_err().to_string().contains("matched nothing"));
+        assert!(resolve_files(&src, &wt, &stk(&["tracked.txt"])).unwrap_err().to_string().contains("matched nothing"));
         git_in(&src, &["add", "tracked.txt"]);
-        let err = resolve_files(&src, &wt, &["tracked.txt".into()]).unwrap_err().to_string();
+        let err = resolve_files(&src, &wt, &stk(&["tracked.txt"])).unwrap_err().to_string();
         assert!(err.contains("tracked by git") && err.contains("remove it from `files:`"), "{err}");
         std::fs::write(wt.join(".gitignore"), "").unwrap(); // the branch no longer ignores it
-        assert!(resolve_files(&src, &wt, &[".env".into()]).unwrap_err().to_string().contains("not ignored"));
+        assert!(resolve_files(&src, &wt, &stk(&[".env"])).unwrap_err().to_string().contains("not ignored"));
         std::fs::write(wt.join(".gitignore"), ".env\n").unwrap();
         std::os::unix::fs::symlink("/etc/passwd", src.join("link.env")).unwrap();
         std::fs::write(src.join(".gitignore"), ".env\n*.env\n").unwrap();
         std::fs::write(wt.join(".gitignore"), ".env\n*.env\n").unwrap();
-        assert!(resolve_files(&src, &wt, &["link.env".into()]).unwrap_err().to_string().contains("regular file"));
+        assert!(resolve_files(&src, &wt, &stk(&["link.env"])).unwrap_err().to_string().contains("regular file"));
         // A directory pattern is a pathspec that matches everything ignored below it.
         std::fs::create_dir_all(src.join("vendor")).unwrap();
         std::fs::write(src.join(".gitignore"), ".env\n*.env\nvendor/\n").unwrap();
         std::fs::write(wt.join(".gitignore"), ".env\n*.env\nvendor/\n").unwrap();
         for i in 0..51 { std::fs::write(src.join(format!("vendor/f{i}")), "x").unwrap(); }
-        let err = resolve_files(&src, &wt, &["vendor".into()]).unwrap_err().to_string();
+        let err = resolve_files(&src, &wt, &stk(&["vendor"])).unwrap_err().to_string();
         assert!(err.contains("files: vendor matched 51 files; list files, not directories"), "{err}");
-        assert!(resolve_files(&src, &wt, &[":(exclude)x".into()]).unwrap_err().to_string().contains("pathspec"));
+        assert!(resolve_files(&src, &wt, &stk(&[":(exclude)x"])).unwrap_err().to_string().contains("pathspec"));
     }
 
     #[test]
@@ -2376,10 +2455,10 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("secret"), "s").unwrap();
         std::os::unix::fs::symlink(&outside, src.join("out")).unwrap();
-        assert_eq!(resolve_source_files(&src, &[".env".into()]).unwrap(), [(src.join(".env"), ".env".to_string())]);
-        assert!(resolve_source_files(&src, &["out/secret".into()]).is_err(), "never through a symlinked directory");
-        assert!(resolve_source_files(&src, &["out".into()]).unwrap_err().to_string().contains("regular file"));
-        assert!(resolve_source_files(&src, &[]).unwrap().is_empty());
+        assert_eq!(resolve_patterns(&src, &[".env".into()]).unwrap(), [(src.join(".env"), ".env".to_string())]);
+        assert!(resolve_patterns(&src, &["out/secret".into()]).is_err(), "never through a symlinked directory");
+        assert!(resolve_patterns(&src, &["out".into()]).unwrap_err().to_string().contains("regular file"));
+        assert!(resolve_patterns(&src, &[]).unwrap().is_empty());
         // Git refuses `out/secret` itself; the canonical check stands behind it.
         let inside = src.canonicalize().unwrap();
         assert!(inside_checkout(&inside, &src.join(".env"), ".env").is_ok());

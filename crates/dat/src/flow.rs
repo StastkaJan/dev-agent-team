@@ -1159,7 +1159,7 @@ impl App {
         let files = match (&ctx.worker, &repo.stack) {
             (Some(_), Some(st)) if !st.files.is_empty() => {
                 let source = repo.source_path().context("`files:` need the repository's `source` checkout")?;
-                crate::stack::resolve_source_files(&source, &st.patterns())?.into_iter()
+                crate::stack::resolve_source_files(&source, st)?.into_iter()
                     // The mode shipped is `read_for_shipping`'s, which reads each file once.
                     .map(|(src, rel)| Ok(ShippedFile { size: std::fs::metadata(&src)?.len(), mode: 0, rel, src }))
                     .collect::<Result<Vec<_>>>()?
@@ -2792,5 +2792,25 @@ mod tests {
         assert_eq!(spec.files.iter().map(|f| (f.rel.as_str(), f.size)).collect::<Vec<_>>(), [(".env.local", 12)]);
         let sent = serde_json::to_string(&spec).unwrap();
         assert!(!sent.contains("sekrit") && !sent.contains(&src.display().to_string()), "{sent}");
+    }
+
+    #[test]
+    fn worker_gates_ship_the_from_file_not_the_checkout_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        crate::worker::testing::repo_with_commits(&src, 1);
+        std::fs::write(src.join(".gitignore"), ".env.local\n").unwrap();
+        std::fs::write(src.join(".env.local"), "TOKEN=sekrit-checkout").unwrap();
+        let from = tmp.path().join("box.env");
+        std::fs::write(&from, "T=scoped").unwrap();
+        std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o600)).unwrap();
+        profile::test_bundle(tmp.path(), "workers:\n  w: {root: /unused, command: ['true']}\n",
+            &format!("aym: {{vcs: local, source: '{}', base: master, stack: {{dockerfile: Dockerfile, files: [{{path: .env.local, from: '{}'}}]}}}}\n", src.display(), from.display()));
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        let ctx = Ctx { repo: Some("aym".into()), worktree: Some(tmp.path().join("wt")), worker: Some("w".into()), ..Default::default() };
+        let spec = app.gate_spec("A-1", &ctx).unwrap();
+        assert_eq!(spec.files.iter().map(|f| (f.rel.as_str(), f.size)).collect::<Vec<_>>(), [(".env.local", 8)]);
     }
 }
