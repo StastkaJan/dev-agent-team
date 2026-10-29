@@ -314,8 +314,8 @@ workflow in Codex and Claude Code.
 | `profiles/<name>/repos.yaml` | Repos: VCS, checkout, base branch, layout, commands, UAT |
 | `config/local/<name>/` | Your Settings overrides of that profile (gitignored, diff only) |
 | `config/active_profile` | Active profile on this machine (gitignored) |
-| `.env` | All secrets: `CLAUDE_TOKEN_<ID>` per subscription, Jira, Bitbucket ([.env.example](.env.example)) |
-| `config/credentials.yaml` | Optional: credential pool settings (default: every `CLAUDE_TOKEN_<ID>` in `.env`) |
+| `.env` | All secrets: `CLAUDE_TOKEN_<ID>` / `CODEX_TOKEN_<ID>` per subscription, Jira, Bitbucket ([.env.example](.env.example)) |
+| `config/credentials.yaml` | Optional: credential pool settings (default: every `CLAUDE_TOKEN_<ID>` and `CODEX_TOKEN_<ID>` in `.env`) |
 
 Profiles deep-merge over `profiles/default`, so a profile only lists what differs.
 

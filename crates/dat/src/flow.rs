@@ -547,7 +547,7 @@ impl App {
                             self.creds.iter().map(|cr| Ok((cr.id.clone(), db::cred_state(c, &cr.id)?))).collect()
                         })?;
                         let mut running = self.running.lock().unwrap();
-                        let Some(id) = pool::select(&self.creds, &states, &running, ctx.sticky.as_deref(), db::now())
+                        let Some(id) = pool::select(&self.creds, Some(crate::config::is_codex(&agent.model)), &states, &running, ctx.sticky.as_deref(), db::now())
                         else {
                             return Err(NoQuota.into());
                         };
@@ -883,7 +883,7 @@ impl App {
             self.creds.iter().map(|cr| Ok((cr.id.clone(), db::cred_state(c, &cr.id)?))).collect()
         })?;
         let running = self.running.lock().unwrap();
-        Ok(pool::select(&self.creds, &states, &running, None, db::now()).is_some())
+        Ok(pool::select(&self.creds, None, &states, &running, None, db::now()).is_some())
     }
 
     fn waiting_for_me(&self, key: &str, state: IssueState, ctx: &mut Ctx) -> Result<IssueState> {
@@ -2256,7 +2256,7 @@ mod tests {
             lead.prompt = self.laptop.path().join("prompts/lead.md");
             lead.output_schema = self.laptop.path().join("lead.json");
             app.agents.insert("lead".into(), lead);
-            app.creds = vec![Credential { id: "c1".into(), kind: "subscription".into(), max_concurrent: 2, reserve_for_human: false, enabled: true }];
+            app.creds = vec![Credential { id: "c1".into(), kind: "subscription".into(), max_concurrent: 2, reserve_for_human: false, enabled: true, codex: false }];
             app.remotes.lock().unwrap().insert("w".into(), Arc::new(remote));
             app
         }

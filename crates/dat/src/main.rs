@@ -617,7 +617,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Creds { refresh } => {
             for c in config::load_credentials(&root)? {
-                if refresh {
+                if refresh && !c.codex {
                     let mut s = db::cred_state(&conn, &c.id)?;
                     runner::probe(&root, &c.id, &c.token(&root)?, |sig| pool::apply(&mut s, sig, db::now())).await?;
                     db::save_cred_state(&conn, &s)?;
@@ -664,7 +664,7 @@ async fn main() -> Result<()> {
                     .map(|c| Ok((c.id.clone(), db::cred_state(&conn, &c.id)?)))
                     .collect::<Result<_>>()?;
                 let Some(cred_id) =
-                    pool::select(&creds, &states, &HashMap::new(), sticky.as_deref(), db::now())
+                    pool::select(&creds, Some(config::is_codex(model.as_deref().unwrap_or(&agent.model))), &states, &HashMap::new(), sticky.as_deref(), db::now())
                 else {
                     bail!("no credential available (quota); see `dat creds`");
                 };

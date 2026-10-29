@@ -3,7 +3,7 @@
 FROM node:24-bookworm-slim
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright NODE_PATH=/usr/local/lib/node_modules
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates ripgrep \
-    && npm install -g @anthropic-ai/claude-code playwright \
+    && npm install -g @anthropic-ai/claude-code @openai/codex playwright \
     && playwright install --with-deps chromium \
     && npm cache clean --force && rm -rf /var/lib/apt/lists/*
 USER node

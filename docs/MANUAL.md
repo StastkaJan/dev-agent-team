@@ -62,6 +62,21 @@ Claude subscription tokens come from `claude setup-token`. API keys
 (`sk-ant-api…`) work too. Add as many subscriptions as you have. The team spreads
 work across them and switches when one runs out of quota.
 
+**Codex (OpenAI).** For a ChatGPT plan run `scripts/credentials-add.sh --codex
+<name>` (device code login in the agent image; enable device code login in
+ChatGPT's security settings if it is refused). It is saved as
+`CODEX_TOKEN_<NAME>` in `.env` and shows as "(Codex)" under Subscriptions. It
+makes a login just for dat: don't paste your own `~/.codex/auth.json`, since
+your codex and dat would both refresh it and get logged out. An OpenAI API key
+goes into `.env` as `CODEX_TOKEN_<NAME>=sk-proj-…`. An agent
+whose model starts with `gpt-` or contains `codex` (e.g. `model: gpt-6.1-sol` in
+`config/agents.yaml` or a package) runs `codex exec` in the same agent image, on
+OpenAI credentials only; Claude models never get one. dat refreshes a ChatGPT
+login itself and gives a job only its access token. The egress gets
+`api.openai.com` and `chatgpt.com` in place of `api.anthropic.com`. Codex has no
+`tools`, `max_turns` or helper subagents: the workspace mounts and
+`timeout_secs` bound it.
+
 ## 3. Pick your profile
 
 A **profile** describes a team's tracker and repositories. Profiles live in
