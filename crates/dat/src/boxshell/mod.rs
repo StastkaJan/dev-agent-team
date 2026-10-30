@@ -378,7 +378,7 @@ pub fn taint_marker(wt: &Path) -> PathBuf {
 pub fn discard_work(wt: &Path) -> Result<()> {
     let marker = taint_marker(wt);
     std::fs::write(&marker, b"").with_context(|| marker.display().to_string())?;
-    guard::remove_special_rule_files(wt, &[], true).context("removing special rule files")?;
+    guard::remove_special_rule_files(wt, &[], true, &Default::default()).context("removing special rule files")?;
     crate::git::reset_to(wt, "HEAD").context("resetting the worktree to HEAD")?;
     std::fs::remove_file(&marker).with_context(|| marker.display().to_string())?;
     Ok(())

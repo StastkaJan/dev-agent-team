@@ -58,6 +58,9 @@ pub struct Snapshot {
     /// Ignore-rule files in the worktree outside the read-only paths, as `take` saw them:
     /// `restore` lists with these rules.
     rules: Vec<(PathBuf, Option<Entry>)>,
+    /// Directories under the read-only paths that were ignored at take: git never enters them,
+    /// and neither does `remove_special_rule_files`.
+    ignored: BTreeSet<PathBuf>,
     /// Per file, an `lstat` known to go with the snapshot's bytes: such a file isn't read.
     seen: Mutex<HashMap<PathBuf, Meta>>,
 }
@@ -70,10 +73,10 @@ impl Drop for Snapshot {
 
 /// How long one `git ls-files` may take: a rule file git blocks on (a fifo planted after
 /// `remove_special_rule_files` looked) must not hang a restore.
-const LS_LIMIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 5 } else { 300 });
+pub(crate) const GIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 5 } else { 300 });
 
 /// `cmd`'s output; killed, and an error, after `limit`.
-fn output_within(mut cmd: std::process::Command, limit: std::time::Duration) -> Result<std::process::Output> {
+pub(crate) fn output_within(mut cmd: std::process::Command, limit: std::time::Duration) -> Result<std::process::Output> {
     use std::process::Stdio;
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let drain = |r: Option<Box<dyn Read + Send>>| std::thread::spawn(move || {
@@ -105,7 +108,7 @@ fn ls(wt: &Path, flags: &[&str], specs: &[String]) -> Result<Vec<PathBuf>> {
         let mut cmd = crate::git::git_cmd(wt)?;
         cmd.env("LC_ALL", "C").args(["ls-files", "-z", "--cached", "--others"]).args(flags);
         if !specs.is_empty() { cmd.arg("--").args(specs); }
-        let out = output_within(cmd, LS_LIMIT).context("git ls-files")?;
+        let out = output_within(cmd, GIT_LIMIT).context("git ls-files")?;
         ensure!(out.status.success(), "git ls-files: {}", String::from_utf8_lossy(&out.stderr).trim());
         // A directory git can't open hides what's in it (a command may have made it so): the
         // owner gets rwx on it back, and git lists again.
@@ -155,6 +158,17 @@ fn list(wt: &Path, paths: &[String], whole: bool, except: &[String]) -> Result<V
     ls(wt, &["--exclude-standard"], &excluding(if whole { vec![] } else { paths.to_vec() }, except))
 }
 
+/// Directories under `paths` (the whole tree when `whole`) that git ignores.
+fn ignored_dirs(wt: &Path, paths: &[String], whole: bool, except: &[String]) -> Result<BTreeSet<PathBuf>> {
+    if !whole && paths.is_empty() { return Ok(BTreeSet::new()); }
+    let mut cmd = crate::git::git_cmd(wt)?;
+    cmd.env("LC_ALL", "C").args(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--"])
+        .args(excluding(if whole { vec![] } else { paths.to_vec() }, except));
+    let out = output_within(cmd, GIT_LIMIT).context("git ls-files --ignored")?;
+    ensure!(out.status.success(), "git ls-files --ignored: {}", String::from_utf8_lossy(&out.stderr).trim());
+    Ok(out.stdout.split(|b| *b == 0).filter_map(|p| p.strip_suffix(b"/")).map(|p| PathBuf::from(OsStr::from_bytes(p))).collect())
+}
+
 /// The `.gitignore`s under the read-only paths (outside `except`) that git lists, also one
 /// that ignores itself (a command-line `!.gitignore` outranks every rule file). Ignored
 /// directories (vendor/, node_modules/) aren't walked: a rule file in one hides nothing that
@@ -191,8 +205,10 @@ fn special(ft: FileType) -> bool {
 /// `whole`) that isn't a regular file, a symlink or a directory: under the paths (never into a
 /// nested repository, which git doesn't enter) and in the rule files that reach them from
 /// outside (`outside_rules`). Git opens those with a blocking read: a fifo hangs it. Returns
-/// the paths removed. Never follows a symlink.
-pub fn remove_special_rule_files(wt: &Path, paths: &[String], whole: bool) -> Result<Vec<String>> {
+/// the paths removed. Never follows a symlink. Directories in `skip` (ignored at take time: git
+/// doesn't enter them, so their rule files are never read) are left alone, and so is a
+/// directory that can't be opened: nothing here changes its permissions.
+pub fn remove_special_rule_files(wt: &Path, paths: &[String], whole: bool, skip: &BTreeSet<PathBuf>) -> Result<Vec<String>> {
     let mut removed = vec![];
     let mut zap = |dir: &OwnedFd, name: &OsStr, rel: &Path| -> Result<()> {
         let st = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -213,16 +229,17 @@ pub fn remove_special_rule_files(wt: &Path, paths: &[String], whole: bool) -> Re
     // descriptor per directory waiting.
     let mut todo: Vec<PathBuf> = if whole { vec![PathBuf::new()] } else { paths.iter().map(|p| PathBuf::from(p.trim_end_matches('/'))).collect() };
     while let Some(rel) = todo.pop() {
+        if skip.contains(&rel) { continue; }
         let opened = match rel.as_os_str().is_empty() {
             true => rustix::fs::open(wt, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).map(Some),
             false => match parent(wt, &rel, false)? {
-                Some((p, n)) => open_dir(&p, &n).map(Some),
+                Some((p, n)) => rustix::fs::openat(&p, &n, DIR, Mode::empty()).map(Some),
                 None => Ok(None),
             },
         };
         let dir = match opened {
             Ok(Some(d)) => d,
-            Ok(None) | Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => continue,
+            Ok(None) | Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::ACCESS | Errno::PERM) => continue,
             Err(e) => return Err(e).with_context(|| rel.display().to_string()),
         };
         let (mut subdirs, mut nested) = (vec![], false);
@@ -457,9 +474,10 @@ pub fn take(wt: &Path, readonly: &[String], whole: bool, except: &[String], stor
     std::fs::DirBuilder::new().mode(0o700).create(store).with_context(|| store.display().to_string())?;
     // From here an error drops `snap`, and the store with it.
     let mut snap = Snapshot { paths: readonly.to_vec(), whole, except: except.to_vec(), store: store.into(),
-        files: BTreeMap::new(), rules: vec![], seen: Default::default() };
+        files: BTreeMap::new(), rules: vec![], ignored: BTreeSet::new(), seen: Default::default() };
     let mut n = 0;
-    remove_special_rule_files(wt, readonly, whole)?;
+    remove_special_rule_files(wt, readonly, whole, &BTreeSet::new())?;
+    snap.ignored = ignored_dirs(wt, readonly, whole, except)?;
     let mut names = list(wt, readonly, whole, except)?;
     names.extend(ro_ignore_files(wt, readonly, whole, except)?);
     for p in names {
@@ -533,7 +551,7 @@ impl Snapshot {
         let mut errs: BTreeMap<PathBuf, anyhow::Error> = BTreeMap::new();
         let mut other: Vec<String> = vec![];
         // Before git reads any rule file: none may be one it blocks on.
-        match remove_special_rule_files(wt, &self.paths, self.whole) {
+        match remove_special_rule_files(wt, &self.paths, self.whole, &self.ignored) {
             Ok(gone) => changed.extend(gone),
             Err(e) => other.push(format!("removing special rule files: {e:#}")),
         }
@@ -1103,6 +1121,28 @@ mod tests {
         cmd.arg("30");
         assert!(output_within(cmd, std::time::Duration::from_millis(300)).is_err());
         assert!(t0.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// Grill round 2: the walk for special rule files never enters a tree that was ignored at
+    /// take time: it neither chmods a locked directory there nor removes anything in it.
+    #[test]
+    fn ignored_trees_are_left_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = repo();
+        let p = d.path();
+        fs::create_dir_all(p.join("tests/_output/locked")).unwrap();
+        fs::set_permissions(p.join("tests/_output/locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        let s = take(p, &ro(&["tests"]), false, &[]);
+        mkfifo(&p.join("tests/_output/.gitignore"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let w = p.to_path_buf();
+        std::thread::spawn(move || { let r = s.restore(&w); let _ = tx.send(r); });
+        let r = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("restore hung");
+        let mode = fs::metadata(p.join("tests/_output/locked")).unwrap().permissions().mode() & 0o777;
+        fs::set_permissions(p.join("tests/_output/locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(ok(r).is_empty());
+        assert_eq!(mode, 0o000, "an ignored directory was chmod'ed");
+        assert!(fs::symlink_metadata(p.join("tests/_output/.gitignore")).is_ok(), "a file in an ignored tree was removed");
     }
 
     /// A new `.gitignore` that hides itself hides another one under it, which hides itself and a file.
