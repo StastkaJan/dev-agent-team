@@ -50,6 +50,7 @@ async fn run_cmd(root: &Path, repo: &Repo, wt: &Path, name: &str, cmd: &str) -> 
         .args(crate::runner::root_labels(root))
         .args(["--network", NETWORK, "--user"])
         .arg(format!("{}:{}", uid.trim(), gid.trim()))
+        .args(repo.hosts.iter().flat_map(|h| ["--add-host".to_string(), h.replace('=', ":")]))
         .args(["-e", "HOME=/tmp", "--read-only", "--tmpfs", "/tmp:exec,size=2g"])
         .args(["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "4g", "--cpus", "2"])
         .args(["-e", &format!("HTTPS_PROXY={proxy}"), "-e", &format!("HTTP_PROXY={proxy}")])

@@ -358,6 +358,8 @@ pub struct PrInfo {
     pub head: String,
     /// OPEN | MERGED | DECLINED | SUPERSEDED
     pub state: String,
+    #[serde(default)]
+    pub draft: bool,
 }
 
 fn bb_info(v: &Value) -> PrInfo {
@@ -372,6 +374,7 @@ fn bb_info(v: &Value) -> PrInfo {
         dest: s("/destination/branch/name"),
         head: s("/source/commit/hash"),
         state: s("/state"),
+        draft: v["draft"] == true,
     }
 }
 
@@ -393,6 +396,7 @@ fn local_info(repo: &Repo, rec: &Value) -> Result<PrInfo> {
         branch,
         head,
         state: rec["state"].as_str().unwrap_or("OPEN").to_string(),
+        draft: rec["draft"] == true,
     })
 }
 

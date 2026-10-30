@@ -560,6 +560,7 @@ fn info(provider: Provider, v: &Value) -> PrInfo {
             dest: s("/base/ref"),
             head: s("/head/sha"),
             state,
+            draft: v["draft"] == true,
         },
         Provider::Gitlab => PrInfo {
             id: v["iid"].as_u64().unwrap_or_default(),
@@ -571,6 +572,7 @@ fn info(provider: Provider, v: &Value) -> PrInfo {
             dest: s("/target_branch"),
             head: s("/sha"),
             state,
+            draft: v["draft"] == true,
         },
     }
 }
