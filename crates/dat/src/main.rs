@@ -9,6 +9,7 @@ mod executor;
 mod flow;
 mod gates;
 mod git;
+mod mcp;
 mod pool;
 mod profile;
 mod review;
@@ -163,6 +164,11 @@ enum Cmd {
         #[arg(long)]
         providers: bool,
     },
+    /// MCP gateway: upstream login and status.
+    Mcp {
+        #[command(subcommand)]
+        cmd: McpCmd,
+    },
     /// Open items waiting for you.
     Inbox,
     /// Answer an inbox item: `approve`, `retry`, `stop`, or free text.
@@ -265,6 +271,25 @@ enum WorkerCmd {
     /// Starts a worker's daemon if it isn't running.
     Status {
         names: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum McpCmd {
+    /// Authorize an OAuth upstream (opens the browser).
+    Login {
+        server: String,
+        /// Skip the confirmation when the discovered origins match exactly.
+        #[arg(long, value_delimiter = ',')]
+        yes_origins: Option<Vec<String>>,
+        /// Print the discovered origins as JSON and exit without logging in.
+        #[arg(long)]
+        origins_only: bool,
+    },
+    /// Health and login state per upstream.
+    Status {
         #[arg(long)]
         json: bool,
     },
@@ -602,6 +627,48 @@ async fn main() -> Result<()> {
                 println!("{out}");
             }
         }
+        Cmd::Mcp { cmd: McpCmd::Login { server, yes_origins, origins_only } } => {
+            let (origins, url, l) = mcp::login_start(&root, &server).await?;
+            if origins_only {
+                drop(l);
+                println!("{}", serde_json::to_string(&origins)?);
+                return Ok(());
+            }
+            println!("{server} will be allowed to send you to these origins:");
+            for o in &origins { println!("  {o}"); }
+            let mut want = yes_origins.unwrap_or_default();
+            want.sort();
+            let mut have = origins.clone();
+            have.sort();
+            if want != have {
+                eprint!("Trust these origins for {server}? [y/N] ");
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line)?;
+                if !line.trim().eq_ignore_ascii_case("y") { bail!("login cancelled"); }
+            }
+            for opener in ["xdg-open", "open"] {
+                if std::process::Command::new(opener).arg(&url).stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()) { break; }
+            }
+            println!("Open this URL if the browser did not start:\n{url}");
+            mcp::login_finish(&root, &server, l, origins).await?;
+            db::inbox_close(&conn, &format!("mcp:{server}"), "mcp_login")?;
+            println!("{server}: logged in");
+        }
+        Cmd::Mcp { cmd: McpCmd::Status { json } } => {
+            // Read-only: never starts the gateway or creates files (Settings polls this).
+            let cfg = mcp::load(&root, &profile::active_name(&root))?;
+            let health = mcp::status(&root, &cfg).await;
+            let pending = !health.is_empty() && mcp::restart_pending(&root).is_some();
+            if json {
+                println!("{}", json!({"servers": health, "restart_pending": pending}));
+            } else if health.is_empty() {
+                println!("no MCP servers configured");
+            } else {
+                for (s, st) in &health { println!("{s:<24} {st}"); }
+                if pending { println!("restart pending (new image)"); }
+            }
+        }
         Cmd::Inbox => {
             let mut s = conn.prepare("SELECT id, title, body_json FROM inbox WHERE state = 'open' ORDER BY created_at")?;
             let rows = s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
@@ -658,13 +725,30 @@ async fn main() -> Result<()> {
         Cmd::Run { role, input, worktree, team, model } => {
             let agents = config::load_agents(&root)?;
             let agent = agents.get(&role).with_context(|| format!("unknown role {role}"))?;
-            let input: serde_json::Value = match std::fs::read_to_string(&input) {
+            let mut input: serde_json::Value = match std::fs::read_to_string(&input) {
                 Ok(s) => serde_json::from_str(&s)?,
                 Err(_) => serde_json::from_str(&input).context("--input is neither file nor JSON")?,
             };
             let worktree = worktree.map(std::fs::canonicalize).transpose()?;
             let creds = config::load_credentials(&root)?;
             let job_id = format!("{role}-{}-{}", db::now(), &runner::random_key()?[..8]);
+            let mcp_tools = if agent.mcp.is_empty() && agent.prefetch.is_none() { None } else {
+                let profile = profile::load(&root, &profile::active_name(&root))?;
+                let cfg = mcp::load(&root, &profile.name)?;
+                let tools = mcp::resolve_tools(&cfg, agent)?;
+                mcp::ensure_gateway(&root, &cfg).await?;
+                let mut need: Vec<&String> = tools.keys().collect();
+                let pre = agent.prefetch.as_ref().map(|p| &cfg.prefetch[p]);
+                need.extend(pre.into_iter().flatten().map(|e| &e.server));
+                need.sort(); need.dedup();
+                let health = mcp::needed_health(&root, &need).await?;
+                let bad = mcp::unhealthy(&need, &health);
+                if !bad.is_empty() { bail!("MCP unavailable: {}", bad.join(", ")); }
+                if let (Some(set), Some(obj)) = (&agent.prefetch, input.as_object_mut()) {
+                    obj.insert("mcp_prefetch".into(), mcp::prefetch(&root, &cfg, set, &job_id, &agent.role).await?);
+                }
+                Some(tools)
+            };
             let job_dir = runner::job_dir(&root, &job_id, &input)?;
             let team = team.as_deref();
             runner::ensure_network(&root)?;
@@ -686,6 +770,10 @@ async fn main() -> Result<()> {
                 state.last_used_at = Some(db::now());
                 db::event(&conn, team, Some(&job_id), "job_started", &json!({"role": role, "credential": cred_id}))?;
 
+                let mcp_job = match &mcp_tools {
+                    Some(tools) => Some(mcp::grant_for(&root, &job_id, agent, tools)?),
+                    None => None,
+                };
                 let job = runner::Job {
                     id: &job_id,
                     agent,
@@ -695,6 +783,7 @@ async fn main() -> Result<()> {
                     model_override: model.as_deref(),
                     proxy_key: &runner::random_key()?,
                     refs: &[],
+                    mcp: mcp_job.as_ref(),
                 };
                 let out = runner::run(&job, |sig| pool::apply(&mut state, sig, db::now())).await?;
                 db::save_cred_state(&conn, &state)?;
@@ -728,4 +817,17 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_login_origins_only_flag() {
+        let cli = Cli::try_parse_from(["dat", "mcp", "login", "aym", "--origins-only"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Mcp { cmd: McpCmd::Login { origins_only: true, yes_origins: None, .. } }));
+        let cli = Cli::try_parse_from(["dat", "mcp", "login", "aym", "--yes-origins", "a,b"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Mcp { cmd: McpCmd::Login { origins_only: false, yes_origins: Some(v), .. } } if v == ["a", "b"]));
+    }
 }

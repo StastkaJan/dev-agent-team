@@ -166,6 +166,7 @@ impl Package {
             workspace: Workspace { mode: mode.into(), ..Default::default() },
             egress: vec!["api.anthropic.com".into()],
             timeout_secs: 2400, max_turns: 120, subagents: helpers,
+            mcp: vec![], prefetch: None, mcp_max_calls: 30,
         })
     }
 }

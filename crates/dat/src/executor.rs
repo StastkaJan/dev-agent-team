@@ -49,6 +49,10 @@ pub struct JobSpec {
     /// worker mounts its own copies of them. Empty on this machine, which uses `refs`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ref_names: Vec<String>,
+    /// This machine only: the MCP gateway and its grants never leave it, so a job with MCP
+    /// refuses a worker run and a worker never sees the key.
+    #[serde(skip)]
+    pub mcp: Option<runner::McpJob>,
 }
 
 /// A gate run's inputs; the executor adds its own root, box limits and event sink.
@@ -340,6 +344,7 @@ impl Executor for LocalExecutor {
                 model_override: None,
                 proxy_key: &spec.proxy_key,
                 refs: &spec.refs,
+                mcp: spec.mcp.as_ref(),
             };
             runner::run_with(&job, &spec.schema, &spec.prompt, |line, signal| on_line(line, signal)).await
         })

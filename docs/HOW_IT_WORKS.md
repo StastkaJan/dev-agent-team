@@ -214,6 +214,19 @@ Workers are configured only in `config/local/<profile>/profile.yaml`. Settings â
 rewrites just the `workers:` block of that file, and refuses to save over a file that changed
 since the form loaded.
 
+## MCP gateway and prefetch
+
+Roles can read from MCP servers (for example Loki logs) without ever holding the
+server's credentials. The `dat-mcp` container (image `dat/mcp`) is the only place
+that has them. Each job gets a per-job key bound to a grant, a list of allowed
+tools with argument limits (time range, result size, denied args). Every call is
+checked against the grant, forwarded, size-capped and written to an audit file.
+Two mechanisms use it: **prefetch** (dat runs a fixed set of queries before the
+job and puts the capped results in `/job/input.json` under `mcp_prefetch`) and **live calls** (the agent
+calls granted tools itself, up to `mcp_max_calls`). If a server is down or needs
+a login, the job escalates and an inbox item is raised. Design:
+[the MCP gateway spec](superpowers/specs/2026-10-26-mcp-gateway-design.md).
+
 ## Claude subscriptions and quota
 
 `pool.rs` picks a subscription for each job. It skips exhausted ones and
