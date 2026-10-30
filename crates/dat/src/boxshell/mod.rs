@@ -799,6 +799,7 @@ mod tests {
             tools: tools.iter().map(|s| s.to_string()).collect(),
             workspace: crate::config::Workspace { mode: mode.into(), ..Default::default() },
             egress: egress.iter().map(|s| s.to_string()).collect(), timeout_secs: 60, max_turns: 10, output_schema: "s.json".into(),
+            mcp: vec![], prefetch: None, mcp_max_calls: 30,
         }
     }
 

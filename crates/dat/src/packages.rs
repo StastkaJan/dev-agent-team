@@ -25,6 +25,9 @@ pub struct Package {
     pub model: Option<String>,
     #[serde(default)]
     pub subagents: bool,
+    /// Codex model a review run can add as a second reviewer.
+    #[serde(default)]
+    pub codex_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,6 +35,15 @@ pub struct Selection {
     pub id: String,
     pub version: u32,
     pub subagents: bool,
+    /// Light review: which reviewers run (Claude = the package model, Codex = `codex_model`).
+    #[serde(default = "yes")]
+    pub claude: bool,
+    #[serde(default)]
+    pub codex: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 pub fn validate_id(id: &str) -> Result<()> {
@@ -47,7 +59,7 @@ pub fn load(root: &Path, id: &str) -> Result<Package> {
     ensure!(p.id == id && p.version > 0 && !p.name.trim().is_empty(), "invalid package metadata: {id}");
     ensure!(!p.capabilities.is_empty(), "package {id} has no workflows");
     if p.engine == Engine::Team {
-        ensure!(id == "team" && !p.subagents, "team engine is reserved for the existing workflows");
+        ensure!(id == "team" && !p.subagents && p.codex_model.is_none(), "team engine is reserved for the existing workflows");
     } else {
         ensure!(p.model.as_ref().is_some_and(|m| !m.trim().is_empty()), "package {id} needs a model");
         for stage in ["triage", "work", "review"] {
@@ -75,7 +87,7 @@ pub fn create(root: &Path, id: &str, model: &str) -> Result<Package> {
         description: "Single lead for ticket implementation and PR review.".into(),
         engine: Engine::SingleAgent,
         capabilities: vec![Capability::Ticket, Capability::Review],
-        model: Some(model.into()), subagents: false,
+        model: Some(model.into()), subagents: false, codex_model: None,
     };
     std::fs::write(dir.join("package.json"), serde_json::to_vec_pretty(&package)?)?;
     for (name, prompt) in [
@@ -112,7 +124,17 @@ pub fn select(root: &Path, id: &str, capability: Capability, subagents: bool) ->
     let p = load(root, id)?;
     ensure!(p.capabilities.contains(&capability), "package {id} does not support {capability:?}");
     ensure!(!subagents || p.subagents, "package {id} does not support subagents");
-    Ok(Selection { id: p.id, version: p.version, subagents })
+    Ok(Selection { id: p.id, version: p.version, subagents, claude: true, codex: false })
+}
+
+/// Review selection with its reviewers: Claude, Codex, or both (light review only).
+pub fn select_review(root: &Path, id: &str, subagents: bool, claude: bool, codex: bool) -> Result<Selection> {
+    let s = select(root, id, Capability::Review, subagents)?;
+    let p = load(root, id)?;
+    ensure!(claude || codex, "pick at least one reviewer");
+    ensure!(claude || p.engine == Engine::SingleAgent, "package {id} always reviews with Claude");
+    ensure!(!codex || p.codex_model.is_some(), "package {id} has no codex_model");
+    Ok(Selection { claude, codex, ..s })
 }
 
 impl Selection {
@@ -129,19 +151,22 @@ impl Package {
         let (stage, schema, mode, tools): (&str, &str, &str, &[&str]) = match role {
             "refiner" => ("triage", "refiner", "none", &["Read", "Grep", "Glob"]),
             "lead" => ("work", "pr_writer", "rw", &["Read", "Grep", "Glob", "Edit", "Write", "Bash"]),
-            "code_reviewer" => ("review", "code_reviewer", "ro", &["Read", "Grep", "Glob"]),
+            "code_reviewer" | "codex_reviewer" => ("review", "code_reviewer", "ro", &["Read", "Grep", "Glob"]),
             _ => bail!("role {role} is not part of the single-agent engine"),
         };
-        let helpers = helpers && stage != "triage";
+        let codex = role == "codex_reviewer";
+        // Helpers are Claude subagents; Codex has none.
+        let helpers = helpers && stage != "triage" && !codex;
         Ok(Agent {
             role: role.into(), image: "dat/agent-base".into(),
-            model: self.model.clone().context("package model")?,
+            model: if codex { self.codex_model.clone().context("package codex_model")? } else { self.model.clone().context("package model")? },
             prompt: root.join("packages").join(&self.id).join(format!("{stage}.md")),
             output_schema: root.join("schemas").join(format!("{schema}.json")),
             tools: tools.iter().map(|s| s.to_string()).collect(),
             workspace: Workspace { mode: mode.into(), ..Default::default() },
             egress: vec!["api.anthropic.com".into()],
             timeout_secs: 2400, max_turns: 120, subagents: helpers,
+            mcp: vec![], prefetch: None, mcp_max_calls: 30,
         })
     }
 }
@@ -214,6 +239,13 @@ mod tests {
         assert!(!review.tools.contains(&"Bash".into()));
         assert!(review.subagents);
         assert!(!p.agent(&root, "refiner", true).unwrap().subagents);
+        let codex = p.agent(&root, "codex_reviewer", true).unwrap();
+        assert!(crate::config::is_codex(&codex.model) && !codex.subagents);
+        assert!(select_review(&root, "opus-light", false, false, true).is_ok_and(|s| !s.claude && s.codex));
+        assert!(select_review(&root, "opus-light", false, false, false).is_err());
+        assert!(select_review(&root, "team", false, false, true).is_err());
+        let old: Selection = serde_json::from_str(r#"{"id":"opus-light","version":1,"subagents":false}"#).unwrap();
+        assert!(old.claude && !old.codex);
         selection.version += 1;
         assert!(selection.package(&root).is_err());
         let old: crate::flow::Ctx = serde_json::from_str("{}").unwrap();

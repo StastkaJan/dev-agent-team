@@ -20,7 +20,8 @@
       "../../scripts/": "scripts/",
       "../../config/agents.yaml": "config/agents.yaml",
       "../../.env.example": ".env.example",
-      "../../target/release/dat-proxy": "images/proxy/dat-proxy"
+      "../../target/release/dat-proxy": "images/proxy/dat-proxy",
+      "../../target/release/dat-mcp": "images/mcp/dat-mcp"
     },
     "linux": {
       "deb": {

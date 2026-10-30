@@ -41,7 +41,7 @@ async fn run_cmd(root: &Path, repo: &Repo, wt: &Path, name: &str, cmd: &str) -> 
     let hosts: Vec<&str> = REGISTRIES.iter().copied().chain(repo.egress.iter().map(String::as_str)).collect();
     std::fs::write(&allow, hosts.join("\n"))?;
     let container = format!("dat-gate-{key}");
-    let _cleanup = crate::runner::ContainerCleanup { name: container.clone(), allow };
+    let _cleanup = crate::runner::ContainerCleanup { name: container.clone(), allow, grant: None };
     let proxy = format!("http://{key}:x@dat-proxy:3128");
     let uid = String::from_utf8(std::process::Command::new("id").arg("-u").output()?.stdout)?;
     let gid = String::from_utf8(std::process::Command::new("id").arg("-g").output()?.stdout)?;

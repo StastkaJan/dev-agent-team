@@ -223,7 +223,7 @@ async fn claude(root: &Path, conn: &Connection, req: &Request, mut emit: impl Fn
         }
         if !refs.is_empty() { notes.push(runner::refs_note(&refs)); }
         if !notes.is_empty() { args.extend(["--append-system-prompt".into(), notes.join("\n\n")]); }
-        let _cleanup = runner::ContainerCleanup { name: format!("dat-{name}"), allow };
+        let _cleanup = runner::ContainerCleanup { name: format!("dat-{name}"), allow, grant: None };
         let mut child = tokio::process::Command::new("docker").args(&args).env(&token.0, &token.1)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn()?;
         if attempt > 0 { emit(json!({"type": "reset"})); }

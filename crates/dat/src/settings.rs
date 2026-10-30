@@ -908,6 +908,17 @@ pub async fn doctor_workers(root: &Path) -> Result<Vec<Value>> {
     Ok(all.iter().flat_map(crate::worker::status::doctor_rows).collect())
 }
 
+/// Which MCP rows `doctor` shows for the active profile's mcp.yaml: none without servers
+/// (config/agents.yaml is global, so a role with `mcp:` alone says nothing about this
+/// profile), only the failing config row when it doesn't parse, all of them otherwise.
+fn mcp_doctor_scope(cfg: Result<dat_core::mcp::GatewayConfig>) -> Option<Result<dat_core::mcp::GatewayConfig, String>> {
+    match cfg {
+        Err(e) => Some(Err(format!("{e:#}"))),
+        Ok(c) if c.servers.is_empty() => None,
+        Ok(c) => Some(Ok(c)),
+    }
+}
+
 /// Local setup check for a fresh machine: what is missing and the command that fixes it.
 /// Network logins (acli, bkt, gh, glab) are only checked for presence; "Test connections" calls them.
 pub fn doctor(root: &Path) -> Result<Vec<Value>> {
@@ -949,6 +960,15 @@ pub fn doctor(root: &Path) -> Result<Vec<Value>> {
         ("dat/agent-base".to_string(), format!("docker build -t dat/agent-base {}", at("images/agent-base"))),
         ("dat/proxy".into(), proxy),
     ].into();
+    let mcp = mcp_doctor_scope(crate::mcp::load(root, &name));
+    if matches!(mcp, Some(Ok(_))) {
+        let mcp_image = if root.join("Cargo.toml").is_file() {
+            format!("docker build -f {} -t dat/mcp {}", at("images/mcp/Dockerfile"), root.display())
+        } else {
+            format!("docker build -f {} -t dat/mcp {}", at("images/mcp/prebuilt.Dockerfile"), at("images/mcp"))
+        };
+        images.insert(("dat/mcp".into(), mcp_image));
+    }
     for repo in p.repos.values().filter(|r| r.image != "dat/agent-base") {
         images.insert((repo.image.clone(), "build or pull it (repo `image:` in the profile)".into()));
     }
@@ -1001,6 +1021,24 @@ pub fn doctor(root: &Path) -> Result<Vec<Value>> {
     for (name, _) in p.repos.iter().filter(|(_, r)| r.stack.is_none() && r.commands.setup_host.is_some()) {
         out.push(warn(&format!("setup_host ({name})"),
             "setup_host runs on the host in the agent-edited worktree; prefer setup (runs in a container)".into()));
+    }
+    match mcp {
+        None => {}
+        Some(Err(e)) => out.push(fail("MCP config", e)),
+        Some(Ok(mcp_cfg)) => {
+            let agents = config::load_agents(root).unwrap_or_default();
+            let problems = crate::mcp::validate(&mcp_cfg, &config::secrets(root)?);
+            let roles = agents.values().filter_map(|a| crate::mcp::resolve_tools(&mcp_cfg, a).err().map(|e| e.to_string()));
+            let all: Vec<String> = problems.into_iter().chain(roles).collect();
+            out.push(if all.is_empty() { ok("MCP config", "ok".into()) } else { fail("MCP config", all.join("; ")) });
+            for (s, sc) in &mcp_cfg.servers {
+                if matches!(sc.auth, dat_core::mcp::Auth::Oauth(_)) {
+                    let label = format!("MCP {s}");
+                    out.push(if root.join(format!("data/mcp/oauth/{s}.json")).exists() { ok(&label, "logged in".into()) }
+                        else { fail(&label, format!("run `dat mcp login {s}`")) });
+                }
+            }
+        }
     }
     let creds = config::load_credentials(root)?;
     let usable = creds.iter().filter(|c| c.token(root).is_ok()).count();
@@ -1364,6 +1402,21 @@ mod tests {
         assert!(agent_shell_rows("aym", &s).iter().all(|r| r["ok"] == true));
         let off = stack("vcs: local\nstack: {compose: c.yml, service: app, files: [.env.local]}");
         assert!(agent_shell_rows("aym", &off).is_empty());
+    }
+
+    #[test]
+    fn doctor_mcp_rows_follow_the_profile_mcp_yaml() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("profiles/p")).unwrap();
+        // no mcp.yaml (or no servers): no rows, whatever agents.yaml says
+        assert!(mcp_doctor_scope(crate::mcp::load(root, "p")).is_none());
+        std::fs::write(root.join("profiles/p/mcp.yaml"), "servers: {}\n").unwrap();
+        assert!(mcp_doctor_scope(crate::mcp::load(root, "p")).is_none());
+        std::fs::write(root.join("profiles/p/mcp.yaml"), "servers: [oops\n").unwrap();
+        assert!(matches!(mcp_doctor_scope(crate::mcp::load(root, "p")), Some(Err(_))));
+        std::fs::write(root.join("profiles/p/mcp.yaml"), "servers:\n  loki: {url: http://x, tools: {q: {}}}\n").unwrap();
+        assert!(matches!(mcp_doctor_scope(crate::mcp::load(root, "p")), Some(Ok(c)) if c.servers.contains_key("loki")));
     }
 
     fn fixture() -> tempfile::TempDir {

@@ -306,7 +306,7 @@ fn issue_models(c: &Connection, key: &str) -> rusqlite::Result<Value> {
                 SUM(json_extract(m.value, '$.cache_read')), SUM(json_extract(m.value, '$.cache_write')),
                 SUM(json_extract(m.value, '$.cost_usd'))
          FROM events e, json_each(e.json, '$.models') m
-         WHERE e.team_id = ?1 AND e.kind = 'job_finished' GROUP BY m.key ORDER BY 7 DESC",
+         WHERE e.team_id = ?1 AND e.kind = 'job_finished' AND json_type(e.json, '$.models') = 'object' GROUP BY m.key ORDER BY 7 DESC",
     )?;
     let rows = s.query_map([key], |r| {
         Ok((r.get::<_, String>(0)?, serde_json::json!({"jobs": r.get::<_, i64>(1)?, "input": r.get::<_, i64>(2)?,
@@ -369,6 +369,22 @@ fn entries(line: &str) -> Vec<Entry> {
             .collect(),
         Some("result") => vec![e("done", format!("finished · {} turns · ${:.4}", v["num_turns"], v["total_cost_usd"].as_f64().unwrap_or(0.0)),
             String::new(), v["is_error"] == true)],
+        // `codex exec --json`
+        Some("thread.started") => vec![e("init", "started · codex".into(), String::new(), false)],
+        Some("item.started") if v["item"]["type"] == "command_execution" =>
+            vec![e("tool", tool_title("Shell", &v["item"]), String::new(), false)],
+        Some("item.completed") => {
+            let i = &v["item"];
+            let text = |k: &str| clip(i[k].as_str().unwrap_or(""));
+            match i["type"].as_str() {
+                Some("agent_message") => vec![e("text", "says".into(), text("text"), false)],
+                Some("reasoning") => vec![e("thinking", "thinks".into(), text("text"), false)],
+                Some("command_execution") => vec![e("result", "result".into(), text("aggregated_output"), i["status"] == "failed")],
+                _ => vec![],
+            }
+        }
+        Some("turn.completed") => vec![e("done", format!("finished · {} output tokens", v["usage"]["output_tokens"]), String::new(), false)],
+        Some("turn.failed") => vec![e("error", "failed".into(), clip(v["error"]["message"].as_str().unwrap_or("")), true)],
         _ => vec![],
     }
 }
@@ -687,6 +703,21 @@ async fn refresh_creds() -> Result<(), String> {
     dat(vec!["creds".into(), "--refresh".into()]).await.map(|_| ())
 }
 
+#[tauri::command]
+async fn mcp_status() -> Result<Value, String> {
+    serde_json::from_str(&dat(vec!["mcp".into(), "status".into(), "--json".into()]).await?).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn mcp_login_origins(server: String) -> Result<Vec<String>, String> {
+    serde_json::from_str(&dat(vec!["mcp".into(), "login".into(), server, "--origins-only".into()]).await?).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn mcp_login(server: String, origins: Vec<String>) -> Result<(), String> {
+    dat(vec!["mcp".into(), "login".into(), server, "--yes-origins".into(), origins.join(",")]).await.map(|_| ())
+}
+
 #[derive(Serialize)]
 struct ModelUsage {
     model: String,
@@ -709,7 +740,7 @@ fn usage(since: i64) -> Result<Vec<ModelUsage>, String> {
                     SUM(json_extract(m.value, '$.cache_read')), SUM(json_extract(m.value, '$.cache_write')),
                     SUM(json_extract(m.value, '$.cost_usd'))
              FROM events e, json_each(e.json, '$.models') m
-             WHERE e.kind = 'job_finished' AND e.ts >= ?1
+             WHERE e.kind = 'job_finished' AND e.ts >= ?1 AND json_type(e.json, '$.models') = 'object'
              GROUP BY m.key ORDER BY 7 DESC",
         )
         .map_err(|e| e.to_string())?;
@@ -794,7 +825,7 @@ fn usage_series(since: i64, bucket: i64, offset: i64) -> Result<Vec<UsagePoint>,
                       + COALESCE(json_extract(m.value, '$.cache_read'), 0) + COALESCE(json_extract(m.value, '$.cache_write'), 0)),
                     SUM(json_extract(m.value, '$.cost_usd'))
              FROM events e, json_each(e.json, '$.models') m
-             WHERE e.kind = 'job_finished' AND e.ts >= ?1
+             WHERE e.kind = 'job_finished' AND e.ts >= ?1 AND json_type(e.json, '$.models') = 'object'
              GROUP BY t, m.key ORDER BY t",
         )
         .map_err(|e| e.to_string())?;
@@ -896,9 +927,11 @@ async fn review_requests() -> Result<Value, String> {
 }
 
 #[tauri::command]
-async fn start_review(repo: String, id: u64, package: Option<String>, subagents: Option<bool>, instructions: Option<String>) -> Result<(), String> {
+async fn start_review(repo: String, id: u64, package: Option<String>, subagents: Option<bool>, claude: Option<bool>, codex: Option<bool>, instructions: Option<String>) -> Result<(), String> {
     let mut args = vec!["review".into(), repo, id.to_string(), "--package".into(), package.unwrap_or_else(|| "team".into())];
     if subagents == Some(true) { args.push("--subagents".into()); }
+    if codex == Some(true) { args.push("--codex".into()); }
+    if claude == Some(false) { args.push("--no-claude".into()); }
     if let Some(text) = instructions.filter(|t| !t.trim().is_empty()) { args.extend(["--instructions".into(), text]); }
     dat(args).await.map(|_| ())
 }
@@ -1049,7 +1082,7 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
-        .invoke_handler(tauri::generate_handler![inbox, answer, issues, creds, issue_detail, refresh_creds, open_url, tickets, start_ticket, start_chat, stop_action, job, review, submit_review, findings, ticket, log_ui_error, review_requests, start_review, packages, app_packages, chat, chat_stop, chat_providers, settings, settings_action, worker_status, worker_check, worker_setup, open_config, cached, usage, usage_actions, usage_series, quota_series])
+        .invoke_handler(tauri::generate_handler![inbox, answer, issues, creds, issue_detail, refresh_creds, mcp_status, mcp_login_origins, mcp_login, open_url, tickets, start_ticket, start_chat, stop_action, job, review, submit_review, findings, ticket, log_ui_error, review_requests, start_review, packages, app_packages, chat, chat_stop, chat_providers, settings, settings_action, worker_status, worker_check, worker_setup, open_config, cached, usage, usage_actions, usage_series, quota_series])
         .setup(|app| {
             // Only the release build (pages embedded) may start at login; enabling
             // rewrites the entry to this binary. Dev builds need the vite server.
@@ -1090,6 +1123,16 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_transcript_shows_progress() {
+        let kinds = |l: &str| entries(l).iter().map(|e| (e.kind, e.title.clone(), e.is_error)).collect::<Vec<_>>();
+        assert_eq!(kinds(r#"{"type":"item.started","item":{"type":"command_execution","command":"cat a.ts","status":"in_progress"}}"#),
+            [("tool", "Shell: cat a.ts".into(), false)]);
+        assert_eq!(kinds(r#"{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"x","status":"failed"}}"#),
+            [("result", "result".into(), true)]);
+        assert_eq!(kinds(r#"{"type":"item.completed","item":{"type":"agent_message","text":"hi"}}"#), [("text", "says".into(), false)]);
+    }
 
     #[test]
     fn worker_names_are_checked_before_they_reach_dat() {

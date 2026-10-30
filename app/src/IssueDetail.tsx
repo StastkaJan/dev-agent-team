@@ -66,7 +66,7 @@ export default function IssueDetail({ issueKey, onBack }: { issueKey: string; on
       <dl className="facts">
         <dt>Issue</dt><dd><Link url={issue.url} /></dd>
         <dt>Pull request</dt><dd>{ctx.pr ? <Link url={ctx.pr.url} /> : <span className="muted">not yet</span>}</dd>
-        <dt>Package</dt><dd>{ctx.package?.id ?? "team"} · v{ctx.package?.version ?? 1}{ctx.package?.subagents ? " · subagents allowed" : ""}</dd>
+        <dt>Package</dt><dd>{ctx.package?.id ?? "team"} · v{ctx.package?.version ?? 1}{ctx.package?.subagents ? " · subagents allowed" : ""}{ctx.package?.codex ? (ctx.package.claude === false ? " · Codex only" : " · + Codex") : ""}</dd>
         <dt>Repo</dt><dd>{ctx.repo ?? <span className="muted">not chosen</span>}</dd>
         <dt>Branch</dt><dd><code>{ctx.branch ?? "–"}</code></dd>
         <dt>Worktree</dt><dd><code>{ctx.worktree ?? "–"}</code></dd>

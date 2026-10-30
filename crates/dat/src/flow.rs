@@ -40,6 +40,16 @@ impl std::fmt::Display for NoQuota {
 }
 impl std::error::Error for NoQuota {}
 
+/// An MCP server a role needs is down or needs login; escalates like any failed job.
+#[derive(Debug)]
+pub struct McpUnavailable(pub String);
+impl std::fmt::Display for McpUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "MCP unavailable: {}", self.0)
+    }
+}
+impl std::error::Error for McpUnavailable {}
+
 /// Job hit its turn limit; whatever it wrote is committed as a wip commit.
 #[derive(Debug)]
 pub struct OutOfTurns(String);
@@ -414,7 +424,7 @@ impl App {
                         SUM(json_extract(m.value, '$.cache_read')), SUM(json_extract(m.value, '$.cache_write')),
                         SUM(json_extract(m.value, '$.cost_usd'))
                  FROM events e, json_each(e.json, '$.models') m
-                 WHERE e.team_id = ?1 AND e.kind = 'job_finished' GROUP BY m.key",
+                 WHERE e.team_id = ?1 AND e.kind = 'job_finished' AND json_type(e.json, '$.models') = 'object' GROUP BY m.key",
             )?;
             let rows = s.query_map([key], |r| {
                 Ok((r.get::<_, String>(0)?, json!({"jobs": r.get::<_, i64>(1)?, "input": r.get::<_, i64>(2)?,
@@ -467,6 +477,8 @@ impl App {
             agent.subagents = false;
             agent.workspace = crate::config::Workspace { mode: "none".into(), ..Default::default() };
             agent.max_turns = 2;
+            agent.mcp.clear();
+            agent.prefetch = None;
         }
         if let (Ok(repo), Some(obj)) = (self.repo(ctx), input.as_object_mut()) {
             let c = &repo.commands;
@@ -523,6 +535,12 @@ impl App {
             Some((r, _)) => r.job.clone(),
             None => format!("{key}-{role}-{}", &runner::random_key()?[..8]),
         };
+        // The gateway and its grants live on this machine; a worker's agents cannot reach it.
+        let uses_mcp = !agent.mcp.is_empty() || agent.prefetch.is_some();
+        if let (true, Some(w)) = (uses_mcp, exec.worker()) {
+            bail!("role {role} uses MCP servers, which run on this machine only; this run is on worker {w}");
+        }
+        let mcp_tools = self.mcp_prepare(&agent, &job_id, &mut input).await?;
         // This machine's copy of input.json and the transcript (the app reads them here).
         runner::job_dir(&self.root, &job_id, &input)?;
         let (mut prompt, schema) = runner::load_prompt(&agent)?;
@@ -578,6 +596,10 @@ impl App {
                         id: job_id.clone(), agent: agent.clone(), prompt: prompt.clone(), schema: schema.clone(),
                         input: input.clone(), worktree: wt.clone(), token: cred.token(&self.root)?,
                         proxy_key: runner::random_key()?, refs: refs.clone(), ref_names: ref_names.clone(), shell: shell.clone(),
+                        mcp: match &mcp_tools {
+                            Some(tools) => Some(crate::mcp::grant_for(&self.root, &job_id, &agent, tools)?),
+                            None => None,
+                        },
                     };
                     let op = runner::random_key()?;
                     if remote {
@@ -693,6 +715,54 @@ impl App {
             }
         }
         Err(NoQuota.into())
+    }
+
+    /// Validate MCP references, make sure the gateway runs and every needed server is healthy
+    /// (opening/closing one deduplicated global inbox item per server), then run the prefetch.
+    async fn mcp_prepare(&self, agent: &Agent, job_id: &str, input: &mut Value) -> Result<Option<BTreeMap<String, Vec<String>>>> {
+        if agent.mcp.is_empty() && agent.prefetch.is_none() { return Ok(None); }
+        let cfg = crate::mcp::load(&self.root, &self.profile.name)?;
+        let tools = crate::mcp::resolve_tools(&cfg, agent)?;
+        crate::mcp::ensure_gateway(&self.root, &cfg).await?;
+        let mut need: Vec<&String> = tools.keys().collect();
+        let pre = agent.prefetch.as_ref().map(|p| &cfg.prefetch[p]);
+        need.extend(pre.into_iter().flatten().map(|e| &e.server));
+        need.sort(); need.dedup();
+        let health = crate::mcp::needed_health(&self.root, &need).await?;
+        let bad = crate::mcp::unhealthy(&need, &health);
+        for s in &need {
+            let st = health.get(s.as_str()).map(String::as_str).unwrap_or("unknown");
+            let k = format!("mcp:{s}");
+            match st {
+                "ok" => { self.db(|c| { db::inbox_close(c, &k, "mcp_down")?; db::inbox_close(c, &k, "mcp_login") })?; }
+                "needs_login" => self.db(|c| db::inbox_once(c, &k, "mcp_login", &format!("Re-authorize {s}"),
+                    &json!({"reason": format!("run `dat mcp login {s}` (or Settings → MCP)")})))?,
+                _ => self.db(|c| db::inbox_once(c, &k, "mcp_down", &format!("MCP server {s} unavailable"), &json!({"reason": st})))?,
+            }
+        }
+        if !bad.is_empty() { return Err(McpUnavailable(bad.join(", ")).into()); }
+        if let (Some(set), Some(obj)) = (&agent.prefetch, input.as_object_mut()) {
+            obj.insert("mcp_prefetch".into(), crate::mcp::prefetch(&self.root, &cfg, set, job_id, &agent.role).await?);
+        }
+        Ok(Some(tools))
+    }
+
+    /// Close open MCP inbox items whose server reports ok again.
+    async fn mcp_recheck(&self) -> Result<()> {
+        let open: i64 = self.db(|c| Ok(c.query_row(
+            "SELECT COUNT(*) FROM inbox WHERE state='open' AND kind IN ('mcp_down','mcp_login')", [], |r| r.get(0))?))?;
+        if open == 0 { return Ok(()); }
+        let health = crate::mcp::health(&self.root).await?;
+        self.db(|c| {
+            for (s, st) in &health {
+                if st == "ok" {
+                    let k = format!("mcp:{s}");
+                    db::inbox_close(c, &k, "mcp_down")?;
+                    db::inbox_close(c, &k, "mcp_login")?;
+                }
+            }
+            Ok(())
+        })
     }
 
     fn issue_json(ctx: &Ctx) -> Value {
@@ -1915,6 +1985,7 @@ impl App {
         for id in jobs_to_recover(&self.root, &String::from_utf8_lossy(&out.stdout)) {
             let _ = std::process::Command::new("docker").args(["rm", "-f", &id]).output();
         }
+        crate::mcp::sweep_expired_grants(&self.root, db::now() as u64)?;
         let ctxs: Vec<String> = self.db(|c| {
             let mut s = c.prepare("SELECT ctx FROM issues WHERE state != 'DONE'")?;
             let rows = s.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
@@ -1998,6 +2069,7 @@ impl App {
         let revision = crate::settings::revision(&self.root)?;
         let mut next_poll = 0;
         let mut next_reap = db::now() + 60;
+        let mut next_mcp_check = 0;
         loop {
             if crate::settings::revision(&self.root)? != revision {
                 if self.active.lock().unwrap().is_empty() {
@@ -2020,6 +2092,12 @@ impl App {
             if db::now() >= next_reap {
                 next_reap = db::now() + 60;
                 tokio::spawn(self.clone().reap_boxes());
+            }
+            if db::now() >= next_mcp_check {
+                next_mcp_check = db::now() + 60;
+                if let Err(e) = self.mcp_recheck().await {
+                    eprintln!("mcp health check failed: {e:#}");
+                }
             }
             let keys: Vec<String> = self.db(|c| {
                 let mut s = c.prepare("SELECT key FROM issues WHERE state != 'DONE' ORDER BY created_at")?;
@@ -2215,6 +2293,7 @@ mod tests {
             workspace: crate::config::Workspace { mode: mode.into(), readonly: readonly.iter().map(|s| s.to_string()).collect(),
                 writable: writable.iter().map(|s| s.to_string()).collect() },
             egress: vec!["api.anthropic.com".into()], timeout_secs: 1200, max_turns: 10, output_schema: "s.json".into(),
+            mcp: vec![], prefetch: None, mcp_max_calls: 30,
         };
 
         let mut a = agent("rw", &["tests"], &[]);
@@ -2258,6 +2337,17 @@ mod tests {
         assert_eq!(app.box_shell("S-1", &ctx("plain"), &mut a, false).unwrap().1, "");
     }
 
+    #[test]
+    fn models_used_skips_jobs_without_a_model_breakdown() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "{}\n", "{}\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        db::event(&conn, Some("M-1"), Some("j1"), "job_finished", &json!({"models": {"opus": {"input": 1, "output": 2, "cache_read": 0, "cache_write": 0, "cost_usd": 0.5}}})).unwrap();
+        db::event(&conn, Some("M-1"), Some("j2"), "job_finished", &json!({"models": null})).unwrap();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        assert_eq!(app.models_used("M-1").unwrap()["opus"]["jobs"], 1);
+    }
+
     #[tokio::test]
     async fn runs_pinned_to_a_worker_use_its_executor() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2288,7 +2378,7 @@ mod tests {
         let path = tmp.path().join("state.db");
         let conn = db::open(&path).unwrap();
         let issue: Issue = serde_json::from_str(r#"{"key":"W-2","summary":"test"}"#).unwrap();
-        let pkg = || crate::packages::Selection { id: "team".into(), version: 1, subagents: false };
+        let pkg = || crate::packages::Selection { id: "team".into(), version: 1, subagents: false, claude: true, codex: false };
         // A serve writing at the same moment: we wait for its lock instead of failing with SQLITE_BUSY.
         let other = db::open(&path).unwrap();
         other.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -2317,7 +2407,7 @@ mod tests {
         profile::test_bundle(tmp.path(), "workers:\n  desk: {ssh: mrc@desk-pc.lan, root: ~/dat-worker}\n", "{}\n");
         let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
         let issue: Issue = serde_json::from_str(r#"{"key":"W-3","summary":"test"}"#).unwrap();
-        let pkg = crate::packages::Selection { id: "team".into(), version: 1, subagents: false };
+        let pkg = crate::packages::Selection { id: "team".into(), version: 1, subagents: false, claude: true, codex: false };
         // `dat worker rm desk` holds the lock and removes the worker meanwhile.
         let rm = crate::settings::settings_lock(tmp.path()).unwrap();
         let root = tmp.path().to_path_buf();
@@ -2339,7 +2429,7 @@ mod tests {
         assert!(e.contains("worker desk is draining") && e.contains("dat worker drain desk --undo"), "{e}");
         let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
         let issue: Issue = serde_json::from_str(r#"{"key":"W-4","summary":"test"}"#).unwrap();
-        let pkg = crate::packages::Selection { id: "team".into(), version: 1, subagents: false };
+        let pkg = crate::packages::Selection { id: "team".into(), version: 1, subagents: false, claude: true, codex: false };
         let e = start_on(tmp.path(), "t", &conn, &issue, pkg, None, "desk").map(|_| ()).unwrap_err().to_string();
         assert!(e.contains("is draining"), "{e}");
     }
@@ -2570,7 +2660,7 @@ mod tests {
     fn run_keys_a_worker_cant_name_are_refused_at_placement() {
         let tmp = tempfile::tempdir().unwrap();
         let conn = db::open(&tmp.path().join("state.db")).unwrap();
-        let pkg = || crate::packages::Selection { id: "team".into(), version: 1, subagents: false };
+        let pkg = || crate::packages::Selection { id: "team".into(), version: 1, subagents: false, claude: true, codex: false };
         let long = "W".repeat(65);
         for key in ["W.1", "W/1", long.as_str()] {
             let issue: Issue = serde_json::from_value(json!({"key": key, "summary": "test"})).unwrap();
@@ -2720,6 +2810,17 @@ mod tests {
         assert!(wt.join("vendor/autoload.php").exists());
         app2.settle_remote("W-1", IssueState::Planning, &mut ctx).await.unwrap();
         assert!(!wt.join("vendor").exists(), "after a restart, as `recover` does here");
+    }
+
+    #[tokio::test]
+    async fn an_mcp_role_is_refused_on_a_worker() {
+        let w = WorkerRun::new().await;
+        let mut app = w.app();
+        let mut ctx = w.started(&app).await;
+        app.agents.get_mut("lead").unwrap().mcp = vec![("loki".into(), "loki_query".into())];
+        let e = app.agent("W-1", &mut ctx, "lead", json!({})).await.unwrap_err().to_string();
+        assert_eq!(e, "role lead uses MCP servers, which run on this machine only; this run is on worker w");
+        assert!(app.load("W-1").unwrap().2.remote_op.is_none(), "nothing was sent to the worker");
     }
 
     #[tokio::test]

@@ -18,6 +18,7 @@ pub(crate) fn agent() -> Agent {
         subagents: false, role: "lead".into(), image: "dat/agent-base".into(), model: "haiku".into(),
         prompt: "p.md".into(), tools: vec![], workspace: Workspace { mode: "none".into(), ..Default::default() },
         egress: vec![], timeout_secs: 60, max_turns: 5, output_schema: "s.json".into(),
+        mcp: vec![], prefetch: None, mcp_max_calls: 30,
     }
 }
 
@@ -28,6 +29,7 @@ pub(crate) fn fake_job(lines: &[&str], gap_ms: u64) -> JobSpec {
         id: "job-1".into(), agent: agent(), prompt: "p".into(), schema: "{}".into(),
         input: json!({"lines": lines, "gap_ms": gap_ms, "output": {"status": "done"}}), worktree: None,
         token: ("CLAUDE_CODE_OAUTH_TOKEN".into(), "sekrit-token".into()), proxy_key: "k".into(), refs: vec![], ref_names: vec![], shell: None,
+        mcp: None,
     }
 }
 

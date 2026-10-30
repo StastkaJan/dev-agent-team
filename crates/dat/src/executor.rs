@@ -53,6 +53,10 @@ pub struct JobSpec {
     /// it on a per-job socket for the job's lifetime.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<crate::boxshell::ShellSpec>,
+    /// This machine only: the MCP gateway and its grants never leave it, so a job with MCP
+    /// refuses a worker run and a worker never sees the key.
+    #[serde(skip)]
+    pub mcp: Option<runner::McpJob>,
 }
 
 /// A gate run's inputs; the executor adds its own root, box limits and event sink.
@@ -449,6 +453,7 @@ impl LocalExecutor {
             proxy_key: &spec.proxy_key,
             refs: &spec.refs,
             box_socket: shell.as_ref().map(BoxShell::sock),
+            mcp: spec.mcp.as_ref(),
         };
         let out = runner::run_with(&job, &spec.schema, &spec.prompt, |line, signal| on_line(line, signal)).await;
         let out = match shell {

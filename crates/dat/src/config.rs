@@ -34,6 +34,9 @@ struct RawAgent {
     timeout_secs: Option<u64>,
     max_turns: Option<u32>,
     output_schema: Option<String>,
+    mcp: Option<Vec<String>>,
+    prefetch: Option<String>,
+    mcp_max_calls: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,6 +52,23 @@ pub struct Agent {
     pub timeout_secs: u64,
     pub max_turns: u32,
     pub output_schema: PathBuf,
+    // Defaulted: a worker deserializes `Agent` from laptops that may predate MCP.
+    #[serde(default)]
+    pub mcp: Vec<(String, String)>,
+    #[serde(default)]
+    pub prefetch: Option<String>,
+    #[serde(default)]
+    pub mcp_max_calls: u32,
+}
+
+#[cfg(test)]
+pub fn test_agent(role: &str) -> Agent {
+    Agent {
+        subagents: false, role: role.into(), image: "dat/agent-base".into(), model: "haiku".into(),
+        prompt: PathBuf::new(), tools: vec![], workspace: Workspace { mode: "none".into(), ..Default::default() },
+        egress: vec![], timeout_secs: 1200, max_turns: 60, output_schema: PathBuf::new(),
+        mcp: vec![], prefetch: None, mcp_max_calls: 30,
+    }
 }
 
 #[derive(Deserialize)]
@@ -90,6 +110,12 @@ pub fn load_agents(root: &Path) -> Result<BTreeMap<String, Agent>> {
                 max_turns: a.max_turns.or(d.max_turns).unwrap_or(60),
                 output_schema: root
                     .join(a.output_schema.unwrap_or_else(|| format!("schemas/{role}.json"))),
+                mcp: a.mcp.or(d.mcp.clone()).unwrap_or_default().into_iter()
+                    .map(|e| e.split_once(':').map(|(s, t)| (s.to_string(), t.to_string()))
+                        .with_context(|| format!("{role}: mcp entry {e:?} must be server:tool")))
+                    .collect::<Result<_>>()?,
+                prefetch: a.prefetch.or(d.prefetch.clone()),
+                mcp_max_calls: a.mcp_max_calls.or(d.mcp_max_calls).unwrap_or(30),
                 subagents: false,
                 role: role.clone(),
             };
@@ -222,6 +248,41 @@ fn refresh_chatgpt(refresh_token: &str) -> Result<Vec<(&'static str, String)>> {
     Ok(tokens)
 }
 
+/// 5 h / weekly usage of a ChatGPT login (`auth_json` from `Credential::token`), read where
+/// Codex's `/status` reads it; curl gets the headers on stdin, so no token is in argv.
+pub fn chatgpt_usage(auth_json: &str) -> Result<dat_core::stream::RateLimitInfo> {
+    use std::io::Write;
+    let auth: serde_json::Value = serde_json::from_str(auth_json)?;
+    let t = &auth["tokens"];
+    let headers = format!("header = \"Authorization: Bearer {}\"\nheader = \"ChatGPT-Account-Id: {}\"\n",
+        t["access_token"].as_str().unwrap_or_default(), t["account_id"].as_str().unwrap_or_default());
+    let mut child = std::process::Command::new("curl")
+        .args(["-sS", "--fail-with-body", "--max-time", "30", "-K", "-", "https://chatgpt.com/backend-api/wham/usage"])
+        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
+        .spawn().context("curl")?;
+    child.stdin.take().context("stdin")?.write_all(headers.as_bytes())?;
+    let out = child.wait_with_output()?;
+    anyhow::ensure!(out.status.success(), "ChatGPT usage: {} {}",
+        String::from_utf8_lossy(&out.stdout).chars().take(300).collect::<String>(), String::from_utf8_lossy(&out.stderr).trim());
+    Ok(rate_limit_info(&serde_json::from_slice::<serde_json::Value>(&out.stdout)?["rate_limit"]))
+}
+
+/// The usage reply's `rate_limit` as Claude's `rate_limit_info`: primary = 5 h, secondary = weekly.
+fn rate_limit_info(r: &serde_json::Value) -> dat_core::stream::RateLimitInfo {
+    use dat_core::stream::{LimitStatus, RateLimitInfo, Window, Windows};
+    let window = |k: &str| Some(Window { utilization: r[k]["used_percent"].as_f64()? / 100.0, resets_at: r[k]["reset_at"].as_i64()? });
+    let windows = Windows { five_hour: window("primary_window"), seven_day: window("secondary_window") };
+    let (resets_at, rate_limit_type) = [("five_hour", &windows.five_hour), ("seven_day", &windows.seven_day)].into_iter()
+        .filter_map(|(name, w)| w.as_ref().filter(|w| w.utilization >= 1.0).map(|w| (w.resets_at, name.to_string())))
+        .max_by_key(|(at, _)| *at)
+        .unzip();
+    let rejected = r["limit_reached"] == true || r["allowed"] == false;
+    RateLimitInfo {
+        status: if rejected { LimitStatus::Rejected } else { LimitStatus::Allowed },
+        resets_at, rate_limit_type, utilization: None, unified_windows: windows,
+    }
+}
+
 /// Models run by the Codex CLI instead of Claude Code.
 // ponytail: name heuristic; an explicit `cli:` per agent if OpenAI names stop starting with gpt-.
 pub fn is_codex(model: &str) -> bool {
@@ -290,6 +351,17 @@ pub fn load_credentials(root: &Path) -> Result<Vec<Credential>> {
 #[cfg(test)]
 mod secrets_tests {
     use super::*;
+
+    #[test]
+    fn chatgpt_usage_maps_to_claude_windows() {
+        use dat_core::stream::{quota, LimitStatus, Quota};
+        let w = |pct, at| serde_json::json!({"used_percent": pct, "limit_window_seconds": 1, "reset_after_seconds": 1, "reset_at": at});
+        let ok = rate_limit_info(&serde_json::json!({"allowed": true, "limit_reached": false, "primary_window": w(20, 100), "secondary_window": w(35, 200)}));
+        assert_eq!((ok.unified_windows.five_hour.unwrap().utilization, ok.unified_windows.seven_day.unwrap().resets_at), (0.2, 200));
+        assert_eq!(ok.status, LimitStatus::Allowed);
+        let full = rate_limit_info(&serde_json::json!({"allowed": false, "limit_reached": true, "primary_window": w(40, 100), "secondary_window": w(100, 200)}));
+        assert_eq!(quota(&full, 0.9), Quota::Exhausted { until: 200, window: "seven_day".into() });
+    }
 
     #[test]
     fn env_file_and_credentials() {
