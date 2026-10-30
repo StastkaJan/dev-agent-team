@@ -325,11 +325,15 @@ dat-box [--service <svc>] [--timeout <secs>] -- '<shell command>'
   a repository that already sits nested under a read-only path is not checked inside. If
   the read-only paths can't be put back when the job ends, the job fails and its worktree is
   reset to its last commit; until that reset works, no new box shell starts on it.
-- When the job ends every container in the box is stopped (every service, called or not,
-  and whatever the agent left running in them), the worktree is swept and the read-only
-  paths are put back; the next gate or call starts the stack again. A box that can't be
-  stopped is removed; if that fails too, the job fails as above. If dat (or the worker
-  daemon) dies during a shell job, its next start stops that box before the worktree is used.
+- When a job that ran `dat-box` ends, every container in the box is stopped (every service,
+  called or not, and whatever the agent left running in them), the worktree is swept and the
+  read-only paths are put back; the next gate or call starts the stack again. A box that can't
+  be stopped is removed; if that fails too, the job fails as above. If dat (or the worker
+  daemon) dies during a shell job, or a close can't finish, the worktree is not used again
+  (no git, gate or job) until its box is stopped and it is reset to its last commit.
+- A job's commit never takes changes to its role's read-only paths: something else made them
+  (say a service a gate started), so they go back to the job's start first
+  (`readonly_put_back` in the timeline counts them).
 - Each call shows in the run timeline (`$ command in service: exit N (Ns)`, with
   `reverted: …`), and the job end as `box shell closed`. Events carry the command
   (redacted, 500 characters), never the output.
@@ -350,7 +354,8 @@ values and scoped tokens there. Two helps:
   several lines counts line by line. JSON strings are decoded first, and values are also
   matched as PHP's `json_encode` prints them (`\/`). This catches stack traces and config
   dumps, not deliberate encoding. If a mounted file can't be read, a call is refused and a
-  gate's output is withheld. A file replaced by rename while its box runs (editors that save
+  gate's output is withheld (`dat stack down <key>` gets a box with today's files). A box made
+  by an older dat, which didn't record what it mounted, is rebuilt the next time it is used. A file replaced by rename while its box runs (editors that save
   that way, checkout files and `from` files alike) is redacted with its new values only.
 
 `dat doctor` prints a `warn` per `agent_shell` repo listing the files agents can read.

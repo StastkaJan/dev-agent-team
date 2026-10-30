@@ -36,6 +36,18 @@ Two adversarial reviews (`/tmp/grill/claude-findings.md`, `/tmp/grill/codex-find
 - Redaction: `reverted` paths and service names in client lines and events; compose and docker diagnostics on kill, stop, sweep and teardown paths (scrubbed with `data/boxes/<key>/mounted.json`, the files the box mounted); multi-line values line by line; plain words aren't secrets; an unreadable mounted file fails closed (a call is refused, a gate's output withheld); `from` files must be readable. A gate keeps its result when today's `files:` don't resolve but the box's mounted files do.
 - `compose_services` reads only a regular file of at most 1 MiB, never through a symlink. Codex jobs' prompt says 480 s and nothing about Bash timeouts.
 
+## Grill fixes, round 2 (2026-10-30)
+
+- A close runs as its own task holding the worktree, so a job cancelled mid-close can't leave it half done.
+- Every use of a worktree (git, gate, restart, agent job) settles one whose shell never closed cleanly: box stopped, reset to HEAD; not used while that fails.
+- `box_running` and `STOP_ALL` treat a failed docker call as a failed stop; a box that died after its stop is fine.
+- Boxes without `mounted.json` (older dat) withhold diagnostics and are rebuilt on reuse; redaction errors point at `dat stack down <key>`.
+- Redaction: long lines of a multi-line secret are secrets even when they start with `/`; quoted values close at their quote (comments after it).
+- `check_branch_ignores` is bounded (fifo rule files removed, git killed after 300 s) and runs off the runtime.
+- No box stop at the end of a job that never called `dat-box`.
+- The fifo walk skips directories ignored at take and never chmods.
+- `agent_shell` repos: a job's commit puts its role's read-only paths back to the job's checkpoint first (`readonly_put_back`).
+
 ## Pre-existing bug found (not from this branch)
 
 `stack::reap` removes box networks it thinks are orphaned without checking `dat.root-id`: a `dat serve` on one root deletes the network another root just created for a box that has no container yet. Its only guard is its own `data/boxes/<key>.lock`, which is why the loopback script holds that lock. Fix: filter the orphan networks and egress containers by root, as `reap` already does for boxes.
