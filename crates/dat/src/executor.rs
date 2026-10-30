@@ -301,6 +301,29 @@ impl Drop for BoxShell {
     }
 }
 
+/// Closes job `id`'s box shell once its agent is done: `out`, unless the read-only paths could
+/// not be put back. Then none of the job's work may stay: the worktree `wt` goes back to HEAD
+/// (`boxshell::discard_work`) and the job fails.
+async fn close_shell<T>(shell: BoxShell, wt: &Path, id: &str, out: Result<T>) -> Result<T> {
+    let e = match shell.close().await {
+        Ok(closed) => {
+            for e in closed.restart_errors { eprintln!("box shell {id}: {e}"); }
+            return out;
+        }
+        Err(e) => e,
+    };
+    let w = wt.to_path_buf();
+    let e = match tokio::task::spawn_blocking(move || crate::boxshell::discard_work(&w)).await {
+        Ok(Ok(())) => e.context("the worktree was reset to HEAD"),
+        Ok(Err(r)) => e.context(format!("resetting the worktree failed too, the next box shell retries it: {r:#}")),
+        Err(r) => e.context(format!("resetting the worktree failed too: {r}")),
+    };
+    Err(match out {
+        Ok(_) => e,
+        Err(job) => e.context(format!("the job failed too: {job:#}")),
+    })
+}
+
 /// This machine: today's runner, gates, stack and git code.
 #[derive(Debug, Clone)]
 pub struct LocalExecutor {
@@ -389,16 +412,9 @@ impl LocalExecutor {
             box_socket: shell.as_ref().map(BoxShell::sock),
         };
         let out = runner::run_with(&job, &spec.schema, &spec.prompt, |line, signal| on_line(line, signal)).await;
-        let Some(shell) = shell else { return out };
-        match shell.close().await {
-            Ok(closed) => {
-                for e in closed.restart_errors { eprintln!("box shell {}: {e}", spec.id); }
-                out
-            }
-            Err(e) => Err(match out {
-                Ok(_) => e,
-                Err(job) => e.context(format!("the job failed too: {job:#}")),
-            }),
+        match (shell, &spec.shell) {
+            (Some(shell), Some(s)) => close_shell(shell, &s.gate.wt, &spec.id, out).await,
+            _ => out,
         }
     }
 }
@@ -678,6 +694,65 @@ mod tests {
         std::fs::write(wt.join("tests/a.php"), "X").unwrap();
         assert_eq!(shell.close().await.unwrap().reverted, ["tests/a.php"]);
         assert!(!dir.exists(), "the socket's directory goes with the job");
+    }
+
+    /// A committed worktree with `tests/a.php` and `backend/tests/t.php`, read-only both, and a
+    /// box shell on it whose restore will fail: `backend` (writable) becomes a symlink out of
+    /// the worktree, and the guard never writes through one.
+    async fn shell_that_cannot_restore(tmp: &Path) -> (LocalExecutor, PathBuf, crate::boxshell::ShellSpec, BoxShell, tempfile::TempDir) {
+        let wt = tmp.join("wt");
+        for (f, c) in [("tests/a.php", "A"), ("backend/tests/t.php", "T"), ("src/b.php", "B")] {
+            std::fs::create_dir_all(wt.join(f).parent().unwrap()).unwrap();
+            std::fs::write(wt.join(f), c).unwrap();
+        }
+        git(&wt, &["init", "-q"]);
+        git(&wt, &["add", "."]);
+        git(&wt, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "i"]);
+        let exec = LocalExecutor::new(tmp, Default::default());
+        let mut spec = shell_spec(&wt);
+        spec.readonly.push("backend/tests".into());
+        let shell = exec.open_shell("K-1-implementer-0123abcd", &spec, stack::noop_sink()).await.unwrap();
+        // The job's last command: work, then the trick.
+        std::fs::write(wt.join("src/b.php"), "work").unwrap();
+        let host = tempfile::tempdir().unwrap();
+        std::fs::rename(wt.join("backend"), wt.join("old-backend")).unwrap();
+        std::fs::write(wt.join("old-backend/tests/EvilTest.php"), "e").unwrap();
+        std::os::unix::fs::symlink(host.path(), wt.join("backend")).unwrap();
+        (exec, wt, spec, shell, host)
+    }
+
+    /// Final review I2: a failed restore at close fails the job and resets the worktree, so the
+    /// next job's baseline can't adopt what the guard couldn't put back.
+    #[tokio::test]
+    async fn a_failed_restore_at_close_resets_the_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_exec, wt, _spec, shell, host) = shell_that_cannot_restore(tmp.path()).await;
+        let e = close_shell(shell, &wt, "K-1-implementer-0123abcd", Ok(())).await.unwrap_err();
+        assert!(format!("{e:#}").contains("reset to HEAD"), "{e:#}");
+        assert!(std::fs::symlink_metadata(wt.join("backend")).unwrap().is_dir());
+        assert_eq!(std::fs::read_to_string(wt.join("backend/tests/t.php")).unwrap(), "T");
+        assert!(!wt.join("old-backend").exists(), "the planted test is gone");
+        assert_eq!(std::fs::read_to_string(wt.join("src/b.php")).unwrap(), "B", "none of the job's work stays");
+        assert!(std::fs::read_dir(host.path()).unwrap().next().is_none());
+        assert!(!crate::boxshell::taint_marker(&wt).exists());
+    }
+
+    /// Final review I2: when the reset fails too, the next box shell on the worktree retries
+    /// it, and refuses to start while it fails.
+    #[tokio::test]
+    async fn a_failed_reset_keeps_the_next_shell_from_starting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (exec, wt, spec, shell, _host) = shell_that_cannot_restore(tmp.path()).await;
+        std::fs::write(wt.join(".git/index.lock"), "").unwrap();
+        let e = close_shell(shell, &wt, "K-1-implementer-0123abcd", Ok(())).await.unwrap_err();
+        assert!(format!("{e:#}").contains("resetting the worktree failed too"), "{e:#}");
+        assert!(crate::boxshell::taint_marker(&wt).exists());
+        let e = exec.open_shell("K-1-implementer-1123abcd", &spec, stack::noop_sink()).await.err().expect("refused");
+        assert!(format!("{e:#}").contains("not starting"), "{e:#}");
+        std::fs::remove_file(wt.join(".git/index.lock")).unwrap();
+        let shell = exec.open_shell("K-1-implementer-2123abcd", &spec, stack::noop_sink()).await.unwrap();
+        assert!(!wt.join("old-backend").exists() && !crate::boxshell::taint_marker(&wt).exists());
+        assert!(shell.close().await.unwrap().reverted.is_empty());
     }
 
     #[test]

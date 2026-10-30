@@ -147,6 +147,12 @@ impl Gateway {
 
     pub async fn start_with(sock: &Path, job_id: String, target: Target, spec: ShellSpec, run: Runner, restart: Restarter) -> Result<Gateway> {
         use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        // The baseline must never be taken from a failed job's tampered read-only paths.
+        if std::fs::symlink_metadata(taint_marker(&target.wt)).is_ok() {
+            let wt = target.wt.clone();
+            tokio::task::spawn_blocking(move || discard_work(&wt)).await?.context(
+                "an earlier box shell could not put this worktree's read-only paths back, and resetting it to HEAD fails: not starting")?;
+        }
         let (wt, s, store) = (target.wt.clone(), spec.clone(), guard_store(sock)?);
         let baseline = tokio::task::spawn_blocking(move || guard::take(&wt, &s.readonly, s.whole_ro, &s.writable, &store)).await?
             .context("recording read-only paths")?;
@@ -224,6 +230,25 @@ impl Drop for Gateway {
             }
         }
     }
+}
+
+/// Next to worktree `wt`: there while its read-only paths may still hold a failed job's
+/// changes (a box shell could not put them back, and the reset after that hasn't worked).
+pub fn taint_marker(wt: &Path) -> PathBuf {
+    let mut name = wt.file_name().unwrap_or_default().to_os_string();
+    name.push(".box-tainted");
+    wt.with_file_name(name)
+}
+
+/// Drops every uncommitted change in `wt` (`git reset --hard HEAD`, `git clean -fd`), after a
+/// box shell could not put the read-only paths back. Until that worked `taint_marker` stays,
+/// and the next box shell on `wt` tries again first and refuses to start if it still fails.
+pub fn discard_work(wt: &Path) -> Result<()> {
+    let marker = taint_marker(wt);
+    std::fs::write(&marker, b"").with_context(|| marker.display().to_string())?;
+    crate::git::reset_to(wt, "HEAD").context("resetting the worktree to HEAD")?;
+    std::fs::remove_file(&marker).with_context(|| marker.display().to_string())?;
+    Ok(())
 }
 
 /// What `shutdown` did.
