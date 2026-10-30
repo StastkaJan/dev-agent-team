@@ -1175,7 +1175,7 @@ impl App {
         if shell.is_some() { agent.timeout_secs = agent.timeout_secs.max(2700); }
         let services_in = match remote { true => repo.source_path(), false => shell.as_ref().map(|s| s.gate.wt.clone()) };
         let services = services_in.filter(|_| shell.is_some()).and_then(|wt| crate::boxshell::compose_services(&wt, repo));
-        let note = crate::boxshell::stack_note(repo, services.as_deref(), shell.is_some());
+        let note = crate::boxshell::stack_note(repo, services.as_deref(), shell.is_some(), crate::config::is_codex(&agent.model));
         Ok((shell, note))
     }
 
@@ -1835,9 +1835,34 @@ impl App {
         }
     }
 
+    /// A box shell that never closed (dat died under its job) may have left writers in its
+    /// box: stopped before `recover` resets the worktree, so they can't write it again.
+    /// Best effort: a failure is logged, and the run's next box shell stops the box first.
+    async fn stop_crashed_shells(&self) {
+        let rows: Result<Vec<(String, String)>> = self.db(|c| {
+            let mut s = c.prepare("SELECT key, ctx FROM issues WHERE state != 'DONE'")?;
+            let rows = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        });
+        let rows = match rows {
+            Ok(r) => r,
+            Err(e) => return eprintln!("stopping crashed box shells: {e:#}"),
+        };
+        for (key, ctx) in rows {
+            let Ok(ctx) = serde_json::from_str::<Ctx>(&ctx) else { continue };
+            // A worker's: its daemon does this when it restarts.
+            let (None, Some(wt)) = (&ctx.worker, &ctx.worktree) else { continue };
+            if let Err(e) = crate::boxshell::stop_after_crash(&self.root, &key, wt).await {
+                eprintln!("stopping the box a crashed box shell of {key} left: {e:#}");
+            }
+        }
+    }
+
     /// After a crash/kill: jobs that were running are gone, their partial work
     /// too (HEAD is always the last finished job, §8.3). States re-run.
     fn recover(&self) -> Result<()> {
+        // Their box shells' socket dirs and guard stores too.
+        crate::boxshell::reap_leftovers(&self.root);
         // Only this root's: a loopback worker on the same Docker runs its own. Unlabelled ones
         // predate the labels, when there was one root.
         let format = format!("{{{{.ID}}}}\t{}", crate::runner::PS_ROOT_COLUMNS);
@@ -1921,6 +1946,7 @@ impl App {
         self.thaw_stranded_boxes().await;
         if self.profile.features().coding || self.profile.features().reviews {
             self.sweep_surviving_boxes().await;
+            self.stop_crashed_shells().await;
             self.recover()?;
         }
         tokio::spawn(self.clone().reap_boxes());

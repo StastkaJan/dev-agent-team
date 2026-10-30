@@ -191,7 +191,8 @@ function TimelineRow({ e, onOpen }: { e: Event; onOpen: (id: string) => void }) 
       text = <span className="muted">box shell closed
         {x.reverted?.length > 0 && <>, reverted: {x.reverted.join(", ")}</>}
         {x.restarted?.length > 0 && <>, restarted {x.restarted.join(", ")}</>}
-        {x.restart_errors?.length > 0 && <span className="error"> ({x.restart_errors.join("; ")})</span>}</span>;
+        {x.restart_errors?.length > 0 && <span className="error"> ({x.restart_errors.join("; ")})</span>}
+        {x.stopped === false && <span className="error"> (its box could not be stopped)</span>}</span>;
       break;
     default:
       text = <>{e.kind}</>;

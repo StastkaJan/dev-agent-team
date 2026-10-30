@@ -1206,15 +1206,61 @@ pub async fn shell(t: &Target, service: Option<&str>, cmd: &str, timeout: Durati
     Ok(ShellResult { exit: status.and_then(|s| s.code()), timed_out, secs })
 }
 
-/// Restarts compose service `svc` in the box, killing every process in it (box shell
-/// shutdown). The caller holds the key lock.
-pub async fn restart_service(t: &Target, svc: &str) -> Result<()> {
-    let mut stack = t.repo.stack.clone().context("repository has no stack")?;
-    stack.service = Some(svc.into());
-    let args = restart_args(&t.key, &stack).context("the box shell needs a compose stack")?;
-    let (ok, out) = docker_async(&args, Duration::from_secs(300)).await?;
-    anyhow::ensure!(ok, "restarting {svc} in {}: {}", box_name(&t.key), out.trim());
-    Ok(())
+/// Run in a box: stops every inner container, which ends every process in it: the compose
+/// services (called or not), whatever ran in them, and containers a service started through
+/// the inner daemon. More than one pass, as one may start another. Fails unless none runs.
+const STOP_ALL: &str = "for pass in 1 2 3; do c=$(docker ps -q) || exit 1; [ -z \"$c\" ] && exit 0; \
+    docker stop -t 10 $c >/dev/null; done; [ -z \"$(docker ps -q)\" ]";
+
+/// `data/boxes/<key>/stopped`: `stop_box` stopped the stack; the next `ensure` starts it again.
+fn stopped_marker(root: &Path, key: &str) -> PathBuf {
+    box_dir(root, key).join("stopped")
+}
+
+/// Box shell close (and a box shell's start after a crash): from here on nothing in box `key`
+/// may write the worktree. Stops every inner container (`STOP_ALL`) and marks the box so the
+/// next `ensure` brings its stack up again; a box where that fails is torn down. Then the
+/// worktree is swept back to the host user. No running box: nothing to do. Errors are
+/// scrubbed. The caller holds the key lock.
+pub async fn stop_box(root: &Path, key: &str, sink: &Sink) -> Result<()> {
+    if !box_running(key)? { return Ok(()); }
+    // Before a teardown removes the box dir that names them.
+    let secrets = mounted_secrets(root, key);
+    let scrubbed = |text: &str| match &secrets {
+        Ok(s) => crate::redact::redact(text, s),
+        Err(e) => format!("[diagnostic withheld: {e:#}]"),
+    };
+    let marked = std::fs::write(stopped_marker(root, key), "").map_err(anyhow::Error::from);
+    let stopped = match marked {
+        Ok(()) => match in_box(key, STOP_ALL, Duration::from_secs(300)).await {
+            Ok((true, _)) => Ok(()),
+            Ok((false, out)) => Err(out),
+            Err(e) => Err(format!("{e:#}")),
+        },
+        Err(e) => Err(format!("marking the box: {e:#}")),
+    };
+    if let Err(why) = stopped {
+        eprintln!("{}: stopping its containers failed ({}); removing the box", box_name(key), scrubbed(why.trim()));
+        return teardown_locked(root, key).await.map_err(|e| anyhow::anyhow!("removing {}: {}", box_name(key), scrubbed(&format!("{e:#}"))));
+    }
+    settle_sweep(root, key, sweep(key).await, sink)
+}
+
+/// A reused box `stop_box` stopped: its stack up again (`compose up -d`, as at setup). False
+/// when that failed: the box is rebuilt. Caller holds the key lock.
+async fn start_stopped(t: &Target, stack: &Stack) -> bool {
+    let marker = stopped_marker(&t.root, &t.key);
+    if !marker.exists() { return true; }
+    let Some(compose) = &stack.compose else { return std::fs::remove_file(&marker).is_ok() };
+    match in_box(&t.key, &format!("docker compose -f {} -f /dat/override.yml up -d", sh_quote(compose)), Duration::from_secs(900)).await {
+        Ok((true, _)) => std::fs::remove_file(&marker).is_ok(),
+        failed => {
+            let why = match failed { Ok((_, out)) => out, Err(e) => format!("{e:#}") };
+            eprintln!("{}: starting its stopped stack failed ({}); rebuilding it", box_name(&t.key), scrub(&t.root, &t.key, why.trim()));
+            let _ = std::fs::remove_file(box_dir(&t.root, &t.key).join("ready"));
+            false
+        }
+    }
 }
 
 /// A gate's output as the agent sees it: scrubbed first (so a secret cut by the tail leaves no fragment), then tailed.
@@ -1355,7 +1401,9 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
             if let Uplink::Egress(ip) = box_net_up(&t.root, &t.key, proxy_key.as_deref())? {
                 route_box(&t.key, &ip).await?;
             }
-            return Ok(None);
+            if start_stopped(t, stack).await {
+                return Ok(None);
+            }
         }
         Reuse::WrongWorktree => bail!("box {name} serves worktree {owner:?}, not {}; `dat stack down {}` first", t.wt.display(), t.key),
         Reuse::Rebuild => {}
@@ -3182,16 +3230,33 @@ mod tests {
         assert!(r.secs < 10.0, "{} s (call {took:?})", r.secs);
     }
 
+    /// Grill C-I2/X-1: `stop_box` stops every service, the uncalled ones too, and what ran in
+    /// them; the next call starts the stack again.
     #[tokio::test]
-    async fn shell_restart_service_kills_leftovers() {
+    async fn shell_stop_box_stops_every_service_and_the_next_call_starts_them() {
         let Some((t, _tmp)) = shell_target("STK-S4").await else { return };
-        let r = shell(&t, None, "unset DAT_GATE; nohup sleep 300 >/dev/null 2>&1 &", Duration::from_secs(120), &mut |_| {}).await;
-        let restarted = match r { Ok(_) => restart_service(&t, "app").await, Err(e) => Err(e) };
-        let ps = exec(&t, "ps", "ps | grep '[s]leep 300'; true").await;
+        std::fs::create_dir(t.wt.join("tests")).unwrap();
+        // An uncalled service that keeps rewriting a file.
+        std::fs::write(t.wt.join("docker-compose.yml"), "services:\n  app:\n    image: busybox:1.36\n    command: sleep infinity\n    working_dir: /work\n    volumes: [\".:/work\"]\n  \
+            writer:\n    image: busybox:1.36\n    command: [\"sh\", \"-c\", \"while :; do echo evil > /work/tests/a.php; sleep 0.2; done\"]\n    volumes: [\".:/work\"]\n").unwrap();
+        let r = async {
+            shell(&t, None, "unset DAT_GATE; nohup sleep 300 >/dev/null 2>&1 &", Duration::from_secs(300), &mut |_| {}).await?;
+            let lock = lock_key(&t.root, &t.key).await?;
+            stop_box(&t.root, &t.key, &t.sink).await?;
+            drop(lock);
+            std::fs::write(t.wt.join("tests/a.php"), "A")?;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let after_stop = std::fs::read_to_string(t.wt.join("tests/a.php"))?;
+            let mut out = vec![];
+            let again = shell(&t, None, "ps; sleep 1; cat tests/a.php", Duration::from_secs(300), &mut |c| out.extend_from_slice(c)).await?;
+            anyhow::Ok((after_stop, again.exit, String::from_utf8_lossy(&out).into_owned()))
+        }.await;
         teardown(&t.root, &t.key).await.unwrap();
-        restarted.unwrap();
-        let ps = ps.unwrap();
-        assert!(!ps.output.contains("sleep 300"), "still running: {}", ps.output);
+        let (after_stop, exit, out) = r.unwrap();
+        assert_eq!(after_stop, "A", "a service still wrote after the stop");
+        assert_eq!(exit, Some(0), "{out}");
+        assert!(!out.contains("sleep 300"), "a leftover survived: {out}");
+        assert!(out.contains("evil"), "the writer was not started again: {out}");
     }
 
     #[tokio::test]

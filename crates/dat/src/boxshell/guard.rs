@@ -346,6 +346,22 @@ fn read(wt: &Path, rel: &Path, store: &Path, n: &mut usize) -> Result<Option<Ent
     }
 }
 
+/// Regular file `rel` under `wt` as text if it is at most `max` bytes; `None` when it is
+/// missing, bigger, or not a regular file. Never through a symlink, never blocking on a fifo.
+pub fn read_regular(wt: &Path, rel: &Path, max: u64) -> Result<Option<String>> {
+    let Some((dir, name)) = parent(wt, rel, false)? else { return Ok(None) };
+    let fd = match rustix::fs::openat(&dir, &name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT | Errno::LOOP) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let st = rustix::fs::fstat(&fd)?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile || st.st_size as u64 > max { return Ok(None); }
+    let mut s = String::new();
+    std::fs::File::from(fd).take(max).read_to_string(&mut s)?;
+    Ok(Some(s))
+}
+
 /// Fills `buf` as far as `f` goes; the number of bytes read.
 fn fill(f: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
     let mut n = 0;

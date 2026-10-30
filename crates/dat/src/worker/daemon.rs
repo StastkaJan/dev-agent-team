@@ -215,7 +215,10 @@ async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: Path
         thaw(&host_docker, root).await;
         let (r, lost) = (root.to_path_buf(), restarted.clone());
         tokio::task::spawn_blocking(move || remove_stale_with(&docker, &r, &lost)).await?;
+        stop_crashed_shells(root).await;
     }
+    // Box shells' socket dirs and guard stores: no job runs yet.
+    crate::boxshell::reap_leftovers(root);
     // A daemon killed while staging left contents no teardown removes; no op runs yet.
     super::files::sweep_incoming(root);
     // Likewise a host build's context (`data/worker/build/ctx-*`), which holds shipped files.
@@ -358,6 +361,19 @@ fn remove_stale_with(docker: &str, root: &Path, restarted: &[(String, Meta)]) {
     }
     // Gates the dead daemon ran in this root's boxes run on in there, untimed.
     crate::stack::stop_all_leftover_gates_with(docker, root, false, LEFTOVER_GATES_LIMIT);
+}
+
+/// Box shells the dead daemon never closed may have left writers in their boxes: stopped
+/// before any op uses those worktrees again (`boxshell::stop_after_crash`).
+async fn stop_crashed_shells(root: &Path) {
+    let dir = root.join("data/worktrees");
+    for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(key) = name.strip_suffix(".box-shell") else { continue };
+        if let Err(err) = crate::boxshell::stop_after_crash(root, key, &dir.join(key)).await {
+            eprintln!("worker daemon: stopping the box a crashed box shell of {key} left: {err:#}");
+        }
+    }
 }
 
 /// Each box's stop of leftover gates: a kill pass per inner container, a second apart.
