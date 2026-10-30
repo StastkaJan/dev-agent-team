@@ -68,12 +68,44 @@ impl Drop for Snapshot {
     }
 }
 
+/// How long one `git ls-files` may take: a rule file git blocks on (a fifo planted after
+/// `remove_special_rule_files` looked) must not hang a restore.
+const LS_LIMIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 5 } else { 300 });
+
+/// `cmd`'s output; killed, and an error, after `limit`.
+fn output_within(mut cmd: std::process::Command, limit: std::time::Duration) -> Result<std::process::Output> {
+    use std::process::Stdio;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let drain = |r: Option<Box<dyn Read + Send>>| std::thread::spawn(move || {
+        let mut buf = vec![];
+        if let Some(mut r) = r { let _ = r.read_to_end(&mut buf); }
+        buf
+    });
+    let out = drain(child.stdout.take().map(|r| Box::new(r) as Box<dyn Read + Send>));
+    let err = drain(child.stderr.take().map(|r| Box::new(r) as Box<dyn Read + Send>));
+    let until = std::time::Instant::now() + limit;
+    let status = loop {
+        match child.try_wait()? {
+            Some(st) => break Some(st),
+            None if std::time::Instant::now() < until => std::thread::sleep(std::time::Duration::from_millis(5)),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let (stdout, stderr) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
+    let status = status.with_context(|| format!("did not finish in {} s", limit.as_secs()))?;
+    Ok(std::process::Output { status, stdout, stderr })
+}
+
 fn ls(wt: &Path, flags: &[&str], specs: &[String]) -> Result<Vec<PathBuf>> {
     for _ in 0..MAX_RULE_PASSES {
         let mut cmd = crate::git::git_cmd(wt)?;
         cmd.env("LC_ALL", "C").args(["ls-files", "-z", "--cached", "--others"]).args(flags);
         if !specs.is_empty() { cmd.arg("--").args(specs); }
-        let out = cmd.output()?;
+        let out = output_within(cmd, LS_LIMIT).context("git ls-files")?;
         ensure!(out.status.success(), "git ls-files: {}", String::from_utf8_lossy(&out.stderr).trim());
         // A directory git can't open hides what's in it (a command may have made it so): the
         // owner gets rwx on it back, and git lists again.
@@ -147,6 +179,74 @@ fn outside_rules(wt: &Path, paths: &[String]) -> Result<Vec<PathBuf>> {
     v.sort();
     v.dedup();
     Ok(v)
+}
+
+/// Whether `ft` is a file git could block on (or read forever from) as a rule file: a fifo,
+/// a socket or a device. Git doesn't follow a symlinked one, and a directory holds no rules.
+fn special(ft: FileType) -> bool {
+    !matches!(ft, FileType::RegularFile | FileType::Symlink | FileType::Directory)
+}
+
+/// Removes every `.gitignore` git would read when listing `paths` (the whole tree when
+/// `whole`) that isn't a regular file, a symlink or a directory: under the paths (never into a
+/// nested repository, which git doesn't enter) and in the rule files that reach them from
+/// outside (`outside_rules`). Git opens those with a blocking read: a fifo hangs it. Returns
+/// the paths removed. Never follows a symlink.
+pub fn remove_special_rule_files(wt: &Path, paths: &[String], whole: bool) -> Result<Vec<String>> {
+    let mut removed = vec![];
+    let mut zap = |dir: &OwnedFd, name: &OsStr, rel: &Path| -> Result<()> {
+        let st = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(Errno::NOENT) => return Ok(()),
+            Err(e) => return Err(e).with_context(|| rel.display().to_string()),
+        };
+        if special(FileType::from_raw_mode(st.st_mode)) {
+            retry(dir, || rustix::fs::unlinkat(dir, name, AtFlags::empty())).with_context(|| format!("removing {}", rel.display()))?;
+            removed.push(rel.to_string_lossy().into_owned());
+        }
+        Ok(())
+    };
+    for rel in outside_rules(wt, if whole { &[] } else { paths })? {
+        if let Some((d, n)) = parent(wt, &rel, false)? { zap(&d, &n, &rel)?; }
+    }
+    // By path, each opened from the worktree when its turn comes: a wide tree doesn't hold a
+    // descriptor per directory waiting.
+    let mut todo: Vec<PathBuf> = if whole { vec![PathBuf::new()] } else { paths.iter().map(|p| PathBuf::from(p.trim_end_matches('/'))).collect() };
+    while let Some(rel) = todo.pop() {
+        let opened = match rel.as_os_str().is_empty() {
+            true => rustix::fs::open(wt, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).map(Some),
+            false => match parent(wt, &rel, false)? {
+                Some((p, n)) => open_dir(&p, &n).map(Some),
+                None => Ok(None),
+            },
+        };
+        let dir = match opened {
+            Ok(Some(d)) => d,
+            Ok(None) | Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => continue,
+            Err(e) => return Err(e).with_context(|| rel.display().to_string()),
+        };
+        let (mut subdirs, mut nested) = (vec![], false);
+        for e in rustix::fs::Dir::read_from(&dir)? {
+            let e = e?;
+            let n = OsStr::from_bytes(e.file_name().to_bytes());
+            let is_dir = match e.file_type() {
+                FileType::Unknown => rustix::fs::statat(&dir, n, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::Directory),
+                ft => ft == FileType::Directory,
+            };
+            match n.as_bytes() {
+                b"." | b".." => {}
+                b".git" => nested = !rel.as_os_str().is_empty(),
+                _ if is_dir => subdirs.push(rel.join(n)),
+                _ => {}
+            }
+        }
+        if nested { continue; }
+        zap(&dir, OsStr::new(".gitignore"), &rel.join(".gitignore"))?;
+        todo.extend(subdirs);
+    }
+    removed.sort();
+    removed.dedup();
+    Ok(removed)
 }
 
 const DIR: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY).union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
@@ -343,6 +443,7 @@ pub fn take(wt: &Path, readonly: &[String], whole: bool, except: &[String], stor
     let mut snap = Snapshot { paths: readonly.to_vec(), whole, except: except.to_vec(), store: store.into(),
         files: BTreeMap::new(), rules: vec![], seen: Default::default() };
     let mut n = 0;
+    remove_special_rule_files(wt, readonly, whole)?;
     let mut names = list(wt, readonly, whole, except)?;
     names.extend(ro_ignore_files(wt, readonly, whole, except)?);
     for p in names {
@@ -415,6 +516,11 @@ impl Snapshot {
         // By path: one an early pass can't fix and a later one does is not an error.
         let mut errs: BTreeMap<PathBuf, anyhow::Error> = BTreeMap::new();
         let mut other: Vec<String> = vec![];
+        // Before git reads any rule file: none may be one it blocks on.
+        match remove_special_rule_files(wt, &self.paths, self.whole) {
+            Ok(gone) => changed.extend(gone),
+            Err(e) => other.push(format!("removing special rule files: {e:#}")),
+        }
         let mut go = |rel: &Path| match self.fix(wt, rel, racy) {
             Ok(c) => {
                 errs.remove(rel);
@@ -452,6 +558,12 @@ impl Snapshot {
             if let Err(e) = move_back(wt, rel, a.as_deref(), &self.store) { other.push(format!("{e:#}")); }
         }
         let mut all = listed.unwrap_or_else(|e| { other.push(format!("listing the read-only paths: {e:#}")); vec![] });
+        // Today's rules too: a file the take-time rules hide (planted since, or there all along)
+        // that today's don't is one git would commit. Not in the snapshot, so it goes.
+        match list(wt, &self.paths, self.whole, &self.except) {
+            Ok(now) => all.extend(now),
+            Err(e) => other.push(format!("listing the read-only paths with today's ignore rules: {e:#}")),
+        }
         all.extend(self.files.keys().cloned());
         all.sort();
         all.dedup();
@@ -919,6 +1031,62 @@ mod tests {
         let s = take(p, &[], true, &[]);
         assert!(!s.files.keys().any(|k| k.starts_with("vendor")), "{:?}", s.files.keys().collect::<Vec<_>>());
         assert!(ro_ignore_files(p, &[], true, &[]).unwrap().iter().all(|k| !k.starts_with("vendor")));
+    }
+
+    /// Grill C-I1: a file the take-time rules hide (planted since, or there all along) that a
+    /// change to a writable rule file un-ignores is removed: git would commit it. Ignored files
+    /// nobody un-ignored stay.
+    #[test]
+    fn a_file_unignored_after_take_is_removed() {
+        let d = repo();
+        let p = d.path();
+        fs::write(p.join(".gitignore"), "tests/_output/\ntests/Gen*\n").unwrap();
+        fs::create_dir_all(p.join("tests/_output")).unwrap();
+        fs::write(p.join("tests/_output/old.log"), "o").unwrap();
+        let s = take(p, &ro(&["tests"]), false, &[]);
+        fs::write(p.join("tests/GenEvilTest.php"), "e").unwrap();
+        fs::write(p.join(".gitignore"), "").unwrap();
+        assert_eq!(ok(s.restore(p)), ["tests/GenEvilTest.php", "tests/_output/old.log"]);
+        assert!(!p.join("tests/GenEvilTest.php").exists() && !p.join("tests/_output/old.log").exists());
+        assert_eq!(fs::read_to_string(p.join(".gitignore")).unwrap(), "", "a writable rule file is the agent's");
+        fs::write(p.join(".gitignore"), "tests/_output/\n").unwrap();
+        fs::write(p.join("tests/_output/new.log"), "n").unwrap();
+        assert!(ok(s.restore(p)).is_empty());
+        assert!(p.join("tests/_output/new.log").exists());
+    }
+
+    fn mkfifo(p: &Path) {
+        assert!(Command::new("mkfifo").arg(p).status().unwrap().success());
+    }
+
+    /// Grill X-4: a fifo in a `.gitignore`'s place, under a read-only path or outside it, can't
+    /// hang the restore (git would block opening it): it goes before git runs.
+    #[test]
+    fn a_fifo_rule_file_does_not_hang_the_restore() {
+        let d = repo();
+        let p = d.path().to_path_buf();
+        let s = take(&p, &ro(&["tests"]), false, &[]);
+        fs::create_dir_all(p.join("tests/sub")).unwrap();
+        mkfifo(&p.join("tests/.gitignore"));
+        mkfifo(&p.join("tests/sub/.gitignore"));
+        fs::remove_file(p.join(".gitignore")).unwrap();
+        mkfifo(&p.join(".gitignore"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let w = p.clone();
+        std::thread::spawn(move || { let r = s.restore(&w); let _ = tx.send(r); });
+        let changed = ok(rx.recv_timeout(std::time::Duration::from_secs(20)).expect("restore hung"));
+        assert_eq!(changed, [".gitignore", "tests/.gitignore", "tests/sub/.gitignore"]);
+        for f in [".gitignore", "tests/.gitignore", "tests/sub/.gitignore"] { assert!(fs::symlink_metadata(p.join(f)).is_err(), "{f}"); }
+    }
+
+    /// Grill X-4: a git that blocks anyway (a fifo planted after the check) is killed.
+    #[test]
+    fn a_hanging_helper_is_killed() {
+        let t0 = std::time::Instant::now();
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        assert!(output_within(cmd, std::time::Duration::from_millis(300)).is_err());
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5));
     }
 
     /// A new `.gitignore` that hides itself hides another one under it, which hides itself and a file.
