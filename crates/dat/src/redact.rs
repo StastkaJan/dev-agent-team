@@ -7,7 +7,7 @@ const MARK: &str = "[redacted]";
 /// Secret values found in the source files: every string of a JSON file (decoded, at any
 /// depth); in other files `KEY=VALUE`, `key: value` and `"key": "value"` lines. Short,
 /// numeric, boolean, path-like and local-host values are not secrets. Unreadable files are
-/// skipped. Longest first, deduplicated.
+/// skipped. Each also with `/` as `\/` (PHP's json_encode). Longest first, deduplicated.
 pub fn secrets(files: &[(PathBuf, String)]) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     let mut add = |v: &str| if keep(v) && !out.iter().any(|s| s == v) { out.push(v.to_string()) };
@@ -22,6 +22,10 @@ pub fn secrets(files: &[(PathBuf, String)]) -> Vec<String> {
             let v = line[i + 1..].trim().trim_end_matches(',').trim();
             add(v.trim_matches(|c| c == '"' || c == '\''));
         }
+    }
+    // Also as PHP's json_encode prints it: `/` as `\/`.
+    for s in out.iter().filter(|s| s.contains('/')).map(|s| s.replace('/', "\\/")).collect::<Vec<_>>() {
+        if !out.contains(&s) { out.push(s); }
     }
     out.sort_by_key(|s| std::cmp::Reverse(s.len()));
     out
@@ -174,6 +178,17 @@ mod tests {
         assert_eq!(got, [r#"ab\"cd\\efAgh"#, r#"ab"cd\efAgh"#]);
         assert_eq!(redact(r#"value ab"cd\efAgh end"#, &got), "value [redacted] end");
         assert_eq!(redact(r#"{"token":"ab\"cd\\efAgh"}"#, &got), r#"{"token":"[redacted]"}"#);
+    }
+
+    /// Final review M7: PHP's json_encode prints `/` as `\/`.
+    #[test]
+    fn collects_slash_escaped_forms() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(".env"), "DSN=https://bot:pa55-word@db.example/app\n").unwrap();
+        let got = secrets(&[(d.path().join(".env"), ".env".into())]);
+        assert_eq!(got, [r"https:\/\/bot:pa55-word@db.example\/app", "https://bot:pa55-word@db.example/app"]);
+        assert_eq!(redact(r#"{"dsn":"https:\/\/bot:pa55-word@db.example\/app"}"#, &got), r#"{"dsn":"[redacted]"}"#);
+        assert_eq!(redact("dsn https://bot:pa55-word@db.example/app", &got), "dsn [redacted]");
     }
 
     #[test]
