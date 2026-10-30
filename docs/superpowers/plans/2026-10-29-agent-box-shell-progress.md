@@ -7,7 +7,7 @@ Plan: `docs/superpowers/plans/2026-10-29-agent-box-shell.md`
 
 ## Verified
 
-- `cargo test -p dat`: 500 + 15 pass after the last grill round, including `worker::images`, run with stdin as an open pipe (the old hang came from a fake `docker` in `worker/setup.rs` that didn't answer the `noop` probe).
+- `cargo test -p dat`: 504 + 15 pass after the last grill round, including `worker::images`, run with stdin as an open pipe (the old hang came from a fake `docker` in `worker/setup.rs` that didn't answer the `noop` probe).
 - `DAT_BOX_TESTS=1 cargo test -p dat shell_ -- --test-threads=1`: 18 pass, the box tests against real Sysbox boxes (`shell_stop_box_stops_every_service_and_the_next_call_starts_them` replaced the restart test).
 - `node --test images/agent-base/dat-box.test.mjs`: 9 pass.
 - Local e2e (temp root, calcstack sandbox with `agent_shell: true`, one Haiku lead): three `dat-box` calls (`app`, `redis`, `app`), all exit 0; `hello-from-box`, `PONG` and the `node --test` pass count reached the agent; `box_up` and `box_shell_closed` (restarted `app`, `redis`; nothing reverted) recorded; no leftovers. Run before the grill fixes: `box_shell_closed` now has `stopped` instead of `restarted`; not rerun.
@@ -24,6 +24,10 @@ Plan: `docs/superpowers/plans/2026-10-29-agent-box-shell.md`
 - `mode: ro` jobs copy the read-only tree to a private store (reflink on btrfs/xfs, full copy on ext4). Every shell job has a store and a socket dir; ones a crashed dat or daemon left are removed at its next start (`boxshell::reap_leftovers`).
 - Lines of a multi-line secret under 8 characters (the last line of a base64 body) are not redacted on their own.
 - A writable `.gitignore` that is a fifo (outside the read-only paths) can still hang host git (`commit_all`) after the job: an agent without a shell could always do that.
+- `mode: ro` roles: what branch code (setup scripts, stack services) wrote between the last gate and the job is part of the job-start tree, so the read-only backstop keeps it. Roles with a `readonly` list go back to their checkpoint instead.
+- A retried job (transient error, quota) goes back with `reset_to(checkpoint)`, which drops uncommitted changes setup made before it, a lockfile among them (older than this branch); the next setup writes them again.
+- An op a laptop saved before `readonly_base` existed, resumed after an upgrade, gets no read-only put-back.
+- Laptop and workers must be upgraded together: an older worker can't run the `SnapshotTree` and `PutBack` git ops, so an `agent_shell` job's commit fails there.
 
 ## Grill fixes (2026-10-30)
 
@@ -56,6 +60,11 @@ Both reviewers checked the fixes; what was only partly closed, and new bugs the 
 - A box without `mounted.json` is always rebuilt on reuse, also when today's `files:` are empty.
 - The backstop goes back to the checkpoint for roles with a `readonly` list, and to the worktree at job start for `mode: ro` roles (so a lockfile setup wrote isn't lost); it passes only a count across the executor (a worker stores op results), and names reach git on stdin.
 - The guard's listing removes fifo rule files in directories it had to unlock before listing again.
+
+## Grill fixes, round 4 (2026-10-30)
+
+- `mode: ro` roles: the box is swept before the job-start snapshot (a root-owned file a service left made `git add -A` fail the job), and the snapshot's tree id is saved with the remote op, so a resumed op puts back to it.
+- Git's stderr names files: `snapshot_tree` and `put_back` don't quote it, and every git, gate, restart, settle and agent job error leaves the executor scrubbed of the box's mounted values.
 
 ## Pre-existing bug found (not from this branch)
 
