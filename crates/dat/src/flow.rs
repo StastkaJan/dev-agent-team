@@ -110,6 +110,8 @@ pub struct RemoteOp {
     /// `input_digest` of the call's input: a settled outcome stands in only for the same call
     /// (a reviewer's later round has other input). `None` in ops saved before it existed.
     pub input: Option<String>,
+    /// The `readonly_base` taken when the op started: a resumed op puts back to it.
+    pub readonly_base: Option<String>,
 }
 
 /// A stable digest of an agent call's input (FNV-1a of its JSON). Gate output is left out: a
@@ -532,9 +534,11 @@ impl App {
                 (Some(w), true) => Some(exec.head(w).await?),
                 _ => None,
             };
-            // What `put_back_readonly` puts the role's read-only paths back to.
-            let readonly_base = match (&wt, &checkpoint) {
-                (Some(w), Some(sha)) => self.readonly_base(ctx, &*exec, w, sha, &agent.workspace).await?,
+            // What `put_back_readonly` puts the role's read-only paths back to. A resumed op's job
+            // ran already: the base it took when it started (a snapshot now would hold its work).
+            let readonly_base = match (kept_readonly_base(settled.as_ref().map(|(r, _)| r), &agent.workspace), &wt, &checkpoint) {
+                (Some(kept), _, _) => kept,
+                (None, Some(w), Some(sha)) => self.readonly_base(key, ctx, &*exec, w, sha, &agent.workspace).await?,
                 _ => None,
             };
             // `recorded`: a crash came after this op's `job_finished` but before the run forgot
@@ -580,7 +584,7 @@ impl App {
                         // Saved first: a restarted serve follows this op instead of starting over.
                         // At most one op per run (and so per job) is ever live.
                         ctx.remote_op = Some(RemoteOp { op: op.clone(), job: job_id.clone(), role: role.into(), credential: cred_id.clone(), outcome: None,
-                            input: Some(digest.clone()) });
+                            input: Some(digest.clone()), readonly_base: readonly_base.clone() });
                         self.save_ctx(key, ctx)?;
                     }
                     let out = exec.agent_job(spec, &op, &mut |_: &str, sig: &Signal| pool::apply(&mut state, sig, db::now()), self.box_sink(key)).await;
@@ -1226,11 +1230,15 @@ impl App {
     /// its checkpoint (`sha`), HEAD, so what a gate's service wrote there before the job is put
     /// back too. A `mode: ro` role (the whole tree but `writable`): the worktree at job start,
     /// as uncommitted changes from before the job there are the run's own (a lockfile setup
-    /// wrote) and must reach the commit.
-    async fn readonly_base(&self, ctx: &Ctx, exec: &dyn Executor, wt: &Path, sha: &str, ws: &crate::config::Workspace) -> Result<Option<String>> {
+    /// wrote) and must reach the commit. The box is swept first: `add -A` can't read a
+    /// root-owned file a stack service left since the last gate.
+    async fn readonly_base(&self, key: &str, ctx: &Ctx, exec: &dyn Executor, wt: &Path, sha: &str, ws: &crate::config::Workspace) -> Result<Option<String>> {
         if !self.repo(ctx).is_ok_and(|r| r.stack.as_ref().is_some_and(|s| s.agent_shell)) || readonly_specs(ws).is_empty() { return Ok(None); }
         Ok(Some(match ws.mode.as_str() {
-            "ro" => exec.snapshot_tree(wt).await?,
+            "ro" => {
+                exec.sweep(key, self.box_sink(key)).await?;
+                exec.snapshot_tree(wt).await?
+            }
             _ => sha.to_string(),
         }))
     }
@@ -2035,6 +2043,12 @@ impl App {
     }
 }
 
+/// The read-only base of resumed op `r` when it can't be taken again: a `mode: ro` role's is a
+/// snapshot of the worktree when the op started, which now holds the job's work. `None`: take it now.
+fn kept_readonly_base(r: Option<&RemoteOp>, ws: &crate::config::Workspace) -> Option<Option<String>> {
+    r.filter(|_| ws.mode == "ro").map(|r| r.readonly_base.clone())
+}
+
 /// A role's read-only paths as pathspecs: the whole tree but `writable` for `mode: ro`, else
 /// `readonly`.
 fn readonly_specs(ws: &crate::config::Workspace) -> Vec<String> {
@@ -2066,6 +2080,68 @@ mod tests {
         let b = super::input_digest(&json!({"chunk": 1, "brief": "b", "failing": "t1 failed in 2.9s"}));
         assert_eq!(a, b, "a restarted step's re-run gates still find the kept outcome");
         assert_ne!(a, super::input_digest(&json!({"chunk": 2, "brief": "b", "failing": ""})));
+    }
+
+    /// Records the executor calls `readonly_base` makes; the rest is `FakeExecutor`'s.
+    struct Recording(Mutex<Vec<String>>);
+
+    impl Executor for Recording {
+        fn worker(&self) -> Option<&str> { None }
+        fn sync_code<'a>(&'a self, s: &'a SyncSpec) -> crate::executor::BoxFut<'a, ()> { crate::worker::testing::FakeExecutor.sync_code(s) }
+        fn fetch_commits<'a>(&'a self, s: &'a FetchSpec) -> crate::executor::BoxFut<'a, Option<String>> { crate::worker::testing::FakeExecutor.fetch_commits(s) }
+        fn prepare_worktree<'a>(&'a self, s: &'a WorktreeSpec) -> crate::executor::BoxFut<'a, PathBuf> { crate::worker::testing::FakeExecutor.prepare_worktree(s) }
+        fn restart<'a>(&'a self, w: &'a Path, b: &'a str, s: &'a str) -> crate::executor::BoxFut<'a, ()> { crate::worker::testing::FakeExecutor.restart(w, b, s) }
+        fn forget<'a>(&'a self, k: &'a str) -> crate::executor::BoxFut<'a, ()> { crate::worker::testing::FakeExecutor.forget(k) }
+        fn agent_job<'a>(&'a self, s: JobSpec, o: &'a str, l: crate::executor::LineSink<'a>, k: crate::stack::Sink) -> crate::executor::BoxFut<'a, crate::runner::Outcome> {
+            crate::worker::testing::FakeExecutor.agent_job(s, o, l, k)
+        }
+        fn resume_job<'a>(&'a self, o: &'a str, j: &'a str, l: crate::executor::LineSink<'a>, k: crate::stack::Sink) -> crate::executor::BoxFut<'a, crate::runner::Outcome> {
+            crate::worker::testing::FakeExecutor.resume_job(o, j, l, k)
+        }
+        fn cancel<'a>(&'a self, o: &'a str) -> crate::executor::BoxFut<'a, ()> { crate::worker::testing::FakeExecutor.cancel(o) }
+        fn gate<'a>(&'a self, s: &'a GateSpec, g: GateKind, k: crate::stack::Sink) -> crate::executor::BoxFut<'a, Vec<GateResult>> { crate::worker::testing::FakeExecutor.gate(s, g, k) }
+        fn git<'a>(&'a self, w: &'a Path, op: crate::executor::GitOp) -> crate::executor::BoxFut<'a, crate::executor::GitOut> {
+            self.0.lock().unwrap().push(format!("git {op:?}"));
+            crate::worker::testing::FakeExecutor.git(w, op)
+        }
+        fn sweep<'a>(&'a self, k: &'a str, s: crate::stack::Sink) -> crate::executor::BoxFut<'a, ()> {
+            self.0.lock().unwrap().push(format!("sweep {k}"));
+            crate::worker::testing::FakeExecutor.sweep(k, s)
+        }
+        fn teardown<'a>(&'a self, k: &'a str) -> crate::executor::BoxFut<'a, ()> { crate::worker::testing::FakeExecutor.teardown(k) }
+        fn reap<'a>(&'a self, k: Vec<String>) -> crate::executor::BoxFut<'a, crate::executor::Reaped> { crate::worker::testing::FakeExecutor.reap(k) }
+    }
+
+    /// Grill round 4: a stack service may have left a root-owned file since the last gate,
+    /// which `git add -A` can't read: the box is swept before the job-start snapshot.
+    #[tokio::test]
+    async fn the_job_start_snapshot_comes_after_a_sweep() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "{}\n", "shell:\n  vcs: local\n  stack: {compose: c.yml, service: app, agent_shell: true}\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        let ctx = Ctx { repo: Some("shell".into()), worktree: Some(tmp.path().join("wt")), ..Default::default() };
+        let ws = crate::config::Workspace { mode: "ro".into(), writable: vec!["tests/qa".into()], ..Default::default() };
+        let exec = Recording(Mutex::new(vec![]));
+        let base = app.readonly_base("S-1", &ctx, &exec, &tmp.path().join("wt"), "f00d", &ws).await.unwrap();
+        assert_eq!(base.as_deref(), Some("7ree"));
+        assert_eq!(*exec.0.lock().unwrap(), ["sweep S-1", "git SnapshotTree"]);
+    }
+
+    /// Grill round 4 (Codex R3-N1): a resumed op of a `mode: ro` role puts back to the base it
+    /// took when it started (saved with the op), never to a snapshot taken after its job ran.
+    #[test]
+    fn a_resumed_op_keeps_its_readonly_base() {
+        let ws = |mode: &str| crate::config::Workspace { mode: mode.into(), ..Default::default() };
+        let r = RemoteOp { op: "o".into(), readonly_base: Some("7ree".into()), ..Default::default() };
+        assert_eq!(kept_readonly_base(Some(&r), &ws("ro")), Some(Some("7ree".into())));
+        assert_eq!(kept_readonly_base(None, &ws("ro")), None, "a new job takes it now");
+        assert_eq!(kept_readonly_base(Some(&r), &ws("rw")), None, "a checkpoint can be taken again");
+        // Saved before the field existed: no base, so no put-back, rather than a wrong one.
+        let old: RemoteOp = serde_json::from_str(r#"{"op":"o","job":"j","role":"qa","credential":"c","outcome":null}"#).unwrap();
+        assert_eq!(kept_readonly_base(Some(&old), &ws("ro")), Some(None));
+        let saved: RemoteOp = serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
+        assert_eq!(saved.readonly_base.as_deref(), Some("7ree"), "it is saved with the op");
     }
 
     #[test]
@@ -2697,7 +2773,7 @@ mod tests {
         // As if the serve died after `job_finished`, before the run forgot the op: ctx still
         // names it, and its stored result is still there.
         ctx.remote_op = Some(RemoteOp { op: op.clone(), job: job.clone(), role: "lead".into(), credential: "c1".into(), outcome: None,
-            input: Some(input_digest(&input)) });
+            input: Some(input_digest(&input)), readonly_base: None });
         app.save_ctx("W-1", &ctx).unwrap();
         let stored = crate::runner::Outcome { output: Some(json!({"status": "done", "summary": "scripted"})), ..Default::default() };
         std::fs::write(w.laptop.path().join("data/workers/ops").join(format!("{op}.seq")),
