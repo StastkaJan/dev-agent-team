@@ -2,6 +2,7 @@
 //! No database: box state lives in Docker labels, so the same code can run on a LAN worker.
 
 use crate::gates::GateResult;
+use crate::runner::RootMatch;
 use crate::profile::{NetworkMode, PreloadImage, Repo, Stack};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -427,10 +428,11 @@ pub fn needs_egress_image<'a>(repos: impl IntoIterator<Item = &'a Repo>) -> bool
 
 /// `open` boxes: `docker run` arguments for a box's egress container. It starts on Docker's default bridge
 /// (its uplink); `box_net_up` then connects it to the box network.
-pub fn egress_run_args(key: &str, host_addrs: &[String]) -> Vec<String> {
+pub fn egress_run_args(root: &Path, key: &str, host_addrs: &[String]) -> Vec<String> {
     let mut a: Vec<String> = ["run", "-d", "--name"].map(String::from).to_vec();
     a.push(egress_name(key));
     a.extend(["--label".into(), format!("dat.egress={key}")]);
+    a.extend(crate::runner::root_labels(root));
     a.extend(["--network", "bridge", "--read-only", "--cap-drop", "ALL", "--cap-add", "NET_ADMIN", "--cap-add", "NET_RAW",
         "--security-opt", "no-new-privileges", "--sysctl", "net.ipv4.ip_forward=1",
         // No IPv6 through the egress, whatever Docker's and the kernel's defaults are.
@@ -957,12 +959,20 @@ impl Uplink {
 /// the box's uplink on it: dat-proxy when the box has a proxy key, else its egress container.
 /// Both reused if they exist; the proxy is reconnected, as `ensure_network` may have
 /// recreated it.
+/// `docker network create` of the box network, labelled with the box, its mode and the root
+/// (`reap` on another root leaves it alone).
+fn box_net_args(root: &Path, key: &str, mode: &str) -> Vec<String> {
+    let mut labels = vec![format!("dat.box={key}"), format!("dat.network={mode}")];
+    labels.extend(crate::runner::root_labels(root).into_iter().filter(|a| a != "--label"));
+    crate::runner::internal_network_args(&box_network(key), &labels)
+}
+
 fn box_net_up(root: &Path, key: &str, proxy_key: Option<&str>) -> Result<Uplink> {
     let net = box_network(key);
     if !docker(&["network", "inspect", &net])?.status.success() {
         crate::runner::require_isolated_gateways()?;
         let mode = if proxy_key.is_some() { "proxy" } else { "open" };
-        let args = crate::runner::internal_network_args(&net, &[format!("dat.box={key}"), format!("dat.network={mode}")]);
+        let args = box_net_args(root, key, mode);
         let out = docker(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
         anyhow::ensure!(out.status.success() || stderr(&out).contains("already exists"), "network create {net}: {}", stderr(&out));
     }
@@ -973,18 +983,18 @@ fn box_net_up(root: &Path, key: &str, proxy_key: Option<&str>) -> Result<Uplink>
             anyhow::ensure!(out.status.success() || stderr(&out).contains("already exists"), "connect {} to {net}: {}", crate::runner::PROXY, stderr(&out));
             Ok(Uplink::Proxy(proxy_url(k)))
         }
-        None => Ok(Uplink::Egress(egress_up(key, &net)?)),
+        None => Ok(Uplink::Egress(egress_up(root, key, &net)?)),
     }
 }
 
 /// The box's egress container, started if it isn't running and connected to `net`; returns
 /// its address there.
-fn egress_up(key: &str, net: &str) -> Result<String> {
+fn egress_up(root: &Path, key: &str, net: &str) -> Result<String> {
     let eg = egress_name(key);
     let running = docker(&["inspect", "-f", "{{.State.Running}}", &eg])?;
     if String::from_utf8_lossy(&running.stdout).trim() != "true" {
         let _ = docker(&["rm", "-f", &eg]);
-        let args = egress_run_args(key, &docker_host_addrs_cached()?);
+        let args = egress_run_args(root, key, &docker_host_addrs_cached()?);
         let out = docker(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
         anyhow::ensure!(out.status.success(), "egress start {eg}: {}", stderr(&out));
         let ready = (0..40).any(|_| {
@@ -2019,10 +2029,14 @@ pub async fn reap(root: &Path, keep: impl Fn(&str) -> bool, owned_only: bool) ->
     if owned_only {
         return Ok((removed, failed));
     }
-    let nets = docker(&["network", "ls", "--filter", "label=dat.box", "--format", "{{.Label \"dat.box\"}}"])?;
-    let egress = docker(&["ps", "-a", "--filter", "label=dat.egress", "--format", "{{.Label \"dat.egress\"}}"])?;
-    let labelled: Vec<String> = [nets, egress].iter()
-        .flat_map(|o| String::from_utf8_lossy(&o.stdout).lines().map(|l| l.trim().to_string()).collect::<Vec<_>>())
+    let cols = crate::runner::PS_ROOT_COLUMNS;
+    let nets = docker(&["network", "ls", "--filter", "label=dat.box", "--format", &format!("{{{{.Label \"dat.box\"}}}}\t{cols}")])?;
+    let egress = docker(&["ps", "-a", "--filter", "label=dat.egress", "--format", &format!("{{{{.Label \"dat.egress\"}}}}\t{cols}")])?;
+    let labelled: Vec<(String, RootMatch)> = [nets, egress].iter()
+        .flat_map(|o| String::from_utf8_lossy(&o.stdout).lines().map(|l| {
+            let (key, rest) = l.split_once('\t').unwrap_or((l, ""));
+            (key.trim().to_string(), crate::runner::root_match_columns(root, rest))
+        }).collect::<Vec<_>>())
         .collect();
     for key in orphan_keys(labelled, &listed, |k| box_dir(root, k).exists(), &keep) {
         if let Ok(Some(_lock)) = try_lock_key(root, &key) {
@@ -2036,8 +2050,10 @@ pub async fn reap(root: &Path, keep: impl Fn(&str) -> bool, owned_only: bool) ->
 }
 
 /// Keys with a box network or egress container but no box, no box dir, and not kept: a kept key
-/// may be a box being created, whose network exists before its container.
-fn orphan_keys(mut labelled: Vec<String>, boxes: &[BoxInfo], has_dir: impl Fn(&str) -> bool, keep: impl Fn(&str) -> bool) -> Vec<String> {
+/// may be a box being created, whose network exists before its container. Never another root's
+/// (one Docker, several roots: it may be creating that box right now); unlabelled ones as before.
+fn orphan_keys(labelled: Vec<(String, RootMatch)>, boxes: &[BoxInfo], has_dir: impl Fn(&str) -> bool, keep: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut labelled: Vec<String> = labelled.into_iter().filter(|(_, m)| *m != RootMatch::Theirs).map(|(k, _)| k).collect();
     labelled.retain(|k| !k.is_empty());
     labelled.sort();
     labelled.dedup();
@@ -2300,7 +2316,8 @@ mod tests {
 
     #[test]
     fn egress_routes_public_traffic_only() {
-        let a = egress_run_args("AYM-1", &["203.0.113.7".into()]);
+        let tmp = tempfile::tempdir().unwrap();
+        let a = egress_run_args(tmp.path(), "AYM-1", &["203.0.113.7".into()]);
         let joined = a.join(" ");
         for want in ["--name dat-egress-AYM-1", "--label dat.egress=AYM-1", "--network bridge", "--read-only", "--cap-drop ALL",
             "--cap-add NET_ADMIN", "--cap-add NET_RAW", "--sysctl net.ipv4.ip_forward=1", "--entrypoint sh dat/egress -c"] {
@@ -3116,9 +3133,45 @@ mod tests {
     #[test]
     fn orphan_networks_spare_kept_owned_and_live_keys() {
         let b = |k: &str| BoxInfo { key: k.into(), root: String::new(), repo: "r".into(), memory: 0, volume: String::new(), proxy_key: String::new(), managed: true, running: true };
-        let labelled = ["live", "dir", "kept", "orphan", "orphan", ""].map(String::from).to_vec();
+        let labelled = ["live", "dir", "kept", "orphan", "orphan", ""].map(|k| (k.to_string(), RootMatch::Ours)).to_vec();
         let got = orphan_keys(labelled, &[b("live")], |k| k == "dir", |k| k == "kept");
         assert_eq!(got, ["orphan"], "a kept key may be a box being created: network first, container later");
+    }
+
+    #[test]
+    fn orphan_networks_of_another_root_are_left_alone() {
+        let labelled = vec![("theirs".to_string(), RootMatch::Theirs), ("old".to_string(), RootMatch::Unlabelled), ("ours".to_string(), RootMatch::Ours)];
+        let got = orphan_keys(labelled, &[], |_| false, |_| false);
+        assert_eq!(got, ["old", "ours"], "another root's network may be a box it is creating right now");
+    }
+
+    /// Two roots on one Docker: a reap on one leaves the network the other just made for a box
+    /// that has no container yet.
+    #[tokio::test]
+    async fn box_reap_spares_another_roots_new_network() {
+        if !box_tests_enabled() { eprintln!("skipped: set DAT_BOX_TESTS=1 with sysbox and dat/box"); return; }
+        let (theirs, ours) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let key = format!("REAPT-{}", std::process::id());
+        let args = box_net_args(theirs.path(), &key, "open");
+        assert!(docker(&args.iter().map(String::as_str).collect::<Vec<_>>()).unwrap().status.success());
+        let exists = || docker(&["network", "inspect", &box_network(&key)]).unwrap().status.success();
+        let _ = reap(ours.path(), |_| false, false).await.unwrap();
+        let spared = exists();
+        let _ = reap(theirs.path(), |_| false, false).await.unwrap();
+        let removed_by_owner = !exists();
+        let _ = docker(&["network", "rm", &box_network(&key)]);
+        assert!(spared, "another root's reap removed the network");
+        assert!(removed_by_owner, "the owner's reap should remove its orphan network");
+    }
+
+    #[test]
+    fn box_networks_and_egress_carry_the_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = crate::runner::root_id(tmp.path()).unwrap();
+        let net = box_net_args(tmp.path(), "AYM-1", "open");
+        assert!(net.contains(&format!("dat.root-id={id}")), "{net:?}");
+        let eg = egress_run_args(tmp.path(), "AYM-1", &[]);
+        assert!(eg.windows(2).any(|w| w[0] == "--label" && w[1] == format!("dat.root-id={id}")), "{eg:?}");
     }
 
     #[test]
