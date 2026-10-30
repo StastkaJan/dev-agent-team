@@ -1011,13 +1011,12 @@ async fn route_box(key: &str, egress_ip: &str) -> Result<()> {
 /// Removes the box network and whichever uplink the box had (either mode, either version).
 fn box_net_down(key: &str) -> Result<()> {
     let net = box_network(key);
-    let gone = |e: &str| e.contains("not found") || e.contains("No such");
     // Best effort: `network rm` below fails (active endpoints) if the proxy is still on it.
     let _ = docker(&["network", "disconnect", "-f", &net, crate::runner::PROXY]);
     let out = docker(&["rm", "-f", &egress_name(key)])?;
-    anyhow::ensure!(out.status.success() || gone(&stderr(&out)), "rm {}: {}", egress_name(key), stderr(&out));
+    anyhow::ensure!(out.status.success() || not_found(&stderr(&out), &egress_name(key)), "rm {}: {}", egress_name(key), stderr(&out));
     let out = docker(&["network", "rm", &net])?;
-    anyhow::ensure!(out.status.success() || gone(&stderr(&out)), "network rm {net}: {}", stderr(&out));
+    anyhow::ensure!(out.status.success() || not_found(&stderr(&out), &net), "network rm {net}: {}", stderr(&out));
     Ok(())
 }
 
@@ -1273,6 +1272,15 @@ pub async fn stop_box(root: &Path, key: &str, sink: &Sink) -> Result<()> {
     settle_sweep(root, key, swept, sink)
 }
 
+/// Whether a running box's `mounted.json` lets it be reused. One made by an older dat has none:
+/// what it mounted is unknown, so redaction can't trust it.
+/// Today's `files:` say nothing about what it mounted back then, so such a box is rebuilt.
+fn reusable_manifest(root: &Path, key: &str) -> bool {
+    if mounted_list(root, key).exists() { return true; }
+    let _ = std::fs::remove_file(box_dir(root, key).join("ready"));
+    false
+}
+
 /// A reused box `stop_box` stopped: its stack up again (`compose up -d`, as at setup). False
 /// when that failed: the box is rebuilt. Caller holds the key lock.
 async fn start_stopped(t: &Target, stack: &Stack) -> bool {
@@ -1342,14 +1350,22 @@ fn tolerate_sweep_error(sweep_ran: bool, still_running: bool) -> bool {
 /// a failed `docker inspect` is an error, never "nothing runs".
 fn box_running(key: &str) -> Result<bool> {
     let out = docker(&["inspect", "-f", "{{.State.Running}}", &box_name(key)])?;
-    running_state(out.status.success(), &String::from_utf8_lossy(&out.stdout), &stderr(&out))
+    running_state(out.status.success(), &String::from_utf8_lossy(&out.stdout), &stderr(&out), &box_name(key))
 }
 
-fn running_state(ok: bool, stdout: &str, stderr: &str) -> Result<bool> {
+/// Docker's answer that `name` doesn't exist (`No such object: <name>`, in either case), not
+/// any error that says "no such" (a host, a socket, a context): those are errors.
+fn not_found(stderr: &str, name: &str) -> bool {
+    let (e, name) = (stderr.to_ascii_lowercase(), name.to_ascii_lowercase());
+    ["no such object: ", "no such container: ", "no such network: "].iter().any(|m| e.contains(&format!("{m}{name}")))
+        || e.contains(&format!("network {name} not found"))
+}
+
+fn running_state(ok: bool, stdout: &str, stderr: &str, name: &str) -> Result<bool> {
     match (ok, stdout.trim()) {
         (true, "true") => Ok(true),
         (true, "false") => Ok(false),
-        (false, _) if stderr.to_ascii_lowercase().contains("no such") => Ok(false),
+        (false, _) if not_found(stderr, name) => Ok(false),
         _ => bail!("docker inspect: {}", if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() }),
     }
 }
@@ -1440,15 +1456,7 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
             if let Uplink::Egress(ip) = box_net_up(&t.root, &t.key, proxy_key.as_deref())? {
                 route_box(&t.key, &ip).await?;
             }
-            if !mounted_list(&t.root, &t.key).exists() {
-                if stack.files.is_empty() {
-                    std::fs::write(mounted_list(&t.root, &t.key), "[]")?;
-                } else {
-                    // Made by an older dat: what it mounted is unknown, so redaction can't trust it.
-                    let _ = std::fs::remove_file(box_dir(&t.root, &t.key).join("ready"));
-                }
-            }
-            if mounted_list(&t.root, &t.key).exists() && start_stopped(t, stack).await {
+            if reusable_manifest(&t.root, &t.key) && start_stopped(t, stack).await {
                 return Ok(None);
             }
         }
@@ -3217,15 +3225,43 @@ mod tests {
         assert!(!out.contains("glpat") && out.contains("withheld") && out.contains("dat stack down K-3"), "{out}");
     }
 
+    /// Grill round 3 (Codex R2-N2): a box made before `mounted.json` is rebuilt, whatever today's
+    /// `files:` say: an empty list now doesn't mean it mounted nothing then.
+    #[test]
+    fn a_box_without_its_mounted_list_is_never_reused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(box_dir(root, "K-4")).unwrap();
+        std::fs::write(box_dir(root, "K-4").join("ready"), "").unwrap();
+        assert!(!reusable_manifest(root, "K-4"));
+        assert!(!mounted_list(root, "K-4").exists() && !box_dir(root, "K-4").join("ready").exists());
+        std::fs::write(mounted_list(root, "K-4"), "[]").unwrap();
+        assert!(reusable_manifest(root, "K-4"));
+    }
+
+    /// Grill round 3: transport and config errors that say "no such" are not a missing box.
+    #[test]
+    fn a_transport_error_is_not_a_missing_box() {
+        for e in ["error during connect: lookup dockerhost: no such host",
+            "Cannot connect to the Docker daemon: dial unix /var/run/docker.sock: connect: no such file or directory",
+            "Failed to initialize: unable to resolve docker endpoint: context \"x\": context not found: open /h/.docker/contexts/meta/x/meta.json: no such file or directory",
+            "Error: No such object: dat-box-OTHER"] {
+            assert!(running_state(false, "", e, "dat-box-K").is_err(), "{e}");
+        }
+    }
+
     /// Grill round 2 (Codex N1): only a container docker says doesn't exist is "not running".
     #[test]
     fn a_failed_inspect_is_not_a_stopped_box() {
-        assert!(running_state(true, "true\n", "").unwrap());
-        assert!(!running_state(true, "false\n", "").unwrap());
-        assert!(!running_state(false, "", "Error: No such object: dat-box-K").unwrap());
-        assert!(!running_state(false, "", "error: no such object: dat-box-K").unwrap(), "docker 29 says it in lower case");
-        assert!(running_state(false, "", "Cannot connect to the Docker daemon").is_err());
-        assert!(running_state(true, "", "").is_err());
+        assert!(running_state(true, "true\n", "", "dat-box-K").unwrap());
+        assert!(!running_state(true, "false\n", "", "dat-box-K").unwrap());
+        assert!(!running_state(false, "", "Error: No such object: dat-box-K", "dat-box-K").unwrap());
+        assert!(!running_state(false, "", "error: no such object: dat-box-K", "dat-box-K").unwrap(), "docker 29 says it in lower case");
+        assert!(running_state(false, "", "Cannot connect to the Docker daemon", "dat-box-K").is_err());
+        assert!(running_state(false, "", "Error response from daemon: No such container: dat-box-K", "dat-box-K").is_ok_and(|r| !r));
+        assert!(not_found("Error response from daemon: network dat-box-K not found", "dat-box-K"));
+        assert!(!not_found("network rm: context not found: no such file or directory", "dat-box-K"));
+        assert!(running_state(true, "", "", "dat-box-K").is_err());
     }
 
     /// Grill round 2 (Codex N1): `STOP_ALL` fails when its last `docker ps` fails, instead of
