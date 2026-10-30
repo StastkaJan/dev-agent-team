@@ -311,7 +311,7 @@ dat-box [--service <svc>] [--timeout <secs>] -- '<shell command>'
 - The command is **one quoted argument**. It runs as `sh -c` through `compose exec` in the
   service (default `stack.service`, with its `workdir` and `user`) and streams its output;
   the exit code is the command's (124 timed out, 125 a dat error).
-- The default `--timeout` is 480 s and the most is 1680 s. That leaves 120 s under the agent's own
+- The default `--timeout` is 480 s and the most is 1680 s (Codex jobs: capped at 480 s). That leaves 120 s under the agent's own
   Bash limits, which dat raises to 600000 / 1800000 ms for these jobs.
 - The first call of a run starts the box (images, `compose up`), which can take minutes; the
   client shows the box progress while it waits. Calls of a run go one at a time, together
@@ -320,7 +320,9 @@ dat-box [--service <svc>] [--timeout <secs>] -- '<shell command>'
   read-only paths (`{tests}` for the implementer, `{src}` for the test author, the whole
   tree except the writable paths for `mode: ro` roles) that were changed, created or deleted
   are put back, and the client says which. Git-ignored files are not checked. Known limit:
-  a repository that already sits nested under a read-only path is not checked inside.
+  a repository that already sits nested under a read-only path is not checked inside. If
+  the read-only paths can't be put back when the job ends, the job fails and its worktree is
+  reset to its last commit; until that reset works, no new box shell starts on it.
 - When the job ends the services the agent touched are restarted, so a half-finished
   experiment doesn't leak into the next gate.
 - Each call shows in the run timeline (`$ command in service: exit N (Ns)`, with
