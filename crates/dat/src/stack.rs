@@ -805,16 +805,53 @@ async fn docker_timed(args: &[String], timeout: Duration) -> Result<(Option<bool
 }
 
 /// Stops a timed-out gate inside the box: by marker, else (compose) by restarting its service.
-async fn kill_gate(key: &str, stack: &Stack, gate: &str) -> String {
+/// Docker's diagnostics are scrubbed (`scrub`): compose quotes the agent's compose file.
+async fn kill_gate(root: &Path, key: &str, stack: &Stack, gate: &str) -> String {
     let (ok, out) = docker_async(&kill_args(key, stack, gate), Duration::from_secs(60)).await.unwrap_or_else(|e| (false, format!("{e:#}")));
     if ok { return "its processes were killed".into(); }
-    let Some(restart) = restart_args(key, stack) else { return format!("removing its container failed: {}", out.trim()) };
-    eprintln!("gate {gate} in {}: kill by marker failed ({}); restarting the service", box_name(key), out.trim());
+    let out = scrub(root, key, out.trim());
+    let Some(restart) = restart_args(key, stack) else { return format!("removing its container failed: {out}") };
+    eprintln!("gate {gate} in {}: kill by marker failed ({out}); restarting the service", box_name(key));
     match docker_async(&restart, Duration::from_secs(300)).await {
         Ok((true, _)) => "its service was restarted".into(),
-        Ok((false, o)) => format!("restarting its service failed: {}", o.trim()),
-        Err(e) => format!("restarting its service failed: {e:#}"),
+        Ok((false, o)) => format!("restarting its service failed: {}", scrub(root, key, o.trim())),
+        Err(e) => format!("restarting its service failed: {}", scrub(root, key, &format!("{e:#}"))),
     }
+}
+
+/// `text` (docker or compose diagnostics about box `key`) without the values of the files the
+/// box mounted, read from the box dir, not from the worktree or the compose file the agent may
+/// have changed. When those can't be read, nothing of `text` is shown.
+pub fn scrub(root: &Path, key: &str, text: &str) -> String {
+    match mounted_secrets(root, key) {
+        Ok(s) => crate::redact::redact(text, &s),
+        Err(e) => format!("[diagnostic withheld: {e:#}]"),
+    }
+}
+
+/// `data/boxes/<key>/mounted.json`: the files box `key` mounted at its start (on a worker, its
+/// copies in `files/`), for redaction that doesn't depend on today's `files:` resolving.
+fn mounted_list(root: &Path, key: &str) -> PathBuf {
+    box_dir(root, key).join("mounted.json")
+}
+
+/// Secret values of the files box `key` mounted: `mounted.json`, and the worker copies of a box
+/// made before that file existed. No box dir: none.
+fn mounted_secrets(root: &Path, key: &str) -> Result<Vec<String>> {
+    crate::redact::secrets(&mounted_files(root, key)?)
+}
+
+fn mounted_files(root: &Path, key: &str) -> Result<Vec<(PathBuf, String)>> {
+    if !valid_key(key) { return Ok(vec![]); }
+    let mut files: Vec<(PathBuf, String)> = match std::fs::read(mounted_list(root, key)) {
+        Ok(b) => serde_json::from_slice::<Vec<PathBuf>>(&b).context("mounted.json")?.into_iter().map(|p| (p, String::new())).collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+        Err(e) => return Err(e).context("mounted.json"),
+    };
+    if let Ok(d) = std::fs::read_dir(box_dir(root, key).join("files")) {
+        files.extend(d.flatten().map(|e| (e.path(), String::new())));
+    }
+    Ok(files)
 }
 
 /// `docker exec <box> sh -c <script>` as box root, in /work.
@@ -1059,11 +1096,16 @@ async fn exec_timeout(t: &Target, name: &str, cmd: &str, timeout: Duration) -> R
         (Some(ok), text) => (ok, text),
         // The tail keeps what the gate printed before it hung; the note goes last.
         (None, text) => (false, with_timeout_note(&text, &format!("timed out after {} s; {}", timeout.as_secs(),
-            kill_gate(&t.key, stack, &gate).await))),
+            kill_gate(&t.root, &t.key, stack, &gate).await))),
     };
     settle_sweep(&t.root, &t.key, sweep(&t.key).await, &t.sink)?;
-    let secrets = box_secrets(t, stack)?;
-    Ok(GateResult { name: name.into(), ok, output: finish_output(&text, &secrets) })
+    // The gate ran: its verdict stands even when its output can't be scrubbed.
+    let output = match box_secrets(t, stack) {
+        Ok(secrets) => finish_output(&text, &secrets),
+        Err(e) => format!("[dat] the output is withheld: the mounted `files:` could not be read for redaction ({})",
+            scrub(&t.root, &t.key, &format!("{e:#}"))),
+    };
+    Ok(GateResult { name: name.into(), ok, output })
 }
 
 /// What `shell` reports; the output went to the caller as it arrived.
@@ -1090,7 +1132,7 @@ impl Drop for ShellGuard {
         match tokio::runtime::Handle::try_current() {
             Ok(rt) => {
                 rt.spawn(async move {
-                    let note = kill_gate(&key, &stack, &gate).await;
+                    let note = kill_gate(&root, &key, &stack, &gate).await;
                     if note.contains("failed") { eprintln!("dropped shell call in {}: {note}", box_name(&key)); }
                     if let Err(e) = settle_sweep(&root, &key, sweep(&key).await, &sink) {
                         eprintln!("dropped shell call in {}: {e:#}", box_name(&key));
@@ -1156,7 +1198,7 @@ pub async fn shell(t: &Target, service: Option<&str>, cmd: &str, timeout: Durati
     let timed_out = status.is_none();
     if timed_out {
         let _ = child.start_kill();
-        kill_gate(&t.key, &marked, &gate).await;
+        kill_gate(&t.root, &t.key, &marked, &gate).await;
     }
     guard.armed = None;
     let secs = started.elapsed().as_secs_f64();
@@ -1187,12 +1229,13 @@ fn settle_sweep(root: &Path, key: &str, swept: Result<Swept>, sink: &Sink) -> Re
     if !matches!(swept, Ok(Swept { setuid: None, .. })) {
         let _ = std::fs::remove_file(box_dir(root, key).join("ready")); // next call rebuilds
     }
-    let swept = swept?;
+    // File names and docker output may hold a mounted value.
+    let swept = swept.map_err(|e| anyhow::anyhow!(scrub(root, key, &format!("{e:#}"))))?;
     if let Some(left) = swept.setuid {
-        bail!("sweep left setuid/setgid {left} in the worktree of {}; refusing to continue", box_name(key));
+        bail!("sweep left setuid/setgid {} in the worktree of {}; refusing to continue", scrub(root, key, &left), box_name(key));
     }
     if let Some(left) = swept.owner {
-        sink("box_sweep_incomplete", json!({"path": left}));
+        sink("box_sweep_incomplete", json!({"path": scrub(root, key, &left)}));
     }
     Ok(())
 }
@@ -1209,7 +1252,7 @@ pub async fn sweep_now(root: &Path, key: &str, sink: &Sink) -> Result<()> {
     if tolerate_sweep_error(swept.is_ok(), box_running(key).unwrap_or(true)) {
         // The box died (crash, OOM) between the check and the sweep: nothing writes as root
         // any more, so let the caller's git run; teardown verifies the worktree from the host.
-        eprintln!("sweep of {} skipped: the box stopped ({:#})", box_name(key), swept.err().unwrap());
+        eprintln!("sweep of {} skipped: the box stopped ({})", box_name(key), scrub(root, key, &format!("{:#}", swept.err().unwrap())));
         let _ = std::fs::remove_file(box_dir(root, key).join("ready"));
         return Ok(());
     }
@@ -1261,12 +1304,21 @@ pub fn box_files(t: &Target, stack: &Stack) -> Result<Vec<(PathBuf, String)>> {
 /// Secret values to scrub from what the box prints: of the files a new box would mount and,
 /// on a worker, of the copies the running box mounted at its start (`mount_files`), which a
 /// later shipment doesn't change.
+///
+/// When today's `files:` don't resolve (a moved checkout file, a branch that un-ignores one)
+/// but the box is up, the files it mounted are enough: they are what it can print. A mounted
+/// file that can't be read is an error.
 pub fn box_secrets(t: &Target, stack: &Stack) -> Result<Vec<String>> {
-    let mut files = box_files(t, stack)?;
-    if let Ok(d) = std::fs::read_dir(box_dir(&t.root, &t.key).join("files")) {
-        files.extend(d.flatten().map(|e| (e.path(), String::new())));
-    }
-    Ok(crate::redact::secrets(&files))
+    let mounted = mounted_files(&t.root, &t.key)?;
+    let files = match box_files(t, stack) {
+        Ok(f) => [f, mounted].concat(),
+        Err(e) if mounted_list(&t.root, &t.key).exists() => {
+            eprintln!("{}: `files:` don't resolve ({}); redacting what the box mounted", box_name(&t.key), scrub(&t.root, &t.key, &format!("{e:#}")));
+            mounted
+        }
+        Err(e) => return Err(e),
+    };
+    crate::redact::secrets(&files)
 }
 
 /// What the box mounts. On a worker: copies in `data/boxes/<key>/files` (dir 0700, files their
@@ -1354,7 +1406,8 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
                     mount_files(t, &dir, &files)?
                 };
                 // Setup output may print them (`prepare`): scrubbed from every failure below.
-                let secrets = crate::redact::secrets(&[files.clone(), mounted.clone()].concat());
+                std::fs::write(mounted_list(&t.root, &t.key), serde_json::to_vec(&mounted.iter().map(|(p, _)| p).collect::<Vec<_>>())?)?;
+                let secrets = crate::redact::secrets(&[files.clone(), mounted.clone()].concat())?;
                 let uplink = box_net_up(&t.root, &t.key, proxy_key.as_deref())?;
                 write_box_files(&t.root, &dir, &t.repo, proxy_key.as_deref(), &mounted)?;
                 let spec = BoxSpec { key: &t.key, repo_name: &t.repo_name, stack, memory, wt: &t.wt, volume: &volume,
@@ -1728,8 +1781,8 @@ async fn teardown_locked(root: &Path, key: &str) -> Result<()> {
         if usable {
             match in_box(key, RESET_SCRIPT, Duration::from_secs(300)).await {
                 Ok((true, _)) => {}
-                Ok((false, out)) => eprintln!("teardown {key}: reset failed: {}", out.trim()),
-                Err(e) => eprintln!("teardown {key}: reset failed: {e:#}"),
+                Ok((false, out)) => eprintln!("teardown {key}: reset failed: {}", scrub(root, key, out.trim())),
+                Err(e) => eprintln!("teardown {key}: reset failed: {}", scrub(root, key, &format!("{e:#}"))),
             }
             let _ = in_box(key, &sweep_script(uid, gid), Duration::from_secs(300)).await;
         } else {
@@ -1761,13 +1814,13 @@ async fn teardown_locked(root: &Path, key: &str) -> Result<()> {
                 .chain([sweep_script(uid, gid)]).collect();
             let (ok, text) = docker_async(&fix, Duration::from_secs(600)).await?;
             if !ok {
-                eprintln!("teardown {key}: fixer failed: {}", text.trim());
+                eprintln!("teardown {key}: fixer failed: {}", scrub(root, key, text.trim()));
                 let _ = docker(&["rm", "-f", &fixer]);
             }
             dirty = host_dirty(Path::new(&wt), uid)?;
         }
         if let Some(bad) = dirty {
-            bail!("worktree {wt} still has root-owned or setuid files after teardown of {key}: {bad}");
+            bail!("worktree {wt} still has root-owned or setuid files after teardown of {key}: {}", scrub(root, key, &bad));
         }
     }
     // The key is a file name; dat-proxy itself only accepts these characters.
@@ -3031,6 +3084,29 @@ mod tests {
         crate::worker::files::stage(root, "K-1", &shipped.files, b"TOKEN=new-secret-654321").unwrap();
         let got = box_secrets(&t, &stack).unwrap();
         assert!(got.contains(&"old-secret-123456".to_string()) && got.contains(&"new-secret-654321".to_string()), "{got:?}");
+    }
+
+    /// Grill C-M1/X-7: when today's `files:` stop resolving, a running box's output is scrubbed
+    /// with what it mounted; without a box that is still an error, and so is an unreadable file.
+    #[test]
+    fn redaction_falls_back_to_what_the_box_mounted() {
+        let (tmp, src, wt, _) = mapped_fixture(true, true, 0o600);
+        std::fs::write(src.join(".env.local"), "TOKEN=glpat-abcdefgh12345\n").unwrap();
+        let repo: Repo = serde_yaml::from_str(&format!("vcs: local\nsource: {}\nstack: {{compose: c.yml, files: [.env.local]}}", src.display())).unwrap();
+        let root = tmp.path().join("root");
+        let t = Target { root: root.clone(), key: "K-2".into(), repo_name: "r".into(), repo, wt: wt.clone(), base_sha: None,
+            boxes: Default::default(), managed: true, sink: noop_sink(), shipped: None };
+        let stack = t.repo.stack.clone().unwrap();
+        assert_eq!(box_secrets(&t, &stack).unwrap(), ["glpat-abcdefgh12345"]);
+        std::fs::write(wt.join(".gitignore"), "").unwrap(); // the branch un-ignores it
+        assert!(box_secrets(&t, &stack).is_err(), "no box: nothing mounted to fall back to");
+        std::fs::create_dir_all(box_dir(&root, "K-2")).unwrap();
+        std::fs::write(mounted_list(&root, "K-2"), serde_json::to_vec(&[src.join(".env.local")]).unwrap()).unwrap();
+        assert_eq!(box_secrets(&t, &stack).unwrap(), ["glpat-abcdefgh12345"]);
+        assert_eq!(scrub(&root, "K-2", "x glpat-abcdefgh12345 y"), "x [redacted] y");
+        std::fs::remove_file(src.join(".env.local")).unwrap();
+        assert!(box_secrets(&t, &stack).is_err(), "a mounted file that can't be read fails closed");
+        assert!(scrub(&root, "K-2", "glpat-abcdefgh12345").contains("withheld"));
     }
 
     /// Codex review: `prepare` printed a mounted token, then failed.

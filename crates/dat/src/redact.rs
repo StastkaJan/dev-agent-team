@@ -5,21 +5,44 @@ use std::path::PathBuf;
 const MARK: &str = "[redacted]";
 
 /// Secret values found in the source files: every string of a JSON file (decoded, at any
-/// depth); in other files `KEY=VALUE`, `key: value` and `"key": "value"` lines. Short,
-/// numeric, boolean, path-like and local-host values are not secrets. Unreadable files are
-/// skipped. Each also with `/` as `\/` (PHP's json_encode). Longest first, deduplicated.
-pub fn secrets(files: &[(PathBuf, String)]) -> Vec<String> {
+/// depth); in other files `KEY=VALUE`, `key: value` and `"key": "value"` lines, a quoted value
+/// that runs over several lines included. Short, numeric, boolean, path-like, local-host and
+/// plain-word values are not secrets. A multi-line value also counts line by line, so output
+/// redacted a line at a time still catches it. Each also with `/` as `\/` (PHP's json_encode).
+/// Longest first, deduplicated. A file that can't be read is an error: its values would go
+/// unredacted.
+pub fn secrets(files: &[(PathBuf, String)]) -> anyhow::Result<Vec<String>> {
+    use anyhow::Context;
     let mut out: Vec<String> = vec![];
-    let mut add = |v: &str| if keep(v) && !out.iter().any(|s| s == v) { out.push(v.to_string()) };
+    let mut add = |v: &str| {
+        let mut one = |v: &str| if keep(v) && !out.iter().any(|s| s == v) { out.push(v.to_string()) };
+        one(v);
+        if v.contains('\n') {
+            // PEM armour lines are no secret.
+            for l in v.lines().map(str::trim).filter(|l| !l.starts_with("-----")) { one(l); }
+        }
+    };
     for (src, _) in files {
-        let Ok(bytes) = std::fs::read(src) else { continue };
+        let bytes = std::fs::read(src).with_context(|| format!("reading {} for redaction", src.display()))?;
         if let Ok(v @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) = serde_json::from_slice(&bytes) {
             json_strings(&v, &mut add);
             continue;
         }
-        for line in String::from_utf8_lossy(&bytes).lines() {
+        let text = String::from_utf8_lossy(&bytes);
+        let mut lines = text.lines();
+        while let Some(line) = lines.next() {
             let Some(i) = line.find(['=', ':']) else { continue };
-            let v = line[i + 1..].trim().trim_end_matches(',').trim();
+            let mut v = line[i + 1..].trim().trim_end_matches(',').trim().to_string();
+            // `KEY="-----BEGIN …`: the value runs on to the line that ends with its quote.
+            if let Some(q) = v.chars().next().filter(|q| matches!(q, '"' | '\'')) {
+                if v.len() == 1 || !v.ends_with(q) {
+                    for more in lines.by_ref() {
+                        v.push('\n');
+                        v.push_str(more.trim_end());
+                        if more.trim_end().ends_with(q) { break; }
+                    }
+                }
+            }
             add(v.trim_matches(|c| c == '"' || c == '\''));
         }
     }
@@ -28,7 +51,7 @@ pub fn secrets(files: &[(PathBuf, String)]) -> Vec<String> {
         if !out.contains(&s) { out.push(s); }
     }
     out.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    out
+    Ok(out)
 }
 
 fn json_strings(v: &serde_json::Value, add: &mut impl FnMut(&str)) {
@@ -45,8 +68,15 @@ fn json_strings(v: &serde_json::Value, add: &mut impl FnMut(&str)) {
     }
 }
 
+/// Whether `v` is worth redacting. Besides the obvious non-secrets: a value of one character
+/// class (lower case, upper case, digits or symbols; `-`, `_` and `.` don't count) under 12
+/// characters is a plain word (`development`, `database`, `intranet`). Redacting those would
+/// hide what the agent needs to read; a token has digits, mixed case or symbols, or is longer.
 fn keep(v: &str) -> bool {
+    let classes = [v.chars().any(|c| c.is_ascii_lowercase()), v.chars().any(|c| c.is_ascii_uppercase()),
+        v.chars().any(|c| c.is_ascii_digit()), v.chars().any(|c| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '.'))];
     v.len() >= 8
+        && (classes.iter().filter(|c| **c).count() >= 2 || v.len() >= 12)
         && !v.chars().all(|c| c.is_ascii_digit())
         && !matches!(v, "true" | "false" | "null")
         && !v.starts_with('/')
@@ -157,7 +187,7 @@ mod tests {
             f("a.neon", "password: s3cr3t-value\npath: /var/www\nhost: localhost\n"),
             f("c.json", "{\n  \"apiKey\": \"k-123456789\",\n}\n"),
         ];
-        let got = secrets(&files);
+        let got = ok_secrets(&files);
         assert_eq!(got, ["glpat-abcdefgh12345", "s3cr3t-value", "k-123456789"]);
         std::fs::remove_dir_all(&d).ok();
     }
@@ -170,11 +200,11 @@ mod tests {
             (d.path().join(n), n.to_string())
         };
         let one = f("one.json", r#"{"apiKey":"glpat-abcdefghijklmnopqrstuvwxyz1234567890"}"#);
-        assert_eq!(secrets(&[one]), ["glpat-abcdefghijklmnopqrstuvwxyz1234567890"]);
+        assert_eq!(ok_secrets(&[one]), ["glpat-abcdefghijklmnopqrstuvwxyz1234567890"]);
         let many = f("many.json", r#"{"user":"deploy-bot-1","db":{"password":"p4ss-w0rd-xyz","port":5432},"keys":["k-aaaaaaaaaa"],"debug":true}"#);
-        assert_eq!(secrets(&[many]), ["p4ss-w0rd-xyz", "k-aaaaaaaaaa", "deploy-bot-1"]);
+        assert_eq!(ok_secrets(&[many]), ["p4ss-w0rd-xyz", "k-aaaaaaaaaa", "deploy-bot-1"]);
         let esc = f("esc.json", r#"{"token":"ab\"cd\\ef\u0041gh"}"#);
-        let got = secrets(&[esc]);
+        let got = ok_secrets(&[esc]);
         assert_eq!(got, [r#"ab\"cd\\efAgh"#, r#"ab"cd\efAgh"#]);
         assert_eq!(redact(r#"value ab"cd\efAgh end"#, &got), "value [redacted] end");
         assert_eq!(redact(r#"{"token":"ab\"cd\\efAgh"}"#, &got), r#"{"token":"[redacted]"}"#);
@@ -185,7 +215,7 @@ mod tests {
     fn collects_slash_escaped_forms() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join(".env"), "DSN=https://bot:pa55-word@db.example/app\n").unwrap();
-        let got = secrets(&[(d.path().join(".env"), ".env".into())]);
+        let got = ok_secrets(&[(d.path().join(".env"), ".env".into())]);
         assert_eq!(got, [r"https:\/\/bot:pa55-word@db.example\/app", "https://bot:pa55-word@db.example/app"]);
         assert_eq!(redact(r#"{"dsn":"https:\/\/bot:pa55-word@db.example\/app"}"#, &got), r#"{"dsn":"[redacted]"}"#);
         assert_eq!(redact("dsn https://bot:pa55-word@db.example/app", &got), "dsn [redacted]");
@@ -213,5 +243,69 @@ mod tests {
         out.extend(r.push(b"efgh12345 end\n"));
         out.extend(r.finish());
         assert_eq!(String::from_utf8(out).unwrap(), "token [redacted] end\n");
+    }
+
+    fn ok_secrets(files: &[(PathBuf, String)]) -> Vec<String> {
+        secrets(files).unwrap()
+    }
+
+    fn file(d: &tempfile::TempDir, name: &str, content: &str) -> (PathBuf, String) {
+        std::fs::write(d.path().join(name), content).unwrap();
+        (d.path().join(name), name.to_string())
+    }
+
+    /// Everything a `LineRedactor` lets through for `chunks`, then `finish`.
+    fn stream(secrets: &[String], chunks: &[&str]) -> String {
+        let mut r = LineRedactor::new(secrets.to_vec());
+        let mut out: Vec<u8> = chunks.iter().flat_map(|c| r.push(c.as_bytes())).collect();
+        out.extend(r.finish());
+        String::from_utf8(out).unwrap()
+    }
+
+    /// PEM armour lines, built so no scanner takes the test for a key.
+    fn armour(what: &str, kind: &str) -> String {
+        format!("-----{what} {kind}-----")
+    }
+
+    /// Grill C-M3/X-9: a multi-line JSON secret (a PEM key) printed decoded, the read split at
+    /// one of its newlines, and a multi-line quoted `.env` value: no line of either gets through.
+    #[test]
+    fn multi_line_secrets_are_redacted_line_by_line() {
+        let d = tempfile::tempdir().unwrap();
+        let (begin, end) = (armour("BEGIN", "PRIVATE KEY"), armour("END", "PRIVATE KEY"));
+        let json = file(&d, "sa.json", &format!(r#"{{"private_key": "{begin}\nsecret-first-line\nsecret-second-line\n{end}\n"}}"#));
+        let got = ok_secrets(&[json]);
+        let printed = format!("key:\n{begin}\n");
+        for chunks in [[printed.as_str(), "secret-first-line\n", "secret-second-line\n"], [printed.as_str(), "secret-first-line\nsecret-sec", "ond-line\n"]] {
+            let out = stream(&got, &chunks);
+            assert!(!out.contains("secret-first-line") && !out.contains("secret-second-line"), "{out}");
+        }
+        let (begin, end) = (armour("BEGIN", "RSA PRIVATE KEY"), armour("END", "RSA PRIVATE KEY"));
+        let env = file(&d, ".env", &format!("A=1\nKEY=\"{begin}\nMIIEowIBAAKCAQEAx1\nAbCdEfGh0123456789\n{end}\"\nTOKEN=glpat-abcdefgh12345\n"));
+        let got = ok_secrets(&[env]);
+        let out = stream(&got, &["MIIEowIBAAKCAQEAx1\n", "AbCdEfGh0123", "456789\n", "glpat-abcdefgh12345\n"]);
+        assert_eq!(out, "[redacted]\n[redacted]\n[redacted]\n");
+        assert!(!got.contains(&begin), "{got:?}");
+    }
+
+    /// Grill C-M4: plain words in `.env.local` are not secrets; tokens still are.
+    #[test]
+    fn plain_words_are_not_secrets() {
+        let d = tempfile::tempdir().unwrap();
+        let env = file(&d, ".env.local", "APP_ENV=development\nDB_HOST=database\nDB_NAME=intranet\nAPP=MyApplication\n\
+            T1=glpat-abcdefgh12345\nT2=deadbeefcafebabe\nT3=dGhpc2lzYXNlY3JldA==\nT4=correcthorsebattery\nT5=Hunter22\n");
+        let got = ok_secrets(&[env]);
+        for word in ["development", "database", "intranet"] { assert!(!got.iter().any(|s| s == word), "{word}: {got:?}"); }
+        for token in ["glpat-abcdefgh12345", "deadbeefcafebabe", "dGhpc2lzYXNlY3JldA==", "correcthorsebattery", "Hunter22", "MyApplication"] {
+            assert!(got.iter().any(|s| s == token), "{token}: {got:?}");
+        }
+    }
+
+    /// Grill X-10: a source file that can't be read fails redaction instead of being skipped.
+    #[test]
+    fn an_unreadable_file_fails_closed() {
+        let d = tempfile::tempdir().unwrap();
+        let gone = (d.path().join("missing.env"), "missing.env".to_string());
+        assert!(secrets(&[gone]).is_err());
     }
 }

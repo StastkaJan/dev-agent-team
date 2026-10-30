@@ -188,12 +188,15 @@ impl Stack {
     }
 }
 
-/// A `files: {from}` source must be a regular file only its owner can touch.
+/// A `files: {from}` source must be a regular file only its owner can touch, and dat must be
+/// able to read it: its values are redacted from what the box prints.
 pub fn check_from_file(p: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let m = std::fs::metadata(p).with_context(|| format!("files `from` {}", p.display()))?;
     anyhow::ensure!(m.is_file(), "files `from` {} must be a regular file", p.display());
-    anyhow::ensure!(m.permissions().mode() & 0o177 == 0, "files `from` {} must have mode 0600 or 0400", p.display());
+    let mode = m.permissions().mode() & 0o777;
+    anyhow::ensure!(mode == 0o600 || mode == 0o400, "files `from` {} must have mode 0600 or 0400", p.display());
+    std::fs::File::open(p).with_context(|| format!("files `from` {}: dat can't read it", p.display()))?;
     Ok(())
 }
 
@@ -978,6 +981,12 @@ mod tests {
         mode(0o400);
         check_from_file(&f).unwrap();
         assert!(check_from_file(d.path()).is_err());
+        // Grill X-10: private but unreadable for dat, so never redacted.
+        for m in [0o200, 0o000] {
+            mode(m);
+            assert!(check_from_file(&f).is_err(), "{m:o}");
+        }
+        mode(0o600);
     }
 
     #[test]
