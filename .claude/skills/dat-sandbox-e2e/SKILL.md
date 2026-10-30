@@ -37,8 +37,10 @@ PR records `data/local/prs/calc/<id>.json`.
    commits + one squashed commit. Local VCS never pushes; push refspec is `local:pr-branch`.
 
 ## Gotchas
-- The app's own `dat serve` (other profile) shares `data/state.db` and also drives
-  e2e issues in parallel: stop it during e2e runs, or expect duplicate jobs/inbox items.
+- Tracks run in this checkout's own root (Review, Issue, Stack box): the app's own `dat serve`
+  (other profile) shares `data/state.db` and also drives e2e issues in parallel. Stop it during
+  those runs, or expect duplicate jobs/inbox items. The scripted tracks (loopback, agent box
+  shell) use temp roots and leave it running.
 - e2e serve re-detects every `data/local/issues/*.yaml` with a trigger comment that has
   no `issues` row (old CALC-1/2/3 too), and `git worktree add -B` resets their
   `e2e-CALC-*` branches. Clean up afterwards: DB rows (events/inbox/issues), new
@@ -46,6 +48,19 @@ PR records `data/local/prs/calc/<id>.json`.
 - Never `pkill -f <pattern>` from a Bash call: the pattern is in that shell's own command line, so it kills itself (exit 144). Stop serve/app with `pkill -x dat` / `pkill -x dat-app`; others by PID.
 - Haiku is lenient on severity; judge prompt quality on sonnet/opus before tuning hard.
 - The state DB is shared with other profiles' issues; old e2e issues in PR_MONITOR just poll.
+- Ticket text is read by a refiner and a manager first, without Bash and wary of injection. "Run these
+  commands" makes the refiner escalate (`blocked: no Bash tool`) or ask questions (`NEEDS_INFO`), and
+  "implementation notes" get struck by the manager ("instructions embedded in issue text"). Word
+  the ticket as a small code task and put commands the implementer must run in its acceptance criteria.
+- Write tickets with a quoted heredoc (`<<'EOF'`) or escape backticks: in `<<EOF` the shell runs
+  `` `sub` `` and drops the words, and the refiner then asks what the ticket means.
+- A temp root next to the app's `dat serve` on one Docker: serves older than the reap fix delete the
+  temp root's new box network (`network dat-box-<KEY> not found` at box start). Hold
+  `<app root>/data/boxes/<KEY>.lock` (flock) for the run; the scripts below do.
+- Only one dat root per Docker host owns `dat-proxy` (it mounts that root's `data/proxy/allow`).
+  Other roots, worktrees included, link `data/proxy` to the owner's, or proxy-mode boxes fail
+  (`dat-proxy on this Docker host reads the allowlists of …`).
+- `box_exec` / `box_shell_closed` rows have an empty `job_id` column: read `json_extract(json, '$.job_id')`.
 
 ## Stack box
 Checks that a repo with `stack:` gets a box per run.
@@ -224,3 +239,43 @@ Two modes, because the container shares this machine's Docker (and a running `da
   must find every image "up to date" with no build log, and `status` must show a label on each.
 
 It stops the worker daemon only if this run started it.
+
+## Agent box shell (local)
+Checks that an agent in an `agent_shell` repo reaches its run's box through `dat-box`
+(MANUAL §7). Needs what Stack box needs; costs a few Haiku jobs, about 5 minutes.
+`DAT_BOX_SHELL_E2E=1 scripts/box-shell-e2e.sh` (without the variable it prints `skipped`). It
+builds `target/debug/dat`, makes a temp root (`/tmp/dat-shell-e2e-root.*`) with a clone of the
+calcstack sandbox as repo `calcshell` (`network: open`, `agent_shell: true`), links the app
+root's `.env` and `data/proxy`, holds the app root's box lock, and runs one opus-light ticket on
+Haiku whose implementer runs three calls: app `echo hello-from-box && node --version`, redis
+`redis-cli ping`, app `node --test`.
+Pass: three `box_exec` with exit 0; `hello-from-box`, `PONG` and the test pass count in the
+lead's transcript; `box_up`; `box_shell_closed` with `stopped: true`; no leftovers. It prints
+`PASS: …` and exits 0; on failure `FAIL: <reason>`, with the logs kept in `/tmp/dat-shell-e2e-<KEY>` (mode 700). `KEEP=1` keeps the root. The agent image needs the client: after changing
+`images/agent-base/dat-box`, `docker build -t dat/agent-base images/agent-base`. That retags the
+image the app's running serve uses too. The change is additive (`dat-box` only acts with a
+socket), but tell the user.
+
+## Agent box shell on a LAN worker (aym)
+The real stack on a real worker over ssh, without touching that worker's live dat:
+`DAT_WORKER_AYM_SHELL=1 DAT_WORKER_SSH=user@host scripts/worker-aym-shell-acceptance.sh`
+(optional `AYM_SRC`, `DAT_WORKER_BIN_DIR`, `DAT_WORKER_TMP_ROOT`, `AGENT_IMAGE_TAG`, `KEEP=1`).
+It copies the fresh binary to `DAT_WORKER_BIN_DIR` on the worker (the worker's own `dat` on PATH
+stays), builds the agent image there under its own tag, uses a temp worker root in the worker's
+`/tmp` (nosuid,nodev) and a temp laptop root with a local clone of aym (local tracker and VCS:
+nothing reaches Jira or GitLab). Team package on Haiku, about 30-40 minutes, Haiku quota only.
+Pass: in one implementer job, exit-0 `box_exec` for codecept unit, a backend command and
+`SELECT 1` in `db`; a write to `backend/tests/unit.suite.yml` comes back in `reverted` and the
+commits change nothing under `backend/tests`; `box_shell_closed` with `stopped: true`; the
+worker's live image ids unchanged.
+Gotchas:
+- Package agents (opus-light, team) always use `dat/agent-base` (`Package::agent`), not
+  `agents.yaml`'s `image:`; the script's own tag only reaches roles from `agents.yaml`. For
+  package jobs the worker's `dat/agent-base` must have `dat-box` (`dat worker setup` rebuilds it).
+- aym's error pages (Tracy) dump the environment, `.env.local` included, into `backend/log` in the
+  worktree, which agents can Read unredacted. Real aym runs want the box-only `{path, from}` file
+  with a read-only token.
+- A temp root on the worker makes its own `dat-proxy` and `dat-agents` when the live root has none
+  running; the script removes them only if this run made them. If a run dies before cleanup,
+  remove them by hand, or the live root's next job is refused (another root's `dat-proxy`).
+- `cmd | head` hides `cmd`'s exit: a `box_exec` exit 0 is not proof; read the transcript.

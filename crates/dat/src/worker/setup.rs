@@ -698,7 +698,7 @@ mod tests {
         let bin = tmp.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         crate::worker::testing::write_script(&bin.join("docker"),
-            "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$*\" >> \"$d/docker.log\"\ncat > \"$d/ctx.tar\"\necho '#1 step one'\nexit ${FAIL:-0}\n");
+            "#!/bin/sh\n[ \"$1\" = noop ] && exit 0\nd=$(dirname \"$0\")\necho \"$*\" >> \"$d/docker.log\"\ncat > \"$d/ctx.tar\"\necho '#1 step one'\nexit ${FAIL:-0}\n");
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
         let root = tmp.path().join("worker");
         let dat = crate::worker::testing::test_dat_exe();

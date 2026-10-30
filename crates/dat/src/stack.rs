@@ -2,6 +2,7 @@
 //! No database: box state lives in Docker labels, so the same code can run on a LAN worker.
 
 use crate::gates::GateResult;
+use crate::runner::RootMatch;
 use crate::profile::{NetworkMode, PreloadImage, Repo, Stack};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -230,14 +231,17 @@ fn compose_in_box(key: &str, compose: &str) -> Vec<String> {
 /// `docker exec` arguments that run one gate command in the stack. `gate` marks its processes
 /// (compose: `DAT_GATE=<gate>` in the environment, which children inherit; Dockerfile: the
 /// inner container's name) so a timed-out gate can be killed (`kill_args`).
-pub fn exec_args(key: &str, stack: &Stack, cmd: &str, gate: &str) -> Vec<String> {
+/// `service`: another compose service (no stack `user`/`workdir`); `None`: the stack's own.
+pub fn exec_args(key: &str, stack: &Stack, cmd: &str, gate: &str, service: Option<&str>) -> Vec<String> {
     let mut a: Vec<String> = vec!["exec".into(), "-w".into(), "/work".into(), box_name(key)];
     if let Some(compose) = &stack.compose {
         a = compose_in_box(key, compose);
         a.extend(["exec".into(), "-T".into(), "-e".into(), format!("DAT_GATE={gate}")]);
-        if let Some(u) = &stack.user { a.extend(["-u".into(), u.clone()]); }
-        if let Some(w) = &stack.workdir { a.extend(["-w".into(), w.clone()]); }
-        a.push(stack.service.clone().unwrap_or_default());
+        if service.is_none() {
+            if let Some(u) = &stack.user { a.extend(["-u".into(), u.clone()]); }
+            if let Some(w) = &stack.workdir { a.extend(["-w".into(), w.clone()]); }
+        }
+        a.push(service.map(String::from).or_else(|| stack.service.clone()).unwrap_or_default());
     } else {
         // The box's own network, like in-box builds (the inner default bridge has no DNS for dat-proxy).
         a.extend(["docker", "run", "--rm", "--name", &gate_container(gate), "--network", "host", "-v", "/work:/work", "-w"].map(String::from));
@@ -358,11 +362,15 @@ pub fn no_proxy(services: &[String]) -> String {
     ["localhost", "127.0.0.1"].into_iter().map(String::from).chain(services.iter().cloned()).collect::<Vec<_>>().join(",")
 }
 
+const CACHE_DIR: &str = "/var/lib/docker/dat-cache";
+
 /// dat-owned compose override; the project's compose file stays as the agent left it.
 /// `built`: services with a `build:` section; their RUN steps use the box's network, like
 /// the preload builds (on the inner default bridge they can't resolve `dat-proxy`). `proxy`
-/// mode also keeps in-stack HTTP off the proxy (`NO_PROXY`).
-pub fn override_yaml(services: &[String], built: &[String], network: NetworkMode) -> String {
+/// mode also keeps in-stack HTTP off the proxy (`NO_PROXY`). `cache`: `stack.cache`, bind
+/// mounts from /var/lib/docker/dat-cache (the box cache volume; RESET_SCRIPT prunes only
+/// Docker volumes, so these dirs outlive the run).
+pub fn override_yaml(services: &[String], built: &[String], network: NetworkMode, cache: &BTreeMap<String, Vec<String>>) -> String {
     if services.is_empty() { return "services: {}\n".into(); }
     let env = match network {
         NetworkMode::Proxy => { let np = no_proxy(services); format!("    environment: {{NO_PROXY: \"{np}\", no_proxy: \"{np}\"}}\n") }
@@ -373,6 +381,12 @@ pub fn override_yaml(services: &[String], built: &[String], network: NetworkMode
         s += &format!("  {svc}:\n    tmpfs: [{}]\n{env}", MASKED.join(", "));
         if built.contains(svc) {
             s += "    build: {network: host}\n";
+        }
+        if let Some(paths) = cache.get(svc) {
+            let dir: String = svc.chars().map(|c| if c.is_ascii_alphanumeric() || "_.-".contains(c) { c } else { '-' }).collect();
+            let mounts: Vec<String> = paths.iter().enumerate()
+                .map(|(i, p)| Value::from(format!("{CACHE_DIR}/{dir}/{i}:{p}")).to_string()).collect();
+            s += &format!("    volumes: [{}]\n", mounts.join(", "));
         }
     }
     s
@@ -414,10 +428,11 @@ pub fn needs_egress_image<'a>(repos: impl IntoIterator<Item = &'a Repo>) -> bool
 
 /// `open` boxes: `docker run` arguments for a box's egress container. It starts on Docker's default bridge
 /// (its uplink); `box_net_up` then connects it to the box network.
-pub fn egress_run_args(key: &str, host_addrs: &[String]) -> Vec<String> {
+pub fn egress_run_args(root: &Path, key: &str, host_addrs: &[String]) -> Vec<String> {
     let mut a: Vec<String> = ["run", "-d", "--name"].map(String::from).to_vec();
     a.push(egress_name(key));
     a.extend(["--label".into(), format!("dat.egress={key}")]);
+    a.extend(crate::runner::root_labels(root));
     a.extend(["--network", "bridge", "--read-only", "--cap-drop", "ALL", "--cap-add", "NET_ADMIN", "--cap-add", "NET_RAW",
         "--security-opt", "no-new-privileges", "--sysctl", "net.ipv4.ip_forward=1",
         // No IPv6 through the egress, whatever Docker's and the kernel's defaults are.
@@ -578,7 +593,7 @@ const MAX_FILES_PER_PATTERN: usize = 50;
 /// `files:` patterns → (file in the source checkout, path in the worktree): each match a
 /// regular file inside the checkout that the checkout ignores, at most 50 per pattern. The
 /// source's half of the rules; `check_branch_ignores` is the run's branch's half.
-pub fn resolve_source_files(source: &Path, patterns: &[String]) -> anyhow::Result<Vec<(PathBuf, String)>> {
+fn resolve_patterns(source: &Path, patterns: &[String]) -> anyhow::Result<Vec<(PathBuf, String)>> {
     if patterns.is_empty() {
         return Ok(vec![]);
     }
@@ -619,17 +634,41 @@ fn inside_checkout(inside: &Path, src: &Path, rel: &str) -> anyhow::Result<()> {
 }
 
 /// Each worktree path must still be ignored in the run's branch: a mounted file is never committed.
+/// Blocking, and bounded: a fifo rule file is removed first (git would block on it), and git is
+/// killed after `guard::GIT_LIMIT`.
 pub fn check_branch_ignores(wt: &Path, rels: &[String]) -> anyhow::Result<()> {
+    if rels.is_empty() { return Ok(()); }
+    crate::boxshell::guard::remove_special_rule_files(wt, rels, false, &Default::default())?;
     for rel in rels {
-        let ignored = crate::git::git_cmd(wt)?.args(["check-ignore", "-q", "--", rel]).output()?;
+        let mut cmd = crate::git::git_cmd(wt)?;
+        cmd.args(["check-ignore", "-q", "--", rel]);
+        let ignored = crate::boxshell::guard::output_within(cmd, crate::boxshell::guard::GIT_LIMIT).context("git check-ignore")?;
         ignore_verdict(ignored.status.code(), &String::from_utf8_lossy(&ignored.stderr), rel)?;
     }
     Ok(())
 }
 
+/// The stack's `files:` as (file to mount, path in the worktree): patterns from the source
+/// checkout, then each `{path, from}` entry's own `from` file (absolute, private), which
+/// replaces any checkout copy of that path.
+pub fn resolve_source_files(source: &Path, stack: &Stack) -> anyhow::Result<Vec<(PathBuf, String)>> {
+    let patterns: Vec<String> = stack.files.iter().filter_map(|f| match f {
+        crate::profile::FileEntry::Pattern(p) => Some(p.clone()),
+        _ => None,
+    }).collect();
+    let mut out = resolve_patterns(source, &patterns)?;
+    for (path, from) in stack.mapped() {
+        anyhow::ensure!(from.is_absolute(), "files: {path:?} `from` {} must be an absolute path (is HOME set?)", from.display());
+        crate::profile::check_from_file(&from)?;
+        out.retain(|(_, r)| r != &path);
+        out.push((from, path));
+    }
+    Ok(out)
+}
+
 /// Both halves on one machine: the source checkout's files, still ignored in the worktree.
-pub fn resolve_files(source: &Path, wt: &Path, patterns: &[String]) -> anyhow::Result<Vec<(PathBuf, String)>> {
-    let files = resolve_source_files(source, patterns)?;
+pub fn resolve_files(source: &Path, wt: &Path, stack: &Stack) -> anyhow::Result<Vec<(PathBuf, String)>> {
+    let files = resolve_source_files(source, stack)?;
     check_branch_ignores(wt, &files.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>())?;
     Ok(files)
 }
@@ -674,7 +713,8 @@ pub type Sink =std::sync::Arc<dyn Fn(&str, Value) + Send + Sync>;
 
 /// Every kind this module sends a `Sink`. A worker's box events become laptop event rows, so
 /// the laptop takes only these from it (`remote::forward_box`).
-pub const SINK_KINDS: [&str; 4] = ["box_up", "box_failed", "box_waiting", "box_sweep_incomplete"];
+/// gates.rs sends `gate_started` and boxshell `box_exec`/`box_shell_closed` through the same sink.
+pub const SINK_KINDS: [&str; 7] = ["box_up", "box_failed", "box_waiting", "box_sweep_incomplete", "gate_started", "box_exec", "box_shell_closed"];
 
 #[cfg(test)]
 pub fn noop_sink() -> Sink {
@@ -773,16 +813,64 @@ async fn docker_timed(args: &[String], timeout: Duration) -> Result<(Option<bool
 }
 
 /// Stops a timed-out gate inside the box: by marker, else (compose) by restarting its service.
-async fn kill_gate(key: &str, stack: &Stack, gate: &str) -> String {
+/// Docker's diagnostics are scrubbed (`scrub`): compose quotes the agent's compose file.
+async fn kill_gate(root: &Path, key: &str, stack: &Stack, gate: &str) -> String {
     let (ok, out) = docker_async(&kill_args(key, stack, gate), Duration::from_secs(60)).await.unwrap_or_else(|e| (false, format!("{e:#}")));
     if ok { return "its processes were killed".into(); }
-    let Some(restart) = restart_args(key, stack) else { return format!("removing its container failed: {}", out.trim()) };
-    eprintln!("gate {gate} in {}: kill by marker failed ({}); restarting the service", box_name(key), out.trim());
+    let out = scrub(root, key, out.trim());
+    let Some(restart) = restart_args(key, stack) else { return format!("removing its container failed: {out}") };
+    eprintln!("gate {gate} in {}: kill by marker failed ({out}); restarting the service", box_name(key));
     match docker_async(&restart, Duration::from_secs(300)).await {
         Ok((true, _)) => "its service was restarted".into(),
-        Ok((false, o)) => format!("restarting its service failed: {}", o.trim()),
-        Err(e) => format!("restarting its service failed: {e:#}"),
+        Ok((false, o)) => format!("restarting its service failed: {}", scrub(root, key, o.trim())),
+        Err(e) => format!("restarting its service failed: {}", scrub(root, key, &format!("{e:#}"))),
     }
+}
+
+/// `text` (docker or compose diagnostics about box `key`) without the values of the files the
+/// box mounted, read from the box dir, not from the worktree or the compose file the agent may
+/// have changed. When those can't be read, nothing of `text` is shown.
+pub fn scrub(root: &Path, key: &str, text: &str) -> String {
+    match mounted_secrets(root, key) {
+        Ok(s) => crate::redact::redact(text, &s),
+        Err(e) => format!("[diagnostic withheld: {e:#}]"),
+    }
+}
+
+/// How to get a box whose mounted files can't be read for redaction going again.
+fn down_hint(key: &str) -> String {
+    format!("fix the file or run `dat stack down {key}`, and the next box mounts today's `files:`")
+}
+
+/// `data/boxes/<key>/mounted.json`: the files box `key` mounted at its start (on a worker, its
+/// copies in `files/`), for redaction that doesn't depend on today's `files:` resolving.
+fn mounted_list(root: &Path, key: &str) -> PathBuf {
+    box_dir(root, key).join("mounted.json")
+}
+
+/// Secret values of the files box `key` mounted: `mounted.json`, and the worker copies of a box
+/// made before that file existed. No box dir: none.
+fn mounted_secrets(root: &Path, key: &str) -> Result<Vec<String>> {
+    crate::redact::secrets(&mounted_files(root, key)?).with_context(|| down_hint(key))
+}
+
+/// What box `key` mounted. No box dir: nothing. A box dir without `mounted.json` (a box made
+/// before it existed) is an error, unless it has its worker copies: nothing says what it mounted.
+fn mounted_files(root: &Path, key: &str) -> Result<Vec<(PathBuf, String)>> {
+    if !valid_key(key) { return Ok(vec![]); }
+    let dir = box_dir(root, key);
+    let copies: Vec<(PathBuf, String)> = std::fs::read_dir(dir.join("files")).into_iter().flatten().flatten().map(|e| (e.path(), String::new())).collect();
+    let mut files: Vec<(PathBuf, String)> = match std::fs::read(mounted_list(root, key)) {
+        Ok(b) => serde_json::from_slice::<Vec<PathBuf>>(&b).context("mounted.json")?.into_iter().map(|p| (p, String::new())).collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::ensure!(!dir.join("state.json").exists() || dir.join("files").exists(),
+                "box {key} has no list of the files it mounted (made by an older dat): `dat stack down {key}` rebuilds it");
+            vec![]
+        }
+        Err(e) => return Err(e).context("mounted.json"),
+    };
+    files.extend(copies);
+    Ok(files)
 }
 
 /// `docker exec <box> sh -c <script>` as box root, in /work.
@@ -827,9 +915,16 @@ fn lock_file(root: &Path, key: &str) -> Result<std::fs::File> {
     std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&p).with_context(|| p.display().to_string())
 }
 
-async fn lock_key(root: &Path, key: &str) -> Result<std::fs::File> {
+pub(crate) async fn lock_key(root: &Path, key: &str) -> Result<std::fs::File> {
+    let (root, key) = (root.to_path_buf(), key.to_string());
+    tokio::task::spawn_blocking(move || lock_key_blocking(&root, &key)).await?
+}
+
+/// `lock_key` for code without an async runtime: blocks the thread until the lock is free.
+pub(crate) fn lock_key_blocking(root: &Path, key: &str) -> Result<std::fs::File> {
     let f = lock_file(root, key)?;
-    tokio::task::spawn_blocking(move || f.lock().map(|_| f)).await?.with_context(|| format!("box lock {key}"))
+    f.lock().with_context(|| format!("box lock {key}"))?;
+    Ok(f)
 }
 
 /// `None`: a run is using the box right now.
@@ -864,12 +959,20 @@ impl Uplink {
 /// the box's uplink on it: dat-proxy when the box has a proxy key, else its egress container.
 /// Both reused if they exist; the proxy is reconnected, as `ensure_network` may have
 /// recreated it.
+/// `docker network create` of the box network, labelled with the box, its mode and the root
+/// (`reap` on another root leaves it alone).
+fn box_net_args(root: &Path, key: &str, mode: &str) -> Vec<String> {
+    let mut labels = vec![format!("dat.box={key}"), format!("dat.network={mode}")];
+    labels.extend(crate::runner::root_labels(root).into_iter().filter(|a| a != "--label"));
+    crate::runner::internal_network_args(&box_network(key), &labels)
+}
+
 fn box_net_up(root: &Path, key: &str, proxy_key: Option<&str>) -> Result<Uplink> {
     let net = box_network(key);
     if !docker(&["network", "inspect", &net])?.status.success() {
         crate::runner::require_isolated_gateways()?;
         let mode = if proxy_key.is_some() { "proxy" } else { "open" };
-        let args = crate::runner::internal_network_args(&net, &[format!("dat.box={key}"), format!("dat.network={mode}")]);
+        let args = box_net_args(root, key, mode);
         let out = docker(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
         anyhow::ensure!(out.status.success() || stderr(&out).contains("already exists"), "network create {net}: {}", stderr(&out));
     }
@@ -880,18 +983,18 @@ fn box_net_up(root: &Path, key: &str, proxy_key: Option<&str>) -> Result<Uplink>
             anyhow::ensure!(out.status.success() || stderr(&out).contains("already exists"), "connect {} to {net}: {}", crate::runner::PROXY, stderr(&out));
             Ok(Uplink::Proxy(proxy_url(k)))
         }
-        None => Ok(Uplink::Egress(egress_up(key, &net)?)),
+        None => Ok(Uplink::Egress(egress_up(root, key, &net)?)),
     }
 }
 
 /// The box's egress container, started if it isn't running and connected to `net`; returns
 /// its address there.
-fn egress_up(key: &str, net: &str) -> Result<String> {
+fn egress_up(root: &Path, key: &str, net: &str) -> Result<String> {
     let eg = egress_name(key);
     let running = docker(&["inspect", "-f", "{{.State.Running}}", &eg])?;
     if String::from_utf8_lossy(&running.stdout).trim() != "true" {
         let _ = docker(&["rm", "-f", &eg]);
-        let args = egress_run_args(key, &docker_host_addrs_cached()?);
+        let args = egress_run_args(root, key, &docker_host_addrs_cached()?);
         let out = docker(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
         anyhow::ensure!(out.status.success(), "egress start {eg}: {}", stderr(&out));
         let ready = (0..40).any(|_| {
@@ -918,13 +1021,12 @@ async fn route_box(key: &str, egress_ip: &str) -> Result<()> {
 /// Removes the box network and whichever uplink the box had (either mode, either version).
 fn box_net_down(key: &str) -> Result<()> {
     let net = box_network(key);
-    let gone = |e: &str| e.contains("not found") || e.contains("No such");
     // Best effort: `network rm` below fails (active endpoints) if the proxy is still on it.
     let _ = docker(&["network", "disconnect", "-f", &net, crate::runner::PROXY]);
     let out = docker(&["rm", "-f", &egress_name(key)])?;
-    anyhow::ensure!(out.status.success() || gone(&stderr(&out)), "rm {}: {}", egress_name(key), stderr(&out));
+    anyhow::ensure!(out.status.success() || not_found(&stderr(&out), &egress_name(key)), "rm {}: {}", egress_name(key), stderr(&out));
     let out = docker(&["network", "rm", &net])?;
-    anyhow::ensure!(out.status.success() || gone(&stderr(&out)), "network rm {net}: {}", stderr(&out));
+    anyhow::ensure!(out.status.success() || not_found(&stderr(&out), &net), "network rm {net}: {}", stderr(&out));
     Ok(())
 }
 
@@ -1016,14 +1118,199 @@ async fn exec_timeout(t: &Target, name: &str, cmd: &str, timeout: Duration) -> R
         return Ok(failed);
     }
     let gate = crate::runner::random_key()?[..12].to_string();
-    let (ok, text) = match docker_timed(&exec_args(&t.key, stack, cmd, &gate), timeout).await? {
+    let (ok, text) = match docker_timed(&exec_args(&t.key, stack, cmd, &gate, None), timeout).await? {
         (Some(ok), text) => (ok, text),
         // The tail keeps what the gate printed before it hung; the note goes last.
         (None, text) => (false, with_timeout_note(&text, &format!("timed out after {} s; {}", timeout.as_secs(),
-            kill_gate(&t.key, stack, &gate).await))),
+            kill_gate(&t.root, &t.key, stack, &gate).await))),
     };
     settle_sweep(&t.root, &t.key, sweep(&t.key).await, &t.sink)?;
-    Ok(GateResult { name: name.into(), ok, output: crate::gates::tail(&text) })
+    // The gate ran: its verdict stands even when its output can't be scrubbed.
+    let found = { let (t, stack) = (t.clone(), stack.clone()); tokio::task::spawn_blocking(move || box_secrets(&t, &stack)).await? };
+    let output = match found {
+        Ok(secrets) => finish_output(&text, &secrets),
+        Err(e) => format!("[dat] the output is withheld: the mounted `files:` could not be read for redaction ({})",
+            scrub(&t.root, &t.key, &format!("{e:#}"))),
+    };
+    Ok(GateResult { name: name.into(), ok, output })
+}
+
+/// What `shell` reports; the output went to the caller as it arrived.
+#[derive(Debug)]
+pub struct ShellResult {
+    pub exit: Option<i32>,
+    pub timed_out: bool,
+    pub secs: f64,
+}
+
+/// Holds the key lock for `shell`; when the call is dropped before it finished, kills the
+/// in-box command and sweeps before the lock goes. Inside a runtime that work runs as a task,
+/// off the dropping thread; without one, the kill blocks (no sweep).
+struct ShellGuard {
+    lock: Option<std::fs::File>,
+    /// Set while the command may still run.
+    armed: Option<(PathBuf, String, Stack, String, Sink)>,
+}
+
+impl Drop for ShellGuard {
+    fn drop(&mut self) {
+        let Some((root, key, stack, gate, sink)) = self.armed.take() else { return };
+        let lock = self.lock.take();
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => {
+                rt.spawn(async move {
+                    let note = kill_gate(&root, &key, &stack, &gate).await;
+                    if note.contains("failed") { eprintln!("dropped shell call in {}: {note}", box_name(&key)); }
+                    if let Err(e) = settle_sweep(&root, &key, sweep(&key).await, &sink) {
+                        eprintln!("dropped shell call in {}: {e:#}", box_name(&key));
+                    }
+                    drop(lock);
+                });
+            }
+            Err(_) => {
+                let args = kill_args(&key, &stack, &gate);
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                crate::runner::docker_call_sync("docker", &args, Duration::from_secs(60));
+                drop(lock);
+            }
+        }
+    }
+}
+
+/// Runs `cmd` as `sh -c` in a compose service of the box (`None`: the stack's service), passing
+/// stdout and stderr merged to `on_out` as they arrive. Returns when `sh` exits, not when
+/// background children close the pipes. Dropping the future kills the command and frees the lock.
+pub async fn shell(t: &Target, service: Option<&str>, cmd: &str, timeout: Duration, on_out: &mut (dyn FnMut(&[u8]) + Send)) -> Result<ShellResult> {
+    let stack = t.repo.stack.as_ref().context("repository has no stack")?;
+    anyhow::ensure!(stack.compose.is_some(), "the box shell needs a compose stack");
+    let lock = lock_key(&t.root, &t.key).await?;
+    if let Some(failed) = ensure(t).await? {
+        bail!("{}", failed.output);
+    }
+    let mut marked = stack.clone(); // kill_args/restart_args act on `stack.service`
+    if let Some(s) = service { marked.service = Some(s.into()); }
+    let gate = crate::runner::random_key()?[..12].to_string();
+    let mut guard = ShellGuard { lock: Some(lock), armed: Some((t.root.clone(), t.key.clone(), marked.clone(), gate.clone(), t.sink.clone())) };
+    let started = Instant::now();
+    let args = exec_args(&t.key, stack, cmd, &gate, service);
+    let mut child = tokio::process::Command::new("docker").args(&args).kill_on_drop(true)
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()?;
+    // Bounded: a command printing faster than the caller reads is slowed, not buffered.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+    fn pump<R: tokio::io::AsyncRead + Unpin + Send + 'static>(r: Option<R>, tx: tokio::sync::mpsc::Sender<Vec<u8>>) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let Some(mut r) = r else { return };
+            let mut chunk = vec![0u8; 8192];
+            while let Ok(n @ 1..) = r.read(&mut chunk).await {
+                if tx.send(chunk[..n].to_vec()).await.is_err() { break; }
+            }
+        })
+    }
+    let pumps = [pump(child.stdout.take(), tx.clone()), pump(child.stderr.take(), tx)];
+    let deadline = tokio::time::Instant::now() + timeout;
+    let status = {
+        let mut wait = std::pin::pin!(child.wait());
+        loop {
+            tokio::select! {
+                Some(c) = rx.recv() => on_out(&c),
+                s = &mut wait => break Some(s?),
+                _ = tokio::time::sleep_until(deadline) => break None,
+            }
+        }
+    };
+    // `sh` is done (or killed): hand over what is buffered, but don't wait for background children.
+    let _ = tokio::time::timeout(Duration::from_secs(1), async { while let Some(c) = rx.recv().await { on_out(&c); } }).await;
+    for p in &pumps { p.abort(); }
+    let timed_out = status.is_none();
+    if timed_out {
+        let _ = child.start_kill();
+        kill_gate(&t.root, &t.key, &marked, &gate).await;
+    }
+    guard.armed = None;
+    let secs = started.elapsed().as_secs_f64();
+    settle_sweep(&t.root, &t.key, sweep(&t.key).await, &t.sink)?;
+    Ok(ShellResult { exit: status.and_then(|s| s.code()), timed_out, secs })
+}
+
+/// Run in a box: stops every inner container, which ends every process in it: the compose
+/// services (called or not), whatever ran in them, and containers a service started through
+/// the inner daemon. More than one pass, as one may start another. Fails unless none runs.
+const STOP_ALL: &str = "for pass in 1 2 3; do c=$(docker ps -q) || exit 1; [ -z \"$c\" ] && exit 0; \
+    docker stop -t 10 $c >/dev/null; done; c=$(docker ps -q) || exit 1; [ -z \"$c\" ]";
+
+/// `data/boxes/<key>/stopped`: `stop_box` stopped the stack; the next `ensure` starts it again.
+fn stopped_marker(root: &Path, key: &str) -> PathBuf {
+    box_dir(root, key).join("stopped")
+}
+
+/// Box shell close (and a box shell's start after a crash): from here on nothing in box `key`
+/// may write the worktree. Stops every inner container (`STOP_ALL`) and marks the box so the
+/// next `ensure` brings its stack up again; a box where that fails is torn down. Then the
+/// worktree is swept back to the host user. No running box: nothing to do. Errors are
+/// scrubbed. The caller holds the key lock.
+pub async fn stop_box(root: &Path, key: &str, sink: &Sink) -> Result<()> {
+    // Before a teardown removes the box dir that names them.
+    let secrets = mounted_secrets(root, key);
+    let scrubbed = |text: &str| match &secrets {
+        Ok(s) => crate::redact::redact(text, s),
+        Err(e) => format!("[diagnostic withheld: {e:#}]"),
+    };
+    // Not knowing whether it runs is a failed stop, not a stopped box.
+    let stopped = match box_running(key) {
+        Ok(false) => return Ok(()),
+        Err(e) => Err(format!("can't tell whether it runs: {e:#}")),
+        Ok(true) => match std::fs::write(stopped_marker(root, key), "") {
+            Ok(()) => match in_box(key, STOP_ALL, Duration::from_secs(300)).await {
+                Ok((true, _)) => Ok(()),
+                Ok((false, out)) => Err(out),
+                Err(e) => Err(format!("{e:#}")),
+            },
+            Err(e) => Err(format!("marking the box: {e:#}")),
+        },
+    };
+    if let Err(why) = stopped {
+        eprintln!("{}: stopping its containers failed ({}); removing the box", box_name(key), scrubbed(why.trim()));
+        return teardown_locked(root, key).await.map_err(|e| anyhow::anyhow!("removing {}: {}", box_name(key), scrubbed(&format!("{e:#}"))));
+    }
+    let swept = sweep(key).await;
+    if swept.is_err() && matches!(box_running(key), Ok(false)) {
+        // The box died after the stop: nothing writes any more; teardown checks the worktree.
+        let _ = std::fs::remove_file(box_dir(root, key).join("ready"));
+        return Ok(());
+    }
+    settle_sweep(root, key, swept, sink)
+}
+
+/// Whether a running box's `mounted.json` lets it be reused. One made by an older dat has none:
+/// what it mounted is unknown, so redaction can't trust it.
+/// Today's `files:` say nothing about what it mounted back then, so such a box is rebuilt.
+fn reusable_manifest(root: &Path, key: &str) -> bool {
+    if mounted_list(root, key).exists() { return true; }
+    let _ = std::fs::remove_file(box_dir(root, key).join("ready"));
+    false
+}
+
+/// A reused box `stop_box` stopped: its stack up again (`compose up -d`, as at setup). False
+/// when that failed: the box is rebuilt. Caller holds the key lock.
+async fn start_stopped(t: &Target, stack: &Stack) -> bool {
+    let marker = stopped_marker(&t.root, &t.key);
+    if !marker.exists() { return true; }
+    let Some(compose) = &stack.compose else { return std::fs::remove_file(&marker).is_ok() };
+    match in_box(&t.key, &format!("docker compose -f {} -f /dat/override.yml up -d", sh_quote(compose)), Duration::from_secs(900)).await {
+        Ok((true, _)) => std::fs::remove_file(&marker).is_ok(),
+        failed => {
+            let why = match failed { Ok((_, out)) => out, Err(e) => format!("{e:#}") };
+            eprintln!("{}: starting its stopped stack failed ({}); rebuilding it", box_name(&t.key), scrub(&t.root, &t.key, why.trim()));
+            let _ = std::fs::remove_file(box_dir(&t.root, &t.key).join("ready"));
+            false
+        }
+    }
+}
+
+/// A gate's output as the agent sees it: scrubbed first (so a secret cut by the tail leaves no fragment), then tailed.
+fn finish_output(text: &str, secrets: &[String]) -> String {
+    crate::gates::tail(&crate::redact::redact(text, secrets))
 }
 
 /// A sweep's outcome for a running box: setuid/setgid left behind (or a sweep that could not
@@ -1033,12 +1320,13 @@ fn settle_sweep(root: &Path, key: &str, swept: Result<Swept>, sink: &Sink) -> Re
     if !matches!(swept, Ok(Swept { setuid: None, .. })) {
         let _ = std::fs::remove_file(box_dir(root, key).join("ready")); // next call rebuilds
     }
-    let swept = swept?;
+    // File names and docker output may hold a mounted value.
+    let swept = swept.map_err(|e| anyhow::anyhow!(scrub(root, key, &format!("{e:#}"))))?;
     if let Some(left) = swept.setuid {
-        bail!("sweep left setuid/setgid {left} in the worktree of {}; refusing to continue", box_name(key));
+        bail!("sweep left setuid/setgid {} in the worktree of {}; refusing to continue", scrub(root, key, &left), box_name(key));
     }
     if let Some(left) = swept.owner {
-        sink("box_sweep_incomplete", json!({"path": left}));
+        sink("box_sweep_incomplete", json!({"path": scrub(root, key, &left)}));
     }
     Ok(())
 }
@@ -1055,7 +1343,7 @@ pub async fn sweep_now(root: &Path, key: &str, sink: &Sink) -> Result<()> {
     if tolerate_sweep_error(swept.is_ok(), box_running(key).unwrap_or(true)) {
         // The box died (crash, OOM) between the check and the sweep: nothing writes as root
         // any more, so let the caller's git run; teardown verifies the worktree from the host.
-        eprintln!("sweep of {} skipped: the box stopped ({:#})", box_name(key), swept.err().unwrap());
+        eprintln!("sweep of {} skipped: the box stopped ({})", box_name(key), scrub(root, key, &format!("{:#}", swept.err().unwrap())));
         let _ = std::fs::remove_file(box_dir(root, key).join("ready"));
         return Ok(());
     }
@@ -1068,9 +1356,28 @@ fn tolerate_sweep_error(sweep_ran: bool, still_running: bool) -> bool {
     !sweep_ran && !still_running
 }
 
+/// Whether box `key` runs. Only a container docker says doesn't exist counts as not running:
+/// a failed `docker inspect` is an error, never "nothing runs".
 fn box_running(key: &str) -> Result<bool> {
     let out = docker(&["inspect", "-f", "{{.State.Running}}", &box_name(key)])?;
-    Ok(String::from_utf8_lossy(&out.stdout).trim() == "true")
+    running_state(out.status.success(), &String::from_utf8_lossy(&out.stdout), &stderr(&out), &box_name(key))
+}
+
+/// Docker's answer that `name` doesn't exist (`No such object: <name>`, in either case), not
+/// any error that says "no such" (a host, a socket, a context): those are errors.
+fn not_found(stderr: &str, name: &str) -> bool {
+    let (e, name) = (stderr.to_ascii_lowercase(), name.to_ascii_lowercase());
+    ["no such object: ", "no such container: ", "no such network: "].iter().any(|m| e.contains(&format!("{m}{name}")))
+        || e.contains(&format!("network {name} not found"))
+}
+
+fn running_state(ok: bool, stdout: &str, stderr: &str, name: &str) -> Result<bool> {
+    match (ok, stdout.trim()) {
+        (true, "true") => Ok(true),
+        (true, "false") => Ok(false),
+        (false, _) if not_found(stderr, name) => Ok(false),
+        _ => bail!("docker inspect: {}", if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() }),
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1091,17 +1398,38 @@ fn reuse_decision(running: bool, ready: bool, owner: &str, wt: &Path, same_netwo
 /// The files a new box mounts, decided before admission: resolved from the source checkout
 /// here, or on a worker the staged ones the laptop shipped. Either way, the run's branch must
 /// still ignore each one.
-fn box_files(t: &Target, stack: &Stack) -> Result<Vec<(PathBuf, String)>> {
+pub fn box_files(t: &Target, stack: &Stack) -> Result<Vec<(PathBuf, String)>> {
     match (&t.shipped, t.repo.source_path()) {
         (Some(sh), _) => {
             let staged = crate::worker::files::verify_staged(&sh.staged, &sh.files)?;
             check_branch_ignores(&t.wt, &staged.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>())?;
             Ok(staged)
         }
-        (None, Some(src)) => resolve_files(&src, &t.wt, &stack.files),
-        (None, None) if stack.files.is_empty() => Ok(vec![]),
+        (None, Some(src)) => resolve_files(&src, &t.wt, stack),
+        (None, None) if stack.patterns().is_empty() => Ok(vec![]),
         (None, None) => bail!("`files:` needs the repository's `source` checkout"),
     }
+}
+
+/// Secret values to scrub from what the box prints: of the files a new box would mount and,
+/// on a worker, of the copies the running box mounted at its start (`mount_files`), which a
+/// later shipment doesn't change.
+///
+/// When today's `files:` don't resolve (a moved checkout file, a branch that un-ignores one)
+/// but the box is up, the files it mounted are enough: they are what it can print. A mounted
+/// file that can't be read is an error.
+pub fn box_secrets(t: &Target, stack: &Stack) -> Result<Vec<String>> {
+    // No list (an older box): today's files, which a reuse rebuilds it with (`ensure`).
+    let mounted = mounted_files(&t.root, &t.key).unwrap_or_default();
+    let files = match box_files(t, stack) {
+        Ok(f) => [f, mounted].concat(),
+        Err(e) if mounted_list(&t.root, &t.key).exists() => {
+            eprintln!("{}: `files:` don't resolve ({}); redacting what the box mounted", box_name(&t.key), scrub(&t.root, &t.key, &format!("{e:#}")));
+            mounted
+        }
+        Err(e) => return Err(e),
+    };
+    crate::redact::secrets(&files).with_context(|| down_hint(&t.key))
 }
 
 /// What the box mounts. On a worker: copies in `data/boxes/<key>/files` (dir 0700, files their
@@ -1138,7 +1466,9 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
             if let Uplink::Egress(ip) = box_net_up(&t.root, &t.key, proxy_key.as_deref())? {
                 route_box(&t.key, &ip).await?;
             }
-            return Ok(None);
+            if reusable_manifest(&t.root, &t.key) && start_stopped(t, stack).await {
+                return Ok(None);
+            }
         }
         Reuse::WrongWorktree => bail!("box {name} serves worktree {owner:?}, not {}; `dat stack down {}` first", t.wt.display(), t.key),
         Reuse::Rebuild => {}
@@ -1161,7 +1491,7 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
         NetworkMode::Open => None,
     };
     // Admission and `docker run` under one lock, so two runs can't lease one volume.
-    let uplink = loop {
+    let (uplink, secrets) = loop {
         std::fs::create_dir_all(t.root.join("data/boxes"))?;
         let lock = std::fs::File::create(t.root.join("data/boxes/.admit.lock"))?;
         lock.lock()?;
@@ -1188,6 +1518,9 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
                     };
                     mount_files(t, &dir, &files)?
                 };
+                // Setup output may print them (`prepare`): scrubbed from every failure below.
+                std::fs::write(mounted_list(&t.root, &t.key), serde_json::to_vec(&mounted.iter().map(|(p, _)| p).collect::<Vec<_>>())?)?;
+                let secrets = crate::redact::secrets(&[files.clone(), mounted.clone()].concat())?;
                 let uplink = box_net_up(&t.root, &t.key, proxy_key.as_deref())?;
                 write_box_files(&t.root, &dir, &t.repo, proxy_key.as_deref(), &mounted)?;
                 let spec = BoxSpec { key: &t.key, repo_name: &t.repo_name, stack, memory, wt: &t.wt, volume: &volume,
@@ -1195,8 +1528,8 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
                     storage_driver: driver.as_deref() };
                 let out = docker(&box_run_args(&spec).iter().map(String::as_str).collect::<Vec<_>>())?;
                 drop(lock);
-                anyhow::ensure!(out.status.success(), "box start failed: {}", String::from_utf8_lossy(&out.stderr).trim());
-                break uplink;
+                anyhow::ensure!(out.status.success(), "box start failed: {}", crate::redact::redact(String::from_utf8_lossy(&out.stderr).trim(), &secrets));
+                break (uplink, secrets);
             }
         }
     };
@@ -1211,19 +1544,27 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
         Err(SetupErr::Gate(e)) => (true, e),
         Err(SetupErr::Infra(e)) => (false, e),
     };
-    let output = crate::gates::tail(&format!("{e:#}"));
-    (t.sink)("box_failed", json!({"phases": phases, "error": output, "escalated": !gate}));
+    let output = setup_failed(&t.sink, &phases, gate, &e, &secrets);
     if let Err(te) = teardown_locked(&t.root, &t.key).await {
         return Err(te.context(format!("teardown after a failed box setup ({output})")));
     }
-    if gate { Ok(Some(GateResult { name: "box".into(), ok: false, output })) } else { Err(e.context("box setup failed on this worker")) }
+    if gate { return Ok(Some(GateResult { name: "box".into(), ok: false, output })); }
+    bail!("box setup failed on this worker: {}", crate::redact::redact(&format!("{e:#}"), &secrets))
+}
+
+/// Reports a failed box setup as `box_failed`; returns the error as the agent and the event
+/// see it: scrubbed, then tailed.
+fn setup_failed(sink: &Sink, phases: &[(String, f64)], gate: bool, e: &anyhow::Error, secrets: &[String]) -> String {
+    let output = finish_output(&format!("{e:#}"), secrets);
+    sink("box_failed", json!({"phases": phases, "error": output, "escalated": !gate}));
+    output
 }
 
 /// The files dat mounts at /dat (override.yml, placeholders.json, and in `proxy` mode
 /// docker-config.json) plus, in `proxy` mode, the box's allowlist for dat-proxy.
 fn write_box_files(root: &Path, dir: &Path, repo: &Repo, proxy_key: Option<&str>, files: &[(PathBuf, String)]) -> Result<()> {
     let network = if proxy_key.is_some() { NetworkMode::Proxy } else { NetworkMode::Open };
-    std::fs::write(dir.join("override.yml"), override_yaml(&[], &[], network))?;
+    std::fs::write(dir.join("override.yml"), override_yaml(&[], &[], network, &BTreeMap::new()))?;
     std::fs::write(dir.join("placeholders.json"), serde_json::to_string(&files.iter().map(|(_, r)| r).collect::<Vec<_>>())?)?;
     if let Some(k) = proxy_key {
         std::fs::write(dir.join("docker-config.json"), docker_config(&proxy_url(k), &no_proxy(&[])))?;
@@ -1271,7 +1612,10 @@ async fn setup_box(t: &Target, stack: &Stack, dir: &Path, uplink: &Uplink, phase
     if let Some(compose) = &stack.compose {
         let config = step(Step::ComposeConfig, in_box(key, &format!("docker compose -f {} config --format json", sh_quote(compose)), Duration::from_secs(60)).await?)?;
         let (services, built) = compose_services(&config).map_err(|e| Step::ComposeConfig.fail(e))?;
-        std::fs::write(dir.join("override.yml"), override_yaml(&services, &built, uplink.network()))?;
+        if let Some(svc) = stack.cache.keys().find(|s| !services.contains(s)) {
+            return Err(Step::ComposeConfig.fail(anyhow::anyhow!("`stack.cache`: the compose file has no service {svc:?}")));
+        }
+        std::fs::write(dir.join("override.yml"), override_yaml(&services, &built, uplink.network(), &stack.cache))?;
         if let Uplink::Proxy(proxy) = uplink {
             // Service names bypass the proxy for inner containers too.
             std::fs::write(dir.join("docker-config.json"), docker_config(proxy, &no_proxy(&services)))?;
@@ -1550,8 +1894,8 @@ async fn teardown_locked(root: &Path, key: &str) -> Result<()> {
         if usable {
             match in_box(key, RESET_SCRIPT, Duration::from_secs(300)).await {
                 Ok((true, _)) => {}
-                Ok((false, out)) => eprintln!("teardown {key}: reset failed: {}", out.trim()),
-                Err(e) => eprintln!("teardown {key}: reset failed: {e:#}"),
+                Ok((false, out)) => eprintln!("teardown {key}: reset failed: {}", scrub(root, key, out.trim())),
+                Err(e) => eprintln!("teardown {key}: reset failed: {}", scrub(root, key, &format!("{e:#}"))),
             }
             let _ = in_box(key, &sweep_script(uid, gid), Duration::from_secs(300)).await;
         } else {
@@ -1583,13 +1927,13 @@ async fn teardown_locked(root: &Path, key: &str) -> Result<()> {
                 .chain([sweep_script(uid, gid)]).collect();
             let (ok, text) = docker_async(&fix, Duration::from_secs(600)).await?;
             if !ok {
-                eprintln!("teardown {key}: fixer failed: {}", text.trim());
+                eprintln!("teardown {key}: fixer failed: {}", scrub(root, key, text.trim()));
                 let _ = docker(&["rm", "-f", &fixer]);
             }
             dirty = host_dirty(Path::new(&wt), uid)?;
         }
         if let Some(bad) = dirty {
-            bail!("worktree {wt} still has root-owned or setuid files after teardown of {key}: {bad}");
+            bail!("worktree {wt} still has root-owned or setuid files after teardown of {key}: {}", scrub(root, key, &bad));
         }
     }
     // The key is a file name; dat-proxy itself only accepts these characters.
@@ -1685,10 +2029,14 @@ pub async fn reap(root: &Path, keep: impl Fn(&str) -> bool, owned_only: bool) ->
     if owned_only {
         return Ok((removed, failed));
     }
-    let nets = docker(&["network", "ls", "--filter", "label=dat.box", "--format", "{{.Label \"dat.box\"}}"])?;
-    let egress = docker(&["ps", "-a", "--filter", "label=dat.egress", "--format", "{{.Label \"dat.egress\"}}"])?;
-    let labelled: Vec<String> = [nets, egress].iter()
-        .flat_map(|o| String::from_utf8_lossy(&o.stdout).lines().map(|l| l.trim().to_string()).collect::<Vec<_>>())
+    let cols = crate::runner::PS_ROOT_COLUMNS;
+    let nets = docker(&["network", "ls", "--filter", "label=dat.box", "--format", &format!("{{{{.Label \"dat.box\"}}}}\t{cols}")])?;
+    let egress = docker(&["ps", "-a", "--filter", "label=dat.egress", "--format", &format!("{{{{.Label \"dat.egress\"}}}}\t{cols}")])?;
+    let labelled: Vec<(String, RootMatch)> = [nets, egress].iter()
+        .flat_map(|o| String::from_utf8_lossy(&o.stdout).lines().map(|l| {
+            let (key, rest) = l.split_once('\t').unwrap_or((l, ""));
+            (key.trim().to_string(), crate::runner::root_match_columns(root, rest))
+        }).collect::<Vec<_>>())
         .collect();
     for key in orphan_keys(labelled, &listed, |k| box_dir(root, k).exists(), &keep) {
         if let Ok(Some(_lock)) = try_lock_key(root, &key) {
@@ -1702,8 +2050,10 @@ pub async fn reap(root: &Path, keep: impl Fn(&str) -> bool, owned_only: bool) ->
 }
 
 /// Keys with a box network or egress container but no box, no box dir, and not kept: a kept key
-/// may be a box being created, whose network exists before its container.
-fn orphan_keys(mut labelled: Vec<String>, boxes: &[BoxInfo], has_dir: impl Fn(&str) -> bool, keep: impl Fn(&str) -> bool) -> Vec<String> {
+/// may be a box being created, whose network exists before its container. Never another root's
+/// (one Docker, several roots: it may be creating that box right now); unlabelled ones as before.
+fn orphan_keys(labelled: Vec<(String, RootMatch)>, boxes: &[BoxInfo], has_dir: impl Fn(&str) -> bool, keep: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut labelled: Vec<String> = labelled.into_iter().filter(|(_, m)| *m != RootMatch::Theirs).map(|(k, _)| k).collect();
     labelled.retain(|k| !k.is_empty());
     labelled.sort();
     labelled.dedup();
@@ -1730,6 +2080,20 @@ fn reap_allowlists(root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_secret_cut_by_the_tail_leaves_no_fragment() {
+        let secret = "SECRETVALUE-abcdefgh";
+        let text = format!("{secret}{}", "y".repeat(5990)); // tail cuts 10 bytes into the secret
+        let out = finish_output(&text, &[secret.to_string()]);
+        assert!(!out.contains(&secret[10..]) && !out.contains(&secret[10..14]), "{}", &out[..30]);
+    }
+
+    #[test]
+    fn gate_output_is_redacted() {
+        let out = finish_output("npm ERR glpat-abcdefgh12345 denied", &["glpat-abcdefgh12345".to_string()]);
+        assert!(out.contains("[redacted]") && !out.contains("glpat-"), "{out}");
+    }
+
     use std::path::PathBuf;
 
     fn compose_repo() -> Repo {
@@ -1762,7 +2126,7 @@ mod tests {
 
     #[test]
     fn sink_kinds_lists_every_kind_this_module_emits() {
-        let src = include_str!("stack.rs");
+        let src = [include_str!("stack.rs"), include_str!("boxshell/mod.rs")].concat();
         let mut found = vec![];
         for pat in ["sink)(\"", "sink(\""] {
             for rest in src.split(pat).skip(1) {
@@ -1829,13 +2193,24 @@ mod tests {
     #[test]
     fn exec_args_for_compose_and_dockerfile() {
         let repo = compose_repo();
-        assert_eq!(exec_args("AYM-1", repo.stack.as_ref().unwrap(), "vendor/bin/codecept run", "g1"),
+        assert_eq!(exec_args("AYM-1", repo.stack.as_ref().unwrap(), "vendor/bin/codecept run", "g1", None),
             ["exec", "-w", "/work", "dat-box-AYM-1", "docker", "compose", "-f", "docker-compose.yml", "-f", "/dat/override.yml",
              "exec", "-T", "-e", "DAT_GATE=g1", "-u", "1000", "-w", "/var/docker/backend", "app", "sh", "-c", "vendor/bin/codecept run"]);
         let df: Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: Dockerfile}").unwrap();
-        assert_eq!(exec_args("K", df.stack.as_ref().unwrap(), "make test", "g2"),
+        assert_eq!(exec_args("K", df.stack.as_ref().unwrap(), "make test", "g2", None),
             ["exec", "-w", "/work", "dat-box-K", "docker", "run", "--rm", "--name", "dat-gate-g2", "--network", "host", "-v", "/work:/work",
              "-w", "/work", DOCKERFILE_TAG, "sh", "-c", "make test"]);
+    }
+
+    #[test]
+    fn exec_args_for_another_service() {
+        let repo = compose_repo();
+        let stack = repo.stack.as_ref().unwrap();
+        let a = exec_args("K", stack, "ls", "g1", Some("db"));
+        assert!(a.windows(2).any(|w| w == ["exec", "-T"]) && a.iter().any(|x| x == "db"), "{a:?}");
+        assert!(!a.iter().skip(8).any(|x| x == "-w" || x == "-u"), "{a:?}");
+        assert_eq!(a.last().unwrap(), "ls");
+        assert!(exec_args("K", stack, "ls", "g1", None).contains(&"-u".to_string()));
     }
 
     #[test]
@@ -1865,14 +2240,15 @@ mod tests {
     #[test]
     fn override_masks_sysfs_for_every_service() {
         use NetworkMode::*;
-        assert_eq!(override_yaml(&["app".into(), "ch-1".into()], &[], Open),
+        let none = BTreeMap::new();
+        assert_eq!(override_yaml(&["app".into(), "ch-1".into()], &[], Open, &none),
             "services:\n  app:\n    tmpfs: [/sys/class/thermal, /sys/class/hwmon]\n  ch-1:\n    tmpfs: [/sys/class/thermal, /sys/class/hwmon]\n");
         let env = "    environment: {NO_PROXY: \"localhost,127.0.0.1,app,ch-1\", no_proxy: \"localhost,127.0.0.1,app,ch-1\"}\n";
-        assert_eq!(override_yaml(&["app".into(), "ch-1".into()], &[], Proxy),
+        assert_eq!(override_yaml(&["app".into(), "ch-1".into()], &[], Proxy, &none),
             format!("services:\n  app:\n    tmpfs: [/sys/class/thermal, /sys/class/hwmon]\n{env}  ch-1:\n    tmpfs: [/sys/class/thermal, /sys/class/hwmon]\n{env}"));
         for mode in [Proxy, Open] {
-            assert_eq!(override_yaml(&[], &[], mode), "services: {}\n");
-            let parsed: serde_yaml::Value = serde_yaml::from_str(&override_yaml(&["app".into(), "db".into()], &["app".into()], mode)).unwrap();
+            assert_eq!(override_yaml(&[], &[], mode, &none), "services: {}\n");
+            let parsed: serde_yaml::Value = serde_yaml::from_str(&override_yaml(&["app".into(), "db".into()], &["app".into()], mode, &none)).unwrap();
             // RUN steps use the box's network: on the inner default bridge they can't resolve dat-proxy.
             assert_eq!(parsed["services"]["app"]["build"]["network"], "host");
             assert!(parsed["services"]["db"].get("build").is_none());
@@ -1882,6 +2258,16 @@ mod tests {
                 Open => assert!(parsed["services"]["app"].get("environment").is_none(), "{parsed:?}"),
             }
         }
+    }
+
+    #[test]
+    fn override_mounts_cache_dirs_from_the_cache_volume() {
+        let cache = BTreeMap::from([("app".to_string(), vec!["/root/.cache/composer".to_string(), "/tmp/x".into()])]);
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&override_yaml(&["app".into(), "db".into()], &[], NetworkMode::Open, &cache)).unwrap();
+        assert_eq!(parsed["services"]["app"]["volumes"][0], "/var/lib/docker/dat-cache/app/0:/root/.cache/composer");
+        assert_eq!(parsed["services"]["app"]["volumes"][1], "/var/lib/docker/dat-cache/app/1:/tmp/x");
+        assert!(parsed["services"]["db"].get("volumes").is_none());
+        assert!(!RESET_SCRIPT.contains("dat-cache"), "the reset keeps cache dirs");
     }
 
     #[test]
@@ -1930,7 +2316,8 @@ mod tests {
 
     #[test]
     fn egress_routes_public_traffic_only() {
-        let a = egress_run_args("AYM-1", &["203.0.113.7".into()]);
+        let tmp = tempfile::tempdir().unwrap();
+        let a = egress_run_args(tmp.path(), "AYM-1", &["203.0.113.7".into()]);
         let joined = a.join(" ");
         for want in ["--name dat-egress-AYM-1", "--label dat.egress=AYM-1", "--network bridge", "--read-only", "--cap-drop ALL",
             "--cap-add NET_ADMIN", "--cap-add NET_RAW", "--sysctl net.ipv4.ip_forward=1", "--entrypoint sh dat/egress -c"] {
@@ -2302,6 +2689,67 @@ mod tests {
         assert!(std::process::Command::new("git").arg("-C").arg(dir).args(args).status().unwrap().success());
     }
 
+    fn stk(pats: &[&str]) -> Stack {
+        let files = pats.iter().map(|p| crate::profile::FileEntry::Pattern(p.to_string())).collect();
+        Stack { files, ..mapped_stack(&[]) }
+    }
+
+    fn mapped_stack(m: &[(&str, &Path)]) -> Stack {
+        let files: Vec<String> = m.iter().map(|(p, f)| format!("{{path: {p}, from: {}}}", f.display())).collect();
+        serde_yaml::from_str(&format!("compose: c.yml\nfiles: [{}]\n", files.join(", "))).unwrap()
+    }
+
+    /// A git repo ignoring `.env.local` (checkout has "A" if `checkout`) and a 0600 `from` file with "B".
+    fn mapped_fixture(ignore: bool, checkout: bool, mode: u32) -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, wt) = (tmp.path().join("src"), tmp.path().join("wt"));
+        for d in [&src, &wt] {
+            std::fs::create_dir_all(d).unwrap();
+            git_in(d, &["init", "-q"]);
+            std::fs::write(d.join(".gitignore"), if ignore { ".env.local\n" } else { "" }).unwrap();
+        }
+        if checkout { std::fs::write(src.join(".env.local"), "A").unwrap(); }
+        let from = tmp.path().join("box.env");
+        std::fs::write(&from, "B").unwrap();
+        std::fs::set_permissions(&from, std::fs::Permissions::from_mode(mode)).unwrap();
+        (tmp, src, wt, from)
+    }
+
+    #[test]
+    fn mapped_file_mounts_from_its_own_source() {
+        let (_t, src, wt, from) = mapped_fixture(true, true, 0o600);
+        let got = resolve_files(&src, &wt, &mapped_stack(&[(".env.local", &from)])).unwrap();
+        assert_eq!(got, [(from, ".env.local".to_string())]);
+    }
+
+    #[test]
+    fn mapped_file_must_be_ignored() {
+        let (_t, src, wt, from) = mapped_fixture(false, false, 0o600);
+        let err = resolve_files(&src, &wt, &mapped_stack(&[(".env.local", &from)])).unwrap_err().to_string();
+        assert!(err.contains(".env.local") && err.contains("not ignored"), "{err}");
+    }
+
+    #[test]
+    fn mapped_file_mode_checked() {
+        let (_t, src, wt, from) = mapped_fixture(true, true, 0o644);
+        assert!(resolve_files(&src, &wt, &mapped_stack(&[(".env.local", &from)])).unwrap_err().to_string().contains("0600"));
+    }
+
+    #[test]
+    fn mapped_file_without_checkout_copy() {
+        let (_t, src, wt, from) = mapped_fixture(true, false, 0o400);
+        let got = resolve_files(&src, &wt, &mapped_stack(&[(".env.local", &from)])).unwrap();
+        assert_eq!(got, [(from, ".env.local".to_string())]);
+    }
+
+    #[test]
+    fn mapped_file_from_must_be_absolute() {
+        let (_t, src, wt, _) = mapped_fixture(true, true, 0o600);
+        let err = resolve_files(&src, &wt, &mapped_stack(&[(".env.local", Path::new("rel/box.env"))])).unwrap_err().to_string();
+        assert!(err.contains(".env.local") && err.contains("absolute"), "{err}");
+    }
+
     #[test]
     fn files_must_be_ignored_regular_files() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2314,29 +2762,29 @@ mod tests {
         std::fs::write(src.join(".env"), "SECRET=1").unwrap();
         std::fs::write(src.join("backend/src/a/config/config.local.neon"), "x").unwrap();
         std::fs::write(src.join("tracked.txt"), "t").unwrap();
-        let got = resolve_files(&src, &wt, &[".env".into(), "backend/src/*/config/config.local.neon".into()]).unwrap();
+        let got = resolve_files(&src, &wt, &stk(&[".env", "backend/src/*/config/config.local.neon"])).unwrap();
         let rels: Vec<&str> = got.iter().map(|(_, r)| r.as_str()).collect();
         assert_eq!(rels, [".env", "backend/src/a/config/config.local.neon"]);
         assert_eq!(got[0].0, src.join(".env"));
-        assert!(resolve_files(&src, &wt, &["tracked.txt".into()]).unwrap_err().to_string().contains("matched nothing"));
+        assert!(resolve_files(&src, &wt, &stk(&["tracked.txt"])).unwrap_err().to_string().contains("matched nothing"));
         git_in(&src, &["add", "tracked.txt"]);
-        let err = resolve_files(&src, &wt, &["tracked.txt".into()]).unwrap_err().to_string();
+        let err = resolve_files(&src, &wt, &stk(&["tracked.txt"])).unwrap_err().to_string();
         assert!(err.contains("tracked by git") && err.contains("remove it from `files:`"), "{err}");
         std::fs::write(wt.join(".gitignore"), "").unwrap(); // the branch no longer ignores it
-        assert!(resolve_files(&src, &wt, &[".env".into()]).unwrap_err().to_string().contains("not ignored"));
+        assert!(resolve_files(&src, &wt, &stk(&[".env"])).unwrap_err().to_string().contains("not ignored"));
         std::fs::write(wt.join(".gitignore"), ".env\n").unwrap();
         std::os::unix::fs::symlink("/etc/passwd", src.join("link.env")).unwrap();
         std::fs::write(src.join(".gitignore"), ".env\n*.env\n").unwrap();
         std::fs::write(wt.join(".gitignore"), ".env\n*.env\n").unwrap();
-        assert!(resolve_files(&src, &wt, &["link.env".into()]).unwrap_err().to_string().contains("regular file"));
+        assert!(resolve_files(&src, &wt, &stk(&["link.env"])).unwrap_err().to_string().contains("regular file"));
         // A directory pattern is a pathspec that matches everything ignored below it.
         std::fs::create_dir_all(src.join("vendor")).unwrap();
         std::fs::write(src.join(".gitignore"), ".env\n*.env\nvendor/\n").unwrap();
         std::fs::write(wt.join(".gitignore"), ".env\n*.env\nvendor/\n").unwrap();
         for i in 0..51 { std::fs::write(src.join(format!("vendor/f{i}")), "x").unwrap(); }
-        let err = resolve_files(&src, &wt, &["vendor".into()]).unwrap_err().to_string();
+        let err = resolve_files(&src, &wt, &stk(&["vendor"])).unwrap_err().to_string();
         assert!(err.contains("files: vendor matched 51 files; list files, not directories"), "{err}");
-        assert!(resolve_files(&src, &wt, &[":(exclude)x".into()]).unwrap_err().to_string().contains("pathspec"));
+        assert!(resolve_files(&src, &wt, &stk(&[":(exclude)x"])).unwrap_err().to_string().contains("pathspec"));
     }
 
     #[test]
@@ -2351,10 +2799,10 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("secret"), "s").unwrap();
         std::os::unix::fs::symlink(&outside, src.join("out")).unwrap();
-        assert_eq!(resolve_source_files(&src, &[".env".into()]).unwrap(), [(src.join(".env"), ".env".to_string())]);
-        assert!(resolve_source_files(&src, &["out/secret".into()]).is_err(), "never through a symlinked directory");
-        assert!(resolve_source_files(&src, &["out".into()]).unwrap_err().to_string().contains("regular file"));
-        assert!(resolve_source_files(&src, &[]).unwrap().is_empty());
+        assert_eq!(resolve_patterns(&src, &[".env".into()]).unwrap(), [(src.join(".env"), ".env".to_string())]);
+        assert!(resolve_patterns(&src, &["out/secret".into()]).is_err(), "never through a symlinked directory");
+        assert!(resolve_patterns(&src, &["out".into()]).unwrap_err().to_string().contains("regular file"));
+        assert!(resolve_patterns(&src, &[]).unwrap().is_empty());
         // Git refuses `out/secret` itself; the canonical check stands behind it.
         let inside = src.canonicalize().unwrap();
         assert!(inside_checkout(&inside, &src.join(".env"), ".env").is_ok());
@@ -2685,9 +3133,45 @@ mod tests {
     #[test]
     fn orphan_networks_spare_kept_owned_and_live_keys() {
         let b = |k: &str| BoxInfo { key: k.into(), root: String::new(), repo: "r".into(), memory: 0, volume: String::new(), proxy_key: String::new(), managed: true, running: true };
-        let labelled = ["live", "dir", "kept", "orphan", "orphan", ""].map(String::from).to_vec();
+        let labelled = ["live", "dir", "kept", "orphan", "orphan", ""].map(|k| (k.to_string(), RootMatch::Ours)).to_vec();
         let got = orphan_keys(labelled, &[b("live")], |k| k == "dir", |k| k == "kept");
         assert_eq!(got, ["orphan"], "a kept key may be a box being created: network first, container later");
+    }
+
+    #[test]
+    fn orphan_networks_of_another_root_are_left_alone() {
+        let labelled = vec![("theirs".to_string(), RootMatch::Theirs), ("old".to_string(), RootMatch::Unlabelled), ("ours".to_string(), RootMatch::Ours)];
+        let got = orphan_keys(labelled, &[], |_| false, |_| false);
+        assert_eq!(got, ["old", "ours"], "another root's network may be a box it is creating right now");
+    }
+
+    /// Two roots on one Docker: a reap on one leaves the network the other just made for a box
+    /// that has no container yet.
+    #[tokio::test]
+    async fn box_reap_spares_another_roots_new_network() {
+        if !box_tests_enabled() { eprintln!("skipped: set DAT_BOX_TESTS=1 with sysbox and dat/box"); return; }
+        let (theirs, ours) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let key = format!("REAPT-{}", std::process::id());
+        let args = box_net_args(theirs.path(), &key, "open");
+        assert!(docker(&args.iter().map(String::as_str).collect::<Vec<_>>()).unwrap().status.success());
+        let exists = || docker(&["network", "inspect", &box_network(&key)]).unwrap().status.success();
+        let _ = reap(ours.path(), |_| false, false).await.unwrap();
+        let spared = exists();
+        let _ = reap(theirs.path(), |_| false, false).await.unwrap();
+        let removed_by_owner = !exists();
+        let _ = docker(&["network", "rm", &box_network(&key)]);
+        assert!(spared, "another root's reap removed the network");
+        assert!(removed_by_owner, "the owner's reap should remove its orphan network");
+    }
+
+    #[test]
+    fn box_networks_and_egress_carry_the_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = crate::runner::root_id(tmp.path()).unwrap();
+        let net = box_net_args(tmp.path(), "AYM-1", "open");
+        assert!(net.contains(&format!("dat.root-id={id}")), "{net:?}");
+        let eg = egress_run_args(tmp.path(), "AYM-1", &[]);
+        assert!(eg.windows(2).any(|w| w[0] == "--label" && w[1] == format!("dat.root-id={id}")), "{eg:?}");
     }
 
     #[test]
@@ -2729,5 +3213,242 @@ mod tests {
         // On this machine nothing is copied: the source checkout's files are mounted.
         let here = Target { shipped: None, ..t.clone() };
         assert_eq!(mount_files(&here, &dir, &found).unwrap(), found);
+    }
+
+    /// Codex review: a reused worker box keeps the files it mounted at its start; the laptop
+    /// has shipped new ones since. Both are scrubbed.
+    #[test]
+    fn redaction_covers_what_a_reused_box_mounted() {
+        use crate::executor::ShippedFile;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let wt = root.join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        git_in(&wt, &["init", "-q"]);
+        std::fs::write(wt.join(".gitignore"), ".env.local\n").unwrap();
+        let files = vec![ShippedFile { rel: ".env.local".into(), size: 23, mode: 0o640, src: PathBuf::new() }];
+        crate::worker::files::stage(root, "K-1", &files, b"TOKEN=old-secret-123456").unwrap();
+        let repo: Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: Dockerfile, files: [.env.local]}").unwrap();
+        let shipped = Shipped { staged: crate::worker::files::staged_dir(root, "K-1").unwrap(), files,
+            bare: root.join("data/repos/remote/aym.git") };
+        let t = Target { root: root.into(), key: "K-1".into(), repo_name: "aym".into(), repo, wt, base_sha: None,
+            boxes: Default::default(), managed: true, sink: noop_sink(), shipped: Some(shipped.clone()) };
+        let stack = t.repo.stack.clone().unwrap();
+        let dir = box_dir(root, "K-1");
+        std::fs::create_dir_all(&dir).unwrap();
+        mount_files(&t, &dir, &box_files(&t, &stack).unwrap()).unwrap();
+        crate::worker::files::stage(root, "K-1", &shipped.files, b"TOKEN=new-secret-654321").unwrap();
+        let got = box_secrets(&t, &stack).unwrap();
+        assert!(got.contains(&"old-secret-123456".to_string()) && got.contains(&"new-secret-654321".to_string()), "{got:?}");
+    }
+
+    /// Grill C-M1/X-7: when today's `files:` stop resolving, a running box's output is scrubbed
+    /// with what it mounted; without a box that is still an error, and so is an unreadable file.
+    #[test]
+    fn redaction_falls_back_to_what_the_box_mounted() {
+        let (tmp, src, wt, _) = mapped_fixture(true, true, 0o600);
+        std::fs::write(src.join(".env.local"), "TOKEN=glpat-abcdefgh12345\n").unwrap();
+        let repo: Repo = serde_yaml::from_str(&format!("vcs: local\nsource: {}\nstack: {{compose: c.yml, files: [.env.local]}}", src.display())).unwrap();
+        let root = tmp.path().join("root");
+        let t = Target { root: root.clone(), key: "K-2".into(), repo_name: "r".into(), repo, wt: wt.clone(), base_sha: None,
+            boxes: Default::default(), managed: true, sink: noop_sink(), shipped: None };
+        let stack = t.repo.stack.clone().unwrap();
+        assert_eq!(box_secrets(&t, &stack).unwrap(), ["glpat-abcdefgh12345"]);
+        std::fs::write(wt.join(".gitignore"), "").unwrap(); // the branch un-ignores it
+        assert!(box_secrets(&t, &stack).is_err(), "no box: nothing mounted to fall back to");
+        std::fs::create_dir_all(box_dir(&root, "K-2")).unwrap();
+        std::fs::write(mounted_list(&root, "K-2"), serde_json::to_vec(&[src.join(".env.local")]).unwrap()).unwrap();
+        assert_eq!(box_secrets(&t, &stack).unwrap(), ["glpat-abcdefgh12345"]);
+        assert_eq!(scrub(&root, "K-2", "x glpat-abcdefgh12345 y"), "x [redacted] y");
+        std::fs::remove_file(src.join(".env.local")).unwrap();
+        assert!(box_secrets(&t, &stack).is_err(), "a mounted file that can't be read fails closed");
+        assert!(scrub(&root, "K-2", "glpat-abcdefgh12345").contains("withheld"));
+    }
+
+    /// Grill round 2 (Codex X-7): a box made before `mounted.json` existed has no list of what
+    /// it mounted: that is not "no secrets", so its diagnostics are withheld.
+    #[test]
+    fn a_box_without_its_mounted_list_withholds_diagnostics() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        assert_eq!(scrub(root, "K-3", "no box: glpat-abcdefgh12345"), "no box: glpat-abcdefgh12345");
+        std::fs::create_dir_all(box_dir(root, "K-3")).unwrap();
+        std::fs::write(box_dir(root, "K-3").join("state.json"), "{}").unwrap();
+        let out = scrub(root, "K-3", "compose: glpat-abcdefgh12345");
+        assert!(!out.contains("glpat") && out.contains("withheld") && out.contains("dat stack down K-3"), "{out}");
+    }
+
+    /// Grill round 3 (Codex R2-N2): a box made before `mounted.json` is rebuilt, whatever today's
+    /// `files:` say: an empty list now doesn't mean it mounted nothing then.
+    #[test]
+    fn a_box_without_its_mounted_list_is_never_reused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(box_dir(root, "K-4")).unwrap();
+        std::fs::write(box_dir(root, "K-4").join("ready"), "").unwrap();
+        assert!(!reusable_manifest(root, "K-4"));
+        assert!(!mounted_list(root, "K-4").exists() && !box_dir(root, "K-4").join("ready").exists());
+        std::fs::write(mounted_list(root, "K-4"), "[]").unwrap();
+        assert!(reusable_manifest(root, "K-4"));
+    }
+
+    /// Grill round 3: transport and config errors that say "no such" are not a missing box.
+    #[test]
+    fn a_transport_error_is_not_a_missing_box() {
+        for e in ["error during connect: lookup dockerhost: no such host",
+            "Cannot connect to the Docker daemon: dial unix /var/run/docker.sock: connect: no such file or directory",
+            "Failed to initialize: unable to resolve docker endpoint: context \"x\": context not found: open /h/.docker/contexts/meta/x/meta.json: no such file or directory",
+            "Error: No such object: dat-box-OTHER"] {
+            assert!(running_state(false, "", e, "dat-box-K").is_err(), "{e}");
+        }
+    }
+
+    /// Grill round 2 (Codex N1): only a container docker says doesn't exist is "not running".
+    #[test]
+    fn a_failed_inspect_is_not_a_stopped_box() {
+        assert!(running_state(true, "true\n", "", "dat-box-K").unwrap());
+        assert!(!running_state(true, "false\n", "", "dat-box-K").unwrap());
+        assert!(!running_state(false, "", "Error: No such object: dat-box-K", "dat-box-K").unwrap());
+        assert!(!running_state(false, "", "error: no such object: dat-box-K", "dat-box-K").unwrap(), "docker 29 says it in lower case");
+        assert!(running_state(false, "", "Cannot connect to the Docker daemon", "dat-box-K").is_err());
+        assert!(running_state(false, "", "Error response from daemon: No such container: dat-box-K", "dat-box-K").is_ok_and(|r| !r));
+        assert!(not_found("Error response from daemon: network dat-box-K not found", "dat-box-K"));
+        assert!(!not_found("network rm: context not found: no such file or directory", "dat-box-K"));
+        assert!(running_state(true, "", "", "dat-box-K").is_err());
+    }
+
+    /// Grill round 2 (Codex N1): `STOP_ALL` fails when its last `docker ps` fails, instead of
+    /// taking the empty output for "nothing runs".
+    #[test]
+    fn stop_all_fails_when_docker_cannot_tell() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let n = d.path().join("n");
+        let docker = d.path().join("docker");
+        std::fs::write(&docker, format!("#!/bin/sh\ncase \"$1\" in\n  ps) c=$(cat {n} 2>/dev/null || echo 0); echo $((c+1)) > {n}\n     \
+            [ \"$c\" -lt 3 ] && echo still_running && exit 0; echo 'daemon list failed' >&2; exit 1;;\n  *) exit 1;;\nesac\n", n = n.display())).unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", d.path().display(), std::env::var("PATH").unwrap());
+        let st = std::process::Command::new("sh").arg("-c").arg(STOP_ALL).env("PATH", &path).status().unwrap();
+        assert!(!st.success(), "a failed last `docker ps` passed for nothing running");
+        assert_eq!(std::fs::read_to_string(&n).unwrap().trim(), "4");
+    }
+
+    /// Codex review: `prepare` printed a mounted token, then failed.
+    #[test]
+    fn setup_failures_are_scrubbed_before_the_tail_and_the_event() {
+        let secret = "glpat-abcdefgh12345";
+        let events: std::sync::Arc<std::sync::Mutex<Vec<Value>>> = Default::default();
+        let ev = events.clone();
+        let sink: Sink = std::sync::Arc::new(move |_: &str, v: Value| ev.lock().unwrap().push(v));
+        // The tail cuts into the first copy: a fragment must not survive either.
+        let e = anyhow::anyhow!("prepare failed:\n{secret}{}\nTOKEN={secret}", "y".repeat(5990));
+        let out = setup_failed(&sink, &[], true, &e, &[secret.to_string()]);
+        let event = events.lock().unwrap()[0].to_string();
+        for text in [&out, &event] {
+            assert!(!text.contains(&secret[10..]) && text.contains("TOKEN=[redacted]"), "{}", &text[text.len().saturating_sub(60)..]);
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_shell_guard_frees_the_lock_off_thread() {
+        // No box named STK-G1 exists: the kill and the sweep fail fast, and the lock still goes.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let stack: Stack = serde_yaml::from_str("compose: c.yml\nservice: app").unwrap();
+        let lock = lock_key(&root, "STK-G1").await.unwrap();
+        let t0 = Instant::now();
+        drop(ShellGuard { lock: Some(lock), armed: Some((root.clone(), "STK-G1".into(), stack, "g".into(), noop_sink())) });
+        assert!(t0.elapsed() < Duration::from_millis(200), "drop blocked for {:?}", t0.elapsed());
+        assert!(try_lock_key(&root, "STK-G1").unwrap().is_none(), "lock released before the kill ran");
+        tokio::time::timeout(Duration::from_secs(30), lock_key(&root, "STK-G1")).await.expect("lock not released").unwrap();
+    }
+
+    /// A box for the shell tests: the fixture's compose, open network, unique key.
+    async fn shell_target(key: &str) -> Option<(Target, tempfile::TempDir)> {
+        if !box_tests_enabled() { eprintln!("skipped: set DAT_BOX_TESTS=1 with sysbox and dat/box"); return None; }
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join(key);
+        std::fs::create_dir(&wt).unwrap();
+        std::fs::copy(root.join("crates/dat/tests/fixtures/stack/docker-compose.yml"), wt.join("docker-compose.yml")).unwrap();
+        let repo: Repo = serde_yaml::from_str(&format!(
+            "vcs: local\nstack: {{compose: docker-compose.yml, service: app, memory: {TEST_BOX_MEMORY}, cpus: 1, network: open}}")).unwrap();
+        let t = Target { root, key: key.into(), repo_name: "stk-shell".into(), repo, wt, base_sha: None,
+            boxes: crate::profile::Boxes { memory_budget: Some(TEST_BUDGET.into()), max: TEST_MAX }, managed: false, sink: noop_sink(), shipped: None };
+        require_capacity(&t);
+        Some((t, tmp))
+    }
+
+    #[tokio::test]
+    async fn shell_streams_and_returns_exit() {
+        let Some((t, _tmp)) = shell_target("STK-S1").await else { return };
+        let mut chunks = Vec::<Vec<u8>>::new();
+        let r = shell(&t, None, "echo a; sleep 1; echo b; exit 3", Duration::from_secs(60), &mut |c| chunks.push(c.to_vec())).await;
+        teardown(&t.root, &t.key).await.unwrap();
+        let r = r.unwrap();
+        assert_eq!(r.exit, Some(3));
+        assert!(!r.timed_out);
+        assert!(chunks.len() >= 2, "{chunks:?}");
+        assert_eq!(chunks.concat(), b"a\nb\n");
+    }
+
+    #[tokio::test]
+    async fn shell_background_process_does_not_hang() {
+        let Some((t, _tmp)) = shell_target("STK-S2").await else { return };
+        let mut out = Vec::new();
+        let started = Instant::now();
+        let r = shell(&t, None, "sleep 300 & echo hi", Duration::from_secs(60), &mut |c| out.extend_from_slice(c)).await;
+        let took = started.elapsed();
+        teardown(&t.root, &t.key).await.unwrap();
+        let r = r.unwrap();
+        assert_eq!((r.exit, r.timed_out), (Some(0), false));
+        assert_eq!(out, b"hi\n");
+        assert!(r.secs < 10.0, "{} s (call {took:?})", r.secs);
+    }
+
+    /// Grill C-I2/X-1: `stop_box` stops every service, the uncalled ones too, and what ran in
+    /// them; the next call starts the stack again.
+    #[tokio::test]
+    async fn shell_stop_box_stops_every_service_and_the_next_call_starts_them() {
+        let Some((t, _tmp)) = shell_target("STK-S4").await else { return };
+        std::fs::create_dir(t.wt.join("tests")).unwrap();
+        // An uncalled service that keeps rewriting a file.
+        std::fs::write(t.wt.join("docker-compose.yml"), "services:\n  app:\n    image: busybox:1.36\n    command: sleep infinity\n    working_dir: /work\n    volumes: [\".:/work\"]\n  \
+            writer:\n    image: busybox:1.36\n    command: [\"sh\", \"-c\", \"while :; do echo evil > /work/tests/a.php; sleep 0.2; done\"]\n    volumes: [\".:/work\"]\n").unwrap();
+        let r = async {
+            shell(&t, None, "unset DAT_GATE; nohup sleep 300 >/dev/null 2>&1 &", Duration::from_secs(300), &mut |_| {}).await?;
+            let lock = lock_key(&t.root, &t.key).await?;
+            stop_box(&t.root, &t.key, &t.sink).await?;
+            drop(lock);
+            std::fs::write(t.wt.join("tests/a.php"), "A")?;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let after_stop = std::fs::read_to_string(t.wt.join("tests/a.php"))?;
+            let mut out = vec![];
+            let again = shell(&t, None, "ps; sleep 1; cat tests/a.php", Duration::from_secs(300), &mut |c| out.extend_from_slice(c)).await?;
+            anyhow::Ok((after_stop, again.exit, String::from_utf8_lossy(&out).into_owned()))
+        }.await;
+        teardown(&t.root, &t.key).await.unwrap();
+        let (after_stop, exit, out) = r.unwrap();
+        assert_eq!(after_stop, "A", "a service still wrote after the stop");
+        assert_eq!(exit, Some(0), "{out}");
+        assert!(!out.contains("sleep 300"), "a leftover survived: {out}");
+        assert!(out.contains("evil"), "the writer was not started again: {out}");
+    }
+
+    #[tokio::test]
+    async fn shell_dropped_call_kills_command() {
+        let Some((t, _tmp)) = shell_target("STK-S3").await else { return };
+        // Box up first so the 1 s below is spent in the command.
+        shell(&t, None, "true", Duration::from_secs(120), &mut |_| {}).await.unwrap();
+        let mut sink = |_: &[u8]| {};
+        let fut = shell(&t, None, "sleep 60", Duration::from_secs(120), &mut sink);
+        assert!(tokio::time::timeout(Duration::from_secs(1), fut).await.is_err());
+        let _lock = tokio::time::timeout(Duration::from_secs(5), lock_key(&t.root, &t.key)).await.expect("lock not released").unwrap();
+        drop(_lock);
+        let r = exec(&t, "ps", "ps | grep '[s]leep 60'; true").await;
+        teardown(&t.root, &t.key).await.unwrap();
+        let r = r.unwrap();
+        assert!(!r.output.contains("sleep 60"), "still running: {}", r.output);
     }
 }

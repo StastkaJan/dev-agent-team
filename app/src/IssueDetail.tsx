@@ -168,6 +168,9 @@ function TimelineRow({ e, onOpen }: { e: Event; onOpen: (id: string) => void }) 
     case "gate":
       text = <>gate <b>{x.name}</b> {x.ok ? "✓" : <span className="error">failed</span>}</>;
       break;
+    case "gate_started":
+      text = <span className="muted">gate <b>{x.name}</b> running…</span>;
+      break;
     case "pr":
       text = <>PR <Link url={x.url} /> {x.draft && <span className="muted">(draft)</span>}</>;
       break;
@@ -177,6 +180,19 @@ function TimelineRow({ e, onOpen }: { e: Event; onOpen: (id: string) => void }) 
     case "review":
       text = <>your review: <b>{x.verdict === "approve" ? "approved" : "changes requested"}</b>
         {x.comments?.length > 0 && <span className="muted"> ({x.comments.length} comments)</span>}</>;
+      break;
+    case "box_exec":
+      text = <><code>$ {x.command}</code> <span className="muted">in {x.service}:</span>{" "}
+        {x.timed_out ? <span className="error">timed out</span> : <>exit {x.exit ?? "?"}</>}
+        <span className="muted"> ({(x.secs ?? 0).toFixed(1)}s)</span>
+        {x.reverted?.length > 0 && <div className="muted">reverted: {x.reverted.join(", ")}</div>}</>;
+      break;
+    case "box_shell_closed":
+      text = <span className="muted">box shell closed
+        {x.reverted?.length > 0 && <>, reverted: {x.reverted.join(", ")}</>}
+        {x.restarted?.length > 0 && <>, restarted {x.restarted.join(", ")}</>}
+        {x.restart_errors?.length > 0 && <span className="error"> ({x.restart_errors.join("; ")})</span>}
+        {x.stopped === false && <span className="error"> (its box could not be stopped)</span>}</span>;
       break;
     default:
       text = <>{e.kind}</>;

@@ -215,7 +215,10 @@ async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: Path
         thaw(&host_docker, root).await;
         let (r, lost) = (root.to_path_buf(), restarted.clone());
         tokio::task::spawn_blocking(move || remove_stale_with(&docker, &r, &lost)).await?;
+        stop_crashed_shells(root).await;
     }
+    // Box shells' socket dirs and guard stores: no job runs yet.
+    crate::boxshell::reap_leftovers(root);
     // A daemon killed while staging left contents no teardown removes; no op runs yet.
     super::files::sweep_incoming(root);
     // Likewise a host build's context (`data/worker/build/ctx-*`), which holds shipped files.
@@ -358,6 +361,19 @@ fn remove_stale_with(docker: &str, root: &Path, restarted: &[(String, Meta)]) {
     }
     // Gates the dead daemon ran in this root's boxes run on in there, untimed.
     crate::stack::stop_all_leftover_gates_with(docker, root, false, LEFTOVER_GATES_LIMIT);
+}
+
+/// Box shells the dead daemon never closed may have left writers in their boxes: stopped
+/// before any op uses those worktrees again (`boxshell::stop_after_crash`).
+async fn stop_crashed_shells(root: &Path) {
+    let dir = root.join("data/worktrees");
+    for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(key) = name.strip_suffix(".box-shell") else { continue };
+        if let Err(err) = crate::boxshell::stop_after_crash(root, key, &dir.join(key)).await {
+            eprintln!("worker daemon: stopping the box a crashed box shell of {key} left: {err:#}");
+        }
+    }
 }
 
 /// Each box's stop of leftover gates: a kill pass per inner container, a second apart.
@@ -938,34 +954,7 @@ impl Daemon {
             }
             "gate" => {
                 let mut g: GateArgs = args(&op, a)?;
-                crate::stack::check_key(&g.spec.key)?;
-                super::files::check_manifest(&g.spec.files)?;
-                self.own_worktree(&g.spec.wt, Some(&g.spec.key), &owner.client).await?;
-                let repo = &mut g.spec.repo;
-                repo.source = None; // the laptop's checkout; nothing of it is here
-                ensure!(repo.commands.setup_host.is_none(), "`setup_host` runs with the laptop's credentials; not on a worker");
-                // `files:` come as the manifest of what the laptop shipped (checked above); host
-                // images are built here only for local image names, plain contexts and ARG names
-                // (spec §6).
-                match &repo.stack {
-                    Some(st) => {
-                        ensure!(st.files.is_empty() == g.spec.files.is_empty(),
-                            "stack `files:` must come with the files the laptop shipped ({} patterns, {} files)", st.files.len(), g.spec.files.len());
-                        for entry in &st.preload_images {
-                            check_image("preload", entry.image())?;
-                            super::images::check_entry(entry)?;
-                            // A worker builds from its own repo at the run's base, never the branch.
-                            ensure!(g.spec.base_sha.is_some() || matches!(entry, PreloadImage::Plain(_)),
-                                "preload image {} is built at the run's base commit, and this gate names no base commit", entry.image());
-                        }
-                    }
-                    None => ensure!(g.spec.files.is_empty(), "`files:` were shipped for a repository without a stack"),
-                }
-                repo.check_stack()?;
-                check_image("repo", &repo.image)?;
-                if let Some(base) = &g.spec.base_sha {
-                    commit_id(base)?;
-                }
+                self.check_gate(&mut g.spec, &owner.client).await?;
                 let _turn = self.turn(&g.spec.key).await;
                 serde_json::to_value(exec.gate(&g.spec, g.kind, self.box_sink(&id)).await?)?
             }
@@ -974,12 +963,12 @@ impl Daemon {
                 let key = self.own_worktree(&g.wt, None, &owner.client).await?;
                 match &g.op {
                     GitOp::Diff { base, .. } | GitOp::Squash { base, .. } => commit_id(base)?,
-                    GitOp::ResetTo { sha } => commit_id(sha)?,
+                    GitOp::ResetTo { sha } | GitOp::PutBack { base: sha, .. } => commit_id(sha)?,
                     GitOp::Rebase { from, onto } => {
                         commit_id(from)?;
                         commit_id(onto)?;
                     }
-                    GitOp::Head | GitOp::CommitAll { .. } => {}
+                    GitOp::Head | GitOp::CommitAll { .. } | GitOp::SnapshotTree => {}
                 }
                 let _turn = self.turn(&key).await;
                 serde_json::to_value(exec.git(&g.wt, g.op).await?)?
@@ -1055,6 +1044,56 @@ impl Daemon {
         })
     }
 
+    /// A laptop's gate inputs (a gate's, or a box shell's), made fit to run here: its own
+    /// worktree, no laptop checkout or `setup_host`, and only what this worker builds.
+    async fn check_gate(&self, spec: &mut GateSpec, client: &str) -> Result<()> {
+        crate::stack::check_key(&spec.key)?;
+        super::files::check_manifest(&spec.files)?;
+        self.own_worktree(&spec.wt, Some(&spec.key), client).await?;
+        let repo = &mut spec.repo;
+        repo.source = None; // the laptop's checkout; nothing of it is here
+        ensure!(repo.commands.setup_host.is_none(), "`setup_host` runs with the laptop's credentials; not on a worker");
+        // `files:` come as the manifest of what the laptop shipped (checked above); host
+        // images are built here only for local image names, plain contexts and ARG names
+        // (spec §6).
+        match &repo.stack {
+            Some(st) => {
+                ensure!(st.files.is_empty() == spec.files.is_empty(),
+                    "stack `files:` must come with the files the laptop shipped ({} patterns, {} files)", st.files.len(), spec.files.len());
+                for entry in &st.preload_images {
+                    check_image("preload", entry.image())?;
+                    super::images::check_entry(entry)?;
+                    // A worker builds from its own repo at the run's base, never the branch.
+                    ensure!(spec.base_sha.is_some() || matches!(entry, PreloadImage::Plain(_)),
+                        "preload image {} is built at the run's base commit, and this gate names no base commit", entry.image());
+                }
+            }
+            None => ensure!(spec.files.is_empty(), "`files:` were shipped for a repository without a stack"),
+        }
+        repo.check_stack()?;
+        check_image("repo", &repo.image)?;
+        if let Some(base) = &spec.base_sha {
+            commit_id(base)?;
+        }
+        Ok(())
+    }
+
+    /// A job's box shell (spec §4.2) runs the job's own stack: a gate's inputs on the job's
+    /// worktree, guarding the job's own workspace paths, for a role the laptop gives one to.
+    async fn check_shell(&self, job: &mut JobSpec, client: &str) -> Result<()> {
+        let Some(shell) = job.shell.as_mut() else { return Ok(()) };
+        ensure!(job.worktree.as_ref() == Some(&shell.gate.wt), "a box shell runs on the job's worktree");
+        self.check_gate(&mut shell.gate, client).await?;
+        let a = &job.agent;
+        ensure!(shell.gate.repo.stack.as_ref().is_some_and(|s| s.agent_shell), "a box shell needs a repository with `agent_shell`");
+        ensure!(a.tools.iter().any(|t| t == "Bash"), "a box shell is for roles with Bash");
+        ensure!(!a.egress.is_empty(), "a box shell is for roles with egress");
+        let ws = &a.workspace;
+        ensure!(ws.mode != "none" && shell.readonly == ws.readonly && shell.writable == ws.writable && shell.whole_ro == (ws.mode == "ro"),
+            "a box shell guards the job's own workspace paths");
+        Ok(())
+    }
+
     async fn agent_job(self: &Arc<Self>, id: &str, spec: JobSpec, owner: &Session) -> Result<Value> {
         // Both name files on this host (data/jobs/<id>, the proxy allowlist) and a container.
         crate::stack::check_key(&spec.id)?;
@@ -1073,6 +1112,7 @@ impl Daemon {
             _turn = Some(self.turn(&key).await);
             crate::runner::check_workspace(&spec.agent, wt)?;
         }
+        self.check_shell(&mut spec, &owner.client).await?;
         self.claim_job(&spec.id, &owner.client)?;
         let emit = self.emitter(id);
         let secret = spec.token.1.clone();
@@ -1081,7 +1121,9 @@ impl Daemon {
             emit(json!({"refs_missing": lost}));
         }
         let mut sink = |line: &str, _: &Signal| emit(json!({"line": crate::runner::redact(line, &secret)}));
-        Ok(serde_json::to_value(self.exec.agent_job(spec, id, &mut sink).await?)?)
+        // A shell's calls run in the job's turn, which it holds already; their box events go
+        // to the laptop as the op's events.
+        Ok(serde_json::to_value(self.exec.agent_job(spec, id, &mut sink, self.box_sink(id)).await?)?)
     }
 
     /// The laptop names the `/refs` it synced; this worker mounts its own copies of those that
@@ -1551,6 +1593,64 @@ mod tests {
         let pk = d.daemon.ops.meta("b10").unwrap().proxy_key.unwrap();
         assert!(crate::stack::valid_key(&pk) && pk != "../allow", "the laptop's proxy key is ignored: {pk}");
         assert!(!tmp.path().join("escape").exists(), "a job id must not create directories outside data/jobs");
+    }
+
+    /// A job's box shell runs gate commands in the run's box: its gate inputs are checked as a
+    /// gate's are, it must be the job's own worktree and workspace, and only a role the
+    /// laptop would give one (Bash, egress, a workspace, an `agent_shell` repo) gets it.
+    #[tokio::test]
+    async fn shell_jobs_are_checked_like_gates() {
+        use crate::worker::testing::shell_job;
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let wt = tmp.path().join("data/worktrees/K-1");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(tmp.path().join("data/worktrees/K-2")).unwrap();
+        let mut c = Client::hello(&socket_path(tmp.path())).await;
+        let mut n = 0;
+        let mut run = async |job: &JobSpec| {
+            n += 1;
+            c.run(&format!("s{n}"), "agent_job", serde_json::to_value(job).unwrap()).await
+        };
+        fn shell(job: &mut JobSpec) -> &mut crate::boxshell::ShellSpec {
+            job.shell.as_mut().unwrap()
+        }
+        let ok = run(&shell_job(&wt, vec![])).await.unwrap();
+        assert_eq!(ok["output"]["status"], "done");
+
+        let mut job = shell_job(&wt, vec![]);
+        shell(&mut job).gate.wt = tmp.path().join("data/worktrees/K-2");
+        let e = run(&job).await.unwrap_err();
+        assert!(e.contains("the job's worktree"), "{e}");
+        let mut job = shell_job(&wt, vec![]);
+        shell(&mut job).gate.key = "K-2".into();
+        let e = run(&job).await.unwrap_err();
+        assert!(e.contains("is not the worktree of K-2"), "{e}");
+        let mut job = shell_job(&wt, vec![]);
+        job.worktree = None;
+        assert!(run(&job).await.unwrap_err().contains("the job's worktree"));
+        let mut job = shell_job(&wt, vec![]);
+        shell(&mut job).readonly = vec![];
+        assert!(run(&job).await.unwrap_err().contains("workspace"));
+        let mut job = shell_job(&wt, vec![]);
+        shell(&mut job).whole_ro = true;
+        assert!(run(&job).await.unwrap_err().contains("workspace"));
+        let mut job = shell_job(&wt, vec![]);
+        job.agent.egress.clear();
+        assert!(run(&job).await.unwrap_err().contains("egress"));
+        let mut job = shell_job(&wt, vec![]);
+        job.agent.tools = vec!["Read".into()];
+        assert!(run(&job).await.unwrap_err().contains("Bash"));
+        let mut job = shell_job(&wt, vec![]);
+        shell(&mut job).gate.repo.stack.as_mut().unwrap().agent_shell = false;
+        assert!(run(&job).await.unwrap_err().contains("agent_shell"));
+        let mut job = shell_job(&wt, vec![]);
+        shell(&mut job).gate.repo.commands.setup_host = Some("npm ci".into());
+        assert!(run(&job).await.unwrap_err().contains("setup_host"));
+        // `files:` come with what the laptop shipped, as for a gate.
+        let mut job = shell_job(&wt, vec![]);
+        shell(&mut job).gate.repo.stack.as_mut().unwrap().files = vec![serde_yaml::from_str(".env.local").unwrap()];
+        assert!(run(&job).await.unwrap_err().contains("shipped"));
     }
 
     #[tokio::test]

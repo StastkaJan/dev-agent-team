@@ -22,6 +22,8 @@ pub struct Job<'a> {
     /// (repo name, git dir) of the profile's repos, mounted read-only at /refs/<name>
     /// for jobs that see a workspace.
     pub refs: &'a [(String, PathBuf)],
+    /// The job's box shell socket (`boxshell::Gateway`); its directory is mounted at /run/dat.
+    pub box_socket: Option<&'a Path>,
     pub mcp: Option<&'a McpJob>,
 }
 
@@ -161,6 +163,15 @@ pub fn docker_args(job: &Job, uid_gid: &str, schema: &str, role_prompt: &str) ->
     for (name, dir) in refs {
         args.extend(mount(dir, &format!("/refs/{name}"), "ro"));
     }
+    let model = job.model_override.unwrap_or(&a.model);
+    if let Some(dir) = job.box_socket.and_then(Path::parent) {
+        args.extend(mount(dir, "/run/dat", "ro"));
+        // The agent's own limits must not cut box calls short (spec §4.1). Codex has none to
+        // set: `dat-box` caps its calls below Codex's command limit instead.
+        let env: &[&str] = if crate::config::is_codex(model) { &["DAT_BOX_CAP=600"] }
+            else { &["BASH_DEFAULT_TIMEOUT_MS=600000", "BASH_MAX_TIMEOUT_MS=1800000"] };
+        for e in env { args.extend(["-e".into(), e.to_string()]); }
+    }
     if a.subagents {
         args.extend(["-e".into(), format!("CLAUDE_CODE_SUBAGENT_MODEL={}", job.model_override.unwrap_or(&a.model)),
             "-e".into(), "CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1".into()]);
@@ -168,7 +179,6 @@ pub fn docker_args(job: &Job, uid_gid: &str, schema: &str, role_prompt: &str) ->
     if job.mcp.is_some() {
         args.extend(["-e", "DAT_MCP_KEY", "-e", "NO_PROXY=dat-mcp", "-e", "no_proxy=dat-mcp"].map(String::from));
     }
-    let model = job.model_override.unwrap_or(&a.model);
     let role_prompt = if refs.is_empty() { role_prompt.to_string() } else { format!("{role_prompt}\n\n{}", refs_note(refs)) };
     if crate::config::is_codex(model) {
         // The container is the sandbox; tools and max_turns have no Codex equivalent, the
@@ -1169,7 +1179,7 @@ mod tests {
             model_override: None,
             proxy_key: "k1",
             refs: &[],
-            mcp: None,
+            box_socket: None, mcp: None,
         };
         docker_args(&job, "1000:1000", "{}", "role").join(" ")
     }
@@ -1256,6 +1266,28 @@ mod tests {
     }
 
     #[test]
+    fn docker_args_mount_box_socket() {
+        let token = ("T".to_string(), "v".to_string());
+        let job = |a, sock| Job { id: "j1", agent: a, worktree: Some(Path::new("/wt")), job_dir: Path::new("/d/jobs/j1"),
+            token: &token, model_override: None, proxy_key: "k1", refs: &[], box_socket: sock, mcp: None };
+        let a = agent("rw", &["tests"], &[]);
+        let sock = Path::new("/d/jobs/j1.box/box.sock");
+        let s = docker_args(&job(&a, Some(sock)), "1000:1000", "{}", "role").join(" ");
+        assert!(s.contains("-v /d/jobs/j1.box:/run/dat:ro"), "{s}");
+        assert!(s.contains("-e BASH_DEFAULT_TIMEOUT_MS=600000") && s.contains("-e BASH_MAX_TIMEOUT_MS=1800000"), "{s}");
+        assert!(!s.contains("DAT_BOX_CAP"), "{s}");
+        let without = docker_args(&job(&a, None), "1000:1000", "{}", "role").join(" ");
+        for no in ["/run/dat", "BASH_", "DAT_BOX_CAP"] { assert!(!without.contains(no), "{no}: {without}"); }
+        // Codex has no BASH_* limits: the client caps its calls instead.
+        let mut a = agent("rw", &[], &[]);
+        a.model = "gpt-6.1-sol".into();
+        let s = docker_args(&job(&a, Some(sock)), "1000:1000", "{}", "role").join(" ");
+        assert!(s.contains("-v /d/jobs/j1.box:/run/dat:ro") && s.contains("-e DAT_BOX_CAP=600") && !s.contains("BASH_"), "{s}");
+        let i = s.find("--entrypoint").unwrap();
+        assert!(s.find("DAT_BOX_CAP").unwrap() < i && s.find("/run/dat").unwrap() < i, "before the image: {s}");
+    }
+
+    #[test]
     fn codex_models_run_codex_exec() {
         let mut a = agent("ro", &[], &[]);
         a.model = "gpt-6.1-sol".into();
@@ -1318,7 +1350,7 @@ mod tests {
         let refs = [("ui".to_string(), PathBuf::from("/src/ui.git"))];
         let token = ("T".to_string(), "v".to_string());
         let job = |a| Job { id: "j1", agent: a, worktree: Some(Path::new("/wt")), job_dir: Path::new("/d/jobs/j1"),
-            token: &token, model_override: None, proxy_key: "k1", refs: &refs, mcp: None };
+            token: &token, model_override: None, proxy_key: "k1", refs: &refs, box_socket: None, mcp: None };
         let a = agent("rw", &[], &[]);
         let s = docker_args(&job(&a), "1000:1000", "{}", "role").join(" ");
         assert!(s.contains("-v /src/ui.git:/refs/ui:ro") && s.contains("/refs/<repo> for: ui."));
@@ -1482,7 +1514,7 @@ exit 0
         let a = agent("rw", &["ro"], &[]);
         let token = ("CLAUDE_CODE_OAUTH_TOKEN".to_string(), "v".to_string());
         let job = Job { id: "t5-freeze-j1", agent: &a, worktree: Some(wt), job_dir,
-            token: &token, model_override: None, proxy_key: "k1", refs: &[], mcp: None };
+            token: &token, model_override: None, proxy_key: "k1", refs: &[], box_socket: None, mcp: None };
         run_with_docker(docker, limits, &job, "{}", "p", |_, _| {}).await
     }
 
@@ -1686,7 +1718,7 @@ exit 0
         for var in ["LD_PRELOAD", "PATH", ""] {
             let token = (var.to_string(), "v".to_string());
             let job = Job { id: "j1", agent: &a, worktree: None, job_dir: Path::new("/nonexistent/data/jobs/j1"),
-                token: &token, model_override: None, proxy_key: "k1", refs: &[], mcp: None };
+                token: &token, model_override: None, proxy_key: "k1", refs: &[], box_socket: None, mcp: None };
             let e = run_with(&job, "{}", "p", |_, _| {}).await.unwrap_err();
             assert!(e.to_string().contains("token variable"), "{var}: {e}");
         }
@@ -1696,7 +1728,7 @@ exit 0
     fn containers_carry_their_root() {
         let a = agent("rw", &[], &[]);
         let job = Job { id: "j1", agent: &a, worktree: None, job_dir: Path::new("/r/data/jobs/j1"),
-            token: &("T".to_string(), "v".to_string()), model_override: None, proxy_key: "k1", refs: &[], mcp: None };
+            token: &("T".to_string(), "v".to_string()), model_override: None, proxy_key: "k1", refs: &[], box_socket: None, mcp: None };
         assert!(docker_args(&job, "1000:1000", "{}", "role").join(" ").contains("--label dat.root=/r "));
     }
 
@@ -1730,7 +1762,7 @@ exit 0
         let dir = std::path::PathBuf::from("/tmp/j");
         let mcp = McpJob { key: "secret-key-1".into(), servers: vec!["loki".into()] };
         let job = Job { id: "j", agent: &a, worktree: None, job_dir: &dir, token: &token,
-            model_override: None, proxy_key: "k1", refs: &[], mcp: Some(&mcp) };
+            model_override: None, proxy_key: "k1", refs: &[], box_socket: None, mcp: Some(&mcp) };
         let args = docker_args(&job, "1:1", "{}", "p");
         let s = args.join(" ");
         assert!(!s.contains("secret-key-1"));

@@ -15,6 +15,8 @@ mod profile;
 mod review;
 mod tracker;
 mod vcs;
+mod redact;
+mod boxshell;
 mod runner;
 mod stack;
 mod worker;
@@ -783,6 +785,7 @@ async fn main() -> Result<()> {
                     model_override: model.as_deref(),
                     proxy_key: &runner::random_key()?,
                     refs: &[],
+                    box_socket: None,
                     mcp: mcp_job.as_ref(),
                 };
                 let out = runner::run(&job, |sig| pool::apply(&mut state, sig, db::now())).await?;

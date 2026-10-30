@@ -8,6 +8,7 @@ use crate::vcs::{Ci, Pr, Vcs};
 use crate::executor::{Executor, FetchSpec, GateKind, GateSpec, JobSpec, LocalExecutor, ShippedFile, SyncSpec, WorktreeSpec, DEFAULT_HISTORY_DEPTH, REFS_DEPTH};
 use crate::gates::GateResult;
 use crate::{db, git, pool, profile, runner};
+use crate::boxshell::ShellSpec;
 use anyhow::{bail, Context, Result};
 use dat_core::model::IssueState;
 use dat_core::stream::{ErrorKind, Signal};
@@ -123,6 +124,8 @@ pub struct RemoteOp {
     /// `input_digest` of the call's input: a settled outcome stands in only for the same call
     /// (a reviewer's later round has other input). `None` in ops saved before it existed.
     pub input: Option<String>,
+    /// The `readonly_base` taken when the op started: a resumed op puts back to it.
+    pub readonly_base: Option<String>,
 }
 
 /// A stable digest of an agent call's input (FNV-1a of its JSON). Gate output is left out: a
@@ -497,6 +500,7 @@ impl App {
         }
         let exec = self.executor(ctx)?;
         let remote = exec.worker().is_some();
+        let (shell, stack_note) = self.box_shell(key, ctx, &mut agent, remote)?;
         let wt = ctx.worktree.clone();
         // A worker gets /refs as its own shallow copies, synced here and named; this machine's
         // paths mean nothing there, and the daemon refuses them (spec §11a).
@@ -543,12 +547,20 @@ impl App {
         let mcp_tools = self.mcp_prepare(&agent, &job_id, &mut input).await?;
         // This machine's copy of input.json and the transcript (the app reads them here).
         runner::job_dir(&self.root, &job_id, &input)?;
-        let (prompt, schema) = runner::load_prompt(&agent)?;
+        let (mut prompt, schema) = runner::load_prompt(&agent)?;
+        if !stack_note.is_empty() { prompt = format!("{prompt}\n\n{stack_note}"); }
 
         let mut transient_left: u64 = 3;
         for _ in 0..=self.creds.len() + transient_left as usize {
             let checkpoint = match (&wt, writes) {
                 (Some(w), true) => Some(exec.head(w).await?),
+                _ => None,
+            };
+            // What `put_back_readonly` puts the role's read-only paths back to. A resumed op's job
+            // ran already: the base it took when it started (a snapshot now would hold its work).
+            let readonly_base = match (kept_readonly_base(settled.as_ref().map(|(r, _)| r), &agent.workspace), &wt, &checkpoint) {
+                (Some(kept), _, _) => kept,
+                (None, Some(w), Some(sha)) => self.readonly_base(key, ctx, &*exec, w, sha, &agent.workspace).await?,
                 _ => None,
             };
             // `recorded`: a crash came after this op's `job_finished` but before the run forgot
@@ -587,7 +599,7 @@ impl App {
                     let spec = JobSpec {
                         id: job_id.clone(), agent: agent.clone(), prompt: prompt.clone(), schema: schema.clone(),
                         input: input.clone(), worktree: wt.clone(), token: cred.token(&self.root)?,
-                        proxy_key: runner::random_key()?, refs: refs.clone(), ref_names: ref_names.clone(),
+                        proxy_key: runner::random_key()?, refs: refs.clone(), ref_names: ref_names.clone(), shell: shell.clone(),
                         mcp: match &mcp_tools {
                             Some(tools) => Some(crate::mcp::grant_for(&self.root, &job_id, &agent, tools)?),
                             None => None,
@@ -598,10 +610,10 @@ impl App {
                         // Saved first: a restarted serve follows this op instead of starting over.
                         // At most one op per run (and so per job) is ever live.
                         ctx.remote_op = Some(RemoteOp { op: op.clone(), job: job_id.clone(), role: role.into(), credential: cred_id.clone(), outcome: None,
-                            input: Some(digest.clone()) });
+                            input: Some(digest.clone()), readonly_base: readonly_base.clone() });
                         self.save_ctx(key, ctx)?;
                     }
-                    let out = exec.agent_job(spec, &op, &mut |_: &str, sig: &Signal| pool::apply(&mut state, sig, db::now())).await;
+                    let out = exec.agent_job(spec, &op, &mut |_: &str, sig: &Signal| pool::apply(&mut state, sig, db::now()), self.box_sink(key)).await;
                     drop(reservation);
                     (cred_id, state, remote.then_some(op), false, out)
                 }
@@ -653,6 +665,9 @@ impl App {
             // Every arm below runs host git on the worktree (commit_all or reset_to).
             if wt.is_some() && writes {
                 self.sweep_box(key, ctx).await?;
+            }
+            if let (Some(w), Some(base)) = (&wt, &readonly_base) {
+                self.put_back_readonly(key, &*exec, w, base, role, &agent.workspace).await?;
             }
             match (&out.error, out.output) {
                 (Some(ErrorKind::Quota | ErrorKind::Auth), _) => {
@@ -1227,6 +1242,31 @@ impl App {
         Ok(r)
     }
 
+    /// The job's box shell (spec §4.2) and its stack note (§7, empty for a repo without `stack:`
+    /// or a role without a workspace). A job with a shell gets at least 45 min: box creation
+    /// runs inside its first call. A worker job's shell runs on the worker (`remote`), whose
+    /// compose services are read from the laptop's checkout.
+    pub(crate) fn box_shell(&self, key: &str, ctx: &Ctx, agent: &mut Agent, remote: bool) -> Result<(Option<ShellSpec>, String)> {
+        let Ok(repo) = self.repo(ctx) else { return Ok((None, String::new())) };
+        if repo.stack.is_none() || agent.workspace.mode == "none" { return Ok((None, String::new())); }
+        let state = self.db(|c| Ok(c.query_row("SELECT state FROM issues WHERE key = ?1", [key], |r| r.get::<_, String>(0)).optional()?))?;
+        let allowed = state.is_some_and(|s| parse_state(&s).is_ok_and(|s| crate::boxshell::shell_allowed(repo, agent, s)));
+        let shell = match allowed {
+            true => Some(ShellSpec {
+                gate: self.gate_spec(key, ctx)?,
+                readonly: agent.workspace.readonly.clone(),
+                whole_ro: agent.workspace.mode == "ro",
+                writable: agent.workspace.writable.clone(),
+            }),
+            false => None,
+        };
+        if shell.is_some() { agent.timeout_secs = agent.timeout_secs.max(2700); }
+        let services_in = match remote { true => repo.source_path(), false => shell.as_ref().map(|s| s.gate.wt.clone()) };
+        let services = services_in.filter(|_| shell.is_some()).and_then(|wt| crate::boxshell::compose_services(&wt, repo));
+        let note = crate::boxshell::stack_note(repo, services.as_deref(), shell.is_some(), crate::config::is_codex(&agent.model));
+        Ok((shell, note))
+    }
+
     /// Gate inputs for this run; the executor adds its root, box limits and sink. A worker has
     /// no checkout: there `files:` are resolved here and shipped (spec §6.1), and the laptop's
     /// `source` path stays here.
@@ -1235,7 +1275,7 @@ impl App {
         let files = match (&ctx.worker, &repo.stack) {
             (Some(_), Some(st)) if !st.files.is_empty() => {
                 let source = repo.source_path().context("`files:` need the repository's `source` checkout")?;
-                crate::stack::resolve_source_files(&source, &st.files)?.into_iter()
+                crate::stack::resolve_source_files(&source, st)?.into_iter()
                     // The mode shipped is `read_for_shipping`'s, which reads each file once.
                     .map(|(src, rel)| Ok(ShippedFile { size: std::fs::metadata(&src)?.len(), mode: 0, rel, src }))
                     .collect::<Result<Vec<_>>>()?
@@ -1258,10 +1298,40 @@ impl App {
     }
 
     fn box_sink(&self, key: &str) -> crate::stack::Sink {
-        let (root, k) = (self.root.clone(), key.to_string());
-        Arc::new(move |kind, data| {
-            if let Ok(c) = db::open(&root.join("data/state.db")) { let _ = db::event(&c, Some(&k), None, kind, &data); }
-        })
+        crate::executor::event_sink(&self.root, key)
+    }
+
+    /// What a job's read-only paths go back to (`put_back_readonly`); `None` outside
+    /// `agent_shell` repos or for a role without read-only paths. A role with a `readonly` list:
+    /// its checkpoint (`sha`), HEAD, so what a gate's service wrote there before the job is put
+    /// back too. A `mode: ro` role (the whole tree but `writable`): the worktree at job start,
+    /// as uncommitted changes from before the job there are the run's own (a lockfile setup
+    /// wrote) and must reach the commit. The box is swept first: `add -A` can't read a
+    /// root-owned file a stack service left since the last gate.
+    async fn readonly_base(&self, key: &str, ctx: &Ctx, exec: &dyn Executor, wt: &Path, sha: &str, ws: &crate::config::Workspace) -> Result<Option<String>> {
+        if !self.repo(ctx).is_ok_and(|r| r.stack.as_ref().is_some_and(|s| s.agent_shell)) || readonly_specs(ws).is_empty() { return Ok(None); }
+        Ok(Some(match ws.mode.as_str() {
+            "ro" => {
+                exec.sweep(key, self.box_sink(key)).await?;
+                exec.snapshot_tree(wt).await?
+            }
+            _ => sha.to_string(),
+        }))
+    }
+
+    /// `agent_shell` repos (spec §4.2): the role's read-only paths can't have changed in its own
+    /// job (its container can't write them, and the box shell puts them back), so a change there
+    /// is something else's: a stack service the last gate started, or code the gates ran. It is
+    /// put back (to `readonly_base`) before the job's work is committed, not committed with it:
+    /// failing the job instead would throw its work away for something it didn't do.
+    async fn put_back_readonly(&self, key: &str, exec: &dyn Executor, wt: &Path, base: &str, role: &str,
+        ws: &crate::config::Workspace) -> Result<()> {
+        let back = exec.put_back(wt, base, &readonly_specs(ws)).await?;
+        if back > 0 {
+            // Only the count: a name may hold a mounted value.
+            self.event(key, "readonly_put_back", json!({"role": role, "count": back}))?;
+        }
+        Ok(())
     }
 
     /// Box repos: a running stack may have created root-owned files since the last gate, which
@@ -1305,7 +1375,7 @@ impl App {
     async fn settle_op(&self, key: &str, ctx: &mut Ctx, exec: &dyn Executor) -> Result<()> {
         let Some(r) = ctx.remote_op.clone().filter(|r| r.outcome.is_none()) else { return Ok(()) };
         let mut cred = self.db(|c| db::cred_state(c, &r.credential))?;
-        let out = exec.resume_job(&r.op, &r.job, &mut |_: &str, sig: &Signal| pool::apply(&mut cred, sig, db::now())).await;
+        let out = exec.resume_job(&r.op, &r.job, &mut |_: &str, sig: &Signal| pool::apply(&mut cred, sig, db::now()), self.box_sink(key)).await;
         match out {
             Ok(o) => {
                 self.db(|c| db::save_cred_state(c, &cred))?;
@@ -1889,9 +1959,34 @@ impl App {
         }
     }
 
+    /// A box shell that never closed (dat died under its job) may have left writers in its
+    /// box: stopped before `recover` resets the worktree, so they can't write it again.
+    /// Best effort: a failure is logged, and the run's next box shell stops the box first.
+    async fn stop_crashed_shells(&self) {
+        let rows: Result<Vec<(String, String)>> = self.db(|c| {
+            let mut s = c.prepare("SELECT key, ctx FROM issues WHERE state != 'DONE'")?;
+            let rows = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        });
+        let rows = match rows {
+            Ok(r) => r,
+            Err(e) => return eprintln!("stopping crashed box shells: {e:#}"),
+        };
+        for (key, ctx) in rows {
+            let Ok(ctx) = serde_json::from_str::<Ctx>(&ctx) else { continue };
+            // A worker's: its daemon does this when it restarts.
+            let (None, Some(wt)) = (&ctx.worker, &ctx.worktree) else { continue };
+            if let Err(e) = crate::boxshell::stop_after_crash(&self.root, &key, wt).await {
+                eprintln!("stopping the box a crashed box shell of {key} left: {e:#}");
+            }
+        }
+    }
+
     /// After a crash/kill: jobs that were running are gone, their partial work
     /// too (HEAD is always the last finished job, §8.3). States re-run.
     fn recover(&self) -> Result<()> {
+        // Their box shells' socket dirs and guard stores too.
+        crate::boxshell::reap_leftovers(&self.root);
         // Only this root's: a loopback worker on the same Docker runs its own. Unlabelled ones
         // predate the labels, when there was one root.
         let format = format!("{{{{.ID}}}}\t{}", crate::runner::PS_ROOT_COLUMNS);
@@ -1976,6 +2071,7 @@ impl App {
         self.thaw_stranded_boxes().await;
         if self.profile.features().coding || self.profile.features().reviews {
             self.sweep_surviving_boxes().await;
+            self.stop_crashed_shells().await;
             self.recover()?;
         }
         tokio::spawn(self.clone().reap_boxes());
@@ -2034,6 +2130,22 @@ impl App {
     }
 }
 
+/// The read-only base of resumed op `r` when it can't be taken again: a `mode: ro` role's is a
+/// snapshot of the worktree when the op started, which now holds the job's work. `None`: take it now.
+fn kept_readonly_base(r: Option<&RemoteOp>, ws: &crate::config::Workspace) -> Option<Option<String>> {
+    r.filter(|_| ws.mode == "ro").map(|r| r.readonly_base.clone())
+}
+
+/// A role's read-only paths as pathspecs: the whole tree but `writable` for `mode: ro`, else
+/// `readonly`.
+fn readonly_specs(ws: &crate::config::Workspace) -> Vec<String> {
+    match ws.mode.as_str() {
+        "ro" => std::iter::once(":/".to_string()).chain(ws.writable.iter().map(|w| format!(":(exclude){}", w.trim_end_matches('/')))).collect(),
+        "rw" => ws.readonly.iter().map(|p| p.trim_end_matches('/').to_string()).collect(),
+        _ => vec![],
+    }
+}
+
 /// `docker ps` lines `<id>\t<root id>\t<root path>` of `dat.job` containers: those a restarted
 /// `root` removes. Another root's stay; unlabelled ones go (they predate the labels).
 fn jobs_to_recover(root: &std::path::Path, ps: &str) -> Vec<String> {
@@ -2055,6 +2167,78 @@ mod tests {
         let b = super::input_digest(&json!({"chunk": 1, "brief": "b", "failing": "t1 failed in 2.9s"}));
         assert_eq!(a, b, "a restarted step's re-run gates still find the kept outcome");
         assert_ne!(a, super::input_digest(&json!({"chunk": 2, "brief": "b", "failing": ""})));
+    }
+
+    /// Records the executor calls `readonly_base` makes; the rest is `FakeExecutor`'s.
+    struct Recording(Mutex<Vec<String>>);
+
+    impl Executor for Recording {
+        fn worker(&self) -> Option<&str> { None }
+        fn sync_code<'a>(&'a self, s: &'a SyncSpec) -> crate::executor::BoxFut<'a, ()> { crate::worker::testing::FakeExecutor.sync_code(s) }
+        fn fetch_commits<'a>(&'a self, s: &'a FetchSpec) -> crate::executor::BoxFut<'a, Option<String>> { crate::worker::testing::FakeExecutor.fetch_commits(s) }
+        fn prepare_worktree<'a>(&'a self, s: &'a WorktreeSpec) -> crate::executor::BoxFut<'a, PathBuf> { crate::worker::testing::FakeExecutor.prepare_worktree(s) }
+        fn restart<'a>(&'a self, w: &'a Path, b: &'a str, s: &'a str) -> crate::executor::BoxFut<'a, ()> { crate::worker::testing::FakeExecutor.restart(w, b, s) }
+        fn forget<'a>(&'a self, k: &'a str) -> crate::executor::BoxFut<'a, ()> { crate::worker::testing::FakeExecutor.forget(k) }
+        fn agent_job<'a>(&'a self, s: JobSpec, o: &'a str, l: crate::executor::LineSink<'a>, k: crate::stack::Sink) -> crate::executor::BoxFut<'a, crate::runner::Outcome> {
+            crate::worker::testing::FakeExecutor.agent_job(s, o, l, k)
+        }
+        fn resume_job<'a>(&'a self, o: &'a str, j: &'a str, l: crate::executor::LineSink<'a>, k: crate::stack::Sink) -> crate::executor::BoxFut<'a, crate::runner::Outcome> {
+            crate::worker::testing::FakeExecutor.resume_job(o, j, l, k)
+        }
+        fn cancel<'a>(&'a self, o: &'a str) -> crate::executor::BoxFut<'a, ()> { crate::worker::testing::FakeExecutor.cancel(o) }
+        fn gate<'a>(&'a self, s: &'a GateSpec, g: GateKind, k: crate::stack::Sink) -> crate::executor::BoxFut<'a, Vec<GateResult>> { crate::worker::testing::FakeExecutor.gate(s, g, k) }
+        fn git<'a>(&'a self, w: &'a Path, op: crate::executor::GitOp) -> crate::executor::BoxFut<'a, crate::executor::GitOut> {
+            self.0.lock().unwrap().push(format!("git {op:?}"));
+            crate::worker::testing::FakeExecutor.git(w, op)
+        }
+        fn sweep<'a>(&'a self, k: &'a str, s: crate::stack::Sink) -> crate::executor::BoxFut<'a, ()> {
+            self.0.lock().unwrap().push(format!("sweep {k}"));
+            crate::worker::testing::FakeExecutor.sweep(k, s)
+        }
+        fn teardown<'a>(&'a self, k: &'a str) -> crate::executor::BoxFut<'a, ()> { crate::worker::testing::FakeExecutor.teardown(k) }
+        fn reap<'a>(&'a self, k: Vec<String>) -> crate::executor::BoxFut<'a, crate::executor::Reaped> { crate::worker::testing::FakeExecutor.reap(k) }
+    }
+
+    /// Grill round 4: a stack service may have left a root-owned file since the last gate,
+    /// which `git add -A` can't read: the box is swept before the job-start snapshot.
+    #[tokio::test]
+    async fn the_job_start_snapshot_comes_after_a_sweep() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "{}\n", "shell:\n  vcs: local\n  stack: {compose: c.yml, service: app, agent_shell: true}\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        let ctx = Ctx { repo: Some("shell".into()), worktree: Some(tmp.path().join("wt")), ..Default::default() };
+        let ws = crate::config::Workspace { mode: "ro".into(), writable: vec!["tests/qa".into()], ..Default::default() };
+        let exec = Recording(Mutex::new(vec![]));
+        let base = app.readonly_base("S-1", &ctx, &exec, &tmp.path().join("wt"), "f00d", &ws).await.unwrap();
+        assert_eq!(base.as_deref(), Some("7ree"));
+        assert_eq!(*exec.0.lock().unwrap(), ["sweep S-1", "git SnapshotTree"]);
+    }
+
+    /// Grill round 4 (Codex R3-N1): a resumed op of a `mode: ro` role puts back to the base it
+    /// took when it started (saved with the op), never to a snapshot taken after its job ran.
+    #[test]
+    fn a_resumed_op_keeps_its_readonly_base() {
+        let ws = |mode: &str| crate::config::Workspace { mode: mode.into(), ..Default::default() };
+        let r = RemoteOp { op: "o".into(), readonly_base: Some("7ree".into()), ..Default::default() };
+        assert_eq!(kept_readonly_base(Some(&r), &ws("ro")), Some(Some("7ree".into())));
+        assert_eq!(kept_readonly_base(None, &ws("ro")), None, "a new job takes it now");
+        assert_eq!(kept_readonly_base(Some(&r), &ws("rw")), None, "a checkpoint can be taken again");
+        // Saved before the field existed: no base, so no put-back, rather than a wrong one.
+        let old: RemoteOp = serde_json::from_str(r#"{"op":"o","job":"j","role":"qa","credential":"c","outcome":null}"#).unwrap();
+        assert_eq!(kept_readonly_base(Some(&old), &ws("ro")), Some(None));
+        let saved: RemoteOp = serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
+        assert_eq!(saved.readonly_base.as_deref(), Some("7ree"), "it is saved with the op");
+    }
+
+    #[test]
+    fn readonly_specs_per_mode() {
+        let ws = |mode: &str, ro: &[&str], w: &[&str]| crate::config::Workspace { mode: mode.into(),
+            readonly: ro.iter().map(|s| s.to_string()).collect(), writable: w.iter().map(|s| s.to_string()).collect(), ..Default::default() };
+        assert_eq!(super::readonly_specs(&ws("rw", &["tests/"], &[])), ["tests"]);
+        assert_eq!(super::readonly_specs(&ws("ro", &[], &["tests/qa/"])), [":/", ":(exclude)tests/qa"]);
+        assert!(super::readonly_specs(&ws("rw", &[], &[])).is_empty());
+        assert!(super::readonly_specs(&ws("none", &["x"], &[])).is_empty());
     }
 
     #[test]
@@ -2095,6 +2279,71 @@ mod tests {
             model_override: None, conn: Mutex::new(conn), running: Default::default(), sem: tokio::sync::Semaphore::new(1),
             active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(), root: root.into(),
         }
+    }
+
+    #[test]
+    fn flow_raises_timeout_for_shell_jobs() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "{}\n", "shell:\n  vcs: local\n  commands: {test: vendor/bin/codecept run}\n  \
+            stack: {compose: c.yml, service: app, agent_shell: true}\nplain: {vcs: local, stack: {compose: c.yml, service: app}}\nbare: {vcs: local}\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let issue: Issue = serde_json::from_str(r#"{"key":"S-1","summary":"test"}"#).unwrap();
+        enqueue(&conn, &issue, "test").unwrap();
+        let set_state = |c: &Connection, s: IssueState| c.execute("UPDATE issues SET state=?1 WHERE key='S-1'", [state_str(s)]).unwrap();
+        set_state(&conn, IssueState::Chunks);
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        let wt = tmp.path().join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join("c.yml"), "services:\n  app: {image: php}\n  db: {image: mariadb}\n").unwrap();
+        let ctx = |repo: &str| Ctx { repo: Some(repo.into()), worktree: Some(wt.clone()), ..Default::default() };
+        let agent = |mode: &str, readonly: &[&str], writable: &[&str]| Agent {
+            subagents: false, role: "r".into(), image: "i".into(), model: "sonnet".into(), prompt: "p.md".into(),
+            tools: vec!["Read".into(), "Bash".into()],
+            workspace: crate::config::Workspace { mode: mode.into(), readonly: readonly.iter().map(|s| s.to_string()).collect(),
+                writable: writable.iter().map(|s| s.to_string()).collect() },
+            egress: vec!["api.anthropic.com".into()], timeout_secs: 1200, max_turns: 10, output_schema: "s.json".into(),
+            mcp: vec![], prefetch: None, mcp_max_calls: 30,
+        };
+
+        let mut a = agent("rw", &["tests"], &[]);
+        let (spec, note) = app.box_shell("S-1", &ctx("shell"), &mut a, false).unwrap();
+        let spec = spec.expect("an implementer in Chunks of an agent_shell repo");
+        assert_eq!(a.timeout_secs, 2700);
+        assert_eq!((spec.readonly, spec.whole_ro, spec.writable), (vec!["tests".to_string()], false, vec![]));
+        assert_eq!((spec.gate.key.as_str(), spec.gate.wt.as_path()), ("S-1", wt.as_path()));
+        assert!(note.contains("dat-box") && note.contains("codecept") && note.contains("services: app, db"), "{note}");
+        // A longer timeout stays.
+        let mut a = agent("rw", &[], &[]);
+        a.timeout_secs = 4000;
+        app.box_shell("S-1", &ctx("shell"), &mut a, false).unwrap();
+        assert_eq!(a.timeout_secs, 4000);
+        // qa: the whole tree, apart from what it may write.
+        let mut a = agent("ro", &[], &["tests/qa"]);
+        let spec = app.box_shell("S-1", &ctx("shell"), &mut a, false).unwrap().0.unwrap();
+        assert_eq!((spec.whole_ro, spec.writable), (true, vec!["tests/qa".to_string()]));
+
+        let unchanged = |repo: &str, remote: bool| {
+            let mut a = agent("rw", &["tests"], &[]);
+            let (spec, note) = app.box_shell("S-1", &ctx(repo), &mut a, remote).unwrap();
+            assert!(spec.is_none() && a.timeout_secs == 1200, "{repo} remote={remote}");
+            note
+        };
+        let note = unchanged("plain", false);
+        assert!(note.contains("gate_failure") && !note.contains("dat-box"), "{note}");
+        assert_eq!(unchanged("bare", false), "");
+        // Worker jobs get one too (the daemon serves it), without the laptop's checkout.
+        let mut a = agent("rw", &["tests"], &[]);
+        let on_worker = Ctx { worker: Some("desk".into()), ..ctx("shell") };
+        let (spec, note) = app.box_shell("S-1", &on_worker, &mut a, true).unwrap();
+        let spec = spec.expect("a worker job of an agent_shell repo");
+        assert!(a.timeout_secs == 2700 && note.contains("dat-box"), "{note}");
+        assert!(spec.gate.repo.source.is_none() && spec.gate.files.is_empty());
+        // No box in this state.
+        app.db(|c| { set_state(c, IssueState::ReviewLoop); Ok(()) }).unwrap();
+        assert!(!unchanged("shell", false).contains("dat-box"));
+        // A role without a workspace gets no note.
+        let mut a = agent("none", &[], &[]);
+        assert_eq!(app.box_shell("S-1", &ctx("plain"), &mut a, false).unwrap().1, "");
     }
 
     #[test]
@@ -2634,7 +2883,7 @@ mod tests {
         // As if the serve died after `job_finished`, before the run forgot the op: ctx still
         // names it, and its stored result is still there.
         ctx.remote_op = Some(RemoteOp { op: op.clone(), job: job.clone(), role: "lead".into(), credential: "c1".into(), outcome: None,
-            input: Some(input_digest(&input)) });
+            input: Some(input_digest(&input)), readonly_base: None });
         app.save_ctx("W-1", &ctx).unwrap();
         let stored = crate::runner::Outcome { output: Some(json!({"status": "done", "summary": "scripted"})), ..Default::default() };
         std::fs::write(w.laptop.path().join("data/workers/ops").join(format!("{op}.seq")),
@@ -2901,5 +3150,25 @@ mod tests {
         assert_eq!(spec.files.iter().map(|f| (f.rel.as_str(), f.size)).collect::<Vec<_>>(), [(".env.local", 12)]);
         let sent = serde_json::to_string(&spec).unwrap();
         assert!(!sent.contains("sekrit") && !sent.contains(&src.display().to_string()), "{sent}");
+    }
+
+    #[test]
+    fn worker_gates_ship_the_from_file_not_the_checkout_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        crate::worker::testing::repo_with_commits(&src, 1);
+        std::fs::write(src.join(".gitignore"), ".env.local\n").unwrap();
+        std::fs::write(src.join(".env.local"), "TOKEN=sekrit-checkout").unwrap();
+        let from = tmp.path().join("box.env");
+        std::fs::write(&from, "T=scoped").unwrap();
+        std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o600)).unwrap();
+        profile::test_bundle(tmp.path(), "workers:\n  w: {root: /unused, command: ['true']}\n",
+            &format!("aym: {{vcs: local, source: '{}', base: master, stack: {{dockerfile: Dockerfile, files: [{{path: .env.local, from: '{}'}}]}}}}\n", src.display(), from.display()));
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        let ctx = Ctx { repo: Some("aym".into()), worktree: Some(tmp.path().join("wt")), worker: Some("w".into()), ..Default::default() };
+        let spec = app.gate_spec("A-1", &ctx).unwrap();
+        assert_eq!(spec.files.iter().map(|f| (f.rel.as_str(), f.size)).collect::<Vec<_>>(), [(".env.local", 8)]);
     }
 }

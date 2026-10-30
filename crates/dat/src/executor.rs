@@ -49,6 +49,10 @@ pub struct JobSpec {
     /// worker mounts its own copies of them. Empty on this machine, which uses `refs`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ref_names: Vec<String>,
+    /// The job's box shell (`agent_shell` repos, `boxshell::shell_allowed`): the executor serves
+    /// it on a per-job socket for the job's lifetime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<crate::boxshell::ShellSpec>,
     /// This machine only: the MCP gateway and its grants never leave it, so a job with MCP
     /// refuses a worker run and a worker never sees the key.
     #[serde(skip)]
@@ -102,6 +106,10 @@ pub enum GitOp {
     ResetTo { sha: String },
     Squash { base: String, message: String },
     Rebase { from: String, onto: String },
+    /// `git::snapshot_tree`: the worktree as a tree object.
+    SnapshotTree,
+    /// `git::put_back`: how many, as text (never the names: op results are stored).
+    PutBack { base: String, paths: Vec<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -192,10 +200,10 @@ pub trait Executor: Send + Sync {
     /// Box teardown plus worktree removal (Plan 3's migration cleans an old worker with it).
     fn forget<'a>(&'a self, key: &'a str) -> BoxFut<'a, ()>;
     /// Runs one agent job. `op` is the caller's id for it: a worker resumes the same op after
-    /// a reconnect or a laptop restart.
-    fn agent_job<'a>(&'a self, spec: JobSpec, op: &'a str, on_line: LineSink<'a>) -> BoxFut<'a, Outcome>;
+    /// a reconnect or a laptop restart. Its box shell's events (`spec.shell`) go to `sink`.
+    fn agent_job<'a>(&'a self, spec: JobSpec, op: &'a str, on_line: LineSink<'a>, sink: stack::Sink) -> BoxFut<'a, Outcome>;
     /// Follows agent op `op` (job `job`), started before a `dat serve` restart, to its outcome.
-    fn resume_job<'a>(&'a self, op: &'a str, job: &'a str, on_line: LineSink<'a>) -> BoxFut<'a, Outcome>;
+    fn resume_job<'a>(&'a self, op: &'a str, job: &'a str, on_line: LineSink<'a>, sink: stack::Sink) -> BoxFut<'a, Outcome>;
     /// The caller has stored agent op `op`'s outcome: the executor may forget it. Until then a
     /// `resume_job` returns the same outcome again. No-op here.
     fn ack(&self, _op: &str) -> Result<()> {
@@ -228,6 +236,17 @@ impl<'e> dyn Executor + 'e {
         }
     }
 
+    /// `git::snapshot_tree`: the worktree as a tree object; its id.
+    pub async fn snapshot_tree(&self, wt: &Path) -> Result<String> {
+        self.git(wt, GitOp::SnapshotTree).await?.text()
+    }
+
+    /// `git::put_back`: paths under `paths` back to tree-ish `base`; how many.
+    pub async fn put_back(&self, wt: &Path, base: &str, paths: &[String]) -> Result<usize> {
+        let t = self.git(wt, GitOp::PutBack { base: base.into(), paths: paths.to_vec() }).await?.text()?;
+        Ok(if t.is_empty() { 0 } else { t.trim().parse()? })
+    }
+
     pub async fn reset_to(&self, wt: &Path, sha: &str) -> Result<()> {
         self.git(wt, GitOp::ResetTo { sha: sha.into() }).await?.done()
     }
@@ -241,6 +260,104 @@ impl<'e> dyn Executor + 'e {
     pub async fn squash(&self, wt: &Path, base: &str, message: &str) -> Result<()> {
         self.git(wt, GitOp::Squash { base: base.into(), message: message.into() }).await?.done()
     }
+}
+
+/// Longest unix socket path `bind` takes (`sun_path` is 108 bytes with its NUL).
+pub const MAX_SOCKET_PATH: usize = 107;
+
+/// A new private (0700) directory for job `job_id`'s box shell socket `box.sock`:
+/// `<root>/data/jobs/<job_id>.box`, or `<root>/data/b/<random>` when that socket path would be
+/// over `MAX_SOCKET_PATH`; an error when both are.
+pub fn box_socket_dir(root: &Path, job_id: &str) -> Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let fits = |d: &Path| d.join("box.sock").as_os_str().len() <= MAX_SOCKET_PATH;
+    let mut dir = root.join("data/jobs").join(format!("{job_id}.box"));
+    if !fits(&dir) {
+        dir = root.join("data/b").join(&runner::random_key()?[..8]);
+        ensure!(fits(&dir), "the box shell socket path {} is too long for a unix socket (at most {MAX_SOCKET_PATH} bytes): \
+            use a shorter dat root (--root)", dir.join("box.sock").display());
+    }
+    std::fs::create_dir_all(dir.parent().expect("under root"))?;
+    // A leftover from a crashed job is replaced.
+    if dir.exists() { std::fs::remove_dir_all(&dir)?; }
+    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    Ok(dir)
+}
+
+/// Box events of run `key` into this root's event log (a gate's or a box shell's sink).
+pub fn event_sink(root: &Path, key: &str) -> stack::Sink {
+    let (root, k) = (root.to_path_buf(), key.to_string());
+    std::sync::Arc::new(move |kind, data| {
+        if let Ok(c) = crate::db::open(&root.join("data/state.db")) { let _ = crate::db::event(&c, Some(&k), None, kind, &data); }
+    })
+}
+
+/// A job's box shell: its gateway, on a socket in a private directory that goes with it.
+pub struct BoxShell {
+    gw: Option<crate::boxshell::Gateway>,
+    dir: PathBuf,
+}
+
+impl BoxShell {
+    pub fn sock(&self) -> &Path {
+        self.gw.as_ref().expect("open until closed").sock()
+    }
+
+    /// `Gateway::shutdown`, then the directory goes.
+    pub async fn close(mut self) -> Result<crate::boxshell::Closed> {
+        let closed = self.gw.take().expect("closed once").shutdown().await;
+        let _ = std::fs::remove_dir_all(&self.dir);
+        closed
+    }
+}
+
+impl Drop for BoxShell {
+    fn drop(&mut self) {
+        // A cancelled job: the gateway closes itself in the background.
+        drop(self.gw.take());
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Closes a job's box shell once its agent is done: `out`, unless the read-only paths could
+/// not be put back. Then none of the job's work may stay: the close reset the worktree to HEAD
+/// (`boxshell::discard_work`, or left it marked for the next use to retry) and the job fails.
+async fn close_shell<T>(shell: BoxShell, out: Result<T>) -> Result<T> {
+    let e = match shell.close().await {
+        Ok(_) => return out,
+        Err(e) => e,
+    };
+    Err(match out {
+        Ok(_) => e,
+        Err(job) => e.context(format!("the job failed too: {job:#}")),
+    })
+}
+
+/// `r`, its error scrubbed of box `key`'s mounted values (`stack::scrub`): git and gate errors
+/// name files, and they leave this machine (a worker stores op results; the laptop, events).
+fn scrubbed<T>(root: &Path, key: &str, r: Result<T>) -> Result<T> {
+    r.map_err(|e| anyhow::anyhow!(stack::scrub(root, key, &format!("{e:#}"))))
+}
+
+/// One git op on `wt`.
+fn git_op(wt: &Path, op: GitOp) -> Result<GitOut> {
+    Ok(match op {
+        GitOp::Head => GitOut::Text(git::head(wt)?),
+        GitOp::Diff { base, stat } => GitOut::Text(git::diff(wt, &base, stat)?),
+        GitOp::CommitAll { message } => GitOut::Commit(git::commit_all(wt, &message)?),
+        GitOp::ResetTo { sha } => {
+            git::reset_to(wt, &sha)?;
+            GitOut::Done
+        }
+        GitOp::Squash { base, message } => {
+            git::squash(wt, &base, &message)?;
+            GitOut::Done
+        }
+        GitOp::Rebase { from, onto } => GitOut::Text(git::rebase(wt, &from, &onto)?.join("\n")),
+        GitOp::SnapshotTree => GitOut::Text(git::snapshot_tree(wt)?),
+        GitOp::PutBack { base, paths } => GitOut::Text(git::put_back(wt, &base, &paths)?.to_string()),
+    })
 }
 
 /// This machine: today's runner, gates, stack and git code.
@@ -271,6 +388,12 @@ impl LocalExecutor {
         Ok(self.root.join("data/repos/refs").join(format!("{repo}.git")))
     }
 
+    /// `boxshell::settle_worktree` for worktree `wt`, whose name is its run's key.
+    async fn settle(&self, wt: &Path) -> Result<()> {
+        let key = wt.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        scrubbed(&self.root, key, crate::boxshell::settle_worktree(&self.root, key, wt).await)
+    }
+
     fn worktree(&self, key: &str) -> PathBuf {
         self.root.join("data/worktrees").join(key)
     }
@@ -278,6 +401,69 @@ impl LocalExecutor {
     fn has_box(&self, key: &str) -> bool {
         self.root.join("data/boxes").join(key).exists()
             || stack::list().map(|boxes| boxes.iter().any(|b| b.key == key)).unwrap_or(false)
+    }
+
+    fn target(&self, spec: &GateSpec, sink: stack::Sink) -> Result<stack::Target> {
+        let shipped = match self.owned_only {
+            true => Some(stack::Shipped {
+                staged: crate::worker::files::staged_dir(&self.root, &spec.key)?,
+                files: spec.files.clone(),
+                bare: self.bare_repo(&spec.repo_name)?,
+            }),
+            false => None,
+        };
+        Ok(stack::Target {
+            root: self.root.clone(), key: spec.key.clone(), repo_name: spec.repo_name.clone(), repo: spec.repo.clone(),
+            wt: spec.wt.clone(), base_sha: spec.base_sha.clone(), boxes: self.boxes.clone(), managed: spec.managed, sink, shipped,
+        })
+    }
+
+    /// Starts job `job_id`'s box shell; box events go to `sink`.
+    pub async fn open_shell(&self, job_id: &str, spec: &crate::boxshell::ShellSpec, sink: stack::Sink) -> Result<BoxShell> {
+        let dir = box_socket_dir(&self.root, job_id)?;
+        let started = crate::boxshell::Gateway::start(&dir.join("box.sock"), job_id.into(), self.target(&spec.gate, sink)?, spec.clone()).await;
+        match started {
+            Ok(gw) => Ok(BoxShell { gw: Some(gw), dir }),
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                Err(e.context("starting the box shell"))
+            }
+        }
+    }
+
+    /// `agent_job` with box events to `sink`. With `spec.shell` the gateway runs from before
+    /// the container starts until after it exits, and the outcome returns only once it has
+    /// put the read-only paths back: if it can't, the job fails.
+    pub async fn run_agent(&self, spec: JobSpec, on_line: LineSink<'_>, sink: stack::Sink) -> Result<Outcome> {
+        // Also heals proxy DNS after a network change, so transient retries can succeed.
+        runner::ensure_network(&self.root)?;
+        let job_dir = runner::job_dir(&self.root, &spec.id, &spec.input)?;
+        if let Some(wt) = &spec.worktree { self.settle(wt).await?; }
+        let shell = match &spec.shell {
+            Some(s) => Some(scrubbed(&self.root, &s.gate.key, self.open_shell(&spec.id, s, sink).await)?),
+            None => None,
+        };
+        let job = runner::Job {
+            id: &spec.id,
+            agent: &spec.agent,
+            worktree: spec.worktree.as_deref(),
+            job_dir: &job_dir,
+            token: &spec.token,
+            model_override: None,
+            proxy_key: &spec.proxy_key,
+            refs: &spec.refs,
+            box_socket: shell.as_ref().map(BoxShell::sock),
+            mcp: spec.mcp.as_ref(),
+        };
+        let out = runner::run_with(&job, &spec.schema, &spec.prompt, |line, signal| on_line(line, signal)).await;
+        let out = match shell {
+            Some(shell) => close_shell(shell, out).await,
+            None => out,
+        };
+        // A failed close or reset quotes git, which names files.
+        let key = spec.shell.as_ref().map(|s| s.gate.key.clone())
+            .or_else(|| spec.worktree.as_ref().and_then(|w| w.file_name()).map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
+        scrubbed(&self.root, &key, out)
     }
 }
 
@@ -312,7 +498,9 @@ impl Executor for LocalExecutor {
 
     fn restart<'a>(&'a self, wt: &'a Path, branch: &'a str, base: &'a str) -> BoxFut<'a, ()> {
         Box::pin(async move {
-            git::restart(wt, branch, base)?;
+            self.settle(wt).await?;
+            let key = wt.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            scrubbed(&self.root, key, git::restart(wt, branch, base))?;
             let _ = std::fs::remove_file(gates::marker(wt));
             Ok(())
         })
@@ -320,37 +508,25 @@ impl Executor for LocalExecutor {
 
     fn forget<'a>(&'a self, key: &'a str) -> BoxFut<'a, ()> {
         Box::pin(async move {
+            let wt = self.worktree(key);
+            crate::boxshell::wait_closed(&wt).await;
             if self.has_box(key) {
                 stack::teardown(&self.root, key).await?;
             }
-            let wt = self.worktree(key);
             git::remove_worktree(&wt)?;
             let _ = std::fs::remove_file(gates::marker(&wt));
+            // The worktree is gone: so is whatever its box shells left to do.
+            let _ = std::fs::remove_file(crate::boxshell::shell_marker(&wt));
+            let _ = std::fs::remove_file(crate::boxshell::taint_marker(&wt));
             Ok(())
         })
     }
 
-    fn agent_job<'a>(&'a self, spec: JobSpec, _op: &'a str, on_line: LineSink<'a>) -> BoxFut<'a, Outcome> {
-        Box::pin(async move {
-            // Also heals proxy DNS after a network change, so transient retries can succeed.
-            runner::ensure_network(&self.root)?;
-            let job_dir = runner::job_dir(&self.root, &spec.id, &spec.input)?;
-            let job = runner::Job {
-                id: &spec.id,
-                agent: &spec.agent,
-                worktree: spec.worktree.as_deref(),
-                job_dir: &job_dir,
-                token: &spec.token,
-                model_override: None,
-                proxy_key: &spec.proxy_key,
-                refs: &spec.refs,
-                mcp: spec.mcp.as_ref(),
-            };
-            runner::run_with(&job, &spec.schema, &spec.prompt, |line, signal| on_line(line, signal)).await
-        })
+    fn agent_job<'a>(&'a self, spec: JobSpec, _op: &'a str, on_line: LineSink<'a>, sink: stack::Sink) -> BoxFut<'a, Outcome> {
+        Box::pin(self.run_agent(spec, on_line, sink))
     }
 
-    fn resume_job<'a>(&'a self, _op: &'a str, job: &'a str, _on_line: LineSink<'a>) -> BoxFut<'a, Outcome> {
+    fn resume_job<'a>(&'a self, _op: &'a str, job: &'a str, _on_line: LineSink<'a>, _sink: stack::Sink) -> BoxFut<'a, Outcome> {
         Box::pin(async move { bail!("job {job} ran on this machine; it did not survive the restart") })
     }
 
@@ -360,42 +536,25 @@ impl Executor for LocalExecutor {
 
     fn gate<'a>(&'a self, spec: &'a GateSpec, kind: GateKind, sink: stack::Sink) -> BoxFut<'a, Vec<GateResult>> {
         Box::pin(async move {
-            let shipped = match self.owned_only {
-                true => Some(stack::Shipped {
-                    staged: crate::worker::files::staged_dir(&self.root, &spec.key)?,
-                    files: spec.files.clone(),
-                    bare: self.bare_repo(&spec.repo_name)?,
-                }),
-                false => None,
-            };
-            let t = stack::Target {
-                root: self.root.clone(), key: spec.key.clone(), repo_name: spec.repo_name.clone(), repo: spec.repo.clone(),
-                wt: spec.wt.clone(), base_sha: spec.base_sha.clone(), boxes: self.boxes.clone(), managed: spec.managed, sink, shipped,
-            };
-            Ok(match kind {
-                GateKind::Setup => gates::setup(&t).await?.into_iter().collect(),
-                GateKind::Tests => gates::tests(&t).await?.into_iter().collect(),
-                GateKind::Green => gates::green(&t).await?,
-            })
+            scrubbed(&self.root, &spec.key, crate::boxshell::settle_worktree(&self.root, &spec.key, &spec.wt).await)?;
+            let t = self.target(spec, sink)?;
+            let out = async {
+                Ok(match kind {
+                    GateKind::Setup => gates::setup(&t).await?.into_iter().collect(),
+                    GateKind::Tests => gates::tests(&t).await?.into_iter().collect(),
+                    GateKind::Green => gates::green(&t).await?,
+                })
+            }.await;
+            scrubbed(&self.root, &spec.key, out)
         })
     }
 
     fn git<'a>(&'a self, wt: &'a Path, op: GitOp) -> BoxFut<'a, GitOut> {
         Box::pin(async move {
-            Ok(match op {
-                GitOp::Head => GitOut::Text(git::head(wt)?),
-                GitOp::Diff { base, stat } => GitOut::Text(git::diff(wt, &base, stat)?),
-                GitOp::CommitAll { message } => GitOut::Commit(git::commit_all(wt, &message)?),
-                GitOp::ResetTo { sha } => {
-                    git::reset_to(wt, &sha)?;
-                    GitOut::Done
-                }
-                GitOp::Squash { base, message } => {
-                    git::squash(wt, &base, &message)?;
-                    GitOut::Done
-                }
-                GitOp::Rebase { from, onto } => GitOut::Text(git::rebase(wt, &from, &onto)?.join("\n")),
-            })
+            // A cancelled job's box shell may still be putting its read-only paths back.
+            self.settle(wt).await?;
+            let key = wt.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            scrubbed(&self.root, key, git_op(wt, op))
         })
     }
 
@@ -541,6 +700,199 @@ mod tests {
         assert!(!marker.exists(), "a worker commit ran the owner's filter");
         let author = dat_core::git::hardened().arg("--git-dir").arg(&bare).args(["log", "-1", "--format=%an <%ae>", &c]).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&author.stdout).trim(), "Laptop User <me@example.invalid>", "the laptop's identity, from the repo's config");
+    }
+
+    fn shell_spec(wt: &Path) -> crate::boxshell::ShellSpec {
+        let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\nstack: {compose: c.yml, service: app, agent_shell: true}").unwrap();
+        let gate = GateSpec { key: "K-1".into(), repo_name: "r".into(), repo, wt: wt.into(), base_sha: None, managed: true, files: vec![] };
+        crate::boxshell::ShellSpec { gate, readonly: vec!["tests".into()], whole_ro: false, writable: vec![] }
+    }
+
+    /// A shell travels to a worker in the job's arguments; a job without one is sent as before
+    /// (no `shell` key), and an older laptop's job, without the key, still parses.
+    #[test]
+    fn jobspec_with_shell_round_trips() {
+        let mut job = crate::worker::testing::fake_job(&["x"], 0);
+        let plain = serde_json::to_value(&job).unwrap();
+        assert!(plain.get("shell").is_none(), "{plain}");
+        assert!(serde_json::from_value::<JobSpec>(plain).unwrap().shell.is_none());
+        job.shell = Some(shell_spec(Path::new("/w/data/worktrees/K-1")));
+        let v = serde_json::to_value(&job).unwrap();
+        let back: JobSpec = serde_json::from_value(v.clone()).unwrap();
+        let shell = back.shell.as_ref().expect("the shell survives");
+        assert_eq!((shell.gate.key.as_str(), shell.readonly.as_slice(), shell.whole_ro), ("K-1", &["tests".to_string()][..], false));
+        assert!(shell.gate.repo.stack.as_ref().unwrap().agent_shell);
+        assert_eq!(serde_json::to_value(&back).unwrap(), v);
+    }
+
+    #[tokio::test]
+    async fn socket_dir_is_private() {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("wt");
+        std::fs::create_dir_all(wt.join("tests")).unwrap();
+        git(&wt, &["init", "-q"]);
+        std::fs::write(wt.join("tests/a.php"), "A").unwrap();
+        let exec = LocalExecutor::new(tmp.path(), Default::default());
+        let shell = exec.open_shell("K-1-implementer-0123abcd", &shell_spec(&wt), stack::noop_sink()).await.unwrap();
+        let dir = tmp.path().join("data/jobs/K-1-implementer-0123abcd.box");
+        assert_eq!(shell.sock(), dir.join("box.sock"));
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(std::fs::symlink_metadata(shell.sock()).unwrap().file_type().is_socket());
+        std::fs::write(wt.join("tests/a.php"), "X").unwrap();
+        assert_eq!(shell.close().await.unwrap().reverted, ["tests/a.php"]);
+        assert!(!dir.exists(), "the socket's directory goes with the job");
+    }
+
+    /// A committed worktree with `tests/a.php` and `backend/tests/t.php`, read-only both, and a
+    /// box shell on it whose restore will fail: `backend` (writable) becomes a symlink out of
+    /// the worktree, and the guard never writes through one.
+    async fn shell_that_cannot_restore(tmp: &Path) -> (LocalExecutor, PathBuf, crate::boxshell::ShellSpec, BoxShell, tempfile::TempDir) {
+        let wt = tmp.join("wt");
+        for (f, c) in [("tests/a.php", "A"), ("backend/tests/t.php", "T"), ("src/b.php", "B")] {
+            std::fs::create_dir_all(wt.join(f).parent().unwrap()).unwrap();
+            std::fs::write(wt.join(f), c).unwrap();
+        }
+        git(&wt, &["init", "-q"]);
+        git(&wt, &["add", "."]);
+        git(&wt, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "i"]);
+        let exec = LocalExecutor::new(tmp, Default::default());
+        let mut spec = shell_spec(&wt);
+        spec.readonly.push("backend/tests".into());
+        let shell = exec.open_shell("K-1-implementer-0123abcd", &spec, stack::noop_sink()).await.unwrap();
+        // The job's last command: work, then the trick.
+        std::fs::write(wt.join("src/b.php"), "work").unwrap();
+        let host = tempfile::tempdir().unwrap();
+        std::fs::rename(wt.join("backend"), wt.join("old-backend")).unwrap();
+        std::fs::write(wt.join("old-backend/tests/EvilTest.php"), "e").unwrap();
+        std::os::unix::fs::symlink(host.path(), wt.join("backend")).unwrap();
+        (exec, wt, spec, shell, host)
+    }
+
+    /// Final review I2: a failed restore at close fails the job and resets the worktree, so the
+    /// next job's baseline can't adopt what the guard couldn't put back.
+    #[tokio::test]
+    async fn a_failed_restore_at_close_resets_the_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_exec, wt, _spec, shell, host) = shell_that_cannot_restore(tmp.path()).await;
+        let e = close_shell(shell, Ok(())).await.unwrap_err();
+        assert!(format!("{e:#}").contains("reset to HEAD"), "{e:#}");
+        assert!(std::fs::symlink_metadata(wt.join("backend")).unwrap().is_dir());
+        assert_eq!(std::fs::read_to_string(wt.join("backend/tests/t.php")).unwrap(), "T");
+        assert!(!wt.join("old-backend").exists(), "the planted test is gone");
+        assert_eq!(std::fs::read_to_string(wt.join("src/b.php")).unwrap(), "B", "none of the job's work stays");
+        assert!(std::fs::read_dir(host.path()).unwrap().next().is_none());
+        assert!(!crate::boxshell::taint_marker(&wt).exists());
+    }
+
+    /// Final review I2: when the reset fails too, the next box shell on the worktree retries
+    /// it, and refuses to start while it fails.
+    #[tokio::test]
+    async fn a_failed_reset_keeps_the_next_shell_from_starting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (exec, wt, spec, shell, _host) = shell_that_cannot_restore(tmp.path()).await;
+        std::fs::write(wt.join(".git/index.lock"), "").unwrap();
+        let e = close_shell(shell, Ok(())).await.unwrap_err();
+        assert!(format!("{e:#}").contains("resetting the worktree failed too"), "{e:#}");
+        assert!(crate::boxshell::taint_marker(&wt).exists());
+        let e = exec.open_shell("K-1-implementer-1123abcd", &spec, stack::noop_sink()).await.err().expect("refused");
+        assert!(format!("{e:#}").contains("not starting"), "{e:#}");
+        std::fs::remove_file(wt.join(".git/index.lock")).unwrap();
+        let shell = exec.open_shell("K-1-implementer-2123abcd", &spec, stack::noop_sink()).await.unwrap();
+        assert!(!wt.join("old-backend").exists() && !crate::boxshell::taint_marker(&wt).exists());
+        assert!(shell.close().await.unwrap().reverted.is_empty());
+    }
+
+    /// Grill round 2 (Codex X-2/X-3): a worktree whose box shell never closed (a crash, a
+    /// cancelled close, a stop that failed at startup) is settled before any git or gate work:
+    /// its box stopped, the worktree reset. While that fails, the work fails.
+    #[tokio::test]
+    async fn a_worktree_with_an_open_shell_is_settled_before_use() {
+        settled_before_use().await;
+    }
+
+    /// Grill round 3 (Codex R2-N1): what the backstop put back leaves the executor as a count:
+    /// a worker stores op results, and a file name may hold a mounted value.
+    #[tokio::test]
+    async fn put_back_reports_a_count_not_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("K-8");
+        std::fs::create_dir_all(wt.join("tests")).unwrap();
+        git(&wt, &["init", "-q"]);
+        std::fs::write(wt.join("tests/a.php"), "A").unwrap();
+        git(&wt, &["add", "."]);
+        git(&wt, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "i"]);
+        let base = git(&wt, &["rev-parse", "HEAD"]);
+        std::fs::write(wt.join("tests/glpat-abcdefgh12345"), "x").unwrap();
+        let exec = LocalExecutor::new(tmp.path(), Default::default());
+        let out = exec.git(&wt, GitOp::PutBack { base, paths: vec!["tests".into()] }).await.unwrap();
+        assert!(!format!("{out:?}").contains("glpat"), "{out:?}");
+        assert!(!wt.join("tests/glpat-abcdefgh12345").exists());
+    }
+
+    /// Grill round 4: git's errors name files, and a worker stores op results (and the laptop
+    /// events): every git op's error leaves the executor scrubbed of the box's mounted values.
+    #[tokio::test]
+    async fn git_errors_are_scrubbed() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("K-7");
+        std::fs::create_dir_all(&wt).unwrap();
+        git(&wt, &["init", "-q"]);
+        let src = tmp.path().join("box.env");
+        std::fs::write(&src, "TOKEN=glpat-abcdefgh12345\n").unwrap();
+        let dir = tmp.path().join("data/boxes/K-7");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("mounted.json"), serde_json::to_vec(&[&src]).unwrap()).unwrap();
+        let f = wt.join("glpat-abcdefgh12345");
+        std::fs::write(&f, "x").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let exec = LocalExecutor::new(tmp.path(), Default::default());
+        let e = exec.git(&wt, GitOp::CommitAll { message: "m".into() }).await.unwrap_err();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let e = format!("{e:#}");
+        assert!(!e.contains("glpat") && e.contains("[redacted]"), "{e}");
+    }
+
+    async fn settled_before_use() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("K-9");
+        std::fs::create_dir_all(&wt).unwrap();
+        git(&wt, &["init", "-q"]);
+        std::fs::write(wt.join("a.txt"), "1").unwrap();
+        git(&wt, &["add", "."]);
+        git(&wt, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "i"]);
+        let exec = LocalExecutor::new(tmp.path(), Default::default());
+        let marker = crate::boxshell::shell_marker(&wt);
+        std::fs::write(&marker, "").unwrap();
+        std::fs::write(wt.join("a.txt"), "planted").unwrap();
+        exec.git(&wt, GitOp::Head).await.unwrap();
+        assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "1");
+        assert!(!marker.exists());
+        std::fs::write(&marker, "").unwrap();
+        std::fs::write(wt.join("a.txt"), "planted").unwrap();
+        std::fs::write(wt.join(".git/index.lock"), "").unwrap();
+        assert!(exec.git(&wt, GitOp::Head).await.is_err(), "used while it can't be settled");
+        assert!(marker.exists());
+        std::fs::remove_file(wt.join(".git/index.lock")).unwrap();
+    }
+
+    #[test]
+    fn long_roots_get_a_shorter_socket_path_or_a_clear_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let id = "AYM-12345-test_author-0123abcd";
+        let short = box_socket_dir(tmp.path(), id).unwrap();
+        assert_eq!(short, tmp.path().join(format!("data/jobs/{id}.box")));
+        // Too long for <root>/data/jobs/<id>.box/box.sock, short enough for <root>/data/b/<8>/box.sock.
+        let root = tmp.path().join("r".repeat(MAX_SOCKET_PATH - tmp.path().as_os_str().len() - 30));
+        let dir = box_socket_dir(&root, id).unwrap();
+        assert!(dir.starts_with(root.join("data/b")), "{}", dir.display());
+        assert!(dir.join("box.sock").as_os_str().len() <= MAX_SOCKET_PATH);
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        let root = tmp.path().join("r".repeat(MAX_SOCKET_PATH));
+        let e = box_socket_dir(&root, id).unwrap_err().to_string();
+        assert!(e.contains("too long") && e.contains("--root"), "{e}");
     }
 
     #[tokio::test]
