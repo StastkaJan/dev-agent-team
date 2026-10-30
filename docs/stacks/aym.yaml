@@ -35,6 +35,6 @@ egress: [repo.packagist.org, gitlab.r2b2.cz]
 commands:
   # every new box's app container runs composer install on start; wait for it (20 min cap)
   test: >-
-    i=0; until [ -f vendor/bin/codecept ] && ! pgrep -f "composer install" >/dev/null;
-    do i=$((i+1)); [ $i -lt 600 ] || { echo "composer install still running after 20 min" >&2; exit 1; }; sleep 2; done;
+    i=0; until [ -f vendor/bin/codecept ] && ! pgrep -f "composer[ ]install" >/dev/null;
+    do i=$((i+1)); [ $i -lt 600 ] || { echo "composer still busy after 20 min" >&2; exit 1; }; sleep 2; done;
     php -d xdebug.mode=off vendor/bin/codecept run unit
