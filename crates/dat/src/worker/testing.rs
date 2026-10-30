@@ -137,6 +137,7 @@ impl Executor for FakeExecutor {
                 GitOp::Head => GitOut::Text("f00d".into()),
                 GitOp::Diff { .. } => GitOut::Text("diff".into()),
                 GitOp::Rebase { .. } | GitOp::PutBack { .. } => GitOut::Text(String::new()),
+                GitOp::SnapshotTree => GitOut::Text("7ree".into()),
                 GitOp::CommitAll { .. } => GitOut::Commit(Some("c0ffee".into())),
                 GitOp::ResetTo { .. } | GitOp::Squash { .. } => GitOut::Done,
             })

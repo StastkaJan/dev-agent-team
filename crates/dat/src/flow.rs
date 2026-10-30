@@ -532,6 +532,11 @@ impl App {
                 (Some(w), true) => Some(exec.head(w).await?),
                 _ => None,
             };
+            // What `put_back_readonly` puts the role's read-only paths back to.
+            let readonly_base = match (&wt, &checkpoint) {
+                (Some(w), Some(sha)) => self.readonly_base(ctx, &*exec, w, sha, &agent.workspace).await?,
+                _ => None,
+            };
             // `recorded`: a crash came after this op's `job_finished` but before the run forgot
             // the op; its events (and quota) are not written twice.
             let (cred_id, state, op, recorded, out) = match settled.take() {
@@ -631,8 +636,8 @@ impl App {
             if wt.is_some() && writes {
                 self.sweep_box(key, ctx).await?;
             }
-            if let (Some(w), Some(sha)) = (&wt, &checkpoint) {
-                self.put_back_readonly(key, ctx, &*exec, w, sha, role, &agent.workspace).await?;
+            if let (Some(w), Some(base)) = (&wt, &readonly_base) {
+                self.put_back_readonly(key, &*exec, w, base, role, &agent.workspace).await?;
             }
             match (&out.error, out.output) {
                 (Some(ErrorKind::Quota | ErrorKind::Auth), _) => {
@@ -1216,20 +1221,31 @@ impl App {
         crate::executor::event_sink(&self.root, key)
     }
 
+    /// What a job's read-only paths go back to (`put_back_readonly`); `None` outside
+    /// `agent_shell` repos or for a role without read-only paths. A role with a `readonly` list:
+    /// its checkpoint (`sha`), HEAD, so what a gate's service wrote there before the job is put
+    /// back too. A `mode: ro` role (the whole tree but `writable`): the worktree at job start,
+    /// as uncommitted changes from before the job there are the run's own (a lockfile setup
+    /// wrote) and must reach the commit.
+    async fn readonly_base(&self, ctx: &Ctx, exec: &dyn Executor, wt: &Path, sha: &str, ws: &crate::config::Workspace) -> Result<Option<String>> {
+        if !self.repo(ctx).is_ok_and(|r| r.stack.as_ref().is_some_and(|s| s.agent_shell)) || readonly_specs(ws).is_empty() { return Ok(None); }
+        Ok(Some(match ws.mode.as_str() {
+            "ro" => exec.snapshot_tree(wt).await?,
+            _ => sha.to_string(),
+        }))
+    }
+
     /// `agent_shell` repos (spec §4.2): the role's read-only paths can't have changed in its own
     /// job (its container can't write them, and the box shell puts them back), so a change there
     /// is something else's: a stack service the last gate started, or code the gates ran. It is
-    /// put back to the job's start before the job's work is committed, not committed with it:
+    /// put back (to `readonly_base`) before the job's work is committed, not committed with it:
     /// failing the job instead would throw its work away for something it didn't do.
-    async fn put_back_readonly(&self, key: &str, ctx: &Ctx, exec: &dyn Executor, wt: &Path, base: &str, role: &str,
+    async fn put_back_readonly(&self, key: &str, exec: &dyn Executor, wt: &Path, base: &str, role: &str,
         ws: &crate::config::Workspace) -> Result<()> {
-        if !self.repo(ctx).is_ok_and(|r| r.stack.as_ref().is_some_and(|s| s.agent_shell)) { return Ok(()); }
-        let specs = readonly_specs(ws);
-        if specs.is_empty() { return Ok(()); }
-        let back = exec.put_back(wt, base, &specs).await?;
-        if !back.is_empty() {
+        let back = exec.put_back(wt, base, &readonly_specs(ws)).await?;
+        if back > 0 {
             // Only the count: a name may hold a mounted value.
-            self.event(key, "readonly_put_back", json!({"role": role, "count": back.len()}))?;
+            self.event(key, "readonly_put_back", json!({"role": role, "count": back}))?;
         }
         Ok(())
     }

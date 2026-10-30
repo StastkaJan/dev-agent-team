@@ -216,11 +216,30 @@ pub fn commit_all(wt: &Path, message: &str) -> Result<Option<String>> {
     head(wt).map(Some)
 }
 
+/// The worktree as a tree object (everything `add -A` would commit), without touching the
+/// index: built in a scratch index under the git dir. Its id.
+pub fn snapshot_tree(wt: &Path) -> Result<String> {
+    let index = git(wt, &["rev-parse", "--git-path", "dat-snapshot.index"])?;
+    let index = if Path::new(&index).is_absolute() { PathBuf::from(index) } else { wt.join(index) };
+    let _ = std::fs::remove_file(&index);
+    let run = |args: &[&str]| -> Result<String> {
+        let out = git_cmd(wt)?.env("GIT_INDEX_FILE", &index).args(args).output()?;
+        ensure!(out.status.success(), "git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+        Ok(String::from_utf8(out.stdout)?.trim().to_string())
+    };
+    let tree = run(&["read-tree", "HEAD"]).and_then(|_| run(&["add", "-A"])).and_then(|_| run(&["write-tree"]));
+    let _ = std::fs::remove_file(&index);
+    tree
+}
+
 /// Paths under `specs` (pathspecs) that differ from commit `base`, in the worktree or the
 /// index, go back to what `base` holds: changed and deleted files are checked out from it,
 /// new ones (not ignored) are removed. Returns their names. The caller commits after.
-pub fn put_back(wt: &Path, base: &str, specs: &[String]) -> Result<Vec<String>> {
-    if specs.is_empty() { return Ok(vec![]); }
+///
+/// Returns how many: the names stay here (one may hold a mounted value, and a worker stores op
+/// results). They reach git on stdin, not argv (thousands of them), and no error quotes one.
+pub fn put_back(wt: &Path, base: &str, specs: &[String]) -> Result<usize> {
+    if specs.is_empty() { return Ok(0); }
     let with = |args: &[&str]| -> Vec<String> { args.iter().map(|s| s.to_string()).chain(["--".into()]).chain(specs.iter().cloned()).collect() };
     let run = |args: Vec<String>, literal: bool| -> Result<Vec<u8>> {
         let mut cmd = git_cmd(wt)?;
@@ -237,13 +256,23 @@ pub fn put_back(wt: &Path, base: &str, specs: &[String]) -> Result<Vec<String>> 
         let there = git_cmd(wt)?.args(["cat-file", "-e", &format!("{base}:{n}")]).output()?.status.success();
         if there { old.push(n.clone()) } else { new.push(n.clone()) }
     }
-    if !old.is_empty() {
-        run(["checkout", base, "--"].iter().map(|s| s.to_string()).chain(old.iter().cloned()).collect(), true)?;
-    }
-    if !new.is_empty() {
-        run(["rm", "-q", "-r", "-f", "--"].iter().map(|s| s.to_string()).chain(new.iter().cloned()).collect(), true)?;
-    }
-    Ok(names)
+    let from_stdin = |args: &[&str], names: &[String]| -> Result<()> {
+        if names.is_empty() { return Ok(()); }
+        use std::io::Write;
+        let mut child = git_cmd(wt)?.env("GIT_LITERAL_PATHSPECS", "1").args(args).args(["--pathspec-from-file=-", "--pathspec-file-nul"])
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn()?;
+        let mut input = child.stdin.take().context("git's stdin")?;
+        let list: Vec<u8> = names.iter().flat_map(|n| n.bytes().chain([0])).collect();
+        let wrote = input.write_all(&list);
+        drop(input);
+        let status = child.wait()?;
+        wrote.context("writing names to git")?;
+        ensure!(status.success(), "git {} of {} read-only paths failed ({status})", args[0], names.len());
+        Ok(())
+    };
+    from_stdin(&["checkout", base], &old)?;
+    from_stdin(&["rm", "-q", "-r", "-f"], &new)?;
+    Ok(names.len())
 }
 
 /// Back to a checkpoint after a killed job (§8.3).
@@ -515,6 +544,52 @@ mod tests {
     /// the job's own work stays.
     #[test]
     fn put_back_restores_only_the_given_paths() {
+        put_back_restores_only_the_given_paths_inner();
+    }
+
+    /// Grill round 3: against the worktree as it was at job start, uncommitted changes from
+    /// before the job (a lockfile setup wrote) stay; what came after goes.
+    #[test]
+    fn put_back_to_the_job_start_keeps_earlier_uncommitted_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("wt");
+        init_repo(&wt, "main");
+        for (f, c) in [("package-lock.json", "1"), ("src/a.js", "a"), ("tests/qa/t.js", "t")] {
+            std::fs::create_dir_all(wt.join(f).parent().unwrap()).unwrap();
+            std::fs::write(wt.join(f), c).unwrap();
+        }
+        git(&wt, &["add", "-A"]).unwrap();
+        git(&wt, &["commit", "-qm", "base"]).unwrap();
+        std::fs::write(wt.join("package-lock.json"), "2").unwrap();
+        let start = snapshot_tree(&wt).unwrap();
+        assert_eq!(git(&wt, &["status", "--porcelain"]).unwrap(), "M package-lock.json", "the index is untouched");
+        std::fs::write(wt.join("src/a.js"), "evil").unwrap();
+        std::fs::write(wt.join("tests/qa/t.js"), "qa work").unwrap();
+        let specs = [":/".to_string(), ":(exclude)tests/qa".into()];
+        assert_eq!(put_back(&wt, &start, &specs).unwrap(), 1);
+        assert_eq!(std::fs::read_to_string(wt.join("package-lock.json")).unwrap(), "2");
+        assert_eq!(std::fs::read_to_string(wt.join("src/a.js")).unwrap(), "a");
+        assert_eq!(std::fs::read_to_string(wt.join("tests/qa/t.js")).unwrap(), "qa work");
+    }
+
+    /// Grill round 3: thousands of names don't overflow git's argument list.
+    #[test]
+    fn put_back_takes_many_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("wt");
+        init_repo(&wt, "main");
+        std::fs::create_dir_all(wt.join("tests")).unwrap();
+        std::fs::write(wt.join("tests/keep"), "k").unwrap();
+        git(&wt, &["add", "-A"]).unwrap();
+        git(&wt, &["commit", "-qm", "base"]).unwrap();
+        let base = head(&wt).unwrap();
+        let long = "n".repeat(200);
+        for i in 0..12_000 { std::fs::write(wt.join(format!("tests/{long}{i}")), "").unwrap(); }
+        assert_eq!(put_back(&wt, &base, &["tests".into()]).unwrap(), 12_000);
+        assert_eq!(std::fs::read_dir(wt.join("tests")).unwrap().count(), 1);
+    }
+
+    fn put_back_restores_only_the_given_paths_inner() {
         let tmp = tempfile::tempdir().unwrap();
         let wt = tmp.path().join("wt");
         init_repo(&wt, "main");
@@ -531,16 +606,14 @@ mod tests {
         std::fs::create_dir_all(wt.join("tests/_out")).unwrap();
         std::fs::write(wt.join("tests/_out/log"), "ignored").unwrap();
         std::fs::write(wt.join("src/b.php"), "work").unwrap();
-        let mut back = put_back(&wt, &base, &["tests".into()]).unwrap();
-        back.sort();
-        assert_eq!(back, ["tests/[x].php", "tests/a.php", "tests/c.php"]);
+        assert_eq!(put_back(&wt, &base, &["tests".into()]).unwrap(), 3);
         assert_eq!(std::fs::read_to_string(wt.join("tests/a.php")).unwrap(), "A");
         assert_eq!(std::fs::read_to_string(wt.join("tests/c.php")).unwrap(), "C");
         assert!(!wt.join("tests/[x].php").exists());
         assert!(wt.join("tests/_out/log").exists(), "ignored files stay");
         assert_eq!(commit_all(&wt, "job").unwrap().is_some(), true);
         assert_eq!(git(&wt, &["diff", "--name-only", &base, "HEAD"]).unwrap(), "src/b.php");
-        assert!(put_back(&wt, &base, &[]).unwrap().is_empty());
+        assert_eq!(put_back(&wt, &base, &[]).unwrap(), 0);
     }
 
     #[test]

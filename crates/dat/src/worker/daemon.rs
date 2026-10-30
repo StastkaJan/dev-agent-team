@@ -968,7 +968,7 @@ impl Daemon {
                         commit_id(from)?;
                         commit_id(onto)?;
                     }
-                    GitOp::Head | GitOp::CommitAll { .. } => {}
+                    GitOp::Head | GitOp::CommitAll { .. } | GitOp::SnapshotTree => {}
                 }
                 let _turn = self.turn(&key).await;
                 serde_json::to_value(exec.git(&g.wt, g.op).await?)?

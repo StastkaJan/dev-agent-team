@@ -102,7 +102,9 @@ pub enum GitOp {
     ResetTo { sha: String },
     Squash { base: String, message: String },
     Rebase { from: String, onto: String },
-    /// `git::put_back`: the names, one per line.
+    /// `git::snapshot_tree`: the worktree as a tree object.
+    SnapshotTree,
+    /// `git::put_back`: how many, as text (never the names: op results are stored).
     PutBack { base: String, paths: Vec<String> },
 }
 
@@ -230,10 +232,15 @@ impl<'e> dyn Executor + 'e {
         }
     }
 
-    /// `git::put_back`: paths under `paths` back to commit `base`; their names.
-    pub async fn put_back(&self, wt: &Path, base: &str, paths: &[String]) -> Result<Vec<String>> {
+    /// `git::snapshot_tree`: the worktree as a tree object; its id.
+    pub async fn snapshot_tree(&self, wt: &Path) -> Result<String> {
+        self.git(wt, GitOp::SnapshotTree).await?.text()
+    }
+
+    /// `git::put_back`: paths under `paths` back to tree-ish `base`; how many.
+    pub async fn put_back(&self, wt: &Path, base: &str, paths: &[String]) -> Result<usize> {
         let t = self.git(wt, GitOp::PutBack { base: base.into(), paths: paths.to_vec() }).await?.text()?;
-        Ok(t.lines().filter(|l| !l.is_empty()).map(String::from).collect())
+        Ok(if t.is_empty() { 0 } else { t.trim().parse()? })
     }
 
     pub async fn reset_to(&self, wt: &Path, sha: &str) -> Result<()> {
@@ -520,7 +527,8 @@ impl Executor for LocalExecutor {
                     GitOut::Done
                 }
                 GitOp::Rebase { from, onto } => GitOut::Text(git::rebase(wt, &from, &onto)?.join("\n")),
-                GitOp::PutBack { base, paths } => GitOut::Text(git::put_back(wt, &base, &paths)?.join("\n")),
+                GitOp::SnapshotTree => GitOut::Text(git::snapshot_tree(wt)?),
+                GitOp::PutBack { base, paths } => GitOut::Text(git::put_back(wt, &base, &paths)?.to_string()),
             })
         })
     }
@@ -775,6 +783,29 @@ mod tests {
     /// its box stopped, the worktree reset. While that fails, the work fails.
     #[tokio::test]
     async fn a_worktree_with_an_open_shell_is_settled_before_use() {
+        settled_before_use().await;
+    }
+
+    /// Grill round 3 (Codex R2-N1): what the backstop put back leaves the executor as a count:
+    /// a worker stores op results, and a file name may hold a mounted value.
+    #[tokio::test]
+    async fn put_back_reports_a_count_not_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("K-8");
+        std::fs::create_dir_all(wt.join("tests")).unwrap();
+        git(&wt, &["init", "-q"]);
+        std::fs::write(wt.join("tests/a.php"), "A").unwrap();
+        git(&wt, &["add", "."]);
+        git(&wt, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "i"]);
+        let base = git(&wt, &["rev-parse", "HEAD"]);
+        std::fs::write(wt.join("tests/glpat-abcdefgh12345"), "x").unwrap();
+        let exec = LocalExecutor::new(tmp.path(), Default::default());
+        let out = exec.git(&wt, GitOp::PutBack { base, paths: vec!["tests".into()] }).await.unwrap();
+        assert!(!format!("{out:?}").contains("glpat"), "{out:?}");
+        assert!(!wt.join("tests/glpat-abcdefgh12345").exists());
+    }
+
+    async fn settled_before_use() {
         let tmp = tempfile::tempdir().unwrap();
         let wt = tmp.path().join("K-9");
         std::fs::create_dir_all(&wt).unwrap();
