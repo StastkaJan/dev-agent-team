@@ -221,19 +221,35 @@ impl Drop for Gateway {
                     let _ = accept.await;
                     match close(&ctx).await {
                         Ok(c) => for e in c.restart_errors { eprintln!("box shell {}: {e}", ctx.job_id); },
-                        Err(e) => eprintln!("box shell {}: {e:#}", ctx.job_id),
+                        Err(e) => {
+                            eprintln!("box shell {}: {e:#}", ctx.job_id);
+                            let c = ctx.clone();
+                            let _ = tokio::task::spawn_blocking(move || discard_after_drop(&c)).await;
+                        }
                     }
                 });
             }
             Err(_) => {
                 // A cancelled call may still run until its box lock is free: restore after that.
                 let t = &ctx.target;
-                match stack::lock_key_blocking(&t.root, &t.key) {
-                    Ok(_lock) => if let (_, Some(e)) = ctx.baseline.restore(&t.wt) { eprintln!("box shell {}: {e:#}", ctx.job_id); },
-                    Err(e) => eprintln!("box shell {}: box lock: {e:#}; read-only paths not restored", ctx.job_id),
+                let failed = match stack::lock_key_blocking(&t.root, &t.key) {
+                    Ok(_lock) => ctx.baseline.restore(&t.wt).1.map(|e| format!("{e:#}")),
+                    Err(e) => Some(format!("box lock: {e:#}; read-only paths not restored")),
+                };
+                if let Some(e) = failed {
+                    eprintln!("box shell {}: {e}", ctx.job_id);
+                    discard_after_drop(&ctx);
                 }
             }
         }
+    }
+}
+
+/// A dropped gateway (a cancelled or stopped job) whose read-only paths couldn't be put back:
+/// as after a failed close, the worktree goes back to HEAD, or stays marked for the next start.
+fn discard_after_drop(ctx: &Ctx) {
+    if let Err(e) = discard_work(&ctx.target.wt) {
+        eprintln!("box shell {}: {e:#}; the next box shell on this worktree retries the reset", ctx.job_id);
     }
 }
 
@@ -1062,6 +1078,41 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(10)).unwrap();
         dropper.join().unwrap();
         assert_eq!(std::fs::read_to_string(wt.path().join("tests/a.php")).unwrap(), "A");
+    }
+
+    /// Re-review M-a: a gateway dropped (a cancelled job) whose restore fails resets the
+    /// worktree, as a failed close does; with or without a runtime.
+    #[test]
+    fn a_dropped_gateway_whose_restore_fails_resets_the_worktree() {
+        for with_runtime in [true, false] {
+            let wt = repo();
+            add_backend(wt.path());
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+            let (gw, _sock, _ev, _d) = rt.block_on(start(wt.path(), "", &["tests", "backend/tests"], runner(|_| Box::pin(async { ok(0) }))));
+            let _host = point_backend_away(wt.path());
+            std::fs::write(wt.path().join("old-backend/tests/EvilTest.php"), "e").unwrap();
+            if with_runtime {
+                let w = wt.path().to_path_buf();
+                rt.block_on(async move {
+                    drop(gw);
+                    let t0 = Instant::now();
+                    while wt_dirty(&w) {
+                        assert!(t0.elapsed() < Duration::from_secs(10), "not reset");
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                });
+            } else {
+                drop(rt);
+                drop(gw);
+            }
+            assert!(!wt_dirty(wt.path()), "with_runtime: {with_runtime}");
+            assert!(!taint_marker(wt.path()).exists());
+        }
+    }
+
+    /// The planted files of `a_dropped_gateway_whose_restore_fails_resets_the_worktree` are still there.
+    fn wt_dirty(wt: &Path) -> bool {
+        wt.join("old-backend").exists() || std::fs::symlink_metadata(wt.join("backend")).is_ok()
     }
 
     /// Final review I3: the guard's copies are next to the socket's directory (which the agent's
