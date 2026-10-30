@@ -7,10 +7,10 @@ Plan: `docs/superpowers/plans/2026-10-29-agent-box-shell.md`
 
 ## Verified
 
-- `cargo test -p dat`: 468 + 15 pass, including `worker::images`, run with stdin as an open pipe (the old hang came from a fake `docker` in `worker/setup.rs` that didn't answer the `noop` probe).
-- `DAT_BOX_TESTS=1 cargo test -p dat shell_ -- --test-threads=1`: 16 pass against real Sysbox boxes.
+- `cargo test -p dat`: 483 + 15 pass after the grill fixes (468 + 15 before), including `worker::images`, run with stdin as an open pipe (the old hang came from a fake `docker` in `worker/setup.rs` that didn't answer the `noop` probe).
+- `DAT_BOX_TESTS=1 cargo test -p dat shell_ -- --test-threads=1`: 16 pass against real Sysbox boxes (after the grill fixes too; `shell_stop_box_stops_every_service_and_the_next_call_starts_them` replaced the restart test).
 - `node --test images/agent-base/dat-box.test.mjs`: 9 pass.
-- Local e2e (temp root, calcstack sandbox with `agent_shell: true`, one Haiku lead): three `dat-box` calls (`app`, `redis`, `app`), all exit 0; `hello-from-box`, `PONG` and the `node --test` pass count reached the agent; `box_up` and `box_shell_closed` (restarted `app`, `redis`; nothing reverted) recorded; no leftovers.
+- Local e2e (temp root, calcstack sandbox with `agent_shell: true`, one Haiku lead): three `dat-box` calls (`app`, `redis`, `app`), all exit 0; `hello-from-box`, `PONG` and the `node --test` pass count reached the agent; `box_up` and `box_shell_closed` (restarted `app`, `redis`; nothing reverted) recorded; no leftovers. Run before the grill fixes: `box_shell_closed` now has `stopped` instead of `restarted`; not rerun.
 
 ## Still open
 
@@ -20,9 +20,21 @@ Plan: `docs/superpowers/plans/2026-10-29-agent-box-shell.md`
 ## Known limits (accepted)
 
 - Nested repositories that already exist under a read-only path are one opaque entry; their contents aren't checked. New ones are removed.
-- A `from` file replaced by rename while a laptop box runs: only the new value is redacted.
-- `mode: ro` jobs copy the read-only tree to a private store (reflink on btrfs/xfs, full copy on ext4); stores of a crashed dat are not reaped.
-- A service restart failure at job end is logged, not fatal.
+- A mounted `files:` entry replaced by rename while a laptop box runs (an editor's safe write; checkout files and `from` files alike): only the new value is redacted.
+- `mode: ro` jobs copy the read-only tree to a private store (reflink on btrfs/xfs, full copy on ext4). Every shell job has a store and a socket dir; ones a crashed dat or daemon left are removed at its next start (`boxshell::reap_leftovers`).
+- Lines of a multi-line secret under 8 characters (the last line of a base64 body) are not redacted on their own.
+- A writable `.gitignore` that is a fifo (outside the read-only paths) can still hang host git (`commit_all`) after the job: an agent without a shell could always do that.
+
+## Grill fixes (2026-10-30)
+
+Two adversarial reviews (`/tmp/grill/claude-findings.md`, `/tmp/grill/codex-findings.md`), fixed as A–N of the fix brief:
+
+- Close stops every inner container of the box (called services or not, what ran in them, containers they started), sweeps, then restores; the next `ensure` runs `compose up -d`. A box that can't be stopped is torn down; if that fails, the job fails (was: only touched services restarted, failures logged). `<wt>.box-shell` marks an open shell: serve and daemon startup, and the next shell start, stop the box first; the start also resets the worktree.
+- A gateway holds a per-worktree lock until its close (also a dropped one's background close) is done; the next gateway, and the executor's git, gate, restart and forget on that worktree, wait for it.
+- Restore also lists with today's ignore rules: a file un-ignored since `take` is removed. Fifo rule files are removed before git runs; `git ls-files` is killed after 300 s.
+- At most 8 connections per gateway, a 10 s deadline for the request line, accept errors retried.
+- Redaction: `reverted` paths and service names in client lines and events; compose and docker diagnostics on kill, stop, sweep and teardown paths (scrubbed with `data/boxes/<key>/mounted.json`, the files the box mounted); multi-line values line by line; plain words aren't secrets; an unreadable mounted file fails closed (a call is refused, a gate's output withheld); `from` files must be readable. A gate keeps its result when today's `files:` don't resolve but the box's mounted files do.
+- `compose_services` reads only a regular file of at most 1 MiB, never through a symlink. Codex jobs' prompt says 480 s and nothing about Bash timeouts.
 
 ## Pre-existing bug found (not from this branch)
 
