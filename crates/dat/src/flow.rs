@@ -2564,6 +2564,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_mcp_role_is_refused_on_a_worker() {
+        let w = WorkerRun::new().await;
+        let mut app = w.app();
+        let mut ctx = w.started(&app).await;
+        app.agents.get_mut("lead").unwrap().mcp = vec![("loki".into(), "loki_query".into())];
+        let e = app.agent("W-1", &mut ctx, "lead", json!({})).await.unwrap_err().to_string();
+        assert_eq!(e, "role lead uses MCP servers, which run on this machine only; this run is on worker w");
+        assert!(app.load("W-1").unwrap().2.remote_op.is_none(), "nothing was sent to the worker");
+    }
+
+    #[tokio::test]
     async fn publish_refuses_worker_history_without_the_runs_start() {
         let w = WorkerRun::new().await;
         let app = w.app();
