@@ -77,23 +77,38 @@ fn ls(wt: &Path, flags: &[&str], specs: &[String]) -> Result<Vec<PathBuf>> {
         ensure!(out.status.success(), "git ls-files: {}", String::from_utf8_lossy(&out.stderr).trim());
         // A directory git can't open hides what's in it (a command may have made it so): the
         // owner gets rwx on it back, and git lists again.
-        let locked: Vec<&[u8]> = out.stderr.split(|b| *b == b'\n')
-            .filter_map(|l| l.strip_prefix(b"warning: could not open directory '".as_slice()))
-            .filter_map(|l| Some(&l[..l.windows(3).rposition(|w| w == b"': ")?])).collect();
+        let locked = unopened_dirs(&out.stderr);
         if locked.is_empty() {
             // Names are bytes (any file name); a nested repository comes as `dir/`: one entry,
             // named without the slash.
             return Ok(out.stdout.split(|b| *b == 0).filter(|p| !p.is_empty())
                 .map(|p| PathBuf::from(OsStr::from_bytes(p.strip_suffix(b"/").unwrap_or(p)))).collect());
         }
-        for d in locked {
+        // Fail closed: a name we can't find again (or a warning we can't parse) may hide files.
+        ensure!(!locked.iter().any(Option::is_none), "git ls-files: {}", String::from_utf8_lossy(&out.stderr).trim());
+        for d in locked.into_iter().flatten() {
             let rel = Path::new(OsStr::from_bytes(d.strip_suffix(b"/").unwrap_or(d)));
-            if let Some((dir, name)) = parent(wt, rel, false)? {
-                unlock_dir(&dir, &name).with_context(|| format!("{}: git can't open it", rel.display()))?;
-            }
+            let (dir, name) = parent(wt, rel, false)?.with_context(|| format!("{:?}: git can't open it, and it isn't a directory here", rel))?;
+            unlock_dir(&dir, &name).with_context(|| format!("{:?}: git can't open it", rel))?;
         }
     }
     bail!("git ls-files: directories it can't open keep turning up")
+}
+
+/// Every directory git's stderr says it could not open, from the whole buffer: a name is raw
+/// and may hold newlines. `None` for a warning without the `': ` that ends the name.
+fn unopened_dirs(stderr: &[u8]) -> Vec<Option<&[u8]>> {
+    const MARK: &[u8] = b"could not open directory '";
+    let mut found = vec![];
+    let mut rest = stderr;
+    while let Some(i) = rest.windows(MARK.len()).position(|w| w == MARK) {
+        rest = &rest[i + MARK.len()..];
+        match rest.windows(3).position(|w| w == b"': ") {
+            Some(end) => { found.push(Some(&rest[..end])); rest = &rest[end + 3..]; }
+            None => { found.push(None); break; }
+        }
+    }
+    found
 }
 
 /// `specs` minus the `except` paths; with only exclusions git lists the whole tree.
@@ -752,6 +767,49 @@ mod tests {
         assert_eq!(changed, ["tests/a.php"]);
         assert!(err.unwrap().to_string().contains("backend/tests/t.php"));
         assert_eq!(fs::read_to_string(p.join("tests/a.php")).unwrap(), "A");
+    }
+
+    /// Re-review N1: git prints the name of a directory it can't open raw, newlines and all;
+    /// the files in one still go.
+    #[test]
+    fn an_unreadable_directory_with_a_newline_in_its_name_does_not_hide_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = repo();
+        let p = d.path();
+        let s = take(p, &ro(&["tests"]), false, &[]);
+        let odd = p.join("tests/a\nb");
+        fs::create_dir_all(&odd).unwrap();
+        fs::write(odd.join("EvilTest.php"), "e").unwrap();
+        fs::set_permissions(&odd, fs::Permissions::from_mode(0o000)).unwrap();
+        let (changed, err) = s.restore(p);
+        if odd.exists() { fs::set_permissions(&odd, fs::Permissions::from_mode(0o755)).unwrap(); }
+        assert!(err.is_none(), "{err:?}");
+        assert_eq!(changed, ["tests/a\nb/EvilTest.php"]);
+        assert!(!odd.join("EvilTest.php").exists());
+    }
+
+    #[test]
+    fn unopened_dirs_reads_raw_names_and_flags_what_it_cannot_parse() {
+        let err = b"warning: could not open directory 'tests/a\nb/': Permission denied\nwarning: could not open directory 'x/': Permission denied\n";
+        assert_eq!(unopened_dirs(err), [Some(b"tests/a\nb/".as_slice()), Some(b"x/".as_slice())]);
+        assert_eq!(unopened_dirs(b"warning: could not open directory 'cut"), [None]);
+        assert!(unopened_dirs(b"").is_empty());
+    }
+
+    /// Re-review N1: a directory git names that can't be found again fails the listing.
+    #[test]
+    fn a_named_directory_that_cannot_be_found_fails_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = repo();
+        let p = d.path();
+        // Unreadable, and its name has `': ` in it: git's warning can't be cut at the right place.
+        let odd = p.join("tests/x': y");
+        fs::create_dir_all(&odd).unwrap();
+        fs::write(odd.join("EvilTest.php"), "e").unwrap();
+        fs::set_permissions(&odd, fs::Permissions::from_mode(0o000)).unwrap();
+        let r = ls(p, &["--exclude-standard"], &["tests".into()]);
+        fs::set_permissions(&odd, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(r.is_err(), "{r:?}");
     }
 
     /// Final review I2: a directory the command made read-only (or unreadable) doesn't keep
