@@ -222,9 +222,10 @@ pub fn snapshot_tree(wt: &Path) -> Result<String> {
     let index = git(wt, &["rev-parse", "--git-path", "dat-snapshot.index"])?;
     let index = if Path::new(&index).is_absolute() { PathBuf::from(index) } else { wt.join(index) };
     let _ = std::fs::remove_file(&index);
+    // Git's stderr names files (one may hold a mounted value; a worker stores op results).
     let run = |args: &[&str]| -> Result<String> {
         let out = git_cmd(wt)?.env("GIT_INDEX_FILE", &index).args(args).output()?;
-        ensure!(out.status.success(), "git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+        ensure!(out.status.success(), "git {} failed in {} ({})", args.join(" "), wt.display(), out.status);
         Ok(String::from_utf8(out.stdout)?.trim().to_string())
     };
     let tree = run(&["read-tree", "HEAD"]).and_then(|_| run(&["add", "-A"])).and_then(|_| run(&["write-tree"]));
@@ -245,7 +246,8 @@ pub fn put_back(wt: &Path, base: &str, specs: &[String]) -> Result<usize> {
         let mut cmd = git_cmd(wt)?;
         if literal { cmd.env("GIT_LITERAL_PATHSPECS", "1"); }
         let out = cmd.args(&args).output()?;
-        ensure!(out.status.success(), "git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+        // Not git's stderr: it names files.
+        ensure!(out.status.success(), "git {} failed in {} ({})", args[0], wt.display(), out.status);
         Ok(out.stdout)
     };
     run(with(&["add", "-A"]), false)?;
@@ -583,10 +585,36 @@ mod tests {
         git(&wt, &["add", "-A"]).unwrap();
         git(&wt, &["commit", "-qm", "base"]).unwrap();
         let base = head(&wt).unwrap();
-        let long = "n".repeat(200);
-        for i in 0..12_000 { std::fs::write(wt.join(format!("tests/{long}{i}")), "").unwrap(); }
-        assert_eq!(put_back(&wt, &base, &["tests".into()]).unwrap(), 12_000);
+        // ~700-byte names: 3,200 of them are over the 2 MiB a command line may hold.
+        let deep = wt.join("tests").join("a".repeat(250)).join("b".repeat(250));
+        std::fs::create_dir_all(&deep).unwrap();
+        let long = "n".repeat(190);
+        for i in 0..3_200 { std::fs::write(deep.join(format!("{long}{i}")), "").unwrap(); }
+        let argv: usize = std::fs::read_dir(&deep).unwrap().map(|e| e.unwrap().path().strip_prefix(&wt).unwrap().as_os_str().len() + 1).sum();
+        assert!(argv > 2 * 1024 * 1024, "{argv} bytes: would fit on a command line");
+        assert_eq!(put_back(&wt, &base, &["tests".into()]).unwrap(), 3_200);
         assert_eq!(std::fs::read_dir(wt.join("tests")).unwrap().count(), 1);
+    }
+
+    /// Grill round 4: git's errors name files (one may hold a mounted value), and a worker
+    /// stores op results: `snapshot_tree` and `put_back` errors don't carry them.
+    #[test]
+    fn snapshot_and_put_back_errors_name_no_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("wt");
+        init_repo(&wt, "main");
+        std::fs::write(wt.join("a"), "a").unwrap();
+        git(&wt, &["add", "-A"]).unwrap();
+        git(&wt, &["commit", "-qm", "base"]).unwrap();
+        let base = head(&wt).unwrap();
+        let f = wt.join("glpat-abcdefgh12345");
+        std::fs::write(&f, "x").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let e1 = format!("{:#}", snapshot_tree(&wt).unwrap_err());
+        let e2 = format!("{:#}", put_back(&wt, &base, &[":/".into()]).unwrap_err());
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        for e in [e1, e2] { assert!(!e.contains("glpat"), "{e}"); }
     }
 
     fn put_back_restores_only_the_given_paths_inner() {

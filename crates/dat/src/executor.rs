@@ -330,6 +330,32 @@ async fn close_shell<T>(shell: BoxShell, out: Result<T>) -> Result<T> {
     })
 }
 
+/// `r`, its error scrubbed of box `key`'s mounted values (`stack::scrub`): git and gate errors
+/// name files, and they leave this machine (a worker stores op results; the laptop, events).
+fn scrubbed<T>(root: &Path, key: &str, r: Result<T>) -> Result<T> {
+    r.map_err(|e| anyhow::anyhow!(stack::scrub(root, key, &format!("{e:#}"))))
+}
+
+/// One git op on `wt`.
+fn git_op(wt: &Path, op: GitOp) -> Result<GitOut> {
+    Ok(match op {
+        GitOp::Head => GitOut::Text(git::head(wt)?),
+        GitOp::Diff { base, stat } => GitOut::Text(git::diff(wt, &base, stat)?),
+        GitOp::CommitAll { message } => GitOut::Commit(git::commit_all(wt, &message)?),
+        GitOp::ResetTo { sha } => {
+            git::reset_to(wt, &sha)?;
+            GitOut::Done
+        }
+        GitOp::Squash { base, message } => {
+            git::squash(wt, &base, &message)?;
+            GitOut::Done
+        }
+        GitOp::Rebase { from, onto } => GitOut::Text(git::rebase(wt, &from, &onto)?.join("\n")),
+        GitOp::SnapshotTree => GitOut::Text(git::snapshot_tree(wt)?),
+        GitOp::PutBack { base, paths } => GitOut::Text(git::put_back(wt, &base, &paths)?.to_string()),
+    })
+}
+
 /// This machine: today's runner, gates, stack and git code.
 #[derive(Debug, Clone)]
 pub struct LocalExecutor {
@@ -361,7 +387,7 @@ impl LocalExecutor {
     /// `boxshell::settle_worktree` for worktree `wt`, whose name is its run's key.
     async fn settle(&self, wt: &Path) -> Result<()> {
         let key = wt.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        crate::boxshell::settle_worktree(&self.root, key, wt).await
+        scrubbed(&self.root, key, crate::boxshell::settle_worktree(&self.root, key, wt).await)
     }
 
     fn worktree(&self, key: &str) -> PathBuf {
@@ -410,7 +436,7 @@ impl LocalExecutor {
         let job_dir = runner::job_dir(&self.root, &spec.id, &spec.input)?;
         if let Some(wt) = &spec.worktree { self.settle(wt).await?; }
         let shell = match &spec.shell {
-            Some(s) => Some(self.open_shell(&spec.id, s, sink).await?),
+            Some(s) => Some(scrubbed(&self.root, &s.gate.key, self.open_shell(&spec.id, s, sink).await)?),
             None => None,
         };
         let job = runner::Job {
@@ -425,10 +451,14 @@ impl LocalExecutor {
             box_socket: shell.as_ref().map(BoxShell::sock),
         };
         let out = runner::run_with(&job, &spec.schema, &spec.prompt, |line, signal| on_line(line, signal)).await;
-        match shell {
+        let out = match shell {
             Some(shell) => close_shell(shell, out).await,
             None => out,
-        }
+        };
+        // A failed close or reset quotes git, which names files.
+        let key = spec.shell.as_ref().map(|s| s.gate.key.clone())
+            .or_else(|| spec.worktree.as_ref().and_then(|w| w.file_name()).map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
+        scrubbed(&self.root, &key, out)
     }
 }
 
@@ -464,7 +494,8 @@ impl Executor for LocalExecutor {
     fn restart<'a>(&'a self, wt: &'a Path, branch: &'a str, base: &'a str) -> BoxFut<'a, ()> {
         Box::pin(async move {
             self.settle(wt).await?;
-            git::restart(wt, branch, base)?;
+            let key = wt.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            scrubbed(&self.root, key, git::restart(wt, branch, base))?;
             let _ = std::fs::remove_file(gates::marker(wt));
             Ok(())
         })
@@ -500,13 +531,16 @@ impl Executor for LocalExecutor {
 
     fn gate<'a>(&'a self, spec: &'a GateSpec, kind: GateKind, sink: stack::Sink) -> BoxFut<'a, Vec<GateResult>> {
         Box::pin(async move {
-            crate::boxshell::settle_worktree(&self.root, &spec.key, &spec.wt).await?;
+            scrubbed(&self.root, &spec.key, crate::boxshell::settle_worktree(&self.root, &spec.key, &spec.wt).await)?;
             let t = self.target(spec, sink)?;
-            Ok(match kind {
-                GateKind::Setup => gates::setup(&t).await?.into_iter().collect(),
-                GateKind::Tests => gates::tests(&t).await?.into_iter().collect(),
-                GateKind::Green => gates::green(&t).await?,
-            })
+            let out = async {
+                Ok(match kind {
+                    GateKind::Setup => gates::setup(&t).await?.into_iter().collect(),
+                    GateKind::Tests => gates::tests(&t).await?.into_iter().collect(),
+                    GateKind::Green => gates::green(&t).await?,
+                })
+            }.await;
+            scrubbed(&self.root, &spec.key, out)
         })
     }
 
@@ -514,22 +548,8 @@ impl Executor for LocalExecutor {
         Box::pin(async move {
             // A cancelled job's box shell may still be putting its read-only paths back.
             self.settle(wt).await?;
-            Ok(match op {
-                GitOp::Head => GitOut::Text(git::head(wt)?),
-                GitOp::Diff { base, stat } => GitOut::Text(git::diff(wt, &base, stat)?),
-                GitOp::CommitAll { message } => GitOut::Commit(git::commit_all(wt, &message)?),
-                GitOp::ResetTo { sha } => {
-                    git::reset_to(wt, &sha)?;
-                    GitOut::Done
-                }
-                GitOp::Squash { base, message } => {
-                    git::squash(wt, &base, &message)?;
-                    GitOut::Done
-                }
-                GitOp::Rebase { from, onto } => GitOut::Text(git::rebase(wt, &from, &onto)?.join("\n")),
-                GitOp::SnapshotTree => GitOut::Text(git::snapshot_tree(wt)?),
-                GitOp::PutBack { base, paths } => GitOut::Text(git::put_back(wt, &base, &paths)?.to_string()),
-            })
+            let key = wt.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            scrubbed(&self.root, key, git_op(wt, op))
         })
     }
 
@@ -803,6 +823,30 @@ mod tests {
         let out = exec.git(&wt, GitOp::PutBack { base, paths: vec!["tests".into()] }).await.unwrap();
         assert!(!format!("{out:?}").contains("glpat"), "{out:?}");
         assert!(!wt.join("tests/glpat-abcdefgh12345").exists());
+    }
+
+    /// Grill round 4: git's errors name files, and a worker stores op results (and the laptop
+    /// events): every git op's error leaves the executor scrubbed of the box's mounted values.
+    #[tokio::test]
+    async fn git_errors_are_scrubbed() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("K-7");
+        std::fs::create_dir_all(&wt).unwrap();
+        git(&wt, &["init", "-q"]);
+        let src = tmp.path().join("box.env");
+        std::fs::write(&src, "TOKEN=glpat-abcdefgh12345\n").unwrap();
+        let dir = tmp.path().join("data/boxes/K-7");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("mounted.json"), serde_json::to_vec(&[&src]).unwrap()).unwrap();
+        let f = wt.join("glpat-abcdefgh12345");
+        std::fs::write(&f, "x").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let exec = LocalExecutor::new(tmp.path(), Default::default());
+        let e = exec.git(&wt, GitOp::CommitAll { message: "m".into() }).await.unwrap_err();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let e = format!("{e:#}");
+        assert!(!e.contains("glpat") && e.contains("[redacted]"), "{e}");
     }
 
     async fn settled_before_use() {
