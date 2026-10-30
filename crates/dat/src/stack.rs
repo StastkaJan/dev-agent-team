@@ -1349,7 +1349,7 @@ fn running_state(ok: bool, stdout: &str, stderr: &str) -> Result<bool> {
     match (ok, stdout.trim()) {
         (true, "true") => Ok(true),
         (true, "false") => Ok(false),
-        (false, _) if stderr.contains("No such") => Ok(false),
+        (false, _) if stderr.to_ascii_lowercase().contains("no such") => Ok(false),
         _ => bail!("docker inspect: {}", if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() }),
     }
 }
@@ -3223,6 +3223,7 @@ mod tests {
         assert!(running_state(true, "true\n", "").unwrap());
         assert!(!running_state(true, "false\n", "").unwrap());
         assert!(!running_state(false, "", "Error: No such object: dat-box-K").unwrap());
+        assert!(!running_state(false, "", "error: no such object: dat-box-K").unwrap(), "docker 29 says it in lower case");
         assert!(running_state(false, "", "Cannot connect to the Docker daemon").is_err());
         assert!(running_state(true, "", "").is_err());
     }
