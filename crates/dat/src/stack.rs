@@ -632,9 +632,15 @@ fn inside_checkout(inside: &Path, src: &Path, rel: &str) -> anyhow::Result<()> {
 }
 
 /// Each worktree path must still be ignored in the run's branch: a mounted file is never committed.
+/// Blocking, and bounded: a fifo rule file is removed first (git would block on it), and git is
+/// killed after `guard::GIT_LIMIT`.
 pub fn check_branch_ignores(wt: &Path, rels: &[String]) -> anyhow::Result<()> {
+    if rels.is_empty() { return Ok(()); }
+    crate::boxshell::guard::remove_special_rule_files(wt, rels, false, &Default::default())?;
     for rel in rels {
-        let ignored = crate::git::git_cmd(wt)?.args(["check-ignore", "-q", "--", rel]).output()?;
+        let mut cmd = crate::git::git_cmd(wt)?;
+        cmd.args(["check-ignore", "-q", "--", rel]);
+        let ignored = crate::boxshell::guard::output_within(cmd, crate::boxshell::guard::GIT_LIMIT).context("git check-ignore")?;
         ignore_verdict(ignored.status.code(), &String::from_utf8_lossy(&ignored.stderr), rel)?;
     }
     Ok(())
@@ -829,6 +835,11 @@ pub fn scrub(root: &Path, key: &str, text: &str) -> String {
     }
 }
 
+/// How to get a box whose mounted files can't be read for redaction going again.
+fn down_hint(key: &str) -> String {
+    format!("fix the file or run `dat stack down {key}`, and the next box mounts today's `files:`")
+}
+
 /// `data/boxes/<key>/mounted.json`: the files box `key` mounted at its start (on a worker, its
 /// copies in `files/`), for redaction that doesn't depend on today's `files:` resolving.
 fn mounted_list(root: &Path, key: &str) -> PathBuf {
@@ -838,19 +849,25 @@ fn mounted_list(root: &Path, key: &str) -> PathBuf {
 /// Secret values of the files box `key` mounted: `mounted.json`, and the worker copies of a box
 /// made before that file existed. No box dir: none.
 fn mounted_secrets(root: &Path, key: &str) -> Result<Vec<String>> {
-    crate::redact::secrets(&mounted_files(root, key)?)
+    crate::redact::secrets(&mounted_files(root, key)?).with_context(|| down_hint(key))
 }
 
+/// What box `key` mounted. No box dir: nothing. A box dir without `mounted.json` (a box made
+/// before it existed) is an error, unless it has its worker copies: nothing says what it mounted.
 fn mounted_files(root: &Path, key: &str) -> Result<Vec<(PathBuf, String)>> {
     if !valid_key(key) { return Ok(vec![]); }
+    let dir = box_dir(root, key);
+    let copies: Vec<(PathBuf, String)> = std::fs::read_dir(dir.join("files")).into_iter().flatten().flatten().map(|e| (e.path(), String::new())).collect();
     let mut files: Vec<(PathBuf, String)> = match std::fs::read(mounted_list(root, key)) {
         Ok(b) => serde_json::from_slice::<Vec<PathBuf>>(&b).context("mounted.json")?.into_iter().map(|p| (p, String::new())).collect(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::ensure!(!dir.join("state.json").exists() || dir.join("files").exists(),
+                "box {key} has no list of the files it mounted (made by an older dat): `dat stack down {key}` rebuilds it");
+            vec![]
+        }
         Err(e) => return Err(e).context("mounted.json"),
     };
-    if let Ok(d) = std::fs::read_dir(box_dir(root, key).join("files")) {
-        files.extend(d.flatten().map(|e| (e.path(), String::new())));
-    }
+    files.extend(copies);
     Ok(files)
 }
 
@@ -1100,7 +1117,8 @@ async fn exec_timeout(t: &Target, name: &str, cmd: &str, timeout: Duration) -> R
     };
     settle_sweep(&t.root, &t.key, sweep(&t.key).await, &t.sink)?;
     // The gate ran: its verdict stands even when its output can't be scrubbed.
-    let output = match box_secrets(t, stack) {
+    let found = { let (t, stack) = (t.clone(), stack.clone()); tokio::task::spawn_blocking(move || box_secrets(&t, &stack)).await? };
+    let output = match found {
         Ok(secrets) => finish_output(&text, &secrets),
         Err(e) => format!("[dat] the output is withheld: the mounted `files:` could not be read for redaction ({})",
             scrub(&t.root, &t.key, &format!("{e:#}"))),
@@ -1210,7 +1228,7 @@ pub async fn shell(t: &Target, service: Option<&str>, cmd: &str, timeout: Durati
 /// services (called or not), whatever ran in them, and containers a service started through
 /// the inner daemon. More than one pass, as one may start another. Fails unless none runs.
 const STOP_ALL: &str = "for pass in 1 2 3; do c=$(docker ps -q) || exit 1; [ -z \"$c\" ] && exit 0; \
-    docker stop -t 10 $c >/dev/null; done; [ -z \"$(docker ps -q)\" ]";
+    docker stop -t 10 $c >/dev/null; done; c=$(docker ps -q) || exit 1; [ -z \"$c\" ]";
 
 /// `data/boxes/<key>/stopped`: `stop_box` stopped the stack; the next `ensure` starts it again.
 fn stopped_marker(root: &Path, key: &str) -> PathBuf {
@@ -1223,27 +1241,36 @@ fn stopped_marker(root: &Path, key: &str) -> PathBuf {
 /// worktree is swept back to the host user. No running box: nothing to do. Errors are
 /// scrubbed. The caller holds the key lock.
 pub async fn stop_box(root: &Path, key: &str, sink: &Sink) -> Result<()> {
-    if !box_running(key)? { return Ok(()); }
     // Before a teardown removes the box dir that names them.
     let secrets = mounted_secrets(root, key);
     let scrubbed = |text: &str| match &secrets {
         Ok(s) => crate::redact::redact(text, s),
         Err(e) => format!("[diagnostic withheld: {e:#}]"),
     };
-    let marked = std::fs::write(stopped_marker(root, key), "").map_err(anyhow::Error::from);
-    let stopped = match marked {
-        Ok(()) => match in_box(key, STOP_ALL, Duration::from_secs(300)).await {
-            Ok((true, _)) => Ok(()),
-            Ok((false, out)) => Err(out),
-            Err(e) => Err(format!("{e:#}")),
+    // Not knowing whether it runs is a failed stop, not a stopped box.
+    let stopped = match box_running(key) {
+        Ok(false) => return Ok(()),
+        Err(e) => Err(format!("can't tell whether it runs: {e:#}")),
+        Ok(true) => match std::fs::write(stopped_marker(root, key), "") {
+            Ok(()) => match in_box(key, STOP_ALL, Duration::from_secs(300)).await {
+                Ok((true, _)) => Ok(()),
+                Ok((false, out)) => Err(out),
+                Err(e) => Err(format!("{e:#}")),
+            },
+            Err(e) => Err(format!("marking the box: {e:#}")),
         },
-        Err(e) => Err(format!("marking the box: {e:#}")),
     };
     if let Err(why) = stopped {
         eprintln!("{}: stopping its containers failed ({}); removing the box", box_name(key), scrubbed(why.trim()));
         return teardown_locked(root, key).await.map_err(|e| anyhow::anyhow!("removing {}: {}", box_name(key), scrubbed(&format!("{e:#}"))));
     }
-    settle_sweep(root, key, sweep(key).await, sink)
+    let swept = sweep(key).await;
+    if swept.is_err() && matches!(box_running(key), Ok(false)) {
+        // The box died after the stop: nothing writes any more; teardown checks the worktree.
+        let _ = std::fs::remove_file(box_dir(root, key).join("ready"));
+        return Ok(());
+    }
+    settle_sweep(root, key, swept, sink)
 }
 
 /// A reused box `stop_box` stopped: its stack up again (`compose up -d`, as at setup). False
@@ -1311,9 +1338,20 @@ fn tolerate_sweep_error(sweep_ran: bool, still_running: bool) -> bool {
     !sweep_ran && !still_running
 }
 
+/// Whether box `key` runs. Only a container docker says doesn't exist counts as not running:
+/// a failed `docker inspect` is an error, never "nothing runs".
 fn box_running(key: &str) -> Result<bool> {
     let out = docker(&["inspect", "-f", "{{.State.Running}}", &box_name(key)])?;
-    Ok(String::from_utf8_lossy(&out.stdout).trim() == "true")
+    running_state(out.status.success(), &String::from_utf8_lossy(&out.stdout), &stderr(&out))
+}
+
+fn running_state(ok: bool, stdout: &str, stderr: &str) -> Result<bool> {
+    match (ok, stdout.trim()) {
+        (true, "true") => Ok(true),
+        (true, "false") => Ok(false),
+        (false, _) if stderr.contains("No such") => Ok(false),
+        _ => bail!("docker inspect: {}", if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() }),
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1355,7 +1393,8 @@ pub fn box_files(t: &Target, stack: &Stack) -> Result<Vec<(PathBuf, String)>> {
 /// but the box is up, the files it mounted are enough: they are what it can print. A mounted
 /// file that can't be read is an error.
 pub fn box_secrets(t: &Target, stack: &Stack) -> Result<Vec<String>> {
-    let mounted = mounted_files(&t.root, &t.key)?;
+    // No list (an older box): today's files, which a reuse rebuilds it with (`ensure`).
+    let mounted = mounted_files(&t.root, &t.key).unwrap_or_default();
     let files = match box_files(t, stack) {
         Ok(f) => [f, mounted].concat(),
         Err(e) if mounted_list(&t.root, &t.key).exists() => {
@@ -1364,7 +1403,7 @@ pub fn box_secrets(t: &Target, stack: &Stack) -> Result<Vec<String>> {
         }
         Err(e) => return Err(e),
     };
-    crate::redact::secrets(&files)
+    crate::redact::secrets(&files).with_context(|| down_hint(&t.key))
 }
 
 /// What the box mounts. On a worker: copies in `data/boxes/<key>/files` (dir 0700, files their
@@ -1401,7 +1440,15 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
             if let Uplink::Egress(ip) = box_net_up(&t.root, &t.key, proxy_key.as_deref())? {
                 route_box(&t.key, &ip).await?;
             }
-            if start_stopped(t, stack).await {
+            if !mounted_list(&t.root, &t.key).exists() {
+                if stack.files.is_empty() {
+                    std::fs::write(mounted_list(&t.root, &t.key), "[]")?;
+                } else {
+                    // Made by an older dat: what it mounted is unknown, so redaction can't trust it.
+                    let _ = std::fs::remove_file(box_dir(&t.root, &t.key).join("ready"));
+                }
+            }
+            if mounted_list(&t.root, &t.key).exists() && start_stopped(t, stack).await {
                 return Ok(None);
             }
         }
@@ -3155,6 +3202,46 @@ mod tests {
         std::fs::remove_file(src.join(".env.local")).unwrap();
         assert!(box_secrets(&t, &stack).is_err(), "a mounted file that can't be read fails closed");
         assert!(scrub(&root, "K-2", "glpat-abcdefgh12345").contains("withheld"));
+    }
+
+    /// Grill round 2 (Codex X-7): a box made before `mounted.json` existed has no list of what
+    /// it mounted: that is not "no secrets", so its diagnostics are withheld.
+    #[test]
+    fn a_box_without_its_mounted_list_withholds_diagnostics() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        assert_eq!(scrub(root, "K-3", "no box: glpat-abcdefgh12345"), "no box: glpat-abcdefgh12345");
+        std::fs::create_dir_all(box_dir(root, "K-3")).unwrap();
+        std::fs::write(box_dir(root, "K-3").join("state.json"), "{}").unwrap();
+        let out = scrub(root, "K-3", "compose: glpat-abcdefgh12345");
+        assert!(!out.contains("glpat") && out.contains("withheld") && out.contains("dat stack down K-3"), "{out}");
+    }
+
+    /// Grill round 2 (Codex N1): only a container docker says doesn't exist is "not running".
+    #[test]
+    fn a_failed_inspect_is_not_a_stopped_box() {
+        assert!(running_state(true, "true\n", "").unwrap());
+        assert!(!running_state(true, "false\n", "").unwrap());
+        assert!(!running_state(false, "", "Error: No such object: dat-box-K").unwrap());
+        assert!(running_state(false, "", "Cannot connect to the Docker daemon").is_err());
+        assert!(running_state(true, "", "").is_err());
+    }
+
+    /// Grill round 2 (Codex N1): `STOP_ALL` fails when its last `docker ps` fails, instead of
+    /// taking the empty output for "nothing runs".
+    #[test]
+    fn stop_all_fails_when_docker_cannot_tell() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let n = d.path().join("n");
+        let docker = d.path().join("docker");
+        std::fs::write(&docker, format!("#!/bin/sh\ncase \"$1\" in\n  ps) c=$(cat {n} 2>/dev/null || echo 0); echo $((c+1)) > {n}\n     \
+            [ \"$c\" -lt 3 ] && echo still_running && exit 0; echo 'daemon list failed' >&2; exit 1;;\n  *) exit 1;;\nesac\n", n = n.display())).unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", d.path().display(), std::env::var("PATH").unwrap());
+        let st = std::process::Command::new("sh").arg("-c").arg(STOP_ALL).env("PATH", &path).status().unwrap();
+        assert!(!st.success(), "a failed last `docker ps` passed for nothing running");
+        assert_eq!(std::fs::read_to_string(&n).unwrap().trim(), "4");
     }
 
     /// Codex review: `prepare` printed a mounted token, then failed.
