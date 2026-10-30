@@ -98,12 +98,16 @@ pub struct Ctx {
     pub note: Option<String>,
     /// Set for the review track (someone else's PR), §3.5.
     pub review: Option<crate::review::Review>,
+    /// The AI review of the team's own branch, before I look at it.
+    pub self_review: Option<crate::review::SelfReview>,
     /// The worker that owns this run; `None` is this machine (spec §3.2). Set by `--on`.
     pub worker: Option<String>,
     /// The agent job running on the worker, so a restarted `dat serve` follows it again.
     pub remote_op: Option<RemoteOp>,
     /// The last checkpoint fetched back from the worker into `refs/dat/run/<key>`.
     pub synced_sha: Option<String>,
+    /// Head of what the last push put on the PR branch; later pushes add commits on top of it.
+    pub pushed_sha: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -893,7 +897,8 @@ impl App {
             Planning if self.is_light(ctx)? => self.light_work(key, ctx).await?,
             Planning => self.planning(key, ctx).await?,
             Chunks => self.chunks(key, ctx).await?,
-            CodeReview | Verify => self.before_pr(key, ctx)?,
+            CodeReview => self.self_review(key, ctx).await?,
+            Verify => self.before_pr(key, ctx)?,
             PrDraft => self.pr_draft(key, ctx).await?,
             CiWait => self.ci_wait(key, ctx).await?,
             Uat => PrReady,
@@ -964,12 +969,13 @@ impl App {
     }
 
     /// PR_DRAFT, or LOCAL_REVIEW first when the profile wants the branch looked at before a push.
-    fn before_pr(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
+    pub(crate) fn before_pr(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
         if !self.profile.vcs_defaults.review_before_pr {
             return Ok(IssueState::PrDraft);
         }
         ctx.inbox = Some(self.inbox_add(key, "local_review", &format!("{key}: code ready, review before PR"),
-            json!({"how": "check the Code review tab; answer `approve` to push and open the PR, or give corrections"}))?);
+            json!({"how": "check the Code review tab; answer `approve` to push, or give corrections",
+                "pr": ctx.pr, "continues": ctx.existing_pr.is_some(), "incremental": ctx.pushed_sha.is_some()}))?);
         Ok(IssueState::LocalReview)
     }
 
@@ -1658,6 +1664,7 @@ impl App {
                 resolve, then `retry`.", conflicts.join(", "), ctx.branch.clone().unwrap_or_default());
         }
         ctx.base_sha = Some(onto.clone());
+        ctx.pushed_sha = None; // the rebase rewrote what was pushed
         self.event(key, "rebased", json!({"onto": onto, "branch": target}))?;
         self.save_ctx(key, ctx)?;
         let mut failed = false;
@@ -1696,8 +1703,10 @@ impl App {
             let content = p["sections"][section].as_str().unwrap_or("").trim().to_string();
             body.push_str(&format!("\n\n{section}\n{content}\n"));
         }
-        exec.squash(&wt, &base, &text("title")).await?;
+        // Commits already pushed to the PR stay as they are: this round's work goes on top.
+        exec.squash(&wt, ctx.pushed_sha.as_ref().unwrap_or(&base), &text("title")).await?;
         self.publish(key, ctx, &repo, &*exec).await?;
+        ctx.pushed_sha = Some(exec.head(&wt).await?);
         let branch = ctx.branch.clone().context("branch")?;
         let vcs = Vcs::for_repo(&self.root, &repo)?;
         let draft = repo.has_uat() && self.profile.vcs_defaults.draft_until_uat;

@@ -423,6 +423,8 @@ struct Review {
     base: String,
     branch: Option<String>,
     pr_url: Option<String>,
+    /// The diff is only what came after the last push to the PR.
+    incremental: bool,
     pr_body: Option<String>,
     /// Review track: team-drafted comments (verified findings) to prefill.
     pr_review: bool,
@@ -437,7 +439,9 @@ async fn review(key: String) -> Result<Review, String> {
         .query_row("SELECT ctx FROM issues WHERE key = ?1", [&key], |r| r.get::<_, String>(0))
         .map_err(|e| format!("{key}: {e}"))
         .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))?;
-    let (Some(wt), Some(base)) = (ctx["worktree"].as_str(), ctx["base_sha"].as_str()) else {
+    // After a push, only what came since it: the PR already has the rest.
+    let since = ctx["pushed_sha"].as_str().or(ctx["base_sha"].as_str());
+    let (Some(wt), Some(base)) = (ctx["worktree"].as_str(), since) else {
         return Err("no code yet: the team hasn't started this issue's worktree".into());
     };
     if let Some(worker) = ctx["worker"].as_str() {
@@ -462,9 +466,10 @@ async fn review(key: String) -> Result<Review, String> {
         base: base.to_string(),
         branch: ctx["branch"].as_str().map(String::from),
         pr_url: ctx["pr"]["url"].as_str().map(String::from),
+        incremental: ctx["pushed_sha"].is_string(),
         pr_body: ctx["pr_body"].as_str().map(String::from),
         pr_review: ctx["review"].is_object(),
-        drafts: ctx["review"]["findings"].as_array().cloned().unwrap_or_default(),
+        drafts: ctx["review"]["findings"].as_array().or(ctx["self_review"]["findings"].as_array()).cloned().unwrap_or_default(),
     })
 }
 

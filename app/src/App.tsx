@@ -185,7 +185,9 @@ function InboxCard({ item, onDone, onOpen }: { item: InboxItem; onDone: () => vo
         {item.kind === "local_review" && (
           <>
             <button onClick={() => onOpen(item.issue)}>Open code review</button>
-            <button disabled={busy} onClick={() => send("approve")}>Approve, open PR</button>
+            <button disabled={busy} onClick={() => send("approve")}>
+              {b.pr ? `Approve, push to PR #${b.pr.id}` : "Approve, open a new PR"}
+            </button>
           </>
         )}
         {item.kind === "escalation" && (

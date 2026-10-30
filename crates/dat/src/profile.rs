@@ -92,11 +92,13 @@ pub struct ReviewRules {
     pub max_nits: usize,
     /// Marks comments the team drafted, so the author knows.
     pub comment_prefix: String,
+    /// AI review of the team's own branch before it waits for me (CODE_REVIEW).
+    pub self_review: bool,
 }
 
 impl Default for ReviewRules {
     fn default() -> Self {
-        Self { auto: false, min_rounds: 2, max_rounds: 4, max_nits: 2, comment_prefix: "🤖 Claude: ".into() }
+        Self { auto: false, min_rounds: 2, max_rounds: 4, max_nits: 2, comment_prefix: "🤖 Claude: ".into(), self_review: true }
     }
 }
 
@@ -429,6 +431,9 @@ pub struct Repo {
     pub uat: Value,
     #[serde(default)]
     pub egress: Vec<String>,
+    /// `name=ip` entries for the gate container's /etc/hosts: it has no DNS, only the proxy resolves.
+    #[serde(default)]
+    pub hosts: Vec<String>,
     /// Gates run in a Sysbox box (stack.rs) instead of `image`.
     #[serde(default)]
     pub stack: Option<Stack>,
