@@ -302,18 +302,12 @@ impl Drop for BoxShell {
 }
 
 /// Closes a job's box shell once its agent is done: `out`, unless the read-only paths could
-/// not be put back. Then none of the job's work may stay: the worktree `wt` goes back to HEAD
-/// (`boxshell::discard_work`) and the job fails.
-async fn close_shell<T>(shell: BoxShell, wt: &Path, out: Result<T>) -> Result<T> {
+/// not be put back. Then none of the job's work may stay: the close reset the worktree to HEAD
+/// (`boxshell::discard_work`, or left it marked for the next use to retry) and the job fails.
+async fn close_shell<T>(shell: BoxShell, out: Result<T>) -> Result<T> {
     let e = match shell.close().await {
         Ok(_) => return out,
         Err(e) => e,
-    };
-    let w = wt.to_path_buf();
-    let e = match tokio::task::spawn_blocking(move || crate::boxshell::discard_work(&w)).await {
-        Ok(Ok(())) => e.context("the worktree was reset to HEAD"),
-        Ok(Err(r)) => e.context(format!("resetting the worktree failed too, the next box shell retries it: {r:#}")),
-        Err(r) => e.context(format!("resetting the worktree failed too: {r}")),
     };
     Err(match out {
         Ok(_) => e,
@@ -347,6 +341,12 @@ impl LocalExecutor {
     pub fn refs_repo(&self, repo: &str) -> Result<PathBuf> {
         stack::check_key(repo)?;
         Ok(self.root.join("data/repos/refs").join(format!("{repo}.git")))
+    }
+
+    /// `boxshell::settle_worktree` for worktree `wt`, whose name is its run's key.
+    async fn settle(&self, wt: &Path) -> Result<()> {
+        let key = wt.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        crate::boxshell::settle_worktree(&self.root, key, wt).await
     }
 
     fn worktree(&self, key: &str) -> PathBuf {
@@ -393,6 +393,7 @@ impl LocalExecutor {
         // Also heals proxy DNS after a network change, so transient retries can succeed.
         runner::ensure_network(&self.root)?;
         let job_dir = runner::job_dir(&self.root, &spec.id, &spec.input)?;
+        if let Some(wt) = &spec.worktree { self.settle(wt).await?; }
         let shell = match &spec.shell {
             Some(s) => Some(self.open_shell(&spec.id, s, sink).await?),
             None => None,
@@ -409,9 +410,9 @@ impl LocalExecutor {
             box_socket: shell.as_ref().map(BoxShell::sock),
         };
         let out = runner::run_with(&job, &spec.schema, &spec.prompt, |line, signal| on_line(line, signal)).await;
-        match (shell, &spec.shell) {
-            (Some(shell), Some(s)) => close_shell(shell, &s.gate.wt, out).await,
-            _ => out,
+        match shell {
+            Some(shell) => close_shell(shell, out).await,
+            None => out,
         }
     }
 }
@@ -447,7 +448,7 @@ impl Executor for LocalExecutor {
 
     fn restart<'a>(&'a self, wt: &'a Path, branch: &'a str, base: &'a str) -> BoxFut<'a, ()> {
         Box::pin(async move {
-            crate::boxshell::wait_closed(wt).await;
+            self.settle(wt).await?;
             git::restart(wt, branch, base)?;
             let _ = std::fs::remove_file(gates::marker(wt));
             Ok(())
@@ -484,7 +485,7 @@ impl Executor for LocalExecutor {
 
     fn gate<'a>(&'a self, spec: &'a GateSpec, kind: GateKind, sink: stack::Sink) -> BoxFut<'a, Vec<GateResult>> {
         Box::pin(async move {
-            crate::boxshell::wait_closed(&spec.wt).await;
+            crate::boxshell::settle_worktree(&self.root, &spec.key, &spec.wt).await?;
             let t = self.target(spec, sink)?;
             Ok(match kind {
                 GateKind::Setup => gates::setup(&t).await?.into_iter().collect(),
@@ -497,7 +498,7 @@ impl Executor for LocalExecutor {
     fn git<'a>(&'a self, wt: &'a Path, op: GitOp) -> BoxFut<'a, GitOut> {
         Box::pin(async move {
             // A cancelled job's box shell may still be putting its read-only paths back.
-            crate::boxshell::wait_closed(wt).await;
+            self.settle(wt).await?;
             Ok(match op {
                 GitOp::Head => GitOut::Text(git::head(wt)?),
                 GitOp::Diff { base, stat } => GitOut::Text(git::diff(wt, &base, stat)?),
@@ -732,7 +733,7 @@ mod tests {
     async fn a_failed_restore_at_close_resets_the_worktree() {
         let tmp = tempfile::tempdir().unwrap();
         let (_exec, wt, _spec, shell, host) = shell_that_cannot_restore(tmp.path()).await;
-        let e = close_shell(shell, &wt, Ok(())).await.unwrap_err();
+        let e = close_shell(shell, Ok(())).await.unwrap_err();
         assert!(format!("{e:#}").contains("reset to HEAD"), "{e:#}");
         assert!(std::fs::symlink_metadata(wt.join("backend")).unwrap().is_dir());
         assert_eq!(std::fs::read_to_string(wt.join("backend/tests/t.php")).unwrap(), "T");
@@ -749,7 +750,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (exec, wt, spec, shell, _host) = shell_that_cannot_restore(tmp.path()).await;
         std::fs::write(wt.join(".git/index.lock"), "").unwrap();
-        let e = close_shell(shell, &wt, Ok(())).await.unwrap_err();
+        let e = close_shell(shell, Ok(())).await.unwrap_err();
         assert!(format!("{e:#}").contains("resetting the worktree failed too"), "{e:#}");
         assert!(crate::boxshell::taint_marker(&wt).exists());
         let e = exec.open_shell("K-1-implementer-1123abcd", &spec, stack::noop_sink()).await.err().expect("refused");
@@ -758,6 +759,33 @@ mod tests {
         let shell = exec.open_shell("K-1-implementer-2123abcd", &spec, stack::noop_sink()).await.unwrap();
         assert!(!wt.join("old-backend").exists() && !crate::boxshell::taint_marker(&wt).exists());
         assert!(shell.close().await.unwrap().reverted.is_empty());
+    }
+
+    /// Grill round 2 (Codex X-2/X-3): a worktree whose box shell never closed (a crash, a
+    /// cancelled close, a stop that failed at startup) is settled before any git or gate work:
+    /// its box stopped, the worktree reset. While that fails, the work fails.
+    #[tokio::test]
+    async fn a_worktree_with_an_open_shell_is_settled_before_use() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("K-9");
+        std::fs::create_dir_all(&wt).unwrap();
+        git(&wt, &["init", "-q"]);
+        std::fs::write(wt.join("a.txt"), "1").unwrap();
+        git(&wt, &["add", "."]);
+        git(&wt, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "i"]);
+        let exec = LocalExecutor::new(tmp.path(), Default::default());
+        let marker = crate::boxshell::shell_marker(&wt);
+        std::fs::write(&marker, "").unwrap();
+        std::fs::write(wt.join("a.txt"), "planted").unwrap();
+        exec.git(&wt, GitOp::Head).await.unwrap();
+        assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "1");
+        assert!(!marker.exists());
+        std::fs::write(&marker, "").unwrap();
+        std::fs::write(wt.join("a.txt"), "planted").unwrap();
+        std::fs::write(wt.join(".git/index.lock"), "").unwrap();
+        assert!(exec.git(&wt, GitOp::Head).await.is_err(), "used while it can't be settled");
+        assert!(marker.exists());
+        std::fs::remove_file(wt.join(".git/index.lock")).unwrap();
     }
 
     #[test]

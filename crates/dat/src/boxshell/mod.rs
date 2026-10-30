@@ -144,6 +144,8 @@ struct Ctx {
     turn: tokio::sync::Mutex<()>,
     /// The secrets the last call redacted with: the close's fallback.
     secrets: Mutex<Vec<String>>,
+    /// A request got through: something may have run in the box (the close stops it).
+    called: std::sync::atomic::AtomicBool,
     /// The worktree's (`worktree_turn`): held until this gateway is gone, closed or not.
     _worktree: tokio::sync::OwnedMutexGuard<()>,
 }
@@ -176,6 +178,31 @@ pub fn shell_marker(wt: &Path) -> PathBuf {
     let mut name = wt.file_name().unwrap_or_default().to_os_string();
     name.push(".box-shell");
     wt.with_file_name(name)
+}
+
+/// Run `key`'s worktree `wt` before git, gate or agent work on it: once no gateway of this
+/// process is open or closing on it (`wait_closed`), a worktree a box shell never closed
+/// cleanly (dat died, its stop or reset failed; its markers say so) has its box stopped and is
+/// reset to HEAD. An error while that fails: the worktree must not be used.
+pub async fn settle_worktree(root: &Path, key: &str, wt: &Path) -> Result<()> {
+    let marked = |wt: &Path| [shell_marker(wt), taint_marker(wt)].iter().any(|m| std::fs::symlink_metadata(m).is_ok());
+    if !marked(wt) {
+        return Ok(wait_closed(wt).await);
+    }
+    let _worktree = worktree_lock(wt).lock_owned().await;
+    if !marked(wt) { return Ok(()); }
+    anyhow::ensure!(stack::valid_key(key), "worktree {} has a box shell that never closed and no box key to stop it with", wt.display());
+    {
+        let _lock = stack::lock_key(root, key).await?;
+        let quiet: Sink = Arc::new(|_: &str, _: Value| {});
+        stack::stop_box(root, key, &quiet).await
+            .context("a box shell on this worktree never closed, and its box can't be stopped: not using the worktree")?;
+    }
+    let w = wt.to_path_buf();
+    tokio::task::spawn_blocking(move || discard_work(&w)).await?
+        .context("a box shell on this worktree never closed, and resetting it to HEAD fails: not using the worktree")?;
+    let _ = std::fs::remove_file(shell_marker(wt));
+    Ok(())
 }
 
 /// After a restart of dat (or the worker daemon): a box shell on run `key`'s worktree `wt` that
@@ -259,7 +286,7 @@ impl Gateway {
         };
         std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o600))?;
         LIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let ctx = Arc::new(Ctx { job_id, target, run, stop, baseline, turn: Default::default(), secrets: Default::default(), _worktree: worktree });
+        let ctx = Arc::new(Ctx { job_id, target, run, stop, baseline, turn: Default::default(), secrets: Default::default(), called: Default::default(), _worktree: worktree });
         let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
         let c = ctx.clone();
         let accept = tokio::spawn(async move {
@@ -303,9 +330,17 @@ impl Gateway {
     /// then restores the read-only paths to the job's start. Call before the job's changes are
     /// used. An error means the read-only paths may not be as they were, or something may
     /// still write them: the job's work must not be used.
+    ///
+    /// The close runs as a task of its own, which holds the worktree until it is done: dropping
+    /// this future (a job cancelled while it closes) doesn't stop it halfway. A failed close
+    /// resets the worktree to HEAD (`discard_work`) before the task ends.
     pub async fn shutdown(mut self) -> Result<Closed> {
-        if let Some(accept) = self.stop_accepting() { let _ = accept.await; }
-        close(&self.ctx).await
+        let accept = self.stop_accepting();
+        let ctx = self.ctx.clone();
+        tokio::spawn(async move {
+            if let Some(accept) = accept { let _ = accept.await; }
+            finish(&ctx).await
+        }).await.unwrap_or_else(|e| Err(anyhow::anyhow!("closing the box shell: {e}")))
     }
 
     pub fn sock(&self) -> &Path {
@@ -330,11 +365,7 @@ impl Drop for Gateway {
                 // The task holds `ctx`, so the worktree stays locked until it is done.
                 rt.spawn(async move {
                     let _ = accept.await;
-                    if let Err(e) = close(&ctx).await {
-                        eprintln!("box shell {}: {e:#}", ctx.job_id);
-                        let c = ctx.clone();
-                        let _ = tokio::task::spawn_blocking(move || discard_after_drop(&c)).await;
-                    }
+                    if let Err(e) = finish(&ctx).await { eprintln!("box shell {}: {e:#}", ctx.job_id); }
                 });
             }
             Err(_) => {
@@ -353,6 +384,21 @@ impl Drop for Gateway {
             }
         }
     }
+}
+
+/// `close`; when it fails, none of the job's work may stay: the worktree goes back to HEAD
+/// (`discard_work`), or stays marked for the next use of it to retry.
+async fn finish(ctx: &Arc<Ctx>) -> Result<Closed> {
+    let e = match close(ctx).await {
+        Ok(c) => return Ok(c),
+        Err(e) => e,
+    };
+    let wt = ctx.target.wt.clone();
+    Err(match tokio::task::spawn_blocking(move || discard_work(&wt)).await {
+        Ok(Ok(())) => e.context("the worktree was reset to HEAD"),
+        Ok(Err(r)) => e.context(format!("resetting the worktree failed too, the next use of it retries: {r:#}")),
+        Err(r) => e.context(format!("resetting the worktree failed too: {r}")),
+    })
 }
 
 /// A dropped gateway (a cancelled or stopped job) whose read-only paths couldn't be put back:
@@ -408,6 +454,12 @@ async fn restore(ctx: &Arc<Ctx>) -> (Vec<String>, Option<anyhow::Error>) {
         .unwrap_or_else(|e| (vec![], Some(anyhow::anyhow!("restoring: {e}"))))
 }
 
+/// `stack::box_secrets` for `t`, off the async runtime: it runs git.
+async fn secrets_off_runtime(t: &Target) -> Result<Vec<String>> {
+    let t = t.clone();
+    tokio::task::spawn_blocking(move || stack::box_secrets(&t, t.repo.stack.as_ref().context("repository has no stack")?)).await?
+}
+
 /// Paths as the agent and the events see them: a file name may hold a mounted value.
 fn shown_paths(paths: &[String], secrets: &[String]) -> Vec<String> {
     paths.iter().map(|p| redact(p, secrets)).collect()
@@ -417,21 +469,23 @@ async fn close(ctx: &Arc<Ctx>) -> Result<Closed> {
     let _turn = ctx.turn.lock().await;
     let t = &ctx.target;
     // What the box mounted, or what the last call redacted with.
-    let secrets = match t.repo.stack.as_ref().map(|s| stack::box_secrets(t, s)) {
-        Some(Ok(s)) => Some(s),
-        _ => Some(ctx.secrets.lock().unwrap().clone()).filter(|s| !s.is_empty()),
+    let secrets = match secrets_off_runtime(t).await {
+        Ok(s) => Some(s),
+        Err(_) => Some(ctx.secrets.lock().unwrap().clone()).filter(|s| !s.is_empty()),
     };
     let lock = stack::lock_key(&t.root, &t.key).await;
     let mut errs = vec![];
     // Without the lock a cancelled call may still be running: the restore can't be trusted.
-    let stopped = match &lock {
+    let stopped = match (&lock, ctx.called.load(std::sync::atomic::Ordering::SeqCst)) {
+        // No call ever reached the box: nothing of this job runs there.
+        (Ok(_), false) => None,
         // Nothing that can write the worktree may run past this point, so stop it all: every
         // service (also one only reached through another), what ran in them, and what they
         // started. Then the sweep: a root-owned directory would keep the restore from working.
-        Ok(_) => (ctx.stop)(t.clone()).await,
-        Err(e) => Err(anyhow::anyhow!("box lock: {e:#}")),
+        (Ok(_), true) => Some((ctx.stop)(t.clone()).await),
+        (Err(e), _) => Some(Err(anyhow::anyhow!("box lock: {e:#}"))),
     };
-    if let Err(e) = &stopped { errs.push(format!("stopping the box: {e:#}")); }
+    if let Some(Err(e)) = &stopped { errs.push(format!("stopping the box: {e:#}")); }
     let (reverted, err) = restore(ctx).await;
     drop(lock);
     if let Some(e) = err { errs.push(format!("restoring read-only paths: {e:#}")); }
@@ -440,7 +494,8 @@ async fn close(ctx: &Arc<Ctx>) -> Result<Closed> {
         None if reverted.is_empty() => vec![],
         None => vec![format!("{} paths (names withheld: the mounted files could not be read)", reverted.len())],
     };
-    (t.sink)("box_shell_closed", json!({"job_id": ctx.job_id, "reverted": shown, "stopped": stopped.is_ok()}));
+    (t.sink)("box_shell_closed", json!({"job_id": ctx.job_id, "reverted": shown,
+        "stopped": stopped.as_ref().map(Result::is_ok)}));
     let errs = match (&secrets, errs.is_empty()) {
         (_, true) => String::new(),
         (Some(s), false) => redact(&errs.join("; "), s),
@@ -573,6 +628,7 @@ async fn serve(conn: UnixStream, ctx: Arc<Ctx>, _slot: tokio::sync::OwnedSemapho
         Ok((service, r)) => (r, service),
         Err(e) => { send(&mut wr, Done { error: Some(e), ..Done::default() }.line().as_bytes()).await; return; }
     };
+    ctx.called.store(true, std::sync::atomic::Ordering::SeqCst);
     // What the call runs in, by name, for the event.
     let svc_name = service.clone().or(default);
     // Queued calls wait here, before anything is recorded or run.
@@ -582,7 +638,7 @@ async fn serve(conn: UnixStream, ctx: Arc<Ctx>, _slot: tokio::sync::OwnedSemapho
     let (tx, mut rx) = unbounded_channel::<String>();
     let mut d = Done::default();
     let (mut secrets_, mut output_bytes, mut gone) = (vec![], 0, false);
-    let found = t.repo.stack.as_ref().context("repository has no stack").and_then(|s| stack::box_secrets(t, s));
+    let found = secrets_off_runtime(t).await;
     match found {
         Err(e) => d.error = Some(format!("{e:#}")),
         Ok(s) => {
@@ -1503,6 +1559,61 @@ mod tests {
         std::fs::write(shell_marker(wt.path()), "").unwrap();
         stop_after_crash(root.path(), "BS-NONE-1", wt.path()).await.unwrap();
         assert!(root.path().join("data/boxes/BS-NONE-1.lock").exists() && shell_marker(wt.path()).exists());
+    }
+
+    /// Grill round 2 (Codex X-2): a shutdown cancelled while it waits for the box to stop still
+    /// finishes; the worktree stays locked until it has.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shutdown_cancelled_mid_stop_still_finishes() {
+        let wt = repo();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let g = gate.clone();
+        let stopper: Stopper = Arc::new(move |_| { let g = g.clone(); Box::pin(async move { let _ = g.acquire().await; Ok(()) }) });
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("box.sock");
+        let (t, _ev) = target(wt.path(), "");
+        let gw = Gateway::start_with(&sock, "j1".into(), t.clone(), spec(&t, &["tests"]), runner(|_| Box::pin(async { ok(0) })), stopper).await.unwrap();
+        call(&sock, json!({"command": "x"})).await;
+        std::fs::write(wt.path().join("tests/a.php"), "tampered").unwrap();
+        let shut = tokio::spawn(gw.shutdown());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        shut.abort();
+        let _ = shut.await;
+        let dir2 = tempfile::tempdir().unwrap();
+        let sock2 = dir2.path().join("box.sock");
+        let (t2, s2) = (t.clone(), spec(&t, &["tests"]));
+        let next = tokio::spawn(async move { Gateway::start_with(&sock2, "j2".into(), t2, s2, runner(|_| Box::pin(async { ok(0) })), no_stop()).await.unwrap() });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!next.is_finished(), "the worktree was free before the cancelled close finished");
+        gate.add_permits(10);
+        let gw2 = next.await.unwrap();
+        assert_eq!(std::fs::read_to_string(wt.path().join("tests/a.php")).unwrap(), "A");
+        gw2.shutdown().await.unwrap();
+    }
+
+    /// Grill round 2: a job that never called `dat-box` doesn't stop the box at its end; one
+    /// whose only call was cancelled does.
+    #[tokio::test]
+    async fn a_shell_without_calls_does_not_stop_the_box() {
+        let wt = repo();
+        let (stop, stops) = counting_stop(Default::default());
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("box.sock");
+        let (t, events) = target(wt.path(), "");
+        let gw = Gateway::start_with(&sock, "j".into(), t.clone(), spec(&t, &["tests"]), runner(|_| Box::pin(async { ok(0) })), stop.clone()).await.unwrap();
+        gw.shutdown().await.unwrap();
+        assert_eq!(stops.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(!shell_marker(wt.path()).exists());
+        let closed: Vec<Value> = events.lock().unwrap().iter().filter(|(k, _)| k == "box_shell_closed").map(|(_, v)| v.clone()).collect();
+        assert_eq!(closed[0]["stopped"], Value::Null, "{closed:?}");
+        let run = runner(|_| Box::pin(async { tokio::time::sleep(Duration::from_secs(30)).await; ok(0) }));
+        let gw = Gateway::start_with(&sock, "j".into(), t.clone(), spec(&t, &["tests"]), run, stop).await.unwrap();
+        let (_r, mut w) = UnixStream::connect(&sock).await.unwrap().into_split();
+        w.write_all(b"{\"command\":\"sleep 30\"}\n").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(w);
+        gw.shutdown().await.unwrap();
+        assert_eq!(stops.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// Grill N: socket dirs and guard stores a dead dat left are reaped; job dirs stay.
