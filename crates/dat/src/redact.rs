@@ -15,11 +15,13 @@ pub fn secrets(files: &[(PathBuf, String)]) -> anyhow::Result<Vec<String>> {
     use anyhow::Context;
     let mut out: Vec<String> = vec![];
     let mut add = |v: &str| {
-        let mut one = |v: &str| if keep(v) && !out.iter().any(|s| s == v) { out.push(v.to_string()) };
+        if !keep(v) { return; }
+        let mut one = |v: &str| if !out.iter().any(|s| s == v) { out.push(v.to_string()) };
         one(v);
         if v.contains('\n') {
-            // PEM armour lines are no secret.
-            for l in v.lines().map(str::trim).filter(|l| !l.starts_with("-----")) { one(l); }
+            // Every long line of a secret is one, path-like or not (a PEM body line may start
+            // with `/`); PEM armour lines are no secret.
+            for l in v.lines().map(str::trim).filter(|l| l.len() >= 8 && !l.starts_with("-----")) { one(l); }
         }
     };
     for (src, _) in files {
@@ -32,18 +34,28 @@ pub fn secrets(files: &[(PathBuf, String)]) -> anyhow::Result<Vec<String>> {
         let mut lines = text.lines();
         while let Some(line) = lines.next() {
             let Some(i) = line.find(['=', ':']) else { continue };
-            let mut v = line[i + 1..].trim().trim_end_matches(',').trim().to_string();
-            // `KEY="-----BEGIN …`: the value runs on to the line that ends with its quote.
-            if let Some(q) = v.chars().next().filter(|q| matches!(q, '"' | '\'')) {
-                if v.len() == 1 || !v.ends_with(q) {
-                    for more in lines.by_ref() {
-                        v.push('\n');
-                        v.push_str(more.trim_end());
-                        if more.trim_end().ends_with(q) { break; }
+            let raw = line[i + 1..].trim();
+            let v = match raw.chars().next().filter(|q| matches!(q, '"' | '\'')) {
+                // Up to its closing quote; a comment may follow.
+                Some(q) => match close_quote(raw, q) {
+                    Some(end) => raw[1..end].to_string(),
+                    // `KEY="-----BEGIN …`: it runs on to the line that holds its closing quote.
+                    None => {
+                        let mut v = raw[1..].to_string();
+                        for more in lines.by_ref() {
+                            v.push('\n');
+                            match close_quote(&format!("{q}{more}"), q) {
+                                Some(end) => { v.push_str(&more[..end - 1]); break; }
+                                None => v.push_str(more.trim_end()),
+                            }
+                        }
+                        v
                     }
-                }
-            }
-            add(v.trim_matches(|c| c == '"' || c == '\''));
+                },
+                // Unquoted: a ` #` starts a comment.
+                None => raw.split(" #").next().unwrap_or_default().trim().trim_end_matches(',').trim().to_string(),
+            };
+            add(&v);
         }
     }
     // Also as PHP's json_encode prints it: `/` as `\/`.
@@ -52,6 +64,21 @@ pub fn secrets(files: &[(PathBuf, String)]) -> anyhow::Result<Vec<String>> {
     }
     out.sort_by_key(|s| std::cmp::Reverse(s.len()));
     Ok(out)
+}
+
+/// Where the quote `q` that opens `s` closes: the next `q` not escaped by a backslash (in
+/// double quotes only, as in dotenv and YAML).
+fn close_quote(s: &str, q: char) -> Option<usize> {
+    let mut escaped = false;
+    for (i, c) in s.char_indices().skip(1) {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if q == '"' => escaped = true,
+            _ if c == q => return Some(i),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn json_strings(v: &serde_json::Value, add: &mut impl FnMut(&str)) {
@@ -307,5 +334,30 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let gone = (d.path().join("missing.env"), "missing.env".to_string());
         assert!(secrets(&[gone]).is_err());
+    }
+
+    /// Grill round 2 (Codex X-9): a PEM body line may start with `/`; once its value is a
+    /// secret, each long line of it is one too, path-like or not.
+    #[test]
+    fn a_pem_body_line_starting_with_a_slash_is_redacted() {
+        let d = tempfile::tempdir().unwrap();
+        let (begin, end) = (armour("BEGIN", "PRIVATE KEY"), armour("END", "PRIVATE KEY"));
+        let body = "/AbC123xyDEF456ghiJKL789mnoPQR012stuVWX345yzaBCD678efgHIJ901klmN";
+        let json = file(&d, "sa.json", &format!(r#"{{"private_key": "{begin}\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n{body}\n{end}\n"}}"#));
+        let got = ok_secrets(&[json]);
+        let out = stream(&got, &[&format!("{begin}\n"), "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n", &format!("{body}\n")]);
+        assert!(!out.contains(body), "{out}");
+    }
+
+    /// Grill round 2 (Codex N2): a quoted value with a comment after it is closed on its line;
+    /// the next assignment's token is still collected.
+    #[test]
+    fn a_quoted_value_with_a_comment_does_not_swallow_the_next_line() {
+        let d = tempfile::tempdir().unwrap();
+        let env = file(&d, ".env", "APP_ENV=\"development\" # local environment\nGITLAB_NPM_TOKEN=glpat-sensitive123456\n");
+        let got = ok_secrets(&[env]);
+        assert!(got.iter().any(|s| s == "glpat-sensitive123456"), "{got:?}");
+        assert_eq!(redact("npm ERR invalid token glpat-sensitive123456", &got), "npm ERR invalid token [redacted]");
+        assert!(!got.iter().any(|s| s.contains("development")), "{got:?}");
     }
 }
