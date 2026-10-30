@@ -860,8 +860,15 @@ fn lock_file(root: &Path, key: &str) -> Result<std::fs::File> {
 }
 
 pub(crate) async fn lock_key(root: &Path, key: &str) -> Result<std::fs::File> {
+    let (root, key) = (root.to_path_buf(), key.to_string());
+    tokio::task::spawn_blocking(move || lock_key_blocking(&root, &key)).await?
+}
+
+/// `lock_key` for code without an async runtime: blocks the thread until the lock is free.
+pub(crate) fn lock_key_blocking(root: &Path, key: &str) -> Result<std::fs::File> {
     let f = lock_file(root, key)?;
-    tokio::task::spawn_blocking(move || f.lock().map(|_| f)).await?.with_context(|| format!("box lock {key}"))
+    f.lock().with_context(|| format!("box lock {key}"))?;
+    Ok(f)
 }
 
 /// `None`: a run is using the box right now.

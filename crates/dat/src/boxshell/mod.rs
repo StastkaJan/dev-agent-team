@@ -226,7 +226,12 @@ impl Drop for Gateway {
                 });
             }
             Err(_) => {
-                if let (_, Some(e)) = ctx.baseline.restore(&ctx.target.wt) { eprintln!("box shell {}: {e:#}", ctx.job_id); }
+                // A cancelled call may still run until its box lock is free: restore after that.
+                let t = &ctx.target;
+                match stack::lock_key_blocking(&t.root, &t.key) {
+                    Ok(_lock) => if let (_, Some(e)) = ctx.baseline.restore(&t.wt) { eprintln!("box shell {}: {e:#}", ctx.job_id); },
+                    Err(e) => eprintln!("box shell {}: box lock: {e:#}; read-only paths not restored", ctx.job_id),
+                }
             }
         }
     }
@@ -396,6 +401,16 @@ async fn send(wr: &mut tokio::net::unix::OwnedWriteHalf, b: &[u8]) -> bool {
     matches!(tokio::time::timeout(CALL_GRACE, wr.write_all(b)).await, Ok(Ok(())))
 }
 
+/// The service a call runs in: `None` for the stack's own (named or not), so its `user` and
+/// `workdir` apply; else the name, checked so it can't pass for a `docker compose` flag.
+fn call_service(asked: Option<&str>, default: Option<&str>) -> std::result::Result<Option<String>, String> {
+    let Some(s) = asked else { return Ok(None) };
+    let ok = s.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
+    if !ok { return Err(format!("bad service name {s:?}: letters, digits, `_`, `.` and `-` only")); }
+    Ok((Some(s) != default).then(|| s.to_string()))
+}
+
 fn add_error(d: &mut Done, e: String) {
     d.error = Some(match d.error.take() { Some(prev) => format!("{prev}; {e}"), None => e });
 }
@@ -403,10 +418,13 @@ fn add_error(d: &mut Done, e: String) {
 async fn serve(conn: UnixStream, ctx: Arc<Ctx>) {
     let (rd, mut wr) = conn.into_split();
     let mut rd = BufReader::new(rd);
-    let req = match read_request(&mut rd).await {
-        Ok(r) => r,
+    let default = ctx.target.repo.stack.as_ref().and_then(|s| s.service.clone());
+    let (req, service) = match read_request(&mut rd).await.and_then(|r| Ok((call_service(r.service.as_deref(), default.as_deref())?, r))) {
+        Ok((service, r)) => (r, service),
         Err(e) => { send(&mut wr, Done { error: Some(e), ..Done::default() }.line().as_bytes()).await; return; }
     };
+    // What the call runs in, by name: the event's and the restart list's.
+    let svc_name = service.clone().or(default);
     // Queued calls wait here, before anything is recorded or run.
     let _turn = ctx.turn.lock().await;
     let started = Instant::now();
@@ -423,14 +441,12 @@ async fn serve(conn: UnixStream, ctx: Arc<Ctx>) {
             let o = out.clone();
             let call = ShellCall {
                 target: Target { sink: progress_sink(t.sink.clone(), tx.clone(), secrets_.clone()), ..t.clone() },
-                service: req.service.clone(),
+                service: service.clone(),
                 command: req.command.clone(),
                 timeout: Duration::from_secs(req.timeout.map_or(DEFAULT_TIMEOUT.as_secs(), |s| s.clamp(1, MAX_TIMEOUT.as_secs()))),
                 on_out: Box::new(move |b| o.lock().unwrap().push(b)),
             };
-            if let Some(svc) = req.service.clone().or_else(|| t.repo.stack.as_ref().and_then(|s| s.service.clone())) {
-                ctx.services.lock().unwrap().insert(svc);
-            }
+            if let Some(svc) = svc_name.clone() { ctx.services.lock().unwrap().insert(svc); }
             // `None`: the client went away or stopped reading. Dropping `run` cancels the call
             // (stack::shell kills it, then sweeps, then frees the key lock). The command's own
             // timeout is stack::shell's: waiting for the lock or a box start doesn't count.
@@ -463,7 +479,7 @@ async fn serve(conn: UnixStream, ctx: Arc<Ctx>) {
     if d.secs == 0.0 { d.secs = started.elapsed().as_secs_f64(); }
     d.error = d.error.map(|e| redact(&e, &secrets_));
     (t.sink)("box_exec", json!({
-        "job_id": ctx.job_id, "service": req.service,
+        "job_id": ctx.job_id, "service": svc_name,
         "command": redact(&req.command, &secrets_).chars().take(MAX_EVENT_COMMAND).collect::<String>(),
         "exit": d.exit, "timed_out": d.timed_out, "secs": d.secs, "output_bytes": output_bytes, "reverted": d.reverted,
     }));
@@ -1006,6 +1022,46 @@ mod tests {
         let _host = point_backend_away(wt.path());
         let r = gw.shutdown().await;
         assert!(format!("{:#}", r.err().unwrap()).contains("backend/tests/t.php"));
+    }
+
+    /// Final review M2/M3: a service name can't pass for a flag; the stack's own service by
+    /// name is the default one (its user and workdir apply); the event names the service.
+    #[tokio::test]
+    async fn service_names_are_checked_and_the_default_is_named() {
+        let wt = repo();
+        let seen = Arc::new(Mutex::new(vec![]));
+        let s = seen.clone();
+        let run = runner(move |c| { s.lock().unwrap().push(c.service.clone()); Box::pin(async { ok(0) }) });
+        let (_gw, sock, events, _d) = start(wt.path(), "", &[], run).await;
+        for bad in ["-u", "--privileged", "app db", "", "a/b", "é"] {
+            let lines = call(&sock, json!({"command": "id", "service": bad})).await;
+            assert_eq!(lines.len(), 1, "{bad}: {lines:?}");
+            assert!(lines[0]["error"].as_str().unwrap().contains("bad service name"), "{bad}: {lines:?}");
+        }
+        for svc in [json!(null), json!("app"), json!("db"), json!("my_db.2-x")] { call(&sock, json!({"command": "id", "service": svc})).await; }
+        assert_eq!(*seen.lock().unwrap(), [None, None, Some("db".to_string()), Some("my_db.2-x".to_string())]);
+        let named: Vec<Value> = box_exec(&events).iter().map(|e| e["service"].clone()).collect();
+        assert_eq!(named, [json!("app"), json!("app"), json!("db"), json!("my_db.2-x")]);
+    }
+
+    /// Final review M4: a gateway dropped outside a runtime restores only once it holds the
+    /// box lock (a cancelled call may still be running until then).
+    #[test]
+    fn a_drop_without_a_runtime_waits_for_the_box_lock() {
+        let wt = repo();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (gw, _sock, _ev, _d) = rt.block_on(start(wt.path(), "", &["tests"], runner(|_| Box::pin(async { ok(0) }))));
+        drop(rt);
+        let lock = stack::lock_key_blocking(&wt.path().join(".git"), "BS-1").unwrap();
+        std::fs::write(wt.path().join("tests/a.php"), "X").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dropper = std::thread::spawn(move || { drop(gw); tx.send(()).unwrap(); });
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "restored without the lock");
+        assert_eq!(std::fs::read_to_string(wt.path().join("tests/a.php")).unwrap(), "X");
+        drop(lock);
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        dropper.join().unwrap();
+        assert_eq!(std::fs::read_to_string(wt.path().join("tests/a.php")).unwrap(), "A");
     }
 
     /// Final review I3: the guard's copies are next to the socket's directory (which the agent's
