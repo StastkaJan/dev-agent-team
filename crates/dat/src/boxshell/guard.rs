@@ -121,11 +121,15 @@ fn ls(wt: &Path, flags: &[&str], specs: &[String]) -> Result<Vec<PathBuf>> {
         }
         // Fail closed: a name we can't find again (or a warning we can't parse) may hide files.
         ensure!(!locked.iter().any(Option::is_none), "git ls-files: {}", String::from_utf8_lossy(&out.stderr).trim());
+        let mut unlocked = vec![];
         for d in locked.into_iter().flatten() {
             let rel = Path::new(OsStr::from_bytes(d.strip_suffix(b"/").unwrap_or(d)));
             let (dir, name) = parent(wt, rel, false)?.with_context(|| format!("{:?}: git can't open it, and it isn't a directory here", rel))?;
             unlock_dir(&dir, &name).with_context(|| format!("{:?}: git can't open it", rel))?;
+            unlocked.push(rel.to_string_lossy().into_owned());
         }
+        // The walk before the listing couldn't look inside: a fifo rule file there would block git now.
+        remove_special_rule_files(wt, &unlocked, false, &BTreeSet::new())?;
     }
     bail!("git ls-files: directories it can't open keep turning up")
 }
@@ -1121,6 +1125,25 @@ mod tests {
         cmd.arg("30");
         assert!(output_within(cmd, std::time::Duration::from_millis(300)).is_err());
         assert!(t0.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// Grill round 3: an unreadable directory under a read-only path that holds a fifo
+    /// `.gitignore` doesn't make git block: once the listing unlocks it, the fifo goes first.
+    #[test]
+    fn a_fifo_in_an_unreadable_directory_does_not_hang_the_restore() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = repo();
+        let p = d.path().to_path_buf();
+        let s = take(&p, &ro(&["tests"]), false, &[]);
+        fs::create_dir_all(p.join("tests/x")).unwrap();
+        mkfifo(&p.join("tests/x/.gitignore"));
+        fs::set_permissions(p.join("tests/x"), fs::Permissions::from_mode(0o000)).unwrap();
+        let t0 = std::time::Instant::now();
+        let (changed, err) = s.restore(&p);
+        if p.join("tests/x").exists() { fs::set_permissions(p.join("tests/x"), fs::Permissions::from_mode(0o755)).unwrap(); }
+        assert!(t0.elapsed() < std::time::Duration::from_secs(4), "git blocked on the fifo: {:?}", t0.elapsed());
+        assert!(err.is_none(), "{err:?}");
+        assert!(fs::symlink_metadata(p.join("tests/x/.gitignore")).is_err(), "{changed:?}");
     }
 
     /// Grill round 2: the walk for special rule files never enters a tree that was ignored at
