@@ -1,14 +1,14 @@
 # Agent box shell: status
 
-Status as of 2026-10-30: implemented and reviewed. Tasks 1–9 are done, each with a task review. An external Codex review (7 findings) and a final whole-branch review (I1–I3 plus minors) were fixed and re-reviewed. Task 10's aym acceptance run was replaced by a local end-to-end run (below); the aym run is still open. Draft PR: #15.
+Status as of 2026-10-30: implemented and reviewed. Tasks 1–9 are done, each with a task review. An external Codex review (7 findings) and a final whole-branch review (I1–I3 plus minors) were fixed and re-reviewed. Then two adversarial reviews (Claude and Codex) and two rounds of re-verification by both; their findings are fixed (below). Task 10's aym acceptance run was replaced by a local end-to-end run (below); the aym run is still open. Draft PR: #15.
 
 Spec: `docs/superpowers/specs/2026-10-29-agent-box-shell-design.md`
 Plan: `docs/superpowers/plans/2026-10-29-agent-box-shell.md`
 
 ## Verified
 
-- `cargo test -p dat`: 483 + 15 pass after the grill fixes (468 + 15 before), including `worker::images`, run with stdin as an open pipe (the old hang came from a fake `docker` in `worker/setup.rs` that didn't answer the `noop` probe).
-- `DAT_BOX_TESTS=1 cargo test -p dat shell_ -- --test-threads=1`: 16 pass against real Sysbox boxes (after the grill fixes too; `shell_stop_box_stops_every_service_and_the_next_call_starts_them` replaced the restart test).
+- `cargo test -p dat`: 500 + 15 pass after the last grill round, including `worker::images`, run with stdin as an open pipe (the old hang came from a fake `docker` in `worker/setup.rs` that didn't answer the `noop` probe).
+- `DAT_BOX_TESTS=1 cargo test -p dat shell_ -- --test-threads=1`: 18 pass, the box tests against real Sysbox boxes (`shell_stop_box_stops_every_service_and_the_next_call_starts_them` replaced the restart test).
 - `node --test images/agent-base/dat-box.test.mjs`: 9 pass.
 - Local e2e (temp root, calcstack sandbox with `agent_shell: true`, one Haiku lead): three `dat-box` calls (`app`, `redis`, `app`), all exit 0; `hello-from-box`, `PONG` and the `node --test` pass count reached the agent; `box_up` and `box_shell_closed` (restarted `app`, `redis`; nothing reverted) recorded; no leftovers. Run before the grill fixes: `box_shell_closed` now has `stopped` instead of `restarted`; not rerun.
 
@@ -27,7 +27,7 @@ Plan: `docs/superpowers/plans/2026-10-29-agent-box-shell.md`
 
 ## Grill fixes (2026-10-30)
 
-Two adversarial reviews (`/tmp/grill/claude-findings.md`, `/tmp/grill/codex-findings.md`), fixed as A–N of the fix brief:
+Two adversarial reviews of the branch, one by Claude and one by Codex, each looking for ways an agent could get around the write limits, the redaction or the box boundary. Their deduplicated findings, fixed:
 
 - Close stops every inner container of the box (called services or not, what ran in them, containers they started), sweeps, then restores; the next `ensure` runs `compose up -d`. A box that can't be stopped is torn down; if that fails, the job fails (was: only touched services restarted, failures logged). `<wt>.box-shell` marks an open shell: serve and daemon startup, and the next shell start, stop the box first; the start also resets the worktree.
 - A gateway holds a per-worktree lock until its close (also a dropped one's background close) is done; the next gateway, and the executor's git, gate, restart and forget on that worktree, wait for it.
@@ -38,6 +38,8 @@ Two adversarial reviews (`/tmp/grill/claude-findings.md`, `/tmp/grill/codex-find
 
 ## Grill fixes, round 2 (2026-10-30)
 
+Both reviewers checked the fixes; what was only partly closed, and new bugs the fixes brought in:
+
 - A close runs as its own task holding the worktree, so a job cancelled mid-close can't leave it half done.
 - Every use of a worktree (git, gate, restart, agent job) settles one whose shell never closed cleanly: box stopped, reset to HEAD; not used while that fails.
 - `box_running` and `STOP_ALL` treat a failed docker call as a failed stop; a box that died after its stop is fine.
@@ -46,7 +48,14 @@ Two adversarial reviews (`/tmp/grill/claude-findings.md`, `/tmp/grill/codex-find
 - `check_branch_ignores` is bounded (fifo rule files removed, git killed after 300 s) and runs off the runtime.
 - No box stop at the end of a job that never called `dat-box`.
 - The fifo walk skips directories ignored at take and never chmods.
-- `agent_shell` repos: a job's commit puts its role's read-only paths back to the job's checkpoint first (`readonly_put_back`).
+- `agent_shell` repos: a job's commit puts its role's read-only paths back first (`readonly_put_back`).
+
+## Grill fixes, round 3 (2026-10-30)
+
+- Only docker's own not-found answer for the box (`No such object: dat-box-<key>`) counts as "no box"; `no such host`, a missing socket or context is a failed stop. Teardown's egress and network removals match the same way.
+- A box without `mounted.json` is always rebuilt on reuse, also when today's `files:` are empty.
+- The backstop goes back to the checkpoint for roles with a `readonly` list, and to the worktree at job start for `mode: ro` roles (so a lockfile setup wrote isn't lost); it passes only a count across the executor (a worker stores op results), and names reach git on stdin.
+- The guard's listing removes fifo rule files in directories it had to unlock before listing again.
 
 ## Pre-existing bug found (not from this branch)
 
