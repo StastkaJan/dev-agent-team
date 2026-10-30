@@ -102,6 +102,8 @@ pub enum GitOp {
     ResetTo { sha: String },
     Squash { base: String, message: String },
     Rebase { from: String, onto: String },
+    /// `git::put_back`: the names, one per line.
+    PutBack { base: String, paths: Vec<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -226,6 +228,12 @@ impl<'e> dyn Executor + 'e {
             GitOut::Commit(c) => Ok(c),
             other => bail!("git commit_all: unexpected {other:?}"),
         }
+    }
+
+    /// `git::put_back`: paths under `paths` back to commit `base`; their names.
+    pub async fn put_back(&self, wt: &Path, base: &str, paths: &[String]) -> Result<Vec<String>> {
+        let t = self.git(wt, GitOp::PutBack { base: base.into(), paths: paths.to_vec() }).await?.text()?;
+        Ok(t.lines().filter(|l| !l.is_empty()).map(String::from).collect())
     }
 
     pub async fn reset_to(&self, wt: &Path, sha: &str) -> Result<()> {
@@ -512,6 +520,7 @@ impl Executor for LocalExecutor {
                     GitOut::Done
                 }
                 GitOp::Rebase { from, onto } => GitOut::Text(git::rebase(wt, &from, &onto)?.join("\n")),
+                GitOp::PutBack { base, paths } => GitOut::Text(git::put_back(wt, &base, &paths)?.join("\n")),
             })
         })
     }

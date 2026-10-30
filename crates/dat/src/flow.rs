@@ -631,6 +631,9 @@ impl App {
             if wt.is_some() && writes {
                 self.sweep_box(key, ctx).await?;
             }
+            if let (Some(w), Some(sha)) = (&wt, &checkpoint) {
+                self.put_back_readonly(key, ctx, &*exec, w, sha, role, &agent.workspace).await?;
+            }
             match (&out.error, out.output) {
                 (Some(ErrorKind::Quota | ErrorKind::Auth), _) => {
                     if let (Some(w), Some(sha)) = (&wt, &checkpoint) {
@@ -1211,6 +1214,24 @@ impl App {
 
     fn box_sink(&self, key: &str) -> crate::stack::Sink {
         crate::executor::event_sink(&self.root, key)
+    }
+
+    /// `agent_shell` repos (spec §4.2): the role's read-only paths can't have changed in its own
+    /// job (its container can't write them, and the box shell puts them back), so a change there
+    /// is something else's: a stack service the last gate started, or code the gates ran. It is
+    /// put back to the job's start before the job's work is committed, not committed with it:
+    /// failing the job instead would throw its work away for something it didn't do.
+    async fn put_back_readonly(&self, key: &str, ctx: &Ctx, exec: &dyn Executor, wt: &Path, base: &str, role: &str,
+        ws: &crate::config::Workspace) -> Result<()> {
+        if !self.repo(ctx).is_ok_and(|r| r.stack.as_ref().is_some_and(|s| s.agent_shell)) { return Ok(()); }
+        let specs = readonly_specs(ws);
+        if specs.is_empty() { return Ok(()); }
+        let back = exec.put_back(wt, base, &specs).await?;
+        if !back.is_empty() {
+            // Only the count: a name may hold a mounted value.
+            self.event(key, "readonly_put_back", json!({"role": role, "count": back.len()}))?;
+        }
+        Ok(())
     }
 
     /// Box repos: a running stack may have created root-owned files since the last gate, which
@@ -1998,6 +2019,16 @@ impl App {
     }
 }
 
+/// A role's read-only paths as pathspecs: the whole tree but `writable` for `mode: ro`, else
+/// `readonly`.
+fn readonly_specs(ws: &crate::config::Workspace) -> Vec<String> {
+    match ws.mode.as_str() {
+        "ro" => std::iter::once(":/".to_string()).chain(ws.writable.iter().map(|w| format!(":(exclude){}", w.trim_end_matches('/')))).collect(),
+        "rw" => ws.readonly.iter().map(|p| p.trim_end_matches('/').to_string()).collect(),
+        _ => vec![],
+    }
+}
+
 /// `docker ps` lines `<id>\t<root id>\t<root path>` of `dat.job` containers: those a restarted
 /// `root` removes. Another root's stay; unlabelled ones go (they predate the labels).
 fn jobs_to_recover(root: &std::path::Path, ps: &str) -> Vec<String> {
@@ -2019,6 +2050,16 @@ mod tests {
         let b = super::input_digest(&json!({"chunk": 1, "brief": "b", "failing": "t1 failed in 2.9s"}));
         assert_eq!(a, b, "a restarted step's re-run gates still find the kept outcome");
         assert_ne!(a, super::input_digest(&json!({"chunk": 2, "brief": "b", "failing": ""})));
+    }
+
+    #[test]
+    fn readonly_specs_per_mode() {
+        let ws = |mode: &str, ro: &[&str], w: &[&str]| crate::config::Workspace { mode: mode.into(),
+            readonly: ro.iter().map(|s| s.to_string()).collect(), writable: w.iter().map(|s| s.to_string()).collect(), ..Default::default() };
+        assert_eq!(super::readonly_specs(&ws("rw", &["tests/"], &[])), ["tests"]);
+        assert_eq!(super::readonly_specs(&ws("ro", &[], &["tests/qa/"])), [":/", ":(exclude)tests/qa"]);
+        assert!(super::readonly_specs(&ws("rw", &[], &[])).is_empty());
+        assert!(super::readonly_specs(&ws("none", &["x"], &[])).is_empty());
     }
 
     #[test]

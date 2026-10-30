@@ -216,6 +216,36 @@ pub fn commit_all(wt: &Path, message: &str) -> Result<Option<String>> {
     head(wt).map(Some)
 }
 
+/// Paths under `specs` (pathspecs) that differ from commit `base`, in the worktree or the
+/// index, go back to what `base` holds: changed and deleted files are checked out from it,
+/// new ones (not ignored) are removed. Returns their names. The caller commits after.
+pub fn put_back(wt: &Path, base: &str, specs: &[String]) -> Result<Vec<String>> {
+    if specs.is_empty() { return Ok(vec![]); }
+    let with = |args: &[&str]| -> Vec<String> { args.iter().map(|s| s.to_string()).chain(["--".into()]).chain(specs.iter().cloned()).collect() };
+    let run = |args: Vec<String>, literal: bool| -> Result<Vec<u8>> {
+        let mut cmd = git_cmd(wt)?;
+        if literal { cmd.env("GIT_LITERAL_PATHSPECS", "1"); }
+        let out = cmd.args(&args).output()?;
+        ensure!(out.status.success(), "git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+        Ok(out.stdout)
+    };
+    run(with(&["add", "-A"]), false)?;
+    let out = run(with(&["diff", "--cached", "--name-only", "-z", "--no-renames", base]), false)?;
+    let names: Vec<String> = String::from_utf8(out)?.split('\0').filter(|n| !n.is_empty()).map(String::from).collect();
+    let (mut old, mut new) = (vec![], vec![]);
+    for n in &names {
+        let there = git_cmd(wt)?.args(["cat-file", "-e", &format!("{base}:{n}")]).output()?.status.success();
+        if there { old.push(n.clone()) } else { new.push(n.clone()) }
+    }
+    if !old.is_empty() {
+        run(["checkout", base, "--"].iter().map(|s| s.to_string()).chain(old.iter().cloned()).collect(), true)?;
+    }
+    if !new.is_empty() {
+        run(["rm", "-q", "-r", "-f", "--"].iter().map(|s| s.to_string()).chain(new.iter().cloned()).collect(), true)?;
+    }
+    Ok(names)
+}
+
 /// Back to a checkpoint after a killed job (§8.3).
 pub fn reset_to(wt: &Path, sha: &str) -> Result<()> {
     git(wt, &["reset", "-q", "--hard", sha])?;
@@ -478,6 +508,39 @@ mod tests {
         git(dir, &["init", "-q", "-b", branch]).unwrap();
         git(dir, &["config", "user.email", "test@example.invalid"]).unwrap();
         git(dir, &["config", "user.name", "Test"]).unwrap();
+    }
+
+    /// Grill round 2: a job's commit doesn't adopt changes to its role's read-only paths that
+    /// something else made (a service the last gate started): they go back to the job's start;
+    /// the job's own work stays.
+    #[test]
+    fn put_back_restores_only_the_given_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("wt");
+        init_repo(&wt, "main");
+        for (f, c) in [("tests/a.php", "A"), ("tests/c.php", "C"), ("src/b.php", "B"), (".gitignore", "tests/_out/\n")] {
+            std::fs::create_dir_all(wt.join(f).parent().unwrap()).unwrap();
+            std::fs::write(wt.join(f), c).unwrap();
+        }
+        git(&wt, &["add", "-A"]).unwrap();
+        git(&wt, &["commit", "-qm", "base"]).unwrap();
+        let base = head(&wt).unwrap();
+        std::fs::write(wt.join("tests/a.php"), "evil").unwrap();
+        std::fs::remove_file(wt.join("tests/c.php")).unwrap();
+        std::fs::write(wt.join("tests/[x].php"), "new").unwrap();
+        std::fs::create_dir_all(wt.join("tests/_out")).unwrap();
+        std::fs::write(wt.join("tests/_out/log"), "ignored").unwrap();
+        std::fs::write(wt.join("src/b.php"), "work").unwrap();
+        let mut back = put_back(&wt, &base, &["tests".into()]).unwrap();
+        back.sort();
+        assert_eq!(back, ["tests/[x].php", "tests/a.php", "tests/c.php"]);
+        assert_eq!(std::fs::read_to_string(wt.join("tests/a.php")).unwrap(), "A");
+        assert_eq!(std::fs::read_to_string(wt.join("tests/c.php")).unwrap(), "C");
+        assert!(!wt.join("tests/[x].php").exists());
+        assert!(wt.join("tests/_out/log").exists(), "ignored files stay");
+        assert_eq!(commit_all(&wt, "job").unwrap().is_some(), true);
+        assert_eq!(git(&wt, &["diff", "--name-only", &base, "HEAD"]).unwrap(), "src/b.php");
+        assert!(put_back(&wt, &base, &[]).unwrap().is_empty());
     }
 
     #[test]

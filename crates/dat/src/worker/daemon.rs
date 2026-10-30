@@ -963,7 +963,7 @@ impl Daemon {
                 let key = self.own_worktree(&g.wt, None, &owner.client).await?;
                 match &g.op {
                     GitOp::Diff { base, .. } | GitOp::Squash { base, .. } => commit_id(base)?,
-                    GitOp::ResetTo { sha } => commit_id(sha)?,
+                    GitOp::ResetTo { sha } | GitOp::PutBack { base: sha, .. } => commit_id(sha)?,
                     GitOp::Rebase { from, onto } => {
                         commit_id(from)?;
                         commit_id(onto)?;
