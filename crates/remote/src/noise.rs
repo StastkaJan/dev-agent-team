@@ -1,5 +1,5 @@
 //! Noise keys, the two handshakes and the encrypted frame transport.
-use crate::pair::PairCode;
+use crate::pair::{key32, PairCode};
 use crate::wire::{self, Frame, Reassembler, MAX_NOISE};
 use anyhow::{anyhow, bail, Result};
 use base64::Engine;
@@ -37,34 +37,56 @@ impl Keypair {
     }
 
     /// JSON {"private","public"} (base64) at `path`, created 0600 if missing.
+    /// Race-free: the first writer wins and every caller returns the key on disk.
     pub fn load_or_create(path: &Path) -> Result<Keypair> {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        if path.exists() {
-            let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
-            let get = |k: &str| -> Result<Vec<u8>> {
-                Ok(b64().decode(v[k].as_str().ok_or_else(|| anyhow!("host key file lacks {k}"))?)?)
-            };
-            let kp = Keypair { private: get("private")?, public: get("public")? };
-            if kp.private.len() != 32 || kp.public.len() != 32 {
-                bail!("host key file is malformed");
+        if !path.exists() {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
             }
-            return Ok(kp);
+            let kp = Keypair::generate();
+            let body = serde_json::json!({"private": b64().encode(&kp.private), "public": b64().encode(&kp.public)});
+            let tmp = path.with_extension(format!("key.{}.{}.tmp", std::process::id(), hex(&random32()[..8])));
+            let written = (|| -> Result<()> {
+                let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+                f.write_all(body.to_string().as_bytes())?;
+                f.sync_all()?;
+                Ok(())
+            })();
+            let linked = written.and_then(|_| match std::fs::hard_link(&tmp, path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+                Err(e) => Err(e.into()),
+            });
+            let _ = std::fs::remove_file(&tmp);
+            linked?;
         }
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        let get = |k: &str| -> Result<Vec<u8>> {
+            Ok(b64().decode(v[k].as_str().ok_or_else(|| anyhow!("host key file lacks {k}"))?)?)
+        };
+        let kp = Keypair { private: get("private")?, public: get("public")? };
+        if kp.private.len() != 32 || kp.public.len() != 32 {
+            bail!("host key file is malformed");
         }
-        let kp = Keypair::generate();
-        let body = serde_json::json!({"private": b64().encode(&kp.private), "public": b64().encode(&kp.public)});
-        let tmp = path.with_extension("key.tmp");
-        {
-            let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-            f.write_all(body.to_string().as_bytes())?;
-            f.sync_all()?;
+        if derive_public(&kp.private)? != kp.public {
+            bail!("host.key is inconsistent");
         }
-        std::fs::rename(&tmp, path)?;
         Ok(kp)
     }
+}
+
+fn derive_public(private: &[u8]) -> Result<Vec<u8>> {
+    use snow::params::DHChoice;
+    use snow::resolvers::{CryptoResolver, DefaultResolver};
+    let mut dh = DefaultResolver.resolve_dh(&DHChoice::Curve25519).ok_or_else(|| anyhow!("no x25519"))?;
+    dh.set(private);
+    Ok(dh.pubkey().to_vec())
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 /// Short form of a public key for lists: first 8 bytes, hex, `ab12-cd34-…`.
@@ -99,13 +121,14 @@ pub struct Secure<L: Link> {
     noise: snow::TransportState,
     re: Reassembler,
     remote: Vec<u8>,
+    dead: bool,
 }
 
 impl<L: Link> Secure<L> {
     fn new(link: L, noise: snow::HandshakeState) -> Result<Secure<L>> {
         let remote = noise.get_remote_static().ok_or_else(|| anyhow!("peer sent no static key"))?.to_vec();
         let noise = noise.into_transport_mode().map_err(se)?;
-        Ok(Secure { link, noise, re: Reassembler::default(), remote })
+        Ok(Secure { link, noise, re: Reassembler::default(), remote, dead: false })
     }
 
     /// The peer's static public key.
@@ -113,7 +136,11 @@ impl<L: Link> Secure<L> {
         &self.remote
     }
 
+    /// Not cancel-safe: don't put it in a `select!` arm.
     pub async fn send(&mut self, f: &Frame) -> Result<()> {
+        if self.dead {
+            bail!(DEAD);
+        }
         for part in wire::encode(f) {
             let mut out = vec![0u8; MAX_NOISE];
             let n = self.noise.write_message(&part, &mut out).map_err(se)?;
@@ -124,7 +151,20 @@ impl<L: Link> Secure<L> {
     }
 
     /// Cancel-safe between parts: state lives in self. None: the peer closed.
+    /// Any error is fatal: later calls fail too.
     pub async fn recv(&mut self) -> Result<Option<Frame>> {
+        if self.dead {
+            bail!(DEAD);
+        }
+        let r = self.recv_inner().await;
+        if r.is_err() {
+            self.dead = true;
+            self.re = Reassembler::default();
+        }
+        r
+    }
+
+    async fn recv_inner(&mut self) -> Result<Option<Frame>> {
         loop {
             let Some(msg) = self.link.recv().await? else { return Ok(None) };
             let mut out = vec![0u8; MAX_NOISE];
@@ -135,6 +175,8 @@ impl<L: Link> Secure<L> {
         }
     }
 }
+
+const DEAD: &str = "secure channel is closed after an error";
 
 fn se(e: snow::Error) -> anyhow::Error {
     anyhow!("{e}")
@@ -174,12 +216,16 @@ pub async fn connect_ik<L: Link>(mut link: L, me: &Keypair, host: &[u8]) -> Resu
 
 /// Pairing handshake; fails unless the host's static key is the code's.
 pub async fn connect_pair<L: Link>(mut link: L, me: &Keypair, code: &PairCode) -> Result<Secure<L>> {
-    let mut hs = builder(XX_PSK, me)?.psk(3, &code.secret_bytes()).map_err(se)?.build_initiator().map_err(se)?;
+    let (host_key, secret) = match (key32(&code.host_pubkey), key32(&code.secret)) {
+        (Some(h), Some(s)) => (h, s),
+        _ => bail!("bad pairing code"),
+    };
+    let mut hs = builder(XX_PSK, me)?.psk(3, &secret).map_err(se)?.build_initiator().map_err(se)?;
     link.send(write_hs(&mut hs, Some(MODE_PAIR))?).await?;
     let m2 = recv_hs(&mut link).await?;
     read_hs(&mut hs, &m2)?;
     // Check the host before revealing anything more (msg3 carries our static key).
-    if hs.get_remote_static() != Some(&code.host_key()[..]) {
+    if hs.get_remote_static() != Some(&host_key[..]) {
         bail!("host key differs from the pairing code");
     }
     link.send(write_hs(&mut hs, None)?).await?;
@@ -309,5 +355,77 @@ mod tests {
         assert_eq!((a.public.len(), a.public.clone()), (32, b.public));
         assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(fingerprint(&[0xab; 32]), "abab-abab-abab-abab");
+    }
+
+    #[test]
+    fn racing_creators_agree_on_one_key() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("remote/host.key");
+        let hs: Vec<_> = (0..8)
+            .map(|_| { let p = p.clone(); std::thread::spawn(move || Keypair::load_or_create(&p).unwrap().public) })
+            .collect();
+        let keys: Vec<_> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+        let disk = Keypair::load_or_create(&p).unwrap().public;
+        assert!(keys.iter().all(|k| *k == disk));
+        let left: Vec<_> = std::fs::read_dir(p.parent().unwrap()).unwrap().collect();
+        assert_eq!(left.len(), 1, "temp files left behind");
+    }
+
+    #[test]
+    fn an_inconsistent_key_file_is_refused() {
+        use base64::Engine;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("host.key");
+        let (a, b) = (Keypair::generate(), Keypair::generate());
+        let e = base64::engine::general_purpose::STANDARD;
+        std::fs::write(&p, json!({"private": e.encode(&a.private), "public": e.encode(&b.public)}).to_string()).unwrap();
+        assert_eq!(Keypair::load_or_create(&p).unwrap_err().to_string(), "host.key is inconsistent");
+    }
+
+    #[tokio::test]
+    async fn a_link_closing_mid_handshake_is_an_error() {
+        let (host, phone) = (Keypair::generate(), Keypair::generate());
+        let (c, s) = pipe();
+        drop(c);
+        assert_eq!(accept(s, &host, |_| true, || None).await.err().unwrap().to_string(), "closed during handshake");
+        let (c, s) = pipe();
+        drop(s);
+        assert_eq!(connect_ik(c, &phone, &host.public).await.err().unwrap().to_string(), "closed");
+    }
+
+    #[tokio::test]
+    async fn bad_first_messages_are_refused() {
+        let host = Keypair::generate();
+        for first in [vec![], vec![b'Z', 1, 2, 3]] {
+            let (mut c, s) = pipe();
+            c.send(first).await.unwrap();
+            assert!(accept(s, &host, |_| true, || Some([1; 32])).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tampered_message_kills_the_channel() {
+        let (host, phone) = (Keypair::generate(), Keypair::generate());
+        let (c, s) = pipe();
+        let pk = phone.public.clone();
+        let server = tokio::spawn({ let host = host.clone(); async move { accept(s, &host, |k| k == pk, || None).await } });
+        let mut client = connect_ik(c, &phone, &host.public).await.unwrap();
+        let Accepted::Device(mut srv) = server.await.unwrap().unwrap() else { panic!() };
+        srv.link.tx.send(vec![7u8; 40]).unwrap(); // not a valid ciphertext
+        assert!(client.recv().await.is_err());
+        srv.send(&Frame::Json(json!(1))).await.unwrap(); // a good message afterwards
+        let e = client.recv().await.unwrap_err().to_string();
+        assert_eq!(e, "secure channel is closed after an error");
+        assert!(client.send(&Frame::Json(json!(2))).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_undecoded_code_is_an_error_not_a_panic() {
+        let (c, _s) = pipe();
+        let code = crate::pair::PairCode { addr: "x".into(), host_pubkey: "!".into(), secret: "SECRETVALUE".into(), exp: 0 };
+        let e = connect_pair(c, &Keypair::generate(), &code).await.err().unwrap();
+        assert_eq!(e.to_string(), "bad pairing code");
+        let dbg = format!("{code:?}");
+        assert!(!dbg.contains("SECRETVALUE") && dbg.contains("<redacted>"));
     }
 }

@@ -2,7 +2,7 @@
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct PairCode {
     pub addr: String,
     /// base64, 32 bytes
@@ -12,9 +12,20 @@ pub struct PairCode {
     pub exp: i64,
 }
 
+impl std::fmt::Debug for PairCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairCode")
+            .field("addr", &self.addr)
+            .field("host_pubkey", &self.host_pubkey)
+            .field("secret", &"<redacted>")
+            .field("exp", &self.exp)
+            .finish()
+    }
+}
+
 const PREFIX: &str = "dat-pair:v1:";
 
-fn key32(b64: &str) -> Option<[u8; 32]> {
+pub(crate) fn key32(b64: &str) -> Option<[u8; 32]> {
     B64.decode(b64).ok()?.try_into().ok()
 }
 
