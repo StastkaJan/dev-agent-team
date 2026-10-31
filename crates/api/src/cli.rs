@@ -66,6 +66,9 @@ fn setup_failure(status: &str, stderr: &str) -> String {
     msg
 }
 
+/// How much of a chat's stderr is kept for its error.
+const STDERR_TAIL: usize = 8 << 10;
+
 /// Running chat: dat's PID and, for Claude, its container.
 static CHAT: std::sync::Mutex<Option<(u32, Option<String>)>> = std::sync::Mutex::new(None);
 
@@ -233,6 +236,17 @@ impl Host {
             let mut child = Command::new(&bin).arg("--root").arg(&root).arg("chat")
                 .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
             *CHAT.lock().unwrap() = Some((child.id(), None));
+            // stderr is drained alongside (its last 8 KiB kept), so a chatty one can't fill its
+            // pipe and stall the reply.
+            let mut stderr = child.stderr.take().unwrap();
+            let drain = std::thread::spawn(move || {
+                let (mut tail, mut buf) = (Vec::new(), [0u8; 8192]);
+                while let Ok(n @ 1..) = stderr.read(&mut buf) {
+                    tail.extend_from_slice(&buf[..n]);
+                    tail.drain(..tail.len().saturating_sub(STDERR_TAIL));
+                }
+                String::from_utf8_lossy(&tail).into_owned()
+            });
             child.stdin.take().unwrap().write_all(request.to_string().as_bytes()).map_err(|e| e.to_string())?;
             let mut done = Value::Null;
             for line in std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
@@ -243,9 +257,8 @@ impl Host {
                     _ => on_event(e),
                 }
             }
-            let mut err = String::new();
-            let _ = child.stderr.take().unwrap().read_to_string(&mut err);
             let ok = child.wait().map_err(|e| e.to_string())?.success();
+            let err = drain.join().unwrap_or_default();
             *CHAT.lock().unwrap() = None;
             if ok { Ok(done) } else { Err(err.trim().trim_start_matches("Error: ").to_string()) }
         }).await.map_err(|e| e.to_string())?
@@ -327,6 +340,26 @@ mod tests {
         let e = t.host.worker_setup("tower".into(), |_| {}).await.unwrap_err();
         assert!(e.ends_with(": no such worker"), "{e}");
         assert!(t.host.worker_setup("a b".into(), |_| {}).await.unwrap_err().contains("invalid worker name"));
+    }
+
+    /// A chat that must end within 5 s (a stuck one is killed so the test can fail).
+    async fn chat(t: &TestHost) -> Result<Value, String> {
+        let r = tokio::time::timeout(std::time::Duration::from_secs(5), t.host.chat(serde_json::json!({}), |_| {})).await;
+        if r.is_err() { t.host.chat_stop(); }
+        r.expect("chat stalled on a full stderr pipe")
+    }
+
+    #[tokio::test]
+    async fn chat_survives_a_flood_on_stderr() {
+        let t = TestHost::new();
+        let flood = r#"cat >/dev/null; head -c 1048576 /dev/zero | tr '\0' e >&2"#;
+        t.fake_dat(&format!(r#"{flood}; echo '{{"type":"done","n":1}}'"#));
+        assert_eq!(chat(&t).await.unwrap(), serde_json::json!({"type": "done", "n": 1}));
+        t.fake_dat(&format!("{flood}; echo ' the end' >&2; exit 1"));
+        let e = chat(&t).await.unwrap_err();
+        assert!(e.ends_with("e the end") && e.len() <= 8192, "{} bytes, ends {:?}", e.len(), &e[e.len().saturating_sub(20)..]);
+        t.fake_dat(r#"cat >/dev/null; echo "Error: no provider" >&2; exit 1"#);
+        assert_eq!(chat(&t).await.unwrap_err(), "no provider");
     }
 
     #[tokio::test]
