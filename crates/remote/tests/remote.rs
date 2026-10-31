@@ -171,3 +171,40 @@ async fn two_handshakes_on_one_code_pair_one_device() {
     assert!(ra ^ rb, "exactly one pairs: {ra} {rb}");
     assert_eq!(store::devices(&remote_dir(&t.host.root)).unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn remote_comes_back_after_the_host_restarts() {
+    let t = TestHost::new();
+    t.fake_dat(r#"echo '{"coding":true,"reviews":true}'"#);
+    let host = Arc::new(dat_api::Host::with_bin(t.host.root.clone(), t.host.bin.clone()));
+    let s = Server::bind(host.clone(), &["127.0.0.1:0".to_string()]).await.unwrap();
+    let (addr, key) = (s.local_addrs()[0].to_string(), s.public_key());
+    let phone = Keypair::generate();
+    let run = tokio::spawn(s.run());
+    pair(&code(&t, &addr, &key), &phone, "pixel").await.unwrap();
+    let r = dat_remote::remote::Remote::start(addr.clone(), phone, key);
+    let mut st = r.status();
+    tokio::time::timeout(Duration::from_secs(5), st.wait_for(|s| *s == dat_remote::remote::Status::Connected)).await.unwrap().unwrap();
+    assert_eq!(r.call("inbox", json!({})).await.unwrap(), json!([]));
+    run.abort();
+    let _ = run.await;
+    tokio::time::timeout(Duration::from_secs(5), st.wait_for(|s| *s != dat_remote::remote::Status::Connected)).await.unwrap().unwrap();
+    assert_eq!(r.call("inbox", json!({})).await.unwrap_err(), "disconnected");
+    let s = Server::bind(host, &[addr.clone()]).await.unwrap();
+    tokio::spawn(s.run());
+    r.kick();
+    tokio::time::timeout(Duration::from_secs(10), st.wait_for(|s| *s == dat_remote::remote::Status::Connected)).await.unwrap().unwrap();
+    assert_eq!(r.call("inbox", json!({})).await.unwrap(), json!([]));
+    r.stop();
+}
+
+#[tokio::test]
+async fn an_unpaired_phone_is_refused_not_just_reconnecting() {
+    let t = TestHost::new();
+    let (addr, key) = start(&t).await;
+    let r = dat_remote::remote::Remote::start(addr, Keypair::generate(), key);
+    let mut st = r.status();
+    let got = tokio::time::timeout(Duration::from_secs(5), st.wait_for(|s| matches!(s, dat_remote::remote::Status::Refused(_)))).await.map(|r| r.map(|_| ()));
+    assert!(got.is_ok(), "status never became Refused");
+    r.stop();
+}

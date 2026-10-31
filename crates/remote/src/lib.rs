@@ -7,6 +7,7 @@ pub mod pair;
 pub mod wire;
 pub mod ws;
 pub mod client;
+pub mod remote;
 
 /// WebSocket path; the `v1` is the protocol major version.
 pub const PROTOCOL_PATH: &str = "/v1";
