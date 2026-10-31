@@ -816,6 +816,7 @@ dependencies = [
 name = "dat-app"
 version = "0.1.0"
 dependencies = [
+ "dat-api",
  "dat-core",
  "rusqlite",
  "serde",

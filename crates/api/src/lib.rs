@@ -3,6 +3,9 @@
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
+mod db;
+pub use db::*;
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
