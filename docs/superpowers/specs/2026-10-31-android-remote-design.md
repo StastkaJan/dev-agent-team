@@ -1,0 +1,245 @@
+# Android remote: a thin phone client for the host
+
+Status: draft for review, 2026-10-31.
+
+## 1. Goal
+
+A Tauri Android app controls the main host PC. The host keeps controlling the workers, so
+the phone is a thin client. It holds no DB, no repos and no credentials, only its own key
+and the paired host.
+
+On the phone you can:
+- work the **Inbox** (answer questions, approve or correct plans, start the code review
+  before a PR);
+- browse **Reviews** and **Workflows**, and drill into IssueDetail, JobView and
+  ReviewView (verdict and comments);
+- open, attach to and close **terminals on the host**. Sessions persist and are shared with
+  the desktop app (like Orca, but only for the main host).
+
+Non-goals for v1:
+- Tickets, Chat, Usage, Creds, Settings, workers setup and package authoring on the phone
+  (they stay desktop-only);
+- terminals on workers (run `ssh <worker>` inside a host terminal yourself);
+- the relay and push notifications while the app is killed (phase 5);
+- iOS and the Play Store (signed APK installed by hand).
+
+## 2. Decisions
+
+| Topic | Decision |
+|---|---|
+| Host server | New `dat remote serve`, its own long-lived process, separate from `dat serve`. |
+| Code sharing | The app's host-side command logic moves into a new `crates/api`. Desktop commands and the remote server both call it. |
+| Phone side | The same `app/` crate built for Android. Its Tauri commands keep the desktop names and forward each call to the host, so the frontend's `invoke()` and `listen()` stay unchanged. |
+| Network | Direct over a tailnet or VPN (or LAN) to configured listen addresses. A relay comes later as a dumb forwarder. |
+| Security | Noise IK over WebSocket (`snow`, `Noise_IK_25519_ChaChaPoly_BLAKE2s`). Paired once with a QR code (XXpsk with a one-time secret). Unknown keys are rejected. Devices can be revoked. |
+| Authorization | The host enforces an allowlist of remote commands. A paired device has full shell access as the host user through terminals. |
+| Terminals | tmux on a private socket (`tmux -L dat`) holds the sessions. Each attach runs `tmux attach` in a PTY (`portable-pty`). |
+| Desktop terminals | A new shared Terminals tab, connected over the unix socket `data/remote/local.sock` (mode 0600, no Noise). |
+| UI | One React codebase. `VITE_MOBILE` selects the mobile tab set and layout. Terminals use xterm.js. |
+
+## 3. Architecture
+
+```
+phone (Tauri Android)                         host PC
+┌─────────────────────────┐                   ┌──────────────────────────────────────────┐
+│ React UI (same codebase)│                   │ dat remote serve                         │
+│  invoke("inbox") ...    │                   │  ├─ api: crates/api (same fns as desktop)│
+│ Rust: remote client     │ ══ WS + Noise ══▶ │  ├─ events: inbox-changed, ...           │
+│  forwards every command │                   │  ├─ terminals: tmux -L dat  + PTY attach │
+│  re-emits host events   │                   │  └─ pairing, devices.json                │
+└─────────────────────────┘                   │ dat serve (unchanged), data/dat.db       │
+                                              │ desktop app ── local.sock ──▶ terminals  │
+                                              └──────────────────────────────────────────┘
+```
+
+### 3.1 `crates/api`
+This is a pure move of the host-side logic from `app/src-tauri/src/main.rs`. Signatures and
+types stay as they are (serde types shared with the frontend's `types.ts`).
+
+- Reads: `inbox`, `issues`, `issue_detail`, `job`, `review`, `findings`, `review_requests`,
+  `app_packages`, `packages`.
+- Actions: `answer`, `submit_review`, `start_review`, `start_ticket`, `stop_action`.
+- Inbox watching: the `watch_inbox` loop becomes `api::watch_inbox(cb)`, which takes a
+  callback. The desktop calls `app.emit` from the callback, and the remote server
+  broadcasts to its connected clients.
+- Helpers moved along: `root`, `db_path`, `open`, `dat_bin`, `dat`, `dat_input`, transcript
+  parsing (`entries`, `tool_title`, `clip`) and the existing unit tests.
+
+The desktop keeps Tauri-specific commands (open_url, open_config, notifications, tray) and
+desktop-only ones (settings, usage, creds, chat, workers) in `app/src-tauri`. Anything they
+share with the API also moves into `crates/api`.
+
+### 3.2 `dat remote serve`
+- New `remote` module in `crates/dat` with subcommands `serve`, `pair`, `devices` and
+  `devices rm <name>`.
+- Config lives in the local layer: `remote: { listen: ["100.x.y.z:7777"], max_terminals: 8 }`.
+  If `listen` is empty, only the local socket is served. Binding to `0.0.0.0` needs an
+  explicit entry.
+- Files under `data/remote/`: `host.key` (mode 0600), `devices.json`, `pairing.json` (the
+  pending one-time secret and its expiry), `local.sock`, `tmux.conf` and `remote.log`.
+- Runs as a systemd user unit (`dat remote serve --systemd` installs it, like the worker
+  setup does). Restarting `dat serve` doesn't touch it.
+
+### 3.3 Phone side (`app/src-tauri`, `cfg(target_os = "android")`)
+- A `remote` module owns a single connection task: WS → Noise IK → frames. It reconnects
+  with backoff (1 s up to 30 s).
+- A macro generates the forwarding commands: `inbox(args) → remote.call("inbox", args)`.
+  Streamed calls take a `tauri::ipc::Channel` and forward the chunks into it. Host events are
+  re-emitted with `app.emit(name, payload)`.
+- Extra phone-only commands: `remote_status`, `remote_pair(qr_payload)`, `remote_forget`.
+- The phone's key and the paired host are kept in the app's private storage.
+- Not compiled for Android: rusqlite, tray, autostart, opener-for-config and `dat_bin`.
+
+## 4. Protocol
+
+### 4.1 Transport and handshake
+- `ws://<addr>/v1`, binary messages only. Every message after the handshake is exactly one
+  Noise transport frame (≤ 65535 bytes, so larger payloads are chunked by the sender).
+- Normal connection: Noise IK. The phone knows `host_pubkey` from pairing. The host accepts
+  the connection only if the phone's static key is in `devices.json`, and updates its
+  `last_seen`.
+- Pairing connection: Noise `XXpsk3` with the one-time secret as the PSK. After the
+  handshake, the phone checks that the host's static key equals `host_pubkey` from the QR
+  code (if not, it aborts), then sends `{"pair":{"device_name":"…"}}`. The host checks that the secret
+  is unused and not expired, saves the device, deletes `pairing.json` and replies
+  `{"paired":{"host_name":"…"}}`.
+
+### 4.2 Pairing
+- `dat remote pair` (or Pair device in desktop Settings → Remote) writes `pairing.json` with a
+  32-byte random secret and a 5-minute expiry. It shows a QR code and a text form of
+  `dat-pair:v1:<base64 {addr, host_pubkey, secret, exp}>`. Only one pairing can be pending at
+  a time, and running pair again replaces it.
+- `dat remote devices` lists `{name, pubkey fingerprint, paired_at, last_seen}`. `rm` revokes
+  a device and drops its live connections.
+
+### 4.3 Messages
+JSON inside the frames, except for terminal data.
+
+| Direction | Shape |
+|---|---|
+| call | `{"id":7,"call":"inbox","args":{}}` |
+| result | `{"id":7,"ok":<value>}` or `{"id":7,"err":"<message>"}` |
+| stream chunk | `{"id":9,"chunk":<value>}` (zero or more, then a result) |
+| event | `{"event":"inbox-changed","payload":<value>}` |
+| terminal data | binary `[0x01][session u32 BE][bytes]` (output from host, input from phone) |
+
+- Calls outside the allowlist (§3.1 commands plus the terminal commands in §5) get
+  `err: "not allowed remotely"`.
+- On disconnect, calls still waiting fail on the phone with `err: "disconnected"`. Calls
+  aren't replayed, because actions aren't idempotent, so the UI shows the error and the user
+  retries. Terminal attachments are restored after reconnecting.
+- Version: the `/v1` path. The host rejects unknown major versions with a WS close reason
+  the phone shows ("update the app").
+
+### 4.4 Relay (phase 5, not built in v1)
+The relay is a WS server that joins two sockets carrying the same random room ID. The host
+dials out to it and keeps the connection open. The pairing payload gains `relay` and `room`
+fields. Handshake, frames and auth stay the same, and the relay only sees ciphertext.
+
+## 5. Terminals
+
+- tmux server: `tmux -L dat -f data/remote/tmux.conf`. The conf sets `status off`,
+  `prefix None`, `history-limit 20000`, `window-size latest` and `mouse on`. The server
+  outlives `dat remote serve`.
+- Session ID: the tmux session name `dat-<n>`. Title, cwd and created time are stored as
+  tmux user options (`@title`, `@cwd`, `@created`), so `term_list` needs no state file of
+  its own.
+- Commands:
+  - `term_list` returns `[{id, title, cwd, created, attached_clients}]`.
+  - `term_new {cwd, command?, title?}` returns `{id}`. `cwd` must canonicalize to a path
+    inside an allowed root: `$HOME`, the repo checkouts in `repos.yaml`, or `data/worktrees/*`.
+    It must exist. With no `command`, the login shell runs. Presets in the UI: shell,
+    `claude`, `codex`, `dat status`.
+  - `term_attach {id, cols, rows}`: the server spawns `tmux -L dat attach -t <id>` in a PTY
+    of that size and streams the PTY output as terminal data frames. There is one PTY per
+    attachment.
+  - `term_resize {id, cols, rows}`, `term_detach {id}` and `term_kill {id}`.
+  - Input arrives as terminal data frames and is written to that attachment's PTY.
+- Limits: `max_terminals` sessions in total. Output is read in chunks of at most 32 KiB per
+  frame. When a slow client lags too far behind, the server drops its attachment and the
+  client reattaches. tmux redraws the screen, so nothing is lost.
+- If tmux is missing, `term_*` returns `err: "tmux is not installed on the host"` and
+  `dat doctor` reports it.
+
+## 6. UI
+
+- **`VITE_MOBILE=1`:** the phone build shows the tabs Inbox · Reviews · Workflows ·
+  Terminals in a bottom tab bar with a single-column layout. Drill-downs work as on the
+  desktop.
+- **ReviewView on narrow screens:** unified diff only, and comments open as a bottom sheet.
+- **Connection screen** (phone only, shown until paired and whenever disconnected for
+  longer than 3 s):
+  - Scan QR (barcode-scanner plugin), or paste the `dat-pair:` text;
+  - host name and address, status (connected / reconnecting / unpaired);
+  - Forget host.
+- **`Terminals.tsx` (shared):**
+  - session tabs, and New terminal (cwd picker from the allowed roots, presets);
+  - xterm.js with the fit and web-links addons;
+  - on the phone, an extra key row above the keyboard: Esc, Tab, Ctrl (sticky until the
+    next key), arrows, `|` and `~`.
+- **Desktop app:** a Terminals tab over `local.sock`, plus Settings → Remote with the listen
+  addresses, Pair device (QR) and the device list with revoke.
+- **Notifications:** while the app is alive, `inbox-changed` → an Android local notification
+  through `tauri-plugin-notification`.
+
+## 7. Android build
+
+- Toolchain: Android SDK (`~/Android/Sdk`, already present), the NDK, Rust targets
+  `aarch64-linux-android` and `x86_64-linux-android`, and `ANDROID_HOME` / `NDK_HOME`.
+- `pnpm tauri android init` generates `app/src-tauri/gen/android` (committed).
+  `pnpm tauri android dev` runs on a device over adb, and `pnpm tauri android build --apk`
+  builds an APK signed with a local keystore (kept out of the repo).
+- CSP: the phone webview talks only to Tauri IPC. The WS connection is opened from Rust, so
+  the CSP stays the same.
+- Desktop-only crates and plugins are gated with `cfg(not(target_os = "android"))` in
+  `Cargo.toml` (`[target.'cfg(...)'.dependencies]`).
+
+## 8. Phases
+
+Each phase can ship on its own.
+
+1. **Shared commands:** create `crates/api` and move the code into it. The desktop wraps it.
+   No behavior change, and existing tests pass.
+2. **Remote server:** `dat remote serve` with Noise, pairing, devices, the allowlist, calls,
+   events and streams, and the systemd unit.
+3. **Host terminals:** tmux + PTY attach, `local.sock`, the desktop Terminals tab and
+   Settings → Remote.
+4. **Android app:** forwarding commands, the connection and pairing screen, the mobile
+   layout, terminals with the extra key row, and local notifications.
+5. *(later)* Relay; push notifications through FCM.
+
+## 9. Testing
+
+- **Unit tests:**
+  - frame chunking and the 65535-byte limit;
+  - message encoding;
+  - the allowlist;
+  - pairing: expiry, single use, replacing a pending pairing;
+  - the device revoke check;
+  - cwd allowlist canonicalization (`..`, symlinks out of the root);
+  - the tmux.conf content.
+- **Integration tests** (`crates/dat`): start a real `dat remote serve` on a temp root with a
+  test Rust Noise client.
+  - Pairing: pair → IK connect → `inbox` → `answer`. A key that isn't paired is rejected, and
+    a revoked device is cut off.
+  - Terminal: `term_new` → attach → send `echo hi\n` → read `hi`. Drop the socket,
+    reconnect, reattach, and the session still has the output. `term_kill` removes it.
+    Skipped if tmux is missing.
+- **UI:** screenshots at phone width (≈390×844) through the dat-ui-screenshot skill for
+  Inbox, ReviewView and Terminals.
+- **Manual acceptance on a real phone:**
+  - pair over the tailnet;
+  - answer an inbox item;
+  - run `claude` in a terminal, switch Wi-Fi to LTE in the middle, and confirm it reattaches;
+  - the desktop sees and attaches to the same session;
+  - revoking the phone disconnects it.
+
+## 10. Risks
+
+- **A paired phone is a full shell.** A lost phone means revoking it from the desktop or the
+  CLI. The key is held in app-private storage, and v1 has no extra biometric lock (we could
+  add one later through a plugin).
+- **Android kills background connections.** Expected. The app reconnects on resume, and
+  sessions live on the host.
+- **tmux version differences.** We rely only on long-stable features (user options,
+  `window-size latest` needs tmux ≥ 2.9). `dat doctor` checks the version.
