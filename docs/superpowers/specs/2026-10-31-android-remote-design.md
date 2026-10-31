@@ -59,15 +59,18 @@ types stay as they are (serde types shared with the frontend's `types.ts`).
 - Reads: `inbox`, `issues`, `issue_detail`, `job`, `review`, `findings`, `review_requests`,
   `app_packages`, `packages`.
 - Actions: `answer`, `submit_review`, `start_review`, `start_ticket`, `stop_action`.
-- Inbox watching: the `watch_inbox` loop becomes `api::watch_inbox(cb)`, which takes a
-  callback. The desktop calls `app.emit` from the callback, and the remote server
-  broadcasts to its connected clients.
+- Inbox watching: `InboxWatch::poll(&Host) -> InboxPoll { open, new, first, changed }`
+  replaces the `watch_inbox` loop. The desktop notifies from it, and `dat remote` will
+  broadcast from it to its connected clients.
+- Everything host-side moved, including settings, usage, creds, chat and workers. The remote
+  allowlist (§4.3) decides what's remote.
+- Streaming commands (`worker_setup`, `chat`) take an `impl Fn(Value) + Send + 'static`
+  callback.
 - Helpers moved along: `root`, `db_path`, `open`, `dat_bin`, `dat`, `dat_input`, transcript
   parsing (`entries`, `tool_title`, `clip`) and the existing unit tests.
 
-The desktop keeps Tauri-specific commands (open_url, open_config, notifications, tray) and
-desktop-only ones (settings, usage, creds, chat, workers) in `app/src-tauri`. Anything they
-share with the API also moves into `crates/api`.
+The desktop keeps only the Tauri-specific commands (open_url, open_config, notifications,
+tray) in `app/src-tauri`.
 
 ### 3.2 `dat remote serve`
 - New `remote` module in `crates/dat` with subcommands `serve`, `pair`, `devices` and

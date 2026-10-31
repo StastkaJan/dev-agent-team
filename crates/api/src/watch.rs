@@ -3,6 +3,7 @@
 use crate::{open_inbox, Host, InboxItem};
 use std::collections::HashSet;
 
+/// Remembers which inbox items were open at the last poll.
 #[derive(Default)]
 pub struct InboxWatch { seen: Option<HashSet<String>> }
 
@@ -18,15 +19,20 @@ pub struct InboxPoll {
 }
 
 impl InboxWatch {
+    /// Open items now, and which of them are new since the last poll; errors leave the state untouched.
     pub async fn poll(&mut self, host: &Host) -> Result<InboxPoll, String> {
         let features = host.app_packages().await?;
         let coding = features["coding"].as_bool() == Some(true);
         let reviews = features["reviews"].as_bool() == Some(true);
-        let mut open = open_inbox(&host.open()?).map_err(|e| e.to_string())?;
-        let visible: HashSet<String> = host.issues().unwrap_or_default().into_iter()
-            .filter(|issue| if issue.kind == "review" { reviews } else { coding })
-            .map(|issue| issue.key).collect();
-        open.retain(|item| visible.contains(&item.issue));
+        let h = Host::with_bin(host.root.clone(), host.bin.clone());
+        let open = tokio::task::spawn_blocking(move || -> Result<Vec<InboxItem>, String> {
+            let mut open = open_inbox(&h.open()?).map_err(|e| e.to_string())?;
+            let visible: HashSet<String> = h.issues().unwrap_or_default().into_iter()
+                .filter(|issue| if issue.kind == "review" { reviews } else { coding })
+                .map(|issue| issue.key).collect();
+            open.retain(|item| visible.contains(&item.issue));
+            Ok(open)
+        }).await.map_err(|e| e.to_string())??;
         let ids: HashSet<String> = open.iter().map(|i| i.id.clone()).collect();
         let new = match &self.seen {
             Some(old) => open.iter().filter(|i| !old.contains(&i.id)).cloned().collect(),
@@ -38,6 +44,7 @@ impl InboxWatch {
     }
 }
 
+/// Notification body for an inbox item kind.
 pub fn hint(kind: &str) -> &'static str {
     match kind {
         "plan_review" => "Plan ready: approve or correct",

@@ -6,15 +6,15 @@ use serde_json::Value;
 
 #[derive(Serialize, Debug)]
 pub struct Review {
-    diff: String,
-    base: String,
-    branch: Option<String>,
-    pr_url: Option<String>,
-    pr_body: Option<String>,
+    pub diff: String,
+    pub base: String,
+    pub branch: Option<String>,
+    pub pr_url: Option<String>,
+    pub pr_body: Option<String>,
     /// Review track: team-drafted comments (verified findings) to prefill.
-    pr_review: bool,
-    provider: Option<String>,
-    drafts: Vec<Value>,
+    pub pr_review: bool,
+    pub provider: Option<String>,
+    pub drafts: Vec<Value>,
 }
 
 impl Host {
