@@ -117,6 +117,14 @@ pub trait Link: Send {
     fn refuse(&mut self, _reason: &str) -> impl std::future::Future<Output = ()> + Send {
         async {}
     }
+    /// When the peer was last heard (data, ping or pong); None: the link can't tell.
+    fn last_heard(&self) -> Option<std::time::Instant> {
+        None
+    }
+    /// A transport keepalive the peer answers; a no-op where there is none.
+    fn ping(&mut self) -> impl std::future::Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
 }
 
 /// An encrypted, framed channel over a `Link`.

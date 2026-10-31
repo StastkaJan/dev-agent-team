@@ -9,11 +9,38 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 /// Dial plus handshake must finish within this.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How often the connection checks for silence.
+const IDLE_TICK: Duration = Duration::from_secs(5);
+
+/// Connection tuning; the defaults suit a phone.
+#[derive(Debug, Clone)]
+pub struct ClientOptions {
+    /// Close the link when nothing (frame, ping or pong) was heard for this long. The host pings every 30 s.
+    pub idle: Duration,
+    /// A call without an answer by then fails with "call timed out" (it is not replayed).
+    pub call_timeout: Duration,
+    /// WebSocket path; tests point it at another version.
+    pub path: String,
+}
+
+impl Default for ClientOptions {
+    fn default() -> ClientOptions {
+        ClientOptions { idle: Duration::from_secs(75), call_timeout: Duration::from_secs(60), path: crate::PROTOCOL_PATH.into() }
+    }
+}
+
+/// What the caller side asks of the connection task.
+enum Out {
+    Msg(Msg),
+    /// Ping, and answer once anything is heard after now.
+    Probe(oneshot::Sender<()>),
+    Close,
+}
 
 type Reply = oneshot::Sender<Result<Value, String>>;
 /// None once the connection is gone.
@@ -21,7 +48,8 @@ type Pending = Arc<Mutex<Option<HashMap<u64, Reply>>>>;
 
 /// A live connection to the host.
 pub struct Client {
-    tx: mpsc::UnboundedSender<Msg>,
+    tx: mpsc::UnboundedSender<Out>,
+    call_timeout: Duration,
     next: AtomicU64,
     pending: Pending,
     events: broadcast::Sender<(String, Value)>,
@@ -30,8 +58,13 @@ pub struct Client {
 
 impl Client {
     pub async fn connect(addr: &str, me: &Keypair, host: &[u8]) -> Result<Client> {
+        Client::connect_with(addr, me, host, ClientOptions::default()).await
+    }
+
+    /// `connect` with custom tuning.
+    pub async fn connect_with(addr: &str, me: &Keypair, host: &[u8], opts: ClientOptions) -> Result<Client> {
         let secure = tokio::time::timeout(CONNECT_TIMEOUT, async {
-            noise::connect_ik(ws::dial(addr).await?, me, host).await
+            noise::connect_ik(ws::dial_path(addr, &opts.path).await?, me, host).await
         })
         .await
         .map_err(|_| anyhow!("connect timed out"))??;
@@ -39,11 +72,11 @@ impl Client {
         let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
         let (events, _) = broadcast::channel(64);
         let (closed_tx, closed) = watch::channel(false);
-        tokio::spawn(run(secure, rx, pending.clone(), events.clone(), closed_tx));
-        Ok(Client { tx, next: AtomicU64::new(1), pending, events, closed })
+        tokio::spawn(run(secure, rx, pending.clone(), events.clone(), closed_tx, opts.idle));
+        Ok(Client { tx, call_timeout: opts.call_timeout, next: AtomicU64::new(1), pending, events, closed })
     }
 
-    /// One call; "disconnected" if the link drops before the answer.
+    /// One call; "disconnected" if the link drops before the answer, "call timed out" past the call timeout.
     pub async fn call(&self, call: &str, args: Value) -> Result<Value, String> {
         const GONE: &str = "disconnected";
         let id = self.next.fetch_add(1, Ordering::Relaxed);
@@ -52,10 +85,32 @@ impl Client {
             Some(map) => map.insert(id, reply),
             None => return Err(GONE.into()),
         };
-        if self.tx.send(Msg::Call { id, call: call.into(), args }).is_err() {
+        if self.tx.send(Out::Msg(Msg::Call { id, call: call.into(), args })).is_err() {
             return Err(GONE.into());
         }
-        answer.await.unwrap_or_else(|_| Err(GONE.into()))
+        match tokio::time::timeout(self.call_timeout, answer).await {
+            Ok(r) => r.unwrap_or_else(|_| Err(GONE.into())),
+            Err(_) => {
+                if let Some(m) = self.pending.lock().expect("pending lock").as_mut() {
+                    m.remove(&id);
+                }
+                Err("call timed out".into())
+            }
+        }
+    }
+
+    /// Ping the host; true if anything is heard back within `within`.
+    pub async fn probe(&self, within: Duration) -> bool {
+        let (tx, rx) = oneshot::channel();
+        if self.tx.send(Out::Probe(tx)).is_err() {
+            return false;
+        }
+        matches!(tokio::time::timeout(within, rx).await, Ok(Ok(())))
+    }
+
+    /// Drop the link now; waiting calls fail with "disconnected".
+    pub fn close(&self) {
+        let _ = self.tx.send(Out::Close);
     }
 
     /// Host events (name, payload), from now on.
@@ -71,10 +126,11 @@ impl Client {
 
 async fn run<L: noise::Link>(
     mut secure: noise::Secure<L>,
-    mut rx: mpsc::UnboundedReceiver<Msg>,
+    mut rx: mpsc::UnboundedReceiver<Out>,
     pending: Pending,
     events: broadcast::Sender<(String, Value)>,
     closed: watch::Sender<bool>,
+    idle: Duration,
 ) {
     let answer = |id: u64, r: Result<Value, String>| {
         let reply = pending.lock().expect("pending lock").as_mut().and_then(|m| m.remove(&id));
@@ -82,8 +138,26 @@ async fn run<L: noise::Link>(
             let _ = reply.send(r);
         }
     };
+    let mut tick = tokio::time::interval(IDLE_TICK.min(idle / 3));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Probes waiting for activity heard after the instant they asked.
+    let mut probes: Vec<(Instant, oneshot::Sender<()>)> = vec![];
+    let mut probe_tick = tokio::time::interval(Duration::from_millis(25));
+    let heard_since = |s: &noise::Secure<L>, t: Instant| s.link().last_heard().is_some_and(|h| h > t);
     loop {
         tokio::select! {
+            _ = tick.tick() => {
+                if secure.link().last_heard().is_some_and(|h| h.elapsed() >= idle) {
+                    break;
+                }
+            }
+            _ = probe_tick.tick(), if !probes.is_empty() => {
+                let (done, waiting): (Vec<_>, Vec<_>) = probes.drain(..).partition(|(t, _)| heard_since(&secure, *t));
+                probes = waiting;
+                for (_, p) in done {
+                    let _ = p.send(());
+                }
+            }
             f = secure.recv() => match f {
                 Ok(Some(Frame::Json(v))) => match serde_json::from_value::<Msg>(v) {
                     Ok(Msg::Ok { id, ok }) => answer(id, Ok(ok)),
@@ -96,14 +170,21 @@ async fn run<L: noise::Link>(
                 Ok(None) | Err(_) => break,
             },
             m = rx.recv() => match m {
-                Some(m) => {
+                Some(Out::Msg(m)) => {
                     // Serializing a Msg cannot fail.
                     let v = serde_json::to_value(&m).unwrap_or_default();
                     if secure.send(&Frame::Json(v)).await.is_err() {
                         break;
                     }
                 }
-                None => break,
+                Some(Out::Probe(p)) => {
+                    let at = Instant::now();
+                    if !matches!(tokio::time::timeout(IDLE_TICK, secure.link_mut().ping()).await, Ok(Ok(()))) {
+                        break;
+                    }
+                    probes.push((at, p));
+                }
+                Some(Out::Close) | None => break,
             },
         }
     }

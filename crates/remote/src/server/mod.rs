@@ -395,7 +395,7 @@ async fn device(ctx: &Ctx, mut s: Conn) -> Result<()> {
                 continue;
             }
             _ = ping.tick() => {
-                if s.link().last_heard().elapsed() >= ctx.tuning.idle_after {
+                if s.link().last_heard().is_some_and(|h| h.elapsed() >= ctx.tuning.idle_after) {
                     bail!("idle");
                 }
                 tokio::time::timeout(wt, s.link_mut().ping()).await.map_err(|_| anyhow!("peer stopped reading"))??;

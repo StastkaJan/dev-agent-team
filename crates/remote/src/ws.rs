@@ -26,24 +26,22 @@ impl<S> WsLink<S> {
     pub fn new(inner: tokio_tungstenite::WebSocketStream<S>) -> WsLink<S> {
         WsLink { inner, heard: Instant::now() }
     }
-
-    /// When the peer last sent anything (data, ping or pong).
-    pub fn last_heard(&self) -> Instant {
-        self.heard
-    }
-}
-
-impl<S: AsyncRead + AsyncWrite + Unpin> WsLink<S> {
-    /// A keepalive ping; the peer's pong counts as activity.
-    pub async fn ping(&mut self) -> Result<()> {
-        self.inner.send(Message::Ping(Default::default())).await?;
-        Ok(())
-    }
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> Link for WsLink<S> {
     async fn send(&mut self, msg: Vec<u8>) -> Result<()> {
         self.inner.send(Message::Binary(msg.into())).await?;
+        Ok(())
+    }
+
+    /// When the peer last sent anything (data, ping or pong).
+    fn last_heard(&self) -> Option<Instant> {
+        Some(self.heard)
+    }
+
+    /// A keepalive ping; the peer's pong counts as activity.
+    async fn ping(&mut self) -> Result<()> {
+        self.inner.send(Message::Ping(Default::default())).await?;
         Ok(())
     }
 
@@ -77,7 +75,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Link for WsLink<S> {
 
 /// ws://<addr>/v1 as a client.
 pub async fn dial(addr: &str) -> Result<WsLink<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>> {
-    let url = format!("ws://{addr}{}", crate::PROTOCOL_PATH);
+    dial_path(addr, crate::PROTOCOL_PATH).await
+}
+
+/// ws://<addr><path> as a client.
+pub async fn dial_path(addr: &str, path: &str) -> Result<WsLink<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>> {
+    let url = format!("ws://{addr}{path}");
     let (ws, _) = tokio_tungstenite::connect_async_with_config(url, Some(config()), true).await?;
     Ok(WsLink::new(ws))
 }

@@ -1,5 +1,5 @@
 //! A connection to the host that comes back by itself.
-use crate::client::Client;
+use crate::client::{Client, ClientOptions};
 use crate::noise::Keypair;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -21,6 +21,8 @@ impl Default for Backoff {
 
 /// How long the last events of a closed link may still be forwarded.
 const DRAIN: Duration = Duration::from_millis(200);
+/// A kick while connected checks the link: no answer within this drops it.
+const PROBE: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Status {
@@ -48,11 +50,11 @@ impl Remote {
     /// Keeps a connection to the host: backoff 1 s, doubling, max 30 s. A handshake refusal
     /// (unknown device) is `Refused` and keeps retrying at the max interval.
     pub fn start(addr: String, me: Keypair, host: Vec<u8>) -> Remote {
-        Remote::start_with(addr, me, host, Backoff::default())
+        Remote::start_with(addr, me, host, Backoff::default(), ClientOptions::default())
     }
 
-    /// `start` with a custom backoff.
-    pub fn start_with(addr: String, me: Keypair, host: Vec<u8>, backoff: Backoff) -> Remote {
+    /// `start` with a custom backoff and connection tuning.
+    pub fn start_with(addr: String, me: Keypair, host: Vec<u8>, backoff: Backoff, opts: ClientOptions) -> Remote {
         let inner = Arc::new(Inner {
             client: Mutex::new(None),
             status: watch::channel(Status::Connecting).0,
@@ -60,7 +62,7 @@ impl Remote {
             kick: watch::channel(0).0,
             stop: watch::channel(false).0,
         });
-        tokio::spawn(supervise(inner.clone(), addr, me, host, backoff));
+        tokio::spawn(supervise(inner.clone(), addr, me, host, backoff, opts));
         Remote { inner }
     }
 
@@ -83,6 +85,7 @@ impl Remote {
     }
 
     /// Reconnect now instead of waiting out the backoff (app resumed, network changed).
+    /// While connected it probes the link and drops it if the host doesn't answer within 3 s.
     pub fn kick(&self) {
         self.inner.kick.send_modify(|n| *n += 1);
     }
@@ -104,7 +107,7 @@ fn refused(e: &anyhow::Error) -> bool {
     format!("{e:#}").contains("unknown device")
 }
 
-async fn supervise(inner: Arc<Inner>, addr: String, me: Keypair, host: Vec<u8>, backoff: Backoff) {
+async fn supervise(inner: Arc<Inner>, addr: String, me: Keypair, host: Vec<u8>, backoff: Backoff, opts: ClientOptions) {
     let mut stop = inner.stop.subscribe();
     let mut kick = inner.kick.subscribe();
     // Failed attempts in a row since the last live connection.
@@ -116,7 +119,7 @@ async fn supervise(inner: Arc<Inner>, addr: String, me: Keypair, host: Vec<u8>, 
             _ = stop.wait_for(|s| *s) => break,
             // Kicked while connecting: start over at once.
             _ = kick.changed() => continue,
-            r = Client::connect(&addr, &me, &host) => r,
+            r = Client::connect_with(&addr, &me, &host, opts.clone()) => r,
         };
         let delay = match result {
             Ok(client) => {
@@ -136,9 +139,21 @@ async fn supervise(inner: Arc<Inner>, addr: String, me: Keypair, host: Vec<u8>, 
                 });
                 *inner.client.lock().expect("client lock") = Some(client.clone());
                 inner.status.send_replace(Status::Connected);
-                let stopped = tokio::select! {
-                    _ = client.closed() => false,
-                    _ = stop.wait_for(|s| *s) => true,
+                // (stopped, the probe found the link dead)
+                let (stopped, dead) = loop {
+                    tokio::select! {
+                        _ = client.closed() => break (false, false),
+                        _ = stop.wait_for(|s| *s) => break (true, false),
+                        _ = kick.changed() => {}
+                    }
+                    let alive = tokio::select! {
+                        a = client.probe(PROBE) => a,
+                        _ = stop.wait_for(|s| *s) => break (true, false),
+                    };
+                    if !alive {
+                        client.close();
+                        break (false, true);
+                    }
                 };
                 *inner.client.lock().expect("client lock") = None;
                 // Let the forwarder deliver what is already queued, then end on Closed.
@@ -149,11 +164,11 @@ async fn supervise(inner: Arc<Inner>, addr: String, me: Keypair, host: Vec<u8>, 
                 if stopped {
                     break;
                 }
-                // Kicks while connected do nothing: forget them before announcing the retry.
+                // A kick has been served by the probe: forget it before announcing the retry.
                 kick.borrow_and_update();
                 attempt = 1;
                 inner.status.send_replace(Status::Reconnecting { attempt });
-                backoff.first
+                if dead { Duration::ZERO } else { backoff.first }
             }
             Err(e) if refused(&e) => {
                 attempt += 1;
