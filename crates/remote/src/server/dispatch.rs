@@ -55,7 +55,12 @@ pub async fn dispatch(host: Arc<Host>, call: &str, args: Value) -> Result<Value,
             blocking(host, move |h| Ok(h.cached(name))).await
         }
         "log_ui_error" => {
-            let message: String = arg(&args, "message")?;
+            // One bounded line per report: a phone can't flood or forge lines in the log.
+            let message: String = arg::<String>(&args, "message")?
+                .chars()
+                .take(4000)
+                .map(|c| if c == '\n' || c == '\r' { '⏎' } else { c })
+                .collect();
             blocking(host, move |h| {
                 h.log_ui_error(format!("[remote] {message}"));
                 Ok(())
@@ -107,6 +112,13 @@ mod tests {
         assert_eq!(dispatch(host.clone(), "cached", json!({"name": "tickets"})).await.unwrap(), json!(null));
         t.fake_dat(r#"shift 2; [ "$*" = "stop -- T-1" ] || { echo "Error: got $*" >&2; exit 1; }"#);
         assert_eq!(dispatch(host.clone(), "stop_action", json!({"key": "T-1"})).await.unwrap(), json!(null));
+        let long = format!("line one\nline two\r\n{}", "x".repeat(5000));
+        dispatch(host.clone(), "log_ui_error", json!({"message": long})).await.unwrap();
+        let log = std::fs::read_to_string(t.host.root.join("data/app-ui-errors.log")).unwrap();
+        let line = log.lines().last().unwrap();
+        assert_eq!(log.lines().count(), 1, "one line: {log}");
+        assert!(line.contains("[remote] line one⏎line two⏎⏎xxx"), "{line}");
+        assert_eq!(line.split("[remote] ").nth(1).unwrap().chars().count(), 4000);
         for denied in ["settings_action", "worker_setup", "chat", "start_ticket", "open_config", "nope"] {
             assert_eq!(dispatch(host.clone(), denied, json!({})).await.unwrap_err(), "not allowed remotely", "{denied}");
         }

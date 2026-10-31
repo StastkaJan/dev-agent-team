@@ -138,7 +138,7 @@ async fn run<L: noise::Link>(
             let _ = reply.send(r);
         }
     };
-    let mut tick = tokio::time::interval(IDLE_TICK.min(idle / 3));
+    let mut tick = tokio::time::interval(IDLE_TICK.min(idle / 3).max(Duration::from_millis(10)));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Probes waiting for activity heard after the instant they asked.
     let mut probes: Vec<(Instant, oneshot::Sender<()>)> = vec![];

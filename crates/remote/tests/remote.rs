@@ -499,3 +499,17 @@ async fn an_app_speaking_another_version_is_told_to_update() {
     tokio::time::timeout(Duration::from_secs(5), st.wait_for(|s| *s == Status::Incompatible("update the app".into()))).await.unwrap().unwrap();
     r.stop();
 }
+
+#[tokio::test]
+async fn an_unknown_message_is_skipped_not_fatal() {
+    let t = TestHost::new();
+    let (addr, key) = start(&t).await;
+    let phone = Keypair::generate();
+    pair(&code(&t, &addr, &key), &phone, "pixel").await.unwrap();
+    let mut s = raw(&addr, &phone, &key).await;
+    s.send(&Frame::Json(json!({"from_a_newer_app": 1}))).await.unwrap();
+    s.send(&Frame::Json(json!({"id": 1, "call": "inbox", "args": {}}))).await.unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(5), s.recv()).await.unwrap().unwrap();
+    assert_eq!(reply, Some(Frame::Json(json!({"id": 1, "ok": []}))));
+    logged(&t, "skipped a message from", Duration::from_secs(2)).await;
+}

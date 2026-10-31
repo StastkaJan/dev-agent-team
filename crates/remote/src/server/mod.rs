@@ -138,6 +138,7 @@ impl Server {
             stamps: std::sync::Mutex::new(stamps),
             generations: std::sync::Mutex::default(),
             refusals: std::sync::Mutex::new(Refusals::new(Instant::now())),
+            refreshing: std::sync::Mutex::new(()),
         });
         let mut tasks = JoinSet::new();
         // conn_tx stays alive here, so an empty listen list still runs the poll loops.
@@ -174,6 +175,8 @@ struct Ctx {
     /// Bumped per device key by each new connection; an older one sees it and leaves.
     generations: std::sync::Mutex<HashMap<Vec<u8>, watch::Sender<u64>>>,
     refusals: std::sync::Mutex<Refusals>,
+    /// Serializes `refresh`, so a slow, stale reload can't overwrite a fresher one.
+    refreshing: std::sync::Mutex<()>,
 }
 
 /// A slot for one unauthenticated handshake; freed when dropped.
@@ -224,17 +227,17 @@ impl Ctx {
     /// A handshake slot for `ip`, or None when the global or the per-IP cap is reached.
     fn admit(&self, ip: IpAddr) -> Option<Gate> {
         let mut m = self.per_ip.lock().expect("per-ip lock");
-        let n = m.entry(ip).or_insert(0);
-        if *n >= MAX_HANDSHAKES_PER_IP {
+        if m.get(&ip).is_some_and(|n| *n >= MAX_HANDSHAKES_PER_IP) {
             return None;
         }
         let permit = self.handshakes.clone().try_acquire_owned().ok()?;
-        *n += 1;
+        *m.entry(ip).or_insert(0) += 1;
         Some(Gate { _permit: permit, ip, per_ip: self.per_ip.clone() })
     }
 
     /// Reload devices.json into the allowed set.
     fn refresh(&self) {
+        let _one = self.refreshing.lock().expect("refresh lock");
         match load_allowed(&self.dir) {
             Ok(set) => {
                 self.allowed_tx.send_if_modified(|cur| {
@@ -510,7 +513,11 @@ async fn device(ctx: &Ctx, mut s: Conn, stamp: Stamp) -> Result<()> {
                         continue;
                     }
                     Ok(_) => continue,
-                    Err(e) => bail!("bad message: {e}"),
+                    // A newer app may send what we don't know yet; garbage fails in recv instead.
+                    Err(e) => {
+                        ctx.refused(Some(format!("skipped a message from {fp}: {e}")));
+                        continue;
+                    }
                 },
                 Some(Frame::Term { .. }) => continue,
                 None => return Ok(()),

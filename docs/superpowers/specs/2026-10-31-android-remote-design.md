@@ -59,6 +59,7 @@ types stay as they are (serde types shared with the frontend's `types.ts`).
 - Reads: `inbox`, `issues`, `issue_detail`, `job`, `review`, `findings`, `review_requests`,
   `app_packages`, `packages`.
 - Actions: `answer`, `submit_review`, `start_review`, `start_ticket`, `stop_action`.
+  `start_ticket` stays desktop-only: it isn't in the remote allowlist (§4.3).
 - Inbox watching: `InboxWatch::poll(&Host) -> InboxPoll { open, new, first, changed }`
   replaces the `watch_inbox` loop. The desktop notifies from it, and `dat remote` will
   broadcast from it to its connected clients.
@@ -130,7 +131,10 @@ JSON inside the frames, except for terminal data.
 | event | `{"event":"inbox-changed","payload":<value>}` |
 | terminal data | binary part `0x02 [session u32 BE][bytes]` (output from host, input from phone) |
 
-- Calls outside the allowlist (§3.1 commands plus the terminal commands in §5) get
+- The allowlist is `REMOTE_COMMANDS` in `crates/remote/src/lib.rs`: `inbox`, `answer`, `issues`,
+  `creds`, `issue_detail`, `job`, `review`, `submit_review`, `findings`, `review_requests`,
+  `start_review`, `stop_action`, `packages`, `app_packages`, `cached`, `log_ui_error` (plus the
+  terminal commands in §5 once they land). `start_ticket` is desktop-only. Every other call gets
   `err: "not allowed remotely"`.
 - On disconnect, calls still waiting fail on the phone with `err: "disconnected"`. Calls
   aren't replayed, because actions aren't idempotent, so the UI shows the error and the user
