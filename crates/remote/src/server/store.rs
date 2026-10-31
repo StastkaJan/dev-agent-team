@@ -79,25 +79,89 @@ pub fn devices(dir: &Path) -> Result<Vec<Device>> {
     }
 }
 
-fn valid_name(n: &str) -> bool {
-    (1..=64).contains(&n.chars().count())
-        && n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-'))
+/// Longest stored device name, in chars.
+const NAME_MAX: usize = 64;
+
+/// ASCII base of a common Czech or Western European letter (lowercase in, lowercase out).
+fn ascii_base(c: char) -> Option<&'static str> {
+    Some(match c {
+        'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'ą' => "a",
+        'č' | 'ç' | 'ć' => "c",
+        'ď' => "d",
+        'é' | 'è' | 'ê' | 'ë' | 'ě' | 'ę' => "e",
+        'í' | 'ì' | 'î' | 'ï' => "i",
+        'ľ' | 'ĺ' | 'ł' => "l",
+        'ň' | 'ñ' | 'ń' => "n",
+        'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'ő' => "o",
+        'ř' | 'ŕ' => "r",
+        'š' | 'ś' => "s",
+        'ť' => "t",
+        'ú' | 'ù' | 'û' | 'ü' | 'ů' | 'ű' => "u",
+        'ý' | 'ÿ' => "y",
+        'ž' | 'ź' | 'ż' => "z",
+        'æ' => "ae",
+        'œ' => "oe",
+        'ß' => "ss",
+        _ => return None,
+    })
 }
 
-/// Pair a device; the same name or the same key replaces the old entry.
-pub fn add_device(dir: &Path, name: &str, pubkey: &[u8], now: i64) -> Result<Device> {
-    if !valid_name(name) {
-        bail!("invalid device name");
+/// A device name the store keeps: letters with diacritics → ASCII, anything outside
+/// `[A-Za-z0-9 ._-]` → `-`, runs of `-` collapsed, trimmed, at most 64 chars; empty → `phone`.
+pub fn sanitize_name(raw: &str) -> String {
+    let mut out = String::new();
+    for c in raw.chars() {
+        let mapped = if c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-') {
+            c.to_string()
+        } else {
+            let lower = c.to_lowercase().next().unwrap_or(c);
+            match ascii_base(lower) {
+                Some(b) if c != lower => b.to_ascii_uppercase(),
+                Some(b) => b.to_string(),
+                None => "-".into(),
+            }
+        };
+        for m in mapped.chars() {
+            if !(m == '-' && out.ends_with('-')) {
+                out.push(m);
+            }
+        }
     }
+    let trim = |s: &str| s.trim_matches(|c: char| c == '-' || c.is_whitespace()).to_string();
+    let name = trim(&trim(&out).chars().take(NAME_MAX).collect::<String>());
+    if name.is_empty() { "phone".into() } else { name }
+}
+
+/// `name`, or `name 2`, `name 3`… when another key already has it.
+fn unique_name(list: &[Device], name: &str, pubkey: &str) -> String {
+    let taken = |n: &str| list.iter().any(|d| d.name == n && d.pubkey != pubkey);
+    if !taken(name) {
+        return name.into();
+    }
+    (2..)
+        .map(|i| {
+            let suffix = format!(" {i}");
+            let base: String = name.chars().take(NAME_MAX - suffix.len()).collect();
+            format!("{}{suffix}", base.trim_end())
+        })
+        .find(|n| !taken(n))
+        .expect("some suffix is free")
+}
+
+/// Pair a device under its sanitized name. The same key replaces its own entry; a name
+/// another key has gets a ` 2`, ` 3`… suffix. Returns the stored device.
+pub fn add_device(dir: &Path, name: &str, pubkey: &[u8], now: i64) -> Result<Device> {
     let _lock = lock(dir)?;
     add_unlocked(dir, name, pubkey, now)
 }
 
 /// add_device's body; the caller holds the lock.
 fn add_unlocked(dir: &Path, name: &str, pubkey: &[u8], now: i64) -> Result<Device> {
-    let d = Device { name: name.into(), pubkey: B64.encode(pubkey), paired_at: now, last_seen: None };
+    let key = B64.encode(pubkey);
     let mut list = devices(dir)?;
-    list.retain(|x| x.name != d.name && x.pubkey != d.pubkey);
+    let name = unique_name(&list, &sanitize_name(name), &key);
+    let d = Device { name, pubkey: key, paired_at: now, last_seen: None };
+    list.retain(|x| x.pubkey != d.pubkey);
     list.push(d.clone());
     save_devices(dir, &list)?;
     Ok(d)
@@ -167,9 +231,6 @@ fn remove_pairing(dir: &Path) -> Result<()> {
 /// Use the pending pairing: if its secret is still `secret` and unexpired at `now`,
 /// add the device and drop the pairing, all under one store lock.
 pub fn consume_pairing(dir: &Path, secret: [u8; 32], name: &str, pubkey: &[u8], now: i64) -> Result<Device> {
-    if !valid_name(name) {
-        bail!("invalid device name");
-    }
     let _lock = lock(dir)?;
     if pending_secret(dir, now) != Some(secret) {
         bail!("pairing code already used or expired");
@@ -187,18 +248,41 @@ mod tests {
     fn devices_are_added_replaced_and_removed() {
         let d = tempfile::tempdir().unwrap();
         assert!(devices(d.path()).unwrap().is_empty());
-        add_device(d.path(), "pixel", &[1; 32], 10).unwrap();
-        add_device(d.path(), "tab", &[2; 32], 11).unwrap();
-        add_device(d.path(), "pixel", &[3; 32], 12).unwrap(); // re-pair: new key
-        add_device(d.path(), "pixel 2", &[2; 32], 13).unwrap(); // same key, new name
+        let name = |n: &str, k: u8| add_device(d.path(), n, &[k; 32], 10).unwrap().name;
+        assert_eq!(name("pixel", 1), "pixel");
+        assert_eq!(name("tab", 2), "tab");
+        assert_eq!(name("pixel", 3), "pixel 2", "another key's name is not taken over");
+        assert_eq!(name("pixel", 4), "pixel 3");
+        assert_eq!(name("pixel", 1), "pixel", "the same key re-pairs in place");
+        assert_eq!(name("phone", 2), "phone", "same key, new name");
         let names: Vec<_> = devices(d.path()).unwrap().into_iter().map(|x| x.name).collect();
-        assert_eq!(names, ["pixel", "pixel 2"]);
+        assert_eq!(names, ["pixel 2", "pixel 3", "pixel", "phone"]);
         touch_device(d.path(), &[3; 32], 20).unwrap();
         assert_eq!(devices(d.path()).unwrap()[0].last_seen, Some(20));
-        assert!(remove_device(d.path(), "pixel").unwrap());
-        assert!(!remove_device(d.path(), "pixel").unwrap());
-        assert!(add_device(d.path(), "a/b", &[4; 32], 1).is_err());
-        assert!(add_device(d.path(), "", &[4; 32], 1).is_err());
+        assert!(remove_device(d.path(), "pixel 2").unwrap());
+        assert!(!remove_device(d.path(), "pixel 2").unwrap());
+        assert_eq!(name("a/b", 5), "a-b");
+        assert_eq!(name("", 6), "phone 2");
+    }
+
+    #[test]
+    fn device_names_are_sanitized_not_refused() {
+        for (raw, want) in [
+            ("Mášův Pixel", "Masuv Pixel"),
+            ("Pixel's phone", "Pixel-s phone"),
+            ("ŽLUŤOUČKÝ kůň", "ZLUTOUCKY kun"),
+            ("Straße Œuvre", "Strasse OEuvre"),
+            ("a//b", "a-b"),
+            ("  --📱--  ", "phone"),
+            ("", "phone"),
+            ("ok_name-1.2", "ok_name-1.2"),
+        ] {
+            assert_eq!(sanitize_name(raw), want, "{raw}");
+        }
+        assert_eq!(sanitize_name(&"x".repeat(100)), "x".repeat(64));
+        let d = tempfile::tempdir().unwrap();
+        add_device(d.path(), &"x".repeat(64), &[1; 32], 1).unwrap();
+        assert_eq!(add_device(d.path(), &"x".repeat(64), &[2; 32], 1).unwrap().name, format!("{} 2", "x".repeat(62)));
     }
 
     #[test]

@@ -51,7 +51,8 @@ async fn a_paired_phone_calls_the_host_and_hears_the_inbox() {
     let phone = Keypair::generate();
     assert!(Client::connect(&addr, &phone, &key).await.is_err(), "unpaired phones are refused");
     let c = code(&t, &addr, &key);
-    assert_eq!(pair(&c, &phone, "pixel").await.unwrap(), dat_remote::server::host_name());
+    let paired = pair(&c, &phone, "pixel").await.unwrap();
+    assert_eq!((paired.host_name, paired.device_name.as_str()), (dat_remote::server::host_name(), "pixel"));
     assert!(pair(&c, &Keypair::generate(), "again").await.is_err(), "a code works once");
     let cl = Client::connect(&addr, &phone, &key).await.unwrap();
     let mut events = cl.events();
@@ -405,4 +406,16 @@ async fn idle_handshakes_from_one_address_cannot_lock_out_the_phone() {
     drop(idle);
     let cl = tokio::time::timeout(Duration::from_secs(2), Client::connect(&addr, &phone, &key)).await.expect("connects in time").unwrap();
     assert_eq!(cl.call("inbox", json!({})).await.unwrap(), json!([]));
+}
+
+#[tokio::test]
+async fn the_host_names_the_phone_and_says_so() {
+    let t = TestHost::new();
+    let (addr, key) = start(&t).await;
+    let first = pair(&code(&t, &addr, &key), &Keypair::generate(), "Mášův Pixel").await.unwrap();
+    assert_eq!(first.device_name, "Masuv Pixel");
+    let second = pair(&code(&t, &addr, &key), &Keypair::generate(), "Mášův Pixel").await.unwrap();
+    assert_eq!(second.device_name, "Masuv Pixel 2");
+    let names: Vec<_> = store::devices(&remote_dir(&t.host.root)).unwrap().into_iter().map(|d| d.name).collect();
+    assert_eq!(names, ["Masuv Pixel", "Masuv Pixel 2"]);
 }

@@ -193,15 +193,23 @@ async fn run<L: noise::Link>(
     let _ = closed.send(true);
 }
 
-/// Pair with the host in `code`; returns the host's name. The connection closes afterwards.
-pub async fn pair(code: &PairCode, me: &Keypair, device_name: &str) -> Result<String> {
+/// What a pairing settled on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PairResult {
+    pub host_name: String,
+    /// The name the host stored this phone under; the host sanitizes what we sent.
+    pub device_name: String,
+}
+
+/// Pair with the host in `code`. The connection closes afterwards.
+pub async fn pair(code: &PairCode, me: &Keypair, device_name: &str) -> Result<PairResult> {
     tokio::time::timeout(CONNECT_TIMEOUT, async {
         let mut s = noise::connect_pair(ws::dial(&code.addr).await?, me, code).await?;
         let req = Msg::Pair { pair: PairRequest { device_name: device_name.into() } };
         s.send(&Frame::Json(serde_json::to_value(req)?)).await?;
         match s.recv().await? {
             Some(Frame::Json(v)) => match serde_json::from_value::<Msg>(v) {
-                Ok(Msg::Paired { paired }) => Ok(paired.host_name),
+                Ok(Msg::Paired { paired }) => Ok(PairResult { host_name: paired.host_name, device_name: paired.device_name }),
                 _ => bail!("unexpected reply to pairing"),
             },
             _ => bail!("the host refused the pairing (expired or used code?)"),

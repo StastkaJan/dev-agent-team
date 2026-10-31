@@ -400,11 +400,11 @@ async fn pairing(ctx: &Ctx, mut s: Conn, secret: Option<[u8; 32]>) -> Result<()>
     let Ok(Msg::Pair { pair }) = serde_json::from_value::<Msg>(v) else { bail!("first message is not a pairing request") };
     let secret = secret.ok_or_else(|| anyhow!("no pairing open"))?;
     let (dir, name, key) = (ctx.dir.clone(), pair.device_name.clone(), s.remote_key().to_vec());
-    blocking(move || store::consume_pairing(&dir, secret, &name, &key, dat_api::now())).await?;
-    log(&ctx.dir, &format!("paired {} {}", pair.device_name, fingerprint(s.remote_key())));
+    let d = blocking(move || store::consume_pairing(&dir, secret, &name, &key, dat_api::now())).await?;
+    log(&ctx.dir, &format!("paired {} {}", d.name, fingerprint(s.remote_key())));
     // Before the reply, so the phone can connect as soon as it hears back.
     ctx.refresh();
-    let reply = Msg::Paired { paired: PairedReply { host_name: host_name() } };
+    let reply = Msg::Paired { paired: PairedReply { host_name: host_name(), device_name: d.name } };
     send(&mut s, &reply, ctx.tuning.write_timeout).await
 }
 
