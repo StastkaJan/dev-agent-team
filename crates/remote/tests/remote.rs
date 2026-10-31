@@ -1317,3 +1317,106 @@ async fn the_desktop_attaches_over_the_local_socket() {
     read_until(&mut st, "ok-5").await;
     list_until(&cl, |l| l[0]["attached"] == 1).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flooding_terminal_does_not_starve_calls_or_events() {
+    need_tmux!();
+    let t = TestHost::new();
+    let g = TmuxGuard::new();
+    let root = tempfile::tempdir().unwrap();
+    let cfg = g.cfg(root.path(), 8);
+    let (addr, key) = start_with(&t, |s| s.terminals(cfg)).await;
+    let phone = Keypair::generate();
+    pair(&code(&t, &addr, &key), &phone, "pixel").await.unwrap();
+    let cl = Client::connect(&addr, &phone, &key).await.unwrap();
+    let mut events = cl.events();
+    let id = new_term(&cl, root.path()).await;
+    let mut st = cl.term_attach(&id, 200, 60).await.unwrap();
+    cl.term_input(
+        st.session,
+        // About 1.6 MB/s, steady: heavy, but within what a debug build sends without lagging.
+        b"while :; do printf '%0800d\\n' $(seq 20); sleep 0.01; done\n".to_vec(),
+    )
+    .unwrap();
+    read_until(&mut st, "00000000000000000000").await;
+    let got = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let drain = tokio::spawn({
+        let got = got.clone();
+        async move {
+            while let Some(d) = st.output.recv().await {
+                got.fetch_add(d.len(), Ordering::SeqCst);
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let within = |d| tokio::time::timeout(Duration::from_secs(2), d);
+    let l = within(cl.call("term_list", json!(null)))
+        .await
+        .expect("term_list answers during the flood")
+        .unwrap();
+    assert_eq!(
+        l[0]["attached"],
+        1,
+        "lagging after {} bytes",
+        got.load(Ordering::SeqCst)
+    );
+    assert_eq!(
+        within(cl.call("inbox", json!({})))
+            .await
+            .expect("inbox answers during the flood")
+            .unwrap(),
+        json!([])
+    );
+    t.sql(r#"INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('T-1', 'NEEDS_INFO', 1, 1, '{}');
+             INSERT INTO inbox (id, team_id, kind, title, body_json, state, created_at) VALUES ('q1', 'T-1', 'needs_info', 'Q', '{}', 'open', 1)"#);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let (name, payload) = events.recv().await.unwrap();
+            assert_ne!(name, "term-detached", "{payload}");
+            if name == "inbox-changed" && payload == json!(1) {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the event arrives during the flood");
+    let before = got.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        got.load(Ordering::SeqCst) > before,
+        "the flood is still running"
+    );
+    drain.abort();
+}
+
+#[tokio::test]
+async fn an_attach_whose_caller_left_is_detached() {
+    use futures_util::FutureExt;
+    need_tmux!();
+    let t = TestHost::new();
+    let g = TmuxGuard::new();
+    let root = tempfile::tempdir().unwrap();
+    let cfg = g.cfg(root.path(), 8);
+    let (addr, key) = start_with(&t, |s| s.terminals(cfg)).await;
+    let phone = Keypair::generate();
+    pair(&code(&t, &addr, &key), &phone, "pixel").await.unwrap();
+    let cl = Client::connect(&addr, &phone, &key).await.unwrap();
+    let id = new_term(&cl, root.path()).await;
+    // Polled once: the call is sent, then the caller gives up before the answer.
+    assert!(cl.term_attach(&id, 80, 24).now_or_never().is_none());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let end = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let l = cl.call("term_list", json!(null)).await.unwrap();
+        if l[0]["attached"] == 0 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < end, "still attached: {l}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // A live attach on the same connection still works.
+    let mut st = cl.term_attach(&id, 80, 24).await.unwrap();
+    cl.term_input(st.session, b"echo ok-$((2+3))\n".to_vec())
+        .unwrap();
+    read_until(&mut st, "ok-5").await;
+}

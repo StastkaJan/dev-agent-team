@@ -55,6 +55,8 @@ enum Reply {
     /// A `term_attach`: the connection task opens the output stream as the answer arrives, so
     /// no output that follows it is lost.
     Attach(oneshot::Sender<Result<TermStream, String>>),
+    /// A `term_attach` whose caller timed out: if it succeeds after all, detach it again.
+    Abandoned,
 }
 /// None once the connection is gone.
 type Pending = Arc<Mutex<Option<HashMap<u64, Reply>>>>;
@@ -71,7 +73,7 @@ const GONE: &str = "disconnected";
 pub struct Client {
     tx: mpsc::UnboundedSender<Out>,
     call_timeout: Duration,
-    next: AtomicU64,
+    next: Arc<AtomicU64>,
     pending: Pending,
     events: broadcast::Sender<(String, Value)>,
     closed: watch::Receiver<bool>,
@@ -103,9 +105,11 @@ impl Client {
         let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
         let (events, _) = broadcast::channel(64);
         let (closed_tx, closed) = watch::channel(false);
+        let next = Arc::new(AtomicU64::new(1));
         tokio::spawn(run(
             io,
             rx,
+            next.clone(),
             pending.clone(),
             events.clone(),
             closed_tx,
@@ -114,7 +118,7 @@ impl Client {
         Client {
             tx,
             call_timeout: opts.call_timeout,
-            next: AtomicU64::new(1),
+            next,
             pending,
             events,
             closed,
@@ -169,7 +173,9 @@ impl Client {
             Ok(r) => r.unwrap_or_else(|_| Err(GONE.into())),
             Err(_) => {
                 if let Some(m) = self.pending.lock().expect("pending lock").as_mut() {
-                    m.remove(&id);
+                    if let Some(Reply::Attach(_)) = m.remove(&id) {
+                        m.insert(id, Reply::Abandoned);
+                    }
                 }
                 Err("call timed out".into())
             }
@@ -204,6 +210,7 @@ impl Client {
 async fn run<F: FrameIo>(
     mut secure: F,
     mut rx: mpsc::UnboundedReceiver<Out>,
+    next: Arc<AtomicU64>,
     pending: Pending,
     events: broadcast::Sender<(String, Value)>,
     closed: watch::Sender<bool>,
@@ -211,9 +218,11 @@ async fn run<F: FrameIo>(
 ) {
     // Output streams by session; dropping a sender ends its stream.
     let mut terms: HashMap<u32, mpsc::UnboundedSender<Vec<u8>>> = HashMap::new();
+    // Some(session): an attachment nobody waits for any more, to be detached again.
     let answer = |terms: &mut HashMap<u32, mpsc::UnboundedSender<Vec<u8>>>,
                   id: u64,
-                  r: Result<Value, String>| {
+                  r: Result<Value, String>|
+     -> Option<u32> {
         let reply = pending
             .lock()
             .expect("pending lock")
@@ -222,24 +231,26 @@ async fn run<F: FrameIo>(
         match reply {
             Some(Reply::Call(reply)) => {
                 let _ = reply.send(r);
+                None
             }
             Some(Reply::Attach(reply)) => {
-                let r = r.and_then(|v| {
-                    v.get("session")
-                        .and_then(Value::as_u64)
-                        .and_then(|n| u32::try_from(n).ok())
-                        .ok_or_else(|| "bad term_attach answer".to_string())
-                });
+                let r = r.and_then(|v| session_of(&v));
                 let r = r.map(|session| {
                     let (tx, output) = mpsc::unbounded_channel();
                     terms.insert(session, tx);
                     TermStream { session, output }
                 });
-                if let Err(Ok(gone)) = reply.send(r) {
-                    terms.remove(&gone.session);
+                // The caller dropped its future before the answer came.
+                match reply.send(r) {
+                    Err(Ok(gone)) => {
+                        terms.remove(&gone.session);
+                        Some(gone.session)
+                    }
+                    _ => None,
                 }
             }
-            None => {}
+            Some(Reply::Abandoned) => r.ok().and_then(|v| session_of(&v).ok()),
+            None => None,
         }
     };
     let mut tick = tokio::time::interval(IDLE_TICK.min(idle / 3).max(Duration::from_millis(10)));
@@ -264,8 +275,23 @@ async fn run<F: FrameIo>(
             }
             f = secure.recv() => match f {
                 Ok(Some(Frame::Json(v))) => match serde_json::from_value::<Msg>(v) {
-                    Ok(Msg::Ok { id, ok }) => answer(&mut terms, id, Ok(ok)),
-                    Ok(Msg::Err { id, err }) => answer(&mut terms, id, Err(err)),
+                    Ok(Msg::Ok { id, ok }) => {
+                        if let Some(session) = answer(&mut terms, id, Ok(ok)) {
+                            // A fresh id with no pending entry: its answer is ignored.
+                            let detach = Msg::Call {
+                                id: next.fetch_add(1, Ordering::Relaxed),
+                                call: "term_detach".into(),
+                                args: serde_json::json!({ "session": session }),
+                            };
+                            let v = serde_json::to_value(&detach).unwrap_or_default();
+                            if secure.send(&Frame::Json(v)).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(Msg::Err { id, err }) => {
+                        answer(&mut terms, id, Err(err));
+                    }
                     Ok(Msg::Event { event, payload }) => {
                         if event == "term-detached" {
                             if let Some(n) = payload.get("session").and_then(Value::as_u64) {
@@ -320,6 +346,13 @@ async fn run<F: FrameIo>(
     // Dropping the senders fails every waiting call with "disconnected".
     drop(pending.lock().expect("pending lock").take());
     let _ = closed.send(true);
+}
+
+fn session_of(v: &Value) -> Result<u32, String> {
+    v.get("session")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| "bad term_attach answer".to_string())
 }
 
 /// What a pairing settled on.

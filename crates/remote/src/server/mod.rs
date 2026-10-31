@@ -41,6 +41,12 @@ const REFUSALS_PER_WINDOW: u32 = 20;
 const REFUSAL_WINDOW: Duration = Duration::from_secs(60);
 /// Terminal output chunks handled per wake of the loop, so a chatty pty can't starve events.
 const TERM_BURST: usize = 16;
+/// Coalesced terminal output per frame.
+const MAX_TERM_FRAME: usize = 64 * 1024;
+/// Events sent per fairness pass.
+const EVENT_BURST: usize = 16;
+/// A `tmux attach` that hasn't started by then fails the call.
+const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// root/data/remote
 pub fn remote_dir(root: &Path) -> PathBuf {
@@ -528,6 +534,24 @@ fn answer(id: u64, r: Result<Value, String>) -> Msg {
     }
 }
 
+/// The keepalive tick: close an idle peer, else ping it (within the write timeout).
+fn keepalive<'a, F: FrameIo>(
+    s: &'a mut F,
+    ctx: &Ctx,
+) -> Result<impl std::future::Future<Output = Result<()>> + 'a> {
+    if s.last_heard()
+        .is_some_and(|h| h.elapsed() >= ctx.tuning.idle_after)
+    {
+        bail!("idle");
+    }
+    let wt = ctx.tuning.write_timeout;
+    Ok(async move {
+        tokio::time::timeout(wt, s.ping())
+            .await
+            .map_err(|_| anyhow!("peer stopped reading"))?
+    })
+}
+
 /// Run `f` on a blocking thread when there is a runtime (Attachment's Drop waits for its child).
 fn off_runtime(f: impl FnOnce() + Send + 'static) {
     match tokio::runtime::Handle::try_current() {
@@ -671,6 +695,8 @@ struct Terminals {
     next: u32,
     tx: mpsc::UnboundedSender<TermOut>,
     out: mpsc::UnboundedReceiver<TermOut>,
+    /// An item a full burst took but didn't send; it goes first.
+    held: Option<TermOut>,
 }
 
 impl Terminals {
@@ -682,6 +708,7 @@ impl Terminals {
             next: 0,
             tx,
             out,
+            held: None,
         }
     }
 
@@ -734,16 +761,88 @@ impl Terminals {
         let (cols, rows) = term::dims(args)?;
         self.next = self.next.wrapping_add(1).max(1);
         let (session, tx) = (self.next, self.tx.clone());
-        let a = tokio::task::spawn_blocking(move || {
-            let argv = t.attach_argv(&id)?;
-            Attachment::spawn(&argv, cols, rows, session, tx).map_err(|e| format!("{e:#}"))
-        })
+        // On a timeout the task runs on; its late Attachment drops on that blocking thread.
+        let a = tokio::time::timeout(
+            ATTACH_TIMEOUT,
+            tokio::task::spawn_blocking(move || {
+                let argv = t.attach_argv(&id)?;
+                Attachment::spawn(&argv, cols, rows, session, tx).map_err(|e| format!("{e:#}"))
+            }),
+        )
         .await
+        .map_err(|_| "terminal attach timed out".to_string())?
         .unwrap_or_else(|_| Err("internal error".into()))?;
+        // Session numbers wrap after u32::MAX attaches; a live one still holding the reused
+        // number is replaced (dropped off the runtime) rather than shadowed.
         if let Some(old) = self.attached.0.insert(session, a) {
             off_runtime(move || drop(old));
         }
         Ok(json!({ "session": session }))
+    }
+
+    /// The next output item: one held back by the last burst first, else the channel's.
+    /// Cancel-safe: a held item is returned on the first poll.
+    async fn next_out(&mut self) -> Option<TermOut> {
+        match self.held.take() {
+            Some(o) => Some(o),
+            None => self.out.recv().await,
+        }
+    }
+
+    fn try_next_out(&mut self) -> Option<TermOut> {
+        self.held.take().or_else(|| self.out.try_recv().ok())
+    }
+
+    /// Up to TERM_BURST frames of output, starting with `first`. Adjacent chunks of one session
+    /// go out as one frame of at most MAX_TERM_FRAME bytes: a pty often reads a line at a time,
+    /// and one send per line would hit the 64-chunk lagging limit long before the link is full.
+    /// Output of a session already dropped (detach, lagging, ended) is ignored.
+    async fn output<F: FrameIo>(&mut self, s: &mut F, first: TermOut, wt: Duration) -> Result<()> {
+        let mut next = Some(first);
+        let mut frames = 0;
+        while let Some(o) = next.take() {
+            frames += 1;
+            match o {
+                TermOut::Data(session, mut data) => {
+                    let mut chunks = 1;
+                    while data.len() < MAX_TERM_FRAME {
+                        match self.out.try_recv() {
+                            Ok(TermOut::Data(s2, more)) if s2 == session => {
+                                data.extend_from_slice(&more);
+                                chunks += 1;
+                            }
+                            Ok(other) => {
+                                next = Some(other);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if self.attached.0.contains_key(&session) {
+                        send(s, &Frame::Term { session, data }, wt).await?;
+                        if let Some(a) = self.attached.0.get(&session) {
+                            for _ in 0..chunks {
+                                a.sent_one();
+                            }
+                        }
+                    }
+                }
+                TermOut::Ended(session, why) => {
+                    if self.attached.remove(session) {
+                        send(s, &detached(session, why), wt).await?;
+                    }
+                }
+            }
+            if frames >= TERM_BURST {
+                // An item already taken goes first next time.
+                self.held = next.take();
+                break;
+            }
+            if next.is_none() {
+                next = self.out.try_recv().ok();
+            }
+        }
+        Ok(())
     }
 
     /// Input for a session; unknown sessions are ignored. Some(reason): it was dropped.
@@ -818,7 +917,9 @@ async fn device<F: FrameIo>(ctx: &Ctx, mut s: F, who: Option<(Vec<u8>, Stamp)>) 
                     let msg_id = v.get("id").and_then(Value::as_u64);
                     match serde_json::from_value::<Msg>(v) {
                         Ok(Msg::Call { id, call, args }) => {
-                            if calls.len() >= MAX_INFLIGHT {
+                            // resize and detach are inline and cheap: never "busy".
+                            let cheap = matches!(call.as_str(), "term_resize" | "term_detach");
+                            if calls.len() >= MAX_INFLIGHT && !cheap {
                                 let busy = Msg::Err { id, err: "busy".into() };
                                 send(&mut s, &json(&busy), wt).await?;
                             } else if crate::TERM_COMMANDS.contains(&call.as_str()) {
@@ -834,7 +935,8 @@ async fn device<F: FrameIo>(ctx: &Ctx, mut s: F, who: Option<(Vec<u8>, Stamp)>) 
                             }
                         }
                         Ok(_) => {}
-                        // A newer app may send what we don't know yet; garbage fails in recv instead.
+                        // Valid JSON that isn't a Msg: answered when it carries an id (so the
+                        // caller isn't left waiting), else skipped as something from a newer app.
                         Err(e) => match msg_id {
                             Some(id) => {
                                 let bad = Msg::Err { id, err: "bad message".into() };
@@ -851,32 +953,7 @@ async fn device<F: FrameIo>(ctx: &Ctx, mut s: F, who: Option<(Vec<u8>, Stamp)>) 
                 }
                 None => return Ok(()),
             },
-            Some(first) = terms.out.recv() => {
-                let mut next = Some(first);
-                let mut n = 0;
-                while let Some(o) = next.take() {
-                    n += 1;
-                    match o {
-                        // Output of a session already dropped (detach, lagging) is ignored.
-                        TermOut::Data(session, data) => {
-                            if terms.attached.0.contains_key(&session) {
-                                send(&mut s, &Frame::Term { session, data }, wt).await?;
-                                if let Some(a) = terms.attached.0.get(&session) {
-                                    a.sent_one();
-                                }
-                            }
-                        }
-                        TermOut::Ended(session, why) => {
-                            if terms.attached.remove(session) {
-                                send(&mut s, &detached(session, why), wt).await?;
-                            }
-                        }
-                    }
-                    if n < TERM_BURST {
-                        next = terms.out.try_recv().ok();
-                    }
-                }
-            }
+            Some(first) = terms.next_out() => terms.output(&mut s, first, wt).await?,
             Some(done) = calls.join_next() => {
                 if let Ok(m) = done {
                     send(&mut s, &json(&m), wt).await?;
@@ -887,12 +964,33 @@ async fn device<F: FrameIo>(ctx: &Ctx, mut s: F, who: Option<(Vec<u8>, Stamp)>) 
                 Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(broadcast::error::RecvError::Closed) => return Ok(()),
             },
-            _ = ping.tick() => {
-                if s.last_heard().is_some_and(|h| h.elapsed() >= ctx.tuning.idle_after) {
-                    bail!("idle");
-                }
-                tokio::time::timeout(wt, s.ping()).await.map_err(|_| anyhow!("peer stopped reading"))??;
+            _ = ping.tick() => keepalive(&mut s, ctx)?.await?,
+        }
+        // Fairness: whichever arm woke, every lower one gets a bounded, non-blocking turn now,
+        // so a flood of input or output can delay the others by one pass but never starve them.
+        if let Some(first) = terms.try_next_out() {
+            terms.output(&mut s, first, wt).await?;
+        }
+        for _ in 0..MAX_INFLIGHT {
+            let Some(Some(done)) = calls.join_next().now_or_never() else {
+                break;
+            };
+            if let Ok(m) = done {
+                send(&mut s, &json(&m), wt).await?;
             }
+        }
+        for _ in 0..EVENT_BURST {
+            match events.try_recv() {
+                Ok((event, payload)) => {
+                    send(&mut s, &json(&Msg::Event { event, payload }), wt).await?
+                }
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(broadcast::error::TryRecvError::Closed) => return Ok(()),
+                Err(broadcast::error::TryRecvError::Empty) => break,
+            }
+        }
+        if ping.tick().now_or_never().is_some() {
+            keepalive(&mut s, ctx)?.await?;
         }
     }
 }
@@ -925,6 +1023,55 @@ mod tests {
             refusals: std::sync::Mutex::new(Refusals::new(Instant::now())),
             refreshing: std::sync::Mutex::new(()),
         }
+    }
+
+    /// A peer whose input never stops: every recv is ready at once. On its 100th frame it has
+    /// the host publish an event; after `total` frames it hangs up. Sends are logged with the
+    /// number of frames received by then.
+    struct Flood {
+        n: usize,
+        total: usize,
+        events: broadcast::Sender<(String, Value)>,
+        sent: Arc<std::sync::Mutex<Vec<(usize, Frame)>>>,
+    }
+
+    impl FrameIo for Flood {
+        async fn send(&mut self, f: &Frame) -> Result<()> {
+            self.sent.lock().unwrap().push((self.n, f.clone()));
+            Ok(())
+        }
+        async fn recv(&mut self) -> Result<Option<Frame>> {
+            self.n += 1;
+            if self.n == 100 {
+                let _ = self.events.send(("inbox-changed".into(), json!(1)));
+            }
+            Ok((self.n <= self.total).then(|| Frame::Term {
+                session: 9,
+                data: b"x".to_vec(),
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn endless_input_does_not_starve_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path(), b"k");
+        let sent = Arc::new(std::sync::Mutex::new(vec![]));
+        let f = Flood {
+            n: 0,
+            total: 10_000,
+            events: c.events.clone(),
+            sent: sent.clone(),
+        };
+        device(&c, f, None).await.unwrap();
+        let ev = Frame::Json(json!({"event": "inbox-changed", "payload": 1}));
+        let sent = sent.lock().unwrap();
+        let at = sent.iter().find(|(_, s)| *s == ev).map(|(n, _)| *n);
+        assert_eq!(
+            at,
+            Some(100),
+            "the event goes out in the pass after it was published"
+        );
     }
 
     #[test]
