@@ -2,6 +2,7 @@
 //! The host side lives behind the `server` feature.
 
 pub mod msg;
+pub mod noise;
 pub mod pair;
 pub mod wire;
 

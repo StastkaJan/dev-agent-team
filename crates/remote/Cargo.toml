@@ -14,6 +14,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 dat-api = { path = "../api", optional = true }
+snow = "0.10.0"
+getrandom = "0.4.3"
 
 [dev-dependencies]
 dat-api = { path = "../api", features = ["testing"] }
+tempfile.workspace = true
