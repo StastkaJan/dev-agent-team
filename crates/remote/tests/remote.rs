@@ -1334,11 +1334,12 @@ async fn a_flooding_terminal_does_not_starve_calls_or_events() {
     let mut st = cl.term_attach(&id, 200, 60).await.unwrap();
     cl.term_input(
         st.session,
-        // About 1.6 MB/s, steady: heavy, but within what a debug build sends without lagging.
-        b"while :; do printf '%0800d\\n' $(seq 20); sleep 0.01; done\n".to_vec(),
+        // Unthrottled: faster than the link; backpressure slows it instead of detaching.
+        b"while :; do printf '%0800d\\n' 0; done\n".to_vec(),
     )
     .unwrap();
     read_until(&mut st, "00000000000000000000").await;
+    let flood_start = tokio::time::Instant::now();
     let got = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let drain = tokio::spawn({
         let got = got.clone();
@@ -1357,7 +1358,7 @@ async fn a_flooding_terminal_does_not_starve_calls_or_events() {
     assert_eq!(
         l[0]["attached"],
         1,
-        "lagging after {} bytes",
+        "detached after {} bytes",
         got.load(Ordering::SeqCst)
     );
     assert_eq!(
@@ -1380,12 +1381,24 @@ async fn a_flooding_terminal_does_not_starve_calls_or_events() {
     })
     .await
     .expect("the event arrives during the flood");
+    tokio::time::sleep_until(flood_start + Duration::from_secs(3)).await;
+    let l = within(cl.call("term_list", json!(null)))
+        .await
+        .expect("term_list answers after 3 s of flood")
+        .unwrap();
+    assert_eq!(l[0]["attached"], 1, "still attached after 3 s");
+    while let Ok((name, payload)) = events.try_recv() {
+        assert_ne!(name, "term-detached", "{payload}");
+    }
+    // Still flowing. tmux may pause a backed-up client for a moment, so allow up to 3 s.
     let before = got.load(Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(
-        got.load(Ordering::SeqCst) > before,
-        "the flood is still running"
-    );
+    let flowing = tokio::time::timeout(Duration::from_secs(3), async {
+        while got.load(Ordering::SeqCst) == before {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(flowing.is_ok(), "the flood stalled for good");
     drain.abort();
 }
 

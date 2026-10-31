@@ -795,8 +795,8 @@ impl Terminals {
 
     /// Up to TERM_BURST frames of output, starting with `first`. Adjacent chunks of one session
     /// go out as one frame of at most MAX_TERM_FRAME bytes: a pty often reads a line at a time,
-    /// and one send per line would hit the 64-chunk lagging limit long before the link is full.
-    /// Output of a session already dropped (detach, lagging, ended) is ignored.
+    /// and one send per line would stall the reader (backpressure) long before the link is full.
+    /// Output of a session already dropped (detach, input lagging, ended) is ignored.
     async fn output<F: FrameIo>(&mut self, s: &mut F, first: TermOut, wt: Duration) -> Result<()> {
         let mut next = Some(first);
         let mut frames = 0;

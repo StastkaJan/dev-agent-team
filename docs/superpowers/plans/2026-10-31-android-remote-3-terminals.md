@@ -44,7 +44,7 @@
   | `term_detach` | `{session}` | null |
 
   Input is a client `Frame::Term { session, data }`. Unknown sessions are ignored. `cols` and `rows` are clamped to 1..=1000.
-- **Output:** PTY reads are at most 32 KiB each. An attachment may have at most 64 chunks queued that haven't been sent. Past that, it is dropped with the event `term-detached {session, reason: "lagging"}`. When `tmux attach` exits (the session was killed or ended), the event is `term-detached {session, reason: "exited"}`. When a connection closes, all of its attachments are dropped: that kills the attach client, not the session.
+- **Output:** PTY reads are at most 32 KiB each. An attachment may have at most 64 output chunks queued that haven't been sent. Past that, the PTY reader blocks until the loop has sent enough (backpressure; tmux stops writing to a slow client and redraws later), so the attachment stays. Input past 64 chunks not yet written to the PTY drops the attachment with the event `term-detached {session, reason: "lagging"}`. When `tmux attach` exits (the session was killed or ended), the event is `term-detached {session, reason: "exited"}`. When a connection closes, all of its attachments are dropped: that kills the attach client, not the session.
 - **Errors:** with no terminal config, every `term_*` call fails with `terminals are not enabled on this host`. When tmux is missing or older than 2.9, the error is `tmux is not installed on the host`.
 - **Local socket:** `<remote_dir>/local.sock`. A stale file is removed at bind. It's mode 0600, in a 0700 dir, and carries `REMOTE_COMMANDS` and `TERM_COMMANDS`. It has no device key, so there's no revocation or `touch_device`. Each message has a 4-byte big-endian length prefix, then the plaintext wire part (≤ `MAX_PLAIN`). A bigger length is a fatal connection error.
 - **Commits:** conventional subject, message written to a file, `git commit -F`, Co-Authored-By trailer.
@@ -168,11 +168,12 @@ Commit: `feat: tmux-backed terminal sessions with a cwd allowlist`.
 **Interfaces:**
 
 ```rust
-pub enum TermOut { Data(u32, Vec<u8>), Ended(u32, &'static str /* "lagging" | "exited" */) }
+pub enum TermOut { Data(u32, Vec<u8>), Ended(u32, &'static str /* "exited" */) }
 pub struct Attachment { /* master, writer, child, queued: Arc<AtomicUsize>, reader JoinHandle */ }
 impl Attachment {
     /// Spawns argv in a PTY of cols×rows. The reader thread sends Data(session, ≤32 KiB) to `out`,
-    /// incrementing `queued`; at > MAX_QUEUED (64) it stops and sends Ended(session, "lagging").
+    /// incrementing `queued`; at MAX_QUEUED (64) it waits (Condvar) until `sent_one` (backpressure).
+    /// (Revised in Task 4 fix round 2; it used to end with Ended(session, "lagging").)
     /// EOF/exit → Ended(session, "exited").
     pub fn spawn(argv: &[String], cols: u16, rows: u16, session: u32, out: tokio::sync::mpsc::UnboundedSender<TermOut>) -> anyhow::Result<Attachment>;
     pub fn write(&mut self, data: &[u8]) -> anyhow::Result<()>;
@@ -187,7 +188,7 @@ impl Drop for Attachment { /* kill + wait the child; the reader ends on EOF */ }
 - Attach to a new session running `sh`, write `echo hi-$((1+1))\n`, and read Data until `hi-2` shows up (within 5 s).
 - Resize to 100×30, then run `stty size` and see `30 100`.
 - `tmux kill-session` the target → `Ended(_, "exited")`.
-- Never calling `sent_one` while the session prints a lot (`yes | head -c 5000000`) → `Ended(_, "lagging")`.
+- Never calling `sent_one` while the session prints a lot (`yes`) → the reader stalls at 64 chunks with no `Ended`; after `sent_one` calls, output resumes; dropping during a stall returns within 3 s.
 - Dropping the attachment leaves the session in `list()` with attached=0.
 
 Commit: `feat: PTY attachments to tmux sessions`.

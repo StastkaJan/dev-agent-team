@@ -1,21 +1,36 @@
-//! PTY attachments: a `tmux attach-session` child on a pty, read by a thread that never blocks.
+//! PTY attachments: a `tmux attach-session` child on a pty. A reader thread forwards output and
+//! stalls while MAX_QUEUED chunks are unsent (backpressure: tmux then stops writing to this
+//! client and redraws later); a writer thread feeds input.
 use anyhow::{anyhow, Result};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use tokio::sync::mpsc::UnboundedSender;
 
-/// Chunks that may sit unsent in the queue before the attachment is dropped as lagging.
+/// Output chunks that may sit unsent; past this the reader waits for `sent_one`.
+/// Also the input queue: past that, input is refused as "lagging".
 pub const MAX_QUEUED: usize = 64;
 const CHUNK: usize = 32 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum TermOut {
     Data(u32, Vec<u8>),
-    /// "lagging" or "exited".
+    /// "exited": the attach client ended (the session was killed or ended).
     Ended(u32, &'static str),
+}
+
+/// Output chunks sent to the loop but not yet sent on; `closing` releases a waiting reader.
+#[derive(Default)]
+struct Flow {
+    queued: usize,
+    closing: bool,
+}
+
+type Gate = Arc<(Mutex<Flow>, Condvar)>;
+
+fn lock(g: &Gate) -> std::sync::MutexGuard<'_, Flow> {
+    g.0.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub struct Attachment {
@@ -23,7 +38,7 @@ pub struct Attachment {
     /// Input for the writer thread, so a pty that stops reading never blocks the caller.
     input: SyncSender<Vec<u8>>,
     child: Box<dyn Child + Send + Sync>,
-    queued: Arc<AtomicUsize>,
+    flow: Gate,
     _reader: std::thread::JoinHandle<()>,
 }
 
@@ -68,21 +83,28 @@ impl Attachment {
                 }
             }
         });
-        let queued = Arc::new(AtomicUsize::new(0));
-        let q = queued.clone();
+        let flow: Gate = Arc::default();
+        let f = flow.clone();
         let handle = std::thread::spawn(move || {
             let mut buf = vec![0u8; CHUNK];
             loop {
+                {
+                    // Backpressure: don't read more until the loop has caught up.
+                    let mut st = lock(&f);
+                    while st.queued >= MAX_QUEUED && !st.closing {
+                        st = f.1.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
+                    if st.closing {
+                        return;
+                    }
+                }
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => {
                         let _ = out.send(TermOut::Ended(session, "exited"));
                         return;
                     }
                     Ok(n) => {
-                        if q.fetch_add(1, Ordering::SeqCst) >= MAX_QUEUED {
-                            let _ = out.send(TermOut::Ended(session, "lagging"));
-                            return;
-                        }
+                        lock(&f).queued += 1;
                         if out.send(TermOut::Data(session, buf[..n].to_vec())).is_err() {
                             return;
                         }
@@ -94,13 +116,14 @@ impl Attachment {
             master: pair.master,
             input,
             child,
-            queued,
+            flow,
             _reader: handle,
         })
     }
 
     /// Queue input for the pty without blocking. Fails when MAX_QUEUED chunks are waiting
-    /// (the caller drops the attachment as lagging) or the writer is gone.
+    /// ("lagging": the caller drops the attachment) or the writer is gone ("exited"). Input
+    /// can't wait like output does: the caller is the connection loop.
     pub fn write(&self, data: Vec<u8>) -> Result<(), &'static str> {
         self.input.try_send(data).map_err(|e| match e {
             TrySendError::Full(_) => "lagging",
@@ -113,19 +136,21 @@ impl Attachment {
         Ok(())
     }
 
-    /// The connection loop calls this after sending one Data chunk.
+    /// The connection loop calls this after sending one Data chunk; a stalled reader resumes.
     pub fn sent_one(&self) {
-        let _ = self
-            .queued
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                Some(n.saturating_sub(1))
-            });
+        let mut st = lock(&self.flow);
+        st.queued = st.queued.saturating_sub(1);
+        drop(st);
+        self.flow.1.notify_one();
     }
 }
 
 impl Drop for Attachment {
     fn drop(&mut self) {
-        // Killing the tmux client closes the slave side, which ends the reader's read.
+        // Release a reader stalled on backpressure; killing the tmux client closes the slave
+        // side, which ends one blocked in read.
+        lock(&self.flow).closing = true;
+        self.flow.1.notify_all();
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -232,16 +257,40 @@ mod tests {
     }
 
     #[test]
-    fn slow_consumer_lags() {
+    fn a_slow_consumer_stalls_the_reader_then_it_resumes() {
         need_tmux!();
         let g = guard();
         let (_, argv) = new_sh(&g);
         let (tx, mut rx) = unbounded_channel();
         let a = Attachment::spawn(&argv, 80, 24, 1, tx).unwrap();
-        a.write(b"yes | head -c 5000000\n".to_vec()).unwrap();
-        std::thread::sleep(Duration::from_secs(2));
-        let (_, why) = read_until(&mut rx, |_| false);
-        assert_eq!(why, Some("lagging"));
+        a.write(b"yes\n".to_vec()).unwrap();
+        // Nothing calls sent_one: the reader stops at MAX_QUEUED, with no Ended.
+        let drain = |rx: &mut UnboundedReceiver<TermOut>| {
+            let mut n = 0;
+            while let Ok(o) = rx.try_recv() {
+                assert!(matches!(o, TermOut::Data(..)), "{o:?}");
+                n += 1;
+            }
+            n
+        };
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(drain(&mut rx), MAX_QUEUED);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(drain(&mut rx), 0, "stalled");
+        for _ in 0..10 {
+            a.sent_one();
+        }
+        let end = Instant::now() + Duration::from_secs(3);
+        let mut more = 0;
+        while more < 10 && Instant::now() < end {
+            more += drain(&mut rx);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(more, 10, "output resumes, ten chunks at a time");
+        // Dropping during a stall doesn't hang.
+        let t = Instant::now();
+        drop(a);
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
     }
 
     #[test]

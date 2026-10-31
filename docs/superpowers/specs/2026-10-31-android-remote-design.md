@@ -167,8 +167,10 @@ fields. Handshake, frames and auth stay the same, and the relay only sees cipher
   - `term_resize {id, cols, rows}`, `term_detach {id}` and `term_kill {id}`.
   - Input arrives as terminal data frames and is written to that attachment's PTY.
 - Limits: `max_terminals` sessions in total. Output is read in chunks of at most 32 KiB per
-  frame. When a slow client lags too far behind, the server drops its attachment and the
-  client reattaches. tmux redraws the screen, so nothing is lost.
+  frame. Output applies backpressure: when 64 chunks are unsent, the server stops reading that
+  attachment's PTY until it catches up. tmux copes with a slow client (it stops writing to it
+  and redraws later), so a flood over a slow link just slows down instead of detaching. Input
+  past 64 unwritten chunks drops the attachment with `term-detached {reason: "lagging"}`.
 - If tmux is missing, `term_*` returns `err: "tmux is not installed on the host"` and
   `dat doctor` reports it.
 
