@@ -1,0 +1,174 @@
+//! Host terminals for the desktop: one dat-remote client over the local socket, made on the
+//! first call and again after it closes.
+
+use base64::Engine;
+use dat_remote::client::Client;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::{broadcast, mpsc, Mutex};
+
+const NOT_RUNNING: &str = "the remote server isn't running: run `dat remote serve --systemd`";
+const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+
+pub struct Terms {
+    sock: PathBuf,
+    client: Mutex<Option<Arc<Client>>>,
+}
+
+impl Terms {
+    /// For `<root>/data/remote/local.sock`.
+    pub fn new(sock: PathBuf) -> Terms {
+        Terms { sock, client: Mutex::new(None) }
+    }
+
+    /// The live client, connecting if there is none or it closed.
+    pub async fn client(&self) -> Result<Arc<Client>, String> {
+        let mut c = self.client.lock().await;
+        if let Some(cl) = c.as_ref().filter(|cl| !cl.is_closed()) {
+            return Ok(cl.clone());
+        }
+        *c = None;
+        let cl = Arc::new(Client::connect_local(&self.sock).await.map_err(|_| NOT_RUNNING.to_string())?);
+        *c = Some(cl.clone());
+        Ok(cl)
+    }
+
+    pub async fn call(&self, call: &str, args: Value) -> Result<Value, String> {
+        self.client().await?.call(call, args).await
+    }
+
+    /// Attach and forward the output to `send` as `{"data": <base64>}` until the stream ends,
+    /// then once `{"closed": <reason>}`. Returns the session.
+    pub async fn attach(&self, id: &str, cols: u16, rows: u16, send: impl Fn(Value) + Send + 'static) -> Result<u32, String> {
+        let cl = self.client().await?;
+        // Subscribed before the attach, so its `term-detached` can't slip past.
+        let events = cl.events();
+        let st = cl.term_attach(id, cols, rows).await?;
+        tokio::spawn(pump(st.session, st.output, events, send));
+        Ok(st.session)
+    }
+
+    pub async fn input(&self, session: u32, data: String) -> Result<(), String> {
+        self.client().await?.term_input(session, data.into_bytes())
+    }
+}
+
+/// Forward one attachment's output; the closing reason is its `term-detached` event's, else
+/// "disconnected".
+async fn pump(session: u32, mut output: mpsc::UnboundedReceiver<Vec<u8>>, mut events: broadcast::Receiver<(String, Value)>, send: impl Fn(Value)) {
+    let mut reason = None;
+    let note = |(name, p): (String, Value), reason: &mut Option<String>| {
+        if name == "term-detached" && p["session"].as_u64() == Some(session.into()) {
+            *reason = p["reason"].as_str().map(String::from);
+        }
+    };
+    let mut live = true;
+    loop {
+        tokio::select! {
+            biased;
+            chunk = output.recv() => match chunk {
+                Some(b) => send(json!({ "data": B64.encode(b) })),
+                None => break,
+            },
+            e = events.recv(), if live => match e {
+                Ok(e) => note(e, &mut reason),
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => live = false,
+            },
+        }
+    }
+    // The client passes the event on before it ends the stream.
+    loop {
+        match events.try_recv() {
+            Ok(e) => note(e, &mut reason),
+            Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+            Err(_) => break,
+        }
+    }
+    send(json!({ "closed": reason.unwrap_or_else(|| "disconnected".into()) }));
+}
+
+/// `dat remote devices --json` plus each device's key fingerprint.
+pub fn with_fingerprints(mut devices: Value) -> Value {
+    for d in devices.as_array_mut().into_iter().flatten() {
+        if let Some(key) = d["pubkey"].as_str().and_then(|k| B64.decode(k).ok()) {
+            d["fingerprint"] = dat_remote::noise::fingerprint(&key).into();
+        }
+    }
+    devices
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    fn recorder() -> (Arc<StdMutex<Vec<Value>>>, impl Fn(Value) + Send + 'static) {
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let s = seen.clone();
+        (seen, move |v| s.lock().unwrap().push(v))
+    }
+
+    #[tokio::test]
+    async fn output_is_forwarded_then_closed_with_its_reason() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (ev, events) = broadcast::channel(8);
+        let (seen, send) = recorder();
+        let pumping = tokio::spawn(pump(3, rx, events, send));
+        tx.send(b"$ echo hi\r\n".to_vec()).unwrap();
+        ev.send(("term-detached".into(), json!({"session": 9, "reason": "lagging"}))).unwrap();
+        tx.send(b"hi".to_vec()).unwrap();
+        // As the client does it: the event first, then the end of the stream.
+        ev.send(("term-detached".into(), json!({"session": 3, "reason": "exited"}))).unwrap();
+        drop(tx);
+        pumping.await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), [json!({"data": "JCBlY2hvIGhpDQo="}), json!({"data": "aGk="}), json!({"closed": "exited"})]);
+    }
+
+    #[tokio::test]
+    async fn a_stream_without_its_event_was_disconnected() {
+        let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (ev, events) = broadcast::channel(8);
+        let (seen, send) = recorder();
+        drop(ev);
+        drop(tx);
+        pump(1, rx, events, send).await;
+        assert_eq!(*seen.lock().unwrap(), [json!({"closed": "disconnected"})]);
+    }
+
+    #[tokio::test]
+    async fn no_server_says_how_to_start_it() {
+        let d = tempfile::tempdir().unwrap();
+        let t = Terms::new(d.path().join("local.sock"));
+        assert_eq!(t.call("term_list", json!({})).await.unwrap_err(), NOT_RUNNING);
+        assert_eq!(t.attach("dat-1", 80, 24, |_| {}).await.unwrap_err(), NOT_RUNNING);
+    }
+
+    #[tokio::test]
+    async fn calls_reach_the_local_socket_and_a_closed_client_is_replaced() {
+        let th = dat_api::testing::TestHost::new();
+        th.fake_dat(r#"echo '{}'"#);
+        let sock = th.host.root.join("data/remote/local.sock");
+        let host = Arc::new(dat_api::Host::with_bin(th.host.root.clone(), th.host.bin.clone()));
+        let s = dat_remote::server::Server::bind(host, &[]).await.unwrap().local_socket(&sock).unwrap();
+        tokio::spawn(s.run());
+        let t = Terms::new(sock);
+        assert_eq!(t.call("term_list", json!({})).await.unwrap_err(), "terminals are not enabled on this host");
+        let first = t.client().await.unwrap();
+        assert!(Arc::ptr_eq(&first, &t.client().await.unwrap()));
+        first.close();
+        first.closed().await;
+        let second = t.client().await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(t.call("term_roots", json!({})).await.unwrap_err(), "terminals are not enabled on this host");
+    }
+
+    #[test]
+    fn devices_get_their_fingerprints() {
+        let key = B64.encode([0xab; 32]);
+        let v = with_fingerprints(json!([{"name": "pixel", "pubkey": key}, {"name": "odd", "pubkey": "!"}]));
+        assert_eq!(v[0]["fingerprint"], dat_remote::noise::fingerprint(&[0xab; 32]));
+        assert!(v[1].get("fingerprint").is_none());
+    }
+}

@@ -295,6 +295,20 @@ impl Host {
         }
     }
 
+    /// Paired phones (`dat remote devices --json`).
+    pub async fn remote_devices(&self) -> Result<Value, String> {
+        self.dat_json(vec!["remote".into(), "devices".into(), "--json".into()]).await
+    }
+
+    /// A fresh pairing: `{code, exp, svg?}`.
+    pub async fn remote_pair(&self) -> Result<Value, String> {
+        self.dat_json(vec!["remote".into(), "pair".into(), "--json".into()]).await
+    }
+
+    pub async fn remote_revoke(&self, name: String) -> Result<(), String> {
+        self.dat(vec!["remote".into(), "devices".into(), "rm".into(), "--".into(), name]).await.map(|_| ())
+    }
+
     pub async fn app_packages(&self) -> Result<Value, String> {
         self.dat_json(vec!["app-packages".into()]).await
     }
@@ -354,6 +368,18 @@ mod tests {
         assert_eq!(t.argv(), ["ticket", "--", "T-1"]);
         t.host.start_chat("- fix it".into(), "conv".into(), None, None, Some("-v".into())).await.unwrap();
         assert_eq!(t.argv(), ["start-chat", "--summary=- fix it", "--package=team", "--instructions=-v"]);
+    }
+
+    #[tokio::test]
+    async fn remote_device_commands_reach_dat_as_data() {
+        let t = TestHost::new();
+        t.fake_dat_recording("echo '[]'");
+        assert_eq!(t.host.remote_devices().await.unwrap(), serde_json::json!([]));
+        assert_eq!(t.argv(), ["remote", "devices", "--json"]);
+        t.host.remote_pair().await.unwrap();
+        assert_eq!(t.argv(), ["remote", "pair", "--json"]);
+        t.host.remote_revoke("--help".into()).await.unwrap();
+        assert_eq!(t.argv(), ["remote", "devices", "rm", "--", "--help"]);
     }
 
     #[tokio::test]

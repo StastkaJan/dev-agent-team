@@ -201,6 +201,11 @@ impl Client {
         self.events.subscribe()
     }
 
+    /// Whether the link is gone already.
+    pub fn is_closed(&self) -> bool {
+        *self.closed.borrow()
+    }
+
     /// Resolves when the link is gone.
     pub async fn closed(&self) {
         let _ = self.closed.clone().wait_for(|c| *c).await;
@@ -293,12 +298,14 @@ async fn run<F: FrameIo>(
                         answer(&mut terms, id, Err(err));
                     }
                     Ok(Msg::Event { event, payload }) => {
-                        if event == "term-detached" {
-                            if let Some(n) = payload.get("session").and_then(Value::as_u64) {
-                                terms.remove(&(n as u32));
-                            }
-                        }
+                        let detached = (event == "term-detached")
+                            .then(|| payload.get("session").and_then(Value::as_u64))
+                            .flatten();
+                        // The event is out before the stream ends: whoever sees the end finds it.
                         let _ = events.send((event, payload));
+                        if let Some(n) = detached {
+                            terms.remove(&(n as u32));
+                        }
                     }
                     // Unknown messages from a newer host are skipped.
                     _ => {}

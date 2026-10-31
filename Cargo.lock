@@ -962,7 +962,9 @@ dependencies = [
 name = "dat-app"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "dat-api",
+ "dat-remote",
  "serde",
  "serde_json",
  "tauri",
@@ -970,6 +972,7 @@ dependencies = [
  "tauri-plugin-autostart",
  "tauri-plugin-notification",
  "tauri-plugin-opener",
+ "tempfile",
  "tokio",
 ]
 

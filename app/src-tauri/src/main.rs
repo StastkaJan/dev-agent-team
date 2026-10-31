@@ -11,6 +11,11 @@ use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
+mod terms;
+
+use serde_json::json;
+use tauri::State;
+use terms::Terms;
 use dat_api::{ActionUsage, Cred, Finding, Host, InboxItem, Issue, IssueDetail, ModelUsage, QuotaSample, UsagePoint};
 
 /// The dat root this app serves.
@@ -164,6 +169,52 @@ async fn app_packages() -> Result<Value, String> { host().app_packages().await }
 #[tauri::command]
 async fn packages() -> Result<Value, String> { host().packages().await }
 
+// Host terminals over the local socket; names and args as dat_remote::TERM_COMMANDS, so the
+// phone forwards the same ones.
+
+#[tauri::command]
+async fn term_roots(terms: State<'_, Terms>) -> Result<Value, String> { terms.call("term_roots", json!({})).await }
+
+#[tauri::command]
+async fn term_list(terms: State<'_, Terms>) -> Result<Value, String> { terms.call("term_list", json!({})).await }
+
+#[tauri::command]
+async fn term_new(terms: State<'_, Terms>, cwd: String, command: Option<String>, title: Option<String>) -> Result<Value, String> {
+    let mut args = json!({ "cwd": cwd });
+    if let Some(c) = command { args["command"] = c.into(); }
+    if let Some(t) = title { args["title"] = t.into(); }
+    terms.call("term_new", args).await
+}
+
+#[tauri::command]
+async fn term_kill(terms: State<'_, Terms>, id: String) -> Result<Value, String> { terms.call("term_kill", json!({ "id": id })).await }
+
+/// Output reaches `on_data` as `{"data": <base64>}`, then once `{"closed": <reason>}`.
+#[tauri::command]
+async fn term_attach(terms: State<'_, Terms>, id: String, cols: u16, rows: u16, on_data: tauri::ipc::Channel<Value>) -> Result<u32, String> {
+    terms.attach(&id, cols, rows, move |v| { let _ = on_data.send(v); }).await
+}
+
+#[tauri::command]
+async fn term_input(terms: State<'_, Terms>, session: u32, data: String) -> Result<(), String> { terms.input(session, data).await }
+
+#[tauri::command]
+async fn term_resize(terms: State<'_, Terms>, session: u32, cols: u16, rows: u16) -> Result<Value, String> {
+    terms.call("term_resize", json!({ "session": session, "cols": cols, "rows": rows })).await
+}
+
+#[tauri::command]
+async fn term_detach(terms: State<'_, Terms>, session: u32) -> Result<Value, String> { terms.call("term_detach", json!({ "session": session })).await }
+
+#[tauri::command]
+async fn remote_devices() -> Result<Value, String> { host().remote_devices().await.map(terms::with_fingerprints) }
+
+#[tauri::command]
+async fn remote_pair() -> Result<Value, String> { host().remote_pair().await }
+
+#[tauri::command]
+async fn remote_revoke(name: String) -> Result<(), String> { host().remote_revoke(name).await }
+
 fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
@@ -199,10 +250,11 @@ fn watch_inbox(app: AppHandle) {
 
 fn main() {
     tauri::Builder::default()
+        .manage(Terms::new(host().root.join("data/remote/local.sock")))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
-        .invoke_handler(tauri::generate_handler![inbox, answer, issues, creds, issue_detail, refresh_creds, open_url, tickets, start_ticket, start_chat, stop_action, job, review, submit_review, findings, ticket, log_ui_error, review_requests, start_review, packages, app_packages, chat, chat_stop, chat_providers, settings, settings_action, worker_status, worker_check, worker_setup, open_config, cached, usage, usage_actions, usage_series, quota_series])
+        .invoke_handler(tauri::generate_handler![inbox, answer, issues, creds, issue_detail, refresh_creds, open_url, tickets, start_ticket, start_chat, stop_action, job, review, submit_review, findings, ticket, log_ui_error, review_requests, start_review, packages, app_packages, chat, chat_stop, chat_providers, settings, settings_action, worker_status, worker_check, worker_setup, open_config, cached, usage, usage_actions, usage_series, quota_series, term_roots, term_list, term_new, term_kill, term_attach, term_input, term_resize, term_detach, remote_devices, remote_pair, remote_revoke])
         .setup(|app| {
             // Only the release build (pages embedded) may start at login; enabling
             // rewrites the entry to this binary. Dev builds need the vite server.
