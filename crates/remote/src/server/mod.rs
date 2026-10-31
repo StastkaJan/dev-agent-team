@@ -15,14 +15,22 @@ use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch, Semaphore};
 use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::http::{header, HeaderValue, StatusCode};
 
 /// WebSocket upgrade plus Noise handshake (and the pairing request) must finish within this.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Unauthenticated handshakes in progress at once.
+const MAX_HANDSHAKES: usize = 64;
+/// Calls one device may have running; past this the host stops reading from it.
+const MAX_INFLIGHT: usize = 32;
+/// "refused" log lines per window; the rest are counted.
+const REFUSALS_PER_WINDOW: u32 = 20;
+const REFUSAL_WINDOW: Duration = Duration::from_secs(60);
 
 /// root/data/remote
 pub fn remote_dir(root: &Path) -> PathBuf {
@@ -38,12 +46,20 @@ pub fn host_name() -> String {
         .unwrap_or_else(|| "dat host".into())
 }
 
+#[derive(Clone, Copy)]
+struct Tuning {
+    poll_every: Duration,
+    write_timeout: Duration,
+    ping_every: Duration,
+    idle_after: Duration,
+}
+
 pub struct Server {
     host: Arc<Host>,
     dir: PathBuf,
     key: Keypair,
     listeners: Vec<TcpListener>,
-    poll_every: Duration,
+    tuning: Tuning,
 }
 
 impl Server {
@@ -60,7 +76,13 @@ impl Server {
             sock.bind(addr).with_context(|| format!("bind {addr}"))?;
             listeners.push(sock.listen(128)?);
         }
-        Ok(Server { host, dir, key, listeners, poll_every: Duration::from_secs(3) })
+        let tuning = Tuning {
+            poll_every: Duration::from_secs(3),
+            write_timeout: Duration::from_secs(15),
+            ping_every: Duration::from_secs(30),
+            idle_after: Duration::from_secs(90),
+        };
+        Ok(Server { host, dir, key, listeners, tuning })
     }
 
     pub fn local_addrs(&self) -> Vec<SocketAddr> {
@@ -73,7 +95,20 @@ impl Server {
 
     /// Inbox poll + device-list refresh period (default 3 s; tests use less).
     pub fn poll_every(mut self, d: Duration) -> Server {
-        self.poll_every = d;
+        self.tuning.poll_every = d;
+        self
+    }
+
+    /// A send to a phone that takes longer closes it (default 15 s).
+    pub fn write_timeout(mut self, d: Duration) -> Server {
+        self.tuning.write_timeout = d;
+        self
+    }
+
+    /// Ping devices every `ping` and close one silent for `idle` (default 30 s / 90 s).
+    pub fn keepalive(mut self, ping: Duration, idle: Duration) -> Server {
+        self.tuning.ping_every = ping;
+        self.tuning.idle_after = idle;
         self
     }
 
@@ -87,9 +122,12 @@ impl Server {
             host: self.host,
             dir: self.dir,
             key: self.key,
+            tuning: self.tuning,
             allowed_tx,
             allowed,
             events: broadcast::channel(64).0,
+            handshakes: Semaphore::new(MAX_HANDSHAKES),
+            refusals: std::sync::Mutex::new(Refusals::new(Instant::now())),
         });
         let mut tasks = JoinSet::new();
         // conn_tx stays alive here, so an empty listen list still runs the poll loops.
@@ -97,8 +135,8 @@ impl Server {
         for l in self.listeners {
             tasks.spawn(accept_loop(ctx.clone(), l, conn_tx.clone()));
         }
-        tasks.spawn(inbox_loop(ctx.clone(), self.poll_every));
-        tasks.spawn(devices_loop(ctx.clone(), self.poll_every));
+        tasks.spawn(inbox_loop(ctx.clone()));
+        tasks.spawn(devices_loop(ctx.clone()));
         let mut conns = JoinSet::new();
         loop {
             tokio::select! {
@@ -114,9 +152,12 @@ struct Ctx {
     host: Arc<Host>,
     dir: PathBuf,
     key: Keypair,
+    tuning: Tuning,
     allowed_tx: watch::Sender<HashSet<Vec<u8>>>,
     allowed: watch::Receiver<HashSet<Vec<u8>>>,
     events: broadcast::Sender<(String, Value)>,
+    handshakes: Semaphore,
+    refusals: std::sync::Mutex<Refusals>,
 }
 
 impl Ctx {
@@ -134,6 +175,47 @@ impl Ctx {
             }
             Err(e) => log(&self.dir, &format!("devices.json: {e:#}")),
         }
+    }
+
+    /// A rate-limited "refused" line; `None` only rolls the window over.
+    fn refused(&self, line: Option<String>) {
+        let lines = self.refusals.lock().expect("refusals lock").note(Instant::now(), line);
+        for l in lines {
+            log(&self.dir, &l);
+        }
+    }
+}
+
+/// At most REFUSALS_PER_WINDOW lines per window, then one count when it rolls over.
+struct Refusals {
+    start: Instant,
+    logged: u32,
+    dropped: u32,
+}
+
+impl Refusals {
+    fn new(now: Instant) -> Refusals {
+        Refusals { start: now, logged: 0, dropped: 0 }
+    }
+
+    /// The lines to write now.
+    fn note(&mut self, now: Instant, line: Option<String>) -> Vec<String> {
+        let mut out = vec![];
+        if now.duration_since(self.start) >= REFUSAL_WINDOW {
+            if self.dropped > 0 {
+                out.push(format!("… {} refusals not logged", self.dropped));
+            }
+            *self = Refusals::new(now);
+        }
+        if let Some(l) = line {
+            if self.logged < REFUSALS_PER_WINDOW {
+                self.logged += 1;
+                out.push(l);
+            } else {
+                self.dropped += 1;
+            }
+        }
+        out
     }
 }
 
@@ -167,10 +249,15 @@ async fn accept_loop(ctx: Arc<Ctx>, l: TcpListener, tx: mpsc::Sender<(TcpStream,
     }
 }
 
-async fn inbox_loop(ctx: Arc<Ctx>, every: Duration) {
+fn ticker(every: Duration) -> tokio::time::Interval {
+    let mut t = tokio::time::interval(every);
+    t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    t
+}
+
+async fn inbox_loop(ctx: Arc<Ctx>) {
     let mut watch = dat_api::InboxWatch::default();
-    let mut tick = tokio::time::interval(every);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut tick = ticker(ctx.tuning.poll_every);
     loop {
         tick.tick().await;
         match watch.poll(&ctx.host).await {
@@ -184,13 +271,13 @@ async fn inbox_loop(ctx: Arc<Ctx>, every: Duration) {
 }
 
 /// Separate from the inbox poll so a slow `dat` can't delay a revocation.
-async fn devices_loop(ctx: Arc<Ctx>, every: Duration) {
-    let mut tick = tokio::time::interval(every);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+async fn devices_loop(ctx: Arc<Ctx>) {
+    let mut tick = ticker(ctx.tuning.poll_every);
     loop {
         tick.tick().await;
         let c = ctx.clone();
         let _ = tokio::task::spawn_blocking(move || c.refresh()).await;
+        ctx.refused(None);
     }
 }
 
@@ -202,7 +289,8 @@ fn check_path(req: &Request, resp: Response) -> Result<Response, ErrorResponse> 
         return Ok(resp);
     }
     let mut r = ErrorResponse::new(Some("update the app".into()));
-    *r.status_mut() = tokio_tungstenite::tungstenite::http::StatusCode::UPGRADE_REQUIRED;
+    *r.status_mut() = StatusCode::UPGRADE_REQUIRED;
+    r.headers_mut().insert(header::UPGRADE, HeaderValue::from_static("websocket"));
     Err(r)
 }
 
@@ -210,9 +298,19 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
     tokio::task::spawn_blocking(f).await?
 }
 
+/// Send within the write timeout; a peer that stops reading is closed.
+async fn send<L: Link>(s: &mut Secure<L>, m: &Msg, within: Duration) -> Result<()> {
+    let f = Frame::Json(serde_json::to_value(m)?);
+    tokio::time::timeout(within, s.send(&f)).await.map_err(|_| anyhow!("peer stopped reading"))?
+}
+
+type Conn = Secure<WsLink<TcpStream>>;
+
 async fn connection(ctx: Arc<Ctx>, stream: TcpStream, peer: SocketAddr) {
     let used_secret = std::sync::Mutex::new(None);
     let accepted = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        // Held through the upgrade and the handshake only.
+        let _permit = ctx.handshakes.acquire().await?;
         let ws = tokio_tungstenite::accept_hdr_async_with_config(stream, check_path, Some(ws::config())).await?;
         let dir = ctx.dir.clone();
         noise::accept(
@@ -230,49 +328,44 @@ async fn connection(ctx: Arc<Ctx>, stream: TcpStream, peer: SocketAddr) {
     })
     .await
     .unwrap_or_else(|_| Err(anyhow!("handshake timed out")));
-    let res = match accepted {
-        Ok(Accepted::Pairing(s)) => {
+    let s = match accepted {
+        Ok(a) => a,
+        Err(e) => return ctx.refused(Some(format!("refused {peer}: {e:#}"))),
+    };
+    let (res, fp) = match s {
+        Accepted::Pairing(s) => {
+            let fp = fingerprint(s.remote_key());
             let secret = used_secret.lock().expect("secret lock").take();
-            pairing(&ctx, s, secret).await
+            (pairing(&ctx, s, secret).await, fp)
         }
-        Ok(Accepted::Device(s)) => device(&ctx, s).await,
-        Err(e) => Err(e),
+        Accepted::Device(s) => {
+            let fp = fingerprint(s.remote_key());
+            (device(&ctx, s).await, fp)
+        }
     };
     if let Err(e) = res {
-        log(&ctx.dir, &format!("refused {peer}: {e:#}"));
+        log(&ctx.dir, &format!("closed {fp}: {e:#}"));
     }
 }
 
-/// Serializes pairing completion, so one secret pairs one device.
-static PAIRING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-async fn pairing<L: Link>(ctx: &Ctx, mut s: Secure<L>, secret: Option<[u8; 32]>) -> Result<()> {
+async fn pairing(ctx: &Ctx, mut s: Conn, secret: Option<[u8; 32]>) -> Result<()> {
     let first = tokio::time::timeout(HANDSHAKE_TIMEOUT, s.recv()).await.map_err(|_| anyhow!("no pairing request"))??;
     let Some(Frame::Json(v)) = first else { bail!("no pairing request") };
     let Ok(Msg::Pair { pair }) = serde_json::from_value::<Msg>(v) else { bail!("first message is not a pairing request") };
-    let key = s.remote_key().to_vec();
-    let _one = PAIRING.lock().await;
-    let (dir, name) = (ctx.dir.clone(), pair.device_name.clone());
-    blocking(move || {
-        if secret.is_none() || store::pending_secret(&dir, dat_api::now()) != secret {
-            bail!("pairing code already used or expired");
-        }
-        store::add_device(&dir, &name, &key, dat_api::now())?;
-        store::close_pairing(&dir);
-        Ok(())
-    })
-    .await?;
+    let secret = secret.ok_or_else(|| anyhow!("no pairing open"))?;
+    let (dir, name, key) = (ctx.dir.clone(), pair.device_name.clone(), s.remote_key().to_vec());
+    blocking(move || store::consume_pairing(&dir, secret, &name, &key, dat_api::now())).await?;
     log(&ctx.dir, &format!("paired {} {}", pair.device_name, fingerprint(s.remote_key())));
     // Before the reply, so the phone can connect as soon as it hears back.
     ctx.refresh();
     let reply = Msg::Paired { paired: PairedReply { host_name: host_name() } };
-    s.send(&Frame::Json(serde_json::to_value(reply)?)).await?;
-    Ok(())
+    send(&mut s, &reply, ctx.tuning.write_timeout).await
 }
 
-async fn device<L: Link>(ctx: &Ctx, mut s: Secure<L>) -> Result<()> {
+async fn device(ctx: &Ctx, mut s: Conn) -> Result<()> {
     let key = s.remote_key().to_vec();
     let fp = fingerprint(&key);
+    let wt = ctx.tuning.write_timeout;
     {
         let (dir, key) = (ctx.dir.clone(), key.clone());
         blocking(move || store::touch_device(&dir, &key, dat_api::now())).await?;
@@ -280,6 +373,8 @@ async fn device<L: Link>(ctx: &Ctx, mut s: Secure<L>) -> Result<()> {
     let mut allowed = ctx.allowed.clone();
     let mut events = ctx.events.subscribe();
     let mut calls: JoinSet<Msg> = JoinSet::new();
+    let mut ping = ticker(ctx.tuning.ping_every);
+    ping.tick().await;
     let revoked = |a: &mut watch::Receiver<HashSet<Vec<u8>>>| !a.borrow_and_update().contains(&key);
     if revoked(&mut allowed) {
         log(&ctx.dir, &format!("revoked {fp}: closed"));
@@ -288,7 +383,29 @@ async fn device<L: Link>(ctx: &Ctx, mut s: Secure<L>) -> Result<()> {
     loop {
         // Calls run concurrently and may answer out of order.
         let out = tokio::select! {
-            f = s.recv() => match f? {
+            biased;
+            r = allowed.changed() => {
+                if r.is_err() {
+                    return Ok(()); // the server is shutting down
+                }
+                if revoked(&mut allowed) {
+                    log(&ctx.dir, &format!("revoked {fp}: closed"));
+                    return Ok(());
+                }
+                continue;
+            }
+            _ = ping.tick() => {
+                if s.link().last_heard().elapsed() >= ctx.tuning.idle_after {
+                    bail!("idle");
+                }
+                tokio::time::timeout(wt, s.link_mut().ping()).await.map_err(|_| anyhow!("peer stopped reading"))??;
+                continue;
+            }
+            Some(done) = calls.join_next() => match done {
+                Ok(m) => m,
+                Err(_) => continue,
+            },
+            f = s.recv(), if calls.len() < MAX_INFLIGHT => match f? {
                 Some(Frame::Json(v)) => match serde_json::from_value::<Msg>(v) {
                     Ok(Msg::Call { id, call, args }) => {
                         let host = ctx.host.clone();
@@ -308,24 +425,29 @@ async fn device<L: Link>(ctx: &Ctx, mut s: Secure<L>) -> Result<()> {
                 Some(Frame::Term { .. }) => continue,
                 None => return Ok(()),
             },
-            Some(done) = calls.join_next() => match done {
-                Ok(m) => m,
-                Err(_) => continue,
-            },
             e = events.recv() => match e {
                 Ok((event, payload)) => Msg::Event { event, payload },
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => return Ok(()),
             },
-            r = allowed.changed() => {
-                if r.is_err() || revoked(&mut allowed) {
-                    log(&ctx.dir, &format!("revoked {fp}: closed"));
-                    return Ok(());
-                }
-                continue;
-            }
         };
-        // Serializing a Msg cannot fail.
-        s.send(&Frame::Json(serde_json::to_value(&out).unwrap_or_default())).await?;
+        send(&mut s, &out, wt).await?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refusal_lines_are_rate_limited_per_window() {
+        let t0 = Instant::now();
+        let mut r = Refusals::new(t0);
+        let n: usize = (0..25).map(|i| r.note(t0, Some(format!("refused {i}"))).len()).sum();
+        assert_eq!(n, REFUSALS_PER_WINDOW as usize);
+        assert!(r.note(t0 + Duration::from_secs(30), None).is_empty());
+        let later = r.note(t0 + REFUSAL_WINDOW, Some("refused again".into()));
+        assert_eq!(later, ["… 5 refusals not logged", "refused again"]);
+        assert!(r.note(t0 + 3 * REFUSAL_WINDOW, None).is_empty(), "nothing dropped, nothing to say");
     }
 }

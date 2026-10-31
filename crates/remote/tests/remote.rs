@@ -1,15 +1,43 @@
 use dat_api::testing::TestHost;
+use dat_remote::msg::{Msg, PairRequest};
+use dat_remote::noise::{self, Secure};
+use dat_remote::wire::Frame;
+use dat_remote::ws::{self, WsLink};
 use dat_remote::{client::{pair, Client}, noise::Keypair, server::{remote_dir, store, Server}};
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
+use tokio::net::TcpStream;
+use tokio_tungstenite::MaybeTlsStream;
 
 async fn start(t: &TestHost) -> (String, Vec<u8>) {
+    start_with(t, |s| s).await
+}
+
+async fn start_with(t: &TestHost, tune: impl FnOnce(Server) -> Server) -> (String, Vec<u8>) {
     t.fake_dat(r#"echo '{"coding":true,"reviews":true}'"#);
     let host = Arc::new(dat_api::Host::with_bin(t.host.root.clone(), t.host.bin.clone()));
     let s = Server::bind(host, &["127.0.0.1:0".to_string()]).await.unwrap().poll_every(Duration::from_millis(100));
+    let s = tune(s);
     let (addr, key) = (s.local_addrs()[0].to_string(), s.public_key());
     tokio::spawn(s.run());
     (addr, key)
+}
+
+/// A phone at the protocol level: we decide when it reads.
+async fn raw(addr: &str, me: &Keypair, key: &[u8]) -> Secure<WsLink<MaybeTlsStream<TcpStream>>> {
+    noise::connect_ik(ws::dial(addr).await.unwrap(), me, key).await.unwrap()
+}
+
+/// Wait (bounded) until remote.log has a line containing `want`.
+async fn logged(t: &TestHost, want: &str, within: Duration) {
+    let path = remote_dir(&t.host.root).join("remote.log");
+    let found = tokio::time::timeout(within, async {
+        while !std::fs::read_to_string(&path).unwrap_or_default().contains(want) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(found.is_ok(), "no {want:?} in remote.log:\n{}", std::fs::read_to_string(&path).unwrap_or_default());
 }
 
 fn code(t: &TestHost, addr: &str, key: &[u8]) -> dat_remote::pair::PairCode {
@@ -65,6 +93,7 @@ async fn an_expired_code_and_a_wrong_path_are_refused() {
     assert!(r.is_err());
     let Err(tokio_tungstenite::tungstenite::Error::Http(resp)) = r else { panic!("not an HTTP refusal") };
     assert_eq!(resp.status(), 426);
+    assert_eq!(resp.headers().get("upgrade").map(|v| v.as_bytes()), Some(b"websocket".as_slice()));
     assert_eq!(resp.body().as_deref(), Some(b"update the app".as_slice()));
 }
 
@@ -82,4 +111,63 @@ async fn stopping_the_server_drops_its_connections() {
     run.abort();
     tokio::time::timeout(Duration::from_secs(5), cl.closed()).await.expect("closed when the server stops");
     assert_eq!(cl.call("inbox", json!({})).await.unwrap_err(), "disconnected");
+}
+
+#[tokio::test]
+async fn a_phone_that_stops_reading_is_dropped_within_the_write_timeout() {
+    let t = TestHost::new();
+    // Revocation is only noticed by the 5 s device poll, so only the write timeout can close it in time.
+    let (addr, key) = start_with(&t, |s| s.poll_every(Duration::from_secs(5)).write_timeout(Duration::from_millis(300))).await;
+    let phone = Keypair::generate();
+    pair(&code(&t, &addr, &key), &phone, "pixel").await.unwrap();
+    let cache = t.host.root.join("data/cache").join(t.host.active_profile()).join("tickets.json");
+    std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    std::fs::write(&cache, json!({"x": "y".repeat(1 << 20)}).to_string()).unwrap();
+    let mut s = raw(&addr, &phone, &key).await;
+    // 32 MiB of answers this phone never reads.
+    for id in 0..32 {
+        s.send(&Frame::Json(json!({"id": id, "call": "cached", "args": {"name": "tickets"}}))).await.unwrap();
+    }
+    assert!(store::remove_device(&remote_dir(&t.host.root), "pixel").unwrap());
+    let fp = noise::fingerprint(&phone.public);
+    logged(&t, &format!("closed {fp}: peer stopped reading"), Duration::from_secs(3)).await;
+    drop(s);
+}
+
+#[tokio::test]
+async fn a_silent_phone_is_closed_but_a_live_one_stays() {
+    let t = TestHost::new();
+    let (addr, key) = start_with(&t, |s| s.keepalive(Duration::from_millis(100), Duration::from_millis(500))).await;
+    let (live, silent) = (Keypair::generate(), Keypair::generate());
+    pair(&code(&t, &addr, &key), &live, "live").await.unwrap();
+    pair(&code(&t, &addr, &key), &silent, "silent").await.unwrap();
+    let cl = Client::connect(&addr, &live, &key).await.unwrap();
+    let s = raw(&addr, &silent, &key).await;
+    logged(&t, &format!("closed {}: idle", noise::fingerprint(&silent.public)), Duration::from_secs(3)).await;
+    // The live phone has been connected longer than the idle limit; its pongs kept it open.
+    assert_eq!(cl.call("inbox", json!({})).await.unwrap(), json!([]));
+    drop(s);
+}
+
+#[tokio::test]
+async fn two_handshakes_on_one_code_pair_one_device() {
+    let t = TestHost::new();
+    let (addr, key) = start(&t).await;
+    let c = code(&t, &addr, &key);
+    let (a, b) = (Keypair::generate(), Keypair::generate());
+    let (sa, sb) = tokio::join!(
+        async { noise::connect_pair(ws::dial(&addr).await.unwrap(), &a, &c).await.unwrap() },
+        async { noise::connect_pair(ws::dial(&addr).await.unwrap(), &b, &c).await.unwrap() },
+    );
+    async fn finish(mut s: Secure<WsLink<MaybeTlsStream<TcpStream>>>, name: &str) -> bool {
+        let req = Msg::Pair { pair: PairRequest { device_name: name.into() } };
+        s.send(&Frame::Json(serde_json::to_value(req).unwrap())).await.unwrap();
+        match s.recv().await {
+            Ok(Some(Frame::Json(v))) => matches!(serde_json::from_value(v), Ok(Msg::Paired { .. })),
+            _ => false,
+        }
+    }
+    let (ra, rb) = tokio::join!(finish(sa, "a"), finish(sb, "b"));
+    assert!(ra ^ rb, "exactly one pairs: {ra} {rb}");
+    assert_eq!(store::devices(&remote_dir(&t.host.root)).unwrap().len(), 1);
 }

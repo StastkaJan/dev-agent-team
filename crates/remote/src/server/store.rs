@@ -24,10 +24,11 @@ struct Pending {
     exp: i64,
 }
 
-/// Create `dir` (and missing parents) 0700.
+/// Create `dir` (and missing parents) 0700; an existing `dir` is set to 0700.
 pub fn ensure_dir(dir: &Path) -> Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     Ok(())
 }
 
@@ -42,11 +43,13 @@ pub(crate) fn lock(dir: &Path) -> Result<std::fs::File> {
 }
 
 /// Atomic write: unique temp file (0600) then rename.
-pub fn write_atomic(path: &Path, body: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, body: &[u8]) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     if let Some(dir) = path.parent() {
-        ensure_dir(dir)?;
+        if !dir.is_dir() {
+            ensure_dir(dir)?;
+        }
     }
     let suffix: String = random32()[..8].iter().map(|b| format!("{b:02x}")).collect();
     let tmp = path.with_extension(format!("{}.{suffix}.tmp", std::process::id()));
@@ -86,8 +89,13 @@ pub fn add_device(dir: &Path, name: &str, pubkey: &[u8], now: i64) -> Result<Dev
     if !valid_name(name) {
         bail!("invalid device name");
     }
-    let d = Device { name: name.into(), pubkey: B64.encode(pubkey), paired_at: now, last_seen: None };
     let _lock = lock(dir)?;
+    add_unlocked(dir, name, pubkey, now)
+}
+
+/// add_device's body; the caller holds the lock.
+fn add_unlocked(dir: &Path, name: &str, pubkey: &[u8], now: i64) -> Result<Device> {
+    let d = Device { name: name.into(), pubkey: B64.encode(pubkey), paired_at: now, last_seen: None };
     let mut list = devices(dir)?;
     list.retain(|x| x.name != d.name && x.pubkey != d.pubkey);
     list.push(d.clone());
@@ -143,10 +151,32 @@ pub fn pending_secret(dir: &Path, now: i64) -> Option<[u8; 32]> {
     crate::pair::key32(&p.secret)
 }
 
-/// Drop the pending pairing (single use, or cancelled).
-pub fn close_pairing(dir: &Path) {
-    let _lock = lock(dir);
-    let _ = std::fs::remove_file(dir.join("pairing.json"));
+/// Drop the pending pairing (cancelled).
+pub fn close_pairing(dir: &Path) -> Result<()> {
+    let _lock = lock(dir)?;
+    remove_pairing(dir)
+}
+
+fn remove_pairing(dir: &Path) -> Result<()> {
+    match std::fs::remove_file(dir.join("pairing.json")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Use the pending pairing: if its secret is still `secret` and unexpired at `now`,
+/// add the device and drop the pairing, all under one store lock.
+pub fn consume_pairing(dir: &Path, secret: [u8; 32], name: &str, pubkey: &[u8], now: i64) -> Result<Device> {
+    if !valid_name(name) {
+        bail!("invalid device name");
+    }
+    let _lock = lock(dir)?;
+    if pending_secret(dir, now) != Some(secret) {
+        bail!("pairing code already used or expired");
+    }
+    let d = add_unlocked(dir, name, pubkey, now)?;
+    remove_pairing(dir)?;
+    Ok(d)
 }
 
 #[cfg(test)]
@@ -180,7 +210,7 @@ mod tests {
         assert_ne!(a.secret, b.secret);
         assert_eq!(pending_secret(d.path(), 399), Some(b.secret_bytes()));
         assert_eq!(pending_secret(d.path(), 401), None);
-        close_pairing(d.path());
+        close_pairing(d.path()).unwrap();
         assert_eq!(pending_secret(d.path(), 100), None);
         assert_eq!((b.addr.as_str(), b.exp, b.host_key()), ("h:1", 400, [7; 32]));
     }
@@ -227,6 +257,26 @@ mod tests {
         let dir = d.path().join("data/remote");
         add_device(&dir, "pixel", &[1; 32], 1).unwrap();
         assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_dir(&dir).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700, "an existing dir is tightened");
+    }
+
+    #[test]
+    fn a_pairing_is_consumed_once_with_its_own_secret() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().to_path_buf();
+        let c = open_pairing(&dir, "h:1", &[7; 32], 100, PAIRING_TTL).unwrap();
+        assert!(consume_pairing(&dir, [9; 32], "x", &[1; 32], 100).is_err(), "wrong secret");
+        assert!(consume_pairing(&dir, c.secret_bytes(), "x", &[1; 32], 400).is_err(), "expired");
+        let s = c.secret_bytes();
+        let racers: Vec<_> = (0..2u8)
+            .map(|i| { let dir = dir.clone(); std::thread::spawn(move || consume_pairing(&dir, s, &format!("p{i}"), &[i + 1; 32], 101).is_ok()) })
+            .collect();
+        let wins = racers.into_iter().map(|h| h.join().unwrap()).filter(|ok| *ok).count();
+        assert_eq!(wins, 1, "exactly one pairs");
+        assert_eq!(devices(&dir).unwrap().len(), 1);
+        assert_eq!(pending_secret(&dir, 101), None);
     }
 
     #[test]

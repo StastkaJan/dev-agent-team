@@ -136,6 +136,15 @@ impl<L: Link> Secure<L> {
         &self.remote
     }
 
+    /// The link underneath, for transport-level keepalive.
+    pub fn link(&self) -> &L {
+        &self.link
+    }
+
+    pub fn link_mut(&mut self) -> &mut L {
+        &mut self.link
+    }
+
     /// Not cancel-safe: don't put it in a `select!` arm.
     pub async fn send(&mut self, f: &Frame) -> Result<()> {
         if self.dead {

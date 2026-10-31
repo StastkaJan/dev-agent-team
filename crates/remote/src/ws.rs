@@ -3,12 +3,14 @@ use crate::noise::Link;
 use crate::wire::MAX_NOISE;
 use anyhow::{bail, Result};
 use futures_util::{SinkExt, StreamExt};
+use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Error as WsError, Message};
 
 /// A WebSocket carrying one Noise message per binary message.
 pub struct WsLink<S> {
     inner: tokio_tungstenite::WebSocketStream<S>,
+    heard: Instant,
 }
 
 /// Caps for both sides: one Noise message plus the handshake mode byte.
@@ -18,7 +20,20 @@ pub fn config() -> WebSocketConfig {
 
 impl<S> WsLink<S> {
     pub fn new(inner: tokio_tungstenite::WebSocketStream<S>) -> WsLink<S> {
-        WsLink { inner }
+        WsLink { inner, heard: Instant::now() }
+    }
+
+    /// When the peer last sent anything (data, ping or pong).
+    pub fn last_heard(&self) -> Instant {
+        self.heard
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> WsLink<S> {
+    /// A keepalive ping; the peer's pong counts as activity.
+    pub async fn ping(&mut self) -> Result<()> {
+        self.inner.send(Message::Ping(Default::default())).await?;
+        Ok(())
     }
 }
 
@@ -28,10 +43,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Link for WsLink<S> {
         Ok(())
     }
 
-    /// Binary only; Ping/Pong are ignored; Close or end of stream → None.
+    /// Binary only; Ping/Pong are activity, not data; Close or end of stream → None.
     async fn recv(&mut self) -> Result<Option<Vec<u8>>> {
         loop {
-            match self.inner.next().await {
+            let next = self.inner.next().await;
+            if let Some(Ok(_)) = next {
+                self.heard = Instant::now();
+            }
+            match next {
                 None | Some(Ok(Message::Close(_))) => return Ok(None),
                 Some(Err(WsError::ConnectionClosed | WsError::AlreadyClosed)) => return Ok(None),
                 Some(Err(e)) => return Err(e.into()),
@@ -54,18 +73,45 @@ pub async fn dial(addr: &str) -> Result<WsLink<tokio_tungstenite::MaybeTlsStream
 mod tests {
     use super::*;
 
+    async fn pipe() -> (WsLink<tokio::io::DuplexStream>, WsLink<tokio::io::DuplexStream>) {
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let srv = tokio::spawn(async move { tokio_tungstenite::accept_async_with_config(b, Some(config())).await.unwrap() });
+        let (ws, _) = tokio_tungstenite::client_async_with_config("ws://x/v1", a, Some(config())).await.unwrap();
+        (WsLink::new(ws), WsLink::new(srv.await.unwrap()))
+    }
+
     #[tokio::test]
     async fn messages_over_one_noise_message_are_refused() {
-        let (a, b) = tokio::io::duplex(1 << 20);
-        let srv = tokio::spawn(async move {
-            let ws = tokio_tungstenite::accept_async_with_config(b, Some(config())).await.unwrap();
-            let mut l = WsLink::new(ws);
-            (l.recv().await.unwrap(), l.recv().await.is_err())
-        });
-        let (ws, _) = tokio_tungstenite::client_async("ws://x/v1", a).await.unwrap();
-        let mut c = WsLink::new(ws);
+        let (mut c, mut s) = pipe().await;
+        let srv = tokio::spawn(async move { (s.recv().await.unwrap(), s.recv().await.is_err()) });
         c.send(vec![7; MAX_NOISE + 1]).await.unwrap();
         let _ = c.send(vec![7; MAX_NOISE + 2]).await;
         assert_eq!(srv.await.unwrap(), (Some(vec![7; MAX_NOISE + 1]), true));
+    }
+
+    #[tokio::test]
+    async fn a_pong_is_activity_not_data() {
+        let (mut c, mut s) = pipe().await;
+        let before = s.last_heard();
+        // The reading client answers the ping, then sends data.
+        let cl = tokio::spawn(async move {
+            let got = c.recv().await;
+            (c, got)
+        });
+        s.ping().await.unwrap();
+        let heard = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    _ = s.recv() => unreachable!("no data was sent"),
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+                }
+                if s.last_heard() > before {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(heard.is_ok(), "the pong was heard");
+        cl.abort();
     }
 }
