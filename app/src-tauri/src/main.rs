@@ -54,9 +54,12 @@ fn usage_series(since: i64, bucket: i64, offset: i64) -> Result<Vec<UsagePoint>,
 #[tauri::command]
 fn quota_series(since: i64) -> Result<Vec<QuotaSample>, String> { host().quota_series(since) }
 
-/// A job's input, outcome and transcript from line `from` on (poll while running).
+/// A job's input, outcome and transcript from stream offset `from` on (poll while running).
+/// It reads files and the DB: off the main thread.
 #[tauri::command]
-fn job(id: String, from: usize) -> Result<dat_api::JobView, String> { host().job(id, from) }
+async fn job(id: String, from: usize) -> Result<dat_api::JobView, String> {
+    tauri::async_runtime::spawn_blocking(move || host().job(id, from)).await.map_err(|e| e.to_string())?
+}
 
 /// Front-end errors land in data/app-ui-errors.log (the webview has no visible console).
 #[tauri::command]
