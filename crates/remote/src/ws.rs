@@ -14,8 +14,20 @@ pub struct WsLink<S> {
     heard: Instant,
 }
 
-/// Close code of a refused (unpaired) device; the reason is "unknown device".
+/// Close code of a refused device; the reason says why ("unknown device", "replayed handshake").
 pub const CLOSE_UNKNOWN_DEVICE: u16 = 4401;
+
+/// The host turned this device away with a 4401 close; holds the reason.
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
 
 /// Caps for both sides: one Noise message plus the handshake mode byte.
 pub fn config() -> WebSocketConfig {
@@ -60,7 +72,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Link for WsLink<S> {
             }
             match next {
                 Some(Ok(Message::Close(Some(f)))) if f.code == CloseCode::Library(CLOSE_UNKNOWN_DEVICE) => {
-                    bail!("unknown device")
+                    let reason = if f.reason.is_empty() { "unknown device".to_string() } else { f.reason.to_string() };
+                    return Err(Refused(reason).into());
                 }
                 None | Some(Ok(Message::Close(_))) => return Ok(None),
                 Some(Err(WsError::ConnectionClosed | WsError::AlreadyClosed)) => return Ok(None),

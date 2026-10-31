@@ -419,3 +419,68 @@ async fn the_host_names_the_phone_and_says_so() {
     let names: Vec<_> = store::devices(&remote_dir(&t.host.root)).unwrap().into_iter().map(|d| d.name).collect();
     assert_eq!(names, ["Masuv Pixel", "Masuv Pixel 2"]);
 }
+
+/// Records what the phone sends, so a test can replay it.
+struct Tap<L>(L, Arc<std::sync::Mutex<Vec<Vec<u8>>>>);
+
+impl<L: noise::Link> noise::Link for Tap<L> {
+    async fn send(&mut self, m: Vec<u8>) -> anyhow::Result<()> {
+        self.1.lock().unwrap().push(m.clone());
+        self.0.send(m).await
+    }
+    async fn recv(&mut self) -> anyhow::Result<Option<Vec<u8>>> {
+        self.0.recv().await
+    }
+}
+
+#[tokio::test]
+async fn a_replayed_handshake_is_refused() {
+    use dat_remote::noise::Link;
+    let t = TestHost::new();
+    let (addr, key) = start(&t).await;
+    let phone = Keypair::generate();
+    pair(&code(&t, &addr, &key), &phone, "pixel").await.unwrap();
+    let sent = Arc::new(std::sync::Mutex::new(vec![]));
+    let first = noise::connect_ik(Tap(ws::dial(&addr).await.unwrap(), sent.clone()), &phone, &key).await.unwrap();
+    drop(first);
+    let msg1 = sent.lock().unwrap()[0].clone();
+    let mut replay = ws::dial(&addr).await.unwrap();
+    replay.send(msg1).await.unwrap();
+    let e = replay.recv().await.unwrap_err();
+    assert_eq!(e.downcast_ref::<ws::Refused>().map(|r| r.0.as_str()), Some("replayed handshake"));
+    logged(&t, "replayed handshake", Duration::from_secs(2)).await;
+    let dev = &store::devices(&remote_dir(&t.host.root)).unwrap()[0];
+    assert!(dev.last_hs.is_some(), "the stamp is persisted");
+    // The phone itself still gets in.
+    let cl = Client::connect(&addr, &phone, &key).await.unwrap();
+    assert_eq!(cl.call("inbox", json!({})).await.unwrap(), json!([]));
+}
+
+#[tokio::test]
+async fn a_replayed_handshake_shows_as_refused() {
+    use dat_remote::remote::{Remote, Status};
+    let t = TestHost::new();
+    let (addr, key) = start(&t).await;
+    let phone = Keypair::generate();
+    pair(&code(&t, &addr, &key), &phone, "pixel").await.unwrap();
+    // A stamp far in the future: the phone's own later handshakes look like replays.
+    let future = dat_remote::noise::stamp_now().map(|_| 0xff);
+    drop(noise::connect_ik_at(ws::dial(&addr).await.unwrap(), &phone, &key, future).await.unwrap());
+    let r = Remote::start(addr, phone, key);
+    let mut st = r.status();
+    tokio::time::timeout(Duration::from_secs(5), st.wait_for(|s| *s == Status::Refused("replayed handshake".into()))).await.unwrap().unwrap();
+    r.stop();
+}
+
+#[tokio::test]
+async fn a_newer_connection_from_the_same_phone_replaces_the_old() {
+    let t = TestHost::new();
+    let (addr, key) = start(&t).await;
+    let phone = Keypair::generate();
+    pair(&code(&t, &addr, &key), &phone, "pixel").await.unwrap();
+    let old = Client::connect(&addr, &phone, &key).await.unwrap();
+    let new = Client::connect(&addr, &phone, &key).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), old.closed()).await.expect("the old connection is closed");
+    logged(&t, &format!("closed {}: replaced by a newer connection", noise::fingerprint(&phone.public)), Duration::from_secs(2)).await;
+    assert_eq!(new.call("inbox", json!({})).await.unwrap(), json!([]));
+}

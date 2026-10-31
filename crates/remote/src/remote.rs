@@ -29,7 +29,7 @@ pub enum Status {
     Connecting,
     Connected,
     Reconnecting { attempt: u32 },
-    /// The host turned us away (not paired); retrying at the slowest pace.
+    /// The host turned us away (not paired, replayed handshake); retrying at the slowest pace.
     Refused(String),
 }
 
@@ -102,9 +102,10 @@ impl Drop for Remote {
     }
 }
 
-/// The host answers an unpaired device with an explicit close; anything else is just a lost link.
-fn refused(e: &anyhow::Error) -> bool {
-    format!("{e:#}").contains("unknown device")
+/// The host turns a device away (unpaired, replayed handshake) with an explicit close and a
+/// reason; anything else is just a lost link.
+fn refused(e: &anyhow::Error) -> Option<String> {
+    e.chain().find_map(|c| c.downcast_ref::<crate::ws::Refused>()).map(|r| r.0.clone())
 }
 
 async fn supervise(inner: Arc<Inner>, addr: String, me: Keypair, host: Vec<u8>, backoff: Backoff, opts: ClientOptions) {
@@ -170,9 +171,9 @@ async fn supervise(inner: Arc<Inner>, addr: String, me: Keypair, host: Vec<u8>, 
                 inner.status.send_replace(Status::Reconnecting { attempt });
                 if dead { Duration::ZERO } else { backoff.first }
             }
-            Err(e) if refused(&e) => {
+            Err(e) if refused(&e).is_some() => {
                 attempt += 1;
-                inner.status.send_replace(Status::Refused("unknown device".into()));
+                inner.status.send_replace(Status::Refused(refused(&e).unwrap_or_default()));
                 backoff.max
             }
             Err(_) => {

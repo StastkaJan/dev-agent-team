@@ -16,6 +16,26 @@ pub struct Device {
     pub pubkey: String,
     pub paired_at: i64,
     pub last_seen: Option<i64>,
+    /// Hex stamp of the newest accepted handshake; older ones are replays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_hs: Option<String>,
+}
+
+/// A stamp as stored in `last_hs`.
+pub fn stamp_hex(s: &crate::noise::Stamp) -> String {
+    s.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `last_hs` back to a stamp; None if malformed.
+pub fn stamp_from_hex(h: &str) -> Option<crate::noise::Stamp> {
+    if h.len() != 24 || !h.is_ascii() {
+        return None;
+    }
+    let mut s = [0u8; 12];
+    for (i, b) in s.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(s)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -160,7 +180,9 @@ fn add_unlocked(dir: &Path, name: &str, pubkey: &[u8], now: i64) -> Result<Devic
     let key = B64.encode(pubkey);
     let mut list = devices(dir)?;
     let name = unique_name(&list, &sanitize_name(name), &key);
-    let d = Device { name, pubkey: key, paired_at: now, last_seen: None };
+    // A re-pair keeps the replay floor: an old captured handshake stays old.
+    let last_hs = list.iter().find(|x| x.pubkey == key).and_then(|x| x.last_hs.clone());
+    let d = Device { name, pubkey: key, paired_at: now, last_seen: None, last_hs };
     list.retain(|x| x.pubkey != d.pubkey);
     list.push(d.clone());
     save_devices(dir, &list)?;
@@ -180,13 +202,16 @@ pub fn remove_device(dir: &Path, name: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// Record a connection from the device with this key.
-pub fn touch_device(dir: &Path, pubkey: &[u8], now: i64) -> Result<()> {
+/// Record a connection from the device with this key and its handshake stamp (kept if newer).
+pub fn touch_device(dir: &Path, pubkey: &[u8], now: i64, stamp: crate::noise::Stamp) -> Result<()> {
     let key = B64.encode(pubkey);
     let _lock = lock(dir)?;
     let mut list = devices(dir)?;
     if let Some(d) = list.iter_mut().find(|d| d.pubkey == key) {
         d.last_seen = Some(now);
+        if d.last_hs.as_deref().and_then(stamp_from_hex).is_none_or(|old| stamp > old) {
+            d.last_hs = Some(stamp_hex(&stamp));
+        }
         save_devices(dir, &list)?;
     }
     Ok(())
@@ -257,8 +282,13 @@ mod tests {
         assert_eq!(name("phone", 2), "phone", "same key, new name");
         let names: Vec<_> = devices(d.path()).unwrap().into_iter().map(|x| x.name).collect();
         assert_eq!(names, ["pixel 2", "pixel 3", "pixel", "phone"]);
-        touch_device(d.path(), &[3; 32], 20).unwrap();
-        assert_eq!(devices(d.path()).unwrap()[0].last_seen, Some(20));
+        touch_device(d.path(), &[3; 32], 20, [5; 12]).unwrap();
+        touch_device(d.path(), &[3; 32], 21, [4; 12]).unwrap();
+        let first = &devices(d.path()).unwrap()[0];
+        assert_eq!((first.last_seen, first.last_hs.as_deref()), (Some(21), Some("050505050505050505050505")), "the stamp only moves forward");
+        assert_eq!(stamp_from_hex(first.last_hs.as_ref().unwrap()), Some([5; 12]));
+        add_device(d.path(), "pixel", &[3; 32], 22).unwrap();
+        assert_eq!(devices(d.path()).unwrap().last().unwrap().last_hs.as_deref(), Some("050505050505050505050505"), "a re-pair keeps it");
         assert!(remove_device(d.path(), "pixel 2").unwrap());
         assert!(!remove_device(d.path(), "pixel 2").unwrap());
         assert_eq!(name("a/b", 5), "a-b");
@@ -305,7 +335,7 @@ mod tests {
         let dir = d.path().to_path_buf();
         add_device(&dir, "pixel", &[1; 32], 1).unwrap();
         let held = lock(&dir).unwrap();
-        let touch = std::thread::spawn({ let dir = dir.clone(); move || touch_device(&dir, &[1; 32], 2) });
+        let touch = std::thread::spawn({ let dir = dir.clone(); move || touch_device(&dir, &[1; 32], 2, [0; 12]) });
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(!touch.is_finished(), "touch waits for the lock");
         let mut list = devices(&dir).unwrap();
@@ -326,7 +356,7 @@ mod tests {
             assert!(devices(&dir).unwrap().is_empty());
             add_device(&dir, "pixel", &[1; 32], i).unwrap();
         } });
-        let toucher = std::thread::spawn({ let dir = dir.clone(); move || for i in 0..300 { touch_device(&dir, &[1; 32], i).unwrap() } });
+        let toucher = std::thread::spawn({ let dir = dir.clone(); move || for i in 0..300 { touch_device(&dir, &[1; 32], i, [0; 12]).unwrap() } });
         churn.join().unwrap();
         toucher.join().unwrap();
         let list = devices(&dir).unwrap();

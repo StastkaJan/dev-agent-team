@@ -3,7 +3,7 @@ pub mod dispatch;
 pub mod store;
 
 use crate::msg::{Msg, PairedReply};
-use crate::noise::{self, fingerprint, Accepted, Keypair, Link, Secure};
+use crate::noise::{self, fingerprint, Accepted, Keypair, Link, Secure, Stamp};
 use crate::wire::Frame;
 use crate::ws::{self, WsLink};
 use anyhow::{anyhow, bail, Context, Result};
@@ -120,6 +120,11 @@ impl Server {
             log(&self.dir, &format!("devices.json: {e:#}"));
             HashSet::new()
         }));
+        let stamps = store::devices(&self.dir)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|d| Some((B64.decode(d.pubkey).ok()?, store::stamp_from_hex(d.last_hs.as_deref()?)?)))
+            .collect();
         let ctx = Arc::new(Ctx {
             host: self.host,
             dir: self.dir,
@@ -130,6 +135,8 @@ impl Server {
             events: broadcast::channel(64).0,
             handshakes: Arc::new(Semaphore::new(MAX_HANDSHAKES)),
             per_ip: Arc::default(),
+            stamps: std::sync::Mutex::new(stamps),
+            generations: std::sync::Mutex::default(),
             refusals: std::sync::Mutex::new(Refusals::new(Instant::now())),
         });
         let mut tasks = JoinSet::new();
@@ -162,6 +169,10 @@ struct Ctx {
     handshakes: Arc<Semaphore>,
     /// Handshakes in progress per peer IP.
     per_ip: Arc<std::sync::Mutex<HashMap<IpAddr, usize>>>,
+    /// Newest accepted handshake stamp per device key (persisted as `last_hs`).
+    stamps: std::sync::Mutex<HashMap<Vec<u8>, Stamp>>,
+    /// Bumped per device key by each new connection; an older one sees it and leaves.
+    generations: std::sync::Mutex<HashMap<Vec<u8>, watch::Sender<u64>>>,
     refusals: std::sync::Mutex<Refusals>,
 }
 
@@ -185,6 +196,31 @@ impl Drop for Gate {
 }
 
 impl Ctx {
+    /// Admit a known device whose stamp is newer than the last accepted one, and record it.
+    /// A phone whose clock went backwards is refused until its clock passes the stored stamp;
+    /// that's the price of refusing replayed handshakes without a round trip.
+    fn check(&self, key: &[u8], stamp: &Stamp) -> Result<(), &'static str> {
+        if !self.allowed.borrow().contains(key) {
+            return Err("unknown device");
+        }
+        let mut m = self.stamps.lock().expect("stamps lock");
+        if m.get(key).is_some_and(|last| stamp <= last) {
+            return Err("replayed handshake");
+        }
+        m.insert(key.to_vec(), *stamp);
+        Ok(())
+    }
+
+    /// Make this the device's current connection: (receiver, its generation).
+    fn take_over(&self, key: &[u8]) -> (watch::Receiver<u64>, u64) {
+        let mut m = self.generations.lock().expect("generations lock");
+        let tx = m.entry(key.to_vec()).or_insert_with(|| watch::channel(0).0);
+        tx.send_modify(|g| *g += 1);
+        let mut rx = tx.subscribe();
+        let mine = *rx.borrow_and_update();
+        (rx, mine)
+    }
+
     /// A handshake slot for `ip`, or None when the global or the per-IP cap is reached.
     fn admit(&self, ip: IpAddr) -> Option<Gate> {
         let mut m = self.per_ip.lock().expect("per-ip lock");
@@ -361,7 +397,7 @@ async fn connection(ctx: Arc<Ctx>, stream: TcpStream, peer: SocketAddr, gate: Ga
         noise::accept(
             WsLink::new(ws),
             &ctx.key,
-            |k| ctx.allowed.borrow().contains(k),
+            |k, stamp| ctx.check(k, stamp),
             // Only reads the pending secret: the pairing is consumed after it succeeds.
             || {
                 let s = store::pending_secret(&dir, dat_api::now());
@@ -384,9 +420,9 @@ async fn connection(ctx: Arc<Ctx>, stream: TcpStream, peer: SocketAddr, gate: Ga
             let secret = used_secret.lock().expect("secret lock").take();
             (pairing(&ctx, s, secret).await, fp)
         }
-        Accepted::Device(s) => {
+        Accepted::Device(s, stamp) => {
             let fp = fingerprint(s.remote_key());
-            (device(&ctx, s).await, fp)
+            (device(&ctx, s, stamp).await, fp)
         }
     };
     if let Err(e) = res {
@@ -408,13 +444,15 @@ async fn pairing(ctx: &Ctx, mut s: Conn, secret: Option<[u8; 32]>) -> Result<()>
     send(&mut s, &reply, ctx.tuning.write_timeout).await
 }
 
-async fn device(ctx: &Ctx, mut s: Conn) -> Result<()> {
+async fn device(ctx: &Ctx, mut s: Conn, stamp: Stamp) -> Result<()> {
     let key = s.remote_key().to_vec();
     let fp = fingerprint(&key);
     let wt = ctx.tuning.write_timeout;
+    // Newest wins: a phone that reconnects replaces its old (maybe half-dead) connection.
+    let (mut generation, mine) = ctx.take_over(&key);
     {
         let (dir, key) = (ctx.dir.clone(), key.clone());
-        blocking(move || store::touch_device(&dir, &key, dat_api::now())).await?;
+        blocking(move || store::touch_device(&dir, &key, dat_api::now(), stamp)).await?;
     }
     let mut allowed = ctx.allowed.clone();
     let mut events = ctx.events.subscribe();
@@ -437,6 +475,12 @@ async fn device(ctx: &Ctx, mut s: Conn) -> Result<()> {
                 if revoked(&mut allowed) {
                     log(&ctx.dir, &format!("revoked {fp}: closed"));
                     return Ok(());
+                }
+                continue;
+            }
+            _ = generation.changed() => {
+                if *generation.borrow_and_update() != mine {
+                    bail!("replaced by a newer connection");
                 }
                 continue;
             }
