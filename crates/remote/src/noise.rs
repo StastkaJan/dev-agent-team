@@ -113,6 +113,10 @@ pub trait Link: Send {
     fn send(&mut self, msg: Vec<u8>) -> impl std::future::Future<Output = Result<()>> + Send;
     /// None: the peer closed.
     fn recv(&mut self) -> impl std::future::Future<Output = Result<Option<Vec<u8>>>> + Send;
+    /// Best effort: tell the peer why it is being turned away before the link is dropped.
+    fn refuse(&mut self, _reason: &str) -> impl std::future::Future<Output = ()> + Send {
+        async {}
+    }
 }
 
 /// An encrypted, framed channel over a `Link`.
@@ -261,6 +265,7 @@ pub async fn accept<L: Link>(
             let mut hs = builder(IK, me)?.build_responder().map_err(se)?;
             read_hs(&mut hs, m1)?;
             if !hs.get_remote_static().is_some_and(&known) {
+                link.refuse("unknown device").await;
                 bail!("unknown device");
             }
             link.send(write_hs(&mut hs, None)?).await?;

@@ -3,8 +3,9 @@ use crate::noise::Link;
 use crate::wire::MAX_NOISE;
 use anyhow::{bail, Result};
 use futures_util::{SinkExt, StreamExt};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
 use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Error as WsError, Message};
 
 /// A WebSocket carrying one Noise message per binary message.
@@ -12,6 +13,9 @@ pub struct WsLink<S> {
     inner: tokio_tungstenite::WebSocketStream<S>,
     heard: Instant,
 }
+
+/// Close code of a refused (unpaired) device; the reason is "unknown device".
+pub const CLOSE_UNKNOWN_DEVICE: u16 = 4401;
 
 /// Caps for both sides: one Noise message plus the handshake mode byte.
 pub fn config() -> WebSocketConfig {
@@ -43,6 +47,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Link for WsLink<S> {
         Ok(())
     }
 
+    /// A Close frame with the refusal code, bounded in time.
+    async fn refuse(&mut self, reason: &str) {
+        let frame = CloseFrame { code: CloseCode::Library(CLOSE_UNKNOWN_DEVICE), reason: reason.to_string().into() };
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.inner.send(Message::Close(Some(frame)))).await;
+    }
+
     /// Binary only; Ping/Pong are activity, not data; Close or end of stream → None.
     async fn recv(&mut self) -> Result<Option<Vec<u8>>> {
         loop {
@@ -51,6 +61,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Link for WsLink<S> {
                 self.heard = Instant::now();
             }
             match next {
+                Some(Ok(Message::Close(Some(f)))) if f.code == CloseCode::Library(CLOSE_UNKNOWN_DEVICE) => {
+                    bail!("unknown device")
+                }
                 None | Some(Ok(Message::Close(_))) => return Ok(None),
                 Some(Err(WsError::ConnectionClosed | WsError::AlreadyClosed)) => return Ok(None),
                 Some(Err(e)) => return Err(e.into()),

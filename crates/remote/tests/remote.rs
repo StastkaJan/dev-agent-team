@@ -199,12 +199,93 @@ async fn remote_comes_back_after_the_host_restarts() {
 }
 
 #[tokio::test]
-async fn an_unpaired_phone_is_refused_not_just_reconnecting() {
+async fn an_unpaired_phone_is_refused_with_an_explicit_close() {
+    use dat_remote::remote::{Remote, Status};
     let t = TestHost::new();
     let (addr, key) = start(&t).await;
-    let r = dat_remote::remote::Remote::start(addr, Keypair::generate(), key);
+    let err = Client::connect(&addr, &Keypair::generate(), &key).await.err().unwrap();
+    assert!(format!("{err:#}").contains("unknown device"), "{err:#}");
+    let r = Remote::start(addr, Keypair::generate(), key);
     let mut st = r.status();
-    let got = tokio::time::timeout(Duration::from_secs(5), st.wait_for(|s| matches!(s, dat_remote::remote::Status::Refused(_)))).await.map(|r| r.map(|_| ()));
-    assert!(got.is_ok(), "status never became Refused");
+    tokio::time::timeout(Duration::from_secs(5), st.wait_for(|s| *s == Status::Refused("unknown device".into()))).await.unwrap().unwrap();
+    r.stop();
+}
+
+#[tokio::test]
+async fn a_host_that_hangs_up_is_reconnecting_not_refused() {
+    use dat_remote::remote::{Remote, Status};
+    // Accepts TCP and drops it at once: the link is lost, the device is not refused.
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        loop {
+            let _ = l.accept().await;
+        }
+    });
+    let r = Remote::start(addr, Keypair::generate(), vec![7; 32]);
+    let mut st = r.status();
+    tokio::time::timeout(Duration::from_secs(5), st.wait_for(|s| matches!(s, Status::Reconnecting { .. }))).await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(matches!(*st.borrow(), Status::Reconnecting { .. }), "{:?}", *st.borrow());
+    r.stop();
+}
+
+#[tokio::test]
+async fn status_read_after_connecting_is_connected() {
+    use dat_remote::remote::{Remote, Status};
+    let t = TestHost::new();
+    let (addr, key) = start(&t).await;
+    let phone = Keypair::generate();
+    pair(&code(&t, &addr, &key), &phone, "pixel").await.unwrap();
+    let r = Remote::start(addr, phone, key);
+    // Nobody subscribed while it connected.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(*r.status().borrow(), Status::Connected);
+    r.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kick_at_the_moment_of_the_drop_is_not_lost() {
+    use dat_remote::remote::{Backoff, Remote, Status};
+    let t = TestHost::new();
+    let (addr, key) = start(&t).await;
+    let phone = Keypair::generate();
+    pair(&code(&t, &addr, &key), &phone, "pixel").await.unwrap();
+    // A forwarder in front of the host whose connections we can cut while the host stays up.
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front = l.local_addr().unwrap().to_string();
+    let cuts = Arc::new(std::sync::Mutex::new(Vec::<tokio::task::AbortHandle>::new()));
+    tokio::spawn({
+        let cuts = cuts.clone();
+        async move {
+            loop {
+                let Ok((mut a, _)) = l.accept().await else { return };
+                let addr = addr.clone();
+                let h = tokio::spawn(async move {
+                    if let Ok(mut b) = TcpStream::connect(addr).await {
+                        let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
+                    }
+                });
+                cuts.lock().unwrap().push(h.abort_handle());
+            }
+        }
+    });
+    let long = Duration::from_secs(30);
+    let r = Arc::new(Remote::start_with(front, phone, key, Backoff { first: long, max: long }));
+    let mut st = r.status();
+    tokio::time::timeout(Duration::from_secs(5), st.wait_for(|s| *s == Status::Connected)).await.unwrap().unwrap();
+    // Kick the instant the status flips to Reconnecting.
+    let kicker = tokio::spawn({
+        let (r, mut st) = (r.clone(), r.status());
+        async move {
+            st.wait_for(|s| matches!(s, Status::Reconnecting { .. })).await.unwrap();
+            r.kick();
+        }
+    });
+    for h in cuts.lock().unwrap().drain(..) {
+        h.abort();
+    }
+    kicker.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), st.wait_for(|s| *s == Status::Connected)).await.unwrap().unwrap();
     r.stop();
 }

@@ -4,10 +4,23 @@ use crate::noise::Keypair;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{broadcast, watch, Notify};
+use tokio::sync::{broadcast, watch};
 
-const MIN_BACKOFF: Duration = Duration::from_secs(1);
-const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// How long to wait between connection attempts: `first`, doubling, up to `max`.
+#[derive(Debug, Clone, Copy)]
+pub struct Backoff {
+    pub first: Duration,
+    pub max: Duration,
+}
+
+impl Default for Backoff {
+    fn default() -> Backoff {
+        Backoff { first: Duration::from_secs(1), max: Duration::from_secs(30) }
+    }
+}
+
+/// How long the last events of a closed link may still be forwarded.
+const DRAIN: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Status {
@@ -22,7 +35,8 @@ struct Inner {
     client: Mutex<Option<Arc<Client>>>,
     status: watch::Sender<Status>,
     events: broadcast::Sender<(String, Value)>,
-    kick: Notify,
+    /// Bumped by `kick`.
+    kick: watch::Sender<u64>,
     stop: watch::Sender<bool>,
 }
 
@@ -34,14 +48,19 @@ impl Remote {
     /// Keeps a connection to the host: backoff 1 s, doubling, max 30 s. A handshake refusal
     /// (unknown device) is `Refused` and keeps retrying at the max interval.
     pub fn start(addr: String, me: Keypair, host: Vec<u8>) -> Remote {
+        Remote::start_with(addr, me, host, Backoff::default())
+    }
+
+    /// `start` with a custom backoff.
+    pub fn start_with(addr: String, me: Keypair, host: Vec<u8>, backoff: Backoff) -> Remote {
         let inner = Arc::new(Inner {
             client: Mutex::new(None),
             status: watch::channel(Status::Connecting).0,
             events: broadcast::channel(64).0,
-            kick: Notify::new(),
+            kick: watch::channel(0).0,
             stop: watch::channel(false).0,
         });
-        tokio::spawn(supervise(inner.clone(), addr, me, host));
+        tokio::spawn(supervise(inner.clone(), addr, me, host, backoff));
         Remote { inner }
     }
 
@@ -65,12 +84,12 @@ impl Remote {
 
     /// Reconnect now instead of waiting out the backoff (app resumed, network changed).
     pub fn kick(&self) {
-        self.inner.kick.notify_waiters();
+        self.inner.kick.send_modify(|n| *n += 1);
     }
 
     /// Ends the supervisor and drops the current connection.
     pub fn stop(&self) {
-        let _ = self.inner.stop.send(true);
+        self.inner.stop.send_replace(true);
     }
 }
 
@@ -80,20 +99,23 @@ impl Drop for Remote {
     }
 }
 
-/// A refusal shows as "unknown device", or as the host dropping the link during the handshake
-/// (a reset without close, or a clean close).
+/// The host answers an unpaired device with an explicit close; anything else is just a lost link.
 fn refused(e: &anyhow::Error) -> bool {
-    let m = format!("{e:#}");
-    m.contains("unknown device") || m.contains("closed during handshake") || m.contains("reset without closing handshake")
+    format!("{e:#}").contains("unknown device")
 }
 
-async fn supervise(inner: Arc<Inner>, addr: String, me: Keypair, host: Vec<u8>) {
+async fn supervise(inner: Arc<Inner>, addr: String, me: Keypair, host: Vec<u8>, backoff: Backoff) {
     let mut stop = inner.stop.subscribe();
+    let mut kick = inner.kick.subscribe();
     // Failed attempts in a row since the last live connection.
     let mut attempt: u32 = 0;
     loop {
+        // A kick from before this attempt is already served by it.
+        kick.borrow_and_update();
         let result = tokio::select! {
             _ = stop.wait_for(|s| *s) => break,
+            // Kicked while connecting: start over at once.
+            _ = kick.changed() => continue,
             r = Client::connect(&addr, &me, &host) => r,
         };
         let delay = match result {
@@ -101,7 +123,7 @@ async fn supervise(inner: Arc<Inner>, addr: String, me: Keypair, host: Vec<u8>) 
                 let client = Arc::new(client);
                 let mut rx = client.events();
                 let events = inner.events.clone();
-                let fwd = tokio::spawn(async move {
+                let mut fwd = tokio::spawn(async move {
                     loop {
                         match rx.recv().await {
                             Ok(ev) => {
@@ -113,40 +135,62 @@ async fn supervise(inner: Arc<Inner>, addr: String, me: Keypair, host: Vec<u8>) 
                     }
                 });
                 *inner.client.lock().expect("client lock") = Some(client.clone());
-                let _ = inner.status.send(Status::Connected);
+                inner.status.send_replace(Status::Connected);
                 let stopped = tokio::select! {
                     _ = client.closed() => false,
                     _ = stop.wait_for(|s| *s) => true,
                 };
                 *inner.client.lock().expect("client lock") = None;
-                fwd.abort();
+                // Let the forwarder deliver what is already queued, then end on Closed.
+                drop(client);
+                if tokio::time::timeout(DRAIN, &mut fwd).await.is_err() {
+                    fwd.abort();
+                }
                 if stopped {
                     break;
                 }
+                // Kicks while connected do nothing: forget them before announcing the retry.
+                kick.borrow_and_update();
                 attempt = 1;
-                let _ = inner.status.send(Status::Reconnecting { attempt });
-                MIN_BACKOFF
+                inner.status.send_replace(Status::Reconnecting { attempt });
+                backoff.first
             }
             Err(e) if refused(&e) => {
                 attempt += 1;
-                let _ = inner.status.send(Status::Refused(format!("{e:#}")));
-                MAX_BACKOFF
+                inner.status.send_replace(Status::Refused("unknown device".into()));
+                backoff.max
             }
             Err(_) => {
                 attempt += 1;
-                let _ = inner.status.send(Status::Reconnecting { attempt });
-                MIN_BACKOFF.saturating_mul(1 << (attempt - 1).min(5)).min(MAX_BACKOFF)
+                inner.status.send_replace(Status::Reconnecting { attempt });
+                backoff.first.saturating_mul(1 << (attempt - 1).min(16)).min(backoff.max)
             }
         };
-        // Armed before sleeping so a kick between the status change and the wait is not lost.
-        let kicked = inner.kick.notified();
-        tokio::pin!(kicked);
-        kicked.as_mut().enable();
         tokio::select! {
             _ = stop.wait_for(|s| *s) => break,
-            _ = &mut kicked => {}
+            _ = kick.changed() => {}
             _ = tokio::time::sleep(delay) => {}
         }
     }
     *inner.client.lock().expect("client lock") = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stop_before_the_supervisor_runs_still_ends_it() {
+        // Nothing listens on port 1, so the supervisor only ever fails to connect.
+        let r = Remote::start("127.0.0.1:1".into(), Keypair::generate(), vec![0; 32]);
+        let inner = Arc::downgrade(&r.inner);
+        drop(r);
+        let gone = tokio::time::timeout(Duration::from_secs(2), async {
+            while inner.upgrade().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(gone.is_ok(), "the supervisor outlived its Remote");
+    }
 }
