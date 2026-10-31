@@ -16,7 +16,14 @@ tokio = { workspace = true }
 dat-api = { path = "../api", optional = true }
 snow = { workspace = true }
 getrandom = { workspace = true }
+tokio-tungstenite = "0.30.0"
+futures-util = "0.3.34"
 
 [dev-dependencies]
 dat-api = { path = "../api", features = ["testing"] }
 tempfile.workspace = true
+tokio-tungstenite = "0.30.0"
+
+[[test]]
+name = "remote"
+required-features = ["server"]

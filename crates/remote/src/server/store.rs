@@ -24,12 +24,29 @@ struct Pending {
     exp: i64,
 }
 
+/// Create `dir` (and missing parents) 0700.
+pub fn ensure_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    Ok(())
+}
+
+/// Exclusive cross-process lock on dir/store.lock; released when the file drops.
+/// Every store mutation holds it, so read-modify-write can't lose another process's change.
+pub(crate) fn lock(dir: &Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    ensure_dir(dir)?;
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(dir.join("store.lock"))?;
+    f.lock()?;
+    Ok(f)
+}
+
 /// Atomic write: unique temp file (0600) then rename.
-fn write_atomic(path: &Path, body: &[u8]) -> Result<()> {
+pub fn write_atomic(path: &Path, body: &[u8]) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        ensure_dir(dir)?;
     }
     let suffix: String = random32()[..8].iter().map(|b| format!("{b:02x}")).collect();
     let tmp = path.with_extension(format!("{}.{suffix}.tmp", std::process::id()));
@@ -70,6 +87,7 @@ pub fn add_device(dir: &Path, name: &str, pubkey: &[u8], now: i64) -> Result<Dev
         bail!("invalid device name");
     }
     let d = Device { name: name.into(), pubkey: B64.encode(pubkey), paired_at: now, last_seen: None };
+    let _lock = lock(dir)?;
     let mut list = devices(dir)?;
     list.retain(|x| x.name != d.name && x.pubkey != d.pubkey);
     list.push(d.clone());
@@ -79,6 +97,7 @@ pub fn add_device(dir: &Path, name: &str, pubkey: &[u8], now: i64) -> Result<Dev
 
 /// Unpair by name; false if unknown.
 pub fn remove_device(dir: &Path, name: &str) -> Result<bool> {
+    let _lock = lock(dir)?;
     let mut list = devices(dir)?;
     let n = list.len();
     list.retain(|x| x.name != name);
@@ -92,6 +111,7 @@ pub fn remove_device(dir: &Path, name: &str) -> Result<bool> {
 /// Record a connection from the device with this key.
 pub fn touch_device(dir: &Path, pubkey: &[u8], now: i64) -> Result<()> {
     let key = B64.encode(pubkey);
+    let _lock = lock(dir)?;
     let mut list = devices(dir)?;
     if let Some(d) = list.iter_mut().find(|d| d.pubkey == key) {
         d.last_seen = Some(now);
@@ -109,6 +129,7 @@ pub fn open_pairing(dir: &Path, addr: &str, host_pubkey: &[u8], now: i64, ttl_se
         exp: now + ttl_secs,
     };
     let p = Pending { secret: code.secret.clone(), exp: code.exp };
+    let _lock = lock(dir)?;
     write_atomic(&dir.join("pairing.json"), &serde_json::to_vec(&p)?)?;
     Ok(code)
 }
@@ -124,6 +145,7 @@ pub fn pending_secret(dir: &Path, now: i64) -> Option<[u8; 32]> {
 
 /// Drop the pending pairing (single use, or cancelled).
 pub fn close_pairing(dir: &Path) {
+    let _lock = lock(dir);
     let _ = std::fs::remove_file(dir.join("pairing.json"));
 }
 
@@ -164,6 +186,50 @@ mod tests {
     }
 
     #[test]
+    fn a_touch_waiting_on_the_lock_does_not_bring_a_removed_device_back() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().to_path_buf();
+        add_device(&dir, "pixel", &[1; 32], 1).unwrap();
+        let held = lock(&dir).unwrap();
+        let touch = std::thread::spawn({ let dir = dir.clone(); move || touch_device(&dir, &[1; 32], 2) });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!touch.is_finished(), "touch waits for the lock");
+        let mut list = devices(&dir).unwrap();
+        list.retain(|x| x.name != "pixel");
+        save_devices(&dir, &list).unwrap();
+        drop(held);
+        touch.join().unwrap().unwrap();
+        assert!(devices(&dir).unwrap().is_empty(), "removed stays removed");
+    }
+
+    #[test]
+    fn concurrent_remove_add_and_touch_keep_the_file_consistent() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().to_path_buf();
+        add_device(&dir, "pixel", &[1; 32], 1).unwrap();
+        let churn = std::thread::spawn({ let dir = dir.clone(); move || for i in 0..100 {
+            assert!(remove_device(&dir, "pixel").unwrap());
+            assert!(devices(&dir).unwrap().is_empty());
+            add_device(&dir, "pixel", &[1; 32], i).unwrap();
+        } });
+        let toucher = std::thread::spawn({ let dir = dir.clone(); move || for i in 0..300 { touch_device(&dir, &[1; 32], i).unwrap() } });
+        churn.join().unwrap();
+        toucher.join().unwrap();
+        let list = devices(&dir).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "pixel");
+    }
+
+    #[test]
+    fn the_remote_dir_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("data/remote");
+        add_device(&dir, "pixel", &[1; 32], 1).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+
+    #[test]
     fn files_are_private_and_leave_no_temp() {
         use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
@@ -173,6 +239,8 @@ mod tests {
             let m = std::fs::metadata(d.path().join(f)).unwrap().permissions().mode();
             assert_eq!(m & 0o777, 0o600, "{f}");
         }
-        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 2);
+        let names: Vec<_> = std::fs::read_dir(d.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert!(names.iter().all(|n| !n.to_string_lossy().ends_with(".tmp")), "{names:?}");
+        assert_eq!(names.len(), 3, "devices, pairing, store.lock: {names:?}");
     }
 }
