@@ -801,6 +801,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "dat-api"
+version = "0.1.0"
+dependencies = [
+ "dat-core",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "dat-app"
 version = "0.1.0"
 dependencies = [
