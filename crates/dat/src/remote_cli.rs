@@ -20,8 +20,13 @@ pub async fn serve(root: &Path, listen: &[String]) -> Result<()> {
     server.run().await
 }
 
+/// Waits for the network at boot (the listen address may not exist yet) and keeps retrying.
 pub fn systemd_unit(dat: &str, root: &str) -> String {
-    format!("[Unit]\nDescription=dat remote server for {root}\n\n[Service]\nExecStart={dat} --root {root} remote serve\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n")
+    format!(
+        "[Unit]\nDescription=dat remote server for {root}\nAfter=network-online.target\nWants=network-online.target\nStartLimitIntervalSec=0\n\n\
+         [Service]\nExecStart={dat} --root {root} remote serve\nRestart=on-failure\nRestartSec=5\n\n\
+         [Install]\nWantedBy=default.target\n"
+    )
 }
 
 /// A path a unit's `ExecStart` takes verbatim: no whitespace, `%`, quotes, `$` or backslash.
@@ -137,6 +142,12 @@ mod tests {
         let u = systemd_unit("/usr/bin/dat", "/home/u/dat");
         assert!(u.contains("ExecStart=/usr/bin/dat --root /home/u/dat remote serve\n"), "{u}");
         assert!(u.contains("WantedBy=default.target"));
+        // Waits for the network at boot and never gives up restarting.
+        let unit = u.split("[Service]").next().unwrap();
+        for l in ["After=network-online.target\n", "Wants=network-online.target\n", "StartLimitIntervalSec=0\n"] {
+            assert!(unit.contains(l), "{l} in [Unit]: {u}");
+        }
+        assert!(u.split("[Service]").nth(1).unwrap().contains("RestartSec=5\n"), "{u}");
     }
 
     #[test]
