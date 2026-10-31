@@ -385,3 +385,24 @@ async fn a_kick_probes_a_blackholed_link_and_reconnects() {
     assert_eq!(r.call("inbox", json!({})).await.unwrap(), json!([]));
     r.stop();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_handshakes_from_one_address_cannot_lock_out_the_phone() {
+    use tokio::io::AsyncReadExt;
+    let t = TestHost::new();
+    let (addr, key) = start(&t).await;
+    let phone = Keypair::generate();
+    pair(&code(&t, &addr, &key), &phone, "pixel").await.unwrap();
+    let mut idle = vec![];
+    for _ in 0..8 {
+        idle.push(TcpStream::connect(&addr).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut ninth = TcpStream::connect(&addr).await.unwrap();
+    let mut b = [0u8; 1];
+    let r = tokio::time::timeout(Duration::from_secs(1), ninth.read(&mut b)).await.expect("the 9th is closed at once");
+    assert!(matches!(r, Ok(0) | Err(_)), "{r:?}");
+    drop(idle);
+    let cl = tokio::time::timeout(Duration::from_secs(2), Client::connect(&addr, &phone, &key)).await.expect("connects in time").unwrap();
+    assert_eq!(cl.call("inbox", json!({})).await.unwrap(), json!([]));
+}

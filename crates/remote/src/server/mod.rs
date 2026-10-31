@@ -11,21 +11,23 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use dat_api::Host;
 use futures_util::FutureExt;
 use serde_json::{json, Value};
-use std::collections::HashSet;
-use std::net::SocketAddr;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::sync::{broadcast, mpsc, watch, Semaphore};
+use tokio::sync::{broadcast, mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::{header, HeaderValue, StatusCode};
 
 /// WebSocket upgrade plus Noise handshake (and the pairing request) must finish within this.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Unauthenticated handshakes in progress at once.
+/// Unauthenticated handshakes in progress at once; past this new connections are dropped.
 const MAX_HANDSHAKES: usize = 64;
+/// Unauthenticated handshakes in progress from one IP address.
+const MAX_HANDSHAKES_PER_IP: usize = 8;
 /// Calls one device may have running; past this the host stops reading from it.
 const MAX_INFLIGHT: usize = 32;
 /// "refused" log lines per window; the rest are counted.
@@ -126,12 +128,13 @@ impl Server {
             allowed_tx,
             allowed,
             events: broadcast::channel(64).0,
-            handshakes: Semaphore::new(MAX_HANDSHAKES),
+            handshakes: Arc::new(Semaphore::new(MAX_HANDSHAKES)),
+            per_ip: Arc::default(),
             refusals: std::sync::Mutex::new(Refusals::new(Instant::now())),
         });
         let mut tasks = JoinSet::new();
         // conn_tx stays alive here, so an empty listen list still runs the poll loops.
-        let (conn_tx, mut conn_rx) = mpsc::channel::<(TcpStream, SocketAddr)>(64);
+        let (conn_tx, mut conn_rx) = mpsc::channel::<(TcpStream, SocketAddr, Gate)>(64);
         for l in self.listeners {
             tasks.spawn(accept_loop(ctx.clone(), l, conn_tx.clone()));
         }
@@ -140,7 +143,7 @@ impl Server {
         let mut conns = JoinSet::new();
         loop {
             tokio::select! {
-                Some((stream, peer)) = conn_rx.recv() => { conns.spawn(connection(ctx.clone(), stream, peer)); }
+                Some((stream, peer, gate)) = conn_rx.recv() => { conns.spawn(connection(ctx.clone(), stream, peer, gate)); }
                 Some(_) = conns.join_next() => {}
                 Some(r) = tasks.join_next() => { r.map_err(|e| anyhow!("server task failed: {e}"))?; }
             }
@@ -156,11 +159,44 @@ struct Ctx {
     allowed_tx: watch::Sender<HashSet<Vec<u8>>>,
     allowed: watch::Receiver<HashSet<Vec<u8>>>,
     events: broadcast::Sender<(String, Value)>,
-    handshakes: Semaphore,
+    handshakes: Arc<Semaphore>,
+    /// Handshakes in progress per peer IP.
+    per_ip: Arc<std::sync::Mutex<HashMap<IpAddr, usize>>>,
     refusals: std::sync::Mutex<Refusals>,
 }
 
+/// A slot for one unauthenticated handshake; freed when dropped.
+struct Gate {
+    _permit: OwnedSemaphorePermit,
+    ip: IpAddr,
+    per_ip: Arc<std::sync::Mutex<HashMap<IpAddr, usize>>>,
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        let mut m = self.per_ip.lock().expect("per-ip lock");
+        if let Some(n) = m.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.ip);
+            }
+        }
+    }
+}
+
 impl Ctx {
+    /// A handshake slot for `ip`, or None when the global or the per-IP cap is reached.
+    fn admit(&self, ip: IpAddr) -> Option<Gate> {
+        let mut m = self.per_ip.lock().expect("per-ip lock");
+        let n = m.entry(ip).or_insert(0);
+        if *n >= MAX_HANDSHAKES_PER_IP {
+            return None;
+        }
+        let permit = self.handshakes.clone().try_acquire_owned().ok()?;
+        *n += 1;
+        Some(Gate { _permit: permit, ip, per_ip: self.per_ip.clone() })
+    }
+
     /// Reload devices.json into the allowed set.
     fn refresh(&self) {
         match load_allowed(&self.dir) {
@@ -233,17 +269,27 @@ fn log(dir: &Path, line: &str) {
     }
 }
 
-async fn accept_loop(ctx: Arc<Ctx>, l: TcpListener, tx: mpsc::Sender<(TcpStream, SocketAddr)>) {
+/// Drops a connection at once when no handshake slot is free, so idle peers can't queue up
+/// file descriptors. Accept errors (EMFILE…) back off 100 ms, doubling to 1 s while they repeat.
+async fn accept_loop(ctx: Arc<Ctx>, l: TcpListener, tx: mpsc::Sender<(TcpStream, SocketAddr, Gate)>) {
+    let mut pause = Duration::ZERO;
     loop {
         match l.accept().await {
-            Ok(c) => {
-                if tx.send(c).await.is_err() {
+            Ok((stream, peer)) => {
+                pause = Duration::ZERO;
+                let Some(gate) = ctx.admit(peer.ip()) else {
+                    drop(stream);
+                    ctx.refused(Some(format!("refused {peer}: too many handshakes")));
+                    continue;
+                };
+                if tx.send((stream, peer, gate)).await.is_err() {
                     return;
                 }
             }
             Err(e) => {
-                log(&ctx.dir, &format!("accept: {e}"));
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                ctx.refused(Some(format!("accept: {e}")));
+                pause = (pause * 2).clamp(Duration::from_millis(100), Duration::from_secs(1));
+                tokio::time::sleep(pause).await;
             }
         }
     }
@@ -306,11 +352,10 @@ async fn send<L: Link>(s: &mut Secure<L>, m: &Msg, within: Duration) -> Result<(
 
 type Conn = Secure<WsLink<TcpStream>>;
 
-async fn connection(ctx: Arc<Ctx>, stream: TcpStream, peer: SocketAddr) {
+/// `gate` is held through the upgrade and the handshake only.
+async fn connection(ctx: Arc<Ctx>, stream: TcpStream, peer: SocketAddr, gate: Gate) {
     let used_secret = std::sync::Mutex::new(None);
     let accepted = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-        // Held through the upgrade and the handshake only.
-        let _permit = ctx.handshakes.acquire().await?;
         let ws = tokio_tungstenite::accept_hdr_async_with_config(stream, check_path, Some(ws::config())).await?;
         let dir = ctx.dir.clone();
         noise::accept(
@@ -328,6 +373,7 @@ async fn connection(ctx: Arc<Ctx>, stream: TcpStream, peer: SocketAddr) {
     })
     .await
     .unwrap_or_else(|_| Err(anyhow!("handshake timed out")));
+    drop(gate);
     let s = match accepted {
         Ok(a) => a,
         Err(e) => return ctx.refused(Some(format!("refused {peer}: {e:#}"))),
