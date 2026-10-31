@@ -42,15 +42,21 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-fn leading_num(p: Option<&str>) -> u32 {
-    p.and_then(|p| {
-        p.chars()
-            .take_while(char::is_ascii_digit)
-            .collect::<String>()
-            .parse()
-            .ok()
-    })
-    .unwrap_or(0)
+/// (major, minor) from `tmux -V` output ("tmux 3.4", "tmux 2.9a"). "next-3.5" and "master"
+/// builds count as newest. Anything else gives None.
+pub fn tmux_version(output: &str) -> Option<(u32, u32)> {
+    let ver = output.trim().trim_start_matches("tmux").trim();
+    if ver.starts_with("next-") || ver == "master" {
+        return Some((u32::MAX, 0));
+    }
+    let mut parts = ver.split('.');
+    let major = parts.next().and_then(num_prefix)?;
+    let minor = parts.next().and_then(num_prefix).unwrap_or(0);
+    Some((major, minor))
+}
+
+fn num_prefix(p: &str) -> Option<u32> {
+    p.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok()
 }
 
 impl Tmux {
@@ -79,16 +85,7 @@ impl Tmux {
         if !out.status.success() {
             return false;
         }
-        let text = String::from_utf8_lossy(&out.stdout);
-        let ver = text.trim().trim_start_matches("tmux").trim();
-        // "next-3.4" and "master" builds are recent enough.
-        if ver.starts_with("next-") || ver == "master" {
-            return true;
-        }
-        let mut parts = ver.split('.');
-        let major = leading_num(parts.next());
-        let minor = leading_num(parts.next());
-        (major, minor) >= (2, 9)
+        tmux_version(&String::from_utf8_lossy(&out.stdout)).is_some_and(|v| v >= (2, 9))
     }
 
     fn cmd(&self) -> Command {
@@ -416,6 +413,15 @@ pub(crate) fn stop_test_server(t: &Tmux) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tmux_versions_parse() {
+        assert_eq!(super::tmux_version("tmux 3.4\n"), Some((3, 4)));
+        assert_eq!(super::tmux_version("tmux 2.9a"), Some((2, 9)));
+        assert_eq!(super::tmux_version("tmux 2.8"), Some((2, 8)));
+        assert!(super::tmux_version("tmux next-3.5") >= Some((2, 9)));
+        assert_eq!(super::tmux_version("garbage"), None);
+    }
+
     use super::*;
 
     struct Guard {

@@ -904,14 +904,12 @@ fn tmux_row(version: Option<&str>) -> Value {
         return json!({"name": "tmux", "ok": true, "warn": true,
             "detail": "install tmux for host terminals (desktop and phone)"});
     };
-    let ver = text.trim().trim_start_matches("tmux").trim();
-    let num = |p: Option<&str>| p.and_then(|p| p.chars().take_while(char::is_ascii_digit).collect::<String>().parse::<u32>().ok()).unwrap_or(0);
-    let mut parts = ver.split('.');
-    let recent = ver.starts_with("next-") || ver == "master" || (num(parts.next()), num(parts.next())) >= (2, 9);
-    if recent {
-        json!({"name": "tmux", "ok": true, "detail": format!("tmux {ver}")})
-    } else {
-        json!({"name": "tmux", "ok": false, "detail": format!("tmux {ver} is too old for host terminals: upgrade to 2.9 or newer")})
+    let shown = text.trim().trim_start_matches("tmux").trim();
+    match dat_remote::server::term::tmux_version(text) {
+        None => json!({"name": "tmux", "ok": true, "warn": true, "detail": "could not read the tmux version"}),
+        Some(v) if v >= (2, 9) => json!({"name": "tmux", "ok": true, "detail": format!("tmux {shown}")}),
+        Some(_) => json!({"name": "tmux", "ok": false,
+            "detail": format!("tmux {shown} is too old for host terminals: upgrade to 2.9 or newer")}),
     }
 }
 
@@ -1098,6 +1096,8 @@ fn existing_box_subnets() -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn the_tmux_row_covers_missing_old_and_current() {
         let row = |v| super::tmux_row(v);
@@ -1108,9 +1108,8 @@ mod tests {
         assert_eq!(row(Some("tmux next-3.5"))["ok"], true);
         assert_eq!(row(Some("tmux 2.8"))["ok"], false);
         assert_eq!(row(Some("tmux 2.9a"))["ok"], true);
+        assert_eq!(row(Some("garbage"))["warn"], true);
     }
-
-    use super::*;
 
     fn workers_bundle(local: &str) -> (tempfile::TempDir, Connection) {
         let tmp = tempfile::tempdir().unwrap();

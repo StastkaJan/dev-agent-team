@@ -8,13 +8,26 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Where a host terminal may start: HOME, each repo checkout, and the worktrees folder.
-/// Missing folders drop out when `TermRoots` canonicalizes them.
+/// Missing folders drop out when `TermRoots` canonicalizes them. A folder that is `/` or
+/// above HOME would hand out far more than a repo, so it is ignored with a warning.
 pub fn term_roots(root: &Path, home: Option<PathBuf>, sources: &[PathBuf]) -> TermRoots {
     let worktrees = root.join("data/worktrees");
-    let _ = std::fs::create_dir_all(&worktrees);
+    if let Err(e) = std::fs::create_dir_all(&worktrees) {
+        eprintln!("cannot create {}: {e}", worktrees.display());
+    }
+    let canon_home = home.as_ref().and_then(|h| std::fs::canonicalize(h).ok());
+    let too_broad = |p: &Path| {
+        let Ok(c) = std::fs::canonicalize(p) else { return false };
+        c.parent().is_none() || canon_home.as_ref().is_some_and(|h| h != &c && h.starts_with(&c))
+    };
     let mut c: Vec<PathBuf> = home.into_iter().collect();
-    c.extend(sources.iter().cloned());
-    c.push(worktrees);
+    for p in sources.iter().cloned().chain([worktrees]) {
+        if too_broad(&p) {
+            eprintln!("ignoring terminal root {}: too broad", p.display());
+        } else {
+            c.push(p);
+        }
+    }
     TermRoots::new(c)
 }
 
@@ -32,11 +45,15 @@ pub async fn serve(root: &Path, p: &crate::profile::Profile) -> Result<()> {
     }
     server = server.local_socket(&remote_dir(root).join("local.sock"))?;
     if Tmux::available() {
-        let sources: Vec<PathBuf> = p.repos.values().filter_map(|r| r.source.as_ref()).map(PathBuf::from).collect();
-        let roots = term_roots(root, std::env::var_os("HOME").map(PathBuf::from), &sources);
+        let sources: Vec<PathBuf> = p.repos.values().filter_map(|r| r.source_path()).collect();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        if home.is_none() {
+            println!("HOME is unset: terminals start only in repo checkouts and data/worktrees");
+        }
+        let roots = term_roots(root, home, &sources);
         server = server.terminals(TermConfig { socket: "dat".into(), roots, max: p.remote.max_terminals });
     } else {
-        println!("tmux not found: host terminals are off");
+        println!("tmux is missing or older than 2.9: host terminals are off");
     }
     server.run().await
 }
@@ -108,14 +125,17 @@ pub fn pair(root: &Path, listen: &[String], addr: Option<String>, json: bool) ->
 
 /// The `--json` output: the code, its expiry and the QR code as SVG.
 pub fn pair_json(text: &str, exp: i64) -> serde_json::Value {
-    serde_json::json!({"code": text, "exp": exp, "svg": qr_svg(text)})
+    let mut j = serde_json::json!({"code": text, "exp": exp});
+    if let Some(svg) = qr_svg(text) {
+        j["svg"] = svg.into();
+    }
+    j
 }
 
-/// The text as an SVG QR code (at least 240x240), or empty when it doesn't fit.
-pub fn qr_svg(s: &str) -> String {
-    qrcode::QrCode::new(s)
+/// The text as an SVG QR code (at least 240x240), or None when it doesn't fit.
+pub fn qr_svg(s: &str) -> Option<String> {
+    qrcode::QrCode::new(s).ok()
         .map(|c| c.render::<qrcode::render::svg::Color>().min_dimensions(240, 240).quiet_zone(true).build())
-        .unwrap_or_default()
 }
 
 /// A wildcard host (or no host) is no address a phone can dial.
@@ -204,6 +224,8 @@ mod tests {
         let j = pair_json("dat-pair:v1:abc", 5);
         let svg = j["svg"].as_str().unwrap();
         assert!(svg.starts_with("<?xml") || svg.starts_with("<svg"), "{svg}");
+        assert!(!svg.contains("<script"), "{svg}");
+        assert!(pair_json(&"x".repeat(10_000), 1).get("svg").is_none());
         assert_eq!((j["code"].as_str(), j["exp"].as_i64()), (Some("dat-pair:v1:abc"), Some(5)));
     }
 
@@ -217,6 +239,28 @@ mod tests {
         let canon = |d: &Path| std::fs::canonicalize(d).unwrap().to_string_lossy().into_owned();
         let want = [canon(home.path()), canon(src.path()), canon(&root.path().join("data/worktrees"))];
         assert_eq!(paths, want);
+    }
+
+    #[test]
+    fn term_roots_ignore_folders_that_are_too_broad() {
+        let base = tempfile::tempdir().unwrap();
+        let home = base.path().join("home/u");
+        std::fs::create_dir_all(&home).unwrap();
+        let repo = home.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let up = base.path().join("link-up");
+        std::os::unix::fs::symlink(base.path().join("home"), &up).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let canon = |d: &Path| std::fs::canonicalize(d).unwrap().to_string_lossy().into_owned();
+        let srcs = [PathBuf::from("/"), base.path().join("home"), up, repo.clone()];
+        let paths = term_roots(root.path(), Some(home.clone()), &srcs).paths();
+        let wt = canon(&root.path().join("data/worktrees"));
+        assert_eq!(paths, [canon(&home), canon(&repo), wt.clone()]);
+        // HOME itself as a source is fine (already a root).
+        assert_eq!(term_roots(root.path(), Some(home.clone()), &[home.clone()]).paths().len(), 2);
+        // Without HOME only the sources and worktrees remain, and nothing is judged against HOME.
+        let paths = term_roots(root.path(), None, &[repo.clone(), PathBuf::from("/")]).paths();
+        assert_eq!(paths, [canon(&repo), wt]);
     }
 
     #[test]
