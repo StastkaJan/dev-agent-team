@@ -66,10 +66,27 @@ pub struct Profile {
     /// LAN workers (spec §7.1); only in config/local/<profile>/profile.yaml.
     #[serde(default)]
     pub workers: BTreeMap<String, Worker>,
+    /// Phone access (Android app); only in config/local/<profile>/profile.yaml.
+    #[serde(default)]
+    pub remote: Remote,
     #[serde(skip)]
     pub dir: PathBuf,
     #[serde(skip)]
     pub repos: BTreeMap<String, Repo>,
+}
+
+/// `remote:` in the profile: where `dat remote serve` listens.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Remote {
+    pub listen: Vec<String>,
+    pub max_terminals: usize,
+}
+
+impl Default for Remote {
+    fn default() -> Self {
+        Remote { listen: vec![], max_terminals: 8 }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -640,6 +657,7 @@ pub fn load(root: &Path, name: &str) -> Result<Profile> {
     // Machine names and SSH targets are personal: never in a layer the team shares.
     for (layer, file) in [(&doc, "profiles/default/profile.yaml".to_string()), (&team, format!("profiles/{name}/profile.yaml"))] {
         anyhow::ensure!(layer.get("workers").is_none(), "{file}: workers belong in config/local/{name}/profile.yaml");
+        anyhow::ensure!(layer.get("remote").is_none(), "{file}: remote belongs in config/local/{name}/profile.yaml");
     }
     merge(&mut doc, mine);
     merge(&mut doc, Value::Mapping([("name".into(), name.into())].into_iter().collect()));
@@ -747,6 +765,27 @@ mod tests {
         if let Ok(fish) = run("fish") {
             assert_eq!(String::from_utf8_lossy(&fish.stdout), "/h/w|a'b|c\\d|/h|e|\n", "fish: {}", String::from_utf8_lossy(&fish.stderr));
         }
+    }
+
+    #[test]
+    fn remote_settings_are_personal() {
+        let tmp = tempfile::tempdir().unwrap();
+        test_bundle(tmp.path(), "{}\n", "{}\n");
+        let entry = "remote: {listen: [x]}\n";
+        std::fs::write(tmp.path().join("profiles/t/profile.yaml"), entry).unwrap();
+        let e = load(tmp.path(), "t").unwrap_err().to_string();
+        assert!(e.contains("remote belongs in config/local/t/profile.yaml"), "{e}");
+        std::fs::remove_file(tmp.path().join("profiles/t/profile.yaml")).unwrap();
+        let default = tmp.path().join("profiles/default/profile.yaml");
+        let base = std::fs::read_to_string(&default).unwrap();
+        std::fs::write(&default, format!("{base}{entry}")).unwrap();
+        let e = load(tmp.path(), "t").unwrap_err().to_string();
+        assert!(e.contains("profiles/default/profile.yaml: remote belongs in config/local/t/profile.yaml"), "{e}");
+        std::fs::write(&default, base).unwrap();
+        std::fs::write(tmp.path().join("config/local/t/profile.yaml"), entry).unwrap();
+        let p = load(tmp.path(), "t").unwrap();
+        assert_eq!(p.remote.listen, vec!["x".to_string()]);
+        assert_eq!(p.remote.max_terminals, 8);
     }
 
     #[test]

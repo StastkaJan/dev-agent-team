@@ -507,7 +507,37 @@ the terminal: dat runs it in its own process group, so a password or passphrase 
 it until the timeout. Use non-interactive auth, for example ssh with `-o BatchMode=yes` and a
 key in your agent.
 
-## 9. Troubleshooting
+## 9. Remote (phone) access
+
+The Android app controls this machine over a direct connection: the inbox, runs and
+answers. Nothing goes through a relay and there is no TLS; the app and this machine speak
+Noise, and only phones you paired can connect.
+
+Say where to listen in `config/local/<profile>/profile.yaml` (never in a team layer; dat
+refuses it there). Use an address your phone can reach, such as a Tailscale or LAN IP.
+dat never listens on `0.0.0.0` unless you list it.
+
+```yaml
+remote:
+  listen: ["100.64.0.2:7777"]
+```
+
+| Command | What it does |
+|---|---|
+| `dat remote serve` | serves paired phones on `remote.listen` until stopped |
+| `dat remote serve --systemd` | installs and starts a `dat-remote.service` user unit, then returns (`loginctl enable-linger` keeps it after logout) |
+| `dat remote pair [--addr ip:port] [--json]` | opens a pairing and prints a QR code and text; scan or paste it in the app within 5 minutes, once |
+| `dat remote devices [--json]` | paired phones: name, key fingerprint, paired and last seen |
+| `dat remote devices rm <name>` | revokes a phone |
+
+`pair` uses the first `remote.listen` address unless you pass `--addr`; a wildcard address
+needs `--addr` with the IP the phone really uses. The pairing code holds a one-time secret:
+don't paste it anywhere you don't trust.
+
+A paired phone will get a shell on this machine (terminals arrive with the next release).
+Treat a phone like an SSH key: if one is lost, run `dat remote devices rm <name>` at once.
+
+## 10. Troubleshooting
 
 | Symptom | Fix |
 |---|---|

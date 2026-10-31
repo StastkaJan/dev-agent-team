@@ -5,6 +5,8 @@ edition = "2021"
 
 [dependencies]
 dat-core = { path = "../core" }
+dat-api = { path = "../api" }
+dat-remote = { path = "../remote", features = ["server"] }
 anyhow = { workspace = true }
 base64 = { workspace = true }
 clap = { workspace = true }
@@ -15,3 +17,4 @@ serde_yaml = { workspace = true }
 tokio = { workspace = true }
 tempfile = { workspace = true }
 reqwest = { workspace = true }
+qrcode = { version = "0.14.1", default-features = false }

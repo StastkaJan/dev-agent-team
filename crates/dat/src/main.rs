@@ -11,6 +11,7 @@ mod gates;
 mod git;
 mod pool;
 mod profile;
+mod remote_cli;
 mod review;
 mod tracker;
 mod vcs;
@@ -44,6 +45,11 @@ enum Cmd {
     Stack {
         #[command(subcommand)]
         action: StackCmd,
+    },
+    /// Phone access: serve paired Android phones, pair one, list or revoke them.
+    Remote {
+        #[command(subcommand)]
+        action: RemoteCmd,
     },
     /// LAN workers: this laptop's list, checks, setup and status; the daemon and its pipe on a worker.
     Worker {
@@ -270,6 +276,37 @@ enum WorkerCmd {
     },
 }
 
+#[derive(Subcommand)]
+enum RemoteCmd {
+    /// Serve paired phones (Android app) on profile `remote.listen`.
+    Serve {
+        /// Install and start a systemd user unit instead of serving here.
+        #[arg(long)]
+        systemd: bool,
+    },
+    /// Open a 5-minute pairing and print its QR code and text.
+    Pair {
+        /// The ip:port the phone reaches this machine on (default: the first `remote.listen`).
+        #[arg(long)]
+        addr: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Paired phones; `rm <name>` revokes one.
+    Devices {
+        #[command(subcommand)]
+        action: Option<DevicesCmd>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum DevicesCmd {
+    /// Revoke a paired phone.
+    Rm { name: String },
+}
+
 impl WorkerCmd {
     /// Runs on the worker, with the worker's root: no bundle, no profile, no DB.
     fn on_worker(&self) -> bool {
@@ -346,6 +383,17 @@ async fn main() -> Result<()> {
     if let Cmd::GitCredential { provider, host, action } = &cli.cmd {
         return config::git_credential(&root, provider, host, action);
     }
+    if let Cmd::Remote { action } = &cli.cmd {
+        let p = profile::load(&root, &profile::active_name(&root))?;
+        return match action {
+            RemoteCmd::Serve { systemd: true } => remote_cli::install_unit(&std::env::current_exe()?, &root),
+            RemoteCmd::Serve { systemd: false } => remote_cli::serve(&root, &p.remote.listen).await,
+            RemoteCmd::Pair { addr, json } => remote_cli::pair(&root, &p.remote.listen, addr.clone(), *json),
+            RemoteCmd::Devices { action, json } => {
+                remote_cli::devices(&root, action.as_ref().map(|DevicesCmd::Rm { name }| name.as_str()), *json)
+            }
+        };
+    }
     match &cli.cmd {
         Cmd::PackageNew { id, model } => {
             let package = packages::create(&root, id, model)?;
@@ -360,7 +408,7 @@ async fn main() -> Result<()> {
     }
     let conn = db::open(&root.join("data/state.db"))?;
     match cli.cmd {
-        Cmd::GitCredential { .. } | Cmd::PackageNew { .. } | Cmd::PackageCheck => unreachable!(),
+        Cmd::GitCredential { .. } | Cmd::Remote { .. } | Cmd::PackageNew { .. } | Cmd::PackageCheck => unreachable!(),
         Cmd::Worker { action } => match action {
             WorkerCmd::List { json } => worker::cli::list(&root, json)?,
             WorkerCmd::Add { name, ssh, worker_root, jobs } => worker::cli::add(&root, &conn, &name, &ssh, &worker_root, jobs)?,
