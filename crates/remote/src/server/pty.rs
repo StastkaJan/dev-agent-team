@@ -3,6 +3,7 @@ use anyhow::{anyhow, Result};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -19,7 +20,8 @@ pub enum TermOut {
 
 pub struct Attachment {
     master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    /// Input for the writer thread, so a pty that stops reading never blocks the caller.
+    input: SyncSender<Vec<u8>>,
     child: Box<dyn Child + Send + Sync>,
     queued: Arc<AtomicUsize>,
     _reader: std::thread::JoinHandle<()>,
@@ -52,7 +54,20 @@ impl Attachment {
         let child = pair.slave.spawn_command(cmd)?;
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader()?;
-        let writer = pair.master.take_writer()?;
+        let mut writer = pair.master.take_writer()?;
+        let (input, inbox) = sync_channel::<Vec<u8>>(MAX_QUEUED);
+        std::thread::spawn(move || {
+            // Ends when the Attachment drops its sender or the pty is gone.
+            while let Ok(data) = inbox.recv() {
+                if writer
+                    .write_all(&data)
+                    .and_then(|_| writer.flush())
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
         let queued = Arc::new(AtomicUsize::new(0));
         let q = queued.clone();
         let handle = std::thread::spawn(move || {
@@ -77,17 +92,20 @@ impl Attachment {
         });
         Ok(Attachment {
             master: pair.master,
-            writer,
+            input,
             child,
             queued,
             _reader: handle,
         })
     }
 
-    pub fn write(&mut self, data: &[u8]) -> Result<()> {
-        self.writer.write_all(data)?;
-        self.writer.flush()?;
-        Ok(())
+    /// Queue input for the pty without blocking. Fails when MAX_QUEUED chunks are waiting
+    /// (the caller drops the attachment as lagging) or the writer is gone.
+    pub fn write(&self, data: Vec<u8>) -> Result<(), &'static str> {
+        self.input.try_send(data).map_err(|e| match e {
+            TrySendError::Full(_) => "lagging",
+            TrySendError::Disconnected(_) => "exited",
+        })
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
@@ -116,46 +134,23 @@ impl Drop for Attachment {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server::term::Tmux;
-    use std::sync::atomic::AtomicU32;
+    use crate::server::term::{stop_test_server, test_socket, Tmux};
     use std::time::{Duration, Instant};
     use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
-    static N: AtomicU32 = AtomicU32::new(0);
-
     struct Guard {
         tmux: Tmux,
-        sock: String,
         _dir: tempfile::TempDir,
     }
     impl Drop for Guard {
         fn drop(&mut self) {
-            let path = self
-                .tmux
-                .run(&["display-message", "-p", "#{socket_path}"])
-                .ok();
-            self.tmux.kill_server();
-            if let Some(p) = path {
-                let p = p.trim();
-                if p.ends_with(&self.sock) {
-                    let _ = std::fs::remove_file(p);
-                }
-            }
+            stop_test_server(&self.tmux);
         }
     }
     fn guard() -> Guard {
         let dir = tempfile::tempdir().unwrap();
-        let sock = format!(
-            "dat-test-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        );
-        let tmux = Tmux::new(&sock, dir.path()).unwrap();
-        Guard {
-            tmux,
-            sock,
-            _dir: dir,
-        }
+        let tmux = Tmux::new(&test_socket(), dir.path()).unwrap();
+        Guard { tmux, _dir: dir }
     }
     macro_rules! need_tmux {
         () => {
@@ -203,8 +198,8 @@ mod tests {
         let g = guard();
         let (_, argv) = new_sh(&g);
         let (tx, mut rx) = unbounded_channel();
-        let mut a = Attachment::spawn(&argv, 80, 24, 1, tx).unwrap();
-        a.write(b"echo hi-$((1+1))\n").unwrap();
+        let a = Attachment::spawn(&argv, 80, 24, 1, tx).unwrap();
+        a.write(b"echo hi-$((1+1))\n".to_vec()).unwrap();
         let (acc, _) = read_until(&mut rx, |s| s.contains("hi-2"));
         assert!(acc.contains("hi-2"), "{acc:?}");
     }
@@ -215,10 +210,10 @@ mod tests {
         let g = guard();
         let (_, argv) = new_sh(&g);
         let (tx, mut rx) = unbounded_channel();
-        let mut a = Attachment::spawn(&argv, 80, 24, 1, tx).unwrap();
+        let a = Attachment::spawn(&argv, 80, 24, 1, tx).unwrap();
         a.resize(100, 30).unwrap();
         std::thread::sleep(Duration::from_millis(300));
-        a.write(b"stty size\n").unwrap();
+        a.write(b"stty size\n".to_vec()).unwrap();
         let (acc, _) = read_until(&mut rx, |s| s.contains("30 100"));
         assert!(acc.contains("30 100"), "{acc:?}");
     }
@@ -242,8 +237,8 @@ mod tests {
         let g = guard();
         let (_, argv) = new_sh(&g);
         let (tx, mut rx) = unbounded_channel();
-        let mut a = Attachment::spawn(&argv, 80, 24, 1, tx).unwrap();
-        a.write(b"yes | head -c 5000000\n").unwrap();
+        let a = Attachment::spawn(&argv, 80, 24, 1, tx).unwrap();
+        a.write(b"yes | head -c 5000000\n".to_vec()).unwrap();
         std::thread::sleep(Duration::from_secs(2));
         let (_, why) = read_until(&mut rx, |_| false);
         assert_eq!(why, Some("lagging"));

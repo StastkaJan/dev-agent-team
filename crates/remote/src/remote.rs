@@ -1,5 +1,5 @@
 //! A connection to the host that comes back by itself.
-use crate::client::{Client, ClientOptions};
+use crate::client::{Client, ClientOptions, TermStream};
 use crate::noise::Keypair;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -81,11 +81,31 @@ impl Remote {
 
     /// Forwards to the current connection; "disconnected" when there is none. Never queued or replayed.
     pub async fn call(&self, call: &str, args: Value) -> Result<Value, String> {
-        let client = self.inner.client.lock().expect("client lock").clone();
-        match client {
+        match self.client() {
             Some(c) => c.call(call, args).await,
             None => Err("disconnected".into()),
         }
+    }
+
+    /// Attach on the current connection. Its stream ends with that connection; reattach once the
+    /// status is `Connected` again.
+    pub async fn term_attach(&self, id: &str, cols: u16, rows: u16) -> Result<TermStream, String> {
+        match self.client() {
+            Some(c) => c.term_attach(id, cols, rows).await,
+            None => Err("disconnected".into()),
+        }
+    }
+
+    /// Input for a session of the current connection.
+    pub fn term_input(&self, session: u32, data: Vec<u8>) -> Result<(), String> {
+        match self.client() {
+            Some(c) => c.term_input(session, data),
+            None => Err("disconnected".into()),
+        }
+    }
+
+    fn client(&self) -> Option<Arc<Client>> {
+        self.inner.client.lock().expect("client lock").clone()
     }
 
     /// Events from whichever connection is current.
@@ -122,7 +142,7 @@ fn lasting(e: &anyhow::Error) -> Option<Status> {
     use tokio_tungstenite::tungstenite::Error as WsError;
     for c in e.chain() {
         if let Some(r) = c.downcast_ref::<crate::ws::Refused>() {
-            return Some(Status::Refused(r.0.clone()));
+            return Some(Status::Refused(refusal(&r.0).into()));
         }
         if let Some(WsError::Http(resp)) = c.downcast_ref::<WsError>() {
             if resp.status().as_u16() == 426 {
@@ -131,6 +151,15 @@ fn lasting(e: &anyhow::Error) -> Option<Status> {
         }
     }
     None
+}
+
+/// The host's close reason as one of a fixed set: the peer's text is never shown verbatim.
+fn refusal(reason: &str) -> &'static str {
+    match reason {
+        "unknown device" => "unknown device",
+        "replayed handshake" => "replayed handshake",
+        _ => "refused",
+    }
 }
 
 async fn supervise(
@@ -235,6 +264,14 @@ async fn supervise(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refusal_reasons_are_a_fixed_set() {
+        assert_eq!(refusal("unknown device"), "unknown device");
+        assert_eq!(refusal("replayed handshake"), "replayed handshake");
+        assert_eq!(refusal("click http://evil.example"), "refused");
+        assert_eq!(refusal(""), "refused");
+    }
 
     #[tokio::test]
     async fn stop_before_the_supervisor_runs_still_ends_it() {

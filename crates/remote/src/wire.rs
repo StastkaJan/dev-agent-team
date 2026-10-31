@@ -139,6 +139,74 @@ mod tests {
     }
 
     #[test]
+    fn a_terminal_part_between_json_fragments_passes_through() {
+        let big = json!({"diff": "x".repeat(3 * MAX_PLAIN)});
+        let json_parts = encode(&Frame::Json(big.clone()));
+        assert!(json_parts.len() >= 3);
+        let term = Frame::Term {
+            session: 3,
+            data: b"ls\n".to_vec(),
+        };
+        let mut r = Reassembler::default();
+        assert_eq!(r.push(&json_parts[0]).unwrap(), None);
+        assert_eq!(r.push(&encode(&term)[0]).unwrap(), Some(term.clone()));
+        for p in &json_parts[1..json_parts.len() - 1] {
+            assert_eq!(r.push(p).unwrap(), None);
+            assert_eq!(r.push(&encode(&term)[0]).unwrap(), Some(term.clone()));
+        }
+        assert_eq!(
+            r.push(json_parts.last().unwrap()).unwrap(),
+            Some(Frame::Json(big))
+        );
+    }
+
+    #[test]
+    fn an_empty_terminal_frame_is_one_part() {
+        let f = Frame::Term {
+            session: u32::MAX,
+            data: vec![],
+        };
+        let parts = encode(&f);
+        assert_eq!(parts, vec![vec![2, 0xff, 0xff, 0xff, 0xff]]);
+        assert_eq!(Reassembler::default().push(&parts[0]).unwrap(), Some(f));
+    }
+
+    #[test]
+    fn a_terminal_frame_bigger_than_a_part_is_split_and_rejoined() {
+        let data: Vec<u8> = (0..(2 * MAX_PLAIN + 7)).map(|i| i as u8).collect();
+        let parts = encode(&Frame::Term {
+            session: 5,
+            data: data.clone(),
+        });
+        assert_eq!(parts.len(), 3);
+        assert!(parts.iter().all(|p| p.len() <= MAX_PLAIN));
+        let mut r = Reassembler::default();
+        let mut joined = vec![];
+        for p in &parts {
+            match r.push(p).unwrap() {
+                Some(Frame::Term { session: 5, data }) => joined.extend(data),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(joined, data);
+    }
+
+    #[test]
+    fn json_at_the_part_boundary() {
+        // A JSON string of n bytes serializes to n + 2 with its quotes.
+        let of = |n: usize| Frame::Json(json!("y".repeat(n - 2)));
+        let one = encode(&of(MAX_PLAIN - 1));
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].len(), MAX_PLAIN);
+        let two = encode(&of(MAX_PLAIN));
+        assert_eq!(two.len(), 2);
+        assert_eq!((two[0].len(), two[1].len()), (MAX_PLAIN, 2));
+        for n in [MAX_PLAIN - 1, MAX_PLAIN] {
+            assert_eq!(roundtrip(of(n)).1, of(n));
+        }
+    }
+
+    #[test]
     fn bad_parts_are_errors() {
         let mut r = Reassembler::default();
         assert!(r.push(&[]).is_err());

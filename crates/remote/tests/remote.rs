@@ -957,3 +957,363 @@ async fn a_local_client_that_stops_reading_is_dropped_within_the_write_timeout()
     .await;
     drop(s);
 }
+
+#[tokio::test]
+async fn the_33rd_concurrent_call_is_busy_and_reading_goes_on() {
+    let t = TestHost::new();
+    let (addr, key) = start(&t).await;
+    t.fake_dat("sleep 2; echo '[]'");
+    let phone = Keypair::generate();
+    pair(&code(&t, &addr, &key), &phone, "pixel").await.unwrap();
+    let mut s = raw(&addr, &phone, &key).await;
+    for id in 1..=33 {
+        s.send(&Frame::Json(json!({"id": id, "call": "packages"})))
+            .await
+            .unwrap();
+    }
+    let first = tokio::time::timeout(Duration::from_secs(1), s.recv())
+        .await
+        .expect("busy is immediate")
+        .unwrap();
+    assert_eq!(first, Some(Frame::Json(json!({"id": 33, "err": "busy"}))));
+    let mut ok = 0;
+    while ok < 32 {
+        match tokio::time::timeout(Duration::from_secs(10), s.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            Some(Frame::Json(v)) if v.get("ok").is_some() => ok += 1,
+            Some(Frame::Json(v)) if v.get("event").is_some() => {}
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_malformed_message_with_an_id_is_answered() {
+    let t = TestHost::new();
+    let (addr, key) = start(&t).await;
+    let phone = Keypair::generate();
+    pair(&code(&t, &addr, &key), &phone, "pixel").await.unwrap();
+    let mut s = raw(&addr, &phone, &key).await;
+    s.send(&Frame::Json(json!({"id": 9, "call": 5})))
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(5), s.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        reply,
+        Some(Frame::Json(json!({"id": 9, "err": "bad message"})))
+    );
+}
+
+// ---- host terminals ----
+
+use dat_remote::client::TermStream;
+use dat_remote::server::term::{TermConfig, TermRoots, Tmux};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// A tmux server on its own socket, stopped (and its socket file removed) on drop.
+struct TmuxGuard {
+    socket: String,
+}
+
+impl TmuxGuard {
+    fn new() -> TmuxGuard {
+        static N: AtomicU32 = AtomicU32::new(0);
+        TmuxGuard {
+            socket: format!(
+                "dat-test-e2e-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::SeqCst)
+            ),
+        }
+    }
+
+    fn tmux(&self, args: &[&str]) -> Option<String> {
+        let out = std::process::Command::new("tmux")
+            .arg("-L")
+            .arg(&self.socket)
+            .args(args)
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    fn cfg(&self, root: &std::path::Path, max: usize) -> TermConfig {
+        TermConfig {
+            socket: self.socket.clone(),
+            roots: TermRoots::new([root.to_path_buf()]),
+            max,
+        }
+    }
+}
+
+impl Drop for TmuxGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt;
+        let asked = self
+            .tmux(&["display-message", "-p", "#{socket_path}"])
+            .map(std::path::PathBuf::from);
+        self.tmux(&["kill-server"]);
+        // tmux may leave the file behind when its server exits on its own.
+        let usual = std::fs::metadata("/proc/self").ok().map(|m| {
+            std::path::PathBuf::from(std::env::var("TMUX_TMPDIR").unwrap_or_else(|_| "/tmp".into()))
+                .join(format!("tmux-{}", m.uid()))
+                .join(&self.socket)
+        });
+        for p in asked.into_iter().chain(usual) {
+            if p.file_name().is_some_and(|n| *n == *self.socket) {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
+
+macro_rules! need_tmux {
+    () => {
+        if !Tmux::available() {
+            eprintln!("skipping: tmux not available");
+            return;
+        }
+    };
+}
+
+/// Output until it contains `want` (10 s at most); the text so far.
+async fn read_until(s: &mut TermStream, want: &str) -> String {
+    let mut acc = String::new();
+    let end = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !acc.contains(want) {
+        match tokio::time::timeout_at(end, s.output.recv()).await {
+            Ok(Some(d)) => acc.push_str(&String::from_utf8_lossy(&d)),
+            Ok(None) => panic!("stream ended before {want:?}: {acc:?}"),
+            Err(_) => panic!("no {want:?} within 10 s: {acc:?}"),
+        }
+    }
+    acc
+}
+
+/// Waits (5 s at most) for the stream to end.
+async fn ends(s: &mut TermStream) -> bool {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while s.output.recv().await.is_some() {}
+    })
+    .await
+    .is_ok()
+}
+
+/// term_list, polled until `pred` holds (5 s at most).
+async fn list_until(cl: &Client, pred: impl Fn(&serde_json::Value) -> bool) -> serde_json::Value {
+    let end = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let l = cl.call("term_list", json!(null)).await.unwrap();
+        if pred(&l) {
+            return l;
+        }
+        assert!(tokio::time::Instant::now() < end, "{l}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn new_term(cl: &Client, cwd: &std::path::Path) -> String {
+    let r = cl
+        .call("term_new", json!({"cwd": cwd.to_str().unwrap()}))
+        .await
+        .unwrap();
+    r["id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn a_phone_attaches_types_and_reattaches_after_a_reconnect() {
+    need_tmux!();
+    let t = TestHost::new();
+    let g = TmuxGuard::new();
+    let root = tempfile::tempdir().unwrap();
+    let cfg = g.cfg(root.path(), 8);
+    let (addr, key) = start_with(&t, |s| s.terminals(cfg)).await;
+    let phone = Keypair::generate();
+    pair(&code(&t, &addr, &key), &phone, "pixel").await.unwrap();
+    let cl = Client::connect(&addr, &phone, &key).await.unwrap();
+    let canon = std::fs::canonicalize(root.path()).unwrap();
+    assert_eq!(
+        cl.call("term_roots", json!(null)).await.unwrap(),
+        json!([canon.to_str().unwrap()])
+    );
+    let id = new_term(&cl, root.path()).await;
+    assert_eq!(id, "dat-1");
+    let mut st = cl.term_attach(&id, 80, 24).await.unwrap();
+    cl.term_input(st.session, b"echo ok-$((2+3))\n".to_vec())
+        .unwrap();
+    read_until(&mut st, "ok-5").await;
+    let l = list_until(&cl, |l| l[0]["attached"] == 1).await;
+    assert_eq!(l[0]["cwd"], canon.to_str().unwrap());
+    assert_eq!(
+        cl.call(
+            "term_resize",
+            json!({"session": st.session, "cols": 5000, "rows": 0})
+        )
+        .await
+        .unwrap(),
+        json!(null)
+    );
+    cl.close();
+    cl.closed().await;
+    assert!(ends(&mut st).await, "the stream ends with the connection");
+    let cl = Client::connect(&addr, &phone, &key).await.unwrap();
+    list_until(&cl, |l| {
+        l.as_array().unwrap().len() == 1 && l[0]["attached"] == 0
+    })
+    .await;
+    let mut st = cl.term_attach(&id, 80, 24).await.unwrap();
+    read_until(&mut st, "ok-5").await;
+    assert_eq!(
+        cl.call("term_detach", json!({"session": st.session}))
+            .await
+            .unwrap(),
+        json!(null)
+    );
+    assert!(ends(&mut st).await, "a detach ends the stream");
+    list_until(&cl, |l| l[0]["attached"] == 0).await;
+    assert_eq!(
+        cl.term_attach("dat-9", 80, 24).await.err().unwrap(),
+        "unknown terminal"
+    );
+}
+
+#[tokio::test]
+async fn two_phones_on_one_terminal_see_the_same_output() {
+    need_tmux!();
+    let t = TestHost::new();
+    let g = TmuxGuard::new();
+    let root = tempfile::tempdir().unwrap();
+    let cfg = g.cfg(root.path(), 8);
+    let (addr, key) = start_with(&t, |s| s.terminals(cfg)).await;
+    let (a, b) = (Keypair::generate(), Keypair::generate());
+    pair(&code(&t, &addr, &key), &a, "a").await.unwrap();
+    pair(&code(&t, &addr, &key), &b, "b").await.unwrap();
+    let ca = Client::connect(&addr, &a, &key).await.unwrap();
+    let cb = Client::connect(&addr, &b, &key).await.unwrap();
+    let id = new_term(&ca, root.path()).await;
+    let mut sa = ca.term_attach(&id, 80, 24).await.unwrap();
+    let mut sb = cb.term_attach(&id, 80, 24).await.unwrap();
+    list_until(&ca, |l| l[0]["attached"] == 2).await;
+    ca.term_input(sa.session, b"echo both-$((3*3))\n".to_vec())
+        .unwrap();
+    read_until(&mut sa, "both-9").await;
+    read_until(&mut sb, "both-9").await;
+}
+
+#[tokio::test]
+async fn killing_an_attached_terminal_ends_its_stream() {
+    need_tmux!();
+    let t = TestHost::new();
+    let g = TmuxGuard::new();
+    let root = tempfile::tempdir().unwrap();
+    let cfg = g.cfg(root.path(), 8);
+    let (addr, key) = start_with(&t, |s| s.terminals(cfg)).await;
+    let phone = Keypair::generate();
+    pair(&code(&t, &addr, &key), &phone, "pixel").await.unwrap();
+    let cl = Client::connect(&addr, &phone, &key).await.unwrap();
+    let mut events = cl.events();
+    let id = new_term(&cl, root.path()).await;
+    let mut st = cl.term_attach(&id, 80, 24).await.unwrap();
+    list_until(&cl, |l| l[0]["attached"] == 1).await;
+    assert_eq!(
+        cl.call("term_kill", json!({"id": id})).await.unwrap(),
+        json!(null)
+    );
+    let ev = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (name, payload) = events.recv().await.unwrap();
+            if name == "term-detached" {
+                return payload;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(ev, json!({"session": st.session, "reason": "exited"}));
+    assert!(ends(&mut st).await, "the stream ends");
+    assert_eq!(cl.call("term_list", json!(null)).await.unwrap(), json!([]));
+    assert_eq!(
+        cl.call("term_kill", json!({"id": id})).await.unwrap_err(),
+        "unknown terminal"
+    );
+}
+
+#[tokio::test]
+async fn terminal_limits_and_folders_are_enforced() {
+    need_tmux!();
+    let t = TestHost::new();
+    let g = TmuxGuard::new();
+    let root = tempfile::tempdir().unwrap();
+    let cfg = g.cfg(root.path(), 1);
+    let (addr, key) = start_with(&t, |s| s.terminals(cfg)).await;
+    let phone = Keypair::generate();
+    pair(&code(&t, &addr, &key), &phone, "pixel").await.unwrap();
+    let cl = Client::connect(&addr, &phone, &key).await.unwrap();
+    assert_eq!(
+        cl.call("term_new", json!({"cwd": "/"})).await.unwrap_err(),
+        "cwd is outside the allowed folders"
+    );
+    new_term(&cl, root.path()).await;
+    assert_eq!(
+        cl.call("term_new", json!({"cwd": root.path().to_str().unwrap()}))
+            .await
+            .unwrap_err(),
+        "too many terminals (max 1)"
+    );
+}
+
+#[tokio::test]
+async fn a_host_without_terminals_says_so() {
+    let t = TestHost::new();
+    let (addr, key) = start(&t).await;
+    let phone = Keypair::generate();
+    pair(&code(&t, &addr, &key), &phone, "pixel").await.unwrap();
+    let cl = Client::connect(&addr, &phone, &key).await.unwrap();
+    for c in dat_remote::TERM_COMMANDS {
+        assert_eq!(
+            cl.call(c, json!({})).await.unwrap_err(),
+            "terminals are not enabled on this host",
+            "{c}"
+        );
+    }
+    assert_eq!(
+        cl.term_attach("dat-1", 80, 24).await.err().unwrap(),
+        "terminals are not enabled on this host"
+    );
+    assert!(dat_remote::allowed("term_new") && dat_remote::allowed("inbox"));
+    assert!(!dat_remote::allowed("settings"));
+}
+
+#[tokio::test]
+async fn the_desktop_attaches_over_the_local_socket() {
+    need_tmux!();
+    let t = TestHost::new();
+    let g = TmuxGuard::new();
+    let root = tempfile::tempdir().unwrap();
+    let sock = remote_dir(&t.host.root).join("local.sock");
+    let s = Server::bind(local_host(&t), &[])
+        .await
+        .unwrap()
+        .terminals(g.cfg(root.path(), 8))
+        .local_socket(&sock)
+        .unwrap();
+    tokio::spawn(s.run());
+    let cl = Client::connect_local(&sock).await.unwrap();
+    let id = new_term(&cl, root.path()).await;
+    let mut st = cl.term_attach(&id, 100, 30).await.unwrap();
+    cl.term_input(st.session, b"echo ok-$((2+3))\n".to_vec())
+        .unwrap();
+    read_until(&mut st, "ok-5").await;
+    list_until(&cl, |l| l[0]["attached"] == 1).await;
+}

@@ -5,6 +5,7 @@
 
 use anyhow::{Context, Result};
 use serde::Serialize;
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -300,12 +301,122 @@ pub struct TermConfig {
     pub max: usize,
 }
 
+pub(crate) const NOT_ENABLED: &str = "terminals are not enabled on this host";
+const NO_TMUX: &str = "tmux is not installed on the host";
+
+/// The host's terminal calls that don't touch a connection's attachments.
+pub(crate) struct Terms {
+    tmux: Result<Tmux, String>,
+    roots: TermRoots,
+    max: usize,
+    /// Serializes `term_new`, so the count check and the create can't interleave.
+    creating: std::sync::Mutex<()>,
+}
+
+pub(crate) fn arg<T: serde::de::DeserializeOwned>(args: &Value, key: &str) -> Result<T, String> {
+    serde_json::from_value(args.get(key).cloned().unwrap_or(Value::Null))
+        .map_err(|e| format!("bad argument {key}: {e}"))
+}
+
+/// cols/rows from a call, clamped to 1..=1000.
+pub(crate) fn dims(args: &Value) -> Result<(u16, u16), String> {
+    let d = |k| arg::<u64>(args, k).map(|n| n.clamp(1, 1000) as u16);
+    Ok((d("cols")?, d("rows")?))
+}
+
+impl Terms {
+    /// `<dir>/tmux.conf` is written here; tmux itself is looked for once.
+    pub(crate) fn new(cfg: TermConfig, dir: &Path) -> Terms {
+        let tmux = if Tmux::available() {
+            Tmux::new(&cfg.socket, dir).map_err(|e| format!("{e:#}"))
+        } else {
+            Err(NO_TMUX.into())
+        };
+        Terms {
+            tmux,
+            roots: cfg.roots,
+            max: cfg.max,
+            creating: std::sync::Mutex::new(()),
+        }
+    }
+
+    fn tmux(&self) -> Result<&Tmux, String> {
+        self.tmux.as_ref().map_err(String::clone)
+    }
+
+    /// term_roots, term_list, term_new, term_kill. Blocking: run it off the async threads.
+    pub(crate) fn call(&self, call: &str, args: &Value) -> Result<Value, String> {
+        let tmux = self.tmux()?;
+        match call {
+            "term_roots" => Ok(serde_json::json!(self.roots.paths())),
+            "term_list" => serde_json::to_value(tmux.list()?).map_err(|e| e.to_string()),
+            "term_new" => {
+                let cwd = self.roots.check(&arg::<String>(args, "cwd")?)?;
+                let command: Option<String> = arg(args, "command")?;
+                let title: Option<String> = arg(args, "title")?;
+                let _one = self.creating.lock().unwrap_or_else(|e| e.into_inner());
+                if tmux.list()?.len() >= self.max {
+                    return Err(format!("too many terminals (max {})", self.max));
+                }
+                let id = tmux.create(&cwd, command.as_deref(), title.as_deref())?;
+                Ok(serde_json::json!({ "id": id }))
+            }
+            "term_kill" => {
+                tmux.kill(&arg::<String>(args, "id")?)?;
+                Ok(Value::Null)
+            }
+            _ => Err("not allowed remotely".into()),
+        }
+    }
+
+    /// The attach argv for an existing session. Blocking.
+    pub(crate) fn attach_argv(&self, id: &str) -> Result<Vec<String>, String> {
+        let tmux = self.tmux()?;
+        if !tmux.list()?.iter().any(|t| t.id == id) {
+            return Err(UNKNOWN.into());
+        }
+        tmux.attach_argv(id)
+    }
+}
+
+/// A tmux socket name no other test in this process uses (tests never touch `dat`).
+#[cfg(test)]
+pub(crate) fn test_socket() -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    format!(
+        "dat-test-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    )
+}
+
+/// Stops a test tmux server and removes its socket file, even when the server already exited
+/// (tmux may leave the file behind). Only ever a `dat-test-*` socket.
+#[cfg(test)]
+pub(crate) fn stop_test_server(t: &Tmux) {
+    use std::os::unix::fs::MetadataExt;
+    assert!(t.socket.starts_with("dat-test-"), "not a test socket");
+    let asked = t
+        .run(&["display-message", "-p", "#{socket_path}"])
+        .ok()
+        .map(|p| PathBuf::from(p.trim()));
+    t.kill_server();
+    let usual = std::fs::metadata("/proc/self").ok().map(|m| {
+        PathBuf::from(std::env::var("TMUX_TMPDIR").unwrap_or_else(|_| "/tmp".into()))
+            .join(format!("tmux-{}", m.uid()))
+            .join(&t.socket)
+    });
+    for p in asked.into_iter().chain(usual) {
+        if p.file_name().is_some_and(|n| *n == *t.socket) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    static N: AtomicU32 = AtomicU32::new(0);
 
     struct Guard {
         tmux: Tmux,
@@ -313,28 +424,12 @@ mod tests {
     }
     impl Drop for Guard {
         fn drop(&mut self) {
-            // Our own socket file only: ask the server where it lives, then stop it.
-            let path = self
-                .tmux
-                .run(&["display-message", "-p", "#{socket_path}"])
-                .ok();
-            self.tmux.kill_server();
-            if let Some(p) = path {
-                let p = p.trim();
-                if p.ends_with(&self.tmux.socket) {
-                    let _ = std::fs::remove_file(p);
-                }
-            }
+            stop_test_server(&self.tmux);
         }
     }
     fn guard() -> Guard {
         let dir = tempfile::tempdir().unwrap();
-        let sock = format!(
-            "dat-test-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        );
-        let tmux = Tmux::new(&sock, dir.path()).unwrap();
+        let tmux = Tmux::new(&test_socket(), dir.path()).unwrap();
         Guard { tmux, _dir: dir }
     }
     macro_rules! need_tmux {

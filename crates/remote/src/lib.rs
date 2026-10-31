@@ -37,5 +37,21 @@ pub const REMOTE_COMMANDS: &[&str] = &[
     "log_ui_error",
 ];
 
+/// Host terminal calls (tmux sessions and their PTY attachments).
+pub const TERM_COMMANDS: &[&str] = &[
+    "term_roots",
+    "term_list",
+    "term_new",
+    "term_kill",
+    "term_attach",
+    "term_resize",
+    "term_detach",
+];
+
+/// A call a remote peer may make.
+pub fn allowed(call: &str) -> bool {
+    REMOTE_COMMANDS.contains(&call) || TERM_COMMANDS.contains(&call)
+}
+
 #[cfg(feature = "server")]
 pub mod server;

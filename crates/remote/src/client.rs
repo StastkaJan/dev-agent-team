@@ -42,14 +42,30 @@ impl Default for ClientOptions {
 /// What the caller side asks of the connection task.
 enum Out {
     Msg(Msg),
+    /// Terminal input for a session.
+    Term(u32, Vec<u8>),
     /// Ping, and answer once anything is heard after now.
     Probe(oneshot::Sender<()>),
     Close,
 }
 
-type Reply = oneshot::Sender<Result<Value, String>>;
+/// Who waits for an answer.
+enum Reply {
+    Call(oneshot::Sender<Result<Value, String>>),
+    /// A `term_attach`: the connection task opens the output stream as the answer arrives, so
+    /// no output that follows it is lost.
+    Attach(oneshot::Sender<Result<TermStream, String>>),
+}
 /// None once the connection is gone.
 type Pending = Arc<Mutex<Option<HashMap<u64, Reply>>>>;
+
+/// One attachment's output; it ends on `term-detached` or when the connection goes.
+pub struct TermStream {
+    pub session: u32,
+    pub output: mpsc::UnboundedReceiver<Vec<u8>>,
+}
+
+const GONE: &str = "disconnected";
 
 /// A live connection to the host.
 pub struct Client {
@@ -107,9 +123,33 @@ impl Client {
 
     /// One call; "disconnected" if the link drops before the answer, "call timed out" past the call timeout.
     pub async fn call(&self, call: &str, args: Value) -> Result<Value, String> {
-        const GONE: &str = "disconnected";
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (reply, answer) = oneshot::channel();
+        self.request(call, args, Reply::Call(reply), answer).await
+    }
+
+    /// Attach to terminal `id`. The stream carries its output from the first redraw on.
+    pub async fn term_attach(&self, id: &str, cols: u16, rows: u16) -> Result<TermStream, String> {
+        let (reply, answer) = oneshot::channel();
+        let args = serde_json::json!({ "id": id, "cols": cols, "rows": rows });
+        self.request("term_attach", args, Reply::Attach(reply), answer)
+            .await
+    }
+
+    /// Keystrokes for an attached session; sessions the host doesn't know are ignored there.
+    pub fn term_input(&self, session: u32, data: Vec<u8>) -> Result<(), String> {
+        self.tx
+            .send(Out::Term(session, data))
+            .map_err(|_| GONE.to_string())
+    }
+
+    async fn request<T>(
+        &self,
+        call: &str,
+        args: Value,
+        reply: Reply,
+        answer: oneshot::Receiver<Result<T, String>>,
+    ) -> Result<T, String> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
         match self.pending.lock().expect("pending lock").as_mut() {
             Some(map) => map.insert(id, reply),
             None => return Err(GONE.into()),
@@ -169,14 +209,37 @@ async fn run<F: FrameIo>(
     closed: watch::Sender<bool>,
     idle: Duration,
 ) {
-    let answer = |id: u64, r: Result<Value, String>| {
+    // Output streams by session; dropping a sender ends its stream.
+    let mut terms: HashMap<u32, mpsc::UnboundedSender<Vec<u8>>> = HashMap::new();
+    let answer = |terms: &mut HashMap<u32, mpsc::UnboundedSender<Vec<u8>>>,
+                  id: u64,
+                  r: Result<Value, String>| {
         let reply = pending
             .lock()
             .expect("pending lock")
             .as_mut()
             .and_then(|m| m.remove(&id));
-        if let Some(reply) = reply {
-            let _ = reply.send(r);
+        match reply {
+            Some(Reply::Call(reply)) => {
+                let _ = reply.send(r);
+            }
+            Some(Reply::Attach(reply)) => {
+                let r = r.and_then(|v| {
+                    v.get("session")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok())
+                        .ok_or_else(|| "bad term_attach answer".to_string())
+                });
+                let r = r.map(|session| {
+                    let (tx, output) = mpsc::unbounded_channel();
+                    terms.insert(session, tx);
+                    TermStream { session, output }
+                });
+                if let Err(Ok(gone)) = reply.send(r) {
+                    terms.remove(&gone.session);
+                }
+            }
+            None => {}
         }
     };
     let mut tick = tokio::time::interval(IDLE_TICK.min(idle / 3).max(Duration::from_millis(10)));
@@ -201,20 +264,45 @@ async fn run<F: FrameIo>(
             }
             f = secure.recv() => match f {
                 Ok(Some(Frame::Json(v))) => match serde_json::from_value::<Msg>(v) {
-                    Ok(Msg::Ok { id, ok }) => answer(id, Ok(ok)),
-                    Ok(Msg::Err { id, err }) => answer(id, Err(err)),
-                    Ok(Msg::Event { event, payload }) => { let _ = events.send((event, payload)); }
+                    Ok(Msg::Ok { id, ok }) => answer(&mut terms, id, Ok(ok)),
+                    Ok(Msg::Err { id, err }) => answer(&mut terms, id, Err(err)),
+                    Ok(Msg::Event { event, payload }) => {
+                        if event == "term-detached" {
+                            if let Some(n) = payload.get("session").and_then(Value::as_u64) {
+                                terms.remove(&(n as u32));
+                            }
+                        }
+                        let _ = events.send((event, payload));
+                    }
                     // Unknown messages from a newer host are skipped.
                     _ => {}
                 },
-                Ok(Some(Frame::Term { .. })) => {}
+                Ok(Some(Frame::Term { session, data })) => {
+                    // A stream nobody reads any more is closed.
+                    if terms.get(&session).is_some_and(|t| t.send(data).is_err()) {
+                        terms.remove(&session);
+                    }
+                }
                 Ok(None) | Err(_) => break,
             },
             m = rx.recv() => match m {
                 Some(Out::Msg(m)) => {
+                    // A detach answers no event: end the stream here.
+                    if let Msg::Call { call, args, .. } = &m {
+                        if call == "term_detach" {
+                            if let Some(n) = args.get("session").and_then(Value::as_u64) {
+                                terms.remove(&(n as u32));
+                            }
+                        }
+                    }
                     // Serializing a Msg cannot fail.
                     let v = serde_json::to_value(&m).unwrap_or_default();
                     if secure.send(&Frame::Json(v)).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Out::Term(session, data)) => {
+                    if secure.send(&Frame::Term { session, data }).await.is_err() {
                         break;
                     }
                 }

@@ -14,12 +14,14 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use dat_api::Host;
 use futures_util::FutureExt;
+use pty::{Attachment, TermOut};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use term::{TermConfig, Terms};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
@@ -32,11 +34,13 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HANDSHAKES: usize = 64;
 /// Unauthenticated handshakes in progress from one IP address.
 const MAX_HANDSHAKES_PER_IP: usize = 8;
-/// Calls one device may have running; past this the host stops reading from it.
+/// Calls one device may have running; past this further calls are answered "busy".
 const MAX_INFLIGHT: usize = 32;
 /// "refused" log lines per window; the rest are counted.
 const REFUSALS_PER_WINDOW: u32 = 20;
 const REFUSAL_WINDOW: Duration = Duration::from_secs(60);
+/// Terminal output chunks handled per wake of the loop, so a chatty pty can't starve events.
+const TERM_BURST: usize = 16;
 
 /// root/data/remote
 pub fn remote_dir(root: &Path) -> PathBuf {
@@ -67,6 +71,7 @@ pub struct Server {
     listeners: Vec<TcpListener>,
     /// The desktop's local socket; made a tokio listener in `run`.
     local: Option<std::os::unix::net::UnixListener>,
+    terms: Option<Terms>,
     tuning: Tuning,
 }
 
@@ -102,6 +107,7 @@ impl Server {
             key,
             listeners,
             local: None,
+            terms: None,
             tuning,
         })
     }
@@ -138,6 +144,13 @@ impl Server {
         l.set_nonblocking(true)?;
         self.local = Some(l);
         Ok(self)
+    }
+
+    /// Serve the terminal calls (tmux on `cfg.socket`, conf in data/remote/tmux.conf).
+    /// Without this every `term_*` call fails with "terminals are not enabled on this host".
+    pub fn terminals(mut self, cfg: TermConfig) -> Server {
+        self.terms = Some(Terms::new(cfg, &self.dir));
+        self
     }
 
     /// Inbox poll + device-list refresh period (default 3 s; tests use less).
@@ -180,6 +193,7 @@ impl Server {
             dir: self.dir,
             key: self.key,
             tuning: self.tuning,
+            terms: self.terms.map(Arc::new),
             allowed_tx,
             allowed,
             events: broadcast::channel(64).0,
@@ -223,6 +237,7 @@ struct Ctx {
     dir: PathBuf,
     key: Keypair,
     tuning: Tuning,
+    terms: Option<Arc<Terms>>,
     allowed_tx: watch::Sender<HashSet<Vec<u8>>>,
     allowed: watch::Receiver<HashSet<Vec<u8>>>,
     events: broadcast::Sender<(String, Value)>,
@@ -231,8 +246,8 @@ struct Ctx {
     per_ip: Arc<std::sync::Mutex<HashMap<IpAddr, usize>>>,
     /// Newest accepted handshake stamp per device key (persisted as `last_hs`).
     stamps: std::sync::Mutex<HashMap<Vec<u8>, Stamp>>,
-    /// Bumped per device key by each new connection; an older one sees it and leaves.
-    generations: std::sync::Mutex<HashMap<Vec<u8>, watch::Sender<u64>>>,
+    /// The newest admitted stamp per device key; a connection admitted with an older one leaves.
+    generations: std::sync::Mutex<HashMap<Vec<u8>, watch::Sender<Stamp>>>,
     refusals: std::sync::Mutex<Refusals>,
     /// Serializes `refresh`, so a slow, stale reload can't overwrite a fresher one.
     refreshing: std::sync::Mutex<()>,
@@ -261,6 +276,8 @@ impl Ctx {
     /// Admit a known device whose stamp is newer than the last accepted one, and record it.
     /// A phone whose clock went backwards is refused until its clock passes the stored stamp;
     /// that's the price of refusing replayed handshakes without a round trip.
+    /// Newest wins: the admitted stamp becomes the device's generation here, under the same
+    /// lock, so generations follow stamp order even when handshakes finish out of order.
     fn check(&self, key: &[u8], stamp: &Stamp) -> Result<(), &'static str> {
         if !self.allowed.borrow().contains(key) {
             return Err("unknown device");
@@ -270,17 +287,21 @@ impl Ctx {
             return Err("replayed handshake");
         }
         m.insert(key.to_vec(), *stamp);
+        self.generations
+            .lock()
+            .expect("generations lock")
+            .entry(key.to_vec())
+            .or_insert_with(|| watch::channel(*stamp).0)
+            .send_replace(*stamp);
         Ok(())
     }
 
-    /// Make this the device's current connection: (receiver, its generation).
-    fn take_over(&self, key: &[u8]) -> (watch::Receiver<u64>, u64) {
-        let mut m = self.generations.lock().expect("generations lock");
-        let tx = m.entry(key.to_vec()).or_insert_with(|| watch::channel(0).0);
-        tx.send_modify(|g| *g += 1);
-        let mut rx = tx.subscribe();
-        let mine = *rx.borrow_and_update();
-        (rx, mine)
+    /// The device's generation (its newest admitted stamp), seen as of now.
+    fn generation(&self, key: &[u8]) -> Option<watch::Receiver<Stamp>> {
+        let m = self.generations.lock().expect("generations lock");
+        let mut rx = m.get(key)?.subscribe();
+        rx.borrow_and_update();
+        Some(rx)
     }
 
     /// A handshake slot for `ip`, or None when the global or the per-IP cap is reached.
@@ -489,11 +510,62 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
 }
 
 /// Send within the write timeout; a peer that stops reading is closed.
-async fn send<F: FrameIo>(s: &mut F, m: &Msg, within: Duration) -> Result<()> {
-    let f = Frame::Json(serde_json::to_value(m)?);
-    tokio::time::timeout(within, s.send(&f))
+async fn send<F: FrameIo>(s: &mut F, f: &Frame, within: Duration) -> Result<()> {
+    tokio::time::timeout(within, s.send(f))
         .await
         .map_err(|_| anyhow!("peer stopped reading"))?
+}
+
+fn json(m: &Msg) -> Frame {
+    // Serializing a Msg cannot fail.
+    Frame::Json(serde_json::to_value(m).unwrap_or_default())
+}
+
+fn answer(id: u64, r: Result<Value, String>) -> Msg {
+    match r {
+        Ok(ok) => Msg::Ok { id, ok },
+        Err(err) => Msg::Err { id, err },
+    }
+}
+
+/// Run `f` on a blocking thread when there is a runtime (Attachment's Drop waits for its child).
+fn off_runtime(f: impl FnOnce() + Send + 'static) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) => drop(h.spawn_blocking(f)),
+        Err(_) => f(),
+    }
+}
+
+/// One connection's PTY attachments, keyed by session. They live and die with the connection.
+#[derive(Default)]
+struct Attachments(HashMap<u32, Attachment>);
+
+impl Attachments {
+    fn remove(&mut self, session: u32) -> bool {
+        match self.0.remove(&session) {
+            Some(a) => {
+                off_runtime(move || drop(a));
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+impl Drop for Attachments {
+    fn drop(&mut self) {
+        let all = std::mem::take(&mut self.0);
+        if !all.is_empty() {
+            off_runtime(move || drop(all));
+        }
+    }
+}
+
+fn detached(session: u32, reason: &str) -> Frame {
+    json(&Msg::Event {
+        event: "term-detached".into(),
+        payload: json!({ "session": session, "reason": reason }),
+    })
 }
 
 type Conn = Secure<WsLink<TcpStream>>;
@@ -580,7 +652,7 @@ async fn pairing(ctx: &Ctx, mut s: Conn, secret: Option<[u8; 32]>) -> Result<()>
             device_name: d.name,
         },
     };
-    send(&mut s, &reply, ctx.tuning.write_timeout).await
+    send(&mut s, &json(&reply), ctx.tuning.write_timeout).await
 }
 
 /// `changed()` of a watch that may be absent; an absent one never changes.
@@ -591,6 +663,97 @@ async fn changed<T>(rx: &mut Option<watch::Receiver<T>>) -> Result<(), watch::er
     }
 }
 
+/// A connection's terminal state: its attachments and the one channel their output comes on.
+struct Terminals {
+    terms: Option<Arc<Terms>>,
+    attached: Attachments,
+    /// The last session number handed out on this connection.
+    next: u32,
+    tx: mpsc::UnboundedSender<TermOut>,
+    out: mpsc::UnboundedReceiver<TermOut>,
+}
+
+impl Terminals {
+    fn new(terms: Option<Arc<Terms>>) -> Terminals {
+        let (tx, out) = mpsc::unbounded_channel();
+        Terminals {
+            terms,
+            attached: Attachments::default(),
+            next: 0,
+            tx,
+            out,
+        }
+    }
+
+    /// A `term_*` call: the answer to send now, or None when it was queued on `calls`.
+    async fn call(
+        &mut self,
+        id: u64,
+        call: &str,
+        args: Value,
+        calls: &mut JoinSet<Msg>,
+    ) -> Option<Msg> {
+        let Some(t) = self.terms.clone() else {
+            return Some(Msg::Err {
+                id,
+                err: term::NOT_ENABLED.into(),
+            });
+        };
+        let r = match call {
+            "term_attach" => self.attach(t, &args).await,
+            "term_resize" => term::arg::<u32>(&args, "session").and_then(|session| {
+                let (cols, rows) = term::dims(&args)?;
+                match self.attached.0.get(&session) {
+                    Some(a) => a.resize(cols, rows).map_err(|e| format!("{e:#}")),
+                    None => Ok(()),
+                }
+                .map(|_| Value::Null)
+            }),
+            "term_detach" => term::arg::<u32>(&args, "session").map(|session| {
+                self.attached.remove(session);
+                Value::Null
+            }),
+            _ => {
+                let call = call.to_string();
+                calls.spawn(async move {
+                    let r = tokio::task::spawn_blocking(move || t.call(&call, &args))
+                        .await
+                        .unwrap_or_else(|_| Err("internal error".into()));
+                    answer(id, r)
+                });
+                return None;
+            }
+        };
+        Some(answer(id, r))
+    }
+
+    /// Spawns the attach client off the async threads. It is in the map before the loop reads
+    /// its first output, and the `{session}` answer goes out before that output.
+    async fn attach(&mut self, t: Arc<Terms>, args: &Value) -> Result<Value, String> {
+        let id: String = term::arg(args, "id")?;
+        let (cols, rows) = term::dims(args)?;
+        self.next = self.next.wrapping_add(1).max(1);
+        let (session, tx) = (self.next, self.tx.clone());
+        let a = tokio::task::spawn_blocking(move || {
+            let argv = t.attach_argv(&id)?;
+            Attachment::spawn(&argv, cols, rows, session, tx).map_err(|e| format!("{e:#}"))
+        })
+        .await
+        .unwrap_or_else(|_| Err("internal error".into()))?;
+        if let Some(old) = self.attached.0.insert(session, a) {
+            off_runtime(move || drop(old));
+        }
+        Ok(json!({ "session": session }))
+    }
+
+    /// Input for a session; unknown sessions are ignored. Some(reason): it was dropped.
+    fn input(&mut self, session: u32, data: Vec<u8>) -> Option<&'static str> {
+        let why = self.attached.0.get(&session)?.write(data).err()?;
+        self.attached.remove(session);
+        Some(why)
+    }
+}
+
 /// The call loop. `who` is a phone's key and handshake stamp; None is the local socket,
 /// which has no device record, no newest-wins and no revocation.
 async fn device<F: FrameIo>(ctx: &Ctx, mut s: F, who: Option<(Vec<u8>, Stamp)>) -> Result<()> {
@@ -598,11 +761,10 @@ async fn device<F: FrameIo>(ctx: &Ctx, mut s: F, who: Option<(Vec<u8>, Stamp)>) 
         .as_ref()
         .map_or_else(|| "local".to_string(), |(k, _)| fingerprint(k));
     let wt = ctx.tuning.write_timeout;
-    let (mut generation, mut allowed, mut mine, mut key) = (None, None, 0, None);
+    let (mut generation, mut allowed, mut mine, mut key) = (None, None, None, None);
     if let Some((k, stamp)) = who {
         // Newest wins: a phone that reconnects replaces its old (maybe half-dead) connection.
-        let (g, m) = ctx.take_over(&k);
-        (generation, mine) = (Some(g), m);
+        (generation, mine) = (ctx.generation(&k), Some(stamp));
         {
             let (dir, k) = (ctx.dir.clone(), k.clone());
             blocking(move || store::touch_device(&dir, &k, dat_api::now(), stamp)).await?;
@@ -610,8 +772,16 @@ async fn device<F: FrameIo>(ctx: &Ctx, mut s: F, who: Option<(Vec<u8>, Stamp)>) 
         allowed = Some(ctx.allowed.clone());
         key = Some(k);
     }
+    let replaced = |g: &mut Option<watch::Receiver<Stamp>>| match (g, &mine) {
+        (Some(g), Some(m)) => *g.borrow_and_update() != *m,
+        _ => false,
+    };
+    if replaced(&mut generation) {
+        bail!("replaced by a newer connection");
+    }
     let mut events = ctx.events.subscribe();
     let mut calls: JoinSet<Msg> = JoinSet::new();
+    let mut terms = Terminals::new(ctx.terms.clone());
     let mut ping = ticker(ctx.tuning.ping_every);
     ping.tick().await;
     let revoked = |a: &mut Option<watch::Receiver<HashSet<Vec<u8>>>>| match (a, &key) {
@@ -623,8 +793,9 @@ async fn device<F: FrameIo>(ctx: &Ctx, mut s: F, who: Option<(Vec<u8>, Stamp)>) 
         return Ok(());
     }
     loop {
-        // Calls run concurrently and may answer out of order.
-        let out = tokio::select! {
+        // Calls run concurrently and may answer out of order. Sends happen in the arm bodies,
+        // never inside a select branch, since a send is not cancel-safe.
+        tokio::select! {
             biased;
             r = changed(&mut allowed) => {
                 if r.is_err() {
@@ -634,62 +805,143 @@ async fn device<F: FrameIo>(ctx: &Ctx, mut s: F, who: Option<(Vec<u8>, Stamp)>) 
                     log(&ctx.dir, &format!("revoked {fp}: closed"));
                     return Ok(());
                 }
-                continue;
             }
             _ = changed(&mut generation) => {
-                if generation.as_mut().is_some_and(|g| *g.borrow_and_update() != mine) {
+                if replaced(&mut generation) {
                     bail!("replaced by a newer connection");
                 }
-                continue;
             }
+            // Always read: past the in-flight cap a call is answered "busy" at once, so pongs
+            // and terminal input keep flowing and the idle check stays truthful.
+            f = s.recv() => match f? {
+                Some(Frame::Json(v)) => {
+                    let msg_id = v.get("id").and_then(Value::as_u64);
+                    match serde_json::from_value::<Msg>(v) {
+                        Ok(Msg::Call { id, call, args }) => {
+                            if calls.len() >= MAX_INFLIGHT {
+                                let busy = Msg::Err { id, err: "busy".into() };
+                                send(&mut s, &json(&busy), wt).await?;
+                            } else if crate::TERM_COMMANDS.contains(&call.as_str()) {
+                                if let Some(m) = terms.call(id, &call, args, &mut calls).await {
+                                    send(&mut s, &json(&m), wt).await?;
+                                }
+                            } else {
+                                let host = ctx.host.clone();
+                                calls.spawn(async move {
+                                    let r = std::panic::AssertUnwindSafe(dispatch::dispatch(host, &call, args)).catch_unwind().await;
+                                    answer(id, r.unwrap_or_else(|_| Err("internal error".into())))
+                                });
+                            }
+                        }
+                        Ok(_) => {}
+                        // A newer app may send what we don't know yet; garbage fails in recv instead.
+                        Err(e) => match msg_id {
+                            Some(id) => {
+                                let bad = Msg::Err { id, err: "bad message".into() };
+                                send(&mut s, &json(&bad), wt).await?;
+                            }
+                            None => ctx.refused(Some(format!("skipped a message from {fp}: {e}"))),
+                        },
+                    }
+                }
+                Some(Frame::Term { session, data }) => {
+                    if let Some(why) = terms.input(session, data) {
+                        send(&mut s, &detached(session, why), wt).await?;
+                    }
+                }
+                None => return Ok(()),
+            },
+            Some(first) = terms.out.recv() => {
+                let mut next = Some(first);
+                let mut n = 0;
+                while let Some(o) = next.take() {
+                    n += 1;
+                    match o {
+                        // Output of a session already dropped (detach, lagging) is ignored.
+                        TermOut::Data(session, data) => {
+                            if terms.attached.0.contains_key(&session) {
+                                send(&mut s, &Frame::Term { session, data }, wt).await?;
+                                if let Some(a) = terms.attached.0.get(&session) {
+                                    a.sent_one();
+                                }
+                            }
+                        }
+                        TermOut::Ended(session, why) => {
+                            if terms.attached.remove(session) {
+                                send(&mut s, &detached(session, why), wt).await?;
+                            }
+                        }
+                    }
+                    if n < TERM_BURST {
+                        next = terms.out.try_recv().ok();
+                    }
+                }
+            }
+            Some(done) = calls.join_next() => {
+                if let Ok(m) = done {
+                    send(&mut s, &json(&m), wt).await?;
+                }
+            }
+            e = events.recv() => match e {
+                Ok((event, payload)) => send(&mut s, &json(&Msg::Event { event, payload }), wt).await?,
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => return Ok(()),
+            },
             _ = ping.tick() => {
                 if s.last_heard().is_some_and(|h| h.elapsed() >= ctx.tuning.idle_after) {
                     bail!("idle");
                 }
                 tokio::time::timeout(wt, s.ping()).await.map_err(|_| anyhow!("peer stopped reading"))??;
-                continue;
             }
-            Some(done) = calls.join_next() => match done {
-                Ok(m) => m,
-                Err(_) => continue,
-            },
-            f = s.recv(), if calls.len() < MAX_INFLIGHT => match f? {
-                Some(Frame::Json(v)) => match serde_json::from_value::<Msg>(v) {
-                    Ok(Msg::Call { id, call, args }) => {
-                        let host = ctx.host.clone();
-                        calls.spawn(async move {
-                            let r = std::panic::AssertUnwindSafe(dispatch::dispatch(host, &call, args)).catch_unwind().await;
-                            match r {
-                                Ok(Ok(ok)) => Msg::Ok { id, ok },
-                                Ok(Err(err)) => Msg::Err { id, err },
-                                Err(_) => Msg::Err { id, err: "internal error".into() },
-                            }
-                        });
-                        continue;
-                    }
-                    Ok(_) => continue,
-                    // A newer app may send what we don't know yet; garbage fails in recv instead.
-                    Err(e) => {
-                        ctx.refused(Some(format!("skipped a message from {fp}: {e}")));
-                        continue;
-                    }
-                },
-                Some(Frame::Term { .. }) => continue,
-                None => return Ok(()),
-            },
-            e = events.recv() => match e {
-                Ok((event, payload)) => Msg::Event { event, payload },
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => return Ok(()),
-            },
-        };
-        send(&mut s, &out, wt).await?;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ctx(dir: &Path, allowed: &[u8]) -> Ctx {
+        let set: HashSet<Vec<u8>> = [allowed.to_vec()].into();
+        let (allowed_tx, allowed) = watch::channel(set);
+        Ctx {
+            host: Arc::new(Host::new(dir.to_path_buf())),
+            dir: dir.to_path_buf(),
+            key: Keypair::generate(),
+            tuning: Tuning {
+                poll_every: Duration::from_secs(3),
+                write_timeout: Duration::from_secs(15),
+                ping_every: Duration::from_secs(30),
+                idle_after: Duration::from_secs(90),
+            },
+            terms: None,
+            allowed_tx,
+            allowed,
+            events: broadcast::channel(4).0,
+            handshakes: Arc::new(Semaphore::new(1)),
+            per_ip: Arc::default(),
+            stamps: std::sync::Mutex::default(),
+            generations: std::sync::Mutex::default(),
+            refusals: std::sync::Mutex::new(Refusals::new(Instant::now())),
+            refreshing: std::sync::Mutex::new(()),
+        }
+    }
+
+    #[test]
+    fn the_newest_stamp_wins_even_if_its_connection_starts_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = b"phone".to_vec();
+        let c = ctx(dir.path(), &key);
+        let (older, newer) = ([1u8; 12], [2u8; 12]);
+        c.check(&key, &older).unwrap();
+        c.check(&key, &newer).unwrap();
+        // The newer connection reaches its loop first; the older one arrives late and must leave.
+        let g = c.generation(&key).unwrap();
+        assert_eq!(*g.borrow(), newer);
+        assert_eq!(c.check(&key, &older), Err("replayed handshake"));
+        assert_eq!(c.check(b"other", &[3u8; 12]), Err("unknown device"));
+        assert_eq!(*c.generation(&key).unwrap().borrow(), newer);
+    }
 
     #[test]
     fn refusal_lines_are_rate_limited_per_window() {
