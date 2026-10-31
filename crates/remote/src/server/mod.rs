@@ -2,8 +2,10 @@
 pub mod dispatch;
 pub mod store;
 
+use crate::frames::{FrameIo, Plain};
+use crate::local::UnixLink;
 use crate::msg::{Msg, PairedReply};
-use crate::noise::{self, fingerprint, Accepted, Keypair, Link, Secure, Stamp};
+use crate::noise::{self, fingerprint, Accepted, Keypair, Secure, Stamp};
 use crate::wire::Frame;
 use crate::ws::{self, WsLink};
 use anyhow::{anyhow, bail, Context, Result};
@@ -16,7 +18,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream, UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
@@ -61,6 +63,8 @@ pub struct Server {
     dir: PathBuf,
     key: Keypair,
     listeners: Vec<TcpListener>,
+    /// The desktop's local socket; made a tokio listener in `run`.
+    local: Option<std::os::unix::net::UnixListener>,
     tuning: Tuning,
 }
 
@@ -84,7 +88,7 @@ impl Server {
             ping_every: Duration::from_secs(30),
             idle_after: Duration::from_secs(90),
         };
-        Ok(Server { host, dir, key, listeners, tuning })
+        Ok(Server { host, dir, key, listeners, local: None, tuning })
     }
 
     pub fn local_addrs(&self) -> Vec<SocketAddr> {
@@ -93,6 +97,25 @@ impl Server {
 
     pub fn public_key(&self) -> Vec<u8> {
         self.key.public.clone()
+    }
+
+    /// Also serve plaintext frames on a unix socket at `path`, for the desktop on this machine.
+    /// A stale socket there is replaced. The socket is 0600 and its directory 0700: those modes
+    /// are the access check, as local connections carry no device key.
+    pub fn local_socket(mut self, path: &Path) -> Result<Server> {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        let dir = path.parent().ok_or_else(|| anyhow!("bad local socket path {}", path.display()))?;
+        store::ensure_dir(dir)?;
+        match std::fs::symlink_metadata(path) {
+            Ok(m) if m.file_type().is_socket() => std::fs::remove_file(path).with_context(|| format!("remove stale {}", path.display()))?,
+            Ok(_) => bail!("{} exists and is not a socket", path.display()),
+            Err(_) => {}
+        }
+        let l = std::os::unix::net::UnixListener::bind(path).with_context(|| format!("bind {}", path.display()))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        l.set_nonblocking(true)?;
+        self.local = Some(l);
+        Ok(self)
     }
 
     /// Inbox poll + device-list refresh period (default 3 s; tests use less).
@@ -146,12 +169,17 @@ impl Server {
         for l in self.listeners {
             tasks.spawn(accept_loop(ctx.clone(), l, conn_tx.clone()));
         }
+        let (local_tx, mut local_rx) = mpsc::channel::<UnixStream>(64);
+        if let Some(l) = self.local {
+            tasks.spawn(local_accept_loop(ctx.clone(), UnixListener::from_std(l)?, local_tx.clone()));
+        }
         tasks.spawn(inbox_loop(ctx.clone()));
         tasks.spawn(devices_loop(ctx.clone()));
         let mut conns = JoinSet::new();
         loop {
             tokio::select! {
                 Some((stream, peer, gate)) = conn_rx.recv() => { conns.spawn(connection(ctx.clone(), stream, peer, gate)); }
+                Some(stream) = local_rx.recv() => { conns.spawn(local(ctx.clone(), stream)); }
                 Some(_) = conns.join_next() => {}
                 Some(r) = tasks.join_next() => { r.map_err(|e| anyhow!("server task failed: {e}"))?; }
             }
@@ -334,6 +362,26 @@ async fn accept_loop(ctx: Arc<Ctx>, l: TcpListener, tx: mpsc::Sender<(TcpStream,
     }
 }
 
+/// Local peers skip the handshake gate: the socket's file mode already admitted them.
+async fn local_accept_loop(ctx: Arc<Ctx>, l: UnixListener, tx: mpsc::Sender<UnixStream>) {
+    let mut pause = Duration::ZERO;
+    loop {
+        match l.accept().await {
+            Ok((stream, _)) => {
+                pause = Duration::ZERO;
+                if tx.send(stream).await.is_err() {
+                    return;
+                }
+            }
+            Err(e) => {
+                ctx.refused(Some(format!("accept local: {e}")));
+                pause = (pause * 2).clamp(Duration::from_millis(100), Duration::from_secs(1));
+                tokio::time::sleep(pause).await;
+            }
+        }
+    }
+}
+
 fn ticker(every: Duration) -> tokio::time::Interval {
     let mut t = tokio::time::interval(every);
     t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -384,7 +432,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
 }
 
 /// Send within the write timeout; a peer that stops reading is closed.
-async fn send<L: Link>(s: &mut Secure<L>, m: &Msg, within: Duration) -> Result<()> {
+async fn send<F: FrameIo>(s: &mut F, m: &Msg, within: Duration) -> Result<()> {
     let f = Frame::Json(serde_json::to_value(m)?);
     tokio::time::timeout(within, s.send(&f)).await.map_err(|_| anyhow!("peer stopped reading"))?
 }
@@ -425,11 +473,19 @@ async fn connection(ctx: Arc<Ctx>, stream: TcpStream, peer: SocketAddr, gate: Ga
         }
         Accepted::Device(s, stamp) => {
             let fp = fingerprint(s.remote_key());
-            (device(&ctx, s, stamp).await, fp)
+            let key = s.remote_key().to_vec();
+            (device(&ctx, s, Some((key, stamp))).await, fp)
         }
     };
     if let Err(e) = res {
         log(&ctx.dir, &format!("closed {fp}: {e:#}"));
+    }
+}
+
+/// A desktop on the local socket: no key, so no stamp, take-over, touch or revocation.
+async fn local(ctx: Arc<Ctx>, stream: UnixStream) {
+    if let Err(e) = device(&ctx, Plain::new(UnixLink::new(stream)), None).await {
+        log(&ctx.dir, &format!("closed local: {e:#}"));
     }
 }
 
@@ -447,22 +503,39 @@ async fn pairing(ctx: &Ctx, mut s: Conn, secret: Option<[u8; 32]>) -> Result<()>
     send(&mut s, &reply, ctx.tuning.write_timeout).await
 }
 
-async fn device(ctx: &Ctx, mut s: Conn, stamp: Stamp) -> Result<()> {
-    let key = s.remote_key().to_vec();
-    let fp = fingerprint(&key);
-    let wt = ctx.tuning.write_timeout;
-    // Newest wins: a phone that reconnects replaces its old (maybe half-dead) connection.
-    let (mut generation, mine) = ctx.take_over(&key);
-    {
-        let (dir, key) = (ctx.dir.clone(), key.clone());
-        blocking(move || store::touch_device(&dir, &key, dat_api::now(), stamp)).await?;
+/// `changed()` of a watch that may be absent; an absent one never changes.
+async fn changed<T>(rx: &mut Option<watch::Receiver<T>>) -> Result<(), watch::error::RecvError> {
+    match rx {
+        Some(r) => r.changed().await,
+        None => std::future::pending().await,
     }
-    let mut allowed = ctx.allowed.clone();
+}
+
+/// The call loop. `who` is a phone's key and handshake stamp; None is the local socket,
+/// which has no device record, no newest-wins and no revocation.
+async fn device<F: FrameIo>(ctx: &Ctx, mut s: F, who: Option<(Vec<u8>, Stamp)>) -> Result<()> {
+    let fp = who.as_ref().map_or_else(|| "local".to_string(), |(k, _)| fingerprint(k));
+    let wt = ctx.tuning.write_timeout;
+    let (mut generation, mut allowed, mut mine, mut key) = (None, None, 0, None);
+    if let Some((k, stamp)) = who {
+        // Newest wins: a phone that reconnects replaces its old (maybe half-dead) connection.
+        let (g, m) = ctx.take_over(&k);
+        (generation, mine) = (Some(g), m);
+        {
+            let (dir, k) = (ctx.dir.clone(), k.clone());
+            blocking(move || store::touch_device(&dir, &k, dat_api::now(), stamp)).await?;
+        }
+        allowed = Some(ctx.allowed.clone());
+        key = Some(k);
+    }
     let mut events = ctx.events.subscribe();
     let mut calls: JoinSet<Msg> = JoinSet::new();
     let mut ping = ticker(ctx.tuning.ping_every);
     ping.tick().await;
-    let revoked = |a: &mut watch::Receiver<HashSet<Vec<u8>>>| !a.borrow_and_update().contains(&key);
+    let revoked = |a: &mut Option<watch::Receiver<HashSet<Vec<u8>>>>| match (a, &key) {
+        (Some(a), Some(k)) => !a.borrow_and_update().contains(k),
+        _ => false,
+    };
     if revoked(&mut allowed) {
         log(&ctx.dir, &format!("revoked {fp}: closed"));
         return Ok(());
@@ -471,7 +544,7 @@ async fn device(ctx: &Ctx, mut s: Conn, stamp: Stamp) -> Result<()> {
         // Calls run concurrently and may answer out of order.
         let out = tokio::select! {
             biased;
-            r = allowed.changed() => {
+            r = changed(&mut allowed) => {
                 if r.is_err() {
                     return Ok(()); // the server is shutting down
                 }
@@ -481,17 +554,17 @@ async fn device(ctx: &Ctx, mut s: Conn, stamp: Stamp) -> Result<()> {
                 }
                 continue;
             }
-            _ = generation.changed() => {
-                if *generation.borrow_and_update() != mine {
+            _ = changed(&mut generation) => {
+                if generation.as_mut().is_some_and(|g| *g.borrow_and_update() != mine) {
                     bail!("replaced by a newer connection");
                 }
                 continue;
             }
             _ = ping.tick() => {
-                if s.link().last_heard().is_some_and(|h| h.elapsed() >= ctx.tuning.idle_after) {
+                if s.last_heard().is_some_and(|h| h.elapsed() >= ctx.tuning.idle_after) {
                     bail!("idle");
                 }
-                tokio::time::timeout(wt, s.link_mut().ping()).await.map_err(|_| anyhow!("peer stopped reading"))??;
+                tokio::time::timeout(wt, s.ping()).await.map_err(|_| anyhow!("peer stopped reading"))??;
                 continue;
             }
             Some(done) = calls.join_next() => match done {

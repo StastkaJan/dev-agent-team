@@ -1,4 +1,5 @@
 //! The phone side: calls and events over one Noise IK connection.
+use crate::frames::FrameIo;
 use crate::msg::{Msg, PairRequest};
 use crate::noise::{self, Keypair};
 use crate::pair::PairCode;
@@ -68,12 +69,17 @@ impl Client {
         })
         .await
         .map_err(|_| anyhow!("connect timed out"))??;
+        Ok(Client::start(secure, opts))
+    }
+
+    /// Run the connection task over an established transport.
+    pub(crate) fn start<F: FrameIo + 'static>(io: F, opts: ClientOptions) -> Client {
         let (tx, rx) = mpsc::unbounded_channel();
         let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
         let (events, _) = broadcast::channel(64);
         let (closed_tx, closed) = watch::channel(false);
-        tokio::spawn(run(secure, rx, pending.clone(), events.clone(), closed_tx, opts.idle));
-        Ok(Client { tx, call_timeout: opts.call_timeout, next: AtomicU64::new(1), pending, events, closed })
+        tokio::spawn(run(io, rx, pending.clone(), events.clone(), closed_tx, opts.idle));
+        Client { tx, call_timeout: opts.call_timeout, next: AtomicU64::new(1), pending, events, closed }
     }
 
     /// One call; "disconnected" if the link drops before the answer, "call timed out" past the call timeout.
@@ -124,8 +130,8 @@ impl Client {
     }
 }
 
-async fn run<L: noise::Link>(
-    mut secure: noise::Secure<L>,
+async fn run<F: FrameIo>(
+    mut secure: F,
     mut rx: mpsc::UnboundedReceiver<Out>,
     pending: Pending,
     events: broadcast::Sender<(String, Value)>,
@@ -143,11 +149,11 @@ async fn run<L: noise::Link>(
     // Probes waiting for activity heard after the instant they asked.
     let mut probes: Vec<(Instant, oneshot::Sender<()>)> = vec![];
     let mut probe_tick = tokio::time::interval(Duration::from_millis(25));
-    let heard_since = |s: &noise::Secure<L>, t: Instant| s.link().last_heard().is_some_and(|h| h > t);
+    let heard_since = |s: &F, t: Instant| s.last_heard().is_some_and(|h| h > t);
     loop {
         tokio::select! {
             _ = tick.tick() => {
-                if secure.link().last_heard().is_some_and(|h| h.elapsed() >= idle) {
+                if secure.last_heard().is_some_and(|h| h.elapsed() >= idle) {
                     break;
                 }
             }
@@ -179,7 +185,7 @@ async fn run<L: noise::Link>(
                 }
                 Some(Out::Probe(p)) => {
                     let at = Instant::now();
-                    if !matches!(tokio::time::timeout(IDLE_TICK, secure.link_mut().ping()).await, Ok(Ok(()))) {
+                    if !matches!(tokio::time::timeout(IDLE_TICK, secure.ping()).await, Ok(Ok(()))) {
                         break;
                     }
                     probes.push((at, p));

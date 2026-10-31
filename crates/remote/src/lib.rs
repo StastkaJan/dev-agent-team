@@ -1,8 +1,13 @@
 //! dat-remote: protocol and client for controlling the host from a phone.
 //! The host side lives behind the `server` feature.
 
+pub mod frames;
+#[cfg(unix)]
+pub mod local;
 pub mod msg;
 pub mod noise;
+#[cfg(test)]
+pub(crate) mod testlink;
 pub mod pair;
 pub mod wire;
 pub mod ws;

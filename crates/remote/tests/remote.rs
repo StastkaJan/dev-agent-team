@@ -513,3 +513,68 @@ async fn an_unknown_message_is_skipped_not_fatal() {
     assert_eq!(reply, Some(Frame::Json(json!({"id": 1, "ok": []}))));
     logged(&t, "skipped a message from", Duration::from_secs(2)).await;
 }
+
+fn local_host(t: &TestHost) -> Arc<dat_api::Host> {
+    t.fake_dat(r#"echo '{"coding":true,"reviews":true}'"#);
+    Arc::new(dat_api::Host::with_bin(t.host.root.clone(), t.host.bin.clone()))
+}
+
+#[tokio::test]
+async fn the_local_socket_serves_the_desktop_without_a_key() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = TestHost::new();
+    let sock = remote_dir(&t.host.root).join("local.sock");
+    let s = Server::bind(local_host(&t), &[]).await.unwrap().poll_every(Duration::from_millis(100)).local_socket(&sock).unwrap();
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&sock), 0o600);
+    assert_eq!(mode(sock.parent().unwrap()), 0o700);
+    tokio::spawn(s.run());
+    let cl = Client::connect_local(&sock).await.unwrap();
+    let mut events = cl.events();
+    assert_eq!(cl.call("inbox", json!({})).await.unwrap(), json!([]));
+    assert_eq!(cl.call("settings", json!({})).await.unwrap_err(), "not allowed remotely");
+    t.sql(r#"INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('T-1', 'NEEDS_INFO', 1, 1, '{}');
+             INSERT INTO inbox (id, team_id, kind, title, body_json, state, created_at) VALUES ('q1', 'T-1', 'needs_info', 'Q', '{}', 'open', 1)"#);
+    let (name, payload) = loop {
+        let e = tokio::time::timeout(Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
+        if e.1 == json!(1) { break e; }
+    };
+    assert_eq!((name.as_str(), payload), ("inbox-changed", json!(1)));
+    assert!(store::devices(&remote_dir(&t.host.root)).unwrap().is_empty(), "no device record for the desktop");
+}
+
+#[tokio::test]
+async fn a_second_bind_replaces_the_stale_socket() {
+    let t = TestHost::new();
+    let host = local_host(&t);
+    let sock = remote_dir(&t.host.root).join("local.sock");
+    let first = tokio::spawn(Server::bind(host.clone(), &[]).await.unwrap().local_socket(&sock).unwrap().run());
+    Client::connect_local(&sock).await.unwrap();
+    first.abort();
+    let _ = first.await;
+    assert!(sock.exists(), "the stale socket is left behind");
+    assert!(Client::connect_local(&sock).await.is_err());
+    tokio::spawn(Server::bind(host, &[]).await.unwrap().local_socket(&sock).unwrap().run());
+    let cl = Client::connect_local(&sock).await.unwrap();
+    assert_eq!(cl.call("inbox", json!({})).await.unwrap(), json!([]));
+}
+
+#[tokio::test]
+async fn a_local_client_that_stops_reading_is_dropped_within_the_write_timeout() {
+    use dat_remote::frames::{FrameIo, Plain};
+    let t = TestHost::new();
+    let sock = remote_dir(&t.host.root).join("local.sock");
+    let s = Server::bind(local_host(&t), &[]).await.unwrap().write_timeout(Duration::from_millis(300)).local_socket(&sock).unwrap();
+    tokio::spawn(s.run());
+    let cache = t.host.root.join("data/cache").join(t.host.active_profile()).join("tickets.json");
+    std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    std::fs::write(&cache, json!({"x": "y".repeat(1 << 20)}).to_string()).unwrap();
+    let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+    let mut s = Plain::new(dat_remote::local::UnixLink::new(stream));
+    // 32 MiB of answers this client never reads.
+    for id in 0..32 {
+        s.send(&Frame::Json(json!({"id": id, "call": "cached", "args": {"name": "tickets"}}))).await.unwrap();
+    }
+    logged(&t, "closed local: peer stopped reading", Duration::from_secs(3)).await;
+    drop(s);
+}

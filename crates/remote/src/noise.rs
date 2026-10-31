@@ -321,23 +321,14 @@ mod tests {
     use super::*;
     use crate::wire::Frame;
     use serde_json::json;
-    use tokio::sync::mpsc;
+    use crate::testlink::{pipe, Mem};
 
-    pub struct Mem { tx: mpsc::UnboundedSender<Vec<u8>>, rx: mpsc::UnboundedReceiver<Vec<u8>> }
-    impl Link for Mem {
-        async fn send(&mut self, m: Vec<u8>) -> anyhow::Result<()> { self.tx.send(m).map_err(|_| anyhow::anyhow!("closed")) }
-        async fn recv(&mut self) -> anyhow::Result<Option<Vec<u8>>> { Ok(self.rx.recv().await) }
-    }
     /// A check that admits only `pk`, at any stamp.
     fn only(pk: Vec<u8>) -> impl FnOnce(&[u8], &Stamp) -> Result<(), &'static str> {
         move |k, _| if k == pk { Ok(()) } else { Err("unknown device") }
     }
     fn nobody(_: &[u8], _: &Stamp) -> Result<(), &'static str> {
         Err("unknown device")
-    }
-    fn pipe() -> (Mem, Mem) {
-        let (a, b) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
-        (Mem { tx: a.0, rx: b.1 }, Mem { tx: b.0, rx: a.1 })
     }
 
     #[tokio::test]
