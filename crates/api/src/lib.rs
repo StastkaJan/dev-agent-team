@@ -8,7 +8,8 @@ pub use db::*;
 mod job;
 pub use job::*;
 mod cli;
-pub use cli::*;
+mod review;
+pub use review::*;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

@@ -2,6 +2,7 @@
 
 use crate::Host;
 use serde_json::Value;
+use std::path::{Path, PathBuf};
 
 impl Host {
     /// Front-end errors land in data/app-ui-errors.log (the webview has no visible console).
@@ -35,14 +36,317 @@ impl Host {
     }
 }
 
+/// Worker names reach dat as argv after `--`; this keeps them to dat's own rule.
+fn worker_name(name: &str) -> Result<(), String> {
+    if (1..=128).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') { Ok(()) }
+    else { Err(format!("invalid worker name {name:?}")) }
+}
+
+/// config/local/<profile>/profile.yaml: where workers live (spec §7.1).
+fn local_profile_file(root: &Path, profile: &str) -> Result<PathBuf, String> {
+    if profile.is_empty() || !profile.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err("invalid profile name".into());
+    }
+    Ok(root.join("config/local").join(profile).join("profile.yaml"))
+}
+
+/// Why a `dat worker setup` ended without its `done` line: the exit status and the end of
+/// dat's own stderr (at most 2 KiB).
+fn setup_failure(status: &str, stderr: &str) -> String {
+    let err = stderr.trim().trim_start_matches("Error: ");
+    let mut cut = err.len().saturating_sub(2048);
+    while !err.is_char_boundary(cut) { cut += 1; }
+    let tail = &err[cut..];
+    let mut msg = format!("dat worker setup ended without a result ({status})");
+    if !tail.is_empty() {
+        msg.push_str(": ");
+        if cut > 0 { msg.push('…'); }
+        msg.push_str(tail);
+    }
+    msg
+}
+
+/// Running chat: dat's PID and, for Claude, its container.
+static CHAT: std::sync::Mutex<Option<(u32, Option<String>)>> = std::sync::Mutex::new(None);
+
+impl Host {
+    pub async fn settings(&self) -> Result<Value, String> {
+        self.dat_json(vec!["settings".into()]).await
+    }
+
+    pub async fn settings_action(&self, action: String, input: Value) -> Result<Value, String> {
+        if !matches!(action.as_str(), "save" | "profile" | "reset" | "doctor" | "secret" | "install" | "remove" | "workers" | "workers-save") {
+            return Err("Unknown settings action".into());
+        }
+        let value = serde_json::from_str(&self.dat_input(vec!["settings".into(), "--action".into(), action], Some(input.to_string())).await?)
+            .map_err(|e| e.to_string())?;
+        Ok(value)
+    }
+
+    /// Live status of every worker (`dat worker status --json`): each within 15 s, in parallel.
+    pub async fn worker_status(&self) -> Result<Value, String> {
+        self.dat_json(vec!["worker".into(), "status".into(), "--json".into()]).await
+    }
+
+    /// Test connection: `dat worker check --json`, failures in the result.
+    pub async fn worker_check(&self, name: String) -> Result<Value, String> {
+        worker_name(&name)?;
+        self.dat_json(vec!["worker".into(), "check".into(), "--json".into(), "--".into(), name]).await
+    }
+
+    /// Streams `dat worker setup --json` into `on_event`; one setup per worker at a time. Returns
+    /// the final `{"done": true, "ok": …}` line (with `"error"` when setup couldn't start).
+    pub async fn worker_setup(&self, name: String, on_event: impl Fn(Value) + Send + 'static) -> Result<Value, String> {
+        worker_name(&name)?;
+        static RUNNING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        {
+            let mut running = RUNNING.lock().unwrap();
+            if running.contains(&name) {
+                return Err(format!("{name} is already being set up"));
+            }
+            running.push(name.clone());
+        }
+        let n = name.clone();
+        let (root, bin) = (self.root.clone(), self.bin.clone());
+        let result = tokio::task::spawn_blocking(move || {
+            use std::io::{BufRead, Read};
+            use std::process::{Command, Stdio};
+            let mut child = Command::new(&bin).arg("--root").arg(&root).args(["worker", "setup", "--json", "--"]).arg(&n)
+                .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+            // stderr is drained alongside, so a chatty one can't fill its pipe and stall setup.
+            let mut stderr = child.stderr.take().unwrap();
+            let drain = std::thread::spawn(move || { let mut s = String::new(); let _ = stderr.read_to_string(&mut s); s });
+            let mut done = Value::Null;
+            for line in std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
+                let Ok(e) = serde_json::from_str::<Value>(&line) else { continue };
+                if e["done"] == true { done = e; } else { on_event(e); }
+            }
+            let status = child.wait().map_err(|e| e.to_string())?;
+            let err = drain.join().unwrap_or_default();
+            if status.success() && !done.is_null() { Ok(done) } else { Err(setup_failure(&status.to_string(), &err)) }
+        }).await.map_err(|e| e.to_string());
+        RUNNING.lock().unwrap().retain(|x| x != &name);
+        result?
+    }
+
+    /// Open config file: the active profile's local file, made first if missing (as `{}`: an
+    /// empty overlay would replace the whole profile).
+    pub fn local_profile_file_ensured(&self) -> Result<PathBuf, String> {
+        let profile = self.active_profile();
+        let file = local_profile_file(&self.root, &profile)?;
+        if !file.exists() {
+            use std::io::Write;
+            std::fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
+            // create_new: never clobber a file a save wrote in between.
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&file) {
+                Ok(mut f) => f.write_all(format!("# Your settings for profile {profile}, on top of profiles/{profile}/profile.yaml; not in Git.\n{{}}\n").as_bytes())
+                    .map_err(|e| e.to_string())?,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Ok(file)
+    }
+
+    /// `local://<repo>/pr/<id>` → the sandbox PR's review page.
+    pub fn local_pr_page(&self, url: &str) -> Result<PathBuf, String> {
+        let rest = url.strip_prefix("local://").ok_or_else(|| format!("can't open {url}"))?;
+        let (repo, id) = rest.split_once("/pr/").ok_or_else(|| format!("unexpected local url {url}"))?;
+        let page = self.root.join("data/local/prs").join(repo).join(format!("{id}.html"));
+        if !page.exists() {
+            return Err(format!("no review page for {url} (created when the PR is opened or updated)"));
+        }
+        Ok(page)
+    }
+
+    /// Live usage via `dat creds --refresh` (one tiny Haiku call per credential).
+    pub async fn refresh_creds(&self) -> Result<(), String> {
+        self.dat(vec!["creds".into(), "--refresh".into()]).await.map(|_| ())
+    }
+
+    /// My tickets from the tracker with their team state.
+    pub async fn tickets(&self) -> Result<Value, String> {
+        let v = self.dat_json(vec!["tickets".into(), "--json".into()]).await?;
+        self.save_cache("tickets", &v);
+        Ok(v)
+    }
+
+    /// One ticket with description and every comment.
+    pub async fn ticket(&self, key: String) -> Result<Value, String> {
+        self.dat_json(vec!["ticket".into(), key]).await
+    }
+
+    /// Open PRs where I'm a reviewer (`{requests, errors}`).
+    pub async fn review_requests(&self) -> Result<Value, String> {
+        let v = self.dat_json(vec!["review-requests".into()]).await?;
+        self.save_cache("review_requests", &v);
+        Ok(v)
+    }
+
+    pub async fn start_review(&self, repo: String, id: u64, package: Option<String>, subagents: Option<bool>, claude: Option<bool>, codex: Option<bool>, instructions: Option<String>) -> Result<(), String> {
+        let mut args = vec!["review".into(), repo, id.to_string(), "--package".into(), package.unwrap_or_else(|| "team".into())];
+        if subagents == Some(true) { args.push("--subagents".into()); }
+        if codex == Some(true) { args.push("--codex".into()); }
+        if claude == Some(false) { args.push("--no-claude".into()); }
+        if let Some(text) = instructions.filter(|t| !t.trim().is_empty()) { args.extend(["--instructions".into(), text]); }
+        self.dat(args).await.map(|_| ())
+    }
+
+    pub async fn stop_action(&self, key: String) -> Result<(), String> {
+        self.dat(vec!["stop".into(), key]).await?;
+        Ok(())
+    }
+
+    pub async fn start_ticket(&self, key: String, package: Option<String>, subagents: Option<bool>, instructions: Option<String>) -> Result<(), String> {
+        let mut args = vec!["start".into(), key, "--package".into(), package.unwrap_or_else(|| "team".into())];
+        if subagents == Some(true) { args.push("--subagents".into()); }
+        if let Some(text) = instructions.filter(|t| !t.trim().is_empty()) { args.extend(["--instructions".into(), text]); }
+        self.dat(args).await.map(|_| ())
+    }
+
+    pub async fn start_chat(&self, summary: String, conversation: String, package: Option<String>, subagents: Option<bool>, instructions: Option<String>) -> Result<String, String> {
+        let mut args = vec!["start-chat".into(), "--summary".into(), summary, "--package".into(), package.unwrap_or_else(|| "team".into())];
+        if subagents == Some(true) { args.push("--subagents".into()); }
+        if let Some(text) = instructions.filter(|t| !t.trim().is_empty()) { args.extend(["--instructions".into(), text]); }
+        self.dat_input(args, Some(conversation)).await.map(|key| key.trim().to_string())
+    }
+
+    pub async fn chat_providers(&self) -> Result<Value, String> {
+        self.dat_json(vec!["chat".into(), "--providers".into()]).await
+    }
+
+    /// Streams a chat reply's deltas to `on_event`; dat holds the tokens and API keys, the app doesn't.
+    pub async fn chat(&self, request: Value, on_event: impl Fn(Value) + Send + 'static) -> Result<Value, String> {
+        let (root, bin) = (self.root.clone(), self.bin.clone());
+        tokio::task::spawn_blocking(move || {
+            use std::io::{BufRead, Read, Write};
+            use std::process::{Command, Stdio};
+            let mut child = Command::new(&bin).arg("--root").arg(&root).arg("chat")
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+            *CHAT.lock().unwrap() = Some((child.id(), None));
+            child.stdin.take().unwrap().write_all(request.to_string().as_bytes()).map_err(|e| e.to_string())?;
+            let mut done = Value::Null;
+            for line in std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
+                let Ok(e) = serde_json::from_str::<Value>(&line) else { continue };
+                match e["type"].as_str() {
+                    Some("started") => *CHAT.lock().unwrap() = Some((child.id(), e["container"].as_str().map(String::from))),
+                    Some("done") => done = e,
+                    _ => on_event(e),
+                }
+            }
+            let mut err = String::new();
+            let _ = child.stderr.take().unwrap().read_to_string(&mut err);
+            let ok = child.wait().map_err(|e| e.to_string())?.success();
+            *CHAT.lock().unwrap() = None;
+            if ok { Ok(done) } else { Err(err.trim().trim_start_matches("Error: ").to_string()) }
+        }).await.map_err(|e| e.to_string())?
+    }
+
+    pub fn chat_stop(&self) {
+        if let Some((pid, container)) = CHAT.lock().unwrap().take() {
+            if let Some(c) = container {
+                let _ = std::process::Command::new("docker").args(["rm", "-f", &c]).output();
+            }
+            let _ = std::process::Command::new("kill").arg(pid.to_string()).output();
+        }
+    }
+
+    pub async fn app_packages(&self) -> Result<Value, String> {
+        self.dat_json(vec!["app-packages".into()]).await
+    }
+
+    pub async fn packages(&self) -> Result<Value, String> {
+        self.dat_json(vec!["packages".into()]).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::testing::TestHost;
+
     #[test]
     fn only_known_lists_are_cached() {
-        let t = crate::testing::TestHost::new();
+        let t = TestHost::new();
         t.host.save_cache("tickets", &serde_json::json!([1]));
         assert_eq!(t.host.cached("tickets".into()), Some(serde_json::json!([1])));
         assert_eq!(t.host.cached("../etc".into()), None);
         assert!(t.dir.path().join("data/cache/default/tickets.json").is_file());
+    }
+
+    #[test]
+    fn worker_names_are_checked_before_they_reach_dat() {
+        assert!(worker_name("desk-pc_2").is_ok());
+        for bad in ["", "a b", "a/b", "x;y", &"x".repeat(129)] {
+            assert!(worker_name(bad).is_err(), "{bad:?}");
+        }
+        assert!(local_profile_file(std::path::Path::new("/r"), "a/b").is_err());
+        assert_eq!(local_profile_file(std::path::Path::new("/r"), "e2e").unwrap(), std::path::Path::new("/r/config/local/e2e/profile.yaml"));
+    }
+
+    #[test]
+    fn a_setup_without_a_result_says_why() {
+        assert_eq!(setup_failure("exit status: 1", ""), "dat worker setup ended without a result (exit status: 1)");
+        assert_eq!(setup_failure("exit status: 1", "Error: no such worker x\n"), "dat worker setup ended without a result (exit status: 1): no such worker x");
+        let long = format!("{}é{}", "a".repeat(10), "b".repeat(2047));
+        let m = setup_failure("signal: 9", &long);
+        assert!(m.ends_with(&"b".repeat(2047)) && m.contains(": …"), "{m}");
+    }
+
+    #[tokio::test]
+    async fn start_ticket_passes_its_options() {
+        let t = TestHost::new();
+        // The fake fails unless it got exactly the expected argv; blank instructions are dropped.
+        t.fake_dat(r#"shift 2; [ "$*" = "start T-1 --package team --subagents" ] || { echo "Error: got $*" >&2; exit 1; }"#);
+        t.host.start_ticket("T-1".into(), None, Some(true), Some("  ".into())).await.unwrap();
+        t.fake_dat(r#"shift 2; [ "$*" = "start T-1 --package qa --subagents --instructions be brief" ] || { echo "Error: got $*" >&2; exit 1; }"#);
+        t.host.start_ticket("T-1".into(), Some("qa".into()), Some(true), Some("be brief".into())).await.unwrap();
+        t.fake_dat(r#"shift 2; [ "$*" = "review app 7 --package team --codex --no-claude" ] || { echo "Error: got $*" >&2; exit 1; }"#);
+        t.host.start_review("app".into(), 7, None, None, Some(false), Some(true), None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn worker_setup_streams_until_done() {
+        let t = TestHost::new();
+        t.fake_dat(r#"echo '{"step":"ssh"}'; echo 'noise'; echo '{"done":true,"ok":true}'"#);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let s = seen.clone();
+        let done = t.host.worker_setup("tower".into(), move |e| s.lock().unwrap().push(e)).await.unwrap();
+        assert_eq!(done, serde_json::json!({"done": true, "ok": true}));
+        assert_eq!(*seen.lock().unwrap(), vec![serde_json::json!({"step": "ssh"})]);
+        t.fake_dat(r#"echo "Error: no such worker" >&2; exit 1"#);
+        let e = t.host.worker_setup("tower".into(), |_| {}).await.unwrap_err();
+        assert!(e.ends_with(": no such worker"), "{e}");
+        assert!(t.host.worker_setup("a b".into(), |_| {}).await.unwrap_err().contains("invalid worker name"));
+    }
+
+    #[tokio::test]
+    async fn tickets_are_cached() {
+        let t = TestHost::new();
+        t.fake_dat(r#"echo '[{"key":"T-1"}]'"#);
+        assert_eq!(t.host.tickets().await.unwrap()[0]["key"], "T-1");
+        assert_eq!(t.host.cached("tickets".into()).unwrap()[0]["key"], "T-1");
+    }
+
+    #[test]
+    fn the_local_profile_file_is_made_once() {
+        let t = TestHost::new();
+        let f = t.host.local_profile_file_ensured().unwrap();
+        assert_eq!(f, t.dir.path().join("config/local/default/profile.yaml"));
+        assert!(std::fs::read_to_string(&f).unwrap().ends_with("{}\n"));
+        std::fs::write(&f, "mine: 1\n").unwrap();
+        t.host.local_profile_file_ensured().unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "mine: 1\n");
+    }
+
+    #[test]
+    fn local_pr_pages_resolve_inside_the_root() {
+        let t = TestHost::new();
+        let page = t.dir.path().join("data/local/prs/app/3.html");
+        std::fs::create_dir_all(page.parent().unwrap()).unwrap();
+        std::fs::write(&page, "").unwrap();
+        assert_eq!(t.host.local_pr_page("local://app/pr/3").unwrap(), page);
+        assert!(t.host.local_pr_page("local://app/pr/4").unwrap_err().starts_with("no review page"));
+        assert!(t.host.local_pr_page("ftp://x").unwrap_err().starts_with("can't open"));
     }
 }

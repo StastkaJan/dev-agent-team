@@ -4,11 +4,8 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use rusqlite::{Connection, OpenFlags};
-use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashSet;
-use std::path::PathBuf;
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -16,31 +13,6 @@ use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
-
-/// Bundle root: DAT_ROOT, else ~/.local/share/dev-agent-team for a deb/rpm install, else
-/// the checkout this binary sits in (target/release/dat-app), else the checkout it was built from.
-fn root() -> PathBuf {
-    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    ROOT.get_or_init(|| {
-        std::env::var_os("DAT_ROOT").map(PathBuf::from)
-            .or_else(dat_core::install::installed_root)
-            .or_else(|| std::env::current_exe().ok()?.ancestors().find(|d| d.join("profiles/default/profile.yaml").is_file()).map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")))
-    }).clone()
-}
-
-fn db_path() -> PathBuf {
-    root().join("data/state.db")
-}
-
-fn open() -> Result<Connection, String> {
-    let path = db_path();
-    let c = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
-        .map_err(|e| format!("{}: {e} (has `dat serve` run yet?)", path.display()))?;
-    c.busy_timeout(Duration::from_secs(5)).map_err(|e| e.to_string())?;
-    Ok(c)
-}
-
 use dat_api::{ActionUsage, Cred, Finding, Host, InboxItem, Issue, IssueDetail, ModelUsage, QuotaSample, UsagePoint};
 
 /// The dat root this app serves.
@@ -88,60 +60,14 @@ fn quota_series(since: i64) -> Result<Vec<QuotaSample>, String> { host().quota_s
 #[tauri::command]
 fn job(id: String, from: usize) -> Result<dat_api::JobView, String> { host().job(id, from) }
 
-#[derive(Serialize)]
-struct Review {
-    diff: String,
-    base: String,
-    branch: Option<String>,
-    pr_url: Option<String>,
-    pr_body: Option<String>,
-    /// Review track: team-drafted comments (verified findings) to prefill.
-    pr_review: bool,
-    provider: Option<String>,
-    drafts: Vec<Value>,
-}
-
-/// Branch diff for in-app review, straight from the team's worktree.
-#[tauri::command]
-async fn review(key: String) -> Result<Review, String> {
-    let ctx: Value = open()?
-        .query_row("SELECT ctx FROM issues WHERE key = ?1", [&key], |r| r.get::<_, String>(0))
-        .map_err(|e| format!("{key}: {e}"))
-        .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))?;
-    let (Some(wt), Some(base)) = (ctx["worktree"].as_str(), ctx["base_sha"].as_str()) else {
-        return Err("no code yet: the team hasn't started this issue's worktree".into());
-    };
-    if let Some(worker) = ctx["worker"].as_str() {
-        return Err(format!("this run's worktree is on worker {worker}; review it there"));
-    }
-    // The agent can rewrite the worktree's .git: git runs on its pinned git dir, without
-    // external diff drivers or textconv.
-    let out = dat_core::git::pinned_cmd(std::path::Path::new(wt))
-        .map_err(|e| e.to_string())?
-        .args(["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-U5", &format!("{base}...HEAD")])
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).into_owned());
-    }
-    let config = settings().await?;
-    let provider = config["repos"].as_array().and_then(|repos| repos.iter().find(|r| r["name"] == ctx["repo"]))
-        .and_then(|r| r["vcs"].as_str()).map(String::from);
-    Ok(Review {
-        provider,
-        diff: String::from_utf8_lossy(&out.stdout).into_owned(),
-        base: base.to_string(),
-        branch: ctx["branch"].as_str().map(String::from),
-        pr_url: ctx["pr"]["url"].as_str().map(String::from),
-        pr_body: ctx["pr_body"].as_str().map(String::from),
-        pr_review: ctx["review"].is_object(),
-        drafts: ctx["review"]["findings"].as_array().cloned().unwrap_or_default(),
-    })
-}
-
 /// Front-end errors land in data/app-ui-errors.log (the webview has no visible console).
 #[tauri::command]
 fn log_ui_error(message: String) { host().log_ui_error(message) }
+
+/// http(s) → browser; `local://<repo>/pr/<id>` → the sandbox PR's review page.
+/// Branch diff for in-app review, straight from the team's worktree.
+#[tauri::command]
+async fn review(key: String) -> Result<dat_api::Review, String> { host().review(key).await }
 
 /// http(s) → browser; `local://<repo>/pr/<id>` → the sandbox PR's review page.
 #[tauri::command]
@@ -149,306 +75,94 @@ fn open_url(app: AppHandle, url: String) -> Result<(), String> {
     if url.starts_with("https://") || url.starts_with("http://") {
         return app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string());
     }
-    let rest = url.strip_prefix("local://").ok_or_else(|| format!("can't open {url}"))?;
-    let (repo, id) = rest.split_once("/pr/").ok_or_else(|| format!("unexpected local url {url}"))?;
-    let page = root().join("data/local/prs").join(repo).join(format!("{id}.html"));
-    if !page.exists() {
-        return Err(format!("no review page for {url} (created when the PR is opened or updated)"));
-    }
+    let page = host().local_pr_page(&url)?;
     app.opener().open_path(page.display().to_string(), None::<&str>).map_err(|e| e.to_string())
 }
 
-fn dat_bin(root: &std::path::Path) -> PathBuf {
-    // A deb/rpm install puts dat next to dat-app in /usr/bin.
-    let sibling = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("dat")));
-    ["target/release/dat", "target/debug/dat"].iter().map(|p| root.join(p)).chain(sibling)
-        .find(|p| p.exists()).unwrap_or_else(|| PathBuf::from("dat"))
-}
-
-/// Run the orchestrator CLI; it holds the tracker credentials, the app doesn't.
-async fn dat(args: Vec<String>) -> Result<String, String> {
-    dat_input(args, None).await
-}
-
-async fn dat_input(args: Vec<String>, input: Option<String>) -> Result<String, String> {
-    let root = root();
-    let bin = dat_bin(&root);
-    let writes_settings = input.is_some() && args.first().is_some_and(|a| a == "settings");
-    let out = tauri::async_runtime::spawn_blocking(move || {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-        static SETTINGS_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = if writes_settings { Some(SETTINGS_WRITE.lock().unwrap()) } else { None };
-        let mut child = Command::new(bin).arg("--root").arg(root).args(args)
-            .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
-            .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-        if let Some(input) = input {
-            child.stdin.take().unwrap().write_all(input.as_bytes())?;
-        }
-        child.wait_with_output()
-    }).await.map_err(|e| e.to_string())?.map_err(|e: std::io::Error| e.to_string())?;
-    if out.status.success() { Ok(String::from_utf8_lossy(&out.stdout).into_owned()) }
-    else { Err(String::from_utf8_lossy(&out.stderr).trim().trim_start_matches("Error: ").to_string()) }
-}
+#[tauri::command]
+async fn settings() -> Result<Value, String> { host().settings().await }
 
 #[tauri::command]
-async fn settings() -> Result<Value, String> {
-    serde_json::from_str(&dat(vec!["settings".into()]).await?).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn settings_action(action: String, input: Value) -> Result<Value, String> {
-    if !matches!(action.as_str(), "save" | "profile" | "reset" | "doctor" | "secret" | "install" | "remove" | "workers" | "workers-save") {
-        return Err("Unknown settings action".into());
-    }
-    let value = serde_json::from_str(&dat_input(vec!["settings".into(), "--action".into(), action], Some(input.to_string())).await?)
-        .map_err(|e| e.to_string())?;
-    Ok(value)
-}
-
-/// Worker names reach dat as argv after `--`; this keeps them to dat's own rule.
-fn worker_name(name: &str) -> Result<(), String> {
-    if (1..=128).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') { Ok(()) }
-    else { Err(format!("invalid worker name {name:?}")) }
-}
-
-/// config/local/<profile>/profile.yaml: where workers live (spec §7.1).
-fn local_profile_file(root: &std::path::Path, profile: &str) -> Result<PathBuf, String> {
-    if profile.is_empty() || !profile.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-        return Err("invalid profile name".into());
-    }
-    Ok(root.join("config/local").join(profile).join("profile.yaml"))
-}
+async fn settings_action(action: String, input: Value) -> Result<Value, String> { host().settings_action(action, input).await }
 
 /// Live status of every worker (`dat worker status --json`): each within 15 s, in parallel.
 #[tauri::command]
-async fn worker_status() -> Result<Value, String> {
-    serde_json::from_str(&dat(vec!["worker".into(), "status".into(), "--json".into()]).await?).map_err(|e| e.to_string())
-}
+async fn worker_status() -> Result<Value, String> { host().worker_status().await }
 
 /// Test connection: `dat worker check --json`, failures in the result.
 #[tauri::command]
-async fn worker_check(name: String) -> Result<Value, String> {
-    worker_name(&name)?;
-    serde_json::from_str(&dat(vec!["worker".into(), "check".into(), "--json".into(), "--".into(), name]).await?).map_err(|e| e.to_string())
-}
+async fn worker_check(name: String) -> Result<Value, String> { host().worker_check(name).await }
 
 /// Streams `dat worker setup --json` into `on_event`; one setup per worker at a time. Returns
 /// the final `{"done": true, "ok": …}` line (with `"error"` when setup couldn't start).
 #[tauri::command]
 async fn worker_setup(name: String, on_event: tauri::ipc::Channel<Value>) -> Result<Value, String> {
-    worker_name(&name)?;
-    static RUNNING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    {
-        let mut running = RUNNING.lock().unwrap();
-        if running.contains(&name) {
-            return Err(format!("{name} is already being set up"));
-        }
-        running.push(name.clone());
-    }
-    let n = name.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        use std::io::{BufRead, Read};
-        use std::process::{Command, Stdio};
-        let root = root();
-        let mut child = Command::new(dat_bin(&root)).arg("--root").arg(&root).args(["worker", "setup", "--json", "--"]).arg(&n)
-            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
-        // stderr is drained alongside, so a chatty one can't fill its pipe and stall setup.
-        let mut stderr = child.stderr.take().unwrap();
-        let drain = std::thread::spawn(move || { let mut s = String::new(); let _ = stderr.read_to_string(&mut s); s });
-        let mut done = Value::Null;
-        for line in std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
-            let Ok(e) = serde_json::from_str::<Value>(&line) else { continue };
-            if e["done"] == true { done = e; } else { let _ = on_event.send(e); }
-        }
-        let status = child.wait().map_err(|e| e.to_string())?;
-        let err = drain.join().unwrap_or_default();
-        if status.success() && !done.is_null() { Ok(done) } else { Err(setup_failure(&status.to_string(), &err)) }
-    }).await.map_err(|e| e.to_string());
-    RUNNING.lock().unwrap().retain(|x| x != &name);
-    result?
-}
-
-/// Why a `dat worker setup` ended without its `done` line: the exit status and the end of
-/// dat's own stderr (at most 2 KiB).
-fn setup_failure(status: &str, stderr: &str) -> String {
-    let err = stderr.trim().trim_start_matches("Error: ");
-    let mut cut = err.len().saturating_sub(2048);
-    while !err.is_char_boundary(cut) { cut += 1; }
-    let tail = &err[cut..];
-    let mut msg = format!("dat worker setup ended without a result ({status})");
-    if !tail.is_empty() {
-        msg.push_str(": ");
-        if cut > 0 { msg.push('…'); }
-        msg.push_str(tail);
-    }
-    msg
+    host().worker_setup(name, move |e| { let _ = on_event.send(e); }).await
 }
 
 /// Open config file: the active profile's local file in the system editor, made first if
 /// missing (as `{}`: an empty overlay would replace the whole profile).
 #[tauri::command]
 fn open_config(app: AppHandle) -> Result<String, String> {
-    let root = root();
-    let profile = std::env::var("DAT_PROFILE").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| {
-        std::fs::read_to_string(root.join("config/active_profile")).map(|s| s.trim().to_string()).unwrap_or_else(|_| "default".into())
-    });
-    let file = local_profile_file(&root, &profile)?;
-    if !file.exists() {
-        use std::io::Write;
-        std::fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
-        // create_new: never clobber a file a save wrote in between.
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&file) {
-            Ok(mut f) => f.write_all(format!("# Your settings for profile {profile}, on top of profiles/{profile}/profile.yaml; not in Git.\n{{}}\n").as_bytes())
-                .map_err(|e| e.to_string())?,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e.to_string()),
-        }
-    }
+    let file = host().local_profile_file_ensured()?;
     app.opener().open_path(file.display().to_string(), None::<&str>).map_err(|e| e.to_string())?;
     Ok(file.display().to_string())
 }
 
 /// Live usage via `dat creds --refresh` (one tiny Haiku call per credential).
 #[tauri::command]
-async fn refresh_creds() -> Result<(), String> {
-    dat(vec!["creds".into(), "--refresh".into()]).await.map(|_| ())
-}
-
-/// Last result of a slow list (tickets, review requests), so tabs open instantly.
-fn cache_path(name: &str) -> PathBuf {
-    let root = root();
-    let profile = std::env::var("DAT_PROFILE").ok().filter(|p| !p.is_empty())
-        .or_else(|| std::fs::read_to_string(root.join("config/active_profile")).ok())
-        .unwrap_or_else(|| "default".into());
-    let profile = profile.trim();
-    if profile.is_empty() || !profile.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') {
-        return root.join("data/cache/invalid-profile.json");
-    }
-    root.join("data/cache").join(profile).join(format!("{name}.json"))
-}
-
-fn save_cache(name: &str, v: &Value) {
-    let p = cache_path(name);
-    let _ = std::fs::create_dir_all(p.parent().unwrap());
-    let _ = std::fs::write(p, v.to_string());
-}
+async fn refresh_creds() -> Result<(), String> { host().refresh_creds().await }
 
 #[tauri::command]
 fn cached(name: String) -> Option<Value> { host().cached(name) }
 
 /// My tickets from the tracker with their team state.
 #[tauri::command]
-async fn tickets() -> Result<Value, String> {
-    let out = dat(vec!["tickets".into(), "--json".into()]).await?;
-    let v: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
-    save_cache("tickets", &v);
-    Ok(v)
-}
+async fn tickets() -> Result<Value, String> { host().tickets().await }
 
 /// One ticket with description and every comment.
 #[tauri::command]
-async fn ticket(key: String) -> Result<Value, String> {
-    let out = dat(vec!["ticket".into(), key]).await?;
-    serde_json::from_str(&out).map_err(|e| e.to_string())
-}
+async fn ticket(key: String) -> Result<Value, String> { host().ticket(key).await }
 
 /// Open PRs where I'm a reviewer (`{requests, errors}`).
 #[tauri::command]
-async fn review_requests() -> Result<Value, String> {
-    let out = dat(vec!["review-requests".into()]).await?;
-    let v: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
-    save_cache("review_requests", &v);
-    Ok(v)
-}
+async fn review_requests() -> Result<Value, String> { host().review_requests().await }
 
 #[tauri::command]
 async fn start_review(repo: String, id: u64, package: Option<String>, subagents: Option<bool>, claude: Option<bool>, codex: Option<bool>, instructions: Option<String>) -> Result<(), String> {
-    let mut args = vec!["review".into(), repo, id.to_string(), "--package".into(), package.unwrap_or_else(|| "team".into())];
-    if subagents == Some(true) { args.push("--subagents".into()); }
-    if codex == Some(true) { args.push("--codex".into()); }
-    if claude == Some(false) { args.push("--no-claude".into()); }
-    if let Some(text) = instructions.filter(|t| !t.trim().is_empty()) { args.extend(["--instructions".into(), text]); }
-    dat(args).await.map(|_| ())
+    host().start_review(repo, id, package, subagents, claude, codex, instructions).await
 }
 
 #[tauri::command]
-async fn stop_action(key: String) -> Result<(), String> {
-    dat(vec!["stop".into(), key]).await?;
-    Ok(())
-}
+async fn stop_action(key: String) -> Result<(), String> { host().stop_action(key).await }
 
 #[tauri::command]
 async fn start_ticket(key: String, package: Option<String>, subagents: Option<bool>, instructions: Option<String>) -> Result<(), String> {
-    let mut args = vec!["start".into(), key, "--package".into(), package.unwrap_or_else(|| "team".into())];
-    if subagents == Some(true) { args.push("--subagents".into()); }
-    if let Some(text) = instructions.filter(|t| !t.trim().is_empty()) { args.extend(["--instructions".into(), text]); }
-    dat(args).await.map(|_| ())
+    host().start_ticket(key, package, subagents, instructions).await
 }
 
 #[tauri::command]
 async fn start_chat(summary: String, conversation: String, package: Option<String>, subagents: Option<bool>, instructions: Option<String>) -> Result<String, String> {
-    let mut args = vec!["start-chat".into(), "--summary".into(), summary, "--package".into(), package.unwrap_or_else(|| "team".into())];
-    if subagents == Some(true) { args.push("--subagents".into()); }
-    if let Some(text) = instructions.filter(|t| !t.trim().is_empty()) { args.extend(["--instructions".into(), text]); }
-    dat_input(args, Some(conversation)).await.map(|key| key.trim().to_string())
+    host().start_chat(summary, conversation, package, subagents, instructions).await
 }
 
 #[tauri::command]
-async fn chat_providers() -> Result<Value, String> {
-    serde_json::from_str(&dat(vec!["chat".into(), "--providers".into()]).await?).map_err(|e| e.to_string())
-}
-
-/// Running chat: dat's PID and, for Claude, its container.
-static CHAT: std::sync::Mutex<Option<(u32, Option<String>)>> = std::sync::Mutex::new(None);
+async fn chat_providers() -> Result<Value, String> { host().chat_providers().await }
 
 /// Streams a chat reply's deltas to `on_event`; dat holds the tokens and API keys, the app doesn't.
 #[tauri::command]
 async fn chat(request: Value, on_event: tauri::ipc::Channel<Value>) -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        use std::io::{BufRead, Read, Write};
-        use std::process::{Command, Stdio};
-        let root = root();
-        let mut child = Command::new(dat_bin(&root)).arg("--root").arg(&root).arg("chat")
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
-        *CHAT.lock().unwrap() = Some((child.id(), None));
-        child.stdin.take().unwrap().write_all(request.to_string().as_bytes()).map_err(|e| e.to_string())?;
-        let mut done = Value::Null;
-        for line in std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
-            let Ok(e) = serde_json::from_str::<Value>(&line) else { continue };
-            match e["type"].as_str() {
-                Some("started") => *CHAT.lock().unwrap() = Some((child.id(), e["container"].as_str().map(String::from))),
-                Some("done") => done = e,
-                _ => { let _ = on_event.send(e); }
-            }
-        }
-        let mut err = String::new();
-        let _ = child.stderr.take().unwrap().read_to_string(&mut err);
-        let ok = child.wait().map_err(|e| e.to_string())?.success();
-        *CHAT.lock().unwrap() = None;
-        if ok { Ok(done) } else { Err(err.trim().trim_start_matches("Error: ").to_string()) }
-    }).await.map_err(|e| e.to_string())?
+    host().chat(request, move |e| { let _ = on_event.send(e); }).await
 }
 
 #[tauri::command]
-fn chat_stop() {
-    if let Some((pid, container)) = CHAT.lock().unwrap().take() {
-        if let Some(c) = container {
-            let _ = std::process::Command::new("docker").args(["rm", "-f", &c]).output();
-        }
-        let _ = std::process::Command::new("kill").arg(pid.to_string()).output();
-    }
-}
+fn chat_stop() { host().chat_stop() }
 
 #[tauri::command]
-async fn app_packages() -> Result<Value, String> {
-    serde_json::from_str(&dat(vec!["app-packages".into()]).await?).map_err(|e| e.to_string())
-}
+async fn app_packages() -> Result<Value, String> { host().app_packages().await }
 
 #[tauri::command]
-async fn packages() -> Result<Value, String> {
-    serde_json::from_str(&dat(vec!["packages".into()]).await?).map_err(|e| e.to_string())
-}
+async fn packages() -> Result<Value, String> { host().packages().await }
 
 fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
@@ -463,13 +177,13 @@ fn watch_inbox(app: AppHandle) {
     std::thread::spawn(move || {
         let mut seen: Option<HashSet<String>> = None;
         loop {
-            let features = match tauri::async_runtime::block_on(app_packages()) {
+            let features = match tauri::async_runtime::block_on(host().app_packages()) {
                 Ok(features) => features,
                 Err(_) => { std::thread::sleep(Duration::from_secs(3)); continue; }
             };
             let coding = features["coding"].as_bool() == Some(true);
             let reviews = features["reviews"].as_bool() == Some(true);
-            if let Ok(mut items) = open().and_then(|c| dat_api::open_inbox(&c).map_err(|e| e.to_string())) {
+            if let Ok(mut items) = host().open().and_then(|c| dat_api::open_inbox(&c).map_err(|e| e.to_string())) {
                 let visible: HashSet<String> = issues().unwrap_or_default().into_iter()
                     .filter(|issue| if issue.kind == "review" { reviews } else { coding })
                     .map(|issue| issue.key).collect();
@@ -554,29 +268,4 @@ fn main() {
         })
         .run(tauri::generate_context!())
         .expect("error while running dev-agent-team");
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn worker_names_are_checked_before_they_reach_dat() {
-        assert!(worker_name("desk-pc_2").is_ok());
-        for bad in ["", "a b", "a/b", "x;y", &"x".repeat(129)] {
-            assert!(worker_name(bad).is_err(), "{bad:?}");
-        }
-        assert!(local_profile_file(std::path::Path::new("/r"), "a/b").is_err());
-        assert_eq!(local_profile_file(std::path::Path::new("/r"), "e2e").unwrap(), std::path::Path::new("/r/config/local/e2e/profile.yaml"));
-    }
-
-    #[test]
-    fn a_setup_without_a_result_says_why() {
-        assert_eq!(setup_failure("exit status: 1", ""), "dat worker setup ended without a result (exit status: 1)");
-        assert_eq!(setup_failure("exit status: 1", "Error: no such worker x\n"), "dat worker setup ended without a result (exit status: 1): no such worker x");
-        let long = format!("{}é{}", "a".repeat(10), "b".repeat(2047));
-        let m = setup_failure("signal: 9", &long);
-        assert!(m.ends_with(&"b".repeat(2047)) && m.contains(": …"), "{m}");
-    }
-
 }
