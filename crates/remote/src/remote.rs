@@ -31,6 +31,8 @@ pub enum Status {
     Reconnecting { attempt: u32 },
     /// The host turned us away (not paired, replayed handshake); retrying at the slowest pace.
     Refused(String),
+    /// The host speaks another protocol version ("update the app"); retrying at the slowest pace.
+    Incompatible(String),
 }
 
 struct Inner {
@@ -102,10 +104,22 @@ impl Drop for Remote {
     }
 }
 
-/// The host turns a device away (unpaired, replayed handshake) with an explicit close and a
-/// reason; anything else is just a lost link.
-fn refused(e: &anyhow::Error) -> Option<String> {
-    e.chain().find_map(|c| c.downcast_ref::<crate::ws::Refused>()).map(|r| r.0.clone())
+/// A failure that retrying soon won't fix, as the status to show: the host turned the device
+/// away (unpaired, replayed handshake) or answers 426 to our protocol path. Anything else is
+/// just a lost link.
+fn lasting(e: &anyhow::Error) -> Option<Status> {
+    use tokio_tungstenite::tungstenite::Error as WsError;
+    for c in e.chain() {
+        if let Some(r) = c.downcast_ref::<crate::ws::Refused>() {
+            return Some(Status::Refused(r.0.clone()));
+        }
+        if let Some(WsError::Http(resp)) = c.downcast_ref::<WsError>() {
+            if resp.status().as_u16() == 426 {
+                return Some(Status::Incompatible("update the app".into()));
+            }
+        }
+    }
+    None
 }
 
 async fn supervise(inner: Arc<Inner>, addr: String, me: Keypair, host: Vec<u8>, backoff: Backoff, opts: ClientOptions) {
@@ -171,16 +185,18 @@ async fn supervise(inner: Arc<Inner>, addr: String, me: Keypair, host: Vec<u8>, 
                 inner.status.send_replace(Status::Reconnecting { attempt });
                 if dead { Duration::ZERO } else { backoff.first }
             }
-            Err(e) if refused(&e).is_some() => {
-                attempt += 1;
-                inner.status.send_replace(Status::Refused(refused(&e).unwrap_or_default()));
-                backoff.max
-            }
-            Err(_) => {
-                attempt += 1;
-                inner.status.send_replace(Status::Reconnecting { attempt });
-                backoff.first.saturating_mul(1 << (attempt - 1).min(16)).min(backoff.max)
-            }
+            Err(e) => match lasting(&e) {
+                Some(status) => {
+                    attempt += 1;
+                    inner.status.send_replace(status);
+                    backoff.max
+                }
+                None => {
+                    attempt += 1;
+                    inner.status.send_replace(Status::Reconnecting { attempt });
+                    backoff.first.saturating_mul(1 << (attempt - 1).min(16)).min(backoff.max)
+                }
+            },
         };
         tokio::select! {
             _ = stop.wait_for(|s| *s) => break,
@@ -208,5 +224,34 @@ mod tests {
         })
         .await;
         assert!(gone.is_ok(), "the supervisor outlived its Remote");
+    }
+
+    #[tokio::test]
+    async fn a_426_is_incompatible_and_retried_at_the_slowest_pace() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // A host that answers every upgrade with 426, counting the attempts.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        tokio::spawn({
+            let tries = tries.clone();
+            async move {
+                while let Ok((mut c, _)) = l.accept().await {
+                    tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let mut buf = [0u8; 4096];
+                    let _ = c.read(&mut buf).await;
+                    let body = "update the app";
+                    let resp = format!("HTTP/1.1 426 Upgrade Required\r\nUpgrade: websocket\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                    let _ = c.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+        let backoff = Backoff { first: Duration::from_millis(20), max: Duration::from_secs(30) };
+        let r = Remote::start_with(addr, Keypair::generate(), vec![0; 32], backoff, ClientOptions::default());
+        let mut st = r.status();
+        tokio::time::timeout(Duration::from_secs(5), st.wait_for(|s| *s == Status::Incompatible("update the app".into()))).await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 1, "no fast retries");
+        r.stop();
     }
 }

@@ -484,3 +484,18 @@ async fn a_newer_connection_from_the_same_phone_replaces_the_old() {
     logged(&t, &format!("closed {}: replaced by a newer connection", noise::fingerprint(&phone.public)), Duration::from_secs(2)).await;
     assert_eq!(new.call("inbox", json!({})).await.unwrap(), json!([]));
 }
+
+#[tokio::test]
+async fn an_app_speaking_another_version_is_told_to_update() {
+    use dat_remote::client::ClientOptions;
+    use dat_remote::remote::{Backoff, Remote, Status};
+    let t = TestHost::new();
+    let (addr, key) = start(&t).await;
+    let phone = Keypair::generate();
+    pair(&code(&t, &addr, &key), &phone, "pixel").await.unwrap();
+    let opts = ClientOptions { path: "/v2".into(), ..Default::default() };
+    let r = Remote::start_with(addr, phone, key, Backoff::default(), opts);
+    let mut st = r.status();
+    tokio::time::timeout(Duration::from_secs(5), st.wait_for(|s| *s == Status::Incompatible("update the app".into()))).await.unwrap().unwrap();
+    r.stop();
+}
