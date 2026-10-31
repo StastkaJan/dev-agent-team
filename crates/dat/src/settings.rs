@@ -891,6 +891,30 @@ pub async fn doctor_workers(root: &Path) -> Result<Vec<Value>> {
     Ok(all.iter().flat_map(crate::worker::status::doctor_rows).collect())
 }
 
+/// `tmux -V` output, or None when tmux is missing.
+fn tmux_version() -> Option<String> {
+    let o = std::process::Command::new("tmux").arg("-V").env_remove("TMUX").env_remove("TMUX_PANE")
+        .stdin(Stdio::null()).output().ok().filter(|o| o.status.success())?;
+    Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+/// The doctor row for host terminals, from `tmux -V` output (None = not installed).
+fn tmux_row(version: Option<&str>) -> Value {
+    let Some(text) = version else {
+        return json!({"name": "tmux", "ok": true, "warn": true,
+            "detail": "install tmux for host terminals (desktop and phone)"});
+    };
+    let ver = text.trim().trim_start_matches("tmux").trim();
+    let num = |p: Option<&str>| p.and_then(|p| p.chars().take_while(char::is_ascii_digit).collect::<String>().parse::<u32>().ok()).unwrap_or(0);
+    let mut parts = ver.split('.');
+    let recent = ver.starts_with("next-") || ver == "master" || (num(parts.next()), num(parts.next())) >= (2, 9);
+    if recent {
+        json!({"name": "tmux", "ok": true, "detail": format!("tmux {ver}")})
+    } else {
+        json!({"name": "tmux", "ok": false, "detail": format!("tmux {ver} is too old for host terminals: upgrade to 2.9 or newer")})
+    }
+}
+
 /// Local setup check for a fresh machine: what is missing and the command that fixes it.
 /// Network logins (acli, bkt, gh, glab) are only checked for presence; "Test connections" calls them.
 pub fn doctor(root: &Path) -> Result<Vec<Value>> {
@@ -904,6 +928,7 @@ pub fn doctor(root: &Path) -> Result<Vec<Value>> {
     };
     let mut out = Vec::new();
     out.push(if runs("git", &["--version"]) { ok("Git", "installed".into()) } else { fail("Git", "install git".into()) });
+    out.push(tmux_row(tmux_version().as_deref()));
     let docker = runs("docker", &["info"]);
     out.push(if docker { ok("Docker", "running".into()) }
         else { fail("Docker", "install Docker and make sure your user can run `docker info`".into()) });
@@ -1073,6 +1098,18 @@ fn existing_box_subnets() -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_tmux_row_covers_missing_old_and_current() {
+        let row = |v| super::tmux_row(v);
+        let missing = row(None);
+        assert_eq!((missing["ok"].as_bool(), missing["warn"].as_bool()), (Some(true), Some(true)));
+        assert!(missing["detail"].as_str().unwrap().contains("install tmux"));
+        assert_eq!(row(Some("tmux 3.4"))["detail"], "tmux 3.4");
+        assert_eq!(row(Some("tmux next-3.5"))["ok"], true);
+        assert_eq!(row(Some("tmux 2.8"))["ok"], false);
+        assert_eq!(row(Some("tmux 2.9a"))["ok"], true);
+    }
+
     use super::*;
 
     fn workers_bundle(local: &str) -> (tempfile::TempDir, Connection) {

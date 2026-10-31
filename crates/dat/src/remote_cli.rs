@@ -2,20 +2,41 @@
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use dat_remote::noise::{fingerprint, Keypair};
+use dat_remote::server::term::{TermConfig, TermRoots, Tmux};
 use dat_remote::server::{host_name, remote_dir, store, Server};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Runs the server on `listen` until killed. An empty list still serves device management.
-pub async fn serve(root: &Path, listen: &[String]) -> Result<()> {
+/// Where a host terminal may start: HOME, each repo checkout, and the worktrees folder.
+/// Missing folders drop out when `TermRoots` canonicalizes them.
+pub fn term_roots(root: &Path, home: Option<PathBuf>, sources: &[PathBuf]) -> TermRoots {
+    let worktrees = root.join("data/worktrees");
+    let _ = std::fs::create_dir_all(&worktrees);
+    let mut c: Vec<PathBuf> = home.into_iter().collect();
+    c.extend(sources.iter().cloned());
+    c.push(worktrees);
+    TermRoots::new(c)
+}
+
+/// Runs the server on `listen` until killed, plus the desktop's local socket. An empty list
+/// still serves device management and the socket.
+pub async fn serve(root: &Path, p: &crate::profile::Profile) -> Result<()> {
     let host = dat_api::Host::with_bin(root.to_path_buf(), std::env::current_exe()?);
-    let server = Server::bind(Arc::new(host), listen).await?;
+    let mut server = Server::bind(Arc::new(host), &p.remote.listen).await?;
     let addrs = server.local_addrs();
     if addrs.is_empty() {
         println!("no remote.listen configured: only paired-device management works");
     }
     for a in addrs {
         println!("serving {a} as {}", host_name());
+    }
+    server = server.local_socket(&remote_dir(root).join("local.sock"))?;
+    if Tmux::available() {
+        let sources: Vec<PathBuf> = p.repos.values().filter_map(|r| r.source.as_ref()).map(PathBuf::from).collect();
+        let roots = term_roots(root, std::env::var_os("HOME").map(PathBuf::from), &sources);
+        server = server.terminals(TermConfig { socket: "dat".into(), roots, max: p.remote.max_terminals });
+    } else {
+        println!("tmux not found: host terminals are off");
     }
     server.run().await
 }
@@ -75,7 +96,7 @@ pub fn pair(root: &Path, listen: &[String], addr: Option<String>, json: bool) ->
     let code = store::open_pairing(&dir, &addr, &key.public, dat_api::now(), store::PAIRING_TTL)?;
     let text = code.encode();
     if json {
-        println!("{}", serde_json::json!({"code": text, "exp": code.exp}));
+        println!("{}", pair_json(&text, code.exp));
     } else {
         println!("{}", qr_text(&text));
         println!();
@@ -83,6 +104,18 @@ pub fn pair(root: &Path, listen: &[String], addr: Option<String>, json: bool) ->
         println!("valid for 5 minutes");
     }
     Ok(())
+}
+
+/// The `--json` output: the code, its expiry and the QR code as SVG.
+pub fn pair_json(text: &str, exp: i64) -> serde_json::Value {
+    serde_json::json!({"code": text, "exp": exp, "svg": qr_svg(text)})
+}
+
+/// The text as an SVG QR code (at least 240x240), or empty when it doesn't fit.
+pub fn qr_svg(s: &str) -> String {
+    qrcode::QrCode::new(s)
+        .map(|c| c.render::<qrcode::render::svg::Color>().min_dimensions(240, 240).quiet_zone(true).build())
+        .unwrap_or_default()
 }
 
 /// A wildcard host (or no host) is no address a phone can dial.
@@ -164,6 +197,26 @@ mod tests {
     fn the_qr_code_is_printable() {
         let q = qr_text("dat-pair:v1:abc");
         assert!(q.lines().count() > 10 && q.contains('█'), "{q}");
+    }
+
+    #[test]
+    fn pair_json_carries_an_svg_qr_code() {
+        let j = pair_json("dat-pair:v1:abc", 5);
+        let svg = j["svg"].as_str().unwrap();
+        assert!(svg.starts_with("<?xml") || svg.starts_with("<svg"), "{svg}");
+        assert_eq!((j["code"].as_str(), j["exp"].as_i64()), (Some("dat-pair:v1:abc"), Some(5)));
+    }
+
+    #[test]
+    fn term_roots_are_home_existing_sources_and_worktrees() {
+        let root = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        let missing = PathBuf::from("/nonexistent/dat-src");
+        let paths = term_roots(root.path(), Some(home.path().to_path_buf()), &[src.path().to_path_buf(), missing]).paths();
+        let canon = |d: &Path| std::fs::canonicalize(d).unwrap().to_string_lossy().into_owned();
+        let want = [canon(home.path()), canon(src.path()), canon(&root.path().join("data/worktrees"))];
+        assert_eq!(paths, want);
     }
 
     #[test]

@@ -387,7 +387,7 @@ async fn main() -> Result<()> {
         let p = profile::load(&root, &profile::active_name(&root))?;
         return match action {
             RemoteCmd::Serve { systemd: true } => remote_cli::install_unit(&std::env::current_exe()?, &root),
-            RemoteCmd::Serve { systemd: false } => remote_cli::serve(&root, &p.remote.listen).await,
+            RemoteCmd::Serve { systemd: false } => remote_cli::serve(&root, &p).await,
             RemoteCmd::Pair { addr, json } => remote_cli::pair(&root, &p.remote.listen, addr.clone(), *json),
             RemoteCmd::Devices { action, json } => {
                 remote_cli::devices(&root, action.as_ref().map(|DevicesCmd::Rm { name }| name.as_str()), *json)
