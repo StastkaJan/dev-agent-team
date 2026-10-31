@@ -15,6 +15,14 @@ pub fn term_roots(root: &Path, home: Option<PathBuf>, sources: &[PathBuf]) -> Te
     if let Err(e) = std::fs::create_dir_all(&worktrees) {
         eprintln!("cannot create {}: {e}", worktrees.display());
     }
+    // A HOME that is `/` would allow every folder: treat it like an unset HOME.
+    let home = home.filter(|h| {
+        let broad = std::fs::canonicalize(h).is_ok_and(|c| c.parent().is_none());
+        if broad {
+            eprintln!("ignoring terminal root {}: too broad", h.display());
+        }
+        !broad
+    });
     let canon_home = home.as_ref().and_then(|h| std::fs::canonicalize(h).ok());
     let too_broad = |p: &Path| {
         let Ok(c) = std::fs::canonicalize(p) else { return false };
@@ -258,6 +266,13 @@ mod tests {
         assert_eq!(paths, [canon(&home), canon(&repo), wt.clone()]);
         // HOME itself as a source is fine (already a root).
         assert_eq!(term_roots(root.path(), Some(home.clone()), &[home.clone()]).paths().len(), 2);
+        // A HOME of `/`, directly or through a symlink, is no root.
+        let link = base.path().join("home-link");
+        std::os::unix::fs::symlink("/", &link).unwrap();
+        for h in [PathBuf::from("/"), link] {
+            let paths = term_roots(root.path(), Some(h), &[]).paths();
+            assert_eq!(paths, [wt.clone()]);
+        }
         // Without HOME only the sources and worktrees remain, and nothing is judged against HOME.
         let paths = term_roots(root.path(), None, &[repo.clone(), PathBuf::from("/")]).paths();
         assert_eq!(paths, [canon(&repo), wt]);

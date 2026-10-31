@@ -413,6 +413,8 @@ pub(crate) fn stop_test_server(t: &Tmux) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn tmux_versions_parse() {
         assert_eq!(super::tmux_version("tmux 3.4\n"), Some((3, 4)));
@@ -421,8 +423,6 @@ mod tests {
         assert!(super::tmux_version("tmux next-3.5") >= Some((2, 9)));
         assert_eq!(super::tmux_version("garbage"), None);
     }
-
-    use super::*;
 
     struct Guard {
         tmux: Tmux,
