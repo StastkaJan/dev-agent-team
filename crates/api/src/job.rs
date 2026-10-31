@@ -21,9 +21,16 @@ pub struct JobView {
     pub finished: Value,
     pub entries: Vec<Entry>,
     pub next: usize,
+    /// A cap stopped this read before the end: ask again from `next` right away.
+    pub more: bool,
 }
 
 const MAX_BODY: usize = 4000;
+/// Caps for one `job` call: input.json, one transcript line, and the transcript read.
+const MAX_INPUT: u64 = 1 << 20;
+const MAX_LINE: usize = 1 << 20;
+const MAX_ENTRIES: usize = 2000;
+const MAX_STREAM: usize = 4 << 20;
 
 fn clip(s: &str) -> String {
     if s.len() <= MAX_BODY {
@@ -103,9 +110,8 @@ impl Host {
             return Err("bad job id".into());
         }
         let dir = self.root.join("data/jobs").join(&id);
-        let input = std::fs::read_to_string(dir.join("input.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
+        let input = read_capped(&dir.join("input.json"), MAX_INPUT)
+            .and_then(|s| serde_json::from_slice(&s).ok())
             .unwrap_or(Value::Null);
         let c = self.open()?;
         let mut finished: Value = c
@@ -118,10 +124,86 @@ impl Host {
                 finished["quota"] = serde_json::json!(q);
             }
         }
-        let text = std::fs::read_to_string(dir.join("stream.jsonl")).unwrap_or_default();
-        let lines: Vec<&str> = text.lines().collect();
-        let entries = lines.iter().skip(from).flat_map(|l| entries(l)).collect();
-        Ok(JobView { id, input, finished, entries, next: lines.len() })
+        let (entries, next, more) = match std::fs::File::open(dir.join("stream.jsonl")) {
+            Ok(f) => read_stream(&mut std::io::BufReader::new(f), from).map_err(|e| e.to_string())?,
+            Err(_) => (vec![], 0, false),
+        };
+        Ok(JobView { id, input, finished, entries, next, more })
+    }
+}
+
+/// The file, unless it's missing or over `max` bytes.
+fn read_capped(path: &std::path::Path, max: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    std::fs::File::open(path).ok()?.take(max + 1).read_to_end(&mut buf).ok()?;
+    (buf.len() as u64 <= max).then_some(buf)
+}
+
+/// One line of a transcript: its text, or just its length when it's over MAX_LINE.
+enum Line {
+    Text(String),
+    TooLong(usize),
+}
+
+/// The next line of `r` (without its newline) and the bytes it took; None at EOF. Reads in
+/// the reader's chunks: a line is kept only while it's within MAX_LINE (and when `keep`).
+fn next_line(r: &mut impl std::io::BufRead, keep: bool) -> std::io::Result<Option<(Line, usize)>> {
+    let (mut buf, mut len, mut consumed) = (Vec::new(), 0, 0);
+    loop {
+        let chunk = r.fill_buf()?;
+        if chunk.is_empty() {
+            if consumed == 0 {
+                return Ok(None);
+            }
+            break;
+        }
+        let (take, end) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(i) => (i + 1, true),
+            None => (chunk.len(), false),
+        };
+        let content = &chunk[..if end { take - 1 } else { take }];
+        len += content.len();
+        if keep && len <= MAX_LINE {
+            buf.extend_from_slice(content);
+        } else {
+            buf = Vec::new();
+        }
+        r.consume(take);
+        consumed += take;
+        if end {
+            break;
+        }
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+        len -= 1;
+    }
+    Ok(Some((if len > MAX_LINE { Line::TooLong(len) } else { Line::Text(String::from_utf8_lossy(&buf).into_owned()) }, consumed)))
+}
+
+/// Entries from line `from` on, until MAX_ENTRIES entries or MAX_STREAM bytes; the line to
+/// continue from, and whether a cap stopped it before the end.
+fn read_stream(r: &mut impl std::io::BufRead, from: usize) -> std::io::Result<(Vec<Entry>, usize, bool)> {
+    let mut line_no = 0;
+    while line_no < from {
+        if next_line(r, false)?.is_none() {
+            return Ok((vec![], line_no, false));
+        }
+        line_no += 1;
+    }
+    let (mut out, mut bytes) = (Vec::new(), 0);
+    loop {
+        if out.len() >= MAX_ENTRIES || bytes >= MAX_STREAM {
+            return Ok((out, line_no, !r.fill_buf()?.is_empty()));
+        }
+        let Some((line, consumed)) = next_line(r, true)? else { return Ok((out, line_no, false)) };
+        line_no += 1;
+        bytes += consumed;
+        match line {
+            Line::Text(l) => out.extend(entries(&l)),
+            Line::TooLong(n) => out.push(Entry { kind: "error", title: format!("transcript line too long ({n} bytes)"), body: String::new(), is_error: true }),
+        }
     }
 }
 
@@ -165,6 +247,49 @@ mod tests {
         let v = t.host.job("j1".into(), 1).unwrap();
         assert_eq!((v.input["role"].as_str(), v.entries.len(), v.entries[0].body.as_str(), v.next), (Some("scout"), 1, "b", 2));
         assert!(v.finished.is_null());
+        assert!(!v.more);
         assert_eq!(t.host.job("../x".into(), 0).unwrap_err(), "bad job id");
+        // Past the end: nothing, and `next` is the real line count.
+        let v = t.host.job("j1".into(), 10).unwrap();
+        assert_eq!((v.entries.len(), v.next, v.more), (0, 2, false));
+    }
+
+    fn text_line(text: &str) -> String {
+        format!("{}\n", serde_json::json!({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}))
+    }
+
+    #[test]
+    fn job_pages_a_big_transcript() {
+        let t = crate::testing::TestHost::new();
+        let dir = t.dir.path().join("data/jobs/j1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("stream.jsonl"), (0..2100).map(|i| text_line(&i.to_string())).collect::<String>()).unwrap();
+        let v = t.host.job("j1".into(), 0).unwrap();
+        assert_eq!((v.entries.len(), v.next, v.more), (2000, 2000, true));
+        let v = t.host.job("j1".into(), v.next).unwrap();
+        assert_eq!((v.entries.len(), v.entries[0].body.as_str(), v.next, v.more), (100, "2000", 2100, false));
+        // The byte cap: 700 kB lines stop after 4 MiB.
+        let big = "x".repeat(700_000);
+        std::fs::write(dir.join("stream.jsonl"), (0..8).map(|_| text_line(&big)).collect::<String>()).unwrap();
+        let v = t.host.job("j1".into(), 0).unwrap();
+        assert_eq!((v.entries.len(), v.next, v.more), (6, 6, true));
+        let v = t.host.job("j1".into(), v.next).unwrap();
+        assert_eq!((v.entries.len(), v.next, v.more), (2, 8, false));
+    }
+
+    #[test]
+    fn oversized_records_are_not_parsed() {
+        let t = crate::testing::TestHost::new();
+        let dir = t.dir.path().join("data/jobs/j1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let long = text_line(&"x".repeat(1 << 20));
+        std::fs::write(dir.join("stream.jsonl"), format!("{long}{}", text_line("after"))).unwrap();
+        let v = t.host.job("j1".into(), 0).unwrap();
+        assert_eq!((v.entries.len(), v.next, v.more), (2, 2, false));
+        let e = &v.entries[0];
+        assert_eq!((e.kind, e.title.clone(), e.is_error), ("error", format!("transcript line too long ({} bytes)", long.len() - 1), true));
+        assert_eq!(v.entries[1].body, "after");
+        std::fs::write(dir.join("input.json"), serde_json::json!({"role": "x".repeat(1 << 20)}).to_string()).unwrap();
+        assert!(t.host.job("j1".into(), 0).unwrap().input.is_null());
     }
 }
