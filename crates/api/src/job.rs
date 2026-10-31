@@ -20,6 +20,7 @@ pub struct JobView {
     /// job_finished event data (role, output, cost, tokens, error); null while running.
     pub finished: Value,
     pub entries: Vec<Entry>,
+    /// Byte offset in the stream to pass back as `from` (opaque to the caller).
     pub next: usize,
     /// A cap stopped this read before the end: ask again from `next` right away.
     pub more: bool,
@@ -104,7 +105,8 @@ pub(crate) fn entries(line: &str) -> Vec<Entry> {
 }
 
 impl Host {
-    /// A job's input, outcome and transcript from line `from` on (poll while running).
+    /// A job's input, outcome and transcript from byte `from` of its stream on (poll while
+    /// running; `next` is where the following call continues).
     pub fn job(&self, id: String, from: usize) -> Result<JobView, String> {
         if id.contains('/') || id.contains("..") {
             return Err("bad job id".into());
@@ -125,10 +127,10 @@ impl Host {
             }
         }
         let (entries, next, more) = match std::fs::File::open(dir.join("stream.jsonl")) {
-            Ok(f) => read_stream(&mut std::io::BufReader::new(f), from).map_err(|e| e.to_string())?,
+            Ok(f) => read_stream(f, from as u64, !finished.is_null()).map_err(|e| e.to_string())?,
             Err(_) => (vec![], 0, false),
         };
-        Ok(JobView { id, input, finished, entries, next, more })
+        Ok(JobView { id, input, finished, entries, next: next as usize, more })
     }
 }
 
@@ -140,70 +142,151 @@ fn read_capped(path: &std::path::Path, max: u64) -> Option<Vec<u8>> {
     (buf.len() as u64 <= max).then_some(buf)
 }
 
-/// One line of a transcript: its text, or just its length when it's over MAX_LINE.
-enum Line {
-    Text(String),
-    TooLong(usize),
+/// Bytes read from transcript files (tests check the per-call budget with it).
+#[cfg(test)]
+static READ_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A transcript file whose reads tests can count.
+struct Counted(std::fs::File);
+
+impl std::io::Read for Counted {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.read(buf)?;
+        #[cfg(test)]
+        READ_BYTES.fetch_add(n as u64, std::sync::atomic::Ordering::SeqCst);
+        Ok(n)
+    }
 }
 
-/// The next line of `r` (without its newline) and the bytes it took; None at EOF. Reads in
-/// the reader's chunks: a line is kept only while it's within MAX_LINE (and when `keep`).
-fn next_line(r: &mut impl std::io::BufRead, keep: bool) -> std::io::Result<Option<(Line, usize)>> {
-    let (mut buf, mut len, mut consumed) = (Vec::new(), 0, 0);
+/// One record of a transcript as read: its bytes when kept and within MAX_LINE (+1 for a
+/// `\r`), its length without the line end, the bytes it took, and whether it ended in `\n`.
+struct Record {
+    bytes: Vec<u8>,
+    len: u64,
+    consumed: u64,
+    newline: bool,
+}
+
+/// The next record of `r`, read in the reader's chunks; None when `r` has nothing left.
+fn next_record(r: &mut impl std::io::BufRead, keep: bool) -> std::io::Result<Option<Record>> {
+    let mut rec = Record { bytes: Vec::new(), len: 0, consumed: 0, newline: false };
+    let mut last = None;
     loop {
         let chunk = r.fill_buf()?;
         if chunk.is_empty() {
-            if consumed == 0 {
-                return Ok(None);
-            }
             break;
         }
-        let (take, end) = match chunk.iter().position(|&b| b == b'\n') {
+        let (take, newline) = match chunk.iter().position(|&b| b == b'\n') {
             Some(i) => (i + 1, true),
             None => (chunk.len(), false),
         };
-        let content = &chunk[..if end { take - 1 } else { take }];
-        len += content.len();
-        if keep && len <= MAX_LINE {
-            buf.extend_from_slice(content);
+        let content = &chunk[..take - usize::from(newline)];
+        last = content.last().copied().or(last);
+        rec.len += content.len() as u64;
+        if keep && rec.len <= MAX_LINE as u64 + 1 {
+            rec.bytes.extend_from_slice(content);
         } else {
-            buf = Vec::new();
+            rec.bytes = Vec::new();
         }
         r.consume(take);
-        consumed += take;
-        if end {
+        rec.consumed += take as u64;
+        if newline {
+            rec.newline = true;
             break;
         }
     }
-    if buf.last() == Some(&b'\r') {
-        buf.pop();
-        len -= 1;
+    if rec.consumed == 0 {
+        return Ok(None);
     }
-    Ok(Some((if len > MAX_LINE { Line::TooLong(len) } else { Line::Text(String::from_utf8_lossy(&buf).into_owned()) }, consumed)))
+    if rec.newline && last == Some(b'\r') {
+        rec.len -= 1;
+        rec.bytes.pop();
+    }
+    Ok(Some(rec))
 }
 
-/// Entries from line `from` on, until MAX_ENTRIES entries or MAX_STREAM bytes; the line to
-/// continue from, and whether a cap stopped it before the end.
-fn read_stream(r: &mut impl std::io::BufRead, from: usize) -> std::io::Result<(Vec<Entry>, usize, bool)> {
-    let mut line_no = 0;
-    while line_no < from {
-        if next_line(r, false)?.is_none() {
-            return Ok((vec![], line_no, false));
-        }
-        line_no += 1;
+fn error_entry(title: String) -> Entry {
+    Entry { kind: "error", title, body: String::new(), is_error: true }
+}
+
+fn too_long(len: u64) -> Entry {
+    error_entry(format!("transcript line too long ({len}+ bytes)"))
+}
+
+/// A record's entries, at most MAX_ENTRIES (the last one then says how many were left out).
+fn record_entries(bytes: &[u8]) -> Vec<Entry> {
+    let mut out = entries(&String::from_utf8_lossy(bytes));
+    if out.len() > MAX_ENTRIES {
+        let left_out = out.len() - (MAX_ENTRIES - 1);
+        out.truncate(MAX_ENTRIES - 1);
+        out.push(error_entry(format!("… {left_out} more entries in this record")));
     }
-    let (mut out, mut bytes) = (Vec::new(), 0);
+    out
+}
+
+/// Entries from byte `from` of a transcript: at most MAX_ENTRIES of them and MAX_STREAM bytes
+/// read. Returns them, the byte to continue from, and whether a cap stopped the call before
+/// the end. A call starting inside a record drops the rest of it; a last line without its
+/// newline waits for it while the job runs.
+fn read_stream(mut file: std::fs::File, from: u64, finished: bool) -> std::io::Result<(Vec<Entry>, u64, bool)> {
+    use std::io::{Read, Seek, SeekFrom};
+    // Bytes appended during the call wait for the next one.
+    let len = file.metadata()?.len();
+    if from >= len {
+        return Ok((vec![], len, false));
+    }
+    // The byte before `from` says whether the call starts inside a record.
+    file.seek(SeekFrom::Start(from.saturating_sub(1)))?;
+    let mut file = Counted(file);
+    let mut budget = MAX_STREAM as u64;
+    let mut inside = false;
+    if from > 0 {
+        let mut before = [0u8];
+        file.read_exact(&mut before)?;
+        inside = before[0] != b'\n';
+        budget -= 1;
+    }
+    let mut r = std::io::BufReader::new(file.take(budget.min(len - from)));
+    let mut pos = from;
+    let mut out = Vec::new();
+    if inside {
+        let rec = next_record(&mut r, false)?.expect("a byte is left");
+        pos += rec.consumed;
+        if !rec.newline && pos < len {
+            return Ok((out, pos, true));
+        }
+    }
     loop {
-        if out.len() >= MAX_ENTRIES || bytes >= MAX_STREAM {
-            return Ok((out, line_no, !r.fill_buf()?.is_empty()));
+        if out.len() >= MAX_ENTRIES {
+            return Ok((out, pos, pos < len));
         }
-        let Some((line, consumed)) = next_line(r, true)? else { return Ok((out, line_no, false)) };
-        line_no += 1;
-        bytes += consumed;
-        match line {
-            Line::Text(l) => out.extend(entries(&l)),
-            Line::TooLong(n) => out.push(Entry { kind: "error", title: format!("transcript line too long ({n} bytes)"), body: String::new(), is_error: true }),
+        // None: the budget is used up (or the file ends) between records.
+        let Some(rec) = next_record(&mut r, true)? else { return Ok((out, pos, pos < len)) };
+        let end = pos + rec.consumed;
+        let oversized = rec.len > MAX_LINE as u64;
+        if !rec.newline && end < len {
+            // The budget ran out inside this record: an oversized one is skipped from here on,
+            // any other is read again whole.
+            if oversized {
+                out.push(too_long(rec.len));
+                return Ok((out, end, true));
+            }
+            return Ok((out, pos, true));
         }
+        if !rec.newline && !finished {
+            // A half-written last line.
+            if oversized {
+                out.push(too_long(rec.len));
+                return Ok((out, end, false));
+            }
+            return Ok((out, pos, false));
+        }
+        let new = if oversized { vec![too_long(rec.len)] } else { record_entries(&rec.bytes) };
+        if !out.is_empty() && out.len() + new.len() > MAX_ENTRIES {
+            return Ok((out, pos, true));
+        }
+        out.extend(new);
+        pos = end;
     }
 }
 
@@ -235,61 +318,155 @@ mod tests {
         assert!(clip(&"é".repeat(3000)).contains("more chars"));
     }
 
-    #[test]
-    fn job_reads_the_transcript_from_a_line() {
-        let t = crate::testing::TestHost::new();
-        let dir = t.dir.path().join("data/jobs/j1");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("input.json"), r#"{"role":"scout"}"#).unwrap();
-        std::fs::write(dir.join("stream.jsonl"), concat!(
-            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"a"}]}}"#, "\n",
-            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"b"}]}}"#, "\n")).unwrap();
-        let v = t.host.job("j1".into(), 1).unwrap();
-        assert_eq!((v.input["role"].as_str(), v.entries.len(), v.entries[0].body.as_str(), v.next), (Some("scout"), 1, "b", 2));
-        assert!(v.finished.is_null());
-        assert!(!v.more);
-        assert_eq!(t.host.job("../x".into(), 0).unwrap_err(), "bad job id");
-        // Past the end: nothing, and `next` is the real line count.
-        let v = t.host.job("j1".into(), 10).unwrap();
-        assert_eq!((v.entries.len(), v.next, v.more), (0, 2, false));
-    }
 
     fn text_line(text: &str) -> String {
         format!("{}\n", serde_json::json!({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}))
     }
 
-    #[test]
-    fn job_pages_a_big_transcript() {
+    /// A TestHost with job j1's dir; the stream file's path.
+    fn job_dir() -> (crate::testing::TestHost, std::path::PathBuf) {
         let t = crate::testing::TestHost::new();
         let dir = t.dir.path().join("data/jobs/j1");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("stream.jsonl"), (0..2100).map(|i| text_line(&i.to_string())).collect::<String>()).unwrap();
-        let v = t.host.job("j1".into(), 0).unwrap();
-        assert_eq!((v.entries.len(), v.next, v.more), (2000, 2000, true));
-        let v = t.host.job("j1".into(), v.next).unwrap();
-        assert_eq!((v.entries.len(), v.entries[0].body.as_str(), v.next, v.more), (100, "2000", 2100, false));
-        // The byte cap: 700 kB lines stop after 4 MiB.
-        let big = "x".repeat(700_000);
-        std::fs::write(dir.join("stream.jsonl"), (0..8).map(|_| text_line(&big)).collect::<String>()).unwrap();
-        let v = t.host.job("j1".into(), 0).unwrap();
-        assert_eq!((v.entries.len(), v.next, v.more), (6, 6, true));
-        let v = t.host.job("j1".into(), v.next).unwrap();
-        assert_eq!((v.entries.len(), v.next, v.more), (2, 8, false));
+        (t, dir.join("stream.jsonl"))
+    }
+
+    fn finish(t: &crate::testing::TestHost) {
+        t.sql(r#"INSERT INTO events (ts, job_id, kind, json) VALUES (1, 'j1', 'job_finished', '{"role":"scout"}')"#);
+    }
+
+    /// Every page from `from` until `more` is false: the entries, the pages' (from, next), and
+    /// the bytes read from the file.
+    fn read_all(t: &crate::testing::TestHost, mut from: usize) -> (Vec<Entry>, Vec<(usize, usize)>, u64) {
+        READ_BYTES.store(0, std::sync::atomic::Ordering::SeqCst);
+        let (mut all, mut pages) = (Vec::new(), Vec::new());
+        loop {
+            let v = t.host.job("j1".into(), from).unwrap();
+            assert!(v.entries.len() <= MAX_ENTRIES);
+            pages.push((from, v.next));
+            all.extend(v.entries);
+            from = v.next;
+            if !v.more { break; }
+        }
+        (all, pages, READ_BYTES.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     #[test]
-    fn oversized_records_are_not_parsed() {
-        let t = crate::testing::TestHost::new();
-        let dir = t.dir.path().join("data/jobs/j1");
-        std::fs::create_dir_all(&dir).unwrap();
-        let long = text_line(&"x".repeat(1 << 20));
-        std::fs::write(dir.join("stream.jsonl"), format!("{long}{}", text_line("after"))).unwrap();
+    fn job_reads_the_transcript_from_a_cursor() {
+        let (t, stream) = job_dir();
+        std::fs::write(stream.with_file_name("input.json"), r#"{"role":"scout"}"#).unwrap();
+        let (a, b) = (text_line("a"), text_line("b"));
+        std::fs::write(&stream, format!("{a}{b}")).unwrap();
         let v = t.host.job("j1".into(), 0).unwrap();
-        assert_eq!((v.entries.len(), v.next, v.more), (2, 2, false));
-        let e = &v.entries[0];
-        assert_eq!((e.kind, e.title.clone(), e.is_error), ("error", format!("transcript line too long ({} bytes)", long.len() - 1), true));
-        assert_eq!(v.entries[1].body, "after");
-        std::fs::write(dir.join("input.json"), serde_json::json!({"role": "x".repeat(1 << 20)}).to_string()).unwrap();
+        assert_eq!((v.input["role"].as_str(), v.entries.len(), v.next, v.more), (Some("scout"), 2, a.len() + b.len(), false));
+        assert!(v.finished.is_null());
+        let v = t.host.job("j1".into(), v.next).unwrap();
+        assert_eq!((v.entries.len(), v.next, v.more), (0, a.len() + b.len(), false));
+        std::fs::write(&stream, format!("{a}{b}{}", text_line("c"))).unwrap();
+        let v = t.host.job("j1".into(), a.len() + b.len()).unwrap();
+        assert_eq!((v.entries.len(), v.entries[0].body.as_str()), (1, "c"));
+        assert_eq!(t.host.job("../x".into(), 0).unwrap_err(), "bad job id");
+        // Past the end: nothing, and `next` is the file length.
+        let len = std::fs::metadata(&stream).unwrap().len() as usize;
+        let v = t.host.job("j1".into(), usize::MAX).unwrap();
+        assert_eq!((v.entries.len(), v.next, v.more), (0, len, false));
+        // A missing transcript.
+        std::fs::remove_file(&stream).unwrap();
+        let v = t.host.job("j1".into(), 0).unwrap();
+        assert_eq!((v.entries.len(), v.next, v.more), (0, 0, false));
+    }
+
+    #[test]
+    fn a_big_transcript_is_read_once_in_bounded_pages() {
+        let (t, stream) = job_dir();
+        // Small records: the entry cap pages them.
+        std::fs::write(&stream, (0..4100).map(|i| text_line(&i.to_string())).collect::<String>()).unwrap();
+        let size = std::fs::metadata(&stream).unwrap().len();
+        let (all, pages, read) = read_all(&t, 0);
+        assert_eq!((all.len(), pages.len()), (4100, 3));
+        assert!(all.iter().enumerate().all(|(i, e)| e.body == i.to_string()));
+        assert!(read >= size && read <= size + pages.len() as u64 * 8193, "read {read} of {size}");
+        // 700 kB records: the 4 MiB budget pages them; a record cut by it is read again whole.
+        let big = text_line(&"x".repeat(700_000));
+        std::fs::write(&stream, big.repeat(20)).unwrap();
+        let size = std::fs::metadata(&stream).unwrap().len();
+        let (all, pages, read) = read_all(&t, 0);
+        assert_eq!(all.len(), 20);
+        assert!(pages.iter().all(|(from, next)| next - from <= MAX_STREAM && next > from), "{pages:?}");
+        assert_eq!(pages.last().unwrap().1 as u64, size);
+        assert!(read <= size + pages.len() as u64 * (big.len() as u64 + 8193), "read {read} of {size} in {} pages", pages.len());
+    }
+
+    #[test]
+    fn a_giant_record_costs_one_budget_per_call() {
+        let (t, stream) = job_dir();
+        let giant = "x".repeat(64 << 20);
+        std::fs::write(&stream, &giant).unwrap();
+        drop(giant);
+        READ_BYTES.store(0, std::sync::atomic::Ordering::SeqCst);
+        let v = t.host.job("j1".into(), 0).unwrap();
+        assert!(READ_BYTES.load(std::sync::atomic::Ordering::SeqCst) <= MAX_STREAM as u64);
+        assert_eq!((v.entries.len(), v.entries[0].kind, v.more), (1, "error", true));
+        assert!(v.entries[0].title.starts_with("transcript line too long (") && v.entries[0].title.ends_with("+ bytes)"), "{}", v.entries[0].title);
+        let (rest, _, read) = read_all(&t, v.next);
+        assert!(rest.is_empty(), "{rest:?}");
+        assert!(read <= (64 << 20) + MAX_STREAM as u64, "{read}");
+        // Its end, and a record after it, are read once the newline comes.
+        std::fs::write(&stream, format!("{}\n{}", "x".repeat(64 << 20), text_line("after"))).unwrap();
+        let (all, _, _) = read_all(&t, 0);
+        assert_eq!((all.len(), all[0].kind, all[1].body.as_str()), (2, "error", "after"));
+    }
+
+    #[test]
+    fn one_record_gives_at_most_a_page_of_entries() {
+        let (t, stream) = job_dir();
+        let blocks: Vec<Value> = (0..5000).map(|i| serde_json::json!({"type": "text", "text": i.to_string()})).collect();
+        let line = format!("{}\n", serde_json::json!({"type": "assistant", "message": {"content": blocks}}));
+        std::fs::write(&stream, format!("{}{line}", text_line("first"))).unwrap();
+        // The page stops before the record that doesn't fit, then takes it whole.
+        let v = t.host.job("j1".into(), 0).unwrap();
+        assert_eq!((v.entries.len(), v.next, v.more), (1, text_line("first").len(), true));
+        let v = t.host.job("j1".into(), v.next).unwrap();
+        assert_eq!((v.entries.len(), v.more), (2000, false));
+        assert_eq!(v.entries[1998].body, "1998");
+        let last = &v.entries[1999];
+        assert_eq!((last.kind, last.title.as_str()), ("error", "… 3001 more entries in this record"));
+    }
+
+    #[test]
+    fn a_half_written_line_waits_for_its_newline() {
+        let (t, stream) = job_dir();
+        let a = text_line("a");
+        let b = text_line("b");
+        std::fs::write(&stream, format!("{a}{}", &b[..b.len() - 1])).unwrap();
+        let v = t.host.job("j1".into(), 0).unwrap();
+        assert_eq!((v.entries.len(), v.next, v.more), (1, a.len(), false));
+        std::fs::write(&stream, format!("{a}{b}")).unwrap();
+        let v = t.host.job("j1".into(), v.next).unwrap();
+        assert_eq!((v.entries.len(), v.entries[0].body.as_str(), v.next), (1, "b", a.len() + b.len()));
+        // Once the job finished, a last line without a newline is read.
+        std::fs::write(&stream, format!("{a}{}", &b[..b.len() - 1])).unwrap();
+        finish(&t);
+        let v = t.host.job("j1".into(), a.len()).unwrap();
+        assert_eq!((v.entries.len(), v.next, v.more), (1, a.len() + b.len() - 1, false));
+    }
+
+    #[test]
+    fn records_over_a_mib_are_not_parsed() {
+        let (t, stream) = job_dir();
+        // Exactly MAX_LINE without its CRLF: parsed.
+        let pad = text_line("").len() - 1;
+        let exact = text_line(&"x".repeat(MAX_LINE - pad));
+        let exact = format!("{}\r\n", exact.trim_end());
+        assert_eq!(exact.len(), MAX_LINE + 2);
+        let long = text_line(&"x".repeat(MAX_LINE));
+        std::fs::write(&stream, format!("{exact}{long}{}", text_line("after"))).unwrap();
+        let v = t.host.job("j1".into(), 0).unwrap();
+        let kinds: Vec<_> = v.entries.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, ["text", "error", "text"]);
+        assert_eq!(v.entries[1].title, format!("transcript line too long ({}+ bytes)", long.len() - 1));
+        assert_eq!(v.entries[2].body, "after");
+        std::fs::write(stream.with_file_name("input.json"), serde_json::json!({"role": "x".repeat(1 << 20)}).to_string()).unwrap();
         assert!(t.host.job("j1".into(), 0).unwrap().input.is_null());
     }
 }
