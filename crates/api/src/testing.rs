@@ -31,6 +31,18 @@ impl TestHost {
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    /// `dat` records its args after `--root <root>` for `argv` (each NUL-terminated, so
+    /// argument boundaries show), then runs `then`.
+    pub fn fake_dat_recording(&self, then: &str) {
+        self.fake_dat(&format!("root=$2; shift 2; for a in \"$@\"; do printf '%s\\0' \"$a\"; done > \"$root/argv\"\n{then}"));
+    }
+
+    /// The args of the last call to a `fake_dat_recording` dat.
+    pub fn argv(&self) -> Vec<String> {
+        let s = std::fs::read_to_string(self.dir.path().join("argv")).unwrap();
+        s.split_terminator('\0').map(String::from).collect()
+    }
+
     pub fn sql(&self, sql: &str) {
         self.host.open().unwrap().execute_batch(sql).unwrap();
     }

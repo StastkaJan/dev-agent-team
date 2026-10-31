@@ -115,14 +115,17 @@ mod tests {
     #[tokio::test]
     async fn dat_gets_the_root_and_args_and_reports_stderr() {
         let t = TestHost::new();
-        t.fake_dat(r#"[ "$1" = --root ] || exit 9; shift 2
+        // Each arg is printed NUL-terminated, so its boundaries show.
+        t.fake_dat(&format!(r#"[ "$1" = --root ] && [ "$2" = '{}' ] || exit 9; shift 2
 if [ "$1" = fail ]; then echo "Error: nope" >&2; exit 1; fi
 if [ "$1" = stdin ]; then cat; exit 0; fi
-echo "$@""#);
-        assert_eq!(t.host.dat(vec!["a".into(), "b c".into()]).await.unwrap(), "a b c\n");
+if [ "$1" = json ]; then echo 1; exit 0; fi
+for a in "$@"; do printf '%s\0' "$a"; done"#, t.dir.path().display()));
+        let out = t.host.dat(vec!["a".into(), "b c".into(), "d\ne".into(), "".into()]).await.unwrap();
+        assert_eq!(out.split_terminator('\0').collect::<Vec<_>>(), ["a", "b c", "d\ne", ""]);
         assert_eq!(t.host.dat(vec!["fail".into()]).await.unwrap_err(), "nope");
         assert_eq!(t.host.dat_input(vec!["stdin".into()], Some("hi".into())).await.unwrap(), "hi");
-        assert_eq!(t.host.dat_json(vec!["1".into()]).await.unwrap(), serde_json::json!(1));
+        assert_eq!(t.host.dat_json(vec!["json".into()]).await.unwrap(), serde_json::json!(1));
     }
 
     #[test]

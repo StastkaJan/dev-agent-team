@@ -318,13 +318,16 @@ mod tests {
     #[tokio::test]
     async fn start_ticket_passes_its_options() {
         let t = TestHost::new();
-        // The fake fails unless it got exactly the expected argv; blank instructions are dropped.
-        t.fake_dat(r#"shift 2; [ "$*" = "start T-1 --package team --subagents" ] || { echo "Error: got $*" >&2; exit 1; }"#);
+        t.fake_dat_recording("");
+        // Blank instructions are dropped.
         t.host.start_ticket("T-1".into(), None, Some(true), Some("  ".into())).await.unwrap();
-        t.fake_dat(r#"shift 2; [ "$*" = "start T-1 --package qa --subagents --instructions be brief" ] || { echo "Error: got $*" >&2; exit 1; }"#);
-        t.host.start_ticket("T-1".into(), Some("qa".into()), Some(true), Some("be brief".into())).await.unwrap();
-        t.fake_dat(r#"shift 2; [ "$*" = "review app 7 --package team --codex --no-claude" ] || { echo "Error: got $*" >&2; exit 1; }"#);
-        t.host.start_review("app".into(), 7, None, None, Some(false), Some(true), None).await.unwrap();
+        assert_eq!(t.argv(), ["start", "T-1", "--package", "team", "--subagents"]);
+        t.host.start_ticket("T-1".into(), Some("qa".into()), Some(true), Some("be brief\nplease".into())).await.unwrap();
+        assert_eq!(t.argv(), ["start", "T-1", "--package", "qa", "--subagents", "--instructions", "be brief\nplease"]);
+        t.host.start_review("app".into(), 7, None, None, Some(false), Some(true), Some("look at x y".into())).await.unwrap();
+        assert_eq!(t.argv(), ["review", "app", "7", "--package", "team", "--codex", "--no-claude", "--instructions", "look at x y"]);
+        t.host.stop_action("T-1".into()).await.unwrap();
+        assert_eq!(t.argv(), ["stop", "T-1"]);
     }
 
     #[tokio::test]
