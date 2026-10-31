@@ -14,3 +14,6 @@ pub const REMOTE_COMMANDS: &[&str] = &[
     "inbox", "answer", "issues", "creds", "issue_detail", "job", "review", "submit_review", "findings",
     "review_requests", "start_review", "stop_action", "packages", "app_packages", "cached", "log_ui_error",
 ];
+
+#[cfg(feature = "server")]
+pub mod server;
