@@ -545,7 +545,7 @@ mod tests {
         assert!(dispatch(host.clone(), "answer", json!({"id": 5})).await.unwrap_err().starts_with("bad argument id"));
         assert_eq!(dispatch(host.clone(), "findings", json!({})).await.unwrap(), json!([]));
         assert_eq!(dispatch(host.clone(), "cached", json!({"name": "tickets"})).await.unwrap(), json!(null));
-        t.fake_dat(r#"shift 2; [ "$*" = "stop T-1" ] || { echo "Error: got $*" >&2; exit 1; }"#);
+        t.fake_dat(r#"shift 2; [ "$*" = "stop -- T-1" ] || { echo "Error: got $*" >&2; exit 1; }"#);
         assert_eq!(dispatch(host.clone(), "stop_action", json!({"key": "T-1"})).await.unwrap(), json!(null));
         for denied in ["settings_action", "worker_setup", "chat", "start_ticket", "open_config", "nope"] {
             assert_eq!(dispatch(host.clone(), denied, json!({})).await.unwrap_err(), "not allowed remotely", "{denied}");
