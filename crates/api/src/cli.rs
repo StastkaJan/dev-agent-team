@@ -261,7 +261,15 @@ impl Host {
                 }
                 String::from_utf8_lossy(&tail).into_owned()
             });
-            child.stdin.take().unwrap().write_all(request.to_string().as_bytes()).map_err(|e| e.to_string())?;
+            if let Err(e) = child.stdin.take().unwrap().write_all(request.to_string().as_bytes()) {
+                // It quit (or stopped reading) early: its stderr says why, if anything does.
+                let _ = child.kill();
+                let _ = child.wait();
+                *CHAT.lock().unwrap() = None;
+                let err = drain.join().unwrap_or_default();
+                let err = err.trim().trim_start_matches("Error: ");
+                return Err(if err.is_empty() { e.to_string() } else { err.to_string() });
+            }
             let mut done = Value::Null;
             for line in std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
                 let Ok(e) = serde_json::from_str::<Value>(&line) else { continue };
@@ -393,6 +401,20 @@ mod tests {
         assert!(e.ends_with("e the end") && e.len() <= 8192, "{} bytes, ends {:?}", e.len(), &e[e.len().saturating_sub(20)..]);
         t.fake_dat(r#"cat >/dev/null; echo "Error: no provider" >&2; exit 1"#);
         assert_eq!(chat(&t).await.unwrap_err(), "no provider");
+    }
+
+    #[tokio::test]
+    async fn a_chat_that_never_reads_its_request_is_cleaned_up() {
+        let t = TestHost::new();
+        let big = serde_json::json!({"messages": "x".repeat(1 << 20)});
+        t.fake_dat(r#"echo "Error: went away" >&2; exit 3"#);
+        assert_eq!(t.host.chat(big.clone(), |_| {}).await.unwrap_err(), "went away");
+        assert!(CHAT.lock().unwrap().is_none());
+        // Without stderr, the write error.
+        t.fake_dat("exit 3");
+        let e = t.host.chat(big, |_| {}).await.unwrap_err();
+        assert!(e.to_lowercase().contains("broken pipe"), "{e}");
+        assert!(CHAT.lock().unwrap().is_none());
     }
 
     #[tokio::test]
