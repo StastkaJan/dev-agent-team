@@ -817,8 +817,6 @@ name = "dat-app"
 version = "0.1.0"
 dependencies = [
  "dat-api",
- "dat-core",
- "rusqlite",
  "serde",
  "serde_json",
  "tauri",
@@ -826,6 +824,7 @@ dependencies = [
  "tauri-plugin-autostart",
  "tauri-plugin-notification",
  "tauri-plugin-opener",
+ "tokio",
 ]
 
 [[package]]

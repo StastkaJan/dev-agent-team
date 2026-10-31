@@ -10,6 +10,8 @@ pub use job::*;
 mod cli;
 mod review;
 pub use review::*;
+mod watch;
+pub use watch::*;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

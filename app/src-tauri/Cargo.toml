@@ -11,8 +11,7 @@ tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-notification = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-autostart = "2"
-rusqlite = { workspace = true }
-dat-core = { path = "../../crates/core" }
+tokio = { workspace = true }
 dat-api = { path = "../../crates/api" }
 serde = { workspace = true }
 serde_json = { workspace = true }

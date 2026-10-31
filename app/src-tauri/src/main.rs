@@ -1,11 +1,9 @@
-//! Desktop app: tray, inbox, native notifications (ARCHITECTURE.md §12).
-//! ponytail: reads/writes the orchestrator's SQLite directly (WAL makes that
-//! safe on one machine); switch to the HTTP API when the orchestrator moves off-host.
+//! Desktop app: tray, inbox notifications, and the Tauri side of the commands in dat-api
+//! (ARCHITECTURE.md §12).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use serde_json::Value;
-use std::collections::HashSet;
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -173,57 +171,27 @@ fn show_main(app: &AppHandle) {
 
 /// Notify on every new inbox item, keep the tray tooltip at the open count.
 fn watch_inbox(app: AppHandle) {
-    std::thread::spawn(move || {
-        let mut seen: Option<HashSet<String>> = None;
+    tauri::async_runtime::spawn(async move {
+        let mut watch = dat_api::InboxWatch::default();
         loop {
-            let features = match tauri::async_runtime::block_on(host().app_packages()) {
-                Ok(features) => features,
-                Err(_) => { std::thread::sleep(Duration::from_secs(3)); continue; }
-            };
-            let coding = features["coding"].as_bool() == Some(true);
-            let reviews = features["reviews"].as_bool() == Some(true);
-            if let Ok(mut items) = host().open().and_then(|c| dat_api::open_inbox(&c).map_err(|e| e.to_string())) {
-                let visible: HashSet<String> = issues().unwrap_or_default().into_iter()
-                    .filter(|issue| if issue.kind == "review" { reviews } else { coding })
-                    .map(|issue| issue.key).collect();
-                items.retain(|item| visible.contains(&item.issue));
-                let ids: HashSet<String> = items.iter().map(|i| i.id.clone()).collect();
-                match &seen {
-                    // First pass: one summary instead of a burst for the backlog.
-                    None if !items.is_empty() => {
-                        let _ = app.notification().builder().title("dev-agent-team")
-                            .body(format!("{} item(s) waiting for you", items.len())).show();
-                    }
-                    Some(old) => {
-                        for item in items.iter().filter(|i| !old.contains(&i.id)) {
-                            let _ = app.notification().builder().title(&item.title).body(hint(&item.kind)).show();
-                        }
-                    }
-                    None => {}
+            if let Ok(p) = watch.poll(host()).await {
+                if p.first && !p.open.is_empty() {
+                    let _ = app.notification().builder().title("dev-agent-team")
+                        .body(format!("{} item(s) waiting for you", p.open.len())).show();
                 }
-                if seen.as_ref() != Some(&ids) {
-                    let _ = app.emit("inbox-changed", ids.len());
+                for item in &p.new {
+                    let _ = app.notification().builder().title(&item.title).body(dat_api::hint(&item.kind)).show();
+                }
+                if p.changed {
+                    let _ = app.emit("inbox-changed", p.open.len());
                     if let Some(tray) = app.tray_by_id("main") {
-                        let _ = tray.set_tooltip(Some(format!("dev-agent-team: {} waiting", ids.len())));
+                        let _ = tray.set_tooltip(Some(format!("dev-agent-team: {} waiting", p.open.len())));
                     }
                 }
-                seen = Some(ids);
             }
-            std::thread::sleep(Duration::from_secs(3));
+            tokio::time::sleep(Duration::from_secs(3)).await;
         }
     });
-}
-
-fn hint(kind: &str) -> &'static str {
-    match kind {
-        "plan_review" => "Plan ready: approve or correct",
-        "local_review" => "Code ready: review it before the PR",
-        "needs_info" => "Questions before work can start",
-        "escalation" => "Agents are stuck and need direction",
-        "pr_ready" => "PR is ready for your review",
-        "pr_review" => "Review drafted: check and submit",
-        _ => "Open the inbox",
-    }
 }
 
 fn main() {

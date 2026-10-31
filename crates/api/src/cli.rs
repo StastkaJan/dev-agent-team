@@ -183,6 +183,7 @@ impl Host {
         Ok(v)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn start_review(&self, repo: String, id: u64, package: Option<String>, subagents: Option<bool>, claude: Option<bool>, codex: Option<bool>, instructions: Option<String>) -> Result<(), String> {
         let mut args = vec!["review".into(), repo, id.to_string(), "--package".into(), package.unwrap_or_else(|| "team".into())];
         if subagents == Some(true) { args.push("--subagents".into()); }
