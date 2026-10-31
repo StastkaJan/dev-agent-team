@@ -250,10 +250,11 @@ fn read_stream(mut file: std::fs::File, from: u64, finished: bool) -> std::io::R
     let mut pos = from;
     let mut out = Vec::new();
     if inside {
-        let rec = next_record(&mut r, false)?.expect("a byte is left");
-        pos += rec.consumed;
-        if !rec.newline && pos < len {
-            return Ok((out, pos, true));
+        if let Some(rec) = next_record(&mut r, false)? {
+            pos += rec.consumed;
+            if !rec.newline && pos < len {
+                return Ok((out, pos, true));
+            }
         }
     }
     loop {
@@ -263,7 +264,8 @@ fn read_stream(mut file: std::fs::File, from: u64, finished: bool) -> std::io::R
         // None: the budget is used up (or the file ends) between records.
         let Some(rec) = next_record(&mut r, true)? else { return Ok((out, pos, pos < len)) };
         let end = pos + rec.consumed;
-        let oversized = rec.len > MAX_LINE as u64;
+        // Without its newline yet, one more byte may be the `\r` of a CRLF.
+        let oversized = rec.len > MAX_LINE as u64 + u64::from(!rec.newline);
         if !rec.newline && end < len {
             // The budget ran out inside this record: an oversized one is skipped from here on,
             // any other is read again whole.
@@ -466,6 +468,12 @@ mod tests {
         assert_eq!(kinds, ["text", "error", "text"]);
         assert_eq!(v.entries[1].title, format!("transcript line too long ({}+ bytes)", long.len() - 1));
         assert_eq!(v.entries[2].body, "after");
+        // The same line still waiting for its `\n` (the `\r` is there) is not too long either.
+        std::fs::write(&stream, &exact[..exact.len() - 1]).unwrap();
+        let v = t.host.job("j1".into(), 0).unwrap();
+        assert_eq!((v.entries.len(), v.next, v.more), (0, 0, false));
+        std::fs::write(&stream, &exact).unwrap();
+        assert_eq!(t.host.job("j1".into(), 0).unwrap().entries[0].kind, "text");
         std::fs::write(stream.with_file_name("input.json"), serde_json::json!({"role": "x".repeat(1 << 20)}).to_string()).unwrap();
         assert!(t.host.job("j1".into(), 0).unwrap().input.is_null());
     }
