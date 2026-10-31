@@ -846,6 +846,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "dat-remote"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "dat-api",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "dbus"
 version = "0.9.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"

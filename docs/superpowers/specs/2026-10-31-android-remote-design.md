@@ -98,6 +98,10 @@ tray) in `app/src-tauri`.
 ### 4.1 Transport and handshake
 - `ws://<addr>/v1`, binary messages only. Every message after the handshake is exactly one
   Noise transport frame (≤ 65535 bytes, so larger payloads are chunked by the sender).
+- Wire envelope: the first byte of every plaintext part is `0x00` (a JSON fragment, more to
+  follow), `0x01` (the last JSON fragment; a single `0x01` part is valid) or `0x02` (terminal
+  data, `[0x02][session u32 BE][bytes]`). A plaintext part is at most 65519 bytes.
+- Protocol and client: `crates/remote` (dat-remote); the server is its `server` feature.
 - Normal connection: Noise IK. The phone knows `host_pubkey` from pairing. The host accepts
   the connection only if the phone's static key is in `devices.json`, and updates its
   `last_seen`.
@@ -122,9 +126,9 @@ JSON inside the frames, except for terminal data.
 |---|---|
 | call | `{"id":7,"call":"inbox","args":{}}` |
 | result | `{"id":7,"ok":<value>}` or `{"id":7,"err":"<message>"}` |
-| stream chunk | `{"id":9,"chunk":<value>}` (zero or more, then a result) |
+| stream chunk | (not used in v1: no allowlisted command streams) |
 | event | `{"event":"inbox-changed","payload":<value>}` |
-| terminal data | binary `[0x01][session u32 BE][bytes]` (output from host, input from phone) |
+| terminal data | binary part `0x02 [session u32 BE][bytes]` (output from host, input from phone) |
 
 - Calls outside the allowlist (§3.1 commands plus the terminal commands in §5) get
   `err: "not allowed remotely"`.

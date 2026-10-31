@@ -1,8 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["crates/api", "crates/core", "crates/dat", "crates/proxy", "app/src-tauri"]
+members = ["crates/api", "crates/core", "crates/dat", "crates/proxy", "crates/remote", "app/src-tauri"]
 # The app needs webkit to build; keep `cargo test` fast and headless.
-default-members = ["crates/api", "crates/core", "crates/dat", "crates/proxy"]
+default-members = ["crates/api", "crates/core", "crates/dat", "crates/proxy", "crates/remote"]
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
