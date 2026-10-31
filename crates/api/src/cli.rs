@@ -66,6 +66,18 @@ fn setup_failure(status: &str, stderr: &str) -> String {
     msg
 }
 
+// Caller values reach dat's argv as data: option values joined with `=`, positionals after
+// `--`, so one starting with `-` (`--help`) is never taken for an option.
+
+fn package_arg(package: Option<String>) -> String {
+    format!("--package={}", package.as_deref().unwrap_or("team"))
+}
+
+/// `--instructions=<text>`, unless the text is blank.
+fn instructions_arg(instructions: Option<String>) -> Option<String> {
+    instructions.filter(|t| !t.trim().is_empty()).map(|t| format!("--instructions={t}"))
+}
+
 /// How much of a chat's stderr is kept for its error.
 const STDERR_TAIL: usize = 8 << 10;
 
@@ -184,7 +196,7 @@ impl Host {
 
     /// One ticket with description and every comment.
     pub async fn ticket(&self, key: String) -> Result<Value, String> {
-        self.dat_json(vec!["ticket".into(), key]).await
+        self.dat_json(vec!["ticket".into(), "--".into(), key]).await
     }
 
     /// Open PRs where I'm a reviewer (`{requests, errors}`).
@@ -196,30 +208,32 @@ impl Host {
 
     #[allow(clippy::too_many_arguments)]
     pub async fn start_review(&self, repo: String, id: u64, package: Option<String>, subagents: Option<bool>, claude: Option<bool>, codex: Option<bool>, instructions: Option<String>) -> Result<(), String> {
-        let mut args = vec!["review".into(), repo, id.to_string(), "--package".into(), package.unwrap_or_else(|| "team".into())];
+        let mut args = vec!["review".into(), package_arg(package)];
         if subagents == Some(true) { args.push("--subagents".into()); }
         if codex == Some(true) { args.push("--codex".into()); }
         if claude == Some(false) { args.push("--no-claude".into()); }
-        if let Some(text) = instructions.filter(|t| !t.trim().is_empty()) { args.extend(["--instructions".into(), text]); }
+        args.extend(instructions_arg(instructions));
+        args.extend(["--".into(), repo, id.to_string()]);
         self.dat(args).await.map(|_| ())
     }
 
     pub async fn stop_action(&self, key: String) -> Result<(), String> {
-        self.dat(vec!["stop".into(), key]).await?;
+        self.dat(vec!["stop".into(), "--".into(), key]).await?;
         Ok(())
     }
 
     pub async fn start_ticket(&self, key: String, package: Option<String>, subagents: Option<bool>, instructions: Option<String>) -> Result<(), String> {
-        let mut args = vec!["start".into(), key, "--package".into(), package.unwrap_or_else(|| "team".into())];
+        let mut args = vec!["start".into(), package_arg(package)];
         if subagents == Some(true) { args.push("--subagents".into()); }
-        if let Some(text) = instructions.filter(|t| !t.trim().is_empty()) { args.extend(["--instructions".into(), text]); }
+        args.extend(instructions_arg(instructions));
+        args.extend(["--".into(), key]);
         self.dat(args).await.map(|_| ())
     }
 
     pub async fn start_chat(&self, summary: String, conversation: String, package: Option<String>, subagents: Option<bool>, instructions: Option<String>) -> Result<String, String> {
-        let mut args = vec!["start-chat".into(), "--summary".into(), summary, "--package".into(), package.unwrap_or_else(|| "team".into())];
+        let mut args = vec!["start-chat".into(), format!("--summary={summary}"), package_arg(package)];
         if subagents == Some(true) { args.push("--subagents".into()); }
-        if let Some(text) = instructions.filter(|t| !t.trim().is_empty()) { args.extend(["--instructions".into(), text]); }
+        args.extend(instructions_arg(instructions));
         self.dat_input(args, Some(conversation)).await.map(|key| key.trim().to_string())
     }
 
@@ -321,13 +335,29 @@ mod tests {
         t.fake_dat_recording("");
         // Blank instructions are dropped.
         t.host.start_ticket("T-1".into(), None, Some(true), Some("  ".into())).await.unwrap();
-        assert_eq!(t.argv(), ["start", "T-1", "--package", "team", "--subagents"]);
+        assert_eq!(t.argv(), ["start", "--package=team", "--subagents", "--", "T-1"]);
         t.host.start_ticket("T-1".into(), Some("qa".into()), Some(true), Some("be brief\nplease".into())).await.unwrap();
-        assert_eq!(t.argv(), ["start", "T-1", "--package", "qa", "--subagents", "--instructions", "be brief\nplease"]);
+        assert_eq!(t.argv(), ["start", "--package=qa", "--subagents", "--instructions=be brief\nplease", "--", "T-1"]);
         t.host.start_review("app".into(), 7, None, None, Some(false), Some(true), Some("look at x y".into())).await.unwrap();
-        assert_eq!(t.argv(), ["review", "app", "7", "--package", "team", "--codex", "--no-claude", "--instructions", "look at x y"]);
+        assert_eq!(t.argv(), ["review", "--package=team", "--codex", "--no-claude", "--instructions=look at x y", "--", "app", "7"]);
         t.host.stop_action("T-1".into()).await.unwrap();
-        assert_eq!(t.argv(), ["stop", "T-1"]);
+        assert_eq!(t.argv(), ["stop", "--", "T-1"]);
+        t.host.ticket("T-1".into()).await.unwrap_err();
+        assert_eq!(t.argv(), ["ticket", "--", "T-1"]);
+        t.host.start_chat("- fix it".into(), "conv".into(), None, None, Some("-v".into())).await.unwrap();
+        assert_eq!(t.argv(), ["start-chat", "--summary=- fix it", "--package=team", "--instructions=-v"]);
+    }
+
+    #[tokio::test]
+    async fn option_like_values_stay_data() {
+        let t = TestHost::new();
+        t.fake_dat_recording("");
+        t.host.start_ticket("--help".into(), Some("--help".into()), None, Some("--help".into())).await.unwrap();
+        assert_eq!(t.argv(), ["start", "--package=--help", "--instructions=--help", "--", "--help"]);
+        t.host.start_review("--help".into(), 7, None, None, None, None, Some("- a\n-b".into())).await.unwrap();
+        assert_eq!(t.argv(), ["review", "--package=team", "--instructions=- a\n-b", "--", "--help", "7"]);
+        t.host.stop_action("--help".into()).await.unwrap();
+        assert_eq!(t.argv(), ["stop", "--", "--help"]);
     }
 
     #[tokio::test]
