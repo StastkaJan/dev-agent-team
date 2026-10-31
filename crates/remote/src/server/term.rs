@@ -1,0 +1,343 @@
+//! tmux-backed terminal sessions and the cwd allowlist.
+//!
+//! Every tmux invocation uses `-L <socket> -f <conf>` and runs without `TMUX`/`TMUX_PANE`.
+//! Ids are validated against `^dat-[0-9]+$` before they reach an argv.
+
+use anyhow::{Context, Result};
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const CONF: &str = "set -g status off\nset -g prefix None\nunbind-key -a\nset -g history-limit 20000\nset -g window-size latest\nset -g mouse on\n";
+const UNKNOWN: &str = "unknown terminal";
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TermInfo {
+    pub id: String,
+    pub title: String,
+    pub cwd: String,
+    pub created: i64,
+    pub attached: u32,
+}
+
+pub struct Tmux {
+    socket: String,
+    conf: PathBuf,
+}
+
+fn valid_id(id: &str) -> bool {
+    id.strip_prefix("dat-")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn clean(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+fn leading_num(p: Option<&str>) -> u32 {
+    p.and_then(|p| p.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok())
+        .unwrap_or(0)
+}
+
+impl Tmux {
+    /// Writes `<dir>/tmux.conf`.
+    pub fn new(socket: &str, dir: &Path) -> Result<Tmux> {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        let conf = dir.join("tmux.conf");
+        std::fs::write(&conf, CONF).with_context(|| format!("writing {}", conf.display()))?;
+        Ok(Tmux { socket: socket.to_string(), conf })
+    }
+
+    /// tmux on PATH and at least 2.9.
+    pub fn available() -> bool {
+        let Ok(out) = Command::new("tmux")
+            .arg("-V")
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .stdin(Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let ver = text.trim().trim_start_matches("tmux").trim();
+        // "next-3.4" and "master" builds are recent enough.
+        if ver.starts_with("next-") || ver == "master" {
+            return true;
+        }
+        let mut parts = ver.split('.');
+        let major = leading_num(parts.next());
+        let minor = leading_num(parts.next());
+        (major, minor) >= (2, 9)
+    }
+
+    fn cmd(&self) -> Command {
+        let mut c = Command::new("tmux");
+        c.arg("-L").arg(&self.socket).arg("-f").arg(&self.conf);
+        c.env_remove("TMUX").env_remove("TMUX_PANE").stdin(Stdio::null());
+        c
+    }
+
+    /// Runs tmux; Ok(stdout) or Err(stderr trimmed).
+    fn run(&self, args: &[&str]) -> Result<String, String> {
+        let out = self.cmd().args(args).output().map_err(|e| format!("tmux: {e}"))?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        }
+    }
+
+    fn no_server(err: &str) -> bool {
+        err.contains("no server running") || err.contains("error connecting")
+    }
+
+    pub fn list(&self) -> Result<Vec<TermInfo>, String> {
+        let fmt = "#{session_name}\t#{@title}\t#{@cwd}\t#{@created}\t#{session_attached}";
+        let out = match self.run(&["list-sessions", "-F", fmt]) {
+            Ok(o) => o,
+            Err(e) if Self::no_server(&e) => return Ok(vec![]),
+            Err(e) => return Err(e),
+        };
+        let mut v: Vec<TermInfo> = out
+            .lines()
+            .filter_map(|l| {
+                let f: Vec<&str> = l.split('\t').collect();
+                if f.len() != 5 || !valid_id(f[0]) {
+                    return None;
+                }
+                Some(TermInfo {
+                    id: f[0].to_string(),
+                    title: f[1].to_string(),
+                    cwd: f[2].to_string(),
+                    created: f[3].parse().unwrap_or(0),
+                    attached: f[4].parse().unwrap_or(0),
+                })
+            })
+            .collect();
+        v.sort_by_key(|t| t.id["dat-".len()..].parse::<u64>().unwrap_or(0));
+        Ok(v)
+    }
+
+    pub fn create(&self, cwd: &Path, command: Option<&str>, title: Option<&str>) -> Result<String, String> {
+        let cwd_s = cwd.to_str().ok_or("cwd is not valid UTF-8")?;
+        // One argv item for tmux; the user's text is only ever inside the quoted sh -c script.
+        let shell_cmd = command.map(|c| format!("sh -c {}", sh_quote(&format!("{c}; exec \"${{SHELL:-sh}}\" -l"))));
+        let mut id = String::new();
+        let mut last = String::from("could not allocate a terminal id");
+        for _ in 0..5 {
+            let next = self
+                .list()?
+                .iter()
+                .filter_map(|t| t.id["dat-".len()..].parse::<u64>().ok())
+                .max()
+                .map_or(1, |n| n + 1);
+            id = format!("dat-{next}");
+            let mut args = vec!["new-session", "-d", "-s", &id, "-c", cwd_s, "-x", "80", "-y", "24"];
+            if let Some(s) = &shell_cmd {
+                args.push(s);
+            }
+            match self.run(&args) {
+                Ok(_) => {
+                    last.clear();
+                    break;
+                }
+                Err(e) => last = e,
+            }
+        }
+        if !last.is_empty() {
+            return Err(last);
+        }
+        let title = clean(&title.map(str::to_string).or_else(|| command.map(str::to_string)).unwrap_or_else(|| {
+            cwd.file_name().map_or_else(|| cwd_s.to_string(), |n| n.to_string_lossy().into_owned())
+        }));
+        let created = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()).to_string();
+        let target = id.clone();
+        for (k, v) in [("@title", title.as_str()), ("@cwd", cwd_s), ("@created", created.as_str())] {
+            if let Err(e) = self.run(&["set-option", "-t", &target, k, &clean(v)]) {
+                let _ = self.run(&["kill-session", "-t", &target]);
+                return Err(e);
+            }
+        }
+        Ok(id)
+    }
+
+    pub fn kill(&self, id: &str) -> Result<(), String> {
+        if !valid_id(id) {
+            return Err(UNKNOWN.into());
+        }
+        match self.run(&["kill-session", "-t", &format!("={id}")]) {
+            Ok(_) => Ok(()),
+            Err(e) if Self::no_server(&e) || e.contains("can't find session") => Err(UNKNOWN.into()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// argv for `tmux -L s -f conf attach-session -t =id` (for pty.rs).
+    pub fn attach_argv(&self, id: &str) -> Result<Vec<String>, String> {
+        if !valid_id(id) {
+            return Err(UNKNOWN.into());
+        }
+        Ok([
+            "tmux",
+            "-L",
+            &self.socket,
+            "-f",
+            &self.conf.to_string_lossy(),
+            "attach-session",
+            "-t",
+            &format!("={id}"),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect())
+    }
+
+    /// Stops this socket's tmux server (tests).
+    pub fn kill_server(&self) {
+        let _ = self.run(&["kill-server"]);
+    }
+}
+
+/// Canonical directories a terminal may start in.
+pub struct TermRoots(Vec<PathBuf>);
+
+impl TermRoots {
+    pub fn new(candidates: impl IntoIterator<Item = PathBuf>) -> TermRoots {
+        let mut v: Vec<PathBuf> = vec![];
+        for c in candidates {
+            if let Ok(p) = std::fs::canonicalize(&c) {
+                if p.is_dir() && !v.contains(&p) {
+                    v.push(p);
+                }
+            }
+        }
+        TermRoots(v)
+    }
+
+    pub fn paths(&self) -> Vec<String> {
+        self.0.iter().map(|p| p.to_string_lossy().into_owned()).collect()
+    }
+
+    pub fn check(&self, cwd: &str) -> Result<PathBuf, String> {
+        std::fs::canonicalize(cwd)
+            .ok()
+            .filter(|p| p.is_dir())
+            .filter(|p| self.0.iter().any(|r| p.starts_with(r)))
+            .ok_or_else(|| "cwd is outside the allowed folders".to_string())
+    }
+}
+
+pub struct TermConfig {
+    pub socket: String,
+    pub roots: TermRoots,
+    pub max: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static N: AtomicU32 = AtomicU32::new(0);
+
+    struct Guard {
+        tmux: Tmux,
+        _dir: tempfile::TempDir,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.tmux.kill_server();
+        }
+    }
+    fn guard() -> Guard {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = format!("dat-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst));
+        let tmux = Tmux::new(&sock, dir.path()).unwrap();
+        Guard { tmux, _dir: dir }
+    }
+    macro_rules! need_tmux {
+        () => {
+            if !Tmux::available() {
+                eprintln!("skipping: tmux not available");
+                return;
+            }
+        };
+    }
+
+    #[test]
+    fn roots_check() {
+        let root = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("sub")).unwrap();
+        std::fs::write(root.path().join("file"), "x").unwrap();
+        std::os::unix::fs::symlink(out.path(), root.path().join("link")).unwrap();
+        let roots = TermRoots::new([root.path().to_path_buf(), root.path().to_path_buf(), "/nonexistent-dat".into()]);
+        assert_eq!(roots.paths().len(), 1);
+        let r = |p: &Path| roots.check(p.to_str().unwrap());
+        let err = "cwd is outside the allowed folders";
+        assert_eq!(r(out.path()).unwrap_err(), err);
+        assert_eq!(r(&root.path().join("sub/../..")).unwrap_err(), err);
+        assert_eq!(r(&root.path().join("link")).unwrap_err(), err);
+        assert_eq!(r(&root.path().join("file")).unwrap_err(), err);
+        assert_eq!(r(&root.path().join("missing")).unwrap_err(), err);
+        assert_eq!(r(&root.path().join("sub")).unwrap(), std::fs::canonicalize(root.path().join("sub")).unwrap());
+    }
+
+    #[test]
+    fn conf_is_exact() {
+        let dir = tempfile::tempdir().unwrap();
+        Tmux::new("dat-test-conf", dir.path()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("tmux.conf")).unwrap(),
+            "set -g status off\nset -g prefix None\nunbind-key -a\nset -g history-limit 20000\nset -g window-size latest\nset -g mouse on\n"
+        );
+    }
+
+    #[test]
+    fn lifecycle() {
+        need_tmux!();
+        let g = guard();
+        let t = &g.tmux;
+        assert_eq!(t.list().unwrap(), vec![]);
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(tmp.path()).unwrap();
+        let id = t.create(&cwd, None, None).unwrap();
+        assert_eq!(id, "dat-1");
+        let l = t.list().unwrap();
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].title, cwd.file_name().unwrap().to_string_lossy());
+        assert_eq!(l[0].cwd, cwd.to_string_lossy());
+        assert_eq!(l[0].attached, 0);
+        assert!(l[0].created > 1_700_000_000);
+        assert_eq!(t.create(&cwd, None, Some("mine")).unwrap(), "dat-2");
+        assert_eq!(t.list().unwrap()[1].title, "mine");
+        assert_eq!(t.attach_argv("x; rm").unwrap_err(), "unknown terminal");
+        assert!(t.attach_argv("dat-1").unwrap().contains(&"attach-session".to_string()));
+        t.kill("dat-1").unwrap();
+        assert_eq!(t.list().unwrap().len(), 1);
+        assert_eq!(t.kill("dat-1").unwrap_err(), "unknown terminal");
+        assert_eq!(t.kill("x; rm").unwrap_err(), "unknown terminal");
+    }
+
+    #[test]
+    fn command_preset_survives_exit() {
+        need_tmux!();
+        let g = guard();
+        let tmp = tempfile::tempdir().unwrap();
+        let id = g.tmux.create(tmp.path(), Some("echo 'hi'"), None).unwrap();
+        assert_eq!(g.tmux.list().unwrap()[0].title, "echo 'hi'");
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        let l = g.tmux.list().unwrap();
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].id, id);
+    }
+}

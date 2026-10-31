@@ -1,6 +1,7 @@
 //! The host side: listeners, the per-connection loop and the inbox/devices poll.
 pub mod dispatch;
 pub mod store;
+pub mod term;
 
 use crate::frames::{FrameIo, Plain};
 use crate::local::UnixLink;
