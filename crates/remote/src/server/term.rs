@@ -160,14 +160,20 @@ impl Tmux {
             cwd.file_name().map_or_else(|| cwd_s.to_string(), |n| n.to_string_lossy().into_owned())
         }));
         let created = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()).to_string();
-        let target = id.clone();
-        for (k, v) in [("@title", title.as_str()), ("@cwd", cwd_s), ("@created", created.as_str())] {
-            if let Err(e) = self.run(&["set-option", "-t", &target, k, &clean(v)]) {
-                let _ = self.run(&["kill-session", "-t", &target]);
-                return Err(e);
-            }
+        if let Err(e) = self.set_meta(&id, &title, cwd_s, &created) {
+            let _ = self.run(&["kill-session", "-t", &format!("={id}")]);
+            return Err(e);
         }
         Ok(id)
+    }
+
+    /// Sets the user options. `=id:` makes tmux match the session name exactly (no prefix match).
+    fn set_meta(&self, id: &str, title: &str, cwd: &str, created: &str) -> Result<(), String> {
+        let target = format!("={id}:");
+        for (k, v) in [("@title", title), ("@cwd", cwd), ("@created", created)] {
+            self.run(&["set-option", "-t", &target, "--", k, &clean(v)])?;
+        }
+        Ok(())
     }
 
     pub fn kill(&self, id: &str) -> Result<(), String> {
@@ -255,7 +261,15 @@ mod tests {
     }
     impl Drop for Guard {
         fn drop(&mut self) {
+            // Our own socket file only: ask the server where it lives, then stop it.
+            let path = self.tmux.run(&["display-message", "-p", "#{socket_path}"]).ok();
             self.tmux.kill_server();
+            if let Some(p) = path {
+                let p = p.trim();
+                if p.ends_with(&self.tmux.socket) {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
         }
     }
     fn guard() -> Guard {
@@ -326,6 +340,52 @@ mod tests {
         assert_eq!(t.list().unwrap().len(), 1);
         assert_eq!(t.kill("dat-1").unwrap_err(), "unknown terminal");
         assert_eq!(t.kill("x; rm").unwrap_err(), "unknown terminal");
+    }
+
+    #[test]
+    fn targets_match_names_exactly() {
+        need_tmux!();
+        let g = guard();
+        let t = &g.tmux;
+        let tmp = tempfile::tempdir().unwrap();
+        for _ in 0..10 {
+            t.create(tmp.path(), None, Some("keep")).unwrap();
+        }
+        for n in 1..=9 {
+            t.kill(&format!("dat-{n}")).unwrap();
+        }
+        let l = t.list().unwrap();
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].id, "dat-10");
+        // dat-1 does not exist: it must not touch dat-10 by prefix.
+        assert!(t.set_meta("dat-1", "changed", "/x", "1").is_err());
+        assert_eq!(t.kill("dat-1").unwrap_err(), "unknown terminal");
+        let l = t.list().unwrap();
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].title, "keep");
+    }
+
+    #[test]
+    fn titles_are_data() {
+        need_tmux!();
+        let g = guard();
+        let tmp = tempfile::tempdir().unwrap();
+        g.tmux.create(tmp.path(), None, Some("#{session_name}")).unwrap();
+        g.tmux.create(tmp.path(), None, Some("-x flag")).unwrap();
+        let l = g.tmux.list().unwrap();
+        assert_eq!(l[0].title, "#{session_name}");
+        assert_eq!(l[1].title, "-x flag");
+    }
+
+    #[test]
+    fn tmux_env_is_stripped() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = Tmux::new("dat-test-env", dir.path()).unwrap();
+        let c = t.cmd();
+        let envs: Vec<_> = c.get_envs().collect();
+        for k in ["TMUX", "TMUX_PANE"] {
+            assert!(envs.iter().any(|(n, v)| *n == k && v.is_none()), "{k} not removed");
+        }
     }
 
     #[test]
