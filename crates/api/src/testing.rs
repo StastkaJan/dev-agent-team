@@ -3,19 +3,24 @@
 
 use crate::Host;
 
+/// Tests run one at a time: a fork inherits a script's write fd, so a parallel exec fails with ETXTBSY.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub struct TestHost {
+    _serial: std::sync::MutexGuard<'static, ()>,
     pub dir: tempfile::TempDir,
     pub host: Host,
 }
 
 impl TestHost {
     pub fn new() -> TestHost {
+        let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("data")).unwrap();
         rusqlite::Connection::open(dir.path().join("data/state.db")).unwrap()
             .execute_batch(dat_core::schema::SCHEMA).unwrap();
         let host = Host::with_bin(dir.path().to_path_buf(), dir.path().join("fake-dat"));
-        TestHost { dir, host }
+        TestHost { _serial: serial, dir, host }
     }
 
     /// `dat` becomes a sh script running `script`; it gets `--root <root>` and then the args.

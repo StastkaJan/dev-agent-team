@@ -64,7 +64,6 @@ fn job(id: String, from: usize) -> Result<dat_api::JobView, String> { host().job
 #[tauri::command]
 fn log_ui_error(message: String) { host().log_ui_error(message) }
 
-/// http(s) → browser; `local://<repo>/pr/<id>` → the sandbox PR's review page.
 /// Branch diff for in-app review, straight from the team's worktree.
 #[tauri::command]
 async fn review(key: String) -> Result<dat_api::Review, String> { host().review(key).await }
