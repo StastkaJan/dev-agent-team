@@ -5,6 +5,10 @@ pub mod testing;
 
 mod db;
 pub use db::*;
+mod job;
+pub use job::*;
+mod cli;
+pub use cli::*;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

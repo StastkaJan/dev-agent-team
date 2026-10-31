@@ -41,10 +41,6 @@ fn open() -> Result<Connection, String> {
     Ok(c)
 }
 
-fn now() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
-}
-
 use dat_api::{ActionUsage, Cred, Finding, Host, InboxItem, Issue, IssueDetail, ModelUsage, QuotaSample, UsagePoint};
 
 /// The dat root this app serves.
@@ -88,125 +84,9 @@ fn usage_series(since: i64, bucket: i64, offset: i64) -> Result<Vec<UsagePoint>,
 #[tauri::command]
 fn quota_series(since: i64) -> Result<Vec<QuotaSample>, String> { host().quota_series(since) }
 
-#[derive(Serialize)]
-struct Entry {
-    /// init | text | thinking | tool | result | done | error
-    kind: &'static str,
-    title: String,
-    body: String,
-    is_error: bool,
-}
-
-#[derive(Serialize)]
-struct JobView {
-    id: String,
-    input: Value,
-    /// job_finished event data (role, output, cost, tokens, error); null while running.
-    finished: Value,
-    entries: Vec<Entry>,
-    next: usize,
-}
-
-const MAX_BODY: usize = 4000;
-
-fn clip(s: &str) -> String {
-    if s.len() <= MAX_BODY {
-        return s.to_string();
-    }
-    let end = (0..=MAX_BODY).rev().find(|i| s.is_char_boundary(*i)).unwrap_or(0);
-    format!("{}\n… ({} more chars)", &s[..end], s.len() - end)
-}
-
-/// The argument that says what a tool call does, for the one-line title.
-fn tool_title(name: &str, input: &Value) -> String {
-    let key = ["file_path", "command", "pattern", "path", "url", "description"]
-        .iter()
-        .find_map(|k| input[*k].as_str());
-    match key {
-        Some(v) => format!("{name}: {}", v.lines().next().unwrap_or("")),
-        None => name.to_string(),
-    }
-}
-
-fn entries(line: &str) -> Vec<Entry> {
-    let Ok(v) = serde_json::from_str::<Value>(line) else { return vec![] };
-    let e = |kind, title: String, body: String, is_error| Entry { kind, title, body, is_error };
-    let blocks = || v["message"]["content"].as_array().cloned().unwrap_or_default();
-    match v["type"].as_str() {
-        Some("system") if v["subtype"] == "init" => vec![e("init", format!("started · {}", v["model"].as_str().unwrap_or("")),
-            format!("tools: {}", v["tools"].as_array().map(|t| t.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default()), false)],
-        Some("assistant") => blocks()
-            .iter()
-            .filter_map(|b| match b["type"].as_str() {
-                Some("text") => Some(e("text", "says".into(), clip(b["text"].as_str().unwrap_or("")), v["is_api_error_message"] == true)),
-                Some("thinking") => b["thinking"].as_str().filter(|t| !t.is_empty())
-                    .map(|t| e("thinking", "thinks".into(), clip(t), false)),
-                Some("tool_use") => Some(e("tool", tool_title(b["name"].as_str().unwrap_or("tool"), &b["input"]),
-                    clip(&serde_json::to_string_pretty(&b["input"]).unwrap_or_default()), false)),
-                _ => None,
-            })
-            .collect(),
-        Some("user") => blocks()
-            .iter()
-            .filter(|b| b["type"] == "tool_result")
-            .map(|b| {
-                let text = match &b["content"] {
-                    Value::String(s) => s.clone(),
-                    Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
-                    _ => String::new(),
-                };
-                e("result", "result".into(), clip(&text), b["is_error"] == true)
-            })
-            .collect(),
-        Some("result") => vec![e("done", format!("finished · {} turns · ${:.4}", v["num_turns"], v["total_cost_usd"].as_f64().unwrap_or(0.0)),
-            String::new(), v["is_error"] == true)],
-        // `codex exec --json`
-        Some("thread.started") => vec![e("init", "started · codex".into(), String::new(), false)],
-        Some("item.started") if v["item"]["type"] == "command_execution" =>
-            vec![e("tool", tool_title("Shell", &v["item"]), String::new(), false)],
-        Some("item.completed") => {
-            let i = &v["item"];
-            let text = |k: &str| clip(i[k].as_str().unwrap_or(""));
-            match i["type"].as_str() {
-                Some("agent_message") => vec![e("text", "says".into(), text("text"), false)],
-                Some("reasoning") => vec![e("thinking", "thinks".into(), text("text"), false)],
-                Some("command_execution") => vec![e("result", "result".into(), text("aggregated_output"), i["status"] == "failed")],
-                _ => vec![],
-            }
-        }
-        Some("turn.completed") => vec![e("done", format!("finished · {} output tokens", v["usage"]["output_tokens"]), String::new(), false)],
-        Some("turn.failed") => vec![e("error", "failed".into(), clip(v["error"]["message"].as_str().unwrap_or("")), true)],
-        _ => vec![],
-    }
-}
-
 /// A job's input, outcome and transcript from line `from` on (poll while running).
 #[tauri::command]
-fn job(id: String, from: usize) -> Result<JobView, String> {
-    if id.contains('/') || id.contains("..") {
-        return Err("bad job id".into());
-    }
-    let dir = root().join("data/jobs").join(&id);
-    let input = std::fs::read_to_string(dir.join("input.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(Value::Null);
-    let c = open()?;
-    let mut finished: Value = c
-        .query_row("SELECT json FROM events WHERE job_id = ?1 AND kind = 'job_finished' ORDER BY seq DESC LIMIT 1", [&id], |r| r.get::<_, String>(0))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(Value::Null);
-    if finished.is_object() {
-        if let Some(q) = dat_core::quota::load(&c).ok().and_then(|m| m.get(&id).copied()) {
-            finished["quota"] = serde_json::json!(q);
-        }
-    }
-    let text = std::fs::read_to_string(dir.join("stream.jsonl")).unwrap_or_default();
-    let lines: Vec<&str> = text.lines().collect();
-    let entries = lines.iter().skip(from).flat_map(|l| entries(l)).collect();
-    Ok(JobView { id, input, finished, entries, next: lines.len() })
-}
+fn job(id: String, from: usize) -> Result<dat_api::JobView, String> { host().job(id, from) }
 
 #[derive(Serialize)]
 struct Review {
@@ -261,12 +141,7 @@ async fn review(key: String) -> Result<Review, String> {
 
 /// Front-end errors land in data/app-ui-errors.log (the webview has no visible console).
 #[tauri::command]
-fn log_ui_error(message: String) {
-    use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(root().join("data/app-ui-errors.log")) {
-        let _ = writeln!(f, "[{}] {}", now(), message.trim());
-    }
-}
+fn log_ui_error(message: String) { host().log_ui_error(message) }
 
 /// http(s) → browser; `local://<repo>/pr/<id>` → the sandbox PR's review page.
 #[tauri::command]
@@ -460,12 +335,7 @@ fn save_cache(name: &str, v: &Value) {
 }
 
 #[tauri::command]
-fn cached(name: String) -> Option<Value> {
-    if !matches!(name.as_str(), "tickets" | "review_requests") {
-        return None;
-    }
-    serde_json::from_str(&std::fs::read_to_string(cache_path(&name)).ok()?).ok()
-}
+fn cached(name: String) -> Option<Value> { host().cached(name) }
 
 /// My tickets from the tracker with their team state.
 #[tauri::command]
@@ -691,16 +561,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn codex_transcript_shows_progress() {
-        let kinds = |l: &str| entries(l).iter().map(|e| (e.kind, e.title.clone(), e.is_error)).collect::<Vec<_>>();
-        assert_eq!(kinds(r#"{"type":"item.started","item":{"type":"command_execution","command":"cat a.ts","status":"in_progress"}}"#),
-            [("tool", "Shell: cat a.ts".into(), false)]);
-        assert_eq!(kinds(r#"{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"x","status":"failed"}}"#),
-            [("result", "result".into(), true)]);
-        assert_eq!(kinds(r#"{"type":"item.completed","item":{"type":"agent_message","text":"hi"}}"#), [("text", "says".into(), false)]);
-    }
-
-    #[test]
     fn worker_names_are_checked_before_they_reach_dat() {
         assert!(worker_name("desk-pc_2").is_ok());
         for bad in ["", "a b", "a/b", "x;y", &"x".repeat(129)] {
@@ -719,17 +579,4 @@ mod tests {
         assert!(m.ends_with(&"b".repeat(2047)) && m.contains(": …"), "{m}");
     }
 
-    #[test]
-    fn transcript_entries() {
-        let tool = r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"hmm"},{"type":"tool_use","name":"Read","input":{"file_path":"/work/src/calc.js"}}]}}"#;
-        let e = entries(tool);
-        assert_eq!((e[0].kind, e[1].kind, e[1].title.as_str()), ("thinking", "tool", "Read: /work/src/calc.js"));
-        let res = r#"{"type":"user","message":{"content":[{"type":"tool_result","content":[{"type":"text","text":"x"}],"is_error":true}]}}"#;
-        let r = &entries(res)[0];
-        assert_eq!((r.kind, r.body.as_str(), r.is_error), ("result", "x", true));
-        let bash = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"npm test\nmore"}}]}}"#;
-        assert_eq!(entries(bash)[0].title, "Bash: npm test");
-        assert!(entries("garbage").is_empty());
-        assert!(clip(&"é".repeat(3000)).contains("more chars"));
-    }
 }
