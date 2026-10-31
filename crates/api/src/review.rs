@@ -72,13 +72,14 @@ fn branch_diff(wt: &std::path::Path, base: &str) -> Result<String, String> {
     let drain = std::thread::spawn(move || { let mut s = Vec::new(); let _ = stderr.read_to_end(&mut s); s });
     let mut stdout = child.stdout.take().unwrap();
     let mut diff = Vec::new();
-    (&mut stdout).take(MAX_DIFF as u64 + 1).read_to_end(&mut diff).map_err(|e| e.to_string())?;
-    if diff.len() > MAX_DIFF {
-        // Count the rest without keeping it, for the message.
-        let rest = std::io::copy(&mut stdout, &mut std::io::sink()).unwrap_or(0);
+    let read = (&mut stdout).take(MAX_DIFF as u64 + 1).read_to_end(&mut diff);
+    if read.is_err() || diff.len() > MAX_DIFF {
+        // No need for the rest: git stops here.
+        let _ = child.kill();
         let _ = child.wait();
         let _ = drain.join();
-        return Err(format!("diff is too large to review in the app ({} bytes)", diff.len() as u64 + rest));
+        read.map_err(|e| e.to_string())?;
+        return Err(format!("diff is too large to review in the app (more than {MAX_DIFF} bytes)"));
     }
     let status = child.wait().map_err(|e| e.to_string())?;
     let err = drain.join().unwrap_or_default();
@@ -159,6 +160,6 @@ mod tests {
         let ctx = repo_with_branch(&t, &"x".repeat(17 << 20));
         t.host.open().unwrap().execute("INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('T-1', 'CHUNKS', 1, 1, ?1)", [&ctx]).unwrap();
         let e = t.host.review("T-1".into()).await.unwrap_err();
-        assert!(e.starts_with("diff is too large to review in the app (") && e.ends_with(" bytes)"), "{e}");
+        assert_eq!(e, "diff is too large to review in the app (more than 16777216 bytes)");
     }
 }
