@@ -32,7 +32,9 @@ fn valid_id(id: &str) -> bool {
 }
 
 fn clean(s: &str) -> String {
-    s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 fn sh_quote(s: &str) -> String {
@@ -40,8 +42,14 @@ fn sh_quote(s: &str) -> String {
 }
 
 fn leading_num(p: Option<&str>) -> u32 {
-    p.and_then(|p| p.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok())
-        .unwrap_or(0)
+    p.and_then(|p| {
+        p.chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse()
+            .ok()
+    })
+    .unwrap_or(0)
 }
 
 impl Tmux {
@@ -50,7 +58,10 @@ impl Tmux {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         let conf = dir.join("tmux.conf");
         std::fs::write(&conf, CONF).with_context(|| format!("writing {}", conf.display()))?;
-        Ok(Tmux { socket: socket.to_string(), conf })
+        Ok(Tmux {
+            socket: socket.to_string(),
+            conf,
+        })
     }
 
     /// tmux on PATH and at least 2.9.
@@ -82,13 +93,19 @@ impl Tmux {
     fn cmd(&self) -> Command {
         let mut c = Command::new("tmux");
         c.arg("-L").arg(&self.socket).arg("-f").arg(&self.conf);
-        c.env_remove("TMUX").env_remove("TMUX_PANE").stdin(Stdio::null());
+        c.env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .stdin(Stdio::null());
         c
     }
 
     /// Runs tmux; Ok(stdout) or Err(stderr trimmed).
-    fn run(&self, args: &[&str]) -> Result<String, String> {
-        let out = self.cmd().args(args).output().map_err(|e| format!("tmux: {e}"))?;
+    pub(crate) fn run(&self, args: &[&str]) -> Result<String, String> {
+        let out = self
+            .cmd()
+            .args(args)
+            .output()
+            .map_err(|e| format!("tmux: {e}"))?;
         if out.status.success() {
             Ok(String::from_utf8_lossy(&out.stdout).into_owned())
         } else {
@@ -127,10 +144,20 @@ impl Tmux {
         Ok(v)
     }
 
-    pub fn create(&self, cwd: &Path, command: Option<&str>, title: Option<&str>) -> Result<String, String> {
+    pub fn create(
+        &self,
+        cwd: &Path,
+        command: Option<&str>,
+        title: Option<&str>,
+    ) -> Result<String, String> {
         let cwd_s = cwd.to_str().ok_or("cwd is not valid UTF-8")?;
         // One argv item for tmux; the user's text is only ever inside the quoted sh -c script.
-        let shell_cmd = command.map(|c| format!("sh -c {}", sh_quote(&format!("{c}; exec \"${{SHELL:-sh}}\" -l"))));
+        let shell_cmd = command.map(|c| {
+            format!(
+                "sh -c {}",
+                sh_quote(&format!("{c}; exec \"${{SHELL:-sh}}\" -l"))
+            )
+        });
         let mut id = String::new();
         let mut last = String::from("could not allocate a terminal id");
         for _ in 0..5 {
@@ -141,7 +168,18 @@ impl Tmux {
                 .max()
                 .map_or(1, |n| n + 1);
             id = format!("dat-{next}");
-            let mut args = vec!["new-session", "-d", "-s", &id, "-c", cwd_s, "-x", "80", "-y", "24"];
+            let mut args = vec![
+                "new-session",
+                "-d",
+                "-s",
+                &id,
+                "-c",
+                cwd_s,
+                "-x",
+                "80",
+                "-y",
+                "24",
+            ];
             if let Some(s) = &shell_cmd {
                 args.push(s);
             }
@@ -156,10 +194,19 @@ impl Tmux {
         if !last.is_empty() {
             return Err(last);
         }
-        let title = clean(&title.map(str::to_string).or_else(|| command.map(str::to_string)).unwrap_or_else(|| {
-            cwd.file_name().map_or_else(|| cwd_s.to_string(), |n| n.to_string_lossy().into_owned())
-        }));
-        let created = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()).to_string();
+        let title = clean(
+            &title
+                .map(str::to_string)
+                .or_else(|| command.map(str::to_string))
+                .unwrap_or_else(|| {
+                    cwd.file_name()
+                        .map_or_else(|| cwd_s.to_string(), |n| n.to_string_lossy().into_owned())
+                }),
+        );
+        let created = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+            .to_string();
         if let Err(e) = self.set_meta(&id, &title, cwd_s, &created) {
             let _ = self.run(&["kill-session", "-t", &format!("={id}")]);
             return Err(e);
@@ -182,7 +229,9 @@ impl Tmux {
         }
         match self.run(&["kill-session", "-t", &format!("={id}")]) {
             Ok(_) => Ok(()),
-            Err(e) if Self::no_server(&e) || e.contains("can't find session") => Err(UNKNOWN.into()),
+            Err(e) if Self::no_server(&e) || e.contains("can't find session") => {
+                Err(UNKNOWN.into())
+            }
             Err(e) => Err(e),
         }
     }
@@ -230,7 +279,10 @@ impl TermRoots {
     }
 
     pub fn paths(&self) -> Vec<String> {
-        self.0.iter().map(|p| p.to_string_lossy().into_owned()).collect()
+        self.0
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect()
     }
 
     pub fn check(&self, cwd: &str) -> Result<PathBuf, String> {
@@ -262,7 +314,10 @@ mod tests {
     impl Drop for Guard {
         fn drop(&mut self) {
             // Our own socket file only: ask the server where it lives, then stop it.
-            let path = self.tmux.run(&["display-message", "-p", "#{socket_path}"]).ok();
+            let path = self
+                .tmux
+                .run(&["display-message", "-p", "#{socket_path}"])
+                .ok();
             self.tmux.kill_server();
             if let Some(p) = path {
                 let p = p.trim();
@@ -274,7 +329,11 @@ mod tests {
     }
     fn guard() -> Guard {
         let dir = tempfile::tempdir().unwrap();
-        let sock = format!("dat-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst));
+        let sock = format!(
+            "dat-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        );
         let tmux = Tmux::new(&sock, dir.path()).unwrap();
         Guard { tmux, _dir: dir }
     }
@@ -294,7 +353,11 @@ mod tests {
         std::fs::create_dir(root.path().join("sub")).unwrap();
         std::fs::write(root.path().join("file"), "x").unwrap();
         std::os::unix::fs::symlink(out.path(), root.path().join("link")).unwrap();
-        let roots = TermRoots::new([root.path().to_path_buf(), root.path().to_path_buf(), "/nonexistent-dat".into()]);
+        let roots = TermRoots::new([
+            root.path().to_path_buf(),
+            root.path().to_path_buf(),
+            "/nonexistent-dat".into(),
+        ]);
         assert_eq!(roots.paths().len(), 1);
         let r = |p: &Path| roots.check(p.to_str().unwrap());
         let err = "cwd is outside the allowed folders";
@@ -303,7 +366,10 @@ mod tests {
         assert_eq!(r(&root.path().join("link")).unwrap_err(), err);
         assert_eq!(r(&root.path().join("file")).unwrap_err(), err);
         assert_eq!(r(&root.path().join("missing")).unwrap_err(), err);
-        assert_eq!(r(&root.path().join("sub")).unwrap(), std::fs::canonicalize(root.path().join("sub")).unwrap());
+        assert_eq!(
+            r(&root.path().join("sub")).unwrap(),
+            std::fs::canonicalize(root.path().join("sub")).unwrap()
+        );
     }
 
     #[test]
@@ -335,7 +401,10 @@ mod tests {
         assert_eq!(t.create(&cwd, None, Some("mine")).unwrap(), "dat-2");
         assert_eq!(t.list().unwrap()[1].title, "mine");
         assert_eq!(t.attach_argv("x; rm").unwrap_err(), "unknown terminal");
-        assert!(t.attach_argv("dat-1").unwrap().contains(&"attach-session".to_string()));
+        assert!(t
+            .attach_argv("dat-1")
+            .unwrap()
+            .contains(&"attach-session".to_string()));
         t.kill("dat-1").unwrap();
         assert_eq!(t.list().unwrap().len(), 1);
         assert_eq!(t.kill("dat-1").unwrap_err(), "unknown terminal");
@@ -370,7 +439,9 @@ mod tests {
         need_tmux!();
         let g = guard();
         let tmp = tempfile::tempdir().unwrap();
-        g.tmux.create(tmp.path(), None, Some("#{session_name}")).unwrap();
+        g.tmux
+            .create(tmp.path(), None, Some("#{session_name}"))
+            .unwrap();
         g.tmux.create(tmp.path(), None, Some("-x flag")).unwrap();
         let l = g.tmux.list().unwrap();
         assert_eq!(l[0].title, "#{session_name}");
@@ -384,7 +455,10 @@ mod tests {
         let c = t.cmd();
         let envs: Vec<_> = c.get_envs().collect();
         for k in ["TMUX", "TMUX_PANE"] {
-            assert!(envs.iter().any(|(n, v)| *n == k && v.is_none()), "{k} not removed");
+            assert!(
+                envs.iter().any(|(n, v)| *n == k && v.is_none()),
+                "{k} not removed"
+            );
         }
     }
 

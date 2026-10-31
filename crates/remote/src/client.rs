@@ -31,7 +31,11 @@ pub struct ClientOptions {
 
 impl Default for ClientOptions {
     fn default() -> ClientOptions {
-        ClientOptions { idle: Duration::from_secs(75), call_timeout: Duration::from_secs(60), path: crate::PROTOCOL_PATH.into() }
+        ClientOptions {
+            idle: Duration::from_secs(75),
+            call_timeout: Duration::from_secs(60),
+            path: crate::PROTOCOL_PATH.into(),
+        }
     }
 }
 
@@ -63,7 +67,12 @@ impl Client {
     }
 
     /// `connect` with custom tuning.
-    pub async fn connect_with(addr: &str, me: &Keypair, host: &[u8], opts: ClientOptions) -> Result<Client> {
+    pub async fn connect_with(
+        addr: &str,
+        me: &Keypair,
+        host: &[u8],
+        opts: ClientOptions,
+    ) -> Result<Client> {
         let secure = tokio::time::timeout(CONNECT_TIMEOUT, async {
             noise::connect_ik(ws::dial_path(addr, &opts.path).await?, me, host).await
         })
@@ -78,8 +87,22 @@ impl Client {
         let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
         let (events, _) = broadcast::channel(64);
         let (closed_tx, closed) = watch::channel(false);
-        tokio::spawn(run(io, rx, pending.clone(), events.clone(), closed_tx, opts.idle));
-        Client { tx, call_timeout: opts.call_timeout, next: AtomicU64::new(1), pending, events, closed }
+        tokio::spawn(run(
+            io,
+            rx,
+            pending.clone(),
+            events.clone(),
+            closed_tx,
+            opts.idle,
+        ));
+        Client {
+            tx,
+            call_timeout: opts.call_timeout,
+            next: AtomicU64::new(1),
+            pending,
+            events,
+            closed,
+        }
     }
 
     /// One call; "disconnected" if the link drops before the answer, "call timed out" past the call timeout.
@@ -91,7 +114,15 @@ impl Client {
             Some(map) => map.insert(id, reply),
             None => return Err(GONE.into()),
         };
-        if self.tx.send(Out::Msg(Msg::Call { id, call: call.into(), args })).is_err() {
+        if self
+            .tx
+            .send(Out::Msg(Msg::Call {
+                id,
+                call: call.into(),
+                args,
+            }))
+            .is_err()
+        {
             return Err(GONE.into());
         }
         match tokio::time::timeout(self.call_timeout, answer).await {
@@ -139,7 +170,11 @@ async fn run<F: FrameIo>(
     idle: Duration,
 ) {
     let answer = |id: u64, r: Result<Value, String>| {
-        let reply = pending.lock().expect("pending lock").as_mut().and_then(|m| m.remove(&id));
+        let reply = pending
+            .lock()
+            .expect("pending lock")
+            .as_mut()
+            .and_then(|m| m.remove(&id));
         if let Some(reply) = reply {
             let _ = reply.send(r);
         }
@@ -211,11 +246,18 @@ pub struct PairResult {
 pub async fn pair(code: &PairCode, me: &Keypair, device_name: &str) -> Result<PairResult> {
     tokio::time::timeout(CONNECT_TIMEOUT, async {
         let mut s = noise::connect_pair(ws::dial(&code.addr).await?, me, code).await?;
-        let req = Msg::Pair { pair: PairRequest { device_name: device_name.into() } };
+        let req = Msg::Pair {
+            pair: PairRequest {
+                device_name: device_name.into(),
+            },
+        };
         s.send(&Frame::Json(serde_json::to_value(req)?)).await?;
         match s.recv().await? {
             Some(Frame::Json(v)) => match serde_json::from_value::<Msg>(v) {
-                Ok(Msg::Paired { paired }) => Ok(PairResult { host_name: paired.host_name, device_name: paired.device_name }),
+                Ok(Msg::Paired { paired }) => Ok(PairResult {
+                    host_name: paired.host_name,
+                    device_name: paired.device_name,
+                }),
                 _ => bail!("unexpected reply to pairing"),
             },
             _ => bail!("the host refused the pairing (expired or used code?)"),

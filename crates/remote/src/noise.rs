@@ -17,7 +17,9 @@ pub type Stamp = [u8; 12];
 
 /// Now as a `Stamp`.
 pub fn stamp_now() -> Stamp {
-    let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let d = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
     let mut s = [0u8; 12];
     s[..8].copy_from_slice(&d.as_secs().to_be_bytes());
     s[8..].copy_from_slice(&d.subsec_nanos().to_be_bytes());
@@ -46,7 +48,10 @@ impl Keypair {
         let kp = snow::Builder::new(IK.parse().expect("static pattern"))
             .generate_keypair()
             .expect("keypair generation");
-        Keypair { private: kp.private, public: kp.public }
+        Keypair {
+            private: kp.private,
+            public: kp.public,
+        }
     }
 
     /// JSON {"private","public"} (base64) at `path`, created 0600 if missing.
@@ -60,9 +65,17 @@ impl Keypair {
             }
             let kp = Keypair::generate();
             let body = serde_json::json!({"private": b64().encode(&kp.private), "public": b64().encode(&kp.public)});
-            let tmp = path.with_extension(format!("key.{}.{}.tmp", std::process::id(), hex(&random32()[..8])));
+            let tmp = path.with_extension(format!(
+                "key.{}.{}.tmp",
+                std::process::id(),
+                hex(&random32()[..8])
+            ));
             let written = (|| -> Result<()> {
-                let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp)?;
                 f.write_all(body.to_string().as_bytes())?;
                 f.sync_all()?;
                 Ok(())
@@ -77,9 +90,15 @@ impl Keypair {
         }
         let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
         let get = |k: &str| -> Result<Vec<u8>> {
-            Ok(b64().decode(v[k].as_str().ok_or_else(|| anyhow!("host key file lacks {k}"))?)?)
+            Ok(b64().decode(
+                v[k].as_str()
+                    .ok_or_else(|| anyhow!("host key file lacks {k}"))?,
+            )?)
         };
-        let kp = Keypair { private: get("private")?, public: get("public")? };
+        let kp = Keypair {
+            private: get("private")?,
+            public: get("public")?,
+        };
         if kp.private.len() != 32 || kp.public.len() != 32 {
             bail!("host key file is malformed");
         }
@@ -93,7 +112,9 @@ impl Keypair {
 fn derive_public(private: &[u8]) -> Result<Vec<u8>> {
     use snow::params::DHChoice;
     use snow::resolvers::{CryptoResolver, DefaultResolver};
-    let mut dh = DefaultResolver.resolve_dh(&DHChoice::Curve25519).ok_or_else(|| anyhow!("no x25519"))?;
+    let mut dh = DefaultResolver
+        .resolve_dh(&DHChoice::Curve25519)
+        .ok_or_else(|| anyhow!("no x25519"))?;
     dh.set(private);
     Ok(dh.pubkey().to_vec())
 }
@@ -151,9 +172,18 @@ pub struct Secure<L: Link> {
 
 impl<L: Link> Secure<L> {
     fn new(link: L, noise: snow::HandshakeState) -> Result<Secure<L>> {
-        let remote = noise.get_remote_static().ok_or_else(|| anyhow!("peer sent no static key"))?.to_vec();
+        let remote = noise
+            .get_remote_static()
+            .ok_or_else(|| anyhow!("peer sent no static key"))?
+            .to_vec();
         let noise = noise.into_transport_mode().map_err(se)?;
-        Ok(Secure { link, noise, re: Reassembler::default(), remote, dead: false })
+        Ok(Secure {
+            link,
+            noise,
+            re: Reassembler::default(),
+            remote,
+            dead: false,
+        })
     }
 
     /// The peer's static public key.
@@ -200,7 +230,9 @@ impl<L: Link> Secure<L> {
 
     async fn recv_inner(&mut self) -> Result<Option<Frame>> {
         loop {
-            let Some(msg) = self.link.recv().await? else { return Ok(None) };
+            let Some(msg) = self.link.recv().await? else {
+                return Ok(None);
+            };
             let mut out = vec![0u8; MAX_NOISE];
             let n = self.noise.read_message(&msg, &mut out).map_err(se)?;
             if let Some(f) = self.re.push(&out[..n]).map_err(|e| anyhow!("{e}"))? {
@@ -217,7 +249,9 @@ fn se(e: snow::Error) -> anyhow::Error {
 }
 
 fn builder<'a>(pattern: &str, me: &'a Keypair) -> Result<snow::Builder<'a>> {
-    snow::Builder::new(pattern.parse().map_err(se)?).local_private_key(&me.private).map_err(se)
+    snow::Builder::new(pattern.parse().map_err(se)?)
+        .local_private_key(&me.private)
+        .map_err(se)
 }
 
 fn write_hs(hs: &mut snow::HandshakeState, mode: Option<u8>, payload: &[u8]) -> Result<Vec<u8>> {
@@ -239,7 +273,9 @@ fn read_hs(hs: &mut snow::HandshakeState, msg: &[u8]) -> Result<Vec<u8>> {
 }
 
 async fn recv_hs<L: Link>(link: &mut L) -> Result<Vec<u8>> {
-    link.recv().await?.ok_or_else(|| anyhow!("closed during handshake"))
+    link.recv()
+        .await?
+        .ok_or_else(|| anyhow!("closed during handshake"))
 }
 
 /// Device handshake; msg1 carries the current `Stamp` (encrypted and authenticated).
@@ -248,21 +284,39 @@ pub async fn connect_ik<L: Link>(link: L, me: &Keypair, host: &[u8]) -> Result<S
 }
 
 /// `connect_ik` with a given stamp.
-pub async fn connect_ik_at<L: Link>(mut link: L, me: &Keypair, host: &[u8], stamp: Stamp) -> Result<Secure<L>> {
-    let mut hs = builder(IK, me)?.remote_public_key(host).map_err(se)?.build_initiator().map_err(se)?;
-    link.send(write_hs(&mut hs, Some(MODE_DEVICE), &stamp)?).await?;
+pub async fn connect_ik_at<L: Link>(
+    mut link: L,
+    me: &Keypair,
+    host: &[u8],
+    stamp: Stamp,
+) -> Result<Secure<L>> {
+    let mut hs = builder(IK, me)?
+        .remote_public_key(host)
+        .map_err(se)?
+        .build_initiator()
+        .map_err(se)?;
+    link.send(write_hs(&mut hs, Some(MODE_DEVICE), &stamp)?)
+        .await?;
     let m2 = recv_hs(&mut link).await?;
     read_hs(&mut hs, &m2)?;
     Secure::new(link, hs)
 }
 
 /// Pairing handshake; fails unless the host's static key is the code's.
-pub async fn connect_pair<L: Link>(mut link: L, me: &Keypair, code: &PairCode) -> Result<Secure<L>> {
+pub async fn connect_pair<L: Link>(
+    mut link: L,
+    me: &Keypair,
+    code: &PairCode,
+) -> Result<Secure<L>> {
     let (host_key, secret) = match (key32(&code.host_pubkey), key32(&code.secret)) {
         (Some(h), Some(s)) => (h, s),
         _ => bail!("bad pairing code"),
     };
-    let mut hs = builder(XX_PSK, me)?.psk(3, &secret).map_err(se)?.build_initiator().map_err(se)?;
+    let mut hs = builder(XX_PSK, me)?
+        .psk(3, &secret)
+        .map_err(se)?
+        .build_initiator()
+        .map_err(se)?;
     link.send(write_hs(&mut hs, Some(MODE_PAIR), &[])?).await?;
     let m2 = recv_hs(&mut link).await?;
     read_hs(&mut hs, &m2)?;
@@ -290,12 +344,18 @@ pub async fn accept<L: Link>(
     psk: impl FnOnce() -> Option<[u8; 32]>,
 ) -> Result<Accepted<L>> {
     let first = recv_hs(&mut link).await?;
-    let (mode, m1) = first.split_first().ok_or_else(|| anyhow!("empty handshake"))?;
+    let (mode, m1) = first
+        .split_first()
+        .ok_or_else(|| anyhow!("empty handshake"))?;
     match *mode {
         MODE_DEVICE => {
             let mut hs = builder(IK, me)?.build_responder().map_err(se)?;
-            let stamp: Stamp = read_hs(&mut hs, m1)?.try_into().map_err(|_| anyhow!("no handshake stamp"))?;
-            let key = hs.get_remote_static().ok_or_else(|| anyhow!("peer sent no static key"))?;
+            let stamp: Stamp = read_hs(&mut hs, m1)?
+                .try_into()
+                .map_err(|_| anyhow!("no handshake stamp"))?;
+            let key = hs
+                .get_remote_static()
+                .ok_or_else(|| anyhow!("peer sent no static key"))?;
             if let Err(reason) = check(key, &stamp) {
                 link.refuse(reason).await;
                 bail!("{reason}");
@@ -305,7 +365,11 @@ pub async fn accept<L: Link>(
         }
         MODE_PAIR => {
             let secret = psk().ok_or_else(|| anyhow!("no pairing open"))?;
-            let mut hs = builder(XX_PSK, me)?.psk(3, &secret).map_err(se)?.build_responder().map_err(se)?;
+            let mut hs = builder(XX_PSK, me)?
+                .psk(3, &secret)
+                .map_err(se)?
+                .build_responder()
+                .map_err(se)?;
             read_hs(&mut hs, m1)?;
             link.send(write_hs(&mut hs, None, &[])?).await?;
             let m3 = recv_hs(&mut link).await?;
@@ -319,13 +383,19 @@ pub async fn accept<L: Link>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testlink::{pipe, Mem};
     use crate::wire::Frame;
     use serde_json::json;
-    use crate::testlink::{pipe, Mem};
 
     /// A check that admits only `pk`, at any stamp.
     fn only(pk: Vec<u8>) -> impl FnOnce(&[u8], &Stamp) -> Result<(), &'static str> {
-        move |k, _| if k == pk { Ok(()) } else { Err("unknown device") }
+        move |k, _| {
+            if k == pk {
+                Ok(())
+            } else {
+                Err("unknown device")
+            }
+        }
     }
     fn nobody(_: &[u8], _: &Stamp) -> Result<(), &'static str> {
         Err("unknown device")
@@ -336,24 +406,52 @@ mod tests {
         let (host, phone) = (Keypair::generate(), Keypair::generate());
         let (c, s) = pipe();
         let pk = phone.public.clone();
-        let server = tokio::spawn({ let host = host.clone(); async move { accept(s, &host, only(pk), || None).await } });
-        let mut client = connect_ik_at(c, &phone, &host.public, [3; 12]).await.unwrap();
-        let Accepted::Device(mut srv, stamp) = server.await.unwrap().unwrap() else { panic!("not a device") };
+        let server = tokio::spawn({
+            let host = host.clone();
+            async move { accept(s, &host, only(pk), || None).await }
+        });
+        let mut client = connect_ik_at(c, &phone, &host.public, [3; 12])
+            .await
+            .unwrap();
+        let Accepted::Device(mut srv, stamp) = server.await.unwrap().unwrap() else {
+            panic!("not a device")
+        };
         assert_eq!(stamp, [3; 12]);
         assert_eq!(srv.remote_key(), phone.public.as_slice());
         let big = Frame::Json(json!({"x": "y".repeat(150_000)}));
         client.send(&big).await.unwrap();
         assert_eq!(srv.recv().await.unwrap(), Some(big));
-        srv.send(&Frame::Term { session: 3, data: b"ok".to_vec() }).await.unwrap();
-        assert_eq!(client.recv().await.unwrap(), Some(Frame::Term { session: 3, data: b"ok".to_vec() }));
+        srv.send(&Frame::Term {
+            session: 3,
+            data: b"ok".to_vec(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            client.recv().await.unwrap(),
+            Some(Frame::Term {
+                session: 3,
+                data: b"ok".to_vec()
+            })
+        );
     }
 
     #[tokio::test]
     async fn an_unknown_device_is_refused() {
         let (host, phone) = (Keypair::generate(), Keypair::generate());
         let (c, s) = pipe();
-        let server = tokio::spawn({ let host = host.clone(); async move { accept(s, &host, nobody, || None).await.err().unwrap().to_string() } });
-        let client = tokio::spawn(async move { connect_ik(c, &phone, &host.public).await.is_err() });
+        let server = tokio::spawn({
+            let host = host.clone();
+            async move {
+                accept(s, &host, nobody, || None)
+                    .await
+                    .err()
+                    .unwrap()
+                    .to_string()
+            }
+        });
+        let client =
+            tokio::spawn(async move { connect_ik(c, &phone, &host.public).await.is_err() });
         assert_eq!(server.await.unwrap(), "unknown device");
         assert!(client.await.unwrap());
     }
@@ -364,30 +462,61 @@ mod tests {
         let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
         let (host, phone) = (Keypair::generate(), Keypair::generate());
         let secret = random32();
-        let code = crate::pair::PairCode { addr: "x".into(), host_pubkey: b64(&host.public), secret: b64(&secret), exp: 0 };
+        let code = crate::pair::PairCode {
+            addr: "x".into(),
+            host_pubkey: b64(&host.public),
+            secret: b64(&secret),
+            exp: 0,
+        };
         // right secret
         let (c, s) = pipe();
-        let srv = tokio::spawn({ let host = host.clone(); async move { accept(s, &host, nobody, || Some(secret)).await } });
+        let srv = tokio::spawn({
+            let host = host.clone();
+            async move { accept(s, &host, nobody, || Some(secret)).await }
+        });
         let mut cl = connect_pair(c, &phone, &code).await.unwrap();
-        let Accepted::Pairing(mut sv) = srv.await.unwrap().unwrap() else { panic!() };
+        let Accepted::Pairing(mut sv) = srv.await.unwrap().unwrap() else {
+            panic!()
+        };
         assert_eq!(sv.remote_key(), phone.public.as_slice());
         cl.send(&Frame::Json(json!(1))).await.unwrap();
         assert_eq!(sv.recv().await.unwrap(), Some(Frame::Json(json!(1))));
         // wrong secret: the host can't decrypt msg3
         let (c, s) = pipe();
-        let srv = tokio::spawn({ let host = host.clone(); async move { accept(s, &host, nobody, || Some([9; 32])).await.is_err() } });
+        let srv = tokio::spawn({
+            let host = host.clone();
+            async move { accept(s, &host, nobody, || Some([9; 32])).await.is_err() }
+        });
         let _ = connect_pair(c, &phone, &code).await;
         assert!(srv.await.unwrap());
         // no pairing open
         let (c, s) = pipe();
-        let srv = tokio::spawn({ let host = host.clone(); async move { accept(s, &host, nobody, || None).await.err().unwrap().to_string() } });
+        let srv = tokio::spawn({
+            let host = host.clone();
+            async move {
+                accept(s, &host, nobody, || None)
+                    .await
+                    .err()
+                    .unwrap()
+                    .to_string()
+            }
+        });
         let _ = connect_pair(c, &phone, &code).await;
         assert_eq!(srv.await.unwrap(), "no pairing open");
         // a different host answering
         let other = Keypair::generate();
         let (c, s) = pipe();
-        tokio::spawn(async move { let _ = accept(s, &other, nobody, || Some(secret)).await; });
-        assert_eq!(connect_pair(c, &phone, &code).await.err().unwrap().to_string(), "host key differs from the pairing code");
+        tokio::spawn(async move {
+            let _ = accept(s, &other, nobody, || Some(secret)).await;
+        });
+        assert_eq!(
+            connect_pair(c, &phone, &code)
+                .await
+                .err()
+                .unwrap()
+                .to_string(),
+            "host key differs from the pairing code"
+        );
     }
 
     #[test]
@@ -398,7 +527,10 @@ mod tests {
         let a = Keypair::load_or_create(&p).unwrap();
         let b = Keypair::load_or_create(&p).unwrap();
         assert_eq!((a.public.len(), a.public.clone()), (32, b.public));
-        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         assert_eq!(fingerprint(&[0xab; 32]), "abab-abab-abab-abab");
     }
 
@@ -407,7 +539,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("remote/host.key");
         let hs: Vec<_> = (0..8)
-            .map(|_| { let p = p.clone(); std::thread::spawn(move || Keypair::load_or_create(&p).unwrap().public) })
+            .map(|_| {
+                let p = p.clone();
+                std::thread::spawn(move || Keypair::load_or_create(&p).unwrap().public)
+            })
             .collect();
         let keys: Vec<_> = hs.into_iter().map(|h| h.join().unwrap()).collect();
         let disk = Keypair::load_or_create(&p).unwrap().public;
@@ -423,8 +558,15 @@ mod tests {
         let p = d.path().join("host.key");
         let (a, b) = (Keypair::generate(), Keypair::generate());
         let e = base64::engine::general_purpose::STANDARD;
-        std::fs::write(&p, json!({"private": e.encode(&a.private), "public": e.encode(&b.public)}).to_string()).unwrap();
-        assert_eq!(Keypair::load_or_create(&p).unwrap_err().to_string(), "host.key is inconsistent");
+        std::fs::write(
+            &p,
+            json!({"private": e.encode(&a.private), "public": e.encode(&b.public)}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            Keypair::load_or_create(&p).unwrap_err().to_string(),
+            "host.key is inconsistent"
+        );
     }
 
     #[tokio::test]
@@ -432,10 +574,24 @@ mod tests {
         let (host, phone) = (Keypair::generate(), Keypair::generate());
         let (c, s) = pipe();
         drop(c);
-        assert_eq!(accept(s, &host, |_, _| Ok(()), || None).await.err().unwrap().to_string(), "closed during handshake");
+        assert_eq!(
+            accept(s, &host, |_, _| Ok(()), || None)
+                .await
+                .err()
+                .unwrap()
+                .to_string(),
+            "closed during handshake"
+        );
         let (c, s) = pipe();
         drop(s);
-        assert_eq!(connect_ik(c, &phone, &host.public).await.err().unwrap().to_string(), "closed");
+        assert_eq!(
+            connect_ik(c, &phone, &host.public)
+                .await
+                .err()
+                .unwrap()
+                .to_string(),
+            "closed"
+        );
     }
 
     #[tokio::test]
@@ -444,7 +600,9 @@ mod tests {
         for first in [vec![], vec![b'Z', 1, 2, 3]] {
             let (mut c, s) = pipe();
             c.send(first).await.unwrap();
-            assert!(accept(s, &host, |_, _| Ok(()), || Some([1; 32])).await.is_err());
+            assert!(accept(s, &host, |_, _| Ok(()), || Some([1; 32]))
+                .await
+                .is_err());
         }
     }
 
@@ -453,9 +611,14 @@ mod tests {
         let (host, phone) = (Keypair::generate(), Keypair::generate());
         let (c, s) = pipe();
         let pk = phone.public.clone();
-        let server = tokio::spawn({ let host = host.clone(); async move { accept(s, &host, only(pk), || None).await } });
+        let server = tokio::spawn({
+            let host = host.clone();
+            async move { accept(s, &host, only(pk), || None).await }
+        });
         let mut client = connect_ik(c, &phone, &host.public).await.unwrap();
-        let Accepted::Device(mut srv, _) = server.await.unwrap().unwrap() else { panic!() };
+        let Accepted::Device(mut srv, _) = server.await.unwrap().unwrap() else {
+            panic!()
+        };
         srv.link.tx.send(vec![7u8; 40]).unwrap(); // not a valid ciphertext
         assert!(client.recv().await.is_err());
         srv.send(&Frame::Json(json!(1))).await.unwrap(); // a good message afterwards
@@ -467,8 +630,16 @@ mod tests {
     #[tokio::test]
     async fn an_undecoded_code_is_an_error_not_a_panic() {
         let (c, _s) = pipe();
-        let code = crate::pair::PairCode { addr: "x".into(), host_pubkey: "!".into(), secret: "SECRETVALUE".into(), exp: 0 };
-        let e = connect_pair(c, &Keypair::generate(), &code).await.err().unwrap();
+        let code = crate::pair::PairCode {
+            addr: "x".into(),
+            host_pubkey: "!".into(),
+            secret: "SECRETVALUE".into(),
+            exp: 0,
+        };
+        let e = connect_pair(c, &Keypair::generate(), &code)
+            .await
+            .err()
+            .unwrap();
         assert_eq!(e.to_string(), "bad pairing code");
         let dbg = format!("{code:?}");
         assert!(!dbg.contains("SECRETVALUE") && dbg.contains("<redacted>"));
@@ -477,8 +648,13 @@ mod tests {
     /// Records what the phone sends, so a test can replay it.
     struct Tap(Mem, std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>);
     impl Link for Tap {
-        async fn send(&mut self, m: Vec<u8>) -> anyhow::Result<()> { self.1.lock().unwrap().push(m.clone()); self.0.send(m).await }
-        async fn recv(&mut self) -> anyhow::Result<Option<Vec<u8>>> { self.0.recv().await }
+        async fn send(&mut self, m: Vec<u8>) -> anyhow::Result<()> {
+            self.1.lock().unwrap().push(m.clone());
+            self.0.send(m).await
+        }
+        async fn recv(&mut self) -> anyhow::Result<Option<Vec<u8>>> {
+            self.0.recv().await
+        }
     }
 
     #[tokio::test]
@@ -486,27 +662,46 @@ mod tests {
         let (host, phone) = (Keypair::generate(), Keypair::generate());
         // The host's rule: a stamp must be newer than the last one it accepted.
         let last = std::sync::Arc::new(std::sync::Mutex::new([0u8; 12]));
-        let fresh = |last: std::sync::Arc<std::sync::Mutex<Stamp>>| move |_: &[u8], s: &Stamp| {
-            let mut l = last.lock().unwrap();
-            if *s <= *l { return Err("replayed handshake") }
-            *l = *s;
-            Ok(())
+        let fresh = |last: std::sync::Arc<std::sync::Mutex<Stamp>>| {
+            move |_: &[u8], s: &Stamp| {
+                let mut l = last.lock().unwrap();
+                if *s <= *l {
+                    return Err("replayed handshake");
+                }
+                *l = *s;
+                Ok(())
+            }
         };
         let sent = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
         let (c, s) = pipe();
-        let srv = tokio::spawn({ let (host, f) = (host.clone(), fresh(last.clone())); async move { accept(s, &host, f, || None).await.is_ok() } });
+        let srv = tokio::spawn({
+            let (host, f) = (host.clone(), fresh(last.clone()));
+            async move { accept(s, &host, f, || None).await.is_ok() }
+        });
         let before = stamp_now();
-        connect_ik(Tap(c, sent.clone()), &phone, &host.public).await.unwrap();
+        connect_ik(Tap(c, sent.clone()), &phone, &host.public)
+            .await
+            .unwrap();
         assert!(srv.await.unwrap());
-        assert!(*last.lock().unwrap() >= before, "the stamp is the phone's clock");
+        assert!(
+            *last.lock().unwrap() >= before,
+            "the stamp is the phone's clock"
+        );
         // Replay msg1 on a new link.
         let (mut c, s) = pipe();
         c.send(sent.lock().unwrap()[0].clone()).await.unwrap();
-        let e = accept(s, &host, fresh(last.clone()), || None).await.err().unwrap().to_string();
+        let e = accept(s, &host, fresh(last.clone()), || None)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
         assert_eq!(e, "replayed handshake");
         // A fresh handshake from the same phone still gets in.
         let (c, s) = pipe();
-        let srv = tokio::spawn({ let (host, f) = (host.clone(), fresh(last.clone())); async move { accept(s, &host, f, || None).await.is_ok() } });
+        let srv = tokio::spawn({
+            let (host, f) = (host.clone(), fresh(last.clone()));
+            async move { accept(s, &host, f, || None).await.is_ok() }
+        });
         connect_ik(c, &phone, &host.public).await.unwrap();
         assert!(srv.await.unwrap());
     }
@@ -516,6 +711,13 @@ mod tests {
         let a = stamp_now();
         std::thread::sleep(std::time::Duration::from_millis(2));
         assert!(stamp_now() > a);
-        assert_eq!(u64::from_be_bytes(a[..8].try_into().unwrap()) as i64 / 10, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 / 10);
+        assert_eq!(
+            u64::from_be_bytes(a[..8].try_into().unwrap()) as i64 / 10,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64
+                / 10
+        );
     }
 }

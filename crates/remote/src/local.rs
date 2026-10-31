@@ -27,7 +27,9 @@ impl UnixLink {
 
     /// One whole message from `buf`, if it holds one.
     fn take(&mut self) -> Result<Option<Vec<u8>>> {
-        let Some(head) = self.buf.get(..4) else { return Ok(None) };
+        let Some(head) = self.buf.get(..4) else {
+            return Ok(None);
+        };
         let n = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
         if n > MAX_NOISE {
             bail!(TOO_BIG);
@@ -76,7 +78,10 @@ impl Client {
         let s = tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(path))
             .await
             .map_err(|_| anyhow!("connect timed out"))??;
-        Ok(Client::start(Plain::new(UnixLink::new(s)), ClientOptions::default()))
+        Ok(Client::start(
+            Plain::new(UnixLink::new(s)),
+            ClientOptions::default(),
+        ))
     }
 }
 
@@ -94,9 +99,17 @@ mod tests {
         assert_eq!(b.recv().await.unwrap(), Some(vec![1, 2, 3]));
         assert_eq!(b.recv().await.unwrap(), Some(vec![]));
         assert_eq!(b.recv().await.unwrap(), Some(vec![7; MAX_NOISE]));
-        assert_eq!(a.send(vec![0; MAX_NOISE + 1]).await.unwrap_err().to_string(), TOO_BIG);
+        assert_eq!(
+            a.send(vec![0; MAX_NOISE + 1])
+                .await
+                .unwrap_err()
+                .to_string(),
+            TOO_BIG
+        );
         let mut raw = a.s;
-        raw.write_all(&((MAX_NOISE + 1) as u32).to_be_bytes()).await.unwrap();
+        raw.write_all(&((MAX_NOISE + 1) as u32).to_be_bytes())
+            .await
+            .unwrap();
         assert_eq!(b.recv().await.unwrap_err().to_string(), TOO_BIG);
     }
 

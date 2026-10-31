@@ -15,7 +15,10 @@ pub struct Backoff {
 
 impl Default for Backoff {
     fn default() -> Backoff {
-        Backoff { first: Duration::from_secs(1), max: Duration::from_secs(30) }
+        Backoff {
+            first: Duration::from_secs(1),
+            max: Duration::from_secs(30),
+        }
     }
 }
 
@@ -28,7 +31,9 @@ const PROBE: Duration = Duration::from_secs(3);
 pub enum Status {
     Connecting,
     Connected,
-    Reconnecting { attempt: u32 },
+    Reconnecting {
+        attempt: u32,
+    },
     /// The host turned us away (not paired, replayed handshake); retrying at the slowest pace.
     Refused(String),
     /// The host speaks another protocol version ("update the app"); retrying at the slowest pace.
@@ -56,7 +61,13 @@ impl Remote {
     }
 
     /// `start` with a custom backoff and connection tuning.
-    pub fn start_with(addr: String, me: Keypair, host: Vec<u8>, backoff: Backoff, opts: ClientOptions) -> Remote {
+    pub fn start_with(
+        addr: String,
+        me: Keypair,
+        host: Vec<u8>,
+        backoff: Backoff,
+        opts: ClientOptions,
+    ) -> Remote {
         let inner = Arc::new(Inner {
             client: Mutex::new(None),
             status: watch::channel(Status::Connecting).0,
@@ -122,7 +133,14 @@ fn lasting(e: &anyhow::Error) -> Option<Status> {
     None
 }
 
-async fn supervise(inner: Arc<Inner>, addr: String, me: Keypair, host: Vec<u8>, backoff: Backoff, opts: ClientOptions) {
+async fn supervise(
+    inner: Arc<Inner>,
+    addr: String,
+    me: Keypair,
+    host: Vec<u8>,
+    backoff: Backoff,
+    opts: ClientOptions,
+) {
     let mut stop = inner.stop.subscribe();
     let mut kick = inner.kick.subscribe();
     // Failed attempts in a row since the last live connection.
@@ -183,7 +201,11 @@ async fn supervise(inner: Arc<Inner>, addr: String, me: Keypair, host: Vec<u8>, 
                 kick.borrow_and_update();
                 attempt = 1;
                 inner.status.send_replace(Status::Reconnecting { attempt });
-                if dead { Duration::ZERO } else { backoff.first }
+                if dead {
+                    Duration::ZERO
+                } else {
+                    backoff.first
+                }
             }
             Err(e) => match lasting(&e) {
                 Some(status) => {
@@ -194,7 +216,10 @@ async fn supervise(inner: Arc<Inner>, addr: String, me: Keypair, host: Vec<u8>, 
                 None => {
                     attempt += 1;
                     inner.status.send_replace(Status::Reconnecting { attempt });
-                    backoff.first.saturating_mul(1 << (attempt - 1).min(16)).min(backoff.max)
+                    backoff
+                        .first
+                        .saturating_mul(1 << (attempt - 1).min(16))
+                        .min(backoff.max)
                 }
             },
         };
@@ -246,12 +271,31 @@ mod tests {
                 }
             }
         });
-        let backoff = Backoff { first: Duration::from_millis(20), max: Duration::from_secs(30) };
-        let r = Remote::start_with(addr, Keypair::generate(), vec![0; 32], backoff, ClientOptions::default());
+        let backoff = Backoff {
+            first: Duration::from_millis(20),
+            max: Duration::from_secs(30),
+        };
+        let r = Remote::start_with(
+            addr,
+            Keypair::generate(),
+            vec![0; 32],
+            backoff,
+            ClientOptions::default(),
+        );
         let mut st = r.status();
-        tokio::time::timeout(Duration::from_secs(5), st.wait_for(|s| *s == Status::Incompatible("update the app".into()))).await.unwrap().unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            st.wait_for(|s| *s == Status::Incompatible("update the app".into())),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         tokio::time::sleep(Duration::from_millis(500)).await;
-        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 1, "no fast retries");
+        assert_eq!(
+            tries.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "no fast retries"
+        );
         r.stop();
     }
 }

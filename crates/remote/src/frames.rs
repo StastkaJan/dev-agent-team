@@ -45,12 +45,18 @@ pub struct Plain<L: Link> {
 
 impl<L: Link> Plain<L> {
     pub fn new(link: L) -> Plain<L> {
-        Plain { link, re: Reassembler::default(), dead: false }
+        Plain {
+            link,
+            re: Reassembler::default(),
+            dead: false,
+        }
     }
 
     async fn recv_inner(&mut self) -> Result<Option<Frame>> {
         loop {
-            let Some(part) = self.link.recv().await? else { return Ok(None) };
+            let Some(part) = self.link.recv().await? else {
+                return Ok(None);
+            };
             if let Some(f) = self.re.push(&part).map_err(|e| anyhow!("{e}"))? {
                 return Ok(Some(f));
             }
@@ -110,7 +116,10 @@ mod tests {
         let big = Frame::Json(json!({"diff": "x".repeat(200_000)}));
         a.send(&big).await.unwrap();
         assert_eq!(b.recv().await.unwrap(), Some(big));
-        let term = Frame::Term { session: 9, data: b"\x1b[1mhi".to_vec() };
+        let term = Frame::Term {
+            session: 9,
+            data: b"\x1b[1mhi".to_vec(),
+        };
         b.send(&term).await.unwrap();
         assert_eq!(a.recv().await.unwrap(), Some(term));
         drop(b);
@@ -122,7 +131,9 @@ mod tests {
         let (mut a, b) = pipe();
         let mut b = Plain::new(b);
         a.send(vec![9, 1]).await.unwrap();
-        a.send(wire::encode(&Frame::Json(json!(1))).remove(0)).await.unwrap();
+        a.send(wire::encode(&Frame::Json(json!(1))).remove(0))
+            .await
+            .unwrap();
         assert!(b.recv().await.is_err());
         assert_eq!(b.recv().await.unwrap_err().to_string(), DEAD);
         assert!(b.send(&Frame::Json(json!(2))).await.is_err());

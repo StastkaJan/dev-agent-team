@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 /// Deserialize `args[key]`; a missing key reads as null.
 fn arg<T: DeserializeOwned>(args: &Value, key: &str) -> Result<T, String> {
-    serde_json::from_value(args.get(key).cloned().unwrap_or(Value::Null)).map_err(|e| format!("bad argument {key}: {e}"))
+    serde_json::from_value(args.get(key).cloned().unwrap_or(Value::Null))
+        .map_err(|e| format!("bad argument {key}: {e}"))
 }
 
 fn json<T: serde::Serialize>(v: T) -> Result<Value, String> {
@@ -19,7 +20,9 @@ where
     T: serde::Serialize + Send + 'static,
     F: FnOnce(&Host) -> Result<T, String> + Send + 'static,
 {
-    let v = tokio::task::spawn_blocking(move || f(&host)).await.map_err(|e| e.to_string())??;
+    let v = tokio::task::spawn_blocking(move || f(&host))
+        .await
+        .map_err(|e| e.to_string())??;
     json(v)
 }
 
@@ -46,9 +49,16 @@ pub async fn dispatch(host: Arc<Host>, call: &str, args: Value) -> Result<Value,
             blocking(host, move |h| h.findings(key)).await
         }
         "submit_review" => {
-            let (key, verdict, summary, comments): (String, String, String, Value) =
-                (arg(&args, "key")?, arg(&args, "verdict")?, arg(&args, "summary")?, arg(&args, "comments")?);
-            blocking(host, move |h| h.submit_review(key, verdict, summary, comments)).await
+            let (key, verdict, summary, comments): (String, String, String, Value) = (
+                arg(&args, "key")?,
+                arg(&args, "verdict")?,
+                arg(&args, "summary")?,
+                arg(&args, "comments")?,
+            );
+            blocking(host, move |h| {
+                h.submit_review(key, verdict, summary, comments)
+            })
+            .await
         }
         "cached" => {
             let name: String = arg(&args, "name")?;
@@ -103,35 +113,90 @@ mod tests {
     async fn allowlisted_calls_reach_dat_api() {
         let t = TestHost::new();
         t.sql(r#"INSERT INTO inbox (id, team_id, kind, title, body_json, state, created_at) VALUES ('q1', 'T-1', 'needs_info', 'Q', '{}', 'open', 1)"#);
-        let host = Arc::new(dat_api::Host::with_bin(t.host.root.clone(), t.host.bin.clone()));
-        assert_eq!(dispatch(host.clone(), "inbox", json!({})).await.unwrap()[0]["id"], "q1");
-        assert_eq!(dispatch(host.clone(), "answer", json!({"id": "q1", "text": "yes"})).await.unwrap(), json!(null));
-        assert_eq!(dispatch(host.clone(), "answer", json!({"id": "q1", "text": "again"})).await.unwrap_err(), "q1 is no longer open");
-        assert!(dispatch(host.clone(), "answer", json!({"id": 5})).await.unwrap_err().starts_with("bad argument id"));
-        assert_eq!(dispatch(host.clone(), "findings", json!({})).await.unwrap(), json!([]));
-        assert_eq!(dispatch(host.clone(), "cached", json!({"name": "tickets"})).await.unwrap(), json!(null));
+        let host = Arc::new(dat_api::Host::with_bin(
+            t.host.root.clone(),
+            t.host.bin.clone(),
+        ));
+        assert_eq!(
+            dispatch(host.clone(), "inbox", json!({})).await.unwrap()[0]["id"],
+            "q1"
+        );
+        assert_eq!(
+            dispatch(host.clone(), "answer", json!({"id": "q1", "text": "yes"}))
+                .await
+                .unwrap(),
+            json!(null)
+        );
+        assert_eq!(
+            dispatch(host.clone(), "answer", json!({"id": "q1", "text": "again"}))
+                .await
+                .unwrap_err(),
+            "q1 is no longer open"
+        );
+        assert!(dispatch(host.clone(), "answer", json!({"id": 5}))
+            .await
+            .unwrap_err()
+            .starts_with("bad argument id"));
+        assert_eq!(
+            dispatch(host.clone(), "findings", json!({})).await.unwrap(),
+            json!([])
+        );
+        assert_eq!(
+            dispatch(host.clone(), "cached", json!({"name": "tickets"}))
+                .await
+                .unwrap(),
+            json!(null)
+        );
         t.fake_dat(r#"shift 2; [ "$*" = "stop -- T-1" ] || { echo "Error: got $*" >&2; exit 1; }"#);
-        assert_eq!(dispatch(host.clone(), "stop_action", json!({"key": "T-1"})).await.unwrap(), json!(null));
+        assert_eq!(
+            dispatch(host.clone(), "stop_action", json!({"key": "T-1"}))
+                .await
+                .unwrap(),
+            json!(null)
+        );
         let long = format!("line one\nline two\r\n{}", "x".repeat(5000));
-        dispatch(host.clone(), "log_ui_error", json!({"message": long})).await.unwrap();
+        dispatch(host.clone(), "log_ui_error", json!({"message": long}))
+            .await
+            .unwrap();
         let log = std::fs::read_to_string(t.host.root.join("data/app-ui-errors.log")).unwrap();
         let line = log.lines().last().unwrap();
         assert_eq!(log.lines().count(), 1, "one line: {log}");
         assert!(line.contains("[remote] line one⏎line two⏎⏎xxx"), "{line}");
-        assert_eq!(line.split("[remote] ").nth(1).unwrap().chars().count(), 4000);
-        for denied in ["settings_action", "worker_setup", "chat", "start_ticket", "open_config", "nope"] {
-            assert_eq!(dispatch(host.clone(), denied, json!({})).await.unwrap_err(), "not allowed remotely", "{denied}");
+        assert_eq!(
+            line.split("[remote] ").nth(1).unwrap().chars().count(),
+            4000
+        );
+        for denied in [
+            "settings_action",
+            "worker_setup",
+            "chat",
+            "start_ticket",
+            "open_config",
+            "nope",
+        ] {
+            assert_eq!(
+                dispatch(host.clone(), denied, json!({})).await.unwrap_err(),
+                "not allowed remotely",
+                "{denied}"
+            );
         }
     }
 
     #[tokio::test]
     async fn every_remote_command_has_an_arm() {
         let t = TestHost::new();
-        let host = Arc::new(dat_api::Host::with_bin(t.host.root.clone(), t.host.bin.clone()));
+        let host = Arc::new(dat_api::Host::with_bin(
+            t.host.root.clone(),
+            t.host.bin.clone(),
+        ));
         t.fake_dat("echo '{}'");
         for c in crate::REMOTE_COMMANDS {
             let r = dispatch(host.clone(), c, json!({})).await;
-            assert_ne!(r.as_ref().err().map(String::as_str), Some("not allowed remotely"), "{c}");
+            assert_ne!(
+                r.as_ref().err().map(String::as_str),
+                Some("not allowed remotely"),
+                "{c}"
+            );
         }
     }
 }

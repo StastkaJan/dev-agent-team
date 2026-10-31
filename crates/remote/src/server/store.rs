@@ -47,7 +47,10 @@ struct Pending {
 /// Create `dir` (and missing parents) 0700; an existing `dir` is set to 0700.
 pub fn ensure_dir(dir: &Path) -> Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     Ok(())
 }
@@ -57,7 +60,12 @@ pub fn ensure_dir(dir: &Path) -> Result<()> {
 pub(crate) fn lock(dir: &Path) -> Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     ensure_dir(dir)?;
-    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(dir.join("store.lock"))?;
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(dir.join("store.lock"))?;
     f.lock()?;
     Ok(f)
 }
@@ -74,7 +82,11 @@ pub(crate) fn write_atomic(path: &Path, body: &[u8]) -> Result<()> {
     let suffix: String = random32()[..8].iter().map(|b| format!("{b:02x}")).collect();
     let tmp = path.with_extension(format!("{}.{suffix}.tmp", std::process::id()));
     let res = (|| -> Result<()> {
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
         f.write_all(body)?;
         f.sync_all()?;
         std::fs::rename(&tmp, path)?;
@@ -147,9 +159,16 @@ pub fn sanitize_name(raw: &str) -> String {
             }
         }
     }
-    let trim = |s: &str| s.trim_matches(|c: char| c == '-' || c.is_whitespace()).to_string();
+    let trim = |s: &str| {
+        s.trim_matches(|c: char| c == '-' || c.is_whitespace())
+            .to_string()
+    };
     let name = trim(&trim(&out).chars().take(NAME_MAX).collect::<String>());
-    if name.is_empty() { "phone".into() } else { name }
+    if name.is_empty() {
+        "phone".into()
+    } else {
+        name
+    }
 }
 
 /// `name`, or `name 2`, `name 3`… when another key already has it.
@@ -181,8 +200,17 @@ fn add_unlocked(dir: &Path, name: &str, pubkey: &[u8], now: i64) -> Result<Devic
     let mut list = devices(dir)?;
     let name = unique_name(&list, &sanitize_name(name), &key);
     // A re-pair keeps the replay floor: an old captured handshake stays old.
-    let last_hs = list.iter().find(|x| x.pubkey == key).and_then(|x| x.last_hs.clone());
-    let d = Device { name, pubkey: key, paired_at: now, last_seen: None, last_hs };
+    let last_hs = list
+        .iter()
+        .find(|x| x.pubkey == key)
+        .and_then(|x| x.last_hs.clone());
+    let d = Device {
+        name,
+        pubkey: key,
+        paired_at: now,
+        last_seen: None,
+        last_hs,
+    };
     list.retain(|x| x.pubkey != d.pubkey);
     list.push(d.clone());
     save_devices(dir, &list)?;
@@ -209,7 +237,11 @@ pub fn touch_device(dir: &Path, pubkey: &[u8], now: i64, stamp: crate::noise::St
     let mut list = devices(dir)?;
     if let Some(d) = list.iter_mut().find(|d| d.pubkey == key) {
         d.last_seen = Some(now);
-        if d.last_hs.as_deref().and_then(stamp_from_hex).is_none_or(|old| stamp > old) {
+        if d.last_hs
+            .as_deref()
+            .and_then(stamp_from_hex)
+            .is_none_or(|old| stamp > old)
+        {
             d.last_hs = Some(stamp_hex(&stamp));
         }
         save_devices(dir, &list)?;
@@ -218,14 +250,23 @@ pub fn touch_device(dir: &Path, pubkey: &[u8], now: i64, stamp: crate::noise::St
 }
 
 /// New pending pairing (replaces any): writes pairing.json {secret, exp}, returns the code.
-pub fn open_pairing(dir: &Path, addr: &str, host_pubkey: &[u8], now: i64, ttl_secs: i64) -> Result<PairCode> {
+pub fn open_pairing(
+    dir: &Path,
+    addr: &str,
+    host_pubkey: &[u8],
+    now: i64,
+    ttl_secs: i64,
+) -> Result<PairCode> {
     let code = PairCode {
         addr: addr.into(),
         host_pubkey: B64.encode(host_pubkey),
         secret: B64.encode(random32()),
         exp: now + ttl_secs,
     };
-    let p = Pending { secret: code.secret.clone(), exp: code.exp };
+    let p = Pending {
+        secret: code.secret.clone(),
+        exp: code.exp,
+    };
     let _lock = lock(dir)?;
     write_atomic(&dir.join("pairing.json"), &serde_json::to_vec(&p)?)?;
     Ok(code)
@@ -255,7 +296,13 @@ fn remove_pairing(dir: &Path) -> Result<()> {
 
 /// Use the pending pairing: if its secret is still `secret` and unexpired at `now`,
 /// add the device and drop the pairing, all under one store lock.
-pub fn consume_pairing(dir: &Path, secret: [u8; 32], name: &str, pubkey: &[u8], now: i64) -> Result<Device> {
+pub fn consume_pairing(
+    dir: &Path,
+    secret: [u8; 32],
+    name: &str,
+    pubkey: &[u8],
+    now: i64,
+) -> Result<Device> {
     let _lock = lock(dir)?;
     if pending_secret(dir, now) != Some(secret) {
         bail!("pairing code already used or expired");
@@ -276,19 +323,43 @@ mod tests {
         let name = |n: &str, k: u8| add_device(d.path(), n, &[k; 32], 10).unwrap().name;
         assert_eq!(name("pixel", 1), "pixel");
         assert_eq!(name("tab", 2), "tab");
-        assert_eq!(name("pixel", 3), "pixel 2", "another key's name is not taken over");
+        assert_eq!(
+            name("pixel", 3),
+            "pixel 2",
+            "another key's name is not taken over"
+        );
         assert_eq!(name("pixel", 4), "pixel 3");
         assert_eq!(name("pixel", 1), "pixel", "the same key re-pairs in place");
         assert_eq!(name("phone", 2), "phone", "same key, new name");
-        let names: Vec<_> = devices(d.path()).unwrap().into_iter().map(|x| x.name).collect();
+        let names: Vec<_> = devices(d.path())
+            .unwrap()
+            .into_iter()
+            .map(|x| x.name)
+            .collect();
         assert_eq!(names, ["pixel 2", "pixel 3", "pixel", "phone"]);
         touch_device(d.path(), &[3; 32], 20, [5; 12]).unwrap();
         touch_device(d.path(), &[3; 32], 21, [4; 12]).unwrap();
         let first = &devices(d.path()).unwrap()[0];
-        assert_eq!((first.last_seen, first.last_hs.as_deref()), (Some(21), Some("050505050505050505050505")), "the stamp only moves forward");
-        assert_eq!(stamp_from_hex(first.last_hs.as_ref().unwrap()), Some([5; 12]));
+        assert_eq!(
+            (first.last_seen, first.last_hs.as_deref()),
+            (Some(21), Some("050505050505050505050505")),
+            "the stamp only moves forward"
+        );
+        assert_eq!(
+            stamp_from_hex(first.last_hs.as_ref().unwrap()),
+            Some([5; 12])
+        );
         add_device(d.path(), "pixel", &[3; 32], 22).unwrap();
-        assert_eq!(devices(d.path()).unwrap().last().unwrap().last_hs.as_deref(), Some("050505050505050505050505"), "a re-pair keeps it");
+        assert_eq!(
+            devices(d.path())
+                .unwrap()
+                .last()
+                .unwrap()
+                .last_hs
+                .as_deref(),
+            Some("050505050505050505050505"),
+            "a re-pair keeps it"
+        );
         assert!(remove_device(d.path(), "pixel 2").unwrap());
         assert!(!remove_device(d.path(), "pixel 2").unwrap());
         assert_eq!(name("a/b", 5), "a-b");
@@ -312,7 +383,12 @@ mod tests {
         assert_eq!(sanitize_name(&"x".repeat(100)), "x".repeat(64));
         let d = tempfile::tempdir().unwrap();
         add_device(d.path(), &"x".repeat(64), &[1; 32], 1).unwrap();
-        assert_eq!(add_device(d.path(), &"x".repeat(64), &[2; 32], 1).unwrap().name, format!("{} 2", "x".repeat(62)));
+        assert_eq!(
+            add_device(d.path(), &"x".repeat(64), &[2; 32], 1)
+                .unwrap()
+                .name,
+            format!("{} 2", "x".repeat(62))
+        );
     }
 
     #[test]
@@ -326,7 +402,10 @@ mod tests {
         assert_eq!(pending_secret(d.path(), 401), None);
         close_pairing(d.path()).unwrap();
         assert_eq!(pending_secret(d.path(), 100), None);
-        assert_eq!((b.addr.as_str(), b.exp, b.host_key()), ("h:1", 400, [7; 32]));
+        assert_eq!(
+            (b.addr.as_str(), b.exp, b.host_key()),
+            ("h:1", 400, [7; 32])
+        );
     }
 
     #[test]
@@ -335,7 +414,10 @@ mod tests {
         let dir = d.path().to_path_buf();
         add_device(&dir, "pixel", &[1; 32], 1).unwrap();
         let held = lock(&dir).unwrap();
-        let touch = std::thread::spawn({ let dir = dir.clone(); move || touch_device(&dir, &[1; 32], 2, [0; 12]) });
+        let touch = std::thread::spawn({
+            let dir = dir.clone();
+            move || touch_device(&dir, &[1; 32], 2, [0; 12])
+        });
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(!touch.is_finished(), "touch waits for the lock");
         let mut list = devices(&dir).unwrap();
@@ -351,12 +433,24 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let dir = d.path().to_path_buf();
         add_device(&dir, "pixel", &[1; 32], 1).unwrap();
-        let churn = std::thread::spawn({ let dir = dir.clone(); move || for i in 0..100 {
-            assert!(remove_device(&dir, "pixel").unwrap());
-            assert!(devices(&dir).unwrap().is_empty());
-            add_device(&dir, "pixel", &[1; 32], i).unwrap();
-        } });
-        let toucher = std::thread::spawn({ let dir = dir.clone(); move || for i in 0..300 { touch_device(&dir, &[1; 32], i, [0; 12]).unwrap() } });
+        let churn = std::thread::spawn({
+            let dir = dir.clone();
+            move || {
+                for i in 0..100 {
+                    assert!(remove_device(&dir, "pixel").unwrap());
+                    assert!(devices(&dir).unwrap().is_empty());
+                    add_device(&dir, "pixel", &[1; 32], i).unwrap();
+                }
+            }
+        });
+        let toucher = std::thread::spawn({
+            let dir = dir.clone();
+            move || {
+                for i in 0..300 {
+                    touch_device(&dir, &[1; 32], i, [0; 12]).unwrap()
+                }
+            }
+        });
         churn.join().unwrap();
         toucher.join().unwrap();
         let list = devices(&dir).unwrap();
@@ -370,10 +464,17 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let dir = d.path().join("data/remote");
         add_device(&dir, "pixel", &[1; 32], 1).unwrap();
-        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         ensure_dir(&dir).unwrap();
-        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700, "an existing dir is tightened");
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "an existing dir is tightened"
+        );
     }
 
     #[test]
@@ -381,13 +482,28 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let dir = d.path().to_path_buf();
         let c = open_pairing(&dir, "h:1", &[7; 32], 100, PAIRING_TTL).unwrap();
-        assert!(consume_pairing(&dir, [9; 32], "x", &[1; 32], 100).is_err(), "wrong secret");
-        assert!(consume_pairing(&dir, c.secret_bytes(), "x", &[1; 32], 400).is_err(), "expired");
+        assert!(
+            consume_pairing(&dir, [9; 32], "x", &[1; 32], 100).is_err(),
+            "wrong secret"
+        );
+        assert!(
+            consume_pairing(&dir, c.secret_bytes(), "x", &[1; 32], 400).is_err(),
+            "expired"
+        );
         let s = c.secret_bytes();
         let racers: Vec<_> = (0..2u8)
-            .map(|i| { let dir = dir.clone(); std::thread::spawn(move || consume_pairing(&dir, s, &format!("p{i}"), &[i + 1; 32], 101).is_ok()) })
+            .map(|i| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    consume_pairing(&dir, s, &format!("p{i}"), &[i + 1; 32], 101).is_ok()
+                })
+            })
             .collect();
-        let wins = racers.into_iter().map(|h| h.join().unwrap()).filter(|ok| *ok).count();
+        let wins = racers
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(|ok| *ok)
+            .count();
         assert_eq!(wins, 1, "exactly one pairs");
         assert_eq!(devices(&dir).unwrap().len(), 1);
         assert_eq!(pending_secret(&dir, 101), None);
@@ -400,11 +516,20 @@ mod tests {
         add_device(d.path(), "pixel", &[1; 32], 1).unwrap();
         open_pairing(d.path(), "h:1", &[7; 32], 1, PAIRING_TTL).unwrap();
         for f in ["devices.json", "pairing.json"] {
-            let m = std::fs::metadata(d.path().join(f)).unwrap().permissions().mode();
+            let m = std::fs::metadata(d.path().join(f))
+                .unwrap()
+                .permissions()
+                .mode();
             assert_eq!(m & 0o777, 0o600, "{f}");
         }
-        let names: Vec<_> = std::fs::read_dir(d.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
-        assert!(names.iter().all(|n| !n.to_string_lossy().ends_with(".tmp")), "{names:?}");
+        let names: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(
+            names.iter().all(|n| !n.to_string_lossy().ends_with(".tmp")),
+            "{names:?}"
+        );
         assert_eq!(names.len(), 3, "devices, pairing, store.lock: {names:?}");
     }
 }

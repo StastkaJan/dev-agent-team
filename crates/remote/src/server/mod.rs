@@ -1,5 +1,6 @@
 //! The host side: listeners, the per-connection loop and the inbox/devices poll.
 pub mod dispatch;
+pub mod pty;
 pub mod store;
 pub mod term;
 
@@ -77,8 +78,14 @@ impl Server {
         let key = Keypair::load_or_create(&dir.join("host.key"))?;
         let mut listeners = vec![];
         for a in listen {
-            let addr: SocketAddr = a.parse().with_context(|| format!("bad listen address {a}"))?;
-            let sock = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
+            let addr: SocketAddr = a
+                .parse()
+                .with_context(|| format!("bad listen address {a}"))?;
+            let sock = if addr.is_ipv4() {
+                TcpSocket::new_v4()?
+            } else {
+                TcpSocket::new_v6()?
+            };
             sock.set_reuseaddr(true)?;
             sock.bind(addr).with_context(|| format!("bind {addr}"))?;
             listeners.push(sock.listen(128)?);
@@ -89,11 +96,21 @@ impl Server {
             ping_every: Duration::from_secs(30),
             idle_after: Duration::from_secs(90),
         };
-        Ok(Server { host, dir, key, listeners, local: None, tuning })
+        Ok(Server {
+            host,
+            dir,
+            key,
+            listeners,
+            local: None,
+            tuning,
+        })
     }
 
     pub fn local_addrs(&self) -> Vec<SocketAddr> {
-        self.listeners.iter().filter_map(|l| l.local_addr().ok()).collect()
+        self.listeners
+            .iter()
+            .filter_map(|l| l.local_addr().ok())
+            .collect()
     }
 
     pub fn public_key(&self) -> Vec<u8> {
@@ -105,14 +122,18 @@ impl Server {
     /// are the access check, as local connections carry no device key.
     pub fn local_socket(mut self, path: &Path) -> Result<Server> {
         use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-        let dir = path.parent().ok_or_else(|| anyhow!("bad local socket path {}", path.display()))?;
+        let dir = path
+            .parent()
+            .ok_or_else(|| anyhow!("bad local socket path {}", path.display()))?;
         store::ensure_dir(dir)?;
         match std::fs::symlink_metadata(path) {
-            Ok(m) if m.file_type().is_socket() => std::fs::remove_file(path).with_context(|| format!("remove stale {}", path.display()))?,
+            Ok(m) if m.file_type().is_socket() => std::fs::remove_file(path)
+                .with_context(|| format!("remove stale {}", path.display()))?,
             Ok(_) => bail!("{} exists and is not a socket", path.display()),
             Err(_) => {}
         }
-        let l = std::os::unix::net::UnixListener::bind(path).with_context(|| format!("bind {}", path.display()))?;
+        let l = std::os::unix::net::UnixListener::bind(path)
+            .with_context(|| format!("bind {}", path.display()))?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         l.set_nonblocking(true)?;
         self.local = Some(l);
@@ -147,7 +168,12 @@ impl Server {
         let stamps = store::devices(&self.dir)
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|d| Some((B64.decode(d.pubkey).ok()?, store::stamp_from_hex(d.last_hs.as_deref()?)?)))
+            .filter_map(|d| {
+                Some((
+                    B64.decode(d.pubkey).ok()?,
+                    store::stamp_from_hex(d.last_hs.as_deref()?)?,
+                ))
+            })
             .collect();
         let ctx = Arc::new(Ctx {
             host: self.host,
@@ -172,7 +198,11 @@ impl Server {
         }
         let (local_tx, mut local_rx) = mpsc::channel::<UnixStream>(64);
         if let Some(l) = self.local {
-            tasks.spawn(local_accept_loop(ctx.clone(), UnixListener::from_std(l)?, local_tx.clone()));
+            tasks.spawn(local_accept_loop(
+                ctx.clone(),
+                UnixListener::from_std(l)?,
+                local_tx.clone(),
+            ));
         }
         tasks.spawn(inbox_loop(ctx.clone()));
         tasks.spawn(devices_loop(ctx.clone()));
@@ -261,7 +291,11 @@ impl Ctx {
         }
         let permit = self.handshakes.clone().try_acquire_owned().ok()?;
         *m.entry(ip).or_insert(0) += 1;
-        Some(Gate { _permit: permit, ip, per_ip: self.per_ip.clone() })
+        Some(Gate {
+            _permit: permit,
+            ip,
+            per_ip: self.per_ip.clone(),
+        })
     }
 
     /// Reload devices.json into the allowed set.
@@ -283,7 +317,11 @@ impl Ctx {
 
     /// A rate-limited "refused" line; `None` only rolls the window over.
     fn refused(&self, line: Option<String>) {
-        let lines = self.refusals.lock().expect("refusals lock").note(Instant::now(), line);
+        let lines = self
+            .refusals
+            .lock()
+            .expect("refusals lock")
+            .note(Instant::now(), line);
         for l in lines {
             log(&self.dir, &l);
         }
@@ -299,7 +337,11 @@ struct Refusals {
 
 impl Refusals {
     fn new(now: Instant) -> Refusals {
-        Refusals { start: now, logged: 0, dropped: 0 }
+        Refusals {
+            start: now,
+            logged: 0,
+            dropped: 0,
+        }
     }
 
     /// The lines to write now.
@@ -324,14 +366,21 @@ impl Refusals {
 }
 
 fn load_allowed(dir: &Path) -> Result<HashSet<Vec<u8>>> {
-    Ok(store::devices(dir)?.into_iter().filter_map(|d| B64.decode(d.pubkey).ok()).collect())
+    Ok(store::devices(dir)?
+        .into_iter()
+        .filter_map(|d| B64.decode(d.pubkey).ok())
+        .collect())
 }
 
 /// One timestamped line in remote.log; logging never fails the caller.
 fn log(dir: &Path, line: &str) {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let f = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(dir.join("remote.log"));
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(dir.join("remote.log"));
     if let Ok(mut f) = f {
         let _ = writeln!(f, "{} {line}", dat_api::now());
     }
@@ -339,7 +388,11 @@ fn log(dir: &Path, line: &str) {
 
 /// Drops a connection at once when no handshake slot is free, so idle peers can't queue up
 /// file descriptors. Accept errors (EMFILE…) back off 100 ms, doubling to 1 s while they repeat.
-async fn accept_loop(ctx: Arc<Ctx>, l: TcpListener, tx: mpsc::Sender<(TcpStream, SocketAddr, Gate)>) {
+async fn accept_loop(
+    ctx: Arc<Ctx>,
+    l: TcpListener,
+    tx: mpsc::Sender<(TcpStream, SocketAddr, Gate)>,
+) {
     let mut pause = Duration::ZERO;
     loop {
         match l.accept().await {
@@ -396,7 +449,9 @@ async fn inbox_loop(ctx: Arc<Ctx>) {
         tick.tick().await;
         match watch.poll(&ctx.host).await {
             Ok(p) if p.changed => {
-                let _ = ctx.events.send(("inbox-changed".into(), json!(p.open.len())));
+                let _ = ctx
+                    .events
+                    .send(("inbox-changed".into(), json!(p.open.len())));
             }
             Ok(_) => {}
             Err(e) => log(&ctx.dir, &format!("inbox poll: {e}")),
@@ -424,7 +479,8 @@ fn check_path(req: &Request, resp: Response) -> Result<Response, ErrorResponse> 
     }
     let mut r = ErrorResponse::new(Some("update the app".into()));
     *r.status_mut() = StatusCode::UPGRADE_REQUIRED;
-    r.headers_mut().insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    r.headers_mut()
+        .insert(header::UPGRADE, HeaderValue::from_static("websocket"));
     Err(r)
 }
 
@@ -435,7 +491,9 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
 /// Send within the write timeout; a peer that stops reading is closed.
 async fn send<F: FrameIo>(s: &mut F, m: &Msg, within: Duration) -> Result<()> {
     let f = Frame::Json(serde_json::to_value(m)?);
-    tokio::time::timeout(within, s.send(&f)).await.map_err(|_| anyhow!("peer stopped reading"))?
+    tokio::time::timeout(within, s.send(&f))
+        .await
+        .map_err(|_| anyhow!("peer stopped reading"))?
 }
 
 type Conn = Secure<WsLink<TcpStream>>;
@@ -444,7 +502,9 @@ type Conn = Secure<WsLink<TcpStream>>;
 async fn connection(ctx: Arc<Ctx>, stream: TcpStream, peer: SocketAddr, gate: Gate) {
     let used_secret = std::sync::Mutex::new(None);
     let accepted = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-        let ws = tokio_tungstenite::accept_hdr_async_with_config(stream, check_path, Some(ws::config())).await?;
+        let ws =
+            tokio_tungstenite::accept_hdr_async_with_config(stream, check_path, Some(ws::config()))
+                .await?;
         let dir = ctx.dir.clone();
         noise::accept(
             WsLink::new(ws),
@@ -491,16 +551,35 @@ async fn local(ctx: Arc<Ctx>, stream: UnixStream) {
 }
 
 async fn pairing(ctx: &Ctx, mut s: Conn, secret: Option<[u8; 32]>) -> Result<()> {
-    let first = tokio::time::timeout(HANDSHAKE_TIMEOUT, s.recv()).await.map_err(|_| anyhow!("no pairing request"))??;
-    let Some(Frame::Json(v)) = first else { bail!("no pairing request") };
-    let Ok(Msg::Pair { pair }) = serde_json::from_value::<Msg>(v) else { bail!("first message is not a pairing request") };
+    let first = tokio::time::timeout(HANDSHAKE_TIMEOUT, s.recv())
+        .await
+        .map_err(|_| anyhow!("no pairing request"))??;
+    let Some(Frame::Json(v)) = first else {
+        bail!("no pairing request")
+    };
+    let Ok(Msg::Pair { pair }) = serde_json::from_value::<Msg>(v) else {
+        bail!("first message is not a pairing request")
+    };
     let secret = secret.ok_or_else(|| anyhow!("no pairing open"))?;
-    let (dir, name, key) = (ctx.dir.clone(), pair.device_name.clone(), s.remote_key().to_vec());
-    let d = blocking(move || store::consume_pairing(&dir, secret, &name, &key, dat_api::now())).await?;
-    log(&ctx.dir, &format!("paired {} {}", d.name, fingerprint(s.remote_key())));
+    let (dir, name, key) = (
+        ctx.dir.clone(),
+        pair.device_name.clone(),
+        s.remote_key().to_vec(),
+    );
+    let d =
+        blocking(move || store::consume_pairing(&dir, secret, &name, &key, dat_api::now())).await?;
+    log(
+        &ctx.dir,
+        &format!("paired {} {}", d.name, fingerprint(s.remote_key())),
+    );
     // Before the reply, so the phone can connect as soon as it hears back.
     ctx.refresh();
-    let reply = Msg::Paired { paired: PairedReply { host_name: host_name(), device_name: d.name } };
+    let reply = Msg::Paired {
+        paired: PairedReply {
+            host_name: host_name(),
+            device_name: d.name,
+        },
+    };
     send(&mut s, &reply, ctx.tuning.write_timeout).await
 }
 
@@ -515,7 +594,9 @@ async fn changed<T>(rx: &mut Option<watch::Receiver<T>>) -> Result<(), watch::er
 /// The call loop. `who` is a phone's key and handshake stamp; None is the local socket,
 /// which has no device record, no newest-wins and no revocation.
 async fn device<F: FrameIo>(ctx: &Ctx, mut s: F, who: Option<(Vec<u8>, Stamp)>) -> Result<()> {
-    let fp = who.as_ref().map_or_else(|| "local".to_string(), |(k, _)| fingerprint(k));
+    let fp = who
+        .as_ref()
+        .map_or_else(|| "local".to_string(), |(k, _)| fingerprint(k));
     let wt = ctx.tuning.write_timeout;
     let (mut generation, mut allowed, mut mine, mut key) = (None, None, 0, None);
     if let Some((k, stamp)) = who {
@@ -614,11 +695,16 @@ mod tests {
     fn refusal_lines_are_rate_limited_per_window() {
         let t0 = Instant::now();
         let mut r = Refusals::new(t0);
-        let n: usize = (0..25).map(|i| r.note(t0, Some(format!("refused {i}"))).len()).sum();
+        let n: usize = (0..25)
+            .map(|i| r.note(t0, Some(format!("refused {i}"))).len())
+            .sum();
         assert_eq!(n, REFUSALS_PER_WINDOW as usize);
         assert!(r.note(t0 + Duration::from_secs(30), None).is_empty());
         let later = r.note(t0 + REFUSAL_WINDOW, Some("refused again".into()));
         assert_eq!(later, ["… 5 refusals not logged", "refused again"]);
-        assert!(r.note(t0 + 3 * REFUSAL_WINDOW, None).is_empty(), "nothing dropped, nothing to say");
+        assert!(
+            r.note(t0 + 3 * REFUSAL_WINDOW, None).is_empty(),
+            "nothing dropped, nothing to say"
+        );
     }
 }

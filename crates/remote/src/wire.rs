@@ -67,14 +67,19 @@ impl Reassembler {
                 }
                 let parsed = serde_json::from_slice(&self.buf);
                 self.buf.clear();
-                parsed.map(|v| Some(Frame::Json(v))).map_err(|e| format!("bad JSON frame: {e}"))
+                parsed
+                    .map(|v| Some(Frame::Json(v)))
+                    .map_err(|e| format!("bad JSON frame: {e}"))
             }
             0x02 => {
                 if rest.len() < 4 {
                     return Err("short terminal frame".into());
                 }
                 let session = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]);
-                Ok(Some(Frame::Term { session, data: rest[4..].to_vec() }))
+                Ok(Some(Frame::Term {
+                    session,
+                    data: rest[4..].to_vec(),
+                }))
             }
             k => Err(format!("unknown frame kind {k}")),
         }
@@ -93,7 +98,11 @@ mod tests {
         let mut out = None;
         for (i, p) in parts.iter().enumerate() {
             let got = r.push(p).unwrap();
-            if i + 1 < parts.len() { assert!(got.is_none() || matches!(f, Frame::Term { .. })) } else { out = got }
+            if i + 1 < parts.len() {
+                assert!(got.is_none() || matches!(f, Frame::Term { .. }))
+            } else {
+                out = got
+            }
         }
         (parts.len(), out.unwrap())
     }
@@ -114,10 +123,19 @@ mod tests {
 
     #[test]
     fn terminal_bytes_carry_their_session() {
-        let parts = encode(&Frame::Term { session: 7, data: b"hi".to_vec() });
+        let parts = encode(&Frame::Term {
+            session: 7,
+            data: b"hi".to_vec(),
+        });
         assert_eq!(parts, vec![vec![2, 0, 0, 0, 7, b'h', b'i']]);
         let mut r = Reassembler::default();
-        assert_eq!(r.push(&parts[0]).unwrap(), Some(Frame::Term { session: 7, data: b"hi".to_vec() }));
+        assert_eq!(
+            r.push(&parts[0]).unwrap(),
+            Some(Frame::Term {
+                session: 7,
+                data: b"hi".to_vec()
+            })
+        );
     }
 
     #[test]
@@ -131,7 +149,10 @@ mod tests {
         let chunk = vec![0u8; MAX_PLAIN];
         let mut failed = false;
         for _ in 0..(MAX_JSON / (MAX_PLAIN - 1) + 2) {
-            if r.push(&chunk).is_err() { failed = true; break; }
+            if r.push(&chunk).is_err() {
+                failed = true;
+                break;
+            }
         }
         assert!(failed, "unbounded JSON must fail");
     }

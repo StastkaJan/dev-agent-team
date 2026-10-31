@@ -3,7 +3,11 @@ use dat_remote::msg::{Msg, PairRequest};
 use dat_remote::noise::{self, Secure};
 use dat_remote::wire::Frame;
 use dat_remote::ws::{self, WsLink};
-use dat_remote::{client::{pair, Client}, noise::Keypair, server::{remote_dir, store, Server}};
+use dat_remote::{
+    client::{pair, Client},
+    noise::Keypair,
+    server::{remote_dir, store, Server},
+};
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
 use tokio::net::TcpStream;
@@ -15,8 +19,14 @@ async fn start(t: &TestHost) -> (String, Vec<u8>) {
 
 async fn start_with(t: &TestHost, tune: impl FnOnce(Server) -> Server) -> (String, Vec<u8>) {
     t.fake_dat(r#"echo '{"coding":true,"reviews":true}'"#);
-    let host = Arc::new(dat_api::Host::with_bin(t.host.root.clone(), t.host.bin.clone()));
-    let s = Server::bind(host, &["127.0.0.1:0".to_string()]).await.unwrap().poll_every(Duration::from_millis(100));
+    let host = Arc::new(dat_api::Host::with_bin(
+        t.host.root.clone(),
+        t.host.bin.clone(),
+    ));
+    let s = Server::bind(host, &["127.0.0.1:0".to_string()])
+        .await
+        .unwrap()
+        .poll_every(Duration::from_millis(100));
     let s = tune(s);
     let (addr, key) = (s.local_addrs()[0].to_string(), s.public_key());
     tokio::spawn(s.run());
@@ -25,23 +35,39 @@ async fn start_with(t: &TestHost, tune: impl FnOnce(Server) -> Server) -> (Strin
 
 /// A phone at the protocol level: we decide when it reads.
 async fn raw(addr: &str, me: &Keypair, key: &[u8]) -> Secure<WsLink<MaybeTlsStream<TcpStream>>> {
-    noise::connect_ik(ws::dial(addr).await.unwrap(), me, key).await.unwrap()
+    noise::connect_ik(ws::dial(addr).await.unwrap(), me, key)
+        .await
+        .unwrap()
 }
 
 /// Wait (bounded) until remote.log has a line containing `want`.
 async fn logged(t: &TestHost, want: &str, within: Duration) {
     let path = remote_dir(&t.host.root).join("remote.log");
     let found = tokio::time::timeout(within, async {
-        while !std::fs::read_to_string(&path).unwrap_or_default().contains(want) {
+        while !std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .contains(want)
+        {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await;
-    assert!(found.is_ok(), "no {want:?} in remote.log:\n{}", std::fs::read_to_string(&path).unwrap_or_default());
+    assert!(
+        found.is_ok(),
+        "no {want:?} in remote.log:\n{}",
+        std::fs::read_to_string(&path).unwrap_or_default()
+    );
 }
 
 fn code(t: &TestHost, addr: &str, key: &[u8]) -> dat_remote::pair::PairCode {
-    store::open_pairing(&remote_dir(&t.host.root), addr, key, dat_api::now(), store::PAIRING_TTL).unwrap()
+    store::open_pairing(
+        &remote_dir(&t.host.root),
+        addr,
+        key,
+        dat_api::now(),
+        store::PAIRING_TTL,
+    )
+    .unwrap()
 }
 
 #[tokio::test]
@@ -49,23 +75,45 @@ async fn a_paired_phone_calls_the_host_and_hears_the_inbox() {
     let t = TestHost::new();
     let (addr, key) = start(&t).await;
     let phone = Keypair::generate();
-    assert!(Client::connect(&addr, &phone, &key).await.is_err(), "unpaired phones are refused");
+    assert!(
+        Client::connect(&addr, &phone, &key).await.is_err(),
+        "unpaired phones are refused"
+    );
     let c = code(&t, &addr, &key);
     let paired = pair(&c, &phone, "pixel").await.unwrap();
-    assert_eq!((paired.host_name, paired.device_name.as_str()), (dat_remote::server::host_name(), "pixel"));
-    assert!(pair(&c, &Keypair::generate(), "again").await.is_err(), "a code works once");
+    assert_eq!(
+        (paired.host_name, paired.device_name.as_str()),
+        (dat_remote::server::host_name(), "pixel")
+    );
+    assert!(
+        pair(&c, &Keypair::generate(), "again").await.is_err(),
+        "a code works once"
+    );
     let cl = Client::connect(&addr, &phone, &key).await.unwrap();
     let mut events = cl.events();
     assert_eq!(cl.call("inbox", json!({})).await.unwrap(), json!([]));
-    assert_eq!(cl.call("settings", json!({})).await.unwrap_err(), "not allowed remotely");
+    assert_eq!(
+        cl.call("settings", json!({})).await.unwrap_err(),
+        "not allowed remotely"
+    );
     t.sql(r#"INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('T-1', 'NEEDS_INFO', 1, 1, '{}');
              INSERT INTO inbox (id, team_id, kind, title, body_json, state, created_at) VALUES ('q1', 'T-1', 'needs_info', 'Q', '{}', 'open', 1)"#);
     let (name, payload) = loop {
-        let e = tokio::time::timeout(Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
-        if e.1 == json!(1) { break e; }
+        let e = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if e.1 == json!(1) {
+            break e;
+        }
     };
     assert_eq!((name.as_str(), payload), ("inbox-changed", json!(1)));
-    assert_eq!(cl.call("answer", json!({"id": "q1", "text": "go"})).await.unwrap(), json!(null));
+    assert_eq!(
+        cl.call("answer", json!({"id": "q1", "text": "go"}))
+            .await
+            .unwrap(),
+        json!(null)
+    );
     let dev = &store::devices(&remote_dir(&t.host.root)).unwrap()[0];
     assert_eq!(dev.name, "pixel");
     assert!(dev.last_seen.is_some());
@@ -79,8 +127,13 @@ async fn revoking_a_phone_cuts_it_off() {
     pair(&code(&t, &addr, &key), &phone, "pixel").await.unwrap();
     let cl = Client::connect(&addr, &phone, &key).await.unwrap();
     assert!(store::remove_device(&remote_dir(&t.host.root), "pixel").unwrap());
-    tokio::time::timeout(Duration::from_secs(5), cl.closed()).await.expect("closed after revoke");
-    assert_eq!(cl.call("inbox", json!({})).await.unwrap_err(), "disconnected");
+    tokio::time::timeout(Duration::from_secs(5), cl.closed())
+        .await
+        .expect("closed after revoke");
+    assert_eq!(
+        cl.call("inbox", json!({})).await.unwrap_err(),
+        "disconnected"
+    );
     assert!(Client::connect(&addr, &phone, &key).await.is_err());
 }
 
@@ -88,13 +141,25 @@ async fn revoking_a_phone_cuts_it_off() {
 async fn an_expired_code_and_a_wrong_path_are_refused() {
     let t = TestHost::new();
     let (addr, key) = start(&t).await;
-    let c = store::open_pairing(&remote_dir(&t.host.root), &addr, &key, dat_api::now() - 1000, store::PAIRING_TTL).unwrap();
+    let c = store::open_pairing(
+        &remote_dir(&t.host.root),
+        &addr,
+        &key,
+        dat_api::now() - 1000,
+        store::PAIRING_TTL,
+    )
+    .unwrap();
     assert!(pair(&c, &Keypair::generate(), "late").await.is_err());
     let r = tokio_tungstenite::connect_async(format!("ws://{addr}/v2")).await;
     assert!(r.is_err());
-    let Err(tokio_tungstenite::tungstenite::Error::Http(resp)) = r else { panic!("not an HTTP refusal") };
+    let Err(tokio_tungstenite::tungstenite::Error::Http(resp)) = r else {
+        panic!("not an HTTP refusal")
+    };
     assert_eq!(resp.status(), 426);
-    assert_eq!(resp.headers().get("upgrade").map(|v| v.as_bytes()), Some(b"websocket".as_slice()));
+    assert_eq!(
+        resp.headers().get("upgrade").map(|v| v.as_bytes()),
+        Some(b"websocket".as_slice())
+    );
     assert_eq!(resp.body().as_deref(), Some(b"update the app".as_slice()));
 }
 
@@ -102,49 +167,87 @@ async fn an_expired_code_and_a_wrong_path_are_refused() {
 async fn stopping_the_server_drops_its_connections() {
     let t = TestHost::new();
     t.fake_dat(r#"echo '{"coding":true,"reviews":true}'"#);
-    let host = Arc::new(dat_api::Host::with_bin(t.host.root.clone(), t.host.bin.clone()));
-    let s = Server::bind(host, &["127.0.0.1:0".to_string()]).await.unwrap();
+    let host = Arc::new(dat_api::Host::with_bin(
+        t.host.root.clone(),
+        t.host.bin.clone(),
+    ));
+    let s = Server::bind(host, &["127.0.0.1:0".to_string()])
+        .await
+        .unwrap();
     let (addr, key) = (s.local_addrs()[0].to_string(), s.public_key());
     let run = tokio::spawn(s.run());
     let phone = Keypair::generate();
     pair(&code(&t, &addr, &key), &phone, "pixel").await.unwrap();
     let cl = Client::connect(&addr, &phone, &key).await.unwrap();
     run.abort();
-    tokio::time::timeout(Duration::from_secs(5), cl.closed()).await.expect("closed when the server stops");
-    assert_eq!(cl.call("inbox", json!({})).await.unwrap_err(), "disconnected");
+    tokio::time::timeout(Duration::from_secs(5), cl.closed())
+        .await
+        .expect("closed when the server stops");
+    assert_eq!(
+        cl.call("inbox", json!({})).await.unwrap_err(),
+        "disconnected"
+    );
 }
 
 #[tokio::test]
 async fn a_phone_that_stops_reading_is_dropped_within_the_write_timeout() {
     let t = TestHost::new();
     // Revocation is only noticed by the 5 s device poll, so only the write timeout can close it in time.
-    let (addr, key) = start_with(&t, |s| s.poll_every(Duration::from_secs(5)).write_timeout(Duration::from_millis(300))).await;
+    let (addr, key) = start_with(&t, |s| {
+        s.poll_every(Duration::from_secs(5))
+            .write_timeout(Duration::from_millis(300))
+    })
+    .await;
     let phone = Keypair::generate();
     pair(&code(&t, &addr, &key), &phone, "pixel").await.unwrap();
-    let cache = t.host.root.join("data/cache").join(t.host.active_profile()).join("tickets.json");
+    let cache = t
+        .host
+        .root
+        .join("data/cache")
+        .join(t.host.active_profile())
+        .join("tickets.json");
     std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
     std::fs::write(&cache, json!({"x": "y".repeat(1 << 20)}).to_string()).unwrap();
     let mut s = raw(&addr, &phone, &key).await;
     // 32 MiB of answers this phone never reads.
     for id in 0..32 {
-        s.send(&Frame::Json(json!({"id": id, "call": "cached", "args": {"name": "tickets"}}))).await.unwrap();
+        s.send(&Frame::Json(
+            json!({"id": id, "call": "cached", "args": {"name": "tickets"}}),
+        ))
+        .await
+        .unwrap();
     }
     assert!(store::remove_device(&remote_dir(&t.host.root), "pixel").unwrap());
     let fp = noise::fingerprint(&phone.public);
-    logged(&t, &format!("closed {fp}: peer stopped reading"), Duration::from_secs(3)).await;
+    logged(
+        &t,
+        &format!("closed {fp}: peer stopped reading"),
+        Duration::from_secs(3),
+    )
+    .await;
     drop(s);
 }
 
 #[tokio::test]
 async fn a_silent_phone_is_closed_but_a_live_one_stays() {
     let t = TestHost::new();
-    let (addr, key) = start_with(&t, |s| s.keepalive(Duration::from_millis(100), Duration::from_millis(500))).await;
+    let (addr, key) = start_with(&t, |s| {
+        s.keepalive(Duration::from_millis(100), Duration::from_millis(500))
+    })
+    .await;
     let (live, silent) = (Keypair::generate(), Keypair::generate());
     pair(&code(&t, &addr, &key), &live, "live").await.unwrap();
-    pair(&code(&t, &addr, &key), &silent, "silent").await.unwrap();
+    pair(&code(&t, &addr, &key), &silent, "silent")
+        .await
+        .unwrap();
     let cl = Client::connect(&addr, &live, &key).await.unwrap();
     let s = raw(&addr, &silent, &key).await;
-    logged(&t, &format!("closed {}: idle", noise::fingerprint(&silent.public)), Duration::from_secs(3)).await;
+    logged(
+        &t,
+        &format!("closed {}: idle", noise::fingerprint(&silent.public)),
+        Duration::from_secs(3),
+    )
+    .await;
     // The live phone has been connected longer than the idle limit; its pongs kept it open.
     assert_eq!(cl.call("inbox", json!({})).await.unwrap(), json!([]));
     drop(s);
@@ -157,12 +260,26 @@ async fn two_handshakes_on_one_code_pair_one_device() {
     let c = code(&t, &addr, &key);
     let (a, b) = (Keypair::generate(), Keypair::generate());
     let (sa, sb) = tokio::join!(
-        async { noise::connect_pair(ws::dial(&addr).await.unwrap(), &a, &c).await.unwrap() },
-        async { noise::connect_pair(ws::dial(&addr).await.unwrap(), &b, &c).await.unwrap() },
+        async {
+            noise::connect_pair(ws::dial(&addr).await.unwrap(), &a, &c)
+                .await
+                .unwrap()
+        },
+        async {
+            noise::connect_pair(ws::dial(&addr).await.unwrap(), &b, &c)
+                .await
+                .unwrap()
+        },
     );
     async fn finish(mut s: Secure<WsLink<MaybeTlsStream<TcpStream>>>, name: &str) -> bool {
-        let req = Msg::Pair { pair: PairRequest { device_name: name.into() } };
-        s.send(&Frame::Json(serde_json::to_value(req).unwrap())).await.unwrap();
+        let req = Msg::Pair {
+            pair: PairRequest {
+                device_name: name.into(),
+            },
+        };
+        s.send(&Frame::Json(serde_json::to_value(req).unwrap()))
+            .await
+            .unwrap();
         match s.recv().await {
             Ok(Some(Frame::Json(v))) => matches!(serde_json::from_value(v), Ok(Msg::Paired { .. })),
             _ => false,
@@ -177,24 +294,50 @@ async fn two_handshakes_on_one_code_pair_one_device() {
 async fn remote_comes_back_after_the_host_restarts() {
     let t = TestHost::new();
     t.fake_dat(r#"echo '{"coding":true,"reviews":true}'"#);
-    let host = Arc::new(dat_api::Host::with_bin(t.host.root.clone(), t.host.bin.clone()));
-    let s = Server::bind(host.clone(), &["127.0.0.1:0".to_string()]).await.unwrap();
+    let host = Arc::new(dat_api::Host::with_bin(
+        t.host.root.clone(),
+        t.host.bin.clone(),
+    ));
+    let s = Server::bind(host.clone(), &["127.0.0.1:0".to_string()])
+        .await
+        .unwrap();
     let (addr, key) = (s.local_addrs()[0].to_string(), s.public_key());
     let phone = Keypair::generate();
     let run = tokio::spawn(s.run());
     pair(&code(&t, &addr, &key), &phone, "pixel").await.unwrap();
     let r = dat_remote::remote::Remote::start(addr.clone(), phone, key);
     let mut st = r.status();
-    tokio::time::timeout(Duration::from_secs(5), st.wait_for(|s| *s == dat_remote::remote::Status::Connected)).await.unwrap().unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        st.wait_for(|s| *s == dat_remote::remote::Status::Connected),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(r.call("inbox", json!({})).await.unwrap(), json!([]));
     run.abort();
     let _ = run.await;
-    tokio::time::timeout(Duration::from_secs(5), st.wait_for(|s| *s != dat_remote::remote::Status::Connected)).await.unwrap().unwrap();
-    assert_eq!(r.call("inbox", json!({})).await.unwrap_err(), "disconnected");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        st.wait_for(|s| *s != dat_remote::remote::Status::Connected),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        r.call("inbox", json!({})).await.unwrap_err(),
+        "disconnected"
+    );
     let s = Server::bind(host, &[addr.clone()]).await.unwrap();
     tokio::spawn(s.run());
     r.kick();
-    tokio::time::timeout(Duration::from_secs(10), st.wait_for(|s| *s == dat_remote::remote::Status::Connected)).await.unwrap().unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        st.wait_for(|s| *s == dat_remote::remote::Status::Connected),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(r.call("inbox", json!({})).await.unwrap(), json!([]));
     r.stop();
 }
@@ -204,11 +347,20 @@ async fn an_unpaired_phone_is_refused_with_an_explicit_close() {
     use dat_remote::remote::{Remote, Status};
     let t = TestHost::new();
     let (addr, key) = start(&t).await;
-    let err = Client::connect(&addr, &Keypair::generate(), &key).await.err().unwrap();
+    let err = Client::connect(&addr, &Keypair::generate(), &key)
+        .await
+        .err()
+        .unwrap();
     assert!(format!("{err:#}").contains("unknown device"), "{err:#}");
     let r = Remote::start(addr, Keypair::generate(), key);
     let mut st = r.status();
-    tokio::time::timeout(Duration::from_secs(5), st.wait_for(|s| *s == Status::Refused("unknown device".into()))).await.unwrap().unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        st.wait_for(|s| *s == Status::Refused("unknown device".into())),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     r.stop();
 }
 
@@ -225,9 +377,19 @@ async fn a_host_that_hangs_up_is_reconnecting_not_refused() {
     });
     let r = Remote::start(addr, Keypair::generate(), vec![7; 32]);
     let mut st = r.status();
-    tokio::time::timeout(Duration::from_secs(5), st.wait_for(|s| matches!(s, Status::Reconnecting { .. }))).await.unwrap().unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        st.wait_for(|s| matches!(s, Status::Reconnecting { .. })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(matches!(*st.borrow(), Status::Reconnecting { .. }), "{:?}", *st.borrow());
+    assert!(
+        matches!(*st.borrow(), Status::Reconnecting { .. }),
+        "{:?}",
+        *st.borrow()
+    );
     r.stop();
 }
 
@@ -255,20 +417,43 @@ async fn a_kick_at_the_moment_of_the_drop_is_not_lost() {
     let fw = Forwarder::start(addr).await;
     let front = fw.addr.clone();
     let long = Duration::from_secs(30);
-    let r = Arc::new(Remote::start_with(front, phone, key, Backoff { first: long, max: long }, Default::default()));
+    let r = Arc::new(Remote::start_with(
+        front,
+        phone,
+        key,
+        Backoff {
+            first: long,
+            max: long,
+        },
+        Default::default(),
+    ));
     let mut st = r.status();
-    tokio::time::timeout(Duration::from_secs(5), st.wait_for(|s| *s == Status::Connected)).await.unwrap().unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        st.wait_for(|s| *s == Status::Connected),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     // Kick the instant the status flips to Reconnecting.
     let kicker = tokio::spawn({
         let (r, mut st) = (r.clone(), r.status());
         async move {
-            st.wait_for(|s| matches!(s, Status::Reconnecting { .. })).await.unwrap();
+            st.wait_for(|s| matches!(s, Status::Reconnecting { .. }))
+                .await
+                .unwrap();
             r.kick();
         }
     });
     fw.cut();
     kicker.await.unwrap();
-    tokio::time::timeout(Duration::from_secs(1), st.wait_for(|s| *s == Status::Connected)).await.unwrap().unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        st.wait_for(|s| *s == Status::Connected),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     r.stop();
 }
 
@@ -276,7 +461,8 @@ async fn a_kick_at_the_moment_of_the_drop_is_not_lost() {
 /// (swallow every byte both ways, never close). New connections always pass.
 struct Forwarder {
     addr: String,
-    conns: Arc<std::sync::Mutex<Vec<(tokio::task::AbortHandle, Arc<std::sync::atomic::AtomicBool>)>>>,
+    conns:
+        Arc<std::sync::Mutex<Vec<(tokio::task::AbortHandle, Arc<std::sync::atomic::AtomicBool>)>>>,
 }
 
 impl Forwarder {
@@ -296,17 +482,27 @@ impl Forwarder {
                     let h = tokio::spawn({
                         let hole = hole.clone();
                         async move {
-                            let Ok(b) = TcpStream::connect(to).await else { return };
-                            let ((ar, aw), (br, bw)) = (a.into_split(), b.into_split());
-                            let pump = |mut r: tokio::net::tcp::OwnedReadHalf, mut w: tokio::net::tcp::OwnedWriteHalf, hole: Arc<AtomicBool>| async move {
-                                let mut buf = vec![0u8; 1 << 16];
-                                loop {
-                                    let n = match r.read(&mut buf).await { Ok(0) | Err(_) => return, Ok(n) => n };
-                                    if !hole.load(Ordering::SeqCst) && w.write_all(&buf[..n]).await.is_err() {
-                                        return;
-                                    }
-                                }
+                            let Ok(b) = TcpStream::connect(to).await else {
+                                return;
                             };
+                            let ((ar, aw), (br, bw)) = (a.into_split(), b.into_split());
+                            let pump =
+                                |mut r: tokio::net::tcp::OwnedReadHalf,
+                                 mut w: tokio::net::tcp::OwnedWriteHalf,
+                                 hole: Arc<AtomicBool>| async move {
+                                    let mut buf = vec![0u8; 1 << 16];
+                                    loop {
+                                        let n = match r.read(&mut buf).await {
+                                            Ok(0) | Err(_) => return,
+                                            Ok(n) => n,
+                                        };
+                                        if !hole.load(Ordering::SeqCst)
+                                            && w.write_all(&buf[..n]).await.is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                };
                             let _ = tokio::join!(pump(ar, bw, hole.clone()), pump(br, aw, hole));
                         }
                     });
@@ -338,21 +534,59 @@ async fn a_blackholed_link_is_noticed_by_the_phone() {
     use dat_remote::remote::{Backoff, Remote, Status};
     let t = TestHost::new();
     // The host pings often, so a healthy link is never idle for 1 s.
-    let (addr, key) = start_with(&t, |s| s.keepalive(Duration::from_millis(200), Duration::from_secs(90))).await;
+    let (addr, key) = start_with(&t, |s| {
+        s.keepalive(Duration::from_millis(200), Duration::from_secs(90))
+    })
+    .await;
     let phone = Keypair::generate();
     pair(&code(&t, &addr, &key), &phone, "pixel").await.unwrap();
     let fw = Forwarder::start(addr).await;
     let long = Duration::from_secs(30);
-    let opts = ClientOptions { idle: Duration::from_secs(1), ..Default::default() };
-    let r = Arc::new(Remote::start_with(fw.addr.clone(), phone, key, Backoff { first: long, max: long }, opts));
+    let opts = ClientOptions {
+        idle: Duration::from_secs(1),
+        ..Default::default()
+    };
+    let r = Arc::new(Remote::start_with(
+        fw.addr.clone(),
+        phone,
+        key,
+        Backoff {
+            first: long,
+            max: long,
+        },
+        opts,
+    ));
     let mut st = r.status();
-    tokio::time::timeout(Duration::from_secs(5), st.wait_for(|s| *s == Status::Connected)).await.unwrap().unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        st.wait_for(|s| *s == Status::Connected),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert_eq!(*st.borrow(), Status::Connected, "a healthy link stays up past the idle limit");
+    assert_eq!(
+        *st.borrow(),
+        Status::Connected,
+        "a healthy link stays up past the idle limit"
+    );
     fw.blackhole();
-    let call = tokio::spawn({ let r = r.clone(); async move { r.call("inbox", json!({})).await } });
-    tokio::time::timeout(Duration::from_secs(3), st.wait_for(|s| *s != Status::Connected)).await.expect("left Connected").unwrap();
-    let e = tokio::time::timeout(Duration::from_secs(3), call).await.expect("the call ended").unwrap().unwrap_err();
+    let call = tokio::spawn({
+        let r = r.clone();
+        async move { r.call("inbox", json!({})).await }
+    });
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        st.wait_for(|s| *s != Status::Connected),
+    )
+    .await
+    .expect("left Connected")
+    .unwrap();
+    let e = tokio::time::timeout(Duration::from_secs(3), call)
+        .await
+        .expect("the call ended")
+        .unwrap()
+        .unwrap_err();
     assert!(e == "disconnected" || e == "call timed out", "{e}");
     r.stop();
 }
@@ -367,22 +601,55 @@ async fn a_kick_probes_a_blackholed_link_and_reconnects() {
     pair(&code(&t, &addr, &key), &phone, "pixel").await.unwrap();
     let fw = Forwarder::start(addr).await;
     let long = Duration::from_secs(30);
-    let opts = ClientOptions { call_timeout: Duration::from_millis(500), ..Default::default() };
-    let r = Remote::start_with(fw.addr.clone(), phone, key, Backoff { first: long, max: long }, opts);
+    let opts = ClientOptions {
+        call_timeout: Duration::from_millis(500),
+        ..Default::default()
+    };
+    let r = Remote::start_with(
+        fw.addr.clone(),
+        phone,
+        key,
+        Backoff {
+            first: long,
+            max: long,
+        },
+        opts,
+    );
     let mut st = r.status();
-    tokio::time::timeout(Duration::from_secs(5), st.wait_for(|s| *s == Status::Connected)).await.unwrap().unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        st.wait_for(|s| *s == Status::Connected),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     // A kick on a live link keeps it.
     r.kick();
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(*st.borrow(), Status::Connected);
     assert_eq!(r.call("inbox", json!({})).await.unwrap(), json!([]));
     fw.blackhole();
-    let e = tokio::time::timeout(Duration::from_secs(2), r.call("inbox", json!({}))).await.expect("no hang").unwrap_err();
+    let e = tokio::time::timeout(Duration::from_secs(2), r.call("inbox", json!({})))
+        .await
+        .expect("no hang")
+        .unwrap_err();
     assert_eq!(e, "call timed out");
     // New connections through the forwarder pass again; only the probe can notice the old one is dead.
     r.kick();
-    tokio::time::timeout(Duration::from_secs(5), st.wait_for(|s| *s != Status::Connected)).await.expect("probe failed the link").unwrap();
-    tokio::time::timeout(Duration::from_secs(3), st.wait_for(|s| *s == Status::Connected)).await.expect("reconnected at once").unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        st.wait_for(|s| *s != Status::Connected),
+    )
+    .await
+    .expect("probe failed the link")
+    .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        st.wait_for(|s| *s == Status::Connected),
+    )
+    .await
+    .expect("reconnected at once")
+    .unwrap();
     assert_eq!(r.call("inbox", json!({})).await.unwrap(), json!([]));
     r.stop();
 }
@@ -401,10 +668,15 @@ async fn idle_handshakes_from_one_address_cannot_lock_out_the_phone() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     let mut ninth = TcpStream::connect(&addr).await.unwrap();
     let mut b = [0u8; 1];
-    let r = tokio::time::timeout(Duration::from_secs(1), ninth.read(&mut b)).await.expect("the 9th is closed at once");
+    let r = tokio::time::timeout(Duration::from_secs(1), ninth.read(&mut b))
+        .await
+        .expect("the 9th is closed at once");
     assert!(matches!(r, Ok(0) | Err(_)), "{r:?}");
     drop(idle);
-    let cl = tokio::time::timeout(Duration::from_secs(2), Client::connect(&addr, &phone, &key)).await.expect("connects in time").unwrap();
+    let cl = tokio::time::timeout(Duration::from_secs(2), Client::connect(&addr, &phone, &key))
+        .await
+        .expect("connects in time")
+        .unwrap();
     assert_eq!(cl.call("inbox", json!({})).await.unwrap(), json!([]));
 }
 
@@ -412,11 +684,19 @@ async fn idle_handshakes_from_one_address_cannot_lock_out_the_phone() {
 async fn the_host_names_the_phone_and_says_so() {
     let t = TestHost::new();
     let (addr, key) = start(&t).await;
-    let first = pair(&code(&t, &addr, &key), &Keypair::generate(), "Mášův Pixel").await.unwrap();
+    let first = pair(&code(&t, &addr, &key), &Keypair::generate(), "Mášův Pixel")
+        .await
+        .unwrap();
     assert_eq!(first.device_name, "Masuv Pixel");
-    let second = pair(&code(&t, &addr, &key), &Keypair::generate(), "Mášův Pixel").await.unwrap();
+    let second = pair(&code(&t, &addr, &key), &Keypair::generate(), "Mášův Pixel")
+        .await
+        .unwrap();
     assert_eq!(second.device_name, "Masuv Pixel 2");
-    let names: Vec<_> = store::devices(&remote_dir(&t.host.root)).unwrap().into_iter().map(|d| d.name).collect();
+    let names: Vec<_> = store::devices(&remote_dir(&t.host.root))
+        .unwrap()
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
     assert_eq!(names, ["Masuv Pixel", "Masuv Pixel 2"]);
 }
 
@@ -441,13 +721,22 @@ async fn a_replayed_handshake_is_refused() {
     let phone = Keypair::generate();
     pair(&code(&t, &addr, &key), &phone, "pixel").await.unwrap();
     let sent = Arc::new(std::sync::Mutex::new(vec![]));
-    let first = noise::connect_ik(Tap(ws::dial(&addr).await.unwrap(), sent.clone()), &phone, &key).await.unwrap();
+    let first = noise::connect_ik(
+        Tap(ws::dial(&addr).await.unwrap(), sent.clone()),
+        &phone,
+        &key,
+    )
+    .await
+    .unwrap();
     drop(first);
     let msg1 = sent.lock().unwrap()[0].clone();
     let mut replay = ws::dial(&addr).await.unwrap();
     replay.send(msg1).await.unwrap();
     let e = replay.recv().await.unwrap_err();
-    assert_eq!(e.downcast_ref::<ws::Refused>().map(|r| r.0.as_str()), Some("replayed handshake"));
+    assert_eq!(
+        e.downcast_ref::<ws::Refused>().map(|r| r.0.as_str()),
+        Some("replayed handshake")
+    );
     logged(&t, "replayed handshake", Duration::from_secs(2)).await;
     let dev = &store::devices(&remote_dir(&t.host.root)).unwrap()[0];
     assert!(dev.last_hs.is_some(), "the stamp is persisted");
@@ -465,10 +754,20 @@ async fn a_replayed_handshake_shows_as_refused() {
     pair(&code(&t, &addr, &key), &phone, "pixel").await.unwrap();
     // A stamp far in the future: the phone's own later handshakes look like replays.
     let future = dat_remote::noise::stamp_now().map(|_| 0xff);
-    drop(noise::connect_ik_at(ws::dial(&addr).await.unwrap(), &phone, &key, future).await.unwrap());
+    drop(
+        noise::connect_ik_at(ws::dial(&addr).await.unwrap(), &phone, &key, future)
+            .await
+            .unwrap(),
+    );
     let r = Remote::start(addr, phone, key);
     let mut st = r.status();
-    tokio::time::timeout(Duration::from_secs(5), st.wait_for(|s| *s == Status::Refused("replayed handshake".into()))).await.unwrap().unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        st.wait_for(|s| *s == Status::Refused("replayed handshake".into())),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     r.stop();
 }
 
@@ -480,8 +779,18 @@ async fn a_newer_connection_from_the_same_phone_replaces_the_old() {
     pair(&code(&t, &addr, &key), &phone, "pixel").await.unwrap();
     let old = Client::connect(&addr, &phone, &key).await.unwrap();
     let new = Client::connect(&addr, &phone, &key).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(3), old.closed()).await.expect("the old connection is closed");
-    logged(&t, &format!("closed {}: replaced by a newer connection", noise::fingerprint(&phone.public)), Duration::from_secs(2)).await;
+    tokio::time::timeout(Duration::from_secs(3), old.closed())
+        .await
+        .expect("the old connection is closed");
+    logged(
+        &t,
+        &format!(
+            "closed {}: replaced by a newer connection",
+            noise::fingerprint(&phone.public)
+        ),
+        Duration::from_secs(2),
+    )
+    .await;
     assert_eq!(new.call("inbox", json!({})).await.unwrap(), json!([]));
 }
 
@@ -493,10 +802,19 @@ async fn an_app_speaking_another_version_is_told_to_update() {
     let (addr, key) = start(&t).await;
     let phone = Keypair::generate();
     pair(&code(&t, &addr, &key), &phone, "pixel").await.unwrap();
-    let opts = ClientOptions { path: "/v2".into(), ..Default::default() };
+    let opts = ClientOptions {
+        path: "/v2".into(),
+        ..Default::default()
+    };
     let r = Remote::start_with(addr, phone, key, Backoff::default(), opts);
     let mut st = r.status();
-    tokio::time::timeout(Duration::from_secs(5), st.wait_for(|s| *s == Status::Incompatible("update the app".into()))).await.unwrap().unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        st.wait_for(|s| *s == Status::Incompatible("update the app".into())),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     r.stop();
 }
 
@@ -507,16 +825,26 @@ async fn an_unknown_message_is_skipped_not_fatal() {
     let phone = Keypair::generate();
     pair(&code(&t, &addr, &key), &phone, "pixel").await.unwrap();
     let mut s = raw(&addr, &phone, &key).await;
-    s.send(&Frame::Json(json!({"from_a_newer_app": 1}))).await.unwrap();
-    s.send(&Frame::Json(json!({"id": 1, "call": "inbox", "args": {}}))).await.unwrap();
-    let reply = tokio::time::timeout(Duration::from_secs(5), s.recv()).await.unwrap().unwrap();
+    s.send(&Frame::Json(json!({"from_a_newer_app": 1})))
+        .await
+        .unwrap();
+    s.send(&Frame::Json(json!({"id": 1, "call": "inbox", "args": {}})))
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(5), s.recv())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(reply, Some(Frame::Json(json!({"id": 1, "ok": []}))));
     logged(&t, "skipped a message from", Duration::from_secs(2)).await;
 }
 
 fn local_host(t: &TestHost) -> Arc<dat_api::Host> {
     t.fake_dat(r#"echo '{"coding":true,"reviews":true}'"#);
-    Arc::new(dat_api::Host::with_bin(t.host.root.clone(), t.host.bin.clone()))
+    Arc::new(dat_api::Host::with_bin(
+        t.host.root.clone(),
+        t.host.bin.clone(),
+    ))
 }
 
 #[tokio::test]
@@ -524,7 +852,12 @@ async fn the_local_socket_serves_the_desktop_without_a_key() {
     use std::os::unix::fs::PermissionsExt;
     let t = TestHost::new();
     let sock = remote_dir(&t.host.root).join("local.sock");
-    let s = Server::bind(local_host(&t), &[]).await.unwrap().poll_every(Duration::from_millis(100)).local_socket(&sock).unwrap();
+    let s = Server::bind(local_host(&t), &[])
+        .await
+        .unwrap()
+        .poll_every(Duration::from_millis(100))
+        .local_socket(&sock)
+        .unwrap();
     let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&sock), 0o600);
     assert_eq!(mode(sock.parent().unwrap()), 0o700);
@@ -532,15 +865,28 @@ async fn the_local_socket_serves_the_desktop_without_a_key() {
     let cl = Client::connect_local(&sock).await.unwrap();
     let mut events = cl.events();
     assert_eq!(cl.call("inbox", json!({})).await.unwrap(), json!([]));
-    assert_eq!(cl.call("settings", json!({})).await.unwrap_err(), "not allowed remotely");
+    assert_eq!(
+        cl.call("settings", json!({})).await.unwrap_err(),
+        "not allowed remotely"
+    );
     t.sql(r#"INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('T-1', 'NEEDS_INFO', 1, 1, '{}');
              INSERT INTO inbox (id, team_id, kind, title, body_json, state, created_at) VALUES ('q1', 'T-1', 'needs_info', 'Q', '{}', 'open', 1)"#);
     let (name, payload) = loop {
-        let e = tokio::time::timeout(Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
-        if e.1 == json!(1) { break e; }
+        let e = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if e.1 == json!(1) {
+            break e;
+        }
     };
     assert_eq!((name.as_str(), payload), ("inbox-changed", json!(1)));
-    assert!(store::devices(&remote_dir(&t.host.root)).unwrap().is_empty(), "no device record for the desktop");
+    assert!(
+        store::devices(&remote_dir(&t.host.root))
+            .unwrap()
+            .is_empty(),
+        "no device record for the desktop"
+    );
 }
 
 #[tokio::test]
@@ -548,13 +894,27 @@ async fn a_second_bind_replaces_the_stale_socket() {
     let t = TestHost::new();
     let host = local_host(&t);
     let sock = remote_dir(&t.host.root).join("local.sock");
-    let first = tokio::spawn(Server::bind(host.clone(), &[]).await.unwrap().local_socket(&sock).unwrap().run());
+    let first = tokio::spawn(
+        Server::bind(host.clone(), &[])
+            .await
+            .unwrap()
+            .local_socket(&sock)
+            .unwrap()
+            .run(),
+    );
     Client::connect_local(&sock).await.unwrap();
     first.abort();
     let _ = first.await;
     assert!(sock.exists(), "the stale socket is left behind");
     assert!(Client::connect_local(&sock).await.is_err());
-    tokio::spawn(Server::bind(host, &[]).await.unwrap().local_socket(&sock).unwrap().run());
+    tokio::spawn(
+        Server::bind(host, &[])
+            .await
+            .unwrap()
+            .local_socket(&sock)
+            .unwrap()
+            .run(),
+    );
     let cl = Client::connect_local(&sock).await.unwrap();
     assert_eq!(cl.call("inbox", json!({})).await.unwrap(), json!([]));
 }
@@ -564,17 +924,36 @@ async fn a_local_client_that_stops_reading_is_dropped_within_the_write_timeout()
     use dat_remote::frames::{FrameIo, Plain};
     let t = TestHost::new();
     let sock = remote_dir(&t.host.root).join("local.sock");
-    let s = Server::bind(local_host(&t), &[]).await.unwrap().write_timeout(Duration::from_millis(300)).local_socket(&sock).unwrap();
+    let s = Server::bind(local_host(&t), &[])
+        .await
+        .unwrap()
+        .write_timeout(Duration::from_millis(300))
+        .local_socket(&sock)
+        .unwrap();
     tokio::spawn(s.run());
-    let cache = t.host.root.join("data/cache").join(t.host.active_profile()).join("tickets.json");
+    let cache = t
+        .host
+        .root
+        .join("data/cache")
+        .join(t.host.active_profile())
+        .join("tickets.json");
     std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
     std::fs::write(&cache, json!({"x": "y".repeat(1 << 20)}).to_string()).unwrap();
     let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
     let mut s = Plain::new(dat_remote::local::UnixLink::new(stream));
     // 32 MiB of answers this client never reads.
     for id in 0..32 {
-        s.send(&Frame::Json(json!({"id": id, "call": "cached", "args": {"name": "tickets"}}))).await.unwrap();
+        s.send(&Frame::Json(
+            json!({"id": id, "call": "cached", "args": {"name": "tickets"}}),
+        ))
+        .await
+        .unwrap();
     }
-    logged(&t, "closed local: peer stopped reading", Duration::from_secs(3)).await;
+    logged(
+        &t,
+        "closed local: peer stopped reading",
+        Duration::from_secs(3),
+    )
+    .await;
     drop(s);
 }

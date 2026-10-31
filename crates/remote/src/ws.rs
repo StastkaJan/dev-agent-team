@@ -31,12 +31,17 @@ impl std::error::Error for Refused {}
 
 /// Caps for both sides: one Noise message plus the handshake mode byte.
 pub fn config() -> WebSocketConfig {
-    WebSocketConfig::default().max_message_size(Some(MAX_NOISE + 1)).max_frame_size(Some(MAX_NOISE + 1))
+    WebSocketConfig::default()
+        .max_message_size(Some(MAX_NOISE + 1))
+        .max_frame_size(Some(MAX_NOISE + 1))
 }
 
 impl<S> WsLink<S> {
     pub fn new(inner: tokio_tungstenite::WebSocketStream<S>) -> WsLink<S> {
-        WsLink { inner, heard: Instant::now() }
+        WsLink {
+            inner,
+            heard: Instant::now(),
+        }
     }
 }
 
@@ -59,8 +64,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Link for WsLink<S> {
 
     /// A Close frame with the refusal code, bounded in time.
     async fn refuse(&mut self, reason: &str) {
-        let frame = CloseFrame { code: CloseCode::Library(CLOSE_UNKNOWN_DEVICE), reason: reason.to_string().into() };
-        let _ = tokio::time::timeout(Duration::from_secs(2), self.inner.send(Message::Close(Some(frame)))).await;
+        let frame = CloseFrame {
+            code: CloseCode::Library(CLOSE_UNKNOWN_DEVICE),
+            reason: reason.to_string().into(),
+        };
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            self.inner.send(Message::Close(Some(frame))),
+        )
+        .await;
     }
 
     /// Binary only; Ping/Pong are activity, not data; Close or end of stream → None.
@@ -71,8 +83,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Link for WsLink<S> {
                 self.heard = Instant::now();
             }
             match next {
-                Some(Ok(Message::Close(Some(f)))) if f.code == CloseCode::Library(CLOSE_UNKNOWN_DEVICE) => {
-                    let reason = if f.reason.is_empty() { "unknown device".to_string() } else { f.reason.to_string() };
+                Some(Ok(Message::Close(Some(f))))
+                    if f.code == CloseCode::Library(CLOSE_UNKNOWN_DEVICE) =>
+                {
+                    let reason = if f.reason.is_empty() {
+                        "unknown device".to_string()
+                    } else {
+                        f.reason.to_string()
+                    };
                     return Err(Refused(reason).into());
                 }
                 None | Some(Ok(Message::Close(_))) => return Ok(None),
@@ -87,12 +105,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Link for WsLink<S> {
 }
 
 /// ws://<addr>/v1 as a client.
-pub async fn dial(addr: &str) -> Result<WsLink<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>> {
+pub async fn dial(
+    addr: &str,
+) -> Result<WsLink<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>> {
     dial_path(addr, crate::PROTOCOL_PATH).await
 }
 
 /// ws://<addr><path> as a client.
-pub async fn dial_path(addr: &str, path: &str) -> Result<WsLink<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>> {
+pub async fn dial_path(
+    addr: &str,
+    path: &str,
+) -> Result<WsLink<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>> {
     let url = format!("ws://{addr}{path}");
     let (ws, _) = tokio_tungstenite::connect_async_with_config(url, Some(config()), true).await?;
     Ok(WsLink::new(ws))
@@ -102,10 +125,19 @@ pub async fn dial_path(addr: &str, path: &str) -> Result<WsLink<tokio_tungstenit
 mod tests {
     use super::*;
 
-    async fn pipe() -> (WsLink<tokio::io::DuplexStream>, WsLink<tokio::io::DuplexStream>) {
+    async fn pipe() -> (
+        WsLink<tokio::io::DuplexStream>,
+        WsLink<tokio::io::DuplexStream>,
+    ) {
         let (a, b) = tokio::io::duplex(1 << 20);
-        let srv = tokio::spawn(async move { tokio_tungstenite::accept_async_with_config(b, Some(config())).await.unwrap() });
-        let (ws, _) = tokio_tungstenite::client_async_with_config("ws://x/v1", a, Some(config())).await.unwrap();
+        let srv = tokio::spawn(async move {
+            tokio_tungstenite::accept_async_with_config(b, Some(config()))
+                .await
+                .unwrap()
+        });
+        let (ws, _) = tokio_tungstenite::client_async_with_config("ws://x/v1", a, Some(config()))
+            .await
+            .unwrap();
         (WsLink::new(ws), WsLink::new(srv.await.unwrap()))
     }
 
