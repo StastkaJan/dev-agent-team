@@ -148,13 +148,21 @@ impl Host {
         Ok(file)
     }
 
-    /// `local://<repo>/pr/<id>` → the sandbox PR's review page.
+    /// `local://<repo>/pr/<id>` → the sandbox PR's review page, never outside data/local/prs.
     pub fn local_pr_page(&self, url: &str) -> Result<PathBuf, String> {
         let rest = url.strip_prefix("local://").ok_or_else(|| format!("can't open {url}"))?;
-        let (repo, id) = rest.split_once("/pr/").ok_or_else(|| format!("unexpected local url {url}"))?;
-        let page = self.root.join("data/local/prs").join(repo).join(format!("{id}.html"));
-        if !page.exists() {
-            return Err(format!("no review page for {url} (created when the PR is opened or updated)"));
+        let bad = || format!("unexpected local url {url}");
+        let (repo, id) = rest.split_once("/pr/").ok_or_else(bad)?;
+        let repo_ok = !matches!(repo, "" | "." | "..") && repo.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'));
+        if !repo_ok || id.is_empty() || !id.bytes().all(|c| c.is_ascii_digit()) {
+            return Err(bad());
+        }
+        let missing = || format!("no review page for {url} (created when the PR is opened or updated)");
+        let prs = self.root.join("data/local/prs");
+        let page = prs.join(repo).join(format!("{id}.html")).canonicalize().map_err(|_| missing())?;
+        // A symlink can still lead out: the resolved page must sit under the resolved PR dir.
+        if !page.starts_with(prs.canonicalize().map_err(|_| missing())?) {
+            return Err(missing());
         }
         Ok(page)
     }
@@ -346,8 +354,30 @@ mod tests {
         let page = t.dir.path().join("data/local/prs/app/3.html");
         std::fs::create_dir_all(page.parent().unwrap()).unwrap();
         std::fs::write(&page, "").unwrap();
-        assert_eq!(t.host.local_pr_page("local://app/pr/3").unwrap(), page);
+        assert_eq!(t.host.local_pr_page("local://app/pr/3").unwrap(), page.canonicalize().unwrap());
         assert!(t.host.local_pr_page("local://app/pr/4").unwrap_err().starts_with("no review page"));
         assert!(t.host.local_pr_page("ftp://x").unwrap_err().starts_with("can't open"));
+    }
+
+    #[test]
+    fn local_pr_pages_never_leave_the_pr_dir() {
+        let t = TestHost::new();
+        let prs = t.dir.path().join("data/local/prs");
+        std::fs::create_dir_all(prs.join("app")).unwrap();
+        let outside = t.dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("1.html"), "").unwrap();
+        std::fs::write(t.dir.path().join("data/local/1.html"), "").unwrap();
+        let o = outside.display();
+        for url in [format!("local://{o}/pr/1"), "local://../pr/1".into(), "local://./pr/1".into(), "local://a/b/pr/1".into(),
+                    format!("local://app/pr/{o}/1"), "local://app/pr/x1".into(), "local://app/pr/".into(), "local:///pr/1".into()] {
+            assert_eq!(t.host.local_pr_page(&url).unwrap_err(), format!("unexpected local url {url}"));
+        }
+        // Symlinks out of the PR dir, for the repo dir or the page itself, count as missing.
+        std::os::unix::fs::symlink(&outside, prs.join("evil")).unwrap();
+        std::os::unix::fs::symlink(outside.join("1.html"), prs.join("app/2.html")).unwrap();
+        for url in ["local://evil/pr/1", "local://app/pr/2"] {
+            assert!(t.host.local_pr_page(url).unwrap_err().starts_with("no review page"), "{url}");
+        }
     }
 }
