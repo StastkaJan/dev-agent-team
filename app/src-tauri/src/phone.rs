@@ -56,8 +56,8 @@ async fn remote_pair(
 }
 
 #[tauri::command]
-fn remote_forget(backend: State<'_, AppBackend>) -> Result<(), String> {
-    core(&backend).forget()
+async fn remote_forget(backend: State<'_, AppBackend>) -> Result<(), String> {
+    core(&backend).forget().await
 }
 
 /// "N item(s) waiting for you", asking for the permission first if it isn't settled. The

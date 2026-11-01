@@ -95,14 +95,14 @@ async fn forgetting_unpairs_but_keeps_the_key() {
     let core = PhoneCore::open(dir.path()).unwrap();
     core.pair(&code_with(&t, &addr, &key, 600), "pixel").await.unwrap();
     state(&core, "connected").await;
-    core.forget().unwrap();
+    core.forget().await.unwrap();
     assert_eq!(core.status().borrow().state, "unpaired");
     assert!(!dir.path().join("host.json").exists());
     assert!(dir.path().join("phone.key").exists());
     assert_eq!(core.call("inbox", json!({})).await.unwrap_err(), "not paired");
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(core.status().borrow().state, "unpaired", "a late status of the old link must not show");
-    core.forget().unwrap();
+    core.forget().await.unwrap();
 }
 
 #[tokio::test]
@@ -135,7 +135,12 @@ async fn a_revoked_phone_is_refused() {
 
 #[tokio::test]
 async fn unreadable_saved_state_starts_unpaired() {
-    for body in ["not json", r#"{"addr":"127.0.0.1:1","host_pubkey":"!!","host_name":"h","device_name":"d"}"#] {
+    for body in [
+        "not json",
+        r#"{"addr":"127.0.0.1:1","host_pubkey":"!!","host_name":"h","device_name":"d"}"#,
+        // Good base64, but 16 bytes: not a host key.
+        r#"{"addr":"127.0.0.1:1","host_pubkey":"AAAAAAAAAAAAAAAAAAAAAA==","host_name":"h","device_name":"d"}"#,
+    ] {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("host.json"), body).unwrap();
         let core = PhoneCore::open(dir.path()).unwrap();
@@ -175,7 +180,7 @@ async fn pairing_again_does_not_duplicate_host_events() {
     let core = PhoneCore::open(dir.path()).unwrap();
     core.pair(&code_with(&t, &addr, &key, 600), "pixel").await.unwrap();
     state(&core, "connected").await;
-    core.forget().unwrap();
+    core.forget().await.unwrap();
     core.pair(&code_with(&t, &addr, &key, 600), "pixel2").await.unwrap();
     state(&core, "connected").await;
     let mut ev = core.subscribe_events();
@@ -194,4 +199,57 @@ async fn pairing_again_does_not_duplicate_host_events() {
     })
     .await;
     assert_eq!(hits, 1);
+}
+
+#[tokio::test]
+async fn an_unreadable_phone_key_is_replaced_and_the_phone_starts_unpaired() {
+    let t = TestHost::new();
+    let (addr, key) = start(&t).await;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let core = PhoneCore::open(dir.path()).unwrap();
+        core.pair(&code_with(&t, &addr, &key, 600), "pixel").await.unwrap();
+        state(&core, "connected").await;
+    }
+    let host = std::fs::read(dir.path().join("host.json")).unwrap();
+    std::fs::write(dir.path().join("phone.key"), "garbage").unwrap();
+    let core = PhoneCore::open(dir.path()).unwrap();
+    let st = core.status().borrow().clone();
+    assert_eq!(st.state, "unpaired");
+    assert_eq!(st.detail.as_deref(), Some("this phone's key was unreadable; pair again"));
+    assert_eq!(std::fs::read_to_string(dir.path().join("phone.key.bad")).unwrap(), "garbage");
+    // The saved host belongs to the old key: moved aside, not used.
+    assert!(!dir.path().join("host.json").exists());
+    assert_eq!(std::fs::read(dir.path().join("host.json.bad")).unwrap(), host);
+    assert_eq!(core.call("inbox", json!({})).await.unwrap_err(), "not paired");
+    let fresh = dat_remote::noise::Keypair::load_or_create(&dir.path().join("phone.key")).unwrap();
+    assert_eq!(fresh.public.len(), 32);
+    // The new key pairs again, and is kept across launches.
+    core.pair(&code_with(&t, &addr, &key, 600), "pixel2").await.unwrap();
+    state(&core, "connected").await;
+    drop(core);
+    let core = PhoneCore::open(dir.path()).unwrap();
+    state(&core, "connected").await;
+}
+
+#[tokio::test]
+async fn a_forget_during_a_pair_wins() {
+    let t = TestHost::new();
+    let (addr, key) = start(&t).await;
+    let dir = tempfile::tempdir().unwrap();
+    let core = PhoneCore::open(dir.path()).unwrap();
+    let code = code_with(&t, &addr, &key, 600);
+    let pairing = tokio::spawn({
+        let core = core.clone();
+        async move { core.pair(&code, "pixel").await }
+    });
+    // Current-thread runtime: one yield runs the pair up to its handshake, holding the lock.
+    tokio::task::yield_now().await;
+    core.forget().await.unwrap();
+    assert!(pairing.await.unwrap().is_ok(), "the pair itself went through");
+    assert_eq!(core.status().borrow().state, "unpaired");
+    assert!(!dir.path().join("host.json").exists());
+    assert_eq!(core.call("inbox", json!({})).await.unwrap_err(), "not paired");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(core.status().borrow().state, "unpaired");
 }

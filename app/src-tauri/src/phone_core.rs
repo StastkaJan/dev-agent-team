@@ -19,6 +19,7 @@ use tokio::sync::{broadcast, watch};
 
 const NOT_PAIRED: &str = "not paired";
 const HOST_FILE: &str = "host.json";
+const HOST_BAD: &str = "host.json.bad";
 const KEY_FILE: &str = "phone.key";
 
 /// The host this phone is paired with: what `host.json` holds.
@@ -63,7 +64,7 @@ pub struct PhoneCore {
     host: Mutex<Option<PairedHost>>,
     status: watch::Sender<PhoneStatus>,
     events: broadcast::Sender<(String, Value)>,
-    /// Serializes `pair` calls.
+    /// Serializes `pair` and `forget`, so a forget during a pair undoes it.
     pairing: tokio::sync::Mutex<()>,
     /// Bumped (under the `remote` lock) whenever the Remote is replaced or dropped, so the
     /// forwarders of an old Remote can't touch the status or the events any more.
@@ -72,10 +73,25 @@ pub struct PhoneCore {
 
 impl PhoneCore {
     /// Loads the key (created on first use) and `host.json`; starts the connection if paired.
-    /// Needs a tokio runtime when paired.
+    /// An unreadable key is set aside with the host paired to it, and the phone starts unpaired
+    /// under a new key. Needs a tokio runtime when paired.
     pub fn open(dir: &Path) -> anyhow::Result<Arc<PhoneCore>> {
         std::fs::create_dir_all(dir)?;
-        let key = Keypair::load_or_create(&dir.join(KEY_FILE))?;
+        let key_path = dir.join(KEY_FILE);
+        let (key, bad_key) = match Keypair::load_or_create(&key_path) {
+            Ok(k) => (k, false),
+            Err(_) if key_path.exists() => {
+                // Kept for diagnosis, like an unreadable host.json.
+                std::fs::rename(&key_path, dir.join("phone.key.bad"))?;
+                match std::fs::rename(dir.join(HOST_FILE), dir.join(HOST_BAD)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+                (Keypair::load_or_create(&key_path)?, true)
+            }
+            Err(e) => return Err(e),
+        };
         let mut unreadable = false;
         let host = match std::fs::read(dir.join(HOST_FILE)) {
             Ok(b) => match serde_json::from_slice::<PairedHost>(&b) {
@@ -104,9 +120,14 @@ impl PhoneCore {
                 *core.host.lock().unwrap() = None;
             }
         }
-        if unreadable {
+        if bad_key {
+            core.status.send_replace(PhoneStatus {
+                detail: Some("this phone's key was unreadable; pair again".into()),
+                ..PhoneStatus::unpaired()
+            });
+        } else if unreadable {
             // Kept for diagnosis; the app starts unpaired instead of failing.
-            let _ = std::fs::rename(dir.join(HOST_FILE), dir.join("host.json.bad"));
+            let _ = std::fs::rename(dir.join(HOST_FILE), dir.join(HOST_BAD));
             core.status.send_replace(PhoneStatus {
                 detail: Some("the saved host was unreadable; pair again".into()),
                 ..PhoneStatus::unpaired()
@@ -119,6 +140,7 @@ impl PhoneCore {
     fn connect(self: &Arc<Self>, h: &PairedHost) -> anyhow::Result<()> {
         use base64::Engine;
         let host_key = base64::engine::general_purpose::STANDARD.decode(&h.host_pubkey).context("host key")?;
+        anyhow::ensure!(host_key.len() == 32, "host key is {} bytes, not 32", host_key.len());
         let remote = Arc::new(Remote::start(h.addr.clone(), self.key.clone(), host_key));
         let (st, ev) = (remote.status(), remote.events());
         let generation = {
@@ -165,8 +187,10 @@ impl PhoneCore {
         Ok(self.status.borrow().clone())
     }
 
-    /// Unpairs: stops the connection and deletes `host.json` (the phone key stays).
-    pub fn forget(&self) -> Result<(), String> {
+    /// Unpairs: stops the connection and deletes `host.json` (the phone key stays). Waits for a
+    /// pair in flight, then undoes it.
+    pub async fn forget(&self) -> Result<(), String> {
+        let _one_at_a_time = self.pairing.lock().await;
         match std::fs::remove_file(self.dir.join(HOST_FILE)) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
