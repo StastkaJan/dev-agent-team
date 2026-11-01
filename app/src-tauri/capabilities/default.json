@@ -1,5 +1,6 @@
 {
   "identifier": "default",
+  "platforms": ["linux", "macOS", "windows"],
   "windows": ["main"],
   "permissions": ["core:default", "notification:default", "opener:default"]
 }

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { parseDiff, type DiffFile, type DiffLine } from "./diff";
-import { Link } from "./util";
+import { Link, useNarrow } from "./util";
 
 interface Review {
   diff: string;
@@ -34,11 +34,16 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
   const [error, setError] = useState<string | null>(null);
   const [comments, setComments] = useState<Comment[]>([]);
   const [draft, setDraft] = useState<Comment | null>(null);
+  /// The comment being edited, as it was: put back when the edit is dropped.
+  const [editing, setEditing] = useState<Comment | null>(null);
   const [summary, setSummary] = useState("");
   const [sent, setSent] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   /// Comment the prev/next buttons last jumped to.
   const [focus, setFocus] = useState<Comment | null>(null);
+  /// Phone: comments and the verdict live in a bottom sheet; the diff gets the whole width.
+  const narrow = useNarrow();
+  const [sheet, setSheet] = useState(false);
 
   const load = () =>
     invoke<Review>("review", { key: issueKey })
@@ -84,9 +89,50 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
     }
   };
 
+  const verdict = review.pr_review ? <>
+    {sent && <div className="ok">{sent}</div>}
+    <p className="muted small">
+      Inline comments only, no summary comment. Comments drafted by the team are prefixed when posted. Nothing is posted before you submit.
+    </p>
+    <div className="actions">
+      {!narrow && nav}
+      <button disabled={busy} onClick={() => submit("skip")}>Skip</button>
+      <button disabled={busy || comments.length === 0} onClick={() => submit("comment")}>Comment only</button>
+      <button disabled={busy} onClick={() => submit("approve")}>Approve</button>
+      <button className="primary" disabled={busy || comments.length === 0} onClick={() => submit("request_changes")}>
+        Request changes
+      </button>
+    </div>
+  </> : <>
+    {sent && <div className="ok">{sent}</div>}
+    <textarea rows={3} placeholder="Overall comment for the team…" value={summary} onChange={(e) => setSummary(e.target.value)} />
+    <div className="actions">
+      {!narrow && nav}
+      <button disabled={busy} onClick={() => submit("approve")}>Approve</button>
+      <button
+        className="primary"
+        disabled={busy || (!summary.trim() && comments.length === 0)}
+        onClick={() => submit("request_changes")}
+      >
+        Request changes
+      </button>
+    </div>
+  </>;
+
+  const restored = () => (editing ? [...comments, editing] : comments);
+  /// Whether the open draft may go: nothing typed (or an unchanged edit), or the user agrees.
+  const mayDrop = () => !draft?.text.trim() || draft.text === editing?.text || confirm("Discard the comment you're writing?");
+  const editComment = (c: Comment) => {
+    if (!mayDrop()) return;
+    setComments(restored().filter((x) => x !== c)); setEditing(c); setDraft(c);
+  };
+  const newDraft = (d: Comment) => { if (!mayDrop()) return; setComments(restored()); setEditing(null); setDraft(d); };
+  const cancelDraft = () => { setComments(restored()); setEditing(null); setDraft(null); };
+
   const addComment = () => {
     if (draft?.text.trim()) setComments([...comments, { ...draft, text: draft.text.trim() }]);
     setDraft(null);
+    setEditing(null);
   };
 
   return (
@@ -118,49 +164,83 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
           file={f}
           comments={comments.filter((c) => c.file === f.path)}
           focus={focus?.file === f.path ? focus : null}
-          draft={draft?.file === f.path ? draft : null}
-          onLine={(line) => setDraft({ file: f.path, line, text: "" })}
+          draft={!narrow && draft?.file === f.path ? draft : null}
+          narrow={narrow}
+          onLine={(line) => newDraft({ file: f.path, line, text: "" })}
           onDraft={(text) => draft && setDraft({ ...draft, text })}
           onSave={addComment}
-          onCancel={() => setDraft(null)}
+          onCancel={cancelDraft}
           onDelete={(c) => setComments(comments.filter((x) => x !== c))}
-          onEdit={(c) => { setComments(comments.filter((x) => x !== c)); setDraft(c); }}
+          onEdit={editComment}
         />
       ))}
 
-      {review.pr_review ? (
-        <section className="verdict">
-          {sent && <div className="ok">{sent}</div>}
-          <p className="muted small">
-            Inline comments only, no summary comment. Comments drafted by the team are prefixed when posted. Nothing is posted before you submit.
-          </p>
-          <div className="actions">
-            {nav}
-            <button disabled={busy} onClick={() => submit("skip")}>Skip</button>
-            <button disabled={busy || comments.length === 0} onClick={() => submit("comment")}>Comment only</button>
-            <button disabled={busy} onClick={() => submit("approve")}>Approve</button>
-            <button className="primary" disabled={busy || comments.length === 0} onClick={() => submit("request_changes")}>
-              Request changes
-            </button>
-          </div>
-        </section>
-      ) : (
-      <section className="verdict">
-        {sent && <div className="ok">{sent}</div>}
-        <textarea rows={3} placeholder="Overall comment for the team…" value={summary} onChange={(e) => setSummary(e.target.value)} />
-        <div className="actions">
-          {nav}
-          <button disabled={busy} onClick={() => submit("approve")}>Approve</button>
-          <button
-            className="primary"
-            disabled={busy || (!summary.trim() && comments.length === 0)}
-            onClick={() => submit("request_changes")}
-          >
-            Request changes
-          </button>
+      {narrow ? (
+        <div className="sheet-bar">
+          <button className="sheet-open" onClick={() => setSheet(true)}>{comments.length} comment(s) · Review ▴</button>
+          <button disabled={!ordered.length} onClick={() => step(-1)} aria-label="Previous comment">‹</button>
+          <button disabled={!ordered.length} onClick={() => step(1)} aria-label="Next comment">›</button>
         </div>
-      </section>
+      ) : <section className="verdict">{verdict}</section>}
+
+      {narrow && draft && (
+        <Sheet title={<>Comment on <code>{draft.file}{draft.line != null ? `:${draft.line}` : ""}</code></>} onClose={cancelDraft}>
+          {comments.filter((c) => c.file === draft.file && c.line === draft.line).map((c, i) => (
+            <CommentRow key={i} c={c} onEdit={() => editComment(c)}
+              onDelete={() => setComments(comments.filter((x) => x !== c))} />
+          ))}
+          <textarea autoFocus rows={4} value={draft.text} placeholder="Your comment…"
+            onChange={(e) => setDraft({ ...draft, text: e.target.value })} />
+          <div className="actions">
+            <button onClick={cancelDraft}>Cancel</button>
+            <button className="primary" disabled={!draft.text.trim()} onClick={addComment}>Add comment</button>
+          </div>
+        </Sheet>
       )}
+      {narrow && sheet && !draft && (
+        <Sheet title="Your review" onClose={() => setSheet(false)}>
+          {ordered.length === 0
+            ? <p className="muted small">No comments yet. Tap a line in the diff to comment on it.</p>
+            : ordered.map((c, i) => (
+              <CommentRow key={i} c={c} where onShow={() => { setFocus(c); setSheet(false); }}
+                onEdit={() => editComment(c)}
+                onDelete={() => setComments(comments.filter((x) => x !== c))} />
+            ))}
+          {verdict}
+        </Sheet>
+      )}
+    </div>
+  );
+}
+
+/// Phone: a panel over the bottom of the screen; tapping above it closes it.
+function Sheet({ title, onClose, children }: { title: React.ReactNode; onClose: () => void; children: React.ReactNode }) {
+  return (
+    <div className="sheet-backdrop" onClick={onClose}>
+      <div className="sheet" role="dialog" aria-modal onClick={(e) => e.stopPropagation()}>
+        <header className="sheet-head">
+          <b>{title}</b>
+          <button onClick={onClose} aria-label="Close">×</button>
+        </header>
+        <div className="sheet-body">{children}</div>
+      </div>
+    </div>
+  );
+}
+
+function CommentRow({ c, where, onShow, onEdit, onDelete }: {
+  c: Comment; where?: boolean; onShow?: () => void; onEdit: () => void; onDelete: () => void;
+}) {
+  return (
+    <div className="line-comment">
+      {where && <div className="muted small"><code>{c.file}{c.line != null ? `:${c.line}` : ""}</code></div>}
+      {c.source === "team" && <span className="muted small">team · {c.severity} · </span>}
+      {c.text}
+      <div className="comment-actions">
+        {onShow && <button onClick={onShow}>show</button>}
+        <button onClick={onEdit}>edit</button>
+        <button onClick={onDelete}>remove</button>
+      </div>
     </div>
   );
 }
@@ -188,8 +268,9 @@ function FileDiff(props: {
   onCancel: () => void;
   onDelete: (c: Comment) => void;
   onEdit: (c: Comment) => void;
+  narrow?: boolean;
 }) {
-  const { file, comments, draft, focus } = props;
+  const { file, comments, draft, focus, narrow } = props;
   const [open, setOpen] = useState(true);
   const ref = useRef<HTMLElement>(null);
   useEffect(() => { if (focus) setOpen(true); }, [focus]);
@@ -204,7 +285,10 @@ function FileDiff(props: {
         <span className="add-n">+{file.adds}</span> <span className="del-n">−{file.dels}</span>
         {comments.length > 0 && <span className="badge">{comments.length}</span>}
       </div>
-      {open && comments.filter((c) => c.line == null).map((c, ci) => (
+      {open && narrow && comments.filter((c) => c.line == null).map((c, ci) => (
+        <Marker key={`f${ci}`} comments={[c]} focus={focus} label="file" onClick={() => props.onEdit(c)} />
+      ))}
+      {open && !narrow && comments.filter((c) => c.line == null).map((c, ci) => (
         <div key={`f${ci}`} className={`line-comment${c === focus ? " focused" : ""}`}>
           <span className="muted small">file · </span>{c.text} <button onClick={() => props.onEdit(c)}>edit</button><button onClick={() => props.onDelete(c)}>remove</button>
         </div>
@@ -226,13 +310,16 @@ function FileDiff(props: {
             const here = comments.filter((c) => c.line === n && l.kind !== "del");
             return (
               <div key={li}>
-                <div className={`dl dl-${l.kind}`} onClick={() => props.onLine(n)} title="Comment on this line">
-                  <span className="ln">{l.old ?? ""}</span>
-                  <span className="ln">{l.new ?? ""}</span>
+                <div className={`dl dl-${l.kind}${narrow ? " dl-narrow" : ""}`} onClick={() => props.onLine(n)} title="Comment on this line">
+                  {narrow ? <span className="ln">{l.new ?? l.old ?? ""}</span> : <>
+                    <span className="ln">{l.old ?? ""}</span>
+                    <span className="ln">{l.new ?? ""}</span>
+                  </>}
                   <span className="sign">{l.kind === "add" ? "+" : l.kind === "del" ? "−" : " "}</span>
                   <code>{l.text || " "}</code>
                 </div>
-                {here.map((c, ci) => (
+                {narrow && here.length > 0 && <Marker comments={here} focus={focus} onClick={() => props.onLine(n)} />}
+                {!narrow && here.map((c, ci) => (
                   <div key={ci} className={`line-comment${c === focus ? " focused" : ""}`}>
                     {c.source === "team" && <span className="muted small">team · {c.severity} · </span>}
                     {c.text} <button onClick={() => props.onEdit(c)}>edit</button><button onClick={() => props.onDelete(c)}>remove</button>
@@ -254,5 +341,15 @@ function FileDiff(props: {
         </div>
       ))}
     </section>
+  );
+}
+
+/// Phone: a one-line stand-in for the comments on a line; tapping opens them in the sheet.
+function Marker({ comments, focus, label, onClick }: { comments: Comment[]; focus: Comment | null; label?: string; onClick: () => void }) {
+  return (
+    <button className={`line-marker${focus && comments.includes(focus) ? " focused" : ""}`} onClick={onClick}>
+      <span className="badge">{comments.length}</span>
+      <span className="line-marker-text">{label ? `${label} · ` : ""}{comments[0].text}</span>
+    </button>
   );
 }

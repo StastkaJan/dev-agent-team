@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { usePackages } from "./Packages";
+import { MOBILE } from "./util";
 import type { Issue } from "./types";
 
 type Actor = "code" | "agents" | "you";
@@ -82,7 +83,7 @@ export default function Workflows({ issues, onOpenIssue }: { issues: Issue[]; on
   ]);
   return (
     <div className="workflows">
-      <p className="muted">Choose a package when starting a ticket or review. Each run keeps its package and version. Click a row to see its flow.</p>
+      <p className="muted">Choose a package when starting a ticket or review. Each run keeps its package and version. {MOBILE ? "Tap" : "Click"} a row to see its flow.</p>
       {error && <div className="error">{error}</div>}
       <table className="clickable">
         <thead><tr><th>Workflow</th><th>Package</th><th>Model</th><th>Steps</th><th>Running</th><th>Escalated / waiting</th></tr></thead>
@@ -94,12 +95,12 @@ export default function Workflows({ issues, onOpenIssue }: { issues: Issue[]; on
             const stuck = mine.filter((i) => ANY.includes(i.state)).length;
             return [
               <tr key={id} onClick={() => setOpen(open === id ? null : id)}>
-                <td><span className="caret">{open === id ? "▾" : "▸"}</span> <b>{name}</b></td>
-                <td>{p.name} <span className="muted">v{p.version}</span><div className="muted small">{p.description}</div></td>
-                <td>{p.model ?? <span className="muted">default</span>}{p.codex_model && <div className="muted small">+ {p.codex_model}</div>}</td>
-                <td>{steps.length}</td>
-                <td>{running || <span className="muted">–</span>}</td>
-                <td>{stuck ? <span className="state s-escalated">{stuck}</span> : <span className="muted">–</span>}</td>
+                <td className="wide"><span className="caret">{open === id ? "▾" : "▸"}</span> <b>{name}</b></td>
+                <td className="wide">{p.name} <span className="muted">v{p.version}</span><div className="muted small">{p.description}</div></td>
+                <td data-label="Model">{p.model ?? <span className="muted">default</span>}{p.codex_model && <div className="muted small">+ {p.codex_model}</div>}</td>
+                <td data-label="Steps">{steps.length}</td>
+                <td data-label="Running">{running || <span className="muted">–</span>}</td>
+                <td data-label="Waiting">{stuck ? <span className="state s-escalated">{stuck}</span> : <span className="muted">–</span>}</td>
               </tr>,
               open === id && <tr key={`${id}-flow`} className="flow-row"><td colSpan={6}>
                 <Flow steps={steps} issues={mine} onOpenIssue={onOpenIssue} />

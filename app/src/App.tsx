@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { Cred, InboxItem, Issue } from "./types";
@@ -10,45 +10,59 @@ import Usage from "./Usage";
 import Settings from "./Settings";
 import Credentials from "./Credentials";
 import Chat from "./Chat";
-import { ago, Link, ModelUsage, QuotaUsed } from "./util";
+import Terminals from "./Terminals";
+import { ago, Link, ModelUsage, POLL_MS, QuotaUsed } from "./util";
 
-type Tab = "tickets" | "reviews" | "chat" | "inbox" | "workflows" | "usage" | "creds" | "settings";
+type Tab = "tickets" | "reviews" | "chat" | "inbox" | "workflows" | "usage" | "creds" | "terminals" | "settings";
 
-interface AppFeatures { tickets: boolean; coding: boolean; reviews: boolean; chat: boolean }
+// Vite folds the constant, so the desktop bundle has no mobile chunk (nor the barcode scanner).
+const MobileApp = import.meta.env.VITE_MOBILE ? lazy(() => import("./Mobile")) : null;
 
 export default function App() {
+  if (MobileApp) return <Suspense fallback={null}><MobileApp /></Suspense>;
+  return <DesktopApp />;
+}
+
+export interface AppFeatures { tickets: boolean; coding: boolean; reviews: boolean; chat: boolean }
+
+/// The enabled app packages (`app_packages`), reloaded on `settings-changed`.
+export function useFeatures() {
   const [features, setFeatures] = useState<AppFeatures | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const load = () => {
+  const load = useCallback(() => {
     setError(null);
     invoke<AppFeatures>("app_packages").then(setFeatures).catch((e) => setError(String(e)));
-  };
+  }, []);
   useEffect(() => {
     load();
     window.addEventListener("settings-changed", load);
     return () => window.removeEventListener("settings-changed", load);
-  }, []);
+  }, [load]);
+  return { features, error, load };
+}
+
+function DesktopApp() {
+  const { features, error, load } = useFeatures();
   if (!features) return <main>{error
     ? <div className="error">{error} <button onClick={load}>Retry</button></div>
     : <p className="muted">Loading app packages…</p>}</main>;
   return <Workspace features={features} />;
 }
 
-function Workspace({ features }: { features: AppFeatures }) {
+/// Inbox, issues and (desktop) subscriptions, polled every `POLL_MS` and on `inbox-changed`.
+export function useWorkspace(features: AppFeatures, withCreds: boolean) {
   const automation = features.coding || features.reviews;
-  const [tab, setTab] = useState<Tab>(automation ? "inbox" : "tickets");
   const [inbox, setInbox] = useState<InboxItem[]>([]);
   const [issues, setIssues] = useState<Issue[]>([]);
   const [creds, setCreds] = useState<Cred[]>([]);
   const [error, setError] = useState<string | null>(null);
-  const [openIssue, setOpenIssue] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     try {
       const [i, s, c] = await Promise.all([
         automation ? invoke<InboxItem[]>("inbox") : Promise.resolve<InboxItem[]>([]),
         automation ? invoke<Issue[]>("issues") : Promise.resolve<Issue[]>([]),
-        invoke<Cred[]>("creds"),
+        withCreds ? invoke<Cred[]>("creds") : Promise.resolve<Cred[]>([]),
       ]);
       const visible = s.filter((issue) => issue.kind === "review" ? features.reviews : features.coding);
       const keys = new Set(visible.map((issue) => issue.key));
@@ -59,11 +73,11 @@ function Workspace({ features }: { features: AppFeatures }) {
     } catch (e) {
       setError(String(e));
     }
-  }, [automation, features.coding, features.reviews]);
+  }, [automation, withCreds, features.coding, features.reviews]);
 
   useEffect(() => {
     refresh();
-    const timer = setInterval(refresh, 3000);
+    const timer = setInterval(refresh, POLL_MS);
     const unlisten = listen("inbox-changed", refresh);
     return () => {
       clearInterval(timer);
@@ -71,13 +85,21 @@ function Workspace({ features }: { features: AppFeatures }) {
     };
   }, [refresh, automation]);
 
-  const openIn = (key: string) => setOpenIssue(key);
-  const go = (t: Tab) => { setTab(t); setOpenIssue(null); };
-  const shown = openIssue ? null : tab;
-
   useEffect(() => {
     document.title = inbox.length ? `(${inbox.length}) dev-agent-team` : "dev-agent-team";
   }, [inbox.length]);
+
+  return { automation, inbox, issues, creds, error, refresh };
+}
+
+function Workspace({ features }: { features: AppFeatures }) {
+  const { automation, inbox, issues, creds, error, refresh } = useWorkspace(features, true);
+  const [tab, setTab] = useState<Tab>(automation ? "inbox" : "tickets");
+  const [openIssue, setOpenIssue] = useState<string | null>(null);
+
+  const openIn = (key: string) => setOpenIssue(key);
+  const go = (t: Tab) => { setTab(t); setOpenIssue(null); };
+  const shown = openIssue ? null : tab;
 
   return (
     <div className="app">
@@ -103,6 +125,9 @@ function Workspace({ features }: { features: AppFeatures }) {
         <button className={tab === "creds" ? "on" : ""} onClick={() => go("creds")}>
           Subscriptions
         </button>
+        <button className={tab === "terminals" ? "on" : ""} onClick={() => go("terminals")}>
+          Terminals
+        </button>
         <button className={tab === "settings" ? "on" : ""} onClick={() => go("settings")}>Settings</button>
       </nav>
       {error && <div className="error">{error}</div>}
@@ -112,6 +137,7 @@ function Workspace({ features }: { features: AppFeatures }) {
         {shown === "reviews" && <Reviews issues={issues} onOpenIssue={openIn} />}
         {features.chat && <div className="chat-host" hidden={shown !== "chat"}><Chat /></div>}
         {shown === "usage" && <Usage />}
+        {shown === "terminals" && <Terminals />}
         {shown === "workflows" && <Workflows issues={issues} onOpenIssue={openIn} />}
         {shown === "inbox" &&
           (inbox.length === 0 ? (
@@ -126,7 +152,7 @@ function Workspace({ features }: { features: AppFeatures }) {
   );
 }
 
-function InboxCard({ item, onDone, onOpen }: { item: InboxItem; onDone: () => void; onOpen: (key: string) => void }) {
+export function InboxCard({ item, onDone, onOpen }: { item: InboxItem; onDone: () => void; onOpen: (key: string) => void }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);

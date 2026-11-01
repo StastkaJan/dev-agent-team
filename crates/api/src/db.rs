@@ -1,0 +1,522 @@
+//! The app's reads and writes on the orchestrator's state.db (WAL makes that safe on one machine).
+
+use crate::{now, Host};
+use rusqlite::{params, Connection};
+use serde::Serialize;
+use serde_json::Value;
+
+#[derive(Serialize, Clone)]
+pub struct InboxItem {
+    pub id: String,
+    pub issue: String,
+    pub kind: String,
+    pub title: String,
+    pub body: Value,
+    pub created_at: i64,
+}
+
+#[derive(Serialize)]
+pub struct Issue {
+    pub key: String,
+    pub state: String,
+    pub repo: Option<String>,
+    pub updated_at: i64,
+    pub summary: Option<String>,
+    pub cost_usd: f64,
+    pub tokens: i64,
+    /// `issue` (my ticket) or `review` (someone else's PR, §3.5).
+    pub kind: String,
+    pub package: String,
+}
+
+#[derive(Serialize)]
+pub struct Cred {
+    pub id: String,
+    pub state: String,
+    pub five_hour: Option<f64>,
+    pub seven_day: Option<f64>,
+    pub five_hour_reset: Option<i64>,
+    pub seven_day_reset: Option<i64>,
+    pub observed_at: Option<i64>,
+    pub until: Option<i64>,
+}
+
+#[derive(Serialize, Debug)]
+pub struct Event {
+    pub ts: i64,
+    pub kind: String,
+    pub job_id: Option<String>,
+    pub data: Value,
+}
+
+#[derive(Serialize, Debug)]
+pub struct IssueDetail {
+    pub key: String,
+    pub state: String,
+    pub prev_state: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub ctx: Value,
+    pub events: Vec<Event>,
+    pub cost_usd: f64,
+    pub tokens: Value,
+    /// Per model: {model: {input, output, cache_read, cache_write, cost_usd, jobs}}.
+    pub models: Value,
+    /// Estimated [5 h, weekly] quota percentage points (dat_core::quota).
+    pub quota: [f64; 2],
+}
+
+#[derive(Serialize)]
+pub struct Finding {
+    pub id: String,
+    pub issue: String,
+    pub repo: Option<String>,
+    pub role: Option<String>,
+    pub status: Option<String>,
+    pub severity: Option<String>,
+    pub finding: Value,
+}
+
+#[derive(Serialize)]
+pub struct ModelUsage {
+    pub model: String,
+    pub jobs: i64,
+    pub input: i64,
+    pub output: i64,
+    pub cache_read: i64,
+    pub cache_write: i64,
+    pub cost_usd: f64,
+}
+
+#[derive(Serialize)]
+pub struct ActionUsage {
+    pub run: Option<String>,
+    pub summary: Option<String>,
+    pub role: Option<String>,
+    pub jobs: i64,
+    pub tokens: i64,
+    pub cost_usd: f64,
+    pub last: i64,
+}
+
+#[derive(Serialize)]
+pub struct UsagePoint {
+    /// Bucket start, unix seconds (aligned to local time via `offset`).
+    pub t: i64,
+    pub model: String,
+    pub tokens: i64,
+    pub cost_usd: f64,
+}
+
+#[derive(Serialize)]
+pub struct QuotaSample {
+    pub ts: i64,
+    pub credential: String,
+    pub five_hour: Option<f64>,
+    pub seven_day: Option<f64>,
+    pub five_hour_reset: Option<i64>,
+    pub seven_day_reset: Option<i64>,
+}
+
+pub fn open_inbox(c: &Connection) -> rusqlite::Result<Vec<InboxItem>> {
+    let mut s = c.prepare(
+        "SELECT id, team_id, kind, title, body_json, created_at FROM inbox WHERE state = 'open' ORDER BY created_at",
+    )?;
+    let rows = s.query_map([], |r| {
+        Ok(InboxItem {
+            id: r.get(0)?,
+            issue: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            kind: r.get(2)?,
+            title: r.get(3)?,
+            body: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or(Value::Null),
+            created_at: r.get(5)?,
+        })
+    })?;
+    rows.collect()
+}
+
+fn issue_models(c: &Connection, key: &str) -> rusqlite::Result<Value> {
+    let mut s = c.prepare(
+        "SELECT m.key, COUNT(*), SUM(json_extract(m.value, '$.input')), SUM(json_extract(m.value, '$.output')),
+                SUM(json_extract(m.value, '$.cache_read')), SUM(json_extract(m.value, '$.cache_write')),
+                SUM(json_extract(m.value, '$.cost_usd'))
+         FROM events e, json_each(e.json, '$.models') m
+         WHERE e.team_id = ?1 AND e.kind = 'job_finished' AND json_type(e.json, '$.models') = 'object' GROUP BY m.key ORDER BY 7 DESC",
+    )?;
+    let rows = s.query_map([key], |r| {
+        Ok((r.get::<_, String>(0)?, serde_json::json!({"jobs": r.get::<_, i64>(1)?, "input": r.get::<_, i64>(2)?,
+            "output": r.get::<_, i64>(3)?, "cache_read": r.get::<_, i64>(4)?, "cache_write": r.get::<_, i64>(5)?,
+            "cost_usd": r.get::<_, f64>(6)?})))
+    })?;
+    Ok(Value::Object(rows.collect::<rusqlite::Result<_>>()?))
+}
+
+impl Host {
+    pub fn inbox(&self) -> Result<Vec<InboxItem>, String> {
+        open_inbox(&self.open()?).map_err(|e| e.to_string())
+    }
+
+    /// Same effect as `dat answer`: the orchestrator picks it up on its next tick.
+    pub fn answer(&self, id: String, text: String) -> Result<(), String> {
+        let c = self.open()?;
+        let n = c
+            .execute(
+                "UPDATE inbox SET state='answered', answered_at=?2, answer_json=?3 WHERE id=?1 AND state='open'",
+                params![id, now(), text.trim()],
+            )
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err(format!("{id} is no longer open"));
+        }
+        c.execute(
+            "INSERT INTO events (ts, kind, json) VALUES (?1, 'inbox_answered', ?2)",
+            params![now(), serde_json::json!({"id": id, "via": "app"}).to_string()],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn issues(&self) -> Result<Vec<Issue>, String> {
+        let c = self.open()?;
+        let mut s = c
+            .prepare(
+                "SELECT i.key, i.state, i.repo, i.updated_at, COALESCE(json_extract(i.ctx, '$.issue.summary'), json_extract(i.ctx, '$.review.info.title')),
+                        COALESCE(SUM(json_extract(e.json, '$.cost_usd')), 0),
+                        COALESCE(SUM(COALESCE(json_extract(e.json, '$.tokens.input'), 0)
+                                   + COALESCE(json_extract(e.json, '$.tokens.output'), 0)
+                                   + COALESCE(json_extract(e.json, '$.tokens.cache_read'), 0)
+                                   + COALESCE(json_extract(e.json, '$.tokens.cache_write'), 0)), 0),
+                        CASE WHEN json_type(i.ctx, '$.review') = 'object' THEN 'review' ELSE 'issue' END,
+                        COALESCE(json_extract(i.ctx, '$.package.id'), 'team')
+                 FROM issues i LEFT JOIN events e ON e.team_id = i.key AND e.kind = 'job_finished'
+                 GROUP BY i.key ORDER BY i.updated_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = s
+            .query_map([], |r| {
+                Ok(Issue {
+                    key: r.get(0)?,
+                    state: r.get(1)?,
+                    repo: r.get(2)?,
+                    updated_at: r.get(3)?,
+                    summary: r.get(4)?,
+                    cost_usd: r.get(5)?,
+                    tokens: r.get(6)?,
+                    kind: r.get(7)?,
+                    package: r.get(8)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
+    }
+
+    pub fn creds(&self) -> Result<Vec<Cred>, String> {
+        let c = self.open()?;
+        let mut s = c
+            .prepare(
+                "SELECT id, state, five_hour, seven_day, five_hour_reset, seven_day_reset, observed_at, exhausted_until
+                 FROM credentials ORDER BY id",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = s
+            .query_map([], |r| {
+                Ok(Cred {
+                    id: r.get(0)?,
+                    state: r.get(1)?,
+                    five_hour: r.get(2)?,
+                    seven_day: r.get(3)?,
+                    five_hour_reset: r.get(4)?,
+                    seven_day_reset: r.get(5)?,
+                    observed_at: r.get(6)?,
+                    until: r.get(7)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
+    }
+
+    pub fn issue_detail(&self, key: String) -> Result<IssueDetail, String> {
+        let c = self.open()?;
+        let (state, prev_state, created_at, updated_at, ctx): (String, Option<String>, i64, i64, String) = c
+            .query_row(
+                "SELECT state, prev_state, created_at, updated_at, ctx FROM issues WHERE key = ?1",
+                [&key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .map_err(|e| format!("{key}: {e}"))?;
+        let mut s = c
+            .prepare("SELECT ts, kind, job_id, json FROM events WHERE team_id = ?1 ORDER BY seq DESC LIMIT 500")
+            .map_err(|e| e.to_string())?;
+        let quota = dat_core::quota::load(&c).map_err(|e| e.to_string())?;
+        let mut events: Vec<Event> = s
+            .query_map([&key], |r| {
+                Ok(Event {
+                    ts: r.get(0)?,
+                    kind: r.get(1)?,
+                    job_id: r.get(2)?,
+                    data: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or(Value::Null),
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(|e| e.to_string())?;
+        // estimated 5 h / weekly quota per job (dat_core::quota), and the issue's total
+        let mut quota_total = [0.0; 2];
+        for e in events.iter_mut().filter(|e| e.kind == "job_finished") {
+            if let Some(q) = e.job_id.as_ref().and_then(|j| quota.get(j)) {
+                e.data["quota"] = serde_json::json!(q);
+            }
+        }
+        let ids: Vec<String> = c
+            .prepare("SELECT job_id FROM events WHERE team_id = ?1 AND kind = 'job_finished' AND job_id IS NOT NULL")
+            .and_then(|mut s| s.query_map([&key], |r| r.get(0))?.collect())
+            .map_err(|e| e.to_string())?;
+        for q in ids.iter().filter_map(|j| quota.get(j)) {
+            quota_total[0] += q[0];
+            quota_total[1] += q[1];
+        }
+        let (cost_usd, input, output, cache_read, cache_write): (f64, i64, i64, i64, i64) = c
+            .query_row(
+                "SELECT COALESCE(SUM(json_extract(json, '$.cost_usd')), 0),
+                        COALESCE(SUM(json_extract(json, '$.tokens.input')), 0),
+                        COALESCE(SUM(json_extract(json, '$.tokens.output')), 0),
+                        COALESCE(SUM(json_extract(json, '$.tokens.cache_read')), 0),
+                        COALESCE(SUM(json_extract(json, '$.tokens.cache_write')), 0)
+                 FROM events WHERE team_id = ?1 AND kind = 'job_finished'",
+                [&key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        let tokens = serde_json::json!({"input": input, "output": output, "cache_read": cache_read,
+            "cache_write": cache_write, "total": input + output + cache_read + cache_write});
+        let models = issue_models(&c, &key).map_err(|e| e.to_string())?;
+        Ok(IssueDetail {
+            key,
+            state,
+            prev_state,
+            created_at,
+            updated_at,
+            ctx: serde_json::from_str(&ctx).unwrap_or(Value::Null),
+            events,
+            cost_usd,
+            tokens,
+            models,
+            quota: quota_total,
+        })
+    }
+
+    /// Picked up by `dat serve` before the issue's next step (§ in-app review).
+    pub fn submit_review(&self, key: String, verdict: String, summary: String, comments: Value) -> Result<(), String> {
+        if !["approve", "request_changes", "comment", "skip"].contains(&verdict.as_str()) {
+            return Err(format!("unknown verdict {verdict}"));
+        }
+        let answer = serde_json::json!({"verdict": verdict, "summary": summary, "comments": comments});
+        let c = self.open()?;
+        c.execute(
+            "INSERT INTO inbox (id, team_id, kind, title, body_json, state, created_at, answered_at, answer_json)
+             VALUES (?1, ?2, 'review', ?3, '{}', 'answered', ?4, ?4, ?5)",
+            params![format!("{key}-review-{}", now()), key, format!("{key}: your review"), now(), answer.to_string()],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Review findings; one issue's, or all of them (deferred nits per repo).
+    pub fn findings(&self, key: Option<String>) -> Result<Vec<Finding>, String> {
+        let c = self.open()?;
+        let mut s = c
+            .prepare(
+                "SELECT id, team_id, repo, source_role, status, verdict_severity, json FROM findings
+                 WHERE ?1 IS NULL OR team_id = ?1 ORDER BY repo, team_id, id",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = s
+            .query_map([&key], |r| {
+                Ok(Finding {
+                    id: r.get(0)?,
+                    issue: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    repo: r.get(2)?,
+                    role: r.get(3)?,
+                    status: r.get(4)?,
+                    severity: r.get(5)?,
+                    finding: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or(Value::Null),
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
+    }
+
+    /// Tokens and cost per model since `since` (unix seconds), from finished jobs.
+    pub fn usage(&self, since: i64) -> Result<Vec<ModelUsage>, String> {
+        let c = self.open()?;
+        let mut s = c
+            .prepare(
+                "SELECT m.key, COUNT(*),
+                        SUM(json_extract(m.value, '$.input')), SUM(json_extract(m.value, '$.output')),
+                        SUM(json_extract(m.value, '$.cache_read')), SUM(json_extract(m.value, '$.cache_write')),
+                        SUM(json_extract(m.value, '$.cost_usd'))
+                 FROM events e, json_each(e.json, '$.models') m
+                 WHERE e.kind = 'job_finished' AND e.ts >= ?1 AND json_type(e.json, '$.models') = 'object'
+                 GROUP BY m.key ORDER BY 7 DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = s
+            .query_map([since], |r| {
+                Ok(ModelUsage {
+                    model: r.get(0)?,
+                    jobs: r.get(1)?,
+                    input: r.get(2)?,
+                    output: r.get(3)?,
+                    cache_read: r.get(4)?,
+                    cache_write: r.get(5)?,
+                    cost_usd: r.get(6)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
+    }
+
+    /// Tokens and cost per run and agent role since `since`: what the spend was for.
+    pub fn usage_actions(&self, since: i64) -> Result<Vec<ActionUsage>, String> {
+        let c = self.open()?;
+        let mut s = c
+            .prepare(
+                "SELECT e.team_id, COALESCE(json_extract(i.ctx, '$.issue.summary'), json_extract(i.ctx, '$.review.info.title')),
+                        json_extract(e.json, '$.role'), COUNT(*),
+                        COALESCE(SUM(COALESCE(json_extract(e.json, '$.tokens.input'), 0) + COALESCE(json_extract(e.json, '$.tokens.output'), 0)
+                          + COALESCE(json_extract(e.json, '$.tokens.cache_read'), 0) + COALESCE(json_extract(e.json, '$.tokens.cache_write'), 0)), 0),
+                        COALESCE(SUM(json_extract(e.json, '$.cost_usd')), 0), MAX(e.ts)
+                 FROM events e LEFT JOIN issues i ON i.key = e.team_id
+                 WHERE e.kind = 'job_finished' AND e.ts >= ?1
+                 GROUP BY e.team_id, json_extract(e.json, '$.role') ORDER BY 6 DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = s
+            .query_map([since], |r| {
+                Ok(ActionUsage {
+                    run: r.get(0)?,
+                    summary: r.get(1)?,
+                    role: r.get(2)?,
+                    jobs: r.get(3)?,
+                    tokens: r.get(4)?,
+                    cost_usd: r.get(5)?,
+                    last: r.get(6)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
+    }
+
+    /// Per-model tokens and cost in `bucket`-second buckets since `since`.
+    /// `offset` = local UTC offset in seconds, so day buckets start at local midnight.
+    pub fn usage_series(&self, since: i64, bucket: i64, offset: i64) -> Result<Vec<UsagePoint>, String> {
+        let bucket = bucket.max(60);
+        let c = self.open()?;
+        let mut s = c
+            .prepare(
+                "SELECT ((e.ts + ?3) / ?2) * ?2 - ?3 AS t, m.key,
+                        SUM(COALESCE(json_extract(m.value, '$.input'), 0) + COALESCE(json_extract(m.value, '$.output'), 0)
+                          + COALESCE(json_extract(m.value, '$.cache_read'), 0) + COALESCE(json_extract(m.value, '$.cache_write'), 0)),
+                        SUM(json_extract(m.value, '$.cost_usd'))
+                 FROM events e, json_each(e.json, '$.models') m
+                 WHERE e.kind = 'job_finished' AND e.ts >= ?1 AND json_type(e.json, '$.models') = 'object'
+                 GROUP BY t, m.key ORDER BY t",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = s
+            .query_map(rusqlite::params![since, bucket, offset], |r| {
+                Ok(UsagePoint { t: r.get(0)?, model: r.get(1)?, tokens: r.get(2)?, cost_usd: r.get(3)? })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
+    }
+
+    /// Subscription quota readings (5 h / weekly utilization) since `since`, plus the
+    /// last reading before it so lines start at the left edge.
+    pub fn quota_series(&self, since: i64) -> Result<Vec<QuotaSample>, String> {
+        let c = self.open()?;
+        let mut s = c
+            .prepare(
+                "SELECT ts, credential_id, five_hour, seven_day, five_hour_reset, seven_day_reset FROM quota_samples q
+                 WHERE ts >= ?1 OR ts = (SELECT MAX(ts) FROM quota_samples p WHERE p.credential_id = q.credential_id AND ts < ?1)
+                 ORDER BY ts",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = s
+            .query_map([since], |r| {
+                Ok(QuotaSample {
+                    ts: r.get(0)?,
+                    credential: r.get(1)?,
+                    five_hour: r.get(2)?,
+                    seven_day: r.get(3)?,
+                    five_hour_reset: r.get(4)?,
+                    seven_day_reset: r.get(5)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::testing::TestHost;
+    use serde_json::json;
+
+    #[test]
+    fn answering_closes_the_item_once() {
+        let t = TestHost::new();
+        t.sql(r#"INSERT INTO inbox (id, team_id, kind, title, body_json, state, created_at)
+                 VALUES ('q1', 'T-1', 'needs_info', 'T-1: questions', '{"q":1}', 'open', 5)"#);
+        let items = t.host.inbox().unwrap();
+        assert_eq!((items.len(), items[0].issue.as_str(), items[0].body["q"].as_i64()), (1, "T-1", Some(1)));
+        t.host.answer("q1".into(), "  yes \n".into()).unwrap();
+        assert!(t.host.inbox().unwrap().is_empty());
+        assert_eq!(t.host.answer("q1".into(), "again".into()).unwrap_err(), "q1 is no longer open");
+        let c = t.host.open().unwrap();
+        let a: String = c.query_row("SELECT answer_json FROM inbox WHERE id = 'q1'", [], |r| r.get(0)).unwrap();
+        let via: String = c.query_row("SELECT json_extract(json, '$.via') FROM events WHERE kind = 'inbox_answered'", [], |r| r.get(0)).unwrap();
+        assert_eq!((a.as_str(), via.as_str()), ("yes", "app"));
+    }
+
+    #[test]
+    fn issues_sum_their_finished_jobs() {
+        let t = TestHost::new();
+        t.sql(r#"INSERT INTO issues (key, repo, state, created_at, updated_at, ctx) VALUES
+                   ('T-1', 'app', 'CHUNKS', 1, 2, '{"issue":{"summary":"Fix it"}}'),
+                   ('R-1', 'app', 'REVIEWING', 1, 3, '{"review":{"info":{"title":"PR 7"}}}');
+                 INSERT INTO events (ts, team_id, job_id, kind, json) VALUES
+                   (2, 'T-1', 'j1', 'job_finished', '{"cost_usd":0.5,"tokens":{"input":10,"output":5}}'),
+                   (2, 'T-1', 'j2', 'job_finished', '{"cost_usd":0.25,"tokens":{"cache_read":1}}');"#);
+        let i = t.host.issues().unwrap();
+        assert_eq!((i[0].key.as_str(), i[0].kind.as_str(), i[0].summary.as_deref()), ("R-1", "review", Some("PR 7")));
+        assert_eq!((i[1].summary.as_deref(), i[1].cost_usd, i[1].tokens, i[1].package.as_str()), (Some("Fix it"), 0.75, 16, "team"));
+        let d = t.host.issue_detail("T-1".into()).unwrap();
+        assert_eq!((d.cost_usd, d.tokens["total"].as_i64(), d.events.len()), (0.75, Some(16), 2));
+        assert!(t.host.issue_detail("NOPE".into()).unwrap_err().starts_with("NOPE: "));
+    }
+
+    #[test]
+    fn a_review_needs_a_known_verdict() {
+        let t = TestHost::new();
+        assert_eq!(t.host.submit_review("T-1".into(), "lgtm".into(), "".into(), json!([])).unwrap_err(), "unknown verdict lgtm");
+        t.host.submit_review("T-1".into(), "approve".into(), "ok".into(), json!([{"line": 3}])).unwrap();
+        let (kind, state, answer): (String, String, String) = t.host.open().unwrap()
+            .query_row("SELECT kind, state, answer_json FROM inbox", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!((kind.as_str(), state.as_str()), ("review", "answered"));
+        assert_eq!(answer, json!({"verdict": "approve", "summary": "ok", "comments": [{"line": 3}]}));
+    }
+
+    #[test]
+    fn usage_groups_by_model() {
+        let t = TestHost::new();
+        t.sql(r#"INSERT INTO events (ts, team_id, job_id, kind, json) VALUES
+                   (100, 'T-1', 'j1', 'job_finished', '{"models":{"opus":{"input":1,"output":2,"cache_read":0,"cache_write":0,"cost_usd":0.5}}}'),
+                   (50, 'T-1', 'j0', 'job_finished', '{"models":{"opus":{"input":9,"output":9,"cache_read":0,"cache_write":0,"cost_usd":9}}}');"#);
+        let u = t.host.usage(60).unwrap();
+        assert_eq!((u.len(), u[0].model.as_str(), u[0].jobs, u[0].cost_usd), (1, "opus", 1, 0.5));
+        assert_eq!(t.host.usage_series(60, 3600, 0).unwrap()[0].tokens, 3);
+        assert!(t.host.findings(None).unwrap().is_empty() && t.host.creds().unwrap().is_empty() && t.host.quota_series(0).unwrap().is_empty());
+    }
+}

@@ -600,7 +600,97 @@ the terminal: dat runs it in its own process group, so a password or passphrase 
 it until the timeout. Use non-interactive auth, for example ssh with `-o BatchMode=yes` and a
 key in your agent.
 
-## 9. MCP servers
+## 9. Remote (phone) access
+
+The Android app controls this machine: the inbox, runs and answers. By default the
+connection is direct, with no TLS; the app and this machine speak Noise, and only phones you
+paired can connect. To reach the machine from anywhere, see "Phone access from anywhere" below.
+
+Say where to listen in `config/local/<profile>/profile.yaml` (never in a team layer; dat
+refuses it there). Use an address your phone can reach, such as a Tailscale or LAN IP.
+dat never listens on `0.0.0.0` unless you list it.
+
+```yaml
+remote:
+  listen: ["100.64.0.2:7777"]
+```
+
+| Command | What it does |
+|---|---|
+| `dat remote serve` | serves paired phones on `remote.listen` until stopped |
+| `dat remote serve --systemd` | installs and starts a `dat-remote.service` user unit, then returns (`loginctl enable-linger` keeps it after logout) |
+| `dat remote pair [--addr ip:port] [--json]` | opens a pairing and prints a QR code and text; scan or paste it in the app within 5 minutes, once |
+| `dat remote devices [--json]` | paired phones: name, key fingerprint, paired and last seen |
+| `dat remote devices rm <name>` | revokes a phone |
+
+`pair` uses the first `remote.listen` address unless you pass `--addr`; a wildcard address
+needs `--addr` with the IP the phone really uses. The pairing code holds a one-time secret:
+don't paste it anywhere you don't trust.
+
+A paired phone gets a shell on this machine.
+Treat a phone like an SSH key: if one is lost, run `dat remote devices rm <name>` at once.
+
+### The Android app
+
+Each release has `dev-agent-team-<version>-android-arm64.apk`. Install it on the phone
+(allow installs from your browser or file manager), then pair it from the computer with
+Settings → Remote → Pair a phone, or `dat remote pair`.
+
+To build it yourself you need the Android SDK in `~/Android/Sdk`, NDK 30.0.16248370
+(`sdkmanager "ndk;30.0.16248370"`), the Rust target `aarch64-linux-android` and a JDK 21 with
+`javac` (on Fedora, `java-21-openjdk-devel`; the runtime package alone isn't enough):
+
+```
+scripts/android-build.sh debug      # a debug APK, ~36 MB
+scripts/android-build.sh release    # signed with ~/.config/dat/android/release.jks
+adb install -r <the printed APK path>
+```
+
+Releases are signed in CI from the repo secrets `ANDROID_KEYSTORE_B64` (the keystore,
+`base64 -w0 release.jks`) and `ANDROID_KEYSTORE_PASSWORD` (store and key password), plus
+`ANDROID_KEY_ALIAS` if the key's alias isn't `dat`. The build itself never sees them: CI builds
+unsigned (`scripts/android-build.sh unsigned`) and signs with apksigner afterwards. To make CI
+refuse a wrong key, set the repo variable `ANDROID_CERT_SHA256` to the certificate's SHA-256
+(`keytool -list -v -keystore release.jks`). Keep the keystore safe: an APK signed with another
+key can't update the installed app. Without the secrets, a release goes out without the APK.
+
+Terminals survive `systemctl --user restart dat-remote`: the unit stops only the server, not
+the tmux sessions it started.
+
+### Phone access from anywhere (relay)
+
+`dat-relay` is a small server you run on a VPS. It forwards the encrypted traffic between
+your phone and this machine and nothing else: it can't read it or pretend to be either side.
+It does receive the host secret (that is how this machine owns its room).
+
+Run it behind a TLS reverse proxy; `docs/relay.md` has the flags, a systemd unit and Caddy
+and nginx configs. Then tell the host about it:
+
+```
+dat remote relay init wss://relay.example
+dat remote relay show
+```
+
+`init` makes the host secret and keeps it in `config/local/<profile>/profile.yaml` (mode
+0600); `show` prints the relay URL and room, and the `--allow-room <room>` to add on the relay
+(do: without an allow-list anyone's host can use your relay). Restart `dat remote serve`
+(`systemctl --user restart dat-remote` when it runs as the service) to dial the relay. Use one
+secret per host: two hosts with the same secret take turns on the room.
+
+A phone learns the relay from its pairing code, so re-pair existing phones: run
+`dat remote pair` again and scan the new code. The app tries the direct address first and
+then the relay; it shows "via relay" when it uses the relay.
+
+- The host secret lives only in `config/local` (0600). Don't share or commit it.
+- The room id only lets someone queue as a phone, which the Noise handshake then rejects. A
+  relay or someone squatting on it can at most deny service.
+- A refusal shown through a relay ("pair again") could come from a broken or hostile relay.
+  Re-pair only with a code from your own host.
+- If the room leaks or a revoked phone misbehaves, run `dat remote relay init --force <url>`,
+  update the relay's `--allow-room`, restart (`systemctl --user restart dat-remote`) and
+  re-pair every phone: the old room stops working.
+
+## 10. MCP servers
 
 Roles can query MCP servers (logs, metrics) through the `dat-mcp` gateway. Build
 its image once: `docker build -f images/mcp/Dockerfile -t dat/mcp .`
@@ -682,7 +772,7 @@ binary built locally on a newer host must be built in `rust:1-bookworm` (see
 `scripts/mcp-gateway-probe.sh`, `scripts/mcp-e2e.sh`, and the manual checklist
 `scripts/mcp-acceptance.md`.
 
-## 10. Troubleshooting
+## 11. Troubleshooting
 
 | Symptom | Fix |
 |---|---|

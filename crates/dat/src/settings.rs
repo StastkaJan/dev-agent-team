@@ -19,7 +19,7 @@ fn chat_keys() -> impl Iterator<Item = &'static &'static str> {
     crate::chat::PROVIDERS.iter().map(|p| &p.3).filter(|k| !k.is_empty())
 }
 
-fn identifier(s: &str) -> bool {
+pub(crate) fn identifier(s: &str) -> bool {
     !s.is_empty()
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -161,13 +161,23 @@ fn parse_workers(path: &Path, text: &str) -> Result<BTreeMap<String, profile::Wo
     })
 }
 
-/// The `workers:` value of a local profile.yaml, when it has a non-empty one.
-fn local_workers(path: &Path, bytes: &[u8]) -> Result<Option<serde_yaml::Value>> {
+/// The blocks of a local profile.yaml that a reset keeps (`KEPT_KEYS`: `workers:` and
+/// `remote:`), each only when it is a non-empty mapping.
+fn local_kept(path: &Path, bytes: &[u8]) -> Result<serde_yaml::Mapping> {
     let text = utf8(path, Some(bytes))?;
     let doc: serde_yaml::Value = if text.trim().is_empty() { serde_yaml::Value::Null }
         else { serde_yaml::from_str(text).with_context(|| format!("{} isn't valid YAML; fix or remove it by hand", path.display()))? };
-    Ok(doc.get("workers").filter(|w| w.as_mapping().is_some_and(|m| !m.is_empty())).cloned())
+    let mut kept = serde_yaml::Mapping::new();
+    for key in KEPT_KEYS {
+        if let Some(v) = doc.get(*key).filter(|v| v.as_mapping().is_some_and(|m| !m.is_empty())) {
+            kept.insert((*key).into(), v.clone());
+        }
+    }
+    Ok(kept)
 }
+
+/// Machines and remote access (the relay secret, listen addresses) aren't overrides.
+const KEPT_KEYS: &[&str] = &["workers", "remote"];
 
 /// The local layer overrides the team profile: it holds more than a `workers:` block.
 fn has_overrides(dir: &Path) -> bool {
@@ -178,7 +188,7 @@ fn has_overrides(dir: &Path) -> bool {
         }
         let Ok(text) = std::fs::read_to_string(e.path()) else { return true };
         match serde_yaml::from_str::<serde_yaml::Value>(&text) {
-            Ok(serde_yaml::Value::Mapping(m)) => m.keys().any(|k| k.as_str() != Some("workers")),
+            Ok(serde_yaml::Value::Mapping(m)) => m.keys().any(|k| !k.as_str().is_some_and(|k| KEPT_KEYS.contains(&k))),
             Ok(serde_yaml::Value::Null) => false,
             _ => true,
         }
@@ -623,20 +633,20 @@ pub async fn apply(root: &Path, conn: &Connection, action: &str, input: Value) -
             ensure!(active == 0, "finish or stop existing runs before resetting to the team profile");
             let _lock = settings_lock(root)?;
             let dir = profile::overlay_dir(root, &name);
-            // Workers are machines, not overrides: the local `workers:` block stays.
+            // Workers and remote access aren't overrides: those local blocks stay.
             let path = dir.join("profile.yaml");
-            let workers = match read_bytes(&path)? {
-                Some(b) => local_workers(&path, &b)?,
-                None => None,
+            let kept = match read_bytes(&path)? {
+                Some(b) => local_kept(&path, &b)?,
+                None => serde_yaml::Mapping::new(),
             };
             if dir.exists() {
                 std::fs::remove_dir_all(&dir)?;
             }
-            if let Some(w) = workers {
+            if !kept.is_empty() {
                 std::fs::create_dir_all(&dir)?;
-                let mut top = serde_yaml::Mapping::new();
-                top.insert("workers".into(), w);
-                atomic_write(&path, serde_yaml::to_string(&top)?.as_bytes(), false)?;
+                // The file may hold the relay secret.
+                let private = kept.contains_key("remote");
+                atomic_write(&path, serde_yaml::to_string(&kept)?.as_bytes(), private)?;
             }
             read(root)
         }
@@ -908,6 +918,28 @@ pub async fn doctor_workers(root: &Path) -> Result<Vec<Value>> {
     Ok(all.iter().flat_map(crate::worker::status::doctor_rows).collect())
 }
 
+/// `tmux -V` output, or None when tmux is missing.
+fn tmux_version() -> Option<String> {
+    let o = std::process::Command::new("tmux").arg("-V").env_remove("TMUX").env_remove("TMUX_PANE")
+        .stdin(Stdio::null()).output().ok().filter(|o| o.status.success())?;
+    Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+/// The doctor row for host terminals, from `tmux -V` output (None = not installed).
+fn tmux_row(version: Option<&str>) -> Value {
+    let Some(text) = version else {
+        return json!({"name": "tmux", "ok": true, "warn": true,
+            "detail": "install tmux for host terminals (desktop and phone)"});
+    };
+    let shown = text.trim().trim_start_matches("tmux").trim();
+    match dat_remote::server::term::tmux_version(text) {
+        None => json!({"name": "tmux", "ok": true, "warn": true, "detail": "could not read the tmux version"}),
+        Some(v) if v >= (2, 9) => json!({"name": "tmux", "ok": true, "detail": format!("tmux {shown}")}),
+        Some(_) => json!({"name": "tmux", "ok": false,
+            "detail": format!("tmux {shown} is too old for host terminals: upgrade to 2.9 or newer")}),
+    }
+}
+
 /// Which MCP rows `doctor` shows for the active profile's mcp.yaml: none without servers
 /// (config/agents.yaml is global, so a role with `mcp:` alone says nothing about this
 /// profile), only the failing config row when it doesn't parse, all of them otherwise.
@@ -932,6 +964,7 @@ pub fn doctor(root: &Path) -> Result<Vec<Value>> {
     };
     let mut out = Vec::new();
     out.push(if runs("git", &["--version"]) { ok("Git", "installed".into()) } else { fail("Git", "install git".into()) });
+    out.push(tmux_row(tmux_version().as_deref()));
     let docker = runs("docker", &["info"]);
     out.push(if docker { ok("Docker", "running".into()) }
         else { fail("Docker", "install Docker and make sure your user can run `docker info`".into()) });
@@ -1130,6 +1163,19 @@ fn existing_box_subnets() -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tmux_row_covers_missing_old_and_current() {
+        let row = |v| super::tmux_row(v);
+        let missing = row(None);
+        assert_eq!((missing["ok"].as_bool(), missing["warn"].as_bool()), (Some(true), Some(true)));
+        assert!(missing["detail"].as_str().unwrap().contains("install tmux"));
+        assert_eq!(row(Some("tmux 3.4"))["detail"], "tmux 3.4");
+        assert_eq!(row(Some("tmux next-3.5"))["ok"], true);
+        assert_eq!(row(Some("tmux 2.8"))["ok"], false);
+        assert_eq!(row(Some("tmux 2.9a"))["ok"], true);
+        assert_eq!(row(Some("garbage"))["warn"], true);
+    }
 
     fn workers_bundle(local: &str) -> (tempfile::TempDir, Connection) {
         let tmp = tempfile::tempdir().unwrap();
@@ -1551,6 +1597,31 @@ mod tests {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
             .block_on(apply(tmp.path(), &conn, "reset", json!({}))).unwrap();
         assert!(!local.exists());
+    }
+
+    #[test]
+    fn reset_keeps_remote_access() {
+        let tmp = fixture();
+        let local = tmp.path().join("config/local/default");
+        std::fs::create_dir_all(&local).unwrap();
+        let secret = "s".repeat(43);
+        std::fs::write(local.join("profile.yaml"), format!("review: {{auto: true}}\nworkers:\n  desk: {{ssh: mrc@desk.lan, root: ~/w, jobs: 2}}\nremote:\n  listen: [\"127.0.0.1:7777\"]\n  relay: {{url: \"wss://relay.example\", secret: {secret}}}\n")).unwrap();
+        let conn = crate::db::open(&tmp.path().join("state.db")).unwrap();
+        let after = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+            .block_on(apply(tmp.path(), &conn, "reset", json!({}))).unwrap();
+        let text = std::fs::read_to_string(local.join("profile.yaml")).unwrap();
+        let doc: serde_yaml::Value = serde_yaml::from_str(&text).unwrap();
+        assert_eq!(doc["workers"]["desk"]["jobs"], 2);
+        assert_eq!(doc["remote"]["relay"]["secret"], secret.as_str());
+        assert_eq!(doc["remote"]["listen"][0], "127.0.0.1:7777");
+        assert!(!text.contains("review"), "{text}");
+        assert_eq!(after["overrides"], false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(local.join("profile.yaml")).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 
     #[test]

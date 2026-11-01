@@ -1,8 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/dat", "crates/proxy", "crates/mcp-gateway", "app/src-tauri"]
+members = ["crates/api", "crates/core", "crates/dat", "crates/proxy", "crates/mcp-gateway", "crates/remote", "crates/relay", "app/src-tauri"]
 # The app needs webkit to build; keep `cargo test` fast and headless.
-default-members = ["crates/core", "crates/dat", "crates/proxy", "crates/mcp-gateway"]
+default-members = ["crates/api", "crates/core", "crates/dat", "crates/proxy", "crates/mcp-gateway", "crates/remote", "crates/relay"]
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -15,3 +15,5 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io
 base64 = "0.22"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 tempfile = "3"
+snow = "0.10"
+getrandom = "0.4"

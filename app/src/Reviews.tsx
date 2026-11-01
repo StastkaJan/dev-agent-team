@@ -65,8 +65,8 @@ export default function Reviews({ issues, onOpenIssue }: { issues: Issue[]; onOp
                 <tr key={r.key}>
                   <td><Link url={r.pr.url} label={`#${r.pr.id}`} /></td>
                   <td>{r.repo}</td>
-                  <td>{r.pr.author}</td>
-                  <td>{r.pr.title}</td>
+                  <td data-label="by">{r.pr.author}</td>
+                  <td className="wide">{r.pr.title}</td>
                   <td>{r.team_state ? <span className={`state s-${r.team_state.toLowerCase()}`}>{r.team_state}</span> : "–"}</td>
                   <td>
                     {active

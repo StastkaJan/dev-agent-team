@@ -14,6 +14,7 @@ interface Job {
   finished: any;
   entries: Entry[];
   next: number;
+  more: boolean;
 }
 
 /// One agent job: live transcript (polled while running), full input and output.
@@ -35,7 +36,7 @@ export default function JobView({ id, onClose }: { id: string; onClose: () => vo
         next.current = j.next;
         setJob(j);
         if (j.entries.length) setEntries((e) => [...e, ...j.entries]);
-        if (!j.finished) setTimeout(poll, 2000);
+        if (!j.finished || j.more) setTimeout(poll, j.more ? 0 : 2000);
       } catch (e) {
         setError(String(e));
       }

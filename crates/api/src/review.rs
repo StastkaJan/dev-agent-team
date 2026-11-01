@@ -1,0 +1,192 @@
+//! The branch diff behind in-app review.
+
+use crate::Host;
+use serde::Serialize;
+use serde_json::Value;
+
+#[derive(Serialize, Debug)]
+pub struct Review {
+    pub diff: String,
+    pub base: String,
+    pub branch: Option<String>,
+    pub pr_url: Option<String>,
+    /// The diff is only what came after the last push to the PR.
+    pub incremental: bool,
+    pub pr_body: Option<String>,
+    /// Review track: team-drafted comments (verified findings) to prefill.
+    pub pr_review: bool,
+    pub provider: Option<String>,
+    pub drafts: Vec<Value>,
+}
+
+impl Host {
+    /// Branch diff for in-app review, straight from the team's worktree.
+    pub async fn review(&self, key: String) -> Result<Review, String> {
+        // SQLite (5 s busy timeout) and git block: they run off the async runtime.
+        let h = Host::with_bin(self.root.clone(), self.bin.clone());
+        let (ctx, diff) = tokio::task::spawn_blocking(move || -> Result<(Value, String), String> {
+            let ctx: Value = h.open()?
+                .query_row("SELECT ctx FROM issues WHERE key = ?1", [&key], |r| r.get::<_, String>(0))
+                .map_err(|e| format!("{key}: {e}"))
+                .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))?;
+            let (Some(wt), Some(base)) = (ctx["worktree"].as_str(), since(&ctx)) else {
+                return Err("no code yet: the team hasn't started this issue's worktree".into());
+            };
+            if let Some(worker) = ctx["worker"].as_str() {
+                return Err(format!("this run's worktree is on worker {worker}; review it there"));
+            }
+            let diff = branch_diff(std::path::Path::new(wt), base)?;
+            Ok((ctx, diff))
+        }).await.map_err(|e| e.to_string())??;
+        let base = since(&ctx).unwrap_or_default();
+        let config = self.settings().await?;
+        let provider = config["repos"].as_array().and_then(|repos| repos.iter().find(|r| r["name"] == ctx["repo"]))
+            .and_then(|r| r["vcs"].as_str()).map(String::from);
+        Ok(Review {
+            provider,
+            diff,
+            base: base.to_string(),
+            branch: ctx["branch"].as_str().map(String::from),
+            pr_url: ctx["pr"]["url"].as_str().map(String::from),
+            incremental: ctx["pushed_sha"].is_string(),
+            pr_body: ctx["pr_body"].as_str().map(String::from),
+            pr_review: ctx["review"].is_object(),
+            drafts: ctx["review"]["findings"].as_array().or(ctx["self_review"]["findings"].as_array()).cloned().unwrap_or_default(),
+        })
+    }
+}
+
+/// Where the diff starts. After a push, only what came since it: the PR already has the rest.
+fn since(ctx: &Value) -> Option<&str> {
+    ctx["pushed_sha"].as_str().or(ctx["base_sha"].as_str())
+}
+
+/// Largest diff the app shows.
+const MAX_DIFF: usize = 16 << 20;
+
+/// `git diff base...HEAD` of worktree `wt`, at most MAX_DIFF bytes.
+fn branch_diff(wt: &std::path::Path, base: &str) -> Result<String, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    // The agent can rewrite the worktree's .git: git runs on its pinned git dir, without
+    // external diff drivers or textconv.
+    let mut child = dat_core::git::pinned_cmd(wt)
+        .map_err(|e| e.to_string())?
+        .args(["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-U5", &format!("{base}...HEAD")])
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut stderr = child.stderr.take().unwrap();
+    let drain = std::thread::spawn(move || { let mut s = Vec::new(); let _ = stderr.read_to_end(&mut s); s });
+    let mut stdout = child.stdout.take().unwrap();
+    let mut diff = Vec::new();
+    let read = (&mut stdout).take(MAX_DIFF as u64 + 1).read_to_end(&mut diff);
+    if read.is_err() || diff.len() > MAX_DIFF {
+        // No need for the rest: git stops here.
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = drain.join();
+        read.map_err(|e| e.to_string())?;
+        return Err(format!("diff is too large to review in the app (more than {MAX_DIFF} bytes)"));
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let err = drain.join().unwrap_or_default();
+    if !status.success() {
+        return Err(String::from_utf8_lossy(&err).into_owned());
+    }
+    Ok(String::from_utf8_lossy(&diff).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::testing::TestHost;
+    use serde_json::Value;
+
+    #[tokio::test]
+    async fn review_needs_a_local_worktree() {
+        let t = TestHost::new();
+        t.sql(r#"INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES
+                   ('T-1', 'CHUNKS', 1, 1, '{}'),
+                   ('T-2', 'CHUNKS', 1, 1, '{"worktree":"/w","base_sha":"abc","worker":"tower"}');"#);
+        assert!(t.host.review("T-1".into()).await.unwrap_err().starts_with("no code yet"));
+        assert_eq!(t.host.review("T-2".into()).await.unwrap_err(), "this run's worktree is on worker tower; review it there");
+    }
+
+    #[tokio::test]
+    async fn a_locked_db_does_not_stall_the_runtime() {
+        let t = TestHost::new();
+        t.sql("INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('T-1', 'CHUNKS', 1, 1, '{}')");
+        let lock = t.host.open().unwrap();
+        lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let start = std::time::Instant::now();
+        let timer = async {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            start.elapsed()
+        };
+        let (review, elapsed) = tokio::join!(t.host.review("T-1".into()), timer);
+        assert!(review.unwrap_err().contains("database is locked"));
+        assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
+    }
+
+    fn git(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git").arg("-C").arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    /// A repo whose `feature` branch changes a.txt to `change` after `base`; its ctx.
+    fn repo_with_branch(t: &TestHost, change: &str) -> String {
+        let repo = t.dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "base"]);
+        let base = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["checkout", "-qb", "feature"]);
+        std::fs::write(repo.join("a.txt"), change).unwrap();
+        git(&repo, &["commit", "-qam", "change"]);
+        std::fs::write(dat_core::git::pin_path(&repo), repo.join(".git").as_os_str().as_encoded_bytes()).unwrap();
+        serde_json::json!({"worktree": repo, "base_sha": base, "branch": "feature", "repo": "app", "pr_body": "body"}).to_string()
+    }
+
+    #[tokio::test]
+    async fn review_shows_the_branch_diff() {
+        let t = TestHost::new();
+        t.fake_dat(r#"echo '{"repos":[{"name":"app","vcs":"github"}]}'"#);
+        let ctx = repo_with_branch(&t, "two\n");
+        t.host.open().unwrap().execute("INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('T-1', 'CHUNKS', 1, 1, ?1)", [&ctx]).unwrap();
+        let r = t.host.review("T-1".into()).await.unwrap();
+        assert!(r.diff.contains("-one\n+two\n"), "{}", r.diff);
+        assert_eq!((r.branch.as_deref(), r.provider.as_deref(), r.pr_body.as_deref(), r.pr_review), (Some("feature"), Some("github"), Some("body"), false));
+    }
+
+    #[tokio::test]
+    async fn after_a_push_review_shows_only_what_came_since() {
+        let t = TestHost::new();
+        t.fake_dat(r#"echo '{}'"#);
+        let mut ctx: Value = serde_json::from_str(&repo_with_branch(&t, "two\n")).unwrap();
+        let repo = t.dir.path().join("repo");
+        let pushed = git(&repo, &["rev-parse", "HEAD"]);
+        std::fs::write(repo.join("a.txt"), "three\n").unwrap();
+        git(&repo, &["commit", "-qam", "after push"]);
+        ctx["pushed_sha"] = pushed.clone().into();
+        ctx["self_review"] = serde_json::json!({"findings": [{"body": "check this"}]});
+        t.host.open().unwrap().execute("INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('T-1', 'CHUNKS', 1, 1, ?1)", [ctx.to_string()]).unwrap();
+        let r = t.host.review("T-1".into()).await.unwrap();
+        assert!(r.diff.contains("-two\n+three\n") && !r.diff.contains("-one"), "{}", r.diff);
+        assert_eq!((r.base.as_str(), r.incremental), (pushed.as_str(), true));
+        assert_eq!(r.drafts, [serde_json::json!({"body": "check this"})]);
+    }
+
+    #[tokio::test]
+    async fn a_huge_diff_is_refused() {
+        let t = TestHost::new();
+        t.fake_dat(r#"echo '{}'"#);
+        let ctx = repo_with_branch(&t, &"x".repeat(17 << 20));
+        t.host.open().unwrap().execute("INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('T-1', 'CHUNKS', 1, 1, ?1)", [&ctx]).unwrap();
+        let e = t.host.review("T-1".into()).await.unwrap_err();
+        assert_eq!(e, "diff is too large to review in the app (more than 16777216 bytes)");
+    }
+}

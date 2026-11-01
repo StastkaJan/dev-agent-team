@@ -1,0 +1,920 @@
+//! dat-relay: a WebSocket forwarder that only ever sees Noise ciphertext.
+//!
+//! Endpoints (plain WS; TLS comes from a reverse proxy):
+//! - `GET /v1/host`: the host control socket. The header `X-Dat-Relay-Secret` carries the host
+//!   secret (32 random bytes, base64url; never in the path, proxies log paths); the room is
+//!   the first 16 bytes of its SHA-256, base64url. One per room; a newer one replaces the
+//!   older, which is closed with 4409.
+//! - `GET /v1/phone/<room>`: a phone. The relay tells the host `{"incoming":"<id>"}` on the
+//!   control socket and waits for the host's data socket.
+//! - `GET /v1/host/<id>` (same header): the host's data socket for that phone. Binary messages are
+//!   forwarded both ways untouched.
+//!
+//! With an allow-list (`Limits::allow`) only the listed rooms may register (else 4403), and
+//! phones for other rooms get 4404.
+//!
+//! Every client is untrusted: memory per connection is bounded by the message cap, every wait
+//! has a timeout, nothing here parses a binary frame, and payloads are never logged.
+use anyhow::Result;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+use futures_util::future::try_join_all;
+use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::{SinkExt, StreamExt};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::time::{Duration, Instant};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot, Semaphore};
+use tokio::task::JoinSet;
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::http::StatusCode;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+use tokio_tungstenite::WebSocketStream;
+
+/// One Noise message (copy of dat-remote's `wire::MAX_NOISE`, kept here so the relay stays tiny).
+pub const MAX_NOISE: usize = 65535;
+
+pub const CLOSE_UNSUPPORTED: u16 = 1003;
+pub const CLOSE_POLICY: u16 = 1008;
+pub const CLOSE_BAD_ROOM: u16 = 4400;
+pub const CLOSE_FORBIDDEN: u16 = 4403;
+pub const CLOSE_OFFLINE: u16 = 4404;
+pub const CLOSE_TIMEOUT: u16 = 4408;
+pub const CLOSE_REPLACED: u16 = 4409;
+pub const CLOSE_BUSY: u16 = 4429;
+
+/// The WebSocket upgrade must finish within this.
+const UPGRADE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upgrades in progress at once, across all clients.
+const MAX_UPGRADES: usize = 256;
+/// Upgrades in progress at once from one TCP peer (not applied behind a proxy, where every
+/// peer is the proxy).
+const MAX_UPGRADES_PER_IP: usize = 4;
+/// A single send to a peer that stopped reading fails after this.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// A close frame gets this long to be sent, and the peer this long to answer it.
+const CLOSE_TIMEOUT_EACH: Duration = Duration::from_secs(2);
+/// What a phone may send before the host's data socket arrives, at most.
+const MAX_EARLY_MSGS: usize = 4;
+const MAX_EARLY_BYTES: usize = 16 * 1024;
+/// Room events queued toward one host control socket.
+const CONTROL_QUEUE: usize = 16;
+
+#[derive(Clone, Debug)]
+pub struct Limits {
+    /// Rooms (hosts with a control socket) at once.
+    pub max_rooms: usize,
+    /// Phones waiting for the host to dial in, per room.
+    pub max_pending: usize,
+    /// Open sockets per client IP.
+    pub max_per_ip: usize,
+    /// How long a phone waits for the host's data socket.
+    pub splice_timeout: Duration,
+    /// A spliced pair with no traffic either way for this long is closed.
+    pub idle: Duration,
+    /// Take the client IP from the last `X-Forwarded-For` entry (only behind a reverse proxy).
+    pub trust_forwarded: bool,
+    /// The rooms hosts may register; None: any host may (an open relay).
+    pub allow: Option<AllowList>,
+}
+
+/// The rooms a relay serves. Shared, so it can be replaced while running (SIGHUP).
+#[derive(Clone, Debug, Default)]
+pub struct AllowList(Arc<RwLock<HashSet<String>>>);
+
+impl AllowList {
+    pub fn new(rooms: impl IntoIterator<Item = String>) -> AllowList {
+        AllowList(Arc::new(RwLock::new(rooms.into_iter().collect())))
+    }
+
+    /// Replace the rooms; hosts already registered stay until they reconnect.
+    pub fn set(&self, rooms: impl IntoIterator<Item = String>) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = rooms.into_iter().collect();
+    }
+
+    pub fn allows(&self, room: &str) -> bool {
+        self.0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(room)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// An allow-list file: one room per line; `#` starts a comment; blank lines are skipped.
+pub fn parse_rooms(text: &str) -> Result<Vec<String>> {
+    let mut rooms = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let room = line.split('#').next().unwrap_or_default().trim();
+        if room.is_empty() {
+            continue;
+        }
+        if !valid_id(room) {
+            anyhow::bail!(
+                "line {}: not a room id (22 base64url chars; `dat remote relay show` prints it)",
+                i + 1
+            );
+        }
+        rooms.push(room.to_string());
+    }
+    Ok(rooms)
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            max_rooms: 1000,
+            max_pending: 8,
+            max_per_ip: 32,
+            splice_timeout: Duration::from_secs(10),
+            idle: Duration::from_secs(180),
+            trust_forwarded: false,
+            allow: None,
+        }
+    }
+}
+
+type Ws = WebSocketStream<TcpStream>;
+
+/// What a data socket hands to the phone task waiting for it. Holding the guard keeps the
+/// host's IP slot for as long as the pair lives.
+struct Handoff {
+    ws: Ws,
+    _guard: IpGuard,
+}
+
+struct Room {
+    gen: u64,
+    /// Dropping this sender tells the control task it was replaced.
+    control: mpsc::Sender<String>,
+    pending: HashMap<String, oneshot::Sender<Handoff>>,
+}
+
+struct State {
+    limits: Limits,
+    rooms: Mutex<HashMap<String, Room>>,
+    ips: Mutex<HashMap<IpAddr, usize>>,
+    /// Upgrades in progress per TCP peer.
+    upgrading: Mutex<HashMap<IpAddr, usize>>,
+    gen: AtomicU64,
+    upgrades: Arc<Semaphore>,
+}
+
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A slot in one of the per-IP counts; dropping it gives the slot back.
+struct IpGuard {
+    state: Arc<State>,
+    ip: IpAddr,
+    upgrade: bool,
+}
+
+impl Drop for IpGuard {
+    fn drop(&mut self) {
+        let mut ips = locked(self.state.count(self.upgrade));
+        if let Some(n) = ips.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                ips.remove(&self.ip);
+            }
+        }
+    }
+}
+
+impl State {
+    /// Whether hosts may register `room` (always, without an allow-list).
+    fn allowed(&self, room: &str) -> bool {
+        self.limits.allow.as_ref().is_none_or(|a| a.allows(room))
+    }
+
+    fn count(&self, upgrade: bool) -> &Mutex<HashMap<IpAddr, usize>> {
+        if upgrade {
+            &self.upgrading
+        } else {
+            &self.ips
+        }
+    }
+
+    /// An open-socket slot for `ip`.
+    fn ip_slot(self: &Arc<Self>, ip: IpAddr) -> Option<IpGuard> {
+        self.slot(ip, false, self.limits.max_per_ip)
+    }
+
+    /// An upgrade-in-progress slot for the TCP peer `ip`.
+    fn upgrade_slot(self: &Arc<Self>, ip: IpAddr) -> Option<IpGuard> {
+        self.slot(ip, true, MAX_UPGRADES_PER_IP)
+    }
+
+    fn slot(self: &Arc<Self>, ip: IpAddr, upgrade: bool, cap: usize) -> Option<IpGuard> {
+        let ip = ip_key(ip);
+        let mut ips = locked(self.count(upgrade));
+        let n = ips.entry(ip).or_insert(0);
+        if *n >= cap {
+            return None;
+        }
+        *n += 1;
+        Some(IpGuard {
+            state: self.clone(),
+            ip,
+            upgrade,
+        })
+    }
+}
+
+/// Serve on the listeners until the future is dropped (accept errors are retried).
+pub async fn run(listeners: Vec<TcpListener>, limits: Limits) -> Result<()> {
+    if limits.allow.is_none() {
+        eprintln!("open relay: any host may register a room (use --allow-room)");
+    }
+    let state = Arc::new(State {
+        limits,
+        rooms: Mutex::new(HashMap::new()),
+        ips: Mutex::new(HashMap::new()),
+        upgrading: Mutex::new(HashMap::new()),
+        gen: AtomicU64::new(0),
+        upgrades: Arc::new(Semaphore::new(MAX_UPGRADES)),
+    });
+    // The accept loops are futures, not tasks, so dropping `run` drops every connection too.
+    try_join_all(listeners.into_iter().map(|l| accept_loop(l, state.clone()))).await?;
+    Ok(())
+}
+
+async fn accept_loop(listener: TcpListener, state: Arc<State>) -> Result<()> {
+    let mut conns = JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((stream, peer)) => {
+                    conns.spawn(connection(state.clone(), stream, peer));
+                }
+                // Out of file descriptors and the like: back off instead of spinning.
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            },
+            Some(_) = conns.join_next(), if !conns.is_empty() => {}
+        }
+    }
+}
+
+enum Route {
+    Control(String),
+    Phone(String),
+    Data(String, String),
+    /// A well-formed path whose secret, room or connection id isn't the right base64url.
+    BadId,
+}
+
+fn is_b64url(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+fn valid_id(s: &str) -> bool {
+    s.len() == 22 && s.bytes().all(is_b64url)
+}
+
+/// The room a host secret (32 random bytes, base64url, 43 chars) owns: the first 16 bytes of
+/// its SHA-256, base64url. None when it isn't a well-formed secret.
+pub fn room_of_secret(secret: &str) -> Option<String> {
+    if secret.len() != 43 || !secret.bytes().all(is_b64url) {
+        return None;
+    }
+    let bytes = B64.decode(secret).ok()?;
+    if bytes.len() != 32 {
+        return None;
+    }
+    Some(B64.encode(&Sha256::digest(&bytes)[..16]))
+}
+
+/// Header carrying the host secret (never the path: proxies log request lines).
+pub const SECRET_HEADER: &str = "x-dat-relay-secret";
+
+/// None for a path that isn't one of ours at all. `secret` is the secret header's value.
+fn route(path: &str, secret: Option<&str>) -> Option<Route> {
+    let parts: Vec<&str> = path.strip_prefix('/')?.split('/').collect();
+    let room = secret.and_then(room_of_secret);
+    Some(match parts.as_slice() {
+        ["v1", "host"] => match room {
+            Some(room) => Route::Control(room),
+            None => Route::BadId,
+        },
+        ["v1", "phone", r] if valid_id(r) => Route::Phone(r.to_string()),
+        // Anything that isn't a live connection id (a secret-like segment included) simply
+        // finds nothing: 4404.
+        ["v1", "host", id] => match room {
+            Some(room) => Route::Data(room, id.to_string()),
+            None => Route::BadId,
+        },
+        ["v1", "phone", _] => Route::BadId,
+        _ => return None,
+    })
+}
+
+/// The client IP in the last `X-Forwarded-For` entry (the one our proxy appended).
+fn forwarded_ip(h: &str) -> Option<IpAddr> {
+    h.rsplit(',').next()?.trim().parse().ok()
+}
+
+/// What a per-IP slot is counted on: IPv4-mapped IPv6 is the IPv4 address, and an IPv6 client
+/// is its /64 (one subscriber can use any address in it).
+fn ip_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let mut o = v6.octets();
+                o[8..].fill(0);
+                IpAddr::V6(o.into())
+            }
+        },
+    }
+}
+
+fn config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(MAX_NOISE + 1))
+        .max_frame_size(Some(MAX_NOISE + 1))
+}
+
+fn log(room: &str, event: &str) {
+    // A room id is a capability: only a prefix is ever logged.
+    eprintln!("room {} {event}", &room[..room.len().min(6)]);
+}
+
+/// The route and forwarded client IP the upgrade callback saw.
+type Found = Arc<Mutex<Option<(Route, Option<IpAddr>)>>>;
+
+#[allow(clippy::result_large_err)]
+async fn connection(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
+    // Before the upgrade the per-IP slots are keyed by the TCP peer, unless a proxy fronts us
+    // (then every peer is the proxy: no upgrade cap, and the open-socket slot is taken after
+    // the upgrade). Refusals here just drop the TCP connection: there is no WS to close yet.
+    let (pre_slot, upgrading) = if state.limits.trust_forwarded {
+        (None, None)
+    } else {
+        let Some(open) = state.ip_slot(peer.ip()) else {
+            return;
+        };
+        let Some(up) = state.upgrade_slot(peer.ip()) else {
+            return;
+        };
+        (Some(open), Some(up))
+    };
+    let Ok(permit) = state.upgrades.clone().try_acquire_owned() else {
+        return;
+    };
+    let found: Found = Arc::new(Mutex::new(None));
+    let slot = found.clone();
+    let check = move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+        let secret = req
+            .headers()
+            .get(SECRET_HEADER)
+            .and_then(|v| v.to_str().ok());
+        match route(req.uri().path(), secret) {
+            Some(r) => {
+                let fwd = req
+                    .headers()
+                    .get_all("x-forwarded-for")
+                    .iter()
+                    .next_back()
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(forwarded_ip);
+                *locked(&slot) = Some((r, fwd));
+                Ok(resp)
+            }
+            None => {
+                let mut r = ErrorResponse::new(Some("not found".into()));
+                *r.status_mut() = StatusCode::NOT_FOUND;
+                Err(r)
+            }
+        }
+    };
+    let up = tokio::time::timeout(
+        UPGRADE_TIMEOUT,
+        tokio_tungstenite::accept_hdr_async_with_config(stream, check, Some(config())),
+    )
+    .await;
+    drop((permit, upgrading));
+    let Ok(Ok(ws)) = up else { return };
+    let Some((route, fwd)) = locked(&found).take() else {
+        return;
+    };
+    let guard = match pre_slot {
+        Some(g) => g,
+        None => match state.ip_slot(fwd.unwrap_or(peer.ip())) {
+            Some(g) => g,
+            None => return close(ws, CLOSE_BUSY, "busy").await,
+        },
+    };
+    match route {
+        Route::BadId => close(ws, CLOSE_BAD_ROOM, "bad room").await,
+        Route::Control(room) if !state.allowed(&room) => {
+            log(&room, "refused: room not allowed");
+            close(ws, CLOSE_FORBIDDEN, "room not allowed").await
+        }
+        Route::Control(room) => control(state, ws, room, guard).await,
+        // As if offline: a phone learns nothing about which rooms are allowed.
+        Route::Phone(room) if !state.allowed(&room) => {
+            close(ws, CLOSE_OFFLINE, "host offline").await
+        }
+        Route::Phone(room) => phone(state, ws, room, guard).await,
+        Route::Data(room, id) => {
+            let tx = locked(&state.rooms)
+                .get_mut(&room)
+                .and_then(|r| r.pending.remove(&id));
+            match tx {
+                None => close(ws, CLOSE_OFFLINE, "unknown connection").await,
+                Some(tx) => {
+                    if let Err(h) = tx.send(Handoff { ws, _guard: guard }) {
+                        close(h.ws, CLOSE_OFFLINE, "phone gone").await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Send a close frame, then wait briefly for the peer's answer so the frame isn't lost to a reset.
+async fn close(mut ws: Ws, code: u16, reason: &str) {
+    let frame = CloseFrame {
+        code: code.into(),
+        reason: reason.into(),
+    };
+    if tokio::time::timeout(CLOSE_TIMEOUT_EACH, ws.send(Message::Close(Some(frame))))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT_EACH, async {
+        while let Some(Ok(_)) = ws.next().await {}
+    })
+    .await;
+}
+
+async fn control(state: Arc<State>, mut ws: Ws, room: String, _guard: IpGuard) {
+    let (tx, mut rx) = mpsc::channel::<String>(CONTROL_QUEUE);
+    let gen = state.gen.fetch_add(1, Ordering::Relaxed);
+    let admitted = {
+        let mut rooms = locked(&state.rooms);
+        if !rooms.contains_key(&room) && rooms.len() >= state.limits.max_rooms {
+            false
+        } else {
+            let pending = rooms
+                .remove(&room)
+                .map(|old| old.pending)
+                .unwrap_or_default();
+            // Dropping the old room's sender is what closes the old control socket (4409).
+            rooms.insert(
+                room.clone(),
+                Room {
+                    gen,
+                    control: tx,
+                    pending,
+                },
+            );
+            true
+        }
+    };
+    if !admitted {
+        log(&room, "refused: too many rooms");
+        return close(ws, CLOSE_BUSY, "busy").await;
+    }
+    log(&room, "host connected");
+
+    let idle = state.limits.idle;
+    // The first tick is immediate: a Ping right after registering tells the host (and the
+    // tests) that the room is live.
+    let mut tick = tokio::time::interval((idle / 3).max(Duration::from_millis(10)));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut heard = Instant::now();
+    let mut replaced = false;
+    let mut violation = false;
+    let mut quiet = false;
+    loop {
+        tokio::select! {
+            id = rx.recv() => match id {
+                Some(id) => {
+                    let text = format!("{{\"incoming\":\"{id}\"}}");
+                    if !send(&mut ws, Message::Text(text.into())).await { break }
+                }
+                None => { replaced = true; break }
+            },
+            _ = tick.tick() => {
+                if heard.elapsed() >= idle { quiet = true; break }
+                if !send(&mut ws, Message::Ping(Vec::new().into())).await { break }
+            }
+            m = ws.next() => match m {
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => heard = Instant::now(),
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                // The host says nothing on the control socket.
+                Some(Ok(_)) => { violation = true; break }
+            },
+        }
+    }
+    if replaced {
+        log(&room, "host replaced");
+        return close(ws, CLOSE_REPLACED, "replaced").await;
+    }
+    {
+        let mut rooms = locked(&state.rooms);
+        if rooms.get(&room).is_some_and(|r| r.gen == gen) {
+            // Dropping the pending senders fails the waiting phones right away.
+            rooms.remove(&room);
+        }
+    }
+    log(&room, "host gone");
+    if violation {
+        close(ws, CLOSE_POLICY, "control socket is for the relay only").await;
+    } else if quiet {
+        close(ws, CLOSE_TIMEOUT, "idle").await;
+    }
+}
+
+async fn send(ws: &mut Ws, m: Message) -> bool {
+    matches!(
+        tokio::time::timeout(WRITE_TIMEOUT, ws.send(m)).await,
+        Ok(Ok(()))
+    )
+}
+
+enum Admit {
+    Wait(oneshot::Receiver<Handoff>, String),
+    Refuse(u16, &'static str),
+}
+
+async fn phone(state: Arc<State>, ws: Ws, room: String, guard: IpGuard) {
+    let mut id = [0u8; 16];
+    if getrandom::fill(&mut id).is_err() {
+        return close(ws, CLOSE_OFFLINE, "unavailable").await;
+    }
+    let id = B64.encode(id);
+    let admit = {
+        let mut rooms = locked(&state.rooms);
+        match rooms.get_mut(&room) {
+            None => Admit::Refuse(CLOSE_OFFLINE, "host offline"),
+            Some(r) if r.pending.len() >= state.limits.max_pending => {
+                Admit::Refuse(CLOSE_BUSY, "busy")
+            }
+            Some(r) => match r.control.try_send(id.clone()) {
+                Err(mpsc::error::TrySendError::Full(_)) => Admit::Refuse(CLOSE_BUSY, "busy"),
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    Admit::Refuse(CLOSE_OFFLINE, "host offline")
+                }
+                Ok(()) => {
+                    let (tx, rx) = oneshot::channel();
+                    r.pending.insert(id.clone(), tx);
+                    Admit::Wait(rx, id)
+                }
+            },
+        }
+    };
+    let (rx, id) = match admit {
+        Admit::Refuse(code, why) => return close(ws, code, why).await,
+        Admit::Wait(rx, id) => (rx, id),
+    };
+    log(&room, "phone waiting");
+
+    // While waiting, keep reading the phone: its Noise first message usually arrives before
+    // the host's data socket does (a little is kept and passed on), and a phone that goes away
+    // frees its slots at once.
+    let mut ws = ws;
+    let mut rx = rx;
+    let mut early: Vec<Message> = Vec::new();
+    let mut early_bytes = 0;
+    let deadline = tokio::time::sleep(state.limits.splice_timeout);
+    tokio::pin!(deadline);
+    let waited = loop {
+        tokio::select! {
+            h = &mut rx => break match h {
+                Ok(h) => Waited::Host(Box::new(h)),
+                Err(_) => Waited::HostGone,
+            },
+            _ = &mut deadline => break Waited::Timeout,
+            m = ws.next() => match m {
+                Some(Ok(Message::Binary(b))) => {
+                    early_bytes += b.len();
+                    if early.len() >= MAX_EARLY_MSGS || early_bytes > MAX_EARLY_BYTES {
+                        break Waited::Refuse(CLOSE_POLICY, "wait for the host");
+                    }
+                    early.push(Message::Binary(b));
+                }
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                Some(Ok(Message::Text(_) | Message::Frame(_))) => {
+                    break Waited::Refuse(CLOSE_UNSUPPORTED, "binary only")
+                }
+                Some(Ok(Message::Close(_))) => break Waited::PhoneClosed,
+                _ => break Waited::PhoneGone,
+            },
+        }
+    };
+    if !matches!(waited, Waited::Host(_) | Waited::HostGone) {
+        if let Some(r) = locked(&state.rooms).get_mut(&room) {
+            r.pending.remove(&id);
+        }
+    }
+    match waited {
+        Waited::Host(host) => {
+            log(&room, "spliced");
+            let how = splice(ws, host.ws, state.limits.idle, early).await;
+            drop(guard);
+            log(&room, &format!("pair closed: {how}"));
+        }
+        Waited::HostGone => close(ws, CLOSE_OFFLINE, "host offline").await,
+        Waited::PhoneGone => log(&room, "phone left while waiting"),
+        Waited::PhoneClosed => {
+            log(&room, "phone left while waiting");
+            // Reading on sends the close reply tungstenite queued, then ends.
+            let _ = tokio::time::timeout(CLOSE_TIMEOUT_EACH, async {
+                while let Some(Ok(_)) = ws.next().await {}
+            })
+            .await;
+        }
+        Waited::Timeout => {
+            log(&room, "splice timeout");
+            close(ws, CLOSE_TIMEOUT, "splice timeout").await;
+        }
+        Waited::Refuse(code, why) => close(ws, code, why).await,
+    }
+}
+
+enum Waited {
+    Host(Box<Handoff>),
+    HostGone,
+    PhoneGone,
+    /// The phone sent a close frame: it gets the reply.
+    PhoneClosed,
+    Timeout,
+    Refuse(u16, &'static str),
+}
+
+/// Milliseconds since `base` of the last frame received from one leg.
+struct Activity {
+    base: Instant,
+    last: AtomicU64,
+}
+
+impl Activity {
+    fn new(base: Instant) -> Activity {
+        Activity {
+            base,
+            last: AtomicU64::new(0),
+        }
+    }
+    fn touch(&self) {
+        self.last
+            .store(self.base.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+    fn since(&self) -> Duration {
+        Duration::from_millis(
+            (self.base.elapsed().as_millis() as u64)
+                .saturating_sub(self.last.load(Ordering::Relaxed)),
+        )
+    }
+}
+
+enum End {
+    /// The peer closed (or dropped); carries its close frame if any.
+    Closed(Option<CloseFrame>),
+    /// The peer sent something the relay doesn't carry.
+    Violation,
+    /// The other side stopped reading.
+    Stalled,
+    /// Reading from the peer failed (1009 for an oversize message, else 1011).
+    Failed(u16),
+}
+
+type Sink = tokio::sync::Mutex<SplitSink<Ws, Message>>;
+
+/// Forward every binary message from `rx` to `tx` as is. Ping and Pong are per hop: they count
+/// as this leg's activity (`act`) and go no further, so neither end can take the relay's
+/// answers for the other end's.
+async fn pump(rx: &mut SplitStream<Ws>, tx: &Sink, act: &Activity) -> End {
+    loop {
+        let m = match rx.next().await {
+            Some(Ok(m)) => m,
+            None => return End::Closed(None),
+            Some(Err(WsError::Capacity(_))) => return End::Failed(1009),
+            Some(Err(_)) => return End::Failed(1011),
+        };
+        act.touch();
+        let out = match m {
+            Message::Binary(_) => m,
+            Message::Ping(_) | Message::Pong(_) => continue,
+            Message::Close(f) => return End::Closed(f),
+            // Text frames have no place on a data socket.
+            Message::Text(_) | Message::Frame(_) => return End::Violation,
+        };
+        if !send_on(tx, out).await {
+            return End::Stalled;
+        }
+    }
+}
+
+/// One send on a shared half, the wait for the lock included, within the write timeout.
+async fn send_on(tx: &Sink, m: Message) -> bool {
+    matches!(
+        tokio::time::timeout(WRITE_TIMEOUT, async { tx.lock().await.send(m).await }).await,
+        Ok(Ok(()))
+    )
+}
+
+/// What to tell (the side that was read, the side that was written) and why it ended.
+type Verdict = (Option<CloseFrame>, Option<CloseFrame>, &'static str);
+
+fn verdict(e: End) -> Verdict {
+    match e {
+        End::Closed(f) => (None, f.or_else(|| frame(1000, "closed")), "closed"),
+        End::Violation => (
+            frame(CLOSE_UNSUPPORTED, "binary only"),
+            frame(CLOSE_UNSUPPORTED, "binary only"),
+            "text frame",
+        ),
+        // The side that was read is the healthy one.
+        End::Stalled => (frame(CLOSE_TIMEOUT, "peer stalled"), None, "peer stalled"),
+        End::Failed(c) => (None, frame(c, "relay read error"), "read error"),
+    }
+}
+
+/// Carry the pair until either side ends or either leg is silent for `idle`: the relay pings
+/// each leg every `idle / 3`, and a leg that answers nothing is dead. Returns why it ended.
+/// `early` is what the phone sent while waiting; it goes to the host first, unchanged.
+async fn splice(a: Ws, b: Ws, idle: Duration, early: Vec<Message>) -> &'static str {
+    let (a_tx, mut a_rx) = a.split();
+    let (b_tx, mut b_rx) = b.split();
+    let (a_tx, b_tx): (Sink, Sink) = (a_tx.into(), b_tx.into());
+    let base = Instant::now();
+    let (a_act, b_act) = (Activity::new(base), Activity::new(base));
+    let mut flushed = true;
+    for m in early {
+        if !send_on(&b_tx, m).await {
+            flushed = false;
+            break;
+        }
+    }
+    // (close for a, close for b, reason)
+    let (to_a, to_b, why) = if !flushed {
+        (frame(CLOSE_TIMEOUT, "peer stalled"), None, "peer stalled")
+    } else {
+        let watch = async {
+            loop {
+                let quiet = a_act.since().max(b_act.since());
+                if quiet >= idle {
+                    return;
+                }
+                tokio::time::sleep(idle - quiet).await;
+            }
+        };
+        // true: the ping to `a` didn't go out (a stopped reading); false: the one to `b`.
+        let keepalive = async {
+            let mut tick = tokio::time::interval((idle / 3).max(Duration::from_millis(10)));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // The first tick is immediate: both legs were just heard.
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                if !send_on(&a_tx, Message::Ping(Vec::new().into())).await {
+                    return true;
+                }
+                if !send_on(&b_tx, Message::Ping(Vec::new().into())).await {
+                    return false;
+                }
+            }
+        };
+        tokio::select! {
+            e = pump(&mut a_rx, &b_tx, &a_act) => verdict(e),
+            e = pump(&mut b_rx, &a_tx, &b_act) => {
+                let (src, dst, why) = verdict(e);
+                (dst, src, why)
+            },
+            _ = watch => (frame(CLOSE_TIMEOUT, "idle"), frame(CLOSE_TIMEOUT, "idle"), "idle"),
+            a_stalled = keepalive => if a_stalled {
+                (None, frame(CLOSE_TIMEOUT, "peer stalled"), "peer stalled")
+            } else {
+                (frame(CLOSE_TIMEOUT, "peer stalled"), None, "peer stalled")
+            },
+        }
+    };
+    let (mut a_tx, mut b_tx) = (a_tx.into_inner(), b_tx.into_inner());
+    tokio::join!(
+        finish(&mut a_tx, &mut a_rx, to_a),
+        finish(&mut b_tx, &mut b_rx, to_b)
+    );
+    why
+}
+
+fn frame(code: u16, reason: &str) -> Option<CloseFrame> {
+    Some(CloseFrame {
+        code: code.into(),
+        reason: reason.into(),
+    })
+}
+
+/// Close one half with `f` (reserved codes such as 1005/1006 can't go on the wire: use 1000),
+/// then wait briefly for the peer to answer.
+async fn finish(tx: &mut SplitSink<Ws, Message>, rx: &mut SplitStream<Ws>, f: Option<CloseFrame>) {
+    let f = f.map(|mut f| {
+        if !f.code.is_allowed() {
+            f.code = 1000.into();
+        }
+        f
+    });
+    let sent = tokio::time::timeout(CLOSE_TIMEOUT_EACH, tx.send(Message::Close(f))).await;
+    if !matches!(sent, Ok(Ok(()))) {
+        return;
+    }
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT_EACH, async {
+        while let Some(Ok(_)) = rx.next().await {}
+    })
+    .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rooms_file_has_one_room_per_line_and_comments() {
+        let (a, b) = ("A".repeat(22), "b-_".repeat(7) + "c");
+        let text = format!("# my hosts\n{a}\n\n  {b}  # laptop\n#{a}x\n");
+        assert_eq!(parse_rooms(&text).unwrap(), vec![a.clone(), b]);
+        assert_eq!(parse_rooms("").unwrap(), Vec::<String>::new());
+        let e = parse_rooms(&format!("{a}\nshort\n")).unwrap_err().to_string();
+        assert!(e.contains("line 2"), "{e}");
+        // A secret (43 chars) is not a room: refuse it rather than take it.
+        assert!(parse_rooms(&B64.encode([1u8; 32])).is_err());
+    }
+
+    #[test]
+    fn forwarded_ip_takes_the_last_entry() {
+        assert_eq!(
+            forwarded_ip("203.0.113.9"),
+            Some("203.0.113.9".parse().unwrap())
+        );
+        assert_eq!(
+            forwarded_ip("1.2.3.4, 5.6.7.8 ,  203.0.113.9 "),
+            Some("203.0.113.9".parse().unwrap())
+        );
+        assert_eq!(
+            forwarded_ip("2001:db8::1"),
+            Some("2001:db8::1".parse().unwrap())
+        );
+        assert_eq!(forwarded_ip(""), None);
+        assert_eq!(forwarded_ip("1.2.3.4, junk"), None);
+        assert_eq!(forwarded_ip("junk"), None);
+        assert_eq!(forwarded_ip("1.2.3.4,"), None);
+    }
+
+    #[test]
+    fn ip_key_groups_ipv6_by_64_and_unmaps_ipv4() {
+        let k = |s: &str| ip_key(s.parse().unwrap());
+        assert_eq!(k("192.0.2.1"), k("::ffff:192.0.2.1"));
+        assert_ne!(k("192.0.2.1"), k("192.0.2.2"));
+        assert_eq!(k("2001:db8:1:2::1"), k("2001:db8:1:2:ffff:ffff:ffff:ffff"));
+        assert_ne!(k("2001:db8:1:2::1"), k("2001:db8:1:3::1"));
+        assert_eq!(
+            k("2001:db8:1:2::1"),
+            "2001:db8:1:2::".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn routes_derive_the_room_from_the_secret_header() {
+        let secret = B64.encode([7u8; 32]);
+        let room = room_of_secret(&secret).unwrap();
+        assert_eq!(room.len(), 22);
+        let s = Some(secret.as_str());
+        assert!(matches!(route("/v1/host", s), Some(Route::Control(r)) if r == room));
+        assert!(matches!(
+            route("/v1/phone/".to_owned().as_str(), None),
+            Some(Route::BadId)
+        ));
+        assert!(
+            matches!(route(&format!("/v1/phone/{room}"), None), Some(Route::Phone(r)) if r == room)
+        );
+        assert!(
+            matches!(route(&format!("/v1/host/{room}"), s), Some(Route::Data(r, _)) if r == room_of_secret(&secret).unwrap())
+        );
+        // No header, a room instead of a secret, or junk: bad.
+        assert!(matches!(route("/v1/host", None), Some(Route::BadId)));
+        assert!(matches!(
+            route("/v1/host", Some(room.as_str())),
+            Some(Route::BadId)
+        ));
+        assert!(matches!(route("/v1/host/abc", None), Some(Route::BadId)));
+        assert!(route("/v2/host", s).is_none());
+        assert!(room_of_secret(&"A".repeat(44)).is_none());
+    }
+}
