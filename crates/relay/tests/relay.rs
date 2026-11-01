@@ -76,6 +76,16 @@ async fn next_msg(ws: &mut Client) -> Message {
         .expect("socket error")
 }
 
+/// The next message that isn't the relay's keepalive ping.
+async fn next_data(ws: &mut Client) -> Message {
+    loop {
+        match next_msg(ws).await {
+            Message::Ping(_) => continue,
+            m => return m,
+        }
+    }
+}
+
 /// A host control socket for secret `n`, once the relay has registered its room: the relay
 /// sends one Ping right after.
 async fn host(addr: SocketAddr, n: u8) -> Client {
@@ -132,7 +142,7 @@ async fn splices_three_binary_messages_each_way_in_order() {
             .unwrap();
     }
     for i in 0..3u8 {
-        match next_msg(&mut host).await {
+        match next_data(&mut host).await {
             Message::Binary(b) => assert_eq!(&b[..], &[i, 1, 2]),
             m => panic!("{m:?}"),
         }
@@ -141,7 +151,7 @@ async fn splices_three_binary_messages_each_way_in_order() {
         host.send(Message::Binary(vec![9, i].into())).await.unwrap();
     }
     for i in 0..3u8 {
-        match next_msg(&mut phone).await {
+        match next_data(&mut phone).await {
             Message::Binary(b) => assert_eq!(&b[..], &[9, i]),
             m => panic!("{m:?}"),
         }
@@ -164,7 +174,7 @@ async fn what_a_phone_sends_before_the_host_arrives_is_passed_on_first() {
         .await
         .unwrap();
     for want in [[1u8, 1], [2, 2]] {
-        match next_msg(&mut data).await {
+        match next_data(&mut data).await {
             Message::Binary(b) => assert_eq!(&b[..], &want),
             m => panic!("{m:?}"),
         }
@@ -394,17 +404,72 @@ async fn an_idle_pair_is_closed() {
 #[tokio::test]
 async fn traffic_keeps_a_pair_from_going_idle() {
     let (addr, _h) = start(Limits {
-        idle: Duration::from_millis(600),
+        idle: Duration::from_secs(1),
         ..limits()
     })
     .await;
     let (_ctl, mut phone, mut host) = pair(addr).await;
     for _ in 0..5 {
-        // Under test: traffic resets the idle timer.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Under test: traffic resets the idle timer (half the idle window between messages).
+        tokio::time::sleep(Duration::from_millis(500)).await;
         phone.send(Message::Binary(vec![1].into())).await.unwrap();
-        assert!(matches!(next_msg(&mut host).await, Message::Binary(_)));
+        assert!(matches!(next_data(&mut host).await, Message::Binary(_)));
     }
+}
+
+#[tokio::test]
+async fn pings_are_per_hop_and_not_forwarded() {
+    let (addr, _h) = start(limits()).await;
+    let (_ctl, mut phone, mut host) = pair(addr).await;
+    phone
+        .send(Message::Ping(b"phone".to_vec().into()))
+        .await
+        .unwrap();
+    phone.send(Message::Binary(vec![1].into())).await.unwrap();
+    // The relay answers the phone's ping itself; the host sees only its own (empty) pings.
+    loop {
+        match next_msg(&mut host).await {
+            Message::Binary(b) => {
+                assert_eq!(&b[..], &[1]);
+                break;
+            }
+            Message::Ping(p) => assert!(p.is_empty(), "a forwarded ping: {p:?}"),
+            m => panic!("{m:?}"),
+        }
+    }
+    loop {
+        match next_msg(&mut phone).await {
+            Message::Pong(p) => {
+                assert_eq!(&p[..], b"phone");
+                break;
+            }
+            Message::Ping(_) => {}
+            m => panic!("{m:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_leg_that_answers_nothing_closes_the_pair_despite_traffic_on_the_other() {
+    let (addr, _h) = start(Limits {
+        idle: Duration::from_secs(1),
+        ..limits()
+    })
+    .await;
+    // The host's data socket is never read again: it answers no ping.
+    let (_ctl, mut phone, _host) = pair(addr).await;
+    let started = std::time::Instant::now();
+    let code = loop {
+        phone.send(Message::Binary(vec![1].into())).await.unwrap();
+        match tokio::time::timeout(Duration::from_millis(200), phone.next()).await {
+            Err(_) | Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {}
+            Ok(Some(Ok(Message::Close(f)))) => break f.map(|f| u16::from(f.code)),
+            Ok(m) => panic!("{m:?}"),
+        }
+        assert!(started.elapsed() < Duration::from_secs(5), "never closed");
+    };
+    assert_eq!(code, Some(4408));
+    assert!(started.elapsed() >= Duration::from_millis(900));
 }
 
 #[tokio::test]

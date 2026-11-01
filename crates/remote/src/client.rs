@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 /// Dial plus handshake must finish within this.
@@ -22,7 +22,8 @@ const IDLE_TICK: Duration = Duration::from_secs(5);
 /// Connection tuning; the defaults suit a phone.
 #[derive(Debug, Clone)]
 pub struct ClientOptions {
-    /// Close the link when nothing (frame, ping or pong) was heard for this long. The host pings every 30 s.
+    /// Close the link when no message from the host decrypted for this long (WS pings and pongs
+    /// don't count: a relay answers those itself). The host sends an encrypted ping every 30 s.
     pub idle: Duration,
     /// A call without an answer by then fails with "call timed out" (it is not replayed).
     pub call_timeout: Duration,
@@ -45,7 +46,7 @@ enum Out {
     Msg(Msg),
     /// Terminal input for a session.
     Term(u32, Vec<u8>),
-    /// Ping, and answer once anything is heard after now.
+    /// An encrypted `Ping`; answered when its `Pong` comes back.
     Probe(oneshot::Sender<()>),
     Close,
 }
@@ -244,7 +245,8 @@ impl Client {
         }
     }
 
-    /// Ping the host; true if anything is heard back within `within`.
+    /// Ping the host inside the encrypted channel; true if its `Pong` comes back within
+    /// `within` (only the host itself can answer, never a relay).
     pub async fn probe(&self, within: Duration) -> bool {
         let (tx, rx) = oneshot::channel();
         if self.tx.send(Out::Probe(tx)).is_err() {
@@ -332,22 +334,16 @@ async fn run<F: FrameIo>(
     };
     let mut tick = tokio::time::interval(IDLE_TICK.min(idle / 3).max(Duration::from_millis(10)));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // Probes waiting for activity heard after the instant they asked.
-    let mut probes: Vec<(Instant, oneshot::Sender<()>)> = vec![];
-    let mut probe_tick = tokio::time::interval(Duration::from_millis(25));
-    let heard_since = |s: &F, t: Instant| s.last_heard().is_some_and(|h| h > t);
+    // Probes waiting for the host's `Pong` to their `Ping` number (answers come in order).
+    let mut probes: Vec<(u64, oneshot::Sender<()>)> = vec![];
+    let mut probe_seq: u64 = 0;
     loop {
         tokio::select! {
+            // Over Noise this is the last message that decrypted: WS pongs (which a relay
+            // answers itself) don't count.
             _ = tick.tick() => {
                 if secure.last_heard().is_some_and(|h| h.elapsed() >= idle) {
                     break;
-                }
-            }
-            _ = probe_tick.tick(), if !probes.is_empty() => {
-                let (done, waiting): (Vec<_>, Vec<_>) = probes.drain(..).partition(|(t, _)| heard_since(&secure, *t));
-                probes = waiting;
-                for (_, p) in done {
-                    let _ = p.send(());
                 }
             }
             f = secure.recv() => match f {
@@ -361,6 +357,19 @@ async fn run<F: FrameIo>(
                     }
                     Ok(Msg::Err { id, err }) => {
                         answer(id, Err(err));
+                    }
+                    Ok(Msg::Ping { ping }) => {
+                        let pong = json_frame(&Msg::Pong { pong: ping });
+                        if !matches!(tokio::time::timeout(IDLE_TICK, secure.send(&pong)).await, Ok(Ok(()))) {
+                            break;
+                        }
+                    }
+                    Ok(Msg::Pong { pong }) => {
+                        let (done, waiting): (Vec<_>, Vec<_>) = probes.drain(..).partition(|(n, _)| *n <= pong);
+                        probes = waiting;
+                        for (_, p) in done {
+                            let _ = p.send(());
+                        }
                     }
                     Ok(Msg::Event { event, payload }) => {
                         let detached = (event == "term-detached")
@@ -411,11 +420,12 @@ async fn run<F: FrameIo>(
                     }
                 }
                 Some(Out::Probe(p)) => {
-                    let at = Instant::now();
-                    if !matches!(tokio::time::timeout(IDLE_TICK, secure.ping()).await, Ok(Ok(()))) {
+                    probe_seq += 1;
+                    let ping = json_frame(&Msg::Ping { ping: probe_seq });
+                    if !matches!(tokio::time::timeout(IDLE_TICK, secure.send(&ping)).await, Ok(Ok(()))) {
                         break;
                     }
-                    probes.push((at, p));
+                    probes.push((probe_seq, p));
                 }
                 Some(Out::Close) | None => break,
             },
@@ -426,6 +436,11 @@ async fn run<F: FrameIo>(
     let all = std::mem::take(&mut *terms());
     drop(all);
     let _ = closed.send(true);
+}
+
+fn json_frame(m: &Msg) -> Frame {
+    // Serializing a Msg cannot fail.
+    Frame::Json(serde_json::to_value(m).unwrap_or_default())
 }
 
 fn session_of(v: &Value) -> Result<u32, String> {

@@ -168,6 +168,8 @@ pub struct Secure<L: Link> {
     re: Reassembler,
     remote: Vec<u8>,
     dead: bool,
+    /// When a message from the peer last decrypted: the only liveness a relay can't fake.
+    heard: std::time::Instant,
 }
 
 impl<L: Link> Secure<L> {
@@ -183,12 +185,18 @@ impl<L: Link> Secure<L> {
             re: Reassembler::default(),
             remote,
             dead: false,
+            heard: std::time::Instant::now(),
         })
     }
 
     /// The peer's static public key.
     pub fn remote_key(&self) -> &[u8] {
         &self.remote
+    }
+
+    /// When a message from the peer last decrypted (or the channel opened).
+    pub fn last_decrypted(&self) -> std::time::Instant {
+        self.heard
     }
 
     /// The link underneath, for transport-level keepalive.
@@ -235,6 +243,7 @@ impl<L: Link> Secure<L> {
             };
             let mut out = vec![0u8; MAX_NOISE];
             let n = self.noise.read_message(&msg, &mut out).map_err(se)?;
+            self.heard = std::time::Instant::now();
             if let Some(f) = self.re.push(&out[..n]).map_err(|e| anyhow!("{e}"))? {
                 return Ok(Some(f));
             }

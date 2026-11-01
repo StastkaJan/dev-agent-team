@@ -164,10 +164,17 @@ phone and the host. It serves plain WS; TLS comes from a reverse proxy (see `doc
     waits up to the splice timeout (10 s) for the host. With no control socket the phone
     is closed with 4404 `host offline`; if the host doesn't dial in, with 4408.
   - `GET /v1/host/<id>` (same header): the host's data socket for that phone. The relay splices
-    binary messages both ways, as is, until either side closes or neither sends anything
-    for the idle time (180 s). A close frame from one side is passed on to the other, so
-    a 4401 `unknown device` from the host reaches the phone. Pings and pongs are passed
-    on too. A text frame on a data socket closes the pair with 1003.
+    binary messages both ways, as is, until either side closes or one leg is silent for
+    the idle time (180 s). A close frame from one side is passed on to the other, so
+    a 4401 `unknown device` from the host reaches the phone. WS pings and pongs are per hop
+    and never passed on: the relay pings each leg every idle/3 and answers pings itself. A
+    text frame on a data socket closes the pair with 1003.
+- **Liveness is end to end:** a relay or proxy can answer WS pings, so they prove nothing
+  about the far end. Keepalive and probe are encrypted messages inside Noise,
+  `{"ping": n}` answered by `{"pong": n}`; either side answers a ping at once. The host sends
+  one every 30 s (with a WS ping for the hop) and closes a phone nothing decrypted from for
+  90 s. The phone closes after 75 s with nothing decrypted, and `kick()` while connected sends
+  a ping and drops the link if its pong isn't back within 3 s.
 - **Host:** `Server::relay(url, secret)` keeps the control socket up with backoff (1 s to
   30 s). On `incoming` it dials the data socket and runs the same accept path as a direct
   connection: pre-auth gate (a per-room cap of 8 stands in for the per-IP cap), Noise

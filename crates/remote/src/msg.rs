@@ -29,6 +29,15 @@ pub enum Msg {
     Paired {
         paired: PairedReply,
     },
+    /// A liveness check inside the encrypted channel: only the real peer can answer it, so no
+    /// relay or proxy can keep a dead link looking alive. Either side may send one.
+    Ping {
+        ping: u64,
+    },
+    /// The answer to `Ping`, with its number.
+    Pong {
+        pong: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -98,6 +107,8 @@ mod tests {
                 },
                 json!({"paired": {"host_name": "desk", "device_name": "pixel 2"}}),
             ),
+            (Msg::Ping { ping: 3 }, json!({"ping": 3})),
+            (Msg::Pong { pong: 3 }, json!({"pong": 3})),
         ] {
             assert_eq!(serde_json::to_value(&m).unwrap(), j);
             assert_eq!(serde_json::from_value::<Msg>(j).unwrap(), m);

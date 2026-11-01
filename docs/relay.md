@@ -19,7 +19,7 @@ dat-relay serve --listen 127.0.0.1:8787
 | `--max-pending` | 8 | phones waiting for the host, per room |
 | `--max-per-ip` | 32 | open sockets per client IP |
 | `--splice-timeout` | 10 | seconds a phone waits for the host to dial in |
-| `--idle` | 180 | seconds without traffic before a pair is closed |
+| `--idle` | 180 | seconds a leg of a pair may be silent (pongs count) before the pair is closed |
 | `--trust-forwarded` | off | take the client IP from the last `X-Forwarded-For` entry |
 
 Over a limit the relay closes with 4429 `busy`. A client counts as its IPv4 address, or its /64
@@ -114,6 +114,6 @@ server {
 
 `X-Forwarded-For $remote_addr` replaces any client-supplied value, which is what
 `--trust-forwarded` needs. Keep `proxy_read_timeout` above the longest quiet stretch you expect. The relay pings the
-host's control socket every `--idle`/3 seconds (60 s by default), and the host and phone ping
-each other through the relay, so a live connection is never quiet for long. Setting it to
-`--idle` or more is safe.
+host's control socket and both legs of every pair every `--idle`/3 seconds (60 s by default),
+and the host and phone ping each other end to end (encrypted, every 30 s), so a live connection
+is never quiet for long. Setting it to `--idle` or more is safe.

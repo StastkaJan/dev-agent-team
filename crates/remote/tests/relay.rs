@@ -839,3 +839,123 @@ async fn the_host_refusal_through_the_relay_stays_refused() {
     .clone();
     assert_eq!(s, Status::Refused("unknown device".into()));
 }
+
+// --- Liveness is end to end: a relay that answers WS pings can't hide a dead host ----------
+
+/// A TCP forwarder to `to` whose connections after the first (the control socket) stop moving
+/// bytes either way, while staying open, once the switch is set: a frozen host data leg.
+fn freezing_proxy(to: SocketAddr) -> (SocketAddr, tokio::sync::watch::Sender<bool>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    async fn copy(
+        mut r: tokio::net::tcp::OwnedReadHalf,
+        mut w: tokio::net::tcp::OwnedWriteHalf,
+        mut frozen: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            let n = tokio::select! {
+                _ = frozen.wait_for(|f| *f) => break,
+                n = r.read(&mut buf) => n,
+            };
+            match n {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    if w.write_all(&buf[..n]).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+        // Frozen: hold both halves open and move nothing.
+        let _held = (r, w);
+        std::future::pending::<()>().await;
+    }
+    let l = listen("127.0.0.1:0".parse().unwrap());
+    let addr = l.local_addr().unwrap();
+    let (freeze, frozen) = tokio::sync::watch::channel(false);
+    // Never set: the control socket keeps working, only data legs freeze.
+    let (keep, unfrozen) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        let _keep = keep;
+        let mut first = true;
+        while let Ok((a, _)) = l.accept().await {
+            let f = if first {
+                unfrozen.clone()
+            } else {
+                frozen.clone()
+            };
+            first = false;
+            tokio::spawn(async move {
+                let Ok(b) = TcpStream::connect(to).await else {
+                    return;
+                };
+                let ((ar, aw), (br, bw)) = (a.into_split(), b.into_split());
+                tokio::join!(copy(ar, bw, f.clone()), copy(br, aw, f));
+            });
+        }
+    });
+    (addr, freeze)
+}
+
+/// A relay with idle time `relay_idle` (it pings each leg every third of it), a host behind a
+/// freezing proxy, a paired phone connected through the relay with `opts`, and the switch that
+/// freezes the host's data leg.
+async fn frozen_host_setup(
+    t: &TestHost,
+    relay_idle: Duration,
+    opts: ClientOptions,
+) -> (Remote, tokio::sync::watch::Sender<bool>, JoinHandle<()>) {
+    let (r, relay) = relay(Limits {
+        idle: relay_idle,
+        ..Limits::default()
+    });
+    let (p, freeze) = freezing_proxy(r);
+    let h = serve(t, p, |s| s).await;
+    logged(t, "relay connected").await;
+    let phone = paired(t, r, &h).await;
+    let remote = Remote::start_with(relay_only(r, &h.room), phone, h.key.clone(), quick(), opts);
+    assert_eq!(connected(&remote).await, Via::Relay);
+    assert_eq!(remote.call("inbox", json!({})).await.unwrap(), json!([]));
+    (remote, freeze, relay)
+}
+
+/// How long until the Remote leaves Connected (15 s at most).
+async fn left_connected(remote: &Remote) -> Duration {
+    let start = std::time::Instant::now();
+    let mut st = remote.status();
+    tokio::time::timeout(Duration::from_secs(15), st.wait_for(|s| !s.is_connected()))
+        .await
+        .expect("still connected")
+        .unwrap();
+    start.elapsed()
+}
+
+#[tokio::test]
+async fn a_frozen_host_leg_drops_the_phone_within_its_idle_time() {
+    let t = TestHost::new();
+    // The relay pings the phone every 1.4 s (more often than the phone's idle time) and would
+    // close the pair only after 4.2 s: the phone must not take those pongs for the host.
+    let (remote, freeze, _relay) = frozen_host_setup(
+        &t,
+        Duration::from_millis(4200),
+        ClientOptions {
+            idle: Duration::from_millis(1500),
+            ..ClientOptions::default()
+        },
+    )
+    .await;
+    freeze.send_replace(true);
+    let took = left_connected(&remote).await;
+    assert!(took < Duration::from_millis(3500), "{took:?}");
+}
+
+#[tokio::test]
+async fn a_kick_probe_fails_fast_when_the_host_leg_is_frozen() {
+    let t = TestHost::new();
+    let (remote, freeze, _relay) =
+        frozen_host_setup(&t, Duration::from_secs(60), ClientOptions::default()).await;
+    freeze.send_replace(true);
+    remote.kick();
+    let took = left_connected(&remote).await;
+    assert!(took < Duration::from_secs(4), "{took:?}");
+}

@@ -802,10 +802,13 @@ fn answer(id: u64, r: Result<Value, String>) -> Msg {
     }
 }
 
-/// The keepalive tick: close an idle peer, else ping it (within the write timeout).
+/// The keepalive tick: close a peer nothing decrypted from for the idle time, else ping it
+/// (within the write timeout): a WS ping for the hop and an encrypted `Ping` the phone itself
+/// answers, so a relay that answers WS pings can't keep a dead phone looking alive.
 fn keepalive<'a, F: FrameIo>(
     s: &'a mut F,
     ctx: &Ctx,
+    n: u64,
 ) -> Result<impl std::future::Future<Output = Result<()>> + 'a> {
     if s.last_heard()
         .is_some_and(|h| h.elapsed() >= ctx.tuning.idle_after)
@@ -814,9 +817,12 @@ fn keepalive<'a, F: FrameIo>(
     }
     let wt = ctx.tuning.write_timeout;
     Ok(async move {
-        tokio::time::timeout(wt, s.ping())
-            .await
-            .map_err(|_| anyhow!("peer stopped reading"))?
+        tokio::time::timeout(wt, async {
+            s.ping().await?;
+            s.send(&json(&Msg::Ping { ping: n })).await
+        })
+        .await
+        .map_err(|_| anyhow!("peer stopped reading"))?
     })
 }
 
@@ -1209,6 +1215,8 @@ async fn device<F: FrameIo>(ctx: &Ctx, mut s: F, who: Option<(Vec<u8>, Stamp)>) 
     let mut terms = Terminals::new(ctx.terms.clone(), ctx.sessions.clone());
     let mut ping = ticker(ctx.tuning.ping_every);
     ping.tick().await;
+    // The number of the last encrypted `Ping` sent.
+    let mut pings: u64 = 0;
     let revoked = |a: &mut Option<watch::Receiver<HashSet<Vec<u8>>>>| match (a, &key) {
         (Some(a), Some(k)) => !a.borrow_and_update().contains(k),
         _ => false,
@@ -1260,6 +1268,9 @@ async fn device<F: FrameIo>(ctx: &Ctx, mut s: F, who: Option<(Vec<u8>, Stamp)>) 
                                 });
                             }
                         }
+                        Ok(Msg::Ping { ping }) => {
+                            send(&mut s, &json(&Msg::Pong { pong: ping }), wt).await?;
+                        }
                         Ok(_) => {}
                         // Valid JSON that isn't a Msg: answered when it carries an id (so the
                         // caller isn't left waiting), else skipped as something from a newer app.
@@ -1290,7 +1301,10 @@ async fn device<F: FrameIo>(ctx: &Ctx, mut s: F, who: Option<(Vec<u8>, Stamp)>) 
                 Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(broadcast::error::RecvError::Closed) => return Ok(()),
             },
-            _ = ping.tick() => keepalive(&mut s, ctx)?.await?,
+            _ = ping.tick() => {
+                pings += 1;
+                keepalive(&mut s, ctx, pings)?.await?
+            }
         }
         // Fairness: whichever arm woke, every lower one gets a bounded, non-blocking turn now,
         // so a flood of input or output can delay the others by one pass but never starve them.
@@ -1316,7 +1330,8 @@ async fn device<F: FrameIo>(ctx: &Ctx, mut s: F, who: Option<(Vec<u8>, Stamp)>) 
             }
         }
         if ping.tick().now_or_never().is_some() {
-            keepalive(&mut s, ctx)?.await?;
+            pings += 1;
+            keepalive(&mut s, ctx, pings)?.await?;
         }
     }
 }

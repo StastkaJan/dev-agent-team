@@ -546,13 +546,19 @@ enum Waited {
     Refuse(u16, &'static str),
 }
 
-/// Milliseconds since `base` of the last traffic either way.
+/// Milliseconds since `base` of the last frame received from one leg.
 struct Activity {
     base: Instant,
     last: AtomicU64,
 }
 
 impl Activity {
+    fn new(base: Instant) -> Activity {
+        Activity {
+            base,
+            last: AtomicU64::new(0),
+        }
+    }
     fn touch(&self) {
         self.last
             .store(self.base.elapsed().as_millis() as u64, Ordering::Relaxed);
@@ -576,8 +582,12 @@ enum End {
     Failed(u16),
 }
 
-/// Forward every binary message (and ping/pong) from `rx` to `tx` as is.
-async fn pump(rx: &mut SplitStream<Ws>, tx: &mut SplitSink<Ws, Message>, act: &Activity) -> End {
+type Sink = tokio::sync::Mutex<SplitSink<Ws, Message>>;
+
+/// Forward every binary message from `rx` to `tx` as is. Ping and Pong are per hop: they count
+/// as this leg's activity (`act`) and go no further, so neither end can take the relay's
+/// answers for the other end's.
+async fn pump(rx: &mut SplitStream<Ws>, tx: &Sink, act: &Activity) -> End {
     loop {
         let m = match rx.next().await {
             Some(Ok(m)) => m,
@@ -585,20 +595,26 @@ async fn pump(rx: &mut SplitStream<Ws>, tx: &mut SplitSink<Ws, Message>, act: &A
             Some(Err(WsError::Capacity(_))) => return End::Failed(1009),
             Some(Err(_)) => return End::Failed(1011),
         };
+        act.touch();
         let out = match m {
-            Message::Binary(_) | Message::Ping(_) | Message::Pong(_) => m,
+            Message::Binary(_) => m,
+            Message::Ping(_) | Message::Pong(_) => continue,
             Message::Close(f) => return End::Closed(f),
             // Text frames have no place on a data socket.
             Message::Text(_) | Message::Frame(_) => return End::Violation,
         };
-        act.touch();
-        if !matches!(
-            tokio::time::timeout(WRITE_TIMEOUT, tx.send(out)).await,
-            Ok(Ok(()))
-        ) {
+        if !send_on(tx, out).await {
             return End::Stalled;
         }
     }
+}
+
+/// One send on a shared half, the wait for the lock included, within the write timeout.
+async fn send_on(tx: &Sink, m: Message) -> bool {
+    matches!(
+        tokio::time::timeout(WRITE_TIMEOUT, async { tx.lock().await.send(m).await }).await,
+        Ok(Ok(()))
+    )
 }
 
 /// What to tell (the side that was read, the side that was written) and why it ended.
@@ -618,49 +634,66 @@ fn verdict(e: End) -> Verdict {
     }
 }
 
-/// Carry the pair until either side ends or both are silent for `idle`. Returns why it ended.
+/// Carry the pair until either side ends or either leg is silent for `idle`: the relay pings
+/// each leg every `idle / 3`, and a leg that answers nothing is dead. Returns why it ended.
 /// `early` is what the phone sent while waiting; it goes to the host first, unchanged.
 async fn splice(a: Ws, b: Ws, idle: Duration, early: Vec<Message>) -> &'static str {
-    let (mut a_tx, mut a_rx) = a.split();
-    let (mut b_tx, mut b_rx) = b.split();
-    let act = Activity {
-        base: Instant::now(),
-        last: AtomicU64::new(0),
-    };
-    let watch = async {
-        loop {
-            let quiet = act.since();
-            if quiet >= idle {
-                return;
-            }
-            tokio::time::sleep(idle - quiet).await;
+    let (a_tx, mut a_rx) = a.split();
+    let (b_tx, mut b_rx) = b.split();
+    let (a_tx, b_tx): (Sink, Sink) = (a_tx.into(), b_tx.into());
+    let base = Instant::now();
+    let (a_act, b_act) = (Activity::new(base), Activity::new(base));
+    let mut flushed = true;
+    for m in early {
+        if !send_on(&b_tx, m).await {
+            flushed = false;
+            break;
         }
-    };
-    let flush_early = async {
-        for m in early {
-            if !matches!(
-                tokio::time::timeout(WRITE_TIMEOUT, b_tx.send(m)).await,
-                Ok(Ok(()))
-            ) {
-                return false;
-            }
-        }
-        true
-    };
-    let flushed = flush_early.await;
+    }
     // (close for a, close for b, reason)
     let (to_a, to_b, why) = if !flushed {
         (frame(CLOSE_TIMEOUT, "peer stalled"), None, "peer stalled")
     } else {
+        let watch = async {
+            loop {
+                let quiet = a_act.since().max(b_act.since());
+                if quiet >= idle {
+                    return;
+                }
+                tokio::time::sleep(idle - quiet).await;
+            }
+        };
+        // true: the ping to `a` didn't go out (a stopped reading); false: the one to `b`.
+        let keepalive = async {
+            let mut tick = tokio::time::interval((idle / 3).max(Duration::from_millis(10)));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // The first tick is immediate: both legs were just heard.
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                if !send_on(&a_tx, Message::Ping(Vec::new().into())).await {
+                    return true;
+                }
+                if !send_on(&b_tx, Message::Ping(Vec::new().into())).await {
+                    return false;
+                }
+            }
+        };
         tokio::select! {
-            e = pump(&mut a_rx, &mut b_tx, &act) => verdict(e),
-            e = pump(&mut b_rx, &mut a_tx, &act) => {
+            e = pump(&mut a_rx, &b_tx, &a_act) => verdict(e),
+            e = pump(&mut b_rx, &a_tx, &b_act) => {
                 let (src, dst, why) = verdict(e);
                 (dst, src, why)
             },
             _ = watch => (frame(CLOSE_TIMEOUT, "idle"), frame(CLOSE_TIMEOUT, "idle"), "idle"),
+            a_stalled = keepalive => if a_stalled {
+                (None, frame(CLOSE_TIMEOUT, "peer stalled"), "peer stalled")
+            } else {
+                (frame(CLOSE_TIMEOUT, "peer stalled"), None, "peer stalled")
+            },
         }
     };
+    let (mut a_tx, mut b_tx) = (a_tx.into_inner(), b_tx.into_inner());
     tokio::join!(
         finish(&mut a_tx, &mut a_rx, to_a),
         finish(&mut b_tx, &mut b_rx, to_b)

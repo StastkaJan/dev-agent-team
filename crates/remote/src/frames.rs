@@ -11,7 +11,8 @@ pub trait FrameIo: Send {
     fn send(&mut self, f: &Frame) -> impl Future<Output = Result<()>> + Send;
     /// Cancel-safe between parts. None: the peer closed.
     fn recv(&mut self) -> impl Future<Output = Result<Option<Frame>>> + Send;
-    /// When the peer was last heard; None: the transport can't tell (so it's never idle).
+    /// When the peer was last heard; None: the transport can't tell (so it's never idle). Over
+    /// Noise only what decrypts counts: a relay or proxy answering WS pings proves nothing.
     fn last_heard(&self) -> Option<Instant> {
         None
     }
@@ -29,8 +30,9 @@ impl<L: Link> FrameIo for Secure<L> {
         Secure::recv(self).await
     }
     fn last_heard(&self) -> Option<Instant> {
-        self.link().last_heard()
+        self.link().last_heard().map(|_| self.last_decrypted())
     }
+    /// A WS ping for the hop (keeps NATs and proxies open); end-to-end liveness is `Msg::Ping`.
     async fn ping(&mut self) -> Result<()> {
         self.link_mut().ping().await
     }
