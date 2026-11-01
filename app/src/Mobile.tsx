@@ -14,7 +14,7 @@ const GRACE_MS = 3000;
 /// The Android app: the connection gate, then Inbox, Reviews, Workflows and Terminals in a bottom bar.
 /// Every call here is one the host forwards (dat_remote::REMOTE_COMMANDS / TERM_COMMANDS).
 export default function MobileApp() {
-  const [status, setStatus] = useRemoteStatus();
+  const { status, setStatus, error, retry } = useRemoteStatus();
   const [showHost, setShowHost] = useState(false);
   const [tab, setTab] = useState<Tab>("inbox");
   const connected = status?.state === "connected";
@@ -26,11 +26,17 @@ export default function MobileApp() {
     return () => clearTimeout(t);
   }, [connected, !!status]);
 
-  if (!status) return null;
+  if (!status) {
+    return error ? <div className="app mobile"><main>
+      <div role="alert" className="error">Can't read the connection state: {error} <button onClick={retry}>Retry</button></div>
+    </main></div> : null;
+  }
   const gate = status.state === "unpaired" || status.state === "refused" || status.state === "incompatible" || away;
   if (gate || showHost) {
     return <div className="app mobile">
       <main><Connect status={status} onStatus={(s) => { setStatus(s); if (s.state === "unpaired") setShowHost(false); }}
+        // An event may already have moved past the pairing's answer: only fill in a still-unpaired state.
+        onPaired={(s) => setStatus((cur) => (!cur || cur.state === "unpaired" ? s : cur))}
         onBack={gate ? undefined : () => setShowHost(false)} /></main>
     </div>;
   }
@@ -63,13 +69,15 @@ function Tabs({ features, connected, tab, setTab }: { features: AppFeatures; con
   const { automation, inbox, issues, error, refresh } = useWorkspace(features, false);
   const [openIssue, setOpenIssue] = useState<string | null>(null);
   const go = (t: Tab) => { setTab(t); setOpenIssue(null); };
-  const shown = openIssue ? null : tab;
-  const tabs: [Tab, string, boolean][] = [
+  const tabs = ([
     ["inbox", "Inbox", automation],
     ["reviews", "Reviews", features.reviews],
     ["workflows", "Workflows", automation],
     ["terminals", "Terminals", true],
-  ];
+  ] as [Tab, string, boolean][]).filter(([, , on]) => on);
+  // The chosen tab, or the first enabled one (Inbox is hidden without coding and reviews).
+  const current = tabs.some(([t]) => t === tab) ? tab : tabs[0][0];
+  const shown = openIssue ? null : current;
   return <>
     {error && connected && <div className="error">{error}</div>}
     <main className={shown === "terminals" ? "m-terms" : ""}>
@@ -82,8 +90,8 @@ function Tabs({ features, connected, tab, setTab }: { features: AppFeatures; con
       {openIssue && <IssueDetail issueKey={openIssue} onBack={() => setOpenIssue(null)} />}
     </main>
     <nav className="m-tabs">
-      {tabs.filter(([, , on]) => on).map(([t, name]) =>
-        <button key={t} className={tab === t ? "on" : ""} aria-current={tab === t ? "page" : undefined} onClick={() => go(t)}>
+      {tabs.map(([t, name]) =>
+        <button key={t} className={current === t ? "on" : ""} aria-current={current === t ? "page" : undefined} onClick={() => go(t)}>
           {name}{t === "inbox" && inbox.length > 0 && <span className="badge">{inbox.length}</span>}
         </button>)}
     </nav>

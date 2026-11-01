@@ -11,13 +11,18 @@ export interface RemoteStatus {
 
 export function useRemoteStatus() {
   const [status, setStatus] = useState<RemoteStatus | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let live = true;
     const unlisten = listen<RemoteStatus>("remote-status", (e) => setStatus(e.payload));
-    invoke<RemoteStatus>("remote_status").then((s) => live && setStatus((cur) => cur ?? s)).catch(() => {});
+    setError(null);
+    invoke<RemoteStatus>("remote_status")
+      .then((s) => live && setStatus((cur) => cur ?? s))
+      .catch((e) => live && setError(String(e)));
     return () => { live = false; unlisten.then((f) => f()); };
-  }, []);
-  return [status, setStatus] as const;
+  }, [attempt]);
+  return { status, setStatus, error, retry: () => setAttempt((n) => n + 1) };
 }
 
 export const STATE_LABEL: Record<RemoteStatus["state"], string> = {
@@ -30,9 +35,11 @@ export const STATE_LABEL: Record<RemoteStatus["state"], string> = {
 };
 
 /// Pairing and the host link: shown while unpaired, after 3 s without a connection, or on request.
-export default function Connect({ status, onStatus, onBack }: {
+export default function Connect({ status, onStatus, onPaired, onBack }: {
   status: RemoteStatus | null;
   onStatus: (s: RemoteStatus) => void;
+  /// `remote_pair`'s answer; the `remote-status` events after it are the truth.
+  onPaired: (s: RemoteStatus) => void;
   onBack?: () => void;
 }) {
   const state = status?.state;
@@ -77,7 +84,7 @@ export default function Connect({ status, onStatus, onBack }: {
       </div>
     </section>}
 
-    {(!paired || state === "refused") && <PairForm onPaired={onStatus} />}
+    {(!paired || state === "refused") && <PairForm onPaired={onPaired} />}
   </div>;
 }
 

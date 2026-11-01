@@ -33,6 +33,8 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
   const [error, setError] = useState<string | null>(null);
   const [comments, setComments] = useState<Comment[]>([]);
   const [draft, setDraft] = useState<Comment | null>(null);
+  /// The comment being edited, as it was: put back when the edit is dropped.
+  const [editing, setEditing] = useState<Comment | null>(null);
   const [summary, setSummary] = useState("");
   const [sent, setSent] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -116,9 +118,15 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
     </div>
   </>;
 
+  const restored = () => (editing ? [...comments, editing] : comments);
+  const editComment = (c: Comment) => { setComments(restored().filter((x) => x !== c)); setEditing(c); setDraft(c); };
+  const newDraft = (d: Comment) => { setComments(restored()); setEditing(null); setDraft(d); };
+  const cancelDraft = () => { setComments(restored()); setEditing(null); setDraft(null); };
+
   const addComment = () => {
     if (draft?.text.trim()) setComments([...comments, { ...draft, text: draft.text.trim() }]);
     setDraft(null);
+    setEditing(null);
   };
 
   return (
@@ -151,12 +159,12 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
           focus={focus?.file === f.path ? focus : null}
           draft={!narrow && draft?.file === f.path ? draft : null}
           narrow={narrow}
-          onLine={(line) => setDraft({ file: f.path, line, text: "" })}
+          onLine={(line) => newDraft({ file: f.path, line, text: "" })}
           onDraft={(text) => draft && setDraft({ ...draft, text })}
           onSave={addComment}
-          onCancel={() => setDraft(null)}
+          onCancel={cancelDraft}
           onDelete={(c) => setComments(comments.filter((x) => x !== c))}
-          onEdit={(c) => { setComments(comments.filter((x) => x !== c)); setDraft(c); }}
+          onEdit={editComment}
         />
       ))}
 
@@ -169,15 +177,15 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
       ) : <section className="verdict">{verdict}</section>}
 
       {narrow && draft && (
-        <Sheet title={<>Comment on <code>{draft.file}{draft.line != null ? `:${draft.line}` : ""}</code></>} onClose={() => setDraft(null)}>
+        <Sheet title={<>Comment on <code>{draft.file}{draft.line != null ? `:${draft.line}` : ""}</code></>} onClose={cancelDraft}>
           {comments.filter((c) => c.file === draft.file && c.line === draft.line).map((c, i) => (
-            <CommentRow key={i} c={c} onEdit={() => { setComments(comments.filter((x) => x !== c)); setDraft(c); }}
+            <CommentRow key={i} c={c} onEdit={() => editComment(c)}
               onDelete={() => setComments(comments.filter((x) => x !== c))} />
           ))}
           <textarea autoFocus rows={4} value={draft.text} placeholder="Your comment…"
             onChange={(e) => setDraft({ ...draft, text: e.target.value })} />
           <div className="actions">
-            <button onClick={() => setDraft(null)}>Cancel</button>
+            <button onClick={cancelDraft}>Cancel</button>
             <button className="primary" disabled={!draft.text.trim()} onClick={addComment}>Add comment</button>
           </div>
         </Sheet>
@@ -188,7 +196,7 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
             ? <p className="muted small">No comments yet. Tap a line in the diff to comment on it.</p>
             : ordered.map((c, i) => (
               <CommentRow key={i} c={c} where onShow={() => { setFocus(c); setSheet(false); }}
-                onEdit={() => { setComments(comments.filter((x) => x !== c)); setDraft(c); }}
+                onEdit={() => editComment(c)}
                 onDelete={() => setComments(comments.filter((x) => x !== c))} />
             ))}
           {verdict}

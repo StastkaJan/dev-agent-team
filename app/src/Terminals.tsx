@@ -257,7 +257,8 @@ function KeyRow({ ctrl, onCtrl, term, send }: {
   const keep = (e: React.SyntheticEvent) => e.preventDefault();
   return <div className="terms-keys" role="toolbar" aria-label="Terminal keys">
     {keys.map(([k, name, f]) => <button key={name} type="button" tabIndex={-1} aria-label={name}
-      aria-pressed={name === "Ctrl" ? ctrl : undefined} className={name === "Ctrl" && ctrl ? "on" : ""}
+      aria-pressed={name === "Ctrl" ? ctrl : undefined}
+      className={`${name === "Ctrl" && ctrl ? "on" : ""}${k.length === 1 && /[←↑↓→]/.test(k) ? " k-arrow" : ""}`}
       onMouseDown={keep} onPointerDown={keep} onClick={() => { f(); term.current?.focus(); }}>{k}</button>)}
   </div>;
 }

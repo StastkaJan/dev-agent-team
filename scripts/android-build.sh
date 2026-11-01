@@ -43,7 +43,14 @@ fi
 need_jdk
 
 flags=(--apk --target aarch64)
-[ "$mode" = debug ] && flags=(--debug "${flags[@]}")
+if [ "$mode" = debug ]; then
+  flags=(--debug "${flags[@]}")
+  # Drop DWARF but keep symbols (panic backtraces still name functions): ~300 MB → ~35 MB.
+  # Only this build sees the variable; desktop dev builds keep their debug info.
+  export CARGO_PROFILE_DEV_STRIP=debuginfo
+fi
+# Incremental packaging can leave an orphaned copy of the old .so inside a reused APK.
+rm -rf app/src-tauri/gen/android/app/build/outputs/apk
 (cd app && pnpm tauri android build "${flags[@]}")
 
 apk=$(find app/src-tauri/gen/android/app/build/outputs/apk -path "*/$mode/*.apk" -printf '%T@ %p\n' \

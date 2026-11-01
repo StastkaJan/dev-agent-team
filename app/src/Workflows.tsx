@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { usePackages } from "./Packages";
+import { MOBILE } from "./util";
 import type { Issue } from "./types";
 
 type Actor = "code" | "agents" | "you";
@@ -82,7 +83,7 @@ export default function Workflows({ issues, onOpenIssue }: { issues: Issue[]; on
   ]);
   return (
     <div className="workflows">
-      <p className="muted">Choose a package when starting a ticket or review. Each run keeps its package and version. Click a row to see its flow.</p>
+      <p className="muted">Choose a package when starting a ticket or review. Each run keeps its package and version. {MOBILE ? "Tap" : "Click"} a row to see its flow.</p>
       {error && <div className="error">{error}</div>}
       <table className="clickable">
         <thead><tr><th>Workflow</th><th>Package</th><th>Model</th><th>Steps</th><th>Running</th><th>Escalated / waiting</th></tr></thead>
