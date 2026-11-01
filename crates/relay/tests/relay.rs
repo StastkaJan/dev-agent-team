@@ -529,6 +529,71 @@ async fn a_half_open_connection_holds_a_per_ip_slot() {
     panic!("the half-open socket never held the slot");
 }
 
+#[tokio::test]
+async fn one_ip_has_at_most_4_upgrades_in_progress() {
+    let (addr, _h) = start(limits()).await;
+    let mut raw = vec![];
+    for _ in 0..4 {
+        raw.push(TcpStream::connect(addr).await.unwrap());
+    }
+    // Poll until the server has accepted the raw sockets; then a fifth upgrade is dropped.
+    for _ in 0..100 {
+        let c = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/phone/{}", room(1))).await;
+        if c.is_err() {
+            drop(raw.pop());
+            // A slot freed: the next upgrade goes through (eventually: the drop is async).
+            for _ in 0..100 {
+                if tokio_tungstenite::connect_async(format!("ws://{addr}/v1/phone/{}", room(1)))
+                    .await
+                    .is_ok()
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("the freed upgrade slot was never reused");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("four half-open sockets never held the upgrade slots");
+}
+
+#[tokio::test]
+async fn behind_a_proxy_upgrades_are_not_capped_per_tcp_peer() {
+    let (addr, _h) = start(Limits {
+        trust_forwarded: true,
+        ..limits()
+    })
+    .await;
+    let mut raw = vec![];
+    for _ in 0..6 {
+        raw.push(TcpStream::connect(addr).await.unwrap());
+    }
+    // Under test: the raw sockets are accepted (and would hold upgrade slots) by now.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut ws = dial_as(addr, 1, "198.51.100.1").await;
+    assert!(matches!(next_msg(&mut ws).await, Message::Ping(_)));
+}
+
+#[tokio::test]
+async fn a_phone_that_closes_while_waiting_gets_a_close_reply() {
+    let (addr, _h) = start(limits()).await;
+    let mut ctl = host(addr, 1).await;
+    let mut phone = dial(addr, &format!("/v1/phone/{}", room(1))).await;
+    incoming(&mut ctl).await;
+    phone
+        .send(Message::Close(Some(CloseFrame {
+            code: 1000.into(),
+            reason: "bye".into(),
+        })))
+        .await
+        .unwrap();
+    let m = tokio::time::timeout(Duration::from_secs(5), phone.next())
+        .await
+        .expect("no answer to the close");
+    assert!(matches!(m, Some(Ok(Message::Close(_)))), "{m:?}");
+}
+
 async fn dial_as(addr: SocketAddr, n: u8, xff: &str) -> Client {
     dial_with(
         addr,

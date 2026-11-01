@@ -113,7 +113,8 @@ impl Client {
         Ok(Client::start(secure, opts))
     }
 
-    /// Connect over the first endpoint that answers: direct, then the relay. Says which.
+    /// Connect over the first endpoint that completes the handshake: direct, then the
+    /// relay. Says which.
     pub async fn connect_endpoints(
         eps: &Endpoints,
         me: &Keypair,
@@ -121,8 +122,7 @@ impl Client {
         opts: ClientOptions,
     ) -> Result<(Client, Via)> {
         let (secure, via) = tokio::time::timeout(CONNECT_TIMEOUT, async {
-            let (link, via) = endpoint::dial(eps, &opts.path).await?;
-            anyhow::Ok((noise::connect_ik(link, me, host).await?, via))
+            endpoint::connect(eps, &opts.path, |link| noise::connect_ik(link, me, host)).await
         })
         .await
         .map_err(|_| anyhow!("connect timed out"))??;
@@ -461,8 +461,10 @@ pub struct PairResult {
 /// Pair with the host in `code` (direct, else through its relay). The connection closes afterwards.
 pub async fn pair(code: &PairCode, me: &Keypair, device_name: &str) -> Result<PairResult> {
     tokio::time::timeout(CONNECT_TIMEOUT, async {
-        let (link, _) = endpoint::dial(&code.endpoints(), crate::PROTOCOL_PATH).await?;
-        let mut s = noise::connect_pair(link, me, code).await?;
+        let (mut s, _) = endpoint::connect(&code.endpoints(), crate::PROTOCOL_PATH, |link| {
+            noise::connect_pair(link, me, code)
+        })
+        .await?;
         let req = Msg::Pair {
             pair: PairRequest {
                 device_name: device_name.into(),

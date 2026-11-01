@@ -87,32 +87,58 @@ pub fn phone_url(relay: &str, room: &str) -> Result<String> {
 
 type Link = WsLink<MaybeTlsStream<tokio::net::TcpStream>>;
 
-/// Dials direct first (at most `DIRECT_TIMEOUT` when there is a relay to fall back on), then
-/// the relay. `path` is the direct protocol path. A host that answers 426 (another protocol)
-/// isn't tried again through the relay: it is the same host.
-pub async fn dial(eps: &Endpoints, path: &str) -> Result<(Link, Via)> {
-    let mut direct_err = None;
-    if let Some(addr) = &eps.direct {
-        let Some((url, room)) = &eps.relay else {
-            return Ok((ws::dial_path(addr, path).await?, Via::Direct));
+/// Dials and runs `handshake` direct first (both within `DIRECT_TIMEOUT` when there is a
+/// relay to fall back on), then through the relay. `path` is the direct protocol path. The
+/// relay is tried when the direct path doesn't connect or its handshake fails (another
+/// machine at that address); when both fail the error names both. A host that answers 426
+/// (another protocol) isn't tried again through the relay: it is the same host.
+pub async fn connect<T, F, Fut>(eps: &Endpoints, path: &str, mut handshake: F) -> Result<(T, Via)>
+where
+    F: FnMut(Link) -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let Some(addr) = &eps.direct else {
+        return match &eps.relay {
+            Some((url, room)) => Ok((relayed(url, room, &mut handshake).await?, Via::Relay)),
+            None => Err(anyhow!("no address to reach the host")),
         };
-        match tokio::time::timeout(DIRECT_TIMEOUT, ws::dial_path(addr, path)).await {
-            Ok(Ok(link)) => return Ok((link, Via::Direct)),
-            Ok(Err(e)) if upgrade_required(&e) => return Err(e),
-            Ok(Err(e)) => direct_err = Some(e),
-            Err(_) => direct_err = Some(anyhow!("direct connect timed out")),
-        }
-        let link = ws::dial_link(&phone_url(url, room)?).await;
-        return match (link, direct_err) {
-            (Ok(link), _) => Ok((link, Via::Relay)),
-            (Err(e), Some(d)) => Err(e.context(format!("direct: {d:#}; relay"))),
-            (Err(e), None) => Err(e),
-        };
+    };
+    let Some((url, room)) = &eps.relay else {
+        let link = ws::dial_path(addr, path).await?;
+        return Ok((handshake(link).await?, Via::Direct));
+    };
+    let direct = tokio::time::timeout(DIRECT_TIMEOUT, async {
+        let link = ws::dial_path(addr, path).await?;
+        handshake(link).await
+    })
+    .await;
+    let d = match direct {
+        Ok(Ok(t)) => return Ok((t, Via::Direct)),
+        Ok(Err(e)) if upgrade_required(&e) => return Err(e),
+        Ok(Err(e)) => e,
+        Err(_) => anyhow!("direct connect timed out"),
+    };
+    match relayed(url, room, &mut handshake).await {
+        Ok(t) => Ok((t, Via::Relay)),
+        // The host itself turned the device away directly: that refusal is the one to show.
+        Err(r) if refused(&d) && !refused(&r) => Err(d.context(format!("relay: {r:#}; direct"))),
+        Err(r) => Err(r.context(format!("direct: {d:#}; relay"))),
     }
-    match &eps.relay {
-        Some((url, room)) => Ok((ws::dial_link(&phone_url(url, room)?).await?, Via::Relay)),
-        None => Err(direct_err.unwrap_or_else(|| anyhow!("no address to reach the host"))),
-    }
+}
+
+/// Dial the relay's phone socket for `room` and run `handshake` over it.
+async fn relayed<T, F, Fut>(url: &str, room: &str, handshake: &mut F) -> Result<T>
+where
+    F: FnMut(Link) -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let link = ws::dial_link(&phone_url(url, room)?).await?;
+    handshake(link).await
+}
+
+/// The handshake was refused by a host (4401), not just lost.
+fn refused(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<ws::Refused>().is_some())
 }
 
 /// The host answered the upgrade with 426: it speaks another protocol version.

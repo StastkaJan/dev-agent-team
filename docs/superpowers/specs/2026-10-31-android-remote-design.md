@@ -179,12 +179,18 @@ phone and the host. It serves plain WS; TLS comes from a reverse proxy (see `doc
   30 s). On `incoming` it dials the data socket and runs the same accept path as a direct
   connection: pre-auth gate (a per-room cap of 8 stands in for the per-IP cap), Noise
   handshake, pairing or device branch, device loop.
-- **Phone:** tries the direct address first (3 s connect timeout), then the relay. The
+- **Phone:** tries the direct address first (3 s for the connect and the Noise handshake),
+  then the relay: also when the direct path connects but the handshake fails (another machine
+  at that address). When both fail the error names both. The
   status says `via: "direct"|"relay"`.
 - **Limits** (over a limit: close 4429 `busy`): 1000 rooms, 8 pending phones per room, 32
   sockets per client IP, messages and frames at most `MAX_NOISE + 1` bytes. The relay logs
   one line per room event to stderr, with a 6-character room prefix, and never a payload.
-  A client counts as its IPv4 address, or its /64 for IPv6.
+  A client counts as its IPv4 address, or its /64 for IPv6. Before the upgrade, at most 4
+  upgrades are in progress per TCP peer (256 in all); behind a proxy (`--trust-forwarded`)
+  that per-peer cap is off and the per-IP socket cap is taken after the upgrade. Pre-upgrade
+  refusals (the per-IP and upgrade-slot limits) drop the TCP connection without a close
+  code. A phone that closes while waiting gets the close reply.
 - **Allow-list:** `--allow-room <room>` (repeatable) and `--allow-rooms-file <path>` (one
   room per line, `#` comments, re-read on SIGHUP). With one, a control socket for an
   unlisted room is closed with 4403 `room not allowed` and a phone for it gets 4404; the

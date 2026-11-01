@@ -556,7 +556,9 @@ dat remote relay show
 
 `init` makes the host secret and keeps it in `config/local/<profile>/profile.yaml` (mode
 0600); `show` prints the relay URL and room, and the `--allow-room <room>` to add on the relay
-(do: without an allow-list anyone's host can use your relay). Restart `dat remote serve` to dial the relay.
+(do: without an allow-list anyone's host can use your relay). Restart `dat remote serve`
+(`systemctl --user restart dat-remote` when it runs as the service) to dial the relay. Use one
+secret per host: two hosts with the same secret take turns on the room.
 
 A phone learns the relay from its pairing code, so re-pair existing phones: run
 `dat remote pair` again and scan the new code. The app tries the direct address first and
@@ -567,6 +569,9 @@ then the relay; it shows "via relay" when it uses the relay.
   relay or someone squatting on it can at most deny service.
 - A refusal shown through a relay ("pair again") could come from a broken or hostile relay.
   Re-pair only with a code from your own host.
+- If the room leaks or a revoked phone misbehaves, run `dat remote relay init --force <url>`,
+  update the relay's `--allow-room`, restart (`systemctl --user restart dat-remote`) and
+  re-pair every phone: the old room stops working.
 
 ## 10. Troubleshooting
 

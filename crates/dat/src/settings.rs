@@ -161,7 +161,8 @@ fn parse_workers(path: &Path, text: &str) -> Result<BTreeMap<String, profile::Wo
     })
 }
 
-/// The `workers:` value of a local profile.yaml, when it has a non-empty one.
+/// The blocks of a local profile.yaml that a reset keeps (`KEPT_KEYS`: `workers:` and
+/// `remote:`), each only when it is a non-empty mapping.
 fn local_kept(path: &Path, bytes: &[u8]) -> Result<serde_yaml::Mapping> {
     let text = utf8(path, Some(bytes))?;
     let doc: serde_yaml::Value = if text.trim().is_empty() { serde_yaml::Value::Null }

@@ -37,7 +37,14 @@ when a socket connects: after removing a room (and `systemctl reload dat-relay` 
 parse on `SIGHUP` keeps the previous list (the relay logs why).
 
 Over a limit the relay closes with 4429 `busy`. A client counts as its IPv4 address, or its /64
-for IPv6.
+for IPv6. Two limits apply before the WebSocket upgrade, where there is nothing to send a close
+code on: the open-socket cap per TCP peer and at most 4 upgrades in progress per TCP peer (256
+across all peers). A connection refused there is just dropped (the TCP connection closes, no
+close code).
+
+Run it behind a reverse proxy. Behind one, the per-IP caps can only count the client after the
+upgrade (from `X-Forwarded-For`), so the upgrade-in-progress cap is off; the proxy is the place
+to limit slow or half-open connections.
 
 Behind a reverse proxy every connection comes from the proxy's address. Pass `--trust-forwarded`
 so the client IP is the last `X-Forwarded-For` entry, and make sure the proxy sets that header
@@ -50,6 +57,13 @@ spliced, pair closed, splice timeout). Rooms appear as a 6-character prefix, and
 never logged.
 
 ## Rooms and secrets
+
+Use one secret per host. Two hosts with the same secret share one room and take turns: each
+new control socket replaces the other's (4409), and phones reach whichever is registered.
+
+If the room leaks (a pairing code shared too widely) or a revoked phone keeps knocking, give the
+host a new secret and room: `dat remote relay init --force <url>`, update the relay's
+allow-list, `systemctl --user restart dat-remote`, and re-pair every phone (`dat remote pair`).
 
 `dat remote relay init <url>` makes a 32-byte host secret (base64url, 43 chars) and keeps it in
 the profile. The host dials `/v1/host` and `/v1/host/<id>` with the secret in the request header

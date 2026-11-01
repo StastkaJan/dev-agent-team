@@ -51,6 +51,9 @@ pub const CLOSE_BUSY: u16 = 4429;
 const UPGRADE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Upgrades in progress at once, across all clients.
 const MAX_UPGRADES: usize = 256;
+/// Upgrades in progress at once from one TCP peer (not applied behind a proxy, where every
+/// peer is the proxy).
+const MAX_UPGRADES_PER_IP: usize = 4;
 /// A single send to a peer that stopped reading fails after this.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// A close frame gets this long to be sent, and the peer this long to answer it.
@@ -162,6 +165,8 @@ struct State {
     limits: Limits,
     rooms: Mutex<HashMap<String, Room>>,
     ips: Mutex<HashMap<IpAddr, usize>>,
+    /// Upgrades in progress per TCP peer.
+    upgrading: Mutex<HashMap<IpAddr, usize>>,
     gen: AtomicU64,
     upgrades: Arc<Semaphore>,
 }
@@ -170,14 +175,16 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A slot in one of the per-IP counts; dropping it gives the slot back.
 struct IpGuard {
     state: Arc<State>,
     ip: IpAddr,
+    upgrade: bool,
 }
 
 impl Drop for IpGuard {
     fn drop(&mut self) {
-        let mut ips = locked(&self.state.ips);
+        let mut ips = locked(self.state.count(self.upgrade));
         if let Some(n) = ips.get_mut(&self.ip) {
             *n -= 1;
             if *n == 0 {
@@ -193,17 +200,36 @@ impl State {
         self.limits.allow.as_ref().is_none_or(|a| a.allows(room))
     }
 
+    fn count(&self, upgrade: bool) -> &Mutex<HashMap<IpAddr, usize>> {
+        if upgrade {
+            &self.upgrading
+        } else {
+            &self.ips
+        }
+    }
+
+    /// An open-socket slot for `ip`.
     fn ip_slot(self: &Arc<Self>, ip: IpAddr) -> Option<IpGuard> {
+        self.slot(ip, false, self.limits.max_per_ip)
+    }
+
+    /// An upgrade-in-progress slot for the TCP peer `ip`.
+    fn upgrade_slot(self: &Arc<Self>, ip: IpAddr) -> Option<IpGuard> {
+        self.slot(ip, true, MAX_UPGRADES_PER_IP)
+    }
+
+    fn slot(self: &Arc<Self>, ip: IpAddr, upgrade: bool, cap: usize) -> Option<IpGuard> {
         let ip = ip_key(ip);
-        let mut ips = locked(&self.ips);
+        let mut ips = locked(self.count(upgrade));
         let n = ips.entry(ip).or_insert(0);
-        if *n >= self.limits.max_per_ip {
+        if *n >= cap {
             return None;
         }
         *n += 1;
         Some(IpGuard {
             state: self.clone(),
             ip,
+            upgrade,
         })
     }
 }
@@ -217,6 +243,7 @@ pub async fn run(listeners: Vec<TcpListener>, limits: Limits) -> Result<()> {
         limits,
         rooms: Mutex::new(HashMap::new()),
         ips: Mutex::new(HashMap::new()),
+        upgrading: Mutex::new(HashMap::new()),
         gen: AtomicU64::new(0),
         upgrades: Arc::new(Semaphore::new(MAX_UPGRADES)),
     });
@@ -331,15 +358,19 @@ type Found = Arc<Mutex<Option<(Route, Option<IpAddr>)>>>;
 
 #[allow(clippy::result_large_err)]
 async fn connection(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
-    // Before the upgrade the per-IP slot is keyed by the TCP peer, unless a proxy fronts us
-    // (then every peer is the proxy and the slot is taken after the upgrade).
-    let pre_slot = if state.limits.trust_forwarded {
-        None
+    // Before the upgrade the per-IP slots are keyed by the TCP peer, unless a proxy fronts us
+    // (then every peer is the proxy: no upgrade cap, and the open-socket slot is taken after
+    // the upgrade). Refusals here just drop the TCP connection: there is no WS to close yet.
+    let (pre_slot, upgrading) = if state.limits.trust_forwarded {
+        (None, None)
     } else {
-        match state.ip_slot(peer.ip()) {
-            Some(g) => Some(g),
-            None => return,
-        }
+        let Some(open) = state.ip_slot(peer.ip()) else {
+            return;
+        };
+        let Some(up) = state.upgrade_slot(peer.ip()) else {
+            return;
+        };
+        (Some(open), Some(up))
     };
     let Ok(permit) = state.upgrades.clone().try_acquire_owned() else {
         return;
@@ -375,7 +406,7 @@ async fn connection(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
         tokio_tungstenite::accept_hdr_async_with_config(stream, check, Some(config())),
     )
     .await;
-    drop(permit);
+    drop((permit, upgrading));
     let Ok(Ok(ws)) = up else { return };
     let Some((route, fwd)) = locked(&found).take() else {
         return;
@@ -584,6 +615,7 @@ async fn phone(state: Arc<State>, ws: Ws, room: String, guard: IpGuard) {
                 Some(Ok(Message::Text(_) | Message::Frame(_))) => {
                     break Waited::Refuse(CLOSE_UNSUPPORTED, "binary only")
                 }
+                Some(Ok(Message::Close(_))) => break Waited::PhoneClosed,
                 _ => break Waited::PhoneGone,
             },
         }
@@ -602,6 +634,14 @@ async fn phone(state: Arc<State>, ws: Ws, room: String, guard: IpGuard) {
         }
         Waited::HostGone => close(ws, CLOSE_OFFLINE, "host offline").await,
         Waited::PhoneGone => log(&room, "phone left while waiting"),
+        Waited::PhoneClosed => {
+            log(&room, "phone left while waiting");
+            // Reading on sends the close reply tungstenite queued, then ends.
+            let _ = tokio::time::timeout(CLOSE_TIMEOUT_EACH, async {
+                while let Some(Ok(_)) = ws.next().await {}
+            })
+            .await;
+        }
         Waited::Timeout => {
             log(&room, "splice timeout");
             close(ws, CLOSE_TIMEOUT, "splice timeout").await;
@@ -614,6 +654,8 @@ enum Waited {
     Host(Box<Handoff>),
     HostGone,
     PhoneGone,
+    /// The phone sent a close frame: it gets the reply.
+    PhoneClosed,
     Timeout,
     Refuse(u16, &'static str),
 }

@@ -49,7 +49,7 @@ pub fn relay_init(root: &Path, profile: &str, url: &str, force: bool) -> Result<
     crate::settings::atomic_write(&path, serde_yaml::to_string(&doc)?.as_bytes(), true)?;
     let room = dat_relay::room_of_secret(&secret).context("fresh secret")?;
     Ok(format!(
-        "relay {url} set in {}\nroom {room}\non the relay: --allow-room {room}\nrestart `dat remote serve`, then pair phones again (`dat remote pair`) so they learn the relay",
+        "relay {url} set in {}\nroom {room}\non the relay: --allow-room {room}\nrestart `dat remote serve` (`systemctl --user restart dat-remote` for the service), then pair phones again (`dat remote pair`) so they learn the relay",
         path.display()
     ))
 }
