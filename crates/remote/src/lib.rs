@@ -17,6 +17,10 @@ pub mod ws;
 /// WebSocket path; the `v1` is the protocol major version.
 pub const PROTOCOL_PATH: &str = "/v1";
 
+/// The request header carrying the host's relay secret on its relay sockets (never the path:
+/// proxies log request lines).
+pub const RELAY_SECRET_HEADER: &str = "X-Dat-Relay-Secret";
+
 /// The most characters of one `log_ui_error` report that reach the host's log; the phone
 /// clips before sending, the host again on receipt.
 pub const MAX_UI_ERROR: usize = 4000;

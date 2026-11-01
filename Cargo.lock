@@ -1019,6 +1019,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "dat-api",
+ "dat-relay",
  "futures-util",
  "getrandom 0.4.3",
  "portable-pty",

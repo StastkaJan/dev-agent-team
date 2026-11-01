@@ -116,9 +116,30 @@ pub async fn dial_path(
     addr: &str,
     path: &str,
 ) -> Result<WsLink<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>> {
-    let url = format!("ws://{addr}{path}");
-    let (ws, _) = tokio_tungstenite::connect_async_with_config(url, Some(config()), true).await?;
-    Ok(WsLink::new(ws))
+    Ok(WsLink::new(
+        dial_url(&format!("ws://{addr}{path}"), &[]).await?,
+    ))
+}
+
+/// A client WebSocket to `url` (`ws://host:port/path`) with extra request headers, under the
+/// same message caps. The raw stream: the relay's control socket carries text, not Noise.
+pub async fn dial_url(
+    url: &str,
+    headers: &[(&str, &str)],
+) -> Result<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
+    let mut req = url.into_client_request()?;
+    for (k, v) in headers {
+        req.headers_mut().insert(
+            HeaderName::from_bytes(k.as_bytes())?,
+            HeaderValue::from_str(v)?,
+        );
+    }
+    let (ws, _) = tokio_tungstenite::connect_async_with_config(req, Some(config()), true).await?;
+    Ok(ws)
 }
 
 #[cfg(test)]

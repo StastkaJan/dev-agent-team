@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** A paired phone reaches the host even with no tailnet or LAN path, through a small relay the user runs anywhere (a VPS behind a TLS reverse proxy). The relay only forwards Noise ciphertext: it can't read traffic, can't impersonate either side, and knows nothing but a random room id.
+**Goal:** A paired phone reaches the host even with no tailnet or LAN path, through a small relay the user runs anywhere (a VPS behind a TLS reverse proxy). The relay only forwards Noise ciphertext. It receives the host secret on the host's sockets (that's what owns a room), but it can't read traffic or impersonate either side.
 
 **Architecture:**
 - **`crates/relay` (binary `dat-relay`):** a WebSocket forwarder. Endpoints:

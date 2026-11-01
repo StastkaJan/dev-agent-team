@@ -35,6 +35,16 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HANDSHAKES: usize = 64;
 /// Unauthenticated handshakes in progress from one IP address.
 const MAX_HANDSHAKES_PER_IP: usize = 8;
+/// Unauthenticated handshakes in progress through the relay (every relayed phone shares the
+/// host's one room, so this stands in for the per-IP cap).
+const MAX_HANDSHAKES_PER_ROOM: usize = 8;
+/// Dialing the relay (control or data socket) must finish within this.
+const RELAY_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Reconnect pauses for the relay control socket.
+const RELAY_BACKOFF_FIRST: Duration = Duration::from_secs(1);
+const RELAY_BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// The relay's close code for a control socket another host (same secret) took over.
+const RELAY_REPLACED: u16 = 4409;
 /// Calls one device may have running; past this further calls are answered "busy".
 const MAX_INFLIGHT: usize = 32;
 /// "refused" log lines per window; the rest are counted.
@@ -81,6 +91,30 @@ pub struct Server {
     local: Option<std::os::unix::net::UnixListener>,
     terms: Option<Terms>,
     tuning: Tuning,
+    relay: Option<Relay>,
+}
+
+/// Where the host takes phones through a relay, and the secret that owns its room.
+struct Relay {
+    /// `ws://host:port[/prefix]`, without a trailing slash.
+    url: String,
+    secret: String,
+}
+
+impl Relay {
+    async fn dial(
+        &self,
+        path: &str,
+    ) -> Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>>
+    {
+        let url = format!("{}{path}", self.url);
+        tokio::time::timeout(
+            RELAY_DIAL_TIMEOUT,
+            ws::dial_url(&url, &[(crate::RELAY_SECRET_HEADER, &self.secret)]),
+        )
+        .await
+        .map_err(|_| anyhow!("timed out"))?
+    }
 }
 
 impl Server {
@@ -117,6 +151,7 @@ impl Server {
             local: None,
             terms: None,
             tuning,
+            relay: None,
         })
     }
 
@@ -170,6 +205,17 @@ impl Server {
     /// Without this every `term_*` call fails with "terminals are not enabled on this host".
     pub fn terminals(mut self, cfg: TermConfig) -> Server {
         self.terms = Some(Terms::new(cfg, &self.dir));
+        self
+    }
+
+    /// Also take phones through the relay at `url` (`ws://host:port`), owning the room of
+    /// `secret` (sent in a header, never logged). The control socket is kept up with backoff;
+    /// each phone the relay announces is dialed in and served like a direct connection.
+    pub fn relay(mut self, url: String, secret: String) -> Server {
+        self.relay = Some(Relay {
+            url: url.trim_end_matches('/').to_string(),
+            secret,
+        });
         self
     }
 
@@ -227,9 +273,13 @@ impl Server {
         });
         let mut tasks = JoinSet::new();
         // conn_tx stays alive here, so an empty listen list still runs the poll loops.
-        let (conn_tx, mut conn_rx) = mpsc::channel::<(TcpStream, SocketAddr, Gate)>(64);
+        let (conn_tx, mut conn_rx) = mpsc::channel::<Arrival>(64);
         for l in self.listeners {
             tasks.spawn(accept_loop(ctx.clone(), l, conn_tx.clone()));
+        }
+        let relay = self.relay.map(Arc::new);
+        if let Some(r) = &relay {
+            tasks.spawn(relay_loop(ctx.clone(), r.clone(), conn_tx.clone()));
         }
         let (local_tx, mut local_rx) = mpsc::channel::<UnixStream>(64);
         if let Some(l) = self.local {
@@ -244,7 +294,14 @@ impl Server {
         let mut conns = JoinSet::new();
         loop {
             tokio::select! {
-                Some((stream, peer, gate)) = conn_rx.recv() => { conns.spawn(connection(ctx.clone(), stream, peer, gate)); }
+                Some(a) = conn_rx.recv() => match a {
+                    Arrival::Tcp(stream, peer, gate) => { conns.spawn(connection(ctx.clone(), stream, peer, gate)); }
+                    Arrival::Relay(id, gate) => {
+                        if let Some(r) = &relay {
+                            conns.spawn(relayed(ctx.clone(), r.clone(), id, gate));
+                        }
+                    }
+                },
                 Some(stream) = local_rx.recv() => { conns.spawn(local(ctx.clone(), stream)); }
                 Some(_) = conns.join_next() => {}
                 Some(r) = tasks.join_next() => { r.map_err(|e| anyhow!("server task failed: {e}"))?; }
@@ -263,8 +320,8 @@ struct Ctx {
     allowed: watch::Receiver<HashSet<Vec<u8>>>,
     events: broadcast::Sender<(String, Value)>,
     handshakes: Arc<Semaphore>,
-    /// Handshakes in progress per peer IP.
-    per_ip: Arc<std::sync::Mutex<HashMap<IpAddr, usize>>>,
+    /// Handshakes in progress per peer IP (and through the relay).
+    per_ip: Arc<std::sync::Mutex<HashMap<Origin, usize>>>,
     /// Newest accepted handshake stamp per device key (persisted as `last_hs`).
     stamps: std::sync::Mutex<HashMap<Vec<u8>, Stamp>>,
     /// The newest admitted stamp per device key; a connection admitted with an older one leaves.
@@ -277,20 +334,44 @@ struct Ctx {
     sessions: Arc<AtomicU32>,
 }
 
+/// What a pre-auth slot is counted against.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Origin {
+    Ip(IpAddr),
+    /// The host's relay room.
+    Relay,
+}
+
+impl Origin {
+    fn cap(self) -> usize {
+        match self {
+            Origin::Ip(_) => MAX_HANDSHAKES_PER_IP,
+            Origin::Relay => MAX_HANDSHAKES_PER_ROOM,
+        }
+    }
+}
+
+/// A new connection and its handshake slot.
+enum Arrival {
+    Tcp(TcpStream, SocketAddr, Gate),
+    /// A phone the relay announced; its data socket is still to be dialed.
+    Relay(String, Gate),
+}
+
 /// A slot for one unauthenticated handshake; freed when dropped.
 struct Gate {
     _permit: OwnedSemaphorePermit,
-    ip: IpAddr,
-    per_ip: Arc<std::sync::Mutex<HashMap<IpAddr, usize>>>,
+    origin: Origin,
+    per_ip: Arc<std::sync::Mutex<HashMap<Origin, usize>>>,
 }
 
 impl Drop for Gate {
     fn drop(&mut self) {
         let mut m = self.per_ip.lock().expect("per-ip lock");
-        if let Some(n) = m.get_mut(&self.ip) {
+        if let Some(n) = m.get_mut(&self.origin) {
             *n -= 1;
             if *n == 0 {
-                m.remove(&self.ip);
+                m.remove(&self.origin);
             }
         }
     }
@@ -328,17 +409,18 @@ impl Ctx {
         Some(rx)
     }
 
-    /// A handshake slot for `ip`, or None when the global or the per-IP cap is reached.
-    fn admit(&self, ip: IpAddr) -> Option<Gate> {
+    /// A handshake slot for `origin`, or None when the global or its own cap (per IP, or per
+    /// relay room) is reached.
+    fn admit(&self, origin: Origin) -> Option<Gate> {
         let mut m = self.per_ip.lock().expect("per-ip lock");
-        if m.get(&ip).is_some_and(|n| *n >= MAX_HANDSHAKES_PER_IP) {
+        if m.get(&origin).is_some_and(|n| *n >= origin.cap()) {
             return None;
         }
         let permit = self.handshakes.clone().try_acquire_owned().ok()?;
-        *m.entry(ip).or_insert(0) += 1;
+        *m.entry(origin).or_insert(0) += 1;
         Some(Gate {
             _permit: permit,
-            ip,
+            origin,
             per_ip: self.per_ip.clone(),
         })
     }
@@ -433,22 +515,18 @@ fn log(dir: &Path, line: &str) {
 
 /// Drops a connection at once when no handshake slot is free, so idle peers can't queue up
 /// file descriptors. Accept errors (EMFILE…) back off 100 ms, doubling to 1 s while they repeat.
-async fn accept_loop(
-    ctx: Arc<Ctx>,
-    l: TcpListener,
-    tx: mpsc::Sender<(TcpStream, SocketAddr, Gate)>,
-) {
+async fn accept_loop(ctx: Arc<Ctx>, l: TcpListener, tx: mpsc::Sender<Arrival>) {
     let mut pause = Duration::ZERO;
     loop {
         match l.accept().await {
             Ok((stream, peer)) => {
                 pause = Duration::ZERO;
-                let Some(gate) = ctx.admit(peer.ip()) else {
+                let Some(gate) = ctx.admit(Origin::Ip(peer.ip())) else {
                     drop(stream);
                     ctx.refused(Some(format!("refused {peer}: too many handshakes")));
                     continue;
                 };
-                if tx.send((stream, peer, gate)).await.is_err() {
+                if tx.send(Arrival::Tcp(stream, peer, gate)).await.is_err() {
                     return;
                 }
             }
@@ -512,6 +590,146 @@ async fn devices_loop(ctx: Arc<Ctx>) {
         let c = ctx.clone();
         let _ = tokio::task::spawn_blocking(move || c.refresh()).await;
         ctx.refused(None);
+    }
+}
+
+/// The relay control socket's last logged state; a line is written only when it changes, so a
+/// relay that stays down costs one line, not one per retry.
+#[derive(Default)]
+struct RelayState(String);
+
+impl RelayState {
+    fn say(&mut self, dir: &Path, line: String) {
+        if self.0 != line {
+            log(dir, &line);
+            self.0 = line;
+        }
+    }
+}
+
+/// How a control session ended.
+enum ControlEnd {
+    /// Another host with this secret took the room over (4409).
+    Replaced,
+    /// After the relay registered the room, or before; and why.
+    Lost { live: bool, why: String },
+}
+
+/// Keep the relay control socket up, reconnecting with backoff (1 s → 30 s; reset once a
+/// session was live, the slowest pace after being replaced), and hand every phone the relay
+/// announces to `run`. Never logs the secret: it travels only in the request header.
+async fn relay_loop(ctx: Arc<Ctx>, relay: Arc<Relay>, tx: mpsc::Sender<Arrival>) {
+    let mut state = RelayState::default();
+    let mut pause = RELAY_BACKOFF_FIRST;
+    loop {
+        match relay.dial("/v1/host").await {
+            Ok(ws) => match relay_control(&ctx, ws, &tx, &mut state).await {
+                ControlEnd::Replaced => {
+                    state.say(&ctx.dir, "relay: another host took this room over".into());
+                    pause = RELAY_BACKOFF_MAX;
+                }
+                ControlEnd::Lost { live, why } => {
+                    if live {
+                        pause = RELAY_BACKOFF_FIRST;
+                        state.say(&ctx.dir, format!("relay lost: {why}"));
+                    } else {
+                        state.say(&ctx.dir, format!("relay refused: {why}"));
+                    }
+                }
+            },
+            Err(e) => state.say(&ctx.dir, format!("relay unreachable: {e:#}")),
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(RELAY_BACKOFF_MAX);
+    }
+}
+
+/// The relay's connection id: 16 bytes, base64url (it goes into the data socket's path).
+fn relay_id(text: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    let id = v.get("incoming")?.as_str()?;
+    (id.len() == 22
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    .then(|| id.to_string())
+}
+
+/// One control session. It reads all the time, so the relay's pings are answered at once;
+/// it pings the relay too and leaves a relay silent for the idle time.
+async fn relay_control<S>(
+    ctx: &Ctx,
+    mut ws: tokio_tungstenite::WebSocketStream<S>,
+    tx: &mpsc::Sender<Arrival>,
+    state: &mut RelayState,
+) -> ControlEnd
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let mut live = false;
+    let mut heard = Instant::now();
+    let mut tick = ticker(ctx.tuning.ping_every);
+    tick.tick().await;
+    let lost = |live, why: &str| ControlEnd::Lost {
+        live,
+        why: why.to_string(),
+    };
+    loop {
+        tokio::select! {
+            m = ws.next() => {
+                let m = match m {
+                    Some(Ok(m)) => m,
+                    Some(Err(e)) => return ControlEnd::Lost { live, why: format!("{:#}", anyhow::Error::from(e)) },
+                    None => return lost(live, "connection closed"),
+                };
+                heard = Instant::now();
+                if !live {
+                    // The relay pings right after registering the room.
+                    live = true;
+                    state.say(&ctx.dir, "relay connected".into());
+                }
+                match m {
+                    Message::Ping(_) | Message::Pong(_) => {}
+                    Message::Text(t) => match relay_id(t.as_str()) {
+                        Some(id) => offer(ctx, tx, id),
+                        None => return lost(live, "unexpected control message"),
+                    },
+                    Message::Close(f) => {
+                        return match f {
+                            Some(f) if u16::from(f.code) == RELAY_REPLACED => ControlEnd::Replaced,
+                            Some(f) => ControlEnd::Lost { live, why: format!("closed {} {}", u16::from(f.code), f.reason) },
+                            None => lost(live, "closed"),
+                        }
+                    }
+                    Message::Binary(_) | Message::Frame(_) => {
+                        return lost(live, "unexpected control message")
+                    }
+                }
+            }
+            _ = tick.tick() => {
+                if heard.elapsed() >= ctx.tuning.idle_after {
+                    return lost(live, "relay silent");
+                }
+                let ping = tokio::time::timeout(ctx.tuning.write_timeout, ws.send(Message::Ping(Default::default())));
+                if !matches!(ping.await, Ok(Ok(()))) {
+                    return lost(live, "relay stopped reading");
+                }
+            }
+        }
+    }
+}
+
+/// Take an announced phone if the room's pre-auth cap allows (else the relay times it out).
+fn offer(ctx: &Ctx, tx: &mpsc::Sender<Arrival>, id: String) {
+    let Some(gate) = ctx.admit(Origin::Relay) else {
+        return ctx.refused(Some("refused relay phone: too many handshakes".into()));
+    };
+    // Every queued arrival holds a gate, and there are no more gates than queue slots, so
+    // this only fails while the server is going away.
+    if tx.try_send(Arrival::Relay(id, gate)).is_err() {
+        ctx.refused(Some("refused relay phone: server busy".into()));
     }
 }
 
@@ -610,18 +828,57 @@ fn detached(session: u32, reason: &str) -> Frame {
     })
 }
 
-type Conn = Secure<WsLink<TcpStream>>;
-
-/// `gate` is held through the upgrade and the handshake only.
+/// A direct connection: the WebSocket upgrade, then `serve_ws`. `gate` is held through the
+/// upgrade and the handshake only, and both share one HANDSHAKE_TIMEOUT.
 async fn connection(ctx: Arc<Ctx>, stream: TcpStream, peer: SocketAddr, gate: Gate) {
+    let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+    let ws = tokio::time::timeout_at(
+        deadline,
+        tokio_tungstenite::accept_hdr_async_with_config(stream, check_path, Some(ws::config())),
+    )
+    .await;
+    let e = match ws {
+        Ok(Ok(ws)) => {
+            return serve_ws(ctx, WsLink::new(ws), peer.to_string(), gate, deadline).await
+        }
+        Ok(Err(e)) => anyhow::Error::from(e),
+        Err(_) => anyhow!("handshake timed out"),
+    };
+    drop(gate);
+    ctx.refused(Some(format!("refused {peer}: {e:#}")));
+}
+
+/// A phone the relay announced: dial its data socket, then `serve_ws`.
+async fn relayed(ctx: Arc<Ctx>, relay: Arc<Relay>, id: String, gate: Gate) {
+    match relay.dial(&format!("/v1/host/{id}")).await {
+        Ok(ws) => {
+            let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+            serve_ws(ctx, WsLink::new(ws), "relay phone".into(), gate, deadline).await
+        }
+        Err(e) => {
+            drop(gate);
+            ctx.refused(Some(format!("refused relay phone: dial: {e:#}")));
+        }
+    }
+}
+
+/// Everything after the WebSocket is up, the same for direct and relayed phones: the Noise
+/// handshake (by `deadline`, holding `gate`), then the pairing or the device loop. `label`
+/// names the peer in refusal lines.
+async fn serve_ws<S>(
+    ctx: Arc<Ctx>,
+    link: WsLink<S>,
+    label: String,
+    gate: Gate,
+    deadline: tokio::time::Instant,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let used_secret = std::sync::Mutex::new(None);
-    let accepted = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-        let ws =
-            tokio_tungstenite::accept_hdr_async_with_config(stream, check_path, Some(ws::config()))
-                .await?;
+    let accepted = tokio::time::timeout_at(deadline, async {
         let dir = ctx.dir.clone();
         noise::accept(
-            WsLink::new(ws),
+            link,
             &ctx.key,
             |k, stamp| ctx.check(k, stamp),
             // Only reads the pending secret: the pairing is consumed after it succeeds.
@@ -638,7 +895,7 @@ async fn connection(ctx: Arc<Ctx>, stream: TcpStream, peer: SocketAddr, gate: Ga
     drop(gate);
     let s = match accepted {
         Ok(a) => a,
-        Err(e) => return ctx.refused(Some(format!("refused {peer}: {e:#}"))),
+        Err(e) => return ctx.refused(Some(format!("refused {label}: {e:#}"))),
     };
     let (res, fp) = match s {
         Accepted::Pairing(s) => {
@@ -664,7 +921,11 @@ async fn local(ctx: Arc<Ctx>, stream: UnixStream) {
     }
 }
 
-async fn pairing(ctx: &Ctx, mut s: Conn, secret: Option<[u8; 32]>) -> Result<()> {
+async fn pairing<L: noise::Link>(
+    ctx: &Ctx,
+    mut s: Secure<L>,
+    secret: Option<[u8; 32]>,
+) -> Result<()> {
     let first = tokio::time::timeout(HANDSHAKE_TIMEOUT, s.recv())
         .await
         .map_err(|_| anyhow!("no pairing request"))??;

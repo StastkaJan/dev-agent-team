@@ -1,9 +1,10 @@
 # dat-relay
 
 `dat-relay` lets a paired phone reach a host with no tailnet or LAN path. It forwards Noise
-ciphertext between the host and the phone and nothing else: it can't read traffic, can't
-impersonate either side, and knows only a room id derived from the host's secret. Pairing, device auth and revocation
-are unchanged and happen end to end.
+ciphertext between the host and the phone and nothing else. It receives the host's relay
+secret on the host's sockets (that's what owns a room), but it can't read traffic or
+impersonate either side: pairing, device auth and revocation are unchanged and happen end to
+end.
 
 Run it on any small server (a VPS) behind a TLS reverse proxy. It speaks plain WS.
 

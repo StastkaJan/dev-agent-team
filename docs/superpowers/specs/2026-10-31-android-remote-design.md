@@ -143,9 +143,9 @@ JSON inside the frames, except for terminal data.
   the phone shows ("update the app").
 
 ### 4.4 Relay
-`dat-relay` (`crates/relay`) is a WS forwarder that only sees Noise ciphertext. It knows a
-random room ID and nothing else. It can't read traffic or impersonate either side, because
-the IK handshake, replay check, newest-wins and revocation all happen end to end between the
+`dat-relay` (`crates/relay`) is a WS forwarder that only sees Noise ciphertext. It receives
+the host's relay secret on the host's sockets, which is what owns a room. It still can't read
+traffic or impersonate either side, because the IK handshake, replay check, newest-wins and revocation all happen end to end between the
 phone and the host. It serves plain WS; TLS comes from a reverse proxy (see `docs/relay.md`).
 
 - **Host secret and room ID:** the secret is 32 random bytes, base64url without padding
