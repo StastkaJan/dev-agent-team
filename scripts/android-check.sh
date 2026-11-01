@@ -6,16 +6,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-export ANDROID_HOME="${ANDROID_HOME:-$HOME/Android/Sdk}"
-export NDK_HOME="${NDK_HOME:-$ANDROID_HOME/ndk/30.0.16248370}"
-if [ ! -d "$NDK_HOME" ]; then
-  echo "android-check: no NDK at $NDK_HOME (set NDK_HOME)" >&2
-  exit 1
-fi
-# ring's build script compiles C for the target.
-export PATH="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
-export CC_aarch64_linux_android=aarch64-linux-android24-clang
-export AR_aarch64_linux_android=llvm-ar
+. scripts/android-env.sh
 
 target=aarch64-linux-android
 # Desktop only: the host side (dat-api, dat-core, rusqlite, PTYs, dat-remote's server) and the tray.

@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Builds the Android APK (arm64) and prints its path.
+#   scripts/android-build.sh [debug|release]   (default: debug)
+# release signs with ~/.config/dat/android/release.jks; the password comes from
+# DAT_ANDROID_KEYSTORE_PASSWORD. The keystore is never in the repo.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+mode="${1:-debug}"
+case "$mode" in
+  debug | release) ;;
+  *)
+    echo "usage: $0 [debug|release]" >&2
+    exit 2
+    ;;
+esac
+
+. scripts/android-env.sh
+need_jdk
+
+if [ "$mode" = release ]; then
+  keystore="$HOME/.config/dat/android/release.jks"
+  if [ ! -f "$keystore" ]; then
+    cat >&2 <<EOF
+android-build: no release keystore at $keystore. Create one (keep it and its password safe;
+losing it means the app can't be updated in place):
+
+  mkdir -p "$(dirname "$keystore")" && chmod 700 "$(dirname "$keystore")"
+  keytool -genkeypair -v -keystore "$keystore" -alias dat -keyalg RSA -keysize 4096 -validity 10000
+
+then export DAT_ANDROID_KEYSTORE_PASSWORD and run this again.
+EOF
+    exit 1
+  fi
+  if [ -z "${DAT_ANDROID_KEYSTORE_PASSWORD:-}" ]; then
+    echo "android-build: set DAT_ANDROID_KEYSTORE_PASSWORD to the password of $keystore" >&2
+    exit 1
+  fi
+  # Read by gen/android/app/build.gradle.kts.
+  export DAT_ANDROID_KEYSTORE="$keystore"
+fi
+
+flags=(--apk --target aarch64)
+[ "$mode" = debug ] && flags=(--debug "${flags[@]}")
+(cd app && pnpm tauri android build "${flags[@]}")
+
+apk=$(find app/src-tauri/gen/android/app/build/outputs/apk -path "*/$mode/*.apk" -printf '%T@ %p\n' \
+  | sort -rn | head -1 | cut -d' ' -f2-)
+if [ -z "$apk" ]; then
+  echo "android-build: no $mode APK found under app/src-tauri/gen/android/app/build/outputs/apk" >&2
+  exit 1
+fi
+echo "android-build: $apk ($(du -h "$apk" | cut -f1))"

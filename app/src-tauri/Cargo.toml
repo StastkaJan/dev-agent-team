@@ -32,6 +32,10 @@ tauri-plugin-autostart = "2"
 dat-api = { path = "../../crates/api" }
 dat-remote = { path = "../../crates/remote", features = ["server"] }
 
+[target.'cfg(target_os = "android")'.dependencies]
+# Pairing by QR code.
+tauri-plugin-barcode-scanner = "2"
+
 [dev-dependencies]
 dat-app = { path = ".", features = ["test-support"] }
 dat-api = { path = "../../crates/api", features = ["testing"] }

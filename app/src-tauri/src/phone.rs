@@ -120,6 +120,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_barcode_scanner::init())
         .setup(|app| {
             // The core spawns its connection tasks with tokio::spawn.
             let _rt = tauri::async_runtime::handle().inner().enter();
