@@ -17,6 +17,10 @@ pub mod ws;
 /// WebSocket path; the `v1` is the protocol major version.
 pub const PROTOCOL_PATH: &str = "/v1";
 
+/// The most characters of one `log_ui_error` report that reach the host's log; the phone
+/// clips before sending, the host again on receipt.
+pub const MAX_UI_ERROR: usize = 4000;
+
 /// Commands a paired phone may call; everything else is "not allowed remotely".
 pub const REMOTE_COMMANDS: &[&str] = &[
     "inbox",

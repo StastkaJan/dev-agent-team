@@ -2,7 +2,7 @@
 //! host through `PhoneCore`; this adds pairing, the phone's link rule and the host's events.
 
 use crate::commands::{self, AppBackend};
-use crate::phone_core::{should_notify, PhoneCore, PhoneStatus, RemoteConn};
+use crate::phone_core::{clip_ui_error, should_notify, PhoneCore, PhoneStatus, RemoteConn};
 use crate::terms::{self, AppTerms, Terms};
 use serde_json::json;
 use std::sync::Arc;
@@ -16,11 +16,13 @@ fn core(backend: &AppBackend) -> &Arc<PhoneCore> {
     }
 }
 
-/// Front-end errors go to the host's log (with its `[remote] ` prefix). Never fails: an
-/// unpaired or offline phone just drops them.
+/// Front-end errors go to the host's log (with its `[remote] ` prefix), clipped here so a huge
+/// one isn't sent whole. Never fails: an unpaired or offline phone just drops them.
 #[tauri::command]
 async fn log_ui_error(backend: State<'_, AppBackend>, message: String) -> Result<(), String> {
-    let _ = core(&backend).call("log_ui_error", json!({ "message": message })).await;
+    let _ = core(&backend)
+        .call("log_ui_error", json!({ "message": clip_ui_error(message) }))
+        .await;
     Ok(())
 }
 
@@ -28,7 +30,10 @@ async fn log_ui_error(backend: State<'_, AppBackend>, message: String) -> Result
 #[tauri::command]
 fn open_url(app: AppHandle, url: String) -> Result<(), String> {
     if url.starts_with("https://") || url.starts_with("http://") {
-        return app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string());
+        return app
+            .opener()
+            .open_url(url, None::<&str>)
+            .map_err(|e| e.to_string());
     }
     if url.starts_with("local://") {
         return Err("open this link on the host".into());
@@ -42,7 +47,11 @@ fn remote_status(backend: State<'_, AppBackend>) -> PhoneStatus {
 }
 
 #[tauri::command]
-async fn remote_pair(backend: State<'_, AppBackend>, code: String, name: String) -> Result<PhoneStatus, String> {
+async fn remote_pair(
+    backend: State<'_, AppBackend>,
+    code: String,
+    name: String,
+) -> Result<PhoneStatus, String> {
     core(&backend).pair(&code, &name).await
 }
 
@@ -63,7 +72,11 @@ fn notify(app: &AppHandle, open: u64) {
             _ => matches!(n.request_permission(), Ok(PermissionState::Granted)),
         };
         if granted {
-            let _ = n.builder().title("dev-agent-team").body(format!("{open} item(s) waiting for you")).show();
+            let _ = n
+                .builder()
+                .title("dev-agent-team")
+                .body(format!("{open} item(s) waiting for you"))
+                .show();
         }
     });
 }
@@ -118,9 +131,20 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(commands::shared_handler![
-            log_ui_error, open_url, remote_status, remote_pair, remote_forget,
-            terms::term_roots, terms::term_list, terms::term_new, terms::term_kill, terms::term_attach,
-            terms::term_input, terms::term_input_bytes, terms::term_resize, terms::term_detach,
+            log_ui_error,
+            open_url,
+            remote_status,
+            remote_pair,
+            remote_forget,
+            terms::term_roots,
+            terms::term_list,
+            terms::term_new,
+            terms::term_kill,
+            terms::term_attach,
+            terms::term_input,
+            terms::term_input_bytes,
+            terms::term_resize,
+            terms::term_detach,
             terms::term_reset,
         ])
         .build(tauri::generate_context!())

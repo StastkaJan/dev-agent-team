@@ -281,15 +281,9 @@ pub async fn term_detach(terms: State<'_, AppTerms>, session: u32) -> Result<(),
 #[cfg(all(test, not(target_os = "android")))]
 mod tests {
     use super::*;
+    use crate::test_support::{closing, recorder, Tmux};
     use std::sync::Mutex as StdMutex;
-    use std::path::PathBuf;
     use std::time::Duration;
-
-    fn recorder() -> (Arc<StdMutex<Vec<Value>>>, impl Fn(Value) -> bool + Send + 'static) {
-        let seen = Arc::new(StdMutex::new(Vec::new()));
-        let s = seen.clone();
-        (seen, move |v| { s.lock().unwrap().push(v); true })
-    }
 
     #[tokio::test]
     async fn output_is_forwarded_then_closed_with_its_reason() {
@@ -374,37 +368,6 @@ mod tests {
         assert!(t.conn.client.lock().await.is_none());
     }
 
-    /// A tmux server on its own socket, stopped (and its socket file removed) on drop.
-    struct Tmux(String);
-    impl Tmux {
-        fn new() -> Tmux {
-            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            Tmux(format!("dat-test-app-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)))
-        }
-        fn run(&self, args: &[&str]) -> Option<String> {
-            let out = std::process::Command::new("tmux").arg("-L").arg(&self.0).args(args)
-                .env_remove("TMUX").env_remove("TMUX_PANE").stdin(std::process::Stdio::null()).output().ok()?;
-            out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
-        }
-    }
-    impl Drop for Tmux {
-        fn drop(&mut self) {
-            use std::os::unix::fs::MetadataExt;
-            let asked = self.run(&["display-message", "-p", "#{socket_path}"]).map(PathBuf::from);
-            self.run(&["kill-server"]);
-            // tmux may leave the file behind when its server exits on its own.
-            let usual = std::fs::metadata("/proc/self").ok().map(|m| {
-                PathBuf::from(std::env::var("TMUX_TMPDIR").unwrap_or_else(|_| "/tmp".into()))
-                    .join(format!("tmux-{}", m.uid())).join(&self.0)
-            });
-            for p in asked.into_iter().chain(usual) {
-                if p.file_name().is_some_and(|n| *n == *self.0) {
-                    let _ = std::fs::remove_file(p);
-                }
-            }
-        }
-    }
-
     /// A host with terminals on its own tmux socket and the local socket, plus a `Terms` on it.
     struct Live {
         t: AppTerms,
@@ -448,21 +411,6 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
-    }
-
-    /// A `send` that records and reports when `{closed}` went out.
-    fn closing() -> (Arc<StdMutex<Vec<Value>>>, tokio::sync::oneshot::Receiver<()>, impl Fn(Value) -> bool + Send + 'static) {
-        let (seen, send) = recorder();
-        let (done_tx, done) = tokio::sync::oneshot::channel();
-        let done_tx = StdMutex::new(Some(done_tx));
-        (seen, done, move |v: Value| {
-            let closed = v.get("closed").is_some();
-            let r = send(v);
-            if closed {
-                if let Some(tx) = done_tx.lock().unwrap().take() { let _ = tx.send(()); }
-            }
-            r
-        })
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

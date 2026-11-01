@@ -965,6 +965,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "dat-api",
+ "dat-app",
  "dat-remote",
  "serde",
  "serde_json",

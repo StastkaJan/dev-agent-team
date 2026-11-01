@@ -68,7 +68,7 @@ pub async fn dispatch(host: Arc<Host>, call: &str, args: Value) -> Result<Value,
             // One bounded line per report: a phone can't flood or forge lines in the log.
             let message: String = arg::<String>(&args, "message")?
                 .chars()
-                .take(4000)
+                .take(crate::MAX_UI_ERROR)
                 .map(|c| if c == '\n' || c == '\r' { '⏎' } else { c })
                 .collect();
             blocking(host, move |h| {

@@ -8,6 +8,8 @@ mod desktop;
 mod phone;
 pub mod phone_core;
 pub mod terms;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {

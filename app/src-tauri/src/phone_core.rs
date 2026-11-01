@@ -282,6 +282,14 @@ pub fn should_notify(last: Option<u64>, payload: &Value) -> (bool, Option<u64>) 
     }
 }
 
+/// A UI error report as the phone sends it: at most `MAX_UI_ERROR` characters.
+pub fn clip_ui_error(text: String) -> String {
+    match text.char_indices().nth(dat_remote::MAX_UI_ERROR) {
+        Some((end, _)) => text[..end].to_string(),
+        None => text,
+    }
+}
+
 /// Atomic, mode 0600.
 fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
@@ -338,6 +346,15 @@ impl TermConn for RemoteConn {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn ui_errors_are_clipped_before_they_leave_the_phone() {
+        let huge = "é".repeat(1 << 20);
+        let clipped = clip_ui_error(huge);
+        assert_eq!(clipped.chars().count(), dat_remote::MAX_UI_ERROR);
+        assert_eq!(dat_remote::MAX_UI_ERROR, 4000);
+        assert_eq!(clip_ui_error("short\nline".into()), "short\nline");
+    }
 
     #[test]
     fn notifies_only_for_a_higher_count() {
