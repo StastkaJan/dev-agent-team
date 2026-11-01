@@ -418,6 +418,7 @@ async fn a_relayed_phone_attaches_to_a_terminal() {
         socket: g.socket.clone(),
         roots: TermRoots::new([root.path().to_path_buf()]),
         max: 4,
+        agent: None,
     };
     let (r, _relay) = relay(Limits::default());
     let h = serve(&t, r, |s| s.terminals(cfg)).await;

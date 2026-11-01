@@ -1,3 +1,4 @@
+mod agent_term;
 mod app_packages;
 mod chat;
 mod settings;
@@ -78,6 +79,21 @@ enum Cmd {
         /// Override the role's model, e.g. haiku for smoke tests.
         #[arg(long)]
         model: Option<String>,
+    },
+    /// Interactive `claude`/`codex` in the agent container, for a host terminal (`dat remote serve`).
+    #[command(hide = true)]
+    AgentTerm {
+        /// Print the credentials to pick from (JSON) and exit.
+        #[arg(long, conflicts_with_all = ["cwd", "credential", "command"])]
+        list: bool,
+        #[arg(long, required_unless_present = "list")]
+        cwd: Option<PathBuf>,
+        /// Run on this credential instead of the automatic pick.
+        #[arg(long)]
+        credential: Option<String>,
+        /// The command line, starting with `claude` or `codex`; it runs in the container.
+        #[arg(last = true, required_unless_present = "list")]
+        command: Vec<String>,
     },
     /// Run the orchestrator loop: poll the tracker, drive issues.
     Serve {
@@ -802,6 +818,12 @@ async fn main() -> Result<()> {
                     if c.reserve_for_human { "(reserved for human)" } else { "" }
                 );
             }
+        }
+        Cmd::AgentTerm { list: true, .. } => println!("{}", agent_term::list(&root, &conn)?),
+        Cmd::AgentTerm { cwd, credential, command, .. } => {
+            let cwd = cwd.context("--cwd is required")?;
+            let code = agent_term::run(&root, &conn, &cwd, &command.join(" "), credential.as_deref()).await?;
+            std::process::exit(code);
         }
         Cmd::Run { role, input, worktree, team, model } => {
             let agents = config::load_agents(&root)?;

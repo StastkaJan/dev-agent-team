@@ -185,7 +185,7 @@ pub fn run() {
             refresh_creds, mcp_status, mcp_login_origins, mcp_login, open_url, tickets, start_ticket, start_chat, ticket, log_ui_error,
             chat, chat_stop, chat_providers, settings, settings_action, worker_status, worker_check,
             worker_setup, open_config, usage, usage_actions, usage_series, quota_series,
-            terms::term_roots, terms::term_list, terms::term_new, terms::term_kill, terms::term_attach,
+            terms::term_roots, terms::term_list, terms::term_creds, terms::term_new, terms::term_kill, terms::term_attach,
             terms::term_input, terms::term_input_bytes, terms::term_resize, terms::term_detach,
             terms::term_reset, remote_devices, remote_pair, remote_revoke,
         ])

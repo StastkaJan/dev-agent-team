@@ -184,10 +184,21 @@ impl Tmux {
         command: Option<&str>,
         title: Option<&str>,
     ) -> Result<String, String> {
-        let cwd_s = cwd.to_str().ok_or("cwd is not valid UTF-8")?;
-        let cwd_arg = tmux_fmt(cwd_s);
         let shell = std::env::var("SHELL").ok();
         let shell_cmd = command.map(|c| command_line(shell.as_deref(), c));
+        self.create_raw(cwd, shell_cmd, title.or(command))
+    }
+
+    /// A session running `shell_cmd` as is (tmux's `sh -c`), or the default shell without one.
+    /// It ends when the command does. The title defaults to the folder's name.
+    pub fn create_raw(
+        &self,
+        cwd: &Path,
+        shell_cmd: Option<String>,
+        title: Option<&str>,
+    ) -> Result<String, String> {
+        let cwd_s = cwd.to_str().ok_or("cwd is not valid UTF-8")?;
+        let cwd_arg = tmux_fmt(cwd_s);
         let mut id = String::new();
         let mut last = String::from("could not allocate a terminal id");
         for _ in 0..5 {
@@ -210,7 +221,8 @@ impl Tmux {
                 "-y",
                 "24",
             ];
-            if let Some(s) = &shell_cmd {
+            let arg = shell_cmd.as_deref().map(tmux_arg);
+            if let Some(s) = &arg {
                 args.push(s);
             }
             match self.run(&args) {
@@ -227,7 +239,6 @@ impl Tmux {
         let title = clean(
             &title
                 .map(str::to_string)
-                .or_else(|| command.map(str::to_string))
                 .unwrap_or_else(|| {
                     cwd.file_name()
                         .map_or_else(|| cwd_s.to_string(), |n| n.to_string_lossy().into_owned())
@@ -328,7 +339,48 @@ pub struct TermConfig {
     pub socket: String,
     pub roots: TermRoots,
     pub max: usize,
+    /// argv that runs a `claude`/`codex` command line in the agent container, given
+    /// `--cwd <dir> -- <command>` after it (`dat agent-term`). None: such terminals are refused.
+    pub agent: Option<Vec<String>>,
 }
+
+/// Commands that run in the agent container rather than on the host: their first word.
+pub const AGENT_COMMANDS: &[&str] = &["claude", "codex"];
+
+/// Whether `command` starts an agent (`AGENT_COMMANDS`).
+pub fn is_agent_command(command: &str) -> bool {
+    command.split_whitespace().next().is_some_and(|w| AGENT_COMMANDS.contains(&w))
+}
+
+/// The shell line that runs `command` through `agent` in `cwd`. `exec`: the session is the
+/// agent's and ends with it, never falling back to a host shell.
+pub fn agent_line(agent: &[String], cwd: &str, credential: Option<&str>, command: &str) -> String {
+    let mut parts: Vec<String> = agent.iter().map(|a| sh_quote(a)).collect();
+    parts.extend(["--cwd".into(), sh_quote(cwd)]);
+    if let Some(c) = credential {
+        parts.extend(["--credential".into(), sh_quote(c)]);
+    }
+    parts.extend(["--".into(), sh_quote(command)]);
+    format!("exec {}", parts.join(" "))
+}
+
+/// A credential id as `dat agent-term` takes it (its .env key, lowercased with `-`).
+fn valid_credential(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// The launcher's `--list`: the credentials an agent terminal can run on.
+fn agent_creds(agent: &[String]) -> Result<Value, String> {
+    let (bin, args) = agent.split_first().ok_or(NO_AGENT)?;
+    let out = Command::new(bin).args(args).arg("--list").stdin(Stdio::null()).output()
+        .map_err(|e| format!("{bin}: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    serde_json::from_slice(&out.stdout).map_err(|e| format!("bad credential list: {e}"))
+}
+
+pub(crate) const NO_AGENT: &str = "claude and codex terminals run in the agent container, which this server can't start";
 
 pub(crate) const NOT_ENABLED: &str = "terminals are not enabled on this host";
 const NO_TMUX: &str = "tmux is not installed on the host";
@@ -338,6 +390,7 @@ pub(crate) struct Terms {
     tmux: Result<Tmux, String>,
     roots: TermRoots,
     max: usize,
+    agent: Option<Vec<String>>,
     /// Serializes `term_new`, so the count check and the create can't interleave.
     creating: std::sync::Mutex<()>,
 }
@@ -365,6 +418,7 @@ impl Terms {
             tmux,
             roots: cfg.roots,
             max: cfg.max,
+            agent: cfg.agent,
             creating: std::sync::Mutex::new(()),
         }
     }
@@ -378,21 +432,33 @@ impl Terms {
         self.tmux.as_ref().map_err(String::clone)
     }
 
-    /// term_roots, term_list, term_new, term_kill. Blocking: run it off the async threads.
+    /// term_roots, term_list, term_creds, term_new, term_kill. Blocking: run it off the async threads.
     pub(crate) fn call(&self, call: &str, args: &Value) -> Result<Value, String> {
         let tmux = self.tmux()?;
         match call {
             "term_roots" => Ok(serde_json::json!(self.roots.paths())),
             "term_list" => serde_json::to_value(tmux.list()?).map_err(|e| e.to_string()),
+            "term_creds" => agent_creds(self.agent.as_ref().ok_or(NO_AGENT)?),
             "term_new" => {
                 let cwd = self.roots.check(&arg::<String>(args, "cwd")?)?;
                 let command: Option<String> = arg(args, "command")?;
                 let title: Option<String> = arg(args, "title")?;
+                let credential: Option<String> = arg(args, "credential")?;
+                if credential.as_deref().is_some_and(|c| !valid_credential(c)) {
+                    return Err("bad argument credential".into());
+                }
                 let _one = self.creating.lock().unwrap_or_else(|e| e.into_inner());
                 if tmux.list()?.len() >= self.max {
                     return Err(format!("too many terminals (max {})", self.max));
                 }
-                let id = tmux.create(&cwd, command.as_deref(), title.as_deref())?;
+                let id = match command.as_deref().filter(|c| is_agent_command(c)) {
+                    Some(c) => {
+                        let agent = self.agent.as_ref().ok_or(NO_AGENT)?;
+                        let dir = cwd.to_str().ok_or("cwd is not valid UTF-8")?;
+                        tmux.create_raw(&cwd, Some(agent_line(agent, dir, credential.as_deref(), c.trim())), Some(title.as_deref().unwrap_or(c.trim())))?
+                    }
+                    None => tmux.create(&cwd, command.as_deref(), title.as_deref())?,
+                };
                 Ok(serde_json::json!({ "id": id }))
             }
             "term_kill" => {
@@ -658,6 +724,66 @@ mod tests {
         }
         g.tmux.create(tmp.path(), None, Some("ends;")).unwrap();
         assert_eq!(g.tmux.list().unwrap()[2].title, "ends;");
+    }
+
+    #[test]
+    fn agent_commands_are_claude_and_codex() {
+        for yes in ["claude", " codex --model x", "claude\t-c"] {
+            assert!(is_agent_command(yes), "{yes}");
+        }
+        for no in ["", "bash", "claudex", "dat status", "echo claude"] {
+            assert!(!is_agent_command(no), "{no}");
+        }
+        let line = agent_line(&["/x/dat".into(), "--root".into(), "/r".into(), "agent-term".into()], "/w/it's", None, "claude -c");
+        assert_eq!(line, r"exec '/x/dat' '--root' '/r' 'agent-term' --cwd '/w/it'\''s' -- 'claude -c'");
+        let line = agent_line(&["dat".into()], "/w", Some("claude-dev"), "claude");
+        assert_eq!(line, "exec 'dat' --cwd '/w' --credential 'claude-dev' -- 'claude'");
+        for ok in ["claude-dev", "a_2"] { assert!(valid_credential(ok), "{ok}"); }
+        for bad in ["", "a b", "x;y", "../x"] { assert!(!valid_credential(bad), "{bad}"); }
+    }
+
+    /// `claude` goes to the launcher, never a host shell; without one it is refused.
+    #[test]
+    fn agent_terminals_use_the_launcher() {
+        need_tmux!();
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let out = cwd.join("argv");
+        let script = format!("printf '%s\\n' \"$@\" > {}; sleep 30", sh_quote(out.to_str().unwrap()));
+        let cfg = |agent| TermConfig { socket: test_socket(), roots: TermRoots::new([cwd.clone()]), max: 4, agent };
+        let terms = Terms::new(cfg(Some(vec!["sh".into(), "-c".into(), script, "launcher".into()])), &cwd.join("t"));
+        let args = serde_json::json!({ "cwd": cwd, "command": " claude --resume ", "credential": "claude-dev" });
+        let id = terms.call("term_new", &args).unwrap()["id"].as_str().unwrap().to_string();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !out.exists() && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let argv = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(argv, format!("--cwd\n{}\n--credential\nclaude-dev\n--\nclaude --resume\n", cwd.display()));
+        let bad = serde_json::json!({ "cwd": cwd, "command": "claude", "credential": "a;b" });
+        assert_eq!(terms.call("term_new", &bad).unwrap_err(), "bad argument credential");
+        let list = terms.call("term_list", &Value::Null).unwrap();
+        assert_eq!(list[0]["title"], "claude --resume");
+        terms.call("term_kill", &serde_json::json!({ "id": id })).unwrap();
+        stop_test_server(terms.tmux().unwrap());
+
+        let none = Terms::new(cfg(None), &cwd.join("t2"));
+        assert_eq!(none.call("term_new", &args).unwrap_err(), NO_AGENT);
+        assert_eq!(none.call("term_creds", &Value::Null).unwrap_err(), NO_AGENT);
+        // A shell still opens on the host.
+        let shell = none.call("term_new", &serde_json::json!({ "cwd": cwd })).unwrap();
+        assert!(shell["id"].is_string());
+        stop_test_server(none.tmux().unwrap());
+    }
+
+    #[test]
+    fn term_creds_is_the_launchers_list() {
+        need_tmux!();
+        let dir = tempfile::tempdir().unwrap();
+        let launcher = vec!["sh".into(), "-c".into(), r#"[ "$1" = --list ] && echo '[{"id":"c1"}]'"#.into(), "x".into()];
+        let cfg = TermConfig { socket: test_socket(), roots: TermRoots::new([dir.path().to_path_buf()]), max: 1, agent: Some(launcher) };
+        let terms = Terms::new(cfg, &dir.path().join("t"));
+        assert_eq!(terms.call("term_creds", &Value::Null).unwrap(), serde_json::json!([{ "id": "c1" }]));
     }
 
     #[test]

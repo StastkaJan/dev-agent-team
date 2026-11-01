@@ -122,7 +122,10 @@ pub async fn serve(root: &Path, p: &crate::profile::Profile) -> Result<()> {
             println!("HOME is unset: terminals start only in repo checkouts and data/worktrees");
         }
         let roots = term_roots(root, home, &sources);
-        server = server.terminals(TermConfig { socket: "dat".into(), roots, max: p.remote.max_terminals });
+        // claude/codex terminals: `dat agent-term` runs them in the agent container.
+        let agent = vec![std::env::current_exe()?.to_string_lossy().into_owned(), "--root".into(),
+            std::fs::canonicalize(root)?.to_string_lossy().into_owned(), "agent-term".into()];
+        server = server.terminals(TermConfig { socket: "dat".into(), roots, max: p.remote.max_terminals, agent: Some(agent) });
     } else {
         println!("tmux is missing or older than 2.9: host terminals are off");
     }
