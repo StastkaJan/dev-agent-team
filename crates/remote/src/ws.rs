@@ -127,11 +127,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Link for WsLink<S> {
                     };
                     return Err(Refused(reason).into());
                 }
-                Some(Ok(Message::Close(Some(f))))
-                    if self.client && relay_close(f.code.into()).is_some() =>
-                {
-                    let why = relay_close(f.code.into()).unwrap_or_default();
-                    return Err(RelayClosed(why).into());
+                Some(Ok(Message::Close(Some(f)))) if self.client => {
+                    if let Some(why) = relay_close(f.code.into()) {
+                        return Err(RelayClosed(why).into());
+                    }
+                    return Ok(None);
                 }
                 None | Some(Ok(Message::Close(_))) => return Ok(None),
                 Some(Err(WsError::ConnectionClosed | WsError::AlreadyClosed)) => return Ok(None),

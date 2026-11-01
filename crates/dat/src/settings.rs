@@ -162,12 +162,21 @@ fn parse_workers(path: &Path, text: &str) -> Result<BTreeMap<String, profile::Wo
 }
 
 /// The `workers:` value of a local profile.yaml, when it has a non-empty one.
-fn local_workers(path: &Path, bytes: &[u8]) -> Result<Option<serde_yaml::Value>> {
+fn local_kept(path: &Path, bytes: &[u8]) -> Result<serde_yaml::Mapping> {
     let text = utf8(path, Some(bytes))?;
     let doc: serde_yaml::Value = if text.trim().is_empty() { serde_yaml::Value::Null }
         else { serde_yaml::from_str(text).with_context(|| format!("{} isn't valid YAML; fix or remove it by hand", path.display()))? };
-    Ok(doc.get("workers").filter(|w| w.as_mapping().is_some_and(|m| !m.is_empty())).cloned())
+    let mut kept = serde_yaml::Mapping::new();
+    for key in KEPT_KEYS {
+        if let Some(v) = doc.get(*key).filter(|v| v.as_mapping().is_some_and(|m| !m.is_empty())) {
+            kept.insert((*key).into(), v.clone());
+        }
+    }
+    Ok(kept)
 }
+
+/// Machines and remote access (the relay secret, listen addresses) aren't overrides.
+const KEPT_KEYS: &[&str] = &["workers", "remote"];
 
 /// The local layer overrides the team profile: it holds more than a `workers:` block.
 fn has_overrides(dir: &Path) -> bool {
@@ -178,7 +187,7 @@ fn has_overrides(dir: &Path) -> bool {
         }
         let Ok(text) = std::fs::read_to_string(e.path()) else { return true };
         match serde_yaml::from_str::<serde_yaml::Value>(&text) {
-            Ok(serde_yaml::Value::Mapping(m)) => m.keys().any(|k| k.as_str() != Some("workers")),
+            Ok(serde_yaml::Value::Mapping(m)) => m.keys().any(|k| !k.as_str().is_some_and(|k| KEPT_KEYS.contains(&k))),
             Ok(serde_yaml::Value::Null) => false,
             _ => true,
         }
@@ -623,20 +632,20 @@ pub async fn apply(root: &Path, conn: &Connection, action: &str, input: Value) -
             ensure!(active == 0, "finish or stop existing runs before resetting to the team profile");
             let _lock = settings_lock(root)?;
             let dir = profile::overlay_dir(root, &name);
-            // Workers are machines, not overrides: the local `workers:` block stays.
+            // Workers and remote access aren't overrides: those local blocks stay.
             let path = dir.join("profile.yaml");
-            let workers = match read_bytes(&path)? {
-                Some(b) => local_workers(&path, &b)?,
-                None => None,
+            let kept = match read_bytes(&path)? {
+                Some(b) => local_kept(&path, &b)?,
+                None => serde_yaml::Mapping::new(),
             };
             if dir.exists() {
                 std::fs::remove_dir_all(&dir)?;
             }
-            if let Some(w) = workers {
+            if !kept.is_empty() {
                 std::fs::create_dir_all(&dir)?;
-                let mut top = serde_yaml::Mapping::new();
-                top.insert("workers".into(), w);
-                atomic_write(&path, serde_yaml::to_string(&top)?.as_bytes(), false)?;
+                // The file may hold the relay secret.
+                let private = kept.contains_key("remote");
+                atomic_write(&path, serde_yaml::to_string(&kept)?.as_bytes(), private)?;
             }
             read(root)
         }
@@ -1493,6 +1502,31 @@ mod tests {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
             .block_on(apply(tmp.path(), &conn, "reset", json!({}))).unwrap();
         assert!(!local.exists());
+    }
+
+    #[test]
+    fn reset_keeps_remote_access() {
+        let tmp = fixture();
+        let local = tmp.path().join("config/local/default");
+        std::fs::create_dir_all(&local).unwrap();
+        let secret = "s".repeat(43);
+        std::fs::write(local.join("profile.yaml"), format!("review: {{auto: true}}\nworkers:\n  desk: {{ssh: mrc@desk.lan, root: ~/w, jobs: 2}}\nremote:\n  listen: [\"127.0.0.1:7777\"]\n  relay: {{url: \"wss://relay.example\", secret: {secret}}}\n")).unwrap();
+        let conn = crate::db::open(&tmp.path().join("state.db")).unwrap();
+        let after = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+            .block_on(apply(tmp.path(), &conn, "reset", json!({}))).unwrap();
+        let text = std::fs::read_to_string(local.join("profile.yaml")).unwrap();
+        let doc: serde_yaml::Value = serde_yaml::from_str(&text).unwrap();
+        assert_eq!(doc["workers"]["desk"]["jobs"], 2);
+        assert_eq!(doc["remote"]["relay"]["secret"], secret.as_str());
+        assert_eq!(doc["remote"]["listen"][0], "127.0.0.1:7777");
+        assert!(!text.contains("review"), "{text}");
+        assert_eq!(after["overrides"], false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(local.join("profile.yaml")).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 
     #[test]

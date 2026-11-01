@@ -509,9 +509,9 @@ key in your agent.
 
 ## 9. Remote (phone) access
 
-The Android app controls this machine over a direct connection: the inbox, runs and
-answers. Nothing goes through a relay and there is no TLS; the app and this machine speak
-Noise, and only phones you paired can connect.
+The Android app controls this machine: the inbox, runs and answers. By default the
+connection is direct, with no TLS; the app and this machine speak Noise, and only phones you
+paired can connect. To reach the machine from anywhere, see "Phone access from anywhere" below.
 
 Say where to listen in `config/local/<profile>/profile.yaml` (never in a team layer; dat
 refuses it there). Use an address your phone can reach, such as a Tailscale or LAN IP.
@@ -539,6 +539,33 @@ Treat a phone like an SSH key: if one is lost, run `dat remote devices rm <name>
 
 Terminals survive `systemctl --user restart dat-remote`: the unit stops only the server, not
 the tmux sessions it started.
+
+### Phone access from anywhere (relay)
+
+`dat-relay` is a small server you run on a VPS. It forwards the encrypted traffic between
+your phone and this machine and nothing else: it can't read it or pretend to be either side.
+It does receive the host secret (that is how this machine owns its room).
+
+Run it behind a TLS reverse proxy; `docs/relay.md` has the flags, a systemd unit and Caddy
+and nginx configs. Then tell the host about it:
+
+```
+dat remote relay init wss://relay.example
+dat remote relay show
+```
+
+`init` makes the host secret and keeps it in `config/local/<profile>/profile.yaml` (mode
+0600); `show` prints the relay URL and room. Restart `dat remote serve` to dial the relay.
+
+A phone learns the relay from its pairing code, so re-pair existing phones: run
+`dat remote pair` again and scan the new code. The app tries the direct address first and
+then the relay; it shows "via relay" when it uses the relay.
+
+- The host secret lives only in `config/local` (0600). Don't share or commit it.
+- The room id only lets someone queue as a phone, which the Noise handshake then rejects. A
+  relay or someone squatting on it can at most deny service.
+- A refusal shown through a relay ("pair again") could come from a broken or hostile relay.
+  Re-pair only with a code from your own host.
 
 ## 10. Troubleshooting
 
