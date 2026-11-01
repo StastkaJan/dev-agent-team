@@ -84,7 +84,7 @@ pub async fn refs(root: &Path, profile: &crate::profile::Profile) -> Vec<(String
 
 /// Common git dir of a linked worktree, from its pin (`<common>/worktrees/<name>`), never from
 /// the agent-writable .git file.
-fn worktree_git_dir(wt: &Path) -> Option<PathBuf> {
+pub(crate) fn worktree_git_dir(wt: &Path) -> Option<PathBuf> {
     let git_dir = crate::git::pinned_git_dir(wt).ok()??;
     let dir = git_dir.parent()?;
     (dir.file_name()? == "worktrees").then(|| dir.parent().map(Path::to_path_buf)).flatten()
@@ -717,7 +717,7 @@ async fn run_with_docker(docker: &str, limits: FreezeLimits, job: &Job<'_>, sche
 
 /// `egress` with the model's API hosts in place of the other one's: the allowlists name
 /// api.anthropic.com, and a Codex model needs OpenAI's instead.
-fn egress(egress: &[String], model: &str) -> Vec<String> {
+pub(crate) fn egress(egress: &[String], model: &str) -> Vec<String> {
     let api = ["api.anthropic.com", "api.openai.com", "chatgpt.com"];
     let mut hosts: Vec<String> = egress.iter().filter(|h| !api.contains(&h.as_str())).cloned().collect();
     if egress.iter().any(|h| api.contains(&h.as_str())) {

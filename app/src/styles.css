@@ -389,6 +389,7 @@ table.clickable tbody tr.flow-row { cursor: default; background: var(--bg); } .f
 .terms-form h3 { margin: 0 0 4px; }
 .terms-form label, .terms-field { display: flex; flex-direction: column; gap: 5px; margin: 12px 0; }
 .terms-form input { width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); font: 13px/1.4 ui-monospace, monospace; }
+.terms-form select { width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); font: inherit; }
 .terms-presets { display: flex; flex-wrap: wrap; gap: 6px; }
 .terms-presets .chip { font: inherit; cursor: pointer; }
 .terms.compact { gap: 6px; }

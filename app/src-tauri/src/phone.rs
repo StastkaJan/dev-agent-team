@@ -139,6 +139,7 @@ pub fn run() {
             remote_forget,
             terms::term_roots,
             terms::term_list,
+            terms::term_creds,
             terms::term_new,
             terms::term_kill,
             terms::term_attach,

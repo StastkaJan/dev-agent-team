@@ -215,6 +215,16 @@ phone and the host. It serves plain WS; TLS comes from a reverse proxy (see `doc
     `claude`, `codex`, `dat status`. The allowlist is where a terminal starts, not a
     security boundary: a paired phone has a full user shell. Pairing and the 0600 local
     socket are the boundary.
+  - A `command` whose first word is `claude` or `codex` does not run on the host: the session
+    runs `dat agent-term --cwd <dir> -- <command>`, which starts the agent in its container
+    with an implementer job's image, hardening and egress allowlist (via `dat-proxy`), a dat
+    credential (the one picked in New terminal from `term_creds` = `dat agent-term --list`;
+    Automatic: reserved-for-human ones first, then the pool; never the host's ~/.claude or ~/.codex), and
+    the folder at /work (a worktree's git dir read-only). The folder must be in a repo checkout
+    or `data/worktrees`, and must not hold the dat root. The session ends with the agent, and
+    closing it removes the container (label `dat.term`, not `dat.job`, so a restarted serve
+    leaves it alone). Without the launcher such terminals are refused, never run on the host.
+    `claude` typed into a Shell terminal is still the host's.
   - `term_attach {id, cols, rows}`: the server spawns `tmux -L dat attach -t <id>` in a PTY
     of that size and streams the PTY output as terminal data frames. There is one PTY per
     attachment.

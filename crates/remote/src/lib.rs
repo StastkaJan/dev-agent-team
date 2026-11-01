@@ -50,6 +50,7 @@ pub const REMOTE_COMMANDS: &[&str] = &[
 pub const TERM_COMMANDS: &[&str] = &[
     "term_roots",
     "term_list",
+    "term_creds",
     "term_new",
     "term_kill",
     "term_attach",

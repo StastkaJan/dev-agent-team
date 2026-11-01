@@ -1082,6 +1082,7 @@ impl TmuxGuard {
             socket: self.socket.clone(),
             roots: TermRoots::new([root.to_path_buf()]),
             max,
+            agent: None,
         }
     }
 }

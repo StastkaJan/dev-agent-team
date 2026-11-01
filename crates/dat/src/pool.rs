@@ -8,7 +8,7 @@ use std::collections::HashMap;
 pub const SATURATE_AT: f64 = 0.9;
 const FALLBACK_WAIT_SECS: i64 = 5 * 3600;
 
-fn usable(s: &CredState, now: i64) -> bool {
+pub fn usable(s: &CredState, now: i64) -> bool {
     match s.state.as_str() {
         "invalid" => false,
         "exhausted" | "saturating" => s.until.is_some_and(|t| t <= now),

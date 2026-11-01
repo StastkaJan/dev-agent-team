@@ -228,7 +228,7 @@ mod local {
 
 // The Tauri commands, the same on the desktop and the phone, so one Terminals.tsx serves both.
 // They map onto the protocol (dat_remote::TERM_COMMANDS) like this:
-// - term_roots, term_list, term_new, term_kill, term_resize and term_detach: the protocol call
+// - term_roots, term_list, term_creds, term_new, term_kill, term_resize and term_detach: the protocol call
 //   of that name with the same args;
 // - term_attach: takes a Channel and returns the bare session number; the protocol call
 //   answers {session} and its output arrives as Frame::Term;
@@ -241,11 +241,16 @@ pub async fn term_roots(terms: State<'_, AppTerms>) -> Result<Value, String> { t
 #[tauri::command]
 pub async fn term_list(terms: State<'_, AppTerms>) -> Result<Value, String> { terms.call("term_list", json!({})).await }
 
+/// The credentials a claude/codex terminal can run on (`dat agent-term --list`).
 #[tauri::command]
-pub async fn term_new(terms: State<'_, AppTerms>, cwd: String, command: Option<String>, title: Option<String>) -> Result<Value, String> {
+pub async fn term_creds(terms: State<'_, AppTerms>) -> Result<Value, String> { terms.call("term_creds", json!({})).await }
+
+#[tauri::command]
+pub async fn term_new(terms: State<'_, AppTerms>, cwd: String, command: Option<String>, title: Option<String>, credential: Option<String>) -> Result<Value, String> {
     let mut args = json!({ "cwd": cwd });
     if let Some(c) = command { args["command"] = c.into(); }
     if let Some(t) = title { args["title"] = t.into(); }
+    if let Some(c) = credential { args["credential"] = c.into(); }
     terms.call("term_new", args).await
 }
 
@@ -388,7 +393,7 @@ mod tests {
         let sock = th.host.root.join("data/remote/local.sock");
         let cwd = tempfile::tempdir().unwrap();
         let host = Arc::new(dat_api::Host::with_bin(th.host.root.clone(), th.host.bin.clone()));
-        let cfg = TermConfig { socket: tmux.0.clone(), roots: TermRoots::new([cwd.path().to_path_buf()]), max: 2 };
+        let cfg = TermConfig { socket: tmux.0.clone(), roots: TermRoots::new([cwd.path().to_path_buf()]), max: 2, agent: None };
         let s = dat_remote::server::Server::bind(host, &[]).await.unwrap().terminals(cfg).local_socket(&sock).unwrap();
         tokio::spawn(s.run());
         Some(Live { t: Terms::new(LocalConn::new(sock)), cwd, _th: th, _tmux: tmux })

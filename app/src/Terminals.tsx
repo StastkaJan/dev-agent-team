@@ -11,6 +11,21 @@ import { ago, MOBILE } from "./util";
 interface Term { id: string; title: string; cwd: string; created: number; attached: number }
 type TermMsg = { data?: string; closed?: string };
 
+/// A credential a claude/codex terminal can run on (`term_creds`, from `dat agent-term --list`).
+interface TermCred {
+  id: string; kind: "claude" | "codex"; reserved_for_human: boolean; state: string; usable: boolean;
+  five_hour: number | null; seven_day: number | null; automatic: boolean;
+}
+
+/// claude/codex: the agent a command starts, which runs in the agent container (term.rs AGENT_COMMANDS).
+const agentOf = (command: string) => {
+  const w = command.trim().split(/\s+/)[0];
+  return w === "claude" || w === "codex" ? w : null;
+};
+const pct = (v: number | null) => (v == null ? "?" : `${Math.round(v * 100)}%`);
+const credLabel = (c: TermCred) =>
+  `${c.id} · 5h ${pct(c.five_hour)} · 7d ${pct(c.seven_day)}${c.reserved_for_human ? " · reserved for you" : ""}${c.usable ? "" : ` · ${c.state}`}`;
+
 const PRESETS: [string, string][] = [["Shell", ""], ["claude", "claude"], ["codex", "codex"], ["dat status", "dat status"]];
 
 const decode = (b64: string) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
@@ -74,6 +89,9 @@ function NewTerminal({ onOpened, onCancel }: { onOpened: (id: string) => void; o
   const [cwd, setCwd] = useState("");
   const [command, setCommand] = useState("");
   const [title, setTitle] = useState("");
+  const [credential, setCredential] = useState("");
+  const [creds, setCreds] = useState<TermCred[] | null>(null);
+  const [credsError, setCredsError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [rootsError, setRootsError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -81,10 +99,21 @@ function NewTerminal({ onOpened, onCancel }: { onOpened: (id: string) => void; o
     invoke<string[]>("term_roots").then((r) => { setRoots(r); setRootsError(null); setCwd((c) => c || r[0] || ""); })
       .catch((e) => setRootsError(String(e)));
   }, []);
+  const agent = agentOf(command);
+  // Asked for once the command is an agent's; a server without the launcher says so here.
+  useEffect(() => {
+    if (!agent || creds) return;
+    invoke<TermCred[]>("term_creds").then((c) => { setCreds(c); setCredsError(null); }).catch((e) => setCredsError(String(e)));
+  }, [agent, creds]);
+  const choices = creds?.filter((c) => c.kind === agent) ?? [];
+  const auto = choices.find((c) => c.automatic);
+  // A pick of the other agent's kind does not carry over.
+  const chosen = choices.some((c) => c.id === credential) ? credential : "";
   const open = async () => {
     setBusy(true); setError(null);
     try {
-      const r = await invoke<{ id: string }>("term_new", { cwd: cwd.trim(), command: command.trim() || null, title: title.trim() || null });
+      const r = await invoke<{ id: string }>("term_new", { cwd: cwd.trim(), command: command.trim() || null, title: title.trim() || null,
+        credential: agent && chosen ? chosen : null });
       onOpened(r.id);
     } catch (e) { setError(String(e)); }
     finally { setBusy(false); }
@@ -103,6 +132,14 @@ function NewTerminal({ onOpened, onCancel }: { onOpened: (id: string) => void; o
       </span>
       <input aria-label="Command" value={command} onChange={(e) => setCommand(e.target.value)} placeholder="Shell" spellCheck={false} />
     </div>
+    {agent && <label><span>Subscription <span className="muted">(runs in the agent container)</span></span>
+      <select value={chosen} onChange={(e) => setCredential(e.target.value)} disabled={!creds}>
+        <option value="">{auto ? `Automatic (${credLabel(auto)})` : "Automatic"}</option>
+        {choices.map((c) => <option key={c.id} value={c.id}>{credLabel(c)}</option>)}
+      </select>
+    </label>}
+    {agent && credsError && <div role="alert" className="error">Subscriptions: {credsError}</div>}
+    {agent && creds && choices.length === 0 && <div role="alert" className="error">No {agent} credential is set up: see Credentials.</div>}
     <label><span>Title <span className="muted">(optional)</span></span>
       <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder={command || "shell"} />
     </label>

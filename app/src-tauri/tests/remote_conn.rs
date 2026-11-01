@@ -40,6 +40,7 @@ async fn live() -> Option<Live> {
         socket: tmux.0.clone(),
         roots: TermRoots::new([cwd.path().to_path_buf()]),
         max: 2,
+        agent: None,
     };
     let s = Server::bind(host, &["127.0.0.1:0".to_string()])
         .await
