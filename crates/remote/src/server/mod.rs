@@ -42,7 +42,8 @@ const REFUSALS_PER_WINDOW: u32 = 20;
 const REFUSAL_WINDOW: Duration = Duration::from_secs(60);
 /// Terminal output chunks handled per wake of the loop, so a chatty pty can't starve events.
 const TERM_BURST: usize = 16;
-/// Coalesced terminal output per frame.
+/// Coalesced terminal output per frame, at most. Coalescing stops while one more pty read
+/// (`pty::CHUNK`) could still overshoot it.
 const MAX_TERM_FRAME: usize = 64 * 1024;
 /// Events sent per fairness pass.
 const EVENT_BURST: usize = 16;
@@ -131,17 +132,29 @@ impl Server {
     }
 
     /// Also serve plaintext frames on a unix socket at `path`, for the desktop on this machine.
-    /// A stale socket there is replaced. The socket is 0600 and its directory 0700: those modes
-    /// are the access check, as local connections carry no device key.
+    /// A stale socket there is replaced; one that answers belongs to another server and is left
+    /// alone (an error). The socket is 0600 and its directory 0700: those modes are the access
+    /// check, as local connections carry no device key.
     pub fn local_socket(mut self, path: &Path) -> Result<Server> {
+        self.bind_local(path)?;
+        Ok(self)
+    }
+
+    /// `local_socket` in place, so a failure leaves the server usable without the socket.
+    pub fn bind_local(&mut self, path: &Path) -> Result<()> {
         use std::os::unix::fs::{FileTypeExt, PermissionsExt};
         let dir = path
             .parent()
             .ok_or_else(|| anyhow!("bad local socket path {}", path.display()))?;
         store::ensure_dir(dir)?;
         match std::fs::symlink_metadata(path) {
-            Ok(m) if m.file_type().is_socket() => std::fs::remove_file(path)
-                .with_context(|| format!("remove stale {}", path.display()))?,
+            Ok(m) if m.file_type().is_socket() => {
+                if std::os::unix::net::UnixStream::connect(path).is_ok() {
+                    bail!("another dat remote serve is running on {}", path.display());
+                }
+                std::fs::remove_file(path)
+                    .with_context(|| format!("remove stale {}", path.display()))?
+            }
             Ok(_) => bail!("{} exists and is not a socket", path.display()),
             Err(_) => {}
         }
@@ -150,7 +163,7 @@ impl Server {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         l.set_nonblocking(true)?;
         self.local = Some(l);
-        Ok(self)
+        Ok(())
     }
 
     /// Serve the terminal calls (tmux on `cfg.socket`, conf in data/remote/tmux.conf).
@@ -764,6 +777,9 @@ impl Terminals {
     async fn attach(&mut self, t: Arc<Terms>, args: &Value) -> Result<Value, String> {
         let id: String = term::arg(args, "id")?;
         let (cols, rows) = term::dims(args)?;
+        if self.attached.0.len() >= t.max_attached() {
+            return Err("too many attached terminals".into());
+        }
         let session = loop {
             match self.next.fetch_add(1, Ordering::Relaxed).wrapping_add(1) {
                 0 => continue,
@@ -815,7 +831,7 @@ impl Terminals {
             match o {
                 TermOut::Data(session, mut data) => {
                     let mut chunks = 1;
-                    while data.len() < MAX_TERM_FRAME {
+                    while data.len() + pty::CHUNK <= MAX_TERM_FRAME {
                         match self.out.try_recv() {
                             Ok(TermOut::Data(s2, more)) if s2 == session => {
                                 data.extend_from_slice(&more);

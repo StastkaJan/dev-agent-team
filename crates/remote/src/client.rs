@@ -64,6 +64,14 @@ type Pending = Arc<Mutex<Option<HashMap<u64, Reply>>>>;
 /// only ever names sessions of its own connection; emptied when the connection goes.
 type Streams = Arc<Mutex<HashMap<u32, mpsc::UnboundedSender<Vec<u8>>>>>;
 
+/// What the connection task shares with its `Client`.
+struct Shared {
+    /// The next call id.
+    next: Arc<AtomicU64>,
+    pending: Pending,
+    streams: Streams,
+}
+
 /// One attachment's output; it ends on `term-detached` or when the connection goes.
 pub struct TermStream {
     pub session: u32,
@@ -111,12 +119,15 @@ impl Client {
         let (closed_tx, closed) = watch::channel(false);
         let next = Arc::new(AtomicU64::new(1));
         let streams = Streams::default();
+        let shared = Shared {
+            next: next.clone(),
+            pending: pending.clone(),
+            streams: streams.clone(),
+        };
         tokio::spawn(run(
             io,
             rx,
-            next.clone(),
-            pending.clone(),
-            streams.clone(),
+            shared,
             events.clone(),
             closed_tx,
             opts.idle,
@@ -249,13 +260,16 @@ impl Client {
 async fn run<F: FrameIo>(
     mut secure: F,
     mut rx: mpsc::UnboundedReceiver<Out>,
-    next: Arc<AtomicU64>,
-    pending: Pending,
-    streams: Streams,
+    shared: Shared,
     events: broadcast::Sender<(String, Value)>,
     closed: watch::Sender<bool>,
     idle: Duration,
 ) {
+    let Shared {
+        next,
+        pending,
+        streams,
+    } = shared;
     let terms = || streams.lock().expect("streams lock");
     // Some(session): an attachment nobody waits for any more, to be detached again.
     let answer = |id: u64, r: Result<Value, String>| -> Option<u32> {

@@ -11,7 +11,7 @@ use tokio::sync::mpsc::UnboundedSender;
 /// Output chunks that may sit unsent; past this the reader waits for `sent_one`.
 /// Also the input queue: past that, input is refused as "lagging".
 pub const MAX_QUEUED: usize = 64;
-const CHUNK: usize = 32 * 1024;
+pub(crate) const CHUNK: usize = 32 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum TermOut {
@@ -237,9 +237,20 @@ mod tests {
         let (tx, mut rx) = unbounded_channel();
         let a = Attachment::spawn(&argv, 80, 24, 1, tx).unwrap();
         a.resize(100, 30).unwrap();
-        std::thread::sleep(Duration::from_millis(300));
-        a.write(b"stty size\n".to_vec()).unwrap();
-        let (acc, _) = read_until(&mut rx, |s| s.contains("30 100"));
+        // The shell may not have seen the new size yet: ask again until it has (5 s at most).
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut acc = String::new();
+        while !acc.contains("30 100") && Instant::now() < end {
+            a.write(b"stty size\n".to_vec()).unwrap();
+            let until = Instant::now() + Duration::from_millis(300);
+            while !acc.contains("30 100") && Instant::now() < until {
+                match rx.try_recv() {
+                    Ok(TermOut::Data(_, d)) => acc.push_str(&String::from_utf8_lossy(&d)),
+                    Ok(TermOut::Ended(..)) => panic!("ended: {acc:?}"),
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        }
         assert!(acc.contains("30 100"), "{acc:?}");
     }
 
@@ -273,8 +284,13 @@ mod tests {
             }
             n
         };
-        std::thread::sleep(Duration::from_millis(1500));
-        assert_eq!(drain(&mut rx), MAX_QUEUED);
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut queued = 0;
+        while queued < MAX_QUEUED && Instant::now() < end {
+            queued += drain(&mut rx);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(queued, MAX_QUEUED);
         std::thread::sleep(Duration::from_millis(500));
         assert_eq!(drain(&mut rx), 0, "stalled");
         for _ in 0..10 {

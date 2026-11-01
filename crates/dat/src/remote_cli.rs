@@ -39,8 +39,8 @@ pub fn term_roots(root: &Path, home: Option<PathBuf>, sources: &[PathBuf]) -> Te
     TermRoots::new(c)
 }
 
-/// Runs the server on `listen` until killed, plus the desktop's local socket. An empty list
-/// still serves device management and the socket.
+/// Runs the server on `listen` until killed, plus the desktop's local socket (a warning, not
+/// an error, when that can't be bound). An empty list still serves device management and the socket.
 pub async fn serve(root: &Path, p: &crate::profile::Profile) -> Result<()> {
     let host = dat_api::Host::with_bin(root.to_path_buf(), std::env::current_exe()?);
     let mut server = Server::bind(Arc::new(host), &p.remote.listen).await?;
@@ -51,7 +51,10 @@ pub async fn serve(root: &Path, p: &crate::profile::Profile) -> Result<()> {
     for a in addrs {
         println!("serving {a} as {}", host_name());
     }
-    server = server.local_socket(&remote_dir(root).join("local.sock"))?;
+    // Phones are served even when the desktop's socket can't be had.
+    if let Err(e) = server.bind_local(&remote_dir(root).join("local.sock")) {
+        eprintln!("warning: no local socket for the desktop: {e:#}");
+    }
     if Tmux::available() {
         let sources: Vec<PathBuf> = p.repos.values().filter_map(|r| r.source_path()).collect();
         let home = std::env::var_os("HOME").map(PathBuf::from);

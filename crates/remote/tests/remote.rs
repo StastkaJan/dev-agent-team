@@ -920,6 +920,33 @@ async fn a_second_bind_replaces_the_stale_socket() {
 }
 
 #[tokio::test]
+async fn a_socket_another_server_answers_on_is_left_alone() {
+    let t = TestHost::new();
+    let host = local_host(&t);
+    let sock = remote_dir(&t.host.root).join("local.sock");
+    tokio::spawn(
+        Server::bind(host.clone(), &[])
+            .await
+            .unwrap()
+            .local_socket(&sock)
+            .unwrap()
+            .run(),
+    );
+    let err = Server::bind(host, &[])
+        .await
+        .unwrap()
+        .local_socket(&sock)
+        .err()
+        .unwrap();
+    assert_eq!(
+        format!("{err:#}"),
+        format!("another dat remote serve is running on {}", sock.display())
+    );
+    let cl = Client::connect_local(&sock).await.unwrap();
+    assert_eq!(cl.call("inbox", json!({})).await.unwrap(), json!([]));
+}
+
+#[tokio::test]
 async fn a_local_client_that_stops_reading_is_dropped_within_the_write_timeout() {
     use dat_remote::frames::{FrameIo, Plain};
     let t = TestHost::new();
@@ -1414,7 +1441,15 @@ async fn an_attach_whose_caller_left_is_detached() {
     let id = new_term(&cl, root.path()).await;
     // Polled once: the call is sent, then the caller gives up before the answer.
     assert!(cl.term_attach(&id, 80, 24).now_or_never().is_none());
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The attach lands (attached = 1) unless it was undone before a list saw it.
+    let end = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < end {
+        let l = cl.call("term_list", json!(null)).await.unwrap();
+        if l[0]["attached"] == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let end = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
         let l = cl.call("term_list", json!(null)).await.unwrap();
@@ -1497,4 +1532,26 @@ async fn after_a_reconnect_an_old_session_number_reaches_nothing() {
     let seen = read_until(&mut new, "fresh-6").await;
     assert!(!seen.contains("stale-4"), "{seen}");
     r.stop();
+}
+
+#[tokio::test]
+async fn a_connection_holds_at_most_twice_max_attachments() {
+    need_tmux!();
+    let t = TestHost::new();
+    let g = TmuxGuard::new();
+    let root = tempfile::tempdir().unwrap();
+    let cfg = g.cfg(root.path(), 1);
+    let (addr, key) = start_with(&t, |s| s.terminals(cfg)).await;
+    let phone = Keypair::generate();
+    pair(&code(&t, &addr, &key), &phone, "pixel").await.unwrap();
+    let cl = Client::connect(&addr, &phone, &key).await.unwrap();
+    let id = new_term(&cl, root.path()).await;
+    let a = cl.term_attach(&id, 80, 24).await.unwrap();
+    let _b = cl.term_attach(&id, 80, 24).await.unwrap();
+    assert_eq!(
+        cl.term_attach(&id, 80, 24).await.err().unwrap(),
+        "too many attached terminals"
+    );
+    cl.term_detach(a.session).await.unwrap();
+    cl.term_attach(&id, 80, 24).await.unwrap();
 }

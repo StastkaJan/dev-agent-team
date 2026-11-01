@@ -42,6 +42,42 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+/// A user value as one tmux argv item: tmux reads a trailing `;` as a command separator, and
+/// `\;` as a literal `;`.
+fn tmux_arg(s: &str) -> String {
+    match s.strip_suffix(';') {
+        Some(rest) => format!("{rest}\\;"),
+        None => s.to_string(),
+    }
+}
+
+/// A user value tmux expands formats in (`new-session -c`): `#` doubled, then as `tmux_arg`.
+fn tmux_fmt(s: &str) -> String {
+    tmux_arg(&s.replace('#', "##"))
+}
+
+/// Shells that take `-lc <script>` the POSIX way.
+const POSIX_SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh"];
+
+/// The one argv item that runs `command`, then the user's login shell. The command runs in a
+/// login shell (the user's PATH, also under systemd): the user's `shell` when it is POSIX-ish,
+/// else `/bin/sh`. The user's text only ever appears inside the single-quoted script.
+fn command_line(shell: Option<&str>, command: &str) -> String {
+    let shell = shell.filter(|s| !s.is_empty());
+    let after = shell.unwrap_or("/bin/sh");
+    let script = format!("{command}; exec {} -l", sh_quote(after));
+    let posix = shell.filter(|s| {
+        Path::new(s)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| POSIX_SHELLS.contains(&n))
+    });
+    match posix {
+        Some(sh) => format!("{} -lc {}", sh_quote(sh), sh_quote(&script)),
+        None => format!("/bin/sh -lc {}", sh_quote(&script)),
+    }
+}
+
 /// (major, minor) from `tmux -V` output ("tmux 3.4", "tmux 2.9a"). "next-3.5" and "master"
 /// builds count as newest. Anything else gives None.
 pub fn tmux_version(output: &str) -> Option<(u32, u32)> {
@@ -149,13 +185,9 @@ impl Tmux {
         title: Option<&str>,
     ) -> Result<String, String> {
         let cwd_s = cwd.to_str().ok_or("cwd is not valid UTF-8")?;
-        // One argv item for tmux; the user's text is only ever inside the quoted sh -c script.
-        let shell_cmd = command.map(|c| {
-            format!(
-                "sh -c {}",
-                sh_quote(&format!("{c}; exec \"${{SHELL:-sh}}\" -l"))
-            )
-        });
+        let cwd_arg = tmux_fmt(cwd_s);
+        let shell = std::env::var("SHELL").ok();
+        let shell_cmd = command.map(|c| command_line(shell.as_deref(), c));
         let mut id = String::new();
         let mut last = String::from("could not allocate a terminal id");
         for _ in 0..5 {
@@ -172,7 +204,7 @@ impl Tmux {
                 "-s",
                 &id,
                 "-c",
-                cwd_s,
+                &cwd_arg,
                 "-x",
                 "80",
                 "-y",
@@ -216,7 +248,7 @@ impl Tmux {
     fn set_meta(&self, id: &str, title: &str, cwd: &str, created: &str) -> Result<(), String> {
         let target = format!("={id}:");
         for (k, v) in [("@title", title), ("@cwd", cwd), ("@created", created)] {
-            self.run(&["set-option", "-t", &target, "--", k, &clean(v)])?;
+            self.run(&["set-option", "-t", &target, "--", k, &tmux_arg(&clean(v))])?;
         }
         Ok(())
     }
@@ -335,6 +367,11 @@ impl Terms {
             max: cfg.max,
             creating: std::sync::Mutex::new(()),
         }
+    }
+
+    /// Attachments one connection may hold: twice the terminal limit.
+    pub(crate) fn max_attached(&self) -> usize {
+        2 * self.max
     }
 
     fn tmux(&self) -> Result<&Tmux, String> {
@@ -561,6 +598,66 @@ mod tests {
                 "{k} not removed"
             );
         }
+    }
+
+    #[test]
+    fn user_values_are_tmux_safe() {
+        assert_eq!(tmux_arg("a;"), "a\\;");
+        assert_eq!(tmux_arg("a;b"), "a;b");
+        assert_eq!(tmux_fmt("a#{x};"), "a##{x}\\;");
+    }
+
+    #[test]
+    fn commands_run_in_a_posix_login_shell() {
+        let q = |s: &str| sh_quote(s);
+        assert_eq!(
+            command_line(Some("/bin/zsh"), "claude"),
+            format!("'/bin/zsh' -lc {}", q("claude; exec '/bin/zsh' -l"))
+        );
+        assert_eq!(
+            command_line(Some("/usr/bin/fish"), "it's"),
+            format!("/bin/sh -lc {}", q("it's; exec '/usr/bin/fish' -l"))
+        );
+        for none in [None, Some("")] {
+            assert_eq!(
+                command_line(none, "codex"),
+                format!("/bin/sh -lc {}", q("codex; exec '/bin/sh' -l"))
+            );
+        }
+    }
+
+    /// The pane's current directory, as tmux sees it.
+    fn pane_path(t: &Tmux, id: &str) -> String {
+        let target = format!("={id}:");
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let p = t
+                .run(&["display-message", "-p", "-t", &target, "#{pane_current_path}"])
+                .unwrap();
+            if !p.trim().is_empty() || std::time::Instant::now() > end {
+                return p.trim().to_string();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn odd_folder_names_reach_tmux_verbatim() {
+        need_tmux!();
+        let g = guard();
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["a#{session_name}", "b;"] {
+            let dir = std::fs::canonicalize(tmp.path()).unwrap().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            let id = g.tmux.create(&dir, None, None).unwrap();
+            let l = g.tmux.list().unwrap();
+            let t = l.iter().find(|t| t.id == id).unwrap();
+            assert_eq!(t.cwd, dir.to_str().unwrap(), "{name}");
+            assert_eq!(t.title, name);
+            assert_eq!(pane_path(&g.tmux, &id), dir.to_str().unwrap(), "{name}");
+        }
+        g.tmux.create(tmp.path(), None, Some("ends;")).unwrap();
+        assert_eq!(g.tmux.list().unwrap()[2].title, "ends;");
     }
 
     #[test]

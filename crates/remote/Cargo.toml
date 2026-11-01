@@ -6,7 +6,6 @@ edition = "2021"
 [features]
 # The host side: pairing store, dispatch onto dat-api, accept loop.
 server = ["dep:dat-api", "dep:portable-pty"]
-portable-pty = ["dep:portable-pty"]
 
 [dependencies]
 anyhow = { workspace = true }
