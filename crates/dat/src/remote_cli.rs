@@ -49,7 +49,7 @@ pub fn relay_init(root: &Path, profile: &str, url: &str, force: bool) -> Result<
     crate::settings::atomic_write(&path, serde_yaml::to_string(&doc)?.as_bytes(), true)?;
     let room = dat_relay::room_of_secret(&secret).context("fresh secret")?;
     Ok(format!(
-        "relay {url} set in {}\nroom {room}\nrestart `dat remote serve`, then pair phones again (`dat remote pair`) so they learn the relay",
+        "relay {url} set in {}\nroom {room}\non the relay: --allow-room {room}\nrestart `dat remote serve`, then pair phones again (`dat remote pair`) so they learn the relay",
         path.display()
     ))
 }
@@ -59,7 +59,7 @@ pub fn relay_show(remote: &crate::profile::Remote, show_secret: bool) -> Result<
     let Some((url, secret, room)) = relay_of(remote)? else {
         bail!("no remote.relay configured: run `dat remote relay init <url>`");
     };
-    let mut out = format!("url {url}\nroom {room}");
+    let mut out = format!("url {url}\nroom {room}\non the relay: --allow-room {room}");
     if show_secret {
         out.push_str(&format!("\nsecret {secret}"));
     }
@@ -403,6 +403,7 @@ mod tests {
         assert_eq!(r.secret.len(), 43);
         let room = dat_relay::room_of_secret(&r.secret).unwrap();
         assert!(out.contains(&room) && !out.contains(&r.secret), "{out}");
+        assert!(out.contains(&format!("on the relay: --allow-room {room}")), "{out}");
         assert_eq!(p.remote.listen, vec!["100.64.0.2:7777".to_string()]);
         assert!(local_yaml(d.path()).contains("model: x"));
         let mode = std::fs::metadata(d.path().join("config/local/t/profile.yaml")).unwrap().permissions().mode();
@@ -446,7 +447,7 @@ mod tests {
         let secret = p.remote.relay.as_ref().unwrap().secret.clone();
         let room = dat_relay::room_of_secret(&secret).unwrap();
         let out = relay_show(&p.remote, false).unwrap();
-        assert_eq!(out, format!("url {RELAY}\nroom {room}"));
+        assert_eq!(out, format!("url {RELAY}\nroom {room}\non the relay: --allow-room {room}"));
         assert!(relay_show(&p.remote, true).unwrap().ends_with(&format!("\nsecret {secret}")));
         assert!(relay_show(&listening(&[]), false).unwrap_err().to_string().contains("relay init"));
         let bad = crate::profile::Remote {

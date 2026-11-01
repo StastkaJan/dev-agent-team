@@ -563,6 +563,29 @@ async fn a_refused_secret_is_retried_at_the_slowest_pace_with_a_hint() {
 }
 
 #[tokio::test]
+async fn a_room_the_relay_does_not_allow_is_retried_at_the_slowest_pace_with_a_hint() {
+    let t = TestHost::new();
+    let (r, _relay) = relay(Limits {
+        allow: Some(dat_relay::AllowList::new([room_of_secret(&secret()).unwrap()])),
+        ..Limits::default()
+    });
+    let (p, seen) = counting_proxy(r);
+    let _h = serve(&t, p, |s| s).await;
+    arrivals(&seen, 1).await;
+    logged(
+        &t,
+        "the relay doesn't allow this room: add --allow-room <room> on the relay",
+    )
+    .await;
+    // The normal first pause is 1 s; a room the relay doesn't allow waits 30 s.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    let log = log_of(&t);
+    assert_eq!(log.matches("allow-room").count(), 1, "{log}");
+    assert!(!log.contains("relay connected"), "{log}");
+}
+
+#[tokio::test]
 async fn a_relay_that_drops_the_room_at_once_does_not_reset_the_backoff() {
     let t = TestHost::new();
     let (r, seen) = flaky_relay();

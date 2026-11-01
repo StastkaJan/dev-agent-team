@@ -555,7 +555,8 @@ dat remote relay show
 ```
 
 `init` makes the host secret and keeps it in `config/local/<profile>/profile.yaml` (mode
-0600); `show` prints the relay URL and room. Restart `dat remote serve` to dial the relay.
+0600); `show` prints the relay URL and room, and the `--allow-room <room>` to add on the relay
+(do: without an allow-list anyone's host can use your relay). Restart `dat remote serve` to dial the relay.
 
 A phone learns the relay from its pairing code, so re-pair existing phones: run
 `dat remote pair` again and scan the new code. The app tries the direct address first and

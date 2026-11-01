@@ -9,8 +9,13 @@ end.
 Run it on any small server (a VPS) behind a TLS reverse proxy. It speaks plain WS.
 
 ```
-dat-relay serve --listen 127.0.0.1:8787
+dat-relay serve --listen 127.0.0.1:8787 --allow-room <room>
 ```
+
+On a relay for yourself (a personal VPS), always pass the allow-list: `--allow-room <room>`
+for each of your hosts (`dat remote relay show` on the host prints the room and the flag).
+Without one the relay is open: any host may register a room on it and use your bandwidth, and
+it logs `open relay: any host may register a room (use --allow-room)` at start.
 
 | flag | default | meaning |
 |---|---|---|
@@ -21,6 +26,15 @@ dat-relay serve --listen 127.0.0.1:8787
 | `--splice-timeout` | 10 | seconds a phone waits for the host to dial in |
 | `--idle` | 180 | seconds a leg of a pair may be silent (pongs count) before the pair is closed |
 | `--trust-forwarded` | off | take the client IP from the last `X-Forwarded-For` entry |
+| `--allow-room <room>` | none (open) | only this room may register; repeatable |
+| `--allow-rooms-file <path>` | none | rooms that may register, one per line, `#` comments; re-read on `SIGHUP` |
+
+With an allow-list, a host whose room isn't on it is closed with 4403 `room not allowed` (the
+host logs `the relay doesn't allow this room: add --allow-room <room> on the relay` once and
+retries every 30 s), and a phone for such a room gets 4404 `host offline`. The list is checked
+when a socket connects: after removing a room (and `systemctl reload dat-relay` or
+`kill -HUP`), restart the relay to drop a host that is already registered. A file that doesn't
+parse on `SIGHUP` keeps the previous list (the relay logs why).
 
 Over a limit the relay closes with 4429 `busy`. A client counts as its IPv4 address, or its /64
 for IPv6.
@@ -58,7 +72,8 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/local/bin/dat-relay serve --listen 127.0.0.1:8787 --trust-forwarded
+ExecStart=/usr/local/bin/dat-relay serve --listen 127.0.0.1:8787 --trust-forwarded --allow-rooms-file /etc/dat-relay/rooms
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=2
 DynamicUser=yes
@@ -72,8 +87,17 @@ LimitNOFILE=65536
 WantedBy=multi-user.target
 ```
 
+`/etc/dat-relay/rooms` (one room per line, from `dat remote relay show`):
+
+```
+# my desktop
+AAAAAAAAAAAAAAAAAAAAAA
+```
+
 ```
 sudo systemctl daemon-reload && sudo systemctl enable --now dat-relay
+# after editing /etc/dat-relay/rooms:
+sudo systemctl reload dat-relay
 ```
 
 ## Caddy

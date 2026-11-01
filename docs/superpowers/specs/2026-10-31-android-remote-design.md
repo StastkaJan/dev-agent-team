@@ -185,8 +185,13 @@ phone and the host. It serves plain WS; TLS comes from a reverse proxy (see `doc
   sockets per client IP, messages and frames at most `MAX_NOISE + 1` bytes. The relay logs
   one line per room event to stderr, with a 6-character room prefix, and never a payload.
   A client counts as its IPv4 address, or its /64 for IPv6.
+- **Allow-list:** `--allow-room <room>` (repeatable) and `--allow-rooms-file <path>` (one
+  room per line, `#` comments, re-read on SIGHUP). With one, a control socket for an
+  unlisted room is closed with 4403 `room not allowed` and a phone for it gets 4404; the
+  host takes 4403 as a configuration error (one hint in the log, retry at the slowest pace).
+  Without one the relay is open and says so once at start.
 - **Close codes:** 4400 missing or bad secret header, or bad room (a room given as the
-  secret too), 4404 offline or unknown, 4408 timeout or idle, 4409 replaced, 4429 busy.
+  secret too), 4403 room not allowed, 4404 offline or unknown, 4408 timeout or idle, 4409 replaced, 4429 busy.
 
 ## 5. Terminals
 

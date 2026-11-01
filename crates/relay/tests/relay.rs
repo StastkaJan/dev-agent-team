@@ -555,3 +555,48 @@ async fn forwarded_ips_get_separate_slots_behind_a_proxy() {
     let mut c = dial_as(addr, 3, "198.51.100.9, 198.51.100.1").await;
     assert_eq!(closed(&mut c).await, Some(4429));
 }
+
+// ---- the allow-list ----
+
+fn allowing(rooms: &[String]) -> Limits {
+    Limits {
+        allow: Some(dat_relay::AllowList::new(rooms.iter().cloned())),
+        ..limits()
+    }
+}
+
+#[tokio::test]
+async fn an_allowed_room_registers_and_takes_phones() {
+    let (addr, _h) = start(allowing(&[room(1)])).await;
+    let (_ctl, mut phone, mut data) = pair(addr).await;
+    phone.send(Message::Binary(vec![5].into())).await.unwrap();
+    assert!(matches!(next_data(&mut data).await, Message::Binary(_)));
+}
+
+#[tokio::test]
+async fn a_room_not_on_the_allow_list_is_4403() {
+    let (addr, _h) = start(allowing(&[room(1)])).await;
+    let mut ws = dial_host(addr, "/v1/host", 2).await;
+    assert_eq!(closed(&mut ws).await, Some(4403));
+}
+
+#[tokio::test]
+async fn a_phone_for_a_room_not_on_the_allow_list_is_4404() {
+    let (addr, _h) = start(allowing(&[room(1)])).await;
+    let mut phone = dial(addr, &format!("/v1/phone/{}", room(2))).await;
+    assert_eq!(closed(&mut phone).await, Some(4404));
+}
+
+#[tokio::test]
+async fn the_allow_list_can_change_while_running() {
+    let allow = dat_relay::AllowList::new([room(1)]);
+    let (addr, _h) = start(Limits {
+        allow: Some(allow.clone()),
+        ..limits()
+    })
+    .await;
+    let mut ws = dial_host(addr, "/v1/host", 2).await;
+    assert_eq!(closed(&mut ws).await, Some(4403));
+    allow.set([room(1), room(2)]);
+    host(addr, 2).await;
+}

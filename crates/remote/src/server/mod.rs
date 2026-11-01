@@ -47,6 +47,8 @@ const RELAY_BACKOFF_MAX: Duration = Duration::from_secs(30);
 const RELAY_REPLACED: u16 = 4409;
 /// The relay's close code for a missing or malformed host secret.
 const RELAY_BAD_ROOM: u16 = 4400;
+/// The relay's close code for a room not on its allow-list.
+const RELAY_FORBIDDEN: u16 = 4403;
 /// Calls one device may have running; past this further calls are answered "busy".
 const MAX_INFLIGHT: usize = 32;
 /// "refused" log lines per window; the rest are counted.
@@ -615,6 +617,8 @@ enum ControlEnd {
     Replaced,
     /// The relay refused the secret (4400): a configuration error.
     BadSecret,
+    /// The relay doesn't allow this room (4403): a configuration error on the relay.
+    Forbidden,
     /// `registered`: the relay pinged, so it took the room. `stable`: and the session lasted
     /// at least one keepalive period.
     Ended {
@@ -627,8 +631,8 @@ enum ControlEnd {
 /// Keep the relay control socket up, reconnecting with backoff (1 s → 30 s), and hand every
 /// phone the relay announces to `run`. The backoff resets only after a stable session (the
 /// relay registered the room and it lasted a keepalive period); a relay that refuses the
-/// socket, or drops it at once, is retried ever more slowly, and a refused secret or a
-/// takeover by another host at the slowest pace. Never logs the secret: it travels only in
+/// socket, or drops it at once, is retried ever more slowly, and a refused secret, a room
+/// the relay doesn't allow or a takeover by another host at the slowest pace. Never logs the secret: it travels only in
 /// the request header.
 async fn relay_loop(ctx: Arc<Ctx>, relay: Arc<Relay>, tx: mpsc::Sender<Arrival>) {
     let mut state = RelayState::default();
@@ -644,6 +648,15 @@ async fn relay_loop(ctx: Arc<Ctx>, relay: Arc<Relay>, tx: mpsc::Sender<Arrival>)
                     state.say(
                         &ctx.dir,
                         "relay refused the host secret: run dat remote relay init again?".into(),
+                    );
+                    pause = RELAY_BACKOFF_MAX;
+                }
+                ControlEnd::Forbidden => {
+                    state.say(
+                        &ctx.dir,
+                        "the relay doesn't allow this room: add --allow-room <room> on the relay \
+                         (dat remote relay show prints the room)"
+                            .into(),
                     );
                     pause = RELAY_BACKOFF_MAX;
                 }
@@ -729,6 +742,7 @@ where
                         return match f {
                             Some(f) if u16::from(f.code) == RELAY_REPLACED => ControlEnd::Replaced,
                             Some(f) if u16::from(f.code) == RELAY_BAD_ROOM => ControlEnd::BadSecret,
+                            Some(f) if u16::from(f.code) == RELAY_FORBIDDEN => ControlEnd::Forbidden,
                             Some(f) => ended(registered, format!("{} {}", u16::from(f.code), f.reason)),
                             None => ended(registered, "closed".into()),
                         }

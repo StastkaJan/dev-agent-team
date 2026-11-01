@@ -10,6 +10,9 @@
 //! - `GET /v1/host/<id>` (same header): the host's data socket for that phone. Binary messages are
 //!   forwarded both ways untouched.
 //!
+//! With an allow-list (`Limits::allow`) only the listed rooms may register (else 4403), and
+//! phones for other rooms get 4404.
+//!
 //! Every client is untrusted: memory per connection is bounded by the message cap, every wait
 //! has a timeout, nothing here parses a binary frame, and payloads are never logged.
 use anyhow::Result;
@@ -18,10 +21,10 @@ use futures_util::future::try_join_all;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, Semaphore};
@@ -38,6 +41,7 @@ pub const MAX_NOISE: usize = 65535;
 pub const CLOSE_UNSUPPORTED: u16 = 1003;
 pub const CLOSE_POLICY: u16 = 1008;
 pub const CLOSE_BAD_ROOM: u16 = 4400;
+pub const CLOSE_FORBIDDEN: u16 = 4403;
 pub const CLOSE_OFFLINE: u16 = 4404;
 pub const CLOSE_TIMEOUT: u16 = 4408;
 pub const CLOSE_REPLACED: u16 = 4409;
@@ -71,6 +75,57 @@ pub struct Limits {
     pub idle: Duration,
     /// Take the client IP from the last `X-Forwarded-For` entry (only behind a reverse proxy).
     pub trust_forwarded: bool,
+    /// The rooms hosts may register; None: any host may (an open relay).
+    pub allow: Option<AllowList>,
+}
+
+/// The rooms a relay serves. Shared, so it can be replaced while running (SIGHUP).
+#[derive(Clone, Debug, Default)]
+pub struct AllowList(Arc<RwLock<HashSet<String>>>);
+
+impl AllowList {
+    pub fn new(rooms: impl IntoIterator<Item = String>) -> AllowList {
+        AllowList(Arc::new(RwLock::new(rooms.into_iter().collect())))
+    }
+
+    /// Replace the rooms; hosts already registered stay until they reconnect.
+    pub fn set(&self, rooms: impl IntoIterator<Item = String>) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = rooms.into_iter().collect();
+    }
+
+    pub fn allows(&self, room: &str) -> bool {
+        self.0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(room)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// An allow-list file: one room per line; `#` starts a comment; blank lines are skipped.
+pub fn parse_rooms(text: &str) -> Result<Vec<String>> {
+    let mut rooms = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let room = line.split('#').next().unwrap_or_default().trim();
+        if room.is_empty() {
+            continue;
+        }
+        if !valid_id(room) {
+            anyhow::bail!(
+                "line {}: not a room id (22 base64url chars; `dat remote relay show` prints it)",
+                i + 1
+            );
+        }
+        rooms.push(room.to_string());
+    }
+    Ok(rooms)
 }
 
 impl Default for Limits {
@@ -82,6 +137,7 @@ impl Default for Limits {
             splice_timeout: Duration::from_secs(10),
             idle: Duration::from_secs(180),
             trust_forwarded: false,
+            allow: None,
         }
     }
 }
@@ -132,6 +188,11 @@ impl Drop for IpGuard {
 }
 
 impl State {
+    /// Whether hosts may register `room` (always, without an allow-list).
+    fn allowed(&self, room: &str) -> bool {
+        self.limits.allow.as_ref().is_none_or(|a| a.allows(room))
+    }
+
     fn ip_slot(self: &Arc<Self>, ip: IpAddr) -> Option<IpGuard> {
         let ip = ip_key(ip);
         let mut ips = locked(&self.ips);
@@ -149,6 +210,9 @@ impl State {
 
 /// Serve on the listeners until the future is dropped (accept errors are retried).
 pub async fn run(listeners: Vec<TcpListener>, limits: Limits) -> Result<()> {
+    if limits.allow.is_none() {
+        eprintln!("open relay: any host may register a room (use --allow-room)");
+    }
     let state = Arc::new(State {
         limits,
         rooms: Mutex::new(HashMap::new()),
@@ -325,7 +389,15 @@ async fn connection(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
     };
     match route {
         Route::BadId => close(ws, CLOSE_BAD_ROOM, "bad room").await,
+        Route::Control(room) if !state.allowed(&room) => {
+            log(&room, "refused: room not allowed");
+            close(ws, CLOSE_FORBIDDEN, "room not allowed").await
+        }
         Route::Control(room) => control(state, ws, room, guard).await,
+        // As if offline: a phone learns nothing about which rooms are allowed.
+        Route::Phone(room) if !state.allowed(&room) => {
+            close(ws, CLOSE_OFFLINE, "host offline").await
+        }
         Route::Phone(room) => phone(state, ws, room, guard).await,
         Route::Data(room, id) => {
             let tx = locked(&state.rooms)
@@ -730,6 +802,18 @@ async fn finish(tx: &mut SplitSink<Ws, Message>, rx: &mut SplitStream<Ws>, f: Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rooms_file_has_one_room_per_line_and_comments() {
+        let (a, b) = ("A".repeat(22), "b-_".repeat(7) + "c");
+        let text = format!("# my hosts\n{a}\n\n  {b}  # laptop\n#{a}x\n");
+        assert_eq!(parse_rooms(&text).unwrap(), vec![a.clone(), b]);
+        assert_eq!(parse_rooms("").unwrap(), Vec::<String>::new());
+        let e = parse_rooms(&format!("{a}\nshort\n")).unwrap_err().to_string();
+        assert!(e.contains("line 2"), "{e}");
+        // A secret (43 chars) is not a room: refuse it rather than take it.
+        assert!(parse_rooms(&B64.encode([1u8; 32])).is_err());
+    }
 
     #[test]
     fn forwarded_ip_takes_the_last_entry() {
