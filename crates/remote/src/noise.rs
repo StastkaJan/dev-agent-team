@@ -467,6 +467,8 @@ mod tests {
             host_pubkey: b64(&host.public),
             secret: b64(&secret),
             exp: 0,
+            relay: None,
+            room: None,
         };
         // right secret
         let (c, s) = pipe();
@@ -635,6 +637,8 @@ mod tests {
             host_pubkey: "!".into(),
             secret: "SECRETVALUE".into(),
             exp: 0,
+            relay: None,
+            room: None,
         };
         let e = connect_pair(c, &Keypair::generate(), &code)
             .await

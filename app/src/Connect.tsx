@@ -5,8 +5,11 @@ import { listen } from "@tauri-apps/api/event";
 /// The phone's link to its host (`remote_status` + the `remote-status` event).
 export interface RemoteStatus {
   state: "unpaired" | "connecting" | "connected" | "reconnecting" | "refused" | "incompatible";
+  /// For "reconnecting": "attempt N" or "attempt N: <why>" (host offline, relay busy).
   detail?: string | null;
   host_name?: string | null;
+  /// While connected: straight to the host, or through its relay.
+  via?: "direct" | "relay" | null;
 }
 
 export function useRemoteStatus() {
@@ -69,7 +72,7 @@ export default function Connect({ status, onStatus, onPaired, onBack }: {
         <span className={`dot d-${state}`} aria-hidden />
         <div className="connect-name">
           <b>{status?.host_name ?? "Host"}</b>
-          <div className="muted small">{STATE_LABEL[state!]}{state === "reconnecting" && status?.detail ? ` (attempt ${status.detail})` : ""}</div>
+          <div className="muted small">{STATE_LABEL[state!]}{state === "connected" && status?.via === "relay" ? " via relay" : ""}{state === "reconnecting" && status?.detail ? ` (${status.detail})` : ""}</div>
         </div>
       </div>
       {state === "refused" && <p className="connect-warn">This phone isn't paired any more — pair again.
@@ -77,7 +80,7 @@ export default function Connect({ status, onStatus, onPaired, onBack }: {
       {state === "incompatible" && <p className="connect-warn">Update the app.
         {status?.detail && <span className="muted small"> ({status.detail})</span>}</p>}
       {(state === "connecting" || state === "reconnecting") &&
-        <p className="muted small">Check that the host runs <code>dat remote serve</code> and that this phone can reach it (Tailscale on?).</p>}
+        <p className="muted small">Check that the host runs <code>dat remote serve</code> and that this phone can reach it (Tailscale on, or a relay set up with <code>dat remote relay init</code>?).</p>}
       {error && <div role="alert" className="error">{error}</div>}
       <div className="actions">
         <button disabled={forgetting} onClick={forget}>{forgetting ? "Forgetting…" : "Forget host"}</button>

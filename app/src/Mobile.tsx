@@ -52,9 +52,9 @@ function Home({ status, tab, setTab, onHost }: { status: RemoteStatus; tab: Tab;
   return <div className={`app mobile${typing ? " typing" : ""}`}>
     <header className={`m-head${connected ? "" : " m-away"}`}>
       <b>dev-agent-team</b>
-      <button className="m-host" onClick={onHost} aria-label={`Host ${status.host_name ?? ""}: ${STATE_LABEL[status.state]}`}>
+      <button className="m-host" onClick={onHost} aria-label={`Host ${status.host_name ?? ""}: ${STATE_LABEL[status.state]}${connected && status.via === "relay" ? " via relay" : ""}`}>
         <span className={`dot d-${status.state}`} aria-hidden />
-        {connected ? status.host_name ?? "host" : `${STATE_LABEL[status.state]}${status.state === "reconnecting" && status.detail ? ` (${status.detail})` : ""}`}
+        {connected ? `${status.host_name ?? "host"}${status.via === "relay" ? " · via relay" : ""}` : `${STATE_LABEL[status.state]}${status.state === "reconnecting" && status.detail ? ` (${status.detail})` : ""}`}
       </button>
     </header>
     {features

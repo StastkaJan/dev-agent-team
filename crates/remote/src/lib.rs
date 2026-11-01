@@ -2,6 +2,7 @@
 //! The host side lives behind the `server` feature.
 
 pub mod client;
+pub mod endpoint;
 pub mod frames;
 #[cfg(unix)]
 pub mod local;

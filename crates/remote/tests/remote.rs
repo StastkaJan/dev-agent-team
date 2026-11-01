@@ -309,7 +309,7 @@ async fn remote_comes_back_after_the_host_restarts() {
     let mut st = r.status();
     tokio::time::timeout(
         Duration::from_secs(5),
-        st.wait_for(|s| *s == dat_remote::remote::Status::Connected),
+        st.wait_for(|s| *s == dat_remote::remote::Status::Connected(dat_remote::endpoint::Via::Direct)),
     )
     .await
     .unwrap()
@@ -319,7 +319,7 @@ async fn remote_comes_back_after_the_host_restarts() {
     let _ = run.await;
     tokio::time::timeout(
         Duration::from_secs(5),
-        st.wait_for(|s| *s != dat_remote::remote::Status::Connected),
+        st.wait_for(|s| *s != dat_remote::remote::Status::Connected(dat_remote::endpoint::Via::Direct)),
     )
     .await
     .unwrap()
@@ -333,7 +333,7 @@ async fn remote_comes_back_after_the_host_restarts() {
     r.kick();
     tokio::time::timeout(
         Duration::from_secs(10),
-        st.wait_for(|s| *s == dat_remote::remote::Status::Connected),
+        st.wait_for(|s| *s == dat_remote::remote::Status::Connected(dat_remote::endpoint::Via::Direct)),
     )
     .await
     .unwrap()
@@ -403,7 +403,7 @@ async fn status_read_after_connecting_is_connected() {
     let r = Remote::start(addr, phone, key);
     // Nobody subscribed while it connected.
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(*r.status().borrow(), Status::Connected);
+    assert_eq!(*r.status().borrow(), Status::Connected(dat_remote::endpoint::Via::Direct));
     r.stop();
 }
 
@@ -430,7 +430,7 @@ async fn a_kick_at_the_moment_of_the_drop_is_not_lost() {
     let mut st = r.status();
     tokio::time::timeout(
         Duration::from_secs(5),
-        st.wait_for(|s| *s == Status::Connected),
+        st.wait_for(|s| *s == Status::Connected(dat_remote::endpoint::Via::Direct)),
     )
     .await
     .unwrap()
@@ -449,7 +449,7 @@ async fn a_kick_at_the_moment_of_the_drop_is_not_lost() {
     kicker.await.unwrap();
     tokio::time::timeout(
         Duration::from_secs(1),
-        st.wait_for(|s| *s == Status::Connected),
+        st.wait_for(|s| *s == Status::Connected(dat_remote::endpoint::Via::Direct)),
     )
     .await
     .unwrap()
@@ -559,7 +559,7 @@ async fn a_blackholed_link_is_noticed_by_the_phone() {
     let mut st = r.status();
     tokio::time::timeout(
         Duration::from_secs(5),
-        st.wait_for(|s| *s == Status::Connected),
+        st.wait_for(|s| *s == Status::Connected(dat_remote::endpoint::Via::Direct)),
     )
     .await
     .unwrap()
@@ -567,7 +567,7 @@ async fn a_blackholed_link_is_noticed_by_the_phone() {
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(
         *st.borrow(),
-        Status::Connected,
+        Status::Connected(dat_remote::endpoint::Via::Direct),
         "a healthy link stays up past the idle limit"
     );
     fw.blackhole();
@@ -577,7 +577,7 @@ async fn a_blackholed_link_is_noticed_by_the_phone() {
     });
     tokio::time::timeout(
         Duration::from_secs(3),
-        st.wait_for(|s| *s != Status::Connected),
+        st.wait_for(|s| *s != Status::Connected(dat_remote::endpoint::Via::Direct)),
     )
     .await
     .expect("left Connected")
@@ -618,7 +618,7 @@ async fn a_kick_probes_a_blackholed_link_and_reconnects() {
     let mut st = r.status();
     tokio::time::timeout(
         Duration::from_secs(5),
-        st.wait_for(|s| *s == Status::Connected),
+        st.wait_for(|s| *s == Status::Connected(dat_remote::endpoint::Via::Direct)),
     )
     .await
     .unwrap()
@@ -626,7 +626,7 @@ async fn a_kick_probes_a_blackholed_link_and_reconnects() {
     // A kick on a live link keeps it.
     r.kick();
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(*st.borrow(), Status::Connected);
+    assert_eq!(*st.borrow(), Status::Connected(dat_remote::endpoint::Via::Direct));
     assert_eq!(r.call("inbox", json!({})).await.unwrap(), json!([]));
     fw.blackhole();
     let e = tokio::time::timeout(Duration::from_secs(2), r.call("inbox", json!({})))
@@ -638,14 +638,14 @@ async fn a_kick_probes_a_blackholed_link_and_reconnects() {
     r.kick();
     tokio::time::timeout(
         Duration::from_secs(5),
-        st.wait_for(|s| *s != Status::Connected),
+        st.wait_for(|s| *s != Status::Connected(dat_remote::endpoint::Via::Direct)),
     )
     .await
     .expect("probe failed the link")
     .unwrap();
     tokio::time::timeout(
         Duration::from_secs(3),
-        st.wait_for(|s| *s == Status::Connected),
+        st.wait_for(|s| *s == Status::Connected(dat_remote::endpoint::Via::Direct)),
     )
     .await
     .expect("reconnected at once")
@@ -1491,7 +1491,7 @@ async fn after_a_reconnect_an_old_session_number_reaches_nothing() {
     let mut status = r.status();
     tokio::time::timeout(
         Duration::from_secs(5),
-        status.wait_for(|s| *s == dat_remote::remote::Status::Connected),
+        status.wait_for(|s| *s == dat_remote::remote::Status::Connected(dat_remote::endpoint::Via::Direct)),
     )
     .await
     .unwrap()

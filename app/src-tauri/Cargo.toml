@@ -41,3 +41,4 @@ dat-app = { path = ".", features = ["test-support"] }
 dat-api = { path = "../../crates/api", features = ["testing"] }
 dat-remote = { path = "../../crates/remote", features = ["server"] }
 tempfile = { workspace = true }
+dat-relay = { path = "../../crates/relay" }

@@ -7,6 +7,65 @@ use dat_remote::server::{host_name, remote_dir, store, Server};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// The profile's relay, checked: (url, secret, room). None without `remote.relay`.
+pub fn relay_of(remote: &crate::profile::Remote) -> Result<Option<(String, String, String)>> {
+    let Some(r) = &remote.relay else { return Ok(None) };
+    dat_remote::endpoint::check_relay_url(&r.url).context("remote.relay.url")?;
+    let room = dat_relay::room_of_secret(&r.secret)
+        .context("remote.relay.secret is malformed: run `dat remote relay init <url> --force`")?;
+    Ok(Some((r.url.trim_end_matches('/').to_string(), r.secret.clone(), room)))
+}
+
+/// `dat remote relay init`: a fresh secret for `url` in config/local/<profile>/profile.yaml
+/// (only there: it's personal), kept private (0600). An existing relay stays unless `force`.
+pub fn relay_init(root: &Path, profile: &str, url: &str, force: bool) -> Result<String> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    anyhow::ensure!(crate::settings::identifier(profile), "invalid profile name");
+    dat_remote::endpoint::check_relay_url(url)?;
+    let url = url.trim_end_matches('/');
+    let path = crate::profile::overlay_dir(root, profile).join("profile.yaml");
+    let _lock = crate::settings::settings_lock(root)?;
+    let empty = || serde_yaml::Value::Mapping(Default::default());
+    let mut doc: serde_yaml::Value = match std::fs::read_to_string(&path) {
+        Ok(t) if !t.trim().is_empty() => serde_yaml::from_str(&t).with_context(|| format!("parsing {}", path.display()))?,
+        Ok(_) => empty(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => empty(),
+        Err(e) => return Err(e.into()),
+    };
+    let top = doc.as_mapping_mut().with_context(|| format!("{}: not a mapping", path.display()))?;
+    let remote = top.entry("remote".into()).or_insert_with(empty);
+    if remote.is_null() {
+        *remote = empty();
+    }
+    let remote = remote.as_mapping_mut().with_context(|| format!("{}: remote is not a mapping", path.display()))?;
+    if remote.get("relay").is_some_and(|r| !r.is_null()) && !force {
+        bail!("remote.relay is already set in {}; pass --force to replace it (phones then need pairing again)", path.display());
+    }
+    let secret = URL_SAFE_NO_PAD.encode(dat_remote::noise::random32());
+    let mut relay = serde_yaml::Mapping::new();
+    relay.insert("url".into(), url.into());
+    relay.insert("secret".into(), secret.clone().into());
+    remote.insert("relay".into(), serde_yaml::Value::Mapping(relay));
+    crate::settings::atomic_write(&path, serde_yaml::to_string(&doc)?.as_bytes(), true)?;
+    let room = dat_relay::room_of_secret(&secret).context("fresh secret")?;
+    Ok(format!(
+        "relay {url} set in {}\nroom {room}\nrestart `dat remote serve`, then pair phones again (`dat remote pair`) so they learn the relay",
+        path.display()
+    ))
+}
+
+/// `dat remote relay show`: the URL and the room (the secret only when asked for).
+pub fn relay_show(remote: &crate::profile::Remote, show_secret: bool) -> Result<String> {
+    let Some((url, secret, room)) = relay_of(remote)? else {
+        bail!("no remote.relay configured: run `dat remote relay init <url>`");
+    };
+    let mut out = format!("url {url}\nroom {room}");
+    if show_secret {
+        out.push_str(&format!("\nsecret {secret}"));
+    }
+    Ok(out)
+}
+
 /// Where a host terminal may start: HOME, each repo checkout, and the worktrees folder.
 /// Missing folders drop out when `TermRoots` canonicalizes them. A folder that is `/` or
 /// above HOME would hand out far more than a repo, so it is ignored with a warning.
@@ -43,9 +102,10 @@ pub fn term_roots(root: &Path, home: Option<PathBuf>, sources: &[PathBuf]) -> Te
 /// an error, when that can't be bound). An empty list still serves device management and the socket.
 pub async fn serve(root: &Path, p: &crate::profile::Profile) -> Result<()> {
     let host = dat_api::Host::with_bin(root.to_path_buf(), std::env::current_exe()?);
+    let relay = relay_of(&p.remote)?;
     let mut server = Server::bind(Arc::new(host), &p.remote.listen).await?;
     let addrs = server.local_addrs();
-    if addrs.is_empty() {
+    if addrs.is_empty() && relay.is_none() {
         println!("no remote.listen configured: only paired-device management works");
     }
     for a in addrs {
@@ -65,6 +125,10 @@ pub async fn serve(root: &Path, p: &crate::profile::Profile) -> Result<()> {
         server = server.terminals(TermConfig { socket: "dat".into(), roots, max: p.remote.max_terminals });
     } else {
         println!("tmux is missing or older than 2.9: host terminals are off");
+    }
+    if let Some((url, secret, _)) = relay {
+        println!("taking phones through the relay {url}");
+        server = server.relay(url, secret);
     }
     server.run().await
 }
@@ -114,16 +178,30 @@ pub fn install_unit(dat: &Path, root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Opens a pairing and prints its QR code and text (or `{"code", "exp"}`).
-pub fn pair(root: &Path, listen: &[String], addr: Option<String>, json: bool) -> Result<()> {
-    let addr = match addr.or_else(|| listen.first().cloned()) {
+/// Opens a pairing. With a relay the code carries its URL and the room (never the secret);
+/// without a reachable address (and no `--addr`) the phone then goes through the relay only.
+pub fn pair_code(root: &Path, remote: &crate::profile::Remote, addr: Option<String>) -> Result<dat_remote::pair::PairCode> {
+    let relay = relay_of(remote)?;
+    let explicit = addr.is_some();
+    let addr = match addr.or_else(|| remote.listen.first().cloned()) {
         Some(a) if !unreachable_addr(&a) => a,
+        _ if !explicit && relay.is_some() => String::new(),
         _ => bail!("pass --addr <ip:port the phone can reach>"),
     };
     let dir = remote_dir(root);
     store::ensure_dir(&dir)?;
     let key = Keypair::load_or_create(&dir.join("host.key"))?;
-    let code = store::open_pairing(&dir, &addr, &key.public, dat_api::now(), store::PAIRING_TTL)?;
+    let mut code = store::open_pairing(&dir, &addr, &key.public, dat_api::now(), store::PAIRING_TTL)?;
+    if let Some((url, _, room)) = relay {
+        code.relay = Some(url);
+        code.room = Some(room);
+    }
+    Ok(code)
+}
+
+/// Opens a pairing and prints its QR code and text (or `{"code", "exp"}`).
+pub fn pair(root: &Path, remote: &crate::profile::Remote, addr: Option<String>, json: bool) -> Result<()> {
+    let code = pair_code(root, remote, addr)?;
     let text = code.encode();
     if json {
         println!("{}", pair_json(&text, code.exp));
@@ -131,6 +209,9 @@ pub fn pair(root: &Path, listen: &[String], addr: Option<String>, json: bool) ->
         println!("{}", qr_text(&text));
         println!();
         println!("{text}");
+        if code.addr.is_empty() {
+            println!("through the relay only (pass --addr for a direct address too)");
+        }
         println!("valid for 5 minutes");
     }
     Ok(())
@@ -219,13 +300,17 @@ mod tests {
         assert!(service.split("[Install]").next().unwrap().contains("KillMode=process\n"), "{u}");
     }
 
+    fn listening(addrs: &[&str]) -> crate::profile::Remote {
+        crate::profile::Remote { listen: addrs.iter().map(|a| a.to_string()).collect(), ..Default::default() }
+    }
+
     #[test]
     fn pairing_needs_a_reachable_address() {
         let d = tempfile::tempdir().unwrap();
-        assert!(pair(d.path(), &[], None, true).unwrap_err().to_string().contains("pass --addr"));
-        assert!(pair(d.path(), &["0.0.0.0:7777".into()], None, true).unwrap_err().to_string().contains("pass --addr"));
-        assert!(pair(d.path(), &["[::]:7777".into()], None, true).unwrap_err().to_string().contains("pass --addr"));
-        pair(d.path(), &["100.64.0.2:7777".into()], None, true).unwrap();
+        assert!(pair(d.path(), &listening(&[]), None, true).unwrap_err().to_string().contains("pass --addr"));
+        assert!(pair(d.path(), &listening(&["0.0.0.0:7777"]), None, true).unwrap_err().to_string().contains("pass --addr"));
+        assert!(pair(d.path(), &listening(&["[::]:7777"]), None, true).unwrap_err().to_string().contains("pass --addr"));
+        pair(d.path(), &listening(&["100.64.0.2:7777"]), None, true).unwrap();
         assert!(dat_remote::server::store::pending_secret(&d.path().join("data/remote"), dat_api::now()).is_some());
     }
 
@@ -292,5 +377,105 @@ mod tests {
         for bad in ["/home/my user/dat", "/tmp/100%/dat", ""] {
             assert!(unit_path(Path::new(bad)).is_err(), "{bad}");
         }
+    }
+
+    const RELAY: &str = "wss://relay.example.com";
+
+    fn relay_bundle(local: &str) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        crate::profile::test_bundle(d.path(), local, "{}\n");
+        d
+    }
+
+    fn local_yaml(d: &Path) -> String {
+        std::fs::read_to_string(d.join("config/local/t/profile.yaml")).unwrap()
+    }
+
+    #[test]
+    fn relay_init_writes_the_local_profile_only_and_keeps_what_is_there() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = relay_bundle("remote: {listen: ['100.64.0.2:7777']}\nmodel: x\n");
+        let team = std::fs::read_to_string(d.path().join("profiles/default/profile.yaml")).unwrap();
+        let out = relay_init(d.path(), "t", &format!("{RELAY}/"), false).unwrap();
+        let p = crate::profile::load(d.path(), "t").unwrap();
+        let r = p.remote.relay.as_ref().unwrap();
+        assert_eq!(r.url, RELAY, "stored without the trailing slash");
+        assert_eq!(r.secret.len(), 43);
+        let room = dat_relay::room_of_secret(&r.secret).unwrap();
+        assert!(out.contains(&room) && !out.contains(&r.secret), "{out}");
+        assert_eq!(p.remote.listen, vec!["100.64.0.2:7777".to_string()]);
+        assert!(local_yaml(d.path()).contains("model: x"));
+        let mode = std::fs::metadata(d.path().join("config/local/t/profile.yaml")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "the file holds the secret");
+        assert_eq!(std::fs::read_to_string(d.path().join("profiles/default/profile.yaml")).unwrap(), team);
+        assert!(!d.path().join("profiles/t/profile.yaml").exists());
+        assert!(!format!("{p:?}").contains(&r.secret), "the secret isn't in Debug output");
+    }
+
+    #[test]
+    fn relay_init_refuses_to_replace_a_relay_without_force() {
+        let d = relay_bundle("{}\n");
+        relay_init(d.path(), "t", RELAY, false).unwrap();
+        let before = local_yaml(d.path());
+        let e = relay_init(d.path(), "t", "wss://other.example", false).unwrap_err().to_string();
+        assert!(e.contains("--force"), "{e}");
+        assert_eq!(local_yaml(d.path()), before);
+        relay_init(d.path(), "t", "wss://other.example", true).unwrap();
+        let p = crate::profile::load(d.path(), "t").unwrap();
+        let r = p.remote.relay.unwrap();
+        assert_eq!(r.url, "wss://other.example");
+        assert!(!before.contains(&r.secret), "a new secret");
+    }
+
+    #[test]
+    fn relay_init_checks_the_url_and_starts_from_no_file() {
+        let d = relay_bundle("{}\n");
+        std::fs::remove_file(d.path().join("config/local/t/profile.yaml")).unwrap();
+        assert!(relay_init(d.path(), "t", "https://relay.example.com", false).is_err());
+        assert!(!d.path().join("config/local/t/profile.yaml").exists());
+        relay_init(d.path(), "t", "ws://10.0.0.1:7778", false).unwrap();
+        assert!(crate::profile::load(d.path(), "t").unwrap().remote.relay.is_some());
+        assert!(relay_init(d.path(), "../x", RELAY, false).is_err());
+    }
+
+    #[test]
+    fn relay_show_prints_the_url_and_room_but_not_the_secret() {
+        let d = relay_bundle("{}\n");
+        relay_init(d.path(), "t", RELAY, false).unwrap();
+        let p = crate::profile::load(d.path(), "t").unwrap();
+        let secret = p.remote.relay.as_ref().unwrap().secret.clone();
+        let room = dat_relay::room_of_secret(&secret).unwrap();
+        let out = relay_show(&p.remote, false).unwrap();
+        assert_eq!(out, format!("url {RELAY}\nroom {room}"));
+        assert!(relay_show(&p.remote, true).unwrap().ends_with(&format!("\nsecret {secret}")));
+        assert!(relay_show(&listening(&[]), false).unwrap_err().to_string().contains("relay init"));
+        let bad = crate::profile::Remote {
+            relay: Some(crate::profile::RelayCfg { url: RELAY.into(), secret: room }),
+            ..Default::default()
+        };
+        assert!(format!("{:#}", relay_show(&bad, false).unwrap_err()).contains("malformed"));
+    }
+
+    #[test]
+    fn pairing_codes_carry_the_relay_and_room_but_never_the_secret() {
+        let d = relay_bundle("{}\n");
+        relay_init(d.path(), "t", RELAY, false).unwrap();
+        let p = crate::profile::load(d.path(), "t").unwrap();
+        let secret = p.remote.relay.as_ref().unwrap().secret.clone();
+        let room = dat_relay::room_of_secret(&secret).unwrap();
+        let with_addr = crate::profile::Remote { listen: vec!["100.64.0.2:7777".into()], ..p.remote.clone() };
+        let c = pair_code(d.path(), &with_addr, None).unwrap();
+        assert_eq!((c.addr.as_str(), c.relay.as_deref(), c.room.as_deref()), ("100.64.0.2:7777", Some(RELAY), Some(room.as_str())));
+        assert!(!c.encode().contains(&secret));
+        let decoded = dat_remote::pair::PairCode::decode(&c.encode()).unwrap();
+        assert_eq!(decoded, c);
+        // No reachable address: the relay only. An explicit bad --addr is still an error.
+        let c = pair_code(d.path(), &p.remote, None).unwrap();
+        assert_eq!((c.addr.as_str(), c.room.as_deref()), ("", Some(room.as_str())));
+        assert!(dat_remote::pair::PairCode::decode(&c.encode()).is_ok());
+        assert!(pair_code(d.path(), &p.remote, Some("0.0.0.0:1".into())).is_err());
+        // Without a relay, nothing changes.
+        let c = pair_code(d.path(), &listening(&["100.64.0.2:7777"]), None).unwrap();
+        assert_eq!((c.relay, c.room), (None, None));
     }
 }

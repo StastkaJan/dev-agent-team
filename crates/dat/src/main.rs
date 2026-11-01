@@ -299,12 +299,34 @@ enum RemoteCmd {
         #[arg(long)]
         json: bool,
     },
+    /// The relay phones fall back on when they can't reach this machine directly.
+    Relay {
+        #[command(subcommand)]
+        action: RelayCmd,
+    },
 }
 
 #[derive(Subcommand)]
 enum DevicesCmd {
     /// Revoke a paired phone.
     Rm { name: String },
+}
+
+#[derive(Subcommand)]
+enum RelayCmd {
+    /// Use the relay at <url> (ws:// or wss://) with a fresh secret, in config/local/<profile>/profile.yaml.
+    Init {
+        url: String,
+        /// Replace a relay that is already set (phones then need pairing again).
+        #[arg(long)]
+        force: bool,
+    },
+    /// Print the relay URL and this host's room on it.
+    Show {
+        /// Also print the secret that owns the room.
+        #[arg(long)]
+        show_secret: bool,
+    },
 }
 
 impl WorkerCmd {
@@ -384,11 +406,20 @@ async fn main() -> Result<()> {
         return config::git_credential(&root, provider, host, action);
     }
     if let Cmd::Remote { action } = &cli.cmd {
-        let p = profile::load(&root, &profile::active_name(&root))?;
+        let name = profile::active_name(&root);
+        let p = profile::load(&root, &name)?;
         return match action {
             RemoteCmd::Serve { systemd: true } => remote_cli::install_unit(&std::env::current_exe()?, &root),
             RemoteCmd::Serve { systemd: false } => remote_cli::serve(&root, &p).await,
-            RemoteCmd::Pair { addr, json } => remote_cli::pair(&root, &p.remote.listen, addr.clone(), *json),
+            RemoteCmd::Pair { addr, json } => remote_cli::pair(&root, &p.remote, addr.clone(), *json),
+            RemoteCmd::Relay { action: RelayCmd::Init { url, force } } => {
+                println!("{}", remote_cli::relay_init(&root, &name, url, *force)?);
+                Ok(())
+            }
+            RemoteCmd::Relay { action: RelayCmd::Show { show_secret } } => {
+                println!("{}", remote_cli::relay_show(&p.remote, *show_secret)?);
+                Ok(())
+            }
             RemoteCmd::Devices { action, json } => {
                 remote_cli::devices(&root, action.as_ref().map(|DevicesCmd::Rm { name }| name.as_str()), *json)
             }

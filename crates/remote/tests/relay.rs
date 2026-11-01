@@ -571,3 +571,271 @@ async fn a_relay_that_drops_the_room_at_once_does_not_reset_the_backoff() {
     grows(&at);
     logged(&t, "relay connected").await;
 }
+
+// --- The phone's endpoints: direct first, then the relay ---------------------------------
+
+use dat_remote::endpoint::{Endpoints, Via, DIRECT_TIMEOUT};
+use dat_remote::remote::{Backoff, Remote, Status};
+
+fn quick() -> Backoff {
+    Backoff {
+        first: Duration::from_millis(50),
+        max: Duration::from_millis(200),
+    }
+}
+
+fn relay_url(r: SocketAddr) -> String {
+    format!("ws://{r}")
+}
+
+/// A local address nothing listens on: dialing it is refused at once.
+fn dead_addr() -> String {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().to_string()
+}
+
+/// A paired phone (paired through the relay, so the host's control socket is up).
+async fn paired(t: &TestHost, r: SocketAddr, h: &Hosted) -> Keypair {
+    let phone = Keypair::generate();
+    let reply = pair_via(t, r, h, &phone).await;
+    assert!(matches!(reply, Msg::Paired { .. }), "{reply:?}");
+    phone
+}
+
+async fn connected(r: &Remote) -> Via {
+    let mut st = r.status();
+    let s = tokio::time::timeout(Duration::from_secs(15), st.wait_for(Status::is_connected))
+        .await
+        .unwrap_or_else(|_| panic!("never connected: {:?}", r.status().borrow()))
+        .unwrap()
+        .clone();
+    match s {
+        Status::Connected(via) => via,
+        _ => unreachable!(),
+    }
+}
+
+#[tokio::test]
+async fn an_unreachable_direct_address_falls_back_to_the_relay() {
+    let t = TestHost::new();
+    let (r, _relay) = relay(Limits::default());
+    let h = serve(&t, r, |s| s).await;
+    let phone = paired(&t, r, &h).await;
+    let eps = Endpoints {
+        direct: Some(dead_addr()),
+        relay: Some((relay_url(r), h.room.clone())),
+    };
+    let remote = Remote::start_with(eps, phone, h.key.clone(), quick(), ClientOptions::default());
+    assert_eq!(connected(&remote).await, Via::Relay);
+    assert_eq!(remote.via(), Some(Via::Relay));
+    assert_eq!(remote.call("inbox", json!({})).await.unwrap(), json!([]));
+}
+
+#[tokio::test]
+async fn a_direct_address_that_hangs_gives_way_to_the_relay_after_3_s() {
+    let t = TestHost::new();
+    let (r, _relay) = relay(Limits::default());
+    let h = serve(&t, r, |s| s).await;
+    let phone = paired(&t, r, &h).await;
+    // Takes the TCP connection and never answers the upgrade.
+    let hole = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hole_addr = hole.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        let mut held = vec![];
+        while let Ok((c, _)) = hole.accept().await {
+            held.push(c);
+        }
+    });
+    let eps = Endpoints {
+        direct: Some(hole_addr),
+        relay: Some((relay_url(r), h.room.clone())),
+    };
+    let start = std::time::Instant::now();
+    let remote = Remote::start_with(eps, phone, h.key.clone(), quick(), ClientOptions::default());
+    assert_eq!(connected(&remote).await, Via::Relay);
+    let took = start.elapsed();
+    assert!(
+        took >= DIRECT_TIMEOUT && took < DIRECT_TIMEOUT + Duration::from_secs(5),
+        "{took:?}"
+    );
+}
+
+#[tokio::test]
+async fn with_both_reachable_the_phone_goes_direct() {
+    let t = TestHost::new();
+    let (r, _relay) = relay(Limits::default());
+    let h = serve(&t, r, |s| s).await;
+    let phone = paired(&t, r, &h).await;
+    let eps = Endpoints {
+        direct: Some(h.addr.clone()),
+        relay: Some((relay_url(r), h.room.clone())),
+    };
+    let remote = Remote::start_with(eps, phone, h.key.clone(), quick(), ClientOptions::default());
+    assert_eq!(connected(&remote).await, Via::Direct);
+    assert_eq!(remote.call("inbox", json!({})).await.unwrap(), json!([]));
+}
+
+#[tokio::test]
+async fn a_relay_only_pairing_code_pairs_and_connects() {
+    let t = TestHost::new();
+    let (r, _relay) = relay(Limits::default());
+    let h = serve(&t, r, |s| s).await;
+    logged(&t, "relay connected").await;
+    let mut code = store::open_pairing(
+        &remote_dir(&t.host.root),
+        "",
+        &h.key,
+        dat_api::now(),
+        store::PAIRING_TTL,
+    )
+    .unwrap();
+    code.relay = Some(relay_url(r));
+    code.room = Some(h.room.clone());
+    let code = dat_remote::pair::PairCode::decode(&code.encode()).unwrap();
+    assert_eq!(code.endpoints().direct, None);
+    let phone = Keypair::generate();
+    let res = dat_remote::client::pair(&code, &phone, "pixel")
+        .await
+        .unwrap();
+    assert_eq!(res.device_name, "pixel");
+    let remote = Remote::start_with(
+        code.endpoints(),
+        phone,
+        h.key.clone(),
+        quick(),
+        ClientOptions::default(),
+    );
+    assert_eq!(connected(&remote).await, Via::Relay);
+}
+
+/// Every status the Remote reports within `d`.
+async fn statuses(r: &Remote, d: Duration) -> Vec<Status> {
+    let mut st = r.status();
+    let mut seen = vec![st.borrow_and_update().clone()];
+    let _ = tokio::time::timeout(d, async {
+        while st.changed().await.is_ok() {
+            seen.push(st.borrow_and_update().clone());
+        }
+    })
+    .await;
+    seen
+}
+
+/// The relay's refusals are a retry with a reason, never Refused.
+async fn retried_because(r: &Remote, why: &str) {
+    let seen = statuses(r, Duration::from_millis(1500)).await;
+    assert!(
+        !seen
+            .iter()
+            .any(|s| matches!(s, Status::Refused(_) | Status::Incompatible(_))),
+        "{seen:?}"
+    );
+    let because = seen
+        .iter()
+        .filter(|s| matches!(s, Status::Reconnecting { why: Some(w), .. } if w == why))
+        .count();
+    assert!(because >= 2, "retried with {why:?}: {seen:?}");
+}
+
+/// A host control socket that never dials in for its phones.
+async fn silent_host(r: SocketAddr, secret: &str) -> Raw {
+    let mut ws = ws::dial_url(
+        &format!("ws://{r}/v1/host"),
+        &[(dat_remote::RELAY_SECRET_HEADER, secret)],
+    )
+    .await
+    .unwrap();
+    // The relay pings once the room is registered.
+    loop {
+        match ws.next().await {
+            Some(Ok(Message::Ping(_))) => return ws,
+            Some(Ok(_)) => {}
+            other => panic!("control socket: {other:?}"),
+        }
+    }
+}
+
+fn relay_only(r: SocketAddr, room: &str) -> Endpoints {
+    Endpoints {
+        direct: None,
+        relay: Some((relay_url(r), room.to_string())),
+    }
+}
+
+#[tokio::test]
+async fn host_offline_on_the_relay_is_retried() {
+    let (r, _relay) = relay(Limits::default());
+    let room = room_of_secret(&secret()).unwrap();
+    let remote = Remote::start_with(
+        relay_only(r, &room),
+        Keypair::generate(),
+        vec![7; 32],
+        quick(),
+        ClientOptions::default(),
+    );
+    retried_because(&remote, "host offline").await;
+}
+
+#[tokio::test]
+async fn a_busy_relay_is_retried() {
+    let (r, _relay) = relay(Limits {
+        max_pending: 0,
+        ..Limits::default()
+    });
+    let s = secret();
+    let mut host = silent_host(r, &s).await;
+    tokio::spawn(async move { while let Some(Ok(_)) = host.next().await {} });
+    let remote = Remote::start_with(
+        relay_only(r, &room_of_secret(&s).unwrap()),
+        Keypair::generate(),
+        vec![7; 32],
+        quick(),
+        ClientOptions::default(),
+    );
+    retried_because(&remote, "relay busy").await;
+}
+
+#[tokio::test]
+async fn a_host_that_never_dials_in_is_retried() {
+    let (r, _relay) = relay(Limits {
+        splice_timeout: Duration::from_millis(100),
+        ..Limits::default()
+    });
+    let s = secret();
+    let mut host = silent_host(r, &s).await;
+    // Keeps reading (so pings are answered) without ever dialing in.
+    tokio::spawn(async move { while let Some(Ok(_)) = host.next().await {} });
+    let remote = Remote::start_with(
+        relay_only(r, &room_of_secret(&s).unwrap()),
+        Keypair::generate(),
+        vec![7; 32],
+        quick(),
+        ClientOptions::default(),
+    );
+    retried_because(&remote, "relay timed out").await;
+}
+
+#[tokio::test]
+async fn the_host_refusal_through_the_relay_stays_refused() {
+    let t = TestHost::new();
+    let (r, _relay) = relay(Limits::default());
+    let h = serve(&t, r, |s| s).await;
+    logged(&t, "relay connected").await;
+    let remote = Remote::start_with(
+        relay_only(r, &h.room),
+        Keypair::generate(),
+        h.key.clone(),
+        quick(),
+        ClientOptions::default(),
+    );
+    let mut st = remote.status();
+    let s = tokio::time::timeout(
+        Duration::from_secs(10),
+        st.wait_for(|s| matches!(s, Status::Refused(_))),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .clone();
+    assert_eq!(s, Status::Refused("unknown device".into()));
+}

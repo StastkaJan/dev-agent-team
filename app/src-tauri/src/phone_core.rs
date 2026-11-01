@@ -5,6 +5,7 @@
 use crate::terms::TermConn;
 use anyhow::Context;
 use dat_remote::client::{self, TermStream};
+use dat_remote::endpoint::Endpoints;
 use dat_remote::noise::Keypair;
 use dat_remote::pair::PairCode;
 use dat_remote::remote::{Remote, Status};
@@ -25,11 +26,24 @@ const KEY_FILE: &str = "phone.key";
 /// The host this phone is paired with: what `host.json` holds.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 pub struct PairedHost {
+    /// Empty when the host is reached through the relay only.
+    #[serde(default)]
     pub addr: String,
     /// base64, 32 bytes
     pub host_pubkey: String,
     pub host_name: String,
     pub device_name: String,
+    /// The relay's URL and the host's room on it (hosts paired before the relay have neither).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<String>,
+}
+
+impl PairedHost {
+    fn endpoints(&self) -> Endpoints {
+        Endpoints::new(&self.addr, self.relay.as_deref(), self.room.as_deref())
+    }
 }
 
 /// What the UI shows as the connection state (the `remote-status` event).
@@ -38,22 +52,29 @@ pub struct PhoneStatus {
     pub state: &'static str,
     pub detail: Option<String>,
     pub host_name: Option<String>,
+    /// "direct" or "relay" while connected.
+    pub via: Option<&'static str>,
 }
 
 impl PhoneStatus {
     fn unpaired() -> PhoneStatus {
-        PhoneStatus { state: "unpaired", detail: None, host_name: None }
+        PhoneStatus { state: "unpaired", detail: None, host_name: None, via: None }
     }
 
     fn of(s: &Status, host: &str) -> PhoneStatus {
         let (state, detail) = match s {
             Status::Connecting => ("connecting", None),
-            Status::Connected => ("connected", None),
-            Status::Reconnecting { attempt } => ("reconnecting", Some(attempt.to_string())),
+            Status::Connected(_) => ("connected", None),
+            Status::Reconnecting { attempt, why: None } => ("reconnecting", Some(format!("attempt {attempt}"))),
+            Status::Reconnecting { attempt, why: Some(w) } => ("reconnecting", Some(format!("attempt {attempt}: {w}"))),
             Status::Refused(r) => ("refused", Some(r.clone())),
             Status::Incompatible(m) => ("incompatible", Some(m.clone())),
         };
-        PhoneStatus { state, detail, host_name: Some(host.into()) }
+        let via = match s {
+            Status::Connected(v) => Some(v.as_str()),
+            _ => None,
+        };
+        PhoneStatus { state, detail, host_name: Some(host.into()), via }
     }
 }
 
@@ -141,7 +162,9 @@ impl PhoneCore {
         use base64::Engine;
         let host_key = base64::engine::general_purpose::STANDARD.decode(&h.host_pubkey).context("host key")?;
         anyhow::ensure!(host_key.len() == 32, "host key is {} bytes, not 32", host_key.len());
-        let remote = Arc::new(Remote::start(h.addr.clone(), self.key.clone(), host_key));
+        let eps = h.endpoints();
+        anyhow::ensure!(eps.direct.is_some() || eps.relay.is_some(), "the saved host has no address");
+        let remote = Arc::new(Remote::start(eps, self.key.clone(), host_key));
         let (st, ev) = (remote.status(), remote.events());
         let generation = {
             let mut slot = self.remote.lock().unwrap();
@@ -175,6 +198,8 @@ impl PhoneCore {
             host_pubkey: code.host_pubkey.clone(),
             host_name: r.host_name,
             device_name: r.device_name,
+            relay: code.relay.clone(),
+            room: code.room.clone(),
         };
         let json = serde_json::to_vec_pretty(&h).map_err(|e| e.to_string())?;
         write_private(&self.dir.join(HOST_FILE), &json).map_err(|e| format!("can't save the host: {e}"))?;
@@ -269,7 +294,7 @@ async fn forward_status(core: Weak<PhoneCore>, generation: u64, host: String, mu
             }
             core.status.send_replace(PhoneStatus::of(&now, &host));
         }
-        if now == Status::Connected && last != Status::Connected {
+        if now.is_connected() && !last.is_connected() {
             let _ = core.events.send(("inbox-changed".into(), Value::Null));
         }
         last = now;

@@ -253,3 +253,151 @@ async fn a_forget_during_a_pair_wins() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(core.status().borrow().state, "unpaired");
 }
+
+// --- The relay ----------------------------------------------------------------------------
+
+/// A relay on a free local port; aborted when the handle drops with the test.
+fn relay() -> (String, tokio::task::JoinHandle<()>) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.set_nonblocking(true).unwrap();
+    let addr = l.local_addr().unwrap();
+    let l = tokio::net::TcpListener::from_std(l).unwrap();
+    let h = tokio::spawn(async move {
+        let _ = dat_relay::run(vec![l], dat_relay::Limits::default()).await;
+    });
+    (format!("ws://{addr}"), h)
+}
+
+fn relay_secret() -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(dat_remote::noise::random32())
+}
+
+/// A host that also takes phones through `relay`; returns (direct addr, key, room).
+async fn start_relayed(t: &TestHost, relay: &str) -> (String, Vec<u8>, String) {
+    t.fake_dat(r#"echo '{"coding":true,"reviews":true}'"#);
+    let host = Arc::new(dat_api::Host::with_bin(t.host.root.clone(), t.host.bin.clone()));
+    let secret = relay_secret();
+    let room = dat_relay::room_of_secret(&secret).unwrap();
+    let s = Server::bind(host, &["127.0.0.1:0".to_string()])
+        .await
+        .unwrap()
+        .poll_every(Duration::from_millis(100))
+        .relay(relay.to_string(), secret);
+    let (addr, key) = (s.local_addrs()[0].to_string(), s.public_key());
+    tokio::spawn(s.run());
+    // The control socket is up once the relay has pinged it.
+    let log = remote_dir(&t.host.root).join("remote.log");
+    let up = tokio::time::timeout(Duration::from_secs(10), async {
+        while !std::fs::read_to_string(&log).unwrap_or_default().contains("relay connected") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(up.is_ok(), "the host never reached the relay");
+    (addr, key, room)
+}
+
+/// A code for the relay only (no direct address).
+fn relay_code(t: &TestHost, relay: &str, room: &str, key: &[u8]) -> String {
+    let mut c = store::open_pairing(&remote_dir(&t.host.root), "", key, dat_api::now(), 600).unwrap();
+    c.relay = Some(relay.into());
+    c.room = Some(room.into());
+    c.encode()
+}
+
+/// A local address nothing listens on.
+fn dead_addr() -> String {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn a_relay_only_code_pairs_and_connects_through_the_relay() {
+    let t = TestHost::new();
+    let (url, _relay) = relay();
+    let (_addr, key, room) = start_relayed(&t, &url).await;
+    let dir = tempfile::tempdir().unwrap();
+    let core = PhoneCore::open(dir.path()).unwrap();
+    core.pair(&relay_code(&t, &url, &room, &key), "pixel").await.unwrap();
+    let st = state(&core, "connected").await;
+    assert_eq!(st.via, Some("relay"));
+    assert_eq!(core.call("inbox", json!({})).await.unwrap(), json!([]));
+    let saved: Value = serde_json::from_slice(&std::fs::read(dir.path().join("host.json")).unwrap()).unwrap();
+    assert_eq!((&saved["addr"], &saved["relay"], &saved["room"]), (&json!(""), &json!(url), &json!(room)));
+    assert!(saved.get("secret").is_none(), "{saved}");
+    drop(core);
+    let core = PhoneCore::open(dir.path()).unwrap();
+    assert_eq!(state(&core, "connected").await.via, Some("relay"));
+}
+
+#[tokio::test]
+async fn an_unreachable_direct_address_falls_back_to_the_relay() {
+    let t = TestHost::new();
+    let (url, _relay) = relay();
+    let (addr, key, room) = start_relayed(&t, &url).await;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let core = PhoneCore::open(dir.path()).unwrap();
+        // A code with both: the phone goes direct.
+        let mut c = store::open_pairing(&remote_dir(&t.host.root), &addr, &key, dat_api::now(), 600).unwrap();
+        c.relay = Some(url.clone());
+        c.room = Some(room.clone());
+        core.pair(&c.encode(), "pixel").await.unwrap();
+        assert_eq!(state(&core, "connected").await.via, Some("direct"));
+    }
+    // The direct address goes away (another network): the relay takes over.
+    let p = dir.path().join("host.json");
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    saved["addr"] = json!(dead_addr());
+    std::fs::write(&p, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let core = PhoneCore::open(dir.path()).unwrap();
+    assert_eq!(state(&core, "connected").await.via, Some("relay"));
+    assert_eq!(core.call("inbox", json!({})).await.unwrap(), json!([]));
+}
+
+#[tokio::test]
+async fn a_host_json_from_before_the_relay_still_loads() {
+    let t = TestHost::new();
+    let (addr, key) = start(&t).await;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let core = PhoneCore::open(dir.path()).unwrap();
+        core.pair(&code_with(&t, &addr, &key, 600), "pixel").await.unwrap();
+        state(&core, "connected").await;
+    }
+    let p = dir.path().join("host.json");
+    let saved: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    assert!(saved.get("relay").is_none() && saved.get("room").is_none(), "{saved}");
+    // Exactly the keys an older app wrote.
+    let old = json!({
+        "addr": saved["addr"],
+        "host_pubkey": saved["host_pubkey"],
+        "host_name": saved["host_name"],
+        "device_name": saved["device_name"],
+    });
+    std::fs::write(&p, serde_json::to_vec_pretty(&old).unwrap()).unwrap();
+    let core = PhoneCore::open(dir.path()).unwrap();
+    let st = state(&core, "connected").await;
+    assert_eq!(st.via, Some("direct"));
+    assert_eq!(core.call("inbox", json!({})).await.unwrap(), json!([]));
+}
+
+#[tokio::test]
+async fn host_offline_on_the_relay_is_reconnecting_with_a_reason() {
+    let (url, _relay) = relay();
+    let dir = tempfile::tempdir().unwrap();
+    use base64::Engine;
+    let host = json!({
+        "addr": "",
+        "host_pubkey": base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
+        "host_name": "h",
+        "device_name": "d",
+        "relay": url,
+        "room": dat_relay::room_of_secret(&relay_secret()).unwrap(),
+    });
+    std::fs::write(dir.path().join("host.json"), serde_json::to_vec(&host).unwrap()).unwrap();
+    let core = PhoneCore::open(dir.path()).unwrap();
+    let st = state(&core, "reconnecting").await;
+    assert_eq!(st.detail.as_deref(), Some("attempt 1: host offline"));
+    assert_eq!(st.via, None);
+}

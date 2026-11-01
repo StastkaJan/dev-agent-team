@@ -1,5 +1,6 @@
 //! A connection to the host that comes back by itself.
 use crate::client::{Client, ClientOptions, TermStream};
+use crate::endpoint::{Endpoints, Via};
 use crate::noise::Keypair;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -30,14 +31,23 @@ const PROBE: Duration = Duration::from_secs(3);
 #[derive(Debug, Clone, PartialEq)]
 pub enum Status {
     Connecting,
-    Connected,
+    /// Live, directly or through the relay (fixed for the life of this connection).
+    Connected(Via),
     Reconnecting {
         attempt: u32,
+        /// Why the last attempt failed, when the relay said (host offline, busy).
+        why: Option<String>,
     },
     /// The host turned us away (not paired, replayed handshake); retrying at the slowest pace.
     Refused(String),
     /// The host speaks another protocol version ("update the app"); retrying at the slowest pace.
     Incompatible(String),
+}
+
+impl Status {
+    pub fn is_connected(&self) -> bool {
+        matches!(self, Status::Connected(_))
+    }
 }
 
 struct Inner {
@@ -55,14 +65,15 @@ pub struct Remote {
 
 impl Remote {
     /// Keeps a connection to the host: backoff 1 s, doubling, max 30 s. A handshake refusal
-    /// (unknown device) is `Refused` and keeps retrying at the max interval.
-    pub fn start(addr: String, me: Keypair, host: Vec<u8>) -> Remote {
-        Remote::start_with(addr, me, host, Backoff::default(), ClientOptions::default())
+    /// (unknown device) is `Refused` and keeps retrying at the max interval. Each attempt
+    /// tries the direct address first, then the relay.
+    pub fn start(eps: impl Into<Endpoints>, me: Keypair, host: Vec<u8>) -> Remote {
+        Remote::start_with(eps, me, host, Backoff::default(), ClientOptions::default())
     }
 
     /// `start` with a custom backoff and connection tuning.
     pub fn start_with(
-        addr: String,
+        eps: impl Into<Endpoints>,
         me: Keypair,
         host: Vec<u8>,
         backoff: Backoff,
@@ -75,7 +86,14 @@ impl Remote {
             kick: watch::channel(0).0,
             stop: watch::channel(false).0,
         });
-        tokio::spawn(supervise(inner.clone(), addr, me, host, backoff, opts));
+        tokio::spawn(supervise(
+            inner.clone(),
+            eps.into(),
+            me,
+            host,
+            backoff,
+            opts,
+        ));
         Remote { inner }
     }
 
@@ -134,6 +152,14 @@ impl Remote {
         self.inner.status.subscribe()
     }
 
+    /// How the current connection reaches the host; None while not connected.
+    pub fn via(&self) -> Option<Via> {
+        match *self.inner.status.borrow() {
+            Status::Connected(via) => Some(via),
+            _ => None,
+        }
+    }
+
     /// Reconnect now instead of waiting out the backoff (app resumed, network changed).
     /// While connected it probes the link and drops it if the host doesn't answer within 3 s.
     pub fn kick(&self) {
@@ -156,18 +182,19 @@ impl Drop for Remote {
 /// away (unpaired, replayed handshake) or answers 426 to our protocol path. Anything else is
 /// just a lost link.
 fn lasting(e: &anyhow::Error) -> Option<Status> {
-    use tokio_tungstenite::tungstenite::Error as WsError;
     for c in e.chain() {
         if let Some(r) = c.downcast_ref::<crate::ws::Refused>() {
             return Some(Status::Refused(refusal(&r.0).into()));
         }
-        if let Some(WsError::Http(resp)) = c.downcast_ref::<WsError>() {
-            if resp.status().as_u16() == 426 {
-                return Some(Status::Incompatible("update the app".into()));
-            }
-        }
     }
-    None
+    crate::endpoint::upgrade_required(e).then(|| Status::Incompatible("update the app".into()))
+}
+
+/// What the relay said when it turned the attempt away, if it did.
+fn relay_said(e: &anyhow::Error) -> Option<String> {
+    e.chain()
+        .find_map(|c| c.downcast_ref::<crate::ws::RelayClosed>())
+        .map(|r| r.0.to_string())
 }
 
 /// The host's close reason as one of a fixed set: the peer's text is never shown verbatim.
@@ -181,7 +208,7 @@ fn refusal(reason: &str) -> &'static str {
 
 async fn supervise(
     inner: Arc<Inner>,
-    addr: String,
+    eps: Endpoints,
     me: Keypair,
     host: Vec<u8>,
     backoff: Backoff,
@@ -198,10 +225,10 @@ async fn supervise(
             _ = stop.wait_for(|s| *s) => break,
             // Kicked while connecting: start over at once.
             _ = kick.changed() => continue,
-            r = Client::connect_with(&addr, &me, &host, opts.clone()) => r,
+            r = Client::connect_endpoints(&eps, &me, &host, opts.clone()) => r,
         };
         let delay = match result {
-            Ok(client) => {
+            Ok((client, via)) => {
                 let client = Arc::new(client);
                 let mut rx = client.events();
                 let events = inner.events.clone();
@@ -217,7 +244,7 @@ async fn supervise(
                     }
                 });
                 *inner.client.lock().expect("client lock") = Some(client.clone());
-                inner.status.send_replace(Status::Connected);
+                inner.status.send_replace(Status::Connected(via));
                 // (stopped, the probe found the link dead)
                 let (stopped, dead) = loop {
                     tokio::select! {
@@ -246,7 +273,9 @@ async fn supervise(
                 // A kick has been served by the probe: forget it before announcing the retry.
                 kick.borrow_and_update();
                 attempt = 1;
-                inner.status.send_replace(Status::Reconnecting { attempt });
+                inner
+                    .status
+                    .send_replace(Status::Reconnecting { attempt, why: None });
                 if dead {
                     Duration::ZERO
                 } else {
@@ -261,7 +290,10 @@ async fn supervise(
                 }
                 None => {
                     attempt += 1;
-                    inner.status.send_replace(Status::Reconnecting { attempt });
+                    let why = relay_said(&e);
+                    inner
+                        .status
+                        .send_replace(Status::Reconnecting { attempt, why });
                     backoff
                         .first
                         .saturating_mul(1 << (attempt - 1).min(16))
@@ -293,7 +325,7 @@ mod tests {
     #[tokio::test]
     async fn stop_before_the_supervisor_runs_still_ends_it() {
         // Nothing listens on port 1, so the supervisor only ever fails to connect.
-        let r = Remote::start("127.0.0.1:1".into(), Keypair::generate(), vec![0; 32]);
+        let r = Remote::start("127.0.0.1:1".to_string(), Keypair::generate(), vec![0; 32]);
         let inner = Arc::downgrade(&r.inner);
         drop(r);
         let gone = tokio::time::timeout(Duration::from_secs(2), async {

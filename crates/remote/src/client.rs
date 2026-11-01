@@ -1,4 +1,5 @@
 //! The phone side: calls and events over one Noise IK connection.
+use crate::endpoint::{self, Endpoints, Via};
 use crate::frames::FrameIo;
 use crate::msg::{Msg, PairRequest};
 use crate::noise::{self, Keypair};
@@ -109,6 +110,22 @@ impl Client {
         .await
         .map_err(|_| anyhow!("connect timed out"))??;
         Ok(Client::start(secure, opts))
+    }
+
+    /// Connect over the first endpoint that answers: direct, then the relay. Says which.
+    pub async fn connect_endpoints(
+        eps: &Endpoints,
+        me: &Keypair,
+        host: &[u8],
+        opts: ClientOptions,
+    ) -> Result<(Client, Via)> {
+        let (secure, via) = tokio::time::timeout(CONNECT_TIMEOUT, async {
+            let (link, via) = endpoint::dial(eps, &opts.path).await?;
+            anyhow::Ok((noise::connect_ik(link, me, host).await?, via))
+        })
+        .await
+        .map_err(|_| anyhow!("connect timed out"))??;
+        Ok((Client::start(secure, opts), via))
     }
 
     /// Run the connection task over an established transport.
@@ -426,10 +443,11 @@ pub struct PairResult {
     pub device_name: String,
 }
 
-/// Pair with the host in `code`. The connection closes afterwards.
+/// Pair with the host in `code` (direct, else through its relay). The connection closes afterwards.
 pub async fn pair(code: &PairCode, me: &Keypair, device_name: &str) -> Result<PairResult> {
     tokio::time::timeout(CONNECT_TIMEOUT, async {
-        let mut s = noise::connect_pair(ws::dial(&code.addr).await?, me, code).await?;
+        let (link, _) = endpoint::dial(&code.endpoints(), crate::PROTOCOL_PATH).await?;
+        let mut s = noise::connect_pair(link, me, code).await?;
         let req = Msg::Pair {
             pair: PairRequest {
                 device_name: device_name.into(),

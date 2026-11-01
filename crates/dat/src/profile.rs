@@ -81,11 +81,26 @@ pub struct Profile {
 pub struct Remote {
     pub listen: Vec<String>,
     pub max_terminals: usize,
+    /// Also take phones through this relay (`dat remote relay init <url>`).
+    pub relay: Option<RelayCfg>,
 }
 
 impl Default for Remote {
     fn default() -> Self {
-        Remote { listen: vec![], max_terminals: 8 }
+        Remote { listen: vec![], max_terminals: 8, relay: None }
+    }
+}
+
+/// `remote.relay`: the relay's URL and the secret that owns this host's room on it.
+#[derive(Clone, Deserialize)]
+pub struct RelayCfg {
+    pub url: String,
+    pub secret: String,
+}
+
+impl std::fmt::Debug for RelayCfg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayCfg").field("url", &self.url).field("secret", &"<redacted>").finish()
     }
 }
 

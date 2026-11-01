@@ -12,6 +12,8 @@ use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Error as WsError
 pub struct WsLink<S> {
     inner: tokio_tungstenite::WebSocketStream<S>,
     heard: Instant,
+    /// A phone's link: the relay's own closes (host offline, busy) are `RelayClosed`.
+    client: bool,
 }
 
 /// Close code of a refused device; the reason says why ("unknown device", "replayed handshake").
@@ -29,6 +31,29 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// The relay turned the phone away for now (no host on the room, busy, timed out); retrying
+/// may well work. Holds a fixed text, never the peer's.
+#[derive(Debug)]
+pub struct RelayClosed(pub &'static str);
+
+impl std::fmt::Display for RelayClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for RelayClosed {}
+
+/// What a relay close code means to a phone, if it is one of the relay's.
+fn relay_close(code: u16) -> Option<&'static str> {
+    match code {
+        4404 => Some("host offline"),
+        4408 => Some("relay timed out"),
+        4429 => Some("relay busy"),
+        _ => None,
+    }
+}
+
 /// Caps for both sides: one Noise message plus the handshake mode byte.
 pub fn config() -> WebSocketConfig {
     WebSocketConfig::default()
@@ -41,6 +66,15 @@ impl<S> WsLink<S> {
         WsLink {
             inner,
             heard: Instant::now(),
+            client: false,
+        }
+    }
+
+    /// A phone's link to the host or the relay.
+    pub fn client(inner: tokio_tungstenite::WebSocketStream<S>) -> WsLink<S> {
+        WsLink {
+            client: true,
+            ..WsLink::new(inner)
         }
     }
 }
@@ -93,6 +127,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Link for WsLink<S> {
                     };
                     return Err(Refused(reason).into());
                 }
+                Some(Ok(Message::Close(Some(f))))
+                    if self.client && relay_close(f.code.into()).is_some() =>
+                {
+                    let why = relay_close(f.code.into()).unwrap_or_default();
+                    return Err(RelayClosed(why).into());
+                }
                 None | Some(Ok(Message::Close(_))) => return Ok(None),
                 Some(Err(WsError::ConnectionClosed | WsError::AlreadyClosed)) => return Ok(None),
                 Some(Err(e)) => return Err(e.into()),
@@ -116,13 +156,19 @@ pub async fn dial_path(
     addr: &str,
     path: &str,
 ) -> Result<WsLink<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>> {
-    Ok(WsLink::new(
-        dial_url(&format!("ws://{addr}{path}"), &[]).await?,
-    ))
+    dial_link(&format!("ws://{addr}{path}")).await
 }
 
-/// A client WebSocket to `url` (`ws://host:port/path`) with extra request headers, under the
-/// same message caps. The raw stream: the relay's control socket carries text, not Noise.
+/// A phone's link to `url` (`ws://` or `wss://`).
+pub async fn dial_link(
+    url: &str,
+) -> Result<WsLink<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>> {
+    Ok(WsLink::client(dial_url(url, &[]).await?))
+}
+
+/// A client WebSocket to `url` (`ws://host:port/path`, or `wss://` with TLS checked against
+/// the webpki roots) with extra request headers, under the same message caps. The raw stream:
+/// the relay's control socket carries text, not Noise.
 pub async fn dial_url(
     url: &str,
     headers: &[(&str, &str)],

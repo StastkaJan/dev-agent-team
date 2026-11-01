@@ -262,6 +262,8 @@ pub fn open_pairing(
         host_pubkey: B64.encode(host_pubkey),
         secret: B64.encode(random32()),
         exp: now + ttl_secs,
+        relay: None,
+        room: None,
     };
     let p = Pending {
         secret: code.secret.clone(),

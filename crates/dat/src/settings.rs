@@ -19,7 +19,7 @@ fn chat_keys() -> impl Iterator<Item = &'static &'static str> {
     crate::chat::PROVIDERS.iter().map(|p| &p.3).filter(|k| !k.is_empty())
 }
 
-fn identifier(s: &str) -> bool {
+pub(crate) fn identifier(s: &str) -> bool {
     !s.is_empty()
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
