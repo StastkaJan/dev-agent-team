@@ -119,8 +119,13 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
   </>;
 
   const restored = () => (editing ? [...comments, editing] : comments);
-  const editComment = (c: Comment) => { setComments(restored().filter((x) => x !== c)); setEditing(c); setDraft(c); };
-  const newDraft = (d: Comment) => { setComments(restored()); setEditing(null); setDraft(d); };
+  /// Whether the open draft may go: nothing typed (or an unchanged edit), or the user agrees.
+  const mayDrop = () => !draft?.text.trim() || draft.text === editing?.text || confirm("Discard the comment you're writing?");
+  const editComment = (c: Comment) => {
+    if (!mayDrop()) return;
+    setComments(restored().filter((x) => x !== c)); setEditing(c); setDraft(c);
+  };
+  const newDraft = (d: Comment) => { if (!mayDrop()) return; setComments(restored()); setEditing(null); setDraft(d); };
   const cancelDraft = () => { setComments(restored()); setEditing(null); setDraft(null); };
 
   const addComment = () => {
