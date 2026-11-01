@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Usage: scripts/update.sh [--now]
 # Source checkout: pull, rebuild dat and dat-app, rebuild the Docker images whose
-# sources changed, then restart `dat serve` (after running jobs finish, unless --now)
+# sources changed, then restart `dat serve` (after running jobs finish, unless --now),
+# the phone server (`dat-remote`, when it runs as the service)
 # and the app if it was running.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -40,6 +41,14 @@ if systemctl --user is-active --quiet dat-serve 2>/dev/null; then
     echo "restarted dat-serve"
 else
     echo "dat-serve service not running; start dat serve yourself (or scripts/install-desktop.sh)"
+fi
+
+# Phone access: terminals (tmux) outlive the restart (KillMode=process); phones reconnect.
+if systemctl --user is-active --quiet dat-remote 2>/dev/null; then
+    systemctl --user restart dat-remote
+    echo "restarted dat-remote"
+elif pgrep -f "(^|/)dat remote serve( |$)" >/dev/null; then
+    echo "dat remote serve runs outside the service: restart it yourself (or: target/release/dat remote serve --systemd)"
 fi
 
 if pkill -x dat-app; then
