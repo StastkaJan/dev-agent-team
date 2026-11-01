@@ -702,7 +702,8 @@ mod tests {
         );
         // Replay msg1 on a new link.
         let (mut c, s) = pipe();
-        c.send(sent.lock().unwrap()[0].clone()).await.unwrap();
+        let msg1 = sent.lock().unwrap()[0].clone();
+        c.send(msg1).await.unwrap();
         let e = accept(s, &host, fresh(last.clone()), || None)
             .await
             .err()

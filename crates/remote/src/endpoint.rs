@@ -202,7 +202,7 @@ mod tests {
         });
         use tokio_tungstenite::tungstenite::Error as WsError;
         let r = ws::dial_url(&format!("wss://localhost:{}/v1", addr.port()), &[]).await;
-        let e = r.err().expect("no TLS server there");
+        let e = r.expect_err("no TLS server there");
         // Without TLS built in, tungstenite refuses the URL itself ("TLS support not compiled in").
         assert!(
             !matches!(e.downcast_ref::<WsError>(), Some(WsError::Url(_))),

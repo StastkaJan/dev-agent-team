@@ -168,7 +168,7 @@ mod local {
     use std::sync::Arc;
     use tokio::sync::{broadcast, Mutex};
 
-    pub(super) const NOT_RUNNING: &str = "the remote server isn't running: run `dat remote serve --systemd`";
+    pub(super) const NOT_RUNNING: &str = "the remote server isn't running: start `dat remote serve` (`--systemd` keeps it running as a service)";
 
     pub struct LocalConn {
         sock: PathBuf,

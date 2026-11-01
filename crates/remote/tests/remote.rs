@@ -328,7 +328,7 @@ async fn remote_comes_back_after_the_host_restarts() {
         r.call("inbox", json!({})).await.unwrap_err(),
         "disconnected"
     );
-    let s = Server::bind(host, &[addr.clone()]).await.unwrap();
+    let s = Server::bind(host, std::slice::from_ref(&addr)).await.unwrap();
     tokio::spawn(s.run());
     r.kick();
     tokio::time::timeout(
@@ -461,9 +461,11 @@ async fn a_kick_at_the_moment_of_the_drop_is_not_lost() {
 /// (swallow every byte both ways, never close). New connections always pass.
 struct Forwarder {
     addr: String,
-    conns:
-        Arc<std::sync::Mutex<Vec<(tokio::task::AbortHandle, Arc<std::sync::atomic::AtomicBool>)>>>,
+    conns: Arc<std::sync::Mutex<Vec<Conn>>>,
 }
+
+/// A forwarded connection: its task, and whether it is blackholed.
+type Conn = (tokio::task::AbortHandle, Arc<std::sync::atomic::AtomicBool>);
 
 impl Forwarder {
     async fn start(to: String) -> Forwarder {

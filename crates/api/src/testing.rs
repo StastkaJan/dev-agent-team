@@ -13,6 +13,8 @@ pub struct TestHost {
 }
 
 impl TestHost {
+    // Not `Default`: it blocks on SERIAL and builds a temp root.
+    #[allow(clippy::new_without_default)]
     pub fn new() -> TestHost {
         let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
