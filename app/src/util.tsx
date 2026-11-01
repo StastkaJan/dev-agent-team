@@ -4,6 +4,11 @@ import { invoke } from "@tauri-apps/api/core";
 /// The Android build (`VITE_MOBILE=1`). A build-time constant, so desktop bundles drop mobile-only code.
 export const MOBILE = !!import.meta.env?.VITE_MOBILE; // `?.`: the node checks (pnpm check) bundle util without Vite.
 
+/// How often the inbox, issues and an open issue are polled. Each poll is a round trip to the
+/// host on the phone, so it polls less there and relies on `inbox-changed`, which the phone core
+/// also sends on every return to Connected.
+export const POLL_MS = MOBILE ? 20000 : 3000;
+
 /// Phone layout: the mobile build on a screen under 700 px wide. Always false on the desktop.
 export function useNarrow() {
   const query = "(max-width: 700px)";

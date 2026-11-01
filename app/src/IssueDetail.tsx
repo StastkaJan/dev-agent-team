@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import type { IssueDetail as Detail, Event } from "./types";
-import { ago, Link, ModelUsage, num, QuotaUsed, time } from "./util";
+import { ago, Link, ModelUsage, MOBILE, num, POLL_MS, QuotaUsed, time } from "./util";
 import JobView from "./JobView";
 import ReviewView from "./ReviewView";
 import Findings from "./Findings";
@@ -20,8 +21,10 @@ export default function IssueDetail({ issueKey, onBack }: { issueKey: string; on
         .then((v) => { setD(v); setError(null); })
         .catch((e) => setError(String(e)));
     load();
-    const t = setInterval(load, 3000);
-    return () => clearInterval(t);
+    const t = setInterval(load, POLL_MS);
+    // The phone polls slowly: also reload on the host's changes and on reconnecting.
+    const unlisten = MOBILE ? listen("inbox-changed", load) : null;
+    return () => { clearInterval(t); unlisten?.then((f) => f()); };
   }, [issueKey]);
 
   useEffect(() => { setStopping(false); setStopError(null); }, [issueKey]);

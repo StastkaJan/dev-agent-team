@@ -11,7 +11,7 @@ import Settings from "./Settings";
 import Credentials from "./Credentials";
 import Chat from "./Chat";
 import Terminals from "./Terminals";
-import { ago, Link, ModelUsage, QuotaUsed } from "./util";
+import { ago, Link, ModelUsage, POLL_MS, QuotaUsed } from "./util";
 
 type Tab = "tickets" | "reviews" | "chat" | "inbox" | "workflows" | "usage" | "creds" | "terminals" | "settings";
 
@@ -49,7 +49,7 @@ function DesktopApp() {
   return <Workspace features={features} />;
 }
 
-/// Inbox, issues and (desktop) subscriptions, polled every 3 s and on `inbox-changed`.
+/// Inbox, issues and (desktop) subscriptions, polled every `POLL_MS` and on `inbox-changed`.
 export function useWorkspace(features: AppFeatures, withCreds: boolean) {
   const automation = features.coding || features.reviews;
   const [inbox, setInbox] = useState<InboxItem[]>([]);
@@ -77,7 +77,7 @@ export function useWorkspace(features: AppFeatures, withCreds: boolean) {
 
   useEffect(() => {
     refresh();
-    const timer = setInterval(refresh, 3000);
+    const timer = setInterval(refresh, POLL_MS);
     const unlisten = listen("inbox-changed", refresh);
     return () => {
       clearInterval(timer);

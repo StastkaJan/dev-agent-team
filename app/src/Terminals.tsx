@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import "@xterm/xterm/css/xterm.css";
-import { ago } from "./util";
+import { ago, MOBILE } from "./util";
 
 /// A host terminal (`term_list`): a tmux session that outlives the app.
 interface Term { id: string; title: string; cwd: string; created: number; attached: number }
@@ -225,6 +226,15 @@ function TermView({ id, compact, onClosed }: { id: string; compact?: boolean; on
       term.dispose();
     };
   }, [id, attempt, compact]);
+
+  // The phone: an attachment the link took down comes back with the link, without a tap.
+  useEffect(() => {
+    if (!MOBILE || closed !== "disconnected") return;
+    const unlisten = listen<{ state: string }>("remote-status", (e) => {
+      if (e.payload.state === "connected") { setClosed(null); setAttempt((n) => n + 1); }
+    });
+    return () => { unlisten.then((f) => f()); };
+  }, [closed]);
 
   return <>
     {closed != null && <div className="terms-closed" role="status">
