@@ -303,6 +303,16 @@ async fn run<F: FrameIo>(
             None => None,
         }
     };
+    // A detach of our own: a fresh id with no pending entry, so its answer is ignored.
+    let detach = |session: u32| {
+        let m = Msg::Call {
+            id: next.fetch_add(1, Ordering::Relaxed),
+            call: "term_detach".into(),
+            args: serde_json::json!({ "session": session }),
+        };
+        // Serializing a Msg cannot fail.
+        Frame::Json(serde_json::to_value(&m).unwrap_or_default())
+    };
     let mut tick = tokio::time::interval(IDLE_TICK.min(idle / 3).max(Duration::from_millis(10)));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Probes waiting for activity heard after the instant they asked.
@@ -327,14 +337,7 @@ async fn run<F: FrameIo>(
                 Ok(Some(Frame::Json(v))) => match serde_json::from_value::<Msg>(v) {
                     Ok(Msg::Ok { id, ok }) => {
                         if let Some(session) = answer(id, Ok(ok)) {
-                            // A fresh id with no pending entry: its answer is ignored.
-                            let detach = Msg::Call {
-                                id: next.fetch_add(1, Ordering::Relaxed),
-                                call: "term_detach".into(),
-                                args: serde_json::json!({ "session": session }),
-                            };
-                            let v = serde_json::to_value(&detach).unwrap_or_default();
-                            if secure.send(&Frame::Json(v)).await.is_err() {
+                            if secure.send(&detach(session)).await.is_err() {
                                 break;
                             }
                         }
@@ -356,10 +359,15 @@ async fn run<F: FrameIo>(
                     _ => {}
                 },
                 Ok(Some(Frame::Term { session, data })) => {
-                    // A stream nobody reads any more is closed.
-                    let mut t = terms();
-                    if t.get(&session).is_some_and(|t| t.send(data).is_err()) {
-                        t.remove(&session);
+                    // A stream nobody reads any more is detached here, then forgotten: its
+                    // owner's own term_detach would find the session gone and never go out.
+                    let unread = terms().get(&session).is_some_and(|t| t.send(data).is_err());
+                    if unread {
+                        let sent = secure.send(&detach(session)).await;
+                        terms().remove(&session);
+                        if sent.is_err() {
+                            break;
+                        }
                     }
                 }
                 Ok(None) | Err(_) => break,

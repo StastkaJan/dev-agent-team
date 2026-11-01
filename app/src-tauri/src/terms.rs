@@ -1,114 +1,105 @@
-//! Host terminals for the desktop: one dat-remote client over the local socket, made on the
-//! first call and again after it closes.
+//! Host terminals, written once for the desktop and the phone: the Tauri `term_*` commands,
+//! and `Terms`, which pumps each attachment's output into a Channel, over a `TermConn`. The
+//! desktop's `TermConn` is a lazy client over the local socket; the phone's is its `Remote`.
 
 use base64::Engine;
-use dat_remote::client::Client;
+use dat_remote::client::TermStream;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::{broadcast, mpsc, Mutex};
+use tauri::State;
+use tokio::sync::{broadcast, mpsc};
 
-const NOT_RUNNING: &str = "the remote server isn't running: run `dat remote serve --systemd`";
 const GONE: &str = "disconnected";
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
-/// The current connection's attachments, each with its "we detached it" flag.
+/// A link to the host's terminals. Session calls never make a new link: a session belongs to
+/// the link it was attached on, and any other answers "disconnected".
+pub trait TermConn: Send + Sync + 'static {
+    fn call(&self, name: &str, args: Value) -> impl Future<Output = Result<Value, String>> + Send;
+    fn attach(&self, id: &str, cols: u16, rows: u16) -> impl Future<Output = Result<TermStream, String>> + Send;
+    fn input(&self, session: u32, data: Vec<u8>) -> impl Future<Output = Result<(), String>> + Send;
+    fn resize(&self, session: u32, cols: u16, rows: u16) -> impl Future<Output = Result<(), String>> + Send;
+    fn detach(&self, session: u32) -> impl Future<Output = Result<(), String>> + Send;
+    /// Host events (name, payload) from now on, on the link `attach` will use.
+    fn events(&self) -> impl Future<Output = Result<broadcast::Receiver<(String, Value)>, String>> + Send;
+}
+
+/// The attachments this app holds, each with its "we detached it" flag.
 type Sessions = Arc<std::sync::Mutex<HashMap<u32, Arc<AtomicBool>>>>;
 
-struct Conn {
-    client: Arc<Client>,
+pub struct Terms<C: TermConn> {
+    conn: Arc<C>,
     sessions: Sessions,
 }
 
-pub struct Terms {
-    sock: PathBuf,
-    conn: Mutex<Option<Conn>>,
-}
+/// The terminals the Tauri commands use.
+#[cfg(not(target_os = "android"))]
+pub type AppTerms = Terms<LocalConn>;
+#[cfg(target_os = "android")]
+pub type AppTerms = Terms<crate::phone_core::RemoteConn>;
 
-impl Terms {
-    /// For `<root>/data/remote/local.sock`.
-    pub fn new(sock: PathBuf) -> Terms {
-        Terms { sock, conn: Mutex::new(None) }
+impl<C: TermConn> Terms<C> {
+    pub fn new(conn: C) -> Terms<C> {
+        Terms { conn: Arc::new(conn), sessions: Sessions::default() }
     }
 
-    /// The live client, connecting if there is none or it closed.
-    async fn connect(&self) -> Result<(Arc<Client>, Sessions), String> {
-        let mut c = self.conn.lock().await;
-        if let Some(conn) = c.as_ref().filter(|conn| !conn.client.is_closed()) {
-            return Ok((conn.client.clone(), conn.sessions.clone()));
-        }
-        *c = None;
-        let client = Arc::new(Client::connect_local(&self.sock).await.map_err(|_| NOT_RUNNING.to_string())?);
-        let sessions = Sessions::default();
-        *c = Some(Conn { client: client.clone(), sessions: sessions.clone() });
-        Ok((client, sessions))
-    }
-
-    /// The live client that holds `session`; never reconnects (a session belongs to its connection).
-    async fn live(&self, session: u32) -> Result<(Arc<Client>, Arc<AtomicBool>), String> {
-        let c = self.conn.lock().await;
-        let conn = c.as_ref().filter(|conn| !conn.client.is_closed()).ok_or(GONE)?;
-        let flag = conn.sessions.lock().unwrap().get(&session).cloned().ok_or(GONE)?;
-        Ok((conn.client.clone(), flag))
+    /// The flag of a session we hold.
+    fn held(&self, session: u32) -> Result<Arc<AtomicBool>, String> {
+        self.sessions.lock().unwrap().get(&session).cloned().ok_or_else(|| GONE.into())
     }
 
     pub async fn call(&self, call: &str, args: Value) -> Result<Value, String> {
-        self.connect().await?.0.call(call, args).await
+        self.conn.call(call, args).await
     }
 
     /// Attach and forward the output to `send` as `{"data": <base64>}` until the stream ends,
     /// then once `{"closed": <reason>}`. Returns the session. `send` says whether the message
     /// was delivered: once it fails (the webview that asked is gone) the session is detached.
     pub async fn attach(&self, id: &str, cols: u16, rows: u16, send: impl Fn(Value) -> bool + Send + 'static) -> Result<u32, String> {
-        let (cl, sessions) = self.connect().await?;
         // Subscribed before the attach, so its `term-detached` can't slip past.
-        let events = cl.events();
-        let st = cl.term_attach(id, cols, rows).await?;
+        let events = self.conn.events().await?;
+        let st = self.conn.attach(id, cols, rows).await?;
         let detached = Arc::new(AtomicBool::new(false));
-        sessions.lock().unwrap().insert(st.session, detached.clone());
-        let session = st.session;
+        self.sessions.lock().unwrap().insert(st.session, detached.clone());
+        let (session, conn, sessions) = (st.session, self.conn.clone(), self.sessions.clone());
         tokio::spawn(async move {
             if !pump(session, st.output, events, detached.clone(), &sessions, send).await {
                 detached.store(true, Ordering::SeqCst);
-                let _ = cl.term_detach(session).await;
+                let _ = conn.detach(session).await;
             }
         });
         Ok(session)
     }
 
-    /// Detach every session attached on the current connection (a reloaded page left them).
-    /// Without a live connection there is nothing to detach.
+    /// Detach every session this app holds (a reloaded page left them). Without any, no call
+    /// is made, so no link either.
     pub async fn reset(&self) -> Result<(), String> {
-        let (cl, all) = {
-            let c = self.conn.lock().await;
-            let Some(conn) = c.as_ref().filter(|conn| !conn.client.is_closed()) else { return Ok(()) };
-            let all: Vec<_> = conn.sessions.lock().unwrap().iter().map(|(s, f)| (*s, f.clone())).collect();
-            (conn.client.clone(), all)
-        };
+        let all: Vec<_> = self.sessions.lock().unwrap().iter().map(|(s, f)| (*s, f.clone())).collect();
         for (session, detached) in all {
             detached.store(true, Ordering::SeqCst);
             // A session that ended meanwhile is "disconnected" here: it is gone either way.
-            let _ = cl.term_detach(session).await;
+            let _ = self.conn.detach(session).await;
         }
         Ok(())
     }
 
     pub async fn input(&self, session: u32, data: Vec<u8>) -> Result<(), String> {
-        self.live(session).await?.0.term_input(session, data)
+        self.held(session)?;
+        self.conn.input(session, data).await
     }
 
     pub async fn resize(&self, session: u32, cols: u16, rows: u16) -> Result<(), String> {
-        let (cl, _) = self.live(session).await?;
-        cl.term_resize(session, cols, rows).await
+        self.held(session)?;
+        self.conn.resize(session, cols, rows).await
     }
 
     /// The stream ends at once; its pump closes with "detached".
     pub async fn detach(&self, session: u32) -> Result<(), String> {
-        let (cl, detached) = self.live(session).await?;
-        detached.store(true, Ordering::SeqCst);
-        cl.term_detach(session).await
+        self.held(session)?.store(true, Ordering::SeqCst);
+        self.conn.detach(session).await
     }
 }
 
@@ -117,7 +108,13 @@ impl Terms {
 /// `{closed}` goes out, so whoever hears it finds the session gone. False: a send failed and
 /// the pump stopped there (the caller detaches the session).
 async fn pump(session: u32, mut output: mpsc::UnboundedReceiver<Vec<u8>>, mut events: broadcast::Receiver<(String, Value)>, detached: Arc<AtomicBool>, sessions: &Sessions, send: impl Fn(Value) -> bool) -> bool {
-    let forget = || sessions.lock().unwrap().remove(&session);
+    // Only this attachment's entry: after a reconnect a new one may reuse the number.
+    let forget = || {
+        let mut s = sessions.lock().unwrap();
+        if s.get(&session).is_some_and(|f| Arc::ptr_eq(f, &detached)) {
+            s.remove(&session);
+        }
+    };
     let mut reason = None;
     let note = |(name, p): (String, Value), reason: &mut Option<String>| {
         if name == "term-detached" && p["session"].as_u64() == Some(session.into()) {
@@ -157,20 +154,135 @@ async fn pump(session: u32, mut output: mpsc::UnboundedReceiver<Vec<u8>>, mut ev
     true
 }
 
-/// `dat remote devices --json` plus each device's key fingerprint.
-pub fn with_fingerprints(mut devices: Value) -> Value {
-    for d in devices.as_array_mut().into_iter().flatten() {
-        if let Some(key) = d["pubkey"].as_str().and_then(|k| B64.decode(k).ok()) {
-            d["fingerprint"] = dat_remote::noise::fingerprint(&key).into();
+#[cfg(not(target_os = "android"))]
+pub use local::LocalConn;
+
+/// The desktop's link: one dat-remote client over the local socket, made on the first call
+/// and again after it closes.
+#[cfg(not(target_os = "android"))]
+mod local {
+    use super::{TermConn, GONE};
+    use dat_remote::client::{Client, TermStream};
+    use serde_json::Value;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use tokio::sync::{broadcast, Mutex};
+
+    pub(super) const NOT_RUNNING: &str = "the remote server isn't running: run `dat remote serve --systemd`";
+
+    pub struct LocalConn {
+        sock: PathBuf,
+        pub(super) client: Mutex<Option<Arc<Client>>>,
+    }
+
+    impl LocalConn {
+        /// For `<root>/data/remote/local.sock`.
+        pub fn new(sock: PathBuf) -> LocalConn {
+            LocalConn { sock, client: Mutex::new(None) }
+        }
+
+        /// The live client, connecting if there is none or it closed.
+        pub(super) async fn connect(&self) -> Result<Arc<Client>, String> {
+            let mut c = self.client.lock().await;
+            if let Some(cl) = c.as_ref().filter(|cl| !cl.is_closed()) {
+                return Ok(cl.clone());
+            }
+            *c = None;
+            let cl = Arc::new(Client::connect_local(&self.sock).await.map_err(|_| NOT_RUNNING.to_string())?);
+            *c = Some(cl.clone());
+            Ok(cl)
+        }
+
+        /// The live client, if any; never connects.
+        async fn live(&self) -> Result<Arc<Client>, String> {
+            self.client.lock().await.as_ref().filter(|cl| !cl.is_closed()).cloned().ok_or_else(|| GONE.into())
         }
     }
-    devices
+
+    impl TermConn for LocalConn {
+        async fn call(&self, name: &str, args: Value) -> Result<Value, String> {
+            self.connect().await?.call(name, args).await
+        }
+
+        async fn attach(&self, id: &str, cols: u16, rows: u16) -> Result<TermStream, String> {
+            self.connect().await?.term_attach(id, cols, rows).await
+        }
+
+        async fn input(&self, session: u32, data: Vec<u8>) -> Result<(), String> {
+            self.live().await?.term_input(session, data)
+        }
+
+        async fn resize(&self, session: u32, cols: u16, rows: u16) -> Result<(), String> {
+            self.live().await?.term_resize(session, cols, rows).await
+        }
+
+        async fn detach(&self, session: u32) -> Result<(), String> {
+            self.live().await?.term_detach(session).await
+        }
+
+        async fn events(&self) -> Result<broadcast::Receiver<(String, Value)>, String> {
+            Ok(self.connect().await?.events())
+        }
+    }
 }
 
-#[cfg(test)]
+// The Tauri commands, the same on the desktop and the phone, so one Terminals.tsx serves both.
+// They map onto the protocol (dat_remote::TERM_COMMANDS) like this:
+// - term_roots, term_list, term_new, term_kill, term_resize and term_detach: the protocol call
+//   of that name with the same args;
+// - term_attach: takes a Channel and returns the bare session number; the protocol call
+//   answers {session} and its output arrives as Frame::Term;
+// - term_input and term_input_bytes: Frame::Term input, not calls;
+// - term_reset: Tauri only, it detaches this app's sessions with protocol term_detach calls.
+
+#[tauri::command]
+pub async fn term_roots(terms: State<'_, AppTerms>) -> Result<Value, String> { terms.call("term_roots", json!({})).await }
+
+#[tauri::command]
+pub async fn term_list(terms: State<'_, AppTerms>) -> Result<Value, String> { terms.call("term_list", json!({})).await }
+
+#[tauri::command]
+pub async fn term_new(terms: State<'_, AppTerms>, cwd: String, command: Option<String>, title: Option<String>) -> Result<Value, String> {
+    let mut args = json!({ "cwd": cwd });
+    if let Some(c) = command { args["command"] = c.into(); }
+    if let Some(t) = title { args["title"] = t.into(); }
+    terms.call("term_new", args).await
+}
+
+#[tauri::command]
+pub async fn term_kill(terms: State<'_, AppTerms>, id: String) -> Result<Value, String> { terms.call("term_kill", json!({ "id": id })).await }
+
+/// Output reaches `on_data` as `{"data": <base64>}`, then once `{"closed": <reason>}`.
+/// Shape ruling: the protocol's `term_attach` answers `{session}`; this command returns the bare
+/// session number, here and on the phone alike.
+#[tauri::command]
+pub async fn term_attach(terms: State<'_, AppTerms>, id: String, cols: u16, rows: u16, on_data: tauri::ipc::Channel<Value>) -> Result<u32, String> {
+    terms.attach(&id, cols, rows, move |v| on_data.send(v).is_ok()).await
+}
+
+/// Detach every session this app holds. Terminals.tsx calls it on mount, so a reloaded page
+/// doesn't leave the old page's attachments behind.
+#[tauri::command]
+pub async fn term_reset(terms: State<'_, AppTerms>) -> Result<(), String> { terms.reset().await }
+
+#[tauri::command]
+pub async fn term_input(terms: State<'_, AppTerms>, session: u32, data: String) -> Result<(), String> { terms.input(session, data.into_bytes()).await }
+
+/// Raw input bytes (xterm's onBinary), which aren't UTF-8 text.
+#[tauri::command]
+pub async fn term_input_bytes(terms: State<'_, AppTerms>, session: u32, bytes: Vec<u8>) -> Result<(), String> { terms.input(session, bytes).await }
+
+#[tauri::command]
+pub async fn term_resize(terms: State<'_, AppTerms>, session: u32, cols: u16, rows: u16) -> Result<(), String> { terms.resize(session, cols, rows).await }
+
+#[tauri::command]
+pub async fn term_detach(terms: State<'_, AppTerms>, session: u32) -> Result<(), String> { terms.detach(session).await }
+
+#[cfg(all(test, not(target_os = "android")))]
 mod tests {
     use super::*;
     use std::sync::Mutex as StdMutex;
+    use std::path::PathBuf;
     use std::time::Duration;
 
     fn recorder() -> (Arc<StdMutex<Vec<Value>>>, impl Fn(Value) -> bool + Send + 'static) {
@@ -185,10 +297,11 @@ mod tests {
         let (ev, events) = broadcast::channel(8);
         let (seen, send) = recorder();
         let sessions = Sessions::default();
-        sessions.lock().unwrap().insert(3, Arc::default());
+        let flag = Arc::new(AtomicBool::new(true));
+        sessions.lock().unwrap().insert(3, flag.clone());
         let pumping = tokio::spawn({
             let sessions = sessions.clone();
-            async move { pump(3, rx, events, Arc::new(AtomicBool::new(true)), &sessions, send).await }
+            async move { pump(3, rx, events, flag, &sessions, send).await }
         });
         tx.send(b"$ echo hi\r\n".to_vec()).unwrap();
         ev.send(("term-detached".into(), json!({"session": 9, "reason": "lagging"}))).unwrap();
@@ -217,12 +330,13 @@ mod tests {
         let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (_ev, events) = broadcast::channel(8);
         let sessions = Sessions::default();
-        sessions.lock().unwrap().insert(5, Arc::default());
+        let flag = Arc::new(AtomicBool::default());
+        sessions.lock().unwrap().insert(5, flag.clone());
         let seen_map = sessions.clone();
         let present = Arc::new(StdMutex::new(None));
         let p = present.clone();
         drop(tx);
-        pump(5, rx, events, Arc::default(), &sessions, move |v| {
+        pump(5, rx, events, flag, &sessions, move |v| {
             if v.get("closed").is_some() {
                 *p.lock().unwrap() = Some(seen_map.lock().unwrap().contains_key(&5));
             }
@@ -232,9 +346,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_old_pump_leaves_a_newer_session_of_the_same_number() {
+        let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (_ev, events) = broadcast::channel(8);
+        let sessions = Sessions::default();
+        // A restarted server numbered a new attachment like the old one.
+        let newer = Arc::new(AtomicBool::default());
+        sessions.lock().unwrap().insert(1, newer.clone());
+        drop(tx);
+        pump(1, rx, events, Arc::default(), &sessions, |_| true).await;
+        assert!(Arc::ptr_eq(&sessions.lock().unwrap()[&1], &newer));
+    }
+
+    #[tokio::test]
     async fn no_server_says_how_to_start_it() {
+        use local::NOT_RUNNING;
         let d = tempfile::tempdir().unwrap();
-        let t = Terms::new(d.path().join("local.sock"));
+        let t = Terms::new(LocalConn::new(d.path().join("local.sock")));
         assert_eq!(t.call("term_list", json!({})).await.unwrap_err(), NOT_RUNNING);
         assert_eq!(t.attach("dat-1", 80, 24, |_| true).await.unwrap_err(), NOT_RUNNING);
         // Session calls never connect: there is no session without a connection.
@@ -243,7 +371,7 @@ mod tests {
         assert_eq!(t.detach(1).await.unwrap_err(), GONE);
         // Nothing to reset, and no connection is made for it.
         t.reset().await.unwrap();
-        assert!(t.conn.lock().await.is_none());
+        assert!(t.conn.client.lock().await.is_none());
     }
 
     /// A tmux server on its own socket, stopped (and its socket file removed) on drop.
@@ -279,7 +407,7 @@ mod tests {
 
     /// A host with terminals on its own tmux socket and the local socket, plus a `Terms` on it.
     struct Live {
-        t: Terms,
+        t: AppTerms,
         cwd: tempfile::TempDir,
         _th: dat_api::testing::TestHost,
         _tmux: Tmux,
@@ -300,7 +428,7 @@ mod tests {
         let cfg = TermConfig { socket: tmux.0.clone(), roots: TermRoots::new([cwd.path().to_path_buf()]), max: 2 };
         let s = dat_remote::server::Server::bind(host, &[]).await.unwrap().terminals(cfg).local_socket(&sock).unwrap();
         tokio::spawn(s.run());
-        Some(Live { t: Terms::new(sock), cwd, _th: th, _tmux: tmux })
+        Some(Live { t: Terms::new(LocalConn::new(sock)), cwd, _th: th, _tmux: tmux })
     }
 
     impl Live {
@@ -389,22 +517,14 @@ mod tests {
         let host = Arc::new(dat_api::Host::with_bin(th.host.root.clone(), th.host.bin.clone()));
         let s = dat_remote::server::Server::bind(host, &[]).await.unwrap().local_socket(&sock).unwrap();
         tokio::spawn(s.run());
-        let t = Terms::new(sock);
+        let t = LocalConn::new(sock);
         assert_eq!(t.call("term_list", json!({})).await.unwrap_err(), "terminals are not enabled on this host");
-        let first = t.connect().await.unwrap().0;
-        assert!(Arc::ptr_eq(&first, &t.connect().await.unwrap().0));
+        let first = t.connect().await.unwrap();
+        assert!(Arc::ptr_eq(&first, &t.connect().await.unwrap()));
         first.close();
         first.closed().await;
-        let second = t.connect().await.unwrap().0;
+        let second = t.connect().await.unwrap();
         assert!(!Arc::ptr_eq(&first, &second));
         assert_eq!(t.call("term_roots", json!({})).await.unwrap_err(), "terminals are not enabled on this host");
-    }
-
-    #[test]
-    fn devices_get_their_fingerprints() {
-        let key = B64.encode([0xab; 32]);
-        let v = with_fingerprints(json!([{"name": "pixel", "pubkey": key}, {"name": "odd", "pubkey": "!"}]));
-        assert_eq!(v[0]["fingerprint"], dat_remote::noise::fingerprint(&[0xab; 32]));
-        assert!(v[1].get("fingerprint").is_none());
     }
 }

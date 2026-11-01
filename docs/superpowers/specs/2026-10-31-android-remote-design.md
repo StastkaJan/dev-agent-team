@@ -166,7 +166,8 @@ fields. Handshake, frames and auth stay the same, and the relay only sees cipher
   - `term_attach {id, cols, rows}`: the server spawns `tmux -L dat attach -t <id>` in a PTY
     of that size and streams the PTY output as terminal data frames. There is one PTY per
     attachment.
-  - `term_resize {id, cols, rows}`, `term_detach {id}` and `term_kill {id}`.
+  - `term_resize {session, cols, rows}` and `term_detach {session}` act on an attachment;
+    `term_kill {id}` ends the tmux session.
   - Input arrives as terminal data frames and is written to that attachment's PTY.
 - Limits: `max_terminals` sessions in total. Output is read in chunks of at most 32 KiB per
   frame. Output applies backpressure: when 64 chunks are unsent, the server stops reading that

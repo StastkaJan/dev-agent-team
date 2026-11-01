@@ -1555,3 +1555,40 @@ async fn a_connection_holds_at_most_twice_max_attachments() {
     cl.term_detach(a.session).await.unwrap();
     cl.term_attach(&id, 80, 24).await.unwrap();
 }
+
+#[tokio::test]
+async fn a_dropped_stream_is_detached_by_the_client() {
+    need_tmux!();
+    let t = TestHost::new();
+    let g = TmuxGuard::new();
+    let root = tempfile::tempdir().unwrap();
+    let sock = remote_dir(&t.host.root).join("local.sock");
+    let s = Server::bind(local_host(&t), &[])
+        .await
+        .unwrap()
+        .terminals(g.cfg(root.path(), 8))
+        .local_socket(&sock)
+        .unwrap();
+    tokio::spawn(s.run());
+    let cl = Client::connect_local(&sock).await.unwrap();
+    let id = new_term(&cl, root.path()).await;
+    let st = cl.term_attach(&id, 80, 24).await.unwrap();
+    list_until(&cl, |l| l[0]["attached"] == 1).await;
+    let session = st.session;
+    // Nobody reads the output any more, and nobody calls term_detach.
+    drop(st);
+    cl.term_input(session, b"echo more\n".to_vec()).unwrap();
+    let end = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let l = cl.call("term_list", json!(null)).await.unwrap();
+        if l[0]["attached"] == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < end,
+            "still attached after 2 s: {l}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(cl.term_input(session, b"x".to_vec()).unwrap_err(), "disconnected");
+}

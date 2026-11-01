@@ -534,7 +534,7 @@ remote:
 needs `--addr` with the IP the phone really uses. The pairing code holds a one-time secret:
 don't paste it anywhere you don't trust.
 
-A paired phone will get a shell on this machine (terminals arrive with the next release).
+A paired phone gets a shell on this machine.
 Treat a phone like an SSH key: if one is lost, run `dat remote devices rm <name>` at once.
 
 Terminals survive `systemctl --user restart dat-remote`: the unit stops only the server, not
