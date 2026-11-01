@@ -17,7 +17,6 @@ case "$mode" in
 esac
 
 . scripts/android-env.sh
-need_jdk
 
 if [ "$mode" = release ]; then
   keystore="$HOME/.config/dat/android/release.jks"
@@ -29,7 +28,8 @@ losing it means the app can't be updated in place):
   mkdir -p "$(dirname "$keystore")" && chmod 700 "$(dirname "$keystore")"
   keytool -genkeypair -v -keystore "$keystore" -alias dat -keyalg RSA -keysize 4096 -validity 10000
 
-then export DAT_ANDROID_KEYSTORE_PASSWORD and run this again.
+When keytool asks for the key password, press Enter to reuse the store password (the build
+uses one password for both). Then export DAT_ANDROID_KEYSTORE_PASSWORD and run this again.
 EOF
     exit 1
   fi
@@ -40,6 +40,7 @@ EOF
   # Read by gen/android/app/build.gradle.kts.
   export DAT_ANDROID_KEYSTORE="$keystore"
 fi
+need_jdk
 
 flags=(--apk --target aarch64)
 [ "$mode" = debug ] && flags=(--debug "${flags[@]}")
