@@ -83,6 +83,15 @@ impl Keypair {
             let linked = written.and_then(|_| match std::fs::hard_link(&tmp, path) {
                 Ok(()) => Ok(()),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+                // Android's SELinux policy denies apps `link`. An app is the only writer
+                // of its own data dir, so a rename that skips an existing key suffices.
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    if path.exists() {
+                        Ok(())
+                    } else {
+                        std::fs::rename(&tmp, path).map_err(Into::into)
+                    }
+                }
                 Err(e) => Err(e.into()),
             });
             let _ = std::fs::remove_file(&tmp);
