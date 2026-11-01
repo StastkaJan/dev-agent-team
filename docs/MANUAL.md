@@ -537,6 +537,9 @@ don't paste it anywhere you don't trust.
 A paired phone will get a shell on this machine (terminals arrive with the next release).
 Treat a phone like an SSH key: if one is lost, run `dat remote devices rm <name>` at once.
 
+Terminals survive `systemctl --user restart dat-remote`: the unit stops only the server, not
+the tmux sessions it started.
+
 ## 10. Troubleshooting
 
 | Symptom | Fix |

@@ -67,10 +67,12 @@ pub async fn serve(root: &Path, p: &crate::profile::Profile) -> Result<()> {
 }
 
 /// Waits for the network at boot (the listen address may not exist yet) and keeps retrying.
+/// `KillMode=process`: a stop or restart ends serve only, so the tmux server it forked (and
+/// every host terminal) lives on; the attach clients end with serve's pty masters.
 pub fn systemd_unit(dat: &str, root: &str) -> String {
     format!(
         "[Unit]\nDescription=dat remote server for {root}\nAfter=network-online.target\nWants=network-online.target\nStartLimitIntervalSec=0\n\n\
-         [Service]\nExecStart={dat} --root {root} remote serve\nRestart=on-failure\nRestartSec=5\n\n\
+         [Service]\nExecStart={dat} --root {root} remote serve\nRestart=on-failure\nRestartSec=5\nKillMode=process\n\n\
          [Install]\nWantedBy=default.target\n"
     )
 }
@@ -208,7 +210,10 @@ mod tests {
         for l in ["After=network-online.target\n", "Wants=network-online.target\n", "StartLimitIntervalSec=0\n"] {
             assert!(unit.contains(l), "{l} in [Unit]: {u}");
         }
-        assert!(u.split("[Service]").nth(1).unwrap().contains("RestartSec=5\n"), "{u}");
+        let service = u.split("[Service]").nth(1).unwrap();
+        assert!(service.contains("RestartSec=5\n"), "{u}");
+        // A stop or restart kills serve only: the tmux server it forked keeps the sessions.
+        assert!(service.split("[Install]").next().unwrap().contains("KillMode=process\n"), "{u}");
     }
 
     #[test]
