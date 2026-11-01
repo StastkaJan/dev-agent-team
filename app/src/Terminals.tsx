@@ -24,6 +24,9 @@ export default function Terminals({ compact }: { compact?: boolean }) {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
+  // A reloaded page leaves the old page's attachments behind: detach them before attaching.
+  const [reset, setReset] = useState(false);
+  useEffect(() => { invoke("term_reset").catch(() => {}).finally(() => setReset(true)); }, []);
 
   const refresh = useCallback(async () => {
     try {
@@ -61,7 +64,7 @@ export default function Terminals({ compact }: { compact?: boolean }) {
     {actionError && <div role="alert" className="error">{actionError} <button onClick={() => setActionError(null)}>Dismiss</button></div>}
     {list && (creating || empty)
       ? <NewTerminal onOpened={opened} onCancel={empty ? undefined : () => setCreating(false)} />
-      : active && <TermView key={active} id={active} compact={compact} onClosed={refresh} />}
+      : active && reset && <TermView key={active} id={active} compact={compact} onClosed={refresh} />}
   </div>;
 }
 

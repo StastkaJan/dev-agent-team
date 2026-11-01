@@ -194,8 +194,13 @@ async fn term_kill(terms: State<'_, Terms>, id: String) -> Result<Value, String>
 /// session number, here and on the phone alike.
 #[tauri::command]
 async fn term_attach(terms: State<'_, Terms>, id: String, cols: u16, rows: u16, on_data: tauri::ipc::Channel<Value>) -> Result<u32, String> {
-    terms.attach(&id, cols, rows, move |v| { let _ = on_data.send(v); }).await
+    terms.attach(&id, cols, rows, move |v| on_data.send(v).is_ok()).await
 }
+
+/// Detach every session this app attached on its current connection. Terminals.tsx calls it
+/// on mount, so a reloaded page doesn't leave the old page's attachments behind.
+#[tauri::command]
+async fn term_reset(terms: State<'_, Terms>) -> Result<(), String> { terms.reset().await }
 
 #[tauri::command]
 async fn term_input(terms: State<'_, Terms>, session: u32, data: String) -> Result<(), String> { terms.input(session, data.into_bytes()).await }
@@ -258,7 +263,7 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
-        .invoke_handler(tauri::generate_handler![inbox, answer, issues, creds, issue_detail, refresh_creds, open_url, tickets, start_ticket, start_chat, stop_action, job, review, submit_review, findings, ticket, log_ui_error, review_requests, start_review, packages, app_packages, chat, chat_stop, chat_providers, settings, settings_action, worker_status, worker_check, worker_setup, open_config, cached, usage, usage_actions, usage_series, quota_series, term_roots, term_list, term_new, term_kill, term_attach, term_input, term_input_bytes, term_resize, term_detach, remote_devices, remote_pair, remote_revoke])
+        .invoke_handler(tauri::generate_handler![inbox, answer, issues, creds, issue_detail, refresh_creds, open_url, tickets, start_ticket, start_chat, stop_action, job, review, submit_review, findings, ticket, log_ui_error, review_requests, start_review, packages, app_packages, chat, chat_stop, chat_providers, settings, settings_action, worker_status, worker_check, worker_setup, open_config, cached, usage, usage_actions, usage_series, quota_series, term_roots, term_list, term_new, term_kill, term_attach, term_input, term_input_bytes, term_resize, term_detach, term_reset, remote_devices, remote_pair, remote_revoke])
         .setup(|app| {
             // Only the release build (pages embedded) may start at login; enabling
             // rewrites the entry to this binary. Dev builds need the vite server.
