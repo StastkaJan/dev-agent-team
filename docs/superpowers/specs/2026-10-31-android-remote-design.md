@@ -155,8 +155,9 @@ phone and the host. It serves plain WS; TLS comes from a reverse proxy (see `doc
   fields (the room, never the secret); old codes still decode. Every paired or revoked
   phone knows the room, so the room alone must not give control: only the secret does.
 - **Endpoints:**
-  - `GET /v1/host` with the header `X-Dat-Relay-Secret: <secret>`: the host's control socket. One per room. A newer one replaces
-    the older, which is closed with 4409 `replaced`.
+  - `GET /v1/host` with the header `X-Dat-Relay-Secret: <secret>`: the host's control
+    socket. One per room. A newer one replaces the older, which is closed with 4409
+    `replaced`.
   - `GET /v1/phone/<room>`: a phone. The relay picks a random connection ID (16 bytes,
     base64url) and sends `{"incoming":"<id>"}` as a text frame on the control socket. What the
     phone sends meanwhile (a few small messages) is held and passed to the host first. It
@@ -177,8 +178,8 @@ phone and the host. It serves plain WS; TLS comes from a reverse proxy (see `doc
   sockets per client IP, messages and frames at most `MAX_NOISE + 1` bytes. The relay logs
   one line per room event to stderr, with a 6-character room prefix, and never a payload.
   A client counts as its IPv4 address, or its /64 for IPv6.
-- **Close codes:** 4400 missing or bad secret header, or bad room (a room given as the secret too), 4404 offline or unknown, 4408 timeout or idle,
-  4409 replaced, 4429 busy.
+- **Close codes:** 4400 missing or bad secret header, or bad room (a room given as the
+  secret too), 4404 offline or unknown, 4408 timeout or idle, 4409 replaced, 4429 busy.
 
 ## 5. Terminals
 

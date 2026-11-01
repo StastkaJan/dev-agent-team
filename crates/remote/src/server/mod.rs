@@ -45,6 +45,8 @@ const RELAY_BACKOFF_FIRST: Duration = Duration::from_secs(1);
 const RELAY_BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// The relay's close code for a control socket another host (same secret) took over.
 const RELAY_REPLACED: u16 = 4409;
+/// The relay's close code for a missing or malformed host secret.
+const RELAY_BAD_ROOM: u16 = 4400;
 /// Calls one device may have running; past this further calls are answered "busy".
 const MAX_INFLIGHT: usize = 32;
 /// "refused" log lines per window; the rest are counted.
@@ -296,9 +298,9 @@ impl Server {
             tokio::select! {
                 Some(a) = conn_rx.recv() => match a {
                     Arrival::Tcp(stream, peer, gate) => { conns.spawn(connection(ctx.clone(), stream, peer, gate)); }
-                    Arrival::Relay(id, gate) => {
+                    Arrival::Relay(id, gate, deadline) => {
                         if let Some(r) = &relay {
-                            conns.spawn(relayed(ctx.clone(), r.clone(), id, gate));
+                            conns.spawn(relayed(ctx.clone(), r.clone(), id, gate, deadline));
                         }
                     }
                 },
@@ -355,7 +357,7 @@ impl Origin {
 enum Arrival {
     Tcp(TcpStream, SocketAddr, Gate),
     /// A phone the relay announced; its data socket is still to be dialed.
-    Relay(String, Gate),
+    Relay(String, Gate, tokio::time::Instant),
 }
 
 /// A slot for one unauthenticated handshake; freed when dropped.
@@ -611,13 +613,23 @@ impl RelayState {
 enum ControlEnd {
     /// Another host with this secret took the room over (4409).
     Replaced,
-    /// After the relay registered the room, or before; and why.
-    Lost { live: bool, why: String },
+    /// The relay refused the secret (4400): a configuration error.
+    BadSecret,
+    /// `registered`: the relay pinged, so it took the room. `stable`: and the session lasted
+    /// at least one keepalive period.
+    Ended {
+        registered: bool,
+        stable: bool,
+        why: String,
+    },
 }
 
-/// Keep the relay control socket up, reconnecting with backoff (1 s → 30 s; reset once a
-/// session was live, the slowest pace after being replaced), and hand every phone the relay
-/// announces to `run`. Never logs the secret: it travels only in the request header.
+/// Keep the relay control socket up, reconnecting with backoff (1 s → 30 s), and hand every
+/// phone the relay announces to `run`. The backoff resets only after a stable session (the
+/// relay registered the room and it lasted a keepalive period); a relay that refuses the
+/// socket, or drops it at once, is retried ever more slowly, and a refused secret or a
+/// takeover by another host at the slowest pace. Never logs the secret: it travels only in
+/// the request header.
 async fn relay_loop(ctx: Arc<Ctx>, relay: Arc<Relay>, tx: mpsc::Sender<Arrival>) {
     let mut state = RelayState::default();
     let mut pause = RELAY_BACKOFF_FIRST;
@@ -628,9 +640,22 @@ async fn relay_loop(ctx: Arc<Ctx>, relay: Arc<Relay>, tx: mpsc::Sender<Arrival>)
                     state.say(&ctx.dir, "relay: another host took this room over".into());
                     pause = RELAY_BACKOFF_MAX;
                 }
-                ControlEnd::Lost { live, why } => {
-                    if live {
+                ControlEnd::BadSecret => {
+                    state.say(
+                        &ctx.dir,
+                        "relay refused the host secret: run dat remote relay init again?".into(),
+                    );
+                    pause = RELAY_BACKOFF_MAX;
+                }
+                ControlEnd::Ended {
+                    registered,
+                    stable,
+                    why,
+                } => {
+                    if stable {
                         pause = RELAY_BACKOFF_FIRST;
+                    }
+                    if registered {
                         state.say(&ctx.dir, format!("relay lost: {why}"));
                     } else {
                         state.say(&ctx.dir, format!("relay refused: {why}"));
@@ -668,53 +693,58 @@ where
 {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
-    let mut live = false;
+    let started = Instant::now();
+    let mut registered = false;
     let mut heard = Instant::now();
     let mut tick = ticker(ctx.tuning.ping_every);
     tick.tick().await;
-    let lost = |live, why: &str| ControlEnd::Lost {
-        live,
-        why: why.to_string(),
+    let ended = |registered: bool, why: String| ControlEnd::Ended {
+        registered,
+        stable: registered && started.elapsed() >= ctx.tuning.ping_every,
+        why,
     };
     loop {
         tokio::select! {
             m = ws.next() => {
                 let m = match m {
                     Some(Ok(m)) => m,
-                    Some(Err(e)) => return ControlEnd::Lost { live, why: format!("{:#}", anyhow::Error::from(e)) },
-                    None => return lost(live, "connection closed"),
+                    Some(Err(e)) => return ended(registered, format!("{:#}", anyhow::Error::from(e))),
+                    None => return ended(registered, "connection closed".into()),
                 };
                 heard = Instant::now();
-                if !live {
-                    // The relay pings right after registering the room.
-                    live = true;
-                    state.say(&ctx.dir, "relay connected".into());
-                }
                 match m {
-                    Message::Ping(_) | Message::Pong(_) => {}
+                    Message::Ping(_) => {
+                        if !registered {
+                            // The relay pings right after registering the room.
+                            registered = true;
+                            state.say(&ctx.dir, "relay connected".into());
+                        }
+                    }
+                    Message::Pong(_) => {}
                     Message::Text(t) => match relay_id(t.as_str()) {
                         Some(id) => offer(ctx, tx, id),
-                        None => return lost(live, "unexpected control message"),
+                        None => return ended(registered, "unexpected control message".into()),
                     },
                     Message::Close(f) => {
                         return match f {
                             Some(f) if u16::from(f.code) == RELAY_REPLACED => ControlEnd::Replaced,
-                            Some(f) => ControlEnd::Lost { live, why: format!("closed {} {}", u16::from(f.code), f.reason) },
-                            None => lost(live, "closed"),
+                            Some(f) if u16::from(f.code) == RELAY_BAD_ROOM => ControlEnd::BadSecret,
+                            Some(f) => ended(registered, format!("{} {}", u16::from(f.code), f.reason)),
+                            None => ended(registered, "closed".into()),
                         }
                     }
                     Message::Binary(_) | Message::Frame(_) => {
-                        return lost(live, "unexpected control message")
+                        return ended(registered, "unexpected control message".into())
                     }
                 }
             }
             _ = tick.tick() => {
                 if heard.elapsed() >= ctx.tuning.idle_after {
-                    return lost(live, "relay silent");
+                    return ended(registered, "relay silent".into());
                 }
                 let ping = tokio::time::timeout(ctx.tuning.write_timeout, ws.send(Message::Ping(Default::default())));
                 if !matches!(ping.await, Ok(Ok(()))) {
-                    return lost(live, "relay stopped reading");
+                    return ended(registered, "relay stopped reading".into());
                 }
             }
         }
@@ -728,7 +758,9 @@ fn offer(ctx: &Ctx, tx: &mpsc::Sender<Arrival>, id: String) {
     };
     // Every queued arrival holds a gate, and there are no more gates than queue slots, so
     // this only fails while the server is going away.
-    if tx.try_send(Arrival::Relay(id, gate)).is_err() {
+    // As for a direct connection, one HANDSHAKE_TIMEOUT covers the dial and the handshake.
+    let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+    if tx.try_send(Arrival::Relay(id, gate, deadline)).is_err() {
         ctx.refused(Some("refused relay phone: server busy".into()));
     }
 }
@@ -848,13 +880,20 @@ async fn connection(ctx: Arc<Ctx>, stream: TcpStream, peer: SocketAddr, gate: Ga
     ctx.refused(Some(format!("refused {peer}: {e:#}")));
 }
 
-/// A phone the relay announced: dial its data socket, then `serve_ws`.
-async fn relayed(ctx: Arc<Ctx>, relay: Arc<Relay>, id: String, gate: Gate) {
-    match relay.dial(&format!("/v1/host/{id}")).await {
-        Ok(ws) => {
-            let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
-            serve_ws(ctx, WsLink::new(ws), "relay phone".into(), gate, deadline).await
-        }
+/// A phone the relay announced: dial its data socket, then `serve_ws`. `deadline` (set when
+/// the phone was offered) covers both, as HANDSHAKE_TIMEOUT covers upgrade and handshake.
+async fn relayed(
+    ctx: Arc<Ctx>,
+    relay: Arc<Relay>,
+    id: String,
+    gate: Gate,
+    deadline: tokio::time::Instant,
+) {
+    let dialed = tokio::time::timeout_at(deadline, relay.dial(&format!("/v1/host/{id}")))
+        .await
+        .unwrap_or_else(|_| Err(anyhow!("timed out")));
+    match dialed {
+        Ok(ws) => serve_ws(ctx, WsLink::new(ws), "relay phone".into(), gate, deadline).await,
         Err(e) => {
             drop(gate);
             ctx.refused(Some(format!("refused relay phone: dial: {e:#}")));
