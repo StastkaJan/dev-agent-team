@@ -18,10 +18,12 @@ if ! rustup target list --installed 2>/dev/null | grep -qx aarch64-linux-android
   echo "android: the Rust target aarch64-linux-android is missing (rustup target add aarch64-linux-android)" >&2
   exit 1
 fi
-# ring's build script compiles C for the target.
+# ring's build script compiles C for the target (x86_64: emulator builds).
 export PATH="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
 export CC_aarch64_linux_android=aarch64-linux-android24-clang
 export AR_aarch64_linux_android=llvm-ar
+export CC_x86_64_linux_android=x86_64-linux-android24-clang
+export AR_x86_64_linux_android=llvm-ar
 
 # Gradle needs a full JDK 21+ (with javac): JAVA_HOME if set, else the system JDK behind
 # `java`, else /usr/lib/jvm, else ~/.jdks. Fedora's java-21-openjdk is only a runtime: install

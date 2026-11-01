@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Builds the Android APK (arm64) and prints its path.
+# Builds the Android APK and prints its path.
 #   scripts/android-build.sh [debug|release|unsigned] [extra `tauri android build` args…]
+# Builds arm64 only; DAT_ANDROID_TARGETS="aarch64 x86_64" also builds for the x86_64 emulator.
 # debug (the default) is debug-signed. release signs with $DAT_ANDROID_KEYSTORE, else
 # ~/.config/dat/android/release.jks; the password comes from DAT_ANDROID_KEYSTORE_PASSWORD.
 # unsigned is a release build left for apksigner (CI signs in a separate step, so the build
@@ -46,7 +47,15 @@ EOF
 fi
 need_jdk
 
-flags=(--apk --target aarch64)
+# DAT_ANDROID_TARGETS="aarch64 x86_64" adds the emulator's ABI (one APK holds both).
+read -ra targets <<<"${DAT_ANDROID_TARGETS:-aarch64}"
+for t in "${targets[@]}"; do
+  if ! rustup target list --installed 2>/dev/null | grep -qx "$t-linux-android"; then
+    echo "android-build: the Rust target $t-linux-android is missing (rustup target add $t-linux-android)" >&2
+    exit 1
+  fi
+done
+flags=(--apk --target "${targets[@]}")
 if [ "$mode" = debug ]; then
   flags=(--debug "${flags[@]}")
   # Drop DWARF but keep symbols (panic backtraces still name functions): ~300 MB → ~35 MB.

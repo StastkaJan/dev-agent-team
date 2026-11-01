@@ -646,6 +646,16 @@ scripts/android-build.sh release    # signed with ~/.config/dat/android/release.
 adb install -r <the printed APK path>
 ```
 
+The APK is arm64 only. For the x86_64 emulator, build both ABIs into one APK
+(`rustup target add x86_64-linux-android` first):
+
+```
+DAT_ANDROID_TARGETS="aarch64 x86_64" scripts/android-build.sh debug   # ~69 MB
+```
+
+The emulator reaches the computer's LAN address, so pair it with a code from `dat remote pair`
+pasted into the app (`adb shell input text '<code>'`).
+
 Releases are signed in CI from the repo secrets `ANDROID_KEYSTORE_B64` (the keystore,
 `base64 -w0 release.jks`) and `ANDROID_KEYSTORE_PASSWORD` (store and key password), plus
 `ANDROID_KEY_ALIAS` if the key's alias isn't `dat`. The build itself never sees them: CI builds
