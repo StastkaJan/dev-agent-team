@@ -39,6 +39,8 @@ android {
     }
     buildTypes {
         getByName("debug") {
+            // Only `tauri android dev` needs cleartext (its http dev server); see the manifest.
+            manifestPlaceholders["usesCleartextTraffic"] = "true"
             isDebuggable = true
             isJniDebuggable = true
             isMinifyEnabled = false
@@ -50,6 +52,7 @@ android {
             }
         }
         getByName("release") {
+            manifestPlaceholders["usesCleartextTraffic"] = "false"
             if (releaseStore != null) {
                 signingConfig = signingConfigs.getByName("release")
             }

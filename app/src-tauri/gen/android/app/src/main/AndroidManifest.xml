@@ -8,14 +8,12 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" tools:node="remove" />
     <uses-permission android:name="android.permission.VIBRATE" tools:node="remove" />
 
-    <!-- AndroidTV support -->
-    <uses-feature android:name="android.software.leanback" android:required="false" />
-
-    <!-- Cleartext is on in every build: the host link is a plain ws:// WebSocket, and the
-         Noise protocol encrypts and authenticates everything above that transport. -->
     <!-- No backup and no device transfer: phone.key is this paired device's identity, so a copy
          would be a second paired phone with shell access to the host. fullBackupContent covers
-         API <= 30, dataExtractionRules API 31+. -->
+         API <= 30, dataExtractionRules API 31+.
+         usesCleartextTraffic is "true" only in debug (build.gradle.kts), for `tauri android dev`'s
+         http dev server. The host link doesn't depend on it: Rust's own sockets don't go through
+         Android's cleartext policy. -->
     <application
         android:allowBackup="false"
         android:fullBackupContent="false"
@@ -23,7 +21,7 @@
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:theme="@style/Theme.dat_app"
-        android:usesCleartextTraffic="true">
+        android:usesCleartextTraffic="${usesCleartextTraffic}">
         <activity
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode"
             android:launchMode="singleTask"
@@ -33,19 +31,7 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
-                <!-- AndroidTV support -->
-                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
         </activity>
-
-        <provider
-          android:name="androidx.core.content.FileProvider"
-          android:authorities="${applicationId}.fileprovider"
-          android:exported="false"
-          android:grantUriPermissions="true">
-          <meta-data
-            android:name="android.support.FILE_PROVIDER_PATHS"
-            android:resource="@xml/file_paths" />
-        </provider>
     </application>
 </manifest>
