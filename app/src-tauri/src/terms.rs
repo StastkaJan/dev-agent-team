@@ -81,7 +81,7 @@ impl Terms {
 
     pub async fn resize(&self, session: u32, cols: u16, rows: u16) -> Result<(), String> {
         let (cl, _) = self.live(session).await?;
-        cl.call("term_resize", json!({ "session": session, "cols": cols, "rows": rows })).await.map(|_| ())
+        cl.term_resize(session, cols, rows).await
     }
 
     /// The stream ends at once; its pump closes with "detached".

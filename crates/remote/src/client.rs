@@ -60,6 +60,9 @@ enum Reply {
 }
 /// None once the connection is gone.
 type Pending = Arc<Mutex<Option<HashMap<u64, Reply>>>>;
+/// Output streams by session; dropping a sender ends its stream. Shared with `Client`, so it
+/// only ever names sessions of its own connection; emptied when the connection goes.
+type Streams = Arc<Mutex<HashMap<u32, mpsc::UnboundedSender<Vec<u8>>>>>;
 
 /// One attachment's output; it ends on `term-detached` or when the connection goes.
 pub struct TermStream {
@@ -75,6 +78,7 @@ pub struct Client {
     call_timeout: Duration,
     next: Arc<AtomicU64>,
     pending: Pending,
+    streams: Streams,
     events: broadcast::Sender<(String, Value)>,
     closed: watch::Receiver<bool>,
 }
@@ -106,11 +110,13 @@ impl Client {
         let (events, _) = broadcast::channel(64);
         let (closed_tx, closed) = watch::channel(false);
         let next = Arc::new(AtomicU64::new(1));
+        let streams = Streams::default();
         tokio::spawn(run(
             io,
             rx,
             next.clone(),
             pending.clone(),
+            streams.clone(),
             events.clone(),
             closed_tx,
             opts.idle,
@@ -120,6 +126,7 @@ impl Client {
             call_timeout: opts.call_timeout,
             next,
             pending,
+            streams,
             events,
             closed,
         }
@@ -142,16 +149,35 @@ impl Client {
     /// Detach a session: its output stream ends now (the connection task drops it as the call
     /// goes out; the host sends no `term-detached` for this), then the host drops the attachment.
     pub async fn term_detach(&self, session: u32) -> Result<(), String> {
+        self.holds(session)?;
         self.call("term_detach", serde_json::json!({ "session": session }))
             .await
             .map(|_| ())
     }
 
-    /// Keystrokes for an attached session; sessions the host doesn't know are ignored there.
+    /// Resize an attached session.
+    pub async fn term_resize(&self, session: u32, cols: u16, rows: u16) -> Result<(), String> {
+        self.holds(session)?;
+        let args = serde_json::json!({ "session": session, "cols": cols, "rows": rows });
+        self.call("term_resize", args).await.map(|_| ())
+    }
+
+    /// Keystrokes for an attached session.
     pub fn term_input(&self, session: u32, data: Vec<u8>) -> Result<(), String> {
+        self.holds(session)?;
         self.tx
             .send(Out::Term(session, data))
             .map_err(|_| GONE.to_string())
+    }
+
+    /// The session calls name only this connection's live streams: a number from an earlier
+    /// connection is "disconnected", never sent where it might mean another attachment.
+    fn holds(&self, session: u32) -> Result<(), String> {
+        if self.streams.lock().expect("streams lock").contains_key(&session) {
+            Ok(())
+        } else {
+            Err(GONE.into())
+        }
     }
 
     async fn request<T>(
@@ -225,17 +251,14 @@ async fn run<F: FrameIo>(
     mut rx: mpsc::UnboundedReceiver<Out>,
     next: Arc<AtomicU64>,
     pending: Pending,
+    streams: Streams,
     events: broadcast::Sender<(String, Value)>,
     closed: watch::Sender<bool>,
     idle: Duration,
 ) {
-    // Output streams by session; dropping a sender ends its stream.
-    let mut terms: HashMap<u32, mpsc::UnboundedSender<Vec<u8>>> = HashMap::new();
+    let terms = || streams.lock().expect("streams lock");
     // Some(session): an attachment nobody waits for any more, to be detached again.
-    let answer = |terms: &mut HashMap<u32, mpsc::UnboundedSender<Vec<u8>>>,
-                  id: u64,
-                  r: Result<Value, String>|
-     -> Option<u32> {
+    let answer = |id: u64, r: Result<Value, String>| -> Option<u32> {
         let reply = pending
             .lock()
             .expect("pending lock")
@@ -250,13 +273,13 @@ async fn run<F: FrameIo>(
                 let r = r.and_then(|v| session_of(&v));
                 let r = r.map(|session| {
                     let (tx, output) = mpsc::unbounded_channel();
-                    terms.insert(session, tx);
+                    terms().insert(session, tx);
                     TermStream { session, output }
                 });
                 // The caller dropped its future before the answer came.
                 match reply.send(r) {
                     Err(Ok(gone)) => {
-                        terms.remove(&gone.session);
+                        terms().remove(&gone.session);
                         Some(gone.session)
                     }
                     _ => None,
@@ -289,7 +312,7 @@ async fn run<F: FrameIo>(
             f = secure.recv() => match f {
                 Ok(Some(Frame::Json(v))) => match serde_json::from_value::<Msg>(v) {
                     Ok(Msg::Ok { id, ok }) => {
-                        if let Some(session) = answer(&mut terms, id, Ok(ok)) {
+                        if let Some(session) = answer(id, Ok(ok)) {
                             // A fresh id with no pending entry: its answer is ignored.
                             let detach = Msg::Call {
                                 id: next.fetch_add(1, Ordering::Relaxed),
@@ -303,7 +326,7 @@ async fn run<F: FrameIo>(
                         }
                     }
                     Ok(Msg::Err { id, err }) => {
-                        answer(&mut terms, id, Err(err));
+                        answer(id, Err(err));
                     }
                     Ok(Msg::Event { event, payload }) => {
                         let detached = (event == "term-detached")
@@ -312,7 +335,7 @@ async fn run<F: FrameIo>(
                         // The event is out before the stream ends: whoever sees the end finds it.
                         let _ = events.send((event, payload));
                         if let Some(n) = detached {
-                            terms.remove(&(n as u32));
+                            terms().remove(&(n as u32));
                         }
                     }
                     // Unknown messages from a newer host are skipped.
@@ -320,8 +343,9 @@ async fn run<F: FrameIo>(
                 },
                 Ok(Some(Frame::Term { session, data })) => {
                     // A stream nobody reads any more is closed.
-                    if terms.get(&session).is_some_and(|t| t.send(data).is_err()) {
-                        terms.remove(&session);
+                    let mut t = terms();
+                    if t.get(&session).is_some_and(|t| t.send(data).is_err()) {
+                        t.remove(&session);
                     }
                 }
                 Ok(None) | Err(_) => break,
@@ -332,7 +356,7 @@ async fn run<F: FrameIo>(
                     if let Msg::Call { call, args, .. } = &m {
                         if call == "term_detach" {
                             if let Some(n) = args.get("session").and_then(Value::as_u64) {
-                                terms.remove(&(n as u32));
+                                terms().remove(&(n as u32));
                             }
                         }
                     }
@@ -358,8 +382,10 @@ async fn run<F: FrameIo>(
             },
         }
     }
-    // Dropping the senders fails every waiting call with "disconnected".
+    // Dropping the senders fails every waiting call with "disconnected" and ends every stream.
     drop(pending.lock().expect("pending lock").take());
+    let all = std::mem::take(&mut *terms());
+    drop(all);
     let _ = closed.send(true);
 }
 
@@ -456,5 +482,19 @@ mod tests {
         assert_eq!(ended.expect("the stream ends on detach"), None);
         answer(&mut host, id, Value::Null).await;
         detaching.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn sessions_the_client_does_not_hold_are_refused() {
+        let (a, b) = pipe();
+        let cl = Client::start(Plain::new(a), ClientOptions::default());
+        let gone = |e: Result<(), String>| assert_eq!(e.unwrap_err(), GONE);
+        gone(cl.term_input(7, b"x".to_vec()));
+        gone(cl.term_resize(7, 80, 24).await);
+        gone(cl.term_detach(7).await);
+        // Nothing went out for them.
+        let mut host = Plain::new(b);
+        cl.close();
+        assert!(matches!(host.recv().await, Ok(None) | Err(_)));
     }
 }

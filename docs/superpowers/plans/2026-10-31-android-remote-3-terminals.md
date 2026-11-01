@@ -39,7 +39,7 @@
   | `term_list` | none | `[{id, title, cwd, created, attached}]` |
   | `term_new` | `{cwd, command?, title?}` | `{id}` |
   | `term_kill` | `{id}` | null |
-  | `term_attach` | `{id, cols, rows}` | `{session}` (u32, unique per connection) |
+  | `term_attach` | `{id, cols, rows}` | `{session}` (u32, unique per server run) |
   | `term_resize` | `{session, cols, rows}` | null |
   | `term_detach` | `{session}` | null |
 
@@ -203,7 +203,7 @@ Changes:
   - `pub fn allowed(call: &str) -> bool` (`REMOTE_COMMANDS` or `TERM_COMMANDS`).
 - `Server::terminals(cfg: TermConfig) -> Server`.
 - **The device loop:**
-  - It keeps `attachments: HashMap<u32, Attachment>`, a `next_session` counter, and one `UnboundedReceiver<TermOut>` as a new select arm (after `allowed`, before calls).
+  - It keeps `attachments: HashMap<u32, Attachment>`, the server-wide session counter, and one `UnboundedReceiver<TermOut>` as a new select arm (after `allowed`, before calls).
   - `TERM_COMMANDS` calls are handled inline or in `spawn_blocking`:
     - `term_roots`, `term_list`, `term_new` and `term_kill` go through `spawn_blocking`;
     - `term_attach` spawns an `Attachment` (blocking work in `spawn_blocking`) and stores it;
@@ -224,9 +224,13 @@ Changes:
     impl Client {
         pub async fn term_attach(&self, id: &str, cols: u16, rows: u16) -> Result<TermStream, String>;
         pub fn term_input(&self, session: u32, data: Vec<u8>) -> Result<(), String>;   // "disconnected"
+        pub async fn term_resize(&self, session: u32, cols: u16, rows: u16) -> Result<(), String>;
+        pub async fn term_detach(&self, session: u32) -> Result<(), String>;
     }
     ```
-- `Remote` forwards both to the current client. After a reconnect, the old streams end, and the UI reattaches when the status turns `Connected`.
+  - `term_input`, `term_resize` and `term_detach` refuse a session the client's own stream map doesn't hold, with `disconnected`.
+- `Remote` forwards them to the current client. After a reconnect, the old streams end, and the UI reattaches when the status turns `Connected`. An old session number is `disconnected` on the new client, so it never reaches the new connection.
+- Session numbers come from one server-wide counter, so they never repeat within a server run.
 
 **Loop rework (carry-overs from the Plan 2 final review):**
 - The server's `send` helper takes a `Frame`, not a `Msg`.

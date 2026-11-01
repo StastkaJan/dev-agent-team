@@ -96,10 +96,19 @@ impl Remote {
         }
     }
 
-    /// Input for a session of the current connection.
+    /// Input for a session of the current connection; a session of an earlier connection is
+    /// "disconnected" (the current client holds only its own).
     pub fn term_input(&self, session: u32, data: Vec<u8>) -> Result<(), String> {
         match self.client() {
             Some(c) => c.term_input(session, data),
+            None => Err("disconnected".into()),
+        }
+    }
+
+    /// Resize a session of the current connection.
+    pub async fn term_resize(&self, session: u32, cols: u16, rows: u16) -> Result<(), String> {
+        match self.client() {
+            Some(c) => c.term_resize(session, cols, rows).await,
             None => Err("disconnected".into()),
         }
     }

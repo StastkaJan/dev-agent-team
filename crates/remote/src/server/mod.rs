@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use term::{TermConfig, Terms};
@@ -209,6 +210,7 @@ impl Server {
             generations: std::sync::Mutex::default(),
             refusals: std::sync::Mutex::new(Refusals::new(Instant::now())),
             refreshing: std::sync::Mutex::new(()),
+            sessions: Arc::default(),
         });
         let mut tasks = JoinSet::new();
         // conn_tx stays alive here, so an empty listen list still runs the poll loops.
@@ -257,6 +259,9 @@ struct Ctx {
     refusals: std::sync::Mutex<Refusals>,
     /// Serializes `refresh`, so a slow, stale reload can't overwrite a fresher one.
     refreshing: std::sync::Mutex<()>,
+    /// The last attachment session number handed out, on any connection: a number never
+    /// repeats within a server run, so a stale one from an older connection means nothing.
+    sessions: Arc<AtomicU32>,
 }
 
 /// A slot for one unauthenticated handshake; freed when dropped.
@@ -691,8 +696,8 @@ async fn changed<T>(rx: &mut Option<watch::Receiver<T>>) -> Result<(), watch::er
 struct Terminals {
     terms: Option<Arc<Terms>>,
     attached: Attachments,
-    /// The last session number handed out on this connection.
-    next: u32,
+    /// The server-wide session counter (`Ctx::sessions`).
+    next: Arc<AtomicU32>,
     tx: mpsc::UnboundedSender<TermOut>,
     out: mpsc::UnboundedReceiver<TermOut>,
     /// An item a full burst took but didn't send; it goes first.
@@ -700,12 +705,12 @@ struct Terminals {
 }
 
 impl Terminals {
-    fn new(terms: Option<Arc<Terms>>) -> Terminals {
+    fn new(terms: Option<Arc<Terms>>, next: Arc<AtomicU32>) -> Terminals {
         let (tx, out) = mpsc::unbounded_channel();
         Terminals {
             terms,
             attached: Attachments::default(),
-            next: 0,
+            next,
             tx,
             out,
             held: None,
@@ -759,8 +764,13 @@ impl Terminals {
     async fn attach(&mut self, t: Arc<Terms>, args: &Value) -> Result<Value, String> {
         let id: String = term::arg(args, "id")?;
         let (cols, rows) = term::dims(args)?;
-        self.next = self.next.wrapping_add(1).max(1);
-        let (session, tx) = (self.next, self.tx.clone());
+        let session = loop {
+            match self.next.fetch_add(1, Ordering::Relaxed).wrapping_add(1) {
+                0 => continue,
+                n => break n,
+            }
+        };
+        let tx = self.tx.clone();
         // On a timeout the task runs on; its late Attachment drops on that blocking thread.
         let a = tokio::time::timeout(
             ATTACH_TIMEOUT,
@@ -880,7 +890,7 @@ async fn device<F: FrameIo>(ctx: &Ctx, mut s: F, who: Option<(Vec<u8>, Stamp)>) 
     }
     let mut events = ctx.events.subscribe();
     let mut calls: JoinSet<Msg> = JoinSet::new();
-    let mut terms = Terminals::new(ctx.terms.clone());
+    let mut terms = Terminals::new(ctx.terms.clone(), ctx.sessions.clone());
     let mut ping = ticker(ctx.tuning.ping_every);
     ping.tick().await;
     let revoked = |a: &mut Option<watch::Receiver<HashSet<Vec<u8>>>>| match (a, &key) {
@@ -1022,6 +1032,7 @@ mod tests {
             generations: std::sync::Mutex::default(),
             refusals: std::sync::Mutex::new(Refusals::new(Instant::now())),
             refreshing: std::sync::Mutex::new(()),
+            sessions: Arc::default(),
         }
     }
 

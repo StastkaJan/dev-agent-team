@@ -1199,6 +1199,8 @@ async fn two_phones_on_one_terminal_see_the_same_output() {
     let id = new_term(&ca, root.path()).await;
     let mut sa = ca.term_attach(&id, 80, 24).await.unwrap();
     let mut sb = cb.term_attach(&id, 80, 24).await.unwrap();
+    // Session numbers are unique per server run, not per connection.
+    assert_ne!(sa.session, sb.session);
     list_until(&ca, |l| l[0]["attached"] == 2).await;
     ca.term_input(sa.session, b"echo both-$((3*3))\n".to_vec())
         .unwrap();
@@ -1427,4 +1429,72 @@ async fn an_attach_whose_caller_left_is_detached() {
     cl.term_input(st.session, b"echo ok-$((2+3))\n".to_vec())
         .unwrap();
     read_until(&mut st, "ok-5").await;
+}
+
+#[tokio::test]
+async fn after_a_reconnect_an_old_session_number_reaches_nothing() {
+    use dat_remote::remote::{Backoff, Remote};
+    need_tmux!();
+    let t = TestHost::new();
+    let g = TmuxGuard::new();
+    let root = tempfile::tempdir().unwrap();
+    let cfg = g.cfg(root.path(), 8);
+    let (addr, key) = start_with(&t, |s| s.terminals(cfg)).await;
+    let phone = Keypair::generate();
+    pair(&code(&t, &addr, &key), &phone, "pixel").await.unwrap();
+    let backoff = Backoff {
+        first: Duration::from_millis(50),
+        max: Duration::from_millis(200),
+    };
+    let r = Remote::start_with(
+        addr.clone(),
+        phone.clone(),
+        key.clone(),
+        backoff,
+        dat_remote::client::ClientOptions::default(),
+    );
+    let mut status = r.status();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        status.wait_for(|s| *s == dat_remote::remote::Status::Connected),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let id = r
+        .call("term_new", json!({"cwd": root.path().to_str().unwrap()}))
+        .await
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut old = r.term_attach(&id, 80, 24).await.unwrap();
+    r.term_input(old.session, b"echo first-$((1+1))\n".to_vec())
+        .unwrap();
+    read_until(&mut old, "first-2").await;
+    // The same phone connecting again replaces the Remote's connection; the Remote then
+    // reconnects (and replaces this one in turn).
+    let other = Client::connect(&addr, &phone, &key).await.unwrap();
+    assert!(ends(&mut old).await, "the old stream ends with its connection");
+    let gone = |e: Result<(), String>| assert_eq!(e.unwrap_err(), "disconnected");
+    gone(r.term_input(old.session, b"echo stale-1\n".to_vec()));
+    // Wait until the Remote has a new connection that answers.
+    let end = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut new = loop {
+        if let Ok(s) = r.term_attach(&id, 80, 24).await {
+            break s;
+        }
+        assert!(tokio::time::Instant::now() < end, "no reconnect");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    other.closed().await;
+    assert_ne!(new.session, old.session);
+    gone(r.term_input(old.session, b"echo stale-$((2+2))\n".to_vec()));
+    gone(r.term_resize(old.session, 100, 30).await);
+    gone(r.term_detach(old.session).await);
+    r.term_input(new.session, b"echo fresh-$((3+3))\n".to_vec())
+        .unwrap();
+    let seen = read_until(&mut new, "fresh-6").await;
+    assert!(!seen.contains("stale-4"), "{seen}");
+    r.stop();
 }
