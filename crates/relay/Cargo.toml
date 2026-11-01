@@ -1,0 +1,20 @@
+[package]
+name = "dat-relay"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "dat-relay"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+base64 = { workspace = true }
+clap = { workspace = true }
+getrandom = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = "0.30.0"
+futures-util = "0.3.34"
+
+[dev-dependencies]
+serde_json = { workspace = true }

@@ -142,10 +142,38 @@ JSON inside the frames, except for terminal data.
 - Version: the `/v1` path. The host rejects unknown major versions with a WS close reason
   the phone shows ("update the app").
 
-### 4.4 Relay (phase 5, not built in v1)
-The relay is a WS server that joins two sockets carrying the same random room ID. The host
-dials out to it and keeps the connection open. The pairing payload gains `relay` and `room`
-fields. Handshake, frames and auth stay the same, and the relay only sees ciphertext.
+### 4.4 Relay
+`dat-relay` (`crates/relay`) is a WS forwarder that only sees Noise ciphertext. It knows a
+random room ID and nothing else. It can't read traffic or impersonate either side, because
+the IK handshake, replay check, newest-wins and revocation all happen end to end between the
+phone and the host. It serves plain WS; TLS comes from a reverse proxy (see `docs/relay.md`).
+
+- **Room ID:** 16 random bytes, base64url without padding (22 chars), made by
+  `dat remote relay init <url>` and stored in the profile as `remote.relay: {url, room}`.
+  The pairing payload gains optional `relay` and `room` fields; old codes still decode.
+- **Endpoints:**
+  - `GET /v1/host/<room>`: the host's control socket. One per room. A newer one replaces
+    the older, which is closed with 4409 `replaced`.
+  - `GET /v1/phone/<room>`: a phone. The relay picks a random connection ID (16 bytes,
+    base64url) and sends `{"incoming":"<id>"}` as a text frame on the control socket. It
+    waits up to the splice timeout (10 s) for the host. With no control socket the phone
+    is closed with 4404 `host offline`; if the host doesn't dial in, with 4408.
+  - `GET /v1/host/<room>/<id>`: the host's data socket for that phone. The relay splices
+    binary messages both ways, as is, until either side closes or neither sends anything
+    for the idle time (180 s). A close frame from one side is passed on to the other, so
+    a 4401 `unknown device` from the host reaches the phone. Pings and pongs are passed
+    on too. A text frame on a data socket closes the pair with 1003.
+- **Host:** `Server::relay(url, room)` keeps the control socket up with backoff (1 s to
+  30 s). On `incoming` it dials the data socket and runs the same accept path as a direct
+  connection: pre-auth gate (a per-room cap of 8 stands in for the per-IP cap), Noise
+  handshake, pairing or device branch, device loop.
+- **Phone:** tries the direct address first (3 s connect timeout), then the relay. The
+  status says `via: "direct"|"relay"`.
+- **Limits** (over a limit: close 4429 `busy`): 1000 rooms, 8 pending phones per room, 32
+  sockets per client IP, messages and frames at most `MAX_NOISE + 1` bytes. The relay logs
+  one line per room event to stderr, with a 6-character room prefix, and never a payload.
+- **Close codes:** 4400 bad room or id, 4404 offline or unknown, 4408 timeout or idle,
+  4409 replaced, 4429 busy.
 
 ## 5. Terminals
 
