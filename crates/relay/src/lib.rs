@@ -1,12 +1,13 @@
 //! dat-relay: a WebSocket forwarder that only ever sees Noise ciphertext.
 //!
 //! Endpoints (plain WS; TLS comes from a reverse proxy):
-//! - `GET /v1/host/<secret>`: the host control socket. The secret is 32 random bytes,
-//!   base64url; the room is the first 16 bytes of its SHA-256, base64url. One per room; a newer
-//!   one replaces the older, which is closed with 4409.
+//! - `GET /v1/host`: the host control socket. The header `X-Dat-Relay-Secret` carries the host
+//!   secret (32 random bytes, base64url; never in the path, proxies log paths); the room is
+//!   the first 16 bytes of its SHA-256, base64url. One per room; a newer one replaces the
+//!   older, which is closed with 4409.
 //! - `GET /v1/phone/<room>`: a phone. The relay tells the host `{"incoming":"<id>"}` on the
 //!   control socket and waits for the host's data socket.
-//! - `GET /v1/host/<secret>/<id>`: the host's data socket for that phone. Binary messages are
+//! - `GET /v1/host/<id>` (same header): the host's data socket for that phone. Binary messages are
 //!   forwarded both ways untouched.
 //!
 //! Every client is untrusted: memory per connection is bounded by the message cap, every wait
@@ -205,18 +206,24 @@ pub fn room_of_secret(secret: &str) -> Option<String> {
     Some(B64.encode(&Sha256::digest(&bytes)[..16]))
 }
 
-/// None for a path that isn't one of ours at all.
-fn route(path: &str) -> Option<Route> {
+/// Header carrying the host secret (never the path: proxies log request lines).
+pub const SECRET_HEADER: &str = "x-dat-relay-secret";
+
+/// None for a path that isn't one of ours at all. `secret` is the secret header's value.
+fn route(path: &str, secret: Option<&str>) -> Option<Route> {
     let parts: Vec<&str> = path.strip_prefix('/')?.split('/').collect();
+    let room = secret.and_then(room_of_secret);
     Some(match parts.as_slice() {
-        ["v1", "host", secret] => match room_of_secret(secret) {
+        ["v1", "host"] => match room {
             Some(room) => Route::Control(room),
             None => Route::BadId,
         },
-        ["v1", "phone", room] if valid_id(room) => Route::Phone(room.to_string()),
-        ["v1", "host", secret, id] => match room_of_secret(secret) {
-            Some(room) if valid_id(id) => Route::Data(room, id.to_string()),
-            _ => Route::BadId,
+        ["v1", "phone", r] if valid_id(r) => Route::Phone(r.to_string()),
+        // Anything that isn't a live connection id (a secret-like segment included) simply
+        // finds nothing: 4404.
+        ["v1", "host", id] => match room {
+            Some(room) => Route::Data(room, id.to_string()),
+            None => Route::BadId,
         },
         ["v1", "phone", _] => Route::BadId,
         _ => return None,
@@ -276,7 +283,11 @@ async fn connection(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
     let found: Found = Arc::new(Mutex::new(None));
     let slot = found.clone();
     let check = move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
-        match route(req.uri().path()) {
+        let secret = req
+            .headers()
+            .get(SECRET_HEADER)
+            .and_then(|v| v.to_str().ok());
+        match route(req.uri().path(), secret) {
             Some(r) => {
                 let fwd = req
                     .headers()
@@ -721,21 +732,30 @@ mod tests {
     }
 
     #[test]
-    fn routes_derive_the_room_from_the_secret() {
+    fn routes_derive_the_room_from_the_secret_header() {
         let secret = B64.encode([7u8; 32]);
         let room = room_of_secret(&secret).unwrap();
         assert_eq!(room.len(), 22);
-        assert!(
-            matches!(route(&format!("/v1/host/{secret}")), Some(Route::Control(r)) if r == room)
-        );
-        assert!(matches!(route(&format!("/v1/phone/{room}")), Some(Route::Phone(r)) if r == room));
-        // A room id is not a secret.
+        let s = Some(secret.as_str());
+        assert!(matches!(route("/v1/host", s), Some(Route::Control(r)) if r == room));
         assert!(matches!(
-            route(&format!("/v1/host/{room}")),
+            route("/v1/phone/".to_owned().as_str(), None),
             Some(Route::BadId)
         ));
-        assert!(matches!(route("/v1/host/"), Some(Route::BadId)));
-        assert!(route("/v2/host/x").is_none());
+        assert!(
+            matches!(route(&format!("/v1/phone/{room}"), None), Some(Route::Phone(r)) if r == room)
+        );
+        assert!(
+            matches!(route(&format!("/v1/host/{room}"), s), Some(Route::Data(r, _)) if r == room_of_secret(&secret).unwrap())
+        );
+        // No header, a room instead of a secret, or junk: bad.
+        assert!(matches!(route("/v1/host", None), Some(Route::BadId)));
+        assert!(matches!(
+            route("/v1/host", Some(room.as_str())),
+            Some(Route::BadId)
+        ));
+        assert!(matches!(route("/v1/host/abc", None), Some(Route::BadId)));
+        assert!(route("/v2/host", s).is_none());
         assert!(room_of_secret(&"A".repeat(44)).is_none());
     }
 }

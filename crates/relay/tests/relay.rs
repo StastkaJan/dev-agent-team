@@ -49,6 +49,25 @@ async fn dial(addr: SocketAddr, path: &str) -> Client {
     ws
 }
 
+/// Dial a host endpoint (`/v1/host` or `/v1/host/<id>`) with secret `n` in the header.
+async fn dial_host(addr: SocketAddr, path: &str, n: u8) -> Client {
+    dial_with(addr, path, &[("x-dat-relay-secret", &secret(n))]).await
+}
+
+async fn dial_with(addr: SocketAddr, path: &str, headers: &[(&str, &str)]) -> Client {
+    let mut req = format!("ws://{addr}{path}").into_client_request().unwrap();
+    for (k, v) in headers {
+        req.headers_mut().insert(
+            tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+            v.parse().unwrap(),
+        );
+    }
+    tokio_tungstenite::connect_async(req)
+        .await
+        .expect("connect")
+        .0
+}
+
 async fn next_msg(ws: &mut Client) -> Message {
     tokio::time::timeout(Duration::from_secs(5), ws.next())
         .await
@@ -60,7 +79,7 @@ async fn next_msg(ws: &mut Client) -> Message {
 /// A host control socket for secret `n`, once the relay has registered its room: the relay
 /// sends one Ping right after.
 async fn host(addr: SocketAddr, n: u8) -> Client {
-    let mut ws = dial(addr, &format!("/v1/host/{}", secret(n))).await;
+    let mut ws = dial_host(addr, "/v1/host", n).await;
     match next_msg(&mut ws).await {
         Message::Ping(_) => ws,
         m => panic!("expected the registration ping, got {m:?}"),
@@ -98,7 +117,7 @@ async fn pair(addr: SocketAddr) -> (Client, Client, Client) {
     let mut ctl = host(addr, 1).await;
     let phone = dial(addr, &format!("/v1/phone/{}", room(1))).await;
     let id = incoming(&mut ctl).await;
-    let data = dial(addr, &format!("/v1/host/{}/{id}", secret(1))).await;
+    let data = dial_host(addr, &format!("/v1/host/{id}"), 1).await;
     (ctl, phone, data)
 }
 
@@ -139,7 +158,7 @@ async fn what_a_phone_sends_before_the_host_arrives_is_passed_on_first() {
         .await
         .unwrap();
     let id = incoming(&mut ctl).await;
-    let mut data = dial(addr, &format!("/v1/host/{}/{id}", secret(1))).await;
+    let mut data = dial_host(addr, &format!("/v1/host/{id}"), 1).await;
     phone
         .send(Message::Binary(vec![2, 2].into()))
         .await
@@ -198,10 +217,39 @@ async fn the_room_id_is_not_a_secret() {
     let (addr, _h) = start(limits()).await;
     let _ctl = host(addr, 1).await;
     // Knowing the room (22 chars) doesn't let anyone own its control socket or take its phones.
-    let mut ws = dial(addr, &format!("/v1/host/{}", room(1))).await;
+    let mut ws = dial_with(addr, "/v1/host", &[("x-dat-relay-secret", &room(1))]).await;
     assert_eq!(closed(&mut ws).await, Some(4400));
-    let mut ws = dial(addr, &format!("/v1/host/{}/{}", room(1), room(2))).await;
+    let mut ws = dial_with(
+        addr,
+        &format!("/v1/host/{}", room(2)),
+        &[("x-dat-relay-secret", &room(1))],
+    )
+    .await;
     assert_eq!(closed(&mut ws).await, Some(4400));
+}
+
+#[tokio::test]
+async fn a_host_endpoint_without_the_secret_header_is_4400() {
+    let (addr, _h) = start(limits()).await;
+    let mut ws = dial(addr, "/v1/host").await;
+    assert_eq!(closed(&mut ws).await, Some(4400));
+    let mut ws = dial(addr, &format!("/v1/host/{}", room(2))).await;
+    assert_eq!(closed(&mut ws).await, Some(4400));
+}
+
+#[tokio::test]
+async fn the_secret_in_the_path_is_not_a_host_endpoint() {
+    let (addr, _h) = start(limits()).await;
+    // Old style: the secret where the id goes is just an unknown id.
+    let mut ws = dial_host(addr, &format!("/v1/host/{}", secret(1)), 1).await;
+    assert_eq!(closed(&mut ws).await, Some(4404));
+    assert!(tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/v1/host/{}/{}",
+        secret(1),
+        room(2)
+    ))
+    .await
+    .is_err());
 }
 
 #[tokio::test]
@@ -282,7 +330,7 @@ async fn too_many_rooms_get_4429() {
     })
     .await;
     let _a = host(addr, 1).await;
-    let mut b = dial(addr, &format!("/v1/host/{}", secret(2))).await;
+    let mut b = dial_host(addr, "/v1/host", 2).await;
     assert_eq!(closed(&mut b).await, Some(4429));
 }
 
@@ -291,10 +339,7 @@ async fn a_bad_room_is_4400() {
     let (addr, _h) = start(limits()).await;
     for p in [
         "/v1/phone/short".to_string(),
-        "/v1/host/short".to_string(),
         "/v1/phone/AAAAAAAAAAAAAAAAAAAAA!".to_string(),
-        format!("/v1/host/{}!", &secret(1)[..42]),
-        format!("/v1/host/{}/not-an-id", secret(1)),
     ] {
         let mut ws = dial(addr, &p).await;
         assert_eq!(closed(&mut ws).await, Some(4400), "{p}");
@@ -308,7 +353,7 @@ async fn an_unknown_path_is_refused_at_the_upgrade() {
         .await
         .is_err());
     assert!(
-        tokio_tungstenite::connect_async(format!("ws://{addr}/v2/host/{}", secret(1)))
+        tokio_tungstenite::connect_async(format!("ws://{addr}/v2/host"))
             .await
             .is_err()
     );
@@ -317,7 +362,7 @@ async fn an_unknown_path_is_refused_at_the_upgrade() {
 #[tokio::test]
 async fn an_unknown_connection_id_is_4404() {
     let (addr, _h) = start(limits()).await;
-    let mut ws = dial(addr, &format!("/v1/host/{}/{}", secret(1), room(2))).await;
+    let mut ws = dial_host(addr, &format!("/v1/host/{}", room(2)), 1).await;
     assert_eq!(closed(&mut ws).await, Some(4404));
 }
 
@@ -370,7 +415,7 @@ async fn a_silent_control_socket_is_reaped_with_4408() {
     })
     .await;
     // Never read, so no pong goes back; a read would answer the pings.
-    let mut ctl = dial(addr, &format!("/v1/host/{}", secret(1))).await;
+    let mut ctl = dial_host(addr, "/v1/host", 1).await;
     // Under test: the reaping takes `idle` of silence.
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert_eq!(closed(&mut ctl).await, Some(4408));
@@ -419,14 +464,13 @@ async fn a_half_open_connection_holds_a_per_ip_slot() {
     panic!("the half-open socket never held the slot");
 }
 
-async fn dial_as(addr: SocketAddr, path: &str, xff: &str) -> Client {
-    let mut req = format!("ws://{addr}{path}").into_client_request().unwrap();
-    req.headers_mut()
-        .insert("x-forwarded-for", xff.parse().unwrap());
-    tokio_tungstenite::connect_async(req)
-        .await
-        .expect("connect")
-        .0
+async fn dial_as(addr: SocketAddr, n: u8, xff: &str) -> Client {
+    dial_with(
+        addr,
+        "/v1/host",
+        &[("x-dat-relay-secret", &secret(n)), ("x-forwarded-for", xff)],
+    )
+    .await
 }
 
 #[tokio::test]
@@ -437,17 +481,12 @@ async fn forwarded_ips_get_separate_slots_behind_a_proxy() {
         ..limits()
     })
     .await;
-    let mut a = dial_as(addr, &format!("/v1/host/{}", secret(1)), "198.51.100.1").await;
+    let mut a = dial_as(addr, 1, "198.51.100.1").await;
     assert!(matches!(next_msg(&mut a).await, Message::Ping(_)));
     // Same proxy peer, another client: its own slot.
-    let mut b = dial_as(addr, &format!("/v1/host/{}", secret(2)), "198.51.100.2").await;
+    let mut b = dial_as(addr, 2, "198.51.100.2").await;
     assert!(matches!(next_msg(&mut b).await, Message::Ping(_)));
     // The first client again: over its cap. A spoofed earlier entry doesn't help.
-    let mut c = dial_as(
-        addr,
-        &format!("/v1/host/{}", secret(3)),
-        "198.51.100.9, 198.51.100.1",
-    )
-    .await;
+    let mut c = dial_as(addr, 3, "198.51.100.9, 198.51.100.1").await;
     assert_eq!(closed(&mut c).await, Some(4429));
 }

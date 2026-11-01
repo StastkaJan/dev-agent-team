@@ -37,12 +37,14 @@ never logged.
 ## Rooms and secrets
 
 `dat remote relay init <url>` makes a 32-byte host secret (base64url, 43 chars) and keeps it in
-the profile. The host dials `/v1/host/<secret>` and `/v1/host/<secret>/<id>`. The relay derives
+the profile. The host dials `/v1/host` and `/v1/host/<id>` with the secret in the request header
+`X-Dat-Relay-Secret`. The relay derives
 the room as `base64url(SHA-256(secret)[..16])` (22 chars). Phones get only the room and use
 `/v1/phone/<room>`. Every phone you ever paired knows the room, so a room id alone can't take
 over the host's control socket; it only lets someone queue as a phone, which the per-room limits
-cap and the Noise handshake rejects. The secret appears in the request path, so don't log request
-URLs in the proxy for this host.
+cap and the Noise handshake rejects. The secret travels in a header, not the path, because reverse proxies log request lines by
+default. Caddy and nginx pass custom request headers through unchanged by default; just don't
+add that header to an access log format.
 
 ## systemd
 
