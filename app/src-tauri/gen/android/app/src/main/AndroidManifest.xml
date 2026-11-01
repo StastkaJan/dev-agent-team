@@ -13,7 +13,13 @@
 
     <!-- Cleartext is on in every build: the host link is a plain ws:// WebSocket, and the
          Noise protocol encrypts and authenticates everything above that transport. -->
+    <!-- No backup and no device transfer: phone.key is this paired device's identity, so a copy
+         would be a second paired phone with shell access to the host. fullBackupContent covers
+         API <= 30, dataExtractionRules API 31+. -->
     <application
+        android:allowBackup="false"
+        android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:theme="@style/Theme.dat_app"
