@@ -2,7 +2,7 @@
 
 `dat-relay` lets a paired phone reach a host with no tailnet or LAN path. It forwards Noise
 ciphertext between the host and the phone and nothing else: it can't read traffic, can't
-impersonate either side, and knows only a random room id. Pairing, device auth and revocation
+impersonate either side, and knows only a room id derived from the host's secret. Pairing, device auth and revocation
 are unchanged and happen end to end.
 
 Run it on any small server (a VPS) behind a TLS reverse proxy. It speaks plain WS.
@@ -21,13 +21,28 @@ dat-relay serve --listen 127.0.0.1:8787
 | `--idle` | 180 | seconds without traffic before a pair is closed |
 | `--trust-forwarded` | off | take the client IP from the last `X-Forwarded-For` entry |
 
-Over a limit the relay closes with 4429 `busy`. Behind a proxy every connection comes from the
-proxy's address, so pass `--trust-forwarded` (and make sure the proxy sets `X-Forwarded-For`,
-as Caddy and the nginx snippet below do) or the per-IP limit applies to everyone together.
-Never pass it when the relay is reachable directly: a client could then pick its own IP.
+Over a limit the relay closes with 4429 `busy`. A client counts as its IPv4 address, or its /64
+for IPv6.
 
-The relay logs one line per room event to stderr (host connected, phone waiting, spliced,
-closed). Rooms appear as a 6-character prefix, and payloads are never logged.
+Behind a reverse proxy every connection comes from the proxy's address. Pass `--trust-forwarded`
+so the client IP is the last `X-Forwarded-For` entry, and make sure the proxy sets that header
+(Caddy and the nginx snippet below do). If the proxy doesn't set it, everyone falls into one
+bucket: the proxy's address. Without a proxy, `--trust-forwarded` must be off: a client could
+otherwise pick its own IP.
+
+The relay logs one line per room event to stderr (host connected, host replaced, phone waiting,
+spliced, pair closed, splice timeout). Rooms appear as a 6-character prefix, and payloads are
+never logged.
+
+## Rooms and secrets
+
+`dat remote relay init <url>` makes a 32-byte host secret (base64url, 43 chars) and keeps it in
+the profile. The host dials `/v1/host/<secret>` and `/v1/host/<secret>/<id>`. The relay derives
+the room as `base64url(SHA-256(secret)[..16])` (22 chars). Phones get only the room and use
+`/v1/phone/<room>`. Every phone you ever paired knows the room, so a room id alone can't take
+over the host's control socket; it only lets someone queue as a phone, which the per-room limits
+cap and the Noise handshake rejects. The secret appears in the request path, so don't log request
+URLs in the proxy for this host.
 
 ## systemd
 
@@ -95,5 +110,7 @@ server {
 ```
 
 `X-Forwarded-For $remote_addr` replaces any client-supplied value, which is what
-`--trust-forwarded` needs. Keep `proxy_read_timeout` above the relay's `--idle` ping interval
-(the host and phone ping every 30 s).
+`--trust-forwarded` needs. Keep `proxy_read_timeout` above the longest quiet stretch you expect. The relay pings the
+host's control socket every `--idle`/3 seconds (60 s by default), and the host and phone ping
+each other through the relay, so a live connection is never quiet for long. Setting it to
+`--idle` or more is safe.
