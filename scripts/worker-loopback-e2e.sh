@@ -2,14 +2,16 @@
 # Loopback e2e for LAN workers (spec §10): a calcstack issue-track run on a second dat root on
 # this machine, reached through `dat worker rpc` instead of SSH. Faults, both during the lead's
 # job: the pipe is killed (a new pipe carries the job on, the transcript gets no duplicates),
-# then the daemon is killed (the job is redone from its checkpoint). Runs Haiku agent jobs on
-# your credentials.
+# then the daemon is killed (the job is redone from its checkpoint). Then a second run, of
+# `calcshell` (the calcstack sandbox with `agent_shell: true`, in the laptop root's copy of the
+# e2e profile), whose lead calls `dat-box -- echo ok`: its box_exec event must reach the
+# laptop. Runs Haiku agent jobs on your credentials.
 #
 # Both roots are temporary (a "laptop" root L and a "worker" root W under /tmp): this checkout's
 # data/ and any `dat serve` on it are left alone, except for two shared things. The one
 # `dat-proxy` reads allowlists from this checkout's data/proxy (both roots link to it, spec
 # §11a), and a lock on data/boxes/<key>.lock here keeps an older serve of this checkout (whose
-# box reaper predates `dat.root-id`) from reaping the run's box.
+# box reaper predates `dat.root-id`) from reaping the run's box (both runs' boxes).
 set -euo pipefail
 if [ "${DAT_WORKER_E2E:-}" != 1 ]; then
   echo "skipped: set DAT_WORKER_E2E=1 (runs Haiku agent jobs on your Claude credentials)"
@@ -21,7 +23,9 @@ unset DAT_ROOT
 export CARGO_HOME=${CARGO_HOME:-/tmp/dat-cargo-home} DAT_PROFILE=e2e
 DAT=$ROOT/target/debug/dat
 KEY=CALCW-$(date +%s)
+KEY2=CALCSH-$(date +%s)
 LOCK=$ROOT/data/boxes/$KEY.lock
+LOCK2=$ROOT/data/boxes/$KEY2.lock
 # Set as they are made; the trap below copes with any of them still empty.
 L='' W='' SRC='' SERVE='' LOCKER='' TOKENS='' VOLS_BEFORE='' VOLS_READ=''
 
@@ -45,9 +49,10 @@ pid_on() { # <pid file> <root>
 }
 live_pid() { pid_on "$@" || die "$1 names no live process of $2; nothing killed"; }
 root_ids() { local f; for f in "$L/data/root-id" "$W/data/root-id"; do [ -s "$f" ] && { cat "$f"; echo; }; done; true; }
-leftovers() { # containers of this run's roots or key
+leftovers() { # containers of this run's roots or keys
+  local k
   { for id in $(root_ids); do docker ps -aq --filter "label=dat.root-id=$id"; done
-    docker ps -aq --filter "label=dat.box=$KEY"; docker ps -aq --filter "label=dat.egress=$KEY"; } | sort -u
+    for k in "$KEY" "$KEY2"; do docker ps -aq --filter "label=dat.box=$k"; docker ps -aq --filter "label=dat.egress=$k"; done; } | sort -u
 }
 
 cleanup() {
@@ -67,7 +72,7 @@ cleanup() {
     p=$(pid_on "$W/data/worker/daemon.pid" "$W") && kill -KILL "$p" 2>/dev/null
   fi
   if [ "${KEEP:-}" = 1 ]; then
-    echo "kept: laptop root $L, worker root $W, run $KEY (lock $LOCK held by pid $LOCKER until this shell's pid $$ is gone)"
+    echo "kept: laptop root $L, worker root $W, runs $KEY and $KEY2 (locks held by pid $LOCKER until this shell's pid $$ is gone)"
     return
   fi
   if [ "$rc" != 0 ] && [ -n "$W" ]; then # the logs outlive the roots, readable only by you
@@ -81,22 +86,22 @@ cleanup() {
     [[ $k =~ ^box-[0-9a-f]+$ ]] && rm -f "$ROOT/data/proxy/allow/$k"
   done
   leftovers | xargs -r docker rm -f >/dev/null 2>&1
-  for n in $(docker network ls -q --filter "label=dat.box=$KEY"); do
+  for n in $(docker network ls -q --filter "label=dat.box=$KEY") $(docker network ls -q --filter "label=dat.box=$KEY2"); do
     docker network disconnect -f "$n" dat-proxy >/dev/null 2>&1
     docker network rm "$n" >/dev/null 2>&1
   done
   # Only cache volumes this run made (the list before it was read).
-  [ -n "$VOLS_READ" ] && comm -13 <(echo "$VOLS_BEFORE" | sort) <(docker volume ls -q --filter name=dat-boxcache-calcstack- | sort) \
+  [ -n "$VOLS_READ" ] && comm -13 <(echo "$VOLS_BEFORE" | sort) <(docker volume ls -q --filter name=dat-boxcache-calcs | sort) \
     | xargs -r docker volume rm >/dev/null 2>&1
   [ -n "$LOCKER" ] && kill "$LOCKER" 2>/dev/null
-  rm -f "$LOCK"
+  rm -f "$LOCK" "$LOCK2"
   [ -n "$L" ] && rm -rf "$L"
   [ -n "$W" ] && rm -rf "$W"
   local left=""
   for id in $ids; do left+=$(docker ps -aq --filter "label=dat.root-id=$id"); done
-  left+=$(docker ps -aq --filter "label=dat.box=$KEY")$(docker network ls -q --filter "label=dat.box=$KEY")
-  if [ -n "$left" ]; then echo "cleanup: leftovers of $KEY remain: $left" >&2; rc=1
-  else echo "cleanup: no containers, boxes or networks of $KEY or its roots remain"; fi
+  for k in "$KEY" "$KEY2"; do left+=$(docker ps -aq --filter "label=dat.box=$k")$(docker network ls -q --filter "label=dat.box=$k"); done
+  if [ -n "$left" ]; then echo "cleanup: leftovers of $KEY or $KEY2 remain: $left" >&2; rc=1
+  else echo "cleanup: no containers, boxes or networks of $KEY, $KEY2 or their roots remain"; fi
   exit "$rc"
 }
 trap cleanup EXIT
@@ -105,7 +110,7 @@ cargo build -q -p dat
 L=$(mktemp -d /tmp/dat-laptop.XXXXXX)
 W=$(mktemp -d /tmp/dat-worker.XXXXXX)
 SRC=$L/data/sandbox/calcstack
-VOLS_BEFORE=$(docker volume ls -q --filter name=dat-boxcache-calcstack-) && VOLS_READ=1
+VOLS_BEFORE=$(docker volume ls -q --filter name=dat-boxcache-calcs) && VOLS_READ=1
 
 # Preconditions (see the dat-sandbox-e2e skill for recreating the calcstack sandbox).
 [ -d "$ROOT/data/sandbox/calcstack/.git" ] || die "missing data/sandbox/calcstack: recreate it as in .claude/skills/dat-sandbox-e2e/SKILL.md (Stack box, step 1)"
@@ -119,14 +124,29 @@ grep -q '^CLAUDE_TOKEN_' "$ROOT/.env" 2>/dev/null || die "no CLAUDE_TOKEN_* in $
 # Guard against an older serve of this checkout reaping the box (see the header). The holder
 # lets go once this script is gone, even after a SIGKILL.
 mkdir -p "$ROOT/data/boxes"
-( flock -n 9 || exit 1; while kill -0 $$ 2>/dev/null; do sleep 5 9>&-; done ) 9>"$LOCK" &
+( flock -n 9 && flock -n 8 || exit 1; while kill -0 $$ 2>/dev/null; do sleep 5 9>&- 8>&-; done ) 9>"$LOCK" 8>"$LOCK2" &
 LOCKER=$!
 sleep 0.5
 ! flock -n "$LOCK" true || die "could not hold $LOCK"
+! flock -n "$LOCK2" true || die "could not hold $LOCK2"
 
 # The laptop root: this checkout's bundle (read-only links), its .env (linked, so no token
 # copy), and a clone of the calcstack sandbox so the run's refs stay in the temp root.
-for d in profiles prompts schemas packages images; do ln -s "$ROOT/$d" "$L/$d"; done
+for d in prompts schemas packages images; do ln -s "$ROOT/$d" "$L/$d"; done
+# The profiles too, but e2e's repos.yaml is a copy with `calcshell`: the calcstack sandbox with
+# `agent_shell: true`, for the second run.
+mkdir -p "$L/profiles/e2e"
+for p in "$ROOT"/profiles/*; do [ "${p##*/}" = e2e ] || ln -s "$p" "$L/profiles/"; done
+for f in "$ROOT"/profiles/e2e/*; do [ "${f##*/}" = repos.yaml ] || ln -s "$f" "$L/profiles/e2e/"; done
+cp "$ROOT/profiles/e2e/repos.yaml" "$L/profiles/e2e/repos.yaml"
+cat >> "$L/profiles/e2e/repos.yaml" <<'EOF'
+calcshell:
+  vcs: local
+  source: data/sandbox/calcstack
+  base: master
+  commands: { test: "node --test" }
+  stack: { compose: docker-compose.yml, service: app, agent_shell: true }
+EOF
 ln -s "$ROOT/.env" "$L/.env"
 mkdir -p "$L/config/local/e2e" "$L/data/local/issues" "$L/data/sandbox"
 cp "$ROOT/config/agents.yaml" "$L/config/agents.yaml"
@@ -260,4 +280,41 @@ done
 box_gone() { [ -z "$(docker ps -aq --filter "label=dat.box=$KEY")" ]; }
 wait_for "the worker to reap the box" 180 box_gone
 
-echo "PASS: $KEY ran on the loopback worker ($W), survived a dropped pipe and a daemon restart, and was published from refs/dat/run/$KEY"
+# The box shell on the worker: the lead of a calcshell run (Planning, a box state) gets a
+# socket from the worker daemon and calls it; the call's box_exec event comes to the laptop.
+cat > "$L/data/local/issues/$KEY2.yaml" <<EOF
+key: $KEY2
+summary: Add sub to calcshell
+description: |
+  Repository: calcshell. First, before reading any file, run exactly this command with the
+  Bash tool and check that it prints ok: \`dat-box -- echo ok\`. Then, in test.js, next to
+  \`add\`, add \`sub\` with its own node:test case.
+EOF
+"$DAT" --root "$L" start "$KEY2" --package opus-light --on loop
+box_exec() { # <key>: the run's box_exec events of an "echo ok" call, as "<job> <exit>"
+  sql "SELECT json_extract(json, '$.job_id'), json_extract(json, '$.exit') FROM events WHERE team_id = ? AND kind = 'box_exec' \
+    AND json_extract(json, '$.command') LIKE '%echo ok%'" "$1"
+}
+state2() { sql "SELECT state FROM issues WHERE key = ?" "$KEY2"; }
+called() {
+  [ "$(state2)" != ESCALATED ] || die "$KEY2 escalated: $(sql "SELECT json_extract(ctx, '$.note') FROM issues WHERE key = ?" "$KEY2")"
+  [ -n "$(box_exec "$KEY2")" ]
+}
+wait_for "a box_exec event of $KEY2 on the laptop" 1200 called
+read -r SHELL_JOB SHELL_EXIT <<<"$(box_exec "$KEY2" | head -1)"
+[ "$SHELL_EXIT" = 0 ] || die "dat-box -- echo ok exited $SHELL_EXIT in $SHELL_JOB"
+[[ $SHELL_JOB == "$KEY2"-lead-* ]] || die "the box_exec event names job $SHELL_JOB, not a lead job of $KEY2"
+[ -d "$W/data/jobs/$SHELL_JOB" ] || die "$SHELL_JOB did not run on the worker"
+WT2=$(sql "SELECT json_extract(ctx, '$.worktree') FROM issues WHERE key = ?" "$KEY2")
+[[ $WT2 == "$W"/data/worktrees/* ]] || die "the calcshell worktree $WT2 is not on the worker"
+[ -n "$(sql "SELECT 1 FROM events WHERE team_id = ? AND kind = 'box_up'" "$KEY2")" ] || die "no box_up of $KEY2 on the laptop"
+echo "box shell: $SHELL_JOB ran dat-box -- echo ok on the worker (exit 0); box_exec reached the laptop"
+# The job's end closes its shell on the worker; that event comes back too. Then the run stops
+# (the trap removes its box).
+lead_done() { [ -n "$(sql "SELECT 1 FROM events WHERE job_id = ? AND kind = 'job_finished'" "$SHELL_JOB")" ]; }
+wait_for "$SHELL_JOB to finish" 1200 lead_done
+[ -n "$(sql "SELECT 1 FROM events WHERE team_id = ? AND kind = 'box_shell_closed' AND json_extract(json, '$.job_id') = ?" "$KEY2" "$SHELL_JOB")" ] \
+  || die "no box_shell_closed of $SHELL_JOB on the laptop"
+"$DAT" --root "$L" stop "$KEY2"
+
+echo "PASS: $KEY ran on the loopback worker ($W), survived a dropped pipe and a daemon restart, and was published from refs/dat/run/$KEY; $KEY2's lead used the worker's box shell"

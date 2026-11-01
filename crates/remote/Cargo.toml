@@ -19,8 +19,10 @@ getrandom = { workspace = true }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3.34"
 portable-pty = { version = "0.9.0", optional = true }
-# Not used directly: picks ring as the one TLS crypto provider for wss (phone build included).
+# wss uses ring through an explicit ClientConfig (ws::tls): crates elsewhere in the workspace
+# (reqwest in dat-mcp) also enable aws-lc-rs, and with both rustls has no process default.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
 
 [dev-dependencies]
 dat-api = { path = "../api", features = ["testing"] }

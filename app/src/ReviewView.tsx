@@ -8,6 +8,7 @@ interface Review {
   base: string;
   branch: string | null;
   pr_url: string | null;
+  incremental: boolean;
   pr_body: string | null;
   pr_review: boolean;
   provider?: string;
@@ -46,7 +47,7 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
 
   const load = () =>
     invoke<Review>("review", { key: issueKey })
-      .then((r) => { setReview(r); setError(null); if (r.pr_review) setComments((c) => (c.length ? c : fromDrafts(r.drafts))); })
+      .then((r) => { setReview(r); setError(null); if (r.drafts.length) setComments((c) => (c.length ? c : fromDrafts(r.drafts))); })
       .catch((e) => setError(String(e)));
   useEffect(() => { load(); }, [issueKey]);
 
@@ -140,7 +141,8 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
       <section>
         <div className="toolbar">
           <span>
-            <code>{review.branch}</code> vs <code>{review.base.slice(0, 8)}</code> ·{" "}
+            <code>{review.branch}</code> vs <code>{review.base.slice(0, 8)}</code>
+            {review.incremental && <> (only what came after the last push to the PR)</>} ·{" "}
             {files.length} files, +{files.reduce((a, f) => a + f.adds, 0)} −{files.reduce((a, f) => a + f.dels, 0)}
             {review.pr_url && <> · <Link url={review.pr_url} label="PR" /></>}
           </span>

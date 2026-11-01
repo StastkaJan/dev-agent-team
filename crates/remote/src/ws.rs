@@ -184,8 +184,31 @@ pub async fn dial_url(
             HeaderValue::from_str(v)?,
         );
     }
-    let (ws, _) = tokio_tungstenite::connect_async_with_config(req, Some(config()), true).await?;
+    let (ws, _) =
+        tokio_tungstenite::connect_async_tls_with_config(req, Some(config()), true, Some(tls()?))
+            .await?;
     Ok(ws)
+}
+
+/// TLS for wss: ring and the webpki roots, chosen here rather than by rustls's process
+/// default, which panics when a build enables both ring and aws-lc-rs.
+fn tls() -> Result<tokio_tungstenite::Connector> {
+    static CONFIG: std::sync::OnceLock<std::sync::Arc<rustls::ClientConfig>> =
+        std::sync::OnceLock::new();
+    if let Some(c) = CONFIG.get() {
+        return Ok(tokio_tungstenite::Connector::Rustls(c.clone()));
+    }
+    let roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let c = CONFIG.get_or_init(|| std::sync::Arc::new(config));
+    Ok(tokio_tungstenite::Connector::Rustls(c.clone()))
 }
 
 #[cfg(test)]

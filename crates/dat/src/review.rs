@@ -210,7 +210,137 @@ fn blocks(f: &Value) -> bool {
     f["severity"] != "nit"
 }
 
+/// The team's own branch before I see it (CODE_REVIEW): one round of lens passes, then a
+/// verifier per finding. Survivors show as drafts in the Code review tab.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SelfReview {
+    /// Head these findings are for; a new head starts over.
+    pub head: String,
+    pub job_idx: usize,
+    pub candidates: Vec<Value>,
+    pub findings: Vec<Value>,
+    pub rejected: Vec<Value>,
+    /// Times blockers went back to planning without me asking.
+    pub auto_fixes: u32,
+    pub done: bool,
+}
+
 impl App {
+    /// CODE_REVIEW: review the branch like someone else's PR. Blocker/major findings go back
+    /// to PLANNING once; whatever is left waits for me in LOCAL_REVIEW.
+    pub(crate) async fn self_review(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
+        // ponytail: a worker's worktree is not on this machine; skip the pass there.
+        if !self.profile.review.self_review || ctx.worker.is_some() {
+            return self.before_pr(key, ctx);
+        }
+        let wt = Self::wt(ctx)?;
+        let head = git::head(&wt)?;
+        let mut sr = ctx.self_review.take().unwrap_or_default();
+        if sr.head != head {
+            sr = SelfReview { head: head.clone(), auto_fixes: sr.auto_fixes, ..Default::default() };
+        }
+        // After a push, only what came since it, as in the Code review tab.
+        let Some(base) = ctx.pushed_sha.clone().or(ctx.base_sha.clone()) else {
+            return self.before_pr(key, ctx);
+        };
+        let diff = git::diff(&wt, &base, false)?;
+        if sr.done || diff.trim().is_empty() {
+            ctx.self_review = Some(sr);
+            return self.after_self_review(key, ctx);
+        }
+        let changed: Vec<String> = git::changed_files(&wt, &base)?.into_iter().filter(|f| !ignored(f)).collect();
+        let title = ctx.issue.as_ref().map_or(key, |i| i.summary.as_str());
+        let pr = json!({"title": title, "description": ctx.pr_body.clone().unwrap_or_default(),
+            "author": "dev team", "branch": ctx.branch, "dest": null, "url": null});
+        let ticket = ctx.issue.as_ref().map_or(Value::Null, |t| json!({"key": t.key, "summary": t.summary,
+            "description": t.description, "url": t.url}));
+
+        let mut jobs: Vec<(&str, &str)> = LENSES.to_vec();
+        if security_relevant(&diff) {
+            jobs.push(SECURITY);
+        }
+        for (i, (lens, focus)) in jobs.iter().enumerate().skip(sr.job_idx) {
+            let input = json!({"lens": lens, "focus": focus, "pr": pr, "ticket": ticket, "ci": "gates green",
+                "diff": diff, "changed_files": changed, "incremental": ctx.pushed_sha.is_some(),
+                "previous": [], "known": [], "rejected": [], "unread_files": []});
+            ctx.self_review = Some(sr.clone());
+            let out = self.agent(key, ctx, "code_reviewer", input).await?;
+            for mut f in out["payload"]["findings"].as_array().cloned().unwrap_or_default() {
+                f["source"] = json!(lens);
+                sr.candidates.push(f);
+            }
+            sr.job_idx = i + 1;
+            ctx.self_review = Some(sr.clone());
+            self.save_ctx(key, ctx)?;
+        }
+
+        let anchors = new_side_lines(&diff);
+        let max_nits = self.profile.review.max_nits;
+        while let Some(c) = sr.candidates.first().cloned() {
+            if sr.findings.iter().chain(&sr.rejected).any(|k| same_claim(k, &c)) {
+                sr.candidates.remove(0);
+                continue;
+            }
+            let fid = format!("self-{}", sr.findings.len() + sr.rejected.len() + 1);
+            let input = json!({
+                "finding": {"claim": c["claim"], "file": c["file"], "line": c["line"], "evidence": c["evidence"],
+                            "suggestion": c["suggestion"], "severity": c["severity"]},
+                "pr": pr, "ticket": ticket, "diff": diff,
+                "known": sr.findings.iter().map(brief).collect::<Vec<_>>(),
+            });
+            ctx.self_review = Some(sr.clone());
+            let out = self.agent(key, ctx, "verifier", input).await?;
+            let v = &out["payload"];
+            let mut f = c.clone();
+            f["id"] = json!(fid);
+            f["severity"] = v["severity"].clone();
+            f["verdict"] = v.clone();
+            f["reason"] = v["reason"].clone();
+            if let Some(file) = v["file"].as_str().filter(|s| !s.is_empty()) {
+                f["file"] = json!(file);
+                f["line"] = v["line"].clone();
+            }
+            f["anchor"] = json!(match anchors.get(f["file"].as_str().unwrap_or_default()) {
+                None => "outside_diff",
+                Some(lines) if f["line"].as_u64().is_some_and(|l| lines.contains(&l)) => "line",
+                Some(_) => "file",
+            });
+            let dup = v["duplicate_of"].as_str().is_some_and(|d| !d.is_empty());
+            let nits = sr.findings.iter().filter(|x| !blocks(x)).count();
+            if v["real"] == true && v["relevant"] == true && !dup && (blocks(&f) || nits < max_nits) {
+                f["comment"] = v["comment"].clone();
+                sr.findings.push(f);
+            } else {
+                sr.rejected.push(f);
+            }
+            sr.candidates.remove(0);
+            ctx.self_review = Some(sr.clone());
+            self.save_ctx(key, ctx)?;
+        }
+        sr.done = true;
+        self.event(key, "self_review", json!({"head": sr.head, "kept": sr.findings.len(), "rejected": sr.rejected.len()}))?;
+        ctx.self_review = Some(sr);
+        self.after_self_review(key, ctx)
+    }
+
+    fn after_self_review(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
+        let sr = ctx.self_review.as_mut().context("no self review")?;
+        let must: Vec<&Value> = sr.findings.iter().filter(|f| blocks(f)).collect();
+        // ponytail: one automatic fix round per run; after that the findings are mine to judge.
+        if !must.is_empty() && sr.auto_fixes < 1 {
+            let mut text = "Review of your branch found problems; fix them:".to_string();
+            for f in &must {
+                text.push_str(&format!("\n- {}:{}: {}", f["file"].as_str().unwrap_or("?"),
+                    f["line"].as_u64().map_or("?".into(), |l| l.to_string()), f["comment"].as_str().unwrap_or_default()));
+            }
+            sr.auto_fixes += 1;
+            ctx.feedback.push(text);
+            return Ok(IssueState::Planning);
+        }
+        self.before_pr(key, ctx)
+    }
+
     fn rv(ctx: &mut Ctx) -> Result<&mut Review> {
         ctx.review.as_mut().context("not a review")
     }
@@ -713,7 +843,8 @@ pub async fn all_requests(root: &Path, profile: &crate::profile::Profile) -> (Ve
     let mut found = vec![];
     while let Some(r) = set.join_next().await {
         match r {
-            Ok((name, Ok(list))) => found.extend(list.into_iter().map(|i| (name.clone(), i))),
+            // Drafts aren't ready for review yet; they show up once marked ready.
+            Ok((name, Ok(list))) => found.extend(list.into_iter().filter(|i| !i.draft).map(|i| (name.clone(), i))),
             Ok((name, Err(e))) => errors.push((name, format!("{e:#}"))),
             Err(e) => errors.push(("?".into(), e.to_string())),
         }

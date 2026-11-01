@@ -81,6 +81,15 @@ fn open_config(app: AppHandle) -> Result<String, String> {
 #[tauri::command]
 async fn refresh_creds() -> Result<(), String> { host().refresh_creds().await }
 
+#[tauri::command]
+async fn mcp_status() -> Result<Value, String> { host().mcp_status().await }
+
+#[tauri::command]
+async fn mcp_login_origins(server: String) -> Result<Vec<String>, String> { host().mcp_login_origins(server).await }
+
+#[tauri::command]
+async fn mcp_login(server: String, origins: Vec<String>) -> Result<(), String> { host().mcp_login(server, origins).await }
+
 /// My tickets from the tracker with their team state.
 #[tauri::command]
 async fn tickets() -> Result<Value, String> { host().tickets().await }
@@ -173,7 +182,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
         .invoke_handler(commands::shared_handler![
-            refresh_creds, open_url, tickets, start_ticket, start_chat, ticket, log_ui_error,
+            refresh_creds, mcp_status, mcp_login_origins, mcp_login, open_url, tickets, start_ticket, start_chat, ticket, log_ui_error,
             chat, chat_stop, chat_providers, settings, settings_action, worker_status, worker_check,
             worker_setup, open_config, usage, usage_actions, usage_series, quota_series,
             terms::term_roots, terms::term_list, terms::term_new, terms::term_kill, terms::term_attach,

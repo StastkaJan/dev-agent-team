@@ -235,6 +235,7 @@ aym:
       - ssp-rabbit
       - {image: ssp-app, context: _docker/app, build_args: {DOCKER_UID: "1000"}}
     files: [.env.local, "backend/src/*/config/config.local.neon"]
+    cache: {app: [/root/.cache/composer]}  # service dirs kept between runs (package caches)
     prepare: |                         # runs in the box before `compose up`
       docker network inspect intranet >/dev/null 2>&1 || docker network create intranet
     memory: 10g                        # defaults 8g / 4 CPUs
@@ -297,6 +298,74 @@ aym:
   A host that is only on a private network (an internal registry on a VPN) can't be
   reached from a box in either mode.
 
+### Agent shell (`agent_shell`)
+
+Normally agents only see their gates' results after a job. With `agent_shell: true` (needs
+`compose`) the agents that have the `Bash` tool and an egress allowlist (not the pentester,
+which has none) can run commands in their run's stack while they work, with `dat-box`:
+
+```
+dat-box [--service <svc>] [--timeout <secs>] -- '<shell command>'
+```
+
+- The command is **one quoted argument**. It runs as `sh -c` through `compose exec` in the
+  service (default `stack.service`, with its `workdir` and `user`) and streams its output;
+  the exit code is the command's (124 timed out, 125 a dat error).
+- The default `--timeout` is 480 s and the most is 1680 s. That leaves 120 s under the agent's own
+  Bash limits, which dat raises to 600000 / 1800000 ms for these jobs. Codex jobs (a 600 s
+  command limit dat can't raise) are capped at 480 s, and their prompt says so.
+- The first call of a run starts the box (images, `compose up`), which can take minutes; the
+  client shows the box progress while it waits. Calls of a run go one at a time, together
+  with the gates.
+- The agent's role keeps its write limits. After every call, files under the role's
+  read-only paths (`{tests}` for the implementer, `{src}` for the test author, the whole
+  tree except the writable paths for `mode: ro` roles) that were changed, created or deleted
+  are put back, and the client says which. Git-ignored files are not checked, unless the
+  agent un-ignores one (by editing a writable `.gitignore`): then it is removed. Known limit:
+  a repository that already sits nested under a read-only path is not checked inside. If
+  the read-only paths can't be put back when the job ends, the job fails and its worktree is
+  reset to its last commit; until that reset works, no new box shell starts on it.
+- When a job that ran `dat-box` ends, every container in the box is stopped (every service,
+  called or not, and whatever the agent left running in them), the worktree is swept and the
+  read-only paths are put back; the next gate or call starts the stack again. A box that can't
+  be stopped is removed; if that fails too, the job fails as above. If dat (or the worker
+  daemon) dies during a shell job, or a close can't finish, the worktree is not used again
+  (no git, gate or job) until its box is stopped and it is reset to its last commit.
+- A job's commit never takes changes to its role's read-only paths: something else made them
+  (say a service a gate started), so they go back to the job's start first
+  (`readonly_put_back` in the timeline counts them).
+- Each call shows in the run timeline (`$ command in service: exit N (Ns)`, with
+  `reverted: …`), and the job end as `box shell closed`. Events carry the command
+  (redacted, 500 characters), never the output.
+
+**Secrets.** `agent_shell` makes every file in `files:` readable by agents, and by any code
+they write; with `network: open` that code can send them to any public host. Put only dev
+values and scoped tokens there. Two helps:
+
+- A `files:` entry can be `{path: .env.local, from: ~/.config/dat/aym/box.env.local}`: the
+  box mounts the file `from` (on this machine, a regular file, mode 0600 or 0400) at `path`
+  instead of the checkout's one. Make it a copy of `.env.local` holding only box-safe
+  values, e.g. a read-only deploy token instead of your personal one. `path` must be
+  git-ignored and has no globs. `dat doctor` and box start refuse a `from` with other modes.
+- Before output reaches an agent (shell output and gate failures) dat replaces secret-looking
+  values of the `files:` with `[redacted]`: values of `KEY=VALUE`, `key: value` and
+  `"key": "value"` lines, at least 8 characters and not a number, boolean, path or plain
+  word (one kind of character, under 12: `development`, `database`); a quoted value over
+  several lines counts line by line. JSON strings are decoded first, and values are also
+  matched as PHP's `json_encode` prints them (`\/`). This catches stack traces and config
+  dumps, not deliberate encoding. If a mounted file can't be read, a call is refused and a
+  gate's output is withheld (`dat stack down <key>` gets a box with today's files). A box made
+  by an older dat, which didn't record what it mounted, is rebuilt the next time it is used. A file replaced by rename while its box runs (editors that save
+  that way, checkout files and `from` files alike) is redacted with its new values only.
+
+`dat doctor` prints a `warn` per `agent_shell` repo listing the files agents can read.
+
+On a worker, the box shell runs in the worker daemon next to the agent container; a job's
+`files:` (including `from` files) are shipped before it starts, so edits made during a job
+apply from the next one. The socket lives under `data/jobs/<id>.box` (`data/b/<hex>` when
+that path would be too long) and goes away with the job; ones a crash left are removed when
+dat (or the worker daemon) starts.
+
 ### One-time worker setup
 
 1. Docker 28 or newer (isolated network gateways), and [Sysbox](https://github.com/nestybox/sysbox) (runtime
@@ -320,6 +389,28 @@ aym:
    `dat stack images <repo>` prints the `docker build` commands (with the
    `dat.context` label) for the `preload_images`.
 5. Set `boxes.memory_budget` (see Limits) so that each box repo's `stack.memory` fits.
+
+### Setting up a compose project
+
+1. Clone the project and get it running on this machine as its README says: build its images,
+   and put its git-ignored config (`.env.local`, local config files, ...) in place.
+2. Write its repo block in a YAML file, like [`docs/stacks/aym.yaml`](stacks/aym.yaml):
+   - `compose`, `service` (where tests run) and `workdir` from the project's compose file;
+   - `preload_images`: every image the compose file uses that is built locally, not pulled;
+     give one a `context` when the branch may change its Dockerfile;
+   - `files`: the git-ignored files the stack needs (`{path, from}` for a box-only copy);
+   - `prepare`: anything the compose file expects to exist already, such as external networks;
+   - `network: open` only if its tools ignore `HTTPS_PROXY` (see the trade-off above);
+   - `commands`: `test` (and `setup`, `lint`, ...) as run inside `service`.
+
+   `$UID`, `$GID` and `$SOURCE` in the file are filled in by the script below.
+3. Run `scripts/setup-stack.sh <repo> <block.yaml> <checkout>`. It merges the block into
+   `config/local/<profile>/repos.yaml` (other repos stay), checks that each `files:` entry
+   exists in the checkout, does steps 2 and 4 of the worker setup, prints the step 3 commands
+   if the mount is missing, and runs `dat doctor`. Re-run it without the block once the repo
+   is configured.
+4. Try a gate by hand on a worktree of the base branch:
+   `dat stack gate <repo> test --worktree <dir>`, then `dat stack down <key>`.
 
 `dat doctor` checks all of this for repositories with `stack:`. It also fails on a
 Docker older than 28 for every profile, and warns (`warn`, exit code unchanged) when a
@@ -350,7 +441,9 @@ gate `box`.
 **Residual risk:** a repository's cache volumes are reused between runs, and box root
 can write to them. A previous run of the same repository could leave tampered layers or
 pulled images there for the next run. Preloaded images are matched by image ID, which
-doesn't re-verify their layers on disk. Runs of other repositories never share a volume.
+doesn't re-verify their layers on disk. The `cache:` dirs live in the same volume, so a run
+can leave tampered packages there for the next run of that repository. Runs of other
+repositories never share a volume.
 
 If an `open` box's egress container is gone, the next gate command recreates it and
 resets the box's route; a `proxy` box gets `dat-proxy` reconnected. Changing a repo's
@@ -597,7 +690,89 @@ then the relay; it shows "via relay" when it uses the relay.
   update the relay's `--allow-room`, restart (`systemctl --user restart dat-remote`) and
   re-pair every phone: the old room stops working.
 
-## 10. Troubleshooting
+## 10. MCP servers
+
+Roles can query MCP servers (logs, metrics) through the `dat-mcp` gateway. Build
+its image once: `docker build -f images/mcp/Dockerfile -t dat/mcp .`
+
+**Configure** servers in `profiles/<p>/mcp.yaml`; override it in
+`config/local/<p>/mcp.yaml` (`profiles/e2e/mcp.yaml` is a working example):
+
+```yaml
+servers:
+  loki:
+    url: https://loki-mcp.example.com/mcp
+    auth: { bearer: MCP_LOKI_TOKEN }     # or { oauth: { scopes: [...] } }
+    max_result_bytes: 65536              # per result, default 64 KiB
+    timeout_secs: 50
+    tools:
+      loki_query:
+        read_only: true                  # you assert it when the server has no readOnlyHint
+        deny_args: [url, token, password]
+        limits:
+          args: { limit: { max: 500, default: 100 } }
+          time_range: { start: start, end: end, unit: rfc3339, max: 6h, default: 1h }
+prefetch:
+  log_snapshot:
+    - { as: errors_last_hour, server: loki, tool: loki_query,
+        args: { query: '{env="prod"} |= "level=error"', start: "-1h", end: "now", limit: 100 } }
+```
+
+Other server keys: `headers`, `ca_file` (a PEM CA for LAN upstreams; a relative path
+is looked up in `config/local/<p>/`, then `profiles/<p>/`; an absolute path is used as is;
+dat copies it to `data/mcp/etc/<server>.ca.pem`). `timeout_secs` must stay below 60 (the
+Claude CLI gives up on a tool call after ~60 s). A tool is read-only or has `write: true`.
+Relative prefetch times are resolved by dat.
+
+**Secrets**: bearer tokens go in `.env` under the key named in `auth.bearer`
+(e.g. `MCP_LOKI_TOKEN=...`). Only the gateway reads them, never agents.
+
+**Give a role access** in `agents.yaml`:
+
+```yaml
+log_checker:
+  mcp: ["loki:loki_query", "loki:*"]   # "server:tool" or "server:*"
+  prefetch: log_snapshot               # a set from mcp.yaml
+  mcp_max_calls: 30                    # default 30
+```
+
+**OAuth servers**: `dat mcp login <server>` lists the origins it will contact
+(confirm, or pass `--yes-origins a,b`), opens your browser and catches the login
+on a local 127.0.0.1 callback. Settings → MCP servers has a **Log in** button.
+
+**Status**: `dat mcp status [--json]` shows each server as `ok`, `down: <reason>`
+or `needs_login`, and whether a restart is pending. It never starts the gateway:
+before the first MCP job (or with the gateway stopped) servers show
+`down: gateway not running`; without servers it prints `no MCP servers configured`. `dat doctor` adds rows for the
+image (`dat/mcp`), the MCP config, and the OAuth login state per server.
+
+**Inbox**: an "MCP server <name> unavailable" (`mcp_down`) or "Re-authorize <name>" (`mcp_login`) item (one per server) appears when a job's
+server is unhealthy. In v1 that job escalates instead of waiting. The item closes
+by itself once the server is healthy again.
+
+**Workers**: the gateway runs on this machine only, so a role with `mcp:` or `prefetch:`
+is refused on a run pinned to a LAN worker.
+
+**Audit and files**: all under `data/mcp/`: `etc/` (generated config), `grants/`,
+`oauth/` (tokens) and `audit/<job>.jsonl` (one line per call).
+
+**One gateway per machine**: there is a single `dat-mcp` container (host port
+127.0.0.1:8781), configured from the `data/mcp/` of whichever checkout started it.
+A second checkout on the same machine has its own host token, so its `/reload`
+gets HTTP 401 and its MCP jobs fail; run MCP roles from one checkout only.
+`scripts/mcp-e2e.sh` in full mode rewrites the live gateway's config (`etc/`) the
+same way, so run it only from the checkout that owns the gateway.
+
+**Known limits**: loki-mcp v0.6.0 cannot run metric queries, so prefetch is capped
+raw log lines. A prebuilt (deb/rpm) image runs the shipped binary on Debian
+bookworm (glibc 2.36): CI release builds (ubuntu-22.04, glibc 2.35) are fine, but a
+binary built locally on a newer host must be built in `rust:1-bookworm` (see
+`images/mcp/prebuilt.Dockerfile`). Fixture data ages; re-seed with
+`scripts/loki-fixture.sh seed`. Testing: `scripts/loki-fixture.sh`,
+`scripts/mcp-gateway-probe.sh`, `scripts/mcp-e2e.sh`, and the manual checklist
+`scripts/mcp-acceptance.md`.
+
+## 11. Troubleshooting
 
 | Symptom | Fix |
 |---|---|

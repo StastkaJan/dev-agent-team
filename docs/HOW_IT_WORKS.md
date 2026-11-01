@@ -173,6 +173,21 @@ gate container (`stack.rs`, see the [manual](MANUAL.md#7-project-stacks-boxes)).
   holding a Claude token; it does not stop a gate command (written by an agent) from
   copying them. A repository's cache volume is reused and writable by box root, so a
   previous run of the same repository could tamper with cached layers or images.
+- **Agent shell.** For `agent_shell` repos, `boxshell/` serves a
+  per-job unix socket (`data/jobs/<id>.box/box.sock`, mounted alone into the agent
+  container; on a worker the daemon serves it) to the `dat-box` client in the agent image.
+  The socket fixes the job, so a request can only reach its own run's box. A call takes
+  `lock_key` like a gate, runs `ensure`, `compose exec` and the settle sweep, then restores
+  the role's read-only paths from a baseline taken beforehand (changed, new and deleted
+  files are put back; the reverted list goes to the client and the `box_exec` event). Output
+  is redacted line by line against the `files:` values and cut at a cap; a vanished client
+  kills its command. At job end every inner container of the box is stopped (`stop_box`:
+  services called or not, what ran in them, what they started; the next `ensure` runs
+  `compose up -d` again), the worktree is swept, the read-only paths are restored and
+  `box_shell_closed` is emitted. A box that can't be stopped is torn down; if that fails too,
+  the job fails. `<worktree>.box-shell` marks an open shell: after a crash, startup (and the
+  next shell on that worktree) stops the box before the worktree is used. `{path, from}` files are box-only copies (mode 0600/0400, checked by
+  `check_from_file`); worker jobs ship `files:` before a shell job starts.
 - **Teardown.** The inner daemon is reset, the box is swept from inside, then
   `docker rm -f`, and the box network is removed with whichever uplink it had (proxy
   disconnected, egress container removed), so boxes of either mode, and of earlier dat
@@ -213,6 +228,19 @@ The CLI and the app use short `ToolConn` connections that leave no state on the 
 Workers are configured only in `config/local/<profile>/profile.yaml`. Settings → Workers
 rewrites just the `workers:` block of that file, and refuses to save over a file that changed
 since the form loaded.
+
+## MCP gateway and prefetch
+
+Roles can read from MCP servers (for example Loki logs) without ever holding the
+server's credentials. The `dat-mcp` container (image `dat/mcp`) is the only place
+that has them. Each job gets a per-job key bound to a grant, a list of allowed
+tools with argument limits (time range, result size, denied args). Every call is
+checked against the grant, forwarded, size-capped and written to an audit file.
+Two mechanisms use it: **prefetch** (dat runs a fixed set of queries before the
+job and puts the capped results in `/job/input.json` under `mcp_prefetch`) and **live calls** (the agent
+calls granted tools itself, up to `mcp_max_calls`). If a server is down or needs
+a login, the job escalates and an inbox item is raised. Design:
+[the MCP gateway spec](superpowers/specs/2026-10-26-mcp-gateway-design.md).
 
 ## Claude subscriptions and quota
 

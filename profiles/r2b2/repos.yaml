@@ -169,6 +169,8 @@ sales-agent:
   api_url: ''
   image: ghcr.io/astral-sh/uv:python3.12-bookworm  # non-slim: some unit tests shell out to git
   egress: [pypi.org, files.pythonhosted.org]
+  # Gate container has no DNS; webhook tests resolve these (SSRF check) before sending.
+  hosts: [example.com=93.184.216.34, buyer.example.com=93.184.216.34]
   commands:
     # Mirrors bitbucket-pipelines.yml static + unit steps; the gate container has 4g/2 cpus,
     # so pytest runs 2 workers (each holds the full app import, ~1GB).

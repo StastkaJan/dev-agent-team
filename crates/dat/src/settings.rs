@@ -879,6 +879,23 @@ pub fn revision(root: &Path) -> Result<u64> {
     Ok(hasher.finish())
 }
 
+/// The `agent_shell` rows of `dat doctor` for one repo: a warning listing what agents can read
+/// and a failure per `from` file that is missing or open to others.
+fn agent_shell_rows(name: &str, stack: &profile::Stack) -> Vec<Value> {
+    if !stack.agent_shell { return Vec::new(); }
+    let label = format!("Agent shell ({name})");
+    let mut rows = vec![json!({"name": label, "ok": true, "warn": true, "detail": format!(
+        "agents can read: {}; put only dev values and scoped tokens there (or use `{{path, from}}`)",
+        if stack.files.is_empty() { "no `files:`".to_string() } else { stack.patterns().join(", ") })})];
+    for (path, from) in stack.mapped() {
+        if let Err(e) = profile::check_from_file(&from) {
+            rows.push(json!({"name": format!("Box file {path} ({name})"), "ok": false, "detail": format!(
+                "{e:#}; fix: chmod 600 {}", from.display())}));
+        }
+    }
+    rows
+}
+
 /// Can this repo's box ever be admitted under the worker's box memory budget?
 fn box_memory_check(stack: &profile::Stack, budget: u64, profile: &str) -> Result<(bool, String)> {
     let memory = profile::parse_bytes(&stack.memory)?;
@@ -920,6 +937,17 @@ fn tmux_row(version: Option<&str>) -> Value {
         Some(v) if v >= (2, 9) => json!({"name": "tmux", "ok": true, "detail": format!("tmux {shown}")}),
         Some(_) => json!({"name": "tmux", "ok": false,
             "detail": format!("tmux {shown} is too old for host terminals: upgrade to 2.9 or newer")}),
+    }
+}
+
+/// Which MCP rows `doctor` shows for the active profile's mcp.yaml: none without servers
+/// (config/agents.yaml is global, so a role with `mcp:` alone says nothing about this
+/// profile), only the failing config row when it doesn't parse, all of them otherwise.
+fn mcp_doctor_scope(cfg: Result<dat_core::mcp::GatewayConfig>) -> Option<Result<dat_core::mcp::GatewayConfig, String>> {
+    match cfg {
+        Err(e) => Some(Err(format!("{e:#}"))),
+        Ok(c) if c.servers.is_empty() => None,
+        Ok(c) => Some(Ok(c)),
     }
 }
 
@@ -965,6 +993,15 @@ pub fn doctor(root: &Path) -> Result<Vec<Value>> {
         ("dat/agent-base".to_string(), format!("docker build -t dat/agent-base {}", at("images/agent-base"))),
         ("dat/proxy".into(), proxy),
     ].into();
+    let mcp = mcp_doctor_scope(crate::mcp::load(root, &name));
+    if matches!(mcp, Some(Ok(_))) {
+        let mcp_image = if root.join("Cargo.toml").is_file() {
+            format!("docker build -f {} -t dat/mcp {}", at("images/mcp/Dockerfile"), root.display())
+        } else {
+            format!("docker build -f {} -t dat/mcp {}", at("images/mcp/prebuilt.Dockerfile"), at("images/mcp"))
+        };
+        images.insert(("dat/mcp".into(), mcp_image));
+    }
     for repo in p.repos.values().filter(|r| r.image != "dat/agent-base") {
         images.insert((repo.image.clone(), "build or pull it (repo `image:` in the profile)".into()));
     }
@@ -1005,6 +1042,7 @@ pub fn doctor(root: &Path) -> Result<Vec<Value>> {
         for (name, r) in &box_repos {
             let (fits, detail) = box_memory_check(r.stack.as_ref().unwrap(), budget, &p.name)?;
             out.push(if fits { ok(&format!("Box memory ({name})"), detail) } else { fail(&format!("Box memory ({name})"), detail) });
+            out.extend(agent_shell_rows(name, r.stack.as_ref().unwrap()));
             for e in &r.stack.as_ref().unwrap().preload_images {
                 let label = format!("Box image {} ({name})", e.image());
                 out.push(if !docker { fail(&label, "needs Docker".into()) }
@@ -1016,6 +1054,24 @@ pub fn doctor(root: &Path) -> Result<Vec<Value>> {
     for (name, _) in p.repos.iter().filter(|(_, r)| r.stack.is_none() && r.commands.setup_host.is_some()) {
         out.push(warn(&format!("setup_host ({name})"),
             "setup_host runs on the host in the agent-edited worktree; prefer setup (runs in a container)".into()));
+    }
+    match mcp {
+        None => {}
+        Some(Err(e)) => out.push(fail("MCP config", e)),
+        Some(Ok(mcp_cfg)) => {
+            let agents = config::load_agents(root).unwrap_or_default();
+            let problems = crate::mcp::validate(&mcp_cfg, &config::secrets(root)?);
+            let roles = agents.values().filter_map(|a| crate::mcp::resolve_tools(&mcp_cfg, a).err().map(|e| e.to_string()));
+            let all: Vec<String> = problems.into_iter().chain(roles).collect();
+            out.push(if all.is_empty() { ok("MCP config", "ok".into()) } else { fail("MCP config", all.join("; ")) });
+            for (s, sc) in &mcp_cfg.servers {
+                if matches!(sc.auth, dat_core::mcp::Auth::Oauth(_)) {
+                    let label = format!("MCP {s}");
+                    out.push(if root.join(format!("data/mcp/oauth/{s}.json")).exists() { ok(&label, "logged in".into()) }
+                        else { fail(&label, format!("run `dat mcp login {s}`")) });
+                }
+            }
+        }
     }
     let creds = config::load_credentials(root)?;
     let usable = creds.iter().filter(|c| c.token(root).is_ok()).count();
@@ -1369,6 +1425,44 @@ mod tests {
         let (fits, detail) = box_memory_check(&stack, 8 << 30, "e2e").unwrap();
         assert!(!fits);
         assert!(detail.contains("config/local/e2e/profile.yaml") && detail.contains("lower stack.memory"), "{detail}");
+    }
+
+    #[test]
+    fn agent_shell_warns_what_agents_can_read_and_checks_from_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let from = d.path().join("box.env.local");
+        std::fs::write(&from, "X=1\n").unwrap();
+        let stack = |yaml: &str| serde_yaml::from_str::<profile::Repo>(yaml).unwrap().stack.unwrap();
+        let yaml = format!("vcs: local\nstack: {{compose: c.yml, service: app, agent_shell: true, files: [{{path: .env.local, from: {}}}, \"a/*.neon\"]}}", from.display());
+        let s = stack(&yaml);
+        std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let rows = agent_shell_rows("aym", &s);
+        let w = rows.iter().find(|r| r["warn"] == true).expect("warn row");
+        assert_eq!(w["name"], "Agent shell (aym)");
+        let detail = w["detail"].as_str().unwrap();
+        assert!(detail.contains("agents can read") && detail.contains(".env.local") && detail.contains("a/*.neon"), "{detail}");
+        let f = rows.iter().find(|r| r["ok"] == false).expect("FIX row");
+        assert!(f["detail"].as_str().unwrap().contains("mode 0600 or 0400"), "{f}");
+        std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(agent_shell_rows("aym", &s).iter().all(|r| r["ok"] == true));
+        let off = stack("vcs: local\nstack: {compose: c.yml, service: app, files: [.env.local]}");
+        assert!(agent_shell_rows("aym", &off).is_empty());
+    }
+
+    #[test]
+    fn doctor_mcp_rows_follow_the_profile_mcp_yaml() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("profiles/p")).unwrap();
+        // no mcp.yaml (or no servers): no rows, whatever agents.yaml says
+        assert!(mcp_doctor_scope(crate::mcp::load(root, "p")).is_none());
+        std::fs::write(root.join("profiles/p/mcp.yaml"), "servers: {}\n").unwrap();
+        assert!(mcp_doctor_scope(crate::mcp::load(root, "p")).is_none());
+        std::fs::write(root.join("profiles/p/mcp.yaml"), "servers: [oops\n").unwrap();
+        assert!(matches!(mcp_doctor_scope(crate::mcp::load(root, "p")), Some(Err(_))));
+        std::fs::write(root.join("profiles/p/mcp.yaml"), "servers:\n  loki: {url: http://x, tools: {q: {}}}\n").unwrap();
+        assert!(matches!(mcp_doctor_scope(crate::mcp::load(root, "p")), Some(Ok(c)) if c.servers.contains_key("loki")));
     }
 
     fn fixture() -> tempfile::TempDir {

@@ -433,9 +433,14 @@ mod tests {
         let id = h.new_term().await;
         // The webview that asked is gone: every send fails.
         let session = h.t.attach(&id, 80, 24, |_| false).await.unwrap();
-        // tmux redraws on attach, so output (and the failing send) comes at once.
+        // tmux redraws on attach, so output (and the failing send) comes at once. Waiting for
+        // `attached == 0` alone could pass before tmux even counted the client.
+        let end = tokio::time::Instant::now() + Duration::from_secs(2);
+        while h.t.input(session, b"x".to_vec()).await.err().as_deref() != Some(GONE) {
+            assert!(tokio::time::Instant::now() < end, "the session didn't leave the map within 2 s");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         h.attached_until(0).await;
-        assert_eq!(h.t.input(session, b"x".to_vec()).await.unwrap_err(), GONE, "the session left the map");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

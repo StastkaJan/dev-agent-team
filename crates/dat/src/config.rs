@@ -34,6 +34,9 @@ struct RawAgent {
     timeout_secs: Option<u64>,
     max_turns: Option<u32>,
     output_schema: Option<String>,
+    mcp: Option<Vec<String>>,
+    prefetch: Option<String>,
+    mcp_max_calls: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,6 +52,23 @@ pub struct Agent {
     pub timeout_secs: u64,
     pub max_turns: u32,
     pub output_schema: PathBuf,
+    // Defaulted: a worker deserializes `Agent` from laptops that may predate MCP.
+    #[serde(default)]
+    pub mcp: Vec<(String, String)>,
+    #[serde(default)]
+    pub prefetch: Option<String>,
+    #[serde(default)]
+    pub mcp_max_calls: u32,
+}
+
+#[cfg(test)]
+pub fn test_agent(role: &str) -> Agent {
+    Agent {
+        subagents: false, role: role.into(), image: "dat/agent-base".into(), model: "haiku".into(),
+        prompt: PathBuf::new(), tools: vec![], workspace: Workspace { mode: "none".into(), ..Default::default() },
+        egress: vec![], timeout_secs: 1200, max_turns: 60, output_schema: PathBuf::new(),
+        mcp: vec![], prefetch: None, mcp_max_calls: 30,
+    }
 }
 
 #[derive(Deserialize)]
@@ -90,6 +110,12 @@ pub fn load_agents(root: &Path) -> Result<BTreeMap<String, Agent>> {
                 max_turns: a.max_turns.or(d.max_turns).unwrap_or(60),
                 output_schema: root
                     .join(a.output_schema.unwrap_or_else(|| format!("schemas/{role}.json"))),
+                mcp: a.mcp.or(d.mcp.clone()).unwrap_or_default().into_iter()
+                    .map(|e| e.split_once(':').map(|(s, t)| (s.to_string(), t.to_string()))
+                        .with_context(|| format!("{role}: mcp entry {e:?} must be server:tool")))
+                    .collect::<Result<_>>()?,
+                prefetch: a.prefetch.or(d.prefetch.clone()),
+                mcp_max_calls: a.mcp_max_calls.or(d.mcp_max_calls).unwrap_or(30),
                 subagents: false,
                 role: role.clone(),
             };

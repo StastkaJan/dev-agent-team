@@ -768,8 +768,8 @@ impl RemoteExecutor {
 
     /// Follows agent op `op` (new or known) into job `job`'s transcript on this machine. Its
     /// result stays in the op's seq file until `ack`: a restart before the caller stored it
-    /// gets it again without asking the worker.
-    async fn follow_job(&self, op: &str, job: &str, args: &Value, on_line: LineSink<'_>) -> Result<Outcome> {
+    /// gets it again without asking the worker. Its box shell's events go to `sink`.
+    async fn follow_job(&self, op: &str, job: &str, args: &Value, on_line: LineSink<'_>, sink: &crate::stack::Sink) -> Result<Outcome> {
         let mut state = self.load_state(op)?;
         if let Some(v) = state.result.take() {
             return Ok(serde_json::from_value(self.verdict(v)?)?);
@@ -795,6 +795,10 @@ impl RemoteExecutor {
                 for name in lost.iter().filter_map(Value::as_str) {
                     sent.remove(name);
                 }
+                return Ok(None);
+            }
+            if data.get("box").is_some() {
+                forward_box(sink, data);
                 return Ok(None);
             }
             let line = one_line(data["line"].as_str().unwrap_or_default());
@@ -1139,17 +1143,25 @@ impl Executor for RemoteExecutor {
         Box::pin(async move { self.simple::<Value>("forget", json!({"key": key})).await.map(drop) })
     }
 
-    fn agent_job<'a>(&'a self, spec: JobSpec, op: &'a str, on_line: LineSink<'a>) -> BoxFut<'a, Outcome> {
+    fn agent_job<'a>(&'a self, spec: JobSpec, op: &'a str, on_line: LineSink<'a>, sink: crate::stack::Sink) -> BoxFut<'a, Outcome> {
         Box::pin(async move {
             runner::job_dir(&self.root, &spec.id, &spec.input)?;
+            let mut spec = spec;
+            // The box a shell call makes takes the `files:` staged by then: they go first, as
+            // for a gate, and the shell's gate names the manifest of the bytes shipped.
+            if let Some(shell) = spec.shell.as_mut().filter(|s| !s.gate.files.is_empty()) {
+                let (manifest, data) = super::files::read_for_shipping(&shell.gate.files)?;
+                self.ship_files(&shell.gate.key, &manifest, Arc::new(data)).await?;
+                shell.gate.files = manifest;
+            }
             let args = serde_json::to_value(&spec)?;
-            self.follow_job(op, &spec.id, &args, on_line).await
+            self.follow_job(op, &spec.id, &args, on_line, &sink).await
         })
     }
 
-    fn resume_job<'a>(&'a self, op: &'a str, job: &'a str, on_line: LineSink<'a>) -> BoxFut<'a, Outcome> {
+    fn resume_job<'a>(&'a self, op: &'a str, job: &'a str, on_line: LineSink<'a>, sink: crate::stack::Sink) -> BoxFut<'a, Outcome> {
         // A known id is never started twice, so no arguments (and no token) are needed.
-        Box::pin(async move { self.follow_job(op, job, &Value::Null, on_line).await })
+        Box::pin(async move { self.follow_job(op, job, &Value::Null, on_line, &sink).await })
     }
 
     fn ack(&self, op: &str) -> Result<()> {
@@ -1268,7 +1280,7 @@ mod tests {
                 r.drop_connection(); // the pipe dies mid-job
             }
         };
-        let out = exec.agent_job(spec, "op-drop", &mut on_line).await.unwrap();
+        let out = exec.agent_job(spec, "op-drop", &mut on_line, crate::stack::noop_sink()).await.unwrap();
         assert_eq!(seen, lines, "every line once, in order");
         let transcript = std::fs::read_to_string(laptop.path().join("data/jobs/job-1/stream.jsonl")).unwrap();
         assert_eq!(transcript, lines.iter().map(|l| format!("{l}\n")).collect::<String>());
@@ -1290,7 +1302,7 @@ mod tests {
                 let _ = tx.send(());
             }
         };
-        let job = exec.agent_job(fake_job(&["a"; 30], 200), "op-restart", &mut on_line);
+        let job = exec.agent_job(fake_job(&["a"; 30], 200), "op-restart", &mut on_line, crate::stack::noop_sink());
         let root = worker.path().to_path_buf();
         let restart = async move {
             rx.await.unwrap();
@@ -1505,7 +1517,7 @@ mod tests {
                 let _ = tx.take().unwrap().send(());
             }
         };
-        let mut fut = Executor::agent_job(&r1, job(&lines, 100), "op-crash", &mut on_line);
+        let mut fut = Executor::agent_job(&r1, job(&lines, 100), "op-crash", &mut on_line, crate::stack::noop_sink());
         tokio::select! {
             _ = &mut fut => panic!("the job finished before the crash"),
             _ = rx => {}
@@ -1522,7 +1534,7 @@ mod tests {
         let r2 = RemoteExecutor::new("w", laptop.path(), Transport::Unix(socket_path(worker.path())), 2).unwrap().with_timing(fast());
         let mut seen = vec![];
         let mut on_line2 = |l: &str, _: &Signal| seen.push(l.to_string());
-        let out = Executor::resume_job(&r2, "op-crash", "job-1", &mut on_line2).await.unwrap();
+        let out = Executor::resume_job(&r2, "op-crash", "job-1", &mut on_line2, crate::stack::noop_sink()).await.unwrap();
         assert_eq!(out.output, Some(json!({"status": "done"})));
         assert_eq!(seen, lines[st.next as usize..], "the rest, once");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), lines.iter().map(|l| format!("{l}\n")).collect::<String>());
@@ -1532,13 +1544,13 @@ mod tests {
     async fn a_stored_result_needs_no_worker_until_acked() {
         let (laptop, _worker, d, r) = pair().await;
         let exec: &dyn Executor = &r;
-        exec.agent_job(fake_job(&["a", "b"], 0), "op-done", &mut |_, _| {}).await.unwrap();
+        exec.agent_job(fake_job(&["a", "b"], 0), "op-done", &mut |_, _| {}, crate::stack::noop_sink()).await.unwrap();
         d.kill();
         drop(r);
         let r2 = RemoteExecutor::new("w", laptop.path(), Transport::Unix(laptop.path().join("none.sock")), 1).unwrap().with_timing(fast());
         let exec: &dyn Executor = &r2;
         let mut lines = 0;
-        let out = tokio::time::timeout(Duration::from_secs(2), exec.resume_job("op-done", "job-1", &mut |_, _| lines += 1)).await
+        let out = tokio::time::timeout(Duration::from_secs(2), exec.resume_job("op-done", "job-1", &mut |_, _| lines += 1, crate::stack::noop_sink())).await
             .expect("no worker needed").unwrap();
         assert_eq!(out.output, Some(json!({"status": "done"})));
         assert_eq!(lines, 0);
@@ -1602,7 +1614,7 @@ mod tests {
                 let _ = tx.send(());
             }
         };
-        let fut = Executor::agent_job(&r, fake_job(&["a"; 30], 100), "op-c", &mut on_line);
+        let fut = Executor::agent_job(&r, fake_job(&["a"; 30], 100), "op-c", &mut on_line, crate::stack::noop_sink());
         tokio::select! {
             _ = fut => panic!("finished"),
             _ = rx => {}
@@ -1823,7 +1835,7 @@ mod tests {
                 std::process::Command::new("kill").args(["-9", pid.trim()]).status().unwrap();
             }
         };
-        let out = exec.agent_job(job(&lines, 100), "op-pipe", &mut on_line).await.unwrap();
+        let out = exec.agent_job(job(&lines, 100), "op-pipe", &mut on_line, crate::stack::noop_sink()).await.unwrap();
         assert_eq!(seen, lines, "every line once, in order");
         let transcript = std::fs::read_to_string(laptop.path().join("data/jobs/job-1/stream.jsonl")).unwrap();
         assert_eq!(transcript, lines.iter().map(|l| format!("{l}\n")).collect::<String>());
@@ -2136,7 +2148,7 @@ mod tests {
         let mut j = job(&lines(1), 0);
         j.input["echo_refs"] = json!(true);
         j.ref_names = vec!["ui".into()];
-        let out = r.agent_job(j, "op-lost", &mut |_: &str, _: &Signal| {}).await.unwrap();
+        let out = r.agent_job(j, "op-lost", &mut |_: &str, _: &Signal| {}, crate::stack::noop_sink()).await.unwrap();
         assert_eq!(out.output.unwrap()["refs"], json!([]), "a lost copy isn't mounted");
         r.sync_code(&spec).await.unwrap();
         assert_eq!(git(&copy, &["rev-parse", "refs/remotes/origin/master"]), tip, "sent again");
@@ -2159,6 +2171,48 @@ mod tests {
         spec.files.clear();
         let e = exec.gate(&spec, GateKind::Tests, crate::stack::noop_sink()).await.unwrap_err().to_string();
         assert!(e.contains("shipped"), "{e}");
+    }
+
+    /// A job with a box shell ships the box's `files:` before the job starts (its box may be
+    /// made by the job's first `dat-box` call), and its box events reach this machine. A job
+    /// without one ships nothing.
+    #[tokio::test]
+    async fn remote_ships_files_before_shell_job() {
+        use crate::worker::testing::shell_job;
+        let (laptop, worker, d, r) = pair().await;
+        let wt = worker.path().join("data/worktrees/K-1");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(laptop.path().join(".env.local"), "A=1\n").unwrap();
+        let staged = worker.path().join("data/worker/files/K-1/0");
+        let events = Arc::new(Mutex::new(vec![]));
+        let ev = events.clone();
+        let sink: crate::stack::Sink = Arc::new(move |kind: &str, data: Value| ev.lock().unwrap().push((kind.to_string(), data)));
+        let exec: &dyn Executor = &r;
+        let ops = || -> Vec<String> {
+            let names = std::fs::read_dir(worker.path().join("data/worker/ops")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned());
+            let mut ops: Vec<String> = names.filter_map(|id| d.daemon.ops.meta(&id).ok().map(|m| m.op)).collect();
+            ops.sort();
+            ops
+        };
+
+        let mut plain = fake_job(&["x"], 0);
+        plain.worktree = Some(wt.clone());
+        plain.input["staged_probe"] = json!(staged);
+        let out = exec.agent_job(plain, "op-plain", &mut |_, _| {}, sink.clone()).await.unwrap();
+        assert_eq!(out.output.unwrap()["staged"], false);
+        assert_eq!(ops(), ["agent_job"], "no shell, nothing shipped");
+        assert!(events.lock().unwrap().is_empty());
+
+        let mut job = shell_job(&wt, vec![ShippedFile { rel: ".env.local".into(), size: 0, mode: 0, src: laptop.path().join(".env.local") }]);
+        job.id = "job-2".into();
+        job.input["staged_probe"] = json!(staged);
+        let out = exec.agent_job(job, "op-shell", &mut |_, _| {}, sink).await.unwrap();
+        assert_eq!(out.output.unwrap()["staged"], true, "the files were staged before the job started");
+        assert_eq!(std::fs::read(&staged).unwrap(), b"A=1\n");
+        assert_eq!(ops(), ["agent_job", "agent_job", "box_files"]);
+        let events = events.lock().unwrap();
+        assert_eq!(events.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["box_exec"]);
+        assert_eq!(events[0].1["job"], "job-2");
     }
 
     /// A docker for `a_worker_box_mounts_the_files_a_gate_shipped`: logs its arguments, has no

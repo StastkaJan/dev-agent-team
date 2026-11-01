@@ -1,0 +1,1191 @@
+//! Write-limit guard: snapshot a role's read-only paths before a shell call, revert any change after it.
+//! Paths are read and written one component at a time from the worktree, never through a
+//! symlink: a command in the box can't point dat at a file outside the worktree. File bytes go
+//! to a private store outside the worktree; a restore compares by `lstat` and reads only the
+//! files whose inode, size, mode or times changed.
+
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+use rustix::io::Errno;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::{OsStr, OsString};
+use std::io::Read;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+
+/// What `lstat` says about a file. Equal means unchanged, unless the file changed within a
+/// timestamp tick of when it was looked at (see `racy_from`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Meta { ino: u64, size: u64, mode: u32, mtime: i128, ctime: i128 }
+
+impl Meta {
+    fn of(st: &rustix::fs::Stat) -> Meta {
+        Meta {
+            ino: st.st_ino as u64, size: st.st_size as u64, mode: st.st_mode as u32,
+            mtime: st.st_mtime as i128 * 1_000_000_000 + st.st_mtime_nsec as i128,
+            ctime: st.st_ctime as i128 * 1_000_000_000 + st.st_ctime_nsec as i128,
+        }
+    }
+}
+
+/// Now less a second, in ns since the epoch: a file whose ctime is later may be written again
+/// within the same timestamp tick without its `Meta` changing, so its bytes must be compared.
+fn racy_from() -> i128 {
+    let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    d.as_nanos() as i128 - 1_000_000_000
+}
+
+/// What one path held: a regular file (its `Meta` at `take`, its bytes in the store under
+/// `copy`), a symlink's target, or a directory git lists as one entry (a nested repository:
+/// what's in it isn't compared).
+#[derive(Debug)]
+enum Entry { File { meta: Meta, copy: PathBuf }, Link(PathBuf), Dir }
+
+/// Passes over the `.gitignore`s under the read-only paths before giving up: each pass can
+/// uncover the ones a removed one hid.
+const MAX_RULE_PASSES: usize = 32;
+
+pub struct Snapshot {
+    paths: Vec<String>,
+    whole: bool,
+    /// Writable paths inside the read-only ones (a `mode: ro` role's `writable`): never checked.
+    except: Vec<String>,
+    /// The file copies: private, outside the worktree; removed with the snapshot.
+    store: PathBuf,
+    files: BTreeMap<PathBuf, Option<Entry>>,
+    /// Ignore-rule files in the worktree outside the read-only paths, as `take` saw them:
+    /// `restore` lists with these rules.
+    rules: Vec<(PathBuf, Option<Entry>)>,
+    /// Directories under the read-only paths that were ignored at take: git never enters them,
+    /// and neither does `remove_special_rule_files`.
+    ignored: BTreeSet<PathBuf>,
+    /// Per file, an `lstat` known to go with the snapshot's bytes: such a file isn't read.
+    seen: Mutex<HashMap<PathBuf, Meta>>,
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.store);
+    }
+}
+
+/// How long one `git ls-files` may take: a rule file git blocks on (a fifo planted after
+/// `remove_special_rule_files` looked) must not hang a restore.
+pub(crate) const GIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 5 } else { 300 });
+
+/// `cmd`'s output; killed, and an error, after `limit`.
+pub(crate) fn output_within(mut cmd: std::process::Command, limit: std::time::Duration) -> Result<std::process::Output> {
+    use std::process::Stdio;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let drain = |r: Option<Box<dyn Read + Send>>| std::thread::spawn(move || {
+        let mut buf = vec![];
+        if let Some(mut r) = r { let _ = r.read_to_end(&mut buf); }
+        buf
+    });
+    let out = drain(child.stdout.take().map(|r| Box::new(r) as Box<dyn Read + Send>));
+    let err = drain(child.stderr.take().map(|r| Box::new(r) as Box<dyn Read + Send>));
+    let until = std::time::Instant::now() + limit;
+    let status = loop {
+        match child.try_wait()? {
+            Some(st) => break Some(st),
+            None if std::time::Instant::now() < until => std::thread::sleep(std::time::Duration::from_millis(5)),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let (stdout, stderr) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
+    let status = status.with_context(|| format!("did not finish in {} s", limit.as_secs()))?;
+    Ok(std::process::Output { status, stdout, stderr })
+}
+
+fn ls(wt: &Path, flags: &[&str], specs: &[String]) -> Result<Vec<PathBuf>> {
+    for _ in 0..MAX_RULE_PASSES {
+        let mut cmd = crate::git::git_cmd(wt)?;
+        cmd.env("LC_ALL", "C").args(["ls-files", "-z", "--cached", "--others"]).args(flags);
+        if !specs.is_empty() { cmd.arg("--").args(specs); }
+        let out = output_within(cmd, GIT_LIMIT).context("git ls-files")?;
+        ensure!(out.status.success(), "git ls-files: {}", String::from_utf8_lossy(&out.stderr).trim());
+        // A directory git can't open hides what's in it (a command may have made it so): the
+        // owner gets rwx on it back, and git lists again.
+        let locked = unopened_dirs(&out.stderr);
+        if locked.is_empty() {
+            // Names are bytes (any file name); a nested repository comes as `dir/`: one entry,
+            // named without the slash.
+            return Ok(out.stdout.split(|b| *b == 0).filter(|p| !p.is_empty())
+                .map(|p| PathBuf::from(OsStr::from_bytes(p.strip_suffix(b"/").unwrap_or(p)))).collect());
+        }
+        // Fail closed: a name we can't find again (or a warning we can't parse) may hide files.
+        ensure!(!locked.iter().any(Option::is_none), "git ls-files: {}", String::from_utf8_lossy(&out.stderr).trim());
+        let mut unlocked = vec![];
+        for d in locked.into_iter().flatten() {
+            let rel = Path::new(OsStr::from_bytes(d.strip_suffix(b"/").unwrap_or(d)));
+            let (dir, name) = parent(wt, rel, false)?.with_context(|| format!("{:?}: git can't open it, and it isn't a directory here", rel))?;
+            unlock_dir(&dir, &name).with_context(|| format!("{:?}: git can't open it", rel))?;
+            unlocked.push(rel.to_string_lossy().into_owned());
+        }
+        // The walk before the listing couldn't look inside: a fifo rule file there would block git now.
+        remove_special_rule_files(wt, &unlocked, false, &BTreeSet::new())?;
+    }
+    bail!("git ls-files: directories it can't open keep turning up")
+}
+
+/// Every directory git's stderr says it could not open, from the whole buffer: a name is raw
+/// and may hold newlines. `None` for a warning without the `': ` that ends the name.
+fn unopened_dirs(stderr: &[u8]) -> Vec<Option<&[u8]>> {
+    const MARK: &[u8] = b"could not open directory '";
+    let mut found = vec![];
+    let mut rest = stderr;
+    while let Some(i) = rest.windows(MARK.len()).position(|w| w == MARK) {
+        rest = &rest[i + MARK.len()..];
+        match rest.windows(3).position(|w| w == b"': ") {
+            Some(end) => { found.push(Some(&rest[..end])); rest = &rest[end + 3..]; }
+            None => { found.push(None); break; }
+        }
+    }
+    found
+}
+
+/// `specs` minus the `except` paths; with only exclusions git lists the whole tree.
+fn excluding(mut specs: Vec<String>, except: &[String]) -> Vec<String> {
+    specs.extend(except.iter().map(|p| format!(":(exclude){}", p.trim_end_matches('/'))));
+    specs
+}
+
+/// Tracked and untracked-not-ignored files under `paths` (the whole tree when `whole`), outside `except`.
+fn list(wt: &Path, paths: &[String], whole: bool, except: &[String]) -> Result<Vec<PathBuf>> {
+    if !whole && paths.is_empty() { return Ok(vec![]); }
+    ls(wt, &["--exclude-standard"], &excluding(if whole { vec![] } else { paths.to_vec() }, except))
+}
+
+/// Directories under `paths` (the whole tree when `whole`) that git ignores.
+fn ignored_dirs(wt: &Path, paths: &[String], whole: bool, except: &[String]) -> Result<BTreeSet<PathBuf>> {
+    if !whole && paths.is_empty() { return Ok(BTreeSet::new()); }
+    let mut cmd = crate::git::git_cmd(wt)?;
+    cmd.env("LC_ALL", "C").args(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--"])
+        .args(excluding(if whole { vec![] } else { paths.to_vec() }, except));
+    let out = output_within(cmd, GIT_LIMIT).context("git ls-files --ignored")?;
+    ensure!(out.status.success(), "git ls-files --ignored: {}", String::from_utf8_lossy(&out.stderr).trim());
+    Ok(out.stdout.split(|b| *b == 0).filter_map(|p| p.strip_suffix(b"/")).map(|p| PathBuf::from(OsStr::from_bytes(p))).collect())
+}
+
+/// The `.gitignore`s under the read-only paths (outside `except`) that git lists, also one
+/// that ignores itself (a command-line `!.gitignore` outranks every rule file). Ignored
+/// directories (vendor/, node_modules/) aren't walked: a rule file in one hides nothing that
+/// isn't hidden already.
+fn ro_ignore_files(wt: &Path, paths: &[String], whole: bool, except: &[String]) -> Result<Vec<PathBuf>> {
+    let specs: Vec<String> = if whole { vec![":(glob)**/.gitignore".into()] }
+        else { paths.iter().map(|p| format!(":(glob){}/**/.gitignore", p.trim_end_matches('/'))).collect() };
+    if specs.is_empty() { return Ok(vec![]); }
+    ls(wt, &["--exclude-standard", "-x", "!.gitignore"], &excluding(specs, except))
+}
+
+/// Rule files in the worktree that reach the read-only paths from outside them: ancestor
+/// `.gitignore`s and, in a repository's own checkout, `.git/info/exclude`. A linked worktree's
+/// `info/exclude` is in the common git dir: shared with the user's checkout and every other
+/// run, and out of the box's reach, so it is never touched.
+fn outside_rules(wt: &Path, paths: &[String]) -> Result<Vec<PathBuf>> {
+    let mut v: Vec<PathBuf> = paths.iter().flat_map(|p| Path::new(p).ancestors().skip(1).map(|a| a.join(".gitignore")).collect::<Vec<_>>()).collect();
+    let out = crate::git::git_cmd(wt)?.args(["rev-parse", "--git-path", "info/exclude"]).output()?;
+    ensure!(out.status.success(), "git rev-parse --git-path: {}", String::from_utf8_lossy(&out.stderr).trim());
+    let ex = wt.join(String::from_utf8(out.stdout)?.trim());
+    if let Ok(rel) = ex.strip_prefix(wt) { v.push(rel.to_path_buf()); }
+    v.sort();
+    v.dedup();
+    Ok(v)
+}
+
+/// Whether `ft` is a file git could block on (or read forever from) as a rule file: a fifo,
+/// a socket or a device. Git doesn't follow a symlinked one, and a directory holds no rules.
+fn special(ft: FileType) -> bool {
+    !matches!(ft, FileType::RegularFile | FileType::Symlink | FileType::Directory)
+}
+
+/// Removes every `.gitignore` git would read when listing `paths` (the whole tree when
+/// `whole`) that isn't a regular file, a symlink or a directory: under the paths (never into a
+/// nested repository, which git doesn't enter) and in the rule files that reach them from
+/// outside (`outside_rules`). Git opens those with a blocking read: a fifo hangs it. Returns
+/// the paths removed. Never follows a symlink. Directories in `skip` (ignored at take time: git
+/// doesn't enter them, so their rule files are never read) are left alone, and so is a
+/// directory that can't be opened: nothing here changes its permissions.
+pub fn remove_special_rule_files(wt: &Path, paths: &[String], whole: bool, skip: &BTreeSet<PathBuf>) -> Result<Vec<String>> {
+    let mut removed = vec![];
+    let mut zap = |dir: &OwnedFd, name: &OsStr, rel: &Path| -> Result<()> {
+        let st = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(Errno::NOENT) => return Ok(()),
+            Err(e) => return Err(e).with_context(|| rel.display().to_string()),
+        };
+        if special(FileType::from_raw_mode(st.st_mode)) {
+            retry(dir, || rustix::fs::unlinkat(dir, name, AtFlags::empty())).with_context(|| format!("removing {}", rel.display()))?;
+            removed.push(rel.to_string_lossy().into_owned());
+        }
+        Ok(())
+    };
+    for rel in outside_rules(wt, if whole { &[] } else { paths })? {
+        if let Some((d, n)) = parent(wt, &rel, false)? { zap(&d, &n, &rel)?; }
+    }
+    // By path, each opened from the worktree when its turn comes: a wide tree doesn't hold a
+    // descriptor per directory waiting.
+    let mut todo: Vec<PathBuf> = if whole { vec![PathBuf::new()] } else { paths.iter().map(|p| PathBuf::from(p.trim_end_matches('/'))).collect() };
+    while let Some(rel) = todo.pop() {
+        if skip.contains(&rel) { continue; }
+        let opened = match rel.as_os_str().is_empty() {
+            true => rustix::fs::open(wt, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).map(Some),
+            false => match parent(wt, &rel, false)? {
+                Some((p, n)) => rustix::fs::openat(&p, &n, DIR, Mode::empty()).map(Some),
+                None => Ok(None),
+            },
+        };
+        let dir = match opened {
+            Ok(Some(d)) => d,
+            Ok(None) | Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::ACCESS | Errno::PERM) => continue,
+            Err(e) => return Err(e).with_context(|| rel.display().to_string()),
+        };
+        let (mut subdirs, mut nested) = (vec![], false);
+        for e in rustix::fs::Dir::read_from(&dir)? {
+            let e = e?;
+            let n = OsStr::from_bytes(e.file_name().to_bytes());
+            let is_dir = match e.file_type() {
+                FileType::Unknown => rustix::fs::statat(&dir, n, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::Directory),
+                ft => ft == FileType::Directory,
+            };
+            match n.as_bytes() {
+                b"." | b".." => {}
+                b".git" => nested = !rel.as_os_str().is_empty(),
+                _ if is_dir => subdirs.push(rel.join(n)),
+                _ => {}
+            }
+        }
+        if nested { continue; }
+        zap(&dir, OsStr::new(".gitignore"), &rel.join(".gitignore"))?;
+        todo.extend(subdirs);
+    }
+    removed.sort();
+    removed.dedup();
+    Ok(removed)
+}
+
+const DIR: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY).union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
+
+/// `f` on `dir`; on EACCES/EPERM once more after giving the owner rwx on `dir` (a command in
+/// the box may have made a directory read-only to keep its files from being removed).
+fn retry<T>(dir: &OwnedFd, f: impl Fn() -> rustix::io::Result<T>) -> rustix::io::Result<T> {
+    match f() {
+        Err(Errno::ACCESS | Errno::PERM) => {
+            let st = rustix::fs::fstat(dir)?;
+            rustix::fs::fchmod(dir, Mode::from_raw_mode((st.st_mode | 0o700) & 0o7777))?;
+            f()
+        }
+        r => r,
+    }
+}
+
+/// Gives the owner rwx on directory `name` in `dir`, never through a symlink: through an
+/// `O_PATH` descriptor, as a directory without read permission can't be opened otherwise.
+fn unlock_dir(dir: &OwnedFd, name: &OsStr) -> rustix::io::Result<()> {
+    let p = rustix::fs::openat(dir, name, OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?;
+    let st = rustix::fs::fstat(&p)?;
+    rustix::fs::chmod(format!("/proc/self/fd/{}", p.as_raw_fd()).as_str(), Mode::from_raw_mode((st.st_mode | 0o700) & 0o7777))
+}
+
+/// Directory `name` in `dir`, not through a symlink; one without permissions is unlocked first.
+fn open_dir(dir: &OwnedFd, name: &OsStr) -> rustix::io::Result<OwnedFd> {
+    match rustix::fs::openat(dir, name, DIR, Mode::empty()) {
+        Err(Errno::ACCESS) => { unlock_dir(dir, name)?; rustix::fs::openat(dir, name, DIR, Mode::empty()) }
+        r => r,
+    }
+}
+
+/// The directory holding `rel` under `root`, and `rel`'s last component, opened one component
+/// at a time without following symlinks. `None` when a component is missing or isn't a real
+/// directory; with `create`, missing ones are made and any other is an error.
+fn parent(root: &Path, rel: &Path, create: bool) -> Result<Option<(OwnedFd, OsString)>> {
+    let mut parts: Vec<&OsStr> = vec![];
+    for c in rel.components() {
+        match c {
+            Component::Normal(n) => parts.push(n),
+            Component::CurDir => {}
+            _ => bail!("{}: not a path inside the worktree", rel.display()),
+        }
+    }
+    let name = parts.pop().with_context(|| format!("{}: no file name", rel.display()))?;
+    // `root` is dat's own path, which may itself be a symlink.
+    let mut dir = rustix::fs::open(root, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
+        .with_context(|| root.display().to_string())?;
+    for (i, c) in parts.iter().enumerate() {
+        let shown = || parts[..=i].iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join("/");
+        let mut next = open_dir(&dir, c);
+        if create && matches!(next, Err(Errno::NOENT)) {
+            next = match retry(&dir, || rustix::fs::mkdirat(&dir, *c, Mode::from_raw_mode(0o755))) {
+                Ok(()) | Err(Errno::EXIST) => open_dir(&dir, c),
+                Err(e) => Err(e),
+            };
+        }
+        dir = match next {
+            Ok(d) => d,
+            Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) if !create => return Ok(None),
+            Err(Errno::LOOP | Errno::NOTDIR) => bail!("{} is not a directory (a symlink?): not writing through it", shown()),
+            Err(e) => return Err(e).with_context(shown),
+        };
+    }
+    Ok(Some((dir, name.to_os_string())))
+}
+
+/// What `rel` under `wt` holds, never through a symlink; a regular file's bytes are copied to
+/// `store/<n>`. Fifos, sockets and devices count as nothing.
+fn read(wt: &Path, rel: &Path, store: &Path, n: &mut usize) -> Result<Option<Entry>> {
+    let Some((dir, name)) = parent(wt, rel, false)? else { return Ok(None) };
+    let st = match rustix::fs::statat(&dir, &name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => st,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    match FileType::from_raw_mode(st.st_mode) {
+        FileType::Symlink => {
+            let t = rustix::fs::readlinkat(&dir, &name, vec![])?;
+            Ok(Some(Entry::Link(PathBuf::from(OsStr::from_bytes(t.as_bytes())))))
+        }
+        FileType::RegularFile => {
+            // NONBLOCK: a fifo swapped in after the stat can't hang the open.
+            let fd = rustix::fs::openat(&dir, &name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK, Mode::empty())?;
+            let st = rustix::fs::fstat(&fd)?;
+            ensure!(FileType::from_raw_mode(st.st_mode) == FileType::RegularFile, "{} changed while it was opened", rel.display());
+            *n += 1;
+            let copy = PathBuf::from(n.to_string());
+            let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(store.join(&copy))?;
+            // copy_file_range: a reflink where the filesystem has them.
+            std::io::copy(&mut std::fs::File::from(fd), &mut out)?;
+            Ok(Some(Entry::File { meta: Meta::of(&st), copy }))
+        }
+        FileType::Directory => Ok(Some(Entry::Dir)),
+        _ => Ok(None),
+    }
+}
+
+/// Regular file `rel` under `wt` as text if it is at most `max` bytes; `None` when it is
+/// missing, bigger, or not a regular file. Never through a symlink, never blocking on a fifo.
+pub fn read_regular(wt: &Path, rel: &Path, max: u64) -> Result<Option<String>> {
+    let Some((dir, name)) = parent(wt, rel, false)? else { return Ok(None) };
+    let fd = match rustix::fs::openat(&dir, &name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT | Errno::LOOP) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let st = rustix::fs::fstat(&fd)?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile || st.st_size as u64 > max { return Ok(None); }
+    let mut s = String::new();
+    std::fs::File::from(fd).take(max).read_to_string(&mut s)?;
+    Ok(Some(s))
+}
+
+/// Fills `buf` as far as `f` goes; the number of bytes read.
+fn fill(f: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match f.read(&mut buf[n..])? {
+            0 => break,
+            k => n += k,
+        }
+    }
+    Ok(n)
+}
+
+fn same_bytes(mut a: std::fs::File, mut b: std::fs::File) -> Result<bool> {
+    let (mut x, mut y) = (vec![0u8; 64 * 1024], vec![0u8; 64 * 1024]);
+    loop {
+        let (n, m) = (fill(&mut a, &mut x)?, fill(&mut b, &mut y)?);
+        if x[..n] != y[..m] { return Ok(false); }
+        if n == 0 { return Ok(true); }
+    }
+}
+
+/// Removes `name` from `dir` (a directory with everything in it), never through a symlink.
+fn remove_at(dir: &OwnedFd, name: &OsStr) -> Result<()> {
+    let st = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => st,
+        Err(Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+        return Ok(retry(dir, || rustix::fs::unlinkat(dir, name, AtFlags::empty()))?);
+    }
+    let sub = open_dir(dir, name)?;
+    let mut names = vec![];
+    for e in rustix::fs::Dir::read_from(&sub)? {
+        let e = e?;
+        let n = e.file_name().to_bytes();
+        if !matches!(n, b"." | b"..") { names.push(OsStr::from_bytes(n).to_os_string()); }
+    }
+    for n in names { remove_at(&sub, &n)?; }
+    Ok(retry(dir, || rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR))?)
+}
+
+/// Makes `rel` under `root` hold `want` (a file's bytes from `store`), whatever it holds now.
+fn set(root: &Path, rel: &Path, want: Option<&Entry>, store: &Path) -> Result<()> {
+    if let Some((d, n)) = parent(root, rel, false)? { remove_at(&d, &n)?; }
+    let Some(want) = want else { return Ok(()) };
+    let (d, n) = parent(root, rel, true)?.context("parent directory")?;
+    match want {
+        Entry::Link(t) => retry(&d, || rustix::fs::symlinkat(t.as_path(), &d, n.as_os_str()))?,
+        Entry::Dir => retry(&d, || rustix::fs::mkdirat(&d, n.as_os_str(), Mode::from_raw_mode(0o755)))?,
+        Entry::File { meta, copy } => {
+            let mut src = std::fs::File::open(store.join(copy)).context("the guard's copy")?;
+            // EXCL + NOFOLLOW: whatever was planted here since the removal is not written through.
+            let fd = retry(&d, || rustix::fs::openat(&d, n.as_os_str(), OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600)))?;
+            rustix::fs::fchmod(&fd, Mode::from_raw_mode(meta.mode & 0o7777))?;
+            std::io::copy(&mut src, &mut std::fs::File::from(fd))?;
+        }
+    }
+    Ok(())
+}
+
+/// Renames whatever `rel` under `root` holds to a name next to it; `None` when it holds nothing.
+fn move_aside(root: &Path, rel: &Path) -> Result<Option<OsString>> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let Some((d, n)) = parent(root, rel, false)? else { return Ok(None) };
+    if matches!(rustix::fs::statat(&d, &n, AtFlags::SYMLINK_NOFOLLOW), Err(Errno::NOENT)) { return Ok(None); }
+    let mut aside = OsString::from(".");
+    aside.push(&n);
+    aside.push(format!(".dat-guard-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    retry(&d, || rustix::fs::renameat(&d, &n, &d, &aside)).with_context(|| format!("moving {} aside", rel.display()))?;
+    Ok(Some(aside))
+}
+
+/// Undoes `move_aside`: drops what `rel` holds now and renames `aside` back.
+fn move_back(root: &Path, rel: &Path, aside: Option<&OsStr>, store: &Path) -> Result<()> {
+    set(root, rel, None, store)?;
+    let Some(aside) = aside else { return Ok(()) };
+    let (d, n) = parent(root, rel, false)?.with_context(|| format!("{}: its directory is gone", rel.display()))?;
+    retry(&d, || rustix::fs::renameat(&d, aside, &d, &n)).with_context(|| format!("moving {} back", rel.display()))?;
+    Ok(())
+}
+
+/// `except`: paths under the read-only ones that stay writable (`tests/qa` of a `mode: ro` qa).
+/// `store`: a new private directory for the file copies, outside the worktree (made here,
+/// replacing a leftover; removed when the snapshot is dropped).
+pub fn take(wt: &Path, readonly: &[String], whole: bool, except: &[String], store: &Path) -> Result<Snapshot> {
+    use std::os::unix::fs::DirBuilderExt;
+    let racy = racy_from();
+    ensure!(!store.starts_with(wt), "the guard's store {} is inside the worktree", store.display());
+    if std::fs::symlink_metadata(store).is_ok() { std::fs::remove_dir_all(store).with_context(|| format!("removing {}", store.display()))?; }
+    std::fs::DirBuilder::new().mode(0o700).create(store).with_context(|| store.display().to_string())?;
+    // From here an error drops `snap`, and the store with it.
+    let mut snap = Snapshot { paths: readonly.to_vec(), whole, except: except.to_vec(), store: store.into(),
+        files: BTreeMap::new(), rules: vec![], ignored: BTreeSet::new(), seen: Default::default() };
+    let mut n = 0;
+    remove_special_rule_files(wt, readonly, whole, &BTreeSet::new())?;
+    snap.ignored = ignored_dirs(wt, readonly, whole, except)?;
+    let mut names = list(wt, readonly, whole, except)?;
+    names.extend(ro_ignore_files(wt, readonly, whole, except)?);
+    for p in names {
+        let e = read(wt, &p, store, &mut n)?;
+        snap.files.insert(p, e);
+    }
+    for rel in outside_rules(wt, if whole { &[] } else { readonly })? {
+        // A directory in a rule file's place holds no rules: the same as none.
+        let e = read(wt, &rel, store, &mut n)?.filter(|e| !matches!(e, Entry::Dir));
+        snap.rules.push((rel, e));
+    }
+    let seen = snap.files.iter().filter_map(|(p, e)| match e {
+        Some(Entry::File { meta, .. }) if meta.ctime < racy => Some((p.clone(), *meta)),
+        _ => None,
+    }).collect();
+    snap.seen = Mutex::new(seen);
+    Ok(snap)
+}
+
+impl Snapshot {
+    /// Whether `rel` holds what `take` saw. A file is read only when its `lstat` isn't one
+    /// known to go with the snapshot's bytes.
+    fn unchanged(&self, wt: &Path, rel: &Path, racy: i128) -> Result<bool> {
+        let want = self.files.get(rel).and_then(Option::as_ref);
+        let Some((d, n)) = parent(wt, rel, false)? else { return Ok(want.is_none()) };
+        let st = match rustix::fs::statat(&d, &n, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(Errno::NOENT) => return Ok(want.is_none()),
+            Err(e) => return Err(e.into()),
+        };
+        let ft = FileType::from_raw_mode(st.st_mode);
+        Ok(match want {
+            None => !matches!(ft, FileType::RegularFile | FileType::Symlink | FileType::Directory),
+            Some(Entry::Dir) => ft == FileType::Directory,
+            Some(Entry::Link(t)) => ft == FileType::Symlink && rustix::fs::readlinkat(&d, &n, vec![])?.as_bytes() == t.as_os_str().as_bytes(),
+            Some(Entry::File { meta, copy }) => {
+                let now = Meta::of(&st);
+                if ft != FileType::RegularFile || now.size != meta.size || now.mode != meta.mode { return Ok(false); }
+                if self.seen.lock().unwrap().get(rel) == Some(&now) { return Ok(true); }
+                let fd = rustix::fs::openat(&d, &n, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK, Mode::empty())?;
+                let opened = Meta::of(&rustix::fs::fstat(&fd)?);
+                let same = opened == now && same_bytes(std::fs::File::from(fd), std::fs::File::open(self.store.join(copy))?)?;
+                if same && now.ctime < racy { self.seen.lock().unwrap().insert(rel.to_path_buf(), now); }
+                same
+            }
+        })
+    }
+
+    /// Put `rel` back as `take` saw it; true when it differed.
+    fn fix(&self, wt: &Path, rel: &Path, racy: i128) -> Result<bool> {
+        // An unreadable file counts as changed.
+        if matches!(self.unchanged(wt, rel, racy), Ok(true)) { return Ok(false); }
+        set(wt, rel, self.files.get(rel).and_then(Option::as_ref), &self.store)?;
+        Ok(true)
+    }
+
+    /// Put every changed path back as `take` saw it. Returns the sorted paths it changed, also
+    /// when it fails part way: then with the error. Files are judged by the ignore rules of `take`
+    /// time; a path that can't be restored doesn't stop the others, and all of them are named in
+    /// the error. Even when git can't list the read-only paths, every path `take` saw is put
+    /// back. The snapshot can be restored against any number of times.
+    pub fn restore(&self, wt: &Path) -> (Vec<String>, Option<anyhow::Error>) {
+        let mut changed = BTreeSet::new();
+        let err = self.restore_into(wt, &mut changed).err();
+        (changed.into_iter().collect(), err)
+    }
+
+    fn restore_into(&self, wt: &Path, changed: &mut BTreeSet<String>) -> Result<()> {
+        let racy = racy_from();
+        // By path: one an early pass can't fix and a later one does is not an error.
+        let mut errs: BTreeMap<PathBuf, anyhow::Error> = BTreeMap::new();
+        let mut other: Vec<String> = vec![];
+        // Before git reads any rule file: none may be one it blocks on.
+        match remove_special_rule_files(wt, &self.paths, self.whole, &self.ignored) {
+            Ok(gone) => changed.extend(gone),
+            Err(e) => other.push(format!("removing special rule files: {e:#}")),
+        }
+        let mut go = |rel: &Path| match self.fix(wt, rel, racy) {
+            Ok(c) => {
+                errs.remove(rel);
+                if c { changed.insert(rel.to_string_lossy().into_owned()); }
+                c
+            }
+            Err(e) => { errs.insert(rel.to_path_buf(), e); false }
+        };
+        // List with the take-time rules outside the read-only paths. Today's are moved aside
+        // meanwhile, never read: one may be a symlink to anywhere.
+        let mut aside = vec![];
+        let mut listed = Ok(());
+        for (rel, want) in &self.rules {
+            match move_aside(wt, rel) {
+                Ok(a) => aside.push((rel, a)),
+                Err(e) => { listed = Err(e); break; }
+            }
+            if let Err(e) = set(wt, rel, want.as_ref(), &self.store) { listed = Err(e); break; }
+        }
+        let listed = listed.and_then(|()| {
+            // The ignore files under the read-only paths first, until none changes: a new one
+            // can't hide files (or another ignore file) from the listing.
+            for _ in 0..MAX_RULE_PASSES {
+                let mut ig = ro_ignore_files(wt, &self.paths, self.whole, &self.except)?;
+                ig.extend(self.files.keys().filter(|k| k.file_name() == Some(OsStr::new(".gitignore"))).cloned());
+                ig.sort();
+                ig.dedup();
+                let mut again = false;
+                for rel in ig { again |= go(&rel); }
+                if !again { return list(wt, &self.paths, self.whole, &self.except); }
+            }
+            Err(anyhow!("the ignore files under the read-only paths kept changing"))
+        });
+        for (rel, a) in aside.iter().rev() {
+            if let Err(e) = move_back(wt, rel, a.as_deref(), &self.store) { other.push(format!("{e:#}")); }
+        }
+        let mut all = listed.unwrap_or_else(|e| { other.push(format!("listing the read-only paths: {e:#}")); vec![] });
+        // Today's rules too: a file the take-time rules hide (planted since, or there all along)
+        // that today's don't is one git would commit. Not in the snapshot, so it goes.
+        match list(wt, &self.paths, self.whole, &self.except) {
+            Ok(now) => all.extend(now),
+            Err(e) => other.push(format!("listing the read-only paths with today's ignore rules: {e:#}")),
+        }
+        all.extend(self.files.keys().cloned());
+        all.sort();
+        all.dedup();
+        for rel in all { go(&rel); }
+        other.extend(errs.iter().map(|(r, e)| format!("{}: {e:#}", r.to_string_lossy())));
+        ensure!(other.is_empty(), "could not restore: {}", other.join("; "));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::process::Command;
+
+    fn repo() -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path();
+        for (f, c) in [("tests/a.php", "A"), ("src/b.php", "B"), (".gitignore", "tests/_output/\n")] {
+            fs::create_dir_all(p.join(f).parent().unwrap()).unwrap();
+            fs::write(p.join(f), c).unwrap();
+        }
+        for args in [vec!["init", "-q"], vec!["add", "."], vec!["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "i"]] {
+            assert!(Command::new("git").arg("-C").arg(p).args(args).status().unwrap().success());
+        }
+        d
+    }
+    fn ro(p: &[&str]) -> Vec<String> { p.iter().map(|s| s.to_string()).collect() }
+
+    /// A new store path outside every worktree; the snapshot removes it when dropped.
+    fn store() -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        std::env::temp_dir().join(format!("dat-guard-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)))
+    }
+
+    fn take(wt: &Path, readonly: &[String], whole: bool, except: &[String]) -> Snapshot {
+        super::take(wt, readonly, whole, except, &store()).unwrap()
+    }
+    fn ok((changed, err): (Vec<String>, Option<anyhow::Error>)) -> Vec<String> {
+        assert!(err.is_none(), "{err:?}");
+        changed
+    }
+
+    #[test]
+    fn reverts_edits_to_readonly_files() {
+        let d = repo();
+        let s = take(d.path(), &ro(&["tests"]), false, &[]);
+        fs::write(d.path().join("tests/a.php"), "X").unwrap();
+        assert_eq!(ok(s.restore(d.path())), ["tests/a.php"]);
+        assert_eq!(fs::read_to_string(d.path().join("tests/a.php")).unwrap(), "A");
+    }
+
+    #[test]
+    fn removes_new_and_restores_deleted() {
+        let d = repo();
+        let s = take(d.path(), &ro(&["tests"]), false, &[]);
+        fs::write(d.path().join("tests/n.php"), "N").unwrap();
+        fs::remove_file(d.path().join("tests/a.php")).unwrap();
+        assert_eq!(ok(s.restore(d.path())), ["tests/a.php", "tests/n.php"]);
+        assert!(!d.path().join("tests/n.php").exists());
+        assert_eq!(fs::read_to_string(d.path().join("tests/a.php")).unwrap(), "A");
+    }
+
+    #[test]
+    fn ignores_ignored_and_writable_paths() {
+        let d = repo();
+        let s = take(d.path(), &ro(&["tests"]), false, &[]);
+        fs::create_dir_all(d.path().join("tests/_output")).unwrap();
+        fs::write(d.path().join("tests/_output/x"), "x").unwrap();
+        fs::write(d.path().join("src/b.php"), "changed").unwrap();
+        assert!(ok(s.restore(d.path())).is_empty());
+        assert!(d.path().join("tests/_output/x").exists());
+        assert_eq!(fs::read_to_string(d.path().join("src/b.php")).unwrap(), "changed");
+    }
+
+    #[test]
+    fn whole_tree_for_ro_roles() {
+        let d = repo();
+        let s = take(d.path(), &[], true, &[]);
+        fs::write(d.path().join("src/b.php"), "X").unwrap();
+        assert_eq!(ok(s.restore(d.path())), ["src/b.php"]);
+        assert_eq!(fs::read_to_string(d.path().join("src/b.php")).unwrap(), "B");
+    }
+
+    #[test]
+    fn whole_tree_except_writable() {
+        let d = repo();
+        let p = d.path();
+        fs::create_dir_all(p.join("tests/qa")).unwrap();
+        fs::write(p.join("tests/qa/old.php"), "O").unwrap();
+        let s = take(p, &[], true, &ro(&["tests/qa"]));
+        fs::write(p.join("tests/qa/new.php"), "N").unwrap();
+        fs::write(p.join("tests/qa/old.php"), "changed").unwrap();
+        fs::write(p.join("tests/qa/.gitignore"), "*\n").unwrap();
+        fs::write(p.join("tests/a.php"), "X").unwrap();
+        fs::write(p.join("src/new.php"), "N").unwrap();
+        assert_eq!(ok(s.restore(p)), ["src/new.php", "tests/a.php"]);
+        assert_eq!(fs::read_to_string(p.join("tests/qa/old.php")).unwrap(), "changed");
+        assert!(p.join("tests/qa/new.php").exists() && p.join("tests/qa/.gitignore").exists());
+        assert_eq!(fs::read_to_string(p.join("tests/a.php")).unwrap(), "A");
+    }
+
+    #[test]
+    fn binary_files_round_trip() {
+        let d = repo();
+        let bin = vec![0u8, 1, 0, 255, 0, 7];
+        fs::write(d.path().join("tests/bin.dat"), &bin).unwrap();
+        let s = take(d.path(), &ro(&["tests"]), false, &[]);
+        fs::write(d.path().join("tests/bin.dat"), [9u8, 0, 0]).unwrap();
+        assert_eq!(ok(s.restore(d.path())), ["tests/bin.dat"]);
+        assert_eq!(fs::read(d.path().join("tests/bin.dat")).unwrap(), bin);
+    }
+
+    #[test]
+    fn restores_mode_symlinks_and_pre_deleted() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let d = repo();
+        let p = d.path();
+        fs::remove_file(p.join("tests/a.php")).unwrap(); // tracked but already gone: stays gone
+        fs::write(p.join("tests/run.sh"), "#!/bin/sh").unwrap();
+        fs::set_permissions(p.join("tests/run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        symlink("run.sh", p.join("tests/link")).unwrap();
+        let s = take(p, &ro(&["tests"]), false, &[]);
+        fs::write(p.join("tests/a.php"), "back").unwrap();
+        fs::set_permissions(p.join("tests/run.sh"), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::remove_file(p.join("tests/link")).unwrap();
+        fs::write(p.join("tests/real"), "secret").unwrap();
+        symlink("real", p.join("tests/link")).unwrap();
+        assert_eq!(ok(s.restore(p)), ["tests/a.php", "tests/link", "tests/real", "tests/run.sh"]);
+        assert!(!p.join("tests/a.php").exists());
+        assert_eq!(fs::metadata(p.join("tests/run.sh")).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(fs::read_link(p.join("tests/link")).unwrap(), Path::new("run.sh"));
+    }
+
+    #[test]
+    fn new_file_hidden_by_root_gitignore_is_removed() {
+        let d = repo();
+        let s = take(d.path(), &ro(&["tests"]), false, &[]);
+        fs::write(d.path().join("tests/evil.php"), "e").unwrap();
+        let mut g = fs::read_to_string(d.path().join(".gitignore")).unwrap();
+        g.push_str("tests/evil.php\n");
+        fs::write(d.path().join(".gitignore"), &g).unwrap();
+        assert_eq!(ok(s.restore(d.path())), ["tests/evil.php"]);
+        assert!(!d.path().join("tests/evil.php").exists());
+        assert_eq!(fs::read_to_string(d.path().join(".gitignore")).unwrap(), g);
+    }
+
+    #[test]
+    fn new_file_hidden_by_info_exclude_is_removed() {
+        let d = repo();
+        let s = take(d.path(), &ro(&["tests"]), false, &[]);
+        fs::write(d.path().join("tests/evil.php"), "e").unwrap();
+        fs::create_dir_all(d.path().join(".git/info")).unwrap();
+        fs::write(d.path().join(".git/info/exclude"), "evil.php\n").unwrap();
+        assert_eq!(ok(s.restore(d.path())), ["tests/evil.php"]);
+        assert!(!d.path().join("tests/evil.php").exists());
+        assert_eq!(fs::read_to_string(d.path().join(".git/info/exclude")).unwrap(), "evil.php\n");
+    }
+
+    /// The common git dir's `info/exclude` is shared with the user's checkout and every other
+    /// run, and out of the box's reach: restore never renames or rewrites it.
+    #[test]
+    fn a_linked_worktree_never_touches_the_common_info_exclude() {
+        use std::os::unix::fs::MetadataExt;
+        let d = repo();
+        let links = tempfile::tempdir().unwrap();
+        let wt = links.path().join("wt");
+        assert!(Command::new("git").arg("-C").arg(d.path()).args(["worktree", "add", "-q"]).arg(&wt).status().unwrap().success());
+        let info = d.path().join(".git/info");
+        fs::create_dir_all(&info).unwrap();
+        fs::write(info.join("exclude"), "local-notes\n").unwrap();
+        let s = take(&wt, &ro(&["tests"]), false, &[]);
+        fs::write(wt.join("tests/a.php"), "X").unwrap();
+        let (dir_before, file_before) = (fs::metadata(&info).unwrap(), fs::metadata(info.join("exclude")).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(ok(s.restore(&wt)), ["tests/a.php"]);
+        let (dir_after, file_after) = (fs::metadata(&info).unwrap(), fs::metadata(info.join("exclude")).unwrap());
+        assert_eq!((dir_after.mtime(), dir_after.mtime_nsec()), (dir_before.mtime(), dir_before.mtime_nsec()), "info/ was written to");
+        assert_eq!((file_after.ctime(), file_after.ctime_nsec(), file_after.ino()), (file_before.ctime(), file_before.ctime_nsec(), file_before.ino()),
+            "info/exclude was renamed or rewritten");
+        assert_eq!(fs::read_to_string(info.join("exclude")).unwrap(), "local-notes\n");
+        assert_eq!(fs::read_dir(&info).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn self_ignoring_gitignore_under_readonly_is_reverted() {
+        let d = repo();
+        let s = take(d.path(), &ro(&["tests"]), false, &[]);
+        fs::write(d.path().join("tests/.gitignore"), "*\n").unwrap();
+        fs::write(d.path().join("tests/x.php"), "x").unwrap();
+        assert_eq!(ok(s.restore(d.path())), ["tests/.gitignore", "tests/x.php"]);
+        assert!(!d.path().join("tests/.gitignore").exists() && !d.path().join("tests/x.php").exists());
+    }
+
+    #[test]
+    fn unreadable_file_does_not_stop_restore() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = repo();
+        fs::write(d.path().join("tests/b.php"), "B").unwrap();
+        let s = take(d.path(), &ro(&["tests"]), false, &[]);
+        fs::set_permissions(d.path().join("tests/a.php"), fs::Permissions::from_mode(0)).unwrap();
+        fs::write(d.path().join("tests/b.php"), "X").unwrap();
+        assert_eq!(ok(s.restore(d.path())), ["tests/a.php", "tests/b.php"]);
+        assert_eq!(fs::read_to_string(d.path().join("tests/b.php")).unwrap(), "B");
+        assert_eq!(fs::read_to_string(d.path().join("tests/a.php")).unwrap(), "A");
+    }
+
+    /// Every regular file under `dir` (no symlinks followed) holding `needle`.
+    fn files_holding(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
+        let mut hits = vec![];
+        for e in fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            let t = fs::symlink_metadata(&p).unwrap().file_type();
+            if t.is_dir() { hits.extend(files_holding(&p, needle)); }
+            else if t.is_file() && fs::read(&p).unwrap().windows(needle.len()).any(|w| w == needle) { hits.push(p); }
+        }
+        hits
+    }
+
+    #[test]
+    fn a_symlinked_outside_rule_file_never_copies_its_target_in() {
+        use std::os::unix::fs::symlink;
+        let host = tempfile::tempdir().unwrap();
+        fs::write(host.path().join("id_ed25519"), "HOST-PRIVATE-KEY-BYTES").unwrap();
+        let d = repo();
+        let p = d.path();
+        fs::create_dir_all(p.join("backend/tests")).unwrap();
+        fs::write(p.join("backend/tests/t.php"), "T").unwrap();
+        let s = take(p, &ro(&["backend/tests"]), false, &[]);
+        symlink(host.path().join("id_ed25519"), p.join("backend/.gitignore")).unwrap();
+        // A symlinked rule file at take time is not read through either.
+        let s2 = take(p, &ro(&["backend/tests"]), false, &[]);
+        fs::remove_file(p.join("backend/.gitignore")).unwrap();
+        fs::write(p.join("backend/.gitignore"), "x\n").unwrap();
+        s2.restore(p);
+        symlink(host.path().join("id_ed25519"), p.join("backend/.gitignore2")).unwrap();
+        fs::remove_file(p.join("backend/.gitignore")).unwrap();
+        fs::rename(p.join("backend/.gitignore2"), p.join("backend/.gitignore")).unwrap();
+        s.restore(p);
+        assert!(files_holding(p, b"HOST-PRIVATE-KEY-BYTES").is_empty());
+        assert!(fs::symlink_metadata(p.join("backend/.gitignore")).unwrap().file_type().is_symlink());
+    }
+
+    #[test]
+    fn never_writes_through_a_symlinked_directory() {
+        use std::os::unix::fs::symlink;
+        let host = tempfile::tempdir().unwrap();
+        let d = repo();
+        let p = d.path();
+        fs::create_dir_all(p.join("backend/tests")).unwrap();
+        fs::write(p.join("backend/tests/t.php"), "T").unwrap();
+        let s = take(p, &ro(&["backend/tests"]), false, &[]);
+        // `backend` (writable) now points outside the worktree.
+        fs::rename(p.join("backend"), p.join("old")).unwrap();
+        symlink(host.path(), p.join("backend")).unwrap();
+        let (_, err) = s.restore(p);
+        assert!(err.is_some());
+        assert!(fs::read_dir(host.path()).unwrap().next().is_none(), "wrote outside the worktree");
+    }
+
+    #[test]
+    fn a_symlinked_worktree_path_works() {
+        let d = repo();
+        let via = tempfile::tempdir().unwrap();
+        let wt = via.path().join("wt");
+        std::os::unix::fs::symlink(d.path(), &wt).unwrap();
+        let s = take(&wt, &ro(&["tests"]), false, &[]);
+        fs::write(wt.join("tests/a.php"), "X").unwrap();
+        assert_eq!(ok(s.restore(&wt)), ["tests/a.php"]);
+        assert_eq!(fs::read_to_string(wt.join("tests/a.php")).unwrap(), "A");
+    }
+
+    #[test]
+    fn a_new_nested_repo_under_readonly_is_removed() {
+        let d = repo();
+        let p = d.path();
+        let s = take(p, &ro(&["tests"]), false, &[]);
+        assert!(Command::new("git").args(["init", "-q"]).arg(p.join("tests/extra")).status().unwrap().success());
+        fs::write(p.join("tests/extra/evil.php"), "e").unwrap();
+        assert_eq!(ok(s.restore(p)), ["tests/extra"]);
+        assert!(!p.join("tests/extra").exists());
+        assert!(ok(s.restore(p)).is_empty());
+    }
+
+    #[test]
+    fn a_directory_in_place_of_a_file_is_replaced() {
+        let d = repo();
+        let p = d.path();
+        let s = take(p, &ro(&["tests"]), false, &[]);
+        fs::remove_file(p.join("tests/a.php")).unwrap();
+        fs::create_dir_all(p.join("tests/a.php/x")).unwrap();
+        assert!(Command::new("git").args(["init", "-q"]).arg(p.join("tests/a.php")).status().unwrap().success());
+        assert_eq!(ok(s.restore(p)), ["tests/a.php"]);
+        assert_eq!(fs::read_to_string(p.join("tests/a.php")).unwrap(), "A");
+    }
+
+    #[test]
+    fn failed_restore_still_names_what_it_restored() {
+        use std::os::unix::fs::symlink;
+        let host = tempfile::tempdir().unwrap();
+        let d = repo();
+        let p = d.path();
+        fs::create_dir_all(p.join("backend/tests")).unwrap();
+        fs::write(p.join("backend/tests/t.php"), "T").unwrap();
+        let s = take(p, &ro(&["tests", "backend/tests"]), false, &[]);
+        fs::write(p.join("tests/a.php"), "X").unwrap();
+        // `backend` (writable) now points outside the worktree: never written through.
+        fs::rename(p.join("backend"), p.join("old")).unwrap();
+        symlink(host.path(), p.join("backend")).unwrap();
+        let (changed, err) = s.restore(p);
+        assert_eq!(changed, ["tests/a.php"]);
+        assert!(err.unwrap().to_string().contains("backend/tests/t.php"));
+        assert_eq!(fs::read_to_string(p.join("tests/a.php")).unwrap(), "A");
+    }
+
+    /// Re-review N1: git prints the name of a directory it can't open raw, newlines and all;
+    /// the files in one still go.
+    #[test]
+    fn an_unreadable_directory_with_a_newline_in_its_name_does_not_hide_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = repo();
+        let p = d.path();
+        let s = take(p, &ro(&["tests"]), false, &[]);
+        let odd = p.join("tests/a\nb");
+        fs::create_dir_all(&odd).unwrap();
+        fs::write(odd.join("EvilTest.php"), "e").unwrap();
+        fs::set_permissions(&odd, fs::Permissions::from_mode(0o000)).unwrap();
+        let (changed, err) = s.restore(p);
+        if odd.exists() { fs::set_permissions(&odd, fs::Permissions::from_mode(0o755)).unwrap(); }
+        assert!(err.is_none(), "{err:?}");
+        assert_eq!(changed, ["tests/a\nb/EvilTest.php"]);
+        assert!(!odd.join("EvilTest.php").exists());
+    }
+
+    #[test]
+    fn unopened_dirs_reads_raw_names_and_flags_what_it_cannot_parse() {
+        let err = b"warning: could not open directory 'tests/a\nb/': Permission denied\nwarning: could not open directory 'x/': Permission denied\n";
+        assert_eq!(unopened_dirs(err), [Some(b"tests/a\nb/".as_slice()), Some(b"x/".as_slice())]);
+        assert_eq!(unopened_dirs(b"warning: could not open directory 'cut"), [None]);
+        assert!(unopened_dirs(b"").is_empty());
+    }
+
+    /// Re-review N1: a directory git names that can't be found again fails the listing.
+    #[test]
+    fn a_named_directory_that_cannot_be_found_fails_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = repo();
+        let p = d.path();
+        // Unreadable, and its name has `': ` in it: git's warning can't be cut at the right place.
+        let odd = p.join("tests/x': y");
+        fs::create_dir_all(&odd).unwrap();
+        fs::write(odd.join("EvilTest.php"), "e").unwrap();
+        fs::set_permissions(&odd, fs::Permissions::from_mode(0o000)).unwrap();
+        let r = ls(p, &["--exclude-standard"], &["tests".into()]);
+        fs::set_permissions(&odd, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(r.is_err(), "{r:?}");
+    }
+
+    /// Final review I2: a directory the command made read-only (or unreadable) doesn't keep
+    /// the files planted in it.
+    #[test]
+    fn a_readonly_directory_does_not_keep_planted_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = repo();
+        let p = d.path();
+        let s = take(p, &ro(&["tests"]), false, &[]);
+        fs::create_dir_all(p.join("tests/sub")).unwrap();
+        fs::write(p.join("tests/sub/EvilTest.php"), "e").unwrap();
+        fs::set_permissions(p.join("tests/sub"), fs::Permissions::from_mode(0o555)).unwrap();
+        fs::create_dir_all(p.join("tests/hid")).unwrap();
+        fs::write(p.join("tests/hid/Evil2Test.php"), "e").unwrap();
+        fs::set_permissions(p.join("tests/hid"), fs::Permissions::from_mode(0o000)).unwrap();
+        fs::remove_file(p.join("tests/a.php")).unwrap();
+        fs::set_permissions(p.join("tests"), fs::Permissions::from_mode(0o555)).unwrap();
+        let (changed, err) = s.restore(p);
+        for dir in ["tests", "tests/sub", "tests/hid"] {
+            if p.join(dir).exists() { fs::set_permissions(p.join(dir), fs::Permissions::from_mode(0o755)).unwrap(); }
+        }
+        assert!(err.is_none(), "{err:?}");
+        assert_eq!(changed, ["tests/a.php", "tests/hid/Evil2Test.php", "tests/sub/EvilTest.php"]);
+        assert!(!p.join("tests/sub/EvilTest.php").exists() && !p.join("tests/hid/Evil2Test.php").exists());
+        assert_eq!(fs::read_to_string(p.join("tests/a.php")).unwrap(), "A");
+    }
+
+    /// Final review I2: a file name that isn't UTF-8 doesn't stop the restore.
+    #[test]
+    fn a_non_utf8_name_is_restored_too() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = repo();
+        let p = d.path();
+        let odd = p.join("tests").join(std::ffi::OsStr::from_bytes(b"Evil\xffTest.php"));
+        fs::write(&odd, "kept").unwrap();
+        let s = take(p, &ro(&["tests"]), false, &[]);
+        fs::write(&odd, "changed").unwrap();
+        fs::write(p.join("tests").join(std::ffi::OsStr::from_bytes(b"New\xfeTest.php")), "e").unwrap();
+        fs::write(p.join("tests/a.php"), "X").unwrap();
+        let changed = ok(s.restore(p));
+        assert_eq!(changed.len(), 3, "{changed:?}");
+        assert!(changed.contains(&"tests/a.php".to_string()));
+        assert_eq!(fs::read_to_string(&odd).unwrap(), "kept");
+        assert!(!p.join("tests").join(std::ffi::OsStr::from_bytes(b"New\xfeTest.php")).exists());
+        assert_eq!(fs::read_to_string(p.join("tests/a.php")).unwrap(), "A");
+    }
+
+    /// Final review I2: when git can't list, what `take` saw is still put back.
+    #[test]
+    fn a_listing_error_still_restores_what_take_saw() {
+        let d = repo();
+        let p = d.path();
+        let s = take(p, &ro(&["tests"]), false, &[]);
+        fs::write(p.join("tests/a.php"), "X").unwrap();
+        let index = fs::read(p.join(".git/index")).unwrap();
+        fs::write(p.join(".git/index"), "garbage").unwrap();
+        let (changed, err) = s.restore(p);
+        fs::write(p.join(".git/index"), index).unwrap();
+        assert_eq!(changed, ["tests/a.php"]);
+        assert!(format!("{:#}", err.unwrap()).contains("listing"));
+        assert_eq!(fs::read_to_string(p.join("tests/a.php")).unwrap(), "A");
+    }
+
+    /// Final review I3: a write right after `take` that keeps the size (and maybe every
+    /// timestamp, within one tick) is still caught: such a file is compared by its bytes.
+    #[test]
+    fn a_same_size_write_right_after_take_is_caught() {
+        let d = repo();
+        let s = take(d.path(), &ro(&["tests"]), false, &[]);
+        fs::write(d.path().join("tests/a.php"), "Z").unwrap();
+        assert_eq!(ok(s.restore(d.path())), ["tests/a.php"]);
+        assert_eq!(fs::read_to_string(d.path().join("tests/a.php")).unwrap(), "A");
+        // Rewritten with the same bytes: a new inode, nothing to report.
+        fs::remove_file(d.path().join("tests/a.php")).unwrap();
+        fs::write(d.path().join("tests/a.php"), "A").unwrap();
+        assert!(ok(s.restore(d.path())).is_empty());
+    }
+
+    /// Final review I3: the bytes live in a private store outside the worktree, not in memory;
+    /// a file whose `lstat` is unchanged (and not racy) is never read; the store goes with the snapshot.
+    #[test]
+    fn unchanged_files_are_not_read_and_the_store_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = repo();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let at = store();
+        let s = super::take(d.path(), &ro(&["tests"]), false, &[], &at).unwrap();
+        assert_eq!(fs::metadata(&at).unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(!at.starts_with(d.path()));
+        // Spoil every copy: an unchanged file is judged by its lstat alone.
+        for e in fs::read_dir(&at).unwrap() { fs::write(e.unwrap().path(), "spoiled").unwrap(); }
+        assert!(ok(s.restore(d.path())).is_empty());
+        drop(s);
+        assert!(!at.exists());
+        assert!(super::take(d.path(), &[], false, &[], &d.path().join("store")).is_err(), "a store in the worktree");
+    }
+
+    /// Final review I3: ignored trees (vendor/) aren't walked for ignore files.
+    #[test]
+    fn ignored_trees_are_not_walked() {
+        let d = repo();
+        let p = d.path();
+        fs::write(p.join(".gitignore"), "tests/_output/\nvendor/\n").unwrap();
+        fs::create_dir_all(p.join("vendor/pkg")).unwrap();
+        fs::write(p.join("vendor/pkg/.gitignore"), "*\n").unwrap();
+        let s = take(p, &[], true, &[]);
+        assert!(!s.files.keys().any(|k| k.starts_with("vendor")), "{:?}", s.files.keys().collect::<Vec<_>>());
+        assert!(ro_ignore_files(p, &[], true, &[]).unwrap().iter().all(|k| !k.starts_with("vendor")));
+    }
+
+    /// Grill C-I1: a file the take-time rules hide (planted since, or there all along) that a
+    /// change to a writable rule file un-ignores is removed: git would commit it. Ignored files
+    /// nobody un-ignored stay.
+    #[test]
+    fn a_file_unignored_after_take_is_removed() {
+        let d = repo();
+        let p = d.path();
+        fs::write(p.join(".gitignore"), "tests/_output/\ntests/Gen*\n").unwrap();
+        fs::create_dir_all(p.join("tests/_output")).unwrap();
+        fs::write(p.join("tests/_output/old.log"), "o").unwrap();
+        let s = take(p, &ro(&["tests"]), false, &[]);
+        fs::write(p.join("tests/GenEvilTest.php"), "e").unwrap();
+        fs::write(p.join(".gitignore"), "").unwrap();
+        assert_eq!(ok(s.restore(p)), ["tests/GenEvilTest.php", "tests/_output/old.log"]);
+        assert!(!p.join("tests/GenEvilTest.php").exists() && !p.join("tests/_output/old.log").exists());
+        assert_eq!(fs::read_to_string(p.join(".gitignore")).unwrap(), "", "a writable rule file is the agent's");
+        fs::write(p.join(".gitignore"), "tests/_output/\n").unwrap();
+        fs::write(p.join("tests/_output/new.log"), "n").unwrap();
+        assert!(ok(s.restore(p)).is_empty());
+        assert!(p.join("tests/_output/new.log").exists());
+    }
+
+    fn mkfifo(p: &Path) {
+        assert!(Command::new("mkfifo").arg(p).status().unwrap().success());
+    }
+
+    /// Grill X-4: a fifo in a `.gitignore`'s place, under a read-only path or outside it, can't
+    /// hang the restore (git would block opening it): it goes before git runs.
+    #[test]
+    fn a_fifo_rule_file_does_not_hang_the_restore() {
+        let d = repo();
+        let p = d.path().to_path_buf();
+        let s = take(&p, &ro(&["tests"]), false, &[]);
+        fs::create_dir_all(p.join("tests/sub")).unwrap();
+        mkfifo(&p.join("tests/.gitignore"));
+        mkfifo(&p.join("tests/sub/.gitignore"));
+        fs::remove_file(p.join(".gitignore")).unwrap();
+        mkfifo(&p.join(".gitignore"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let w = p.clone();
+        std::thread::spawn(move || { let r = s.restore(&w); let _ = tx.send(r); });
+        let changed = ok(rx.recv_timeout(std::time::Duration::from_secs(20)).expect("restore hung"));
+        assert_eq!(changed, [".gitignore", "tests/.gitignore", "tests/sub/.gitignore"]);
+        for f in [".gitignore", "tests/.gitignore", "tests/sub/.gitignore"] { assert!(fs::symlink_metadata(p.join(f)).is_err(), "{f}"); }
+    }
+
+    /// Grill X-4: a git that blocks anyway (a fifo planted after the check) is killed.
+    #[test]
+    fn a_hanging_helper_is_killed() {
+        let t0 = std::time::Instant::now();
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        assert!(output_within(cmd, std::time::Duration::from_millis(300)).is_err());
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// Grill round 3: an unreadable directory under a read-only path that holds a fifo
+    /// `.gitignore` doesn't make git block: once the listing unlocks it, the fifo goes first.
+    #[test]
+    fn a_fifo_in_an_unreadable_directory_does_not_hang_the_restore() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = repo();
+        let p = d.path().to_path_buf();
+        let s = take(&p, &ro(&["tests"]), false, &[]);
+        fs::create_dir_all(p.join("tests/x")).unwrap();
+        mkfifo(&p.join("tests/x/.gitignore"));
+        fs::set_permissions(p.join("tests/x"), fs::Permissions::from_mode(0o000)).unwrap();
+        let t0 = std::time::Instant::now();
+        let (changed, err) = s.restore(&p);
+        if p.join("tests/x").exists() { fs::set_permissions(p.join("tests/x"), fs::Permissions::from_mode(0o755)).unwrap(); }
+        assert!(t0.elapsed() < std::time::Duration::from_secs(4), "git blocked on the fifo: {:?}", t0.elapsed());
+        assert!(err.is_none(), "{err:?}");
+        assert!(fs::symlink_metadata(p.join("tests/x/.gitignore")).is_err(), "{changed:?}");
+    }
+
+    /// Grill round 2: the walk for special rule files never enters a tree that was ignored at
+    /// take time: it neither chmods a locked directory there nor removes anything in it.
+    #[test]
+    fn ignored_trees_are_left_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = repo();
+        let p = d.path();
+        fs::create_dir_all(p.join("tests/_output/locked")).unwrap();
+        fs::set_permissions(p.join("tests/_output/locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        let s = take(p, &ro(&["tests"]), false, &[]);
+        mkfifo(&p.join("tests/_output/.gitignore"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let w = p.to_path_buf();
+        std::thread::spawn(move || { let r = s.restore(&w); let _ = tx.send(r); });
+        let r = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("restore hung");
+        let mode = fs::metadata(p.join("tests/_output/locked")).unwrap().permissions().mode() & 0o777;
+        fs::set_permissions(p.join("tests/_output/locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(ok(r).is_empty());
+        assert_eq!(mode, 0o000, "an ignored directory was chmod'ed");
+        assert!(fs::symlink_metadata(p.join("tests/_output/.gitignore")).is_ok(), "a file in an ignored tree was removed");
+    }
+
+    /// A new `.gitignore` that hides itself hides another one under it, which hides itself and a file.
+    #[test]
+    fn a_chain_of_hiding_ignore_files_is_removed() {
+        let d = repo();
+        let p = d.path();
+        let s = take(p, &ro(&["tests"]), false, &[]);
+        fs::create_dir_all(p.join("tests/sub")).unwrap();
+        fs::write(p.join("tests/.gitignore"), "*\n").unwrap();
+        fs::write(p.join("tests/sub/.gitignore"), "*\n").unwrap();
+        fs::write(p.join("tests/sub/evil.php"), "e").unwrap();
+        assert_eq!(ok(s.restore(p)), ["tests/.gitignore", "tests/sub/.gitignore", "tests/sub/evil.php"]);
+        assert!(!p.join("tests/sub/evil.php").exists());
+        // The same behind an ignore rule outside the read-only paths (the root `.gitignore`).
+        let root = fs::read_to_string(p.join(".gitignore")).unwrap();
+        fs::write(p.join(".gitignore"), format!("{root}tests/sub/\n")).unwrap();
+        fs::write(p.join("tests/sub/.gitignore"), "*\n").unwrap();
+        fs::write(p.join("tests/sub/evil.php"), "e").unwrap();
+        assert_eq!(ok(s.restore(p)), ["tests/sub/.gitignore", "tests/sub/evil.php"]);
+        assert!(!p.join("tests/sub/evil.php").exists());
+    }
+}

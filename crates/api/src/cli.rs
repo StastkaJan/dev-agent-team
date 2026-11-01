@@ -309,6 +309,23 @@ impl Host {
         self.dat(vec!["remote".into(), "devices".into(), "rm".into(), "--".into(), name]).await.map(|_| ())
     }
 
+    /// Health and login state per MCP upstream (`dat mcp status --json`).
+    pub async fn mcp_status(&self) -> Result<Value, String> {
+        self.dat_json(vec!["mcp".into(), "status".into(), "--json".into()]).await
+    }
+
+    /// The origins an OAuth login for `server` would contact, without logging in.
+    pub async fn mcp_login_origins(&self, server: String) -> Result<Vec<String>, String> {
+        let v = self.dat_json(vec!["mcp".into(), "login".into(), "--origins-only".into(), "--".into(), server]).await?;
+        serde_json::from_value(v).map_err(|e| e.to_string())
+    }
+
+    /// OAuth login for `server`, confirming exactly the `origins` the user saw.
+    pub async fn mcp_login(&self, server: String, origins: Vec<String>) -> Result<(), String> {
+        let yes = format!("--yes-origins={}", origins.join(","));
+        self.dat(vec!["mcp".into(), "login".into(), yes, "--".into(), server]).await.map(|_| ())
+    }
+
     pub async fn app_packages(&self) -> Result<Value, String> {
         self.dat_json(vec!["app-packages".into()]).await
     }
@@ -380,6 +397,18 @@ mod tests {
         assert_eq!(t.argv(), ["remote", "pair", "--json"]);
         t.host.remote_revoke("--help".into()).await.unwrap();
         assert_eq!(t.argv(), ["remote", "devices", "rm", "--", "--help"]);
+    }
+
+    #[tokio::test]
+    async fn mcp_commands_reach_dat_as_data() {
+        let t = TestHost::new();
+        t.fake_dat_recording(r#"echo '["https://a.example"]'"#);
+        t.host.mcp_status().await.unwrap();
+        assert_eq!(t.argv(), ["mcp", "status", "--json"]);
+        assert_eq!(t.host.mcp_login_origins("--help".into()).await.unwrap(), ["https://a.example"]);
+        assert_eq!(t.argv(), ["mcp", "login", "--origins-only", "--", "--help"]);
+        t.host.mcp_login("loki".into(), vec!["https://a.example".into(), "https://b.example".into()]).await.unwrap();
+        assert_eq!(t.argv(), ["mcp", "login", "--yes-origins=https://a.example,https://b.example", "--", "loki"]);
     }
 
     #[tokio::test]

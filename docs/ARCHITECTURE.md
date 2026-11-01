@@ -519,6 +519,9 @@ the same chunk → `ESCALATED`. Quota waits do not count toward wall-clock budge
   decision, not protected).
   Agents return text/JSON; executors push, open PRs and post comments. The
   agent config schema has no way to grant a secret.
+- MCP upstream credentials exist only in the dat-mcp gateway; agents get a per-job
+  key bound to a tool grant (see
+  docs/superpowers/specs/2026-10-26-mcp-gateway-design.md).
 - Agents never push. Executors push only the team branch, never protected
   branches, and only after the pipeline state allows it.
 - The trigger keyword is only accepted from my account. All ticket/PR text is

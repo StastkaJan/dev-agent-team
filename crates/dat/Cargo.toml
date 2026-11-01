@@ -19,3 +19,4 @@ tempfile = { workspace = true }
 reqwest = { workspace = true }
 qrcode = { version = "0.14.1", default-features = false, features = ["svg"] }
 dat-relay = { version = "0.1.0", path = "../relay" }
+rustix = { version = "1", features = ["fs"] }

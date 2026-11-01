@@ -1,0 +1,734 @@
+//! dat side of the MCP gateway (spec §4.3): mcp.yaml, validation, gateway lifecycle, grants, prefetch, login.
+
+use crate::config::Agent;
+use anyhow::{bail, Context, Result};
+use dat_core::mcp::{Auth, GatewayConfig};
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+
+/// The profile's merged mcp.yaml. A relative `ca_file` is resolved against the profile
+/// directory: `config/local/<p>/<file>` if it exists, else `profiles/<p>/<file>`; afterwards
+/// every `ca_file` is an absolute path on the host (dat copies it into `data/mcp/etc/`).
+pub fn load(root: &Path, profile: &str) -> Result<GatewayConfig> {
+    let (_, merged) = crate::profile::layered(root, profile, "mcp.yaml")?;
+    let mut cfg: GatewayConfig = serde_yaml::from_value(merged)?;
+    for s in cfg.servers.values_mut() {
+        let Some(f) = &s.ca_file else { continue };
+        if Path::new(f).is_absolute() { continue; }
+        let local = crate::profile::overlay_dir(root, profile).join(f);
+        let p = if local.exists() { local } else { root.join("profiles").join(profile).join(f) };
+        s.ca_file = Some(p.display().to_string());
+    }
+    Ok(cfg)
+}
+
+/// Role references checked at job start (spec §5): `*` expands to every listed tool.
+pub fn resolve_tools(cfg: &GatewayConfig, a: &Agent) -> Result<BTreeMap<String, Vec<String>>> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (s, t) in &a.mcp {
+        let Some(sc) = cfg.servers.get(s) else { bail!("{}: unknown MCP server/tool {s}:{t}", a.role) };
+        let tools: Vec<String> = if t == "*" { sc.tools.keys().cloned().collect() }
+            else if sc.tools.contains_key(t) { vec![t.clone()] }
+            else { bail!("{}: unknown MCP server/tool {s}:{t}", a.role) };
+        let e = out.entry(s.clone()).or_default();
+        e.extend(tools);
+        e.sort();
+        e.dedup();
+    }
+    if let Some(p) = &a.prefetch {
+        if !cfg.prefetch.contains_key(p) { bail!("{}: unknown prefetch set {p}", a.role) }
+    }
+    Ok(out)
+}
+
+pub fn validate(cfg: &GatewayConfig, secrets: &HashMap<String, String>) -> Vec<String> {
+    let mut problems = vec![];
+    for (name, s) in &cfg.servers {
+        if !dat_core::mcp::valid_key(name) { problems.push(format!("server name {name:?}: letters, digits and - only")); }
+        if let Auth::Bearer(k) = &s.auth {
+            if secrets.get(k).is_none_or(|v| v.is_empty()) { problems.push(format!("{name}: {k} missing in .env")); }
+        }
+        if s.timeout_secs >= 60 {
+            problems.push(format!("{name}: timeout_secs {} must be below the Claude CLI's ~60 s tool timeout", s.timeout_secs));
+        }
+        if let Some(f) = &s.ca_file {
+            match std::fs::read(f) {
+                Err(e) => problems.push(format!("{name}: ca_file {f}: {e}")),
+                Ok(b) if !reqwest::Certificate::from_pem_bundle(&b).is_ok_and(|c| !c.is_empty()) =>
+                    problems.push(format!("{name}: ca_file {f}: no PEM certificate")),
+                Ok(_) => {}
+            }
+        }
+    }
+    for (set, entries) in &cfg.prefetch {
+        for e in entries {
+            if !cfg.servers.get(&e.server).is_some_and(|s| s.tools.contains_key(&e.tool)) {
+                problems.push(format!("prefetch {set}.{}: unknown {}:{}", e.name, e.server, e.tool));
+            }
+        }
+    }
+    problems
+}
+
+const GATEWAY: &str = "dat-mcp";
+const OUT_NET: &str = "dat-mcp-out";
+const HOST: &str = "http://127.0.0.1:8781";
+
+fn dir(root: &Path, sub: &str) -> std::path::PathBuf {
+    root.join("data/mcp").join(sub)
+}
+
+pub fn gateway_args(root: &Path, uid_gid: &str, image_id: &str) -> Vec<String> {
+    let v = |sub: &str, target: &str, mode: &str| ["-v".to_string(), format!("{}:{target}:{mode}", dir(root, sub).display())];
+    let mut a: Vec<String> = ["run", "-d", "--name", GATEWAY, "--restart", "unless-stopped", "--read-only", "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges", "--memory", "512m", "--cpus", "1", "--user", uid_gid,
+        "--label", &format!("dat.mcp.image={image_id}"), "--network", OUT_NET, "-p", "127.0.0.1:8781:8781"]
+        .map(String::from).to_vec();
+    a.extend(v("etc", "/etc/dat-mcp", "ro"));
+    a.extend(v("grants", "/grants", "ro"));
+    a.extend(v("oauth", "/oauth", "rw"));
+    a.extend(v("audit", "/audit", "rw"));
+    a.push("dat/mcp".into());
+    a
+}
+
+fn mkdir_private(d: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(d)?;
+    Ok(())
+}
+
+fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = path.with_extension("tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    f.write_all(data)?;
+    drop(f);
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// The host token if `ensure_gateway` created one; never creates it.
+pub fn read_host_token(root: &Path) -> Option<String> {
+    std::fs::read_to_string(dir(root, "etc/host.token")).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+}
+
+pub fn host_token(root: &Path) -> Result<String> {
+    let p = dir(root, "etc/host.token");
+    if let Ok(t) = std::fs::read_to_string(&p) {
+        return Ok(t.trim().to_string());
+    }
+    mkdir_private(p.parent().unwrap())?;
+    let t = crate::runner::random_key()?;
+    write_atomic(&p, t.as_bytes())?;
+    Ok(t)
+}
+
+pub fn write_grant(root: &Path, key: &str, g: &dat_core::mcp::Grant) -> Result<()> {
+    if !dat_core::mcp::valid_key(key) {
+        bail!("bad grant key");
+    }
+    let d = dir(root, "grants");
+    mkdir_private(&d)?;
+    write_atomic(&d.join(format!("{key}.json")), &serde_json::to_vec(g)?)
+}
+
+/// Per-attempt grant for a job: fresh key, expires after the job timeout plus slack.
+pub fn grant_for(root: &Path, job_id: &str, a: &Agent, tools: &BTreeMap<String, Vec<String>>) -> Result<crate::runner::McpJob> {
+    let key = crate::runner::random_key()?;
+    write_grant(root, &key, &dat_core::mcp::Grant {
+        job: job_id.into(), role: a.role.clone(), tools: tools.clone(), max_calls: a.mcp_max_calls,
+        expires: crate::db::now() as u64 + a.timeout_secs + 300 })?;
+    Ok(crate::runner::McpJob { key, servers: tools.keys().cloned().collect() })
+}
+
+pub fn sweep_expired_grants(root: &Path, now: u64) -> Result<usize> {
+    let mut n = 0;
+    for e in std::fs::read_dir(dir(root, "grants")).into_iter().flatten().flatten() {
+        if e.path().extension().is_none_or(|x| x != "json") {
+            continue; // in-flight .tmp writes
+        }
+        let g: Option<dat_core::mcp::Grant> = std::fs::read(e.path()).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        if g.is_none_or(|g| g.expires <= now) {
+            match std::fs::remove_file(e.path()) {
+                Ok(()) => n += 1,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => eprintln!("dat-mcp: sweeping {}: {err}", e.path().display()),
+            }
+        }
+    }
+    Ok(n)
+}
+
+fn unexpired_grants(root: &Path, now: u64) -> bool {
+    std::fs::read_dir(dir(root, "grants")).into_iter().flatten().flatten().any(|e| {
+        std::fs::read(e.path()).ok().and_then(|b| serde_json::from_slice::<dat_core::mcp::Grant>(&b).ok()).is_some_and(|g| g.expires > now)
+    })
+}
+
+/// Unix seconds to `YYYY-MM-DDTHH:MM:SSZ` (Howard Hinnant's civil_from_days).
+fn time_rfc3339(secs: i128) -> String {
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i128::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+pub fn resolve_relative(args: &serde_json::Map<String, serde_json::Value>, l: &dat_core::mcp::Limits, now: u64) -> serde_json::Map<String, serde_json::Value> {
+    let mut out = args.clone();
+    let Some(t) = &l.time_range else { return out };
+    for name in [&t.start, &t.end] {
+        let Some(s) = args.get(name).and_then(|v| v.as_str()) else { continue };
+        let secs = if s == "now" {
+            Some(now as i128)
+        } else {
+            s.strip_prefix('-').and_then(|d| dat_core::mcp::parse_duration(d).ok()).map(|d| now as i128 - d as i128)
+        };
+        if let Some(secs) = secs {
+            let v = match t.unit {
+                dat_core::mcp::TimeUnit::Ns => (secs * 1_000_000_000).to_string(),
+                dat_core::mcp::TimeUnit::Ms => (secs * 1_000).to_string(),
+                dat_core::mcp::TimeUnit::S => secs.to_string(),
+                dat_core::mcp::TimeUnit::Rfc3339 => time_rfc3339(secs),
+            };
+            out.insert(name.clone(), v.into());
+        }
+    }
+    out
+}
+
+fn docker(args: &[&str]) -> Result<std::process::Output> {
+    Ok(std::process::Command::new("docker").args(args).output()?)
+}
+
+/// Cross-process lock: dat serve, dat run, dat mcp login and the app are separate processes.
+/// The blocking flock runs on the blocking pool so it never stalls a runtime worker.
+async fn lock(root: &Path) -> Result<std::fs::File> {
+    for sub in ["etc", "grants", "oauth", "audit"] {
+        mkdir_private(&dir(root, sub))?;
+    }
+    let path = dir(root, ".lock");
+    tokio::task::spawn_blocking(move || -> Result<std::fs::File> {
+        let f = std::fs::File::create(path)?;
+        f.lock()?; // released on drop
+        Ok(f)
+    }).await?
+}
+
+/// Whether `docker network connect` failed only because the container is already attached.
+fn connect_benign(stderr: &str) -> bool {
+    stderr.contains("already exists")
+}
+
+fn ensure_connected() -> Result<()> {
+    let out = docker(&["network", "connect", "--alias", GATEWAY, crate::runner::NETWORK, GATEWAY])?;
+    let err = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() && !connect_benign(&err) {
+        bail!("connecting dat-mcp to {}: {err}", crate::runner::NETWORK);
+    }
+    Ok(())
+}
+
+fn docker_ok(args: &[&str]) -> Result<()> {
+    let out = docker(args)?;
+    if !out.status.success() {
+        bail!("docker {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr));
+    }
+    Ok(())
+}
+
+fn pending_path(root: &Path) -> std::path::PathBuf {
+    dir(root, "restart_pending")
+}
+
+/// New image id waiting for running jobs to finish before the gateway is recreated.
+pub fn restart_pending(root: &Path) -> Option<String> {
+    std::fs::read_to_string(pending_path(root)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// The file name a server's `ca_file` is copied to in `data/mcp/etc/`.
+fn ca_name(server: &str) -> String {
+    format!("{server}.ca.pem")
+}
+
+/// gateway.json always holds every prefetch set with relative times resolved, and `ca_file`
+/// as the copy's file name in etc/.
+fn resolved_config(cfg: &GatewayConfig, now: u64) -> GatewayConfig {
+    let mut c = cfg.clone();
+    for (name, s) in c.servers.iter_mut() {
+        if s.ca_file.is_some() { s.ca_file = Some(ca_name(name)); }
+    }
+    for e in c.prefetch.values_mut().flatten() {
+        if let Some(t) = cfg.servers.get(&e.server).and_then(|s| s.tools.get(&e.tool)) {
+            e.args = resolve_relative(&e.args, &t.limits, now);
+        }
+    }
+    c
+}
+
+pub async fn ensure_gateway(root: &Path, cfg: &GatewayConfig) -> Result<()> {
+    let _lock = lock(root).await?;
+    crate::runner::ensure_network(root)?;
+    if !docker(&["network", "inspect", OUT_NET])?.status.success() {
+        docker(&["network", "create", OUT_NET])?;
+    }
+    // etc/: config and secrets (only the names cfg references)
+    let env = crate::config::secrets(root)?;
+    let secrets: BTreeMap<&str, &str> = cfg.servers.values().filter_map(|s| match &s.auth {
+        Auth::Bearer(k) => env.get(k).map(|v| (k.as_str(), v.as_str())),
+        _ => None,
+    }).collect();
+    let now = crate::db::now() as u64;
+    for (name, s) in &cfg.servers {
+        if let Some(f) = &s.ca_file {
+            let pem = std::fs::read(f).with_context(|| format!("{name}: ca_file {f}"))?;
+            write_atomic(&dir(root, &format!("etc/{}", ca_name(name))), &pem)?;
+        }
+    }
+    write_atomic(&dir(root, "etc/gateway.json"), &serde_json::to_vec(&resolved_config(cfg, now))?)?;
+    write_atomic(&dir(root, "etc/secrets.json"), &serde_json::to_vec(&secrets)?)?;
+    host_token(root)?;
+    let image = String::from_utf8(docker(&["image", "inspect", "-f", "{{.Id}}", "dat/mcp"])?.stdout)?.trim().to_string();
+    if image.is_empty() {
+        bail!("image dat/mcp missing (see `dat doctor`)");
+    }
+    let label = String::from_utf8(docker(&["inspect", "-f", "{{index .Config.Labels \"dat.mcp.image\"}} {{.State.Running}}", GATEWAY])?.stdout)?;
+    let (have, running) = label.trim().split_once(' ').unwrap_or(("", "false"));
+    if !have.is_empty() && have != image {
+        if unexpired_grants(root, now) {
+            if restart_pending(root).as_deref() != Some(image.as_str()) {
+                write_atomic(&pending_path(root), image.as_bytes())?;
+                eprintln!("dat-mcp: restart pending (new image), jobs still running");
+            }
+        } else {
+            docker(&["rm", "-f", GATEWAY])?;
+        }
+    }
+    let exists = docker(&["inspect", GATEWAY])?.status.success();
+    if !exists {
+        let uid_gid = format!("{}:{}", crate::runner::id("-u")?, crate::runner::id("-g")?);
+        let out = std::process::Command::new("docker").args(gateway_args(root, &uid_gid, &image)).output()?;
+        if !out.status.success() && !String::from_utf8_lossy(&out.stderr).contains("is already in use") {
+            bail!("starting dat-mcp: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        let _ = std::fs::remove_file(pending_path(root));
+    } else if running != "true" {
+        docker_ok(&["start", GATEWAY])?;
+    }
+    ensure_connected()?;
+    reload(root).await?;
+    if !unexpired_grants(root, now) && !docker(&["exec", GATEWAY, "getent", "hosts", "example.com"])?.status.success() {
+        docker_ok(&["restart", GATEWAY])?;
+        ensure_connected()?;
+        reload(root).await?;
+    }
+    Ok(())
+}
+
+/// Request timeout: 10 s for /reload and /healthz, 60 s for the OAuth token exchange. Prefetch runs upstream calls (up to ~50 s each),
+/// so it gets a flat 300 s.
+fn call_timeout(path: &str) -> std::time::Duration {
+    std::time::Duration::from_secs(if path.starts_with("/prefetch/") { 300 } else if path.starts_with("/oauth/") { 60 } else { 10 })
+}
+
+async fn host_call(root: &Path, method: reqwest::Method, path: &str, body: Option<serde_json::Value>) -> Result<serde_json::Value> {
+    host_call_with(&host_token(root)?, method, path, body).await
+}
+
+async fn host_call_with(token: &str, method: reqwest::Method, path: &str, body: Option<serde_json::Value>) -> Result<serde_json::Value> {
+    let client = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(2)).timeout(call_timeout(path)).build()?;
+    let mut r = client.request(method, format!("{HOST}{path}")).bearer_auth(token);
+    if let Some(b) = body {
+        r = r.json(&b);
+    }
+    let resp = r.send().await?;
+    let status = resp.status();
+    let v: serde_json::Value = resp.json().await.unwrap_or_default();
+    if !status.is_success() {
+        bail!("dat-mcp {path}: {status} {}", v["error"].as_str().unwrap_or_default());
+    }
+    Ok(v)
+}
+
+async fn reload(root: &Path) -> Result<()> {
+    let mut last = None;
+    for _ in 0..20 {
+        match host_call(root, reqwest::Method::POST, "/reload", None).await {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                last = Some(e);
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        }
+    }
+    Err(last.unwrap())
+}
+
+pub async fn health(root: &Path) -> Result<BTreeMap<String, String>> {
+    Ok(serde_json::from_value(host_call(root, reqwest::Method::GET, "/healthz", None).await?)?)
+}
+
+/// The label a fresh upstream has until its first probe finishes.
+const NOT_CONNECTED: &str = "down: not connected yet";
+const GATEWAY_DOWN: &str = "down: gateway not running";
+
+/// Needed servers that are not `ok`, as `name (label)`.
+pub fn unhealthy(need: &[&String], health: &BTreeMap<String, String>) -> Vec<String> {
+    need.iter().filter(|s| health.get(s.as_str()).map(String::as_str) != Some("ok"))
+        .map(|s| format!("{s} ({})", health.get(s.as_str()).map(String::as_str).unwrap_or("unknown"))).collect()
+}
+
+/// Poll `fetch` every `every`, up to `max`, while a needed server is still "not connected yet"
+/// (the gateway probes new upstreams right after a reload; this waits for that probe).
+async fn settle<F, Fut>(need: &[&String], mut fetch: F, every: std::time::Duration, max: std::time::Duration)
+    -> Result<BTreeMap<String, String>>
+where F: FnMut() -> Fut, Fut: std::future::Future<Output = Result<BTreeMap<String, String>>> {
+    let until = tokio::time::Instant::now() + max;
+    loop {
+        let h = fetch().await?;
+        let pending = need.iter().any(|s| h.get(s.as_str()).map(String::as_str) == Some(NOT_CONNECTED));
+        if !pending || tokio::time::Instant::now() + every > until { return Ok(h); }
+        tokio::time::sleep(every).await;
+    }
+}
+
+/// Health of the gateway's servers once every needed one has finished its first probe
+/// (500 ms polls, up to 15 s). Shared by job start (flow) and `dat run`.
+pub async fn needed_health(root: &Path, need: &[&String]) -> Result<BTreeMap<String, String>> {
+    settle(need, || health(root), std::time::Duration::from_millis(500), std::time::Duration::from_secs(15)).await
+}
+
+/// `dat mcp status`: one label per configured server. Never starts the gateway or creates
+/// files; a gateway that isn't set up or doesn't answer reports every server as not running.
+pub async fn status(root: &Path, cfg: &GatewayConfig) -> BTreeMap<String, String> {
+    if cfg.servers.is_empty() { return BTreeMap::new(); }
+    let live: Option<BTreeMap<String, String>> = match read_host_token(root) {
+        None => None,
+        Some(t) => host_call_with(&t, reqwest::Method::GET, "/healthz", None).await.ok()
+            .and_then(|v| serde_json::from_value(v).ok()),
+    };
+    status_labels(cfg, live.as_ref())
+}
+
+fn status_labels(cfg: &GatewayConfig, live: Option<&BTreeMap<String, String>>) -> BTreeMap<String, String> {
+    cfg.servers.keys().map(|s| {
+        let label = match live {
+            None => GATEWAY_DOWN.to_string(),
+            Some(h) => h.get(s).cloned().unwrap_or_else(|| "down: not loaded by the gateway yet".into()),
+        };
+        (s.clone(), label)
+    }).collect()
+}
+
+pub async fn prefetch(root: &Path, cfg: &GatewayConfig, set: &str, job: &str, role: &str) -> Result<serde_json::Value> {
+    // Relative times are resolved here, in each tool's unit; the gateway passes prefetch args through.
+    // The lock covers only write + reload, never the long /prefetch call.
+    {
+        let _lock = lock(root).await?;
+        let now = crate::db::now() as u64;
+        write_atomic(&dir(root, "etc/gateway.json"), &serde_json::to_vec(&resolved_config(cfg, now))?)?;
+        reload(root).await?;
+    }
+    host_call(root, reqwest::Method::POST, &format!("/prefetch/{set}"), Some(serde_json::json!({"job": job, "role": role}))).await
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Callback {
+    Code { code: String, state: String },
+    Error { error: String, description: Option<String> },
+}
+
+/// Classifies the first request line of the OAuth redirect; None for anything but `/cb?...`.
+pub fn parse_cb(head: &str) -> Option<Callback> {
+    let path = head.lines().next()?.split(' ').nth(1)?;
+    let q = path.strip_prefix("/cb?")?;
+    let get = |k: &str| q.split('&').find_map(|kv| kv.strip_prefix(&format!("{k}="))).map(pct_decode);
+    if let Some(error) = get("error") {
+        return Some(Callback::Error { error, description: get("error_description") });
+    }
+    Some(Callback::Code { code: get("code")?, state: get("state")? })
+}
+
+/// Parses `GET /cb?code=..&state=..` from the first request line of the OAuth redirect.
+pub fn parse_callback(head: &str) -> Option<(String, String)> {
+    match parse_cb(head)? {
+        Callback::Code { code, state } => Some((code, state)),
+        Callback::Error { .. } => None,
+    }
+}
+
+fn hex(b: u8) -> Option<u8> {
+    match b { b'0'..=b'9' => Some(b - b'0'), b'a'..=b'f' => Some(b - b'a' + 10), b'A'..=b'F' => Some(b - b'A' + 10), _ => None }
+}
+
+fn pct_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) { out.push(h * 16 + l); i += 3; continue; }
+        }
+        out.push(if b[i] == b'+' { b' ' } else { b[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Starts an OAuth login: returns the origins to confirm, the authorize URL and the loopback listener.
+pub async fn login_start(root: &Path, server: &str) -> Result<(Vec<String>, String, tokio::net::TcpListener)> {
+    let cfg = load(root, &crate::profile::active_name(root))?;
+    ensure_gateway(root, &cfg).await?;
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let redirect = format!("http://127.0.0.1:{}/cb", l.local_addr()?.port());
+    let v = host_call(root, reqwest::Method::POST, &format!("/oauth/{server}/start"), Some(serde_json::json!({"redirect_uri": redirect}))).await?;
+    Ok((serde_json::from_value(v["origins"].clone())?, v["authorize_url"].as_str().unwrap_or_default().into(), l))
+}
+
+/// Waits for the browser callback (5 min) and completes the exchange with the confirmed origins.
+pub async fn login_finish(root: &Path, server: &str, l: tokio::net::TcpListener, accepted: Vec<String>) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (code, state) = tokio::time::timeout(std::time::Duration::from_secs(300), async {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else { continue };
+            let mut buf = vec![0u8; 8192];
+            let n = match tokio::time::timeout(std::time::Duration::from_secs(5), s.read(&mut buf)).await {
+                Ok(Ok(n)) => n,
+                _ => continue,
+            };
+            let reply = |body: &str, status: &str| format!("HTTP/1.1 {status}\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n{body}");
+            match parse_cb(&String::from_utf8_lossy(&buf[..n])) {
+                Some(Callback::Code { code, state }) => {
+                    let _ = s.write_all(reply("<p>Logged in. You can close this tab.</p>", "200 OK").as_bytes()).await;
+                    return anyhow::Ok((code, state));
+                }
+                Some(Callback::Error { error, description }) => {
+                    let _ = s.write_all(reply("<p>Login failed. You can close this tab.</p>", "200 OK").as_bytes()).await;
+                    bail!("authorization failed: {error}{}", description.map(|d| format!(" ({d})")).unwrap_or_default());
+                }
+                None => { let _ = s.write_all(reply("", "404 Not Found").as_bytes()).await; }
+            }
+        }
+    }).await.context("no browser callback within 5 minutes")??;
+    host_call(root, reqwest::Method::POST, &format!("/oauth/{server}/finish"),
+        Some(serde_json::json!({"code": code, "state": state, "accepted_origins": accepted}))).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn callback_decoding_is_byte_safe() {
+        assert_eq!(parse_callback("GET /cb?code=%a\u{e9}&state=x HTTP/1.1"), Some(("%a\u{e9}".into(), "x".into())));
+        assert_eq!(parse_callback("GET /cb?code=%zz&state=x HTTP/1.1"), Some(("%zz".into(), "x".into())));
+        assert_eq!(parse_callback("GET /cb?code=%+1&state=x HTTP/1.1"), Some(("% 1".into(), "x".into())));
+    }
+
+    #[test]
+    fn callback_error_is_classified() {
+        assert_eq!(parse_cb("GET /cb?error=access_denied&error_description=No+thanks&state=s HTTP/1.1"),
+            Some(Callback::Error { error: "access_denied".into(), description: Some("No thanks".into()) }));
+        assert_eq!(parse_cb("GET /cb?code=c&state=s HTTP/1.1"), Some(Callback::Code { code: "c".into(), state: "s".into() }));
+    }
+
+    #[test]
+    fn parses_callback() {
+        assert_eq!(parse_callback("GET /cb?code=abc&state=x%2Fy HTTP/1.1\r\n"), Some(("abc".into(), "x/y".into())));
+        assert_eq!(parse_callback("GET /other HTTP/1.1\r\n"), None);
+        assert_eq!(parse_callback("GET /cb?code=a%2&state=s HTTP/1.1\r\n"), Some(("a%2".into(), "s".into())));
+    }
+
+    fn cfg() -> GatewayConfig {
+        serde_yaml::from_str("servers:\n  loki:\n    url: http://x\n    auth: {bearer: MCP_LOKI_TOKEN}\n    tools: {q: {}, l: {}}\nprefetch:\n  snap: [{as: a, server: loki, tool: q}]").unwrap()
+    }
+
+    #[test]
+    fn resolves_and_validates() {
+        let mut a = crate::config::test_agent("log_checker");
+        a.mcp = vec![("loki".into(), "*".into())];
+        a.prefetch = Some("snap".into());
+        assert_eq!(resolve_tools(&cfg(), &a).unwrap()["loki"], ["l", "q"]);
+        a.mcp = vec![("loki".into(), "nope".into())];
+        assert!(resolve_tools(&cfg(), &a).unwrap_err().to_string().contains("log_checker: unknown MCP server/tool loki:nope"));
+        a.mcp = vec![];
+        a.prefetch = Some("missing".into());
+        assert!(resolve_tools(&cfg(), &a).is_err());
+        let problems = validate(&cfg(), &Default::default());
+        assert!(problems.iter().any(|p| p.contains("MCP_LOKI_TOKEN")));
+    }
+
+    #[test]
+    fn layered_mcp_yaml() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("profiles/p")).unwrap();
+        std::fs::create_dir_all(d.path().join("config/local/p")).unwrap();
+        std::fs::write(d.path().join("profiles/p/mcp.yaml"), "servers:\n  loki: {url: http://team, tools: {q: {}}}").unwrap();
+        std::fs::write(d.path().join("config/local/p/mcp.yaml"), "servers:\n  loki: {url: http://mine}").unwrap();
+        assert_eq!(load(d.path(), "p").unwrap().servers["loki"].url, "http://mine");
+        assert!(load(d.path(), "none").unwrap().servers.is_empty());
+    }
+
+    #[test]
+    fn gateway_args_are_hardened() {
+        let a = gateway_args(Path::new("/r"), "1000:1000", "sha256:abc").join(" ");
+        for want in ["--user 1000:1000", "--read-only", "--cap-drop ALL", "--security-opt no-new-privileges",
+            "--memory 512m", "--cpus 1", "--network dat-mcp-out", "-p 127.0.0.1:8781:8781", "-v /r/data/mcp/etc:/etc/dat-mcp:ro",
+            "-v /r/data/mcp/grants:/grants:ro", "-v /r/data/mcp/oauth:/oauth:rw", "-v /r/data/mcp/audit:/audit:rw",
+            "--label dat.mcp.image=sha256:abc", "--restart unless-stopped"] {
+            assert!(a.contains(want), "{want}");
+        }
+        assert!(!a.contains(" -e "), "no env: secrets live in etc/");
+    }
+
+    #[test]
+    fn grants_and_sweep() {
+        let d = tempfile::tempdir().unwrap();
+        let g = |exp| dat_core::mcp::Grant { job: "j".into(), role: "r".into(), tools: Default::default(), max_calls: 1, expires: exp };
+        write_grant(d.path(), "live", &g(200)).unwrap();
+        write_grant(d.path(), "dead", &g(50)).unwrap();
+        assert!(write_grant(d.path(), "../x", &g(200)).is_err());
+        assert_eq!(sweep_expired_grants(d.path(), 100).unwrap(), 1);
+        assert!(d.path().join("data/mcp/grants/live.json").exists());
+        assert!(!d.path().join("data/mcp/grants/dead.json").exists());
+    }
+
+    #[test]
+    fn relative_prefetch_times() {
+        let l: dat_core::mcp::Limits = serde_json::from_value(serde_json::json!({"time_range":
+            {"start": "start", "end": "end", "unit": "ns", "max": "6h", "default": "1h"}})).unwrap();
+        let args = serde_json::json!({"start": "-7d", "end": "now", "query": "q"}).as_object().unwrap().clone();
+        let r = resolve_relative(&args, &l, 1_000_000);
+        assert_eq!(r["end"], "1000000000000000");
+        assert_eq!(r["start"], ((1_000_000 - 7 * 86400) as i128 * 1_000_000_000).to_string());
+        assert_eq!(r["query"], "q");
+    }
+
+    #[test]
+    fn rfc3339_formatting() {
+        assert_eq!(time_rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(time_rfc3339(1_800_000_000), "2027-01-15T08:00:00Z");
+    }
+
+    #[test]
+    fn host_token_is_created_once_with_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let t = host_token(d.path()).unwrap();
+        assert_eq!(t.len(), 32);
+        assert_eq!(host_token(d.path()).unwrap(), t);
+        let m = std::fs::metadata(d.path().join("data/mcp/etc/host.token")).unwrap().permissions().mode();
+        assert_eq!(m & 0o777, 0o600);
+    }
+
+    #[test]
+    fn connect_errors_benign_only_when_already_attached() {
+        assert!(connect_benign("Error response from daemon: endpoint with name dat-mcp already exists in network dat-agents"));
+        assert!(!connect_benign("Error response from daemon: No such container: dat-mcp"));
+    }
+
+    #[test]
+    fn resolved_config_covers_every_set() {
+        let c: GatewayConfig = serde_yaml::from_str("servers:\n  l:\n    url: http://x\n    tools:\n      q: {limits: {time_range: {start: s, end: e, unit: s, max: 6h, default: 1h}}}\nprefetch:\n  a: [{as: x, server: l, tool: q, args: {s: -1h, e: now}}]\n  b: [{as: y, server: l, tool: q, args: {s: -2h}}]").unwrap();
+        let r = resolved_config(&c, 10_000);
+        assert_eq!(r.prefetch["a"][0].args["s"], "6400");
+        assert_eq!(r.prefetch["a"][0].args["e"], "10000");
+        assert_eq!(r.prefetch["b"][0].args["s"], "2800");
+    }
+
+    #[test]
+    fn validate_reports_timeout_and_ca_file() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = cfg();
+        let secrets: HashMap<String, String> = [("MCP_LOKI_TOKEN".to_string(), "t".to_string())].into();
+        assert!(validate(&c, &secrets).is_empty());
+        let loki = c.servers.get_mut("loki").unwrap();
+        loki.timeout_secs = 60;
+        loki.ca_file = Some(d.path().join("missing.pem").display().to_string());
+        let p = validate(&c, &secrets).join("; ");
+        assert!(p.contains("loki: timeout_secs 60 must be below the Claude CLI's ~60 s tool timeout"), "{p}");
+        assert!(p.contains("loki: ca_file") && p.contains("missing.pem"), "{p}");
+        std::fs::write(d.path().join("missing.pem"), "not pem").unwrap();
+        assert!(validate(&c, &secrets).join("; ").contains("no PEM certificate"));
+    }
+
+    #[test]
+    fn ca_file_is_profile_relative_and_copied_by_name() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("profiles/p")).unwrap();
+        std::fs::create_dir_all(d.path().join("config/local/p")).unwrap();
+        std::fs::write(d.path().join("profiles/p/mcp.yaml"),
+            "servers:\n  a: {url: http://a, ca_file: team.pem, tools: {q: {}}}\n  b: {url: http://b, ca_file: mine.pem, tools: {q: {}}}\n  c: {url: http://c, ca_file: /etc/ssl/x.pem, tools: {q: {}}}").unwrap();
+        std::fs::write(d.path().join("config/local/p/mine.pem"), "x").unwrap();
+        let c = load(d.path(), "p").unwrap();
+        assert_eq!(c.servers["a"].ca_file.as_deref(), Some(d.path().join("profiles/p/team.pem").to_str().unwrap()));
+        assert_eq!(c.servers["b"].ca_file.as_deref(), Some(d.path().join("config/local/p/mine.pem").to_str().unwrap()));
+        assert_eq!(c.servers["c"].ca_file.as_deref(), Some("/etc/ssl/x.pem"));
+        let r = resolved_config(&c, 0);
+        assert_eq!(r.servers["a"].ca_file.as_deref(), Some("a.ca.pem"));
+        assert_eq!(r.servers["c"].ca_file.as_deref(), Some("c.ca.pem"));
+    }
+
+    #[tokio::test]
+    async fn settle_waits_only_for_not_connected_yet() {
+        let (loki, other) = ("loki".to_string(), "other".to_string());
+        let ms = std::time::Duration::from_millis;
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let labels = |n: usize| -> BTreeMap<String, String> {
+            let l = if n < 2 { NOT_CONNECTED } else { "ok" };
+            [("loki".to_string(), l.to_string()), ("other".to_string(), NOT_CONNECTED.to_string())].into()
+        };
+        let fetch = || { let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst); async move { Ok(labels(n)) } };
+        let h = settle(&[&loki], fetch, ms(1), ms(1000)).await.unwrap();
+        assert_eq!(h["loki"], "ok");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        // an unneeded server never delays; a real down reason is final at once
+        calls.store(5, std::sync::atomic::Ordering::SeqCst);
+        let fetch = || { let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst); async move { Ok(labels(n)) } };
+        settle(&[&loki], fetch, ms(1), ms(1000)).await.unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 6);
+        // gives up after max with the last answer
+        let fetch = || async { Ok(labels(0)) };
+        let h = settle(&[&other], fetch, ms(5), ms(20)).await.unwrap();
+        assert_eq!(h["other"], NOT_CONNECTED);
+        assert_eq!(unhealthy(&[&loki, &other], &labels(0)), [format!("loki ({NOT_CONNECTED})"), format!("other ({NOT_CONNECTED})")]);
+    }
+
+    #[tokio::test]
+    async fn status_without_servers_or_gateway_touches_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(status(d.path(), &GatewayConfig::default()).await.is_empty());
+        // servers but no host token: the gateway was never set up
+        let s = status(d.path(), &cfg()).await;
+        assert_eq!(s["loki"], GATEWAY_DOWN);
+        assert!(!d.path().join("data").exists(), "status must not create files");
+        let live: BTreeMap<String, String> = [("loki".to_string(), "ok".to_string()), ("gone".to_string(), "ok".to_string())].into();
+        let l = status_labels(&cfg(), Some(&live));
+        assert_eq!(l.len(), 1);
+        assert_eq!(l["loki"], "ok");
+    }
+
+    #[test]
+    fn sweep_skips_tmp_and_pending_marker_reads() {
+        let d = tempfile::tempdir().unwrap();
+        let gd = d.path().join("data/mcp/grants");
+        std::fs::create_dir_all(&gd).unwrap();
+        std::fs::write(gd.join("x.tmp"), "partial").unwrap();
+        assert_eq!(sweep_expired_grants(d.path(), 100).unwrap(), 0);
+        assert!(gd.join("x.tmp").exists());
+        assert_eq!(restart_pending(d.path()), None);
+        std::fs::write(d.path().join("data/mcp/restart_pending"), "sha256:n\n").unwrap();
+        assert_eq!(restart_pending(d.path()).as_deref(), Some("sha256:n"));
+    }
+}

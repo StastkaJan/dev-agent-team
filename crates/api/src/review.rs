@@ -10,6 +10,8 @@ pub struct Review {
     pub base: String,
     pub branch: Option<String>,
     pub pr_url: Option<String>,
+    /// The diff is only what came after the last push to the PR.
+    pub incremental: bool,
     pub pr_body: Option<String>,
     /// Review track: team-drafted comments (verified findings) to prefill.
     pub pr_review: bool,
@@ -27,7 +29,7 @@ impl Host {
                 .query_row("SELECT ctx FROM issues WHERE key = ?1", [&key], |r| r.get::<_, String>(0))
                 .map_err(|e| format!("{key}: {e}"))
                 .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))?;
-            let (Some(wt), Some(base)) = (ctx["worktree"].as_str(), ctx["base_sha"].as_str()) else {
+            let (Some(wt), Some(base)) = (ctx["worktree"].as_str(), since(&ctx)) else {
                 return Err("no code yet: the team hasn't started this issue's worktree".into());
             };
             if let Some(worker) = ctx["worker"].as_str() {
@@ -36,7 +38,7 @@ impl Host {
             let diff = branch_diff(std::path::Path::new(wt), base)?;
             Ok((ctx, diff))
         }).await.map_err(|e| e.to_string())??;
-        let base = ctx["base_sha"].as_str().unwrap_or_default();
+        let base = since(&ctx).unwrap_or_default();
         let config = self.settings().await?;
         let provider = config["repos"].as_array().and_then(|repos| repos.iter().find(|r| r["name"] == ctx["repo"]))
             .and_then(|r| r["vcs"].as_str()).map(String::from);
@@ -46,11 +48,17 @@ impl Host {
             base: base.to_string(),
             branch: ctx["branch"].as_str().map(String::from),
             pr_url: ctx["pr"]["url"].as_str().map(String::from),
+            incremental: ctx["pushed_sha"].is_string(),
             pr_body: ctx["pr_body"].as_str().map(String::from),
             pr_review: ctx["review"].is_object(),
-            drafts: ctx["review"]["findings"].as_array().cloned().unwrap_or_default(),
+            drafts: ctx["review"]["findings"].as_array().or(ctx["self_review"]["findings"].as_array()).cloned().unwrap_or_default(),
         })
     }
+}
+
+/// Where the diff starts. After a push, only what came since it: the PR already has the rest.
+fn since(ctx: &Value) -> Option<&str> {
+    ctx["pushed_sha"].as_str().or(ctx["base_sha"].as_str())
 }
 
 /// Largest diff the app shows.
@@ -92,6 +100,7 @@ fn branch_diff(wt: &std::path::Path, base: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use crate::testing::TestHost;
+    use serde_json::Value;
 
     #[tokio::test]
     async fn review_needs_a_local_worktree() {
@@ -151,6 +160,24 @@ mod tests {
         let r = t.host.review("T-1".into()).await.unwrap();
         assert!(r.diff.contains("-one\n+two\n"), "{}", r.diff);
         assert_eq!((r.branch.as_deref(), r.provider.as_deref(), r.pr_body.as_deref(), r.pr_review), (Some("feature"), Some("github"), Some("body"), false));
+    }
+
+    #[tokio::test]
+    async fn after_a_push_review_shows_only_what_came_since() {
+        let t = TestHost::new();
+        t.fake_dat(r#"echo '{}'"#);
+        let mut ctx: Value = serde_json::from_str(&repo_with_branch(&t, "two\n")).unwrap();
+        let repo = t.dir.path().join("repo");
+        let pushed = git(&repo, &["rev-parse", "HEAD"]);
+        std::fs::write(repo.join("a.txt"), "three\n").unwrap();
+        git(&repo, &["commit", "-qam", "after push"]);
+        ctx["pushed_sha"] = pushed.clone().into();
+        ctx["self_review"] = serde_json::json!({"findings": [{"body": "check this"}]});
+        t.host.open().unwrap().execute("INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('T-1', 'CHUNKS', 1, 1, ?1)", [ctx.to_string()]).unwrap();
+        let r = t.host.review("T-1".into()).await.unwrap();
+        assert!(r.diff.contains("-two\n+three\n") && !r.diff.contains("-one"), "{}", r.diff);
+        assert_eq!((r.base.as_str(), r.incremental), (pushed.as_str(), true));
+        assert_eq!(r.drafts, [serde_json::json!({"body": "check this"})]);
     }
 
     #[tokio::test]

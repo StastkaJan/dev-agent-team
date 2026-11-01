@@ -39,6 +39,7 @@ export default function Settings() {
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [added, setAdded] = useState<string[]>([]);
   const [doctor, setDoctor] = useState<{ name: string; ok: boolean; warn?: boolean; detail: string }[] | null>(null);
+  const [mcp, setMcp] = useState<{ servers: Record<string, string>; restart_pending: boolean } | null>(null);
   const [checks, setChecks] = useState<{ name: string; error: string | null }[] | null>(null);
 
   const load = useCallback(async () => {
@@ -53,6 +54,23 @@ export default function Settings() {
       .then(setDoctor).catch((e) => setError(String(e)));
   }, []);
   useEffect(() => { checkSetup(); }, [checkSetup]);
+  const loadMcp = useCallback(() => {
+    invoke<{ servers: Record<string, string>; restart_pending: boolean }>("mcp_status")
+      .then(setMcp).catch((e) => setError(String(e)));
+  }, []);
+  useEffect(() => { loadMcp(); }, [loadMcp]);
+  const mcpLogin = async (server: string) => {
+    setBusy(true); setError(null); setNotice("");
+    try {
+      const origins = await invoke<string[]>("mcp_login_origins", { server });
+      if (confirm(`Trust these sign-in servers for ${server}?\n\n${origins.join("\n")}`)) {
+        await invoke("mcp_login", { server, origins });
+        setNotice(`${server}: logged in.`);
+      }
+      loadMcp();
+    } catch (e) { setError(String(e)); }
+    finally { setBusy(false); }
+  };
 
   const run = async (action: string, input: unknown, message: string, replace = false) => {
     setBusy(true); setError(null); setNotice("");
@@ -137,6 +155,14 @@ export default function Settings() {
             <td><span className={!c.ok ? "error" : c.warn ? "settings-warning" : "settings-configured"}>{!c.ok ? "Needs setup" : c.warn ? "Warning" : "OK"}</span></td>
             <td className={c.ok && !c.warn ? "muted" : ""}>{c.detail}</td>
           </tr>)}</tbody></table>}
+        </section>
+        <section className="card"><div className="toolbar"><h3>MCP servers</h3><button onClick={loadMcp}>Refresh</button></div>
+          {!mcp ? <p className="muted">Checking…</p> : Object.keys(mcp.servers).length === 0 ? <p className="muted">No MCP servers configured.</p> : <table><tbody>{Object.entries(mcp.servers).map(([name, state]) => <tr key={name}>
+            <td className="nowrap">{name}</td>
+            <td><span className={state === "ok" ? "settings-configured" : "error"}>{state === "ok" ? "OK" : state === "needs_login" ? "Needs login" : "Down"}</span></td>
+            <td className={state === "ok" ? "muted" : ""}>{state === "needs_login" ? <button disabled={busy} onClick={() => mcpLogin(name)}>Log in</button> : state === "ok" ? "" : state.replace(/^down:\s*/, "")}</td>
+          </tr>)}</tbody></table>}
+          {mcp?.restart_pending && <p className="muted">Restart pending (new image).</p>}
         </section>
         <section className="card"><h3>Ticket tracker</h3>
           <label>Tracker<select value={data.tracker.kind} onChange={(e) => patch({ tracker: { ...data.tracker, kind: e.target.value } })}><option value="jira">Jira</option><option value="local">Local sandbox</option></select></label>

@@ -1,0 +1,93 @@
+#!/usr/bin/env node
+// Runs a shell command in the run's box through the job's dat socket (spec §4.1).
+// Protocol: one request line, then {"out"} lines, then a final {"exit", ...} line.
+// The write side stays open until the end: the gateway reads EOF as a disconnect.
+'use strict';
+const net = require('node:net');
+
+// The agent's own command limit (Bash: 1800 s at most) also covers the wait for the box lock
+// and a cold box start; calls leave this much of it for those.
+const HEADROOM = 120;
+const DEFAULT_TIMEOUT = 600 - HEADROOM;
+const MAX_TIMEOUT = 1800 - HEADROOM;
+
+const USAGE = 'usage: dat-box [--service <svc>] [--timeout <secs>] -- \'<shell command>\'\n' +
+  '  Runs <shell command> (one quoted argument) with sh -c in the project\'s stack (default service unless --service).\n' +
+  `  Default timeout ${DEFAULT_TIMEOUT} s, at most ${MAX_TIMEOUT} s. Exit code is the command's; 124 timed out, 125 dat error.\n`;
+
+function fail(msg) { process.stderr.write(`dat-box: ${msg}\n${USAGE}`); process.exit(2); }
+
+const argv = process.argv.slice(2);
+let service = null, timeout = null, cmd = null;
+for (let i = 0; i < argv.length; i++) {
+  const a = argv[i];
+  if (a === '--help' || a === '-h') { process.stdout.write(USAGE); process.exit(0); }
+  else if (a === '--') { cmd = argv.slice(i + 1).join(' '); break; }
+  else if (a === '--service') {
+    service = argv[++i];
+    if (!service || service.startsWith('-')) fail('--service needs a name');
+  }
+  else if (a === '--timeout') {
+    const v = argv[++i];
+    if (!/^[1-9][0-9]*$/.test(v || '')) fail(`--timeout needs a positive number of seconds, got ${JSON.stringify(v)}`);
+    timeout = Number(v);
+  }
+  else fail(`unknown option ${JSON.stringify(a)}`);
+}
+if (!cmd || !cmd.trim()) fail('no command given (put it after --)');
+// DAT_BOX_CAP: the job's agent has a shorter command limit (Codex).
+const cap = Number(process.env.DAT_BOX_CAP || 0);
+const max = cap > 0 ? Math.max(60, Math.min(MAX_TIMEOUT, cap - HEADROOM)) : MAX_TIMEOUT;
+if (timeout !== null && timeout > max) process.stderr.write(`dat-box: timeout capped at ${max} s in this job\n`);
+timeout = Math.min(timeout === null ? DEFAULT_TIMEOUT : timeout, max);
+
+const sock = process.env.DAT_BOX_SOCK || '/run/dat/box.sock';
+const c = net.createConnection(sock);
+let buf = '', ended = false;
+
+// Ends the call; node exits once stdout and stderr have drained (process.exit would drop what
+// a slow reader hasn't taken yet).
+function end(code) {
+  ended = true;
+  process.exitCode = code;
+  c.destroy();
+}
+
+c.on('error', (e) => {
+  if (!ended) {
+    process.stderr.write(`dat-box isn't available in this job (${e.code || e.message}); checks run in the project's stack after your job\n`);
+    end(2);
+  }
+});
+c.on('connect', () => c.write(JSON.stringify({ command: cmd, service, timeout }) + '\n'));
+
+c.setEncoding('utf8');
+c.on('data', (d) => {
+  buf += d;
+  let i;
+  while (!ended && (i = buf.indexOf('\n')) >= 0) {
+    const line = buf.slice(0, i);
+    buf = buf.slice(i + 1);
+    if (!line) continue;
+    let m;
+    try { m = JSON.parse(line); } catch {
+      process.stderr.write('[dat] bad reply from gateway\n');
+      end(125);
+      return;
+    }
+    if ('out' in m) (m.out.startsWith('[dat] ') ? process.stderr : process.stdout).write(m.out);
+    else end(finish(m));
+  }
+});
+c.on('close', () => {
+  if (!ended) { process.stderr.write('dat-box: the connection closed before the command finished\n'); end(125); }
+});
+
+// Reports the final line; returns the exit code.
+function finish(f) {
+  if (f.reverted && f.reverted.length) process.stderr.write(`dat-box: reverted read-only files: ${f.reverted.join(', ')}\n`);
+  if (f.error) process.stderr.write(`dat-box: ${f.error}\n`);
+  if (f.timed_out) { process.stderr.write(`dat-box: timed out after ${Math.round(f.secs)} s\n`); return 124; }
+  if (f.exit === null || f.exit === undefined) return 125;
+  return f.exit;
+}

@@ -41,7 +41,7 @@ async fn run_cmd(root: &Path, repo: &Repo, wt: &Path, name: &str, cmd: &str) -> 
     let hosts: Vec<&str> = REGISTRIES.iter().copied().chain(repo.egress.iter().map(String::as_str)).collect();
     std::fs::write(&allow, hosts.join("\n"))?;
     let container = format!("dat-gate-{key}");
-    let _cleanup = crate::runner::ContainerCleanup { name: container.clone(), allow };
+    let _cleanup = crate::runner::ContainerCleanup { name: container.clone(), allow, grant: None };
     let proxy = format!("http://{key}:x@dat-proxy:3128");
     let uid = String::from_utf8(std::process::Command::new("id").arg("-u").output()?.stdout)?;
     let gid = String::from_utf8(std::process::Command::new("id").arg("-g").output()?.stdout)?;
@@ -50,6 +50,7 @@ async fn run_cmd(root: &Path, repo: &Repo, wt: &Path, name: &str, cmd: &str) -> 
         .args(crate::runner::root_labels(root))
         .args(["--network", NETWORK, "--user"])
         .arg(format!("{}:{}", uid.trim(), gid.trim()))
+        .args(repo.hosts.iter().flat_map(|h| ["--add-host".to_string(), h.replace('=', ":")]))
         .args(["-e", "HOME=/tmp", "--read-only", "--tmpfs", "/tmp:exec,size=2g"])
         .args(["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "4g", "--cpus", "2"])
         .args(["-e", &format!("HTTPS_PROXY={proxy}"), "-e", &format!("HTTP_PROXY={proxy}")])
@@ -117,6 +118,7 @@ async fn run_host(root: &Path, repo: &Repo, wt: &Path, cmd: &str) -> Result<Gate
 }
 
 async fn run(t: &Target, name: &str, cmd: &str) -> Result<GateResult> {
+    (t.sink)("gate_started", serde_json::json!({"name": name}));
     if t.repo.stack.is_some() {
         crate::stack::exec(t, name, cmd).await
     } else {
@@ -135,6 +137,7 @@ pub async fn setup(t: &Target) -> Result<Option<GateResult>> {
     }
     let mut r = None;
     if let Some(cmd) = &c.setup_host {
+        (t.sink)("gate_started", serde_json::json!({"name": "setup_host"}));
         r = Some(run_host(&t.root, &t.repo, wt, cmd).await?);
     }
     if let (Some(cmd), true) = (&c.setup, r.as_ref().is_none_or(|r| r.ok)) {
@@ -212,6 +215,19 @@ mod tests {
             GIT_CONFIG_VALUE_0=false\nGIT_CONFIG_VALUE_1=/dev/null");
         let config = std::fs::read_to_string(src.join(".git/config")).unwrap();
         assert!(!config.contains("remote"), "the source repo's config is untouched: {config}");
+    }
+
+    #[tokio::test]
+    async fn gates_announce_their_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo: Repo = serde_yaml::from_str("vcs: local\ncommands: {setup_host: 'true'}").unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let s = seen.clone();
+        let sink: crate::stack::Sink = std::sync::Arc::new(move |k, d| s.lock().unwrap().push((k.to_string(), d)));
+        let t = crate::stack::Target { root: tmp.path().into(), key: "KEY-1".into(), repo_name: "r".into(), repo, wt: tmp.path().into(),
+            base_sha: None, boxes: Default::default(), managed: false, sink, shipped: None };
+        assert!(setup(&t).await.unwrap().unwrap().ok);
+        assert_eq!(*seen.lock().unwrap(), [("gate_started".to_string(), serde_json::json!({"name": "setup_host"}))]);
     }
 
     #[tokio::test]
