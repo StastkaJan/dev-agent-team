@@ -139,6 +139,14 @@ impl Client {
             .await
     }
 
+    /// Detach a session: its output stream ends now (the connection task drops it as the call
+    /// goes out; the host sends no `term-detached` for this), then the host drops the attachment.
+    pub async fn term_detach(&self, session: u32) -> Result<(), String> {
+        self.call("term_detach", serde_json::json!({ "session": session }))
+            .await
+            .map(|_| ())
+    }
+
     /// Keystrokes for an attached session; sessions the host doesn't know are ignored there.
     pub fn term_input(&self, session: u32, data: Vec<u8>) -> Result<(), String> {
         self.tx
@@ -393,4 +401,60 @@ pub async fn pair(code: &PairCode, me: &Keypair, device_name: &str) -> Result<Pa
     })
     .await
     .map_err(|_| anyhow!("pairing timed out"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frames::Plain;
+    use crate::testlink::pipe;
+
+    /// The next call the host side receives: (id, name, args).
+    async fn next_call<F: FrameIo>(host: &mut F) -> (u64, String, Value) {
+        match host.recv().await.unwrap() {
+            Some(Frame::Json(v)) => match serde_json::from_value::<Msg>(v).unwrap() {
+                Msg::Call { id, call, args } => (id, call, args),
+                _ => panic!("not a call"),
+            },
+            _ => panic!("not a call"),
+        }
+    }
+
+    async fn answer<F: FrameIo>(host: &mut F, id: u64, ok: Value) {
+        let v = serde_json::to_value(Msg::Ok { id, ok }).unwrap();
+        host.send(&Frame::Json(v)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn term_detach_ends_the_stream_without_an_event() {
+        let (a, b) = pipe();
+        let cl = Arc::new(Client::start(Plain::new(a), ClientOptions::default()));
+        let mut host = Plain::new(b);
+        let attaching = tokio::spawn({
+            let cl = cl.clone();
+            async move { cl.term_attach("dat-1", 80, 24).await }
+        });
+        let (id, call, _) = next_call(&mut host).await;
+        assert_eq!(call, "term_attach");
+        answer(&mut host, id, serde_json::json!({ "session": 4 })).await;
+        let mut st = attaching.await.unwrap().unwrap();
+        host.send(&Frame::Term {
+            session: 4,
+            data: b"hi".to_vec(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(st.output.recv().await.unwrap(), b"hi");
+        let detaching = tokio::spawn({
+            let cl = cl.clone();
+            async move { cl.term_detach(4).await }
+        });
+        let (id, call, args) = next_call(&mut host).await;
+        assert_eq!(call, "term_detach");
+        assert_eq!(args, serde_json::json!({ "session": 4 }));
+        let ended = tokio::time::timeout(Duration::from_secs(2), st.output.recv()).await;
+        assert_eq!(ended.expect("the stream ends on detach"), None);
+        answer(&mut host, id, Value::Null).await;
+        detaching.await.unwrap().unwrap();
+    }
 }

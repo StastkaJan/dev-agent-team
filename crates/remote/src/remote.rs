@@ -104,6 +104,14 @@ impl Remote {
         }
     }
 
+    /// Detach a session of the current connection; its stream ends.
+    pub async fn term_detach(&self, session: u32) -> Result<(), String> {
+        match self.client() {
+            Some(c) => c.term_detach(session).await,
+            None => Err("disconnected".into()),
+        }
+    }
+
     fn client(&self) -> Option<Arc<Client>> {
         self.inner.client.lock().expect("client lock").clone()
     }

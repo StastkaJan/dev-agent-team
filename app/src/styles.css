@@ -380,10 +380,11 @@ table.clickable tbody tr.flow-row { cursor: default; background: var(--bg); } .f
 .terms-new { border: 1px dashed var(--line) !important; border-radius: 6px; color: var(--muted) !important; }
 .terms-new.on, .terms-new:hover { color: var(--text) !important; border-color: var(--accent) !important; }
 .terms .error button, .terms-closed button { border: 1px solid var(--line); border-radius: 6px; background: var(--panel); padding: 4px 10px; }
-.terms-view { flex: 1; min-height: 0; display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); overflow: hidden; }
+/* Same fixed dark as the xterm theme (Terminals.tsx), in both page themes. */
+.terms-view { flex: 1; min-height: 0; display: flex; flex-direction: column; border: 1px solid #2c3240; border-radius: 8px; background: #1c212b; overflow: hidden; }
 .terms-screen { flex: 1; min-height: 0; padding: 6px 4px 4px 8px; }
 .terms-screen .xterm { height: 100%; }
-.terms-closed { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 10px; border-bottom: 1px solid var(--line); color: var(--warn); }
+.terms-closed { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--warn); }
 .terms-form { max-width: 640px; width: 100%; }
 .terms-form h3 { margin: 0 0 4px; }
 .terms-form label, .terms-field { display: flex; flex-direction: column; gap: 5px; margin: 12px 0; }

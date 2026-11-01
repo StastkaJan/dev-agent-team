@@ -290,9 +290,9 @@ Commit: `feat: dat remote serve offers host terminals and the local socket`.
   - Add a `Terms` state, `tokio::sync::Mutex<Option<Arc<dat_remote::client::Client>>>`. It connects lazily to `<root>/data/remote/local.sock`, and connects again when the client is closed. A connect failure gives `the remote server isn't running: run \`dat remote serve --systemd\``.
   - Commands, with the same names and args as `TERM_COMMANDS`:
     - `term_roots`, `term_list`, `term_new(cwd, command, title)` and `term_kill(id)` forward through `client.call`;
-    - `term_attach(id, cols, rows, on_data: Channel<Value>)` returns the `session`. It spawns a task that forwards each output chunk as `{"data": "<base64>"}`. When the stream ends, it sends `{"closed": "<reason or 'disconnected'>"}`, taking the reason from the matching `term-detached` event, else "disconnected";
-    - `term_input(session, data: String)` sends UTF-8 bytes;
-    - `term_resize(session, cols, rows)` and `term_detach(session)`.
+    - `term_attach(id, cols, rows, on_data: Channel<Value>)` returns the `session`. Shape ruling: the protocol-level `term_attach` answers `{session}`, while this Tauri command returns the bare `session` number, on the desktop and on the phone (Plan 4) alike. It spawns a task that forwards each output chunk as `{"data": "<base64>"}`. When the stream ends, it sends `{"closed": "<reason or 'disconnected'>"}`, taking the reason from the matching `term-detached` event, else "disconnected";
+    - `term_input(session, data: String)` sends UTF-8 bytes; `term_input_bytes(session, bytes: Vec<u8>)` sends raw bytes (xterm `onBinary`);
+    - `term_resize(session, cols, rows)` and `term_detach(session)` (via `Client::term_detach`, which ends the stream; the pump then sends `{"closed": "detached"}`). These three fail with `disconnected` when there is no live client instead of reconnecting.
   - Also `remote_devices`, `remote_pair` and `remote_revoke` wrappers.
 - **Frontend:**
   - Run `pnpm add @xterm/xterm @xterm/addon-fit @xterm/addon-web-links`.

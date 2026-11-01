@@ -1174,12 +1174,7 @@ async fn a_phone_attaches_types_and_reattaches_after_a_reconnect() {
     .await;
     let mut st = cl.term_attach(&id, 80, 24).await.unwrap();
     read_until(&mut st, "ok-5").await;
-    assert_eq!(
-        cl.call("term_detach", json!({"session": st.session}))
-            .await
-            .unwrap(),
-        json!(null)
-    );
+    cl.term_detach(st.session).await.unwrap();
     assert!(ends(&mut st).await, "a detach ends the stream");
     list_until(&cl, |l| l[0]["attached"] == 0).await;
     assert_eq!(

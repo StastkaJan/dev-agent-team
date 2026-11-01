@@ -190,21 +190,25 @@ async fn term_new(terms: State<'_, Terms>, cwd: String, command: Option<String>,
 async fn term_kill(terms: State<'_, Terms>, id: String) -> Result<Value, String> { terms.call("term_kill", json!({ "id": id })).await }
 
 /// Output reaches `on_data` as `{"data": <base64>}`, then once `{"closed": <reason>}`.
+/// Shape ruling: the protocol's `term_attach` answers `{session}`; this command returns the bare
+/// session number, here and on the phone alike.
 #[tauri::command]
 async fn term_attach(terms: State<'_, Terms>, id: String, cols: u16, rows: u16, on_data: tauri::ipc::Channel<Value>) -> Result<u32, String> {
     terms.attach(&id, cols, rows, move |v| { let _ = on_data.send(v); }).await
 }
 
 #[tauri::command]
-async fn term_input(terms: State<'_, Terms>, session: u32, data: String) -> Result<(), String> { terms.input(session, data).await }
+async fn term_input(terms: State<'_, Terms>, session: u32, data: String) -> Result<(), String> { terms.input(session, data.into_bytes()).await }
+
+/// Raw input bytes (xterm's onBinary), which aren't UTF-8 text.
+#[tauri::command]
+async fn term_input_bytes(terms: State<'_, Terms>, session: u32, bytes: Vec<u8>) -> Result<(), String> { terms.input(session, bytes).await }
 
 #[tauri::command]
-async fn term_resize(terms: State<'_, Terms>, session: u32, cols: u16, rows: u16) -> Result<Value, String> {
-    terms.call("term_resize", json!({ "session": session, "cols": cols, "rows": rows })).await
-}
+async fn term_resize(terms: State<'_, Terms>, session: u32, cols: u16, rows: u16) -> Result<(), String> { terms.resize(session, cols, rows).await }
 
 #[tauri::command]
-async fn term_detach(terms: State<'_, Terms>, session: u32) -> Result<Value, String> { terms.call("term_detach", json!({ "session": session })).await }
+async fn term_detach(terms: State<'_, Terms>, session: u32) -> Result<(), String> { terms.detach(session).await }
 
 #[tauri::command]
 async fn remote_devices() -> Result<Value, String> { host().remote_devices().await.map(terms::with_fingerprints) }
@@ -254,7 +258,7 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
-        .invoke_handler(tauri::generate_handler![inbox, answer, issues, creds, issue_detail, refresh_creds, open_url, tickets, start_ticket, start_chat, stop_action, job, review, submit_review, findings, ticket, log_ui_error, review_requests, start_review, packages, app_packages, chat, chat_stop, chat_providers, settings, settings_action, worker_status, worker_check, worker_setup, open_config, cached, usage, usage_actions, usage_series, quota_series, term_roots, term_list, term_new, term_kill, term_attach, term_input, term_resize, term_detach, remote_devices, remote_pair, remote_revoke])
+        .invoke_handler(tauri::generate_handler![inbox, answer, issues, creds, issue_detail, refresh_creds, open_url, tickets, start_ticket, start_chat, stop_action, job, review, submit_review, findings, ticket, log_ui_error, review_requests, start_review, packages, app_packages, chat, chat_stop, chat_providers, settings, settings_action, worker_status, worker_check, worker_setup, open_config, cached, usage, usage_actions, usage_series, quota_series, term_roots, term_list, term_new, term_kill, term_attach, term_input, term_input_bytes, term_resize, term_detach, remote_devices, remote_pair, remote_revoke])
         .setup(|app| {
             // Only the release build (pages embedded) may start at login; enabling
             // rewrites the entry to this binary. Dev builds need the vite server.

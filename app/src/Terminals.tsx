@@ -20,16 +20,18 @@ const label = (t: Term) => t.title || t.id;
 export default function Terminals({ compact }: { compact?: boolean }) {
   const [list, setList] = useState<Term[] | null>(null);
   const [active, setActive] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  // A failed load clears with the next good one; a failed action stays until the next action.
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
 
   const refresh = useCallback(async () => {
     try {
       const l = await invoke<Term[]>("term_list");
       setList(l);
-      setError(null);
+      setLoadError(null);
       setActive((a) => (a && l.some((t) => t.id === a) ? a : l[0]?.id ?? null));
-    } catch (e) { setError(String(e)); }
+    } catch (e) { setLoadError(String(e)); }
   }, []);
   useEffect(() => {
     refresh();
@@ -39,10 +41,11 @@ export default function Terminals({ compact }: { compact?: boolean }) {
 
   const close = async (t: Term) => {
     if (!confirm(`Close ${label(t)}? Whatever runs in it is stopped.`)) return;
-    try { await invoke("term_kill", { id: t.id }); } catch (e) { setError(String(e)); }
+    setActionError(null);
+    try { await invoke("term_kill", { id: t.id }); } catch (e) { setActionError(String(e)); }
     refresh();
   };
-  const opened = (id: string) => { setCreating(false); setActive(id); refresh(); };
+  const opened = (id: string) => { setActionError(null); setCreating(false); setActive(id); refresh(); };
 
   const empty = list?.length === 0;
   return <div className={`terms${compact ? " compact" : ""}`}>
@@ -54,7 +57,8 @@ export default function Terminals({ compact }: { compact?: boolean }) {
       </div>)}
       {list && <button className={`terms-new${creating || empty ? " on" : ""}`} onClick={() => setCreating(true)}>+ New terminal</button>}
     </div>
-    {error && <div role="alert" className="error">{error} <button onClick={refresh}>Retry</button></div>}
+    {loadError && <div role="alert" className="error">{loadError} <button onClick={refresh}>Retry</button></div>}
+    {actionError && <div role="alert" className="error">{actionError} <button onClick={() => setActionError(null)}>Dismiss</button></div>}
     {list && (creating || empty)
       ? <NewTerminal onOpened={opened} onCancel={empty ? undefined : () => setCreating(false)} />
       : active && <TermView key={active} id={active} compact={compact} onClosed={refresh} />}
@@ -67,9 +71,11 @@ function NewTerminal({ onOpened, onCancel }: { onOpened: (id: string) => void; o
   const [command, setCommand] = useState("");
   const [title, setTitle] = useState("");
   const [busy, setBusy] = useState(false);
+  const [rootsError, setRootsError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
-    invoke<string[]>("term_roots").then((r) => { setRoots(r); setCwd((c) => c || r[0] || ""); }).catch((e) => setError(String(e)));
+    invoke<string[]>("term_roots").then((r) => { setRoots(r); setRootsError(null); setCwd((c) => c || r[0] || ""); })
+      .catch((e) => setRootsError(String(e)));
   }, []);
   const open = async () => {
     setBusy(true); setError(null);
@@ -96,6 +102,7 @@ function NewTerminal({ onOpened, onCancel }: { onOpened: (id: string) => void; o
     <label><span>Title <span className="muted">(optional)</span></span>
       <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder={command || "shell"} />
     </label>
+    {rootsError && <div role="alert" className="error">Folders: {rootsError}</div>}
     {error && <div role="alert" className="error">{error}</div>}
     <div className="actions">
       {onCancel && <button type="button" onClick={onCancel}>Cancel</button>}
@@ -104,7 +111,15 @@ function NewTerminal({ onOpened, onCancel }: { onOpened: (id: string) => void; o
   </form>;
 }
 
-const cssVar = (name: string) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+/// Always dark, whatever the page theme: programs pick their colours for a dark terminal.
+const THEME = {
+  background: "#1c212b", foreground: "#e4e7ee", cursor: "#e4e7ee", cursorAccent: "#1c212b", selectionBackground: "#3d5a80",
+  black: "#3b4252", red: "#e06c75", green: "#98c379", yellow: "#e5c07b", blue: "#61afef", magenta: "#c678dd", cyan: "#56b6c2", white: "#d7dae0",
+  brightBlack: "#6b7486", brightRed: "#ff7b86", brightGreen: "#b5e890", brightYellow: "#ffd68a", brightBlue: "#82c4ff", brightMagenta: "#de9bf0", brightCyan: "#7fd4df", brightWhite: "#ffffff",
+};
+
+/// Binary input (xterm's onBinary) is a string of byte values.
+const bytesOf = (s: string) => Array.from(s, (c) => c.charCodeAt(0) & 0xff);
 
 /// One attachment: xterm ↔ term_attach/term_input/term_resize, detached on unmount.
 function TermView({ id, compact, onClosed }: { id: string; compact?: boolean; onClosed: () => void }) {
@@ -121,7 +136,7 @@ function TermView({ id, compact, onClosed }: { id: string; compact?: boolean; on
       fontSize: compact ? 12 : 13,
       cursorBlink: true,
       scrollback: 5000,
-      theme: { background: cssVar("--panel"), foreground: cssVar("--text"), cursor: cssVar("--text"), selectionBackground: cssVar("--accent") + "55" },
+      theme: THEME,
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
@@ -130,27 +145,44 @@ function TermView({ id, compact, onClosed }: { id: string; compact?: boolean; on
     fit.fit();
     let session: number | null = null;
     let gone = false;
-    // Keystrokes go one call at a time, so they arrive in order; typed meanwhile, batched.
-    let pending = "", sending = false;
+    // Input goes one call at a time, so it arrives in order; typed meanwhile, batched.
+    const queue: (string | number[])[] = [];
+    let sending = false;
     const flush = () => {
-      if (sending || !pending || session == null) return;
-      const data = pending;
-      pending = "";
+      if (sending || !queue.length || session == null) return;
+      const next = queue.shift()!;
       sending = true;
-      invoke("term_input", { session, data }).catch(() => {}).finally(() => { sending = false; flush(); });
+      const call = typeof next === "string"
+        ? invoke("term_input", { session, data: next })
+        : invoke("term_input_bytes", { session, bytes: next });
+      call.catch(() => {}).finally(() => { sending = false; flush(); });
+    };
+    const push = (item: string | number[]) => {
+      const last = queue[queue.length - 1];
+      if (typeof item === "string" && typeof last === "string") queue[queue.length - 1] = last + item;
+      else if (Array.isArray(item) && Array.isArray(last)) last.push(...item);
+      else queue.push(item);
+      flush();
     };
     const ch = new Channel<TermMsg>();
     ch.onmessage = (m) => {
+      if (gone) return;
       if (m.data != null) term.write(decode(m.data));
-      else if (m.closed != null && !gone) { session = null; setClosed(m.closed); onClosedRef.current(); }
+      else if (m.closed != null) { session = null; setClosed(m.closed); onClosedRef.current(); }
     };
-    invoke<number>("term_attach", { id, cols: term.cols, rows: term.rows, onData: ch }).then((s) => {
+    const asked = { cols: term.cols, rows: term.rows };
+    invoke<number>("term_attach", { id, ...asked, onData: ch }).then((s) => {
       if (gone) { invoke("term_detach", { session: s }).catch(() => {}); return; }
       session = s;
+      // Resized while the attach was on its way.
+      if (term.cols !== asked.cols || term.rows !== asked.rows) {
+        invoke("term_resize", { session, cols: term.cols, rows: term.rows }).catch(() => {});
+      }
       term.focus();
       flush();
     }).catch((e) => { if (!gone) setClosed(String(e)); });
-    const input = term.onData((d) => { pending += d; flush(); });
+    const input = term.onData(push);
+    const binary = term.onBinary((b) => push(bytesOf(b)));
     const resized = term.onResize(({ cols, rows }) => {
       if (session != null) invoke("term_resize", { session, cols, rows }).catch(() => {});
     });
@@ -160,17 +192,18 @@ function TermView({ id, compact, onClosed }: { id: string; compact?: boolean; on
       gone = true;
       ro.disconnect();
       input.dispose();
+      binary.dispose();
       resized.dispose();
       if (session != null) invoke("term_detach", { session }).catch(() => {});
       term.dispose();
     };
   }, [id, attempt, compact]);
 
-  return <div className="terms-view">
+  return <>
     {closed != null && <div className="terms-closed" role="status">
       <span>Detached ({closed})</span>
       <button onClick={() => { setClosed(null); setAttempt((n) => n + 1); }}>Reattach</button>
     </div>}
-    <div className="terms-screen" ref={box} />
-  </div>;
+    <div className="terms-view"><div className="terms-screen" ref={box} /></div>
+  </>;
 }
