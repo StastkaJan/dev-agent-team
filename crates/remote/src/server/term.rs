@@ -78,6 +78,12 @@ fn command_line(shell: Option<&str>, command: &str) -> String {
     }
 }
 
+/// `path` with `dir` first (and nowhere else). None when PATH can't hold `dir` (a `:` in it).
+fn path_with(dir: &Path, path: Option<&std::ffi::OsStr>) -> Option<std::ffi::OsString> {
+    let rest = path.into_iter().flat_map(std::env::split_paths).filter(|p| p != dir);
+    std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(rest)).ok()
+}
+
 /// (major, minor) from `tmux -V` output ("tmux 3.4", "tmux 2.9a"). "next-3.5" and "master"
 /// builds count as newest. Anything else gives None.
 pub fn tmux_version(output: &str) -> Option<(u32, u32)> {
@@ -130,6 +136,12 @@ impl Tmux {
         c.env_remove("TMUX")
             .env_remove("TMUX_PANE")
             .stdin(Stdio::null());
+        // The tmux server takes the environment of the first client, and every terminal
+        // takes the server's: `dat` in a terminal is the dat serving it, on PATH or not.
+        let own_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
+        if let Some(path) = own_dir.and_then(|d| path_with(&d, std::env::var_os("PATH").as_deref())) {
+            c.env("PATH", path);
+        }
         c
     }
 
@@ -517,6 +529,16 @@ pub(crate) fn stop_test_server(t: &Tmux) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_serving_binarys_folder_comes_first_on_path() {
+        let dir = Path::new("/opt/dat/target/release");
+        let path = |p: Option<&str>| path_with(dir, p.map(std::ffi::OsStr::new)).unwrap();
+        assert_eq!(path(Some("/usr/bin:/bin")), "/opt/dat/target/release:/usr/bin:/bin");
+        // Already on PATH further back (another dat may come first): moved to the front.
+        assert_eq!(path(Some("/usr/bin:/opt/dat/target/release")), "/opt/dat/target/release:/usr/bin");
+        assert_eq!(path(None), "/opt/dat/target/release");
+    }
 
     #[test]
     fn tmux_versions_parse() {
