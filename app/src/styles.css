@@ -398,3 +398,98 @@ table.clickable tbody tr.flow-row { cursor: default; background: var(--bg); } .f
 .remote-qr { width: 240px; height: 240px; background: #fff; border-radius: 8px; padding: 8px; image-rendering: pixelated; }
 .remote-code { flex: 1; min-width: 260px; display: flex; flex-direction: column; gap: 4px; }
 .remote-code code { display: block; padding: 10px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; overflow-wrap: anywhere; font-size: 12.5px; }
+
+/* Phone (VITE_MOBILE, Mobile.tsx). Every rule is under .mobile or a class only the phone renders,
+   so the desktop never matches. The phone layout is one column at any width under 700 px. */
+.app.mobile { height: 100dvh; }
+.mobile main { padding: 12px max(12px, env(safe-area-inset-right)) 12px max(12px, env(safe-area-inset-left)); }
+.mobile > main:first-child { padding-top: max(12px, env(safe-area-inset-top)); }
+.m-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: max(6px, env(safe-area-inset-top)) 12px 6px; background: var(--panel); border-bottom: 1px solid var(--line); }
+.m-head.m-away { background: color-mix(in srgb, #ca8a04 16%, var(--panel)); }
+.m-host { font: inherit; font-size: 13px; display: inline-flex; align-items: center; gap: 6px; min-height: 36px; max-width: 65%; padding: 4px 12px; border: 1px solid var(--line); border-radius: 18px; background: var(--bg); color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+.mobile .dot { display: inline-block; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+.mobile .dot.d-connected { background: #16a34a; }
+.mobile .dot.d-connecting, .mobile .dot.d-reconnecting { background: #ca8a04; }
+.mobile .dot.d-refused, .mobile .dot.d-incompatible { background: var(--warn); }
+.mobile .m-tabs { flex-wrap: nowrap; gap: 0; padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); border-bottom: 0; border-top: 1px solid var(--line); }
+.mobile .m-tabs button { flex: 1; min-height: 54px; padding: 6px 2px; border-radius: 0; font-size: 13px; }
+.mobile .m-tabs button.on { background: none; color: var(--accent); box-shadow: inset 0 2px 0 var(--accent); }
+.mobile.typing .m-tabs { display: none; }
+/* 44 px tap targets. */
+.mobile .actions, .mobile .dialog-actions { flex-wrap: wrap; }
+.mobile .actions button, .mobile .toolbar button, .mobile .back, .mobile td button, .mobile .subnav button, .mobile .panel-head button,
+.mobile .terms-tab button, .mobile .terms-new, .mobile .terms-presets .chip, .mobile .dialog-actions button, .mobile .connect button,
+.mobile .terms-closed button, .mobile .error button { min-height: 44px; }
+.mobile .terms-tab button[role=tab] { max-width: 160px; }
+.mobile .terms-close { min-width: 40px; }
+.mobile .card { padding: 10px 12px; }
+.mobile .card header { flex-wrap: wrap; gap: 2px 12px; }
+.mobile .card ol, .mobile .card ul { padding-left: 20px; }
+/* Tables become one card per row; data-label names the cell. */
+.mobile table, .mobile tbody, .mobile td { display: block; }
+.mobile table { border: 0; background: none; }
+.mobile thead { display: none; }
+.mobile tbody tr { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 10px 12px; margin-bottom: 8px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+.mobile td { padding: 0; border: 0; }
+.mobile td[data-label]::before { content: attr(data-label) " "; color: var(--muted); font-size: 12px; }
+.mobile td.wide { flex-basis: 100%; }
+.mobile tbody tr.flow-row { padding: 0; border: 0; background: none; }
+.mobile tr.flow-row td { flex-basis: 100%; }
+.mobile .lane { flex-direction: column; }
+.mobile .lane-item { flex-direction: column; align-items: stretch; }
+.mobile .arrow { align-self: center; transform: rotate(90deg); padding: 0; }
+.mobile .step { width: auto; }
+/* Issue detail and the job panel. */
+.mobile .detail-head { flex-wrap: wrap; }
+.mobile .detail-head > button { min-height: 44px; padding: 6px 14px; font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; }
+.mobile .detail section { padding: 10px 12px; }
+.mobile .facts { grid-template-columns: 1fr; gap: 0; padding: 10px 12px; }
+.mobile .facts dt { margin-top: 6px; font-size: 12px; }
+.mobile .timeline li { grid-template-columns: 64px 1fr; gap: 8px; }
+.mobile .panel { width: 100vw; }
+.mobile .panel-head { padding-top: max(12px, env(safe-area-inset-top)); }
+.mobile .panel-body { padding-bottom: max(12px, env(safe-area-inset-bottom)); }
+.mobile .start-dialog { min-width: 0; width: calc(100vw - 24px); }
+.mobile .line-comment { margin: 4px 12px 8px; }
+/* ReviewView narrow: one line-number column, comments and the verdict in a bottom sheet. */
+.dl.dl-narrow { grid-template-columns: 34px 14px 1fr; font-size: 11.5px; }
+.line-marker { display: flex; align-items: center; gap: 8px; width: calc(100% - 24px); min-height: 40px; margin: 4px 12px 6px; padding: 4px 10px; font: inherit; font-size: 13px; text-align: left; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 6px; cursor: pointer; }
+.line-marker.focused { outline: 2px solid var(--accent); }
+.line-marker .badge { flex: none; margin: 0; }
+.line-marker-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sheet-bar { position: sticky; bottom: -12px; display: flex; gap: 6px; padding: 8px 8px 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 -4px 12px rgba(0,0,0,0.12); }
+.sheet-bar button { min-width: 44px; min-height: 44px; padding: 6px 12px; font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; }
+.sheet-bar button:disabled { opacity: 0.5; }
+.sheet-bar .sheet-open { flex: 1; font-weight: 600; color: #fff; background: var(--accent); border-color: var(--accent); }
+.sheet-backdrop { position: fixed; inset: 0; z-index: 20; display: flex; flex-direction: column; justify-content: flex-end; background: rgba(0,0,0,0.45); }
+.sheet { display: flex; flex-direction: column; max-height: 85dvh; padding-bottom: env(safe-area-inset-bottom); background: var(--bg); border-radius: 14px 14px 0 0; box-shadow: 0 -6px 24px rgba(0,0,0,0.3); }
+.sheet-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 4px 4px 16px; background: var(--panel); border-bottom: 1px solid var(--line); border-radius: 14px 14px 0 0; }
+.sheet-head b { min-width: 0; overflow-wrap: anywhere; }
+.sheet-head button { min-width: 44px; min-height: 44px; font-size: 22px; color: var(--muted); background: none; border: 0; }
+.sheet-body { display: flex; flex-direction: column; gap: 8px; padding: 12px 16px; overflow: auto; }
+.sheet .line-comment { margin: 0; }
+.comment-actions { display: flex; justify-content: flex-end; gap: 4px; margin-top: 2px; }
+.sheet .comment-actions button { min-height: 36px; margin: 0; padding: 0 10px; }
+.sheet .actions { flex-wrap: wrap; margin-top: 4px; }
+.sheet .actions button { min-height: 44px; }
+/* Terminals with the key row. */
+.mobile main.m-terms { padding: 8px; overflow: hidden; }
+.terms-keys { display: flex; flex: none; gap: 4px; overflow-x: auto; }
+.terms-keys button { flex: 1 0 auto; min-width: 34px; min-height: 44px; padding: 0 6px; font: 15px ui-monospace, monospace; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; touch-action: manipulation; user-select: none; }
+.terms-keys button.on { color: #fff; background: var(--accent); border-color: var(--accent); }
+/* Connection screen. */
+.connect { display: flex; flex-direction: column; gap: 14px; width: 100%; max-width: 520px; margin: 0 auto; }
+.connect .back { align-self: flex-start; }
+.connect-head h1 { margin: 8px 0 4px; font-size: 22px; }
+.connect-head p { margin: 0; }
+.connect-row { display: flex; align-items: center; gap: 12px; }
+.connect-row .dot { width: 12px; height: 12px; }
+.connect-name b { font-size: 16px; }
+.connect-warn { margin: 10px 0 0; color: var(--warn); }
+.connect-pair h3 { margin: 0 0 4px; }
+.connect-pair p { margin: 0; }
+.connect-pair label { display: flex; flex-direction: column; gap: 5px; margin-top: 12px; }
+.connect input { min-height: 44px; padding: 8px 10px; font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; }
+.connect textarea { font: 13px/1.4 ui-monospace, monospace; }
+.connect-scan { width: 100%; min-height: 48px !important; margin-top: 12px; font: inherit; font-weight: 600; color: #fff; background: var(--accent); border: 1px solid var(--accent); border-radius: 8px; cursor: pointer; }
+.connect-scan:disabled { opacity: 0.5; }

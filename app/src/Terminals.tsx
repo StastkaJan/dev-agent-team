@@ -124,6 +124,16 @@ const THEME = {
 /// Binary input (xterm's onBinary) is a string of byte values.
 const bytesOf = (s: string) => Array.from(s, (c) => c.charCodeAt(0) & 0xff);
 
+/// Ctrl+letter → its control character (Ctrl+C → 0x03); other keys pass unchanged.
+const ctrlOf = (s: string) => {
+  if (s.length !== 1) return s;
+  const c = s.toUpperCase().charCodeAt(0);
+  if (c >= 64 && c <= 95) return String.fromCharCode(c - 64);
+  if (s === " ") return "\x00";
+  if (s === "?") return "\x7f";
+  return s;
+};
+
 /// One attachment: xterm ↔ term_attach/term_input/term_resize, detached on unmount.
 function TermView({ id, compact, onClosed }: { id: string; compact?: boolean; onClosed: () => void }) {
   const box = useRef<HTMLDivElement>(null);
@@ -131,6 +141,12 @@ function TermView({ id, compact, onClosed }: { id: string; compact?: boolean; on
   const [attempt, setAttempt] = useState(0);
   const onClosedRef = useRef(onClosed);
   onClosedRef.current = onClosed;
+  // The phone's key row: sticky Ctrl applies to the next key typed.
+  const [ctrl, setCtrl] = useState(false);
+  const ctrlRef = useRef(false);
+  ctrlRef.current = ctrl;
+  const termRef = useRef<Terminal | null>(null);
+  const sendRef = useRef<(s: string) => void>(() => {});
 
   useEffect(() => {
     const el = box.current!;
@@ -145,6 +161,7 @@ function TermView({ id, compact, onClosed }: { id: string; compact?: boolean; on
     term.loadAddon(fit);
     term.loadAddon(new WebLinksAddon((_, url) => { invoke("open_url", { url }).catch(() => {}); }));
     term.open(el);
+    termRef.current = term;
     fit.fit();
     let session: number | null = null;
     let gone = false;
@@ -184,7 +201,12 @@ function TermView({ id, compact, onClosed }: { id: string; compact?: boolean; on
       term.focus();
       flush();
     }).catch((e) => { if (!gone) setClosed(String(e)); });
-    const input = term.onData(push);
+    const typed = (s: string) => {
+      if (ctrlRef.current) { ctrlRef.current = false; setCtrl(false); s = ctrlOf(s); }
+      push(s);
+    };
+    sendRef.current = typed;
+    const input = term.onData(typed);
     const binary = term.onBinary((b) => push(bytesOf(b)));
     const resized = term.onResize(({ cols, rows }) => {
       if (session != null) invoke("term_resize", { session, cols, rows }).catch(() => {});
@@ -198,6 +220,8 @@ function TermView({ id, compact, onClosed }: { id: string; compact?: boolean; on
       binary.dispose();
       resized.dispose();
       if (session != null) invoke("term_detach", { session }).catch(() => {});
+      termRef.current = null;
+      sendRef.current = () => {};
       term.dispose();
     };
   }, [id, attempt, compact]);
@@ -208,5 +232,32 @@ function TermView({ id, compact, onClosed }: { id: string; compact?: boolean; on
       <button onClick={() => { setClosed(null); setAttempt((n) => n + 1); }}>Reattach</button>
     </div>}
     <div className="terms-view"><div className="terms-screen" ref={box} /></div>
+    {compact && <KeyRow ctrl={ctrl} onCtrl={() => setCtrl((c) => !c)} term={termRef} send={(s) => sendRef.current(s)} />}
   </>;
+}
+
+/// Keys a phone keyboard lacks. A tap keeps the focus (and the keyboard) on the terminal.
+function KeyRow({ ctrl, onCtrl, term, send }: {
+  ctrl: boolean; onCtrl: () => void; term: React.RefObject<Terminal | null>; send: (s: string) => void;
+}) {
+  // Cursor keys follow the program's mode (DECCKM): ESC O A in full-screen apps, ESC [ A otherwise.
+  const arrow = (k: string) => () => send((term.current?.modes.applicationCursorKeysMode ? "\x1bO" : "\x1b[") + k);
+  const keys: [string, string, () => void][] = [
+    ["Esc", "Esc", () => send("\x1b")],
+    ["Tab", "Tab", () => send("\t")],
+    ["Ctrl", "Ctrl", onCtrl],
+    ["←", "Left", arrow("D")],
+    ["↑", "Up", arrow("A")],
+    ["↓", "Down", arrow("B")],
+    ["→", "Right", arrow("C")],
+    ["|", "Pipe", () => send("|")],
+    ["~", "Tilde", () => send("~")],
+  ];
+  // No focus change on press; the click sends, then hands the focus back to xterm.
+  const keep = (e: React.SyntheticEvent) => e.preventDefault();
+  return <div className="terms-keys" role="toolbar" aria-label="Terminal keys">
+    {keys.map(([k, name, f]) => <button key={name} type="button" tabIndex={-1} aria-label={name}
+      aria-pressed={name === "Ctrl" ? ctrl : undefined} className={name === "Ctrl" && ctrl ? "on" : ""}
+      onMouseDown={keep} onPointerDown={keep} onClick={() => { f(); term.current?.focus(); }}>{k}</button>)}
+  </div>;
 }

@@ -1,5 +1,22 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+
+/// The Android build (`VITE_MOBILE=1`). A build-time constant, so desktop bundles drop mobile-only code.
+export const MOBILE = !!import.meta.env?.VITE_MOBILE; // `?.`: the node checks (pnpm check) bundle util without Vite.
+
+/// Phone layout: the mobile build on a screen under 700 px wide. Always false on the desktop.
+export function useNarrow() {
+  const query = "(max-width: 700px)";
+  const [narrow, setNarrow] = useState(() => MOBILE && matchMedia(query).matches);
+  useEffect(() => {
+    if (!MOBILE) return;
+    const m = matchMedia(query);
+    const on = () => setNarrow(m.matches);
+    m.addEventListener("change", on);
+    return () => m.removeEventListener("change", on);
+  }, []);
+  return narrow;
+}
 
 export const ago = (ts: number) => {
   const s = Math.max(0, Date.now() / 1000 - ts);
@@ -76,7 +93,7 @@ export function Runs({ runs, label, onOpen }: { runs: { key: string; state: stri
           <tr key={i.key} onClick={() => onOpen(i.key)}>
             <td>{i.key}</td>
             <td><span className={`state s-${i.state.toLowerCase()}`}>{i.state}</span></td>
-            <td>{i.summary}</td>
+            <td className="wide">{i.summary}</td>
             <td>${i.cost_usd.toFixed(3)}</td>
             <td>{ago(i.updated_at)}</td>
           </tr>
