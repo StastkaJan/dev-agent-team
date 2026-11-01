@@ -1,44 +1,298 @@
-//! Placeholder for the phone's link to its paired host (Plan 4, Tasks 2 and 3 fill it in).
+//! The phone's link to its paired host: the pairing, the saved host, and a `Remote` that keeps
+//! the connection. Compiled on every target (the desktop tests it); only the Android app uses it.
+//! No lock here is held across an await.
 
 use crate::terms::TermConn;
-use dat_remote::client::TermStream;
+use anyhow::Context;
+use dat_remote::client::{self, TermStream};
+use dat_remote::noise::Keypair;
+use dat_remote::pair::PairCode;
+use dat_remote::remote::{Remote, Status};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::broadcast;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex, Weak,
+};
+use tokio::sync::{broadcast, watch};
 
 const NOT_PAIRED: &str = "not paired";
+const HOST_FILE: &str = "host.json";
+const KEY_FILE: &str = "phone.key";
 
-pub struct PhoneCore;
+/// The host this phone is paired with: what `host.json` holds.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct PairedHost {
+    pub addr: String,
+    /// base64, 32 bytes
+    pub host_pubkey: String,
+    pub host_name: String,
+    pub device_name: String,
+}
 
-impl PhoneCore {
-    pub async fn call(&self, _name: &str, _args: Value) -> Result<Value, String> {
-        Err(NOT_PAIRED.into())
+/// What the UI shows as the connection state (the `remote-status` event).
+#[derive(Clone, Serialize, PartialEq, Debug)]
+pub struct PhoneStatus {
+    pub state: &'static str,
+    pub detail: Option<String>,
+    pub host_name: Option<String>,
+}
+
+impl PhoneStatus {
+    fn unpaired() -> PhoneStatus {
+        PhoneStatus { state: "unpaired", detail: None, host_name: None }
+    }
+
+    fn of(s: &Status, host: &str) -> PhoneStatus {
+        let (state, detail) = match s {
+            Status::Connecting => ("connecting", None),
+            Status::Connected => ("connected", None),
+            Status::Reconnecting { attempt } => ("reconnecting", Some(attempt.to_string())),
+            Status::Refused(r) => ("refused", Some(r.clone())),
+            Status::Incompatible(m) => ("incompatible", Some(m.clone())),
+        };
+        PhoneStatus { state, detail, host_name: Some(host.into()) }
     }
 }
 
-pub struct RemoteConn;
+pub struct PhoneCore {
+    dir: PathBuf,
+    key: Keypair,
+    remote: Mutex<Option<Arc<Remote>>>,
+    host: Mutex<Option<PairedHost>>,
+    status: watch::Sender<PhoneStatus>,
+    events: broadcast::Sender<(String, Value)>,
+    /// Bumped (under the `remote` lock) whenever the Remote is replaced or dropped, so the
+    /// forwarders of an old Remote can't touch the status or the events any more.
+    generation: AtomicU64,
+}
+
+impl PhoneCore {
+    /// Loads the key (created on first use) and `host.json`; starts the connection if paired.
+    /// Needs a tokio runtime when paired.
+    pub fn open(dir: &Path) -> anyhow::Result<Arc<PhoneCore>> {
+        std::fs::create_dir_all(dir)?;
+        let key = Keypair::load_or_create(&dir.join(KEY_FILE))?;
+        let host = match std::fs::read(dir.join(HOST_FILE)) {
+            Ok(b) => Some(serde_json::from_slice::<PairedHost>(&b).context("host.json")?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let core = Arc::new(PhoneCore {
+            dir: dir.into(),
+            key,
+            remote: Mutex::new(None),
+            host: Mutex::new(host.clone()),
+            status: watch::channel(PhoneStatus::unpaired()).0,
+            events: broadcast::channel(64).0,
+            generation: AtomicU64::new(0),
+        });
+        if let Some(h) = host {
+            core.connect(&h)?;
+        }
+        Ok(core)
+    }
+
+    /// Starts a Remote for `h`, replacing (and stopping) any other.
+    fn connect(self: &Arc<Self>, h: &PairedHost) -> anyhow::Result<()> {
+        use base64::Engine;
+        let host_key = base64::engine::general_purpose::STANDARD.decode(&h.host_pubkey).context("host key")?;
+        let remote = Arc::new(Remote::start(h.addr.clone(), self.key.clone(), host_key));
+        let (st, ev) = (remote.status(), remote.events());
+        let generation = {
+            let mut slot = self.remote.lock().unwrap();
+            let g = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some(old) = slot.replace(remote) {
+                old.stop();
+            }
+            self.status.send_replace(PhoneStatus::of(&Status::Connecting, &h.host_name));
+            g
+        };
+        tokio::spawn(forward_status(Arc::downgrade(self), generation, h.host_name.clone(), st));
+        tokio::spawn(forward_events(Arc::downgrade(self), generation, ev));
+        Ok(())
+    }
+
+    /// Pairs with the host in `code`, saves it and connects. The error is fit for the UI.
+    pub async fn pair(self: &Arc<Self>, code: &str, name: &str) -> Result<PhoneStatus, String> {
+        let code = PairCode::decode(code)?;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        if code.exp < now {
+            return Err("this pairing code has expired".into());
+        }
+        let r = client::pair(&code, &self.key, name).await.map_err(|e| format!("{e:#}"))?;
+        let h = PairedHost {
+            addr: code.addr.clone(),
+            host_pubkey: code.host_pubkey.clone(),
+            host_name: r.host_name,
+            device_name: r.device_name,
+        };
+        let json = serde_json::to_vec_pretty(&h).map_err(|e| e.to_string())?;
+        write_private(&self.dir.join(HOST_FILE), &json).map_err(|e| format!("can't save the host: {e}"))?;
+        *self.host.lock().unwrap() = Some(h.clone());
+        self.connect(&h).map_err(|e| format!("{e:#}"))?;
+        Ok(self.status.borrow().clone())
+    }
+
+    /// Unpairs: stops the connection and deletes `host.json` (the phone key stays).
+    pub fn forget(&self) -> Result<(), String> {
+        match std::fs::remove_file(self.dir.join(HOST_FILE)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("can't forget the host: {e}")),
+        }
+        *self.host.lock().unwrap() = None;
+        let mut slot = self.remote.lock().unwrap();
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(old) = slot.take() {
+            old.stop();
+        }
+        self.status.send_replace(PhoneStatus::unpaired());
+        Ok(())
+    }
+
+    pub fn status(&self) -> watch::Receiver<PhoneStatus> {
+        self.status.subscribe()
+    }
+
+    /// Host events by name, plus an `inbox-changed` (null payload) on every transition to Connected.
+    pub fn events(&self) -> broadcast::Receiver<(String, Value)> {
+        self.events.subscribe()
+    }
+
+    pub async fn call(&self, name: &str, args: Value) -> Result<Value, String> {
+        let r = self.remote().ok_or(NOT_PAIRED)?;
+        r.call(name, args).await
+    }
+
+    /// The current connection, if paired.
+    pub fn remote(&self) -> Option<Arc<Remote>> {
+        self.remote.lock().unwrap().clone()
+    }
+
+    pub fn kick(&self) {
+        if let Some(r) = self.remote() {
+            r.kick();
+        }
+    }
+}
+
+/// Mirrors one Remote's status into the core's, with the synthetic `inbox-changed` on Connected.
+async fn forward_status(core: Weak<PhoneCore>, generation: u64, host: String, mut st: watch::Receiver<Status>) {
+    let mut last = Status::Connecting;
+    loop {
+        let now = st.borrow_and_update().clone();
+        let Some(core) = core.upgrade() else { return };
+        {
+            // Under the `remote` lock, so it can't interleave with a forget or a replacement.
+            let _slot = core.remote.lock().unwrap();
+            if core.generation.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            core.status.send_replace(PhoneStatus::of(&now, &host));
+        }
+        if now == Status::Connected && last != Status::Connected {
+            let _ = core.events.send(("inbox-changed".into(), Value::Null));
+        }
+        last = now;
+        drop(core);
+        if st.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Re-sends the host's events from one Remote.
+async fn forward_events(core: Weak<PhoneCore>, generation: u64, mut ev: broadcast::Receiver<(String, Value)>) {
+    loop {
+        match ev.recv().await {
+            Ok(e) => {
+                let Some(core) = core.upgrade() else { return };
+                if core.generation.load(Ordering::SeqCst) != generation {
+                    return;
+                }
+                let _ = core.events.send(e);
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => {}
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
+}
+
+/// Whether an `inbox-changed` payload (the count) should notify: only a count above the last
+/// one seen. Returns that, and the count to remember (unchanged if the payload isn't a count).
+pub fn should_notify(last: Option<u64>, payload: &Value) -> (bool, Option<u64>) {
+    match payload.as_u64() {
+        Some(n) => (n > last.unwrap_or(0), Some(n)),
+        None => (false, last),
+    }
+}
+
+/// Atomic, mode 0600.
+fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let res = (|| {
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// The terminals' link on the phone: the core's current `Remote`.
+pub struct RemoteConn(pub Arc<PhoneCore>);
+
+impl RemoteConn {
+    fn remote(&self) -> Result<Arc<Remote>, String> {
+        self.0.remote().ok_or_else(|| NOT_PAIRED.to_string())
+    }
+}
 
 impl TermConn for RemoteConn {
-    async fn call(&self, _name: &str, _args: Value) -> Result<Value, String> {
-        Err(NOT_PAIRED.into())
+    async fn call(&self, name: &str, args: Value) -> Result<Value, String> {
+        self.0.call(name, args).await
     }
 
-    async fn attach(&self, _id: &str, _cols: u16, _rows: u16) -> Result<TermStream, String> {
-        Err(NOT_PAIRED.into())
+    async fn attach(&self, id: &str, cols: u16, rows: u16) -> Result<TermStream, String> {
+        self.remote()?.term_attach(id, cols, rows).await
     }
 
-    async fn input(&self, _session: u32, _data: Vec<u8>) -> Result<(), String> {
-        Err(NOT_PAIRED.into())
+    async fn input(&self, session: u32, data: Vec<u8>) -> Result<(), String> {
+        self.remote()?.term_input(session, data)
     }
 
-    async fn resize(&self, _session: u32, _cols: u16, _rows: u16) -> Result<(), String> {
-        Err(NOT_PAIRED.into())
+    async fn resize(&self, session: u32, cols: u16, rows: u16) -> Result<(), String> {
+        self.remote()?.term_resize(session, cols, rows).await
     }
 
-    async fn detach(&self, _session: u32) -> Result<(), String> {
-        Err(NOT_PAIRED.into())
+    async fn detach(&self, session: u32) -> Result<(), String> {
+        self.remote()?.term_detach(session).await
     }
 
     async fn events(&self) -> Result<broadcast::Receiver<(String, Value)>, String> {
-        Err(NOT_PAIRED.into())
+        self.remote().map(|r| r.events())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn notifies_only_for_a_higher_count() {
+        assert_eq!(should_notify(None, &json!(2)), (true, Some(2)));
+        assert_eq!(should_notify(Some(2), &json!(2)), (false, Some(2)));
+        assert_eq!(should_notify(Some(2), &json!(1)), (false, Some(1)));
+        assert_eq!(should_notify(Some(1), &json!(3)), (true, Some(3)));
+        assert_eq!(should_notify(Some(1), &json!("x")), (false, Some(1)));
+        assert_eq!(should_notify(None, &Value::Null), (false, None));
     }
 }

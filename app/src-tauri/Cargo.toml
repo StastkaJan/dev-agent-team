@@ -19,6 +19,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 dat-remote = { path = "../../crates/remote" }
 base64 = { workspace = true }
+anyhow = { workspace = true }
 
 # The desktop serves its own dat root; the phone has none of this.
 [target.'cfg(not(target_os = "android"))'.dependencies]
