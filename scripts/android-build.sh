@@ -1,17 +1,21 @@
 #!/usr/bin/env bash
 # Builds the Android APK (arm64) and prints its path.
-#   scripts/android-build.sh [debug|release]   (default: debug)
-# release signs with ~/.config/dat/android/release.jks; the password comes from
-# DAT_ANDROID_KEYSTORE_PASSWORD. The keystore is never in the repo.
+#   scripts/android-build.sh [debug|release|unsigned] [extra `tauri android build` args…]
+# debug (the default) is debug-signed. release signs with $DAT_ANDROID_KEYSTORE, else
+# ~/.config/dat/android/release.jks; the password comes from DAT_ANDROID_KEYSTORE_PASSWORD.
+# unsigned is a release build left for apksigner (CI signs in a separate step, so the build
+# never sees the key). The keystore is never in the repo.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
 mode="${1:-debug}"
+extra=("${@:2}")
 case "$mode" in
   debug | release) ;;
+  unsigned) unset DAT_ANDROID_KEYSTORE DAT_ANDROID_KEYSTORE_PASSWORD ;;
   *)
-    echo "usage: $0 [debug|release]" >&2
+    echo "usage: $0 [debug|release|unsigned]" >&2
     exit 2
     ;;
 esac
@@ -19,7 +23,7 @@ esac
 . scripts/android-env.sh
 
 if [ "$mode" = release ]; then
-  keystore="$HOME/.config/dat/android/release.jks"
+  keystore="${DAT_ANDROID_KEYSTORE:-$HOME/.config/dat/android/release.jks}"
   if [ ! -f "$keystore" ]; then
     cat >&2 <<EOF
 android-build: no release keystore at $keystore. Create one (keep it and its password safe;
@@ -51,12 +55,14 @@ if [ "$mode" = debug ]; then
 fi
 # Incremental packaging can leave an orphaned copy of the old .so inside a reused APK.
 rm -rf app/src-tauri/gen/android/app/build/outputs/apk
-(cd app && pnpm tauri android build "${flags[@]}")
+(cd app && pnpm tauri android build "${flags[@]}" ${extra[@]+"${extra[@]}"})
 
-apk=$(find app/src-tauri/gen/android/app/build/outputs/apk -path "*/$mode/*.apk" -printf '%T@ %p\n' \
+dir=$mode
+if [ "$mode" = unsigned ]; then dir=release; fi
+apk=$(find app/src-tauri/gen/android/app/build/outputs/apk -path "*/$dir/*.apk" -printf '%T@ %p\n' \
   | sort -rn | head -1 | cut -d' ' -f2-)
 if [ -z "$apk" ]; then
-  echo "android-build: no $mode APK found under app/src-tauri/gen/android/app/build/outputs/apk" >&2
+  echo "android-build: no $dir APK found under app/src-tauri/gen/android/app/build/outputs/apk" >&2
   exit 1
 fi
 echo "android-build: $apk ($(du -h "$apk" | cut -f1))"

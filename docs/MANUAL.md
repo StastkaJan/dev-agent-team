@@ -537,6 +537,30 @@ don't paste it anywhere you don't trust.
 A paired phone gets a shell on this machine.
 Treat a phone like an SSH key: if one is lost, run `dat remote devices rm <name>` at once.
 
+### The Android app
+
+Each release has `dev-agent-team-<version>-android-arm64.apk`. Install it on the phone
+(allow installs from your browser or file manager), then pair it from the computer with
+Settings → Remote → Pair a phone, or `dat remote pair`.
+
+To build it yourself you need the Android SDK in `~/Android/Sdk`, NDK 30.0.16248370
+(`sdkmanager "ndk;30.0.16248370"`), the Rust target `aarch64-linux-android` and a JDK 21 with
+`javac` (on Fedora, `java-21-openjdk-devel`; the runtime package alone isn't enough):
+
+```
+scripts/android-build.sh debug      # a debug APK, ~36 MB
+scripts/android-build.sh release    # signed with ~/.config/dat/android/release.jks
+adb install -r <the printed APK path>
+```
+
+Releases are signed in CI from the repo secrets `ANDROID_KEYSTORE_B64` (the keystore,
+`base64 -w0 release.jks`) and `ANDROID_KEYSTORE_PASSWORD` (store and key password), plus
+`ANDROID_KEY_ALIAS` if the key's alias isn't `dat`. The build itself never sees them: CI builds
+unsigned (`scripts/android-build.sh unsigned`) and signs with apksigner afterwards. To make CI
+refuse a wrong key, set the repo variable `ANDROID_CERT_SHA256` to the certificate's SHA-256
+(`keytool -list -v -keystore release.jks`). Keep the keystore safe: an APK signed with another
+key can't update the installed app. Without the secrets, a release goes out without the APK.
+
 Terminals survive `systemctl --user restart dat-remote`: the unit stops only the server, not
 the tmux sessions it started.
 

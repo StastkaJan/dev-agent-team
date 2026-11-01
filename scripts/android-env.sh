@@ -23,27 +23,39 @@ export PATH="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
 export CC_aarch64_linux_android=aarch64-linux-android24-clang
 export AR_aarch64_linux_android=llvm-ar
 
-# Gradle needs a full JDK (with javac): JAVA_HOME if set, else the system JDK behind `java`,
-# else one in ~/.jdks (Fedora's java-21-openjdk is only a runtime without -devel).
+# Gradle needs a full JDK 21+ (with javac): JAVA_HOME if set, else the system JDK behind
+# `java`, else /usr/lib/jvm, else ~/.jdks. Fedora's java-21-openjdk is only a runtime: install
+# java-21-openjdk-devel.
+JDK_MIN=21
+
+# The major version of the JDK at $1, or nothing when it has no javac.
+jdk_major() {
+  [ -x "$1/bin/javac" ] || return 0
+  "$1/bin/javac" -version 2>&1 | sed -n 's/^javac \([0-9]*\).*/\1/p'
+}
+
 need_jdk() {
+  local home major candidates=()
   if [ -n "${JAVA_HOME:-}" ]; then
-    if [ ! -x "$JAVA_HOME/bin/javac" ]; then
-      echo "android: JAVA_HOME=$JAVA_HOME has no bin/javac; point it at a full JDK (or unset it)" >&2
+    major=$(jdk_major "$JAVA_HOME")
+    if [ -z "$major" ] || [ "$major" -lt "$JDK_MIN" ]; then
+      echo "android: JAVA_HOME=$JAVA_HOME is not a JDK $JDK_MIN+ with javac; point it at one (or unset it)" >&2
       exit 1
     fi
     return
   fi
-  local home candidates=()
   if command -v java >/dev/null; then
     candidates+=("$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")")
   fi
-  while IFS= read -r home; do candidates+=("$home"); done < <(ls -d "$HOME"/.jdks/*/ 2>/dev/null | sort -rV)
+  while IFS= read -r home; do candidates+=("${home%/}"); done < <(
+    ls -d /usr/lib/jvm/*/ "$HOME"/.jdks/*/ 2>/dev/null | sort -rV)
   for home in "${candidates[@]}"; do
-    if [ -x "${home%/}/bin/javac" ]; then
-      export JAVA_HOME="${home%/}"
+    major=$(jdk_major "$home")
+    if [ -n "$major" ] && [ "$major" -ge "$JDK_MIN" ]; then
+      export JAVA_HOME="$home"
       return
     fi
   done
-  echo "android: no JDK with javac (install java-21-openjdk-devel or set JAVA_HOME)" >&2
+  echo "android: no JDK $JDK_MIN+ with javac (sudo dnf install java-21-openjdk-devel, or set JAVA_HOME)" >&2
   exit 1
 }

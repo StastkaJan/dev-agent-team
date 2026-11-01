@@ -68,7 +68,7 @@
   - `gen/android` is committed, minus build outputs and `local.properties` (add them to .gitignore).
   - The debug APK comes from `pnpm tauri android build --debug --apk --target aarch64`.
   - The release keystore lives at `~/.config/dat/android/release.jks`, with the password in env `DAT_ANDROID_KEYSTORE_PASSWORD`. It's never in the repo. If it's missing, the build script prints the `keytool` command and stops.
-  - Env: `ANDROID_HOME=$HOME/Android/Sdk`, `NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370`, and `JAVA_HOME` set to the system JDK.
+  - Env: `ANDROID_HOME=$HOME/Android/Sdk`, `NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370`, and `JAVA_HOME` set to a JDK 21+ (with javac).
 - **Commits:** conventional subject, the message written to a file, `git commit -F`, the Co-Authored-By trailer, and verify the commit exists.
 - **Verification (per task as relevant):**
   - `cargo test --workspace --exclude dat`;
