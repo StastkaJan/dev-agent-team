@@ -81,8 +81,8 @@ async fn bad_and_expired_codes_leave_it_unpaired() {
     let dir = tempfile::tempdir().unwrap();
     let core = PhoneCore::open(dir.path()).unwrap();
     assert_eq!(core.pair("hello", "pixel").await.unwrap_err(), "not a dat pairing code");
-    let err = core.pair(&code_with(&t, &addr, &key, -10), "pixel").await.unwrap_err();
-    assert!(err.contains("expired"), "{err}");
+    let err = core.pair(&code_with(&t, &addr, &key, -3600), "pixel").await.unwrap_err();
+    assert_eq!(err, "this pairing code has expired or was already used");
     assert_eq!(core.status().borrow().state, "unpaired");
     assert!(!dir.path().join("host.json").exists());
 }
@@ -131,4 +131,67 @@ async fn a_revoked_phone_is_refused() {
         Ok(s) => assert_eq!(s.detail.as_deref(), Some("unknown device")),
         Err(_) => panic!("never refused: {:?}", core.status().borrow()),
     }
+}
+
+#[tokio::test]
+async fn unreadable_saved_state_starts_unpaired() {
+    for body in ["not json", r#"{"addr":"127.0.0.1:1","host_pubkey":"!!","host_name":"h","device_name":"d"}"#] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("host.json"), body).unwrap();
+        let core = PhoneCore::open(dir.path()).unwrap();
+        let st = core.status().borrow().clone();
+        assert_eq!(st.state, "unpaired");
+        assert_eq!(st.detail.as_deref(), Some("the saved host was unreadable; pair again"));
+        assert!(!dir.path().join("host.json").exists());
+        assert_eq!(std::fs::read_to_string(dir.path().join("host.json.bad")).unwrap(), body);
+        assert_eq!(core.call("inbox", json!({})).await.unwrap_err(), "not paired");
+    }
+}
+
+#[tokio::test]
+async fn inbox_changed_comes_once_per_connected_and_to_late_subscribers() {
+    let t = TestHost::new();
+    let (addr, key) = start(&t).await;
+    let dir = tempfile::tempdir().unwrap();
+    let core = PhoneCore::open(dir.path()).unwrap();
+    let mut ev = core.subscribe_events();
+    assert!(tokio::time::timeout(Duration::from_millis(200), ev.recv()).await.is_err(), "nothing while unpaired");
+    core.pair(&code_with(&t, &addr, &key, 600), "pixel").await.unwrap();
+    let e = tokio::time::timeout(Duration::from_secs(5), ev.recv()).await.unwrap().unwrap();
+    assert_eq!(e.0, "inbox-changed");
+    assert_eq!(core.status().borrow().state, "connected", "not sent before Connected");
+    assert!(tokio::time::timeout(Duration::from_millis(500), ev.recv()).await.is_err(), "exactly once");
+    let mut late = core.subscribe_events();
+    let e = tokio::time::timeout(Duration::from_secs(1), late.recv()).await.unwrap().unwrap();
+    assert_eq!(e, ("inbox-changed".to_string(), Value::Null));
+    assert!(tokio::time::timeout(Duration::from_millis(300), late.recv()).await.is_err());
+}
+
+#[tokio::test]
+async fn pairing_again_does_not_duplicate_host_events() {
+    let t = TestHost::new();
+    let (addr, key) = start(&t).await;
+    let dir = tempfile::tempdir().unwrap();
+    let core = PhoneCore::open(dir.path()).unwrap();
+    core.pair(&code_with(&t, &addr, &key, 600), "pixel").await.unwrap();
+    state(&core, "connected").await;
+    core.forget().unwrap();
+    core.pair(&code_with(&t, &addr, &key, 600), "pixel2").await.unwrap();
+    state(&core, "connected").await;
+    let mut ev = core.subscribe_events();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    t.sql(r#"INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('T-1', 'NEEDS_INFO', 1, 1, '{}');
+             INSERT INTO inbox (id, team_id, kind, title, body_json, state, created_at) VALUES ('q1', 'T-1', 'needs_info', 'Q', '{}', 'open', 1)"#);
+    let mut hits = 0;
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(e) = ev.recv().await {
+                if e.1 == json!(1) {
+                    hits += 1;
+                }
+            }
+        }
+    })
+    .await;
+    assert_eq!(hits, 1);
 }

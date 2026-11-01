@@ -63,6 +63,8 @@ pub struct PhoneCore {
     host: Mutex<Option<PairedHost>>,
     status: watch::Sender<PhoneStatus>,
     events: broadcast::Sender<(String, Value)>,
+    /// Serializes `pair` calls.
+    pairing: tokio::sync::Mutex<()>,
     /// Bumped (under the `remote` lock) whenever the Remote is replaced or dropped, so the
     /// forwarders of an old Remote can't touch the status or the events any more.
     generation: AtomicU64,
@@ -74,8 +76,15 @@ impl PhoneCore {
     pub fn open(dir: &Path) -> anyhow::Result<Arc<PhoneCore>> {
         std::fs::create_dir_all(dir)?;
         let key = Keypair::load_or_create(&dir.join(KEY_FILE))?;
+        let mut unreadable = false;
         let host = match std::fs::read(dir.join(HOST_FILE)) {
-            Ok(b) => Some(serde_json::from_slice::<PairedHost>(&b).context("host.json")?),
+            Ok(b) => match serde_json::from_slice::<PairedHost>(&b) {
+                Ok(h) => Some(h),
+                Err(_) => {
+                    unreadable = true;
+                    None
+                }
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
@@ -86,10 +95,22 @@ impl PhoneCore {
             host: Mutex::new(host.clone()),
             status: watch::channel(PhoneStatus::unpaired()).0,
             events: broadcast::channel(64).0,
+            pairing: tokio::sync::Mutex::new(()),
             generation: AtomicU64::new(0),
         });
         if let Some(h) = host {
-            core.connect(&h)?;
+            if core.connect(&h).is_err() {
+                unreadable = true;
+                *core.host.lock().unwrap() = None;
+            }
+        }
+        if unreadable {
+            // Kept for diagnosis; the app starts unpaired instead of failing.
+            let _ = std::fs::rename(dir.join(HOST_FILE), dir.join("host.json.bad"));
+            core.status.send_replace(PhoneStatus {
+                detail: Some("the saved host was unreadable; pair again".into()),
+                ..PhoneStatus::unpaired()
+            });
         }
         Ok(core)
     }
@@ -117,11 +138,16 @@ impl PhoneCore {
     /// Pairs with the host in `code`, saves it and connects. The error is fit for the UI.
     pub async fn pair(self: &Arc<Self>, code: &str, name: &str) -> Result<PhoneStatus, String> {
         let code = PairCode::decode(code)?;
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-        if code.exp < now {
-            return Err("this pairing code has expired".into());
-        }
-        let r = client::pair(&code, &self.key, name).await.map_err(|e| format!("{e:#}"))?;
+        // The host decides whether a code is still good; the phone's clock may be off.
+        let _one_at_a_time = self.pairing.lock().await;
+        let r = client::pair(&code, &self.key, name).await.map_err(|e| {
+            let text = format!("{e:#}");
+            if text.contains("refused the pairing") || text.contains("closing handshake") {
+                "this pairing code has expired or was already used".to_string()
+            } else {
+                text
+            }
+        })?;
         let h = PairedHost {
             addr: code.addr.clone(),
             host_pubkey: code.host_pubkey.clone(),
@@ -131,7 +157,11 @@ impl PhoneCore {
         let json = serde_json::to_vec_pretty(&h).map_err(|e| e.to_string())?;
         write_private(&self.dir.join(HOST_FILE), &json).map_err(|e| format!("can't save the host: {e}"))?;
         *self.host.lock().unwrap() = Some(h.clone());
-        self.connect(&h).map_err(|e| format!("{e:#}"))?;
+        if let Err(e) = self.connect(&h) {
+            let _ = std::fs::remove_file(self.dir.join(HOST_FILE));
+            *self.host.lock().unwrap() = None;
+            return Err(format!("{e:#}"));
+        }
         Ok(self.status.borrow().clone())
     }
 
@@ -157,8 +187,16 @@ impl PhoneCore {
     }
 
     /// Host events by name, plus an `inbox-changed` (null payload) on every transition to Connected.
-    pub fn events(&self) -> broadcast::Receiver<(String, Value)> {
-        self.events.subscribe()
+    pub fn events(&self) -> CoreEvents {
+        self.subscribe_events()
+    }
+
+    /// Like a broadcast receiver, but when the link is already Connected the first event is a
+    /// synthetic `inbox-changed`, so a late subscriber still refreshes.
+    pub fn subscribe_events(&self) -> CoreEvents {
+        let rx = self.events.subscribe();
+        let pending = (self.status.borrow().state == "connected").then(|| ("inbox-changed".to_string(), Value::Null));
+        CoreEvents { pending, rx }
     }
 
     pub async fn call(&self, name: &str, args: Value) -> Result<Value, String> {
@@ -174,6 +212,21 @@ impl PhoneCore {
     pub fn kick(&self) {
         if let Some(r) = self.remote() {
             r.kick();
+        }
+    }
+}
+
+/// A subscription to the core's events.
+pub struct CoreEvents {
+    pending: Option<(String, Value)>,
+    rx: broadcast::Receiver<(String, Value)>,
+}
+
+impl CoreEvents {
+    pub async fn recv(&mut self) -> Result<(String, Value), broadcast::error::RecvError> {
+        match self.pending.take() {
+            Some(e) => Ok(e),
+            None => self.rx.recv().await,
         }
     }
 }
