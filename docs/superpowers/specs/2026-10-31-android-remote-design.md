@@ -156,11 +156,13 @@ fields. Handshake, frames and auth stay the same, and the relay only sees cipher
   tmux user options (`@title`, `@cwd`, `@created`), so `term_list` needs no state file of
   its own.
 - Commands:
-  - `term_list` returns `[{id, title, cwd, created, attached_clients}]`.
+  - `term_list` returns `[{id, title, cwd, created, attached}]`.
   - `term_new {cwd, command?, title?}` returns `{id}`. `cwd` must canonicalize to a path
     inside an allowed root: `$HOME`, the repo checkouts in `repos.yaml`, or `data/worktrees/*`.
     It must exist. With no `command`, the login shell runs. Presets in the UI: shell,
-    `claude`, `codex`, `dat status`.
+    `claude`, `codex`, `dat status`. The allowlist is where a terminal starts, not a
+    security boundary: a paired phone has a full user shell. Pairing and the 0600 local
+    socket are the boundary.
   - `term_attach {id, cols, rows}`: the server spawns `tmux -L dat attach -t <id>` in a PTY
     of that size and streams the PTY output as terminal data frames. There is one PTY per
     attachment.
@@ -190,8 +192,9 @@ fields. Handshake, frames and auth stay the same, and the relay only sees cipher
   - xterm.js with the fit and web-links addons;
   - on the phone, an extra key row above the keyboard: Esc, Tab, Ctrl (sticky until the
     next key), arrows, `|` and `~`.
-- **Desktop app:** a Terminals tab over `local.sock`, plus Settings → Remote with the listen
-  addresses, Pair device (QR) and the device list with revoke.
+- **Desktop app:** a Terminals tab over `local.sock`, plus Settings → Remote with Pair device
+  (QR) and the device list with revoke. It doesn't edit the listen addresses: it shows a note
+  that they live in `remote.listen` and an Open config button.
 - **Notifications:** while the app is alive, `inbox-changed` → an Android local notification
   through `tauri-plugin-notification`.
 

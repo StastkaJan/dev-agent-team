@@ -169,8 +169,14 @@ async fn app_packages() -> Result<Value, String> { host().app_packages().await }
 #[tauri::command]
 async fn packages() -> Result<Value, String> { host().packages().await }
 
-// Host terminals over the local socket; names and args as dat_remote::TERM_COMMANDS, so the
-// phone forwards the same ones.
+// Host terminals over the local socket. The phone registers the same commands, so one
+// Terminals.tsx serves both. They map onto the protocol (dat_remote::TERM_COMMANDS) like this:
+// - term_roots, term_list, term_new, term_kill, term_resize and term_detach: the protocol call
+//   of that name with the same args;
+// - term_attach: takes a Channel and returns the bare session number; the protocol call
+//   answers {session} and its output arrives as Frame::Term;
+// - term_input and term_input_bytes: Frame::Term input, not calls;
+// - term_reset: Tauri only, it detaches this app's sessions with protocol term_detach calls.
 
 #[tauri::command]
 async fn term_roots(terms: State<'_, Terms>) -> Result<Value, String> { terms.call("term_roots", json!({})).await }

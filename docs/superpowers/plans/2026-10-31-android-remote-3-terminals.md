@@ -30,7 +30,7 @@
   ```
 - **Session ids:** `dat-<n>`, where n = 1 + the highest n that exists. User options `@title`, `@cwd` and `@created` (unix seconds). An id that doesn't match `^dat-[0-9]+$` gives `unknown terminal`.
 - **cwd allowlist.** The roots are `$HOME`, each repo's `source` from the profile (when set and existing), and `<root>/data/worktrees`, all canonicalized at startup. A `cwd` must canonicalize to an existing directory under one of them; otherwise the error is `cwd is outside the allowed folders`.
-- **Limit:** `max_terminals` sessions in total (profile `remote.max_terminals`, default 8). Past that, `term_new` fails with `too many terminals (max N)`.
+- **Limit:** `max_terminals` sessions in total (profile `remote.max_terminals`, default 8). Past that, `term_new` fails with `too many terminals (max N)`. One connection holds at most `2 × max_terminals` attachments; past that, `term_attach` fails with `too many attached terminals`.
 - **Terminal calls** (`TERM_COMMANDS`):
 
   | call | args | result |
@@ -46,7 +46,7 @@
   Input is a client `Frame::Term { session, data }`. Unknown sessions are ignored. `cols` and `rows` are clamped to 1..=1000.
 - **Output:** PTY reads are at most 32 KiB each. An attachment may have at most 64 output chunks queued that haven't been sent. Past that, the PTY reader blocks until the loop has sent enough (backpressure; tmux stops writing to a slow client and redraws later), so the attachment stays. Input past 64 chunks not yet written to the PTY drops the attachment with the event `term-detached {session, reason: "lagging"}`. When `tmux attach` exits (the session was killed or ended), the event is `term-detached {session, reason: "exited"}`. When a connection closes, all of its attachments are dropped: that kills the attach client, not the session.
 - **Errors:** with no terminal config, every `term_*` call fails with `terminals are not enabled on this host`. When tmux is missing or older than 2.9, the error is `tmux is not installed on the host`.
-- **Local socket:** `<remote_dir>/local.sock`. A stale file is removed at bind. It's mode 0600, in a 0700 dir, and carries `REMOTE_COMMANDS` and `TERM_COMMANDS`. It has no device key, so there's no revocation or `touch_device`. Each message has a 4-byte big-endian length prefix, then the plaintext wire part (≤ `MAX_PLAIN`). A bigger length is a fatal connection error.
+- **Local socket:** `<remote_dir>/local.sock`. A stale file is removed at bind; one that answers a `connect` is left alone (`another dat remote serve is running on <path>`), and `serve` warns and keeps serving phones without the socket. It's mode 0600, in a 0700 dir, and carries `REMOTE_COMMANDS` and `TERM_COMMANDS`. It has no device key, so there's no revocation or `touch_device`. Each message has a 4-byte big-endian length prefix, then the plaintext wire part (≤ `MAX_PLAIN`). A bigger length is a fatal connection error.
 - **Commits:** conventional subject, message written to a file, `git commit -F`, Co-Authored-By trailer.
 - **Verification:**
   - `cargo test`;
@@ -146,7 +146,8 @@ pub struct TermConfig { pub socket: String, pub roots: TermRoots, pub max: usize
 Rules:
 - `create`:
   - Run `new-session -d -s dat-<n> -c <cwd> -x 80 -y 24 [shell command]`.
-  - With a `command`, the shell command is `sh -c '<command>; exec "${SHELL:-sh}" -l'`, passed as one argv item.
+  - With a `command`, the shell command is `"$SHELL" -lc '<command>; exec "$SHELL" -l'` when `$SHELL` is POSIX-ish (sh, bash, zsh, dash, ksh), else `/bin/sh -lc '<command>; exec "$SHELL" -l'` (`/bin/sh` when unset), passed as one argv item. `$SHELL` is serve's, resolved and single-quoted when the item is built, so the tmux server's environment doesn't matter. A login shell gives the user's PATH for `claude`/`codex` under systemd.
+  - tmux expands formats in `-c`, so `#` in the cwd is passed as `##`. A trailing `;` in any user value placed in a tmux argv (cwd, title) is passed as `\;`.
   - Then set `@title` (default: `command`, else the cwd's file name), `@cwd` and `@created`.
 - `list` uses `list-sessions -F '#{session_name}\t#{@title}\t#{@cwd}\t#{@created}\t#{session_attached}'` and keeps only `dat-` ids.
 - No-server stderr (`no server running` or `error connecting`) → an empty list.
@@ -300,6 +301,17 @@ Commit: `feat: dat remote serve offers host terminals and the local socket`.
     - The pump stops when `Channel::send` fails (the webview that asked is gone) and detaches that session.
     - `term_reset` (Tauri only) detaches every session this app process attached on its current connection. `Terminals.tsx` calls it once on mount, before it attaches, so a page reload doesn't leave old attachments. The phone (Plan 4) registers it too.
   - Also `remote_devices`, `remote_pair` and `remote_revoke` wrappers.
+  - **Tauri commands vs protocol calls.** The names overlap but the shapes don't all match:
+
+    | Tauri command (desktop, and the phone in Plan 4) | Protocol (`TERM_COMMANDS`, `Frame::Term`) |
+    |---|---|
+    | `term_roots`, `term_list`, `term_new`, `term_kill` | the call of the same name, same args |
+    | `term_attach(id, cols, rows, on_data: Channel)` → bare `u32` session | `term_attach {id, cols, rows}` → `{session}`; output as `Frame::Term` |
+    | `term_input(session, data)`, `term_input_bytes(session, bytes)` | `Frame::Term { session, data }` input, not a call |
+    | `term_resize(session, cols, rows)`, `term_detach(session)` | the call of the same name |
+    | `term_reset()` | none: Tauri only, sends `term_detach` for each of this app's sessions |
+
+    The phone (Plan 4) registers every command in the left column, `term_reset` included.
 - **Frontend:**
   - Run `pnpm add @xterm/xterm @xterm/addon-fit @xterm/addon-web-links`.
   - **`Terminals.tsx`:**
