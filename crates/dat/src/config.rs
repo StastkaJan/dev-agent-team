@@ -153,17 +153,40 @@ fn yes() -> bool {
 impl Credential {
     /// The only secret an agent container gets: (variable, value).
     pub fn token(&self, root: &Path) -> Result<(String, String)> {
+        let (var, v) = self.stored(root)?;
+        if var == "CODEX_AUTH_JSON" {
+            return Ok((var.into(), chatgpt_auth(root, &token_key(&self.id, self.codex))?));
+        }
+        Ok((var.into(), v))
+    }
+
+    /// The variable `token` passes the credential in, once it is in .env (a ChatGPT login
+    /// readable). Never refreshes: a check that may be killed must not interrupt a refresh, which
+    /// would lose a rotated refresh token and with it the login.
+    pub fn token_var(&self, root: &Path) -> Result<&'static str> {
+        let (var, v) = self.stored(root)?;
+        if var == "CODEX_AUTH_JSON" {
+            use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+            let key = token_key(&self.id, self.codex);
+            serde_json::from_slice::<serde_json::Value>(&B64.decode(v.trim_start_matches(CHATGPT))?)
+                .with_context(|| format!("{key}: not a Codex ChatGPT login"))?;
+        }
+        Ok(var)
+    }
+
+    /// The credential's variable and its .env value, as stored.
+    fn stored(&self, root: &Path) -> Result<(&'static str, String)> {
         let key = token_key(&self.id, self.codex);
         let flag = if self.codex { "--codex " } else { "" };
         let v = secrets(root)?.remove(&key).filter(|v| !v.is_empty())
             .with_context(|| format!("{key} missing in .env (scripts/credentials-add.sh {flag}{})", self.id))?;
         let var = match (self.codex, v.starts_with(CHATGPT), v.starts_with("sk-ant-api")) {
-            (true, true, _) => return Ok(("CODEX_AUTH_JSON".into(), chatgpt_auth(root, &key)?)),
+            (true, true, _) => "CODEX_AUTH_JSON",
             (true, false, _) => "CODEX_API_KEY",
             (false, _, true) => "ANTHROPIC_API_KEY",
             (false, _, false) => "CLAUDE_CODE_OAUTH_TOKEN",
         };
-        Ok((var.into(), v))
+        Ok((var, v))
     }
 }
 
@@ -401,6 +424,23 @@ mod secrets_tests {
         assert_eq!((copy["tokens"]["access_token"].as_str(), copy["tokens"]["refresh_token"].as_str()), (Some(jwt.as_str()), Some("")));
         assert_eq!(copy["last_refresh"], auth["last_refresh"]);
         assert_eq!(jwt_exp(&jwt), Some(99999999999));
+    }
+
+    #[test]
+    fn token_var_never_refreshes_an_expired_chatgpt_login() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+        let tmp = tempfile::tempdir().unwrap();
+        // Expired, and no refresh token: a refresh would fail at once, before any network.
+        let auth = serde_json::json!({"tokens": {"access_token": format!("h.{}.s", B64.encode(r#"{"exp":1}"#)), "refresh_token": ""}});
+        let env = format!("CODEX_TOKEN_PLAN={CHATGPT}{}\nCODEX_TOKEN_BAD={CHATGPT}!!\n", B64.encode(auth.to_string()));
+        std::fs::write(tmp.path().join(".env"), &env).unwrap();
+        let c = |id: &str| Credential { id: id.into(), kind: "subscription".into(), max_concurrent: 1,
+            reserve_for_human: false, enabled: true, codex: true };
+        assert_eq!(c("plan").token_var(tmp.path()).unwrap(), "CODEX_AUTH_JSON");
+        assert!(c("plan").token(tmp.path()).is_err(), "token refreshes");
+        assert_eq!(std::fs::read_to_string(tmp.path().join(".env")).unwrap(), env, "nothing persisted");
+        assert!(c("bad").token_var(tmp.path()).is_err());
+        assert!(c("none").token_var(tmp.path()).is_err());
     }
 }
 

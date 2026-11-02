@@ -227,7 +227,6 @@ struct Prepared {
     cwd: Workdir,
     template: Agent,
     cred: Credential,
-    token: (String, String),
 }
 
 /// The checks before the container: the command, the folder, the role, the credential.
@@ -247,9 +246,9 @@ fn prepare(root: &Path, conn: &rusqlite::Connection, cwd: &Path, command: &str, 
     let agents = config::load_agents(root)?;
     let template = agents.get(TEMPLATE).with_context(|| format!("role {TEMPLATE} is missing in config/agents.yaml"))?.clone();
     let cred = pick(conn, &config::load_credentials(root)?, codex, credential)?;
-    let token = cred.token(root)?;
-    runner::check_token_var(&token.0)?;
-    Ok(Prepared { codex, cwd, template, cred, token })
+    // Not `token`: it may refresh a ChatGPT login, and `--check` may be killed (term.rs).
+    runner::check_token_var(cred.token_var(root)?)?;
+    Ok(Prepared { codex, cwd, template, cred })
 }
 
 /// Whether `run` would start: `dat remote serve` asks before it opens the terminal, so a
@@ -261,7 +260,8 @@ pub fn check(root: &Path, conn: &rusqlite::Connection, cwd: &Path, command: &str
 /// Runs the agent in the terminal until it exits, then returns its exit code. A hangup (the
 /// terminal was closed) or a stop removes the container; the allowlist goes either way.
 pub async fn run(root: &Path, conn: &rusqlite::Connection, cwd: &Path, command: &str, credential: Option<&str>) -> Result<i32> {
-    let Prepared { codex, cwd, template, cred, token } = prepare(root, conn, cwd, command, credential)?;
+    let Prepared { codex, cwd, template, cred } = prepare(root, conn, cwd, command, credential)?;
+    let token = cred.token(root)?;
     let template = &template;
     runner::ensure_network(root)?;
 
