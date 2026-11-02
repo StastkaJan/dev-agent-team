@@ -148,7 +148,15 @@ pub fn check_cwd(cwd: &Path, root: &Path, homes: &[PathBuf], xdg_config: Option<
     // credential folder (bound whole, it would hand that over too) grants nothing.
     let usable = |g: &Path| g.parent().is_some() && !dat.iter().any(|d| overlap(g, d))
         && !homes.iter().any(|h| h.starts_with(g)) && !protected.iter().any(|p| overlap(g, p));
-    let covering: Vec<PathBuf> = grants.iter().filter_map(|g| std::fs::canonicalize(g).ok()).filter(|g| cwd.starts_with(g)).collect();
+    // A grant inside another usable one, by name or by target, is ignored: it adds nothing, and
+    // an agent in the outer one could make it a symlink to anywhere.
+    let pairs: Vec<(&Path, PathBuf)> = grants.iter().filter_map(|g| Some((g.as_path(), std::fs::canonicalize(g).ok()?))).collect();
+    let nested = |g: &(&Path, PathBuf), o: &(&Path, PathBuf)| {
+        [g.0, &g.1].iter().any(|g| [o.0, &o.1].iter().any(|o| g.starts_with(o) && g != o))
+    };
+    let covering: Vec<PathBuf> = pairs.iter().enumerate()
+        .filter(|&(i, g)| !pairs.iter().enumerate().any(|(j, o)| j != i && usable(&o.1) && (nested(g, o) || (g.1 == o.1 && j < i))))
+        .map(|(_, g)| g.1.clone()).filter(|g| cwd.starts_with(g)).collect();
     // The outermost: no other grant holds its parent, so no agent can swap it for a symlink.
     if let Some(g) = covering.iter().filter(|g| usable(g)).min_by_key(|g| g.components().count()) {
         return Workdir::new(&cwd, Mount::Grant(g.clone()));
@@ -437,6 +445,19 @@ mod tests {
         std::os::unix::fs::symlink(l.home.join("p/keys/ssh"), l.home.join(".ssh")).unwrap();
         assert!(err(&l, "p/keys/proj", &["p/keys"]).contains("too broad"));
         assert_eq!(check(&l, "p/keys/proj", &["p/keys", "p/keys/proj"]).unwrap().mount, Mount::Grant(l.home.join("p/keys/proj")));
+    }
+
+    #[test]
+    fn a_grant_inside_another_is_ignored_so_an_agent_cant_point_it_elsewhere() {
+        let l = layout();
+        // An agent in p/aym replaced p/aym/sub with a symlink to a folder nobody granted.
+        std::fs::create_dir(l.home.join("victim")).unwrap();
+        std::os::unix::fs::symlink(l.home.join("victim"), l.home.join("p/aym/sub")).unwrap();
+        assert!(err(&l, "p/aym/sub", &["p/aym", "p/aym/sub"]).contains("not enabled"));
+        // Granted on its own, it is the person's choice.
+        assert_eq!(check(&l, "p/aym/sub", &["p/aym/sub"]).unwrap().mount, Mount::Grant(l.home.join("victim")));
+        // The same folder twice still grants it.
+        assert!(check(&l, "p/aym", &["p/aym", "p/aym/src/.."]).is_ok());
     }
 
     #[test]
