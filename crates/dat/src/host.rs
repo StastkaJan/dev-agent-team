@@ -66,6 +66,25 @@ pub fn unset_host(ctx: &mut Ctx) {
     ctx.host = None;
 }
 
+/// PR reviews check out on this machine until worker reviews ship (spec §5). Plan 2 turns it on.
+pub(crate) const REVIEWS_ON_WORKERS: bool = false;
+pub(crate) const REVIEWS_STAY_LOCAL: &str =
+    "PR reviews can't run on a worker yet: start it without --on, or with --on local";
+
+/// Refuses a worker for a PR review while `REVIEWS_ON_WORKERS` is off.
+pub(crate) fn check_review_host(host: &Host) -> Result<()> {
+    anyhow::ensure!(REVIEWS_ON_WORKERS || host.worker().is_none(), REVIEWS_STAY_LOCAL);
+    Ok(())
+}
+
+/// Records what the starter asked for; an explicit host is also the run's machine from now on.
+pub fn choose(ctx: &mut Ctx, choice: &HostChoice) {
+    ctx.host_choice = choice.clone();
+    if let HostChoice::Explicit(h) = choice {
+        set_host(ctx, h.clone());
+    }
+}
+
 pub fn placed_event(c: &Connection, key: &str, host: &Host, reason: &str) -> Result<()> {
     crate::db::event(c, Some(key), None, "placed", &json!({"machine": host.name(), "reason": reason}))
 }

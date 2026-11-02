@@ -6,6 +6,7 @@ use crate::flow::{write_tx, App, Ctx, PR_CHECK_SECS};
 use crate::tracker::Issue;
 use crate::vcs::{Ci, Pr, PrInfo, Vcs};
 use crate::{db, git};
+use crate::host::HostChoice;
 use anyhow::{bail, Context, Result};
 use dat_core::model::IssueState;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -73,10 +74,14 @@ pub fn review_key(repo: &str, id: u64) -> String {
 
 /// Put a PR in front of the team; finished reviews start over.
 pub fn enqueue_review(c: &Connection, repo: &str, info: &PrInfo, via: &str) -> Result<String> {
-    enqueue_review_with_package(c, repo, info, via, None, None)
+    enqueue_review_with_package(c, repo, info, via, None, None, &HostChoice::Default)
 }
 
-pub fn enqueue_review_with_package(c: &Connection, repo: &str, info: &PrInfo, via: &str, package: Option<crate::packages::Selection>, instructions: Option<String>) -> Result<String> {
+pub fn enqueue_review_with_package(c: &Connection, repo: &str, info: &PrInfo, via: &str, package: Option<crate::packages::Selection>,
+    instructions: Option<String>, choice: &HostChoice) -> Result<String> {
+    if let HostChoice::Explicit(h) = choice {
+        crate::host::check_review_host(h)?;
+    }
     let key = review_key(repo, info.id);
     let state: Option<String> =
         c.query_row("SELECT state FROM issues WHERE key = ?1", [&key], |r| r.get(0)).optional()?;
@@ -84,13 +89,14 @@ pub fn enqueue_review_with_package(c: &Connection, repo: &str, info: &PrInfo, vi
         bail!("{key} is already with the team ({s})");
     }
     c.execute("DELETE FROM stop_requests WHERE key=?1", [&key])?;
-    let ctx = Ctx {
+    let mut ctx = Ctx {
         package,
         instructions,
         repo: Some(repo.into()),
         review: Some(Review { info: info.clone(), ..Default::default() }),
         ..Default::default()
     };
+    crate::host::choose(&mut ctx, choice);
     c.execute(
         "INSERT INTO issues (key, state, repo, content_hash, ctx, created_at, updated_at)
          VALUES (?1, 'DETECTED', ?2, ?3, ?4, ?5, ?5)
@@ -98,6 +104,9 @@ pub fn enqueue_review_with_package(c: &Connection, repo: &str, info: &PrInfo, vi
         params![key, repo, info.head, serde_json::to_string(&ctx)?, db::now()],
     )?;
     db::event(c, Some(&key), None, "detected", &json!({"summary": info.title, "via": via, "url": info.url}))?;
+    if let HostChoice::Explicit(h) = choice {
+        crate::host::placed_event(c, &key, h, "--on")?;
+    }
     Ok(key)
 }
 
@@ -895,7 +904,8 @@ impl App {
                 Ok(c.query_row("SELECT 1 FROM issues WHERE key = ?1", [&key], |_| Ok(())).optional()?.is_some())
             })?;
             if !known {
-                self.db(|c| enqueue_review(c, &name, &info, "auto"))?;
+                self.db(|c| crate::flow::start_run(&self.root, &self.profile.name, c, &HostChoice::Default,
+                    |c| enqueue_review(c, &name, &info, "auto")))?;
             }
         }
         Ok(())

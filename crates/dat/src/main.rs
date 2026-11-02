@@ -675,14 +675,14 @@ async fn main() -> Result<()> {
             let selection = packages::select(&root, &package, packages::Capability::Ticket, subagents)?;
             let profile = profile::load(&root, &profile::active_name(&root))?;
             anyhow::ensure!(profile.features().coding, "coding app package is disabled for this profile");
-            if let Some(w) = &on { flow::check_worker(&profile, w)?; }
+            let choice = host::HostChoice::from_on(on.as_deref());
             let tracker = tracker::Tracker::connect(&root, &profile).await?;
             let issue = tracker.get(&key).await?;
             let instructions = instructions.filter(|s| !s.trim().is_empty());
-            match &on {
-                Some(w) => flow::start_on(&root, &profile.name, &conn, &issue, selection, instructions, w)?,
-                None => flow::start_manual(&conn, &issue, selection, instructions, None)?,
-            }
+            flow::start_run(&root, &profile.name, &conn, &choice, |c| {
+                flow::enqueue_with_package(c, &issue, "manual", Some(selection), instructions, &choice)?;
+                Ok(issue.key.clone())
+            })?;
             let place = on.map(|w| format!(" on {w}")).unwrap_or_default();
             println!("{key} handed to the team{place}; `dat serve` picks it up within seconds");
         }
@@ -699,7 +699,12 @@ async fn main() -> Result<()> {
                 labels: vec![], comments: vec![], url: String::new(), status: String::new(), priority: String::new(),
                 priority_rank: None, created: String::new(), updated: String::new(), due: String::new(),
             };
-            flow::enqueue_with_package(&conn, &issue, "chat", Some(selection), instructions.filter(|s| !s.trim().is_empty()))?;
+            let choice = host::HostChoice::Default;
+            let instructions = instructions.filter(|s| !s.trim().is_empty());
+            flow::start_run(&root, &profile.name, &conn, &choice, |c| {
+                flow::enqueue_with_package(c, &issue, "chat", Some(selection), instructions, &choice)?;
+                Ok(issue.key.clone())
+            })?;
             println!("{}", issue.key);
         }
         Cmd::ReviewRequests => {
@@ -713,7 +718,11 @@ async fn main() -> Result<()> {
             anyhow::ensure!(profile.features().reviews, "reviews app package is disabled for this profile");
             let r = profile.repos.get(&repo).with_context(|| format!("repo {repo} not in profile"))?;
             let info = vcs::Vcs::for_repo(&root, r)?.pr_info(r, &repo, id).await?;
-            let key = review::enqueue_review_with_package(&conn, &repo, &info, "manual", Some(selection), instructions.filter(|s| !s.trim().is_empty()))?;
+            let choice = host::HostChoice::Default;
+            let instructions = instructions.filter(|s| !s.trim().is_empty());
+            let key = flow::start_run(&root, &profile.name, &conn, &choice, |c| {
+                review::enqueue_review_with_package(c, &repo, &info, "manual", Some(selection), instructions, &choice)
+            })?;
             println!("{key} handed to the team for review; `dat serve` picks it up within seconds");
         }
         Cmd::Status => {

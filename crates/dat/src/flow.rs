@@ -9,6 +9,7 @@ use crate::executor::{Executor, FetchSpec, GateKind, GateSpec, JobSpec, LocalExe
 use crate::gates::GateResult;
 use crate::{db, git, pool, profile, runner};
 use crate::boxshell::ShellSpec;
+use crate::host::{Host, HostChoice};
 use anyhow::{bail, Context, Result};
 use dat_core::model::IssueState;
 use dat_core::stream::{ErrorKind, Signal};
@@ -248,16 +249,18 @@ fn finding_blocks(f: &Value) -> bool {
 /// Put an issue in front of the team: new → DETECTED; finished → fresh run.
 /// Active issues are left alone.
 pub fn enqueue(c: &Connection, issue: &Issue, via: &str) -> Result<()> {
-    enqueue_with_package(c, issue, via, None, None)
+    enqueue_with_package(c, issue, via, None, None, &HostChoice::Default)
 }
 
-pub fn enqueue_with_package(c: &Connection, issue: &Issue, via: &str, package: Option<crate::packages::Selection>, instructions: Option<String>) -> Result<()> {
+pub fn enqueue_with_package(c: &Connection, issue: &Issue, via: &str, package: Option<crate::packages::Selection>,
+    instructions: Option<String>, choice: &HostChoice) -> Result<()> {
     let state: Option<String> =
         c.query_row("SELECT state FROM issues WHERE key = ?1", [&issue.key], |r| r.get(0)).optional()?;
     match state.as_deref() {
         Some("DONE") | None => {
             c.execute("DELETE FROM stop_requests WHERE key=?1", [&issue.key])?;
-            let ctx = Ctx { issue: Some(issue.clone()), package, instructions, ..Default::default() };
+            let mut ctx = Ctx { issue: Some(issue.clone()), package, instructions, ..Default::default() };
+            crate::host::choose(&mut ctx, choice);
             c.execute(
                 "INSERT INTO issues (key, state, content_hash, ctx, created_at, updated_at)
                  VALUES (?1, 'DETECTED', ?2, ?3, ?4, ?4)
@@ -265,36 +268,38 @@ pub fn enqueue_with_package(c: &Connection, issue: &Issue, via: &str, package: O
                    ctx=?3, updated_at=?4",
                 params![issue.key, issue.content_hash(), serde_json::to_string(&ctx)?, db::now()],
             )?;
-            db::event(c, Some(&issue.key), None, "detected", &json!({"summary": issue.summary, "via": via}))
+            db::event(c, Some(&issue.key), None, "detected", &json!({"summary": issue.summary, "via": via}))?;
+            if let HostChoice::Explicit(h) = choice {
+                crate::host::placed_event(c, &issue.key, h, "--on")?;
+            }
+            Ok(())
         }
         Some(s) => bail!("{} is already with the team ({s})", issue.key),
     }
 }
 
-/// `dat start [--on <worker>]`: enqueue and pin in one IMMEDIATE transaction, so a running
-/// `dat serve` never sees the run before its machine is set, and a concurrent writer makes us
-/// wait (busy_timeout) instead of failing a read-to-write upgrade with SQLITE_BUSY.
-pub fn start_manual(c: &Connection, issue: &Issue, package: crate::packages::Selection, instructions: Option<String>, on: Option<&str>) -> Result<()> {
-    if let Some(w) = on {
-        check_run_key(&issue.key, w)?;
+/// Every new run goes into the queue through here (spec §3.3 step 1), under the settings lock
+/// (the one `dat worker rm` saves under) and in one IMMEDIATE transaction, so `dat serve` never
+/// sees a run without its host choice, and a concurrent writer makes us wait (busy_timeout)
+/// instead of failing a read-to-write upgrade with SQLITE_BUSY. An explicit worker is checked
+/// against a fresh profile read; `enqueue` returns the run key.
+pub fn start_run(root: &Path, profile_name: &str, c: &Connection, choice: &HostChoice,
+    enqueue: impl FnOnce(&Connection) -> Result<String>) -> Result<String> {
+    let worker = match choice {
+        HostChoice::Explicit(Host::Worker(w)) => Some(w.as_str()),
+        _ => None,
+    };
+    let _lock = crate::settings::settings_lock(root)?;
+    if let Some(w) = worker {
+        check_worker(&profile::load(root, profile_name)?, w)?;
     }
     let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
-    enqueue_with_package(&tx, issue, "manual", Some(package), instructions)?;
-    if let Some(w) = on {
-        pin_worker(&tx, &issue.key, w)?;
+    let key = enqueue(&tx)?;
+    if let Some(w) = worker {
+        check_run_key(&key, w)?;
     }
     tx.commit()?;
-    Ok(())
-}
-
-/// `dat start --on <worker>`: the worker is checked again and the run pinned under the
-/// settings lock, the one `dat worker rm` saves under, so the worker can't be removed in
-/// between. The lock is held only for a profile read and one transaction.
-pub fn start_on(root: &Path, profile_name: &str, c: &Connection, issue: &Issue, package: crate::packages::Selection,
-    instructions: Option<String>, worker: &str) -> Result<()> {
-    let _lock = crate::settings::settings_lock(root)?;
-    check_worker(&profile::load(root, profile_name)?, worker)?;
-    start_manual(c, issue, package, instructions, Some(worker))
+    Ok(key)
 }
 
 /// Rejects an unknown `--on` target before the run is enqueued.
@@ -316,18 +321,6 @@ pub(crate) fn check_run_key(key: &str, worker: &str) -> Result<()> {
         "run {key:?} can't run on worker {worker}: worker run keys are at most {MAX_WORKER_KEY} ASCII letters, digits, `-` and `_` \
          (no dots); start it without --on");
     Ok(())
-}
-
-/// `dat start --on <worker>`: the run's machine, fixed before it first needs one (spec §3.2).
-pub fn pin_worker(c: &Connection, key: &str, worker: &str) -> Result<()> {
-    check_run_key(key, worker)?;
-    let ctx: String = c.query_row("SELECT ctx FROM issues WHERE key = ?1", [key], |r| r.get(0))?;
-    let mut ctx: Ctx = serde_json::from_str(&ctx)?;
-    let host = crate::host::Host::Worker(worker.into());
-    crate::host::set_host(&mut ctx, host.clone());
-    ctx.host_choice = crate::host::HostChoice::Explicit(host);
-    c.execute("UPDATE issues SET ctx = ?2 WHERE key = ?1", params![key, serde_json::to_string(&ctx)?])?;
-    db::event(c, Some(key), None, "placed", &json!({"machine": worker, "reason": "dat start --on"}))
 }
 
 /// What workers can't run (spec §11a): `setup_host` runs with this machine's Git and npm
@@ -1950,7 +1943,12 @@ impl App {
                 Ok(c.query_row("SELECT content_hash FROM issues WHERE key = ?1", [&issue.key], |r| r.get(0)).optional()?)
             })?;
             match known {
-                None => self.db(|c| enqueue(c, &issue, "trigger comment"))?,
+                None => {
+                    self.db(|c| start_run(&self.root, &self.profile.name, c, &HostChoice::Default, |c| {
+                        enqueue(c, &issue, "trigger comment")?;
+                        Ok(issue.key.clone())
+                    }))?;
+                }
                 Some(h) if h != hash => {
                     if self.active.lock().unwrap().contains(&issue.key) {
                         continue; // picked up next poll, after the running step saved
@@ -2421,8 +2419,8 @@ mod tests {
         profile::test_bundle(tmp.path(), "workers:\n  desk: {ssh: mrc@desk-pc.lan, root: ~/dat-worker, jobs: 2}\n", "{}\n");
         let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
         let issue: Issue = serde_json::from_str(r#"{"key":"W-1","summary":"test"}"#).unwrap();
-        enqueue(&conn, &issue, "test").unwrap();
-        pin_worker(&conn, "W-1", "desk").unwrap();
+        let desk = HostChoice::Explicit(Host::Worker("desk".into()));
+        start_run(tmp.path(), "t", &conn, &desk, |c| { enqueue_with_package(c, &issue, "test", None, None, &desk)?; Ok("W-1".into()) }).unwrap();
         let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
         let (_, _, ctx) = app.load("W-1").unwrap();
         assert_eq!(ctx.worker.as_deref(), Some("desk"));
@@ -2439,19 +2437,73 @@ mod tests {
         }).unwrap();
     }
 
+    fn ctx_of(c: &Connection, key: &str) -> Ctx {
+        serde_json::from_str(&c.query_row("SELECT ctx FROM issues WHERE key = ?1", [key], |r| r.get::<_, String>(0)).unwrap()).unwrap()
+    }
+
+    fn placed(c: &Connection, key: &str) -> Vec<(String, String)> {
+        c.prepare("SELECT json_extract(json, '$.machine'), json_extract(json, '$.reason') FROM events WHERE kind = 'placed' AND team_id = ?1 ORDER BY seq")
+            .unwrap().query_map([key], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+    }
+
+    fn test_selection() -> crate::packages::Selection {
+        crate::packages::Selection { id: "team".into(), version: 1, subagents: false, claude: true, codex: false }
+    }
+
+    /// `dat start`: enqueue through `start_run` with `choice`, as main.rs does.
+    fn start_ticket(root: &Path, c: &Connection, key: &str, choice: &crate::host::HostChoice) -> Result<String> {
+        let issue: Issue = serde_json::from_value(json!({"key": key, "summary": "t"})).unwrap();
+        start_run(root, "t", c, choice, |c| { enqueue_with_package(c, &issue, "manual", Some(test_selection()), None, choice)?; Ok(key.to_string()) })
+    }
+
     #[test]
-    fn start_on_enqueues_pins_and_places_together() {
+    fn every_new_run_records_its_host_choice() {
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("state.db");
+        profile::test_bundle(tmp.path(), "workers:\n  desk: {ssh: mrc@desk-pc.lan, root: ~/dat-worker}\n  off: {ssh: mrc@off.lan, root: ~/w, drain: true}\n", "calc: {vcs: local}\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let start = |k: &str, choice: HostChoice| start_ticket(tmp.path(), &conn, k, &choice);
+        start("H-1", HostChoice::Default).unwrap();
+        assert_eq!((ctx_of(&conn, "H-1").host, ctx_of(&conn, "H-1").host_choice), (None, HostChoice::Default));
+        assert!(placed(&conn, "H-1").is_empty(), "decided once the repo is known");
+        start("H-2", HostChoice::Explicit(Host::Local)).unwrap();
+        assert_eq!(ctx_of(&conn, "H-2").host, Some(Host::Local));
+        start("H-3", HostChoice::Explicit(Host::Worker("desk".into()))).unwrap();
+        assert_eq!(ctx_of(&conn, "H-3").worker.as_deref(), Some("desk"));
+        assert_eq!(placed(&conn, "H-3"), [("desk".to_string(), "--on".to_string())]);
+        let e = start("H-4", HostChoice::Explicit(Host::Worker("lab".into()))).unwrap_err().to_string();
+        assert!(e.contains("unknown worker lab"), "{e}");
+        let e = start("H-5", HostChoice::Explicit(Host::Worker("off".into()))).unwrap_err().to_string();
+        assert!(e.contains("worker off is draining") && e.contains("dat worker drain off --undo"), "{e}");
+        let e = start("H.6", HostChoice::Explicit(Host::Worker("desk".into()))).unwrap_err().to_string();
+        assert!(e.contains("can't run on worker desk"), "{e}");
+        assert!(conn.query_row("SELECT 1 FROM issues WHERE key IN ('H-4','H-5','H.6')", [], |_| Ok(())).is_err(), "a refused start writes nothing");
+        // A failed start (already with the team) writes no second placement.
+        assert!(start("H-3", HostChoice::Explicit(Host::Worker("desk".into()))).is_err());
+        assert_eq!(placed(&conn, "H-3").len(), 1);
+        // Reviews stay on this machine in Plan 1.
+        let info = crate::vcs::PrInfo { id: 7, state: "OPEN".into(), head: "h".into(), ..Default::default() };
+        let desk = HostChoice::Explicit(Host::Worker("desk".into()));
+        let e = start_run(tmp.path(), "t", &conn, &desk, |c| crate::review::enqueue_review_with_package(c, "calc", &info, "manual", None, None, &desk))
+            .unwrap_err().to_string();
+        assert!(e.contains("PR reviews can't run on a worker yet"), "{e}");
+        let local = HostChoice::Explicit(Host::Local);
+        let key = start_run(tmp.path(), "t", &conn, &local, |c| crate::review::enqueue_review_with_package(c, "calc", &info, "manual", None, None, &local)).unwrap();
+        assert_eq!(ctx_of(&conn, &key).host, Some(Host::Local));
+    }
+
+    #[test]
+    fn start_run_waits_for_a_writer_instead_of_failing_busy() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "workers:\n  desk: {ssh: mrc@desk-pc.lan, root: ~/dat-worker}\n", "{}\n");
+        let path = tmp.path().join("data/state.db");
         let conn = db::open(&path).unwrap();
-        let issue: Issue = serde_json::from_str(r#"{"key":"W-2","summary":"test"}"#).unwrap();
-        let pkg = || crate::packages::Selection { id: "team".into(), version: 1, subagents: false, claude: true, codex: false };
         // A serve writing at the same moment: we wait for its lock instead of failing with SQLITE_BUSY.
         let other = db::open(&path).unwrap();
         other.execute_batch("BEGIN IMMEDIATE").unwrap();
         other.execute("INSERT INTO issues (key, state, ctx, created_at, updated_at) VALUES ('X-1', 'DONE', '{}', 0, 0)", []).unwrap();
+        let root = tmp.path().to_path_buf();
         let started = std::thread::spawn(move || {
-            start_manual(&conn, &issue, pkg(), None, Some("desk")).map(|_| conn)
+            start_ticket(&root, &conn, "W-2", &HostChoice::Explicit(Host::Worker("desk".into()))).map(|_| conn)
         });
         std::thread::sleep(std::time::Duration::from_millis(200));
         other.execute_batch("COMMIT").unwrap();
@@ -2460,25 +2512,20 @@ mod tests {
             "SELECT state, json_extract(ctx, '$.worker'), json_extract(ctx, '$.package.id') FROM issues WHERE key = 'W-2'", [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
         assert_eq!((state.as_str(), worker.as_deref(), package.as_deref()), ("DETECTED", Some("desk"), Some("team")));
-        let placed = |c: &Connection| c.query_row("SELECT COUNT(*) FROM events WHERE kind = 'placed' AND team_id = 'W-2'", [], |r| r.get::<_, u32>(0)).unwrap();
-        assert_eq!(placed(&conn), 1);
-        // A failed start writes nothing: no second placement for a run already with the team.
-        let issue: Issue = serde_json::from_str(r#"{"key":"W-2","summary":"test"}"#).unwrap();
-        assert!(start_manual(&conn, &issue, pkg(), None, Some("desk")).is_err());
-        assert_eq!(placed(&conn), 1);
+        assert_eq!(placed(&conn, "W-2").len(), 1);
     }
 
     #[test]
-    fn start_on_rechecks_the_worker_under_the_settings_lock() {
+    fn start_run_rechecks_the_worker_under_the_settings_lock() {
         let tmp = tempfile::tempdir().unwrap();
         profile::test_bundle(tmp.path(), "workers:\n  desk: {ssh: mrc@desk-pc.lan, root: ~/dat-worker}\n", "{}\n");
         let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
-        let issue: Issue = serde_json::from_str(r#"{"key":"W-3","summary":"test"}"#).unwrap();
-        let pkg = crate::packages::Selection { id: "team".into(), version: 1, subagents: false, claude: true, codex: false };
         // `dat worker rm desk` holds the lock and removes the worker meanwhile.
         let rm = crate::settings::settings_lock(tmp.path()).unwrap();
         let root = tmp.path().to_path_buf();
-        let started = std::thread::spawn(move || start_on(&root, "t", &conn, &issue, pkg, None, "desk").map(|_| ()));
+        let started = std::thread::spawn(move || {
+            start_ticket(&root, &conn, "W-3", &HostChoice::Explicit(Host::Worker("desk".into()))).map(|_| ())
+        });
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(!started.is_finished(), "start waits for the lock");
         std::fs::write(tmp.path().join("config/local/t/profile.yaml"), "{}\n").unwrap();
@@ -2488,17 +2535,17 @@ mod tests {
     }
 
     #[test]
-    fn a_drained_worker_takes_no_new_runs() {
+    fn every_start_waits_for_the_settings_lock() {
         let tmp = tempfile::tempdir().unwrap();
-        profile::test_bundle(tmp.path(), "workers:\n  desk: {ssh: mrc@desk-pc.lan, root: ~/dat-worker, drain: true}\n", "{}\n");
-        let p = profile::load(tmp.path(), "t").unwrap();
-        let e = check_worker(&p, "desk").unwrap_err().to_string();
-        assert!(e.contains("worker desk is draining") && e.contains("dat worker drain desk --undo"), "{e}");
+        profile::test_bundle(tmp.path(), "{}\n", "{}\n");
         let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
-        let issue: Issue = serde_json::from_str(r#"{"key":"W-4","summary":"test"}"#).unwrap();
-        let pkg = crate::packages::Selection { id: "team".into(), version: 1, subagents: false, claude: true, codex: false };
-        let e = start_on(tmp.path(), "t", &conn, &issue, pkg, None, "desk").map(|_| ()).unwrap_err().to_string();
-        assert!(e.contains("is draining"), "{e}");
+        let lock = crate::settings::settings_lock(tmp.path()).unwrap();
+        let root = tmp.path().to_path_buf();
+        let started = std::thread::spawn(move || start_ticket(&root, &conn, "W-5", &HostChoice::Default).map(|_| ()));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!started.is_finished(), "a Default start waits for the lock too (spec §3.3)");
+        drop(lock);
+        started.join().unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -3080,19 +3127,18 @@ mod tests {
     #[test]
     fn run_keys_a_worker_cant_name_are_refused_at_placement() {
         let tmp = tempfile::tempdir().unwrap();
-        let conn = db::open(&tmp.path().join("state.db")).unwrap();
-        let pkg = || crate::packages::Selection { id: "team".into(), version: 1, subagents: false, claude: true, codex: false };
+        profile::test_bundle(tmp.path(), "workers:\n  desk: {ssh: mrc@desk-pc.lan, root: ~/dat-worker}\n", "{}\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
         let long = "W".repeat(65);
         for key in ["W.1", "W/1", long.as_str()] {
-            let issue: Issue = serde_json::from_value(json!({"key": key, "summary": "test"})).unwrap();
-            let e = start_manual(&conn, &issue, pkg(), None, Some("desk")).unwrap_err().to_string();
+            let e = start_ticket(tmp.path(), &conn, key, &HostChoice::Explicit(Host::Worker("desk".into()))).unwrap_err().to_string();
             assert!(e.contains("can't run on worker desk") && e.contains(key), "{e}");
             let rows: u32 = conn.query_row("SELECT COUNT(*) FROM issues WHERE key = ?1", [key], |r| r.get(0)).unwrap();
             assert_eq!(rows, 0, "nothing enqueued for {key}");
         }
         // This machine takes them as before.
-        let issue: Issue = serde_json::from_str(r#"{"key":"W.1","summary":"test"}"#).unwrap();
-        start_manual(&conn, &issue, pkg(), None, None).unwrap();
+        start_ticket(tmp.path(), &conn, "W.1", &HostChoice::Default).unwrap();
+        start_ticket(tmp.path(), &conn, "W/1", &HostChoice::Explicit(Host::Local)).unwrap();
     }
 
     #[test]
