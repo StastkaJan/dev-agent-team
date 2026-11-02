@@ -500,7 +500,7 @@ function McpPicker({ on, onToggle, onError, onNotice }: {
 function Markdown({ text, done = true }: { text: string; done?: boolean }) {
   return <>{blocks(text).map((b, i) => {
     switch (b.kind) {
-      case "code": return <CodeBlock key={i} lang={b.lang} text={b.text} apply={done && b.lang.startsWith("dat-config:") ? b.lang.slice(11) : undefined} />;
+      case "code": return <CodeBlock key={i} lang={b.lang} text={b.text} done={done} />;
       case "h": { const H = `h${Math.min(b.level + 2, 6)}` as "h3"; return <H key={i}><Inl text={b.text} /></H>; }
       case "ul": return <ul key={i}>{b.items.map((x, j) => <li key={j}><Inl text={x} /></li>)}</ul>;
       case "ol": return <ol key={i}>{b.items.map((x, j) => <li key={j}><Inl text={x} /></li>)}</ol>;
@@ -525,23 +525,34 @@ function Inl({ text }: { text: string }) {
   })}</>;
 }
 
-/// `apply`: a personal settings file the model proposed (```dat-config:<file>); dat validates it and keeps the old one on error.
-function CodeBlock({ lang, text, apply }: { lang: string; text: string; apply?: string }) {
+/// A file the model proposed, written by dat on the user's click: ```dat-config:<file> (a personal settings
+/// file; dat validates it and keeps the old one on error) or ```dat-skill:<name> (the team's skills/ folder).
+function proposal(lang: string, content: string) {
+  const [kind, name] = [lang.slice(0, lang.indexOf(":")), lang.slice(lang.indexOf(":") + 1)];
+  if (kind === "dat-config") return { head: `Settings: ${name}`, button: "Apply", done: "Applied", title: `Replace your personal ${name} with this`,
+    confirm: `Replace your personal ${name} with this content?`, action: "overlay", input: { file: name, content } };
+  if (kind === "dat-skill") return { head: `Skill: ${name}`, button: "Save skill", done: "Saved", title: `Save as skills/${name}/SKILL.md, shared with the team`,
+    confirm: `Save skill ${name} to skills/${name}/SKILL.md? It replaces one of that name and is shared with the team once committed.`,
+    action: "skill", input: { name, content } };
+}
+
+function CodeBlock({ lang, text, done = true }: { lang: string; text: string; done?: boolean }) {
   const [copied, setCopied] = useState(false);
-  const [applied, setApplied] = useState("");
+  const [result, setResult] = useState("");
+  const p = done ? proposal(lang, text) : undefined;
   return (
     <div className="chat-code">
       <div className="chat-code-head">
-        <span>{apply ? `Settings: ${apply}` : lang || "text"}</span>
-        {apply && <button className="ghost" title={applied || `Replace your personal ${apply} with this`} disabled={applied === "Applied"}
-          onClick={() => confirm(`Replace your personal ${apply} with this content?`) && invoke("settings_action", { action: "overlay", input: { file: apply, content: text } })
-            .then(() => setApplied("Applied")).catch((e) => setApplied(String(e)))}>{applied === "Applied" ? "Applied" : "Apply"}</button>}
+        <span>{p ? p.head : lang || "text"}</span>
+        {p && <button className="ghost" title={result || p.title} disabled={result === p.done}
+          onClick={() => confirm(p.confirm) && invoke("settings_action", { action: p.action, input: p.input })
+            .then(() => setResult(p.done)).catch((e) => setResult(String(e)))}>{result === p.done ? p.done : p.button}</button>}
         <button className="ghost" onClick={() => { navigator.clipboard.writeText(text); setCopied(true); setTimeout(() => setCopied(false), 1200); }}>
           {copied ? "Copied" : "Copy"}
         </button>
       </div>
       <pre><code>{text}</code></pre>
-      {applied && applied !== "Applied" && <p className="error small">{applied}</p>}
+      {p && result && result !== p.done && <p className="error small">{result}</p>}
     </div>
   );
 }
