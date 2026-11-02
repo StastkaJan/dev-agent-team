@@ -306,21 +306,26 @@ impl Host {
     }
 
     /// Picked up by `dat serve` before the issue's next step (§ in-app review).
-    /// `head`: the PR head the app showed; an app that sends none gets the review's current one.
+    /// `head`: the PR head the app showed. A PR review needs it: a PR that moved since refuses
+    /// the post instead of misplacing it. Issue-track reviews have no head.
     pub fn submit_review(&self, key: String, verdict: String, summary: String, comments: Value, head: Option<String>) -> Result<(), String> {
         if !["approve", "request_changes", "comment", "skip"].contains(&verdict.as_str()) {
             return Err(format!("unknown verdict {verdict}"));
         }
         let c = self.open()?;
-        // The head I reviewed: a PR that moved since refuses the post instead of misplacing it.
-        let head: Option<String> = match head {
-            Some(h) => Some(h),
-            None => c
-                .query_row("SELECT json_extract(ctx, '$.review.head') FROM issues WHERE key=?1", [&key], |r| r.get(0))
+        if head.is_none() {
+            // An older app sends none, and the stored head may be a pass it never showed.
+            let pr_review: bool = c
+                .query_row("SELECT json_type(ctx, '$.review') = 'object' FROM issues WHERE key=?1", [&key], |r| r.get(0))
                 .optional()
                 .map_err(|e| e.to_string())?
-                .flatten(),
-        };
+                .unwrap_or(false);
+            if pr_review {
+                return Err("this app version doesn't say which PR head the review was made on, so it can't be \
+                    posted safely: reload the review (update the app if this persists) and submit again"
+                    .into());
+            }
+        }
         let answer = serde_json::json!({"verdict": verdict, "summary": summary, "head": head, "comments": comments});
         c.execute(
             "INSERT INTO inbox (id, team_id, kind, title, body_json, state, created_at, answered_at, answer_json)
@@ -518,13 +523,17 @@ mod tests {
         assert_eq!(answer, json!({"verdict": "approve", "summary": "ok", "head": null, "comments": [{"line": 3}]}));
 
         t.sql(r#"INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('calc-pr7', 'MY_REVIEW', 1, 1, '{"review":{"head":"h1"}}')"#);
-        t.host.submit_review("calc-pr7".into(), "comment".into(), "".into(), json!([]), None).unwrap();
-        let answer: String = t.host.open().unwrap()
-            .query_row("SELECT answer_json FROM inbox WHERE team_id='calc-pr7'", [], |r| r.get(0)).unwrap();
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&answer).unwrap()["head"], "h1", "an old app sends no head");
+        // An old app sends no head: it may show an earlier pass than the stored one.
+        let err = t.host.submit_review("calc-pr7".into(), "comment".into(), "".into(), json!([]), None).unwrap_err();
+        assert!(err.contains("reload"), "{err}");
+        let n: i64 = t.host.open().unwrap()
+            .query_row("SELECT count(*) FROM inbox WHERE team_id='calc-pr7'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0, "nothing is stamped with a head the app never showed");
+        // The issue track has no head to bind to.
+        t.sql(r#"INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('T-2', 'LOCAL_REVIEW', 1, 1, '{"review":null}')"#);
+        t.host.submit_review("T-2".into(), "approve".into(), "".into(), json!([]), None).unwrap();
 
         // The head the app showed wins over the one a newer pass saved since.
-        t.sql("DELETE FROM inbox");
         t.host.submit_review("calc-pr7".into(), "approve".into(), "".into(), json!([]), Some("h0".into())).unwrap();
         let answer: String = t.host.open().unwrap()
             .query_row("SELECT answer_json FROM inbox WHERE team_id='calc-pr7'", [], |r| r.get(0)).unwrap();

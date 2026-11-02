@@ -2613,7 +2613,12 @@ mod tests {
     }
 
     impl ReviewFixture {
-        fn submit(&self, id: &str, answer: Value) {
+        /// A submission as the app makes it: on this pass's head unless `answer` names one
+        /// (`"head": null` = an old app's, without one).
+        fn submit(&self, id: &str, mut answer: Value) {
+            if answer.get("head").is_none() {
+                answer["head"] = json!(self.app.load(&self.key).unwrap().2.review.unwrap().head);
+            }
             self.app.db(|c| {
                 c.execute("INSERT INTO inbox (id, team_id, kind, state, answer_json, created_at) VALUES (?1, ?2, 'review', 'answered', ?3, 0)",
                     params![id, self.key, answer.to_string()])?;
@@ -2740,6 +2745,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_submission_without_a_head_is_treated_as_stale() {
+        let f = review_fixture();
+        // Saved before submissions named their head: it may be of any earlier pass.
+        f.submit("sub-1", json!({"verdict": "approve", "summary": "", "head": null,
+            "comments": [{"file": "a.txt", "line": 1, "text": "mine"}]}));
+        f.submit("sub-2", json!({"verdict": "skip", "summary": "", "head": null, "comments": []}));
+        f.app.step(&f.key).await.unwrap();
+        let (state, _, ctx) = f.app.load(&f.key).unwrap();
+        assert_eq!(state, IssueState::MyReview);
+        assert!(f.posted().is_empty(), "nothing posted on a guessed head");
+        assert_eq!(stale_events(&f).len(), 1);
+        let r = ctx.review.unwrap();
+        assert!(r.verdict_set.is_none());
+        assert!(r.findings.iter().any(|x| x["source"] == "carried" && x["comment"] == "mine"));
+
+        f.app.step(&f.key).await.unwrap();
+        let (state, _, ctx) = f.app.load(&f.key).unwrap();
+        assert_eq!(state, IssueState::MyReview, "a skip without a head doesn't end this pass");
+        assert_eq!(f.row_state("review"), ["closed", "closed"]);
+        assert!(ctx.review.unwrap().last_reviewed.is_none());
+    }
+
+    #[tokio::test]
     async fn a_crash_after_posting_resumes_in_review_watch() {
         let f = review_fixture();
         f.submit("sub-1", json!({"verdict": "comment", "summary": "", "comments": [{"file": "a.txt", "line": 1, "text": "mine"}]}));
@@ -2795,6 +2823,22 @@ mod tests {
         let (_, _, ctx) = f.app.load(&f.key).unwrap();
         assert_eq!(ctx.review.unwrap().carried, [json!({"file": "a.txt", "line": 1, "text": "mine", "from": h1})]);
         assert_eq!(stale_events(&f)[0]["kept"], 1);
+    }
+
+    #[tokio::test]
+    async fn a_crash_after_refusing_a_stale_review_resumes_in_review_context() {
+        let f = review_fixture();
+        let h1 = push_more(&f);
+        f.submit("sub-1", json!({"verdict": "comment", "summary": "", "head": h1, "comments": [
+            {"file": "a.txt", "line": 1, "text": "mine", "source": "me"}]}));
+        let (_, _, mut ctx) = f.app.load(&f.key).unwrap();
+        // Refused, then the process dies before `step` saves the next state.
+        assert_eq!(f.app.my_review(&f.key, &mut ctx).await.unwrap(), IssueState::ReviewContext);
+        let (state, prev, ctx) = f.app.load(&f.key).unwrap();
+        assert_eq!(state, IssueState::ReviewContext);
+        assert_eq!(prev, Some(IssueState::MyReview));
+        assert_eq!(f.row_state("review"), ["closed"]);
+        assert_eq!(ctx.review.unwrap().carried.len(), 1);
     }
 
     #[tokio::test]

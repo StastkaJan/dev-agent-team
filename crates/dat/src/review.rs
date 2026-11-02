@@ -739,8 +739,8 @@ impl App {
         for (id, review) in reviews {
             let head = Self::rv(ctx)?.head.clone();
             state = match review["verdict"].as_str().unwrap_or("") {
-                // A skip of an earlier pass says nothing about this one.
-                "skip" if review["head"].as_str().is_some_and(|h| h != head) => {
+                // A skip of an earlier pass (or of an unknown one) says nothing about this one.
+                "skip" if review["head"].as_str() != Some(head.as_str()) => {
                     self.finish_review(key, ctx, &id, from, state)?;
                     self.event(key, "review_ignored", json!({"verdict": "skip", "reviewed": review["head"], "now": head}))?;
                     continue;
@@ -760,15 +760,15 @@ impl App {
     }
 
     /// Inline comments only (no summary comment); team-drafted ones carry the prefix.
-    /// `head` is the PR head the submission was made on (none = this pass's).
+    /// `head` is the PR head the submission was made on; none (saved by an older version) may
+    /// be any earlier pass's, so it's refused like a stale one.
     async fn post_review(&self, key: &str, ctx: &mut Ctx, id: &str, verdict: &str, head: Option<&str>, comments: &[Value]) -> Result<IssueState> {
         if self.review_closed(ctx).await? { return Ok(IssueState::Done); }
         let r = Self::rv(ctx)?;
-        let sub_head = head.unwrap_or(&r.head).to_string();
         let live = r.info.head.clone();
         let moved = !live.is_empty() && !r.head.starts_with(&live);
-        if sub_head != r.head || moved {
-            return self.refuse_stale(key, ctx, verdict, &sub_head, &live, moved, comments);
+        if head != Some(r.head.as_str()) || moved {
+            return self.refuse_stale(key, ctx, verdict, head, &live, moved, comments);
         }
         let repo = self.repo(ctx)?.clone();
         let name = ctx.repo.clone().unwrap_or_default();
@@ -808,7 +808,7 @@ impl App {
     /// A submission made on another head than the PR's: posting it would put comments and a
     /// verdict on code I didn't review. Nothing is posted; my comments come back as drafts.
     #[allow(clippy::too_many_arguments)]
-    fn refuse_stale(&self, key: &str, ctx: &mut Ctx, verdict: &str, sub_head: &str, live: &str, moved: bool, comments: &[Value]) -> Result<IssueState> {
+    fn refuse_stale(&self, key: &str, ctx: &mut Ctx, verdict: &str, sub_head: Option<&str>, live: &str, moved: bool, comments: &[Value]) -> Result<IssueState> {
         // Team drafts come back with the next pass's findings; only mine are carried.
         let kept: Vec<Value> = comments.iter()
             .filter(|c| c["source"] != "team" && !c["text"].as_str().unwrap_or_default().trim().is_empty())
@@ -819,11 +819,15 @@ impl App {
         self.event(key, "review_stale", json!({"reviewed": sub_head, "now": live, "kept": n, "verdict": verdict}))?;
         let short = |h: &str| h.chars().take(12).collect::<String>();
         let now = if moved { live.to_string() } else { Self::rv(ctx)?.head.clone() };
-        ctx.note = Some(format!("your {verdict} was made on {} but the PR is now at {}: nothing posted; \
-            {n} comment(s) kept as drafts for the next review", short(sub_head), short(&now)));
-        if let Some(card) = ctx.inbox.take() {
-            self.db(|c| { c.execute("UPDATE inbox SET state='closed' WHERE id=?1 AND state='open'", [&card])?; Ok(()) })?;
-        }
+        let made_on = sub_head.map_or("an unknown head".into(), short);
+        ctx.note = Some(format!("your {verdict} was made on {made_on} but the PR is now at {}: nothing posted; \
+            {n} comment(s) kept as drafts for the next review", short(&now)));
+        // Also a card drafted by an attempt that crashed before its state was saved.
+        ctx.inbox = None;
+        self.db(|c| {
+            c.execute("UPDATE inbox SET state='closed' WHERE team_id=?1 AND kind='pr_review' AND state='open'", [key])?;
+            Ok(())
+        })?;
         if moved {
             return Ok(IssueState::ReviewContext);
         }
