@@ -19,10 +19,14 @@ const LABEL: &str = "dat.term";
 
 /// Skips Claude Code's first-run screens in the throwaway HOME: onboarding, trusting /work and,
 /// for an API key, the "use this key?" prompt.
-const CLAUDE_SETUP: &str = r#"k=""; [ -n "$ANTHROPIC_API_KEY" ] && k=$(printf %s "$ANTHROPIC_API_KEY" | tail -c 20); printf '{"hasCompletedOnboarding":true,"projects":{"/work":{"hasTrustDialogAccepted":true}},"customApiKeyResponses":{"approved":["%s"],"rejected":[]}}' "$k" > "$HOME/.claude.json" || exit 1"#;
+const CLAUDE_SETUP: &str = r#"k=""; [ -n "$ANTHROPIC_API_KEY" ] && k=$(printf %s "$ANTHROPIC_API_KEY" | tail -c 20); printf '{"hasCompletedOnboarding":true,"projects":{"/work":{"hasTrustDialogAccepted":true}},"customApiKeyResponses":{"approved":["%s"],"rejected":[]}}' "$k" > "$HOME/.claude.json" || exit 122"#;
 
 /// A ChatGPT login goes to $HOME/.codex/auth.json, never into argv (as for Codex jobs).
-const CODEX_SETUP: &str = r#"if [ -n "$CODEX_AUTH_JSON" ]; then mkdir -p "$HOME/.codex" && printf %s "$CODEX_AUTH_JSON" > "$HOME/.codex/auth.json" || exit 1; fi; unset CODEX_AUTH_JSON"#;
+const CODEX_SETUP: &str = r#"if [ -n "$CODEX_AUTH_JSON" ]; then mkdir -p "$HOME/.codex" && printf %s "$CODEX_AUTH_JSON" > "$HOME/.codex/auth.json" || exit 122; fi; unset CODEX_AUTH_JSON"#;
+
+/// The script's own exits, before the agent runs: the setup above failed, or the folder is gone.
+const SETUP_FAILED: i32 = 122;
+const FOLDER_GONE: i32 = 121;
 
 /// Whether `command` runs Codex (else Claude): its first word.
 pub fn is_codex_command(command: &str) -> Result<bool> {
@@ -236,7 +240,10 @@ pub fn docker_args(name: &str, uid_gid: &str, token_var: &str, proxy_key: &str, 
     // the check, and the shell resolves it inside the container.
     let cd = match wd.rel.to_str() {
         Some("") | None => String::new(),
-        Some(rel) => format!("cd -- {} || exit 1\n", crate::worker::setup::shell_quote(&format!("/work/{rel}"))),
+        Some(rel) => {
+            let dir = crate::worker::setup::shell_quote(&format!("/work/{rel}"));
+            format!("cd -- {dir} || {{ echo \"dat: \"{dir}\" is gone or not a folder\" >&2; exit {FOLDER_GONE}; }}\n")
+        }
     };
     args.extend(["-w", "/work", "--entrypoint", "sh", &template.image, "-c", &format!("{setup}\n{cd}{command}")].map(String::from));
     args
@@ -370,10 +377,12 @@ fn git_dir(mount: &Mount) -> Option<PathBuf> {
 /// The agent's exit code, or an error when it is docker's own: no container ran (no image yet,
 /// docker down, a mount refused), and the terminal must keep the reason on screen.
 fn launched(code: i32) -> Result<i32> {
-    if (125..=127).contains(&code) {
-        bail!("docker could not start the container (exit {code}, its message is above): check the image, e.g. run scripts/update.sh");
+    match code {
+        125..=127 => bail!("docker could not start the container (exit {code}, its message is above): check the image, e.g. run scripts/update.sh"),
+        FOLDER_GONE => bail!("the folder is gone or not a folder (removed or replaced since it was checked): open the terminal again"),
+        SETUP_FAILED => bail!("the agent's setup in the container failed (its message is above)"),
+        _ => Ok(code),
     }
-    Ok(code)
 }
 
 #[cfg(test)]
@@ -408,7 +417,7 @@ mod tests {
         // The token's value never reaches argv, only its name.
         assert!(!s.contains("CLAUDE_CODE_OAUTH_TOKEN="));
         let script = a.last().unwrap();
-        assert!(script.starts_with(r#"k="""#) && script.ends_with("\ncd -- '/work/src' || exit 1\nclaude --resume"), "{script}");
+        assert!(script.starts_with(r#"k="""#) && script.contains("\ncd -- '/work/src' || { echo") && script.ends_with("exit 121; }\nclaude --resume"), "{script}");
         assert!(!a.iter().any(|x| x.contains("/.claude:") || x.contains("/.codex:")), "no host config: {s}");
     }
 
@@ -416,7 +425,16 @@ mod tests {
     fn the_shell_goes_to_the_folder_quoted() {
         let wd = Workdir { mount: Mount::Grant("/w".into()), rel: "it's $(x)".into() };
         let a = docker_args("t", "1:1", "CLAUDE_CODE_OAUTH_TOKEN", "k", &template(), &wd, None, &[], false, "claude");
-        assert!(a.last().unwrap().ends_with("\ncd -- '/work/it'\\''s $(x)' || exit 1\nclaude"), "{}", a.last().unwrap());
+        let script = a.last().unwrap();
+        assert!(script.contains("\ncd -- '/work/it'\\''s $(x)' || {"), "{script}");
+        // The script runs (its setup writing to a throwaway HOME, never the host's): a missing
+        // folder is its own exit, with the reason.
+        let home = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new("sh").arg("-c").arg(script.replace("/work/", "/nonexistent-dat/"))
+            .env_clear().env("HOME", home.path()).env("PATH", "/usr/bin:/bin").output().unwrap();
+        assert!(home.path().join(".claude.json").is_file());
+        assert_eq!(out.status.code(), Some(FOLDER_GONE), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("dat: /nonexistent-dat/it's $(x) is gone or not a folder"), "{out:?}");
         assert!(a.join(" ").contains("-w /work --entrypoint"));
     }
 
@@ -427,6 +445,11 @@ mod tests {
         assert_eq!(launched(130).unwrap(), 130);
         for code in [125, 126, 127] {
             assert!(format!("{:#}", launched(code).unwrap_err()).contains("docker could not start the container"), "{code}");
+        }
+        assert!(format!("{:#}", launched(FOLDER_GONE).unwrap_err()).contains("the folder is gone"));
+        assert!(format!("{:#}", launched(SETUP_FAILED).unwrap_err()).contains("setup in the container failed"));
+        for setup in [CLAUDE_SETUP, CODEX_SETUP] {
+            assert!(setup.contains(&format!("|| exit {SETUP_FAILED}")) && !setup.contains("exit 1;") && !setup.ends_with("exit 1"), "{setup}");
         }
     }
 
