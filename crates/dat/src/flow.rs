@@ -664,14 +664,21 @@ impl App {
     }
 
     pub(crate) fn inbox_add(&self, key: &str, kind: &str, title: &str, body: Value) -> Result<String> {
-        let id = format!("{key}-{kind}-{}", db::now());
-        self.db(|c| {
-            c.execute(
-                "INSERT INTO inbox (id, team_id, kind, title, body_json, state, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6)",
-                params![id, key, kind, title, body.to_string(), db::now()],
-            )?;
-            Ok(())
+        let now = db::now();
+        // Ids are per second: a second item of the same kind within it gets a suffix.
+        let id = self.db(|c| {
+            for n in 0..100 {
+                let id = if n == 0 { format!("{key}-{kind}-{now}") } else { format!("{key}-{kind}-{now}-{n}") };
+                let added = c.execute(
+                    "INSERT OR IGNORE INTO inbox (id, team_id, kind, title, body_json, state, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6)",
+                    params![id, key, kind, title, body.to_string(), now],
+                )?;
+                if added == 1 {
+                    return Ok(id);
+                }
+            }
+            bail!("no free inbox id for {key} {kind}")
         })?;
         self.event(key, "inbox", json!({"id": id, "kind": kind, "title": title}))?;
         Ok(id)
@@ -5205,6 +5212,14 @@ mod tests {
         assert_eq!((rows[0].host.as_str(), rows[0].op.as_deref(), rows[0].op_worker.as_deref()), ("local", Some("op-1"), Some("w")));
         assert_eq!(app.db(|c| db::cleanups_on(c, "calc-pr1", Some("local"))).unwrap().len(), 1);
         assert!(app.db(|c| db::cleanups_on(c, "calc-pr1", Some("w"))).unwrap().is_empty());
+    }
+
+    #[test]
+    fn inbox_items_of_one_kind_added_within_a_second_get_their_own_ids() {
+        let (tmp, _src, _head) = review_root();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), db::open(&tmp.path().join("data/state.db")).unwrap());
+        let ids: Vec<String> = (0..3).map(|_| app.inbox_add("K-1", "pr_review", "t", json!({})).unwrap()).collect();
+        assert_eq!(ids.iter().collect::<HashSet<_>>().len(), 3, "{ids:?}");
     }
 
     #[tokio::test]
