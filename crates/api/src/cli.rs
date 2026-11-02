@@ -338,9 +338,25 @@ impl Host {
     }
 
     /// OAuth login for `server`, confirming exactly the `origins` the user saw.
-    pub async fn mcp_login(&self, server: String, origins: Vec<String>) -> Result<(), String> {
+    /// Streams the authorize URL into `on_url` as soon as dat prints it (the browser may not
+    /// open), then waits for the login to finish.
+    pub async fn mcp_login(&self, server: String, origins: Vec<String>, on_url: impl Fn(String) + Send + 'static) -> Result<(), String> {
         let yes = format!("--yes-origins={}", origins.join(","));
-        self.dat(vec!["mcp".into(), "login".into(), yes, "--".into(), server]).await.map(|_| ())
+        let (root, bin) = (self.root.clone(), self.bin.clone());
+        tokio::task::spawn_blocking(move || {
+            use std::io::{BufRead, Read};
+            use std::process::{Command, Stdio};
+            let mut child = Command::new(&bin).arg("--root").arg(&root).args(["mcp", "login", &yes, "--", &server])
+                .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+            let mut stderr = child.stderr.take().unwrap();
+            let drain = std::thread::spawn(move || { let mut s = String::new(); let _ = stderr.read_to_string(&mut s); s });
+            for line in std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
+                if line.starts_with("https://") || line.starts_with("http://") { on_url(line); }
+            }
+            let status = child.wait().map_err(|e| e.to_string())?;
+            let err = drain.join().unwrap_or_default();
+            if status.success() { Ok(()) } else { Err(err.trim().trim_start_matches("Error: ").to_string()) }
+        }).await.map_err(|e| e.to_string())?
     }
 
     pub async fn app_packages(&self) -> Result<Value, String> {
@@ -424,7 +440,7 @@ mod tests {
         assert_eq!(t.argv(), ["mcp", "status", "--json"]);
         assert_eq!(t.host.mcp_login_origins("--help".into()).await.unwrap(), ["https://a.example"]);
         assert_eq!(t.argv(), ["mcp", "login", "--origins-only", "--", "--help"]);
-        t.host.mcp_login("loki".into(), vec!["https://a.example".into(), "https://b.example".into()]).await.unwrap();
+        t.host.mcp_login("loki".into(), vec!["https://a.example".into(), "https://b.example".into()], |_| {}).await.unwrap();
         assert_eq!(t.argv(), ["mcp", "login", "--yes-origins=https://a.example,https://b.example", "--", "loki"]);
     }
 
@@ -438,6 +454,18 @@ mod tests {
         assert_eq!(t.argv(), ["review", "--package=team", "--instructions=- a\n-b", "--", "--help", "7"]);
         t.host.stop_action("--help".into()).await.unwrap();
         assert_eq!(t.argv(), ["stop", "--", "--help"]);
+    }
+
+    #[tokio::test]
+    async fn mcp_login_streams_the_authorize_url() {
+        let t = TestHost::new();
+        t.fake_dat(r#"echo 'loki will be allowed'; echo 'Open this URL if the browser did not start:'; echo 'https://a.example/authorize?x=1'"#);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let s = seen.clone();
+        t.host.mcp_login("loki".into(), vec![], move |u| s.lock().unwrap().push(u)).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), ["https://a.example/authorize?x=1"]);
+        t.fake_dat(r#"echo "Error: no browser callback within 5 minutes" >&2; exit 1"#);
+        assert_eq!(t.host.mcp_login("loki".into(), vec![], |_| {}).await.unwrap_err(), "no browser callback within 5 minutes");
     }
 
     #[tokio::test]

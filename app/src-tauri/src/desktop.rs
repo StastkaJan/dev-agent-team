@@ -113,7 +113,9 @@ async fn mcp_tools(server: String) -> Result<Value, String> { host().mcp_tools(s
 async fn mcp_allow(server: String, tools: Vec<String>) -> Result<(), String> { host().mcp_allow(server, tools).await }
 
 #[tauri::command]
-async fn mcp_login(server: String, origins: Vec<String>) -> Result<(), String> { host().mcp_login(server, origins).await }
+async fn mcp_login(server: String, origins: Vec<String>, on_url: tauri::ipc::Channel<String>) -> Result<(), String> {
+    host().mcp_login(server, origins, move |u| { let _ = on_url.send(u); }).await
+}
 
 /// My tickets from the tracker with their team state.
 #[tauri::command]

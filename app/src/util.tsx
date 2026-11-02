@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 
 /// The Android build (`VITE_MOBILE=1`). A build-time constant, so desktop bundles drop mobile-only code.
 export const MOBILE = !!import.meta.env?.VITE_MOBILE; // `?.`: the node checks (pnpm check) bundle util without Vite.
@@ -55,6 +55,31 @@ export function Link({ url, label }: { url?: string | null; label?: string }) {
       </a>
       {error && <span className="error"> {error}</span>}
     </>
+  );
+}
+
+/// OAuth login of an MCP server: confirm its sign-in origins, then dat opens the browser and
+/// waits for the callback. `onUrl` gets the sign-in URL, to show in case no browser opened.
+/// False when the user declined the origins.
+export async function mcpLogin(server: string, onUrl: (url: string) => void): Promise<boolean> {
+  const origins = await invoke<string[]>("mcp_login_origins", { server });
+  if (!confirm(`Trust these sign-in servers for ${server}?\n\n${origins.join("\n")}`)) return false;
+  const ch = new Channel<string>();
+  ch.onmessage = onUrl;
+  await invoke("mcp_login", { server, origins, onUrl: ch });
+  return true;
+}
+
+/// The sign-in URL of a login in progress: open it again, or copy it to another browser.
+export function LoginUrl({ url }: { url: string | null }) {
+  const [copied, setCopied] = useState(false);
+  if (!url) return null;
+  return (
+    <div className="muted small" style={{ overflowWrap: "anywhere" }}>
+      Waiting for sign-in. Browser didn't open? <Link url={url} label="Open sign-in page" /> or{" "}
+      <button className="ghost" onClick={() => navigator.clipboard.writeText(url).then(() => setCopied(true))}>{copied ? "Copied" : "Copy URL"}</button>
+      <div><code>{url}</code></div>
+    </div>
   );
 }
 
