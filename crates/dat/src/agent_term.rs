@@ -149,18 +149,38 @@ pub fn check_cwd(cwd: &Path, root: &Path, homes: &[PathBuf], xdg_config: Option<
     // credential folder (bound whole, it would hand that over too) grants nothing.
     let usable = |g: &Path| g.parent().is_some() && !dat.iter().any(|d| overlap(g, d))
         && !homes.iter().any(|h| h.starts_with(g)) && !protected.iter().any(|p| overlap(g, p));
-    // A grant inside another usable one, by name or by target, is ignored: it adds nothing, and
-    // an agent in the outer one could make it a symlink to anywhere.
-    let pairs: Vec<(&Path, PathBuf)> = grants.iter().filter_map(|g| Some((g.as_path(), std::fs::canonicalize(g).ok()?))).collect();
-    let nested = |g: &(&Path, PathBuf), o: &(&Path, PathBuf)| {
-        [g.0, &g.1].iter().any(|g| [o.0, &o.1].iter().any(|o| g.starts_with(o) && g != o))
-    };
-    let covering: Vec<PathBuf> = pairs.iter().enumerate()
-        .filter(|&(i, g)| !pairs.iter().enumerate().any(|(j, o)| j != i && usable(&o.1) && (nested(g, o) || (g.1 == o.1 && j < i))))
-        .map(|(_, g)| g.1.clone()).filter(|g| cwd.starts_with(g)).collect();
+    // Grants by target, each with the names it was listed as: order doesn't matter.
+    let mut targets: Vec<(PathBuf, Vec<&Path>)> = vec![];
+    for g in grants {
+        let Ok(c) = std::fs::canonicalize(g) else { continue };
+        match targets.iter_mut().find(|(t, _)| *t == c) {
+            Some((_, names)) => names.push(g),
+            None => targets.push((c, vec![g])),
+        }
+    }
+    // A target inside another usable grant, or listed only by names that pass through one, is
+    // ignored: it adds nothing, and an agent in the outer one could make it a symlink to anywhere.
+    let outer = |i: usize| targets.iter().enumerate().find(|&(j, (o, o_names))| {
+        let (t, names) = &targets[i];
+        let forms: Vec<PathBuf> = std::iter::once(o.clone()).chain(o_names.iter().map(|n| normalize(n))).collect();
+        j != i && usable(o) && (forms.iter().any(|f| t.starts_with(f) && t != f)
+            || names.iter().all(|n| forms.iter().any(|f| passes_through(n, f))))
+    }).map(|(_, (_, o_names))| o_names[0]);
+    let mut covering = vec![];
+    let mut ignored = None;
+    for (i, (t, names)) in targets.iter().enumerate().filter(|(_, (t, _))| cwd.starts_with(t)) {
+        match outer(i) {
+            Some(o) => ignored = ignored.or(Some((names[0], o, t))),
+            None => covering.push(t.clone()),
+        }
+    }
     // The outermost: no other grant holds its parent, so no agent can swap it for a symlink.
     if let Some(g) = covering.iter().filter(|g| usable(g)).min_by_key(|g| g.components().count()) {
         return Workdir::new(&cwd, Mount::Grant(g.clone()));
+    }
+    if let Some((g, o, t)) = ignored {
+        bail!("{} is granted by {}, which is ignored: it is inside the grant {}, where an agent could make it a symlink to anywhere; grant {} directly",
+            cwd.display(), g.display(), o.display(), t.display());
     }
     if let Some(g) = covering.first() {
         bail!("{} is granted by {}, which is too broad (`/`, your home or above, it holds or is in dat's folders, or it holds a credential folder): grant the project folder", cwd.display(), g.display());
@@ -171,6 +191,30 @@ pub fn check_cwd(cwd: &Path, root: &Path, homes: &[PathBuf], xdg_config: Option<
         bail!("{} is not enabled for agent terminals (granted by {}, which does not exist){hint}", cwd.display(), missing.join(", "));
     }
     bail!("{} is not enabled for agent terminals{hint}", cwd.display())
+}
+
+/// `p` with `.` and `..` resolved by name.
+fn normalize(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::ParentDir => { out.pop(); }
+            std::path::Component::CurDir => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Whether the name `g` goes through a folder inside `o` (resolving `..` by name): one an agent
+/// working in `o` may have made a symlink. `o` itself, and backing out of it, are fine.
+fn passes_through(g: &Path, o: &Path) -> bool {
+    let mut at = PathBuf::new();
+    g.components().any(|c| match c {
+        std::path::Component::ParentDir => { at.pop(); false }
+        std::path::Component::CurDir => false,
+        c => { at.push(c); matches!(c, std::path::Component::Normal(_)) && at.starts_with(o) && at != o }
+    })
 }
 
 /// `docker run` arguments of an agent terminal. Pure, so the access rules are testable.
@@ -488,11 +532,31 @@ mod tests {
         // An agent in p/aym replaced p/aym/sub with a symlink to a folder nobody granted.
         std::fs::create_dir(l.home.join("victim")).unwrap();
         std::os::unix::fs::symlink(l.home.join("victim"), l.home.join("p/aym/sub")).unwrap();
-        assert!(err(&l, "p/aym/sub", &["p/aym", "p/aym/sub"]).contains("not enabled"));
         // Granted on its own, it is the person's choice.
         assert_eq!(check(&l, "p/aym/sub", &["p/aym/sub"]).unwrap().mount, Mount::Grant(l.home.join("victim")));
-        // The same folder twice still grants it.
-        assert!(check(&l, "p/aym", &["p/aym", "p/aym/src/.."]).is_ok());
+        // Ignored, and the refusal says why and what to grant instead.
+        let e = err(&l, "p/aym/sub", &["p/aym", "p/aym/sub"]);
+        assert!(e.contains("which is ignored: it is inside the grant") && e.contains(&format!("grant {} directly", l.home.join("victim").display())), "{e}");
+        // Granted directly as well: it opens.
+        assert_eq!(check(&l, "p/aym/sub", &["p/aym", "p/aym/sub", "victim"]).unwrap().mount, Mount::Grant(l.home.join("victim")));
+        // The same folder twice still grants it, in either order.
+        for grants in [["p/aym", "p/aym/src/.."], ["p/aym/src/..", "p/aym"]] {
+            assert_eq!(check(&l, "p/aym", &grants).unwrap().mount, Mount::Grant(l.home.join("p/aym")), "{grants:?}");
+        }
+        // Backing out of a grant by name is not going through it; going through a folder in it is.
+        assert!(check(&l, "p/aym-other", &["p/aym", "p/aym/../aym-other"]).is_ok());
+        assert!(err(&l, "p/aym-other", &["p/aym", "p/aym/src/../../aym-other"]).contains("is ignored"));
+    }
+
+    #[test]
+    fn a_name_passes_through_a_folder_inside_a_grant() {
+        let o = Path::new("/p/aym");
+        assert!(passes_through(Path::new("/p/aym/sub"), o));
+        assert!(passes_through(Path::new("/p/x/../aym/sub/../../y"), o));
+        assert!(!passes_through(Path::new("/p/aym"), o));
+        assert!(!passes_through(Path::new("/p/aym/../x"), o));
+        assert!(!passes_through(Path::new("/p/aym-other"), o));
+        assert_eq!(normalize(Path::new("/p/aym/./src/..")), Path::new("/p/aym"));
     }
 
     #[test]
