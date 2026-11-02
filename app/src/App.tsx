@@ -246,7 +246,7 @@ export function InboxCard({ item, onDone, onOpen }: { item: InboxItem; onDone: (
             {b.can_move
               ? <>
                   <HostSelect capability="ticket" withDefault={false} value={moveTo} onChange={setMoveTo} disabled={busy} />
-                  <button disabled={busy || !moveTo} onClick={move}>Move</button>
+                  {moveTo && <button disabled={busy} onClick={move}>Move</button>}
                 </>
               : <span className="muted">{b.move_blocked}</span>}
           </>

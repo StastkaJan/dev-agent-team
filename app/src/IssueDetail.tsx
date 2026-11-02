@@ -11,7 +11,7 @@ import { HostSelect } from "./Packages";
 const hostName = (h: any): string => h === "local" ? "this machine" : h.worker;
 
 /// Only before the run has work: a worktree stays on the machine that has it.
-function MoveRun({ issueKey, onMoved }: { issueKey: string; onMoved: () => void }) {
+function MoveRun({ issueKey, review, onMoved }: { issueKey: string; review: boolean; onMoved: () => void }) {
   const [host, setHost] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -22,7 +22,7 @@ function MoveRun({ issueKey, onMoved }: { issueKey: string; onMoved: () => void 
     finally { setBusy(false); }
   };
   return <>
-    <HostSelect capability="ticket" withDefault={false} value={host} onChange={setHost} disabled={busy} />
+    <HostSelect capability={review ? "review" : "ticket"} withDefault={false} value={host} onChange={setHost} disabled={busy} />
     {host && <button disabled={busy} onClick={move}>{busy ? "Moving…" : "Move"}</button>}
     {error && <div role="alert" className="error">{error}</div>}
   </>;
@@ -99,7 +99,7 @@ export default function IssueDetail({ issueKey, onBack }: { issueKey: string; on
           {ctx.host_choice === "default" ? "" : " · chosen"}
           {d.state !== "DONE" && (ctx.worktree || ctx.worktree_intent
             ? <> <span className="muted">stays on {ctx.host ? hostName(ctx.host) : "its machine"}: it has a worktree there</span></>
-            : <MoveRun issueKey={d.key} onMoved={() => setReload((n) => n + 1)} />)}
+            : <MoveRun issueKey={d.key} review={!!ctx.review} onMoved={() => setReload((n) => n + 1)} />)}
         </dd>
         <dt>Branch</dt><dd><code>{ctx.branch ?? "–"}</code></dd>
         <dt>Worktree</dt><dd><code>{ctx.worktree ?? "–"}</code></dd>
