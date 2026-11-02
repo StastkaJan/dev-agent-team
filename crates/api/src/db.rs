@@ -1,7 +1,7 @@
 //! The app's reads and writes on the orchestrator's state.db (WAL makes that safe on one machine).
 
 use crate::{now, Host};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -310,8 +310,14 @@ impl Host {
         if !["approve", "request_changes", "comment", "skip"].contains(&verdict.as_str()) {
             return Err(format!("unknown verdict {verdict}"));
         }
-        let answer = serde_json::json!({"verdict": verdict, "summary": summary, "comments": comments});
         let c = self.open()?;
+        // The head I reviewed: a PR that moved since refuses the post instead of misplacing it.
+        let head: Option<String> = c
+            .query_row("SELECT json_extract(ctx, '$.review.head') FROM issues WHERE key=?1", [&key], |r| r.get(0))
+            .optional()
+            .map_err(|e| e.to_string())?
+            .flatten();
+        let answer = serde_json::json!({"verdict": verdict, "summary": summary, "head": head, "comments": comments});
         c.execute(
             "INSERT INTO inbox (id, team_id, kind, title, body_json, state, created_at, answered_at, answer_json)
              VALUES (?1, ?2, 'review', ?3, '{}', 'answered', ?4, ?4, ?5)",
@@ -505,7 +511,13 @@ mod tests {
             .query_row("SELECT kind, state, answer_json FROM inbox", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
         let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
         assert_eq!((kind.as_str(), state.as_str()), ("review", "answered"));
-        assert_eq!(answer, json!({"verdict": "approve", "summary": "ok", "comments": [{"line": 3}]}));
+        assert_eq!(answer, json!({"verdict": "approve", "summary": "ok", "head": null, "comments": [{"line": 3}]}));
+
+        t.sql(r#"INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('calc-pr7', 'MY_REVIEW', 1, 1, '{"review":{"head":"h1"}}')"#);
+        t.host.submit_review("calc-pr7".into(), "comment".into(), "".into(), json!([])).unwrap();
+        let answer: String = t.host.open().unwrap()
+            .query_row("SELECT answer_json FROM inbox WHERE team_id='calc-pr7'", [], |r| r.get(0)).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&answer).unwrap()["head"], "h1");
     }
 
     #[test]

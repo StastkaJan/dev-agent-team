@@ -2579,7 +2579,7 @@ mod tests {
 
     /// A local-VCS review of `calc` PR 7 waiting in MY_REVIEW. The checkout `src` has `feature`
     /// at the reviewed head (a.txt: one → two); the PR record points at `feature`.
-    struct ReviewFixture { _tmp: tempfile::TempDir, app: App, key: String, #[allow(dead_code)] src: PathBuf, prs: PathBuf }
+    struct ReviewFixture { _tmp: tempfile::TempDir, app: App, key: String, src: PathBuf, prs: PathBuf }
 
     fn review_fixture() -> ReviewFixture {
         let tmp = tempfile::tempdir().unwrap();
@@ -2672,6 +2672,71 @@ mod tests {
         writer.join().unwrap();
         let (state, _, ctx) = f.app.load(&f.key).unwrap();
         assert_eq!((state, ctx.note.as_deref()), (IssueState::ReviewWatch, Some("saved")));
+    }
+
+    fn stale_events(f: &ReviewFixture) -> Vec<Value> {
+        f.app.db(|c| {
+            let mut s = c.prepare("SELECT json FROM events WHERE team_id=?1 AND kind='review_stale'")?;
+            let rows: Vec<String> = s.query_map([&f.key], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            Ok(rows.iter().map(|j| serde_json::from_str(j).unwrap()).collect())
+        }).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_moved_pr_refuses_the_post_and_keeps_my_comments() {
+        let f = review_fixture();
+        let h1 = f.app.load(&f.key).unwrap().2.review.unwrap().head;
+        // The author pushes again: the PR is now at h2, my submission was made on h1.
+        std::fs::write(f.src.join("b.txt"), "new\n").unwrap();
+        sh_git(&f.src, &["add", "."]);
+        sh_git(&f.src, &["commit", "-qm", "more"]);
+        f.submit("sub-1", json!({"verdict": "approve", "summary": "", "head": h1,
+            "comments": [{"file": "a.txt", "line": 1, "text": "mine"}, {"file": "a.txt", "line": 1, "text": " "}]}));
+        f.app.step(&f.key).await.unwrap();
+        let (state, _, mut ctx) = f.app.load(&f.key).unwrap();
+        assert_eq!(state, IssueState::ReviewContext);
+        assert!(f.posted().is_empty(), "nothing goes to a PR that moved");
+        assert_eq!(f.row_state("review"), ["closed"]);
+        let ev = stale_events(&f);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0]["reviewed"], json!(h1));
+        assert_eq!(ev[0]["kept"], 1);
+        assert_eq!(ev[0]["verdict"], "approve");
+        let r = ctx.review.as_ref().unwrap();
+        assert_eq!(r.carried, [json!({"file": "a.txt", "line": 1, "text": "mine", "from": h1})]);
+
+        assert_eq!(f.app.draft_ready(&f.key, &mut ctx).unwrap(), IssueState::MyReview);
+        let r = ctx.review.as_ref().unwrap();
+        assert!(r.carried.is_empty());
+        let c = r.findings.iter().find(|x| x["source"] == "carried").expect("carried finding");
+        assert_eq!(c["comment"], "mine");
+        assert_eq!(c["carried_from"], json!(h1));
+        assert_eq!(c["anchor"], "line");
+        assert_eq!(c["severity"], "nit");
+    }
+
+    #[tokio::test]
+    async fn a_submission_from_an_earlier_pass_returns_to_my_review() {
+        let f = review_fixture();
+        let (_, _, mut ctx) = f.app.load(&f.key).unwrap();
+        f.app.db(|c| {
+            c.execute("INSERT INTO inbox (id, team_id, kind, state, created_at) VALUES ('old-card', ?1, 'pr_review', 'open', 0)", [&f.key])?;
+            Ok(())
+        }).unwrap();
+        ctx.inbox = Some("old-card".into());
+        f.app.save_ctx(&f.key, &ctx).unwrap();
+        f.submit("sub-1", json!({"verdict": "comment", "summary": "", "head": "0ld",
+            "comments": [{"file": "a.txt", "line": 1, "text": "mine"}]}));
+        f.app.step(&f.key).await.unwrap();
+        let (state, _, ctx) = f.app.load(&f.key).unwrap();
+        assert_eq!(state, IssueState::MyReview);
+        assert!(f.posted().is_empty());
+        assert_eq!(f.row_state("review"), ["closed"]);
+        assert_eq!(f.row_state("pr_review"), ["closed", "open"], "a fresh card replaces the old one");
+        assert_eq!(stale_events(&f).len(), 1);
+        let r = ctx.review.unwrap();
+        assert!(r.carried.is_empty());
+        assert!(r.findings.iter().any(|x| x["source"] == "carried" && x["comment"] == "mine" && x["carried_from"] == "0ld"));
     }
 
     #[tokio::test]

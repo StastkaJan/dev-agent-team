@@ -26,7 +26,7 @@ interface Comment {
 
 const fromDrafts = (drafts: any[]): Comment[] =>
   drafts.filter((f) => f.anchor !== "outside_diff" && f.comment)
-    .map((f) => ({ file: f.file, line: f.anchor === "line" ? f.line : null, text: f.comment, source: "team", severity: f.severity }));
+    .map((f) => ({ file: f.file, line: f.anchor === "line" ? f.line : null, text: f.comment, source: f.source === "carried" ? undefined : "team", severity: f.severity }));
 
 /// Code review of the team's branch: diff, PR text, line comments, verdict.
 export default function ReviewView({ issueKey }: { issueKey: string }) {
