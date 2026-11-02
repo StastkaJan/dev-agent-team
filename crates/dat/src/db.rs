@@ -17,6 +17,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     for col in ["five_hour_reset", "seven_day_reset", "observed_at"] {
         let _ = conn.execute(&format!("ALTER TABLE credentials ADD COLUMN {col} INTEGER"), []);
     }
+    crate::host::upgrade_runs(&conn)?;
     Ok(conn)
 }
 

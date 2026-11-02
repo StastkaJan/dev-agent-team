@@ -1,0 +1,192 @@
+//! Which machine a Flow run is on: this one or a LAN worker
+//! (docs/superpowers/specs/2026-11-02-run-host-selection-design.md §3).
+
+use crate::flow::Ctx;
+use anyhow::Result;
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+/// The name that always means this machine; no worker may take it.
+pub const LOCAL: &str = "local";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Host {
+    Local,
+    Worker(String),
+}
+
+impl Host {
+    /// `local`, or a worker's name, as `--on` and `run_on` take it.
+    pub fn parse(s: &str) -> Host {
+        if s == LOCAL { Host::Local } else { Host::Worker(s.into()) }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            Host::Local => LOCAL,
+            Host::Worker(w) => w,
+        }
+    }
+
+    pub fn worker(&self) -> Option<&str> {
+        match self {
+            Host::Local => None,
+            Host::Worker(w) => Some(w),
+        }
+    }
+}
+
+/// What whoever started the run asked for. `Default` is resolved once the repo is known.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostChoice {
+    Explicit(Host),
+    #[default]
+    Default,
+}
+
+impl HostChoice {
+    pub fn from_on(on: Option<&str>) -> HostChoice {
+        on.map_or(HostChoice::Default, |s| HostChoice::Explicit(Host::parse(s)))
+    }
+}
+
+/// Sets the run's machine. The only writer of `ctx.worker`, which executor selection,
+/// recovery and the settings checks still read.
+pub fn set_host(ctx: &mut Ctx, host: Host) {
+    ctx.worker = host.worker().map(String::from);
+    ctx.host = Some(host);
+}
+
+/// The run's machine is not decided (a `Default` choice whose repo changed before any work).
+pub fn unset_host(ctx: &mut Ctx) {
+    ctx.worker = None;
+    ctx.host = None;
+}
+
+pub fn placed_event(c: &Connection, key: &str, host: &Host, reason: &str) -> Result<()> {
+    crate::db::event(c, Some(key), None, "placed", &json!({"machine": host.name(), "reason": reason}))
+}
+
+/// Runs without a `host_choice`. `json_type` raises on malformed JSON, so those rows are
+/// selected too (and skipped when they fail to parse).
+const NEEDS_UPGRADE: &str = "SELECT key, ctx FROM issues \
+     WHERE CASE WHEN json_valid(ctx) THEN json_type(ctx, '$.host_choice') END IS NULL";
+
+fn needing_upgrade(c: &Connection) -> Result<Vec<(String, String)>> {
+    Ok(c.prepare(NEEDS_UPGRADE)?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Runs saved before hosts existed (no `host_choice` in ctx) get the machine they were on,
+/// as an explicit choice, so new defaults never move them. Idempotent. Takes the write lock
+/// only when a run needs it; a ctx that does not parse is skipped (it keeps working through
+/// `ctx.worker`), so it can never make `db::open` fail.
+pub fn upgrade_runs(c: &Connection) -> Result<usize> {
+    if needing_upgrade(c)?.is_empty() {
+        return Ok(0);
+    }
+    let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+    let mut upgraded = 0;
+    // read again under the lock: another process may have upgraded these meanwhile
+    for (key, raw) in needing_upgrade(&tx)? {
+        let mut ctx: Ctx = match serde_json::from_str(&raw) {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                eprintln!("dat: run {key} keeps no host: its ctx does not parse: {e}");
+                continue;
+            }
+        };
+        let host = ctx.worker.clone().map_or(Host::Local, Host::Worker);
+        set_host(&mut ctx, host.clone());
+        ctx.host_choice = HostChoice::Explicit(host.clone());
+        tx.execute("UPDATE issues SET ctx = ?2 WHERE key = ?1", params![key, serde_json::to_string(&ctx)?])?;
+        placed_event(&tx, &key, &host, "upgrade")?;
+        upgraded += 1;
+    }
+    tx.commit()?;
+    Ok(upgraded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flow::Ctx;
+    use serde_json::json;
+
+    #[test]
+    fn set_host_is_the_only_way_to_the_worker_field() {
+        let mut ctx = Ctx::default();
+        assert_eq!(serde_json::to_value(&ctx).unwrap()["host_choice"], "default");
+        set_host(&mut ctx, Host::Worker("desk".into()));
+        assert_eq!(ctx.worker.as_deref(), Some("desk"));
+        assert_eq!(serde_json::to_value(&ctx).unwrap()["host"], json!({"worker": "desk"}));
+        set_host(&mut ctx, Host::Local);
+        assert_eq!(ctx.worker, None);
+        assert_eq!(serde_json::to_value(&ctx).unwrap()["host"], "local");
+        unset_host(&mut ctx);
+        assert_eq!((ctx.host.clone(), ctx.worker.clone()), (None, None));
+        assert_eq!(Host::parse("local"), Host::Local);
+        assert_eq!(Host::parse("desk").name(), "desk");
+        assert_eq!(HostChoice::from_on(None), HostChoice::Default);
+        assert_eq!(HostChoice::from_on(Some("local")), HostChoice::Explicit(Host::Local));
+        let explicit: HostChoice = serde_json::from_value(json!({"explicit": {"worker": "desk"}})).unwrap();
+        assert_eq!(explicit, HostChoice::Explicit(Host::Worker("desk".into())));
+    }
+
+    #[test]
+    fn old_runs_are_upgraded_once_to_an_explicit_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("state.db");
+        let conn = crate::db::open(&path).unwrap();
+        conn.execute_batch(r#"
+            INSERT INTO issues (key, state, ctx, created_at, updated_at) VALUES ('A-1', 'PLANNING', '{"worker":"desk","repo":"calc"}', 0, 0);
+            INSERT INTO issues (key, state, ctx, created_at, updated_at) VALUES ('A-2', 'DONE', '{}', 0, 0);"#).unwrap();
+        drop(conn);
+        for _ in 0..2 {
+            let conn = crate::db::open(&path).unwrap(); // the upgrade runs on open
+            let ctx = |k: &str| -> Ctx {
+                serde_json::from_str(&conn.query_row("SELECT ctx FROM issues WHERE key = ?1", [k], |r| r.get::<_, String>(0)).unwrap()).unwrap()
+            };
+            let desk = Host::Worker("desk".into());
+            assert_eq!((ctx("A-1").host, ctx("A-1").host_choice), (Some(desk.clone()), HostChoice::Explicit(desk)));
+            assert_eq!(ctx("A-1").repo.as_deref(), Some("calc"), "the rest of ctx is kept");
+            assert_eq!((ctx("A-2").host, ctx("A-2").host_choice), (Some(Host::Local), HostChoice::Explicit(Host::Local)));
+            let placed: u32 = conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE kind = 'placed' AND json_extract(json, '$.reason') = 'upgrade'", [], |r| r.get(0)).unwrap();
+            assert_eq!(placed, 2, "once per run, not once per open");
+        }
+    }
+
+    #[test]
+    fn an_unparsable_ctx_does_not_break_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("state.db");
+        let conn = crate::db::open(&path).unwrap();
+        conn.execute_batch(r#"
+            INSERT INTO issues (key, state, ctx, created_at, updated_at) VALUES ('BAD-1', 'PLANNING', 'not json', 0, 0);
+            INSERT INTO issues (key, state, ctx, created_at, updated_at) VALUES ('BAD-2', 'PLANNING', '{"worker":7}', 0, 0);
+            INSERT INTO issues (key, state, ctx, created_at, updated_at) VALUES ('A-1', 'PLANNING', '{}', 0, 0);"#).unwrap();
+        drop(conn);
+        let conn = crate::db::open(&path).unwrap();
+        let ctx: String = conn.query_row("SELECT ctx FROM issues WHERE key = 'A-1'", [], |r| r.get(0)).unwrap();
+        assert!(ctx.contains("host_choice"), "the good run is still upgraded");
+        let bad: String = conn.query_row("SELECT ctx FROM issues WHERE key = 'BAD-1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(bad, "not json");
+    }
+
+    #[test]
+    fn nothing_to_upgrade_takes_no_write_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("state.db");
+        let conn = crate::db::open(&path).unwrap();
+        let other = crate::db::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap(); // holds the write lock
+        conn.busy_timeout(std::time::Duration::from_millis(0)).unwrap();
+        assert_eq!(upgrade_runs(&conn).unwrap(), 0);
+        other.execute_batch("ROLLBACK").unwrap();
+    }
+}

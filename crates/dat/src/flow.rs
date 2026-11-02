@@ -101,8 +101,13 @@ pub struct Ctx {
     pub review: Option<crate::review::Review>,
     /// The AI review of the team's own branch, before I look at it.
     pub self_review: Option<crate::review::SelfReview>,
-    /// The worker that owns this run; `None` is this machine (spec §3.2). Set by `--on`.
+    /// The worker that owns this run; `None` is this machine (spec §3.2). Written only by
+    /// `host::set_host`, from `host`.
     pub worker: Option<String>,
+    /// The run's machine (spec §3.2); `None` until decided. Set only through `host::set_host`.
+    pub host: Option<crate::host::Host>,
+    /// What the starter asked for: an explicit machine, or the repo/profile default.
+    pub host_choice: crate::host::HostChoice,
     /// The agent job running on the worker, so a restarted `dat serve` follows it again.
     pub remote_op: Option<RemoteOp>,
     /// The last checkpoint fetched back from the worker into `refs/dat/run/<key>`.
@@ -318,7 +323,9 @@ pub fn pin_worker(c: &Connection, key: &str, worker: &str) -> Result<()> {
     check_run_key(key, worker)?;
     let ctx: String = c.query_row("SELECT ctx FROM issues WHERE key = ?1", [key], |r| r.get(0))?;
     let mut ctx: Ctx = serde_json::from_str(&ctx)?;
-    ctx.worker = Some(worker.into());
+    let host = crate::host::Host::Worker(worker.into());
+    crate::host::set_host(&mut ctx, host.clone());
+    ctx.host_choice = crate::host::HostChoice::Explicit(host);
     c.execute("UPDATE issues SET ctx = ?2 WHERE key = ?1", params![key, serde_json::to_string(&ctx)?])?;
     db::event(c, Some(key), None, "placed", &json!({"machine": worker, "reason": "dat start --on"}))
 }

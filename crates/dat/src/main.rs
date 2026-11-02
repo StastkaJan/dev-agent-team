@@ -8,6 +8,7 @@ mod config;
 mod db;
 mod executor;
 mod flow;
+mod host;
 mod gates;
 mod git;
 mod mcp;
