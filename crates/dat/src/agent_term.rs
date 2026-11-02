@@ -626,8 +626,9 @@ mod tests {
         let e = check_cwd(&l.home.join("p/aym"), &l.root, &[l.home.clone()], &env, &[l.home.join("p")], "").unwrap_err();
         assert!(format!("{e:#}").contains("too broad"), "{e:#}");
         assert!(env_protected(Some(OsStr::new("rel")), Some(OsStr::new("/sock"))).is_empty());
-        // /tmp holds the X socket (a root and home outside it, unlike the layout's).
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        // /tmp holds the X socket (a root and home outside it, unlike the layout's or a checkout's
+        // that may be in /tmp too).
+        let root = Path::new("/usr/share");
         let e = check_cwd(Path::new("/tmp"), root, &[PathBuf::from("/usr")], &[], &[PathBuf::from("/tmp")], "").unwrap_err();
         assert!(format!("{e:#}").contains("which has credentials"), "{e:#}");
     }
