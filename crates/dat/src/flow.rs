@@ -198,10 +198,49 @@ pub struct App {
     pub remotes: Mutex<HashMap<String, Arc<crate::worker::remote::RemoteExecutor>>>,
     /// Worker runs settled since this `dat serve` started (`settle_remote`, Task 10).
     pub settled: Mutex<HashSet<String>>,
-    /// Set while a cleanup pass runs, so passes don't overlap.
+    /// Set while a cleanup pass runs, so passes don't overlap. Process-wide (`ServeShared`).
     pub cleaning: Arc<std::sync::atomic::AtomicBool>,
     /// One turn per key: the cleanup loop and a new run of the key never interleave.
-    pub cleanup_turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Process-wide (`ServeShared`).
+    pub cleanup_turns: CleanupTurns,
+}
+
+pub type CleanupTurns = Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
+
+/// What every `App` of one `dat serve` shares: it rebuilds `App` on a settings change while
+/// the old one's cleanup pass may still be running (an old forget must not land on a reused
+/// key's new checkout, spec §5.6).
+#[derive(Default, Clone)]
+pub struct ServeShared {
+    pub cleaning: Arc<std::sync::atomic::AtomicBool>,
+    pub cleanup_turns: CleanupTurns,
+}
+
+impl ServeShared {
+    pub fn give(&self, app: &mut App) {
+        app.cleaning = self.cleaning.clone();
+        app.cleanup_turns = self.cleanup_turns.clone();
+    }
+}
+
+/// A key's cleanup turn; its map entry goes with its last holder.
+pub(crate) struct CleanupTurn {
+    turns: CleanupTurns,
+    key: String,
+    mutex: Option<Arc<tokio::sync::Mutex<()>>>,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for CleanupTurn {
+    fn drop(&mut self) {
+        self.guard.take();
+        self.mutex.take();
+        if let Ok(mut turns) = self.turns.lock() {
+            if turns.get(&self.key).is_some_and(|m| Arc::strong_count(m) == 1) {
+                turns.remove(&self.key);
+            }
+        }
+    }
 }
 
 struct RunningCredential<'a> {
@@ -531,8 +570,12 @@ impl App {
     /// forgotten, its pinned refs dropped, then the row. Under the key's cleanup turn, so the
     /// loop and a new run of the key never interleave. A failure counts toward the row's backoff.
     pub(crate) async fn finish_cleanups(&self, key: &str, host: Option<&Host>) -> Result<()> {
-        let turn = self.cleanup_turns.lock().unwrap().entry(key.to_string()).or_default().clone();
-        let _turn = turn.lock().await;
+        // A run waits for the key's turn; the loop skips a busy key until its next pass, so a
+        // run stuck on a hung worker can't stall every other cleanup.
+        let Some(_turn) = self.cleanup_turn(key, host.is_some()).await else {
+            eprintln!("cleanup {key}: busy, next pass");
+            return Ok(());
+        };
         let rows = self.db(|c| db::cleanups_on(c, key, host.map(Host::name)))?;
         for row in rows {
             let on = |name: &str| -> Result<Arc<dyn Executor>> {
@@ -580,6 +623,15 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// The cleanup turn of `key`: waited for, or `None` at once when it's taken and `!wait`.
+    pub(crate) async fn cleanup_turn(&self, key: &str, wait: bool) -> Option<CleanupTurn> {
+        let mutex = self.cleanup_turns.lock().unwrap().entry(key.to_string()).or_default().clone();
+        let mut turn = CleanupTurn { turns: self.cleanup_turns.clone(), key: key.into(), mutex: Some(mutex), guard: None };
+        let m = turn.mutex.clone()?;
+        turn.guard = Some(if wait { m.lock_owned().await } else { m.try_lock_owned().ok()? });
+        Some(turn)
     }
 
     /// Every minute from `serve`: due cleanups, each on its own machine; failures wait their
@@ -5211,5 +5263,29 @@ mod tests {
         assert!(ctx.worktree.unwrap().exists(), "the old forget ran before, not after, the new checkout");
         assert!(app.db(|c| db::due_cleanups(c, i64::MAX)).unwrap().is_empty());
         assert!(crate::worker::testing::git(&w.src, &["for-each-ref", "--format=%(refname)", &format!("refs/dat/{key}/1/")]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reloaded_serve_shares_the_cleanup_turns_of_the_one_before() {
+        let (tmp, _src, _head) = review_root();
+        let open = || test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), db::open(&tmp.path().join("data/state.db")).unwrap());
+        // `dat serve` rebuilds `App` on a settings change; the process-wide state goes along.
+        let shared = ServeShared::default();
+        let (mut old, mut new) = (open(), open());
+        shared.give(&mut old);
+        shared.give(&mut new);
+        new.db(|c| db::add_cleanup(c, &db::Cleanup { key: "calc-pr1".into(), gen: 1, host: "local".into(), ..Default::default() })).unwrap();
+        let held = old.cleanup_turn("calc-pr1", true).await.unwrap();
+        let ms = std::time::Duration::from_millis;
+        assert!(tokio::time::timeout(ms(200), new.finish_cleanups("calc-pr1", Some(&Host::Local))).await.is_err(),
+            "a new run waits for the old serve's cleanup of the key");
+        // The loop doesn't wait for a busy key: it comes back next pass.
+        let new = Arc::new(new);
+        tokio::time::timeout(ms(200), new.clone().run_cleanups()).await.expect("the loop skips a busy key");
+        assert_eq!(new.db(|c| db::due_cleanups(c, i64::MAX)).unwrap().len(), 1);
+        drop(held);
+        new.finish_cleanups("calc-pr1", Some(&Host::Local)).await.unwrap();
+        assert!(new.db(|c| db::due_cleanups(c, i64::MAX)).unwrap().is_empty());
+        assert!(shared.cleanup_turns.lock().unwrap().is_empty(), "no entry outlives its holders");
     }
 }

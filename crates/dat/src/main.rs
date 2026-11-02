@@ -292,8 +292,15 @@ enum WorkerCmd {
         #[arg(long, default_value_t = 3)]
         jobs: usize,
     },
-    /// Remove a worker (refused while unfinished runs use it).
-    Rm { name: String },
+    /// Remove a worker (refused while unfinished runs use it, or finished reviews still have
+    /// a checkout there to remove).
+    Rm {
+        name: String,
+        /// Forget the worker's pending cleanups (a worker gone for good): their checkouts stay
+        /// on it.
+        #[arg(long)]
+        drop_cleanup: bool,
+    },
     /// Reach a worker, shake hands and run its doctor.
     Check {
         name: String,
@@ -532,7 +539,7 @@ async fn main() -> Result<()> {
         Cmd::Worker { action } => match action {
             WorkerCmd::List { json } => worker::cli::list(&root, json)?,
             WorkerCmd::Add { name, ssh, worker_root, jobs } => worker::cli::add(&root, &conn, &name, &ssh, &worker_root, jobs)?,
-            WorkerCmd::Rm { name } => worker::cli::rm(&root, &conn, &name)?,
+            WorkerCmd::Rm { name, drop_cleanup } => worker::cli::rm(&root, &conn, &name, drop_cleanup)?,
             WorkerCmd::Drain { name, undo } => worker::cli::drain(&root, &conn, &name, !undo)?,
             WorkerCmd::Check { name, json } => {
                 if !worker::cli::check(&root, &name, json).await? {
@@ -547,7 +554,8 @@ async fn main() -> Result<()> {
             }
             WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::Relay { .. } | WorkerCmd::SetupImage { .. } => unreachable!("dispatched above"),
         },
-        Cmd::Serve { max_jobs, model } => { loop {
+        // Outlives each `App` the loop rebuilds on a settings change.
+        Cmd::Serve { max_jobs, model } => { let shared = flow::ServeShared::default(); loop {
             let profile = profile::load(&root, &profile::active_name(&root))?;
             let automation = profile.features().coding || profile.features().reviews;
             // Fail fast on a Docker without isolated gateways, rather than once per job.
@@ -572,7 +580,7 @@ async fn main() -> Result<()> {
             // ponytail: also closes a concurrent manual `dat run` job's start event; rare, display-only.
             let orphans = db::close_orphan_jobs(&conn)?;
             if orphans > 0 { eprintln!("closed {orphans} interrupted job(s)"); }
-            let app = flow::App {
+            let mut app = flow::App {
                 creds: if automation { config::load_credentials(&root)? } else { vec![] },
                 conn: std::sync::Mutex::new(db::open(&root.join("data/state.db"))?),
                 running: Default::default(),
@@ -589,6 +597,7 @@ async fn main() -> Result<()> {
                 model_override: model.clone(),
                 tracker,
             };
+            shared.give(&mut app);
             std::sync::Arc::new(app).serve().await?;
         } },
         Cmd::Tickets { json } => {

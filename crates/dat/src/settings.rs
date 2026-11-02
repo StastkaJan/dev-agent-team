@@ -75,6 +75,8 @@ struct WorkersSave {
     profile: String,
     revision: String,
     workers: Vec<WorkerRow>,
+    /// Removed workers whose pending cleanups are dropped (`dat worker rm --drop-cleanup`).
+    drop_cleanup: Vec<String>,
 }
 
 /// `input` as a workers save. Errors name where the JSON is wrong, never the values in it
@@ -89,7 +91,7 @@ fn parse_workers_save(input: Value) -> Result<WorkersSave> {
         Ok(())
     }
     let top = input.as_object().ok_or_else(|| anyhow::anyhow!("invalid workers JSON at $"))?;
-    keys(top, &["profile", "revision", "workers"], "$")?;
+    keys(top, &["profile", "revision", "workers", "drop_cleanup"], "$")?;
     let items: Vec<Value> = at(top.get("workers"), "$.workers")?;
     let mut workers = Vec::new();
     for (i, item) in items.iter().enumerate() {
@@ -108,6 +110,7 @@ fn parse_workers_save(input: Value) -> Result<WorkersSave> {
     Ok(WorkersSave {
         profile: at(top.get("profile"), "$.profile")?,
         revision: at(top.get("revision"), "$.revision")?,
+        drop_cleanup: at::<Option<Vec<String>>>(top.get("drop_cleanup"), "$.drop_cleanup")?.unwrap_or_default(),
         workers,
     })
 }
@@ -321,6 +324,7 @@ pub fn workers_save(root: &Path, conn: &Connection, input: Value) -> Result<Valu
     );
     let text = utf8(&path, bytes.as_deref())?;
     let refs = run_on_refs(root, &save.profile, text)?;
+    let mut drops = vec![];
     for (n, old) in parse_workers(&path, text)? {
         if !want.contains_key(&n) {
             if let Some(refs) = refs.get(&n) {
@@ -335,7 +339,12 @@ pub fn workers_save(root: &Path, conn: &Connection, input: Value) -> Result<Valu
                AND (json_extract(ctx, '$.worker') = ?1 OR json_extract(ctx, '$.remote_op.worker') = ?1)", [&n], |r| r.get(0))?;
         ensure!(unfinished == 0, "worker {n} has {unfinished} unfinished run(s): let them finish before removing it or changing its root");
         let pending: u64 = conn.query_row("SELECT COUNT(*) FROM cleanup WHERE host = ?1 OR op_worker = ?1", [&n], |r| r.get(0))?;
-        ensure!(pending == 0, "worker {n} has {pending} pending cleanup(s) of finished reviews: keep `dat serve` running until the worker answers, then try again");
+        if pending > 0 && !want.contains_key(&n) && save.drop_cleanup.contains(&n) {
+            drops.push((n, pending));
+            continue;
+        }
+        ensure!(pending == 0, "worker {n} has {pending} pending cleanup(s) of finished reviews: keep `dat serve` running until the worker answers, \
+            then try again; for a worker gone for good, `dat worker rm {n} --drop-cleanup` forgets them (their checkouts stay on it)");
     }
     let block = if want.is_empty() {
         None
@@ -349,6 +358,12 @@ pub fn workers_save(root: &Path, conn: &Connection, input: Value) -> Result<Valu
     verify_splice(text, &new, &want).context("can't change `workers:` in this file safely; edit it by hand (Open config file)")?;
     std::fs::create_dir_all(path.parent().context("profile directory")?)?;
     atomic_write(&path, new.as_bytes(), false)?;
+    // Once the worker is gone, under the settings lock: nothing can place a run on it now.
+    for (n, count) in drops {
+        conn.execute("DELETE FROM cleanup WHERE host = ?1 OR op_worker = ?1", [&n])?;
+        crate::db::event(conn, None, None, "cleanup_dropped", &json!({"worker": n, "count": count}))?;
+        eprintln!("dropped {count} pending cleanup(s) of finished reviews on worker {n}: their checkouts stay on it");
+    }
     workers_read(root)
 }
 
@@ -1371,6 +1386,17 @@ mod tests {
         conn.execute("INSERT INTO cleanup (key, gen, host, root, created_at) VALUES ('R-1', 1, 'desk', '~/w', 0)", []).unwrap();
         let e = workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": rev(), "workers": []})).unwrap_err().to_string();
         assert!(e.contains("worker desk has 1 pending cleanup"), "{e}");
+        assert!(e.contains("dat worker rm desk --drop-cleanup"), "the way out is named: {e}");
+        // A worker gone for good: removing it drops its cleanups, on request only, and says so.
+        conn.execute("INSERT INTO cleanup (key, gen, host, root, created_at) VALUES ('R-2', 1, 'lab', '~/w', 0)", []).unwrap();
+        let e = crate::worker::cli::rm(tmp.path(), &conn, "desk", false).unwrap_err().to_string();
+        assert!(e.contains("--drop-cleanup"), "{e}");
+        crate::worker::cli::rm(tmp.path(), &conn, "desk", true).unwrap();
+        assert!(!profile::load(tmp.path(), "t").unwrap().workers.contains_key("desk"));
+        let left: Vec<String> = conn.prepare("SELECT key FROM cleanup").unwrap().query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+        assert_eq!(left, ["R-2"], "only desk's rows go");
+        let ev: String = conn.query_row("SELECT json FROM events WHERE kind = 'cleanup_dropped'", [], |r| r.get(0)).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&ev).unwrap(), json!({"worker": "desk", "count": 1}));
     }
 
     #[test]
