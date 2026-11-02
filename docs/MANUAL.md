@@ -674,9 +674,8 @@ Terminals survive `systemctl --user restart dat-remote`: the unit stops only the
 the tmux sessions it started.
 
 A terminal whose command starts with `claude` or `codex` runs the agent in the agent container
-(with a dat subscription, the implementer's egress allowlist and the folder at `/work`), not on
-this machine. It opens only in a dat worktree or in a folder you grant it, in
-`config/local/<profile>/profile.yaml`:
+(with a dat subscription and the implementer's egress allowlist), not on this machine. It opens
+only in a dat worktree or in a folder you grant it, in `config/local/<profile>/profile.yaml`:
 
 ```yaml
 remote:
@@ -685,12 +684,16 @@ remote:
 ```
 
 A grant gives the agent read and write access to that folder and everything below it, `.env`
-files and `.git` included; it does not change where jobs work (`source:` does). Grant project
-folders: the dat root and any folder holding it, your home folder or above, and `~/.ssh`,
-`~/.config` and other credential folders are refused either way, as are dat's own clones and
-the worktree collections under `data/worktrees`. A repo `source:` checkout outside the dat root
-counts as granted. A grant outside your home folder takes effect after `dat remote serve`
-restarts. A refused folder is an error when you open the terminal.
+files and `.git` included; it does not change where jobs work (`source:` does). The container
+gets the whole worktree or grant (the outermost, if grants nest) at `/work` and starts in the
+folder you opened. Grant project folders: the dat root and any folder holding it, your home
+folder or above, a grant holding a credential folder, and credential folders such as `~/.ssh`,
+`~/.config` or `~/.local/share` are refused either way, as are dat's own clones and the worktree
+collections under `data/worktrees`. A repo `source:` checkout outside the dat root counts as
+granted; a relative `source:`, which lies under the dat root (the e2e sandbox's), does not take
+agent terminals. An entry that is not absolute or `~/...` is skipped with a warning. A grant
+outside your home folder takes effect after `dat remote serve` restarts. A refused folder is an
+error when you open the terminal.
 
 ### Phone access from anywhere (relay)
 
