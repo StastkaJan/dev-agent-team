@@ -336,6 +336,10 @@ pub fn check(root: &Path, conn: &rusqlite::Connection, cwd: &Path, command: &str
 /// terminal was closed) or a stop removes the container; the allowlist goes either way.
 pub async fn run(root: &Path, conn: &rusqlite::Connection, cwd: &Path, command: &str, credential: Option<&str>) -> Result<i32> {
     let Prepared { codex, cwd, template, cred } = prepare(root, conn, cwd, command, credential)?;
+    // Before `token`: a closed terminal mid-refresh must not kill dat between getting a ChatGPT
+    // login's rotated tokens and saving them. A hangup now is seen once docker runs.
+    use tokio::signal::unix::{signal, SignalKind};
+    let (mut hup, mut term) = (signal(SignalKind::hangup())?, signal(SignalKind::terminate())?);
     let token = cred.token(root)?;
     let template = &template;
     runner::ensure_network(root)?;
@@ -354,8 +358,6 @@ pub async fn run(root: &Path, conn: &rusqlite::Connection, cwd: &Path, command: 
     eprintln!("dat: {} in {} (credential {}, egress via dat-proxy)", if codex { "codex" } else { "claude" }, template.image, cred.id);
     let mut child = tokio::process::Command::new("docker").args(&args).env(&token.0, &token.1).kill_on_drop(true).spawn()
         .context("can't run docker")?;
-    use tokio::signal::unix::{signal, SignalKind};
-    let (mut hup, mut term) = (signal(SignalKind::hangup())?, signal(SignalKind::terminate())?);
     tokio::select! {
         st = child.wait() => launched(st?.code().unwrap_or(1)),
         // `_cleanup` removes the container: without its client it would run on.
