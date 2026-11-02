@@ -147,6 +147,7 @@ impl Executor for FakeExecutor {
                 GitOp::Diff { .. } => GitOut::Text("diff".into()),
                 GitOp::Rebase { .. } | GitOp::PutBack { .. } => GitOut::Text(String::new()),
                 GitOp::SnapshotTree => GitOut::Text("7ree".into()),
+                GitOp::ChangedFiles { .. } => GitOut::Files(vec!["a.txt".into()]),
                 GitOp::CommitAll { .. } => GitOut::Commit(Some("c0ffee".into())),
                 GitOp::ResetTo { .. } | GitOp::Squash { .. } => GitOut::Done,
             })
@@ -173,6 +174,10 @@ pub(crate) struct ScriptedExecutor(pub crate::executor::LocalExecutor);
 
 /// A file in the worker root that makes `ScriptedExecutor`'s next prepare lose the worker.
 pub(crate) const LOSE_PREPARE: &str = "lose-prepare";
+
+/// A file in the worker root that makes `ScriptedExecutor`'s reviewers report one `major`
+/// finding and its verifier keep it.
+pub(crate) const SCRIPTED_FINDINGS: &str = "scripted-findings";
 
 impl Executor for ScriptedExecutor {
     fn worker(&self) -> Option<&str> {
@@ -211,16 +216,34 @@ impl Executor for ScriptedExecutor {
 
     fn agent_job<'a>(&'a self, spec: JobSpec, _op: &'a str, on_line: LineSink<'a>, _sink: crate::stack::Sink) -> BoxFut<'a, Outcome> {
         Box::pin(async move {
-            if let Some(wt) = &spec.worktree {
+            // Only a role that writes leaves agent.txt: a reviewer's checkout stays clean.
+            if let (Some(wt), true) = (&spec.worktree, spec.agent.workspace.mode == "rw") {
                 std::fs::write(wt.join("agent.txt"), &spec.id)?;
             }
+            let role = spec.agent.role.as_str();
+            if matches!(role, "code_reviewer" | "gap_hunter") {
+                // Opens every changed file, as `files_read` counts them, so rounds stop at `min_rounds`.
+                for f in spec.input["changed_files"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    let line = json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read",
+                        "input": {"file_path": format!("/work/{f}")}}]}}).to_string();
+                    on_line(&line, &dat_core::stream::parse_line(&line));
+                }
+            }
+            let finds = self.0.root.join(SCRIPTED_FINDINGS).exists();
+            let output = match role {
+                "code_reviewer" | "gap_hunter" if finds => json!({"status": "done", "summary": "scripted", "payload": {"findings": [
+                    {"claim": "f can overflow", "file": "f", "line": 1, "severity": "major", "evidence": "e", "suggestion": "s"}]}}),
+                "verifier" if finds => json!({"status": "done", "summary": "scripted", "payload": {
+                    "real": true, "relevant": true, "severity": "major", "comment": "f can overflow", "reason": "checked"}}),
+                _ => json!({"status": "done", "summary": "scripted"}),
+            };
             let gap = spec.input["gap_ms"].as_u64().unwrap_or(0);
             for i in 0..spec.input["script_lines"].as_u64().unwrap_or(1) {
                 let line = json!({"type": "assistant", "message": {"content": [{"type": "text", "text": format!("step {i}")}]}}).to_string();
                 on_line(&line, &dat_core::stream::parse_line(&line));
                 tokio::time::sleep(Duration::from_millis(gap)).await;
             }
-            Ok(Outcome { output: Some(json!({"status": "done", "summary": "scripted"})), ..Default::default() })
+            Ok(Outcome { output: Some(output), ..Default::default() })
         })
     }
 

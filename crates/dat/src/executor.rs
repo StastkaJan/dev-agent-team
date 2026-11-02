@@ -113,6 +113,8 @@ pub enum GitOp {
     SnapshotTree,
     /// `git::put_back`: how many, as text (never the names: op results are stored).
     PutBack { base: String, paths: Vec<String> },
+    /// `git::changed_files`: the names in `base...HEAD`.
+    ChangedFiles { base: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -120,6 +122,7 @@ pub enum GitOp {
 pub enum GitOut {
     Text(String),
     Commit(Option<String>),
+    Files(Vec<String>),
     Done,
 }
 
@@ -230,6 +233,13 @@ impl<'e> dyn Executor + 'e {
 
     pub async fn diff(&self, wt: &Path, base: &str, stat: bool) -> Result<String> {
         self.git(wt, GitOp::Diff { base: base.into(), stat }).await?.text()
+    }
+
+    pub async fn changed_files(&self, wt: &Path, base: &str) -> Result<Vec<String>> {
+        match self.git(wt, GitOp::ChangedFiles { base: base.into() }).await? {
+            GitOut::Files(f) => Ok(f),
+            other => bail!("git changed_files: unexpected {other:?}"),
+        }
     }
 
     pub async fn commit_all(&self, wt: &Path, message: &str) -> Result<Option<String>> {
@@ -360,6 +370,7 @@ fn git_op(wt: &Path, op: GitOp) -> Result<GitOut> {
         GitOp::Rebase { from, onto } => GitOut::Text(git::rebase(wt, &from, &onto)?.join("\n")),
         GitOp::SnapshotTree => GitOut::Text(git::snapshot_tree(wt)?),
         GitOp::PutBack { base, paths } => GitOut::Text(git::put_back(wt, &base, &paths)?.to_string()),
+        GitOp::ChangedFiles { base } => GitOut::Files(git::changed_files(wt, &base)?),
     })
 }
 
@@ -592,7 +603,8 @@ mod tests {
     #[test]
     fn git_ops_round_trip_as_json() {
         for op in [GitOp::Head, GitOp::Diff { base: "b".into(), stat: true },
-            GitOp::CommitAll { message: "m".into() }, GitOp::ResetTo { sha: "s".into() }, GitOp::Squash { base: "b".into(), message: "m".into() }] {
+            GitOp::CommitAll { message: "m".into() }, GitOp::ResetTo { sha: "s".into() }, GitOp::Squash { base: "b".into(), message: "m".into() },
+            GitOp::ChangedFiles { base: "b".into() }] {
             let back: GitOp = serde_json::from_value(serde_json::to_value(&op).unwrap()).unwrap();
             assert_eq!(back, op);
         }
@@ -623,6 +635,7 @@ mod tests {
         std::fs::write(wt.join("b.txt"), "2").unwrap();
         let c = exec.commit_all(&wt, "add b").await.unwrap().unwrap();
         assert!(exec.diff(&wt, &base, true).await.unwrap().contains("b.txt"));
+        assert_eq!(exec.changed_files(&wt, &base).await.unwrap(), vec!["b.txt".to_string()]);
         std::fs::write(wt.join("junk"), "x").unwrap();
         exec.reset_to(&wt, &c).await.unwrap();
         assert!(!wt.join("junk").exists());

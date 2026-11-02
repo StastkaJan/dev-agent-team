@@ -245,26 +245,27 @@ impl App {
     /// CODE_REVIEW: review the branch like someone else's PR. Blocker/major findings go back
     /// to PLANNING once; whatever is left waits for me in LOCAL_REVIEW.
     pub(crate) async fn self_review(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
-        // ponytail: a worker's worktree is not on this machine; skip the pass there.
-        if !self.profile.review.self_review || ctx.worker.is_some() {
+        if !self.profile.review.self_review {
             return self.before_pr(key, ctx);
         }
         let wt = Self::wt(ctx)?;
-        let head = git::head(&wt)?;
-        let mut sr = ctx.self_review.take().unwrap_or_default();
-        if sr.head != head {
-            sr = SelfReview { head: head.clone(), auto_fixes: sr.auto_fixes, ..Default::default() };
-        }
         // After a push, only what came since it, as in the Code review tab.
         let Some(base) = ctx.pushed_sha.clone().or(ctx.base_sha.clone()) else {
             return self.before_pr(key, ctx);
         };
-        let diff = git::diff(&wt, &base, false)?;
+        // Every read first, on the machine that has the worktree: a failed RPC loses no state.
+        let exec = self.executor(ctx)?;
+        let head = exec.head(&wt).await?;
+        let diff = exec.diff(&wt, &base, false).await?;
+        let changed: Vec<String> = exec.changed_files(&wt, &base).await?.into_iter().filter(|f| !ignored(f)).collect();
+        let mut sr = ctx.self_review.take().unwrap_or_default();
+        if sr.head != head {
+            sr = SelfReview { head: head.clone(), auto_fixes: sr.auto_fixes, ..Default::default() };
+        }
         if sr.done || diff.trim().is_empty() {
             ctx.self_review = Some(sr);
             return self.after_self_review(key, ctx);
         }
-        let changed: Vec<String> = git::changed_files(&wt, &base)?.into_iter().filter(|f| !ignored(f)).collect();
         let title = ctx.issue.as_ref().map_or(key, |i| i.summary.as_str());
         let pr = json!({"title": title, "description": ctx.pr_body.clone().unwrap_or_default(),
             "author": "dev team", "branch": ctx.branch, "dest": null, "url": null});

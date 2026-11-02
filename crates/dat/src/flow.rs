@@ -4143,6 +4143,15 @@ mod tests {
             lead.prompt = self.laptop.path().join("prompts/lead.md");
             lead.output_schema = self.laptop.path().join("lead.json");
             app.agents.insert("lead".into(), lead);
+            for role in ["code_reviewer", "gap_hunter", "verifier"] {
+                std::fs::write(self.laptop.path().join(format!("prompts/{role}.md")), "Review.").unwrap();
+                let mut a = crate::worker::testing::agent();
+                a.role = role.into();
+                a.workspace.mode = "ro".into();
+                a.prompt = self.laptop.path().join(format!("prompts/{role}.md"));
+                a.output_schema = self.laptop.path().join("lead.json");
+                app.agents.insert(role.into(), a);
+            }
             app.creds = vec![Credential { id: "c1".into(), kind: "subscription".into(), max_concurrent: 2, reserve_for_human: false, enabled: true, codex: false }];
             app.remotes.lock().unwrap().insert("w".into(), Arc::new(remote));
             app
@@ -4333,6 +4342,56 @@ mod tests {
             assert_eq!(synced, 2, "the job's checkpoint and the squash");
             Ok(())
         }).unwrap();
+    }
+
+    #[tokio::test]
+    async fn self_review_on_a_worker_reads_through_the_executor_and_goes_back_to_planning_once() {
+        let w = WorkerRun::new().await;
+        std::fs::write(w.worker.path().join(crate::worker::testing::SCRIPTED_FINDINGS), "").unwrap();
+        let app = w.app();
+        let mut ctx = w.started(&app).await;
+        // The lead commits on the worker (agent.txt); the laptop has only the fetched-back ref.
+        app.agent("W-1", &mut ctx, "lead", json!({})).await.unwrap();
+        app.save("W-1", IssueState::Planning, IssueState::CodeReview, None, &ctx).unwrap();
+        let next = app.self_review("W-1", &mut ctx).await.unwrap();
+        assert_eq!(next, IssueState::Planning, "a major finding goes back once");
+        let sr = ctx.self_review.clone().unwrap();
+        assert_eq!(sr.head, ctx.synced_sha.clone().unwrap(), "the head the worker reported");
+        assert_eq!((sr.auto_fixes, sr.findings.len()), (1, 1));
+        // The reviewers' input diff came from the worker's worktree.
+        let job = app.db(|c| Ok(c.query_row("SELECT job_id FROM events WHERE kind='job_started' AND json_extract(json,'$.role')='code_reviewer' LIMIT 1", [], |r| r.get::<_, String>(0))?)).unwrap();
+        let input: Value = serde_json::from_str(&std::fs::read_to_string(w.laptop.path().join("data/jobs").join(&job).join("input.json")).unwrap()).unwrap();
+        assert!(input["diff"].as_str().unwrap().contains("agent.txt"), "{input}");
+        assert_eq!(input["changed_files"], json!(["agent.txt"]));
+        // Same head, findings still blocking: the one automatic fix is spent, so it waits for me.
+        let next = app.self_review("W-1", &mut ctx).await.unwrap();
+        assert_eq!(next, IssueState::LocalReview);
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_keeps_the_self_review_state() {
+        let w = WorkerRun::new().await;
+        let app = w.app();
+        let mut ctx = w.started(&app).await;
+        let kept = crate::review::SelfReview { head: "h".into(), auto_fixes: 1, ..Default::default() };
+        ctx.self_review = Some(kept.clone());
+        ctx.pushed_sha = Some("not-a-sha".into()); // the worker refuses this base
+        assert!(app.self_review("W-1", &mut ctx).await.is_err());
+        assert_eq!(ctx.self_review.as_ref().map(|s| (s.head.clone(), s.auto_fixes)), Some((kept.head, 1)), "nothing taken before the reads");
+    }
+
+    #[tokio::test]
+    async fn a_self_review_diff_over_four_mib_comes_back_from_the_worker() {
+        let w = WorkerRun::new().await;
+        let app = w.app();
+        let ctx = w.started(&app).await;
+        let wt = ctx.worktree.clone().unwrap();
+        std::fs::write(wt.join("big.txt"), "y\n".repeat(3 << 20)).unwrap(); // 6 MiB of diff
+        let exec = app.executor(&ctx).unwrap();
+        exec.commit_all(&wt, "big").await.unwrap();
+        let diff = exec.diff(&wt, ctx.base_sha.as_deref().unwrap(), false).await.unwrap();
+        assert!(diff.len() > 6 << 20 && diff.contains("+++ b/big.txt"));
+        assert_eq!(exec.changed_files(&wt, ctx.base_sha.as_deref().unwrap()).await.unwrap(), ["big.txt"]);
     }
 
     #[tokio::test]

@@ -1002,7 +1002,7 @@ impl Daemon {
                 let g: GitArgs = args(&op, a)?;
                 let key = self.own_worktree(&g.wt, None, &owner.client).await?;
                 match &g.op {
-                    GitOp::Diff { base, .. } | GitOp::Squash { base, .. } => commit_id(base)?,
+                    GitOp::Diff { base, .. } | GitOp::Squash { base, .. } | GitOp::ChangedFiles { base } => commit_id(base)?,
                     GitOp::ResetTo { sha } | GitOp::PutBack { base: sha, .. } => commit_id(sha)?,
                     GitOp::Rebase { from, onto } => {
                         commit_id(from)?;
@@ -1643,6 +1643,7 @@ mod tests {
         assert_eq!(err(c.run("b1", "bogus", json!({})).await), "unknown op bogus");
         assert!(err(c.run("b2", "git", json!({"wt": "/etc", "op": "head"})).await).contains("is not a worktree of this worker"));
         assert!(err(c.run("b3", "git", json!({"wt": wt, "op": {"diff": {"base": "--output=/tmp/x", "stat": false}}})).await).contains("not a commit id"));
+        assert!(err(c.run("b3c", "git", json!({"wt": wt, "op": {"changed_files": {"base": "--output=/tmp/x"}}})).await).contains("not a commit id"));
         assert!(err(c.run("b4", "prepare_worktree", json!({"key": "K-1", "repo_name": "calc", "branch": "-x", "start": "a".repeat(40)})).await).contains("branch"));
         assert!(err(c.run("b5", "restart", json!({"wt": wt, "branch": "dat-K-1", "base": "main"})).await).contains("not a commit id"));
         let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\ncommands: {setup_host: npm ci}").unwrap();
