@@ -116,9 +116,20 @@ impl Remote {
 
 /// HOME, else the home folder of this user's passwd entry (a bare environment has no HOME).
 pub fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from).or_else(|| {
-        passwd_home(&std::fs::read_to_string("/etc/passwd").ok()?, rustix::process::getuid().as_raw())
-    })
+    home_dirs().into_iter().next()
+}
+
+/// HOME and this user's passwd home, when they differ (a script's HOME=/tmp/x, `sudo -E`):
+/// the credential folders of both are protected.
+pub fn home_dirs() -> Vec<PathBuf> {
+    let passwd = || passwd_home(&std::fs::read_to_string("/etc/passwd").ok()?, rustix::process::getuid().as_raw());
+    homes_of(std::env::var_os("HOME"), passwd())
+}
+
+fn homes_of(env: Option<std::ffi::OsString>, passwd: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut homes: Vec<PathBuf> = env.filter(|h| !h.is_empty()).map(PathBuf::from).into_iter().collect();
+    homes.extend(passwd.filter(|p| !homes.contains(p)));
+    homes
 }
 
 /// The home folder of `uid` in /etc/passwd's `name:pw:uid:gid:gecos:home:shell` lines.
@@ -844,6 +855,17 @@ pub(crate) fn test_bundle(root: &Path, local: &str, repos: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_is_first_and_the_passwd_home_follows_when_it_differs() {
+        let (u, x) = (PathBuf::from("/home/u"), PathBuf::from("/tmp/x"));
+        assert_eq!(homes_of(Some("/tmp/x".into()), Some(u.clone())), [x.clone(), u.clone()]);
+        assert_eq!(homes_of(Some("/home/u".into()), Some(u.clone())), [u.clone()]);
+        assert_eq!(homes_of(Some("".into()), Some(u.clone())), [u.clone()]);
+        assert_eq!(homes_of(None, Some(u.clone())), [u]);
+        assert_eq!(homes_of(Some("/tmp/x".into()), None), [x]);
+        assert!(homes_of(None, None).is_empty());
+    }
 
     #[test]
     fn the_passwd_home_is_the_users_entry() {

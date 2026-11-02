@@ -41,8 +41,8 @@ const PROTECTED: &[&str] = &[".ssh", ".gnupg", ".aws", ".kube", ".docker", ".cla
 
 /// The credential folders, canonical: `PROTECTED` under HOME, $XDG_CONFIG_HOME, and the runtime
 /// folders with service sockets (docker's, an ssh agent's).
-fn protected_dirs(home: Option<&Path>, xdg_config: Option<&Path>) -> Vec<PathBuf> {
-    home.iter().flat_map(|h| PROTECTED.iter().map(move |p| h.join(p)))
+fn protected_dirs(homes: &[PathBuf], xdg_config: Option<&Path>) -> Vec<PathBuf> {
+    homes.iter().flat_map(|h| PROTECTED.iter().map(move |p| h.join(p)))
         .chain(xdg_config.filter(|x| x.is_absolute()).map(Path::to_path_buf))
         .chain(["/run", "/var/run"].map(PathBuf::from))
         .map(|p| std::fs::canonicalize(&p).unwrap_or(p)).collect()
@@ -100,7 +100,7 @@ fn dat_worktree_of(cwd: &Path, worktrees: &Path) -> Option<PathBuf> {
 /// folder holding the dat root (its .env has every credential) or its data, anything else inside
 /// them (the worktree collections, dat's own clones), HOME or above, or a folder holding or in a
 /// credential folder (`protected_dirs`). `hint` ends the refusal of a folder no grant covers.
-pub fn check_cwd(cwd: &Path, root: &Path, home: Option<&Path>, xdg_config: Option<&Path>, grants: &[PathBuf], hint: &str) -> Result<Workdir> {
+pub fn check_cwd(cwd: &Path, root: &Path, homes: &[PathBuf], xdg_config: Option<&Path>, grants: &[PathBuf], hint: &str) -> Result<Workdir> {
     let cwd = std::fs::canonicalize(cwd).with_context(|| format!("folder {}", cwd.display()))?;
     anyhow::ensure!(cwd.is_dir(), "{} is not a folder", cwd.display());
     let root = std::fs::canonicalize(root).with_context(|| format!("dat root {}", root.display()))?;
@@ -112,8 +112,15 @@ pub fn check_cwd(cwd: &Path, root: &Path, home: Option<&Path>, xdg_config: Optio
     if let Some(d) = dat.iter().find(|d| !inside && d.starts_with(&cwd)) {
         bail!("{} holds dat's data ({}): open the agent in a repository or worktree", cwd.display(), d.display());
     }
-    let home = home.and_then(|h| std::fs::canonicalize(h).ok());
-    let protected = protected_dirs(home.as_deref(), xdg_config);
+    // HOME and the passwd home, when they differ: both have credential folders.
+    let mut canon_homes: Vec<PathBuf> = vec![];
+    for h in homes.iter().filter_map(|h| std::fs::canonicalize(h).ok()) {
+        if !canon_homes.contains(&h) {
+            canon_homes.push(h);
+        }
+    }
+    let homes = canon_homes;
+    let protected = protected_dirs(&homes, xdg_config);
     let overlap = |a: &Path, b: &Path| a.starts_with(b) || b.starts_with(a);
     if inside {
         let worktrees = root.join("data/worktrees");
@@ -128,17 +135,17 @@ pub fn check_cwd(cwd: &Path, root: &Path, home: Option<&Path>, xdg_config: Optio
         return Workdir::new(&cwd, Mount::DatWorktree(wt));
     }
     // Without it, neither HOME nor its credential folders can be told apart.
-    let Some(h) = &home else {
+    if homes.is_empty() {
         bail!("{} is not a dat worktree, and your home folder is unknown (no HOME, no passwd entry): agent terminals open only in dat worktrees", cwd.display());
-    };
-    anyhow::ensure!(!h.starts_with(&cwd), "{} is your home folder or above it: open the agent in a project folder", cwd.display());
+    }
+    anyhow::ensure!(!homes.iter().any(|h| h.starts_with(&cwd)), "{} is your home folder or above it: open the agent in a project folder", cwd.display());
     if let Some(p) = protected.iter().find(|p| overlap(&cwd, p)) {
         bail!("{} holds or is in {}, which has credentials", cwd.display(), p.display());
     }
     // A grant of `/`, HOME or above, anything holding or inside dat's folders, or holding a
     // credential folder (bound whole, it would hand that over too) grants nothing.
     let usable = |g: &Path| g.parent().is_some() && !dat.iter().any(|d| overlap(g, d))
-        && !h.starts_with(g) && !protected.iter().any(|p| overlap(g, p));
+        && !homes.iter().any(|h| h.starts_with(g)) && !protected.iter().any(|p| overlap(g, p));
     let covering: Vec<PathBuf> = grants.iter().filter_map(|g| std::fs::canonicalize(g).ok()).filter(|g| cwd.starts_with(g)).collect();
     // The outermost: no other grant holds its parent, so no agent can swap it for a symlink.
     if let Some(g) = covering.iter().filter(|g| usable(g)).min_by_key(|g| g.components().count()) {
@@ -235,15 +242,15 @@ fn prepare(root: &Path, conn: &rusqlite::Connection, cwd: &Path, command: &str, 
     let codex = is_codex_command(command)?;
     let name = crate::profile::active_name(root);
     let profile = crate::profile::load(root, &name)?;
-    let home = crate::profile::home_dir();
-    let (mut grants, bad) = profile.remote.agent_dirs(home.as_deref());
+    let homes = crate::profile::home_dirs();
+    let (mut grants, bad) = profile.remote.agent_dirs(homes.first().map(PathBuf::as_path));
     grants.extend(profile.repos.values().filter_map(|r| r.source_path()));
     let mut hint = format!(": add it to remote.agent_terminal_dirs in config/local/{name}/profile.yaml (the agent gets read and write access to it)");
     if !bad.is_empty() {
         hint += &format!("; these entries there are skipped: {}", bad.join(", "));
     }
     let xdg_config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
-    let cwd = check_cwd(cwd, root, home.as_deref(), xdg_config.as_deref(), &grants, &hint)?;
+    let cwd = check_cwd(cwd, root, &homes, xdg_config.as_deref(), &grants, &hint)?;
     let agents = config::load_agents(root)?;
     let template = agents.get(TEMPLATE).with_context(|| format!("role {TEMPLATE} is missing in config/agents.yaml"))?.clone();
     let cred = pick(conn, &config::load_credentials(root)?, codex, credential)?;
@@ -374,7 +381,7 @@ mod tests {
 
     fn check(l: &Layout, cwd: &str, grants: &[&str]) -> Result<Workdir> {
         let grants: Vec<PathBuf> = grants.iter().map(|g| l.home.join(g)).collect();
-        check_cwd(&l.home.join(cwd), &l.root, Some(&l.home), None, &grants, ": grant it")
+        check_cwd(&l.home.join(cwd), &l.root, &[l.home.clone()], None, &grants, ": grant it")
     }
 
     fn err(l: &Layout, cwd: &str, grants: &[&str]) -> String {
@@ -449,9 +456,9 @@ mod tests {
             assert!(err(&l, cwd, &[cwd]).contains("which has credentials"), "{cwd}");
         }
         // $XDG_CONFIG_HOME elsewhere, and the runtime folders with service sockets.
-        let e = check_cwd(&l.home.join("xdg/x"), &l.root, Some(&l.home), Some(&l.home.join("xdg")), &[l.home.join("xdg")], "").unwrap_err();
+        let e = check_cwd(&l.home.join("xdg/x"), &l.root, &[l.home.clone()], Some(&l.home.join("xdg")), &[l.home.join("xdg")], "").unwrap_err();
         assert!(format!("{e:#}").contains("which has credentials"), "{e:#}");
-        let e = check_cwd(Path::new("/run"), &l.root, Some(&l.home), None, &[PathBuf::from("/run")], "").unwrap_err();
+        let e = check_cwd(Path::new("/run"), &l.root, &[l.home.clone()], None, &[PathBuf::from("/run")], "").unwrap_err();
         assert!(format!("{e:#}").contains("which has credentials"), "{e:#}");
     }
 
@@ -484,8 +491,8 @@ mod tests {
         let root = home.join(".local/share/dev-agent-team");
         std::fs::create_dir_all(root.join("data/worktrees/ABC-1/.git")).unwrap();
         std::fs::create_dir_all(home.join(".local/share/x")).unwrap();
-        assert!(check_cwd(&root.join("data/worktrees/ABC-1"), &root, Some(&home), None, &[], "").is_ok());
-        assert!(check_cwd(&home.join(".local/share/x"), &root, Some(&home), None, &[home.join(".local/share/x")], "").is_err());
+        assert!(check_cwd(&root.join("data/worktrees/ABC-1"), &root, &[home.clone()], None, &[], "").is_ok());
+        assert!(check_cwd(&home.join(".local/share/x"), &root, &[home.clone()], None, &[home.join(".local/share/x")], "").is_err());
     }
 
     #[test]
@@ -499,7 +506,7 @@ mod tests {
         }
         std::fs::create_dir_all(&root).unwrap();
         std::os::unix::fs::symlink(&disk, root.join("data")).unwrap();
-        let check = |cwd: &Path, grants: &[PathBuf]| check_cwd(cwd, &root, Some(&home), None, grants, "");
+        let check = |cwd: &Path, grants: &[PathBuf]| check_cwd(cwd, &root, &[home.clone()], None, grants, "");
         let src = check(&disk.join("worktrees/ABC-1/src"), &[]).unwrap();
         assert_eq!(src, Workdir { mount: Mount::DatWorktree(disk.join("worktrees/ABC-1")), rel: "src".into() });
         // The collections and dat's clones stay closed; a grant there grants nothing.
@@ -516,10 +523,23 @@ mod tests {
         let l = layout();
         let grants = [l.home.join("p/aym"), l.home.join("secrets")];
         for cwd in ["p/aym", ".ssh", "secrets"] {
-            let e = check_cwd(&l.home.join(cwd), &l.root, None, None, &grants, "").unwrap_err();
+            let e = check_cwd(&l.home.join(cwd), &l.root, &[], None, &grants, "").unwrap_err();
             assert!(format!("{e:#}").contains("home folder is unknown"), "{cwd}: {e:#}");
         }
-        assert!(check_cwd(&l.root.join("data/worktrees/ABC-1"), &l.root, None, None, &grants, "").is_ok());
+        assert!(check_cwd(&l.root.join("data/worktrees/ABC-1"), &l.root, &[], None, &grants, "").is_ok());
+    }
+
+    #[test]
+    fn with_home_and_the_passwd_home_apart_both_are_protected() {
+        let l = layout();
+        // HOME=/tmp/x-like: the real home (the layout's) comes from passwd.
+        let other = l.home.join("p/aym-other");
+        let both = [other.clone(), l.home.clone()];
+        let e = check_cwd(&l.home.join(".ssh"), &l.root, &both, None, &[l.home.join(".ssh")], "").unwrap_err();
+        assert!(format!("{e:#}").contains("which has credentials"), "{e:#}");
+        let e = check_cwd(&l.home.join("secrets"), &l.root, &both, None, &[l.home.clone()], "").unwrap_err();
+        assert!(format!("{e:#}").contains("too broad"), "{e:#}");
+        assert!(check_cwd(&l.home.join("secrets"), &l.root, &both, None, &[l.home.join("secrets")], "").is_ok());
     }
 
     #[test]
@@ -534,7 +554,7 @@ mod tests {
         let (root, proj) = (outer.join("work/dat"), outer.join("work/proj"));
         let home = outer.join("home");
         for d in [&root, &proj, &home] { std::fs::create_dir_all(d).unwrap(); }
-        let e = check_cwd(&proj, &root, Some(&home), None, &[outer.join("work")], "").unwrap_err();
+        let e = check_cwd(&proj, &root, &[home.clone()], None, &[outer.join("work")], "").unwrap_err();
         assert!(format!("{e:#}").contains("too broad"), "{e:#}");
     }
 }
