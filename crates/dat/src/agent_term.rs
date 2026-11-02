@@ -36,7 +36,8 @@ pub fn is_codex_command(command: &str) -> Result<bool> {
 /// Credential and config folders under HOME: an agent terminal never gets one, nor a folder
 /// holding one. Named exclusions, not a secret detector: a grant still hands over all it holds.
 const PROTECTED: &[&str] = &[".ssh", ".gnupg", ".aws", ".kube", ".docker", ".claude", ".codex", ".config",
-    ".local/share", ".password-store", ".android", ".cargo", ".gradle", ".mozilla", ".pki"];
+    // keyrings too: a symlink's target is protected only when named.
+    ".local/share", ".local/share/keyrings", ".password-store", ".android", ".cargo", ".gradle", ".mozilla", ".pki"];
 
 /// The credential folders, canonical: `PROTECTED` under HOME, $XDG_CONFIG_HOME, and the runtime
 /// folders with service sockets (docker's, an ssh agent's).
@@ -452,6 +453,15 @@ mod tests {
         assert!(format!("{e:#}").contains("which has credentials"), "{e:#}");
         let e = check_cwd(Path::new("/run"), &l.root, Some(&l.home), None, &[PathBuf::from("/run")], "").unwrap_err();
         assert!(format!("{e:#}").contains("which has credentials"), "{e:#}");
+    }
+
+    #[test]
+    fn a_keyring_symlinked_elsewhere_stays_closed() {
+        let l = layout();
+        std::fs::create_dir_all(l.home.join("secrets/keys")).unwrap();
+        std::os::unix::fs::symlink(l.home.join("secrets/keys"), l.home.join(".local/share/keyrings")).unwrap();
+        assert!(err(&l, "secrets/keys", &["secrets/keys"]).contains("which has credentials"));
+        assert!(err(&l, "secrets", &["secrets"]).contains("which has credentials"));
     }
 
     #[test]
