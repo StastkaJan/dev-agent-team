@@ -83,12 +83,66 @@ pub struct Remote {
     pub max_terminals: usize,
     /// Also take phones through this relay (`dat remote relay init <url>`).
     pub relay: Option<RelayCfg>,
+    /// Folders a claude/codex terminal may open in, besides the dat worktrees: each grants the
+    /// agent container read and write access to it and everything below. Absolute or `~/`.
+    pub agent_terminal_dirs: Vec<String>,
 }
 
 impl Default for Remote {
     fn default() -> Self {
-        Remote { listen: vec![], max_terminals: 8, relay: None }
+        Remote { listen: vec![], max_terminals: 8, relay: None, agent_terminal_dirs: vec![] }
     }
+}
+
+impl Remote {
+    /// `agent_terminal_dirs` as paths, `~/` expanded against `home`, and the entries that are
+    /// not one, each with why. Those are skipped: a typo stops neither `dat remote serve` nor
+    /// every agent terminal.
+    pub fn agent_dirs(&self, home: Option<&Path>) -> (Vec<PathBuf>, Vec<String>) {
+        let (mut dirs, mut bad) = (vec![], vec![]);
+        for d in &self.agent_terminal_dirs {
+            // Taken as written, never normalized: `p/link/..` is not `p` when link is a symlink.
+            if d.split('/').any(|part| part == "." || part == "..") {
+                bad.push(format!("{d:?} (has a `.` or `..` part)"));
+                continue;
+            }
+            match d.strip_prefix("~/") {
+                Some(rest) => match home {
+                    Some(h) => dirs.push(h.join(rest)),
+                    None => bad.push(format!("{d:?} (your home folder is unknown)")),
+                },
+                None if Path::new(d).is_absolute() => dirs.push(PathBuf::from(d)),
+                None => bad.push(format!("{d:?} (not absolute or `~/...`)")),
+            }
+        }
+        (dirs, bad)
+    }
+}
+
+/// HOME, else the home folder of this user's passwd entry (a bare environment has no HOME).
+pub fn home_dir() -> Option<PathBuf> {
+    home_dirs().into_iter().next()
+}
+
+/// HOME and this user's passwd home, when they differ (a script's HOME=/tmp/x, `sudo -E`):
+/// the credential folders of both are protected.
+pub fn home_dirs() -> Vec<PathBuf> {
+    let passwd = || passwd_home(&std::fs::read_to_string("/etc/passwd").ok()?, rustix::process::getuid().as_raw());
+    homes_of(std::env::var_os("HOME"), passwd())
+}
+
+fn homes_of(env: Option<std::ffi::OsString>, passwd: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut homes: Vec<PathBuf> = env.filter(|h| !h.is_empty()).map(PathBuf::from).into_iter().collect();
+    homes.extend(passwd.filter(|p| !homes.contains(p)));
+    homes
+}
+
+/// The home folder of `uid` in /etc/passwd's `name:pw:uid:gid:gecos:home:shell` lines.
+fn passwd_home(passwd: &str, uid: u32) -> Option<PathBuf> {
+    passwd.lines().find_map(|l| {
+        let f: Vec<&str> = l.split(':').collect();
+        (f.len() >= 7 && f[2].parse() == Ok(uid)).then(|| PathBuf::from(f[5]))
+    }).filter(|h| h.is_absolute())
 }
 
 /// `remote.relay`: the relay's URL and the secret that owns this host's room on it.
@@ -806,6 +860,45 @@ pub(crate) fn test_bundle(root: &Path, local: &str, repos: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_is_first_and_the_passwd_home_follows_when_it_differs() {
+        let (u, x) = (PathBuf::from("/home/u"), PathBuf::from("/tmp/x"));
+        assert_eq!(homes_of(Some("/tmp/x".into()), Some(u.clone())), [x.clone(), u.clone()]);
+        assert_eq!(homes_of(Some("/home/u".into()), Some(u.clone())), [u.clone()]);
+        assert_eq!(homes_of(Some("".into()), Some(u.clone())), [u.clone()]);
+        assert_eq!(homes_of(None, Some(u.clone())), [u]);
+        assert_eq!(homes_of(Some("/tmp/x".into()), None), [x]);
+        assert!(homes_of(None, None).is_empty());
+    }
+
+    #[test]
+    fn the_passwd_home_is_the_users_entry() {
+        let pw = "root:x:0:0:root:/root:/bin/bash\nu:x:1000:1000:U:/home/u:/bin/bash\nodd:x:1001:1001::rel:/bin/sh\n";
+        assert_eq!(passwd_home(pw, 1000), Some(PathBuf::from("/home/u")));
+        assert_eq!(passwd_home(pw, 0), Some(PathBuf::from("/root")));
+        assert_eq!(passwd_home(pw, 1001), None);
+        assert_eq!(passwd_home(pw, 7), None);
+    }
+
+    #[test]
+    fn agent_terminal_dirs_are_absolute_or_under_home_and_a_bad_one_is_skipped() {
+        let r: Remote = serde_yaml::from_str("agent_terminal_dirs: [~/p/aym, p/typo, /srv/x]").unwrap();
+        let home = Path::new("/home/u");
+        let (dirs, bad) = r.agent_dirs(Some(home));
+        assert_eq!(dirs, [PathBuf::from("/home/u/p/aym"), PathBuf::from("/srv/x")]);
+        assert_eq!(bad.len(), 1);
+        assert!(bad[0].contains("\"p/typo\"") && bad[0].contains("not absolute"), "{bad:?}");
+        let (dirs, bad) = r.agent_dirs(None);
+        assert_eq!(dirs, [PathBuf::from("/srv/x")]);
+        assert!(bad[0].contains("~/p/aym") && bad[0].contains("home folder is unknown"), "{bad:?}");
+        assert_eq!(Remote::default().agent_dirs(None), (vec![], vec![]));
+        let dots: Remote = serde_yaml::from_str("agent_terminal_dirs: [/srv/p/src/.., /srv/p, ~/./x]").unwrap();
+        let (dirs, bad) = dots.agent_dirs(Some(home));
+        assert_eq!(dirs, [PathBuf::from("/srv/p")]);
+        assert_eq!(bad.len(), 2, "{bad:?}");
+        assert!(bad[0].contains("/srv/p/src/..") && bad[0].contains("`.` or `..`"), "{bad:?}");
+    }
 
     #[test]
     fn setup_runs_shell_commands_where_the_transport_goes() {

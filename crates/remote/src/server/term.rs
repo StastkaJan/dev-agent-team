@@ -8,7 +8,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CONF: &str = "set -g status off\nset -g prefix None\nunbind-key -a\nset -g history-limit 20000\nset -g window-size latest\nset -g mouse on\n";
 const UNKNOWN: &str = "unknown terminal";
@@ -376,6 +376,54 @@ pub fn agent_line(agent: &[String], cwd: &str, credential: Option<&str>, command
     format!("exec {}", parts.join(" "))
 }
 
+/// The launcher's `--check`: whether it would start `command` in `cwd` (the folder, the
+/// credential). Asked first, so a refusal is an error where the person asked, not a terminal
+/// that ends at once with the reason gone.
+fn agent_check(agent: &[String], cwd: &str, credential: Option<&str>, command: &str) -> Result<(), String> {
+    agent_check_within(agent, cwd, credential, command, CHECK_TIMEOUT)
+}
+
+/// How long the `--check` may take: every term_new waits for it (it runs under `creating`).
+const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn agent_check_within(agent: &[String], cwd: &str, credential: Option<&str>, command: &str, timeout: Duration) -> Result<(), String> {
+    let (bin, args) = agent.split_first().ok_or(NO_AGENT)?;
+    let mut c = Command::new(bin);
+    c.args(args).args(["--check", "--cwd", cwd]);
+    if let Some(cred) = credential {
+        c.args(["--credential", cred]);
+    }
+    let mut child = c.args(["--", command]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()
+        .map_err(|e| format!("{bin}: {e}"))?;
+    let mut stderr = child.stderr.take().expect("piped");
+    // On a channel, so a process that inherited stderr and lives on can't hold term_new.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = std::io::Read::read_to_string(&mut stderr, &mut s);
+        let _ = tx.send(s);
+    });
+    let end = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait().map_err(|e| format!("{bin}: {e}"))? {
+            Some(st) => break st,
+            None if Instant::now() >= end => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("dat gave no answer in {timeout:?} on whether the agent terminal may open (is its database busy?)"));
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    if status.success() {
+        return Ok(());
+    }
+    let err = rx.recv_timeout(end.saturating_duration_since(Instant::now()))
+        .unwrap_or_else(|_| format!("the agent terminal check failed ({status}) and its message never ended"));
+    let err = err.trim();
+    Err(err.strip_prefix("Error: ").unwrap_or(err).to_string())
+}
+
 /// A credential id as `dat agent-term` takes it (its .env key, lowercased with `-`).
 fn valid_credential(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -467,6 +515,7 @@ impl Terms {
                     Some(c) => {
                         let agent = self.agent.as_ref().ok_or(NO_AGENT)?;
                         let dir = cwd.to_str().ok_or("cwd is not valid UTF-8")?;
+                        agent_check(agent, dir, credential.as_deref(), c.trim())?;
                         tmux.create_raw(&cwd, Some(agent_line(agent, dir, credential.as_deref(), c.trim())), Some(title.as_deref().unwrap_or(c.trim())))?
                     }
                     None => tmux.create(&cwd, command.as_deref(), title.as_deref())?,
@@ -771,7 +820,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cwd = std::fs::canonicalize(dir.path()).unwrap();
         let out = cwd.join("argv");
-        let script = format!("printf '%s\\n' \"$@\" > {}; sleep 30", sh_quote(out.to_str().unwrap()));
+        // `--check` passes, after recording its arguments; the run records them and stays.
+        let checked = cwd.join("checked");
+        let script = format!("if [ \"$1\" = --check ]; then printf '%s\\n' \"$@\" > {}; exit 0; fi; printf '%s\\n' \"$@\" > {}; sleep 30",
+            sh_quote(checked.to_str().unwrap()), sh_quote(out.to_str().unwrap()));
         let cfg = |agent| TermConfig { socket: test_socket(), roots: TermRoots::new([cwd.clone()]), max: 4, agent };
         let terms = Terms::new(cfg(Some(vec!["sh".into(), "-c".into(), script, "launcher".into()])), &cwd.join("t"));
         let args = serde_json::json!({ "cwd": cwd, "command": " claude --resume ", "credential": "claude-dev" });
@@ -782,6 +834,7 @@ mod tests {
         }
         let argv = std::fs::read_to_string(&out).unwrap();
         assert_eq!(argv, format!("--cwd\n{}\n--credential\nclaude-dev\n--\nclaude --resume\n", cwd.display()));
+        assert_eq!(std::fs::read_to_string(&checked).unwrap(), format!("--check\n{argv}"));
         let bad = serde_json::json!({ "cwd": cwd, "command": "claude", "credential": "a;b" });
         assert_eq!(terms.call("term_new", &bad).unwrap_err(), "bad argument credential");
         let list = terms.call("term_list", &Value::Null).unwrap();
@@ -796,6 +849,39 @@ mod tests {
         let shell = none.call("term_new", &serde_json::json!({ "cwd": cwd })).unwrap();
         assert!(shell["id"].is_string());
         stop_test_server(none.tmux().unwrap());
+    }
+
+    /// A folder the launcher refuses is term_new's error, and no terminal opens.
+    #[test]
+    fn a_refused_agent_terminal_is_an_error_not_a_terminal() {
+        need_tmux!();
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let launcher = vec!["sh".into(), "-c".into(), "echo 'Error: /home holds the dat root' >&2; exit 1".into(), "x".into()];
+        let cfg = TermConfig { socket: test_socket(), roots: TermRoots::new([cwd.clone()]), max: 4, agent: Some(launcher) };
+        let terms = Terms::new(cfg, &cwd.join("t"));
+        let err = terms.call("term_new", &serde_json::json!({ "cwd": cwd, "command": "claude" })).unwrap_err();
+        assert_eq!(err, "/home holds the dat root");
+        assert_eq!(terms.call("term_list", &Value::Null).unwrap(), serde_json::json!([]));
+        stop_test_server(terms.tmux().unwrap());
+    }
+
+    #[test]
+    fn a_check_that_hangs_is_killed_and_an_error() {
+        let launcher = vec!["sh".into(), "-c".into(), "exec sleep 30".into(), "x".into()];
+        let start = Instant::now();
+        let err = agent_check_within(&launcher, "/", None, "claude", Duration::from_millis(300)).unwrap_err();
+        assert!(err.starts_with("dat gave no answer in 300ms"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_failed_check_whose_stderr_stays_open_still_returns_in_time() {
+        let launcher = vec!["sh".into(), "-c".into(), "sleep 30 & echo 'Error: no' >&2; exit 1".into(), "x".into()];
+        let start = Instant::now();
+        let err = agent_check_within(&launcher, "/", None, "claude", Duration::from_millis(500)).unwrap_err();
+        assert!(err.contains("check failed"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

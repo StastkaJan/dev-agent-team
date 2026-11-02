@@ -673,6 +673,30 @@ key can't update the installed app. Without the secrets, a release goes out with
 Terminals survive `systemctl --user restart dat-remote`: the unit stops only the server, not
 the tmux sessions it started.
 
+A terminal whose command starts with `claude` or `codex` runs the agent in the agent container
+(with a dat subscription and the implementer's egress allowlist), not on this machine. It opens
+only in a dat worktree or in a folder you grant it, in `config/local/<profile>/profile.yaml`:
+
+```yaml
+remote:
+  agent_terminal_dirs:
+    - ~/Projects/r2b2/aym
+```
+
+A grant gives the agent read and write access to that folder and everything below it, `.env`
+files and `.git` included; it does not change where jobs work (`source:` does). The container
+gets the whole worktree or grant (the outermost, if grants nest) at `/work` and starts in the
+folder you opened. Grant project folders: the dat root and any folder holding it, your home
+folder or above, a grant holding a credential folder, and credential folders such as `~/.ssh`,
+`~/.config` or `~/.local/share` are refused either way, as are dat's own clones and the worktree
+collections under `data/worktrees`. A repo `source:` checkout outside the dat root counts as
+granted; a relative `source:`, which lies under the dat root (the e2e sandbox's), does not take
+agent terminals. An entry that is not absolute or `~/...`, or has a `.` or `..` part, is skipped
+with a warning. A grant listed by a path inside another grant is ignored (an agent working in the
+outer one could make that path a symlink to anywhere): grant it by its own path. A grant
+outside your home folder takes effect after `dat remote serve` restarts. A refused folder is an
+error when you open the terminal.
+
 ### Phone access from anywhere (relay)
 
 `dat-relay` is a small server you run on a VPS. It forwards the encrypted traffic between
