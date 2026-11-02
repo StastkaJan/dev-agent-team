@@ -2008,6 +2008,8 @@ impl App {
                 self.event(key, "synced", json!({"sha": sha, "worker": exec.worker()}))?;
             }
             ctx.synced_sha = Some(sha);
+            // Where the checkpoint is: the Code review pane reads it there (spec §5.5).
+            ctx.source = Some(spec.source.clone());
             self.save_ctx(key, ctx)?;
         }
         Ok(())
@@ -4554,6 +4556,7 @@ mod tests {
         assert_ne!(synced, w.base);
         assert_eq!(crate::worker::testing::git(&w.src, &["rev-parse", "refs/dat/run/W-1"]), synced);
         assert_eq!(crate::worker::testing::git(&w.src, &["show", "refs/dat/run/W-1:agent.txt"]), job);
+        assert_eq!(ctx.source.as_deref(), Some(w.src.as_path()), "the Code review pane reads the checkpoint there");
         assert!(ctx.remote_op.is_none());
         assert!(!App::untouched(&ctx));
         assert!(transcript(w.laptop.path(), &job).contains("step 0"), "the laptop has the worker's transcript");

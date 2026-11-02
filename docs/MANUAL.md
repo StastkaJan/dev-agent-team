@@ -600,6 +600,16 @@ which one is the default (`--review` is accepted for older apps and changes noth
 go wherever `run_on` or `--on` says too. Their diffs are always computed on this machine from
 pinned commits, so posting your review and the Code review pane work while the worker is off.
 
+The Code review pane always reads on this machine and says what it shows:
+
+- **A PR review** shows the full PR diff at the team's current pass, wherever the run is. When
+  that pass was incremental, the label names the commit it started from. While the first pass
+  is still being fetched, the pane says "no code yet".
+- **An issue run on a worker** shows its last checkpoint fetched back from the worker (the
+  `refs/dat/run/<key>` commit in your repository checkout), labelled with that commit. Work the
+  team did on the worker after that isn't shown until the next fetch-back.
+- **An issue run here** shows its worktree, as before.
+
 When a step needs the run's worker and it doesn't answer (or is draining), the run goes to
 `WAITING_HOST`. It probes the worker once a minute and carries on from the step it waited in
 as soon as the worker answers. After `host_wait` minutes (default 15; set `host_wait: 30` in

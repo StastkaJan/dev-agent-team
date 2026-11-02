@@ -68,6 +68,21 @@ pub fn pinned_cmd(wt: &Path) -> io::Result<Command> {
     }
 }
 
+fn is_sha(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Hardened `git diff base...head` in `repo` (a checkout or bare clone, never a run's
+/// worktree), without external drivers or textconv; `extra` before the range.
+pub fn range_diff_cmd(repo: &Path, extra: &[&str], base: &str, head: &str) -> io::Result<Command> {
+    if !is_sha(base) || !is_sha(head) {
+        return Err(io::Error::other("a diff range takes two commit ids"));
+    }
+    let mut cmd = cmd_in(repo, None)?;
+    cmd.args(["diff", "--no-ext-diff", "--no-textconv"]).args(extra).arg(format!("{base}...{head}"));
+    Ok(cmd)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,5 +101,18 @@ mod tests {
         let args: Vec<_> = cmd.get_args().collect();
         assert!(args.contains(&"core.fsmonitor=false".as_ref()) && args.contains(&"core.hooksPath=/dev/null".as_ref()));
         std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn range_diffs_take_commit_ids_only() {
+        let p = std::path::Path::new("/tmp");
+        assert!(range_diff_cmd(p, &[], "--output=/x", &"a".repeat(40)).is_err());
+        assert!(range_diff_cmd(p, &[], &"a".repeat(40), "HEAD").is_err());
+        assert!(range_diff_cmd(p, &[], &"A".repeat(40), &"b".repeat(40)).is_err());
+        let cmd = range_diff_cmd(p, &["-U5"], &"a".repeat(40), &"b".repeat(64)).unwrap();
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        let range = format!("{}...{}", "a".repeat(40), "b".repeat(64));
+        assert!(args.ends_with(&["diff", "--no-ext-diff", "--no-textconv", "-U5", &range]), "{args:?}");
+        assert!(args.contains(&"core.hooksPath=/dev/null"));
     }
 }

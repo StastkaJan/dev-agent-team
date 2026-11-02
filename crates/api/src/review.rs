@@ -19,28 +19,35 @@ pub struct Review {
     pub drafts: Vec<Value>,
     /// Review track: the PR head this diff is of; sent back with the submission.
     pub head: Option<String>,
+    /// What the diff is: `worktree` (a local issue run's worktree), `pr` (the full PR diff at
+    /// the current pass's head) or `checkpoint` (a worker issue run's last fetched-back commit).
+    pub scope: String,
+    /// PR reviews: where the team's current pass started looking, when it is incremental.
+    pub since: Option<String>,
+    /// Worker issue runs: the commit shown, the last one fetched back from the worker.
+    pub checkpoint: Option<String>,
 }
 
 impl Host {
-    /// Branch diff for in-app review, straight from the team's worktree.
+    /// The diff for in-app review, always read on this machine (spec §5.5): a PR review's
+    /// pinned pass from its checkout here, a worker issue run's last checkpoint fetched back
+    /// into the checkout here, a local issue run's worktree.
     pub async fn review(&self, key: String) -> Result<Review, String> {
         // SQLite (5 s busy timeout) and git block: they run off the async runtime.
         let h = Host::with_bin(self.root.clone(), self.bin.clone());
-        let (ctx, diff) = tokio::task::spawn_blocking(move || -> Result<(Value, String), String> {
+        let (ctx, diff, scope) = tokio::task::spawn_blocking(move || -> Result<(Value, String, &'static str), String> {
             let ctx: Value = h.open()?
                 .query_row("SELECT ctx FROM issues WHERE key = ?1", [&key], |r| r.get::<_, String>(0))
                 .map_err(|e| format!("{key}: {e}"))
                 .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))?;
-            let (Some(wt), Some(base)) = (ctx["worktree"].as_str(), since(&ctx)) else {
-                return Err("no code yet: the team hasn't started this issue's worktree".into());
-            };
-            if let Some(worker) = ctx["worker"].as_str() {
-                return Err(format!("this run's worktree is on worker {worker}; review it there"));
-            }
-            let diff = branch_diff(std::path::Path::new(wt), base)?;
-            Ok((ctx, diff))
+            let (diff, scope) = diff_of(&ctx)?;
+            Ok((ctx, diff, scope))
         }).await.map_err(|e| e.to_string())??;
-        let base = since(&ctx).unwrap_or_default();
+        let r = &ctx["review"];
+        let base = match scope {
+            "pr" if ctx["source"].is_string() => r["merge_base"].as_str(),
+            _ => since(&ctx),
+        }.unwrap_or_default();
         let config = self.settings().await?;
         let provider = config["repos"].as_array().and_then(|repos| repos.iter().find(|r| r["name"] == ctx["repo"]))
             .and_then(|r| r["vcs"].as_str()).map(String::from);
@@ -52,11 +59,44 @@ impl Host {
             pr_url: ctx["pr"]["url"].as_str().map(String::from),
             incremental: ctx["pushed_sha"].is_string(),
             pr_body: ctx["pr_body"].as_str().map(String::from),
-            pr_review: ctx["review"].is_object(),
-            head: ctx["review"]["head"].as_str().map(String::from),
-            drafts: ctx["review"]["findings"].as_array().or(ctx["self_review"]["findings"].as_array()).cloned().unwrap_or_default(),
+            pr_review: r.is_object(),
+            head: r["head"].as_str().map(String::from),
+            drafts: r["findings"].as_array().or(ctx["self_review"]["findings"].as_array()).cloned().unwrap_or_default(),
+            scope: scope.into(),
+            since: r["since"].as_str().map(String::from),
+            checkpoint: (scope == "checkpoint").then(|| ctx["synced_sha"].as_str().map(String::from)).flatten(),
         })
     }
+}
+
+/// The run's diff and its scope (see `Review::scope`).
+fn diff_of(ctx: &Value) -> Result<(String, &'static str), String> {
+    let extra = ["--no-color", "-U5"];
+    // A checkout or bare clone on this machine, never a worktree an agent can write to.
+    let pinned = |base: &str, head: &str| -> Result<String, String> {
+        let src = ctx["source"].as_str().ok_or("this run's checkout on this machine isn't recorded yet; it is after its next step")?;
+        bounded(dat_core::git::range_diff_cmd(std::path::Path::new(src), &extra, base, head).map_err(|e| e.to_string())?)
+    };
+    let r = &ctx["review"];
+    if r.is_object() && ctx["source"].is_string() {
+        // A PR review: the full PR diff at the current pass, from this machine.
+        let nonempty = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(String::from);
+        let (Some(head), Some(mb)) = (nonempty(&r["head"]), nonempty(&r["merge_base"])) else {
+            return Err("no code yet: the first review pass is being prepared".into());
+        };
+        return Ok((pinned(&mb, &head)?, "pr"));
+    }
+    if ctx["worker"].is_string() {
+        // A worker run: its last checkpoint, fetched back into `refs/dat/run/<key>` here.
+        let (Some(head), Some(base)) = (ctx["synced_sha"].as_str(), since(ctx)) else {
+            return Err("no code yet: the team hasn't checkpointed this run on its worker".into());
+        };
+        return Ok((pinned(base, head)?, "checkpoint"));
+    }
+    let (Some(wt), Some(base)) = (ctx["worktree"].as_str(), since(ctx)) else {
+        return Err("no code yet: the team hasn't started this issue's worktree".into());
+    };
+    Ok((branch_diff(std::path::Path::new(wt), base)?, if r.is_object() { "pr" } else { "worktree" }))
 }
 
 /// Where the diff starts. After a push, only what came since it: the PR already has the rest.
@@ -69,13 +109,18 @@ const MAX_DIFF: usize = 16 << 20;
 
 /// `git diff base...HEAD` of worktree `wt`, at most MAX_DIFF bytes.
 fn branch_diff(wt: &std::path::Path, base: &str) -> Result<String, String> {
-    use std::io::Read;
-    use std::process::Stdio;
     // The agent can rewrite the worktree's .git: git runs on its pinned git dir, without
     // external diff drivers or textconv.
-    let mut child = dat_core::git::pinned_cmd(wt)
-        .map_err(|e| e.to_string())?
-        .args(["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-U5", &format!("{base}...HEAD")])
+    let mut cmd = dat_core::git::pinned_cmd(wt).map_err(|e| e.to_string())?;
+    cmd.args(["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-U5", &format!("{base}...HEAD")]);
+    bounded(cmd)
+}
+
+/// The output of `cmd`, at most MAX_DIFF bytes.
+fn bounded(mut cmd: std::process::Command) -> Result<String, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = cmd
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
         .spawn()
         .map_err(|e| e.to_string())?;
@@ -106,13 +151,10 @@ mod tests {
     use serde_json::Value;
 
     #[tokio::test]
-    async fn review_needs_a_local_worktree() {
+    async fn review_needs_code() {
         let t = TestHost::new();
-        t.sql(r#"INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES
-                   ('T-1', 'CHUNKS', 1, 1, '{}'),
-                   ('T-2', 'CHUNKS', 1, 1, '{"worktree":"/w","base_sha":"abc","worker":"tower"}');"#);
+        t.sql(r#"INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('T-1', 'CHUNKS', 1, 1, '{}');"#);
         assert!(t.host.review("T-1".into()).await.unwrap_err().starts_with("no code yet"));
-        assert_eq!(t.host.review("T-2".into()).await.unwrap_err(), "this run's worktree is on worker tower; review it there");
     }
 
     #[tokio::test]
@@ -163,6 +205,7 @@ mod tests {
         let r = t.host.review("T-1".into()).await.unwrap();
         assert!(r.diff.contains("-one\n+two\n"), "{}", r.diff);
         assert_eq!((r.branch.as_deref(), r.provider.as_deref(), r.pr_body.as_deref(), r.pr_review), (Some("feature"), Some("github"), Some("body"), false));
+        assert_eq!((r.scope.as_str(), r.checkpoint.as_deref()), ("worktree", None));
         assert_eq!(r.head, None);
     }
 
@@ -202,5 +245,51 @@ mod tests {
         t.host.open().unwrap().execute("INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('T-1', 'CHUNKS', 1, 1, ?1)", [&ctx]).unwrap();
         let e = t.host.review("T-1".into()).await.unwrap_err();
         assert_eq!(e, "diff is too large to review in the app (more than 16777216 bytes)");
+    }
+
+    #[tokio::test]
+    async fn a_worker_run_shows_its_last_checkpoint_from_this_machine() {
+        let t = TestHost::new();
+        t.fake_dat(r#"echo '{}'"#);
+        let mut ctx: Value = serde_json::from_str(&repo_with_branch(&t, "two\n")).unwrap();
+        let repo = t.dir.path().join("repo");
+        ctx["source"] = repo.display().to_string().into();
+        ctx["worker"] = "tower".into();
+        ctx["worktree"] = "/on/the/worker/T-2".into();
+        ctx["synced_sha"] = git(&repo, &["rev-parse", "feature"]).into();
+        t.host.open().unwrap().execute("INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('T-2', 'CHUNKS', 1, 1, ?1)", [ctx.to_string()]).unwrap();
+        let r = t.host.review("T-2".into()).await.unwrap();
+        assert!(r.diff.contains("-one\n+two\n"), "{}", r.diff);
+        assert_eq!((r.scope.as_str(), r.checkpoint.as_deref()), ("checkpoint", ctx["synced_sha"].as_str()));
+        ctx["synced_sha"] = Value::Null;
+        t.host.open().unwrap().execute("UPDATE issues SET ctx=?1 WHERE key='T-2'", [ctx.to_string()]).unwrap();
+        assert!(t.host.review("T-2".into()).await.unwrap_err().starts_with("no code yet"));
+    }
+
+    #[tokio::test]
+    async fn a_pr_review_shows_the_pinned_pass_without_a_checkout_here() {
+        let t = TestHost::new();
+        t.fake_dat(r#"echo '{}'"#);
+        let ctx0: Value = serde_json::from_str(&repo_with_branch(&t, "two\n")).unwrap();
+        let repo = t.dir.path().join("repo");
+        let head = git(&repo, &["rev-parse", "feature"]);
+        let mut ctx = serde_json::json!({"source": repo, "worker": "tower", "worktree": "/on/the/worker/R-1", "repo": "app",
+            "review": {"head": head, "merge_base": ctx0["base_sha"], "since": null, "findings": [{"id": "r1-1"}]}});
+        t.host.open().unwrap().execute("INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('R-1', 'MY_REVIEW', 1, 1, ?1)", [ctx.to_string()]).unwrap();
+        let r = t.host.review("R-1".into()).await.unwrap();
+        assert!(r.diff.contains("-one\n+two\n"));
+        assert_eq!((r.scope.as_str(), r.base.as_str(), r.since.as_deref(), r.pr_review), ("pr", ctx0["base_sha"].as_str().unwrap(), None, true));
+        assert_eq!(r.drafts, [serde_json::json!({"id": "r1-1"})]);
+        assert_eq!(r.head.as_deref(), Some(head.as_str()), "the submission names the head shown");
+        // An incremental pass still shows the full PR diff, and says where the team's pass began.
+        ctx["review"]["since"] = ctx0["base_sha"].clone();
+        t.host.open().unwrap().execute("UPDATE issues SET ctx=?1 WHERE key='R-1'", [ctx.to_string()]).unwrap();
+        let r = t.host.review("R-1".into()).await.unwrap();
+        assert!(r.diff.contains("-one\n+two\n"));
+        assert_eq!(r.since.as_deref(), ctx0["base_sha"].as_str());
+        // The first pass is still being fetched: no pinned head yet.
+        ctx["review"]["head"] = "".into();
+        t.host.open().unwrap().execute("UPDATE issues SET ctx=?1 WHERE key='R-1'", [ctx.to_string()]).unwrap();
+        assert_eq!(t.host.review("R-1".into()).await.unwrap_err(), "no code yet: the first review pass is being prepared");
     }
 }
