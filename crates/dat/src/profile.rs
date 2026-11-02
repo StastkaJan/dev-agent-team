@@ -101,6 +101,11 @@ impl Remote {
     pub fn agent_dirs(&self, home: Option<&Path>) -> (Vec<PathBuf>, Vec<String>) {
         let (mut dirs, mut bad) = (vec![], vec![]);
         for d in &self.agent_terminal_dirs {
+            // Taken as written, never normalized: `p/link/..` is not `p` when link is a symlink.
+            if d.split('/').any(|part| part == "." || part == "..") {
+                bad.push(format!("{d:?} (has a `.` or `..` part)"));
+                continue;
+            }
             match d.strip_prefix("~/") {
                 Some(rest) => match home {
                     Some(h) => dirs.push(h.join(rest)),
@@ -888,6 +893,11 @@ mod tests {
         assert_eq!(dirs, [PathBuf::from("/srv/x")]);
         assert!(bad[0].contains("~/p/aym") && bad[0].contains("home folder is unknown"), "{bad:?}");
         assert_eq!(Remote::default().agent_dirs(None), (vec![], vec![]));
+        let dots: Remote = serde_yaml::from_str("agent_terminal_dirs: [/srv/p/src/.., /srv/p, ~/./x]").unwrap();
+        let (dirs, bad) = dots.agent_dirs(Some(home));
+        assert_eq!(dirs, [PathBuf::from("/srv/p")]);
+        assert_eq!(bad.len(), 2, "{bad:?}");
+        assert!(bad[0].contains("/srv/p/src/..") && bad[0].contains("`.` or `..`"), "{bad:?}");
     }
 
     #[test]

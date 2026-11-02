@@ -691,7 +691,9 @@ folder or above, a grant holding a credential folder, and credential folders suc
 `~/.config` or `~/.local/share` are refused either way, as are dat's own clones and the worktree
 collections under `data/worktrees`. A repo `source:` checkout outside the dat root counts as
 granted; a relative `source:`, which lies under the dat root (the e2e sandbox's), does not take
-agent terminals. An entry that is not absolute or `~/...` is skipped with a warning. A grant
+agent terminals. An entry that is not absolute or `~/...`, or has a `.` or `..` part, is skipped
+with a warning. A grant listed by a path inside another grant is ignored (an agent working in the
+outer one could make that path a symlink to anywhere): grant it by its own path. A grant
 outside your home folder takes effect after `dat remote serve` restarts. A refused folder is an
 error when you open the terminal.
 
