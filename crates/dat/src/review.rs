@@ -2,7 +2,7 @@
 //! REVIEW_CONTEXT → REVIEW_LOOP (rounds until a round finds nothing new) →
 //! MY_REVIEW → REVIEW_WATCH. Nothing reaches the VCS until I submit in the app.
 
-use crate::flow::{App, Ctx, PR_CHECK_SECS};
+use crate::flow::{write_tx, App, Ctx, PR_CHECK_SECS};
 use crate::tracker::Issue;
 use crate::vcs::{Ci, Pr, PrInfo, Vcs};
 use crate::{db, git};
@@ -693,7 +693,7 @@ impl App {
         let json = serde_json::to_string(ctx)?;
         let now = db::now();
         self.db(|c| {
-            let tx = c.unchecked_transaction()?;
+            let tx = write_tx(c)?;
             tx.execute(
                 "INSERT INTO inbox (id, team_id, kind, title, body_json, state, created_at, answered_at, answer_json)
                  VALUES (?1, ?2, 'review', ?3, '{}', 'answered', ?4, ?4, ?5)",

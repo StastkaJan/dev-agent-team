@@ -175,7 +175,14 @@ pub fn state_str(s: IssueState) -> String {
     serde_json::to_value(s).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
 }
 
-/// Writes a run's state, prev_state and ctx. A transition is logged, and the cards it moved
+/// A transaction holding the write lock from its start. Other connections (event sinks, the
+/// API) write too: a deferred one that reads first fails with a stale snapshot instead of
+/// waiting for them.
+pub(crate) fn write_tx(c: &Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)
+}
+
+/// Writes a run's state, prev_state and ctx (in a `write_tx`). A transition is logged, and the cards it moved
 /// past closed, once: a step saving a state that `finish_review` already wrote adds nothing.
 fn write_state(c: &rusqlite::Connection, key: &str, from: IssueState, to: IssueState, prev: Option<IssueState>, ctx: &Ctx) -> Result<()> {
     let stored: Option<String> = c.query_row("SELECT state FROM issues WHERE key=?1", [key], |r| r.get(0)).optional()?;
@@ -389,7 +396,7 @@ impl App {
 
     fn save(&self, key: &str, from: IssueState, to: IssueState, prev: Option<IssueState>, ctx: &Ctx) -> Result<()> {
         self.db(|c| {
-            let tx = c.unchecked_transaction()?;
+            let tx = write_tx(c)?;
             write_state(&tx, key, from, to, prev, ctx)?;
             tx.commit()?;
             Ok(())
@@ -823,7 +830,7 @@ impl App {
     /// `Review.posted`).
     pub(crate) fn finish_review(&self, key: &str, ctx: &Ctx, id: &str, from: IssueState, to: IssueState) -> Result<()> {
         self.db(|c| {
-            let tx = c.unchecked_transaction()?;
+            let tx = write_tx(c)?;
             tx.execute("UPDATE inbox SET state = 'closed' WHERE id = ?1", [id])?;
             let prev = if from == to {
                 tx.query_row("SELECT prev_state FROM issues WHERE key = ?1", [key], |r| r.get::<_, Option<String>>(0))?
@@ -2645,6 +2652,26 @@ mod tests {
         assert_eq!(f.app.load(&f.key).unwrap().0, IssueState::ReviewWatch);
         assert_eq!(f.row_state("review"), ["closed"]);
         assert_eq!(f.posted().len(), 1);
+    }
+
+    #[test]
+    fn a_state_save_waits_for_another_connections_write() {
+        let f = review_fixture();
+        let (state, prev, mut ctx) = f.app.load(&f.key).unwrap();
+        // Another writer (an executor's event sink, the API) holds the write lock and commits
+        // while the save is under way: the save must wait for it, not fail on a stale snapshot.
+        let other = db::open(&f._tmp.path().join("data/state.db")).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        db::event(&other, Some(&f.key), None, "job_log", &json!({})).unwrap();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            other.execute_batch("COMMIT").unwrap();
+        });
+        ctx.note = Some("saved".into());
+        f.app.save(&f.key, state, IssueState::ReviewWatch, prev, &ctx).unwrap();
+        writer.join().unwrap();
+        let (state, _, ctx) = f.app.load(&f.key).unwrap();
+        assert_eq!((state, ctx.note.as_deref()), (IssueState::ReviewWatch, Some("saved")));
     }
 
     #[tokio::test]
