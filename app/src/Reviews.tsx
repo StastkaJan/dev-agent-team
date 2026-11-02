@@ -71,7 +71,7 @@ export default function Reviews({ issues, onOpenIssue }: { issues: Issue[]; onOp
                   <td>
                     {active
                       ? <button onClick={() => onOpenIssue(r.key)}>Open</button>
-                      : <StartButton capability="review" label="Review with team" title={`Review #${r.pr.id}: ${r.pr.title}`}
+                      : <StartButton capability="review" label="Review with team" title={`Review #${r.pr.id}: ${r.pr.title}`} repo={r.repo}
                           onStart={(s) => start(r, s)} />}
                   </td>
                 </tr>

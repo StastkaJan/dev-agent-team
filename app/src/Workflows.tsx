@@ -72,7 +72,7 @@ const LIGHT_REVIEW: Step[] = [
   REVIEW[3], REVIEW[4], REVIEW[5],
 ];
 
-const ANY = ["ESCALATED", "WAITING_QUOTA"];
+const ANY = ["ESCALATED", "WAITING_QUOTA", "WAITING_HOST"];
 
 export default function Workflows({ issues, onOpenIssue }: { issues: Issue[]; onOpenIssue: (key: string) => void }) {
   const { packages, error } = usePackages();
@@ -111,6 +111,7 @@ export default function Workflows({ issues, onOpenIssue }: { issues: Issue[]; on
       </table>
       <p className="muted small">
         Any step can go to <b>ESCALATED</b> (stuck, needs your direction) or <b>WAITING_QUOTA</b> (no credential left)
+        or <b>WAITING_HOST</b> (its worker isn't answering)
         and resumes where it left off. Legend: <span className="actor a-code">code</span>{" "}
         <span className="actor a-agents">agents</span> <span className="actor a-you">you</span>
       </p>

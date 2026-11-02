@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { hasChoice, hostOptions, type Hosts } from "./hosts";
+
+export type { HostRow, Hosts } from "./hosts";
 
 export interface Package {
   id: string;
@@ -13,8 +16,9 @@ export interface Package {
   codex_model: string | null;
 }
 /** `claude` / `codex`: light review's reviewers. */
-export interface Selection { package: string; subagents: boolean; claude: boolean; codex: boolean; instructions?: string }
-const EMPTY: Selection = { package: "", subagents: false, claude: true, codex: false, instructions: "" };
+export interface Selection { package: string; subagents: boolean; claude: boolean; codex: boolean; instructions?: string;
+  /** `""` is Default: no host is sent, the profile default applies. */ host?: string }
+const EMPTY: Selection = { package: "", subagents: false, claude: true, codex: false, instructions: "", host: "" };
 
 export function usePackages() {
   const [packages, setPackages] = useState<Package[]>([]);
@@ -23,6 +27,36 @@ export function usePackages() {
     invoke<Package[]>("packages").then(setPackages).catch((e) => setError(String(e)));
   }, []);
   return { packages, error };
+}
+
+export function useHosts(repo?: string, review?: boolean) {
+  const [hosts, setHosts] = useState<Hosts | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    invoke<Hosts>("hosts", { repo: repo ?? null, review: !!review })
+      .then((h) => { setHosts(h); setError(null); })
+      .catch((e) => setError(String(e)));
+  }, [repo, review]);
+  return { hosts, error };
+}
+
+/// Where the run goes. `withDefault={false}` is for a move, which needs a machine.
+export function HostSelect({ capability, repo, value, onChange, disabled = false, withDefault = true }: {
+  capability: "ticket" | "review"; repo?: string; value: string;
+  onChange: (host: string) => void; disabled?: boolean; withDefault?: boolean;
+}) {
+  const { hosts, error } = useHosts(repo, capability === "review");
+  if (error) return <div className="error">Hosts: {error}</div>;
+  if (!hasChoice(hosts)) return null;
+  const options = hostOptions(hosts, capability, withDefault);
+  return <div className="package-select">
+    <label>Host {" "}
+      <select disabled={disabled} value={value} onChange={(e) => onChange(e.target.value)}>
+        {!withDefault && value === "" && <option value="" disabled>Choose…</option>}
+        {options.map((o) => <option key={o.value} value={o.value} disabled={o.disabled} title={o.title}>{o.label}</option>)}
+      </select>
+    </label>
+  </div>;
 }
 
 export function PackageSelect({ capability, value, onChange, disabled = false }: {
@@ -56,8 +90,8 @@ export function PackageSelect({ capability, value, onChange, disabled = false }:
 }
 
 /// Button that opens a dialog: pick the package and add instructions, then start.
-export function StartButton({ capability, label, title, onStart }: {
-  capability: "ticket" | "review"; label: string; title: string;
+export function StartButton({ capability, label, title, repo, onStart }: {
+  capability: "ticket" | "review"; label: string; title: string; repo?: string;
   onStart: (selection: Selection) => Promise<void>;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -82,6 +116,8 @@ export function StartButton({ capability, label, title, onStart }: {
     <dialog ref={dialog} className="start-dialog" onClick={(e) => e.stopPropagation()}>
       <h3>{title}</h3>
       <PackageSelect capability={capability} value={selection} onChange={setSelection} disabled={busy} />
+      <HostSelect capability={capability} repo={repo} value={selection.host ?? ""} disabled={busy}
+        onChange={(host) => setSelection({ ...selection, host })} />
       <label>Instructions for the agents (optional)
         <textarea rows={5} value={selection.instructions} disabled={busy}
           placeholder="e.g. focus on security; skip naming nits; the migration is intentional"
