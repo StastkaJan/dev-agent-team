@@ -749,12 +749,12 @@ impl App {
             if Self::rv(ctx)?.posted.contains(&rec) {
                 continue; // resumed after a crash mid-posting
             }
-            vcs.post_comment(&repo, &name, r.info.id, file, line, &text).await?;
+            vcs.post_comment(&repo, &name, r.info.id, &r.head, file, line, &text).await?;
             Self::rv(ctx)?.posted.push(rec);
             self.save_ctx(key, ctx)?;
         }
         if matches!(verdict, "approve" | "request_changes") && r.verdict_set.as_deref() != Some(id) {
-            vcs.set_review(&repo, &name, r.info.id, verdict).await?;
+            vcs.set_review(&repo, &name, r.info.id, &r.head, verdict).await?;
             Self::rv(ctx)?.verdict_set = Some(id.to_string());
             self.save_ctx(key, ctx)?;
         }
