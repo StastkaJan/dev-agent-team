@@ -284,11 +284,20 @@ pub async fn run(root: &Path, conn: &rusqlite::Connection, cwd: &Path, command: 
     use tokio::signal::unix::{signal, SignalKind};
     let (mut hup, mut term) = (signal(SignalKind::hangup())?, signal(SignalKind::terminate())?);
     tokio::select! {
-        st = child.wait() => Ok(st?.code().unwrap_or(1)),
+        st = child.wait() => launched(st?.code().unwrap_or(1)),
         // `_cleanup` removes the container: without its client it would run on.
         _ = hup.recv() => Ok(129),
         _ = term.recv() => Ok(143),
     }
+}
+
+/// The agent's exit code, or an error when it is docker's own: no container ran (no image yet,
+/// docker down, a mount refused), and the terminal must keep the reason on screen.
+fn launched(code: i32) -> Result<i32> {
+    if (125..=127).contains(&code) {
+        bail!("docker could not start the container (exit {code}, its message is above): check the image, e.g. run scripts/update.sh");
+    }
+    Ok(code)
 }
 
 #[cfg(test)]
@@ -325,6 +334,16 @@ mod tests {
         let script = a.last().unwrap();
         assert!(script.starts_with(r#"k="""#) && script.ends_with("\nclaude --resume"), "{script}");
         assert!(!a.iter().any(|x| x.contains("/.claude:") || x.contains("/.codex:")), "no host config: {s}");
+    }
+
+    #[test]
+    fn dockers_own_exit_codes_are_a_launch_failure() {
+        assert_eq!(launched(0).unwrap(), 0);
+        assert_eq!(launched(1).unwrap(), 1);
+        assert_eq!(launched(130).unwrap(), 130);
+        for code in [125, 126, 127] {
+            assert!(format!("{:#}", launched(code).unwrap_err()).contains("docker could not start the container"), "{code}");
+        }
     }
 
     #[test]
