@@ -170,16 +170,15 @@ pub fn check_cwd(cwd: &Path, root: &Path, homes: &[PathBuf], from_env: &[PathBuf
             None => targets.push((c, vec![g])),
         }
     }
-    // A grant whose target or any spelling is in another usable grant (its target or a spelling)
-    // is ignored: it adds nothing, and an agent there could make it a symlink to anywhere.
-    let forms = |(t, names): &(PathBuf, Vec<&Path>)| -> Vec<PathBuf> {
-        std::iter::once(t.clone()).chain(names.iter().map(|n| n.to_path_buf())).collect()
-    };
-    let outer = |i: usize| {
-        let inner = forms(&targets[i]);
-        targets.iter().enumerate().find(|&(j, o)| {
-            j != i && usable(&o.0) && forms(o).iter().any(|f| inner.iter().any(|a| a.starts_with(f)))
-        }).map(|(_, (_, o_names))| o_names[0])
+    // A grant reached through another usable grant or dat's folders is ignored: some step of one
+    // of its spellings resolves in there, where an agent could make it a symlink to anywhere.
+    let outer = |i: usize| -> Option<String> {
+        targets[i].1.iter().flat_map(|s| canonical_prefixes(s)).find_map(|at| {
+            if let Some((o, _)) = targets.iter().enumerate().find(|&(j, (o, _))| j != i && usable(o) && at.starts_with(o)).map(|(_, o)| o) {
+                return Some(format!("the grant {}", o.display()));
+            }
+            dat.iter().find(|d| at.starts_with(d)).map(|d| format!("dat's folder {}", d.display()))
+        })
     };
     let mut covering = vec![];
     let mut ignored = None;
@@ -194,8 +193,8 @@ pub fn check_cwd(cwd: &Path, root: &Path, homes: &[PathBuf], from_env: &[PathBuf
         return Workdir::new(&cwd, Mount::Grant(g.clone()));
     }
     if let Some((g, o, t)) = ignored {
-        bail!("{} is granted by {}, which is ignored: it is inside the grant {}, where an agent could make it a symlink to anywhere: remove it and grant {} by its own path",
-            cwd.display(), g.display(), o.display(), t.display());
+        bail!("{} is granted by {}, which is ignored: it is inside {o}, where an agent could make it a symlink to anywhere: remove it and grant {} by its own path",
+            cwd.display(), g.display(), t.display());
     }
     if let Some(g) = covering.first() {
         bail!("{} is granted by {}, which is too broad (`/`, your home or above, it holds or is in dat's folders, or it holds a credential folder): grant the project folder", cwd.display(), g.display());
@@ -206,6 +205,15 @@ pub fn check_cwd(cwd: &Path, root: &Path, homes: &[PathBuf], from_env: &[PathBuf
         bail!("{} is not enabled for agent terminals (granted by {}, which does not exist){hint}", cwd.display(), missing.join(", "));
     }
     bail!("{} is not enabled for agent terminals{hint}", cwd.display())
+}
+
+/// The canonical path of each successive prefix of `p` (`/a`, `/a/b`, ...), as far as they exist.
+fn canonical_prefixes(p: &Path) -> Vec<PathBuf> {
+    let mut at = PathBuf::new();
+    p.components().map_while(|c| {
+        at.push(c);
+        std::fs::canonicalize(&at).ok()
+    }).collect()
 }
 
 /// `docker run` arguments of an agent terminal. Pure, so the access rules are testable.
@@ -570,6 +578,24 @@ mod tests {
             let wd = check_cwd(&l.home.join("p/aym/src"), &l.root, &[l.home.clone()], &[], &dirs, "").unwrap();
             assert_eq!(wd.mount, Mount::Grant(l.home.join("p/aym")), "{yaml}");
         }
+    }
+
+    #[test]
+    fn a_grant_spelled_through_another_grant_is_ignored_however_spelled() {
+        let l = layout();
+        std::fs::create_dir_all(l.home.join("victim/.git")).unwrap();
+        std::fs::create_dir(l.home.join("x")).unwrap();
+        std::os::unix::fs::symlink(l.home.join("victim"), l.home.join("p/sub")).unwrap();
+        // A repo source `x/../p/sub`: no `..` check for sources, but its step `x/../p` is in p.
+        let e = err(&l, "victim", &["p", "x/../p/sub"]);
+        assert!(e.contains(&format!("it is inside the grant {}", l.home.join("p").display())), "{e}");
+        // Through an alias of a granted folder.
+        std::os::unix::fs::symlink(l.home.join("p"), l.home.join("alias")).unwrap();
+        assert!(err(&l, "victim", &["p", "alias/sub"]).contains("which is ignored: it is inside the grant"));
+        // Through dat's own folder, out to elsewhere.
+        std::os::unix::fs::symlink(l.home.join("victim"), l.root.join("data/out")).unwrap();
+        assert!(err(&l, "victim", &["dat/data/out"]).contains("it is inside dat's folder"));
+        assert!(check(&l, "victim", &["victim"]).is_ok());
     }
 
     #[test]
