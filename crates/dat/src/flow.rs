@@ -1126,9 +1126,10 @@ impl App {
         let (state, _, mut ctx) = self.load(key)?;
         ctx.note = Some("Stopped by user".into());
         // A worker run's op: the dropped call cancelled it, but its result may have been
-        // stored before (a cancel racing the follow). The run is over: acked either way, once
-        // the cleared ctx is saved.
-        let op = ctx.remote_op.take();
+        // stored before (a cancel racing the follow). The run is over: acked either way. It
+        // stays in the ctx saved with DONE, so a review's cleanup row records it (with its
+        // worker) and cancels it should this process die before the ack; cleared after.
+        let op = ctx.remote_op.clone();
         // The step future and its containers have been dropped before closing the run.
         self.db(|c| {
             c.execute(
@@ -1150,6 +1151,8 @@ impl App {
             if let Err(e) = exec.and_then(|exec| exec.ack(&r.op)) {
                 eprintln!("{key}: ack {}: {e:#}", r.op);
             }
+            ctx.remote_op = None;
+            self.save_ctx(key, &ctx)?;
         }
         self.db(|c| {
             c.execute("DELETE FROM stop_requests WHERE key=?1", [key])?;
@@ -5258,6 +5261,27 @@ mod tests {
         assert_eq!((rows[0].host.as_str(), rows[0].op.as_deref(), rows[0].op_worker.as_deref()), ("local", Some("op-1"), Some("w")));
         assert_eq!(app.db(|c| db::cleanups_on(c, "calc-pr1", Some("local"))).unwrap().len(), 1);
         assert!(app.db(|c| db::cleanups_on(c, "calc-pr1", Some("w"))).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stopped_reviews_cleanup_row_records_its_op() {
+        let (tmp, src, _head) = review_root();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), db::open(&tmp.path().join("data/state.db")).unwrap());
+        let mut ctx = Ctx { repo: Some("calc".into()), source: Some(src), review: Some(crate::review::Review { gen: 1, ..Default::default() }),
+            remote_op: Some(RemoteOp { op: "op-1".into(), worker: Some("w".into()), ..Default::default() }), ..Default::default() };
+        crate::host::set_host(&mut ctx, Host::Worker("w".into()));
+        app.db(|c| {
+            c.execute("INSERT INTO issues (key, state, ctx, created_at, updated_at) VALUES ('calc-pr1','REVIEW_LOOP',?1,0,0)",
+                [serde_json::to_string(&ctx)?])?;
+            db::request_stop(c, "calc-pr1")
+        }).unwrap();
+        app.step_cancellable("calc-pr1").await.unwrap();
+        let (state, _, ctx) = app.load("calc-pr1").unwrap();
+        assert_eq!(state, IssueState::Done);
+        assert!(ctx.remote_op.is_none(), "acked and cleared");
+        // A crash right after DONE still leaves the op to the cleanup, on its worker.
+        let rows = app.db(|c| db::due_cleanups(c, i64::MAX)).unwrap();
+        assert_eq!((rows.len(), rows[0].op.as_deref(), rows[0].op_worker.as_deref()), (1, Some("op-1"), Some("w")));
     }
 
     #[test]
