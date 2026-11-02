@@ -415,10 +415,22 @@ fn allowlist_path(root: &Path, proxy_key: &str) -> PathBuf {
     root.join("data/proxy/allow").join(proxy_key)
 }
 
-/// Box allowlist files (names in data/proxy/allow) that no box claims any more. `live`: the
-/// proxy keys of existing boxes and box dirs. Agent job allowlists are never touched.
-fn orphan_allowlists(files: &[String], live: &[String]) -> Vec<String> {
-    files.iter().filter(|f| f.starts_with(BOX_PROXY_KEY) && !live.contains(f)).cloned().collect()
+/// This root's box proxy keys start with this: `box-<root id>-`. Several roots on one Docker
+/// share dat-proxy's allowlist dir, and each reaps only its own.
+fn own_proxy_prefix(root: &Path) -> Result<String> {
+    Ok(format!("{BOX_PROXY_KEY}{}-", crate::runner::root_id(root)?))
+}
+
+/// A new box's proxy key (and allowlist file name).
+fn new_proxy_key(root: &Path) -> Result<String> {
+    Ok(format!("{}{}", own_proxy_prefix(root)?, crate::runner::random_key()?))
+}
+
+/// Box allowlist files (names in data/proxy/allow) of this root (`own`: `own_proxy_prefix`)
+/// that no box claims any more. `live`: the proxy keys of existing boxes and box dirs. Agent
+/// job allowlists, other roots' and untagged (older) box allowlists are never touched.
+fn orphan_allowlists(files: &[String], live: &[String], own: &str) -> Vec<String> {
+    files.iter().filter(|f| f.starts_with(own) && !live.contains(f)).cloned().collect()
 }
 
 /// `dat doctor`: the egress image is needed only if some repo's boxes run `open`.
@@ -1487,7 +1499,7 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
     let mut waited = false;
     let driver = host_storage_driver()?;
     let proxy_key = match stack.network {
-        NetworkMode::Proxy => Some(format!("{BOX_PROXY_KEY}{}", crate::runner::random_key()?)),
+        NetworkMode::Proxy => Some(new_proxy_key(&t.root)?),
         NetworkMode::Open => None,
     };
     // Admission and `docker run` under one lock, so two runs can't lease one volume.
@@ -2061,17 +2073,19 @@ fn orphan_keys(labelled: Vec<(String, RootMatch)>, boxes: &[BoxInfo], has_dir: i
     labelled
 }
 
-/// Removes `proxy` box allowlists no box claims (a teardown killed midway). File names are read
-/// before the live keys: a box writes state.json before its allowlist, so a new box's file is
-/// always claimed.
+/// Removes this root's `proxy` box allowlists no box claims (a teardown killed midway). File
+/// names are read before the live keys: a box writes state.json before its allowlist, so a new
+/// box's file is always claimed. Only this root's box dirs are read, so another root's files
+/// (one proxy dir, several roots) are left alone by their name.
 fn reap_allowlists(root: &Path) -> Result<()> {
+    let own = own_proxy_prefix(root)?;
     let Ok(entries) = std::fs::read_dir(root.join("data/proxy/allow")) else { return Ok(()) };
     let files: Vec<String> = entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     let mut live: Vec<String> = list()?.into_iter().map(|b| b.proxy_key).collect();
     if let Ok(dirs) = std::fs::read_dir(root.join("data/boxes")) {
         live.extend(dirs.flatten().filter_map(|d| read_state(&d.path())?.proxy_key));
     }
-    for f in orphan_allowlists(&files, &live) {
+    for f in orphan_allowlists(&files, &live, &own) {
         let _ = std::fs::remove_file(allowlist_path(root, &f));
     }
     Ok(())
@@ -2280,9 +2294,25 @@ mod tests {
         for h in ["registry-1.docker.io", "auth.docker.io", "*.docker.com", "registry.npmjs.org", "repo.packagist.org"] {
             assert!(hosts.iter().any(|x| x == h), "{h}");
         }
-        // Only box allowlists nobody claims; agent job allowlists (no prefix) stay.
-        let files = ["box-a", "box-b", "0123abcd", "box-c"].map(String::from);
-        assert_eq!(orphan_allowlists(&files, &["box-b".into(), "".into()]), ["box-a", "box-c"]);
+        // Only this root's box allowlists nobody claims; agent job allowlists (no prefix) stay,
+        // and so do another root's on the same proxy dir (it may be creating that box now) and
+        // untagged ones from before roots tagged them.
+        let files = ["box-r1-a", "box-r1-b", "0123abcd", "box-r1-c", "box-r2-d", "box-e"].map(String::from);
+        assert_eq!(orphan_allowlists(&files, &["box-r1-b".into(), "".into()], "box-r1-"), ["box-r1-a", "box-r1-c"]);
+    }
+
+    #[test]
+    fn box_proxy_keys_carry_their_roots_id() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ka = new_proxy_key(a.path()).unwrap();
+        let prefix = own_proxy_prefix(a.path()).unwrap();
+        assert_eq!(prefix, format!("box-{}-", crate::runner::root_id(a.path()).unwrap()));
+        assert!(ka.starts_with(&prefix) && ka.len() > prefix.len(), "{ka}");
+        assert!(ka.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'), "dat-proxy takes it: {ka}");
+        assert_ne!(new_proxy_key(a.path()).unwrap(), ka);
+        let kb = new_proxy_key(b.path()).unwrap();
+        assert!(!kb.starts_with(&prefix), "{kb}");
+        assert!(orphan_allowlists(&[ka.clone(), kb], &[], &prefix) == [ka]);
     }
 
     #[test]

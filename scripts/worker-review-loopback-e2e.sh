@@ -11,7 +11,8 @@
 # are shared with the app root (DAT_E2E_APP_ROOT, default this checkout): the CLAUDE_TOKEN_*
 # lines of its .env are copied into L (0600; nothing is written to the app root's .env), and
 # both roots link its data/proxy, because the one `dat-proxy` on this Docker reads allowlists
-# from there (agent jobs add and remove their own file in data/proxy/allow).
+# from there (agent jobs add and remove their own file in data/proxy/allow; the box allowlist
+# reaper of `dat serve` removes only files named with its own root's id).
 set -euo pipefail
 if [ "${DAT_WORKER_REVIEW_E2E:-}" != 1 ]; then
   echo "skipped: set DAT_WORKER_REVIEW_E2E=1 (runs Haiku agent jobs on your Claude credentials)"
@@ -24,7 +25,6 @@ unset DAT_ROOT
 export CARGO_HOME=${CARGO_HOME:-/tmp/dat-cargo-home} DAT_PROFILE=e2e
 DAT=$ROOT/target/debug/dat
 KEY=calc-pr1
-LOGS=/tmp/dat-review-loopback-$KEY
 # Set as they are made; the trap below copes with any of them still empty.
 L='' W='' SRC='' SERVE='' TOKENS=''
 
@@ -51,6 +51,29 @@ live_pid() { pid_on "$@" || die "$1 names no live process of $2; nothing killed"
 root_ids() { local f; for f in "$L/data/root-id" "$W/data/root-id"; do [ -s "$f" ] && { cat "$f"; echo; }; done; true; }
 leftovers() { for id in $(root_ids); do docker ps -aq --filter "label=dat.root-id=$id"; done | sort -u; }
 
+# The copied token values, one per line, for `grep -f` (never on a command line).
+token_values() { cut -d= -f2- "$L/.env" | tr -d '"'"'" | grep -v '^$'; }
+# A failed run's logs outlive the roots: in a new dir of this run, readable only by you, and a
+# log holding a copied token value is dropped rather than kept.
+keep_logs() {
+  local logs t f
+  logs=$(umask 077 && mktemp -d /tmp/dat-review-loopback.XXXXXX) || return
+  (
+    umask 077
+    cp "$L/data/e2e-review.log" "$W/data/worker/daemon.log" "$logs/" 2>/dev/null
+    [ -f "$L/data/state.db" ] && sql "SELECT seq, kind, job_id, json FROM events WHERE team_id = ? ORDER BY seq" "$KEY" > "$logs/events.tsv" 2>/dev/null
+  )
+  t=$(umask 077 && mktemp /tmp/dat-review-loopback-tokens.XXXXXX) || { rm -rf "$logs"; return; }
+  token_values > "$t" 2>/dev/null
+  if [ -s "$t" ]; then
+    for f in "$logs"/*; do
+      [ -f "$f" ] && grep -qF -f "$t" "$f" && { rm -f "$f"; echo "cleanup: dropped $(basename "$f"): it holds a Claude token" >&2; }
+    done
+  fi
+  rm -f "$t"
+  echo "logs: $logs"
+}
+
 cleanup() {
   local rc=$? p f
   set +e
@@ -71,12 +94,7 @@ cleanup() {
     echo "kept: laptop root $L, worker root $W, run $KEY"
     return
   fi
-  if [ "$rc" != 0 ] && [ -n "$W" ]; then # the logs outlive the roots, readable only by you
-    mkdir -p "$LOGS" && chmod 700 "$LOGS"
-    cp "$L/data/e2e-review.log" "$W/data/worker/daemon.log" "$LOGS/" 2>/dev/null
-    [ -f "$L/data/state.db" ] && sql "SELECT seq, kind, job_id, json FROM events WHERE team_id = ? ORDER BY seq" "$KEY" > "$LOGS/events.tsv" 2>/dev/null
-    echo "logs: $LOGS"
-  fi
+  if [ "$rc" != 0 ] && [ -n "$W" ]; then keep_logs; fi
   local ids; ids=$(root_ids)
   leftovers | xargs -r docker rm -f >/dev/null 2>&1
   [ -n "$L" ] && rm -rf "$L"
@@ -210,8 +228,8 @@ echo "5. review_pass gen 1; $(echo "$JOBS" | wc -l) job(s), each with a transcri
 
 # 6. No Claude token on the worker's disk. Token values go to grep in a 0600 file, never on a
 # command line.
-TOKENS=$(mktemp /tmp/dat-review-loopback-tokens.XXXXXX)
-cut -d= -f2- "$L/.env" | tr -d '"'"'" | grep -v '^$' > "$TOKENS" || true
+TOKENS=$(umask 077 && mktemp /tmp/dat-review-loopback-tokens.XXXXXX)
+token_values > "$TOKENS" || true
 [ -s "$TOKENS" ] || die "no token values read from $L/.env"
 ! grep -rqsF -f "$TOKENS" "$W/data" || die "a token reached the worker's disk"
 rm -f "$TOKENS"; TOKENS=''
