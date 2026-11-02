@@ -91,8 +91,14 @@ pub async fn dispatch(host: Arc<Host>, call: &str, args: Value) -> Result<Value,
                 arg(&args, "claude")?,
                 arg(&args, "codex")?,
                 arg(&args, "instructions")?,
+                arg(&args, "host")?,
             )
             .await?;
+            Ok(Value::Null)
+        }
+        "hosts" => json(host.hosts(arg(&args, "repo")?, arg(&args, "review")?).await?),
+        "move_run" => {
+            host.move_run(arg(&args, "key")?, arg(&args, "host")?).await?;
             Ok(Value::Null)
         }
         "stop_action" => {
@@ -181,6 +187,20 @@ mod tests {
                 "{denied}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn the_host_choice_reaches_dat() {
+        let t = TestHost::new();
+        let host = Arc::new(dat_api::Host::with_bin(t.host.root.clone(), t.host.bin.clone()));
+        t.fake_dat(r#"shift 2; [ "$*" = "review --package=team --on=local -- calc 7" ] || { echo "Error: got $*" >&2; exit 1; }"#);
+        dispatch(host.clone(), "start_review", json!({"repo": "calc", "id": 7, "host": "local"})).await.unwrap();
+        t.fake_dat(r#"shift 2; [ "$*" = "review --package=team -- calc 7" ] || { echo "Error: got $*" >&2; exit 1; }"#);
+        dispatch(host.clone(), "start_review", json!({"repo": "calc", "id": 7})).await.unwrap();
+        t.fake_dat(r#"shift 2; [ "$*" = "move --on=desk -- T-1" ] || { echo "Error: got $*" >&2; exit 1; }"#);
+        assert_eq!(dispatch(host.clone(), "move_run", json!({"key": "T-1", "host": "desk"})).await.unwrap(), json!(null));
+        t.fake_dat(r#"shift 2; [ "$*" = "hosts --json --repo=calc" ] || { echo "Error: got $*" >&2; exit 1; }; echo '{"hosts":[]}'"#);
+        assert_eq!(dispatch(host, "hosts", json!({"repo": "calc"})).await.unwrap(), json!({"hosts": []}));
     }
 
     #[tokio::test]

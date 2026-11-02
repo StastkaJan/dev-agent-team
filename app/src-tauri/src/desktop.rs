@@ -126,13 +126,13 @@ async fn tickets() -> Result<Value, String> { host().tickets().await }
 async fn ticket(key: String) -> Result<Value, String> { host().ticket(key).await }
 
 #[tauri::command]
-async fn start_ticket(key: String, package: Option<String>, subagents: Option<bool>, instructions: Option<String>) -> Result<(), String> {
-    host().start_ticket(key, package, subagents, instructions).await
+async fn start_ticket(key: String, package: Option<String>, subagents: Option<bool>, instructions: Option<String>, host: Option<String>) -> Result<(), String> {
+    self::host().start_ticket(key, package, subagents, instructions, host).await
 }
 
 #[tauri::command]
-async fn start_chat(summary: String, conversation: String, package: Option<String>, subagents: Option<bool>, instructions: Option<String>) -> Result<String, String> {
-    host().start_chat(summary, conversation, package, subagents, instructions).await
+async fn start_chat(summary: String, conversation: String, package: Option<String>, subagents: Option<bool>, instructions: Option<String>, host: Option<String>) -> Result<String, String> {
+    self::host().start_chat(summary, conversation, package, subagents, instructions, host).await
 }
 
 #[tauri::command]
