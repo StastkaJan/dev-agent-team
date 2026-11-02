@@ -1095,6 +1095,8 @@ impl App {
     /// transaction: a crash leaves either all (done) or none (posted again, deduped by
     /// `Review.posted`).
     pub(crate) fn finish_review(&self, key: &str, ctx: &Ctx, id: &str, from: IssueState, to: IssueState) -> Result<()> {
+        // A PR closed while posting ends the run here: its cleanup goes with the DONE, as in `save`.
+        let intent = if to == IssueState::Done { self.cleanup_intent(key, ctx) } else { None };
         self.db(|c| {
             let tx = write_tx(c)?;
             tx.execute("UPDATE inbox SET state = 'closed' WHERE id = ?1", [id])?;
@@ -1102,7 +1104,7 @@ impl App {
                 tx.query_row("SELECT prev_state FROM issues WHERE key = ?1", [key], |r| r.get::<_, Option<String>>(0))?
                     .as_deref().map(parse_state).transpose()?
             } else { Some(from) };
-            write_state(&tx, key, from, to, prev, ctx, None)?;
+            write_state(&tx, key, from, to, prev, ctx, intent.as_ref())?;
             tx.commit()?;
             Ok(())
         })
@@ -3662,6 +3664,22 @@ mod tests {
         assert!(r.carried.is_empty());
         let anchors: Vec<_> = r.findings.iter().filter(|x| x["source"] == "carried").map(|x| (x["comment"].clone(), x["anchor"].clone())).collect();
         assert_eq!(anchors, [(json!("mine"), json!("line")), (json!("gone"), json!("outside_diff"))]);
+    }
+
+    #[tokio::test]
+    async fn a_pr_closed_while_posting_leaves_its_cleanup_with_the_done() {
+        let f = review_fixture();
+        // Submitted while watching: the watch posts it, and `post_review` finds the PR merged.
+        f.set_state(IssueState::ReviewWatch);
+        f.submit("sub-1", json!({"verdict": "comment", "summary": "", "comments": [{"file": "a.txt", "line": 1, "text": "mine"}]}));
+        std::fs::write(f.prs.join("7.json"), json!({"pr": {"id": 7, "url": "local://calc/pr/7"}, "branch": "feature", "state": "MERGED"}).to_string()).unwrap();
+        f.app.step(&f.key).await.unwrap();
+        assert_eq!(f.app.load(&f.key).unwrap().0, IssueState::Done);
+        assert!(f.posted().is_empty());
+        assert_eq!(f.row_state("review"), ["closed"]);
+        // `finish_review` wrote the DONE, so the step's own save of it adds no second row.
+        let rows = f.app.db(|c| db::due_cleanups(c, i64::MAX)).unwrap();
+        assert_eq!(rows.iter().map(|r| (r.key.as_str(), r.host.as_str())).collect::<Vec<_>>(), [(f.key.as_str(), "local")]);
     }
 
     #[tokio::test]
