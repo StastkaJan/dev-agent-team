@@ -1892,6 +1892,64 @@ impl App {
         exec.ack(&r.op)
     }
 
+    /// A PR review's checkout at `head` on the run's machine (spec §5.2 step 5). The intent is
+    /// stored first, as `ensure_worktree` does, so a lost answer counts as work there.
+    pub(crate) async fn prepare_review_checkout(&self, key: &str, ctx: &mut Ctx, exec: &dyn Executor, repo_name: &str,
+        source: &Path, head: &str) -> Result<PathBuf> {
+        ctx.worktree_intent = Some(self.run_host(ctx));
+        self.save_ctx(key, ctx)?;
+        let made = exec.prepare_worktree(&WorktreeSpec {
+            key: key.into(), repo_name: repo_name.into(), branch: String::new(), start: head.into(),
+            source: Some(source.to_path_buf()), detached: true,
+        }).await;
+        let wt = match made {
+            Ok(wt) => wt,
+            Err(e) => {
+                // A definite answer: no checkout was made. A lost worker keeps the intent.
+                if crate::worker::settled_err(&e) {
+                    ctx.worktree_intent = None;
+                    self.save_ctx(key, ctx)?;
+                }
+                return Err(e);
+            }
+        };
+        let at = exec.head(&wt).await?;
+        anyhow::ensure!(at == head, "{key}: the review checkout is at {at}, not {head}");
+        // A checkout this serve prepared has nothing of a previous one to settle.
+        self.settled.lock().unwrap().insert(key.to_string());
+        ctx.worktree = Some(wt.clone());
+        ctx.worktree_intent = None;
+        self.save_ctx(key, ctx)?;
+        Ok(wt)
+    }
+
+    /// Ends the run's recorded op, settled or not, without using it: its job gets its end, the
+    /// executor forgets it. Reviewers are read-only, so there's no work to discard. The end
+    /// and the op's removal from the run are one write, so a retry doesn't end the job twice.
+    pub(crate) async fn drop_stale_op(&self, key: &str, ctx: &mut Ctx, why: &str) -> Result<()> {
+        let Some(r) = ctx.remote_op.clone() else { return Ok(()) };
+        let exec: Arc<dyn Executor> = match &r.worker {
+            Some(w) => self.remote(w)?,
+            None => self.executor(ctx)?,
+        };
+        if r.outcome.is_none() {
+            exec.cancel(&r.op).await?;
+        }
+        let mut next = ctx.clone();
+        next.remote_op = None;
+        let saved = serde_json::to_string(&next)?;
+        self.db(|c| {
+            let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+            db::event(&tx, Some(key), Some(&r.job), "job_finished",
+                &json!({"role": r.role, "credential": r.credential, "error": why, "cost_usd": 0.0}))?;
+            tx.execute("UPDATE issues SET ctx=?2 WHERE key=?1", params![key, saved])?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        ctx.remote_op = None;
+        exec.ack(&r.op)
+    }
+
     /// After a `dat serve` restart, before anything touches a worker run's worktree: follow the
     /// agent op it left running to its end (the next call of that role uses the outcome), or,
     /// with no op, drop uncommitted work, as `recover` does here. Only after a restart: a
@@ -1918,6 +1976,12 @@ impl App {
         // The first step of this serve that sees the run. Its worktree is made only by
         // `ensure_worktree`, which marks the run settled: one that exists now is a prior serve's.
         if ctx.worktree.is_none() {
+            mark();
+            return Ok(());
+        }
+        // A review checkout (spec §5.6): its reviewers are read-only and every pass's detached
+        // prepare forces it, so there is nothing to drop. A pending op was settled above.
+        if matches!(state, ReviewContext | ReviewLoop) {
             mark();
             return Ok(());
         }
@@ -2759,6 +2823,9 @@ mod tests {
     #[test]
     fn laptop_only_states_never_need_the_worker() {
         use IssueState::*;
+        // Spec §5.6's `settle_remote` table: `MY_REVIEW`, `REVIEW_WATCH` and `WAITING_HOST` never
+        // contact the worker; `REVIEW_CONTEXT` and `REVIEW_LOOP` settle a pending op first
+        // (`a_restarted_serve_leaves_a_review_checkout_as_it_is`).
         for s in [MyReview, ReviewWatch, WaitingHost, WaitingQuota, NeedsInfo, PlanReview, LocalReview, Escalated, Done, CiWait, Uat, PrReady, PrMonitor, Detected] {
             assert!(worker_free(s), "{s:?}");
         }
@@ -2811,6 +2878,95 @@ mod tests {
             model_override: None, conn: Mutex::new(conn), running: Default::default(), sem: tokio::sync::Semaphore::new(1),
             active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(), root: root.into(),
         }
+    }
+
+    /// A laptop root whose repo `calc` (local VCS, no origin) has PR 1 from branch `feature`
+    /// (one commit on master's 3). Returns (root, src, PR head).
+    fn review_root() -> (tempfile::TempDir, PathBuf, String) {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        crate::worker::testing::repo_with_commits(&src, 3);
+        let g = |a: &[&str]| crate::worker::testing::git(&src, a);
+        g(&["checkout", "-qb", "feature"]);
+        std::fs::write(src.join("f"), "pr change").unwrap();
+        g(&["commit", "-qam", "pr"]);
+        let head = g(&["rev-parse", "HEAD"]);
+        g(&["checkout", "-q", "master"]);
+        profile::test_bundle(tmp.path(), "workers:\n  w: {root: /unused, command: ['true']}\n",
+            &format!("calc: {{vcs: local, source: '{}', base: master}}\n", src.display()));
+        let prs = tmp.path().join("data/local/prs/calc");
+        std::fs::create_dir_all(&prs).unwrap();
+        std::fs::write(prs.join("1.json"), json!({"pr": {"id": 1, "url": "local://calc/pr/1"}, "title": "t", "body": "b",
+            "branch": "feature", "author": "colleague", "reviewers": ["me"], "state": "OPEN"}).to_string()).unwrap();
+        (tmp, src, head)
+    }
+
+    /// Starts a review of `calc` PR 1. The settings lock comes before `App::db`, as in
+    /// `start_default_run`.
+    async fn enqueue_pr(app: &App, choice: &HostChoice) -> String {
+        let repo = app.profile.repos["calc"].clone();
+        let info = crate::vcs::Vcs::for_repo(&app.root, &repo).unwrap().pr_info(&repo, "calc", 1).await.unwrap();
+        let lock = crate::settings::settings_lock(&app.root).unwrap();
+        app.db(|c| start_run_locked(&lock, &app.root, &app.profile.name, c, choice,
+            |c| crate::review::enqueue_review_with_package(c, "calc", &info, "test", None, None, choice))).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_review_pass_is_pinned_then_checked_out_detached_then_activated() {
+        let (tmp, src, head) = review_root();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), db::open(&tmp.path().join("data/state.db")).unwrap());
+        let key = enqueue_pr(&app, &HostChoice::Default).await;
+        app.step(&key).await.unwrap(); // DETECTED → REVIEW_CONTEXT
+        app.step(&key).await.unwrap(); // the pass
+        let (state, _, ctx) = app.load(&key).unwrap();
+        assert_eq!(state, IssueState::ReviewLoop);
+        let r = ctx.review.clone().unwrap();
+        assert_eq!((r.gen, r.head.as_str(), r.pending.is_none()), (1, head.as_str(), true));
+        assert_eq!(crate::worker::testing::git(&src, &["rev-parse", &format!("refs/dat/{key}/1/head")]), head);
+        let wt = ctx.worktree.clone().unwrap();
+        assert_eq!(git::head(&wt).unwrap(), head);
+        assert!(crate::worker::testing::git(&wt, &["status", "--porcelain", "--branch"]).contains("HEAD (no branch)"), "detached");
+        assert_eq!(ctx.source.as_deref(), Some(src.as_path()));
+        assert!(ctx.worktree_intent.is_none());
+        let pass: Value = app.db(|c| Ok(c.query_row("SELECT json FROM events WHERE kind='review_pass'", [], |r| r.get::<_, String>(0))?))
+            .map(|s| serde_json::from_str(&s).unwrap()).unwrap();
+        assert_eq!((pass["gen"].as_u64(), pass["head"].as_str()), (Some(1), Some(head.as_str())));
+    }
+
+    #[tokio::test]
+    async fn a_retry_finishes_the_same_pending_pass() {
+        let (tmp, src, head) = review_root();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), db::open(&tmp.path().join("data/state.db")).unwrap());
+        let key = enqueue_pr(&app, &HostChoice::Default).await;
+        app.step(&key).await.unwrap();
+        // A non-git directory where the checkout goes: prepare fails after the pass is recorded.
+        let wt = tmp.path().join("data/worktrees").join(&key);
+        std::fs::create_dir_all(&wt).unwrap();
+        let (state, _, mut ctx) = app.load(&key).unwrap();
+        // A reviewer's op of an earlier pass: ended once, never used by this one.
+        ctx.remote_op = Some(RemoteOp { op: "op-old".into(), job: "job-old".into(), role: "code_reviewer".into(), ..Default::default() });
+        app.save_ctx(&key, &ctx).unwrap();
+        assert!(app.review_context(&key, &mut ctx).await.is_err());
+        let saved = app.load(&key).unwrap().2;
+        assert!(saved.remote_op.is_none());
+        let pending = saved.review.unwrap().pending.unwrap();
+        assert_eq!((pending.gen, pending.head.as_str()), (1, head.as_str()));
+        // The PR moves meanwhile; the retry still finishes generation 1 at the pinned head.
+        let g = |a: &[&str]| crate::worker::testing::git(&src, a);
+        g(&["checkout", "-q", "feature"]);
+        std::fs::write(src.join("f"), "moved").unwrap();
+        g(&["commit", "-qam", "moved"]);
+        g(&["checkout", "-q", "master"]);
+        std::fs::remove_dir(&wt).unwrap();
+        let (_, _, mut ctx) = app.load(&key).unwrap();
+        assert_eq!(app.review_context(&key, &mut ctx).await.unwrap(), IssueState::ReviewLoop);
+        let r = ctx.review.unwrap();
+        assert_eq!((r.gen, r.head.as_str()), (1, head.as_str()), "a pass never mixes heads");
+        assert_eq!(state, IssueState::ReviewContext);
+        let ended: Vec<String> = app.db(|c| Ok(c.prepare("SELECT json FROM events WHERE kind='job_finished' AND job_id='job-old'")?
+            .query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)).unwrap();
+        assert_eq!(ended.len(), 1, "{ended:?}");
+        assert!(ended[0].contains("stale: a new review pass"), "{ended:?}");
     }
 
     #[test]
@@ -4218,6 +4374,34 @@ mod tests {
         assert!(wt.join("vendor/autoload.php").exists());
         app2.settle_remote("W-1", IssueState::Planning, &mut ctx).await.unwrap();
         assert!(!wt.join("vendor").exists(), "after a restart, as `recover` does here");
+    }
+
+    #[tokio::test]
+    async fn a_restarted_serve_leaves_a_review_checkout_as_it_is() {
+        let w = WorkerRun::new().await;
+        let app = w.app();
+        let info = crate::vcs::PrInfo { id: 1, state: "OPEN".into(), dest: "master".into(), ..Default::default() };
+        let key = app.db(|c| crate::review::enqueue_review(c, "calc", &info, "test")).unwrap();
+        // Placed on `w` by hand: starting a review there is refused until reviews can run on
+        // workers. Its checkout is made as a pass makes it.
+        let (_, _, mut ctx) = app.load(&key).unwrap();
+        crate::host::set_host(&mut ctx, Host::Worker("w".into()));
+        let r = ctx.review.as_mut().unwrap();
+        (r.head, r.merge_base) = (w.base.clone(), w.base.clone());
+        let exec = app.executor(&ctx).unwrap();
+        exec.sync_code(&SyncSpec { repo: "calc".into(), wants: vec![w.base.clone()], depth: DEFAULT_HISTORY_DEPTH,
+            author_name: None, author_email: None, export: String::new(), source: w.src.clone(), branches: None }).await.unwrap();
+        let wt = exec.prepare_worktree(&WorktreeSpec { key: key.clone(), repo_name: "calc".into(), branch: String::new(),
+            start: w.base.clone(), source: Some(w.src.clone()), detached: true }).await.unwrap();
+        ctx.worktree = Some(wt.clone());
+        set_state(&app, &key, IssueState::ReviewLoop, &ctx);
+        std::fs::write(wt.join("marker.txt"), "left by a reviewer's tool").unwrap();
+        // A restarted serve: no `head`/`reset_to` on the checkout (the marker stays), and the
+        // run counts as settled.
+        let app2 = w.app();
+        app2.settle_remote(&key, IssueState::ReviewLoop, &mut ctx).await.unwrap();
+        assert!(wt.join("marker.txt").exists(), "a review checkout is left as it is");
+        assert!(app2.settled.lock().unwrap().contains(&key));
     }
 
     #[tokio::test]

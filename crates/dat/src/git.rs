@@ -328,34 +328,6 @@ pub fn push(wt: &Path, branch: &str, remote: &str) -> Result<()> {
     Ok(())
 }
 
-/// Detached worktree at the head of someone else's PR branch. Returns
-/// (head sha, merge base with `dest`).
-pub fn checkout_pr(source: &Path, wt: &Path, branch: &str, dest: &str) -> Result<(String, String)> {
-    check_run_worktree(wt)?;
-    let has_origin = git(source, &["remote"])?.lines().any(|r| r == "origin");
-    let (head_ref, dest_ref) = if has_origin {
-        let key = wt.file_name().and_then(|s| s.to_str()).context("worktree name")?;
-        let head_ref = format!("refs/dat/{key}/head");
-        let dest_ref = format!("refs/dat/{key}/base");
-        let branch = if branch.starts_with("refs/") { branch.to_string() } else { format!("refs/heads/{branch}") };
-        git(source, &["fetch", "-q", "origin", &format!("+{branch}:{head_ref}"), &format!("+refs/heads/{dest}:{dest_ref}")])?;
-        (head_ref, dest_ref)
-    } else {
-        (branch.to_string(), dest.to_string())
-    };
-    let head = git(source, &["rev-parse", &head_ref])?;
-    if existing(wt)? {
-        git(wt, &["checkout", "-q", "--detach", &head])?;
-    } else {
-        std::fs::create_dir_all(wt.parent().context("worktree parent")?)?;
-        clear_stale(source, wt)?;
-        git(source, &["worktree", "add", "-q", "--detach", &wt.display().to_string(), &head])?;
-        pin_new(wt)?;
-    }
-    let base = git(source, &["merge-base", &dest_ref, &head])?;
-    Ok((head, base))
-}
-
 /// A review pass's commits, pinned on this machine (spec §5.2).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PrPins {
@@ -849,30 +821,6 @@ mod tests {
         assert_eq!(git(&wt, &["branch", "--show-current"]).unwrap(), "ticket-1");
     }
 
-    #[test]
-    fn checkout_pr_fetches_provider_head_refs() {
-        let tmp = tempfile::tempdir().unwrap();
-        let origin = tmp.path().join("origin");
-        std::fs::create_dir(&origin).unwrap();
-        git(&origin, &["init", "-q", "-b", "main"]).unwrap();
-        git(&origin, &["config", "user.email", "test@example.invalid"]).unwrap();
-        git(&origin, &["config", "user.name", "Test"]).unwrap();
-        std::fs::write(origin.join("file"), "base").unwrap();
-        let base = commit_all(&origin, "base").unwrap().unwrap();
-        git(&origin, &["checkout", "-qb", "fork-branch"]).unwrap();
-        std::fs::write(origin.join("file"), "fork change").unwrap();
-        let expected = commit_all(&origin, "change").unwrap().unwrap();
-        git(&origin, &["update-ref", "refs/pull/7/head", &expected]).unwrap();
-        git(&origin, &["checkout", "-q", "main"]).unwrap();
-        let source = tmp.path().join("clone");
-        git(tmp.path(), &["clone", "-q", origin.to_str().unwrap(), source.to_str().unwrap()]).unwrap();
-        let wt = tmp.path().join("repo-pr7");
-        let (head, merge_base) = checkout_pr(&source, &wt, "refs/pull/7/head", "main").unwrap();
-        assert_eq!(head, expected);
-        assert_eq!(merge_base, base);
-        assert_eq!(std::fs::read_to_string(wt.join("file")).unwrap(), "fork change");
-    }
-
     fn pr_origin(tmp: &Path) -> (PathBuf, String) {
         let origin = tmp.join("origin");
         std::fs::create_dir(&origin).unwrap();
@@ -1186,7 +1134,8 @@ mod tests {
         prepare(&src, &wt, "dat-K-1", "master").unwrap();
         let pin = std::fs::read(pin_path(&wt)).unwrap();
         std::fs::remove_file(wt.join(".git")).unwrap();
-        for e in [prepare(&src, &wt, "dat-K-1", "master").unwrap_err(), checkout_pr(&src, &wt, "master", "master").unwrap_err()] {
+        let master = git(&src, &["rev-parse", "master"]).unwrap();
+        for e in [prepare(&src, &wt, "dat-K-1", "master").unwrap_err(), prepare_detached(&src, &wt, &master).unwrap_err()] {
             assert!(e.to_string().contains("worktree K-1 has an untrusted .git; recreate it"), "{e}");
         }
         assert_eq!(std::fs::read(pin_path(&wt)).unwrap(), pin, "the live pin stays");
@@ -1245,7 +1194,8 @@ mod tests {
         let (src, wt) = source_and_wt(tmp.path());
         let chat = wt.parent().unwrap().join("chat");
         assert!(prepare(&src, &chat, "dat-chat", "master").unwrap_err().to_string().contains("reserved"));
-        assert!(checkout_pr(&src, &chat, "master", "master").unwrap_err().to_string().contains("reserved"));
+        let master = git(&src, &["rev-parse", "master"]).unwrap();
+        assert!(prepare_detached(&src, &chat, &master).unwrap_err().to_string().contains("reserved"));
         prepare(&src, &chat.join("repo"), "dat-chat", "master").unwrap();
     }
 
