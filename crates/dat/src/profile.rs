@@ -95,16 +95,22 @@ impl Default for Remote {
 }
 
 impl Remote {
-    /// `agent_terminal_dirs` as paths, `~/` expanded against `home`.
-    pub fn agent_dirs(&self, home: Option<&Path>) -> Result<Vec<PathBuf>> {
-        self.agent_terminal_dirs.iter().map(|d| {
-            let p = match d.strip_prefix("~/") {
-                Some(rest) => home.context("HOME is not set")?.join(rest),
-                None => PathBuf::from(d),
-            };
-            anyhow::ensure!(p.is_absolute(), "remote.agent_terminal_dirs: {d:?} is not absolute (or `~/...`)");
-            Ok(p)
-        }).collect()
+    /// `agent_terminal_dirs` as paths, `~/` expanded against `home`, and the entries that are
+    /// not one, each with why. Those are skipped: a typo stops neither `dat remote serve` nor
+    /// every agent terminal.
+    pub fn agent_dirs(&self, home: Option<&Path>) -> (Vec<PathBuf>, Vec<String>) {
+        let (mut dirs, mut bad) = (vec![], vec![]);
+        for d in &self.agent_terminal_dirs {
+            match d.strip_prefix("~/") {
+                Some(rest) => match home {
+                    Some(h) => dirs.push(h.join(rest)),
+                    None => bad.push(format!("{d:?} (your home folder is unknown)")),
+                },
+                None if Path::new(d).is_absolute() => dirs.push(PathBuf::from(d)),
+                None => bad.push(format!("{d:?} (not absolute or `~/...`)")),
+            }
+        }
+        (dirs, bad)
     }
 }
 
@@ -825,14 +831,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn agent_terminal_dirs_are_absolute_or_under_home() {
-        let r: Remote = serde_yaml::from_str("agent_terminal_dirs: [~/p/aym, /srv/x]").unwrap();
+    fn agent_terminal_dirs_are_absolute_or_under_home_and_a_bad_one_is_skipped() {
+        let r: Remote = serde_yaml::from_str("agent_terminal_dirs: [~/p/aym, p/typo, /srv/x]").unwrap();
         let home = Path::new("/home/u");
-        assert_eq!(r.agent_dirs(Some(home)).unwrap(), [PathBuf::from("/home/u/p/aym"), PathBuf::from("/srv/x")]);
-        assert!(r.agent_dirs(None).is_err());
-        let rel: Remote = serde_yaml::from_str("agent_terminal_dirs: [p/aym]").unwrap();
-        assert!(format!("{:#}", rel.agent_dirs(Some(home)).unwrap_err()).contains("not absolute"));
-        assert!(Remote::default().agent_dirs(None).unwrap().is_empty());
+        let (dirs, bad) = r.agent_dirs(Some(home));
+        assert_eq!(dirs, [PathBuf::from("/home/u/p/aym"), PathBuf::from("/srv/x")]);
+        assert_eq!(bad.len(), 1);
+        assert!(bad[0].contains("\"p/typo\"") && bad[0].contains("not absolute"), "{bad:?}");
+        let (dirs, bad) = r.agent_dirs(None);
+        assert_eq!(dirs, [PathBuf::from("/srv/x")]);
+        assert!(bad[0].contains("~/p/aym") && bad[0].contains("home folder is unknown"), "{bad:?}");
+        assert_eq!(Remote::default().agent_dirs(None), (vec![], vec![]));
     }
 
     #[test]

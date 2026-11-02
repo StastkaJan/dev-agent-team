@@ -122,6 +122,11 @@ pub fn check_cwd(cwd: &Path, root: &Path, home: Option<&Path>, grants: &[PathBuf
     if let Some(g) = covering.first() {
         bail!("{} is granted by {}, which is too broad (`/`, your home or above, it holds or is in the dat root, or it holds a credential folder): grant the project folder", cwd.display(), g.display());
     }
+    // A typo or an unmounted disk: the person thinks a folder granted that isn't.
+    let missing: Vec<String> = grants.iter().filter(|g| std::fs::symlink_metadata(g).is_err()).map(|g| g.display().to_string()).collect();
+    if !missing.is_empty() {
+        bail!("{} is not enabled for agent terminals (granted by {}, which does not exist){hint}", cwd.display(), missing.join(", "));
+    }
     bail!("{} is not enabled for agent terminals{hint}", cwd.display())
 }
 
@@ -207,9 +212,12 @@ fn prepare(root: &Path, conn: &rusqlite::Connection, cwd: &Path, command: &str, 
     let name = crate::profile::active_name(root);
     let profile = crate::profile::load(root, &name)?;
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let mut grants = profile.remote.agent_dirs(home.as_deref())?;
+    let (mut grants, bad) = profile.remote.agent_dirs(home.as_deref());
     grants.extend(profile.repos.values().filter_map(|r| r.source_path()));
-    let hint = format!(": add it to remote.agent_terminal_dirs in config/local/{name}/profile.yaml (the agent gets read and write access to it)");
+    let mut hint = format!(": add it to remote.agent_terminal_dirs in config/local/{name}/profile.yaml (the agent gets read and write access to it)");
+    if !bad.is_empty() {
+        hint += &format!("; these entries there are skipped: {}", bad.join(", "));
+    }
     let cwd = check_cwd(cwd, root, home.as_deref(), &grants, &hint)?;
     let agents = config::load_agents(root)?;
     let template = agents.get(TEMPLATE).with_context(|| format!("role {TEMPLATE} is missing in config/agents.yaml"))?.clone();
@@ -375,6 +383,14 @@ mod tests {
         std::os::unix::fs::symlink(l.home.join("p/keys/ssh"), l.home.join(".ssh")).unwrap();
         assert!(err(&l, "p/keys/proj", &["p/keys"]).contains("too broad"));
         assert_eq!(check(&l, "p/keys/proj", &["p/keys", "p/keys/proj"]).unwrap().mount, Mount::Grant(l.home.join("p/keys/proj")));
+    }
+
+    #[test]
+    fn a_grant_that_does_not_exist_is_named_in_the_refusal() {
+        let l = layout();
+        // A typo: the person thinks p/aym granted.
+        let e = err(&l, "p/aym", &["p/aymm"]);
+        assert!(e.contains(&format!("(granted by {}, which does not exist): grant it", l.home.join("p/aymm").display())), "{e}");
     }
 
     #[test]
