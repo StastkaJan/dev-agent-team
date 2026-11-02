@@ -599,6 +599,9 @@ Say it per run with `--on <local|worker>` on `dat start`, `dat start-chat` and `
 which one is the default (`--review` is accepted for older apps and changes nothing). PR reviews
 go wherever `run_on` or `--on` says too. Their diffs are always computed on this machine from
 pinned commits, so posting your review and the Code review pane work while the worker is off.
+A finished review's checkout is removed within a minute of `DONE`, on whichever machine it is.
+If that worker is off, the removal waits and retries (backing off up to every 30 minutes) until
+the worker answers, as long as `dat serve` runs. Issue runs keep their worktree.
 
 The Code review pane always reads on this machine and says what it shows:
 
@@ -628,7 +631,7 @@ on its machine stays there, and the refusal shows up as a note on the run.
 |---|---|
 | `dat worker list` | the configured workers |
 | `dat worker add <name> --ssh user@host --worker-root ~/dat-worker [--jobs N]` | adds one |
-| `dat worker rm <name>` | removes one (refused while unfinished runs use it) |
+| `dat worker rm <name> [--drop-cleanup]` | removes one (refused while unfinished runs use it, or while finished reviews still have a checkout there to remove; see below) |
 | `dat worker check <name>` | connection, handshake and the worker's doctor |
 | `dat worker setup <name> [--restart] [--systemd] [--images build\|check] [--json]` | prepares the worker (see above) |
 | `dat worker drain <name> [--undo]` | no new runs there; runs already there finish |
@@ -637,6 +640,18 @@ on its machine stays there, and the refusal shows up as a note on the run.
 `dat start <KEY> --on desk-pc` runs a ticket there. `dat status` and `dat stack ls` show
 each run's and each box's machine. `dat stack ls` lists only your own boxes on a worker,
 plus its budget line.
+
+`dat worker rm` (and removing a worker or changing its root in Settings → Workers) is refused
+with "pending cleanup(s) of finished reviews" while a finished review's checkout on that worker
+hasn't been removed yet. Keep `dat serve` running until the worker answers, then try again. For
+a worker that is gone for good, `dat worker rm <name> --drop-cleanup` forgets those cleanups;
+their checkouts stay on that machine.
+
+The laptop and its workers need the same dat version: the worker protocol is version 2, and a
+worker on another version is refused at the handshake (the run escalates instead of waiting).
+After updating dat here, run `dat worker setup <name>` for each worker; it copies this `dat`
+and restarts the daemon once no ops run there (see Set it up). Large reviews' inputs and results travel as blobs, which a worker
+from before version 2 can't take.
 
 A repository with `setup_host` runs on the laptop only, because `setup_host` uses your own
 git and npm credentials.
