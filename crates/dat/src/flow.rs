@@ -5476,17 +5476,25 @@ mod tests {
         step_until(&app, &key, IssueState::MyReview).await;
         let h2 = w.force_push_pr();
         assert_ne!(h1, h2);
-        // This branch's posting: a submission made on h1 is posted against h1's diff even
-        // though the PR has moved; the watch then sees h2. After the PR #24 rebase this
-        // changes: #24's `post_review` refuses a submission on a moved PR (a `review_stale`
-        // event, no posted line), carries the comments and returns REVIEW_CONTEXT, so drop
-        // the REVIEW_WATCH/`check_now` steps and expect the same new pass straight away.
-        submit(&app, &key, json!({"verdict": "comment", "head": h1, "comments": []}));
-        step_until(&app, &key, IssueState::ReviewWatch).await;
-        check_now(&app, &key);
+        // My submission was made on h1; the PR is now at h2. Posting it would misplace it:
+        // it is refused, my comment is carried, and a new pass starts on h2.
+        submit(&app, &key, json!({"verdict": "comment", "head": h1, "comments": [{"file": "f", "line": 1, "text": "mine"}]}));
+        app.step(&key).await.unwrap();
+        assert_eq!(app.load(&key).unwrap().0, IssueState::ReviewContext);
+        assert!(!w.laptop.path().join("data/local/prs/calc/1.review.jsonl").exists(), "nothing posted to the moved PR");
+        let stale: Vec<String> = app.db(|c| Ok(c.prepare("SELECT json FROM events WHERE team_id=?1 AND kind='review_stale'")?
+            .query_map([&key], |r| r.get(0))?.collect::<Result<_, _>>()?)).unwrap();
+        assert_eq!(stale.len(), 1);
+        assert_eq!(serde_json::from_str::<Value>(&stale[0]).unwrap()["reviewed"], json!(h1));
         step_until(&app, &key, IssueState::ReviewLoop).await;
         let r = app.load(&key).unwrap().2.review.unwrap();
         assert_eq!((r.gen, r.head.as_str(), r.since.as_deref()), (2, h2.as_str(), None), "rewritten: a full pass, never mixed");
+        // The new pass offers my comment again, anchored on this machine (the checkout is the worker's).
+        step_until(&app, &key, IssueState::MyReview).await;
+        let r = app.load(&key).unwrap().2.review.unwrap();
+        assert!(r.carried.is_empty());
+        let c = r.findings.iter().find(|x| x["source"] == "carried").expect("carried finding");
+        assert_eq!((c["comment"].as_str(), c["carried_from"].as_str()), (Some("mine"), Some(h1.as_str())));
     }
 
     #[tokio::test]
