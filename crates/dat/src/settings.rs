@@ -280,6 +280,29 @@ fn verify_splice(old: &str, new: &str, want: &BTreeMap<String, profile::Worker>)
     Ok(())
 }
 
+/// Worker name -> the places that name it in `run_on` (`config/local/<p>/profile.yaml`,
+/// `config/local/<p>/repos.yaml: <repo>`). `local` isn't a worker and is skipped.
+pub fn run_on_refs(root: &Path, profile: &str, local_profile: &str) -> Result<BTreeMap<String, Vec<String>>> {
+    let mut refs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let top: serde_yaml::Value = serde_yaml::from_str(local_profile).context("profile.yaml")?;
+    if let Some(v) = top.get("run_on").and_then(|v| v.as_str()).filter(|v| *v != crate::host::LOCAL) {
+        refs.entry(v.to_string()).or_default().push(format!("config/local/{profile}/profile.yaml"));
+    }
+    let file = profile::overlay_dir(root, profile).join("repos.yaml");
+    let text = match std::fs::read_to_string(&file) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| file.display().to_string()),
+    };
+    let repos: serde_yaml::Value = serde_yaml::from_str(&text).with_context(|| format!("config/local/{profile}/repos.yaml"))?;
+    for (repo, v) in repos.as_mapping().into_iter().flatten() {
+        if let Some(w) = v.get("run_on").and_then(|v| v.as_str()).filter(|w| *w != crate::host::LOCAL) {
+            refs.entry(w.to_string()).or_default().push(format!("config/local/{profile}/repos.yaml: {}", repo.as_str().unwrap_or("?")));
+        }
+    }
+    Ok(refs)
+}
+
 pub fn workers_save(root: &Path, conn: &Connection, input: Value) -> Result<Value> {
     let save = parse_workers_save(input)?;
     let (name, path) = workers_file(root)?;
@@ -297,7 +320,13 @@ pub fn workers_save(root: &Path, conn: &Connection, input: Value) -> Result<Valu
         "config/local/{name}/profile.yaml changed outside the app — reload"
     );
     let text = utf8(&path, bytes.as_deref())?;
+    let refs = run_on_refs(root, &save.profile, text)?;
     for (n, old) in parse_workers(&path, text)? {
+        if !want.contains_key(&n) {
+            if let Some(refs) = refs.get(&n) {
+                bail!("worker {n} is the run_on default in {}: change that first", refs.join(", "));
+            }
+        }
         if want.get(&n).is_some_and(|w| w.root == old.root) {
             continue;
         }
@@ -1221,6 +1250,21 @@ mod tests {
 
     fn worker_row(name: &str, ssh: &str, root: &str) -> Value {
         json!({"name": name, "ssh": ssh, "root": root, "jobs": 3, "drain": false, "command": null})
+    }
+
+    #[test]
+    fn a_worker_a_run_on_default_names_stays() {
+        let (tmp, conn) = workers_bundle("workers:\n  desk: {ssh: mrc@desk.lan, root: ~/w}\nrun_on: desk\n");
+        let rev = || workers_read(tmp.path()).unwrap()["revision"].clone();
+        let e = workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": rev(), "workers": []})).unwrap_err().to_string();
+        assert!(e.contains("worker desk is the run_on default in config/local/t/profile.yaml"), "{e}");
+        std::fs::write(tmp.path().join("config/local/t/profile.yaml"), "workers:\n  desk: {ssh: mrc@desk.lan, root: ~/w}\n").unwrap();
+        std::fs::write(tmp.path().join("profiles/t/repos.yaml"), "aym: {vcs: local}\n").unwrap();
+        std::fs::write(tmp.path().join("config/local/t/repos.yaml"), "aym: {run_on: desk}\n").unwrap();
+        let e = workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": rev(), "workers": []})).unwrap_err().to_string();
+        assert!(e.contains("config/local/t/repos.yaml: aym"), "{e}");
+        // A new address is fine: only removal is refused.
+        workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": rev(), "workers": [worker_row("desk", "mrc@10.0.0.9", "~/w")]})).unwrap();
     }
 
     #[test]

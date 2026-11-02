@@ -36,6 +36,7 @@ export function parseSsh(s: string): string | null {
 /** The first problem with worker `name`, as dat words it; `null` when it is valid. */
 export function checkWorker(name: string, w: WorkerRow): string | null {
   if (!validId(name)) return `worker name ${q(name)}: use letters, digits, \`-\` and \`_\``;
+  if (name === "local") return 'worker name "local" is reserved for this machine: rename the worker (and any run_on that names it)';
   if (w.ssh !== null) {
     const e = parseSsh(w.ssh);
     if (e) return e;

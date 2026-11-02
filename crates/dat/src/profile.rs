@@ -410,6 +410,7 @@ impl Worker {
     pub fn check(&self, name: &str) -> Result<()> {
         // Names become data/workers/<name> on this machine.
         anyhow::ensure!(crate::worker::ops::valid_id(name), "worker name {name:?}: use letters, digits, `-` and `_`");
+        anyhow::ensure!(name != crate::host::LOCAL, "worker name \"local\" is reserved for this machine: rename the worker (and any run_on that names it)");
         if let Some(s) = &self.ssh {
             parse_ssh(s)?;
         }
