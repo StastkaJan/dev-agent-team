@@ -396,10 +396,12 @@ fn agent_check_within(agent: &[String], cwd: &str, credential: Option<&str>, com
     let mut child = c.args(["--", command]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()
         .map_err(|e| format!("{bin}: {e}"))?;
     let mut stderr = child.stderr.take().expect("piped");
-    let reader = std::thread::spawn(move || {
+    // On a channel, so a process that inherited stderr and lives on can't hold term_new.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut s = String::new();
         let _ = std::io::Read::read_to_string(&mut stderr, &mut s);
-        s
+        let _ = tx.send(s);
     });
     let end = Instant::now() + timeout;
     let status = loop {
@@ -416,7 +418,8 @@ fn agent_check_within(agent: &[String], cwd: &str, credential: Option<&str>, com
     if status.success() {
         return Ok(());
     }
-    let err = reader.join().unwrap_or_default();
+    let err = rx.recv_timeout(end.saturating_duration_since(Instant::now()))
+        .unwrap_or_else(|_| format!("the agent terminal check failed ({status}) and its message never ended"));
     let err = err.trim();
     Err(err.strip_prefix("Error: ").unwrap_or(err).to_string())
 }
@@ -869,6 +872,15 @@ mod tests {
         let start = Instant::now();
         let err = agent_check_within(&launcher, "/", None, "claude", Duration::from_millis(300)).unwrap_err();
         assert!(err.starts_with("dat gave no answer in 300ms"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_failed_check_whose_stderr_stays_open_still_returns_in_time() {
+        let launcher = vec!["sh".into(), "-c".into(), "sleep 30 & echo 'Error: no' >&2; exit 1".into(), "x".into()];
+        let start = Instant::now();
+        let err = agent_check_within(&launcher, "/", None, "claude", Duration::from_millis(500)).unwrap_err();
+        assert!(err.contains("check failed"), "{err}");
         assert!(start.elapsed() < Duration::from_secs(5));
     }
 
