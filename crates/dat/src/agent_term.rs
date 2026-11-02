@@ -82,6 +82,7 @@ impl Workdir {
         // Docker's `-v src:dst:mode` splits on these.
         anyhow::ensure!(!m.to_string_lossy().contains([':', ',']), "{} has `:` or `,`, which a Docker mount can't take", m.display());
         let rel = cwd.strip_prefix(m).context("the mount covers the folder")?.to_path_buf();
+        anyhow::ensure!(rel.to_str().is_some(), "{} is not valid UTF-8", cwd.display());
         Ok(Workdir { mount, rel })
     }
 }
@@ -187,8 +188,13 @@ pub fn docker_args(name: &str, uid_gid: &str, token_var: &str, proxy_key: &str, 
         args.extend(["-v".into(), format!("{}:{}:ro", g.display(), g.display())]);
     }
     let setup = if codex { CODEX_SETUP } else { CLAUDE_SETUP };
-    let workdir = if wd.rel.as_os_str().is_empty() { "/work".into() } else { format!("/work/{}", wd.rel.display()) };
-    args.extend(["-w", &workdir, "--entrypoint", "sh", &template.image, "-c", &format!("{setup}\n{command}")].map(String::from));
+    // The shell goes to the folder, not runc's workdir: an agent may have made it a symlink since
+    // the check, and the shell resolves it inside the container.
+    let cd = match wd.rel.to_str() {
+        Some("") | None => String::new(),
+        Some(rel) => format!("cd -- {} || exit 1\n", crate::worker::setup::shell_quote(&format!("/work/{rel}"))),
+    };
+    args.extend(["-w", "/work", "--entrypoint", "sh", &template.image, "-c", &format!("{setup}\n{cd}{command}")].map(String::from));
     args
 }
 
@@ -343,15 +349,23 @@ mod tests {
         let s = a.join(" ");
         for want in ["--read-only", "--cap-drop ALL", "no-new-privileges", "--network dat-agents", "-e CLAUDE_CODE_OAUTH_TOKEN ",
             "HTTPS_PROXY=http://k1:x@dat-proxy:3128", "--label dat.term", "--label dat.root=/r", "-it",
-            "-v /w/t:/work:rw", "-v /src/.git:/src/.git:ro", "-w /work/src --entrypoint sh dat/agent-base -c"] {
+            "-v /w/t:/work:rw", "-v /src/.git:/src/.git:ro", "-w /work --entrypoint sh dat/agent-base -c"] {
             assert!(s.contains(want), "{want} missing in {s}");
         }
         assert!(!a.iter().any(|x| x == "dat.job"), "recovery would remove it: {s}");
         // The token's value never reaches argv, only its name.
         assert!(!s.contains("CLAUDE_CODE_OAUTH_TOKEN="));
         let script = a.last().unwrap();
-        assert!(script.starts_with(r#"k="""#) && script.ends_with("\nclaude --resume"), "{script}");
+        assert!(script.starts_with(r#"k="""#) && script.ends_with("\ncd -- '/work/src' || exit 1\nclaude --resume"), "{script}");
         assert!(!a.iter().any(|x| x.contains("/.claude:") || x.contains("/.codex:")), "no host config: {s}");
+    }
+
+    #[test]
+    fn the_shell_goes_to_the_folder_quoted() {
+        let wd = Workdir { mount: Mount::Grant("/w".into()), rel: "it's $(x)".into() };
+        let a = docker_args("t", "1:1", "CLAUDE_CODE_OAUTH_TOKEN", "k", &template(), &wd, None, &[], false, "claude");
+        assert!(a.last().unwrap().ends_with("\ncd -- '/work/it'\\''s $(x)' || exit 1\nclaude"), "{}", a.last().unwrap());
+        assert!(a.join(" ").contains("-w /work --entrypoint"));
     }
 
     #[test]
