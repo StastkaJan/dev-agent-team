@@ -4503,6 +4503,30 @@ mod tests {
             head
         }
 
+        /// Pushes `n` commits onto PR 1's branch, all to file `f`. Returns the new head.
+        fn push_pr(&self, n: usize) -> String {
+            let g = |a: &[&str]| crate::worker::testing::git(&self.src, a);
+            g(&["checkout", "-q", "feature"]);
+            for i in 0..n {
+                std::fs::write(self.src.join("f"), format!("push {i}")).unwrap();
+                g(&["commit", "-qam", &format!("push {i}")]);
+            }
+            let head = g(&["rev-parse", "HEAD"]);
+            g(&["checkout", "-q", "master"]);
+            head
+        }
+
+        /// Rewrites PR 1's branch from master, as a force-push does. Returns the new head.
+        fn force_push_pr(&self) -> String {
+            let g = |a: &[&str]| crate::worker::testing::git(&self.src, a);
+            g(&["checkout", "-qB", "feature", "master"]);
+            std::fs::write(self.src.join("f"), "rewritten").unwrap();
+            g(&["commit", "-qam", "rewritten"]);
+            let head = g(&["rev-parse", "HEAD"]);
+            g(&["checkout", "-q", "master"]);
+            head
+        }
+
         /// Run W-1 on the worker in PLANNING (where `lead` jobs run), with its worktree made.
         async fn started(&self, app: &App) -> Ctx {
             let issue: Issue = serde_json::from_str(r#"{"key":"W-1","summary":"test"}"#).unwrap();
@@ -5302,5 +5326,143 @@ mod tests {
         new.finish_cleanups("calc-pr1", Some(&Host::Local)).await.unwrap();
         assert!(new.db(|c| db::due_cleanups(c, i64::MAX)).unwrap().is_empty());
         assert!(shared.cleanup_turns.lock().unwrap().is_empty(), "no entry outlives its holders");
+    }
+
+    /// Steps `key` until `want` (at most 40 steps).
+    async fn step_until(app: &App, key: &str, want: IssueState) {
+        for _ in 0..40 {
+            if app.load(key).unwrap().0 == want { return; }
+            app.step(key).await.unwrap();
+        }
+        let (state, _, ctx) = app.load(key).unwrap();
+        panic!("{key} never reached {want:?}: {state:?} ({:?})", ctx.note);
+    }
+
+    /// Records the user's answer to the review inbox item, as the Code review pane does.
+    fn submit(app: &App, key: &str, answer: Value) {
+        app.db(|c| { c.execute("INSERT INTO inbox (id, team_id, kind, state, answer_json, created_at) VALUES ('s1', ?1, 'review', 'answered', ?2, 0)",
+            params![key, answer.to_string()])?; Ok(()) }).unwrap();
+    }
+
+    /// Makes the review watch check the PR at its next step.
+    fn check_now(app: &App, key: &str) {
+        let (_, _, mut ctx) = app.load(key).unwrap();
+        ctx.next_check = 0;
+        app.save_ctx(key, &ctx).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_force_push_after_round_one_starts_a_new_pass_on_the_new_head() {
+        let w = WorkerRun::new().await;
+        std::fs::write(w.worker.path().join(crate::worker::testing::SCRIPTED_FINDINGS), "").unwrap();
+        let h1 = w.with_pr();
+        let app = w.app();
+        let key = enqueue_pr(&app, &HostChoice::Explicit(Host::Worker("w".into()))).await;
+        step_until(&app, &key, IssueState::MyReview).await;
+        let h2 = w.force_push_pr();
+        assert_ne!(h1, h2);
+        // This branch's posting: a submission made on h1 is posted against h1's diff even
+        // though the PR has moved; the watch then sees h2. After the PR #24 rebase this
+        // changes: #24's `post_review` refuses a submission on a moved PR (a `review_stale`
+        // event, no posted line), carries the comments and returns REVIEW_CONTEXT, so drop
+        // the REVIEW_WATCH/`check_now` steps and expect the same new pass straight away.
+        submit(&app, &key, json!({"verdict": "comment", "head": h1, "comments": []}));
+        step_until(&app, &key, IssueState::ReviewWatch).await;
+        check_now(&app, &key);
+        step_until(&app, &key, IssueState::ReviewLoop).await;
+        let r = app.load(&key).unwrap().2.review.unwrap();
+        assert_eq!((r.gen, r.head.as_str(), r.since.as_deref()), (2, h2.as_str(), None), "rewritten: a full pass, never mixed");
+    }
+
+    #[tokio::test]
+    async fn an_incremental_pass_beyond_the_workers_depth_reviews_the_laptops_diff() {
+        let w = WorkerRun::new().await;
+        let h1 = w.with_pr();
+        let app = w.app();
+        let key = enqueue_pr(&app, &HostChoice::Explicit(Host::Worker("w".into()))).await;
+        step_until(&app, &key, IssueState::MyReview).await;
+        submit(&app, &key, json!({"verdict": "skip", "head": h1}));
+        step_until(&app, &key, IssueState::ReviewWatch).await;
+        let h2 = w.push_pr(DEFAULT_HISTORY_DEPTH as usize + 5);
+        check_now(&app, &key);
+        step_until(&app, &key, IssueState::MyReview).await;
+        let ctx = app.load(&key).unwrap().2;
+        let r = ctx.review.clone().unwrap();
+        assert_eq!((r.head.as_str(), r.since.as_deref()), (h2.as_str(), Some(h1.as_str())));
+        let snap = App::snapshot(&ctx).unwrap();
+        assert_eq!(snap.pass().changed.len(), 1, "the commits touch one file");
+        assert_eq!(crate::worker::testing::git(ctx.worktree.as_ref().unwrap(), &["rev-parse", "HEAD"]), h2);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_connection_and_a_daemon_restart_mid_pass_finish_the_same_pass() {
+        let mut w = WorkerRun::new().await;
+        w.with_pr();
+        let app = w.app();
+        let key = enqueue_pr(&app, &HostChoice::Explicit(Host::Worker("w".into()))).await;
+        app.step(&key).await.unwrap();
+        app.step(&key).await.unwrap(); // REVIEW_CONTEXT done: generation 1
+        assert_eq!(app.load(&key).unwrap().0, IssueState::ReviewLoop);
+        app.remote("w").unwrap().drop_connection();
+        w.daemon.take().unwrap().kill();
+        w.daemon = Some(WorkerRun::spawn_daemon(w.worker.path(), &w.dat).await);
+        step_until(&app, &key, IssueState::MyReview).await;
+        let r = app.load(&key).unwrap().2.review.unwrap();
+        assert_eq!(r.gen, 1, "no new pass for a lost connection");
+        let lost: u32 = app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM events WHERE team_id=?1 AND kind='state' AND json_extract(json,'$.to')='ESCALATED'", [&key], |r| r.get(0))?)).unwrap();
+        assert_eq!(lost, 0);
+    }
+
+    #[tokio::test]
+    async fn posting_and_watching_need_no_worker() {
+        let mut w = WorkerRun::new().await;
+        std::fs::write(w.worker.path().join(crate::worker::testing::SCRIPTED_FINDINGS), "").unwrap();
+        let h1 = w.with_pr();
+        let app = w.app_giving_up_after(300);
+        let key = enqueue_pr(&app, &HostChoice::Explicit(Host::Worker("w".into()))).await;
+        step_until(&app, &key, IssueState::MyReview).await;
+        w.daemon.take().unwrap().kill();
+        std::fs::remove_file(w.socket()).ok();
+        submit(&app, &key, json!({"verdict": "approve", "head": h1, "comments": [{"file": "f", "line": 1, "text": "nice", "source": "me"}]}));
+        step_until(&app, &key, IssueState::ReviewWatch).await;
+        let posted = std::fs::read_to_string(w.laptop.path().join("data/local/prs/calc/1.review.jsonl")).unwrap();
+        assert!(posted.contains("nice"), "{posted}");
+        check_now(&app, &key);
+        app.step(&key).await.unwrap();
+        assert_eq!(app.load(&key).unwrap().0, IssueState::ReviewWatch, "watching never waits for the worker");
+    }
+
+    #[tokio::test]
+    async fn a_second_laptop_cannot_take_a_review_checkout_another_owns() {
+        let w = WorkerRun::new().await;
+        w.with_pr();
+        let app = w.app();
+        let key = enqueue_pr(&app, &HostChoice::Explicit(Host::Worker("w".into()))).await;
+        step_until(&app, &key, IssueState::ReviewLoop).await;
+        // Another root, so another laptop id.
+        let other = crate::worker::remote::RemoteExecutor::new("w", &w.laptop.path().join("other"),
+            crate::worker::remote::Transport::Unix(w.socket()), 1).unwrap();
+        let exec: &dyn Executor = &other;
+        let e = exec.forget(&key).await.unwrap_err().to_string();
+        assert!(e.contains("belongs to another laptop"), "{e}");
+        assert!(app.load(&key).unwrap().2.worktree.unwrap().exists());
+    }
+
+    /// Spec §9 "local dat and a worker on the same Docker" (pre-flight F25): reviews use no
+    /// boxes, so it comes down to two roots on one machine holding checkouts of the same key.
+    #[tokio::test]
+    async fn forgetting_a_workers_review_leaves_this_machines_checkout_of_the_same_key() {
+        let w = WorkerRun::new().await;
+        w.with_pr();
+        let app = w.app();
+        let mine = w.laptop.path().join("data/worktrees/calc-pr1");
+        git::prepare_detached(&w.src, &mine, &w.base).unwrap();
+        let key = enqueue_pr(&app, &HostChoice::Explicit(Host::Worker("w".into()))).await;
+        assert_eq!(key, "calc-pr1");
+        step_until(&app, &key, IssueState::ReviewLoop).await;
+        let exec: Arc<dyn Executor> = app.remote("w").unwrap();
+        exec.forget(&key).await.unwrap();
+        assert!(!app.load(&key).unwrap().2.worktree.unwrap().exists(), "the worker's checkout is gone");
+        assert!(mine.exists(), "the worker root's forget never touches the laptop root");
     }
 }
