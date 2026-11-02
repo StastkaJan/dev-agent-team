@@ -730,8 +730,8 @@ impl App {
         let kept = Self::rv(ctx)?.carried.len();
         if kept > 0 {
             // The fallible reads come first: an error leaves my comments carried for the retry.
-            let r = Self::rv(ctx)?.clone();
-            let anchors = new_side_lines(&git::diff(&Self::wt(ctx)?, &r.merge_base, false)?);
+            // From this machine's pinned pass: a worker review's worktree isn't here.
+            let anchors = new_side_lines(&Self::snapshot(ctx)?.full.diff);
             let r = Self::rv(ctx)?;
             for (i, c) in std::mem::take(&mut r.carried).into_iter().enumerate() {
                 let anchor = match anchors.get(c["file"].as_str().unwrap_or_default()) {

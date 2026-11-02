@@ -3648,6 +3648,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_worker_review_drafts_carried_comments_from_this_machine() {
+        let f = review_fixture();
+        let (_, _, mut ctx) = f.app.load(&f.key).unwrap();
+        // The checkout is on the worker; this machine has the pinned pass in its source.
+        ctx.source = Some(f.src.clone());
+        ctx.worktree = Some("/on/the/worker/calc-pr7".into());
+        crate::host::set_host(&mut ctx, Host::Worker("w".into()));
+        ctx.review.as_mut().unwrap().carried = vec![json!({"file": "a.txt", "line": 1, "text": "mine", "from": "0ld"}),
+                                                    json!({"file": "z.txt", "line": 1, "text": "gone", "from": "0ld"})];
+        assert_eq!(f.app.draft_ready(&f.key, &mut ctx).unwrap(), IssueState::MyReview);
+        let r = ctx.review.unwrap();
+        assert!(r.carried.is_empty());
+        let anchors: Vec<_> = r.findings.iter().filter(|x| x["source"] == "carried").map(|x| (x["comment"].clone(), x["anchor"].clone())).collect();
+        assert_eq!(anchors, [(json!("mine"), json!("line")), (json!("gone"), json!("outside_diff"))]);
+    }
+
+    #[tokio::test]
     async fn a_retried_stale_refusal_carries_my_comments_once() {
         let f = review_fixture();
         let (_, _, mut ctx) = f.app.load(&f.key).unwrap();
