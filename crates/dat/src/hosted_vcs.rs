@@ -342,11 +342,24 @@ impl Hosted {
                             "the MR has no diff version for the reviewed head {head}: it has moved"
                         );
                     };
-                    let diffs = self.pages(&format!("{base}/diffs"), None).await?;
-                    let diff = diffs
-                        .iter()
+                    // Paths and hunks of that same version: the MR's current diff may be newer.
+                    let version = self
+                        .request(
+                            Method::GET,
+                            &format!("{base}/versions/{}", version["id"]),
+                            None,
+                        )
+                        .await?;
+                    let diff = version["diffs"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
                         .find(|d| d["new_path"].as_str() == Some(file))
-                        .context("file is missing from the GitLab MR diff")?;
+                        .with_context(|| {
+                            format!(
+                                "{file} is missing from the MR's diff at the reviewed head {head}"
+                            )
+                        })?;
                     let old_path = diff["old_path"].as_str().unwrap_or(file);
                     let mut data = json!({"body": text, "position": {
                         "position_type": "text", "base_sha": version["base_commit_sha"], "start_sha": version["start_commit_sha"], "head_sha": version["head_commit_sha"],
@@ -601,11 +614,40 @@ mod tests {
         provider: Provider,
         responses: Vec<Value>,
     ) -> (Hosted, tokio::task::JoinHandle<Vec<String>>) {
+        let n = responses.len();
+        let mut responses = responses.into_iter();
+        serve(provider, n, move |_| responses.next().unwrap()).await
+    }
+
+    /// `n` requests, each answered by the first route whose path the request line contains.
+    async fn routed(
+        provider: Provider,
+        n: usize,
+        routes: Vec<(&'static str, Value)>,
+    ) -> (Hosted, tokio::task::JoinHandle<Vec<String>>) {
+        serve(provider, n, move |req| {
+            let line = req.lines().next().unwrap_or_default();
+            let path = line.split(['?', ' ']).nth(1).unwrap_or_default();
+            routes
+                .iter()
+                .find(|(p, _)| path.ends_with(p))
+                .unwrap_or_else(|| panic!("no route for {line}"))
+                .1
+                .clone()
+        })
+        .await
+    }
+
+    async fn serve(
+        provider: Provider,
+        n: usize,
+        mut respond: impl FnMut(&str) -> Value + Send + 'static,
+    ) -> (Hosted, tokio::task::JoinHandle<Vec<String>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api = format!("http://{}", listener.local_addr().unwrap());
         let handle = tokio::spawn(async move {
             let mut requests = vec![];
-            for response in responses {
+            for _ in 0..n {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut request = vec![];
                 loop {
@@ -625,8 +667,9 @@ mod tests {
                         }
                     }
                 }
-                requests.push(String::from_utf8(request).unwrap());
-                let body = response.to_string();
+                let request = String::from_utf8(request).unwrap();
+                let body = respond(&request).to_string();
+                requests.push(request);
                 socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
             }
             requests
@@ -681,10 +724,19 @@ mod tests {
     #[tokio::test]
     async fn gitlab_nested_project_uses_iid_and_diff_positions() {
         let pr = json!({"id": 900, "iid": 4, "web_url": "https://gitlab.com/group/nested/calc/-/merge_requests/4", "state": "opened", "source_branch": "feature", "target_branch": "main", "sha": "abc"});
-        let (vcs, server) = server(Provider::Gitlab, vec![pr,
-            json!([{"base_commit_sha": "base2", "start_commit_sha": "start2", "head_commit_sha": "abc"},
-                   {"base_commit_sha": "base", "start_commit_sha": "start", "head_commit_sha": "h1"}]),
-            json!([{"old_path": "src/old.rs", "new_path": "src/a.rs", "diff": "@@ -1 +1 @@\n-old\n+new"}]), json!({}), json!({})]).await;
+        // The MR moved on (abc) after h1 was reviewed: its current diff renamed a different
+        // file and changed the hunk, so the position must come from h1's version.
+        let (vcs, server) = routed(Provider::Gitlab, 5, vec![
+            ("/merge_requests", pr),
+            ("/merge_requests/4/versions", json!([
+                {"id": 12, "base_commit_sha": "base2", "start_commit_sha": "start2", "head_commit_sha": "abc"},
+                {"id": 11, "base_commit_sha": "base", "start_commit_sha": "start", "head_commit_sha": "h1"}])),
+            ("/merge_requests/4/versions/11", json!({"id": 11, "base_commit_sha": "base", "start_commit_sha": "start", "head_commit_sha": "h1",
+                "diffs": [{"old_path": "src/orig.rs", "new_path": "src/a.rs", "diff": "@@ -3,2 +1,2 @@\n ctx\n-old\n+new"}]})),
+            ("/merge_requests/4/diffs", json!([{"old_path": "src/old.rs", "new_path": "src/a.rs", "diff": "@@ -1 +1 @@\n-old\n+new"}])),
+            ("/discussions", json!({})),
+            ("/approve", json!({})),
+        ]).await;
         let repo: Repo =
             serde_yaml::from_str("vcs: gitlab\nproject: group/nested/calc\nbase: main").unwrap();
         assert_eq!(
@@ -705,7 +757,12 @@ mod tests {
         assert!(requests[0].contains("Draft: Title"));
         assert!(requests[1]
             .starts_with("GET /projects/group%2Fnested%2Fcalc/merge_requests/4/versions"));
-        assert!(requests[3].contains("\"old_path\":\"src/old.rs\""));
+        assert!(requests[2]
+            .starts_with("GET /projects/group%2Fnested%2Fcalc/merge_requests/4/versions/11 "));
+        assert!(!requests.iter().any(|r| r.contains("/diffs")), "not the MR's current diff");
+        assert!(requests[3].contains("/merge_requests/4/discussions "));
+        assert!(requests[3].contains("\"old_path\":\"src/orig.rs\""));
+        assert!(requests[3].contains("\"old_line\":3"));
         assert!(requests[3].contains("\"head_sha\":\"h1\""));
         assert!(requests[3].contains("\"base_sha\":\"base\""));
         assert!(requests[4]
