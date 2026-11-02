@@ -37,6 +37,8 @@ export default function Chat() {
   const [subs, setSubs] = useState(loadSubs);
   const [showSystem, setShowSystem] = useState(false);
   const [mcpOn, setMcpOn] = useState<string[]>(() => { try { return JSON.parse(saved("mcp", "[]")); } catch { return []; } });
+  // Skills switched off; every other one, new ones included, is on.
+  const [skillsOff, setSkillsOff] = useState<string[]>(() => { try { return JSON.parse(saved("skillsOff", "[]")); } catch { return []; } });
   const [threads, setThreads] = useState(loadThreads);
   const [threadId, setThreadId] = useState<string | null>(() => saved("current", "") || null);
   const [turns, setTurns] = useState<Turn[]>(() => threads.find((t) => t.id === threadId)?.turns ?? []);
@@ -52,8 +54,9 @@ export default function Chat() {
   const loadProviders = () => invoke<Provider[]>("chat_providers").then(setProviders).catch((e) => setError(String(e)));
   useEffect(() => { loadProviders(); }, []);
   useEffect(() => { persist("provider", provider); persist("model", model); persist("thinking", thinking); persist("system", system);
-    persist("credentials", JSON.stringify(subs)); persist("mcp", JSON.stringify(mcpOn)); },
-    [provider, model, thinking, system, subs, mcpOn]);
+    persist("credentials", JSON.stringify(subs)); persist("mcp", JSON.stringify(mcpOn));
+    persist("skillsOff", JSON.stringify(skillsOff)); },
+    [provider, model, thinking, system, subs, mcpOn, skillsOff]);
   // save finished turns; a thread gets its id with the first message
   useEffect(() => {
     // opened, not changed: keep its place and date
@@ -96,7 +99,7 @@ export default function Chat() {
     };
     try {
       const done = await invoke<Done>("chat", {
-        request: { provider, model, system, thinking, mcp: mcpProvider ? mcpOn : [], credential: current?.subscription && credential ? credential : null, messages: history.map(({ role, content }) => ({ role, content })) },
+        request: { provider, model, system, thinking, mcp: mcpProvider ? mcpOn : [], skills_off: skillsOff, credential: current?.subscription && credential ? credential : null, messages: history.map(({ role, content }) => ({ role, content })) },
         onEvent,
       });
       const meta = [model, done.credential && `via ${done.credential}`, done.cost_usd != null && `$${done.cost_usd.toFixed(4)}`]
@@ -203,6 +206,8 @@ export default function Chat() {
           </button>
           <McpPicker on={mcpProvider ? mcpOn : null} onToggle={(n) => setMcpOn((l) => l.includes(n) ? l.filter((x) => x !== n) : [...l, n])}
             onError={setError} onNotice={setNotice} />
+          <SkillsPicker off={provider === "claude" ? skillsOff : null} onError={setError}
+            onToggle={(id) => setSkillsOff((l) => l.includes(id) ? l.filter((x) => x !== id) : [...l, id])} />
           <span className="spacer" />
           {live
             ? <button className="chat-send stop" title="Stop (Esc)" onClick={stop}><Icon d="M4.5 4.5h7v7h-7z" fill /></button>
@@ -349,6 +354,39 @@ function SubscriptionPicker({ subs, chosen, onPick }: { subs: Sub[]; chosen: str
                 {subLabel(c)} <span className="muted small">5h {pct(c.five_hour)} · 7d {pct(c.seven_day)}</span>
               </button>)}
             {!subs.length && <div className="chat-popover-hint">Add one in Subscriptions</div>}
+          </div>
+        </div>
+      </>}
+    </span>
+  );
+}
+
+interface Skill { id: string; source: string; description: string }
+
+/// Skills the chat loads (Claude only): dat's own `skills/` and each profile repo's `.claude/skills`.
+function SkillsPicker({ off, onToggle, onError }: { off: string[] | null; onToggle: (id: string) => void; onError: (e: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const [skills, setSkills] = useState<Skill[] | null>(null);
+  useEffect(() => { invoke<Skill[]>("chat_skills").then(setSkills).catch((e) => onError(String(e))); }, [open]);
+  const on = off === null ? 0 : (skills ?? []).filter((s) => !off.includes(s.id)).length;
+  return (
+    <span className="chat-picker">
+      <button className={`ghost${on ? " on" : ""}`} title="Skills" onClick={() => setOpen(!open)}>Skills{on > 0 && ` · ${on}`}</button>
+      {open && <>
+        <div className="chat-backdrop" onClick={() => setOpen(false)} />
+        <div className="chat-popover" role="dialog">
+          <div className="chat-popover-list">
+            {!skills && <div className="chat-popover-hint">Checking…</div>}
+            {skills && !skills.length && <div className="chat-popover-hint">No skills yet: add skills/&lt;name&gt;/SKILL.md, or .claude/skills in a profile repository</div>}
+            {off === null && !!skills?.length && <div className="chat-popover-hint">Skills need a Claude model</div>}
+            {skills?.map((s, i) => <Fragment key={s.id}>
+              {s.source !== skills[i - 1]?.source && <div className="chat-popover-group">{s.source === "dat" ? "dat" : `${s.source} repository`}</div>}
+              <label className="chat-history-row" title={s.description}>
+                {off !== null && <input type="checkbox" checked={!off.includes(s.id)} onChange={() => onToggle(s.id)} />}
+                <span className="chat-history-title">{s.id.split(":").pop()}</span>
+                <span className="muted small">{s.description}</span>
+              </label>
+            </Fragment>)}
           </div>
         </div>
       </>}

@@ -265,6 +265,10 @@ impl Host {
         self.dat_json(vec!["chat".into(), "--providers".into()]).await
     }
 
+    pub async fn chat_skills(&self) -> Result<Value, String> {
+        self.dat_json(vec!["chat".into(), "--skills".into()]).await
+    }
+
     /// Streams a chat reply's deltas to `on_event`; dat holds the tokens and API keys, the app doesn't.
     pub async fn chat(&self, request: Value, on_event: impl Fn(Value) + Send + 'static) -> Result<Value, String> {
         let (root, bin) = (self.root.clone(), self.bin.clone());

@@ -220,6 +220,9 @@ enum Cmd {
         /// List chat providers and their models instead (JSON).
         #[arg(long)]
         providers: bool,
+        /// List the skills chat offers instead (JSON).
+        #[arg(long)]
+        skills: bool,
     },
     /// MCP gateway: upstream login and status.
     Mcp {
@@ -806,9 +809,11 @@ async fn main() -> Result<()> {
                 println!("{key:<12} {state:<14} {:<22} {:<12} {}s ago", repo.unwrap_or_default(), worker.unwrap_or_else(|| "-".into()), db::now() - at);
             }
         }
-        Cmd::Chat { providers } => {
+        Cmd::Chat { providers, skills } => {
             if providers {
                 println!("{}", chat::providers(&root, &conn).await?);
+            } else if skills {
+                println!("{}", serde_json::to_string(&chat::skills(&root))?);
             } else {
                 // JSON lines: streamed deltas, then {"type": "done", ...}.
                 let mut out = chat::reply(&root, &conn, serde_json::from_reader(std::io::stdin())?, |e| {
