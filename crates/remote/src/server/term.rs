@@ -376,6 +376,25 @@ pub fn agent_line(agent: &[String], cwd: &str, credential: Option<&str>, command
     format!("exec {}", parts.join(" "))
 }
 
+/// The launcher's `--check`: whether it would start `command` in `cwd` (the folder, the
+/// credential). Asked first, so a refusal is an error where the person asked, not a terminal
+/// that ends at once with the reason gone.
+fn agent_check(agent: &[String], cwd: &str, credential: Option<&str>, command: &str) -> Result<(), String> {
+    let (bin, args) = agent.split_first().ok_or(NO_AGENT)?;
+    let mut c = Command::new(bin);
+    c.args(args).args(["--check", "--cwd", cwd]);
+    if let Some(cred) = credential {
+        c.args(["--credential", cred]);
+    }
+    let out = c.args(["--", command]).stdin(Stdio::null()).output().map_err(|e| format!("{bin}: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    let err = err.trim();
+    Err(err.strip_prefix("Error: ").unwrap_or(err).to_string())
+}
+
 /// A credential id as `dat agent-term` takes it (its .env key, lowercased with `-`).
 fn valid_credential(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -467,6 +486,7 @@ impl Terms {
                     Some(c) => {
                         let agent = self.agent.as_ref().ok_or(NO_AGENT)?;
                         let dir = cwd.to_str().ok_or("cwd is not valid UTF-8")?;
+                        agent_check(agent, dir, credential.as_deref(), c.trim())?;
                         tmux.create_raw(&cwd, Some(agent_line(agent, dir, credential.as_deref(), c.trim())), Some(title.as_deref().unwrap_or(c.trim())))?
                     }
                     None => tmux.create(&cwd, command.as_deref(), title.as_deref())?,
@@ -771,7 +791,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cwd = std::fs::canonicalize(dir.path()).unwrap();
         let out = cwd.join("argv");
-        let script = format!("printf '%s\\n' \"$@\" > {}; sleep 30", sh_quote(out.to_str().unwrap()));
+        // `--check` passes, after recording its arguments; the run records them and stays.
+        let checked = cwd.join("checked");
+        let script = format!("if [ \"$1\" = --check ]; then printf '%s\\n' \"$@\" > {}; exit 0; fi; printf '%s\\n' \"$@\" > {}; sleep 30",
+            sh_quote(checked.to_str().unwrap()), sh_quote(out.to_str().unwrap()));
         let cfg = |agent| TermConfig { socket: test_socket(), roots: TermRoots::new([cwd.clone()]), max: 4, agent };
         let terms = Terms::new(cfg(Some(vec!["sh".into(), "-c".into(), script, "launcher".into()])), &cwd.join("t"));
         let args = serde_json::json!({ "cwd": cwd, "command": " claude --resume ", "credential": "claude-dev" });
@@ -782,6 +805,7 @@ mod tests {
         }
         let argv = std::fs::read_to_string(&out).unwrap();
         assert_eq!(argv, format!("--cwd\n{}\n--credential\nclaude-dev\n--\nclaude --resume\n", cwd.display()));
+        assert_eq!(std::fs::read_to_string(&checked).unwrap(), format!("--check\n{argv}"));
         let bad = serde_json::json!({ "cwd": cwd, "command": "claude", "credential": "a;b" });
         assert_eq!(terms.call("term_new", &bad).unwrap_err(), "bad argument credential");
         let list = terms.call("term_list", &Value::Null).unwrap();
@@ -796,6 +820,21 @@ mod tests {
         let shell = none.call("term_new", &serde_json::json!({ "cwd": cwd })).unwrap();
         assert!(shell["id"].is_string());
         stop_test_server(none.tmux().unwrap());
+    }
+
+    /// A folder the launcher refuses is term_new's error, and no terminal opens.
+    #[test]
+    fn a_refused_agent_terminal_is_an_error_not_a_terminal() {
+        need_tmux!();
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let launcher = vec!["sh".into(), "-c".into(), "echo 'Error: /home holds the dat root' >&2; exit 1".into(), "x".into()];
+        let cfg = TermConfig { socket: test_socket(), roots: TermRoots::new([cwd.clone()]), max: 4, agent: Some(launcher) };
+        let terms = Terms::new(cfg, &cwd.join("t"));
+        let err = terms.call("term_new", &serde_json::json!({ "cwd": cwd, "command": "claude" })).unwrap_err();
+        assert_eq!(err, "/home holds the dat root");
+        assert_eq!(terms.call("term_list", &Value::Null).unwrap(), serde_json::json!([]));
+        stop_test_server(terms.tmux().unwrap());
     }
 
     #[test]
