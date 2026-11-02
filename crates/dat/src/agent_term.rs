@@ -38,12 +38,40 @@ pub fn is_codex_command(command: &str) -> Result<bool> {
 const PROTECTED: &[&str] = &[".ssh", ".gnupg", ".aws", ".kube", ".docker", ".claude", ".codex", ".config",
     ".local/share/keyrings", ".password-store"];
 
-/// The folder an agent terminal mounts at /work.
+/// What an agent terminal binds at /work: a whole dat worktree or a whole grant, never a folder
+/// in one. An agent already working there could swap a subfolder for a symlink between the check
+/// and docker's bind; the unit's parent is out of every agent's reach.
+#[derive(Debug, PartialEq)]
+pub enum Mount {
+    /// Its git dir (the pin beside it, which no agent mounts) is mounted too.
+    DatWorktree(PathBuf),
+    Grant(PathBuf),
+}
+
+impl Mount {
+    pub fn path(&self) -> &Path {
+        match self {
+            Mount::DatWorktree(p) | Mount::Grant(p) => p,
+        }
+    }
+}
+
+/// Where an agent terminal runs: `mount` at /work, starting in /work/<rel>.
 #[derive(Debug, PartialEq)]
 pub struct Workdir {
-    pub path: PathBuf,
-    /// The folder is a dat worktree itself (not a folder in one): its git dir may be mounted.
-    pub dat_worktree: bool,
+    pub mount: Mount,
+    /// The requested folder relative to the mount; empty when it is the mount.
+    pub rel: PathBuf,
+}
+
+impl Workdir {
+    fn new(cwd: &Path, mount: Mount) -> Result<Workdir> {
+        let m = mount.path();
+        // Docker's `-v src:dst:mode` splits on these.
+        anyhow::ensure!(!m.to_string_lossy().contains([':', ',']), "{} has `:` or `,`, which a Docker mount can't take", m.display());
+        let rel = cwd.strip_prefix(m).context("the mount covers the folder")?.to_path_buf();
+        Ok(Workdir { mount, rel })
+    }
 }
 
 /// The dat worktree `cwd` is in: `data/worktrees/<key>` or `data/worktrees/chat/<repo>`, a
@@ -65,53 +93,55 @@ fn dat_worktree_of(cwd: &Path, worktrees: &Path) -> Option<PathBuf> {
 pub fn check_cwd(cwd: &Path, root: &Path, home: Option<&Path>, grants: &[PathBuf], hint: &str) -> Result<Workdir> {
     let cwd = std::fs::canonicalize(cwd).with_context(|| format!("folder {}", cwd.display()))?;
     anyhow::ensure!(cwd.is_dir(), "{} is not a folder", cwd.display());
-    // Docker's `-v src:dst:mode` splits on these.
-    anyhow::ensure!(!cwd.to_string_lossy().contains([':', ',']), "{} has `:` or `,`, which a Docker mount can't take", cwd.display());
     let root = std::fs::canonicalize(root).with_context(|| format!("dat root {}", root.display()))?;
     anyhow::ensure!(!root.starts_with(&cwd), "{} holds the dat root and its credentials: open the agent in a repository or worktree", cwd.display());
     if cwd.starts_with(&root) {
         let wt = dat_worktree_of(&cwd, &root.join("data/worktrees")).with_context(|| format!(
             "{} is inside dat's own folder: an agent terminal opens there only in a dat worktree", cwd.display()))?;
-        return Ok(Workdir { dat_worktree: wt == cwd, path: cwd });
+        return Workdir::new(&cwd, Mount::DatWorktree(wt));
     }
     let home = home.and_then(|h| std::fs::canonicalize(h).ok());
+    let protected: Vec<PathBuf> = home.iter().flat_map(|h| PROTECTED.iter().map(move |p| h.join(p)))
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p)).collect();
+    let overlap = |a: &Path, b: &Path| a.starts_with(b) || b.starts_with(a);
     if let Some(h) = &home {
         anyhow::ensure!(!h.starts_with(&cwd), "{} is your home folder or above it: open the agent in a project folder", cwd.display());
-        for p in PROTECTED {
-            let p = h.join(p);
-            let p = std::fs::canonicalize(&p).unwrap_or(p);
-            anyhow::ensure!(!cwd.starts_with(&p) && !p.starts_with(&cwd), "{} holds or is in {}, which has credentials", cwd.display(), p.display());
-        }
     }
-    // A grant of `/`, HOME or above, or anything holding or inside the dat root grants nothing.
+    if let Some(p) = protected.iter().find(|p| overlap(&cwd, p)) {
+        bail!("{} holds or is in {}, which has credentials", cwd.display(), p.display());
+    }
+    // A grant of `/`, HOME or above, anything holding or inside the dat root, or holding a
+    // credential folder (bound whole, it would hand that over too) grants nothing.
     let usable = |g: &Path| g.parent().is_some() && !root.starts_with(g) && !g.starts_with(&root)
-        && !home.as_ref().is_some_and(|h| h.starts_with(g));
+        && !home.as_ref().is_some_and(|h| h.starts_with(g)) && !protected.iter().any(|p| overlap(g, p));
     let covering: Vec<PathBuf> = grants.iter().filter_map(|g| std::fs::canonicalize(g).ok()).filter(|g| cwd.starts_with(g)).collect();
-    if covering.iter().any(|g| usable(g)) {
-        return Ok(Workdir { path: cwd, dat_worktree: false });
+    // The outermost: no other grant holds its parent, so no agent can swap it for a symlink.
+    if let Some(g) = covering.iter().filter(|g| usable(g)).min_by_key(|g| g.components().count()) {
+        return Workdir::new(&cwd, Mount::Grant(g.clone()));
     }
     if let Some(g) = covering.first() {
-        bail!("{} is granted by {}, which is too broad (`/`, your home or above, or it holds or is in the dat root): grant the project folder", cwd.display(), g.display());
+        bail!("{} is granted by {}, which is too broad (`/`, your home or above, it holds or is in the dat root, or it holds a credential folder): grant the project folder", cwd.display(), g.display());
     }
     bail!("{} is not enabled for agent terminals{hint}", cwd.display())
 }
 
 /// `docker run` arguments of an agent terminal. Pure, so the access rules are testable.
-pub fn docker_args(name: &str, uid_gid: &str, token_var: &str, proxy_key: &str, template: &Agent, cwd: &Path,
-    git_dir: Option<&Path>, root_labels: &[String], codex: bool, command: &str) -> Vec<String> {
+pub fn docker_args(name: &str, uid_gid: &str, token_var: &str, proxy_key: &str, template: &Agent, mount: &Path,
+    rel: &Path, git_dir: Option<&Path>, root_labels: &[String], codex: bool, command: &str) -> Vec<String> {
     let mut args = runner::base_args(name, uid_gid, token_var, proxy_key);
     for a in args.iter_mut().filter(|a| *a == "dat.job") {
         *a = LABEL.into();
     }
     args.extend(root_labels.iter().cloned());
     args.extend(["-it", "-e", "TERM=xterm-256color", "-e", "COLORTERM=truecolor", "-e", "DISABLE_AUTOUPDATER=1"].map(String::from));
-    args.extend(["-v".into(), format!("{}:/work:rw", cwd.display())]);
+    args.extend(["-v".into(), format!("{}:/work:rw", mount.display())]);
     // A worktree's .git file points into its source repo: read-only at the same path, as for jobs.
     if let Some(g) = git_dir {
         args.extend(["-v".into(), format!("{}:{}:ro", g.display(), g.display())]);
     }
     let setup = if codex { CODEX_SETUP } else { CLAUDE_SETUP };
-    args.extend(["-w", "/work", "--entrypoint", "sh", &template.image, "-c", &format!("{setup}\n{command}")].map(String::from));
+    let workdir = if rel.as_os_str().is_empty() { "/work".into() } else { format!("/work/{}", rel.display()) };
+    args.extend(["-w", &workdir, "--entrypoint", "sh", &template.image, "-c", &format!("{setup}\n{command}")].map(String::from));
     args
 }
 
@@ -210,11 +240,10 @@ pub async fn run(root: &Path, conn: &rusqlite::Connection, cwd: &Path, command: 
     let name = format!("dat-term-{}", &key[..12]);
     let _cleanup = ContainerCleanup { name: name.clone(), allow, grant: None };
     let uid_gid = format!("{}:{}", runner::id("-u")?, runner::id("-g")?);
-    // Only a dat worktree's pin, which sits beside it where its agent can't write. Any other
-    // folder's `<cwd>.gitdir` may have been planted by an agent that could write its parent.
-    let git_dir = if cwd.dat_worktree { runner::worktree_git_dir(&cwd.path) } else { None };
-    let cwd = cwd.path;
-    let args = docker_args(&format!("term-{}", &key[..12]), &uid_gid, &token.0, &key, template, &cwd, git_dir.as_deref(),
+    // Only a dat worktree's pin, which sits beside it where its agent can't write. A grant's
+    // `<grant>.gitdir` may have been planted by an agent that could write its parent.
+    let git_dir = match &cwd.mount { Mount::DatWorktree(wt) => runner::worktree_git_dir(wt), Mount::Grant(_) => None };
+    let args = docker_args(&format!("term-{}", &key[..12]), &uid_gid, &token.0, &key, template, cwd.mount.path(), &cwd.rel, git_dir.as_deref(),
         &runner::root_labels(root), codex, command);
     eprintln!("dat: {} in {} (credential {}, egress via dat-proxy)", if codex { "codex" } else { "claude" }, template.image, cred.id);
     let mut child = tokio::process::Command::new("docker").args(&args).env(&token.0, &token.1).kill_on_drop(true).spawn()
@@ -250,11 +279,11 @@ mod tests {
     #[test]
     fn args_are_a_job_container_with_the_folder() {
         let a = docker_args("term-x", "1000:1000", "CLAUDE_CODE_OAUTH_TOKEN", "k1", &template(), Path::new("/w/t"),
-            Some(Path::new("/src/.git")), &["--label".into(), "dat.root=/r".into()], false, "claude --resume");
+            Path::new("src"), Some(Path::new("/src/.git")), &["--label".into(), "dat.root=/r".into()], false, "claude --resume");
         let s = a.join(" ");
         for want in ["--read-only", "--cap-drop ALL", "no-new-privileges", "--network dat-agents", "-e CLAUDE_CODE_OAUTH_TOKEN ",
             "HTTPS_PROXY=http://k1:x@dat-proxy:3128", "--label dat.term", "--label dat.root=/r", "-it",
-            "-v /w/t:/work:rw", "-v /src/.git:/src/.git:ro", "-w /work --entrypoint sh dat/agent-base -c"] {
+            "-v /w/t:/work:rw", "-v /src/.git:/src/.git:ro", "-w /work/src --entrypoint sh dat/agent-base -c"] {
             assert!(s.contains(want), "{want} missing in {s}");
         }
         assert!(!a.iter().any(|x| x == "dat.job"), "recovery would remove it: {s}");
@@ -267,8 +296,9 @@ mod tests {
 
     #[test]
     fn codex_script_writes_its_login() {
-        let a = docker_args("t", "1:1", "CODEX_AUTH_JSON", "k", &template(), Path::new("/w"), None, &[], true, "codex");
+        let a = docker_args("t", "1:1", "CODEX_AUTH_JSON", "k", &template(), Path::new("/w"), Path::new(""), None, &[], true, "codex");
         assert!(a.last().unwrap().starts_with(CODEX_SETUP) && a.last().unwrap().ends_with("\ncodex"));
+        assert!(a.join(" ").contains("-w /work --entrypoint"));
         assert!(!a.join(" ").contains(":ro"));
     }
 
@@ -302,8 +332,9 @@ mod tests {
     fn a_granted_folder_and_its_subfolders_open_but_not_its_namesakes() {
         let l = layout();
         let aym = check(&l, "p/aym", &["p/aym"]).unwrap();
-        assert_eq!(aym, Workdir { path: l.home.join("p/aym"), dat_worktree: false });
-        assert_eq!(check(&l, "p/aym/src/../src", &["p/aym"]).unwrap().path, l.home.join("p/aym/src"));
+        assert_eq!(aym, Workdir { mount: Mount::Grant(l.home.join("p/aym")), rel: PathBuf::new() });
+        let src = check(&l, "p/aym/src/../src", &["p/aym"]).unwrap();
+        assert_eq!(src, Workdir { mount: Mount::Grant(l.home.join("p/aym")), rel: "src".into() });
         // A prefix of the name is not the folder.
         assert!(err(&l, "p/aym-other", &["p/aym"]).ends_with("is not enabled for agent terminals: grant it"));
         assert!(err(&l, "p/aym", &[]).contains("not enabled"));
@@ -312,16 +343,38 @@ mod tests {
     #[test]
     fn inside_the_dat_root_only_a_single_worktree_opens() {
         let l = layout();
-        let wt = check(&l, "dat/data/worktrees/ABC-1", &[]).unwrap();
-        assert!(wt.dat_worktree);
-        assert!(check(&l, "dat/data/worktrees/chat/aym", &[]).unwrap().dat_worktree);
-        // A folder in a worktree opens, but its git dir is not the worktree's to mount.
-        assert!(!check(&l, "dat/data/worktrees/ABC-1/src", &[]).unwrap().dat_worktree);
+        let abc = l.root.join("data/worktrees/ABC-1");
+        assert_eq!(check(&l, "dat/data/worktrees/ABC-1", &[]).unwrap(), Workdir { mount: Mount::DatWorktree(abc), rel: PathBuf::new() });
+        let chat = check(&l, "dat/data/worktrees/chat/aym", &[]).unwrap();
+        assert_eq!(chat.mount, Mount::DatWorktree(l.root.join("data/worktrees/chat/aym")));
         // The collections hold every job's files and the pins host git trusts; dat's clones and
         // a folder without a .git aren't worktrees. A grant changes none of that.
         for cwd in ["dat/data/worktrees", "dat/data/worktrees/chat", "dat/data/worktrees/junk", "dat/data/repos/gitlab/r2b2/aym.git", "dat/data"] {
             assert!(err(&l, cwd, &["dat/data", "dat/data/repos/gitlab/r2b2/aym.git"]).contains("inside dat's own folder"), "{cwd}");
         }
+    }
+
+    #[test]
+    fn a_folder_opens_in_the_whole_unit_that_covers_it() {
+        let l = layout();
+        // A subfolder could be swapped for a symlink by an agent working in the grant between
+        // the check and docker's bind: the worktree is bound and the agent starts in its folder.
+        let src = check(&l, "dat/data/worktrees/ABC-1/src", &[]).unwrap();
+        assert_eq!(src, Workdir { mount: Mount::DatWorktree(l.root.join("data/worktrees/ABC-1")), rel: "src".into() });
+        // Nested grants: the outermost, whose parent no agent can write.
+        let src = check(&l, "p/aym/src", &["p/aym/src", "p/aym", "p/aym-other"]).unwrap();
+        assert_eq!(src, Workdir { mount: Mount::Grant(l.home.join("p/aym")), rel: "src".into() });
+        // Granted through a symlink: the real folder is bound.
+        std::os::unix::fs::symlink(l.home.join("p/aym"), l.home.join("aym-link")).unwrap();
+        assert_eq!(check(&l, "p/aym/src", &["aym-link"]).unwrap().mount, Mount::Grant(l.home.join("p/aym")));
+        // A grant that holds a credential folder (~/.ssh moved in, symlinked back) is bound whole,
+        // so it grants nothing; an inner one still does.
+        std::fs::create_dir_all(l.home.join("p/keys/ssh")).unwrap();
+        std::fs::create_dir_all(l.home.join("p/keys/proj")).unwrap();
+        std::fs::remove_dir(l.home.join(".ssh")).unwrap();
+        std::os::unix::fs::symlink(l.home.join("p/keys/ssh"), l.home.join(".ssh")).unwrap();
+        assert!(err(&l, "p/keys/proj", &["p/keys"]).contains("too broad"));
+        assert_eq!(check(&l, "p/keys/proj", &["p/keys", "p/keys/proj"]).unwrap().mount, Mount::Grant(l.home.join("p/keys/proj")));
     }
 
     #[test]
