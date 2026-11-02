@@ -297,9 +297,7 @@ pub async fn run(root: &Path, conn: &rusqlite::Connection, cwd: &Path, command: 
     let name = format!("dat-term-{}", &key[..12]);
     let _cleanup = ContainerCleanup { name: name.clone(), allow, grant: None };
     let uid_gid = format!("{}:{}", runner::id("-u")?, runner::id("-g")?);
-    // Only a dat worktree's pin, which sits beside it where its agent can't write. A grant's
-    // `<grant>.gitdir` may have been planted by an agent that could write its parent.
-    let git_dir = match &cwd.mount { Mount::DatWorktree(wt) => runner::worktree_git_dir(wt), Mount::Grant(_) => None };
+    let git_dir = git_dir(&cwd.mount);
     let args = docker_args(&format!("term-{}", &key[..12]), &uid_gid, &token.0, &key, template, &cwd, git_dir.as_deref(),
         &runner::root_labels(root), codex, command);
     eprintln!("dat: {} in {} (credential {}, egress via dat-proxy)", if codex { "codex" } else { "claude" }, template.image, cred.id);
@@ -312,6 +310,16 @@ pub async fn run(root: &Path, conn: &rusqlite::Connection, cwd: &Path, command: 
         // `_cleanup` removes the container: without its client it would run on.
         _ = hup.recv() => Ok(129),
         _ = term.recv() => Ok(143),
+    }
+}
+
+/// The git dir mounted beside `mount`: only a dat worktree's, from its pin, which sits beside it
+/// where its agent can't write. A grant's `<grant>.gitdir` may have been planted by an agent
+/// that could write its parent.
+fn git_dir(mount: &Mount) -> Option<PathBuf> {
+    match mount {
+        Mount::DatWorktree(wt) => runner::worktree_git_dir(wt),
+        Mount::Grant(_) => None,
     }
 }
 
@@ -436,6 +444,19 @@ mod tests {
         for cwd in ["dat/data/worktrees", "dat/data/worktrees/chat", "dat/data/worktrees/junk", "dat/data/repos/gitlab/r2b2/aym.git", "dat/data"] {
             assert!(err(&l, cwd, &["dat/data", "dat/data/repos/gitlab/r2b2/aym.git"]).contains("inside dat's own folder"), "{cwd}");
         }
+    }
+
+    #[test]
+    fn the_git_dir_is_mounted_for_a_dat_worktree_never_for_a_grant() {
+        let l = layout();
+        let pin = |dir: &Path, to: &str| std::fs::write(crate::git::pin_path(dir), to).unwrap();
+        pin(&l.root.join("data/worktrees/ABC-1"), "/src/aym/.git/worktrees/ABC-1");
+        for cwd in ["dat/data/worktrees/ABC-1", "dat/data/worktrees/ABC-1/src"] {
+            assert_eq!(git_dir(&check(&l, cwd, &[]).unwrap().mount), Some(PathBuf::from("/src/aym/.git")), "{cwd}");
+        }
+        // Planted beside a grant by an agent that could write its parent.
+        pin(&l.home.join("p/aym"), "/etc/x/worktrees/aym");
+        assert_eq!(git_dir(&check(&l, "p/aym/src", &["p/aym"]).unwrap().mount), None);
     }
 
     #[test]
