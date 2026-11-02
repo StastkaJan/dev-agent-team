@@ -636,21 +636,30 @@ impl Repo {
             Some(format!("!{} --root {} git-credential --provider {} --host {}",
                 quote(&std::env::current_exe()?.to_string_lossy()), quote(&root.to_string_lossy()), quote(&self.vcs), quote(&host)))
         } else { None };
-        let remote = if helper.is_some() { format!("https://{host}/{}.git", self.remote(name)) }
-            else { format!("git@{host}:{}.git", self.remote(name)) };
         let parent = source.parent().context("repository directory")?;
         std::fs::create_dir_all(parent)?;
         let staging = tempfile::tempdir_in(parent)?;
-        let checkout = staging.path().join("repository");
-        let mut command = tokio::process::Command::new("git");
-        command.args(["-c", "core.hooksPath=/dev/null"]);
-        if let Some(helper) = &helper {
-            command.args(["-c", "credential.helper=", "-c", &format!("credential.helper={helper}")]);
+        let mut failures = Vec::new();
+        let mut cloned = None;
+        for (i, (remote, helper)) in clone_attempts(&host, &self.remote(name), helper).into_iter().enumerate() {
+            let checkout = staging.path().join(format!("repository-{i}"));
+            let mut command = tokio::process::Command::new("git");
+            command.args(["-c", "core.hooksPath=/dev/null"]);
+            if let Some(helper) = &helper {
+                command.args(["-c", "credential.helper=", "-c", &format!("credential.helper={helper}")]);
+            }
+            command.args(["clone", "--bare", "--"]).arg(&remote).arg(&checkout)
+                .env("GIT_TERMINAL_PROMPT", "0").env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes -oConnectTimeout=15").kill_on_drop(true);
+            match tokio::time::timeout(std::time::Duration::from_secs(120), command.output()).await {
+                Ok(Ok(output)) if output.status.success() => { cloned = Some((checkout, helper)); break; }
+                Ok(Ok(output)) => failures.push(format!("{remote}: {}", clone_error(&output.stderr))),
+                Ok(Err(error)) => failures.push(format!("{remote}: {error}")),
+                Err(_) => failures.push(format!("{remote}: timed out")),
+            }
         }
-        command.args(["clone", "--bare", "--"]).arg(&remote).arg(&checkout)
-            .env("GIT_TERMINAL_PROMPT", "0").env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes").kill_on_drop(true);
-        let output = tokio::time::timeout(std::time::Duration::from_secs(120), command.output()).await.context("repository clone timed out")??;
-        anyhow::ensure!(output.status.success(), "could not clone {remote}; check your Git/SSH authentication");
+        let Some((checkout, helper)) = cloned else {
+            anyhow::bail!("could not clone the repository; check your Git/SSH authentication\n{}", failures.join("\n"));
+        };
         if let Some(helper) = helper {
             let configured = std::process::Command::new("git").arg("-C").arg(&checkout).args(["config", "--local", "--replace-all", "credential.helper", ""]).output()?;
             anyhow::ensure!(configured.status.success(), "could not configure managed repository authentication");
@@ -860,9 +869,43 @@ pub(crate) fn test_bundle(root: &Path, local: &str, repos: &str) {
     std::fs::write(root.join("config/local/t/profile.yaml"), local).unwrap();
 }
 
+/// Remotes a first clone tries, in order: SSH with the user's keys, then HTTPS with the
+/// managed token's credential helper when there is one. An API token may lack Git scopes, and
+/// SSH needs nothing from dat.
+fn clone_attempts(host: &str, path: &str, helper: Option<String>) -> Vec<(String, Option<String>)> {
+    let mut attempts = vec![(format!("git@{host}:{path}.git"), None)];
+    if let Some(helper) = helper { attempts.push((format!("https://{host}/{path}.git"), Some(helper))); }
+    attempts
+}
+
+/// Git's own reason for a failed clone: its `fatal:`/`error:` lines, else its last line.
+fn clone_error(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let reasons: Vec<&str> = lines.iter().copied().filter(|l| l.starts_with("fatal:") || l.starts_with("error:")).collect();
+    if !reasons.is_empty() { reasons.join(" ") } else { lines.last().copied().unwrap_or("git failed").to_string() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clone_tries_ssh_before_the_managed_token() {
+        assert_eq!(clone_attempts("gitlab.example", "g/r", None), [("git@gitlab.example:g/r.git".to_string(), None)]);
+        assert_eq!(clone_attempts("gitlab.example", "g/r", Some("!h".into())), [
+            ("git@gitlab.example:g/r.git".to_string(), None),
+            ("https://gitlab.example/g/r.git".to_string(), Some("!h".to_string())),
+        ]);
+    }
+
+    #[test]
+    fn clone_error_keeps_gits_reason() {
+        assert_eq!(clone_error(b"Cloning into bare repository 'x'...\nfatal: Authentication failed for 'https://h/r.git/'\n"),
+            "fatal: Authentication failed for 'https://h/r.git/'");
+        assert_eq!(clone_error(b"Cloning...\nPermission denied (publickey).\n"), "Permission denied (publickey).");
+        assert_eq!(clone_error(b""), "git failed");
+    }
 
     #[test]
     fn home_is_first_and_the_passwd_home_follows_when_it_differs() {
