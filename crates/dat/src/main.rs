@@ -825,7 +825,11 @@ async fn main() -> Result<()> {
         Cmd::AgentTerm { list: true, .. } => println!("{}", agent_term::list(&root, &conn)?),
         Cmd::AgentTerm { cwd, credential, command, check: true, .. } => {
             let cwd = cwd.context("--cwd is required")?;
-            agent_term::check(&root, &conn, &cwd, &command.join(" "), credential.as_deref())?;
+            // One line, not anyhow's "Caused by" block: `dat remote serve` shows it as the error.
+            if let Err(e) = agent_term::check(&root, &conn, &cwd, &command.join(" "), credential.as_deref()) {
+                eprintln!("Error: {e:#}");
+                std::process::exit(1);
+            }
         }
         Cmd::AgentTerm { cwd, credential, command, .. } => {
             let cwd = cwd.context("--cwd is required")?;

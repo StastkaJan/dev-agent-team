@@ -8,7 +8,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CONF: &str = "set -g status off\nset -g prefix None\nunbind-key -a\nset -g history-limit 20000\nset -g window-size latest\nset -g mouse on\n";
 const UNKNOWN: &str = "unknown terminal";
@@ -380,17 +380,43 @@ pub fn agent_line(agent: &[String], cwd: &str, credential: Option<&str>, command
 /// credential). Asked first, so a refusal is an error where the person asked, not a terminal
 /// that ends at once with the reason gone.
 fn agent_check(agent: &[String], cwd: &str, credential: Option<&str>, command: &str) -> Result<(), String> {
+    agent_check_within(agent, cwd, credential, command, CHECK_TIMEOUT)
+}
+
+/// How long the `--check` may take: every term_new waits for it (it runs under `creating`).
+const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn agent_check_within(agent: &[String], cwd: &str, credential: Option<&str>, command: &str, timeout: Duration) -> Result<(), String> {
     let (bin, args) = agent.split_first().ok_or(NO_AGENT)?;
     let mut c = Command::new(bin);
     c.args(args).args(["--check", "--cwd", cwd]);
     if let Some(cred) = credential {
         c.args(["--credential", cred]);
     }
-    let out = c.args(["--", command]).stdin(Stdio::null()).output().map_err(|e| format!("{bin}: {e}"))?;
-    if out.status.success() {
+    let mut child = c.args(["--", command]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()
+        .map_err(|e| format!("{bin}: {e}"))?;
+    let mut stderr = child.stderr.take().expect("piped");
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = std::io::Read::read_to_string(&mut stderr, &mut s);
+        s
+    });
+    let end = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait().map_err(|e| format!("{bin}: {e}"))? {
+            Some(st) => break st,
+            None if Instant::now() >= end => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("dat gave no answer in {timeout:?} on whether the agent terminal may open (is its database busy?)"));
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    if status.success() {
         return Ok(());
     }
-    let err = String::from_utf8_lossy(&out.stderr);
+    let err = reader.join().unwrap_or_default();
     let err = err.trim();
     Err(err.strip_prefix("Error: ").unwrap_or(err).to_string())
 }
@@ -835,6 +861,15 @@ mod tests {
         assert_eq!(err, "/home holds the dat root");
         assert_eq!(terms.call("term_list", &Value::Null).unwrap(), serde_json::json!([]));
         stop_test_server(terms.tmux().unwrap());
+    }
+
+    #[test]
+    fn a_check_that_hangs_is_killed_and_an_error() {
+        let launcher = vec!["sh".into(), "-c".into(), "exec sleep 30".into(), "x".into()];
+        let start = Instant::now();
+        let err = agent_check_within(&launcher, "/", None, "claude", Duration::from_millis(300)).unwrap_err();
+        assert!(err.starts_with("dat gave no answer in 300ms"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
