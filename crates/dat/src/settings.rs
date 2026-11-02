@@ -340,7 +340,7 @@ pub fn workers_save(root: &Path, conn: &Connection, input: Value) -> Result<Valu
         ensure!(unfinished == 0, "worker {n} has {unfinished} unfinished run(s): let them finish before removing it or changing its root");
         let pending: u64 = conn.query_row("SELECT COUNT(*) FROM cleanup WHERE host = ?1 OR op_worker = ?1", [&n], |r| r.get(0))?;
         if pending > 0 && !want.contains_key(&n) && save.drop_cleanup.contains(&n) {
-            drops.push((n, pending));
+            drops.push(n);
             continue;
         }
         ensure!(pending == 0, "worker {n} has {pending} pending cleanup(s) of finished reviews: keep `dat serve` running until the worker answers, \
@@ -359,9 +359,14 @@ pub fn workers_save(root: &Path, conn: &Connection, input: Value) -> Result<Valu
     std::fs::create_dir_all(path.parent().context("profile directory")?)?;
     atomic_write(&path, new.as_bytes(), false)?;
     // Once the worker is gone, under the settings lock: nothing can place a run on it now.
-    for (n, count) in drops {
-        conn.execute("DELETE FROM cleanup WHERE host = ?1 OR op_worker = ?1", [&n])?;
-        crate::db::event(conn, None, None, "cleanup_dropped", &json!({"worker": n, "count": count}))?;
+    // Rows of a checkout on another machine stay; only their op, which ran on this worker, is
+    // forgotten with it.
+    for n in drops {
+        let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        let ops = tx.execute("UPDATE cleanup SET op = NULL, op_worker = NULL WHERE op_worker = ?1 AND host != ?1", [&n])?;
+        let count = tx.execute("DELETE FROM cleanup WHERE host = ?1", [&n])?;
+        crate::db::event(&tx, None, None, "cleanup_dropped", &json!({"worker": n, "count": count, "ops_forgotten": ops}))?;
+        tx.commit()?;
         eprintln!("dropped {count} pending cleanup(s) of finished reviews on worker {n}: their checkouts stay on it");
     }
     workers_read(root)
@@ -1389,14 +1394,18 @@ mod tests {
         assert!(e.contains("dat worker rm desk --drop-cleanup"), "the way out is named: {e}");
         // A worker gone for good: removing it drops its cleanups, on request only, and says so.
         conn.execute("INSERT INTO cleanup (key, gen, host, root, created_at) VALUES ('R-2', 1, 'lab', '~/w', 0)", []).unwrap();
+        // A checkout on lab whose op ran on desk: only the op is gone with desk.
+        conn.execute("INSERT INTO cleanup (key, gen, host, root, op, op_worker, created_at) VALUES ('R-3', 1, 'lab', '~/w', 'op9', 'desk', 0)", []).unwrap();
         let e = crate::worker::cli::rm(tmp.path(), &conn, "desk", false).unwrap_err().to_string();
         assert!(e.contains("--drop-cleanup"), "{e}");
         crate::worker::cli::rm(tmp.path(), &conn, "desk", true).unwrap();
         assert!(!profile::load(tmp.path(), "t").unwrap().workers.contains_key("desk"));
-        let left: Vec<String> = conn.prepare("SELECT key FROM cleanup").unwrap().query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
-        assert_eq!(left, ["R-2"], "only desk's rows go");
+        let left: Vec<(String, String, Option<String>, Option<String>)> = conn.prepare("SELECT key, host, op, op_worker FROM cleanup ORDER BY key").unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(|r| r.unwrap()).collect();
+        assert_eq!(left, [("R-2".into(), "lab".into(), None, None), ("R-3".into(), "lab".into(), None, None)],
+            "only desk's checkouts go; another machine's checkout stays, without desk's op");
         let ev: String = conn.query_row("SELECT json FROM events WHERE kind = 'cleanup_dropped'", [], |r| r.get(0)).unwrap();
-        assert_eq!(serde_json::from_str::<Value>(&ev).unwrap(), json!({"worker": "desk", "count": 1}));
+        assert_eq!(serde_json::from_str::<Value>(&ev).unwrap(), json!({"worker": "desk", "count": 1, "ops_forgotten": 1}));
     }
 
     #[test]
