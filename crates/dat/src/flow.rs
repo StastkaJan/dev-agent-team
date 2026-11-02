@@ -497,6 +497,12 @@ impl App {
         if let Ok(repo) = self.repo(ctx) {
             agent.workspace.readonly = agent.workspace.readonly.iter().map(|p| repo.expand(p)).collect();
             agent.workspace.writable = agent.workspace.writable.iter().map(|p| repo.expand(p)).collect();
+            if !finalize {
+                for e in &repo.mcp {
+                    let (s, t) = e.split_once(':').with_context(|| format!("repo mcp entry {e:?} must be server:tool"))?;
+                    agent.mcp.push((s.into(), t.into()));
+                }
+            }
         }
         let exec = self.executor(ctx)?;
         let remote = exec.worker().is_some();

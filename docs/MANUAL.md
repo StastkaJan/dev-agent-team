@@ -776,6 +776,9 @@ log_checker:
   mcp_max_calls: 30                    # default 30
 ```
 
+Or **per repository** in `repos.yaml` (`mcp: ["AYM:*"]`): every agent of a run on that repo
+gets those tools, workflow packages included.
+
 **OAuth servers**: `dat mcp login <server>` lists the origins it will contact
 (confirm, or pass `--yes-origins a,b`), opens your browser and catches the login
 on a local 127.0.0.1 callback. Settings → MCP servers has a **Log in** button.

@@ -571,6 +571,9 @@ pub struct Repo {
     /// Gates run in a Sysbox box (stack.rs) instead of `image`.
     #[serde(default)]
     pub stack: Option<Stack>,
+    /// `server:tool` (or `server:*`) entries from mcp.yaml every agent of a run on this repo gets.
+    #[serde(default)]
+    pub mcp: Vec<String>,
 }
 
 impl Repo {
