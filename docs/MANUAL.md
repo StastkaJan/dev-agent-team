@@ -575,6 +575,30 @@ there. Each row has these actions:
 
 The run detail shows each run's machine: this laptop, or a worker.
 
+### Choosing the machine
+
+Every Flow run records the machine it runs on: `local` (this laptop) or a worker. Without
+`--on`, the run goes where `run_on` says. Set it in `config/local/<profile>/profile.yaml`
+for all repositories, or per repository in `config/local/<profile>/repos.yaml`:
+
+```yaml
+# profile.yaml
+run_on: desk-pc
+
+# repos.yaml
+calc:
+  run_on: local
+```
+
+The repository's `run_on` wins over the profile's, and the profile's over `local`. The team
+files refuse `run_on`: where a run goes is your choice only. A run with no repository yet
+uses the profile's `run_on` until its repository is known.
+
+Say it per run with `--on <local|worker>` on `dat start`, `dat start-chat` and `dat review`.
+`dat hosts [--json] [--repo <name>] [--review]` lists the machines (this one first) and
+which one is the default. PR reviews stay on this machine for now: `dat review --on desk-pc`
+is refused, and a review whose default is a worker runs here.
+
 ### Commands
 
 | Command | What it does |

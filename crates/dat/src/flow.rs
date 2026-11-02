@@ -302,6 +302,16 @@ pub fn start_run(root: &Path, profile_name: &str, c: &Connection, choice: &HostC
     Ok(key)
 }
 
+/// `dat hosts --json`: where a run can go (this machine first, then the workers by name) and
+/// where a `Default` run goes for `repo`.
+pub fn hosts_json(profile: &profile::Profile, repo: Option<&str>, review: bool) -> Value {
+    let (host, reason) = crate::host::default_for(profile, repo, review);
+    let mut hosts = vec![json!({"name": crate::host::LOCAL, "drain": false, "reviews": true})];
+    hosts.extend(profile.workers.iter().map(|(name, w)|
+        json!({"name": name, "drain": w.drain, "reviews": crate::host::REVIEWS_ON_WORKERS})));
+    json!({"default": {"host": host.name(), "reason": reason}, "hosts": hosts})
+}
+
 /// Rejects an unknown `--on` target before the run is enqueued.
 pub fn check_worker(profile: &profile::Profile, worker: &str) -> Result<()> {
     let w = profile.workers.get(worker).with_context(||
@@ -2363,6 +2373,20 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn hosts_lists_this_machine_first_with_the_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(),
+            "workers:\n  desk: {ssh: mrc@desk.lan, root: ~/w, drain: true}\n  lab: {ssh: mrc@lab.lan, root: ~/w}\nrun_on: lab\n", "calc: {vcs: local}\n");
+        let p = profile::load(tmp.path(), "t").unwrap();
+        assert_eq!(hosts_json(&p, None, false), json!({
+            "default": {"host": "lab", "reason": "profile default"},
+            "hosts": [{"name": "local", "drain": false, "reviews": true},
+                      {"name": "desk", "drain": true, "reviews": false},
+                      {"name": "lab", "drain": false, "reviews": false}]}));
+        assert_eq!(hosts_json(&p, Some("calc"), true)["default"], json!({"host": "local", "reason": "reviews stay local"}));
+    }
 
     fn test_app(root: &std::path::Path, profile: profile::Profile, conn: Connection) -> App {
         App {

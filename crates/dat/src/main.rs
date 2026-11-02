@@ -110,6 +110,18 @@ enum Cmd {
     },
     /// Issues and their states.
     Status,
+    /// Where runs can go: this machine and the workers, and which one is the default.
+    Hosts {
+        /// Print JSON: `{"default": {host, reason}, "hosts": [{name, drain, reviews}]}`.
+        #[arg(long)]
+        json: bool,
+        /// The default for this repo (its `run_on`, else the profile's).
+        #[arg(long)]
+        repo: Option<String>,
+        /// The default for a PR review (reviews stay on this machine for now).
+        #[arg(long)]
+        review: bool,
+    },
     /// My tickets in the tracker (profile `backlog_jql`), with their team state.
     Tickets {
         #[arg(long)]
@@ -127,7 +139,8 @@ enum Cmd {
         /// Extra guidance passed to every agent of this run.
         #[arg(long)]
         instructions: Option<String>,
-        /// Run on this LAN worker (an entry of `workers:` in config/local/<profile>/profile.yaml).
+        /// Run on this machine (`local`) or a LAN worker (`workers:` in config/local/<profile>/profile.yaml).
+        /// Without it, the repo's or profile's `run_on` applies.
         #[arg(long)]
         on: Option<String>,
     },
@@ -142,6 +155,10 @@ enum Cmd {
         subagents: bool,
         #[arg(long)]
         instructions: Option<String>,
+        /// Run on this machine (`local`) or a LAN worker (`workers:` in config/local/<profile>/profile.yaml).
+        /// Without it, the repo's or profile's `run_on` applies.
+        #[arg(long)]
+        on: Option<String>,
     },
     /// Stop a ticket or PR review run (the runner cancels its current step).
     Stop { key: String },
@@ -185,6 +202,10 @@ enum Cmd {
         /// Extra guidance passed to every agent of this run.
         #[arg(long)]
         instructions: Option<String>,
+        /// Run on this machine (`local`) or a LAN worker (`workers:` in config/local/<profile>/profile.yaml).
+        /// Without it, the repo's or profile's `run_on` applies.
+        #[arg(long)]
+        on: Option<String>,
     },
     /// Stream a chat reply as JSON lines; request JSON on stdin ({provider, model, system, thinking, messages}).
     Chat {
@@ -683,10 +704,9 @@ async fn main() -> Result<()> {
                 flow::enqueue_with_package(c, &issue, "manual", Some(selection), instructions, &choice)?;
                 Ok(issue.key.clone())
             })?;
-            let place = on.map(|w| format!(" on {w}")).unwrap_or_default();
-            println!("{key} handed to the team{place}; `dat serve` picks it up within seconds");
+            println!("{key} handed to the team{}; `dat serve` picks it up within seconds", placement(&choice));
         }
-        Cmd::StartChat { summary, package, subagents, instructions } => {
+        Cmd::StartChat { summary, package, subagents, instructions, on } => {
             let selection = packages::select(&root, &package, packages::Capability::Ticket, subagents)?;
             let profile = profile::load(&root, &profile::active_name(&root))?;
             anyhow::ensure!(profile.features().coding, "coding app package is disabled for this profile");
@@ -699,7 +719,7 @@ async fn main() -> Result<()> {
                 labels: vec![], comments: vec![], url: String::new(), status: String::new(), priority: String::new(),
                 priority_rank: None, created: String::new(), updated: String::new(), due: String::new(),
             };
-            let choice = host::HostChoice::Default;
+            let choice = host::HostChoice::from_on(on.as_deref());
             let instructions = instructions.filter(|s| !s.trim().is_empty());
             flow::start_run(&root, &profile.name, &conn, &choice, |c| {
                 flow::enqueue_with_package(c, &issue, "chat", Some(selection), instructions, &choice)?;
@@ -712,27 +732,49 @@ async fn main() -> Result<()> {
             anyhow::ensure!(profile.features().reviews, "reviews app package is disabled for this profile");
             println!("{}", review::list_requests(&root, &profile, &conn).await);
         }
-        Cmd::Review { repo, id, package, subagents, codex, no_claude, instructions } => {
+        Cmd::Review { repo, id, package, subagents, codex, no_claude, instructions, on } => {
             let selection = packages::select_review(&root, &package, subagents, !no_claude, codex)?;
             let profile = profile::load(&root, &profile::active_name(&root))?;
             anyhow::ensure!(profile.features().reviews, "reviews app package is disabled for this profile");
             let r = profile.repos.get(&repo).with_context(|| format!("repo {repo} not in profile"))?;
             let info = vcs::Vcs::for_repo(&root, r)?.pr_info(r, &repo, id).await?;
-            let choice = host::HostChoice::Default;
+            let choice = host::HostChoice::from_on(on.as_deref());
+            // reviews first: `--on <worker>` says "reviews stay local", not "unknown worker"
+            if let host::HostChoice::Explicit(h) = &choice {
+                host::check_review_host(h)?;
+            }
             let instructions = instructions.filter(|s| !s.trim().is_empty());
             let key = flow::start_run(&root, &profile.name, &conn, &choice, |c| {
                 review::enqueue_review_with_package(c, &repo, &info, "manual", Some(selection), instructions, &choice)
             })?;
-            println!("{key} handed to the team for review; `dat serve` picks it up within seconds");
+            println!("{key} handed to the team for review{}; `dat serve` picks it up within seconds", placement(&choice));
+        }
+        Cmd::Hosts { json, repo, review } => {
+            let profile = profile::load(&root, &profile::active_name(&root))?;
+            let v = flow::hosts_json(&profile, repo.as_deref(), review);
+            if json {
+                println!("{v}");
+            } else {
+                let default = v["default"]["host"].as_str().unwrap_or_default();
+                for h in v["hosts"].as_array().into_iter().flatten() {
+                    let name = h["name"].as_str().unwrap_or_default();
+                    let default = if name == default { " (default)" } else { "" };
+                    let drain = if h["drain"].as_bool() == Some(true) { " (draining)" } else { "" };
+                    println!("{name}{default}{drain}");
+                }
+            }
         }
         Cmd::Status => {
-            let mut s = conn.prepare("SELECT key, state, repo, updated_at, json_extract(ctx, '$.worker') FROM issues ORDER BY created_at")?;
+            let mut s = conn.prepare("SELECT key, state, repo, updated_at, \
+                COALESCE(json_extract(ctx, '$.worker'), \
+                    CASE WHEN json_type(ctx, '$.host') IS NULL OR json_type(ctx, '$.host') = 'null' THEN '-' ELSE 'local' END) \
+                FROM issues ORDER BY created_at")?;
             let rows = s.query_map([], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, i64>(3)?, r.get::<_, Option<String>>(4)?))
             })?;
             for r in rows {
                 let (key, state, repo, at, worker) = r?;
-                println!("{key:<12} {state:<14} {:<22} {:<12} {}s ago", repo.unwrap_or_default(), worker.unwrap_or_else(|| "local".into()), db::now() - at);
+                println!("{key:<12} {state:<14} {:<22} {:<12} {}s ago", repo.unwrap_or_default(), worker.unwrap_or_else(|| "-".into()), db::now() - at);
             }
         }
         Cmd::Chat { providers } => {
@@ -993,9 +1035,31 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// What `--on` did, for the line printed after a start.
+fn placement(choice: &host::HostChoice) -> String {
+    match choice {
+        host::HostChoice::Default => String::new(),
+        host::HostChoice::Explicit(host::Host::Local) => " on this machine".into(),
+        host::HostChoice::Explicit(host::Host::Worker(w)) => format!(" on {w}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_start_takes_on() {
+        for argv in [
+            &["dat", "start", "T-1", "--on", "desk"][..],
+            &["dat", "start-chat", "--summary", "s", "--on", "local"],
+            &["dat", "review", "calc", "7", "--on", "desk"],
+        ] {
+            Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+        }
+        let cli = Cli::try_parse_from(["dat", "hosts", "--json", "--repo", "calc", "--review"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Hosts { json: true, repo: Some(ref r), review: true } if r == "calc"));
+    }
 
     #[test]
     fn mcp_login_origins_only_flag() {
