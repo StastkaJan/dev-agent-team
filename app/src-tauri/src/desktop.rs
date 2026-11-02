@@ -77,6 +77,22 @@ fn open_config(app: AppHandle) -> Result<String, String> {
     Ok(file.display().to_string())
 }
 
+/// Source checkout: `scripts/update.sh` in its own session (it restarts this app), in a login
+/// shell so cargo and pnpm are on PATH; output in data/update.log.
+#[tauri::command]
+fn update_dat() -> Result<String, String> {
+    let root = &host().root;
+    if !root.join(".git").exists() || !root.join("scripts/update.sh").is_file() {
+        return Err("Only a source checkout updates itself; install the new release package instead.".into());
+    }
+    let path = root.join("data/update.log");
+    let log = std::fs::File::create(&path).map_err(|e| e.to_string())?;
+    std::process::Command::new("setsid").args(["bash", "-lc", "exec scripts/update.sh"]).current_dir(root)
+        .stdin(std::process::Stdio::null()).stdout(log.try_clone().map_err(|e| e.to_string())?).stderr(log)
+        .spawn().map_err(|e| e.to_string())?;
+    Ok(path.display().to_string())
+}
+
 /// Live usage via `dat creds --refresh` (one tiny Haiku call per credential).
 #[tauri::command]
 async fn refresh_creds() -> Result<(), String> { host().refresh_creds().await }
@@ -193,7 +209,7 @@ pub fn run() {
         .invoke_handler(commands::shared_handler![
             refresh_creds, mcp_status, mcp_login_origins, mcp_login, mcp_add, mcp_tools, mcp_allow, open_url, tickets, start_ticket, start_chat, ticket, log_ui_error,
             chat, chat_stop, chat_providers, settings, settings_action, worker_status, worker_check,
-            worker_setup, open_config, usage, usage_actions, usage_series, quota_series,
+            worker_setup, open_config, update_dat, usage, usage_actions, usage_series, quota_series,
             terms::term_roots, terms::term_list, terms::term_creds, terms::term_new, terms::term_kill, terms::term_attach,
             terms::term_input, terms::term_input_bytes, terms::term_resize, terms::term_detach,
             terms::term_reset, remote_devices, remote_pair, remote_revoke,

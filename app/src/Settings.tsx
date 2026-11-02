@@ -32,6 +32,7 @@ export default function Settings() {
   const [busy, setBusy] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [section, setSection] = useState("workspace");
+  const [updating, setUpdating] = useState(false);
   const [profile, setProfile] = useState("");
   const [url, setUrl] = useState("");
   const [revision, setRevision] = useState("");
@@ -155,6 +156,10 @@ export default function Settings() {
             <td><span className={!c.ok ? "error" : c.warn ? "settings-warning" : "settings-configured"}>{!c.ok ? "Needs setup" : c.warn ? "Warning" : "OK"}</span></td>
             <td className={c.ok && !c.warn ? "muted" : ""}>{c.detail}</td>
           </tr>)}</tbody></table>}
+        </section>
+        <section className="card"><div className="toolbar"><h3>Update dat</h3>
+          <button disabled={updating} onClick={() => { setUpdating(true); invoke<string>("update_dat").then((log) => setNotice(`Updating; the app restarts when done. Log: ${log}`)).catch((e) => { setUpdating(false); setError(String(e)); }); }}>{updating ? "Updating…" : "Update now"}</button></div>
+          <p className="muted">Pulls the checkout, rebuilds dat and the app, waits for running jobs, then restarts everything.</p>
         </section>
         <section className="card"><div className="toolbar"><h3>MCP servers</h3><button onClick={loadMcp}>Refresh</button></div>
           {!mcp ? <p className="muted">Checking…</p> : Object.keys(mcp.servers).length === 0 ? <p className="muted">No MCP servers configured.</p> : <table><tbody>{Object.entries(mcp.servers).map(([name, state]) => <tr key={name}>
