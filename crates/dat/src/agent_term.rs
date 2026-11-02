@@ -155,21 +155,21 @@ pub fn check_cwd(cwd: &Path, root: &Path, home: Option<&Path>, xdg_config: Optio
 }
 
 /// `docker run` arguments of an agent terminal. Pure, so the access rules are testable.
-pub fn docker_args(name: &str, uid_gid: &str, token_var: &str, proxy_key: &str, template: &Agent, mount: &Path,
-    rel: &Path, git_dir: Option<&Path>, root_labels: &[String], codex: bool, command: &str) -> Vec<String> {
+pub fn docker_args(name: &str, uid_gid: &str, token_var: &str, proxy_key: &str, template: &Agent, wd: &Workdir,
+    git_dir: Option<&Path>, root_labels: &[String], codex: bool, command: &str) -> Vec<String> {
     let mut args = runner::base_args(name, uid_gid, token_var, proxy_key);
     for a in args.iter_mut().filter(|a| *a == "dat.job") {
         *a = LABEL.into();
     }
     args.extend(root_labels.iter().cloned());
     args.extend(["-it", "-e", "TERM=xterm-256color", "-e", "COLORTERM=truecolor", "-e", "DISABLE_AUTOUPDATER=1"].map(String::from));
-    args.extend(["-v".into(), format!("{}:/work:rw", mount.display())]);
+    args.extend(["-v".into(), format!("{}:/work:rw", wd.mount.path().display())]);
     // A worktree's .git file points into its source repo: read-only at the same path, as for jobs.
     if let Some(g) = git_dir {
         args.extend(["-v".into(), format!("{}:{}:ro", g.display(), g.display())]);
     }
     let setup = if codex { CODEX_SETUP } else { CLAUDE_SETUP };
-    let workdir = if rel.as_os_str().is_empty() { "/work".into() } else { format!("/work/{}", rel.display()) };
+    let workdir = if wd.rel.as_os_str().is_empty() { "/work".into() } else { format!("/work/{}", wd.rel.display()) };
     args.extend(["-w", &workdir, "--entrypoint", "sh", &template.image, "-c", &format!("{setup}\n{command}")].map(String::from));
     args
 }
@@ -276,7 +276,7 @@ pub async fn run(root: &Path, conn: &rusqlite::Connection, cwd: &Path, command: 
     // Only a dat worktree's pin, which sits beside it where its agent can't write. A grant's
     // `<grant>.gitdir` may have been planted by an agent that could write its parent.
     let git_dir = match &cwd.mount { Mount::DatWorktree(wt) => runner::worktree_git_dir(wt), Mount::Grant(_) => None };
-    let args = docker_args(&format!("term-{}", &key[..12]), &uid_gid, &token.0, &key, template, cwd.mount.path(), &cwd.rel, git_dir.as_deref(),
+    let args = docker_args(&format!("term-{}", &key[..12]), &uid_gid, &token.0, &key, template, &cwd, git_dir.as_deref(),
         &runner::root_labels(root), codex, command);
     eprintln!("dat: {} in {} (credential {}, egress via dat-proxy)", if codex { "codex" } else { "claude" }, template.image, cred.id);
     let mut child = tokio::process::Command::new("docker").args(&args).env(&token.0, &token.1).kill_on_drop(true).spawn()
@@ -320,8 +320,8 @@ mod tests {
 
     #[test]
     fn args_are_a_job_container_with_the_folder() {
-        let a = docker_args("term-x", "1000:1000", "CLAUDE_CODE_OAUTH_TOKEN", "k1", &template(), Path::new("/w/t"),
-            Path::new("src"), Some(Path::new("/src/.git")), &["--label".into(), "dat.root=/r".into()], false, "claude --resume");
+        let a = docker_args("term-x", "1000:1000", "CLAUDE_CODE_OAUTH_TOKEN", "k1", &template(),
+            &Workdir { mount: Mount::DatWorktree("/w/t".into()), rel: "src".into() }, Some(Path::new("/src/.git")), &["--label".into(), "dat.root=/r".into()], false, "claude --resume");
         let s = a.join(" ");
         for want in ["--read-only", "--cap-drop ALL", "no-new-privileges", "--network dat-agents", "-e CLAUDE_CODE_OAUTH_TOKEN ",
             "HTTPS_PROXY=http://k1:x@dat-proxy:3128", "--label dat.term", "--label dat.root=/r", "-it",
@@ -348,7 +348,7 @@ mod tests {
 
     #[test]
     fn codex_script_writes_its_login() {
-        let a = docker_args("t", "1:1", "CODEX_AUTH_JSON", "k", &template(), Path::new("/w"), Path::new(""), None, &[], true, "codex");
+        let a = docker_args("t", "1:1", "CODEX_AUTH_JSON", "k", &template(), &Workdir { mount: Mount::Grant("/w".into()), rel: PathBuf::new() }, None, &[], true, "codex");
         assert!(a.last().unwrap().starts_with(CODEX_SETUP) && a.last().unwrap().ends_with("\ncodex"));
         assert!(a.join(" ").contains("-w /work --entrypoint"));
         assert!(!a.join(" ").contains(":ro"));
