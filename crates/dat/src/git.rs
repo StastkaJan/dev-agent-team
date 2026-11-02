@@ -368,24 +368,23 @@ pub struct PrPins {
 /// `refs/dat/<key>/<gen>/head` and `/base`; with `last_reviewed` an ancestor of the new head
 /// (and not it), that as `/since` too. No origin (a local fixture): the names are local refs.
 pub fn fetch_pr(source: &Path, key: &str, gen: u32, provider_ref: &str, dest: &str, last_reviewed: Option<&str>) -> Result<PrPins> {
+    check_review_key(key)?;
     let pin = |what: &str| format!("refs/dat/{key}/{gen}/{what}");
     let (head_ref, base_ref) = (pin("head"), pin("base"));
-    check_own_ref(&head_ref)?;
-    ensure!(refname_ok(&head_ref), "invalid review key {key:?}");
     check_branch(dest)?;
+    // A full ref (`refs/pull/7/head`) or a branch name; never revision syntax or a refspec.
+    let branch = if provider_ref.starts_with("refs/") {
+        ensure!(refname_ok(provider_ref), "invalid PR ref {provider_ref:?}");
+        provider_ref.to_string()
+    } else {
+        check_branch(provider_ref)?;
+        format!("refs/heads/{provider_ref}")
+    };
     let has_origin = git(source, &["remote"])?.lines().any(|r| r == "origin");
     if has_origin {
-        let branch = if provider_ref.starts_with("refs/") {
-            ensure!(refname_ok(provider_ref), "invalid PR ref {provider_ref:?}");
-            provider_ref.to_string()
-        } else {
-            check_branch(provider_ref)?;
-            format!("refs/heads/{provider_ref}")
-        };
         git(source, &["fetch", "-q", "origin", &format!("+{branch}:{head_ref}"), &format!("+refs/heads/{dest}:{base_ref}")])?;
     } else {
-        ensure!(!provider_ref.starts_with('-'), "invalid PR ref {provider_ref:?}");
-        update_ref(source, &head_ref, &git(source, &["rev-parse", "--verify", "-q", &format!("{provider_ref}^{{commit}}")])?)?;
+        update_ref(source, &head_ref, &git(source, &["rev-parse", "--verify", "-q", &format!("{branch}^{{commit}}")])?)?;
         update_ref(source, &base_ref, &git(source, &["rev-parse", "--verify", "-q", &format!("refs/heads/{dest}^{{commit}}")])?)?;
     }
     let head = git(source, &["rev-parse", &head_ref])?;
@@ -416,12 +415,19 @@ pub fn prepare_detached(source: &Path, wt: &Path, sha: &str) -> Result<()> {
     Ok(())
 }
 
+/// A review key names one directory under `refs/dat/`: `a/7` would pin inside key `a`'s
+/// generations, and `drop_review_refs` for `a` would take it for one.
+fn check_review_key(key: &str) -> Result<()> {
+    crate::stack::check_key(key)?;
+    ensure!(!key.starts_with(['-', '.']) && refname_ok(&format!("refs/dat/{key}")), "invalid review key {key:?}");
+    Ok(())
+}
+
 /// Drops review `key`'s pinned refs of generations below `below`, and the flat ones a review
 /// made before passes had generations.
 pub fn drop_review_refs(source: &Path, key: &str, below: u32) -> Result<()> {
+    check_review_key(key)?;
     let prefix = format!("refs/dat/{key}/");
-    check_own_ref(&prefix)?;
-    ensure!(refname_ok(&format!("{prefix}x")), "invalid review key {key:?}");
     for name in git(source, &["for-each-ref", "--format=%(refname)", &prefix])?.lines() {
         let rest = &name[prefix.len()..];
         let old = match rest.split_once('/') {
@@ -943,6 +949,47 @@ mod tests {
         assert_eq!(std::fs::read_to_string(wt.join("file")).unwrap(), "one");
         assert!(!wt.join("stray").exists());
         assert!(prepare_detached(&repo, &wt, "main").is_err(), "a commit id, never a branch to fetch");
+    }
+
+    #[test]
+    fn review_refs_refuse_keys_that_are_no_single_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, _) = pr_origin(tmp.path());
+        push_pr(&repo, "one");
+        for key in ["a/7", "..", "-x", ""] {
+            assert!(fetch_pr(&repo, key, 1, "fork-branch", "main", None).is_err(), "{key:?}");
+            assert!(drop_review_refs(&repo, key, 9).is_err(), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn dropping_review_refs_keeps_other_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, base) = pr_origin(tmp.path());
+        for name in ["refs/dat/a/1/head", "refs/dat/a/head", "refs/dat/a-b/1/head", "refs/dat/ab/1/head", "refs/dat/ab/head"] {
+            update_ref(&repo, name, &base).unwrap();
+        }
+        drop_review_refs(&repo, "a", 5).unwrap();
+        assert!(rev_parse(&repo, "refs/dat/a/1/head").is_err() && rev_parse(&repo, "refs/dat/a/head").is_err());
+        for kept in ["refs/dat/a-b/1/head", "refs/dat/ab/1/head", "refs/dat/ab/head"] {
+            assert_eq!(rev_parse(&repo, kept).unwrap(), base, "{kept}");
+        }
+    }
+
+    #[test]
+    fn fetch_pr_takes_only_ref_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (origin, _) = pr_origin(tmp.path());
+        push_pr(&origin, "one");
+        let source = tmp.path().join("clone");
+        git(tmp.path(), &["clone", "-q", origin.to_str().unwrap(), source.to_str().unwrap()]).unwrap();
+        for bad in ["refs/pull/7/head:refs/heads/main", "fork-branch:x", "-x"] {
+            assert!(fetch_pr(&source, "repo-pr7", 1, bad, "main", None).is_err(), "{bad:?}");
+        }
+        for bad in ["fork-branch~1", "fork-branch^", "main@{1}", "refs/heads/main:x", "-x", "HEAD:file"] {
+            assert!(fetch_pr(&origin, "calc-pr1", 1, bad, "main", None).is_err(), "{bad:?}");
+        }
+        assert!(fetch_pr(&origin, "calc-pr1", 1, "refs/pull/7/head", "main", None).is_ok());
     }
 
     fn head_of(wt: &Path) -> String {

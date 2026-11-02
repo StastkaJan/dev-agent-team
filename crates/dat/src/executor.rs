@@ -624,6 +624,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_executor_prepares_a_detached_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        git(&src, &["init", "-q", "-b", "master"]);
+        git(&src, &["config", "user.email", "t@example.invalid"]);
+        git(&src, &["config", "user.name", "t"]);
+        std::fs::write(src.join("a.txt"), "1").unwrap();
+        git(&src, &["add", "."]);
+        git(&src, &["commit", "-qm", "init"]);
+        let sha = git(&src, &["rev-parse", "HEAD"]);
+        let exec: Arc<dyn Executor> = Arc::new(LocalExecutor::new(tmp.path(), Default::default()));
+        let spec = WorktreeSpec { key: "calc-pr1".into(), repo_name: "r".into(), branch: String::new(), start: sha.clone(), source: Some(src.clone()), detached: true };
+        let wt = exec.prepare_worktree(&spec).await.unwrap();
+        assert_eq!(exec.head(&wt).await.unwrap(), sha);
+        assert_eq!(git(&wt, &["branch", "--show-current"]), "", "detached");
+        let by_name = WorktreeSpec { key: "calc-pr2".into(), start: "master".into(), ..spec };
+        assert!(exec.prepare_worktree(&by_name).await.is_err(), "a detached checkout takes a commit id");
+    }
+
+    #[tokio::test]
     async fn local_executor_runs_the_worktree_git_of_a_run() {
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("src");
