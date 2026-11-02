@@ -139,7 +139,7 @@ function NewTerminal({ onOpened, onCancel }: { onOpened: (id: string) => void; o
       </select>
     </label>}
     {agent && credsError && <div role="alert" className="error">Subscriptions: {credsError}</div>}
-    {agent && creds && choices.length === 0 && <div role="alert" className="error">No {agent} credential is set up: see Credentials.</div>}
+    {agent && creds && choices.length === 0 && <div role="alert" className="error">No {agent} subscription is set up: see Subscriptions.</div>}
     <label><span>Title <span className="muted">(optional)</span></span>
       <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder={command || "shell"} />
     </label>

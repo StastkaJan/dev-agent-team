@@ -52,7 +52,7 @@ impl Drop for ContainerCleanup {
 pub const NETWORK: &str = "dat-agents";
 pub(crate) const PROXY: &str = "dat-proxy";
 
-const CODEX_START: &str = r#"if [ -n "$CODEX_AUTH_JSON" ]; then mkdir -p "$HOME/.codex" && printf %s "$CODEX_AUTH_JSON" > "$HOME/.codex/auth.json" || exit 1; fi; unset CODEX_AUTH_JSON; exec codex "$@""#;
+pub(crate) const CODEX_START: &str = r#"if [ -n "$CODEX_AUTH_JSON" ]; then mkdir -p "$HOME/.codex" && printf %s "$CODEX_AUTH_JSON" > "$HOME/.codex/auth.json" || exit 1; fi; unset CODEX_AUTH_JSON; exec codex "$@""#;
 
 const TASK: &str = "Your job input is in /job/input.json. Read it, do the job described by \
 your role, and finish by returning the structured output. If the input has \

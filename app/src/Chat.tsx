@@ -4,7 +4,10 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { blocks, inline } from "./markdown";
 import { StartButton } from "./Packages";
 
-interface Provider { id: string; name: string; configured: boolean; key?: string; models: string[] }
+/// A Claude or Codex login of a subscription provider (as `dat agent-term --list`).
+interface Sub { id: string; state: string; usable: boolean; automatic: boolean; reserved_for_human: boolean;
+  five_hour: number | null; seven_day: number | null }
+interface Provider { id: string; name: string; configured: boolean; key?: string; models: string[]; subscription?: boolean; credentials?: Sub[] }
 interface Turn { role: "user" | "assistant"; content: string; thinking?: string; thoughtMs?: number; meta?: string }
 type Event = { type: "text" | "thinking"; delta: string } | { type: "reset" };
 interface Done { credential?: string; cost_usd?: number }
@@ -16,6 +19,9 @@ const saved = (k: string, d: string) => localStorage.getItem(`chat.${k}`) ?? d;
 const persist = (k: string, v: string) => localStorage.setItem(`chat.${k}`, v);
 // ponytail: whole history in one localStorage key, capped at 100 threads; move to state.db if it outgrows that.
 const loadThreads = (): Thread[] => { try { return JSON.parse(saved("threads", "[]")); } catch { return []; } };
+const loadSubs = (): Record<string, string> => { try { return JSON.parse(saved("credentials", "{}")); } catch { return {}; } };
+const pct = (v: number | null) => (v == null ? "?" : `${Math.round(v * 100)}%`);
+const subLabel = (c: Sub) => `${c.id}${c.reserved_for_human ? " (yours)" : ""}${c.usable ? "" : ` · ${c.state}`}`;
 const titleOf = (turns: Turn[]) => turns.find((t) => t.role === "user")?.content.split("\n")[0] ?? "New thread";
 
 /// Zed-style agent thread: streamed markdown replies, thinking blocks, model picker in the composer.
@@ -25,6 +31,8 @@ export default function Chat() {
   const [model, setModel] = useState(() => saved("model", "sonnet"));
   const [thinking, setThinking] = useState(() => saved("thinking", "off"));
   const [system, setSystem] = useState(() => saved("system", ""));
+  // Chosen subscription per subscription provider; none: automatic.
+  const [subs, setSubs] = useState(loadSubs);
   const [showSystem, setShowSystem] = useState(false);
   const [threads, setThreads] = useState(loadThreads);
   const [threadId, setThreadId] = useState<string | null>(() => saved("current", "") || null);
@@ -40,8 +48,9 @@ export default function Chat() {
 
   const loadProviders = () => invoke<Provider[]>("chat_providers").then(setProviders).catch((e) => setError(String(e)));
   useEffect(() => { loadProviders(); }, []);
-  useEffect(() => { persist("provider", provider); persist("model", model); persist("thinking", thinking); persist("system", system); },
-    [provider, model, thinking, system]);
+  useEffect(() => { persist("provider", provider); persist("model", model); persist("thinking", thinking); persist("system", system);
+    persist("credentials", JSON.stringify(subs)); },
+    [provider, model, thinking, system, subs]);
   // save finished turns; a thread gets its id with the first message
   useEffect(() => {
     // opened, not changed: keep its place and date
@@ -63,7 +72,11 @@ export default function Chat() {
     if (t) { t.style.height = "auto"; t.style.height = `${Math.min(t.scrollHeight, 240)}px`; }
   }, [draft]);
 
-  const providerName = providers.find((p) => p.id === provider)?.name ?? provider;
+  const current = providers.find((p) => p.id === provider);
+  const providerName = current?.name ?? provider;
+  // A pick that is gone (removed, or of another provider) falls back to automatic.
+  const credential = current?.credentials?.some((c) => c.id === subs[provider]) ? subs[provider] : "";
+  const autoSub = current?.credentials?.find((c) => c.automatic);
 
   const run = async (history: Turn[]) => {
     stick.current = true;
@@ -80,7 +93,7 @@ export default function Chat() {
     };
     try {
       const done = await invoke<Done>("chat", {
-        request: { provider, model, system, thinking, messages: history.map(({ role, content }) => ({ role, content })) },
+        request: { provider, model, system, thinking, credential: current?.subscription && credential ? credential : null, messages: history.map(({ role, content }) => ({ role, content })) },
         onEvent,
       });
       const meta = [model, done.credential && `via ${done.credential}`, done.cost_usd != null && `$${done.cost_usd.toFixed(4)}`]
@@ -142,7 +155,8 @@ export default function Chat() {
         onScroll={(e) => { const t = e.currentTarget; stick.current = t.scrollHeight - t.scrollTop - t.clientHeight < 40; }}>
         {turns.length === 0 && <div className="chat-empty">
           <h2>New thread</h2>
-          <p>{providerName} · {model}{thinking !== "off" && ` · thinking ${thinking}`}</p>
+          <p>{providerName} · {model}{current?.subscription && ` · ${credential || (autoSub ? `automatic (${autoSub.id})` : "automatic")}`}{thinking !== "off" && ` · thinking ${thinking}`}</p>
+          {current?.subscription && <p className="muted small">Runs in the agent container: repositories read-only, network only to the model’s API.</p>}
           <p className="muted small">Enter to send · Shift+Enter for a new line · Esc to stop</p>
         </div>}
         {turns.map((t, i) => t.role === "user"
@@ -178,6 +192,8 @@ export default function Chat() {
         <div className="chat-composer-bar">
           <ModelPicker providers={providers} provider={provider} model={model} onReload={loadProviders}
             onPick={(p, m) => { setProvider(p); setModel(m); input.current?.focus(); }} />
+          {current?.subscription && <SubscriptionPicker subs={current.credentials ?? []} chosen={credential}
+            onPick={(id) => { setSubs((s) => ({ ...s, [provider]: id })); input.current?.focus(); }} />}
           <button className={`ghost${thinking !== "off" ? " on" : ""}`} title="Thinking effort (click to change)"
             onClick={() => setThinking(LEVELS[(LEVELS.indexOf(thinking) + 1) % LEVELS.length])}>
             <Icon d="M6 13h4M6.5 11h3M8 2a4 4 0 0 0-2.5 7.1V11h5V9.1A4 4 0 0 0 8 2z" /> {thinking === "off" ? "Thinking off" : `Thinking ${thinking}`}
@@ -289,7 +305,7 @@ function ModelPicker({ providers, provider, model, onPick, onReload }: {
               return (
                 <Fragment key={p.id}>
                   <div className="chat-popover-group">{p.name}</div>
-                  {!p.configured && <div className="chat-popover-hint">{p.key ? `Add ${p.key} in Settings → Secrets` : "Not running"}</div>}
+                  {!p.configured && <div className="chat-popover-hint">{p.subscription ? "Add one in Subscriptions" : p.key ? `Add ${p.key} in Settings → Secrets` : "Not running"}</div>}
                   {p.configured && models.map((m) =>
                     <button key={m} className={p.id === provider && m === model ? "on" : ""} onClick={() => pick(p.id, m)}>{m}</button>)}
                   {custom && <button onClick={() => pick(p.id, query.trim())}>Use “{query.trim()}”</button>}
@@ -298,6 +314,37 @@ function ModelPicker({ providers, provider, model, onPick, onReload }: {
             })}
           </div>
           <button className="chat-popover-foot" onClick={onReload}>Reload providers</button>
+        </div>
+      </>}
+    </span>
+  );
+}
+
+/// Which subscription replies run on: Automatic (reserved-for-you first, then the pool, switching on
+/// quota) or one chosen login, also when it is out of quota.
+function SubscriptionPicker({ subs, chosen, onPick }: { subs: Sub[]; chosen: string; onPick: (id: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const auto = subs.find((c) => c.automatic);
+  const pick = (id: string) => { onPick(id); setOpen(false); };
+  return (
+    <span className="chat-picker">
+      <button className={`ghost${chosen ? " on" : ""}`} title="Subscription the reply runs on" onClick={() => setOpen(!open)}>
+        {chosen || "Automatic"} <span className="chev down">›</span>
+      </button>
+      {open && <>
+        <div className="chat-backdrop" onClick={() => setOpen(false)} />
+        <div className="chat-popover" role="listbox" onKeyDown={(e) => e.key === "Escape" && setOpen(false)}>
+          <div className="chat-popover-list">
+            <div className="chat-popover-group">Subscription</div>
+            <button className={chosen ? "" : "on"} onClick={() => pick("")}>
+              Automatic{auto ? ` (now ${auto.id})` : ""} <span className="muted small">switches on quota</span>
+            </button>
+            {subs.map((c) =>
+              <button key={c.id} className={c.id === chosen ? "on" : ""} onClick={() => pick(c.id)}>
+                {subLabel(c)} <span className="muted small">5h {pct(c.five_hour)} · 7d {pct(c.seven_day)}</span>
+              </button>)}
+            {!subs.length && <div className="chat-popover-hint">Add one in Subscriptions</div>}
+          </div>
         </div>
       </>}
     </span>

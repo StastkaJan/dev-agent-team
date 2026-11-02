@@ -22,7 +22,7 @@ const changed = () => window.dispatchEvent(new Event("settings-changed"));
 const APP_PACKAGES = {
   coding: ["Coding", "Send tickets to the team and follow implementation workflows."],
   reviews: ["PR reviews", "Review GitHub, GitLab, and Bitbucket changes."],
-  chat: ["Chat", "Chat with Claude (subscriptions) or OpenAI-compatible providers (keys in Secrets)."],
+  chat: ["Chat", "Chat on your Claude or Codex subscriptions (in the agent container) or OpenAI-compatible providers (keys in Secrets)."],
 } as const;
 
 export default function Settings() {
@@ -98,7 +98,7 @@ export default function Settings() {
   };
   const removePackage = (id: string) => run("remove", { id }, `Removed ${id}.`);
 
-  // Credentials each provider needs; Claude tokens are managed as subscriptions in the Subscriptions tab.
+  // Credentials each provider needs; Claude and Codex tokens are managed as subscriptions in the Subscriptions tab.
   const needs: Record<string, string[]> = { github: ["GITHUB_TOKEN"], gitlab: ["GITLAB_TOKEN"], bitbucket: ["BITBUCKET_EMAIL", "BITBUCKET_TOKEN"], jira: ["JIRA_EMAIL", "JIRA_TOKEN"] };
   const usedBy = (key: string) => [
     ...(data && needs[data.tracker.kind]?.includes(key) ? ["Jira"] : []),
@@ -201,7 +201,7 @@ export default function Settings() {
         </section>
       </>}
       {section === "secrets" && <section className="card"><h3>Connections</h3>
-        <p>Only the credentials this workspace’s tracker and repositories use. Saved values stay on this computer and are never sent back to this screen. Claude subscriptions live in the Subscriptions tab.</p>
+        <p>Only the credentials this workspace’s tracker and repositories use. Saved values stay on this computer and are never sent back to this screen. Claude and Codex subscriptions live in the Subscriptions tab.</p>
         <table>
           <thead><tr><th>Credential</th><th>Used by</th><th>Status</th><th>New value</th><th></th></tr></thead>
           <tbody>

@@ -84,8 +84,11 @@ enum Cmd {
     #[command(hide = true)]
     AgentTerm {
         /// Print the credentials to pick from (JSON) and exit.
-        #[arg(long, conflicts_with_all = ["cwd", "credential", "command"])]
+        #[arg(long, conflicts_with_all = ["cwd", "credential", "command", "check"])]
         list: bool,
+        /// Only check that the agent would start (folder, credential), then exit.
+        #[arg(long)]
+        check: bool,
         #[arg(long, required_unless_present = "list")]
         cwd: Option<PathBuf>,
         /// Run on this credential instead of the automatic pick.
@@ -711,7 +714,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Chat { providers } => {
             if providers {
-                println!("{}", chat::providers(&root).await?);
+                println!("{}", chat::providers(&root, &conn).await?);
             } else {
                 // JSON lines: streamed deltas, then {"type": "done", ...}.
                 let mut out = chat::reply(&root, &conn, serde_json::from_reader(std::io::stdin())?, |e| {
@@ -820,10 +823,24 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::AgentTerm { list: true, .. } => println!("{}", agent_term::list(&root, &conn)?),
+        Cmd::AgentTerm { cwd, credential, command, check: true, .. } => {
+            let cwd = cwd.context("--cwd is required")?;
+            agent_term::check(&root, &conn, &cwd, &command.join(" "), credential.as_deref())?;
+        }
         Cmd::AgentTerm { cwd, credential, command, .. } => {
             let cwd = cwd.context("--cwd is required")?;
-            let code = agent_term::run(&root, &conn, &cwd, &command.join(" "), credential.as_deref()).await?;
-            std::process::exit(code);
+            match agent_term::run(&root, &conn, &cwd, &command.join(" "), credential.as_deref()).await {
+                Ok(code) => std::process::exit(code),
+                Err(e) => {
+                    // The terminal closes with this process: keep the reason on screen until read.
+                    eprintln!("Error: {e:#}");
+                    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                        eprint!("\nPress Enter to close this terminal.");
+                        let _ = std::io::stdin().read_line(&mut String::new());
+                    }
+                    std::process::exit(1);
+                }
+            }
         }
         Cmd::Run { role, input, worktree, team, model } => {
             let agents = config::load_agents(&root)?;
