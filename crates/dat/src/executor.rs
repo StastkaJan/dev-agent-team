@@ -39,6 +39,9 @@ pub struct JobSpec {
     pub prompt: String,
     pub schema: String,
     pub input: serde_json::Value,
+    /// Worker runs: the input, uploaded first because it's over `BLOB_INLINE_MAX`; `input` is null.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_blob: Option<crate::worker::proto::BlobRef>,
     /// The run's worktree on the executing machine.
     pub worktree: Option<PathBuf>,
     pub token: (String, String),

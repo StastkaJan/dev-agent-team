@@ -40,8 +40,9 @@ pub const TUNNEL_CAP: usize = 64;
 const TUNNEL_BYTES_MAX: usize = if cfg!(test) { 1 << 20 } else { 64 << 20 };
 /// Bytes a worker may send through one tunnel in all: a fetch-back of one run's branch (or the
 /// worker's side of a code sync) is far smaller, and a worker can't fill the laptop's disk
-/// through `git fetch`. Past it, that tunnel fails, and so its fetch.
-const TUNNEL_TOTAL_MAX: u64 = if cfg!(test) { 2 << 20 } else { 2 << 30 };
+/// through `git fetch`. Past it, that tunnel fails, and so its fetch. Above `BLOB_MAX`, so a
+/// result blob fits; tests keep it small but above their largest blob (9 MiB).
+const TUNNEL_TOTAL_MAX: u64 = if cfg!(test) { 16 << 20 } else { 2 << 30 };
 /// Follows at once per connection, below the daemon's `MAX_FOLLOWS` (64).
 const FOLLOWS: usize = 48;
 /// Bytes per `files:` chunk message, well under `proto::CHUNK_MAX`.
@@ -718,7 +719,7 @@ impl RemoteExecutor {
         on_event: &mut (dyn FnMut(&Arc<Conn>, &Value) -> Result<Option<u64>> + Send)) -> Result<Value> {
         let mut state = self.load_state(id)?;
         if let Some(v) = state.result.take() {
-            return self.verdict(v);
+            return self.inline(self.verdict(v)?).await;
         }
         let mut gate = SeqGate::new(state.next);
         let mut guard = CancelGuard { exec: self, id, armed: true };
@@ -741,7 +742,7 @@ impl RemoteExecutor {
                     } else {
                         self.clear_seq(id);
                     }
-                    return self.verdict(v);
+                    return self.inline(self.verdict(v)?).await;
                 }
                 None => {
                     conn.kill();
@@ -774,13 +775,101 @@ impl RemoteExecutor {
         match self.call_on(&conn, id, op, args, &mut gate, None, &mut |c, v| on_event(c, v).map(|()| None)).await? {
             Some(v) => {
                 guard.armed = false;
-                self.verdict(v)
+                self.inline(self.verdict(v)?).await
             }
             None => {
                 conn.kill();
                 Err(Transient(format!("worker {}: the connection dropped during {op}", self.name)).into())
             }
         }
+    }
+
+    /// `v`, or the value a `{"$blob": …}` result stands for, fetched and checked.
+    async fn inline(&self, v: Value) -> Result<Value> {
+        match proto::as_blob_result(&v) {
+            None => Ok(v),
+            Some(r) => Ok(serde_json::from_slice(&self.get_blob(&r).await?)?),
+        }
+    }
+
+    /// Uploads `data` as a new blob (three attempts, each a new blob id); its ref.
+    pub async fn put_blob(&self, data: Arc<Vec<u8>>) -> Result<proto::BlobRef> {
+        ensure!(data.len() as u64 <= proto::BLOB_MAX, "worker {}: {} bytes is over the 256 MiB blob limit", self.name, data.len());
+        let mut last = None;
+        for _ in 0..3 {
+            let r = proto::BlobRef::of(&runner::random_key()?, &data);
+            let op = runner::random_key()?;
+            // The attempt's chunk sender: it stops with its attempt, however that ends.
+            let mut sender = AbortOnDrop(None);
+            let res = self.call_once(&op, "blob_put", &serde_json::to_value(&r)?, |conn, ev| {
+                if let Some(e) = ev.get("tunnel_error") {
+                    let why = e["error"].as_str().unwrap_or_default();
+                    return Err(Transient(format!("worker {}: the blob tunnel failed: {why}", self.name)).into());
+                }
+                if ev["blob"] == "send" {
+                    ensure!(sender.0.is_none(), "worker {}: asked for the blob twice", self.name);
+                    let (tx, id, data) = (conn.sender(), op.clone(), data.clone());
+                    sender.0 = Some(tokio::spawn(async move {
+                        let mut seq = 0;
+                        for piece in data.chunks(FILES_CHUNK) {
+                            if tx.send(Msg::chunk(&id, seq, piece)).await.is_err() {
+                                return;
+                            }
+                            seq += 1;
+                        }
+                        let _ = tx.send(Msg::chunk_eof(&id, seq)).await;
+                    }).abort_handle());
+                }
+                Ok(())
+            }).await;
+            drop(sender);
+            match res {
+                Ok(_) => return Ok(r),
+                // A refusal (size, digest, slots) or a lost worker: another attempt can't help.
+                Err(e) if e.downcast_ref::<Transient>().is_none() => return Err(e),
+                Err(e) => {
+                    eprintln!("worker {}: uploading a blob failed, retrying: {e:#}", self.name);
+                    last = Some(e);
+                }
+            }
+        }
+        Err(last.expect("three attempts").context(format!("worker {}: uploading a blob failed three times", self.name)))
+    }
+
+    /// A stored result blob, through a tunnel named by a new op; size and digest checked.
+    pub async fn get_blob(&self, r: &proto::BlobRef) -> Result<Vec<u8>> {
+        r.check()?;
+        let mut last = None;
+        for _ in 0..3 {
+            let conn = self.conn().await?;
+            let id = runner::random_key()?;
+            let (tx, mut rx) = mpsc::channel(TUNNEL_CAP);
+            conn.tunnels.lock().unwrap().insert(id.clone(), tx);
+            let size = r.size;
+            let collect = async move {
+                let mut out = Vec::new();
+                while let Some(Some(b)) = rx.recv().await {
+                    ensure!((out.len() + b.len()) as u64 <= size, "more bytes than the blob's {size}");
+                    out.extend_from_slice(&b);
+                }
+                Ok::<_, anyhow::Error>(out)
+            };
+            let (args, mut gate) = (json!({"op": r.id}), SeqGate::new(0));
+            let mut no_events = |_: &Arc<Conn>, _: &Value| Ok(None);
+            let run = self.call_on(&conn, &id, "blob_get", &args, &mut gate, None, &mut no_events);
+            let (bytes, verdict) = tokio::join!(tokio::time::timeout(Duration::from_secs(600), collect), run);
+            conn.close_tunnel(&id);
+            match (verdict?, bytes) {
+                (Some(Verdict::Ok(_)), Ok(Ok(b))) if b.len() as u64 == r.size && proto::sha256_hex(&b) == r.sha256 => return Ok(b),
+                (Some(Verdict::Err(e)), _) => return Err(remote_error(&self.name, &e)),
+                (None, _) => {
+                    conn.kill();
+                    last = Some(anyhow::anyhow!("worker {}: the connection dropped during blob_get", self.name));
+                }
+                _ => last = Some(anyhow::anyhow!("worker {}: blob {} arrived incomplete or changed", self.name, r.id)),
+            }
+        }
+        Err(last.expect("three attempts"))
     }
 
     async fn simple<T: DeserializeOwned>(&self, op: &str, args: Value) -> Result<T> {
@@ -795,7 +884,7 @@ impl RemoteExecutor {
     async fn follow_job(&self, op: &str, job: &str, args: &Value, on_line: LineSink<'_>, sink: &crate::stack::Sink) -> Result<Outcome> {
         let mut state = self.load_state(op)?;
         if let Some(v) = state.result.take() {
-            return Ok(serde_json::from_value(self.verdict(v)?)?);
+            return Ok(serde_json::from_value(self.inline(self.verdict(v)?).await?)?);
         }
         let _slot = self.jobs.acquire().await?;
         let dir = self.root.join("data/jobs").join(job);
@@ -1177,6 +1266,13 @@ impl Executor for RemoteExecutor {
                 self.ship_files(&shell.gate.key, &manifest, Arc::new(data)).await?;
                 shell.gate.files = manifest;
             }
+            let input = serde_json::to_vec(&spec.input)?;
+            if input.len() > proto::BLOB_INLINE_MAX {
+                // Uploaded before the op starts: the job starts only with a complete, checked input. A retry
+                // before launch uploads again (a new op); a resume after launch never does (the op is known).
+                spec.input_blob = Some(self.put_blob(Arc::new(input)).await?);
+                spec.input = Value::Null;
+            }
             let args = serde_json::to_value(&spec)?;
             self.follow_job(op, &spec.id, &args, on_line, &sink).await
         })
@@ -1288,6 +1384,29 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_job_input_over_the_line_cap_goes_up_as_a_blob() {
+        let (laptop, worker, _d, r) = pair().await;
+        let mut spec = job(&lines(1), 0);
+        spec.input["pad"] = json!("x".repeat(5 << 20));
+        let exec: &dyn Executor = &r;
+        let out = exec.agent_job(spec, "op-big", &mut |_, _| {}, Arc::new(|_, _| {})).await.unwrap();
+        assert_eq!(out.output.unwrap()["pad_len"], json!(5 << 20), "the worker's job saw the whole input");
+        assert_eq!(std::fs::read_dir(worker.path().join("data/worker/blobs")).unwrap().count(), 0, "consumed");
+        drop(laptop);
+    }
+
+    #[tokio::test]
+    async fn a_git_result_over_the_line_cap_comes_back_as_a_blob() {
+        let (_laptop, worker, _d, r) = pair().await;
+        let wt = worker.path().join("data/worktrees/K-1");
+        std::fs::create_dir_all(&wt).unwrap();
+        let exec: &dyn Executor = &r;
+        let diff = exec.diff(&wt, crate::worker::testing::BIG_DIFF_BASE, false).await.unwrap();
+        assert_eq!(diff.len(), 5 << 20);
+        assert!(diff.bytes().all(|b| b == b'x'));
     }
 
     #[tokio::test]

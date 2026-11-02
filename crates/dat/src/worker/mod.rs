@@ -2,6 +2,7 @@
 //! laptop's `dat serve` and `dat worker daemon` on another machine.
 
 pub mod ops;
+pub mod blobs;
 pub mod cli;
 pub mod client;
 pub mod daemon;

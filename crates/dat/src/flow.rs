@@ -729,7 +729,7 @@ impl App {
 
                     let spec = JobSpec {
                         id: job_id.clone(), agent: agent.clone(), prompt: prompt.clone(), schema: schema.clone(),
-                        input: input.clone(), worktree: wt.clone(), token: cred.token(&self.root)?,
+                        input: input.clone(), input_blob: None, worktree: wt.clone(), token: cred.token(&self.root)?,
                         proxy_key: runner::random_key()?, refs: refs.clone(), ref_names: ref_names.clone(), shell: shell.clone(),
                         mcp: match &mcp_tools {
                             Some(tools) => Some(crate::mcp::grant_for(&self.root, &job_id, &agent, tools)?),

@@ -13,6 +13,9 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
+/// `FakeExecutor`'s `Diff` from this base returns 5 MiB, over the RPC line cap.
+pub(crate) const BIG_DIFF_BASE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
 pub(crate) fn agent() -> Agent {
     Agent {
         subagents: false, role: "lead".into(), image: "dat/agent-base".into(), model: "haiku".into(),
@@ -27,7 +30,7 @@ pub(crate) fn agent() -> Agent {
 pub(crate) fn fake_job(lines: &[&str], gap_ms: u64) -> JobSpec {
     JobSpec {
         id: "job-1".into(), agent: agent(), prompt: "p".into(), schema: "{}".into(),
-        input: json!({"lines": lines, "gap_ms": gap_ms, "output": {"status": "done"}}), worktree: None,
+        input: json!({"lines": lines, "gap_ms": gap_ms, "output": {"status": "done"}}), input_blob: None, worktree: None,
         token: ("CLAUDE_CODE_OAUTH_TOKEN".into(), "sekrit-token".into()), proxy_key: "k".into(), refs: vec![], ref_names: vec![], shell: None,
         mcp: None,
     }
@@ -102,6 +105,9 @@ impl Executor for FakeExecutor {
                 tokio::time::sleep(Duration::from_millis(gap)).await;
             }
             let mut output = spec.input["output"].clone();
+            if let Some(p) = spec.input["pad"].as_str() {
+                output["pad_len"] = json!(p.len());
+            }
             if spec.input["echo_token"] == true {
                 output["note"] = json!(format!("my token is {}", spec.token.1));
                 output["nested"] = json!([{"t": spec.token.1.clone()}]);
@@ -137,6 +143,7 @@ impl Executor for FakeExecutor {
         Box::pin(async move {
             Ok(match op {
                 GitOp::Head => GitOut::Text("f00d".into()),
+                GitOp::Diff { base, .. } if base == BIG_DIFF_BASE => GitOut::Text("x".repeat(5 << 20)),
                 GitOp::Diff { .. } => GitOut::Text("diff".into()),
                 GitOp::Rebase { .. } | GitOp::PutBack { .. } => GitOut::Text(String::new()),
                 GitOp::SnapshotTree => GitOut::Text("7ree".into()),

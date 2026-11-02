@@ -97,6 +97,10 @@ const FILES_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 
 /// `box_files` shipments buffered at once on this worker, all laptops together: each holds at
 /// most `files::MAX_TOTAL_BYTES` (8 MiB), so 32 MiB in all.
 const FILES_AT_ONCE: usize = 4;
+/// A `blob_put` upload's whole transfer: up to 256 MiB, streamed to disk.
+const BLOB_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 600 });
+/// `blob_put` uploads at once on this worker, all laptops together.
+const BLOBS_AT_ONCE: usize = 4;
 /// `status` answers prepared at once on this worker, all laptops together.
 const STATUS_AT_ONCE: usize = 2;
 /// Staged files of a key with no box, untouched this long, go at the next reap.
@@ -153,6 +157,9 @@ pub struct Daemon {
     /// `FILES_AT_ONCE` permits: one per `box_files` shipment, from asking for its bytes until
     /// they are staged (or dropped).
     files_slots: Arc<Semaphore>,
+    /// `BLOBS_AT_ONCE` permits: one per `blob_put` upload. Blobs stream to disk, so they don't
+    /// take the in-RAM `files_slots`.
+    blob_slots: Arc<Semaphore>,
     /// Status answers being prepared at once: each runs a few bounded docker calls.
     status_slots: Arc<Semaphore>,
     /// Status answers spawned and not yet queued, every session's.
@@ -223,6 +230,8 @@ async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: Path
     super::files::sweep_incoming(root);
     // Likewise a host build's context (`data/worker/build/ctx-*`), which holds shipped files.
     super::images::sweep_contexts(root);
+    // Uploads the old daemon was receiving; finished ones wait for their job (spec §4).
+    super::blobs::drop_parts(root);
     let sock = socket_path(root);
     let _ = std::fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock).with_context(|| format!("listen on {}", sock.display()))?;
@@ -234,6 +243,7 @@ async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: Path
         worktrees, owners_lock: tokio::sync::Mutex::new(()), turns: Mutex::new(HashMap::new()),
         jobs_lock: Mutex::new(()), host_docker,
         files_slots: Arc::new(Semaphore::new(FILES_AT_ONCE)),
+        blob_slots: Arc::new(Semaphore::new(BLOBS_AT_ONCE)),
         status_slots: Arc::new(Semaphore::new(STATUS_AT_ONCE)), status_pending: AtomicUsize::new(0),
     });
     let d = daemon.clone();
@@ -291,6 +301,7 @@ pub async fn run(root: &Path) -> Result<()> {
     loop {
         tokio::time::sleep(Duration::from_secs(3600)).await;
         thaw(&handle.daemon.host_docker, root).await;
+        super::blobs::sweep(root, crate::db::now());
         match handle.daemon.ops.cleanup(crate::db::now()) {
             Ok(ids) => {
                 for id in ids {
@@ -689,6 +700,10 @@ impl Daemon {
                 // Without the payload: it could quote anything, the job's token among it.
                 Err(()) => Err("the op panicked on the worker; its daemon log says where".into()),
             };
+            let result = match result {
+                Ok(v) => this.spill(&task_id, v),
+                e => e,
+            };
             let status = if result.is_ok() { Status::Done } else { Status::Failed };
             if let Err(e) = this.ops.finish(&task_id, &result, status) {
                 eprintln!("worker daemon: op {task_id}: {e:#}");
@@ -700,6 +715,20 @@ impl Daemon {
         live.insert(id.clone(), Live { notify, task: task.abort_handle() });
         drop(live);
         self.started(&id)
+    }
+
+    /// A result over `BLOB_INLINE_MAX` goes to the op's `result.blob`; the op's result names it.
+    fn spill(&self, id: &str, v: Value) -> OpResult {
+        let text = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+        if text.len() <= proto::BLOB_INLINE_MAX {
+            return Ok(v);
+        }
+        if text.len() as u64 > proto::BLOB_MAX {
+            return Err(format!("the result of {} bytes is over the 256 MiB limit", text.len()));
+        }
+        let path = self.ops.blob_path(id).map_err(|e| format!("{e:#}"))?;
+        super::ops::write_atomic(&path, &text).map_err(|e| format!("storing the result: {e:#}"))?;
+        Ok(proto::blob_result(&proto::BlobRef::of(id, text.as_bytes())))
     }
 
     fn started(&self, id: &str) -> Msg {
@@ -947,7 +976,12 @@ impl Daemon {
         Ok(match op.as_str() {
             "agent_job" => {
                 // A serde error could quote a value, the token among them.
-                let spec: JobSpec = serde_json::from_value(a).map_err(|_| anyhow!("bad agent_job args"))?;
+                let mut spec: JobSpec = serde_json::from_value(a).map_err(|_| anyhow!("bad agent_job args"))?;
+                if let Some(r) = spec.input_blob.take() {
+                    ensure!(spec.input.is_null(), "agent_job: input and input_blob both given");
+                    spec.input = serde_json::from_slice(&super::blobs::take(&self.root, &r, &owner.client)?)
+                        .map_err(|_| anyhow!("agent_job: input blob is not JSON"))?;
+                }
                 let secret = spec.token.1.clone();
                 let out = self.agent_job(&id, spec, &owner).await.map_err(|e| anyhow!(crate::runner::redact(&format!("{e:#}"), &secret)))?;
                 redact_value(out, &secret)
@@ -1040,6 +1074,29 @@ impl Daemon {
             "sync_code" => self.sync(&id, args(&op, a)?, owner.id).await?,
             "upload_pack" => self.upload_pack(&id, args(&op, a)?, owner).await?,
             "box_files" => self.box_files(&id, args(&op, a)?, owner).await?,
+            "blob_put" => {
+                let r: proto::BlobRef = args(&op, a)?;
+                r.check()?;
+                ensure!(super::ops::valid_id(&id), "invalid tunnel id {id:?}");
+                let _slot = tokio::time::timeout(FILES_WAIT, self.blob_slots.clone().acquire_owned()).await
+                    .map_err(|_| anyhow!("blob: {BLOBS_AT_ONCE} uploads at once already on this worker; try again later"))??;
+                let mut inc = super::blobs::Incoming::create(&self.root, &r, &owner.client)?;
+                self.receive_chunks(&id, &owner, r.size, json!({"blob": "send"}), "blob", BLOB_DEADLINE, &mut |b| inc.write(b)).await?;
+                inc.finish()?;
+                json!({"blob": r.id})
+            }
+            "blob_get" => {
+                #[derive(Deserialize)]
+                struct GetArgs {
+                    op: String,
+                }
+                let g: GetArgs = args(&op, a)?;
+                let path = self.ops.blob_path(&g.op)?;
+                let file = tokio::fs::File::open(&path).await.map_err(|_| anyhow!("op {} has no stored result blob", g.op))?;
+                let size = file.metadata().await?.len();
+                tunnel::pump_out(id.clone(), file, owner.tx.clone()).await;
+                json!({"size": size})
+            }
             other => bail!("unknown op {other}"),
         })
     }
@@ -1318,7 +1375,14 @@ impl Daemon {
         ensure!(super::ops::valid_id(id), "invalid tunnel id {id:?}");
         self.claim(&a.key, &owner.client).await?;
         let total: u64 = a.files.iter().map(|f| f.size).sum();
-        let (data, slot) = self.receive_upload(id, &owner, total, json!({"files": "send"}), "box files").await?;
+        // A worker buffers at most `FILES_AT_ONCE` shipments; the slot is held until they are staged.
+        let slot = tokio::time::timeout(FILES_WAIT, self.files_slots.clone().acquire_owned()).await
+            .map_err(|_| anyhow!("box files: {FILES_AT_ONCE} shipments at once already on this worker for {} s; try again later", FILES_WAIT.as_secs()))??;
+        let mut data = Vec::new();
+        self.receive_chunks(id, &owner, total, json!({"files": "send"}), "box files", FILES_DEADLINE, &mut |b| {
+            data.extend_from_slice(b);
+            Ok(())
+        }).await?;
         let turn = tokio::time::timeout(FILES_DEADLINE, self.turn(&a.key)).await
             .map_err(|_| anyhow!("box files: {} stayed busy with a gate or job for {} s", a.key, FILES_DEADLINE.as_secs()))?;
         let staging = self.staging_lock(&a.key).await;
@@ -1333,14 +1397,12 @@ impl Daemon {
         Ok(json!({"files": n, "bytes": total}))
     }
 
-    /// Bytes a laptop ships as chunks of op `id` on `owner`'s session, at most `total`. A slot
-    /// of `FILES_AT_ONCE` comes first, so a worker buffers at most that many shipments; then
-    /// `ask` goes out as the op's event, and the chunks must come within `FILES_WAIT` each and
-    /// `FILES_DEADLINE` in all. The slot is returned, to be held until the bytes are stored.
-    async fn receive_upload(&self, id: &str, owner: &Session, total: u64, ask: Value, what: &str)
-        -> Result<(Vec<u8>, tokio::sync::OwnedSemaphorePermit)> {
-        let slot = tokio::time::timeout(FILES_WAIT, self.files_slots.clone().acquire_owned()).await
-            .map_err(|_| anyhow!("{what}: {FILES_AT_ONCE} shipments at once already on this worker for {} s; try again later", FILES_WAIT.as_secs()))??;
+    /// Bytes a laptop ships as chunks of op `id` on `owner`'s session, at most `total`, each
+    /// handed to `sink` as it arrives. `ask` goes out as the op's event, and the chunks must come
+    /// within `FILES_WAIT` each and `deadline` in all.
+    #[allow(clippy::too_many_arguments)]
+    async fn receive_chunks(&self, id: &str, owner: &Session, total: u64, ask: Value, what: &str, deadline_after: Duration,
+        sink: &mut (dyn FnMut(&[u8]) -> Result<()> + Send)) -> Result<()> {
         let (tx, mut rx) = mpsc::channel(super::remote::TUNNEL_CAP);
         let cleanup = TunnelCleanup { daemon: self, id: id.to_string() };
         {
@@ -1353,28 +1415,29 @@ impl Daemon {
             });
         }
         self.emit(id, ask)?;
-        // Grows with what arrives, never with what was declared; at most `total` bytes.
-        let mut data = Vec::new();
-        // Set by the first chunk: the whole transfer has `FILES_DEADLINE`, each chunk `FILES_WAIT`.
+        // What arrived so far, never what was declared; at most `total` bytes.
+        let mut got: u64 = 0;
+        // Set by the first chunk: the whole transfer has `deadline_after`, each chunk `FILES_WAIT`.
         let mut deadline: Option<tokio::time::Instant> = None;
         loop {
             let wait = deadline.map_or(FILES_WAIT, |d| d.saturating_duration_since(tokio::time::Instant::now()).min(FILES_WAIT));
             match tokio::time::timeout(wait, rx.recv()).await {
                 Err(_) if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) => {
-                    bail!("{what}: only {} of {total} bytes arrived within {} s", data.len(), FILES_DEADLINE.as_secs())
+                    bail!("{what}: only {got} of {total} bytes arrived within {} s", deadline_after.as_secs())
                 }
                 Err(_) => bail!("{what}: nothing arrived for {} s", FILES_WAIT.as_secs()),
-                Ok(None) => bail!("{what}: the shipment stopped after {} of {total} bytes", data.len()),
+                Ok(None) => bail!("{what}: the shipment stopped after {got} of {total} bytes"),
                 Ok(Some(None)) => break,
                 Ok(Some(Some(bytes))) => {
-                    deadline.get_or_insert_with(|| tokio::time::Instant::now() + FILES_DEADLINE);
-                    ensure!((data.len() + bytes.len()) as u64 <= total, "{what}: more than the declared {total} bytes");
-                    data.extend_from_slice(&bytes);
+                    deadline.get_or_insert_with(|| tokio::time::Instant::now() + deadline_after);
+                    got += bytes.len() as u64;
+                    ensure!(got <= total, "{what}: more than the declared {total} bytes");
+                    sink(&bytes)?;
                 }
             }
         }
         drop(cleanup); // every byte is here: later chunks find the tunnel gone
-        Ok((data, slot))
+        Ok(())
     }
 
     /// Stored events from `from`, then live ones, then the result.
@@ -2316,15 +2379,47 @@ exit 0
         assert!(c.run("f5", "box_files", json!({"key": "../K", "files": []})).await.unwrap_err().contains("invalid box key"));
     }
 
-    /// Starts `box_files` as `id` and waits for its `{"files": "send"}`.
-    async fn files_asked(c: &mut Client, id: &str, files: Value) {
-        c.send(&start(id, "box_files", json!({"key": "K-1", "files": files}))).await;
+    #[tokio::test]
+    async fn blob_put_checks_the_digest_and_a_dropped_session_leaves_no_part() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let sock = socket_path(tmp.path());
+        let mut c = Client::hello(&sock).await;
+        let bad = crate::worker::proto::BlobRef { sha256: "0".repeat(64), ..crate::worker::proto::BlobRef::of("blob1", b"abc") };
+        c.send(&start("p1", "blob_put", serde_json::to_value(&bad).unwrap())).await;
+        files_asked_for(&mut c, "p1", "blob").await;
+        c.send(&Msg::chunk("p1", 0, b"abc")).await;
+        c.send(&Msg::chunk_eof("p1", 1)).await;
+        let (_, res) = c.follow_to_end("p1").await;
+        assert!(res.unwrap_err().contains("digest"));
+        // A second upload stops halfway when its connection drops.
+        let good = crate::worker::proto::BlobRef::of("blob2", b"abcdef");
+        let mut c2 = Client::hello(&sock).await;
+        c2.send(&start("p2", "blob_put", serde_json::to_value(&good).unwrap())).await;
+        files_asked_for(&mut c2, "p2", "blob").await;
+        c2.send(&Msg::chunk("p2", 0, b"abc")).await;
+        drop(c2);
+        let blobs = tmp.path().join("data/worker/blobs");
+        for _ in 0..100 {
+            if std::fs::read_dir(&blobs).map_or(0, |d| d.count()) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert_eq!(std::fs::read_dir(&blobs).map_or(0, |d| d.count()), 0, "nothing is left of either upload");
+        let mut c3 = Client::hello(&sock).await;
+        let huge = crate::worker::proto::BlobRef { size: crate::worker::proto::BLOB_MAX + 1, ..good };
+        assert!(c3.run("p3", "blob_put", serde_json::to_value(&huge).unwrap()).await.unwrap_err().contains("256 MiB"));
+    }
+
+    /// Follows op `id` (already started) until it asks for its bytes: `{key: "send"}`.
+    async fn files_asked_for(c: &mut Client, id: &str, key: &str) {
         c.send(&Msg::Follow { id: id.into(), from_seq: 0 }).await;
         loop {
             match c.recv().await {
-                Some(Msg::Event { id: e, data, .. }) if e == id && data == json!({"files": "send"}) => return,
+                Some(Msg::Event { id: e, data, .. }) if e == id && data == json!({key: "send"}) => return,
                 Some(_) => {}
-                None => panic!("the daemon hung up before asking for the files"),
+                None => panic!("the daemon hung up before asking for the {key}"),
             }
         }
     }
@@ -2337,7 +2432,8 @@ exit 0
         let mut a = Client::hello(&sock).await;
         let mut b = Client::hello(&sock).await;
         // A laptop that declares 4 bytes and sends more: the chunk is refused before it is queued.
-        files_asked(&mut a, "g1", json!([{"rel": ".env", "size": 4, "mode": 420}])).await;
+        a.send(&start("g1", "box_files", json!({"key": "K-1", "files": [{"rel": ".env", "size": 4, "mode": 420}]}))).await;
+        files_asked_for(&mut a, "g1", "files").await;
         a.send(&Msg::chunk("g1", 0, b"CANARY-overflow-sekrit")).await;
         let (events, r) = a.follow_to_end("g1").await;
         let e = r.unwrap_err();
@@ -2345,7 +2441,8 @@ exit 0
         assert!(events.iter().any(|(_, v)| v["tunnel_error"]["error"] == "more bytes than its manifest declares"), "{events:?}");
         assert!(!tmp.path().join("data/worker/files/K-1").exists());
         // Another session's chunks are no chunks of this op.
-        files_asked(&mut a, "g2", json!([{"rel": ".env", "size": 4, "mode": 420}])).await;
+        a.send(&start("g2", "box_files", json!({"key": "K-1", "files": [{"rel": ".env", "size": 4, "mode": 420}]}))).await;
+        files_asked_for(&mut a, "g2", "files").await;
         b.send(&Msg::chunk("g2", 0, b"EVIL")).await;
         assert_eq!(b.recv().await, Some(Msg::chunk_eof("g2", 0)), "the op is unknown to another session");
         a.send(&Msg::chunk("g2", 0, b"A=1\n")).await;
@@ -2390,7 +2487,8 @@ exit 0
         let mut c = Client::hello(&socket_path(tmp.path())).await;
         // A gate of K-1 holds its turn: the shipment waits until it is over.
         let turn = d.daemon.turn("K-1").await;
-        files_asked(&mut c, "h1", json!([{"rel": ".env", "size": 3, "mode": 420}])).await;
+        c.send(&start("h1", "box_files", json!({"key": "K-1", "files": [{"rel": ".env", "size": 3, "mode": 420}]}))).await;
+        files_asked_for(&mut c, "h1", "files").await;
         c.send(&Msg::chunk("h1", 0, b"A=1")).await;
         c.send(&Msg::chunk_eof("h1", 1)).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -2401,7 +2499,8 @@ exit 0
         assert!(tmp.path().join("data/worker/files/K-1/0").is_file());
         // A key that stays busy: the shipment gives up after its deadline, its buffer with it.
         let turn = d.daemon.turn("K-1").await;
-        files_asked(&mut c, "h2", json!([{"rel": ".env", "size": 3, "mode": 420}])).await;
+        c.send(&start("h2", "box_files", json!({"key": "K-1", "files": [{"rel": ".env", "size": 3, "mode": 420}]}))).await;
+        files_asked_for(&mut c, "h2", "files").await;
         c.send(&Msg::chunk("h2", 0, b"B=2")).await;
         c.send(&Msg::chunk_eof("h2", 1)).await;
         let e = c.follow_to_end("h2").await.1.unwrap_err();
@@ -2462,7 +2561,8 @@ exit 0
         let mut ids = vec![];
         for i in 0..FILES_AT_ONCE {
             let id = format!("p{i}");
-            files_asked(&mut c, &id, json!([{"rel": ".env", "size": 3, "mode": 420}])).await;
+            c.send(&start(&id, "box_files", json!({"key": "K-1", "files": [{"rel": ".env", "size": 3, "mode": 420}]}))).await;
+            files_asked_for(&mut c, &id, "files").await;
             ids.push(id);
         }
         assert_eq!(d.daemon.files_slots.available_permits(), 0);
@@ -2474,7 +2574,8 @@ exit 0
             c.send(&Msg::chunk_eof(id, 1)).await;
             assert!(c.follow_to_end(id).await.1.is_ok());
         }
-        files_asked(&mut c, "p9", json!([{"rel": ".env", "size": 3, "mode": 420}])).await;
+        c.send(&start("p9", "box_files", json!({"key": "K-1", "files": [{"rel": ".env", "size": 3, "mode": 420}]}))).await;
+        files_asked_for(&mut c, "p9", "files").await;
         c.send(&Msg::chunk("p9", 0, b"A=1")).await;
         c.send(&Msg::chunk_eof("p9", 1)).await;
         assert!(c.follow_to_end("p9").await.1.is_ok());
@@ -2486,7 +2587,8 @@ exit 0
         let tmp = tempfile::tempdir().unwrap();
         let d = up(tmp.path()).await;
         let mut c = Client::hello(&socket_path(tmp.path())).await;
-        files_asked(&mut c, "t1", json!([{"rel": ".env", "size": 100, "mode": 420}])).await;
+        c.send(&start("t1", "box_files", json!({"key": "K-1", "files": [{"rel": ".env", "size": 100, "mode": 420}]}))).await;
+        files_asked_for(&mut c, "t1", "files").await;
         let t = std::time::Instant::now();
         // A byte every 400 ms: each well inside `FILES_WAIT`, the whole far past `FILES_DEADLINE`.
         let mut seq = 0;
@@ -2513,7 +2615,8 @@ exit 0
         let d = up(tmp.path()).await;
         let sock = socket_path(tmp.path());
         let mut c = Client::hello(&sock).await;
-        files_asked(&mut c, "d1", json!([{"rel": ".env", "size": 6, "mode": 420}])).await;
+        c.send(&start("d1", "box_files", json!({"key": "K-1", "files": [{"rel": ".env", "size": 6, "mode": 420}]}))).await;
+        files_asked_for(&mut c, "d1", "files").await;
         c.send(&Msg::chunk("d1", 0, b"A=1")).await;
         drop(c);
         let mut status = None;
@@ -2534,7 +2637,8 @@ exit 0
         let incoming = tmp.path().join("data/worker/files-incoming");
         assert!(!incoming.exists() || std::fs::read_dir(&incoming).unwrap().count() == 0, "nothing half-staged");
         // The laptop's retry is a new op on a new connection.
-        files_asked(&mut c, "d2", json!([{"rel": ".env", "size": 6, "mode": 420}])).await;
+        c.send(&start("d2", "box_files", json!({"key": "K-1", "files": [{"rel": ".env", "size": 6, "mode": 420}]}))).await;
+        files_asked_for(&mut c, "d2", "files").await;
         c.send(&Msg::chunk("d2", 0, b"A=1")).await;
         c.send(&Msg::chunk("d2", 1, b"B=2")).await;
         c.send(&Msg::chunk_eof("d2", 2)).await;
