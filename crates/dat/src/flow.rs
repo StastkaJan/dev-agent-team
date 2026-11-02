@@ -1161,7 +1161,12 @@ impl App {
                 eprintln!("{key}: ack {}: {e:#}", r.op);
             }
             ctx.remote_op = None;
-            self.save_ctx(key, &ctx)?;
+            // Only while still DONE: a run re-enqueued under the key meanwhile keeps its own ctx.
+            self.db(|c| {
+                c.execute("UPDATE issues SET ctx=?2 WHERE key=?1 AND state=?3",
+                    params![key, serde_json::to_string(&ctx)?, state_str(IssueState::Done)])?;
+                Ok(())
+            })?;
         }
         self.db(|c| {
             c.execute("DELETE FROM stop_requests WHERE key=?1", [key])?;
