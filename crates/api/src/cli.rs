@@ -80,7 +80,7 @@ fn instructions_arg(instructions: Option<String>) -> Option<String> {
 
 /// `--on=<host>`, unless the choice is blank (Default).
 fn on_arg(host: Option<String>) -> Option<String> {
-    host.filter(|h| !h.trim().is_empty()).map(|h| format!("--on={h}"))
+    host.as_deref().map(str::trim).filter(|h| !h.is_empty()).map(|h| format!("--on={h}"))
 }
 
 /// How much of a chat's stderr is kept for its error.
@@ -249,14 +249,14 @@ impl Host {
     pub async fn hosts(&self, repo: Option<String>, review: Option<bool>) -> Result<Value, String> {
         let mut args = vec!["hosts".into(), "--json".into()];
         if review == Some(true) { args.push("--review".into()); }
-        if let Some(r) = repo { args.push(format!("--repo={r}")); }
+        if let Some(r) = repo.as_deref().map(str::trim).filter(|r| !r.is_empty()) { args.push(format!("--repo={r}")); }
         self.dat_json(args).await
     }
 
     /// Moves a run that has no work yet to another machine.
     pub async fn move_run(&self, key: String, host: String) -> Result<(), String> {
-        let mut args = vec!["move".into()];
-        args.extend(on_arg(Some(host)));
+        let on = on_arg(Some(host)).ok_or("Choose the machine to move the run to")?;
+        let mut args = vec!["move".into(), on];
         args.extend(["--".into(), key]);
         self.dat(args).await.map(|_| ())
     }
@@ -452,6 +452,15 @@ mod tests {
         assert_eq!(t.argv(), ["hosts", "--json", "--review", "--repo=calc"]);
         t.host.move_run("--help".into(), "local".into()).await.unwrap();
         assert_eq!(t.argv(), ["move", "--on=local", "--", "--help"]);
+        // Blank values are no choice: no `--repo=`, a trimmed `--on`, no move to nowhere.
+        t.host.hosts(Some(" ".into()), None).await.unwrap_err();
+        assert_eq!(t.argv(), ["hosts", "--json"]);
+        t.host.start_ticket("T-1".into(), None, None, None, Some(" desk ".into())).await.unwrap();
+        assert_eq!(t.argv(), ["start", "--package=team", "--on=desk", "--", "T-1"]);
+        t.host.move_run("T-1".into(), "local".into()).await.unwrap();
+        let e = t.host.move_run("T-2".into(), " ".into()).await.unwrap_err();
+        assert!(e.contains("machine"), "{e}");
+        assert_eq!(t.argv(), ["move", "--on=local", "--", "T-1"], "a blank move never runs dat");
     }
 
     #[tokio::test]
