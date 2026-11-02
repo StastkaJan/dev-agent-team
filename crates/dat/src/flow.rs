@@ -315,11 +315,20 @@ pub fn enqueue_with_package(c: &Connection, issue: &Issue, via: &str, package: O
 /// against a fresh profile read; `enqueue` returns the run key.
 pub fn start_run(root: &Path, profile_name: &str, c: &Connection, choice: &HostChoice,
     enqueue: impl FnOnce(&Connection) -> Result<String>) -> Result<String> {
+    let lock = crate::settings::settings_lock(root)?;
+    start_run_locked(&lock, root, profile_name, c, choice, enqueue)
+}
+
+/// `start_run` for a caller that took the settings lock (`lock`) already: one that reaches
+/// `c` through `App::db` takes the lock first. The order is always the settings lock, then
+/// `App::db`, or a step placing a worker and a polled start deadlock.
+pub fn start_run_locked(lock: &std::fs::File, root: &Path, profile_name: &str, c: &Connection, choice: &HostChoice,
+    enqueue: impl FnOnce(&Connection) -> Result<String>) -> Result<String> {
+    let _ = lock;
     let worker = match choice {
         HostChoice::Explicit(Host::Worker(w)) => Some(w.as_str()),
         _ => None,
     };
-    let _lock = crate::settings::settings_lock(root)?;
     if let Some(w) = worker {
         check_worker(&profile::load(root, profile_name)?, w)?;
     }
@@ -1350,6 +1359,13 @@ impl App {
         Ok(IssueState::CodeReview)
     }
 
+    /// `poll` and `poll_reviews` start a `Default` run through here.
+    /// The settings lock is taken before `App::db` (the order everywhere).
+    pub(crate) fn start_default_run(&self, enqueue: impl FnOnce(&Connection) -> Result<String>) -> Result<String> {
+        let lock = crate::settings::settings_lock(&self.root)?;
+        self.db(|c| start_run_locked(&lock, &self.root, &self.profile.name, c, &HostChoice::Default, enqueue))
+    }
+
     /// The machine this run's jobs use now (spec §3.3): its host, else (a record from before
     /// hosts, in tests) its worker, else the worker of the op a job before placement left
     /// (followed there whatever the default is now), else the default it will be placed on:
@@ -2173,10 +2189,10 @@ impl App {
             })?;
             match known {
                 None => {
-                    self.db(|c| start_run(&self.root, &self.profile.name, c, &HostChoice::Default, |c| {
+                    self.start_default_run(|c| {
                         enqueue(c, &issue, "trigger comment")?;
                         Ok(issue.key.clone())
-                    }))?;
+                    })?;
                 }
                 Some(h) if h != hash => {
                     if self.active.lock().unwrap().contains(&issue.key) {
@@ -3479,6 +3495,31 @@ mod tests {
         let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), app.conn.into_inner().unwrap());
         app.resolve_host("K-1", &mut ctx).unwrap();
         assert_eq!(ctx.host, Some(Host::Worker("lab".into())));
+    }
+
+    /// Lock order is the settings lock, then `App::db`, everywhere: a run that `poll` (or
+    /// `poll_reviews`) starts waits for the settings lock without holding the db, so a step
+    /// placing a worker (settings lock, then db) can't deadlock with it.
+    #[test]
+    fn a_polled_start_waits_for_the_settings_lock_outside_the_db() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = two_worker_app(tmp.path());
+        let lock = crate::settings::settings_lock(tmp.path()).unwrap();
+        let issue: Issue = serde_json::from_str(r#"{"key":"P-1","summary":"test"}"#).unwrap();
+        std::thread::scope(|s| {
+            let polled = s.spawn(|| app.start_default_run(|c| { enqueue(c, &issue, "trigger comment")?; Ok("P-1".into()) }));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!polled.is_finished(), "the start waits for the settings lock");
+            // What a placing step does next while holding the settings lock: use the db.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let app = &app;
+            s.spawn(move || { let _ = app.db(|_| Ok(())); let _ = tx.send(()); });
+            let free = rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok();
+            drop(lock);
+            assert!(free, "the db is free while the start waits for the settings lock");
+            assert_eq!(polled.join().unwrap().unwrap(), "P-1");
+        });
+        app.db(|c| { assert_eq!(c.query_row("SELECT state FROM issues WHERE key = 'P-1'", [], |r| r.get::<_, String>(0))?, "DETECTED"); Ok(()) }).unwrap();
     }
 
     /// Spec §3.3: a placement and its `placed` event are one write; a crash between them can't

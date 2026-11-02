@@ -904,8 +904,7 @@ impl App {
                 Ok(c.query_row("SELECT 1 FROM issues WHERE key = ?1", [&key], |_| Ok(())).optional()?.is_some())
             })?;
             if !known {
-                self.db(|c| crate::flow::start_run(&self.root, &self.profile.name, c, &HostChoice::Default,
-                    |c| enqueue_review(c, &name, &info, "auto")))?;
+                self.start_default_run(|c| enqueue_review(c, &name, &info, "auto"))?;
             }
         }
         Ok(())
