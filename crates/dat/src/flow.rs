@@ -1061,10 +1061,16 @@ impl App {
             Err(e) => {
                 let reason = format!("{e:#}");
                 ctx.note = Some(reason.clone());
+                // A wait that fails for good ends: a retry resumes the state the run waited in
+                // (`save` closes the wait's card).
+                let from = match ctx.host_wait.take() {
+                    Some(w) if state == IssueState::WaitingHost => w.resume_state,
+                    w => { ctx.host_wait = w; state }
+                };
                 ctx.inbox = Some(self.inbox_add(key, "escalation", &format!("{key}: needs you ({state:?})"),
                     json!({"state": state, "reason": reason,
                            "how": "answer `retry`, `stop`, or give direction (goes to the manager)"}))?);
-                self.save(key, state, IssueState::Escalated, Some(state), &ctx)
+                self.save(key, state, IssueState::Escalated, Some(from), &ctx)
             }
         }
     }
@@ -1075,8 +1081,9 @@ impl App {
             return self.waiting_host(key, ctx).await;
         }
         match self.resolve_host(key, ctx) {
-            // A state that needs no worker waits for nobody: the host is placed once one does.
-            Err(e) if worker_free(state) && crate::host::wait_cause(&e).is_some() => {}
+            // A state that needs no worker waits for nobody, and doesn't fail on its placement:
+            // the host is placed (or the run escalates, once) when a state needs the worker.
+            Err(_) if worker_free(state) => {}
             r => r?,
         }
         self.check_host(key, state, ctx).await?;
@@ -3876,6 +3883,36 @@ mod tests {
         app.step("T-1").await.unwrap();
         let id = app.load("T-1").unwrap().2.inbox.expect("a host_wait card");
         assert_eq!(card(&app, &id).0, "host_wait");
+    }
+
+    /// A placement that fails for good (a `Default` run whose repo default worker can't name its
+    /// key) escalates once: a state that needs no worker doesn't place it again, so the run
+    /// stays ESCALATED with one card and reads my answer.
+    #[tokio::test]
+    async fn a_failed_default_placement_escalates_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = two_worker_app(tmp.path());
+        let open_cards = |key: &str| app.db(|c| Ok(c.query_row(
+            "SELECT COUNT(*) FROM inbox WHERE team_id = ?1 AND state = 'open'", [key], |r| r.get::<_, i64>(0))?)).unwrap();
+        for key in ["A.1", "A.2"] {
+            app.db(|c| { c.execute("INSERT INTO issues (key, state, ctx, created_at, updated_at) VALUES (?1, 'DETECTED', '{}', 0, 0)", [key])?; Ok(()) }).unwrap();
+        }
+        set_state(&app, "A.1", IssueState::Triage, &Ctx { repo: Some("aym".into()), ..Default::default() });
+        // Inside a host wait once the repo is known: the wait ends, and a retry resumes the
+        // state the run waited in.
+        let ctx = Ctx { repo: Some("aym".into()), host_wait: Some(crate::host::HostWait {
+            resume_state: IssueState::Planning, wait_started_at: db::now(), next_probe: 0, why: "down".into() }), ..Default::default() };
+        set_state(&app, "A.2", IssueState::WaitingHost, &ctx);
+        for key in ["A.1", "A.2"] {
+            app.step(key).await.unwrap();
+            app.step(key).await.unwrap();
+            let (state, _, ctx) = app.load(key).unwrap();
+            assert_eq!((state, ctx.host.clone(), open_cards(key)), (IssueState::Escalated, None, 1), "{key}");
+            let (kind, body) = card(&app, ctx.inbox.as_deref().unwrap());
+            assert!(kind == "escalation" && body["reason"].as_str().unwrap().contains("can't run on worker lab"), "{body}");
+        }
+        let (_, prev, ctx) = app.load("A.2").unwrap();
+        assert_eq!((prev, ctx.host_wait), (Some(IssueState::Planning), None));
     }
 
     #[tokio::test]
