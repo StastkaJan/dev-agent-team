@@ -60,6 +60,8 @@ pub struct Review {
     /// Stopped at max rounds while still finding things.
     pub saturated: bool,
     pub posted: Vec<Value>,
+    /// Submission whose verdict is already on the forge: a retry doesn't set it twice.
+    pub verdict_set: Option<String>,
 }
 
 pub fn review_key(repo: &str, id: u64) -> String {
@@ -668,44 +670,62 @@ impl App {
     /// Waits for my review from the app; `post` / `skip` also work on the inbox card.
     pub(crate) async fn my_review(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
         if let Some(a) = ctx.inbox.as_deref().map(|id| self.inbox_answer(id)).transpose()?.flatten() {
-            ctx.inbox = None;
             match a.trim() {
-                "skip" => return self.pass_done(key, ctx, "skipped"),
-                "post" => {
-                    let drafts: Vec<Value> = Self::rv(ctx)?.findings.iter()
-                        .map(|f| json!({"file": f["file"], "line": f["line"], "text": f["comment"], "source": "team"}))
-                        .collect();
-                    return self.post_review(key, ctx, "comment", &drafts).await;
-                }
-                _ => {}
+                v @ ("skip" | "post") => self.submit_drafts(key, ctx, if v == "post" { "comment" } else { "skip" })?,
+                _ => ctx.inbox = None,
             }
         }
-        let reviews = self.take_reviews(key)?;
+        let reviews = self.pending_reviews(key)?;
         if reviews.is_empty() {
             return Ok(IssueState::MyReview);
         }
         self.post_reviews(key, ctx, reviews).await
     }
 
-    /// Every submitted review, oldest first: "Comment only" then "Approve" posts both.
-    async fn post_reviews(&self, key: &str, ctx: &mut Ctx, reviews: Vec<Value>) -> Result<IssueState> {
+    /// The pr_review card's `post` / `skip` becomes a submission like the app's, in the same
+    /// transaction that lets go of the card: a failed post can't lose it.
+    fn submit_drafts(&self, key: &str, ctx: &mut Ctx, verdict: &str) -> Result<()> {
+        let comments: Vec<Value> = Self::rv(ctx)?.findings.iter()
+            .map(|f| json!({"file": f["file"], "line": f["line"], "text": f["comment"], "source": "team"}))
+            .collect();
+        let answer = json!({"verdict": verdict, "summary": "", "comments": comments});
+        ctx.inbox = None;
+        let json = serde_json::to_string(ctx)?;
+        let now = db::now();
+        self.db(|c| {
+            let tx = c.unchecked_transaction()?;
+            tx.execute(
+                "INSERT INTO inbox (id, team_id, kind, title, body_json, state, created_at, answered_at, answer_json)
+                 VALUES (?1, ?2, 'review', ?3, '{}', 'answered', ?4, ?4, ?5)",
+                params![format!("{key}-review-card-{now}"), key, format!("{key}: your review"), now, answer.to_string()],
+            )?;
+            tx.execute("UPDATE issues SET ctx = ?2 WHERE key = ?1", params![key, json])?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Every submitted review, oldest first: "Comment only" then "Approve" posts both. Each
+    /// stays open until its outcome is saved, so a forge outage keeps it for the retry.
+    async fn post_reviews(&self, key: &str, ctx: &mut Ctx, reviews: Vec<(String, Value)>) -> Result<IssueState> {
         let mut state = IssueState::ReviewWatch;
-        for review in reviews {
-            self.event(key, "review", review.clone())?;
+        for (id, review) in reviews {
             state = match review["verdict"].as_str().unwrap_or("") {
                 "skip" => self.pass_done(key, ctx, "skipped")?,
                 v => {
                     let comments = review["comments"].as_array().cloned().unwrap_or_default();
-                    self.post_review(key, ctx, v, &comments).await?
+                    self.post_review(key, ctx, &id, v, &comments).await?
                 }
             };
+            self.finish_review(key, ctx, &id)?;
+            self.event(key, "review", review)?;
             if state == IssueState::Done { break; }
         }
         Ok(state)
     }
 
     /// Inline comments only (no summary comment); team-drafted ones carry the prefix.
-    async fn post_review(&self, key: &str, ctx: &mut Ctx, verdict: &str, comments: &[Value]) -> Result<IssueState> {
+    async fn post_review(&self, key: &str, ctx: &mut Ctx, id: &str, verdict: &str, comments: &[Value]) -> Result<IssueState> {
         if self.review_closed(ctx).await? { return Ok(IssueState::Done); }
         let repo = self.repo(ctx)?.clone();
         let name = ctx.repo.clone().unwrap_or_default();
@@ -732,8 +752,10 @@ impl App {
             Self::rv(ctx)?.posted.push(rec);
             self.save_ctx(key, ctx)?;
         }
-        if matches!(verdict, "approve" | "request_changes") {
+        if matches!(verdict, "approve" | "request_changes") && r.verdict_set.as_deref() != Some(id) {
             vcs.set_review(&repo, &name, r.info.id, verdict).await?;
+            Self::rv(ctx)?.verdict_set = Some(id.to_string());
+            self.save_ctx(key, ctx)?;
         }
         self.event(key, "review_posted", json!({"verdict": verdict, "posted": Self::rv(ctx)?.posted.len(),
             "skipped": skipped, "url": r.info.url}))?;
@@ -756,7 +778,7 @@ impl App {
     /// New commits → another pass (incremental); merged/declined → done.
     pub(crate) async fn review_watch(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
         // A review submitted while watching (e.g. Approve after the first pass) still gets posted.
-        let reviews = self.take_reviews(key)?;
+        let reviews = self.pending_reviews(key)?;
         if !reviews.is_empty() {
             return self.post_reviews(key, ctx, reviews).await;
         }
