@@ -33,6 +33,7 @@ impl Incoming {
         let d = dir(root);
         std::fs::create_dir_all(&d)?;
         let part = d.join(format!("{}.part", want.id));
+        ensure!(!d.join(&want.id).exists() && !d.join(format!("{}.meta", want.id)).exists(), "blob {}: already present", want.id);
         use std::os::unix::fs::OpenOptionsExt;
         let file = std::fs::OpenOptions::new()
             .write(true)
@@ -51,17 +52,23 @@ impl Incoming {
         Ok(())
     }
 
-    /// Complete and digest-checked: renamed into place with its meta.
+    /// Complete and digest-checked: renamed into place, then its meta, which `take` needs: a
+    /// crash in between leaves a blob nobody can take, for the hourly sweep. Disk work: call it
+    /// off the async runtime.
     pub fn finish(mut self) -> Result<()> {
         ensure!(self.got == self.want.size, "blob {}: {} of {} bytes", self.want.id, self.got, self.want.size);
         let digest: String = std::mem::take(&mut self.hasher).finalize().iter().map(|b| format!("{b:02x}")).collect();
         ensure!(digest == self.want.sha256, "blob {}: digest mismatch", self.want.id);
         self.file.sync_all()?;
         let d = self.part.parent().expect("in the blob dir").to_path_buf();
-        let meta = serde_json::json!({"owner": self.owner, "size": self.want.size, "sha256": self.want.sha256});
-        crate::worker::ops::write_atomic(&d.join(format!("{}.meta", self.want.id)), &meta.to_string())?;
-        std::fs::rename(&self.part, d.join(&self.want.id))?;
+        let blob = d.join(&self.want.id);
+        std::fs::rename(&self.part, &blob)?;
         self.done = true;
+        let meta = serde_json::json!({"owner": self.owner, "size": self.want.size, "sha256": self.want.sha256});
+        if let Err(e) = crate::worker::ops::write_atomic(&d.join(format!("{}.meta", self.want.id)), &meta.to_string()) {
+            let _ = std::fs::remove_file(&blob);
+            return Err(e);
+        }
         Ok(())
     }
 }
@@ -74,7 +81,8 @@ impl Drop for Incoming {
     }
 }
 
-/// Blob `r`'s bytes for `owner`, checked again, then deleted: a job input is read once.
+/// Blob `r`'s bytes for `owner`, checked again, then deleted: a job input is read once. Disk
+/// work: call it off the async runtime.
 pub fn take(root: &Path, r: &BlobRef, owner: &str) -> Result<Vec<u8>> {
     r.check()?;
     let d = dir(root);
@@ -166,6 +174,18 @@ mod tests {
         assert!(dir(tmp.path()).join("b4").exists(), "fresh");
         sweep(tmp.path(), crate::db::now() + 3601);
         assert_eq!(std::fs::read_dir(dir(tmp.path())).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_finished_blob_is_never_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = BlobRef::of("b7", b"mine");
+        let mut inc = Incoming::create(tmp.path(), &r, "laptop-a").unwrap();
+        inc.write(b"mine").unwrap();
+        inc.finish().unwrap();
+        let other = BlobRef::of("b7", b"evil");
+        assert!(Incoming::create(tmp.path(), &other, "laptop-b").is_err(), "the id is taken");
+        assert_eq!(take(tmp.path(), &r, "laptop-a").unwrap(), b"mine");
     }
 
     #[test]

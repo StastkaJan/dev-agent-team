@@ -701,7 +701,7 @@ impl Daemon {
                 Err(()) => Err("the op panicked on the worker; its daemon log says where".into()),
             };
             let result = match result {
-                Ok(v) => this.spill(&task_id, v),
+                Ok(v) => this.spill(&task_id, v).await,
                 e => e,
             };
             let status = if result.is_ok() { Status::Done } else { Status::Failed };
@@ -718,7 +718,9 @@ impl Daemon {
     }
 
     /// A result over `BLOB_INLINE_MAX` goes to the op's `result.blob`; the op's result names it.
-    fn spill(&self, id: &str, v: Value) -> OpResult {
+    /// Only a spilled result leaves the runtime (write and hash): any other result is stored as
+    /// soon as its op returns, so ops waiting on its turn still see it first.
+    async fn spill(&self, id: &str, v: Value) -> OpResult {
         let text = serde_json::to_string(&v).map_err(|e| e.to_string())?;
         if text.len() <= proto::BLOB_INLINE_MAX {
             return Ok(v);
@@ -727,8 +729,11 @@ impl Daemon {
             return Err(format!("the result of {} bytes is over the 256 MiB limit", text.len()));
         }
         let path = self.ops.blob_path(id).map_err(|e| format!("{e:#}"))?;
-        super::ops::write_atomic(&path, &text).map_err(|e| format!("storing the result: {e:#}"))?;
-        Ok(proto::blob_result(&proto::BlobRef::of(id, text.as_bytes())))
+        let id = id.to_string();
+        tokio::task::spawn_blocking(move || {
+            super::ops::write_atomic(&path, &text).map_err(|e| format!("storing the result: {e:#}"))?;
+            Ok(proto::blob_result(&proto::BlobRef::of(&id, text.as_bytes())))
+        }).await.unwrap_or_else(|e| Err(format!("storing the result: {e}")))
     }
 
     fn started(&self, id: &str) -> Msg {
@@ -979,8 +984,9 @@ impl Daemon {
                 let mut spec: JobSpec = serde_json::from_value(a).map_err(|_| anyhow!("bad agent_job args"))?;
                 if let Some(r) = spec.input_blob.take() {
                     ensure!(spec.input.is_null(), "agent_job: input and input_blob both given");
-                    spec.input = serde_json::from_slice(&super::blobs::take(&self.root, &r, &owner.client)?)
-                        .map_err(|_| anyhow!("agent_job: input blob is not JSON"))?;
+                    let (root, client) = (self.root.clone(), owner.client.clone());
+                    let bytes = tokio::task::spawn_blocking(move || super::blobs::take(&root, &r, &client)).await??;
+                    spec.input = serde_json::from_slice(&bytes).map_err(|_| anyhow!("agent_job: input blob is not JSON"))?;
                 }
                 let secret = spec.token.1.clone();
                 let out = self.agent_job(&id, spec, &owner).await.map_err(|e| anyhow!(crate::runner::redact(&format!("{e:#}"), &secret)))?;
@@ -1082,9 +1088,11 @@ impl Daemon {
                     .map_err(|_| anyhow!("blob: {BLOBS_AT_ONCE} uploads at once already on this worker; try again later"))??;
                 let mut inc = super::blobs::Incoming::create(&self.root, &r, &owner.client)?;
                 self.receive_chunks(&id, &owner, r.size, json!({"blob": "send"}), "blob", BLOB_DEADLINE, &mut |b| inc.write(b)).await?;
-                inc.finish()?;
+                tokio::task::spawn_blocking(move || inc.finish()).await??;
                 json!({"blob": r.id})
             }
+            // Like `follow`, any session of this worker's user may read an op's result by its
+            // (random) id: `client` is self-declared, an ownership hint, not authentication.
             "blob_get" => {
                 #[derive(Deserialize)]
                 struct GetArgs {

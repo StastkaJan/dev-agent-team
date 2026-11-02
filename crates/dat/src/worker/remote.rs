@@ -881,12 +881,21 @@ impl RemoteExecutor {
     /// Follows agent op `op` (new or known) into job `job`'s transcript on this machine. Its
     /// result stays in the op's seq file until `ack`: a restart before the caller stored it
     /// gets it again without asking the worker. Its box shell's events go to `sink`.
-    async fn follow_job(&self, op: &str, job: &str, args: &Value, on_line: LineSink<'_>, sink: &crate::stack::Sink) -> Result<Outcome> {
+    /// `big_input`, a new job's input over `BLOB_INLINE_MAX`, goes up as `input_blob` only once
+    /// a job slot is held: a job queued here never leaves an unclaimed blob for the worker's
+    /// hourly sweep (spec §4).
+    async fn follow_job(&self, op: &str, job: &str, mut args: Value, big_input: Option<Vec<u8>>, on_line: LineSink<'_>,
+        sink: &crate::stack::Sink) -> Result<Outcome> {
         let mut state = self.load_state(op)?;
         if let Some(v) = state.result.take() {
             return Ok(serde_json::from_value(self.inline(self.verdict(v)?).await?)?);
         }
         let _slot = self.jobs.acquire().await?;
+        if let Some(input) = big_input {
+            // The job starts only with a complete, checked input. A retry before launch uploads
+            // again (a new op); a resume after launch never does (the op is known).
+            args["input_blob"] = serde_json::to_value(self.put_blob(Arc::new(input)).await?)?;
+        }
         let dir = self.root.join("data/jobs").join(job);
         std::fs::create_dir_all(&dir)?;
         let mut transcript = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("stream.jsonl"))?;
@@ -899,7 +908,7 @@ impl RemoteExecutor {
                 self.save_state(op, &state)?;
             }
         }
-        let out = self.call_inner(op, "agent_job", args, true, &mut |_, data| {
+        let out = self.call_inner(op, "agent_job", &args, true, &mut |_, data| {
             use std::io::Write;
             if let Some(lost) = data.get("refs_missing").and_then(Value::as_array) {
                 // The worker lost these `/refs` copies: the next sync sends them again.
@@ -1267,20 +1276,18 @@ impl Executor for RemoteExecutor {
                 shell.gate.files = manifest;
             }
             let input = serde_json::to_vec(&spec.input)?;
-            if input.len() > proto::BLOB_INLINE_MAX {
-                // Uploaded before the op starts: the job starts only with a complete, checked input. A retry
-                // before launch uploads again (a new op); a resume after launch never does (the op is known).
-                spec.input_blob = Some(self.put_blob(Arc::new(input)).await?);
+            let big_input = (input.len() > proto::BLOB_INLINE_MAX).then(|| {
                 spec.input = Value::Null;
-            }
+                input
+            });
             let args = serde_json::to_value(&spec)?;
-            self.follow_job(op, &spec.id, &args, on_line, &sink).await
+            self.follow_job(op, &spec.id, args, big_input, on_line, &sink).await
         })
     }
 
     fn resume_job<'a>(&'a self, op: &'a str, job: &'a str, on_line: LineSink<'a>, sink: crate::stack::Sink) -> BoxFut<'a, Outcome> {
         // A known id is never started twice, so no arguments (and no token) are needed.
-        Box::pin(async move { self.follow_job(op, job, &Value::Null, on_line, &sink).await })
+        Box::pin(async move { self.follow_job(op, job, Value::Null, None, on_line, &sink).await })
     }
 
     fn ack(&self, op: &str) -> Result<()> {
@@ -1396,6 +1403,29 @@ mod tests {
         assert_eq!(out.output.unwrap()["pad_len"], json!(5 << 20), "the worker's job saw the whole input");
         assert_eq!(std::fs::read_dir(worker.path().join("data/worker/blobs")).unwrap().count(), 0, "consumed");
         drop(laptop);
+    }
+
+    #[tokio::test]
+    async fn a_queued_jobs_input_goes_up_only_once_it_holds_a_job_slot() {
+        let (_laptop, worker, _d, r) = pair().await;
+        let blobs = worker.path().join("data/worker/blobs");
+        let mut spec = job(&lines(1), 0);
+        spec.input["pad"] = json!("x".repeat(2 << 20));
+        // Every job slot is taken by long jobs: this one waits, its input still on the laptop.
+        let busy = r.jobs.acquire_many(2).await.unwrap();
+        let exec: &dyn Executor = &r;
+        let mut on_line = |_: &str, _: &Signal| {};
+        let run = exec.agent_job(spec, "op-queued", &mut on_line, crate::stack::noop_sink());
+        let wait = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(std::fs::read_dir(&blobs).map_or(0, |d| d.count()), 0, "nothing uploaded while queued");
+            // Over an hour in the queue: the hourly sweep finds nothing of this job to drop.
+            crate::worker::blobs::sweep(worker.path(), crate::db::now() + 7200);
+            drop(busy);
+        };
+        let (out, ()) = tokio::join!(run, wait);
+        assert_eq!(out.unwrap().output.unwrap()["pad_len"], json!(2 << 20), "the job started with its whole input");
+        assert_eq!(std::fs::read_dir(&blobs).unwrap().count(), 0, "consumed");
     }
 
     #[tokio::test]
