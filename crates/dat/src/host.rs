@@ -75,15 +75,18 @@ pub fn placed_event(c: &Connection, key: &str, host: &Host, reason: &str) -> Res
 const NEEDS_UPGRADE: &str = "SELECT key, ctx FROM issues \
      WHERE CASE WHEN json_valid(ctx) THEN json_type(ctx, '$.host_choice') END IS NULL";
 
-fn needing_upgrade(c: &Connection) -> Result<Vec<(String, String)>> {
-    Ok(c.prepare(NEEDS_UPGRADE)?
+/// The runs that can be upgraded. A ctx that does not parse is left out (it keeps working
+/// through `ctx.worker`): it would stay a candidate forever, so every open would lock for it.
+fn needing_upgrade(c: &Connection) -> Result<Vec<(String, Ctx)>> {
+    let rows: Vec<(String, String)> = c.prepare(NEEDS_UPGRADE)?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?)
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows.into_iter().filter_map(|(key, raw)| Some((key, serde_json::from_str(&raw).ok()?))).collect())
 }
 
 /// Runs saved before hosts existed (no `host_choice` in ctx) get the machine they were on,
 /// as an explicit choice, so new defaults never move them. Idempotent. Takes the write lock
-/// only when a run needs it; a ctx that does not parse is skipped (it keeps working through
+/// only when a run needs it; a ctx that does not parse is left alone (it keeps working through
 /// `ctx.worker`), so it can never make `db::open` fail.
 pub fn upgrade_runs(c: &Connection) -> Result<usize> {
     if needing_upgrade(c)?.is_empty() {
@@ -92,14 +95,7 @@ pub fn upgrade_runs(c: &Connection) -> Result<usize> {
     let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
     let mut upgraded = 0;
     // read again under the lock: another process may have upgraded these meanwhile
-    for (key, raw) in needing_upgrade(&tx)? {
-        let mut ctx: Ctx = match serde_json::from_str(&raw) {
-            Ok(ctx) => ctx,
-            Err(e) => {
-                eprintln!("dat: run {key} keeps no host: its ctx does not parse: {e}");
-                continue;
-            }
-        };
+    for (key, mut ctx) in needing_upgrade(&tx)? {
         let host = ctx.worker.clone().map_or(Host::Local, Host::Worker);
         set_host(&mut ctx, host.clone());
         ctx.host_choice = HostChoice::Explicit(host.clone());
@@ -176,6 +172,25 @@ mod tests {
         assert!(ctx.contains("host_choice"), "the good run is still upgraded");
         let bad: String = conn.query_row("SELECT ctx FROM issues WHERE key = 'BAD-1'", [], |r| r.get(0)).unwrap();
         assert_eq!(bad, "not json");
+        let placed: u32 = conn.query_row("SELECT COUNT(*) FROM events WHERE team_id IN ('BAD-1', 'BAD-2')", [], |r| r.get(0)).unwrap();
+        assert_eq!(placed, 0, "a skipped run gets no placed event");
+        let bad2: String = conn.query_row("SELECT ctx FROM issues WHERE key = 'BAD-2'", [], |r| r.get(0)).unwrap();
+        assert_eq!(bad2, r#"{"worker":7}"#);
+    }
+
+    #[test]
+    fn only_unparsable_runs_left_means_no_write_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("state.db");
+        let conn = crate::db::open(&path).unwrap();
+        conn.execute_batch(r#"
+            INSERT INTO issues (key, state, ctx, created_at, updated_at) VALUES ('BAD-1', 'PLANNING', 'not json', 0, 0);
+            INSERT INTO issues (key, state, ctx, created_at, updated_at) VALUES ('BAD-2', 'PLANNING', '{"worker":7}', 0, 0);"#).unwrap();
+        let other = crate::db::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        conn.busy_timeout(std::time::Duration::from_millis(0)).unwrap();
+        assert_eq!(upgrade_runs(&conn).unwrap(), 0, "bad rows must not make later opens lock");
+        other.execute_batch("ROLLBACK").unwrap();
     }
 
     #[test]
