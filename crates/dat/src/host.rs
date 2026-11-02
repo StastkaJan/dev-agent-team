@@ -138,7 +138,7 @@ pub fn upgrade_runs(c: &Connection) -> Result<usize> {
     if needing_upgrade(c)?.is_empty() {
         return Ok(0);
     }
-    let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+    let tx = crate::flow::write_tx(c)?;
     let mut upgraded = 0;
     // read again under the lock: another process may have upgraded these meanwhile
     for (key, mut ctx) in needing_upgrade(&tx)? {

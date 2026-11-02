@@ -362,7 +362,7 @@ pub fn workers_save(root: &Path, conn: &Connection, input: Value) -> Result<Valu
     // Rows of a checkout on another machine stay; only their op, which ran on this worker, is
     // forgotten with it.
     for n in drops {
-        let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        let tx = crate::flow::write_tx(conn)?;
         let ops = tx.execute("UPDATE cleanup SET op = NULL, op_worker = NULL WHERE op_worker = ?1 AND host != ?1", [&n])?;
         let count = tx.execute("DELETE FROM cleanup WHERE host = ?1", [&n])?;
         crate::db::event(&tx, None, None, "cleanup_dropped", &json!({"worker": n, "count": count, "ops_forgotten": ops}))?;

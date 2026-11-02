@@ -141,7 +141,7 @@ pub fn save_cred_state(conn: &Connection, s: &CredState) -> Result<()> {
 
 /// Insert an open inbox item unless one with the same `(team_id=key, kind)` is already open.
 pub fn inbox_once(c: &Connection, key: &str, kind: &str, title: &str, body: &serde_json::Value) -> Result<()> {
-    let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+    let tx = crate::flow::write_tx(c)?;
     let open: i64 = tx.query_row("SELECT COUNT(*) FROM inbox WHERE team_id=?1 AND kind=?2 AND state='open'",
         params![key, kind], |r| r.get(0))?;
     if open == 0 {

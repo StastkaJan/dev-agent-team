@@ -387,7 +387,7 @@ pub fn start_run_locked(lock: &std::fs::File, root: &Path, profile_name: &str, c
     if let Some(w) = worker {
         check_worker(&profile::load(root, profile_name)?, w)?;
     }
-    let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+    let tx = write_tx(c)?;
     let key = enqueue(&tx)?;
     if let Some(w) = worker {
         check_run_key(&key, w)?;
@@ -417,7 +417,7 @@ pub fn move_run(root: &Path, profile_name: &str, c: &Connection, key: &str, on: 
         }
         None => None,
     };
-    let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+    let tx = write_tx(c)?;
     db::request_move(&tx, key, host.name())?;
     tx.commit()?;
     Ok(())
@@ -1639,7 +1639,7 @@ impl App {
         crate::host::set_host(&mut placed, host.clone());
         self.db(|c| {
             // The host and its `placed` event are one write: a host is never left without it.
-            let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+            let tx = write_tx(c)?;
             tx.execute("UPDATE issues SET ctx=?2 WHERE key=?1", params![key, serde_json::to_string(&placed)?])?;
             crate::host::placed_event(&tx, key, &host, reason)?;
             tx.commit()?;
@@ -1800,7 +1800,7 @@ impl App {
         };
         let saved = serde_json::to_string(ctx)?;
         self.db(|c| {
-            let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+            let tx = write_tx(c)?;
             tx.execute("UPDATE issues SET ctx=?2 WHERE key=?1", params![key, saved])?;
             consume_move(&tx, key, &to, at)?;
             if let Some(id) = &card {
@@ -1841,7 +1841,7 @@ impl App {
         ctx.note = Some(format!("move to {} refused: {reason}", to.name()));
         let saved = serde_json::to_string(ctx)?;
         self.db(|c| {
-            let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+            let tx = write_tx(c)?;
             tx.execute("UPDATE issues SET ctx=?2 WHERE key=?1", params![key, saved])?;
             consume_move(&tx, key, to, at)?;
             db::event(&tx, Some(key), None, "move_refused", &json!({"to": to.name(), "reason": reason}))?;
@@ -2095,7 +2095,7 @@ impl App {
         next.remote_op = None;
         let saved = serde_json::to_string(&next)?;
         self.db(|c| {
-            let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+            let tx = write_tx(c)?;
             db::event(&tx, Some(key), Some(&r.job), "job_finished",
                 &json!({"role": r.role, "credential": r.credential, "error": why, "cost_usd": 0.0}))?;
             tx.execute("UPDATE issues SET ctx=?2 WHERE key=?1", params![key, saved])?;
