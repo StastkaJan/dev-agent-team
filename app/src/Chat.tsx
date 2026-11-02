@@ -3,6 +3,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { blocks, inline } from "./markdown";
 import { StartButton } from "./Packages";
+import { LoginUrl, mcpLogin } from "./util";
 
 /// A Claude or Codex login of a subscription provider (as `dat agent-term --list`).
 interface Sub { id: string; state: string; usable: boolean; automatic: boolean; reserved_for_human: boolean;
@@ -28,6 +29,7 @@ const titleOf = (turns: Turn[]) => turns.find((t) => t.role === "user")?.content
 export default function Chat() {
   const [providers, setProviders] = useState<Provider[]>([]);
   const [provider, setProvider] = useState(() => saved("provider", "claude"));
+  const mcpProvider = provider === "claude" || provider === "codex";
   const [model, setModel] = useState(() => saved("model", "sonnet"));
   const [thinking, setThinking] = useState(() => saved("thinking", "off"));
   const [system, setSystem] = useState(() => saved("system", ""));
@@ -94,7 +96,7 @@ export default function Chat() {
     };
     try {
       const done = await invoke<Done>("chat", {
-        request: { provider, model, system, thinking, mcp: provider === "claude" ? mcpOn : [], credential: current?.subscription && credential ? credential : null, messages: history.map(({ role, content }) => ({ role, content })) },
+        request: { provider, model, system, thinking, mcp: mcpProvider ? mcpOn : [], credential: current?.subscription && credential ? credential : null, messages: history.map(({ role, content }) => ({ role, content })) },
         onEvent,
       });
       const meta = [model, done.credential && `via ${done.credential}`, done.cost_usd != null && `$${done.cost_usd.toFixed(4)}`]
@@ -199,7 +201,7 @@ export default function Chat() {
             onClick={() => setThinking(LEVELS[(LEVELS.indexOf(thinking) + 1) % LEVELS.length])}>
             <Icon d="M6 13h4M6.5 11h3M8 2a4 4 0 0 0-2.5 7.1V11h5V9.1A4 4 0 0 0 8 2z" /> {thinking === "off" ? "Thinking off" : `Thinking ${thinking}`}
           </button>
-          <McpPicker on={provider === "claude" ? mcpOn : null} onToggle={(n) => setMcpOn((l) => l.includes(n) ? l.filter((x) => x !== n) : [...l, n])}
+          <McpPicker on={mcpProvider ? mcpOn : null} onToggle={(n) => setMcpOn((l) => l.includes(n) ? l.filter((x) => x !== n) : [...l, n])}
             onError={setError} onNotice={setNotice} />
           <span className="spacer" />
           {live
@@ -357,7 +359,7 @@ function SubscriptionPicker({ subs, chosen, onPick }: { subs: Sub[]; chosen: str
 type McpStatus = { servers: Record<string, string>; restart_pending: boolean };
 interface McpTool { name: string; description: string; read_only_hint: boolean | null; listed: boolean; asserted_read_only: boolean }
 
-/// MCP servers of the active profile: state, log in, add, choose tools, use in this chat (Claude only).
+/// MCP servers of the active profile: state, log in, add, choose tools, use in this chat (Claude and Codex subscriptions).
 function McpPicker({ on, onToggle, onError, onNotice }: {
   on: string[] | null; onToggle: (name: string) => void; onError: (e: string) => void; onNotice: (n: string) => void;
 }) {
@@ -366,6 +368,7 @@ function McpPicker({ on, onToggle, onError, onNotice }: {
   const [form, setForm] = useState<{ name: string; url: string; auth: string; token: string } | null>(null);
   const [picking, setPicking] = useState<{ server: string; tools: McpTool[]; chosen: Record<string, boolean> } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [loginUrl, setLoginUrl] = useState<string | null>(null);
   const load = () => invoke<McpStatus>("mcp_status").then(setMcp).catch((e) => onError(String(e)));
   useEffect(() => { if (open) load(); }, [open]);
   const act = async (f: () => Promise<void>) => {
@@ -373,10 +376,8 @@ function McpPicker({ on, onToggle, onError, onNotice }: {
     try { await f(); } catch (e) { onError(String(e)); } finally { setBusy(false); load(); }
   };
   const login = (server: string) => act(async () => {
-    const origins = await invoke<string[]>("mcp_login_origins", { server });
-    if (!confirm(`Trust these sign-in servers for ${server}?\n\n${origins.join("\n")}`)) return;
-    await invoke("mcp_login", { server, origins });
-    onNotice(`${server}: logged in.`);
+    try { if (await mcpLogin(server, setLoginUrl)) onNotice(`${server}: logged in.`); }
+    finally { setLoginUrl(null); }
   });
   const add = () => form && act(async () => {
     await invoke("mcp_add", { ...form });
@@ -429,7 +430,7 @@ function McpPicker({ on, onToggle, onError, onNotice }: {
             <div className="chat-popover-list">
               {!mcp && <div className="chat-popover-hint">Checking…</div>}
               {mcp && !servers.length && <div className="chat-popover-hint">No MCP servers yet</div>}
-              {on === null && servers.length > 0 && <div className="chat-popover-hint">Chat tools need a Claude model</div>}
+              {on === null && servers.length > 0 && <div className="chat-popover-hint">Chat tools need a Claude or Codex subscription</div>}
               {servers.map(([name, state]) => <div key={name} className="chat-history-row">
                 {on !== null && <input type="checkbox" disabled={state !== "ok"} checked={on.includes(name)} title="Use in this chat" onChange={() => onToggle(name)} />}
                 <span className="chat-history-title">{name}</span>
@@ -437,6 +438,7 @@ function McpPicker({ on, onToggle, onError, onNotice }: {
                   : state === "ok" ? <button disabled={busy} onClick={() => pickTools(name)}>Tools…</button>
                   : <span className="muted small" title={state}>{state.replace(/^down:\s*/, "")}</span>}
               </div>)}
+              <LoginUrl url={loginUrl} />
             </div>
             {form ? <div className="chat-system">
               <input autoFocus placeholder="name (letters, digits, -)" value={form.name} onChange={(e) => set("name", e.target.value)} />
