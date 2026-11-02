@@ -1343,13 +1343,45 @@ impl App {
             return Ok(());
         }
         let (host, reason) = crate::host::default_for(&self.profile, ctx.repo.as_deref(), ctx.review.is_some());
-        if let Some(w) = host.worker() {
-            check_worker(&self.profile, w)?;
-            check_run_key(key, w)?;
+        // A worker is placed under the settings lock (`workers_save` changes a root under it
+        // once the worker has no unfinished runs), and only as this serve loaded it.
+        let _lock = match host.worker() {
+            Some(w) => {
+                let lock = crate::settings::settings_lock(&self.root)?;
+                check_worker(&self.profile, w)?;
+                check_run_key(key, w)?;
+                self.check_loaded_worker(w)?;
+                Some(lock)
+            }
+            None => None,
+        };
+        let mut placed = ctx.clone();
+        crate::host::set_host(&mut placed, host.clone());
+        self.db(|c| {
+            // The host and its `placed` event are one write: a host is never left without it.
+            let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute("UPDATE issues SET ctx=?2 WHERE key=?1", params![key, serde_json::to_string(&placed)?])?;
+            crate::host::placed_event(&tx, key, &host, reason)?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        *ctx = placed;
+        Ok(())
+    }
+
+    /// Worker `w` as the settings have it now (read under the settings lock, which the caller
+    /// holds) is the one this serve loaded; otherwise the run waits for the reload.
+    fn check_loaded_worker(&self, w: &str) -> Result<()> {
+        let fresh = profile::load(&self.root, &self.profile.name)?;
+        check_worker(&fresh, w).map_err(|e| match crate::host::wait_cause(&e) {
+            Some(_) => e,
+            None => crate::host::HostUnavailable { host: w.into(), why: format!("removed from the settings: {e:#}") }.into(),
+        })?;
+        if fresh.workers.get(w) != self.profile.workers.get(w) {
+            return Err(crate::host::HostUnavailable { host: w.into(),
+                why: "changed in the settings since `dat serve` loaded them: the run waits for the reload".into() }.into());
         }
-        crate::host::set_host(ctx, host.clone());
-        self.save_ctx(key, ctx)?;
-        self.db(|c| crate::host::placed_event(c, key, &host, reason))
+        Ok(())
     }
 
     /// Before a step that needs the run's worker: it takes the run, and answers a probe
@@ -3391,6 +3423,54 @@ mod tests {
         app.resolve_host("K-4", &mut ctx).unwrap();
         assert_eq!(ctx.host, Some(Host::Local));
         app.db(|c| { assert_eq!(placed(c, "K-4"), [("local".to_string(), "reviews stay local".to_string())]); Ok(()) }).unwrap();
+    }
+
+    /// A worker's root changes under the settings lock (`workers_save`): a default placement
+    /// waits for it, and places a run only on a worker the fresh config still has as loaded.
+    #[test]
+    fn default_placement_waits_for_the_settings_lock_and_rechecks_the_worker() {
+        use crate::host::Host;
+        let tmp = tempfile::tempdir().unwrap();
+        let app = two_worker_app(tmp.path());
+        let lock = crate::settings::settings_lock(tmp.path()).unwrap();
+        let mut ctx = Ctx { repo: Some("aym".into()), ..Default::default() };
+        std::thread::scope(|s| {
+            let placing = s.spawn(|| app.resolve_host("K-1", &mut ctx));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!placing.is_finished(), "placement waits for the settings lock");
+            std::fs::write(tmp.path().join("config/local/t/profile.yaml"),
+                "workers:\n  desk: {ssh: mrc@desk-pc.lan, root: ~/w}\n  lab: {ssh: mrc@lab.lan, root: ~/elsewhere}\nrun_on: desk\n").unwrap();
+            drop(lock);
+            let e = placing.join().unwrap().unwrap_err();
+            assert!(crate::host::wait_cause(&e).is_some_and(|(h, _)| h == "lab"), "{e:#}");
+        });
+        assert_eq!(ctx.host, None);
+        app.db(|c| { assert!(placed(c, "K-1").is_empty()); Ok(()) }).unwrap();
+        // Once the serve reloads the settings, the run is placed.
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), app.conn.into_inner().unwrap());
+        app.resolve_host("K-1", &mut ctx).unwrap();
+        assert_eq!(ctx.host, Some(Host::Worker("lab".into())));
+    }
+
+    /// Spec §3.3: a placement and its `placed` event are one write; a crash between them can't
+    /// leave a host that is never placed again.
+    #[test]
+    fn a_placement_is_saved_with_its_event_or_not_at_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = two_worker_app(tmp.path());
+        app.db(|c| {
+            c.execute(r#"INSERT INTO issues (key, state, ctx, created_at, updated_at) VALUES ('K-1', 'TRIAGE', '{"repo":"aym"}', 0, 0)"#, [])?;
+            c.execute_batch("CREATE TRIGGER crash BEFORE INSERT ON events WHEN NEW.kind = 'placed' BEGIN SELECT RAISE(ABORT, 'crash'); END")?;
+            Ok(())
+        }).unwrap();
+        let mut ctx = Ctx { repo: Some("aym".into()), ..Default::default() };
+        assert!(app.resolve_host("K-1", &mut ctx).is_err());
+        let mut stored = app.load("K-1").unwrap().2;
+        assert_eq!(stored.host, None, "no host without its placed event");
+        app.db(|c| { c.execute_batch("DROP TRIGGER crash")?; Ok(()) }).unwrap();
+        app.resolve_host("K-1", &mut stored).unwrap();
+        assert_eq!(app.load("K-1").unwrap().2.worker.as_deref(), Some("lab"));
+        app.db(|c| { assert_eq!(placed(c, "K-1"), [("lab".to_string(), "repo default".to_string())]); Ok(()) }).unwrap();
     }
 
     /// Spec §3.3 step 2: a re-triage onto another repo before any work re-resolves a `Default`
