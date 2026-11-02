@@ -114,6 +114,21 @@ impl Remote {
     }
 }
 
+/// HOME, else the home folder of this user's passwd entry (a bare environment has no HOME).
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from).or_else(|| {
+        passwd_home(&std::fs::read_to_string("/etc/passwd").ok()?, rustix::process::getuid().as_raw())
+    })
+}
+
+/// The home folder of `uid` in /etc/passwd's `name:pw:uid:gid:gecos:home:shell` lines.
+fn passwd_home(passwd: &str, uid: u32) -> Option<PathBuf> {
+    passwd.lines().find_map(|l| {
+        let f: Vec<&str> = l.split(':').collect();
+        (f.len() >= 7 && f[2].parse() == Ok(uid)).then(|| PathBuf::from(f[5]))
+    }).filter(|h| h.is_absolute())
+}
+
 /// `remote.relay`: the relay's URL and the secret that owns this host's room on it.
 #[derive(Clone, Deserialize)]
 pub struct RelayCfg {
@@ -829,6 +844,15 @@ pub(crate) fn test_bundle(root: &Path, local: &str, repos: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_passwd_home_is_the_users_entry() {
+        let pw = "root:x:0:0:root:/root:/bin/bash\nu:x:1000:1000:U:/home/u:/bin/bash\nodd:x:1001:1001::rel:/bin/sh\n";
+        assert_eq!(passwd_home(pw, 1000), Some(PathBuf::from("/home/u")));
+        assert_eq!(passwd_home(pw, 0), Some(PathBuf::from("/root")));
+        assert_eq!(passwd_home(pw, 1001), None);
+        assert_eq!(passwd_home(pw, 7), None);
+    }
 
     #[test]
     fn agent_terminal_dirs_are_absolute_or_under_home_and_a_bad_one_is_skipped() {

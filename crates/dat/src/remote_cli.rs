@@ -122,7 +122,7 @@ pub async fn serve(root: &Path, p: &crate::profile::Profile) -> Result<()> {
             println!("HOME is unset: terminals start only in repo checkouts and data/worktrees");
         }
         // Granted agent folders may lie outside HOME. Read at start: a new one there needs a restart.
-        let (dirs, bad) = p.remote.agent_dirs(home.as_deref());
+        let (dirs, bad) = p.remote.agent_dirs(crate::profile::home_dir().as_deref());
         for b in bad {
             eprintln!("warning: ignoring remote.agent_terminal_dirs entry {b}");
         }

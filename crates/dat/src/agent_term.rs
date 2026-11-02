@@ -104,16 +104,18 @@ pub fn check_cwd(cwd: &Path, root: &Path, home: Option<&Path>, grants: &[PathBuf
     let protected: Vec<PathBuf> = home.iter().flat_map(|h| PROTECTED.iter().map(move |p| h.join(p)))
         .map(|p| std::fs::canonicalize(&p).unwrap_or(p)).collect();
     let overlap = |a: &Path, b: &Path| a.starts_with(b) || b.starts_with(a);
-    if let Some(h) = &home {
-        anyhow::ensure!(!h.starts_with(&cwd), "{} is your home folder or above it: open the agent in a project folder", cwd.display());
-    }
+    // Without it, neither HOME nor its credential folders can be told apart.
+    let Some(h) = &home else {
+        bail!("{} is not a dat worktree, and your home folder is unknown (no HOME, no passwd entry): agent terminals open only in dat worktrees", cwd.display());
+    };
+    anyhow::ensure!(!h.starts_with(&cwd), "{} is your home folder or above it: open the agent in a project folder", cwd.display());
     if let Some(p) = protected.iter().find(|p| overlap(&cwd, p)) {
         bail!("{} holds or is in {}, which has credentials", cwd.display(), p.display());
     }
     // A grant of `/`, HOME or above, anything holding or inside the dat root, or holding a
     // credential folder (bound whole, it would hand that over too) grants nothing.
     let usable = |g: &Path| g.parent().is_some() && !root.starts_with(g) && !g.starts_with(&root)
-        && !home.as_ref().is_some_and(|h| h.starts_with(g)) && !protected.iter().any(|p| overlap(g, p));
+        && !h.starts_with(g) && !protected.iter().any(|p| overlap(g, p));
     let covering: Vec<PathBuf> = grants.iter().filter_map(|g| std::fs::canonicalize(g).ok()).filter(|g| cwd.starts_with(g)).collect();
     // The outermost: no other grant holds its parent, so no agent can swap it for a symlink.
     if let Some(g) = covering.iter().filter(|g| usable(g)).min_by_key(|g| g.components().count()) {
@@ -211,7 +213,7 @@ fn prepare(root: &Path, conn: &rusqlite::Connection, cwd: &Path, command: &str, 
     let codex = is_codex_command(command)?;
     let name = crate::profile::active_name(root);
     let profile = crate::profile::load(root, &name)?;
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = crate::profile::home_dir();
     let (mut grants, bad) = profile.remote.agent_dirs(home.as_deref());
     grants.extend(profile.repos.values().filter_map(|r| r.source_path()));
     let mut hint = format!(": add it to remote.agent_terminal_dirs in config/local/{name}/profile.yaml (the agent gets read and write access to it)");
@@ -403,6 +405,17 @@ mod tests {
     }
 
     #[test]
+    fn without_a_home_folder_only_dat_worktrees_open() {
+        let l = layout();
+        let grants = [l.home.join("p/aym"), l.home.join("secrets")];
+        for cwd in ["p/aym", ".ssh", "secrets"] {
+            let e = check_cwd(&l.home.join(cwd), &l.root, None, &grants, "").unwrap_err();
+            assert!(format!("{e:#}").contains("home folder is unknown"), "{cwd}: {e:#}");
+        }
+        assert!(check_cwd(&l.root.join("data/worktrees/ABC-1"), &l.root, None, &grants, "").is_ok());
+    }
+
+    #[test]
     fn a_grant_too_broad_grants_nothing() {
         let l = layout();
         // `secrets` would be fine on its own, but a grant of HOME is no grant.
@@ -412,8 +425,9 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let outer = std::fs::canonicalize(t.path()).unwrap();
         let (root, proj) = (outer.join("work/dat"), outer.join("work/proj"));
-        for d in [&root, &proj] { std::fs::create_dir_all(d).unwrap(); }
-        let e = check_cwd(&proj, &root, None, &[outer.join("work")], "").unwrap_err();
+        let home = outer.join("home");
+        for d in [&root, &proj, &home] { std::fs::create_dir_all(d).unwrap(); }
+        let e = check_cwd(&proj, &root, Some(&home), &[outer.join("work")], "").unwrap_err();
         assert!(format!("{e:#}").contains("too broad"), "{e:#}");
     }
 }
