@@ -80,7 +80,8 @@ aym:
      They have no worktree, so changing host after them costs nothing.
 
 Each resolution writes a `placed` event with the machine and the reason: `--on`, `repo default`,
-`profile default` or `upgrade`.
+`profile default`, `reviews stay local` (a PR review whose default is a worker, until Plan 2) or
+`upgrade`.
 
 ### 3.4 Starting a run with a host
 - **CLI:** `--on <worker|local>` on `dat start`, `dat start-chat` and `dat review`.

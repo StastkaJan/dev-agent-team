@@ -599,6 +599,18 @@ Say it per run with `--on <local|worker>` on `dat start`, `dat start-chat` and `
 which one is the default. PR reviews stay on this machine for now: `dat review --on desk-pc`
 is refused, and a review whose default is a worker runs here.
 
+When a step needs the run's worker and it doesn't answer (or is draining), the run goes to
+`WAITING_HOST`. It probes the worker once a minute and carries on from the step it waited in
+as soon as the worker answers. After `host_wait` minutes (default 15; set `host_wait: 30` in
+`profile.yaml`), the Inbox asks you: **Retry** waits again, **Stop** ends the run and, while
+the run has no worktree yet, you can move it to another machine. An invalid run key, a setup
+the worker can't run or a worker on another version escalate at once instead of waiting.
+
+`dat move <key> --on <local|worker>` moves a run that has no worktree yet (the run detail and
+the Inbox card have the same Move button). `dat serve` applies it between steps: it cancels
+the run's job on the old machine and pins the run to the new one. A run that already has work
+on its machine stays there, and the refusal shows up as a note on the run.
+
 ### Commands
 
 | Command | What it does |
