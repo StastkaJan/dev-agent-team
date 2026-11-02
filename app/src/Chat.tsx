@@ -167,7 +167,7 @@ export default function Chat() {
             : <div key={i} className="chat-user" title={live ? "" : "Click to edit"} onClick={() => !live && setEditing(i)}>{t.content}</div>
           : <div key={i} className={`chat-assistant${i === turns.length - 1 ? " last" : ""}`}>
               {t.thinking && <Thinking text={t.thinking} ms={t.thoughtMs} live={live && i === turns.length - 1 && !t.content} />}
-              <Markdown text={t.content} />
+              <Markdown text={t.content} done={!(live && i === turns.length - 1)} />
               {live && i === turns.length - 1 && !t.content && !t.thinking && <span className="chat-pulse">Generating…</span>}
               {!(live && i === turns.length - 1) && <div className="chat-actions">
                 <span className="muted">{t.meta}</span>
@@ -457,10 +457,10 @@ function McpPicker({ on, onToggle, onError, onNotice }: {
   );
 }
 
-function Markdown({ text }: { text: string }) {
+function Markdown({ text, done = true }: { text: string; done?: boolean }) {
   return <>{blocks(text).map((b, i) => {
     switch (b.kind) {
-      case "code": return <CodeBlock key={i} lang={b.lang} text={b.text} />;
+      case "code": return <CodeBlock key={i} lang={b.lang} text={b.text} apply={done && b.lang.startsWith("dat-config:") ? b.lang.slice(11) : undefined} />;
       case "h": { const H = `h${Math.min(b.level + 2, 6)}` as "h3"; return <H key={i}><Inl text={b.text} /></H>; }
       case "ul": return <ul key={i}>{b.items.map((x, j) => <li key={j}><Inl text={x} /></li>)}</ul>;
       case "ol": return <ol key={i}>{b.items.map((x, j) => <li key={j}><Inl text={x} /></li>)}</ol>;
@@ -485,17 +485,23 @@ function Inl({ text }: { text: string }) {
   })}</>;
 }
 
-function CodeBlock({ lang, text }: { lang: string; text: string }) {
+/// `apply`: a personal settings file the model proposed (```dat-config:<file>); dat validates it and keeps the old one on error.
+function CodeBlock({ lang, text, apply }: { lang: string; text: string; apply?: string }) {
   const [copied, setCopied] = useState(false);
+  const [applied, setApplied] = useState("");
   return (
     <div className="chat-code">
       <div className="chat-code-head">
-        <span>{lang || "text"}</span>
+        <span>{apply ? `Settings: ${apply}` : lang || "text"}</span>
+        {apply && <button className="ghost" title={applied || `Replace your personal ${apply} with this`} disabled={applied === "Applied"}
+          onClick={() => confirm(`Replace your personal ${apply} with this content?`) && invoke("settings_action", { action: "overlay", input: { file: apply, content: text } })
+            .then(() => setApplied("Applied")).catch((e) => setApplied(String(e)))}>{applied === "Applied" ? "Applied" : "Apply"}</button>}
         <button className="ghost" onClick={() => { navigator.clipboard.writeText(text); setCopied(true); setTimeout(() => setCopied(false), 1200); }}>
           {copied ? "Copied" : "Copy"}
         </button>
       </div>
       <pre><code>{text}</code></pre>
+      {applied && applied !== "Applied" && <p className="error small">{applied}</p>}
     </div>
   );
 }

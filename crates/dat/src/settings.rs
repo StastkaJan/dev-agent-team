@@ -650,6 +650,33 @@ pub async fn apply(root: &Path, conn: &Connection, action: &str, input: Value) -
             }
             read(root)
         }
+        // A whole personal overlay file from Chat (never .env); kept only if the profile still loads.
+        // ponytail: unlike "save", doesn't block repo changes under active runs; add that check if chat edits collide with runs.
+        "overlay" => {
+            let file = input["file"].as_str().context("file")?;
+            let content = input["content"].as_str().context("content")?;
+            ensure!(matches!(file, "profile.yaml" | "repos.yaml" | "mcp.yaml"), "only profile.yaml, repos.yaml or mcp.yaml can be changed");
+            serde_yaml::from_str::<serde_yaml::Value>(content).with_context(|| format!("{file} is not valid YAML"))?;
+            let name = profile::active_name(root);
+            ensure!(identifier(&name), "invalid profile name");
+            let _lock = settings_lock(root)?;
+            let path = profile::overlay_dir(root, &name).join(file);
+            let old = std::fs::read(&path).ok();
+            // Only problems this change introduces block it (e.g. not a bearer key already missing in .env).
+            let problems = || -> Result<Vec<String>> { Ok(crate::mcp::validate(&crate::mcp::load(root, &name)?, &config::secrets(root)?)) };
+            let before = problems().unwrap_or_default();
+            atomic_write(&path, content.as_bytes(), false)?;
+            let check = profile::load(root, &name).and_then(|_| problems()).and_then(|after| {
+                let new: Vec<String> = after.into_iter().filter(|p| !before.contains(p)).collect();
+                ensure!(new.is_empty(), "{}", new.join("; "));
+                Ok(())
+            });
+            if let Err(e) = check {
+                match old { Some(b) => atomic_write(&path, &b, false)?, None => std::fs::remove_file(&path)? }
+                return Err(e.context(format!("{file} not changed")));
+            }
+            read(root)
+        }
         "secret" => {
             let key = input["key"].as_str().context("secret key")?;
             let value = input["value"].as_str().context("secret value")?;
@@ -1732,6 +1759,20 @@ mod tests {
         invalid["repos"][0]["api_url"] = "https://user:secret@gitlab.example.com/api/v4".into();
         assert!(apply(tmp.path(), &conn, "save", payload(&invalid)).await.is_err());
         assert_eq!(profile::load(tmp.path(), "default").unwrap().repos["calc"].api_url, "https://new.example.com/api/v4");
+    }
+
+    #[tokio::test]
+    async fn chat_overlay_keeps_the_old_file_when_the_profile_breaks() {
+        let tmp = fixture();
+        let conn = crate::db::open(&tmp.path().join("state.db")).unwrap();
+        let path = profile::overlay_dir(tmp.path(), "default").join("repos.yaml");
+        let ok = "calc:\n  vcs: github\n  workspace: me\n  base: main\n";
+        apply(tmp.path(), &conn, "overlay", json!({"file": "repos.yaml", "content": ok})).await.unwrap();
+        assert_eq!(profile::load(tmp.path(), "default").unwrap().repos["calc"].workspace, "me");
+        let bad = "calc: [1, 2]\n";
+        assert!(apply(tmp.path(), &conn, "overlay", json!({"file": "repos.yaml", "content": bad})).await.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), ok);
+        assert!(apply(tmp.path(), &conn, "overlay", json!({"file": "../../.env", "content": "X=1"})).await.is_err());
     }
 
     #[test]

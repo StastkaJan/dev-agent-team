@@ -90,7 +90,7 @@ impl Host {
     }
 
     pub async fn settings_action(&self, action: String, input: Value) -> Result<Value, String> {
-        if !matches!(action.as_str(), "save" | "profile" | "reset" | "doctor" | "secret" | "install" | "remove" | "workers" | "workers-save") {
+        if !matches!(action.as_str(), "save" | "profile" | "reset" | "doctor" | "secret" | "install" | "remove" | "workers" | "workers-save" | "overlay") {
             return Err("Unknown settings action".into());
         }
         let value = serde_json::from_str(&self.dat_input(vec!["settings".into(), "--action".into(), action], Some(input.to_string())).await?)
