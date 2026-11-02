@@ -38,3 +38,48 @@ CREATE TABLE IF NOT EXISTS cleanup (
 CREATE TABLE IF NOT EXISTS seen (
   source TEXT, external_id TEXT, hash TEXT, PRIMARY KEY (source, external_id));
 "#;
+
+/// Inserts an inbox row under the first free id of `base`, `base-1`, … (ids are per second, so
+/// two items of one kind within it would collide). `insert` runs the INSERT with the given id;
+/// only a primary-key conflict moves on to the next id, any other failure is returned.
+/// `Ok(None)` when every id is taken.
+pub fn insert_inbox_id(base: &str, mut insert: impl FnMut(&str) -> rusqlite::Result<usize>) -> rusqlite::Result<Option<String>> {
+    for n in 0..100 {
+        let id = if n == 0 { base.to_string() } else { format!("{base}-{n}") };
+        match insert(&id) {
+            Ok(_) => return Ok(Some(id)),
+            Err(rusqlite::Error::SqliteFailure(e, _)) if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::{params, Connection};
+
+    fn insert(c: &Connection, id: &str, title: &str) -> rusqlite::Result<usize> {
+        c.execute("INSERT INTO inbox (id, team_id, kind, title, body_json, state, created_at) VALUES (?1, 'k', 'q', ?2, '{}', 'open', 1)",
+            params![id, title])
+    }
+
+    #[test]
+    fn inbox_ids_skip_taken_ones_and_other_failures_surface() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(super::SCHEMA).unwrap();
+        let add = |title: &str| super::insert_inbox_id("k-q-1", |id| insert(&c, id, title));
+        assert_eq!(add("a").unwrap().as_deref(), Some("k-q-1"));
+        assert_eq!(add("b").unwrap().as_deref(), Some("k-q-1-1"));
+        assert_eq!(add("c").unwrap().as_deref(), Some("k-q-1-2"));
+        // A conflict on anything but the id is an error, not a reason to try the next id.
+        c.execute_batch("CREATE UNIQUE INDEX one_title ON inbox (title)").unwrap();
+        let e = add("a").unwrap_err();
+        assert!(e.to_string().contains("UNIQUE constraint failed: inbox.title"), "{e}");
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM inbox", [], |r| r.get::<_, i64>(0)).unwrap(), 3);
+        for n in 3..100 {
+            insert(&c, &format!("k-q-1-{n}"), &format!("t{n}")).unwrap();
+        }
+        assert_eq!(add("z").unwrap(), None);
+    }
+}

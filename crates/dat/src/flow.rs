@@ -667,18 +667,11 @@ impl App {
         let now = db::now();
         // Ids are per second: a second item of the same kind within it gets a suffix.
         let id = self.db(|c| {
-            for n in 0..100 {
-                let id = if n == 0 { format!("{key}-{kind}-{now}") } else { format!("{key}-{kind}-{now}-{n}") };
-                let added = c.execute(
-                    "INSERT OR IGNORE INTO inbox (id, team_id, kind, title, body_json, state, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6)",
-                    params![id, key, kind, title, body.to_string(), now],
-                )?;
-                if added == 1 {
-                    return Ok(id);
-                }
-            }
-            bail!("no free inbox id for {key} {kind}")
+            dat_core::schema::insert_inbox_id(&format!("{key}-{kind}-{now}"), |id| c.execute(
+                "INSERT INTO inbox (id, team_id, kind, title, body_json, state, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6)",
+                params![id, key, kind, title, body.to_string(), now],
+            ))?.with_context(|| format!("no free inbox id for {key} {kind}"))
         })?;
         self.event(key, "inbox", json!({"id": id, "kind": kind, "title": title}))?;
         Ok(id)
@@ -5273,6 +5266,11 @@ mod tests {
         let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), db::open(&tmp.path().join("data/state.db")).unwrap());
         let ids: Vec<String> = (0..3).map(|_| app.inbox_add("K-1", "pr_review", "t", json!({})).unwrap()).collect();
         assert_eq!(ids.iter().collect::<HashSet<_>>().len(), 3, "{ids:?}");
+        // Only an id conflict is retried; any other failure surfaces as itself.
+        app.db(|c| Ok(c.execute_batch("CREATE UNIQUE INDEX one_title ON inbox (title) WHERE kind = 'other'")?)).unwrap();
+        app.inbox_add("K-1", "other", "u", json!({})).unwrap();
+        let e = format!("{:#}", app.inbox_add("K-1", "other", "u", json!({})).unwrap_err());
+        assert!(e.contains("UNIQUE constraint failed: inbox.title"), "{e}");
     }
 
     #[tokio::test]

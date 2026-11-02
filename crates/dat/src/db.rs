@@ -141,12 +141,17 @@ pub fn save_cred_state(conn: &Connection, s: &CredState) -> Result<()> {
 
 /// Insert an open inbox item unless one with the same `(team_id=key, kind)` is already open.
 pub fn inbox_once(c: &Connection, key: &str, kind: &str, title: &str, body: &serde_json::Value) -> Result<()> {
-    let open: i64 = c.query_row("SELECT COUNT(*) FROM inbox WHERE team_id=?1 AND kind=?2 AND state='open'",
+    let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+    let open: i64 = tx.query_row("SELECT COUNT(*) FROM inbox WHERE team_id=?1 AND kind=?2 AND state='open'",
         params![key, kind], |r| r.get(0))?;
     if open == 0 {
-        c.execute("INSERT INTO inbox (id, team_id, kind, title, body_json, state, created_at) VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6)",
-            params![format!("{key}-{kind}-{}", now()), key, kind, title, body.to_string(), now()])?;
+        let now = now();
+        dat_core::schema::insert_inbox_id(&format!("{key}-{kind}-{now}"), |id| tx.execute(
+            "INSERT INTO inbox (id, team_id, kind, title, body_json, state, created_at) VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6)",
+            params![id, key, kind, title, body.to_string(), now]))?
+            .with_context(|| format!("no free inbox id for {key} {kind}"))?;
     }
+    tx.commit()?;
     Ok(())
 }
 
@@ -226,6 +231,22 @@ mod tests {
         assert_eq!(open(), 1);
         super::inbox_close(&c, "mcp:loki", "mcp_down").unwrap();
         assert_eq!(open(), 0);
+    }
+
+    #[test]
+    fn inbox_once_reopens_within_the_same_second() {
+        let d = tempfile::tempdir().unwrap();
+        let c = super::open(&d.path().join("s.db")).unwrap();
+        let body = serde_json::json!({});
+        let now = super::now();
+        // Closed items under this second's id and the next (the test may cross a second).
+        for t in [now, now + 1] {
+            c.execute("INSERT INTO inbox (id, team_id, kind, state, created_at) VALUES (?1, 'mcp:loki', 'mcp_down', 'closed', ?2)",
+                rusqlite::params![format!("mcp:loki-mcp_down-{t}"), t]).unwrap();
+        }
+        super::inbox_once(&c, "mcp:loki", "mcp_down", "loki down", &body).unwrap();
+        let open: i64 = c.query_row("SELECT COUNT(*) FROM inbox WHERE team_id='mcp:loki' AND state='open'", [], |r| r.get(0)).unwrap();
+        assert_eq!(open, 1);
     }
     #[test]
     fn orphan_jobs_get_closed_once() {
