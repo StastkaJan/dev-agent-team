@@ -320,6 +320,23 @@ impl Host {
         serde_json::from_value(v).map_err(|e| e.to_string())
     }
 
+    /// Register an MCP upstream; a bearer token goes over stdin, never argv.
+    pub async fn mcp_add(&self, name: String, url: String, auth: String, token: String) -> Result<(), String> {
+        let input = (auth == "bearer").then(|| format!("{token}\n"));
+        self.dat_input(vec!["mcp".into(), "add".into(), "--auth".into(), auth, "--".into(), name, url], input).await.map(|_| ())
+    }
+
+    /// Tools `server` offers, each flagged `listed` when mcp.yaml already allows it.
+    pub async fn mcp_tools(&self, server: String) -> Result<Value, String> {
+        self.dat_json(vec!["mcp".into(), "tools".into(), "--".into(), server]).await
+    }
+
+    /// Replace the tools listed for `server`; a `!` prefix asserts the tool is read-only.
+    pub async fn mcp_allow(&self, server: String, tools: Vec<String>) -> Result<(), String> {
+        let args = ["mcp".to_string(), "allow".into(), "--".into(), server].into_iter().chain(tools).collect();
+        self.dat(args).await.map(|_| ())
+    }
+
     /// OAuth login for `server`, confirming exactly the `origins` the user saw.
     pub async fn mcp_login(&self, server: String, origins: Vec<String>) -> Result<(), String> {
         let yes = format!("--yes-origins={}", origins.join(","));

@@ -682,13 +682,20 @@ pub(crate) fn save_secret(root: &Path, key: &str, value: &str) -> Result<()> {
     ensure!(
         SECRET_KEYS.contains(&key)
             || chat_keys().any(|k| *k == key)
-            || [config::CLAUDE_PREFIX, config::CODEX_PREFIX].iter().any(|p| key
+            || [config::CLAUDE_PREFIX, config::CODEX_PREFIX, "MCP_"].iter().any(|p| key
                 .strip_prefix(p)
                 .is_some_and(|s| !s.is_empty()
                     && s.bytes()
                         .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'))),
         "unsupported secret key"
     );
+    // Pastes often bring a trailing newline, or quotes from an `export X="..."` line.
+    let value = value.trim();
+    let value = ['"', '\'']
+        .iter()
+        .find_map(|q| value.strip_prefix(*q)?.strip_suffix(*q))
+        .unwrap_or(value)
+        .trim();
     ensure!(
         !value
             .chars()
@@ -1514,6 +1521,8 @@ mod tests {
                 0o600
             );
         }
+        save_secret(tmp.path(), "GITHUB_TOKEN", " \"pasted=tok\"\n").unwrap();
+        assert_eq!(config::secrets(tmp.path()).unwrap()["GITHUB_TOKEN"], "pasted=tok");
         save_secret(tmp.path(), "GITHUB_TOKEN", "").unwrap();
         assert!(!config::secrets(tmp.path())
             .unwrap()

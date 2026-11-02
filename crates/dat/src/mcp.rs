@@ -41,6 +41,78 @@ pub fn resolve_tools(cfg: &GatewayConfig, a: &Agent) -> Result<BTreeMap<String, 
     Ok(out)
 }
 
+/// Adds `name` to the profile's personal mcp.yaml (`config/local/<p>/`). `tools` starts empty:
+/// an agent can use only tools listed there. A bearer token goes to `.env` as `MCP_<NAME>_TOKEN`.
+pub fn add(root: &Path, profile: &str, name: &str, url: &str, auth: &str, token: Option<&str>) -> Result<()> {
+    use serde_yaml::{Mapping, Value};
+    if !dat_core::mcp::valid_key(name) { bail!("server name: letters, digits and - only"); }
+    if !(url.starts_with("https://") || url.starts_with("http://")) { bail!("url must start with http:// or https://"); }
+    if load(root, profile)?.servers.contains_key(name) { bail!("MCP server {name} already exists"); }
+    let mut server = Mapping::new();
+    server.insert("url".into(), url.into());
+    match auth {
+        "none" => {}
+        "oauth" => { server.insert("auth".into(), serde_yaml::from_str("{oauth: {}}")?); }
+        "bearer" => {
+            let key = format!("MCP_{}_TOKEN", name.to_uppercase().replace('-', "_"));
+            let Some(t) = token.filter(|t| !t.is_empty()) else { bail!("bearer auth needs a token") };
+            crate::settings::save_secret(root, &key, t)?;
+            server.insert("auth".into(), serde_yaml::from_str(&format!("{{bearer: {key}}}"))?);
+        }
+        _ => bail!("auth is none, bearer or oauth"),
+    }
+    server.insert("tools".into(), Value::Mapping(Mapping::new()));
+    let path = crate::profile::overlay_dir(root, profile).join("mcp.yaml");
+    let mut doc: Value = if path.exists() { serde_yaml::from_str(&std::fs::read_to_string(&path)?)? } else { Value::Mapping(Mapping::new()) };
+    let Some(top) = doc.as_mapping_mut() else { bail!("{}: not a mapping", path.display()) };
+    let servers = top.entry("servers".into()).or_insert_with(|| Value::Mapping(Mapping::new()));
+    let Some(servers) = servers.as_mapping_mut() else { bail!("{}: servers is not a mapping", path.display()) };
+    servers.insert(name.into(), Value::Mapping(server));
+    mkdir_private(path.parent().unwrap())?;
+    write_atomic(&path, serde_yaml::to_string(&doc)?.as_bytes())
+}
+
+/// Tools the upstream offers: name, description, `read_only_hint` (true, false or null).
+pub async fn upstream_tools(root: &Path, server: &str) -> Result<serde_json::Value> {
+    host_call(root, reqwest::Method::GET, &format!("/tools/{server}"), None).await
+}
+
+/// Lists `tools` under `server` in the personal mcp.yaml (the server must already be configured
+/// there). `read_only` marks tools the upstream does not declare read-only; it replaces the whole list.
+pub fn allow_tools(root: &Path, profile: &str, server: &str, tools: &[(String, bool)]) -> Result<()> {
+    use serde_yaml::{Mapping, Value};
+    let path = crate::profile::overlay_dir(root, profile).join("mcp.yaml");
+    let mut doc: Value = if path.exists() { serde_yaml::from_str(&std::fs::read_to_string(&path)?)? } else { Value::Null };
+    let Some(srv) = doc.get_mut("servers").and_then(|s| s.get_mut(server)).and_then(Value::as_mapping_mut)
+        else { bail!("{server} is not in {} (only servers added from the app can be edited)", path.display()) };
+    let mut m = Mapping::new();
+    for (t, assert_read_only) in tools {
+        let mut cfg = Mapping::new();
+        if *assert_read_only { cfg.insert("read_only".into(), true.into()); }
+        m.insert(t.as_str().into(), Value::Mapping(cfg));
+    }
+    srv.insert("tools".into(), Value::Mapping(m));
+    write_atomic(&path, serde_yaml::to_string(&doc)?.as_bytes())
+}
+
+/// Grant for one chat turn: every tool listed for `servers`, 10 minutes (the chat timeout) plus slack.
+pub fn chat_grant(root: &Path, cfg: &GatewayConfig, servers: &[String]) -> Result<crate::runner::McpJob> {
+    let mut tools = BTreeMap::new();
+    for s in servers {
+        let Some(sc) = cfg.servers.get(s) else { bail!("unknown MCP server {s}") };
+        if sc.tools.is_empty() { bail!("{s}: no tools chosen yet (MCP menu → Tools…)") }
+        tools.insert(s.clone(), sc.tools.keys().cloned().collect::<Vec<_>>());
+    }
+    let key = crate::runner::random_key()?;
+    write_grant(root, &key, &dat_core::mcp::Grant { job: format!("chat-{}", &key[..8]), role: "chat".into(), tools,
+        max_calls: 100, expires: crate::db::now() as u64 + 900 })?;
+    Ok(crate::runner::McpJob { key, servers: servers.to_vec() })
+}
+
+pub fn grant_path(root: &Path, key: &str) -> std::path::PathBuf {
+    dir(root, "grants").join(format!("{key}.json"))
+}
+
 pub fn validate(cfg: &GatewayConfig, secrets: &HashMap<String, String>) -> Vec<String> {
     let mut problems = vec![];
     for (name, s) in &cfg.servers {
@@ -444,7 +516,8 @@ pub async fn prefetch(root: &Path, cfg: &GatewayConfig, set: &str, job: &str, ro
 
 #[derive(Debug, PartialEq)]
 pub enum Callback {
-    Code { code: String, state: String },
+    /// `iss` is the RFC 9207 issuer some servers add; the gateway checks it.
+    Code { code: String, state: String, iss: Option<String> },
     Error { error: String, description: Option<String> },
 }
 
@@ -456,13 +529,13 @@ pub fn parse_cb(head: &str) -> Option<Callback> {
     if let Some(error) = get("error") {
         return Some(Callback::Error { error, description: get("error_description") });
     }
-    Some(Callback::Code { code: get("code")?, state: get("state")? })
+    Some(Callback::Code { code: get("code")?, state: get("state")?, iss: get("iss") })
 }
 
 /// Parses `GET /cb?code=..&state=..` from the first request line of the OAuth redirect.
 pub fn parse_callback(head: &str) -> Option<(String, String)> {
     match parse_cb(head)? {
-        Callback::Code { code, state } => Some((code, state)),
+        Callback::Code { code, state, .. } => Some((code, state)),
         Callback::Error { .. } => None,
     }
 }
@@ -498,7 +571,7 @@ pub async fn login_start(root: &Path, server: &str) -> Result<(Vec<String>, Stri
 /// Waits for the browser callback (5 min) and completes the exchange with the confirmed origins.
 pub async fn login_finish(root: &Path, server: &str, l: tokio::net::TcpListener, accepted: Vec<String>) -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let (code, state) = tokio::time::timeout(std::time::Duration::from_secs(300), async {
+    let (code, state, iss) = tokio::time::timeout(std::time::Duration::from_secs(300), async {
         loop {
             let Ok((mut s, _)) = l.accept().await else { continue };
             let mut buf = vec![0u8; 8192];
@@ -508,9 +581,9 @@ pub async fn login_finish(root: &Path, server: &str, l: tokio::net::TcpListener,
             };
             let reply = |body: &str, status: &str| format!("HTTP/1.1 {status}\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n{body}");
             match parse_cb(&String::from_utf8_lossy(&buf[..n])) {
-                Some(Callback::Code { code, state }) => {
+                Some(Callback::Code { code, state, iss }) => {
                     let _ = s.write_all(reply("<p>Logged in. You can close this tab.</p>", "200 OK").as_bytes()).await;
-                    return anyhow::Ok((code, state));
+                    return anyhow::Ok((code, state, iss));
                 }
                 Some(Callback::Error { error, description }) => {
                     let _ = s.write_all(reply("<p>Login failed. You can close this tab.</p>", "200 OK").as_bytes()).await;
@@ -521,13 +594,44 @@ pub async fn login_finish(root: &Path, server: &str, l: tokio::net::TcpListener,
         }
     }).await.context("no browser callback within 5 minutes")??;
     host_call(root, reqwest::Method::POST, &format!("/oauth/{server}/finish"),
-        Some(serde_json::json!({"code": code, "state": state, "accepted_origins": accepted}))).await?;
+        Some(serde_json::json!({"code": code, "state": state, "iss": iss, "accepted_origins": accepted}))).await?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn add_writes_overlay_and_token_and_refuses_duplicates() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        add(r, "p", "my-srv", "https://x.test/mcp", "bearer", Some("tok")).unwrap();
+        let cfg = load(r, "p").unwrap();
+        assert_eq!(cfg.servers["my-srv"].auth, Auth::Bearer("MCP_MY_SRV_TOKEN".into()));
+        assert!(std::fs::read_to_string(r.join(".env")).unwrap().contains("MCP_MY_SRV_TOKEN=tok"));
+        assert!(add(r, "p", "my-srv", "https://x.test/mcp", "none", None).is_err());
+        add(r, "p", "o", "http://y.test/mcp", "oauth", None).unwrap();
+        assert!(matches!(load(r, "p").unwrap().servers["o"].auth, Auth::Oauth(_)));
+        assert!(add(r, "p", "b", "ftp://x", "none", None).is_err());
+    }
+
+    #[test]
+    fn allow_replaces_tool_list_of_app_servers_only() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        add(r, "p", "s", "https://x.test/mcp", "none", None).unwrap();
+        allow_tools(r, "p", "s", &[("a".into(), false), ("b".into(), true)]).unwrap();
+        let tools = load(r, "p").unwrap().servers["s"].tools.clone();
+        assert!(!tools["a"].read_only && tools["b"].read_only);
+        let g = chat_grant(r, &load(r, "p").unwrap(), &["s".into()]).unwrap();
+        assert!(grant_path(r, &g.key).exists());
+        allow_tools(r, "p", "s", &[]).unwrap();
+        assert!(load(r, "p").unwrap().servers["s"].tools.is_empty());
+        assert!(chat_grant(r, &load(r, "p").unwrap(), &["s".into()]).is_err());
+        assert!(allow_tools(r, "p", "other", &[]).is_err());
+        assert!(chat_grant(r, &load(r, "p").unwrap(), &["nope".into()]).is_err());
+    }
 
     #[test]
     fn callback_decoding_is_byte_safe() {
@@ -540,7 +644,9 @@ mod tests {
     fn callback_error_is_classified() {
         assert_eq!(parse_cb("GET /cb?error=access_denied&error_description=No+thanks&state=s HTTP/1.1"),
             Some(Callback::Error { error: "access_denied".into(), description: Some("No thanks".into()) }));
-        assert_eq!(parse_cb("GET /cb?code=c&state=s HTTP/1.1"), Some(Callback::Code { code: "c".into(), state: "s".into() }));
+        assert_eq!(parse_cb("GET /cb?code=c&state=s HTTP/1.1"), Some(Callback::Code { code: "c".into(), state: "s".into(), iss: None }));
+        assert_eq!(parse_cb("GET /cb?code=c&state=s&iss=https%3A%2F%2Fa.test HTTP/1.1"),
+            Some(Callback::Code { code: "c".into(), state: "s".into(), iss: Some("https://a.test".into()) }));
     }
 
     #[test]

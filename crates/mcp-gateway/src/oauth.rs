@@ -271,7 +271,7 @@ pub async fn start(S(st): S<Arc<State>>, Path(server): Path<String>, Json(r): Js
 }
 
 #[derive(Deserialize)]
-pub struct FinishReq { code: String, state: String, accepted_origins: Vec<String> }
+pub struct FinishReq { code: String, state: String, #[serde(default)] iss: Option<String>, accepted_origins: Vec<String> }
 
 pub async fn finish(S(st): S<Arc<State>>, Path(server): Path<String>, Json(r): Json<FinishReq>) -> Reply {
     let path = st.oauth_dir.join(format!("{server}.json"));
@@ -289,7 +289,7 @@ pub async fn finish(S(st): S<Arc<State>>, Path(server): Path<String>, Json(r): J
     // Held across the exchange: a refresh in flight finishes first, then this login overwrites it.
     let lock = file_lock(&path);
     let _guard = lock.lock().await;
-    if let Err(e) = p.manager.exchange_code_for_token(&r.code, &r.state).await {
+    if let Err(e) = p.manager.exchange_code_for_token_with_issuer(&r.code, &r.state, r.iss.as_deref()).await {
         return fail(StatusCode::BAD_GATEWAY, st.redactor().apply(&e.to_string()));
     }
     drop(_guard);

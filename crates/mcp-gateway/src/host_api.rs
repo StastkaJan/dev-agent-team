@@ -20,6 +20,7 @@ pub fn router(state: Arc<State>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/reload", post(reload))
+        .route("/tools/{server}", get(tools))
         .route("/prefetch/{set}", post(prefetch))
         .route("/oauth/{server}/start", post(crate::oauth::start))
         .route("/oauth/{server}/finish", post(crate::oauth::finish))
@@ -35,6 +36,23 @@ async fn healthz(S(st): S<Arc<State>>) -> Json<Value> {
     // Down reasons are raw upstream error text and end up in inbox items and status output.
     let r = st.redactor();
     Json(Value::Object(ups.iter().map(|(n, u)| (n.clone(), Value::String(r.apply(&u.health().label())))).collect()))
+}
+
+/// What the upstream offers, for choosing which tools to list in mcp.yaml. Not filtered by mcp.yaml.
+async fn tools(S(st): S<Arc<State>>, Path(server): Path<String>) -> impl IntoResponse {
+    let Some(up) = st.upstream(&server) else {
+        return (StatusCode::NOT_FOUND, Json(json!({"error": format!("unknown server {server}")})));
+    };
+    match up.tools().await {
+        Ok(ts) => {
+            let r = st.redactor();
+            let list: Vec<Value> = ts.iter().map(|t| json!({"name": t.name,
+                "description": r.apply(t.description.as_deref().unwrap_or_default()),
+                "read_only_hint": t.annotations.as_ref().and_then(|a| a.read_only_hint)})).collect();
+            (StatusCode::OK, Json(Value::Array(list)))
+        }
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": st.redactor().apply(&e)}))),
+    }
 }
 
 async fn reload(S(st): S<Arc<State>>) -> impl IntoResponse {

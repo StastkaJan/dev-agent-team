@@ -368,6 +368,19 @@ enum McpCmd {
         #[arg(long)]
         origins_only: bool,
     },
+    /// Add an upstream to this profile's personal mcp.yaml. A bearer token is read from stdin.
+    Add {
+        name: String,
+        url: String,
+        /// none, bearer or oauth
+        #[arg(long, default_value = "none")]
+        auth: String,
+    },
+    /// What an upstream offers (JSON: name, description, read_only_hint).
+    Tools { server: String },
+    /// Replace the tools listed for a server added from the app. Names marked `!` are
+    /// asserted read-only (the upstream does not declare it).
+    Allow { server: String, tools: Vec<String> },
     /// Health and login state per upstream.
     Status {
         #[arg(long)]
@@ -754,6 +767,32 @@ async fn main() -> Result<()> {
             mcp::login_finish(&root, &server, l, origins).await?;
             db::inbox_close(&conn, &format!("mcp:{server}"), "mcp_login")?;
             println!("{server}: logged in");
+        }
+        Cmd::Mcp { cmd: McpCmd::Add { name, url, auth } } => {
+            let profile = profile::active_name(&root);
+            let token = if auth == "bearer" { let mut t = String::new(); std::io::stdin().read_line(&mut t)?; Some(t.trim().to_string()) } else { None };
+            mcp::add(&root, &profile, &name, &url, &auth, token.as_deref())?;
+            // Best effort: the gateway picks the server up on its next start or reload anyway.
+            if let Err(e) = mcp::ensure_gateway(&root, &mcp::load(&root, &profile)?).await { eprintln!("{name} saved; gateway not reloaded: {e}"); }
+            println!("{name}: added");
+        }
+        Cmd::Mcp { cmd: McpCmd::Tools { server } } => {
+            let mut list = mcp::upstream_tools(&root, &server).await?;
+            let cfg = mcp::load(&root, &profile::active_name(&root))?;
+            let listed = cfg.servers.get(&server).map(|s| &s.tools);
+            for t in list.as_array_mut().into_iter().flatten() {
+                let tc = listed.and_then(|l| l.get(t["name"].as_str().unwrap_or_default()));
+                t["listed"] = tc.is_some().into();
+                t["asserted_read_only"] = tc.is_some_and(|c| c.read_only).into();
+            }
+            println!("{list}");
+        }
+        Cmd::Mcp { cmd: McpCmd::Allow { server, tools } } => {
+            let profile = profile::active_name(&root);
+            let tools: Vec<(String, bool)> = tools.iter().map(|t| match t.strip_prefix('!') { Some(n) => (n.to_string(), true), None => (t.clone(), false) }).collect();
+            mcp::allow_tools(&root, &profile, &server, &tools)?;
+            mcp::ensure_gateway(&root, &mcp::load(&root, &profile)?).await?;
+            println!("{server}: {} tools listed", tools.len());
         }
         Cmd::Mcp { cmd: McpCmd::Status { json } } => {
             // Read-only: never starts the gateway or creates files (Settings polls this).

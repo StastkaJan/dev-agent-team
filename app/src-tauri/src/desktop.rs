@@ -88,6 +88,15 @@ async fn mcp_status() -> Result<Value, String> { host().mcp_status().await }
 async fn mcp_login_origins(server: String) -> Result<Vec<String>, String> { host().mcp_login_origins(server).await }
 
 #[tauri::command]
+async fn mcp_add(name: String, url: String, auth: String, token: String) -> Result<(), String> { host().mcp_add(name, url, auth, token).await }
+
+#[tauri::command]
+async fn mcp_tools(server: String) -> Result<Value, String> { host().mcp_tools(server).await }
+
+#[tauri::command]
+async fn mcp_allow(server: String, tools: Vec<String>) -> Result<(), String> { host().mcp_allow(server, tools).await }
+
+#[tauri::command]
 async fn mcp_login(server: String, origins: Vec<String>) -> Result<(), String> { host().mcp_login(server, origins).await }
 
 /// My tickets from the tracker with their team state.
@@ -182,7 +191,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
         .invoke_handler(commands::shared_handler![
-            refresh_creds, mcp_status, mcp_login_origins, mcp_login, open_url, tickets, start_ticket, start_chat, ticket, log_ui_error,
+            refresh_creds, mcp_status, mcp_login_origins, mcp_login, mcp_add, mcp_tools, mcp_allow, open_url, tickets, start_ticket, start_chat, ticket, log_ui_error,
             chat, chat_stop, chat_providers, settings, settings_action, worker_status, worker_check,
             worker_setup, open_config, usage, usage_actions, usage_series, quota_series,
             terms::term_roots, terms::term_list, terms::term_creds, terms::term_new, terms::term_kill, terms::term_attach,
