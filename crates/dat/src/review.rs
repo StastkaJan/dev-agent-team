@@ -427,10 +427,13 @@ impl App {
             return Ok(IssueState::Done);
         }
         let source = repo.ensure_source(&self.root, &name).await?;
-        // 1-2: pinned on this machine and recorded first; a retry finishes this same pass.
+        // 1-2: pinned on this machine and recorded first; a retry finishes this same pass,
+        // unless the PR has moved past its head since (Bitbucket gives a prefix; empty is
+        // unknown): then a new generation is pinned, so the pass is for the PR's head.
+        let moved = |head: &str| !info.head.is_empty() && !head.starts_with(&info.head);
         let pass = match Self::rv(ctx)?.pending.clone() {
-            Some(p) => p,
-            None => {
+            Some(p) if !moved(&p.head) => p,
+            _ => {
                 let gen = Self::rv(ctx)?.gen + 1;
                 let last = Self::rv(ctx)?.last_reviewed.clone();
                 let pins = git::fetch_pr(&source, key, gen, &vcs.fetch_ref(info.id, &info.branch), &info.dest, last.as_deref())?;

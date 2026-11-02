@@ -3117,22 +3117,51 @@ mod tests {
         assert!(saved.remote_op.is_none());
         let pending = saved.review.unwrap().pending.unwrap();
         assert_eq!((pending.gen, pending.head.as_str()), (1, head.as_str()));
-        // The PR moves meanwhile; the retry still finishes generation 1 at the pinned head.
-        let g = |a: &[&str]| crate::worker::testing::git(&src, a);
-        g(&["checkout", "-q", "feature"]);
-        std::fs::write(src.join("f"), "moved").unwrap();
-        g(&["commit", "-qam", "moved"]);
-        g(&["checkout", "-q", "master"]);
+        // The retry finishes generation 1 at the pinned head.
         std::fs::remove_dir(&wt).unwrap();
         let (_, _, mut ctx) = app.load(&key).unwrap();
         assert_eq!(app.review_context(&key, &mut ctx).await.unwrap(), IssueState::ReviewLoop);
         let r = ctx.review.unwrap();
-        assert_eq!((r.gen, r.head.as_str()), (1, head.as_str()), "a pass never mixes heads");
+        assert_eq!((r.gen, r.head.as_str(), r.info.head.as_str()), (1, head.as_str(), head.as_str()));
+        assert_eq!(crate::worker::testing::git(&src, &["rev-parse", &format!("refs/dat/{key}/1/head")]), head);
         assert_eq!(state, IssueState::ReviewContext);
         let ended: Vec<String> = app.db(|c| Ok(c.prepare("SELECT json FROM events WHERE kind='job_finished' AND job_id='job-old'")?
             .query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)).unwrap();
         assert_eq!(ended.len(), 1, "{ended:?}");
         assert!(ended[0].contains("stale: a new review pass"), "{ended:?}");
+    }
+
+    #[tokio::test]
+    async fn a_pending_pass_the_pr_moved_past_is_replaced_by_a_new_generation() {
+        let (tmp, src, head) = review_root();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), db::open(&tmp.path().join("data/state.db")).unwrap());
+        let key = enqueue_pr(&app, &HostChoice::Default).await;
+        app.step(&key).await.unwrap();
+        let wt = tmp.path().join("data/worktrees").join(&key);
+        std::fs::create_dir_all(&wt).unwrap();
+        let (_, _, mut ctx) = app.load(&key).unwrap();
+        assert!(app.review_context(&key, &mut ctx).await.is_err());
+        let pending = app.load(&key).unwrap().2.review.unwrap().pending.unwrap();
+        assert_eq!((pending.gen, pending.head.as_str()), (1, head.as_str()));
+        // The PR moves between the pending pass's record and its activation.
+        let g = |a: &[&str]| crate::worker::testing::git(&src, a);
+        g(&["checkout", "-q", "feature"]);
+        std::fs::write(src.join("f"), "moved").unwrap();
+        g(&["commit", "-qam", "moved"]);
+        let moved = g(&["rev-parse", "HEAD"]);
+        g(&["checkout", "-q", "master"]);
+        std::fs::remove_dir(&wt).unwrap();
+        let (_, _, mut ctx) = app.load(&key).unwrap();
+        assert_eq!(app.review_context(&key, &mut ctx).await.unwrap(), IssueState::ReviewLoop);
+        let r = ctx.review.clone().unwrap();
+        assert_eq!((r.gen, r.head.as_str(), r.info.head.as_str()), (2, moved.as_str(), moved.as_str()), "a pass for the PR's head");
+        assert!(r.pending.is_none());
+        assert_eq!(git::head(&ctx.worktree.clone().unwrap()).unwrap(), moved);
+        assert_eq!(g(&["rev-parse", &format!("refs/dat/{key}/2/head")]), moved);
+        assert!(g(&["for-each-ref", "--format=%(refname)", &format!("refs/dat/{key}/1/")]).is_empty(), "old generation's refs dropped");
+        let pass: Value = app.db(|c| Ok(c.query_row("SELECT json FROM events WHERE kind='review_pass'", [], |r| r.get::<_, String>(0))?))
+            .map(|s| serde_json::from_str(&s).unwrap()).unwrap();
+        assert_eq!((pass["gen"].as_u64(), pass["head"].as_str()), (Some(2), Some(moved.as_str())));
     }
 
     #[test]
