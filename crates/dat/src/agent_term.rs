@@ -36,7 +36,16 @@ pub fn is_codex_command(command: &str) -> Result<bool> {
 /// Credential and config folders under HOME: an agent terminal never gets one, nor a folder
 /// holding one. Named exclusions, not a secret detector: a grant still hands over all it holds.
 const PROTECTED: &[&str] = &[".ssh", ".gnupg", ".aws", ".kube", ".docker", ".claude", ".codex", ".config",
-    ".local/share/keyrings", ".password-store"];
+    ".local/share", ".password-store", ".android", ".cargo", ".gradle", ".mozilla", ".pki"];
+
+/// The credential folders, canonical: `PROTECTED` under HOME, $XDG_CONFIG_HOME, and the runtime
+/// folders with service sockets (docker's, an ssh agent's).
+fn protected_dirs(home: Option<&Path>, xdg_config: Option<&Path>) -> Vec<PathBuf> {
+    home.iter().flat_map(|h| PROTECTED.iter().map(move |p| h.join(p)))
+        .chain(xdg_config.filter(|x| x.is_absolute()).map(Path::to_path_buf))
+        .chain(["/run", "/var/run"].map(PathBuf::from))
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p)).collect()
+}
 
 /// What an agent terminal binds at /work: a whole dat worktree or a whole grant, never a folder
 /// in one. An agent already working there could swap a subfolder for a symlink between the check
@@ -87,23 +96,36 @@ fn dat_worktree_of(cwd: &Path, worktrees: &Path) -> Option<PathBuf> {
 
 /// Where an agent terminal may open: in one dat worktree, or in a folder of `grants` (the
 /// person's `remote.agent_terminal_dirs`, and repo checkouts outside the dat root). Never a
-/// folder holding the dat root (its .env has every credential), anything else inside it (the
-/// worktree collections, dat's own clones), HOME or above, or a credential folder (`PROTECTED`).
-/// `hint` ends the refusal of a folder no grant covers: how to grant it.
-pub fn check_cwd(cwd: &Path, root: &Path, home: Option<&Path>, grants: &[PathBuf], hint: &str) -> Result<Workdir> {
+/// folder holding the dat root (its .env has every credential) or its data, anything else inside
+/// them (the worktree collections, dat's own clones), HOME or above, or a folder holding or in a
+/// credential folder (`protected_dirs`). `hint` ends the refusal of a folder no grant covers.
+pub fn check_cwd(cwd: &Path, root: &Path, home: Option<&Path>, xdg_config: Option<&Path>, grants: &[PathBuf], hint: &str) -> Result<Workdir> {
     let cwd = std::fs::canonicalize(cwd).with_context(|| format!("folder {}", cwd.display()))?;
     anyhow::ensure!(cwd.is_dir(), "{} is not a folder", cwd.display());
     let root = std::fs::canonicalize(root).with_context(|| format!("dat root {}", root.display()))?;
     anyhow::ensure!(!root.starts_with(&cwd), "{} holds the dat root and its credentials: open the agent in a repository or worktree", cwd.display());
-    if cwd.starts_with(&root) {
-        let wt = dat_worktree_of(&cwd, &root.join("data/worktrees")).with_context(|| format!(
-            "{} is inside dat's own folder: an agent terminal opens there only in a dat worktree", cwd.display()))?;
-        return Workdir::new(&cwd, Mount::DatWorktree(wt));
+    // dat's own folders, also where data/ or a part of it is a symlink to another disk.
+    let mut dat = vec![root.clone()];
+    dat.extend(["data", "data/worktrees", "data/repos"].iter().filter_map(|d| std::fs::canonicalize(root.join(d)).ok()));
+    let inside = dat.iter().any(|d| cwd.starts_with(d));
+    if let Some(d) = dat.iter().find(|d| !inside && d.starts_with(&cwd)) {
+        bail!("{} holds dat's data ({}): open the agent in a repository or worktree", cwd.display(), d.display());
     }
     let home = home.and_then(|h| std::fs::canonicalize(h).ok());
-    let protected: Vec<PathBuf> = home.iter().flat_map(|h| PROTECTED.iter().map(move |p| h.join(p)))
-        .map(|p| std::fs::canonicalize(&p).unwrap_or(p)).collect();
+    let protected = protected_dirs(home.as_deref(), xdg_config);
     let overlap = |a: &Path, b: &Path| a.starts_with(b) || b.starts_with(a);
+    if inside {
+        let worktrees = root.join("data/worktrees");
+        let worktrees = std::fs::canonicalize(&worktrees).unwrap_or(worktrees);
+        let wt = dat_worktree_of(&cwd, &worktrees).with_context(|| format!(
+            "{} is inside dat's own folder: an agent terminal opens there only in a dat worktree", cwd.display()))?;
+        // A credential folder moved into it (~/.ssh a symlink to it) stays out. One holding the
+        // dat root (~/.local/share holds a release install) doesn't close its worktrees.
+        if let Some(p) = protected.iter().find(|p| p.starts_with(&wt) || (wt.starts_with(p) && !root.starts_with(p))) {
+            bail!("{} holds or is in {}, which has credentials", wt.display(), p.display());
+        }
+        return Workdir::new(&cwd, Mount::DatWorktree(wt));
+    }
     // Without it, neither HOME nor its credential folders can be told apart.
     let Some(h) = &home else {
         bail!("{} is not a dat worktree, and your home folder is unknown (no HOME, no passwd entry): agent terminals open only in dat worktrees", cwd.display());
@@ -112,9 +134,9 @@ pub fn check_cwd(cwd: &Path, root: &Path, home: Option<&Path>, grants: &[PathBuf
     if let Some(p) = protected.iter().find(|p| overlap(&cwd, p)) {
         bail!("{} holds or is in {}, which has credentials", cwd.display(), p.display());
     }
-    // A grant of `/`, HOME or above, anything holding or inside the dat root, or holding a
+    // A grant of `/`, HOME or above, anything holding or inside dat's folders, or holding a
     // credential folder (bound whole, it would hand that over too) grants nothing.
-    let usable = |g: &Path| g.parent().is_some() && !root.starts_with(g) && !g.starts_with(&root)
+    let usable = |g: &Path| g.parent().is_some() && !dat.iter().any(|d| overlap(g, d))
         && !h.starts_with(g) && !protected.iter().any(|p| overlap(g, p));
     let covering: Vec<PathBuf> = grants.iter().filter_map(|g| std::fs::canonicalize(g).ok()).filter(|g| cwd.starts_with(g)).collect();
     // The outermost: no other grant holds its parent, so no agent can swap it for a symlink.
@@ -122,7 +144,7 @@ pub fn check_cwd(cwd: &Path, root: &Path, home: Option<&Path>, grants: &[PathBuf
         return Workdir::new(&cwd, Mount::Grant(g.clone()));
     }
     if let Some(g) = covering.first() {
-        bail!("{} is granted by {}, which is too broad (`/`, your home or above, it holds or is in the dat root, or it holds a credential folder): grant the project folder", cwd.display(), g.display());
+        bail!("{} is granted by {}, which is too broad (`/`, your home or above, it holds or is in dat's folders, or it holds a credential folder): grant the project folder", cwd.display(), g.display());
     }
     // A typo or an unmounted disk: the person thinks a folder granted that isn't.
     let missing: Vec<String> = grants.iter().filter(|g| std::fs::symlink_metadata(g).is_err()).map(|g| g.display().to_string()).collect();
@@ -220,7 +242,8 @@ fn prepare(root: &Path, conn: &rusqlite::Connection, cwd: &Path, command: &str, 
     if !bad.is_empty() {
         hint += &format!("; these entries there are skipped: {}", bad.join(", "));
     }
-    let cwd = check_cwd(cwd, root, home.as_deref(), &grants, &hint)?;
+    let xdg_config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+    let cwd = check_cwd(cwd, root, home.as_deref(), xdg_config.as_deref(), &grants, &hint)?;
     let agents = config::load_agents(root)?;
     let template = agents.get(TEMPLATE).with_context(|| format!("role {TEMPLATE} is missing in config/agents.yaml"))?.clone();
     let cred = pick(conn, &config::load_credentials(root)?, codex, credential)?;
@@ -323,7 +346,7 @@ mod tests {
             "data/repos/gitlab/r2b2/aym.git", "data/worktrees/junk"] {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
-        for d in ["p/aym/src", "p/aym-other", ".ssh", ".config/x", "secrets"] {
+        for d in ["p/aym/src", "p/aym-other", ".ssh", ".config/x", ".local/share/x", ".cargo", ".android", "xdg/x", "secrets"] {
             std::fs::create_dir_all(home.join(d)).unwrap();
         }
         Layout { _t: t, home, root }
@@ -331,7 +354,7 @@ mod tests {
 
     fn check(l: &Layout, cwd: &str, grants: &[&str]) -> Result<Workdir> {
         let grants: Vec<PathBuf> = grants.iter().map(|g| l.home.join(g)).collect();
-        check_cwd(&l.home.join(cwd), &l.root, Some(&l.home), &grants, ": grant it")
+        check_cwd(&l.home.join(cwd), &l.root, Some(&l.home), None, &grants, ": grant it")
     }
 
     fn err(l: &Layout, cwd: &str, grants: &[&str]) -> String {
@@ -402,6 +425,61 @@ mod tests {
         assert!(err(&l, "", &[""]).contains("holds the dat root"));
         assert!(err(&l, ".ssh", &[".ssh"]).contains("which has credentials"));
         assert!(err(&l, ".config/x", &[".config"]).contains("which has credentials"));
+        for cwd in [".local/share/x", ".cargo", ".android"] {
+            assert!(err(&l, cwd, &[cwd]).contains("which has credentials"), "{cwd}");
+        }
+        // $XDG_CONFIG_HOME elsewhere, and the runtime folders with service sockets.
+        let e = check_cwd(&l.home.join("xdg/x"), &l.root, Some(&l.home), Some(&l.home.join("xdg")), &[l.home.join("xdg")], "").unwrap_err();
+        assert!(format!("{e:#}").contains("which has credentials"), "{e:#}");
+        let e = check_cwd(Path::new("/run"), &l.root, Some(&l.home), None, &[PathBuf::from("/run")], "").unwrap_err();
+        assert!(format!("{e:#}").contains("which has credentials"), "{e:#}");
+    }
+
+    #[test]
+    fn a_credential_folder_moved_into_a_worktree_keeps_it_closed() {
+        let l = layout();
+        let keys = l.root.join("data/worktrees/ABC-1/keys");
+        std::fs::create_dir(&keys).unwrap();
+        std::fs::remove_dir(l.home.join(".ssh")).unwrap();
+        std::os::unix::fs::symlink(&keys, l.home.join(".ssh")).unwrap();
+        for cwd in ["dat/data/worktrees/ABC-1", "dat/data/worktrees/ABC-1/src"] {
+            assert!(err(&l, cwd, &[]).contains("which has credentials"), "{cwd}");
+        }
+        assert!(check(&l, "dat/data/worktrees/chat/aym", &[]).is_ok());
+    }
+
+    #[test]
+    fn a_dat_root_in_local_share_still_opens_its_worktrees() {
+        let t = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(t.path()).unwrap();
+        let root = home.join(".local/share/dev-agent-team");
+        std::fs::create_dir_all(root.join("data/worktrees/ABC-1/.git")).unwrap();
+        std::fs::create_dir_all(home.join(".local/share/x")).unwrap();
+        assert!(check_cwd(&root.join("data/worktrees/ABC-1"), &root, Some(&home), None, &[], "").is_ok());
+        assert!(check_cwd(&home.join(".local/share/x"), &root, Some(&home), None, &[home.join(".local/share/x")], "").is_err());
+    }
+
+    #[test]
+    fn a_data_folder_on_another_disk_is_still_dats_own() {
+        let t = tempfile::tempdir().unwrap();
+        let outer = std::fs::canonicalize(t.path()).unwrap();
+        let (home, disk) = (outer.join("home"), outer.join("disk/data"));
+        let root = home.join("dat");
+        for d in ["worktrees/ABC-1/.git", "worktrees/ABC-1/src", "repos/gitlab/aym.git"] {
+            std::fs::create_dir_all(disk.join(d)).unwrap();
+        }
+        std::fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink(&disk, root.join("data")).unwrap();
+        let check = |cwd: &Path, grants: &[PathBuf]| check_cwd(cwd, &root, Some(&home), None, grants, "");
+        let src = check(&disk.join("worktrees/ABC-1/src"), &[]).unwrap();
+        assert_eq!(src, Workdir { mount: Mount::DatWorktree(disk.join("worktrees/ABC-1")), rel: "src".into() });
+        // The collections and dat's clones stay closed; a grant there grants nothing.
+        for cwd in ["worktrees", "repos/gitlab/aym.git"] {
+            let e = check(&disk.join(cwd), &[disk.join(cwd)]).unwrap_err();
+            assert!(format!("{e:#}").contains("inside dat's own folder"), "{cwd}: {e:#}");
+        }
+        let e = check(&outer.join("disk"), &[outer.join("disk")]).unwrap_err();
+        assert!(format!("{e:#}").contains("holds dat's data"), "{e:#}");
     }
 
     #[test]
@@ -409,10 +487,10 @@ mod tests {
         let l = layout();
         let grants = [l.home.join("p/aym"), l.home.join("secrets")];
         for cwd in ["p/aym", ".ssh", "secrets"] {
-            let e = check_cwd(&l.home.join(cwd), &l.root, None, &grants, "").unwrap_err();
+            let e = check_cwd(&l.home.join(cwd), &l.root, None, None, &grants, "").unwrap_err();
             assert!(format!("{e:#}").contains("home folder is unknown"), "{cwd}: {e:#}");
         }
-        assert!(check_cwd(&l.root.join("data/worktrees/ABC-1"), &l.root, None, &grants, "").is_ok());
+        assert!(check_cwd(&l.root.join("data/worktrees/ABC-1"), &l.root, None, None, &grants, "").is_ok());
     }
 
     #[test]
@@ -427,7 +505,7 @@ mod tests {
         let (root, proj) = (outer.join("work/dat"), outer.join("work/proj"));
         let home = outer.join("home");
         for d in [&root, &proj, &home] { std::fs::create_dir_all(d).unwrap(); }
-        let e = check_cwd(&proj, &root, Some(&home), &[outer.join("work")], "").unwrap_err();
+        let e = check_cwd(&proj, &root, Some(&home), None, &[outer.join("work")], "").unwrap_err();
         assert!(format!("{e:#}").contains("too broad"), "{e:#}");
     }
 }
