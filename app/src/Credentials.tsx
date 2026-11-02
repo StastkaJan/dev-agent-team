@@ -13,7 +13,14 @@ const PREFIXES = ["CLAUDE_TOKEN_", "CODEX_TOKEN_"];
 const isTokenKey = (key: string) => PREFIXES.some((p) => key.startsWith(p));
 const idOf = (key: string) => key.slice(key.indexOf("_TOKEN_") + "_TOKEN_".length).toLowerCase().replace(/_/g, "-");
 
-/// Claude subscriptions: live quota per credential, plus add / replace token / remove.
+/// Per kind: name, .env prefix, token placeholder, how to get one.
+const KINDS = {
+  claude: { name: "Claude", prefix: "CLAUDE_TOKEN_", placeholder: "sk-ant-oat… or sk-ant-api…" },
+  codex: { name: "Codex", prefix: "CODEX_TOKEN_", placeholder: "codex-chatgpt:… or sk-…" },
+} as const;
+type Kind = keyof typeof KINDS;
+
+/// Claude and Codex (ChatGPT) subscriptions: live quota per credential, plus add / replace token / remove.
 export default function Credentials({ creds }: { creds: Cred[] }) {
   // .env keys of the configured tokens.
   const [tokens, setTokens] = useState<string[]>([]);
@@ -24,6 +31,7 @@ export default function Credentials({ creds }: { creds: Cred[] }) {
   const [value, setValue] = useState("");
   const [newId, setNewId] = useState("");
   const [newToken, setNewToken] = useState("");
+  const [newKind, setNewKind] = useState<Kind>("claude");
   const [refreshing, setRefreshing] = useState(false);
   const refreshingRef = useRef(false);
 
@@ -42,24 +50,26 @@ export default function Credentials({ creds }: { creds: Cred[] }) {
     finally { refreshingRef.current = false; setRefreshing(false); }
   }, []);
 
-  const save = async (id: string, token: string, message: string) => {
+  const save = async (id: string, token: string, message: string, kind?: Kind) => {
     setBusy(true); setError(null); setNotice("");
     try {
-      await invoke("settings_action", { action: "secret", input: { key: keyOf(id), value: token } });
-      setEditing(null); setValue(""); setNewId(""); setNewToken("");
+      await invoke("settings_action", { action: "secret", input: { key: keyOf(id, kind), value: token } });
+      setEditing(null); setValue(""); setNewId(""); setNewToken(""); setNewKind("claude");
       setNotice(message);
       await loadTokens();
     } catch (e) { setError(String(e)); }
     finally { setBusy(false); }
   };
 
-  const keyOf = (id: string) => tokens.find((k) => idOf(k) === id) ?? `CLAUDE_TOKEN_${id.toUpperCase().replace(/-/g, "_")}`;
+  const keyOf = (id: string, kind: Kind = "claude") =>
+    tokens.find((k) => idOf(k) === id) ?? `${KINDS[kind].prefix}${id.toUpperCase().replace(/-/g, "_")}`;
+  const kindOf = (id: string): Kind => (keyOf(id).startsWith(KINDS.codex.prefix) ? "codex" : "claude");
   const validId = /^[a-z0-9][a-z0-9-]*$/.test(newId);
   const ids = [...new Set([...creds.map((c) => c.id), ...tokens.map(idOf)])].sort();
   return (
     <>
       <div className="toolbar">
-        <span className="muted">Claude subscriptions the team runs on. Quota is updated by every agent run; “Refresh now” re-reads it with one tiny Haiku call per subscription.</span>
+        <span className="muted">Claude and Codex (ChatGPT) subscriptions the team, agent terminals and chat run on. Quota is updated by every agent run; “Refresh now” re-reads it (one tiny Haiku call per Claude subscription, the ChatGPT usage endpoint for Codex).</span>
         <button disabled={refreshing} onClick={refresh}>{refreshing ? "Refreshing…" : "Refresh now"}</button>
       </div>
       {error && <div role="alert" className="error">{error}</div>}
@@ -73,10 +83,10 @@ export default function Credentials({ creds }: { creds: Cred[] }) {
           {ids.map((id) => {
             const c = creds.find((x) => x.id === id);
             const hasToken = tokens.some((k) => idOf(k) === id);
-            const codex = keyOf(id).startsWith("CODEX_TOKEN_");
+            const kind = KINDS[kindOf(id)];
             return (
               <tr key={id}>
-                <td>{id}{codex && <span className="muted"> (Codex)</span>}</td>
+                <td>{id}<span className="muted"> ({kind.name})</span></td>
                 <td>
                   {c ? <span className={`state s-${c.state}`}>{c.state}</span> : <span className="muted">new</span>}
                   {c?.until && c.state !== "available" && <div className="muted">until {time(c.until)}</div>}
@@ -88,7 +98,7 @@ export default function Credentials({ creds }: { creds: Cred[] }) {
                 </td>
                 <td className="nowrap">
                   {editing === id ? <>
-                    <input type="password" autoComplete="new-password" autoFocus aria-label={`New token for ${id}`} placeholder="sk-ant-…"
+                    <input type="password" autoComplete="new-password" autoFocus aria-label={`New token for ${id}`} placeholder={kind.placeholder}
                       value={value} onChange={(e) => setValue(e.target.value)} />{" "}
                     <button disabled={busy || !value} onClick={() => save(id, value, `Token for ${id} saved.`)}>Save</button>{" "}
                     <button disabled={busy} onClick={() => { setEditing(null); setValue(""); }}>Cancel</button>
@@ -106,14 +116,21 @@ export default function Credentials({ creds }: { creds: Cred[] }) {
       <section className="card">
         <h3>Add subscription</h3>
         <div className="actions add-sub">
+          <select aria-label="Kind" value={newKind} onChange={(e) => setNewKind(e.target.value as Kind)}>
+            <option value="claude">Claude</option>
+            <option value="codex">Codex (ChatGPT)</option>
+          </select>
           <input placeholder="Name, e.g. work" value={newId} onChange={(e) => setNewId(e.target.value.toLowerCase())} />
-          <input type="password" autoComplete="new-password" placeholder="Token (sk-ant-oat… or sk-ant-api…)" value={newToken} onChange={(e) => setNewToken(e.target.value)} />
+          <input type="password" autoComplete="new-password" placeholder={`Token (${KINDS[newKind].placeholder})`} value={newToken} onChange={(e) => setNewToken(e.target.value)} />
           <button className="primary" disabled={busy || !validId || !newToken || ids.includes(newId)}
-            onClick={() => save(newId, newToken, `Subscription ${newId} added.`)}>Add</button>
+            onClick={() => save(newId, newToken, `Subscription ${newId} added.`, newKind)}>Add</button>
         </div>
         <p className="muted small">
-          Get a subscription token with <code>claude setup-token</code> (or <code>scripts/credentials-add.sh {newId || "<name>"}</code>).
-          API keys work too. Tokens are saved in the app’s private .env file and are never shown again.
+          {newKind === "claude"
+            ? <>Get a Claude subscription token with <code>claude setup-token</code> (or <code>scripts/credentials-add.sh {newId || "<name>"}</code>).
+              Anthropic API keys work too.</>
+            : <>Log a ChatGPT plan in with <code>scripts/credentials-add.sh --codex {newId || "<name>"}</code>: a login made just for the team,
+              not the one your own <code>codex</code> uses (each refreshes it and logs the other out). OpenAI API keys work too.</>} Tokens are saved in the app’s private .env file and are never shown again.
           {newId && !validId && <span className="error"> Use lowercase letters, digits and dashes.</span>}
           {ids.includes(newId) && <span className="error"> {newId} exists; use Replace.</span>}
         </p>

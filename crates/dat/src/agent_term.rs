@@ -67,14 +67,14 @@ pub fn docker_args(name: &str, uid_gid: &str, token_var: &str, proxy_key: &str, 
 }
 
 /// The credential `pick` takes without a choice: one reserved for humans first, else the pool's.
-fn automatic(creds: &[Credential], states: &HashMap<String, crate::db::CredState>, codex: bool) -> Option<String> {
+pub(crate) fn automatic(creds: &[Credential], states: &HashMap<String, crate::db::CredState>, codex: bool) -> Option<String> {
     let human: Vec<Credential> = creds.iter().filter(|c| c.reserve_for_human).cloned().collect();
     let none = HashMap::new();
     crate::pool::select(&human, Some(codex), states, &none, None, crate::db::now())
         .or_else(|| crate::pool::select(creds, Some(codex), states, &none, None, crate::db::now()))
 }
 
-fn states(conn: &rusqlite::Connection, creds: &[Credential]) -> Result<HashMap<String, crate::db::CredState>> {
+pub(crate) fn states(conn: &rusqlite::Connection, creds: &[Credential]) -> Result<HashMap<String, crate::db::CredState>> {
     creds.iter().map(|c| Ok((c.id.clone(), crate::db::cred_state(conn, &c.id)?))).collect()
 }
 
@@ -113,19 +113,41 @@ pub fn list(root: &Path, conn: &rusqlite::Connection) -> Result<serde_json::Valu
     }).collect())
 }
 
-/// Runs the agent in the terminal until it exits, then returns its exit code. A hangup (the
-/// terminal was closed) or a stop removes the container; the allowlist goes either way.
-pub async fn run(root: &Path, conn: &rusqlite::Connection, cwd: &Path, command: &str, credential: Option<&str>) -> Result<i32> {
+/// What an agent terminal runs with, once every check before the container passed.
+struct Prepared {
+    codex: bool,
+    cwd: PathBuf,
+    template: Agent,
+    cred: Credential,
+    token: (String, String),
+}
+
+/// The checks before the container: the command, the folder, the role, the credential.
+fn prepare(root: &Path, conn: &rusqlite::Connection, cwd: &Path, command: &str, credential: Option<&str>) -> Result<Prepared> {
     let codex = is_codex_command(command)?;
     let profile = crate::profile::load(root, &crate::profile::active_name(root))?;
     let mut allowed: Vec<PathBuf> = profile.repos.values().filter_map(|r| r.source_path()).collect();
     allowed.push(root.join("data/worktrees"));
     let cwd = check_cwd(cwd, root, &allowed)?;
     let agents = config::load_agents(root)?;
-    let template = agents.get(TEMPLATE).with_context(|| format!("role {TEMPLATE} is missing in config/agents.yaml"))?;
+    let template = agents.get(TEMPLATE).with_context(|| format!("role {TEMPLATE} is missing in config/agents.yaml"))?.clone();
     let cred = pick(conn, &config::load_credentials(root)?, codex, credential)?;
     let token = cred.token(root)?;
     runner::check_token_var(&token.0)?;
+    Ok(Prepared { codex, cwd, template, cred, token })
+}
+
+/// Whether `run` would start: `dat remote serve` asks before it opens the terminal, so a
+/// refusal is an error where the person asked, not a terminal that ends at once.
+pub fn check(root: &Path, conn: &rusqlite::Connection, cwd: &Path, command: &str, credential: Option<&str>) -> Result<()> {
+    prepare(root, conn, cwd, command, credential).map(|_| ())
+}
+
+/// Runs the agent in the terminal until it exits, then returns its exit code. A hangup (the
+/// terminal was closed) or a stop removes the container; the allowlist goes either way.
+pub async fn run(root: &Path, conn: &rusqlite::Connection, cwd: &Path, command: &str, credential: Option<&str>) -> Result<i32> {
+    let Prepared { codex, cwd, template, cred, token } = prepare(root, conn, cwd, command, credential)?;
+    let template = &template;
     runner::ensure_network(root)?;
 
     let key = runner::random_key()?;
