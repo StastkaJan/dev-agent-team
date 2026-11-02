@@ -39,12 +39,14 @@ const PROTECTED: &[&str] = &[".ssh", ".gnupg", ".aws", ".kube", ".docker", ".cla
     // keyrings too: a symlink's target is protected only when named.
     ".local/share", ".local/share/keyrings", ".password-store", ".android", ".cargo", ".gradle", ".mozilla", ".pki"];
 
-/// The credential folders, canonical: `PROTECTED` under HOME, $XDG_CONFIG_HOME, and the runtime
-/// folders with service sockets (docker's, an ssh agent's).
+/// The credential folders, canonical: `PROTECTED` under HOME, $XDG_CONFIG_HOME, and where the
+/// service sockets are (the user's runtime folder with an ssh agent's, docker's, containerd's,
+/// podman's). Not all of /run: udisks mounts other disks in /run/media.
 fn protected_dirs(homes: &[PathBuf], xdg_config: Option<&Path>) -> Vec<PathBuf> {
+    let runtime = format!("/run/user/{}", rustix::process::getuid().as_raw());
     homes.iter().flat_map(|h| PROTECTED.iter().map(move |p| h.join(p)))
         .chain(xdg_config.filter(|x| x.is_absolute()).map(Path::to_path_buf))
-        .chain(["/run", "/var/run"].map(PathBuf::from))
+        .chain([runtime.as_str(), "/run/docker.sock", "/var/run/docker.sock", "/run/containerd", "/run/podman"].map(PathBuf::from))
         .map(|p| std::fs::canonicalize(&p).unwrap_or(p)).collect()
 }
 
@@ -458,8 +460,26 @@ mod tests {
         // $XDG_CONFIG_HOME elsewhere, and the runtime folders with service sockets.
         let e = check_cwd(&l.home.join("xdg/x"), &l.root, &[l.home.clone()], Some(&l.home.join("xdg")), &[l.home.join("xdg")], "").unwrap_err();
         assert!(format!("{e:#}").contains("which has credentials"), "{e:#}");
+        // `/run` holds the sockets' folders.
         let e = check_cwd(Path::new("/run"), &l.root, &[l.home.clone()], None, &[PathBuf::from("/run")], "").unwrap_err();
         assert!(format!("{e:#}").contains("which has credentials"), "{e:#}");
+    }
+
+    #[test]
+    fn the_socket_folders_are_protected_but_not_disks_in_run_media() {
+        let runtime = PathBuf::from(format!("/run/user/{}", rustix::process::getuid().as_raw()));
+        let p = protected_dirs(&[], None);
+        let canon = |s: &str| std::fs::canonicalize(s).unwrap_or_else(|_| s.into());
+        for want in [runtime.clone(), canon("/run/docker.sock"), canon("/var/run/docker.sock"), canon("/run/containerd"), canon("/run/podman")] {
+            assert!(p.contains(&want), "{want:?} in {p:?}");
+        }
+        let disk = Path::new("/run/media/u/Data/proj");
+        assert!(!p.iter().any(|p| disk.starts_with(p) || p.starts_with(disk)), "{p:?}");
+        if runtime.is_dir() {
+            let l = layout();
+            let e = check_cwd(&runtime, &l.root, &[l.home.clone()], None, &[runtime.clone()], "").unwrap_err();
+            assert!(format!("{e:#}").contains("which has credentials"), "{e:#}");
+        }
     }
 
     #[test]
