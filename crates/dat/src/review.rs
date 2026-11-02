@@ -102,11 +102,14 @@ pub fn enqueue_review_with_package(c: &Connection, repo: &str, info: &PrInfo, vi
     }
     c.execute("DELETE FROM stop_requests WHERE key=?1", [&key])?;
     c.execute("DELETE FROM move_requests WHERE key=?1", [&key])?;
+    // Generations are never reused (spec §5.2): a replaced run's and its pending cleanups'
+    // pinned refs stay apart. Inside `start_run`'s IMMEDIATE transaction.
+    let gen = db::last_review_gen(c, &key)?;
     let mut ctx = Ctx {
         package,
         instructions,
         repo: Some(repo.into()),
-        review: Some(Review { info: info.clone(), ..Default::default() }),
+        review: Some(Review { info: info.clone(), gen, ..Default::default() }),
         ..Default::default()
     };
     crate::host::choose(&mut ctx, choice);
@@ -455,7 +458,9 @@ impl App {
                 export: String::new(), source: source.clone(), branches: None,
             }).await?;
         }
-        // 5: detached at the pinned head, on the run's machine.
+        // 5: a finished run of this key on this machine is cleaned up first (spec §5.6, key
+        // reuse), so its forget can't remove the new checkout; then detached at the pinned head.
+        self.finish_cleanups(key, Some(&self.run_host(ctx))).await?;
         self.prepare_review_checkout(key, ctx, &*exec, &name, &source, &pass.head).await?;
         // 6: the remaining network reads, then the pass becomes the current one.
         let mut ticket = Self::rv(ctx)?.ticket.clone();

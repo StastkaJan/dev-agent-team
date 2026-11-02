@@ -198,6 +198,10 @@ pub struct App {
     pub remotes: Mutex<HashMap<String, Arc<crate::worker::remote::RemoteExecutor>>>,
     /// Worker runs settled since this `dat serve` started (`settle_remote`, Task 10).
     pub settled: Mutex<HashSet<String>>,
+    /// Set while a cleanup pass runs, so passes don't overlap.
+    pub cleaning: Arc<std::sync::atomic::AtomicBool>,
+    /// One turn per key: the cleanup loop and a new run of the key never interleave.
+    pub cleanup_turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 struct RunningCredential<'a> {
@@ -226,7 +230,8 @@ pub(crate) fn write_tx(c: &Connection) -> rusqlite::Result<rusqlite::Transaction
 
 /// Writes a run's state, prev_state and ctx (in a `write_tx`). A transition is logged, and the cards it moved
 /// past closed, once: a step saving a state that `finish_review` already wrote adds nothing.
-fn write_state(c: &rusqlite::Connection, key: &str, from: IssueState, to: IssueState, prev: Option<IssueState>, ctx: &Ctx) -> Result<()> {
+fn write_state(c: &rusqlite::Connection, key: &str, from: IssueState, to: IssueState, prev: Option<IssueState>, ctx: &Ctx,
+               cleanup: Option<&db::Cleanup>) -> Result<()> {
     let stored: Option<String> = c.query_row("SELECT state FROM issues WHERE key=?1", [key], |r| r.get(0)).optional()?;
     c.execute(
         "UPDATE issues SET state=?2, prev_state=?3, ctx=?4, repo=?5, updated_at=?6 WHERE key=?1",
@@ -240,6 +245,10 @@ fn write_state(c: &rusqlite::Connection, key: &str, from: IssueState, to: IssueS
                AND id IS NOT ?2 AND (kind != 'pr_ready' OR ?3)",
             params![key, ctx.inbox, to == IssueState::Done],
         )?;
+    }
+    // What a review's end state leaves behind (spec §5.6), once: not again on a run already DONE.
+    if let Some(i) = cleanup.filter(|_| stored.as_deref() != Some(state_str(IssueState::Done).as_str())) {
+        db::add_cleanup(c, i)?;
     }
     Ok(())
 }
@@ -489,12 +498,110 @@ impl App {
     }
 
     fn save(&self, key: &str, from: IssueState, to: IssueState, prev: Option<IssueState>, ctx: &Ctx) -> Result<()> {
+        // Computed outside `App::db`: what the end state leaves behind, written with it.
+        let intent = if to == IssueState::Done && from != IssueState::Done { self.cleanup_intent(key, ctx) } else { None };
         self.db(|c| {
             let tx = write_tx(c)?;
-            write_state(&tx, key, from, to, prev, ctx)?;
+            // Spec §5.6: the end state and the cleanup intent are one write; the state change
+            // never waits for the worker.
+            write_state(&tx, key, from, to, prev, ctx, intent.as_ref())?;
             tx.commit()?;
             Ok(())
         })
+    }
+
+    /// A PR review that ends with a checkout (or one being made) or pinned refs: what removes
+    /// them. Issue runs keep their worktree at DONE (requested changes resume them).
+    fn cleanup_intent(&self, key: &str, ctx: &Ctx) -> Option<db::Cleanup> {
+        let r = ctx.review.as_ref()?;
+        if ctx.worktree.is_none() && ctx.worktree_intent.is_none() && ctx.source.is_none() {
+            return None;
+        }
+        let host = ctx.worktree_intent.clone().unwrap_or_else(|| self.run_host(ctx));
+        let root = host.worker().and_then(|w| self.profile.workers.get(w)).map(|w| w.root.clone()).unwrap_or_default();
+        // An op is followed on the worker it was recorded on (Plan 1), whatever the host.
+        let (op, op_worker) = ctx.remote_op.as_ref().map_or((None, None), |o| (Some(o.op.clone()), o.worker.clone()));
+        Some(db::Cleanup {
+            key: key.into(), gen: r.pending.as_ref().map_or(r.gen, |p| p.gen.max(r.gen)), host: host.name().into(),
+            root, source: ctx.source.clone(), op, op_worker,
+        })
+    }
+
+    /// Runs the cleanups of `key` (on `host` only, when given): its op cancelled, its checkout
+    /// forgotten, its pinned refs dropped, then the row. Under the key's cleanup turn, so the
+    /// loop and a new run of the key never interleave. A failure counts toward the row's backoff.
+    pub(crate) async fn finish_cleanups(&self, key: &str, host: Option<&Host>) -> Result<()> {
+        let turn = self.cleanup_turns.lock().unwrap().entry(key.to_string()).or_default().clone();
+        let _turn = turn.lock().await;
+        let rows = self.db(|c| db::cleanups_on(c, key, host.map(Host::name)))?;
+        for row in rows {
+            let on = |name: &str| -> Result<Arc<dyn Executor>> {
+                Ok(match Host::parse(name) {
+                    Host::Local => Arc::new(LocalExecutor::new(&self.root, self.profile.boxes.clone())),
+                    Host::Worker(w) => self.remote(&w)?,
+                })
+            };
+            let done = async {
+                if let Some(op) = &row.op {
+                    let exec = on(row.op_worker.as_deref().unwrap_or(&row.host))?;
+                    exec.cancel(op).await?;
+                    exec.ack(op)?;
+                }
+                on(&row.host)?.forget(key).await?;
+                if let Some(src) = &row.source {
+                    git::drop_review_refs(src, key, row.gen + 1)?;
+                }
+                anyhow::Ok(())
+            };
+            // The loop doesn't wait out an outage; a run does, and gets the worker's own error
+            // (`WorkerLost` waits as WAITING_HOST).
+            let done = match host {
+                None => tokio::time::timeout(std::time::Duration::from_secs(60), done).await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer within 60 s"))),
+                Some(_) => done.await,
+            };
+            match done {
+                Ok(()) => self.db(|c| {
+                    c.execute("DELETE FROM cleanup WHERE key = ?1 AND gen = ?2", params![key, row.gen])?;
+                    Ok(())
+                })?,
+                Err(e) => {
+                    let err = format!("{e:#}");
+                    self.db(|c| {
+                        c.execute(
+                            "UPDATE cleanup SET tries = tries + 1, error = ?3,
+                               next_at = ?4 + 60 * MIN(30, 1 << MIN(tries, 5)) WHERE key = ?1 AND gen = ?2",
+                            params![key, row.gen, err, db::now()],
+                        )?;
+                        Ok(())
+                    })?;
+                    return Err(e.context(format!("cleaning up {key} (generation {}) on {}", row.gen, row.host)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Every minute from `serve`: due cleanups, each on its own machine; failures wait their
+    /// backoff (1, 2, 4 … 30 min).
+    pub(crate) async fn run_cleanups(self: Arc<Self>) {
+        use std::sync::atomic::Ordering;
+        if self.cleaning.swap(true, Ordering::SeqCst) { return; }
+        let _pass = ClearOnDrop(&self.cleaning);
+        let keys: Vec<String> = match self.db(|c| db::due_cleanups(c, db::now())) {
+            Ok(rows) => {
+                let mut keys: Vec<String> = rows.into_iter().map(|r| r.key).collect();
+                keys.sort();
+                keys.dedup();
+                keys
+            }
+            Err(e) => return eprintln!("cleanup: {e:#}"),
+        };
+        for key in keys {
+            if let Err(e) = self.finish_cleanups(&key, None).await {
+                eprintln!("cleanup: {e:#}");
+            }
+        }
     }
 
     pub(crate) fn save_ctx(&self, key: &str, ctx: &Ctx) -> Result<()> {
@@ -943,7 +1050,7 @@ impl App {
                 tx.query_row("SELECT prev_state FROM issues WHERE key = ?1", [key], |r| r.get::<_, Option<String>>(0))?
                     .as_deref().map(parse_state).transpose()?
             } else { Some(from) };
-            write_state(&tx, key, from, to, prev, ctx)?;
+            write_state(&tx, key, from, to, prev, ctx, None)?;
             tx.commit()?;
             Ok(())
         })
@@ -2633,6 +2740,7 @@ impl App {
         let revision = crate::settings::revision(&self.root)?;
         let mut next_poll = 0;
         let mut next_reap = db::now() + 60;
+        let mut next_cleanup = 0;
         let mut next_mcp_check = 0;
         loop {
             if crate::settings::revision(&self.root)? != revision {
@@ -2656,6 +2764,10 @@ impl App {
             if db::now() >= next_reap {
                 next_reap = db::now() + 60;
                 tokio::spawn(self.clone().reap_boxes());
+            }
+            if db::now() >= next_cleanup {
+                next_cleanup = db::now() + 60;
+                tokio::spawn(self.clone().run_cleanups());
             }
             if db::now() >= next_mcp_check {
                 next_mcp_check = db::now() + 60;
@@ -2870,7 +2982,8 @@ mod tests {
         App {
             profile, tracker: Tracker::Local { dir: root.into() }, creds: vec![], agents: Default::default(),
             model_override: None, conn: Mutex::new(conn), running: Default::default(), sem: tokio::sync::Semaphore::new(1),
-            active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(), root: root.into(),
+            active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(),
+            cleaning: Default::default(), cleanup_turns: Default::default(), root: root.into(),
         }
     }
 
@@ -3189,7 +3302,8 @@ mod tests {
             tracker: crate::tracker::Tracker::Local { dir: tmp.path().into() },
             creds: vec![], agents: Default::default(), model_override: None,
             conn: std::sync::Mutex::new(conn), running: Default::default(),
-            sem: tokio::sync::Semaphore::new(1), active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(), root,
+            sem: tokio::sync::Semaphore::new(1), active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(),
+            cleaning: Default::default(), cleanup_turns: Default::default(), root,
         };
         for key in ["PKG-1", review.as_str()] {
             let before = serde_json::to_value(app.load(key).unwrap().2).unwrap();
@@ -3213,6 +3327,7 @@ mod tests {
             creds: vec![], agents: Default::default(), model_override: None,
             conn: Mutex::new(conn), running: Default::default(),
             sem: tokio::sync::Semaphore::new(1), active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(),
+            cleaning: Default::default(), cleanup_turns: Default::default(),
             root: tmp.path().into(),
         };
         let open = |key: &str| app.db(|c| Ok(c.query_row(
@@ -3616,6 +3731,7 @@ mod tests {
             creds: vec![], agents: Default::default(), model_override: None,
             conn: Mutex::new(conn), running: Default::default(),
             sem: tokio::sync::Semaphore::new(1), active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(),
+            cleaning: Default::default(), cleanup_turns: Default::default(),
             root: tmp.path().into(),
         };
         let dir = tmp.path().join("data/local/prs/calc");
@@ -3680,7 +3796,8 @@ mod tests {
             tracker: Tracker::Local { dir: tmp.path().into() },
             creds: vec![], model_override: None, conn: Mutex::new(conn),
             running: Default::default(), sem: tokio::sync::Semaphore::new(0),
-            active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(), root,
+            active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(),
+            cleaning: Default::default(), cleanup_turns: Default::default(), root,
         };
         let stop = async {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -5002,5 +5119,97 @@ mod tests {
         let ctx = Ctx { repo: Some("aym".into()), worktree: Some(tmp.path().join("wt")), worker: Some("w".into()), ..Default::default() };
         let spec = app.gate_spec("A-1", &ctx).unwrap();
         assert_eq!(spec.files.iter().map(|f| (f.rel.as_str(), f.size)).collect::<Vec<_>>(), [(".env.local", 8)]);
+    }
+
+    #[test]
+    fn a_finished_review_leaves_its_cleanup_in_the_same_write() {
+        let (tmp, src, _head) = review_root();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), db::open(&tmp.path().join("data/state.db")).unwrap());
+        let mut ctx = Ctx { repo: Some("calc".into()), source: Some(src.clone()), worktree: Some(tmp.path().join("data/worktrees/calc-pr1")),
+            review: Some(crate::review::Review { gen: 3, ..Default::default() }), ..Default::default() };
+        crate::host::set_host(&mut ctx, Host::Worker("w".into()));
+        app.db(|c| { c.execute("INSERT INTO issues (key, state, ctx, created_at, updated_at) VALUES ('calc-pr1','REVIEW_WATCH','{}',0,0)", [])?; Ok(()) }).unwrap();
+        app.save("calc-pr1", IssueState::ReviewWatch, IssueState::Done, None, &ctx).unwrap();
+        let rows = app.db(|c| db::due_cleanups(c, i64::MAX)).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].gen, rows[0].host.as_str(), rows[0].root.as_str(), rows[0].source.as_deref()), (3, "w", "/unused", Some(src.as_path())));
+        // An issue run keeps its worktree: no row.
+        let issue = Ctx { worktree: Some("/w".into()), ..Default::default() };
+        app.db(|c| { c.execute("INSERT INTO issues (key, state, ctx, created_at, updated_at) VALUES ('T-1','PR_MONITOR','{}',0,0)", [])?; Ok(()) }).unwrap();
+        app.save("T-1", IssueState::PrMonitor, IssueState::Done, None, &issue).unwrap();
+        assert_eq!(app.db(|c| db::due_cleanups(c, i64::MAX)).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_cleanup_row_records_the_worker_its_op_runs_on() {
+        let (tmp, src, _head) = review_root();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), db::open(&tmp.path().join("data/state.db")).unwrap());
+        let mut ctx = Ctx { repo: Some("calc".into()), source: Some(src), review: Some(crate::review::Review { gen: 1, ..Default::default() }),
+            remote_op: Some(RemoteOp { op: "op-1".into(), worker: Some("w".into()), ..Default::default() }), ..Default::default() };
+        crate::host::set_host(&mut ctx, Host::Local);
+        app.db(|c| { c.execute("INSERT INTO issues (key, state, ctx, created_at, updated_at) VALUES ('calc-pr1','REVIEW_LOOP','{}',0,0)", [])?; Ok(()) }).unwrap();
+        app.save("calc-pr1", IssueState::ReviewLoop, IssueState::Done, None, &ctx).unwrap();
+        let rows = app.db(|c| db::due_cleanups(c, i64::MAX)).unwrap();
+        assert_eq!((rows[0].host.as_str(), rows[0].op.as_deref(), rows[0].op_worker.as_deref()), ("local", Some("op-1"), Some("w")));
+        assert_eq!(app.db(|c| db::cleanups_on(c, "calc-pr1", Some("local"))).unwrap().len(), 1);
+        assert!(app.db(|c| db::cleanups_on(c, "calc-pr1", Some("w"))).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reused_review_key_gets_a_new_generation() {
+        let (tmp, _src, _head) = review_root();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), db::open(&tmp.path().join("data/state.db")).unwrap());
+        let key = enqueue_pr(&app, &HostChoice::Default).await;
+        let (_, _, mut ctx) = app.load(&key).unwrap();
+        ctx.review.as_mut().unwrap().gen = 2;
+        app.db(|c| db::add_cleanup(c, &db::Cleanup { key: key.clone(), gen: 4, host: "local".into(), root: String::new(), source: None, op: None, op_worker: None })).unwrap();
+        app.save(&key, IssueState::ReviewWatch, IssueState::Done, None, &ctx).unwrap();
+        let again = enqueue_pr(&app, &HostChoice::Default).await;
+        assert_eq!(again, key);
+        assert_eq!(app.load(&key).unwrap().2.review.unwrap().gen, 4, "the next pass is generation 5");
+    }
+
+    #[tokio::test]
+    async fn a_finished_review_is_cleaned_up_on_its_worker_even_after_an_outage() {
+        let mut w = WorkerRun::new().await;
+        w.with_pr();
+        let app = Arc::new(w.app_giving_up_after(300));
+        let key = enqueue_pr(&app, &HostChoice::Explicit(Host::Worker("w".into()))).await;
+        while app.load(&key).unwrap().0 != IssueState::MyReview { app.step(&key).await.unwrap(); }
+        let wt = app.load(&key).unwrap().2.worktree.unwrap();
+        app.db(|c| { db::request_stop(c, &key)?; Ok(()) }).unwrap();
+        app.step_cancellable(&key).await.unwrap();
+        assert_eq!(app.load(&key).unwrap().0, IssueState::Done);
+        w.daemon.take().unwrap().kill();
+        app.clone().run_cleanups().await;
+        let row = app.db(|c| db::due_cleanups(c, i64::MAX)).unwrap();
+        assert_eq!(row.len(), 1, "kept for the next pass");
+        assert!(wt.exists());
+        w.daemon = Some(WorkerRun::spawn_daemon(w.worker.path(), &w.dat).await);
+        app.db(|c| { c.execute("UPDATE cleanup SET next_at = 0", [])?; Ok(()) }).unwrap();
+        app.clone().run_cleanups().await;
+        assert!(app.db(|c| db::due_cleanups(c, i64::MAX)).unwrap().is_empty());
+        assert!(!wt.exists(), "the worker's checkout is gone");
+        assert!(crate::worker::testing::git(&w.src, &["for-each-ref", &format!("refs/dat/{key}/")]).is_empty(), "and the pinned refs");
+    }
+
+    #[tokio::test]
+    async fn a_key_reused_after_a_stop_finishes_the_old_cleanup_before_its_checkout() {
+        let w = WorkerRun::new().await;
+        w.with_pr();
+        let app = w.app();
+        let key = enqueue_pr(&app, &HostChoice::Explicit(Host::Worker("w".into()))).await;
+        while app.load(&key).unwrap().0 != IssueState::MyReview { app.step(&key).await.unwrap(); }
+        app.db(|c| { db::request_stop(c, &key)?; Ok(()) }).unwrap();
+        app.step_cancellable(&key).await.unwrap(); // DONE, cleanup row for generation 1 pending
+        let again = enqueue_pr(&app, &HostChoice::Explicit(Host::Worker("w".into()))).await;
+        app.step(&again).await.unwrap();
+        app.step(&again).await.unwrap(); // REVIEW_CONTEXT: the old cleanup first, then the checkout
+        let (state, _, ctx) = app.load(&again).unwrap();
+        assert_eq!(state, IssueState::ReviewLoop);
+        assert_eq!(ctx.review.as_ref().unwrap().gen, 2);
+        assert!(ctx.worktree.unwrap().exists(), "the old forget ran before, not after, the new checkout");
+        assert!(app.db(|c| db::due_cleanups(c, i64::MAX)).unwrap().is_empty());
+        assert!(crate::worker::testing::git(&w.src, &["for-each-ref", "--format=%(refname)", &format!("refs/dat/{key}/1/")]).is_empty());
     }
 }

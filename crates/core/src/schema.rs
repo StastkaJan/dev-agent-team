@@ -31,6 +31,10 @@ CREATE TABLE IF NOT EXISTS credentials (
 CREATE TABLE IF NOT EXISTS quota_samples (
   ts INTEGER NOT NULL, credential_id TEXT NOT NULL, five_hour REAL, seven_day REAL,
   five_hour_reset INTEGER, seven_day_reset INTEGER, PRIMARY KEY (credential_id, ts));
+CREATE TABLE IF NOT EXISTS cleanup (
+  key TEXT NOT NULL, gen INTEGER NOT NULL, host TEXT NOT NULL, root TEXT NOT NULL DEFAULT '',
+  source TEXT, op TEXT, op_worker TEXT, created_at INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0,
+  error TEXT, next_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (key, gen));
 CREATE TABLE IF NOT EXISTS seen (
   source TEXT, external_id TEXT, hash TEXT, PRIMARY KEY (source, external_id));
 "#;

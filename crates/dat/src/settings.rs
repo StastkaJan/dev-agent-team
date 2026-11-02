@@ -334,6 +334,8 @@ pub fn workers_save(root: &Path, conn: &Connection, input: Value) -> Result<Valu
             "SELECT COUNT(*) FROM issues WHERE state != 'DONE'
                AND (json_extract(ctx, '$.worker') = ?1 OR json_extract(ctx, '$.remote_op.worker') = ?1)", [&n], |r| r.get(0))?;
         ensure!(unfinished == 0, "worker {n} has {unfinished} unfinished run(s): let them finish before removing it or changing its root");
+        let pending: u64 = conn.query_row("SELECT COUNT(*) FROM cleanup WHERE host = ?1 OR op_worker = ?1", [&n], |r| r.get(0))?;
+        ensure!(pending == 0, "worker {n} has {pending} pending cleanup(s) of finished reviews: keep `dat serve` running until the worker answers, then try again");
     }
     let block = if want.is_empty() {
         None
@@ -1364,6 +1366,11 @@ mod tests {
         workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": rev(), "workers": [row]})).unwrap();
         let w = &profile::load(tmp.path(), "t").unwrap().workers["desk"];
         assert!(w.drain && w.ssh.as_deref() == Some("mrc@10.0.0.9"));
+        // A finished review whose checkout on the worker isn't removed yet keeps it too.
+        conn.execute("UPDATE issues SET state = 'DONE' WHERE key = 'K-1'", []).unwrap();
+        conn.execute("INSERT INTO cleanup (key, gen, host, root, created_at) VALUES ('R-1', 1, 'desk', '~/w', 0)", []).unwrap();
+        let e = workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": rev(), "workers": []})).unwrap_err().to_string();
+        assert!(e.contains("worker desk has 1 pending cleanup"), "{e}");
     }
 
     #[test]

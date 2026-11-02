@@ -581,6 +581,8 @@ async fn main() -> Result<()> {
                 reaping: Default::default(),
                 remotes: Default::default(),
                 settled: Default::default(),
+                cleaning: Default::default(),
+                cleanup_turns: Default::default(),
                 root: root.clone(),
                 profile,
                 agents,
