@@ -148,6 +148,10 @@ pub struct Ctx {
     pub synced_sha: Option<String>,
     /// Head of what the last push put on the PR branch; later pushes add commits on top of it.
     pub pushed_sha: Option<String>,
+    /// Events (kind, data) about what this ctx records, written by the step's `save` in its
+    /// transaction: a step retried before the save never logs them twice.
+    #[serde(skip)]
+    pub(crate) save_events: Vec<(&'static str, Value)>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -544,6 +548,9 @@ impl App {
             // Spec §5.6: the end state and the cleanup intent are one write; the state change
             // never waits for the worker.
             write_state(&tx, key, from, to, prev, ctx, intent.as_ref())?;
+            for (kind, data) in &ctx.save_events {
+                db::event(&tx, Some(key), None, kind, data)?;
+            }
             tx.commit()?;
             Ok(())
         })
@@ -3157,9 +3164,31 @@ mod tests {
         assert_eq!(git::head(&ctx.worktree.clone().unwrap()).unwrap(), moved);
         assert_eq!(g(&["rev-parse", &format!("refs/dat/{key}/2/head")]), moved);
         assert!(g(&["for-each-ref", "--format=%(refname)", &format!("refs/dat/{key}/1/")]).is_empty(), "old generation's refs dropped");
+        app.save(&key, IssueState::ReviewContext, IssueState::ReviewLoop, Some(IssueState::ReviewContext), &ctx).unwrap();
         let pass: Value = app.db(|c| Ok(c.query_row("SELECT json FROM events WHERE kind='review_pass'", [], |r| r.get::<_, String>(0))?))
             .map(|s| serde_json::from_str(&s).unwrap()).unwrap();
         assert_eq!((pass["gen"].as_u64(), pass["head"].as_str()), (Some(2), Some(moved.as_str())));
+    }
+
+    #[tokio::test]
+    async fn a_review_pass_is_logged_once_with_the_save_that_activates_it() {
+        let (tmp, _src, head) = review_root();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), db::open(&tmp.path().join("data/state.db")).unwrap());
+        let key = enqueue_pr(&app, &HostChoice::Default).await;
+        app.step(&key).await.unwrap(); // DETECTED → REVIEW_CONTEXT
+        let passes = || app.db(|c| Ok(c.prepare("SELECT json FROM events WHERE kind='review_pass'")?
+            .query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?)).unwrap();
+        // The pass is activated, then the step dies before its save: nothing is logged.
+        let (_, _, mut ctx) = app.load(&key).unwrap();
+        assert_eq!(app.review_context(&key, &mut ctx).await.unwrap(), IssueState::ReviewLoop);
+        assert!(passes().is_empty());
+        // The retry finishes the same pending pass and logs it once, with the REVIEW_LOOP save.
+        app.step(&key).await.unwrap();
+        assert_eq!(app.load(&key).unwrap().0, IssueState::ReviewLoop);
+        let logged = passes();
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        let pass: Value = serde_json::from_str(&logged[0]).unwrap();
+        assert_eq!((pass["gen"].as_u64(), pass["head"].as_str()), (Some(1), Some(head.as_str())));
     }
 
     #[test]

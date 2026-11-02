@@ -505,7 +505,8 @@ impl App {
         ctx.base_sha = Some(pass.merge_base.clone());
         ctx.pr = Some(Pr { id: r.info.id, url: r.info.url.clone() });
         ctx.pr_body = Some(r.info.description.clone());
-        self.event(key, "review_pass", json!({"head": r.head, "gen": pass.gen, "incremental": r.since.is_some(), "ci": r.ci}))?;
+        // Logged with the save of the activated pass: a retry before it doesn't log it twice.
+        ctx.save_events.push(("review_pass", json!({"head": r.head, "gen": pass.gen, "incremental": r.since.is_some(), "ci": r.ci})));
         // Older generations are no longer read: `since` is pinned under this one.
         if let Err(e) = git::drop_review_refs(&source, key, pass.gen) {
             eprintln!("{key}: dropping old review refs: {e:#}");
