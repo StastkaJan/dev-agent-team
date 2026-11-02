@@ -89,6 +89,7 @@ pub fn enqueue_review_with_package(c: &Connection, repo: &str, info: &PrInfo, vi
         bail!("{key} is already with the team ({s})");
     }
     c.execute("DELETE FROM stop_requests WHERE key=?1", [&key])?;
+    c.execute("DELETE FROM move_requests WHERE key=?1", [&key])?;
     let mut ctx = Ctx {
         package,
         instructions,

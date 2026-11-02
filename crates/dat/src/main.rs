@@ -162,6 +162,13 @@ enum Cmd {
     },
     /// Stop a ticket or PR review run (the runner cancels its current step).
     Stop { key: String },
+    /// Move a run to another machine before it has a worktree.
+    Move {
+        key: String,
+        /// `local` or a LAN worker (`workers:` in config/local/<profile>/profile.yaml).
+        #[arg(long)]
+        on: String,
+    },
     /// Internal Git credential-helper protocol (tokens go directly to Git).
     #[command(hide = true)]
     GitCredential { #[arg(long)] provider: String, #[arg(long)] host: String, action: String },
@@ -692,6 +699,10 @@ async fn main() -> Result<()> {
             db::request_stop(&conn, &key)?;
             println!("Stop requested for {key}");
         }
+        Cmd::Move { key, on } => {
+            flow::move_run(&root, &profile::active_name(&root), &conn, &key, &on)?;
+            println!("Move of {key} to {on} requested; `dat serve` applies it between steps");
+        }
         Cmd::Start { key, package, subagents, instructions, on } => {
             let selection = packages::select(&root, &package, packages::Capability::Ticket, subagents)?;
             let profile = profile::load(&root, &profile::active_name(&root))?;
@@ -1059,6 +1070,13 @@ mod tests {
         }
         let cli = Cli::try_parse_from(["dat", "hosts", "--json", "--repo", "calc", "--review"]).unwrap();
         assert!(matches!(cli.cmd, Cmd::Hosts { json: true, repo: Some(ref r), review: true } if r == "calc"));
+    }
+
+    #[test]
+    fn move_takes_a_key_and_a_host() {
+        let cli = Cli::try_parse_from(["dat", "move", "T-1", "--on", "local"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Move { ref key, ref on } if key == "T-1" && on == "local"));
+        assert!(Cli::try_parse_from(["dat", "move", "T-1"]).is_err(), "--on is required");
     }
 
     #[test]

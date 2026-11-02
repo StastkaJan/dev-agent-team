@@ -106,7 +106,7 @@ Each resolution writes a `placed` event with the machine and the reason: `--on`,
   disabled, with the reason shown.
 
 ### 3.6 Moving a run before it has a worktree
-- **Where:** the Inbox card, the run detail, and `dat run move <key> --on <host>`.
+- **Where:** the Inbox card, the run detail, and `dat move <key> --on <host>`.
 - **How:** each writes a row to a new `move_requests` table, like `stop_requests`. The stepper
   applies it between steps:
   1. it settles or cancels the old host's op (a remote refiner job, for example);

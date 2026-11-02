@@ -1,7 +1,7 @@
 //! SQLite state. `events` is append-only; other tables are projections updated
 //! in the same transaction.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
@@ -60,6 +60,19 @@ pub fn request_stop(conn: &Connection, key: &str) -> Result<()> {
     if state != "DONE" {
         conn.execute("INSERT OR IGNORE INTO stop_requests (key) VALUES (?1)", [key])?;
     }
+    Ok(())
+}
+
+/// Queue a move of run `key` to `host` (spec §3.6); the runner applies it between steps. A done
+/// run, or one with work on its machine, is refused.
+pub fn request_move(conn: &Connection, key: &str, host: &str) -> Result<()> {
+    let (state, ctx): (String, String) = conn.query_row("SELECT state, ctx FROM issues WHERE key=?1", [key], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?.with_context(|| format!("no run {key}"))?;
+    anyhow::ensure!(state != "DONE", "{key} is done");
+    if let Some(h) = crate::flow::has_work(&serde_json::from_str(&ctx)?) {
+        anyhow::bail!("{key} already has work on {h}");
+    }
+    conn.execute("INSERT OR REPLACE INTO move_requests (key, host, requested_at) VALUES (?1, ?2, ?3)", params![key, host, now()])?;
     Ok(())
 }
 

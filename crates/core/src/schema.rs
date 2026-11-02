@@ -6,6 +6,7 @@ CREATE TABLE IF NOT EXISTS issues (
   size TEXT, content_hash TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
   ctx TEXT NOT NULL DEFAULT '{}');
 CREATE TABLE IF NOT EXISTS stop_requests (key TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS move_requests (key TEXT PRIMARY KEY, host TEXT NOT NULL, requested_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS teams (
   id TEXT PRIMARY KEY, issue_key TEXT, worktree TEXT, branch TEXT, state TEXT,
   created_at INTEGER NOT NULL, ended_at INTEGER);
