@@ -643,19 +643,19 @@ impl App {
     }
 
     pub(crate) fn draft_ready(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
-        let carried = std::mem::take(&mut Self::rv(ctx)?.carried);
-        let kept = carried.len();
+        let kept = Self::rv(ctx)?.carried.len();
         if kept > 0 {
+            // The fallible reads come first: an error leaves my comments carried for the retry.
             let r = Self::rv(ctx)?.clone();
             let anchors = new_side_lines(&git::diff(&Self::wt(ctx)?, &r.merge_base, false)?);
-            let findings = &mut Self::rv(ctx)?.findings;
-            for (i, c) in carried.into_iter().enumerate() {
+            let r = Self::rv(ctx)?;
+            for (i, c) in std::mem::take(&mut r.carried).into_iter().enumerate() {
                 let anchor = match anchors.get(c["file"].as_str().unwrap_or_default()) {
                     None => "outside_diff",
                     Some(lines) if c["line"].as_u64().is_some_and(|l| lines.contains(&l)) => "line",
                     Some(_) => "file",
                 };
-                findings.push(json!({"id": format!("carried-{}", i + 1), "file": c["file"], "line": c["line"],
+                r.findings.push(json!({"id": format!("carried-{}", i + 1), "file": c["file"], "line": c["line"],
                     "comment": c["text"], "severity": "nit", "source": "carried", "carried_from": c["from"],
                     "anchor": anchor}));
             }
@@ -815,7 +815,11 @@ impl App {
             .map(|c| json!({"file": c["file"], "line": c["line"], "text": c["text"], "from": sub_head}))
             .collect();
         let n = kept.len();
-        Self::rv(ctx)?.carried.extend(kept);
+        // A retry after a failed refusal (the submission is still open) carries them once.
+        let carried = &mut Self::rv(ctx)?.carried;
+        for c in kept {
+            if !carried.contains(&c) { carried.push(c); }
+        }
         self.event(key, "review_stale", json!({"reviewed": sub_head, "now": live, "kept": n, "verdict": verdict}))?;
         let short = |h: &str| h.chars().take(12).collect::<String>();
         let now = if moved { live.to_string() } else { Self::rv(ctx)?.head.clone() };

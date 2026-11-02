@@ -2745,6 +2745,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_git_error_while_drafting_keeps_carried_comments() {
+        let f = review_fixture();
+        let (_, _, mut ctx) = f.app.load(&f.key).unwrap();
+        let r = ctx.review.as_mut().unwrap();
+        let base = std::mem::replace(&mut r.merge_base, "no-such-rev".into());
+        r.carried = vec![json!({"file": "a.txt", "line": 1, "text": "mine", "from": "0ld"}),
+                         json!({"file": "b.txt", "line": 2, "text": "also mine", "from": "0ld"})];
+        assert!(f.app.draft_ready(&f.key, &mut ctx).is_err());
+        // `step` saves the ctx it escalates with.
+        f.app.save_ctx(&f.key, &ctx).unwrap();
+        let (_, _, mut ctx) = f.app.load(&f.key).unwrap();
+        assert_eq!(ctx.review.as_ref().unwrap().carried.len(), 2, "the failure loses none of my comments");
+
+        // Retry once git works again.
+        ctx.review.as_mut().unwrap().merge_base = base;
+        assert_eq!(f.app.draft_ready(&f.key, &mut ctx).unwrap(), IssueState::MyReview);
+        let r = ctx.review.unwrap();
+        assert!(r.carried.is_empty());
+        let texts: Vec<_> = r.findings.iter().filter(|x| x["source"] == "carried").map(|x| x["comment"].clone()).collect();
+        assert_eq!(texts, [json!("mine"), json!("also mine")]);
+    }
+
+    #[tokio::test]
+    async fn a_retried_stale_refusal_carries_my_comments_once() {
+        let f = review_fixture();
+        let (_, _, mut ctx) = f.app.load(&f.key).unwrap();
+        let base = std::mem::replace(&mut ctx.review.as_mut().unwrap().merge_base, "no-such-rev".into());
+        f.app.save_ctx(&f.key, &ctx).unwrap();
+        f.submit("sub-1", json!({"verdict": "comment", "summary": "", "head": "0ld",
+            "comments": [{"file": "a.txt", "line": 1, "text": "mine"}]}));
+        f.app.step(&f.key).await.unwrap();
+        let (state, _, mut ctx) = f.app.load(&f.key).unwrap();
+        assert_eq!(state, IssueState::Escalated);
+        assert_eq!(f.row_state("review"), ["answered"]);
+
+        ctx.review.as_mut().unwrap().merge_base = base;
+        f.app.save_ctx(&f.key, &ctx).unwrap();
+        f.set_state(IssueState::MyReview);
+        f.app.step(&f.key).await.unwrap();
+        let (state, _, ctx) = f.app.load(&f.key).unwrap();
+        assert_eq!(state, IssueState::MyReview);
+        let r = ctx.review.unwrap();
+        assert_eq!(r.findings.iter().filter(|x| x["source"] == "carried").count(), 1);
+    }
+
+    #[tokio::test]
     async fn a_submission_without_a_head_is_treated_as_stale() {
         let f = review_fixture();
         // Saved before submissions named their head: it may be of any earlier pass.
