@@ -42,6 +42,11 @@ pub(crate) fn worker_free(state: IssueState) -> bool {
         | CiWait | Uat | PrReady | PrMonitor | MyReview | ReviewWatch)
 }
 
+/// The worker of the run's agent op, if it names one.
+fn op_worker(ctx: &Ctx) -> Option<&str> {
+    ctx.remote_op.as_ref().and_then(|r| r.worker.as_deref())
+}
+
 /// A failed probe of `host`: the run waits for it, except for a worker that speaks another
 /// protocol, which escalates at once with its own reason (spec §3.5).
 fn probe_failed(host: &str, e: anyhow::Error) -> anyhow::Error {
@@ -154,6 +159,9 @@ pub struct RemoteOp {
     pub input: Option<String>,
     /// The `readonly_base` taken when the op started: a resumed op puts back to it.
     pub readonly_base: Option<String>,
+    /// The worker the op runs on. A job before the run is placed (the refiner, on the profile
+    /// default) is followed there, whatever the default is now. `None` in ops saved before it.
+    pub worker: Option<String>,
 }
 
 /// A stable digest of an agent call's input (FNV-1a of its JSON). Gate output is left out: a
@@ -637,6 +645,17 @@ impl App {
                     (r.credential, state, Some(r.op), recorded, Ok(out))
                 }
                 None => {
+                    // A run not placed yet (the refiner on the profile default) has only its op
+                    // to name its worker: the op is saved under the settings lock, on the worker
+                    // as the settings have it, so `workers_save` sees it before changing its root.
+                    let op_lock = match (exec.worker(), ctx.host.is_none() && ctx.worker.is_none()) {
+                        (Some(w), true) => {
+                            let lock = crate::settings::settings_lock(&self.root)?;
+                            self.check_loaded_worker(w)?;
+                            Some(lock)
+                        }
+                        _ => None,
+                    };
                     let cred_id = {
                         let states: HashMap<_, _> = self.db(|c| {
                             self.creds.iter().map(|cr| Ok((cr.id.clone(), db::cred_state(c, &cr.id)?))).collect()
@@ -669,8 +688,9 @@ impl App {
                         // Saved first: a restarted serve follows this op instead of starting over.
                         // At most one op per run (and so per job) is ever live.
                         ctx.remote_op = Some(RemoteOp { op: op.clone(), job: job_id.clone(), role: role.into(), credential: cred_id.clone(), outcome: None,
-                            input: Some(digest.clone()), readonly_base: readonly_base.clone() });
+                            input: Some(digest.clone()), readonly_base: readonly_base.clone(), worker: exec.worker().map(String::from) });
                         self.save_ctx(key, ctx)?;
+                        drop(op_lock);
                     }
                     let out = exec.agent_job(spec, &op, &mut |_: &str, sig: &Signal| pool::apply(&mut state, sig, db::now()), self.box_sink(key)).await;
                     drop(reservation);
@@ -912,7 +932,12 @@ impl App {
         })?;
         self.save(key, state, IssueState::Done, Some(state), &ctx)?;
         if let Some(r) = op {
-            if let Err(e) = self.executor(&ctx).and_then(|exec| exec.ack(&r.op)) {
+            // On the op's own worker: a run stopped before placement has no other record of it.
+            let exec = match &r.worker {
+                Some(w) => self.remote(w).map(|r| r as Arc<dyn Executor>),
+                None => self.executor(&ctx),
+            };
+            if let Err(e) = exec.and_then(|exec| exec.ack(&r.op)) {
                 eprintln!("{key}: ack {}: {e:#}", r.op);
             }
         }
@@ -1326,20 +1351,23 @@ impl App {
     }
 
     /// The machine this run's jobs use now (spec §3.3): its host, else (a record from before
-    /// hosts, in tests) its worker, else the default it will be placed on: while the repo is
-    /// unknown, the profile default.
+    /// hosts, in tests) its worker, else the worker of the op a job before placement left
+    /// (followed there whatever the default is now), else the default it will be placed on:
+    /// while the repo is unknown, the profile default.
     pub(crate) fn run_host(&self, ctx: &Ctx) -> Host {
         ctx.host.clone()
             .or_else(|| ctx.worker.clone().map(Host::Worker))
+            .or_else(|| op_worker(ctx).map(|w| Host::Worker(w.into())))
             .unwrap_or_else(|| crate::host::default_for(&self.profile, ctx.repo.as_deref(), ctx.review.is_some()).0)
     }
 
     /// Spec §3.3 step 2: a `Default` choice becomes the repo's `run_on`, else the profile's,
     /// else this machine, before the run's first worktree. A draining default leaves the host
-    /// unset and fails with `HostUnavailable`: the run waits for it (spec §3.5).
+    /// unset and fails with `HostUnavailable`: the run waits for it (spec §3.5). An op a job
+    /// before placement left on a worker is finished there first: the run is placed after.
     pub(crate) fn resolve_host(&self, key: &str, ctx: &mut Ctx) -> Result<()> {
         // A legacy record with only `worker` (an older binary, a test) keeps that machine.
-        if ctx.host.is_some() || ctx.worker.is_some() || ctx.repo.is_none() {
+        if ctx.host.is_some() || ctx.worker.is_some() || ctx.repo.is_none() || op_worker(ctx).is_some() {
             return Ok(());
         }
         let (host, reason) = crate::host::default_for(&self.profile, ctx.repo.as_deref(), ctx.review.is_some());
@@ -1397,7 +1425,8 @@ impl App {
     /// placed (without a probe: the step that needs the worker probes it). Otherwise its machine
     /// is probed; an undecided run's profile default must also take new runs (spec §3.5).
     async fn host_ready(&self, key: &str, ctx: &mut Ctx) -> Result<()> {
-        let undecided = ctx.host.is_none() && ctx.worker.is_none();
+        // A draining worker still finishes an op it has.
+        let undecided = ctx.host.is_none() && ctx.worker.is_none() && op_worker(ctx).is_none();
         if undecided && ctx.repo.is_some() {
             return self.resolve_host(key, ctx);
         }
@@ -3808,7 +3837,7 @@ mod tests {
         // As if the serve died after `job_finished`, before the run forgot the op: ctx still
         // names it, and its stored result is still there.
         ctx.remote_op = Some(RemoteOp { op: op.clone(), job: job.clone(), role: "lead".into(), credential: "c1".into(), outcome: None,
-            input: Some(input_digest(&input)), readonly_base: None });
+            input: Some(input_digest(&input)), readonly_base: None, worker: None });
         app.save_ctx("W-1", &ctx).unwrap();
         let stored = crate::runner::Outcome { output: Some(json!({"status": "done", "summary": "scripted"})), ..Default::default() };
         std::fs::write(w.laptop.path().join("data/workers/ops").join(format!("{op}.seq")),
@@ -3914,6 +3943,47 @@ mod tests {
             assert_eq!(resumed, 1);
             Ok(())
         }).unwrap();
+    }
+
+    /// A job that runs before the repo is known (the refiner) runs on the profile default
+    /// without placing the run: its op names its worker, so the run's recovery follows it there
+    /// after the default changed, and that worker's root can't change under it.
+    #[tokio::test]
+    async fn a_pre_repo_job_is_followed_on_its_own_worker_after_the_default_changes() {
+        let w = WorkerRun::new().await;
+        let local = w.laptop.path().join("config/local/t/profile.yaml");
+        std::fs::write(&local, "workers:\n  w: {root: /unused, command: ['true']}\n  lab: {root: /lab, command: ['true']}\nrun_on: w\n").unwrap();
+        std::fs::write(w.laptop.path().join("config/active_profile"), "t").unwrap();
+        let mut app = w.app();
+        app.agents.get_mut("lead").unwrap().workspace.mode = "none".into();
+        let issue: Issue = serde_json::from_str(r#"{"key":"W-1","summary":"test"}"#).unwrap();
+        app.db(|c| enqueue(c, &issue, "test")).unwrap();
+        let mut ctx = app.load("W-1").unwrap().2;
+        app.save("W-1", IssueState::Detected, IssueState::Triage, None, &ctx).unwrap();
+        let input = json!({"script_lines": 6, "gap_ms": 150});
+        let job = w.crash_mid_job(&app, &mut ctx, input.clone()).await;
+        assert_eq!(app.load("W-1").unwrap().2.remote_op.and_then(|r| r.worker).as_deref(), Some("w"));
+        // The refiner's worker keeps its root while the job runs there.
+        let rev = crate::settings::workers_read(w.laptop.path()).unwrap()["revision"].clone();
+        let rows = |w_root: &str| json!([
+            {"name": "w", "root": w_root, "jobs": 1, "command": ["true"]},
+            {"name": "lab", "root": "/lab", "jobs": 1, "command": ["true"]}]);
+        let e = app.db(|c| crate::settings::workers_save(w.laptop.path(), c, json!({"profile": "t", "revision": rev, "workers": rows("/moved")})))
+            .unwrap_err().to_string();
+        assert!(e.contains("worker w has 1 unfinished run"), "{e}");
+        // The default moves to lab (down); a restarted serve follows the op on w all the same.
+        std::fs::write(&local, "workers:\n  w: {root: /unused, command: ['true']}\n  lab: {root: /lab, command: ['true']}\nrun_on: lab\n").unwrap();
+        let mut app2 = w.app_giving_up_after(300);
+        app2.agents.get_mut("lead").unwrap().workspace.mode = "none".into();
+        let (state, _, mut ctx) = app2.load("W-1").unwrap();
+        app2.settle_remote("W-1", state, &mut ctx).await.unwrap();
+        assert!(ctx.remote_op.as_ref().is_some_and(|r| r.outcome.is_some()), "followed to its end on w");
+        let out = app2.agent("W-1", &mut ctx, "lead", input).await.unwrap();
+        assert_eq!(out["_job"], job.as_str(), "the settled outcome stands in for the call");
+        assert_eq!(transcript(w.laptop.path(), &job).lines().count(), 6, "every line once");
+        // Nothing was decided: once the repo is known, its default applies.
+        assert_eq!((ctx.host.clone(), ctx.worker.clone()), (None, None));
+        assert_eq!(app2.run_host(&ctx), Host::Worker("lab".into()));
     }
 
     #[tokio::test]

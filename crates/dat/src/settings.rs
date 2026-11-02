@@ -331,7 +331,8 @@ pub fn workers_save(root: &Path, conn: &Connection, input: Value) -> Result<Valu
             continue;
         }
         let unfinished: u64 = conn.query_row(
-            "SELECT COUNT(*) FROM issues WHERE state != 'DONE' AND json_extract(ctx, '$.worker') = ?1", [&n], |r| r.get(0))?;
+            "SELECT COUNT(*) FROM issues WHERE state != 'DONE'
+               AND (json_extract(ctx, '$.worker') = ?1 OR json_extract(ctx, '$.remote_op.worker') = ?1)", [&n], |r| r.get(0))?;
         ensure!(unfinished == 0, "worker {n} has {unfinished} unfinished run(s): let them finish before removing it or changing its root");
     }
     let block = if want.is_empty() {
