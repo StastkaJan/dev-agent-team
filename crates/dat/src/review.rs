@@ -732,11 +732,19 @@ impl App {
 
     /// Every submitted review, oldest first: "Comment only" then "Approve" posts both. Each
     /// stays open until its outcome is saved with the state it leads to, so a forge outage
-    /// keeps it for the retry and a crash right after can't strand the run in `from`.
+    /// keeps it for the retry and a crash right after can't strand the run in `from`, the
+    /// state it stays in when nothing moves the issue on.
     async fn post_reviews(&self, key: &str, ctx: &mut Ctx, from: IssueState, reviews: Vec<(String, Value)>) -> Result<IssueState> {
-        let mut state = IssueState::ReviewWatch;
+        let mut state = from;
         for (id, review) in reviews {
+            let head = Self::rv(ctx)?.head.clone();
             state = match review["verdict"].as_str().unwrap_or("") {
+                // A skip of an earlier pass says nothing about this one.
+                "skip" if review["head"].as_str().is_some_and(|h| h != head) => {
+                    self.finish_review(key, ctx, &id, from, state)?;
+                    self.event(key, "review_ignored", json!({"verdict": "skip", "reviewed": review["head"], "now": head}))?;
+                    continue;
+                }
                 "skip" => self.pass_done(key, ctx, "skipped")?,
                 v => {
                     let comments = review["comments"].as_array().cloned().unwrap_or_default();
@@ -801,8 +809,9 @@ impl App {
     /// verdict on code I didn't review. Nothing is posted; my comments come back as drafts.
     #[allow(clippy::too_many_arguments)]
     fn refuse_stale(&self, key: &str, ctx: &mut Ctx, verdict: &str, sub_head: &str, live: &str, moved: bool, comments: &[Value]) -> Result<IssueState> {
+        // Team drafts come back with the next pass's findings; only mine are carried.
         let kept: Vec<Value> = comments.iter()
-            .filter(|c| !c["text"].as_str().unwrap_or_default().trim().is_empty())
+            .filter(|c| c["source"] != "team" && !c["text"].as_str().unwrap_or_default().trim().is_empty())
             .map(|c| json!({"file": c["file"], "line": c["line"], "text": c["text"], "from": sub_head}))
             .collect();
         let n = kept.len();
@@ -812,11 +821,11 @@ impl App {
         let now = if moved { live.to_string() } else { Self::rv(ctx)?.head.clone() };
         ctx.note = Some(format!("your {verdict} was made on {} but the PR is now at {}: nothing posted; \
             {n} comment(s) kept as drafts for the next review", short(sub_head), short(&now)));
-        if moved {
-            return Ok(IssueState::ReviewContext);
-        }
         if let Some(card) = ctx.inbox.take() {
             self.db(|c| { c.execute("UPDATE inbox SET state='closed' WHERE id=?1 AND state='open'", [&card])?; Ok(()) })?;
+        }
+        if moved {
+            return Ok(IssueState::ReviewContext);
         }
         self.draft_ready(key, ctx)
     }

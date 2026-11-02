@@ -13,6 +13,8 @@ interface Review {
   pr_review: boolean;
   provider?: string;
   drafts: any[];
+  /// Review track: the PR head this diff is of.
+  head?: string | null;
 }
 interface Comment {
   file: string;
@@ -74,7 +76,7 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
   const submit = async (verdict: Verdict) => {
     setBusy(true);
     try {
-      await invoke("submit_review", { key: issueKey, verdict, summary, comments });
+      await invoke("submit_review", { key: issueKey, verdict, summary, comments, head: review.head ?? null });
       setSent(review.pr_review
         ? verdict === "skip" ? "Skipped: nothing posted." : `Submitted: ${comments.length} comment(s) get posted, verdict ${verdict}.`
         : verdict === "approve"

@@ -2762,6 +2762,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_skip_from_an_earlier_pass_leaves_this_pass_alone() {
+        let f = review_fixture();
+        f.submit("sub-1", json!({"verdict": "skip", "summary": "", "head": "0ld", "comments": []}));
+        f.app.step(&f.key).await.unwrap();
+        let (state, _, ctx) = f.app.load(&f.key).unwrap();
+        assert_eq!(state, IssueState::MyReview, "this pass still waits for my review");
+        assert_eq!(f.row_state("review"), ["closed"]);
+        assert!(ctx.review.unwrap().last_reviewed.is_none());
+        let n: i64 = f.app.db(|c| Ok(c.query_row(
+            "SELECT count(*) FROM events WHERE team_id=?1 AND kind='review_ignored'", [&f.key], |r| r.get(0))?)).unwrap();
+        assert_eq!(n, 1);
+    }
+
+    /// The author pushes again: the PR moves past the head the fixture reviewed.
+    fn push_more(f: &ReviewFixture) -> String {
+        let h1 = f.app.load(&f.key).unwrap().2.review.unwrap().head;
+        std::fs::write(f.src.join("b.txt"), "new\n").unwrap();
+        sh_git(&f.src, &["add", "."]);
+        sh_git(&f.src, &["commit", "-qm", "more"]);
+        h1
+    }
+
+    #[tokio::test]
+    async fn a_stale_submission_carries_only_my_own_comments() {
+        let f = review_fixture();
+        let h1 = push_more(&f);
+        f.submit("sub-1", json!({"verdict": "comment", "summary": "", "head": h1, "comments": [
+            {"file": "a.txt", "line": 1, "text": "team says", "source": "team"},
+            {"file": "a.txt", "line": 1, "text": "mine", "source": "me"}]}));
+        f.app.step(&f.key).await.unwrap();
+        let (_, _, ctx) = f.app.load(&f.key).unwrap();
+        assert_eq!(ctx.review.unwrap().carried, [json!({"file": "a.txt", "line": 1, "text": "mine", "from": h1})]);
+        assert_eq!(stale_events(&f)[0]["kept"], 1);
+    }
+
+    #[tokio::test]
+    async fn a_moved_pr_closes_my_review_card() {
+        let f = review_fixture();
+        let (_, _, mut ctx) = f.app.load(&f.key).unwrap();
+        let card = f.app.inbox_add(&f.key, "pr_review", "drafted", json!({})).unwrap();
+        ctx.inbox = Some(card);
+        f.app.save_ctx(&f.key, &ctx).unwrap();
+        let h1 = push_more(&f);
+        f.submit("sub-1", json!({"verdict": "comment", "summary": "", "head": h1, "comments": []}));
+        f.app.step(&f.key).await.unwrap();
+        let (state, _, ctx) = f.app.load(&f.key).unwrap();
+        assert_eq!(state, IssueState::ReviewContext);
+        assert!(ctx.inbox.is_none());
+        assert_eq!(f.row_state("pr_review"), ["closed"]);
+    }
+
+    #[tokio::test]
     async fn a_failed_post_from_the_card_keeps_my_review() {
         let f = review_fixture();
         let (_, _, mut ctx) = f.app.load(&f.key).unwrap();
