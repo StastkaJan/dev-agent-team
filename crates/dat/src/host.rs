@@ -77,6 +77,17 @@ pub(crate) fn check_review_host(host: &Host) -> Result<()> {
     Ok(())
 }
 
+/// Where a `Default` run goes (spec §3.3 step 2): the repo's `run_on`, else the profile's, else
+/// this machine, and the reason. A review whose default is a worker stays here while
+/// `check_review_host` refuses workers.
+pub(crate) fn default_for(profile: &crate::profile::Profile, repo: Option<&str>, review: bool) -> (Host, &'static str) {
+    let (host, reason) = profile.default_host(repo);
+    if review && check_review_host(&host).is_err() {
+        return (Host::Local, "reviews stay local");
+    }
+    (host, reason)
+}
+
 /// Records what the starter asked for; an explicit host is also the run's machine from now on.
 pub fn choose(ctx: &mut Ctx, choice: &HostChoice) {
     ctx.host_choice = choice.clone();

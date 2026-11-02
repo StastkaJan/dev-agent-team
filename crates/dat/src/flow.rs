@@ -945,6 +945,7 @@ impl App {
 
     async fn handle(&self, key: &str, state: IssueState, ctx: &mut Ctx) -> Result<IssueState> {
         use IssueState::*;
+        self.resolve_host(key, ctx)?;
         // A worker run after a serve restart: settle its op or its worktree before anything else.
         self.settle_remote(key, state, ctx).await?;
         if ctx.review.is_some() && matches!(state, ReviewLoop | MyReview | WaitingQuota | Escalated)
@@ -1115,7 +1116,7 @@ impl App {
             ctx.base_sha = None;
             ctx.synced_sha = None;
         }
-        ctx.repo = new_repo;
+        Self::switch_repo(ctx, new_repo);
         ctx.acceptance = serde_json::from_value(p["acceptance_criteria"].clone()).unwrap_or_default();
         ctx.fields.extend(serde_json::from_value::<BTreeMap<String, String>>(p["fields"].clone()).unwrap_or_default());
         if let (Some(id), Some(name), None, true) = (p["existing_pr"].as_u64(), ctx.repo.clone(), &ctx.existing_pr, Self::untouched(ctx)) {
@@ -1272,11 +1273,45 @@ impl App {
         Ok(IssueState::CodeReview)
     }
 
+    /// The machine this run's jobs use now (spec §3.3): its host, else (a record from before
+    /// hosts, in tests) its worker, else, while the repo is unknown, the profile default.
+    pub(crate) fn run_host(&self, ctx: &Ctx) -> Host {
+        ctx.host.clone()
+            .or_else(|| ctx.worker.clone().map(Host::Worker))
+            .unwrap_or_else(|| self.profile.default_host(None).0)
+    }
+
+    /// Spec §3.3 step 2: a `Default` choice becomes the repo's `run_on`, else the profile's,
+    /// else this machine, before the run's first worktree.
+    pub(crate) fn resolve_host(&self, key: &str, ctx: &mut Ctx) -> Result<()> {
+        // A legacy record with only `worker` (an older binary, a test) keeps that machine.
+        if ctx.host.is_some() || ctx.worker.is_some() || ctx.repo.is_none() {
+            return Ok(());
+        }
+        let (host, reason) = crate::host::default_for(&self.profile, ctx.repo.as_deref(), ctx.review.is_some());
+        if let Some(w) = host.worker() {
+            check_worker(&self.profile, w)?;
+            check_run_key(key, w)?;
+        }
+        crate::host::set_host(ctx, host.clone());
+        self.save_ctx(key, ctx)?;
+        self.db(|c| crate::host::placed_event(c, key, &host, reason))
+    }
+
+    /// Sets the run's repo. A `Default` run that moves to another repo before any work forgets
+    /// its machine, so the next step places it by the new repo's default (spec §3.3 step 2).
+    fn switch_repo(ctx: &mut Ctx, repo: Option<String>) {
+        if ctx.repo != repo && ctx.host_choice == HostChoice::Default && ctx.worktree.is_none() {
+            crate::host::unset_host(ctx);
+        }
+        ctx.repo = repo;
+    }
+
     /// The machine that owns this run (spec §3.1).
     pub(crate) fn executor(&self, ctx: &Ctx) -> Result<Arc<dyn Executor>> {
-        match &ctx.worker {
-            None => Ok(Arc::new(LocalExecutor::new(&self.root, self.profile.boxes.clone()))),
-            Some(name) => Ok(self.remote(name)?),
+        match self.run_host(ctx) {
+            Host::Local => Ok(Arc::new(LocalExecutor::new(&self.root, self.profile.boxes.clone()))),
+            Host::Worker(name) => Ok(self.remote(&name)?),
         }
     }
 
@@ -1458,7 +1493,7 @@ impl App {
     /// states never need the worker: an op left there is followed once the run moves on.
     pub(crate) async fn settle_remote(&self, key: &str, state: IssueState, ctx: &mut Ctx) -> Result<()> {
         use IssueState::*;
-        if ctx.worker.is_none() {
+        if self.run_host(ctx).worker().is_none() {
             return Ok(());
         }
         let waiting = matches!(state, NeedsInfo | PlanReview | LocalReview | Escalated | WaitingQuota | Done | CiWait | Uat | PrReady | PrMonitor);
@@ -3152,6 +3187,85 @@ mod tests {
         assert!(App::untouched(&ctx));
     }
 
+    fn two_worker_app(tmp: &Path) -> App {
+        profile::test_bundle(tmp,
+            "workers:\n  desk: {ssh: mrc@desk-pc.lan, root: ~/w}\n  lab: {ssh: mrc@lab.lan, root: ~/w}\nrun_on: desk\n",
+            "aym: {vcs: local}\ncalc: {vcs: local}\n");
+        std::fs::write(tmp.join("config/local/t/repos.yaml"), "aym: {run_on: lab}\n").unwrap();
+        let conn = db::open(&tmp.join("data/state.db")).unwrap();
+        test_app(tmp, profile::load(tmp, "t").unwrap(), conn)
+    }
+
+    #[tokio::test]
+    async fn a_default_host_is_resolved_once_the_repo_is_known() {
+        use crate::host::{set_host, Host, HostChoice};
+        let tmp = tempfile::tempdir().unwrap();
+        let app = two_worker_app(tmp.path());
+        // Before the repo is known, jobs run on the profile default; nothing is decided.
+        let mut ctx = Ctx::default();
+        assert_eq!(app.executor(&ctx).unwrap().worker(), Some("desk"));
+        app.resolve_host("K-0", &mut ctx).unwrap();
+        assert_eq!(ctx.host, None);
+        for (key, repo, want, reason) in [("K-1", "aym", "lab", "repo default"), ("K-2", "calc", "desk", "profile default")] {
+            let mut ctx = Ctx { repo: Some(repo.into()), ..Default::default() };
+            app.resolve_host(key, &mut ctx).unwrap();
+            assert_eq!((ctx.host.clone(), ctx.worker.as_deref()), (Some(Host::Worker(want.into())), Some(want)));
+            app.resolve_host(key, &mut ctx).unwrap(); // once only
+            app.db(|c| { assert_eq!(placed(c, key), [(want.to_string(), reason.to_string())]); Ok(()) }).unwrap();
+        }
+        // An explicit host is never re-resolved.
+        let mut ctx = Ctx { repo: Some("aym".into()), host_choice: HostChoice::Explicit(Host::Local), ..Default::default() };
+        set_host(&mut ctx, Host::Local);
+        app.resolve_host("K-3", &mut ctx).unwrap();
+        assert_eq!(ctx.host, Some(Host::Local));
+        // A review run whose default is a worker stays here, and says why.
+        let mut ctx = Ctx { repo: Some("aym".into()), review: Some(Default::default()), ..Default::default() };
+        app.resolve_host("K-4", &mut ctx).unwrap();
+        assert_eq!(ctx.host, Some(Host::Local));
+        app.db(|c| { assert_eq!(placed(c, "K-4"), [("local".to_string(), "reviews stay local".to_string())]); Ok(()) }).unwrap();
+    }
+
+    /// Spec §3.3 step 2: a re-triage onto another repo before any work re-resolves a `Default`
+    /// host to the new repo's default; work, or an explicit host, keeps the machine.
+    #[tokio::test]
+    async fn a_default_run_that_changes_repo_before_work_is_placed_again() {
+        use crate::host::{set_host, Host, HostChoice};
+        let tmp = tempfile::tempdir().unwrap();
+        let app = two_worker_app(tmp.path());
+        let mut ctx = Ctx { repo: Some("aym".into()), ..Default::default() };
+        app.resolve_host("K-1", &mut ctx).unwrap();
+        assert_eq!(ctx.host, Some(Host::Worker("lab".into())));
+        App::switch_repo(&mut ctx, Some("aym".into())); // same repo: nothing changes
+        assert_eq!(ctx.host, Some(Host::Worker("lab".into())));
+        App::switch_repo(&mut ctx, Some("calc".into()));
+        assert_eq!((ctx.host.clone(), ctx.worker.clone(), ctx.repo.as_deref()), (None, None, Some("calc")));
+        app.resolve_host("K-1", &mut ctx).unwrap();
+        assert_eq!(ctx.host, Some(Host::Worker("desk".into())));
+        app.db(|c| { assert_eq!(placed(c, "K-1"), [("lab".into(), "repo default".into()), ("desk".into(), "profile default".into())]); Ok(()) }).unwrap();
+        // A worktree that survives the switch (work was done) keeps its machine.
+        ctx.worktree = Some("/elsewhere/K-1".into());
+        App::switch_repo(&mut ctx, Some("aym".into()));
+        assert_eq!(ctx.host, Some(Host::Worker("desk".into())));
+        // So does an explicit choice.
+        let mut ctx = Ctx { repo: Some("aym".into()), host_choice: HostChoice::Explicit(Host::Local), ..Default::default() };
+        set_host(&mut ctx, Host::Local);
+        App::switch_repo(&mut ctx, Some("calc".into()));
+        assert_eq!(ctx.host, Some(Host::Local));
+    }
+
+    #[tokio::test]
+    async fn the_first_step_of_a_review_places_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "{}\n", "calc: {vcs: local}\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        let info = crate::vcs::PrInfo { id: 7, state: "OPEN".into(), head: "h".into(), ..Default::default() };
+        let key = app.db(|c| crate::review::enqueue_review(c, "calc", &info, "test")).unwrap();
+        app.step(&key).await.unwrap();
+        let (state, _, ctx) = app.load(&key).unwrap();
+        assert_eq!((state, ctx.host), (IssueState::ReviewContext, Some(crate::host::Host::Local)));
+    }
+
     fn transcript(laptop: &std::path::Path, job: &str) -> String {
         std::fs::read_to_string(laptop.join("data/jobs").join(job).join("stream.jsonl")).unwrap_or_default()
     }
@@ -3225,7 +3339,9 @@ mod tests {
         async fn started(&self, app: &App) -> Ctx {
             let issue: Issue = serde_json::from_str(r#"{"key":"W-1","summary":"test"}"#).unwrap();
             app.db(|c| enqueue(c, &issue, "test")).unwrap();
-            let mut ctx = Ctx { repo: Some("calc".into()), worker: Some("w".into()), ..Default::default() };
+            let w = Host::Worker("w".into());
+            let mut ctx = Ctx { repo: Some("calc".into()), host_choice: HostChoice::Explicit(w.clone()), ..Default::default() };
+            crate::host::set_host(&mut ctx, w);
             app.ensure_worktree("W-1", &mut ctx).await.unwrap();
             app.save_ctx("W-1", &ctx).unwrap();
             ctx
