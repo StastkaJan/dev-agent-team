@@ -16,7 +16,6 @@ export function hostOptions(hosts: Hosts | null, capability: "ticket" | "review"
   for (const h of hosts?.hosts ?? []) {
     const base = h.name === "local" ? "This machine (local)" : h.name;
     if (h.drain) out.push({ value: h.name, label: `${base} (draining)`, disabled: true });
-    else if (capability === "review" && !h.reviews) out.push({ value: h.name, label: `${base} (reviews run here for now)`, disabled: true });
     else out.push({ value: h.name, label: base, disabled: false });
   }
   return out;

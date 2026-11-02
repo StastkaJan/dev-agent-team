@@ -357,17 +357,11 @@ pub fn has_work(ctx: &Ctx) -> Option<String> {
 }
 
 /// `dat move`: asks the runner to move run `key` to `on` before it has a worktree (spec §3.6).
-/// A worker target is checked under the settings lock against a fresh profile read; a PR review
-/// is refused a worker first, so that refusal says why.
+/// A worker target is checked under the settings lock against a fresh profile read.
 pub fn move_run(root: &Path, profile_name: &str, c: &Connection, key: &str, on: &str) -> Result<()> {
     let host = Host::parse(on);
     let _lock = match host.worker() {
         Some(w) => {
-            let review: Option<bool> = c.query_row("SELECT json_type(ctx, '$.review') = 'object' FROM issues WHERE key = ?1",
-                [key], |r| r.get(0)).optional()?;
-            if review == Some(true) {
-                crate::host::check_review_host(&host)?;
-            }
             let lock = crate::settings::settings_lock(root)?;
             check_worker(&profile::load(root, profile_name)?, w)?;
             check_run_key(key, w)?;
@@ -390,11 +384,11 @@ fn consume_move(c: &Connection, key: &str, to: &Host, at: i64) -> Result<()> {
 
 /// `dat hosts --json`: where a run can go (this machine first, then the workers by name) and
 /// where a `Default` run goes for `repo`.
-pub fn hosts_json(profile: &profile::Profile, repo: Option<&str>, review: bool) -> Value {
-    let (host, reason) = crate::host::default_for(profile, repo, review);
+pub fn hosts_json(profile: &profile::Profile, repo: Option<&str>) -> Value {
+    let (host, reason) = crate::host::default_for(profile, repo);
     let mut hosts = vec![json!({"name": crate::host::LOCAL, "drain": false, "reviews": true})];
     hosts.extend(profile.workers.iter().map(|(name, w)|
-        json!({"name": name, "drain": w.drain, "reviews": crate::host::REVIEWS_ON_WORKERS})));
+        json!({"name": name, "drain": w.drain, "reviews": true})));
     json!({"default": {"host": host.name(), "reason": reason}, "hosts": hosts})
 }
 
@@ -633,6 +627,7 @@ impl App {
             (false, true) => (vec![], self.sync_refs(key, &*exec).await),
         };
         let writes = agent.workspace.mode == "rw" || !agent.workspace.writable.is_empty();
+        anyhow::ensure!(!(ctx.review.is_some() && writes), "role {role} would write to a PR under review; review roles are read-only");
         // `--max-jobs` limits this machine's jobs; a worker's `jobs:` limits its own.
         let _permit = if remote { None } else { Some(self.sem.acquire().await?) };
         // An op without a verdict (a lost worker, or a restart `settle_remote` didn't see) is
@@ -1451,7 +1446,7 @@ impl App {
         ctx.host.clone()
             .or_else(|| ctx.worker.clone().map(Host::Worker))
             .or_else(|| op_worker(ctx).map(|w| Host::Worker(w.into())))
-            .unwrap_or_else(|| crate::host::default_for(&self.profile, ctx.repo.as_deref(), ctx.review.is_some()).0)
+            .unwrap_or_else(|| crate::host::default_for(&self.profile, ctx.repo.as_deref()).0)
     }
 
     /// Spec §3.3 step 2: a `Default` choice becomes the repo's `run_on`, else the profile's,
@@ -1463,7 +1458,7 @@ impl App {
         if ctx.host.is_some() || ctx.worker.is_some() || ctx.repo.is_none() || op_worker(ctx).is_some() {
             return Ok(());
         }
-        let (host, reason) = crate::host::default_for(&self.profile, ctx.repo.as_deref(), ctx.review.is_some());
+        let (host, reason) = crate::host::default_for(&self.profile, ctx.repo.as_deref());
         // A worker is placed under the settings lock (`workers_save` changes a root under it
         // once the worker has no unfinished runs), and only as this serve loaded it.
         let _lock = match host.worker() {
@@ -1703,9 +1698,6 @@ impl App {
             bail!("{key} already has work on {h}");
         }
         if let Some(w) = to.worker() {
-            if ctx.review.is_some() {
-                crate::host::check_review_host(to)?;
-            }
             check_worker(&self.profile, w)?;
             check_run_key(key, w)?;
             self.check_loaded_worker(w)?;
@@ -2864,12 +2856,12 @@ mod tests {
         profile::test_bundle(tmp.path(),
             "workers:\n  desk: {ssh: mrc@desk.lan, root: ~/w, drain: true}\n  lab: {ssh: mrc@lab.lan, root: ~/w}\nrun_on: lab\n", "calc: {vcs: local}\n");
         let p = profile::load(tmp.path(), "t").unwrap();
-        assert_eq!(hosts_json(&p, None, false), json!({
+        assert_eq!(hosts_json(&p, None), json!({
             "default": {"host": "lab", "reason": "profile default"},
             "hosts": [{"name": "local", "drain": false, "reviews": true},
-                      {"name": "desk", "drain": true, "reviews": false},
-                      {"name": "lab", "drain": false, "reviews": false}]}));
-        assert_eq!(hosts_json(&p, Some("calc"), true)["default"], json!({"host": "local", "reason": "reviews stay local"}));
+                      {"name": "desk", "drain": true, "reviews": true},
+                      {"name": "lab", "drain": false, "reviews": true}]}));
+        assert_eq!(hosts_json(&p, Some("calc"))["default"], json!({"host": "lab", "reason": "profile default"}));
     }
 
     fn test_app(root: &std::path::Path, profile: profile::Profile, conn: Connection) -> App {
@@ -3112,12 +3104,13 @@ mod tests {
         // A failed start (already with the team) writes no second placement.
         assert!(start("H-3", HostChoice::Explicit(Host::Worker("desk".into()))).is_err());
         assert_eq!(placed(&conn, "H-3").len(), 1);
-        // Reviews stay on this machine in Plan 1.
+        // A review goes to a worker as an issue does.
         let info = crate::vcs::PrInfo { id: 7, state: "OPEN".into(), head: "h".into(), ..Default::default() };
         let desk = HostChoice::Explicit(Host::Worker("desk".into()));
-        let e = start_run(tmp.path(), "t", &conn, &desk, |c| crate::review::enqueue_review_with_package(c, "calc", &info, "manual", None, None, &desk))
-            .unwrap_err().to_string();
-        assert!(e.contains("PR reviews can't run on a worker yet"), "{e}");
+        let key = start_run(tmp.path(), "t", &conn, &desk, |c| crate::review::enqueue_review_with_package(c, "calc", &info, "manual", None, None, &desk)).unwrap();
+        assert_eq!(ctx_of(&conn, &key).host, Some(Host::Worker("desk".into())));
+        assert_eq!(placed(&conn, &key), [("desk".to_string(), "--on".to_string())]);
+        let info = crate::vcs::PrInfo { id: 8, ..info };
         let local = HostChoice::Explicit(Host::Local);
         let key = start_run(tmp.path(), "t", &conn, &local, |c| crate::review::enqueue_review_with_package(c, "calc", &info, "manual", None, None, &local)).unwrap();
         assert_eq!(ctx_of(&conn, &key).host, Some(Host::Local));
@@ -3815,11 +3808,11 @@ mod tests {
         set_host(&mut ctx, Host::Local);
         app.resolve_host("K-3", &mut ctx).unwrap();
         assert_eq!(ctx.host, Some(Host::Local));
-        // A review run whose default is a worker stays here, and says why.
-        let mut ctx = Ctx { repo: Some("aym".into()), review: Some(Default::default()), ..Default::default() };
+        // A review run goes to its default worker as an issue does.
+        let mut ctx = Ctx { repo: Some("calc".into()), review: Some(Default::default()), ..Default::default() };
         app.resolve_host("K-4", &mut ctx).unwrap();
-        assert_eq!(ctx.host, Some(Host::Local));
-        app.db(|c| { assert_eq!(placed(c, "K-4"), [("local".to_string(), "reviews stay local".to_string())]); Ok(()) }).unwrap();
+        assert_eq!(ctx.host, Some(Host::Worker("desk".into())));
+        app.db(|c| { assert_eq!(placed(c, "K-4"), [("desk".to_string(), "profile default".to_string())]); Ok(()) }).unwrap();
     }
 
     /// A worker's root changes under the settings lock (`workers_save`): a default placement
@@ -4316,6 +4309,22 @@ mod tests {
             app
         }
 
+        /// Commits `calc` PR 1 into `src`, as `review_root` does: branch `feature` (one commit
+        /// on master) and its record. Returns the PR head.
+        fn with_pr(&self) -> String {
+            let g = |a: &[&str]| crate::worker::testing::git(&self.src, a);
+            g(&["checkout", "-qb", "feature"]);
+            std::fs::write(self.src.join("f"), "pr change").unwrap();
+            g(&["commit", "-qam", "pr"]);
+            let head = g(&["rev-parse", "HEAD"]);
+            g(&["checkout", "-q", "master"]);
+            let prs = self.laptop.path().join("data/local/prs/calc");
+            std::fs::create_dir_all(&prs).unwrap();
+            std::fs::write(prs.join("1.json"), json!({"pr": {"id": 1, "url": "local://calc/pr/1"}, "title": "t", "body": "b",
+                "branch": "feature", "author": "colleague", "reviewers": ["me"], "state": "OPEN"}).to_string()).unwrap();
+            head
+        }
+
         /// Run W-1 on the worker in PLANNING (where `lead` jobs run), with its worktree made.
         async fn started(&self, app: &App) -> Ctx {
             let issue: Issue = serde_json::from_str(r#"{"key":"W-1","summary":"test"}"#).unwrap();
@@ -4380,21 +4389,14 @@ mod tests {
     async fn a_restarted_serve_leaves_a_review_checkout_as_it_is() {
         let w = WorkerRun::new().await;
         let app = w.app();
-        let info = crate::vcs::PrInfo { id: 1, state: "OPEN".into(), dest: "master".into(), ..Default::default() };
-        let key = app.db(|c| crate::review::enqueue_review(c, "calc", &info, "test")).unwrap();
-        // Placed on `w` by hand: starting a review there is refused until reviews can run on
-        // workers. Its checkout is made as a pass makes it.
-        let (_, _, mut ctx) = app.load(&key).unwrap();
-        crate::host::set_host(&mut ctx, Host::Worker("w".into()));
-        let r = ctx.review.as_mut().unwrap();
-        (r.head, r.merge_base) = (w.base.clone(), w.base.clone());
-        let exec = app.executor(&ctx).unwrap();
-        exec.sync_code(&SyncSpec { repo: "calc".into(), wants: vec![w.base.clone()], depth: DEFAULT_HISTORY_DEPTH,
-            author_name: None, author_email: None, export: String::new(), source: w.src.clone(), branches: None }).await.unwrap();
-        let wt = exec.prepare_worktree(&WorktreeSpec { key: key.clone(), repo_name: "calc".into(), branch: String::new(),
-            start: w.base.clone(), source: Some(w.src.clone()), detached: true }).await.unwrap();
-        ctx.worktree = Some(wt.clone());
-        set_state(&app, &key, IssueState::ReviewLoop, &ctx);
+        w.with_pr();
+        let key = enqueue_pr(&app, &HostChoice::Explicit(Host::Worker("w".into()))).await;
+        app.step(&key).await.unwrap(); // DETECTED → REVIEW_CONTEXT
+        app.step(&key).await.unwrap(); // the pass: its checkout is made on `w`
+        let (state, _, mut ctx) = app.load(&key).unwrap();
+        assert_eq!(state, IssueState::ReviewLoop);
+        let wt = ctx.worktree.clone().unwrap();
+        assert!(wt.starts_with(w.worker.path()), "{}", wt.display());
         std::fs::write(wt.join("marker.txt"), "left by a reviewer's tool").unwrap();
         // A restarted serve: no `head`/`reset_to` on the checkout (the marker stays), and the
         // run counts as settled.
@@ -4402,6 +4404,51 @@ mod tests {
         app2.settle_remote(&key, IssueState::ReviewLoop, &mut ctx).await.unwrap();
         assert!(wt.join("marker.txt").exists(), "a review checkout is left as it is");
         assert!(app2.settled.lock().unwrap().contains(&key));
+    }
+
+    #[tokio::test]
+    async fn a_review_pass_on_a_worker_reviews_the_laptops_diff_and_drafts_its_findings() {
+        let w = WorkerRun::new().await;
+        std::fs::write(w.worker.path().join(crate::worker::testing::SCRIPTED_FINDINGS), "").unwrap();
+        let head = w.with_pr();
+        let app = w.app();
+        let key = enqueue_pr(&app, &HostChoice::Explicit(Host::Worker("w".into()))).await;
+        for _ in 0..40 {
+            app.step(&key).await.unwrap();
+            if app.load(&key).unwrap().0 == IssueState::MyReview { break; }
+        }
+        let (state, _, ctx) = app.load(&key).unwrap();
+        assert_eq!(state, IssueState::MyReview);
+        let wt = ctx.worktree.clone().unwrap();
+        assert!(wt.starts_with(w.worker.path()), "the checkout is the worker's: {}", wt.display());
+        assert!(!w.laptop.path().join("data/worktrees").join(&key).exists(), "no laptop worktree");
+        assert_eq!(crate::worker::testing::git(&wt, &["rev-parse", "HEAD"]), head);
+        // Every reviewer saw what this machine computes for the pinned pass: the same input, so
+        // the same drafts as a local run.
+        let snap = App::snapshot(&ctx).unwrap();
+        let inputs: Vec<String> = app.db(|c| { let mut s = c.prepare("SELECT job_id FROM events WHERE kind='job_started' AND json_extract(json,'$.role')='code_reviewer'")?;
+            let rows = s.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?; Ok(rows) }).unwrap();
+        assert!(!inputs.is_empty(), "a code_reviewer ran");
+        for job in inputs {
+            let input: Value = serde_json::from_str(&std::fs::read_to_string(w.laptop.path().join("data/jobs").join(job).join("input.json")).unwrap()).unwrap();
+            assert_eq!(input["diff"].as_str(), Some(snap.pass().diff.as_str()));
+            assert_eq!(input["revisions"]["head"].as_str(), Some(head.as_str()));
+        }
+        let r = ctx.review.unwrap();
+        assert_eq!(r.findings.len(), 1, "one kept draft");
+        assert_eq!(r.findings[0]["anchor"], "line");
+    }
+
+    #[tokio::test]
+    async fn a_writable_role_is_refused_on_a_pr_under_review() {
+        let w = WorkerRun::new().await;
+        let mut app = w.app();
+        let mut ctx = w.started(&app).await;
+        ctx.review = Some(Default::default());
+        app.agents.get_mut("code_reviewer").unwrap().workspace.mode = "rw".into();
+        let e = app.agent("W-1", &mut ctx, "code_reviewer", json!({})).await.unwrap_err().to_string();
+        assert_eq!(e, "role code_reviewer would write to a PR under review; review roles are read-only");
+        assert!(app.load("W-1").unwrap().2.remote_op.is_none(), "nothing was sent to the worker");
     }
 
     #[tokio::test]

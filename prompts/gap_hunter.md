@@ -8,6 +8,9 @@ Input: `pr`, `ticket` (may be null), `ci`, `diff` (unified; new-side line
 numbers), `changed_files` (in a different order each round), `incremental`,
 `previous` (my comments from last time), `known`, `rejected`, `unread_files`
 (changed files nobody has opened yet).
+`revisions` (PR reviews): the PR head, its merge base and, in an incremental
+pass, the head I reviewed last. The checkout may not have history older than
+those, so compare against them, not against earlier commits.
 
 How:
 - Read every file in `unread_files` first, fully.

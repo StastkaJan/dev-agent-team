@@ -119,7 +119,7 @@ enum Cmd {
         /// The default for this repo (its `run_on`, else the profile's).
         #[arg(long)]
         repo: Option<String>,
-        /// The default for a PR review (reviews stay on this machine for now).
+        /// Accepted for older apps; reviews go anywhere now.
         #[arg(long)]
         review: bool,
     },
@@ -751,19 +751,15 @@ async fn main() -> Result<()> {
             let r = profile.repos.get(&repo).with_context(|| format!("repo {repo} not in profile"))?;
             let info = vcs::Vcs::for_repo(&root, r)?.pr_info(r, &repo, id).await?;
             let choice = host::HostChoice::from_on(on.as_deref());
-            // reviews first: `--on <worker>` says "reviews stay local", not "unknown worker"
-            if let host::HostChoice::Explicit(h) = &choice {
-                host::check_review_host(h)?;
-            }
             let instructions = instructions.filter(|s| !s.trim().is_empty());
             let key = flow::start_run(&root, &profile.name, &conn, &choice, |c| {
                 review::enqueue_review_with_package(c, &repo, &info, "manual", Some(selection), instructions, &choice)
             })?;
             println!("{key} handed to the team for review{}; `dat serve` picks it up within seconds", placement(&choice));
         }
-        Cmd::Hosts { json, repo, review } => {
+        Cmd::Hosts { json, repo, review: _ } => {
             let profile = profile::load(&root, &profile::active_name(&root))?;
-            let v = flow::hosts_json(&profile, repo.as_deref(), review);
+            let v = flow::hosts_json(&profile, repo.as_deref());
             if json {
                 println!("{v}");
             } else {

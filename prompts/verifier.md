@@ -5,6 +5,9 @@ their reasoning. The repository is at /work (read-only) at the PR head.
 Input: `finding` (claim, file, line, evidence, suggestion, severity), `pr`,
 `ticket` (may be null), `diff` (unified; new-side line numbers), `known`
 (findings already accepted).
+`revisions` (PR reviews): the PR head, its merge base and, in an incremental
+pass, the head I reviewed last. The checkout may not have history older than
+those, so compare against them, not against earlier commits.
 
 Read the code yourself, then decide:
 - `real`: is the claim true in this code? Check callers, guards, types, tests.

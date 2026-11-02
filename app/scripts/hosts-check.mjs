@@ -19,8 +19,10 @@ assert.equal(ticket[3].label, "old (draining)");
 assert.equal(ticket[3].disabled, true);
 
 const review = hostOptions(hosts, "review", true);
-assert.equal(review[2].label, "desk (reviews run here for now)");
-assert.equal(review[2].disabled, true);
+assert.equal(review[2].label, "desk");
+assert.equal(review[2].disabled, false);
+assert.equal(review[3].label, "old (draining)");
+assert.equal(review[3].disabled, true);
 assert.equal(review[1].disabled, false);
 
 const move = hostOptions(hosts, "ticket", false);

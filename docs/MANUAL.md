@@ -596,8 +596,9 @@ uses the profile's `run_on` until its repository is known.
 
 Say it per run with `--on <local|worker>` on `dat start`, `dat start-chat` and `dat review`.
 `dat hosts [--json] [--repo <name>] [--review]` lists the machines (this one first) and
-which one is the default. PR reviews stay on this machine for now: `dat review --on desk-pc`
-is refused, and a review whose default is a worker runs here.
+which one is the default (`--review` is accepted for older apps and changes nothing). PR reviews
+go wherever `run_on` or `--on` says too. Their diffs are always computed on this machine from
+pinned commits, so posting your review and the Code review pane work while the worker is off.
 
 When a step needs the run's worker and it doesn't answer (or is draining), the run goes to
 `WAITING_HOST`. It probes the worker once a minute and carries on from the step it waited in

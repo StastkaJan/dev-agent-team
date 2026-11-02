@@ -66,26 +66,10 @@ pub fn unset_host(ctx: &mut Ctx) {
     ctx.host = None;
 }
 
-/// PR reviews check out on this machine until worker reviews ship (spec §5). Plan 2 turns it on.
-pub(crate) const REVIEWS_ON_WORKERS: bool = false;
-pub(crate) const REVIEWS_STAY_LOCAL: &str =
-    "PR reviews can't run on a worker yet: start it without --on, or with --on local";
-
-/// Refuses a worker for a PR review while `REVIEWS_ON_WORKERS` is off.
-pub(crate) fn check_review_host(host: &Host) -> Result<()> {
-    anyhow::ensure!(REVIEWS_ON_WORKERS || host.worker().is_none(), REVIEWS_STAY_LOCAL);
-    Ok(())
-}
-
 /// Where a `Default` run goes (spec §3.3 step 2): the repo's `run_on`, else the profile's, else
-/// this machine, and the reason. A review whose default is a worker stays here while
-/// `check_review_host` refuses workers.
-pub(crate) fn default_for(profile: &crate::profile::Profile, repo: Option<&str>, review: bool) -> (Host, &'static str) {
-    let (host, reason) = profile.default_host(repo);
-    if review && check_review_host(&host).is_err() {
-        return (Host::Local, "reviews stay local");
-    }
-    (host, reason)
+/// this machine, and the reason. A PR review goes there too.
+pub(crate) fn default_for(profile: &crate::profile::Profile, repo: Option<&str>) -> (Host, &'static str) {
+    profile.default_host(repo)
 }
 
 /// Records what the starter asked for; an explicit host is also the run's machine from now on.

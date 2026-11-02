@@ -94,9 +94,6 @@ pub fn enqueue_review(c: &Connection, repo: &str, info: &PrInfo, via: &str) -> R
 
 pub fn enqueue_review_with_package(c: &Connection, repo: &str, info: &PrInfo, via: &str, package: Option<crate::packages::Selection>,
     instructions: Option<String>, choice: &HostChoice) -> Result<String> {
-    if let HostChoice::Explicit(h) = choice {
-        crate::host::check_review_host(h)?;
-    }
     let key = review_key(repo, info.id);
     let state: Option<String> =
         c.query_row("SELECT state FROM issues WHERE key = ?1", [&key], |r| r.get(0)).optional()?;
@@ -376,6 +373,11 @@ impl App {
         ctx.review.as_mut().context("not a review")
     }
 
+    /// What the agent can diff against; a worker's checkout may lack older history (spec §5.7).
+    fn revisions(r: &Review) -> Value {
+        json!({"head": r.head, "merge_base": r.merge_base, "since": r.since})
+    }
+
     fn pr_json(r: &Review) -> Value {
         json!({"title": r.info.title, "description": r.info.description, "author": r.info.author,
                "branch": r.info.branch, "dest": r.info.dest, "url": r.info.url})
@@ -553,7 +555,7 @@ impl App {
                 let input = json!({
                     "lens": lens, "focus": focus, "pr": Self::pr_json(&r), "ticket": Self::ticket_json(&r),
                     "ci": r.ci, "diff": diff, "changed_files": changed, "incremental": r.since.is_some(),
-                    "previous": r.previous,
+                    "revisions": Self::revisions(&r), "previous": r.previous,
                     "known": if later { r.findings.iter().map(brief).collect() } else { vec![] },
                     "rejected": if later { r.rejected.iter().map(brief).collect() } else { vec![] },
                     "unread_files": if later { r.unread.clone() } else { vec![] },
@@ -585,7 +587,7 @@ impl App {
         let input = json!({
             "pr": Self::pr_json(&r), "ticket": Self::ticket_json(&r), "ci": r.ci,
             "diff": diff, "changed_files": changed, "previous": r.previous,
-            "incremental": r.since.is_some(),
+            "incremental": r.since.is_some(), "revisions": Self::revisions(&r),
         });
         let sel = ctx.package.clone().context("light review without a package")?;
         // A finished reviewer's findings wait in `candidates` (`job_idx` counts reviewers),
@@ -663,6 +665,7 @@ impl App {
                 "finding": {"claim": c["claim"], "file": c["file"], "line": c["line"], "evidence": c["evidence"],
                             "suggestion": c["suggestion"], "severity": c["severity"]},
                 "pr": Self::pr_json(&r), "ticket": Self::ticket_json(&r), "diff": diff,
+                "revisions": Self::revisions(&r),
                 "known": r.findings.iter().map(brief).collect::<Vec<_>>(),
             });
             if self.review_closed(ctx).await? { return Ok(true); }
