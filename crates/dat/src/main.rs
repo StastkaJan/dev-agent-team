@@ -16,6 +16,7 @@ mod pool;
 mod profile;
 mod remote_cli;
 mod review;
+mod review_snapshot;
 mod tracker;
 mod vcs;
 mod redact;

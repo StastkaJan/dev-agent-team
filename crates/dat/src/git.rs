@@ -372,6 +372,12 @@ pub fn changed_files(wt: &Path, base: &str) -> Result<Vec<String>> {
     Ok(git(wt, &["diff", "--no-ext-diff", "--no-textconv", "--name-only", &format!("{base}...HEAD")])?.lines().map(String::from).collect())
 }
 
+/// Names in `base...head`, from any checkout or bare clone of the repo.
+pub fn changed_files_refs(repo: &Path, base: &str, head: &str) -> Result<Vec<String>> {
+    Ok(git(repo, &["diff", "--no-ext-diff", "--no-textconv", "--name-only", &format!("{base}...{head}")])?
+        .lines().map(String::from).collect())
+}
+
 /// Tree hash of `path` at HEAD: the identity of an image's build context.
 pub fn tree_hash(wt: &Path, path: &str) -> Result<String> {
     git(wt, &["rev-parse", &format!("HEAD:{path}")])

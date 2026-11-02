@@ -105,6 +105,9 @@ pub struct Ctx {
     pub chunk_step: String,
     pub chunk_base: Option<String>,
     pub worktree: Option<PathBuf>,
+    /// This machine's checkout of the run's repository (a managed bare clone or the configured
+    /// one), where its pinned refs live: `refs/dat/<key>/<gen>/*` (reviews), `refs/dat/run/<key>`.
+    pub source: Option<PathBuf>,
     pub branch: Option<String>,
     pub base_sha: Option<String>,
     pub baseline_ok: Option<bool>,

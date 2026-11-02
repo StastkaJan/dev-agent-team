@@ -385,6 +385,13 @@ impl App {
         Ok(closed)
     }
 
+    /// This pass's diffs, from this machine (spec §5.3).
+    pub(crate) fn snapshot(ctx: &Ctx) -> Result<crate::review_snapshot::Snapshot> {
+        let r = ctx.review.as_ref().context("not a review")?;
+        let repo = ctx.source.clone().or_else(|| ctx.worktree.clone()).context("no checkout of this review on this machine")?;
+        crate::review_snapshot::take(&repo, &r.head, &r.merge_base, r.since.as_deref())
+    }
+
     pub(crate) async fn review_context(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
         let repo = self.repo(ctx)?.clone();
         let name = ctx.repo.clone().unwrap_or_default();
@@ -430,6 +437,7 @@ impl App {
         r.unread.clear();
         ctx.lead_output = None;
         ctx.worktree = Some(wt);
+        ctx.source = Some(source.clone());
         ctx.base_sha = Some(base);
         ctx.pr = Some(Pr { id: r.info.id, url: r.info.url.clone() });
         ctx.pr_body = Some(r.info.description.clone());
@@ -442,14 +450,12 @@ impl App {
     /// file was opened (§3.5 stop rule). Progress is saved after every job.
     pub(crate) async fn review_loop_rounds(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
         let rules = self.profile.review.clone();
-        let wt = Self::wt(ctx)?;
         loop {
             if self.review_closed(ctx).await? { return Ok(IssueState::Done); }
             let r = Self::rv(ctx)?.clone();
-            let base = r.since.clone().unwrap_or(r.merge_base.clone());
-            let diff = git::diff(&wt, &base, false)?;
-            let mut changed: Vec<String> =
-                git::changed_files(&wt, &base)?.into_iter().filter(|f| !ignored(f)).collect();
+            let snap = Self::snapshot(ctx)?;
+            let diff = snap.pass().diff.clone();
+            let mut changed: Vec<String> = snap.pass().changed.iter().filter(|f| !ignored(f)).cloned().collect();
 
             if r.stage == "verify" {
                 if self.verify_round(key, ctx, &diff).await? { return Ok(IssueState::Done); }
@@ -516,10 +522,9 @@ impl App {
     pub(crate) async fn light_review(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
         let r = Self::rv(ctx)?.clone();
         if r.stage == "light_done" { return self.draft_ready(key, ctx); }
-        let wt = Self::wt(ctx)?;
-        let base = r.since.as_deref().unwrap_or(&r.merge_base);
-        let diff = git::diff(&wt, base, false)?;
-        let changed = git::changed_files(&wt, base)?;
+        let snap = Self::snapshot(ctx)?;
+        let diff = snap.pass().diff.clone();
+        let changed = snap.pass().changed.clone();
         let input = json!({
             "pr": Self::pr_json(&r), "ticket": Self::ticket_json(&r), "ci": r.ci,
             "diff": diff, "changed_files": changed, "previous": r.previous,
@@ -784,9 +789,8 @@ impl App {
         let repo = self.repo(ctx)?.clone();
         let name = ctx.repo.clone().unwrap_or_default();
         let vcs = Vcs::for_repo(&self.root, &repo)?;
-        let wt = Self::wt(ctx)?;
         let r = Self::rv(ctx)?.clone();
-        let anchors = new_side_lines(&git::diff(&wt, &r.merge_base, false)?);
+        let anchors = new_side_lines(&Self::snapshot(ctx)?.full.diff);
         let prefix = &self.profile.review.comment_prefix;
         let mut skipped = vec![];
         for c in comments {
