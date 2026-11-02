@@ -69,6 +69,9 @@ pub struct Profile {
     /// Phone access (Android app); only in config/local/<profile>/profile.yaml.
     #[serde(default)]
     pub remote: Remote,
+    /// Where runs go by default: `local` or a worker. Only in config/local/<profile>/profile.yaml.
+    #[serde(default)]
+    pub run_on: Option<String>,
     #[serde(skip)]
     pub dir: PathBuf,
     #[serde(skip)]
@@ -538,6 +541,9 @@ fn two() -> usize {
 pub struct Repo {
     /// `github`, `gitlab`, `bitbucket`, or `local`.
     pub vcs: String,
+    /// Overrides the profile's `run_on` for this repository; only in config/local/<profile>/repos.yaml.
+    #[serde(default)]
+    pub run_on: Option<String>,
     /// Remote owner/repository or GitLab namespace/project; defaults to workspace/name.
     #[serde(default)]
     pub project: String,
@@ -792,6 +798,13 @@ pub fn active_name(root: &Path) -> String {
     })
 }
 
+/// `run_on` names this machine or a configured worker.
+fn check_run_on(workers: &BTreeMap<String, Worker>, v: &str) -> Result<()> {
+    anyhow::ensure!(v == crate::host::LOCAL || workers.contains_key(v), "run_on {v}: no such worker; use {}",
+        std::iter::once("`local`".to_string()).chain(workers.keys().cloned()).collect::<Vec<_>>().join(", "));
+    Ok(())
+}
+
 pub fn load(root: &Path, name: &str) -> Result<Profile> {
     let dir = root.join("profiles").join(name);
     let (team, mine) = layered(root, name, "profile.yaml")?;
@@ -800,6 +813,7 @@ pub fn load(root: &Path, name: &str) -> Result<Profile> {
     for (layer, file) in [(&doc, "profiles/default/profile.yaml".to_string()), (&team, format!("profiles/{name}/profile.yaml"))] {
         anyhow::ensure!(layer.get("workers").is_none(), "{file}: workers belong in config/local/{name}/profile.yaml");
         anyhow::ensure!(layer.get("remote").is_none(), "{file}: remote belongs in config/local/{name}/profile.yaml");
+        anyhow::ensure!(layer.get("run_on").is_none(), "{file}: run_on belongs in config/local/{name}/profile.yaml");
     }
     merge(&mut doc, mine);
     merge(&mut doc, Value::Mapping([("name".into(), name.into())].into_iter().collect()));
@@ -808,8 +822,21 @@ pub fn load(root: &Path, name: &str) -> Result<Profile> {
     for (n, w) in &p.workers {
         w.check(n).with_context(|| format!("profile.yaml: workers.{n}"))?;
     }
-    p.repos = serde_yaml::from_value(layered(root, name, "repos.yaml")?.1).context("repos.yaml")?;
+    if let Some(v) = &p.run_on {
+        check_run_on(&p.workers, v).context("profile.yaml")?;
+    }
+    let (team_repos, repos) = layered(root, name, "repos.yaml")?;
+    if let Some(m) = team_repos.as_mapping() {
+        for (repo, v) in m {
+            anyhow::ensure!(v.get("run_on").is_none(),
+                "profiles/{name}/repos.yaml: {}.run_on belongs in config/local/{name}/repos.yaml", repo.as_str().unwrap_or("?"));
+        }
+    }
+    p.repos = serde_yaml::from_value(repos).context("repos.yaml")?;
     for (name, r) in p.repos.iter_mut() {
+        if let Some(v) = &r.run_on {
+            check_run_on(&p.workers, v).with_context(|| format!("repository {name}"))?;
+        }
         r.check_stack().with_context(|| format!("repository {name}: stack"))?;
         if r.workspace.is_empty() {
             r.workspace = p.vcs_defaults.workspace.clone();
@@ -835,6 +862,16 @@ pub fn load(root: &Path, name: &str) -> Result<Profile> {
 }
 
 impl Profile {
+    /// Where a run with a `Default` choice goes (spec §3.3 step 2): the repo's `run_on`, else
+    /// the profile's, else this machine.
+    pub fn default_host(&self, repo: Option<&str>) -> (crate::host::Host, &'static str) {
+        use crate::host::Host;
+        if let Some(v) = repo.and_then(|r| self.repos.get(r)).and_then(|r| r.run_on.as_deref()) {
+            return (Host::parse(v), "repo default");
+        }
+        (self.run_on.as_deref().map_or(Host::Local, Host::parse), "profile default")
+    }
+
     pub fn features(&self) -> crate::app_packages::Features {
         crate::app_packages::features(&self.app_packages)
     }
@@ -888,6 +925,44 @@ fn clone_error(stderr: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn run_on_is_personal_and_names_a_machine() {
+        use crate::host::Host;
+        let tmp = tempfile::tempdir().unwrap();
+        let workers = "workers:\n  desk: {ssh: mrc@desk-pc.lan, root: ~/dat-worker}\n  lab: {ssh: mrc@lab.lan, root: ~/w}\n";
+        test_bundle(tmp.path(), &format!("{workers}run_on: desk\n"), "aym: {vcs: local}\ncalc: {vcs: local}\n");
+        let local_repos = tmp.path().join("config/local/t/repos.yaml");
+        std::fs::write(&local_repos, "aym: {run_on: lab}\n").unwrap();
+        let p = load(tmp.path(), "t").unwrap();
+        assert_eq!(p.default_host(Some("aym")), (Host::Worker("lab".into()), "repo default"));
+        assert_eq!(p.default_host(Some("calc")), (Host::Worker("desk".into()), "profile default"));
+        assert_eq!(p.default_host(None), (Host::Worker("desk".into()), "profile default"));
+        std::fs::write(&local_repos, "aym: {run_on: local}\n").unwrap();
+        assert_eq!(load(tmp.path(), "t").unwrap().default_host(Some("aym")), (Host::Local, "repo default"));
+
+        // The team layers never name machines.
+        let team = tmp.path().join("profiles/t/profile.yaml");
+        std::fs::write(&team, "run_on: desk\n").unwrap();
+        let e = load(tmp.path(), "t").unwrap_err().to_string();
+        assert!(e.contains("profiles/t/profile.yaml: run_on belongs in config/local/t/profile.yaml"), "{e}");
+        std::fs::remove_file(&team).unwrap();
+        let team_repos = tmp.path().join("profiles/t/repos.yaml");
+        std::fs::write(&team_repos, "aym: {vcs: local, run_on: desk}\ncalc: {vcs: local}\n").unwrap();
+        let e = load(tmp.path(), "t").unwrap_err().to_string();
+        assert!(e.contains("profiles/t/repos.yaml: aym.run_on belongs in config/local/t/repos.yaml"), "{e}");
+        std::fs::write(&team_repos, "aym: {vcs: local}\ncalc: {vcs: local}\n").unwrap();
+
+        // Only `local` or a configured worker.
+        std::fs::write(&local_repos, "aym: {run_on: gone}\n").unwrap();
+        let e = format!("{:#}", load(tmp.path(), "t").unwrap_err());
+        assert!(e.contains("repository aym") && e.contains("run_on gone") && e.contains("`local`, desk, lab"), "{e}");
+
+        // Nothing set: this machine.
+        std::fs::write(&local_repos, "{}\n").unwrap();
+        std::fs::write(tmp.path().join("config/local/t/profile.yaml"), workers).unwrap();
+        assert_eq!(load(tmp.path(), "t").unwrap().default_host(Some("aym")), (Host::Local, "profile default"));
+    }
+
     use super::*;
 
     #[test]
