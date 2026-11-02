@@ -507,19 +507,26 @@ impl RemoteExecutor {
     }
 
     /// One handshake within `limit`, outside `conn`'s reconnect loop (run host spec §3.5). A
-    /// live connection answers at once; a new one is kept for the next call. Never waits for
-    /// another caller's reconnect: that one reports for itself.
+    /// live connection answers at once; a new one is kept for the next call. A sibling's
+    /// connect in progress is waited for within the same limit: the connection it publishes
+    /// answers too (a busy worker is not an unreachable one).
     pub async fn probe(&self, limit: Duration) -> Result<()> {
         if self.live_conn().is_some() {
             return Ok(());
         }
-        let _one = self.connecting.try_lock().map_err(|_| anyhow::anyhow!("worker {}: reconnecting", self.name))?;
-        let c = tokio::time::timeout(limit, self.open()).await
-            .map_err(|_| anyhow::anyhow!("worker {}: no handshake within {:.1} s", self.name, limit.as_secs_f32()))??;
-        *self.lost_since.lock().unwrap() = None;
-        *self.current.lock().unwrap() = Some(c.clone());
-        self.resend_pending_cancels(&c);
-        Ok(())
+        let connect = async {
+            let _one = self.connecting.lock().await;
+            if self.live_conn().is_some() {
+                return Ok(());
+            }
+            let c = self.open().await?;
+            *self.lost_since.lock().unwrap() = None;
+            *self.current.lock().unwrap() = Some(c.clone());
+            self.resend_pending_cancels(&c);
+            Ok(())
+        };
+        tokio::time::timeout(limit, connect).await
+            .map_err(|_| anyhow::anyhow!("worker {}: no handshake within {:.1} s", self.name, limit.as_secs_f32()))?
     }
 
     /// The live connection, or a new one, retried with backoff until `timing.give_up` after
@@ -1281,6 +1288,30 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_probe_waits_for_a_siblings_connect_instead_of_failing() {
+        let (_laptop, _worker, _d, r) = pair().await;
+        let r = Arc::new(r);
+        // A sibling run is mid-connect: it holds the connect turn, then publishes a connection.
+        let turn = r.connecting.lock().await;
+        let probe = tokio::spawn({
+            let r = r.clone();
+            async move { r.probe(Duration::from_secs(5)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!probe.is_finished(), "the probe waits for the sibling's connect");
+        let c = r.open().await.unwrap();
+        *r.current.lock().unwrap() = Some(c);
+        drop(turn);
+        probe.await.unwrap().expect("a healthy worker the sibling reached answers the probe");
+        // A connect that never ends still bounds the probe by its limit.
+        r.drop_connection();
+        let _turn = r.connecting.lock().await;
+        let t = Instant::now();
+        assert!(r.probe(Duration::from_millis(300)).await.is_err());
+        assert!(t.elapsed() < Duration::from_secs(2));
     }
 
     #[tokio::test]
