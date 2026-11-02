@@ -243,14 +243,12 @@ CARD=$(sql "SELECT id FROM inbox WHERE team_id = ? AND kind = 'pr_review' AND st
 wait_for "REVIEW_WATCH after posting" 120 is_state REVIEW_WATCH
 POSTED=$L/data/local/prs/calc/1.review.jsonl
 [ -s "$POSTED" ] || die "nothing posted to $POSTED ($FINDINGS finding(s) drafted; Haiku may have found nothing, rerun)"
-# PR #24 records the head on each posted line; without it the lines have no head.
-if grep -q '"head"' "$POSTED"; then
-  python3 - "$POSTED" "$HEAD1" <<'PY' || die "a posted line names another head than $HEAD1"
+# Posting is bound to the reviewed head: every posted line names pass 1's.
+python3 - "$POSTED" "$HEAD1" <<'PY' || die "a posted line names no head or another head than $HEAD1"
 import json, sys
-sys.exit(0 if all(json.loads(l)["head"] == sys.argv[2] for l in open(sys.argv[1]) if l.strip()) else 1)
+sys.exit(0 if all(json.loads(l).get("head") == sys.argv[2] for l in open(sys.argv[1]) if l.strip()) else 1)
 PY
-fi
-echo "7. posted $(wc -l < "$POSTED") comment(s); REVIEW_WATCH"
+echo "7. posted $(wc -l < "$POSTED") comment(s) on $HEAD1; REVIEW_WATCH"
 
 # 8. Worker off, watch on: REVIEW_WATCH polls the PR from the laptop alone.
 DAEMON=$(live_pid "$DAEMON_PID" "$W")

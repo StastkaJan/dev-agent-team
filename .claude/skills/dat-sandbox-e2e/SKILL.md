@@ -177,8 +177,8 @@ Costs a few Haiku jobs (opus-light, two passes), about 10-20 minutes.
    4. `refs/dat/calc-pr1/1/head` = `ctx.review.head` = the worker checkout's `HEAD`.
    5. `review_pass` with `gen = 1`; every started job has a transcript on both roots.
    6. No Claude token value under `<worker root>/data`.
-   7. `dat answer <pr_review> post` → `REVIEW_WATCH`; `1.review.jsonl` exists (with PR #24:
-      each line's `head` = `ctx.review.head`).
+   7. `dat answer <pr_review> post` → `REVIEW_WATCH`; `1.review.jsonl` exists, and
+      each line's `head` = `ctx.review.head`.
    8. Worker daemon killed (pid checked against `/proc/<pid>/cmdline`); a watch step
       (`next_check = 0`) keeps `REVIEW_WATCH` for 30 s, never `WAITING_HOST`.
    9. Commit `fix: guard div by zero` on the PR branch, poke: `pr_updated`, `review_pass`
