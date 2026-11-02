@@ -116,11 +116,13 @@ pub async fn serve(root: &Path, p: &crate::profile::Profile) -> Result<()> {
         eprintln!("warning: no local socket for the desktop: {e:#}");
     }
     if Tmux::available() {
-        let sources: Vec<PathBuf> = p.repos.values().filter_map(|r| r.source_path()).collect();
+        let mut sources: Vec<PathBuf> = p.repos.values().filter_map(|r| r.source_path()).collect();
         let home = std::env::var_os("HOME").map(PathBuf::from);
         if home.is_none() {
             println!("HOME is unset: terminals start only in repo checkouts and data/worktrees");
         }
+        // Granted agent folders may lie outside HOME. Read at start: a new one there needs a restart.
+        sources.extend(p.remote.agent_dirs(home.as_deref())?);
         let roots = term_roots(root, home, &sources);
         // claude/codex terminals: `dat agent-term` runs them in the agent container.
         let agent = vec![std::env::current_exe()?.to_string_lossy().into_owned(), "--root".into(),

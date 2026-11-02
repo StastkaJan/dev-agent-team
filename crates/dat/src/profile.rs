@@ -83,11 +83,28 @@ pub struct Remote {
     pub max_terminals: usize,
     /// Also take phones through this relay (`dat remote relay init <url>`).
     pub relay: Option<RelayCfg>,
+    /// Folders a claude/codex terminal may open in, besides the dat worktrees: each grants the
+    /// agent container read and write access to it and everything below. Absolute or `~/`.
+    pub agent_terminal_dirs: Vec<String>,
 }
 
 impl Default for Remote {
     fn default() -> Self {
-        Remote { listen: vec![], max_terminals: 8, relay: None }
+        Remote { listen: vec![], max_terminals: 8, relay: None, agent_terminal_dirs: vec![] }
+    }
+}
+
+impl Remote {
+    /// `agent_terminal_dirs` as paths, `~/` expanded against `home`.
+    pub fn agent_dirs(&self, home: Option<&Path>) -> Result<Vec<PathBuf>> {
+        self.agent_terminal_dirs.iter().map(|d| {
+            let p = match d.strip_prefix("~/") {
+                Some(rest) => home.context("HOME is not set")?.join(rest),
+                None => PathBuf::from(d),
+            };
+            anyhow::ensure!(p.is_absolute(), "remote.agent_terminal_dirs: {d:?} is not absolute (or `~/...`)");
+            Ok(p)
+        }).collect()
     }
 }
 
@@ -806,6 +823,17 @@ pub(crate) fn test_bundle(root: &Path, local: &str, repos: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_terminal_dirs_are_absolute_or_under_home() {
+        let r: Remote = serde_yaml::from_str("agent_terminal_dirs: [~/p/aym, /srv/x]").unwrap();
+        let home = Path::new("/home/u");
+        assert_eq!(r.agent_dirs(Some(home)).unwrap(), [PathBuf::from("/home/u/p/aym"), PathBuf::from("/srv/x")]);
+        assert!(r.agent_dirs(None).is_err());
+        let rel: Remote = serde_yaml::from_str("agent_terminal_dirs: [p/aym]").unwrap();
+        assert!(format!("{:#}", rel.agent_dirs(Some(home)).unwrap_err()).contains("not absolute"));
+        assert!(Remote::default().agent_dirs(None).unwrap().is_empty());
+    }
 
     #[test]
     fn setup_runs_shell_commands_where_the_transport_goes() {
