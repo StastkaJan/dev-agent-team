@@ -256,10 +256,14 @@ fn refresh_chatgpt(refresh_token: &str) -> Result<Vec<(&'static str, String)>> {
     anyhow::ensure!(!refresh_token.is_empty(), "no refresh token");
     let body = serde_json::json!({"client_id": CODEX_CLIENT_ID, "grant_type": "refresh_token",
         "refresh_token": refresh_token, "scope": "openid profile email"});
+    use std::os::unix::process::CommandExt;
     let mut child = std::process::Command::new("curl")
         .args(["-sS", "--fail-with-body", "--max-time", "30", "-H", "Content-Type: application/json",
             "--data-binary", "@-", "https://auth.openai.com/oauth/token"])
         .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
+        // Out of the terminal's process group: closing an agent terminal mid-refresh hangs up the
+        // group, and a killed curl may have had the refresh token rotated with the reply unread.
+        .process_group(0)
         .spawn().context("curl")?;
     child.stdin.take().context("stdin")?.write_all(body.to_string().as_bytes())?;
     let out = child.wait_with_output()?;
