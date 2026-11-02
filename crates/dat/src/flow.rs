@@ -378,6 +378,13 @@ pub fn move_run(root: &Path, profile_name: &str, c: &Connection, key: &str, on: 
     Ok(())
 }
 
+/// Drops the move request of `key` that was read (`to`, requested at `at`); one written since
+/// then stays for the next step.
+fn consume_move(c: &Connection, key: &str, to: &Host, at: i64) -> Result<()> {
+    c.execute("DELETE FROM move_requests WHERE key=?1 AND host=?2 AND requested_at=?3", params![key, to.name(), at])?;
+    Ok(())
+}
+
 /// `dat hosts --json`: where a run can go (this machine first, then the workers by name) and
 /// where a `Default` run goes for `repo`.
 pub fn hosts_json(profile: &profile::Profile, repo: Option<&str>, review: bool) -> Value {
@@ -1324,16 +1331,15 @@ impl App {
                 check_run_key(key, worker)?;
                 check_remote_repo(&name, &repo, worker)?;
             }
-            // Stored before anything is sent to the machine: a result that never comes back
-            // counts as a worktree there until a retry settles it (spec §3.6).
+            // A lost sync makes no worktree: the run can still move.
+            let start = self.start_point(&*exec, &name, &repo, &start).await?;
+            // Stored before `prepare_worktree` is sent: a result that never comes back counts
+            // as a worktree there until a retry settles it (spec §3.6).
             ctx.worktree_intent = Some(self.run_host(ctx));
             self.save_ctx(key, ctx)?;
-            let made = async {
-                let start = self.start_point(&*exec, &name, &repo, &start).await?;
-                exec.prepare_worktree(&WorktreeSpec {
-                    key: key.into(), repo_name: name, branch: branch.clone(), start, source: Some(source),
-                }).await
-            }.await;
+            let made = exec.prepare_worktree(&WorktreeSpec {
+                key: key.into(), repo_name: name, branch: branch.clone(), start, source: Some(source),
+            }).await;
             let wt = match made {
                 Ok(wt) => wt,
                 Err(e) => {
@@ -1579,46 +1585,36 @@ impl App {
 
     /// Applies a `dat move` request between steps (spec §3.6): the op the run left is cancelled
     /// on its own (old) machine, the host becomes the target as an explicit choice, and a host
-    /// wait ends. A run with work on its machine (or done, or a target it can't take) stays,
-    /// with a `move_refused` event and a note. The new host, its `moved` event and the dropped
-    /// request are one write.
+    /// wait ends. A move that can't be applied (done, work on its machine, already there, a
+    /// target it can't take, an op that can't be cancelled) is refused with a `move_refused`
+    /// event and a note, and the run stays. Either way the request is consumed, and only the
+    /// one read here: a newer one is left for the next step. The new host, its `moved` event
+    /// and the consumed request are one write.
     pub(crate) async fn apply_move(&self, key: &str, state: IssueState, ctx: &mut Ctx) -> Result<()> {
-        let row = self.db(|c| Ok(c.query_row("SELECT host FROM move_requests WHERE key = ?1", [key], |r| r.get::<_, String>(0)).optional()?))?;
-        let Some(to) = row.map(|h| Host::parse(&h)) else { return Ok(()) };
+        let row = self.db(|c| Ok(c.query_row("SELECT host, requested_at FROM move_requests WHERE key = ?1", [key],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).optional()?))?;
+        let Some((to, at)) = row.map(|(h, at)| (Host::parse(&h), at)) else { return Ok(()) };
         // A worker is placed under the settings lock, as `resolve_host` places one (taken
         // before `App::db`, the order everywhere).
-        let _lock = to.worker().map(|_| crate::settings::settings_lock(&self.root)).transpose()?;
+        let _lock = match to.worker().map(|_| crate::settings::settings_lock(&self.root)).transpose() {
+            Ok(lock) => lock,
+            Err(e) => return self.refuse_move(key, ctx, &to, at, e),
+        };
         if let Err(e) = self.check_move(key, state, ctx, &to) {
-            let reason = format!("{e:#}");
-            ctx.note = Some(format!("move to {} refused: {reason}", to.name()));
-            let saved = serde_json::to_string(ctx)?;
-            return self.db(|c| {
-                let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
-                tx.execute("UPDATE issues SET ctx=?2 WHERE key=?1", params![key, saved])?;
-                tx.execute("DELETE FROM move_requests WHERE key=?1", [key])?;
-                db::event(&tx, Some(key), None, "move_refused", &json!({"to": to.name(), "reason": reason}))?;
-                tx.commit()?;
-                Ok(())
-            });
+            return self.refuse_move(key, ctx, &to, at, e);
         }
         // Before the op is dropped: an unplaced run is on its op's worker.
         let from = self.run_host(ctx).name().to_string();
         // The op a crashed serve left: cancelled where it runs (never waits: without a
         // connection the cancel goes out on the next one), then acked once the run forgot it.
-        let op = ctx.remote_op.take();
-        let op_exec = match &op {
-            Some(r) => {
-                let exec: Arc<dyn Executor> = match &r.worker {
-                    Some(w) => self.remote(w)?,
-                    None => self.executor(ctx)?,
-                };
-                if r.outcome.is_none() {
-                    exec.cancel(&r.op).await?;
-                }
-                Some(exec)
-            }
+        let op_exec = match ctx.remote_op.clone() {
+            Some(r) => match self.cancel_left_op(ctx, &r).await {
+                Ok(exec) => Some((r, exec)),
+                Err(e) => return self.refuse_move(key, ctx, &to, at, e.context("cancelling its op")),
+            },
             None => None,
         };
+        ctx.remote_op = None;
         self.settled.lock().unwrap().remove(key);
         ctx.synced_sha = None;
         crate::host::set_host(ctx, to.clone());
@@ -1637,18 +1633,18 @@ impl App {
         self.db(|c| {
             let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
             tx.execute("UPDATE issues SET ctx=?2 WHERE key=?1", params![key, saved])?;
-            tx.execute("DELETE FROM move_requests WHERE key=?1", [key])?;
+            consume_move(&tx, key, &to, at)?;
             if let Some(id) = &card {
                 tx.execute("UPDATE inbox SET state='closed' WHERE id=?1", [id])?;
             }
-            if let Some(r) = op.as_ref().filter(|r| r.outcome.is_none()) {
+            if let Some((r, _)) = op_exec.as_ref().filter(|(r, _)| r.outcome.is_none()) {
                 db::event(&tx, Some(key), Some(&r.job), "job_finished", &json!({"role": r.role, "error": format!("moved to {}", to.name())}))?;
             }
             db::event(&tx, Some(key), None, "moved", &json!({"from": from, "to": to.name()}))?;
             tx.commit()?;
             Ok(())
         })?;
-        if let (Some(r), Some(exec)) = (op, op_exec) {
+        if let Some((r, exec)) = op_exec {
             if let Err(e) = exec.ack(&r.op) {
                 eprintln!("{key}: ack {}: {e:#}", r.op);
             }
@@ -1656,9 +1652,43 @@ impl App {
         Ok(())
     }
 
+    /// Cancels op `r` on the machine it runs on (its recorded worker, else the run's), unless it
+    /// already ended. Returns that machine's executor, for the ack.
+    async fn cancel_left_op(&self, ctx: &Ctx, r: &RemoteOp) -> Result<Arc<dyn Executor>> {
+        let exec: Arc<dyn Executor> = match &r.worker {
+            Some(w) => self.remote(w)?,
+            None => self.executor(ctx)?,
+        };
+        if r.outcome.is_none() {
+            exec.cancel(&r.op).await?;
+        }
+        Ok(exec)
+    }
+
+    /// The run stays where it is: the reason goes in its note and a `move_refused` event, and
+    /// the request (as read, at `at`) is consumed.
+    fn refuse_move(&self, key: &str, ctx: &mut Ctx, to: &Host, at: i64, e: anyhow::Error) -> Result<()> {
+        let reason = format!("{e:#}");
+        ctx.note = Some(format!("move to {} refused: {reason}", to.name()));
+        let saved = serde_json::to_string(ctx)?;
+        self.db(|c| {
+            let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute("UPDATE issues SET ctx=?2 WHERE key=?1", params![key, saved])?;
+            consume_move(&tx, key, to, at)?;
+            db::event(&tx, Some(key), None, "move_refused", &json!({"to": to.name(), "reason": reason}))?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
     /// Why run `key` can't move to `to` now, if it can't.
     fn check_move(&self, key: &str, state: IssueState, ctx: &Ctx, to: &Host) -> Result<()> {
         anyhow::ensure!(state != IssueState::Done, "{key} is done");
+        // Where it is already: placed, or with an op left on a worker (not a default it has
+        // yet to be placed on, which a move pins).
+        let on = ctx.host.clone().or_else(|| ctx.worker.clone().map(Host::Worker))
+            .or_else(|| op_worker(ctx).map(|w| Host::Worker(w.into())));
+        anyhow::ensure!(on.as_ref() != Some(to), "{key} is already on {}", to.name());
         if let Some(h) = has_work(ctx) {
             bail!("{key} already has work on {h}");
         }
@@ -3916,6 +3946,52 @@ mod tests {
         assert!(e.contains("M-2 is done"), "{e}");
     }
 
+    #[test]
+    fn a_move_request_written_meanwhile_is_not_consumed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = db::open(&tmp.path().join("state.db")).unwrap();
+        c.execute("INSERT INTO move_requests (key, host, requested_at) VALUES ('M-6', 'desk', 7)", []).unwrap();
+        let left = || c.query_row("SELECT COUNT(*) FROM move_requests", [], |r| r.get::<_, u32>(0)).unwrap();
+        consume_move(&c, "M-6", &Host::Local, 7).unwrap(); // read as `local`, replaced by `desk`
+        consume_move(&c, "M-6", &Host::Worker("desk".into()), 6).unwrap(); // an older read
+        assert_eq!(left(), 1);
+        consume_move(&c, "M-6", &Host::Worker("desk".into()), 7).unwrap();
+        assert_eq!(left(), 0);
+    }
+
+    /// A move that would change nothing, or whose old op can't be cancelled, is refused with a
+    /// note and an event, and the request is consumed: the run never sticks silently.
+    #[tokio::test]
+    async fn a_move_that_goes_nowhere_or_cant_cancel_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "workers:\n  desk: {ssh: mrc@desk.lan, root: ~/w}\n", "calc: {vcs: local}\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        start_ticket(tmp.path(), &conn, "M-5", &HostChoice::Explicit(Host::Worker("desk".into()))).unwrap();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        let mut ctx = app.load("M-5").unwrap().2;
+        ctx.inbox = Some(app.inbox_add("M-5", "needs_info", "q", json!({})).unwrap());
+        // An op id no worker takes: its cancel fails.
+        ctx.remote_op = Some(RemoteOp { op: "bad op".into(), job: "M-5-refiner-x".into(), role: "refiner".into(),
+            worker: Some("desk".into()), ..Default::default() });
+        set_state(&app, "M-5", IssueState::NeedsInfo, &ctx);
+        let refused = |app: &App| -> u32 { app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM events WHERE kind = 'move_refused'", [], |r| r.get(0))?)).unwrap() };
+        let requests = |app: &App| -> u32 { app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM move_requests", [], |r| r.get(0))?)).unwrap() };
+        // To desk, where it is: nothing to do, and its op is left alone.
+        let other = db::open(&tmp.path().join("data/state.db")).unwrap();
+        move_run(tmp.path(), "t", &other, "M-5", "desk").unwrap();
+        app.step("M-5").await.unwrap();
+        let ctx = app.load("M-5").unwrap().2;
+        assert!(ctx.note.as_deref().unwrap().contains("already on desk"), "{:?}", ctx.note);
+        assert_eq!((ctx.remote_op.is_some(), refused(&app), requests(&app)), (true, 1, 0));
+        // To local: the cancel on desk fails, so the run stays with its op.
+        app.db(|c| move_run(tmp.path(), "t", c, "M-5", "local")).unwrap();
+        app.step("M-5").await.unwrap();
+        let ctx = app.load("M-5").unwrap().2;
+        assert_eq!(ctx.host, Some(Host::Worker("desk".into())));
+        assert!(ctx.note.as_deref().unwrap().contains("move to local refused"), "{:?}", ctx.note);
+        assert_eq!((ctx.remote_op.is_some(), refused(&app), requests(&app)), (true, 2, 0));
+    }
+
     /// An unplaced run whose pre-repo op is on lab moves from lab, where that op is cancelled.
     #[tokio::test]
     async fn a_move_of_an_unplaced_run_starts_from_its_ops_worker() {
@@ -4354,25 +4430,53 @@ mod tests {
         let clean = w.app();
         assert_eq!(w.started(&clean).await.worktree_intent, None, "a clean prepare leaves no intent");
         let app = w.app_giving_up_after(300);
-        let issue: Issue = serde_json::from_str(r#"{"key":"W-2","summary":"test"}"#).unwrap();
-        app.db(|c| enqueue(c, &issue, "test")).unwrap();
-        let host = Host::Worker("w".into());
-        let mut ctx = Ctx { repo: Some("calc".into()), host_choice: HostChoice::Explicit(host.clone()), ..Default::default() };
-        crate::host::set_host(&mut ctx, host.clone());
-        app.save_ctx("W-2", &ctx).unwrap();
+        let mut ctx = unmade_w2(&app);
+        // The worker's prepare hides its socket and never answers (`ScriptedExecutor`).
+        std::fs::write(w.worker.path().join(crate::worker::testing::LOSE_PREPARE), "").unwrap();
         let hidden = w.worker.path().join("hidden.sock");
-        std::fs::rename(w.socket(), &hidden).unwrap();
-        app.remote("w").unwrap().drop_connection();
-        let e = app.ensure_worktree("W-2", &mut ctx).await.unwrap_err();
+        let cut = async {
+            while !hidden.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            app.remote("w").unwrap().drop_connection();
+        };
+        let (made, ()) = tokio::join!(app.ensure_worktree("W-2", &mut ctx), cut);
+        let e = made.unwrap_err();
         assert!(e.downcast_ref::<crate::worker::WorkerLost>().is_some(), "{e:#}");
         let saved = app.load("W-2").unwrap().2;
-        assert_eq!((saved.worktree_intent.clone(), saved.worktree.clone()), (Some(host.clone()), None));
+        assert_eq!((saved.worktree_intent.clone(), saved.worktree.clone()), (Some(Host::Worker("w".into())), None));
         assert_eq!(has_work(&saved).as_deref(), Some("w"));
         std::fs::rename(&hidden, w.socket()).unwrap();
         app.ensure_worktree("W-2", &mut ctx).await.unwrap();
         let saved = app.load("W-2").unwrap().2;
         assert!(saved.worktree.is_some());
         assert_eq!(saved.worktree_intent, None);
+    }
+
+    /// A worker lost while the code is synced made no worktree: the run can still move.
+    #[tokio::test]
+    async fn a_lost_sync_leaves_the_run_free_to_move() {
+        let w = WorkerRun::new().await;
+        let app = w.app_giving_up_after(300);
+        let mut ctx = unmade_w2(&app);
+        std::fs::rename(w.socket(), w.worker.path().join("hidden.sock")).unwrap();
+        app.remote("w").unwrap().drop_connection();
+        let e = app.ensure_worktree("W-2", &mut ctx).await.unwrap_err();
+        assert!(e.downcast_ref::<crate::worker::WorkerLost>().is_some(), "{e:#}");
+        let saved = app.load("W-2").unwrap().2;
+        assert_eq!((saved.worktree_intent.clone(), has_work(&saved)), (None, None));
+        app.db(|c| move_run(w.laptop.path(), "t", c, "W-2", "local")).unwrap();
+    }
+
+    /// Run W-2 on worker `w`, enqueued and placed, without a worktree.
+    fn unmade_w2(app: &App) -> Ctx {
+        let issue: Issue = serde_json::from_str(r#"{"key":"W-2","summary":"test"}"#).unwrap();
+        app.db(|c| enqueue(c, &issue, "test")).unwrap();
+        let host = Host::Worker("w".into());
+        let mut ctx = Ctx { repo: Some("calc".into()), host_choice: HostChoice::Explicit(host.clone()), ..Default::default() };
+        crate::host::set_host(&mut ctx, host);
+        app.save_ctx("W-2", &ctx).unwrap();
+        ctx
     }
 
     #[tokio::test]

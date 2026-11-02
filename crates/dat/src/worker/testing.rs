@@ -164,6 +164,9 @@ impl Executor for FakeExecutor {
 /// Claude: the issue track can run on an in-process worker.
 pub(crate) struct ScriptedExecutor(pub crate::executor::LocalExecutor);
 
+/// A file in the worker root that makes `ScriptedExecutor`'s next prepare lose the worker.
+pub(crate) const LOSE_PREPARE: &str = "lose-prepare";
+
 impl Executor for ScriptedExecutor {
     fn worker(&self) -> Option<&str> {
         None
@@ -177,8 +180,18 @@ impl Executor for ScriptedExecutor {
         self.0.fetch_commits(spec)
     }
 
+    /// With `LOSE_PREPARE` in the worker root, the worker is lost mid-prepare: its socket is
+    /// moved to `hidden.sock` and the call never answers.
     fn prepare_worktree<'a>(&'a self, spec: &'a WorktreeSpec) -> BoxFut<'a, PathBuf> {
-        self.0.prepare_worktree(spec)
+        Box::pin(async move {
+            let gate = self.0.root.join(LOSE_PREPARE);
+            if gate.exists() {
+                std::fs::remove_file(&gate)?;
+                std::fs::rename(super::daemon::socket_path(&self.0.root), self.0.root.join("hidden.sock"))?;
+                std::future::pending::<()>().await;
+            }
+            self.0.prepare_worktree(spec).await
+        })
     }
 
     fn restart<'a>(&'a self, wt: &'a Path, branch: &'a str, base: &'a str) -> BoxFut<'a, ()> {
