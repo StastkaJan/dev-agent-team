@@ -679,7 +679,7 @@ impl App {
         if reviews.is_empty() {
             return Ok(IssueState::MyReview);
         }
-        self.post_reviews(key, ctx, reviews).await
+        self.post_reviews(key, ctx, IssueState::MyReview, reviews).await
     }
 
     /// The pr_review card's `post` / `skip` becomes a submission like the app's, in the same
@@ -706,8 +706,9 @@ impl App {
     }
 
     /// Every submitted review, oldest first: "Comment only" then "Approve" posts both. Each
-    /// stays open until its outcome is saved, so a forge outage keeps it for the retry.
-    async fn post_reviews(&self, key: &str, ctx: &mut Ctx, reviews: Vec<(String, Value)>) -> Result<IssueState> {
+    /// stays open until its outcome is saved with the state it leads to, so a forge outage
+    /// keeps it for the retry and a crash right after can't strand the run in `from`.
+    async fn post_reviews(&self, key: &str, ctx: &mut Ctx, from: IssueState, reviews: Vec<(String, Value)>) -> Result<IssueState> {
         let mut state = IssueState::ReviewWatch;
         for (id, review) in reviews {
             state = match review["verdict"].as_str().unwrap_or("") {
@@ -717,7 +718,7 @@ impl App {
                     self.post_review(key, ctx, &id, v, &comments).await?
                 }
             };
-            self.finish_review(key, ctx, &id)?;
+            self.finish_review(key, ctx, &id, from, state)?;
             self.event(key, "review", review)?;
             if state == IssueState::Done { break; }
         }
@@ -780,7 +781,7 @@ impl App {
         // A review submitted while watching (e.g. Approve after the first pass) still gets posted.
         let reviews = self.pending_reviews(key)?;
         if !reviews.is_empty() {
-            return self.post_reviews(key, ctx, reviews).await;
+            return self.post_reviews(key, ctx, IssueState::ReviewWatch, reviews).await;
         }
         if db::now() < ctx.next_check {
             return Ok(IssueState::ReviewWatch);

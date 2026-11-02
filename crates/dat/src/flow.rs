@@ -175,6 +175,26 @@ pub fn state_str(s: IssueState) -> String {
     serde_json::to_value(s).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
 }
 
+/// Writes a run's state, prev_state and ctx. A transition is logged, and the cards it moved
+/// past closed, once: a step saving a state that `finish_review` already wrote adds nothing.
+fn write_state(c: &rusqlite::Connection, key: &str, from: IssueState, to: IssueState, prev: Option<IssueState>, ctx: &Ctx) -> Result<()> {
+    let stored: Option<String> = c.query_row("SELECT state FROM issues WHERE key=?1", [key], |r| r.get(0)).optional()?;
+    c.execute(
+        "UPDATE issues SET state=?2, prev_state=?3, ctx=?4, repo=?5, updated_at=?6 WHERE key=?1",
+        params![key, state_str(to), prev.map(state_str), serde_json::to_string(ctx)?, ctx.repo, db::now()],
+    )?;
+    if from != to && stored.as_deref() != Some(state_str(to).as_str()) {
+        db::event(c, Some(key), None, "state", &json!({"from": from, "to": to, "note": ctx.note}))?;
+        // Questions/approvals the issue moved past are stale; pr_ready lives until DONE.
+        c.execute(
+            "UPDATE inbox SET state='closed' WHERE team_id=?1 AND state='open'
+               AND id IS NOT ?2 AND (kind != 'pr_ready' OR ?3)",
+            params![key, ctx.inbox, to == IssueState::Done],
+        )?;
+    }
+    Ok(())
+}
+
 /// Clears the flag when dropped, also during a panic.
 struct ClearOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
 
@@ -369,19 +389,9 @@ impl App {
 
     fn save(&self, key: &str, from: IssueState, to: IssueState, prev: Option<IssueState>, ctx: &Ctx) -> Result<()> {
         self.db(|c| {
-            c.execute(
-                "UPDATE issues SET state=?2, prev_state=?3, ctx=?4, repo=?5, updated_at=?6 WHERE key=?1",
-                params![key, state_str(to), prev.map(state_str), serde_json::to_string(ctx)?, ctx.repo, db::now()],
-            )?;
-            if from != to {
-                db::event(c, Some(key), None, "state", &json!({"from": from, "to": to, "note": ctx.note}))?;
-                // Questions/approvals the issue moved past are stale; pr_ready lives until DONE.
-                c.execute(
-                    "UPDATE inbox SET state='closed' WHERE team_id=?1 AND state='open'
-                       AND id IS NOT ?2 AND (kind != 'pr_ready' OR ?3)",
-                    params![key, ctx.inbox, to == IssueState::Done],
-                )?;
-            }
+            let tx = c.unchecked_transaction()?;
+            write_state(&tx, key, from, to, prev, ctx)?;
+            tx.commit()?;
             Ok(())
         })
     }
@@ -808,14 +818,18 @@ impl App {
         })
     }
 
-    /// Closes submission `id` and saves ctx in one transaction: a crash leaves either both
-    /// (done) or neither (posted again, deduped by `Review.posted`).
-    pub(crate) fn finish_review(&self, key: &str, ctx: &Ctx, id: &str) -> Result<()> {
-        let json = serde_json::to_string(ctx)?;
+    /// Closes submission `id` and saves ctx and the state it leads to (`from` → `to`) in one
+    /// transaction: a crash leaves either all (done) or none (posted again, deduped by
+    /// `Review.posted`).
+    pub(crate) fn finish_review(&self, key: &str, ctx: &Ctx, id: &str, from: IssueState, to: IssueState) -> Result<()> {
         self.db(|c| {
             let tx = c.unchecked_transaction()?;
             tx.execute("UPDATE inbox SET state = 'closed' WHERE id = ?1", [id])?;
-            tx.execute("UPDATE issues SET ctx = ?2 WHERE key = ?1", params![key, json])?;
+            let prev = if from == to {
+                tx.query_row("SELECT prev_state FROM issues WHERE key = ?1", [key], |r| r.get::<_, Option<String>>(0))?
+                    .as_deref().map(parse_state).transpose()?
+            } else { Some(from) };
+            write_state(&tx, key, from, to, prev, ctx)?;
             tx.commit()?;
             Ok(())
         })
@@ -2631,6 +2645,28 @@ mod tests {
         assert_eq!(f.app.load(&f.key).unwrap().0, IssueState::ReviewWatch);
         assert_eq!(f.row_state("review"), ["closed"]);
         assert_eq!(f.posted().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_crash_after_posting_resumes_in_review_watch() {
+        let f = review_fixture();
+        f.submit("sub-1", json!({"verdict": "comment", "summary": "", "comments": [{"file": "a.txt", "line": 1, "text": "mine"}]}));
+        let (_, _, mut ctx) = f.app.load(&f.key).unwrap();
+        // The posting path runs, then the process dies before `step` saves the next state.
+        let next = f.app.my_review(&f.key, &mut ctx).await.unwrap();
+        assert_eq!(next, IssueState::ReviewWatch);
+        let (state, prev, ctx) = f.app.load(&f.key).unwrap();
+        assert_eq!(state, IssueState::ReviewWatch, "the next state commits with the submission");
+        assert_eq!(prev, Some(IssueState::MyReview));
+        assert_eq!(f.row_state("review"), ["closed"]);
+        assert!(ctx.review.unwrap().last_reviewed.is_some());
+        assert_eq!(f.posted().len(), 1);
+        // The stepper's own save afterwards doesn't log the transition twice.
+        f.app.step(&f.key).await.unwrap();
+        let moves: i64 = f.app.db(|c| Ok(c.query_row(
+            "SELECT COUNT(*) FROM events WHERE team_id=?1 AND kind='state' AND json_extract(json, '$.to')='REVIEW_WATCH'",
+            [&f.key], |r| r.get(0))?)).unwrap();
+        assert_eq!(moves, 1);
     }
 
     #[tokio::test]
