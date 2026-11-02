@@ -96,6 +96,38 @@ pub fn choose(ctx: &mut Ctx, choice: &HostChoice) {
     }
 }
 
+/// A run waiting for its machine (spec §3.5), kept apart from `prev_state`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostWait {
+    /// The state the run left; a resumed wait goes back to exactly this one.
+    pub resume_state: dat_core::model::IssueState,
+    pub wait_started_at: i64,
+    pub next_probe: i64,
+    pub why: String,
+}
+
+/// The run's machine takes no new runs, or didn't answer the probe: the run waits.
+#[derive(Debug)]
+pub struct HostUnavailable {
+    pub host: String,
+    /// What's wrong, read after "worker <host> is": `draining: …` or `unreachable: …`.
+    pub why: String,
+}
+impl std::fmt::Display for HostUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "worker {} is {}", self.host, self.why)
+    }
+}
+impl std::error::Error for HostUnavailable {}
+
+/// `(host, why)` when `e` means "wait for the machine" rather than "escalate".
+pub fn wait_cause(e: &anyhow::Error) -> Option<(String, String)> {
+    if let Some(u) = e.downcast_ref::<HostUnavailable>() {
+        return Some((u.host.clone(), u.why.clone()));
+    }
+    e.downcast_ref::<crate::worker::WorkerLost>().map(|l| (l.worker.clone(), l.to_string()))
+}
+
 pub fn placed_event(c: &Connection, key: &str, host: &Host, reason: &str) -> Result<()> {
     crate::db::event(c, Some(key), None, "placed", &json!({"machine": host.name(), "reason": reason}))
 }

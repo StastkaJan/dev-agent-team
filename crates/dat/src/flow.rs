@@ -30,6 +30,26 @@ pub const CHAT_PREFIX: &str = "CHAT-";
 pub(crate) const PR_CHECK_SECS: i64 = 600;
 /// No CI status at all after this long → repo has no CI for the branch.
 const NO_CI_AFTER_SECS: i64 = 1800;
+/// A waiting run's reachability probe: one handshake within this, at most once a minute (spec §3.5).
+const PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+const PROBE_EVERY: i64 = 60;
+
+/// States that never contact the run's worker (spec §3.5, §5.6's `settle_remote` table): they
+/// wait for me, for CI or the tracker, or post from this machine.
+pub(crate) fn worker_free(state: IssueState) -> bool {
+    use IssueState::*;
+    matches!(state, Detected | NeedsInfo | PlanReview | LocalReview | Escalated | WaitingQuota | WaitingHost | Done
+        | CiWait | Uat | PrReady | PrMonitor | MyReview | ReviewWatch)
+}
+
+/// A failed probe of `host`: the run waits for it, except for a worker that speaks another
+/// protocol, which escalates at once with its own reason (spec §3.5).
+fn probe_failed(host: &str, e: anyhow::Error) -> anyhow::Error {
+    if e.is::<crate::worker::VersionMismatch>() {
+        return e;
+    }
+    crate::host::HostUnavailable { host: host.into(), why: format!("unreachable: {e:#}") }.into()
+}
 
 /// Job could not get a credential: the issue waits for quota (§8.4).
 #[derive(Debug)]
@@ -109,6 +129,8 @@ pub struct Ctx {
     pub host: Option<crate::host::Host>,
     /// What the starter asked for: an explicit machine, or the repo/profile default.
     pub host_choice: crate::host::HostChoice,
+    /// Set while the run is in `WAITING_HOST` (spec §3.5).
+    pub host_wait: Option<crate::host::HostWait>,
     /// The agent job running on the worker, so a restarted `dat serve` follows it again.
     pub remote_op: Option<RemoteOp>,
     /// The last checkpoint fetched back from the worker into `refs/dat/run/<key>`.
@@ -312,11 +334,15 @@ pub fn hosts_json(profile: &profile::Profile, repo: Option<&str>, review: bool) 
     json!({"default": {"host": host.name(), "reason": reason}, "hosts": hosts})
 }
 
-/// Rejects an unknown `--on` target before the run is enqueued.
+/// Rejects an unknown `--on` target before the run is enqueued, and a draining one (as
+/// `HostUnavailable`, so a step that places a run waits for it instead).
 pub fn check_worker(profile: &profile::Profile, worker: &str) -> Result<()> {
     let w = profile.workers.get(worker).with_context(||
         format!("unknown worker {worker}: add it under `workers:` in config/local/{}/profile.yaml", profile.name))?;
-    anyhow::ensure!(!w.drain, "worker {worker} is draining: it takes no new runs (`dat worker drain {worker} --undo` takes them again)");
+    if w.drain {
+        return Err(crate::host::HostUnavailable { host: worker.into(),
+            why: format!("draining: it takes no new runs (`dat worker drain {worker} --undo` takes them again)") }.into());
+    }
     Ok(())
 }
 
@@ -942,6 +968,13 @@ impl App {
                 ctx.note = Some("waiting for quota".into());
                 self.save(key, state, IssueState::WaitingQuota, Some(state), &ctx)
             }
+            Err(e) if crate::host::wait_cause(&e).is_some() => {
+                let (host, why) = crate::host::wait_cause(&e).unwrap();
+                let now = db::now();
+                ctx.host_wait = Some(crate::host::HostWait { resume_state: state, wait_started_at: now, next_probe: now + PROBE_EVERY, why: why.clone() });
+                ctx.note = Some(format!("waiting for {host}: {why}"));
+                self.save(key, state, IssueState::WaitingHost, Some(state), &ctx)
+            }
             Err(e) => {
                 let reason = format!("{e:#}");
                 ctx.note = Some(reason.clone());
@@ -955,7 +988,15 @@ impl App {
 
     async fn handle(&self, key: &str, state: IssueState, ctx: &mut Ctx) -> Result<IssueState> {
         use IssueState::*;
-        self.resolve_host(key, ctx)?;
+        if state == WaitingHost {
+            return self.waiting_host(key, ctx).await;
+        }
+        match self.resolve_host(key, ctx) {
+            // A state that needs no worker waits for nobody: the host is placed once one does.
+            Err(e) if worker_free(state) && crate::host::wait_cause(&e).is_some() => {}
+            r => r?,
+        }
+        self.check_host(key, state, ctx).await?;
         // A worker run after a serve restart: settle its op or its worktree before anything else.
         self.settle_remote(key, state, ctx).await?;
         if ctx.review.is_some() && matches!(state, ReviewLoop | MyReview | WaitingQuota | Escalated)
@@ -985,6 +1026,7 @@ impl App {
                 let (_, prev, _) = self.load(key)?;
                 if self.quota_available()? { prev.unwrap_or(Triage) } else { WaitingQuota }
             }
+            WaitingHost => WaitingHost, // `waiting_host`, above
             Done => Done,
             ReviewContext => self.review_context(key, ctx).await?,
             ReviewLoop if self.is_light(ctx)? => self.light_review(key, ctx).await?,
@@ -1284,15 +1326,17 @@ impl App {
     }
 
     /// The machine this run's jobs use now (spec §3.3): its host, else (a record from before
-    /// hosts, in tests) its worker, else, while the repo is unknown, the profile default.
+    /// hosts, in tests) its worker, else the default it will be placed on: while the repo is
+    /// unknown, the profile default.
     pub(crate) fn run_host(&self, ctx: &Ctx) -> Host {
         ctx.host.clone()
             .or_else(|| ctx.worker.clone().map(Host::Worker))
-            .unwrap_or_else(|| self.profile.default_host(None).0)
+            .unwrap_or_else(|| crate::host::default_for(&self.profile, ctx.repo.as_deref(), ctx.review.is_some()).0)
     }
 
     /// Spec §3.3 step 2: a `Default` choice becomes the repo's `run_on`, else the profile's,
-    /// else this machine, before the run's first worktree.
+    /// else this machine, before the run's first worktree. A draining default leaves the host
+    /// unset and fails with `HostUnavailable`: the run waits for it (spec §3.5).
     pub(crate) fn resolve_host(&self, key: &str, ctx: &mut Ctx) -> Result<()> {
         // A legacy record with only `worker` (an older binary, a test) keeps that machine.
         if ctx.host.is_some() || ctx.worker.is_some() || ctx.repo.is_none() {
@@ -1306,6 +1350,85 @@ impl App {
         crate::host::set_host(ctx, host.clone());
         self.save_ctx(key, ctx)?;
         self.db(|c| crate::host::placed_event(c, key, &host, reason))
+    }
+
+    /// Before a step that needs the run's worker: it takes the run, and answers a probe
+    /// (`HostUnavailable` otherwise, which makes the run wait).
+    async fn check_host(&self, key: &str, state: IssueState, ctx: &mut Ctx) -> Result<()> {
+        if worker_free(state) {
+            return Ok(());
+        }
+        self.host_ready(key, ctx).await
+    }
+
+    /// The run's machine can take its next step. A run whose repo is known gets its host
+    /// placed (without a probe: the step that needs the worker probes it). Otherwise its machine
+    /// is probed; an undecided run's profile default must also take new runs (spec §3.5).
+    async fn host_ready(&self, key: &str, ctx: &mut Ctx) -> Result<()> {
+        let undecided = ctx.host.is_none() && ctx.worker.is_none();
+        if undecided && ctx.repo.is_some() {
+            return self.resolve_host(key, ctx);
+        }
+        let Host::Worker(w) = self.run_host(ctx) else { return Ok(()) };
+        if undecided {
+            check_worker(&self.profile, &w)?;
+        }
+        check_run_key(key, &w)?;
+        self.remote(&w)?.probe(PROBE_LIMIT).await.map_err(|e| probe_failed(&w, e))
+    }
+
+    /// `WAITING_HOST` (spec §3.5): probe at most once a minute and resume exactly the state the
+    /// run left once its machine answers; after `host_wait`, ask in the Inbox (`retry` waits
+    /// again, `stop` ends the run). The wait keeps its start until the probe succeeds.
+    async fn waiting_host(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
+        let mut wait = ctx.host_wait.clone().context("WAITING_HOST without its wait")?;
+        let now = db::now();
+        let host = self.run_host(ctx).name().to_string();
+        if let Some(id) = ctx.inbox.clone() {
+            match self.inbox_answer(&id)? {
+                None => {
+                    ctx.note = Some(format!("waiting for {host}: {}", wait.why));
+                    return Ok(IssueState::WaitingHost);
+                }
+                Some(a) if a.trim().eq_ignore_ascii_case("stop") => {
+                    ctx.inbox = None;
+                    ctx.host_wait = None;
+                    return Ok(IssueState::Done);
+                }
+                Some(_) => {
+                    ctx.inbox = None;
+                    wait.wait_started_at = now;
+                    wait.next_probe = now;
+                }
+            }
+        }
+        if now >= wait.next_probe {
+            match self.host_ready(key, ctx).await {
+                Ok(()) => {
+                    ctx.host_wait = None;
+                    ctx.note = None;
+                    return Ok(wait.resume_state);
+                }
+                Err(e) => {
+                    let Some((_, why)) = crate::host::wait_cause(&e) else { return Err(e) };
+                    wait.why = why;
+                    wait.next_probe = now + PROBE_EVERY;
+                }
+            }
+        }
+        if now - wait.wait_started_at >= self.profile.host_wait_secs() && ctx.inbox.is_none() {
+            // Task 8 replaces this with `has_work`.
+            let work_on = ctx.worktree.is_some().then(|| host.clone());
+            ctx.inbox = Some(self.inbox_add(key, "host_wait", &format!("{key}: {host} isn't answering"), json!({
+                "host": host, "reason": wait.why, "resume_state": wait.resume_state,
+                "waited_secs": now - wait.wait_started_at,
+                "can_move": work_on.is_none(), "move_blocked": work_on.map(|h| format!("already has work on {h}")),
+                "how": "answer `retry` to wait again or `stop` to end the run; with no worktree yet, it can move to another machine",
+            }))?);
+        }
+        ctx.note = Some(format!("waiting for {host}: {}", wait.why));
+        ctx.host_wait = Some(wait);
+        Ok(IssueState::WaitingHost)
     }
 
     /// Sets the run's repo. A `Default` run that moves to another repo before any work forgets
@@ -1506,7 +1629,7 @@ impl App {
         if self.run_host(ctx).worker().is_none() {
             return Ok(());
         }
-        let waiting = matches!(state, NeedsInfo | PlanReview | LocalReview | Escalated | WaitingQuota | Done | CiWait | Uat | PrReady | PrMonitor);
+        let waiting = worker_free(state);
         let pending = !waiting && ctx.remote_op.as_ref().is_some_and(|r| r.outcome.is_none());
         let fresh = !self.settled.lock().unwrap().contains(key);
         let mark = || { self.settled.lock().unwrap().insert(key.to_string()); };
@@ -2358,6 +2481,27 @@ mod tests {
         for s in [Planning, Chunks, CodeReview, Verify] { assert!(needs_box(s), "{s:?}"); }
         for s in [Detected, Triage, NeedsInfo, PlanReview, LocalReview, PrDraft, CiWait, Uat, PrReady, PrMonitor, Done, Escalated, WaitingQuota,
                   ReviewContext, ReviewLoop, MyReview, ReviewWatch] { assert!(!needs_box(s), "{s:?}"); }
+    }
+
+    #[test]
+    fn laptop_only_states_never_need_the_worker() {
+        use IssueState::*;
+        for s in [MyReview, ReviewWatch, WaitingHost, WaitingQuota, NeedsInfo, PlanReview, LocalReview, Escalated, Done, CiWait, Uat, PrReady, PrMonitor, Detected] {
+            assert!(worker_free(s), "{s:?}");
+        }
+        for s in [Triage, Planning, Chunks, CodeReview, Verify, PrDraft, ReviewContext, ReviewLoop] {
+            assert!(!worker_free(s), "{s:?}");
+        }
+        let lost = anyhow::Error::new(crate::worker::WorkerLost { worker: "w".into(), secs: 900, last: "refused".into() });
+        assert_eq!(crate::host::wait_cause(&lost).map(|c| c.0), Some("w".into()));
+        let mismatch = anyhow::Error::new(crate::worker::VersionMismatch { worker: "w".into(), theirs: 0 });
+        assert!(crate::host::wait_cause(&mismatch).is_none(), "a protocol mismatch escalates at once");
+        assert!(crate::host::wait_cause(&anyhow::anyhow!("run key")).is_none());
+        // A failed probe waits, unless the worker speaks another protocol (spec §3.5).
+        let failed = probe_failed("w", anyhow::anyhow!("connection refused"));
+        assert_eq!(crate::host::wait_cause(&failed).map(|c| c.0), Some("w".into()));
+        let mismatch = probe_failed("w", anyhow::Error::new(crate::worker::VersionMismatch { worker: "w".into(), theirs: 0 }));
+        assert!(crate::host::wait_cause(&mismatch).is_none() && mismatch.is::<crate::worker::VersionMismatch>());
     }
 
     #[test]
@@ -3290,6 +3434,109 @@ mod tests {
         assert_eq!((state, ctx.host), (IssueState::ReviewContext, Some(crate::host::Host::Local)));
     }
 
+    /// The Inbox card of a run: its kind and body.
+    fn card(app: &App, id: &str) -> (String, Value) {
+        let (kind, body): (String, String) = app.db(|c| Ok(c.query_row(
+            "SELECT kind, body_json FROM inbox WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?)).unwrap();
+        (kind, serde_json::from_str(&body).unwrap())
+    }
+
+    /// Ages a run's wait past `host_wait`, with its probe due.
+    fn age_wait(app: &App, key: &str) {
+        let mut ctx = app.load(key).unwrap().2;
+        let wait = ctx.host_wait.clone().unwrap();
+        ctx.host_wait = Some(crate::host::HostWait { wait_started_at: db::now() - 16 * 60, next_probe: 0, ..wait });
+        app.save_ctx(key, &ctx).unwrap();
+    }
+
+    fn set_state(app: &App, key: &str, state: IssueState, ctx: &Ctx) {
+        app.save(key, IssueState::Detected, state, None, ctx).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_draining_default_waits_without_a_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let local = |drain: bool| format!("workers:\n  desk: {{ssh: mrc@desk.lan, root: ~/w, drain: {drain}}}\nrun_on: desk\n");
+        profile::test_bundle(tmp.path(), &local(true), "calc: {vcs: local}\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        for key in ["D-1", "D-2", "D-3"] {
+            start_ticket(tmp.path(), &conn, key, &HostChoice::Default).unwrap();
+        }
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        // A state that needs no worker doesn't wait for it: the host is placed later.
+        for state in [IssueState::NeedsInfo, IssueState::Done] {
+            let ctx = Ctx { repo: Some("calc".into()), ..app.load("D-3").unwrap().2 };
+            set_state(&app, "D-3", state, &ctx);
+            app.step("D-3").await.unwrap();
+            let (now, _, ctx) = app.load("D-3").unwrap();
+            assert_eq!((now, ctx.host, ctx.host_wait), (state, None, None));
+        }
+        let ctx = Ctx { repo: Some("calc".into()), ..app.load("D-1").unwrap().2 };
+        set_state(&app, "D-1", IssueState::Planning, &ctx);
+        app.step("D-1").await.unwrap();
+        let (state, _, ctx) = app.load("D-1").unwrap();
+        assert_eq!((state, ctx.host.clone()), (IssueState::WaitingHost, None));
+        let wait = ctx.host_wait.clone().unwrap();
+        assert!(wait.why.contains("draining") && wait.resume_state == IssueState::Planning, "{wait:?}");
+
+        // Before the repo is known, a draining profile default takes no refiner job either; after
+        // host_wait the Inbox has it, and `stop` ends the run.
+        set_state(&app, "D-2", IssueState::Triage, &app.load("D-2").unwrap().2);
+        app.step("D-2").await.unwrap();
+        let (state, _, ctx) = app.load("D-2").unwrap();
+        assert_eq!((state, ctx.host.clone()), (IssueState::WaitingHost, None));
+        assert!(ctx.host_wait.unwrap().why.contains("draining"));
+        age_wait(&app, "D-2");
+        app.step("D-2").await.unwrap();
+        let id = app.load("D-2").unwrap().2.inbox.expect("a host_wait card");
+        let (kind, body) = card(&app, &id);
+        assert_eq!((kind.as_str(), body["can_move"].as_bool(), body["host"].as_str()), ("host_wait", Some(true), Some("desk")));
+        app.db(|c| { c.execute("UPDATE inbox SET state='answered', answer_json='stop' WHERE id=?1", [&id])?; Ok(()) }).unwrap();
+        app.step("D-2").await.unwrap();
+        let (state, _, ctx) = app.load("D-2").unwrap();
+        assert_eq!((state, ctx.host_wait), (IssueState::Done, None));
+
+        // desk takes runs again (a settings reload): the next probe places D-1 there and resumes.
+        let mut ctx = app.load("D-1").unwrap().2;
+        ctx.host_wait.as_mut().unwrap().next_probe = 0;
+        app.save_ctx("D-1", &ctx).unwrap();
+        std::fs::write(tmp.path().join("config/local/t/profile.yaml"), local(false)).unwrap();
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        app.step("D-1").await.unwrap();
+        let (state, _, ctx) = app.load("D-1").unwrap();
+        assert_eq!((state, ctx.host, ctx.host_wait), (IssueState::Planning, Some(Host::Worker("desk".into())), None));
+    }
+
+    /// Spec §3.5 (pre-flight F1): a run whose repo isn't known yet waits for the profile default
+    /// without starting its wait again, so it reaches the Inbox after `host_wait`.
+    #[tokio::test]
+    async fn a_down_profile_default_reaches_the_inbox_before_triage() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "workers:\n  desk: {root: /unused, command: ['true']}\nrun_on: desk\n", "calc: {vcs: local}\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        start_ticket(tmp.path(), &conn, "T-1", &HostChoice::Default).unwrap();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        set_state(&app, "T-1", IssueState::Triage, &app.load("T-1").unwrap().2);
+        app.step("T-1").await.unwrap();
+        let (state, _, ctx) = app.load("T-1").unwrap();
+        assert_eq!((state, ctx.host.clone()), (IssueState::WaitingHost, None));
+        let wait = ctx.host_wait.clone().unwrap();
+        assert_eq!(wait.resume_state, IssueState::Triage);
+        let mut ctx = ctx;
+        ctx.host_wait.as_mut().unwrap().next_probe = 0;
+        app.save_ctx("T-1", &ctx).unwrap();
+        app.step("T-1").await.unwrap();
+        let (state, _, ctx) = app.load("T-1").unwrap();
+        let again = ctx.host_wait.unwrap();
+        assert_eq!((state, again.wait_started_at), (IssueState::WaitingHost, wait.wait_started_at), "the same wait goes on");
+        assert!(again.next_probe > 0);
+        age_wait(&app, "T-1");
+        app.step("T-1").await.unwrap();
+        let id = app.load("T-1").unwrap().2.inbox.expect("a host_wait card");
+        assert_eq!(card(&app, &id).0, "host_wait");
+    }
+
     fn transcript(laptop: &std::path::Path, job: &str) -> String {
         std::fs::read_to_string(laptop.join("data/jobs").join(job).join("stream.jsonl")).unwrap_or_default()
     }
@@ -3359,7 +3606,7 @@ mod tests {
             app
         }
 
-        /// Run W-1 on the worker, with its worktree made.
+        /// Run W-1 on the worker in PLANNING (where `lead` jobs run), with its worktree made.
         async fn started(&self, app: &App) -> Ctx {
             let issue: Issue = serde_json::from_str(r#"{"key":"W-1","summary":"test"}"#).unwrap();
             app.db(|c| enqueue(c, &issue, "test")).unwrap();
@@ -3367,7 +3614,7 @@ mod tests {
             let mut ctx = Ctx { repo: Some("calc".into()), host_choice: HostChoice::Explicit(w.clone()), ..Default::default() };
             crate::host::set_host(&mut ctx, w);
             app.ensure_worktree("W-1", &mut ctx).await.unwrap();
-            app.save_ctx("W-1", &ctx).unwrap();
+            app.save("W-1", IssueState::Detected, IssueState::Planning, None, &ctx).unwrap();
             ctx
         }
 
@@ -3628,6 +3875,58 @@ mod tests {
         let status = w.daemon.as_ref().unwrap().daemon.ops.status(&r.op).unwrap().map(|s| s.as_str().to_string());
         assert_eq!(status.as_deref(), Some("done"), "never cancelled");
         assert_eq!(unacked_ops(w.laptop.path()), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_probe_answers_within_its_limit() {
+        let w = WorkerRun::new().await;
+        let app = w.app();
+        let r = app.remote("w").unwrap();
+        r.probe(std::time::Duration::from_secs(5)).await.unwrap();
+        let hidden = w.worker.path().join("hidden.sock");
+        std::fs::rename(w.socket(), &hidden).unwrap();
+        r.drop_connection();
+        let t = std::time::Instant::now();
+        assert!(r.probe(std::time::Duration::from_millis(300)).await.is_err());
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "no reconnect loop");
+        std::fs::rename(&hidden, w.socket()).unwrap();
+        r.probe(std::time::Duration::from_secs(5)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_worker_makes_the_run_wait_then_resume_where_it_was() {
+        let w = WorkerRun::new().await;
+        let app = w.app_giving_up_after(300);
+        let ctx = w.started(&app).await; // W-1 on w, with a worktree
+        app.save("W-1", IssueState::Detected, IssueState::Chunks, Some(IssueState::Planning), &ctx).unwrap();
+        let hidden = w.worker.path().join("hidden.sock");
+        std::fs::rename(w.socket(), &hidden).unwrap();
+        app.remote("w").unwrap().drop_connection();
+        app.step("W-1").await.unwrap();
+        let (state, _, ctx) = app.load("W-1").unwrap();
+        assert_eq!(state, IssueState::WaitingHost);
+        let wait = ctx.host_wait.clone().unwrap();
+        assert_eq!(wait.resume_state, IssueState::Chunks);
+        assert!(ctx.note.unwrap().contains("waiting for w"));
+        // Within the minute: no probe, nothing changes.
+        app.step("W-1").await.unwrap();
+        assert_eq!(app.load("W-1").unwrap().2.host_wait.unwrap().next_probe, wait.next_probe);
+        // After host_wait: the Inbox, and no picker (the run has a worktree there).
+        let mut ctx = app.load("W-1").unwrap().2;
+        ctx.host_wait = Some(crate::host::HostWait { wait_started_at: db::now() - 16 * 60, next_probe: 0, ..wait.clone() });
+        app.save_ctx("W-1", &ctx).unwrap();
+        app.step("W-1").await.unwrap();
+        let ctx = app.load("W-1").unwrap().2;
+        let id = ctx.inbox.clone().expect("a host_wait card");
+        let (kind, body): (String, String) = app.db(|c| Ok(c.query_row("SELECT kind, body_json FROM inbox WHERE id = ?1", [&id], |r| Ok((r.get(0)?, r.get(1)?)))?)).unwrap();
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((kind.as_str(), body["can_move"].as_bool(), body["move_blocked"].as_str()), ("host_wait", Some(false), Some("already has work on w")));
+        // Retry: a new wait, which resumes exactly CHUNKS (not prev_state PLANNING) once w answers.
+        app.db(|c| { c.execute("UPDATE inbox SET state='answered', answer_json='retry' WHERE id=?1", [&id])?; Ok(()) }).unwrap();
+        std::fs::rename(&hidden, w.socket()).unwrap();
+        app.step("W-1").await.unwrap();
+        let (state, _, ctx) = app.load("W-1").unwrap();
+        assert_eq!((state, ctx.host_wait, ctx.inbox), (IssueState::Chunks, None, None));
     }
 
     #[tokio::test]

@@ -99,8 +99,10 @@ stateDiagram-v2
   DONE --> [*]
 ```
 
-Any state can go to `ESCALATED` (watchdog, debate cap, unresolvable dispute) or
-`WAITING_QUOTA` (see §8). Both resume to the state they left.
+Any state can go to `ESCALATED` (watchdog, debate cap, unresolvable dispute),
+`WAITING_QUOTA` (see §8) or `WAITING_HOST` (the run's worker isn't answering, or takes no new
+runs; run host spec §3.5). All three resume to the state they left; `WAITING_HOST` resumes
+exactly that state, and goes to the Inbox after `host_wait` minutes.
 
 "Big ticket" (triggers `PLAN_REVIEW`): plan has > 3 chunks, OR touches > 1 repo,
 OR changes DB schema / public API, OR ticket has label `needs-plan-review`.

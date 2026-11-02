@@ -72,6 +72,9 @@ pub struct Profile {
     /// Where runs go by default: `local` or a worker. Only in config/local/<profile>/profile.yaml.
     #[serde(default)]
     pub run_on: Option<String>,
+    /// Minutes a run waits for its machine (`WAITING_HOST`) before it goes to the Inbox.
+    #[serde(default = "fifteen")]
+    pub host_wait: u64,
     #[serde(skip)]
     pub dir: PathBuf,
     #[serde(skip)]
@@ -364,6 +367,10 @@ pub struct Worker {
 
 fn three() -> usize {
     3
+}
+
+fn fifteen() -> u64 {
+    15
 }
 
 /// `s` as one word for both a POSIX shell and fish: single-quoted runs, with each `'` and `\`
@@ -871,6 +878,10 @@ impl Profile {
             return (Host::parse(v), "repo default");
         }
         (self.run_on.as_deref().map_or(Host::Local, Host::parse), "profile default")
+    }
+
+    pub fn host_wait_secs(&self) -> i64 {
+        self.host_wait as i64 * 60
     }
 
     pub fn features(&self) -> crate::app_packages::Features {

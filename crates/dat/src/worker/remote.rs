@@ -506,6 +506,22 @@ impl RemoteExecutor {
         Ok(Conn::spawn(r, w, child, pid_file))
     }
 
+    /// One handshake within `limit`, outside `conn`'s reconnect loop (run host spec §3.5). A
+    /// live connection answers at once; a new one is kept for the next call. Never waits for
+    /// another caller's reconnect: that one reports for itself.
+    pub async fn probe(&self, limit: Duration) -> Result<()> {
+        if self.live_conn().is_some() {
+            return Ok(());
+        }
+        let _one = self.connecting.try_lock().map_err(|_| anyhow::anyhow!("worker {}: reconnecting", self.name))?;
+        let c = tokio::time::timeout(limit, self.open()).await
+            .map_err(|_| anyhow::anyhow!("worker {}: no handshake within {:.1} s", self.name, limit.as_secs_f32()))??;
+        *self.lost_since.lock().unwrap() = None;
+        *self.current.lock().unwrap() = Some(c.clone());
+        self.resend_pending_cancels(&c);
+        Ok(())
+    }
+
     /// The live connection, or a new one, retried with backoff until `timing.give_up` after
     /// the first failure. Callers that waited share that clock: each tries once more, at most.
     pub(crate) async fn conn(&self) -> Result<Arc<Conn>> {
