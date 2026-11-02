@@ -152,6 +152,10 @@ pub struct WorktreeSpec {
     pub start: String,
     #[serde(skip)]
     pub source: Option<PathBuf>,
+    /// A PR review's checkout: `start` is a commit this machine has, `branch` is empty, and the
+    /// worktree is detached there (spec §5.2). Nothing is fetched.
+    #[serde(default)]
+    pub detached: bool,
 }
 
 /// Laptop → worker code sync (spec §5): the commits a worker needs, at history `depth`.
@@ -505,7 +509,11 @@ impl Executor for LocalExecutor {
                 }
             };
             let wt = self.worktree(&spec.key);
-            git::prepare(&source, &wt, &spec.branch, &spec.start)?;
+            if spec.detached {
+                git::prepare_detached(&source, &wt, &spec.start)?;
+            } else {
+                git::prepare(&source, &wt, &spec.branch, &spec.start)?;
+            }
             Ok(wt)
         })
     }
@@ -608,9 +616,11 @@ mod tests {
             let back: GitOp = serde_json::from_value(serde_json::to_value(&op).unwrap()).unwrap();
             assert_eq!(back, op);
         }
-        let spec = WorktreeSpec { key: "K".into(), repo_name: "r".into(), branch: "b".into(), start: "s".into(), source: Some("/laptop/src".into()) };
+        let spec = WorktreeSpec { key: "K".into(), repo_name: "r".into(), branch: "b".into(), start: "s".into(), source: Some("/laptop/src".into()), detached: false };
         let sent = serde_json::to_value(&spec).unwrap();
         assert!(sent.get("source").is_none(), "the laptop's paths stay on the laptop: {sent}");
+        let old: WorktreeSpec = serde_json::from_value(serde_json::json!({"key": "K", "repo_name": "r", "branch": "b", "start": "s"})).unwrap();
+        assert!(!old.detached, "a spec without `detached` is a branch checkout");
     }
 
     #[tokio::test]
@@ -627,7 +637,7 @@ mod tests {
 
         let exec: Arc<dyn Executor> = Arc::new(LocalExecutor::new(tmp.path(), Default::default()));
         assert_eq!(exec.worker(), None);
-        let spec = WorktreeSpec { key: "K-1".into(), repo_name: "r".into(), branch: "dat-K-1".into(), start: "master".into(), source: Some(src.clone()) };
+        let spec = WorktreeSpec { key: "K-1".into(), repo_name: "r".into(), branch: "dat-K-1".into(), start: "master".into(), source: Some(src.clone()), detached: false };
         let wt = exec.prepare_worktree(&spec).await.unwrap();
         assert_eq!(wt, tmp.path().join("data/worktrees/K-1"));
         let base = exec.head(&wt).await.unwrap();
@@ -707,7 +717,7 @@ mod tests {
         let tar = crate::worker::images::context_tar(&bare, &base, ".", &[], work.path()).unwrap();
         assert!(std::fs::metadata(tar).unwrap().len() > 0);
         assert!(!marker.exists(), "git archive ran the owner's filter");
-        let spec = WorktreeSpec { key: "K-1".into(), repo_name: "r".into(), branch: "dat-K-1".into(), start: base.clone(), source: None };
+        let spec = WorktreeSpec { key: "K-1".into(), repo_name: "r".into(), branch: "dat-K-1".into(), start: base.clone(), source: None, detached: false };
         let wt = exec.prepare_worktree(&spec).await.unwrap();
         assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "1\n");
         assert!(!marker.exists(), "the worktree checkout ran the owner's filter");

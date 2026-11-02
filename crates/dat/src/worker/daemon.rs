@@ -1016,7 +1016,11 @@ impl Daemon {
             "prepare_worktree" => {
                 let mut spec: WorktreeSpec = args(&op, a)?;
                 crate::stack::check_key(&spec.key)?;
-                crate::git::check_branch(&spec.branch)?;
+                if spec.detached {
+                    ensure!(spec.branch.is_empty(), "a detached checkout names no branch");
+                } else {
+                    crate::git::check_branch(&spec.branch)?;
+                }
                 commit_id(&spec.start)?;
                 self.claim(&spec.key, &owner.client).await?;
                 spec.source = None; // a worker only has the bare repo the tunnel filled
@@ -1578,6 +1582,19 @@ mod tests {
         c.send(&Msg::Follow { id: "a1".into(), from_seq: 3 }).await;
         let (events, _) = c.follow_to_end("a1").await;
         assert_eq!(events.iter().map(|(s, _)| *s).collect::<Vec<_>>(), [3, 4]);
+    }
+
+    #[tokio::test]
+    async fn a_detached_prepare_takes_only_a_commit_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let mut c = Client::hello(&socket_path(tmp.path())).await;
+        let ok = c.run("d1", "prepare_worktree", json!({"key": "calc-pr1", "repo_name": "calc", "branch": "", "start": "a".repeat(40), "detached": true})).await;
+        assert!(ok.is_ok(), "{ok:?}");
+        let e = c.run("d2", "prepare_worktree", json!({"key": "calc-pr2", "repo_name": "calc", "branch": "", "start": "main", "detached": true})).await.unwrap_err();
+        assert!(e.contains("commit id"), "{e}");
+        let e = c.run("d3", "prepare_worktree", json!({"key": "calc-pr3", "repo_name": "calc", "branch": "x", "start": "a".repeat(40), "detached": true})).await.unwrap_err();
+        assert!(e.contains("detached"), "{e}");
     }
 
     #[tokio::test]

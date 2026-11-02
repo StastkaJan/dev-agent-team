@@ -2083,7 +2083,7 @@ mod tests {
         assert!(tunnel::has_commit(&bare, &next));
 
         let wt = exec.prepare_worktree(&WorktreeSpec { key: "K-1".into(), repo_name: "calc".into(), branch: "dat-K-1".into(),
-            start: next.clone(), source: None }).await.unwrap();
+            start: next.clone(), source: None, detached: false }).await.unwrap();
         assert_eq!(wt, worker.path().join("data/worktrees/K-1"));
         std::fs::write(wt.join("agent.txt"), "work").unwrap();
         let c = exec.commit_all(&wt, "wip(lead): work").await.unwrap().unwrap();
@@ -2458,7 +2458,7 @@ exit 0
         exec.sync_code(&SyncSpec { repo: "aym".into(), wants: vec![base.clone()], depth: 20, author_name: None, author_email: None,
             export: String::new(), source: src.clone(), branches: None }).await.unwrap();
         let wt = exec.prepare_worktree(&WorktreeSpec { key: "K-1".into(), repo_name: "aym".into(), branch: "dat-K-1".into(),
-            start: base.clone(), source: None }).await.unwrap();
+            start: base.clone(), source: None, detached: false }).await.unwrap();
         let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\ncommands: {test: 'true'}\n\
             stack: {dockerfile: Dockerfile, network: open, files: [.env.local], preload_images: [ssp-app]}").unwrap();
         let spec = GateSpec { key: "K-1".into(), repo_name: "aym".into(), repo, wt: wt.clone(), base_sha: Some(base), managed: true,

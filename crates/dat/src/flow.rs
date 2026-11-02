@@ -1348,7 +1348,7 @@ impl App {
             ctx.worktree_intent = Some(self.run_host(ctx));
             self.save_ctx(key, ctx)?;
             let made = exec.prepare_worktree(&WorktreeSpec {
-                key: key.into(), repo_name: name, branch: branch.clone(), start, source: Some(source),
+                key: key.into(), repo_name: name, branch: branch.clone(), start, source: Some(source), detached: false,
             }).await;
             let wt = match made {
                 Ok(wt) => wt,

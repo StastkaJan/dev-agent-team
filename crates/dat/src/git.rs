@@ -356,6 +356,85 @@ pub fn checkout_pr(source: &Path, wt: &Path, branch: &str, dest: &str) -> Result
     Ok((head, base))
 }
 
+/// A review pass's commits, pinned on this machine (spec §5.2).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrPins {
+    pub head: String,
+    pub merge_base: String,
+    pub since: Option<String>,
+}
+
+/// Fetches PR `provider_ref` and its destination `dest` into `source` and pins them as
+/// `refs/dat/<key>/<gen>/head` and `/base`; with `last_reviewed` an ancestor of the new head
+/// (and not it), that as `/since` too. No origin (a local fixture): the names are local refs.
+pub fn fetch_pr(source: &Path, key: &str, gen: u32, provider_ref: &str, dest: &str, last_reviewed: Option<&str>) -> Result<PrPins> {
+    let pin = |what: &str| format!("refs/dat/{key}/{gen}/{what}");
+    let (head_ref, base_ref) = (pin("head"), pin("base"));
+    check_own_ref(&head_ref)?;
+    ensure!(refname_ok(&head_ref), "invalid review key {key:?}");
+    check_branch(dest)?;
+    let has_origin = git(source, &["remote"])?.lines().any(|r| r == "origin");
+    if has_origin {
+        let branch = if provider_ref.starts_with("refs/") {
+            ensure!(refname_ok(provider_ref), "invalid PR ref {provider_ref:?}");
+            provider_ref.to_string()
+        } else {
+            check_branch(provider_ref)?;
+            format!("refs/heads/{provider_ref}")
+        };
+        git(source, &["fetch", "-q", "origin", &format!("+{branch}:{head_ref}"), &format!("+refs/heads/{dest}:{base_ref}")])?;
+    } else {
+        ensure!(!provider_ref.starts_with('-'), "invalid PR ref {provider_ref:?}");
+        update_ref(source, &head_ref, &git(source, &["rev-parse", "--verify", "-q", &format!("{provider_ref}^{{commit}}")])?)?;
+        update_ref(source, &base_ref, &git(source, &["rev-parse", "--verify", "-q", &format!("refs/heads/{dest}^{{commit}}")])?)?;
+    }
+    let head = git(source, &["rev-parse", &head_ref])?;
+    let merge_base = git(source, &["merge-base", &base_ref, &head])?;
+    let since = last_reviewed.filter(|s| valid_sha(s) && *s != head && is_ancestor(source, s, &head)).map(String::from);
+    if let Some(s) = &since {
+        update_ref(source, &pin("since"), s)?;
+    }
+    Ok(PrPins { head, merge_base, since })
+}
+
+/// A detached checkout of `sha`, which `source` already has: made, or an existing one moved
+/// (forced, untracked files cleaned). Never fetches.
+pub fn prepare_detached(source: &Path, wt: &Path, sha: &str) -> Result<()> {
+    check_run_worktree(wt)?;
+    ensure!(valid_sha(sha), "{sha:?} is not a commit id");
+    if existing(wt)? {
+        git(wt, &["checkout", "-q", "-f", "--detach", sha])?;
+        git(wt, &["clean", "-qfd"])?;
+    } else {
+        std::fs::create_dir_all(wt.parent().context("worktree parent")?)?;
+        clear_stale(source, wt)?;
+        git(source, &["worktree", "add", "-q", "--detach", &wt.display().to_string(), sha])?;
+        pin_new(wt)?;
+    }
+    let at = head(wt)?;
+    ensure!(at == sha, "the checkout is at {at}, not {sha}");
+    Ok(())
+}
+
+/// Drops review `key`'s pinned refs of generations below `below`, and the flat ones a review
+/// made before passes had generations.
+pub fn drop_review_refs(source: &Path, key: &str, below: u32) -> Result<()> {
+    let prefix = format!("refs/dat/{key}/");
+    check_own_ref(&prefix)?;
+    ensure!(refname_ok(&format!("{prefix}x")), "invalid review key {key:?}");
+    for name in git(source, &["for-each-ref", "--format=%(refname)", &prefix])?.lines() {
+        let rest = &name[prefix.len()..];
+        let old = match rest.split_once('/') {
+            Some((g, _)) => g.parse::<u32>().is_ok_and(|g| g < below),
+            None => rest == "head" || rest == "base",
+        };
+        if old {
+            delete_ref(source, name)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn merge_base(wt: &Path, branch: &str) -> Result<String> {
     git(wt, &["merge-base", "HEAD", branch]).or_else(|_| git(wt, &["merge-base", "HEAD", &format!("origin/{branch}")]))
 }
@@ -786,6 +865,88 @@ mod tests {
         assert_eq!(head, expected);
         assert_eq!(merge_base, base);
         assert_eq!(std::fs::read_to_string(wt.join("file")).unwrap(), "fork change");
+    }
+
+    fn pr_origin(tmp: &Path) -> (PathBuf, String) {
+        let origin = tmp.join("origin");
+        std::fs::create_dir(&origin).unwrap();
+        git(&origin, &["init", "-q", "-b", "main"]).unwrap();
+        git(&origin, &["config", "user.email", "test@example.invalid"]).unwrap();
+        git(&origin, &["config", "user.name", "Test"]).unwrap();
+        std::fs::write(origin.join("file"), "base").unwrap();
+        let base = commit_all(&origin, "base").unwrap().unwrap();
+        (origin, base)
+    }
+
+    fn push_pr(origin: &Path, content: &str) -> String {
+        git(origin, &["checkout", "-qB", "fork-branch"]).unwrap();
+        std::fs::write(origin.join("file"), content).unwrap();
+        let head = commit_all(origin, content).unwrap().unwrap();
+        git(origin, &["update-ref", "refs/pull/7/head", &head]).unwrap();
+        git(origin, &["checkout", "-q", "main"]).unwrap();
+        head
+    }
+
+    #[test]
+    fn fetch_pr_pins_each_generation_apart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (origin, base) = pr_origin(tmp.path());
+        let h1 = push_pr(&origin, "one");
+        let source = tmp.path().join("clone");
+        git(tmp.path(), &["clone", "-q", origin.to_str().unwrap(), source.to_str().unwrap()]).unwrap();
+        let p1 = fetch_pr(&source, "repo-pr7", 1, "refs/pull/7/head", "main", None).unwrap();
+        assert_eq!((p1.head.as_str(), p1.merge_base.as_str(), p1.since.as_deref()), (h1.as_str(), base.as_str(), None));
+        // Force-pushed: generation 2 has the new head, generation 1 keeps the old one.
+        git(&origin, &["branch", "-qD", "fork-branch"]).unwrap();
+        let h2 = push_pr(&origin, "rewritten");
+        let p2 = fetch_pr(&source, "repo-pr7", 2, "refs/pull/7/head", "main", Some(&h1)).unwrap();
+        assert_eq!(p2.head, h2);
+        assert_eq!(p2.since, None, "the old head is no ancestor after a force-push");
+        assert_eq!(rev_parse(&source, "refs/dat/repo-pr7/1/head").unwrap(), h1);
+        assert_eq!(rev_parse(&source, "refs/dat/repo-pr7/2/head").unwrap(), h2);
+        // A plain push on top: `since` is pinned too.
+        git(&origin, &["checkout", "-q", "fork-branch"]).unwrap();
+        std::fs::write(origin.join("file2"), "more").unwrap();
+        let h3 = commit_all(&origin, "more").unwrap().unwrap();
+        git(&origin, &["update-ref", "refs/pull/7/head", &h3]).unwrap();
+        git(&origin, &["checkout", "-q", "main"]).unwrap();
+        let p3 = fetch_pr(&source, "repo-pr7", 3, "refs/pull/7/head", "main", Some(&h2)).unwrap();
+        assert_eq!(p3.since.as_deref(), Some(h2.as_str()));
+        assert_eq!(rev_parse(&source, "refs/dat/repo-pr7/3/since").unwrap(), h2);
+        drop_review_refs(&source, "repo-pr7", 3).unwrap();
+        assert!(rev_parse(&source, "refs/dat/repo-pr7/1/head").is_err() && rev_parse(&source, "refs/dat/repo-pr7/2/base").is_err());
+        assert_eq!(rev_parse(&source, "refs/dat/repo-pr7/3/head").unwrap(), h3);
+    }
+
+    #[test]
+    fn fetch_pr_works_without_an_origin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, base) = pr_origin(tmp.path());
+        let head = push_pr(&repo, "one");
+        let p = fetch_pr(&repo, "calc-pr1", 1, "fork-branch", "main", None).unwrap();
+        assert_eq!((p.head, p.merge_base), (head.clone(), base));
+        assert_eq!(rev_parse(&repo, "refs/dat/calc-pr1/1/head").unwrap(), head);
+    }
+
+    #[test]
+    fn a_detached_prepare_moves_an_existing_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, base) = pr_origin(tmp.path());
+        let head = push_pr(&repo, "one");
+        let wt = tmp.path().join("data/worktrees/calc-pr1");
+        prepare_detached(&repo, &wt, &base).unwrap();
+        assert_eq!(std::fs::read_to_string(wt.join("file")).unwrap(), "base");
+        std::fs::write(wt.join("stray"), "x").unwrap();
+        std::fs::write(wt.join("file"), "dirty").unwrap();
+        prepare_detached(&repo, &wt, &head).unwrap();
+        assert_eq!(head_of(&wt), head);
+        assert_eq!(std::fs::read_to_string(wt.join("file")).unwrap(), "one");
+        assert!(!wt.join("stray").exists());
+        assert!(prepare_detached(&repo, &wt, "main").is_err(), "a commit id, never a branch to fetch");
+    }
+
+    fn head_of(wt: &Path) -> String {
+        super::head(wt).unwrap()
     }
 
     #[test]
