@@ -333,6 +333,8 @@ first, then both check the folders above the executable. So
 
 ## Code map
 
+Per-module detail with diagrams: [code reference](reference/README.md).
+
 | Path | What |
 |---|---|
 | `crates/dat/src/flow.rs` | Ticket state machine, serve loop, job dispatch |
