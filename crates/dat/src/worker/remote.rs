@@ -973,6 +973,9 @@ impl RemoteExecutor {
                     if keep {
                         state.result = Some(v.clone());
                         self.save_state(id, &state)?;
+                        // A confirmed finish or failure ends the op's MCP grant now (run host spec
+                        // §6.2), not at the `ack`: the stored result covers a crash before then.
+                        self.relay.revoke(id);
                     } else {
                         self.clear_seq(id);
                     }
@@ -1097,6 +1100,8 @@ impl RemoteExecutor {
         sink: &crate::stack::Sink, unstarted: Option<&UnstartedMcp<'_>>) -> Result<Outcome> {
         let mut state = self.load_state(op)?;
         if let Some(v) = state.result.take() {
+            // A restart came between storing this verdict and revoking: its grant goes now.
+            self.relay.revoke(op);
             return Ok(serde_json::from_value(self.inline(self.verdict(v)?).await?)?);
         }
         let _slot = self.jobs.acquire().await?;
@@ -1146,6 +1151,15 @@ impl RemoteExecutor {
             Ok(Some(transcript.metadata()?.len()))
         }).await?;
         Ok(serde_json::from_value(out)?)
+    }
+
+    /// An outcome or an error the run takes as settled (`settled_err`) ends agent op `op`'s MCP
+    /// grant before the run forgets the op (run host spec §6.2): after that, no recorded op
+    /// would lead a restarted serve to it. A lost worker's error keeps it: the op runs on.
+    fn revoke_if_settled(&self, op: &str, out: &Result<Outcome>) {
+        if out.as_ref().err().is_none_or(super::settled_err) {
+            self.relay.revoke(op);
+        }
     }
 
     /// Runs `git fetch` in the laptop's source through a tunnel to the worker's upload-pack of
@@ -1531,13 +1545,19 @@ impl Executor for RemoteExecutor {
                 spec.worker_mcp = Some(crate::executor::WorkerMcp { key: m.key.clone(), servers: m.servers.clone(), endpoint: String::new() });
             }
             let args = serde_json::to_value(&spec)?;
-            self.follow_job(op, &spec.id, args, big_input, on_line, &sink, unstarted.as_ref()).await
+            let out = self.follow_job(op, &spec.id, args, big_input, on_line, &sink, unstarted.as_ref()).await;
+            self.revoke_if_settled(op, &out);
+            out
         })
     }
 
     fn resume_job<'a>(&'a self, op: &'a str, job: &'a str, on_line: LineSink<'a>, sink: crate::stack::Sink) -> BoxFut<'a, Outcome> {
         // A known id is never started twice, so no arguments (and no token) are needed.
-        Box::pin(async move { self.follow_job(op, job, Value::Null, None, on_line, &sink, None).await })
+        Box::pin(async move {
+            let out = self.follow_job(op, job, Value::Null, None, on_line, &sink, None).await;
+            self.revoke_if_settled(op, &out);
+            out
+        })
     }
 
     fn ack(&self, op: &str) -> Result<()> {
@@ -2875,6 +2895,17 @@ exit 0
         m
     }
 
+    /// Grant record `id` once it is live (or after 5 s).
+    async fn live_record(laptop: &Path, id: &str) -> crate::mcp::WorkerGrant {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match crate::mcp::load_worker_grant(laptop, id) {
+                Ok(g) if g.expires.is_some() || Instant::now() > deadline => return g,
+                _ => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    }
+
     async fn mcp_pair(mode: crate::worker::testing::HttpMode) -> (tempfile::TempDir, tempfile::TempDir, daemon::Handle, RemoteExecutor, crate::worker::testing::FakeHttp) {
         let gw = crate::worker::testing::FakeHttp::start(mode).await;
         let (laptop, worker, d, r) = pair().await;
@@ -2906,27 +2937,66 @@ exit 0
     async fn an_mcp_call_reaches_the_laptops_gateway_under_its_grant_and_comes_back() {
         let (laptop, worker, _d, r, gw) = mcp_pair(crate::worker::testing::HttpMode::Echo).await;
         let m = grant(laptop.path(), 5);
-        let spec = mcp_spec(worker.path(), &m, json!([{"server": "loki", "body": {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "q"}}}]));
+        let mut spec = mcp_spec(worker.path(), &m, json!([{"server": "loki", "body": {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "q"}}}]));
+        // A few lines before the call: time to see the record while the job runs.
+        (spec.input["lines"], spec.input["gap_ms"]) = (json!(lines(4)), json!(100));
         let exec: &dyn Executor = &r;
         let before = crate::db::now() as u64;
-        let out = exec.agent_job(spec, "op-m1", &mut |_, _| {}, Arc::new(|_, _| {})).await.unwrap();
-        assert_eq!(out.output.unwrap()["mcp_replies"][0]["result"]["echo"].as_u64().map(|n| n > 0), Some(true));
+        let mut on_line = |_: &str, _: &Signal| {};
+        let (out, g) = tokio::join!(exec.agent_job(spec, "op-m1", &mut on_line, Arc::new(|_, _| {})),
+            live_record(laptop.path(), m.grant.as_deref().unwrap()));
+        assert_eq!(out.unwrap().output.unwrap()["mcp_replies"][0]["result"]["echo"].as_u64().map(|n| n > 0), Some(true));
         let seen = gw.seen();
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].path, "/loki");
         let h = |n: &str| seen[0].headers.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone());
         assert_eq!(h("host").as_deref(), Some("127.0.0.1"), "the gateway allows only its own host names");
         assert_eq!(h("authorization"), Some(format!("Bearer {}", m.key)));
-        let g = crate::mcp::load_worker_grant(laptop.path(), m.grant.as_deref().unwrap()).unwrap();
         assert_eq!(g.op.as_deref(), Some("op-m1"));
         assert!(g.expires.is_some_and(|e| e >= before + 900), "live from the job's start");
-        assert!(crate::mcp::grant_path(laptop.path(), &m.key).exists());
-        exec.ack("op-m1").unwrap();
         assert!(!crate::mcp::grant_path(laptop.path(), &m.key).exists(), "a confirmed finish revokes it");
-        assert!(crate::mcp::load_worker_grant(laptop.path(), m.grant.as_deref().unwrap()).is_err());
+        exec.ack("op-m1").unwrap();
         let seq = std::fs::read_dir(laptop.path().join("data/workers/ops")).into_iter().flatten().flatten()
             .map(|e| std::fs::read_to_string(e.path()).unwrap_or_default()).collect::<String>();
         assert!(!seq.contains(&m.key) && !seq.contains("tools/call"), "nothing of the call is kept here either");
+    }
+
+    #[tokio::test]
+    async fn a_verdict_revokes_the_ops_grant_before_any_ack() {
+        let (laptop, worker, _d, r, _gw) = mcp_pair(crate::worker::testing::HttpMode::Echo).await;
+        let m = grant(laptop.path(), 5);
+        let spec = mcp_spec(worker.path(), &m, json!([{"server": "loki", "body": {"jsonrpc": "2.0", "id": 1, "method": "tools/call"}}]));
+        let exec: &dyn Executor = &r;
+        let out = exec.agent_job(spec, "op-v", &mut |_, _| {}, Arc::new(|_, _| {})).await.unwrap();
+        assert!(!crate::mcp::grant_path(laptop.path(), &m.key).exists(), "the verdict ends the grant, not the ack");
+        assert!(crate::mcp::load_worker_grant(laptop.path(), m.grant.as_deref().unwrap()).is_err());
+        // The result stays until the ack. A crash after it was stored but before the revoke:
+        // the restored grant goes again when the stored result is read.
+        let again = grant(laptop.path(), 5);
+        exec.mcp_restore("op-v", again.grant.as_deref().unwrap()).unwrap();
+        r.relay.started("op-v");
+        assert!(crate::mcp::grant_path(laptop.path(), &again.key).exists());
+        let resumed = exec.resume_job("op-v", "job-1", &mut |_, _| {}, Arc::new(|_, _| {})).await.unwrap();
+        assert_eq!(format!("{resumed:?}"), format!("{out:?}"), "the stored result");
+        assert!(!crate::mcp::grant_path(laptop.path(), &again.key).exists());
+        assert!(crate::mcp::load_worker_grant(laptop.path(), again.grant.as_deref().unwrap()).is_err());
+    }
+
+    #[tokio::test]
+    async fn an_error_the_run_takes_as_settled_revokes_the_ops_grant() {
+        let (laptop, _worker, _d, r, _gw) = mcp_pair(crate::worker::testing::HttpMode::Echo).await;
+        let m = grant(laptop.path(), 5);
+        let exec: &dyn Executor = &r;
+        exec.mcp_restore("op-s", m.grant.as_deref().unwrap()).unwrap();
+        r.relay.started("op-s");
+        // An op this side can't follow (its seq file is unreadable): the run forgets it, so
+        // nothing after this would revoke its grant if a crash came first.
+        std::fs::create_dir_all(laptop.path().join("data/workers/ops")).unwrap();
+        std::fs::write(laptop.path().join("data/workers/ops/op-s.seq"), "not json").unwrap();
+        let e = exec.resume_job("op-s", "job-1", &mut |_, _| {}, Arc::new(|_, _| {})).await.unwrap_err();
+        assert!(crate::worker::settled_err(&e), "{e:#}");
+        assert!(!crate::mcp::grant_path(laptop.path(), &m.key).exists());
+        assert!(crate::mcp::load_worker_grant(laptop.path(), m.grant.as_deref().unwrap()).is_err());
     }
 
     #[tokio::test]
@@ -3004,6 +3074,7 @@ exit 0
         let m = grant(laptop.path(), 5);
         let mut spec = mcp_spec(worker.path(), &m, json!([{"server": "loki", "body": {"id": 1}}]));
         spec.id = "job-2".into(); // its own job dir and transcript, apart from the slow job's "job-1"
+        (spec.input["lines"], spec.input["gap_ms"]) = (json!(lines(4)), json!(100));
         let (r2, key) = (r.clone(), m.key.clone());
         let queued_at = crate::db::now() as u64;
         let second = tokio::spawn(async move { (&*r2 as &dyn Executor).agent_job(spec, "op-queued", &mut |_, _| {}, Arc::new(|_, _| {})).await });
@@ -3013,9 +3084,9 @@ exit 0
         assert_eq!(queued.op.as_deref(), Some("op-queued"), "bound to its op while it waits");
         assert_eq!(queued.expires, None, "bound, not live");
         first.await.unwrap().unwrap();
+        let g = live_record(laptop.path(), m.grant.as_deref().unwrap()).await;
         second.await.unwrap().unwrap();
         // The slow job ran ~2 s after `queued_at`: an expiry from the start is at least 1 s later.
-        let g = crate::mcp::load_worker_grant(laptop.path(), m.grant.as_deref().unwrap()).unwrap();
         assert!(g.expires.unwrap() > queued_at + 600 + 300, "expiry from the start, after the wait");
     }
 
