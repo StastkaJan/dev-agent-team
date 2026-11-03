@@ -300,6 +300,50 @@ async fn serve_one(d: &Daemon, stream: tokio::net::UnixStream) {
     let _ = w.write_all(out.as_bytes()).await;
 }
 
+/// One request on the forwarder socket `sock`, as `dat-mcp forward` makes it.
+pub async fn ask(sock: &Path, req: &FwdRequest) -> Result<FwdReply> {
+    use tokio::io::AsyncWriteExt;
+    let (r, mut w) = tokio::net::UnixStream::connect(sock).await?.into_split();
+    w.write_all(format!("{}\n", serde_json::to_string(req)?).as_bytes()).await?;
+    let mut r = tokio::io::BufReader::new(r);
+    match tokio::time::timeout(REPLY_DEADLINE + Duration::from_secs(5), proto::read_line_capped(&mut r, m::FWD_LINE_MAX)).await {
+        Ok(Ok(proto::Line::Text(l))) => Ok(serde_json::from_str(&l)?),
+        _ => anyhow::bail!("no answer on the forwarder socket"),
+    }
+}
+
+/// `initialize` then `tools/list` through this daemon's own socket: the probe where no host
+/// docker runs a probe container (in-process daemons).
+pub async fn probe_in_process(root: &Path, key: &str, server: &str) -> Result<usize> {
+    let mut n = 0;
+    for (id, method) in [(1, "initialize"), (2, "tools/list")] {
+        let body = serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": {}});
+        let req = FwdRequest { server: server.into(), headers: vec![("authorization".into(), format!("Bearer {key}")),
+            ("content-type".into(), "application/json".into()), ("accept".into(), "application/json, text/event-stream".into())],
+            body: B64.encode(body.to_string()) };
+        let r = ask(&socket_path(root), &req).await?;
+        let v: serde_json::Value = serde_json::from_slice(&B64.decode(&r.body)?)?;
+        ensure!(v.get("result").is_some(), "{method}: {}", v["error"]["message"].as_str().unwrap_or("no result"));
+        n = v["result"]["tools"].as_array().map_or(0, Vec::len);
+    }
+    Ok(n)
+}
+
+/// The probe as an agent makes it: a `dat/mcp probe` container on the job network, its key in
+/// its environment only.
+pub async fn probe_container(docker: &str, endpoint: &str, server: &str, key: &str) -> Result<usize> {
+    let run = tokio::process::Command::new(docker)
+        .args(["run", "--rm", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+            "--network", crate::runner::NETWORK, "-e", "DAT_MCP_KEY", "dat/mcp", "probe", &format!("{endpoint}/{server}")])
+        .env("DAT_MCP_KEY", key).kill_on_drop(true).output();
+    let out = tokio::time::timeout(Duration::from_secs(90), run).await.map_err(|_| anyhow::anyhow!("the probe took over 90 s"))??;
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|_| anyhow::anyhow!("the probe container printed no answer"))?;
+    match v["ok"].as_bool() {
+        Some(true) => Ok(v["tools"].as_u64().unwrap_or(0) as usize),
+        _ => anyhow::bail!("{}", v["error"].as_str().unwrap_or("the probe failed")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

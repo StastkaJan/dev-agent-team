@@ -1035,6 +1035,25 @@ impl Daemon {
                 let out = self.agent_job(&id, spec, &owner).await.map_err(|e| anyhow!(redact_all(&format!("{e:#}"), &secrets)))?;
                 redact_value(out, &secrets)
             }
+            "mcp_probe" => {
+                #[derive(Deserialize)]
+                struct ProbeArgs {
+                    mcp: crate::executor::WorkerMcp,
+                    server: String,
+                }
+                // A serde error could quote the key.
+                let p: ProbeArgs = serde_json::from_value(a).map_err(|_| anyhow!("bad mcp_probe args"))?;
+                super::mcp_fwd::check_worker_mcp(&p.mcp)?;
+                ensure!(p.mcp.servers.contains(&p.server), "mcp_probe: {} isn't one of its servers", p.server);
+                let endpoint = self.ensure_forwarder().await?;
+                let secrets = [p.mcp.key.clone()];
+                let _route = self.mcp.add(&p.mcp.key, &id, "probe", &p.mcp.servers, &owner)?;
+                let n = match self.host_docker.clone() {
+                    Some(docker) => super::mcp_fwd::probe_container(&docker, &endpoint, &p.server, &p.mcp.key).await,
+                    None => super::mcp_fwd::probe_in_process(&self.root, &p.mcp.key, &p.server).await,
+                }.map_err(|e| anyhow!(redact_all(&format!("{e:#}"), &secrets)))?;
+                json!({"tools": n})
+            }
             "gate" => {
                 let mut g: GateArgs = args(&op, a)?;
                 self.check_gate(&mut g.spec, &owner.client).await?;
@@ -1666,6 +1685,20 @@ mod tests {
         let v: Value = serde_json::from_slice(&B64.decode(&call.body).unwrap()).unwrap();
         Some(McpReply { req: call.req.clone(), status: 200, headers: vec![("content-type".into(), "application/json".into())],
             body: B64.encode(json!({"jsonrpc": "2.0", "id": v["id"], "result": {"ok": true}}).to_string()), blob: None })
+    }
+
+    #[tokio::test]
+    async fn an_mcp_probe_names_no_key_in_its_answer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let mut c = Client::hello(&socket_path(tmp.path())).await;
+        let args = json!({"mcp": {"key": "probekey0123456789ab", "servers": ["loki"]}, "server": "loki"});
+        c.send(&start("p1", "mcp_probe", args)).await;
+        // Refuse every call: the probe fails, and its error must not quote the key.
+        let (_, calls, res) = follow_answering(&mut c, "p1", |call| Some(McpReply::rpc(&call.req, &B64.decode(&call.body).unwrap(), dat_core::mcp::REFUSED, "no"))).await;
+        assert_eq!(calls.len(), 1, "initialize, refused");
+        let e = res.unwrap_err();
+        assert!(!e.contains("probekey0123456789ab") && e.contains("initialize"), "{e}");
     }
 
     #[tokio::test]

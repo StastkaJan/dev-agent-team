@@ -148,9 +148,31 @@ pub async fn check_rows(root: &Path, p: &Profile, name: &str, w: &Worker, limit:
                 let label = format!("Repo {repo}");
                 rows.push(if r.ok { Check::ok(&label, "runnable") } else { Check::warn(&label, format!("not runnable: {}", r.why)) });
             }
+            if let Some(row) = mcp_row(root, p, name, w, limit).await {
+                rows.push(row);
+            }
         }
     }
     rows
+}
+
+/// The `MCP` row: with an MCP server that has tools, a probe of the first one from the worker
+/// to this laptop's gateway (starting it, as a job would), within `limit` like the other rows. It
+/// opens a second connection to the worker (the probe's own). None without such a server.
+async fn mcp_row(root: &Path, p: &Profile, name: &str, w: &Worker, limit: Duration) -> Option<Check> {
+    let cfg = crate::mcp::load(root, &p.name).ok()?;
+    let server = cfg.servers.iter().find(|(_, s)| !s.tools.is_empty()).map(|(n, _)| n.clone())?;
+    let probe = async {
+        crate::mcp::ensure_gateway(root, &cfg).await?;
+        let m = crate::mcp::probe_grant(root, &cfg, &server)?;
+        let r = super::remote::RemoteExecutor::new(name, root, super::remote::Transport::Command(w.transport_argv()), 1)?;
+        r.mcp_probe(&server, &m).await
+    };
+    Some(match tokio::time::timeout(limit, probe).await {
+        Ok(Ok(n)) => Check::ok("MCP", format!("{server}: {n} tools, through this laptop's gateway")),
+        Ok(Err(e)) => Check::fail("MCP", format!("{server}: {}", clean(&format!("{e:#}")))),
+        Err(_) => Check::fail("MCP", format!("{server}: no answer within {} s", limit.as_secs())),
+    })
 }
 
 /// `dat worker check`. With `json`, failures are in the output and the exit code is 0.

@@ -395,11 +395,7 @@ pub(crate) async fn fwd_call(sock: &Path, key: &str, server: &str, body: &Value)
     let req = dat_core::mcp::FwdRequest { server: server.into(),
         headers: vec![("authorization".into(), format!("Bearer {key}")), ("content-type".into(), "application/json".into())],
         body: B64.encode(body.to_string()) };
-    let (r, mut w) = tokio::net::UnixStream::connect(sock).await.unwrap().into_split();
-    w.write_all(format!("{}\n", serde_json::to_string(&req).unwrap()).as_bytes()).await.unwrap();
-    let mut line = String::new();
-    BufReader::new(r).read_line(&mut line).await.unwrap();
-    serde_json::from_str(&line).unwrap()
+    crate::worker::mcp_fwd::ask(sock, &req).await.unwrap()
 }
 
 /// What `FakeHttp` answers each request with.
@@ -411,6 +407,8 @@ pub(crate) enum HttpMode {
     Big(usize),
     /// Reads the request, never answers.
     Hang,
+    /// An MCP server with this many tools: answers `initialize` and `tools/list`.
+    Tools(usize),
 }
 
 /// One request `FakeHttp` read.
@@ -464,6 +462,17 @@ impl FakeHttp {
                         HttpMode::Hang => return std::future::pending::<()>().await,
                         HttpMode::Echo => json!({"jsonrpc": "2.0", "id": id, "result": {"echo": body.len()}}).to_string(),
                         HttpMode::Big(n) => json!({"jsonrpc": "2.0", "id": id, "result": {"pad": "y".repeat(n)}}).to_string(),
+                        HttpMode::Tools(n) => {
+                            let method = serde_json::from_slice::<Value>(&body).map(|v| v["method"].clone()).unwrap_or(Value::Null);
+                            let result = match method.as_str() {
+                                Some("initialize") => json!({"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                                    "serverInfo": {"name": "fake", "version": "0"}}),
+                                Some("tools/list") => json!({"tools": (0..n).map(|i| json!({"name": format!("t{i}"), "inputSchema": {"type": "object"}}))
+                                    .collect::<Vec<_>>()}),
+                                _ => json!({}),
+                            };
+                            json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string()
+                        }
                     };
                     let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: no\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", out.len());
                     let _ = w.write_all(head.as_bytes()).await;

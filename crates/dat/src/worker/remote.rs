@@ -993,6 +993,19 @@ impl RemoteExecutor {
         self.call_inner(id, op, args, false, &mut |c, v| on_event(c, v).map(|()| None)).await
     }
 
+    /// `dat worker check`'s MCP row (run host spec §6.2): a probe on the worker, through its
+    /// forwarder, this connection and the relay, to this laptop's gateway, under grant `m`.
+    pub async fn mcp_probe(&self, server: &str, m: &crate::runner::McpJob) -> Result<usize> {
+        let grant = m.grant.as_deref().context("a probe needs a worker grant")?;
+        let op = runner::random_key()?;
+        self.relay.register(&op, grant)?;
+        let args = json!({"mcp": crate::executor::WorkerMcp { key: m.key.clone(), servers: m.servers.clone(), endpoint: String::new() },
+            "server": server});
+        let res = self.call(&op, "mcp_probe", &args, |_, _| Ok(())).await;
+        self.relay.revoke(&op);
+        Ok(res?["tools"].as_u64().unwrap_or(0) as usize)
+    }
+
     /// Like `call`, on one connection only: ops whose tunnels die with their connection are
     /// never resumed. A dropped connection or caller cancels the op.
     pub async fn call_once(&self, id: &str, op: &str, args: &Value,
@@ -2873,6 +2886,19 @@ exit 0
         spec.mcp = Some(m.clone());
         spec.input = json!({"mcp_calls": calls, "mcp_socket": crate::worker::mcp_fwd::socket_path(worker)});
         spec
+    }
+
+    #[tokio::test]
+    async fn an_mcp_probe_goes_through_the_worker_to_the_laptops_gateway() {
+        let (laptop, worker, _d, r, gw) = mcp_pair(crate::worker::testing::HttpMode::Tools(3)).await;
+        let cfg: dat_core::mcp::GatewayConfig = serde_yaml::from_str("servers:\n  loki: {url: http://x, tools: {q: {}, l: {}}}").unwrap();
+        let m = crate::mcp::probe_grant(laptop.path(), &cfg, "loki").unwrap();
+        assert!(crate::mcp::grant_path(laptop.path(), &m.key).exists(), "a probe's grant is live at once");
+        assert_eq!(r.mcp_probe("loki", &m).await.unwrap(), 3);
+        let methods: Vec<String> = gw.seen().iter().map(|s| serde_json::from_slice::<Value>(&s.body).unwrap()["method"].as_str().unwrap().into()).collect();
+        assert_eq!(methods, ["initialize", "tools/list"]);
+        assert!(!crate::mcp::grant_path(laptop.path(), &m.key).exists(), "revoked after the probe");
+        let _ = worker;
     }
 
     #[tokio::test]

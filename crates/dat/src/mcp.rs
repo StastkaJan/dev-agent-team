@@ -354,13 +354,29 @@ pub fn load_worker_grant(root: &Path, id: &str) -> Result<WorkerGrant> {
 /// A worker job attempt's grant: a new key and record, and no grant file until the job starts.
 pub fn worker_grant(root: &Path, cfg: &GatewayConfig, job_id: &str, a: &Agent, tools: &BTreeMap<String, Vec<String>>)
     -> Result<crate::runner::McpJob> {
+    new_worker_grant(root, cfg, job_id, &a.role, tools, a.mcp_max_calls, a.timeout_secs)
+}
+
+/// A short grant for `dat worker check`'s probe of `server`: every listed tool, one call, and
+/// live at once (the probe starts right away).
+pub fn probe_grant(root: &Path, cfg: &GatewayConfig, server: &str) -> Result<crate::runner::McpJob> {
+    let Some(sc) = cfg.servers.get(server) else { bail!("unknown MCP server {server}") };
+    let tools = [(server.to_string(), sc.tools.keys().cloned().collect::<Vec<_>>())].into();
+    let job = format!("probe-{}", &crate::runner::random_key()?[..8]);
+    let m = new_worker_grant(root, cfg, &job, "probe", &tools, 1, 60)?;
+    activate_worker_grant(root, m.grant.as_deref().expect("a worker grant"), crate::db::now() as u64)?;
+    Ok(m)
+}
+
+fn new_worker_grant(root: &Path, cfg: &GatewayConfig, job_id: &str, role: &str, tools: &BTreeMap<String, Vec<String>>,
+    max_calls: u32, timeout_secs: u64) -> Result<crate::runner::McpJob> {
     let key = crate::runner::random_key()?;
     let id = format!("g{}", &crate::runner::random_key()?[..16]);
     let deadlines = tools.keys()
         .map(|s| Ok((s.clone(), cfg.servers.get(s).with_context(|| format!("MCP server {s}: not configured"))?.timeout_secs + 30)))
         .collect::<Result<_>>()?;
-    save_worker_grant(root, &id, &WorkerGrant { key: key.clone(), job: job_id.into(), role: a.role.clone(), tools: tools.clone(),
-        max_calls: a.mcp_max_calls, timeout_secs: a.timeout_secs, deadlines, op: None, expires: None, created: crate::db::now() as u64 })?;
+    save_worker_grant(root, &id, &WorkerGrant { key: key.clone(), job: job_id.into(), role: role.into(), tools: tools.clone(),
+        max_calls, timeout_secs, deadlines, op: None, expires: None, created: crate::db::now() as u64 })?;
     Ok(crate::runner::McpJob { key, servers: tools.keys().cloned().collect(), endpoint: None, grant: Some(id) })
 }
 
