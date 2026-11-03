@@ -10,7 +10,8 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Protocol version; laptop and worker must match. 2: blobs (`blob_put`, `blob_get`, results
 /// over `BLOB_INLINE_MAX` as `{"$blob": …}`), `GitOp::ChangedFiles`, detached `prepare_worktree`.
-pub const VERSION: u32 = 2;
+/// 3: MCP calls (`mcp_call`, `mcp_reply`), `blob_get` of a stored blob, `mcp_probe`.
+pub const VERSION: u32 = 3;
 /// Op arguments and results above this many bytes of JSON travel as blobs (spec §4).
 pub const BLOB_INLINE_MAX: usize = 1 << 20;
 /// Largest blob either way.
@@ -51,6 +52,54 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 pub fn blob_result(r: &BlobRef) -> Value {
     json!({"$blob": r})
+}
+
+/// Worker → laptop: an agent's MCP request (run host spec §6.2). A message, never an op event:
+/// nothing stores it. `body` is base64. Over `BLOB_INLINE_MAX` it is a stored blob instead, read
+/// with `blob_get {"blob": …}`.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpCall {
+    pub req: String,
+    pub op: String,
+    pub server: String,
+    pub headers: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob: Option<BlobRef>,
+}
+
+/// Laptop → worker: the answer to `McpCall` `req`. A body over `BLOB_INLINE_MAX` is uploaded
+/// first (`blob_put` on the same connection) and named by `blob`.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpReply {
+    pub req: String,
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob: Option<BlobRef>,
+}
+
+impl McpReply {
+    /// A JSON-RPC error for the agent, over HTTP 200.
+    pub fn rpc(req: &str, request: &[u8], code: i64, text: &str) -> McpReply {
+        McpReply { req: req.into(), status: 200, headers: vec![("content-type".into(), "application/json".into())],
+            body: B64.encode(dat_core::mcp::rpc_error(request, code, text)), blob: None }
+    }
+}
+
+impl std::fmt::Debug for McpCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpCall").field("req", &self.req).field("op", &self.op).field("server", &self.server).finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for McpReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpReply").field("req", &self.req).field("status", &self.status).finish_non_exhaustive()
+    }
 }
 
 /// The blob a `{"$blob": …}` result stands for; any other value is a plain result.
@@ -118,6 +167,10 @@ pub enum Msg {
     /// The answer to `status`: a `worker::status::Capacity` with the ask's `id`. When the
     /// worker refused or failed the ask, its `error` holds why (`status: …`).
     Capacity(Value),
+    /// An agent's MCP request (`McpCall`); never stored.
+    McpCall(McpCall),
+    /// Its answer (`McpReply`); never stored.
+    McpReply(McpReply),
 }
 
 impl Msg {
@@ -249,6 +302,23 @@ mod tests {
     }
 
     #[test]
+    fn mcp_messages_match_the_wire_format_and_hide_their_secrets() {
+        let call = Msg::McpCall(McpCall { req: "r1".into(), op: "o1".into(), server: "loki".into(),
+            headers: vec![("authorization".into(), "Bearer sekrit".into())], body: "e30=".into(), blob: None });
+        let line = encode(&call);
+        assert_eq!(line, r#"{"mcp_call":{"req":"r1","op":"o1","server":"loki","headers":[["authorization","Bearer sekrit"]],"body":"e30="}}"#);
+        assert_eq!(decode(&line).unwrap(), call);
+        let d = format!("{call:?}");
+        assert!(!d.contains("sekrit") && !d.contains("e30="), "{d}");
+        let reply = McpReply::rpc("r1", br#"{"id":3}"#, dat_core::mcp::REFUSED, "no");
+        assert_eq!(reply.status, 200);
+        let body: Value = serde_json::from_slice(&B64.decode(&reply.body).unwrap()).unwrap();
+        assert_eq!((body["id"].clone(), body["error"]["code"].clone()), (json!(3), json!(-32003)));
+        assert_eq!(decode(&encode(&Msg::McpReply(reply.clone()))).unwrap(), Msg::McpReply(reply));
+        assert_eq!(VERSION, 3);
+    }
+
+    #[test]
     fn messages_match_the_wire_format() {
         wire(&Msg::Hello { version: 1, client: "laptop".into() }, r#"{"op":"hello","version":1,"client":"laptop"}"#);
         wire(&Msg::Ok(json!({"version": 1, "worker": "desk"})), r#"{"ok":{"version":1,"worker":"desk"}}"#);
@@ -326,7 +396,6 @@ mod tests {
         let v = blob_result(&r);
         assert_eq!(as_blob_result(&v), Some(r));
         assert_eq!(as_blob_result(&json!({"$blob": 1, "other": 2})), None, "only the exact wrapper is a blob");
-        assert_eq!(VERSION, 2);
     }
 
     #[test]

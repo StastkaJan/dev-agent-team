@@ -159,7 +159,7 @@ pub fn chat_grant(root: &Path, cfg: &GatewayConfig, servers: &[String]) -> Resul
     let key = crate::runner::random_key()?;
     write_grant(root, &key, &dat_core::mcp::Grant { job: format!("chat-{}", &key[..8]), role: "chat".into(), tools,
         max_calls: 100, expires: crate::db::now() as u64 + 900 })?;
-    Ok(crate::runner::McpJob { key, servers: servers.to_vec() })
+    Ok(crate::runner::McpJob::local(key, servers.to_vec()))
 }
 
 pub fn grant_path(root: &Path, key: &str) -> std::path::PathBuf {
@@ -266,7 +266,7 @@ pub fn grant_for(root: &Path, job_id: &str, a: &Agent, tools: &BTreeMap<String, 
     write_grant(root, &key, &dat_core::mcp::Grant {
         job: job_id.into(), role: a.role.clone(), tools: tools.clone(), max_calls: a.mcp_max_calls,
         expires: crate::db::now() as u64 + a.timeout_secs + 300 })?;
-    Ok(crate::runner::McpJob { key, servers: tools.keys().cloned().collect() })
+    Ok(crate::runner::McpJob::local(key, tools.keys().cloned().collect()))
 }
 
 pub fn sweep_expired_grants(root: &Path, now: u64) -> Result<usize> {

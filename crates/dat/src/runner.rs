@@ -32,6 +32,28 @@ pub struct Job<'a> {
 pub struct McpJob {
     pub key: String,
     pub servers: Vec<String>,
+    /// Where the job reaches MCP. `None` is this machine's gateway, `http://dat-mcp:8080`. A
+    /// worker job's is its worker's forwarder (run host spec §6.2).
+    pub endpoint: Option<String>,
+    /// A worker job's grant record on the laptop (`mcp::worker_grant`); `None` on this machine.
+    pub grant: Option<String>,
+}
+
+impl McpJob {
+    pub fn local(key: String, servers: Vec<String>) -> McpJob {
+        McpJob { key, servers, endpoint: None, grant: None }
+    }
+
+    pub fn base(&self) -> String {
+        self.endpoint.clone().unwrap_or_else(|| "http://dat-mcp:8080".into())
+    }
+
+    /// The endpoint's host name, for `NO_PROXY`.
+    pub fn host(&self) -> String {
+        let b = self.base();
+        let rest = b.split_once("://").map_or(b.as_str(), |(_, r)| r);
+        rest.split([':', '/']).next().unwrap_or_default().to_string()
+    }
 }
 
 /// Dropping a cancelled future must also stop Docker and revoke proxy access.
@@ -176,8 +198,9 @@ pub fn docker_args(job: &Job, uid_gid: &str, schema: &str, role_prompt: &str) ->
         args.extend(["-e".into(), format!("CLAUDE_CODE_SUBAGENT_MODEL={}", job.model_override.unwrap_or(&a.model)),
             "-e".into(), "CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1".into()]);
     }
-    if job.mcp.is_some() {
-        args.extend(["-e", "DAT_MCP_KEY", "-e", "NO_PROXY=dat-mcp", "-e", "no_proxy=dat-mcp"].map(String::from));
+    if let Some(m) = job.mcp {
+        let host = m.host();
+        args.extend(["-e".into(), "DAT_MCP_KEY".into(), "-e".into(), format!("NO_PROXY={host}"), "-e".into(), format!("no_proxy={host}")]);
     }
     let role_prompt = if refs.is_empty() { role_prompt.to_string() } else { format!("{role_prompt}\n\n{}", refs_note(refs)) };
     if crate::config::is_codex(model) {
@@ -207,7 +230,7 @@ pub fn docker_args(job: &Job, uid_gid: &str, schema: &str, role_prompt: &str) ->
     );
     if let Some(m) = job.mcp {
         let servers: serde_json::Map<String, serde_json::Value> = m.servers.iter().map(|s| (s.clone(), serde_json::json!({
-            "type": "http", "url": format!("http://dat-mcp:8080/{s}"),
+            "type": "http", "url": format!("{}/{s}", m.base()),
             "headers": {"Authorization": "Bearer ${DAT_MCP_KEY}"}}))).collect();
         args.extend(["--mcp-config".into(), serde_json::json!({"mcpServers": servers}).to_string(), "--strict-mcp-config".into()]);
     }
@@ -677,7 +700,7 @@ async fn run_with_docker(docker: &str, limits: FreezeLimits, job: &Job<'_>, sche
     std::fs::write(&allow, egress(&a.egress, model).join("\n"))?;
     let name = format!("dat-{}", job.id);
     let _cleanup = ContainerCleanup { name: name.clone(), allow,
-        grant: job.mcp.map(|m| mcp_grant_path(job.job_dir, &m.key)) };
+        grant: job.mcp.filter(|m| m.endpoint.is_none()).map(|m| mcp_grant_path(job.job_dir, &m.key)) };
     // A container a killed start left `created` would block the name.
     let _ = docker_call(docker, &["rm", "-f", &name], limits.call).await;
     let uid_gid = format!("{}:{}", id("-u")?, id("-g")?);
@@ -1912,11 +1935,27 @@ exit 0
     }
 
     #[test]
+    fn mcp_args_use_the_worker_forwarder() {
+        let (wt, jd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = crate::worker::testing::agent();
+        let mcp = McpJob { key: "k".into(), servers: vec!["loki".into()], endpoint: Some("http://dat-mcp-fwd-ab12:8080".into()), grant: None };
+        let token = ("T".to_string(), "v".to_string());
+        let job = Job { id: "j", agent: &a, worktree: Some(wt.path()), job_dir: jd.path(), token: &token,
+            model_override: None, proxy_key: "k1", refs: &[], box_socket: None, mcp: Some(&mcp) };
+        let args = docker_args(&job, "1:1", "{}", "p");
+        let s = args.join(" ");
+        assert!(s.contains("NO_PROXY=dat-mcp-fwd-ab12") && s.contains("no_proxy=dat-mcp-fwd-ab12") && !s.contains("NO_PROXY=dat-mcp "), "{s}");
+        let cfg = &args[args.iter().position(|x| x == "--mcp-config").unwrap() + 1];
+        let v: serde_json::Value = serde_json::from_str(cfg).unwrap();
+        assert_eq!(v["mcpServers"]["loki"]["url"], "http://dat-mcp-fwd-ab12:8080/loki");
+    }
+
+    #[test]
     fn mcp_args_keep_key_out_of_argv() {
         let a = agent("ro", &[], &[]);
         let token = ("CLAUDE_CODE_OAUTH_TOKEN".to_string(), "t".to_string());
         let dir = std::path::PathBuf::from("/tmp/j");
-        let mcp = McpJob { key: "secret-key-1".into(), servers: vec!["loki".into()] };
+        let mcp = McpJob::local("secret-key-1".into(), vec!["loki".into()]);
         let job = Job { id: "j", agent: &a, worktree: None, job_dir: &dir, token: &token,
             model_override: None, proxy_key: "k1", refs: &[], box_socket: None, mcp: Some(&mcp) };
         let args = docker_args(&job, "1:1", "{}", "p");
