@@ -132,7 +132,9 @@ sleep 0.5
 
 # The laptop root: this checkout's bundle (read-only links), its .env (linked, so no token
 # copy), and a clone of the calcstack sandbox so the run's refs stay in the temp root.
-for d in prompts schemas packages images; do ln -s "$ROOT/$d" "$L/$d"; done
+# No images/: the laptop judges no worker images (worker::stale); this worker shares this
+# machine's Docker, whose images carry no dat.setup label.
+for d in prompts schemas packages; do ln -s "$ROOT/$d" "$L/$d"; done
 # The profiles too, but e2e's repos.yaml is a copy with `calcshell`: the calcstack sandbox with
 # `agent_shell: true`, for the second run.
 mkdir -p "$L/profiles/e2e"

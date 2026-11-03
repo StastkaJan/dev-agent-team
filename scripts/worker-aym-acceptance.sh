@@ -217,7 +217,9 @@ sleep 0.5
 ! flock -n "$LOCK" true || die "could not hold $LOCK"
 
 # The laptop root: this checkout's bundle (links), its .env (linked, so no token copy).
-for d in profiles prompts schemas packages images; do ln -s "$ROOT/$d" "$L/$d"; done
+# No images/: the laptop judges no worker images (worker::stale); this worker shares this
+# machine's Docker, whose images carry no dat.setup label.
+for d in profiles prompts schemas packages; do ln -s "$ROOT/$d" "$L/$d"; done
 ln -s "$ROOT/.env" "$L/.env"
 mkdir -p "$L/config/local/e2e" "$L/data/local/issues" "$L/data/sandbox"
 cp "$ROOT/config/agents.yaml" "$L/config/agents.yaml"

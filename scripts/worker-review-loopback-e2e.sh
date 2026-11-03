@@ -117,7 +117,9 @@ grep -q '^CLAUDE_TOKEN_' "$APP/.env" 2>/dev/null || die "no CLAUDE_TOKEN_* in $A
 
 # The laptop root: this checkout's bundle (read-only links), the app root's Claude tokens (a
 # 0600 copy of those lines only), and the calc sandbox as repository `calc`.
-for d in prompts schemas packages images profiles; do ln -s "$ROOT/$d" "$L/$d"; done
+# No images/: the laptop judges no worker images (worker::stale); this worker shares this
+# machine's Docker, whose images carry no dat.setup label.
+for d in prompts schemas packages profiles; do ln -s "$ROOT/$d" "$L/$d"; done
 (umask 077 && grep '^CLAUDE_TOKEN_' "$APP/.env" > "$L/.env")
 mkdir -p "$L/config/local/e2e" "$L/data/local/prs/calc" "$L/data/sandbox"
 cp "$ROOT/config/agents.yaml" "$L/config/agents.yaml"
