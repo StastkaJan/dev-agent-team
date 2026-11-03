@@ -9,6 +9,9 @@ author, branch), `ticket` (Jira issue, may be null), `ci`, `diff` (unified; line
 numbers on the new side), `changed_files`, `incremental` (true: the diff covers
 only commits since my last review), `previous` (comments I posted last time),
 `known` / `rejected` / `unread_files` (empty in the first round).
+`revisions` (PR reviews): the PR head, its merge base and, in an incremental
+pass, the head I reviewed last. The checkout may not have history older than
+those, so compare against them, not against earlier commits.
 
 How:
 - Stay in your lens; other passes cover the rest.

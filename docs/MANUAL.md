@@ -513,17 +513,18 @@ or use Settings → Workers in the app.
 2. It copies this laptop's `dat` to the worker when the versions differ. It copies only for
    the same CPU architecture, and only to `~/.local/bin/dat` or into the worker root. A `dat`
    anywhere else stays as it is, and setup tells you what to install.
-3. It starts the worker's daemon. A daemon still running another `dat` (setup just copied
-   one, or a package upgrade replaced it) is restarted only when no ops are running there;
-   otherwise setup warns and leaves it. A daemon too old to answer status is not restarted
-   automatically: setup warns, and `--restart` restarts it. `--restart` also restarts a
-   daemon regardless of running ops, even when `dat` is current.
-4. It builds `dat/box`, `dat/egress`, `dat/proxy`, `dat/agent-base` and
+3. It builds `dat/box`, `dat/egress`, `dat/proxy`, `dat/agent-base` and
    `dat/agent-playwright` on the worker from
    this laptop's `images/`. Each build context is piped over your own ssh login to the
    worker, never over the daemon's connection. Images that are already up to date (their
    `dat.setup` label matches this laptop's context) are skipped. `--images check` only
    reports missing and out-of-date images and builds none.
+4. Only then does it (re)start the worker's daemon. A daemon still running another `dat`
+   (setup just copied one, or a package upgrade replaced it) is restarted only when no ops
+   are running there; otherwise setup warns and leaves it. A daemon too old to answer status
+   is not restarted automatically: setup warns, and `--restart` restarts it. `--restart` also
+   restarts a daemon regardless of running ops, even when `dat` is current. If an image
+   failed to build, setup fails and leaves the old daemon running.
 5. With `--systemd`, it installs `~/.config/systemd/user/dat-worker.service`. To keep the
    service running after you log out, run `loginctl enable-linger` on the worker.
 
@@ -545,6 +546,26 @@ command: [ssh, you@<pc-ip>, /home/you/.local/bin/dat, --root, /home/you/dat-work
 
 `dat worker check desk-pc` runs the same checks without changing anything. `dat doctor`
 has a line per worker.
+
+A worker whose images aren't the ones this laptop's setup builds (missing, unlabelled, or
+built from another `images/`) takes no runs that need them. A run needs `dat/agent-base` (workflow
+packages' roles run in it), its agents' images (`config/agents.yaml`, and each job's own
+image), `dat/proxy`, and, for a repository with `stack:`, `dat/box` and `dat/egress`. `dat worker check` and `status` show every such image as `stale`; `dat hosts`
+and the app's Host list show the worker as unavailable with the reason; and a run placed
+there waits in `WAITING_HOST` with
+``images out of date on desk-pc (dat/agent-base) — run `dat worker setup desk-pc` ``. Each
+new agent job on a worker checks this too before it starts; a job already running there is
+followed to its end. Run the setup; the waiting run goes on at its next probe. If the
+worker's Docker doesn't answer, the run waits with "couldn't check the images on …" instead.
+A laptop without `images/` can't tell, and doesn't check.
+
+`dat/proxy` is built from this laptop's `dat-proxy` binary. A worker is judged against
+`images/proxy/dat-proxy` when the bundle has one: when that file changes (a laptop update),
+every worker shows `dat/proxy: this laptop's dat-proxy changed` until you run
+`dat worker setup <name>` again. Without it, a worker is judged against the binary its last
+setup built from (kept per worker), so a rebuilt `dat-proxy` beside `dat` counts only once
+setup has run with it. An image setup has no context for here fails its step but
+doesn't stop the daemon restart.
 
 The worker's owner decides how much of their PC dat may use, in
 `<root>/config/local/worker/profile.yaml` on the worker. The laptop can't raise these limits:
@@ -575,13 +596,63 @@ there. Each row has these actions:
 
 The run detail shows each run's machine: this laptop, or a worker.
 
+### Choosing the machine
+
+Every Flow run records the machine it runs on: `local` (this laptop) or a worker. Without
+`--on`, the run goes where `run_on` says. Set it in `config/local/<profile>/profile.yaml`
+for all repositories, or per repository in `config/local/<profile>/repos.yaml`:
+
+```yaml
+# profile.yaml
+run_on: desk-pc
+
+# repos.yaml
+calc:
+  run_on: local
+```
+
+The repository's `run_on` wins over the profile's, and the profile's over `local`. The team
+files refuse `run_on`: where a run goes is your choice only. A run with no repository yet
+uses the profile's `run_on` until its repository is known.
+
+Say it per run with `--on <local|worker>` on `dat start`, `dat start-chat` and `dat review`.
+`dat hosts [--json] [--repo <name>] [--review]` lists the machines (this one first) and
+which one is the default (`--review` is accepted for older apps and changes nothing). PR reviews
+go wherever `run_on` or `--on` says too. Their diffs are always computed on this machine from
+pinned commits, so posting your review and the Code review pane work while the worker is off.
+A finished review's checkout is removed within a minute of `DONE`, on whichever machine it is.
+If that worker is off, the removal waits and retries (backing off up to every 30 minutes) until
+the worker answers, as long as `dat serve` runs. Issue runs keep their worktree.
+
+The Code review pane always reads on this machine and says what it shows:
+
+- **A PR review** shows the full PR diff at the team's current pass, wherever the run is. When
+  that pass was incremental, the label names the commit it started from. While the first pass
+  is still being fetched, the pane says "no code yet".
+- **An issue run on a worker** shows its last checkpoint fetched back from the worker (the
+  `refs/dat/run/<key>` commit in your repository checkout), labelled with that commit. Work the
+  team did on the worker after that isn't shown until the next fetch-back.
+- **An issue run here** shows its worktree, as before.
+
+When a step needs the run's worker and it doesn't answer (or is draining, or its images are
+out of date), the run goes to `WAITING_HOST`. It probes the worker once a minute and carries on from the step it waited in
+as soon as the worker answers. After `host_wait` minutes (default 15; set `host_wait: 30` in
+`profile.yaml`), the Inbox asks you: **Retry** waits again, **Stop** ends the run and, while
+the run has no worktree yet, you can move it to another machine. An invalid run key, a setup
+the worker can't run or a worker on another version escalate at once instead of waiting.
+
+`dat move <key> --on <local|worker>` moves a run that has no worktree yet (the run detail and
+the Inbox card have the same Move button). `dat serve` applies it between steps: it cancels
+the run's job on the old machine and pins the run to the new one. A run that already has work
+on its machine stays there, and the refusal shows up as a note on the run.
+
 ### Commands
 
 | Command | What it does |
 |---|---|
 | `dat worker list` | the configured workers |
 | `dat worker add <name> --ssh user@host --worker-root ~/dat-worker [--jobs N]` | adds one |
-| `dat worker rm <name>` | removes one (refused while unfinished runs use it) |
+| `dat worker rm <name> [--drop-cleanup]` | removes one (refused while unfinished runs use it, or while finished reviews still have a checkout there to remove; see below) |
 | `dat worker check <name>` | connection, handshake and the worker's doctor |
 | `dat worker setup <name> [--restart] [--systemd] [--images build\|check] [--json]` | prepares the worker (see above) |
 | `dat worker drain <name> [--undo]` | no new runs there; runs already there finish |
@@ -590,6 +661,18 @@ The run detail shows each run's machine: this laptop, or a worker.
 `dat start <KEY> --on desk-pc` runs a ticket there. `dat status` and `dat stack ls` show
 each run's and each box's machine. `dat stack ls` lists only your own boxes on a worker,
 plus its budget line.
+
+`dat worker rm` (and removing a worker or changing its root in Settings → Workers) is refused
+with "pending cleanup(s) of finished reviews" while a finished review's checkout on that worker
+hasn't been removed yet. Keep `dat serve` running until the worker answers, then try again. For
+a worker that is gone for good, `dat worker rm <name> --drop-cleanup` forgets those cleanups;
+their checkouts stay on that machine.
+
+The laptop and its workers need the same dat version: the worker protocol is version 2, and a
+worker on another version is refused at the handshake (the run escalates instead of waiting).
+After updating dat here, run `dat worker setup <name>` for each worker; it copies this `dat`
+and restarts the daemon once no ops run there (see Set it up). Large reviews' inputs and results travel as blobs, which a worker
+from before version 2 can't take.
 
 A repository with `setup_host` runs on the laptop only, because `setup_host` uses your own
 git and npm credentials.

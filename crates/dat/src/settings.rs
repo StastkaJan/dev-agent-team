@@ -75,6 +75,8 @@ struct WorkersSave {
     profile: String,
     revision: String,
     workers: Vec<WorkerRow>,
+    /// Removed workers whose pending cleanups are dropped (`dat worker rm --drop-cleanup`).
+    drop_cleanup: Vec<String>,
 }
 
 /// `input` as a workers save. Errors name where the JSON is wrong, never the values in it
@@ -89,7 +91,7 @@ fn parse_workers_save(input: Value) -> Result<WorkersSave> {
         Ok(())
     }
     let top = input.as_object().ok_or_else(|| anyhow::anyhow!("invalid workers JSON at $"))?;
-    keys(top, &["profile", "revision", "workers"], "$")?;
+    keys(top, &["profile", "revision", "workers", "drop_cleanup"], "$")?;
     let items: Vec<Value> = at(top.get("workers"), "$.workers")?;
     let mut workers = Vec::new();
     for (i, item) in items.iter().enumerate() {
@@ -108,6 +110,7 @@ fn parse_workers_save(input: Value) -> Result<WorkersSave> {
     Ok(WorkersSave {
         profile: at(top.get("profile"), "$.profile")?,
         revision: at(top.get("revision"), "$.revision")?,
+        drop_cleanup: at::<Option<Vec<String>>>(top.get("drop_cleanup"), "$.drop_cleanup")?.unwrap_or_default(),
         workers,
     })
 }
@@ -280,6 +283,29 @@ fn verify_splice(old: &str, new: &str, want: &BTreeMap<String, profile::Worker>)
     Ok(())
 }
 
+/// Worker name -> the places that name it in `run_on` (`config/local/<p>/profile.yaml`,
+/// `config/local/<p>/repos.yaml: <repo>`). `local` isn't a worker and is skipped.
+pub fn run_on_refs(root: &Path, profile: &str, local_profile: &str) -> Result<BTreeMap<String, Vec<String>>> {
+    let mut refs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let top: serde_yaml::Value = serde_yaml::from_str(local_profile).context("profile.yaml")?;
+    if let Some(v) = top.get("run_on").and_then(|v| v.as_str()).filter(|v| *v != crate::host::LOCAL) {
+        refs.entry(v.to_string()).or_default().push(format!("config/local/{profile}/profile.yaml"));
+    }
+    let file = profile::overlay_dir(root, profile).join("repos.yaml");
+    let text = match std::fs::read_to_string(&file) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| file.display().to_string()),
+    };
+    let repos: serde_yaml::Value = serde_yaml::from_str(&text).with_context(|| format!("config/local/{profile}/repos.yaml"))?;
+    for (repo, v) in repos.as_mapping().into_iter().flatten() {
+        if let Some(w) = v.get("run_on").and_then(|v| v.as_str()).filter(|w| *w != crate::host::LOCAL) {
+            refs.entry(w.to_string()).or_default().push(format!("config/local/{profile}/repos.yaml: {}", repo.as_str().unwrap_or("?")));
+        }
+    }
+    Ok(refs)
+}
+
 pub fn workers_save(root: &Path, conn: &Connection, input: Value) -> Result<Value> {
     let save = parse_workers_save(input)?;
     let (name, path) = workers_file(root)?;
@@ -297,13 +323,28 @@ pub fn workers_save(root: &Path, conn: &Connection, input: Value) -> Result<Valu
         "config/local/{name}/profile.yaml changed outside the app — reload"
     );
     let text = utf8(&path, bytes.as_deref())?;
+    let refs = run_on_refs(root, &save.profile, text)?;
+    let mut drops = vec![];
     for (n, old) in parse_workers(&path, text)? {
+        if !want.contains_key(&n) {
+            if let Some(refs) = refs.get(&n) {
+                bail!("worker {n} is the run_on default in {}: change that first", refs.join(", "));
+            }
+        }
         if want.get(&n).is_some_and(|w| w.root == old.root) {
             continue;
         }
         let unfinished: u64 = conn.query_row(
-            "SELECT COUNT(*) FROM issues WHERE state != 'DONE' AND json_extract(ctx, '$.worker') = ?1", [&n], |r| r.get(0))?;
+            "SELECT COUNT(*) FROM issues WHERE state != 'DONE'
+               AND (json_extract(ctx, '$.worker') = ?1 OR json_extract(ctx, '$.remote_op.worker') = ?1)", [&n], |r| r.get(0))?;
         ensure!(unfinished == 0, "worker {n} has {unfinished} unfinished run(s): let them finish before removing it or changing its root");
+        let pending: u64 = conn.query_row("SELECT COUNT(*) FROM cleanup WHERE host = ?1 OR op_worker = ?1", [&n], |r| r.get(0))?;
+        if pending > 0 && !want.contains_key(&n) && save.drop_cleanup.contains(&n) {
+            drops.push(n);
+            continue;
+        }
+        ensure!(pending == 0, "worker {n} has {pending} pending cleanup(s) of finished reviews: keep `dat serve` running until the worker answers, \
+            then try again; for a worker gone for good, `dat worker rm {n} --drop-cleanup` forgets them (their checkouts stay on it)");
     }
     let block = if want.is_empty() {
         None
@@ -317,6 +358,17 @@ pub fn workers_save(root: &Path, conn: &Connection, input: Value) -> Result<Valu
     verify_splice(text, &new, &want).context("can't change `workers:` in this file safely; edit it by hand (Open config file)")?;
     std::fs::create_dir_all(path.parent().context("profile directory")?)?;
     atomic_write(&path, new.as_bytes(), false)?;
+    // Once the worker is gone, under the settings lock: nothing can place a run on it now.
+    // Rows of a checkout on another machine stay; only their op, which ran on this worker, is
+    // forgotten with it.
+    for n in drops {
+        let tx = crate::flow::write_tx(conn)?;
+        let ops = tx.execute("UPDATE cleanup SET op = NULL, op_worker = NULL WHERE op_worker = ?1 AND host != ?1", [&n])?;
+        let count = tx.execute("DELETE FROM cleanup WHERE host = ?1", [&n])?;
+        crate::db::event(&tx, None, None, "cleanup_dropped", &json!({"worker": n, "count": count, "ops_forgotten": ops}))?;
+        tx.commit()?;
+        eprintln!("dropped {count} pending cleanup(s) of finished reviews on worker {n}: their checkouts stay on it");
+    }
     workers_read(root)
 }
 
@@ -1224,6 +1276,21 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_a_run_on_default_names_stays() {
+        let (tmp, conn) = workers_bundle("workers:\n  desk: {ssh: mrc@desk.lan, root: ~/w}\nrun_on: desk\n");
+        let rev = || workers_read(tmp.path()).unwrap()["revision"].clone();
+        let e = workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": rev(), "workers": []})).unwrap_err().to_string();
+        assert!(e.contains("worker desk is the run_on default in config/local/t/profile.yaml"), "{e}");
+        std::fs::write(tmp.path().join("config/local/t/profile.yaml"), "workers:\n  desk: {ssh: mrc@desk.lan, root: ~/w}\n").unwrap();
+        std::fs::write(tmp.path().join("profiles/t/repos.yaml"), "aym: {vcs: local}\n").unwrap();
+        std::fs::write(tmp.path().join("config/local/t/repos.yaml"), "aym: {run_on: desk}\n").unwrap();
+        let e = workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": rev(), "workers": []})).unwrap_err().to_string();
+        assert!(e.contains("config/local/t/repos.yaml: aym"), "{e}");
+        // A new address is fine: only removal is refused.
+        workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": rev(), "workers": [worker_row("desk", "mrc@10.0.0.9", "~/w")]})).unwrap();
+    }
+
+    #[test]
     fn splice_replaces_only_the_workers_block() {
         let b = "workers:\n  a:\n    root: /w\n";
         assert_eq!(splice_workers("", Some(b)), b);
@@ -1319,6 +1386,26 @@ mod tests {
         workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": rev(), "workers": [row]})).unwrap();
         let w = &profile::load(tmp.path(), "t").unwrap().workers["desk"];
         assert!(w.drain && w.ssh.as_deref() == Some("mrc@10.0.0.9"));
+        // A finished review whose checkout on the worker isn't removed yet keeps it too.
+        conn.execute("UPDATE issues SET state = 'DONE' WHERE key = 'K-1'", []).unwrap();
+        conn.execute("INSERT INTO cleanup (key, gen, host, root, created_at) VALUES ('R-1', 1, 'desk', '~/w', 0)", []).unwrap();
+        let e = workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": rev(), "workers": []})).unwrap_err().to_string();
+        assert!(e.contains("worker desk has 1 pending cleanup"), "{e}");
+        assert!(e.contains("dat worker rm desk --drop-cleanup"), "the way out is named: {e}");
+        // A worker gone for good: removing it drops its cleanups, on request only, and says so.
+        conn.execute("INSERT INTO cleanup (key, gen, host, root, created_at) VALUES ('R-2', 1, 'lab', '~/w', 0)", []).unwrap();
+        // A checkout on lab whose op ran on desk: only the op is gone with desk.
+        conn.execute("INSERT INTO cleanup (key, gen, host, root, op, op_worker, created_at) VALUES ('R-3', 1, 'lab', '~/w', 'op9', 'desk', 0)", []).unwrap();
+        let e = crate::worker::cli::rm(tmp.path(), &conn, "desk", false).unwrap_err().to_string();
+        assert!(e.contains("--drop-cleanup"), "{e}");
+        crate::worker::cli::rm(tmp.path(), &conn, "desk", true).unwrap();
+        assert!(!profile::load(tmp.path(), "t").unwrap().workers.contains_key("desk"));
+        let left: Vec<(String, String, Option<String>, Option<String>)> = conn.prepare("SELECT key, host, op, op_worker FROM cleanup ORDER BY key").unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(|r| r.unwrap()).collect();
+        assert_eq!(left, [("R-2".into(), "lab".into(), None, None), ("R-3".into(), "lab".into(), None, None)],
+            "only desk's checkouts go; another machine's checkout stays, without desk's op");
+        let ev: String = conn.query_row("SELECT json FROM events WHERE kind = 'cleanup_dropped'", [], |r| r.get(0)).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&ev).unwrap(), json!({"worker": "desk", "count": 1, "ops_forgotten": 1}));
     }
 
     #[test]

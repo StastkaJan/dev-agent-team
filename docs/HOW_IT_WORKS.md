@@ -213,6 +213,15 @@ A run can be pinned to a worker (`ctx.worker`). Its executor is then a `RemoteEx
 which speaks JSON lines over `ssh <worker> dat worker rpc` to the worker's daemon (spec
 `docs/superpowers/specs/2026-10-27-lan-workers-design.md`).
 
+The handshake carries the protocol version (`proto::VERSION`, now 2); laptop and worker must
+match, so update both sides together (`dat worker setup` copies this laptop's `dat`). Large
+payloads travel as blobs over the same op and chunk framing: an op's arguments over 1 MiB
+(a reviewer's input with a big diff) are uploaded first with `blob_put` (size and SHA-256
+checked on arrival, a partial upload deleted, unclaimed ones swept after an hour) and the op
+names the blob; a result over 1 MiB comes back as `{"$blob": …}` and is read with `blob_get`.
+A blob is at most 256 MiB. Its id is random and its metadata holds only owner, size and digest:
+never a credential.
+
 The CLI and the app use short `ToolConn` connections that leave no state on the laptop:
 
 - `dat worker status` sends a non-durable `status` message and gets back a `capacity`

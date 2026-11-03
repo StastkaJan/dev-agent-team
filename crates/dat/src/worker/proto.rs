@@ -8,12 +8,56 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
-/// Protocol version; laptop and worker must match.
-pub const VERSION: u32 = 1;
+/// Protocol version; laptop and worker must match. 2: blobs (`blob_put`, `blob_get`, results
+/// over `BLOB_INLINE_MAX` as `{"$blob": …}`), `GitOp::ChangedFiles`, detached `prepare_worktree`.
+pub const VERSION: u32 = 2;
+/// Op arguments and results above this many bytes of JSON travel as blobs (spec §4).
+pub const BLOB_INLINE_MAX: usize = 1 << 20;
+/// Largest blob either way.
+pub const BLOB_MAX: u64 = 256 << 20;
 /// Bulk data (git tunnel bytes) per chunk, at most.
 pub const CHUNK_MAX: usize = 1 << 20;
 /// Longest incoming line a reader takes: a full chunk in base64 plus its envelope fits.
 pub const LINE_MAX: usize = 4 << 20;
+
+/// A blob: its name on the worker, length and SHA-256. Never a credential: ids are random.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobRef {
+    pub id: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+impl BlobRef {
+    pub fn of(id: &str, bytes: &[u8]) -> BlobRef {
+        BlobRef { id: id.into(), size: bytes.len() as u64, sha256: sha256_hex(bytes) }
+    }
+
+    pub fn check(&self) -> Result<()> {
+        ensure!(crate::worker::ops::valid_id(&self.id), "blob: invalid id {:?}", self.id);
+        ensure!(self.size <= BLOB_MAX, "blob of {} bytes is over the 256 MiB limit", self.size);
+        ensure!(
+            self.sha256.len() == 64 && self.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "blob: sha256 must be 64 lowercase hex digits"
+        );
+        Ok(())
+    }
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn blob_result(r: &BlobRef) -> Value {
+    json!({"$blob": r})
+}
+
+/// The blob a `{"$blob": …}` result stands for; any other value is a plain result.
+pub fn as_blob_result(v: &Value) -> Option<BlobRef> {
+    let o = v.as_object().filter(|o| o.len() == 1)?;
+    serde_json::from_value(o.get("$blob")?.clone()).ok()
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -269,6 +313,20 @@ mod tests {
         assert!(g.accept(2).is_err(), "a gap is a bug, not something to paper over");
         assert!(g.accept(1).unwrap());
         assert_eq!(g.next, 2);
+    }
+
+    #[test]
+    fn blob_refs_check_their_fields() {
+        let r = BlobRef::of("b1", b"hello");
+        assert_eq!(r.sha256, "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
+        r.check().unwrap();
+        assert!(BlobRef { size: BLOB_MAX + 1, ..r.clone() }.check().is_err(), "over 256 MiB");
+        assert!(BlobRef { id: "../x".into(), ..r.clone() }.check().is_err(), "ids are plain names");
+        assert!(BlobRef { sha256: "ABC".into(), ..r.clone() }.check().is_err(), "64 lowercase hex digits");
+        let v = blob_result(&r);
+        assert_eq!(as_blob_result(&v), Some(r));
+        assert_eq!(as_blob_result(&json!({"$blob": 1, "other": 2})), None, "only the exact wrapper is a blob");
+        assert_eq!(VERSION, 2);
     }
 
     #[test]

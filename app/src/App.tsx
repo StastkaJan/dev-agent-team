@@ -11,6 +11,7 @@ import Settings from "./Settings";
 import Credentials from "./Credentials";
 import Chat from "./Chat";
 import Terminals from "./Terminals";
+import { HostSelect } from "./Packages";
 import { ago, Link, ModelUsage, POLL_MS, QuotaUsed } from "./util";
 
 type Tab = "tickets" | "reviews" | "chat" | "inbox" | "workflows" | "usage" | "creds" | "terminals" | "settings";
@@ -170,6 +171,19 @@ export function InboxCard({ item, onDone, onOpen }: { item: InboxItem; onDone: (
     }
   };
 
+  const [moveTo, setMoveTo] = useState("");
+  const move = async () => {
+    setBusy(true);
+    try {
+      await invoke("move_run", { key: item.issue, host: moveTo });
+      onDone();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const b = item.body ?? {};
   return (
     <section className={`card k-${item.kind}`}>
@@ -185,6 +199,9 @@ export function InboxCard({ item, onDone, onOpen }: { item: InboxItem; onDone: (
       {b.plan && <Plan plan={b.plan} />}
       {b.reason && <pre>{b.reason}</pre>}
       {b.url && <p><Link url={b.url} /></p>}
+      {item.kind === "host_wait" && (
+        <p className="muted small">Waiting {Math.round(b.waited_secs / 60)} min for {b.host}; resumes {b.resume_state}.</p>
+      )}
       {b.models && <p className="muted small">Spent so far: <ModelUsage models={b.models} /> <QuotaUsed q={b.quota} /></p>}
 
       {Array.isArray(b.findings) && b.findings.length > 0 && (
@@ -193,7 +210,7 @@ export function InboxCard({ item, onDone, onOpen }: { item: InboxItem; onDone: (
         ))}</ul>
       )}
 
-      {item.kind !== "pr_ready" && item.kind !== "pr_review" && (
+      {item.kind !== "pr_ready" && item.kind !== "pr_review" && item.kind !== "host_wait" && (
         <textarea
           value={text}
           onChange={(e) => setText(e.target.value)}
@@ -222,6 +239,18 @@ export function InboxCard({ item, onDone, onOpen }: { item: InboxItem; onDone: (
             <button disabled={busy} onClick={() => send("stop")}>Stop</button>
           </>
         )}
+        {item.kind === "host_wait" && (
+          <>
+            <button disabled={busy} onClick={() => send("retry")}>Retry</button>
+            <button disabled={busy} onClick={() => send("stop")}>Stop</button>
+            {b.can_move
+              ? <>
+                  <HostSelect capability="ticket" withDefault={false} value={moveTo} onChange={setMoveTo} disabled={busy} />
+                  {moveTo && <button disabled={busy} onClick={move}>Move</button>}
+                </>
+              : <span className="muted">{b.move_blocked}</span>}
+          </>
+        )}
         {item.kind === "pr_ready" && <button disabled={busy} onClick={() => send("seen")}>Dismiss</button>}
         {item.kind === "pr_review" && (
           <>
@@ -230,7 +259,7 @@ export function InboxCard({ item, onDone, onOpen }: { item: InboxItem; onDone: (
             <button className="primary" onClick={() => onOpen(item.issue)}>Open review</button>
           </>
         )}
-        {item.kind !== "pr_ready" && item.kind !== "pr_review" && (
+        {item.kind !== "pr_ready" && item.kind !== "pr_review" && item.kind !== "host_wait" && (
           <button className="primary" disabled={busy || !text.trim()} onClick={() => send(text)}>
             Send
           </button>

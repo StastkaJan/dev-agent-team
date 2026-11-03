@@ -15,6 +15,11 @@ interface Review {
   drafts: any[];
   /// Review track: the PR head this diff is of.
   head?: string | null;
+  /// "worktree": a local issue run; "pr": the full PR diff at the current pass;
+  /// "checkpoint": a worker issue run's last commit fetched back to this machine.
+  scope: "worktree" | "pr" | "checkpoint";
+  since?: string | null;
+  checkpoint?: string | null;
 }
 interface Comment {
   file: string;
@@ -144,7 +149,9 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
         <div className="toolbar">
           <span>
             <code>{review.branch}</code> vs <code>{review.base.slice(0, 8)}</code>
-            {review.incremental && <> (only what came after the last push to the PR)</>} ·{" "}
+            {review.scope === "pr" && <> (the full PR diff at the team's current pass{review.since ? <>; that pass looked only at commits since <code>{review.since.slice(0, 8)}</code></> : null})</>}
+            {review.scope === "checkpoint" && <> (the last checkpoint fetched from the worker, <code>{review.checkpoint?.slice(0, 8)}</code>)</>}
+            {review.scope === "worktree" && review.incremental && <> (only what came after the last push to the PR)</>} ·{" "}
             {files.length} files, +{files.reduce((a, f) => a + f.adds, 0)} −{files.reduce((a, f) => a + f.dels, 0)}
             {review.pr_url && <> · <Link url={review.pr_url} label="PR" /></>}
           </span>

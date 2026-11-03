@@ -5,6 +5,7 @@
   {"name": "plus", "worker": {"ssh": "mrc@desk:+22", "root": "/w"}, "error": null},
   {"name": "slash", "worker": {"ssh": "mrc@desk", "root": "/w/"}, "error": null},
   {"name": "under_score-1", "worker": {"ssh": "mrc_x@desk.lan", "root": "~/a/b.c"}, "error": null},
+  {"name": "local", "worker": {"ssh": "mrc@desk", "root": "~/w"}, "error": "is reserved for this machine"},
   {"name": "a b", "worker": {"ssh": "mrc@desk", "root": "~/w"}, "error": "worker name"},
   {"name": "..", "worker": {"ssh": "mrc@desk", "root": "~/w"}, "error": "worker name"},
   {"name": "a/b", "worker": {"ssh": "mrc@desk", "root": "~/w"}, "error": "worker name"},

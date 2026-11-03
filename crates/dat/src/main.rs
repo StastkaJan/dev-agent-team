@@ -8,6 +8,7 @@ mod config;
 mod db;
 mod executor;
 mod flow;
+mod host;
 mod gates;
 mod git;
 mod mcp;
@@ -15,6 +16,7 @@ mod pool;
 mod profile;
 mod remote_cli;
 mod review;
+mod review_snapshot;
 mod tracker;
 mod vcs;
 mod redact;
@@ -109,6 +111,18 @@ enum Cmd {
     },
     /// Issues and their states.
     Status,
+    /// Where runs can go: this machine and the workers, and which one is the default.
+    Hosts {
+        /// Print JSON: `{"default": {host, reason}, "hosts": [{name, drain, reviews}]}`.
+        #[arg(long)]
+        json: bool,
+        /// The default for this repo (its `run_on`, else the profile's).
+        #[arg(long)]
+        repo: Option<String>,
+        /// Accepted for older apps; reviews go anywhere now.
+        #[arg(long)]
+        review: bool,
+    },
     /// My tickets in the tracker (profile `backlog_jql`), with their team state.
     Tickets {
         #[arg(long)]
@@ -126,7 +140,8 @@ enum Cmd {
         /// Extra guidance passed to every agent of this run.
         #[arg(long)]
         instructions: Option<String>,
-        /// Run on this LAN worker (an entry of `workers:` in config/local/<profile>/profile.yaml).
+        /// Run on this machine (`local`) or a LAN worker (`workers:` in config/local/<profile>/profile.yaml).
+        /// Without it, the repo's or profile's `run_on` applies.
         #[arg(long)]
         on: Option<String>,
     },
@@ -141,9 +156,20 @@ enum Cmd {
         subagents: bool,
         #[arg(long)]
         instructions: Option<String>,
+        /// Run on this machine (`local`) or a LAN worker (`workers:` in config/local/<profile>/profile.yaml).
+        /// Without it, the repo's or profile's `run_on` applies.
+        #[arg(long)]
+        on: Option<String>,
     },
     /// Stop a ticket or PR review run (the runner cancels its current step).
     Stop { key: String },
+    /// Move a run to another machine before it has a worktree.
+    Move {
+        key: String,
+        /// `local` or a LAN worker (`workers:` in config/local/<profile>/profile.yaml).
+        #[arg(long)]
+        on: String,
+    },
     /// Internal Git credential-helper protocol (tokens go directly to Git).
     #[command(hide = true)]
     GitCredential { #[arg(long)] provider: String, #[arg(long)] host: String, action: String },
@@ -184,6 +210,10 @@ enum Cmd {
         /// Extra guidance passed to every agent of this run.
         #[arg(long)]
         instructions: Option<String>,
+        /// Run on this machine (`local`) or a LAN worker (`workers:` in config/local/<profile>/profile.yaml).
+        /// Without it, the repo's or profile's `run_on` applies.
+        #[arg(long)]
+        on: Option<String>,
     },
     /// Stream a chat reply as JSON lines; request JSON on stdin ({provider, model, system, thinking, messages}).
     Chat {
@@ -243,6 +273,10 @@ enum WorkerCmd {
     /// (on the worker, through its owner's shell: `dat worker setup` runs it).
     #[command(hide = true)]
     SetupImage { image: String, digest: String },
+    /// The Docker version and the `dat.setup` label of each of dat's images, as JSON (on the
+    /// worker, through its owner's shell: `dat worker setup` asks before it builds).
+    #[command(hide = true)]
+    SetupLabels,
     /// This laptop's workers (config/local/<profile>/profile.yaml). `--json` includes each
     /// `command:` argv as saved (your own config; the app's form edits it).
     List {
@@ -262,8 +296,15 @@ enum WorkerCmd {
         #[arg(long, default_value_t = 3)]
         jobs: usize,
     },
-    /// Remove a worker (refused while unfinished runs use it).
-    Rm { name: String },
+    /// Remove a worker (refused while unfinished runs use it, or finished reviews still have
+    /// a checkout there to remove).
+    Rm {
+        name: String,
+        /// Forget the worker's pending cleanups (a worker gone for good): their checkouts stay
+        /// on it.
+        #[arg(long)]
+        drop_cleanup: bool,
+    },
     /// Reach a worker, shake hands and run its doctor.
     Check {
         name: String,
@@ -391,7 +432,7 @@ enum McpCmd {
 impl WorkerCmd {
     /// Runs on the worker, with the worker's root: no bundle, no profile, no DB.
     fn on_worker(&self) -> bool {
-        matches!(self, WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::Relay { .. } | WorkerCmd::SetupImage { .. })
+        matches!(self, WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::Relay { .. } | WorkerCmd::SetupImage { .. } | WorkerCmd::SetupLabels)
     }
 }
 
@@ -452,6 +493,10 @@ async fn main() -> Result<()> {
                         _ = gone.notified() => bail!("nobody reads the build output any more: stopped the build of {image}"),
                     }
                 }
+                WorkerCmd::SetupLabels => {
+                    println!("{}", worker::setup::Labels::gather(&root).await.to_json());
+                    Ok(())
+                }
                 _ => unreachable!("dispatched above"),
             };
         }
@@ -502,7 +547,7 @@ async fn main() -> Result<()> {
         Cmd::Worker { action } => match action {
             WorkerCmd::List { json } => worker::cli::list(&root, json)?,
             WorkerCmd::Add { name, ssh, worker_root, jobs } => worker::cli::add(&root, &conn, &name, &ssh, &worker_root, jobs)?,
-            WorkerCmd::Rm { name } => worker::cli::rm(&root, &conn, &name)?,
+            WorkerCmd::Rm { name, drop_cleanup } => worker::cli::rm(&root, &conn, &name, drop_cleanup)?,
             WorkerCmd::Drain { name, undo } => worker::cli::drain(&root, &conn, &name, !undo)?,
             WorkerCmd::Check { name, json } => {
                 if !worker::cli::check(&root, &name, json).await? {
@@ -515,9 +560,10 @@ async fn main() -> Result<()> {
                     std::process::exit(1);
                 }
             }
-            WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::Relay { .. } | WorkerCmd::SetupImage { .. } => unreachable!("dispatched above"),
+            WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::Relay { .. } | WorkerCmd::SetupImage { .. } | WorkerCmd::SetupLabels => unreachable!("dispatched above"),
         },
-        Cmd::Serve { max_jobs, model } => { loop {
+        // Outlives each `App` the loop rebuilds on a settings change.
+        Cmd::Serve { max_jobs, model } => { let shared = flow::ServeShared::default(); loop {
             let profile = profile::load(&root, &profile::active_name(&root))?;
             let automation = profile.features().coding || profile.features().reviews;
             // Fail fast on a Docker without isolated gateways, rather than once per job.
@@ -542,7 +588,7 @@ async fn main() -> Result<()> {
             // ponytail: also closes a concurrent manual `dat run` job's start event; rare, display-only.
             let orphans = db::close_orphan_jobs(&conn)?;
             if orphans > 0 { eprintln!("closed {orphans} interrupted job(s)"); }
-            let app = flow::App {
+            let mut app = flow::App {
                 creds: if automation { config::load_credentials(&root)? } else { vec![] },
                 conn: std::sync::Mutex::new(db::open(&root.join("data/state.db"))?),
                 running: Default::default(),
@@ -551,12 +597,15 @@ async fn main() -> Result<()> {
                 reaping: Default::default(),
                 remotes: Default::default(),
                 settled: Default::default(),
+                cleaning: Default::default(),
+                cleanup_turns: Default::default(),
                 root: root.clone(),
                 profile,
                 agents,
                 model_override: model.clone(),
                 tracker,
             };
+            shared.give(&mut app);
             std::sync::Arc::new(app).serve().await?;
         } },
         Cmd::Tickets { json } => {
@@ -670,22 +719,25 @@ async fn main() -> Result<()> {
             db::request_stop(&conn, &key)?;
             println!("Stop requested for {key}");
         }
+        Cmd::Move { key, on } => {
+            flow::move_run(&root, &profile::active_name(&root), &conn, &key, &on)?;
+            println!("Move of {key} to {on} requested; `dat serve` applies it between steps");
+        }
         Cmd::Start { key, package, subagents, instructions, on } => {
             let selection = packages::select(&root, &package, packages::Capability::Ticket, subagents)?;
             let profile = profile::load(&root, &profile::active_name(&root))?;
             anyhow::ensure!(profile.features().coding, "coding app package is disabled for this profile");
-            if let Some(w) = &on { flow::check_worker(&profile, w)?; }
+            let choice = host::HostChoice::from_on(on.as_deref());
             let tracker = tracker::Tracker::connect(&root, &profile).await?;
             let issue = tracker.get(&key).await?;
             let instructions = instructions.filter(|s| !s.trim().is_empty());
-            match &on {
-                Some(w) => flow::start_on(&root, &profile.name, &conn, &issue, selection, instructions, w)?,
-                None => flow::start_manual(&conn, &issue, selection, instructions, None)?,
-            }
-            let place = on.map(|w| format!(" on {w}")).unwrap_or_default();
-            println!("{key} handed to the team{place}; `dat serve` picks it up within seconds");
+            flow::start_run(&root, &profile.name, &conn, &choice, |c| {
+                flow::enqueue_with_package(c, &issue, "manual", Some(selection), instructions, &choice)?;
+                Ok(issue.key.clone())
+            })?;
+            println!("{key} handed to the team{}; `dat serve` picks it up within seconds", placement(&choice));
         }
-        Cmd::StartChat { summary, package, subagents, instructions } => {
+        Cmd::StartChat { summary, package, subagents, instructions, on } => {
             let selection = packages::select(&root, &package, packages::Capability::Ticket, subagents)?;
             let profile = profile::load(&root, &profile::active_name(&root))?;
             anyhow::ensure!(profile.features().coding, "coding app package is disabled for this profile");
@@ -698,7 +750,12 @@ async fn main() -> Result<()> {
                 labels: vec![], comments: vec![], url: String::new(), status: String::new(), priority: String::new(),
                 priority_rank: None, created: String::new(), updated: String::new(), due: String::new(),
             };
-            flow::enqueue_with_package(&conn, &issue, "chat", Some(selection), instructions.filter(|s| !s.trim().is_empty()))?;
+            let choice = host::HostChoice::from_on(on.as_deref());
+            let instructions = instructions.filter(|s| !s.trim().is_empty());
+            flow::start_run(&root, &profile.name, &conn, &choice, |c| {
+                flow::enqueue_with_package(c, &issue, "chat", Some(selection), instructions, &choice)?;
+                Ok(issue.key.clone())
+            })?;
             println!("{}", issue.key);
         }
         Cmd::ReviewRequests => {
@@ -706,23 +763,46 @@ async fn main() -> Result<()> {
             anyhow::ensure!(profile.features().reviews, "reviews app package is disabled for this profile");
             println!("{}", review::list_requests(&root, &profile, &conn).await);
         }
-        Cmd::Review { repo, id, package, subagents, codex, no_claude, instructions } => {
+        Cmd::Review { repo, id, package, subagents, codex, no_claude, instructions, on } => {
             let selection = packages::select_review(&root, &package, subagents, !no_claude, codex)?;
             let profile = profile::load(&root, &profile::active_name(&root))?;
             anyhow::ensure!(profile.features().reviews, "reviews app package is disabled for this profile");
             let r = profile.repos.get(&repo).with_context(|| format!("repo {repo} not in profile"))?;
             let info = vcs::Vcs::for_repo(&root, r)?.pr_info(r, &repo, id).await?;
-            let key = review::enqueue_review_with_package(&conn, &repo, &info, "manual", Some(selection), instructions.filter(|s| !s.trim().is_empty()))?;
-            println!("{key} handed to the team for review; `dat serve` picks it up within seconds");
+            let choice = host::HostChoice::from_on(on.as_deref());
+            let instructions = instructions.filter(|s| !s.trim().is_empty());
+            let key = flow::start_run(&root, &profile.name, &conn, &choice, |c| {
+                review::enqueue_review_with_package(c, &repo, &info, "manual", Some(selection), instructions, &choice)
+            })?;
+            println!("{key} handed to the team for review{}; `dat serve` picks it up within seconds", placement(&choice));
+        }
+        Cmd::Hosts { json, repo, review: _ } => {
+            let profile = profile::load(&root, &profile::active_name(&root))?;
+            let v = flow::hosts_json(&root, &profile, repo.as_deref());
+            if json {
+                println!("{v}");
+            } else {
+                let default = v["default"]["host"].as_str().unwrap_or_default();
+                for h in v["hosts"].as_array().into_iter().flatten() {
+                    let name = h["name"].as_str().unwrap_or_default();
+                    let default = if name == default { " (default)" } else { "" };
+                    let drain = if h["drain"].as_bool() == Some(true) { " (draining)" } else { "" };
+                    let why = h["unavailable"].as_str().map(|w| format!(" (unavailable: {w})")).unwrap_or_default();
+                    println!("{name}{default}{drain}{why}");
+                }
+            }
         }
         Cmd::Status => {
-            let mut s = conn.prepare("SELECT key, state, repo, updated_at, json_extract(ctx, '$.worker') FROM issues ORDER BY created_at")?;
+            let mut s = conn.prepare("SELECT key, state, repo, updated_at, \
+                COALESCE(json_extract(ctx, '$.worker'), \
+                    CASE WHEN json_type(ctx, '$.host') IS NULL OR json_type(ctx, '$.host') = 'null' THEN '-' ELSE 'local' END) \
+                FROM issues ORDER BY created_at")?;
             let rows = s.query_map([], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, i64>(3)?, r.get::<_, Option<String>>(4)?))
             })?;
             for r in rows {
                 let (key, state, repo, at, worker) = r?;
-                println!("{key:<12} {state:<14} {:<22} {:<12} {}s ago", repo.unwrap_or_default(), worker.unwrap_or_else(|| "local".into()), db::now() - at);
+                println!("{key:<12} {state:<14} {:<22} {:<12} {}s ago", repo.unwrap_or_default(), worker.unwrap_or_else(|| "-".into()), db::now() - at);
             }
         }
         Cmd::Chat { providers } => {
@@ -983,9 +1063,38 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// What `--on` did, for the line printed after a start.
+fn placement(choice: &host::HostChoice) -> String {
+    match choice {
+        host::HostChoice::Default => String::new(),
+        host::HostChoice::Explicit(host::Host::Local) => " on this machine".into(),
+        host::HostChoice::Explicit(host::Host::Worker(w)) => format!(" on {w}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_start_takes_on() {
+        for argv in [
+            &["dat", "start", "T-1", "--on", "desk"][..],
+            &["dat", "start-chat", "--summary", "s", "--on", "local"],
+            &["dat", "review", "calc", "7", "--on", "desk"],
+        ] {
+            Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+        }
+        let cli = Cli::try_parse_from(["dat", "hosts", "--json", "--repo", "calc", "--review"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Hosts { json: true, repo: Some(ref r), review: true } if r == "calc"));
+    }
+
+    #[test]
+    fn move_takes_a_key_and_a_host() {
+        let cli = Cli::try_parse_from(["dat", "move", "T-1", "--on", "local"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Move { ref key, ref on } if key == "T-1" && on == "local"));
+        assert!(Cli::try_parse_from(["dat", "move", "T-1"]).is_err(), "--on is required");
+    }
 
     #[test]
     fn mcp_login_origins_only_flag() {

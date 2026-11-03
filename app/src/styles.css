@@ -48,7 +48,7 @@ th { color: var(--muted); font-weight: 500; }
 .state { font-size: 12px; padding: 1px 8px; border-radius: 10px; background: var(--bg); border: 1px solid var(--line); }
 .s-done, .s-available { color: #16a34a; }
 .s-escalated, .s-exhausted, .s-invalid { color: var(--warn); }
-.s-needs_info, .s-plan_review, .s-local_review, .s-saturating, .s-waiting_quota { color: #ca8a04; }
+.s-needs_info, .s-plan_review, .s-local_review, .s-saturating, .s-waiting_quota, .s-waiting_host { color: #ca8a04; }
 .meter-row { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
 .meter { position: relative; display: inline-block; width: 140px; height: 10px; background: var(--bg); border: 1px solid var(--line); border-radius: 5px; overflow: hidden; }
 .meter span { position: absolute; inset: 0 auto 0 0; background: var(--accent); }

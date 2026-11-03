@@ -78,6 +78,11 @@ fn instructions_arg(instructions: Option<String>) -> Option<String> {
     instructions.filter(|t| !t.trim().is_empty()).map(|t| format!("--instructions={t}"))
 }
 
+/// `--on=<host>`, unless the choice is blank (Default).
+fn on_arg(host: Option<String>) -> Option<String> {
+    host.as_deref().map(str::trim).filter(|h| !h.is_empty()).map(|h| format!("--on={h}"))
+}
+
 /// How much of a chat's stderr is kept for its error.
 const STDERR_TAIL: usize = 8 << 10;
 
@@ -207,12 +212,13 @@ impl Host {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn start_review(&self, repo: String, id: u64, package: Option<String>, subagents: Option<bool>, claude: Option<bool>, codex: Option<bool>, instructions: Option<String>) -> Result<(), String> {
+    pub async fn start_review(&self, repo: String, id: u64, package: Option<String>, subagents: Option<bool>, claude: Option<bool>, codex: Option<bool>, instructions: Option<String>, host: Option<String>) -> Result<(), String> {
         let mut args = vec!["review".into(), package_arg(package)];
         if subagents == Some(true) { args.push("--subagents".into()); }
         if codex == Some(true) { args.push("--codex".into()); }
         if claude == Some(false) { args.push("--no-claude".into()); }
         args.extend(instructions_arg(instructions));
+        args.extend(on_arg(host));
         args.extend(["--".into(), repo, id.to_string()]);
         self.dat(args).await.map(|_| ())
     }
@@ -222,19 +228,37 @@ impl Host {
         Ok(())
     }
 
-    pub async fn start_ticket(&self, key: String, package: Option<String>, subagents: Option<bool>, instructions: Option<String>) -> Result<(), String> {
+    pub async fn start_ticket(&self, key: String, package: Option<String>, subagents: Option<bool>, instructions: Option<String>, host: Option<String>) -> Result<(), String> {
         let mut args = vec!["start".into(), package_arg(package)];
         if subagents == Some(true) { args.push("--subagents".into()); }
         args.extend(instructions_arg(instructions));
+        args.extend(on_arg(host));
         args.extend(["--".into(), key]);
         self.dat(args).await.map(|_| ())
     }
 
-    pub async fn start_chat(&self, summary: String, conversation: String, package: Option<String>, subagents: Option<bool>, instructions: Option<String>) -> Result<String, String> {
+    pub async fn start_chat(&self, summary: String, conversation: String, package: Option<String>, subagents: Option<bool>, instructions: Option<String>, host: Option<String>) -> Result<String, String> {
         let mut args = vec!["start-chat".into(), format!("--summary={summary}"), package_arg(package)];
         if subagents == Some(true) { args.push("--subagents".into()); }
         args.extend(instructions_arg(instructions));
+        args.extend(on_arg(host));
         self.dat_input(args, Some(conversation)).await.map(|key| key.trim().to_string())
+    }
+
+    /// The machines a run can go to (`dat hosts --json`); `repo` and `review` narrow the answer.
+    pub async fn hosts(&self, repo: Option<String>, review: Option<bool>) -> Result<Value, String> {
+        let mut args = vec!["hosts".into(), "--json".into()];
+        if review == Some(true) { args.push("--review".into()); }
+        if let Some(r) = repo.as_deref().map(str::trim).filter(|r| !r.is_empty()) { args.push(format!("--repo={r}")); }
+        self.dat_json(args).await
+    }
+
+    /// Moves a run that has no work yet to another machine.
+    pub async fn move_run(&self, key: String, host: String) -> Result<(), String> {
+        let on = on_arg(Some(host)).ok_or("Choose the machine to move the run to")?;
+        let mut args = vec!["move".into(), on];
+        args.extend(["--".into(), key]);
+        self.dat(args).await.map(|_| ())
     }
 
     pub async fn chat_providers(&self) -> Result<Value, String> {
@@ -406,18 +430,37 @@ mod tests {
         let t = TestHost::new();
         t.fake_dat_recording("");
         // Blank instructions are dropped.
-        t.host.start_ticket("T-1".into(), None, Some(true), Some("  ".into())).await.unwrap();
+        t.host.start_ticket("T-1".into(), None, Some(true), Some("  ".into()), Some(" ".into())).await.unwrap();
         assert_eq!(t.argv(), ["start", "--package=team", "--subagents", "--", "T-1"]);
-        t.host.start_ticket("T-1".into(), Some("qa".into()), Some(true), Some("be brief\nplease".into())).await.unwrap();
+        t.host.start_ticket("T-1".into(), Some("qa".into()), Some(true), Some("be brief\nplease".into()), None).await.unwrap();
         assert_eq!(t.argv(), ["start", "--package=qa", "--subagents", "--instructions=be brief\nplease", "--", "T-1"]);
-        t.host.start_review("app".into(), 7, None, None, Some(false), Some(true), Some("look at x y".into())).await.unwrap();
+        t.host.start_review("app".into(), 7, None, None, Some(false), Some(true), Some("look at x y".into()), None).await.unwrap();
         assert_eq!(t.argv(), ["review", "--package=team", "--codex", "--no-claude", "--instructions=look at x y", "--", "app", "7"]);
         t.host.stop_action("T-1".into()).await.unwrap();
         assert_eq!(t.argv(), ["stop", "--", "T-1"]);
         t.host.ticket("T-1".into()).await.unwrap_err();
         assert_eq!(t.argv(), ["ticket", "--", "T-1"]);
-        t.host.start_chat("- fix it".into(), "conv".into(), None, None, Some("-v".into())).await.unwrap();
+        t.host.start_chat("- fix it".into(), "conv".into(), None, None, Some("-v".into()), None).await.unwrap();
         assert_eq!(t.argv(), ["start-chat", "--summary=- fix it", "--package=team", "--instructions=-v"]);
+        t.host.start_ticket("T-1".into(), None, None, None, Some("desk".into())).await.unwrap();
+        assert_eq!(t.argv(), ["start", "--package=team", "--on=desk", "--", "T-1"]);
+        t.host.start_review("app".into(), 7, None, None, None, None, None, Some("local".into())).await.unwrap();
+        assert_eq!(t.argv(), ["review", "--package=team", "--on=local", "--", "app", "7"]);
+        t.host.start_chat("s".into(), "conv".into(), None, None, Some("-v".into()), Some("desk".into())).await.unwrap();
+        assert_eq!(t.argv(), ["start-chat", "--summary=s", "--package=team", "--instructions=-v", "--on=desk"]);
+        t.host.hosts(Some("calc".into()), Some(true)).await.unwrap_err(); // the fake prints nothing
+        assert_eq!(t.argv(), ["hosts", "--json", "--review", "--repo=calc"]);
+        t.host.move_run("--help".into(), "local".into()).await.unwrap();
+        assert_eq!(t.argv(), ["move", "--on=local", "--", "--help"]);
+        // Blank values are no choice: no `--repo=`, a trimmed `--on`, no move to nowhere.
+        t.host.hosts(Some(" ".into()), None).await.unwrap_err();
+        assert_eq!(t.argv(), ["hosts", "--json"]);
+        t.host.start_ticket("T-1".into(), None, None, None, Some(" desk ".into())).await.unwrap();
+        assert_eq!(t.argv(), ["start", "--package=team", "--on=desk", "--", "T-1"]);
+        t.host.move_run("T-1".into(), "local".into()).await.unwrap();
+        let e = t.host.move_run("T-2".into(), " ".into()).await.unwrap_err();
+        assert!(e.contains("machine"), "{e}");
+        assert_eq!(t.argv(), ["move", "--on=local", "--", "T-1"], "a blank move never runs dat");
     }
 
     #[tokio::test]
@@ -448,9 +491,9 @@ mod tests {
     async fn option_like_values_stay_data() {
         let t = TestHost::new();
         t.fake_dat_recording("");
-        t.host.start_ticket("--help".into(), Some("--help".into()), None, Some("--help".into())).await.unwrap();
-        assert_eq!(t.argv(), ["start", "--package=--help", "--instructions=--help", "--", "--help"]);
-        t.host.start_review("--help".into(), 7, None, None, None, None, Some("- a\n-b".into())).await.unwrap();
+        t.host.start_ticket("--help".into(), Some("--help".into()), None, Some("--help".into()), Some("--help".into())).await.unwrap();
+        assert_eq!(t.argv(), ["start", "--package=--help", "--instructions=--help", "--on=--help", "--", "--help"]);
+        t.host.start_review("--help".into(), 7, None, None, None, None, Some("- a\n-b".into()), None).await.unwrap();
         assert_eq!(t.argv(), ["review", "--package=team", "--instructions=- a\n-b", "--", "--help", "7"]);
         t.host.stop_action("--help".into()).await.unwrap();
         assert_eq!(t.argv(), ["stop", "--", "--help"]);

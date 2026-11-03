@@ -1,8 +1,9 @@
 //! `dat worker setup <name>` (spec §9), run on the laptop. It checks the worker over its shell,
-//! copies this dat there when the versions differ (same arch only), starts the daemon, and
-//! builds dat's images there: each context goes over the owner's shell to `dat worker
+//! copies this dat there when the versions differ (same arch only), builds dat's images there,
+//! and only then (re)starts the daemon: each context goes over the owner's shell to `dat worker
 //! setup-image`, never over the RPC, whose laptops may build no image the worker host runs
-//! (§11a). It never runs `sudo`; it prints the fixes that need it.
+//! (§11a). An image that fails to build leaves the old daemon running. It never runs `sudo`;
+//! it prints the fixes that need it.
 
 use super::client::{transport_secrets, Group, ToolConn};
 use super::status::{WorkerStatus, SETUP_IMAGES};
@@ -65,7 +66,10 @@ pub fn context_for(root: &Path, image: &str, proxy_bin: &Path) -> Result<Context
     let tar = match image {
         "dat/box" => ustar(&[("Dockerfile", 0o644, &read("images/box/Dockerfile")?)]),
         "dat/egress" => ustar(&[("Dockerfile", 0o644, &read("images/egress/Dockerfile")?)]),
-        "dat/agent-base" => ustar(&[("Dockerfile", 0o644, &read("images/agent-base/Dockerfile")?)]),
+        "dat/agent-base" => ustar(&[
+            ("Dockerfile", 0o644, &read("images/agent-base/Dockerfile")?),
+            ("dat-box", 0o755, &read("images/agent-base/dat-box")?),
+        ]),
         "dat/agent-playwright" => ustar(&[("Dockerfile", 0o644, &read("images/agent-playwright/Dockerfile")?)]),
         "dat/proxy" => {
             let bin = std::fs::read(proxy_bin).with_context(|| proxy_bin.display().to_string())?;
@@ -110,6 +114,33 @@ pub struct Opts {
     pub restart: bool,
     pub systemd: bool,
     pub images: ImageMode,
+}
+
+/// What `dat worker setup-labels` reports on the worker: Docker's version and the `dat.setup`
+/// label of each of dat's images present ("" for none), as the daemon's status reports them.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Labels {
+    pub docker: Option<String>,
+    pub images: std::collections::BTreeMap<String, String>,
+}
+
+impl Labels {
+    /// On the worker, with `docker` from PATH (as `setup-image` builds with it).
+    pub async fn gather(root: &Path) -> Labels {
+        let f = super::status::gather(Some("docker"), root).await;
+        Labels { docker: f.docker, images: f.setup_labels }
+    }
+
+    pub fn to_json(&self) -> Value {
+        serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+}
+
+/// The script that runs `dat worker setup-labels` on the worker. `root` goes in unquoted, as
+/// in the probe; `dat` is quoted (`shell_path`).
+pub fn labels_script(dat: &str, root: &str) -> String {
+    format!("{} --root {root} worker setup-labels", shell_path(dat))
 }
 
 /// What the probe script learned about the worker.
@@ -310,6 +341,89 @@ fn unit_word(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+'))
 }
 
+/// Step 3 of `run`: each of dat's images that is missing or not built from this laptop's
+/// context is built (or, with `--images check`, reported). The labels come from the worker's
+/// shell (`setup-labels`), not from its daemon, which may be about to restart. False when an
+/// image that runs are judged by (`stale::expected`) couldn't be checked or built: the daemon
+/// then stays as it is. One this laptop has no context for fails its step but doesn't count.
+async fn images(s: &mut Steps<'_>, root: &Path, w: &Worker, name: &str, dat: &str, probe: &Probe, opts: &Opts) -> bool {
+    let judged = super::stale::expected(root, name);
+    let labels = sh(w, &labels_script(dat, &w.root), None, SHELL_TIMEOUT).await
+        .and_then(|o| serde_json::from_str::<Labels>(o.trim()).context("an answer setup can't read"));
+    let labels = match labels {
+        Ok(l) => l,
+        Err(e) => {
+            s.fail("images", &format!("couldn't read the worker's images: {e:#}"));
+            return judged.is_empty();
+        }
+    };
+    if !labels.docker.as_deref().is_some_and(crate::runner::docker_supported) {
+        s.fail("images", "skipped: Docker isn't usable on the worker (see below)");
+        return judged.is_empty();
+    }
+    let mut ok = true;
+    for image in SETUP_IMAGES {
+        let step = format!("image {image}");
+        let ctx = if *image == "dat/proxy" && probe.arch != std::env::consts::ARCH {
+            Err(anyhow!("this laptop's dat-proxy is {}, the worker is {}: build dat/proxy there from a dat checkout \
+                (`docker build -f images/proxy/Dockerfile -t dat/proxy .`)", std::env::consts::ARCH, probe.arch))
+        } else {
+            proxy_binary(root).or_else(|e| if *image == "dat/proxy" { Err(e) } else { Ok(PathBuf::new()) })
+                .and_then(|bin| context_for(root, image, &bin))
+        };
+        let ctx = match ctx {
+            Ok(c) => c,
+            Err(e) => {
+                s.fail(&step, &format!("{e:#}"));
+                ok &= !judged.contains_key(*image);
+                continue;
+            }
+        };
+        // Serve judges dat/proxy by the digest setup last built from (`stale::proxy_digest`).
+        let digest = ctx.digest.clone();
+        let done = |s: &mut Steps<'_>, detail: &str| {
+            if *image == "dat/proxy" {
+                super::stale::record_proxy_digest(root, name, &digest);
+            }
+            s.ok(&step, detail);
+        };
+        let label = labels.images.get(*image);
+        if label.is_some_and(|l| *l == ctx.digest) {
+            done(s, "up to date");
+            continue;
+        }
+        let what = if label.is_some() { "out of date" } else { "missing" };
+        if opts.images == ImageMode::Check {
+            s.warn(&step, &format!("{what}: `dat worker setup {name} --images build` builds it"));
+            continue;
+        }
+        s.run(&step, &format!("{what}: building on the worker ({} KiB context)", ctx.tar.len() >> 10));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let build = async move {
+            let log = |l: &str| {
+                let _ = tx.send(l.to_string());
+            };
+            build_on(w, &ctx, &log).await
+            // `tx` goes here, which ends the forwarding below.
+        };
+        let emit = &mut s.emit;
+        let forward = async {
+            while let Some(l) = rx.recv().await {
+                emit(json!({"log": l}));
+            }
+        };
+        let (built, ()) = tokio::join!(build, forward);
+        match built {
+            Ok(()) => done(s, "built"),
+            Err(e) => {
+                s.fail(&step, &format!("{e:#}"));
+                ok &= !judged.contains_key(*image);
+            }
+        }
+    }
+    ok
+}
+
 /// `dat worker setup <name>`, each step to `emit` as `{"step", "state", "detail"}` and build
 /// output as `{"log"}`; true when no step failed.
 pub async fn run(root: &Path, p: &Profile, name: &str, opts: &Opts, emit: &mut dyn FnMut(Value)) -> Result<bool> {
@@ -377,8 +491,13 @@ pub async fn run(root: &Path, p: &Profile, name: &str, opts: &Opts, emit: &mut d
             s.ok("dat", &format!("dat {here} copied to {dest}"));
         }
     }
-    // 3. The daemon runs the worker's dat: one that runs another (dat was just copied, or a
-    // package upgraded it underneath) or can't answer status (an older dat) is restarted.
+    // 3. dat's images, built on the worker from this laptop's contexts, piped over the
+    // owner's shell (`build_on`), never over the RPC (§11a). They come before the daemon
+    // restarts: a run must never start on the new daemon while its images are still old.
+    let images_ok = images(&mut s, root, w, name, &dat, &probe, opts).await;
+    // 4. The daemon runs the worker's dat: one that runs another (dat was just copied, or a
+    // package upgrade replaced it underneath) or can't answer status (an older dat) is
+    // restarted, but only once every image built.
     if probe.socket {
         let asked = if opts.restart { None } else {
             let a = tokio::time::timeout(Duration::from_secs(30), async {
@@ -393,6 +512,9 @@ pub async fn run(root: &Path, p: &Profile, name: &str, opts: &Opts, emit: &mut d
         match daemon_plan(name, here, copied, asked.as_ref()) {
             DaemonPlan::Keep => {}
             DaemonPlan::Warn(why) => s.warn("daemon", &why),
+            DaemonPlan::Stop if !images_ok => s.warn("daemon", &format!("kept the old daemon running: an image above didn't build, \
+                and a new daemon would run jobs in old images; fix that, then `dat worker setup {name}{}` again",
+                if opts.restart { " --restart" } else { "" })),
             DaemonPlan::Stop => match sh(w, &stop_daemon_script(&w.root), None, SHELL_TIMEOUT).await {
                 Ok(_) => s.ok("daemon", "stopped the old daemon"),
                 Err(e) => s.warn("daemon", &format!("couldn't stop the old daemon: {e:#}")),
@@ -412,7 +534,7 @@ pub async fn run(root: &Path, p: &Profile, name: &str, opts: &Opts, emit: &mut d
         Ok(Ok(c)) => c,
     };
     s.ok("daemon", &format!("running; {} ms round trip", conn.rtt.as_millis()));
-    // 4. The worker's own checks (images come next).
+    // 5. The worker's own checks (its images were reported above).
     let (args, own) = super::status::laptop_needs(root, p);
     let cap = match tokio::time::timeout(CONNECT_TIMEOUT, conn.status(&args)).await {
         Ok(Ok(c)) => c,
@@ -427,59 +549,6 @@ pub async fn run(root: &Path, p: &Profile, name: &str, opts: &Opts, emit: &mut d
     };
     for c in cap.checks.iter().filter(|c| !c.name.starts_with("Image ")) {
         s.put(&c.name, if !c.ok { "fail" } else if c.warn { "warn" } else { "ok" }, &c.detail);
-    }
-    // 5. dat's images, built on the worker from this laptop's contexts, piped over the
-    // owner's shell (`build_on`), never over the RPC (§11a).
-    if !cap.docker.as_deref().is_some_and(crate::runner::docker_supported) {
-        s.fail("images", "skipped: Docker isn't usable on the worker (see above)");
-    } else {
-        for image in SETUP_IMAGES {
-            let step = format!("image {image}");
-            let ctx = if *image == "dat/proxy" && probe.arch != std::env::consts::ARCH {
-                Err(anyhow!("this laptop's dat-proxy is {}, the worker is {}: build dat/proxy there from a dat checkout \
-                    (`docker build -f images/proxy/Dockerfile -t dat/proxy .`)", std::env::consts::ARCH, probe.arch))
-            } else {
-                proxy_binary(root).or_else(|e| if *image == "dat/proxy" { Err(e) } else { Ok(PathBuf::new()) })
-                    .and_then(|bin| context_for(root, image, &bin))
-            };
-            let ctx = match ctx {
-                Ok(c) => c,
-                Err(e) => {
-                    s.fail(&step, &format!("{e:#}"));
-                    continue;
-                }
-            };
-            let label = cap.images.get(*image);
-            if label.is_some_and(|l| *l == ctx.digest) {
-                s.ok(&step, "up to date");
-                continue;
-            }
-            let what = if label.is_some() { "out of date" } else { "missing" };
-            if opts.images == ImageMode::Check {
-                s.warn(&step, &format!("{what}: `dat worker setup {name} --images build` builds it"));
-                continue;
-            }
-            s.run(&step, &format!("{what}: building on the worker ({} KiB context)", ctx.tar.len() >> 10));
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-            let build = async move {
-                let log = |l: &str| {
-                    let _ = tx.send(l.to_string());
-                };
-                build_on(w, &ctx, &log).await
-                // `tx` goes here, which ends the forwarding below.
-            };
-            let emit = &mut s.emit;
-            let forward = async {
-                while let Some(l) = rx.recv().await {
-                    emit(json!({"log": l}));
-                }
-            };
-            let (built, ()) = tokio::join!(build, forward);
-            match built {
-                Ok(()) => s.ok(&step, "built"),
-                Err(e) => s.fail(&step, &format!("{e:#}")),
-            }
-        }
     }
     // 6. A systemd user unit, if asked for.
     if opts.systemd {
@@ -503,8 +572,9 @@ pub async fn run(root: &Path, p: &Profile, name: &str, opts: &Opts, emit: &mut d
         _ => cap,
     };
     cap.repos.extend(own);
-    let st = WorkerStatus { name: name.into(), drain: w.drain, jobs: w.jobs, reachable: true,
-        rtt_ms: Some(conn.rtt.as_millis() as u64), error: None, capacity: Some(cap) };
+    let mut st = WorkerStatus { name: name.into(), drain: w.drain, jobs: w.jobs, reachable: true,
+        rtt_ms: Some(conn.rtt.as_millis() as u64), error: None, capacity: Some(cap), stale_images: vec![] };
+    st.judge_images(root);
     let state = if s.ok { "ok" } else { "warn" };
     s.put("status", state, &super::status::summary(&st));
     Ok(s.ok)
@@ -645,6 +715,47 @@ mod tests {
         assert!(list.contains("-rw-r--r--") && list.contains("Dockerfile") && list.contains("-rwxr-xr-x") && list.contains("dat-proxy"), "{list}");
         let x = std::process::Command::new("tar").arg("-xOf").arg(&tar).arg("Dockerfile").output().unwrap();
         assert_eq!(x.stdout, b"FROM x\n");
+    }
+
+    #[test]
+    fn every_copy_source_of_a_setup_dockerfile_is_in_its_context() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let bin = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(bin.path(), b"proxy").unwrap();
+        for image in crate::worker::status::SETUP_IMAGES {
+            let tar = context_for(&root, image, bin.path()).unwrap().tar;
+            let (mut names, mut off) = (Vec::new(), 0);
+            while off + 512 <= tar.len() && tar[off] != 0 {
+                let h = &tar[off..off + 512];
+                names.push(String::from_utf8_lossy(&h[..100]).trim_end_matches('\0').to_string());
+                let size = usize::from_str_radix(String::from_utf8_lossy(&h[124..135]).trim(), 8).unwrap();
+                off += 512 + size.div_ceil(512) * 512;
+            }
+            let dockerfile = {
+                let out = tempfile::tempdir().unwrap();
+                let f = out.path().join("c.tar");
+                std::fs::write(&f, &tar).unwrap();
+                let x = std::process::Command::new("tar").arg("-xOf").arg(&f).arg("Dockerfile").output().unwrap();
+                String::from_utf8(x.stdout).unwrap()
+            };
+            for line in dockerfile.lines().map(str::trim) {
+                let mut words = line.split_whitespace();
+                if !matches!(words.next().map(str::to_ascii_uppercase).as_deref(), Some("COPY" | "ADD")) {
+                    continue;
+                }
+                let args: Vec<&str> = words.collect();
+                if args.iter().any(|a| a.starts_with("--from=")) {
+                    continue;
+                }
+                let paths: Vec<&str> = args.into_iter().filter(|a| !a.starts_with("--")).collect();
+                let (_dest, sources) = paths.split_last().unwrap();
+                for src in sources {
+                    let src = src.trim_start_matches("./");
+                    let present = src == "." || names.iter().any(|n| n == src || n.starts_with(&format!("{src}/")));
+                    assert!(present, "{image}: Dockerfile copies {src}, the context has only {names:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -863,6 +974,7 @@ mod tests {
             .env("HOME", "/h").output().unwrap();
         assert_eq!(out.stdout, b"/h/a b/it's");
         assert!(probe_script("~/bin/dat", "~/w").contains("command -v ~/'bin/dat'"));
+        assert_eq!(labels_script("~/bin/dat", "~/w"), "~/'bin/dat' --root ~/w worker setup-labels");
     }
 
     #[test]

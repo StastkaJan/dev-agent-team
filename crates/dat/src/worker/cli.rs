@@ -63,10 +63,18 @@ pub fn list(root: &Path, json: bool) -> Result<()> {
 
 /// Read, change, save: the profile and revision read here guard the save like the app's form.
 fn edit(root: &Path, conn: &Connection, change: impl FnOnce(&mut Vec<WorkerRow>) -> Result<String>) -> Result<()> {
+    edit_with(root, conn, vec![], change)
+}
+
+fn edit_with(root: &Path, conn: &Connection, drop_cleanup: Vec<String>, change: impl FnOnce(&mut Vec<WorkerRow>) -> Result<String>) -> Result<()> {
     let v = settings::workers_read(root)?;
     let mut rows = rows(&v)?;
     let done = change(&mut rows)?;
-    settings::workers_save(root, conn, json!({"profile": v["profile"], "revision": v["revision"], "workers": rows}))?;
+    let mut save = json!({"profile": v["profile"], "revision": v["revision"], "workers": rows});
+    if !drop_cleanup.is_empty() {
+        save["drop_cleanup"] = json!(drop_cleanup);
+    }
+    settings::workers_save(root, conn, save)?;
     println!("{done}");
     Ok(())
 }
@@ -79,9 +87,10 @@ pub fn add(root: &Path, conn: &Connection, name: &str, ssh: &str, worker_root: &
     })
 }
 
-/// `workers_save` refuses it while unfinished runs are pinned to the worker.
-pub fn rm(root: &Path, conn: &Connection, name: &str) -> Result<()> {
-    edit(root, conn, |rows| {
+/// `workers_save` refuses it while unfinished runs are pinned to the worker, or while finished
+/// reviews' cleanups wait for it, unless `drop_cleanup` forgets those.
+pub fn rm(root: &Path, conn: &Connection, name: &str, drop_cleanup: bool) -> Result<()> {
+    edit_with(root, conn, if drop_cleanup { vec![name.to_string()] } else { vec![] }, |rows| {
         let i = rows.iter().position(|r| r.name == name).with_context(|| format!("no worker {name}"))?;
         rows.remove(i);
         Ok(format!("removed worker {name}"))
@@ -128,6 +137,7 @@ pub async fn check_rows(root: &Path, p: &Profile, name: &str, w: &Worker, limit:
         Err(_) => rows.push(Check::fail("Status", format!("no answer within {} s", limit.as_secs()))),
         Ok(Err(e)) => rows.push(Check::fail("Status", connection_fix(name, w, &format!("{e:#}")))),
         Ok(Ok(mut cap)) => {
+            super::stale::judge(root, name, &mut cap);
             let here = super::version();
             rows.push(if cap.version == here { Check::ok("dat", format!("{} (protocol {})", cap.version, cap.protocol)) }
                 else { Check::warn("dat", format!("{} on the worker, {here} here: `dat worker setup {name}` updates it and restarts an idle daemon \

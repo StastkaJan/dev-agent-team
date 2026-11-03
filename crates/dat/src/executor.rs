@@ -39,6 +39,9 @@ pub struct JobSpec {
     pub prompt: String,
     pub schema: String,
     pub input: serde_json::Value,
+    /// Worker runs: the input, uploaded first because it's over `BLOB_INLINE_MAX`; `input` is null.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_blob: Option<crate::worker::proto::BlobRef>,
     /// The run's worktree on the executing machine.
     pub worktree: Option<PathBuf>,
     pub token: (String, String),
@@ -110,6 +113,8 @@ pub enum GitOp {
     SnapshotTree,
     /// `git::put_back`: how many, as text (never the names: op results are stored).
     PutBack { base: String, paths: Vec<String> },
+    /// `git::changed_files`: the names in `base...HEAD`.
+    ChangedFiles { base: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -117,6 +122,7 @@ pub enum GitOp {
 pub enum GitOut {
     Text(String),
     Commit(Option<String>),
+    Files(Vec<String>),
     Done,
 }
 
@@ -146,6 +152,10 @@ pub struct WorktreeSpec {
     pub start: String,
     #[serde(skip)]
     pub source: Option<PathBuf>,
+    /// A PR review's checkout: `start` is a commit this machine has, `branch` is empty, and the
+    /// worktree is detached there (spec §5.2). Nothing is fetched.
+    #[serde(default)]
+    pub detached: bool,
 }
 
 /// Laptop → worker code sync (spec §5): the commits a worker needs, at history `depth`.
@@ -227,6 +237,13 @@ impl<'e> dyn Executor + 'e {
 
     pub async fn diff(&self, wt: &Path, base: &str, stat: bool) -> Result<String> {
         self.git(wt, GitOp::Diff { base: base.into(), stat }).await?.text()
+    }
+
+    pub async fn changed_files(&self, wt: &Path, base: &str) -> Result<Vec<String>> {
+        match self.git(wt, GitOp::ChangedFiles { base: base.into() }).await? {
+            GitOut::Files(f) => Ok(f),
+            other => bail!("git changed_files: unexpected {other:?}"),
+        }
     }
 
     pub async fn commit_all(&self, wt: &Path, message: &str) -> Result<Option<String>> {
@@ -357,6 +374,7 @@ fn git_op(wt: &Path, op: GitOp) -> Result<GitOut> {
         GitOp::Rebase { from, onto } => GitOut::Text(git::rebase(wt, &from, &onto)?.join("\n")),
         GitOp::SnapshotTree => GitOut::Text(git::snapshot_tree(wt)?),
         GitOp::PutBack { base, paths } => GitOut::Text(git::put_back(wt, &base, &paths)?.to_string()),
+        GitOp::ChangedFiles { base } => GitOut::Files(git::changed_files(wt, &base)?),
     })
 }
 
@@ -491,7 +509,11 @@ impl Executor for LocalExecutor {
                 }
             };
             let wt = self.worktree(&spec.key);
-            git::prepare(&source, &wt, &spec.branch, &spec.start)?;
+            if spec.detached {
+                git::prepare_detached(&source, &wt, &spec.start)?;
+            } else {
+                git::prepare(&source, &wt, &spec.branch, &spec.start)?;
+            }
             Ok(wt)
         })
     }
@@ -589,13 +611,37 @@ mod tests {
     #[test]
     fn git_ops_round_trip_as_json() {
         for op in [GitOp::Head, GitOp::Diff { base: "b".into(), stat: true },
-            GitOp::CommitAll { message: "m".into() }, GitOp::ResetTo { sha: "s".into() }, GitOp::Squash { base: "b".into(), message: "m".into() }] {
+            GitOp::CommitAll { message: "m".into() }, GitOp::ResetTo { sha: "s".into() }, GitOp::Squash { base: "b".into(), message: "m".into() },
+            GitOp::ChangedFiles { base: "b".into() }] {
             let back: GitOp = serde_json::from_value(serde_json::to_value(&op).unwrap()).unwrap();
             assert_eq!(back, op);
         }
-        let spec = WorktreeSpec { key: "K".into(), repo_name: "r".into(), branch: "b".into(), start: "s".into(), source: Some("/laptop/src".into()) };
+        let spec = WorktreeSpec { key: "K".into(), repo_name: "r".into(), branch: "b".into(), start: "s".into(), source: Some("/laptop/src".into()), detached: false };
         let sent = serde_json::to_value(&spec).unwrap();
         assert!(sent.get("source").is_none(), "the laptop's paths stay on the laptop: {sent}");
+        let old: WorktreeSpec = serde_json::from_value(serde_json::json!({"key": "K", "repo_name": "r", "branch": "b", "start": "s"})).unwrap();
+        assert!(!old.detached, "a spec without `detached` is a branch checkout");
+    }
+
+    #[tokio::test]
+    async fn local_executor_prepares_a_detached_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        git(&src, &["init", "-q", "-b", "master"]);
+        git(&src, &["config", "user.email", "t@example.invalid"]);
+        git(&src, &["config", "user.name", "t"]);
+        std::fs::write(src.join("a.txt"), "1").unwrap();
+        git(&src, &["add", "."]);
+        git(&src, &["commit", "-qm", "init"]);
+        let sha = git(&src, &["rev-parse", "HEAD"]);
+        let exec: Arc<dyn Executor> = Arc::new(LocalExecutor::new(tmp.path(), Default::default()));
+        let spec = WorktreeSpec { key: "calc-pr1".into(), repo_name: "r".into(), branch: String::new(), start: sha.clone(), source: Some(src.clone()), detached: true };
+        let wt = exec.prepare_worktree(&spec).await.unwrap();
+        assert_eq!(exec.head(&wt).await.unwrap(), sha);
+        assert_eq!(git(&wt, &["branch", "--show-current"]), "", "detached");
+        let by_name = WorktreeSpec { key: "calc-pr2".into(), start: "master".into(), ..spec };
+        assert!(exec.prepare_worktree(&by_name).await.is_err(), "a detached checkout takes a commit id");
     }
 
     #[tokio::test]
@@ -612,7 +658,7 @@ mod tests {
 
         let exec: Arc<dyn Executor> = Arc::new(LocalExecutor::new(tmp.path(), Default::default()));
         assert_eq!(exec.worker(), None);
-        let spec = WorktreeSpec { key: "K-1".into(), repo_name: "r".into(), branch: "dat-K-1".into(), start: "master".into(), source: Some(src.clone()) };
+        let spec = WorktreeSpec { key: "K-1".into(), repo_name: "r".into(), branch: "dat-K-1".into(), start: "master".into(), source: Some(src.clone()), detached: false };
         let wt = exec.prepare_worktree(&spec).await.unwrap();
         assert_eq!(wt, tmp.path().join("data/worktrees/K-1"));
         let base = exec.head(&wt).await.unwrap();
@@ -620,6 +666,7 @@ mod tests {
         std::fs::write(wt.join("b.txt"), "2").unwrap();
         let c = exec.commit_all(&wt, "add b").await.unwrap().unwrap();
         assert!(exec.diff(&wt, &base, true).await.unwrap().contains("b.txt"));
+        assert_eq!(exec.changed_files(&wt, &base).await.unwrap(), vec!["b.txt".to_string()]);
         std::fs::write(wt.join("junk"), "x").unwrap();
         exec.reset_to(&wt, &c).await.unwrap();
         assert!(!wt.join("junk").exists());
@@ -691,7 +738,7 @@ mod tests {
         let tar = crate::worker::images::context_tar(&bare, &base, ".", &[], work.path()).unwrap();
         assert!(std::fs::metadata(tar).unwrap().len() > 0);
         assert!(!marker.exists(), "git archive ran the owner's filter");
-        let spec = WorktreeSpec { key: "K-1".into(), repo_name: "r".into(), branch: "dat-K-1".into(), start: base.clone(), source: None };
+        let spec = WorktreeSpec { key: "K-1".into(), repo_name: "r".into(), branch: "dat-K-1".into(), start: base.clone(), source: None, detached: false };
         let wt = exec.prepare_worktree(&spec).await.unwrap();
         assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "1\n");
         assert!(!marker.exists(), "the worktree checkout ran the owner's filter");

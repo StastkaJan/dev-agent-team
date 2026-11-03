@@ -78,6 +78,10 @@ struct AgentsFile {
     agents: BTreeMap<String, RawAgent>,
 }
 
+/// Roles of the PR review track: they read someone else's code and must never write to it
+/// (the job path would commit for a writable role, spec §5.2).
+pub const REVIEW_ROLES: [&str; 4] = ["code_reviewer", "gap_hunter", "verifier", "codex_reviewer"];
+
 pub fn load_agents(root: &Path) -> Result<BTreeMap<String, Agent>> {
     let path = root.join("config/agents.yaml");
     let file: AgentsFile = serde_yaml::from_str(&std::fs::read_to_string(&path)?)
@@ -119,6 +123,8 @@ pub fn load_agents(root: &Path) -> Result<BTreeMap<String, Agent>> {
                 subagents: false,
                 role: role.clone(),
             };
+            anyhow::ensure!(!REVIEW_ROLES.contains(&role.as_str()) || (agent.workspace.mode != "rw" && agent.workspace.writable.is_empty()),
+                "{role}: PR review roles are read-only (workspace mode ro or none, no writable paths)");
             Ok((role, agent))
         })
         .collect()
@@ -378,6 +384,17 @@ pub fn load_credentials(root: &Path) -> Result<Vec<Credential>> {
 #[cfg(test)]
 mod secrets_tests {
     use super::*;
+
+    #[test]
+    fn pr_review_roles_are_never_writable() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("config")).unwrap();
+        for ws in ["{mode: rw}", "{mode: ro, writable: [x]}"] {
+            std::fs::write(tmp.path().join("config/agents.yaml"), format!("defaults: {{}}\nagents:\n  verifier: {{model: sonnet, workspace: {ws}}}\n")).unwrap();
+            let e = load_agents(tmp.path()).unwrap_err().to_string();
+            assert!(e.contains("verifier") && e.contains("read-only"), "{e}");
+        }
+    }
 
     #[test]
     fn chatgpt_usage_maps_to_claude_windows() {

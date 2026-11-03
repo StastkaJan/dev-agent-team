@@ -681,14 +681,17 @@ async fn run_with_docker(docker: &str, limits: FreezeLimits, job: &Job<'_>, sche
     // A container a killed start left `created` would block the name.
     let _ = docker_call(docker, &["rm", "-f", &name], limits.call).await;
     let uid_gid = format!("{}:{}", id("-u")?, id("-g")?);
-    let child = tokio::process::Command::new(docker)
+    let mut child = tokio::process::Command::new(docker)
         .args(docker_args(job, &uid_gid, schema, prompt))
         .env(&job.token.0, &job.token.1)
         .envs(job.mcp.map(|m| ("DAT_MCP_KEY", m.key.as_str())))
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
+    // Drained from the start (a full pipe would stall the agent): the reason an agent that
+    // ends without a result gives.
+    let stderr = StderrTail::spawn(child.stderr.take());
     let mut starting = Starting { docker, name: &name, child: Some(child), limit: limits.call };
     let started = wait_started(docker, &name, starting.child.as_mut().expect("just set"), limits.start).await;
     let mut child = starting.child.take().expect("just set");
@@ -704,7 +707,7 @@ async fn run_with_docker(docker: &str, limits: FreezeLimits, job: &Job<'_>, sche
         anyhow::bail!("agent container did not start within {} s; box was kept frozen until it was removed", limits.start.as_secs());
     }
     freeze.unpause();
-    let mut out = read(docker, job, child, on_line).await?;
+    let mut out = read(docker, job, child, stderr, on_line).await?;
     if codex {
         out.output = out.output.map(|o| from_strict(o, &serde_json::from_str(schema).unwrap_or_default()));
         // Codex reports tokens but no per-model breakdown or cost.
@@ -781,11 +784,14 @@ pub fn from_strict(v: serde_json::Value, s: &serde_json::Value) -> serde_json::V
     }
 }
 
-async fn read(docker: &str, job: &Job<'_>, mut child: tokio::process::Child, mut on_line: impl FnMut(&str, &Signal)) -> Result<Outcome> {
+async fn read(docker: &str, job: &Job<'_>, mut child: tokio::process::Child, stderr: StderrTail,
+    mut on_line: impl FnMut(&str, &Signal)) -> Result<Outcome> {
     let a = job.agent;
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
 
     let mut out = Outcome::default();
+    // A result or an API error: the agent said how it ended.
+    let mut ended = false;
     // Full transcript for live view and audit; appended across credential retries.
     let mut transcript = std::fs::OpenOptions::new()
         .create(true)
@@ -800,12 +806,14 @@ async fn read(docker: &str, job: &Job<'_>, mut child: tokio::process::Child, mut
             on_line(&line, &signal);
             match signal {
                 Signal::ApiError { error, status, text } => {
+                    ended = true;
                     out.error = Some(classify(error.as_deref(), status, &text));
                     // Claude follows with a `Result` that overrides this; Codex ends here.
                     out.is_error = true;
                     out.text = Some(text);
                 }
                 Signal::Result { is_error, subtype, cost_usd, structured_output, text, tokens, models } => {
+                    ended = true;
                     out.is_error = is_error;
                     out.max_turns = subtype == "error_max_turns";
                     out.tokens = tokens;
@@ -829,11 +837,110 @@ async fn read(docker: &str, job: &Job<'_>, mut child: tokio::process::Child, mut
             .status()
             .await;
     }
-    child.wait().await?;
+    let status = child.wait().await?;
+    if !ended && !out.timed_out {
+        // Gone without a word on stdout (a missing CLI, a refused argument, a crash): its exit
+        // and the end of its stderr, which is where it said why.
+        let said = redact_login(&stderr.finish().await, &job.token.1);
+        let code = match (status.code(), std::os::unix::process::ExitStatusExt::signal(&status)) {
+            (Some(c), _) => format!("exit code {c}"),
+            (None, Some(s)) => format!("signal {s}"),
+            _ => status.to_string(),
+        };
+        out.is_error = true;
+        out.text = Some(match said.as_str() {
+            "" => format!("the agent ended without a result ({code}, no stderr)"),
+            t => format!("the agent ended without a result ({code}); its stderr ends: {t}"),
+        });
+    }
     if out.is_error && out.error.is_none() && !out.timed_out {
         out.error = Some(ErrorKind::Other);
     }
     Ok(out)
+}
+
+/// How much of an agent's stderr a failure quotes: its end.
+const STDERR_TAIL: usize = 2048;
+
+/// The end of a child's stderr, read as it is written.
+struct StderrTail {
+    buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl StderrTail {
+    fn spawn(stderr: Option<tokio::process::ChildStderr>) -> Self {
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let task = stderr.map(|mut e| {
+            let buf = buf.clone();
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut chunk = [0u8; 4096];
+                while let Ok(n @ 1..) = e.read(&mut chunk).await {
+                    let mut b = buf.lock().unwrap();
+                    b.extend_from_slice(&chunk[..n]);
+                    // Kept at twice the tail: a secret cut at the front is gone with the cut
+                    // `redact_login` makes after redacting.
+                    if b.len() > 4 * STDERR_TAIL {
+                        let cut = b.len() - 2 * STDERR_TAIL;
+                        b.drain(..cut);
+                    }
+                }
+            })
+        });
+        Self { buf, task }
+    }
+
+    /// The text read, once the pipe closed, or after a short wait: a process that still holds
+    /// it open must not hold the job.
+    async fn finish(mut self) -> String {
+        if let Some(t) = self.task.take() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), t).await;
+        }
+        let b = self.buf.lock().unwrap();
+        String::from_utf8_lossy(&b).into_owned()
+    }
+}
+
+impl Drop for StderrTail {
+    fn drop(&mut self) {
+        if let Some(t) = self.task.take() {
+            t.abort();
+        }
+    }
+}
+
+/// `text` without the login `secret`, nor, for a JSON login (a ChatGPT auth.json), any of its
+/// long string values; then its last `STDERR_TAIL` bytes, from a line start when one is near.
+fn redact_login(text: &str, secret: &str) -> String {
+    fn leaves(v: &serde_json::Value, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::String(s) if s.len() >= 16 => out.push(s.clone()),
+            serde_json::Value::Array(a) => a.iter().for_each(|x| leaves(x, out)),
+            serde_json::Value::Object(o) => o.values().for_each(|x| leaves(x, out)),
+            _ => {}
+        }
+    }
+    let mut secrets = vec![secret.to_string()];
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(secret) {
+        leaves(&v, &mut secrets);
+    }
+    // Longest first: a secret holding another is redacted whole.
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    let t = secrets.iter().fold(text.to_string(), |t, s| redact(&t, s));
+    let t = t.trim();
+    if t.len() <= STDERR_TAIL {
+        return t.to_string();
+    }
+    let mut start = t.len() - STDERR_TAIL;
+    while !t.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail = &t[start..];
+    match tail.find('\n') {
+        Some(nl) if nl < STDERR_TAIL / 2 => tail[nl + 1..].to_string(),
+        _ => tail.to_string(),
+    }
 }
 
 /// Smallest real CLI call: its rate_limit_events carry the credential's
@@ -1433,7 +1540,7 @@ mod tests {
 
     /// A fake `docker` in `dir`, configured by files next to it: `box_state` (inspect of the
     /// box; `HANG` hangs), `agent_state` (`running`, or `created`: `run` then waits for `rm -f`),
-    /// `image_present`, `ps_out` (what `ps` prints), `on_pause` / `on_unpause` (sourced). It logs every call to `docker.log`,
+    /// `image_present`, `ps_out` (what `ps` prints), `on_pause` / `on_unpause` / `on_run` (sourced). It logs every call to `docker.log`,
     /// except the agent container's status polls. The script is the same for every test; its
     /// first run is retried while another test's fork still holds it open (ETXTBSY).
     fn fake_docker(dir: &Path, box_state: &str, agent_state: &str) -> (String, PathBuf) {
@@ -1456,6 +1563,7 @@ case "$1" in
   unpause) [ -e "$d/on_unpause" ] && . "$d/on_unpause";;
   rm) grep -q '^run ' "$log" && touch "$d/removed";;
   run)
+    [ -e "$d/on_run" ] && . "$d/on_run"
     if [ "$(cat "$d/agent_state")" = running ]; then sleep 0.3
     else while [ ! -e "$d/removed" ]; do sleep 0.05; done; fi;;
 esac
@@ -1511,11 +1619,59 @@ exit 0
     }
 
     async fn run_fake(docker: &str, limits: FreezeLimits, wt: &Path, job_dir: &Path) -> Result<Outcome> {
+        run_fake_token(docker, limits, wt, job_dir, ("CLAUDE_CODE_OAUTH_TOKEN".to_string(), "v".to_string())).await
+    }
+
+    async fn run_fake_token(docker: &str, limits: FreezeLimits, wt: &Path, job_dir: &Path, token: (String, String)) -> Result<Outcome> {
         let a = agent("rw", &["ro"], &[]);
-        let token = ("CLAUDE_CODE_OAUTH_TOKEN".to_string(), "v".to_string());
         let job = Job { id: "t5-freeze-j1", agent: &a, worktree: Some(wt), job_dir,
             token: &token, model_override: None, proxy_key: "k1", refs: &[], box_socket: None, mcp: None };
         run_with_docker(docker, limits, &job, "{}", "p", |_, _| {}).await
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_ends_without_a_result_says_why() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (wt, job_dir) = fake_root(tmp.path());
+        let (docker, _) = fake_docker(tmp.path(), "", "running");
+        // An image without the agent's CLI: the container's shell fails at once, on stderr only.
+        std::fs::write(tmp.path().join("on_run"), "echo 'sh: 1: exec: codex: not found' >&2; exit 127").unwrap();
+        let out = run_fake(&docker, FAST, &wt, &job_dir).await.unwrap();
+        assert!(out.is_error && out.error == Some(ErrorKind::Other) && !out.timed_out && out.output.is_none(), "{out:?}");
+        let text = out.text.unwrap();
+        assert!(text.contains("exit code 127") && text.contains("sh: 1: exec: codex: not found"), "{text}");
+
+        // Nothing on stderr either: the exit code alone.
+        std::fs::write(tmp.path().join("on_run"), "exit 3").unwrap();
+        let text = run_fake(&docker, FAST, &wt, &job_dir).await.unwrap().text.unwrap();
+        assert!(text.contains("exit code 3") && text.contains("no stderr"), "{text}");
+
+        // A clean exit without a result is a failure too.
+        std::fs::write(tmp.path().join("on_run"), "exit 0").unwrap();
+        let out = run_fake(&docker, FAST, &wt, &job_dir).await.unwrap();
+        assert!(out.is_error && out.text.as_deref().is_some_and(|t| t.contains("exit code 0")), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn the_stderr_of_a_failed_agent_never_holds_its_login() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (wt, job_dir) = fake_root(tmp.path());
+        let (docker, _) = fake_docker(tmp.path(), "", "running");
+        // A ChatGPT login is JSON: its tokens are secrets on their own too.
+        let auth = r#"{"tokens":{"access_token":"at-0123456789abcdef","account_id":"acc"}}"#;
+        std::fs::write(tmp.path().join("on_run"), format!("echo 'login {auth}' >&2; echo 'bearer at-0123456789abcdef' >&2; exit 1")).unwrap();
+        let text = run_fake_token(&docker, FAST, &wt, &job_dir, ("CODEX_AUTH_JSON".into(), auth.into())).await.unwrap().text.unwrap();
+        assert!(!text.contains("at-0123456789abcdef") && text.contains("login <redacted>") && text.contains("bearer <redacted>"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn only_the_end_of_a_long_stderr_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (wt, job_dir) = fake_root(tmp.path());
+        let (docker, _) = fake_docker(tmp.path(), "", "running");
+        std::fs::write(tmp.path().join("on_run"), "i=0; while [ $i -lt 2000 ]; do echo \"noise line $i\" >&2; i=$((i+1)); done; echo 'the last word' >&2; exit 1").unwrap();
+        let text = run_fake(&docker, FAST, &wt, &job_dir).await.unwrap().text.unwrap();
+        assert!(text.ends_with("the last word") && !text.contains("noise line 0\n") && text.len() < 2 * STDERR_TAIL, "{text}");
     }
 
     #[tokio::test]

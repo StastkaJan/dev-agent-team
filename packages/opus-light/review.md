@@ -9,3 +9,6 @@ Use blocker for security/data loss/wrong behavior, major for clear defects worth
 fixing, nit for optional style. Do not inflate severity or invent findings to fill
 a quota. Empty findings is valid. This is read-only; do not modify files or post.
 State coverage limitations in summary if any changed files could not be reviewed.
+`revisions` (PR reviews): the PR head, its merge base and, in an incremental
+pass, the head I reviewed last. The checkout may not have history older than
+those, so compare against them, not against earlier commits.

@@ -126,6 +126,11 @@ impl OpStore {
         Ok(self.dir.join(id))
     }
 
+    /// A result too large for one RPC line, stored with its op (deleted with the op dir).
+    pub fn blob_path(&self, id: &str) -> Result<PathBuf> {
+        Ok(self.path(id)?.join("result.blob"))
+    }
+
     /// False when `id` already exists: the caller answers with its state instead (dedupe).
     /// The op dir appears under its final name complete, by a rename.
     pub fn create(&self, id: &str, meta: &Meta) -> Result<bool> {

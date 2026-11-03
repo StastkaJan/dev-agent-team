@@ -24,6 +24,8 @@ pub enum IssueState {
     Done,
     Escalated,
     WaitingQuota,
+    /// The run's machine can't be reached or takes no new runs (run host spec §3.5).
+    WaitingHost,
     // Review track (§3.5): someone else's PR I have to review.
     ReviewContext,
     ReviewLoop,

@@ -9,6 +9,7 @@ use crate::executor::{Executor, FetchSpec, GateKind, GateSpec, JobSpec, LocalExe
 use crate::gates::GateResult;
 use crate::{db, git, pool, profile, runner};
 use crate::boxshell::ShellSpec;
+use crate::host::{Host, HostChoice};
 use anyhow::{bail, Context, Result};
 use dat_core::model::IssueState;
 use dat_core::stream::{ErrorKind, Signal};
@@ -29,6 +30,34 @@ pub const CHAT_PREFIX: &str = "CHAT-";
 pub(crate) const PR_CHECK_SECS: i64 = 600;
 /// No CI status at all after this long → repo has no CI for the branch.
 const NO_CI_AFTER_SECS: i64 = 1800;
+/// A waiting run's reachability probe: one handshake within this, at most once a minute (spec §3.5).
+const PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+const PROBE_EVERY: i64 = 60;
+/// A worker's status answer about its images (`RemoteExecutor::images_ready`), at most: its
+/// gather is cut at 8 s.
+const IMAGES_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// States that never contact the run's worker (spec §3.5, §5.6's `settle_remote` table): they
+/// wait for me, for CI or the tracker, or post from this machine.
+pub(crate) fn worker_free(state: IssueState) -> bool {
+    use IssueState::*;
+    matches!(state, Detected | NeedsInfo | PlanReview | LocalReview | Escalated | WaitingQuota | WaitingHost | Done
+        | CiWait | Uat | PrReady | PrMonitor | MyReview | ReviewWatch)
+}
+
+/// The worker of the run's agent op, if it names one.
+fn op_worker(ctx: &Ctx) -> Option<&str> {
+    ctx.remote_op.as_ref().and_then(|r| r.worker.as_deref())
+}
+
+/// A failed probe of `host`: the run waits for it, except for a worker that speaks another
+/// protocol, which escalates at once with its own reason (spec §3.5).
+fn probe_failed(host: &str, e: anyhow::Error) -> anyhow::Error {
+    if e.is::<crate::worker::VersionMismatch>() {
+        return e;
+    }
+    crate::host::HostUnavailable { host: host.into(), why: format!("unreachable: {e:#}") }.into()
+}
 
 /// Job could not get a credential: the issue waits for quota (§8.4).
 #[derive(Debug)]
@@ -79,6 +108,9 @@ pub struct Ctx {
     pub chunk_step: String,
     pub chunk_base: Option<String>,
     pub worktree: Option<PathBuf>,
+    /// This machine's checkout of the run's repository (a managed bare clone or the configured
+    /// one), where its pinned refs live: `refs/dat/<key>/<gen>/*` (reviews), `refs/dat/run/<key>`.
+    pub source: Option<PathBuf>,
     pub branch: Option<String>,
     pub base_sha: Option<String>,
     pub baseline_ok: Option<bool>,
@@ -101,14 +133,28 @@ pub struct Ctx {
     pub review: Option<crate::review::Review>,
     /// The AI review of the team's own branch, before I look at it.
     pub self_review: Option<crate::review::SelfReview>,
-    /// The worker that owns this run; `None` is this machine (spec §3.2). Set by `--on`.
+    /// The worker that owns this run; `None` is this machine (spec §3.2). Written only by
+    /// `host::set_host`, from `host`.
     pub worker: Option<String>,
+    /// The run's machine (spec §3.2); `None` until decided. Set only through `host::set_host`.
+    pub host: Option<crate::host::Host>,
+    /// What the starter asked for: an explicit machine, or the repo/profile default.
+    pub host_choice: crate::host::HostChoice,
+    /// Set while the run is in `WAITING_HOST` (spec §3.5).
+    pub host_wait: Option<crate::host::HostWait>,
+    /// The machine a worktree is being made on: set before `prepare_worktree` is sent, cleared
+    /// once its result is certain. Until then the run counts as having work there (spec §3.6).
+    pub worktree_intent: Option<crate::host::Host>,
     /// The agent job running on the worker, so a restarted `dat serve` follows it again.
     pub remote_op: Option<RemoteOp>,
     /// The last checkpoint fetched back from the worker into `refs/dat/run/<key>`.
     pub synced_sha: Option<String>,
     /// Head of what the last push put on the PR branch; later pushes add commits on top of it.
     pub pushed_sha: Option<String>,
+    /// Events (kind, data) about what this ctx records, written by the step's `save` in its
+    /// transaction: a step retried before the save never logs them twice.
+    #[serde(skip)]
+    pub(crate) save_events: Vec<(&'static str, Value)>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -126,6 +172,9 @@ pub struct RemoteOp {
     pub input: Option<String>,
     /// The `readonly_base` taken when the op started: a resumed op puts back to it.
     pub readonly_base: Option<String>,
+    /// The worker the op runs on. A job before the run is placed (the refiner, on the profile
+    /// default) is followed there, whatever the default is now. `None` in ops saved before it.
+    pub worker: Option<String>,
 }
 
 /// A stable digest of an agent call's input (FNV-1a of its JSON). Gate output is left out: a
@@ -156,6 +205,49 @@ pub struct App {
     pub remotes: Mutex<HashMap<String, Arc<crate::worker::remote::RemoteExecutor>>>,
     /// Worker runs settled since this `dat serve` started (`settle_remote`, Task 10).
     pub settled: Mutex<HashSet<String>>,
+    /// Set while a cleanup pass runs, so passes don't overlap. Process-wide (`ServeShared`).
+    pub cleaning: Arc<std::sync::atomic::AtomicBool>,
+    /// One turn per key: the cleanup loop and a new run of the key never interleave.
+    /// Process-wide (`ServeShared`).
+    pub cleanup_turns: CleanupTurns,
+}
+
+pub type CleanupTurns = Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
+
+/// What every `App` of one `dat serve` shares: it rebuilds `App` on a settings change while
+/// the old one's cleanup pass may still be running (an old forget must not land on a reused
+/// key's new checkout, spec §5.6).
+#[derive(Default, Clone)]
+pub struct ServeShared {
+    pub cleaning: Arc<std::sync::atomic::AtomicBool>,
+    pub cleanup_turns: CleanupTurns,
+}
+
+impl ServeShared {
+    pub fn give(&self, app: &mut App) {
+        app.cleaning = self.cleaning.clone();
+        app.cleanup_turns = self.cleanup_turns.clone();
+    }
+}
+
+/// A key's cleanup turn; its map entry goes with its last holder.
+pub(crate) struct CleanupTurn {
+    turns: CleanupTurns,
+    key: String,
+    mutex: Option<Arc<tokio::sync::Mutex<()>>>,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for CleanupTurn {
+    fn drop(&mut self) {
+        self.guard.take();
+        self.mutex.take();
+        if let Ok(mut turns) = self.turns.lock() {
+            if turns.get(&self.key).is_some_and(|m| Arc::strong_count(m) == 1) {
+                turns.remove(&self.key);
+            }
+        }
+    }
 }
 
 struct RunningCredential<'a> {
@@ -184,7 +276,8 @@ pub(crate) fn write_tx(c: &Connection) -> rusqlite::Result<rusqlite::Transaction
 
 /// Writes a run's state, prev_state and ctx (in a `write_tx`). A transition is logged, and the cards it moved
 /// past closed, once: a step saving a state that `finish_review` already wrote adds nothing.
-fn write_state(c: &rusqlite::Connection, key: &str, from: IssueState, to: IssueState, prev: Option<IssueState>, ctx: &Ctx) -> Result<()> {
+fn write_state(c: &rusqlite::Connection, key: &str, from: IssueState, to: IssueState, prev: Option<IssueState>, ctx: &Ctx,
+               cleanup: Option<&db::Cleanup>) -> Result<()> {
     let stored: Option<String> = c.query_row("SELECT state FROM issues WHERE key=?1", [key], |r| r.get(0)).optional()?;
     c.execute(
         "UPDATE issues SET state=?2, prev_state=?3, ctx=?4, repo=?5, updated_at=?6 WHERE key=?1",
@@ -198,6 +291,10 @@ fn write_state(c: &rusqlite::Connection, key: &str, from: IssueState, to: IssueS
                AND id IS NOT ?2 AND (kind != 'pr_ready' OR ?3)",
             params![key, ctx.inbox, to == IssueState::Done],
         )?;
+    }
+    // What a review's end state leaves behind (spec §5.6), once: not again on a run already DONE.
+    if let Some(i) = cleanup.filter(|_| stored.as_deref() != Some(state_str(IssueState::Done).as_str())) {
+        db::add_cleanup(c, i)?;
     }
     Ok(())
 }
@@ -243,16 +340,19 @@ fn finding_blocks(f: &Value) -> bool {
 /// Put an issue in front of the team: new → DETECTED; finished → fresh run.
 /// Active issues are left alone.
 pub fn enqueue(c: &Connection, issue: &Issue, via: &str) -> Result<()> {
-    enqueue_with_package(c, issue, via, None, None)
+    enqueue_with_package(c, issue, via, None, None, &HostChoice::Default)
 }
 
-pub fn enqueue_with_package(c: &Connection, issue: &Issue, via: &str, package: Option<crate::packages::Selection>, instructions: Option<String>) -> Result<()> {
+pub fn enqueue_with_package(c: &Connection, issue: &Issue, via: &str, package: Option<crate::packages::Selection>,
+    instructions: Option<String>, choice: &HostChoice) -> Result<()> {
     let state: Option<String> =
         c.query_row("SELECT state FROM issues WHERE key = ?1", [&issue.key], |r| r.get(0)).optional()?;
     match state.as_deref() {
         Some("DONE") | None => {
             c.execute("DELETE FROM stop_requests WHERE key=?1", [&issue.key])?;
-            let ctx = Ctx { issue: Some(issue.clone()), package, instructions, ..Default::default() };
+            c.execute("DELETE FROM move_requests WHERE key=?1", [&issue.key])?;
+            let mut ctx = Ctx { issue: Some(issue.clone()), package, instructions, ..Default::default() };
+            crate::host::choose(&mut ctx, choice);
             c.execute(
                 "INSERT INTO issues (key, state, content_hash, ctx, created_at, updated_at)
                  VALUES (?1, 'DETECTED', ?2, ?3, ?4, ?4)
@@ -260,43 +360,110 @@ pub fn enqueue_with_package(c: &Connection, issue: &Issue, via: &str, package: O
                    ctx=?3, updated_at=?4",
                 params![issue.key, issue.content_hash(), serde_json::to_string(&ctx)?, db::now()],
             )?;
-            db::event(c, Some(&issue.key), None, "detected", &json!({"summary": issue.summary, "via": via}))
+            db::event(c, Some(&issue.key), None, "detected", &json!({"summary": issue.summary, "via": via}))?;
+            if let HostChoice::Explicit(h) = choice {
+                crate::host::placed_event(c, &issue.key, h, "--on")?;
+            }
+            Ok(())
         }
         Some(s) => bail!("{} is already with the team ({s})", issue.key),
     }
 }
 
-/// `dat start [--on <worker>]`: enqueue and pin in one IMMEDIATE transaction, so a running
-/// `dat serve` never sees the run before its machine is set, and a concurrent writer makes us
-/// wait (busy_timeout) instead of failing a read-to-write upgrade with SQLITE_BUSY.
-pub fn start_manual(c: &Connection, issue: &Issue, package: crate::packages::Selection, instructions: Option<String>, on: Option<&str>) -> Result<()> {
-    if let Some(w) = on {
-        check_run_key(&issue.key, w)?;
+/// Every new run goes into the queue through here (spec §3.3 step 1), under the settings lock
+/// (the one `dat worker rm` saves under) and in one IMMEDIATE transaction, so `dat serve` never
+/// sees a run without its host choice, and a concurrent writer makes us wait (busy_timeout)
+/// instead of failing a read-to-write upgrade with SQLITE_BUSY. An explicit worker is checked
+/// against a fresh profile read; `enqueue` returns the run key.
+pub fn start_run(root: &Path, profile_name: &str, c: &Connection, choice: &HostChoice,
+    enqueue: impl FnOnce(&Connection) -> Result<String>) -> Result<String> {
+    let lock = crate::settings::settings_lock(root)?;
+    start_run_locked(&lock, root, profile_name, c, choice, enqueue)
+}
+
+/// `start_run` for a caller that took the settings lock (`lock`) already: one that reaches
+/// `c` through `App::db` takes the lock first. The order is always the settings lock, then
+/// `App::db`, or a step placing a worker and a polled start deadlock.
+pub fn start_run_locked(lock: &std::fs::File, root: &Path, profile_name: &str, c: &Connection, choice: &HostChoice,
+    enqueue: impl FnOnce(&Connection) -> Result<String>) -> Result<String> {
+    let _ = lock;
+    let worker = match choice {
+        HostChoice::Explicit(Host::Worker(w)) => Some(w.as_str()),
+        _ => None,
+    };
+    if let Some(w) = worker {
+        check_worker(&profile::load(root, profile_name)?, w)?;
     }
-    let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
-    enqueue_with_package(&tx, issue, "manual", Some(package), instructions)?;
-    if let Some(w) = on {
-        pin_worker(&tx, &issue.key, w)?;
+    let tx = write_tx(c)?;
+    let key = enqueue(&tx)?;
+    if let Some(w) = worker {
+        check_run_key(&key, w)?;
     }
+    tx.commit()?;
+    Ok(key)
+}
+
+/// The machine a run already has work on (a worktree, or one being made), where it must
+/// stay (spec §3.6). A worktree is on the run's host, else (an older record) its worker.
+pub fn has_work(ctx: &Ctx) -> Option<String> {
+    ctx.worktree_intent.as_ref().map(|h| h.name().to_string()).or_else(|| ctx.worktree.as_ref().map(|_| {
+        ctx.host.as_ref().map(|h| h.name().to_string()).or_else(|| ctx.worker.clone()).unwrap_or_else(|| crate::host::LOCAL.into())
+    }))
+}
+
+/// `dat move`: asks the runner to move run `key` to `on` before it has a worktree (spec §3.6).
+/// A worker target is checked under the settings lock against a fresh profile read.
+pub fn move_run(root: &Path, profile_name: &str, c: &Connection, key: &str, on: &str) -> Result<()> {
+    let host = Host::parse(on);
+    let _lock = match host.worker() {
+        Some(w) => {
+            let lock = crate::settings::settings_lock(root)?;
+            check_worker(&profile::load(root, profile_name)?, w)?;
+            check_run_key(key, w)?;
+            Some(lock)
+        }
+        None => None,
+    };
+    let tx = write_tx(c)?;
+    db::request_move(&tx, key, host.name())?;
     tx.commit()?;
     Ok(())
 }
 
-/// `dat start --on <worker>`: the worker is checked again and the run pinned under the
-/// settings lock, the one `dat worker rm` saves under, so the worker can't be removed in
-/// between. The lock is held only for a profile read and one transaction.
-pub fn start_on(root: &Path, profile_name: &str, c: &Connection, issue: &Issue, package: crate::packages::Selection,
-    instructions: Option<String>, worker: &str) -> Result<()> {
-    let _lock = crate::settings::settings_lock(root)?;
-    check_worker(&profile::load(root, profile_name)?, worker)?;
-    start_manual(c, issue, package, instructions, Some(worker))
+/// Drops the move request of `key` that was read (`to`, requested at `at`); one written since
+/// then stays for the next step.
+fn consume_move(c: &Connection, key: &str, to: &Host, at: i64) -> Result<()> {
+    c.execute("DELETE FROM move_requests WHERE key=?1 AND host=?2 AND requested_at=?3", params![key, to.name(), at])?;
+    Ok(())
 }
 
-/// Rejects an unknown `--on` target before the run is enqueued.
+/// `dat hosts --json`: where a run can go (this machine first, then the workers by name) and
+/// where a `Default` run goes for `repo`. A worker whose images that `repo`'s runs need (any
+/// repository's, without one) were last found out of date (`worker::stale`) has
+/// `unavailable`: why it takes no run.
+pub fn hosts_json(root: &Path, profile: &profile::Profile, repo: Option<&str>) -> Value {
+    let (host, reason) = crate::host::default_for(profile, repo);
+    let mut hosts = vec![json!({"name": crate::host::LOCAL, "drain": false, "reviews": true})];
+    let needed = crate::worker::stale::needed(root, profile, repo);
+    hosts.extend(profile.workers.iter().map(|(name, w)| {
+        let mut h = json!({"name": name, "drain": w.drain, "reviews": true});
+        if let Some(why) = crate::worker::stale::load(root, name, &needed) {
+            h["unavailable"] = json!(why);
+        }
+        h
+    }));
+    json!({"default": {"host": host.name(), "reason": reason}, "hosts": hosts})
+}
+
+/// Rejects an unknown `--on` target before the run is enqueued, and a draining one (as
+/// `HostUnavailable`, so a step that places a run waits for it instead).
 pub fn check_worker(profile: &profile::Profile, worker: &str) -> Result<()> {
     let w = profile.workers.get(worker).with_context(||
         format!("unknown worker {worker}: add it under `workers:` in config/local/{}/profile.yaml", profile.name))?;
-    anyhow::ensure!(!w.drain, "worker {worker} is draining: it takes no new runs (`dat worker drain {worker} --undo` takes them again)");
+    if w.drain {
+        return Err(crate::host::HostUnavailable { host: worker.into(),
+            why: format!("draining: it takes no new runs (`dat worker drain {worker} --undo` takes them again)") }.into());
+    }
     Ok(())
 }
 
@@ -311,16 +478,6 @@ pub(crate) fn check_run_key(key: &str, worker: &str) -> Result<()> {
         "run {key:?} can't run on worker {worker}: worker run keys are at most {MAX_WORKER_KEY} ASCII letters, digits, `-` and `_` \
          (no dots); start it without --on");
     Ok(())
-}
-
-/// `dat start --on <worker>`: the run's machine, fixed before it first needs one (spec §3.2).
-pub fn pin_worker(c: &Connection, key: &str, worker: &str) -> Result<()> {
-    check_run_key(key, worker)?;
-    let ctx: String = c.query_row("SELECT ctx FROM issues WHERE key = ?1", [key], |r| r.get(0))?;
-    let mut ctx: Ctx = serde_json::from_str(&ctx)?;
-    ctx.worker = Some(worker.into());
-    c.execute("UPDATE issues SET ctx = ?2 WHERE key = ?1", params![key, serde_json::to_string(&ctx)?])?;
-    db::event(c, Some(key), None, "placed", &json!({"machine": worker, "reason": "dat start --on"}))
 }
 
 /// What workers can't run (spec §11a): `setup_host` runs with this machine's Git and npm
@@ -395,12 +552,126 @@ impl App {
     }
 
     fn save(&self, key: &str, from: IssueState, to: IssueState, prev: Option<IssueState>, ctx: &Ctx) -> Result<()> {
+        // Computed outside `App::db`: what the end state leaves behind, written with it.
+        let intent = if to == IssueState::Done && from != IssueState::Done { self.cleanup_intent(key, ctx) } else { None };
         self.db(|c| {
             let tx = write_tx(c)?;
-            write_state(&tx, key, from, to, prev, ctx)?;
+            // Spec §5.6: the end state and the cleanup intent are one write; the state change
+            // never waits for the worker.
+            write_state(&tx, key, from, to, prev, ctx, intent.as_ref())?;
+            for (kind, data) in &ctx.save_events {
+                db::event(&tx, Some(key), None, kind, data)?;
+            }
             tx.commit()?;
             Ok(())
         })
+    }
+
+    /// A PR review that ends with a checkout (or one being made) or pinned refs: what removes
+    /// them. Issue runs keep their worktree at DONE (requested changes resume them).
+    fn cleanup_intent(&self, key: &str, ctx: &Ctx) -> Option<db::Cleanup> {
+        let r = ctx.review.as_ref()?;
+        if ctx.worktree.is_none() && ctx.worktree_intent.is_none() && ctx.source.is_none() {
+            return None;
+        }
+        let host = ctx.worktree_intent.clone().unwrap_or_else(|| self.run_host(ctx));
+        let root = host.worker().and_then(|w| self.profile.workers.get(w)).map(|w| w.root.clone()).unwrap_or_default();
+        // An op is followed on the worker it was recorded on (Plan 1), whatever the host.
+        let (op, op_worker) = ctx.remote_op.as_ref().map_or((None, None), |o| (Some(o.op.clone()), o.worker.clone()));
+        Some(db::Cleanup {
+            key: key.into(), gen: r.pending.as_ref().map_or(r.gen, |p| p.gen.max(r.gen)), host: host.name().into(),
+            root, source: ctx.source.clone(), op, op_worker,
+        })
+    }
+
+    /// Runs the cleanups of `key` (on `host` only, when given): its op cancelled, its checkout
+    /// forgotten, its pinned refs dropped, then the row. Under the key's cleanup turn, so the
+    /// loop and a new run of the key never interleave. A failure counts toward the row's backoff.
+    pub(crate) async fn finish_cleanups(&self, key: &str, host: Option<&Host>) -> Result<()> {
+        // A run waits for the key's turn; the loop skips a busy key until its next pass, so a
+        // run stuck on a hung worker can't stall every other cleanup.
+        let Some(_turn) = self.cleanup_turn(key, host.is_some()).await else {
+            eprintln!("cleanup {key}: busy, next pass");
+            return Ok(());
+        };
+        let rows = self.db(|c| db::cleanups_on(c, key, host.map(Host::name)))?;
+        for row in rows {
+            let on = |name: &str| -> Result<Arc<dyn Executor>> {
+                Ok(match Host::parse(name) {
+                    Host::Local => Arc::new(LocalExecutor::new(&self.root, self.profile.boxes.clone())),
+                    Host::Worker(w) => self.remote(&w)?,
+                })
+            };
+            let done = async {
+                if let Some(op) = &row.op {
+                    let exec = on(row.op_worker.as_deref().unwrap_or(&row.host))?;
+                    exec.cancel(op).await?;
+                    exec.ack(op)?;
+                }
+                on(&row.host)?.forget(key).await?;
+                if let Some(src) = &row.source {
+                    git::drop_review_refs(src, key, row.gen + 1)?;
+                }
+                anyhow::Ok(())
+            };
+            // The loop doesn't wait out an outage; a run does, and gets the worker's own error
+            // (`WorkerLost` waits as WAITING_HOST).
+            let done = match host {
+                None => tokio::time::timeout(std::time::Duration::from_secs(60), done).await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer within 60 s"))),
+                Some(_) => done.await,
+            };
+            match done {
+                Ok(()) => self.db(|c| {
+                    c.execute("DELETE FROM cleanup WHERE key = ?1 AND gen = ?2", params![key, row.gen])?;
+                    Ok(())
+                })?,
+                Err(e) => {
+                    let err = format!("{e:#}");
+                    self.db(|c| {
+                        c.execute(
+                            "UPDATE cleanup SET tries = tries + 1, error = ?3,
+                               next_at = ?4 + 60 * MIN(30, 1 << MIN(tries, 5)) WHERE key = ?1 AND gen = ?2",
+                            params![key, row.gen, err, db::now()],
+                        )?;
+                        Ok(())
+                    })?;
+                    return Err(e.context(format!("cleaning up {key} (generation {}) on {}", row.gen, row.host)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The cleanup turn of `key`: waited for, or `None` at once when it's taken and `!wait`.
+    pub(crate) async fn cleanup_turn(&self, key: &str, wait: bool) -> Option<CleanupTurn> {
+        let mutex = self.cleanup_turns.lock().unwrap().entry(key.to_string()).or_default().clone();
+        let mut turn = CleanupTurn { turns: self.cleanup_turns.clone(), key: key.into(), mutex: Some(mutex), guard: None };
+        let m = turn.mutex.clone()?;
+        turn.guard = Some(if wait { m.lock_owned().await } else { m.try_lock_owned().ok()? });
+        Some(turn)
+    }
+
+    /// Every minute from `serve`: due cleanups, each on its own machine; failures wait their
+    /// backoff (1, 2, 4 … 30 min).
+    pub(crate) async fn run_cleanups(self: Arc<Self>) {
+        use std::sync::atomic::Ordering;
+        if self.cleaning.swap(true, Ordering::SeqCst) { return; }
+        let _pass = ClearOnDrop(&self.cleaning);
+        let keys: Vec<String> = match self.db(|c| db::due_cleanups(c, db::now())) {
+            Ok(rows) => {
+                let mut keys: Vec<String> = rows.into_iter().map(|r| r.key).collect();
+                keys.sort();
+                keys.dedup();
+                keys
+            }
+            Err(e) => return eprintln!("cleanup: {e:#}"),
+        };
+        for key in keys {
+            if let Err(e) = self.finish_cleanups(&key, None).await {
+                eprintln!("cleanup: {e:#}");
+            }
+        }
     }
 
     pub(crate) fn save_ctx(&self, key: &str, ctx: &Ctx) -> Result<()> {
@@ -411,14 +682,14 @@ impl App {
     }
 
     pub(crate) fn inbox_add(&self, key: &str, kind: &str, title: &str, body: Value) -> Result<String> {
-        let id = format!("{key}-{kind}-{}", db::now());
-        self.db(|c| {
-            c.execute(
+        let now = db::now();
+        // Ids are per second: a second item of the same kind within it gets a suffix.
+        let id = self.db(|c| {
+            dat_core::schema::insert_inbox_id(&format!("{key}-{kind}-{now}"), |id| c.execute(
                 "INSERT INTO inbox (id, team_id, kind, title, body_json, state, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6)",
-                params![id, key, kind, title, body.to_string(), db::now()],
-            )?;
-            Ok(())
+                params![id, key, kind, title, body.to_string(), now],
+            ))?.with_context(|| format!("no free inbox id for {key} {kind}"))
         })?;
         self.event(key, "inbox", json!({"id": id, "kind": kind, "title": title}))?;
         Ok(id)
@@ -533,6 +804,7 @@ impl App {
             (false, true) => (vec![], self.sync_refs(key, &*exec).await),
         };
         let writes = agent.workspace.mode == "rw" || !agent.workspace.writable.is_empty();
+        anyhow::ensure!(!(ctx.review.is_some() && writes), "role {role} would write to a PR under review; review roles are read-only");
         // `--max-jobs` limits this machine's jobs; a worker's `jobs:` limits its own.
         let _permit = if remote { None } else { Some(self.sem.acquire().await?) };
         // An op without a verdict (a lost worker, or a restart `settle_remote` didn't see) is
@@ -566,6 +838,11 @@ impl App {
         let uses_mcp = !agent.mcp.is_empty() || agent.prefetch.is_some();
         if let (true, Some(w)) = (uses_mcp, exec.worker()) {
             bail!("role {role} uses MCP servers, which run on this machine only; this run is on worker {w}");
+        }
+        // A new job on a worker whose images are old leaves nothing behind here (checked again
+        // before each attempt below).
+        if let (None, Some(w)) = (&settled, exec.worker()) {
+            self.images_ready(w, ctx, Some(&agent.image)).await?;
         }
         let mcp_tools = self.mcp_prepare(&agent, &job_id, &mut input).await?;
         // This machine's copy of input.json and the transcript (the app reads them here).
@@ -601,6 +878,22 @@ impl App {
                     (r.credential, state, Some(r.op), recorded, Ok(out))
                 }
                 None => {
+                    // Never a job in an old image: checked before the op is recorded (a
+                    // verdict from this step's probe is reused).
+                    if let Some(w) = exec.worker() {
+                        self.images_ready(w, ctx, Some(&agent.image)).await?;
+                    }
+                    // A run not placed yet (the refiner on the profile default) has only its op
+                    // to name its worker: the op is saved under the settings lock, on the worker
+                    // as the settings have it, so `workers_save` sees it before changing its root.
+                    let op_lock = match (exec.worker(), ctx.host.is_none() && ctx.worker.is_none()) {
+                        (Some(w), true) => {
+                            let lock = crate::settings::settings_lock(&self.root)?;
+                            self.check_loaded_worker(w)?;
+                            Some(lock)
+                        }
+                        _ => None,
+                    };
                     let cred_id = {
                         let states: HashMap<_, _> = self.db(|c| {
                             self.creds.iter().map(|cr| Ok((cr.id.clone(), db::cred_state(c, &cr.id)?))).collect()
@@ -621,7 +914,7 @@ impl App {
 
                     let spec = JobSpec {
                         id: job_id.clone(), agent: agent.clone(), prompt: prompt.clone(), schema: schema.clone(),
-                        input: input.clone(), worktree: wt.clone(), token: cred.token(&self.root)?,
+                        input: input.clone(), input_blob: None, worktree: wt.clone(), token: cred.token(&self.root)?,
                         proxy_key: runner::random_key()?, refs: refs.clone(), ref_names: ref_names.clone(), shell: shell.clone(),
                         mcp: match &mcp_tools {
                             Some(tools) => Some(crate::mcp::grant_for(&self.root, &job_id, &agent, tools)?),
@@ -633,8 +926,9 @@ impl App {
                         // Saved first: a restarted serve follows this op instead of starting over.
                         // At most one op per run (and so per job) is ever live.
                         ctx.remote_op = Some(RemoteOp { op: op.clone(), job: job_id.clone(), role: role.into(), credential: cred_id.clone(), outcome: None,
-                            input: Some(digest.clone()), readonly_base: readonly_base.clone() });
+                            input: Some(digest.clone()), readonly_base: readonly_base.clone(), worker: exec.worker().map(String::from) });
                         self.save_ctx(key, ctx)?;
+                        drop(op_lock);
                     }
                     let out = exec.agent_job(spec, &op, &mut |_: &str, sig: &Signal| pool::apply(&mut state, sig, db::now()), self.box_sink(key)).await;
                     drop(reservation);
@@ -829,6 +1123,8 @@ impl App {
     /// transaction: a crash leaves either all (done) or none (posted again, deduped by
     /// `Review.posted`).
     pub(crate) fn finish_review(&self, key: &str, ctx: &Ctx, id: &str, from: IssueState, to: IssueState) -> Result<()> {
+        // A PR closed while posting ends the run here: its cleanup goes with the DONE, as in `save`.
+        let intent = if to == IssueState::Done { self.cleanup_intent(key, ctx) } else { None };
         self.db(|c| {
             let tx = write_tx(c)?;
             tx.execute("UPDATE inbox SET state = 'closed' WHERE id = ?1", [id])?;
@@ -836,7 +1132,7 @@ impl App {
                 tx.query_row("SELECT prev_state FROM issues WHERE key = ?1", [key], |r| r.get::<_, Option<String>>(0))?
                     .as_deref().map(parse_state).transpose()?
             } else { Some(from) };
-            write_state(&tx, key, from, to, prev, ctx)?;
+            write_state(&tx, key, from, to, prev, ctx, intent.as_ref())?;
             tx.commit()?;
             Ok(())
         })
@@ -860,9 +1156,10 @@ impl App {
         let (state, _, mut ctx) = self.load(key)?;
         ctx.note = Some("Stopped by user".into());
         // A worker run's op: the dropped call cancelled it, but its result may have been
-        // stored before (a cancel racing the follow). The run is over: acked either way, once
-        // the cleared ctx is saved.
-        let op = ctx.remote_op.take();
+        // stored before (a cancel racing the follow). The run is over: acked either way. It
+        // stays in the ctx saved with DONE, so a review's cleanup row records it (with its
+        // worker) and cancels it should this process die before the ack; cleared after.
+        let op = ctx.remote_op.clone();
         // The step future and its containers have been dropped before closing the run.
         self.db(|c| {
             c.execute(
@@ -876,11 +1173,27 @@ impl App {
         })?;
         self.save(key, state, IssueState::Done, Some(state), &ctx)?;
         if let Some(r) = op {
-            if let Err(e) = self.executor(&ctx).and_then(|exec| exec.ack(&r.op)) {
+            // On the op's own worker: a run stopped before placement has no other record of it.
+            let exec = match &r.worker {
+                Some(w) => self.remote(w).map(|r| r as Arc<dyn Executor>),
+                None => self.executor(&ctx),
+            };
+            if let Err(e) = exec.and_then(|exec| exec.ack(&r.op)) {
                 eprintln!("{key}: ack {}: {e:#}", r.op);
             }
+            ctx.remote_op = None;
+            // Only while still DONE: a run re-enqueued under the key meanwhile keeps its own ctx.
+            self.db(|c| {
+                c.execute("UPDATE issues SET ctx=?2 WHERE key=?1 AND state=?3",
+                    params![key, serde_json::to_string(&ctx)?, state_str(IssueState::Done)])?;
+                Ok(())
+            })?;
         }
-        self.db(|c| { c.execute("DELETE FROM stop_requests WHERE key=?1", [key])?; Ok(()) })
+        self.db(|c| {
+            c.execute("DELETE FROM stop_requests WHERE key=?1", [key])?;
+            c.execute("DELETE FROM move_requests WHERE key=?1", [key])?;
+            Ok(())
+        })
     }
 
     pub async fn step(&self, key: &str) -> Result<()> {
@@ -890,6 +1203,7 @@ impl App {
             return Ok(());
         }
         ctx.note = None;
+        self.apply_move(key, state, &mut ctx).await?;
         let mut changes_requested = false;
         let mut approved = false;
         // Review track consumes my reviews itself (MY_REVIEW posts them).
@@ -932,19 +1246,42 @@ impl App {
                 ctx.note = Some("waiting for quota".into());
                 self.save(key, state, IssueState::WaitingQuota, Some(state), &ctx)
             }
+            Err(e) if crate::host::wait_cause(&e).is_some() => {
+                let (host, why) = crate::host::wait_cause(&e).unwrap();
+                let now = db::now();
+                ctx.host_wait = Some(crate::host::HostWait { resume_state: state, wait_started_at: now, next_probe: now + PROBE_EVERY, why: why.clone() });
+                ctx.note = Some(format!("waiting for {host}: {why}"));
+                self.save(key, state, IssueState::WaitingHost, Some(state), &ctx)
+            }
             Err(e) => {
                 let reason = format!("{e:#}");
                 ctx.note = Some(reason.clone());
+                // A wait that fails for good ends: a retry resumes the state the run waited in
+                // (`save` closes the wait's card).
+                let from = match ctx.host_wait.take() {
+                    Some(w) if state == IssueState::WaitingHost => w.resume_state,
+                    w => { ctx.host_wait = w; state }
+                };
                 ctx.inbox = Some(self.inbox_add(key, "escalation", &format!("{key}: needs you ({state:?})"),
                     json!({"state": state, "reason": reason,
                            "how": "answer `retry`, `stop`, or give direction (goes to the manager)"}))?);
-                self.save(key, state, IssueState::Escalated, Some(state), &ctx)
+                self.save(key, state, IssueState::Escalated, Some(from), &ctx)
             }
         }
     }
 
     async fn handle(&self, key: &str, state: IssueState, ctx: &mut Ctx) -> Result<IssueState> {
         use IssueState::*;
+        if state == WaitingHost {
+            return self.waiting_host(key, ctx).await;
+        }
+        match self.resolve_host(key, ctx) {
+            // A state that needs no worker waits for nobody, and doesn't fail on its placement:
+            // the host is placed (or the run escalates, once) when a state needs the worker.
+            Err(_) if worker_free(state) => {}
+            r => r?,
+        }
+        self.check_host(key, state, ctx).await?;
         // A worker run after a serve restart: settle its op or its worktree before anything else.
         self.settle_remote(key, state, ctx).await?;
         if ctx.review.is_some() && matches!(state, ReviewLoop | MyReview | WaitingQuota | Escalated)
@@ -974,6 +1311,7 @@ impl App {
                 let (_, prev, _) = self.load(key)?;
                 if self.quota_available()? { prev.unwrap_or(Triage) } else { WaitingQuota }
             }
+            WaitingHost => WaitingHost, // `waiting_host`, above
             Done => Done,
             ReviewContext => self.review_context(key, ctx).await?,
             ReviewLoop if self.is_light(ctx)? => self.light_review(key, ctx).await?,
@@ -1111,11 +1449,12 @@ impl App {
         if ctx.worktree.is_some() && ctx.repo != new_repo && Self::untouched(ctx) {
             self.executor(ctx)?.forget(key).await?;
             ctx.worktree = None;
+            ctx.worktree_intent = None;
             ctx.branch = None;
             ctx.base_sha = None;
             ctx.synced_sha = None;
         }
-        ctx.repo = new_repo;
+        Self::switch_repo(ctx, new_repo);
         ctx.acceptance = serde_json::from_value(p["acceptance_criteria"].clone()).unwrap_or_default();
         ctx.fields.extend(serde_json::from_value::<BTreeMap<String, String>>(p["fields"].clone()).unwrap_or_default());
         if let (Some(id), Some(name), None, true) = (p["existing_pr"].as_u64(), ctx.repo.clone(), &ctx.existing_pr, Self::untouched(ctx)) {
@@ -1194,10 +1533,26 @@ impl App {
                 check_run_key(key, worker)?;
                 check_remote_repo(&name, &repo, worker)?;
             }
+            // A lost sync makes no worktree: the run can still move.
             let start = self.start_point(&*exec, &name, &repo, &start).await?;
-            let wt = exec.prepare_worktree(&WorktreeSpec {
-                key: key.into(), repo_name: name, branch: branch.clone(), start, source: Some(source),
-            }).await?;
+            // Stored before `prepare_worktree` is sent: a result that never comes back counts
+            // as a worktree there until a retry settles it (spec §3.6).
+            ctx.worktree_intent = Some(self.run_host(ctx));
+            self.save_ctx(key, ctx)?;
+            let made = exec.prepare_worktree(&WorktreeSpec {
+                key: key.into(), repo_name: name, branch: branch.clone(), start, source: Some(source), detached: false,
+            }).await;
+            let wt = match made {
+                Ok(wt) => wt,
+                Err(e) => {
+                    // A definite answer: no worktree was made. A lost worker keeps the intent.
+                    if crate::worker::settled_err(&e) {
+                        ctx.worktree_intent = None;
+                        self.save_ctx(key, ctx)?;
+                    }
+                    return Err(e);
+                }
+            };
             ctx.base_sha = Some(exec.head(&wt).await?);
             if exec.worker().is_some() {
                 ctx.synced_sha = ctx.base_sha.clone();
@@ -1206,6 +1561,7 @@ impl App {
             }
             ctx.branch = Some(branch);
             ctx.worktree = Some(wt);
+            ctx.worktree_intent = None;
             self.save_ctx(key, ctx)?;
         }
         if let Some(r) = self.run_gate(key, ctx, GateKind::Setup).await?.into_iter().next() {
@@ -1272,11 +1628,306 @@ impl App {
         Ok(IssueState::CodeReview)
     }
 
+    /// `poll` and `poll_reviews` start a `Default` run through here.
+    /// The settings lock is taken before `App::db` (the order everywhere).
+    pub(crate) fn start_default_run(&self, enqueue: impl FnOnce(&Connection) -> Result<String>) -> Result<String> {
+        let lock = crate::settings::settings_lock(&self.root)?;
+        self.db(|c| start_run_locked(&lock, &self.root, &self.profile.name, c, &HostChoice::Default, enqueue))
+    }
+
+    /// The machine this run's jobs use now (spec §3.3): its host, else (a record from before
+    /// hosts, in tests) its worker, else the worker of the op a job before placement left
+    /// (followed there whatever the default is now), else the default it will be placed on:
+    /// while the repo is unknown, the profile default.
+    pub(crate) fn run_host(&self, ctx: &Ctx) -> Host {
+        ctx.host.clone()
+            .or_else(|| ctx.worker.clone().map(Host::Worker))
+            .or_else(|| op_worker(ctx).map(|w| Host::Worker(w.into())))
+            .unwrap_or_else(|| crate::host::default_for(&self.profile, ctx.repo.as_deref()).0)
+    }
+
+    /// Spec §3.3 step 2: a `Default` choice becomes the repo's `run_on`, else the profile's,
+    /// else this machine, before the run's first worktree. A draining default leaves the host
+    /// unset and fails with `HostUnavailable`: the run waits for it (spec §3.5). An op a job
+    /// before placement left on a worker is finished there first: the run is placed after.
+    pub(crate) fn resolve_host(&self, key: &str, ctx: &mut Ctx) -> Result<()> {
+        // A legacy record with only `worker` (an older binary, a test) keeps that machine.
+        if ctx.host.is_some() || ctx.worker.is_some() || ctx.repo.is_none() || op_worker(ctx).is_some() {
+            return Ok(());
+        }
+        let (host, reason) = crate::host::default_for(&self.profile, ctx.repo.as_deref());
+        // A worker is placed under the settings lock (`workers_save` changes a root under it
+        // once the worker has no unfinished runs), and only as this serve loaded it.
+        let _lock = match host.worker() {
+            Some(w) => {
+                let lock = crate::settings::settings_lock(&self.root)?;
+                check_worker(&self.profile, w)?;
+                check_run_key(key, w)?;
+                self.check_loaded_worker(w)?;
+                Some(lock)
+            }
+            None => None,
+        };
+        let mut placed = ctx.clone();
+        crate::host::set_host(&mut placed, host.clone());
+        self.db(|c| {
+            // The host and its `placed` event are one write: a host is never left without it.
+            let tx = write_tx(c)?;
+            tx.execute("UPDATE issues SET ctx=?2 WHERE key=?1", params![key, serde_json::to_string(&placed)?])?;
+            crate::host::placed_event(&tx, key, &host, reason)?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        *ctx = placed;
+        Ok(())
+    }
+
+    /// Worker `w` as the settings have it now (read under the settings lock, which the caller
+    /// holds) is the one this serve loaded; otherwise the run waits for the reload.
+    fn check_loaded_worker(&self, w: &str) -> Result<()> {
+        let fresh = profile::load(&self.root, &self.profile.name)?;
+        check_worker(&fresh, w).map_err(|e| match crate::host::wait_cause(&e) {
+            Some(_) => e,
+            None => crate::host::HostUnavailable { host: w.into(), why: format!("removed from the settings: {e:#}") }.into(),
+        })?;
+        if fresh.workers.get(w) != self.profile.workers.get(w) {
+            return Err(crate::host::HostUnavailable { host: w.into(),
+                why: "changed in the settings since `dat serve` loaded them: the run waits for the reload".into() }.into());
+        }
+        Ok(())
+    }
+
+    /// Before a step that needs the run's worker: it takes the run, and answers a probe
+    /// (`HostUnavailable` otherwise, which makes the run wait).
+    async fn check_host(&self, key: &str, state: IssueState, ctx: &mut Ctx) -> Result<()> {
+        if worker_free(state) {
+            return Ok(());
+        }
+        self.host_ready(key, ctx).await
+    }
+
+    /// The run's machine can take its next step. A run whose repo is known gets its host
+    /// placed (without a probe: the step that needs the worker probes it). Otherwise its machine
+    /// is probed; an undecided run's profile default must also take new runs (spec §3.5).
+    async fn host_ready(&self, key: &str, ctx: &mut Ctx) -> Result<()> {
+        // A draining worker still finishes an op it has.
+        let undecided = ctx.host.is_none() && ctx.worker.is_none() && op_worker(ctx).is_none();
+        if undecided && ctx.repo.is_some() {
+            return self.resolve_host(key, ctx);
+        }
+        let Host::Worker(w) = self.run_host(ctx) else { return Ok(()) };
+        if undecided {
+            check_worker(&self.profile, &w)?;
+        }
+        check_run_key(key, &w)?;
+        self.remote(&w)?.probe(PROBE_LIMIT).await.map_err(|e| probe_failed(&w, e))?;
+        // An op the run has there started in the images it had then: it is settled, whatever
+        // they are now. Each new job checks them itself (`agent_job`).
+        if ctx.remote_op.is_some() {
+            return Ok(());
+        }
+        self.images_ready(&w, ctx, None).await
+    }
+
+    /// Worker `w` has the images the run needs (its agents', dat/proxy, and a stack repo's
+    /// box images: `worker::stale::needed`) as this laptop's setup builds them. One out of
+    /// date, or images that couldn't be judged, is a "fix it, then it goes on" wait
+    /// (`HostUnavailable`): `dat worker setup` rebuilds them while the run waits, and the next
+    /// probe finds it. A job checks its own `image` too.
+    async fn images_ready(&self, w: &str, ctx: &Ctx, image: Option<&str>) -> Result<()> {
+        let mut needed = crate::worker::stale::needed(&self.root, &self.profile, ctx.repo.as_deref());
+        needed.extend(image.map(String::from));
+        match self.remote(w)?.images_ready(IMAGES_LIMIT, &needed).await {
+            Ok(None) => Ok(()),
+            Ok(Some(why)) => Err(crate::host::HostUnavailable { host: w.into(), why }.into()),
+            Err(e) => Err(probe_failed(w, e)),
+        }
+    }
+
+    /// `WAITING_HOST` (spec §3.5): probe at most once a minute and resume exactly the state the
+    /// run left once its machine answers; after `host_wait`, ask in the Inbox (`retry` waits
+    /// again, `stop` ends the run). The wait keeps its start until the probe succeeds.
+    async fn waiting_host(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
+        let mut wait = ctx.host_wait.clone().context("WAITING_HOST without its wait")?;
+        let now = db::now();
+        let host = self.run_host(ctx).name().to_string();
+        if let Some(id) = ctx.inbox.clone() {
+            match self.inbox_answer(&id)? {
+                None => {
+                    ctx.note = Some(format!("waiting for {host}: {}", wait.why));
+                    return Ok(IssueState::WaitingHost);
+                }
+                Some(a) if a.trim().eq_ignore_ascii_case("stop") => {
+                    ctx.inbox = None;
+                    ctx.host_wait = None;
+                    return Ok(IssueState::Done);
+                }
+                Some(_) => {
+                    ctx.inbox = None;
+                    wait.wait_started_at = now;
+                    wait.next_probe = now;
+                }
+            }
+        }
+        if now >= wait.next_probe {
+            match self.host_ready(key, ctx).await {
+                Ok(()) => {
+                    ctx.host_wait = None;
+                    ctx.note = None;
+                    return Ok(wait.resume_state);
+                }
+                Err(e) => {
+                    let Some((_, why)) = crate::host::wait_cause(&e) else { return Err(e) };
+                    wait.why = why;
+                    wait.next_probe = now + PROBE_EVERY;
+                }
+            }
+        }
+        if now - wait.wait_started_at >= self.profile.host_wait_secs() && ctx.inbox.is_none() {
+            let work_on = has_work(ctx);
+            ctx.inbox = Some(self.inbox_add(key, "host_wait", &format!("{key}: {host} isn't answering"), json!({
+                "host": host, "reason": wait.why, "resume_state": wait.resume_state,
+                "waited_secs": now - wait.wait_started_at,
+                "can_move": work_on.is_none(), "move_blocked": work_on.map(|h| format!("already has work on {h}")),
+                "how": "answer `retry` to wait again or `stop` to end the run; with no worktree yet, it can move to another machine",
+            }))?);
+        }
+        ctx.note = Some(format!("waiting for {host}: {}", wait.why));
+        ctx.host_wait = Some(wait);
+        Ok(IssueState::WaitingHost)
+    }
+
+    /// Sets the run's repo. A `Default` run that moves to another repo before any work forgets
+    /// its machine, so the next step places it by the new repo's default (spec §3.3 step 2).
+    fn switch_repo(ctx: &mut Ctx, repo: Option<String>) {
+        if ctx.repo != repo && ctx.host_choice == HostChoice::Default && ctx.worktree.is_none() && ctx.worktree_intent.is_none() {
+            crate::host::unset_host(ctx);
+        }
+        ctx.repo = repo;
+    }
+
+    /// Applies a `dat move` request between steps (spec §3.6): the op the run left is cancelled
+    /// on its own (old) machine, the host becomes the target as an explicit choice, and a host
+    /// wait ends. A move that can't be applied (done, work on its machine, already there, a
+    /// target it can't take, an op that can't be cancelled) is refused with a `move_refused`
+    /// event and a note, and the run stays. Either way the request is consumed, and only the
+    /// one read here: a newer one is left for the next step. The new host, its `moved` event
+    /// and the consumed request are one write.
+    pub(crate) async fn apply_move(&self, key: &str, state: IssueState, ctx: &mut Ctx) -> Result<()> {
+        let row = self.db(|c| Ok(c.query_row("SELECT host, requested_at FROM move_requests WHERE key = ?1", [key],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).optional()?))?;
+        let Some((to, at)) = row.map(|(h, at)| (Host::parse(&h), at)) else { return Ok(()) };
+        // A worker is placed under the settings lock, as `resolve_host` places one (taken
+        // before `App::db`, the order everywhere).
+        let _lock = match to.worker().map(|_| crate::settings::settings_lock(&self.root)).transpose() {
+            Ok(lock) => lock,
+            Err(e) => return self.refuse_move(key, ctx, &to, at, e),
+        };
+        if let Err(e) = self.check_move(key, state, ctx, &to) {
+            return self.refuse_move(key, ctx, &to, at, e);
+        }
+        // Before the op is dropped: an unplaced run is on its op's worker.
+        let from = self.run_host(ctx).name().to_string();
+        // The op a crashed serve left: cancelled where it runs (never waits: without a
+        // connection the cancel goes out on the next one), then acked once the run forgot it.
+        let op_exec = match ctx.remote_op.clone() {
+            Some(r) => match self.cancel_left_op(ctx, &r).await {
+                Ok(exec) => Some((r, exec)),
+                Err(e) => return self.refuse_move(key, ctx, &to, at, e.context("cancelling its op")),
+            },
+            None => None,
+        };
+        ctx.remote_op = None;
+        self.settled.lock().unwrap().remove(key);
+        ctx.synced_sha = None;
+        crate::host::set_host(ctx, to.clone());
+        ctx.host_choice = HostChoice::Explicit(to.clone());
+        let card = if state == IssueState::WaitingHost {
+            let now = db::now();
+            if let Some(w) = ctx.host_wait.as_mut() {
+                w.wait_started_at = now;
+                w.next_probe = 0;
+            }
+            ctx.inbox.take()
+        } else {
+            None
+        };
+        let saved = serde_json::to_string(ctx)?;
+        self.db(|c| {
+            let tx = write_tx(c)?;
+            tx.execute("UPDATE issues SET ctx=?2 WHERE key=?1", params![key, saved])?;
+            consume_move(&tx, key, &to, at)?;
+            if let Some(id) = &card {
+                tx.execute("UPDATE inbox SET state='closed' WHERE id=?1", [id])?;
+            }
+            if let Some((r, _)) = op_exec.as_ref().filter(|(r, _)| r.outcome.is_none()) {
+                db::event(&tx, Some(key), Some(&r.job), "job_finished", &json!({"role": r.role, "error": format!("moved to {}", to.name())}))?;
+            }
+            db::event(&tx, Some(key), None, "moved", &json!({"from": from, "to": to.name()}))?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        if let Some((r, exec)) = op_exec {
+            if let Err(e) = exec.ack(&r.op) {
+                eprintln!("{key}: ack {}: {e:#}", r.op);
+            }
+        }
+        Ok(())
+    }
+
+    /// Cancels op `r` on the machine it runs on (its recorded worker, else the run's), unless it
+    /// already ended. Returns that machine's executor, for the ack.
+    async fn cancel_left_op(&self, ctx: &Ctx, r: &RemoteOp) -> Result<Arc<dyn Executor>> {
+        let exec: Arc<dyn Executor> = match &r.worker {
+            Some(w) => self.remote(w)?,
+            None => self.executor(ctx)?,
+        };
+        if r.outcome.is_none() {
+            exec.cancel(&r.op).await?;
+        }
+        Ok(exec)
+    }
+
+    /// The run stays where it is: the reason goes in its note and a `move_refused` event, and
+    /// the request (as read, at `at`) is consumed.
+    fn refuse_move(&self, key: &str, ctx: &mut Ctx, to: &Host, at: i64, e: anyhow::Error) -> Result<()> {
+        let reason = format!("{e:#}");
+        ctx.note = Some(format!("move to {} refused: {reason}", to.name()));
+        let saved = serde_json::to_string(ctx)?;
+        self.db(|c| {
+            let tx = write_tx(c)?;
+            tx.execute("UPDATE issues SET ctx=?2 WHERE key=?1", params![key, saved])?;
+            consume_move(&tx, key, to, at)?;
+            db::event(&tx, Some(key), None, "move_refused", &json!({"to": to.name(), "reason": reason}))?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Why run `key` can't move to `to` now, if it can't.
+    fn check_move(&self, key: &str, state: IssueState, ctx: &Ctx, to: &Host) -> Result<()> {
+        anyhow::ensure!(state != IssueState::Done, "{key} is done");
+        // Where it is already: placed, or with an op left on a worker (not a default it has
+        // yet to be placed on, which a move pins).
+        let on = ctx.host.clone().or_else(|| ctx.worker.clone().map(Host::Worker))
+            .or_else(|| op_worker(ctx).map(|w| Host::Worker(w.into())));
+        anyhow::ensure!(on.as_ref() != Some(to), "{key} is already on {}", to.name());
+        if let Some(h) = has_work(ctx) {
+            bail!("{key} already has work on {h}");
+        }
+        if let Some(w) = to.worker() {
+            check_worker(&self.profile, w)?;
+            check_run_key(key, w)?;
+            self.check_loaded_worker(w)?;
+        }
+        Ok(())
+    }
+
     /// The machine that owns this run (spec §3.1).
     pub(crate) fn executor(&self, ctx: &Ctx) -> Result<Arc<dyn Executor>> {
-        match &ctx.worker {
-            None => Ok(Arc::new(LocalExecutor::new(&self.root, self.profile.boxes.clone()))),
-            Some(name) => Ok(self.remote(name)?),
+        match self.run_host(ctx) {
+            Host::Local => Ok(Arc::new(LocalExecutor::new(&self.root, self.profile.boxes.clone()))),
+            Host::Worker(name) => Ok(self.remote(&name)?),
         }
     }
 
@@ -1451,6 +2102,64 @@ impl App {
         exec.ack(&r.op)
     }
 
+    /// A PR review's checkout at `head` on the run's machine (spec §5.2 step 5). The intent is
+    /// stored first, as `ensure_worktree` does, so a lost answer counts as work there.
+    pub(crate) async fn prepare_review_checkout(&self, key: &str, ctx: &mut Ctx, exec: &dyn Executor, repo_name: &str,
+        source: &Path, head: &str) -> Result<PathBuf> {
+        ctx.worktree_intent = Some(self.run_host(ctx));
+        self.save_ctx(key, ctx)?;
+        let made = exec.prepare_worktree(&WorktreeSpec {
+            key: key.into(), repo_name: repo_name.into(), branch: String::new(), start: head.into(),
+            source: Some(source.to_path_buf()), detached: true,
+        }).await;
+        let wt = match made {
+            Ok(wt) => wt,
+            Err(e) => {
+                // A definite answer: no checkout was made. A lost worker keeps the intent.
+                if crate::worker::settled_err(&e) {
+                    ctx.worktree_intent = None;
+                    self.save_ctx(key, ctx)?;
+                }
+                return Err(e);
+            }
+        };
+        let at = exec.head(&wt).await?;
+        anyhow::ensure!(at == head, "{key}: the review checkout is at {at}, not {head}");
+        // A checkout this serve prepared has nothing of a previous one to settle.
+        self.settled.lock().unwrap().insert(key.to_string());
+        ctx.worktree = Some(wt.clone());
+        ctx.worktree_intent = None;
+        self.save_ctx(key, ctx)?;
+        Ok(wt)
+    }
+
+    /// Ends the run's recorded op, settled or not, without using it: its job gets its end, the
+    /// executor forgets it. Reviewers are read-only, so there's no work to discard. The end
+    /// and the op's removal from the run are one write, so a retry doesn't end the job twice.
+    pub(crate) async fn drop_stale_op(&self, key: &str, ctx: &mut Ctx, why: &str) -> Result<()> {
+        let Some(r) = ctx.remote_op.clone() else { return Ok(()) };
+        let exec: Arc<dyn Executor> = match &r.worker {
+            Some(w) => self.remote(w)?,
+            None => self.executor(ctx)?,
+        };
+        if r.outcome.is_none() {
+            exec.cancel(&r.op).await?;
+        }
+        let mut next = ctx.clone();
+        next.remote_op = None;
+        let saved = serde_json::to_string(&next)?;
+        self.db(|c| {
+            let tx = write_tx(c)?;
+            db::event(&tx, Some(key), Some(&r.job), "job_finished",
+                &json!({"role": r.role, "credential": r.credential, "error": why, "cost_usd": 0.0}))?;
+            tx.execute("UPDATE issues SET ctx=?2 WHERE key=?1", params![key, saved])?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        ctx.remote_op = None;
+        exec.ack(&r.op)
+    }
+
     /// After a `dat serve` restart, before anything touches a worker run's worktree: follow the
     /// agent op it left running to its end (the next call of that role uses the outcome), or,
     /// with no op, drop uncommitted work, as `recover` does here. Only after a restart: a
@@ -1458,10 +2167,10 @@ impl App {
     /// states never need the worker: an op left there is followed once the run moves on.
     pub(crate) async fn settle_remote(&self, key: &str, state: IssueState, ctx: &mut Ctx) -> Result<()> {
         use IssueState::*;
-        if ctx.worker.is_none() {
+        if self.run_host(ctx).worker().is_none() {
             return Ok(());
         }
-        let waiting = matches!(state, NeedsInfo | PlanReview | LocalReview | Escalated | WaitingQuota | Done | CiWait | Uat | PrReady | PrMonitor);
+        let waiting = worker_free(state);
         let pending = !waiting && ctx.remote_op.as_ref().is_some_and(|r| r.outcome.is_none());
         let fresh = !self.settled.lock().unwrap().contains(key);
         let mark = || { self.settled.lock().unwrap().insert(key.to_string()); };
@@ -1477,6 +2186,12 @@ impl App {
         // The first step of this serve that sees the run. Its worktree is made only by
         // `ensure_worktree`, which marks the run settled: one that exists now is a prior serve's.
         if ctx.worktree.is_none() {
+            mark();
+            return Ok(());
+        }
+        // A review checkout (spec §5.6): its reviewers are read-only and every pass's detached
+        // prepare forces it, so there is nothing to drop. A pending op was settled above.
+        if matches!(state, ReviewContext | ReviewLoop) {
             mark();
             return Ok(());
         }
@@ -1511,6 +2226,8 @@ impl App {
                 self.event(key, "synced", json!({"sha": sha, "worker": exec.worker()}))?;
             }
             ctx.synced_sha = Some(sha);
+            // Where the checkpoint is: the Code review pane reads it there (spec §5.5).
+            ctx.source = Some(spec.source.clone());
             self.save_ctx(key, ctx)?;
         }
         Ok(())
@@ -1943,7 +2660,12 @@ impl App {
                 Ok(c.query_row("SELECT content_hash FROM issues WHERE key = ?1", [&issue.key], |r| r.get(0)).optional()?)
             })?;
             match known {
-                None => self.db(|c| enqueue(c, &issue, "trigger comment"))?,
+                None => {
+                    self.start_default_run(|c| {
+                        enqueue(c, &issue, "trigger comment")?;
+                        Ok(issue.key.clone())
+                    })?;
+                }
                 Some(h) if h != hash => {
                     if self.active.lock().unwrap().contains(&issue.key) {
                         continue; // picked up next poll, after the running step saved
@@ -2129,6 +2851,7 @@ impl App {
         let revision = crate::settings::revision(&self.root)?;
         let mut next_poll = 0;
         let mut next_reap = db::now() + 60;
+        let mut next_cleanup = 0;
         let mut next_mcp_check = 0;
         loop {
             if crate::settings::revision(&self.root)? != revision {
@@ -2152,6 +2875,10 @@ impl App {
             if db::now() >= next_reap {
                 next_reap = db::now() + 60;
                 tokio::spawn(self.clone().reap_boxes());
+            }
+            if db::now() >= next_cleanup {
+                next_cleanup = db::now() + 60;
+                tokio::spawn(self.clone().run_cleanups());
             }
             if db::now() >= next_mcp_check {
                 next_mcp_check = db::now() + 60;
@@ -2311,6 +3038,30 @@ mod tests {
     }
 
     #[test]
+    fn laptop_only_states_never_need_the_worker() {
+        use IssueState::*;
+        // Spec §5.6's `settle_remote` table: `MY_REVIEW`, `REVIEW_WATCH` and `WAITING_HOST` never
+        // contact the worker; `REVIEW_CONTEXT` and `REVIEW_LOOP` settle a pending op first
+        // (`a_restarted_serve_leaves_a_review_checkout_as_it_is`).
+        for s in [MyReview, ReviewWatch, WaitingHost, WaitingQuota, NeedsInfo, PlanReview, LocalReview, Escalated, Done, CiWait, Uat, PrReady, PrMonitor, Detected] {
+            assert!(worker_free(s), "{s:?}");
+        }
+        for s in [Triage, Planning, Chunks, CodeReview, Verify, PrDraft, ReviewContext, ReviewLoop] {
+            assert!(!worker_free(s), "{s:?}");
+        }
+        let lost = anyhow::Error::new(crate::worker::WorkerLost { worker: "w".into(), secs: 900, last: "refused".into() });
+        assert_eq!(crate::host::wait_cause(&lost).map(|c| c.0), Some("w".into()));
+        let mismatch = anyhow::Error::new(crate::worker::VersionMismatch { worker: "w".into(), theirs: 0 });
+        assert!(crate::host::wait_cause(&mismatch).is_none(), "a protocol mismatch escalates at once");
+        assert!(crate::host::wait_cause(&anyhow::anyhow!("run key")).is_none());
+        // A failed probe waits, unless the worker speaks another protocol (spec §3.5).
+        let failed = probe_failed("w", anyhow::anyhow!("connection refused"));
+        assert_eq!(crate::host::wait_cause(&failed).map(|c| c.0), Some("w".into()));
+        let mismatch = probe_failed("w", anyhow::Error::new(crate::worker::VersionMismatch { worker: "w".into(), theirs: 0 }));
+        assert!(crate::host::wait_cause(&mismatch).is_none() && mismatch.is::<crate::worker::VersionMismatch>());
+    }
+
+    #[test]
     fn reaper_flag_clears_after_a_panic() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let flag = AtomicBool::new(true);
@@ -2324,12 +3075,176 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn hosts_lists_this_machine_first_with_the_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(),
+            "workers:\n  desk: {ssh: mrc@desk.lan, root: ~/w, drain: true}\n  lab: {ssh: mrc@lab.lan, root: ~/w}\nrun_on: lab\n", "calc: {vcs: local}\n");
+        let p = profile::load(tmp.path(), "t").unwrap();
+        assert_eq!(hosts_json(tmp.path(), &p, None), json!({
+            "default": {"host": "lab", "reason": "profile default"},
+            "hosts": [{"name": "local", "drain": false, "reviews": true},
+                      {"name": "desk", "drain": true, "reviews": true},
+                      {"name": "lab", "drain": false, "reviews": true}]}));
+        assert_eq!(hosts_json(tmp.path(), &p, Some("calc"))["default"], json!({"host": "lab", "reason": "profile default"}));
+        // The last check found lab's images out of date: it shows why it takes no run.
+        crate::worker::stale::save(tmp.path(), "lab", &["dat/agent-base".into()]);
+        assert_eq!(hosts_json(tmp.path(), &p, None)["hosts"][2], json!({"name": "lab", "drain": false, "reviews": true,
+            "unavailable": "images out of date on lab (dat/agent-base) — run `dat worker setup lab`"}));
+        // Only images a run there needs count: calc has no `stack:`, so no dat/egress.
+        crate::worker::stale::save(tmp.path(), "lab", &["dat/egress".into()]);
+        assert!(hosts_json(tmp.path(), &p, Some("calc"))["hosts"][2].get("unavailable").is_none());
+        crate::worker::stale::save(tmp.path(), "lab", &[]);
+        assert!(hosts_json(tmp.path(), &p, None)["hosts"][2].get("unavailable").is_none(), "rebuilt");
+    }
+
     fn test_app(root: &std::path::Path, profile: profile::Profile, conn: Connection) -> App {
         App {
             profile, tracker: Tracker::Local { dir: root.into() }, creds: vec![], agents: Default::default(),
             model_override: None, conn: Mutex::new(conn), running: Default::default(), sem: tokio::sync::Semaphore::new(1),
-            active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(), root: root.into(),
+            active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(),
+            cleaning: Default::default(), cleanup_turns: Default::default(), root: root.into(),
         }
+    }
+
+    /// A laptop root whose repo `calc` (local VCS, no origin) has PR 1 from branch `feature`
+    /// (one commit on master's 3). Returns (root, src, PR head).
+    fn review_root() -> (tempfile::TempDir, PathBuf, String) {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        crate::worker::testing::repo_with_commits(&src, 3);
+        let g = |a: &[&str]| crate::worker::testing::git(&src, a);
+        g(&["checkout", "-qb", "feature"]);
+        std::fs::write(src.join("f"), "pr change").unwrap();
+        g(&["commit", "-qam", "pr"]);
+        let head = g(&["rev-parse", "HEAD"]);
+        g(&["checkout", "-q", "master"]);
+        profile::test_bundle(tmp.path(), "workers:\n  w: {root: /unused, command: ['true']}\n",
+            &format!("calc: {{vcs: local, source: '{}', base: master}}\n", src.display()));
+        let prs = tmp.path().join("data/local/prs/calc");
+        std::fs::create_dir_all(&prs).unwrap();
+        std::fs::write(prs.join("1.json"), json!({"pr": {"id": 1, "url": "local://calc/pr/1"}, "title": "t", "body": "b",
+            "branch": "feature", "author": "colleague", "reviewers": ["me"], "state": "OPEN"}).to_string()).unwrap();
+        (tmp, src, head)
+    }
+
+    /// Starts a review of `calc` PR 1. The settings lock comes before `App::db`, as in
+    /// `start_default_run`.
+    async fn enqueue_pr(app: &App, choice: &HostChoice) -> String {
+        let repo = app.profile.repos["calc"].clone();
+        let info = crate::vcs::Vcs::for_repo(&app.root, &repo).unwrap().pr_info(&repo, "calc", 1).await.unwrap();
+        let lock = crate::settings::settings_lock(&app.root).unwrap();
+        app.db(|c| start_run_locked(&lock, &app.root, &app.profile.name, c, choice,
+            |c| crate::review::enqueue_review_with_package(c, "calc", &info, "test", None, None, choice))).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_review_pass_is_pinned_then_checked_out_detached_then_activated() {
+        let (tmp, src, head) = review_root();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), db::open(&tmp.path().join("data/state.db")).unwrap());
+        let key = enqueue_pr(&app, &HostChoice::Default).await;
+        app.step(&key).await.unwrap(); // DETECTED → REVIEW_CONTEXT
+        app.step(&key).await.unwrap(); // the pass
+        let (state, _, ctx) = app.load(&key).unwrap();
+        assert_eq!(state, IssueState::ReviewLoop);
+        let r = ctx.review.clone().unwrap();
+        assert_eq!((r.gen, r.head.as_str(), r.pending.is_none()), (1, head.as_str(), true));
+        assert_eq!(crate::worker::testing::git(&src, &["rev-parse", &format!("refs/dat/{key}/1/head")]), head);
+        let wt = ctx.worktree.clone().unwrap();
+        assert_eq!(git::head(&wt).unwrap(), head);
+        assert!(crate::worker::testing::git(&wt, &["status", "--porcelain", "--branch"]).contains("HEAD (no branch)"), "detached");
+        assert_eq!(ctx.source.as_deref(), Some(src.as_path()));
+        assert!(ctx.worktree_intent.is_none());
+        let pass: Value = app.db(|c| Ok(c.query_row("SELECT json FROM events WHERE kind='review_pass'", [], |r| r.get::<_, String>(0))?))
+            .map(|s| serde_json::from_str(&s).unwrap()).unwrap();
+        assert_eq!((pass["gen"].as_u64(), pass["head"].as_str()), (Some(1), Some(head.as_str())));
+    }
+
+    #[tokio::test]
+    async fn a_retry_finishes_the_same_pending_pass() {
+        let (tmp, src, head) = review_root();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), db::open(&tmp.path().join("data/state.db")).unwrap());
+        let key = enqueue_pr(&app, &HostChoice::Default).await;
+        app.step(&key).await.unwrap();
+        // A non-git directory where the checkout goes: prepare fails after the pass is recorded.
+        let wt = tmp.path().join("data/worktrees").join(&key);
+        std::fs::create_dir_all(&wt).unwrap();
+        let (state, _, mut ctx) = app.load(&key).unwrap();
+        // A reviewer's op of an earlier pass: ended once, never used by this one.
+        ctx.remote_op = Some(RemoteOp { op: "op-old".into(), job: "job-old".into(), role: "code_reviewer".into(), ..Default::default() });
+        app.save_ctx(&key, &ctx).unwrap();
+        assert!(app.review_context(&key, &mut ctx).await.is_err());
+        let saved = app.load(&key).unwrap().2;
+        assert!(saved.remote_op.is_none());
+        let pending = saved.review.unwrap().pending.unwrap();
+        assert_eq!((pending.gen, pending.head.as_str()), (1, head.as_str()));
+        // The retry finishes generation 1 at the pinned head.
+        std::fs::remove_dir(&wt).unwrap();
+        let (_, _, mut ctx) = app.load(&key).unwrap();
+        assert_eq!(app.review_context(&key, &mut ctx).await.unwrap(), IssueState::ReviewLoop);
+        let r = ctx.review.unwrap();
+        assert_eq!((r.gen, r.head.as_str(), r.info.head.as_str()), (1, head.as_str(), head.as_str()));
+        assert_eq!(crate::worker::testing::git(&src, &["rev-parse", &format!("refs/dat/{key}/1/head")]), head);
+        assert_eq!(state, IssueState::ReviewContext);
+        let ended: Vec<String> = app.db(|c| Ok(c.prepare("SELECT json FROM events WHERE kind='job_finished' AND job_id='job-old'")?
+            .query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)).unwrap();
+        assert_eq!(ended.len(), 1, "{ended:?}");
+        assert!(ended[0].contains("stale: a new review pass"), "{ended:?}");
+    }
+
+    #[tokio::test]
+    async fn a_pending_pass_the_pr_moved_past_is_replaced_by_a_new_generation() {
+        let (tmp, src, head) = review_root();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), db::open(&tmp.path().join("data/state.db")).unwrap());
+        let key = enqueue_pr(&app, &HostChoice::Default).await;
+        app.step(&key).await.unwrap();
+        let wt = tmp.path().join("data/worktrees").join(&key);
+        std::fs::create_dir_all(&wt).unwrap();
+        let (_, _, mut ctx) = app.load(&key).unwrap();
+        assert!(app.review_context(&key, &mut ctx).await.is_err());
+        let pending = app.load(&key).unwrap().2.review.unwrap().pending.unwrap();
+        assert_eq!((pending.gen, pending.head.as_str()), (1, head.as_str()));
+        // The PR moves between the pending pass's record and its activation.
+        let g = |a: &[&str]| crate::worker::testing::git(&src, a);
+        g(&["checkout", "-q", "feature"]);
+        std::fs::write(src.join("f"), "moved").unwrap();
+        g(&["commit", "-qam", "moved"]);
+        let moved = g(&["rev-parse", "HEAD"]);
+        g(&["checkout", "-q", "master"]);
+        std::fs::remove_dir(&wt).unwrap();
+        let (_, _, mut ctx) = app.load(&key).unwrap();
+        assert_eq!(app.review_context(&key, &mut ctx).await.unwrap(), IssueState::ReviewLoop);
+        let r = ctx.review.clone().unwrap();
+        assert_eq!((r.gen, r.head.as_str(), r.info.head.as_str()), (2, moved.as_str(), moved.as_str()), "a pass for the PR's head");
+        assert!(r.pending.is_none());
+        assert_eq!(git::head(&ctx.worktree.clone().unwrap()).unwrap(), moved);
+        assert_eq!(g(&["rev-parse", &format!("refs/dat/{key}/2/head")]), moved);
+        assert!(g(&["for-each-ref", "--format=%(refname)", &format!("refs/dat/{key}/1/")]).is_empty(), "old generation's refs dropped");
+        app.save(&key, IssueState::ReviewContext, IssueState::ReviewLoop, Some(IssueState::ReviewContext), &ctx).unwrap();
+        let pass: Value = app.db(|c| Ok(c.query_row("SELECT json FROM events WHERE kind='review_pass'", [], |r| r.get::<_, String>(0))?))
+            .map(|s| serde_json::from_str(&s).unwrap()).unwrap();
+        assert_eq!((pass["gen"].as_u64(), pass["head"].as_str()), (Some(2), Some(moved.as_str())));
+    }
+
+    #[tokio::test]
+    async fn a_review_pass_is_logged_once_with_the_save_that_activates_it() {
+        let (tmp, _src, head) = review_root();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), db::open(&tmp.path().join("data/state.db")).unwrap());
+        let key = enqueue_pr(&app, &HostChoice::Default).await;
+        app.step(&key).await.unwrap(); // DETECTED → REVIEW_CONTEXT
+        let passes = || app.db(|c| Ok(c.prepare("SELECT json FROM events WHERE kind='review_pass'")?
+            .query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?)).unwrap();
+        // The pass is activated, then the step dies before its save: nothing is logged.
+        let (_, _, mut ctx) = app.load(&key).unwrap();
+        assert_eq!(app.review_context(&key, &mut ctx).await.unwrap(), IssueState::ReviewLoop);
+        assert!(passes().is_empty());
+        // The retry finishes the same pending pass and logs it once, with the REVIEW_LOOP save.
+        app.step(&key).await.unwrap();
+        assert_eq!(app.load(&key).unwrap().0, IssueState::ReviewLoop);
+        let logged = passes();
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        let pass: Value = serde_json::from_str(&logged[0]).unwrap();
+        assert_eq!((pass["gen"].as_u64(), pass["head"].as_str()), (Some(1), Some(head.as_str())));
     }
 
     #[test]
@@ -2414,8 +3329,8 @@ mod tests {
         profile::test_bundle(tmp.path(), "workers:\n  desk: {ssh: mrc@desk-pc.lan, root: ~/dat-worker, jobs: 2}\n", "{}\n");
         let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
         let issue: Issue = serde_json::from_str(r#"{"key":"W-1","summary":"test"}"#).unwrap();
-        enqueue(&conn, &issue, "test").unwrap();
-        pin_worker(&conn, "W-1", "desk").unwrap();
+        let desk = HostChoice::Explicit(Host::Worker("desk".into()));
+        start_run(tmp.path(), "t", &conn, &desk, |c| { enqueue_with_package(c, &issue, "test", None, None, &desk)?; Ok("W-1".into()) }).unwrap();
         let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
         let (_, _, ctx) = app.load("W-1").unwrap();
         assert_eq!(ctx.worker.as_deref(), Some("desk"));
@@ -2432,19 +3347,74 @@ mod tests {
         }).unwrap();
     }
 
+    fn ctx_of(c: &Connection, key: &str) -> Ctx {
+        serde_json::from_str(&c.query_row("SELECT ctx FROM issues WHERE key = ?1", [key], |r| r.get::<_, String>(0)).unwrap()).unwrap()
+    }
+
+    fn placed(c: &Connection, key: &str) -> Vec<(String, String)> {
+        c.prepare("SELECT json_extract(json, '$.machine'), json_extract(json, '$.reason') FROM events WHERE kind = 'placed' AND team_id = ?1 ORDER BY seq")
+            .unwrap().query_map([key], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+    }
+
+    fn test_selection() -> crate::packages::Selection {
+        crate::packages::Selection { id: "team".into(), version: 1, subagents: false, claude: true, codex: false }
+    }
+
+    /// `dat start`: enqueue through `start_run` with `choice`, as main.rs does.
+    fn start_ticket(root: &Path, c: &Connection, key: &str, choice: &crate::host::HostChoice) -> Result<String> {
+        let issue: Issue = serde_json::from_value(json!({"key": key, "summary": "t"})).unwrap();
+        start_run(root, "t", c, choice, |c| { enqueue_with_package(c, &issue, "manual", Some(test_selection()), None, choice)?; Ok(key.to_string()) })
+    }
+
     #[test]
-    fn start_on_enqueues_pins_and_places_together() {
+    fn every_new_run_records_its_host_choice() {
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("state.db");
+        profile::test_bundle(tmp.path(), "workers:\n  desk: {ssh: mrc@desk-pc.lan, root: ~/dat-worker}\n  off: {ssh: mrc@off.lan, root: ~/w, drain: true}\n", "calc: {vcs: local}\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let start = |k: &str, choice: HostChoice| start_ticket(tmp.path(), &conn, k, &choice);
+        start("H-1", HostChoice::Default).unwrap();
+        assert_eq!((ctx_of(&conn, "H-1").host, ctx_of(&conn, "H-1").host_choice), (None, HostChoice::Default));
+        assert!(placed(&conn, "H-1").is_empty(), "decided once the repo is known");
+        start("H-2", HostChoice::Explicit(Host::Local)).unwrap();
+        assert_eq!(ctx_of(&conn, "H-2").host, Some(Host::Local));
+        start("H-3", HostChoice::Explicit(Host::Worker("desk".into()))).unwrap();
+        assert_eq!(ctx_of(&conn, "H-3").worker.as_deref(), Some("desk"));
+        assert_eq!(placed(&conn, "H-3"), [("desk".to_string(), "--on".to_string())]);
+        let e = start("H-4", HostChoice::Explicit(Host::Worker("lab".into()))).unwrap_err().to_string();
+        assert!(e.contains("unknown worker lab"), "{e}");
+        let e = start("H-5", HostChoice::Explicit(Host::Worker("off".into()))).unwrap_err().to_string();
+        assert!(e.contains("worker off is draining") && e.contains("dat worker drain off --undo"), "{e}");
+        let e = start("H.6", HostChoice::Explicit(Host::Worker("desk".into()))).unwrap_err().to_string();
+        assert!(e.contains("can't run on worker desk"), "{e}");
+        assert!(conn.query_row("SELECT 1 FROM issues WHERE key IN ('H-4','H-5','H.6')", [], |_| Ok(())).is_err(), "a refused start writes nothing");
+        // A failed start (already with the team) writes no second placement.
+        assert!(start("H-3", HostChoice::Explicit(Host::Worker("desk".into()))).is_err());
+        assert_eq!(placed(&conn, "H-3").len(), 1);
+        // A review goes to a worker as an issue does.
+        let info = crate::vcs::PrInfo { id: 7, state: "OPEN".into(), head: "h".into(), ..Default::default() };
+        let desk = HostChoice::Explicit(Host::Worker("desk".into()));
+        let key = start_run(tmp.path(), "t", &conn, &desk, |c| crate::review::enqueue_review_with_package(c, "calc", &info, "manual", None, None, &desk)).unwrap();
+        assert_eq!(ctx_of(&conn, &key).host, Some(Host::Worker("desk".into())));
+        assert_eq!(placed(&conn, &key), [("desk".to_string(), "--on".to_string())]);
+        let info = crate::vcs::PrInfo { id: 8, ..info };
+        let local = HostChoice::Explicit(Host::Local);
+        let key = start_run(tmp.path(), "t", &conn, &local, |c| crate::review::enqueue_review_with_package(c, "calc", &info, "manual", None, None, &local)).unwrap();
+        assert_eq!(ctx_of(&conn, &key).host, Some(Host::Local));
+    }
+
+    #[test]
+    fn start_run_waits_for_a_writer_instead_of_failing_busy() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "workers:\n  desk: {ssh: mrc@desk-pc.lan, root: ~/dat-worker}\n", "{}\n");
+        let path = tmp.path().join("data/state.db");
         let conn = db::open(&path).unwrap();
-        let issue: Issue = serde_json::from_str(r#"{"key":"W-2","summary":"test"}"#).unwrap();
-        let pkg = || crate::packages::Selection { id: "team".into(), version: 1, subagents: false, claude: true, codex: false };
         // A serve writing at the same moment: we wait for its lock instead of failing with SQLITE_BUSY.
         let other = db::open(&path).unwrap();
         other.execute_batch("BEGIN IMMEDIATE").unwrap();
         other.execute("INSERT INTO issues (key, state, ctx, created_at, updated_at) VALUES ('X-1', 'DONE', '{}', 0, 0)", []).unwrap();
+        let root = tmp.path().to_path_buf();
         let started = std::thread::spawn(move || {
-            start_manual(&conn, &issue, pkg(), None, Some("desk")).map(|_| conn)
+            start_ticket(&root, &conn, "W-2", &HostChoice::Explicit(Host::Worker("desk".into()))).map(|_| conn)
         });
         std::thread::sleep(std::time::Duration::from_millis(200));
         other.execute_batch("COMMIT").unwrap();
@@ -2453,25 +3423,20 @@ mod tests {
             "SELECT state, json_extract(ctx, '$.worker'), json_extract(ctx, '$.package.id') FROM issues WHERE key = 'W-2'", [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
         assert_eq!((state.as_str(), worker.as_deref(), package.as_deref()), ("DETECTED", Some("desk"), Some("team")));
-        let placed = |c: &Connection| c.query_row("SELECT COUNT(*) FROM events WHERE kind = 'placed' AND team_id = 'W-2'", [], |r| r.get::<_, u32>(0)).unwrap();
-        assert_eq!(placed(&conn), 1);
-        // A failed start writes nothing: no second placement for a run already with the team.
-        let issue: Issue = serde_json::from_str(r#"{"key":"W-2","summary":"test"}"#).unwrap();
-        assert!(start_manual(&conn, &issue, pkg(), None, Some("desk")).is_err());
-        assert_eq!(placed(&conn), 1);
+        assert_eq!(placed(&conn, "W-2").len(), 1);
     }
 
     #[test]
-    fn start_on_rechecks_the_worker_under_the_settings_lock() {
+    fn start_run_rechecks_the_worker_under_the_settings_lock() {
         let tmp = tempfile::tempdir().unwrap();
         profile::test_bundle(tmp.path(), "workers:\n  desk: {ssh: mrc@desk-pc.lan, root: ~/dat-worker}\n", "{}\n");
         let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
-        let issue: Issue = serde_json::from_str(r#"{"key":"W-3","summary":"test"}"#).unwrap();
-        let pkg = crate::packages::Selection { id: "team".into(), version: 1, subagents: false, claude: true, codex: false };
         // `dat worker rm desk` holds the lock and removes the worker meanwhile.
         let rm = crate::settings::settings_lock(tmp.path()).unwrap();
         let root = tmp.path().to_path_buf();
-        let started = std::thread::spawn(move || start_on(&root, "t", &conn, &issue, pkg, None, "desk").map(|_| ()));
+        let started = std::thread::spawn(move || {
+            start_ticket(&root, &conn, "W-3", &HostChoice::Explicit(Host::Worker("desk".into()))).map(|_| ())
+        });
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(!started.is_finished(), "start waits for the lock");
         std::fs::write(tmp.path().join("config/local/t/profile.yaml"), "{}\n").unwrap();
@@ -2481,17 +3446,17 @@ mod tests {
     }
 
     #[test]
-    fn a_drained_worker_takes_no_new_runs() {
+    fn every_start_waits_for_the_settings_lock() {
         let tmp = tempfile::tempdir().unwrap();
-        profile::test_bundle(tmp.path(), "workers:\n  desk: {ssh: mrc@desk-pc.lan, root: ~/dat-worker, drain: true}\n", "{}\n");
-        let p = profile::load(tmp.path(), "t").unwrap();
-        let e = check_worker(&p, "desk").unwrap_err().to_string();
-        assert!(e.contains("worker desk is draining") && e.contains("dat worker drain desk --undo"), "{e}");
+        profile::test_bundle(tmp.path(), "{}\n", "{}\n");
         let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
-        let issue: Issue = serde_json::from_str(r#"{"key":"W-4","summary":"test"}"#).unwrap();
-        let pkg = crate::packages::Selection { id: "team".into(), version: 1, subagents: false, claude: true, codex: false };
-        let e = start_on(tmp.path(), "t", &conn, &issue, pkg, None, "desk").map(|_| ()).unwrap_err().to_string();
-        assert!(e.contains("is draining"), "{e}");
+        let lock = crate::settings::settings_lock(tmp.path()).unwrap();
+        let root = tmp.path().to_path_buf();
+        let started = std::thread::spawn(move || start_ticket(&root, &conn, "W-5", &HostChoice::Default).map(|_| ()));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!started.is_finished(), "a Default start waits for the lock too (spec §3.3)");
+        drop(lock);
+        started.join().unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -2508,7 +3473,8 @@ mod tests {
             tracker: crate::tracker::Tracker::Local { dir: tmp.path().into() },
             creds: vec![], agents: Default::default(), model_override: None,
             conn: std::sync::Mutex::new(conn), running: Default::default(),
-            sem: tokio::sync::Semaphore::new(1), active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(), root,
+            sem: tokio::sync::Semaphore::new(1), active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(),
+            cleaning: Default::default(), cleanup_turns: Default::default(), root,
         };
         for key in ["PKG-1", review.as_str()] {
             let before = serde_json::to_value(app.load(key).unwrap().2).unwrap();
@@ -2532,6 +3498,7 @@ mod tests {
             creds: vec![], agents: Default::default(), model_override: None,
             conn: Mutex::new(conn), running: Default::default(),
             sem: tokio::sync::Semaphore::new(1), active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(),
+            cleaning: Default::default(), cleanup_turns: Default::default(),
             root: tmp.path().into(),
         };
         let open = |key: &str| app.db(|c| Ok(c.query_row(
@@ -2768,6 +3735,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_worker_review_drafts_carried_comments_from_this_machine() {
+        let f = review_fixture();
+        let (_, _, mut ctx) = f.app.load(&f.key).unwrap();
+        // The checkout is on the worker; this machine has the pinned pass in its source.
+        ctx.source = Some(f.src.clone());
+        ctx.worktree = Some("/on/the/worker/calc-pr7".into());
+        crate::host::set_host(&mut ctx, Host::Worker("w".into()));
+        ctx.review.as_mut().unwrap().carried = vec![json!({"file": "a.txt", "line": 1, "text": "mine", "from": "0ld"}),
+                                                    json!({"file": "z.txt", "line": 1, "text": "gone", "from": "0ld"})];
+        assert_eq!(f.app.draft_ready(&f.key, &mut ctx).unwrap(), IssueState::MyReview);
+        let r = ctx.review.unwrap();
+        assert!(r.carried.is_empty());
+        let anchors: Vec<_> = r.findings.iter().filter(|x| x["source"] == "carried").map(|x| (x["comment"].clone(), x["anchor"].clone())).collect();
+        assert_eq!(anchors, [(json!("mine"), json!("line")), (json!("gone"), json!("outside_diff"))]);
+    }
+
+    #[tokio::test]
+    async fn a_pr_closed_while_posting_leaves_its_cleanup_with_the_done() {
+        let f = review_fixture();
+        // Submitted while watching: the watch posts it, and `post_review` finds the PR merged.
+        f.set_state(IssueState::ReviewWatch);
+        f.submit("sub-1", json!({"verdict": "comment", "summary": "", "comments": [{"file": "a.txt", "line": 1, "text": "mine"}]}));
+        std::fs::write(f.prs.join("7.json"), json!({"pr": {"id": 7, "url": "local://calc/pr/7"}, "branch": "feature", "state": "MERGED"}).to_string()).unwrap();
+        f.app.step(&f.key).await.unwrap();
+        assert_eq!(f.app.load(&f.key).unwrap().0, IssueState::Done);
+        assert!(f.posted().is_empty());
+        assert_eq!(f.row_state("review"), ["closed"]);
+        // `finish_review` wrote the DONE, so the step's own save of it adds no second row.
+        let rows = f.app.db(|c| db::due_cleanups(c, i64::MAX)).unwrap();
+        assert_eq!(rows.iter().map(|r| (r.key.as_str(), r.host.as_str())).collect::<Vec<_>>(), [(f.key.as_str(), "local")]);
+    }
+
+    #[tokio::test]
     async fn a_retried_stale_refusal_carries_my_comments_once() {
         let f = review_fixture();
         let (_, _, mut ctx) = f.app.load(&f.key).unwrap();
@@ -2935,6 +3935,7 @@ mod tests {
             creds: vec![], agents: Default::default(), model_override: None,
             conn: Mutex::new(conn), running: Default::default(),
             sem: tokio::sync::Semaphore::new(1), active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(),
+            cleaning: Default::default(), cleanup_turns: Default::default(),
             root: tmp.path().into(),
         };
         let dir = tmp.path().join("data/local/prs/calc");
@@ -2999,7 +4000,8 @@ mod tests {
             tracker: Tracker::Local { dir: tmp.path().into() },
             creds: vec![], model_override: None, conn: Mutex::new(conn),
             running: Default::default(), sem: tokio::sync::Semaphore::new(0),
-            active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(), root,
+            active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(),
+            cleaning: Default::default(), cleanup_turns: Default::default(), root,
         };
         let stop = async {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -3073,19 +4075,18 @@ mod tests {
     #[test]
     fn run_keys_a_worker_cant_name_are_refused_at_placement() {
         let tmp = tempfile::tempdir().unwrap();
-        let conn = db::open(&tmp.path().join("state.db")).unwrap();
-        let pkg = || crate::packages::Selection { id: "team".into(), version: 1, subagents: false, claude: true, codex: false };
+        profile::test_bundle(tmp.path(), "workers:\n  desk: {ssh: mrc@desk-pc.lan, root: ~/dat-worker}\n", "{}\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
         let long = "W".repeat(65);
         for key in ["W.1", "W/1", long.as_str()] {
-            let issue: Issue = serde_json::from_value(json!({"key": key, "summary": "test"})).unwrap();
-            let e = start_manual(&conn, &issue, pkg(), None, Some("desk")).unwrap_err().to_string();
+            let e = start_ticket(tmp.path(), &conn, key, &HostChoice::Explicit(Host::Worker("desk".into()))).unwrap_err().to_string();
             assert!(e.contains("can't run on worker desk") && e.contains(key), "{e}");
             let rows: u32 = conn.query_row("SELECT COUNT(*) FROM issues WHERE key = ?1", [key], |r| r.get(0)).unwrap();
             assert_eq!(rows, 0, "nothing enqueued for {key}");
         }
         // This machine takes them as before.
-        let issue: Issue = serde_json::from_str(r#"{"key":"W.1","summary":"test"}"#).unwrap();
-        start_manual(&conn, &issue, pkg(), None, None).unwrap();
+        start_ticket(tmp.path(), &conn, "W.1", &HostChoice::Default).unwrap();
+        start_ticket(tmp.path(), &conn, "W/1", &HostChoice::Explicit(Host::Local)).unwrap();
     }
 
     #[test]
@@ -3097,6 +4098,460 @@ mod tests {
         assert!(!App::untouched(&ctx));
         ctx.synced_sha = None;
         assert!(App::untouched(&ctx));
+    }
+
+    fn two_worker_app(tmp: &Path) -> App {
+        profile::test_bundle(tmp,
+            "workers:\n  desk: {ssh: mrc@desk-pc.lan, root: ~/w}\n  lab: {ssh: mrc@lab.lan, root: ~/w}\nrun_on: desk\n",
+            "aym: {vcs: local}\ncalc: {vcs: local}\n");
+        std::fs::write(tmp.join("config/local/t/repos.yaml"), "aym: {run_on: lab}\n").unwrap();
+        let conn = db::open(&tmp.join("data/state.db")).unwrap();
+        test_app(tmp, profile::load(tmp, "t").unwrap(), conn)
+    }
+
+    #[tokio::test]
+    async fn a_default_host_is_resolved_once_the_repo_is_known() {
+        use crate::host::{set_host, Host, HostChoice};
+        let tmp = tempfile::tempdir().unwrap();
+        let app = two_worker_app(tmp.path());
+        // Before the repo is known, jobs run on the profile default; nothing is decided.
+        let mut ctx = Ctx::default();
+        assert_eq!(app.executor(&ctx).unwrap().worker(), Some("desk"));
+        app.resolve_host("K-0", &mut ctx).unwrap();
+        assert_eq!(ctx.host, None);
+        for (key, repo, want, reason) in [("K-1", "aym", "lab", "repo default"), ("K-2", "calc", "desk", "profile default")] {
+            let mut ctx = Ctx { repo: Some(repo.into()), ..Default::default() };
+            app.resolve_host(key, &mut ctx).unwrap();
+            assert_eq!((ctx.host.clone(), ctx.worker.as_deref()), (Some(Host::Worker(want.into())), Some(want)));
+            app.resolve_host(key, &mut ctx).unwrap(); // once only
+            app.db(|c| { assert_eq!(placed(c, key), [(want.to_string(), reason.to_string())]); Ok(()) }).unwrap();
+        }
+        // An explicit host is never re-resolved.
+        let mut ctx = Ctx { repo: Some("aym".into()), host_choice: HostChoice::Explicit(Host::Local), ..Default::default() };
+        set_host(&mut ctx, Host::Local);
+        app.resolve_host("K-3", &mut ctx).unwrap();
+        assert_eq!(ctx.host, Some(Host::Local));
+        // A review run goes to its default worker as an issue does.
+        let mut ctx = Ctx { repo: Some("calc".into()), review: Some(Default::default()), ..Default::default() };
+        app.resolve_host("K-4", &mut ctx).unwrap();
+        assert_eq!(ctx.host, Some(Host::Worker("desk".into())));
+        app.db(|c| { assert_eq!(placed(c, "K-4"), [("desk".to_string(), "profile default".to_string())]); Ok(()) }).unwrap();
+    }
+
+    /// A worker's root changes under the settings lock (`workers_save`): a default placement
+    /// waits for it, and places a run only on a worker the fresh config still has as loaded.
+    #[test]
+    fn default_placement_waits_for_the_settings_lock_and_rechecks_the_worker() {
+        use crate::host::Host;
+        let tmp = tempfile::tempdir().unwrap();
+        let app = two_worker_app(tmp.path());
+        let lock = crate::settings::settings_lock(tmp.path()).unwrap();
+        let mut ctx = Ctx { repo: Some("aym".into()), ..Default::default() };
+        std::thread::scope(|s| {
+            let placing = s.spawn(|| app.resolve_host("K-1", &mut ctx));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!placing.is_finished(), "placement waits for the settings lock");
+            std::fs::write(tmp.path().join("config/local/t/profile.yaml"),
+                "workers:\n  desk: {ssh: mrc@desk-pc.lan, root: ~/w}\n  lab: {ssh: mrc@lab.lan, root: ~/elsewhere}\nrun_on: desk\n").unwrap();
+            drop(lock);
+            let e = placing.join().unwrap().unwrap_err();
+            assert!(crate::host::wait_cause(&e).is_some_and(|(h, _)| h == "lab"), "{e:#}");
+        });
+        assert_eq!(ctx.host, None);
+        app.db(|c| { assert!(placed(c, "K-1").is_empty()); Ok(()) }).unwrap();
+        // Once the serve reloads the settings, the run is placed.
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), app.conn.into_inner().unwrap());
+        app.resolve_host("K-1", &mut ctx).unwrap();
+        assert_eq!(ctx.host, Some(Host::Worker("lab".into())));
+    }
+
+    /// Lock order is the settings lock, then `App::db`, everywhere: a run that `poll` (or
+    /// `poll_reviews`) starts waits for the settings lock without holding the db, so a step
+    /// placing a worker (settings lock, then db) can't deadlock with it.
+    #[test]
+    fn a_polled_start_waits_for_the_settings_lock_outside_the_db() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = two_worker_app(tmp.path());
+        let lock = crate::settings::settings_lock(tmp.path()).unwrap();
+        let issue: Issue = serde_json::from_str(r#"{"key":"P-1","summary":"test"}"#).unwrap();
+        std::thread::scope(|s| {
+            let polled = s.spawn(|| app.start_default_run(|c| { enqueue(c, &issue, "trigger comment")?; Ok("P-1".into()) }));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!polled.is_finished(), "the start waits for the settings lock");
+            // What a placing step does next while holding the settings lock: use the db.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let app = &app;
+            s.spawn(move || { let _ = app.db(|_| Ok(())); let _ = tx.send(()); });
+            let free = rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok();
+            drop(lock);
+            assert!(free, "the db is free while the start waits for the settings lock");
+            assert_eq!(polled.join().unwrap().unwrap(), "P-1");
+        });
+        app.db(|c| { assert_eq!(c.query_row("SELECT state FROM issues WHERE key = 'P-1'", [], |r| r.get::<_, String>(0))?, "DETECTED"); Ok(()) }).unwrap();
+    }
+
+    /// Spec §3.3: a placement and its `placed` event are one write; a crash between them can't
+    /// leave a host that is never placed again.
+    #[test]
+    fn a_placement_is_saved_with_its_event_or_not_at_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = two_worker_app(tmp.path());
+        app.db(|c| {
+            c.execute(r#"INSERT INTO issues (key, state, ctx, created_at, updated_at) VALUES ('K-1', 'TRIAGE', '{"repo":"aym"}', 0, 0)"#, [])?;
+            c.execute_batch("CREATE TRIGGER crash BEFORE INSERT ON events WHEN NEW.kind = 'placed' BEGIN SELECT RAISE(ABORT, 'crash'); END")?;
+            Ok(())
+        }).unwrap();
+        let mut ctx = Ctx { repo: Some("aym".into()), ..Default::default() };
+        assert!(app.resolve_host("K-1", &mut ctx).is_err());
+        let mut stored = app.load("K-1").unwrap().2;
+        assert_eq!(stored.host, None, "no host without its placed event");
+        app.db(|c| { c.execute_batch("DROP TRIGGER crash")?; Ok(()) }).unwrap();
+        app.resolve_host("K-1", &mut stored).unwrap();
+        assert_eq!(app.load("K-1").unwrap().2.worker.as_deref(), Some("lab"));
+        app.db(|c| { assert_eq!(placed(c, "K-1"), [("lab".to_string(), "repo default".to_string())]); Ok(()) }).unwrap();
+    }
+
+    /// Spec §3.3 step 2: a re-triage onto another repo before any work re-resolves a `Default`
+    /// host to the new repo's default; work, or an explicit host, keeps the machine.
+    #[tokio::test]
+    async fn a_default_run_that_changes_repo_before_work_is_placed_again() {
+        use crate::host::{set_host, Host, HostChoice};
+        let tmp = tempfile::tempdir().unwrap();
+        let app = two_worker_app(tmp.path());
+        let mut ctx = Ctx { repo: Some("aym".into()), ..Default::default() };
+        app.resolve_host("K-1", &mut ctx).unwrap();
+        assert_eq!(ctx.host, Some(Host::Worker("lab".into())));
+        App::switch_repo(&mut ctx, Some("aym".into())); // same repo: nothing changes
+        assert_eq!(ctx.host, Some(Host::Worker("lab".into())));
+        App::switch_repo(&mut ctx, Some("calc".into()));
+        assert_eq!((ctx.host.clone(), ctx.worker.clone(), ctx.repo.as_deref()), (None, None, Some("calc")));
+        app.resolve_host("K-1", &mut ctx).unwrap();
+        assert_eq!(ctx.host, Some(Host::Worker("desk".into())));
+        app.db(|c| { assert_eq!(placed(c, "K-1"), [("lab".into(), "repo default".into()), ("desk".into(), "profile default".into())]); Ok(()) }).unwrap();
+        // A worktree that survives the switch (work was done) keeps its machine.
+        ctx.worktree = Some("/elsewhere/K-1".into());
+        App::switch_repo(&mut ctx, Some("aym".into()));
+        assert_eq!(ctx.host, Some(Host::Worker("desk".into())));
+        // And one whose creation is in flight (its result unknown).
+        ctx.worktree = None;
+        ctx.worktree_intent = Some(Host::Worker("desk".into()));
+        App::switch_repo(&mut ctx, Some("calc".into()));
+        assert_eq!(ctx.host, Some(Host::Worker("desk".into())));
+        // So does an explicit choice.
+        let mut ctx = Ctx { repo: Some("aym".into()), host_choice: HostChoice::Explicit(Host::Local), ..Default::default() };
+        set_host(&mut ctx, Host::Local);
+        App::switch_repo(&mut ctx, Some("calc".into()));
+        assert_eq!(ctx.host, Some(Host::Local));
+    }
+
+    #[tokio::test]
+    async fn the_first_step_of_a_review_places_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "{}\n", "calc: {vcs: local}\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        let info = crate::vcs::PrInfo { id: 7, state: "OPEN".into(), head: "h".into(), ..Default::default() };
+        let key = app.db(|c| crate::review::enqueue_review(c, "calc", &info, "test")).unwrap();
+        app.step(&key).await.unwrap();
+        let (state, _, ctx) = app.load(&key).unwrap();
+        assert_eq!((state, ctx.host), (IssueState::ReviewContext, Some(crate::host::Host::Local)));
+    }
+
+    /// The Inbox card of a run: its kind and body.
+    fn card(app: &App, id: &str) -> (String, Value) {
+        let (kind, body): (String, String) = app.db(|c| Ok(c.query_row(
+            "SELECT kind, body_json FROM inbox WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?)).unwrap();
+        (kind, serde_json::from_str(&body).unwrap())
+    }
+
+    /// Ages a run's wait past `host_wait`, with its probe due.
+    fn age_wait(app: &App, key: &str) {
+        let mut ctx = app.load(key).unwrap().2;
+        let wait = ctx.host_wait.clone().unwrap();
+        ctx.host_wait = Some(crate::host::HostWait { wait_started_at: db::now() - 16 * 60, next_probe: 0, ..wait });
+        app.save_ctx(key, &ctx).unwrap();
+    }
+
+    fn set_state(app: &App, key: &str, state: IssueState, ctx: &Ctx) {
+        app.save(key, IssueState::Detected, state, None, ctx).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_draining_default_waits_without_a_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let local = |drain: bool| format!("workers:\n  desk: {{ssh: mrc@desk.lan, root: ~/w, drain: {drain}}}\nrun_on: desk\n");
+        profile::test_bundle(tmp.path(), &local(true), "calc: {vcs: local}\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        for key in ["D-1", "D-2", "D-3"] {
+            start_ticket(tmp.path(), &conn, key, &HostChoice::Default).unwrap();
+        }
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        // A state that needs no worker doesn't wait for it: the host is placed later.
+        for state in [IssueState::NeedsInfo, IssueState::Done] {
+            let ctx = Ctx { repo: Some("calc".into()), ..app.load("D-3").unwrap().2 };
+            set_state(&app, "D-3", state, &ctx);
+            app.step("D-3").await.unwrap();
+            let (now, _, ctx) = app.load("D-3").unwrap();
+            assert_eq!((now, ctx.host, ctx.host_wait), (state, None, None));
+        }
+        let ctx = Ctx { repo: Some("calc".into()), ..app.load("D-1").unwrap().2 };
+        set_state(&app, "D-1", IssueState::Planning, &ctx);
+        app.step("D-1").await.unwrap();
+        let (state, _, ctx) = app.load("D-1").unwrap();
+        assert_eq!((state, ctx.host.clone()), (IssueState::WaitingHost, None));
+        let wait = ctx.host_wait.clone().unwrap();
+        assert!(wait.why.contains("draining") && wait.resume_state == IssueState::Planning, "{wait:?}");
+
+        // Before the repo is known, a draining profile default takes no refiner job either; after
+        // host_wait the Inbox has it, and `stop` ends the run.
+        set_state(&app, "D-2", IssueState::Triage, &app.load("D-2").unwrap().2);
+        app.step("D-2").await.unwrap();
+        let (state, _, ctx) = app.load("D-2").unwrap();
+        assert_eq!((state, ctx.host.clone()), (IssueState::WaitingHost, None));
+        assert!(ctx.host_wait.unwrap().why.contains("draining"));
+        age_wait(&app, "D-2");
+        app.step("D-2").await.unwrap();
+        let id = app.load("D-2").unwrap().2.inbox.expect("a host_wait card");
+        let (kind, body) = card(&app, &id);
+        assert_eq!((kind.as_str(), body["can_move"].as_bool(), body["host"].as_str()), ("host_wait", Some(true), Some("desk")));
+        app.db(|c| { c.execute("UPDATE inbox SET state='answered', answer_json='stop' WHERE id=?1", [&id])?; Ok(()) }).unwrap();
+        app.step("D-2").await.unwrap();
+        let (state, _, ctx) = app.load("D-2").unwrap();
+        assert_eq!((state, ctx.host_wait), (IssueState::Done, None));
+
+        // desk takes runs again (a settings reload): the next probe places D-1 there and resumes.
+        let mut ctx = app.load("D-1").unwrap().2;
+        ctx.host_wait.as_mut().unwrap().next_probe = 0;
+        app.save_ctx("D-1", &ctx).unwrap();
+        std::fs::write(tmp.path().join("config/local/t/profile.yaml"), local(false)).unwrap();
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        app.step("D-1").await.unwrap();
+        let (state, _, ctx) = app.load("D-1").unwrap();
+        assert_eq!((state, ctx.host, ctx.host_wait), (IssueState::Planning, Some(Host::Worker("desk".into())), None));
+    }
+
+    /// Spec §3.5 (pre-flight F1): a run whose repo isn't known yet waits for the profile default
+    /// without starting its wait again, so it reaches the Inbox after `host_wait`.
+    #[tokio::test]
+    async fn a_down_profile_default_reaches_the_inbox_before_triage() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "workers:\n  desk: {root: /unused, command: ['true']}\nrun_on: desk\n", "calc: {vcs: local}\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        start_ticket(tmp.path(), &conn, "T-1", &HostChoice::Default).unwrap();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        set_state(&app, "T-1", IssueState::Triage, &app.load("T-1").unwrap().2);
+        app.step("T-1").await.unwrap();
+        let (state, _, ctx) = app.load("T-1").unwrap();
+        assert_eq!((state, ctx.host.clone()), (IssueState::WaitingHost, None));
+        let wait = ctx.host_wait.clone().unwrap();
+        assert_eq!(wait.resume_state, IssueState::Triage);
+        let mut ctx = ctx;
+        ctx.host_wait.as_mut().unwrap().next_probe = 0;
+        app.save_ctx("T-1", &ctx).unwrap();
+        app.step("T-1").await.unwrap();
+        let (state, _, ctx) = app.load("T-1").unwrap();
+        let again = ctx.host_wait.unwrap();
+        assert_eq!((state, again.wait_started_at), (IssueState::WaitingHost, wait.wait_started_at), "the same wait goes on");
+        assert!(again.next_probe > 0);
+        age_wait(&app, "T-1");
+        app.step("T-1").await.unwrap();
+        let id = app.load("T-1").unwrap().2.inbox.expect("a host_wait card");
+        assert_eq!(card(&app, &id).0, "host_wait");
+    }
+
+    /// A placement that fails for good (a `Default` run whose repo default worker can't name its
+    /// key) escalates once: a state that needs no worker doesn't place it again, so the run
+    /// stays ESCALATED with one card and reads my answer.
+    #[tokio::test]
+    async fn a_failed_default_placement_escalates_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = two_worker_app(tmp.path());
+        let open_cards = |key: &str| app.db(|c| Ok(c.query_row(
+            "SELECT COUNT(*) FROM inbox WHERE team_id = ?1 AND state = 'open'", [key], |r| r.get::<_, i64>(0))?)).unwrap();
+        for key in ["A.1", "A.2"] {
+            app.db(|c| { c.execute("INSERT INTO issues (key, state, ctx, created_at, updated_at) VALUES (?1, 'DETECTED', '{}', 0, 0)", [key])?; Ok(()) }).unwrap();
+        }
+        set_state(&app, "A.1", IssueState::Triage, &Ctx { repo: Some("aym".into()), ..Default::default() });
+        // Inside a host wait once the repo is known: the wait ends, and a retry resumes the
+        // state the run waited in.
+        let ctx = Ctx { repo: Some("aym".into()), host_wait: Some(crate::host::HostWait {
+            resume_state: IssueState::Planning, wait_started_at: db::now(), next_probe: 0, why: "down".into() }), ..Default::default() };
+        set_state(&app, "A.2", IssueState::WaitingHost, &ctx);
+        for key in ["A.1", "A.2"] {
+            app.step(key).await.unwrap();
+            app.step(key).await.unwrap();
+            let (state, _, ctx) = app.load(key).unwrap();
+            assert_eq!((state, ctx.host.clone(), open_cards(key)), (IssueState::Escalated, None, 1), "{key}");
+            let (kind, body) = card(&app, ctx.inbox.as_deref().unwrap());
+            assert!(kind == "escalation" && body["reason"].as_str().unwrap().contains("can't run on worker lab"), "{body}");
+        }
+        let (_, prev, ctx) = app.load("A.2").unwrap();
+        assert_eq!((prev, ctx.host_wait), (Some(IssueState::Planning), None));
+    }
+
+    #[tokio::test]
+    async fn a_move_is_applied_between_steps() {
+        use crate::host::{Host, HostChoice};
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "workers:\n  desk: {ssh: mrc@desk.lan, root: ~/w}\nrun_on: desk\n", "calc: {vcs: local}\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        let issue: Issue = serde_json::from_value(json!({"key": "M-1", "summary": "t"})).unwrap();
+        app.db(|c| enqueue(c, &issue, "test")).unwrap();
+        // Waiting for my answer, a refiner op on desk left by a crash.
+        let mut ctx = app.load("M-1").unwrap().2;
+        ctx.inbox = Some(app.inbox_add("M-1", "needs_info", "q", json!({})).unwrap());
+        ctx.remote_op = Some(RemoteOp { op: "op1".into(), job: "M-1-refiner-x".into(), role: "refiner".into(), ..Default::default() });
+        app.save("M-1", IssueState::Detected, IssueState::NeedsInfo, None, &ctx).unwrap();
+        app.db(|c| move_run(tmp.path(), "t", c, "M-1", "local")).unwrap();
+        app.step("M-1").await.unwrap();
+        let (state, _, ctx) = app.load("M-1").unwrap();
+        assert_eq!(state, IssueState::NeedsInfo, "a move doesn't change state");
+        assert_eq!((ctx.host, ctx.host_choice, ctx.remote_op.is_none()), (Some(Host::Local), HostChoice::Explicit(Host::Local), true));
+        app.db(|c| {
+            let moved: String = c.query_row("SELECT json FROM events WHERE kind = 'moved'", [], |r| r.get(0))?;
+            assert_eq!(serde_json::from_str::<Value>(&moved)?, json!({"from": "desk", "to": "local"}));
+            let err: String = c.query_row("SELECT json_extract(json, '$.error') FROM events WHERE kind = 'job_finished' AND job_id = 'M-1-refiner-x'", [], |r| r.get(0))?;
+            assert_eq!(err, "moved to local");
+            assert_eq!(c.query_row("SELECT COUNT(*) FROM move_requests", [], |r| r.get::<_, u32>(0))?, 0);
+            Ok(())
+        }).unwrap();
+        // The op is cancelled on desk, the old host: deferred until desk is connected again.
+        assert!(tmp.path().join("data/workers/desk/pending-cancels/op1").exists());
+    }
+
+    #[tokio::test]
+    async fn a_run_with_work_on_its_host_stays_there() {
+        use crate::host::Host;
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "workers:\n  desk: {ssh: mrc@desk.lan, root: ~/w}\n", "calc: {vcs: local}\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        let issue: Issue = serde_json::from_value(json!({"key": "M-2", "summary": "t"})).unwrap();
+        app.db(|c| enqueue(c, &issue, "test")).unwrap();
+        let mut ctx = app.load("M-2").unwrap().2;
+        crate::host::set_host(&mut ctx, Host::Worker("desk".into()));
+        ctx.worktree_intent = Some(Host::Worker("desk".into())); // prepare_worktree sent, result unknown
+        ctx.inbox = Some(app.inbox_add("M-2", "needs_info", "q", json!({})).unwrap());
+        app.save("M-2", IssueState::Detected, IssueState::NeedsInfo, None, &ctx).unwrap();
+        let e = app.db(|c| move_run(tmp.path(), "t", c, "M-2", "local")).unwrap_err().to_string();
+        assert!(e.contains("M-2 already has work on desk"), "{e}");
+        // A request that got in before the intent was stored is refused when applied.
+        app.db(|c| { c.execute("INSERT INTO move_requests (key, host, requested_at) VALUES ('M-2', 'local', 0)", [])?; Ok(()) }).unwrap();
+        app.step("M-2").await.unwrap();
+        let ctx = app.load("M-2").unwrap().2;
+        assert_eq!(ctx.host, Some(Host::Worker("desk".into())));
+        assert!(ctx.note.unwrap().contains("already has work on desk"));
+        app.db(|c| {
+            assert_eq!(c.query_row("SELECT COUNT(*) FROM move_requests", [], |r| r.get::<_, u32>(0))?, 0);
+            assert_eq!(c.query_row("SELECT COUNT(*) FROM events WHERE kind = 'move_refused'", [], |r| r.get::<_, u32>(0))?, 1);
+            Ok(())
+        }).unwrap();
+        // Done runs and unknown hosts are refused at once. (Its own connection: a worker
+        // target takes the settings lock, never inside `App::db`.)
+        let other = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let e = move_run(tmp.path(), "t", &other, "M-2", "lab").unwrap_err().to_string();
+        assert!(e.contains("unknown worker lab"), "{e}");
+        app.db(|c| { c.execute("UPDATE issues SET state = 'DONE' WHERE key = 'M-2'", [])?; Ok(()) }).unwrap();
+        let e = move_run(tmp.path(), "t", &other, "M-2", "local").unwrap_err().to_string();
+        assert!(e.contains("M-2 is done"), "{e}");
+    }
+
+    #[test]
+    fn a_move_request_written_meanwhile_is_not_consumed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = db::open(&tmp.path().join("state.db")).unwrap();
+        c.execute("INSERT INTO move_requests (key, host, requested_at) VALUES ('M-6', 'desk', 7)", []).unwrap();
+        let left = || c.query_row("SELECT COUNT(*) FROM move_requests", [], |r| r.get::<_, u32>(0)).unwrap();
+        consume_move(&c, "M-6", &Host::Local, 7).unwrap(); // read as `local`, replaced by `desk`
+        consume_move(&c, "M-6", &Host::Worker("desk".into()), 6).unwrap(); // an older read
+        assert_eq!(left(), 1);
+        consume_move(&c, "M-6", &Host::Worker("desk".into()), 7).unwrap();
+        assert_eq!(left(), 0);
+    }
+
+    /// A move that would change nothing, or whose old op can't be cancelled, is refused with a
+    /// note and an event, and the request is consumed: the run never sticks silently.
+    #[tokio::test]
+    async fn a_move_that_goes_nowhere_or_cant_cancel_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "workers:\n  desk: {ssh: mrc@desk.lan, root: ~/w}\n", "calc: {vcs: local}\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        start_ticket(tmp.path(), &conn, "M-5", &HostChoice::Explicit(Host::Worker("desk".into()))).unwrap();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        let mut ctx = app.load("M-5").unwrap().2;
+        ctx.inbox = Some(app.inbox_add("M-5", "needs_info", "q", json!({})).unwrap());
+        // An op id no worker takes: its cancel fails.
+        ctx.remote_op = Some(RemoteOp { op: "bad op".into(), job: "M-5-refiner-x".into(), role: "refiner".into(),
+            worker: Some("desk".into()), ..Default::default() });
+        set_state(&app, "M-5", IssueState::NeedsInfo, &ctx);
+        let refused = |app: &App| -> u32 { app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM events WHERE kind = 'move_refused'", [], |r| r.get(0))?)).unwrap() };
+        let requests = |app: &App| -> u32 { app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM move_requests", [], |r| r.get(0))?)).unwrap() };
+        // To desk, where it is: nothing to do, and its op is left alone.
+        let other = db::open(&tmp.path().join("data/state.db")).unwrap();
+        move_run(tmp.path(), "t", &other, "M-5", "desk").unwrap();
+        app.step("M-5").await.unwrap();
+        let ctx = app.load("M-5").unwrap().2;
+        assert!(ctx.note.as_deref().unwrap().contains("already on desk"), "{:?}", ctx.note);
+        assert_eq!((ctx.remote_op.is_some(), refused(&app), requests(&app)), (true, 1, 0));
+        // To local: the cancel on desk fails, so the run stays with its op.
+        app.db(|c| move_run(tmp.path(), "t", c, "M-5", "local")).unwrap();
+        app.step("M-5").await.unwrap();
+        let ctx = app.load("M-5").unwrap().2;
+        assert_eq!(ctx.host, Some(Host::Worker("desk".into())));
+        assert!(ctx.note.as_deref().unwrap().contains("move to local refused"), "{:?}", ctx.note);
+        assert_eq!((ctx.remote_op.is_some(), refused(&app), requests(&app)), (true, 2, 0));
+    }
+
+    /// An unplaced run whose pre-repo op is on lab moves from lab, where that op is cancelled.
+    #[tokio::test]
+    async fn a_move_of_an_unplaced_run_starts_from_its_ops_worker() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "workers:\n  lab: {ssh: mrc@lab.lan, root: ~/w}\n", "calc: {vcs: local}\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        start_ticket(tmp.path(), &conn, "M-4", &HostChoice::Default).unwrap();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        let mut ctx = app.load("M-4").unwrap().2;
+        ctx.inbox = Some(app.inbox_add("M-4", "needs_info", "q", json!({})).unwrap());
+        ctx.remote_op = Some(RemoteOp { op: "op4".into(), job: "M-4-refiner-x".into(), role: "refiner".into(),
+            worker: Some("lab".into()), ..Default::default() });
+        set_state(&app, "M-4", IssueState::NeedsInfo, &ctx);
+        app.db(|c| move_run(tmp.path(), "t", c, "M-4", "local")).unwrap();
+        app.step("M-4").await.unwrap();
+        let moved: String = app.db(|c| Ok(c.query_row("SELECT json FROM events WHERE kind = 'moved'", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&moved).unwrap(), json!({"from": "lab", "to": "local"}));
+        assert!(tmp.path().join("data/workers/lab/pending-cancels/op4").exists());
+    }
+
+    /// Pre-flight F12: the move and the resume happen in the same step (`apply_move` runs
+    /// before `waiting_host`, and this machine needs no probe).
+    #[tokio::test]
+    async fn a_move_ends_a_host_wait() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "workers:\n  desk: {ssh: mrc@desk.lan, root: ~/w}\n  lab: {ssh: mrc@lab.lan, root: ~/w}\n",
+            "calc: {vcs: local}\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        start_ticket(tmp.path(), &conn, "M-3", &HostChoice::Explicit(Host::Worker("desk".into()))).unwrap();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        let mut ctx = app.load("M-3").unwrap().2;
+        ctx.repo = Some("calc".into());
+        ctx.host_wait = Some(crate::host::HostWait { resume_state: IssueState::Planning, wait_started_at: db::now() - 16 * 60,
+            next_probe: db::now() + 60, why: "unreachable: down".into() });
+        let id = app.inbox_add("M-3", "host_wait", "desk isn't answering", json!({})).unwrap();
+        ctx.inbox = Some(id.clone());
+        // An op recorded on lab: cancelled there, where it runs, not on the run's host.
+        ctx.remote_op = Some(RemoteOp { op: "op3".into(), job: "M-3-refiner-x".into(), role: "refiner".into(),
+            worker: Some("lab".into()), ..Default::default() });
+        set_state(&app, "M-3", IssueState::WaitingHost, &ctx);
+        app.db(|c| move_run(tmp.path(), "t", c, "M-3", "local")).unwrap();
+        app.step("M-3").await.unwrap();
+        let (state, _, ctx) = app.load("M-3").unwrap();
+        assert_eq!((state, ctx.host, ctx.host_wait, ctx.inbox), (IssueState::Planning, Some(Host::Local), None, None));
+        let open: String = app.db(|c| Ok(c.query_row("SELECT state FROM inbox WHERE id = ?1", [&id], |r| r.get(0))?)).unwrap();
+        assert_eq!(open, "closed");
+        assert!(tmp.path().join("data/workers/lab/pending-cancels/op3").exists());
+        assert!(!tmp.path().join("data/workers/desk/pending-cancels/op3").exists());
     }
 
     fn transcript(laptop: &std::path::Path, job: &str) -> String {
@@ -3146,6 +4601,17 @@ mod tests {
             crate::worker::daemon::socket_path(self.worker.path())
         }
 
+        /// The worker's daemon again, now reporting the images of a `labelled_docker` in `bin`.
+        async fn reporting_images(&mut self, bin: &std::path::Path) {
+            if let Some(d) = self.daemon.take() {
+                d.kill();
+            }
+            let docker = crate::worker::testing::labelled_docker(bin);
+            let local = LocalExecutor { root: self.worker.path().to_path_buf(), boxes: Default::default(), owned_only: true };
+            self.daemon = Some(crate::worker::daemon::spawn_reporting(self.worker.path(), "w",
+                Arc::new(crate::worker::testing::ScriptedExecutor(local)), self.dat.clone(), &docker).await.unwrap());
+        }
+
         /// A fresh `App` on the laptop root, as a (re)started `dat serve` makes it.
         fn app(&self) -> App {
             self.app_giving_up_after(10_000)
@@ -3163,18 +4629,69 @@ mod tests {
             lead.prompt = self.laptop.path().join("prompts/lead.md");
             lead.output_schema = self.laptop.path().join("lead.json");
             app.agents.insert("lead".into(), lead);
+            for role in ["code_reviewer", "gap_hunter", "verifier"] {
+                std::fs::write(self.laptop.path().join(format!("prompts/{role}.md")), "Review.").unwrap();
+                let mut a = crate::worker::testing::agent();
+                a.role = role.into();
+                a.workspace.mode = "ro".into();
+                a.prompt = self.laptop.path().join(format!("prompts/{role}.md"));
+                a.output_schema = self.laptop.path().join("lead.json");
+                app.agents.insert(role.into(), a);
+            }
             app.creds = vec![Credential { id: "c1".into(), kind: "subscription".into(), max_concurrent: 2, reserve_for_human: false, enabled: true, codex: false }];
             app.remotes.lock().unwrap().insert("w".into(), Arc::new(remote));
             app
         }
 
-        /// Run W-1 on the worker, with its worktree made.
+        /// Commits `calc` PR 1 into `src`, as `review_root` does: branch `feature` (one commit
+        /// on master) and its record. Returns the PR head.
+        fn with_pr(&self) -> String {
+            let g = |a: &[&str]| crate::worker::testing::git(&self.src, a);
+            g(&["checkout", "-qb", "feature"]);
+            std::fs::write(self.src.join("f"), "pr change").unwrap();
+            g(&["commit", "-qam", "pr"]);
+            let head = g(&["rev-parse", "HEAD"]);
+            g(&["checkout", "-q", "master"]);
+            let prs = self.laptop.path().join("data/local/prs/calc");
+            std::fs::create_dir_all(&prs).unwrap();
+            std::fs::write(prs.join("1.json"), json!({"pr": {"id": 1, "url": "local://calc/pr/1"}, "title": "t", "body": "b",
+                "branch": "feature", "author": "colleague", "reviewers": ["me"], "state": "OPEN"}).to_string()).unwrap();
+            head
+        }
+
+        /// Pushes `n` commits onto PR 1's branch, all to file `f`. Returns the new head.
+        fn push_pr(&self, n: usize) -> String {
+            let g = |a: &[&str]| crate::worker::testing::git(&self.src, a);
+            g(&["checkout", "-q", "feature"]);
+            for i in 0..n {
+                std::fs::write(self.src.join("f"), format!("push {i}")).unwrap();
+                g(&["commit", "-qam", &format!("push {i}")]);
+            }
+            let head = g(&["rev-parse", "HEAD"]);
+            g(&["checkout", "-q", "master"]);
+            head
+        }
+
+        /// Rewrites PR 1's branch from master, as a force-push does. Returns the new head.
+        fn force_push_pr(&self) -> String {
+            let g = |a: &[&str]| crate::worker::testing::git(&self.src, a);
+            g(&["checkout", "-qB", "feature", "master"]);
+            std::fs::write(self.src.join("f"), "rewritten").unwrap();
+            g(&["commit", "-qam", "rewritten"]);
+            let head = g(&["rev-parse", "HEAD"]);
+            g(&["checkout", "-q", "master"]);
+            head
+        }
+
+        /// Run W-1 on the worker in PLANNING (where `lead` jobs run), with its worktree made.
         async fn started(&self, app: &App) -> Ctx {
             let issue: Issue = serde_json::from_str(r#"{"key":"W-1","summary":"test"}"#).unwrap();
             app.db(|c| enqueue(c, &issue, "test")).unwrap();
-            let mut ctx = Ctx { repo: Some("calc".into()), worker: Some("w".into()), ..Default::default() };
+            let w = Host::Worker("w".into());
+            let mut ctx = Ctx { repo: Some("calc".into()), host_choice: HostChoice::Explicit(w.clone()), ..Default::default() };
+            crate::host::set_host(&mut ctx, w);
             app.ensure_worktree("W-1", &mut ctx).await.unwrap();
-            app.save_ctx("W-1", &ctx).unwrap();
+            app.save("W-1", IssueState::Detected, IssueState::Planning, None, &ctx).unwrap();
             ctx
         }
 
@@ -3224,6 +4741,72 @@ mod tests {
         assert!(wt.join("vendor/autoload.php").exists());
         app2.settle_remote("W-1", IssueState::Planning, &mut ctx).await.unwrap();
         assert!(!wt.join("vendor").exists(), "after a restart, as `recover` does here");
+    }
+
+    #[tokio::test]
+    async fn a_restarted_serve_leaves_a_review_checkout_as_it_is() {
+        let w = WorkerRun::new().await;
+        let app = w.app();
+        w.with_pr();
+        let key = enqueue_pr(&app, &HostChoice::Explicit(Host::Worker("w".into()))).await;
+        app.step(&key).await.unwrap(); // DETECTED → REVIEW_CONTEXT
+        app.step(&key).await.unwrap(); // the pass: its checkout is made on `w`
+        let (state, _, mut ctx) = app.load(&key).unwrap();
+        assert_eq!(state, IssueState::ReviewLoop);
+        let wt = ctx.worktree.clone().unwrap();
+        assert!(wt.starts_with(w.worker.path()), "{}", wt.display());
+        std::fs::write(wt.join("marker.txt"), "left by a reviewer's tool").unwrap();
+        // A restarted serve: no `head`/`reset_to` on the checkout (the marker stays), and the
+        // run counts as settled.
+        let app2 = w.app();
+        app2.settle_remote(&key, IssueState::ReviewLoop, &mut ctx).await.unwrap();
+        assert!(wt.join("marker.txt").exists(), "a review checkout is left as it is");
+        assert!(app2.settled.lock().unwrap().contains(&key));
+    }
+
+    #[tokio::test]
+    async fn a_review_pass_on_a_worker_reviews_the_laptops_diff_and_drafts_its_findings() {
+        let w = WorkerRun::new().await;
+        std::fs::write(w.worker.path().join(crate::worker::testing::SCRIPTED_FINDINGS), "").unwrap();
+        let head = w.with_pr();
+        let app = w.app();
+        let key = enqueue_pr(&app, &HostChoice::Explicit(Host::Worker("w".into()))).await;
+        for _ in 0..40 {
+            app.step(&key).await.unwrap();
+            if app.load(&key).unwrap().0 == IssueState::MyReview { break; }
+        }
+        let (state, _, ctx) = app.load(&key).unwrap();
+        assert_eq!(state, IssueState::MyReview);
+        let wt = ctx.worktree.clone().unwrap();
+        assert!(wt.starts_with(w.worker.path()), "the checkout is the worker's: {}", wt.display());
+        assert!(!w.laptop.path().join("data/worktrees").join(&key).exists(), "no laptop worktree");
+        assert_eq!(crate::worker::testing::git(&wt, &["rev-parse", "HEAD"]), head);
+        // Every reviewer saw what this machine computes for the pinned pass: the same input, so
+        // the same drafts as a local run.
+        let snap = App::snapshot(&ctx).unwrap();
+        let inputs: Vec<String> = app.db(|c| { let mut s = c.prepare("SELECT job_id FROM events WHERE kind='job_started' AND json_extract(json,'$.role')='code_reviewer'")?;
+            let rows = s.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?; Ok(rows) }).unwrap();
+        assert!(!inputs.is_empty(), "a code_reviewer ran");
+        for job in inputs {
+            let input: Value = serde_json::from_str(&std::fs::read_to_string(w.laptop.path().join("data/jobs").join(job).join("input.json")).unwrap()).unwrap();
+            assert_eq!(input["diff"].as_str(), Some(snap.pass().diff.as_str()));
+            assert_eq!(input["revisions"]["head"].as_str(), Some(head.as_str()));
+        }
+        let r = ctx.review.unwrap();
+        assert_eq!(r.findings.len(), 1, "one kept draft");
+        assert_eq!(r.findings[0]["anchor"], "line");
+    }
+
+    #[tokio::test]
+    async fn a_writable_role_is_refused_on_a_pr_under_review() {
+        let w = WorkerRun::new().await;
+        let mut app = w.app();
+        let mut ctx = w.started(&app).await;
+        ctx.review = Some(Default::default());
+        app.agents.get_mut("code_reviewer").unwrap().workspace.mode = "rw".into();
+        let e = app.agent("W-1", &mut ctx, "code_reviewer", json!({})).await.unwrap_err().to_string();
+        assert_eq!(e, "role code_reviewer would write to a PR under review; review roles are read-only");
+        assert!(app.load("W-1").unwrap().2.remote_op.is_none(), "nothing was sent to the worker");
     }
 
     #[tokio::test]
@@ -3288,7 +4871,7 @@ mod tests {
         // As if the serve died after `job_finished`, before the run forgot the op: ctx still
         // names it, and its stored result is still there.
         ctx.remote_op = Some(RemoteOp { op: op.clone(), job: job.clone(), role: "lead".into(), credential: "c1".into(), outcome: None,
-            input: Some(input_digest(&input)), readonly_base: None });
+            input: Some(input_digest(&input)), readonly_base: None, worker: None });
         app.save_ctx("W-1", &ctx).unwrap();
         let stored = crate::runner::Outcome { output: Some(json!({"status": "done", "summary": "scripted"})), ..Default::default() };
         std::fs::write(w.laptop.path().join("data/workers/ops").join(format!("{op}.seq")),
@@ -3329,6 +4912,7 @@ mod tests {
         assert_ne!(synced, w.base);
         assert_eq!(crate::worker::testing::git(&w.src, &["rev-parse", "refs/dat/run/W-1"]), synced);
         assert_eq!(crate::worker::testing::git(&w.src, &["show", "refs/dat/run/W-1:agent.txt"]), job);
+        assert_eq!(ctx.source.as_deref(), Some(w.src.as_path()), "the Code review pane reads the checkpoint there");
         assert!(ctx.remote_op.is_none());
         assert!(!App::untouched(&ctx));
         assert!(transcript(w.laptop.path(), &job).contains("step 0"), "the laptop has the worker's transcript");
@@ -3351,6 +4935,56 @@ mod tests {
             assert_eq!(synced, 2, "the job's checkpoint and the squash");
             Ok(())
         }).unwrap();
+    }
+
+    #[tokio::test]
+    async fn self_review_on_a_worker_reads_through_the_executor_and_goes_back_to_planning_once() {
+        let w = WorkerRun::new().await;
+        std::fs::write(w.worker.path().join(crate::worker::testing::SCRIPTED_FINDINGS), "").unwrap();
+        let app = w.app();
+        let mut ctx = w.started(&app).await;
+        // The lead commits on the worker (agent.txt); the laptop has only the fetched-back ref.
+        app.agent("W-1", &mut ctx, "lead", json!({})).await.unwrap();
+        app.save("W-1", IssueState::Planning, IssueState::CodeReview, None, &ctx).unwrap();
+        let next = app.self_review("W-1", &mut ctx).await.unwrap();
+        assert_eq!(next, IssueState::Planning, "a major finding goes back once");
+        let sr = ctx.self_review.clone().unwrap();
+        assert_eq!(sr.head, ctx.synced_sha.clone().unwrap(), "the head the worker reported");
+        assert_eq!((sr.auto_fixes, sr.findings.len()), (1, 1));
+        // The reviewers' input diff came from the worker's worktree.
+        let job = app.db(|c| Ok(c.query_row("SELECT job_id FROM events WHERE kind='job_started' AND json_extract(json,'$.role')='code_reviewer' LIMIT 1", [], |r| r.get::<_, String>(0))?)).unwrap();
+        let input: Value = serde_json::from_str(&std::fs::read_to_string(w.laptop.path().join("data/jobs").join(&job).join("input.json")).unwrap()).unwrap();
+        assert!(input["diff"].as_str().unwrap().contains("agent.txt"), "{input}");
+        assert_eq!(input["changed_files"], json!(["agent.txt"]));
+        // Same head, findings still blocking: the one automatic fix is spent, so it waits for me.
+        let next = app.self_review("W-1", &mut ctx).await.unwrap();
+        assert_eq!(next, IssueState::LocalReview);
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_keeps_the_self_review_state() {
+        let w = WorkerRun::new().await;
+        let app = w.app();
+        let mut ctx = w.started(&app).await;
+        let kept = crate::review::SelfReview { head: "h".into(), auto_fixes: 1, ..Default::default() };
+        ctx.self_review = Some(kept.clone());
+        ctx.pushed_sha = Some("not-a-sha".into()); // the worker refuses this base
+        assert!(app.self_review("W-1", &mut ctx).await.is_err());
+        assert_eq!(ctx.self_review.as_ref().map(|s| (s.head.clone(), s.auto_fixes)), Some((kept.head, 1)), "nothing taken before the reads");
+    }
+
+    #[tokio::test]
+    async fn a_self_review_diff_over_four_mib_comes_back_from_the_worker() {
+        let w = WorkerRun::new().await;
+        let app = w.app();
+        let ctx = w.started(&app).await;
+        let wt = ctx.worktree.clone().unwrap();
+        std::fs::write(wt.join("big.txt"), "y\n".repeat(3 << 20)).unwrap(); // 6 MiB of diff
+        let exec = app.executor(&ctx).unwrap();
+        exec.commit_all(&wt, "big").await.unwrap();
+        let diff = exec.diff(&wt, ctx.base_sha.as_deref().unwrap(), false).await.unwrap();
+        assert!(diff.len() > 6 << 20 && diff.contains("+++ b/big.txt"));
+        assert_eq!(exec.changed_files(&wt, ctx.base_sha.as_deref().unwrap()).await.unwrap(), ["big.txt"]);
     }
 
     #[tokio::test]
@@ -3396,6 +5030,47 @@ mod tests {
         }).unwrap();
     }
 
+    /// A job that runs before the repo is known (the refiner) runs on the profile default
+    /// without placing the run: its op names its worker, so the run's recovery follows it there
+    /// after the default changed, and that worker's root can't change under it.
+    #[tokio::test]
+    async fn a_pre_repo_job_is_followed_on_its_own_worker_after_the_default_changes() {
+        let w = WorkerRun::new().await;
+        let local = w.laptop.path().join("config/local/t/profile.yaml");
+        std::fs::write(&local, "workers:\n  w: {root: /unused, command: ['true']}\n  lab: {root: /lab, command: ['true']}\nrun_on: w\n").unwrap();
+        std::fs::write(w.laptop.path().join("config/active_profile"), "t").unwrap();
+        let mut app = w.app();
+        app.agents.get_mut("lead").unwrap().workspace.mode = "none".into();
+        let issue: Issue = serde_json::from_str(r#"{"key":"W-1","summary":"test"}"#).unwrap();
+        app.db(|c| enqueue(c, &issue, "test")).unwrap();
+        let mut ctx = app.load("W-1").unwrap().2;
+        app.save("W-1", IssueState::Detected, IssueState::Triage, None, &ctx).unwrap();
+        let input = json!({"script_lines": 6, "gap_ms": 150});
+        let job = w.crash_mid_job(&app, &mut ctx, input.clone()).await;
+        assert_eq!(app.load("W-1").unwrap().2.remote_op.and_then(|r| r.worker).as_deref(), Some("w"));
+        // The refiner's worker keeps its root while the job runs there.
+        let rev = crate::settings::workers_read(w.laptop.path()).unwrap()["revision"].clone();
+        let rows = |w_root: &str| json!([
+            {"name": "w", "root": w_root, "jobs": 1, "command": ["true"]},
+            {"name": "lab", "root": "/lab", "jobs": 1, "command": ["true"]}]);
+        let e = app.db(|c| crate::settings::workers_save(w.laptop.path(), c, json!({"profile": "t", "revision": rev, "workers": rows("/moved")})))
+            .unwrap_err().to_string();
+        assert!(e.contains("worker w has 1 unfinished run"), "{e}");
+        // The default moves to lab (down); a restarted serve follows the op on w all the same.
+        std::fs::write(&local, "workers:\n  w: {root: /unused, command: ['true']}\n  lab: {root: /lab, command: ['true']}\nrun_on: lab\n").unwrap();
+        let mut app2 = w.app_giving_up_after(300);
+        app2.agents.get_mut("lead").unwrap().workspace.mode = "none".into();
+        let (state, _, mut ctx) = app2.load("W-1").unwrap();
+        app2.settle_remote("W-1", state, &mut ctx).await.unwrap();
+        assert!(ctx.remote_op.as_ref().is_some_and(|r| r.outcome.is_some()), "followed to its end on w");
+        let out = app2.agent("W-1", &mut ctx, "lead", input).await.unwrap();
+        assert_eq!(out["_job"], job.as_str(), "the settled outcome stands in for the call");
+        assert_eq!(transcript(w.laptop.path(), &job).lines().count(), 6, "every line once");
+        // Nothing was decided: once the repo is known, its default applies.
+        assert_eq!((ctx.host.clone(), ctx.worker.clone()), (None, None));
+        assert_eq!(app2.run_host(&ctx), Host::Worker("lab".into()));
+    }
+
     #[tokio::test]
     async fn a_lost_worker_keeps_the_op_and_the_retry_follows_it() {
         let w = WorkerRun::new().await;
@@ -3435,6 +5110,202 @@ mod tests {
         let status = w.daemon.as_ref().unwrap().daemon.ops.status(&r.op).unwrap().map(|s| s.as_str().to_string());
         assert_eq!(status.as_deref(), Some("done"), "never cancelled");
         assert_eq!(unacked_ops(w.laptop.path()), Vec::<String>::new());
+    }
+
+    /// Spec §3.6: a worktree creation whose result is unknown counts as work on the worker.
+    #[tokio::test]
+    async fn a_lost_prepare_counts_as_work() {
+        let w = WorkerRun::new().await;
+        let clean = w.app();
+        assert_eq!(w.started(&clean).await.worktree_intent, None, "a clean prepare leaves no intent");
+        let app = w.app_giving_up_after(300);
+        let mut ctx = unmade_w2(&app);
+        // The worker's prepare hides its socket and never answers (`ScriptedExecutor`).
+        std::fs::write(w.worker.path().join(crate::worker::testing::LOSE_PREPARE), "").unwrap();
+        let hidden = w.worker.path().join("hidden.sock");
+        let cut = async {
+            while !hidden.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            app.remote("w").unwrap().drop_connection();
+        };
+        let (made, ()) = tokio::join!(app.ensure_worktree("W-2", &mut ctx), cut);
+        let e = made.unwrap_err();
+        assert!(e.downcast_ref::<crate::worker::WorkerLost>().is_some(), "{e:#}");
+        let saved = app.load("W-2").unwrap().2;
+        assert_eq!((saved.worktree_intent.clone(), saved.worktree.clone()), (Some(Host::Worker("w".into())), None));
+        assert_eq!(has_work(&saved).as_deref(), Some("w"));
+        std::fs::rename(&hidden, w.socket()).unwrap();
+        app.ensure_worktree("W-2", &mut ctx).await.unwrap();
+        let saved = app.load("W-2").unwrap().2;
+        assert!(saved.worktree.is_some());
+        assert_eq!(saved.worktree_intent, None);
+    }
+
+    /// A worker lost while the code is synced made no worktree: the run can still move.
+    #[tokio::test]
+    async fn a_lost_sync_leaves_the_run_free_to_move() {
+        let w = WorkerRun::new().await;
+        let app = w.app_giving_up_after(300);
+        let mut ctx = unmade_w2(&app);
+        std::fs::rename(w.socket(), w.worker.path().join("hidden.sock")).unwrap();
+        app.remote("w").unwrap().drop_connection();
+        let e = app.ensure_worktree("W-2", &mut ctx).await.unwrap_err();
+        assert!(e.downcast_ref::<crate::worker::WorkerLost>().is_some(), "{e:#}");
+        let saved = app.load("W-2").unwrap().2;
+        assert_eq!((saved.worktree_intent.clone(), has_work(&saved)), (None, None));
+        app.db(|c| move_run(w.laptop.path(), "t", c, "W-2", "local")).unwrap();
+    }
+
+    /// Run W-2 on worker `w`, enqueued and placed, without a worktree.
+    fn unmade_w2(app: &App) -> Ctx {
+        let issue: Issue = serde_json::from_str(r#"{"key":"W-2","summary":"test"}"#).unwrap();
+        app.db(|c| enqueue(c, &issue, "test")).unwrap();
+        let host = Host::Worker("w".into());
+        let mut ctx = Ctx { repo: Some("calc".into()), host_choice: HostChoice::Explicit(host.clone()), ..Default::default() };
+        crate::host::set_host(&mut ctx, host);
+        app.save_ctx("W-2", &ctx).unwrap();
+        ctx
+    }
+
+    #[tokio::test]
+    async fn a_probe_answers_within_its_limit() {
+        let w = WorkerRun::new().await;
+        let app = w.app();
+        let r = app.remote("w").unwrap();
+        r.probe(std::time::Duration::from_secs(5)).await.unwrap();
+        let hidden = w.worker.path().join("hidden.sock");
+        std::fs::rename(w.socket(), &hidden).unwrap();
+        r.drop_connection();
+        let t = std::time::Instant::now();
+        assert!(r.probe(std::time::Duration::from_millis(300)).await.is_err());
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "no reconnect loop");
+        std::fs::rename(&hidden, w.socket()).unwrap();
+        r.probe(std::time::Duration::from_secs(5)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_worker_makes_the_run_wait_then_resume_where_it_was() {
+        let w = WorkerRun::new().await;
+        let app = w.app_giving_up_after(300);
+        let ctx = w.started(&app).await; // W-1 on w, with a worktree
+        app.save("W-1", IssueState::Detected, IssueState::Chunks, Some(IssueState::Planning), &ctx).unwrap();
+        let hidden = w.worker.path().join("hidden.sock");
+        std::fs::rename(w.socket(), &hidden).unwrap();
+        app.remote("w").unwrap().drop_connection();
+        app.step("W-1").await.unwrap();
+        let (state, _, ctx) = app.load("W-1").unwrap();
+        assert_eq!(state, IssueState::WaitingHost);
+        let wait = ctx.host_wait.clone().unwrap();
+        assert_eq!(wait.resume_state, IssueState::Chunks);
+        assert!(ctx.note.unwrap().contains("waiting for w"));
+        // Within the minute: no probe, nothing changes.
+        app.step("W-1").await.unwrap();
+        assert_eq!(app.load("W-1").unwrap().2.host_wait.unwrap().next_probe, wait.next_probe);
+        // After host_wait: the Inbox, and no picker (the run has a worktree there).
+        let mut ctx = app.load("W-1").unwrap().2;
+        ctx.host_wait = Some(crate::host::HostWait { wait_started_at: db::now() - 16 * 60, next_probe: 0, ..wait.clone() });
+        app.save_ctx("W-1", &ctx).unwrap();
+        app.step("W-1").await.unwrap();
+        let ctx = app.load("W-1").unwrap().2;
+        let id = ctx.inbox.clone().expect("a host_wait card");
+        let (kind, body): (String, String) = app.db(|c| Ok(c.query_row("SELECT kind, body_json FROM inbox WHERE id = ?1", [&id], |r| Ok((r.get(0)?, r.get(1)?)))?)).unwrap();
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((kind.as_str(), body["can_move"].as_bool(), body["move_blocked"].as_str()), ("host_wait", Some(false), Some("already has work on w")));
+        // Retry: a new wait, which resumes exactly CHUNKS (not prev_state PLANNING) once w answers.
+        app.db(|c| { c.execute("UPDATE inbox SET state='answered', answer_json='retry' WHERE id=?1", [&id])?; Ok(()) }).unwrap();
+        std::fs::rename(&hidden, w.socket()).unwrap();
+        app.step("W-1").await.unwrap();
+        let (state, _, ctx) = app.load("W-1").unwrap();
+        assert_eq!((state, ctx.host_wait, ctx.inbox), (IssueState::Chunks, None, None));
+    }
+
+    #[tokio::test]
+    async fn a_worker_with_old_images_makes_the_run_wait_until_setup_rebuilds_them() {
+        let mut w = WorkerRun::new().await;
+        let bin = tempfile::tempdir().unwrap();
+        w.reporting_images(bin.path()).await;
+        let app = w.app();
+        let ctx = w.started(&app).await; // W-1 on w, with a worktree
+        app.save("W-1", IssueState::Detected, IssueState::Chunks, Some(IssueState::Planning), &ctx).unwrap();
+        // This laptop now has image contexts; the worker's dat/agent-base is another build,
+        // and it has no dat/egress, which calc (no `stack:`) doesn't need.
+        crate::worker::testing::laptop_with_images(w.laptop.path());
+        let mut labels = crate::worker::stale::expected(w.laptop.path(), "w");
+        labels.insert("dat/agent-base".into(), "0123456789abcdef".into());
+        labels.remove("dat/egress");
+        crate::worker::testing::set_labels(bin.path(), &labels);
+        tokio::time::sleep(crate::worker::remote::IMAGES_FRESH).await;
+        app.step("W-1").await.unwrap();
+        let (state, _, ctx) = app.load("W-1").unwrap();
+        let why = "images out of date on w (dat/agent-base) — run `dat worker setup w`";
+        assert_eq!(state, IssueState::WaitingHost);
+        assert_eq!(ctx.host_wait.as_ref().map(|h| (h.resume_state, h.why.as_str())), Some((IssueState::Chunks, why)));
+        assert_eq!(ctx.note.as_deref(), Some(format!("waiting for w: {why}").as_str()));
+        // Setup rebuilt dat/agent-base; the next probe resumes the run.
+        labels.insert("dat/agent-base".into(), crate::worker::stale::expected(w.laptop.path(), "w")["dat/agent-base"].clone());
+        crate::worker::testing::set_labels(bin.path(), &labels);
+        tokio::time::sleep(crate::worker::remote::IMAGES_FRESH).await;
+        let mut ctx = app.load("W-1").unwrap().2;
+        ctx.host_wait.as_mut().unwrap().next_probe = 0;
+        app.save_ctx("W-1", &ctx).unwrap();
+        app.step("W-1").await.unwrap();
+        let (state, _, ctx) = app.load("W-1").unwrap();
+        assert_eq!((state, ctx.host_wait), (IssueState::Chunks, None));
+    }
+
+    #[tokio::test]
+    async fn an_op_already_on_the_worker_is_settled_whatever_its_images() {
+        let mut w = WorkerRun::new().await;
+        let bin = tempfile::tempdir().unwrap();
+        w.reporting_images(bin.path()).await;
+        let app = w.app();
+        let mut ctx = w.started(&app).await;
+        crate::worker::testing::laptop_with_images(w.laptop.path());
+        tokio::time::sleep(crate::worker::remote::IMAGES_FRESH).await;
+        let e = app.host_ready("W-1", &mut ctx).await.unwrap_err();
+        assert!(crate::host::wait_cause(&e).is_some_and(|(_, why)| why.starts_with("images out of date on w (")), "{e:#}");
+        ctx.remote_op = Some(RemoteOp { op: "op-1".into(), job: "W-1-lead-x".into(), role: "lead".into(), credential: "c1".into(),
+            outcome: None, input: None, readonly_base: None, worker: Some("w".into()) });
+        app.host_ready("W-1", &mut ctx).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_job_checks_its_own_image_too() {
+        let mut w = WorkerRun::new().await;
+        let bin = tempfile::tempdir().unwrap();
+        w.reporting_images(bin.path()).await;
+        let mut app = w.app();
+        // The run's needed set (no agents.yaml) has no dat/agent-playwright; this role uses it.
+        app.agents.get_mut("lead").unwrap().image = "dat/agent-playwright".into();
+        let mut ctx = w.started(&app).await;
+        crate::worker::testing::laptop_with_images(w.laptop.path());
+        let mut labels = crate::worker::stale::expected(w.laptop.path(), "w");
+        labels.insert("dat/agent-playwright".into(), "0123456789abcdef".into());
+        crate::worker::testing::set_labels(bin.path(), &labels);
+        tokio::time::sleep(crate::worker::remote::IMAGES_FRESH).await;
+        app.host_ready("W-1", &mut ctx).await.unwrap();
+        let e = app.agent_job("W-1", &mut ctx, "lead", json!({}), false).await.unwrap_err();
+        assert!(crate::host::wait_cause(&e).is_some_and(|(_, why)| why == "images out of date on w (dat/agent-playwright) — run `dat worker setup w`"), "{e:#}");
+    }
+
+    #[tokio::test]
+    async fn no_job_starts_on_a_worker_whose_images_are_old() {
+        let w = WorkerRun::new().await;
+        let app = w.app();
+        let mut ctx = w.started(&app).await;
+        let jobs = |app: &App| app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM events WHERE kind = 'job_started'", [], |r| r.get::<_, i64>(0))?)).unwrap();
+        let dirs = || std::fs::read_dir(w.laptop.path().join("data/jobs")).map_or(0, |d| d.count());
+        let (before, dirs_before) = (jobs(&app), dirs());
+        crate::worker::testing::laptop_with_images(w.laptop.path());
+        tokio::time::sleep(crate::worker::remote::IMAGES_FRESH).await;
+        // Placed already, its step's probe passed long ago: the job itself checks. The test
+        // daemon has no Docker: its images can't be judged, which waits too.
+        let e = app.agent_job("W-1", &mut ctx, "lead", json!({}), false).await.unwrap_err();
+        assert!(crate::host::wait_cause(&e).is_some_and(|(h, why)| h == "w" && why.starts_with("couldn't check the images on w")), "{e:#}");
+        assert_eq!(jobs(&app), before, "no job started");
+        assert_eq!(dirs(), dirs_before, "no job directory left");
+        assert!(ctx.remote_op.is_none(), "no op recorded");
     }
 
     #[tokio::test]
@@ -3575,5 +5446,301 @@ mod tests {
         let ctx = Ctx { repo: Some("aym".into()), worktree: Some(tmp.path().join("wt")), worker: Some("w".into()), ..Default::default() };
         let spec = app.gate_spec("A-1", &ctx).unwrap();
         assert_eq!(spec.files.iter().map(|f| (f.rel.as_str(), f.size)).collect::<Vec<_>>(), [(".env.local", 8)]);
+    }
+
+    #[test]
+    fn a_finished_review_leaves_its_cleanup_in_the_same_write() {
+        let (tmp, src, _head) = review_root();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), db::open(&tmp.path().join("data/state.db")).unwrap());
+        let mut ctx = Ctx { repo: Some("calc".into()), source: Some(src.clone()), worktree: Some(tmp.path().join("data/worktrees/calc-pr1")),
+            review: Some(crate::review::Review { gen: 3, ..Default::default() }), ..Default::default() };
+        crate::host::set_host(&mut ctx, Host::Worker("w".into()));
+        app.db(|c| { c.execute("INSERT INTO issues (key, state, ctx, created_at, updated_at) VALUES ('calc-pr1','REVIEW_WATCH','{}',0,0)", [])?; Ok(()) }).unwrap();
+        app.save("calc-pr1", IssueState::ReviewWatch, IssueState::Done, None, &ctx).unwrap();
+        let rows = app.db(|c| db::due_cleanups(c, i64::MAX)).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].gen, rows[0].host.as_str(), rows[0].root.as_str(), rows[0].source.as_deref()), (3, "w", "/unused", Some(src.as_path())));
+        // An issue run keeps its worktree: no row.
+        let issue = Ctx { worktree: Some("/w".into()), ..Default::default() };
+        app.db(|c| { c.execute("INSERT INTO issues (key, state, ctx, created_at, updated_at) VALUES ('T-1','PR_MONITOR','{}',0,0)", [])?; Ok(()) }).unwrap();
+        app.save("T-1", IssueState::PrMonitor, IssueState::Done, None, &issue).unwrap();
+        assert_eq!(app.db(|c| db::due_cleanups(c, i64::MAX)).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_cleanup_row_records_the_worker_its_op_runs_on() {
+        let (tmp, src, _head) = review_root();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), db::open(&tmp.path().join("data/state.db")).unwrap());
+        let mut ctx = Ctx { repo: Some("calc".into()), source: Some(src), review: Some(crate::review::Review { gen: 1, ..Default::default() }),
+            remote_op: Some(RemoteOp { op: "op-1".into(), worker: Some("w".into()), ..Default::default() }), ..Default::default() };
+        crate::host::set_host(&mut ctx, Host::Local);
+        app.db(|c| { c.execute("INSERT INTO issues (key, state, ctx, created_at, updated_at) VALUES ('calc-pr1','REVIEW_LOOP','{}',0,0)", [])?; Ok(()) }).unwrap();
+        app.save("calc-pr1", IssueState::ReviewLoop, IssueState::Done, None, &ctx).unwrap();
+        let rows = app.db(|c| db::due_cleanups(c, i64::MAX)).unwrap();
+        assert_eq!((rows[0].host.as_str(), rows[0].op.as_deref(), rows[0].op_worker.as_deref()), ("local", Some("op-1"), Some("w")));
+        assert_eq!(app.db(|c| db::cleanups_on(c, "calc-pr1", Some("local"))).unwrap().len(), 1);
+        assert!(app.db(|c| db::cleanups_on(c, "calc-pr1", Some("w"))).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stopped_reviews_cleanup_row_records_its_op() {
+        let (tmp, src, _head) = review_root();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), db::open(&tmp.path().join("data/state.db")).unwrap());
+        let mut ctx = Ctx { repo: Some("calc".into()), source: Some(src), review: Some(crate::review::Review { gen: 1, ..Default::default() }),
+            remote_op: Some(RemoteOp { op: "op-1".into(), worker: Some("w".into()), ..Default::default() }), ..Default::default() };
+        crate::host::set_host(&mut ctx, Host::Worker("w".into()));
+        app.db(|c| {
+            c.execute("INSERT INTO issues (key, state, ctx, created_at, updated_at) VALUES ('calc-pr1','REVIEW_LOOP',?1,0,0)",
+                [serde_json::to_string(&ctx)?])?;
+            db::request_stop(c, "calc-pr1")
+        }).unwrap();
+        app.step_cancellable("calc-pr1").await.unwrap();
+        let (state, _, ctx) = app.load("calc-pr1").unwrap();
+        assert_eq!(state, IssueState::Done);
+        assert!(ctx.remote_op.is_none(), "acked and cleared");
+        // A crash right after DONE still leaves the op to the cleanup, on its worker.
+        let rows = app.db(|c| db::due_cleanups(c, i64::MAX)).unwrap();
+        assert_eq!((rows.len(), rows[0].op.as_deref(), rows[0].op_worker.as_deref()), (1, Some("op-1"), Some("w")));
+    }
+
+    #[test]
+    fn inbox_items_of_one_kind_added_within_a_second_get_their_own_ids() {
+        let (tmp, _src, _head) = review_root();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), db::open(&tmp.path().join("data/state.db")).unwrap());
+        let ids: Vec<String> = (0..3).map(|_| app.inbox_add("K-1", "pr_review", "t", json!({})).unwrap()).collect();
+        assert_eq!(ids.iter().collect::<HashSet<_>>().len(), 3, "{ids:?}");
+        // Only an id conflict is retried; any other failure surfaces as itself.
+        app.db(|c| Ok(c.execute_batch("CREATE UNIQUE INDEX one_title ON inbox (title) WHERE kind = 'other'")?)).unwrap();
+        app.inbox_add("K-1", "other", "u", json!({})).unwrap();
+        let e = format!("{:#}", app.inbox_add("K-1", "other", "u", json!({})).unwrap_err());
+        assert!(e.contains("UNIQUE constraint failed: inbox.title"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_reused_review_key_gets_a_new_generation() {
+        let (tmp, _src, _head) = review_root();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), db::open(&tmp.path().join("data/state.db")).unwrap());
+        let key = enqueue_pr(&app, &HostChoice::Default).await;
+        let (_, _, mut ctx) = app.load(&key).unwrap();
+        ctx.review.as_mut().unwrap().gen = 2;
+        app.db(|c| db::add_cleanup(c, &db::Cleanup { key: key.clone(), gen: 4, host: "local".into(), root: String::new(), source: None, op: None, op_worker: None })).unwrap();
+        app.save(&key, IssueState::ReviewWatch, IssueState::Done, None, &ctx).unwrap();
+        let again = enqueue_pr(&app, &HostChoice::Default).await;
+        assert_eq!(again, key);
+        assert_eq!(app.load(&key).unwrap().2.review.unwrap().gen, 4, "the next pass is generation 5");
+    }
+
+    #[tokio::test]
+    async fn a_finished_review_is_cleaned_up_on_its_worker_even_after_an_outage() {
+        let mut w = WorkerRun::new().await;
+        w.with_pr();
+        let app = Arc::new(w.app_giving_up_after(300));
+        let key = enqueue_pr(&app, &HostChoice::Explicit(Host::Worker("w".into()))).await;
+        while app.load(&key).unwrap().0 != IssueState::MyReview { app.step(&key).await.unwrap(); }
+        let wt = app.load(&key).unwrap().2.worktree.unwrap();
+        app.db(|c| { db::request_stop(c, &key)?; Ok(()) }).unwrap();
+        app.step_cancellable(&key).await.unwrap();
+        assert_eq!(app.load(&key).unwrap().0, IssueState::Done);
+        w.daemon.take().unwrap().kill();
+        app.clone().run_cleanups().await;
+        let row = app.db(|c| db::due_cleanups(c, i64::MAX)).unwrap();
+        assert_eq!(row.len(), 1, "kept for the next pass");
+        assert!(wt.exists());
+        w.daemon = Some(WorkerRun::spawn_daemon(w.worker.path(), &w.dat).await);
+        app.db(|c| { c.execute("UPDATE cleanup SET next_at = 0", [])?; Ok(()) }).unwrap();
+        app.clone().run_cleanups().await;
+        assert!(app.db(|c| db::due_cleanups(c, i64::MAX)).unwrap().is_empty());
+        assert!(!wt.exists(), "the worker's checkout is gone");
+        assert!(crate::worker::testing::git(&w.src, &["for-each-ref", &format!("refs/dat/{key}/")]).is_empty(), "and the pinned refs");
+    }
+
+    #[tokio::test]
+    async fn a_key_reused_after_a_stop_finishes_the_old_cleanup_before_its_checkout() {
+        let w = WorkerRun::new().await;
+        w.with_pr();
+        let app = w.app();
+        let key = enqueue_pr(&app, &HostChoice::Explicit(Host::Worker("w".into()))).await;
+        while app.load(&key).unwrap().0 != IssueState::MyReview { app.step(&key).await.unwrap(); }
+        app.db(|c| { db::request_stop(c, &key)?; Ok(()) }).unwrap();
+        app.step_cancellable(&key).await.unwrap(); // DONE, cleanup row for generation 1 pending
+        let again = enqueue_pr(&app, &HostChoice::Explicit(Host::Worker("w".into()))).await;
+        app.step(&again).await.unwrap();
+        app.step(&again).await.unwrap(); // REVIEW_CONTEXT: the old cleanup first, then the checkout
+        let (state, _, ctx) = app.load(&again).unwrap();
+        assert_eq!(state, IssueState::ReviewLoop);
+        assert_eq!(ctx.review.as_ref().unwrap().gen, 2);
+        assert!(ctx.worktree.unwrap().exists(), "the old forget ran before, not after, the new checkout");
+        assert!(app.db(|c| db::due_cleanups(c, i64::MAX)).unwrap().is_empty());
+        assert!(crate::worker::testing::git(&w.src, &["for-each-ref", "--format=%(refname)", &format!("refs/dat/{key}/1/")]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reloaded_serve_shares_the_cleanup_turns_of_the_one_before() {
+        let (tmp, _src, _head) = review_root();
+        let open = || test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), db::open(&tmp.path().join("data/state.db")).unwrap());
+        // `dat serve` rebuilds `App` on a settings change; the process-wide state goes along.
+        let shared = ServeShared::default();
+        let (mut old, mut new) = (open(), open());
+        shared.give(&mut old);
+        shared.give(&mut new);
+        new.db(|c| db::add_cleanup(c, &db::Cleanup { key: "calc-pr1".into(), gen: 1, host: "local".into(), ..Default::default() })).unwrap();
+        let held = old.cleanup_turn("calc-pr1", true).await.unwrap();
+        let ms = std::time::Duration::from_millis;
+        assert!(tokio::time::timeout(ms(200), new.finish_cleanups("calc-pr1", Some(&Host::Local))).await.is_err(),
+            "a new run waits for the old serve's cleanup of the key");
+        // The loop doesn't wait for a busy key: it comes back next pass.
+        let new = Arc::new(new);
+        tokio::time::timeout(ms(200), new.clone().run_cleanups()).await.expect("the loop skips a busy key");
+        assert_eq!(new.db(|c| db::due_cleanups(c, i64::MAX)).unwrap().len(), 1);
+        drop(held);
+        new.finish_cleanups("calc-pr1", Some(&Host::Local)).await.unwrap();
+        assert!(new.db(|c| db::due_cleanups(c, i64::MAX)).unwrap().is_empty());
+        assert!(shared.cleanup_turns.lock().unwrap().is_empty(), "no entry outlives its holders");
+    }
+
+    /// Steps `key` until `want` (at most 40 steps).
+    async fn step_until(app: &App, key: &str, want: IssueState) {
+        for _ in 0..40 {
+            if app.load(key).unwrap().0 == want { return; }
+            app.step(key).await.unwrap();
+        }
+        let (state, _, ctx) = app.load(key).unwrap();
+        panic!("{key} never reached {want:?}: {state:?} ({:?})", ctx.note);
+    }
+
+    /// Records the user's answer to the review inbox item, as the Code review pane does.
+    fn submit(app: &App, key: &str, answer: Value) {
+        app.db(|c| { c.execute("INSERT INTO inbox (id, team_id, kind, state, answer_json, created_at) VALUES ('s1', ?1, 'review', 'answered', ?2, 0)",
+            params![key, answer.to_string()])?; Ok(()) }).unwrap();
+    }
+
+    /// Makes the review watch check the PR at its next step.
+    fn check_now(app: &App, key: &str) {
+        let (_, _, mut ctx) = app.load(key).unwrap();
+        ctx.next_check = 0;
+        app.save_ctx(key, &ctx).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_force_push_after_round_one_starts_a_new_pass_on_the_new_head() {
+        let w = WorkerRun::new().await;
+        std::fs::write(w.worker.path().join(crate::worker::testing::SCRIPTED_FINDINGS), "").unwrap();
+        let h1 = w.with_pr();
+        let app = w.app();
+        let key = enqueue_pr(&app, &HostChoice::Explicit(Host::Worker("w".into()))).await;
+        step_until(&app, &key, IssueState::MyReview).await;
+        let h2 = w.force_push_pr();
+        assert_ne!(h1, h2);
+        // My submission was made on h1; the PR is now at h2. Posting it would misplace it:
+        // it is refused, my comment is carried, and a new pass starts on h2.
+        submit(&app, &key, json!({"verdict": "comment", "head": h1, "comments": [{"file": "f", "line": 1, "text": "mine"}]}));
+        app.step(&key).await.unwrap();
+        assert_eq!(app.load(&key).unwrap().0, IssueState::ReviewContext);
+        assert!(!w.laptop.path().join("data/local/prs/calc/1.review.jsonl").exists(), "nothing posted to the moved PR");
+        let stale: Vec<String> = app.db(|c| Ok(c.prepare("SELECT json FROM events WHERE team_id=?1 AND kind='review_stale'")?
+            .query_map([&key], |r| r.get(0))?.collect::<Result<_, _>>()?)).unwrap();
+        assert_eq!(stale.len(), 1);
+        assert_eq!(serde_json::from_str::<Value>(&stale[0]).unwrap()["reviewed"], json!(h1));
+        step_until(&app, &key, IssueState::ReviewLoop).await;
+        let r = app.load(&key).unwrap().2.review.unwrap();
+        assert_eq!((r.gen, r.head.as_str(), r.since.as_deref()), (2, h2.as_str(), None), "rewritten: a full pass, never mixed");
+        // The new pass offers my comment again, anchored on this machine (the checkout is the worker's).
+        step_until(&app, &key, IssueState::MyReview).await;
+        let r = app.load(&key).unwrap().2.review.unwrap();
+        assert!(r.carried.is_empty());
+        let c = r.findings.iter().find(|x| x["source"] == "carried").expect("carried finding");
+        assert_eq!((c["comment"].as_str(), c["carried_from"].as_str()), (Some("mine"), Some(h1.as_str())));
+    }
+
+    #[tokio::test]
+    async fn an_incremental_pass_beyond_the_workers_depth_reviews_the_laptops_diff() {
+        let w = WorkerRun::new().await;
+        let h1 = w.with_pr();
+        let app = w.app();
+        let key = enqueue_pr(&app, &HostChoice::Explicit(Host::Worker("w".into()))).await;
+        step_until(&app, &key, IssueState::MyReview).await;
+        submit(&app, &key, json!({"verdict": "skip", "head": h1}));
+        step_until(&app, &key, IssueState::ReviewWatch).await;
+        let h2 = w.push_pr(DEFAULT_HISTORY_DEPTH as usize + 5);
+        check_now(&app, &key);
+        step_until(&app, &key, IssueState::MyReview).await;
+        let ctx = app.load(&key).unwrap().2;
+        let r = ctx.review.clone().unwrap();
+        assert_eq!((r.head.as_str(), r.since.as_deref()), (h2.as_str(), Some(h1.as_str())));
+        let snap = App::snapshot(&ctx).unwrap();
+        assert_eq!(snap.pass().changed.len(), 1, "the commits touch one file");
+        assert_eq!(crate::worker::testing::git(ctx.worktree.as_ref().unwrap(), &["rev-parse", "HEAD"]), h2);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_connection_and_a_daemon_restart_mid_pass_finish_the_same_pass() {
+        let mut w = WorkerRun::new().await;
+        w.with_pr();
+        let app = w.app();
+        let key = enqueue_pr(&app, &HostChoice::Explicit(Host::Worker("w".into()))).await;
+        app.step(&key).await.unwrap();
+        app.step(&key).await.unwrap(); // REVIEW_CONTEXT done: generation 1
+        assert_eq!(app.load(&key).unwrap().0, IssueState::ReviewLoop);
+        app.remote("w").unwrap().drop_connection();
+        w.daemon.take().unwrap().kill();
+        w.daemon = Some(WorkerRun::spawn_daemon(w.worker.path(), &w.dat).await);
+        step_until(&app, &key, IssueState::MyReview).await;
+        let r = app.load(&key).unwrap().2.review.unwrap();
+        assert_eq!(r.gen, 1, "no new pass for a lost connection");
+        let lost: u32 = app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM events WHERE team_id=?1 AND kind='state' AND json_extract(json,'$.to')='ESCALATED'", [&key], |r| r.get(0))?)).unwrap();
+        assert_eq!(lost, 0);
+    }
+
+    #[tokio::test]
+    async fn posting_and_watching_need_no_worker() {
+        let mut w = WorkerRun::new().await;
+        std::fs::write(w.worker.path().join(crate::worker::testing::SCRIPTED_FINDINGS), "").unwrap();
+        let h1 = w.with_pr();
+        let app = w.app_giving_up_after(300);
+        let key = enqueue_pr(&app, &HostChoice::Explicit(Host::Worker("w".into()))).await;
+        step_until(&app, &key, IssueState::MyReview).await;
+        w.daemon.take().unwrap().kill();
+        std::fs::remove_file(w.socket()).ok();
+        submit(&app, &key, json!({"verdict": "approve", "head": h1, "comments": [{"file": "f", "line": 1, "text": "nice", "source": "me"}]}));
+        step_until(&app, &key, IssueState::ReviewWatch).await;
+        let posted = std::fs::read_to_string(w.laptop.path().join("data/local/prs/calc/1.review.jsonl")).unwrap();
+        assert!(posted.contains("nice"), "{posted}");
+        check_now(&app, &key);
+        app.step(&key).await.unwrap();
+        assert_eq!(app.load(&key).unwrap().0, IssueState::ReviewWatch, "watching never waits for the worker");
+    }
+
+    #[tokio::test]
+    async fn a_second_laptop_cannot_take_a_review_checkout_another_owns() {
+        let w = WorkerRun::new().await;
+        w.with_pr();
+        let app = w.app();
+        let key = enqueue_pr(&app, &HostChoice::Explicit(Host::Worker("w".into()))).await;
+        step_until(&app, &key, IssueState::ReviewLoop).await;
+        // Another root, so another laptop id.
+        let other = crate::worker::remote::RemoteExecutor::new("w", &w.laptop.path().join("other"),
+            crate::worker::remote::Transport::Unix(w.socket()), 1).unwrap();
+        let exec: &dyn Executor = &other;
+        let e = exec.forget(&key).await.unwrap_err().to_string();
+        assert!(e.contains("belongs to another laptop"), "{e}");
+        assert!(app.load(&key).unwrap().2.worktree.unwrap().exists());
+    }
+
+    /// Spec §9 "local dat and a worker on the same Docker" (pre-flight F25): reviews use no
+    /// boxes, so it comes down to two roots on one machine holding checkouts of the same key.
+    #[tokio::test]
+    async fn forgetting_a_workers_review_leaves_this_machines_checkout_of_the_same_key() {
+        let w = WorkerRun::new().await;
+        w.with_pr();
+        let app = w.app();
+        let mine = w.laptop.path().join("data/worktrees/calc-pr1");
+        git::prepare_detached(&w.src, &mine, &w.base).unwrap();
+        let key = enqueue_pr(&app, &HostChoice::Explicit(Host::Worker("w".into()))).await;
+        assert_eq!(key, "calc-pr1");
+        step_until(&app, &key, IssueState::ReviewLoop).await;
+        let exec: Arc<dyn Executor> = app.remote("w").unwrap();
+        exec.forget(&key).await.unwrap();
+        assert!(!app.load(&key).unwrap().2.worktree.unwrap().exists(), "the worker's checkout is gone");
+        assert!(mine.exists(), "the worker root's forget never touches the laptop root");
     }
 }

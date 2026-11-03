@@ -6,6 +6,27 @@ import { ago, Link, ModelUsage, MOBILE, num, POLL_MS, QuotaUsed, time } from "./
 import JobView from "./JobView";
 import ReviewView from "./ReviewView";
 import Findings from "./Findings";
+import { HostSelect } from "./Packages";
+
+const hostName = (h: any): string => h === "local" ? "this machine" : h.worker;
+
+/// Only before the run has work: a worktree stays on the machine that has it.
+function MoveRun({ issueKey, review, onMoved }: { issueKey: string; review: boolean; onMoved: () => void }) {
+  const [host, setHost] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const move = async () => {
+    setBusy(true); setError(null);
+    try { await invoke("move_run", { key: issueKey, host }); setHost(""); onMoved(); }
+    catch (e) { setError(String(e)); }
+    finally { setBusy(false); }
+  };
+  return <>
+    <HostSelect capability={review ? "review" : "ticket"} withDefault={false} value={host} onChange={setHost} disabled={busy} />
+    {host && <button disabled={busy} onClick={move}>{busy ? "Moving…" : "Move"}</button>}
+    {error && <div role="alert" className="error">{error}</div>}
+  </>;
+}
 
 export default function IssueDetail({ issueKey, onBack }: { issueKey: string; onBack: () => void }) {
   const [d, setD] = useState<Detail | null>(null);
@@ -13,6 +34,7 @@ export default function IssueDetail({ issueKey, onBack }: { issueKey: string; on
   const [stopping, setStopping] = useState(false);
   const [stopError, setStopError] = useState<string | null>(null);
   const [job, setJob] = useState<string | null>(null);
+  const [reload, setReload] = useState(0);
   const [view, setView] = useState<"overview" | "review" | "findings">("overview");
 
   useEffect(() => {
@@ -25,7 +47,7 @@ export default function IssueDetail({ issueKey, onBack }: { issueKey: string; on
     // The phone polls slowly: also reload on the host's changes and on reconnecting.
     const unlisten = MOBILE ? listen("inbox-changed", load) : null;
     return () => { clearInterval(t); unlisten?.then((f) => f()); };
-  }, [issueKey]);
+  }, [issueKey, reload]);
 
   useEffect(() => { setStopping(false); setStopError(null); }, [issueKey]);
 
@@ -71,6 +93,14 @@ export default function IssueDetail({ issueKey, onBack }: { issueKey: string; on
         <dt>Pull request</dt><dd>{ctx.pr ? <Link url={ctx.pr.url} /> : <span className="muted">not yet</span>}</dd>
         <dt>Package</dt><dd>{ctx.package?.id ?? "team"} · v{ctx.package?.version ?? 1}{ctx.package?.subagents ? " · subagents allowed" : ""}{ctx.package?.codex ? (ctx.package.claude === false ? " · Codex only" : " · + Codex") : ""}</dd>
         <dt>Repo</dt><dd>{ctx.repo ?? <span className="muted">not chosen</span>}</dd>
+        <dt>Host</dt>
+        <dd>
+          {ctx.host ? hostName(ctx.host) : <span className="muted">default, not decided yet</span>}
+          {ctx.host_choice === "default" ? "" : " · chosen"}
+          {d.state !== "DONE" && (ctx.worktree || ctx.worktree_intent
+            ? <> <span className="muted">stays on {ctx.host ? hostName(ctx.host) : "its machine"}: it has a worktree there</span></>
+            : <MoveRun issueKey={d.key} review={!!ctx.review} onMoved={() => setReload((n) => n + 1)} />)}
+        </dd>
         <dt>Branch</dt><dd><code>{ctx.branch ?? "–"}</code></dd>
         <dt>Worktree</dt><dd><code>{ctx.worktree ?? "–"}</code></dd>
         <dt>Machine</dt><dd>{ctx.worker ? <>worker <code>{ctx.worker}</code></> : "this laptop"}</dd>

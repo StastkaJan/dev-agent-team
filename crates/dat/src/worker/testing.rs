@@ -13,6 +13,9 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
+/// `FakeExecutor`'s `Diff` from this base returns 5 MiB, over the RPC line cap.
+pub(crate) const BIG_DIFF_BASE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
 pub(crate) fn agent() -> Agent {
     Agent {
         subagents: false, role: "lead".into(), image: "dat/agent-base".into(), model: "haiku".into(),
@@ -27,7 +30,7 @@ pub(crate) fn agent() -> Agent {
 pub(crate) fn fake_job(lines: &[&str], gap_ms: u64) -> JobSpec {
     JobSpec {
         id: "job-1".into(), agent: agent(), prompt: "p".into(), schema: "{}".into(),
-        input: json!({"lines": lines, "gap_ms": gap_ms, "output": {"status": "done"}}), worktree: None,
+        input: json!({"lines": lines, "gap_ms": gap_ms, "output": {"status": "done"}}), input_blob: None, worktree: None,
         token: ("CLAUDE_CODE_OAUTH_TOKEN".into(), "sekrit-token".into()), proxy_key: "k".into(), refs: vec![], ref_names: vec![], shell: None,
         mcp: None,
     }
@@ -102,6 +105,9 @@ impl Executor for FakeExecutor {
                 tokio::time::sleep(Duration::from_millis(gap)).await;
             }
             let mut output = spec.input["output"].clone();
+            if let Some(p) = spec.input["pad"].as_str() {
+                output["pad_len"] = json!(p.len());
+            }
             if spec.input["echo_token"] == true {
                 output["note"] = json!(format!("my token is {}", spec.token.1));
                 output["nested"] = json!([{"t": spec.token.1.clone()}]);
@@ -137,9 +143,11 @@ impl Executor for FakeExecutor {
         Box::pin(async move {
             Ok(match op {
                 GitOp::Head => GitOut::Text("f00d".into()),
+                GitOp::Diff { base, .. } if base == BIG_DIFF_BASE => GitOut::Text("x".repeat(5 << 20)),
                 GitOp::Diff { .. } => GitOut::Text("diff".into()),
                 GitOp::Rebase { .. } | GitOp::PutBack { .. } => GitOut::Text(String::new()),
                 GitOp::SnapshotTree => GitOut::Text("7ree".into()),
+                GitOp::ChangedFiles { .. } => GitOut::Files(vec!["a.txt".into()]),
                 GitOp::CommitAll { .. } => GitOut::Commit(Some("c0ffee".into())),
                 GitOp::ResetTo { .. } | GitOp::Squash { .. } => GitOut::Done,
             })
@@ -164,6 +172,13 @@ impl Executor for FakeExecutor {
 /// Claude: the issue track can run on an in-process worker.
 pub(crate) struct ScriptedExecutor(pub crate::executor::LocalExecutor);
 
+/// A file in the worker root that makes `ScriptedExecutor`'s next prepare lose the worker.
+pub(crate) const LOSE_PREPARE: &str = "lose-prepare";
+
+/// A file in the worker root that makes `ScriptedExecutor`'s reviewers report one `major`
+/// finding and its verifier keep it.
+pub(crate) const SCRIPTED_FINDINGS: &str = "scripted-findings";
+
 impl Executor for ScriptedExecutor {
     fn worker(&self) -> Option<&str> {
         None
@@ -177,8 +192,18 @@ impl Executor for ScriptedExecutor {
         self.0.fetch_commits(spec)
     }
 
+    /// With `LOSE_PREPARE` in the worker root, the worker is lost mid-prepare: its socket is
+    /// moved to `hidden.sock` and the call never answers.
     fn prepare_worktree<'a>(&'a self, spec: &'a WorktreeSpec) -> BoxFut<'a, PathBuf> {
-        self.0.prepare_worktree(spec)
+        Box::pin(async move {
+            let gate = self.0.root.join(LOSE_PREPARE);
+            if gate.exists() {
+                std::fs::remove_file(&gate)?;
+                std::fs::rename(super::daemon::socket_path(&self.0.root), self.0.root.join("hidden.sock"))?;
+                std::future::pending::<()>().await;
+            }
+            self.0.prepare_worktree(spec).await
+        })
     }
 
     fn restart<'a>(&'a self, wt: &'a Path, branch: &'a str, base: &'a str) -> BoxFut<'a, ()> {
@@ -191,16 +216,34 @@ impl Executor for ScriptedExecutor {
 
     fn agent_job<'a>(&'a self, spec: JobSpec, _op: &'a str, on_line: LineSink<'a>, _sink: crate::stack::Sink) -> BoxFut<'a, Outcome> {
         Box::pin(async move {
-            if let Some(wt) = &spec.worktree {
+            // Only a role that writes leaves agent.txt: a reviewer's checkout stays clean.
+            if let (Some(wt), true) = (&spec.worktree, spec.agent.workspace.mode == "rw") {
                 std::fs::write(wt.join("agent.txt"), &spec.id)?;
             }
+            let role = spec.agent.role.as_str();
+            if matches!(role, "code_reviewer" | "gap_hunter") {
+                // Opens every changed file, as `files_read` counts them, so rounds stop at `min_rounds`.
+                for f in spec.input["changed_files"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    let line = json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read",
+                        "input": {"file_path": format!("/work/{f}")}}]}}).to_string();
+                    on_line(&line, &dat_core::stream::parse_line(&line));
+                }
+            }
+            let finds = self.0.root.join(SCRIPTED_FINDINGS).exists();
+            let output = match role {
+                "code_reviewer" | "gap_hunter" if finds => json!({"status": "done", "summary": "scripted", "payload": {"findings": [
+                    {"claim": "f can overflow", "file": "f", "line": 1, "severity": "major", "evidence": "e", "suggestion": "s"}]}}),
+                "verifier" if finds => json!({"status": "done", "summary": "scripted", "payload": {
+                    "real": true, "relevant": true, "severity": "major", "comment": "f can overflow", "reason": "checked"}}),
+                _ => json!({"status": "done", "summary": "scripted"}),
+            };
             let gap = spec.input["gap_ms"].as_u64().unwrap_or(0);
             for i in 0..spec.input["script_lines"].as_u64().unwrap_or(1) {
                 let line = json!({"type": "assistant", "message": {"content": [{"type": "text", "text": format!("step {i}")}]}}).to_string();
                 on_line(&line, &dat_core::stream::parse_line(&line));
                 tokio::time::sleep(Duration::from_millis(gap)).await;
             }
-            Ok(Outcome { output: Some(json!({"status": "done", "summary": "scripted"})), ..Default::default() })
+            Ok(Outcome { output: Some(output), ..Default::default() })
         })
     }
 
@@ -382,3 +425,33 @@ echo "$*" >> "$d/docker.log"
 if [ "$1" = ps ] && [ -e "$d/ps_out" ]; then cat "$d/ps_out"; fi
 exit 0
 "#;
+
+/// A laptop root with this checkout's image contexts and a stand-in dat-proxy binary.
+pub fn laptop_with_images(root: &Path) {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../images");
+    for f in ["box/Dockerfile", "egress/Dockerfile", "agent-base/Dockerfile", "agent-base/dat-box",
+        "agent-playwright/Dockerfile", "proxy/prebuilt.Dockerfile"] {
+        let to = root.join("images").join(f);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::copy(src.join(f), &to).unwrap();
+    }
+    std::fs::write(root.join("images/proxy/dat-proxy"), b"proxy").unwrap();
+}
+
+/// A fake `docker` in `dir` for a daemon's status: Docker 28 whose images are the lines
+/// `<image> <label>` of `dir/labels` (`set_labels`); every other call answers nothing.
+pub fn labelled_docker(dir: &Path) -> std::path::PathBuf {
+    let docker = dir.join("docker");
+    write_script(&docker, "#!/bin/sh\nd=$(dirname \"$0\")\ntouch \"$d/labels\"\ncase \"$1\" in\n\
+        version) echo 28.0.0;;\n\
+        images) cut -d' ' -f1 \"$d/labels\" | sed 's/$/:latest/';;\n\
+        image) shift 4; for i in \"$@\"; do grep \"^$i \" \"$d/labels\" | cut -d' ' -f2; done;;\n\
+        esac\nexit 0\n");
+    docker
+}
+
+/// The images `labelled_docker` in `dir` reports, with their `dat.setup` labels.
+pub fn set_labels(dir: &Path, labels: &std::collections::BTreeMap<String, String>) {
+    let lines: String = labels.iter().map(|(i, l)| format!("{i} {l}\n")).collect();
+    std::fs::write(dir.join("labels"), lines).unwrap();
+}

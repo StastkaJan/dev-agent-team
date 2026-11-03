@@ -153,6 +153,49 @@ Gotchas: one Docker serves all roots, so both temp roots link `data/proxy` to th
 checkout's `data/boxes/<key>.lock` for the run so such a serve skips the box (the holder exits
 once the script's shell is gone).
 
+## PR review on a LAN worker loopback
+Checks the review track (§3.5) on a worker: passes pinned on the laptop, the checkout and jobs
+on the worker, posting and watching with the worker off, cleanup at the end. Reviews need no
+box, so no Sysbox and no stack. Needs Docker with `dat/agent-base`, `python3`, `setsid`.
+Costs a few Haiku jobs (opus-light, two passes), about 10-20 minutes.
+1. `DAT_WORKER_REVIEW_E2E=1 scripts/worker-review-loopback-e2e.sh` (without the variable it
+   prints `skipped`). `DAT_E2E_APP_ROOT=<root>` (default this checkout) names the root whose
+   `.env` holds `CLAUDE_TOKEN_*` and whose `data/proxy` the running `dat-proxy` mounts, e.g. the
+   app's install when running from a worktree. Only the token lines are copied (0600) into the
+   temp laptop root `/tmp/dat-review-laptop.*`; the worker root is `/tmp/dat-review-worker.*`.
+   Both link `<app root>/data/proxy`. The app's `dat serve` can keep running.
+2. Repo `calc` (`vcs: local`, `source: data/sandbox/calc`, `base: master`) in the laptop's
+   `config/local/e2e/repos.yaml`: a clone of `<app root>/data/sandbox/calc` with `origin`
+   removed (`fetch_pr` would fetch the PR branch from the real sandbox), or a minimal calc repo
+   made in place when there is none. PR 1: branch `CALC-90-div` adds `src/div.js` without a
+   zero check, committed as Colleague. Run key `calc-pr1`, `dat review calc 1 --on loop
+   --package opus-light`, `dat serve --model haiku`.
+3. Checks, in order (any wait fails at once on `ESCALATED`):
+   1. `placed` event: machine `loop`, reason `--on`.
+   2. `MY_REVIEW` within 15 minutes.
+   3. `ctx.worktree` is under `<worker root>/data/worktrees/`; no laptop checkout.
+   4. `refs/dat/calc-pr1/1/head` = `ctx.review.head` = the worker checkout's `HEAD`.
+   5. `review_pass` with `gen = 1`; every started job has a transcript on both roots.
+   6. No Claude token value under `<worker root>/data`.
+   7. `dat answer <pr_review> post` → `REVIEW_WATCH`; `1.review.jsonl` exists, and
+      each line's `head` = `ctx.review.head`.
+   8. Worker daemon killed (pid checked against `/proc/<pid>/cmdline`); a watch step
+      (`next_check = 0`) keeps `REVIEW_WATCH` for 30 s, never `WAITING_HOST`.
+   9. Commit `fix: guard div by zero` on the PR branch, poke: `pr_updated`, `review_pass`
+      `gen = 2, incremental = true`, `MY_REVIEW`; `refs/dat/calc-pr1/1/*` gone,
+      `refs/dat/calc-pr1/2/since` = pass 1's head; the pipe restarted the daemon.
+   10. PR set `MERGED`, the second card answered `skip`, poke: `DONE`; within 2 minutes no
+       `cleanup` row, no worker checkout, no `refs/dat/calc-pr1/`.
+4. Pass: `PASS: review on loop: 2 passes, posted, cleaned up`, exit 0, then the leftover check
+   (containers labelled with either root's `dat.root-id`). `KEEP=1` keeps both roots (logs:
+   `<laptop>/data/e2e-review.log`, `<worker root>/data/worker/daemon.log`). On failure the
+   logs and the run's events go to `/tmp/dat-review-loopback-calc-pr1` (mode 700).
+Gotchas: `next_check` is poked by SQL while `dat serve` runs, and each step saves the whole ctx,
+so a poke can be lost; the script repeats it until the expected event shows. Haiku may draft no
+finding: then nothing is posted and check 7 fails (rerun). After pass 2 the run sits in
+`MY_REVIEW`, which doesn't poll the PR: the merge is seen only once that card is answered. The
+agent jobs add and remove their allowlist file in `<app root>/data/proxy/allow`.
+
 ## LAN worker aym acceptance
 A real aym run on a worker over real ssh (spec 2026-10-27-lan-workers-design.md §6, §10, §11a):
 `files:` shipping, a worker-built host image, a plain preload image, `/refs` and the push from

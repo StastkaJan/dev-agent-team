@@ -1,7 +1,7 @@
 //! SQLite state. `events` is append-only; other tables are projections updated
 //! in the same transaction.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
@@ -17,6 +17,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     for col in ["five_hour_reset", "seven_day_reset", "observed_at"] {
         let _ = conn.execute(&format!("ALTER TABLE credentials ADD COLUMN {col} INTEGER"), []);
     }
+    crate::host::upgrade_runs(&conn)?;
     Ok(conn)
 }
 
@@ -59,6 +60,19 @@ pub fn request_stop(conn: &Connection, key: &str) -> Result<()> {
     if state != "DONE" {
         conn.execute("INSERT OR IGNORE INTO stop_requests (key) VALUES (?1)", [key])?;
     }
+    Ok(())
+}
+
+/// Queue a move of run `key` to `host` (spec §3.6); the runner applies it between steps. A done
+/// run, or one with work on its machine, is refused.
+pub fn request_move(conn: &Connection, key: &str, host: &str) -> Result<()> {
+    let (state, ctx): (String, String) = conn.query_row("SELECT state, ctx FROM issues WHERE key=?1", [key], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?.with_context(|| format!("no run {key}"))?;
+    anyhow::ensure!(state != "DONE", "{key} is done");
+    if let Some(h) = crate::flow::has_work(&serde_json::from_str(&ctx)?) {
+        anyhow::bail!("{key} already has work on {h}");
+    }
+    conn.execute("INSERT OR REPLACE INTO move_requests (key, host, requested_at) VALUES (?1, ?2, ?3)", params![key, host, now()])?;
     Ok(())
 }
 
@@ -127,18 +141,81 @@ pub fn save_cred_state(conn: &Connection, s: &CredState) -> Result<()> {
 
 /// Insert an open inbox item unless one with the same `(team_id=key, kind)` is already open.
 pub fn inbox_once(c: &Connection, key: &str, kind: &str, title: &str, body: &serde_json::Value) -> Result<()> {
-    let open: i64 = c.query_row("SELECT COUNT(*) FROM inbox WHERE team_id=?1 AND kind=?2 AND state='open'",
+    let tx = crate::flow::write_tx(c)?;
+    let open: i64 = tx.query_row("SELECT COUNT(*) FROM inbox WHERE team_id=?1 AND kind=?2 AND state='open'",
         params![key, kind], |r| r.get(0))?;
     if open == 0 {
-        c.execute("INSERT INTO inbox (id, team_id, kind, title, body_json, state, created_at) VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6)",
-            params![format!("{key}-{kind}-{}", now()), key, kind, title, body.to_string(), now()])?;
+        let now = now();
+        dat_core::schema::insert_inbox_id(&format!("{key}-{kind}-{now}"), |id| tx.execute(
+            "INSERT INTO inbox (id, team_id, kind, title, body_json, state, created_at) VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6)",
+            params![id, key, kind, title, body.to_string(), now]))?
+            .with_context(|| format!("no free inbox id for {key} {kind}"))?;
     }
+    tx.commit()?;
     Ok(())
 }
 
 pub fn inbox_close(c: &Connection, key: &str, kind: &str) -> Result<()> {
     c.execute("UPDATE inbox SET state='closed' WHERE team_id=?1 AND kind=?2 AND state='open'", params![key, kind])?;
     Ok(())
+}
+
+/// What removes a finished PR review's checkout and pinned refs (spec §5.6).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Cleanup {
+    pub key: String,
+    /// The last pass generation of the run: its pinned refs and every older one are dropped.
+    pub gen: u32,
+    /// The machine of the checkout (`local` or a worker).
+    pub host: String,
+    /// The worker's root when the run ended (empty here).
+    pub root: String,
+    /// This machine's source repo, where the pinned refs live.
+    pub source: Option<std::path::PathBuf>,
+    /// An op the run left behind, cancelled first, on `op_worker` (its recorded worker) or
+    /// else on `host`.
+    pub op: Option<String>,
+    pub op_worker: Option<String>,
+}
+
+fn cleanup_row(r: &rusqlite::Row) -> rusqlite::Result<Cleanup> {
+    Ok(Cleanup {
+        key: r.get(0)?, gen: r.get(1)?, host: r.get(2)?, root: r.get(3)?,
+        source: r.get::<_, Option<String>>(4)?.map(Into::into), op: r.get(5)?, op_worker: r.get(6)?,
+    })
+}
+
+const CLEANUP_COLS: &str = "key, gen, host, root, source, op, op_worker";
+
+pub fn add_cleanup(c: &Connection, x: &Cleanup) -> Result<()> {
+    c.execute(
+        "INSERT OR REPLACE INTO cleanup (key, gen, host, root, source, op, op_worker, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![x.key, x.gen, x.host, x.root, x.source.as_ref().map(|p| p.to_string_lossy().into_owned()), x.op, x.op_worker, now()],
+    )?;
+    Ok(())
+}
+
+/// Cleanups whose backoff is over at `now`, oldest key first.
+pub fn due_cleanups(c: &Connection, now: i64) -> Result<Vec<Cleanup>> {
+    let mut s = c.prepare(&format!("SELECT {CLEANUP_COLS} FROM cleanup WHERE next_at <= ?1 ORDER BY created_at, key, gen"))?;
+    let rows = s.query_map([now], cleanup_row)?.collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+/// The cleanups of `key`: on `host`, due or not (a new run of the key waits for nothing), or,
+/// without a host, the due ones on every machine.
+pub fn cleanups_on(c: &Connection, key: &str, host: Option<&str>) -> Result<Vec<Cleanup>> {
+    let mut s = c.prepare(&format!(
+        "SELECT {CLEANUP_COLS} FROM cleanup WHERE key = ?1 AND (host = ?2 OR (?2 IS NULL AND next_at <= ?3)) ORDER BY gen"))?;
+    let rows = s.query_map(params![key, host, now()], cleanup_row)?.collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+/// The highest generation key `key` used: its run's (a DONE run being replaced) or a pending cleanup's.
+pub fn last_review_gen(c: &Connection, key: &str) -> Result<u32> {
+    let run: Option<u32> = c.query_row("SELECT json_extract(ctx, '$.review.gen') FROM issues WHERE key = ?1", [key], |r| r.get(0)).optional()?.flatten();
+    let pending: Option<u32> = c.query_row("SELECT MAX(gen) FROM cleanup WHERE key = ?1", [key], |r| r.get(0))?;
+    Ok(run.unwrap_or(0).max(pending.unwrap_or(0)))
 }
 
 #[cfg(test)]
@@ -154,6 +231,22 @@ mod tests {
         assert_eq!(open(), 1);
         super::inbox_close(&c, "mcp:loki", "mcp_down").unwrap();
         assert_eq!(open(), 0);
+    }
+
+    #[test]
+    fn inbox_once_reopens_within_the_same_second() {
+        let d = tempfile::tempdir().unwrap();
+        let c = super::open(&d.path().join("s.db")).unwrap();
+        let body = serde_json::json!({});
+        let now = super::now();
+        // Closed items under this second's id and the next (the test may cross a second).
+        for t in [now, now + 1] {
+            c.execute("INSERT INTO inbox (id, team_id, kind, state, created_at) VALUES (?1, 'mcp:loki', 'mcp_down', 'closed', ?2)",
+                rusqlite::params![format!("mcp:loki-mcp_down-{t}"), t]).unwrap();
+        }
+        super::inbox_once(&c, "mcp:loki", "mcp_down", "loki down", &body).unwrap();
+        let open: i64 = c.query_row("SELECT COUNT(*) FROM inbox WHERE team_id='mcp:loki' AND state='open'", [], |r| r.get(0)).unwrap();
+        assert_eq!(open, 1);
     }
     #[test]
     fn orphan_jobs_get_closed_once() {

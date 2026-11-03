@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 const DAT: &str = env!("CARGO_BIN_EXE_dat");
-const HELLO: &str = r#"{"op":"hello","version":1,"client":"test"}"#;
+const HELLO: &str = r#"{"op":"hello","version":2,"client":"test"}"#;
 
 /// A `PATH` whose `docker` (in `dir`) does nothing: the daemons these tests start must never
 /// touch the host's Docker.
@@ -73,7 +73,7 @@ fn rpc_starts_the_daemon_on_demand_and_reuses_it() {
     let _stop = StopDaemon(&root);
     let mut p = Pipe::open(&root, &path);
     let hello = p.ask(HELLO);
-    assert_eq!(hello["ok"]["version"], 1, "{hello}");
+    assert_eq!(hello["ok"]["version"], 2, "{hello}");
     assert_eq!(p.ask(r#"{"ping":7}"#), serde_json::json!({"pong": 7}));
     p.close();
     let pid = std::fs::read_to_string(root.join("data/worker/daemon.pid")).unwrap();
@@ -83,7 +83,7 @@ fn rpc_starts_the_daemon_on_demand_and_reuses_it() {
     assert_eq!(mode(&root.join("data/worker")), 0o700);
     // The daemon outlived the pipe (an SSH drop kills only the pipe); the next pipe reaches it.
     let mut p = Pipe::open(&root, &path);
-    assert_eq!(p.ask(HELLO)["ok"]["version"], 1);
+    assert_eq!(p.ask(HELLO)["ok"]["version"], 2);
     p.close();
     assert_eq!(std::fs::read_to_string(root.join("data/worker/daemon.pid")).unwrap(), pid);
 }
@@ -115,7 +115,7 @@ fn root_is_a_global_flag() {
     writeln!(stdin, "{HELLO}").unwrap();
     let mut reply = String::new();
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut reply).unwrap();
-    assert!(reply.contains(r#""version":1"#), "{reply}");
+    assert!(reply.contains(r#""version":2"#), "{reply}");
     drop(stdin);
     assert!(child.wait().unwrap().success());
     assert!(root.join("data/worker/daemon.pid").exists());
@@ -123,7 +123,7 @@ fn root_is_a_global_flag() {
 
 #[test]
 fn worker_processes_need_a_root() {
-    for cmd in ["daemon", "rpc", "setup-image dat/box 0123456789abcdef"] {
+    for cmd in ["daemon", "rpc", "setup-image dat/box 0123456789abcdef", "setup-labels"] {
         let out = Command::new(DAT).arg("worker").args(cmd.split(' ')).env_remove("DAT_ROOT").stdin(Stdio::null()).output().unwrap();
         assert!(!out.status.success(), "{cmd}");
         assert!(String::from_utf8_lossy(&out.stderr).contains("needs --root"), "{cmd}: {}", String::from_utf8_lossy(&out.stderr));
@@ -135,7 +135,7 @@ fn worker_help_hides_the_relay_and_setup_image() {
     let out = Command::new(DAT).args(["worker", "--help"]).output().unwrap();
     let help = String::from_utf8_lossy(&out.stdout);
     assert!(help.contains("daemon") && help.contains("rpc"), "{help}");
-    assert!(!help.contains("relay") && !help.contains("setup-image"), "{help}");
+    assert!(!help.contains("relay") && !help.contains("setup-image") && !help.contains("setup-labels"), "{help}");
 }
 
 /// A laptop bundle with profile `t`, whose local layer is `local`.
@@ -334,33 +334,82 @@ fn setup_reaches_a_loopback_worker_and_says_what_it_cannot_fix() {
     assert!(w.join("data/worker/daemon.pid").exists(), "setup started the daemon");
 }
 
+/// A `docker` in `bin` that answers as Docker 28 with no images, logs each call, and builds
+/// whatever it is given; a build fails while `bin/fail` exists.
+fn building_docker(bin: &Path) -> String {
+    std::fs::create_dir_all(bin).unwrap();
+    let docker = bin.join("docker");
+    std::fs::write(&docker, "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$*\" >> \"$d/docker.log\"\n\
+        case \"$1\" in version) echo 28.0.0;; info) echo '{}';; build) cat > /dev/null; [ -e \"$d/fail\" ] && exit 1;; esac\nexit 0\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default())
+}
+
+/// This checkout's image contexts in laptop root `l`, and a stand-in dat-proxy binary.
+fn laptop_images(l: &Path) {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../images");
+    for f in ["box/Dockerfile", "egress/Dockerfile", "agent-base/Dockerfile", "agent-base/dat-box", "agent-playwright/Dockerfile", "proxy/prebuilt.Dockerfile"] {
+        let to = l.join("images").join(f);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::copy(src.join(f), &to).unwrap();
+    }
+    std::fs::write(l.join("images/proxy/dat-proxy"), b"proxy").unwrap();
+}
+
 #[test]
-fn setup_restart_restarts_a_current_daemon() {
+fn setup_builds_images_before_it_restarts_the_daemon() {
     let tmp = tempfile::tempdir().unwrap();
-    let path = fake_docker_path(tmp.path());
+    let bin = tmp.path().join("bin");
+    let path = building_docker(&bin);
     let w = tmp.path().join("worker");
     let _stop = StopDaemon(&w);
     let l = loopback(tmp.path(), &w);
+    laptop_images(&l);
     let setup = |extra: &[&str]| -> Vec<serde_json::Value> {
         let out = dat(&l, &path).env_remove("DAT_PROFILE").args(["worker", "setup", "--json"]).args(extra).arg("loop").output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect()
     };
     let pid = || std::fs::read_to_string(w.join("data/worker/daemon.pid")).unwrap().trim().to_string();
-    let stopped = |lines: &[serde_json::Value]| lines.iter().any(|v| v["step"] == "daemon" && v["detail"] == "stopped the old daemon");
+    let at = |lines: &[serde_json::Value], f: &dyn Fn(&serde_json::Value) -> bool| lines.iter().position(f);
+    let stopped = |v: &serde_json::Value| v["step"] == "daemon" && v["detail"] == "stopped the old daemon";
     let first = setup(&[]);
-    assert!(!stopped(&first), "no daemon ran: {first:?}");
+    assert!(at(&first, &stopped).is_none(), "no daemon ran: {first:?}");
     let a = pid();
     // dat is current on the worker (the loopback runs this very dat) and so is its daemon.
     let again = setup(&[]);
-    assert!(!stopped(&again), "a current idle daemon stays: {again:?}");
+    assert!(at(&again, &stopped).is_none(), "a current idle daemon stays: {again:?}");
     assert_eq!(pid(), a);
+    // A build that fails: setup fails and leaves the old daemon running.
+    std::fs::write(bin.join("fail"), b"").unwrap();
+    let failed = setup(&["--restart"]);
+    assert!(at(&failed, &stopped).is_none(), "{failed:?}");
+    assert!(failed.iter().any(|v| v["step"] == "image dat/agent-base" && v["state"] == "fail"), "{failed:?}");
+    assert!(failed.iter().any(|v| v["step"] == "daemon" && v["state"] == "warn"
+        && v["detail"].as_str().unwrap().contains("kept the old daemon")), "{failed:?}");
+    assert_eq!(failed.last().unwrap(), &serde_json::json!({"done": true, "ok": false}));
+    assert_eq!(pid(), a, "the old daemon still runs");
+    // Builds that work: every image is built before the daemon restarts.
+    std::fs::remove_file(bin.join("fail")).unwrap();
     let restarted = setup(&["--restart"]);
-    assert!(stopped(&restarted), "{restarted:?}");
+    let stop = at(&restarted, &stopped).unwrap_or_else(|| panic!("{restarted:?}"));
+    for image in ["dat/box", "dat/egress", "dat/proxy", "dat/agent-base", "dat/agent-playwright"] {
+        let step = format!("image {image}");
+        let built = at(&restarted, &|v| v["step"] == step.as_str() && v["detail"] == "built").unwrap_or_else(|| panic!("{restarted:?}"));
+        assert!(built < stop, "images first: {restarted:?}");
+    }
     let b = pid();
     assert_ne!(a, b, "--restart restarts it although no dat was copied");
     let alive = |p: &str| Command::new("kill").args(["-0", p]).stderr(Stdio::null()).status().unwrap().success();
     assert!(!alive(&a) && alive(&b));
+    // An image this laptop has no context for fails its step, but runs aren't judged by it:
+    // the restart goes ahead.
+    std::fs::remove_dir_all(l.join("images/agent-playwright")).unwrap();
+    let partial = setup(&["--restart"]);
+    assert!(partial.iter().any(|v| v["step"] == "image dat/agent-playwright" && v["state"] == "fail"), "{partial:?}");
+    assert!(at(&partial, &stopped).is_some(), "{partial:?}");
+    assert_ne!(pid(), b);
 }
 
 #[test]
@@ -380,7 +429,7 @@ fn setup_in_check_mode_reports_stale_images_and_builds_none() {
     let l = loopback(tmp.path(), &w);
     // This checkout's image contexts, and a stand-in dat-proxy binary.
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../images");
-    for f in ["box/Dockerfile", "egress/Dockerfile", "agent-base/Dockerfile", "proxy/prebuilt.Dockerfile"] {
+    for f in ["box/Dockerfile", "egress/Dockerfile", "agent-base/Dockerfile", "agent-base/dat-box", "proxy/prebuilt.Dockerfile"] {
         let to = l.join("images").join(f);
         std::fs::create_dir_all(to.parent().unwrap()).unwrap();
         std::fs::copy(src.join(f), &to).unwrap();
@@ -446,4 +495,48 @@ fn setup_image_stops_the_build_when_nobody_reads_it() {
         let _ = kill_docker();
     }
     assert!(!alive, "docker build was killed");
+}
+
+#[test]
+fn images_not_built_from_this_laptop_are_stale_and_the_worker_unavailable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    // Docker 28 with dat/agent-base and dat/box, both labelled from another context.
+    let docker = bin.join("docker");
+    std::fs::write(&docker, "#!/bin/sh\ncase \"$1\" in version) echo 28.0.0;; info) echo '{}';; \
+        images) echo dat/agent-base:latest; echo dat/box:latest;; image) shift 4; for i in \"$@\"; do echo 0123456789abcdef; done;; esac\nexit 0\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let w = tmp.path().join("worker");
+    let _stop = StopDaemon(&w);
+    let l = loopback(tmp.path(), &w);
+    let hosts = || {
+        let out = dat(&l, &path).env_remove("DAT_PROFILE").args(["hosts", "--json"]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["hosts"][1].clone()
+    };
+    // Without images/ this laptop can't tell: nothing is stale.
+    let out = dat(&l, &path).env_remove("DAT_PROFILE").args(["worker", "status", "--json"]).output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(v[0].get("stale_images").is_none(), "{v}");
+    assert!(hosts().get("unavailable").is_none());
+    laptop_images(&l);
+    let out = dat(&l, &path).env_remove("DAT_PROFILE").args(["worker", "status", "--json"]).output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v[0]["stale_images"], serde_json::json!(["dat/box", "dat/egress", "dat/proxy", "dat/agent-base", "dat/agent-playwright"]), "{v}");
+    let human = dat(&l, &path).env_remove("DAT_PROFILE").args(["worker", "status", "loop"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&human.stdout).contains("stale images: dat/box, dat/egress"), "{}", String::from_utf8_lossy(&human.stdout));
+    let check = dat(&l, &path).env_remove("DAT_PROFILE").args(["worker", "check", "--json", "loop"]).output().unwrap();
+    let c: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
+    let row = |name: &str| c["checks"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap_or_else(|| panic!("{c}")).clone();
+    assert_eq!(row("Image dat/agent-base")["ok"], false, "{c}");
+    assert!(row("Image dat/agent-base")["detail"].as_str().unwrap().starts_with("stale: "), "{c}");
+    assert!(row("Image dat/egress")["detail"].as_str().unwrap().starts_with("missing"), "{c}");
+    // A run there (no repository with `stack:`, no agents.yaml) needs dat/agent-base and dat/proxy.
+    assert_eq!(hosts()["unavailable"],
+        "images out of date on loop (dat/proxy: this laptop's dat-proxy changed, dat/agent-base) — run `dat worker setup loop`");
+    let human = dat(&l, &path).env_remove("DAT_PROFILE").arg("hosts").output().unwrap();
+    assert!(String::from_utf8_lossy(&human.stdout).contains("loop (unavailable: images out of date on loop"), "{}", String::from_utf8_lossy(&human.stdout));
 }

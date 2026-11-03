@@ -99,8 +99,10 @@ stateDiagram-v2
   DONE --> [*]
 ```
 
-Any state can go to `ESCALATED` (watchdog, debate cap, unresolvable dispute) or
-`WAITING_QUOTA` (see §8). Both resume to the state they left.
+Any state can go to `ESCALATED` (watchdog, debate cap, unresolvable dispute),
+`WAITING_QUOTA` (see §8) or `WAITING_HOST` (the run's worker isn't answering, or takes no new
+runs; run host spec §3.5). All three resume to the state they left; `WAITING_HOST` resumes
+exactly that state, and goes to the Inbox after `host_wait` minutes.
 
 "Big ticket" (triggers `PLAN_REVIEW`): plan has > 3 chunks, OR touches > 1 repo,
 OR changes DB schema / public API, OR ticket has label `needs-plan-review`.
@@ -231,6 +233,33 @@ stateDiagram-v2
 - **Posting (code):** inline comments only, no summary comment; team-drafted ones
   get `review.comment_prefix`. Posted comments are recorded one by one, so a
   crash mid-posting never double-posts.
+
+**Passes and where they run.** A review runs where `run_on` or `--on` says, this laptop or a
+worker, with one checkout on the run's machine (`ctx.host`). Each pass has a generation
+(`ctx.review.gen`, never reused for a key, even after the key is reused) and goes:
+
+1. **Fetch and pin** on this machine: `refs/dat/<key>/<gen>/head` and `/base` in the repository
+   checkout (`ctx.source`), plus `/since` (the last reviewed head) when it is an ancestor.
+2. **Record pending:** the pins are saved as `ctx.review.pending` before anything else, so a
+   retry finishes this same pass and a run never mixes two heads.
+3. **Settle:** an op left over from the previous pass is ended, never reused.
+4. **Sync:** a worker gets the pinned commits (shallow, `history_depth`).
+5. **Detached prepare:** the checkout is made, or moved, detached at the pinned head.
+6. **Activate:** CI and ticket are read, the pass becomes the current one (`head`,
+   `merge_base`, `since`), a `review_pass` event is logged and older generations' refs go.
+
+Diffs come from this machine. Reviewer inputs, posting anchors and the Code review pane all
+read `git diff base...head` of the pinned commits in `ctx.source` (`review_snapshot`), never
+the checkout. So posting and the pane work while the worker is off, and the laptop never
+needs the worker's history. The checkout is only for the reviewers to read files; reviewer
+roles are refused if writable.
+
+**Cleanup.** The step that saves `DONE` writes a `cleanup` row (key, gen, host, the run's op)
+in the same transaction. A separate loop works through due rows once a minute: it removes the
+checkout on its machine and the key's `refs/dat/<key>/` refs, and backs off 1, 2, 4 … 30
+minutes on errors (a worker that is off). A new review of the same key first finishes the
+key's pending cleanup on its machine. Issue runs keep their worktree at `DONE`. `dat worker
+rm` is refused while rows wait for that worker; `--drop-cleanup` forgets them.
 
 Not yet: replies to author responses on our threads, UAT on the PR's testing URL,
 GitLab.
@@ -371,6 +400,8 @@ events      (seq PK AUTOINCREMENT, ts, team_id, job_id, type, json)
 credentials (id PK, kind, label, state, exhausted_until, max_concurrent,
              reserve_for_human, last_used_at)
 seen        (source, external_id, hash, PRIMARY KEY (source, external_id))
+cleanup     (key, gen, host, root, source, op, op_worker, created_at, tries, error,
+             next_at, PRIMARY KEY (key, gen))   -- finished reviews' checkouts (§3.5)
 ```
 
 `events` is append-only; the UI tails it. State in `issues`/`teams`/`jobs` is a

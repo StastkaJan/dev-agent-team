@@ -327,12 +327,15 @@ impl Host {
             }
         }
         let answer = serde_json::json!({"verdict": verdict, "summary": summary, "head": head, "comments": comments});
-        c.execute(
+        let now = now();
+        // Ids are per second: a second review within it gets a suffix.
+        dat_core::schema::insert_inbox_id(&format!("{key}-review-{now}"), |id| c.execute(
             "INSERT INTO inbox (id, team_id, kind, title, body_json, state, created_at, answered_at, answer_json)
              VALUES (?1, ?2, 'review', ?3, '{}', 'answered', ?4, ?4, ?5)",
-            params![format!("{key}-review-{}", now()), key, format!("{key}: your review"), now(), answer.to_string()],
-        )
-        .map_err(|e| e.to_string())?;
+            params![id, key, format!("{key}: your review"), now, answer.to_string()],
+        ))
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no free inbox id for {key}'s review"))?;
         Ok(())
     }
 
@@ -538,6 +541,20 @@ mod tests {
         let answer: String = t.host.open().unwrap()
             .query_row("SELECT answer_json FROM inbox WHERE team_id='calc-pr7'", [], |r| r.get(0)).unwrap();
         assert_eq!(serde_json::from_str::<serde_json::Value>(&answer).unwrap()["head"], "h0");
+    }
+
+    #[test]
+    fn two_reviews_within_one_second_both_land() {
+        let t = TestHost::new();
+        t.host.submit_review("T-1".into(), "comment".into(), "a".into(), json!([]), None).unwrap();
+        t.host.submit_review("T-1".into(), "approve".into(), "b".into(), json!([]), None).unwrap();
+        // And under an id of this second (or the next) already taken.
+        let now = crate::now();
+        t.sql(&format!("INSERT OR IGNORE INTO inbox (id, team_id, kind, state, created_at) VALUES ('T-1-review-{now}', 'T-1', 'review', 'closed', {now}),
+                        ('T-1-review-{}', 'T-1', 'review', 'closed', {now})", now + 1));
+        t.host.submit_review("T-1".into(), "skip".into(), "c".into(), json!([]), None).unwrap();
+        let n: i64 = t.host.open().unwrap().query_row("SELECT COUNT(*) FROM inbox WHERE state='answered'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 3);
     }
 
     #[test]

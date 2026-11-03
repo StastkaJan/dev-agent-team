@@ -327,7 +327,10 @@ pub async fn gather(docker: Option<&str>, root: &Path) -> Facts {
     if !present.is_empty() {
         let mut a = vec!["image", "inspect", "-f", "{{index .Config.Labels \"dat.setup\"}}"];
         a.extend(&present);
-        let out = ok(seen(&mut f.timed_out, "docker image inspect", output(d, &a, deadline).await)).map(|o| stdout(&o)).unwrap_or_default();
+        // A failed inspect gives no labels at all, never "" (no label): the laptop then can't
+        // tell, rather than finding every image unlabelled (`worker::stale`).
+        let out = ok(seen(&mut f.timed_out, "docker image inspect", output(d, &a, deadline).await)).map(|o| stdout(&o));
+        let Some(out) = out else { return f };
         let mut labels = out.lines();
         for img in present {
             // `dat worker setup` writes a hex digest; anything else is shown as no label.
@@ -472,6 +475,21 @@ pub struct WorkerStatus {
     /// The worker's answer, without the ask's `id` (internal to the connection).
     #[serde(skip_serializing_if = "Option::is_none", serialize_with = "without_id")]
     pub capacity: Option<Capacity>,
+    /// dat's images there that aren't built from this laptop's contexts (`worker::stale`): the
+    /// worker takes no run until `dat worker setup` rebuilds them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stale_images: Vec<String>,
+}
+
+impl WorkerStatus {
+    /// This laptop's verdict on the worker's images (`worker::stale`), kept for `dat hosts`.
+    pub fn judge_images(&mut self, root: &Path) {
+        if let Some(cap) = self.capacity.as_mut() {
+            if let super::stale::Verdict::Stale(st) = super::stale::judge(root, &self.name, cap) {
+                self.stale_images = st;
+            }
+        }
+    }
 }
 
 fn without_id<S: serde::Serializer>(c: &Option<Capacity>, s: S) -> std::result::Result<S::Ok, S::Error> {
@@ -586,7 +604,12 @@ pub async fn status_all(root: &Path, p: &Profile, only: &[String], limit: Durati
         .map(|(n, w)| (n.clone(), w.clone())).collect();
     for (i, (name, w)) in picked.iter().cloned().enumerate() {
         let (args, own, client) = (args.clone(), own.clone(), client.clone());
-        set.spawn(async move { (i, probe(&name, &w, &args, &own, &client, limit).await) });
+        let root = root.to_path_buf();
+        set.spawn(async move {
+            let mut s = probe(&name, &w, &args, &own, &client, limit).await;
+            s.judge_images(&root);
+            (i, s)
+        });
     }
     let mut out: Vec<Option<WorkerStatus>> = vec![None; picked.len()];
     while let Some(r) = set.join_next().await {
@@ -656,6 +679,9 @@ pub fn summary(s: &WorkerStatus) -> String {
     if !names(false).is_empty() {
         line += &format!("; not runnable: {}", names(false));
     }
+    if !s.stale_images.is_empty() {
+        line += &format!("; stale images: {} (`dat worker setup {}`)", s.stale_images.join(", "), s.name);
+    }
     let failing = c.checks.iter().filter(|x| !x.ok).count();
     if failing > 0 {
         line += &format!("; {failing} check(s) fail (`dat worker check {}`)", s.name);
@@ -669,7 +695,7 @@ mod tests {
     const GB: u64 = 1 << 30;
 
     fn seen(cap: Option<Capacity>, error: Option<&str>) -> WorkerStatus {
-        WorkerStatus { name: "desk".into(), jobs: 3, reachable: cap.is_some(), rtt_ms: Some(4), error: error.map(String::from), capacity: cap, drain: false }
+        WorkerStatus { name: "desk".into(), jobs: 3, reachable: cap.is_some(), rtt_ms: Some(4), error: error.map(String::from), capacity: cap, drain: false, stale_images: vec![] }
     }
 
     #[test]

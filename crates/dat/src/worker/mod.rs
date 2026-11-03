@@ -2,6 +2,7 @@
 //! laptop's `dat serve` and `dat worker daemon` on another machine.
 
 pub mod ops;
+pub mod blobs;
 pub mod cli;
 pub mod client;
 pub mod daemon;
@@ -13,6 +14,7 @@ pub(crate) mod testing;
 pub mod proto;
 pub mod remote;
 pub mod setup;
+pub mod stale;
 pub mod status;
 pub mod tunnel;
 

@@ -6,6 +6,7 @@ use crate::flow::{write_tx, App, Ctx, PR_CHECK_SECS};
 use crate::tracker::Issue;
 use crate::vcs::{Ci, Pr, PrInfo, Vcs};
 use crate::{db, git};
+use crate::host::HostChoice;
 use anyhow::{bail, Context, Result};
 use dat_core::model::IssueState;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -65,6 +66,21 @@ pub struct Review {
     /// My comments from a submission refused because the PR moved: `{file, line, text, from}`.
     /// The next drafted review offers them again.
     pub carried: Vec<Value>,
+    /// Last pass generation used for this key; never reused, even by a new run of the key.
+    pub gen: u32,
+    /// Pinned and recorded, not yet the current pass: a retry finishes this one.
+    pub pending: Option<Pass>,
+}
+
+/// One review pass's pinned commits (spec §5.2): recorded before anything else of it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Pass {
+    pub gen: u32,
+    pub head: String,
+    pub merge_base: String,
+    pub since: Option<String>,
+    pub dest: String,
 }
 
 pub fn review_key(repo: &str, id: u64) -> String {
@@ -73,10 +89,11 @@ pub fn review_key(repo: &str, id: u64) -> String {
 
 /// Put a PR in front of the team; finished reviews start over.
 pub fn enqueue_review(c: &Connection, repo: &str, info: &PrInfo, via: &str) -> Result<String> {
-    enqueue_review_with_package(c, repo, info, via, None, None)
+    enqueue_review_with_package(c, repo, info, via, None, None, &HostChoice::Default)
 }
 
-pub fn enqueue_review_with_package(c: &Connection, repo: &str, info: &PrInfo, via: &str, package: Option<crate::packages::Selection>, instructions: Option<String>) -> Result<String> {
+pub fn enqueue_review_with_package(c: &Connection, repo: &str, info: &PrInfo, via: &str, package: Option<crate::packages::Selection>,
+    instructions: Option<String>, choice: &HostChoice) -> Result<String> {
     let key = review_key(repo, info.id);
     let state: Option<String> =
         c.query_row("SELECT state FROM issues WHERE key = ?1", [&key], |r| r.get(0)).optional()?;
@@ -84,13 +101,18 @@ pub fn enqueue_review_with_package(c: &Connection, repo: &str, info: &PrInfo, vi
         bail!("{key} is already with the team ({s})");
     }
     c.execute("DELETE FROM stop_requests WHERE key=?1", [&key])?;
-    let ctx = Ctx {
+    c.execute("DELETE FROM move_requests WHERE key=?1", [&key])?;
+    // Generations are never reused (spec §5.2): a replaced run's and its pending cleanups'
+    // pinned refs stay apart. Inside `start_run`'s IMMEDIATE transaction.
+    let gen = db::last_review_gen(c, &key)?;
+    let mut ctx = Ctx {
         package,
         instructions,
         repo: Some(repo.into()),
-        review: Some(Review { info: info.clone(), ..Default::default() }),
+        review: Some(Review { info: info.clone(), gen, ..Default::default() }),
         ..Default::default()
     };
+    crate::host::choose(&mut ctx, choice);
     c.execute(
         "INSERT INTO issues (key, state, repo, content_hash, ctx, created_at, updated_at)
          VALUES (?1, 'DETECTED', ?2, ?3, ?4, ?5, ?5)
@@ -98,6 +120,9 @@ pub fn enqueue_review_with_package(c: &Connection, repo: &str, info: &PrInfo, vi
         params![key, repo, info.head, serde_json::to_string(&ctx)?, db::now()],
     )?;
     db::event(c, Some(&key), None, "detected", &json!({"summary": info.title, "via": via, "url": info.url}))?;
+    if let HostChoice::Explicit(h) = choice {
+        crate::host::placed_event(c, &key, h, "--on")?;
+    }
     Ok(key)
 }
 
@@ -235,26 +260,27 @@ impl App {
     /// CODE_REVIEW: review the branch like someone else's PR. Blocker/major findings go back
     /// to PLANNING once; whatever is left waits for me in LOCAL_REVIEW.
     pub(crate) async fn self_review(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
-        // ponytail: a worker's worktree is not on this machine; skip the pass there.
-        if !self.profile.review.self_review || ctx.worker.is_some() {
+        if !self.profile.review.self_review {
             return self.before_pr(key, ctx);
         }
         let wt = Self::wt(ctx)?;
-        let head = git::head(&wt)?;
-        let mut sr = ctx.self_review.take().unwrap_or_default();
-        if sr.head != head {
-            sr = SelfReview { head: head.clone(), auto_fixes: sr.auto_fixes, ..Default::default() };
-        }
         // After a push, only what came since it, as in the Code review tab.
         let Some(base) = ctx.pushed_sha.clone().or(ctx.base_sha.clone()) else {
             return self.before_pr(key, ctx);
         };
-        let diff = git::diff(&wt, &base, false)?;
+        // Every read first, on the machine that has the worktree: a failed RPC loses no state.
+        let exec = self.executor(ctx)?;
+        let head = exec.head(&wt).await?;
+        let diff = exec.diff(&wt, &base, false).await?;
+        let changed: Vec<String> = exec.changed_files(&wt, &base).await?.into_iter().filter(|f| !ignored(f)).collect();
+        let mut sr = ctx.self_review.take().unwrap_or_default();
+        if sr.head != head {
+            sr = SelfReview { head: head.clone(), auto_fixes: sr.auto_fixes, ..Default::default() };
+        }
         if sr.done || diff.trim().is_empty() {
             ctx.self_review = Some(sr);
             return self.after_self_review(key, ctx);
         }
-        let changed: Vec<String> = git::changed_files(&wt, &base)?.into_iter().filter(|f| !ignored(f)).collect();
         let title = ctx.issue.as_ref().map_or(key, |i| i.summary.as_str());
         let pr = json!({"title": title, "description": ctx.pr_body.clone().unwrap_or_default(),
             "author": "dev team", "branch": ctx.branch, "dest": null, "url": null});
@@ -350,6 +376,11 @@ impl App {
         ctx.review.as_mut().context("not a review")
     }
 
+    /// What the agent can diff against; a worker's checkout may lack older history (spec §5.7).
+    fn revisions(r: &Review) -> Value {
+        json!({"head": r.head, "merge_base": r.merge_base, "since": r.since})
+    }
+
     fn pr_json(r: &Review) -> Value {
         json!({"title": r.info.title, "description": r.info.description, "author": r.info.author,
                "branch": r.info.branch, "dest": r.info.dest, "url": r.info.url})
@@ -374,12 +405,21 @@ impl App {
         Ok(closed)
     }
 
+    /// This pass's diffs, from this machine (spec §5.3).
+    pub(crate) fn snapshot(ctx: &Ctx) -> Result<crate::review_snapshot::Snapshot> {
+        let r = ctx.review.as_ref().context("not a review")?;
+        let repo = ctx.source.clone().or_else(|| ctx.worktree.clone()).context("no checkout of this review on this machine")?;
+        crate::review_snapshot::take(&repo, &r.head, &r.merge_base, r.since.as_deref())
+    }
+
+    /// A review pass (spec §5.2): pinned on this machine and recorded as pending first, then
+    /// checked out detached on the run's machine, then made the current pass. A retry finishes
+    /// the same pending pass, so a pass never mixes heads.
     pub(crate) async fn review_context(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
         let repo = self.repo(ctx)?.clone();
         let name = ctx.repo.clone().unwrap_or_default();
         let vcs = Vcs::for_repo(&self.root, &repo)?;
-        let mut r = ctx.review.clone().context("not a review")?;
-        let info = vcs.pr_info(&repo, &name, r.info.id).await?;
+        let info = vcs.pr_info(&repo, &name, Self::rv(ctx)?.info.id).await?;
         if info.state != "OPEN" {
             ctx.note = Some(format!("PR is {}", info.state));
             ctx.inbox = None;
@@ -387,26 +427,69 @@ impl App {
             return Ok(IssueState::Done);
         }
         let source = repo.ensure_source(&self.root, &name).await?;
-        let wt = self.root.join("data/worktrees").join(key);
-        let (head, base) = git::checkout_pr(&source, &wt, &vcs.fetch_ref(info.id, &info.branch), &info.dest)?;
-        r.since = r.last_reviewed.clone().filter(|s| *s != head && git::is_ancestor(&source, s, &head));
-        r.info = info;
-        if r.ticket.is_none() {
-            if let Some(k) = ticket_key(&r.info.branch).or_else(|| ticket_key(&r.info.title)) {
-                r.ticket = self.tracker.get(&k).await.ok();
+        // 1-2: pinned on this machine and recorded first; a retry finishes this same pass,
+        // unless the PR has moved past its head since (Bitbucket gives a prefix; empty is
+        // unknown): then a new generation is pinned, so the pass is for the PR's head.
+        let moved = |head: &str| !info.head.is_empty() && !head.starts_with(&info.head);
+        let pass = match Self::rv(ctx)?.pending.clone() {
+            Some(p) if !moved(&p.head) => p,
+            _ => {
+                let gen = Self::rv(ctx)?.gen + 1;
+                let last = Self::rv(ctx)?.last_reviewed.clone();
+                let pins = git::fetch_pr(&source, key, gen, &vcs.fetch_ref(info.id, &info.branch), &info.dest, last.as_deref())?;
+                let p = Pass { gen, head: pins.head, merge_base: pins.merge_base, since: pins.since, dest: info.dest.clone() };
+                let r = Self::rv(ctx)?;
+                r.gen = gen;
+                r.pending = Some(p.clone());
+                ctx.source = Some(source.clone());
+                self.save_ctx(key, ctx)?;
+                p
+            }
+        };
+        // 3: an op of the previous pass, settled by `settle_remote`, never stands in for this one.
+        self.drop_stale_op(key, ctx, "stale: a new review pass").await?;
+        let exec = self.executor(ctx)?;
+        // 4: the run's machine gets the pinned commits (nothing to do here).
+        if let Some(w) = exec.worker() {
+            crate::flow::check_run_key(key, w)?;
+            let mut wants = vec![pass.head.clone(), pass.merge_base.clone()];
+            wants.extend(pass.since.clone());
+            wants.dedup();
+            let depth = repo.stack.as_ref().and_then(|s| s.history_depth).unwrap_or(crate::executor::DEFAULT_HISTORY_DEPTH);
+            exec.sync_code(&crate::executor::SyncSpec {
+                repo: name.clone(), wants, depth, author_name: None, author_email: None,
+                export: String::new(), source: source.clone(), branches: None,
+            }).await?;
+        }
+        // 5: a finished run of this key on this machine is cleaned up first (spec §5.6, key
+        // reuse), so its forget can't remove the new checkout; then detached at the pinned head.
+        self.finish_cleanups(key, Some(&self.run_host(ctx))).await?;
+        self.prepare_review_checkout(key, ctx, &*exec, &name, &source, &pass.head).await?;
+        // 6: the remaining network reads, then the pass becomes the current one.
+        let mut ticket = Self::rv(ctx)?.ticket.clone();
+        if ticket.is_none() {
+            if let Some(k) = ticket_key(&info.branch).or_else(|| ticket_key(&info.title)) {
+                ticket = self.tracker.get(&k).await.ok();
             }
         }
-        r.ci = match vcs.ci(&repo, &name, &head).await? {
+        let ci = match vcs.ci(&repo, &name, &pass.head).await? {
             Ci::Success => "green".into(),
             Ci::Pending => "running".into(),
             Ci::None => "no status".into(),
             Ci::Failed { url } => format!("failed: {url}"),
         };
+        let r = Self::rv(ctx)?;
+        r.info = info;
+        r.ticket = ticket;
+        r.ci = ci;
         if !r.posted.is_empty() {
             r.previous = std::mem::take(&mut r.posted);
         }
-        r.head = head;
-        r.merge_base = base.clone();
+        // `carried` and `verdict_set` (#24) are left alone: they belong to my submissions.
+        r.head = pass.head.clone();
+        r.merge_base = pass.merge_base.clone();
+        r.since = pass.since.clone();
+        r.pending = None;
         r.round = 0;
         r.stage.clear();
         r.job_idx = 0;
@@ -417,13 +500,17 @@ impl App {
         r.read.clear();
         r.new_per_round.clear();
         r.unread.clear();
+        let r = r.clone();
         ctx.lead_output = None;
-        ctx.worktree = Some(wt);
-        ctx.base_sha = Some(base);
+        ctx.base_sha = Some(pass.merge_base.clone());
         ctx.pr = Some(Pr { id: r.info.id, url: r.info.url.clone() });
         ctx.pr_body = Some(r.info.description.clone());
-        self.event(key, "review_pass", json!({"head": r.head, "incremental": r.since.is_some(), "ci": r.ci}))?;
-        ctx.review = Some(r);
+        // Logged with the save of the activated pass: a retry before it doesn't log it twice.
+        ctx.save_events.push(("review_pass", json!({"head": r.head, "gen": pass.gen, "incremental": r.since.is_some(), "ci": r.ci})));
+        // Older generations are no longer read: `since` is pinned under this one.
+        if let Err(e) = git::drop_review_refs(&source, key, pass.gen) {
+            eprintln!("{key}: dropping old review refs: {e:#}");
+        }
         Ok(IssueState::ReviewLoop)
     }
 
@@ -431,14 +518,12 @@ impl App {
     /// file was opened (§3.5 stop rule). Progress is saved after every job.
     pub(crate) async fn review_loop_rounds(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
         let rules = self.profile.review.clone();
-        let wt = Self::wt(ctx)?;
         loop {
             if self.review_closed(ctx).await? { return Ok(IssueState::Done); }
             let r = Self::rv(ctx)?.clone();
-            let base = r.since.clone().unwrap_or(r.merge_base.clone());
-            let diff = git::diff(&wt, &base, false)?;
-            let mut changed: Vec<String> =
-                git::changed_files(&wt, &base)?.into_iter().filter(|f| !ignored(f)).collect();
+            let snap = Self::snapshot(ctx)?;
+            let diff = snap.pass().diff.clone();
+            let mut changed: Vec<String> = snap.pass().changed.iter().filter(|f| !ignored(f)).cloned().collect();
 
             if r.stage == "verify" {
                 if self.verify_round(key, ctx, &diff).await? { return Ok(IssueState::Done); }
@@ -479,7 +564,7 @@ impl App {
                 let input = json!({
                     "lens": lens, "focus": focus, "pr": Self::pr_json(&r), "ticket": Self::ticket_json(&r),
                     "ci": r.ci, "diff": diff, "changed_files": changed, "incremental": r.since.is_some(),
-                    "previous": r.previous,
+                    "revisions": Self::revisions(&r), "previous": r.previous,
                     "known": if later { r.findings.iter().map(brief).collect() } else { vec![] },
                     "rejected": if later { r.rejected.iter().map(brief).collect() } else { vec![] },
                     "unread_files": if later { r.unread.clone() } else { vec![] },
@@ -505,14 +590,13 @@ impl App {
     pub(crate) async fn light_review(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
         let r = Self::rv(ctx)?.clone();
         if r.stage == "light_done" { return self.draft_ready(key, ctx); }
-        let wt = Self::wt(ctx)?;
-        let base = r.since.as_deref().unwrap_or(&r.merge_base);
-        let diff = git::diff(&wt, base, false)?;
-        let changed = git::changed_files(&wt, base)?;
+        let snap = Self::snapshot(ctx)?;
+        let diff = snap.pass().diff.clone();
+        let changed = snap.pass().changed.clone();
         let input = json!({
             "pr": Self::pr_json(&r), "ticket": Self::ticket_json(&r), "ci": r.ci,
             "diff": diff, "changed_files": changed, "previous": r.previous,
-            "incremental": r.since.is_some(),
+            "incremental": r.since.is_some(), "revisions": Self::revisions(&r),
         });
         let sel = ctx.package.clone().context("light review without a package")?;
         // A finished reviewer's findings wait in `candidates` (`job_idx` counts reviewers),
@@ -590,6 +674,7 @@ impl App {
                 "finding": {"claim": c["claim"], "file": c["file"], "line": c["line"], "evidence": c["evidence"],
                             "suggestion": c["suggestion"], "severity": c["severity"]},
                 "pr": Self::pr_json(&r), "ticket": Self::ticket_json(&r), "diff": diff,
+                "revisions": Self::revisions(&r),
                 "known": r.findings.iter().map(brief).collect::<Vec<_>>(),
             });
             if self.review_closed(ctx).await? { return Ok(true); }
@@ -646,8 +731,8 @@ impl App {
         let kept = Self::rv(ctx)?.carried.len();
         if kept > 0 {
             // The fallible reads come first: an error leaves my comments carried for the retry.
-            let r = Self::rv(ctx)?.clone();
-            let anchors = new_side_lines(&git::diff(&Self::wt(ctx)?, &r.merge_base, false)?);
+            // From this machine's pinned pass: a worker review's worktree isn't here.
+            let anchors = new_side_lines(&Self::snapshot(ctx)?.full.diff);
             let r = Self::rv(ctx)?;
             for (i, c) in std::mem::take(&mut r.carried).into_iter().enumerate() {
                 let anchor = match anchors.get(c["file"].as_str().unwrap_or_default()) {
@@ -773,9 +858,8 @@ impl App {
         let repo = self.repo(ctx)?.clone();
         let name = ctx.repo.clone().unwrap_or_default();
         let vcs = Vcs::for_repo(&self.root, &repo)?;
-        let wt = Self::wt(ctx)?;
         let r = Self::rv(ctx)?.clone();
-        let anchors = new_side_lines(&git::diff(&wt, &r.merge_base, false)?);
+        let anchors = new_side_lines(&Self::snapshot(ctx)?.full.diff);
         let prefix = &self.profile.review.comment_prefix;
         let mut skipped = vec![];
         for c in comments {
@@ -895,7 +979,7 @@ impl App {
                 Ok(c.query_row("SELECT 1 FROM issues WHERE key = ?1", [&key], |_| Ok(())).optional()?.is_some())
             })?;
             if !known {
-                self.db(|c| enqueue_review(c, &name, &info, "auto"))?;
+                self.start_default_run(|c| enqueue_review(c, &name, &info, "auto"))?;
             }
         }
         Ok(())

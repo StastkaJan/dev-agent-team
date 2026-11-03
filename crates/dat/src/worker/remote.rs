@@ -40,8 +40,14 @@ pub const TUNNEL_CAP: usize = 64;
 const TUNNEL_BYTES_MAX: usize = if cfg!(test) { 1 << 20 } else { 64 << 20 };
 /// Bytes a worker may send through one tunnel in all: a fetch-back of one run's branch (or the
 /// worker's side of a code sync) is far smaller, and a worker can't fill the laptop's disk
-/// through `git fetch`. Past it, that tunnel fails, and so its fetch.
-const TUNNEL_TOTAL_MAX: u64 = if cfg!(test) { 2 << 20 } else { 2 << 30 };
+/// through `git fetch`. Past it, that tunnel fails, and so its fetch. Above `BLOB_MAX`, so a
+/// result blob fits; tests keep it small but above their largest blob (9 MiB).
+const TUNNEL_TOTAL_MAX: u64 = if cfg!(test) { 16 << 20 } else { 2 << 30 };
+/// How long a check of a worker's images (`images_ready`) stands: under a waiting run's
+/// probe interval (60 s), so each of its probes checks again.
+pub(crate) const IMAGES_FRESH: Duration = ms(1_000, 30_000);
+/// The wait before a refused status ask is asked again.
+const STATUS_RETRY: Duration = ms(100, 1_500);
 /// Follows at once per connection, below the daemon's `MAX_FOLLOWS` (64).
 const FOLLOWS: usize = 48;
 /// Bytes per `files:` chunk message, well under `proto::CHUNK_MAX`.
@@ -114,6 +120,8 @@ pub struct Conn {
     /// Op id → its followers: a call, and a cancel waiting for the op to end.
     subs: Mutex<HashMap<String, Vec<mpsc::UnboundedSender<Msg>>>>,
     starts: Mutex<HashMap<String, oneshot::Sender<Msg>>>,
+    /// Status ask id → its waiting caller (`ask_status`).
+    asks: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
     /// Tunnel id → the local end's input (`None` closes it).
     pub(crate) tunnels: Mutex<HashMap<String, mpsc::Sender<Option<Vec<u8>>>>>,
     fwds: Mutex<HashMap<String, Fwd>>,
@@ -130,7 +138,7 @@ impl Conn {
     fn spawn(r: BufReader<BoxRead>, w: BoxWrite, child: Option<tokio::process::Child>, pid_file: Option<(PathBuf, String)>) -> Arc<Conn> {
         let (tx, rx) = mpsc::channel(super::daemon::OUT_CAP);
         let conn = Arc::new(Conn {
-            tx, subs: Mutex::new(HashMap::new()), starts: Mutex::new(HashMap::new()), tunnels: Mutex::new(HashMap::new()),
+            tx, subs: Mutex::new(HashMap::new()), starts: Mutex::new(HashMap::new()), asks: Mutex::new(HashMap::new()), tunnels: Mutex::new(HashMap::new()),
             fwds: Mutex::new(HashMap::new()), follows: Semaphore::new(FOLLOWS),
             dead: AtomicBool::new(false), heard_ms: AtomicU64::new(now_ms()), tasks: Mutex::new(vec![]), child: Mutex::new(child),
             pid_file,
@@ -222,6 +230,12 @@ impl Conn {
                 }
             }
             Msg::Chunk { id, b64, eof, .. } => self.tunnel_chunk(id, &b64, eof),
+            Msg::Capacity(v) => {
+                let waiting = v.get("id").and_then(Value::as_u64).and_then(|id| self.asks.lock().unwrap().remove(&id));
+                if let Some(tx) = waiting {
+                    let _ = tx.send(v);
+                }
+            }
             Msg::Error(e) => eprintln!("worker: {e}"),
             _ => {}
         }
@@ -302,6 +316,7 @@ impl Conn {
         self.follows.close();
         self.subs.lock().unwrap().clear();
         self.starts.lock().unwrap().clear();
+        self.asks.lock().unwrap().clear();
         for (_, f) in self.fwds.lock().unwrap().drain() {
             f.task.abort();
         }
@@ -325,6 +340,25 @@ impl Conn {
         }
     }
 
+    /// Asks the worker's status (`Msg::Status`, ask `id`) and waits for its `capacity`. A
+    /// worker that predates `status` never answers: the caller bounds the wait.
+    async fn ask_status(&self, id: u64) -> Result<super::status::Capacity> {
+        let (tx, rx) = oneshot::channel();
+        self.asks.lock().unwrap().insert(id, tx);
+        let args = super::status::StatusArgs { id, ..Default::default() };
+        if !self.send(Msg::Status(serde_json::to_value(args)?)).await {
+            self.asks.lock().unwrap().remove(&id);
+            bail!("the connection closed");
+        }
+        let v = rx.await.map_err(|_| anyhow::anyhow!("the connection closed"))?;
+        let c: super::status::Capacity = serde_json::from_value(v).context("a status reply it can't read")?;
+        if c.error.contains("already in progress") || c.error.contains("ask again") {
+            return Err(StatusRefused(c.error).into());
+        }
+        ensure!(c.error.is_empty(), "{}", c.error);
+        Ok(c)
+    }
+
     /// Sends `start` and waits for its `started`; `None` once the connection is gone.
     pub(crate) async fn start_op(&self, id: &str, op: &str, args: &Value) -> Option<Msg> {
         let (tx, rx) = oneshot::channel();
@@ -335,6 +369,16 @@ impl Conn {
         rx.await.ok()
     }
 }
+
+/// The worker is busy answering other status asks (its own limits); asking again soon works.
+#[derive(Debug)]
+struct StatusRefused(String);
+impl std::fmt::Display for StatusRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for StatusRefused {}
 
 /// A worker's failure text as an error; a daemon restart becomes `WorkerRestarted`.
 pub fn remote_error(worker: &str, err: &str) -> anyhow::Error {
@@ -413,6 +457,11 @@ pub struct RemoteExecutor {
     /// One `/refs` sync of a repository at a time, so its `refs_sent` follows the order the
     /// worker applied them in; other repositories don't wait.
     refs_turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The worker's last status answer about its images (`images_ready`), and when it came.
+    /// Held while an ask runs, so one asks at a time.
+    images: tokio::sync::Mutex<Option<(Instant, super::status::Capacity)>>,
+    /// The last status ask's id on any connection.
+    asked: AtomicU64,
     /// Tests: runs once, on a new connection, right before it becomes `current`.
     #[cfg(test)]
     before_publish: Mutex<Option<Box<dyn FnOnce(&RemoteExecutor) + Send>>>,
@@ -432,6 +481,7 @@ impl RemoteExecutor {
             current: Mutex::new(None), connecting: tokio::sync::Mutex::new(()),
             lost_since: Mutex::new(None),
             refs_sent: Mutex::new(HashMap::new()), refs_turns: Mutex::new(HashMap::new()),
+            images: tokio::sync::Mutex::new(None), asked: AtomicU64::new(0),
             #[cfg(test)]
             before_publish: Mutex::new(None),
         })
@@ -504,6 +554,89 @@ impl RemoteExecutor {
             return Err(e);
         }
         Ok(Conn::spawn(r, w, child, pid_file))
+    }
+
+    /// One handshake within `limit`, outside `conn`'s reconnect loop (run host spec §3.5). A
+    /// live connection answers at once; a new one is kept for the next call. A sibling's
+    /// connect in progress is waited for within the same limit: the connection it publishes
+    /// answers too (a busy worker is not an unreachable one).
+    pub async fn probe(&self, limit: Duration) -> Result<()> {
+        if self.live_conn().is_some() {
+            return Ok(());
+        }
+        let connect = async {
+            let _one = self.connecting.lock().await;
+            if self.live_conn().is_some() {
+                return Ok(());
+            }
+            let c = self.open().await?;
+            *self.lost_since.lock().unwrap() = None;
+            *self.current.lock().unwrap() = Some(c.clone());
+            self.resend_pending_cancels(&c);
+            Ok(())
+        };
+        tokio::time::timeout(limit, connect).await
+            .map_err(|_| anyhow::anyhow!("worker {}: no handshake within {:.1} s", self.name, limit.as_secs_f32()))?
+    }
+
+    /// Whether this worker has the images `needed` (`worker::stale::needed`) as this laptop's
+    /// setup builds them: `Some(why)` when one is out of date, or when they couldn't be judged
+    /// (its Docker didn't answer), and the worker takes no run. Asks the worker's status over
+    /// the run connection (connecting within `limit`); an answer is reused for `IMAGES_FRESH`.
+    /// An ask the worker refuses (busy with others) is retried once; refused again, the last
+    /// answer stands, however old. A laptop that can judge no image (no `images/`) asks nothing.
+    pub async fn images_ready(&self, limit: Duration, needed: &std::collections::BTreeSet<String>) -> Result<Option<String>> {
+        use super::stale::{self, Verdict};
+        let expected = stale::expected(&self.root, &self.name);
+        if expected.is_empty() {
+            return Ok(None);
+        }
+        let mut last = self.images.lock().await;
+        let (cap, asked) = match last.as_ref().filter(|(at, _)| at.elapsed() < IMAGES_FRESH) {
+            Some((_, c)) => (c.clone(), false),
+            None => {
+                let mut r = self.status_once(limit).await;
+                if r.as_ref().is_err_and(|e| e.downcast_ref::<StatusRefused>().is_some()) {
+                    tokio::time::sleep(STATUS_RETRY).await;
+                    r = self.status_once(limit).await;
+                }
+                match (r, last.as_ref()) {
+                    (Ok(c), _) => {
+                        *last = Some((Instant::now(), c.clone()));
+                        (c, true)
+                    }
+                    (Err(e), Some((_, c))) if e.downcast_ref::<StatusRefused>().is_some() => (c.clone(), false),
+                    (Err(e), _) => return Err(e.context(format!("worker {}: checking its images", self.name))),
+                }
+            }
+        };
+        drop(last);
+        Ok(match stale::verdict(&expected, &cap) {
+            Verdict::Fresh => {
+                if asked {
+                    stale::save(&self.root, &self.name, &[]);
+                }
+                None
+            }
+            Verdict::Stale(all) => {
+                if asked {
+                    stale::save(&self.root, &self.name, &all);
+                }
+                let st = stale::only(&all, needed);
+                (!st.is_empty()).then(|| stale::why(&self.name, &st))
+            }
+            Verdict::Unknown(cause) => Some(stale::unknown_why(&self.name, &cause)),
+        })
+    }
+
+    /// One status ask over the run connection: the handshake, then the answer, each within `limit`.
+    async fn status_once(&self, limit: Duration) -> Result<super::status::Capacity> {
+        self.probe(limit).await?;
+        let conn = self.live_conn().context("the connection closed")?;
+        let id = self.asked.fetch_add(1, Ordering::SeqCst) + 1;
+        let r = tokio::time::timeout(limit, conn.ask_status(id)).await;
+        conn.asks.lock().unwrap().remove(&id);
+        r.map_err(|_| anyhow::anyhow!("no status answer within {} s", limit.as_secs()))?
     }
 
     /// The live connection, or a new one, retried with backoff until `timing.give_up` after
@@ -695,7 +828,7 @@ impl RemoteExecutor {
         on_event: &mut (dyn FnMut(&Arc<Conn>, &Value) -> Result<Option<u64>> + Send)) -> Result<Value> {
         let mut state = self.load_state(id)?;
         if let Some(v) = state.result.take() {
-            return self.verdict(v);
+            return self.inline(self.verdict(v)?).await;
         }
         let mut gate = SeqGate::new(state.next);
         let mut guard = CancelGuard { exec: self, id, armed: true };
@@ -718,7 +851,7 @@ impl RemoteExecutor {
                     } else {
                         self.clear_seq(id);
                     }
-                    return self.verdict(v);
+                    return self.inline(self.verdict(v)?).await;
                 }
                 None => {
                     conn.kill();
@@ -751,13 +884,101 @@ impl RemoteExecutor {
         match self.call_on(&conn, id, op, args, &mut gate, None, &mut |c, v| on_event(c, v).map(|()| None)).await? {
             Some(v) => {
                 guard.armed = false;
-                self.verdict(v)
+                self.inline(self.verdict(v)?).await
             }
             None => {
                 conn.kill();
                 Err(Transient(format!("worker {}: the connection dropped during {op}", self.name)).into())
             }
         }
+    }
+
+    /// `v`, or the value a `{"$blob": …}` result stands for, fetched and checked.
+    async fn inline(&self, v: Value) -> Result<Value> {
+        match proto::as_blob_result(&v) {
+            None => Ok(v),
+            Some(r) => Ok(serde_json::from_slice(&self.get_blob(&r).await?)?),
+        }
+    }
+
+    /// Uploads `data` as a new blob (three attempts, each a new blob id); its ref.
+    pub async fn put_blob(&self, data: Arc<Vec<u8>>) -> Result<proto::BlobRef> {
+        ensure!(data.len() as u64 <= proto::BLOB_MAX, "worker {}: {} bytes is over the 256 MiB blob limit", self.name, data.len());
+        let mut last = None;
+        for _ in 0..3 {
+            let r = proto::BlobRef::of(&runner::random_key()?, &data);
+            let op = runner::random_key()?;
+            // The attempt's chunk sender: it stops with its attempt, however that ends.
+            let mut sender = AbortOnDrop(None);
+            let res = self.call_once(&op, "blob_put", &serde_json::to_value(&r)?, |conn, ev| {
+                if let Some(e) = ev.get("tunnel_error") {
+                    let why = e["error"].as_str().unwrap_or_default();
+                    return Err(Transient(format!("worker {}: the blob tunnel failed: {why}", self.name)).into());
+                }
+                if ev["blob"] == "send" {
+                    ensure!(sender.0.is_none(), "worker {}: asked for the blob twice", self.name);
+                    let (tx, id, data) = (conn.sender(), op.clone(), data.clone());
+                    sender.0 = Some(tokio::spawn(async move {
+                        let mut seq = 0;
+                        for piece in data.chunks(FILES_CHUNK) {
+                            if tx.send(Msg::chunk(&id, seq, piece)).await.is_err() {
+                                return;
+                            }
+                            seq += 1;
+                        }
+                        let _ = tx.send(Msg::chunk_eof(&id, seq)).await;
+                    }).abort_handle());
+                }
+                Ok(())
+            }).await;
+            drop(sender);
+            match res {
+                Ok(_) => return Ok(r),
+                // A refusal (size, digest, slots) or a lost worker: another attempt can't help.
+                Err(e) if e.downcast_ref::<Transient>().is_none() => return Err(e),
+                Err(e) => {
+                    eprintln!("worker {}: uploading a blob failed, retrying: {e:#}", self.name);
+                    last = Some(e);
+                }
+            }
+        }
+        Err(last.expect("three attempts").context(format!("worker {}: uploading a blob failed three times", self.name)))
+    }
+
+    /// A stored result blob, through a tunnel named by a new op; size and digest checked.
+    pub async fn get_blob(&self, r: &proto::BlobRef) -> Result<Vec<u8>> {
+        r.check()?;
+        let mut last = None;
+        for _ in 0..3 {
+            let conn = self.conn().await?;
+            let id = runner::random_key()?;
+            let (tx, mut rx) = mpsc::channel(TUNNEL_CAP);
+            conn.tunnels.lock().unwrap().insert(id.clone(), tx);
+            let size = r.size;
+            let collect = async move {
+                let mut out = Vec::new();
+                while let Some(Some(b)) = rx.recv().await {
+                    ensure!((out.len() + b.len()) as u64 <= size, "more bytes than the blob's {size}");
+                    out.extend_from_slice(&b);
+                }
+                Ok::<_, anyhow::Error>(out)
+            };
+            let (args, mut gate) = (json!({"op": r.id}), SeqGate::new(0));
+            let mut no_events = |_: &Arc<Conn>, _: &Value| Ok(None);
+            let run = self.call_on(&conn, &id, "blob_get", &args, &mut gate, None, &mut no_events);
+            let (bytes, verdict) = tokio::join!(tokio::time::timeout(Duration::from_secs(600), collect), run);
+            conn.close_tunnel(&id);
+            match (verdict?, bytes) {
+                (Some(Verdict::Ok(_)), Ok(Ok(b))) if b.len() as u64 == r.size && proto::sha256_hex(&b) == r.sha256 => return Ok(b),
+                (Some(Verdict::Err(e)), _) => return Err(remote_error(&self.name, &e)),
+                (None, _) => {
+                    conn.kill();
+                    last = Some(anyhow::anyhow!("worker {}: the connection dropped during blob_get", self.name));
+                }
+                _ => last = Some(anyhow::anyhow!("worker {}: blob {} arrived incomplete or changed", self.name, r.id)),
+            }
+        }
+        Err(last.expect("three attempts"))
     }
 
     async fn simple<T: DeserializeOwned>(&self, op: &str, args: Value) -> Result<T> {
@@ -769,12 +990,21 @@ impl RemoteExecutor {
     /// Follows agent op `op` (new or known) into job `job`'s transcript on this machine. Its
     /// result stays in the op's seq file until `ack`: a restart before the caller stored it
     /// gets it again without asking the worker. Its box shell's events go to `sink`.
-    async fn follow_job(&self, op: &str, job: &str, args: &Value, on_line: LineSink<'_>, sink: &crate::stack::Sink) -> Result<Outcome> {
+    /// `big_input`, a new job's input over `BLOB_INLINE_MAX`, goes up as `input_blob` only once
+    /// a job slot is held: a job queued here never leaves an unclaimed blob for the worker's
+    /// hourly sweep (spec §4).
+    async fn follow_job(&self, op: &str, job: &str, mut args: Value, big_input: Option<Vec<u8>>, on_line: LineSink<'_>,
+        sink: &crate::stack::Sink) -> Result<Outcome> {
         let mut state = self.load_state(op)?;
         if let Some(v) = state.result.take() {
-            return Ok(serde_json::from_value(self.verdict(v)?)?);
+            return Ok(serde_json::from_value(self.inline(self.verdict(v)?).await?)?);
         }
         let _slot = self.jobs.acquire().await?;
+        if let Some(input) = big_input {
+            // The job starts only with a complete, checked input. A retry before launch uploads
+            // again (a new op); a resume after launch never does (the op is known).
+            args["input_blob"] = serde_json::to_value(self.put_blob(Arc::new(input)).await?)?;
+        }
         let dir = self.root.join("data/jobs").join(job);
         std::fs::create_dir_all(&dir)?;
         let mut transcript = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("stream.jsonl"))?;
@@ -787,7 +1017,7 @@ impl RemoteExecutor {
                 self.save_state(op, &state)?;
             }
         }
-        let out = self.call_inner(op, "agent_job", args, true, &mut |_, data| {
+        let out = self.call_inner(op, "agent_job", &args, true, &mut |_, data| {
             use std::io::Write;
             if let Some(lost) = data.get("refs_missing").and_then(Value::as_array) {
                 // The worker lost these `/refs` copies: the next sync sends them again.
@@ -1154,14 +1384,19 @@ impl Executor for RemoteExecutor {
                 self.ship_files(&shell.gate.key, &manifest, Arc::new(data)).await?;
                 shell.gate.files = manifest;
             }
+            let input = serde_json::to_vec(&spec.input)?;
+            let big_input = (input.len() > proto::BLOB_INLINE_MAX).then(|| {
+                spec.input = Value::Null;
+                input
+            });
             let args = serde_json::to_value(&spec)?;
-            self.follow_job(op, &spec.id, &args, on_line, &sink).await
+            self.follow_job(op, &spec.id, args, big_input, on_line, &sink).await
         })
     }
 
     fn resume_job<'a>(&'a self, op: &'a str, job: &'a str, on_line: LineSink<'a>, sink: crate::stack::Sink) -> BoxFut<'a, Outcome> {
         // A known id is never started twice, so no arguments (and no token) are needed.
-        Box::pin(async move { self.follow_job(op, job, &Value::Null, on_line, &sink).await })
+        Box::pin(async move { self.follow_job(op, job, Value::Null, None, on_line, &sink).await })
     }
 
     fn ack(&self, op: &str) -> Result<()> {
@@ -1265,6 +1500,187 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    fn set(images: &[&str]) -> std::collections::BTreeSet<String> {
+        images.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_worker_whose_images_are_not_this_laptops_is_not_ready() {
+        let (laptop, worker, bin) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let docker = crate::worker::testing::labelled_docker(bin.path());
+        let _d = daemon::spawn_reporting(worker.path(), "w", Arc::new(FakeExecutor), "/nonexistent/dat".into(), &docker).await.unwrap();
+        let r = RemoteExecutor::new("w", laptop.path(), Transport::Unix(socket_path(worker.path())), 2).unwrap().with_timing(fast());
+        let base = set(&["dat/agent-base", "dat/proxy"]);
+        let ready = |needed: std::collections::BTreeSet<String>| {
+            let r = &r;
+            async move { r.images_ready(Duration::from_secs(5), &needed).await.unwrap() }
+        };
+        assert_eq!(ready(base.clone()).await, None, "no images/ here: nothing to judge");
+        crate::worker::testing::laptop_with_images(laptop.path());
+        let mut labels = crate::worker::stale::expected(laptop.path(), "w");
+        labels.insert("dat/agent-base".into(), "0123456789abcdef".into());
+        labels.remove("dat/egress");
+        crate::worker::testing::set_labels(bin.path(), &labels);
+        let why = ready(base.clone()).await.expect("stale");
+        assert_eq!(why, "images out of date on w (dat/agent-base) — run `dat worker setup w`", "dat/egress isn't needed");
+        assert_eq!(ready(set(&["dat/egress"])).await.as_deref(), Some("images out of date on w (dat/egress) — run `dat worker setup w`"));
+        assert_eq!(ready(set(&["dat/box"])).await, None);
+        let all = set(crate::worker::status::SETUP_IMAGES);
+        assert_eq!(crate::worker::stale::load(laptop.path(), "w", &all).as_deref(),
+            Some("images out of date on w (dat/egress, dat/agent-base) — run `dat worker setup w`"), "the whole list is kept for `dat hosts`");
+        // Setup rebuilt them: the answer stands for a while, then the worker is asked again.
+        crate::worker::testing::set_labels(bin.path(), &crate::worker::stale::expected(laptop.path(), "w"));
+        assert_eq!(ready(base.clone()).await.as_deref(), Some(why.as_str()));
+        tokio::time::sleep(IMAGES_FRESH).await;
+        assert_eq!(ready(base.clone()).await, None);
+        assert_eq!(crate::worker::stale::load(laptop.path(), "w", &all), None);
+    }
+
+    #[tokio::test]
+    async fn a_worker_without_docker_is_unknown_and_its_verdict_stays() {
+        let (laptop, _worker, _d, r) = pair().await; // the test daemon has no Docker
+        crate::worker::testing::laptop_with_images(laptop.path());
+        crate::worker::stale::save(laptop.path(), "w", &["dat/agent-base".into()]);
+        let why = r.images_ready(Duration::from_secs(5), &set(&["dat/agent-base"])).await.unwrap();
+        assert_eq!(why.as_deref(), Some("couldn't check the images on w: its Docker isn't answering"));
+        assert!(crate::worker::stale::load(laptop.path(), "w", &set(&["dat/agent-base"])).is_some(), "not saved over");
+    }
+
+    /// A worker that answers the handshake, then each status ask with the next of `answers`
+    /// (`None`: refused as busy).
+    async fn status_worker(dir: &Path, answers: Vec<Option<Value>>) -> PathBuf {
+        let sock = dir.join("status.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let answers = Arc::new(Mutex::new(std::collections::VecDeque::from(answers)));
+        tokio::spawn(async move {
+            loop {
+                let (s, _) = listener.accept().await.unwrap();
+                let answers = answers.clone();
+                tokio::spawn(async move {
+                    let (r, mut w) = s.into_split();
+                    let mut lines = BufReader::new(r).lines();
+                    while let Ok(Some(l)) = lines.next_line().await {
+                        let reply = match proto::decode(&l) {
+                            Ok(Msg::Hello { .. }) => Msg::Ok(json!({"version": proto::VERSION, "worker": "s"})),
+                            Ok(Msg::Status(a)) => {
+                                let id = a["id"].as_u64().unwrap();
+                                match answers.lock().unwrap().pop_front().flatten() {
+                                    Some(mut c) => {
+                                        c["id"] = json!(id);
+                                        Msg::Capacity(c)
+                                    }
+                                    None => Msg::Capacity(json!({"id": id, "error": "status: two answers are being prepared already; ask again"})),
+                                }
+                            }
+                            Ok(Msg::Ping(n)) => Msg::Pong(n),
+                            _ => continue,
+                        };
+                        if proto::write_msg(&mut w, &reply).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        sock
+    }
+
+    #[tokio::test]
+    async fn a_busy_worker_is_asked_again_and_else_its_last_answer_stands() {
+        let tmp = tempfile::tempdir().unwrap();
+        crate::worker::testing::laptop_with_images(tmp.path());
+        let fresh = {
+            let labels = crate::worker::stale::expected(tmp.path(), "s");
+            let checks: Vec<Value> = labels.keys().map(|i| json!({"name": format!("Image {i}"), "ok": true, "detail": "present"})).collect();
+            json!({"docker": "28.0.0", "arch": std::env::consts::ARCH, "images": labels, "checks": checks})
+        };
+        let needed = set(&["dat/agent-base"]);
+        // Refused once, then answered.
+        let sock = status_worker(tmp.path(), vec![None, Some(fresh.clone()), None, None]).await;
+        let r = RemoteExecutor::new("s", tmp.path(), Transport::Unix(sock), 1).unwrap().with_timing(fast());
+        assert_eq!(r.images_ready(Duration::from_secs(5), &needed).await.unwrap(), None);
+        // Refused twice: the last answer stands, however old.
+        tokio::time::sleep(IMAGES_FRESH).await;
+        assert_eq!(r.images_ready(Duration::from_secs(5), &needed).await.unwrap(), None);
+        // With no answer yet, two refusals are an error.
+        let other = tempfile::tempdir().unwrap();
+        crate::worker::testing::laptop_with_images(other.path());
+        let sock = status_worker(other.path(), vec![None, None]).await;
+        let r = RemoteExecutor::new("s", other.path(), Transport::Unix(sock), 1).unwrap().with_timing(fast());
+        let e = r.images_ready(Duration::from_secs(5), &needed).await.unwrap_err();
+        assert!(format!("{e:#}").contains("ask again"), "{e:#}");
+    }
+
+    #[tokio::test]
+    async fn a_job_input_over_the_line_cap_goes_up_as_a_blob() {
+        let (laptop, worker, _d, r) = pair().await;
+        let mut spec = job(&lines(1), 0);
+        spec.input["pad"] = json!("x".repeat(5 << 20));
+        let exec: &dyn Executor = &r;
+        let out = exec.agent_job(spec, "op-big", &mut |_, _| {}, Arc::new(|_, _| {})).await.unwrap();
+        assert_eq!(out.output.unwrap()["pad_len"], json!(5 << 20), "the worker's job saw the whole input");
+        assert_eq!(std::fs::read_dir(worker.path().join("data/worker/blobs")).unwrap().count(), 0, "consumed");
+        drop(laptop);
+    }
+
+    #[tokio::test]
+    async fn a_queued_jobs_input_goes_up_only_once_it_holds_a_job_slot() {
+        let (_laptop, worker, _d, r) = pair().await;
+        let blobs = worker.path().join("data/worker/blobs");
+        let mut spec = job(&lines(1), 0);
+        spec.input["pad"] = json!("x".repeat(2 << 20));
+        // Every job slot is taken by long jobs: this one waits, its input still on the laptop.
+        let busy = r.jobs.acquire_many(2).await.unwrap();
+        let exec: &dyn Executor = &r;
+        let mut on_line = |_: &str, _: &Signal| {};
+        let run = exec.agent_job(spec, "op-queued", &mut on_line, crate::stack::noop_sink());
+        let wait = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(std::fs::read_dir(&blobs).map_or(0, |d| d.count()), 0, "nothing uploaded while queued");
+            // Over an hour in the queue: the hourly sweep finds nothing of this job to drop.
+            crate::worker::blobs::sweep(worker.path(), crate::db::now() + 7200);
+            drop(busy);
+        };
+        let (out, ()) = tokio::join!(run, wait);
+        assert_eq!(out.unwrap().output.unwrap()["pad_len"], json!(2 << 20), "the job started with its whole input");
+        assert_eq!(std::fs::read_dir(&blobs).unwrap().count(), 0, "consumed");
+    }
+
+    #[tokio::test]
+    async fn a_git_result_over_the_line_cap_comes_back_as_a_blob() {
+        let (_laptop, worker, _d, r) = pair().await;
+        let wt = worker.path().join("data/worktrees/K-1");
+        std::fs::create_dir_all(&wt).unwrap();
+        let exec: &dyn Executor = &r;
+        let diff = exec.diff(&wt, crate::worker::testing::BIG_DIFF_BASE, false).await.unwrap();
+        assert_eq!(diff.len(), 5 << 20);
+        assert!(diff.bytes().all(|b| b == b'x'));
+    }
+
+    #[tokio::test]
+    async fn a_probe_waits_for_a_siblings_connect_instead_of_failing() {
+        let (_laptop, _worker, _d, r) = pair().await;
+        let r = Arc::new(r);
+        // A sibling run is mid-connect: it holds the connect turn, then publishes a connection.
+        let turn = r.connecting.lock().await;
+        let probe = tokio::spawn({
+            let r = r.clone();
+            async move { r.probe(Duration::from_secs(5)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!probe.is_finished(), "the probe waits for the sibling's connect");
+        let c = r.open().await.unwrap();
+        *r.current.lock().unwrap() = Some(c);
+        drop(turn);
+        probe.await.unwrap().expect("a healthy worker the sibling reached answers the probe");
+        // A connect that never ends still bounds the probe by its limit.
+        r.drop_connection();
+        let _turn = r.connecting.lock().await;
+        let t = Instant::now();
+        assert!(r.probe(Duration::from_millis(300)).await.is_err());
+        assert!(t.elapsed() < Duration::from_secs(2));
     }
 
     #[tokio::test]
@@ -1887,7 +2303,7 @@ mod tests {
         assert!(tunnel::has_commit(&bare, &next));
 
         let wt = exec.prepare_worktree(&WorktreeSpec { key: "K-1".into(), repo_name: "calc".into(), branch: "dat-K-1".into(),
-            start: next.clone(), source: None }).await.unwrap();
+            start: next.clone(), source: None, detached: false }).await.unwrap();
         assert_eq!(wt, worker.path().join("data/worktrees/K-1"));
         std::fs::write(wt.join("agent.txt"), "work").unwrap();
         let c = exec.commit_all(&wt, "wip(lead): work").await.unwrap().unwrap();
@@ -2262,7 +2678,7 @@ exit 0
         exec.sync_code(&SyncSpec { repo: "aym".into(), wants: vec![base.clone()], depth: 20, author_name: None, author_email: None,
             export: String::new(), source: src.clone(), branches: None }).await.unwrap();
         let wt = exec.prepare_worktree(&WorktreeSpec { key: "K-1".into(), repo_name: "aym".into(), branch: "dat-K-1".into(),
-            start: base.clone(), source: None }).await.unwrap();
+            start: base.clone(), source: None, detached: false }).await.unwrap();
         let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\ncommands: {test: 'true'}\n\
             stack: {dockerfile: Dockerfile, network: open, files: [.env.local], preload_images: [ssp-app]}").unwrap();
         let spec = GateSpec { key: "K-1".into(), repo_name: "aym".into(), repo, wt: wt.clone(), base_sha: Some(base), managed: true,
