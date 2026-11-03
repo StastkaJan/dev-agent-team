@@ -513,17 +513,18 @@ or use Settings → Workers in the app.
 2. It copies this laptop's `dat` to the worker when the versions differ. It copies only for
    the same CPU architecture, and only to `~/.local/bin/dat` or into the worker root. A `dat`
    anywhere else stays as it is, and setup tells you what to install.
-3. It starts the worker's daemon. A daemon still running another `dat` (setup just copied
-   one, or a package upgrade replaced it) is restarted only when no ops are running there;
-   otherwise setup warns and leaves it. A daemon too old to answer status is not restarted
-   automatically: setup warns, and `--restart` restarts it. `--restart` also restarts a
-   daemon regardless of running ops, even when `dat` is current.
-4. It builds `dat/box`, `dat/egress`, `dat/proxy`, `dat/agent-base` and
+3. It builds `dat/box`, `dat/egress`, `dat/proxy`, `dat/agent-base` and
    `dat/agent-playwright` on the worker from
    this laptop's `images/`. Each build context is piped over your own ssh login to the
    worker, never over the daemon's connection. Images that are already up to date (their
    `dat.setup` label matches this laptop's context) are skipped. `--images check` only
    reports missing and out-of-date images and builds none.
+4. Only then does it (re)start the worker's daemon. A daemon still running another `dat`
+   (setup just copied one, or a package upgrade replaced it) is restarted only when no ops
+   are running there; otherwise setup warns and leaves it. A daemon too old to answer status
+   is not restarted automatically: setup warns, and `--restart` restarts it. `--restart` also
+   restarts a daemon regardless of running ops, even when `dat` is current. If an image
+   failed to build, setup fails and leaves the old daemon running.
 5. With `--systemd`, it installs `~/.config/systemd/user/dat-worker.service`. To keep the
    service running after you log out, run `loginctl enable-linger` on the worker.
 
@@ -545,6 +546,14 @@ command: [ssh, you@<pc-ip>, /home/you/.local/bin/dat, --root, /home/you/dat-work
 
 `dat worker check desk-pc` runs the same checks without changing anything. `dat doctor`
 has a line per worker.
+
+A worker whose images aren't the ones this laptop's setup builds (missing, unlabelled, or
+built from another `images/`) takes no runs. `dat worker check` and `status` show such an
+image as `stale`, `dat hosts` and the app's Host list show the worker as unavailable with the
+reason, and a run placed there waits in `WAITING_HOST` with
+``images out of date on desk-pc (dat/agent-base) — run `dat worker setup desk-pc` ``. Each
+agent job on a worker checks this too before it starts. Run the setup; the waiting run goes
+on at its next probe. A laptop without `images/` can't tell, and doesn't check.
 
 The worker's owner decides how much of their PC dat may use, in
 `<root>/config/local/worker/profile.yaml` on the worker. The laptop can't raise these limits:
@@ -613,8 +622,8 @@ The Code review pane always reads on this machine and says what it shows:
   team did on the worker after that isn't shown until the next fetch-back.
 - **An issue run here** shows its worktree, as before.
 
-When a step needs the run's worker and it doesn't answer (or is draining), the run goes to
-`WAITING_HOST`. It probes the worker once a minute and carries on from the step it waited in
+When a step needs the run's worker and it doesn't answer (or is draining, or its images are
+out of date), the run goes to `WAITING_HOST`. It probes the worker once a minute and carries on from the step it waited in
 as soon as the worker answers. After `host_wait` minutes (default 15; set `host_wait: 30` in
 `profile.yaml`), the Inbox asks you: **Retry** waits again, **Stop** ends the run and, while
 the run has no worktree yet, you can move it to another machine. An invalid run key, a setup
