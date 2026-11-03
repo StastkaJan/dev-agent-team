@@ -58,6 +58,13 @@ impl Session {
     }
 }
 
+#[cfg(test)]
+impl Session {
+    pub(crate) fn for_test(id: u64, client: &str, tx: mpsc::Sender<Msg>) -> Session {
+        Session { id, client: client.into(), tx, follows: Arc::new(Semaphore::new(MAX_FOLLOWS)), status: Arc::new(Semaphore::new(1)) }
+    }
+}
+
 /// An op running in this process: followers wait on `notify` (the next seq, or `u64::MAX` once
 /// it ended).
 struct Live {
@@ -167,6 +174,10 @@ pub struct Daemon {
     /// The `docker` this daemon cleans up and thaws this root's boxes with. `None` in
     /// in-process tests: they must not touch the host's real containers.
     host_docker: Option<String>,
+    /// Live MCP calls' routes (`mcp_fwd`): bearer key → its job's laptop connection.
+    pub(crate) mcp: Arc<super::mcp_fwd::Routes>,
+    /// The forwarder socket's accept task.
+    mcp_listener: Mutex<Option<AbortHandle>>,
 }
 
 pub struct Handle {
@@ -183,6 +194,9 @@ impl Handle {
     /// nothing written. A daemon spawned on the same root afterwards fails those ops.
     pub fn kill(self) {
         self.accept.abort();
+        if let Some(l) = self.daemon.mcp_listener.lock().unwrap().take() {
+            l.abort();
+        }
         for (_, tasks) in self.daemon.sessions.lock().unwrap().drain() {
             tasks.iter().for_each(AbortHandle::abort);
         }
@@ -251,7 +265,9 @@ async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: Path
         files_slots: Arc::new(Semaphore::new(FILES_AT_ONCE)),
         blob_slots: Arc::new(Semaphore::new(BLOBS_AT_ONCE)),
         status_slots: Arc::new(Semaphore::new(STATUS_AT_ONCE)), status_pending: AtomicUsize::new(0),
+        mcp: Default::default(), mcp_listener: Mutex::new(None),
     });
+    *daemon.mcp_listener.lock().unwrap() = Some(super::mcp_fwd::listen(daemon.clone())?);
     let d = daemon.clone();
     let accept = tokio::spawn(async move {
         loop {
@@ -485,12 +501,17 @@ fn check_image(what: &str, image: &str) -> Result<()> {
     Ok(())
 }
 
-/// Every string in `v` (keys too) with `secret` blanked.
-fn redact_value(v: Value, secret: &str) -> Value {
+/// `text` with every secret blanked (`runner::redact`'s `<redacted>`; an empty secret is skipped).
+fn redact_all(text: &str, secrets: &[String]) -> String {
+    secrets.iter().fold(text.to_string(), |t, s| crate::runner::redact(&t, s))
+}
+
+/// Every string in `v` (keys too) with every secret blanked.
+fn redact_value(v: Value, secrets: &[String]) -> Value {
     match v {
-        Value::String(t) => Value::String(crate::runner::redact(&t, secret)),
-        Value::Array(a) => Value::Array(a.into_iter().map(|x| redact_value(x, secret)).collect()),
-        Value::Object(o) => Value::Object(o.into_iter().map(|(k, x)| (crate::runner::redact(&k, secret), redact_value(x, secret))).collect()),
+        Value::String(t) => Value::String(redact_all(&t, secrets)),
+        Value::Array(a) => Value::Array(a.into_iter().map(|x| redact_value(x, secrets)).collect()),
+        Value::Object(o) => Value::Object(o.into_iter().map(|(k, x)| (redact_all(&k, secrets), redact_value(x, secrets))).collect()),
         other => other,
     }
 }
@@ -553,6 +574,8 @@ impl Daemon {
         // Tunnels never outlive their connection: both gits fail, the laptop starts a new op.
         self.relays.lock().unwrap().retain(|_, (_, s)| *s != id);
         self.tunnels.lock().unwrap().retain(|_, t| t.owner != Some(id) && t.op_session != id);
+        // Its MCP calls in flight hear "outcome unknown"; its routes wait for their laptop.
+        self.mcp.session_ended(id);
     }
 
     async fn session(self: Arc<Self>, sid: u64, stream: UnixStream) -> Result<()> {
@@ -641,20 +664,33 @@ impl Daemon {
                 let reply = self.start(me, id, op, args);
                 me.send(reply).await;
             }
-            Msg::Follow { id, from_seq } => match me.follows.clone().try_acquire_owned() {
-                Ok(permit) => {
-                    let (this, tx) = (self.clone(), me.tx.clone());
-                    tokio::spawn(async move {
-                        this.follow(id, from_seq, tx).await;
-                        drop(permit);
+            Msg::Follow { id, from_seq } => {
+                // A laptop that reconnected follows its op again: its MCP calls go here now.
+                self.mcp.rebind(&id, me);
+                match me.follows.clone().try_acquire_owned() {
+                    Ok(permit) => {
+                        let (this, tx) = (self.clone(), me.tx.clone());
+                        tokio::spawn(async move {
+                            this.follow(id, from_seq, tx).await;
+                            drop(permit);
+                        });
+                    }
+                    // Tagged with the id, so the caller waiting on it hears; the op itself runs on.
+                    Err(_) => {
+                        let err = format!("follow refused: this connection already runs {MAX_FOLLOWS} follows");
+                        me.send(Msg::Result { id, ok: None, err: Some(err) }).await
+                    }
+                }
+            }
+            Msg::McpReply(r) => {
+                // A late reply's blob would sit until the hourly sweep: delete it now (owner = this laptop).
+                if let Some(b) = self.mcp.reply(me.id, r) {
+                    let (root, client) = (self.root.clone(), me.client.clone());
+                    tokio::task::spawn_blocking(move || {
+                        let _ = super::blobs::take(&root, &b, &client);
                     });
                 }
-                // Tagged with the id, so the caller waiting on it hears; the op itself runs on.
-                Err(_) => {
-                    let err = format!("follow refused: this connection already runs {MAX_FOLLOWS} follows");
-                    me.send(Msg::Result { id, ok: None, err: Some(err) }).await
-                }
-            },
+            }
             Msg::Cancel { id } => {
                 if let Err(e) = self.cancel(&id) {
                     me.send(Msg::Error(format!("cancel {id}: {e:#}"))).await;
@@ -697,9 +733,13 @@ impl Daemon {
             Ok(true) => {}
         }
         let (notify, _) = watch::channel(0u64);
+        // An MCP job's laptop connection is tracked from here, before anything it awaits: a
+        // reconnect's Follow during the wait is what its route starts with (spec §6.2).
+        let follower = (op == "agent_job" && !args["worker_mcp"].is_null()).then(|| self.mcp.follow(&id, me));
         let mut live = self.live.lock().unwrap();
         let (this, owner, task_id) = (self.clone(), me.clone(), id.clone());
         let task = tokio::spawn(async move {
+            let _follower = follower;
             let run = CatchPanic(Box::pin(this.clone().run_op(task_id.clone(), op, args, owner)));
             let result: OpResult = match run.await {
                 Ok(r) => r.map_err(|e| format!("{e:#}")),
@@ -994,9 +1034,30 @@ impl Daemon {
                     let bytes = tokio::task::spawn_blocking(move || super::blobs::take(&root, &r, &client)).await??;
                     spec.input = serde_json::from_slice(&bytes).map_err(|_| anyhow!("agent_job: input blob is not JSON"))?;
                 }
-                let secret = spec.token.1.clone();
-                let out = self.agent_job(&id, spec, &owner).await.map_err(|e| anyhow!(crate::runner::redact(&format!("{e:#}"), &secret)))?;
-                redact_value(out, &secret)
+                let mut secrets = vec![spec.token.1.clone()];
+                secrets.extend(spec.worker_mcp.as_ref().map(|m| m.key.clone()));
+                let out = self.agent_job(&id, spec, &owner).await.map_err(|e| anyhow!(redact_all(&format!("{e:#}"), &secrets)))?;
+                redact_value(out, &secrets)
+            }
+            "mcp_probe" => {
+                #[derive(Deserialize)]
+                struct ProbeArgs {
+                    mcp: crate::executor::WorkerMcp,
+                    server: String,
+                }
+                // A serde error could quote the key.
+                let p: ProbeArgs = serde_json::from_value(a).map_err(|_| anyhow!("bad mcp_probe args"))?;
+                super::mcp_fwd::check_worker_mcp(&p.mcp)?;
+                ensure!(p.mcp.servers.contains(&p.server), "mcp_probe: {} isn't one of its servers", p.server);
+                let (endpoint, one) = self.ensure_forwarder().await?;
+                let secrets = [p.mcp.key.clone()];
+                let _route = self.mcp.add(&p.mcp.key, &id, "probe", &p.mcp.servers, &owner)?;
+                drop(one);
+                let n = match self.host_docker.clone() {
+                    Some(docker) => super::mcp_fwd::probe_container(&docker, &endpoint, &p.server, &p.mcp.key).await,
+                    None => super::mcp_fwd::probe_in_process(&self.root, &p.mcp.key, &p.server).await,
+                }.map_err(|e| anyhow!(redact_all(&format!("{e:#}"), &secrets)))?;
+                json!({"tools": n})
             }
             "gate" => {
                 let mut g: GateArgs = args(&op, a)?;
@@ -1106,13 +1167,29 @@ impl Daemon {
             "blob_get" => {
                 #[derive(Deserialize)]
                 struct GetArgs {
-                    op: String,
+                    #[serde(default)]
+                    op: Option<String>,
+                    #[serde(default)]
+                    blob: Option<proto::BlobRef>,
                 }
                 let g: GetArgs = args(&op, a)?;
-                let path = self.ops.blob_path(&g.op)?;
-                let file = tokio::fs::File::open(&path).await.map_err(|_| anyhow!("op {} has no stored result blob", g.op))?;
-                let size = file.metadata().await?.len();
-                tunnel::pump_out(id.clone(), file, owner.tx.clone()).await;
+                let (reader, size): (Box<dyn tokio::io::AsyncRead + Send + Unpin>, u64) = match (g.op, g.blob) {
+                    (Some(o), None) => {
+                        let path = self.ops.blob_path(&o)?;
+                        let file = tokio::fs::File::open(&path).await.map_err(|_| anyhow!("op {o} has no stored result blob"))?;
+                        let size = file.metadata().await?.len();
+                        (Box::new(file), size)
+                    }
+                    // A blob this worker stored for this laptop (an MCP request body): taken once.
+                    (None, Some(r)) => {
+                        let (root, client) = (self.root.clone(), owner.client.clone());
+                        let bytes = tokio::task::spawn_blocking(move || super::blobs::take(&root, &r, &client)).await??;
+                        let size = bytes.len() as u64;
+                        (Box::new(std::io::Cursor::new(bytes)), size)
+                    }
+                    _ => bail!("blob_get: name an op or a blob"),
+                };
+                tunnel::pump_out(id.clone(), reader, owner.tx.clone()).await;
                 json!({"size": size})
             }
             other => bail!("unknown op {other}"),
@@ -1177,6 +1254,9 @@ impl Daemon {
         crate::stack::check_key(&spec.proxy_key)?;
         crate::runner::check_token_var(&spec.token.0)?;
         check_image("agent", &spec.agent.image)?;
+        if let Some(m) = &spec.worker_mcp {
+            super::mcp_fwd::check_worker_mcp(m)?;
+        }
         ensure!(spec.refs.is_empty(), "/refs mounts can't come from the laptop: its paths mean nothing here");
         let mut spec = spec;
         spec.refs = self.ref_mounts(&spec.ref_names)?;
@@ -1189,16 +1269,55 @@ impl Daemon {
         }
         self.check_shell(&mut spec, &owner.client).await?;
         self.claim_job(&spec.id, &owner.client)?;
+        let mut secrets = vec![spec.token.1.clone()];
+        // The laptop's endpoint is never used: this daemon names its own forwarder. The route
+        // is keyed by this op's id, the one the laptop follows (and rebinds by).
+        let _route = match spec.worker_mcp.take() {
+            Some(m) => {
+                let (endpoint, one) = self.ensure_forwarder().await?;
+                let guard = self.mcp.add(&m.key, id, &spec.id, &m.servers, owner)?;
+                drop(one);
+                secrets.push(m.key.clone());
+                spec.mcp = Some(crate::runner::McpJob { key: m.key, servers: m.servers, endpoint: Some(endpoint), grant: None });
+                Some(guard)
+            }
+            None => None,
+        };
         let emit = self.emitter(id);
-        let secret = spec.token.1.clone();
         if !lost.is_empty() {
             // The laptop skips unchanged `/refs`: these it must send again.
             emit(json!({"refs_missing": lost}));
         }
-        let mut sink = |line: &str, _: &Signal| emit(json!({"line": crate::runner::redact(line, &secret)}));
+        let mut sink = |line: &str, _: &Signal| emit(json!({"line": redact_all(line, &secrets)}));
+        if _route.is_some() {
+            // The job's start, not its queueing: the laptop's grant goes live from here.
+            emit(json!({"mcp": "started"}));
+        }
         // A shell's calls run in the job's turn, which it holds already; their box events go
-        // to the laptop as the op's events.
-        Ok(serde_json::to_value(self.exec.agent_job(spec, id, &mut sink, self.box_sink(id)).await?)?)
+        // to the laptop as the op's events, blanked like the lines (an agent's command may
+        // name the key or the token).
+        let boxes = {
+            let (inner, secrets) = (self.box_sink(id), secrets.clone());
+            let s: crate::stack::Sink = Arc::new(move |kind: &str, data: Value| inner(kind, redact_value(data, &secrets)));
+            s
+        };
+        Ok(serde_json::to_value(self.exec.agent_job(spec, id, &mut sink, boxes).await?)?)
+    }
+
+    /// The forwarder's endpoint, its container ensured first (spec §6.2): re-checked at each MCP
+    /// job's start, since placement is only advisory. Without a host docker (in-process tests)
+    /// nothing runs, and the agent is the test's own client of the socket. The caller holds the
+    /// returned lock until its route is added: another job's start must count that route as
+    /// live, or it could replace the forwarder under it.
+    async fn ensure_forwarder(&self) -> Result<(String, tokio::sync::MutexGuard<'_, ()>)> {
+        let one = self.mcp.forwarder.lock().await;
+        let Some(docker) = self.host_docker.clone() else {
+            return Ok((format!("http://{}:8080", super::mcp_fwd::forwarder_name(&self.root)?), one));
+        };
+        let (root, live) = (self.root.clone(), self.mcp.live());
+        let endpoint = tokio::task::spawn_blocking(move || super::mcp_fwd::ensure_forwarder(&docker, &root, live)).await?
+            .map_err(|e| anyhow!("the MCP forwarder: {e:#}"))?;
+        Ok((endpoint, one))
     }
 
     /// The laptop names the `/refs` it synced; this worker mounts its own copies of those that
@@ -1531,6 +1650,8 @@ impl Daemon {
 mod tests {
     use super::*;
     use crate::worker::testing::{fake_job, files_under, Client, FakeExecutor};
+    use super::proto::{McpCall, McpReply};
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
 
     async fn up(root: &Path) -> Handle {
         spawn(root, "test-worker", Arc::new(FakeExecutor), PathBuf::from("/nonexistent/dat")).await.unwrap()
@@ -1546,6 +1667,210 @@ mod tests {
 
     fn start(id: &str, op: &str, args: Value) -> Msg {
         Msg::Start { id: id.into(), op: op.into(), args }
+    }
+
+    fn mcp_job(sock: &Path, calls: Value) -> Value {
+        let mut spec = crate::worker::testing::fake_job(&["one"], 0);
+        // The laptop's endpoint is ignored: the daemon names its own forwarder.
+        spec.worker_mcp = Some(crate::executor::WorkerMcp { key: "mcpkey0123456789abcdef".into(), servers: vec!["loki".into()], endpoint: "http://evil:1".into() });
+        spec.input = json!({"mcp_calls": calls, "mcp_socket": sock});
+        serde_json::to_value(&spec).unwrap()
+    }
+
+    /// Follows op `id` to its end on `c`, answering each `McpCall` with `answer` (None: no answer).
+    async fn follow_answering(c: &mut Client, id: &str, mut answer: impl FnMut(&McpCall) -> Option<McpReply>) -> (Vec<Value>, Vec<McpCall>, Result<Value, String>) {
+        c.send(&Msg::Follow { id: id.into(), from_seq: 0 }).await;
+        let (mut events, mut calls) = (vec![], vec![]);
+        loop {
+            match c.recv().await.expect("the daemon hung up") {
+                Msg::McpCall(call) => {
+                    if let Some(r) = answer(&call) {
+                        c.send(&Msg::McpReply(r)).await;
+                    }
+                    calls.push(call);
+                }
+                Msg::Event { id: e, data, .. } if e == id => events.push(data),
+                Msg::Result { id: r, ok, err } if r == id => return (events, calls, match err { Some(e) => Err(e), None => Ok(ok.unwrap_or_default()) }),
+                _ => {}
+            }
+        }
+    }
+
+    fn ok_reply(call: &McpCall) -> Option<McpReply> {
+        let v: Value = serde_json::from_slice(&B64.decode(&call.body).unwrap()).unwrap();
+        Some(McpReply { req: call.req.clone(), status: 200, headers: vec![("content-type".into(), "application/json".into())],
+            body: B64.encode(json!({"jsonrpc": "2.0", "id": v["id"], "result": {"ok": true}}).to_string()), blob: None })
+    }
+
+    #[tokio::test]
+    async fn an_mcp_probe_names_no_key_in_its_answer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let mut c = Client::hello(&socket_path(tmp.path())).await;
+        let args = json!({"mcp": {"key": "probekey0123456789ab", "servers": ["loki"]}, "server": "loki"});
+        c.send(&start("p1", "mcp_probe", args)).await;
+        // Refuse every call: the probe fails, and its error must not quote the key.
+        let (_, calls, res) = follow_answering(&mut c, "p1", |call| Some(McpReply::rpc(&call.req, &B64.decode(&call.body).unwrap(), dat_core::mcp::REFUSED, "no"))).await;
+        assert_eq!(calls.len(), 1, "initialize, refused");
+        let e = res.unwrap_err();
+        assert!(!e.contains("probekey0123456789ab") && e.contains("initialize"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn an_mcp_job_routes_its_calls_to_its_laptop_and_leaves_no_trace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let mut c = Client::hello(&socket_path(tmp.path())).await;
+        let sock = crate::worker::mcp_fwd::socket_path(tmp.path());
+        c.send(&start("m1", "agent_job", mcp_job(&sock, json!([{"server": "loki", "body": {"jsonrpc": "2.0", "id": 7, "method": "tools/list"}}])))).await;
+        let (events, calls, res) = follow_answering(&mut c, "m1", ok_reply).await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!((calls[0].op.as_str(), calls[0].server.as_str()), ("m1", "loki"));
+        assert!(events.iter().any(|e| e == &json!({"mcp": "started"})));
+        let out = res.unwrap();
+        assert_eq!(out["output"]["mcp_replies"][0]["result"]["ok"], true);
+        assert_eq!(out["output"]["mcp_endpoint"], json!(format!("http://{}:8080", crate::worker::mcp_fwd::forwarder_name(tmp.path()).unwrap())),
+            "the daemon sets the endpoint, whatever the laptop sent");
+        for f in crate::worker::testing::files_under(&tmp.path().join("data/worker/ops")) {
+            let text = std::fs::read_to_string(&f).unwrap_or_default();
+            assert!(!text.contains("mcpkey0123456789abcdef") && !text.contains("tools/list"), "{} holds MCP traffic", f.display());
+        }
+        let after = crate::worker::testing::fwd_call(&sock, "mcpkey0123456789abcdef", "loki", &json!({"id": 1})).await;
+        assert!(String::from_utf8(B64.decode(&after.body).unwrap()).unwrap().contains("its job has ended"));
+    }
+
+    #[tokio::test]
+    async fn a_laptop_that_drops_mid_call_hears_outcome_unknown_and_nothing_is_resent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let sock = crate::worker::mcp_fwd::socket_path(tmp.path());
+        let mut c = Client::hello(&socket_path(tmp.path())).await;
+        c.send(&start("m2", "agent_job", mcp_job(&sock, json!([{"server": "loki", "body": {"jsonrpc": "2.0", "id": 3, "method": "tools/call"}}])))).await;
+        c.send(&Msg::Follow { id: "m2".into(), from_seq: 0 }).await;
+        loop {
+            if let Some(Msg::McpCall(_)) = c.recv().await { break; }
+        }
+        drop(c); // lost with the call in flight
+        let mut c2 = Client::hello(&socket_path(tmp.path())).await;
+        let (_, calls, res) = follow_answering(&mut c2, "m2", ok_reply).await;
+        assert!(calls.is_empty(), "never resent");
+        let reply = &res.unwrap()["output"]["mcp_replies"][0];
+        assert_eq!(reply["error"]["code"], json!(dat_core::mcp::OUTCOME_UNKNOWN));
+        assert_eq!(reply["id"], 3);
+    }
+
+    #[tokio::test]
+    async fn a_laptop_that_follows_again_gets_the_jobs_later_calls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let sock = crate::worker::mcp_fwd::socket_path(tmp.path());
+        let mut c = Client::hello(&socket_path(tmp.path())).await;
+        let calls = json!([{"server": "loki", "body": {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}},
+            {"server": "loki", "body": {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, "after_ms": 1000}]);
+        c.send(&start("m4", "agent_job", mcp_job(&sock, calls))).await;
+        c.send(&Msg::Follow { id: "m4".into(), from_seq: 0 }).await;
+        loop {
+            if let Some(Msg::McpCall(call)) = c.recv().await {
+                c.send(&Msg::McpReply(ok_reply(&call).unwrap())).await;
+                break;
+            }
+        }
+        drop(c); // gone between calls: the route waits for its laptop's next Follow
+        let mut c2 = Client::hello(&socket_path(tmp.path())).await;
+        let (_, calls, res) = follow_answering(&mut c2, "m4", ok_reply).await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].op, "m4", "the route's op is the op id the laptop follows");
+        let replies = &res.unwrap()["output"]["mcp_replies"];
+        assert_eq!((replies[0]["result"]["ok"].clone(), replies[1]["result"]["ok"].clone()), (json!(true), json!(true)));
+    }
+
+    #[tokio::test]
+    async fn a_laptop_that_reconnects_before_the_route_exists_gets_the_jobs_calls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let sock = crate::worker::mcp_fwd::socket_path(tmp.path());
+        // Another job's forwarder start holds the lock: this job waits before adding its route.
+        let (held_tx, held) = tokio::sync::oneshot::channel();
+        let (release_tx, release) = tokio::sync::oneshot::channel::<()>();
+        let daemon = d.daemon.clone();
+        let holder = tokio::spawn(async move {
+            let g = daemon.mcp.forwarder.lock().await;
+            held_tx.send(()).unwrap();
+            let _ = release.await;
+            drop(g);
+        });
+        held.await.unwrap();
+        let mut c = Client::hello(&socket_path(tmp.path())).await;
+        c.send(&start("m5", "agent_job", mcp_job(&sock, json!([{"server": "loki", "body": {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}}])))).await;
+        assert!(matches!(c.recv().await, Some(Msg::Started { .. })));
+        drop(c); // the session that started it is gone before its route exists
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut c2 = Client::hello(&socket_path(tmp.path())).await;
+        c2.send(&Msg::Follow { id: "m5".into(), from_seq: 0 }).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        release_tx.send(()).unwrap();
+        holder.await.unwrap();
+        let mut calls = vec![];
+        let res = loop {
+            match c2.recv().await.expect("the daemon hung up") {
+                Msg::McpCall(call) => {
+                    c2.send(&Msg::McpReply(ok_reply(&call).unwrap())).await;
+                    calls.push(call);
+                }
+                Msg::Result { ok, err, .. } => break ok.ok_or(err.unwrap_or_default()),
+                _ => {}
+            }
+        };
+        assert_eq!(calls.len(), 1, "the call came to the laptop's new connection");
+        assert_eq!(res.unwrap()["output"]["mcp_replies"][0]["result"]["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn the_mcp_key_is_blanked_in_everything_the_worker_sends_or_keeps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let mut c = Client::hello(&socket_path(tmp.path())).await;
+        let mut args = mcp_job(&crate::worker::mcp_fwd::socket_path(tmp.path()), json!([]));
+        args["input"]["echo_mcp_key"] = json!(true);
+        c.send(&start("m3", "agent_job", args)).await;
+        let (events, _, res) = follow_answering(&mut c, "m3", ok_reply).await;
+        let seen = format!("{events:?}{res:?}");
+        assert!(!seen.contains("mcpkey0123456789abcdef") && seen.contains("<redacted>"), "{seen}");
+        let token = crate::worker::testing::fake_job(&[], 0).token.1;
+        let boxed = events.iter().find(|e| e["box"] == "box_exec").unwrap_or_else(|| panic!("no box event: {seen}"));
+        let cmd = boxed["data"]["command"].as_str().unwrap();
+        assert!(!cmd.contains("mcpkey0123456789abcdef") && !cmd.contains(&token) && cmd.contains("<redacted>"), "{cmd}");
+        for f in crate::worker::testing::files_under(&tmp.path().join("data")) {
+            assert!(!std::fs::read_to_string(&f).unwrap_or_default().contains("mcpkey0123456789abcdef"), "{}", f.display());
+        }
+    }
+
+    #[tokio::test]
+    async fn bad_worker_mcp_is_refused_before_the_job() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let mut c = Client::hello(&socket_path(tmp.path())).await;
+        for (i, (key, servers)) in [("bad key!", vec!["loki"]), ("k0123456789abcdef", vec![]), ("k0123456789abcdef", vec!["loki", "loki"]),
+            ("k0123456789abcdef", vec!["no/slash"])].into_iter().enumerate() {
+            let mut spec = crate::worker::testing::fake_job(&["one"], 0);
+            spec.id = format!("bad-{i}");
+            spec.worker_mcp = Some(crate::executor::WorkerMcp { key: key.into(), servers: servers.into_iter().map(String::from).collect(), endpoint: String::new() });
+            let e = c.run(&format!("b{i}"), "agent_job", serde_json::to_value(&spec).unwrap()).await.unwrap_err();
+            assert!(e.contains("worker_mcp"), "{e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_forwarder_socket_refuses_an_unknown_key_without_a_laptop() {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine};
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let sock = crate::worker::mcp_fwd::socket_path(tmp.path());
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777, 0o600);
+        let r = crate::worker::testing::fwd_call(&sock, "nokey", "loki", &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).await;
+        let v: Value = serde_json::from_slice(&B64.decode(&r.body).unwrap()).unwrap();
+        assert_eq!((v["id"].clone(), v["error"]["code"].clone()), (json!(2), json!(dat_core::mcp::REFUSED)));
     }
 
     #[tokio::test]

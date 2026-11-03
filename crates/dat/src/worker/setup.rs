@@ -59,9 +59,25 @@ pub fn proxy_binary(root: &Path) -> Result<PathBuf> {
         .context("no dat-proxy binary in images/proxy or beside dat: `cargo build -p dat-proxy`")
 }
 
-/// The build context of setup image `image` from this checkout's `images/`. dat/proxy gets the
-/// prebuilt Dockerfile and `proxy_bin`, since the worker has no Rust sources.
-pub fn context_for(root: &Path, image: &str, proxy_bin: &Path) -> Result<Context> {
+/// This laptop's dat-mcp binary: beside the Dockerfile of a deb/rpm install, else beside dat.
+pub fn mcp_binary(root: &Path) -> Result<PathBuf> {
+    let beside = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("dat-mcp")));
+    [Some(root.join("images/mcp/dat-mcp")), beside].into_iter().flatten().find(|p| p.is_file())
+        .context("no dat-mcp binary in images/mcp or beside dat: `cargo build -p dat-mcp`")
+}
+
+/// The binary a prebuilt image's context carries.
+pub fn prebuilt_binary(root: &Path, image: &str) -> Result<PathBuf> {
+    match image {
+        "dat/mcp" => mcp_binary(root),
+        _ => proxy_binary(root),
+    }
+}
+
+/// The build context of setup image `image` from this checkout's `images/`. The prebuilt
+/// images (dat/proxy, dat/mcp) get their prebuilt Dockerfile and `bin`, since the worker has
+/// no Rust sources.
+pub fn context_for(root: &Path, image: &str, bin: &Path) -> Result<Context> {
     let read = |p: &str| std::fs::read(root.join(p)).with_context(|| p.to_string());
     let tar = match image {
         "dat/box" => ustar(&[("Dockerfile", 0o644, &read("images/box/Dockerfile")?)]),
@@ -72,8 +88,12 @@ pub fn context_for(root: &Path, image: &str, proxy_bin: &Path) -> Result<Context
         ]),
         "dat/agent-playwright" => ustar(&[("Dockerfile", 0o644, &read("images/agent-playwright/Dockerfile")?)]),
         "dat/proxy" => {
-            let bin = std::fs::read(proxy_bin).with_context(|| proxy_bin.display().to_string())?;
+            let bin = std::fs::read(bin).with_context(|| bin.display().to_string())?;
             ustar(&[("Dockerfile", 0o644, &read("images/proxy/prebuilt.Dockerfile")?), ("dat-proxy", 0o755, &bin)])
+        }
+        "dat/mcp" => {
+            let bin = std::fs::read(bin).with_context(|| bin.display().to_string())?;
+            ustar(&[("Dockerfile", 0o644, &read("images/mcp/prebuilt.Dockerfile")?), ("dat-mcp", 0o755, &bin)])
         }
         other => bail!("{other} is not one of dat's images"),
     };
@@ -364,12 +384,17 @@ async fn images(s: &mut Steps<'_>, root: &Path, w: &Worker, name: &str, dat: &st
     let mut ok = true;
     for image in SETUP_IMAGES {
         let step = format!("image {image}");
-        let ctx = if *image == "dat/proxy" && probe.arch != std::env::consts::ARCH {
-            Err(anyhow!("this laptop's dat-proxy is {}, the worker is {}: build dat/proxy there from a dat checkout \
-                (`docker build -f images/proxy/Dockerfile -t dat/proxy .`)", std::env::consts::ARCH, probe.arch))
+        let prebuilt = super::stale::PREBUILT.contains(image);
+        let ctx = if prebuilt && probe.arch != std::env::consts::ARCH {
+            let (bin, src) = match *image {
+                "dat/mcp" => ("dat-mcp", "images/mcp/Dockerfile"),
+                _ => ("dat-proxy", "images/proxy/Dockerfile"),
+            };
+            Err(anyhow!("this laptop's {bin} is {}, the worker is {}: build {image} there from a dat checkout \
+                (`docker build -f {src} -t {image} .`)", std::env::consts::ARCH, probe.arch))
         } else {
-            proxy_binary(root).or_else(|e| if *image == "dat/proxy" { Err(e) } else { Ok(PathBuf::new()) })
-                .and_then(|bin| context_for(root, image, &bin))
+            let bin = if prebuilt { prebuilt_binary(root, image) } else { Ok(PathBuf::new()) };
+            bin.and_then(|bin| context_for(root, image, &bin))
         };
         let ctx = match ctx {
             Ok(c) => c,
@@ -379,11 +404,11 @@ async fn images(s: &mut Steps<'_>, root: &Path, w: &Worker, name: &str, dat: &st
                 continue;
             }
         };
-        // Serve judges dat/proxy by the digest setup last built from (`stale::proxy_digest`).
+        // Serve judges a prebuilt image by the digest setup last built from (`stale::prebuilt_digest`).
         let digest = ctx.digest.clone();
         let done = |s: &mut Steps<'_>, detail: &str| {
-            if *image == "dat/proxy" {
-                super::stale::record_proxy_digest(root, name, &digest);
+            if prebuilt {
+                super::stale::record_prebuilt_digest(root, name, image, &digest);
             }
             s.ok(&step, detail);
         };
@@ -771,6 +796,17 @@ mod tests {
         let proxy = context_for(&root, "dat/proxy", bin.path()).unwrap();
         assert!(proxy.tar.windows(9).any(|w| w == b"dat-proxy"));
         assert!(context_for(&root, "ssp-app", bin.path()).is_err());
+    }
+
+    #[test]
+    fn the_mcp_context_carries_the_prebuilt_binary() {
+        let root = tempfile::tempdir().unwrap();
+        crate::worker::testing::laptop_with_images(root.path());
+        let bin = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(bin.path(), b"mcp").unwrap();
+        let c = context_for(root.path(), "dat/mcp", bin.path()).unwrap();
+        assert!(c.tar.windows(7).any(|w| w == b"dat-mcp"));
+        assert_ne!(c.digest, context_for(root.path(), "dat/proxy", bin.path()).unwrap().digest);
     }
 
     /// What `dat` gets when a login shell (`sh` here) runs `remote`, the string ssh sends, with

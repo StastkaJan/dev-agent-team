@@ -198,9 +198,98 @@ pub fn parse_duration(s: &str) -> Result<u64, String> {
     }
 }
 
+/// The worker forwarder's request to its daemon (run host spec §6.2): one JSON line on a fresh
+/// connection to `data/worker/mcp/<FWD_SOCKET>`, answered by one `FwdReply` line.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct FwdRequest {
+    pub server: String,
+    /// Only those `fwd_request_header` keeps, the bearer among them.
+    pub headers: Vec<(String, String)>,
+    /// Base64.
+    pub body: String,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct FwdReply {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    /// Base64.
+    pub body: String,
+}
+
+impl std::fmt::Debug for FwdRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FwdRequest").field("server", &self.server).finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for FwdReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FwdReply").field("status", &self.status).finish_non_exhaustive()
+    }
+}
+
+pub const FWD_SOCKET: &str = "fwd.sock";
+/// The largest MCP request or reply body of a worker job, either way.
+pub const FWD_BODY_MAX: usize = 16 << 20;
+/// The longest line on the forwarder socket: a full body in base64, plus headers.
+pub const FWD_LINE_MAX: usize = FWD_BODY_MAX / 3 * 4 + (64 << 10);
+
+/// Request headers that travel to the laptop's gateway: the bearer, content negotiation and MCP's own.
+pub fn fwd_request_header(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    matches!(n.as_str(), "authorization" | "content-type" | "accept") || n.starts_with("mcp-")
+}
+
+/// Reply headers that travel back to the agent.
+pub fn fwd_reply_header(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n == "content-type" || n.starts_with("mcp-")
+}
+
+/// The bearer key among `headers`.
+pub fn bearer(headers: &[(String, String)]) -> Option<&str> {
+    headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("authorization"))?.1.strip_prefix("Bearer ")
+}
+
+/// The connection broke after the call left: it may have run. Never retried.
+pub const OUTCOME_UNKNOWN: i64 = -32001;
+/// The call never left this side.
+pub const NOT_MADE: i64 = -32002;
+/// The worker or the laptop refused the call (key, server, grant, limit).
+pub const REFUSED: i64 = -32003;
+pub const OUTCOME_UNKNOWN_TEXT: &str = "dat: the connection to the laptop broke after this MCP call was sent, so its outcome is unknown. \
+    It was not retried. If it was a write, check its effect before calling again.";
+pub const NOT_MADE_TEXT: &str = "dat: the laptop isn't reachable right now; this MCP call was not made.";
+
+/// A JSON-RPC error answering `request` (its `id`, or null when it has none).
+pub fn rpc_error(request: &[u8], code: i64, message: &str) -> Vec<u8> {
+    let id = serde_json::from_slice::<serde_json::Value>(request).ok()
+        .and_then(|v| v.get("id").cloned()).unwrap_or(serde_json::Value::Null);
+    serde_json::json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}).to_string().into_bytes()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forwarder_wire_and_errors() {
+        assert!(fwd_request_header("Authorization") && fwd_request_header("mcp-protocol-version") && fwd_request_header("Mcp-Method"));
+        assert!(fwd_request_header("content-type") && fwd_request_header("Accept"));
+        assert!(!fwd_request_header("cookie") && !fwd_request_header("host") && !fwd_request_header("x-forwarded-for"));
+        assert!(fwd_reply_header("Content-Type") && fwd_reply_header("mcp-session-id") && !fwd_reply_header("set-cookie"));
+        let e: serde_json::Value = serde_json::from_slice(&rpc_error(br#"{"jsonrpc":"2.0","id":7,"method":"tools/call"}"#, OUTCOME_UNKNOWN, "x")).unwrap();
+        assert_eq!(e, serde_json::json!({"jsonrpc": "2.0", "id": 7, "error": {"code": -32001, "message": "x"}}));
+        let e: serde_json::Value = serde_json::from_slice(&rpc_error(b"not json", NOT_MADE, "y")).unwrap();
+        assert_eq!(e["id"], serde_json::Value::Null);
+        let h = vec![("authorization".to_string(), "Bearer k1".to_string())];
+        assert_eq!(bearer(&h), Some("k1"));
+        let r = FwdRequest { server: "loki".into(), headers: h, body: "c2VjcmV0".into() };
+        let d = format!("{r:?}");
+        assert!(!d.contains("k1") && !d.contains("c2VjcmV0"), "{d}");
+        const { assert!(FWD_LINE_MAX > FWD_BODY_MAX / 3 * 4) };
+    }
 
     #[test]
     fn parses_spec_example() {

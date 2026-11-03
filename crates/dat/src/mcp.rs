@@ -6,6 +6,59 @@ use dat_core::mcp::{Auth, GatewayConfig};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
+/// The gateway as flow uses it at job start. Tests swap in a fake (`worker::testing::FakeGateway`).
+pub trait Gateway: Send + Sync {
+    /// Starts or updates the gateway with `cfg`, then the health of `need` (`needed_health`).
+    fn ready<'a>(&'a self, root: &'a Path, cfg: &'a GatewayConfig, need: &'a [&'a String])
+        -> crate::executor::BoxFut<'a, BTreeMap<String, String>>;
+    fn prefetch<'a>(&'a self, root: &'a Path, cfg: &'a GatewayConfig, set: &'a str, job: &'a str, role: &'a str)
+        -> crate::executor::BoxFut<'a, serde_json::Value>;
+}
+
+/// The `dat-mcp` container on this machine.
+pub struct Docker;
+
+impl Gateway for Docker {
+    fn ready<'a>(&'a self, root: &'a Path, cfg: &'a GatewayConfig, need: &'a [&'a String])
+        -> crate::executor::BoxFut<'a, BTreeMap<String, String>> {
+        Box::pin(async move {
+            ensure_gateway(root, cfg).await?;
+            needed_health(root, need).await
+        })
+    }
+
+    fn prefetch<'a>(&'a self, root: &'a Path, cfg: &'a GatewayConfig, set: &'a str, job: &'a str, role: &'a str)
+        -> crate::executor::BoxFut<'a, serde_json::Value> {
+        Box::pin(prefetch(root, cfg, set, job, role))
+    }
+}
+
+/// Job start for a role with MCP (flow's `App::mcp_prepare`, `dat run`): validates the role's MCP
+/// references, makes sure the gateway runs and every needed server is healthy (`on_health` gets
+/// each one's state), and runs the prefetch into `input`. Returns the config it loaded with the
+/// tools of the role's live calls: `None` for a role without `mcp:` entries (prefetch only). Such a
+/// role gets no grant, no key and no MCP config, on any machine (run host spec §6.1).
+pub async fn prepare(gw: &dyn Gateway, root: &Path, profile: &str, agent: &Agent, job_id: &str, input: &mut serde_json::Value,
+    on_health: &mut (dyn FnMut(&str, &str) -> Result<()> + Send)) -> Result<Option<(GatewayConfig, BTreeMap<String, Vec<String>>)>> {
+    if agent.mcp.is_empty() && agent.prefetch.is_none() { return Ok(None); }
+    let cfg = load(root, profile)?;
+    let tools = resolve_tools(&cfg, agent)?;
+    let mut need: Vec<&String> = tools.keys().collect();
+    let pre = agent.prefetch.as_ref().map(|p| &cfg.prefetch[p]);
+    need.extend(pre.into_iter().flatten().map(|e| &e.server));
+    need.sort(); need.dedup();
+    let health = gw.ready(root, &cfg, &need).await?;
+    for s in &need {
+        on_health(s, health.get(s.as_str()).map(String::as_str).unwrap_or("unknown"))?;
+    }
+    let bad = unhealthy(&need, &health);
+    if !bad.is_empty() { return Err(crate::flow::McpUnavailable(bad.join(", ")).into()); }
+    if let (Some(set), Some(obj)) = (&agent.prefetch, input.as_object_mut()) {
+        obj.insert("mcp_prefetch".into(), gw.prefetch(root, &cfg, set, job_id, &agent.role).await?);
+    }
+    Ok((!agent.mcp.is_empty()).then_some((cfg, tools)))
+}
+
 /// The profile's merged mcp.yaml. A relative `ca_file` is resolved against the profile
 /// directory: `config/local/<p>/<file>` if it exists, else `profiles/<p>/<file>`; afterwards
 /// every `ca_file` is an absolute path on the host (dat copies it into `data/mcp/etc/`).
@@ -106,7 +159,7 @@ pub fn chat_grant(root: &Path, cfg: &GatewayConfig, servers: &[String]) -> Resul
     let key = crate::runner::random_key()?;
     write_grant(root, &key, &dat_core::mcp::Grant { job: format!("chat-{}", &key[..8]), role: "chat".into(), tools,
         max_calls: 100, expires: crate::db::now() as u64 + 900 })?;
-    Ok(crate::runner::McpJob { key, servers: servers.to_vec() })
+    Ok(crate::runner::McpJob::local(key, servers.to_vec()))
 }
 
 pub fn grant_path(root: &Path, key: &str) -> std::path::PathBuf {
@@ -146,6 +199,30 @@ const GATEWAY: &str = "dat-mcp";
 const OUT_NET: &str = "dat-mcp-out";
 const HOST: &str = "http://127.0.0.1:8781";
 
+/// The gateway's agent listener as this machine reaches it: worker jobs' calls only (run host
+/// spec §6.2). Loopback only. 8781 (host control) never carries worker traffic.
+pub const AGENT_PORT: u16 = 8782;
+
+pub fn agent_endpoint() -> String {
+    format!("http://127.0.0.1:{AGENT_PORT}")
+}
+
+/// The gateway container's layout. Another one (an older dat's) is recreated like a new image.
+/// 2: the agent listener is published on 127.0.0.1:8782.
+pub const LAYOUT: &str = "2";
+
+/// `docker inspect -f '<image label>|<layout label>|<running>'` of the gateway.
+fn parse_inspect(s: &str) -> (String, String, bool) {
+    let mut f = s.trim().splitn(3, '|');
+    let (image, layout, running) = (f.next().unwrap_or_default(), f.next().unwrap_or_default(), f.next().unwrap_or_default());
+    (image.into(), layout.into(), running == "true")
+}
+
+/// A gateway that exists but runs another image or layout.
+fn outdated(have_image: &str, have_layout: &str, image: &str) -> bool {
+    !have_image.is_empty() && (have_image != image || have_layout != LAYOUT)
+}
+
 fn dir(root: &Path, sub: &str) -> std::path::PathBuf {
     root.join("data/mcp").join(sub)
 }
@@ -154,7 +231,8 @@ pub fn gateway_args(root: &Path, uid_gid: &str, image_id: &str) -> Vec<String> {
     let v = |sub: &str, target: &str, mode: &str| ["-v".to_string(), format!("{}:{target}:{mode}", dir(root, sub).display())];
     let mut a: Vec<String> = ["run", "-d", "--name", GATEWAY, "--restart", "unless-stopped", "--read-only", "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges", "--memory", "512m", "--cpus", "1", "--user", uid_gid,
-        "--label", &format!("dat.mcp.image={image_id}"), "--network", OUT_NET, "-p", "127.0.0.1:8781:8781"]
+        "--label", &format!("dat.mcp.image={image_id}"), "--label", &format!("dat.mcp.layout={LAYOUT}"),
+        "--network", OUT_NET, "-p", "127.0.0.1:8781:8781", "-p", &format!("127.0.0.1:{AGENT_PORT}:8080")]
         .map(String::from).to_vec();
     a.extend(v("etc", "/etc/dat-mcp", "ro"));
     a.extend(v("grants", "/grants", "ro"));
@@ -213,7 +291,173 @@ pub fn grant_for(root: &Path, job_id: &str, a: &Agent, tools: &BTreeMap<String, 
     write_grant(root, &key, &dat_core::mcp::Grant {
         job: job_id.into(), role: a.role.clone(), tools: tools.clone(), max_calls: a.mcp_max_calls,
         expires: crate::db::now() as u64 + a.timeout_secs + 300 })?;
-    Ok(crate::runner::McpJob { key, servers: tools.keys().cloned().collect() })
+    Ok(crate::runner::McpJob::local(key, tools.keys().cloned().collect()))
+}
+
+/// A worker job's grant, as this laptop keeps it (run host spec §6.2), in
+/// `data/mcp/worker/<id>.json` (0600). The run's record names only `id`. The key goes neither
+/// there nor to the worker's disk. The grant file the gateway reads exists only from the job's
+/// start (`activate_worker_grant`) until `revoke_worker_op`.
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WorkerGrant {
+    pub key: String,
+    pub job: String,
+    pub role: String,
+    pub tools: BTreeMap<String, Vec<String>>,
+    pub max_calls: u32,
+    /// The job's limit; the grant lasts this plus 300 s from the job's start.
+    pub timeout_secs: u64,
+    /// Per server: its `timeout_secs` + 30 s, how long the laptop waits for the gateway.
+    pub deadlines: BTreeMap<String, u64>,
+    /// The agent op it went with, bound before Start.
+    #[serde(default)]
+    pub op: Option<String>,
+    /// When the grant file expires; `None` until the worker reports the job started.
+    #[serde(default)]
+    pub expires: Option<u64>,
+    pub created: u64,
+}
+
+/// `key` is a credential: `Debug` leaves it out.
+impl std::fmt::Debug for WorkerGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerGrant").field("job", &self.job).field("role", &self.role).field("tools", &self.tools)
+            .field("op", &self.op).field("expires", &self.expires).finish_non_exhaustive()
+    }
+}
+
+/// The record of a job that never started is swept after this long.
+const NEVER_STARTED: u64 = 7 * 86400;
+
+pub fn valid_grant_id(id: &str) -> bool {
+    id.len() == 17 && id.starts_with('g') && id[1..].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn worker_grant_path(root: &Path, id: &str) -> Result<std::path::PathBuf> {
+    if !valid_grant_id(id) {
+        bail!("bad worker grant id");
+    }
+    Ok(dir(root, "worker").join(format!("{id}.json")))
+}
+
+fn save_worker_grant(root: &Path, id: &str, g: &WorkerGrant) -> Result<()> {
+    let p = worker_grant_path(root, id)?;
+    mkdir_private(p.parent().unwrap())?;
+    write_atomic(&p, &serde_json::to_vec(g)?)
+}
+
+pub fn load_worker_grant(root: &Path, id: &str) -> Result<WorkerGrant> {
+    let p = worker_grant_path(root, id)?;
+    Ok(serde_json::from_slice(&std::fs::read(&p).with_context(|| format!("worker grant {id}: gone (revoked or swept)"))?)?)
+}
+
+/// A worker job attempt's grant: a new key and record, and no grant file until the job starts.
+pub fn worker_grant(root: &Path, cfg: &GatewayConfig, job_id: &str, a: &Agent, tools: &BTreeMap<String, Vec<String>>)
+    -> Result<crate::runner::McpJob> {
+    new_worker_grant(root, cfg, job_id, &a.role, tools, a.mcp_max_calls, a.timeout_secs)
+}
+
+/// A short grant for `dat worker check`'s probe of `server`: every listed tool, one call, and
+/// live at once (the probe starts right away).
+pub fn probe_grant(root: &Path, cfg: &GatewayConfig, server: &str) -> Result<crate::runner::McpJob> {
+    let Some(sc) = cfg.servers.get(server) else { bail!("unknown MCP server {server}") };
+    let tools = [(server.to_string(), sc.tools.keys().cloned().collect::<Vec<_>>())].into();
+    let job = format!("probe-{}", &crate::runner::random_key()?[..8]);
+    let m = new_worker_grant(root, cfg, &job, "probe", &tools, 1, 60)?;
+    let id = m.grant.as_deref().expect("a worker grant");
+    if let Err(e) = activate_worker_grant(root, id, crate::db::now() as u64) {
+        revoke_worker_grant(root, id);
+        return Err(e);
+    }
+    Ok(m)
+}
+
+/// A new key and its grant record, unactivated: no grant file until the caller activates it.
+fn new_worker_grant(root: &Path, cfg: &GatewayConfig, job_id: &str, role: &str, tools: &BTreeMap<String, Vec<String>>,
+    max_calls: u32, timeout_secs: u64) -> Result<crate::runner::McpJob> {
+    let key = crate::runner::random_key()?;
+    let id = format!("g{}", &crate::runner::random_key()?[..16]);
+    let deadlines = tools.keys()
+        .map(|s| Ok((s.clone(), cfg.servers.get(s).with_context(|| format!("MCP server {s}: not configured"))?.timeout_secs + 30)))
+        .collect::<Result<_>>()?;
+    save_worker_grant(root, &id, &WorkerGrant { key: key.clone(), job: job_id.into(), role: role.into(), tools: tools.clone(),
+        max_calls, timeout_secs, deadlines, op: None, expires: None, created: crate::db::now() as u64 })?;
+    Ok(crate::runner::McpJob { key, servers: tools.keys().cloned().collect(), endpoint: None, grant: Some(id) })
+}
+
+pub fn bind_worker_grant(root: &Path, id: &str, op: &str) -> Result<WorkerGrant> {
+    let mut g = load_worker_grant(root, id)?;
+    match &g.op {
+        Some(o) if o == op => {}
+        Some(_) => bail!("worker grant {id} serves another op"),
+        None => {
+            g.op = Some(op.into());
+            save_worker_grant(root, id, &g)?;
+        }
+    }
+    Ok(g)
+}
+
+pub fn activate_worker_grant(root: &Path, id: &str, now: u64) -> Result<WorkerGrant> {
+    let mut g = load_worker_grant(root, id)?;
+    let expires = match g.expires {
+        Some(e) => e,
+        None => {
+            let e = now + g.timeout_secs + 300;
+            g.expires = Some(e);
+            save_worker_grant(root, id, &g)?;
+            e
+        }
+    };
+    if expires > now && !grant_path(root, &g.key).exists() {
+        write_grant(root, &g.key, &dat_core::mcp::Grant { job: g.job.clone(), role: g.role.clone(), tools: g.tools.clone(),
+            max_calls: g.max_calls, expires })?;
+    }
+    Ok(g)
+}
+
+/// Ends every grant bound to `op`: the gateway refuses its key from now on. A record whose grant
+/// file could not be deleted stays, so a later revoke retries; it is not counted.
+pub fn revoke_worker_op(root: &Path, op: &str) -> usize {
+    let mut n = 0;
+    for e in std::fs::read_dir(dir(root, "worker")).into_iter().flatten().flatten() {
+        if e.path().extension().is_none_or(|x| x != "json") {
+            continue; // in-flight .tmp writes
+        }
+        let Some(g) = std::fs::read(e.path()).ok().and_then(|b| serde_json::from_slice::<WorkerGrant>(&b).ok()) else { continue };
+        if g.op.as_deref() != Some(op) {
+            continue;
+        }
+        if remove_worker_grant(root, &e.path(), &g, &format!("op {op}")) {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Ends worker grant `id` whatever op it serves (or none): its grant file, then its record.
+/// Synchronous, for a `Drop`. Same rule as `revoke_worker_op`: a record whose grant file could
+/// not be deleted stays. False when nothing was removed.
+pub fn revoke_worker_grant(root: &Path, id: &str) -> bool {
+    let Ok(p) = worker_grant_path(root, id) else { return false };
+    let Some(g) = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice::<WorkerGrant>(&b).ok()) else { return false };
+    remove_worker_grant(root, &p, &g, &format!("grant {id}"))
+}
+
+/// The grant file of `g`, then its record at `record`; the record stays if the file won't go.
+fn remove_worker_grant(root: &Path, record: &Path, g: &WorkerGrant, what: &str) -> bool {
+    // A key `write_grant` refuses never had a grant file.
+    if dat_core::mcp::valid_key(&g.key) {
+        match std::fs::remove_file(grant_path(root, &g.key)) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                eprintln!("dat-mcp: revoking {what}: grant of {} not deleted: {err}", record.display());
+                return false;
+            }
+        }
+    }
+    std::fs::remove_file(record).is_ok()
 }
 
 pub fn sweep_expired_grants(root: &Path, now: u64) -> Result<usize> {
@@ -224,6 +468,23 @@ pub fn sweep_expired_grants(root: &Path, now: u64) -> Result<usize> {
         }
         let g: Option<dat_core::mcp::Grant> = std::fs::read(e.path()).ok().and_then(|b| serde_json::from_slice(&b).ok());
         if g.is_none_or(|g| g.expires <= now) {
+            match std::fs::remove_file(e.path()) {
+                Ok(()) => n += 1,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => eprintln!("dat-mcp: sweeping {}: {err}", e.path().display()),
+            }
+        }
+    }
+    for e in std::fs::read_dir(dir(root, "worker")).into_iter().flatten().flatten() {
+        if e.path().extension().is_none_or(|x| x != "json") {
+            continue; // in-flight .tmp writes
+        }
+        let g: Option<WorkerGrant> = std::fs::read(e.path()).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        let done = g.is_none_or(|g| match g.expires {
+            Some(x) => x <= now,
+            None => g.created + NEVER_STARTED <= now,
+        });
+        if done {
             match std::fs::remove_file(e.path()) {
                 Ok(()) => n += 1,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -374,9 +635,10 @@ pub async fn ensure_gateway(root: &Path, cfg: &GatewayConfig) -> Result<()> {
     if image.is_empty() {
         bail!("image dat/mcp missing (see `dat doctor`)");
     }
-    let label = String::from_utf8(docker(&["inspect", "-f", "{{index .Config.Labels \"dat.mcp.image\"}} {{.State.Running}}", GATEWAY])?.stdout)?;
-    let (have, running) = label.trim().split_once(' ').unwrap_or(("", "false"));
-    if !have.is_empty() && have != image {
+    let inspect = String::from_utf8(docker(&["inspect", "-f",
+        "{{index .Config.Labels \"dat.mcp.image\"}}|{{index .Config.Labels \"dat.mcp.layout\"}}|{{.State.Running}}", GATEWAY])?.stdout)?;
+    let (have, layout, running) = parse_inspect(&inspect);
+    if outdated(&have, &layout, &image) {
         if unexpired_grants(root, now) {
             if restart_pending(root).as_deref() != Some(image.as_str()) {
                 write_atomic(&pending_path(root), image.as_bytes())?;
@@ -394,7 +656,7 @@ pub async fn ensure_gateway(root: &Path, cfg: &GatewayConfig) -> Result<()> {
             bail!("starting dat-mcp: {}", String::from_utf8_lossy(&out.stderr));
         }
         let _ = std::fs::remove_file(pending_path(root));
-    } else if running != "true" {
+    } else if !running {
         docker_ok(&["start", GATEWAY])?;
     }
     ensure_connected()?;
@@ -692,10 +954,23 @@ mod tests {
         for want in ["--user 1000:1000", "--read-only", "--cap-drop ALL", "--security-opt no-new-privileges",
             "--memory 512m", "--cpus 1", "--network dat-mcp-out", "-p 127.0.0.1:8781:8781", "-v /r/data/mcp/etc:/etc/dat-mcp:ro",
             "-v /r/data/mcp/grants:/grants:ro", "-v /r/data/mcp/oauth:/oauth:rw", "-v /r/data/mcp/audit:/audit:rw",
-            "--label dat.mcp.image=sha256:abc", "--restart unless-stopped"] {
+            "--label dat.mcp.image=sha256:abc", "--restart unless-stopped", "-p 127.0.0.1:8782:8080",
+            "--label dat.mcp.layout=2"] {
             assert!(a.contains(want), "{want}");
         }
         assert!(!a.contains(" -e "), "no env: secrets live in etc/");
+        assert!(!a.contains("0.0.0.0:"), "loopback only");
+    }
+
+    #[test]
+    fn an_older_gateway_layout_is_outdated() {
+        assert_eq!(parse_inspect("sha256:a|2|true\n"), ("sha256:a".into(), "2".into(), true));
+        assert_eq!(parse_inspect("sha256:a||false"), ("sha256:a".into(), String::new(), false));
+        assert_eq!(parse_inspect(""), (String::new(), String::new(), false));
+        assert!(!outdated("", "", "sha256:a"), "no gateway yet: nothing to replace");
+        assert!(!outdated("sha256:a", "2", "sha256:a"));
+        assert!(outdated("sha256:a", "", "sha256:a"), "a gateway without the 8782 port");
+        assert!(outdated("sha256:old", "2", "sha256:a"));
     }
 
     #[test]
@@ -836,5 +1111,102 @@ mod tests {
         assert_eq!(restart_pending(d.path()), None);
         std::fs::write(d.path().join("data/mcp/restart_pending"), "sha256:n\n").unwrap();
         assert_eq!(restart_pending(d.path()).as_deref(), Some("sha256:n"));
+    }
+
+    fn grant_agent() -> crate::config::Agent {
+        let mut a = crate::config::test_agent("lead");
+        a.timeout_secs = 600;
+        a.mcp_max_calls = 7;
+        a
+    }
+
+    #[test]
+    fn a_worker_grant_is_recorded_first_and_lives_only_from_the_jobs_start() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let tools: BTreeMap<String, Vec<String>> = [("loki".to_string(), vec!["q".to_string()])].into();
+        let m = worker_grant(d.path(), &cfg(), "K-1-lead-ab", &grant_agent(), &tools).unwrap();
+        let id = m.grant.clone().unwrap();
+        assert!(valid_grant_id(&id) && m.endpoint.is_none() && m.servers == ["loki"]);
+        let rec = d.path().join(format!("data/mcp/worker/{id}.json"));
+        assert_eq!(std::fs::metadata(&rec).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(!grant_path(d.path(), &m.key).exists(), "no live grant while the job is queued");
+        let timeout = cfg().servers["loki"].timeout_secs;
+        let g = load_worker_grant(d.path(), &id).unwrap();
+        assert!(!format!("{g:?}").contains(&m.key), "Debug leaves out the key");
+        assert_eq!((g.expires, g.max_calls, g.deadlines["loki"]), (None, 7, timeout + 30));
+        bind_worker_grant(d.path(), &id, "op1").unwrap();
+        bind_worker_grant(d.path(), &id, "op1").unwrap();
+        assert!(bind_worker_grant(d.path(), &id, "op2").is_err(), "a grant serves one op");
+        let started = 1_000_000;
+        let g = activate_worker_grant(d.path(), &id, started).unwrap();
+        assert_eq!(g.expires, Some(started + 600 + 300), "expiry runs from the start, not the creation");
+        let file: dat_core::mcp::Grant = serde_json::from_slice(&std::fs::read(grant_path(d.path(), &m.key)).unwrap()).unwrap();
+        assert_eq!((file.job.as_str(), file.max_calls, file.expires), ("K-1-lead-ab", 7, started + 900));
+        // Again (a restart, a second call): the same expiry, and a lost grant file comes back.
+        std::fs::remove_file(grant_path(d.path(), &m.key)).unwrap();
+        assert_eq!(activate_worker_grant(d.path(), &id, started + 50).unwrap().expires, Some(started + 900));
+        assert!(grant_path(d.path(), &m.key).exists());
+        assert_eq!(revoke_worker_op(d.path(), "op1"), 1);
+        assert!(!grant_path(d.path(), &m.key).exists() && !rec.exists());
+        assert_eq!(revoke_worker_op(d.path(), "op1"), 0);
+    }
+
+    #[test]
+    fn a_revoke_that_cannot_delete_the_grant_file_keeps_the_record() {
+        use std::os::unix::fs::PermissionsExt;
+        if rustix::process::geteuid().is_root() {
+            eprintln!("skipped: root deletes from a 0500 directory");
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let tools: BTreeMap<String, Vec<String>> = [("loki".to_string(), vec!["q".to_string()])].into();
+        let m = worker_grant(d.path(), &cfg(), "j1", &grant_agent(), &tools).unwrap();
+        let id = m.grant.clone().unwrap();
+        bind_worker_grant(d.path(), &id, "op1").unwrap();
+        activate_worker_grant(d.path(), &id, crate::db::now() as u64).unwrap();
+        // An in-flight write of the same op is not a record.
+        let rec = d.path().join(format!("data/mcp/worker/{id}.json"));
+        std::fs::copy(&rec, rec.with_extension("tmp")).unwrap();
+        let grants = d.path().join("data/mcp/grants");
+        std::fs::set_permissions(&grants, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert_eq!(revoke_worker_op(d.path(), "op1"), 0);
+        assert!(rec.exists() && rec.with_extension("tmp").exists(), "the record stays so a later revoke retries");
+        std::fs::set_permissions(&grants, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(revoke_worker_op(d.path(), "op1"), 1);
+        assert!(!grant_path(d.path(), &m.key).exists() && !rec.exists());
+    }
+
+    #[test]
+    fn a_worker_grant_for_an_unknown_server_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let tools: BTreeMap<String, Vec<String>> = [("nope".to_string(), vec!["q".to_string()])].into();
+        assert!(worker_grant(d.path(), &cfg(), "j1", &grant_agent(), &tools).is_err());
+    }
+
+    #[test]
+    fn worker_grant_records_are_swept() {
+        let d = tempfile::tempdir().unwrap();
+        let tools: BTreeMap<String, Vec<String>> = [("loki".to_string(), vec!["q".to_string()])].into();
+        let live = worker_grant(d.path(), &cfg(), "j1", &grant_agent(), &tools).unwrap().grant.unwrap();
+        let ended = worker_grant(d.path(), &cfg(), "j2", &grant_agent(), &tools).unwrap().grant.unwrap();
+        let queued = worker_grant(d.path(), &cfg(), "j3", &grant_agent(), &tools).unwrap().grant.unwrap();
+        let now = crate::db::now() as u64;
+        activate_worker_grant(d.path(), &live, now).unwrap();
+        activate_worker_grant(d.path(), &ended, now - 2000).unwrap();
+        sweep_expired_grants(d.path(), now).unwrap();
+        assert!(load_worker_grant(d.path(), &live).is_ok() && load_worker_grant(d.path(), &queued).is_ok());
+        assert!(load_worker_grant(d.path(), &ended).is_err());
+        // Created over 7 days ago but started and unexpired: kept.
+        let old = worker_grant(d.path(), &cfg(), "j4", &grant_agent(), &tools).unwrap().grant.unwrap();
+        let mut g = load_worker_grant(d.path(), &old).unwrap();
+        g.created = now - 8 * 86400;
+        save_worker_grant(d.path(), &old, &g).unwrap();
+        activate_worker_grant(d.path(), &old, now).unwrap();
+        sweep_expired_grants(d.path(), now).unwrap();
+        assert!(load_worker_grant(d.path(), &old).is_ok(), "an old record that is live stays");
+        sweep_expired_grants(d.path(), now + 8 * 86400).unwrap();
+        assert!(load_worker_grant(d.path(), &queued).is_err(), "a job that never started for 7 days");
+        assert!(load_worker_grant(d.path(), "../x").is_err() && !valid_grant_id("g12"));
     }
 }

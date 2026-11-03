@@ -107,6 +107,19 @@ async fn agent_listener_enforces_grants() {
 }
 
 #[tokio::test]
+async fn agent_listener_takes_requests_up_to_the_forwarders_limit() {
+    let up = fake::start_bearer("tok-upstream-12345678").await;
+    let g = fake::Gateway::start(&up, json!({"job": "j1", "role": "log_checker", "tools": {"loki": ["query"]}, "max_calls": 2})).await;
+    let url = format!("{}/loki", g.agent);
+    // Over rmcp's own 4 MiB default, under the 16 MiB a worker's forwarder lets through.
+    let (s, v) = rpc(&url, Some(&g.key), "tools/list", json!({"pad": "z".repeat(5 << 20)})).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(names(&v), ["query"]);
+    let (s, _) = rpc(&url, Some(&g.key), "tools/list", json!({"pad": "z".repeat(dat_core::mcp::FWD_BODY_MAX)})).await;
+    assert_eq!(s, 413, "over the limit");
+}
+
+#[tokio::test]
 async fn tool_exposure_and_deny_args() {
     let up = fake::start_bearer("tok-upstream-12345678").await;
     let g = fake::Gateway::start(&up, json!({"job": "j3", "role": "r",

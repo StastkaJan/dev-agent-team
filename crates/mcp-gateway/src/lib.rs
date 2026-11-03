@@ -3,6 +3,7 @@
 pub mod agent_api;
 pub mod audit;
 pub mod cap;
+pub mod forward;
 pub mod grants;
 pub mod host_api;
 pub mod limits;

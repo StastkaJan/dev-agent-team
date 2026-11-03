@@ -8,6 +8,8 @@ pub mod client;
 pub mod daemon;
 pub mod files;
 pub mod images;
+pub mod mcp_fwd;
+pub mod mcp_relay;
 pub mod pipe;
 #[cfg(test)]
 pub(crate) mod testing;

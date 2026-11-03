@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 const DAT: &str = env!("CARGO_BIN_EXE_dat");
-const HELLO: &str = r#"{"op":"hello","version":2,"client":"test"}"#;
+const HELLO: &str = r#"{"op":"hello","version":3,"client":"test"}"#;
 
 /// A `PATH` whose `docker` (in `dir`) does nothing: the daemons these tests start must never
 /// touch the host's Docker.
@@ -73,7 +73,7 @@ fn rpc_starts_the_daemon_on_demand_and_reuses_it() {
     let _stop = StopDaemon(&root);
     let mut p = Pipe::open(&root, &path);
     let hello = p.ask(HELLO);
-    assert_eq!(hello["ok"]["version"], 2, "{hello}");
+    assert_eq!(hello["ok"]["version"], 3, "{hello}");
     assert_eq!(p.ask(r#"{"ping":7}"#), serde_json::json!({"pong": 7}));
     p.close();
     let pid = std::fs::read_to_string(root.join("data/worker/daemon.pid")).unwrap();
@@ -83,7 +83,7 @@ fn rpc_starts_the_daemon_on_demand_and_reuses_it() {
     assert_eq!(mode(&root.join("data/worker")), 0o700);
     // The daemon outlived the pipe (an SSH drop kills only the pipe); the next pipe reaches it.
     let mut p = Pipe::open(&root, &path);
-    assert_eq!(p.ask(HELLO)["ok"]["version"], 2);
+    assert_eq!(p.ask(HELLO)["ok"]["version"], 3);
     p.close();
     assert_eq!(std::fs::read_to_string(root.join("data/worker/daemon.pid")).unwrap(), pid);
 }
@@ -115,7 +115,7 @@ fn root_is_a_global_flag() {
     writeln!(stdin, "{HELLO}").unwrap();
     let mut reply = String::new();
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut reply).unwrap();
-    assert!(reply.contains(r#""version":2"#), "{reply}");
+    assert!(reply.contains(r#""version":3"#), "{reply}");
     drop(stdin);
     assert!(child.wait().unwrap().success());
     assert!(root.join("data/worker/daemon.pid").exists());
@@ -346,15 +346,16 @@ fn building_docker(bin: &Path) -> String {
     format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default())
 }
 
-/// This checkout's image contexts in laptop root `l`, and a stand-in dat-proxy binary.
+/// This checkout's image contexts in laptop root `l`, and stand-in dat-proxy and dat-mcp binaries.
 fn laptop_images(l: &Path) {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../images");
-    for f in ["box/Dockerfile", "egress/Dockerfile", "agent-base/Dockerfile", "agent-base/dat-box", "agent-playwright/Dockerfile", "proxy/prebuilt.Dockerfile"] {
+    for f in ["box/Dockerfile", "egress/Dockerfile", "agent-base/Dockerfile", "agent-base/dat-box", "agent-playwright/Dockerfile", "proxy/prebuilt.Dockerfile", "mcp/prebuilt.Dockerfile"] {
         let to = l.join("images").join(f);
         std::fs::create_dir_all(to.parent().unwrap()).unwrap();
         std::fs::copy(src.join(f), &to).unwrap();
     }
     std::fs::write(l.join("images/proxy/dat-proxy"), b"proxy").unwrap();
+    std::fs::write(l.join("images/mcp/dat-mcp"), b"mcp").unwrap();
 }
 
 #[test]
@@ -394,7 +395,7 @@ fn setup_builds_images_before_it_restarts_the_daemon() {
     std::fs::remove_file(bin.join("fail")).unwrap();
     let restarted = setup(&["--restart"]);
     let stop = at(&restarted, &stopped).unwrap_or_else(|| panic!("{restarted:?}"));
-    for image in ["dat/box", "dat/egress", "dat/proxy", "dat/agent-base", "dat/agent-playwright"] {
+    for image in ["dat/box", "dat/egress", "dat/proxy", "dat/mcp", "dat/agent-base", "dat/agent-playwright"] {
         let step = format!("image {image}");
         let built = at(&restarted, &|v| v["step"] == step.as_str() && v["detail"] == "built").unwrap_or_else(|| panic!("{restarted:?}"));
         assert!(built < stop, "images first: {restarted:?}");
@@ -427,20 +428,21 @@ fn setup_in_check_mode_reports_stale_images_and_builds_none() {
     let w = tmp.path().join("worker");
     let _stop = StopDaemon(&w);
     let l = loopback(tmp.path(), &w);
-    // This checkout's image contexts, and a stand-in dat-proxy binary.
+    // This checkout's image contexts, and stand-in dat-proxy and dat-mcp binaries.
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../images");
-    for f in ["box/Dockerfile", "egress/Dockerfile", "agent-base/Dockerfile", "agent-base/dat-box", "proxy/prebuilt.Dockerfile"] {
+    for f in ["box/Dockerfile", "egress/Dockerfile", "agent-base/Dockerfile", "agent-base/dat-box", "proxy/prebuilt.Dockerfile", "mcp/prebuilt.Dockerfile"] {
         let to = l.join("images").join(f);
         std::fs::create_dir_all(to.parent().unwrap()).unwrap();
         std::fs::copy(src.join(f), &to).unwrap();
     }
     std::fs::write(l.join("images/proxy/dat-proxy"), b"proxy").unwrap();
+    std::fs::write(l.join("images/mcp/dat-mcp"), b"mcp").unwrap();
     let out = dat(&l, &path).env_remove("DAT_PROFILE").args(["worker", "setup", "--json", "--images", "check", "loop"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let lines: Vec<serde_json::Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(lines.iter().rev().find(|v| v["step"] == "Docker").unwrap()["state"], "ok", "{text}");
-    for image in ["dat/box", "dat/egress", "dat/proxy", "dat/agent-base"] {
+    for image in ["dat/box", "dat/egress", "dat/proxy", "dat/mcp", "dat/agent-base"] {
         let step = format!("image {image}");
         let rows: Vec<_> = lines.iter().filter(|v| v["step"] == step.as_str()).collect();
         assert_eq!(rows.len(), 1, "one row, no build: {text}");
@@ -525,7 +527,7 @@ fn images_not_built_from_this_laptop_are_stale_and_the_worker_unavailable() {
     laptop_images(&l);
     let out = dat(&l, &path).env_remove("DAT_PROFILE").args(["worker", "status", "--json"]).output().unwrap();
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v[0]["stale_images"], serde_json::json!(["dat/box", "dat/egress", "dat/proxy", "dat/agent-base", "dat/agent-playwright"]), "{v}");
+    assert_eq!(v[0]["stale_images"], serde_json::json!(["dat/box", "dat/egress", "dat/proxy", "dat/mcp", "dat/agent-base", "dat/agent-playwright"]), "{v}");
     let human = dat(&l, &path).env_remove("DAT_PROFILE").args(["worker", "status", "loop"]).output().unwrap();
     assert!(String::from_utf8_lossy(&human.stdout).contains("stale images: dat/box, dat/egress"), "{}", String::from_utf8_lossy(&human.stdout));
     let check = dat(&l, &path).env_remove("DAT_PROFILE").args(["worker", "check", "--json", "loop"]).output().unwrap();

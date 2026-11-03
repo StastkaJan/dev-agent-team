@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-const PROXY: &str = "dat/proxy";
+/// Setup's images built from this laptop's binaries: judged only on this laptop's arch.
+pub const PREBUILT: &[&str] = &["dat/proxy", "dat/mcp"];
 
 /// What this laptop makes of a worker's images.
 #[derive(Debug, Clone, PartialEq)]
@@ -27,28 +28,31 @@ pub enum Verdict {
     Unknown(String),
 }
 
-fn proxy_record(root: &Path, name: &str) -> PathBuf {
-    root.join("data/workers").join(name).join("dat-proxy.digest")
+fn prebuilt_record(root: &Path, name: &str, image: &str) -> PathBuf {
+    root.join("data/workers").join(name).join(format!("{}.digest", image.replace('/', "-")))
 }
 
-/// The dat/proxy context digest setup and serve both judge worker `name` by: the root's
-/// `images/proxy/dat-proxy` when there is one, else the digest setup last built that worker's
-/// from (it may run another dat binary than serve does), else the dat-proxy beside this dat.
-pub fn proxy_digest(root: &Path, name: &str) -> Option<String> {
-    let ctx = |bin: &Path| super::setup::context_for(root, PROXY, bin).ok().map(|c| c.digest);
-    let own = root.join("images/proxy/dat-proxy");
+/// The context digest setup and serve judge worker `name`'s prebuilt `image` by: the root's
+/// own binary when there is one, else the digest setup last built that worker's from (it may
+/// run another dat binary than serve does), else the binary beside this dat.
+pub fn prebuilt_digest(root: &Path, name: &str, image: &str) -> Option<String> {
+    let ctx = |bin: &Path| super::setup::context_for(root, image, bin).ok().map(|c| c.digest);
+    let own = match image {
+        "dat/mcp" => root.join("images/mcp/dat-mcp"),
+        _ => root.join("images/proxy/dat-proxy"),
+    };
     if own.is_file() {
         return ctx(&own);
     }
-    let kept = std::fs::read_to_string(proxy_record(root, name)).ok().map(|s| s.trim().to_string())
+    let kept = std::fs::read_to_string(prebuilt_record(root, name, image)).ok().map(|s| s.trim().to_string())
         .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()));
-    kept.or_else(|| ctx(&super::setup::proxy_binary(root).ok()?))
+    kept.or_else(|| ctx(&super::setup::prebuilt_binary(root, image).ok()?))
 }
 
-/// Setup built (or found up to date) worker `name`'s dat/proxy from context `digest`: serve
-/// judges that worker by it.
-pub fn record_proxy_digest(root: &Path, name: &str, digest: &str) {
-    let path = proxy_record(root, name);
+/// Setup built (or found up to date) worker `name`'s prebuilt `image` from context `digest`:
+/// serve judges that worker by it.
+pub fn record_prebuilt_digest(root: &Path, name: &str, image: &str, digest: &str) {
+    let path = prebuilt_record(root, name, image);
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&path, digest));
     }
@@ -59,21 +63,21 @@ pub fn record_proxy_digest(root: &Path, name: &str, digest: &str) {
 pub fn expected(root: &Path, name: &str) -> BTreeMap<String, String> {
     SETUP_IMAGES.iter().filter_map(|image| {
         let digest = match *image {
-            PROXY => proxy_digest(root, name)?,
+            i if PREBUILT.contains(&i) => prebuilt_digest(root, name, i)?,
             _ => super::setup::context_for(root, image, Path::new("")).ok()?.digest,
         };
         Some((image.to_string(), digest))
     }).collect()
 }
 
-/// The verdict on a worker's status answer, over setup's whole list. dat/proxy is judged only
-/// on this laptop's arch: setup builds it from this laptop's binary.
+/// The verdict on a worker's status answer, over setup's whole list. The prebuilt images are
+/// judged only on this laptop's arch: setup builds them from this laptop's binaries.
 pub fn verdict(expected: &BTreeMap<String, String>, cap: &Capacity) -> Verdict {
     if cap.docker.is_none() {
         return Verdict::Unknown("its Docker isn't answering".into());
     }
     let judged: Vec<(&str, &String)> = SETUP_IMAGES.iter()
-        .filter(|i| **i != PROXY || cap.arch == std::env::consts::ARCH)
+        .filter(|i| !PREBUILT.contains(i) || cap.arch == std::env::consts::ARCH)
         .filter_map(|i| Some((*i, expected.get(*i)?))).collect();
     for (image, _) in &judged {
         let row = cap.checks.iter().find(|c| c.name.strip_prefix("Image ") == Some(image));
@@ -90,14 +94,25 @@ pub fn verdict(expected: &BTreeMap<String, String>, cap: &Capacity) -> Verdict {
 }
 
 /// The images a run needs on a worker: dat/agent-base (workflow packages' roles run in it),
-/// its agents' images (config/agents.yaml), dat/proxy, and dat/box and dat/egress for a
-/// repository with `stack:` (with no repository given, for any repository of the profile).
+/// its agents' images (config/agents.yaml), dat/proxy, dat/box and dat/egress for a
+/// repository with `stack:`, and dat/mcp when a role or the repository has `mcp:` entries
+/// (live MCP calls; prefetch runs on the laptop). With no repository given, any repository
+/// of the profile counts.
 pub fn needed(root: &Path, p: &Profile, repo: Option<&str>) -> BTreeSet<String> {
-    let mut out: BTreeSet<String> = crate::config::load_agents(root)
-        .map(|a| a.into_values().map(|a| a.image).collect())
-        .unwrap_or_else(|_| ["dat/agent-base".to_string()].into());
+    let agents = crate::config::load_agents(root).ok();
+    let mut out: BTreeSet<String> = agents.as_ref()
+        .map(|a| a.values().map(|a| a.image.clone()).collect())
+        .unwrap_or_else(|| ["dat/agent-base".to_string()].into());
     out.insert("dat/agent-base".into());
-    out.insert(PROXY.into());
+    out.insert("dat/proxy".into());
+    let live = agents.as_ref().is_some_and(|a| a.values().any(|a| !a.mcp.is_empty()))
+        || match repo {
+            Some(r) => p.repos.get(r).is_some_and(|r| !r.mcp.is_empty()),
+            None => p.repos.values().any(|r| !r.mcp.is_empty()),
+        };
+    if live {
+        out.insert("dat/mcp".into());
+    }
     let stack = match repo {
         Some(r) => p.repos.get(r).is_some_and(|r| r.stack.is_some()),
         None => p.repos.values().any(|r| r.stack.is_some()),
@@ -114,9 +129,13 @@ pub fn only(stale: &[String], needed: &BTreeSet<String>) -> Vec<String> {
 }
 
 /// Why worker `name` takes no run: the `HostUnavailable` reason, the hosts list's title.
-/// dat/proxy names its cause: it is built from this laptop's dat-proxy binary.
+/// dat/proxy and dat/mcp name their cause: they are built from this laptop's binaries.
 pub fn why(name: &str, stale: &[String]) -> String {
-    let list: Vec<String> = stale.iter().map(|i| if i == PROXY { format!("{PROXY}: this laptop's dat-proxy changed") } else { i.clone() }).collect();
+    let list: Vec<String> = stale.iter().map(|i| match i.as_str() {
+        "dat/proxy" => "dat/proxy: this laptop's dat-proxy changed".to_string(),
+        "dat/mcp" => "dat/mcp: this laptop's dat-mcp changed".to_string(),
+        _ => i.clone(),
+    }).collect();
     format!("images out of date on {name} ({}) — run `dat worker setup {name}`", list.join(", "))
 }
 
@@ -262,28 +281,63 @@ mod tests {
     }
 
     #[test]
+    fn dat_mcp_is_needed_only_where_live_calls_can_happen() {
+        let tmp = tempfile::tempdir().unwrap();
+        crate::profile::test_bundle(tmp.path(), "{}\n", "a: {vcs: local, source: /x, base: master}\nb: {vcs: local, source: /x, base: master, mcp: ['loki:*']}\n");
+        std::fs::create_dir_all(tmp.path().join("config")).unwrap();
+        std::fs::write(tmp.path().join("config/agents.yaml"), "agents:\n  lead: {model: sonnet, prefetch: snap}\n").unwrap();
+        let p = crate::profile::load(tmp.path(), "t").unwrap();
+        assert!(!needed(tmp.path(), &p, Some("a")).contains("dat/mcp"), "prefetch runs on the laptop");
+        assert!(needed(tmp.path(), &p, Some("b")).contains("dat/mcp"));
+        assert!(needed(tmp.path(), &p, None).contains("dat/mcp"), "before the repo is known: any repository's");
+        std::fs::write(tmp.path().join("config/agents.yaml"), "agents:\n  lead: {model: sonnet, mcp: ['loki:q']}\n").unwrap();
+        assert!(needed(tmp.path(), &p, Some("a")).contains("dat/mcp"));
+    }
+
+    #[test]
+    fn dat_mcp_is_judged_like_dat_proxy() {
+        let tmp = tempfile::tempdir().unwrap();
+        crate::worker::testing::laptop_with_images(tmp.path());
+        let want = expected(tmp.path(), "w");
+        assert!(want.contains_key("dat/mcp"), "{want:?}");
+        let mut cap = Capacity { docker: Some("28.0".into()), arch: "riscv64".into(), ..Default::default() };
+        cap.images = want.iter().filter(|(i, _)| *i != "dat/mcp" && *i != "dat/proxy").map(|(i, d)| (i.clone(), d.clone())).collect();
+        assert_eq!(verdict(&want, &cap), Verdict::Fresh, "another arch: neither prebuilt image is judged");
+        cap.arch = std::env::consts::ARCH.into();
+        let Verdict::Stale(s) = verdict(&want, &cap) else { panic!() };
+        assert!(s.contains(&"dat/mcp".to_string()));
+    }
+
+    #[test]
     fn the_reason_names_the_images_and_the_fix() {
         assert_eq!(why("tower", &["dat/agent-base".into()]), "images out of date on tower (dat/agent-base) — run `dat worker setup tower`");
         assert_eq!(why("t", &["dat/box".into(), "dat/proxy".into()]),
             "images out of date on t (dat/box, dat/proxy: this laptop's dat-proxy changed) — run `dat worker setup t`");
+        assert_eq!(why("t", &["dat/mcp".into()]), "images out of date on t (dat/mcp: this laptop's dat-mcp changed) — run `dat worker setup t`");
     }
 
     #[test]
     fn setup_and_serve_judge_dat_proxy_by_the_same_digest() {
         let tmp = tempfile::tempdir().unwrap();
         laptop_with_images(tmp.path());
-        let own = proxy_digest(tmp.path(), "tower").unwrap();
+        let own = prebuilt_digest(tmp.path(), "tower", "dat/proxy").unwrap();
         let bin = tmp.path().join("images/proxy/dat-proxy");
-        assert_eq!(own, super::super::setup::context_for(tmp.path(), PROXY, &bin).unwrap().digest);
-        record_proxy_digest(tmp.path(), "tower", "0123456789abcdef");
-        assert_eq!(proxy_digest(tmp.path(), "tower"), Some(own), "the root's own dat-proxy comes first");
+        assert_eq!(own, super::super::setup::context_for(tmp.path(), "dat/proxy", &bin).unwrap().digest);
+        record_prebuilt_digest(tmp.path(), "tower", "dat/proxy", "0123456789abcdef");
+        assert_eq!(prebuilt_digest(tmp.path(), "tower", "dat/proxy"), Some(own), "the root's own dat-proxy comes first");
         std::fs::remove_file(&bin).unwrap();
-        assert_eq!(proxy_digest(tmp.path(), "tower").as_deref(), Some("0123456789abcdef"), "then what setup built that worker's from");
+        assert_eq!(prebuilt_digest(tmp.path(), "tower", "dat/proxy").as_deref(), Some("0123456789abcdef"), "then what setup built that worker's from");
         // Each worker keeps its own: another setup (another dat binary) doesn't overwrite it.
-        record_proxy_digest(tmp.path(), "desk", "fedcba9876543210");
-        assert_eq!(proxy_digest(tmp.path(), "tower").as_deref(), Some("0123456789abcdef"));
-        assert_eq!(proxy_digest(tmp.path(), "desk").as_deref(), Some("fedcba9876543210"));
+        record_prebuilt_digest(tmp.path(), "desk", "dat/proxy", "fedcba9876543210");
+        assert_eq!(prebuilt_digest(tmp.path(), "tower", "dat/proxy").as_deref(), Some("0123456789abcdef"));
+        assert_eq!(prebuilt_digest(tmp.path(), "desk", "dat/proxy").as_deref(), Some("fedcba9876543210"));
         assert!(tmp.path().join("data/workers/tower/dat-proxy.digest").is_file());
+        // dat/mcp keeps its own record beside it.
+        std::fs::remove_file(tmp.path().join("images/mcp/dat-mcp")).unwrap();
+        record_prebuilt_digest(tmp.path(), "tower", "dat/mcp", "00112233445566ff");
+        assert_eq!(prebuilt_digest(tmp.path(), "tower", "dat/mcp").as_deref(), Some("00112233445566ff"));
+        assert_eq!(prebuilt_digest(tmp.path(), "tower", "dat/proxy").as_deref(), Some("0123456789abcdef"));
+        assert!(tmp.path().join("data/workers/tower/dat-mcp.digest").is_file());
     }
 
     #[test]

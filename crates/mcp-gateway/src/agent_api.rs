@@ -240,7 +240,9 @@ pub fn router(state: Arc<State>) -> axum::Router {
         StreamableHttpService::new(move || Ok(Handler { state: state.clone(), server: server.clone() }),
             Arc::new(LocalSessionManager::default()),
             StreamableHttpServerConfig::default().with_legacy_session_mode(false).with_json_response(true)
-                .with_allowed_hosts(["dat-mcp", "127.0.0.1", "localhost"]))
+                .with_allowed_hosts(["dat-mcp", "127.0.0.1", "localhost"])
+                // A worker's forwarder lets requests through up to this (run host spec §6.2).
+                .with_max_request_body_bytes(dat_core::mcp::FWD_BODY_MAX))
     };
     axum::Router::new().route("/{server}", axum::routing::any(
         move |axum::extract::Path(server): axum::extract::Path<String>, req: axum::extract::Request| {
