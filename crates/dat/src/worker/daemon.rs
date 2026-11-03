@@ -175,7 +175,7 @@ pub struct Daemon {
     /// in-process tests: they must not touch the host's real containers.
     host_docker: Option<String>,
     /// Live MCP calls' routes (`mcp_fwd`): bearer key → its job's laptop connection.
-    pub(crate) mcp: super::mcp_fwd::Routes,
+    pub(crate) mcp: Arc<super::mcp_fwd::Routes>,
     /// The forwarder socket's accept task.
     mcp_listener: Mutex<Option<AbortHandle>>,
 }
@@ -733,10 +733,14 @@ impl Daemon {
             Ok(true) => {}
         }
         let (notify, _) = watch::channel(0u64);
+        // An MCP job's laptop connection is tracked from here, before anything it awaits: a
+        // reconnect's Follow during the wait is what its route starts with (spec §6.2).
+        let follower = (op == "agent_job" && !args["worker_mcp"].is_null()).then(|| self.mcp.follow(&id, me));
         let mut live = self.live.lock().unwrap();
         let (this, owner, task_id) = (self.clone(), me.clone(), id.clone());
         let task = tokio::spawn(async move {
-            let run = CatchPanic(Box::pin(this.clone().run_op(task_id.clone(), op, args, owner)));
+            let _follower = follower;
+            let run =CatchPanic(Box::pin(this.clone().run_op(task_id.clone(), op, args, owner)));
             let result: OpResult = match run.await {
                 Ok(r) => r.map_err(|e| format!("{e:#}")),
                 // Without the payload: it could quote anything, the job's token among it.
@@ -1778,6 +1782,47 @@ mod tests {
         assert_eq!(calls[0].op, "m4", "the route's op is the op id the laptop follows");
         let replies = &res.unwrap()["output"]["mcp_replies"];
         assert_eq!((replies[0]["result"]["ok"].clone(), replies[1]["result"]["ok"].clone()), (json!(true), json!(true)));
+    }
+
+    #[tokio::test]
+    async fn a_laptop_that_reconnects_before_the_route_exists_gets_the_jobs_calls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let sock = crate::worker::mcp_fwd::socket_path(tmp.path());
+        // Another job's forwarder start holds the lock: this job waits before adding its route.
+        let (held_tx, held) = tokio::sync::oneshot::channel();
+        let (release_tx, release) = tokio::sync::oneshot::channel::<()>();
+        let daemon = d.daemon.clone();
+        let holder = tokio::spawn(async move {
+            let g = daemon.mcp.forwarder.lock().await;
+            held_tx.send(()).unwrap();
+            let _ = release.await;
+            drop(g);
+        });
+        held.await.unwrap();
+        let mut c = Client::hello(&socket_path(tmp.path())).await;
+        c.send(&start("m5", "agent_job", mcp_job(&sock, json!([{"server": "loki", "body": {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}}])))).await;
+        assert!(matches!(c.recv().await, Some(Msg::Started { .. })));
+        drop(c); // the session that started it is gone before its route exists
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut c2 = Client::hello(&socket_path(tmp.path())).await;
+        c2.send(&Msg::Follow { id: "m5".into(), from_seq: 0 }).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        release_tx.send(()).unwrap();
+        holder.await.unwrap();
+        let mut calls = vec![];
+        let res = loop {
+            match c2.recv().await.expect("the daemon hung up") {
+                Msg::McpCall(call) => {
+                    c2.send(&Msg::McpReply(ok_reply(&call).unwrap())).await;
+                    calls.push(call);
+                }
+                Msg::Result { ok, err, .. } => break ok.ok_or(err.unwrap_or_default()),
+                _ => {}
+            }
+        };
+        assert_eq!(calls.len(), 1, "the call came to the laptop's new connection");
+        assert_eq!(res.unwrap()["output"]["mcp_replies"][0]["result"]["ok"], true);
     }
 
     #[tokio::test]

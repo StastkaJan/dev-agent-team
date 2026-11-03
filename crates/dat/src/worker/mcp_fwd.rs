@@ -122,8 +122,18 @@ struct Pending {
     tx: oneshot::Sender<McpReply>,
 }
 
+/// An MCP op's laptop connection, from its Start until it ends, whether or not its route
+/// exists yet: a reconnect while the job waits (for its worktree's turn, the forwarder) is
+/// what its route starts with.
+struct Follower {
+    client: String,
+    session: Option<(u64, mpsc::Sender<Msg>)>,
+}
+
 #[derive(Default)]
 pub struct Routes {
+    /// Op id → its laptop connection. Taken before `by_key`, never after.
+    followers: Mutex<HashMap<String, Follower>>,
     by_key: Mutex<HashMap<String, Arc<Route>>>,
     /// Request id → the waiting call. A session's end drops its entries: their calls hear at once.
     pending: Mutex<HashMap<String, Pending>>,
@@ -144,6 +154,18 @@ impl Drop for RouteGuard<'_> {
     }
 }
 
+/// Forgets its op's laptop connection when the op ends, however it ends.
+pub struct FollowerGuard {
+    routes: Arc<Routes>,
+    op: String,
+}
+
+impl Drop for FollowerGuard {
+    fn drop(&mut self) {
+        self.routes.followers.lock().unwrap().remove(&self.op);
+    }
+}
+
 fn reply(request: &[u8], code: i64, text: &str) -> FwdReply {
     FwdReply { status: 200, headers: vec![("content-type".into(), "application/json".into())], body: B64.encode(m::rpc_error(request, code, text)) }
 }
@@ -160,11 +182,25 @@ fn with_request_id(answer: String, request: &[u8]) -> String {
 }
 
 impl Routes {
+    /// MCP op `op` was started by `owner`: until the guard goes, a Follow or a session's end
+    /// counts for it even before its route exists. Called as the op's Start is handled.
+    pub fn follow(self: &Arc<Self>, op: &str, owner: &Session) -> FollowerGuard {
+        self.followers.lock().unwrap().insert(op.into(), Follower { client: owner.client.clone(), session: Some((owner.id, owner.tx.clone())) });
+        FollowerGuard { routes: self.clone(), op: op.into() }
+    }
+
+    /// Routes `key` to op `op`, over its laptop's latest connection (`follow`), else `owner`'s.
     pub fn add<'a>(&'a self, key: &str, op: &str, job: &str, servers: &[String], owner: &Session) -> Result<RouteGuard<'a>> {
+        // Held while the route goes in: a Follow or a session's end is seen before or after, whole.
+        let followers = self.followers.lock().unwrap();
+        let (client, session) = match followers.get(op) {
+            Some(f) => (f.client.clone(), f.session.clone()),
+            None => (owner.client.clone(), Some((owner.id, owner.tx.clone()))),
+        };
         let mut by_key = self.by_key.lock().unwrap();
         ensure!(!by_key.contains_key(key), "job {job}: its MCP key is routed already");
-        by_key.insert(key.into(), Arc::new(Route { op: op.into(), client: owner.client.clone(), servers: servers.to_vec(),
-            session: Mutex::new(Some((owner.id, owner.tx.clone()))), slots: Arc::new(Semaphore::new(IN_FLIGHT)) }));
+        by_key.insert(key.into(), Arc::new(Route { op: op.into(), client, servers: servers.to_vec(),
+            session: Mutex::new(session), slots: Arc::new(Semaphore::new(IN_FLIGHT)) }));
         Ok(RouteGuard { routes: self, key: key.into() })
     }
 
@@ -174,12 +210,20 @@ impl Routes {
 
     /// `s` follows op `op`: its routes answer over `s` from now on, if `s` is their own laptop.
     pub fn rebind(&self, op: &str, s: &Session) {
+        let mut followers = self.followers.lock().unwrap();
+        if let Some(f) = followers.get_mut(op).filter(|f| f.client == s.client) {
+            f.session = Some((s.id, s.tx.clone()));
+        }
         for r in self.by_key.lock().unwrap().values().filter(|r| r.op == op && r.client == s.client) {
             *r.session.lock().unwrap() = Some((s.id, s.tx.clone()));
         }
     }
 
     pub fn session_ended(&self, sid: u64) {
+        let mut followers = self.followers.lock().unwrap();
+        for f in followers.values_mut().filter(|f| f.session.as_ref().is_some_and(|(id, _)| *id == sid)) {
+            f.session = None;
+        }
         for r in self.by_key.lock().unwrap().values() {
             let mut s = r.session.lock().unwrap();
             if s.as_ref().is_some_and(|(id, _)| *id == sid) {
