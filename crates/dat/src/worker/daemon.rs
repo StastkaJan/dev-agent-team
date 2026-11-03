@@ -1045,9 +1045,10 @@ impl Daemon {
                 let p: ProbeArgs = serde_json::from_value(a).map_err(|_| anyhow!("bad mcp_probe args"))?;
                 super::mcp_fwd::check_worker_mcp(&p.mcp)?;
                 ensure!(p.mcp.servers.contains(&p.server), "mcp_probe: {} isn't one of its servers", p.server);
-                let endpoint = self.ensure_forwarder().await?;
+                let (endpoint, one) = self.ensure_forwarder().await?;
                 let secrets = [p.mcp.key.clone()];
                 let _route = self.mcp.add(&p.mcp.key, &id, "probe", &p.mcp.servers, &owner)?;
+                drop(one);
                 let n = match self.host_docker.clone() {
                     Some(docker) => super::mcp_fwd::probe_container(&docker, &endpoint, &p.server, &p.mcp.key).await,
                     None => super::mcp_fwd::probe_in_process(&self.root, &p.mcp.key, &p.server).await,
@@ -1269,8 +1270,9 @@ impl Daemon {
         // is keyed by this op's id, the one the laptop follows (and rebinds by).
         let _route = match spec.worker_mcp.take() {
             Some(m) => {
-                let endpoint = self.ensure_forwarder().await?;
+                let (endpoint, one) = self.ensure_forwarder().await?;
                 let guard = self.mcp.add(&m.key, id, &spec.id, &m.servers, owner)?;
+                drop(one);
                 secrets.push(m.key.clone());
                 spec.mcp = Some(crate::runner::McpJob { key: m.key, servers: m.servers, endpoint: Some(endpoint), grant: None });
                 Some(guard)
@@ -1300,15 +1302,18 @@ impl Daemon {
 
     /// The forwarder's endpoint, its container ensured first (spec §6.2): re-checked at each MCP
     /// job's start, since placement is only advisory. Without a host docker (in-process tests)
-    /// nothing runs, and the agent is the test's own client of the socket.
-    async fn ensure_forwarder(&self) -> Result<String> {
+    /// nothing runs, and the agent is the test's own client of the socket. The caller holds the
+    /// returned lock until its route is added: another job's start must count that route as
+    /// live, or it could replace the forwarder under it.
+    async fn ensure_forwarder(&self) -> Result<(String, tokio::sync::MutexGuard<'_, ()>)> {
+        let one = self.mcp.forwarder.lock().await;
         let Some(docker) = self.host_docker.clone() else {
-            return Ok(format!("http://{}:8080", super::mcp_fwd::forwarder_name(&self.root)?));
+            return Ok((format!("http://{}:8080", super::mcp_fwd::forwarder_name(&self.root)?), one));
         };
-        let _one = self.mcp.forwarder.lock().await;
         let (root, live) = (self.root.clone(), self.mcp.live());
-        tokio::task::spawn_blocking(move || super::mcp_fwd::ensure_forwarder(&docker, &root, live)).await?
-            .map_err(|e| anyhow!("the MCP forwarder: {e:#}"))
+        let endpoint = tokio::task::spawn_blocking(move || super::mcp_fwd::ensure_forwarder(&docker, &root, live)).await?
+            .map_err(|e| anyhow!("the MCP forwarder: {e:#}"))?;
+        Ok((endpoint, one))
     }
 
     /// The laptop names the `/refs` it synced; this worker mounts its own copies of those that

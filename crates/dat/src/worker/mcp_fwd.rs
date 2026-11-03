@@ -127,7 +127,8 @@ pub struct Routes {
     by_key: Mutex<HashMap<String, Arc<Route>>>,
     /// Request id → the waiting call. A session's end drops its entries: their calls hear at once.
     pending: Mutex<HashMap<String, Pending>>,
-    /// One `ensure_forwarder` at a time: two MCP jobs starting together don't race `docker run`.
+    /// One `ensure_forwarder` at a time, held until its route is added: two MCP jobs starting
+    /// together don't race `docker run`, and neither replaces the forwarder under the other.
     pub forwarder: tokio::sync::Mutex<()>,
 }
 
