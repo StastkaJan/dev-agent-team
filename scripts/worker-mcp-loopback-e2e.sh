@@ -28,7 +28,7 @@ unset DAT_ROOT
 export CARGO_HOME=${CARGO_HOME:-/tmp/dat-cargo-home} DAT_PROFILE=e2e
 DAT=$ROOT/target/debug/dat
 # Set as they are made; the trap below copes with any of them still empty.
-L='' W='' SRC='' SERVE='' KEY='' GATEWAY=''
+L='' W='' SRC='' SERVE='' KEY='' GATEWAY='' IMAGE='' PREV_IMAGE=''
 
 sql() { python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); [print(*r, sep="\t") for r in c.execute(sys.argv[2], sys.argv[3:])]; c.commit()' "$L/data/state.db" "$@"; }
 die() { echo "FAIL: $*" >&2; exit 1; }
@@ -58,6 +58,17 @@ leftovers() {
   [ -s "$W/data/root-id" ] && docker ps -aq --filter "name=^dat-mcp-fwd-$(cat "$W/data/root-id")\$"
   [ "$GATEWAY" = ours ] && docker ps -aq --filter 'name=^dat-mcp$'
   true
+}
+
+# `dat/mcp` is a shared tag (the live install's gateway is recreated from it): once this run has
+# built it, the tag goes back to the image it named before, or is removed if there was none.
+restore_image() {
+  [ "$IMAGE" = built ] || return 0
+  if [ -n "$PREV_IMAGE" ]; then
+    docker tag "$PREV_IMAGE" dat/mcp && echo "cleanup: dat/mcp tagged back to $PREV_IMAGE"
+  else
+    docker rmi dat/mcp >/dev/null && echo "cleanup: removed this run's dat/mcp tag (there was none before)"
+  fi
 }
 
 # The copied token values, one per line, for `grep -f` (never on a command line).
@@ -101,12 +112,17 @@ cleanup() {
   if [ "${KEEP:-}" = 1 ]; then
     echo "kept: laptop root $L, worker root $W, run $KEY"
     [ "$GATEWAY" = ours ] && echo "kept: the gateway dat-mcp serves $L; \`docker rm -f dat-mcp\` before the next run"
+    if [ "$IMAGE" = built ]; then
+      if [ -n "$PREV_IMAGE" ]; then echo "kept: dat/mcp is this run's build; it named $PREV_IMAGE before: \`docker tag $PREV_IMAGE dat/mcp\`"
+      else echo "kept: dat/mcp is this run's build; there was none before: \`docker rmi dat/mcp\`"; fi
+    fi
     return
   fi
   if [ "$rc" != 0 ] && [ -n "$W" ]; then keep_logs; fi
   # The Loki fixture stays up for the next run.
   leftovers | sort -u | xargs -r docker rm -f >/dev/null 2>&1
   local left; left=$(leftovers | sort -u | tr '\n' ' ')
+  restore_image || { echo "cleanup: could not restore the dat/mcp tag (was ${PREV_IMAGE:-none})" >&2; rc=1; }
   [ -n "$L" ] && rm -rf "$L"
   [ -n "$W" ] && rm -rf "$W"
   if [ -n "$left" ]; then echo "cleanup: containers of this run remain: $left" >&2; rc=1
@@ -138,6 +154,8 @@ fresh=0
 docker ps --format '{{.Names}}' | grep -qx dat-loki-fixture-loki-mcp-auth-1 || fresh=1
 scripts/loki-fixture.sh up
 [ "$fresh" = 1 ] && scripts/loki-fixture.sh seed
+PREV_IMAGE=$(docker image inspect -f '{{.Id}}' dat/mcp 2>/dev/null || true)
+IMAGE=built # set before the build: one that fails midway may still have moved the tag
 docker build -q -f images/mcp/Dockerfile -t dat/mcp . >/dev/null
 cargo build -q -p dat -p dat-mcp
 
