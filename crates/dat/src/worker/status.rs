@@ -472,6 +472,20 @@ pub struct WorkerStatus {
     /// The worker's answer, without the ask's `id` (internal to the connection).
     #[serde(skip_serializing_if = "Option::is_none", serialize_with = "without_id")]
     pub capacity: Option<Capacity>,
+    /// dat's images there that aren't built from this laptop's contexts (`worker::stale`): the
+    /// worker takes no run until `dat worker setup` rebuilds them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stale_images: Vec<String>,
+}
+
+impl WorkerStatus {
+    /// This laptop's verdict on the worker's images (`worker::stale`), kept for `dat hosts`.
+    pub fn judge_images(&mut self, root: &Path) {
+        if let Some(cap) = self.capacity.as_mut() {
+            self.stale_images = super::stale::judge(root, &self.name, cap);
+            super::stale::save(root, &self.name, &self.stale_images);
+        }
+    }
 }
 
 fn without_id<S: serde::Serializer>(c: &Option<Capacity>, s: S) -> std::result::Result<S::Ok, S::Error> {
@@ -586,7 +600,12 @@ pub async fn status_all(root: &Path, p: &Profile, only: &[String], limit: Durati
         .map(|(n, w)| (n.clone(), w.clone())).collect();
     for (i, (name, w)) in picked.iter().cloned().enumerate() {
         let (args, own, client) = (args.clone(), own.clone(), client.clone());
-        set.spawn(async move { (i, probe(&name, &w, &args, &own, &client, limit).await) });
+        let root = root.to_path_buf();
+        set.spawn(async move {
+            let mut s = probe(&name, &w, &args, &own, &client, limit).await;
+            s.judge_images(&root);
+            (i, s)
+        });
     }
     let mut out: Vec<Option<WorkerStatus>> = vec![None; picked.len()];
     while let Some(r) = set.join_next().await {
@@ -656,6 +675,9 @@ pub fn summary(s: &WorkerStatus) -> String {
     if !names(false).is_empty() {
         line += &format!("; not runnable: {}", names(false));
     }
+    if !s.stale_images.is_empty() {
+        line += &format!("; stale images: {} (`dat worker setup {}`)", s.stale_images.join(", "), s.name);
+    }
     let failing = c.checks.iter().filter(|x| !x.ok).count();
     if failing > 0 {
         line += &format!("; {failing} check(s) fail (`dat worker check {}`)", s.name);
@@ -669,7 +691,7 @@ mod tests {
     const GB: u64 = 1 << 30;
 
     fn seen(cap: Option<Capacity>, error: Option<&str>) -> WorkerStatus {
-        WorkerStatus { name: "desk".into(), jobs: 3, reachable: cap.is_some(), rtt_ms: Some(4), error: error.map(String::from), capacity: cap, drain: false }
+        WorkerStatus { name: "desk".into(), jobs: 3, reachable: cap.is_some(), rtt_ms: Some(4), error: error.map(String::from), capacity: cap, drain: false, stale_images: vec![] }
     }
 
     #[test]

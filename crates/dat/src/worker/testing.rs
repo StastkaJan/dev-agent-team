@@ -425,3 +425,15 @@ echo "$*" >> "$d/docker.log"
 if [ "$1" = ps ] && [ -e "$d/ps_out" ]; then cat "$d/ps_out"; fi
 exit 0
 "#;
+
+/// A laptop root with this checkout's image contexts and a stand-in dat-proxy binary.
+pub fn laptop_with_images(root: &Path) {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../images");
+    for f in ["box/Dockerfile", "egress/Dockerfile", "agent-base/Dockerfile", "agent-base/dat-box",
+        "agent-playwright/Dockerfile", "proxy/prebuilt.Dockerfile"] {
+        let to = root.join("images").join(f);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::copy(src.join(f), &to).unwrap();
+    }
+    std::fs::write(root.join("images/proxy/dat-proxy"), b"proxy").unwrap();
+}

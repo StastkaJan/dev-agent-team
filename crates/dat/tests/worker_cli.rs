@@ -489,3 +489,46 @@ fn setup_image_stops_the_build_when_nobody_reads_it() {
     }
     assert!(!alive, "docker build was killed");
 }
+
+#[test]
+fn images_not_built_from_this_laptop_are_stale_and_the_worker_unavailable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    // Docker 28 with dat/agent-base and dat/box, both labelled from another context.
+    let docker = bin.join("docker");
+    std::fs::write(&docker, "#!/bin/sh\ncase \"$1\" in version) echo 28.0.0;; info) echo '{}';; \
+        images) echo dat/agent-base:latest; echo dat/box:latest;; image) shift 4; for i in \"$@\"; do echo 0123456789abcdef; done;; esac\nexit 0\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let w = tmp.path().join("worker");
+    let _stop = StopDaemon(&w);
+    let l = loopback(tmp.path(), &w);
+    let hosts = || {
+        let out = dat(&l, &path).env_remove("DAT_PROFILE").args(["hosts", "--json"]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["hosts"][1].clone()
+    };
+    // Without images/ this laptop can't tell: nothing is stale.
+    let out = dat(&l, &path).env_remove("DAT_PROFILE").args(["worker", "status", "--json"]).output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(v[0].get("stale_images").is_none(), "{v}");
+    assert!(hosts().get("unavailable").is_none());
+    laptop_images(&l);
+    let out = dat(&l, &path).env_remove("DAT_PROFILE").args(["worker", "status", "--json"]).output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v[0]["stale_images"], serde_json::json!(["dat/box", "dat/egress", "dat/proxy", "dat/agent-base", "dat/agent-playwright"]), "{v}");
+    let human = dat(&l, &path).env_remove("DAT_PROFILE").args(["worker", "status", "loop"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&human.stdout).contains("stale images: dat/box, dat/egress"), "{}", String::from_utf8_lossy(&human.stdout));
+    let check = dat(&l, &path).env_remove("DAT_PROFILE").args(["worker", "check", "--json", "loop"]).output().unwrap();
+    let c: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
+    let row = |name: &str| c["checks"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap_or_else(|| panic!("{c}")).clone();
+    assert_eq!(row("Image dat/agent-base")["ok"], false, "{c}");
+    assert!(row("Image dat/agent-base")["detail"].as_str().unwrap().starts_with("stale: "), "{c}");
+    assert!(row("Image dat/egress")["detail"].as_str().unwrap().starts_with("missing"), "{c}");
+    assert_eq!(hosts()["unavailable"],
+        "images out of date on loop (dat/box, dat/egress, dat/proxy, dat/agent-base, dat/agent-playwright) — run `dat worker setup loop`");
+    let human = dat(&l, &path).env_remove("DAT_PROFILE").arg("hosts").output().unwrap();
+    assert!(String::from_utf8_lossy(&human.stdout).contains("loop (unavailable: images out of date on loop"), "{}", String::from_utf8_lossy(&human.stdout));
+}

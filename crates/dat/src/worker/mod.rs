@@ -14,6 +14,7 @@ pub(crate) mod testing;
 pub mod proto;
 pub mod remote;
 pub mod setup;
+pub mod stale;
 pub mod status;
 pub mod tunnel;
 

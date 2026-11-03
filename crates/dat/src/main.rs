@@ -778,7 +778,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Hosts { json, repo, review: _ } => {
             let profile = profile::load(&root, &profile::active_name(&root))?;
-            let v = flow::hosts_json(&profile, repo.as_deref());
+            let v = flow::hosts_json(&root, &profile, repo.as_deref());
             if json {
                 println!("{v}");
             } else {
@@ -787,7 +787,8 @@ async fn main() -> Result<()> {
                     let name = h["name"].as_str().unwrap_or_default();
                     let default = if name == default { " (default)" } else { "" };
                     let drain = if h["drain"].as_bool() == Some(true) { " (draining)" } else { "" };
-                    println!("{name}{default}{drain}");
+                    let why = h["unavailable"].as_str().map(|w| format!(" (unavailable: {w})")).unwrap_or_default();
+                    println!("{name}{default}{drain}{why}");
                 }
             }
         }

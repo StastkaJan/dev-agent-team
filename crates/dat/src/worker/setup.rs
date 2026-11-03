@@ -562,8 +562,9 @@ pub async fn run(root: &Path, p: &Profile, name: &str, opts: &Opts, emit: &mut d
         _ => cap,
     };
     cap.repos.extend(own);
-    let st = WorkerStatus { name: name.into(), drain: w.drain, jobs: w.jobs, reachable: true,
-        rtt_ms: Some(conn.rtt.as_millis() as u64), error: None, capacity: Some(cap) };
+    let mut st = WorkerStatus { name: name.into(), drain: w.drain, jobs: w.jobs, reachable: true,
+        rtt_ms: Some(conn.rtt.as_millis() as u64), error: None, capacity: Some(cap), stale_images: vec![] };
+    st.judge_images(root);
     let state = if s.ok { "ok" } else { "warn" };
     s.put("status", state, &super::status::summary(&st));
     Ok(s.ok)

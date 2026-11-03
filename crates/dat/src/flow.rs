@@ -435,12 +435,18 @@ fn consume_move(c: &Connection, key: &str, to: &Host, at: i64) -> Result<()> {
 }
 
 /// `dat hosts --json`: where a run can go (this machine first, then the workers by name) and
-/// where a `Default` run goes for `repo`.
-pub fn hosts_json(profile: &profile::Profile, repo: Option<&str>) -> Value {
+/// where a `Default` run goes for `repo`. A worker whose images were last found out of date
+/// (`worker::stale`) has `unavailable`: why it takes no run.
+pub fn hosts_json(root: &Path, profile: &profile::Profile, repo: Option<&str>) -> Value {
     let (host, reason) = crate::host::default_for(profile, repo);
     let mut hosts = vec![json!({"name": crate::host::LOCAL, "drain": false, "reviews": true})];
-    hosts.extend(profile.workers.iter().map(|(name, w)|
-        json!({"name": name, "drain": w.drain, "reviews": true})));
+    hosts.extend(profile.workers.iter().map(|(name, w)| {
+        let mut h = json!({"name": name, "drain": w.drain, "reviews": true});
+        if let Some(why) = crate::worker::stale::load(root, name) {
+            h["unavailable"] = json!(why);
+        }
+        h
+    }));
     json!({"default": {"host": host.name(), "reason": reason}, "hosts": hosts})
 }
 
@@ -3039,12 +3045,18 @@ mod tests {
         profile::test_bundle(tmp.path(),
             "workers:\n  desk: {ssh: mrc@desk.lan, root: ~/w, drain: true}\n  lab: {ssh: mrc@lab.lan, root: ~/w}\nrun_on: lab\n", "calc: {vcs: local}\n");
         let p = profile::load(tmp.path(), "t").unwrap();
-        assert_eq!(hosts_json(&p, None), json!({
+        assert_eq!(hosts_json(tmp.path(), &p, None), json!({
             "default": {"host": "lab", "reason": "profile default"},
             "hosts": [{"name": "local", "drain": false, "reviews": true},
                       {"name": "desk", "drain": true, "reviews": true},
                       {"name": "lab", "drain": false, "reviews": true}]}));
-        assert_eq!(hosts_json(&p, Some("calc"))["default"], json!({"host": "lab", "reason": "profile default"}));
+        assert_eq!(hosts_json(tmp.path(), &p, Some("calc"))["default"], json!({"host": "lab", "reason": "profile default"}));
+        // The last check found lab's images out of date: it shows why it takes no run.
+        crate::worker::stale::save(tmp.path(), "lab", &["dat/agent-base".into()]);
+        assert_eq!(hosts_json(tmp.path(), &p, None)["hosts"][2], json!({"name": "lab", "drain": false, "reviews": true,
+            "unavailable": "images out of date on lab (dat/agent-base) — run `dat worker setup lab`"}));
+        crate::worker::stale::save(tmp.path(), "lab", &[]);
+        assert!(hosts_json(tmp.path(), &p, None)["hosts"][2].get("unavailable").is_none(), "rebuilt");
     }
 
     fn test_app(root: &std::path::Path, profile: profile::Profile, conn: Connection) -> App {
