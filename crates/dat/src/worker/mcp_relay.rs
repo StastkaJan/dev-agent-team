@@ -134,19 +134,26 @@ impl Relay {
             Some(expires) if expires > crate::db::now() as u64 => {}
             _ => return self.refused(&call, "the job's MCP grant has expired or was revoked"),
         }
+        // One deadline for the whole exchange, blobs included, while it holds its slot: the
+        // server's timeout + 30 s (spec §6.2). Past it the gateway request never starts.
+        let until = tokio::time::Instant::now() + Duration::from_secs(auth.deadlines.get(&call.server).copied().unwrap_or(89));
         let body = match &call.blob {
             None => match B64.decode(&call.body) {
                 Ok(b) => b,
                 Err(_) => return self.refused(&call, "a malformed MCP request"),
             },
-            Some(r) => match conn.download_blob(serde_json::json!({"blob": r}), r).await {
-                Ok(Some(b)) => b,
+            // Dropped at the deadline: its tunnel closes and its op is cancelled.
+            Some(r) => match tokio::time::timeout_at(until, conn.download_blob(serde_json::json!({"blob": r}), r)).await {
+                Ok(Ok(Some(b))) => b,
                 _ => return McpReply::rpc(&call.req, b"", m::NOT_MADE, m::NOT_MADE_TEXT),
             },
         };
-        let deadline = Duration::from_secs(auth.deadlines.get(&call.server).copied().unwrap_or(89));
+        let left = until.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return McpReply::rpc(&call.req, &body, m::NOT_MADE, m::NOT_MADE_TEXT);
+        }
         let mut rq = self.http.post(format!("{}/{}", self.endpoint, call.server))
-            .header(reqwest::header::HOST, "127.0.0.1").bearer_auth(&auth.key).timeout(deadline).body(body.clone());
+            .header(reqwest::header::HOST, "127.0.0.1").bearer_auth(&auth.key).timeout(left).body(body.clone());
         for (n, v) in call.headers.iter().filter(|(n, _)| m::fwd_request_header(n) && !n.eq_ignore_ascii_case("authorization")) {
             rq = rq.header(n.as_str(), v.as_str());
         }
@@ -167,8 +174,9 @@ impl Relay {
         if answer.len() <= proto::BLOB_INLINE_MAX {
             return McpReply { req: call.req, status, headers, body: B64.encode(&answer), blob: None };
         }
-        match conn.upload_blob(Arc::new(answer)).await {
-            Ok(Some(r)) => McpReply { req: call.req, status, headers, body: String::new(), blob: Some(r) },
+        // Dropped at the deadline: its upload stops and its op is cancelled.
+        match tokio::time::timeout_at(until, conn.upload_blob(Arc::new(answer))).await {
+            Ok(Ok(Some(r))) => McpReply { req: call.req, status, headers, body: String::new(), blob: Some(r) },
             _ => McpReply::rpc(&call.req, &body, m::OUTCOME_UNKNOWN, m::OUTCOME_UNKNOWN_TEXT),
         }
     }

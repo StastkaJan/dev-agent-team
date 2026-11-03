@@ -386,8 +386,9 @@ impl Conn {
     pub(crate) async fn op_once(self: &Arc<Self>, who: &str, id: &str, op: &str, args: &Value, from_seq: u64,
         on_event: &mut (dyn FnMut(&Arc<Conn>, u64, &Value) -> Result<()> + Send)) -> Result<Option<Result<Value, String>>> {
         let Ok(_follow) = self.follows.acquire().await else { return Ok(None) };
-        let mut rx = self.subscribe(id);
-        let result = async {
+        let mut sub = Subscription { conn: self, id, rx: self.subscribe(id) };
+        let rx = &mut sub.rx;
+        async {
             let Some(started) = self.start_op(id, op, args).await else { return Ok(None) };
             if let Msg::Started { status, .. } = &started {
                 if let Some(e) = status.strip_prefix("error: ") {
@@ -412,10 +413,7 @@ impl Conn {
                 }
             }
             Ok(None)
-        }.await;
-        drop(rx);
-        self.unsubscribe(id);
-        result
+        }.await
     }
 
     /// Uploads `data` as a new blob on this connection (`blob_put`). `None`: the connection
@@ -470,6 +468,9 @@ impl Conn {
         let id = runner::random_key()?;
         let (tx, mut rx) = mpsc::channel(TUNNEL_CAP);
         self.tunnels.lock().unwrap().insert(id.clone(), tx);
+        // A caller that gives up (an MCP call's deadline) leaves neither the tunnel nor the op.
+        let _tunnel = CloseTunnel { conn: self, id: &id };
+        let mut cancel = CancelOnDrop { conn: self.clone(), op: id.clone(), armed: true };
         let size = r.size;
         let collect = async move {
             let mut out = Vec::new();
@@ -482,8 +483,9 @@ impl Conn {
         let mut no_events = |_: &Arc<Conn>, _: u64, _: &Value| Ok(());
         let run = self.op_once("blob_get", &id, "blob_get", &args, 0, &mut no_events);
         let (bytes, verdict) = tokio::join!(tokio::time::timeout(Duration::from_secs(600), collect), run);
-        self.close_tunnel(&id);
-        match (verdict?, bytes) {
+        let verdict = verdict?;
+        cancel.armed = false;
+        match (verdict, bytes) {
             (Some(Ok(_)), Ok(Ok(b))) if b.len() as u64 == r.size && proto::sha256_hex(&b) == r.sha256 => Ok(Some(b)),
             (Some(Err(e)), _) => Err(anyhow::anyhow!(e)),
             (None, _) => Ok(None),
@@ -492,8 +494,34 @@ impl Conn {
     }
 }
 
-/// Cancels a one-connection op (`upload_blob`) whose caller went away; best effort, since the
-/// op dies with its connection anyway.
+/// `op_once`'s subscription to its op's messages, dropped however `op_once` ends.
+struct Subscription<'a> {
+    conn: &'a Conn,
+    id: &'a str,
+    rx: mpsc::UnboundedReceiver<Msg>,
+}
+
+impl Drop for Subscription<'_> {
+    fn drop(&mut self) {
+        self.rx.close();
+        self.conn.unsubscribe(self.id);
+    }
+}
+
+/// `download_blob`'s tunnel, closed however it ends.
+struct CloseTunnel<'a> {
+    conn: &'a Conn,
+    id: &'a str,
+}
+
+impl Drop for CloseTunnel<'_> {
+    fn drop(&mut self) {
+        self.conn.close_tunnel(self.id);
+    }
+}
+
+/// Cancels a one-connection op (`upload_blob`, `download_blob`) whose caller went away; best
+/// effort, since the op dies with its connection anyway.
 struct CancelOnDrop {
     conn: Arc<Conn>,
     op: String,
@@ -2997,6 +3025,63 @@ exit 0
         assert!(crate::worker::settled_err(&e), "{e:#}");
         assert!(!crate::mcp::grant_path(laptop.path(), &m.key).exists());
         assert!(crate::mcp::load_worker_grant(laptop.path(), m.grant.as_deref().unwrap()).is_err());
+    }
+
+    /// A worker that starts every op and then never ends one: its blob transfers never finish.
+    /// The ids of the ops it is told to cancel go to the receiver.
+    async fn stalling_worker(dir: &Path) -> (PathBuf, mpsc::UnboundedReceiver<String>) {
+        let sock = dir.join("stall.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let (cancel_tx, cancels) = mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut r = BufReader::new(r).lines();
+            r.next_line().await.unwrap();
+            proto::write_msg(&mut w, &Msg::Ok(json!({"version": proto::VERSION, "worker": "t"}))).await.unwrap();
+            while let Ok(Some(l)) = r.next_line().await {
+                match proto::decode(&l) {
+                    Ok(Msg::Start { id, .. }) => proto::write_msg(&mut w, &Msg::Started { id, status: "running".into(), seq: 0 }).await.unwrap(),
+                    Ok(Msg::Cancel { id }) => { let _ = cancel_tx.send(id); }
+                    _ => {}
+                }
+            }
+        });
+        (sock, cancels)
+    }
+
+    #[tokio::test]
+    async fn an_mcp_exchange_whose_blobs_stall_ends_by_its_deadline_and_frees_its_slot() {
+        let laptop = tempfile::tempdir().unwrap();
+        let (sock, mut cancels) = stalling_worker(laptop.path()).await;
+        let gw = crate::worker::testing::FakeHttp::start(crate::worker::testing::HttpMode::Big(2 << 20)).await;
+        let r = RemoteExecutor::new("t", laptop.path(), Transport::Unix(sock), 1).unwrap().with_timing(fast()).with_mcp_endpoint(&gw.url);
+        let m = grant(laptop.path(), 1);
+        r.relay.register("op-b", m.grant.as_deref().unwrap()).unwrap();
+        let conn = r.conn().await.unwrap();
+        let auth = vec![("authorization".to_string(), format!("Bearer {}", m.key))];
+        let body = br#"{"jsonrpc":"2.0","id":9}"#;
+        // A request blob the worker never finishes sending: not made, by the deadline.
+        let call = McpCall { req: "q1".into(), op: "op-b".into(), server: "loki".into(), headers: auth.clone(), body: String::new(),
+            blob: Some(proto::BlobRef::of("b1", body)) };
+        let t = Instant::now();
+        let reply = tokio::time::timeout(Duration::from_secs(5), r.relay.answer(&conn, call)).await.expect("bounded by the deadline");
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        let v: Value = serde_json::from_slice(&B64.decode(&reply.body).unwrap()).unwrap();
+        assert_eq!(v["error"]["code"], json!(dat_core::mcp::NOT_MADE), "{v}");
+        assert!(gw.seen().is_empty(), "never sent after the deadline");
+        assert!(tokio::time::timeout(Duration::from_secs(2), cancels.recv()).await.unwrap().is_some(), "its transfer is cancelled");
+        assert!(conn.tunnels.lock().unwrap().is_empty() && conn.subs.lock().unwrap().is_empty(), "nothing of it is left");
+        // A reply blob the worker never takes: outcome unknown (the request went), by the deadline.
+        let call = McpCall { req: "q2".into(), op: "op-b".into(), server: "loki".into(), headers: auth, body: B64.encode(body), blob: None };
+        let t = Instant::now();
+        let reply = tokio::time::timeout(Duration::from_secs(5), r.relay.answer(&conn, call)).await.expect("bounded by the deadline");
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        let v: Value = serde_json::from_slice(&B64.decode(&reply.body).unwrap()).unwrap();
+        assert_eq!(v["error"]["code"], json!(dat_core::mcp::OUTCOME_UNKNOWN), "{v}");
+        assert_eq!(gw.seen().len(), 1);
+        assert!(tokio::time::timeout(Duration::from_secs(2), cancels.recv()).await.unwrap().is_some(), "its upload is cancelled");
+        assert!(conn.subs.lock().unwrap().is_empty(), "nothing of it is left");
     }
 
     #[tokio::test]
