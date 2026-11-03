@@ -11,6 +11,7 @@ use crate::{db, git, pool, profile, runner};
 use crate::boxshell::ShellSpec;
 use crate::host::{Host, HostChoice};
 use anyhow::{bail, Context, Result};
+use dat_core::mcp::GatewayConfig;
 use dat_core::model::IssueState;
 use dat_core::stream::{ErrorKind, Signal};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -210,6 +211,8 @@ pub struct App {
     /// One turn per key: the cleanup loop and a new run of the key never interleave.
     /// Process-wide (`ServeShared`).
     pub cleanup_turns: CleanupTurns,
+    /// The MCP gateway (`mcp::Docker`); tests swap in a fake.
+    pub gateway: Arc<dyn crate::mcp::Gateway>,
 }
 
 pub type CleanupTurns = Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
@@ -834,17 +837,16 @@ impl App {
             Some((r, _)) => r.job.clone(),
             None => format!("{key}-{role}-{}", &runner::random_key()?[..8]),
         };
-        // The gateway and its grants live on this machine; a worker's agents cannot reach it.
-        let uses_mcp = !agent.mcp.is_empty() || agent.prefetch.is_some();
-        if let (true, Some(w)) = (uses_mcp, exec.worker()) {
-            bail!("role {role} uses MCP servers, which run on this machine only; this run is on worker {w}");
+        // Prefetch runs here and travels in the input. Live calls need this machine's gateway.
+        if let (false, Some(w)) = (agent.mcp.is_empty(), exec.worker()) {
+            bail!("role {role} calls MCP servers live, which run on this machine only; this run is on worker {w}");
         }
         // A new job on a worker whose images are old leaves nothing behind here (checked again
         // before each attempt below).
         if let (None, Some(w)) = (&settled, exec.worker()) {
             self.images_ready(w, ctx, Some(&agent.image)).await?;
         }
-        let mcp_tools = self.mcp_prepare(&agent, &job_id, &mut input).await?;
+        let mcp_prepared = self.mcp_prepare(&agent, &job_id, &mut input).await?;
         // This machine's copy of input.json and the transcript (the app reads them here).
         runner::job_dir(&self.root, &job_id, &input)?;
         let (mut prompt, schema) = runner::load_prompt(&agent)?;
@@ -916,8 +918,8 @@ impl App {
                         id: job_id.clone(), agent: agent.clone(), prompt: prompt.clone(), schema: schema.clone(),
                         input: input.clone(), input_blob: None, worktree: wt.clone(), token: cred.token(&self.root)?,
                         proxy_key: runner::random_key()?, refs: refs.clone(), ref_names: ref_names.clone(), shell: shell.clone(),
-                        mcp: match &mcp_tools {
-                            Some(tools) => Some(crate::mcp::grant_for(&self.root, &job_id, &agent, tools)?),
+                        mcp: match &mcp_prepared {
+                            Some((_, tools)) => Some(crate::mcp::grant_for(&self.root, &job_id, &agent, tools)?),
                             None => None,
                         },
                     };
@@ -1038,18 +1040,20 @@ impl App {
         Err(NoQuota.into())
     }
 
-    /// Validate MCP references, make sure the gateway runs and every needed server is healthy
-    /// (opening/closing one deduplicated global inbox item per server), then run the prefetch.
-    async fn mcp_prepare(&self, agent: &Agent, job_id: &str, input: &mut Value) -> Result<Option<BTreeMap<String, Vec<String>>>> {
+    /// Validates the role's MCP references, makes sure the gateway runs and every needed server is
+    /// healthy (one deduplicated Inbox item per server), and runs the prefetch into `input`. Returns
+    /// the config it loaded with the tools of the role's live calls: `None` for a role without `mcp:`
+    /// entries (prefetch only). Such a role gets no grant, no key and no MCP config, on any machine
+    /// (run host spec §6.1).
+    async fn mcp_prepare(&self, agent: &Agent, job_id: &str, input: &mut Value) -> Result<Option<(GatewayConfig, BTreeMap<String, Vec<String>>)>> {
         if agent.mcp.is_empty() && agent.prefetch.is_none() { return Ok(None); }
         let cfg = crate::mcp::load(&self.root, &self.profile.name)?;
         let tools = crate::mcp::resolve_tools(&cfg, agent)?;
-        crate::mcp::ensure_gateway(&self.root, &cfg).await?;
         let mut need: Vec<&String> = tools.keys().collect();
         let pre = agent.prefetch.as_ref().map(|p| &cfg.prefetch[p]);
         need.extend(pre.into_iter().flatten().map(|e| &e.server));
         need.sort(); need.dedup();
-        let health = crate::mcp::needed_health(&self.root, &need).await?;
+        let health = self.gateway.ready(&self.root, &cfg, &need).await?;
         let bad = crate::mcp::unhealthy(&need, &health);
         for s in &need {
             let st = health.get(s.as_str()).map(String::as_str).unwrap_or("unknown");
@@ -1063,9 +1067,9 @@ impl App {
         }
         if !bad.is_empty() { return Err(McpUnavailable(bad.join(", ")).into()); }
         if let (Some(set), Some(obj)) = (&agent.prefetch, input.as_object_mut()) {
-            obj.insert("mcp_prefetch".into(), crate::mcp::prefetch(&self.root, &cfg, set, job_id, &agent.role).await?);
+            obj.insert("mcp_prefetch".into(), self.gateway.prefetch(&self.root, &cfg, set, job_id, &agent.role).await?);
         }
-        Ok(Some(tools))
+        Ok((!agent.mcp.is_empty()).then_some((cfg, tools)))
     }
 
     /// Close open MCP inbox items whose server reports ok again.
@@ -3103,7 +3107,7 @@ mod tests {
             profile, tracker: Tracker::Local { dir: root.into() }, creds: vec![], agents: Default::default(),
             model_override: None, conn: Mutex::new(conn), running: Default::default(), sem: tokio::sync::Semaphore::new(1),
             active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(),
-            cleaning: Default::default(), cleanup_turns: Default::default(), root: root.into(),
+            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker), root: root.into(),
         }
     }
 
@@ -3474,7 +3478,7 @@ mod tests {
             creds: vec![], agents: Default::default(), model_override: None,
             conn: std::sync::Mutex::new(conn), running: Default::default(),
             sem: tokio::sync::Semaphore::new(1), active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(),
-            cleaning: Default::default(), cleanup_turns: Default::default(), root,
+            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker), root,
         };
         for key in ["PKG-1", review.as_str()] {
             let before = serde_json::to_value(app.load(key).unwrap().2).unwrap();
@@ -3498,7 +3502,7 @@ mod tests {
             creds: vec![], agents: Default::default(), model_override: None,
             conn: Mutex::new(conn), running: Default::default(),
             sem: tokio::sync::Semaphore::new(1), active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(),
-            cleaning: Default::default(), cleanup_turns: Default::default(),
+            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker),
             root: tmp.path().into(),
         };
         let open = |key: &str| app.db(|c| Ok(c.query_row(
@@ -3935,7 +3939,7 @@ mod tests {
             creds: vec![], agents: Default::default(), model_override: None,
             conn: Mutex::new(conn), running: Default::default(),
             sem: tokio::sync::Semaphore::new(1), active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(),
-            cleaning: Default::default(), cleanup_turns: Default::default(),
+            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker),
             root: tmp.path().into(),
         };
         let dir = tmp.path().join("data/local/prs/calc");
@@ -4001,7 +4005,7 @@ mod tests {
             creds: vec![], model_override: None, conn: Mutex::new(conn),
             running: Default::default(), sem: tokio::sync::Semaphore::new(0),
             active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(),
-            cleaning: Default::default(), cleanup_turns: Default::default(), root,
+            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker), root,
         };
         let stop = async {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -4601,6 +4605,12 @@ mod tests {
             crate::worker::daemon::socket_path(self.worker.path())
         }
 
+        /// `profiles/t/mcp.yaml`: server `loki` (tools `q`, `l`) and prefetch set `snap`.
+        fn mcp_yaml(&self) {
+            std::fs::write(self.laptop.path().join("profiles/t/mcp.yaml"),
+                "servers:\n  loki:\n    url: http://x\n    timeout_secs: 20\n    tools: {q: {read_only: true}, l: {read_only: true}}\nprefetch:\n  snap: [{as: a, server: loki, tool: q}]\n").unwrap();
+        }
+
         /// The worker's daemon again, now reporting the images of a `labelled_docker` in `bin`.
         async fn reporting_images(&mut self, bin: &std::path::Path) {
             if let Some(d) = self.daemon.take() {
@@ -4812,12 +4822,73 @@ mod tests {
     #[tokio::test]
     async fn an_mcp_role_is_refused_on_a_worker() {
         let w = WorkerRun::new().await;
+        w.mcp_yaml();
         let mut app = w.app();
+        app.gateway = Arc::new(crate::worker::testing::FakeGateway::new(json!({})));
         let mut ctx = w.started(&app).await;
-        app.agents.get_mut("lead").unwrap().mcp = vec![("loki".into(), "loki_query".into())];
+        let lead = app.agents.get_mut("lead").unwrap();
+        lead.mcp = vec![("loki".into(), "q".into())];
+        lead.prefetch = None;
         let e = app.agent("W-1", &mut ctx, "lead", json!({})).await.unwrap_err().to_string();
-        assert_eq!(e, "role lead uses MCP servers, which run on this machine only; this run is on worker w");
+        assert_eq!(e, "role lead calls MCP servers live, which run on this machine only; this run is on worker w");
         assert!(app.load("W-1").unwrap().2.remote_op.is_none(), "nothing was sent to the worker");
+    }
+
+    #[tokio::test]
+    async fn a_prefetch_only_role_runs_on_a_worker_with_its_prefetch_in_the_input() {
+        let w = WorkerRun::new().await;
+        w.mcp_yaml();
+        let mut app = w.app();
+        let fake = Arc::new(crate::worker::testing::FakeGateway::new(json!({"a": {"lines": ["boom"]}})));
+        app.gateway = fake.clone();
+        let mut ctx = w.started(&app).await;
+        app.agents.get_mut("lead").unwrap().prefetch = Some("snap".into());
+        let out = app.agent("W-1", &mut ctx, "lead", json!({"script_lines": 1})).await.unwrap();
+        let job = out["_job"].as_str().unwrap();
+        let read = |root: &std::path::Path| -> Value {
+            serde_json::from_str(&std::fs::read_to_string(root.join("data/jobs").join(job).join("input.json")).unwrap()).unwrap()
+        };
+        assert_eq!(read(w.worker.path())["mcp_prefetch"], json!({"a": {"lines": ["boom"]}}), "the worker's job got the prefetch");
+        assert_eq!(read(w.laptop.path())["mcp_prefetch"], read(w.worker.path())["mcp_prefetch"]);
+        assert_eq!(fake.prefetches(), vec![("snap".to_string(), job.to_string(), "lead".to_string())]);
+        let grants = w.laptop.path().join("data/mcp/grants");
+        assert_eq!(std::fs::read_dir(&grants).map_or(0, |d| d.count()), 0, "a prefetch-only role gets no grant");
+    }
+
+    #[tokio::test]
+    async fn a_prefetch_over_one_mib_goes_to_the_worker_as_a_blob() {
+        let w = WorkerRun::new().await;
+        w.mcp_yaml();
+        let mut app = w.app();
+        // Over the 4 MiB line cap, so only the blob path can carry it.
+        let big = "x".repeat(5 << 20);
+        app.gateway = Arc::new(crate::worker::testing::FakeGateway::new(json!({"a": big})));
+        let mut ctx = w.started(&app).await;
+        app.agents.get_mut("lead").unwrap().prefetch = Some("snap".into());
+        let out = app.agent("W-1", &mut ctx, "lead", json!({"script_lines": 1})).await.unwrap();
+        let job = out["_job"].as_str().unwrap();
+        let on_worker: Value = serde_json::from_str(&std::fs::read_to_string(
+            w.worker.path().join("data/jobs").join(job).join("input.json")).unwrap()).unwrap();
+        assert_eq!(on_worker["mcp_prefetch"]["a"].as_str().map(str::len), Some(5 << 20));
+        assert_eq!(std::fs::read_dir(w.worker.path().join("data/worker/blobs")).map_or(0, |d| d.count()), 0, "taken");
+    }
+
+    #[tokio::test]
+    async fn mcp_prepare_gives_tools_only_to_roles_with_live_calls() {
+        let w = WorkerRun::new().await;
+        w.mcp_yaml();
+        let mut app = w.app();
+        app.gateway = Arc::new(crate::worker::testing::FakeGateway::new(json!({"a": 1})));
+        let mut a = crate::worker::testing::agent();
+        a.model = "gpt-6.1-codex".into(); // prefetch needs no Claude model (spec §6.1)
+        a.prefetch = Some("snap".into());
+        let mut input = json!({});
+        assert!(app.mcp_prepare(&a, "j1", &mut input).await.unwrap().is_none());
+        assert_eq!(input["mcp_prefetch"], json!({"a": 1}));
+        a.mcp = vec![("loki".into(), "q".into())];
+        let (cfg, tools) = app.mcp_prepare(&a, "j2", &mut json!({})).await.unwrap().unwrap();
+        assert_eq!(tools["loki"], ["q"]);
+        assert!(cfg.servers.contains_key("loki"), "the config it loaded comes back with the tools");
     }
 
     #[tokio::test]

@@ -6,6 +6,33 @@ use dat_core::mcp::{Auth, GatewayConfig};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
+/// The gateway as flow uses it at job start. Tests swap in a fake (`worker::testing::FakeGateway`).
+pub trait Gateway: Send + Sync {
+    /// Starts or updates the gateway with `cfg`, then the health of `need` (`needed_health`).
+    fn ready<'a>(&'a self, root: &'a Path, cfg: &'a GatewayConfig, need: &'a [&'a String])
+        -> crate::executor::BoxFut<'a, BTreeMap<String, String>>;
+    fn prefetch<'a>(&'a self, root: &'a Path, cfg: &'a GatewayConfig, set: &'a str, job: &'a str, role: &'a str)
+        -> crate::executor::BoxFut<'a, serde_json::Value>;
+}
+
+/// The `dat-mcp` container on this machine.
+pub struct Docker;
+
+impl Gateway for Docker {
+    fn ready<'a>(&'a self, root: &'a Path, cfg: &'a GatewayConfig, need: &'a [&'a String])
+        -> crate::executor::BoxFut<'a, BTreeMap<String, String>> {
+        Box::pin(async move {
+            ensure_gateway(root, cfg).await?;
+            needed_health(root, need).await
+        })
+    }
+
+    fn prefetch<'a>(&'a self, root: &'a Path, cfg: &'a GatewayConfig, set: &'a str, job: &'a str, role: &'a str)
+        -> crate::executor::BoxFut<'a, serde_json::Value> {
+        Box::pin(prefetch(root, cfg, set, job, role))
+    }
+}
+
 /// The profile's merged mcp.yaml. A relative `ca_file` is resolved against the profile
 /// directory: `config/local/<p>/<file>` if it exists, else `profiles/<p>/<file>`; afterwards
 /// every `ca_file` is an absolute path on the host (dat copies it into `data/mcp/etc/`).

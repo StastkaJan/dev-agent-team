@@ -9,6 +9,7 @@ use crate::worker::proto::{self, Msg};
 use anyhow::bail;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -167,6 +168,35 @@ impl Executor for FakeExecutor {
     }
 }
 
+/// `mcp::Gateway` without Docker: every server healthy, one fixed prefetch result.
+pub(crate) struct FakeGateway {
+    prefetch: Value,
+    seen: Mutex<Vec<(String, String, String)>>,
+}
+
+impl FakeGateway {
+    pub fn new(prefetch: Value) -> FakeGateway {
+        FakeGateway { prefetch, seen: Mutex::new(vec![]) }
+    }
+
+    pub fn prefetches(&self) -> Vec<(String, String, String)> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl crate::mcp::Gateway for FakeGateway {
+    fn ready<'a>(&'a self, _: &'a Path, _: &'a dat_core::mcp::GatewayConfig, need: &'a [&'a String])
+        -> BoxFut<'a, std::collections::BTreeMap<String, String>> {
+        Box::pin(async move { Ok(need.iter().map(|s| ((*s).clone(), "ok".to_string())).collect()) })
+    }
+
+    fn prefetch<'a>(&'a self, _: &'a Path, _: &'a dat_core::mcp::GatewayConfig, set: &'a str, job: &'a str, role: &'a str)
+        -> BoxFut<'a, Value> {
+        self.seen.lock().unwrap().push((set.into(), job.into(), role.into()));
+        Box::pin(async move { Ok(self.prefetch.clone()) })
+    }
+}
+
 /// The real `LocalExecutor` for git and gates, but agent jobs that write `agent.txt` (holding
 /// the job id) and print `input.script_lines` lines `input.gap_ms` apart instead of starting
 /// Claude: the issue track can run on an in-process worker.
@@ -216,6 +246,7 @@ impl Executor for ScriptedExecutor {
 
     fn agent_job<'a>(&'a self, spec: JobSpec, _op: &'a str, on_line: LineSink<'a>, _sink: crate::stack::Sink) -> BoxFut<'a, Outcome> {
         Box::pin(async move {
+            crate::runner::job_dir(&self.0.root, &spec.id, &spec.input)?;
             // Only a role that writes leaves agent.txt: a reviewer's checkout stays clean.
             if let (Some(wt), true) = (&spec.worktree, spec.agent.workspace.mode == "rw") {
                 std::fs::write(wt.join("agent.txt"), &spec.id)?;

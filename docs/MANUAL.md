@@ -876,8 +876,7 @@ image (`dat/mcp`), the MCP config, and the OAuth login state per server.
 server is unhealthy. In v1 that job escalates instead of waiting. The item closes
 by itself once the server is healthy again.
 
-**Workers**: the gateway runs on this machine only, so a role with `mcp:` or `prefetch:`
-is refused on a run pinned to a LAN worker.
+**Workers**: prefetch runs on this machine and its results travel in the job's input, so a role with only `prefetch:` runs on a LAN worker too. A role with `mcp:` (live calls) still runs on this machine only.
 
 **Audit and files**: all under `data/mcp/`: `etc/` (generated config), `grants/`,
 `oauth/` (tokens) and `audit/<job>.jsonl` (one line per call).
