@@ -294,6 +294,119 @@ pub fn grant_for(root: &Path, job_id: &str, a: &Agent, tools: &BTreeMap<String, 
     Ok(crate::runner::McpJob::local(key, tools.keys().cloned().collect()))
 }
 
+/// A worker job's grant, as this laptop keeps it (run host spec §6.2), in
+/// `data/mcp/worker/<id>.json` (0600). The run's record names only `id`. The key goes neither
+/// there nor to the worker's disk. The grant file the gateway reads exists only from the job's
+/// start (`activate_worker_grant`) until `revoke_worker_op`.
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WorkerGrant {
+    pub key: String,
+    pub job: String,
+    pub role: String,
+    pub tools: BTreeMap<String, Vec<String>>,
+    pub max_calls: u32,
+    /// The job's limit; the grant lasts this plus 300 s from the job's start.
+    pub timeout_secs: u64,
+    /// Per server: its `timeout_secs` + 30 s, how long the laptop waits for the gateway.
+    pub deadlines: BTreeMap<String, u64>,
+    /// The agent op it went with, bound before Start.
+    #[serde(default)]
+    pub op: Option<String>,
+    /// When the grant file expires; `None` until the worker reports the job started.
+    #[serde(default)]
+    pub expires: Option<u64>,
+    pub created: u64,
+}
+
+/// `key` is a credential: `Debug` leaves it out.
+impl std::fmt::Debug for WorkerGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerGrant").field("job", &self.job).field("role", &self.role).field("tools", &self.tools)
+            .field("op", &self.op).field("expires", &self.expires).finish_non_exhaustive()
+    }
+}
+
+/// The record of a job that never started is swept after this long.
+const NEVER_STARTED: u64 = 7 * 86400;
+
+pub fn valid_grant_id(id: &str) -> bool {
+    id.len() == 17 && id.starts_with('g') && id[1..].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn worker_grant_path(root: &Path, id: &str) -> Result<std::path::PathBuf> {
+    if !valid_grant_id(id) {
+        bail!("bad worker grant id");
+    }
+    Ok(dir(root, "worker").join(format!("{id}.json")))
+}
+
+fn save_worker_grant(root: &Path, id: &str, g: &WorkerGrant) -> Result<()> {
+    let p = worker_grant_path(root, id)?;
+    mkdir_private(p.parent().unwrap())?;
+    write_atomic(&p, &serde_json::to_vec(g)?)
+}
+
+pub fn load_worker_grant(root: &Path, id: &str) -> Result<WorkerGrant> {
+    let p = worker_grant_path(root, id)?;
+    Ok(serde_json::from_slice(&std::fs::read(&p).with_context(|| format!("worker grant {id}: gone (revoked or swept)"))?)?)
+}
+
+/// A worker job attempt's grant: a new key and record, and no grant file until the job starts.
+pub fn worker_grant(root: &Path, cfg: &GatewayConfig, job_id: &str, a: &Agent, tools: &BTreeMap<String, Vec<String>>)
+    -> Result<crate::runner::McpJob> {
+    let key = crate::runner::random_key()?;
+    let id = format!("g{}", &crate::runner::random_key()?[..16]);
+    let deadlines = tools.keys().map(|s| (s.clone(), cfg.servers.get(s).map_or(59, |c| c.timeout_secs) + 30)).collect();
+    save_worker_grant(root, &id, &WorkerGrant { key: key.clone(), job: job_id.into(), role: a.role.clone(), tools: tools.clone(),
+        max_calls: a.mcp_max_calls, timeout_secs: a.timeout_secs, deadlines, op: None, expires: None, created: crate::db::now() as u64 })?;
+    Ok(crate::runner::McpJob { key, servers: tools.keys().cloned().collect(), endpoint: None, grant: Some(id) })
+}
+
+pub fn bind_worker_grant(root: &Path, id: &str, op: &str) -> Result<WorkerGrant> {
+    let mut g = load_worker_grant(root, id)?;
+    match &g.op {
+        Some(o) if o == op => {}
+        Some(_) => bail!("worker grant {id} serves another op"),
+        None => {
+            g.op = Some(op.into());
+            save_worker_grant(root, id, &g)?;
+        }
+    }
+    Ok(g)
+}
+
+pub fn activate_worker_grant(root: &Path, id: &str, now: u64) -> Result<WorkerGrant> {
+    let mut g = load_worker_grant(root, id)?;
+    let expires = match g.expires {
+        Some(e) => e,
+        None => {
+            let e = now + g.timeout_secs + 300;
+            g.expires = Some(e);
+            save_worker_grant(root, id, &g)?;
+            e
+        }
+    };
+    if expires > now && !grant_path(root, &g.key).exists() {
+        write_grant(root, &g.key, &dat_core::mcp::Grant { job: g.job.clone(), role: g.role.clone(), tools: g.tools.clone(),
+            max_calls: g.max_calls, expires })?;
+    }
+    Ok(g)
+}
+
+/// Ends every grant bound to `op`: the gateway refuses its key from now on.
+pub fn revoke_worker_op(root: &Path, op: &str) -> usize {
+    let mut n = 0;
+    for e in std::fs::read_dir(dir(root, "worker")).into_iter().flatten().flatten() {
+        let Some(g) = std::fs::read(e.path()).ok().and_then(|b| serde_json::from_slice::<WorkerGrant>(&b).ok()) else { continue };
+        if g.op.as_deref() == Some(op) {
+            let _ = std::fs::remove_file(grant_path(root, &g.key));
+            let _ = std::fs::remove_file(e.path());
+            n += 1;
+        }
+    }
+    n
+}
+
 pub fn sweep_expired_grants(root: &Path, now: u64) -> Result<usize> {
     let mut n = 0;
     for e in std::fs::read_dir(dir(root, "grants")).into_iter().flatten().flatten() {
@@ -307,6 +420,19 @@ pub fn sweep_expired_grants(root: &Path, now: u64) -> Result<usize> {
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => eprintln!("dat-mcp: sweeping {}: {err}", e.path().display()),
             }
+        }
+    }
+    for e in std::fs::read_dir(dir(root, "worker")).into_iter().flatten().flatten() {
+        if e.path().extension().is_none_or(|x| x != "json") {
+            continue; // in-flight .tmp writes
+        }
+        let g: Option<WorkerGrant> = std::fs::read(e.path()).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        let done = g.is_none_or(|g| match g.expires {
+            Some(x) => x <= now,
+            None => g.created + NEVER_STARTED <= now,
+        });
+        if done && std::fs::remove_file(e.path()).is_ok() {
+            n += 1;
         }
     }
     Ok(n)
@@ -928,5 +1054,61 @@ mod tests {
         assert_eq!(restart_pending(d.path()), None);
         std::fs::write(d.path().join("data/mcp/restart_pending"), "sha256:n\n").unwrap();
         assert_eq!(restart_pending(d.path()).as_deref(), Some("sha256:n"));
+    }
+
+    fn grant_agent() -> crate::config::Agent {
+        let mut a = crate::config::test_agent("lead");
+        a.timeout_secs = 600;
+        a.mcp_max_calls = 7;
+        a
+    }
+
+    #[test]
+    fn a_worker_grant_is_recorded_first_and_lives_only_from_the_jobs_start() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let tools: BTreeMap<String, Vec<String>> = [("loki".to_string(), vec!["q".to_string()])].into();
+        let m = worker_grant(d.path(), &cfg(), "K-1-lead-ab", &grant_agent(), &tools).unwrap();
+        let id = m.grant.clone().unwrap();
+        assert!(valid_grant_id(&id) && m.endpoint.is_none() && m.servers == ["loki"]);
+        let rec = d.path().join(format!("data/mcp/worker/{id}.json"));
+        assert_eq!(std::fs::metadata(&rec).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(!grant_path(d.path(), &m.key).exists(), "no live grant while the job is queued");
+        let timeout = cfg().servers["loki"].timeout_secs;
+        let g = load_worker_grant(d.path(), &id).unwrap();
+        assert_eq!((g.expires, g.max_calls, g.deadlines["loki"]), (None, 7, timeout + 30));
+        bind_worker_grant(d.path(), &id, "op1").unwrap();
+        bind_worker_grant(d.path(), &id, "op1").unwrap();
+        assert!(bind_worker_grant(d.path(), &id, "op2").is_err(), "a grant serves one op");
+        let started = 1_000_000;
+        let g = activate_worker_grant(d.path(), &id, started).unwrap();
+        assert_eq!(g.expires, Some(started + 600 + 300), "expiry runs from the start, not the creation");
+        let file: dat_core::mcp::Grant = serde_json::from_slice(&std::fs::read(grant_path(d.path(), &m.key)).unwrap()).unwrap();
+        assert_eq!((file.job.as_str(), file.max_calls, file.expires), ("K-1-lead-ab", 7, started + 900));
+        // Again (a restart, a second call): the same expiry, and a lost grant file comes back.
+        std::fs::remove_file(grant_path(d.path(), &m.key)).unwrap();
+        assert_eq!(activate_worker_grant(d.path(), &id, started + 50).unwrap().expires, Some(started + 900));
+        assert!(grant_path(d.path(), &m.key).exists());
+        assert_eq!(revoke_worker_op(d.path(), "op1"), 1);
+        assert!(!grant_path(d.path(), &m.key).exists() && !rec.exists());
+        assert_eq!(revoke_worker_op(d.path(), "op1"), 0);
+    }
+
+    #[test]
+    fn worker_grant_records_are_swept() {
+        let d = tempfile::tempdir().unwrap();
+        let tools: BTreeMap<String, Vec<String>> = [("loki".to_string(), vec!["q".to_string()])].into();
+        let live = worker_grant(d.path(), &cfg(), "j1", &grant_agent(), &tools).unwrap().grant.unwrap();
+        let ended = worker_grant(d.path(), &cfg(), "j2", &grant_agent(), &tools).unwrap().grant.unwrap();
+        let queued = worker_grant(d.path(), &cfg(), "j3", &grant_agent(), &tools).unwrap().grant.unwrap();
+        let now = crate::db::now() as u64;
+        activate_worker_grant(d.path(), &live, now).unwrap();
+        activate_worker_grant(d.path(), &ended, now - 2000).unwrap();
+        sweep_expired_grants(d.path(), now).unwrap();
+        assert!(load_worker_grant(d.path(), &live).is_ok() && load_worker_grant(d.path(), &queued).is_ok());
+        assert!(load_worker_grant(d.path(), &ended).is_err());
+        sweep_expired_grants(d.path(), now + 8 * 86400).unwrap();
+        assert!(load_worker_grant(d.path(), &queued).is_err(), "a job that never started for 7 days");
+        assert!(load_worker_grant(d.path(), "../x").is_err() && !valid_grant_id("g12"));
     }
 }
