@@ -1155,6 +1155,10 @@ mod tests {
     #[test]
     fn a_revoke_that_cannot_delete_the_grant_file_keeps_the_record() {
         use std::os::unix::fs::PermissionsExt;
+        if rustix::process::geteuid().is_root() {
+            eprintln!("skipped: root deletes from a 0500 directory");
+            return;
+        }
         let d = tempfile::tempdir().unwrap();
         let tools: BTreeMap<String, Vec<String>> = [("loki".to_string(), vec!["q".to_string()])].into();
         let m = worker_grant(d.path(), &cfg(), "j1", &grant_agent(), &tools).unwrap();
