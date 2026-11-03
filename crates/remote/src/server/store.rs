@@ -4,7 +4,7 @@ use crate::pair::PairCode;
 use anyhow::{bail, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// How long a pairing code stays valid.
 pub const PAIRING_TTL: i64 = 300;
@@ -57,7 +57,7 @@ pub fn ensure_dir(dir: &Path) -> Result<()> {
 
 /// Exclusive cross-process lock on dir/store.lock; released when the file drops.
 /// Every store mutation holds it, so read-modify-write can't lose another process's change.
-pub(crate) fn lock(dir: &Path) -> Result<std::fs::File> {
+pub fn lock(dir: &Path) -> Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     ensure_dir(dir)?;
     let f = std::fs::OpenOptions::new()
@@ -71,7 +71,7 @@ pub(crate) fn lock(dir: &Path) -> Result<std::fs::File> {
 }
 
 /// Atomic write: unique temp file (0600) then rename.
-pub(crate) fn write_atomic(path: &Path, body: &[u8]) -> Result<()> {
+pub fn write_atomic(path: &Path, body: &[u8]) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     if let Some(dir) = path.parent() {
@@ -98,17 +98,39 @@ pub(crate) fn write_atomic(path: &Path, body: &[u8]) -> Result<()> {
     res
 }
 
-fn save_devices(dir: &Path, list: &[Device]) -> Result<()> {
-    write_atomic(&dir.join("devices.json"), &serde_json::to_vec_pretty(list)?)
+/// The phones' paired-key file.
+pub const DEVICES: &str = "devices.json";
+
+/// A list of paired keys in `dir/<file>` (devices.json for phones, controllers.json for a
+/// worker's controllers), under the directory's store.lock.
+#[derive(Clone, Copy, Debug)]
+pub struct Records<'a> {
+    pub dir: &'a Path,
+    pub file: &'static str,
+}
+
+impl Records<'_> {
+    fn path(&self) -> PathBuf {
+        self.dir.join(self.file)
+    }
+
+    fn save(&self, list: &[Device]) -> Result<()> {
+        write_atomic(&self.path(), &serde_json::to_vec_pretty(list)?)
+    }
+
+    /// All keys in the file; a missing file is an empty list.
+    pub fn list(&self) -> Result<Vec<Device>> {
+        match std::fs::read(self.path()) {
+            Ok(b) => Ok(serde_json::from_slice(&b)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+            Err(e) => Err(e.into()),
+        }
+    }
 }
 
 /// All paired devices; a missing file is an empty list.
 pub fn devices(dir: &Path) -> Result<Vec<Device>> {
-    match std::fs::read(dir.join("devices.json")) {
-        Ok(b) => Ok(serde_json::from_slice(&b)?),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
-        Err(e) => Err(e.into()),
-    }
+    Records { dir, file: DEVICES }.list()
 }
 
 /// Longest stored device name, in chars.
@@ -187,66 +209,84 @@ fn unique_name(list: &[Device], name: &str, pubkey: &str) -> String {
         .expect("some suffix is free")
 }
 
-/// Pair a device under its sanitized name. The same key replaces its own entry; a name
-/// another key has gets a ` 2`, ` 3`… suffix. Returns the stored device.
-pub fn add_device(dir: &Path, name: &str, pubkey: &[u8], now: i64) -> Result<Device> {
-    let _lock = lock(dir)?;
-    add_unlocked(dir, name, pubkey, now)
+impl Records<'_> {
+    /// Pair a key under its sanitized name, taking the lock. The same key replaces its own
+    /// entry; a name another key has gets a ` 2`, ` 3`… suffix. Returns the stored entry.
+    pub fn add(&self, name: &str, pubkey: &[u8], now: i64) -> Result<Device> {
+        let _lock = lock(self.dir)?;
+        self.add_locked(name, pubkey, now)
+    }
+
+    /// `add`'s body; the caller holds lock(dir).
+    pub fn add_locked(&self, name: &str, pubkey: &[u8], now: i64) -> Result<Device> {
+        let key = B64.encode(pubkey);
+        let mut list = self.list()?;
+        let name = unique_name(&list, &sanitize_name(name), &key);
+        // A re-pair keeps the replay floor: an old captured handshake stays old.
+        let last_hs = list
+            .iter()
+            .find(|x| x.pubkey == key)
+            .and_then(|x| x.last_hs.clone());
+        let d = Device {
+            name,
+            pubkey: key,
+            paired_at: now,
+            last_seen: None,
+            last_hs,
+        };
+        list.retain(|x| x.pubkey != d.pubkey);
+        list.push(d.clone());
+        self.save(&list)?;
+        Ok(d)
+    }
+
+    /// Unpair by name, taking the lock; false if unknown.
+    pub fn remove(&self, name: &str) -> Result<bool> {
+        let _lock = lock(self.dir)?;
+        let mut list = self.list()?;
+        let n = list.len();
+        list.retain(|x| x.name != name);
+        if list.len() == n {
+            return Ok(false);
+        }
+        self.save(&list)?;
+        Ok(true)
+    }
+
+    /// Record a connection from the key and its handshake stamp (kept if newer), taking
+    /// the lock.
+    pub fn touch(&self, pubkey: &[u8], now: i64, stamp: crate::noise::Stamp) -> Result<()> {
+        let key = B64.encode(pubkey);
+        let _lock = lock(self.dir)?;
+        let mut list = self.list()?;
+        if let Some(d) = list.iter_mut().find(|d| d.pubkey == key) {
+            d.last_seen = Some(now);
+            if d.last_hs
+                .as_deref()
+                .and_then(stamp_from_hex)
+                .is_none_or(|old| stamp > old)
+            {
+                d.last_hs = Some(stamp_hex(&stamp));
+            }
+            self.save(&list)?;
+        }
+        Ok(())
+    }
 }
 
-/// add_device's body; the caller holds the lock.
-fn add_unlocked(dir: &Path, name: &str, pubkey: &[u8], now: i64) -> Result<Device> {
-    let key = B64.encode(pubkey);
-    let mut list = devices(dir)?;
-    let name = unique_name(&list, &sanitize_name(name), &key);
-    // A re-pair keeps the replay floor: an old captured handshake stays old.
-    let last_hs = list
-        .iter()
-        .find(|x| x.pubkey == key)
-        .and_then(|x| x.last_hs.clone());
-    let d = Device {
-        name,
-        pubkey: key,
-        paired_at: now,
-        last_seen: None,
-        last_hs,
-    };
-    list.retain(|x| x.pubkey != d.pubkey);
-    list.push(d.clone());
-    save_devices(dir, &list)?;
-    Ok(d)
+/// Pair a device under its sanitized name (see `Records::add`).
+pub fn add_device(dir: &Path, name: &str, pubkey: &[u8], now: i64) -> Result<Device> {
+    Records { dir, file: DEVICES }.add(name, pubkey, now)
 }
 
 /// Unpair by name; false if unknown.
 pub fn remove_device(dir: &Path, name: &str) -> Result<bool> {
-    let _lock = lock(dir)?;
-    let mut list = devices(dir)?;
-    let n = list.len();
-    list.retain(|x| x.name != name);
-    if list.len() == n {
-        return Ok(false);
-    }
-    save_devices(dir, &list)?;
-    Ok(true)
+    Records { dir, file: DEVICES }.remove(name)
 }
 
-/// Record a connection from the device with this key and its handshake stamp (kept if newer).
+/// Record a connection from the device with this key and its handshake stamp.
 pub fn touch_device(dir: &Path, pubkey: &[u8], now: i64, stamp: crate::noise::Stamp) -> Result<()> {
-    let key = B64.encode(pubkey);
-    let _lock = lock(dir)?;
-    let mut list = devices(dir)?;
-    if let Some(d) = list.iter_mut().find(|d| d.pubkey == key) {
-        d.last_seen = Some(now);
-        if d.last_hs
-            .as_deref()
-            .and_then(stamp_from_hex)
-            .is_none_or(|old| stamp > old)
-        {
-            d.last_hs = Some(stamp_hex(&stamp));
-        }
-        save_devices(dir, &list)?;
-    }
-    Ok(())
+    Records { dir, file: DEVICES }.touch(pubkey, now, stamp)
 }
 
 /// New pending pairing (replaces any): writes pairing.json {secret, exp}, returns the code.
@@ -309,7 +349,7 @@ pub fn consume_pairing(
     if pending_secret(dir, now) != Some(secret) {
         bail!("pairing code already used or expired");
     }
-    let d = add_unlocked(dir, name, pubkey, now)?;
+    let d = Records { dir, file: DEVICES }.add_locked(name, pubkey, now)?;
     remove_pairing(dir)?;
     Ok(d)
 }
@@ -424,7 +464,7 @@ mod tests {
         assert!(!touch.is_finished(), "touch waits for the lock");
         let mut list = devices(&dir).unwrap();
         list.retain(|x| x.name != "pixel");
-        save_devices(&dir, &list).unwrap();
+        Records { dir: &dir, file: DEVICES }.save(&list).unwrap();
         drop(held);
         touch.join().unwrap().unwrap();
         assert!(devices(&dir).unwrap().is_empty(), "removed stays removed");
@@ -509,6 +549,31 @@ mod tests {
         assert_eq!(wins, 1, "exactly one pairs");
         assert_eq!(devices(&dir).unwrap().len(), 1);
         assert_eq!(pending_secret(&dir, 101), None);
+    }
+
+    #[test]
+    fn records_are_kept_per_file_in_one_directory() {
+        let d = tempfile::tempdir().unwrap();
+        let phones = Records {
+            dir: d.path(),
+            file: DEVICES,
+        };
+        let ctl = Records {
+            dir: d.path(),
+            file: "controllers.json",
+        };
+        ctl.add("laptop", &[7; 32], 5).unwrap();
+        assert!(
+            phones.list().unwrap().is_empty(),
+            "controllers never show up as phones"
+        );
+        assert!(devices(d.path()).unwrap().is_empty());
+        assert_eq!(ctl.list().unwrap()[0].name, "laptop");
+        ctl.touch(&[7; 32], 9, [1; 12]).unwrap();
+        assert_eq!(ctl.list().unwrap()[0].last_seen, Some(9));
+        assert!(ctl.remove("laptop").unwrap());
+        assert!(d.path().join("controllers.json").exists());
+        assert!(!d.path().join(DEVICES).exists());
     }
 
     #[test]
