@@ -266,8 +266,28 @@ fn se(e: snow::Error) -> anyhow::Error {
     anyhow!("{e}")
 }
 
-fn builder<'a>(pattern: &str, me: &'a Keypair) -> Result<snow::Builder<'a>> {
+/// What a channel is for. The purpose is the Noise prologue, so a handshake can only
+/// complete between peers that agree on it. The phone's prologue is empty (the same as none),
+/// which keeps deployed phones working.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    Phone,
+    Worker,
+}
+
+impl Purpose {
+    pub fn prologue(self) -> &'static [u8] {
+        match self {
+            Purpose::Phone => b"",
+            Purpose::Worker => b"dat-worker/1",
+        }
+    }
+}
+
+fn builder<'a>(pattern: &str, me: &'a Keypair, purpose: Purpose) -> Result<snow::Builder<'a>> {
     snow::Builder::new(pattern.parse().map_err(se)?)
+        .prologue(purpose.prologue())
+        .map_err(se)?
         .local_private_key(&me.private)
         .map_err(se)
 }
@@ -297,8 +317,13 @@ async fn recv_hs<L: Link>(link: &mut L) -> Result<Vec<u8>> {
 }
 
 /// Device handshake; msg1 carries the current `Stamp` (encrypted and authenticated).
-pub async fn connect_ik<L: Link>(link: L, me: &Keypair, host: &[u8]) -> Result<Secure<L>> {
-    connect_ik_at(link, me, host, stamp_now()).await
+pub async fn connect_ik<L: Link>(
+    link: L,
+    me: &Keypair,
+    host: &[u8],
+    purpose: Purpose,
+) -> Result<Secure<L>> {
+    connect_ik_at(link, me, host, stamp_now(), purpose).await
 }
 
 /// `connect_ik` with a given stamp.
@@ -307,8 +332,9 @@ pub async fn connect_ik_at<L: Link>(
     me: &Keypair,
     host: &[u8],
     stamp: Stamp,
+    purpose: Purpose,
 ) -> Result<Secure<L>> {
-    let mut hs = builder(IK, me)?
+    let mut hs = builder(IK, me, purpose)?
         .remote_public_key(host)
         .map_err(se)?
         .build_initiator()
@@ -320,18 +346,25 @@ pub async fn connect_ik_at<L: Link>(
     Secure::new(link, hs)
 }
 
-/// Pairing handshake; fails unless the host's static key is the code's.
-pub async fn connect_pair<L: Link>(
-    mut link: L,
-    me: &Keypair,
-    code: &PairCode,
-) -> Result<Secure<L>> {
+/// Phone pairing handshake; fails unless the host's static key is the code's.
+pub async fn connect_pair<L: Link>(link: L, me: &Keypair, code: &PairCode) -> Result<Secure<L>> {
     let (host_key, secret) = match (key32(&code.host_pubkey), key32(&code.secret)) {
         (Some(h), Some(s)) => (h, s),
         _ => bail!("bad pairing code"),
     };
-    let mut hs = builder(XX_PSK, me)?
-        .psk(3, &secret)
+    connect_pair_keys(link, me, &host_key, &secret, Purpose::Phone).await
+}
+
+/// XXpsk3 against a known responder key and secret; fails before msg3 if the key differs.
+pub async fn connect_pair_keys<L: Link>(
+    mut link: L,
+    me: &Keypair,
+    host_key: &[u8; 32],
+    secret: &[u8; 32],
+    purpose: Purpose,
+) -> Result<Secure<L>> {
+    let mut hs = builder(XX_PSK, me, purpose)?
+        .psk(3, secret)
         .map_err(se)?
         .build_initiator()
         .map_err(se)?;
@@ -358,6 +391,7 @@ pub enum Accepted<L: Link> {
 pub async fn accept<L: Link>(
     mut link: L,
     me: &Keypair,
+    purpose: Purpose,
     check: impl FnOnce(&[u8], &Stamp) -> Result<(), &'static str>,
     psk: impl FnOnce() -> Option<[u8; 32]>,
 ) -> Result<Accepted<L>> {
@@ -367,7 +401,7 @@ pub async fn accept<L: Link>(
         .ok_or_else(|| anyhow!("empty handshake"))?;
     match *mode {
         MODE_DEVICE => {
-            let mut hs = builder(IK, me)?.build_responder().map_err(se)?;
+            let mut hs = builder(IK, me, purpose)?.build_responder().map_err(se)?;
             let stamp: Stamp = read_hs(&mut hs, m1)?
                 .try_into()
                 .map_err(|_| anyhow!("no handshake stamp"))?;
@@ -383,7 +417,7 @@ pub async fn accept<L: Link>(
         }
         MODE_PAIR => {
             let secret = psk().ok_or_else(|| anyhow!("no pairing open"))?;
-            let mut hs = builder(XX_PSK, me)?
+            let mut hs = builder(XX_PSK, me, purpose)?
                 .psk(3, &secret)
                 .map_err(se)?
                 .build_responder()
@@ -419,6 +453,101 @@ mod tests {
         Err("unknown device")
     }
 
+    const T: std::time::Duration = std::time::Duration::from_secs(5);
+
+    #[test]
+    fn purposes_have_fixed_prologues() {
+        assert_eq!(Purpose::Phone.prologue(), b"");
+        assert_eq!(Purpose::Worker.prologue(), b"dat-worker/1");
+    }
+
+    #[tokio::test]
+    async fn ik_never_completes_across_purposes() {
+        for (client, server) in [
+            (Purpose::Phone, Purpose::Worker),
+            (Purpose::Worker, Purpose::Phone),
+        ] {
+            let (host, phone) = (Keypair::generate(), Keypair::generate());
+            let (c, s) = pipe();
+            let pk = phone.public.clone();
+            let srv = tokio::spawn({
+                let host = host.clone();
+                async move { accept(s, &host, server, only(pk), || None).await.is_err() }
+            });
+            let cl = tokio::time::timeout(T, connect_ik(c, &phone, &host.public, client))
+                .await
+                .unwrap();
+            assert!(
+                cl.is_err(),
+                "{client:?} client vs {server:?} host: client must fail"
+            );
+            assert!(
+                tokio::time::timeout(T, srv).await.unwrap().unwrap(),
+                "{client:?} vs {server:?}: host must fail"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pairing_never_completes_across_purposes() {
+        for (client, server) in [
+            (Purpose::Phone, Purpose::Worker),
+            (Purpose::Worker, Purpose::Phone),
+        ] {
+            let (host, laptop) = (Keypair::generate(), Keypair::generate());
+            let secret = random32();
+            let (c, s) = pipe();
+            let srv = tokio::spawn({
+                let host = host.clone();
+                async move {
+                    accept(s, &host, server, nobody, || Some(secret))
+                        .await
+                        .is_err()
+                }
+            });
+            let key: [u8; 32] = host.public.clone().try_into().unwrap();
+            let cl = tokio::time::timeout(T, connect_pair_keys(c, &laptop, &key, &secret, client))
+                .await
+                .unwrap();
+            assert!(cl.is_err(), "{client:?} vs {server:?}");
+            assert!(tokio::time::timeout(T, srv).await.unwrap().unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_purpose_ik_and_pairing_work_end_to_end() {
+        let (host, laptop) = (Keypair::generate(), Keypair::generate());
+        let (c, s) = pipe();
+        let pk = laptop.public.clone();
+        let srv = tokio::spawn({
+            let host = host.clone();
+            async move { accept(s, &host, Purpose::Worker, only(pk), || None).await }
+        });
+        let mut cl = connect_ik(c, &laptop, &host.public, Purpose::Worker)
+            .await
+            .unwrap();
+        let Accepted::Device(mut sv, _) = srv.await.unwrap().unwrap() else {
+            panic!("device")
+        };
+        cl.send(&Frame::Json(json!({"hi": 1}))).await.unwrap();
+        assert_eq!(
+            sv.recv().await.unwrap(),
+            Some(Frame::Json(json!({"hi": 1})))
+        );
+
+        let secret = random32();
+        let (c, s) = pipe();
+        let srv = tokio::spawn({
+            let host = host.clone();
+            async move { accept(s, &host, Purpose::Worker, nobody, || Some(secret)).await }
+        });
+        let key: [u8; 32] = host.public.clone().try_into().unwrap();
+        connect_pair_keys(c, &laptop, &key, &secret, Purpose::Worker)
+            .await
+            .unwrap();
+        assert!(matches!(srv.await.unwrap().unwrap(), Accepted::Pairing(_)));
+    }
+
     #[tokio::test]
     async fn a_known_device_gets_a_secure_channel_both_ways() {
         let (host, phone) = (Keypair::generate(), Keypair::generate());
@@ -426,9 +555,9 @@ mod tests {
         let pk = phone.public.clone();
         let server = tokio::spawn({
             let host = host.clone();
-            async move { accept(s, &host, only(pk), || None).await }
+            async move { accept(s, &host, Purpose::Phone, only(pk), || None).await }
         });
-        let mut client = connect_ik_at(c, &phone, &host.public, [3; 12])
+        let mut client = connect_ik_at(c, &phone, &host.public, [3; 12], Purpose::Phone)
             .await
             .unwrap();
         let Accepted::Device(mut srv, stamp) = server.await.unwrap().unwrap() else {
@@ -461,15 +590,18 @@ mod tests {
         let server = tokio::spawn({
             let host = host.clone();
             async move {
-                accept(s, &host, nobody, || None)
+                accept(s, &host, Purpose::Phone, nobody, || None)
                     .await
                     .err()
                     .unwrap()
                     .to_string()
             }
         });
-        let client =
-            tokio::spawn(async move { connect_ik(c, &phone, &host.public).await.is_err() });
+        let client = tokio::spawn(async move {
+            connect_ik(c, &phone, &host.public, Purpose::Phone)
+                .await
+                .is_err()
+        });
         assert_eq!(server.await.unwrap(), "unknown device");
         assert!(client.await.unwrap());
     }
@@ -492,7 +624,7 @@ mod tests {
         let (c, s) = pipe();
         let srv = tokio::spawn({
             let host = host.clone();
-            async move { accept(s, &host, nobody, || Some(secret)).await }
+            async move { accept(s, &host, Purpose::Phone, nobody, || Some(secret)).await }
         });
         let mut cl = connect_pair(c, &phone, &code).await.unwrap();
         let Accepted::Pairing(mut sv) = srv.await.unwrap().unwrap() else {
@@ -505,7 +637,11 @@ mod tests {
         let (c, s) = pipe();
         let srv = tokio::spawn({
             let host = host.clone();
-            async move { accept(s, &host, nobody, || Some([9; 32])).await.is_err() }
+            async move {
+                accept(s, &host, Purpose::Phone, nobody, || Some([9; 32]))
+                    .await
+                    .is_err()
+            }
         });
         let _ = connect_pair(c, &phone, &code).await;
         assert!(srv.await.unwrap());
@@ -514,7 +650,7 @@ mod tests {
         let srv = tokio::spawn({
             let host = host.clone();
             async move {
-                accept(s, &host, nobody, || None)
+                accept(s, &host, Purpose::Phone, nobody, || None)
                     .await
                     .err()
                     .unwrap()
@@ -527,7 +663,7 @@ mod tests {
         let other = Keypair::generate();
         let (c, s) = pipe();
         tokio::spawn(async move {
-            let _ = accept(s, &other, nobody, || Some(secret)).await;
+            let _ = accept(s, &other, Purpose::Phone, nobody, || Some(secret)).await;
         });
         assert_eq!(
             connect_pair(c, &phone, &code)
@@ -595,7 +731,7 @@ mod tests {
         let (c, s) = pipe();
         drop(c);
         assert_eq!(
-            accept(s, &host, |_, _| Ok(()), || None)
+            accept(s, &host, Purpose::Phone, |_, _| Ok(()), || None)
                 .await
                 .err()
                 .unwrap()
@@ -605,7 +741,7 @@ mod tests {
         let (c, s) = pipe();
         drop(s);
         assert_eq!(
-            connect_ik(c, &phone, &host.public)
+            connect_ik(c, &phone, &host.public, Purpose::Phone)
                 .await
                 .err()
                 .unwrap()
@@ -620,9 +756,11 @@ mod tests {
         for first in [vec![], vec![b'Z', 1, 2, 3]] {
             let (mut c, s) = pipe();
             c.send(first).await.unwrap();
-            assert!(accept(s, &host, |_, _| Ok(()), || Some([1; 32]))
-                .await
-                .is_err());
+            assert!(
+                accept(s, &host, Purpose::Phone, |_, _| Ok(()), || Some([1; 32]))
+                    .await
+                    .is_err()
+            );
         }
     }
 
@@ -633,9 +771,11 @@ mod tests {
         let pk = phone.public.clone();
         let server = tokio::spawn({
             let host = host.clone();
-            async move { accept(s, &host, only(pk), || None).await }
+            async move { accept(s, &host, Purpose::Phone, only(pk), || None).await }
         });
-        let mut client = connect_ik(c, &phone, &host.public).await.unwrap();
+        let mut client = connect_ik(c, &phone, &host.public, Purpose::Phone)
+            .await
+            .unwrap();
         let Accepted::Device(mut srv, _) = server.await.unwrap().unwrap() else {
             panic!()
         };
@@ -698,10 +838,10 @@ mod tests {
         let (c, s) = pipe();
         let srv = tokio::spawn({
             let (host, f) = (host.clone(), fresh(last.clone()));
-            async move { accept(s, &host, f, || None).await.is_ok() }
+            async move { accept(s, &host, Purpose::Phone, f, || None).await.is_ok() }
         });
         let before = stamp_now();
-        connect_ik(Tap(c, sent.clone()), &phone, &host.public)
+        connect_ik(Tap(c, sent.clone()), &phone, &host.public, Purpose::Phone)
             .await
             .unwrap();
         assert!(srv.await.unwrap());
@@ -713,7 +853,7 @@ mod tests {
         let (mut c, s) = pipe();
         let msg1 = sent.lock().unwrap()[0].clone();
         c.send(msg1).await.unwrap();
-        let e = accept(s, &host, fresh(last.clone()), || None)
+        let e = accept(s, &host, Purpose::Phone, fresh(last.clone()), || None)
             .await
             .err()
             .unwrap()
@@ -723,9 +863,11 @@ mod tests {
         let (c, s) = pipe();
         let srv = tokio::spawn({
             let (host, f) = (host.clone(), fresh(last.clone()));
-            async move { accept(s, &host, f, || None).await.is_ok() }
+            async move { accept(s, &host, Purpose::Phone, f, || None).await.is_ok() }
         });
-        connect_ik(c, &phone, &host.public).await.unwrap();
+        connect_ik(c, &phone, &host.public, Purpose::Phone)
+            .await
+            .unwrap();
         assert!(srv.await.unwrap());
     }
 

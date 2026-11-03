@@ -7,7 +7,7 @@ pub mod term;
 use crate::frames::{FrameIo, Plain};
 use crate::local::UnixLink;
 use crate::msg::{Msg, PairedReply};
-use crate::noise::{self, fingerprint, Accepted, Keypair, Secure, Stamp};
+use crate::noise::{self, fingerprint, Accepted, Keypair, Purpose, Secure, Stamp};
 use crate::wire::Frame;
 use crate::ws::{self, WsLink};
 use anyhow::{anyhow, bail, Context, Result};
@@ -939,6 +939,7 @@ async fn serve_ws<S>(
         noise::accept(
             link,
             &ctx.key,
+            Purpose::Phone,
             |k, stamp| ctx.check(k, stamp),
             // Only reads the pending secret: the pairing is consumed after it succeeds.
             || {

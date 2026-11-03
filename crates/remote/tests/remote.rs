@@ -35,7 +35,7 @@ async fn start_with(t: &TestHost, tune: impl FnOnce(Server) -> Server) -> (Strin
 
 /// A phone at the protocol level: we decide when it reads.
 async fn raw(addr: &str, me: &Keypair, key: &[u8]) -> Secure<WsLink<MaybeTlsStream<TcpStream>>> {
-    noise::connect_ik(ws::dial(addr).await.unwrap(), me, key)
+    noise::connect_ik(ws::dial(addr).await.unwrap(), me, key, noise::Purpose::Phone)
         .await
         .unwrap()
 }
@@ -727,6 +727,7 @@ async fn a_replayed_handshake_is_refused() {
         Tap(ws::dial(&addr).await.unwrap(), sent.clone()),
         &phone,
         &key,
+        noise::Purpose::Phone,
     )
     .await
     .unwrap();
@@ -757,7 +758,7 @@ async fn a_replayed_handshake_shows_as_refused() {
     // A stamp far in the future: the phone's own later handshakes look like replays.
     let future = dat_remote::noise::stamp_now().map(|_| 0xff);
     drop(
-        noise::connect_ik_at(ws::dial(&addr).await.unwrap(), &phone, &key, future)
+        noise::connect_ik_at(ws::dial(&addr).await.unwrap(), &phone, &key, future, noise::Purpose::Phone)
             .await
             .unwrap(),
     );

@@ -2,7 +2,7 @@
 use crate::endpoint::{self, Endpoints, Via};
 use crate::frames::FrameIo;
 use crate::msg::{Msg, PairRequest};
-use crate::noise::{self, Keypair};
+use crate::noise::{self, Keypair, Purpose};
 use crate::pair::PairCode;
 use crate::wire::Frame;
 use crate::ws;
@@ -106,7 +106,7 @@ impl Client {
         opts: ClientOptions,
     ) -> Result<Client> {
         let secure = tokio::time::timeout(CONNECT_TIMEOUT, async {
-            noise::connect_ik(ws::dial_path(addr, &opts.path).await?, me, host).await
+            noise::connect_ik(ws::dial_path(addr, &opts.path).await?, me, host, Purpose::Phone).await
         })
         .await
         .map_err(|_| anyhow!("connect timed out"))??;
@@ -122,7 +122,7 @@ impl Client {
         opts: ClientOptions,
     ) -> Result<(Client, Via)> {
         let (secure, via) = tokio::time::timeout(CONNECT_TIMEOUT, async {
-            endpoint::connect(eps, &opts.path, |link| noise::connect_ik(link, me, host)).await
+            endpoint::connect(eps, &opts.path, |link| noise::connect_ik(link, me, host, Purpose::Phone)).await
         })
         .await
         .map_err(|_| anyhow!("connect timed out"))??;
