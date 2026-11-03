@@ -1,17 +1,19 @@
 //! dat-relay: a WebSocket forwarder that only ever sees Noise ciphertext.
 //!
-//! Endpoints (plain WS; TLS comes from a reverse proxy):
-//! - `GET /v1/host`: the host control socket. The header `X-Dat-Relay-Secret` carries the host
-//!   secret (32 random bytes, base64url; never in the path, proxies log paths); the room is
-//!   the first 16 bytes of its SHA-256, base64url. One per room; a newer one replaces the
-//!   older, which is closed with 4409.
-//! - `GET /v1/phone/<room>`: a phone. The relay tells the host `{"incoming":"<id>"}` on the
-//!   control socket and waits for the host's data socket.
-//! - `GET /v1/host/<id>` (same header): the host's data socket for that phone. Binary messages are
-//!   forwarded both ways untouched.
+//! Endpoints (plain WS; TLS comes from a reverse proxy). Each has a role-neutral path and the
+//! phone-era path it aliases; both reach the same code, and the old paths stay:
+//! - `GET /v1/room` (old: `/v1/host`): the room owner's control socket. The header
+//!   `X-Dat-Relay-Secret` carries the owner's secret (32 random bytes, base64url; never in the
+//!   path, proxies log paths); the room is the first 16 bytes of its SHA-256, base64url. One per
+//!   room; a newer one replaces the older, which is closed with 4409.
+//! - `GET /v1/dial/<room>` (old: `/v1/phone/<room>`): a dialer. The relay tells the owner
+//!   `{"incoming":"<id>"}` on the control socket and waits for the owner's data socket.
+//! - `GET /v1/room/<id>` (old: `/v1/host/<id>`, same header): the owner's data socket for that
+//!   dialer. Binary messages are forwarded both ways untouched.
 //!
 //! With an allow-list (`Limits::allow`) only the listed rooms may register (else 4403), and
-//! phones for other rooms get 4404.
+//! dialers for other rooms get 4404. Reloading the list (`AllowList::set`) closes every socket of
+//! a room it no longer lists at once: the owner's sockets with 4403, its dialers with 4404.
 //!
 //! Every client is untrusted: memory per connection is bounded by the message cap, every wait
 //! has a timeout, nothing here parses a binary frame, and payloads are never logged.
@@ -22,12 +24,13 @@ use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::StatusCode;
@@ -83,28 +86,47 @@ pub struct Limits {
 }
 
 /// The rooms a relay serves. Shared, so it can be replaced while running (SIGHUP).
-#[derive(Clone, Debug, Default)]
-pub struct AllowList(Arc<RwLock<HashSet<String>>>);
+#[derive(Clone, Debug)]
+pub struct AllowList {
+    rooms: Arc<RwLock<HashSet<String>>>,
+    /// Bumped on every `set`, so live sockets can check whether their room is still listed.
+    gen: Arc<watch::Sender<u64>>,
+}
+
+impl Default for AllowList {
+    fn default() -> Self {
+        AllowList::new([])
+    }
+}
 
 impl AllowList {
     pub fn new(rooms: impl IntoIterator<Item = String>) -> AllowList {
-        AllowList(Arc::new(RwLock::new(rooms.into_iter().collect())))
+        AllowList {
+            rooms: Arc::new(RwLock::new(rooms.into_iter().collect())),
+            gen: Arc::new(watch::channel(0).0),
+        }
     }
 
-    /// Replace the rooms; hosts already registered stay until they reconnect.
+    /// Replace the list; every socket of a room no longer listed is closed at once.
     pub fn set(&self, rooms: impl IntoIterator<Item = String>) {
-        *self.0.write().unwrap_or_else(|e| e.into_inner()) = rooms.into_iter().collect();
+        *self.rooms.write().unwrap_or_else(|e| e.into_inner()) = rooms.into_iter().collect();
+        self.gen.send_modify(|g| *g += 1);
+    }
+
+    /// Changes on every `set`.
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.gen.subscribe()
     }
 
     pub fn allows(&self, room: &str) -> bool {
-        self.0
+        self.rooms
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .contains(room)
     }
 
     pub fn len(&self) -> usize {
-        self.0.read().unwrap_or_else(|e| e.into_inner()).len()
+        self.rooms.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -198,6 +220,26 @@ impl State {
     /// Whether hosts may register `room` (always, without an allow-list).
     fn allowed(&self, room: &str) -> bool {
         self.limits.allow.as_ref().is_none_or(|a| a.allows(room))
+    }
+
+    /// Resolves once an allow-list reload drops `room`; never without an allow-list.
+    /// It checks before it waits, and that order matters: a socket that starts after the
+    /// reload (a handoff that landed just before it) is stopped on its first poll.
+    /// A quick drop-and-restore between two polls drops nothing.
+    async fn disallowed(&self, room: &str) {
+        let Some(list) = &self.limits.allow else {
+            return std::future::pending().await;
+        };
+        // Subscribed before the check: a reload right after the check still wakes the wait.
+        let mut rx = list.subscribe();
+        loop {
+            if !list.allows(room) {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+        }
     }
 
     fn count(&self, upgrade: bool) -> &Mutex<HashMap<IpAddr, usize>> {
@@ -305,18 +347,19 @@ fn route(path: &str, secret: Option<&str>) -> Option<Route> {
     let parts: Vec<&str> = path.strip_prefix('/')?.split('/').collect();
     let room = secret.and_then(room_of_secret);
     Some(match parts.as_slice() {
-        ["v1", "host"] => match room {
+        // Each role-neutral path aliases the phone-era one.
+        ["v1", "host"] | ["v1", "room"] => match room {
             Some(room) => Route::Control(room),
             None => Route::BadId,
         },
-        ["v1", "phone", r] if valid_id(r) => Route::Phone(r.to_string()),
+        ["v1", "phone", r] | ["v1", "dial", r] if valid_id(r) => Route::Phone(r.to_string()),
         // Anything that isn't a live connection id (a secret-like segment included) simply
         // finds nothing: 4404.
-        ["v1", "host", id] => match room {
+        ["v1", "host", id] | ["v1", "room", id] => match room {
             Some(room) => Route::Data(room, id.to_string()),
             None => Route::BadId,
         },
-        ["v1", "phone", _] => Route::BadId,
+        ["v1", "phone" | "dial", _] => Route::BadId,
         _ => return None,
     })
 }
@@ -430,15 +473,27 @@ async fn connection(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
             close(ws, CLOSE_OFFLINE, "host offline").await
         }
         Route::Phone(room) => phone(state, ws, room, guard).await,
+        Route::Data(room, _) if !state.allowed(&room) => {
+            close(ws, CLOSE_FORBIDDEN, "room not allowed").await
+        }
         Route::Data(room, id) => {
             let tx = locked(&state.rooms)
                 .get_mut(&room)
                 .and_then(|r| r.pending.remove(&id));
+            // A reload since the check above may have removed the entry or the waiting dialer:
+            // check again before choosing the code.
             match tx {
+                None if !state.allowed(&room) => {
+                    close(ws, CLOSE_FORBIDDEN, "room not allowed").await
+                }
                 None => close(ws, CLOSE_OFFLINE, "unknown connection").await,
                 Some(tx) => {
                     if let Err(h) = tx.send(Handoff { ws, _guard: guard }) {
-                        close(h.ws, CLOSE_OFFLINE, "phone gone").await;
+                        if state.allowed(&room) {
+                            close(h.ws, CLOSE_OFFLINE, "phone gone").await;
+                        } else {
+                            close(h.ws, CLOSE_FORBIDDEN, "room not allowed").await;
+                        }
                     }
                 }
             }
@@ -503,18 +558,30 @@ async fn control(state: Arc<State>, mut ws: Ws, room: String, _guard: IpGuard) {
     let mut replaced = false;
     let mut violation = false;
     let mut quiet = false;
+    let mut dropped = false;
     loop {
+        // The two sends below race a reload too: an owner that stopped reading would otherwise
+        // hold a dropped room open for up to WRITE_TIMEOUT. Known gap: no test covers a send
+        // blocked that way (it needs a controllable sink in place of the real socket).
         tokio::select! {
             id = rx.recv() => match id {
                 Some(id) => {
                     let text = format!("{{\"incoming\":\"{id}\"}}");
-                    if !send(&mut ws, Message::Text(text.into())).await { break }
+                    let sent = tokio::select! {
+                        ok = send(&mut ws, Message::Text(text.into())) => ok,
+                        _ = state.disallowed(&room) => { dropped = true; false }
+                    };
+                    if !sent { break }
                 }
                 None => { replaced = true; break }
             },
             _ = tick.tick() => {
                 if heard.elapsed() >= idle { quiet = true; break }
-                if !send(&mut ws, Message::Ping(Vec::new().into())).await { break }
+                let sent = tokio::select! {
+                    ok = send(&mut ws, Message::Ping(Vec::new().into())) => ok,
+                    _ = state.disallowed(&room) => { dropped = true; false }
+                };
+                if !sent { break }
             }
             m = ws.next() => match m {
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => heard = Instant::now(),
@@ -522,6 +589,7 @@ async fn control(state: Arc<State>, mut ws: Ws, room: String, _guard: IpGuard) {
                 // The host says nothing on the control socket.
                 Some(Ok(_)) => { violation = true; break }
             },
+            _ = state.disallowed(&room) => { dropped = true; break }
         }
     }
     if replaced {
@@ -530,10 +598,15 @@ async fn control(state: Arc<State>, mut ws: Ws, room: String, _guard: IpGuard) {
     }
     {
         let mut rooms = locked(&state.rooms);
+        // Only our own entry: a newer owner is never evicted.
         if rooms.get(&room).is_some_and(|r| r.gen == gen) {
             // Dropping the pending senders fails the waiting phones right away.
             rooms.remove(&room);
         }
+    }
+    if dropped {
+        log(&room, "room dropped by reload");
+        return close(ws, CLOSE_FORBIDDEN, "room not allowed").await;
     }
     log(&room, "host gone");
     if violation {
@@ -618,6 +691,7 @@ async fn phone(state: Arc<State>, ws: Ws, room: String, guard: IpGuard) {
                 Some(Ok(Message::Close(_))) => break Waited::PhoneClosed,
                 _ => break Waited::PhoneGone,
             },
+            _ = state.disallowed(&room) => break Waited::Dropped,
         }
     };
     if !matches!(waited, Waited::Host(_) | Waited::HostGone) {
@@ -628,7 +702,8 @@ async fn phone(state: Arc<State>, ws: Ws, room: String, guard: IpGuard) {
     match waited {
         Waited::Host(host) => {
             log(&room, "spliced");
-            let how = splice(ws, host.ws, state.limits.idle, early).await;
+            let stop = state.disallowed(&room);
+            let how = splice(ws, host.ws, state.limits.idle, early, stop).await;
             drop(guard);
             log(&room, &format!("pair closed: {how}"));
         }
@@ -647,7 +722,24 @@ async fn phone(state: Arc<State>, ws: Ws, room: String, guard: IpGuard) {
             close(ws, CLOSE_TIMEOUT, "splice timeout").await;
         }
         Waited::Refuse(code, why) => close(ws, code, why).await,
+        Waited::Dropped => {
+            // Our pending entry is gone (above), so no new handoff can come; one sent before
+            // that is still in the channel and gets its close code too.
+            rx.close();
+            let buffered = take_buffered(&mut rx);
+            // Together: each close waits for its peer, and the owner mustn't delay the dialer.
+            tokio::join!(close(ws, CLOSE_OFFLINE, "host offline"), async {
+                if let Some(h) = buffered {
+                    close(h.ws, CLOSE_FORBIDDEN, "room not allowed").await
+                }
+            });
+        }
     }
+}
+
+/// After `rx.close()`: a handoff sent before the close, but not yet received.
+fn take_buffered<T>(rx: &mut oneshot::Receiver<T>) -> Option<T> {
+    rx.try_recv().ok()
 }
 
 enum Waited {
@@ -658,6 +750,8 @@ enum Waited {
     PhoneClosed,
     Timeout,
     Refuse(u16, &'static str),
+    /// An allow-list reload dropped the room.
+    Dropped,
 }
 
 /// Milliseconds since `base` of the last frame received from one leg.
@@ -751,22 +845,43 @@ fn verdict(e: End) -> Verdict {
 /// Carry the pair until either side ends or either leg is silent for `idle`: the relay pings
 /// each leg every `idle / 3`, and a leg that answers nothing is dead. Returns why it ended.
 /// `early` is what the phone sent while waiting; it goes to the host first, unchanged.
-async fn splice(a: Ws, b: Ws, idle: Duration, early: Vec<Message>) -> &'static str {
+/// `stop` resolving (a reload dropped the room) ends the pair with 4404 to `a` and 4403 to `b`.
+/// It is raced in here, never by cancelling the splice from outside: the splice owns both
+/// sockets, and dropping it would drop them without a close frame.
+async fn splice(
+    a: Ws,
+    b: Ws,
+    idle: Duration,
+    early: Vec<Message>,
+    stop: impl Future<Output = ()>,
+) -> &'static str {
+    tokio::pin!(stop);
+    let dropped = || -> Verdict {
+        (
+            frame(CLOSE_OFFLINE, "host offline"),
+            frame(CLOSE_FORBIDDEN, "room not allowed"),
+            "room dropped by reload",
+        )
+    };
     let (a_tx, mut a_rx) = a.split();
     let (b_tx, mut b_rx) = b.split();
     let (a_tx, b_tx): (Sink, Sink) = (a_tx.into(), b_tx.into());
     let base = Instant::now();
     let (a_act, b_act) = (Activity::new(base), Activity::new(base));
-    let mut flushed = true;
+    // None: all flushed; else how the pair ends.
+    let mut early_end: Option<Verdict> = None;
     for m in early {
-        if !send_on(&b_tx, m).await {
-            flushed = false;
-            break;
+        tokio::select! {
+            ok = send_on(&b_tx, m) => if !ok {
+                early_end = Some((frame(CLOSE_TIMEOUT, "peer stalled"), None, "peer stalled"));
+                break;
+            },
+            _ = &mut stop => { early_end = Some(dropped()); break }
         }
     }
     // (close for a, close for b, reason)
-    let (to_a, to_b, why) = if !flushed {
-        (frame(CLOSE_TIMEOUT, "peer stalled"), None, "peer stalled")
+    let (to_a, to_b, why) = if let Some(end) = early_end {
+        end
     } else {
         let watch = async {
             loop {
@@ -805,6 +920,7 @@ async fn splice(a: Ws, b: Ws, idle: Duration, early: Vec<Message>) -> &'static s
             } else {
                 (frame(CLOSE_TIMEOUT, "peer stalled"), None, "peer stalled")
             },
+            _ = &mut stop => dropped(),
         }
     };
     let (mut a_tx, mut b_tx) = (a_tx.into_inner(), b_tx.into_inner());
@@ -916,5 +1032,28 @@ mod tests {
         assert!(matches!(route("/v1/host/abc", None), Some(Route::BadId)));
         assert!(route("/v2/host", s).is_none());
         assert!(room_of_secret(&"A".repeat(44)).is_none());
+
+        // The role-neutral aliases reach the same routes.
+        let id = "AAAAAAAAAAAAAAAAAAAAAA";
+        assert!(matches!(route("/v1/room", s), Some(Route::Control(r)) if r == room));
+        assert!(
+            matches!(route(&format!("/v1/room/{id}"), s), Some(Route::Data(r, i)) if r == room && i == id)
+        );
+        assert!(
+            matches!(route(&format!("/v1/dial/{room}"), None), Some(Route::Phone(r)) if r == room)
+        );
+        assert!(matches!(route("/v1/room", None), Some(Route::BadId)));
+        assert!(matches!(route("/v1/dial/x", None), Some(Route::BadId)));
+    }
+
+    #[test]
+    fn buffered_handoff_is_taken_after_close() {
+        let (tx, mut rx) = oneshot::channel::<u8>();
+        tx.send(7).unwrap();
+        rx.close();
+        assert_eq!(take_buffered(&mut rx), Some(7));
+        let (_tx, mut rx) = oneshot::channel::<u8>();
+        rx.close();
+        assert_eq!(take_buffered(&mut rx), None);
     }
 }
