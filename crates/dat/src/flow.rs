@@ -4621,7 +4621,7 @@ mod tests {
             use crate::worker::remote::{RemoteExecutor, Timing, Transport};
             let ms = std::time::Duration::from_millis;
             let remote = RemoteExecutor::new("w", self.laptop.path(), Transport::Unix(self.socket()), 1).unwrap()
-                .with_relay_exe(self.dat.clone()).with_timing(Timing { base: ms(50), max: ms(200), give_up: ms(give_up_ms) });
+                .with_pipe_exe(self.dat.clone()).with_timing(Timing { base: ms(50), max: ms(200), give_up: ms(give_up_ms) });
             let conn = db::open(&self.laptop.path().join("data/state.db")).unwrap();
             let mut app = test_app(self.laptop.path(), profile::load(self.laptop.path(), "t").unwrap(), conn);
             let mut lead = crate::worker::testing::agent();

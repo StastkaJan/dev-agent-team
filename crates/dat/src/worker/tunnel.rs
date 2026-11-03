@@ -1,5 +1,5 @@
 //! git's smart protocol through the RPC (spec §5). Both sides run plain git: the fetching side
-//! uses an `ext::` URL whose command is `dat worker relay`, which pipes git's stdio into a dat
+//! uses an `ext::` URL whose command is `dat worker git-pipe`, which pipes git's stdio into a dat
 //! socket; the other side runs `git upload-pack`, showing only what the fetch may take. Bytes
 //! travel as `chunk` messages. No bundles, and the worker never holds credentials or contacts a
 //! forge. The tunnel speaks protocol v0: git sets no `GIT_PROTOCOL` for `ext::` commands, and
@@ -33,10 +33,10 @@ pub fn ext_url(argv: &[String]) -> String {
     format!("ext::{}", argv.iter().map(esc).collect::<Vec<_>>().join(" "))
 }
 
-/// `dat worker relay` for tunnel `id`; callers check `id` with `ops::valid_id`.
-pub fn relay_argv(exe: &Path, socket: &Path, id: &str) -> Vec<String> {
+/// `dat worker git-pipe` for tunnel `id`; callers check `id` with `ops::valid_id`.
+pub fn pipe_argv(exe: &Path, socket: &Path, id: &str) -> Vec<String> {
     debug_assert!(super::ops::valid_id(id), "tunnel id {id:?}");
-    vec![exe.display().to_string(), "worker".into(), "relay".into(), "--socket".into(), socket.display().to_string(), "--id".into(), id.into()]
+    vec![exe.display().to_string(), "worker".into(), "git-pipe".into(), "--socket".into(), socket.display().to_string(), "--id".into(), id.into()]
 }
 
 pub fn has_commit(git_dir: &Path, sha: &str) -> bool {
@@ -238,9 +238,9 @@ mod tests {
 
     #[test]
     fn ext_urls_escape_spaces_and_percent_signs() {
-        let argv = ["/a b/dat", "worker", "relay", "--id", "x%y"].map(String::from);
-        assert_eq!(ext_url(&argv), "ext::/a% b/dat worker relay --id x%%y");
-        assert_eq!(relay_argv(Path::new("/bin/dat"), Path::new("/s.sock"), "t1"), ["/bin/dat", "worker", "relay", "--socket", "/s.sock", "--id", "t1"]);
+        let argv = ["/a b/dat", "worker", "git-pipe", "--id", "x%y"].map(String::from);
+        assert_eq!(ext_url(&argv), "ext::/a% b/dat worker git-pipe --id x%%y");
+        assert_eq!(pipe_argv(Path::new("/bin/dat"), Path::new("/s.sock"), "t1"), ["/bin/dat", "worker", "git-pipe", "--socket", "/s.sock", "--id", "t1"]);
     }
 
     #[tokio::test]

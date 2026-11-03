@@ -101,9 +101,12 @@ pub enum Msg {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         eof: bool,
     },
-    /// First line from `dat worker relay`: which tunnel it is. `git_protocol` forwards
+    /// First line from `dat worker git-pipe`: which tunnel it is. `git_protocol` forwards
     /// `GIT_PROTOCOL` if git sets it; for `ext::` it doesn't, so tunnels speak protocol v0.
-    Relay {
+    /// The wire key stays `relay` (spec §10.4): old and new helpers and daemons meet in both
+    /// directions during an update.
+    #[serde(rename = "relay", alias = "pipe")]
+    Pipe {
         id: String,
         #[serde(default)]
         git_protocol: String,
@@ -264,9 +267,34 @@ mod tests {
         wire(&Msg::Pong(4), r#"{"pong":4}"#);
         wire(&Msg::chunk("t", 0, b"hi"), r#"{"chunk":{"id":"t","seq":0,"b64":"aGk="}}"#);
         wire(&Msg::chunk_eof("t", 1), r#"{"chunk":{"id":"t","seq":1,"eof":true}}"#);
-        wire(&Msg::Relay { id: "t".into(), git_protocol: "version=2".into() }, r#"{"relay":{"id":"t","git_protocol":"version=2"}}"#);
         wire(&Msg::Status(json!({"repos": []})), r#"{"status":{"repos":[]}}"#);
         wire(&Msg::Capacity(json!({"version": "0.1.0"})), r#"{"capacity":{"version":"0.1.0"}}"#);
+    }
+
+    #[test]
+    fn the_git_pipe_keeps_its_relay_wire_spelling() {
+        wire(&Msg::Pipe { id: "t".into(), git_protocol: "version=2".into() }, r#"{"relay":{"id":"t","git_protocol":"version=2"}}"#);
+        let parsed: Msg = serde_json::from_str(r#"{"pipe":{"id":"t"}}"#).unwrap();
+        assert_eq!(parsed, Msg::Pipe { id: "t".into(), git_protocol: String::new() });
+    }
+
+    /// The worker protocol registry, mirrored from relay spec §10.4. A plan that changes the
+    /// wire takes the next free row here (and in the spec) in the same change, and marks it
+    /// Implemented when it sets VERSION.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Row { Implemented, Reserved }
+    const REGISTRY: &[(u32, Row)] = &[
+        (2, Row::Implemented), // blobs, ChangedFiles, detached prepare_worktree
+        (3, Row::Reserved),    // spec A R1: via principal, op owner, forbidden:, updating:, admin
+        (4, Row::Reserved),    // spec B B2b: content_have/put, JobSpec.skills, content_missing:
+    ];
+
+    #[test]
+    fn the_protocol_registry_is_unique_and_matches_version() {
+        let mut seen = std::collections::HashSet::new();
+        assert!(REGISTRY.iter().all(|(v, _)| seen.insert(*v)), "versions are allocated once");
+        let top = REGISTRY.iter().filter(|(_, r)| *r == Row::Implemented).map(|(v, _)| *v).max();
+        assert_eq!(top, Some(VERSION), "VERSION is the highest implemented row (spec §10.4)");
     }
 
     #[test]

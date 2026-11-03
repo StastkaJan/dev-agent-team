@@ -261,9 +261,11 @@ enum WorkerCmd {
     Daemon,
     /// Pipe stdio to the daemon socket, starting the daemon if needed (on the worker).
     Rpc,
-    /// git ext:: transport helper: pipes git's protocol into a dat tunnel socket.
-    #[command(hide = true)]
-    Relay {
+    /// git ext:: transport helper: pipes git's protocol into a dat tunnel socket. `relay` is
+    /// its old name, kept for one release: ext:: URLs built by a running daemon name it
+    /// (spec §10.4).
+    #[command(name = "git-pipe", alias = "relay", hide = true)]
+    GitPipe {
         #[arg(long)]
         socket: PathBuf,
         #[arg(long)]
@@ -432,7 +434,7 @@ enum McpCmd {
 impl WorkerCmd {
     /// Runs on the worker, with the worker's root: no bundle, no profile, no DB.
     fn on_worker(&self) -> bool {
-        matches!(self, WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::Relay { .. } | WorkerCmd::SetupImage { .. } | WorkerCmd::SetupLabels)
+        matches!(self, WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::GitPipe { .. } | WorkerCmd::SetupImage { .. } | WorkerCmd::SetupLabels)
     }
 }
 
@@ -446,9 +448,9 @@ async fn main() -> Result<()> {
         }
     }
     let cli = Cli::parse();
-    // git runs the relay inside a repository, which is no dat root: nothing to resolve.
-    if let Cmd::Worker { action: WorkerCmd::Relay { socket, id } } = &cli.cmd {
-        return worker::pipe::relay(socket, id);
+    // git runs the git-pipe helper inside a repository, which is no dat root: nothing to resolve.
+    if let Cmd::Worker { action: WorkerCmd::GitPipe { socket, id } } = &cli.cmd {
+        return worker::pipe::git_pipe(socket, id);
     }
     // A worker root is always named (the laptop passes it): no guessing a bundle on a worker.
     // It may not exist yet the first time the laptop connects.
@@ -560,7 +562,7 @@ async fn main() -> Result<()> {
                     std::process::exit(1);
                 }
             }
-            WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::Relay { .. } | WorkerCmd::SetupImage { .. } | WorkerCmd::SetupLabels => unreachable!("dispatched above"),
+            WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::GitPipe { .. } | WorkerCmd::SetupImage { .. } | WorkerCmd::SetupLabels => unreachable!("dispatched above"),
         },
         // Outlives each `App` the loop rebuilds on a settings change.
         Cmd::Serve { max_jobs, model } => { let shared = flow::ServeShared::default(); loop {
@@ -1075,6 +1077,15 @@ fn placement(choice: &host::HostChoice) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_git_pipe_answers_to_its_old_name() {
+        use clap::Parser;
+        for name in ["git-pipe", "relay"] {
+            let cli = Cli::try_parse_from(["dat", "worker", name, "--socket", "/s", "--id", "t"]).unwrap();
+            assert!(matches!(cli.cmd, Cmd::Worker { action: WorkerCmd::GitPipe { .. } }), "{name}");
+        }
+    }
 
     #[test]
     fn every_start_takes_on() {

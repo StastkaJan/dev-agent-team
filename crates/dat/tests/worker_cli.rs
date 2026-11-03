@@ -1,5 +1,5 @@
 //! `dat worker rpc` and `dat worker daemon` as processes (spec §4.1). Its presence also makes
-//! cargo build target/debug/dat, which unit tests use as the git tunnel's relay.
+//! cargo build target/debug/dat, which unit tests use as the git tunnel's git-pipe.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -131,11 +131,11 @@ fn worker_processes_need_a_root() {
 }
 
 #[test]
-fn worker_help_hides_the_relay_and_setup_image() {
+fn worker_help_hides_the_git_pipe_and_setup_image() {
     let out = Command::new(DAT).args(["worker", "--help"]).output().unwrap();
     let help = String::from_utf8_lossy(&out.stdout);
     assert!(help.contains("daemon") && help.contains("rpc"), "{help}");
-    assert!(!help.contains("relay") && !help.contains("setup-image") && !help.contains("setup-labels"), "{help}");
+    assert!(!help.contains("relay") && !help.contains("git-pipe") && !help.contains("setup-image") && !help.contains("setup-labels"), "{help}");
 }
 
 /// A laptop bundle with profile `t`, whose local layer is `local`.

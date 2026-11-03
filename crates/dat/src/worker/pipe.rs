@@ -1,5 +1,5 @@
 //! Thin stdio ↔ unix-socket pipes (spec §4.1). `dat worker rpc` is what the laptop runs over
-//! SSH: when SSH drops, only this pipe dies, the daemon and its ops carry on. `dat worker relay`
+//! SSH: when SSH drops, only this pipe dies, the daemon and its ops carry on. `dat worker git-pipe`
 //! is the command of git's `ext::` URLs: it announces its tunnel, then pipes git's protocol.
 //! Plain threads: the bytes are copied as they come, nothing is parsed.
 
@@ -25,11 +25,11 @@ pub fn rpc(root: &Path) -> Result<()> {
     pipe_stdio(stream)
 }
 
-/// `dat worker relay`: one git tunnel end. `GIT_PROTOCOL` is forwarded if git sets it (for
+/// `dat worker git-pipe`: one git tunnel end. `GIT_PROTOCOL` is forwarded if git sets it (for
 /// `ext::` it doesn't, so tunnels speak protocol v0).
-pub fn relay(socket: &Path, id: &str) -> Result<()> {
-    let mut s = UnixStream::connect(socket).with_context(|| format!("relay: connect {}", socket.display()))?;
-    let header = proto::encode(&Msg::Relay { id: id.into(), git_protocol: std::env::var("GIT_PROTOCOL").unwrap_or_default() });
+pub fn git_pipe(socket: &Path, id: &str) -> Result<()> {
+    let mut s = UnixStream::connect(socket).with_context(|| format!("git-pipe: connect {}", socket.display()))?;
+    let header = proto::encode(&Msg::Pipe { id: id.into(), git_protocol: std::env::var("GIT_PROTOCOL").unwrap_or_default() });
     s.write_all(format!("{header}\n").as_bytes())?;
     pipe_stdio(s)
 }

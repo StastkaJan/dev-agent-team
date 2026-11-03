@@ -65,7 +65,7 @@ struct Live {
     task: AbortHandle,
 }
 
-/// One git tunnel end on this worker: a relay socket (the worker's fetch) or upload-pack
+/// One git tunnel end on this worker: a pipe socket (the worker's fetch) or upload-pack
 /// (the laptop's fetch-back).
 pub(crate) struct Tunnel {
     /// Bytes for the local end; `None` closes its input.
@@ -117,7 +117,7 @@ struct UploadArgs {
     branch: String,
 }
 
-/// Removes a tunnel (and its pending relay) when its op ends, however it ends.
+/// Removes a tunnel (and its pending pipe) when its op ends, however it ends.
 struct TunnelCleanup<'a> {
     daemon: &'a Daemon,
     id: String,
@@ -125,7 +125,7 @@ struct TunnelCleanup<'a> {
 
 impl Drop for TunnelCleanup<'_> {
     fn drop(&mut self) {
-        self.daemon.relays.lock().unwrap().remove(&self.id);
+        self.daemon.pipes.lock().unwrap().remove(&self.id);
         self.daemon.tunnels.lock().unwrap().remove(&self.id);
     }
 }
@@ -135,12 +135,12 @@ pub struct Daemon {
     name: String,
     exec: Arc<dyn Executor>,
     pub(crate) ops: OpStore,
-    /// `dat` binary git runs as the tunnel relay (code sync).
-    relay_exe: PathBuf,
+    /// `dat` binary git runs as the tunnel pipe (code sync).
+    pipe_exe: PathBuf,
     live: Mutex<HashMap<String, Live>>,
     pub(crate) tunnels: Mutex<HashMap<String, Tunnel>>,
-    /// Tunnel id → (the `sync_code` op whose git fetch will run the relay, its session).
-    pub(crate) relays: Mutex<HashMap<String, (String, u64)>>,
+    /// Tunnel id → (the `sync_code` op whose git fetch will run the pipe, its session).
+    pub(crate) pipes: Mutex<HashMap<String, (String, u64)>>,
     /// Session id → its reader and writer tasks.
     sessions: Mutex<HashMap<u64, Vec<AbortHandle>>>,
     next_session: AtomicU64,
@@ -195,14 +195,14 @@ impl Handle {
 /// Starts serving `root` in this process. Ops the previous daemon left running are failed.
 /// In-process daemons are for tests; `run` is the real one.
 #[cfg(test)]
-pub async fn spawn(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: PathBuf) -> Result<Handle> {
-    serve(root, name, exec, relay_exe, None).await
+pub async fn spawn(root: &Path, name: &str, exec: Arc<dyn Executor>, pipe_exe: PathBuf) -> Result<Handle> {
+    serve(root, name, exec, pipe_exe, None).await
 }
 
 /// `spawn` whose status reports `docker`'s (a `testing::labelled_docker`) images.
 #[cfg(test)]
-pub async fn spawn_reporting(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: PathBuf, docker: &Path) -> Result<Handle> {
-    serve(root, name, exec, relay_exe, Some(docker.display().to_string())).await
+pub async fn spawn_reporting(root: &Path, name: &str, exec: Arc<dyn Executor>, pipe_exe: PathBuf, docker: &Path) -> Result<Handle> {
+    serve(root, name, exec, pipe_exe, Some(docker.display().to_string())).await
 }
 
 /// `spawn` with a (fake) host docker: stale cleanup, thaws.
@@ -213,7 +213,7 @@ async fn spawn_with_docker(root: &Path, exec: Arc<dyn Executor>, docker: &str) -
 
 /// `spawn`; with `host_docker`, what the previous daemon left behind goes too (`remove_stale`),
 /// before the socket binds, so no new op can race those leftovers.
-async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: PathBuf, host_docker: Option<String>) -> Result<Handle> {
+async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, pipe_exe: PathBuf, host_docker: Option<String>) -> Result<Handle> {
     use std::os::unix::fs::PermissionsExt;
     let dir = root.join("data/worker");
     std::fs::create_dir_all(&dir)?;
@@ -243,8 +243,8 @@ async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: Path
     let listener = UnixListener::bind(&sock).with_context(|| format!("listen on {}", sock.display()))?;
     std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))?;
     let daemon = Arc::new(Daemon {
-        root: root.to_path_buf(), name: name.into(), exec, ops, relay_exe,
-        live: Mutex::new(HashMap::new()), tunnels: Mutex::new(HashMap::new()), relays: Mutex::new(HashMap::new()),
+        root: root.to_path_buf(), name: name.into(), exec, ops, pipe_exe,
+        live: Mutex::new(HashMap::new()), tunnels: Mutex::new(HashMap::new()), pipes: Mutex::new(HashMap::new()),
         sessions: Mutex::new(HashMap::new()), next_session: AtomicU64::new(1),
         worktrees, owners_lock: tokio::sync::Mutex::new(()), turns: Mutex::new(HashMap::new()),
         jobs_lock: Mutex::new(()), host_docker,
@@ -290,10 +290,10 @@ pub async fn run(root: &Path) -> Result<()> {
     };
     // Config first: a daemon that can't start leaves no pid file naming a dead process.
     let exec = Arc::new(LocalExecutor { root: root.to_path_buf(), boxes: worker_boxes(root)?, owned_only: true });
-    let relay_exe = std::env::current_exe()?;
+    let pipe_exe = std::env::current_exe()?;
     let pid_file = root.join("data/worker/daemon.pid");
     std::fs::write(&pid_file, std::process::id().to_string())?;
-    let handle = match serve(root, &crate::worker::hostname(), exec, relay_exe, Some("docker".into())).await {
+    let handle = match serve(root, &crate::worker::hostname(), exec, pipe_exe, Some("docker".into())).await {
         Ok(h) => h,
         Err(e) => {
             let _ = std::fs::remove_file(&pid_file);
@@ -551,7 +551,7 @@ impl Daemon {
             tasks.iter().for_each(AbortHandle::abort); // the writer goes with the reader
         }
         // Tunnels never outlive their connection: both gits fail, the laptop starts a new op.
-        self.relays.lock().unwrap().retain(|_, (_, s)| *s != id);
+        self.pipes.lock().unwrap().retain(|_, (_, s)| *s != id);
         self.tunnels.lock().unwrap().retain(|_, t| t.owner != Some(id) && t.op_session != id);
     }
 
@@ -579,7 +579,7 @@ impl Daemon {
                 }
                 self.rpc_loop(sid, client, r, w).await
             }
-            Msg::Relay { id, git_protocol } => self.relay_session(id, git_protocol, r, w),
+            Msg::Pipe { id, git_protocol } => self.pipe_session(id, git_protocol, r, w),
             other => bail!("expected hello, got {other:?}"),
         }
     }
@@ -1217,10 +1217,10 @@ impl Daemon {
         Ok(out)
     }
 
-    /// A relay process git started for a `sync_code` fetch: register its tunnel and tell the
-    /// laptop, which starts upload-pack and sends the first chunk. Each relay id is good once.
-    fn relay_session(&self, id: String, git_protocol: String, r: BufReader<OwnedReadHalf>, w: OwnedWriteHalf) -> Result<()> {
-        let (op, op_session) = self.relays.lock().unwrap().remove(&id).with_context(|| format!("relay for unknown tunnel {id:?}"))?;
+    /// A git-pipe process git started for a `sync_code` fetch: register its tunnel and tell the
+    /// laptop, which starts upload-pack and sends the first chunk. Each pipe id is good once.
+    fn pipe_session(&self, id: String, git_protocol: String, r: BufReader<OwnedReadHalf>, w: OwnedWriteHalf) -> Result<()> {
+        let (op, op_session) = self.pipes.lock().unwrap().remove(&id).with_context(|| format!("git-pipe for unknown tunnel {id:?}"))?;
         let (tx, rx) = mpsc::channel(super::remote::TUNNEL_CAP);
         {
             // Under the tunnels lock: `end_session` either sees this tunnel or ran before the check.
@@ -1342,8 +1342,8 @@ impl Daemon {
             let tid = format!("{op}-t");
             ensure!(super::ops::valid_id(&tid), "sync: op id {op:?} is too long for a tunnel id");
             let _cleanup = TunnelCleanup { daemon: self, id: tid.clone() };
-            self.relays.lock().unwrap().insert(tid.clone(), (op.to_string(), session));
-            let url = tunnel::ext_url(&tunnel::relay_argv(&self.relay_exe, &socket_path(&self.root), &tid));
+            self.pipes.lock().unwrap().insert(tid.clone(), (op.to_string(), session));
+            let url = tunnel::ext_url(&tunnel::pipe_argv(&self.pipe_exe, &socket_path(&self.root), &tid));
             let refspecs: Vec<String> = missing.iter().map(|w| format!("+refs/dat-export/{}/{w}:refs/dat-sync/{w}", spec.export)).collect();
             tunnel::fetch(&bare, &url, &refspecs, Some(spec.depth)).await?;
             for w in &missing {
@@ -2098,22 +2098,22 @@ exit 0
         a.send(&Msg::Ping(1)).await;
         assert_eq!(a.recv().await, Some(Msg::Pong(1)));
         assert!(!d.daemon.tunnels.lock().unwrap().contains_key("t1"));
-        // Relay ids are good once, and only while their session lives.
+        // Pipe ids are good once, and only while their session lives.
         let (tx, _rx) = mpsc::channel(4);
         d.daemon.tunnels.lock().unwrap().insert("t2".into(), Tunnel { to_local: tx, from_local: None, owner: None, op_session: sa, seq_in: SeqGate::new(0), op: "op".into(), budget: None });
-        d.daemon.relays.lock().unwrap().insert("t3".into(), ("op".into(), sa));
+        d.daemon.pipes.lock().unwrap().insert("t3".into(), ("op".into(), sa));
         drop(a);
         for _ in 0..100 {
-            if d.daemon.tunnels.lock().unwrap().is_empty() && d.daemon.relays.lock().unwrap().is_empty() {
+            if d.daemon.tunnels.lock().unwrap().is_empty() && d.daemon.pipes.lock().unwrap().is_empty() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(d.daemon.tunnels.lock().unwrap().is_empty(), "the tunnel died with its session");
-        assert!(d.daemon.relays.lock().unwrap().is_empty(), "and so did its pending relay");
-        let mut relay = Client::connect(&sock).await;
-        relay.send(&Msg::Relay { id: "t3".into(), git_protocol: String::new() }).await;
-        assert_eq!(relay.recv().await, None, "an unknown relay is hung up on");
+        assert!(d.daemon.pipes.lock().unwrap().is_empty(), "and so did its pending pipe");
+        let mut pipe = Client::connect(&sock).await;
+        pipe.send(&Msg::Pipe { id: "t3".into(), git_protocol: String::new() }).await;
+        assert_eq!(pipe.recv().await, None, "an unknown pipe is hung up on");
     }
 
     #[tokio::test]

@@ -445,7 +445,7 @@ pub struct RemoteExecutor {
     root: PathBuf,
     transport: Transport,
     timing: Timing,
-    pub(crate) relay_exe: PathBuf,
+    pub(crate) pipe_exe: PathBuf,
     /// Agent jobs at once on this worker (its `jobs:`); `--max-jobs` doesn't count them.
     jobs: Semaphore,
     current: Mutex<Option<Arc<Conn>>>,
@@ -477,7 +477,7 @@ impl RemoteExecutor {
     pub fn new(name: &str, root: &Path, transport: Transport, jobs: usize) -> Result<Self> {
         Ok(Self {
             name: name.into(), root: root.to_path_buf(), transport, timing: Timing::default(),
-            relay_exe: std::env::current_exe()?, jobs: Semaphore::new(jobs.max(1)),
+            pipe_exe: std::env::current_exe()?, jobs: Semaphore::new(jobs.max(1)),
             current: Mutex::new(None), connecting: tokio::sync::Mutex::new(()),
             lost_since: Mutex::new(None),
             refs_sent: Mutex::new(HashMap::new()), refs_turns: Mutex::new(HashMap::new()),
@@ -494,8 +494,8 @@ impl RemoteExecutor {
     }
 
     #[cfg(test)]
-    pub fn with_relay_exe(mut self, exe: PathBuf) -> Self {
-        self.relay_exe = exe;
+    pub fn with_pipe_exe(mut self, exe: PathBuf) -> Self {
+        self.pipe_exe = exe;
         self
     }
 
@@ -1048,12 +1048,12 @@ impl RemoteExecutor {
         let sock = tmp.path().join("t.sock");
         let listener = tokio::net::UnixListener::bind(&sock)?;
         let id = runner::random_key()?;
-        let url = tunnel::ext_url(&tunnel::relay_argv(&self.relay_exe, &sock, &id));
+        let url = tunnel::ext_url(&tunnel::pipe_argv(&self.pipe_exe, &sock, &id));
         let fetch = tunnel::fetch(&spec.source, &url, refspecs, None);
         let serve = self.serve_fetch_back(listener, &id, spec);
         tokio::pin!(fetch, serve);
         // A git that fails first drops `serve`: its tunnel closes and its op is cancelled.
-        // A `serve` that fails first closes the relay's socket, and git fails soon after.
+        // A `serve` that fails first closes the git-pipe's socket, and git fails soon after.
         let mut fetched = None;
         let served = tokio::select! {
             s = &mut serve => s,
@@ -1071,21 +1071,21 @@ impl RemoteExecutor {
         fetched
     }
 
-    /// The laptop's end of one fetch-back tunnel: the relay git started on `listener`, and
+    /// The laptop's end of one fetch-back tunnel: the git-pipe git started on `listener`, and
     /// the worker's `upload_pack` op (tunnel id = op id) to its result.
     async fn serve_fetch_back(&self, listener: tokio::net::UnixListener, id: &str, spec: &FetchSpec) -> Result<()> {
         let (stream, _) = tokio::time::timeout(Duration::from_secs(60), listener.accept()).await
-            .map_err(|_| anyhow::anyhow!("git did not start the relay"))??;
+            .map_err(|_| anyhow::anyhow!("git did not start the git-pipe"))??;
         drop(listener);
         let (r, w) = stream.into_split();
         let mut r = BufReader::new(r);
         let header = match tokio::time::timeout(Duration::from_secs(30), proto::read_line_capped(&mut r, LINE_MAX)).await
-            .map_err(|_| anyhow::anyhow!("relay: no header"))?? {
+            .map_err(|_| anyhow::anyhow!("git-pipe: no header"))?? {
             Line::Text(l) => l,
-            other => bail!("relay: no header ({other:?})"),
+            other => bail!("git-pipe: no header ({other:?})"),
         };
-        let Msg::Relay { id: got, git_protocol } = proto::decode(&header)? else { bail!("relay: unexpected header {header:?}") };
-        ensure!(got == id, "relay for tunnel {got:?}, expected {id}");
+        let Msg::Pipe { id: got, git_protocol } = proto::decode(&header)? else { bail!("git-pipe: unexpected header {header:?}") };
+        ensure!(got == id, "git-pipe for tunnel {got:?}, expected {id}");
         let conn = self.conn().await?;
         let Ok(_follow) = conn.follows.acquire().await else { bail!("lost the worker connection during fetch-back") };
         let (tx, rx) = mpsc::channel(TUNNEL_CAP);
@@ -1222,7 +1222,7 @@ fn forward_box(sink: &crate::stack::Sink, data: &Value) {
 }
 
 /// One tunnel's local end on this machine. Dropped, it closes the tunnel and stops its
-/// tasks (and so the process they hold: upload-pack, or the relay's socket).
+/// tasks (and so the process they hold: upload-pack, or the git-pipe's socket).
 struct LocalTunnel {
     conn: Arc<Conn>,
     id: String,
@@ -1313,7 +1313,7 @@ impl Executor for RemoteExecutor {
                 let mut served: Option<LocalTunnel> = None;
                 let r = self.call_once(&op, "sync_code", &args, |conn, data| {
                     if let Some(t) = data.get("tunnel") {
-                        // The daemon's relay ids are good once: one tunnel per attempt.
+                        // The daemon's pipe ids are good once: one tunnel per attempt.
                         ensure!(served.is_none(), "worker {}: a second tunnel in one code sync", self.name);
                         served = Some(serve_upload_pack(conn, t["id"].as_str().unwrap_or_default(), &git_dir, &show)?);
                     }
@@ -2284,7 +2284,7 @@ mod tests {
         let local = LocalExecutor { root: worker.path().to_path_buf(), boxes: Default::default(), owned_only: true };
         let _d = daemon::spawn(worker.path(), "w", Arc::new(local), dat.clone()).await.unwrap();
         let r = RemoteExecutor::new("w", laptop.path(), Transport::Unix(socket_path(worker.path())), 1).unwrap()
-            .with_timing(fast()).with_relay_exe(dat);
+            .with_timing(fast()).with_pipe_exe(dat);
         let exec: &dyn Executor = &r;
         let sync = |want: &str| SyncSpec { repo: "calc".into(), wants: vec![want.into()], depth: 20,
             author_name: Some("Laptop User".into()), author_email: Some("me@example.invalid".into()), export: String::new(), source: src.clone(), branches: None };
@@ -2329,7 +2329,7 @@ mod tests {
             assert!(exec.fetch_commits(&bad).await.is_err());
         }
         let d = &_d.daemon;
-        assert!(d.tunnels.lock().unwrap().is_empty() && d.relays.lock().unwrap().is_empty(), "no tunnel outlives its op");
+        assert!(d.tunnels.lock().unwrap().is_empty() && d.pipes.lock().unwrap().is_empty(), "no tunnel outlives its op");
     }
 
     /// A hostile worker asks the laptop's upload-pack for protocol v2, whose `fetch` would serve
@@ -2349,9 +2349,9 @@ mod tests {
         let secret = git(&src, &["rev-parse", "HEAD"]);
         let bare = tmp.path().join("evil.git");
         tunnel::init_bare(&bare).unwrap();
-        let (rpc_sock, relay_sock) = (tmp.path().join("rpc.sock"), tmp.path().join("relay.sock"));
+        let (rpc_sock, pipe_sock) = (tmp.path().join("rpc.sock"), tmp.path().join("pipe.sock"));
         let rpc = tokio::net::UnixListener::bind(&rpc_sock).unwrap();
-        let relay = tokio::net::UnixListener::bind(&relay_sock).unwrap();
+        let pipe = tokio::net::UnixListener::bind(&pipe_sock).unwrap();
         let (fetched_tx, fetched_rx) = oneshot::channel::<bool>();
         let (evil_bare, evil_secret) = (bare.clone(), secret.clone());
         tokio::spawn(async move {
@@ -2367,7 +2367,7 @@ mod tests {
                 }
             });
             let (to_git, to_git_rx) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
-            let mut once = Some((to_git_rx, fetched_tx, relay));
+            let mut once = Some((to_git_rx, fetched_tx, pipe));
             let mut lines = BufReader::new(r).lines();
             while let Ok(Some(l)) = lines.next_line().await {
                 match proto::decode(&l).unwrap() {
@@ -2375,13 +2375,13 @@ mod tests {
                     Msg::Ping(n) => out.send(Msg::Pong(n)).unwrap(),
                     Msg::Start { id, .. } => out.send(Msg::Started { id, status: "running".into(), seq: 0 }).unwrap(),
                     Msg::Follow { id, .. } => {
-                        let (out, relay_sock, dat, bare, secret) = (out.clone(), relay_sock.clone(), dat.clone(), evil_bare.clone(), evil_secret.clone());
-                        let (mut to_git_rx, fetched_tx, relay) = once.take().unwrap();
+                        let (out, pipe_sock, dat, bare, secret) = (out.clone(), pipe_sock.clone(), dat.clone(), evil_bare.clone(), evil_secret.clone());
+                        let (mut to_git_rx, fetched_tx, pipe) = once.take().unwrap();
                         // Its own task: the reader goes on routing the laptop's chunks.
                         tokio::spawn(async move {
-                        let accept = relay.accept();
+                        let accept = pipe.accept();
                         // A v2 client; `fetch` adds `ext::` and fsck, nothing that refuses v2.
-                        let url = tunnel::ext_url(&tunnel::relay_argv(&dat, &relay_sock, "t1"));
+                        let url = tunnel::ext_url(&tunnel::pipe_argv(&dat, &pipe_sock, "t1"));
                         let mut fetch = tokio::process::Command::new("git");
                         fetch.arg("-C").arg(&bare).args(["-c", "protocol.version=2", "-c", "protocol.ext.allow=always", "fetch", "-q", "--no-tags"])
                             .arg(&url).arg(format!("+{secret}:refs/stolen")).stdin(std::process::Stdio::null()).kill_on_drop(true);
@@ -2389,7 +2389,7 @@ mod tests {
                         tokio::pin!(child);
                         let (stream, _) = tokio::select! {
                             a = accept => a.unwrap(),
-                            _ = &mut child => panic!("git never ran the relay"),
+                            _ = &mut child => panic!("git never ran the git-pipe"),
                         };
                         let (rr, mut rw) = stream.into_split();
                         let mut rr = BufReader::new(rr);
@@ -2441,7 +2441,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_sync_leaves_no_exports_behind() {
         use crate::worker::testing::{git, repo_with_commits};
-        let (laptop, _worker, d, r) = pair().await; // its relay exe doesn't exist: every fetch fails
+        let (laptop, _worker, d, r) = pair().await; // its pipe exe doesn't exist: every fetch fails
         let src = laptop.path().join("src");
         let base = repo_with_commits(&src, 2);
         let exec: &dyn Executor = &r;
@@ -2452,7 +2452,7 @@ mod tests {
             assert!(format!("{e:#}").contains("failed three times"), "{e:#}");
             assert_eq!(git(&src, &["for-each-ref", "refs/dat-export"]), "", "{repo}: exports are removed on errors too");
         }
-        assert!(d.daemon.tunnels.lock().unwrap().is_empty() && d.daemon.relays.lock().unwrap().is_empty());
+        assert!(d.daemon.tunnels.lock().unwrap().is_empty() && d.daemon.pipes.lock().unwrap().is_empty());
         let bad = SyncSpec { repo: "calc".into(), wants: vec!["HEAD".into()], depth: 20, author_name: None, author_email: None,
             export: String::new(), source: src.clone(), branches: None };
         assert!(exec.sync_code(&bad).await.is_err(), "wants are commit ids");
@@ -2513,7 +2513,7 @@ mod tests {
         let local = LocalExecutor { root: worker.path().to_path_buf(), boxes: Default::default(), owned_only: true };
         let _d = daemon::spawn(worker.path(), "w", Arc::new(local), dat.clone()).await.unwrap();
         let r = RemoteExecutor::new("w", laptop.path(), Transport::Unix(socket_path(worker.path())), 1).unwrap()
-            .with_timing(fast()).with_relay_exe(dat);
+            .with_timing(fast()).with_pipe_exe(dat);
         let exec: &dyn Executor = &r;
         let refs = |branches: &[(&str, &str)]| {
             let branches: BTreeMap<String, String> = branches.iter().map(|(b, s)| (b.to_string(), s.to_string())).collect();
@@ -2555,7 +2555,7 @@ mod tests {
         let tip = repo_with_commits(&src, 2);
         let _d = daemon::spawn(worker.path(), "w", Arc::new(FakeExecutor), dat.clone()).await.unwrap();
         let r = RemoteExecutor::new("w", laptop.path(), Transport::Unix(socket_path(worker.path())), 1).unwrap()
-            .with_timing(fast()).with_relay_exe(dat);
+            .with_timing(fast()).with_pipe_exe(dat);
         let spec = SyncSpec { repo: "ui".into(), wants: vec![tip.clone()], depth: crate::executor::REFS_DEPTH, author_name: None,
             author_email: None, export: String::new(), source: src.join(".git"), branches: Some(BTreeMap::from([("master".into(), tip.clone())])) };
         r.sync_code(&spec).await.unwrap();
@@ -2665,7 +2665,7 @@ exit 0
         let dat = test_dat_exe();
         let argv = vec!["env".into(), format!("PATH={}:{}", bin.path().display(), std::env::var("PATH").unwrap_or_default()),
             dat.display().to_string(), "--root".into(), worker.path().display().to_string(), "worker".into(), "rpc".into()];
-        let r = RemoteExecutor::new("loop", laptop.path(), Transport::Command(argv), 1).unwrap().with_timing(fast()).with_relay_exe(dat);
+        let r = RemoteExecutor::new("loop", laptop.path(), Transport::Command(argv), 1).unwrap().with_timing(fast()).with_pipe_exe(dat);
         let exec: &dyn Executor = &r;
         let src = laptop.path().join("aym");
         repo_with_commits(&src, 1);
