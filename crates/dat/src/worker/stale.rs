@@ -27,37 +27,39 @@ pub enum Verdict {
     Unknown(String),
 }
 
-fn proxy_record(root: &Path) -> PathBuf {
-    root.join("data/workers/dat-proxy.digest")
+fn proxy_record(root: &Path, name: &str) -> PathBuf {
+    root.join("data/workers").join(name).join("dat-proxy.digest")
 }
 
-/// The dat/proxy context digest setup and serve both judge by: the root's
-/// `images/proxy/dat-proxy` when there is one, else the digest setup last built from (it may
-/// run another dat binary than serve does), else the dat-proxy beside this dat.
-pub fn proxy_digest(root: &Path) -> Option<String> {
+/// The dat/proxy context digest setup and serve both judge worker `name` by: the root's
+/// `images/proxy/dat-proxy` when there is one, else the digest setup last built that worker's
+/// from (it may run another dat binary than serve does), else the dat-proxy beside this dat.
+pub fn proxy_digest(root: &Path, name: &str) -> Option<String> {
     let ctx = |bin: &Path| super::setup::context_for(root, PROXY, bin).ok().map(|c| c.digest);
     let own = root.join("images/proxy/dat-proxy");
     if own.is_file() {
         return ctx(&own);
     }
-    let kept = std::fs::read_to_string(proxy_record(root)).ok().map(|s| s.trim().to_string())
+    let kept = std::fs::read_to_string(proxy_record(root, name)).ok().map(|s| s.trim().to_string())
         .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()));
     kept.or_else(|| ctx(&super::setup::proxy_binary(root).ok()?))
 }
 
-/// Setup built (or found up to date) dat/proxy from context `digest`: serve judges by it.
-pub fn record_proxy_digest(root: &Path, digest: &str) {
-    let path = proxy_record(root);
+/// Setup built (or found up to date) worker `name`'s dat/proxy from context `digest`: serve
+/// judges that worker by it.
+pub fn record_proxy_digest(root: &Path, name: &str, digest: &str) {
+    let path = proxy_record(root, name);
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&path, digest));
     }
 }
 
-/// The `dat.setup` digest of each of setup's images this laptop can build a context for.
-pub fn expected(root: &Path) -> BTreeMap<String, String> {
+/// The `dat.setup` digest of each of setup's images this laptop can build a context for
+/// worker `name`.
+pub fn expected(root: &Path, name: &str) -> BTreeMap<String, String> {
     SETUP_IMAGES.iter().filter_map(|image| {
         let digest = match *image {
-            PROXY => proxy_digest(root)?,
+            PROXY => proxy_digest(root, name)?,
             _ => super::setup::context_for(root, image, Path::new("")).ok()?.digest,
         };
         Some((image.to_string(), digest))
@@ -87,13 +89,14 @@ pub fn verdict(expected: &BTreeMap<String, String>, cap: &Capacity) -> Verdict {
     if stale.is_empty() { Verdict::Fresh } else { Verdict::Stale(stale) }
 }
 
-/// The images a run needs on a worker: its agents' images (config/agents.yaml), dat/proxy,
-/// and dat/box and dat/egress for a repository with `stack:` (with no repository given, for
-/// any repository of the profile).
+/// The images a run needs on a worker: dat/agent-base (workflow packages' roles run in it),
+/// its agents' images (config/agents.yaml), dat/proxy, and dat/box and dat/egress for a
+/// repository with `stack:` (with no repository given, for any repository of the profile).
 pub fn needed(root: &Path, p: &Profile, repo: Option<&str>) -> BTreeSet<String> {
     let mut out: BTreeSet<String> = crate::config::load_agents(root)
         .map(|a| a.into_values().map(|a| a.image).collect())
         .unwrap_or_else(|_| ["dat/agent-base".to_string()].into());
+    out.insert("dat/agent-base".into());
     out.insert(PROXY.into());
     let stack = match repo {
         Some(r) => p.repos.get(r).is_some_and(|r| r.stack.is_some()),
@@ -136,7 +139,7 @@ pub fn mark(cap: &mut Capacity, name: &str, stale: &[String]) {
 /// The verdict on `cap` from this laptop (`root`), over setup's whole list: stale rows marked,
 /// and a known verdict kept for `dat hosts`.
 pub fn judge(root: &Path, name: &str, cap: &mut Capacity) -> Verdict {
-    let v = verdict(&expected(root), cap);
+    let v = verdict(&expected(root, name), cap);
     match &v {
         Verdict::Fresh => save(root, name, &[]),
         Verdict::Stale(st) => {
@@ -201,9 +204,9 @@ mod tests {
     #[test]
     fn an_image_is_stale_unless_its_label_is_this_laptops_context() {
         let tmp = tempfile::tempdir().unwrap();
-        assert!(expected(tmp.path()).is_empty(), "no images/: nothing can be judged");
+        assert!(expected(tmp.path(), "w").is_empty(), "no images/: nothing can be judged");
         laptop_with_images(tmp.path());
-        let want = expected(tmp.path());
+        let want = expected(tmp.path(), "w");
         assert_eq!(want.keys().cloned().collect::<BTreeSet<_>>(), all());
         let mut labels = want.clone();
         assert_eq!(verdict(&want, &cap(&labels)), Verdict::Fresh);
@@ -224,7 +227,7 @@ mod tests {
     fn a_worker_whose_docker_or_labels_dont_answer_is_unknown_not_stale() {
         let tmp = tempfile::tempdir().unwrap();
         laptop_with_images(tmp.path());
-        let want = expected(tmp.path());
+        let want = expected(tmp.path(), "w");
         let unknown = |c: &Capacity| matches!(verdict(&want, c), Verdict::Unknown(_));
         assert!(unknown(&Capacity { docker: None, ..cap(&want) }), "Docker down or slow");
         let mut late = cap(&BTreeMap::new());
@@ -251,6 +254,10 @@ mod tests {
         std::fs::write(tmp.path().join("config/agents.yaml"),
             "defaults: {image: dat/agent-base, model: sonnet}\nagents:\n  lead: {}\n  ui: {image: dat/agent-playwright}\n").unwrap();
         assert_eq!(set(Some("calc")), ["dat/agent-base", "dat/agent-playwright", "dat/proxy"]);
+        // Workflow packages' roles run in dat/agent-base whatever agents.yaml names.
+        std::fs::write(tmp.path().join("config/agents.yaml"),
+            "defaults: {image: dat/agent-playwright, model: sonnet}\nagents:\n  lead: {}\n").unwrap();
+        assert_eq!(set(Some("calc")), ["dat/agent-base", "dat/agent-playwright", "dat/proxy"]);
         assert_eq!(only(&["dat/egress".into(), "dat/agent-base".into()], &needed(tmp.path(), &p, Some("calc"))), ["dat/agent-base"]);
     }
 
@@ -265,13 +272,18 @@ mod tests {
     fn setup_and_serve_judge_dat_proxy_by_the_same_digest() {
         let tmp = tempfile::tempdir().unwrap();
         laptop_with_images(tmp.path());
-        let own = proxy_digest(tmp.path()).unwrap();
+        let own = proxy_digest(tmp.path(), "tower").unwrap();
         let bin = tmp.path().join("images/proxy/dat-proxy");
         assert_eq!(own, super::super::setup::context_for(tmp.path(), PROXY, &bin).unwrap().digest);
-        record_proxy_digest(tmp.path(), "0123456789abcdef");
-        assert_eq!(proxy_digest(tmp.path()), Some(own), "the root's own dat-proxy comes first");
+        record_proxy_digest(tmp.path(), "tower", "0123456789abcdef");
+        assert_eq!(proxy_digest(tmp.path(), "tower"), Some(own), "the root's own dat-proxy comes first");
         std::fs::remove_file(&bin).unwrap();
-        assert_eq!(proxy_digest(tmp.path()).as_deref(), Some("0123456789abcdef"), "then what setup built from");
+        assert_eq!(proxy_digest(tmp.path(), "tower").as_deref(), Some("0123456789abcdef"), "then what setup built that worker's from");
+        // Each worker keeps its own: another setup (another dat binary) doesn't overwrite it.
+        record_proxy_digest(tmp.path(), "desk", "fedcba9876543210");
+        assert_eq!(proxy_digest(tmp.path(), "tower").as_deref(), Some("0123456789abcdef"));
+        assert_eq!(proxy_digest(tmp.path(), "desk").as_deref(), Some("fedcba9876543210"));
+        assert!(tmp.path().join("data/workers/tower/dat-proxy.digest").is_file());
     }
 
     #[test]

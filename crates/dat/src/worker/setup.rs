@@ -347,7 +347,7 @@ fn unit_word(s: &str) -> bool {
 /// image that runs are judged by (`stale::expected`) couldn't be checked or built: the daemon
 /// then stays as it is. One this laptop has no context for fails its step but doesn't count.
 async fn images(s: &mut Steps<'_>, root: &Path, w: &Worker, name: &str, dat: &str, probe: &Probe, opts: &Opts) -> bool {
-    let judged = super::stale::expected(root);
+    let judged = super::stale::expected(root, name);
     let labels = sh(w, &labels_script(dat, &w.root), None, SHELL_TIMEOUT).await
         .and_then(|o| serde_json::from_str::<Labels>(o.trim()).context("an answer setup can't read"));
     let labels = match labels {
@@ -383,7 +383,7 @@ async fn images(s: &mut Steps<'_>, root: &Path, w: &Worker, name: &str, dat: &st
         let digest = ctx.digest.clone();
         let done = |s: &mut Steps<'_>, detail: &str| {
             if *image == "dat/proxy" {
-                super::stale::record_proxy_digest(root, &digest);
+                super::stale::record_proxy_digest(root, name, &digest);
             }
             s.ok(&step, detail);
         };

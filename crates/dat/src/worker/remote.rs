@@ -587,7 +587,7 @@ impl RemoteExecutor {
     /// answer stands, however old. A laptop that can judge no image (no `images/`) asks nothing.
     pub async fn images_ready(&self, limit: Duration, needed: &std::collections::BTreeSet<String>) -> Result<Option<String>> {
         use super::stale::{self, Verdict};
-        let expected = stale::expected(&self.root);
+        let expected = stale::expected(&self.root, &self.name);
         if expected.is_empty() {
             return Ok(None);
         }
@@ -1519,7 +1519,7 @@ mod tests {
         };
         assert_eq!(ready(base.clone()).await, None, "no images/ here: nothing to judge");
         crate::worker::testing::laptop_with_images(laptop.path());
-        let mut labels = crate::worker::stale::expected(laptop.path());
+        let mut labels = crate::worker::stale::expected(laptop.path(), "w");
         labels.insert("dat/agent-base".into(), "0123456789abcdef".into());
         labels.remove("dat/egress");
         crate::worker::testing::set_labels(bin.path(), &labels);
@@ -1531,7 +1531,7 @@ mod tests {
         assert_eq!(crate::worker::stale::load(laptop.path(), "w", &all).as_deref(),
             Some("images out of date on w (dat/egress, dat/agent-base) — run `dat worker setup w`"), "the whole list is kept for `dat hosts`");
         // Setup rebuilt them: the answer stands for a while, then the worker is asked again.
-        crate::worker::testing::set_labels(bin.path(), &crate::worker::stale::expected(laptop.path()));
+        crate::worker::testing::set_labels(bin.path(), &crate::worker::stale::expected(laptop.path(), "w"));
         assert_eq!(ready(base.clone()).await.as_deref(), Some(why.as_str()));
         tokio::time::sleep(IMAGES_FRESH).await;
         assert_eq!(ready(base.clone()).await, None);
@@ -1592,7 +1592,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         crate::worker::testing::laptop_with_images(tmp.path());
         let fresh = {
-            let labels = crate::worker::stale::expected(tmp.path());
+            let labels = crate::worker::stale::expected(tmp.path(), "s");
             let checks: Vec<Value> = labels.keys().map(|i| json!({"name": format!("Image {i}"), "ok": true, "detail": "present"})).collect();
             json!({"docker": "28.0.0", "arch": std::env::consts::ARCH, "images": labels, "checks": checks})
         };
