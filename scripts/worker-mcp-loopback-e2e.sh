@@ -100,6 +100,7 @@ cleanup() {
   fi
   if [ "${KEEP:-}" = 1 ]; then
     echo "kept: laptop root $L, worker root $W, run $KEY"
+    [ "$GATEWAY" = ours ] && echo "kept: the gateway dat-mcp serves $L; \`docker rm -f dat-mcp\` before the next run"
     return
   fi
   if [ "$rc" != 0 ] && [ -n "$W" ]; then keep_logs; fi
@@ -119,8 +120,18 @@ trap cleanup EXIT
 grep -q '^MCP_LOKI_TOKEN=' "$APP/.env" 2>/dev/null || die "no MCP_LOKI_TOKEN in $APP/.env: echo MCP_LOKI_TOKEN=fixture-loki-token-0123456789 >> $APP/.env (as scripts/mcp-e2e.sh adds)"
 grep -q '^CLAUDE_TOKEN_' "$APP/.env" 2>/dev/null || die "no CLAUDE_TOKEN_* in $APP/.env (set DAT_E2E_APP_ROOT to the app's root)"
 [ -d "$APP/data/proxy" ] || die "no $APP/data/proxy: the root whose dat-proxy runs on this Docker (DAT_E2E_APP_ROOT)"
-[ -z "$(docker ps -aq --filter 'name=^dat-mcp$')" ] || die "another checkout's gateway runs: \`docker rm -f dat-mcp\`; its \`dat serve\` recreates it at its next MCP job"
-GATEWAY=ours
+# No `dat-mcp` may exist: checked here, and again just before this run's `dat serve` makes its own.
+# A gateway whose audit dir is under a laptop root of this script is a KEEP=1 run's leftover.
+gateway_free() {
+  [ -n "$(docker ps -aq --filter 'name=^dat-mcp$')" ] || return 0
+  local r; r=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/audit"}}{{.Source}}{{end}}{{end}}' dat-mcp 2>/dev/null)
+  r=${r%/data/mcp/audit}
+  if [[ $r == /tmp/dat-mcpw-laptop.* ]]; then
+    die "a kept run of this script (KEEP=1, laptop root $r) left its gateway: \`docker rm -f dat-mcp\`"
+  fi
+  die "another checkout's gateway runs${r:+ (root $r)}: \`docker rm -f dat-mcp\`; its \`dat serve\` recreates it at its next MCP job"
+}
+gateway_free
 
 # Setup. Seeding a populated Loki shifts the baseline, so seed only a fresh fixture.
 fresh=0
@@ -166,6 +177,8 @@ description: |
   whether any of them mention calc. Ask no questions.
 EOF
   "$DAT" --root "$L" start "$KEY" --on loop
+  gateway_free
+  GATEWAY=ours
   "$DAT" --root "$L" serve --model haiku > "$L/data/e2e-serve-a.log" 2>&1 &
   SERVE=$!
   refiner_job() { sql "SELECT job_id FROM events WHERE team_id = ? AND kind = 'job_started' AND json_extract(json, '$.role') = 'refiner' ORDER BY seq" "$KEY" | head -1; }
@@ -178,6 +191,8 @@ import json, sys
 inp, audit = sys.argv[1:]
 i = json.load(open(inp))
 assert "mcp_prefetch" in i, "the worker's input.json has no mcp_prefetch"
+pre = i["mcp_prefetch"]
+assert any(v.get("ok") is True for v in pre.values()), f"no prefetch entry came back ok: {pre}"
 lines = [json.loads(l) for l in open(audit) if l.strip()]
 assert lines and all(l["via"] == "prefetch" for l in lines), f"audit: {lines}"
 PY
