@@ -1872,10 +1872,7 @@ impl App {
     /// Cancels op `r` on the machine it runs on (its recorded worker, else the run's), unless it
     /// already ended. Returns that machine's executor, for the ack.
     async fn cancel_left_op(&self, ctx: &Ctx, r: &RemoteOp) -> Result<Arc<dyn Executor>> {
-        let exec: Arc<dyn Executor> = match &r.worker {
-            Some(w) => self.remote(w)?,
-            None => self.executor(ctx)?,
-        };
+        let exec = self.op_executor(ctx, r)?;
         if r.outcome.is_none() {
             exec.cancel(&r.op).await?;
         }
