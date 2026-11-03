@@ -10,6 +10,7 @@ pub mod msg;
 pub mod noise;
 pub mod pair;
 pub mod remote;
+pub mod room;
 #[cfg(test)]
 pub(crate) mod testlink;
 pub mod wire;
