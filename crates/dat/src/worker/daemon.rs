@@ -1143,13 +1143,29 @@ impl Daemon {
             "blob_get" => {
                 #[derive(Deserialize)]
                 struct GetArgs {
-                    op: String,
+                    #[serde(default)]
+                    op: Option<String>,
+                    #[serde(default)]
+                    blob: Option<proto::BlobRef>,
                 }
                 let g: GetArgs = args(&op, a)?;
-                let path = self.ops.blob_path(&g.op)?;
-                let file = tokio::fs::File::open(&path).await.map_err(|_| anyhow!("op {} has no stored result blob", g.op))?;
-                let size = file.metadata().await?.len();
-                tunnel::pump_out(id.clone(), file, owner.tx.clone()).await;
+                let (reader, size): (Box<dyn tokio::io::AsyncRead + Send + Unpin>, u64) = match (g.op, g.blob) {
+                    (Some(o), None) => {
+                        let path = self.ops.blob_path(&o)?;
+                        let file = tokio::fs::File::open(&path).await.map_err(|_| anyhow!("op {o} has no stored result blob"))?;
+                        let size = file.metadata().await?.len();
+                        (Box::new(file), size)
+                    }
+                    // A blob this worker stored for this laptop (an MCP request body): taken once.
+                    (None, Some(r)) => {
+                        let (root, client) = (self.root.clone(), owner.client.clone());
+                        let bytes = tokio::task::spawn_blocking(move || super::blobs::take(&root, &r, &client)).await??;
+                        let size = bytes.len() as u64;
+                        (Box::new(std::io::Cursor::new(bytes)), size)
+                    }
+                    _ => bail!("blob_get: name an op or a blob"),
+                };
+                tunnel::pump_out(id.clone(), reader, owner.tx.clone()).await;
                 json!({"size": size})
             }
             other => bail!("unknown op {other}"),

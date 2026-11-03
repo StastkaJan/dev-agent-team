@@ -238,6 +238,11 @@ pub trait Executor: Send + Sync {
     fn ack(&self, _op: &str) -> Result<()> {
         Ok(())
     }
+    /// Before following op `op` after a restart: its MCP grant (`RemoteOp.mcp_grant`) answers its
+    /// calls again, with the same key, expiry and budget (run host spec §6.2). Only workers have any.
+    fn mcp_restore(&self, _op: &str, _grant: &str) -> Result<()> {
+        Ok(())
+    }
     /// Stops an op started by an earlier `agent_job` call. No-op here.
     fn cancel<'a>(&'a self, op: &'a str) -> BoxFut<'a, ()>;
     fn gate<'a>(&'a self, spec: &'a GateSpec, kind: GateKind, sink: stack::Sink) -> BoxFut<'a, Vec<GateResult>>;

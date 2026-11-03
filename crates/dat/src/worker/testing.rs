@@ -9,7 +9,7 @@ use crate::worker::proto::{self, Msg};
 use anyhow::bail;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -396,6 +396,83 @@ pub(crate) async fn fwd_call(sock: &Path, key: &str, server: &str, body: &Value)
     let mut line = String::new();
     BufReader::new(r).read_line(&mut line).await.unwrap();
     serde_json::from_str(&line).unwrap()
+}
+
+/// What `FakeHttp` answers each request with.
+#[derive(Clone, Copy)]
+pub(crate) enum HttpMode {
+    /// `{"jsonrpc":"2.0","id":<the request's>,"result":{"echo":<request body length>}}`
+    Echo,
+    /// A result padded to this many bytes.
+    Big(usize),
+    /// Reads the request, never answers.
+    Hang,
+}
+
+/// One request `FakeHttp` read.
+#[derive(Debug, Clone)]
+pub(crate) struct Seen {
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// A fake gateway agent listener: a tiny HTTP/1.1 server on `127.0.0.1:0`.
+pub(crate) struct FakeHttp {
+    pub url: String,
+    seen: Arc<Mutex<Vec<Seen>>>,
+}
+
+impl FakeHttp {
+    pub async fn start(mode: HttpMode) -> FakeHttp {
+        use tokio::io::AsyncReadExt;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(vec![]));
+        let s = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = l.accept().await else { return };
+                let s = s.clone();
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut r = tokio::io::BufReader::new(r);
+                    let mut first = String::new();
+                    r.read_line(&mut first).await.unwrap();
+                    let path = first.split(' ').nth(1).unwrap_or_default().to_string();
+                    let mut headers = vec![];
+                    loop {
+                        let mut h = String::new();
+                        r.read_line(&mut h).await.unwrap();
+                        let h = h.trim_end();
+                        if h.is_empty() {
+                            break;
+                        }
+                        let (n, v) = h.split_once(':').unwrap();
+                        headers.push((n.trim().to_ascii_lowercase(), v.trim().to_string()));
+                    }
+                    let len: usize = headers.iter().find(|(n, _)| n == "content-length").map_or(0, |(_, v)| v.parse().unwrap());
+                    let mut body = vec![0; len];
+                    r.read_exact(&mut body).await.unwrap();
+                    let id = serde_json::from_slice::<Value>(&body).map(|v| v["id"].clone()).unwrap_or(Value::Null);
+                    s.lock().unwrap().push(Seen { path, headers, body: body.clone() });
+                    let out = match mode {
+                        HttpMode::Hang => return std::future::pending::<()>().await,
+                        HttpMode::Echo => json!({"jsonrpc": "2.0", "id": id, "result": {"echo": body.len()}}).to_string(),
+                        HttpMode::Big(n) => json!({"jsonrpc": "2.0", "id": id, "result": {"pad": "y".repeat(n)}}).to_string(),
+                    };
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: no\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", out.len());
+                    let _ = w.write_all(head.as_bytes()).await;
+                    let _ = w.write_all(out.as_bytes()).await;
+                });
+            }
+        });
+        FakeHttp { url, seen }
+    }
+
+    pub fn seen(&self) -> Vec<Seen> {
+        self.seen.lock().unwrap().clone()
+    }
 }
 
 /// Runs the MCP calls a test job's input asks for (`mcp_calls`: `{server, body, after_ms?}`;
