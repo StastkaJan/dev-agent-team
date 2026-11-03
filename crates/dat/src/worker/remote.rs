@@ -43,6 +43,9 @@ const TUNNEL_BYTES_MAX: usize = if cfg!(test) { 1 << 20 } else { 64 << 20 };
 /// through `git fetch`. Past it, that tunnel fails, and so its fetch. Above `BLOB_MAX`, so a
 /// result blob fits; tests keep it small but above their largest blob (9 MiB).
 const TUNNEL_TOTAL_MAX: u64 = if cfg!(test) { 16 << 20 } else { 2 << 30 };
+/// How long a check of a worker's images (`images_ready`) stands: under a waiting run's
+/// probe interval (60 s), so each of its probes checks again.
+pub(crate) const IMAGES_FRESH: Duration = ms(1_000, 30_000);
 /// Follows at once per connection, below the daemon's `MAX_FOLLOWS` (64).
 const FOLLOWS: usize = 48;
 /// Bytes per `files:` chunk message, well under `proto::CHUNK_MAX`.
@@ -115,6 +118,8 @@ pub struct Conn {
     /// Op id → its followers: a call, and a cancel waiting for the op to end.
     subs: Mutex<HashMap<String, Vec<mpsc::UnboundedSender<Msg>>>>,
     starts: Mutex<HashMap<String, oneshot::Sender<Msg>>>,
+    /// Status ask id → its waiting caller (`ask_status`).
+    asks: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
     /// Tunnel id → the local end's input (`None` closes it).
     pub(crate) tunnels: Mutex<HashMap<String, mpsc::Sender<Option<Vec<u8>>>>>,
     fwds: Mutex<HashMap<String, Fwd>>,
@@ -131,7 +136,7 @@ impl Conn {
     fn spawn(r: BufReader<BoxRead>, w: BoxWrite, child: Option<tokio::process::Child>, pid_file: Option<(PathBuf, String)>) -> Arc<Conn> {
         let (tx, rx) = mpsc::channel(super::daemon::OUT_CAP);
         let conn = Arc::new(Conn {
-            tx, subs: Mutex::new(HashMap::new()), starts: Mutex::new(HashMap::new()), tunnels: Mutex::new(HashMap::new()),
+            tx, subs: Mutex::new(HashMap::new()), starts: Mutex::new(HashMap::new()), asks: Mutex::new(HashMap::new()), tunnels: Mutex::new(HashMap::new()),
             fwds: Mutex::new(HashMap::new()), follows: Semaphore::new(FOLLOWS),
             dead: AtomicBool::new(false), heard_ms: AtomicU64::new(now_ms()), tasks: Mutex::new(vec![]), child: Mutex::new(child),
             pid_file,
@@ -223,6 +228,12 @@ impl Conn {
                 }
             }
             Msg::Chunk { id, b64, eof, .. } => self.tunnel_chunk(id, &b64, eof),
+            Msg::Capacity(v) => {
+                let waiting = v.get("id").and_then(Value::as_u64).and_then(|id| self.asks.lock().unwrap().remove(&id));
+                if let Some(tx) = waiting {
+                    let _ = tx.send(v);
+                }
+            }
             Msg::Error(e) => eprintln!("worker: {e}"),
             _ => {}
         }
@@ -303,6 +314,7 @@ impl Conn {
         self.follows.close();
         self.subs.lock().unwrap().clear();
         self.starts.lock().unwrap().clear();
+        self.asks.lock().unwrap().clear();
         for (_, f) in self.fwds.lock().unwrap().drain() {
             f.task.abort();
         }
@@ -324,6 +336,22 @@ impl Conn {
                 subs.remove(id);
             }
         }
+    }
+
+    /// Asks the worker's status (`Msg::Status`, ask `id`) and waits for its `capacity`. A
+    /// worker that predates `status` never answers: the caller bounds the wait.
+    async fn ask_status(&self, id: u64) -> Result<super::status::Capacity> {
+        let (tx, rx) = oneshot::channel();
+        self.asks.lock().unwrap().insert(id, tx);
+        let args = super::status::StatusArgs { id, ..Default::default() };
+        if !self.send(Msg::Status(serde_json::to_value(args)?)).await {
+            self.asks.lock().unwrap().remove(&id);
+            bail!("the connection closed");
+        }
+        let v = rx.await.map_err(|_| anyhow::anyhow!("the connection closed"))?;
+        let c: super::status::Capacity = serde_json::from_value(v).context("a status reply it can't read")?;
+        ensure!(c.error.is_empty(), "{}", c.error);
+        Ok(c)
     }
 
     /// Sends `start` and waits for its `started`; `None` once the connection is gone.
@@ -414,6 +442,11 @@ pub struct RemoteExecutor {
     /// One `/refs` sync of a repository at a time, so its `refs_sent` follows the order the
     /// worker applied them in; other repositories don't wait.
     refs_turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The last check of this worker's images (`images_ready`): when, and why they are out of
+    /// date (`None`: up to date). Held while a check runs, so one asks at a time.
+    images: tokio::sync::Mutex<Option<(Instant, Option<String>)>>,
+    /// The last status ask's id on any connection.
+    asked: AtomicU64,
     /// Tests: runs once, on a new connection, right before it becomes `current`.
     #[cfg(test)]
     before_publish: Mutex<Option<Box<dyn FnOnce(&RemoteExecutor) + Send>>>,
@@ -433,6 +466,7 @@ impl RemoteExecutor {
             current: Mutex::new(None), connecting: tokio::sync::Mutex::new(()),
             lost_since: Mutex::new(None),
             refs_sent: Mutex::new(HashMap::new()), refs_turns: Mutex::new(HashMap::new()),
+            images: tokio::sync::Mutex::new(None), asked: AtomicU64::new(0),
             #[cfg(test)]
             before_publish: Mutex::new(None),
         })
@@ -528,6 +562,36 @@ impl RemoteExecutor {
         };
         tokio::time::timeout(limit, connect).await
             .map_err(|_| anyhow::anyhow!("worker {}: no handshake within {:.1} s", self.name, limit.as_secs_f32()))?
+    }
+
+    /// Whether this worker's images are the ones this laptop's setup builds (`worker::stale`):
+    /// `Some(why)` when one is out of date, and the worker takes no run. Asks the worker's
+    /// status over the run connection (connecting within `limit`); a verdict is reused for
+    /// `IMAGES_FRESH`. A laptop that can judge no image (no `images/`) asks nothing.
+    pub async fn images_ready(&self, limit: Duration) -> Result<Option<String>> {
+        let mut last = self.images.lock().await;
+        if let Some((_, why)) = last.as_ref().filter(|(at, _)| at.elapsed() < IMAGES_FRESH) {
+            return Ok(why.clone());
+        }
+        let expected = super::stale::expected(&self.root);
+        if expected.is_empty() {
+            *last = Some((Instant::now(), None));
+            return Ok(None);
+        }
+        let ask = async {
+            self.probe(limit).await?;
+            let conn = self.live_conn().context("the connection closed")?;
+            let id = self.asked.fetch_add(1, Ordering::SeqCst) + 1;
+            let r = tokio::time::timeout(limit, conn.ask_status(id)).await;
+            conn.asks.lock().unwrap().remove(&id);
+            r.map_err(|_| anyhow::anyhow!("no status answer within {} s", limit.as_secs()))?
+        };
+        let cap = ask.await.with_context(|| format!("worker {}: checking its images", self.name))?;
+        let stale = super::stale::stale(&expected, &cap.arch, &cap.images);
+        super::stale::save(&self.root, &self.name, &stale);
+        let why = (!stale.is_empty()).then(|| super::stale::why(&self.name, &stale));
+        *last = Some((Instant::now(), why.clone()));
+        Ok(why)
     }
 
     /// The live connection, or a new one, retried with backoff until `timing.give_up` after
@@ -1391,6 +1455,23 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_worker_whose_images_are_not_this_laptops_is_not_ready() {
+        let (laptop, _worker, _d, r) = pair().await;
+        assert_eq!(r.images_ready(Duration::from_secs(5)).await.unwrap(), None, "no images/ here: nothing to judge");
+        tokio::time::sleep(IMAGES_FRESH).await;
+        crate::worker::testing::laptop_with_images(laptop.path());
+        // The test daemon has no Docker, so no image at all: every one is out of date.
+        let why = r.images_ready(Duration::from_secs(5)).await.unwrap().expect("stale");
+        assert_eq!(why, "images out of date on w (dat/box, dat/egress, dat/proxy, dat/agent-base, dat/agent-playwright) — run `dat worker setup w`");
+        assert_eq!(crate::worker::stale::load(laptop.path(), "w").as_deref(), Some(why.as_str()), "kept for `dat hosts`");
+        // The verdict stands for a while, then the worker is asked again.
+        std::fs::remove_dir_all(laptop.path().join("images")).unwrap();
+        assert_eq!(r.images_ready(Duration::from_secs(5)).await.unwrap().as_deref(), Some(why.as_str()));
+        tokio::time::sleep(IMAGES_FRESH).await;
+        assert_eq!(r.images_ready(Duration::from_secs(5)).await.unwrap(), None);
     }
 
     #[tokio::test]

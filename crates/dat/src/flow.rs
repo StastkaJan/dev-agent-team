@@ -33,6 +33,9 @@ const NO_CI_AFTER_SECS: i64 = 1800;
 /// A waiting run's reachability probe: one handshake within this, at most once a minute (spec §3.5).
 const PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 const PROBE_EVERY: i64 = 60;
+/// A worker's status answer about its images (`RemoteExecutor::images_ready`), at most: its
+/// gather is cut at 8 s.
+const IMAGES_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// States that never contact the run's worker (spec §3.5, §5.6's `settle_remote` table): they
 /// wait for me, for CI or the tracker, or post from this machine.
@@ -868,6 +871,11 @@ impl App {
                     (r.credential, state, Some(r.op), recorded, Ok(out))
                 }
                 None => {
+                    // Never a job in an old image: checked before the op is recorded (a
+                    // verdict from this step's probe is reused).
+                    if let Some(w) = exec.worker() {
+                        self.images_ready(w).await?;
+                    }
                     // A run not placed yet (the refiner on the profile default) has only its op
                     // to name its worker: the op is saved under the settings lock, on the worker
                     // as the settings have it, so `workers_save` sees it before changing its root.
@@ -1705,7 +1713,19 @@ impl App {
             check_worker(&self.profile, &w)?;
         }
         check_run_key(key, &w)?;
-        self.remote(&w)?.probe(PROBE_LIMIT).await.map_err(|e| probe_failed(&w, e))
+        self.remote(&w)?.probe(PROBE_LIMIT).await.map_err(|e| probe_failed(&w, e))?;
+        self.images_ready(&w).await
+    }
+
+    /// Worker `w` has the images this laptop's setup builds (`worker::stale`). One out of date
+    /// is a "fix it, then it goes on" wait (`HostUnavailable`): `dat worker setup` rebuilds it
+    /// while the run waits, and the next probe finds it.
+    async fn images_ready(&self, w: &str) -> Result<()> {
+        match self.remote(w)?.images_ready(IMAGES_LIMIT).await {
+            Ok(None) => Ok(()),
+            Ok(Some(why)) => Err(crate::host::HostUnavailable { host: w.into(), why }.into()),
+            Err(e) => Err(probe_failed(w, e)),
+        }
     }
 
     /// `WAITING_HOST` (spec §3.5): probe at most once a minute and resume exactly the state the
@@ -5168,6 +5188,48 @@ mod tests {
         app.step("W-1").await.unwrap();
         let (state, _, ctx) = app.load("W-1").unwrap();
         assert_eq!((state, ctx.host_wait, ctx.inbox), (IssueState::Chunks, None, None));
+    }
+
+    #[tokio::test]
+    async fn a_worker_with_old_images_makes_the_run_wait_until_setup_rebuilds_them() {
+        let w = WorkerRun::new().await;
+        let app = w.app();
+        let ctx = w.started(&app).await; // W-1 on w, with a worktree
+        app.save("W-1", IssueState::Detected, IssueState::Chunks, Some(IssueState::Planning), &ctx).unwrap();
+        // This laptop now has image contexts the worker (no Docker here) never built.
+        crate::worker::testing::laptop_with_images(w.laptop.path());
+        tokio::time::sleep(crate::worker::remote::IMAGES_FRESH).await;
+        app.step("W-1").await.unwrap();
+        let (state, _, ctx) = app.load("W-1").unwrap();
+        let why = "images out of date on w (dat/box, dat/egress, dat/proxy, dat/agent-base, dat/agent-playwright) — run `dat worker setup w`";
+        assert_eq!(state, IssueState::WaitingHost);
+        assert_eq!(ctx.host_wait.as_ref().map(|h| (h.resume_state, h.why.as_str())), Some((IssueState::Chunks, why)));
+        assert_eq!(ctx.note.as_deref(), Some(format!("waiting for w: {why}").as_str()));
+        // Setup rebuilt them (here: nothing left to judge); the next probe resumes the run.
+        std::fs::remove_dir_all(w.laptop.path().join("images")).unwrap();
+        tokio::time::sleep(crate::worker::remote::IMAGES_FRESH).await;
+        let mut ctx = app.load("W-1").unwrap().2;
+        ctx.host_wait.as_mut().unwrap().next_probe = 0;
+        app.save_ctx("W-1", &ctx).unwrap();
+        app.step("W-1").await.unwrap();
+        let (state, _, ctx) = app.load("W-1").unwrap();
+        assert_eq!((state, ctx.host_wait), (IssueState::Chunks, None));
+    }
+
+    #[tokio::test]
+    async fn no_job_starts_on_a_worker_whose_images_are_old() {
+        let w = WorkerRun::new().await;
+        let app = w.app();
+        let mut ctx = w.started(&app).await;
+        let jobs = |app: &App| app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM events WHERE kind = 'job_started'", [], |r| r.get::<_, i64>(0))?)).unwrap();
+        let before = jobs(&app);
+        crate::worker::testing::laptop_with_images(w.laptop.path());
+        tokio::time::sleep(crate::worker::remote::IMAGES_FRESH).await;
+        // Placed already, its step's probe passed long ago: the job itself checks.
+        let e = app.agent_job("W-1", &mut ctx, "lead", json!({}), false).await.unwrap_err();
+        assert!(crate::host::wait_cause(&e).is_some_and(|(h, why)| h == "w" && why.starts_with("images out of date on w (")), "{e:#}");
+        assert_eq!(jobs(&app), before, "no job started");
+        assert!(ctx.remote_op.is_none(), "no op recorded");
     }
 
     #[tokio::test]

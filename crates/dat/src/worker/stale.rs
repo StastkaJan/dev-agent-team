@@ -128,9 +128,9 @@ mod tests {
 
     #[test]
     fn a_stale_image_row_says_stale() {
-        let mut cap = Capacity::default();
-        cap.checks = vec![Check::ok("Image dat/agent-base", "present"), Check::ok("Image dat/box", "present"),
-            Check::fail("Image dat/egress", "missing: run `dat worker setup <name>` on the laptop"), Check::ok("Docker", "29")];
+        let mut cap = Capacity { checks: vec![Check::ok("Image dat/agent-base", "present"), Check::ok("Image dat/box", "present"),
+            Check::fail("Image dat/egress", "missing: run `dat worker setup <name>` on the laptop"), Check::ok("Docker", "29")],
+            ..Default::default() };
         mark(&mut cap, "tower", &["dat/agent-base".into(), "dat/egress".into()]);
         assert!(!cap.checks[0].ok && cap.checks[0].detail.starts_with("stale: ") && cap.checks[0].detail.contains("`dat worker setup tower`"));
         assert_eq!(cap.checks[1], Check::ok("Image dat/box", "present"));
