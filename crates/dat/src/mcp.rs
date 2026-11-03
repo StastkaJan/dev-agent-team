@@ -199,6 +199,30 @@ const GATEWAY: &str = "dat-mcp";
 const OUT_NET: &str = "dat-mcp-out";
 const HOST: &str = "http://127.0.0.1:8781";
 
+/// The gateway's agent listener as this machine reaches it: worker jobs' calls only (run host
+/// spec §6.2). Loopback only. 8781 (host control) never carries worker traffic.
+pub const AGENT_PORT: u16 = 8782;
+
+pub fn agent_endpoint() -> String {
+    format!("http://127.0.0.1:{AGENT_PORT}")
+}
+
+/// The gateway container's layout. Another one (an older dat's) is recreated like a new image.
+/// 2: the agent listener is published on 127.0.0.1:8782.
+pub const LAYOUT: &str = "2";
+
+/// `docker inspect -f '<image label>|<layout label>|<running>'` of the gateway.
+fn parse_inspect(s: &str) -> (String, String, bool) {
+    let mut f = s.trim().splitn(3, '|');
+    let (image, layout, running) = (f.next().unwrap_or_default(), f.next().unwrap_or_default(), f.next().unwrap_or_default());
+    (image.into(), layout.into(), running == "true")
+}
+
+/// A gateway that exists but runs another image or layout.
+fn outdated(have_image: &str, have_layout: &str, image: &str) -> bool {
+    !have_image.is_empty() && (have_image != image || have_layout != LAYOUT)
+}
+
 fn dir(root: &Path, sub: &str) -> std::path::PathBuf {
     root.join("data/mcp").join(sub)
 }
@@ -207,7 +231,8 @@ pub fn gateway_args(root: &Path, uid_gid: &str, image_id: &str) -> Vec<String> {
     let v = |sub: &str, target: &str, mode: &str| ["-v".to_string(), format!("{}:{target}:{mode}", dir(root, sub).display())];
     let mut a: Vec<String> = ["run", "-d", "--name", GATEWAY, "--restart", "unless-stopped", "--read-only", "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges", "--memory", "512m", "--cpus", "1", "--user", uid_gid,
-        "--label", &format!("dat.mcp.image={image_id}"), "--network", OUT_NET, "-p", "127.0.0.1:8781:8781"]
+        "--label", &format!("dat.mcp.image={image_id}"), "--label", &format!("dat.mcp.layout={LAYOUT}"),
+        "--network", OUT_NET, "-p", "127.0.0.1:8781:8781", "-p", &format!("127.0.0.1:{AGENT_PORT}:8080")]
         .map(String::from).to_vec();
     a.extend(v("etc", "/etc/dat-mcp", "ro"));
     a.extend(v("grants", "/grants", "ro"));
@@ -427,9 +452,10 @@ pub async fn ensure_gateway(root: &Path, cfg: &GatewayConfig) -> Result<()> {
     if image.is_empty() {
         bail!("image dat/mcp missing (see `dat doctor`)");
     }
-    let label = String::from_utf8(docker(&["inspect", "-f", "{{index .Config.Labels \"dat.mcp.image\"}} {{.State.Running}}", GATEWAY])?.stdout)?;
-    let (have, running) = label.trim().split_once(' ').unwrap_or(("", "false"));
-    if !have.is_empty() && have != image {
+    let inspect = String::from_utf8(docker(&["inspect", "-f",
+        "{{index .Config.Labels \"dat.mcp.image\"}}|{{index .Config.Labels \"dat.mcp.layout\"}}|{{.State.Running}}", GATEWAY])?.stdout)?;
+    let (have, layout, running) = parse_inspect(&inspect);
+    if outdated(&have, &layout, &image) {
         if unexpired_grants(root, now) {
             if restart_pending(root).as_deref() != Some(image.as_str()) {
                 write_atomic(&pending_path(root), image.as_bytes())?;
@@ -447,7 +473,7 @@ pub async fn ensure_gateway(root: &Path, cfg: &GatewayConfig) -> Result<()> {
             bail!("starting dat-mcp: {}", String::from_utf8_lossy(&out.stderr));
         }
         let _ = std::fs::remove_file(pending_path(root));
-    } else if running != "true" {
+    } else if !running {
         docker_ok(&["start", GATEWAY])?;
     }
     ensure_connected()?;
@@ -745,10 +771,23 @@ mod tests {
         for want in ["--user 1000:1000", "--read-only", "--cap-drop ALL", "--security-opt no-new-privileges",
             "--memory 512m", "--cpus 1", "--network dat-mcp-out", "-p 127.0.0.1:8781:8781", "-v /r/data/mcp/etc:/etc/dat-mcp:ro",
             "-v /r/data/mcp/grants:/grants:ro", "-v /r/data/mcp/oauth:/oauth:rw", "-v /r/data/mcp/audit:/audit:rw",
-            "--label dat.mcp.image=sha256:abc", "--restart unless-stopped"] {
+            "--label dat.mcp.image=sha256:abc", "--restart unless-stopped", "-p 127.0.0.1:8782:8080",
+            "--label dat.mcp.layout=2"] {
             assert!(a.contains(want), "{want}");
         }
         assert!(!a.contains(" -e "), "no env: secrets live in etc/");
+        assert!(!a.contains("0.0.0.0:"), "loopback only");
+    }
+
+    #[test]
+    fn an_older_gateway_layout_is_outdated() {
+        assert_eq!(parse_inspect("sha256:a|2|true\n"), ("sha256:a".into(), "2".into(), true));
+        assert_eq!(parse_inspect("sha256:a||false"), ("sha256:a".into(), String::new(), false));
+        assert_eq!(parse_inspect(""), (String::new(), String::new(), false));
+        assert!(!outdated("", "", "sha256:a"), "no gateway yet: nothing to replace");
+        assert!(!outdated("sha256:a", "2", "sha256:a"));
+        assert!(outdated("sha256:a", "", "sha256:a"), "a gateway without the 8782 port");
+        assert!(outdated("sha256:old", "2", "sha256:a"));
     }
 
     #[test]
