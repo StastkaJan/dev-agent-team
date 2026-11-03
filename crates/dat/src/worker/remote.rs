@@ -1001,7 +1001,8 @@ impl RemoteExecutor {
         self.relay.register(&op, grant)?;
         let args = json!({"mcp": crate::executor::WorkerMcp { key: m.key.clone(), servers: m.servers.clone(), endpoint: String::new() },
             "server": server});
-        let res = self.call(&op, "mcp_probe", &args, |_, _| Ok(())).await;
+        // Never resumed: a dropped probe cancels its worker op.
+        let res = self.call_once(&op, "mcp_probe", &args, |_, _| Ok(())).await;
         self.relay.revoke(&op);
         Ok(res?["tools"].as_u64().unwrap_or(0) as usize)
     }

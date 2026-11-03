@@ -364,10 +364,15 @@ pub fn probe_grant(root: &Path, cfg: &GatewayConfig, server: &str) -> Result<cra
     let tools = [(server.to_string(), sc.tools.keys().cloned().collect::<Vec<_>>())].into();
     let job = format!("probe-{}", &crate::runner::random_key()?[..8]);
     let m = new_worker_grant(root, cfg, &job, "probe", &tools, 1, 60)?;
-    activate_worker_grant(root, m.grant.as_deref().expect("a worker grant"), crate::db::now() as u64)?;
+    let id = m.grant.as_deref().expect("a worker grant");
+    if let Err(e) = activate_worker_grant(root, id, crate::db::now() as u64) {
+        revoke_worker_grant(root, id);
+        return Err(e);
+    }
     Ok(m)
 }
 
+/// A new key and its grant record, unactivated: no grant file until the caller activates it.
 fn new_worker_grant(root: &Path, cfg: &GatewayConfig, job_id: &str, role: &str, tools: &BTreeMap<String, Vec<String>>,
     max_calls: u32, timeout_secs: u64) -> Result<crate::runner::McpJob> {
     let key = crate::runner::random_key()?;
@@ -423,22 +428,36 @@ pub fn revoke_worker_op(root: &Path, op: &str) -> usize {
         if g.op.as_deref() != Some(op) {
             continue;
         }
-        // A key `write_grant` refuses never had a grant file.
-        if dat_core::mcp::valid_key(&g.key) {
-            match std::fs::remove_file(grant_path(root, &g.key)) {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => {
-                    eprintln!("dat-mcp: revoking op {op}: grant of {} not deleted: {err}", e.path().display());
-                    continue;
-                }
-            }
-        }
-        if std::fs::remove_file(e.path()).is_ok() {
+        if remove_worker_grant(root, &e.path(), &g, &format!("op {op}")) {
             n += 1;
         }
     }
     n
+}
+
+/// Ends worker grant `id` whatever op it serves (or none): its grant file, then its record.
+/// Synchronous, for a `Drop`. Same rule as `revoke_worker_op`: a record whose grant file could
+/// not be deleted stays. False when nothing was removed.
+pub fn revoke_worker_grant(root: &Path, id: &str) -> bool {
+    let Ok(p) = worker_grant_path(root, id) else { return false };
+    let Some(g) = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice::<WorkerGrant>(&b).ok()) else { return false };
+    remove_worker_grant(root, &p, &g, &format!("grant {id}"))
+}
+
+/// The grant file of `g`, then its record at `record`; the record stays if the file won't go.
+fn remove_worker_grant(root: &Path, record: &Path, g: &WorkerGrant, what: &str) -> bool {
+    // A key `write_grant` refuses never had a grant file.
+    if dat_core::mcp::valid_key(&g.key) {
+        match std::fs::remove_file(grant_path(root, &g.key)) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                eprintln!("dat-mcp: revoking {what}: grant of {} not deleted: {err}", record.display());
+                return false;
+            }
+        }
+    }
+    std::fs::remove_file(record).is_ok()
 }
 
 pub fn sweep_expired_grants(root: &Path, now: u64) -> Result<usize> {

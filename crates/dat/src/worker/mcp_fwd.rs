@@ -337,7 +337,13 @@ pub async fn probe_container(docker: &str, endpoint: &str, server: &str, key: &s
             "--network", crate::runner::NETWORK, "-e", "DAT_MCP_KEY", "dat/mcp", "probe", &format!("{endpoint}/{server}")])
         .env("DAT_MCP_KEY", key).kill_on_drop(true).output();
     let out = tokio::time::timeout(Duration::from_secs(90), run).await.map_err(|_| anyhow::anyhow!("the probe took over 90 s"))??;
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|_| anyhow::anyhow!("the probe container printed no answer"))?;
+    // Its stderr could quote anything: only its exit and stdout's JSON are used.
+    let v: serde_json::Value = match serde_json::from_slice(&out.stdout) {
+        Ok(v) => v,
+        Err(_) if !out.status.success() => anyhow::bail!("the probe container failed ({}) without an answer: \
+            is dat/mcp built on this worker? `dat worker setup` builds it", out.status),
+        Err(_) => anyhow::bail!("the probe container printed no answer"),
+    };
     match v["ok"].as_bool() {
         Some(true) => Ok(v["tools"].as_u64().unwrap_or(0) as usize),
         _ => anyhow::bail!("{}", v["error"].as_str().unwrap_or("the probe failed")),

@@ -160,19 +160,41 @@ pub async fn check_rows(root: &Path, p: &Profile, name: &str, w: &Worker, limit:
 /// to this laptop's gateway (starting it, as a job would), within `limit` like the other rows. It
 /// opens a second connection to the worker (the probe's own). None without such a server.
 async fn mcp_row(root: &Path, p: &Profile, name: &str, w: &Worker, limit: Duration) -> Option<Check> {
-    let cfg = crate::mcp::load(root, &p.name).ok()?;
-    let server = cfg.servers.iter().find(|(_, s)| !s.tools.is_empty()).map(|(n, _)| n.clone())?;
-    let probe = async {
-        crate::mcp::ensure_gateway(root, &cfg).await?;
-        let m = crate::mcp::probe_grant(root, &cfg, &server)?;
-        let r = super::remote::RemoteExecutor::new(name, root, super::remote::Transport::Command(w.transport_argv()), 1)?;
-        r.mcp_probe(&server, &m).await
+    let cfg = match crate::mcp::load(root, &p.name) {
+        Ok(c) => c,
+        Err(e) => return Some(Check::fail("MCP", format!("mcp.yaml: {}", clean(&format!("{e:#}"))))),
     };
-    Some(match tokio::time::timeout(limit, probe).await {
+    let server = cfg.servers.iter().find(|(_, s)| !s.tools.is_empty()).map(|(n, _)| n.clone())?;
+    let run = async {
+        crate::mcp::ensure_gateway(root, &cfg).await?;
+        probe(root, &cfg, &server, || super::remote::RemoteExecutor::new(name, root, super::remote::Transport::Command(w.transport_argv()), 1)).await
+    };
+    Some(match tokio::time::timeout(limit, run).await {
         Ok(Ok(n)) => Check::ok("MCP", format!("{server}: {n} tools, through this laptop's gateway")),
         Ok(Err(e)) => Check::fail("MCP", format!("{server}: {}", clean(&format!("{e:#}")))),
         Err(_) => Check::fail("MCP", format!("{server}: no answer within {} s", limit.as_secs())),
     })
+}
+
+/// A probe grant, revoked when dropped: on success, on every error and when the probe's
+/// deadline drops it, before or after the relay knows it.
+struct ProbeGrant<'a> {
+    root: &'a Path,
+    id: String,
+}
+
+impl Drop for ProbeGrant<'_> {
+    fn drop(&mut self) {
+        crate::mcp::revoke_worker_grant(self.root, &self.id);
+    }
+}
+
+/// The probe of `server` under a new probe grant, on the worker `connect` reaches.
+async fn probe(root: &Path, cfg: &dat_core::mcp::GatewayConfig, server: &str,
+    connect: impl FnOnce() -> Result<super::remote::RemoteExecutor>) -> Result<usize> {
+    let m = crate::mcp::probe_grant(root, cfg, server)?;
+    let _revoke = ProbeGrant { root, id: m.grant.clone().expect("a worker grant") };
+    connect()?.mcp_probe(server, &m).await
 }
 
 /// `dat worker check`. With `json`, failures are in the output and the exit code is 0.
@@ -257,6 +279,44 @@ mod tests {
         let all = status::status_all(tmp.path(), &p, &[], Duration::from_secs(5)).await;
         let json = serde_json::to_string(&all).unwrap();
         assert!(json.contains("bad token <redacted>") && !json.contains("s3cret"), "{json}");
+    }
+
+    fn loki() -> dat_core::mcp::GatewayConfig {
+        serde_yaml::from_str("servers:\n  loki: {url: http://x, tools: {q: {}}}").unwrap()
+    }
+
+    /// No grant file or grant record is left under `root`.
+    fn no_grant_left(root: &Path) {
+        let left = crate::worker::testing::files_under(&root.join("data/mcp"));
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[tokio::test]
+    async fn a_probe_that_fails_before_it_reaches_the_worker_leaves_no_live_grant() {
+        let tmp = tempfile::tempdir().unwrap();
+        let e = probe(tmp.path(), &loki(), "loki", || anyhow::bail!("no transport")).await.unwrap_err();
+        assert_eq!(e.to_string(), "no transport");
+        no_grant_left(tmp.path());
+    }
+
+    #[tokio::test]
+    async fn a_probe_cut_by_its_deadline_leaves_no_live_grant() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let connect = || super::super::remote::RemoteExecutor::new("w", &root, super::super::remote::Transport::Command(vec!["sleep".into(), "30".into()]), 1);
+        let cut = tokio::time::timeout(Duration::from_millis(300), probe(tmp.path(), &loki(), "loki", connect)).await;
+        assert!(cut.is_err(), "the transport never answers");
+        no_grant_left(tmp.path());
+    }
+
+    #[tokio::test]
+    async fn a_malformed_mcp_yaml_fails_the_mcp_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "workers:\n  pc: {root: /tmp/pc, command: [/nonexistent/tunnel]}\n", "{}\n");
+        let p = profile::load(tmp.path(), "t").unwrap();
+        std::fs::write(tmp.path().join("profiles/t/mcp.yaml"), "servers: [oops").unwrap();
+        let row = mcp_row(tmp.path(), &p, "pc", &p.workers["pc"], Duration::from_secs(5)).await.expect("a row");
+        assert!(!row.ok && row.name == "MCP" && row.detail.contains("mcp.yaml"), "{row:?}");
     }
 
     #[test]
