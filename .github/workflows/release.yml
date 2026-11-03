@@ -132,11 +132,12 @@ jobs:
         with:
           persist-credentials: false
       # JDK 21, the version scripts/android-env.sh requires.
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         if: env.SIGNED == 'true'
         with:
           distribution: temurin
           java-version: 21
+      # Only platform-tools: the action's default list still names the removed `tools` package.
       - uses: android-actions/setup-android@v3
         if: env.SIGNED == 'true'
         # The default list includes the legacy "tools" package, which cmdline-tools 16+ no longer has.
