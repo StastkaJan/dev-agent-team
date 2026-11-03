@@ -548,9 +548,9 @@ command: [ssh, you@<pc-ip>, /home/you/.local/bin/dat, --root, /home/you/dat-work
 has a line per worker.
 
 A worker whose images aren't the ones this laptop's setup builds (missing, unlabelled, or
-built from another `images/`) takes no runs that need them. A run needs its agents' images
-(`config/agents.yaml`), `dat/proxy`, and, for a repository with `stack:`, `dat/box` and
-`dat/egress`. `dat worker check` and `status` show every such image as `stale`; `dat hosts`
+built from another `images/`) takes no runs that need them. A run needs `dat/agent-base` (workflow
+packages' roles run in it), its agents' images (`config/agents.yaml`, and each job's own
+image), `dat/proxy`, and, for a repository with `stack:`, `dat/box` and `dat/egress`. `dat worker check` and `status` show every such image as `stale`; `dat hosts`
 and the app's Host list show the worker as unavailable with the reason; and a run placed
 there waits in `WAITING_HOST` with
 ``images out of date on desk-pc (dat/agent-base) — run `dat worker setup desk-pc` ``. Each
@@ -559,10 +559,12 @@ followed to its end. Run the setup; the waiting run goes on at its next probe. I
 worker's Docker doesn't answer, the run waits with "couldn't check the images on …" instead.
 A laptop without `images/` can't tell, and doesn't check.
 
-`dat/proxy` is built from this laptop's `dat-proxy` binary (`images/proxy/dat-proxy`, else
-the one setup last used, else the one beside `dat`), so after a laptop update that rebuilds
-it, every worker shows `dat/proxy: this laptop's dat-proxy changed` until you run
-`dat worker setup <name>` again. An image setup has no context for here fails its step but
+`dat/proxy` is built from this laptop's `dat-proxy` binary. A worker is judged against
+`images/proxy/dat-proxy` when the bundle has one: when that file changes (a laptop update),
+every worker shows `dat/proxy: this laptop's dat-proxy changed` until you run
+`dat worker setup <name>` again. Without it, a worker is judged against the binary its last
+setup built from (kept per worker), so a rebuilt `dat-proxy` beside `dat` counts only once
+setup has run with it. An image setup has no context for here fails its step but
 doesn't stop the daemon restart.
 
 The worker's owner decides how much of their PC dat may use, in
