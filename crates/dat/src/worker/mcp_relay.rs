@@ -113,7 +113,7 @@ impl Relay {
     }
 
     fn refused(&self, call: &McpCall, why: &str) -> McpReply {
-        eprintln!("worker {}: MCP call refused: op {} request {} server {}: {why}", self.worker, call.op, call.req, call.server);
+        eprintln!("worker {}: MCP call refused: op {:?} request {:?} server {:?}: {why}", self.worker, call.op, call.req, call.server);
         McpReply::rpc(&call.req, &B64.decode(&call.body).unwrap_or_default(), m::REFUSED, &format!("dat: {why}"))
     }
 
