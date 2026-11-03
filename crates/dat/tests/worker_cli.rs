@@ -380,7 +380,7 @@ fn setup_in_check_mode_reports_stale_images_and_builds_none() {
     let l = loopback(tmp.path(), &w);
     // This checkout's image contexts, and a stand-in dat-proxy binary.
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../images");
-    for f in ["box/Dockerfile", "egress/Dockerfile", "agent-base/Dockerfile", "proxy/prebuilt.Dockerfile"] {
+    for f in ["box/Dockerfile", "egress/Dockerfile", "agent-base/Dockerfile", "agent-base/dat-box", "proxy/prebuilt.Dockerfile"] {
         let to = l.join("images").join(f);
         std::fs::create_dir_all(to.parent().unwrap()).unwrap();
         std::fs::copy(src.join(f), &to).unwrap();

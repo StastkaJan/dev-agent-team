@@ -65,7 +65,10 @@ pub fn context_for(root: &Path, image: &str, proxy_bin: &Path) -> Result<Context
     let tar = match image {
         "dat/box" => ustar(&[("Dockerfile", 0o644, &read("images/box/Dockerfile")?)]),
         "dat/egress" => ustar(&[("Dockerfile", 0o644, &read("images/egress/Dockerfile")?)]),
-        "dat/agent-base" => ustar(&[("Dockerfile", 0o644, &read("images/agent-base/Dockerfile")?)]),
+        "dat/agent-base" => ustar(&[
+            ("Dockerfile", 0o644, &read("images/agent-base/Dockerfile")?),
+            ("dat-box", 0o755, &read("images/agent-base/dat-box")?),
+        ]),
         "dat/agent-playwright" => ustar(&[("Dockerfile", 0o644, &read("images/agent-playwright/Dockerfile")?)]),
         "dat/proxy" => {
             let bin = std::fs::read(proxy_bin).with_context(|| proxy_bin.display().to_string())?;
@@ -645,6 +648,47 @@ mod tests {
         assert!(list.contains("-rw-r--r--") && list.contains("Dockerfile") && list.contains("-rwxr-xr-x") && list.contains("dat-proxy"), "{list}");
         let x = std::process::Command::new("tar").arg("-xOf").arg(&tar).arg("Dockerfile").output().unwrap();
         assert_eq!(x.stdout, b"FROM x\n");
+    }
+
+    #[test]
+    fn every_copy_source_of_a_setup_dockerfile_is_in_its_context() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let bin = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(bin.path(), b"proxy").unwrap();
+        for image in crate::worker::status::SETUP_IMAGES {
+            let tar = context_for(&root, image, bin.path()).unwrap().tar;
+            let (mut names, mut off) = (Vec::new(), 0);
+            while off + 512 <= tar.len() && tar[off] != 0 {
+                let h = &tar[off..off + 512];
+                names.push(String::from_utf8_lossy(&h[..100]).trim_end_matches('\0').to_string());
+                let size = usize::from_str_radix(String::from_utf8_lossy(&h[124..135]).trim(), 8).unwrap();
+                off += 512 + size.div_ceil(512) * 512;
+            }
+            let dockerfile = {
+                let out = tempfile::tempdir().unwrap();
+                let f = out.path().join("c.tar");
+                std::fs::write(&f, &tar).unwrap();
+                let x = std::process::Command::new("tar").arg("-xOf").arg(&f).arg("Dockerfile").output().unwrap();
+                String::from_utf8(x.stdout).unwrap()
+            };
+            for line in dockerfile.lines().map(str::trim) {
+                let mut words = line.split_whitespace();
+                if !matches!(words.next().map(str::to_ascii_uppercase).as_deref(), Some("COPY" | "ADD")) {
+                    continue;
+                }
+                let args: Vec<&str> = words.collect();
+                if args.iter().any(|a| a.starts_with("--from=")) {
+                    continue;
+                }
+                let paths: Vec<&str> = args.into_iter().filter(|a| !a.starts_with("--")).collect();
+                let (_dest, sources) = paths.split_last().unwrap();
+                for src in sources {
+                    let src = src.trim_start_matches("./");
+                    let present = src == "." || names.iter().any(|n| n == src || n.starts_with(&format!("{src}/")));
+                    assert!(present, "{image}: Dockerfile copies {src}, the context has only {names:?}");
+                }
+            }
+        }
     }
 
     #[test]
