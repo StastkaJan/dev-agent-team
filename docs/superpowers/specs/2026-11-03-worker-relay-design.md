@@ -1165,6 +1165,14 @@ example, `dat/box:staging-<attempt>`.
      again (its own restart, or the daemon's), it re-sends the drain only for an attempt
      recorded in `draining` (crash recovery, below), and before it admits any laptop
      connection. `setup --local` holds its own drain the same way (§9.3).
+   - **The `applying` gate is on disk, not in a session.** A daemon restarted in step 4 has no
+     drain, and SSH clients reach `daemon.sock` without the connector. So for every `start`,
+     from any client, the daemon reads `update/state.json` inside `ops.create`'s critical
+     section. While it shows an attempt in `applying`, the `start` is refused `updating:` and no
+     op is created. Step 5 ends the attempt before its restart, and step 6 clears it, so the
+     gate lifts exactly when the rolled-back or committed daemon may run jobs. No job can be
+     admitted between the step-4 restart and a rollback restart, so none can be killed by it
+     (D23).
    - **A running job is never killed, by any path** (D23). The worker waits for every running op
      to end, however long. Their results stay in `ops/` (formats change only additively, below),
      and the laptop follows them after the update. The only bound is today's 24 h abandonment
@@ -1222,7 +1230,7 @@ hello.
 | `fetching` | 1 | normal | Superseding is checked first (below). Then: a compatible laptop gets `welcome`; an incompatible laptop that needs this attempt's version gets `updating {to, fetching: true}` and makes the drain needed; any other laptop gets the usual answer, with this attempt's `to` when that answer is `updating` | `building`; failed (bad signature, version or hash at once, unreachable source after 6 h); superseded |
 | `building` | 2 | normal | as `fetching`, with `building: true` | `draining`; failed (deterministic failure at once, transient after 6 h); superseded |
 | `draining` | 3 | needed mode: drained at once. Optional mode: normal until the daemon grants the drain when idle, then drained | as `fetching`, with `waiting_for: N`. A compatible laptop is admitted: it follows and cancels its ops; a `start` is refused `updating:` only once the flag is set (needed mode: from the step's start; optional mode: from the grant, after which step 4 follows at once) | `applying`, once drained and idle; superseded |
-| `applying` | 4 | restarting | `updating {to}` to every hello, before the live-label check of §4.2, so a hello between the retag and the restart, or during a re-run `update apply`, never gets `images_missing`. Nothing supersedes | none (step 6); none with `failed[v]` (rollback, step 5); `repair` |
+| `applying` | 4 | restarting; refuses every `start`, SSH included, with `updating:` (the on-disk gate above) | `updating {to}` to every hello, before the live-label check of §4.2, so a hello between the retag and the restart, or during a re-run `update apply`, never gets `images_missing`. Nothing supersedes | none (step 6); none with `failed[v]` (rollback, step 5); `repair` |
 | `repair` | after 5 (no attempt is open) | stopped | `update_failed {version, why: "manual repair"}`. `dat worker update` reads `state.json` first and is refused with "run `dat worker setup --local` from a release tarball", whether or not the connector runs | none, only through `setup --local` from a release tarball on its no-daemon path (§9.3), which clears `repair` and `failed[v]` for the version it installs |
 
 - **Failed** ends the attempt: its staging tags are removed, `failed[v]` is recorded, and any
@@ -1554,6 +1562,10 @@ exercises.
     release's images again with no rebuild, `update_failed` reported, and not retried;
   - after that rollback no attempt is left, and the next incompatible hello gets
     `update_failed`, not `updating`;
+  - an image-only update (same protocol) whose health check fails late: an SSH client that
+    matches the new images sends `start` to the restarted daemon during `applying` and is
+    refused `updating:` with no op dir. After the rollback restart the same `start` is admitted
+    and runs once, and no job is killed;
   - a release with `rollback_to_previous: false` that fails health ends in `repair`; a running
     connector answers `update_failed` with "manual repair"; `dat worker update` is refused;
     `setup --local` from a tarball clears it.
