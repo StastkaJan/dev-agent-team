@@ -113,6 +113,7 @@ impl Executor for FakeExecutor {
             if spec.input["echo_mcp_key"] == true {
                 let line = format!("my key is {key}");
                 on_line(&line, &dat_core::stream::parse_line(&line));
+                sink("box_exec", json!({"job": spec.id, "command": format!("curl -H 'Bearer {key}' -u {}", spec.token.1), "exit": 0}));
             }
             let mut output = spec.input["output"].clone();
             if spec.mcp.is_some() {

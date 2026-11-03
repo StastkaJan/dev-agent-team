@@ -1288,8 +1288,14 @@ impl Daemon {
             emit(json!({"mcp": "started"}));
         }
         // A shell's calls run in the job's turn, which it holds already; their box events go
-        // to the laptop as the op's events.
-        Ok(serde_json::to_value(self.exec.agent_job(spec, id, &mut sink, self.box_sink(id)).await?)?)
+        // to the laptop as the op's events, blanked like the lines (an agent's command may
+        // name the key or the token).
+        let boxes = {
+            let (inner, secrets) = (self.box_sink(id), secrets.clone());
+            let s: crate::stack::Sink = Arc::new(move |kind: &str, data: Value| inner(kind, redact_value(data, &secrets)));
+            s
+        };
+        Ok(serde_json::to_value(self.exec.agent_job(spec, id, &mut sink, boxes).await?)?)
     }
 
     /// The forwarder's endpoint, its container ensured first (spec §6.2): re-checked at each MCP
@@ -1780,6 +1786,10 @@ mod tests {
         let (events, _, res) = follow_answering(&mut c, "m3", ok_reply).await;
         let seen = format!("{events:?}{res:?}");
         assert!(!seen.contains("mcpkey0123456789abcdef") && seen.contains("<redacted>"), "{seen}");
+        let token = crate::worker::testing::fake_job(&[], 0).token.1;
+        let boxed = events.iter().find(|e| e["box"] == "box_exec").unwrap_or_else(|| panic!("no box event: {seen}"));
+        let cmd = boxed["data"]["command"].as_str().unwrap();
+        assert!(!cmd.contains("mcpkey0123456789abcdef") && !cmd.contains(&token) && cmd.contains("<redacted>"), "{cmd}");
         for f in crate::worker::testing::files_under(&tmp.path().join("data")) {
             assert!(!std::fs::read_to_string(&f).unwrap_or_default().contains("mcpkey0123456789abcdef"), "{}", f.display());
         }
@@ -1796,7 +1806,8 @@ mod tests {
             spec.id = format!("bad-{i}");
             spec.worker_mcp = Some(crate::executor::WorkerMcp { key: key.into(), servers: servers.into_iter().map(String::from).collect(), endpoint: String::new() });
             let e = c.run(&format!("b{i}"), "agent_job", serde_json::to_value(&spec).unwrap()).await.unwrap_err();
-            assert!(e.contains("worker_mcp"), "{e}");        }
+            assert!(e.contains("worker_mcp"), "{e}");
+        }
     }
 
     #[tokio::test]
