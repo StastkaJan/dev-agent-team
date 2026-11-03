@@ -1,4 +1,5 @@
-export interface HostRow { name: string; drain: boolean; reviews: boolean }
+/// `unavailable`: why the worker takes no run (its images are out of date), if it doesn't.
+export interface HostRow { name: string; drain: boolean; reviews: boolean; unavailable?: string }
 export interface Hosts { default: { host: string; reason: string }; hosts: HostRow[] }
 export interface HostOption { value: string; label: string; disabled: boolean; title?: string }
 
@@ -16,6 +17,7 @@ export function hostOptions(hosts: Hosts | null, capability: "ticket" | "review"
   for (const h of hosts?.hosts ?? []) {
     const base = h.name === "local" ? "This machine (local)" : h.name;
     if (h.drain) out.push({ value: h.name, label: `${base} (draining)`, disabled: true });
+    else if (h.unavailable) out.push({ value: h.name, label: `${base} (unavailable)`, disabled: true, title: h.unavailable });
     else out.push({ value: h.name, label: base, disabled: false });
   }
   return out;

@@ -28,6 +28,14 @@ assert.equal(review[1].disabled, false);
 const move = hostOptions(hosts, "ticket", false);
 assert.deepEqual(move.map((o) => o.value), ["local", "desk", "old"]);
 
+// A worker whose images are out of date takes no run: disabled, with why as its title.
+const why = "images out of date on tower (dat/agent-base) — run `dat worker setup tower`";
+const stale = hostOptions({ ...hosts, hosts: [...hosts.hosts, { name: "tower", drain: false, reviews: true, unavailable: why }] }, "review", false);
+assert.equal(stale[3].label, "tower (unavailable)");
+assert.equal(stale[3].disabled, true);
+assert.equal(stale[3].title, why);
+assert.equal(stale[1].title, undefined);
+
 assert.equal(hostOptions(null, "ticket", true)[0].label, "Default (…)");
 assert.equal(hasChoice(hosts), true);
 assert.equal(hasChoice({ ...hosts, hosts: [hosts.hosts[0]] }), false);
