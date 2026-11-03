@@ -148,6 +148,17 @@ fn reply(request: &[u8], code: i64, text: &str) -> FwdReply {
     FwdReply { status: 200, headers: vec![("content-type".into(), "application/json".into())], body: B64.encode(m::rpc_error(request, code, text)) }
 }
 
+/// `answer` (base64), a JSON-RPC error with a null id, given `request`'s id; anything else as is.
+fn with_request_id(answer: String, request: &[u8]) -> String {
+    let Some(mut v) = B64.decode(&answer).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else { return answer };
+    if v.get("error").is_none() || !v.get("id").is_some_and(|i| i.is_null()) {
+        return answer;
+    }
+    let Some(id) = serde_json::from_slice::<serde_json::Value>(request).ok().and_then(|r| r.get("id").cloned()) else { return answer };
+    v["id"] = id;
+    B64.encode(v.to_string())
+}
+
 impl Routes {
     pub fn add<'a>(&'a self, key: &str, op: &str, job: &str, servers: &[String], owner: &Session) -> Result<RouteGuard<'a>> {
         let mut by_key = self.by_key.lock().unwrap();
@@ -249,6 +260,8 @@ impl Routes {
                     .and_then(Result::ok).filter(|x| x.len() <= m::FWD_BODY_MAX).map(|x| B64.encode(x))
             }
         };
+        // A laptop that couldn't fetch the request blob answers without its id; it is here.
+        let answer = answer.map(|a| if sent_blob.is_some() { with_request_id(a, &body) } else { a });
         match answer {
             Some(body) => FwdReply { status: r.status, headers: r.headers.into_iter().filter(|(n, _)| m::fwd_reply_header(n)).collect(), body },
             None => reply(&body, m::OUTCOME_UNKNOWN, m::OUTCOME_UNKNOWN_TEXT),
@@ -517,6 +530,23 @@ exit 0
         assert!(c.body.is_empty());
         assert!(crate::worker::blobs::take(tmp.path(), &blob, "laptop-b").is_err(), "not another laptop's");
         assert!(crate::worker::blobs::take(tmp.path(), &blob, "laptop-a").unwrap().len() > 3 << 20);
+    }
+
+    #[tokio::test]
+    async fn an_id_less_error_for_a_blob_request_gets_the_request_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = Arc::new(Routes::default());
+        let (a, mut rx) = session(1, "a");
+        let _g = routes.add("k1", "op1", "job1", &["loki".into()], &a).unwrap();
+        let mut big = req("k1", "loki", 1);
+        big.body = B64.encode(json!({"jsonrpc": "2.0", "id": 7, "params": {"pad": "x".repeat(2 << 20)}}).to_string());
+        let (r, root) = (routes.clone(), tmp.path().to_path_buf());
+        let call = tokio::spawn(async move { r.handle(&root, big).await });
+        let Some(Msg::McpCall(c)) = rx.recv().await else { panic!() };
+        // The laptop couldn't fetch the request blob, so its error names no id.
+        assert!(routes.reply(1, McpReply::rpc(&c.req, b"", NOT_MADE, m::NOT_MADE_TEXT)).is_none());
+        let v: Value = serde_json::from_slice(&B64.decode(&call.await.unwrap().body).unwrap()).unwrap();
+        assert_eq!((v["id"].clone(), v["error"]["code"].clone()), (json!(7), json!(NOT_MADE)));
     }
 
     #[test]
