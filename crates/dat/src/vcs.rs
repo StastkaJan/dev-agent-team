@@ -298,14 +298,18 @@ impl Vcs {
     }
 
     /// Inline comment on the new side of the diff; `line: None` = file-level.
-    pub async fn post_comment(&self, repo: &Repo, name: &str, id: u64, file: &str, line: Option<u64>, text: &str) -> Result<()> {
+    /// `head` is the reviewed commit: GitHub and GitLab bind the comment (and
+    /// `set_review` the verdict) to it. Bitbucket has no revision binding, so
+    /// there it is ignored and the caller's head pre-check is the only guard.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn post_comment(&self, repo: &Repo, name: &str, id: u64, head: &str, file: &str, line: Option<u64>, text: &str) -> Result<()> {
         match self {
-            Vcs::Hosted(v) => v.post_comment(repo, name, id, file, line, text).await,
+            Vcs::Hosted(v) => v.post_comment(repo, name, id, head, file, line, text).await,
             Vcs::Local { dir } => {
                 use std::io::Write;
                 let mut f = std::fs::OpenOptions::new().create(true).append(true)
                     .open(dir.join(name).join(format!("{id}.review.jsonl")))?;
-                writeln!(f, "{}", json!({"file": file, "line": line, "text": text}))?;
+                writeln!(f, "{}", json!({"file": file, "line": line, "text": text, "head": head}))?;
                 Ok(())
             }
             Vcs::Bitbucket { .. } => {
@@ -321,13 +325,14 @@ impl Vcs {
     }
 
     /// `approve` | `request_changes`.
-    pub async fn set_review(&self, repo: &Repo, name: &str, id: u64, verdict: &str) -> Result<()> {
+    pub async fn set_review(&self, repo: &Repo, name: &str, id: u64, head: &str, verdict: &str) -> Result<()> {
         match self {
-            Vcs::Hosted(v) => v.set_review(repo, name, id, verdict).await,
+            Vcs::Hosted(v) => v.set_review(repo, name, id, head, verdict).await,
             Vcs::Local { dir } => {
                 let path = Self::local_pr(dir, name, id);
                 let mut rec: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
                 rec["my_review"] = verdict.into();
+                rec["my_review_head"] = head.into();
                 std::fs::write(path, serde_json::to_vec_pretty(&rec)?)?;
                 Ok(())
             }

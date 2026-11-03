@@ -17,6 +17,8 @@ pub struct Review {
     pub pr_review: bool,
     pub provider: Option<String>,
     pub drafts: Vec<Value>,
+    /// Review track: the PR head this diff is of; sent back with the submission.
+    pub head: Option<String>,
 }
 
 impl Host {
@@ -51,6 +53,7 @@ impl Host {
             incremental: ctx["pushed_sha"].is_string(),
             pr_body: ctx["pr_body"].as_str().map(String::from),
             pr_review: ctx["review"].is_object(),
+            head: ctx["review"]["head"].as_str().map(String::from),
             drafts: ctx["review"]["findings"].as_array().or(ctx["self_review"]["findings"].as_array()).cloned().unwrap_or_default(),
         })
     }
@@ -160,6 +163,17 @@ mod tests {
         let r = t.host.review("T-1".into()).await.unwrap();
         assert!(r.diff.contains("-one\n+two\n"), "{}", r.diff);
         assert_eq!((r.branch.as_deref(), r.provider.as_deref(), r.pr_body.as_deref(), r.pr_review), (Some("feature"), Some("github"), Some("body"), false));
+        assert_eq!(r.head, None);
+    }
+
+    #[tokio::test]
+    async fn review_tells_the_head_it_shows() {
+        let t = TestHost::new();
+        t.fake_dat(r#"echo '{}'"#);
+        let mut ctx: Value = serde_json::from_str(&repo_with_branch(&t, "two\n")).unwrap();
+        ctx["review"] = serde_json::json!({"head": "h1", "findings": []});
+        t.host.open().unwrap().execute("INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('R-1', 'MY_REVIEW', 1, 1, ?1)", [ctx.to_string()]).unwrap();
+        assert_eq!(t.host.review("R-1".into()).await.unwrap().head.as_deref(), Some("h1"));
     }
 
     #[tokio::test]

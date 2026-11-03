@@ -13,6 +13,8 @@ interface Review {
   pr_review: boolean;
   provider?: string;
   drafts: any[];
+  /// Review track: the PR head this diff is of.
+  head?: string | null;
 }
 interface Comment {
   file: string;
@@ -26,7 +28,7 @@ interface Comment {
 
 const fromDrafts = (drafts: any[]): Comment[] =>
   drafts.filter((f) => f.anchor !== "outside_diff" && f.comment)
-    .map((f) => ({ file: f.file, line: f.anchor === "line" ? f.line : null, text: f.comment, source: "team", severity: f.severity }));
+    .map((f) => ({ file: f.file, line: f.anchor === "line" ? f.line : null, text: f.comment, source: f.source === "carried" ? undefined : "team", severity: f.severity }));
 
 /// Code review of the team's branch: diff, PR text, line comments, verdict.
 export default function ReviewView({ issueKey }: { issueKey: string }) {
@@ -74,7 +76,7 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
   const submit = async (verdict: Verdict) => {
     setBusy(true);
     try {
-      await invoke("submit_review", { key: issueKey, verdict, summary, comments });
+      await invoke("submit_review", { key: issueKey, verdict, summary, comments, head: review.head ?? null });
       setSent(review.pr_review
         ? verdict === "skip" ? "Skipped: nothing posted." : `Submitted: ${comments.length} comment(s) get posted, verdict ${verdict}.`
         : verdict === "approve"

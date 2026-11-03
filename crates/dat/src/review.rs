@@ -62,6 +62,9 @@ pub struct Review {
     pub posted: Vec<Value>,
     /// Submission whose verdict is already on the forge: a retry doesn't set it twice.
     pub verdict_set: Option<String>,
+    /// My comments from a submission refused because the PR moved: `{file, line, text, from}`.
+    /// The next drafted review offers them again.
+    pub carried: Vec<Value>,
 }
 
 pub fn review_key(repo: &str, id: u64) -> String {
@@ -639,7 +642,24 @@ impl App {
         }
     }
 
-    fn draft_ready(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
+    pub(crate) fn draft_ready(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
+        let kept = Self::rv(ctx)?.carried.len();
+        if kept > 0 {
+            // The fallible reads come first: an error leaves my comments carried for the retry.
+            let r = Self::rv(ctx)?.clone();
+            let anchors = new_side_lines(&git::diff(&Self::wt(ctx)?, &r.merge_base, false)?);
+            let r = Self::rv(ctx)?;
+            for (i, c) in std::mem::take(&mut r.carried).into_iter().enumerate() {
+                let anchor = match anchors.get(c["file"].as_str().unwrap_or_default()) {
+                    None => "outside_diff",
+                    Some(lines) if c["line"].as_u64().is_some_and(|l| lines.contains(&l)) => "line",
+                    Some(_) => "file",
+                };
+                r.findings.push(json!({"id": format!("carried-{}", i + 1), "file": c["file"], "line": c["line"],
+                    "comment": c["text"], "severity": "nit", "source": "carried", "carried_from": c["from"],
+                    "anchor": anchor}));
+            }
+        }
         let r = Self::rv(ctx)?.clone();
         let major = r.findings.iter().filter(|f| blocks(f)).count();
         let mut summary = format!(
@@ -660,6 +680,9 @@ impl App {
         let outside = r.findings.iter().filter(|f| f["anchor"] == "outside_diff").count();
         if outside > 0 {
             summary.push_str(&format!(" {outside} finding(s) point outside the diff and won't be posted inline."));
+        }
+        if kept > 0 {
+            summary.push_str(&format!(" {kept} of my comment(s) carried over from the earlier review, which wasn't posted because the PR changed."));
         }
         ctx.inbox = Some(self.inbox_add(key, "pr_review", &format!("{key}: review drafted — {}", r.info.title),
             json!({"url": r.info.url, "summary": summary, "findings": r.findings, "models": self.models_used(key)?, "quota": self.quota_used(key)?,
@@ -685,10 +708,12 @@ impl App {
     /// The pr_review card's `post` / `skip` becomes a submission like the app's, in the same
     /// transaction that lets go of the card: a failed post can't lose it.
     fn submit_drafts(&self, key: &str, ctx: &mut Ctx, verdict: &str) -> Result<()> {
-        let comments: Vec<Value> = Self::rv(ctx)?.findings.iter()
-            .map(|f| json!({"file": f["file"], "line": f["line"], "text": f["comment"], "source": "team"}))
+        let r = Self::rv(ctx)?;
+        let comments: Vec<Value> = r.findings.iter()
+            .map(|f| json!({"file": f["file"], "line": f["line"], "text": f["comment"],
+                "source": if f["source"] == "carried" { "me" } else { "team" }}))
             .collect();
-        let answer = json!({"verdict": verdict, "summary": "", "comments": comments});
+        let answer = json!({"verdict": verdict, "summary": "", "head": r.head, "comments": comments});
         ctx.inbox = None;
         let json = serde_json::to_string(ctx)?;
         let now = db::now();
@@ -707,27 +732,44 @@ impl App {
 
     /// Every submitted review, oldest first: "Comment only" then "Approve" posts both. Each
     /// stays open until its outcome is saved with the state it leads to, so a forge outage
-    /// keeps it for the retry and a crash right after can't strand the run in `from`.
+    /// keeps it for the retry and a crash right after can't strand the run in `from`, the
+    /// state it stays in when nothing moves the issue on.
     async fn post_reviews(&self, key: &str, ctx: &mut Ctx, from: IssueState, reviews: Vec<(String, Value)>) -> Result<IssueState> {
-        let mut state = IssueState::ReviewWatch;
+        let mut state = from;
         for (id, review) in reviews {
+            let head = Self::rv(ctx)?.head.clone();
             state = match review["verdict"].as_str().unwrap_or("") {
+                // A skip of an earlier pass (or of an unknown one) says nothing about this one.
+                "skip" if review["head"].as_str() != Some(head.as_str()) => {
+                    self.finish_review(key, ctx, &id, from, state)?;
+                    self.event(key, "review_ignored", json!({"verdict": "skip", "reviewed": review["head"], "now": head}))?;
+                    continue;
+                }
                 "skip" => self.pass_done(key, ctx, "skipped")?,
                 v => {
                     let comments = review["comments"].as_array().cloned().unwrap_or_default();
-                    self.post_review(key, ctx, &id, v, &comments).await?
+                    self.post_review(key, ctx, &id, v, review["head"].as_str(), &comments).await?
                 }
             };
             self.finish_review(key, ctx, &id, from, state)?;
             self.event(key, "review", review)?;
-            if state == IssueState::Done { break; }
+            // Done, or a refused (stale) submission: the rest waits for the next step.
+            if state != IssueState::ReviewWatch { break; }
         }
         Ok(state)
     }
 
     /// Inline comments only (no summary comment); team-drafted ones carry the prefix.
-    async fn post_review(&self, key: &str, ctx: &mut Ctx, id: &str, verdict: &str, comments: &[Value]) -> Result<IssueState> {
+    /// `head` is the PR head the submission was made on; none (saved by an older version) may
+    /// be any earlier pass's, so it's refused like a stale one.
+    async fn post_review(&self, key: &str, ctx: &mut Ctx, id: &str, verdict: &str, head: Option<&str>, comments: &[Value]) -> Result<IssueState> {
         if self.review_closed(ctx).await? { return Ok(IssueState::Done); }
+        let r = Self::rv(ctx)?;
+        let live = r.info.head.clone();
+        let moved = !live.is_empty() && !r.head.starts_with(&live);
+        if head != Some(r.head.as_str()) || moved {
+            return self.refuse_stale(key, ctx, verdict, head, &live, moved, comments);
+        }
         let repo = self.repo(ctx)?.clone();
         let name = ctx.repo.clone().unwrap_or_default();
         let vcs = Vcs::for_repo(&self.root, &repo)?;
@@ -749,18 +791,51 @@ impl App {
             if Self::rv(ctx)?.posted.contains(&rec) {
                 continue; // resumed after a crash mid-posting
             }
-            vcs.post_comment(&repo, &name, r.info.id, file, line, &text).await?;
+            vcs.post_comment(&repo, &name, r.info.id, &r.head, file, line, &text).await?;
             Self::rv(ctx)?.posted.push(rec);
             self.save_ctx(key, ctx)?;
         }
         if matches!(verdict, "approve" | "request_changes") && r.verdict_set.as_deref() != Some(id) {
-            vcs.set_review(&repo, &name, r.info.id, verdict).await?;
+            vcs.set_review(&repo, &name, r.info.id, &r.head, verdict).await?;
             Self::rv(ctx)?.verdict_set = Some(id.to_string());
             self.save_ctx(key, ctx)?;
         }
         self.event(key, "review_posted", json!({"verdict": verdict, "posted": Self::rv(ctx)?.posted.len(),
             "skipped": skipped, "url": r.info.url}))?;
         self.pass_done(key, ctx, verdict)
+    }
+
+    /// A submission made on another head than the PR's: posting it would put comments and a
+    /// verdict on code I didn't review. Nothing is posted; my comments come back as drafts.
+    #[allow(clippy::too_many_arguments)]
+    fn refuse_stale(&self, key: &str, ctx: &mut Ctx, verdict: &str, sub_head: Option<&str>, live: &str, moved: bool, comments: &[Value]) -> Result<IssueState> {
+        // Team drafts come back with the next pass's findings; only mine are carried.
+        let kept: Vec<Value> = comments.iter()
+            .filter(|c| c["source"] != "team" && !c["text"].as_str().unwrap_or_default().trim().is_empty())
+            .map(|c| json!({"file": c["file"], "line": c["line"], "text": c["text"], "from": sub_head}))
+            .collect();
+        let n = kept.len();
+        // A retry after a failed refusal (the submission is still open) carries them once.
+        let carried = &mut Self::rv(ctx)?.carried;
+        for c in kept {
+            if !carried.contains(&c) { carried.push(c); }
+        }
+        self.event(key, "review_stale", json!({"reviewed": sub_head, "now": live, "kept": n, "verdict": verdict}))?;
+        let short = |h: &str| h.chars().take(12).collect::<String>();
+        let now = if moved { live.to_string() } else { Self::rv(ctx)?.head.clone() };
+        let made_on = sub_head.map_or("an unknown head".into(), short);
+        ctx.note = Some(format!("your {verdict} was made on {made_on} but the PR is now at {}: nothing posted; \
+            {n} comment(s) kept as drafts for the next review", short(&now)));
+        // Also a card drafted by an attempt that crashed before its state was saved.
+        ctx.inbox = None;
+        self.db(|c| {
+            c.execute("UPDATE inbox SET state='closed' WHERE team_id=?1 AND kind='pr_review' AND state='open'", [key])?;
+            Ok(())
+        })?;
+        if moved {
+            return Ok(IssueState::ReviewContext);
+        }
+        self.draft_ready(key, ctx)
     }
 
     fn pass_done(&self, key: &str, ctx: &mut Ctx, how: &str) -> Result<IssueState> {

@@ -310,20 +310,22 @@ impl Hosted {
             .collect())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn post_comment(
         &self,
         repo: &Repo,
         name: &str,
         id: u64,
+        head: &str,
         file: &str,
         line: Option<u64>,
         text: &str,
     ) -> Result<()> {
-        let pr = self.raw_pr(repo, name, id).await?;
         let base = format!("{}/{id}", self.prs(repo, name));
         let (path, data) = match self.provider {
             Provider::Github => {
-                let mut data = json!({"body": text, "path": file, "commit_id": pr["head"]["sha"], "subject_type": "file"});
+                let mut data =
+                    json!({"body": text, "path": file, "commit_id": head, "subject_type": "file"});
                 if let Some(line) = line {
                     data["line"] = line.into();
                     data["side"] = "RIGHT".into();
@@ -334,12 +336,30 @@ impl Hosted {
             Provider::Gitlab => {
                 if let Some(line) = line {
                     let versions = self.pages(&format!("{base}/versions"), None).await?;
-                    let version = versions.first().context("GitLab MR has no diff version")?;
-                    let diffs = self.pages(&format!("{base}/diffs"), None).await?;
-                    let diff = diffs
-                        .iter()
+                    let Some(version) = versions.iter().find(|v| v["head_commit_sha"] == head)
+                    else {
+                        bail!(
+                            "the MR has no diff version for the reviewed head {head}: it has moved"
+                        );
+                    };
+                    // Paths and hunks of that same version: the MR's current diff may be newer.
+                    let version = self
+                        .request(
+                            Method::GET,
+                            &format!("{base}/versions/{}", version["id"]),
+                            None,
+                        )
+                        .await?;
+                    let diff = version["diffs"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
                         .find(|d| d["new_path"].as_str() == Some(file))
-                        .context("file is missing from the GitLab MR diff")?;
+                        .with_context(|| {
+                            format!(
+                                "{file} is missing from the MR's diff at the reviewed head {head}"
+                            )
+                        })?;
                     let old_path = diff["old_path"].as_str().unwrap_or(file);
                     let mut data = json!({"body": text, "position": {
                         "position_type": "text", "base_sha": version["base_commit_sha"], "start_sha": version["start_commit_sha"], "head_sha": version["head_commit_sha"],
@@ -361,7 +381,14 @@ impl Hosted {
         Ok(())
     }
 
-    pub async fn set_review(&self, repo: &Repo, name: &str, id: u64, verdict: &str) -> Result<()> {
+    pub async fn set_review(
+        &self,
+        repo: &Repo,
+        name: &str,
+        id: u64,
+        head: &str,
+        verdict: &str,
+    ) -> Result<()> {
         ensure!(
             matches!(verdict, "approve" | "request_changes"),
             "unknown review verdict"
@@ -369,15 +396,15 @@ impl Hosted {
         let base = format!("{}/{id}", self.prs(repo, name));
         match self.provider {
             Provider::Github => {
-                self.request(Method::POST, &format!("{base}/reviews"), Some(json!({"event": if verdict == "approve" { "APPROVE" } else { "REQUEST_CHANGES" }, "body": if verdict == "approve" { "Approved." } else { "Changes requested. See the review comments." }}))).await?;
+                self.request(Method::POST, &format!("{base}/reviews"), Some(json!({"commit_id": head, "event": if verdict == "approve" { "APPROVE" } else { "REQUEST_CHANGES" }, "body": if verdict == "approve" { "Approved." } else { "Changes requested. See the review comments." }}))).await?;
             }
             Provider::Gitlab => {
                 if verdict == "approve" {
-                    let pr = self.raw_pr(repo, name, id).await?;
+                    // GitLab refuses the approval when the MR has moved past `head`.
                     self.request(
                         Method::POST,
                         &format!("{base}/approve"),
-                        Some(json!({"sha": pr["sha"]})),
+                        Some(json!({"sha": head})),
                     )
                     .await?;
                 } else {
@@ -587,11 +614,40 @@ mod tests {
         provider: Provider,
         responses: Vec<Value>,
     ) -> (Hosted, tokio::task::JoinHandle<Vec<String>>) {
+        let n = responses.len();
+        let mut responses = responses.into_iter();
+        serve(provider, n, move |_| responses.next().unwrap()).await
+    }
+
+    /// `n` requests, each answered by the first route whose path the request line contains.
+    async fn routed(
+        provider: Provider,
+        n: usize,
+        routes: Vec<(&'static str, Value)>,
+    ) -> (Hosted, tokio::task::JoinHandle<Vec<String>>) {
+        serve(provider, n, move |req| {
+            let line = req.lines().next().unwrap_or_default();
+            let path = line.split(['?', ' ']).nth(1).unwrap_or_default();
+            routes
+                .iter()
+                .find(|(p, _)| path.ends_with(p))
+                .unwrap_or_else(|| panic!("no route for {line}"))
+                .1
+                .clone()
+        })
+        .await
+    }
+
+    async fn serve(
+        provider: Provider,
+        n: usize,
+        mut respond: impl FnMut(&str) -> Value + Send + 'static,
+    ) -> (Hosted, tokio::task::JoinHandle<Vec<String>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api = format!("http://{}", listener.local_addr().unwrap());
         let handle = tokio::spawn(async move {
             let mut requests = vec![];
-            for response in responses {
+            for _ in 0..n {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut request = vec![];
                 loop {
@@ -611,8 +667,9 @@ mod tests {
                         }
                     }
                 }
-                requests.push(String::from_utf8(request).unwrap());
-                let body = response.to_string();
+                let request = String::from_utf8(request).unwrap();
+                let body = respond(&request).to_string();
+                requests.push(request);
                 socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
             }
             requests
@@ -631,17 +688,17 @@ mod tests {
     #[tokio::test]
     async fn github_create_review_comments_and_ci_use_native_endpoints() {
         let pr = json!({"number": 4, "html_url": "https://github.com/org/calc/pull/4", "state": "open", "head": {"sha": "abc", "ref": "feature"}, "base": {"ref": "main"}});
-        let (vcs, server) = server(Provider::Github, vec![pr.clone(), pr, json!({}), json!({}), json!({"total_count": 0}), json!({"check_runs": [{"status": "completed", "conclusion": "failure", "html_url": "https://ci/fail"}]})]).await;
+        let (vcs, server) = server(Provider::Github, vec![pr, json!({}), json!({}), json!({"total_count": 0}), json!({"check_runs": [{"status": "completed", "conclusion": "failure", "html_url": "https://ci/fail"}]})]).await;
         let repo: Repo = serde_yaml::from_str("vcs: github\nworkspace: org\nbase: main").unwrap();
         let pr = vcs
             .create_pr(&repo, "calc", "feature", "Title", "Body", true)
             .await
             .unwrap();
         assert_eq!(pr.id, 4);
-        vcs.post_comment(&repo, "calc", 4, "src/a.rs", Some(7), "fix")
+        vcs.post_comment(&repo, "calc", 4, "h1", "src/a.rs", Some(7), "fix")
             .await
             .unwrap();
-        vcs.set_review(&repo, "calc", 4, "request_changes")
+        vcs.set_review(&repo, "calc", 4, "h1", "request_changes")
             .await
             .unwrap();
         assert_eq!(
@@ -654,19 +711,32 @@ mod tests {
         let requests = server.await.unwrap();
         assert!(requests[0].starts_with("POST /repos/org/calc/pulls "));
         assert!(requests[0].contains("\"draft\":true"));
+        assert!(requests[1].starts_with("POST /repos/org/calc/pulls/4/comments "));
         assert!(
-            requests[2].contains("\"commit_id\":\"abc\"")
-                && requests[2].contains("\"side\":\"RIGHT\"")
+            requests[1].contains("\"commit_id\":\"h1\"")
+                && requests[1].contains("\"side\":\"RIGHT\"")
         );
-        assert!(requests[3].contains("REQUEST_CHANGES"));
+        assert!(requests[2].starts_with("POST /repos/org/calc/pulls/4/reviews "));
+        assert!(requests[2].contains("REQUEST_CHANGES"));
+        assert!(requests[2].contains("\"commit_id\":\"h1\""));
     }
 
     #[tokio::test]
     async fn gitlab_nested_project_uses_iid_and_diff_positions() {
         let pr = json!({"id": 900, "iid": 4, "web_url": "https://gitlab.com/group/nested/calc/-/merge_requests/4", "state": "opened", "source_branch": "feature", "target_branch": "main", "sha": "abc"});
-        let (vcs, server) = server(Provider::Gitlab, vec![pr.clone(), pr,
-            json!([{"base_commit_sha": "base", "start_commit_sha": "start", "head_commit_sha": "abc"}]),
-            json!([{"old_path": "src/old.rs", "new_path": "src/a.rs", "diff": "@@ -1 +1 @@\n-old\n+new"}]), json!({}), json!({"sha": "abc"}), json!({})]).await;
+        // The MR moved on (abc) after h1 was reviewed: its current diff renamed a different
+        // file and changed the hunk, so the position must come from h1's version.
+        let (vcs, server) = routed(Provider::Gitlab, 5, vec![
+            ("/merge_requests", pr),
+            ("/merge_requests/4/versions", json!([
+                {"id": 12, "base_commit_sha": "base2", "start_commit_sha": "start2", "head_commit_sha": "abc"},
+                {"id": 11, "base_commit_sha": "base", "start_commit_sha": "start", "head_commit_sha": "h1"}])),
+            ("/merge_requests/4/versions/11", json!({"id": 11, "base_commit_sha": "base", "start_commit_sha": "start", "head_commit_sha": "h1",
+                "diffs": [{"old_path": "src/orig.rs", "new_path": "src/a.rs", "diff": "@@ -3,2 +1,2 @@\n ctx\n-old\n+new"}]})),
+            ("/merge_requests/4/diffs", json!([{"old_path": "src/old.rs", "new_path": "src/a.rs", "diff": "@@ -1 +1 @@\n-old\n+new"}])),
+            ("/discussions", json!({})),
+            ("/approve", json!({})),
+        ]).await;
         let repo: Repo =
             serde_yaml::from_str("vcs: gitlab\nproject: group/nested/calc\nbase: main").unwrap();
         assert_eq!(
@@ -676,18 +746,53 @@ mod tests {
                 .id,
             4
         );
-        vcs.post_comment(&repo, "alias", 4, "src/a.rs", Some(1), "fix")
+        vcs.post_comment(&repo, "alias", 4, "h1", "src/a.rs", Some(1), "fix")
             .await
             .unwrap();
-        vcs.set_review(&repo, "alias", 4, "approve").await.unwrap();
+        vcs.set_review(&repo, "alias", 4, "h1", "approve")
+            .await
+            .unwrap();
         let requests = server.await.unwrap();
         assert!(requests[0].starts_with("POST /projects/group%2Fnested%2Fcalc/merge_requests "));
         assert!(requests[0].contains("Draft: Title"));
-        assert!(requests[4].contains("\"old_path\":\"src/old.rs\""));
-        assert!(requests[4].contains("\"head_sha\":\"abc\""));
-        assert!(requests[6]
+        assert!(requests[1]
+            .starts_with("GET /projects/group%2Fnested%2Fcalc/merge_requests/4/versions"));
+        assert!(requests[2]
+            .starts_with("GET /projects/group%2Fnested%2Fcalc/merge_requests/4/versions/11 "));
+        assert!(!requests.iter().any(|r| r.contains("/diffs")), "not the MR's current diff");
+        assert!(requests[3].contains("/merge_requests/4/discussions "));
+        assert!(requests[3].contains("\"old_path\":\"src/orig.rs\""));
+        assert!(requests[3].contains("\"old_line\":3"));
+        assert!(requests[3].contains("\"head_sha\":\"h1\""));
+        assert!(requests[3].contains("\"base_sha\":\"base\""));
+        assert!(requests[4]
             .starts_with("POST /projects/group%2Fnested%2Fcalc/merge_requests/4/approve "));
+        assert!(requests[4].contains("\"sha\":\"h1\""));
         assert_eq!(vcs.fetch_ref(4), "refs/merge-requests/4/head");
+    }
+
+    #[tokio::test]
+    async fn gitlab_refuses_a_head_without_a_diff_version() {
+        let (vcs, server) = server(
+            Provider::Gitlab,
+            vec![json!([
+            {"base_commit_sha": "base", "start_commit_sha": "start", "head_commit_sha": "abc"}])],
+        )
+        .await;
+        let repo: Repo =
+            serde_yaml::from_str("vcs: gitlab\nproject: group/calc\nbase: main").unwrap();
+        let err = vcs
+            .post_comment(&repo, "calc", 4, "h1", "src/a.rs", Some(1), "fix")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("no diff version for the reviewed head h1"),
+            "{err}"
+        );
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].contains("/merge_requests/4/versions"));
     }
 
     #[test]

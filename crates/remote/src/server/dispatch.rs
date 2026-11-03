@@ -49,14 +49,15 @@ pub async fn dispatch(host: Arc<Host>, call: &str, args: Value) -> Result<Value,
             blocking(host, move |h| h.findings(key)).await
         }
         "submit_review" => {
-            let (key, verdict, summary, comments): (String, String, String, Value) = (
+            let (key, verdict, summary, comments, head): (String, String, String, Value, Option<String>) = (
                 arg(&args, "key")?,
                 arg(&args, "verdict")?,
                 arg(&args, "summary")?,
                 arg(&args, "comments")?,
+                arg(&args, "head")?,
             );
             blocking(host, move |h| {
-                h.submit_review(key, verdict, summary, comments)
+                h.submit_review(key, verdict, summary, comments, head)
             })
             .await
         }
