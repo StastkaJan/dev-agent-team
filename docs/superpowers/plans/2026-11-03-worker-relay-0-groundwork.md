@@ -524,8 +524,9 @@ Commit `refactor(remote): make the paired-key store generic over its file`.
   pub enum Event {
       /// The relay registered the room (it pinged right after the upgrade).
       Connected,
-      /// The control socket ended after registering.
-      Lost(String),
+      /// The control socket ended without a close frame (error, EOF, silence); `registered`
+      /// says whether the relay had registered the room first.
+      Ended { registered: bool, why: String },
       /// The relay closed the control socket with a close frame; `registered` says whether
       /// it had registered the room first.
       Closed { code: u16, reason: String, registered: bool },
@@ -575,23 +576,26 @@ Commit `refactor(remote): make the paired-key store generic over its file`.
   | `Closed { code: 4403, .. }` | the `--allow-room` text |
   | other `Closed`, `registered: true` | "relay lost: {code} {reason}" |
   | other `Closed`, `registered: false` | "relay refused: {code} {reason}" |
-  | `Lost(why)` | "relay lost: {why}" |
+  | `Ended { registered: true, why }` | "relay lost: {why}" |
+  | `Ended { registered: false, why }` | "relay refused: {why}" |
   | `Unreachable(e)` | "relay unreachable: {e}" |
 
-  The data dial for `Arrival::Relay` uses `owner.dial_data(&id)`.
+  The data dial for `Arrival::Relay` uses `owner.dial_data(&id)`, still inside the server's existing `timeout_at(deadline, …)`: one `HANDSHAKE_TIMEOUT` covers the dial and the handshake, so a relayed handshake holds its gate no longer than today.
 - R1's connector reports `Event`s in `dat worker connector relay show` and the status, without parsing log text.
 
 - [ ] **Step 1: Write the failing tests** in `room.rs`. Start a relay with `dat_relay::run` on a `127.0.0.1:0` listener and default `Limits`. Write these helpers in the test module:
   - `secret()`: 43 chars, base64url, no padding, of 32 random bytes;
   - `owner(addr, secret, paths)`, with fast tuning: `ping_every` 100 ms, `idle_after` 1 s, `write_timeout` 1 s, backoff 50 ms → 200 ms, and `slow_codes` `[4400, 4403, 4409]`;
-  - `spawn_owner(owner) -> (JoinHandle<()>, UnboundedReceiver<String> /*ids*/, UnboundedReceiver<Event>)`.
+  - `spawn_owner(owner: Arc<Owner>) -> (JoinHandle<()>, UnboundedReceiver<String> /*ids*/, UnboundedReceiver<(Instant, Event)>)`. `wait_for` below matches on `.1`.
+  - `start_relay() -> (SocketAddr, JoinHandle<()>)`: bind `127.0.0.1:0`, spawn `dat_relay::run(vec![listener], Limits::default())`.
+  - `next_binary(ws) -> Vec<u8>`: the next `Message::Binary` within 5 s, skipping pings and pongs.
 
   Tests abort **and await** every spawned task at the end (`h.abort(); let _ = h.await;`), since dropping a `JoinHandle` detaches it. Every receive has a 5 s timeout.
 
   ```rust
-  async fn wait_for(ev: &mut UnboundedReceiver<Event>, want: impl Fn(&Event) -> bool) -> Event {
+  async fn wait_for(ev: &mut UnboundedReceiver<(Instant, Event)>, want: impl Fn(&Event) -> bool) -> Event {
       loop {
-          let e = tokio::time::timeout(Duration::from_secs(5), ev.recv()).await.expect("event in time").expect("owner alive");
+          let (_, e) = tokio::time::timeout(Duration::from_secs(5), ev.recv()).await.expect("event in time").expect("owner alive");
           if want(&e) { return e }
       }
   }
@@ -631,7 +635,7 @@ Commit `refactor(remote): make the paired-key store generic over its file`.
   }
   ```
 
-  - Write `a_taken_over_room_is_retried_at_the_slowest_pace` out completely from its comment. Record `Instant`s next to the events, by having `spawn_owner` send `(Instant, Event)` or by timestamping in the test.
+  - Write `a_taken_over_room_is_retried_at_the_slowest_pace` out completely from its comment. Use the `Instant`s that `spawn_owner` records.
   - Add a unit test in `server/mod.rs` for the server's `RelayState` filter, driven by `Event`s: the same `Closed { code: 4409, .. }` twice logs once; `Connected` and then `Closed { code: 4409, .. }` again logs again.
 - [ ] **Step 2: Run the tests and check they fail to compile**
 
@@ -691,22 +695,30 @@ Commit `refactor(remote): move the relay room owner loop into a reusable room mo
     assert!(matches!(route("/v1/dial/x", None), Some(Route::BadId)));
     ```
 
-  - In `crates/relay/tests/relay.rs`, add the integration tests below. Build the limits with an `AllowList` and keep a clone of it to call `set`. Every expected close goes through `closed()` with a 2 s timeout.
+  - In `crates/relay/tests/relay.rs`, add the integration tests below. Build the limits with an `AllowList` and keep a clone of it to call `set`. Use **`max_rooms: 1`** where a test must prove that a dropped room's entry is gone. A new control for a disallowed room is refused 4403 at admission whether or not the old entry remains, so that refusal proves nothing about removal. With one room slot, a control for another allowed room registers only once the dropped room's entry has been removed; otherwise it gets 4429. Every expected close goes through `closed()` with a 2 s timeout, and every test uses a fresh relay.
     1. **`a_reload_closes_a_spliced_pair_and_the_control_of_a_dropped_room`.**
-       - Start with the allow-list {A, B}.
+       - Use the default `max_rooms`. Start with the allow-list {A, B}.
        - Room A has a control, a dialer on `/v1/dial/<A>`, the owner's data leg on `/v1/room/<id>`, and one binary message each way.
        - Room B has a control only.
        - Then `set([B])`. Expect A's control to close 4403, A's data leg 4403, and A's dialer 4404.
        - Then room B still works: a new dialer on `/v1/dial/<B>` produces an `incoming` on B's control.
-       - A new control for A is refused 4403.
-    2. **`a_reload_closes_a_waiting_dialer`.** A's control is up, and a dialer is waiting with no data leg yet. After `set([])`, the dialer closes 4404 and the control 4403.
+    2. **`a_reload_removes_the_room_and_closes_a_waiting_dialer`.**
+       - Use `max_rooms: 1` and the allow-list {A, B}.
+       - A's control is up, and a dialer is waiting with no data leg yet.
+       - After `set([B])`, the dialer closes 4404 and A's control 4403.
+       - Then a control for B registers: it receives the registration ping and isn't closed 4429. That proves A's entry was removed.
     3. **`a_late_data_socket_of_a_dropped_room_is_refused_4403`.** A dialer gets announced, so read the `incoming` id. Call `set([])`, then dial the data socket with that id: it closes 4403.
-    4. **`a_reload_that_races_a_handoff_closes_both_legs`.** Make the handoff and the reload ready together: send the data socket's upgrade, and call `set([])` without awaiting in between. Run it 20 times. Each run ends with the dialer closed 4404 and the data leg closed with 4403 or 4404. No leg may end without a close frame: `closed()` must return a code, never `None`.
-    5. **`a_reload_reaches_a_control_whose_owner_stopped_reading`.**
-       - The owner registers room A, then never reads again.
-       - Dial A 20 times quickly to fill its control send queue and socket buffers, using raw TCP clients if needed.
-       - Call `set([])`. The room is removed within 1 s, which a new control for A proves: it is refused 4403 at once rather than replacing a live room.
-       - The stalled socket is released within the relay's bounded close time.
+    4. **`a_reload_that_races_a_handoff_closes_both_legs_with_codes`.**
+       - Make the handoff and the reload ready together: send the data socket's upgrade, and call `set([])` without awaiting in between.
+       - Use a fresh relay and a fresh room for each of 20 runs.
+       - Each run ends with the dialer closed 4404 and the data leg closed 4403. No leg may end without a close frame: `closed()` returns a code, never `None`.
+       - This test is probabilistic: it shows the paths agree on close codes, but it isn't guaranteed to hit the buffered-handoff state. The unit test in Step 3 (`buffered_handoff_is_taken_after_close`) covers that state deterministically.
+    5. **`a_dropped_handoff_does_not_hold_the_dialer`.**
+       - The owner's data leg is announced and handed off, and the owner then never reads or answers a close frame. Make it a raw TCP client that completes the upgrade, then stops reading.
+       - Call `set([])`. The dialer receives 4404 within 1 s. Its close must not wait for the owner's close handshake, which is bounded at 2 s per side.
+       - If the handoff landed in the splice instead of the wait loop, the `splice` stop arm must give the same result, because `finish` joins both legs.
+
+    **Not tested, by design:** a control write blocked by an owner that stopped reading. An owner that stops reading also stops answering pings, so the idle reaper closes it. A test also can't fill the socket buffers through the relay's caps: 8 pending per room, a control queue of 16, and about 40-byte announcements. The interruptible sends in Step 3 stay as defence in depth.
 - [ ] **Step 2: Run the tests and check they fail**
 
 Run: `cargo test -p dat-relay`
@@ -762,13 +774,21 @@ Expected: the route test fails (`None` for `/v1/room`), and the integration test
     - Removing the room drops its pending senders. Waiting dialers then see `HostGone` and close 4404, as today.
   - **The `Route::Data` arm.**
     - First, `if !state.allowed(&room) { return close(ws, CLOSE_FORBIDDEN, "room not allowed").await }`.
+    - When the pending lookup finds no entry, check `state.allowed(&room)` **again** before choosing the code. A reload between the first check and the lookup may have removed the entry. Use 4403 when the room is no longer allowed, and otherwise 4404 `unknown connection` as today.
     - On `tx.send` failing with `Err(h)`, close `h.ws` with 4403 when the room is no longer allowed, and otherwise with 4404 `phone gone` as today.
   - **`phone`'s wait loop.** Add an arm `_ = state.disallowed(&room) => break Waited::Dropped`. On `Waited::Dropped`:
     1. Under the rooms lock, remove this id from the room's `pending`, if the room still exists.
     2. Call `rx.close()`.
-    3. `if let Ok(h) = rx.try_recv() { close(h.ws, CLOSE_FORBIDDEN, "room not allowed").await }`. This catches a handoff that was sent but not yet received.
-    4. Close the dialer with 4404 `host offline`.
-  - **`splice`.** Add a parameter `stop: impl Future<Output = ()>`, passed `state.disallowed(&room)` from `phone`. Add a `select!` arm on it inside `splice` that ends the pair with the frame for 4404 `host offline` to the dialer leg (`a`) and 4403 `room not allowed` to the owner's data leg (`b`). Send them through the existing `finish` join, so the close handshake stays bounded. **Don't cancel the splice from outside:** it owns both sockets, and cancelling drops them without any close frame.
+    3. `let buffered = take_buffered(&mut rx);`, where:
+
+       ```rust
+       /// After `rx.close()`: a handoff sent before the close, but not yet received.
+       fn take_buffered<T>(rx: &mut oneshot::Receiver<T>) -> Option<T> { rx.try_recv().ok() }
+       ```
+
+    4. Close the dialer (4404 `host offline`) and any buffered owner leg (4403 `room not allowed`) **concurrently**: `tokio::join!(close(ws, …), async { if let Some(h) = buffered { close(h.ws, …).await } })`. Each `close` waits up to `CLOSE_TIMEOUT_EACH` for its peer, so closing them one after the other would let the owner delay the dialer's 4404.
+    5. Add a unit test in `lib.rs`, `buffered_handoff_is_taken_after_close`. Send on a `oneshot` channel, then call `rx.close()`: `take_buffered` returns the value. Close with nothing sent: it returns `None`.
+  - **`splice`.** Add a parameter `stop: impl Future<Output = ()>`, passed `state.disallowed(&room)` from `phone`. Add a `select!` arm on it inside `splice` that ends the pair with the frame for 4404 `host offline` to the dialer leg (`a`) and 4403 `room not allowed` to the owner's data leg (`b`). Send them through the existing `finish` join, so the close handshake stays bounded. **Don't cancel the splice from outside:** it owns both sockets, and cancelling drops them without any close frame. The forwarding of the dialer's early messages to the owner, which happens before the pump loop, must race `stop` too: `stop` is pinned once and polled by both the early-message send and the loop. Otherwise a reload against a slow owner waits out the early sends.
   - **Unchanged:** an open relay (no allow-list) never wakes, because `disallowed` is pending forever.
 - [ ] **Step 4: Rewrite `docs/relay.md`** in owner and dialer terms:
   - the path table from spec §6.4, with the old paths "kept forever";
