@@ -893,8 +893,9 @@ by itself once the server is healthy again.
 `oauth/` (tokens) and `audit/<job>.jsonl` (one line per call).
 
 **One gateway per machine**: there is a single `dat-mcp` container (host port
-127.0.0.1:8781 for this machine's control calls, 127.0.0.1:8782 for agent calls;
-worker calls reach it only through this laptop's relay, on 8782), configured from
+127.0.0.1:8781 for this machine's control calls; 127.0.0.1:8782 only for calls from
+agents on workers, which this laptop's relay forwards; local agents use `dat-mcp:8080`
+on the Docker network), configured from
 the `data/mcp/` of whichever checkout started it.
 A second checkout on the same machine has its own host token, so its `/reload`
 gets HTTP 401 and its MCP jobs fail; its worker calls are refused the same way,
