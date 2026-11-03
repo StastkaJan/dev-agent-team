@@ -114,8 +114,8 @@ impl Routes {
         match pending.get(&r.req) {
             Some(p) if p.session == sid => {
                 let p = pending.remove(&r.req).expect("just seen");
-                let _ = p.tx.send(r);
-                None
+                // Its call gave up just now: nobody takes the blob.
+                p.tx.send(r).err().and_then(|r| r.blob)
             }
             _ => {
                 eprintln!("worker daemon: an MCP reply for request {} from session {sid} matches no call of it", r.req);
@@ -125,6 +125,8 @@ impl Routes {
     }
 
     pub async fn handle(&self, root: &Path, req: FwdRequest) -> FwdReply {
+        // Everything below counts against `REPLY_DEADLINE`, so the forwarder (100 s) hears first.
+        let started = tokio::time::Instant::now();
         let Ok(body) = B64.decode(&req.body) else { return reply(b"", m::REFUSED, "dat: a malformed MCP request") };
         let refuse = |text: &str| reply(&body, m::REFUSED, text);
         let Some(key) = m::bearer(&req.headers) else { return refuse("dat: no MCP key") };
@@ -151,13 +153,21 @@ impl Routes {
         };
         let (rtx, rrx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id.clone(), Pending { session: sid, tx: rtx });
+        // Its session may have ended since it was looked up: `session_ended` clears the route
+        // before `pending`, so either this sees that or the entry goes and the call hears at once.
+        let still = route.session.lock().unwrap().as_ref().is_some_and(|(s, _)| *s == sid);
+        let sent_blob = blob.clone();
         let call = McpCall { req: id.clone(), op: route.op.clone(), server: req.server, headers: req.headers, body: text, blob };
         // A full queue that stays full: the call never left.
-        if !matches!(tokio::time::timeout(Duration::from_secs(5), tx.send(Msg::McpCall(call))).await, Ok(Ok(()))) {
+        if !still || !matches!(tokio::time::timeout(Duration::from_secs(5), tx.send(Msg::McpCall(call))).await, Ok(Ok(()))) {
             self.pending.lock().unwrap().remove(&id);
+            if let Some(b) = sent_blob {
+                let (root, owner) = (root.to_path_buf(), route.client.clone());
+                let _ = tokio::task::spawn_blocking(move || super::blobs::take(&root, &b, &owner)).await;
+            }
             return reply(&body, m::NOT_MADE, m::NOT_MADE_TEXT);
         }
-        let got = tokio::time::timeout(REPLY_DEADLINE, rrx).await;
+        let got = tokio::time::timeout(REPLY_DEADLINE.saturating_sub(started.elapsed()), rrx).await;
         self.pending.lock().unwrap().remove(&id);
         let Ok(Ok(r)) = got else { return reply(&body, m::OUTCOME_UNKNOWN, m::OUTCOME_UNKNOWN_TEXT) };
         let answer = match &r.blob {
@@ -188,9 +198,13 @@ pub fn listen(daemon: Arc<Daemon>) -> Result<AbortHandle> {
     std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))?;
     let task = tokio::spawn(async move {
         loop {
-            let Ok((stream, _)) = l.accept().await else {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                continue;
+            let stream = match l.accept().await {
+                Ok((stream, _)) => stream,
+                Err(e) => {
+                    eprintln!("worker daemon: MCP forwarder socket accept: {e}");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
             };
             let d = daemon.clone();
             tokio::spawn(async move { serve_one(&d, stream).await });
@@ -312,14 +326,14 @@ mod tests {
         assert!(matches!(rx_a2.recv().await, Some(Msg::McpCall(_))), "its own laptop again, on its new connection");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_route_goes_with_its_guard_and_a_silent_laptop_times_out() {
         let tmp = tempfile::tempdir().unwrap();
         let routes = Routes::default();
         let (a, _rx) = session(1, "a");
         let g = routes.add("k1", "op1", "job1", &["loki".into()], &a).unwrap();
         assert!(routes.live());
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         assert_eq!(rpc_code(&routes.handle(tmp.path(), req("k1", "loki", 1)).await), json!(OUTCOME_UNKNOWN));
         assert!(started.elapsed() >= REPLY_DEADLINE);
         drop(g);
@@ -342,5 +356,46 @@ mod tests {
         assert!(c.body.is_empty());
         assert!(crate::worker::blobs::take(tmp.path(), &blob, "laptop-b").is_err(), "not another laptop's");
         assert!(crate::worker::blobs::take(tmp.path(), &blob, "laptop-a").unwrap().len() > 3 << 20);
+    }
+
+    #[test]
+    fn a_reply_whose_call_just_gave_up_hands_back_its_blob() {
+        let routes = Routes::default();
+        let (tx, rx) = oneshot::channel();
+        drop(rx);
+        routes.pending.lock().unwrap().insert("r1".into(), Pending { session: 1, tx });
+        let r = BlobRef::of("b1", b"late");
+        let back = routes.reply(1, McpReply { req: "r1".into(), status: 200, headers: vec![], body: String::new(), blob: Some(r) });
+        assert_eq!(back.map(|b| b.id), Some("b1".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_large_request_that_never_left_leaves_no_blob() {
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = Routes::default();
+        let (a, rx) = session(1, "a");
+        drop(rx);
+        let _g = routes.add("k1", "op1", "job1", &["loki".into()], &a).unwrap();
+        let mut big = req("k1", "loki", 1);
+        big.body = B64.encode(json!({"jsonrpc": "2.0", "id": 1, "params": {"pad": "x".repeat(2 << 20)}}).to_string());
+        assert_eq!(rpc_code(&routes.handle(tmp.path(), big).await), json!(NOT_MADE));
+        assert_eq!(crate::worker::testing::files_under(&crate::worker::blobs::dir(tmp.path())), Vec::<PathBuf>::new());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_whole_wait_stays_within_the_reply_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = Routes::default();
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.send(Msg::Ping(0)).await.unwrap();
+        let _g = routes.add("k1", "op1", "job1", &["loki".into()], &Session::for_test(1, "a", tx)).unwrap();
+        // The queue stays full for 3 s, then drains; the laptop never answers.
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            while rx.recv().await.is_some() {}
+        });
+        let started = tokio::time::Instant::now();
+        assert_eq!(rpc_code(&routes.handle(tmp.path(), req("k1", "loki", 1)).await), json!(OUTCOME_UNKNOWN));
+        assert_eq!(started.elapsed().as_secs(), REPLY_DEADLINE.as_secs(), "the queue wait counts against the deadline");
     }
 }
