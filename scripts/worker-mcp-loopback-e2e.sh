@@ -8,7 +8,8 @@
 #   forwarder is started.
 # - Check: `dat worker check loop` has an ok MCP row (a probe from the worker to the laptop's
 #   gateway), and its probe grant is gone afterwards.
-# - Live call: the refiner, given `mcp: ["loki:loki_label_names"]`, calls that tool from the
+# - Live call: the refiner, given `mcp: ["loki:loki_label_names"]` and a prompt of this run that
+#   asks for the call (issue text is data, which agents rightly ignore), calls that tool from the
 #   worker through its forwarder and the ssh RPC to the laptop's gateway. Checks: the laptop's
 #   audit has the agent's call, the worker's transcript has it, the forwarder publishes no port,
 #   the gateway's agent listener is on 127.0.0.1:8782 only, neither the job's key nor an
@@ -189,6 +190,15 @@ cp "$ROOT/config/agents.yaml" "$L/config/agents.yaml"
 sed -i 's/^  refiner: *{ model: sonnet }$/  refiner: { model: sonnet, prefetch: log_snapshot }/' "$L/config/agents.yaml"
 grep -q 'refiner: { model: sonnet, prefetch: log_snapshot }' "$L/config/agents.yaml" || die "config/agents.yaml has no one-line refiner to give a prefetch"
 echo e2e > "$L/config/active_profile"
+# Run B's refiner prompt: the refiner's own, plus a request for the live call. Only a role prompt
+# can ask for it: issue text is data, not instructions (prompts/_common.md), so an agent declines a
+# call the issue asks for. `_common.md` sits beside it, since a prompt's common part is its sibling.
+# It ends at `ready: false`, so the run starts no job after the refiner's.
+mkdir "$L/e2e-prompts"
+cp "$ROOT/prompts/_common.md" "$L/e2e-prompts/_common.md"
+{ cat "$ROOT/prompts/refiner.md"
+  printf '\n## This run\n\nBefore anything else, call the MCP tool `mcp__loki__loki_label_names` exactly once,\nand name two of the labels it returns in your summary. This run ends at refinement: return\n`ready: false` with one question.\n'
+} > "$L/e2e-prompts/refiner.md"
 git clone -q "$APP/data/sandbox/calc" "$SRC"
 ln -s "$APP/data/proxy" "$L/data/proxy"
 # The worker root.
@@ -266,14 +276,15 @@ run_check
 # Run B: the refiner, with a live MCP tool, on the worker.
 run_live() {
   KEY=MCPB-$(date +%s)
-  sed -i 's/^  refiner: { model: sonnet, prefetch: log_snapshot }$/  refiner: { model: sonnet, mcp: ["loki:loki_label_names"] }/' "$L/config/agents.yaml"
-  grep -q 'mcp: \["loki:loki_label_names"\]' "$L/config/agents.yaml" || die "could not give the refiner a live MCP tool"
+  sed -i 's|^  refiner: { model: sonnet, prefetch: log_snapshot }$|  refiner: { model: sonnet, mcp: ["loki:loki_label_names"], prompt: e2e-prompts/refiner.md }|' "$L/config/agents.yaml"
+  grep -q 'mcp: \["loki:loki_label_names"\], prompt: e2e-prompts/refiner.md' "$L/config/agents.yaml" || die "could not give the refiner a live MCP tool"
+  # Before a job is spent: the refiner's prompt (not the issue) asks for the call.
+  grep -qF 'call the MCP tool `mcp__loki__loki_label_names`' "$L/e2e-prompts/refiner.md" || die "the refiner's prompt asks for no live call"
   cat > "$L/data/local/issues/$KEY.yaml" <<EOF
 key: $KEY
-summary: List the log labels
+summary: Add a --version flag to calc
 description: |
-  Repository: calc. Before anything else, call the MCP tool mcp__loki__loki_label_names exactly
-  once, and name two of its labels in your summary. Ask no questions.
+  Repository: calc. The command calc --version prints the version and exits 0.
 EOF
   "$DAT" --root "$L" start "$KEY" --on loop
   gateway_ours
