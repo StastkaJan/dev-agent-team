@@ -14,14 +14,36 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-/// Above the daemon's own 95 s wait for the laptop: the daemon always answers first.
-const ANSWER_WAIT: Duration = Duration::from_secs(120);
+/// How long each step of one call may take.
+#[derive(Clone, Copy, Debug)]
+pub struct Waits {
+    /// Reading the agent's request body.
+    pub body: Duration,
+    /// Connecting to the daemon's socket.
+    pub connect: Duration,
+    /// Writing the request line to the daemon.
+    pub send: Duration,
+    /// The daemon's reply line.
+    pub answer: Duration,
+}
+
+impl Default for Waits {
+    /// 120 s in all. `answer` stays above the daemon's own 95 s wait for the laptop, so the
+    /// daemon always answers first.
+    fn default() -> Self {
+        Waits { body: Duration::from_secs(5), connect: Duration::from_secs(5), send: Duration::from_secs(10), answer: Duration::from_secs(100) }
+    }
+}
 
 pub fn router(socket: PathBuf) -> axum::Router {
+    router_with(socket, Waits::default())
+}
+
+pub fn router_with(socket: PathBuf, waits: Waits) -> axum::Router {
     let socket = Arc::new(socket);
     axum::Router::new().route("/{server}", axum::routing::any(move |UrlPath(server): UrlPath<String>, req: Request| {
         let socket = socket.clone();
-        async move { forward(&socket, server, req).await }
+        async move { forward(&socket, waits, server, req).await }
     }))
 }
 
@@ -42,7 +64,7 @@ fn rpc(request: &[u8], code: i64, text: &str) -> Response {
     ([(http::header::CONTENT_TYPE, "application/json")], m::rpc_error(request, code, text)).into_response()
 }
 
-async fn forward(socket: &Path, server: String, req: Request) -> Response {
+async fn forward(socket: &Path, waits: Waits, server: String, req: Request) -> Response {
     if req.method() != Method::POST {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
@@ -51,25 +73,42 @@ async fn forward(socket: &Path, server: String, req: Request) -> Response {
     }
     let headers: Vec<(String, String)> = req.headers().iter().filter(|(n, _)| m::fwd_request_header(n.as_str()))
         .filter_map(|(n, v)| Some((n.as_str().to_string(), v.to_str().ok()?.to_string()))).collect();
-    let Ok(body) = axum::body::to_bytes(req.into_body(), m::FWD_BODY_MAX).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    let body = match tokio::time::timeout(waits.body, axum::body::to_bytes(req.into_body(), m::FWD_BODY_MAX)).await {
+        Ok(Ok(body)) => body,
+        Ok(Err(e)) if too_large(&e) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Ok(Err(_)) => return StatusCode::BAD_REQUEST.into_response(),
+        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
     };
     let line = serde_json::to_string(&FwdRequest { server, headers, body: B64.encode(&body) }).expect("serializes");
-    match ask(socket, &line).await {
+    match ask(socket, waits, &line).await {
         Ok(r) => respond(r).unwrap_or_else(|| rpc(&body, m::OUTCOME_UNKNOWN, m::OUTCOME_UNKNOWN_TEXT)),
         Err(Failed::NotSent) => rpc(&body, m::NOT_MADE, "dat: the worker's daemon isn't answering; this MCP call was not made."),
         Err(Failed::Sent) => rpc(&body, m::OUTCOME_UNKNOWN, m::OUTCOME_UNKNOWN_TEXT),
     }
 }
 
-async fn ask(socket: &Path, line: &str) -> Result<FwdReply, Failed> {
-    let s = tokio::time::timeout(Duration::from_secs(5), tokio::net::UnixStream::connect(socket)).await
+/// Whether reading the body failed on `FWD_BODY_MAX` (not a broken or aborted upload).
+fn too_large(e: &axum::Error) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(err) = cur {
+        if err.is::<http_body_util::LengthLimitError>() {
+            return true;
+        }
+        cur = err.source();
+    }
+    false
+}
+
+async fn ask(socket: &Path, waits: Waits, line: &str) -> Result<FwdReply, Failed> {
+    let s = tokio::time::timeout(waits.connect, tokio::net::UnixStream::connect(socket)).await
         .map_err(|_| Failed::NotSent)?.map_err(|_| Failed::NotSent)?;
     let (r, mut w) = s.into_split();
-    w.write_all(format!("{line}\n").as_bytes()).await.map_err(|_| Failed::NotSent)?;
+    // A stalled write may have handed the daemon most of the line: treat it as sent, never retry.
+    tokio::time::timeout(waits.send, w.write_all(format!("{line}\n").as_bytes())).await
+        .map_err(|_| Failed::Sent)?.map_err(|_| Failed::NotSent)?;
     let mut buf = Vec::new();
     let mut r = BufReader::new(r).take(m::FWD_LINE_MAX as u64 + 1);
-    match tokio::time::timeout(ANSWER_WAIT, r.read_until(b'\n', &mut buf)).await {
+    match tokio::time::timeout(waits.answer, r.read_until(b'\n', &mut buf)).await {
         Ok(Ok(n)) if n > 0 && n <= m::FWD_LINE_MAX && buf.ends_with(b"\n") => serde_json::from_slice(&buf).map_err(|_| Failed::Sent),
         _ => Err(Failed::Sent),
     }
@@ -86,7 +125,7 @@ fn respond(r: FwdReply) -> Option<Response> {
 
 /// `initialize`, then `tools/list`, at `url` with bearer `key`: the number of tools offered.
 pub async fn probe(url: &str, key: &str) -> anyhow::Result<usize> {
-    let c = reqwest::Client::builder().timeout(Duration::from_secs(60)).build()?;
+    let c = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(60)).build()?;
     let call = |id: u64, method: &str, params: serde_json::Value| {
         c.post(url).bearer_auth(key).header("Accept", "application/json, text/event-stream")
             .json(&serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).send()

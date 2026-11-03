@@ -103,3 +103,86 @@ async fn probe_initializes_and_counts_the_tools() {
     let url = serve(sock).await;
     assert_eq!(dat_mcp::forward::probe(&format!("{url}/loki"), "k").await.unwrap(), 2);
 }
+
+/// A daemon that answers every connection with `reply`, raw, then hangs up.
+fn raw_daemon(sock: &Path, reply: Vec<u8>) {
+    let l = tokio::net::UnixListener::bind(sock).unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = l.accept().await.unwrap();
+            let reply = reply.clone();
+            tokio::spawn(async move {
+                let mut line = String::new();
+                let (r, mut w) = stream.split();
+                BufReader::new(r).read_line(&mut line).await.unwrap();
+                let _ = w.write_all(&reply).await;
+            });
+        }
+    });
+}
+
+async fn call(url: &str) -> Value {
+    reqwest::Client::new().post(format!("{url}/loki")).bearer_auth("k")
+        .json(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call"})).send().await.unwrap().json().await.unwrap()
+}
+
+#[tokio::test]
+async fn other_methods_and_bad_server_names_are_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let url = serve(tmp.path().join("none.sock")).await;
+    let c = reqwest::Client::new();
+    assert_eq!(c.delete(format!("{url}/loki")).send().await.unwrap().status().as_u16(), 405);
+    assert_eq!(c.post(format!("{url}/lo_ki")).body("{}").send().await.unwrap().status().as_u16(), 404);
+}
+
+#[tokio::test]
+async fn a_reply_line_that_is_garbled_unterminated_or_too_long_means_outcome_unknown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut long = vec![b'x'; dat_core::mcp::FWD_LINE_MAX + 1];
+    long.push(b'\n');
+    for (i, reply) in [b"not json\n".to_vec(), br#"{"status":200,"headers":[],"body":""}"#.to_vec(), long].into_iter().enumerate() {
+        let sock = tmp.path().join(format!("fwd{i}.sock"));
+        raw_daemon(&sock, reply);
+        let v = call(&serve(sock).await).await;
+        assert_eq!((v["id"].clone(), v["error"]["code"].clone()), (json!(3), json!(dat_core::mcp::OUTCOME_UNKNOWN)), "reply {i}");
+    }
+}
+
+fn short(socket: PathBuf) -> axum::Router {
+    let ms = std::time::Duration::from_millis(300);
+    dat_mcp::forward::router_with(socket, dat_mcp::forward::Waits { body: ms, connect: ms, send: ms, answer: ms })
+}
+
+#[tokio::test]
+async fn a_body_that_stalls_is_408_and_never_sent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("fwd.sock");
+    let seen = fake_daemon(&sock, echo);
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, short(sock)).await.unwrap() });
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s.write_all(b"POST /loki HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n{\"id\":").await.unwrap();
+    let mut head = vec![0u8; 12];
+    tokio::io::AsyncReadExt::read_exact(&mut s, &mut head).await.unwrap();
+    assert_eq!(&head, b"HTTP/1.1 408");
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_daemon_that_never_reads_means_outcome_unknown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("fwd.sock");
+    let l = tokio::net::UnixListener::bind(&sock).unwrap();
+    tokio::spawn(async move {
+        let mut held = vec![];
+        loop { held.push(l.accept().await.unwrap().0); }
+    });
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, short(sock)).await.unwrap() });
+    // Big enough that the socket buffer fills and the write stalls.
+    let body = json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"pad": "x".repeat(8 << 20)}});
+    let v: Value = reqwest::Client::new().post(format!("{url}/loki")).json(&body).send().await.unwrap().json().await.unwrap();
+    assert_eq!((v["id"].clone(), v["error"]["code"].clone()), (json!(4), json!(dat_core::mcp::OUTCOME_UNKNOWN)));
+}
