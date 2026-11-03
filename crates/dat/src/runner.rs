@@ -315,6 +315,14 @@ pub fn redact(line: &str, secret: &str) -> String {
     if secret.is_empty() { line.to_string() } else { line.replace(secret, "<redacted>") }
 }
 
+/// `text` without the job's MCP key: on a worker it is a laptop grant's (run host spec §6.2).
+fn redact_mcp_key(text: &str, job: &Job<'_>) -> String {
+    match job.mcp {
+        Some(m) => redact(text, &m.key),
+        None => text.to_string(),
+    }
+}
+
 /// Docker label of the containers a dat root starts: a loopback worker shares the laptop's
 /// Docker, and each side cleans up only its own.
 pub fn root_label(root: &Path) -> String {
@@ -823,7 +831,7 @@ async fn read(docker: &str, job: &Job<'_>, mut child: tokio::process::Child, std
     let read = async {
         while let Some(line) = lines.next_line().await? {
             use std::io::Write;
-            let line = redact(&line, &job.token.1);
+            let line = redact_mcp_key(&redact(&line, &job.token.1), job);
             writeln!(transcript, "{line}")?;
             let signal = parse_line(&line);
             on_line(&line, &signal);
@@ -864,7 +872,7 @@ async fn read(docker: &str, job: &Job<'_>, mut child: tokio::process::Child, std
     if !ended && !out.timed_out {
         // Gone without a word on stdout (a missing CLI, a refused argument, a crash): its exit
         // and the end of its stderr, which is where it said why.
-        let said = redact_login(&stderr.finish().await, &job.token.1);
+        let said = redact_login(&redact_mcp_key(&stderr.finish().await, job), &job.token.1);
         let code = match (status.code(), std::os::unix::process::ExitStatusExt::signal(&status)) {
             (Some(c), _) => format!("exit code {c}"),
             (None, Some(s)) => format!("signal {s}"),
@@ -1707,6 +1715,27 @@ exit 0
         std::fs::write(tmp.path().join("on_run"), format!("echo 'login {auth}' >&2; echo 'bearer at-0123456789abcdef' >&2; exit 1")).unwrap();
         let text = run_fake_token(&docker, FAST, &wt, &job_dir, ("CODEX_AUTH_JSON".into(), auth.into())).await.unwrap().text.unwrap();
         assert!(!text.contains("at-0123456789abcdef") && text.contains("login <redacted>") && text.contains("bearer <redacted>"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_worker_jobs_mcp_key_never_reaches_its_transcript_or_result() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (wt, job_dir) = fake_root(tmp.path());
+        let (docker, _) = fake_docker(tmp.path(), "", "running");
+        let key = "mcpkey0123456789abcdef";
+        std::fs::write(tmp.path().join("on_run"), format!("echo '{{\"env\":\"DAT_MCP_KEY={key}\"}}'; echo 'key {key}' >&2; exit 1")).unwrap();
+        let a = agent("rw", &["ro"], &[]);
+        let token = ("CLAUDE_CODE_OAUTH_TOKEN".to_string(), "tok-0123456789".to_string());
+        let mcp = McpJob { key: key.into(), servers: vec!["loki".into()], endpoint: Some("http://dat-mcp-fwd-ab12:8080".into()), grant: None };
+        let job = Job { id: "t5-freeze-j1", agent: &a, worktree: Some(&wt), job_dir: &job_dir,
+            token: &token, model_override: None, proxy_key: "k1", refs: &[], box_socket: None, mcp: Some(&mcp) };
+        let mut seen = String::new();
+        let out = run_with_docker(&docker, FAST, &job, "{}", "p", |l, _| seen.push_str(l)).await.unwrap();
+        let transcript = std::fs::read_to_string(job_dir.join("stream.jsonl")).unwrap();
+        assert!(transcript.contains("DAT_MCP_KEY=<redacted>") && !transcript.contains(key), "{transcript}");
+        assert!(!seen.contains(key), "{seen}");
+        let text = out.text.unwrap_or_default();
+        assert!(!text.contains(key), "{text}");
     }
 
     #[tokio::test]
