@@ -273,6 +273,10 @@ enum WorkerCmd {
     /// (on the worker, through its owner's shell: `dat worker setup` runs it).
     #[command(hide = true)]
     SetupImage { image: String, digest: String },
+    /// The Docker version and the `dat.setup` label of each of dat's images, as JSON (on the
+    /// worker, through its owner's shell: `dat worker setup` asks before it builds).
+    #[command(hide = true)]
+    SetupLabels,
     /// This laptop's workers (config/local/<profile>/profile.yaml). `--json` includes each
     /// `command:` argv as saved (your own config; the app's form edits it).
     List {
@@ -428,7 +432,7 @@ enum McpCmd {
 impl WorkerCmd {
     /// Runs on the worker, with the worker's root: no bundle, no profile, no DB.
     fn on_worker(&self) -> bool {
-        matches!(self, WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::Relay { .. } | WorkerCmd::SetupImage { .. })
+        matches!(self, WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::Relay { .. } | WorkerCmd::SetupImage { .. } | WorkerCmd::SetupLabels)
     }
 }
 
@@ -488,6 +492,10 @@ async fn main() -> Result<()> {
                         r = worker::images::setup_image(&root, "docker", image, digest, std::io::stdin().lock(), &out) => r,
                         _ = gone.notified() => bail!("nobody reads the build output any more: stopped the build of {image}"),
                     }
+                }
+                WorkerCmd::SetupLabels => {
+                    println!("{}", worker::setup::Labels::gather(&root).await.to_json());
+                    Ok(())
                 }
                 _ => unreachable!("dispatched above"),
             };
@@ -552,7 +560,7 @@ async fn main() -> Result<()> {
                     std::process::exit(1);
                 }
             }
-            WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::Relay { .. } | WorkerCmd::SetupImage { .. } => unreachable!("dispatched above"),
+            WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::Relay { .. } | WorkerCmd::SetupImage { .. } | WorkerCmd::SetupLabels => unreachable!("dispatched above"),
         },
         // Outlives each `App` the loop rebuilds on a settings change.
         Cmd::Serve { max_jobs, model } => { let shared = flow::ServeShared::default(); loop {
