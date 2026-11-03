@@ -243,7 +243,7 @@ since the form loaded.
 - **Not stored:** calls are messages, never op events.
 - **Large bodies:** over 1 MiB they go as blobs.
 - **No retries:** a broken connection gives the agent "outcome unknown", and nothing is retried.
-- **Grants:** live from the worker's `{"mcp": "started"}` event, revoked on ack or cancel, and restored before a resume.
+- **Grants:** live from the worker's `{"mcp": "started"}` event, revoked once the job's verdict is saved (or it settles with an error, or is cancelled), and restored before a resume.
 
 ## MCP gateway and prefetch
 
