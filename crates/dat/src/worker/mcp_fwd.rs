@@ -40,6 +40,74 @@ pub fn socket_path(root: &Path) -> PathBuf {
     dir(root).join(m::FWD_SOCKET)
 }
 
+/// The laptop's `WorkerMcp`, made fit to use here: a real key and at most 32 distinct server
+/// names. `endpoint` is ignored; the daemon sets it.
+pub fn check_worker_mcp(w: &crate::executor::WorkerMcp) -> Result<()> {
+    ensure!(m::valid_key(&w.key) && w.key.len() >= 16, "worker_mcp: bad key");
+    ensure!(!w.servers.is_empty() && w.servers.len() <= 32, "worker_mcp: 1 to 32 servers");
+    let mut seen = std::collections::BTreeSet::new();
+    for s in &w.servers {
+        ensure!(m::valid_key(s) && seen.insert(s), "worker_mcp: bad or repeated server name");
+    }
+    Ok(())
+}
+
+/// This root's forwarder container, `dat-mcp-fwd-<root id>`: never the gateway's `dat-mcp`,
+/// since a loopback worker and the laptop share one Docker.
+pub fn forwarder_name(root: &Path) -> Result<String> {
+    Ok(format!("dat-mcp-fwd-{}", crate::runner::root_id(root)?))
+}
+
+/// `docker run` arguments of the forwarder. It runs as the daemon's `uid_gid`, so it may use the
+/// daemon's socket (0600, in a 0700 dir) with no permission opened to anyone else.
+pub fn forwarder_args(root: &Path, name: &str, uid_gid: &str, image_id: &str) -> Vec<String> {
+    let mut a: Vec<String> = ["run", "-d", "--name", name, "--restart", "unless-stopped", "--read-only", "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges", "--memory", "128m", "--cpus", "0.5", "--user", uid_gid,
+        "--network", crate::runner::NETWORK, "--network-alias", name,
+        "--label", "dat.mcp.mode=forward"].map(String::from).to_vec();
+    a.extend(["--label".to_string(), format!("dat.mcp.image={image_id}")]);
+    a.extend(crate::runner::root_labels(root));
+    a.extend(["-v".to_string(), format!("{}:/mcp:ro", dir(root).display())]);
+    a.extend(["dat/mcp", "forward", "--socket", "/mcp/fwd.sock", "--listen", "0.0.0.0:8080"].map(String::from));
+    a
+}
+
+/// The worker's forwarder runs `dat/mcp` as built here; its endpoint. A forwarder of an older
+/// image is replaced only while no route is `live`: replacing it would break those jobs' calls
+/// (spec §6.2). Blocking: run it off the runtime.
+pub fn ensure_forwarder(docker: &str, root: &Path, live: bool) -> Result<String> {
+    crate::runner::ensure_network(root)?;
+    ensure_forwarder_with(docker, root, live)
+}
+
+fn ensure_forwarder_with(docker: &str, root: &Path, live: bool) -> Result<String> {
+    let run = |args: &[&str]| std::process::Command::new(docker).args(args).output();
+    let name = forwarder_name(root)?;
+    let image = String::from_utf8(run(&["image", "inspect", "-f", "{{.Id}}", "dat/mcp"])?.stdout)?.trim().to_string();
+    ensure!(!image.is_empty(), "image dat/mcp missing on this worker: `dat worker setup` builds it");
+    let seen = run(&["inspect", "-f", "{{index .Config.Labels \"dat.mcp.image\"}}|{{.State.Running}}", &name])?;
+    let text = String::from_utf8_lossy(&seen.stdout).trim().to_string();
+    let (have, running) = text.split_once('|').unwrap_or(("", "false"));
+    let mut exists = seen.status.success();
+    if exists && have != image && !live {
+        run(&["rm", "-f", &name])?;
+        exists = false;
+    }
+    if !exists {
+        let uid_gid = format!("{}:{}", crate::runner::id("-u")?, crate::runner::id("-g")?);
+        let out = std::process::Command::new(docker).args(forwarder_args(root, &name, &uid_gid, &image)).output()?;
+        let err = String::from_utf8_lossy(&out.stderr);
+        ensure!(out.status.success() || err.contains("is already in use"), "starting {name}: {err}");
+    } else if running != "true" {
+        ensure!(run(&["start", &name])?.status.success(), "starting {name}");
+    }
+    // A recreated dat-agents network drops it; `already exists` is the usual answer.
+    let out = run(&["network", "connect", "--alias", &name, crate::runner::NETWORK, &name])?;
+    let err = String::from_utf8_lossy(&out.stderr);
+    ensure!(out.status.success() || err.contains("already exists"), "connecting {name} to {}: {err}", crate::runner::NETWORK);
+    Ok(format!("http://{name}:8080"))
+}
+
 struct Route {
     op: String,
     client: String,
@@ -59,6 +127,8 @@ pub struct Routes {
     by_key: Mutex<HashMap<String, Arc<Route>>>,
     /// Request id → the waiting call. A session's end drops its entries: their calls hear at once.
     pending: Mutex<HashMap<String, Pending>>,
+    /// One `ensure_forwarder` at a time: two MCP jobs starting together don't race `docker run`.
+    pub forwarder: tokio::sync::Mutex<()>,
 }
 
 /// Removes its route when the job ends, however it ends.
@@ -249,6 +319,46 @@ mod tests {
     fn session(id: u64, client: &str) -> (Session, mpsc::Receiver<Msg>) {
         let (tx, rx) = mpsc::channel(16);
         (Session::for_test(id, client, tx), rx)
+    }
+
+    #[test]
+    fn the_forwarder_is_named_by_its_root_and_hardened() {
+        let tmp = tempfile::tempdir().unwrap();
+        let name = forwarder_name(tmp.path()).unwrap();
+        assert!(name.starts_with("dat-mcp-fwd-") && name.len() == "dat-mcp-fwd-".len() + 32);
+        let a = forwarder_args(tmp.path(), &name, "1000:1000", "sha256:abc").join(" ");
+        let mount = format!("-v {}:/mcp:ro", dir(tmp.path()).display());
+        for want in ["--read-only", "--cap-drop ALL", "--security-opt no-new-privileges", "--user 1000:1000", "--network dat-agents",
+            &format!("--name {name}"), &format!("--network-alias {name}"), "--label dat.mcp.mode=forward", "--label dat.mcp.image=sha256:abc",
+            &mount, "dat/mcp forward --socket /mcp/fwd.sock --listen 0.0.0.0:8080", "--label dat.root="] {
+            assert!(a.contains(want), "{want} in {a}");
+        }
+        assert!(!a.contains(" -p ") && !a.contains("--network-alias dat-mcp ") && !a.contains("--name dat-mcp "),
+            "no port, never the gateway's name: local dat and a worker share one Docker");
+    }
+
+    #[test]
+    fn a_new_image_replaces_the_forwarder_only_when_no_route_is_live() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = tmp.path().join("docker.log");
+        crate::worker::testing::write_script(&bin.join("docker"), &format!(r#"#!/bin/sh
+echo "$@" >> {log}
+case "$1 $2" in
+  "image inspect") echo sha256:new ;;
+  "inspect -f") echo "sha256:old|true" ;;
+esac
+exit 0
+"#, log = log.display()));
+        let docker = bin.join("docker").display().to_string();
+        let root = tmp.path().join("root");
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        ensure_forwarder_with(&docker, &root, true).unwrap();
+        assert!(!std::fs::read_to_string(&log).unwrap().contains("rm -f"), "a live job's calls keep their forwarder");
+        ensure_forwarder_with(&docker, &root, false).unwrap();
+        let l = std::fs::read_to_string(&log).unwrap();
+        assert!(l.contains("rm -f dat-mcp-fwd-") && l.contains("run -d --name dat-mcp-fwd-"), "{l}");
     }
 
     #[tokio::test]

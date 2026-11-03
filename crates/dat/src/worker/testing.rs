@@ -105,7 +105,23 @@ impl Executor for FakeExecutor {
                 on_line(&line, &dat_core::stream::parse_line(&line));
                 tokio::time::sleep(Duration::from_millis(gap)).await;
             }
+            let replies = match spec.input["mcp_socket"].as_str() {
+                Some(s) => mcp_calls(Path::new(s), &spec).await,
+                None => vec![],
+            };
+            let key = spec.mcp.as_ref().map(|m| m.key.clone()).unwrap_or_default();
+            if spec.input["echo_mcp_key"] == true {
+                let line = format!("my key is {key}");
+                on_line(&line, &dat_core::stream::parse_line(&line));
+            }
             let mut output = spec.input["output"].clone();
+            if spec.mcp.is_some() {
+                output["mcp_replies"] = json!(replies);
+                output["mcp_endpoint"] = json!(spec.mcp.as_ref().and_then(|m| m.endpoint.clone()));
+            }
+            if spec.input["echo_mcp_key"] == true {
+                output["key"] = json!(key);
+            }
             if let Some(p) = spec.input["pad"].as_str() {
                 output["pad_len"] = json!(p.len());
             }
@@ -380,6 +396,40 @@ pub(crate) async fn fwd_call(sock: &Path, key: &str, server: &str, body: &Value)
     let mut line = String::new();
     BufReader::new(r).read_line(&mut line).await.unwrap();
     serde_json::from_str(&line).unwrap()
+}
+
+/// Runs the MCP calls a test job's input asks for (`mcp_calls`: `{server, body, after_ms?}`;
+/// `mcp_parallel` for all at once) through the forwarder socket `sock` with the job's key, and
+/// returns each reply body.
+pub(crate) async fn mcp_calls(sock: &Path, spec: &JobSpec) -> Vec<Value> {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    let Some(m) = spec.mcp.as_ref() else { return vec![] };
+    let calls: Vec<Value> = spec.input["mcp_calls"].as_array().cloned().unwrap_or_default();
+    let one = |c: Value| {
+        let (sock, key) = (sock.to_path_buf(), m.key.clone());
+        async move {
+            if let Some(ms) = c["after_ms"].as_u64() {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
+            let r = fwd_call(&sock, &key, c["server"].as_str().unwrap_or("loki"), &c["body"]).await;
+            serde_json::from_slice(&B64.decode(&r.body).unwrap_or_default()).unwrap_or(Value::Null)
+        }
+    };
+    if spec.input["mcp_parallel"] == true {
+        // All in flight together; results in input order.
+        let handles: Vec<_> = calls.into_iter().map(|c| tokio::spawn(one(c))).collect();
+        let mut out = vec![];
+        for h in handles {
+            out.push(h.await.unwrap_or(Value::Null));
+        }
+        out
+    } else {
+        let mut out = vec![];
+        for c in calls {
+            out.push(one(c).await);
+        }
+        out
+    }
 }
 
 /// Every file below `dir`, for tests that grep what a root holds.
