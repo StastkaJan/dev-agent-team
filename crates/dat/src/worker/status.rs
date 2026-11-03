@@ -27,7 +27,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 /// Images `dat worker setup` builds on a worker.
-pub const SETUP_IMAGES: &[&str] = &["dat/box", "dat/egress", "dat/proxy", "dat/agent-base", "dat/agent-playwright"];
+pub const SETUP_IMAGES: &[&str] = &["dat/box", "dat/egress", "dat/proxy", "dat/mcp", "dat/agent-base", "dat/agent-playwright"];
 /// Repositories one status question may name.
 pub const MAX_REPOS: usize = 64;
 /// Plain preload images per repository.
@@ -747,7 +747,7 @@ mod tests {
     fn facts() -> Facts {
         Facts {
             docker: Some("29.1.2".into()), sysbox: true, mount_ok: Some(true), git: true, setsid: true,
-            tags: ["dat/agent-base:latest", "dat/agent-playwright:latest", "dat/proxy:latest", "dat/box:latest", "dat/egress:latest", "ssp-app:latest", "node:20"]
+            tags: ["dat/agent-base:latest", "dat/agent-playwright:latest", "dat/proxy:latest", "dat/mcp:latest", "dat/box:latest", "dat/egress:latest", "ssp-app:latest", "node:20"]
                 .map(String::from).into(),
             ..Default::default()
         }

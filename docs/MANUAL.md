@@ -513,9 +513,10 @@ or use Settings → Workers in the app.
 2. It copies this laptop's `dat` to the worker when the versions differ. It copies only for
    the same CPU architecture, and only to `~/.local/bin/dat` or into the worker root. A `dat`
    anywhere else stays as it is, and setup tells you what to install.
-3. It builds `dat/box`, `dat/egress`, `dat/proxy`, `dat/agent-base` and
-   `dat/agent-playwright` on the worker from
-   this laptop's `images/`. Each build context is piped over your own ssh login to the
+3. It builds `dat/box`, `dat/egress`, `dat/proxy`, `dat/mcp` (the MCP forwarder for live
+   MCP calls), `dat/agent-base` and `dat/agent-playwright` on the worker from
+   this laptop's `images/`. `dat/proxy` and `dat/mcp` are built from this laptop's
+   `dat-proxy` and `dat-mcp` binaries, so only for the same CPU architecture. Each build context is piped over your own ssh login to the
    worker, never over the daemon's connection. Images that are already up to date (their
    `dat.setup` label matches this laptop's context) are skipped. `--images check` only
    reports missing and out-of-date images and builds none.
