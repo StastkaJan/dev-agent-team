@@ -140,6 +140,7 @@ jobs:
       # Only platform-tools: the action's default list still names the removed `tools` package.
       - uses: android-actions/setup-android@v3
         if: env.SIGNED == 'true'
+        # The default list includes the legacy "tools" package, which cmdline-tools 16+ no longer has.
         with:
           packages: platform-tools
       # The NDK version scripts/android-env.sh expects, and the build-tools apksigner comes from.
