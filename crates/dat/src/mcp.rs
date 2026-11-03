@@ -356,7 +356,9 @@ pub fn worker_grant(root: &Path, cfg: &GatewayConfig, job_id: &str, a: &Agent, t
     -> Result<crate::runner::McpJob> {
     let key = crate::runner::random_key()?;
     let id = format!("g{}", &crate::runner::random_key()?[..16]);
-    let deadlines = tools.keys().map(|s| (s.clone(), cfg.servers.get(s).map_or(59, |c| c.timeout_secs) + 30)).collect();
+    let deadlines = tools.keys()
+        .map(|s| Ok((s.clone(), cfg.servers.get(s).with_context(|| format!("MCP server {s}: not configured"))?.timeout_secs + 30)))
+        .collect::<Result<_>>()?;
     save_worker_grant(root, &id, &WorkerGrant { key: key.clone(), job: job_id.into(), role: a.role.clone(), tools: tools.clone(),
         max_calls: a.mcp_max_calls, timeout_secs: a.timeout_secs, deadlines, op: None, expires: None, created: crate::db::now() as u64 })?;
     Ok(crate::runner::McpJob { key, servers: tools.keys().cloned().collect(), endpoint: None, grant: Some(id) })
@@ -393,14 +395,30 @@ pub fn activate_worker_grant(root: &Path, id: &str, now: u64) -> Result<WorkerGr
     Ok(g)
 }
 
-/// Ends every grant bound to `op`: the gateway refuses its key from now on.
+/// Ends every grant bound to `op`: the gateway refuses its key from now on. A record whose grant
+/// file could not be deleted stays, so a later revoke retries; it is not counted.
 pub fn revoke_worker_op(root: &Path, op: &str) -> usize {
     let mut n = 0;
     for e in std::fs::read_dir(dir(root, "worker")).into_iter().flatten().flatten() {
+        if e.path().extension().is_none_or(|x| x != "json") {
+            continue; // in-flight .tmp writes
+        }
         let Some(g) = std::fs::read(e.path()).ok().and_then(|b| serde_json::from_slice::<WorkerGrant>(&b).ok()) else { continue };
-        if g.op.as_deref() == Some(op) {
-            let _ = std::fs::remove_file(grant_path(root, &g.key));
-            let _ = std::fs::remove_file(e.path());
+        if g.op.as_deref() != Some(op) {
+            continue;
+        }
+        // A key `write_grant` refuses never had a grant file.
+        if dat_core::mcp::valid_key(&g.key) {
+            match std::fs::remove_file(grant_path(root, &g.key)) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    eprintln!("dat-mcp: revoking op {op}: grant of {} not deleted: {err}", e.path().display());
+                    continue;
+                }
+            }
+        }
+        if std::fs::remove_file(e.path()).is_ok() {
             n += 1;
         }
     }
@@ -431,8 +449,12 @@ pub fn sweep_expired_grants(root: &Path, now: u64) -> Result<usize> {
             Some(x) => x <= now,
             None => g.created + NEVER_STARTED <= now,
         });
-        if done && std::fs::remove_file(e.path()).is_ok() {
-            n += 1;
+        if done {
+            match std::fs::remove_file(e.path()) {
+                Ok(()) => n += 1,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => eprintln!("dat-mcp: sweeping {}: {err}", e.path().display()),
+            }
         }
     }
     Ok(n)
@@ -1076,6 +1098,7 @@ mod tests {
         assert!(!grant_path(d.path(), &m.key).exists(), "no live grant while the job is queued");
         let timeout = cfg().servers["loki"].timeout_secs;
         let g = load_worker_grant(d.path(), &id).unwrap();
+        assert!(!format!("{g:?}").contains(&m.key), "Debug leaves out the key");
         assert_eq!((g.expires, g.max_calls, g.deadlines["loki"]), (None, 7, timeout + 30));
         bind_worker_grant(d.path(), &id, "op1").unwrap();
         bind_worker_grant(d.path(), &id, "op1").unwrap();
@@ -1095,6 +1118,34 @@ mod tests {
     }
 
     #[test]
+    fn a_revoke_that_cannot_delete_the_grant_file_keeps_the_record() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let tools: BTreeMap<String, Vec<String>> = [("loki".to_string(), vec!["q".to_string()])].into();
+        let m = worker_grant(d.path(), &cfg(), "j1", &grant_agent(), &tools).unwrap();
+        let id = m.grant.clone().unwrap();
+        bind_worker_grant(d.path(), &id, "op1").unwrap();
+        activate_worker_grant(d.path(), &id, crate::db::now() as u64).unwrap();
+        // An in-flight write of the same op is not a record.
+        let rec = d.path().join(format!("data/mcp/worker/{id}.json"));
+        std::fs::copy(&rec, rec.with_extension("tmp")).unwrap();
+        let grants = d.path().join("data/mcp/grants");
+        std::fs::set_permissions(&grants, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert_eq!(revoke_worker_op(d.path(), "op1"), 0);
+        assert!(rec.exists() && rec.with_extension("tmp").exists(), "the record stays so a later revoke retries");
+        std::fs::set_permissions(&grants, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(revoke_worker_op(d.path(), "op1"), 1);
+        assert!(!grant_path(d.path(), &m.key).exists() && !rec.exists());
+    }
+
+    #[test]
+    fn a_worker_grant_for_an_unknown_server_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let tools: BTreeMap<String, Vec<String>> = [("nope".to_string(), vec!["q".to_string()])].into();
+        assert!(worker_grant(d.path(), &cfg(), "j1", &grant_agent(), &tools).is_err());
+    }
+
+    #[test]
     fn worker_grant_records_are_swept() {
         let d = tempfile::tempdir().unwrap();
         let tools: BTreeMap<String, Vec<String>> = [("loki".to_string(), vec!["q".to_string()])].into();
@@ -1107,6 +1158,14 @@ mod tests {
         sweep_expired_grants(d.path(), now).unwrap();
         assert!(load_worker_grant(d.path(), &live).is_ok() && load_worker_grant(d.path(), &queued).is_ok());
         assert!(load_worker_grant(d.path(), &ended).is_err());
+        // Created over 7 days ago but started and unexpired: kept.
+        let old = worker_grant(d.path(), &cfg(), "j4", &grant_agent(), &tools).unwrap().grant.unwrap();
+        let mut g = load_worker_grant(d.path(), &old).unwrap();
+        g.created = now - 8 * 86400;
+        save_worker_grant(d.path(), &old, &g).unwrap();
+        activate_worker_grant(d.path(), &old, now).unwrap();
+        sweep_expired_grants(d.path(), now).unwrap();
+        assert!(load_worker_grant(d.path(), &old).is_ok(), "an old record that is live stays");
         sweep_expired_grants(d.path(), now + 8 * 86400).unwrap();
         assert!(load_worker_grant(d.path(), &queued).is_err(), "a job that never started for 7 days");
         assert!(load_worker_grant(d.path(), "../x").is_err() && !valid_grant_id("g12"));
