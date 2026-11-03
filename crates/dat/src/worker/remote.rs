@@ -46,6 +46,8 @@ const TUNNEL_TOTAL_MAX: u64 = if cfg!(test) { 16 << 20 } else { 2 << 30 };
 /// How long a check of a worker's images (`images_ready`) stands: under a waiting run's
 /// probe interval (60 s), so each of its probes checks again.
 pub(crate) const IMAGES_FRESH: Duration = ms(1_000, 30_000);
+/// The wait before a refused status ask is asked again.
+const STATUS_RETRY: Duration = ms(100, 1_500);
 /// Follows at once per connection, below the daemon's `MAX_FOLLOWS` (64).
 const FOLLOWS: usize = 48;
 /// Bytes per `files:` chunk message, well under `proto::CHUNK_MAX`.
@@ -350,6 +352,9 @@ impl Conn {
         }
         let v = rx.await.map_err(|_| anyhow::anyhow!("the connection closed"))?;
         let c: super::status::Capacity = serde_json::from_value(v).context("a status reply it can't read")?;
+        if c.error.contains("already in progress") || c.error.contains("ask again") {
+            return Err(StatusRefused(c.error).into());
+        }
         ensure!(c.error.is_empty(), "{}", c.error);
         Ok(c)
     }
@@ -364,6 +369,16 @@ impl Conn {
         rx.await.ok()
     }
 }
+
+/// The worker is busy answering other status asks (its own limits); asking again soon works.
+#[derive(Debug)]
+struct StatusRefused(String);
+impl std::fmt::Display for StatusRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for StatusRefused {}
 
 /// A worker's failure text as an error; a daemon restart becomes `WorkerRestarted`.
 pub fn remote_error(worker: &str, err: &str) -> anyhow::Error {
@@ -442,9 +457,9 @@ pub struct RemoteExecutor {
     /// One `/refs` sync of a repository at a time, so its `refs_sent` follows the order the
     /// worker applied them in; other repositories don't wait.
     refs_turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// The last check of this worker's images (`images_ready`): when, and why they are out of
-    /// date (`None`: up to date). Held while a check runs, so one asks at a time.
-    images: tokio::sync::Mutex<Option<(Instant, Option<String>)>>,
+    /// The worker's last status answer about its images (`images_ready`), and when it came.
+    /// Held while an ask runs, so one asks at a time.
+    images: tokio::sync::Mutex<Option<(Instant, super::status::Capacity)>>,
     /// The last status ask's id on any connection.
     asked: AtomicU64,
     /// Tests: runs once, on a new connection, right before it becomes `current`.
@@ -564,34 +579,64 @@ impl RemoteExecutor {
             .map_err(|_| anyhow::anyhow!("worker {}: no handshake within {:.1} s", self.name, limit.as_secs_f32()))?
     }
 
-    /// Whether this worker's images are the ones this laptop's setup builds (`worker::stale`):
-    /// `Some(why)` when one is out of date, and the worker takes no run. Asks the worker's
-    /// status over the run connection (connecting within `limit`); a verdict is reused for
-    /// `IMAGES_FRESH`. A laptop that can judge no image (no `images/`) asks nothing.
-    pub async fn images_ready(&self, limit: Duration) -> Result<Option<String>> {
-        let mut last = self.images.lock().await;
-        if let Some((_, why)) = last.as_ref().filter(|(at, _)| at.elapsed() < IMAGES_FRESH) {
-            return Ok(why.clone());
-        }
-        let expected = super::stale::expected(&self.root);
+    /// Whether this worker has the images `needed` (`worker::stale::needed`) as this laptop's
+    /// setup builds them: `Some(why)` when one is out of date, or when they couldn't be judged
+    /// (its Docker didn't answer), and the worker takes no run. Asks the worker's status over
+    /// the run connection (connecting within `limit`); an answer is reused for `IMAGES_FRESH`.
+    /// An ask the worker refuses (busy with others) is retried once; refused again, the last
+    /// answer stands, however old. A laptop that can judge no image (no `images/`) asks nothing.
+    pub async fn images_ready(&self, limit: Duration, needed: &std::collections::BTreeSet<String>) -> Result<Option<String>> {
+        use super::stale::{self, Verdict};
+        let expected = stale::expected(&self.root);
         if expected.is_empty() {
-            *last = Some((Instant::now(), None));
             return Ok(None);
         }
-        let ask = async {
-            self.probe(limit).await?;
-            let conn = self.live_conn().context("the connection closed")?;
-            let id = self.asked.fetch_add(1, Ordering::SeqCst) + 1;
-            let r = tokio::time::timeout(limit, conn.ask_status(id)).await;
-            conn.asks.lock().unwrap().remove(&id);
-            r.map_err(|_| anyhow::anyhow!("no status answer within {} s", limit.as_secs()))?
+        let mut last = self.images.lock().await;
+        let (cap, asked) = match last.as_ref().filter(|(at, _)| at.elapsed() < IMAGES_FRESH) {
+            Some((_, c)) => (c.clone(), false),
+            None => {
+                let mut r = self.status_once(limit).await;
+                if r.as_ref().is_err_and(|e| e.downcast_ref::<StatusRefused>().is_some()) {
+                    tokio::time::sleep(STATUS_RETRY).await;
+                    r = self.status_once(limit).await;
+                }
+                match (r, last.as_ref()) {
+                    (Ok(c), _) => {
+                        *last = Some((Instant::now(), c.clone()));
+                        (c, true)
+                    }
+                    (Err(e), Some((_, c))) if e.downcast_ref::<StatusRefused>().is_some() => (c.clone(), false),
+                    (Err(e), _) => return Err(e.context(format!("worker {}: checking its images", self.name))),
+                }
+            }
         };
-        let cap = ask.await.with_context(|| format!("worker {}: checking its images", self.name))?;
-        let stale = super::stale::stale(&expected, &cap.arch, &cap.images);
-        super::stale::save(&self.root, &self.name, &stale);
-        let why = (!stale.is_empty()).then(|| super::stale::why(&self.name, &stale));
-        *last = Some((Instant::now(), why.clone()));
-        Ok(why)
+        drop(last);
+        Ok(match stale::verdict(&expected, &cap) {
+            Verdict::Fresh => {
+                if asked {
+                    stale::save(&self.root, &self.name, &[]);
+                }
+                None
+            }
+            Verdict::Stale(all) => {
+                if asked {
+                    stale::save(&self.root, &self.name, &all);
+                }
+                let st = stale::only(&all, needed);
+                (!st.is_empty()).then(|| stale::why(&self.name, &st))
+            }
+            Verdict::Unknown(cause) => Some(stale::unknown_why(&self.name, &cause)),
+        })
+    }
+
+    /// One status ask over the run connection: the handshake, then the answer, each within `limit`.
+    async fn status_once(&self, limit: Duration) -> Result<super::status::Capacity> {
+        self.probe(limit).await?;
+        let conn = self.live_conn().context("the connection closed")?;
+        let id = self.asked.fetch_add(1, Ordering::SeqCst) + 1;
+        let r = tokio::time::timeout(limit, conn.ask_status(id)).await;
+        conn.asks.lock().unwrap().remove(&id);
+        r.map_err(|_| anyhow::anyhow!("no status answer within {} s", limit.as_secs()))?
     }
 
     /// The live connection, or a new one, retried with backoff until `timing.give_up` after
@@ -1457,21 +1502,115 @@ mod tests {
         }
     }
 
+    fn set(images: &[&str]) -> std::collections::BTreeSet<String> {
+        images.iter().map(|s| s.to_string()).collect()
+    }
+
     #[tokio::test]
     async fn a_worker_whose_images_are_not_this_laptops_is_not_ready() {
-        let (laptop, _worker, _d, r) = pair().await;
-        assert_eq!(r.images_ready(Duration::from_secs(5)).await.unwrap(), None, "no images/ here: nothing to judge");
-        tokio::time::sleep(IMAGES_FRESH).await;
+        let (laptop, worker, bin) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let docker = crate::worker::testing::labelled_docker(bin.path());
+        let _d = daemon::spawn_reporting(worker.path(), "w", Arc::new(FakeExecutor), "/nonexistent/dat".into(), &docker).await.unwrap();
+        let r = RemoteExecutor::new("w", laptop.path(), Transport::Unix(socket_path(worker.path())), 2).unwrap().with_timing(fast());
+        let base = set(&["dat/agent-base", "dat/proxy"]);
+        let ready = |needed: std::collections::BTreeSet<String>| {
+            let r = &r;
+            async move { r.images_ready(Duration::from_secs(5), &needed).await.unwrap() }
+        };
+        assert_eq!(ready(base.clone()).await, None, "no images/ here: nothing to judge");
         crate::worker::testing::laptop_with_images(laptop.path());
-        // The test daemon has no Docker, so no image at all: every one is out of date.
-        let why = r.images_ready(Duration::from_secs(5)).await.unwrap().expect("stale");
-        assert_eq!(why, "images out of date on w (dat/box, dat/egress, dat/proxy, dat/agent-base, dat/agent-playwright) — run `dat worker setup w`");
-        assert_eq!(crate::worker::stale::load(laptop.path(), "w").as_deref(), Some(why.as_str()), "kept for `dat hosts`");
-        // The verdict stands for a while, then the worker is asked again.
-        std::fs::remove_dir_all(laptop.path().join("images")).unwrap();
-        assert_eq!(r.images_ready(Duration::from_secs(5)).await.unwrap().as_deref(), Some(why.as_str()));
+        let mut labels = crate::worker::stale::expected(laptop.path());
+        labels.insert("dat/agent-base".into(), "0123456789abcdef".into());
+        labels.remove("dat/egress");
+        crate::worker::testing::set_labels(bin.path(), &labels);
+        let why = ready(base.clone()).await.expect("stale");
+        assert_eq!(why, "images out of date on w (dat/agent-base) — run `dat worker setup w`", "dat/egress isn't needed");
+        assert_eq!(ready(set(&["dat/egress"])).await.as_deref(), Some("images out of date on w (dat/egress) — run `dat worker setup w`"));
+        assert_eq!(ready(set(&["dat/box"])).await, None);
+        let all = set(crate::worker::status::SETUP_IMAGES);
+        assert_eq!(crate::worker::stale::load(laptop.path(), "w", &all).as_deref(),
+            Some("images out of date on w (dat/egress, dat/agent-base) — run `dat worker setup w`"), "the whole list is kept for `dat hosts`");
+        // Setup rebuilt them: the answer stands for a while, then the worker is asked again.
+        crate::worker::testing::set_labels(bin.path(), &crate::worker::stale::expected(laptop.path()));
+        assert_eq!(ready(base.clone()).await.as_deref(), Some(why.as_str()));
         tokio::time::sleep(IMAGES_FRESH).await;
-        assert_eq!(r.images_ready(Duration::from_secs(5)).await.unwrap(), None);
+        assert_eq!(ready(base.clone()).await, None);
+        assert_eq!(crate::worker::stale::load(laptop.path(), "w", &all), None);
+    }
+
+    #[tokio::test]
+    async fn a_worker_without_docker_is_unknown_and_its_verdict_stays() {
+        let (laptop, _worker, _d, r) = pair().await; // the test daemon has no Docker
+        crate::worker::testing::laptop_with_images(laptop.path());
+        crate::worker::stale::save(laptop.path(), "w", &["dat/agent-base".into()]);
+        let why = r.images_ready(Duration::from_secs(5), &set(&["dat/agent-base"])).await.unwrap();
+        assert_eq!(why.as_deref(), Some("couldn't check the images on w: its Docker isn't answering"));
+        assert!(crate::worker::stale::load(laptop.path(), "w", &set(&["dat/agent-base"])).is_some(), "not saved over");
+    }
+
+    /// A worker that answers the handshake, then each status ask with the next of `answers`
+    /// (`None`: refused as busy).
+    async fn status_worker(dir: &Path, answers: Vec<Option<Value>>) -> PathBuf {
+        let sock = dir.join("status.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let answers = Arc::new(Mutex::new(std::collections::VecDeque::from(answers)));
+        tokio::spawn(async move {
+            loop {
+                let (s, _) = listener.accept().await.unwrap();
+                let answers = answers.clone();
+                tokio::spawn(async move {
+                    let (r, mut w) = s.into_split();
+                    let mut lines = BufReader::new(r).lines();
+                    while let Ok(Some(l)) = lines.next_line().await {
+                        let reply = match proto::decode(&l) {
+                            Ok(Msg::Hello { .. }) => Msg::Ok(json!({"version": proto::VERSION, "worker": "s"})),
+                            Ok(Msg::Status(a)) => {
+                                let id = a["id"].as_u64().unwrap();
+                                match answers.lock().unwrap().pop_front().flatten() {
+                                    Some(mut c) => {
+                                        c["id"] = json!(id);
+                                        Msg::Capacity(c)
+                                    }
+                                    None => Msg::Capacity(json!({"id": id, "error": "status: two answers are being prepared already; ask again"})),
+                                }
+                            }
+                            Ok(Msg::Ping(n)) => Msg::Pong(n),
+                            _ => continue,
+                        };
+                        if proto::write_msg(&mut w, &reply).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        sock
+    }
+
+    #[tokio::test]
+    async fn a_busy_worker_is_asked_again_and_else_its_last_answer_stands() {
+        let tmp = tempfile::tempdir().unwrap();
+        crate::worker::testing::laptop_with_images(tmp.path());
+        let fresh = {
+            let labels = crate::worker::stale::expected(tmp.path());
+            let checks: Vec<Value> = labels.keys().map(|i| json!({"name": format!("Image {i}"), "ok": true, "detail": "present"})).collect();
+            json!({"docker": "28.0.0", "arch": std::env::consts::ARCH, "images": labels, "checks": checks})
+        };
+        let needed = set(&["dat/agent-base"]);
+        // Refused once, then answered.
+        let sock = status_worker(tmp.path(), vec![None, Some(fresh.clone()), None, None]).await;
+        let r = RemoteExecutor::new("s", tmp.path(), Transport::Unix(sock), 1).unwrap().with_timing(fast());
+        assert_eq!(r.images_ready(Duration::from_secs(5), &needed).await.unwrap(), None);
+        // Refused twice: the last answer stands, however old.
+        tokio::time::sleep(IMAGES_FRESH).await;
+        assert_eq!(r.images_ready(Duration::from_secs(5), &needed).await.unwrap(), None);
+        // With no answer yet, two refusals are an error.
+        let other = tempfile::tempdir().unwrap();
+        crate::worker::testing::laptop_with_images(other.path());
+        let sock = status_worker(other.path(), vec![None, None]).await;
+        let r = RemoteExecutor::new("s", other.path(), Transport::Unix(sock), 1).unwrap().with_timing(fast());
+        let e = r.images_ready(Duration::from_secs(5), &needed).await.unwrap_err();
+        assert!(format!("{e:#}").contains("ask again"), "{e:#}");
     }
 
     #[tokio::test]

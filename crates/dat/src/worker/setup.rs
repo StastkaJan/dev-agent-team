@@ -344,20 +344,22 @@ fn unit_word(s: &str) -> bool {
 /// Step 3 of `run`: each of dat's images that is missing or not built from this laptop's
 /// context is built (or, with `--images check`, reported). The labels come from the worker's
 /// shell (`setup-labels`), not from its daemon, which may be about to restart. False when an
-/// image couldn't be checked or built: the daemon then stays as it is.
+/// image that runs are judged by (`stale::expected`) couldn't be checked or built: the daemon
+/// then stays as it is. One this laptop has no context for fails its step but doesn't count.
 async fn images(s: &mut Steps<'_>, root: &Path, w: &Worker, name: &str, dat: &str, probe: &Probe, opts: &Opts) -> bool {
+    let judged = super::stale::expected(root);
     let labels = sh(w, &labels_script(dat, &w.root), None, SHELL_TIMEOUT).await
         .and_then(|o| serde_json::from_str::<Labels>(o.trim()).context("an answer setup can't read"));
     let labels = match labels {
         Ok(l) => l,
         Err(e) => {
             s.fail("images", &format!("couldn't read the worker's images: {e:#}"));
-            return false;
+            return judged.is_empty();
         }
     };
     if !labels.docker.as_deref().is_some_and(crate::runner::docker_supported) {
         s.fail("images", "skipped: Docker isn't usable on the worker (see below)");
-        return false;
+        return judged.is_empty();
     }
     let mut ok = true;
     for image in SETUP_IMAGES {
@@ -373,13 +375,21 @@ async fn images(s: &mut Steps<'_>, root: &Path, w: &Worker, name: &str, dat: &st
             Ok(c) => c,
             Err(e) => {
                 s.fail(&step, &format!("{e:#}"));
-                ok = false;
+                ok &= !judged.contains_key(*image);
                 continue;
             }
         };
+        // Serve judges dat/proxy by the digest setup last built from (`stale::proxy_digest`).
+        let digest = ctx.digest.clone();
+        let done = |s: &mut Steps<'_>, detail: &str| {
+            if *image == "dat/proxy" {
+                super::stale::record_proxy_digest(root, &digest);
+            }
+            s.ok(&step, detail);
+        };
         let label = labels.images.get(*image);
         if label.is_some_and(|l| *l == ctx.digest) {
-            s.ok(&step, "up to date");
+            done(s, "up to date");
             continue;
         }
         let what = if label.is_some() { "out of date" } else { "missing" };
@@ -404,10 +414,10 @@ async fn images(s: &mut Steps<'_>, root: &Path, w: &Worker, name: &str, dat: &st
         };
         let (built, ()) = tokio::join!(build, forward);
         match built {
-            Ok(()) => s.ok(&step, "built"),
+            Ok(()) => done(s, "built"),
             Err(e) => {
                 s.fail(&step, &format!("{e:#}"));
-                ok = false;
+                ok &= !judged.contains_key(*image);
             }
         }
     }

@@ -137,8 +137,7 @@ pub async fn check_rows(root: &Path, p: &Profile, name: &str, w: &Worker, limit:
         Err(_) => rows.push(Check::fail("Status", format!("no answer within {} s", limit.as_secs()))),
         Ok(Err(e)) => rows.push(Check::fail("Status", connection_fix(name, w, &format!("{e:#}")))),
         Ok(Ok(mut cap)) => {
-            let stale = super::stale::judge(root, name, &mut cap);
-            super::stale::save(root, name, &stale);
+            super::stale::judge(root, name, &mut cap);
             let here = super::version();
             rows.push(if cap.version == here { Check::ok("dat", format!("{} (protocol {})", cap.version, cap.protocol)) }
                 else { Check::warn("dat", format!("{} on the worker, {here} here: `dat worker setup {name}` updates it and restarts an idle daemon \

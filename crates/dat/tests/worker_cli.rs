@@ -403,6 +403,13 @@ fn setup_builds_images_before_it_restarts_the_daemon() {
     assert_ne!(a, b, "--restart restarts it although no dat was copied");
     let alive = |p: &str| Command::new("kill").args(["-0", p]).stderr(Stdio::null()).status().unwrap().success();
     assert!(!alive(&a) && alive(&b));
+    // An image this laptop has no context for fails its step, but runs aren't judged by it:
+    // the restart goes ahead.
+    std::fs::remove_dir_all(l.join("images/agent-playwright")).unwrap();
+    let partial = setup(&["--restart"]);
+    assert!(partial.iter().any(|v| v["step"] == "image dat/agent-playwright" && v["state"] == "fail"), "{partial:?}");
+    assert!(at(&partial, &stopped).is_some(), "{partial:?}");
+    assert_ne!(pid(), b);
 }
 
 #[test]
@@ -527,8 +534,9 @@ fn images_not_built_from_this_laptop_are_stale_and_the_worker_unavailable() {
     assert_eq!(row("Image dat/agent-base")["ok"], false, "{c}");
     assert!(row("Image dat/agent-base")["detail"].as_str().unwrap().starts_with("stale: "), "{c}");
     assert!(row("Image dat/egress")["detail"].as_str().unwrap().starts_with("missing"), "{c}");
+    // A run there (no repository with `stack:`, no agents.yaml) needs dat/agent-base and dat/proxy.
     assert_eq!(hosts()["unavailable"],
-        "images out of date on loop (dat/box, dat/egress, dat/proxy, dat/agent-base, dat/agent-playwright) — run `dat worker setup loop`");
+        "images out of date on loop (dat/proxy: this laptop's dat-proxy changed, dat/agent-base) — run `dat worker setup loop`");
     let human = dat(&l, &path).env_remove("DAT_PROFILE").arg("hosts").output().unwrap();
     assert!(String::from_utf8_lossy(&human.stdout).contains("loop (unavailable: images out of date on loop"), "{}", String::from_utf8_lossy(&human.stdout));
 }

@@ -327,7 +327,10 @@ pub async fn gather(docker: Option<&str>, root: &Path) -> Facts {
     if !present.is_empty() {
         let mut a = vec!["image", "inspect", "-f", "{{index .Config.Labels \"dat.setup\"}}"];
         a.extend(&present);
-        let out = ok(seen(&mut f.timed_out, "docker image inspect", output(d, &a, deadline).await)).map(|o| stdout(&o)).unwrap_or_default();
+        // A failed inspect gives no labels at all, never "" (no label): the laptop then can't
+        // tell, rather than finding every image unlabelled (`worker::stale`).
+        let out = ok(seen(&mut f.timed_out, "docker image inspect", output(d, &a, deadline).await)).map(|o| stdout(&o));
+        let Some(out) = out else { return f };
         let mut labels = out.lines();
         for img in present {
             // `dat worker setup` writes a hex digest; anything else is shown as no label.
@@ -482,8 +485,9 @@ impl WorkerStatus {
     /// This laptop's verdict on the worker's images (`worker::stale`), kept for `dat hosts`.
     pub fn judge_images(&mut self, root: &Path) {
         if let Some(cap) = self.capacity.as_mut() {
-            self.stale_images = super::stale::judge(root, &self.name, cap);
-            super::stale::save(root, &self.name, &self.stale_images);
+            if let super::stale::Verdict::Stale(st) = super::stale::judge(root, &self.name, cap) {
+                self.stale_images = st;
+            }
         }
     }
 }

@@ -437,3 +437,21 @@ pub fn laptop_with_images(root: &Path) {
     }
     std::fs::write(root.join("images/proxy/dat-proxy"), b"proxy").unwrap();
 }
+
+/// A fake `docker` in `dir` for a daemon's status: Docker 28 whose images are the lines
+/// `<image> <label>` of `dir/labels` (`set_labels`); every other call answers nothing.
+pub fn labelled_docker(dir: &Path) -> std::path::PathBuf {
+    let docker = dir.join("docker");
+    write_script(&docker, "#!/bin/sh\nd=$(dirname \"$0\")\ntouch \"$d/labels\"\ncase \"$1\" in\n\
+        version) echo 28.0.0;;\n\
+        images) cut -d' ' -f1 \"$d/labels\" | sed 's/$/:latest/';;\n\
+        image) shift 4; for i in \"$@\"; do grep \"^$i \" \"$d/labels\" | cut -d' ' -f2; done;;\n\
+        esac\nexit 0\n");
+    docker
+}
+
+/// The images `labelled_docker` in `dir` reports, with their `dat.setup` labels.
+pub fn set_labels(dir: &Path, labels: &std::collections::BTreeMap<String, String>) {
+    let lines: String = labels.iter().map(|(i, l)| format!("{i} {l}\n")).collect();
+    std::fs::write(dir.join("labels"), lines).unwrap();
+}

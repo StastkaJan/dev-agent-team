@@ -438,14 +438,16 @@ fn consume_move(c: &Connection, key: &str, to: &Host, at: i64) -> Result<()> {
 }
 
 /// `dat hosts --json`: where a run can go (this machine first, then the workers by name) and
-/// where a `Default` run goes for `repo`. A worker whose images were last found out of date
-/// (`worker::stale`) has `unavailable`: why it takes no run.
+/// where a `Default` run goes for `repo`. A worker whose images that `repo`'s runs need (any
+/// repository's, without one) were last found out of date (`worker::stale`) has
+/// `unavailable`: why it takes no run.
 pub fn hosts_json(root: &Path, profile: &profile::Profile, repo: Option<&str>) -> Value {
     let (host, reason) = crate::host::default_for(profile, repo);
     let mut hosts = vec![json!({"name": crate::host::LOCAL, "drain": false, "reviews": true})];
+    let needed = crate::worker::stale::needed(root, profile, repo);
     hosts.extend(profile.workers.iter().map(|(name, w)| {
         let mut h = json!({"name": name, "drain": w.drain, "reviews": true});
-        if let Some(why) = crate::worker::stale::load(root, name) {
+        if let Some(why) = crate::worker::stale::load(root, name, &needed) {
             h["unavailable"] = json!(why);
         }
         h
@@ -837,6 +839,11 @@ impl App {
         if let (true, Some(w)) = (uses_mcp, exec.worker()) {
             bail!("role {role} uses MCP servers, which run on this machine only; this run is on worker {w}");
         }
+        // A new job on a worker whose images are old leaves nothing behind here (checked again
+        // before each attempt below).
+        if let (None, Some(w)) = (&settled, exec.worker()) {
+            self.images_ready(w, ctx).await?;
+        }
         let mcp_tools = self.mcp_prepare(&agent, &job_id, &mut input).await?;
         // This machine's copy of input.json and the transcript (the app reads them here).
         runner::job_dir(&self.root, &job_id, &input)?;
@@ -874,7 +881,7 @@ impl App {
                     // Never a job in an old image: checked before the op is recorded (a
                     // verdict from this step's probe is reused).
                     if let Some(w) = exec.worker() {
-                        self.images_ready(w).await?;
+                        self.images_ready(w, ctx).await?;
                     }
                     // A run not placed yet (the refiner on the profile default) has only its op
                     // to name its worker: the op is saved under the settings lock, on the worker
@@ -1714,14 +1721,22 @@ impl App {
         }
         check_run_key(key, &w)?;
         self.remote(&w)?.probe(PROBE_LIMIT).await.map_err(|e| probe_failed(&w, e))?;
-        self.images_ready(&w).await
+        // An op the run has there started in the images it had then: it is settled, whatever
+        // they are now. Each new job checks them itself (`agent_job`).
+        if ctx.remote_op.is_some() {
+            return Ok(());
+        }
+        self.images_ready(&w, ctx).await
     }
 
-    /// Worker `w` has the images this laptop's setup builds (`worker::stale`). One out of date
-    /// is a "fix it, then it goes on" wait (`HostUnavailable`): `dat worker setup` rebuilds it
-    /// while the run waits, and the next probe finds it.
-    async fn images_ready(&self, w: &str) -> Result<()> {
-        match self.remote(w)?.images_ready(IMAGES_LIMIT).await {
+    /// Worker `w` has the images the run needs (its agents', dat/proxy, and a stack repo's
+    /// box images: `worker::stale::needed`) as this laptop's setup builds them. One out of
+    /// date, or images that couldn't be judged, is a "fix it, then it goes on" wait
+    /// (`HostUnavailable`): `dat worker setup` rebuilds them while the run waits, and the next
+    /// probe finds it.
+    async fn images_ready(&self, w: &str, ctx: &Ctx) -> Result<()> {
+        let needed = crate::worker::stale::needed(&self.root, &self.profile, ctx.repo.as_deref());
+        match self.remote(w)?.images_ready(IMAGES_LIMIT, &needed).await {
             Ok(None) => Ok(()),
             Ok(Some(why)) => Err(crate::host::HostUnavailable { host: w.into(), why }.into()),
             Err(e) => Err(probe_failed(w, e)),
@@ -3075,6 +3090,9 @@ mod tests {
         crate::worker::stale::save(tmp.path(), "lab", &["dat/agent-base".into()]);
         assert_eq!(hosts_json(tmp.path(), &p, None)["hosts"][2], json!({"name": "lab", "drain": false, "reviews": true,
             "unavailable": "images out of date on lab (dat/agent-base) — run `dat worker setup lab`"}));
+        // Only images a run there needs count: calc has no `stack:`, so no dat/egress.
+        crate::worker::stale::save(tmp.path(), "lab", &["dat/egress".into()]);
+        assert!(hosts_json(tmp.path(), &p, Some("calc"))["hosts"][2].get("unavailable").is_none());
         crate::worker::stale::save(tmp.path(), "lab", &[]);
         assert!(hosts_json(tmp.path(), &p, None)["hosts"][2].get("unavailable").is_none(), "rebuilt");
     }
@@ -4582,6 +4600,17 @@ mod tests {
             crate::worker::daemon::socket_path(self.worker.path())
         }
 
+        /// The worker's daemon again, now reporting the images of a `labelled_docker` in `bin`.
+        async fn reporting_images(&mut self, bin: &std::path::Path) {
+            if let Some(d) = self.daemon.take() {
+                d.kill();
+            }
+            let docker = crate::worker::testing::labelled_docker(bin);
+            let local = LocalExecutor { root: self.worker.path().to_path_buf(), boxes: Default::default(), owned_only: true };
+            self.daemon = Some(crate::worker::daemon::spawn_reporting(self.worker.path(), "w",
+                Arc::new(crate::worker::testing::ScriptedExecutor(local)), self.dat.clone(), &docker).await.unwrap());
+        }
+
         /// A fresh `App` on the laptop root, as a (re)started `dat serve` makes it.
         fn app(&self) -> App {
             self.app_giving_up_after(10_000)
@@ -5192,21 +5221,29 @@ mod tests {
 
     #[tokio::test]
     async fn a_worker_with_old_images_makes_the_run_wait_until_setup_rebuilds_them() {
-        let w = WorkerRun::new().await;
+        let mut w = WorkerRun::new().await;
+        let bin = tempfile::tempdir().unwrap();
+        w.reporting_images(bin.path()).await;
         let app = w.app();
         let ctx = w.started(&app).await; // W-1 on w, with a worktree
         app.save("W-1", IssueState::Detected, IssueState::Chunks, Some(IssueState::Planning), &ctx).unwrap();
-        // This laptop now has image contexts the worker (no Docker here) never built.
+        // This laptop now has image contexts; the worker's dat/agent-base is another build,
+        // and it has no dat/egress, which calc (no `stack:`) doesn't need.
         crate::worker::testing::laptop_with_images(w.laptop.path());
+        let mut labels = crate::worker::stale::expected(w.laptop.path());
+        labels.insert("dat/agent-base".into(), "0123456789abcdef".into());
+        labels.remove("dat/egress");
+        crate::worker::testing::set_labels(bin.path(), &labels);
         tokio::time::sleep(crate::worker::remote::IMAGES_FRESH).await;
         app.step("W-1").await.unwrap();
         let (state, _, ctx) = app.load("W-1").unwrap();
-        let why = "images out of date on w (dat/box, dat/egress, dat/proxy, dat/agent-base, dat/agent-playwright) — run `dat worker setup w`";
+        let why = "images out of date on w (dat/agent-base) — run `dat worker setup w`";
         assert_eq!(state, IssueState::WaitingHost);
         assert_eq!(ctx.host_wait.as_ref().map(|h| (h.resume_state, h.why.as_str())), Some((IssueState::Chunks, why)));
         assert_eq!(ctx.note.as_deref(), Some(format!("waiting for w: {why}").as_str()));
-        // Setup rebuilt them (here: nothing left to judge); the next probe resumes the run.
-        std::fs::remove_dir_all(w.laptop.path().join("images")).unwrap();
+        // Setup rebuilt dat/agent-base; the next probe resumes the run.
+        labels.insert("dat/agent-base".into(), crate::worker::stale::expected(w.laptop.path())["dat/agent-base"].clone());
+        crate::worker::testing::set_labels(bin.path(), &labels);
         tokio::time::sleep(crate::worker::remote::IMAGES_FRESH).await;
         let mut ctx = app.load("W-1").unwrap().2;
         ctx.host_wait.as_mut().unwrap().next_probe = 0;
@@ -5217,18 +5254,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_op_already_on_the_worker_is_settled_whatever_its_images() {
+        let mut w = WorkerRun::new().await;
+        let bin = tempfile::tempdir().unwrap();
+        w.reporting_images(bin.path()).await;
+        let app = w.app();
+        let mut ctx = w.started(&app).await;
+        crate::worker::testing::laptop_with_images(w.laptop.path());
+        tokio::time::sleep(crate::worker::remote::IMAGES_FRESH).await;
+        let e = app.host_ready("W-1", &mut ctx).await.unwrap_err();
+        assert!(crate::host::wait_cause(&e).is_some_and(|(_, why)| why.starts_with("images out of date on w (")), "{e:#}");
+        ctx.remote_op = Some(RemoteOp { op: "op-1".into(), job: "W-1-lead-x".into(), role: "lead".into(), credential: "c1".into(),
+            outcome: None, input: None, readonly_base: None, worker: Some("w".into()) });
+        app.host_ready("W-1", &mut ctx).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn no_job_starts_on_a_worker_whose_images_are_old() {
         let w = WorkerRun::new().await;
         let app = w.app();
         let mut ctx = w.started(&app).await;
         let jobs = |app: &App| app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM events WHERE kind = 'job_started'", [], |r| r.get::<_, i64>(0))?)).unwrap();
-        let before = jobs(&app);
+        let dirs = || std::fs::read_dir(w.laptop.path().join("data/jobs")).map_or(0, |d| d.count());
+        let (before, dirs_before) = (jobs(&app), dirs());
         crate::worker::testing::laptop_with_images(w.laptop.path());
         tokio::time::sleep(crate::worker::remote::IMAGES_FRESH).await;
-        // Placed already, its step's probe passed long ago: the job itself checks.
+        // Placed already, its step's probe passed long ago: the job itself checks. The test
+        // daemon has no Docker: its images can't be judged, which waits too.
         let e = app.agent_job("W-1", &mut ctx, "lead", json!({}), false).await.unwrap_err();
-        assert!(crate::host::wait_cause(&e).is_some_and(|(h, why)| h == "w" && why.starts_with("images out of date on w (")), "{e:#}");
+        assert!(crate::host::wait_cause(&e).is_some_and(|(h, why)| h == "w" && why.starts_with("couldn't check the images on w")), "{e:#}");
         assert_eq!(jobs(&app), before, "no job started");
+        assert_eq!(dirs(), dirs_before, "no job directory left");
         assert!(ctx.remote_op.is_none(), "no op recorded");
     }
 

@@ -199,6 +199,12 @@ pub async fn spawn(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: 
     serve(root, name, exec, relay_exe, None).await
 }
 
+/// `spawn` whose status reports `docker`'s (a `testing::labelled_docker`) images.
+#[cfg(test)]
+pub async fn spawn_reporting(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: PathBuf, docker: &Path) -> Result<Handle> {
+    serve(root, name, exec, relay_exe, Some(docker.display().to_string())).await
+}
+
 /// `spawn` with a (fake) host docker: stale cleanup, thaws.
 #[cfg(test)]
 async fn spawn_with_docker(root: &Path, exec: Arc<dyn Executor>, docker: &str) -> Result<Handle> {
