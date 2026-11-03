@@ -1,8 +1,13 @@
 //! Wire framing: plaintext parts that fit one Noise message.
+//!
+//! Part kinds (first byte): `0x00` JSON fragment, `0x01` final JSON fragment, `0x02` terminal
+//! bytes (4-byte session id first), `0x03` raw byte stream (1 to `MAX_STREAM` bytes).
 use serde_json::Value;
 
 pub const MAX_NOISE: usize = 65535;
 pub const MAX_PLAIN: usize = MAX_NOISE - 16;
+/// Most raw bytes one `0x03` stream part carries.
+pub const MAX_STREAM: usize = MAX_PLAIN - 1;
 /// Largest JSON value the reassembler accepts (bigger: connection error).
 pub const MAX_JSON: usize = 16 << 20;
 
@@ -10,6 +15,8 @@ pub const MAX_JSON: usize = 16 << 20;
 pub enum Frame {
     Json(Value),
     Term { session: u32, data: Vec<u8> },
+    /// Raw bytes (worker RPC); not used on phone connections.
+    Stream(Vec<u8>),
 }
 
 /// Split a frame into plaintext parts, each at most `MAX_PLAIN` bytes.
@@ -42,10 +49,19 @@ pub fn encode(f: &Frame) -> Vec<Vec<u8>> {
             }
             data.chunks(MAX_PLAIN - 5).map(head).collect()
         }
+        Frame::Stream(b) => b
+            .chunks(MAX_STREAM)
+            .map(|c| {
+                let mut p = Vec::with_capacity(c.len() + 1);
+                p.push(0x03);
+                p.extend_from_slice(c);
+                p
+            })
+            .collect(),
     }
 }
 
-/// Joins JSON fragments back into frames; terminal parts pass straight through.
+/// Joins JSON fragments back into frames; terminal and stream parts pass straight through.
 #[derive(Default)]
 pub struct Reassembler {
     buf: Vec<u8>,
@@ -81,6 +97,8 @@ impl Reassembler {
                     data: rest[4..].to_vec(),
                 }))
             }
+            0x03 if rest.is_empty() => Err("empty stream part".into()),
+            0x03 => Ok(Some(Frame::Stream(rest.to_vec()))),
             k => Err(format!("unknown frame kind {k}")),
         }
     }
@@ -204,6 +222,38 @@ mod tests {
         for n in [MAX_PLAIN - 1, MAX_PLAIN] {
             assert_eq!(roundtrip(of(n)).1, of(n));
         }
+    }
+
+    #[test]
+    fn stream_bytes_split_at_max_stream_and_keep_order() {
+        assert_eq!(MAX_STREAM, 65_518);
+        let data: Vec<u8> = (0..(2 * MAX_STREAM + 7)).map(|i| (i % 251) as u8).collect();
+        let parts = encode(&Frame::Stream(data.clone()));
+        assert_eq!(parts.len(), 3);
+        assert!(parts.iter().all(|p| p[0] == 0x03 && p.len() <= MAX_PLAIN && p.len() > 1));
+        let mut r = Reassembler::default();
+        let mut joined = vec![];
+        for p in &parts {
+            match r.push(p).unwrap() {
+                Some(Frame::Stream(b)) => joined.extend(b),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(joined, data);
+    }
+
+    #[test]
+    fn empty_stream_frames_send_nothing_and_bare_parts_are_refused() {
+        assert!(encode(&Frame::Stream(vec![])).is_empty());
+        assert!(Reassembler::default().push(&[0x03]).is_err());
+    }
+
+    #[test]
+    fn stream_parts_do_not_disturb_a_pending_json_fragment() {
+        let mut r = Reassembler::default();
+        assert_eq!(r.push(&[0x00, b'{']).unwrap(), None);
+        assert_eq!(r.push(&[0x03, 7]).unwrap(), Some(Frame::Stream(vec![7])));
+        assert_eq!(r.push(&[0x01, b'}']).unwrap(), Some(Frame::Json(serde_json::json!({}))));
     }
 
     #[test]

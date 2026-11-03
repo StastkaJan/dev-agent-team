@@ -1303,6 +1303,7 @@ async fn device<F: FrameIo>(ctx: &Ctx, mut s: F, who: Option<(Vec<u8>, Stamp)>) 
                         send(&mut s, &detached(session, why), wt).await?;
                     }
                 }
+                Some(Frame::Stream(_)) => bail!("unexpected stream frame"),
                 None => return Ok(()),
             },
             Some(first) = terms.next_out() => terms.output(&mut s, first, wt).await?,

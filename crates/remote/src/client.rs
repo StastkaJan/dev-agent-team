@@ -396,6 +396,10 @@ async fn run<F: FrameIo>(
                         }
                     }
                 }
+                Ok(Some(Frame::Stream(_))) => {
+                    eprintln!("dat-remote: unexpected stream frame from the host; closing");
+                    break;
+                }
                 Ok(None) | Err(_) => break,
             },
             m = rx.recv() => match m {
@@ -539,6 +543,18 @@ mod tests {
         assert_eq!(ended.expect("the stream ends on detach"), None);
         answer(&mut host, id, Value::Null).await;
         detaching.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stream_frame_from_the_host_ends_the_connection() {
+        let (a, b) = pipe();
+        let cl = Client::start(Plain::new(a), ClientOptions::default());
+        let mut host = Plain::new(b);
+        host.send(&Frame::Stream(vec![1])).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), cl.closed())
+            .await
+            .expect("the client ends the connection");
+        assert!(cl.is_closed());
     }
 
     #[tokio::test]

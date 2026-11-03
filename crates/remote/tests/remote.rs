@@ -842,6 +842,31 @@ async fn an_unknown_message_is_skipped_not_fatal() {
     logged(&t, "skipped a message from", Duration::from_secs(2)).await;
 }
 
+#[tokio::test]
+async fn a_stream_frame_ends_only_that_phone_connection() {
+    let t = TestHost::new();
+    let (addr, key) = start(&t).await;
+    let (a, b) = (Keypair::generate(), Keypair::generate());
+    pair(&code(&t, &addr, &key), &a, "pixel").await.unwrap();
+    pair(&code(&t, &addr, &key), &b, "tablet").await.unwrap();
+    let mut sa = raw(&addr, &a, &key).await;
+    let mut sb = raw(&addr, &b, &key).await;
+    sa.send(&Frame::Stream(vec![1])).await.unwrap();
+    let next = tokio::time::timeout(Duration::from_secs(5), sa.recv())
+        .await
+        .expect("the host must end the connection, not hang");
+    assert!(matches!(next, Ok(None) | Err(_)), "{next:?}");
+    logged(&t, "unexpected stream frame", Duration::from_secs(2)).await;
+    sb.send(&Frame::Json(json!({"id": 1, "call": "inbox", "args": {}})))
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(5), sb.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply, Some(Frame::Json(json!({"id": 1, "ok": []}))));
+}
+
 fn local_host(t: &TestHost) -> Arc<dat_api::Host> {
     t.fake_dat(r#"echo '{"coding":true,"reviews":true}'"#);
     Arc::new(dat_api::Host::with_bin(
