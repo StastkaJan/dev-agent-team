@@ -262,8 +262,8 @@ enum WorkerCmd {
     /// Pipe stdio to the daemon socket, starting the daemon if needed (on the worker).
     Rpc,
     /// git ext:: transport helper: pipes git's protocol into a dat tunnel socket. `relay` is
-    /// its old name, kept for one release: ext:: URLs built by a running daemon name it
-    /// (spec §10.4).
+    /// its old name: ext:: URLs built by a running daemon name it. Remove it after the release
+    /// that ships worker relay R1/R2 (spec §10.4).
     #[command(name = "git-pipe", alias = "relay", hide = true)]
     GitPipe {
         #[arg(long)]

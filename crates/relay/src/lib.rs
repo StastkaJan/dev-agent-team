@@ -11,8 +11,8 @@
 //! - `GET /v1/room/<id>` (old: `/v1/host/<id>`, same header): the owner's data socket for that
 //!   dialer. Binary messages are forwarded both ways untouched.
 //!
-//! With an allow-list (`Limits::allow`) only the listed rooms may register (else 4403), and
-//! dialers for other rooms get 4404. Reloading the list (`AllowList::set`) closes every socket of
+//! With an allow-list (`Limits::allow`) only the listed rooms may register (else 4403; an owner
+//! data socket for an unlisted room gets 4403 too), and dialers for other rooms get 4404. Reloading the list (`AllowList::set`) closes every socket of
 //! a room it no longer lists at once: the owner's sockets with 4403, its dialers with 4404.
 //!
 //! Every client is untrusted: memory per connection is bounded by the message cap, every wait
@@ -225,7 +225,8 @@ impl State {
     /// Resolves once an allow-list reload drops `room`; never without an allow-list.
     /// It checks before it waits, and that order matters: a socket that starts after the
     /// reload (a handoff that landed just before it) is stopped on its first poll.
-    /// A quick drop-and-restore between two polls drops nothing.
+    /// Each socket decides on its own poll, so a quick drop-and-restore may drop some of the
+    /// room's sockets and not others.
     async fn disallowed(&self, room: &str) {
         let Some(list) = &self.limits.allow else {
             return std::future::pending().await;
@@ -699,6 +700,26 @@ async fn phone(state: Arc<State>, ws: Ws, room: String, guard: IpGuard) {
             r.pending.remove(&id);
         }
     }
+    // Any way out but a handoff: our pending entry is gone (above), so no new handoff can
+    // come; one the data handler sent before that is still in the channel and gets its own
+    // close code, so its owner is not left hanging. Each owner close runs together with the
+    // dialer's: each waits for its peer, and the owner mustn't delay the dialer.
+    let buffered = if matches!(waited, Waited::Host(_) | Waited::HostGone) {
+        None
+    } else {
+        rx.close();
+        take_buffered(&mut rx)
+    };
+    let dropped = matches!(waited, Waited::Dropped);
+    let owner = async move {
+        if let Some(h) = buffered {
+            if dropped {
+                close(h.ws, CLOSE_FORBIDDEN, "room not allowed").await
+            } else {
+                close(h.ws, CLOSE_OFFLINE, "phone gone").await
+            }
+        }
+    };
     match waited {
         Waited::Host(host) => {
             log(&room, "spliced");
@@ -708,31 +729,32 @@ async fn phone(state: Arc<State>, ws: Ws, room: String, guard: IpGuard) {
             log(&room, &format!("pair closed: {how}"));
         }
         Waited::HostGone => close(ws, CLOSE_OFFLINE, "host offline").await,
-        Waited::PhoneGone => log(&room, "phone left while waiting"),
+        Waited::PhoneGone => {
+            log(&room, "phone left while waiting");
+            owner.await;
+        }
         Waited::PhoneClosed => {
             log(&room, "phone left while waiting");
             // Reading on sends the close reply tungstenite queued, then ends.
-            let _ = tokio::time::timeout(CLOSE_TIMEOUT_EACH, async {
-                while let Some(Ok(_)) = ws.next().await {}
-            })
-            .await;
+            tokio::join!(
+                async {
+                    let _ = tokio::time::timeout(CLOSE_TIMEOUT_EACH, async {
+                        while let Some(Ok(_)) = ws.next().await {}
+                    })
+                    .await;
+                },
+                owner
+            );
         }
         Waited::Timeout => {
             log(&room, "splice timeout");
-            close(ws, CLOSE_TIMEOUT, "splice timeout").await;
+            tokio::join!(close(ws, CLOSE_TIMEOUT, "splice timeout"), owner);
         }
-        Waited::Refuse(code, why) => close(ws, code, why).await,
+        Waited::Refuse(code, why) => {
+            tokio::join!(close(ws, code, why), owner);
+        }
         Waited::Dropped => {
-            // Our pending entry is gone (above), so no new handoff can come; one sent before
-            // that is still in the channel and gets its close code too.
-            rx.close();
-            let buffered = take_buffered(&mut rx);
-            // Together: each close waits for its peer, and the owner mustn't delay the dialer.
-            tokio::join!(close(ws, CLOSE_OFFLINE, "host offline"), async {
-                if let Some(h) = buffered {
-                    close(h.ws, CLOSE_FORBIDDEN, "room not allowed").await
-                }
-            });
+            tokio::join!(close(ws, CLOSE_OFFLINE, "host offline"), owner);
         }
     }
 }

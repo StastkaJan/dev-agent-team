@@ -792,7 +792,12 @@ async fn a_late_data_socket_of_a_dropped_room_is_refused_4403() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reload_that_races_a_handoff_closes_both_legs_with_codes() {
     for n in 1..=20u8 {
-        let (addr, allow) = start_allowing(&[room(n)], Limits::default().max_rooms).await;
+        let allow = dat_relay::AllowList::new([room(n)]);
+        let (addr, relay) = start(Limits {
+            allow: Some(allow.clone()),
+            ..limits()
+        })
+        .await;
         let mut ctl = owner(addr, n).await;
         let mut dialer = dial(addr, &format!("/v1/dial/{}", room(n))).await;
         let id = incoming(&mut ctl).await;
@@ -811,6 +816,8 @@ async fn a_reload_that_races_a_handoff_closes_both_legs_with_codes() {
             closed_in(&mut data, CLOSE_WAIT)
         );
         assert_eq!((p, d), (Some(4404), Some(4403)), "run {n}");
+        relay.abort();
+        let _ = relay.await;
     }
 }
 
