@@ -712,13 +712,16 @@ Commit `refactor(remote): move the relay room owner loop into a reusable room mo
        - Make the handoff and the reload ready together: send the data socket's upgrade, and call `set([])` without awaiting in between.
        - Use a fresh relay and a fresh room for each of 20 runs.
        - Each run ends with the dialer closed 4404 and the data leg closed 4403. No leg may end without a close frame: `closed()` returns a code, never `None`.
-       - This test is probabilistic: it shows the paths agree on close codes, but it isn't guaranteed to hit the buffered-handoff state. The unit test in Step 3 (`buffered_handoff_is_taken_after_close`) covers that state deterministically.
+       - This test is probabilistic: it shows that all paths agree on close codes, but it isn't guaranteed to hit the buffered-handoff state. Step 3's unit test only pins tokio's oneshot behaviour, which the cleanup relies on. The buffered-handoff cleanup itself (close the recovered owner leg with 4403) has **no deterministic test**. That is a known gap, accepted for R0, and code review covers it.
     5. **`a_dropped_handoff_does_not_hold_the_dialer`.**
        - The owner's data leg is announced and handed off, and the owner then never reads or answers a close frame. Make it a raw TCP client that completes the upgrade, then stops reading.
        - Call `set([])`. The dialer receives 4404 within 1 s. Its close must not wait for the owner's close handshake, which is bounded at 2 s per side.
        - If the handoff landed in the splice instead of the wait loop, the `splice` stop arm must give the same result, because `finish` joins both legs.
 
-    **Not tested, by design:** a control write blocked by an owner that stopped reading. An owner that stops reading also stops answering pings, so the idle reaper closes it. A test also can't fill the socket buffers through the relay's caps: 8 pending per room, a control queue of 16, and about 40-byte announcements. The interruptible sends in Step 3 stay as defence in depth.
+    **Known gap, waived for R0:** no test covers a control write blocked by an owner that stopped reading.
+    - The state is reachable: dialers can come and go repeatedly, so the announcements add up. The idle check runs in the same loop as the awaited send, so it can't interrupt it, and the send then waits out `WRITE_TIMEOUT` (10 s).
+    - The interruptible sends in Step 3 are what makes revocation prompt in that state; they are required, not optional.
+    - A reliable test would need a controllable sink in place of a real socket, which the relay's `Ws` type doesn't allow without a refactor. Leave a comment at the wrapped sends that names this gap.
 - [ ] **Step 2: Run the tests and check they fail**
 
 Run: `cargo test -p dat-relay`
