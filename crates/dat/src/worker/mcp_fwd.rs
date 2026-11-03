@@ -1,0 +1,346 @@
+//! A LAN worker's side of live MCP calls (run host spec §6.2). An agent posts to the forwarder
+//! container, which hands each request, as one line, to this daemon over `data/worker/mcp/fwd.sock`.
+//! The daemon resolves the bearer key to exactly one route and sends `McpCall` on that route's
+//! laptop connection only.
+//!
+//! - **A route** belongs to an agent op. It is added before the job's container starts and
+//!   removed when the job ends.
+//! - **Its connection** is the session that started the op, or the last one of the same laptop
+//!   that followed it.
+//! - **Without one**, calls fail at once ("not made"). A connection lost after the call left
+//!   gives "outcome unknown". Nothing is resent. Nothing is kept beyond a large body's blob:
+//!   a body over 1 MiB is stored as a blob in `data/worker/blobs`, taken once by the laptop, and
+//!   an unmatched reply's blob is deleted at once. Any other leftover goes with the hourly sweep.
+
+use super::daemon::{Daemon, Session};
+use super::proto::{self, BlobRef, McpCall, McpReply, Msg};
+use anyhow::{ensure, Result};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use dat_core::mcp::{self as m, FwdReply, FwdRequest};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot, Semaphore};
+use tokio::task::AbortHandle;
+
+/// Requests in flight per job (spec §6.2); the laptop holds the same limit per op.
+pub const IN_FLIGHT: usize = 4;
+/// The longest wait for the laptop's answer: above its own deadline (a server's
+/// `timeout_secs` < 60, plus 30 s).
+pub const REPLY_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 10 } else { 95 });
+/// A forwarder connection must send its request within this long.
+const REQUEST_WAIT: Duration = Duration::from_secs(10);
+
+pub fn dir(root: &Path) -> PathBuf {
+    root.join("data/worker/mcp")
+}
+
+pub fn socket_path(root: &Path) -> PathBuf {
+    dir(root).join(m::FWD_SOCKET)
+}
+
+struct Route {
+    op: String,
+    client: String,
+    servers: Vec<String>,
+    /// (session id, its queue): `None` while its laptop is away.
+    session: Mutex<Option<(u64, mpsc::Sender<Msg>)>>,
+    slots: Arc<Semaphore>,
+}
+
+struct Pending {
+    session: u64,
+    tx: oneshot::Sender<McpReply>,
+}
+
+#[derive(Default)]
+pub struct Routes {
+    by_key: Mutex<HashMap<String, Arc<Route>>>,
+    /// Request id → the waiting call. A session's end drops its entries: their calls hear at once.
+    pending: Mutex<HashMap<String, Pending>>,
+}
+
+/// Removes its route when the job ends, however it ends.
+pub struct RouteGuard<'a> {
+    routes: &'a Routes,
+    key: String,
+}
+
+impl Drop for RouteGuard<'_> {
+    fn drop(&mut self) {
+        self.routes.by_key.lock().unwrap().remove(&self.key);
+    }
+}
+
+fn reply(request: &[u8], code: i64, text: &str) -> FwdReply {
+    FwdReply { status: 200, headers: vec![("content-type".into(), "application/json".into())], body: B64.encode(m::rpc_error(request, code, text)) }
+}
+
+impl Routes {
+    pub fn add<'a>(&'a self, key: &str, op: &str, job: &str, servers: &[String], owner: &Session) -> Result<RouteGuard<'a>> {
+        let mut by_key = self.by_key.lock().unwrap();
+        ensure!(!by_key.contains_key(key), "job {job}: its MCP key is routed already");
+        by_key.insert(key.into(), Arc::new(Route { op: op.into(), client: owner.client.clone(), servers: servers.to_vec(),
+            session: Mutex::new(Some((owner.id, owner.tx.clone()))), slots: Arc::new(Semaphore::new(IN_FLIGHT)) }));
+        Ok(RouteGuard { routes: self, key: key.into() })
+    }
+
+    pub fn live(&self) -> bool {
+        !self.by_key.lock().unwrap().is_empty()
+    }
+
+    /// `s` follows op `op`: its routes answer over `s` from now on, if `s` is their own laptop.
+    pub fn rebind(&self, op: &str, s: &Session) {
+        for r in self.by_key.lock().unwrap().values().filter(|r| r.op == op && r.client == s.client) {
+            *r.session.lock().unwrap() = Some((s.id, s.tx.clone()));
+        }
+    }
+
+    pub fn session_ended(&self, sid: u64) {
+        for r in self.by_key.lock().unwrap().values() {
+            let mut s = r.session.lock().unwrap();
+            if s.as_ref().is_some_and(|(id, _)| *id == sid) {
+                *s = None;
+            }
+        }
+        self.pending.lock().unwrap().retain(|_, p| p.session != sid);
+    }
+
+    /// The laptop's answer to request `r.req`: taken only from the session it went to. An
+    /// answer that matches no waiting call gives back its blob, if it names one.
+    pub fn reply(&self, sid: u64, r: McpReply) -> Option<BlobRef> {
+        let mut pending = self.pending.lock().unwrap();
+        match pending.get(&r.req) {
+            Some(p) if p.session == sid => {
+                let p = pending.remove(&r.req).expect("just seen");
+                let _ = p.tx.send(r);
+                None
+            }
+            _ => {
+                eprintln!("worker daemon: an MCP reply for request {} from session {sid} matches no call of it", r.req);
+                r.blob
+            }
+        }
+    }
+
+    pub async fn handle(&self, root: &Path, req: FwdRequest) -> FwdReply {
+        let Ok(body) = B64.decode(&req.body) else { return reply(b"", m::REFUSED, "dat: a malformed MCP request") };
+        let refuse = |text: &str| reply(&body, m::REFUSED, text);
+        let Some(key) = m::bearer(&req.headers) else { return refuse("dat: no MCP key") };
+        let Some(route) = self.by_key.lock().unwrap().get(key).cloned() else {
+            return refuse("dat: this MCP key is not valid on this worker (its job has ended)");
+        };
+        if !route.servers.contains(&req.server) {
+            return refuse("dat: this job has no MCP server of that name");
+        }
+        let Ok(_slot) = route.slots.clone().try_acquire_owned() else {
+            return refuse("dat: at most 4 MCP calls at once per job; wait for one to finish");
+        };
+        let Some((sid, tx)) = route.session.lock().unwrap().clone() else { return reply(&body, m::NOT_MADE, m::NOT_MADE_TEXT) };
+        let Ok(id) = crate::runner::random_key() else { return reply(&body, m::NOT_MADE, m::NOT_MADE_TEXT) };
+        let (text, blob) = if body.len() > proto::BLOB_INLINE_MAX {
+            let r = BlobRef::of(&id, &body);
+            let (root, owner, bytes) = (root.to_path_buf(), route.client.clone(), body.clone());
+            match tokio::task::spawn_blocking(move || super::blobs::store(&root, &r, &owner, &bytes).map(|()| r)).await {
+                Ok(Ok(r)) => (String::new(), Some(r)),
+                _ => return reply(&body, m::NOT_MADE, "dat: the worker couldn't store this MCP request; it was not made"),
+            }
+        } else {
+            (req.body.clone(), None)
+        };
+        let (rtx, rrx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(id.clone(), Pending { session: sid, tx: rtx });
+        let call = McpCall { req: id.clone(), op: route.op.clone(), server: req.server, headers: req.headers, body: text, blob };
+        // A full queue that stays full: the call never left.
+        if !matches!(tokio::time::timeout(Duration::from_secs(5), tx.send(Msg::McpCall(call))).await, Ok(Ok(()))) {
+            self.pending.lock().unwrap().remove(&id);
+            return reply(&body, m::NOT_MADE, m::NOT_MADE_TEXT);
+        }
+        let got = tokio::time::timeout(REPLY_DEADLINE, rrx).await;
+        self.pending.lock().unwrap().remove(&id);
+        let Ok(Ok(r)) = got else { return reply(&body, m::OUTCOME_UNKNOWN, m::OUTCOME_UNKNOWN_TEXT) };
+        let answer = match &r.blob {
+            None => Some(r.body.clone()),
+            Some(b) => {
+                let (root, b, owner) = (root.to_path_buf(), b.clone(), route.client.clone());
+                tokio::task::spawn_blocking(move || super::blobs::take(&root, &b, &owner)).await.ok()
+                    .and_then(Result::ok).filter(|x| x.len() <= m::FWD_BODY_MAX).map(|x| B64.encode(x))
+            }
+        };
+        match answer {
+            Some(body) => FwdReply { status: r.status, headers: r.headers.into_iter().filter(|(n, _)| m::fwd_reply_header(n)).collect(), body },
+            None => reply(&body, m::OUTCOME_UNKNOWN, m::OUTCOME_UNKNOWN_TEXT),
+        }
+    }
+}
+
+/// Serves `data/worker/mcp/fwd.sock` (dir 0700, socket 0600): one request per connection,
+/// each in its own task.
+pub fn listen(daemon: Arc<Daemon>) -> Result<AbortHandle> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let d = dir(&daemon.root);
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&d)?;
+    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700))?;
+    let sock = socket_path(&daemon.root);
+    let _ = std::fs::remove_file(&sock);
+    let l = tokio::net::UnixListener::bind(&sock)?;
+    std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))?;
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = l.accept().await else {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            };
+            let d = daemon.clone();
+            tokio::spawn(async move { serve_one(&d, stream).await });
+        }
+    });
+    Ok(task.abort_handle())
+}
+
+async fn serve_one(d: &Daemon, stream: tokio::net::UnixStream) {
+    use tokio::io::AsyncWriteExt;
+    let (r, mut w) = stream.into_split();
+    let mut r = tokio::io::BufReader::new(r);
+    let line = match tokio::time::timeout(REQUEST_WAIT, proto::read_line_capped(&mut r, m::FWD_LINE_MAX)).await {
+        Ok(Ok(proto::Line::Text(l))) => l,
+        _ => return,
+    };
+    let answer = match serde_json::from_str::<FwdRequest>(&line) {
+        Ok(req) if m::valid_key(&req.server) && req.headers.len() <= 64 => d.mcp.handle(&d.root, req).await,
+        _ => reply(b"", m::REFUSED, "dat: a malformed MCP request"),
+    };
+    let mut out = serde_json::to_string(&answer).expect("serializes");
+    out.push('\n');
+    let _ = w.write_all(out.as_bytes()).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::worker::daemon::Session;
+    use dat_core::mcp::{FwdRequest, NOT_MADE, OUTCOME_UNKNOWN, REFUSED};
+    use serde_json::{json, Value};
+
+    fn req(key: &str, server: &str, id: u64) -> FwdRequest {
+        FwdRequest { server: server.into(), headers: vec![("authorization".into(), format!("Bearer {key}"))],
+            body: B64.encode(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call"}).to_string()) }
+    }
+
+    fn rpc_code(r: &FwdReply) -> Value {
+        serde_json::from_slice::<Value>(&B64.decode(&r.body).unwrap()).unwrap()["error"]["code"].clone()
+    }
+
+    fn session(id: u64, client: &str) -> (Session, mpsc::Receiver<Msg>) {
+        let (tx, rx) = mpsc::channel(16);
+        (Session::for_test(id, client, tx), rx)
+    }
+
+    #[tokio::test]
+    async fn a_call_goes_to_its_routes_laptop_and_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = Arc::new(Routes::default());
+        let (s, mut rx) = session(1, "laptop-a");
+        let _g = routes.add("k1", "op1", "job1", &["loki".into()], &s).unwrap();
+        assert!(routes.add("k1", "op2", "job2", &["loki".into()], &s).is_err(), "one route per key");
+        let (r, root) = (routes.clone(), tmp.path().to_path_buf());
+        let call = tokio::spawn(async move { r.handle(&root, req("k1", "loki", 4)).await });
+        let Some(Msg::McpCall(c)) = rx.recv().await else { panic!("no call") };
+        assert_eq!((c.op.as_str(), c.server.as_str()), ("op1", "loki"));
+        assert_eq!(dat_core::mcp::bearer(&c.headers), Some("k1"));
+        // Another session's answer is no answer.
+        routes.reply(2, McpReply::rpc(&c.req, b"{}", REFUSED, "forged"));
+        routes.reply(1, McpReply { req: c.req.clone(), status: 200, headers: vec![("content-type".into(), "application/json".into())],
+            body: B64.encode(br#"{"jsonrpc":"2.0","id":4,"result":{}}"#), blob: None });
+        let got = call.await.unwrap();
+        assert_eq!(got.status, 200);
+        assert_eq!(B64.decode(&got.body).unwrap(), br#"{"jsonrpc":"2.0","id":4,"result":{}}"#);
+    }
+
+    #[test]
+    fn a_reply_that_matches_no_call_hands_back_its_blob() {
+        let routes = Routes::default();
+        let r = BlobRef::of("b1", b"late");
+        let back = routes.reply(1, McpReply { req: "nobody".into(), status: 200, headers: vec![], body: String::new(), blob: Some(r) });
+        assert_eq!(back.map(|b| b.id), Some("b1".to_string()));
+    }
+
+    #[tokio::test]
+    async fn unknown_keys_other_servers_and_a_fifth_call_are_refused_here() {
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = Arc::new(Routes::default());
+        let (s, mut rx) = session(1, "a");
+        let _g = routes.add("k1", "op1", "job1", &["loki".into()], &s).unwrap();
+        assert_eq!(rpc_code(&routes.handle(tmp.path(), req("nope", "loki", 1)).await), json!(REFUSED));
+        assert_eq!(rpc_code(&routes.handle(tmp.path(), req("k1", "other", 1)).await), json!(REFUSED));
+        let mut calls = vec![];
+        for i in 0..IN_FLIGHT {
+            let (r, root) = (routes.clone(), tmp.path().to_path_buf());
+            calls.push(tokio::spawn(async move { r.handle(&root, req("k1", "loki", i as u64)).await }));
+        }
+        for _ in 0..IN_FLIGHT {
+            assert!(matches!(rx.recv().await, Some(Msg::McpCall(_))));
+        }
+        let fifth = routes.handle(tmp.path(), req("k1", "loki", 9)).await;
+        assert_eq!(rpc_code(&fifth), json!(REFUSED));
+        assert!(String::from_utf8(B64.decode(&fifth.body).unwrap()).unwrap().contains("at most 4"));
+        assert!(rx.try_recv().is_err(), "the fifth never reached the laptop");
+        drop(calls);
+    }
+
+    #[tokio::test]
+    async fn a_lost_laptop_means_outcome_unknown_and_its_route_waits_for_its_own_laptop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = Arc::new(Routes::default());
+        let (a, mut rx) = session(1, "a");
+        let _g = routes.add("k1", "op1", "job1", &["loki".into()], &a).unwrap();
+        let (r, root) = (routes.clone(), tmp.path().to_path_buf());
+        let call = tokio::spawn(async move { r.handle(&root, req("k1", "loki", 1)).await });
+        assert!(matches!(rx.recv().await, Some(Msg::McpCall(_))));
+        routes.session_ended(1);
+        assert_eq!(rpc_code(&call.await.unwrap()), json!(OUTCOME_UNKNOWN), "sent, then lost: never resent");
+        assert_eq!(rpc_code(&routes.handle(tmp.path(), req("k1", "loki", 2)).await), json!(NOT_MADE), "fails at once, no wait");
+        let (b, mut rx_b) = session(2, "b");
+        routes.rebind("op1", &b);
+        assert_eq!(rpc_code(&routes.handle(tmp.path(), req("k1", "loki", 3)).await), json!(NOT_MADE), "another laptop's follow takes nothing");
+        assert!(rx_b.try_recv().is_err());
+        let (a2, mut rx_a2) = session(3, "a");
+        routes.rebind("op1", &a2);
+        let (r, root) = (routes.clone(), tmp.path().to_path_buf());
+        tokio::spawn(async move { r.handle(&root, req("k1", "loki", 4)).await });
+        assert!(matches!(rx_a2.recv().await, Some(Msg::McpCall(_))), "its own laptop again, on its new connection");
+    }
+
+    #[tokio::test]
+    async fn a_route_goes_with_its_guard_and_a_silent_laptop_times_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = Routes::default();
+        let (a, _rx) = session(1, "a");
+        let g = routes.add("k1", "op1", "job1", &["loki".into()], &a).unwrap();
+        assert!(routes.live());
+        let started = std::time::Instant::now();
+        assert_eq!(rpc_code(&routes.handle(tmp.path(), req("k1", "loki", 1)).await), json!(OUTCOME_UNKNOWN));
+        assert!(started.elapsed() >= REPLY_DEADLINE);
+        drop(g);
+        assert!(!routes.live());
+        assert_eq!(rpc_code(&routes.handle(tmp.path(), req("k1", "loki", 1)).await), json!(REFUSED));
+    }
+
+    #[tokio::test]
+    async fn a_body_over_one_mib_goes_as_a_blob_its_laptop_may_take() {
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = Arc::new(Routes::default());
+        let (a, mut rx) = session(1, "laptop-a");
+        let _g = routes.add("k1", "op1", "job1", &["loki".into()], &a).unwrap();
+        let mut big = req("k1", "loki", 1);
+        big.body = B64.encode(json!({"jsonrpc": "2.0", "id": 1, "params": {"pad": "x".repeat(3 << 20)}}).to_string());
+        let (r, root) = (routes.clone(), tmp.path().to_path_buf());
+        tokio::spawn(async move { r.handle(&root, big).await });
+        let Some(Msg::McpCall(c)) = rx.recv().await else { panic!() };
+        let blob = c.blob.clone().expect("a blob");
+        assert!(c.body.is_empty());
+        assert!(crate::worker::blobs::take(tmp.path(), &blob, "laptop-b").is_err(), "not another laptop's");
+        assert!(crate::worker::blobs::take(tmp.path(), &blob, "laptop-a").unwrap().len() > 3 << 20);
+    }
+}

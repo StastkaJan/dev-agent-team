@@ -370,6 +370,19 @@ impl Client {
 }
 
 /// Every file below `dir`, for tests that grep what a root holds.
+/// One forwarder request on `sock`, as `dat-mcp forward` makes it.
+pub(crate) async fn fwd_call(sock: &Path, key: &str, server: &str, body: &Value) -> dat_core::mcp::FwdReply {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    let req = dat_core::mcp::FwdRequest { server: server.into(),
+        headers: vec![("authorization".into(), format!("Bearer {key}")), ("content-type".into(), "application/json".into())],
+        body: B64.encode(body.to_string()) };
+    let (r, mut w) = tokio::net::UnixStream::connect(sock).await.unwrap().into_split();
+    w.write_all(format!("{}\n", serde_json::to_string(&req).unwrap()).as_bytes()).await.unwrap();
+    let mut line = String::new();
+    BufReader::new(r).read_line(&mut line).await.unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
 pub(crate) fn files_under(dir: &Path) -> Vec<PathBuf> {
     let mut out = vec![];
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {

@@ -58,6 +58,13 @@ impl Session {
     }
 }
 
+#[cfg(test)]
+impl Session {
+    pub(crate) fn for_test(id: u64, client: &str, tx: mpsc::Sender<Msg>) -> Session {
+        Session { id, client: client.into(), tx, follows: Arc::new(Semaphore::new(MAX_FOLLOWS)), status: Arc::new(Semaphore::new(1)) }
+    }
+}
+
 /// An op running in this process: followers wait on `notify` (the next seq, or `u64::MAX` once
 /// it ended).
 struct Live {
@@ -167,6 +174,10 @@ pub struct Daemon {
     /// The `docker` this daemon cleans up and thaws this root's boxes with. `None` in
     /// in-process tests: they must not touch the host's real containers.
     host_docker: Option<String>,
+    /// Live MCP calls' routes (`mcp_fwd`): bearer key → its job's laptop connection.
+    pub(crate) mcp: super::mcp_fwd::Routes,
+    /// The forwarder socket's accept task.
+    mcp_listener: Mutex<Option<AbortHandle>>,
 }
 
 pub struct Handle {
@@ -183,6 +194,9 @@ impl Handle {
     /// nothing written. A daemon spawned on the same root afterwards fails those ops.
     pub fn kill(self) {
         self.accept.abort();
+        if let Some(l) = self.daemon.mcp_listener.lock().unwrap().take() {
+            l.abort();
+        }
         for (_, tasks) in self.daemon.sessions.lock().unwrap().drain() {
             tasks.iter().for_each(AbortHandle::abort);
         }
@@ -251,7 +265,9 @@ async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: Path
         files_slots: Arc::new(Semaphore::new(FILES_AT_ONCE)),
         blob_slots: Arc::new(Semaphore::new(BLOBS_AT_ONCE)),
         status_slots: Arc::new(Semaphore::new(STATUS_AT_ONCE)), status_pending: AtomicUsize::new(0),
+        mcp: Default::default(), mcp_listener: Mutex::new(None),
     });
+    *daemon.mcp_listener.lock().unwrap() = Some(super::mcp_fwd::listen(daemon.clone())?);
     let d = daemon.clone();
     let accept = tokio::spawn(async move {
         loop {
@@ -553,6 +569,8 @@ impl Daemon {
         // Tunnels never outlive their connection: both gits fail, the laptop starts a new op.
         self.relays.lock().unwrap().retain(|_, (_, s)| *s != id);
         self.tunnels.lock().unwrap().retain(|_, t| t.owner != Some(id) && t.op_session != id);
+        // Its MCP calls in flight hear "outcome unknown"; its routes wait for their laptop.
+        self.mcp.session_ended(id);
     }
 
     async fn session(self: Arc<Self>, sid: u64, stream: UnixStream) -> Result<()> {
@@ -641,20 +659,33 @@ impl Daemon {
                 let reply = self.start(me, id, op, args);
                 me.send(reply).await;
             }
-            Msg::Follow { id, from_seq } => match me.follows.clone().try_acquire_owned() {
-                Ok(permit) => {
-                    let (this, tx) = (self.clone(), me.tx.clone());
-                    tokio::spawn(async move {
-                        this.follow(id, from_seq, tx).await;
-                        drop(permit);
+            Msg::Follow { id, from_seq } => {
+                // A laptop that reconnected follows its op again: its MCP calls go here now.
+                self.mcp.rebind(&id, me);
+                match me.follows.clone().try_acquire_owned() {
+                    Ok(permit) => {
+                        let (this, tx) = (self.clone(), me.tx.clone());
+                        tokio::spawn(async move {
+                            this.follow(id, from_seq, tx).await;
+                            drop(permit);
+                        });
+                    }
+                    // Tagged with the id, so the caller waiting on it hears; the op itself runs on.
+                    Err(_) => {
+                        let err = format!("follow refused: this connection already runs {MAX_FOLLOWS} follows");
+                        me.send(Msg::Result { id, ok: None, err: Some(err) }).await
+                    }
+                }
+            }
+            Msg::McpReply(r) => {
+                // A late reply's blob would sit until the hourly sweep: delete it now (owner = this laptop).
+                if let Some(b) = self.mcp.reply(me.id, r) {
+                    let (root, client) = (self.root.clone(), me.client.clone());
+                    tokio::task::spawn_blocking(move || {
+                        let _ = super::blobs::take(&root, &b, &client);
                     });
                 }
-                // Tagged with the id, so the caller waiting on it hears; the op itself runs on.
-                Err(_) => {
-                    let err = format!("follow refused: this connection already runs {MAX_FOLLOWS} follows");
-                    me.send(Msg::Result { id, ok: None, err: Some(err) }).await
-                }
-            },
+            }
             Msg::Cancel { id } => {
                 if let Err(e) = self.cancel(&id) {
                     me.send(Msg::Error(format!("cancel {id}: {e:#}"))).await;
@@ -1546,6 +1577,19 @@ mod tests {
 
     fn start(id: &str, op: &str, args: Value) -> Msg {
         Msg::Start { id: id.into(), op: op.into(), args }
+    }
+
+    #[tokio::test]
+    async fn the_forwarder_socket_refuses_an_unknown_key_without_a_laptop() {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine};
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let sock = crate::worker::mcp_fwd::socket_path(tmp.path());
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777, 0o600);
+        let r = crate::worker::testing::fwd_call(&sock, "nokey", "loki", &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).await;
+        let v: Value = serde_json::from_slice(&B64.decode(&r.body).unwrap()).unwrap();
+        assert_eq!((v["id"].clone(), v["error"]["code"].clone()), (json!(2), json!(dat_core::mcp::REFUSED)));
     }
 
     #[tokio::test]
