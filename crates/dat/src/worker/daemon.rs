@@ -740,7 +740,7 @@ impl Daemon {
         let (this, owner, task_id) = (self.clone(), me.clone(), id.clone());
         let task = tokio::spawn(async move {
             let _follower = follower;
-            let run =CatchPanic(Box::pin(this.clone().run_op(task_id.clone(), op, args, owner)));
+            let run = CatchPanic(Box::pin(this.clone().run_op(task_id.clone(), op, args, owner)));
             let result: OpResult = match run.await {
                 Ok(r) => r.map_err(|e| format!("{e:#}")),
                 // Without the payload: it could quote anything, the job's token among it.
