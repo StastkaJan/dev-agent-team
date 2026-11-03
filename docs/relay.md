@@ -26,8 +26,8 @@ dat-relay serve --listen 127.0.0.1:8787 --allow-room <room>
 On a relay for yourself (a personal VPS), always pass the allow-list: `--allow-room <room>`
 for each of your room owners (`dat remote relay show` on the host prints the room and the
 flag). Without one the relay is open: any owner may register a room on it and use your
-bandwidth, and
-it logs `open relay: any host may register a room (use --allow-room)` at start.
+bandwidth, and it logs `open relay: any host may register a room (use --allow-room)` at
+start.
 
 | flag | default | meaning |
 |---|---|---|
@@ -90,9 +90,10 @@ the request header `X-Dat-Relay-Secret`. The relay derives the room as
 `base64url(SHA-256(secret)[..16])` (22 chars). Dialers get only the room and use
 `/v1/phone/<room>` (phones) or `/v1/dial/<room>`. Every dialer you ever paired knows the room,
 so a room id alone can't take over the owner's control socket; it only lets someone queue as a
-dialer, which the per-room limits cap and the Noise handshake rejects. The secret travels in a header, not the path, because reverse proxies log request lines by
-default. Caddy and nginx pass custom request headers through unchanged by default; just don't
-add that header to an access log format.
+dialer, which the per-room limits cap and the Noise handshake rejects. The secret travels in a
+header, not the path, because reverse proxies log request lines by default. Caddy and nginx
+pass custom request headers through unchanged by default; just don't add that header to an
+access log format.
 
 ## systemd
 
@@ -173,4 +174,5 @@ server {
 `--trust-forwarded` needs. Keep `proxy_read_timeout` above the longest quiet stretch you expect.
 The relay pings the owner's control socket and both legs of every pair every `--idle`/3
 seconds (60 s by default), and a phone host and its phone ping each other end to end
-(encrypted, every 30 s), so a live connection is never quiet for long. Setting it to `--idle` or more is safe.
+(encrypted, every 30 s), so a live connection is never quiet for long.
+Setting it to `--idle` or more is safe.
