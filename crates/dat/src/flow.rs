@@ -175,6 +175,33 @@ pub fn state_str(s: IssueState) -> String {
     serde_json::to_value(s).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
 }
 
+/// A transaction holding the write lock from its start. Other connections (event sinks, the
+/// API) write too: a deferred one that reads first fails with a stale snapshot instead of
+/// waiting for them.
+pub(crate) fn write_tx(c: &Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)
+}
+
+/// Writes a run's state, prev_state and ctx (in a `write_tx`). A transition is logged, and the cards it moved
+/// past closed, once: a step saving a state that `finish_review` already wrote adds nothing.
+fn write_state(c: &rusqlite::Connection, key: &str, from: IssueState, to: IssueState, prev: Option<IssueState>, ctx: &Ctx) -> Result<()> {
+    let stored: Option<String> = c.query_row("SELECT state FROM issues WHERE key=?1", [key], |r| r.get(0)).optional()?;
+    c.execute(
+        "UPDATE issues SET state=?2, prev_state=?3, ctx=?4, repo=?5, updated_at=?6 WHERE key=?1",
+        params![key, state_str(to), prev.map(state_str), serde_json::to_string(ctx)?, ctx.repo, db::now()],
+    )?;
+    if from != to && stored.as_deref() != Some(state_str(to).as_str()) {
+        db::event(c, Some(key), None, "state", &json!({"from": from, "to": to, "note": ctx.note}))?;
+        // Questions/approvals the issue moved past are stale; pr_ready lives until DONE.
+        c.execute(
+            "UPDATE inbox SET state='closed' WHERE team_id=?1 AND state='open'
+               AND id IS NOT ?2 AND (kind != 'pr_ready' OR ?3)",
+            params![key, ctx.inbox, to == IssueState::Done],
+        )?;
+    }
+    Ok(())
+}
+
 /// Clears the flag when dropped, also during a panic.
 struct ClearOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
 
@@ -369,19 +396,9 @@ impl App {
 
     fn save(&self, key: &str, from: IssueState, to: IssueState, prev: Option<IssueState>, ctx: &Ctx) -> Result<()> {
         self.db(|c| {
-            c.execute(
-                "UPDATE issues SET state=?2, prev_state=?3, ctx=?4, repo=?5, updated_at=?6 WHERE key=?1",
-                params![key, state_str(to), prev.map(state_str), serde_json::to_string(ctx)?, ctx.repo, db::now()],
-            )?;
-            if from != to {
-                db::event(c, Some(key), None, "state", &json!({"from": from, "to": to, "note": ctx.note}))?;
-                // Questions/approvals the issue moved past are stale; pr_ready lives until DONE.
-                c.execute(
-                    "UPDATE inbox SET state='closed' WHERE team_id=?1 AND state='open'
-                       AND id IS NOT ?2 AND (kind != 'pr_ready' OR ?3)",
-                    params![key, ctx.inbox, to == IssueState::Done],
-                )?;
-            }
+            let tx = write_tx(c)?;
+            write_state(&tx, key, from, to, prev, ctx)?;
+            tx.commit()?;
             Ok(())
         })
     }
@@ -782,18 +799,46 @@ impl App {
 
     // ---------- step ----------
 
-    /// Reviews submitted in the app (inbox rows of kind `review`, already answered).
+    /// Reviews submitted in the app (inbox rows of kind `review`, already answered), closed as
+    /// they're taken: the issue track keeps them in ctx.
     pub(crate) fn take_reviews(&self, key: &str) -> Result<Vec<Value>> {
+        let rows = self.pending_reviews(key)?;
+        self.db(|c| {
+            for (id, _) in &rows {
+                c.execute("UPDATE inbox SET state = 'closed' WHERE id = ?1", [id])?;
+            }
+            Ok(())
+        })?;
+        Ok(rows.into_iter().map(|(_, a)| a).collect())
+    }
+
+    /// Submitted reviews still to act on, oldest first, with their inbox IDs. Left open: the
+    /// review track closes each one with `finish_review` once its outcome is saved.
+    pub(crate) fn pending_reviews(&self, key: &str) -> Result<Vec<(String, Value)>> {
         self.db(|c| {
             let mut s = c.prepare(
                 "SELECT id, answer_json FROM inbox WHERE team_id = ?1 AND kind = 'review' AND state = 'answered' ORDER BY created_at, id",
             )?;
             let rows: Vec<(String, String)> =
                 s.query_map([key], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-            for (id, _) in &rows {
-                c.execute("UPDATE inbox SET state = 'closed' WHERE id = ?1", [id])?;
-            }
-            Ok(rows.into_iter().filter_map(|(_, a)| serde_json::from_str(&a).ok()).collect())
+            Ok(rows.into_iter().filter_map(|(id, a)| Some((id, serde_json::from_str(&a).ok()?))).collect())
+        })
+    }
+
+    /// Closes submission `id` and saves ctx and the state it leads to (`from` → `to`) in one
+    /// transaction: a crash leaves either all (done) or none (posted again, deduped by
+    /// `Review.posted`).
+    pub(crate) fn finish_review(&self, key: &str, ctx: &Ctx, id: &str, from: IssueState, to: IssueState) -> Result<()> {
+        self.db(|c| {
+            let tx = write_tx(c)?;
+            tx.execute("UPDATE inbox SET state = 'closed' WHERE id = ?1", [id])?;
+            let prev = if from == to {
+                tx.query_row("SELECT prev_state FROM issues WHERE key = ?1", [key], |r| r.get::<_, Option<String>>(0))?
+                    .as_deref().map(parse_state).transpose()?
+            } else { Some(from) };
+            write_state(&tx, key, from, to, prev, ctx)?;
+            tx.commit()?;
+            Ok(())
         })
     }
 
@@ -2523,6 +2568,153 @@ mod tests {
         app.db(|c| { c.execute("UPDATE inbox SET state='answered', answer_json='approve' WHERE id=?1", [&id])?; Ok(()) }).unwrap();
         app.step("LR-3").await.unwrap();
         assert_eq!(app.load("LR-3").unwrap().0, IssueState::PrDraft);
+    }
+
+    fn sh_git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git").arg("-C").arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    /// A local-VCS review of `calc` PR 7 waiting in MY_REVIEW. The checkout `src` has `feature`
+    /// at the reviewed head (a.txt: one → two); the PR record points at `feature`.
+    struct ReviewFixture { _tmp: tempfile::TempDir, app: App, key: String, #[allow(dead_code)] src: PathBuf, prs: PathBuf }
+
+    fn review_fixture() -> ReviewFixture {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("calc");
+        std::fs::create_dir_all(&src).unwrap();
+        sh_git(&src, &["init", "-q", "-b", "master"]);
+        std::fs::write(src.join("a.txt"), "one\n").unwrap();
+        sh_git(&src, &["add", "."]);
+        sh_git(&src, &["commit", "-qm", "base"]);
+        let base = sh_git(&src, &["rev-parse", "HEAD"]);
+        sh_git(&src, &["checkout", "-qb", "feature"]);
+        std::fs::write(src.join("a.txt"), "two\n").unwrap();
+        sh_git(&src, &["commit", "-qam", "change"]);
+        let head = sh_git(&src, &["rev-parse", "HEAD"]);
+        profile::test_bundle(tmp.path(), "{}\n", &format!("calc:\n  vcs: local\n  source: {}\n  base: master\n", src.display()));
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        let prs = tmp.path().join("data/local/prs/calc");
+        std::fs::create_dir_all(&prs).unwrap();
+        std::fs::write(prs.join("7.json"), json!({"pr": {"id": 7, "url": "local://calc/pr/7"}, "branch": "feature", "state": "OPEN"}).to_string()).unwrap();
+        let info = crate::vcs::PrInfo { id: 7, state: "OPEN".into(), head: head.clone(), branch: "feature".into(), ..Default::default() };
+        let key = app.db(|c| crate::review::enqueue_review(c, "calc", &info, "test")).unwrap();
+        let (_, _, mut ctx) = app.load(&key).unwrap();
+        let r = ctx.review.as_mut().unwrap();
+        r.head = head;
+        r.merge_base = base;
+        r.findings = vec![json!({"file": "a.txt", "line": 1, "comment": "team says", "anchor": "line", "severity": "nit"})];
+        ctx.worktree = Some(src.clone());
+        app.save(&key, IssueState::Detected, IssueState::MyReview, None, &ctx).unwrap();
+        ReviewFixture { _tmp: tmp, app, key, src, prs }
+    }
+
+    impl ReviewFixture {
+        fn submit(&self, id: &str, answer: Value) {
+            self.app.db(|c| {
+                c.execute("INSERT INTO inbox (id, team_id, kind, state, answer_json, created_at) VALUES (?1, ?2, 'review', 'answered', ?3, 0)",
+                    params![id, self.key, answer.to_string()])?;
+                Ok(())
+            }).unwrap();
+        }
+        fn row_state(&self, kind: &str) -> Vec<String> {
+            self.app.db(|c| {
+                let mut s = c.prepare("SELECT state FROM inbox WHERE team_id=?1 AND kind=?2 ORDER BY created_at, id")?;
+                let rows: Vec<String> = s.query_map(params![self.key, kind], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+                Ok(rows)
+            }).unwrap()
+        }
+        fn posted(&self) -> Vec<Value> {
+            std::fs::read_to_string(self.prs.join("7.review.jsonl")).unwrap_or_default()
+                .lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+        }
+        fn set_state(&self, s: IssueState) {
+            self.app.db(|c| { c.execute("UPDATE issues SET state=?2 WHERE key=?1", params![self.key, state_str(s)])?; Ok(()) }).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_post_keeps_my_review() {
+        let f = review_fixture();
+        f.submit("sub-1", json!({"verdict": "comment", "summary": "", "comments": [{"file": "a.txt", "line": 1, "text": "mine"}]}));
+        // The forge is down: the comment can't be written.
+        std::fs::create_dir(f.prs.join("7.review.jsonl")).unwrap();
+        f.app.step(&f.key).await.unwrap();
+        assert_eq!(f.app.load(&f.key).unwrap().0, IssueState::Escalated);
+        assert_eq!(f.row_state("review"), ["answered"], "the submission outlives the outage");
+
+        std::fs::remove_dir(f.prs.join("7.review.jsonl")).unwrap();
+        f.set_state(IssueState::MyReview);
+        f.app.step(&f.key).await.unwrap();
+        assert_eq!(f.app.load(&f.key).unwrap().0, IssueState::ReviewWatch);
+        assert_eq!(f.row_state("review"), ["closed"]);
+        assert_eq!(f.posted().len(), 1);
+    }
+
+    #[test]
+    fn a_state_save_waits_for_another_connections_write() {
+        let f = review_fixture();
+        let (state, prev, mut ctx) = f.app.load(&f.key).unwrap();
+        // Another writer (an executor's event sink, the API) holds the write lock and commits
+        // while the save is under way: the save must wait for it, not fail on a stale snapshot.
+        let other = db::open(&f._tmp.path().join("data/state.db")).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        db::event(&other, Some(&f.key), None, "job_log", &json!({})).unwrap();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            other.execute_batch("COMMIT").unwrap();
+        });
+        ctx.note = Some("saved".into());
+        f.app.save(&f.key, state, IssueState::ReviewWatch, prev, &ctx).unwrap();
+        writer.join().unwrap();
+        let (state, _, ctx) = f.app.load(&f.key).unwrap();
+        assert_eq!((state, ctx.note.as_deref()), (IssueState::ReviewWatch, Some("saved")));
+    }
+
+    #[tokio::test]
+    async fn a_crash_after_posting_resumes_in_review_watch() {
+        let f = review_fixture();
+        f.submit("sub-1", json!({"verdict": "comment", "summary": "", "comments": [{"file": "a.txt", "line": 1, "text": "mine"}]}));
+        let (_, _, mut ctx) = f.app.load(&f.key).unwrap();
+        // The posting path runs, then the process dies before `step` saves the next state.
+        let next = f.app.my_review(&f.key, &mut ctx).await.unwrap();
+        assert_eq!(next, IssueState::ReviewWatch);
+        let (state, prev, ctx) = f.app.load(&f.key).unwrap();
+        assert_eq!(state, IssueState::ReviewWatch, "the next state commits with the submission");
+        assert_eq!(prev, Some(IssueState::MyReview));
+        assert_eq!(f.row_state("review"), ["closed"]);
+        assert!(ctx.review.unwrap().last_reviewed.is_some());
+        assert_eq!(f.posted().len(), 1);
+        // The stepper's own save afterwards doesn't log the transition twice.
+        f.app.step(&f.key).await.unwrap();
+        let moves: i64 = f.app.db(|c| Ok(c.query_row(
+            "SELECT COUNT(*) FROM events WHERE team_id=?1 AND kind='state' AND json_extract(json, '$.to')='REVIEW_WATCH'",
+            [&f.key], |r| r.get(0))?)).unwrap();
+        assert_eq!(moves, 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_post_from_the_card_keeps_my_review() {
+        let f = review_fixture();
+        let (_, _, mut ctx) = f.app.load(&f.key).unwrap();
+        let card = f.app.inbox_add(&f.key, "pr_review", "drafted", json!({})).unwrap();
+        ctx.inbox = Some(card.clone());
+        f.app.save_ctx(&f.key, &ctx).unwrap();
+        f.app.db(|c| { c.execute("UPDATE inbox SET state='answered', answer_json='post' WHERE id=?1", [&card])?; Ok(()) }).unwrap();
+        std::fs::create_dir(f.prs.join("7.review.jsonl")).unwrap();
+        f.app.step(&f.key).await.unwrap();
+        assert_eq!(f.app.load(&f.key).unwrap().0, IssueState::Escalated);
+        assert_eq!(f.row_state("review"), ["answered"], "`post` became a pending submission");
+
+        std::fs::remove_dir(f.prs.join("7.review.jsonl")).unwrap();
+        f.set_state(IssueState::MyReview);
+        f.app.step(&f.key).await.unwrap();
+        assert_eq!(f.app.load(&f.key).unwrap().0, IssueState::ReviewWatch);
+        assert_eq!(f.row_state("review"), ["closed"]);
+        assert_eq!(f.posted().len(), 1);
     }
 
     #[tokio::test]
