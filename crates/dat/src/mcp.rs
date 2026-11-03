@@ -33,6 +33,32 @@ impl Gateway for Docker {
     }
 }
 
+/// Job start for a role with MCP (flow's `App::mcp_prepare`, `dat run`): validates the role's MCP
+/// references, makes sure the gateway runs and every needed server is healthy (`on_health` gets
+/// each one's state), and runs the prefetch into `input`. Returns the config it loaded with the
+/// tools of the role's live calls: `None` for a role without `mcp:` entries (prefetch only). Such a
+/// role gets no grant, no key and no MCP config, on any machine (run host spec §6.1).
+pub async fn prepare(gw: &dyn Gateway, root: &Path, profile: &str, agent: &Agent, job_id: &str, input: &mut serde_json::Value,
+    on_health: &mut (dyn FnMut(&str, &str) -> Result<()> + Send)) -> Result<Option<(GatewayConfig, BTreeMap<String, Vec<String>>)>> {
+    if agent.mcp.is_empty() && agent.prefetch.is_none() { return Ok(None); }
+    let cfg = load(root, profile)?;
+    let tools = resolve_tools(&cfg, agent)?;
+    let mut need: Vec<&String> = tools.keys().collect();
+    let pre = agent.prefetch.as_ref().map(|p| &cfg.prefetch[p]);
+    need.extend(pre.into_iter().flatten().map(|e| &e.server));
+    need.sort(); need.dedup();
+    let health = gw.ready(root, &cfg, &need).await?;
+    for s in &need {
+        on_health(s, health.get(s.as_str()).map(String::as_str).unwrap_or("unknown"))?;
+    }
+    let bad = unhealthy(&need, &health);
+    if !bad.is_empty() { return Err(crate::flow::McpUnavailable(bad.join(", ")).into()); }
+    if let (Some(set), Some(obj)) = (&agent.prefetch, input.as_object_mut()) {
+        obj.insert("mcp_prefetch".into(), gw.prefetch(root, &cfg, set, job_id, &agent.role).await?);
+    }
+    Ok((!agent.mcp.is_empty()).then_some((cfg, tools)))
+}
+
 /// The profile's merged mcp.yaml. A relative `ca_file` is resolved against the profile
 /// directory: `config/local/<p>/<file>` if it exists, else `profiles/<p>/<file>`; afterwards
 /// every `ca_file` is an absolute path on the host (dat copies it into `data/mcp/etc/`).

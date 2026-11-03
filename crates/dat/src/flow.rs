@@ -1040,36 +1040,19 @@ impl App {
         Err(NoQuota.into())
     }
 
-    /// Validates the role's MCP references, makes sure the gateway runs and every needed server is
-    /// healthy (one deduplicated Inbox item per server), and runs the prefetch into `input`. Returns
-    /// the config it loaded with the tools of the role's live calls: `None` for a role without `mcp:`
-    /// entries (prefetch only). Such a role gets no grant, no key and no MCP config, on any machine
-    /// (run host spec §6.1).
+    /// `mcp::prepare` on this app's gateway, with one deduplicated Inbox item per needed server
+    /// that is down or needs login (closed once it is ok).
     async fn mcp_prepare(&self, agent: &Agent, job_id: &str, input: &mut Value) -> Result<Option<(GatewayConfig, BTreeMap<String, Vec<String>>)>> {
-        if agent.mcp.is_empty() && agent.prefetch.is_none() { return Ok(None); }
-        let cfg = crate::mcp::load(&self.root, &self.profile.name)?;
-        let tools = crate::mcp::resolve_tools(&cfg, agent)?;
-        let mut need: Vec<&String> = tools.keys().collect();
-        let pre = agent.prefetch.as_ref().map(|p| &cfg.prefetch[p]);
-        need.extend(pre.into_iter().flatten().map(|e| &e.server));
-        need.sort(); need.dedup();
-        let health = self.gateway.ready(&self.root, &cfg, &need).await?;
-        let bad = crate::mcp::unhealthy(&need, &health);
-        for s in &need {
-            let st = health.get(s.as_str()).map(String::as_str).unwrap_or("unknown");
+        let mut inbox = |s: &str, st: &str| -> Result<()> {
             let k = format!("mcp:{s}");
             match st {
-                "ok" => { self.db(|c| { db::inbox_close(c, &k, "mcp_down")?; db::inbox_close(c, &k, "mcp_login") })?; }
+                "ok" => self.db(|c| { db::inbox_close(c, &k, "mcp_down")?; db::inbox_close(c, &k, "mcp_login") }),
                 "needs_login" => self.db(|c| db::inbox_once(c, &k, "mcp_login", &format!("Re-authorize {s}"),
-                    &json!({"reason": format!("run `dat mcp login {s}` (or Settings → MCP)")})))?,
-                _ => self.db(|c| db::inbox_once(c, &k, "mcp_down", &format!("MCP server {s} unavailable"), &json!({"reason": st})))?,
+                    &json!({"reason": format!("run `dat mcp login {s}` (or Settings → MCP)")}))),
+                _ => self.db(|c| db::inbox_once(c, &k, "mcp_down", &format!("MCP server {s} unavailable"), &json!({"reason": st}))),
             }
-        }
-        if !bad.is_empty() { return Err(McpUnavailable(bad.join(", ")).into()); }
-        if let (Some(set), Some(obj)) = (&agent.prefetch, input.as_object_mut()) {
-            obj.insert("mcp_prefetch".into(), self.gateway.prefetch(&self.root, &cfg, set, job_id, &agent.role).await?);
-        }
-        Ok((!agent.mcp.is_empty()).then_some((cfg, tools)))
+        };
+        crate::mcp::prepare(&*self.gateway, &self.root, &self.profile.name, agent, job_id, input, &mut inbox).await
     }
 
     /// Close open MCP inbox items whose server reports ok again.
@@ -4865,12 +4848,16 @@ mod tests {
         app.gateway = Arc::new(crate::worker::testing::FakeGateway::new(json!({"a": big})));
         let mut ctx = w.started(&app).await;
         app.agents.get_mut("lead").unwrap().prefetch = Some("snap".into());
+        // Only a `blob_put` makes the worker's blob dir (`blobs::Incoming::create`).
+        let blobs = w.worker.path().join("data/worker/blobs");
+        assert!(!blobs.exists(), "no blob before the job");
         let out = app.agent("W-1", &mut ctx, "lead", json!({"script_lines": 1})).await.unwrap();
         let job = out["_job"].as_str().unwrap();
         let on_worker: Value = serde_json::from_str(&std::fs::read_to_string(
             w.worker.path().join("data/jobs").join(job).join("input.json")).unwrap()).unwrap();
         assert_eq!(on_worker["mcp_prefetch"]["a"].as_str().map(str::len), Some(5 << 20));
-        assert_eq!(std::fs::read_dir(w.worker.path().join("data/worker/blobs")).map_or(0, |d| d.count()), 0, "taken");
+        let left: Vec<_> = std::fs::read_dir(&blobs).expect("the input went up as a blob").collect();
+        assert!(left.is_empty(), "the job took its input blob: {left:?}");
     }
 
     #[tokio::test]
