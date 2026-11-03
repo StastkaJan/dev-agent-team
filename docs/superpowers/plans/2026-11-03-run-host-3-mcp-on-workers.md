@@ -86,7 +86,7 @@ Line numbers are from `main` at af3c47e. Find code by name, not by line.
     - `ready<'a>(&'a self, root: &'a Path, cfg: &'a GatewayConfig, need: &'a [&'a String]) -> BoxFut<'a, BTreeMap<String, String>>`
     - `prefetch<'a>(&'a self, root: &'a Path, cfg: &'a GatewayConfig, set: &'a str, job: &'a str, role: &'a str) -> BoxFut<'a, Value>`
   - `mcp::Docker` (the real one); `App.gateway: Arc<dyn mcp::Gateway>`
-  - `App::mcp_prepare` returns `Ok(None)` for a prefetch-only role (it still prefetches into `input`)
+  - `App::mcp_prepare(&self, agent, job_id, input) -> Result<Option<(GatewayConfig, BTreeMap<String, Vec<String>>)>>`: the loaded config and the live-call tools; `Ok(None)` for a prefetch-only role (it still prefetches into `input`). Callers never load `mcp.yaml` a second time
   - `testing::FakeGateway::new(prefetch: Value) -> FakeGateway`, `.prefetches() -> Vec<(String, String, String)>` (set, job, role)
   - `ScriptedExecutor` writes the job's input to `<worker root>/data/jobs/<id>/input.json`, as the real executor does
 
@@ -129,7 +129,8 @@ async fn a_prefetch_over_one_mib_goes_to_the_worker_as_a_blob() {
     let w = WorkerRun::new().await;
     w.mcp_yaml();
     let mut app = w.app();
-    let big = "x".repeat(2 << 20);
+    // Over the 4 MiB line cap, so only the blob path can carry it.
+    let big = "x".repeat(5 << 20);
     app.gateway = Arc::new(crate::worker::testing::FakeGateway::new(json!({"a": big})));
     let mut ctx = w.started(&app).await;
     app.agents.get_mut("lead").unwrap().prefetch = Some("snap".into());
@@ -137,7 +138,7 @@ async fn a_prefetch_over_one_mib_goes_to_the_worker_as_a_blob() {
     let job = out["_job"].as_str().unwrap();
     let on_worker: Value = serde_json::from_str(&std::fs::read_to_string(
         w.worker.path().join("data/jobs").join(job).join("input.json")).unwrap()).unwrap();
-    assert_eq!(on_worker["mcp_prefetch"]["a"].as_str().map(str::len), Some(2 << 20));
+    assert_eq!(on_worker["mcp_prefetch"]["a"].as_str().map(str::len), Some(5 << 20));
     assert_eq!(std::fs::read_dir(w.worker.path().join("data/worker/blobs")).map_or(0, |d| d.count()), 0, "taken");
 }
 
@@ -151,11 +152,12 @@ async fn mcp_prepare_gives_tools_only_to_roles_with_live_calls() {
     a.model = "gpt-6.1-codex".into(); // prefetch needs no Claude model (spec §6.1)
     a.prefetch = Some("snap".into());
     let mut input = json!({});
-    assert_eq!(app.mcp_prepare(&a, "j1", &mut input).await.unwrap(), None);
+    assert!(app.mcp_prepare(&a, "j1", &mut input).await.unwrap().is_none());
     assert_eq!(input["mcp_prefetch"], json!({"a": 1}));
     a.mcp = vec![("loki".into(), "q".into())];
-    let tools = app.mcp_prepare(&a, "j2", &mut json!({})).await.unwrap().unwrap();
+    let (cfg, tools) = app.mcp_prepare(&a, "j2", &mut json!({})).await.unwrap().unwrap();
     assert_eq!(tools["loki"], ["q"]);
+    assert!(cfg.servers.contains_key("loki"), "the config it loaded comes back with the tools");
 }
 ```
 
@@ -236,11 +238,12 @@ In `ScriptedExecutor::agent_job`, first line of the async block: `crate::runner:
 ```rust
 /// Validates the role's MCP references, makes sure the gateway runs and every needed server is
 /// healthy (one deduplicated Inbox item per server), and runs the prefetch into `input`. Returns
-/// the tools of its live calls: `None` for a role without `mcp:` entries (prefetch only). Such a
-/// role gets no grant, no key and no MCP config, on any machine (run host spec §6.1).
-async fn mcp_prepare(&self, agent: &Agent, job_id: &str, input: &mut Value) -> Result<Option<BTreeMap<String, Vec<String>>>> {
+/// the config it loaded with the tools of the role's live calls: `None` for a role without `mcp:`
+/// entries (prefetch only). Such a role gets no grant, no key and no MCP config, on any machine
+/// (run host spec §6.1).
+async fn mcp_prepare(&self, agent: &Agent, job_id: &str, input: &mut Value) -> Result<Option<(GatewayConfig, BTreeMap<String, Vec<String>>)>> {
     …unchanged up to the prefetch…
-    Ok((!agent.mcp.is_empty()).then_some(tools))
+    Ok((!agent.mcp.is_empty()).then_some((cfg, tools)))
 }
 ```
 
@@ -253,7 +256,7 @@ if let (false, Some(w)) = (agent.mcp.is_empty(), exec.worker()) {
 }
 ```
 
-The `JobSpec.mcp` match stays. A prefetch-only role now has `mcp_tools == None`, so it gets `mcp: None`.
+The `JobSpec.mcp` match in `agent_job` keeps its shape, with the new payload: `Some((_, tools)) => Some(crate::mcp::grant_for(&self.root, &job_id, &agent, tools)?)`, `None => None`. Rename the binding `mcp_prepared`. A prefetch-only role now gets `None`, so it gets `mcp: None`. Import `dat_core::mcp::GatewayConfig` in `flow.rs` if it isn't yet.
 
 - [ ] **Step 6: docs.** In `docs/MANUAL.md` §10, replace the "**Workers**" paragraph with:
 
@@ -1023,7 +1026,7 @@ The later `else if running != "true"` becomes `else if !running`. While grants a
 **Interfaces:**
 - Consumes: Task 3's `McpJob { endpoint, grant }`.
 - Produces:
-  - `mcp::WorkerGrant { key, job, role, tools: BTreeMap<String, Vec<String>>, max_calls: u32, timeout_secs: u64, deadlines: BTreeMap<String, u64>, op: Option<String>, expires: Option<u64>, created: u64 }` (serde)
+  - `mcp::WorkerGrant { key, job, role, tools: BTreeMap<String, Vec<String>>, max_calls: u32, timeout_secs: u64, deadlines: BTreeMap<String, u64>, op: Option<String>, expires: Option<u64>, created: u64 }` (serde; `Debug` leaves out `key`)
   - `mcp::worker_grant(root, cfg: &GatewayConfig, job_id, a: &Agent, tools) -> Result<runner::McpJob>`: writes the record only, no grant file; returns `McpJob { endpoint: None, grant: Some(id) }`
   - `mcp::valid_grant_id(&str) -> bool` (`g` + 16 lowercase hex)
   - `mcp::load_worker_grant(root, id) -> Result<WorkerGrant>`
@@ -1100,7 +1103,7 @@ fn worker_grant_records_are_swept() {
 /// `data/mcp/worker/<id>.json` (0600). The run's record names only `id`. The key goes neither
 /// there nor to the worker's disk. The grant file the gateway reads exists only from the job's
 /// start (`activate_worker_grant`) until `revoke_worker_op`.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WorkerGrant {
     pub key: String,
     pub job: String,
@@ -1118,6 +1121,14 @@ pub struct WorkerGrant {
     #[serde(default)]
     pub expires: Option<u64>,
     pub created: u64,
+}
+
+/// `key` is a credential: `Debug` leaves it out.
+impl std::fmt::Debug for WorkerGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerGrant").field("job", &self.job).field("role", &self.role).field("tools", &self.tools)
+            .field("op", &self.op).field("expires", &self.expires).finish_non_exhaustive()
+    }
 }
 
 /// The record of a job that never started is swept after this long.
@@ -1232,12 +1243,12 @@ for e in std::fs::read_dir(dir(root, "worker")).into_iter().flatten().flatten() 
 **Interfaces:**
 - Consumes: Task 3 (`McpCall`, `McpReply`, `FwdRequest`, `FwdReply`, `rpc_error`, codes), Plan 2's `blobs`.
 - Produces:
-  - `mcp_fwd::IN_FLIGHT = 4`, `mcp_fwd::REPLY_DEADLINE` (95 s; 3 s in tests)
+  - `mcp_fwd::IN_FLIGHT = 4`, `mcp_fwd::REPLY_DEADLINE` (95 s; 10 s in tests, so a 2-3 MiB blob round trip in a debug build never races it)
   - `mcp_fwd::dir(root) -> PathBuf` (`data/worker/mcp`), `mcp_fwd::socket_path(root) -> PathBuf`
   - `mcp_fwd::Routes` (`Default`):
     - `add(&self, key: &str, op: &str, job: &str, servers: &[String], owner: &Session) -> Result<RouteGuard<'_>>`
     - `rebind(&self, op: &str, s: &Session)` and `session_ended(&self, sid: u64)`
-    - `reply(&self, sid: u64, r: McpReply)`
+    - `reply(&self, sid: u64, r: McpReply) -> Option<BlobRef>`: hands back the blob of a reply that matches no waiting call (it came after the deadline, or from another session), for the caller to delete
     - `handle(&self, root: &Path, req: FwdRequest) -> FwdReply` (async) and `live(&self) -> bool`
   - `mcp_fwd::RouteGuard`: dropping it removes the route
   - `mcp_fwd::listen(daemon: Arc<Daemon>) -> Result<AbortHandle>`: serves the forwarder socket
@@ -1289,6 +1300,14 @@ mod tests {
         let got = call.await.unwrap();
         assert_eq!(got.status, 200);
         assert_eq!(B64.decode(&got.body).unwrap(), br#"{"jsonrpc":"2.0","id":4,"result":{}}"#);
+    }
+
+    #[test]
+    fn a_reply_that_matches_no_call_hands_back_its_blob() {
+        let routes = Routes::default();
+        let r = BlobRef::of("b1", b"late");
+        let back = routes.reply(1, McpReply { req: "nobody".into(), status: 200, headers: vec![], body: String::new(), blob: Some(r) });
+        assert_eq!(back.map(|b| b.id), Some("b1".to_string()));
     }
 
     #[tokio::test]
@@ -1432,7 +1451,9 @@ pub(crate) async fn fwd_call(sock: &Path, key: &str, server: &str, body: &Value)
 //! - **Its connection** is the session that started the op, or the last one of the same laptop
 //!   that followed it.
 //! - **Without one**, calls fail at once ("not made"). A connection lost after the call left
-//!   gives "outcome unknown". Nothing is resent, and nothing is stored.
+//!   gives "outcome unknown". Nothing is resent. Nothing is kept beyond a large body's blob:
+//!   a body over 1 MiB is stored as a blob in `data/worker/blobs`, taken once by the laptop, and
+//!   an unmatched reply's blob is deleted at once. Any other leftover goes with the hourly sweep.
 
 use super::daemon::{Daemon, Session};
 use super::proto::{self, BlobRef, McpCall, McpReply, Msg};
@@ -1450,7 +1471,7 @@ use tokio::task::AbortHandle;
 pub const IN_FLIGHT: usize = 4;
 /// The longest wait for the laptop's answer: above its own deadline (a server's
 /// `timeout_secs` < 60, plus 30 s).
-pub const REPLY_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 95 });
+pub const REPLY_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 10 } else { 95 });
 /// A forwarder connection must send its request within this long.
 const REQUEST_WAIT: Duration = Duration::from_secs(10);
 
@@ -1531,15 +1552,20 @@ impl Routes {
         self.pending.lock().unwrap().retain(|_, p| p.session != sid);
     }
 
-    /// The laptop's answer to request `r.req`: taken only from the session it went to.
-    pub fn reply(&self, sid: u64, r: McpReply) {
+    /// The laptop's answer to request `r.req`: taken only from the session it went to. An
+    /// answer that matches no waiting call gives back its blob, if it names one.
+    pub fn reply(&self, sid: u64, r: McpReply) -> Option<BlobRef> {
         let mut pending = self.pending.lock().unwrap();
         match pending.get(&r.req) {
             Some(p) if p.session == sid => {
                 let p = pending.remove(&r.req).expect("just seen");
                 let _ = p.tx.send(r);
+                None
             }
-            _ => eprintln!("worker daemon: an MCP reply for request {} from session {sid} matches no call of it", r.req),
+            _ => {
+                eprintln!("worker daemon: an MCP reply for request {} from session {sid} matches no call of it", r.req);
+                r.blob
+            }
         }
     }
 
@@ -1646,7 +1672,15 @@ The guard's lifetime ties it to `&Routes`, which lives in the `Arc<Daemon>` that
   - **`handle`.** New arms:
 
 ```rust
-Msg::McpReply(r) => self.mcp.reply(me.id, r),
+Msg::McpReply(r) => {
+    // A late reply's blob would sit until the hourly sweep: delete it now (owner = this laptop).
+    if let Some(b) = self.mcp.reply(me.id, r) {
+        let (root, client) = (self.root.clone(), me.client.clone());
+        tokio::task::spawn_blocking(move || {
+            let _ = super::blobs::take(&root, &b, &client);
+        });
+    }
+}
 ```
 
   and at the start of the `Msg::Follow { id, from_seq }` arm: `self.mcp.rebind(&id, me);` (a laptop that reconnected follows its op again).
@@ -1960,7 +1994,26 @@ fn ensure_forwarder_with(docker: &str, root: &Path, live: bool) -> Result<String
 `runner::id` is `pub(crate)` or private. Make it `pub(crate)` if needed.
 
 - [ ] **Step 5: the daemon.**
-  - **Redaction for every secret.** `redact_value(v, secret: &str)` becomes `redact_value(v, secrets: &[String])`, and `runner::redact` is applied for each secret. Add `fn redact_all(text: &str, secrets: &[String]) -> String`.
+  - **Redaction for every secret.** One fold over `runner::redact`, which keeps the `<redacted>` marker and the empty-secret guard (not `crate::redact::redact`, whose marker is `[redacted]`). `redact_value(v, secret: &str)` becomes `redact_value(v, secrets: &[String])` and uses `redact_all`:
+
+```rust
+/// `text` with every secret blanked (`runner::redact`'s `<redacted>`; an empty secret is skipped).
+fn redact_all(text: &str, secrets: &[String]) -> String {
+    secrets.iter().fold(text.to_string(), |t, s| crate::runner::redact(&t, s))
+}
+
+/// Every string in `v` (keys too) with every secret blanked.
+fn redact_value(v: Value, secrets: &[String]) -> Value {
+    match v {
+        Value::String(t) => Value::String(redact_all(&t, secrets)),
+        Value::Array(a) => Value::Array(a.into_iter().map(|x| redact_value(x, secrets)).collect()),
+        Value::Object(o) => Value::Object(o.into_iter().map(|(k, x)| (redact_all(&k, secrets), redact_value(x, secrets))).collect()),
+        other => other,
+    }
+}
+```
+
+  Other callers of `redact_value` pass `&[secret.to_string()]`.
   - **The `agent_job` arm of `run_op`.**
 
 ```rust
@@ -2024,11 +2077,13 @@ async fn ensure_forwarder(&self) -> Result<String> {
   - `mcp_relay::Relay::new(root: &Path, worker: &str, endpoint: String) -> Relay`
   - `Relay::register(&self, op: &str, grant: &str) -> Result<()>`: binds the record to `op`, then answers `op`'s calls
   - `Relay::started(&self, op: &str)`: the grant becomes live (Task 6's `activate_worker_grant`)
-  - `Relay::revoke(&self, op: &str)`: forgets `op` and runs `mcp::revoke_worker_op`
+  - `Relay::revoke(&self, op: &str)`: forgets `op` and runs `mcp::revoke_worker_op`. Revoke wins: making a grant live and revoking one run under one per-Relay mutex, and a grant is made live only while `op` is still registered, so a cancel or an ack between a call's check and its write can't bring a revoked grant back
+  - `Relay::endpoint(&self) -> &str`
+  - `Conn::op_once(self: &Arc<Self>, who: &str, id: &str, op: &str, args: &Value, from_seq: u64, on_event: &mut (dyn FnMut(&Arc<Conn>, u64, &Value) -> Result<()> + Send)) -> Result<Option<Result<Value, String>>>`: the one start, follow, events and verdict loop on one connection. `RemoteExecutor::call_on` (seq gate and op state on top), `upload_blob` and `download_blob` all use it; `"follow refused"` stays this side's error (`bail!`), never the op's
   - `Relay::spawn(self: &Arc<Self>, conn: Arc<Conn>, call: McpCall)`: answers off the reader task
   - `Conn::upload_blob(self: &Arc<Self>, data: Arc<Vec<u8>>) -> Result<Option<BlobRef>>`: one connection; `None` when it died
   - `Conn::download_blob(self: &Arc<Self>, args: Value, r: &BlobRef) -> Result<Option<Vec<u8>>>`
-  - `RemoteExecutor::with_mcp_endpoint(self, url: &str) -> Self` (`#[cfg(test)]`); `RemoteExecutor::agent_job` sends `worker_mcp` and registers the grant before Start
+  - `RemoteExecutor.relay: Arc<Relay>`, built in `RemoteExecutor::new` with `crate::mcp::agent_endpoint()` and handed to every `Conn::spawn`; `RemoteExecutor::with_mcp_endpoint(self, url: &str) -> Self` (`#[cfg(test)]`) replaces it; `RemoteExecutor::agent_job` sends `worker_mcp` and registers the grant before Start, and drops the grant record again if the job never reaches the worker (stopped while queued, or failing before Start)
   - `RemoteExecutor::ack` and `cancel` revoke the op's grant
   - `Executor::mcp_restore(&self, op: &str, grant: &str) -> Result<()>` (default `Ok(())`; `RemoteExecutor` registers)
   - Daemon `blob_get` args: `{"op": id}` (a stored result, as before) or `{"blob": BlobRef}` (a blob stored for this laptop, taken once)
@@ -2187,6 +2242,27 @@ async fn a_call_that_doesnt_match_the_ops_grant_is_refused_on_the_laptop() {
 }
 
 #[tokio::test]
+async fn the_relay_sends_exactly_the_grants_key_and_refuses_a_second_authorization() {
+    let (laptop, _worker, _d, r, gw) = mcp_pair(crate::worker::testing::HttpMode::Echo).await;
+    let m = grant(laptop.path(), 5);
+    r.relay.register("op-x", m.grant.as_deref().unwrap()).unwrap();
+    let conn = r.conn().await.unwrap();
+    let call = |headers: Vec<(String, String)>| McpCall { req: "q1".into(), op: "op-x".into(), server: "loki".into(), headers, body: B64.encode(br#"{"id":1}"#), blob: None };
+    let auth = |k: &str| ("Authorization".to_string(), format!("Bearer {k}"));
+    // Two Authorization headers, the grant's first: refused, nothing sent.
+    let reply = r.relay.answer(&conn, call(vec![auth(&m.key), auth("someone-elses-key-0123456789")])).await;
+    let v: Value = serde_json::from_slice(&B64.decode(&reply.body).unwrap()).unwrap();
+    assert_eq!(v["error"]["code"], json!(dat_core::mcp::REFUSED));
+    assert!(gw.seen().is_empty());
+    // One: the gateway sees the grant's key, once.
+    r.relay.answer(&conn, call(vec![auth(&m.key)])).await;
+    let seen = gw.seen();
+    let auths: Vec<_> = seen[0].headers.iter().filter(|(k, _)| k == "authorization").collect();
+    assert_eq!(auths.len(), 1);
+    assert_eq!(auths[0].1, format!("Bearer {}", m.key));
+}
+
+#[tokio::test]
 async fn mcp_bodies_over_one_mib_travel_as_blobs_both_ways() {
     let (laptop, worker, _d, r, gw) = mcp_pair(crate::worker::testing::HttpMode::Big(3 << 20)).await;
     let m = grant(laptop.path(), 5);
@@ -2222,17 +2298,65 @@ async fn a_queued_mcp_job_holds_no_live_grant() {
     let first = tokio::spawn(async move { (&*r1 as &dyn Executor).agent_job(slow, "op-slow", &mut |_, _| {}, Arc::new(|_, _| {})).await });
     tokio::time::sleep(Duration::from_millis(300)).await;
     let m = grant(laptop.path(), 5);
-    let spec = mcp_spec(worker.path(), &m, json!([{"server": "loki", "body": {"id": 1}}]));
+    let mut spec = mcp_spec(worker.path(), &m, json!([{"server": "loki", "body": {"id": 1}}]));
+    spec.id = "job-2".into(); // its own job dir and transcript, apart from the slow job's "job-1"
     let (r2, key) = (r.clone(), m.key.clone());
     let queued_at = crate::db::now() as u64;
     let second = tokio::spawn(async move { (&*r2 as &dyn Executor).agent_job(spec, "op-queued", &mut |_, _| {}, Arc::new(|_, _| {})).await });
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!crate::mcp::grant_path(laptop.path(), &key).exists(), "queued: no live grant, so no expiry runs");
+    let queued = crate::mcp::load_worker_grant(laptop.path(), m.grant.as_deref().unwrap()).unwrap();
+    assert_eq!(queued.op.as_deref(), Some("op-queued"), "bound to its op while it waits");
+    assert_eq!(queued.expires, None, "bound, not live");
     first.await.unwrap().unwrap();
     second.await.unwrap().unwrap();
     // The slow job ran ~2 s after `queued_at`: an expiry from the start is at least 1 s later.
     let g = crate::mcp::load_worker_grant(laptop.path(), m.grant.as_deref().unwrap()).unwrap();
     assert!(g.expires.unwrap() > queued_at + 600 + 300, "expiry from the start, after the wait");
+}
+
+#[tokio::test]
+async fn a_queued_mcp_job_that_is_stopped_forgets_its_grant_record() {
+    let (laptop, worker) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let _d = daemon::spawn(worker.path(), "w", Arc::new(FakeExecutor), "/nonexistent/dat".into()).await.unwrap();
+    let gw = crate::worker::testing::FakeHttp::start(crate::worker::testing::HttpMode::Echo).await;
+    let r = Arc::new(RemoteExecutor::new("w", laptop.path(), Transport::Unix(socket_path(worker.path())), 1).unwrap()
+        .with_timing(fast()).with_mcp_endpoint(&gw.url));
+    let (r1, slow) = (r.clone(), job(&lines(20), 100));
+    let first = tokio::spawn(async move { (&*r1 as &dyn Executor).agent_job(slow, "op-slow", &mut |_, _| {}, Arc::new(|_, _| {})).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let m = grant(laptop.path(), 5);
+    let mut spec = mcp_spec(worker.path(), &m, json!([{"server": "loki", "body": {"id": 1}}]));
+    spec.id = "job-2".into();
+    let r2 = r.clone();
+    let second = tokio::spawn(async move { (&*r2 as &dyn Executor).agent_job(spec, "op-queued", &mut |_, _| {}, Arc::new(|_, _| {})).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(crate::mcp::load_worker_grant(laptop.path(), m.grant.as_deref().unwrap()).unwrap().op.as_deref(), Some("op-queued"));
+    second.abort(); // a stop while it waits for the job slot: no worker op yet, so no cancel either
+    let _ = second.await;
+    assert!(crate::mcp::load_worker_grant(laptop.path(), m.grant.as_deref().unwrap()).is_err(), "the bound record goes with the job");
+    first.await.unwrap().unwrap();
+}
+
+#[test]
+fn the_default_relay_answers_through_the_agent_listener_not_the_hosts_gateway_port() {
+    let laptop = tempfile::tempdir().unwrap();
+    let r = RemoteExecutor::new("w", laptop.path(), Transport::Command(vec!["true".into()]), 1).unwrap();
+    assert_eq!(r.relay.endpoint(), "http://127.0.0.1:8782");
+    assert_eq!(r.relay.endpoint(), crate::mcp::agent_endpoint());
+    assert!(!r.relay.endpoint().contains("8781"), "8781 answers the host's own agents");
+}
+
+#[tokio::test]
+async fn a_revoke_that_wins_the_race_leaves_no_live_grant() {
+    let laptop = tempfile::tempdir().unwrap();
+    let m = grant(laptop.path(), 5);
+    let relay = Arc::new(super::mcp_relay::Relay::new(laptop.path(), "w", "http://127.0.0.1:1".into()));
+    relay.register("op-r", m.grant.as_deref().unwrap()).unwrap();
+    relay.revoke("op-r");
+    relay.started("op-r"); // a late `started` for a revoked op
+    assert!(!crate::mcp::grant_path(laptop.path(), &m.key).exists());
+    assert!(crate::mcp::load_worker_grant(laptop.path(), m.grant.as_deref().unwrap()).is_err());
 }
 ```
 
@@ -2247,7 +2371,9 @@ async fn a_queued_mcp_job_holds_no_live_grant() {
 //! registers each MCP op's grant before Start. Each `McpCall` the worker sends is checked
 //! against it (op, key, server), sent to this machine's gateway agent listener
 //! (`mcp::agent_endpoint`, 127.0.0.1:8782) and answered with one `McpReply` on the same
-//! connection. Nothing is retried and nothing is stored; logs name IDs only.
+//! connection. Nothing is retried and nothing is stored; logs name IDs only. The laptop sends
+//! the grant's own key and no other Authorization header, and its client ignores proxy
+//! settings (the key goes to 127.0.0.1 only).
 
 use super::proto::{self, McpCall, McpReply, Msg};
 use super::remote::Conn;
@@ -2275,14 +2401,24 @@ pub struct Relay {
     endpoint: String,
     http: reqwest::Client,
     auths: Mutex<HashMap<String, Arc<Auth>>>,
+    /// Held while a grant is made live and while one is revoked, so a revoke can't be undone
+    /// by a call that checked its auth just before. Taken before `auths`, never after.
+    gate: Mutex<()>,
 }
 
 impl Relay {
     pub fn new(root: &Path, worker: &str, endpoint: String) -> Relay {
-        Relay { root: root.into(), worker: worker.into(), endpoint, http: reqwest::Client::new(), auths: Mutex::new(HashMap::new()) }
+        // `no_proxy`: the bearer key must not go through a proxy from HTTP(S)_PROXY.
+        let http = reqwest::Client::builder().no_proxy().build().expect("a reqwest client");
+        Relay { root: root.into(), worker: worker.into(), endpoint, http, auths: Mutex::new(HashMap::new()), gate: Mutex::new(()) }
+    }
+
+    pub(crate) fn endpoint(&self) -> &str {
+        &self.endpoint
     }
 
     pub fn register(&self, op: &str, grant: &str) -> anyhow::Result<()> {
+        let _gate = self.gate.lock().unwrap();
         let g = crate::mcp::bind_worker_grant(&self.root, grant, op)?;
         let live = g.expires.is_some();
         self.auths.lock().unwrap().insert(op.into(), Arc::new(Auth { grant: grant.into(), key: g.key, servers: g.tools.keys().cloned().collect(),
@@ -2297,10 +2433,16 @@ impl Relay {
     /// The worker started op `op`'s job: its grant's expiry runs from now.
     pub fn started(&self, op: &str) {
         let Some(a) = self.auths.lock().unwrap().get(op).cloned() else { return };
-        self.activate(&a);
+        self.activate(op, &a);
     }
 
-    fn activate(&self, a: &Auth) {
+    /// Makes `a` live, unless `op` was revoked (or re-registered) meanwhile: the check and the
+    /// write are one step under `gate`, and so is `revoke`, so a revoke always wins.
+    fn activate(&self, op: &str, a: &Arc<Auth>) {
+        let _gate = self.gate.lock().unwrap();
+        if !self.auths.lock().unwrap().get(op).is_some_and(|cur| Arc::ptr_eq(cur, a)) {
+            return;
+        }
         if !a.live.swap(true, Ordering::SeqCst) {
             if let Err(e) = crate::mcp::activate_worker_grant(&self.root, &a.grant, crate::db::now() as u64) {
                 eprintln!("worker {}: MCP grant {}: {e:#}", self.worker, a.grant);
@@ -2309,6 +2451,7 @@ impl Relay {
     }
 
     pub fn revoke(&self, op: &str) {
+        let _gate = self.gate.lock().unwrap();
         self.auths.lock().unwrap().remove(op);
         crate::mcp::revoke_worker_op(&self.root, op);
     }
@@ -2330,13 +2473,16 @@ impl Relay {
         let Some(auth) = self.auths.lock().unwrap().get(&call.op).cloned() else {
             return self.refused(&call, "this job has no MCP grant on the laptop");
         };
-        if m::bearer(&call.headers) != Some(auth.key.as_str()) || !auth.servers.contains(&call.server) {
+        // Exactly one Authorization header, and it is the grant's key. The request is rebuilt
+        // below with that key alone, so nothing else the worker sent can ride along.
+        let authorizations = call.headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case("authorization")).count();
+        if authorizations != 1 || m::bearer(&call.headers) != Some(auth.key.as_str()) || !auth.servers.contains(&call.server) {
             return self.refused(&call, "this call doesn't match the job's MCP grant");
         }
         let Ok(_slot) = auth.slots.clone().try_acquire_owned() else {
             return self.refused(&call, "at most 4 MCP calls at once per job");
         };
-        self.activate(&auth);
+        self.activate(&call.op, &auth);
         let body = match &call.blob {
             None => match B64.decode(&call.body) {
                 Ok(b) => b,
@@ -2349,8 +2495,8 @@ impl Relay {
         };
         let deadline = Duration::from_secs(auth.deadlines.get(&call.server).copied().unwrap_or(89));
         let mut rq = self.http.post(format!("{}/{}", self.endpoint, call.server))
-            .header(reqwest::header::HOST, "127.0.0.1").timeout(deadline).body(body.clone());
-        for (n, v) in call.headers.iter().filter(|(n, _)| m::fwd_request_header(n)) {
+            .header(reqwest::header::HOST, "127.0.0.1").bearer_auth(&auth.key).timeout(deadline).body(body.clone());
+        for (n, v) in call.headers.iter().filter(|(n, _)| m::fwd_request_header(n) && !n.eq_ignore_ascii_case("authorization")) {
             rq = rq.header(n.as_str(), v.as_str());
         }
         let resp = match rq.send().await {
@@ -2393,7 +2539,23 @@ async fn read_capped(mut resp: reqwest::Response, max: usize) -> Option<Vec<u8>>
 `McpReply::rpc` gets the request body so the error carries the request's JSON-RPC id.
 
 - [ ] **Step 4: `remote.rs`.**
-  - **`Conn`.** It gets `relay: Option<Arc<super::mcp_relay::Relay>>`, a new last argument of `Conn::spawn`. `Conn::read` and `Conn::route` take `self: &Arc<Self>` (the reader task already holds an `Arc`). In `route`:
+  - **`RemoteExecutor`.** A new field `pub(crate) relay: Arc<super::mcp_relay::Relay>`. In `RemoteExecutor::new`, in the struct literal:
+
+```rust
+relay: Arc::new(super::mcp_relay::Relay::new(root, name, crate::mcp::agent_endpoint())),
+```
+
+  and next to `with_relay_exe`:
+
+```rust
+#[cfg(test)]
+pub fn with_mcp_endpoint(mut self, url: &str) -> Self {
+    self.relay = Arc::new(super::mcp_relay::Relay::new(&self.root, &self.name, url.to_string()));
+    self
+}
+```
+
+  - **`Conn`.** It gets `relay: Option<Arc<super::mcp_relay::Relay>>`, a new last argument of `Conn::spawn`. `RemoteExecutor::open` (the only caller) ends with `Ok(Conn::spawn(r, w, child, pid_file, Some(self.relay.clone())))`; a `None` relay would only log, and the agent would wait 95 s for "outcome unknown". `Conn::read` and `Conn::route` take `self: &Arc<Self>` (the reader task already holds an `Arc`). In `route`:
 
 ```rust
 Msg::McpCall(call) => match &self.relay {
@@ -2406,24 +2568,36 @@ Msg::McpCall(call) => match &self.relay {
 
 ```rust
 impl Conn {
-    /// Runs `op` on this connection only, to its verdict: `None` when the connection died first.
-    async fn op_once(self: &Arc<Self>, id: &str, op: &str, args: &Value,
-        on_event: &mut (dyn FnMut(&Arc<Conn>, &Value) -> Result<()> + Send)) -> Result<Option<Result<Value, String>>> {
+    /// Runs `op` on this connection only, to its verdict: `None` when the connection died
+    /// first, `Some(Err(e))` when the worker's verdict is `e`. The one start, follow
+    /// (from `from_seq`), event and result loop: `RemoteExecutor::call_on` and the blob
+    /// helpers all run it. `on_event` sees each event with its seq. A `"follow refused"` is
+    /// this side's failure (the op runs on), so it is an `Err` here, never the op's verdict.
+    pub(crate) async fn op_once(self: &Arc<Self>, who: &str, id: &str, op: &str, args: &Value, from_seq: u64,
+        on_event: &mut (dyn FnMut(&Arc<Conn>, u64, &Value) -> Result<()> + Send)) -> Result<Option<Result<Value, String>>> {
         let Ok(_follow) = self.follows.acquire().await else { return Ok(None) };
         let mut rx = self.subscribe(id);
         let result = async {
-            let Some(Msg::Started { status, .. }) = self.start_op(id, op, args).await else { return Ok(None) };
-            if let Some(e) = status.strip_prefix("error: ") {
-                return Ok(Some(Err(format!("{op}: {e}"))));
+            let Some(started) = self.start_op(id, op, args).await else { return Ok(None) };
+            if let Msg::Started { status, .. } = &started {
+                if let Some(e) = status.strip_prefix("error: ") {
+                    return Ok(Some(Err(format!("{op}: {e}"))));
+                }
             }
-            if !self.send(Msg::Follow { id: id.into(), from_seq: 0 }).await {
+            if !self.send(Msg::Follow { id: id.into(), from_seq }).await {
                 return Ok(None);
             }
             while let Some(m) = rx.recv().await {
                 match m {
-                    Msg::Event { data, .. } => on_event(self, &data)?,
-                    Msg::Result { err: Some(e), .. } => return Ok(Some(Err(e))),
-                    Msg::Result { ok, .. } => return Ok(Some(Ok(ok.unwrap_or(Value::Null)))),
+                    Msg::Event { seq, data, .. } => on_event(self, seq, &data)?,
+                    Msg::Result { ok, err, .. } => {
+                        return match err {
+                            // Not about the op, which runs on: this side's failure.
+                            Some(e) if e.starts_with("follow refused") => bail!("worker {who}: {e}"),
+                            Some(e) => Ok(Some(Err(e))),
+                            None => Ok(Some(Ok(ok.unwrap_or(Value::Null)))),
+                        };
+                    }
                     _ => {}
                 }
             }
@@ -2444,7 +2618,7 @@ impl Conn {
         let mut cancel = CancelOnDrop { conn: self.clone(), op: op.clone(), armed: true };
         // The attempt's chunk sender: it stops with the attempt, however that ends.
         let mut sender = AbortOnDrop(None);
-        let res = self.op_once(&op, "blob_put", &serde_json::to_value(&r)?, &mut |conn, ev| {
+        let res = self.op_once("blob_put", &op, "blob_put", &serde_json::to_value(&r)?, 0, &mut |conn, _, ev| {
             if let Some(e) = ev.get("tunnel_error") {
                 return Err(Transient(format!("the blob tunnel failed: {}", e["error"].as_str().unwrap_or_default())).into());
             }
@@ -2494,7 +2668,7 @@ impl Conn {
             }
             Ok::<_, anyhow::Error>(out)
         };
-        let run = self.op_once(&id, "blob_get", &args, &mut |_, _| Ok(()));
+        let run = self.op_once("blob_get", &id, "blob_get", &args, 0, &mut |_, _, _| Ok(()));
         let (bytes, verdict) = tokio::join!(tokio::time::timeout(Duration::from_secs(600), collect), run);
         self.close_tunnel(&id);
         match (verdict?, bytes) {
@@ -2523,6 +2697,34 @@ impl Drop for CancelOnDrop {
 }
 ```
 
+  **`RemoteExecutor::call_on` becomes a thin wrapper over `Conn::op_once`**: it keeps the seq gate and the op state, and the loop above is the only copy. Its body:
+
+```rust
+async fn call_on(&self, conn: &Arc<Conn>, id: &str, op: &str, args: &Value, gate: &mut SeqGate, mut state: Option<&mut OpState>,
+    on_event: &mut (dyn FnMut(&Arc<Conn>, &Value) -> Result<Option<u64>> + Send)) -> Result<Option<Verdict>> {
+    let from_seq = gate.next;
+    let verdict = conn.op_once(&self.name, id, op, args, from_seq, &mut |conn, seq, data| {
+        if gate.accept(seq)? {
+            let offset = on_event(conn, data)?;
+            if let Some(st) = state.as_deref_mut() {
+                st.next = gate.next;
+                if offset.is_some() {
+                    st.offset = offset;
+                }
+                self.save_state(id, st)?;
+            }
+        }
+        Ok(())
+    }).await?;
+    Ok(verdict.map(|v| match v {
+        Ok(v) => Verdict::Ok(v),
+        Err(e) => Verdict::Err(e),
+    }))
+}
+```
+
+  Its callers are unchanged. The `"follow refused"` `bail!` now lives only in `op_once`: delete the copy in `call_on`, so a refused follow stays this side's error and `put_blob`'s retry semantics don't change.
+
   `RemoteExecutor::put_blob` keeps its three attempts. Each runs `self.conn().await?.upload_blob(data.clone())`:
   - `Ok(Some(r))` returns `r`;
   - `Ok(None)` (after `conn.kill()`) and `Err(e)` with `e.downcast_ref::<Transient>()` are retried;
@@ -2530,14 +2732,47 @@ impl Drop for CancelOnDrop {
 
   `RemoteExecutor::get_blob` does the same with `download_blob(json!({"op": r.id}), r)`. `call_once` stays for its other callers. The relay uses one attempt and never retries.
 
+  - **`RemoteExecutor::agent_job`.** After the `big_input` block and before `let args = serde_json::to_value(&spec)?` (the `worker_mcp` must be in `args`):
+
 ```rust
+let mut unstarted = None;
 if let Some(m) = spec.mcp.as_ref() {
     let grant = m.grant.as_deref().with_context(|| format!("worker {}: an MCP job without a laptop grant record", self.name))?;
     // Bound and answered before Start: the op may call as soon as its container runs.
     self.relay.register(op, grant)?;
+    // Until the job is on the worker, nothing else would revoke this: a stop while it waits
+    // for a job slot never reaches `cancel_or_defer`. `follow_job` disarms it once
+    // `call_inner` (and its `CancelGuard`) owns the op.
+    unstarted = Some(UnstartedMcp { relay: &self.relay, op, armed: std::sync::atomic::AtomicBool::new(true) });
     spec.worker_mcp = Some(crate::executor::WorkerMcp { key: m.key.clone(), servers: m.servers.clone(), endpoint: String::new() });
 }
 ```
+
+```rust
+/// Forgets an op's grant record when its job never reached the worker (dropped while queued,
+/// or failed before Start). No grant file is live by then; this removes the bound record.
+struct UnstartedMcp<'a> {
+    relay: &'a super::mcp_relay::Relay,
+    op: &'a str,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+impl UnstartedMcp<'_> {
+    fn disarm(&self) {
+        self.armed.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for UnstartedMcp<'_> {
+    fn drop(&mut self) {
+        if self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+            self.relay.revoke(self.op);
+        }
+    }
+}
+```
+
+  `follow_job` takes `unstarted: Option<&UnstartedMcp<'_>>` as a new last argument (`resume_job` passes `None`) and calls `if let Some(u) = unstarted { u.disarm(); }` right before `self.call_inner(op, "agent_job", ...)`. `agent_job` ends with `self.follow_job(op, &spec.id, args, big_input, on_line, &sink, unstarted.as_ref()).await`; the guard lives to the end of that call.
 
   - **`follow_job`'s event closure.** First, `if data.get("mcp").is_some_and(|v| v == "started") { self.relay.started(op); return Ok(None); }`.
   - **`ack(op)`.** It calls `self.relay.revoke(op)`, then `self.remove_seq(op)`. **`cancel_or_defer(op)`** calls `self.relay.revoke(op)` first: a stop or a stale op ends the grant at once, even before the worker hears.
@@ -2918,28 +3153,19 @@ if !replies.is_empty() {
 pub mcp_grant: Option<String>,
 ```
 
-  - **`agent_job`.** Delete the Task 1 refusal. After `mcp_prepare`:
+  - **`agent_job`.** Delete the Task 1 refusal. `mcp_prepare` (Task 1) already returns the config it loaded with the tools (`Option<(GatewayConfig, tools)>`, bound as `mcp_prepared`): no second `mcp::load`. In the `JobSpec` literal, replace the `mcp:` match:
 
 ```rust
 // A worker job's grant is recorded here and lives from the job's start (run host spec §6.2).
-let mcp_cfg = match (&mcp_tools, remote) {
-    (Some(_), true) => Some(crate::mcp::load(&self.root, &self.profile.name)?),
-    _ => None,
-};
-```
-
-  and in the `JobSpec` literal:
-
-```rust
-mcp: match (&mcp_tools, &mcp_cfg) {
-    (Some(tools), Some(cfg)) => Some(crate::mcp::worker_grant(&self.root, cfg, &job_id, &agent, tools)?),
-    (Some(tools), None) => Some(crate::mcp::grant_for(&self.root, &job_id, &agent, tools)?),
+mcp: match (&mcp_prepared, remote) {
+    (Some((cfg, tools)), true) => Some(crate::mcp::worker_grant(&self.root, cfg, &job_id, &agent, tools)?),
+    (Some((_, tools)), false) => Some(crate::mcp::grant_for(&self.root, &job_id, &agent, tools)?),
     (None, _) => None,
 },
 ```
 
   The `RemoteOp { … }` literal saved before Start gets `mcp_grant: spec.mcp.as_ref().and_then(|m| m.grant.clone())`. The literal sits after `spec` is built, so this reads it. Test literals that list every field (search `RemoteOp { op:`) get `mcp_grant: None`.
-  - **The images.** Both `images_ready` calls in `agent_job` pass `&self.job_images(&agent)`:
+  - **The images.** Both `images_ready` calls in `agent_job` pass `&Self::job_images(&agent)`:
 
 ```rust
 /// The images a job on a worker needs beyond the run's: its own, and dat/mcp for live calls.
@@ -2952,7 +3178,7 @@ fn job_images(agent: &Agent) -> Vec<&str> {
 }
 ```
 
-  (an associated fn: `Self::job_images(&agent)`). `images_ready` becomes `async fn images_ready(&self, w: &str, ctx: &Ctx, extra: &[&str])` with `needed.extend(extra.iter().map(|s| s.to_string()))`. `host_ready` passes `&[]`.
+  (an associated fn, called `Self::job_images(&agent)`; it takes no `self`). `images_ready` becomes `async fn images_ready(&self, w: &str, ctx: &Ctx, extra: &[&str])` with `needed.extend(extra.iter().map(|s| s.to_string()))`. `host_ready` passes `&[]`.
   - **`settle_op`.** Before `exec.resume_job(…)`:
 
 ```rust
@@ -3132,15 +3358,16 @@ pub async fn mcp_probe(&self, server: &str, m: &crate::runner::McpJob) -> Result
   - **`cli.rs`.** At the end of `check_rows`, when the connection and status rows succeeded:
 
 ```rust
-if let Some(row) = mcp_row(root, p, name, w).await {
+if let Some(row) = mcp_row(root, p, name, w, limit).await {
     rows.push(row);
 }
 ```
 
 ```rust
 /// The `MCP` row: with an MCP server that has tools, a probe of the first one from the worker
-/// to this laptop's gateway (starting it, as a job would). None without such a server.
-async fn mcp_row(root: &Path, p: &Profile, name: &str, w: &Worker) -> Option<Check> {
+/// to this laptop's gateway (starting it, as a job would), within `limit` like the other rows. It
+/// opens a second connection to the worker (the probe's own). None without such a server.
+async fn mcp_row(root: &Path, p: &Profile, name: &str, w: &Worker, limit: Duration) -> Option<Check> {
     let cfg = crate::mcp::load(root, &p.name).ok()?;
     let server = cfg.servers.iter().find(|(_, s)| !s.tools.is_empty()).map(|(n, _)| n.clone())?;
     let probe = async {
@@ -3149,10 +3376,10 @@ async fn mcp_row(root: &Path, p: &Profile, name: &str, w: &Worker) -> Option<Che
         let r = super::remote::RemoteExecutor::new(name, root, super::remote::Transport::Command(w.transport_argv()), 1)?;
         r.mcp_probe(&server, &m).await
     };
-    Some(match tokio::time::timeout(CHECK_TIMEOUT, probe).await {
+    Some(match tokio::time::timeout(limit, probe).await {
         Ok(Ok(n)) => Check::ok("MCP", format!("{server}: {n} tools, through this laptop's gateway")),
         Ok(Err(e)) => Check::fail("MCP", format!("{server}: {}", clean(&format!("{e:#}")))),
-        Err(_) => Check::fail("MCP", format!("{server}: no answer within {} s", CHECK_TIMEOUT.as_secs())),
+        Err(_) => Check::fail("MCP", format!("{server}: no answer within {} s", limit.as_secs())),
     })
 }
 ```
@@ -3230,9 +3457,10 @@ run_live
 > - **Lost connections:** if the connection drops during a call, the agent is told the call's outcome is unknown. dat never repeats an MCP call.
 > - **Limits:** at most 4 calls run at once per job.
 > - **Setup:** `dat worker setup <name>` builds `dat/mcp` on the worker. `dat worker check <name>` probes MCP from the worker to here.
+> - **One machine, two roles:** if this machine is also a worker's Docker (a loopback worker), `dat worker setup` retags `dat/mcp` there, so the local gateway is recreated once no MCP job runs; a source `docker build -t dat/mcp` marks the worker's image stale.
 > - **Port 8782:** a gateway started by an older dat lacks this port. It is recreated once no MCP job runs; until then, worker calls fail with "not made".
 
-  - **`MANUAL.md` §8.** Add a sentence after the protocol/version note (search "same dat version" or "protocol"): laptop and workers speak protocol 3, so update both with `dat worker setup <name> --restart`.
+  - **`MANUAL.md` §8.** Edit the existing sentence in place (it reads "the worker protocol is version 2", under "The laptop and its workers need the same dat version"): change `version 2` to `version 3`. Add no second protocol sentence. Leave "a worker from before version 2 can't take" blobs as it is.
   - **`HOW_IT_WORKS.md`, "LAN workers".** "now 2" becomes "now 3". Add a paragraph:
 
 > **MCP on workers** (run host spec §6): prefetch runs on the laptop and travels in the job input. For live calls the job gets a `WorkerMcp { key, servers, endpoint }` and calls the worker's forwarder (`dat-mcp forward`, container `dat-mcp-fwd-<root id>` on `dat-agents`). The forwarder hands each request to the daemon over `data/worker/mcp/fwd.sock`. The daemon resolves the key to the job's route and sends `mcp_call` on that laptop's connection. The laptop checks it against the op's grant (`data/mcp/worker/<id>.json`; the run records only the id) and posts it to the gateway's agent listener on `127.0.0.1:8782`, and an `mcp_reply` goes back.
