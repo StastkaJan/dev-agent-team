@@ -3046,6 +3046,46 @@ exit 0
     }
 
     #[tokio::test]
+    async fn the_laptop_refuses_a_fifth_call_in_flight_for_one_op() {
+        let (laptop, _worker, _d, r, gw) = mcp_pair(crate::worker::testing::HttpMode::Hang).await;
+        let m = grant(laptop.path(), 5);
+        r.relay.register("op-5", m.grant.as_deref().unwrap()).unwrap();
+        let conn = r.conn().await.unwrap();
+        let call = |i: usize| McpCall { req: format!("q{i}"), op: "op-5".into(), server: "loki".into(),
+            headers: vec![("authorization".into(), format!("Bearer {}", m.key))], body: B64.encode(format!(r#"{{"id":{i}}}"#)), blob: None };
+        // Four the gateway holds: past the worker's own limit, the laptop's stands on its own.
+        let held: Vec<_> = (0..4).map(|i| {
+            let (relay, conn, c) = (r.relay.clone(), conn.clone(), call(i));
+            tokio::spawn(async move { relay.answer(&conn, c).await })
+        }).collect();
+        for _ in 0..200 {
+            if gw.seen().len() == 4 { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(gw.seen().len(), 4);
+        let reply = r.relay.answer(&conn, call(4)).await;
+        let v: Value = serde_json::from_slice(&B64.decode(&reply.body).unwrap()).unwrap();
+        assert_eq!(v["error"]["code"], json!(dat_core::mcp::REFUSED));
+        assert!(v["error"]["message"].as_str().unwrap().contains("at most 4"), "{v}");
+        assert_eq!(gw.seen().len(), 4, "the fifth never reached the gateway");
+        held.iter().for_each(|h| h.abort());
+    }
+
+    #[tokio::test]
+    async fn a_cancel_revokes_the_ops_grant_at_once() {
+        let (laptop, _worker, _d, r, _gw) = mcp_pair(crate::worker::testing::HttpMode::Echo).await;
+        let m = grant(laptop.path(), 5);
+        let id = m.grant.as_deref().unwrap();
+        r.relay.register("op-c", id).unwrap();
+        r.relay.started("op-c");
+        assert!(crate::mcp::grant_path(laptop.path(), &m.key).exists(), "live");
+        // A stop (or a stale op): the grant ends before the worker even hears.
+        Executor::cancel(&r, "op-c").await.unwrap();
+        assert!(!crate::mcp::grant_path(laptop.path(), &m.key).exists());
+        assert!(crate::mcp::load_worker_grant(laptop.path(), id).is_err(), "its record goes too");
+    }
+
+    #[tokio::test]
     async fn a_revoke_that_wins_the_race_leaves_no_live_grant() {
         let laptop = tempfile::tempdir().unwrap();
         let m = grant(laptop.path(), 5);

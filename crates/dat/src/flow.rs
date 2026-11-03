@@ -176,6 +176,9 @@ pub struct RemoteOp {
     /// The worker the op runs on. A job before the run is placed (the refiner, on the profile
     /// default) is followed there, whatever the default is now. `None` in ops saved before it.
     pub worker: Option<String>,
+    /// The worker grant (`mcp::WorkerGrant`) of a live-MCP job: restored before the op is
+    /// followed after a restart, revoked with the op (run host spec §6.2). Never the key.
+    pub mcp_grant: Option<String>,
 }
 
 /// A stable digest of an agent call's input (FNV-1a of its JSON). Gate output is left out: a
@@ -828,7 +831,7 @@ impl App {
                         "role": r.role, "credential": r.credential, "error": "stale: settled after a restart for another step", "cost_usd": 0.0})))?;
                     ctx.remote_op = None;
                     self.save_ctx(key, ctx)?;
-                    exec.ack(&r.op)?;
+                    self.op_executor(ctx, &r)?.ack(&r.op)?;
                     self.discard_work(key, ctx, &*exec).await?;
                 }
             }
@@ -837,14 +840,10 @@ impl App {
             Some((r, _)) => r.job.clone(),
             None => format!("{key}-{role}-{}", &runner::random_key()?[..8]),
         };
-        // Prefetch runs here and travels in the input. Live calls need this machine's gateway.
-        if let (false, Some(w)) = (agent.mcp.is_empty(), exec.worker()) {
-            bail!("role {role} calls MCP servers live, which run on this machine only; this run is on worker {w}");
-        }
         // A new job on a worker whose images are old leaves nothing behind here (checked again
         // before each attempt below).
         if let (None, Some(w)) = (&settled, exec.worker()) {
-            self.images_ready(w, ctx, Some(&agent.image)).await?;
+            self.images_ready(w, ctx, &Self::job_images(&agent)).await?;
         }
         let mcp_prepared = self.mcp_prepare(&agent, &job_id, &mut input).await?;
         // This machine's copy of input.json and the transcript (the app reads them here).
@@ -883,7 +882,7 @@ impl App {
                     // Never a job in an old image: checked before the op is recorded (a
                     // verdict from this step's probe is reused).
                     if let Some(w) = exec.worker() {
-                        self.images_ready(w, ctx, Some(&agent.image)).await?;
+                        self.images_ready(w, ctx, &Self::job_images(&agent)).await?;
                     }
                     // A run not placed yet (the refiner on the profile default) has only its op
                     // to name its worker: the op is saved under the settings lock, on the worker
@@ -918,9 +917,11 @@ impl App {
                         id: job_id.clone(), agent: agent.clone(), prompt: prompt.clone(), schema: schema.clone(),
                         input: input.clone(), input_blob: None, worktree: wt.clone(), token: cred.token(&self.root)?,
                         proxy_key: runner::random_key()?, refs: refs.clone(), ref_names: ref_names.clone(), shell: shell.clone(), worker_mcp: None,
-                        mcp: match &mcp_prepared {
-                            Some((_, tools)) => Some(crate::mcp::grant_for(&self.root, &job_id, &agent, tools)?),
-                            None => None,
+                        // A worker job's grant is recorded here and lives from the job's start (run host spec §6.2).
+                        mcp: match (&mcp_prepared, remote) {
+                            (Some((cfg, tools)), true) => Some(crate::mcp::worker_grant(&self.root, cfg, &job_id, &agent, tools)?),
+                            (Some((_, tools)), false) => Some(crate::mcp::grant_for(&self.root, &job_id, &agent, tools)?),
+                            (None, _) => None,
                         },
                     };
                     let op = runner::random_key()?;
@@ -928,7 +929,8 @@ impl App {
                         // Saved first: a restarted serve follows this op instead of starting over.
                         // At most one op per run (and so per job) is ever live.
                         ctx.remote_op = Some(RemoteOp { op: op.clone(), job: job_id.clone(), role: role.into(), credential: cred_id.clone(), outcome: None,
-                            input: Some(digest.clone()), readonly_base: readonly_base.clone(), worker: exec.worker().map(String::from) });
+                            input: Some(digest.clone()), readonly_base: readonly_base.clone(), worker: exec.worker().map(String::from),
+                            mcp_grant: spec.mcp.as_ref().and_then(|m| m.grant.clone()) });
                         self.save_ctx(key, ctx)?;
                         drop(op_lock);
                     }
@@ -1161,11 +1163,7 @@ impl App {
         self.save(key, state, IssueState::Done, Some(state), &ctx)?;
         if let Some(r) = op {
             // On the op's own worker: a run stopped before placement has no other record of it.
-            let exec = match &r.worker {
-                Some(w) => self.remote(w).map(|r| r as Arc<dyn Executor>),
-                None => self.executor(&ctx),
-            };
-            if let Err(e) = exec.and_then(|exec| exec.ack(&r.op)) {
+            if let Err(e) = self.op_executor(&ctx, &r).and_then(|exec| exec.ack(&r.op)) {
                 eprintln!("{key}: ack {}: {e:#}", r.op);
             }
             ctx.remote_op = None;
@@ -1713,22 +1711,31 @@ impl App {
         if ctx.remote_op.is_some() {
             return Ok(());
         }
-        self.images_ready(&w, ctx, None).await
+        self.images_ready(&w, ctx, &[]).await
     }
 
     /// Worker `w` has the images the run needs (its agents', dat/proxy, and a stack repo's
     /// box images: `worker::stale::needed`) as this laptop's setup builds them. One out of
     /// date, or images that couldn't be judged, is a "fix it, then it goes on" wait
     /// (`HostUnavailable`): `dat worker setup` rebuilds them while the run waits, and the next
-    /// probe finds it. A job checks its own `image` too.
-    async fn images_ready(&self, w: &str, ctx: &Ctx, image: Option<&str>) -> Result<()> {
+    /// probe finds it. A job checks its own images too (`job_images`).
+    async fn images_ready(&self, w: &str, ctx: &Ctx, extra: &[&str]) -> Result<()> {
         let mut needed = crate::worker::stale::needed(&self.root, &self.profile, ctx.repo.as_deref());
-        needed.extend(image.map(String::from));
+        needed.extend(extra.iter().map(|s| s.to_string()));
         match self.remote(w)?.images_ready(IMAGES_LIMIT, &needed).await {
             Ok(None) => Ok(()),
             Ok(Some(why)) => Err(crate::host::HostUnavailable { host: w.into(), why }.into()),
             Err(e) => Err(probe_failed(w, e)),
         }
+    }
+
+    /// The images a job on a worker needs beyond the run's: its own, and dat/mcp for live calls.
+    fn job_images(agent: &Agent) -> Vec<&str> {
+        let mut v = vec![agent.image.as_str()];
+        if !agent.mcp.is_empty() {
+            v.push("dat/mcp");
+        }
+        v
     }
 
     /// `WAITING_HOST` (spec §3.5): probe at most once a minute and resume exactly the state the
@@ -2063,8 +2070,16 @@ impl App {
     /// is an error, and the op stays for the next attempt.
     async fn settle_op(&self, key: &str, ctx: &mut Ctx, exec: &dyn Executor) -> Result<()> {
         let Some(r) = ctx.remote_op.clone().filter(|r| r.outcome.is_none()) else { return Ok(()) };
+        let op_exec = self.op_executor(ctx, &r)?;
         let mut cred = self.db(|c| db::cred_state(c, &r.credential))?;
-        let out = exec.resume_job(&r.op, &r.job, &mut |_: &str, sig: &Signal| pool::apply(&mut cred, sig, db::now()), self.box_sink(key)).await;
+        // Its calls are answered again with the same key, expiry and budget. A grant swept meanwhile
+        // leaves the job's calls refused, and it still finishes.
+        if let Some(g) = &r.mcp_grant {
+            if let Err(e) = op_exec.mcp_restore(&r.op, g) {
+                eprintln!("{key}: MCP grant of op {}: {e:#}", r.op);
+            }
+        }
+        let out = op_exec.resume_job(&r.op, &r.job, &mut |_: &str, sig: &Signal| pool::apply(&mut cred, sig, db::now()), self.box_sink(key)).await;
         match out {
             Ok(o) => {
                 self.db(|c| db::save_cred_state(c, &cred))?;
@@ -2082,11 +2097,11 @@ impl App {
                 })?;
                 ctx.remote_op = None;
                 self.save_ctx(key, ctx)?;
-                exec.ack(&r.op)?;
+                op_exec.ack(&r.op)?;
                 return self.discard_work(key, ctx, exec).await;
             }
         }
-        exec.ack(&r.op)
+        op_exec.ack(&r.op)
     }
 
     /// A PR review's checkout at `head` on the run's machine (spec §5.2 step 5). The intent is
@@ -2120,15 +2135,21 @@ impl App {
         Ok(wt)
     }
 
+    /// The executor of op `r`: its recorded worker's (run host spec §6.2: MCP grants are restored
+    /// and revoked there), else the run's, for an op saved before ops named their worker.
+    fn op_executor(&self, ctx: &Ctx, r: &RemoteOp) -> Result<Arc<dyn Executor>> {
+        match &r.worker {
+            Some(w) => Ok(self.remote(w)?),
+            None => self.executor(ctx),
+        }
+    }
+
     /// Ends the run's recorded op, settled or not, without using it: its job gets its end, the
     /// executor forgets it. Reviewers are read-only, so there's no work to discard. The end
     /// and the op's removal from the run are one write, so a retry doesn't end the job twice.
     pub(crate) async fn drop_stale_op(&self, key: &str, ctx: &mut Ctx, why: &str) -> Result<()> {
         let Some(r) = ctx.remote_op.clone() else { return Ok(()) };
-        let exec: Arc<dyn Executor> = match &r.worker {
-            Some(w) => self.remote(w)?,
-            None => self.executor(ctx)?,
-        };
+        let exec = self.op_executor(ctx, &r)?;
         if r.outcome.is_none() {
             exec.cancel(&r.op).await?;
         }
@@ -4605,6 +4626,21 @@ mod tests {
                 Arc::new(crate::worker::testing::ScriptedExecutor(local)), self.dat.clone(), &docker).await.unwrap());
         }
 
+        /// `app()` whose worker connection relays MCP calls to `gw` (a `FakeHttp`), with a fake gateway
+        /// for job start, and `lead` calling `loki:q` live.
+        fn app_mcp(&self, gw: &str) -> App {
+            use crate::worker::remote::{RemoteExecutor, Timing, Transport};
+            let ms = std::time::Duration::from_millis;
+            self.mcp_yaml();
+            let mut app = self.app();
+            let remote = RemoteExecutor::new("w", self.laptop.path(), Transport::Unix(self.socket()), 1).unwrap()
+                .with_relay_exe(self.dat.clone()).with_timing(Timing { base: ms(50), max: ms(200), give_up: ms(10_000) }).with_mcp_endpoint(gw);
+            app.remotes.lock().unwrap().insert("w".into(), Arc::new(remote));
+            app.gateway = Arc::new(crate::worker::testing::FakeGateway::new(json!({})));
+            app.agents.get_mut("lead").unwrap().mcp = vec![("loki".into(), "q".into())];
+            app
+        }
+
         /// A fresh `App` on the laptop root, as a (re)started `dat serve` makes it.
         fn app(&self) -> App {
             self.app_giving_up_after(10_000)
@@ -4802,19 +4838,133 @@ mod tests {
         assert!(app.load("W-1").unwrap().2.remote_op.is_none(), "nothing was sent to the worker");
     }
 
+    fn worker_grants(laptop: &std::path::Path) -> Vec<crate::mcp::WorkerGrant> {
+        std::fs::read_dir(laptop.join("data/mcp/worker")).into_iter().flatten().flatten()
+            .filter_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok()).collect()
+    }
+
     #[tokio::test]
-    async fn an_mcp_role_is_refused_on_a_worker() {
+    async fn a_live_mcp_role_runs_on_a_worker_through_the_laptops_gateway() {
         let w = WorkerRun::new().await;
-        w.mcp_yaml();
-        let mut app = w.app();
-        app.gateway = Arc::new(crate::worker::testing::FakeGateway::new(json!({})));
+        let gw = crate::worker::testing::FakeHttp::start(crate::worker::testing::HttpMode::Echo).await;
+        let app = w.app_mcp(&gw.url);
         let mut ctx = w.started(&app).await;
-        let lead = app.agents.get_mut("lead").unwrap();
-        lead.mcp = vec![("loki".into(), "q".into())];
-        lead.prefetch = None;
-        let e = app.agent("W-1", &mut ctx, "lead", json!({})).await.unwrap_err().to_string();
-        assert_eq!(e, "role lead calls MCP servers live, which run on this machine only; this run is on worker w");
-        assert!(app.load("W-1").unwrap().2.remote_op.is_none(), "nothing was sent to the worker");
+        let out = app.agent("W-1", &mut ctx, "lead", json!({"script_lines": 1,
+            "mcp_calls": [{"server": "loki", "body": {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "q"}}}]})).await.unwrap();
+        assert!(out["mcp_replies"][0]["result"]["echo"].as_u64().is_some_and(|n| n > 0), "{out}");
+        let seen = gw.seen();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].headers.iter().any(|(n, v)| n == "authorization" && v.starts_with("Bearer ")));
+        assert!(worker_grants(w.laptop.path()).is_empty(), "revoked at the job's end");
+        assert_eq!(std::fs::read_dir(w.laptop.path().join("data/mcp/grants")).map_or(0, |d| d.count()), 0);
+        assert!(app.load("W-1").unwrap().2.remote_op.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_laptop_restart_keeps_a_live_mcp_jobs_grant() {
+        let w = WorkerRun::new().await;
+        let gw = crate::worker::testing::FakeHttp::start(crate::worker::testing::HttpMode::Echo).await;
+        let app = w.app_mcp(&gw.url);
+        let mut ctx = w.started(&app).await;
+        // The call comes well after the restart: the worker's job runs on meanwhile.
+        let job = w.crash_mid_job(&app, &mut ctx, json!({"script_lines": 4, "gap_ms": 100,
+            "mcp_calls": [{"server": "loki", "after_ms": 1500, "body": {"jsonrpc": "2.0", "id": 2, "method": "tools/call"}}]})).await;
+        let r = app.load("W-1").unwrap().2.remote_op.unwrap();
+        let grant = r.mcp_grant.clone().expect("recorded before Start");
+        let before = crate::mcp::load_worker_grant(w.laptop.path(), &grant).unwrap();
+        let ctx_text: String = app.db(|c| Ok(c.query_row("SELECT ctx FROM issues WHERE key = 'W-1'", [], |r| r.get(0))?)).unwrap();
+        assert!(!ctx_text.contains(&before.key), "the run's record names the grant, never its key");
+        assert!(before.expires.is_some(), "the job had started");
+        app.remote("w").unwrap().drop_connection(); // the old serve is gone
+        let app2 = w.app_mcp(&gw.url);
+        let (state, _, mut ctx) = app2.load("W-1").unwrap();
+        app2.settle_remote("W-1", state, &mut ctx).await.unwrap();
+        let out = ctx.remote_op.clone().unwrap().outcome.unwrap().output.unwrap();
+        assert!(out["mcp_replies"][0]["result"].is_object(), "answered after the restart: {out}");
+        let seen = gw.seen();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].headers.iter().any(|(n, v)| n == "authorization" && v == &format!("Bearer {}", before.key)), "the same key");
+        assert_eq!(crate::mcp::load_worker_grant(w.laptop.path(), &grant).map(|g| g.expires).ok(), None, "acked: revoked");
+        assert_eq!(r.job, job);
+    }
+
+    #[tokio::test]
+    async fn a_write_whose_reply_is_lost_is_not_resubmitted() {
+        let w = WorkerRun::new().await;
+        let gw = crate::worker::testing::FakeHttp::start(crate::worker::testing::HttpMode::Hang).await;
+        let app = Arc::new(w.app_mcp(&gw.url));
+        let mut ctx = w.started(&app).await;
+        let a = app.clone();
+        let job = tokio::spawn(async move {
+            a.agent("W-1", &mut ctx, "lead", json!({"script_lines": 1,
+                "mcp_calls": [{"server": "loki", "body": {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "write_it"}}}]})).await
+        });
+        for _ in 0..200 {
+            if !gw.seen().is_empty() { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(gw.seen().len(), 1, "the write reached the gateway");
+        app.remote("w").unwrap().drop_connection(); // its reply can't come back now
+        let out = job.await.unwrap().unwrap();
+        assert_eq!(out["mcp_replies"][0]["error"]["code"], json!(dat_core::mcp::OUTCOME_UNKNOWN));
+        assert!(out["mcp_replies"][0]["error"]["message"].as_str().unwrap().contains("outcome is unknown"));
+        assert_eq!(gw.seen().len(), 1, "never resubmitted");
+    }
+
+    #[tokio::test]
+    async fn a_stopped_mcp_job_loses_its_grant_at_once() {
+        let w = WorkerRun::new().await;
+        let gw = crate::worker::testing::FakeHttp::start(crate::worker::testing::HttpMode::Echo).await;
+        let app = w.app_mcp(&gw.url);
+        let mut ctx = w.started(&app).await;
+        {
+            let mut fut = Box::pin(app.agent("W-1", &mut ctx, "lead", json!({"script_lines": 50, "gap_ms": 100})));
+            loop {
+                tokio::select! {
+                    _ = &mut fut => panic!("the job ended before the stop"),
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+                }
+                let running = app.load("W-1").unwrap().2.remote_op.is_some_and(|r| transcript(w.laptop.path(), &r.job).lines().count() >= 2);
+                if running {
+                    break;
+                }
+            }
+            assert!(!worker_grants(w.laptop.path()).is_empty(), "live while it runs");
+            // A stop drops the step's future: `CancelGuard` cancels the op, and with it the grant.
+        }
+        assert!(worker_grants(w.laptop.path()).is_empty());
+        assert_eq!(std::fs::read_dir(w.laptop.path().join("data/mcp/grants")).map_or(0, |d| d.count()), 0);
+    }
+
+    #[tokio::test]
+    async fn a_live_mcp_job_needs_a_fresh_dat_mcp_on_its_worker() {
+        let mut w = WorkerRun::new().await;
+        let bin = tempfile::tempdir().unwrap();
+        w.reporting_images(bin.path()).await;
+        let gw = crate::worker::testing::FakeHttp::start(crate::worker::testing::HttpMode::Echo).await;
+        let app = w.app_mcp(&gw.url);
+        let mut ctx = w.started(&app).await;
+        crate::worker::testing::laptop_with_images(w.laptop.path());
+        let mut labels = crate::worker::stale::expected(w.laptop.path(), "w");
+        labels.insert("dat/mcp".into(), "0123456789abcdef".into());
+        crate::worker::testing::set_labels(bin.path(), &labels);
+        tokio::time::sleep(crate::worker::remote::IMAGES_FRESH).await;
+        // The run needs no dat/mcp (no agents.yaml, no repo `mcp:`): only the live-MCP job does.
+        app.host_ready("W-1", &mut ctx).await.unwrap();
+        let e = app.agent_job("W-1", &mut ctx, "lead", json!({}), false).await.unwrap_err();
+        assert!(crate::host::wait_cause(&e).is_some_and(|(_, why)|
+            why == "images out of date on w (dat/mcp: this laptop's dat-mcp changed) — run `dat worker setup w`"), "{e:#}");
+    }
+
+    #[test]
+    fn a_job_needs_dat_mcp_exactly_when_it_makes_live_calls() {
+        // `agent` is the job's final role (a package's, plus the repo's `mcp:` entries), the
+        // one `mcp_prepare` gives tools to: prefetch alone makes no live call.
+        let mut a = crate::worker::testing::agent();
+        a.prefetch = Some("snap".into());
+        assert_eq!(App::job_images(&a), [a.image.as_str()]);
+        a.mcp = vec![("loki".into(), "q".into())];
+        assert_eq!(App::job_images(&a), [a.image.as_str(), "dat/mcp"]);
     }
 
     #[tokio::test]
@@ -4929,7 +5079,7 @@ mod tests {
         // As if the serve died after `job_finished`, before the run forgot the op: ctx still
         // names it, and its stored result is still there.
         ctx.remote_op = Some(RemoteOp { op: op.clone(), job: job.clone(), role: "lead".into(), credential: "c1".into(), outcome: None,
-            input: Some(input_digest(&input)), readonly_base: None, worker: None });
+            input: Some(input_digest(&input)), readonly_base: None, worker: None, mcp_grant: None });
         app.save_ctx("W-1", &ctx).unwrap();
         let stored = crate::runner::Outcome { output: Some(json!({"status": "done", "summary": "scripted"})), ..Default::default() };
         std::fs::write(w.laptop.path().join("data/workers/ops").join(format!("{op}.seq")),
@@ -5324,7 +5474,7 @@ mod tests {
         let e = app.host_ready("W-1", &mut ctx).await.unwrap_err();
         assert!(crate::host::wait_cause(&e).is_some_and(|(_, why)| why.starts_with("images out of date on w (")), "{e:#}");
         ctx.remote_op = Some(RemoteOp { op: "op-1".into(), job: "W-1-lead-x".into(), role: "lead".into(), credential: "c1".into(),
-            outcome: None, input: None, readonly_base: None, worker: Some("w".into()) });
+            outcome: None, input: None, readonly_base: None, worker: Some("w".into()), mcp_grant: None });
         app.host_ready("W-1", &mut ctx).await.unwrap();
     }
 

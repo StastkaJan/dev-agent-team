@@ -277,7 +277,7 @@ impl Executor for ScriptedExecutor {
                 }
             }
             let finds = self.0.root.join(SCRIPTED_FINDINGS).exists();
-            let output = match role {
+            let mut output = match role {
                 "code_reviewer" | "gap_hunter" if finds => json!({"status": "done", "summary": "scripted", "payload": {"findings": [
                     {"claim": "f can overflow", "file": "f", "line": 1, "severity": "major", "evidence": "e", "suggestion": "s"}]}}),
                 "verifier" if finds => json!({"status": "done", "summary": "scripted", "payload": {
@@ -289,6 +289,10 @@ impl Executor for ScriptedExecutor {
                 let line = json!({"type": "assistant", "message": {"content": [{"type": "text", "text": format!("step {i}")}]}}).to_string();
                 on_line(&line, &dat_core::stream::parse_line(&line));
                 tokio::time::sleep(Duration::from_millis(gap)).await;
+            }
+            let replies = mcp_calls(&super::mcp_fwd::socket_path(&self.0.root), &spec).await;
+            if !replies.is_empty() {
+                output["mcp_replies"] = json!(replies);
             }
             Ok(Outcome { output: Some(output), ..Default::default() })
         })
