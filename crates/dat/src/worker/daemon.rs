@@ -2,8 +2,13 @@
 //! `data/worker/daemon.sock` (0600, in a 0700 dir); each connection is a laptop session with a
 //! reader task and a writer task. Ops run in their own tasks, so a dropped connection costs
 //! nothing: the laptop follows them again after reconnecting. One daemon serves every laptop;
-//! op ids are random, so laptops don't see each other's ops, and each reaps only its own boxes.
-//! Everything an op gets from a laptop is checked here before the executor sees it.
+//! op ids are random, and a session's principal (`key:<id>` from the connector's preamble on
+//! `connector.sock`, or an SSH laptop's `hello.client`) owns its ops, boxes, jobs and blobs
+//! (relay spec §5.3, `op_access`). The `daemon.sock` refusals of a `key:` principal stop
+//! `dat worker rpc` from naming one; they don't stop a process of the worker's own Unix user,
+//! which can open the 0600 `connector.sock` and write any preamble, so they are no security
+//! boundary against that user (plan decision 12). Everything an op gets from a laptop is
+//! checked here before the executor sees it.
 
 use super::ops::{Meta, OpResult, OpStore, Status};
 use super::proto::{self, Line, Msg, SeqGate, LINE_MAX};
@@ -43,6 +48,15 @@ pub fn connector_socket_path(root: &Path) -> PathBuf {
     root.join("data/worker/connector.sock")
 }
 
+/// Spec §5.3: between SSH sessions (and ops with no owner) anyone may, as before v3; a
+/// paired principal on either side needs an exact match.
+pub(crate) fn op_access(owner: Option<&str>, client: &str, paired: bool) -> bool {
+    match owner {
+        None => !paired,
+        Some(o) => paired && o == client,
+    }
+}
+
 /// Which socket a session came in on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Door {
@@ -58,7 +72,6 @@ pub(crate) struct Session {
     /// it starts are its own.
     pub client: String,
     /// True for a `key:` principal (a connector.sock session with a preamble).
-    #[allow(dead_code)] // used by Task 3
     pub paired: bool,
     pub tx: mpsc::Sender<Msg>,
     /// At most `MAX_FOLLOWS` follows at once on this connection.
@@ -712,6 +725,10 @@ impl Daemon {
                 let reply = self.start(me, id, op, args);
                 me.send(reply).await;
             }
+            Msg::Follow { id, .. } if matches!(self.may_touch(&id, me), Ok(Some(false))) => {
+                let err = format!("{} op {id} belongs to another laptop", proto::FORBIDDEN);
+                me.send(Msg::Result { id, ok: None, err: Some(err) }).await
+            }
             Msg::Follow { id, from_seq } => match me.follows.clone().try_acquire_owned() {
                 Ok(permit) => {
                     let (this, tx) = (self.clone(), me.tx.clone());
@@ -726,6 +743,9 @@ impl Daemon {
                     me.send(Msg::Result { id, ok: None, err: Some(err) }).await
                 }
             },
+            Msg::Cancel { id } if matches!(self.may_touch(&id, me), Ok(Some(false))) => {
+                me.send(Msg::Error(format!("cancel {id}: {} op {id} belongs to another laptop", proto::FORBIDDEN))).await
+            }
             Msg::Cancel { id } => {
                 if let Err(e) = self.cancel(&id) {
                     me.send(Msg::Error(format!("cancel {id}: {e:#}"))).await;
@@ -740,6 +760,9 @@ impl Daemon {
 
     /// Starts `op` unless `id` is known; either way answers with the op's state.
     fn start(self: &Arc<Self>, me: &Session, id: String, op: String, args: Value) -> Msg {
+        if let Some(known) = self.dedupe(&id, me) {
+            return known;
+        }
         // Recorded for a restarted daemon's cleanup, so only names it may use; `run_op` refuses
         // the job when they aren't valid.
         let mut args = args;
@@ -761,10 +784,11 @@ impl Daemon {
             }
             _ => (None, None),
         };
-        let meta = Meta { op: op.clone(), created: crate::db::now(), job, proxy_key, owner: None };
+        let meta = Meta { op: op.clone(), created: crate::db::now(), job, proxy_key, owner: me.paired.then(|| me.client.clone()) };
         match self.ops.create(&id, &meta) {
             Err(e) => return Msg::Started { id, status: format!("error: {e:#}"), seq: 0 },
-            Ok(false) => return self.started(&id),
+            // A racing create of the same id: whose it is decides the answer, as above.
+            Ok(false) => return self.dedupe(&id, me).unwrap_or_else(|| self.started(&id)),
             Ok(true) => {}
         }
         let (notify, _) = watch::channel(0u64);
@@ -811,6 +835,25 @@ impl Daemon {
             super::ops::write_atomic(&path, &text).map_err(|e| format!("storing the result: {e:#}"))?;
             Ok(proto::blob_result(&proto::BlobRef::of(&id, text.as_bytes())))
         }).await.unwrap_or_else(|e| Err(format!("storing the result: {e}")))
+    }
+
+    /// `start` of an id that exists: its state for a session that may touch it, `forbidden:`
+    /// otherwise. `None` when there is no such op yet.
+    fn dedupe(&self, id: &str, me: &Session) -> Option<Msg> {
+        match self.may_touch(id, me) {
+            Ok(Some(true)) => Some(self.started(id)),
+            Ok(Some(false)) => Some(Msg::Started { id: id.into(), status: format!("error: {} op {id} belongs to another laptop", proto::FORBIDDEN), seq: 0 }),
+            Ok(None) => None,
+            Err(e) => Some(Msg::Started { id: id.into(), status: format!("error: {e:#}"), seq: 0 }),
+        }
+    }
+
+    /// `Ok(None)` when the op doesn't exist; `Ok(Some(false))` when `me` may not touch it.
+    fn may_touch(&self, id: &str, me: &Session) -> Result<Option<bool>> {
+        if self.ops.status(id)?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(op_access(self.ops.meta(id)?.owner.as_deref(), &me.client, me.paired)))
     }
 
     fn started(&self, id: &str) -> Msg {
@@ -1172,14 +1215,14 @@ impl Daemon {
                 tokio::task::spawn_blocking(move || inc.finish()).await??;
                 json!({"blob": r.id})
             }
-            // Like `follow`, any session of this worker's user may read an op's result by its
-            // (random) id: `client` is self-declared, an ownership hint, not authentication.
+            // Only the op's owner, by spec §5.3's table (`op_access`).
             "blob_get" => {
                 #[derive(Deserialize)]
                 struct GetArgs {
                     op: String,
                 }
                 let g: GetArgs = args(&op, a)?;
+                ensure!(self.may_touch(&g.op, &owner)? != Some(false), "{} op {} belongs to another laptop", proto::FORBIDDEN, g.op);
                 let path = self.ops.blob_path(&g.op)?;
                 let file = tokio::fs::File::open(&path).await.map_err(|_| anyhow!("op {} has no stored result blob", g.op))?;
                 let size = file.metadata().await?.len();
@@ -1689,6 +1732,124 @@ mod tests {
         let mut c = Client::connect(&connector_socket_path(tmp.path())).await;
         c.send(&Msg::Via { principal: key(1), controller: "x".into() }).await;
         assert_eq!(c.recv().await, None, "closed after HELLO_TIMEOUT (1 s in tests)");
+    }
+
+    #[tokio::test]
+    async fn a_preamble_after_hello_changes_no_principal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let ssh = Client::hello_as(&socket_path(tmp.path()), "laptop-a:/a").await;
+        let paired = Client::via(&connector_socket_path(tmp.path()), &key(1)).await;
+        for (mut c, wt, principal) in [(ssh, "K-S", "laptop-a:/a".to_string()), (paired, "K-P", key(1))] {
+            for late in [Msg::Via { principal: key(2), controller: "y".into() }, Msg::Admin(json!({"cancel_principal": key(1)}))] {
+                c.send(&late).await;
+                assert!(matches!(c.recv().await, Some(Msg::Error(e)) if e.contains("unexpected message")), "{late:?} after hello");
+            }
+            c.run(&format!("g-{wt}"), "gate", gate_args(tmp.path(), wt, wt, "vcs: local")).await.unwrap();
+            let owner = std::fs::read_to_string(tmp.path().join("data/worker/owners").join(wt)).unwrap();
+            assert_eq!(owner, principal, "the session is still who its first lines said");
+        }
+    }
+
+    #[test]
+    fn op_access_follows_the_table() {
+        let (a, b) = (key(1), key(2));
+        assert!(op_access(None, "laptop-a:/a", false), "ssh vs ssh: anyone, as before v3");
+        assert!(op_access(Some(&a), &a, true), "key vs key: the same key");
+        assert!(!op_access(Some(&a), &b, true), "key vs key: another key");
+        assert!(!op_access(Some(&a), "laptop-a:/a", false), "a key's op vs an ssh session");
+        assert!(!op_access(None, &a, true), "an ssh op vs a key session");
+    }
+
+    #[tokio::test]
+    async fn a_paired_principal_owns_its_ops_and_nobody_else_steers_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let conn = connector_socket_path(tmp.path());
+        let (mut a, mut b) = (Client::via(&conn, &key(1)).await, Client::via(&conn, &key(2)).await);
+        let mut ssh = Client::hello(&socket_path(tmp.path())).await;
+        let job = serde_json::to_value(fake_job(&["x"; 40], 100)).unwrap();
+        a.send(&start("k1", "agent_job", job.clone())).await;
+        assert!(matches!(a.recv().await, Some(Msg::Started { status, .. }) if status == "running"));
+        assert_eq!(d.daemon.ops.meta("k1").unwrap().owner.as_deref(), Some(key(1).as_str()));
+        for (who, c) in [("another key", &mut b), ("an ssh session", &mut ssh)] {
+            c.send(&start("k1", "agent_job", job.clone())).await;
+            assert!(matches!(c.recv().await, Some(Msg::Started { status, .. }) if status.starts_with("error: forbidden:")), "{who}: start");
+            c.send(&Msg::Follow { id: "k1".into(), from_seq: 0 }).await;
+            assert!(matches!(c.recv().await, Some(Msg::Result { id, err: Some(e), .. }) if id == "k1" && e.starts_with("forbidden:")), "{who}: follow");
+            c.send(&Msg::Cancel { id: "k1".into() }).await;
+            assert!(matches!(c.recv().await, Some(Msg::Error(e)) if e.contains("forbidden:")), "{who}: cancel");
+            let e = c.run(&format!("bg-{}", who.len()), "blob_get", json!({"op": "k1"})).await.unwrap_err();
+            assert!(e.starts_with("forbidden:"), "{who}: blob_get: {e}");
+        }
+        assert_eq!(d.daemon.ops.status("k1").unwrap(), Some(Status::Running), "nobody else cancelled it");
+        a.send(&Msg::Cancel { id: "k1".into() }).await;
+        a.send(&Msg::Follow { id: "k1".into(), from_seq: 0 }).await;
+        assert_eq!(a.follow_to_end("k1").await.1, Err("cancelled".into()), "its owner still can");
+    }
+
+    #[tokio::test]
+    async fn ssh_sessions_keep_todays_rules_between_each_other() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let sock = socket_path(tmp.path());
+        let (mut a, mut b) = (Client::hello_as(&sock, "laptop-a:/a").await, Client::hello_as(&sock, "laptop-b:/b").await);
+        let job = serde_json::to_value(fake_job(&["x"; 5], 0)).unwrap();
+        a.send(&start("s1", "agent_job", job.clone())).await;
+        a.recv().await;
+        b.send(&start("s1", "agent_job", job)).await;
+        assert!(matches!(b.recv().await, Some(Msg::Started { status, .. }) if !status.starts_with("error")), "deduplicated across ssh sessions");
+        b.send(&Msg::Follow { id: "s1".into(), from_seq: 0 }).await;
+        assert!(b.follow_to_end("s1").await.1.is_ok(), "followed from another ssh session");
+    }
+
+    #[tokio::test]
+    async fn records_written_before_v3_still_match_their_ssh_laptop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        // What a v2 daemon left: a finished op without `owner`, a box and a job owned by a raw hello.client.
+        let laptop = "laptop-a:/home/a/dat";
+        let op = root.join("data/worker/ops/old1");
+        std::fs::create_dir_all(&op).unwrap();
+        std::fs::write(op.join("meta.json"), r#"{"op":"git","created":1,"job":null,"proxy_key":null}"#).unwrap();
+        std::fs::write(op.join("events.jsonl"), "").unwrap();
+        std::fs::write(op.join("result"), r#"{"ok":"f00d"}"#).unwrap();
+        std::fs::write(op.join("status"), "done").unwrap();
+        std::fs::create_dir_all(root.join("data/worker/owners")).unwrap();
+        std::fs::write(root.join("data/worker/owners/K-1"), laptop).unwrap();
+        std::fs::create_dir_all(root.join("data/worktrees/K-1")).unwrap();
+        std::fs::create_dir_all(root.join("data/jobs/job-1")).unwrap();
+        std::fs::write(root.join("data/jobs/job-1/.owner"), laptop).unwrap();
+        let _d = up(root).await;
+        let mut ssh = Client::hello_as(&socket_path(root), laptop).await;
+        ssh.send(&Msg::Follow { id: "old1".into(), from_seq: 0 }).await;
+        assert_eq!(ssh.follow_to_end("old1").await.1, Ok(json!("f00d")));
+        ssh.run("g1", "gate", gate_args(root, "K-1", "K-1", "vcs: local")).await.unwrap();
+        ssh.run("j1", "agent_job", serde_json::to_value(fake_job(&["x"], 0)).unwrap()).await.unwrap();
+        // A paired principal can't follow, reuse or take over any of it.
+        let mut k = Client::via(&connector_socket_path(root), &key(1)).await;
+        k.send(&Msg::Follow { id: "old1".into(), from_seq: 0 }).await;
+        assert!(matches!(k.recv().await, Some(Msg::Result { err: Some(e), .. }) if e.starts_with("forbidden:")));
+        assert!(k.run("g2", "gate", gate_args(root, "K-1", "K-1", "vcs: local")).await.unwrap_err().contains("belongs to another laptop"));
+        assert!(k.run("j2", "agent_job", serde_json::to_value(fake_job(&["x"], 0)).unwrap()).await.unwrap_err().contains("belongs to another laptop"));
+    }
+
+    /// Spec §5.3's `chunk` row: a tunnel takes chunks only from its op's session, and so only
+    /// from that op's principal (decision 6).
+    #[tokio::test]
+    async fn another_principal_cannot_feed_a_paired_tunnel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let conn = connector_socket_path(tmp.path());
+        let (mut a, mut b) = (Client::via(&conn, &key(1)).await, Client::via(&conn, &key(2)).await);
+        let r = crate::worker::proto::BlobRef::of("blobk", b"abc");
+        a.send(&start("p1", "blob_put", serde_json::to_value(&r).unwrap())).await;
+        files_asked_for(&mut a, "p1", "blob").await;
+        b.send(&Msg::chunk("p1", 0, b"xyz")).await;
+        assert!(matches!(b.recv().await, Some(Msg::Chunk { eof: true, .. })), "not b's tunnel: told to stop");
+        a.send(&Msg::chunk("p1", 0, b"abc")).await;
+        a.send(&Msg::chunk_eof("p1", 1)).await;
+        assert!(a.follow_to_end("p1").await.1.is_ok(), "a's own bytes went through, b's never did");
     }
 
     #[tokio::test]
