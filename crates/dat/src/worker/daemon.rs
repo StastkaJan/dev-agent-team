@@ -627,13 +627,30 @@ impl Daemon {
     fn open_session(self: Arc<Self>, stream: UnixStream, door: Door) {
         let id = self.next_session.fetch_add(1, Ordering::SeqCst);
         let this = self.clone();
+        // Registered before the task can run: an `end_session` (its own, or `cancel_principal`'s)
+        // always finds it, and nothing re-creates the entry afterwards (`add_task`).
+        let mut sessions = self.sessions.lock().unwrap();
         let task = tokio::spawn(async move {
             if let Err(e) = this.clone().session(id, stream, door).await {
                 eprintln!("worker daemon: session {id}: {e:#}");
             }
             this.end_session(id);
         });
-        self.sessions.lock().unwrap().entry(id).or_default().push(task.abort_handle());
+        sessions.insert(id, vec![task.abort_handle()]);
+    }
+
+    /// Adds a task to live session `sid`; false (and the task aborted) once it ended.
+    fn add_task(&self, sid: u64, task: AbortHandle) -> bool {
+        match self.sessions.lock().unwrap().get_mut(&sid) {
+            Some(tasks) => {
+                tasks.push(task);
+                true
+            }
+            None => {
+                task.abort();
+                false
+            }
+        }
     }
 
     fn end_session(&self, id: u64) {
@@ -679,6 +696,8 @@ impl Daemon {
                 refuse(r, w, format!("{} a preamble's principal is `key:` and 64 hex digits", proto::FORBIDDEN)).await
             }
             (Door::Connector, Msg::Via { principal, controller }) => {
+                // Before any await: a `cancel_principal` from now on ends this session.
+                self.principals.lock().unwrap().insert(sid, principal.clone());
                 let Some(second) = first_line(&mut r, &mut w, "hello after the preamble").await? else { return Ok(()) };
                 match proto::decode(&second) {
                     Ok(Msg::Hello { version, client }) => {
@@ -716,7 +735,9 @@ impl Daemon {
                 }
             }
         });
-        self.sessions.lock().unwrap().entry(sid).or_default().push(writer.abort_handle());
+        if !self.add_task(sid, writer.abort_handle()) {
+            return Ok(());
+        }
         self.handle_admin(sid, first, &tx).await;
         loop {
             match proto::read_line_capped(&mut r, LINE_MAX).await? {
@@ -765,7 +786,8 @@ impl Daemon {
         for id in live {
             match self.ops.meta(&id) {
                 Ok(m) if m.owner.as_deref() == Some(p) => match self.cancel(&id) {
-                    Ok(()) => n += 1,
+                    Ok(true) => n += 1,
+                    Ok(false) => {} // it ended on its own since the snapshot
                     Err(e) => eprintln!("worker daemon: cancel_principal: op {id}: {e:#}"),
                 },
                 Ok(_) => {}
@@ -800,11 +822,13 @@ impl Daemon {
         let mut rx = self.running.subscribe();
         let watcher = tokio::spawn(async move {
             loop {
-                let n = *rx.borrow_and_update();
+                rx.borrow_and_update();
+                // The count the grant was decided on: `Running(0)` always comes before `Drained`.
+                let (n, granted) = this.try_grant(sid);
                 if tx.send(Msg::Running(n as u64)).await.is_err() {
                     return;
                 }
-                if this.try_grant(sid) && tx.send(Msg::Drained(true)).await.is_err() {
+                if granted && tx.send(Msg::Drained(true)).await.is_err() {
                     return;
                 }
                 if rx.changed().await.is_err() {
@@ -812,22 +836,20 @@ impl Daemon {
                 }
             }
         });
-        let mut sessions = self.sessions.lock().unwrap();
-        match sessions.get_mut(&sid) {
-            Some(tasks) => tasks.push(watcher.abort_handle()),
-            None => watcher.abort(), // the session ended meanwhile; its drain is cleared
-        }
+        self.add_task(sid, watcher.abort_handle()); // aborted if the session ended: its drain is cleared
         Ok(())
     }
 
-    /// Grants `sid`'s waiting `if_idle` drain when no op runs, atomically with `start`'s check.
-    fn try_grant(&self, sid: u64) -> bool {
+    /// The running count, and whether `sid`'s waiting `if_idle` drain was granted on it (only
+    /// at 0), both under `start`'s locks.
+    fn try_grant(&self, sid: u64) -> (usize, bool) {
         let mut g = self.drain.lock().unwrap();
-        if g.waiting.as_ref().is_none_or(|(s, _)| *s != sid) || !self.live.lock().unwrap().is_empty() {
-            return false;
+        let n = self.live.lock().unwrap().len();
+        if n > 0 || g.waiting.as_ref().is_none_or(|(s, _)| *s != sid) {
+            return (n, false);
         }
         g.held = g.waiting.take();
-        true
+        (n, true)
     }
 
     /// Reads and dispatches; a separate writer task drains the session's queue, so a slow
@@ -858,9 +880,8 @@ impl Daemon {
                 }
             }
         });
-        self.sessions.lock().unwrap().entry(sid).or_default().push(writer.abort_handle());
-        if paired {
-            self.principals.lock().unwrap().insert(sid, client.clone());
+        if !self.add_task(sid, writer.abort_handle()) {
+            return Ok(()); // ended meanwhile (`cancel_principal`)
         }
         let me = Session { id: sid, client, paired, tx, follows: Arc::new(Semaphore::new(MAX_FOLLOWS)), status: Arc::new(Semaphore::new(1)) };
         loop {
@@ -1798,17 +1819,19 @@ impl Daemon {
         }
     }
 
-    fn cancel(&self, id: &str) -> Result<()> {
+    /// True when the op was running here and this stopped it.
+    fn cancel(&self, id: &str) -> Result<bool> {
         self.stop(id, Status::Cancelled, "cancelled")
     }
 
     /// Hourly cleanup: a running op no client followed for 24 h (spec §4.3).
     pub fn abandon(&self, id: &str) -> Result<()> {
-        self.stop(id, Status::Abandoned, "abandoned: no client followed it for 24 h")
+        self.stop(id, Status::Abandoned, "abandoned: no client followed it for 24 h").map(drop)
     }
 
     /// `finish` keeps the first verdict under its lock, so this can't mix with the op's own.
-    fn stop(&self, id: &str, status: Status, why: &str) -> Result<()> {
+    /// True when `id` was in `live` and this removed it.
+    fn stop(&self, id: &str, status: Status, why: &str) -> Result<bool> {
         let live = {
             let mut live = self.live.lock().unwrap();
             let l = live.remove(id);
@@ -1819,10 +1842,11 @@ impl Daemon {
             l.task.abort(); // drops the executor's future: containers and processes go with it
         }
         self.ops.finish(id, &Err(why.into()), status)?;
+        let was_live = live.is_some();
         if let Some(l) = live {
             l.notify.send_replace(u64::MAX);
         }
-        Ok(())
+        Ok(was_live)
     }
 }
 
@@ -3443,6 +3467,23 @@ exit 0
         assert!(!tmp.path().join("data/worker/ops/k1-late").exists());
         admin.send(&Msg::Admin(json!({"cancel_principal": "laptop-a"}))).await;
         assert!(matches!(admin.recv().await, Some(Msg::Error(e)) if e.contains("key:")), "only key principals are cancelled this way");
+    }
+
+    #[tokio::test]
+    async fn cancel_principal_ends_a_session_between_its_via_and_its_hello() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let conn = connector_socket_path(tmp.path());
+        let mut a = Client::connect(&conn).await;
+        a.send(&Msg::Via { principal: key(1), controller: "test-laptop".into() }).await;
+        tokio::time::sleep(Duration::from_millis(200)).await; // the daemon now waits for the hello
+        let mut admin = Client::admin(&conn, json!({"cancel_principal": key(1)})).await;
+        assert_eq!(admin.recv().await, Some(Msg::Ok(json!({"cancelled": 0}))));
+        let hello = Msg::Hello { version: proto::VERSION, client: "test".into() };
+        let job = serde_json::to_value(fake_job(&["x"; 20], 100)).unwrap();
+        a.send_raw(format!("{}\n{}\n", proto::encode(&hello), proto::encode(&start("late", "agent_job", job))).as_bytes()).await;
+        assert_eq!(a.recv().await, None, "the session was ended before its hello");
+        assert!(!tmp.path().join("data/worker/ops/late").exists(), "no op for the revoked key");
     }
 
     #[tokio::test]
