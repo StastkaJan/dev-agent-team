@@ -227,6 +227,22 @@ impl Drop for TunnelCleanup<'_> {
     }
 }
 
+/// `end_session` however a session task ends: returned, panicked, or aborted (even before its
+/// first poll, since the task owns it from the start). No drain, principal or tunnel outlives it.
+struct EndOnDrop(Arc<Daemon>, u64);
+
+impl Drop for EndOnDrop {
+    fn drop(&mut self) {
+        self.0.end_session(self.1);
+    }
+}
+
+/// `m`'s guard, poisoned or not: `end_session` runs while a panic unwinds, maybe one that
+/// poisoned `m`, and a second panic there would abort the daemon.
+fn unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// An admin session's drain (spec §9.4 step 3): while one is held, every `start` that would
 /// create an op is refused `updating:`. It lives only as long as its admin session.
 #[derive(Default)]
@@ -632,6 +648,33 @@ async fn first_line(r: &mut BufReader<OwnedReadHalf>, w: &mut OwnedWriteHalf, wh
     }
 }
 
+/// A session's writer task: writes `rx` to `w` until the queue closes or a write fails. Sending
+/// `true` on the returned `close` makes it write what is queued already, then shut `w`.
+fn spawn_writer(mut w: OwnedWriteHalf, mut rx: mpsc::Receiver<Msg>) -> (tokio::task::JoinHandle<()>, watch::Sender<bool>) {
+    let (close, mut closing) = watch::channel(false);
+    let writer = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = closing.changed() => {
+                    while let Ok(m) = rx.try_recv() {
+                        if proto::write_msg(&mut w, &m).await.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = w.shutdown().await;
+                    return;
+                }
+                m = rx.recv() => match m {
+                    Some(m) if proto::write_msg(&mut w, &m).await.is_ok() => {}
+                    _ => return,
+                },
+            }
+        }
+    });
+    (writer, close)
+}
+
 /// Writes the refusal `text`, then closes the session; the peer reads it before the close.
 async fn refuse(r: BufReader<OwnedReadHalf>, mut w: OwnedWriteHalf, text: String) -> Result<()> {
     proto::write_msg(&mut w, &Msg::Error(text)).await?;
@@ -707,11 +750,12 @@ impl Daemon {
         // Registered before the task can run: an `end_session` (its own, or `cancel_principal`'s)
         // always finds it, and nothing re-creates the entry afterwards (`add_task`).
         let mut sessions = self.sessions.lock().unwrap();
+        let end = EndOnDrop(self.clone(), id);
         let task = tokio::spawn(async move {
+            let _end = end;
             if let Err(e) = this.clone().session(id, stream, door).await {
                 eprintln!("worker daemon: session {id}: {e:#}");
             }
-            this.end_session(id);
         });
         sessions.insert(id, vec![task.abort_handle()]);
     }
@@ -730,14 +774,15 @@ impl Daemon {
         }
     }
 
+    /// Idempotent, and safe while a panic unwinds (`EndOnDrop`).
     fn end_session(&self, id: u64) {
-        let tasks = self.sessions.lock().unwrap().remove(&id);
+        let tasks = unpoisoned(&self.sessions).remove(&id);
         if let Some(tasks) = tasks {
             tasks.iter().for_each(AbortHandle::abort); // the writer goes with the reader
         }
-        self.principals.lock().unwrap().remove(&id);
+        unpoisoned(&self.principals).remove(&id);
         let lifted = {
-            let mut d = self.drain.lock().unwrap();
+            let mut d = unpoisoned(&self.drain);
             if d.waiting.as_ref().is_some_and(|(s, _)| *s == id) {
                 d.waiting = None;
             }
@@ -751,8 +796,8 @@ impl Daemon {
             eprintln!("worker daemon: drain lifted (its admin session ended)");
         }
         // Tunnels never outlive their connection: both gits fail, the laptop starts a new op.
-        self.pipes.lock().unwrap().retain(|_, (_, s)| *s != id);
-        self.tunnels.lock().unwrap().retain(|_, t| t.owner != Some(id) && t.op_session != id);
+        unpoisoned(&self.pipes).retain(|_, (_, s)| *s != id);
+        unpoisoned(&self.tunnels).retain(|_, t| t.owner != Some(id) && t.op_session != id);
     }
 
     async fn session(self: Arc<Self>, sid: u64, stream: UnixStream, door: Door) -> Result<()> {
@@ -817,17 +862,22 @@ impl Daemon {
         self.rpc_loop(sid, principal, paired, r, w).await
     }
 
-    /// An admin session (plan decision 2): `first`, then any further `admin` lines, each
-    /// answered `ok` or `error`; a drain also pushes `running` and `drained`.
-    async fn admin_session(self: Arc<Self>, sid: u64, first: Value, mut r: BufReader<OwnedReadHalf>, mut w: OwnedWriteHalf) -> Result<()> {
-        let (tx, mut rx) = mpsc::channel::<Msg>(OUT_CAP);
-        let writer = tokio::spawn(async move {
-            while let Some(m) = rx.recv().await {
-                if proto::write_msg(&mut w, &m).await.is_err() {
-                    return;
-                }
-            }
-        });
+    /// An admin session (plan decision 2): `first`, then any further `admin` lines.
+    ///
+    /// Replies, for R2's parser: every request line gets exactly one reply, `{"ok":…}` or
+    /// `{"error":…}`, in the order the requests came, so a client pairs them by count:
+    /// - `cancel_principal`: `{"ok":{"cancelled":N}}`;
+    /// - an accepted drain: `{"ok":{"drain":"held"}}` (needed mode), followed at once by
+    ///   `{"drained":true}`, or `{"ok":{"drain":"waiting"}}` (`if_idle`);
+    /// - a refused drain, a bad or unknown request: `{"error":"admin: …"}` (or the decode error).
+    ///
+    /// `{"running":N}` and `{"drained":true}` are pushes, never replies: the drain's watcher
+    /// sends `running` once after the drain's reply and at each change, and `drained` when an
+    /// `if_idle` drain is granted (always after a `running: 0`). Pushes may fall between later
+    /// replies; they are told apart by kind.
+    async fn admin_session(self: Arc<Self>, sid: u64, first: Value, mut r: BufReader<OwnedReadHalf>, w: OwnedWriteHalf) -> Result<()> {
+        let (tx, rx) = mpsc::channel::<Msg>(OUT_CAP);
+        let (writer, close) = spawn_writer(w, rx);
         if !self.add_task(sid, writer.abort_handle()) {
             return Ok(());
         }
@@ -841,7 +891,13 @@ impl Daemon {
                     Err(e) => { let _ = tx.send(Msg::Error(format!("{e:#}"))).await; }
                 },
                 Line::TooLong => {
-                    let _ = tx.send(too_long()).await;
+                    // Written before `end_session` aborts the writer.
+                    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                        let _ = tx.send(too_long()).await;
+                        let _ = close.send(true);
+                        let _ = writer.await;
+                    })
+                    .await;
                     drain(r).await;
                     bail!("a line longer than {LINE_MAX} bytes");
                 }
@@ -850,6 +906,11 @@ impl Daemon {
     }
 
     async fn handle_admin(self: &Arc<Self>, sid: u64, req: Value, tx: &mpsc::Sender<Msg>) {
+        // A panic a test can inject: what a bug's `unwrap` would do to the session task.
+        #[cfg(test)]
+        if req.get("panic_for_test").is_some() {
+            panic!("an admin request panicked (injected by a test)");
+        }
         if let Some(p) = req.get("cancel_principal") {
             let reply = match p.as_str().filter(|p| proto::is_key_principal(p)) {
                 Some(p) => Msg::Ok(json!({"cancelled": self.cancel_principal(p)})),
@@ -906,6 +967,14 @@ impl Daemon {
 
     /// Sets (needed mode) or waits for (`if_idle`) this session's drain, then pushes the
     /// running count at once and on each change, granting a waiting drain once it is 0.
+    ///
+    /// The count is `live`, and "no op runs" isn't strictly "no op work runs": `stop` removes a
+    /// cancelled op from `live` and aborts its task at once, but abort doesn't stop a
+    /// `spawn_blocking` closure, so a `box_files` staging copy (or a blob's `finish`, a result's
+    /// `spill`) may still run when `Running(0)` goes out. A restart then cuts it short, and the
+    /// next daemon's start-up sweeps (`files::sweep_incoming`, `blobs::drop_parts`) take what it
+    /// left half-done. R2 may count in-flight blocking work in `running` if it needs the strict
+    /// form.
     async fn start_drain(self: &Arc<Self>, sid: u64, d: Value, tx: &mpsc::Sender<Msg>) -> Result<()> {
         let req: DrainReq = serde_json::from_value(d).context("drain")?;
         let n = req.to.chars().count();
@@ -921,6 +990,8 @@ impl Daemon {
                 g.held = Some((sid, req.to));
             }
         }
+        // The request's reply, before the watcher can push anything (M2).
+        let _ = tx.send(Msg::Ok(json!({"drain": if req.if_idle { "waiting" } else { "held" }}))).await;
         if !req.if_idle {
             let _ = tx.send(Msg::Drained(true)).await;
         }
@@ -962,30 +1033,9 @@ impl Daemon {
     /// socket never blocks the reader and the reader never blocks the writer.
     /// Every line is capped at `LINE_MAX`: an over-long one ends this session (after an error
     /// the writer delivers), never the daemon.
-    async fn rpc_loop(self: Arc<Self>, sid: u64, client: String, paired: bool, mut r: BufReader<OwnedReadHalf>, mut w: OwnedWriteHalf) -> Result<()> {
-        let (tx, mut rx) = mpsc::channel::<Msg>(OUT_CAP);
-        // `close`: write what is queued already, then shut the socket's write side.
-        let (close, mut closing) = watch::channel(false);
-        let writer = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = closing.changed() => {
-                        while let Ok(m) = rx.try_recv() {
-                            if proto::write_msg(&mut w, &m).await.is_err() {
-                                return;
-                            }
-                        }
-                        let _ = w.shutdown().await;
-                        return;
-                    }
-                    m = rx.recv() => match m {
-                        Some(m) if proto::write_msg(&mut w, &m).await.is_ok() => {}
-                        _ => return,
-                    },
-                }
-            }
-        });
+    async fn rpc_loop(self: Arc<Self>, sid: u64, client: String, paired: bool, mut r: BufReader<OwnedReadHalf>, w: OwnedWriteHalf) -> Result<()> {
+        let (tx, rx) = mpsc::channel::<Msg>(OUT_CAP);
+        let (writer, close) = spawn_writer(w, rx);
         if !self.add_task(sid, writer.abort_handle()) {
             return Ok(()); // ended meanwhile (`cancel_principal`)
         }
@@ -3694,6 +3744,7 @@ exit 0
         a.send(&start("run1", "agent_job", serde_json::to_value(fake_job(&["x"; 20], 100)).unwrap())).await;
         a.recv().await;
         let mut admin = Client::admin(&conn, json!({"drain": {"to": "0.1.0-alpha.7"}})).await;
+        assert_eq!(admin.recv().await, Some(Msg::Ok(json!({"drain": "held"}))), "the request's own reply comes first");
         assert_eq!(admin.recv().await, Some(Msg::Drained(true)), "the needed mode sets its flag at once");
         assert_eq!(admin.recv().await, Some(Msg::Running(1)));
         let want = Msg::Started { id: "new1".into(), status: "error: updating: 0.1.0-alpha.7, waiting for 1 job".into(), seq: 0 };
@@ -3732,6 +3783,7 @@ exit 0
         a.send(&start("run1", "agent_job", serde_json::to_value(fake_job(&["x"; 10], 100)).unwrap())).await;
         a.recv().await;
         let mut admin = Client::admin(&conn, json!({"drain": {"to": "0.1.0-alpha.7", "if_idle": true}})).await;
+        assert_eq!(admin.recv().await, Some(Msg::Ok(json!({"drain": "waiting"}))), "accepted, not granted");
         assert_eq!(admin.recv().await, Some(Msg::Running(1)), "busy: no grant yet");
         a.send(&start("run2", "git", json!({"wt": "/x", "op": "head"}))).await;
         assert!(matches!(a.recv().await, Some(Msg::Started { status, .. }) if !status.contains("updating:")), "optional mode: normal until granted");
@@ -3747,11 +3799,139 @@ exit 0
     }
 
     #[tokio::test]
+    async fn a_panicking_admin_session_leaves_no_drain_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let conn = connector_socket_path(tmp.path());
+        let mut admin = Client::admin(&conn, json!({"drain": {"to": "x"}})).await;
+        while admin.recv().await != Some(Msg::Drained(true)) {}
+        admin.send(&Msg::Admin(json!({"panic_for_test": true}))).await;
+        let mut cleared = false;
+        for _ in 0..100 {
+            let gone = d.daemon.drain.lock().unwrap().held.is_none() && d.daemon.sessions.lock().unwrap().is_empty();
+            if gone {
+                cleared = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(cleared, "the drain and the session entry went with the panicked task");
+        while let Some(m) = admin.recv().await {
+            assert_eq!(m, Msg::Running(0), "only pushes, then the close");
+        }
+        let mut ssh = Client::hello(&socket_path(tmp.path())).await;
+        ssh.send(&start("after", "git", json!({"wt": "/x", "op": "head"}))).await;
+        assert!(matches!(ssh.recv().await, Some(Msg::Started { status, .. }) if !status.contains("updating:")));
+    }
+
+    /// An admin session's replies to its requests, in order, without the drain's pushes.
+    async fn admin_replies(c: &mut Client, n: usize) -> Vec<Msg> {
+        let mut got = vec![];
+        while got.len() < n {
+            match c.recv().await.expect("the admin session stays open") {
+                Msg::Running(_) | Msg::Drained(_) => {}
+                m => got.push(m),
+            }
+        }
+        got
+    }
+
+    #[tokio::test]
+    async fn every_admin_request_gets_one_reply_in_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let conn = connector_socket_path(tmp.path());
+        let mut a = Client::via(&conn, &key(1)).await;
+        a.send(&start("run1", "agent_job", serde_json::to_value(fake_job(&["x"; 20], 100)).unwrap())).await;
+        a.recv().await;
+        // Pipelined on one session: an accepted if_idle drain is answered before the next reply.
+        let mut admin = Client::admin(&conn, json!({"drain": {"to": "v9", "if_idle": true}})).await;
+        admin.send(&Msg::Admin(json!({"cancel_principal": key(9)}))).await;
+        admin.send(&Msg::Admin(json!({"drain": {"to": "v9"}}))).await;
+        admin.send(&Msg::Admin(json!({"bogus": 1}))).await;
+        let got = admin_replies(&mut admin, 4).await;
+        assert_eq!(got[0], Msg::Ok(json!({"drain": "waiting"})));
+        assert_eq!(got[1], Msg::Ok(json!({"cancelled": 0})));
+        assert!(matches!(&got[2], Msg::Error(e) if e.contains("this session already holds a drain")), "the double drain: {:?}", got[2]);
+        assert!(matches!(&got[3], Msg::Error(e) if e.contains("unknown request")), "{:?}", got[3]);
+    }
+
+    #[tokio::test]
+    async fn a_drain_names_a_version_of_1_to_64_printable_characters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let conn = connector_socket_path(tmp.path());
+        let mut admin = Client::admin(&conn, json!({"drain": {"to": ""}})).await;
+        for bad in ["x".repeat(65), "0.1\n0".into(), "a\u{7}b".into()] {
+            admin.send(&Msg::Admin(json!({"drain": {"to": bad}}))).await;
+        }
+        for (i, m) in admin_replies(&mut admin, 4).await.into_iter().enumerate() {
+            assert!(matches!(&m, Msg::Error(e) if e.contains("1 to 64 printable")), "#{i}: {m:?}");
+        }
+        assert!(d.daemon.drain.lock().unwrap().held.is_none() && d.daemon.drain.lock().unwrap().waiting.is_none());
+        admin.send(&Msg::Admin(json!({"drain": {"to": "y".repeat(64)}}))).await;
+        assert_eq!(admin_replies(&mut admin, 1).await, [Msg::Ok(json!({"drain": "held"}))], "64 is still fine");
+    }
+
+    #[tokio::test]
+    async fn an_if_idle_drain_whose_session_ends_before_the_grant_holds_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let conn = connector_socket_path(tmp.path());
+        let mut a = Client::via(&conn, &key(1)).await;
+        a.send(&start("run1", "agent_job", serde_json::to_value(fake_job(&["x"; 5], 100)).unwrap())).await;
+        a.recv().await;
+        let mut admin = Client::admin(&conn, json!({"drain": {"to": "v9", "if_idle": true}})).await;
+        assert_eq!(admin.recv().await, Some(Msg::Ok(json!({"drain": "waiting"}))));
+        drop(admin);
+        a.send(&Msg::Follow { id: "run1".into(), from_seq: 0 }).await;
+        assert!(a.follow_to_end("run1").await.1.is_ok());
+        // The ended session's watcher is gone: run1's end grants nothing.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        {
+            let g = d.daemon.drain.lock().unwrap();
+            assert!(g.held.is_none() && g.waiting.is_none());
+        }
+        a.send(&start("run2", "git", json!({"wt": "/x", "op": "head"}))).await;
+        assert!(matches!(a.recv().await, Some(Msg::Started { status, .. }) if !status.contains("updating:")), "later starts are admitted");
+    }
+
+    #[tokio::test]
+    async fn an_over_long_admin_line_is_answered_and_lifts_the_drain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let conn = connector_socket_path(tmp.path());
+        let mut admin = Client::admin(&conn, json!({"drain": {"to": "v9"}})).await;
+        while admin.recv().await != Some(Msg::Drained(true)) {}
+        let mut huge = vec![b'x'; proto::LINE_MAX + 1];
+        huge.push(b'\n');
+        admin.send_raw(&huge).await;
+        let mut too_long = false;
+        while let Some(m) = admin.recv().await {
+            match m {
+                Msg::Running(_) => {}
+                Msg::Error(e) if e.contains("longer than") => too_long = true,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(too_long, "the error was written before the session closed");
+        // The write side closes first; the session ends after a brief drain of the input.
+        for _ in 0..150 {
+            if d.daemon.drain.lock().unwrap().held.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(d.daemon.drain.lock().unwrap().held.is_none(), "the drain went with its session");
+    }
+
+    #[tokio::test]
     async fn one_drain_at_a_time() {
         let tmp = tempfile::tempdir().unwrap();
         let _d = up(tmp.path()).await;
         let conn = connector_socket_path(tmp.path());
         let mut first = Client::admin(&conn, json!({"drain": {"to": "x"}})).await;
+        assert_eq!(first.recv().await, Some(Msg::Ok(json!({"drain": "held"}))));
         assert_eq!(first.recv().await, Some(Msg::Drained(true)));
         let mut second = Client::admin(&conn, json!({"drain": {"to": "y"}})).await;
         assert!(matches!(second.recv().await, Some(Msg::Error(e)) if e.contains("another admin session")));
