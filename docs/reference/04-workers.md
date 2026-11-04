@@ -24,6 +24,13 @@ Before a step that needs the worker, the laptop probes it (one handshake) and ju
 against this laptop's setup contexts (`worker::stale`). A worker that does not answer, drains, or has
 stale images makes the run wait in `WAITING_HOST` instead of failing.
 
+Roles with MCP run on workers too, but the gateway, its grants and the upstream credentials
+stay on the laptop. Prefetch runs on the laptop and travels in the job input. For live calls the
+agent calls a forwarder container on the worker (`dat-mcp forward`), which hands each request to
+the daemon over a unix socket; the daemon sends it as an `mcp_call` message on the job's laptop
+connection, and the laptop's relay checks it against the op's grant and posts it to the gateway on
+`127.0.0.1:8782`. No port is opened on either machine's network.
+
 Short-lived tool connections (`ToolConn`) serve `dat worker status | check | setup`, `dat doctor`,
 `dat stack ls` and the app's Settings → Workers tab. Setup itself also runs plain shell commands over
 the owner's ssh login (`setup-labels`, `setup-image`), never over the RPC.
@@ -37,6 +44,10 @@ flowchart LR
     CLI["dat worker status/check/setup"] --> TC["ToolConn"]
     SRC["source checkout"]
     DL["Docker (local runs)"]
+    RLY["mcp_relay (grant check)"]
+    GW["dat-mcp gateway 127.0.0.1:8782"]
+    RE --> RLY
+    RLY --> GW
   end
   subgraph Net["ssh"]
     SSH["ssh user@host dat worker rpc --root R"]
@@ -48,6 +59,8 @@ flowchart LR
     LE --> DW["Docker + Sysbox (agents, gates, box)"]
     D --> BARE["bare repos data/repos"]
     D --> BL["blobs data/worker/blobs"]
+    FW["forwarder dat-mcp-fwd-ROOT"] -->|"data/worker/mcp/fwd.sock"| D
+    DW -->|"agent MCP calls"| FW
   end
   RE --> SSH
   TC --> SSH
@@ -59,7 +72,7 @@ flowchart LR
 
 | Term | Meaning in code |
 |---|---|
-| Laptop | The machine running `dat serve`; owns the DB and the run. `client_id` = `<hostname>:<root>` ([mod.rs:96](../../crates/dat/src/worker/mod.rs#L96)). |
+| Laptop | The machine running `dat serve`; owns the DB and the run. `client_id` = `<hostname>:<root>` ([mod.rs:98](../../crates/dat/src/worker/mod.rs#L98)). |
 | Worker | Entry in `workers:` of `config/local/<profile>/profile.yaml`, type `profile::Worker` ([profile.rs:350](../../crates/dat/src/profile.rs#L350)): `ssh`, `root`, `jobs` (default 3), `drain`, `command`. |
 | Worker root | dat root on the worker (`--root`). Holds `data/worker/`, `data/worktrees/`, `data/repos/`, `data/jobs/`, `data/boxes/`. No bundle, no profile, no DB. |
 | Transport | Process that speaks the RPC on stdio: `ssh … dat worker rpc --root <root>` or a `command:` argv ([profile.rs:486](../../crates/dat/src/profile.rs#L486)). |
@@ -74,7 +87,7 @@ flowchart LR
 | Owner | The laptop (`client_id`) that first touched a box key or job id: `data/worker/owners/<key>`, `data/jobs/<job>/.owner`. Others are refused. |
 | Turn | Per-worktree-key async mutex on the daemon: agent jobs, gates, git and `box_files` staging on one key run one at a time. |
 | Staged files | `files:` contents shipped by the laptop into `data/worker/files/<key>`, copied into a box at its start. |
-| Setup images | `dat/box`, `dat/egress`, `dat/proxy`, `dat/agent-base`, `dat/agent-playwright` ([status.rs:30](../../crates/dat/src/worker/status.rs#L30)); built only by `dat worker setup`. |
+| Setup images | `dat/box`, `dat/egress`, `dat/proxy`, `dat/mcp`, `dat/agent-base`, `dat/agent-playwright` ([status.rs:30](../../crates/dat/src/worker/status.rs#L30)); built only by `dat worker setup`. |
 | Drain | `drain: true`: the worker takes no new runs (`check_worker` returns `HostUnavailable`, so an explicit `--on` fails and a default placement waits); runs already there continue. |
 | Host | `host::Host` (`Local` or `Worker(name)`) in `ctx.host`; `local` is reserved and no worker may take it ([host.rs:11](../../crates/dat/src/host.rs#L11)). `set_host` is the only writer of `ctx.worker` ([host.rs:58](../../crates/dat/src/host.rs#L58)). |
 | `run_on` | Default host in the local profile or local repos layer; a `Default` run is placed when its repo is known. See [01-orchestrator.md](01-orchestrator.md). |
@@ -82,6 +95,10 @@ flowchart LR
 | Blob | Payload over `BLOB_INLINE_MAX` (1 MiB): an upload in `data/worker/blobs/<id>` or a spilled result in `ops/<id>/result.blob`, named by `BlobRef { id, size, sha256 }`. |
 | Stale image | A setup image whose `dat.setup` label is not this laptop's context digest (`worker::stale`). |
 | Cleanup | A row in the laptop's `cleanup` table: a finished PR review's checkout and refs still to remove on its host. |
+| Forwarder | Container `dat-mcp-fwd-<root id>` (image `dat/mcp`, `dat-mcp forward`) on `dat-agents`: the MCP endpoint of the worker's agents. No port published, no policy. |
+| Route | Worker daemon entry `bearer key → (op, laptop, servers, session)` for one MCP job (`mcp_fwd::Routes`), added at the job's start, removed at its end. |
+| MCP relay | Laptop side (`mcp_relay::Relay`): per op, the grant a worker's `McpCall` must match before it goes to the gateway. Not the `dat worker relay` of git tunnels. |
+| Worker grant | Laptop record `data/mcp/worker/<id>.json` of a worker job's MCP key and tools; its grant file is live from the job's start until revoke (see [07-config-chat-mcp.md](07-config-chat-mcp.md)). `RemoteOp.mcp_grant` holds the id. |
 | Loopback worker | A worker root on the same machine, reached by `command: [dat, worker, rpc, --root, /tmp/w]`; shares Docker with the laptop. |
 
 ## Components
@@ -93,6 +110,8 @@ flowchart TB
     hostrs["host.rs Host, HostChoice, set_host"]
     review["review.rs review_context, self_review"]
     remote["remote.rs RemoteExecutor + Conn (probe, images_ready, blobs)"]
+    relayM["mcp_relay.rs Relay (op grants, gateway POST)"]
+    gwL["dat-mcp gateway (07)"]
     staleL["stale.rs verdict, needed, images.json"]
     client["client.rs ToolConn"]
     cli["cli.rs list/add/rm/drain/check/status"]
@@ -117,6 +136,8 @@ flowchart TB
     statusW["status.rs gather, capacity, checks"]
     tunnelW["tunnel.rs init_bare, fetch, upload_pack"]
     local["executor LocalExecutor + stack.rs"]
+    fwd["mcp_fwd.rs Routes, fwd.sock, forwarder container"]
+    fwdC["dat-mcp forward container"]
   end
   flow --> remote
   flow --> hostrs
@@ -151,6 +172,13 @@ flowchart TB
   daemon --> local
   local --> filesW
   local --> imagesW
+  remote --> relayM
+  relayM --> gwL
+  relayM -->|"blob_get, blob_put"| remote
+  daemon --> fwd
+  fwd --> blobsW
+  fwdC -->|"FwdRequest line"| fwd
+  local -->|"agent calls http://dat-mcp-fwd-ROOT:8080"| fwdC
 ```
 
 ## Module reference
@@ -159,28 +187,29 @@ flowchart TB
 
 Shared error types and identity helpers.
 
-- `RESTARTED` text and `WorkerRestarted` error: an op the daemon failed at startup ([mod.rs:22](../../crates/dat/src/worker/mod.rs#L22), [mod.rs:26](../../crates/dat/src/worker/mod.rs#L26)).
-- `VersionMismatch { worker, theirs }`: never retried ([mod.rs:37](../../crates/dat/src/worker/mod.rs#L37)).
-- `WorkerLost { worker, secs, last }`: no connection for longer than `Timing::give_up` ([mod.rs:52](../../crates/dat/src/worker/mod.rs#L52)).
-- `hostname()` reads `/proc/sys/kernel/hostname` ([mod.rs:66](../../crates/dat/src/worker/mod.rs#L66)).
-- `digest()`: FNV-1a 64 as 16 hex digits; used for setup context labels and the workers-file revision ([mod.rs:76](../../crates/dat/src/worker/mod.rs#L76)).
-- `version()`: `CARGO_PKG_VERSION+<digest of the binary>`, so a rebuild with the same crate version still counts as different ([mod.rs:87](../../crates/dat/src/worker/mod.rs#L87)).
-- `client_id(root)` = `hostname:root` ([mod.rs:96](../../crates/dat/src/worker/mod.rs#L96)).
-- `settled_err(e)`: true unless `WorkerLost` or `VersionMismatch`; only then may the laptop forget the op ([mod.rs:102](../../crates/dat/src/worker/mod.rs#L102)).
+- `RESTARTED` text and `WorkerRestarted` error: an op the daemon failed at startup ([mod.rs:24](../../crates/dat/src/worker/mod.rs#L24), [mod.rs:28](../../crates/dat/src/worker/mod.rs#L28)).
+- `VersionMismatch { worker, theirs }`: never retried ([mod.rs:39](../../crates/dat/src/worker/mod.rs#L39)).
+- `WorkerLost { worker, secs, last }`: no connection for longer than `Timing::give_up` ([mod.rs:54](../../crates/dat/src/worker/mod.rs#L54)).
+- `hostname()` reads `/proc/sys/kernel/hostname` ([mod.rs:68](../../crates/dat/src/worker/mod.rs#L68)).
+- `digest()`: FNV-1a 64 as 16 hex digits; used for setup context labels and the workers-file revision ([mod.rs:78](../../crates/dat/src/worker/mod.rs#L78)).
+- `version()`: `CARGO_PKG_VERSION+<digest of the binary>`, so a rebuild with the same crate version still counts as different ([mod.rs:89](../../crates/dat/src/worker/mod.rs#L89)).
+- `client_id(root)` = `hostname:root` ([mod.rs:98](../../crates/dat/src/worker/mod.rs#L98)).
+- `settled_err(e)`: true unless `WorkerLost` or `VersionMismatch`; only then may the laptop forget the op ([mod.rs:104](../../crates/dat/src/worker/mod.rs#L104)).
 
 ### proto.rs
 
 Wire format: one JSON object per line, `{"<kind>": …}`; the handshake is `{"op":"hello",…}`.
 
-- `VERSION = 2` (2 added blobs, `GitOp::ChangedFiles`, detached `prepare_worktree`) ([proto.rs:13](../../crates/dat/src/worker/proto.rs#L13)); `BLOB_INLINE_MAX = 1 MiB`, `BLOB_MAX = 256 MiB` ([proto.rs:15](../../crates/dat/src/worker/proto.rs#L15), [proto.rs:17](../../crates/dat/src/worker/proto.rs#L17)); `CHUNK_MAX = 1 MiB`, `LINE_MAX = 4 MiB` ([proto.rs:19](../../crates/dat/src/worker/proto.rs#L19), [proto.rs:21](../../crates/dat/src/worker/proto.rs#L21)).
-- `BlobRef { id, size, sha256 }`; `check` wants a `valid_id`, at most 256 MiB, 64 lowercase hex ([proto.rs:25](../../crates/dat/src/worker/proto.rs#L25)). `sha256_hex` ([proto.rs:47](../../crates/dat/src/worker/proto.rs#L47)); `blob_result` wraps as `{"$blob": ref}`, `as_blob_result` reads back only that exact one-key wrapper ([proto.rs:52](../../crates/dat/src/worker/proto.rs#L52), [proto.rs:57](../../crates/dat/src/worker/proto.rs#L57)).
-- `enum Msg` ([proto.rs:64](../../crates/dat/src/worker/proto.rs#L64)); see [Protocol](#protocol).
-- `Msg::chunk` asserts `len <= CHUNK_MAX`; `chunk_eof` ([proto.rs:124](../../crates/dat/src/worker/proto.rs#L124)).
-- `encode` / `decode` ([proto.rs:135](../../crates/dat/src/worker/proto.rs#L135), [proto.rs:142](../../crates/dat/src/worker/proto.rs#L142)); `decode` refuses a hello without a u32 version.
-- `unb64` checks the base64 length before decoding ([proto.rs:152](../../crates/dat/src/worker/proto.rs#L152)).
-- `read_line_capped` returns `Text`, `TooLong` or `Eof` without buffering past `max` ([proto.rs:179](../../crates/dat/src/worker/proto.rs#L179)). A `TooLong` ends the session/connection.
-- `SeqGate::accept`: duplicate seq → `false`, gap → error ([proto.rs:203](../../crates/dat/src/worker/proto.rs#L203)).
-- `check_hello_reply`: version mismatch → `VersionMismatch`, returns the worker's own name ([proto.rs:224](../../crates/dat/src/worker/proto.rs#L224)).
+- `VERSION = 3` (2 added blobs, `GitOp::ChangedFiles`, detached `prepare_worktree`; 3 added `mcp_call`, `mcp_reply`, `blob_get` of a stored blob, `mcp_probe`) ([proto.rs:14](../../crates/dat/src/worker/proto.rs#L14)); `BLOB_INLINE_MAX = 1 MiB`, `BLOB_MAX = 256 MiB` ([proto.rs:16](../../crates/dat/src/worker/proto.rs#L16), [proto.rs:18](../../crates/dat/src/worker/proto.rs#L18)); `CHUNK_MAX = 1 MiB`, `LINE_MAX = 4 MiB` ([proto.rs:20](../../crates/dat/src/worker/proto.rs#L20), [proto.rs:22](../../crates/dat/src/worker/proto.rs#L22)).
+- `BlobRef { id, size, sha256 }`; `check` wants a `valid_id`, at most 256 MiB, 64 lowercase hex ([proto.rs:26](../../crates/dat/src/worker/proto.rs#L26)). `sha256_hex` ([proto.rs:48](../../crates/dat/src/worker/proto.rs#L48)); `blob_result` wraps as `{"$blob": ref}`, `as_blob_result` reads back only that exact one-key wrapper ([proto.rs:53](../../crates/dat/src/worker/proto.rs#L53), [proto.rs:106](../../crates/dat/src/worker/proto.rs#L106)).
+- `McpCall { req, op, server, headers, body | blob }` (worker → laptop) and `McpReply { req, status, headers, body | blob }` ([proto.rs:61](../../crates/dat/src/worker/proto.rs#L61), [proto.rs:75](../../crates/dat/src/worker/proto.rs#L75)): messages, never op events, so nothing stores them; bodies base64, over `BLOB_INLINE_MAX` a blob. `McpReply::rpc` builds a JSON-RPC error over HTTP 200 ([proto.rs:87](../../crates/dat/src/worker/proto.rs#L87)). `Debug` of both leaves out headers and body.
+- `enum Msg` ([proto.rs:113](../../crates/dat/src/worker/proto.rs#L113)); see [Protocol](#protocol).
+- `Msg::chunk` asserts `len <= CHUNK_MAX`; `chunk_eof` ([proto.rs:177](../../crates/dat/src/worker/proto.rs#L177)).
+- `encode` / `decode` ([proto.rs:188](../../crates/dat/src/worker/proto.rs#L188), [proto.rs:195](../../crates/dat/src/worker/proto.rs#L195)); `decode` refuses a hello without a u32 version.
+- `unb64` checks the base64 length before decoding ([proto.rs:205](../../crates/dat/src/worker/proto.rs#L205)).
+- `read_line_capped` returns `Text`, `TooLong` or `Eof` without buffering past `max` ([proto.rs:232](../../crates/dat/src/worker/proto.rs#L232)). A `TooLong` ends the session/connection.
+- `SeqGate::accept`: duplicate seq → `false`, gap → error ([proto.rs:256](../../crates/dat/src/worker/proto.rs#L256)).
+- `check_hello_reply`: version mismatch → `VersionMismatch`, returns the worker's own name ([proto.rs:277](../../crates/dat/src/worker/proto.rs#L277)).
 
 ### pipe.rs
 
@@ -195,29 +224,31 @@ Thread-based byte pipes; nothing parsed.
 
 Owns all work on a worker. Every value from a laptop is checked here before the executor sees it.
 
-- Constants ([daemon.rs:31](../../crates/dat/src/worker/daemon.rs#L31)–[daemon.rs:111](../../crates/dat/src/worker/daemon.rs#L111)): `OUT_CAP` 256, `HELLO_TIMEOUT` 30 s, `MAX_FOLLOWS` 64 per connection, `TUNNEL_STALL` 15 s, `FILES_WAIT` 60 s, `FILES_DEADLINE` 120 s, `FILES_AT_ONCE` 4, `STATUS_AT_ONCE` 2, `STAGED_STALE` 1 h, `FILES_ORPHANED` 24 h, `BLOB_DEADLINE` 600 s per upload, `BLOBS_AT_ONCE` 4 worker-wide ([daemon.rs:101](../../crates/dat/src/worker/daemon.rs#L101), [daemon.rs:103](../../crates/dat/src/worker/daemon.rs#L103)); `LEFTOVER_GATES_LIMIT` 60 s ([daemon.rs:397](../../crates/dat/src/worker/daemon.rs#L397)).
+- Constants ([daemon.rs:31](../../crates/dat/src/worker/daemon.rs#L31)–[daemon.rs:118](../../crates/dat/src/worker/daemon.rs#L118)): `OUT_CAP` 256, `HELLO_TIMEOUT` 30 s, `MAX_FOLLOWS` 64 per connection, `TUNNEL_STALL` 15 s, `FILES_WAIT` 60 s, `FILES_DEADLINE` 120 s, `FILES_AT_ONCE` 4, `STATUS_AT_ONCE` 2, `STAGED_STALE` 1 h, `FILES_ORPHANED` 24 h, `BLOB_DEADLINE` 600 s per upload, `BLOBS_AT_ONCE` 4 worker-wide ([daemon.rs:108](../../crates/dat/src/worker/daemon.rs#L108), [daemon.rs:110](../../crates/dat/src/worker/daemon.rs#L110)); `LEFTOVER_GATES_LIMIT` 60 s ([daemon.rs:413](../../crates/dat/src/worker/daemon.rs#L413)).
 - `socket_path` = `data/worker/daemon.sock` ([daemon.rs:37](../../crates/dat/src/worker/daemon.rs#L37)).
-- `Session` (id, client, outgoing queue, follow and status semaphores) ([daemon.rs:43](../../crates/dat/src/worker/daemon.rs#L43)); `Live` (watch of next seq, task handle) ([daemon.rs:63](../../crates/dat/src/worker/daemon.rs#L63)); `Tunnel` ([daemon.rs:70](../../crates/dat/src/worker/daemon.rs#L70)); `Daemon` ([daemon.rs:133](../../crates/dat/src/worker/daemon.rs#L133)).
-- `run(root)`: takes `daemon.lock`, builds `LocalExecutor { boxes: worker_boxes(root), owned_only: true }`, writes `daemon.pid`, `serve`, then an hourly loop: thaw, `ops.cleanup` + `abandon`, `drop_orphaned_files`, `blobs::sweep` ([daemon.rs:286](../../crates/dat/src/worker/daemon.rs#L286), [daemon.rs:310](../../crates/dat/src/worker/daemon.rs#L310)).
-- `serve`: dir 0700, `OpStore`, `fail_running`, with host docker: `thaw`, `remove_stale_with`, `stop_crashed_shells`; then `boxshell::reap_leftovers`, `files::sweep_incoming`, `blobs::drop_parts`, `images::sweep_contexts`; bind socket 0600; accept loop ([daemon.rs:216](../../crates/dat/src/worker/daemon.rs#L216), [daemon.rs:240](../../crates/dat/src/worker/daemon.rs#L240)).
-- `lock_root` ([daemon.rs:273](../../crates/dat/src/worker/daemon.rs#L273)); `remove_stale_with` removes this root's `dat.job` containers, lost jobs' proxy allowlists, leftover gates ([daemon.rs:345](../../crates/dat/src/worker/daemon.rs#L345)).
-- `worker_boxes` / `worker_jobs_max`: the owner's `boxes:` and `jobs_max` in `<root>/config/local/worker/profile.yaml` ([daemon.rs:401](../../crates/dat/src/worker/daemon.rs#L401), [daemon.rs:417](../../crates/dat/src/worker/daemon.rs#L417)). `jobs_max` is only reported.
-- `session`: first line must be `hello` (or `relay`) within `HELLO_TIMEOUT`; replies `ok` with its version even on mismatch, then closes ([daemon.rs:558](../../crates/dat/src/worker/daemon.rs#L558)).
-- `rpc_loop`: reader dispatches, separate writer drains the queue ([daemon.rs:591](../../crates/dat/src/worker/daemon.rs#L591)); `handle` ([daemon.rs:638](../../crates/dat/src/worker/daemon.rs#L638)).
-- `start`: creates the op unless the id exists (idempotent); for `agent_job` the daemon picks the `proxy_key` and claims the job id ([daemon.rs:671](../../crates/dat/src/worker/daemon.rs#L671)). Ops run in `CatchPanic` so a panic becomes a failed op without the payload ([daemon.rs:500](../../crates/dat/src/worker/daemon.rs#L500)). An `Ok` result goes through `spill` first ([daemon.rs:710](../../crates/dat/src/worker/daemon.rs#L710)).
-- `spill`: a result over `BLOB_INLINE_MAX` of JSON is written to the op's `result.blob` (refused over 256 MiB) and the op's result becomes `{"$blob": …}` ([daemon.rs:729](../../crates/dat/src/worker/daemon.rs#L729)).
-- `emit` appends an event and wakes followers ([daemon.rs:755](../../crates/dat/src/worker/daemon.rs#L755)); `box_sink` wraps stack events as `{"box": kind, "data": …}` ([daemon.rs:772](../../crates/dat/src/worker/daemon.rs#L772)).
-- `own_worktree`: path must be a real dir directly in `data/worktrees`, named by a valid key, not `chat`, and claimable by this client ([daemon.rs:780](../../crates/dat/src/worker/daemon.rs#L780)). `turn(key)` ([daemon.rs:794](../../crates/dat/src/worker/daemon.rs#L794)).
-- Ownership: `claim` ([daemon.rs:880](../../crates/dat/src/worker/daemon.rs#L880)), `release` ([daemon.rs:895](../../crates/dat/src/worker/daemon.rs#L895)), `claim_job` ([daemon.rs:907](../../crates/dat/src/worker/daemon.rs#L907)), `owners` ([daemon.rs:920](../../crates/dat/src/worker/daemon.rs#L920)).
-- `status` (refuse if one in flight on this connection or 2 worker-wide) / `answer_status` ([daemon.rs:947](../../crates/dat/src/worker/daemon.rs#L947), [daemon.rs:971](../../crates/dat/src/worker/daemon.rs#L971)).
-- `run_op`: op name dispatch ([daemon.rs:985](../../crates/dat/src/worker/daemon.rs#L985)); see [Daemon request dispatch](#daemon-request-dispatch). `agent_job` with `input_blob` takes the blob (owner and digest checked, then deleted) into `input`; both set is refused ([daemon.rs:991](../../crates/dat/src/worker/daemon.rs#L991)). `git` checks `ChangedFiles { base }` as a commit id ([daemon.rs:1011](../../crates/dat/src/worker/daemon.rs#L1011)). `prepare_worktree` with `detached` wants an empty branch and a commit id ([daemon.rs:1025](../../crates/dat/src/worker/daemon.rs#L1025)).
-- `blob_put`: `BlobRef::check`, a `BLOBS_AT_ONCE` slot (60 s wait), `blobs::Incoming`, chunks streamed to disk via `receive_chunks`, `finish` off the runtime; result `{"blob": id}` ([daemon.rs:1093](../../crates/dat/src/worker/daemon.rs#L1093)). `blob_get`: streams op `<op>`'s `result.blob` back with `tunnel::pump_out` on this op's tunnel id; any session may read it by the random op id ([daemon.rs:1106](../../crates/dat/src/worker/daemon.rs#L1106)).
-- `check_gate`: key, file manifest, own worktree, drops `repo.source`, refuses `setup_host`, checks `stack.files` vs shipped files, preload image entries, repo image, base sha ([daemon.rs:1124](../../crates/dat/src/worker/daemon.rs#L1124)). `check_shell` for a job's box shell ([daemon.rs:1158](../../crates/dat/src/worker/daemon.rs#L1158)).
-- `agent_job`: validates ids, token var, image; refuses laptop `/refs` paths and mounts its own copies (`ref_mounts`, max 256); emits `refs_missing`; redacts the token from lines, error and result ([daemon.rs:1172](../../crates/dat/src/worker/daemon.rs#L1172), [daemon.rs:1206](../../crates/dat/src/worker/daemon.rs#L1206)).
-- Tunnels: `relay_session` ([daemon.rs:1222](../../crates/dat/src/worker/daemon.rs#L1222)), `drop_tunnel` ([daemon.rs:1237](../../crates/dat/src/worker/daemon.rs#L1237)), `chunk_in` ([daemon.rs:1251](../../crates/dat/src/worker/daemon.rs#L1251)).
-- `sync` (laptop→worker git), `upload_pack` (worker→laptop), `box_files` (takes a `FILES_AT_ONCE` slot, buffers in RAM), `receive_chunks` (shared by `box_files` and `blob_put`: sends the `ask` event, then hands each chunk to a sink; `FILES_WAIT` per chunk, a caller deadline overall, never more than the declared total) ([daemon.rs:1312](../../crates/dat/src/worker/daemon.rs#L1312), [daemon.rs:1361](../../crates/dat/src/worker/daemon.rs#L1361), [daemon.rs:1390](../../crates/dat/src/worker/daemon.rs#L1390), [daemon.rs:1422](../../crates/dat/src/worker/daemon.rs#L1422)).
-- `follow` / `follow_inner`: stored events from `from_seq`, then live ones, then the result; touches `followed` ([daemon.rs:1462](../../crates/dat/src/worker/daemon.rs#L1462)).
-- `cancel`, `abandon`, `stop` ([daemon.rs:1507](../../crates/dat/src/worker/daemon.rs#L1507)–[daemon.rs:1517](../../crates/dat/src/worker/daemon.rs#L1517)): abort the task (drops the executor future and its containers), write the verdict.
+- `Session` (id, client, outgoing queue, follow and status semaphores) ([daemon.rs:43](../../crates/dat/src/worker/daemon.rs#L43)); `Live` (watch of next seq, task handle) ([daemon.rs:70](../../crates/dat/src/worker/daemon.rs#L70)); `Tunnel` ([daemon.rs:77](../../crates/dat/src/worker/daemon.rs#L77)); `Daemon` ([daemon.rs:140](../../crates/dat/src/worker/daemon.rs#L140)).
+- `run(root)`: takes `daemon.lock`, builds `LocalExecutor { boxes: worker_boxes(root), owned_only: true }`, writes `daemon.pid`, `serve`, then an hourly loop: thaw, `ops.cleanup` + `abandon`, `drop_orphaned_files`, `blobs::sweep` ([daemon.rs:302](../../crates/dat/src/worker/daemon.rs#L302), [daemon.rs:326](../../crates/dat/src/worker/daemon.rs#L326)).
+- `serve`: dir 0700, `OpStore`, `fail_running`, with host docker: `thaw`, `remove_stale_with`, `stop_crashed_shells`; then `boxshell::reap_leftovers`, `files::sweep_incoming`, `blobs::drop_parts`, `images::sweep_contexts`; bind socket 0600; accept loop ([daemon.rs:230](../../crates/dat/src/worker/daemon.rs#L230), [daemon.rs:254](../../crates/dat/src/worker/daemon.rs#L254)).
+- `lock_root` ([daemon.rs:289](../../crates/dat/src/worker/daemon.rs#L289)); `remove_stale_with` removes this root's `dat.job` containers, lost jobs' proxy allowlists, leftover gates ([daemon.rs:361](../../crates/dat/src/worker/daemon.rs#L361)).
+- `worker_boxes` / `worker_jobs_max`: the owner's `boxes:` and `jobs_max` in `<root>/config/local/worker/profile.yaml` ([daemon.rs:417](../../crates/dat/src/worker/daemon.rs#L417), [daemon.rs:433](../../crates/dat/src/worker/daemon.rs#L433)). `jobs_max` is only reported.
+- `session`: first line must be `hello` (or `relay`) within `HELLO_TIMEOUT`; replies `ok` with its version even on mismatch, then closes ([daemon.rs:581](../../crates/dat/src/worker/daemon.rs#L581)).
+- `rpc_loop`: reader dispatches, separate writer drains the queue ([daemon.rs:614](../../crates/dat/src/worker/daemon.rs#L614)); `handle` ([daemon.rs:661](../../crates/dat/src/worker/daemon.rs#L661)).
+- `start`: creates the op unless the id exists (idempotent); for `agent_job` the daemon picks the `proxy_key` and claims the job id ([daemon.rs:707](../../crates/dat/src/worker/daemon.rs#L707)). Ops run in `CatchPanic` so a panic becomes a failed op without the payload ([daemon.rs:521](../../crates/dat/src/worker/daemon.rs#L521)). An `Ok` result goes through `spill` first ([daemon.rs:750](../../crates/dat/src/worker/daemon.rs#L750)).
+- `spill`: a result over `BLOB_INLINE_MAX` of JSON is written to the op's `result.blob` (refused over 256 MiB) and the op's result becomes `{"$blob": …}` ([daemon.rs:769](../../crates/dat/src/worker/daemon.rs#L769)).
+- `emit` appends an event and wakes followers ([daemon.rs:795](../../crates/dat/src/worker/daemon.rs#L795)); `box_sink` wraps stack events as `{"box": kind, "data": …}` ([daemon.rs:812](../../crates/dat/src/worker/daemon.rs#L812)).
+- `own_worktree`: path must be a real dir directly in `data/worktrees`, named by a valid key, not `chat`, and claimable by this client ([daemon.rs:820](../../crates/dat/src/worker/daemon.rs#L820)). `turn(key)` ([daemon.rs:834](../../crates/dat/src/worker/daemon.rs#L834)).
+- Ownership: `claim` ([daemon.rs:920](../../crates/dat/src/worker/daemon.rs#L920)), `release` ([daemon.rs:935](../../crates/dat/src/worker/daemon.rs#L935)), `claim_job` ([daemon.rs:947](../../crates/dat/src/worker/daemon.rs#L947)), `owners` ([daemon.rs:960](../../crates/dat/src/worker/daemon.rs#L960)).
+- `status` (refuse if one in flight on this connection or 2 worker-wide) / `answer_status` ([daemon.rs:987](../../crates/dat/src/worker/daemon.rs#L987), [daemon.rs:1011](../../crates/dat/src/worker/daemon.rs#L1011)).
+- MCP: `Daemon.mcp` holds the `mcp_fwd::Routes` ([daemon.rs:178](../../crates/dat/src/worker/daemon.rs#L178)); `serve` starts the forwarder socket listener ([daemon.rs:270](../../crates/dat/src/worker/daemon.rs#L270)). A session's end calls `session_ended` ([daemon.rs:578](../../crates/dat/src/worker/daemon.rs#L578)); a `Follow` rebinds the op's routes to this session ([daemon.rs:669](../../crates/dat/src/worker/daemon.rs#L669)); an `McpReply` goes to `Routes::reply`, and an unmatched reply's blob is deleted at once ([daemon.rs:685](../../crates/dat/src/worker/daemon.rs#L685)). `start` of an `agent_job` with `worker_mcp` registers its laptop connection with `Routes::follow` before anything awaits ([daemon.rs:738](../../crates/dat/src/worker/daemon.rs#L738)).
+- `run_op`: op name dispatch ([daemon.rs:1025](../../crates/dat/src/worker/daemon.rs#L1025)); see [Daemon request dispatch](#daemon-request-dispatch). `agent_job` with `input_blob` takes the blob (owner and digest checked, then deleted) into `input`; both set is refused ([daemon.rs:1031](../../crates/dat/src/worker/daemon.rs#L1031)). `git` checks `ChangedFiles { base }` as a commit id ([daemon.rs:1072](../../crates/dat/src/worker/daemon.rs#L1072)). `prepare_worktree` with `detached` wants an empty branch and a commit id ([daemon.rs:1086](../../crates/dat/src/worker/daemon.rs#L1086)).
+- `blob_put`: `BlobRef::check`, a `BLOBS_AT_ONCE` slot (60 s wait), `blobs::Incoming`, chunks streamed to disk via `receive_chunks`, `finish` off the runtime; result `{"blob": id}` ([daemon.rs:1154](../../crates/dat/src/worker/daemon.rs#L1154)). `blob_get`: with `{"op"}` streams that op's `result.blob` back with `tunnel::pump_out` on this op's tunnel id, any session may read it by the random op id; with `{"blob"}` takes a blob this worker stored for this laptop (an MCP request body), owner checked, read once ([daemon.rs:1167](../../crates/dat/src/worker/daemon.rs#L1167)). `mcp_probe` (`dat worker check`): `check_worker_mcp`, `ensure_forwarder`, a route under the probe key, then `probe_container` (or `probe_in_process` without host docker); errors redacted of the key; result `{"tools": n}` ([daemon.rs:1042](../../crates/dat/src/worker/daemon.rs#L1042)).
+- `check_gate`: key, file manifest, own worktree, drops `repo.source`, refuses `setup_host`, checks `stack.files` vs shipped files, preload image entries, repo image, base sha ([daemon.rs:1201](../../crates/dat/src/worker/daemon.rs#L1201)). `check_shell` for a job's box shell ([daemon.rs:1235](../../crates/dat/src/worker/daemon.rs#L1235)).
+- `agent_job`: validates ids, token var, image, `worker_mcp` (`check_worker_mcp`); refuses laptop `/refs` paths and mounts its own copies (`ref_mounts`, max 256); emits `refs_missing`. With `worker_mcp` it ignores the laptop's endpoint, runs `ensure_forwarder`, adds the route keyed by the bearer for this op id, sets `spec.mcp.endpoint` to the forwarder and emits `{"mcp": "started"}` ([daemon.rs:1294](../../crates/dat/src/worker/daemon.rs#L1294)). Redacts the token and the MCP key from lines, box events, error and result (`redact_all`, `redact_value`, [daemon.rs:505](../../crates/dat/src/worker/daemon.rs#L505)) ([daemon.rs:1249](../../crates/dat/src/worker/daemon.rs#L1249)).
+- `ensure_forwarder`: under `Routes.forwarder` (held until the route is added, so a parallel start counts it live), `mcp_fwd::ensure_forwarder` off the runtime; without host docker only the name ([daemon.rs:1312](../../crates/dat/src/worker/daemon.rs#L1312)).
+- Tunnels: `relay_session` ([daemon.rs:1341](../../crates/dat/src/worker/daemon.rs#L1341)), `drop_tunnel` ([daemon.rs:1356](../../crates/dat/src/worker/daemon.rs#L1356)), `chunk_in` ([daemon.rs:1370](../../crates/dat/src/worker/daemon.rs#L1370)).
+- `sync` (laptop→worker git), `upload_pack` (worker→laptop), `box_files` (takes a `FILES_AT_ONCE` slot, buffers in RAM), `receive_chunks` (shared by `box_files` and `blob_put`: sends the `ask` event, then hands each chunk to a sink; `FILES_WAIT` per chunk, a caller deadline overall, never more than the declared total) ([daemon.rs:1431](../../crates/dat/src/worker/daemon.rs#L1431), [daemon.rs:1480](../../crates/dat/src/worker/daemon.rs#L1480), [daemon.rs:1509](../../crates/dat/src/worker/daemon.rs#L1509), [daemon.rs:1541](../../crates/dat/src/worker/daemon.rs#L1541)).
+- `follow` / `follow_inner`: stored events from `from_seq`, then live ones, then the result; touches `followed` ([daemon.rs:1581](../../crates/dat/src/worker/daemon.rs#L1581)).
+- `cancel`, `abandon`, `stop` ([daemon.rs:1626](../../crates/dat/src/worker/daemon.rs#L1626)–[daemon.rs:1636](../../crates/dat/src/worker/daemon.rs#L1636)): abort the task (drops the executor future and its containers), write the verdict.
 
 Invariants: op ids and job ids match `[A-Za-z0-9_-]{1,128}`; the daemon never builds images a laptop shipped a Dockerfile for outside `images::build` rules; another laptop's box keys and job ids are refused; tunnels never outlive their session.
 
@@ -239,33 +270,63 @@ Worker side of blob uploads: `data/worker/blobs/<id>` plus `<id>.meta` (`{owner,
 
 - `STALE_SECS` 1 h ([blobs.rs:12](../../crates/dat/src/worker/blobs.rs#L12)); `dir` ([blobs.rs:14](../../crates/dat/src/worker/blobs.rs#L14)).
 - `Incoming::create`: checks the ref, refuses an id already present, opens `<id>.part` 0600 with `create_new` ([blobs.rs:31](../../crates/dat/src/worker/blobs.rs#L31)); `write` counts and hashes, never past the declared size ([blobs.rs:47](../../crates/dat/src/worker/blobs.rs#L47)); `finish` checks size and digest, fsyncs, renames into place, then writes the meta ([blobs.rs:58](../../crates/dat/src/worker/blobs.rs#L58)). Dropped unfinished, the part is deleted ([blobs.rs:77](../../crates/dat/src/worker/blobs.rs#L77)).
-- `take(root, ref, owner)`: meta must exist and name this owner, bytes re-checked, then blob and meta deleted (read once) ([blobs.rs:86](../../crates/dat/src/worker/blobs.rs#L86)).
-- `sweep`: hourly, any file older than 1 h ([blobs.rs:105](../../crates/dat/src/worker/blobs.rs#L105)); `drop_parts`: at daemon start, only `.part` files ([blobs.rs:122](../../crates/dat/src/worker/blobs.rs#L122)).
+- `store(root, ref, owner, bytes)`: a blob this worker makes for `owner` to fetch with `blob_get {"blob"}` (an MCP request body over 1 MiB) ([blobs.rs:86](../../crates/dat/src/worker/blobs.rs#L86)).
+- `take(root, ref, owner)`: meta must exist and name this owner, bytes re-checked, then blob and meta deleted (read once) ([blobs.rs:94](../../crates/dat/src/worker/blobs.rs#L94)).
+- `sweep`: hourly, any file older than 1 h ([blobs.rs:113](../../crates/dat/src/worker/blobs.rs#L113)); `drop_parts`: at daemon start, only `.part` files ([blobs.rs:130](../../crates/dat/src/worker/blobs.rs#L130)).
 
 Invariant: a blob is used only complete and digest-checked; ids are random and never carry credentials.
+
+### mcp_fwd.rs
+
+Worker side of live MCP calls. The forwarder container hands each agent request to the daemon as one line on `data/worker/mcp/fwd.sock`; the daemon resolves the bearer key to one route and sends `McpCall` on that route's laptop connection only.
+
+- `IN_FLIGHT` 4 per job, `REPLY_DEADLINE` 95 s (above the laptop's server `timeout_secs` + 30 s; the forwarder waits 100 s), `REQUEST_WAIT` 10 s for the forwarder's line ([mcp_fwd.rs:28](../../crates/dat/src/worker/mcp_fwd.rs#L28)-[mcp_fwd.rs:33](../../crates/dat/src/worker/mcp_fwd.rs#L33)).
+- `check_worker_mcp`: a `valid_key` of at least 16 chars, 1 to 32 distinct valid server names ([mcp_fwd.rs:45](../../crates/dat/src/worker/mcp_fwd.rs#L45)).
+- `forwarder_name` = `dat-mcp-fwd-<root id>`, never the gateway's `dat-mcp`, since a loopback worker shares the laptop's Docker ([mcp_fwd.rs:57](../../crates/dat/src/worker/mcp_fwd.rs#L57)). `forwarder_args`: read-only, `--cap-drop ALL`, no-new-privileges, 128 MiB, 0.5 CPU, the daemon's uid:gid, network `dat-agents` with its name as alias, no published port, labels `dat.mcp.mode=forward` and `dat.mcp.image=<id>`, `data/worker/mcp` mounted `:ro` ([mcp_fwd.rs:63](../../crates/dat/src/worker/mcp_fwd.rs#L63)).
+- `ensure_forwarder`: needs image `dat/mcp`; replaces a forwarder of an older image only while no route is live; starts a stopped one; reconnects it to `dat-agents`; returns `http://<name>:8080` ([mcp_fwd.rs:78](../../crates/dat/src/worker/mcp_fwd.rs#L78)).
+- `Routes` ([mcp_fwd.rs:134](../../crates/dat/src/worker/mcp_fwd.rs#L134)): `followers` (op → its laptop connection from Start on), `by_key` (key → `Route { op, client, servers, session, slots }`, [mcp_fwd.rs:111](../../crates/dat/src/worker/mcp_fwd.rs#L111)), `pending` (request id → waiting call), and the `forwarder` lock.
+- `follow` at Start returns a `FollowerGuard`; `add` creates the route over the follower's latest session and returns a `RouteGuard` that removes it at the job's end ([mcp_fwd.rs:187](../../crates/dat/src/worker/mcp_fwd.rs#L187), [mcp_fwd.rs:193](../../crates/dat/src/worker/mcp_fwd.rs#L193)). `rebind` moves an op's routes to a new session of the same laptop only ([mcp_fwd.rs:212](../../crates/dat/src/worker/mcp_fwd.rs#L212)). `session_ended` clears routes' sessions and drops that session's pending calls, which then hear `OUTCOME_UNKNOWN` ([mcp_fwd.rs:222](../../crates/dat/src/worker/mcp_fwd.rs#L222)). `reply` accepts an answer only from the session the call went to; an unmatched one hands back its blob ([mcp_fwd.rs:238](../../crates/dat/src/worker/mcp_fwd.rs#L238)).
+- `handle` ([mcp_fwd.rs:253](../../crates/dat/src/worker/mcp_fwd.rs#L253)): no bearer, unknown key, other server or a fifth call → `REFUSED`; no session → `NOT_MADE` at once; a body over 1 MiB is `blobs::store`d for the route's laptop; queue send within 5 s else `NOT_MADE` (its blob taken back); no answer by `REPLY_DEADLINE` → `OUTCOME_UNKNOWN`. A reply blob is taken (at most 16 MiB). An id-less error for a blob request gets the request's id (`with_request_id`, [mcp_fwd.rs:174](../../crates/dat/src/worker/mcp_fwd.rs#L174)).
+- `listen`: dir 0700, socket 0600, one task per connection ([mcp_fwd.rs:318](../../crates/dat/src/worker/mcp_fwd.rs#L318)); `serve_one` reads one capped line, refuses bad JSON, an invalid server name or over 64 headers ([mcp_fwd.rs:344](../../crates/dat/src/worker/mcp_fwd.rs#L344)).
+- Probes for `mcp_probe`: `probe_container` runs `dat/mcp probe` on `dat-agents` with the key in its environment only, 90 s, reads only stdout JSON ([mcp_fwd.rs:392](../../crates/dat/src/worker/mcp_fwd.rs#L392)); `probe_in_process` goes through the socket itself (no host docker) ([mcp_fwd.rs:375](../../crates/dat/src/worker/mcp_fwd.rs#L375)).
+
+Invariant: a call goes only to the laptop whose op owns the key, nothing is resent, and nothing is kept beyond a large body's blob.
+
+### mcp_relay.rs
+
+Laptop side of a worker's live MCP calls: one `Relay` per `RemoteExecutor`, shared by its connections ([mcp_relay.rs:32](../../crates/dat/src/worker/mcp_relay.rs#L32)).
+
+- `new`: a reqwest client with `no_proxy`, so the key goes to 127.0.0.1 only ([mcp_relay.rs:44](../../crates/dat/src/worker/mcp_relay.rs#L44)). `Auth` per op: grant id, key, servers, per-server deadlines, 4 slots, `live`, `expires` ([mcp_relay.rs:20](../../crates/dat/src/worker/mcp_relay.rs#L20)).
+- `register(op, grant)`: `bind_worker_grant`, and for a grant already live (a restore) `activate_worker_grant` brings back a missing grant file ([mcp_relay.rs:56](../../crates/dat/src/worker/mcp_relay.rs#L56)). `started(op)` / `activate`: makes the grant live once, under `gate`, unless the op was revoked or re-registered meanwhile ([mcp_relay.rs:71](../../crates/dat/src/worker/mcp_relay.rs#L71), [mcp_relay.rs:79](../../crates/dat/src/worker/mcp_relay.rs#L79)). `revoke(op)`: forgets the op and `revoke_worker_op`, under the same `gate`, so a revoke always wins ([mcp_relay.rs:98](../../crates/dat/src/worker/mcp_relay.rs#L98)).
+- `spawn` answers off the connection's reader task and sends one `McpReply` on the same connection ([mcp_relay.rs:107](../../crates/dat/src/worker/mcp_relay.rs#L107)).
+- `answer` ([mcp_relay.rs:120](../../crates/dat/src/worker/mcp_relay.rs#L120)): `REFUSED` when the op has no auth, when there is not exactly one Authorization header equal to the grant's key, for a server outside the grant, over 4 in flight, or when the grant expired or was revoked. One deadline for the whole exchange: the server's `timeout_secs` + 30 s (89 s if unknown). A request blob is fetched with `Conn::download_blob` (failure: `NOT_MADE`). The request is rebuilt with only the grant's key and the allowed headers, `Host: 127.0.0.1`, posted to `<endpoint>/<server>`. Connect error → `NOT_MADE`; other send error, a body over 16 MiB (`read_capped`, [mcp_relay.rs:186](../../crates/dat/src/worker/mcp_relay.rs#L186)) or a failed reply upload → `OUTCOME_UNKNOWN`. A reply over 1 MiB goes up with `Conn::upload_blob`.
+
+Invariant: nothing is retried or stored; logs name ids only.
 
 ### remote.rs
 
 Laptop side: `RemoteExecutor` implements `Executor` over one connection per worker.
 
-- Timing constants ([remote.rs:31](../../crates/dat/src/worker/remote.rs#L31)–[remote.rs:54](../../crates/dat/src/worker/remote.rs#L54)): `PING_EVERY` 10 s, `SILENCE_LIMIT` 25 s, `WRITE_STALL` 25 s, `HELLO_TIMEOUT` 30 s, `TUNNEL_CAP` 64 chunks, `TUNNEL_BYTES_MAX` 64 MiB queued, `TUNNEL_TOTAL_MAX` 2 GiB per tunnel, `FOLLOWS` 48, `IMAGES_FRESH` 30 s (a status answer reused for image verdicts), `STATUS_RETRY` 1.5 s ([remote.rs:48](../../crates/dat/src/worker/remote.rs#L48), [remote.rs:50](../../crates/dat/src/worker/remote.rs#L50)), `FILES_CHUNK` 256 KiB (also the blob upload chunk).
-- `Transport::Command(argv)` ([remote.rs:60](../../crates/dat/src/worker/remote.rs#L60)); `Timing` default 1 s doubling to 30 s, give up after 15 min ([remote.rs:71](../../crates/dat/src/worker/remote.rs#L71)).
-- `Conn`: reader, writer (also sends pings), watchdog tasks; dead once any ends ([remote.rs:118](../../crates/dat/src/worker/remote.rs#L118), [remote.rs:138](../../crates/dat/src/worker/remote.rs#L138)). `route` never blocks ([remote.rs:219](../../crates/dat/src/worker/remote.rs#L219)); `tunnel_chunk` / `fail_tunnel` ([remote.rs:244](../../crates/dat/src/worker/remote.rs#L244), [remote.rs:273](../../crates/dat/src/worker/remote.rs#L273)); `kill` removes `rpc.pid` if it is still ours ([remote.rs:302](../../crates/dat/src/worker/remote.rs#L302)); `start_op` ([remote.rs:363](../../crates/dat/src/worker/remote.rs#L363)). `ask_status` sends `status` on the run's own connection and waits for the `capacity` with its id (`Conn.asks`); a busy daemon's refusal is `StatusRefused` ([remote.rs:345](../../crates/dat/src/worker/remote.rs#L345), [remote.rs:375](../../crates/dat/src/worker/remote.rs#L375)).
-- `remote_error` maps `WorkerRestarted…` text to the typed error ([remote.rs:384](../../crates/dat/src/worker/remote.rs#L384)).
-- `OpState { next, offset, result }` in `data/workers/ops/<op>.seq` ([remote.rs:402](../../crates/dat/src/worker/remote.rs#L402)).
-- `CancelGuard`: cancels the op if the caller drops mid-call ([remote.rs:426](../../crates/dat/src/worker/remote.rs#L426)).
-- `RemoteExecutor` ([remote.rs:442](../../crates/dat/src/worker/remote.rs#L442)): `jobs` semaphore = worker's `jobs:`; `refs_sent` cache.
-- `open` spawns the transport, writes `data/workers/<name>/rpc.pid`, handshakes ([remote.rs:518](../../crates/dat/src/worker/remote.rs#L518)).
-- `probe(limit)`: a live connection, or one `open` within `limit` (no backoff, no 15 min give-up clock); used by `WAITING_HOST` ([remote.rs:563](../../crates/dat/src/worker/remote.rs#L563)).
-- `images_ready(limit, needed)`: `None` when ready, else the reason. Reuses a status answer younger than `IMAGES_FRESH`; asks once more after `STATUS_RETRY` when refused as busy, else keeps the last answer; saves a fresh verdict for `dat hosts`; only `needed` stale images count; an unknown verdict always blocks ([remote.rs:588](../../crates/dat/src/worker/remote.rs#L588)). `status_once` probes, then `ask_status` ([remote.rs:633](../../crates/dat/src/worker/remote.rs#L633)). `conn` reconnects with backoff, shares the give-up clock, resends pending cancels ([remote.rs:644](../../crates/dat/src/worker/remote.rs#L644)).
-- Cancels: `cancel_or_defer` writes `data/workers/<name>/pending-cancels/<op>` and sends; `spawn_cancel` follows with `from_seq = u64::MAX` and clears the file on a result ([remote.rs:728](../../crates/dat/src/worker/remote.rs#L728), [remote.rs:696](../../crates/dat/src/worker/remote.rs#L696)).
-- `call_on` (one attempt), `call_inner` (resumes across reconnects), `call`, `call_once` (one connection, `Transient` on drop), `simple` ([remote.rs:780](../../crates/dat/src/worker/remote.rs#L780)–[remote.rs:984](../../crates/dat/src/worker/remote.rs#L984)). Every verdict goes through `inline`, which fetches a `{"$blob": …}` result with `get_blob` ([remote.rs:897](../../crates/dat/src/worker/remote.rs#L897)).
-- `put_blob`: up to 3 attempts, each a new blob id and `call_once` `blob_put`; on the `{"blob":"send"}` event a task sends 256 KiB chunks then eof ([remote.rs:905](../../crates/dat/src/worker/remote.rs#L905)). `get_blob`: up to 3 attempts of `blob_get` on a fresh tunnel id, collecting at most `size` bytes within 600 s, checks size and SHA-256 ([remote.rs:949](../../crates/dat/src/worker/remote.rs#L949)).
-- `follow_job`: after the `jobs` permit, uploads a big input with `put_blob` and sets `input_blob` (`resume_job` passes none, so a resume never uploads); writes worker lines into `data/jobs/<job>/stream.jsonl`, truncating to the recorded offset on resume; keeps the result until `ack` ([remote.rs:996](../../crates/dat/src/worker/remote.rs#L996)). `agent_job` nulls `spec.input` when its JSON is over `BLOB_INLINE_MAX` ([remote.rs:1388](../../crates/dat/src/worker/remote.rs#L1388)).
-- Fetch-back: `fetch_via`, `serve_fetch_back`, `fetch_once` ([remote.rs:1045](../../crates/dat/src/worker/remote.rs#L1045), [remote.rs:1076](../../crates/dat/src/worker/remote.rs#L1076), [remote.rs:1177](../../crates/dat/src/worker/remote.rs#L1177)).
-- `ship_files`: 3 attempts, each a new `box_files` op ([remote.rs:1132](../../crates/dat/src/worker/remote.rs#L1132)).
-- `forward_box`: only `stack::SINK_KINDS` become laptop events ([remote.rs:1216](../../crates/dat/src/worker/remote.rs#L1216)); `serve_upload_pack` ([remote.rs:1242](../../crates/dat/src/worker/remote.rs#L1242)).
-- `impl Executor` ([remote.rs:1273](../../crates/dat/src/worker/remote.rs#L1273)): `sync_code` (3 attempts, per-attempt export refs), `fetch_commits` (3 attempts), `prepare_worktree`, `restart`, `forget`, `agent_job` (ships shell files first), `resume_job` (no args), `ack`, `cancel`, `gate` (ships files first), `git`, `sweep`, `teardown`, `reap`.
+- Timing constants ([remote.rs:32](../../crates/dat/src/worker/remote.rs#L32)–[remote.rs:55](../../crates/dat/src/worker/remote.rs#L55)): `PING_EVERY` 10 s, `SILENCE_LIMIT` 25 s, `WRITE_STALL` 25 s, `HELLO_TIMEOUT` 30 s, `TUNNEL_CAP` 64 chunks, `TUNNEL_BYTES_MAX` 64 MiB queued, `TUNNEL_TOTAL_MAX` 2 GiB per tunnel, `FOLLOWS` 48, `IMAGES_FRESH` 30 s (a status answer reused for image verdicts), `STATUS_RETRY` 1.5 s ([remote.rs:49](../../crates/dat/src/worker/remote.rs#L49), [remote.rs:51](../../crates/dat/src/worker/remote.rs#L51)), `FILES_CHUNK` 256 KiB (also the blob upload chunk).
+- `Transport::Command(argv)` ([remote.rs:61](../../crates/dat/src/worker/remote.rs#L61)); `Timing` default 1 s doubling to 30 s, give up after 15 min ([remote.rs:72](../../crates/dat/src/worker/remote.rs#L72)).
+- `Conn`: reader, writer (also sends pings), watchdog tasks; dead once any ends ([remote.rs:119](../../crates/dat/src/worker/remote.rs#L119), [remote.rs:141](../../crates/dat/src/worker/remote.rs#L141)). It holds the executor's `Relay`; `route` never blocks and hands an `McpCall` to `Relay::spawn` ([remote.rs:223](../../crates/dat/src/worker/remote.rs#L223), [remote.rs:243](../../crates/dat/src/worker/remote.rs#L243)); `tunnel_chunk` / `fail_tunnel` ([remote.rs:252](../../crates/dat/src/worker/remote.rs#L252), [remote.rs:281](../../crates/dat/src/worker/remote.rs#L281)); `kill` removes `rpc.pid` if it is still ours ([remote.rs:310](../../crates/dat/src/worker/remote.rs#L310)); `start_op` ([remote.rs:371](../../crates/dat/src/worker/remote.rs#L371)). `ask_status` sends `status` on the run's own connection and waits for the `capacity` with its id (`Conn.asks`); a busy daemon's refusal is `StatusRefused` ([remote.rs:353](../../crates/dat/src/worker/remote.rs#L353), [remote.rs:541](../../crates/dat/src/worker/remote.rs#L541)).
+- `remote_error` maps `WorkerRestarted…` text to the typed error ([remote.rs:550](../../crates/dat/src/worker/remote.rs#L550)).
+- `OpState { next, offset, result }` in `data/workers/ops/<op>.seq` ([remote.rs:568](../../crates/dat/src/worker/remote.rs#L568)).
+- `CancelGuard`: cancels the op if the caller drops mid-call ([remote.rs:592](../../crates/dat/src/worker/remote.rs#L592)).
+- `RemoteExecutor` ([remote.rs:608](../../crates/dat/src/worker/remote.rs#L608)): `jobs` semaphore = worker's `jobs:`; `refs_sent` cache.
+- `open` spawns the transport, writes `data/workers/<name>/rpc.pid`, handshakes ([remote.rs:693](../../crates/dat/src/worker/remote.rs#L693)).
+- `probe(limit)`: a live connection, or one `open` within `limit` (no backoff, no 15 min give-up clock); used by `WAITING_HOST` ([remote.rs:738](../../crates/dat/src/worker/remote.rs#L738)).
+- `images_ready(limit, needed)`: `None` when ready, else the reason. Reuses a status answer younger than `IMAGES_FRESH`; asks once more after `STATUS_RETRY` when refused as busy, else keeps the last answer; saves a fresh verdict for `dat hosts`; only `needed` stale images count; an unknown verdict always blocks ([remote.rs:763](../../crates/dat/src/worker/remote.rs#L763)). `status_once` probes, then `ask_status` ([remote.rs:808](../../crates/dat/src/worker/remote.rs#L808)). `conn` reconnects with backoff, shares the give-up clock, resends pending cancels ([remote.rs:819](../../crates/dat/src/worker/remote.rs#L819)).
+- Cancels: `cancel_or_defer` writes `data/workers/<name>/pending-cancels/<op>` and sends; `spawn_cancel` follows with `from_seq = u64::MAX` and clears the file on a result ([remote.rs:903](../../crates/dat/src/worker/remote.rs#L903), [remote.rs:871](../../crates/dat/src/worker/remote.rs#L871)).
+- One-connection helpers on `Conn` (the relay uses them on the call's own connection): `op_once` runs one op to its verdict, `None` if the connection died ([remote.rs:386](../../crates/dat/src/worker/remote.rs#L386)); `upload_blob` / `download_blob` ([remote.rs:423](../../crates/dat/src/worker/remote.rs#L423), [remote.rs:466](../../crates/dat/src/worker/remote.rs#L466)) with `CancelOnDrop` and `CloseTunnel`, so a caller that gives up leaves neither op nor tunnel ([remote.rs:512](../../crates/dat/src/worker/remote.rs#L512), [remote.rs:525](../../crates/dat/src/worker/remote.rs#L525)).
+- `call_on` (one attempt, over `op_once`), `call_inner` (resumes across reconnects), `call`, `call_once` (one connection, `Transient` on drop), `simple` ([remote.rs:957](../../crates/dat/src/worker/remote.rs#L957)–[remote.rs:1114](../../crates/dat/src/worker/remote.rs#L1114)). Every verdict goes through `inline`, which fetches a `{"$blob": …}` result with `get_blob` ([remote.rs:1067](../../crates/dat/src/worker/remote.rs#L1067)).
+- `put_blob`: up to 3 attempts of `Conn::upload_blob`, each a new blob id; on the `{"blob":"send"}` event a task sends 256 KiB chunks then eof ([remote.rs:1075](../../crates/dat/src/worker/remote.rs#L1075)). `get_blob`: up to 3 attempts of `Conn::download_blob` (`blob_get` on a fresh tunnel id, at most `size` bytes within 600 s, size and SHA-256 checked) ([remote.rs:1096](../../crates/dat/src/worker/remote.rs#L1096)).
+- MCP grants: `relay` field ([remote.rs:632](../../crates/dat/src/worker/remote.rs#L632)), aimed at `mcp::agent_endpoint()`. `agent_job` with `spec.mcp` calls `relay.register(op, grant)` before Start, arms `UnstartedMcp` (revokes if the job never reaches the worker) and sends `worker_mcp { key, servers }` ([remote.rs:1568](../../crates/dat/src/worker/remote.rs#L1568), [remote.rs:1366](../../crates/dat/src/worker/remote.rs#L1366)). `follow_job` disarms it once `call_inner` owns the op and turns the `{"mcp":"started"}` event into `relay.started` ([remote.rs:1154](../../crates/dat/src/worker/remote.rs#L1154), [remote.rs:1159](../../crates/dat/src/worker/remote.rs#L1159)). Revoked on a received verdict before the ack ([remote.rs:1006](../../crates/dat/src/worker/remote.rs#L1006)), on a stored verdict read after a restart ([remote.rs:1132](../../crates/dat/src/worker/remote.rs#L1132)), on a settled error (`revoke_if_settled`, [remote.rs:1187](../../crates/dat/src/worker/remote.rs#L1187)), on cancel ([remote.rs:905](../../crates/dat/src/worker/remote.rs#L905)) and on `ack`. `mcp_restore` re-registers after a laptop restart ([remote.rs:1596](../../crates/dat/src/worker/remote.rs#L1596)). `mcp_probe` runs `dat worker check`'s probe as op `mcp_probe` under a probe grant ([remote.rs:1029](../../crates/dat/src/worker/remote.rs#L1029)).
+- `follow_job`: after the `jobs` permit, uploads a big input with `put_blob` and sets `input_blob` (`resume_job` passes none, so a resume never uploads); writes worker lines into `data/jobs/<job>/stream.jsonl`, truncating to the recorded offset on resume; keeps the result until `ack` ([remote.rs:1127](../../crates/dat/src/worker/remote.rs#L1127)). `agent_job` nulls `spec.input` when its JSON is over `BLOB_INLINE_MAX` ([remote.rs:1560](../../crates/dat/src/worker/remote.rs#L1560)).
+- Fetch-back: `fetch_via`, `serve_fetch_back`, `fetch_once` ([remote.rs:1195](../../crates/dat/src/worker/remote.rs#L1195), [remote.rs:1226](../../crates/dat/src/worker/remote.rs#L1226), [remote.rs:1327](../../crates/dat/src/worker/remote.rs#L1327)).
+- `ship_files`: 3 attempts, each a new `box_files` op ([remote.rs:1282](../../crates/dat/src/worker/remote.rs#L1282)).
+- `forward_box`: only `stack::SINK_KINDS` become laptop events ([remote.rs:1388](../../crates/dat/src/worker/remote.rs#L1388)); `serve_upload_pack` ([remote.rs:1414](../../crates/dat/src/worker/remote.rs#L1414)).
+- `impl Executor` ([remote.rs:1445](../../crates/dat/src/worker/remote.rs#L1445)): `sync_code` (3 attempts, per-attempt export refs), `fetch_commits` (3 attempts), `prepare_worktree`, `restart`, `forget`, `agent_job` (ships shell files first), `resume_job` (no args), `ack`, `cancel`, `gate` (ships files first), `git`, `sweep`, `teardown`, `reap`.
 
 ### client.rs
 
@@ -286,24 +347,24 @@ Laptop side: `RemoteExecutor` implements `Executor` over one connection per work
 - `clean` / `field` strip control chars from worker text ([cli.rs:35](../../crates/dat/src/worker/cli.rs#L35), [cli.rs:41](../../crates/dat/src/worker/cli.rs#L41)).
 - `list` ([cli.rs:46](../../crates/dat/src/worker/cli.rs#L46)); `edit` / `edit_with` read-change-save with revision guard, `edit_with` adds `drop_cleanup` to the save ([cli.rs:65](../../crates/dat/src/worker/cli.rs#L65), [cli.rs:69](../../crates/dat/src/worker/cli.rs#L69)); `add`, `rm [--drop-cleanup]`, `drain` ([cli.rs:82](../../crates/dat/src/worker/cli.rs#L82), [cli.rs:92](../../crates/dat/src/worker/cli.rs#L92), [cli.rs:100](../../crates/dat/src/worker/cli.rs#L100)).
 - `connection_fix` maps errors to fixes (`ssh-copy-id`, host key, PATH, `setup --restart`) ([cli.rs:108](../../crates/dat/src/worker/cli.rs#L108)).
-- `check_rows` (runs `stale::judge` on the answer, so stale `Image` rows fail, [cli.rs:140](../../crates/dat/src/worker/cli.rs#L140)) / `check` / `status` ([cli.rs:127](../../crates/dat/src/worker/cli.rs#L127), [cli.rs:157](../../crates/dat/src/worker/cli.rs#L157), [cli.rs:173](../../crates/dat/src/worker/cli.rs#L173)).
+- `check_rows` (runs `stale::judge` on the answer, so stale `Image` rows fail, [cli.rs:140](../../crates/dat/src/worker/cli.rs#L140); adds the `MCP` row) / `mcp_row`: with an MCP server that has tools, `ensure_gateway` then a probe of the first one from the worker to this laptop's gateway on a second connection, within the check's limit ([cli.rs:162](../../crates/dat/src/worker/cli.rs#L162)); `ProbeGrant` revokes the probe grant however the probe ends ([cli.rs:181](../../crates/dat/src/worker/cli.rs#L181)) / `check` / `status` ([cli.rs:127](../../crates/dat/src/worker/cli.rs#L127), [cli.rs:201](../../crates/dat/src/worker/cli.rs#L201), [cli.rs:217](../../crates/dat/src/worker/cli.rs#L217)).
 
 ### setup.rs
 
 `dat worker setup <name>`, run on the laptop; also `ustar` and setup contexts.
 
-- `ustar` reproducible tar ([setup.rs:26](../../crates/dat/src/worker/setup.rs#L26)); `proxy_binary` ([setup.rs:56](../../crates/dat/src/worker/setup.rs#L56)); `context_for(image)` from `images/` (`dat/agent-base` now also ships `dat-box`) ([setup.rs:64](../../crates/dat/src/worker/setup.rs#L64)).
-- `Labels { docker, images }` and `labels_script`: `dat --root R worker setup-labels` on the worker prints Docker's version and each setup image's `dat.setup` label, read without the daemon ([setup.rs:123](../../crates/dat/src/worker/setup.rs#L123), [setup.rs:142](../../crates/dat/src/worker/setup.rs#L142)).
-- `images` (step 3): per `SETUP_IMAGES`, build what is missing or not this laptop's digest (or warn with `--images check`); records the dat/proxy digest it judged by (`stale::record_proxy_digest`). Returns false when an image runs are judged by (`stale::expected`) could not be checked or built ([setup.rs:349](../../crates/dat/src/worker/setup.rs#L349)).
-- `shell_quote`, `shell_path` ([setup.rs:84](../../crates/dat/src/worker/setup.rs#L84)).
-- Timeouts: shell 60 s, copy 600 s, connect 120 s ([setup.rs:97](../../crates/dat/src/worker/setup.rs#L97)); build 35 min ([setup.rs:624](../../crates/dat/src/worker/setup.rs#L624)).
-- `ImageMode { Build, Check }`, `Opts { restart, systemd, images }` ([setup.rs:104](../../crates/dat/src/worker/setup.rs#L104)).
-- `probe_script` / `parse_probe` (8 lines) ([setup.rs:166](../../crates/dat/src/worker/setup.rs#L166), [setup.rs:176](../../crates/dat/src/worker/setup.rs#L176)).
-- `plan_dat` → `UpToDate | Copy(dest) | Refuse` ([setup.rs:200](../../crates/dat/src/worker/setup.rs#L200)); `daemon_plan` → `Keep | Stop | Warn` ([setup.rs:244](../../crates/dat/src/worker/setup.rs#L244)).
-- Scripts: `copy_script`, `stop_daemon_script`, `systemd_unit`, `systemd_script` ([setup.rs:258](../../crates/dat/src/worker/setup.rs#L258)–[setup.rs:276](../../crates/dat/src/worker/setup.rs#L276)). None runs `sudo`.
-- `sh` runs a script in the worker's shell with redacted stderr tail ([setup.rs:285](../../crates/dat/src/worker/setup.rs#L285)).
-- `run` (steps: shell, dat copy, images, daemon restart only if every judged image built, worker checks, systemd, summary) ([setup.rs:429](../../crates/dat/src/worker/setup.rs#L429)); `run_cli` (text or JSON lines ending `{"done":true,"ok":…}`) ([setup.rs:590](../../crates/dat/src/worker/setup.rs#L590)).
-- `build_argv`, `build_on`, `build_with`: pipe a context tar to `dat --root R worker setup-image <image> <digest>` over the owner's shell ([setup.rs:632](../../crates/dat/src/worker/setup.rs#L632)–[setup.rs:650](../../crates/dat/src/worker/setup.rs#L650)).
+- `ustar` reproducible tar ([setup.rs:26](../../crates/dat/src/worker/setup.rs#L26)); `proxy_binary`, `mcp_binary`, `prebuilt_binary` (in `images/<x>/` of the root, else beside dat) ([setup.rs:56](../../crates/dat/src/worker/setup.rs#L56), [setup.rs:63](../../crates/dat/src/worker/setup.rs#L63), [setup.rs:70](../../crates/dat/src/worker/setup.rs#L70)); `context_for(image, bin)` from `images/` (`dat/agent-base` also ships `dat-box`; `dat/proxy` and `dat/mcp` get `prebuilt.Dockerfile` plus the binary `bin`) ([setup.rs:80](../../crates/dat/src/worker/setup.rs#L80)).
+- `Labels { docker, images }` and `labels_script`: `dat --root R worker setup-labels` on the worker prints Docker's version and each setup image's `dat.setup` label, read without the daemon ([setup.rs:143](../../crates/dat/src/worker/setup.rs#L143), [setup.rs:162](../../crates/dat/src/worker/setup.rs#L162)).
+- `images` (step 3): per `SETUP_IMAGES`, build what is missing or not this laptop's digest (or warn with `--images check`); records the digest of each prebuilt image (dat/proxy, dat/mcp) it judged by (`stale::record_prebuilt_digest`); a prebuilt image for another arch fails with a hint to build it there. Returns false when an image runs are judged by (`stale::expected`) could not be checked or built ([setup.rs:369](../../crates/dat/src/worker/setup.rs#L369)).
+- `shell_quote`, `shell_path` ([setup.rs:104](../../crates/dat/src/worker/setup.rs#L104)).
+- Timeouts: shell 60 s, copy 600 s, connect 120 s ([setup.rs:117](../../crates/dat/src/worker/setup.rs#L117)); build 35 min ([setup.rs:649](../../crates/dat/src/worker/setup.rs#L649)).
+- `ImageMode { Build, Check }`, `Opts { restart, systemd, images }` ([setup.rs:124](../../crates/dat/src/worker/setup.rs#L124)).
+- `probe_script` / `parse_probe` (8 lines) ([setup.rs:186](../../crates/dat/src/worker/setup.rs#L186), [setup.rs:196](../../crates/dat/src/worker/setup.rs#L196)).
+- `plan_dat` → `UpToDate | Copy(dest) | Refuse` ([setup.rs:220](../../crates/dat/src/worker/setup.rs#L220)); `daemon_plan` → `Keep | Stop | Warn` ([setup.rs:264](../../crates/dat/src/worker/setup.rs#L264)).
+- Scripts: `copy_script`, `stop_daemon_script`, `systemd_unit`, `systemd_script` ([setup.rs:278](../../crates/dat/src/worker/setup.rs#L278)–[setup.rs:296](../../crates/dat/src/worker/setup.rs#L296)). None runs `sudo`.
+- `sh` runs a script in the worker's shell with redacted stderr tail ([setup.rs:305](../../crates/dat/src/worker/setup.rs#L305)).
+- `run` (steps: shell, dat copy, images, daemon restart only if every judged image built, worker checks, systemd, summary) ([setup.rs:454](../../crates/dat/src/worker/setup.rs#L454)); `run_cli` (text or JSON lines ending `{"done":true,"ok":…}`) ([setup.rs:615](../../crates/dat/src/worker/setup.rs#L615)).
+- `build_argv`, `build_on`, `build_with`: pipe a context tar to `dat --root R worker setup-image <image> <digest>` over the owner's shell ([setup.rs:657](../../crates/dat/src/worker/setup.rs#L657)–[setup.rs:675](../../crates/dat/src/worker/setup.rs#L675)).
 
 ### status.rs
 
@@ -323,14 +384,15 @@ Invariant: the answer holds no path outside the worker root and no raw Docker te
 
 Laptop side: are a worker's setup images the ones this laptop's `dat worker setup` builds? Each image's `dat.setup` label must equal this laptop's context digest.
 
-- `Verdict { Fresh, Stale(images), Unknown(cause) }` ([stale.rs:22](../../crates/dat/src/worker/stale.rs#L22)).
-- `proxy_digest`: `images/proxy/dat-proxy` in the root, else the digest setup last built this worker's dat/proxy from (`data/workers/<name>/dat-proxy.digest`), else the dat-proxy beside this dat ([stale.rs:37](../../crates/dat/src/worker/stale.rs#L37)); `record_proxy_digest` ([stale.rs:50](../../crates/dat/src/worker/stale.rs#L50)).
-- `expected`: digest per setup image this laptop can build a context for; empty without `images/` ([stale.rs:59](../../crates/dat/src/worker/stale.rs#L59)).
-- `verdict`: no Docker, a timed-out `docker images`, or a present image without labels → `Unknown`; dat/proxy judged only on the laptop's arch; otherwise images whose label differs are `Stale` ([stale.rs:71](../../crates/dat/src/worker/stale.rs#L71)).
-- `needed(root, profile, repo)`: `dat/agent-base`, every agent image in `config/agents.yaml`, `dat/proxy`, and `dat/box` + `dat/egress` for a `stack:` repo (any repo when none given) ([stale.rs:95](../../crates/dat/src/worker/stale.rs#L95)); `only` filters a stale list to needed ([stale.rs:112](../../crates/dat/src/worker/stale.rs#L112)).
-- `why` / `unknown_why`: the `HostUnavailable` reason text, naming `dat worker setup <name>` ([stale.rs:118](../../crates/dat/src/worker/stale.rs#L118), [stale.rs:124](../../crates/dat/src/worker/stale.rs#L124)).
-- `mark` turns present `Image …` check rows of stale images into failures ([stale.rs:129](../../crates/dat/src/worker/stale.rs#L129)); `judge` = verdict + mark + save, used by `dat worker check` and `status` ([stale.rs:141](../../crates/dat/src/worker/stale.rs#L141)).
-- `save` / `load`: last known verdict in `data/workers/<name>/images.json` (`Unknown` is never saved), read by `dat hosts` (`flow::hosts_json`) ([stale.rs:166](../../crates/dat/src/worker/stale.rs#L166), [stale.rs:181](../../crates/dat/src/worker/stale.rs#L181)).
+- `Verdict { Fresh, Stale(images), Unknown(cause) }` ([stale.rs:23](../../crates/dat/src/worker/stale.rs#L23)).
+- `PREBUILT` = dat/proxy, dat/mcp: built from this laptop's binaries, judged only on its arch ([stale.rs:19](../../crates/dat/src/worker/stale.rs#L19)).
+- `prebuilt_digest(image)`: the binary in `images/proxy/` or `images/mcp/` of the root, else the digest setup last built this worker's image from (`data/workers/<name>/dat-proxy.digest`, `dat-mcp.digest`), else the binary beside this dat ([stale.rs:38](../../crates/dat/src/worker/stale.rs#L38)); `record_prebuilt_digest` ([stale.rs:54](../../crates/dat/src/worker/stale.rs#L54)).
+- `expected`: digest per setup image this laptop can build a context for; empty without `images/` ([stale.rs:63](../../crates/dat/src/worker/stale.rs#L63)).
+- `verdict`: no Docker, a timed-out `docker images`, or a present image without labels → `Unknown`; `PREBUILT` images judged only on the laptop's arch; otherwise images whose label differs are `Stale` ([stale.rs:75](../../crates/dat/src/worker/stale.rs#L75)).
+- `needed(root, profile, repo)`: `dat/agent-base`, every agent image in `config/agents.yaml`, `dat/proxy`, `dat/mcp` when an agent or the repo has `mcp:` entries (live calls; prefetch runs on the laptop), and `dat/box` + `dat/egress` for a `stack:` repo (any repo when none given) ([stale.rs:101](../../crates/dat/src/worker/stale.rs#L101)); `only` filters a stale list to needed ([stale.rs:127](../../crates/dat/src/worker/stale.rs#L127)).
+- `why` / `unknown_why`: the `HostUnavailable` reason text, naming `dat worker setup <name>`; dat/proxy and dat/mcp say "this laptop's dat-proxy/dat-mcp changed" ([stale.rs:133](../../crates/dat/src/worker/stale.rs#L133), [stale.rs:143](../../crates/dat/src/worker/stale.rs#L143)).
+- `mark` turns present `Image …` check rows of stale images into failures ([stale.rs:148](../../crates/dat/src/worker/stale.rs#L148)); `judge` = verdict + mark + save, used by `dat worker check` and `status` ([stale.rs:160](../../crates/dat/src/worker/stale.rs#L160)).
+- `save` / `load`: last known verdict in `data/workers/<name>/images.json` (`Unknown` is never saved), read by `dat hosts` (`flow::hosts_json`) ([stale.rs:185](../../crates/dat/src/worker/stale.rs#L185), [stale.rs:200](../../crates/dat/src/worker/stale.rs#L200)).
 
 ### files.rs
 
@@ -368,24 +430,24 @@ git smart protocol (v0) through RPC chunks.
 
 ### testing.rs
 
-Test-only doubles: `FakeExecutor` ([testing.rs:58](../../crates/dat/src/worker/testing.rs#L58)), `ScriptedExecutor` ([testing.rs:173](../../crates/dat/src/worker/testing.rs#L173)), raw protocol `Client` ([testing.rs:280](../../crates/dat/src/worker/testing.rs#L280)), `laptop_with_images`, `labelled_docker`, `set_labels` (a fake docker reporting chosen `dat.setup` labels, for stale tests) ([testing.rs:430](../../crates/dat/src/worker/testing.rs#L430)–[testing.rs:454](../../crates/dat/src/worker/testing.rs#L454)), `fake_job`, `shell_job`, `fake_docker_path`, `repo_with_commits`, `test_dat_exe`.
+Test-only doubles: `FakeExecutor` ([testing.rs:59](../../crates/dat/src/worker/testing.rs#L59)), `ScriptedExecutor` ([testing.rs:220](../../crates/dat/src/worker/testing.rs#L220)), raw protocol `Client` ([testing.rs:332](../../crates/dat/src/worker/testing.rs#L332)), `laptop_with_images`, `labelled_docker`, `set_labels` (a fake docker reporting chosen `dat.setup` labels, for stale tests) ([testing.rs:615](../../crates/dat/src/worker/testing.rs#L615)–[testing.rs:640](../../crates/dat/src/worker/testing.rs#L640)), `fake_job`, `shell_job`, `fake_docker_path`, `repo_with_commits`, `test_dat_exe`. MCP: `FakeGateway` (job start without Docker, records prefetches) ([testing.rs:189](../../crates/dat/src/worker/testing.rs#L189)), `FakeHttp` with `HttpMode` (a fake gateway agent listener: `Echo`, `Big`, `Hang`, `Tools`) ([testing.rs:424](../../crates/dat/src/worker/testing.rs#L424), [testing.rs:404](../../crates/dat/src/worker/testing.rs#L404)), `mcp_calls` (a fake job's `mcp_calls` input sent through the forwarder socket) ([testing.rs:495](../../crates/dat/src/worker/testing.rs#L495)).
 
 ### Outside worker/: pinning and dispatch
 
 Host choice itself (`HostChoice`, `run_on`, `dat move`, `WAITING_HOST` Inbox) is documented in [01-orchestrator.md](01-orchestrator.md); this list is the worker side.
 
-- `Ctx.worker`, `Ctx.host`, `Ctx.host_choice`, `Ctx.host_wait`, `Ctx.remote_op`, `Ctx.synced_sha` ([flow.rs:138](../../crates/dat/src/flow.rs#L138)–[flow.rs:151](../../crates/dat/src/flow.rs#L151)); `RemoteOp` (records its `worker`) ([flow.rs:162](../../crates/dat/src/flow.rs#L162)).
+- `Ctx.worker`, `Ctx.host`, `Ctx.host_choice`, `Ctx.host_wait`, `Ctx.remote_op`, `Ctx.synced_sha` ([flow.rs:139](../../crates/dat/src/flow.rs#L139)–[flow.rs:152](../../crates/dat/src/flow.rs#L152)); `RemoteOp` (records its `worker`, and `mcp_grant`, the worker grant id, never the key) ([flow.rs:163](../../crates/dat/src/flow.rs#L163), [flow.rs:181](../../crates/dat/src/flow.rs#L181)).
 - `host::set_host` (only writer of `ctx.worker`), `HostUnavailable`, `wait_cause` (`HostUnavailable` or `WorkerLost` → wait), `placed_event` ([host.rs:58](../../crates/dat/src/host.rs#L58), [host.rs:95](../../crates/dat/src/host.rs#L95), [host.rs:108](../../crates/dat/src/host.rs#L108), [host.rs:115](../../crates/dat/src/host.rs#L115)).
-- `start_run` / `start_run_locked`: every enqueue path, under the settings lock and an IMMEDIATE transaction; an explicit worker is `check_worker`ed against a fresh profile read, the key `check_run_key`ed ([flow.rs:378](../../crates/dat/src/flow.rs#L378), [flow.rs:387](../../crates/dat/src/flow.rs#L387)). `move_run` does the same checks for `dat move` ([flow.rs:416](../../crates/dat/src/flow.rs#L416)).
-- `check_worker` (unknown → error, draining → `HostUnavailable`) / `check_run_key` (≤ 64 chars, `valid_id`) ([flow.rs:460](../../crates/dat/src/flow.rs#L460), [flow.rs:476](../../crates/dat/src/flow.rs#L476)).
-- `check_remote_repo` refuses `setup_host` ([flow.rs:486](../../crates/dat/src/flow.rs#L486)); MCP and prefetch roles refused on a worker, and each agent job checks its image with `images_ready` ([flow.rs:839](../../crates/dat/src/flow.rs#L839), [flow.rs:845](../../crates/dat/src/flow.rs#L845)).
-- `resolve_host` places a `Default` run under the settings lock (`check_loaded_worker`: the worker must match what this serve loaded) ([flow.rs:1653](../../crates/dat/src/flow.rs#L1653)); `check_host` / `host_ready`: skipped in `worker_free` states, else `probe` (10 s) then `images_ready` unless an op is pending ([flow.rs:1702](../../crates/dat/src/flow.rs#L1702), [flow.rs:1712](../../crates/dat/src/flow.rs#L1712), [flow.rs:1737](../../crates/dat/src/flow.rs#L1737)); `waiting_host` ([flow.rs:1750](../../crates/dat/src/flow.rs#L1750)); `worker_free` states ([flow.rs:42](../../crates/dat/src/flow.rs#L42)); `probe_failed` (a `VersionMismatch` escalates, anything else waits) ([flow.rs:55](../../crates/dat/src/flow.rs#L55)).
-- `executor(ctx)` and `remote(name)` (one `RemoteExecutor` per worker, cached) ([flow.rs:1927](../../crates/dat/src/flow.rs#L1927)).
-- `settle_op`, `settle_remote`, `checkpoint`, `fetch_back`, `start_point`, `sync_refs`, `publish` ([flow.rs:2077](../../crates/dat/src/flow.rs#L2077)–[flow.rs:2298](../../crates/dat/src/flow.rs#L2298)).
-- Reviews: `review_context` syncs `head`, `merge_base`, `since` to the worker, then `prepare_review_checkout` (detached) ([review.rs:418](../../crates/dat/src/review.rs#L418), [flow.rs:2107](../../crates/dat/src/flow.rs#L2107)); `self_review` reads head, diff and `changed_files` through the executor ([review.rs:262](../../crates/dat/src/review.rs#L262)).
-- Cleanups: `cleanup_intent` (written with the `DONE` state), `finish_cleanups` (cancel op, `forget(key)`, drop pinned refs), `run_cleanups` every minute ([flow.rs:572](../../crates/dat/src/flow.rs#L572), [flow.rs:590](../../crates/dat/src/flow.rs#L590), [flow.rs:657](../../crates/dat/src/flow.rs#L657)).
-- `box_keep` and the reaper's per-worker `reap` (60 s timeout) ([flow.rs:500](../../crates/dat/src/flow.rs#L500), [flow.rs:2823](../../crates/dat/src/flow.rs#L2823)).
-- `hosts_json` for `dat hosts`: a worker with a saved stale verdict for the needed images gets `unavailable` ([flow.rs:444](../../crates/dat/src/flow.rs#L444)).
+- `start_run` / `start_run_locked`: every enqueue path, under the settings lock and an IMMEDIATE transaction; an explicit worker is `check_worker`ed against a fresh profile read, the key `check_run_key`ed ([flow.rs:384](../../crates/dat/src/flow.rs#L384), [flow.rs:393](../../crates/dat/src/flow.rs#L393)). `move_run` does the same checks for `dat move` ([flow.rs:422](../../crates/dat/src/flow.rs#L422)).
+- `check_worker` (unknown → error, draining → `HostUnavailable`) / `check_run_key` (≤ 64 chars, `valid_id`) ([flow.rs:466](../../crates/dat/src/flow.rs#L466), [flow.rs:482](../../crates/dat/src/flow.rs#L482)).
+- `check_remote_repo` refuses `setup_host` ([flow.rs:492](../../crates/dat/src/flow.rs#L492)); each agent job checks its own images with `images_ready` (`job_images`: its image, plus `dat/mcp` for a role with live MCP calls) ([flow.rs:846](../../crates/dat/src/flow.rs#L846), [flow.rs:1733](../../crates/dat/src/flow.rs#L1733)), again on a retry ([flow.rs:885](../../crates/dat/src/flow.rs#L885)). `mcp_prepare` runs prefetch on the laptop for worker jobs too; a live-MCP worker job gets `mcp::worker_grant` instead of `grant_for` ([flow.rs:922](../../crates/dat/src/flow.rs#L922)).
+- `resolve_host` places a `Default` run under the settings lock (`check_loaded_worker`: the worker must match what this serve loaded) ([flow.rs:1638](../../crates/dat/src/flow.rs#L1638)); `check_host` / `host_ready`: skipped in `worker_free` states, else `probe` (10 s) then `images_ready` unless an op is pending ([flow.rs:1687](../../crates/dat/src/flow.rs#L1687), [flow.rs:1697](../../crates/dat/src/flow.rs#L1697), [flow.rs:1722](../../crates/dat/src/flow.rs#L1722)); `waiting_host` ([flow.rs:1744](../../crates/dat/src/flow.rs#L1744)); `worker_free` states ([flow.rs:43](../../crates/dat/src/flow.rs#L43)); `probe_failed` (a `VersionMismatch` escalates, anything else waits) ([flow.rs:56](../../crates/dat/src/flow.rs#L56)).
+- `executor(ctx)` and `remote(name)` (one `RemoteExecutor` per worker, cached) ([flow.rs:1918](../../crates/dat/src/flow.rs#L1918)); `op_executor` (the op's recorded worker, so grants are restored and revoked there) ([flow.rs:2137](../../crates/dat/src/flow.rs#L2137)); `settle_op` calls `mcp_restore` before `resume_job` ([flow.rs:2075](../../crates/dat/src/flow.rs#L2075)).
+- `settle_op`, `settle_remote`, `checkpoint`, `fetch_back`, `start_point`, `sync_refs`, `publish` ([flow.rs:2068](../../crates/dat/src/flow.rs#L2068)–[flow.rs:2303](../../crates/dat/src/flow.rs#L2303)).
+- Reviews: `review_context` syncs `head`, `merge_base`, `since` to the worker, then `prepare_review_checkout` (detached) ([review.rs:418](../../crates/dat/src/review.rs#L418), [flow.rs:2106](../../crates/dat/src/flow.rs#L2106)); `self_review` reads head, diff and `changed_files` through the executor ([review.rs:262](../../crates/dat/src/review.rs#L262)).
+- Cleanups: `cleanup_intent` (written with the `DONE` state), `finish_cleanups` (cancel op, `forget(key)`, drop pinned refs), `run_cleanups` every minute ([flow.rs:578](../../crates/dat/src/flow.rs#L578), [flow.rs:596](../../crates/dat/src/flow.rs#L596), [flow.rs:663](../../crates/dat/src/flow.rs#L663)).
+- `box_keep` and the reaper's per-worker `reap` (60 s timeout) ([flow.rs:506](../../crates/dat/src/flow.rs#L506), [flow.rs:2828](../../crates/dat/src/flow.rs#L2828)).
+- `hosts_json` for `dat hosts`: a worker with a saved stale verdict for the needed images gets `unavailable` ([flow.rs:450](../../crates/dat/src/flow.rs#L450)).
 - `settings::workers_read` / `workers_save` ([settings.rs:210](../../crates/dat/src/settings.rs#L210), [settings.rs:309](../../crates/dat/src/settings.rs#L309)).
 - CLI wiring: `WorkerCmd` ([main.rs:259](../../crates/dat/src/main.rs#L259)); worker-side commands (`daemon`, `rpc`, `relay`, `setup-image`, `setup-labels`) skip bundle/DB and set git worker mode ([main.rs:435](../../crates/dat/src/main.rs#L435)).
 
@@ -438,7 +500,7 @@ flowchart TD
   S11 -->|yes| S12["per SETUP_IMAGE: context_for, compare dat.setup label"]
   S12 -->|differs, Build| S13["build_on: tar to setup-image over owner shell"]
   S12 -->|differs, Check| W1["warn"]
-  S12 -->|same| R1["record dat/proxy digest"]
+  S12 -->|same| R1["record prebuilt digest (dat/proxy, dat/mcp)"]
   S13 --> R1
   W1 --> S6
   R1 --> S6{"socket exists?"}
@@ -458,7 +520,7 @@ flowchart TD
   S16 --> S17
 ```
 
-Each step emits `{"step","state","detail"}`; build output is `{"log"}`. Images are never built over the RPC: a laptop limited to `dat worker rpc` could otherwise plant `dat/egress`, which runs with host networking. `dat/proxy` is built only for the same arch as the laptop. Images come before the daemon restart, and a failed image keeps the old daemon: a new daemon must never run jobs in old images. Labels are read with `setup-labels` over the shell, not from the daemon that may be about to restart. Refs: [setup.rs:349](../../crates/dat/src/worker/setup.rs#L349), [setup.rs:429](../../crates/dat/src/worker/setup.rs#L429), [images.rs:331](../../crates/dat/src/worker/images.rs#L331).
+Each step emits `{"step","state","detail"}`; build output is `{"log"}`. Images are never built over the RPC: a laptop limited to `dat worker rpc` could otherwise plant `dat/egress`, which runs with host networking. `dat/proxy` and `dat/mcp` are built only for the same arch as the laptop. Images come before the daemon restart, and a failed image keeps the old daemon: a new daemon must never run jobs in old images. Labels are read with `setup-labels` over the shell, not from the daemon that may be about to restart. Refs: [setup.rs:369](../../crates/dat/src/worker/setup.rs#L369), [setup.rs:454](../../crates/dat/src/worker/setup.rs#L454), [images.rs:331](../../crates/dat/src/worker/images.rs#L331).
 
 ### RPC framing: handshake, start, follow
 
@@ -469,8 +531,8 @@ sequenceDiagram
   participant D as daemon
   L->>P: spawn transport
   P->>D: connect daemon.sock (start daemon if absent)
-  L->>D: {"op":"hello","version":2,"client":"host:root"}
-  D-->>L: {"ok":{"version":2,"worker":"name"}}
+  L->>D: {"op":"hello","version":3,"client":"host:root"}
+  D-->>L: {"ok":{"version":3,"worker":"name"}}
   L->>D: {"start":{"id":"a1","op":"git","args":{}}}
   D-->>L: {"started":{"id":"a1","status":"running","seq":0}}
   L->>D: {"follow":{"id":"a1","from_seq":0}}
@@ -480,7 +542,7 @@ sequenceDiagram
   D-->>L: {"pong":7}
 ```
 
-One JSON object per line, at most `LINE_MAX` (4 MiB). An over-long line ends only that session or connection. A `start` with a known id returns the existing op's state. Refs: [proto.rs:64](../../crates/dat/src/worker/proto.rs#L64), [daemon.rs:558](../../crates/dat/src/worker/daemon.rs#L558), [remote.rs:518](../../crates/dat/src/worker/remote.rs#L518).
+One JSON object per line, at most `LINE_MAX` (4 MiB). An over-long line ends only that session or connection. A `start` with a known id returns the existing op's state. Refs: [proto.rs:113](../../crates/dat/src/worker/proto.rs#L113), [daemon.rs:581](../../crates/dat/src/worker/daemon.rs#L581), [remote.rs:693](../../crates/dat/src/worker/remote.rs#L693).
 
 ### Daemon request dispatch
 
@@ -490,25 +552,27 @@ flowchart TD
   DEC -->|error| E1["send error"]
   DEC --> H{"Msg"}
   H -->|start| ST["ops.create (idempotent), spawn run_op in CatchPanic, reply started"]
-  H -->|follow| FO["follow permit (64) then stream events and result"]
+  H -->|follow| FO["Routes.rebind, follow permit (64), stream events and result"]
   H -->|cancel| CA["stop: abort task, verdict cancelled"]
   H -->|ping| PO["pong"]
   H -->|chunk| CH["chunk_in to tunnel of this session"]
   H -->|status| SS["answer_status off the reader"]
+  H -->|mcp_reply| MR["Routes.reply: same session only, else drop its blob"]
   ST --> R{"run_op op"}
-  R --> A1["agent_job: input_blob taken, ids, token var, image, refs, own_worktree, turn, check_shell, claim_job"]
+  R --> A1["agent_job: input_blob taken, ids, token var, image, worker_mcp, refs, own_worktree, turn, check_shell, claim_job, forwarder and route"]
   R --> A2["gate: check_gate, turn"]
   R --> A3["git / restart: own_worktree, commit ids (ChangedFiles too), turn"]
   R --> A4["prepare_worktree: key, branch or detached commit id, claim, source dropped"]
   R --> A9["blob_put: BlobRef check, slot of 4, Incoming via receive_chunks"]
-  R --> A10["blob_get: pump result.blob of the named op"]
+  R --> A10["blob_get: pump result.blob of the named op, or take a stored blob"]
+  R --> A11["mcp_probe: forwarder, route, probe container"]
   R --> A5["forget / sweep / teardown: claim, drop staged, release"]
   R --> A6["reap: keep plus other laptops keys, drop staged, release"]
   R --> A7["sync_code / upload_pack / box_files: tunnels"]
   R --> A8["unknown op: error"]
 ```
 
-Op results go through `spill` (over 1 MiB → `result.blob`), then `ops.finish` (Done or Failed), then followers wake. Refs: [daemon.rs:638](../../crates/dat/src/worker/daemon.rs#L638), [daemon.rs:671](../../crates/dat/src/worker/daemon.rs#L671), [daemon.rs:985](../../crates/dat/src/worker/daemon.rs#L985).
+Op results go through `spill` (over 1 MiB → `result.blob`), then `ops.finish` (Done or Failed), then followers wake. The forwarder socket is a separate listener (`mcp_fwd::listen`), not a session. Refs: [daemon.rs:661](../../crates/dat/src/worker/daemon.rs#L661), [daemon.rs:707](../../crates/dat/src/worker/daemon.rs#L707), [daemon.rs:1025](../../crates/dat/src/worker/daemon.rs#L1025).
 
 ### Code sync to the worker
 
@@ -536,7 +600,7 @@ sequenceDiagram
   R->>R: Unexport drops export refs
 ```
 
-Wants land as `refs/dat-sync/<sha>` in `data/repos/<repo>` bare repo. A `/refs` sync (`branches` set) goes to the repo's refs copy at depth 1 and sets `refs/remotes/origin/*`; `refs_sent` skips unchanged maps. 3 attempts, each a new op and export id. Refs: [remote.rs:1278](../../crates/dat/src/worker/remote.rs#L1278), [daemon.rs:1312](../../crates/dat/src/worker/daemon.rs#L1312), [flow.rs:2239](../../crates/dat/src/flow.rs#L2239), [flow.rs:2266](../../crates/dat/src/flow.rs#L2266).
+Wants land as `refs/dat-sync/<sha>` in `data/repos/<repo>` bare repo. A `/refs` sync (`branches` set) goes to the repo's refs copy at depth 1 and sets `refs/remotes/origin/*`; `refs_sent` skips unchanged maps. 3 attempts, each a new op and export id. Refs: [remote.rs:1450](../../crates/dat/src/worker/remote.rs#L1450), [daemon.rs:1431](../../crates/dat/src/worker/daemon.rs#L1431), [flow.rs:2244](../../crates/dat/src/flow.rs#L2244), [flow.rs:2271](../../crates/dat/src/flow.rs#L2271).
 
 ### Fetch-back of the run branch
 
@@ -559,7 +623,7 @@ sequenceDiagram
   R-->>F: sha into ctx.synced_sha, event synced
 ```
 
-The laptop caps a tunnel at 64 MiB queued and 2 GiB total. `publish` refuses a sha that does not contain `ctx.base_sha`. Refs: [remote.rs:1045](../../crates/dat/src/worker/remote.rs#L1045), [remote.rs:1177](../../crates/dat/src/worker/remote.rs#L1177), [daemon.rs:1361](../../crates/dat/src/worker/daemon.rs#L1361), [flow.rs:2298](../../crates/dat/src/flow.rs#L2298).
+The laptop caps a tunnel at 64 MiB queued and 2 GiB total. `publish` refuses a sha that does not contain `ctx.base_sha`. Refs: [remote.rs:1195](../../crates/dat/src/worker/remote.rs#L1195), [remote.rs:1327](../../crates/dat/src/worker/remote.rs#L1327), [daemon.rs:1480](../../crates/dat/src/worker/daemon.rs#L1480), [flow.rs:2303](../../crates/dat/src/flow.rs#L2303).
 
 ### File sync: box `files:` to the worker and back into a box
 
@@ -581,7 +645,7 @@ sequenceDiagram
   B->>S: verify_staged then copy_into data/boxes/K/files
 ```
 
-Files go only laptop to worker; nothing comes back. Contents never enter op args, events, results or logs. Staged files are dropped on teardown, forget, reap, after 1 h stale without a box, and after 24 h orphaned. Refs: [remote.rs:1132](../../crates/dat/src/worker/remote.rs#L1132), [daemon.rs:1390](../../crates/dat/src/worker/daemon.rs#L1390), [files.rs:165](../../crates/dat/src/worker/files.rs#L165), stack.rs `mount_files` (see [03-stacks-and-boxes.md](03-stacks-and-boxes.md)).
+Files go only laptop to worker; nothing comes back. Contents never enter op args, events, results or logs. Staged files are dropped on teardown, forget, reap, after 1 h stale without a box, and after 24 h orphaned. Refs: [remote.rs:1282](../../crates/dat/src/worker/remote.rs#L1282), [daemon.rs:1509](../../crates/dat/src/worker/daemon.rs#L1509), [files.rs:165](../../crates/dat/src/worker/files.rs#L165), stack.rs `mount_files` (see [03-stacks-and-boxes.md](03-stacks-and-boxes.md)).
 
 ### Blob upload: a big agent job input
 
@@ -594,7 +658,7 @@ sequenceDiagram
   participant J as daemon agent_job
   R->>R: input JSON over 1 MiB, spec.input = null
   R->>P: follow_job, after the jobs permit
-  P->>D: call_once blob_put BlobRef (random id, size, sha256)
+  P->>D: Conn.upload_blob, blob_put BlobRef (random id, size, sha256)
   D->>D: BlobRef.check, slot of 4 (wait 60 s)
   D->>I: create id.part (0600, create_new)
   D-->>P: event blob send
@@ -608,7 +672,7 @@ sequenceDiagram
   J->>J: spec.input = blob JSON, then the normal job
 ```
 
-A drop or a bad chunk makes the upload `Transient`; `put_blob` retries up to 3 times with a new id. A dropped `Incoming` deletes its part, a daemon start drops every part, and the hourly sweep drops blobs nobody took within 1 h. A resumed job (`resume_job`) never uploads again. Refs: [remote.rs:1388](../../crates/dat/src/worker/remote.rs#L1388), [remote.rs:905](../../crates/dat/src/worker/remote.rs#L905), [daemon.rs:1093](../../crates/dat/src/worker/daemon.rs#L1093), [daemon.rs:991](../../crates/dat/src/worker/daemon.rs#L991), [blobs.rs:58](../../crates/dat/src/worker/blobs.rs#L58), [blobs.rs:86](../../crates/dat/src/worker/blobs.rs#L86).
+A drop or a bad chunk makes the upload `Transient`; `put_blob` retries up to 3 times with a new id. A dropped `Incoming` deletes its part, a daemon start drops every part, and the hourly sweep drops blobs nobody took within 1 h. A resumed job (`resume_job`) never uploads again. Refs: [remote.rs:1560](../../crates/dat/src/worker/remote.rs#L1560), [remote.rs:1075](../../crates/dat/src/worker/remote.rs#L1075), [daemon.rs:1154](../../crates/dat/src/worker/daemon.rs#L1154), [daemon.rs:1031](../../crates/dat/src/worker/daemon.rs#L1031), [blobs.rs:58](../../crates/dat/src/worker/blobs.rs#L58), [blobs.rs:94](../../crates/dat/src/worker/blobs.rs#L94).
 
 ### Blob download: a big op result
 
@@ -629,7 +693,7 @@ sequenceDiagram
   C->>C: check size and sha256, parse JSON
 ```
 
-The blob lives as long as op A (deleted with its dir after 7 days). `get_blob` retries up to 3 times; a worker error is not retried. Refs: [daemon.rs:729](../../crates/dat/src/worker/daemon.rs#L729), [daemon.rs:1106](../../crates/dat/src/worker/daemon.rs#L1106), [remote.rs:897](../../crates/dat/src/worker/remote.rs#L897), [remote.rs:949](../../crates/dat/src/worker/remote.rs#L949).
+The blob lives as long as op A (deleted with its dir after 7 days). `get_blob` retries up to 3 times; a worker error is not retried. Refs: [daemon.rs:769](../../crates/dat/src/worker/daemon.rs#L769), [daemon.rs:1167](../../crates/dat/src/worker/daemon.rs#L1167), [remote.rs:1067](../../crates/dat/src/worker/remote.rs#L1067), [remote.rs:1096](../../crates/dat/src/worker/remote.rs#L1096).
 
 ### Image transfer
 
@@ -638,7 +702,7 @@ Images are never copied between machines. Two paths build them on the worker:
 ```mermaid
 flowchart TD
   subgraph SetupPath["Setup images"]
-    A1["laptop context_for: ustar of images/X Dockerfile (+ dat-proxy)"] --> A2["digest FNV"]
+    A1["laptop context_for: ustar of images/X Dockerfile (+ dat-proxy or dat-mcp)"] --> A2["digest FNV"]
     A2 --> A3["ssh owner shell: dat worker setup-image X digest, tar on stdin"]
     A3 --> A4["check size 64 MiB, digest, image lock"]
     A4 --> A5["docker build --builder default, label dat.setup, tag X"]
@@ -653,7 +717,7 @@ flowchart TD
   end
 ```
 
-Plain preload images (no context) must already exist on the worker as `<image>:latest`. A context the branch changed is built in the box instead. Refs: [setup.rs:64](../../crates/dat/src/worker/setup.rs#L64), [images.rs:331](../../crates/dat/src/worker/images.rs#L331), [images.rs:393](../../crates/dat/src/worker/images.rs#L393), [stack.rs:566](../../crates/dat/src/stack.rs#L566).
+Plain preload images (no context) must already exist on the worker as `<image>:latest`. A context the branch changed is built in the box instead. Refs: [setup.rs:80](../../crates/dat/src/worker/setup.rs#L80), [images.rs:331](../../crates/dat/src/worker/images.rs#L331), [images.rs:393](../../crates/dat/src/worker/images.rs#L393), [stack.rs:566](../../crates/dat/src/stack.rs#L566).
 
 ### Tunnel and port forwarding
 
@@ -670,7 +734,7 @@ flowchart LR
   end
 ```
 
-A tunnel belongs to the session that started its op; chunks from other sessions are ignored. A stalled or bad chunk fails only that tunnel (`tunnel_error` event, laptop sends `cancel`). Ends with the session. Refs: [daemon.rs:1251](../../crates/dat/src/worker/daemon.rs#L1251), [remote.rs:244](../../crates/dat/src/worker/remote.rs#L244), [tunnel.rs:193](../../crates/dat/src/worker/tunnel.rs#L193).
+A tunnel belongs to the session that started its op; chunks from other sessions are ignored. A stalled or bad chunk fails only that tunnel (`tunnel_error` event, laptop sends `cancel`). Ends with the session. Refs: [daemon.rs:1370](../../crates/dat/src/worker/daemon.rs#L1370), [remote.rs:252](../../crates/dat/src/worker/remote.rs#L252), [tunnel.rs:193](../../crates/dat/src/worker/tunnel.rs#L193).
 
 ### Status and health check
 
@@ -689,7 +753,7 @@ sequenceDiagram
   T-->>C: Capacity merged with own verdicts
 ```
 
-`dat worker status` runs all workers in parallel. Any connect via `dat worker rpc` starts a stopped daemon. `doctor_rows` and `ls_lines` format for `dat doctor` and `dat stack ls`. Refs: [status.rs:565](../../crates/dat/src/worker/status.rs#L565), [daemon.rs:947](../../crates/dat/src/worker/daemon.rs#L947), [cli.rs:127](../../crates/dat/src/worker/cli.rs#L127).
+`dat worker status` runs all workers in parallel. Any connect via `dat worker rpc` starts a stopped daemon. `doctor_rows` and `ls_lines` format for `dat doctor` and `dat stack ls`. Refs: [status.rs:565](../../crates/dat/src/worker/status.rs#L565), [daemon.rs:987](../../crates/dat/src/worker/daemon.rs#L987), [cli.rs:127](../../crates/dat/src/worker/cli.rs#L127).
 
 ### Drain and remove
 
@@ -707,7 +771,7 @@ stateDiagram-v2
   Removed --> [*]
 ```
 
-`check_worker` returns `HostUnavailable` for a draining worker: an explicit `--on` start fails, a `Default` placement or a step waits in `WAITING_HOST`; runs already placed there continue. `workers_save` refuses to remove a worker that a `run_on` (local profile or repos layer) names. Removing it, or changing its `root`, is refused while any run with `ctx.worker` or `ctx.remote_op.worker` = name is not `DONE`, and while `cleanup` rows have it as `host` or `op_worker`. `--drop-cleanup` (remove only) deletes its cleanup rows, clears ops recorded on it for rows on other hosts, and logs `cleanup_dropped`; the checkouts stay on the worker. `start_run` and `resolve_host` hold the settings lock so a worker cannot be removed between check and placement. Refs: [cli.rs:92](../../crates/dat/src/worker/cli.rs#L92), [cli.rs:100](../../crates/dat/src/worker/cli.rs#L100), [flow.rs:460](../../crates/dat/src/flow.rs#L460), [settings.rs:331](../../crates/dat/src/settings.rs#L331), [settings.rs:337](../../crates/dat/src/settings.rs#L337), [settings.rs:341](../../crates/dat/src/settings.rs#L341), [settings.rs:366](../../crates/dat/src/settings.rs#L366).
+`check_worker` returns `HostUnavailable` for a draining worker: an explicit `--on` start fails, a `Default` placement or a step waits in `WAITING_HOST`; runs already placed there continue. `workers_save` refuses to remove a worker that a `run_on` (local profile or repos layer) names. Removing it, or changing its `root`, is refused while any run with `ctx.worker` or `ctx.remote_op.worker` = name is not `DONE`, and while `cleanup` rows have it as `host` or `op_worker`. `--drop-cleanup` (remove only) deletes its cleanup rows, clears ops recorded on it for rows on other hosts, and logs `cleanup_dropped`; the checkouts stay on the worker. `start_run` and `resolve_host` hold the settings lock so a worker cannot be removed between check and placement. Refs: [cli.rs:92](../../crates/dat/src/worker/cli.rs#L92), [cli.rs:100](../../crates/dat/src/worker/cli.rs#L100), [flow.rs:466](../../crates/dat/src/flow.rs#L466), [settings.rs:331](../../crates/dat/src/settings.rs#L331), [settings.rs:337](../../crates/dat/src/settings.rs#L337), [settings.rs:341](../../crates/dat/src/settings.rs#L341), [settings.rs:366](../../crates/dat/src/settings.rs#L366).
 
 Op states on the daemon:
 
@@ -734,27 +798,80 @@ sequenceDiagram
   participant D as daemon
   participant X as LocalExecutor on worker
   F->>F: executor(ctx) = remote(name), no local --max-jobs permit
-  F->>F: refuse MCP or prefetch roles
-  F->>R: images_ready(needed + role image), stale means HostUnavailable
+  F->>R: images_ready(needed + job_images), stale means HostUnavailable
+  F->>F: mcp_prepare (prefetch here), worker_grant if live MCP
   F->>R: sync_refs (if workspace)
-  F->>F: save ctx.remote_op (op, job, role, input digest, worker)
+  F->>F: save ctx.remote_op (op, job, role, input digest, worker, mcp_grant)
   F->>R: agent_job(spec, op)
   R->>R: ship shell files first (if any)
   R->>R: input over 1 MiB becomes a blob
+  R->>R: relay.register(op, grant), spec.worker_mcp = key and servers
   R->>R: jobs semaphore, put_blob if any, open stream.jsonl at offset
   R->>D: start agent_job, follow from OpState.next
   D->>D: take input_blob, proxy_key, checks, turn, claim_job
+  D->>D: worker_mcp: forwarder, route, event mcp started
   D->>X: exec.agent_job
-  X-->>D: stream lines (token redacted) as events
+  X-->>D: stream lines (token and MCP key redacted) as events
   D-->>R: event line / box / refs_missing
   R->>R: append to data/jobs/JOB/stream.jsonl, save seq and offset
   D-->>R: result Outcome
-  R->>R: keep result in .seq until ack
+  R->>R: keep result in .seq until ack, revoke the MCP grant
   R-->>F: Outcome
   F->>R: ack(op), checkpoint: commit_all + fetch_back
 ```
 
-Before a job, `start_point` syncs the branch start and base; worktrees are made by `prepare_worktree` with `source = None` on the worker. Roles with MCP or prefetch are refused. The image check runs before the op is recorded, so a stale worker leaves no op behind; an op already recorded is followed whatever the images are now. Refs: [flow.rs:795](../../crates/dat/src/flow.rs#L795), [flow.rs:845](../../crates/dat/src/flow.rs#L845), [flow.rs:884](../../crates/dat/src/flow.rs#L884), [remote.rs:1376](../../crates/dat/src/worker/remote.rs#L1376), [remote.rs:996](../../crates/dat/src/worker/remote.rs#L996), [daemon.rs:1172](../../crates/dat/src/worker/daemon.rs#L1172).
+Before a job, `start_point` syncs the branch start and base; worktrees are made by `prepare_worktree` with `source = None` on the worker. A role with prefetch gets its results in the input; a role with live MCP calls gets a worker grant and calls through the forwarder (next flow). The image check runs before the op is recorded, so a stale worker leaves no op behind; an op already recorded is followed whatever the images are now. Refs: [flow.rs:801](../../crates/dat/src/flow.rs#L801), [flow.rs:846](../../crates/dat/src/flow.rs#L846), [flow.rs:885](../../crates/dat/src/flow.rs#L885), [flow.rs:922](../../crates/dat/src/flow.rs#L922), [remote.rs:1548](../../crates/dat/src/worker/remote.rs#L1548), [remote.rs:1127](../../crates/dat/src/worker/remote.rs#L1127), [daemon.rs:1249](../../crates/dat/src/worker/daemon.rs#L1249).
+
+### MCP call from an agent on a worker
+
+```mermaid
+sequenceDiagram
+  participant RE as RemoteExecutor (laptop)
+  participant Rl as mcp_relay Relay (laptop)
+  participant Dm as worker daemon
+  participant Ag as agent container (worker)
+  participant Fw as dat-mcp-fwd forwarder
+  participant Gw as gateway agent_api 127.0.0.1:8782
+  participant Up as MCP upstream
+  RE->>Rl: register(op, grant): bind_worker_grant, no grant file yet
+  RE->>Dm: start agent_job with worker_mcp key and servers
+  Dm->>Dm: Routes.follow(op, session), check_worker_mcp
+  Dm->>Fw: ensure_forwarder (docker run dat-mcp-fwd-ROOT on dat-agents)
+  Dm->>Dm: Routes.add(key to op, servers, laptop session)
+  Dm-->>RE: event mcp started
+  RE->>Rl: started(op): activate_worker_grant writes the grant file
+  Dm->>Ag: exec.agent_job, --mcp-config http://dat-mcp-fwd-ROOT:8080/S
+  Ag->>Fw: POST /S, Bearer KEY
+  Fw->>Dm: FwdRequest line on data/worker/mcp/fwd.sock
+  Dm->>Dm: route by KEY, server in route, slot of 4, live session
+  opt body over 1 MiB
+    Dm->>Dm: blobs.store for this laptop
+  end
+  Dm->>RE: mcp_call (req, op, server, headers, body or blob) on the op's connection
+  RE->>Rl: spawn off the reader
+  Rl->>Rl: op auth, one Authorization equal to the key, server, slot of 4, live and unexpired
+  opt request blob
+    Rl->>Dm: blob_get with the blob ref (download_blob)
+    Dm-->>Rl: chunks, blob taken once
+  end
+  Rl->>Gw: POST /S, only the grant key and allowed headers, until timeout plus 30 s
+  Gw->>Up: grant, limits, tools/call (07-config-chat-mcp.md)
+  Up-->>Gw: result
+  Gw-->>Rl: status, headers, body up to 16 MiB
+  opt reply over 1 MiB
+    Rl->>Dm: blob_put (upload_blob)
+  end
+  Rl->>Dm: mcp_reply (req, status, headers, body or blob) on the same connection
+  Dm->>Dm: Routes.reply from the same session only, take the reply blob
+  Dm-->>Fw: FwdReply line
+  Fw-->>Ag: HTTP answer
+  Dm-->>RE: result Outcome, route dropped
+  RE->>Rl: revoke(op): grant file and record deleted
+```
+
+Failures never resend a call. No route or an unknown key: `REFUSED` (-32003) from the daemon. No live laptop session, a full queue for 5 s, a failed request blob, or the gateway's listener not answering: `NOT_MADE` (-32002). A session that ends after the call left, no reply within 95 s, a gateway send error or a failed reply upload: `OUTCOME_UNKNOWN` (-32001). A reconnecting laptop's `Follow` rebinds the op's routes, so later calls go over the new connection; another laptop's `Follow` takes nothing. A laptop restart restores the grant (`mcp_restore`) before `resume_job`, with the same key and expiry. A stop, a queued job that never started (`UnstartedMcp`), a verdict or a settled error revokes it. The gateway itself refuses an expired or deleted grant. Refs: [remote.rs:1568](../../crates/dat/src/worker/remote.rs#L1568), [daemon.rs:738](../../crates/dat/src/worker/daemon.rs#L738), [daemon.rs:1294](../../crates/dat/src/worker/daemon.rs#L1294), [mcp_fwd.rs:253](../../crates/dat/src/worker/mcp_fwd.rs#L253), [remote.rs:243](../../crates/dat/src/worker/remote.rs#L243), [mcp_relay.rs:120](../../crates/dat/src/worker/mcp_relay.rs#L120), [daemon.rs:685](../../crates/dat/src/worker/daemon.rs#L685), [remote.rs:1006](../../crates/dat/src/worker/remote.rs#L1006), [flow.rs:2075](../../crates/dat/src/flow.rs#L2075).
+
+`dat worker check` runs the same path once: `probe_grant` (live at once, one call), op `mcp_probe`, and a `dat/mcp probe` container on the worker calling the forwarder with `initialize` and `tools/list`. Refs: [cli.rs:162](../../crates/dat/src/worker/cli.rs#L162), [remote.rs:1029](../../crates/dat/src/worker/remote.rs#L1029), [daemon.rs:1042](../../crates/dat/src/worker/daemon.rs#L1042).
 
 ### Failure and reconnect
 
@@ -774,11 +891,11 @@ flowchart TD
   W --> J["probe answers: resume state, settle_op follows op again"]
 ```
 
-`call_once` ops (`sync_code`, `box_files`, `upload_pack`, `blob_put`) never resume: a drop is `Transient` and the caller retries with a new op (3 attempts). A dropped caller arms `CancelGuard`, which records a pending cancel. After a `dat serve` restart, `settle_remote` follows an unfinished op via `resume_job` (args `null`, no token), or discards uncommitted work. Daemon restart fails running ops, removes this root's stale containers and allowlists, thaws frozen boxes and stops leftover gates. Refs: [remote.rs:644](../../crates/dat/src/worker/remote.rs#L644), [remote.rs:827](../../crates/dat/src/worker/remote.rs#L827), [flow.rs:2077](../../crates/dat/src/flow.rs#L2077), [flow.rs:2168](../../crates/dat/src/flow.rs#L2168), [daemon.rs:216](../../crates/dat/src/worker/daemon.rs#L216).
+One-connection ops (`call_once`: `sync_code`, `box_files`, `upload_pack`, `mcp_probe`; `Conn::op_once`: `blob_put`, `blob_get`) never resume: a drop is `Transient` and the caller retries with a new op (3 attempts). A dropped caller arms `CancelGuard`, which records a pending cancel. After a `dat serve` restart, `settle_remote` follows an unfinished op via `resume_job` (args `null`, no token), or discards uncommitted work. Daemon restart fails running ops, removes this root's stale containers and allowlists, thaws frozen boxes and stops leftover gates. Refs: [remote.rs:819](../../crates/dat/src/worker/remote.rs#L819), [remote.rs:980](../../crates/dat/src/worker/remote.rs#L980), [flow.rs:2068](../../crates/dat/src/flow.rs#L2068), [flow.rs:2173](../../crates/dat/src/flow.rs#L2173), [daemon.rs:230](../../crates/dat/src/worker/daemon.rs#L230).
 
 ### Reaping boxes on workers
 
-`box_keep` groups runs by worker; for each worker with a run not `DONE` or finished within 24 h, the laptop reaper calls `reap(keep)` (60 s timeout). The daemon adds every other laptop's owned keys to `keep`, so a laptop reaps only its own boxes, then drops their staged files and releases ownership. Refs: [flow.rs:500](../../crates/dat/src/flow.rs#L500), [flow.rs:2823](../../crates/dat/src/flow.rs#L2823), [daemon.rs:1068](../../crates/dat/src/worker/daemon.rs#L1068).
+`box_keep` groups runs by worker; for each worker with a run not `DONE` or finished within 24 h, the laptop reaper calls `reap(keep)` (60 s timeout). The daemon adds every other laptop's owned keys to `keep`, so a laptop reaps only its own boxes, then drops their staged files and releases ownership. Refs: [flow.rs:506](../../crates/dat/src/flow.rs#L506), [flow.rs:2828](../../crates/dat/src/flow.rs#L2828), [daemon.rs:1129](../../crates/dat/src/worker/daemon.rs#L1129).
 
 PR review checkouts are not boxes; they are removed by the review cleanup below.
 
@@ -814,7 +931,7 @@ flowchart TD
   WH -->|still down| WH
 ```
 
-A draining default leaves the host unset and waits. `WorkerLost` from a call also waits (`wait_cause`). The probe is a single handshake without the 15 min reconnect clock, so the two waits never add up. Refs: [flow.rs:1653](../../crates/dat/src/flow.rs#L1653), [flow.rs:1712](../../crates/dat/src/flow.rs#L1712), [flow.rs:1750](../../crates/dat/src/flow.rs#L1750), [host.rs:108](../../crates/dat/src/host.rs#L108), [remote.rs:563](../../crates/dat/src/worker/remote.rs#L563).
+A draining default leaves the host unset and waits. `WorkerLost` from a call also waits (`wait_cause`). The probe is a single handshake without the 15 min reconnect clock, so the two waits never add up. Refs: [flow.rs:1638](../../crates/dat/src/flow.rs#L1638), [flow.rs:1697](../../crates/dat/src/flow.rs#L1697), [flow.rs:1744](../../crates/dat/src/flow.rs#L1744), [host.rs:108](../../crates/dat/src/host.rs#L108), [remote.rs:738](../../crates/dat/src/worker/remote.rs#L738).
 
 ### Stale image check
 
@@ -824,7 +941,7 @@ sequenceDiagram
   participant R as RemoteExecutor.images_ready
   participant S as stale.rs
   participant D as daemon status
-  F->>S: needed(root, profile, repo) plus job image
+  F->>S: needed(root, profile, repo) plus job_images
   F->>R: images_ready(15 s, needed)
   R->>S: expected (laptop context digests)
   alt no images/ on this laptop
@@ -842,7 +959,7 @@ sequenceDiagram
   F->>F: Some(why) becomes HostUnavailable
 ```
 
-`dat worker check` and `status` judge the same way (`stale::judge`, with stale `Image` rows marked failed); `dat hosts` reads `images.json` without contacting the worker. `dat worker setup` rebuilds the images and records the dat/proxy digest, so the next probe finds the worker ready. Refs: [flow.rs:1737](../../crates/dat/src/flow.rs#L1737), [remote.rs:588](../../crates/dat/src/worker/remote.rs#L588), [stale.rs:71](../../crates/dat/src/worker/stale.rs#L71), [stale.rs:95](../../crates/dat/src/worker/stale.rs#L95), [flow.rs:444](../../crates/dat/src/flow.rs#L444).
+`dat worker check` and `status` judge the same way (`stale::judge`, with stale `Image` rows marked failed); `dat hosts` reads `images.json` without contacting the worker. `dat worker setup` rebuilds the images and records the dat/proxy and dat/mcp digests, so the next probe finds the worker ready. Refs: [flow.rs:1722](../../crates/dat/src/flow.rs#L1722), [remote.rs:763](../../crates/dat/src/worker/remote.rs#L763), [stale.rs:75](../../crates/dat/src/worker/stale.rs#L75), [stale.rs:101](../../crates/dat/src/worker/stale.rs#L101), [flow.rs:450](../../crates/dat/src/flow.rs#L450).
 
 ### PR review on a worker
 
@@ -866,7 +983,7 @@ sequenceDiagram
   V->>R: reviewer agent jobs (read-only roles)
 ```
 
-Diffs for reviewers, posting and the app's Code review pane come from `review_snapshot` on the laptop's pinned commits, so posting and the pane never need the worker. Issue-run `self_review` on a worker reads `head`, `diff` and `changed_files` (`GitOp::ChangedFiles`) through the executor; a big diff comes back as a blob. Refs: [review.rs:418](../../crates/dat/src/review.rs#L418), [flow.rs:2107](../../crates/dat/src/flow.rs#L2107), [daemon.rs:1025](../../crates/dat/src/worker/daemon.rs#L1025), [review.rs:262](../../crates/dat/src/review.rs#L262).
+Diffs for reviewers, posting and the app's Code review pane come from `review_snapshot` on the laptop's pinned commits, so posting and the pane never need the worker. Issue-run `self_review` on a worker reads `head`, `diff` and `changed_files` (`GitOp::ChangedFiles`) through the executor; a big diff comes back as a blob. Refs: [review.rs:418](../../crates/dat/src/review.rs#L418), [flow.rs:2106](../../crates/dat/src/flow.rs#L2106), [daemon.rs:1086](../../crates/dat/src/worker/daemon.rs#L1086), [review.rs:262](../../crates/dat/src/review.rs#L262).
 
 ### Review cleanup on a worker
 
@@ -885,21 +1002,21 @@ flowchart TD
   G -->|error or 60 s| J
 ```
 
-A new run of a reused review key finishes its cleanups on the host first (waiting for the turn, without the 60 s cut), so an old `forget` cannot remove the new checkout. Issue runs keep their worktree at `DONE`. Refs: [flow.rs:572](../../crates/dat/src/flow.rs#L572), [flow.rs:590](../../crates/dat/src/flow.rs#L590), [flow.rs:657](../../crates/dat/src/flow.rs#L657).
+A new run of a reused review key finishes its cleanups on the host first (waiting for the turn, without the 60 s cut), so an old `forget` cannot remove the new checkout. Issue runs keep their worktree at `DONE`. Refs: [flow.rs:578](../../crates/dat/src/flow.rs#L578), [flow.rs:596](../../crates/dat/src/flow.rs#L596), [flow.rs:663](../../crates/dat/src/flow.rs#L663).
 
 ## Protocol
 
-All variants of `proto::Msg` ([proto.rs:64](../../crates/dat/src/worker/proto.rs#L64)). Direction: L = laptop, W = worker daemon.
+All variants of `proto::Msg` ([proto.rs:113](../../crates/dat/src/worker/proto.rs#L113)). Direction: L = laptop, W = worker daemon.
 
 | Message | Dir | Wire shape | Notes |
 |---|---|---|---|
-| `Hello` | L→W | `{"op":"hello","version":2,"client":"<id>"}` | First line; encoded by hand. |
+| `Hello` | L→W | `{"op":"hello","version":3,"client":"<id>"}` | First line; encoded by hand. |
 | `Ok` | W→L | `{"ok":{"version":N,"worker":"<name>"}}` | Handshake reply; mismatch closes after it. |
 | `Error` | both | `{"error":"…"}` | Undecodable or unexpected message, failed cancel, line too long. |
 | `Start` | L→W | `{"start":{"id","op","args"}}` | Known id is not started twice. |
 | `Started` | W→L | `{"started":{"id","status","seq"}}` | `running`/`done`/`failed`/`cancelled`/`abandoned` or `error: …`. |
 | `Follow` | L→W | `{"follow":{"id","from_seq"}}` | Max 64 per connection; refusal comes as `result` with `err: "follow refused…"`. |
-| `Event` | W→L | `{"event":{"id","seq","data"}}` | `data` kinds: `line`, `box`, `refs_missing`, `tunnel`, `tunnel_error`, `files:"send"`, `blob:"send"`. |
+| `Event` | W→L | `{"event":{"id","seq","data"}}` | `data` kinds: `line`, `box`, `refs_missing`, `tunnel`, `tunnel_error`, `files:"send"`, `blob:"send"`, `mcp:"started"` (an MCP job's container is about to run; the laptop makes its grant live). |
 | `Result` | W→L | `{"result":{"id","ok"}}` or `{"result":{"id","err"}}` | Terminal. An `ok` over 1 MiB is `{"$blob":{"id","size","sha256"}}`, fetched with `blob_get`. |
 | `Cancel` | L→W | `{"cancel":{"id"}}` | Idempotent. |
 | `Ping` / `Pong` | L→W / W→L | `{"ping":n}` / `{"pong":n}` | Laptop pings every 10 s. |
@@ -907,10 +1024,12 @@ All variants of `proto::Msg` ([proto.rs:64](../../crates/dat/src/worker/proto.rs
 | `Relay` | relay→W, relay→L | `{"relay":{"id","git_protocol"}}` | First line of a relay socket connection. |
 | `Status` | L→W | `{"status":{"id",…StatusArgs}}` | Not an op; nothing stored. Sent by `ToolConn` and, for image verdicts, on a `RemoteExecutor` connection. |
 | `Capacity` | W→L | `{"capacity":{…Capacity}}` | Echoes `id`; `error` set when refused. |
+| `McpCall` | W→L | `{"mcp_call":{"req","op","server","headers","body"}}` or `"blob"` instead of `body` | An agent's MCP request on the op's laptop connection. Not an op event; nothing stored. |
+| `McpReply` | L→W | `{"mcp_reply":{"req","status","headers","body"}}` or `"blob"` | Answer on the same connection; accepted only from the session the call went to. |
 
-Ops accepted by `run_op` ([daemon.rs:985](../../crates/dat/src/worker/daemon.rs#L985)): `agent_job`, `gate`, `git`, `prepare_worktree`, `restart`, `forget`, `sweep`, `teardown`, `reap`, `sync_code`, `upload_pack`, `box_files`, `blob_put` (args `BlobRef`, bytes as chunks of this op id, result `{"blob": id}`), `blob_get` (args `{"op"}`, bytes as chunks of this op id, result `{"size"}`).
+Ops accepted by `run_op` ([daemon.rs:1025](../../crates/dat/src/worker/daemon.rs#L1025)): `agent_job`, `gate`, `git`, `prepare_worktree`, `restart`, `forget`, `sweep`, `teardown`, `reap`, `sync_code`, `upload_pack`, `box_files`, `blob_put` (args `BlobRef`, bytes as chunks of this op id, result `{"blob": id}`), `blob_get` (args `{"op"}` for a spilled result or `{"blob": BlobRef}` for a blob this worker stored for this laptop, bytes as chunks of this op id, result `{"size"}`), `mcp_probe` (args `{"mcp": WorkerMcp, "server"}`, result `{"tools": n}`).
 
-No `Msg` variant was added in protocol 2; blobs reuse `start`, `event`, `chunk` and `result`.
+No `Msg` variant was added in protocol 2; blobs reuse `start`, `event`, `chunk` and `result`. Protocol 3 adds `McpCall` and `McpReply`; their large bodies reuse `blob_put` and `blob_get`.
 
 ## Data
 
@@ -923,12 +1042,13 @@ Laptop (dat root):
 | `data/workers/<name>/pending-cancels/<op>` | `cancel_or_defer` | Empty marker until the worker reports the op ended. |
 | `data/workers/ops/<op>.seq` | `save_state` | `OpState` JSON: next seq, transcript offset, kept result. |
 | `data/workers/<name>/images.json` | `stale::save` | Last known image verdict `{checked_at, stale}`, read by `dat hosts`. |
-| `data/workers/<name>/dat-proxy.digest` | `stale::record_proxy_digest` (setup) | dat/proxy context digest the worker was built from. |
+| `data/workers/<name>/dat-proxy.digest`, `dat-mcp.digest` | `stale::record_prebuilt_digest` (setup) | dat/proxy and dat/mcp context digests the worker was built from. |
+| `data/mcp/worker/<id>.json` (0600) | `mcp::worker_grant`, `probe_grant`, relay | Worker grant record with the key; grant file `data/mcp/grants/<key>.json` only while live. See [07-config-chat-mcp.md](07-config-chat-mcp.md). |
 | `data/jobs/<job>/stream.jsonl` | `follow_job` | Worker agent lines, as for local jobs. |
 | source repo `refs/dat-export/<id>/<sha>` | `tunnel::export` | Temporary, per sync attempt. |
 | source repo `refs/dat-incoming/<key>`, `refs/dat/run/<key>` | `fetch_once` | Fetched run branch. |
 | source repo `refs/dat/<key>/<gen>/{head,base,since}` | `git::fetch_pr` | Pinned PR review pass; dropped by the review cleanup. |
-| DB `issues.ctx` `host`, `host_choice`, `worker`, `host_wait`, `worktree_intent`, `remote_op` (with `worker`), `synced_sha` | `host::set_host`, flow | Placement, wait and resume state. |
+| DB `issues.ctx` `host`, `host_choice`, `worker`, `host_wait`, `worktree_intent`, `remote_op` (with `worker`, `mcp_grant`), `synced_sha` | `host::set_host`, flow | Placement, wait and resume state. |
 | DB `cleanup` `(key, gen, host, root, source, op, op_worker, tries, next_at, error)` | `cleanup_intent` | Pending removal of a finished review's checkout. |
 | DB `move_requests` | `move_run` | `dat move` requests, applied between steps. |
 | DB events `placed` (`machine`, `reason`), `synced`, `refs_skipped`, `job_lost`, `box_down` (with `worker`), `cleanup_dropped` | flow, settings | |
@@ -940,7 +1060,8 @@ Worker (worker root):
 | `data/worker/` (0700) | daemon dir. |
 | `data/worker/daemon.sock` (0600), `daemon.lock`, `daemon.pid`, `daemon.log` | daemon process. |
 | `data/worker/ops/<id>/{meta.json,status,events.jsonl,result,followed,result.blob}` | op store; `result.blob` only for a spilled result. |
-| `data/worker/blobs/<id>`, `<id>.meta`, `<id>.part` | uploaded blobs (0600), taken once, swept after 1 h. |
+| `data/worker/blobs/<id>`, `<id>.meta`, `<id>.part` | uploaded blobs and stored MCP request bodies (0600), taken once, swept after 1 h. |
+| `data/worker/mcp/` (0700), `fwd.sock` (0600) | forwarder socket, mounted `:ro` into the forwarder container. |
 | `data/worker/owners/<key>` | owning `client_id` of a box key. |
 | `data/worker/files/<key>/{0..n,manifest.json}` | staged `files:`. |
 | `data/worker/files-incoming/ship-*` | in-flight staging, swept at start. |
@@ -953,18 +1074,20 @@ Worker (worker root):
 | `config/local/worker/profile.yaml` | owner's `boxes:` and `jobs_max`. |
 | `~/.config/systemd/user/dat-worker.service` | optional, `setup --systemd`. |
 | Docker labels `dat.setup=<digest>`, `dat.context=<tree>`, tags `<image>:dat-<tree12>` | images. |
+| container `dat-mcp-fwd-<root id>`, labels `dat.mcp.mode=forward`, `dat.mcp.image=<id>`, `dat.root` | the MCP forwarder, `--restart unless-stopped`. |
 
 ## Limits and failure modes
 
-- Protocol version must match exactly (`VERSION = 2`); a mismatch is reported as "update dat on <worker>", never retried, and escalates a run at once instead of waiting.
+- Protocol version must match exactly (`VERSION = 3`); a mismatch is reported as "update dat on <worker>", never retried, and escalates a run at once instead of waiting.
 - `dat` is copied only for the same arch and only to `~/.local/bin/dat` or under the worker root. Worker must be Linux.
 - A worker unreachable for 15 min yields `WorkerLost`; the op stays, the run waits in `WAITING_HOST` and follows the op once a probe succeeds. A probe is one handshake within 10 s, once a minute; after `host_wait` (default 15 min) the Inbox asks.
 - Daemon restart fails every running op (`WorkerRestarted`); flow redoes the job from the checkpoint up to its transient budget (3).
 - Ops unfollowed for 24 h are abandoned; finished ops deleted after 7 days.
 - Run keys on workers: ≤ 64 chars, `[A-Za-z0-9_-]` (no dots).
-- Repos with `setup_host` and roles using MCP or prefetch cannot run on a worker.
+- Repos with `setup_host` cannot run on a worker.
+- MCP on a worker: 4 calls in flight per job (both sides), bodies up to 16 MiB either way, over 1 MiB as blobs; the daemon waits 95 s for the laptop, the laptop the server's `timeout_secs` + 30 s. Calls are never resent: a break after a call left gives `OUTCOME_UNKNOWN`. A live MCP job needs a fresh `dat/mcp` on the worker; a forwarder of an older image is replaced only while no route is live. A laptop gateway from an older dat (no 8782) makes worker calls fail with `NOT_MADE` until it is recreated.
 - Blobs: 1 MiB inline limit, 256 MiB per blob either way, 4 uploads at once worker-wide (60 s wait for a slot), 600 s per upload; an untaken blob is swept after 1 h. A worker on protocol 1 cannot take blobs.
-- Images: a worker whose needed setup images are stale, or whose images cannot be judged (no Docker answer, `docker image inspect` failed), takes no run and no new job. A laptop without `images/` judges nothing. dat/proxy is judged only when the worker has the laptop's arch. Status answers are reused for 30 s.
+- Images: a worker whose needed setup images are stale, or whose images cannot be judged (no Docker answer, `docker image inspect` failed), takes no run and no new job. A laptop without `images/` judges nothing. dat/proxy and dat/mcp are judged only when the worker has the laptop's arch. Status answers are reused for 30 s.
 - A finished PR review's checkout stays on a worker until the cleanup loop reaches it (backoff up to 30 min); `dat worker rm --drop-cleanup` leaves it there for good.
 - Review checkouts on a worker are shallow (history depth 20 by default): reviewers get head, merge base and `since`, nothing older is guaranteed.
 - `files:` caps: 1 MiB/file, 200 files, 8 MiB total, 4 shipments at once worker-wide, 60 s per chunk, 120 s per shipment.
@@ -979,16 +1102,17 @@ Worker (worker root):
 
 ## Tests
 
-- Unit tests per module (`#[cfg(test)]`): protocol wire format and caps ([proto.rs:251](../../crates/dat/src/worker/proto.rs#L251)); op store durability ([ops.rs:343](../../crates/dat/src/worker/ops.rs#L343)); daemon trust boundary, ownership, tunnels, files, status ([daemon.rs:1552](../../crates/dat/src/worker/daemon.rs#L1552)–[daemon.rs:2904](../../crates/dat/src/worker/daemon.rs#L2904)); reconnect, cancel, resume, code sync, fetch-back, files ([remote.rs:1687](../../crates/dat/src/worker/remote.rs#L1687)–[remote.rs:2655](../../crates/dat/src/worker/remote.rs#L2655)); ToolConn ([client.rs:342](../../crates/dat/src/worker/client.rs#L342)); setup planning and scripts ([setup.rs:704](../../crates/dat/src/worker/setup.rs#L704)); status and doctor ([status.rs:702](../../crates/dat/src/worker/status.rs#L702)); files ([files.rs:259](../../crates/dat/src/worker/files.rs#L259)); images ([images.rs:455](../../crates/dat/src/worker/images.rs#L455)); tunnel ([tunnel.rs:240](../../crates/dat/src/worker/tunnel.rs#L240)); blobs: take once, digest, sweep, restart ([blobs.rs:132](../../crates/dat/src/worker/blobs.rs#L132)), `blob_put` digest and dropped session ([daemon.rs:2415](../../crates/dat/src/worker/daemon.rs#L2415)), detached prepare ([daemon.rs:1594](../../crates/dat/src/worker/daemon.rs#L1594)), big job input and big git result as blobs ([remote.rs:1617](../../crates/dat/src/worker/remote.rs#L1617), [remote.rs:1652](../../crates/dat/src/worker/remote.rs#L1652)); stale images: verdict, unknown, needed, proxy digest, kept verdict ([stale.rs:188](../../crates/dat/src/worker/stale.rs#L188)), `images_ready` against a labelled fake docker and a busy worker ([remote.rs:1510](../../crates/dat/src/worker/remote.rs#L1510)). Most use an in-process daemon (`daemon::spawn`) with `FakeExecutor`.
-- Flow-level worker tests in `flow.rs` (`WorkerRun`, e.g. `a_lost_worker_keeps_the_op_and_the_retry_follows_it`, [flow.rs:5075](../../crates/dat/src/flow.rs#L5075)); an unreachable worker makes the run wait and resume ([flow.rs:5188](../../crates/dat/src/flow.rs#L5188)), old images make it wait until setup ([flow.rs:5224](../../crates/dat/src/flow.rs#L5224)), a job checks its own image ([flow.rs:5274](../../crates/dat/src/flow.rs#L5274)); review passes and cleanups (`a_review_pass_is_pinned_then_checked_out_detached_then_activated` [flow.rs:3142](../../crates/dat/src/flow.rs#L3142), `a_key_reused_after_a_stop_finishes_the_old_cleanup_before_its_checkout` [flow.rs:5558](../../crates/dat/src/flow.rs#L5558)).
-- Process tests: [crates/dat/tests/worker_cli.rs](../../crates/dat/tests/worker_cli.rs) runs the real binary with a fake `docker` on PATH: rpc starts and reuses the daemon, second daemon exits, status/check/setup against a loopback worker, add/drain/rm, `setup-image` from stdin, `setup_builds_images_before_it_restarts_the_daemon` ([worker_cli.rs:361](../../crates/dat/tests/worker_cli.rs#L361)), `images_not_built_from_this_laptop_are_stale_and_the_worker_unavailable` ([worker_cli.rs:501](../../crates/dat/tests/worker_cli.rs#L501)).
-- Scripts (opt-in, cost agent jobs or real hosts): [scripts/worker-loopback-e2e.sh](../../scripts/worker-loopback-e2e.sh) (loopback run, pipe and daemon kills), [scripts/worker-review-loopback-e2e.sh](../../scripts/worker-review-loopback-e2e.sh) (`DAT_WORKER_REVIEW_E2E=1`: a PR review on a loopback worker, posting and watch with the daemon killed, incremental second pass, cleanup after merge), [scripts/worker-setup-acceptance.sh](../../scripts/worker-setup-acceptance.sh) (`DAT_WORKER_SETUP=1`), [scripts/worker-aym-acceptance.sh](../../scripts/worker-aym-acceptance.sh) (`DAT_WORKER_AYM=1`), [scripts/worker-aym-shell-acceptance.sh](../../scripts/worker-aym-shell-acceptance.sh) (`DAT_WORKER_AYM_SHELL=1`).
+- Unit tests per module (`#[cfg(test)]`): protocol wire format and caps ([proto.rs:321](../../crates/dat/src/worker/proto.rs#L321)); op store durability ([ops.rs:343](../../crates/dat/src/worker/ops.rs#L343)); daemon trust boundary, ownership, tunnels, files, status ([daemon.rs:1877](../../crates/dat/src/worker/daemon.rs#L1877)–[daemon.rs:3229](../../crates/dat/src/worker/daemon.rs#L3229)); reconnect, cancel, resume, code sync, fetch-back, files ([remote.rs:1883](../../crates/dat/src/worker/remote.rs#L1883)–[remote.rs:2851](../../crates/dat/src/worker/remote.rs#L2851)); ToolConn ([client.rs:342](../../crates/dat/src/worker/client.rs#L342)); setup planning and scripts ([setup.rs:729](../../crates/dat/src/worker/setup.rs#L729)); status and doctor ([status.rs:702](../../crates/dat/src/worker/status.rs#L702)); files ([files.rs:259](../../crates/dat/src/worker/files.rs#L259)); images ([images.rs:455](../../crates/dat/src/worker/images.rs#L455)); tunnel ([tunnel.rs:240](../../crates/dat/src/worker/tunnel.rs#L240)); blobs: take once, digest, sweep, restart ([blobs.rs:140](../../crates/dat/src/worker/blobs.rs#L140)), `blob_put` digest and dropped session ([daemon.rs:2740](../../crates/dat/src/worker/daemon.rs#L2740)), detached prepare ([daemon.rs:1919](../../crates/dat/src/worker/daemon.rs#L1919)), big job input and big git result as blobs ([remote.rs:1813](../../crates/dat/src/worker/remote.rs#L1813), [remote.rs:1848](../../crates/dat/src/worker/remote.rs#L1848)); stale images: verdict, unknown, needed, proxy digest, kept verdict ([stale.rs:207](../../crates/dat/src/worker/stale.rs#L207)), `images_ready` against a labelled fake docker and a busy worker ([remote.rs:1706](../../crates/dat/src/worker/remote.rs#L1706)). Most use an in-process daemon (`daemon::spawn`) with `FakeExecutor`.
+- MCP on workers: wire format and hidden secrets ([proto.rs:305](../../crates/dat/src/worker/proto.rs#L305)); `mcp_fwd.rs` routing, refusals, fifth call, lost laptop, own-laptop rebind, blobs both ways, deadline ([mcp_fwd.rs:433](../../crates/dat/src/worker/mcp_fwd.rs#L433)-[mcp_fwd.rs:621](../../crates/dat/src/worker/mcp_fwd.rs#L621)); daemon: probe answer without the key, calls routed to the job's laptop, drop mid-call, follow again, reconnect before the route exists, key blanked everywhere, bad `worker_mcp`, socket refuses an unknown key ([daemon.rs:1706](../../crates/dat/src/worker/daemon.rs#L1706)-[daemon.rs:1864](../../crates/dat/src/worker/daemon.rs#L1864)); laptop relay through a real daemon: probe, call under its grant, revoke on verdict and settled error, stalled blobs end by the deadline, mismatched call refused, exactly the grant's key, big bodies, a silent gateway, queued jobs hold no live grant ([remote.rs:2952](../../crates/dat/src/worker/remote.rs#L2952)-[remote.rs:3179](../../crates/dat/src/worker/remote.rs#L3179)); `dat worker check` probe grants ([cli.rs:295](../../crates/dat/src/worker/cli.rs#L295)-[cli.rs:313](../../crates/dat/src/worker/cli.rs#L313)); dat/mcp needed and judged ([stale.rs:284](../../crates/dat/src/worker/stale.rs#L284), [stale.rs:298](../../crates/dat/src/worker/stale.rs#L298)), its setup context ([setup.rs:802](../../crates/dat/src/worker/setup.rs#L802)); flow: a live MCP role on a worker, a laptop restart keeping the grant, a lost reply never resubmitted, a stop revoking at once, a stale dat/mcp, prefetch-only roles and a big prefetch as a blob ([flow.rs:4844](../../crates/dat/src/flow.rs#L4844)-[flow.rs:5011](../../crates/dat/src/flow.rs#L5011)).
+- Flow-level worker tests in `flow.rs` (`WorkerRun`, e.g. `a_lost_worker_keeps_the_op_and_the_retry_follows_it`, [flow.rs:5280](../../crates/dat/src/flow.rs#L5280)); an unreachable worker makes the run wait and resume ([flow.rs:5393](../../crates/dat/src/flow.rs#L5393)), old images make it wait until setup ([flow.rs:5429](../../crates/dat/src/flow.rs#L5429)), a job checks its own image ([flow.rs:5479](../../crates/dat/src/flow.rs#L5479)); review passes and cleanups (`a_review_pass_is_pinned_then_checked_out_detached_then_activated` [flow.rs:3147](../../crates/dat/src/flow.rs#L3147), `a_key_reused_after_a_stop_finishes_the_old_cleanup_before_its_checkout` [flow.rs:5763](../../crates/dat/src/flow.rs#L5763)).
+- Process tests: [crates/dat/tests/worker_cli.rs](../../crates/dat/tests/worker_cli.rs) runs the real binary with a fake `docker` on PATH: rpc starts and reuses the daemon, second daemon exits, status/check/setup against a loopback worker, add/drain/rm, `setup-image` from stdin, `setup_builds_images_before_it_restarts_the_daemon` ([worker_cli.rs:362](../../crates/dat/tests/worker_cli.rs#L362)), `images_not_built_from_this_laptop_are_stale_and_the_worker_unavailable` ([worker_cli.rs:503](../../crates/dat/tests/worker_cli.rs#L503)).
+- Scripts (opt-in, cost agent jobs or real hosts): [scripts/worker-loopback-e2e.sh](../../scripts/worker-loopback-e2e.sh) (loopback run, pipe and daemon kills), [scripts/worker-review-loopback-e2e.sh](../../scripts/worker-review-loopback-e2e.sh) (`DAT_WORKER_REVIEW_E2E=1`: a PR review on a loopback worker, posting and watch with the daemon killed, incremental second pass, cleanup after merge), [scripts/worker-mcp-loopback-e2e.sh](../../scripts/worker-mcp-loopback-e2e.sh) (`DAT_WORKER_MCP_E2E=1`: prefetch-only role, `dat worker check` MCP row and a live call from a loopback worker to the laptop's gateway, checking the audit, no published port, no key on the worker's disk, no leftover grant), [scripts/worker-setup-acceptance.sh](../../scripts/worker-setup-acceptance.sh) (`DAT_WORKER_SETUP=1`), [scripts/worker-aym-acceptance.sh](../../scripts/worker-aym-acceptance.sh) (`DAT_WORKER_AYM=1`), [scripts/worker-aym-shell-acceptance.sh](../../scripts/worker-aym-shell-acceptance.sh) (`DAT_WORKER_AYM_SHELL=1`).
 - App validation parity: `crates/dat/tests/fixtures/workers/cases.json`, run by `app/scripts/workers-check.mjs` and a Rust test.
 
 ## Doc drift
 
-- `docs/features/workers.md` flowchart says "start run with --worker or ctx.worker"; the flag is `--on <worker|local>` on `dat start`, `dat start-chat` and `dat review`, and without it `run_on` decides ([main.rs:146](../../crates/dat/src/main.rs#L146), [flow.rs:378](../../crates/dat/src/flow.rs#L378)). The page also has no `run_on`, `WAITING_HOST`, reviews on workers or stale images, and its "rm: refused while unfinished runs use it" misses the `run_on` and pending-cleanup refusals ([settings.rs:331](../../crates/dat/src/settings.rs#L331), [settings.rs:341](../../crates/dat/src/settings.rs#L341)).
+- `docs/features/workers.md` flowchart says "start run with --worker or ctx.worker"; the flag is `--on <worker|local>` on `dat start`, `dat start-chat` and `dat review`, and without it `run_on` decides ([main.rs:146](../../crates/dat/src/main.rs#L146), [flow.rs:384](../../crates/dat/src/flow.rs#L384)). The page also has no `run_on`, `WAITING_HOST`, reviews on workers or stale images, and its "rm: refused while unfinished runs use it" misses the `run_on` and pending-cleanup refusals ([settings.rs:331](../../crates/dat/src/settings.rs#L331), [settings.rs:341](../../crates/dat/src/settings.rs#L341)).
 - `docs/MANUAL.md` commands table: `dat worker rm` is also refused while a `run_on` names the worker, and changing a worker's `root` is refused while unfinished runs use it, not only for pending cleanups ([settings.rs:331](../../crates/dat/src/settings.rs#L331), [settings.rs:337](../../crates/dat/src/settings.rs#L337)).
-- `docs/MANUAL.md` says "Large reviews' inputs and results travel as blobs"; any agent job input or op result over 1 MiB does, issue runs included ([remote.rs:1388](../../crates/dat/src/worker/remote.rs#L1388), [daemon.rs:729](../../crates/dat/src/worker/daemon.rs#L729)).
-- `worker/mod.rs` doc on `WorkerLost` says Plan 3 turns it into `WAITING_WORKER` and that the run escalates; the run now waits in `WAITING_HOST` via `host::wait_cause` ([mod.rs:49](../../crates/dat/src/worker/mod.rs#L49), [host.rs:108](../../crates/dat/src/host.rs#L108)).
-- `profile::Worker::drain` doc says placement honours it in Plan 3; `check_worker` already applies it at enqueue, `dat move` and default placement ([profile.rs:359](../../crates/dat/src/profile.rs#L359), [flow.rs:460](../../crates/dat/src/flow.rs#L460)).
+- `docs/MANUAL.md` says "Large reviews' inputs and results travel as blobs"; any agent job input or op result over 1 MiB does, issue runs included ([remote.rs:1560](../../crates/dat/src/worker/remote.rs#L1560), [daemon.rs:769](../../crates/dat/src/worker/daemon.rs#L769)).
+- `worker/mod.rs` doc on `WorkerLost` says Plan 3 turns it into `WAITING_WORKER` and that the run escalates; the run now waits in `WAITING_HOST` via `host::wait_cause` ([mod.rs:51](../../crates/dat/src/worker/mod.rs#L51), [host.rs:108](../../crates/dat/src/host.rs#L108)).
+- `profile::Worker::drain` doc says placement honours it in Plan 3; `check_worker` already applies it at enqueue, `dat move` and default placement ([profile.rs:359](../../crates/dat/src/profile.rs#L359), [flow.rs:466](../../crates/dat/src/flow.rs#L466)).

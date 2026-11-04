@@ -48,9 +48,12 @@ for page in pages:
         return f'{m.group(1)}{m.group(2)}#L{new}{m.group(4)}'
 
     text = LINK.sub(sub, text)
-    # keep link text `file:N` in step with the anchor
-    text = re.sub(r'\[`([^`:]+):\d+`\]\((\.\./\.\./[^)#]+#L(\d+))\)', lambda m: f'[`{m.group(1)}:{m.group(3)}`]({m.group(2)})', text)
-    text = re.sub(r'\[([A-Za-z0-9_./-]+):\d+\]\((\.\./\.\./[^)#]+#L(\d+))\)', lambda m: f'[{m.group(1)}:{m.group(3)}]({m.group(2)})', text)
+    # keep link text `file:N`, `:N` and ranges `:N-M` in step with the anchor
+    def text_fix(m):
+        pre, n, hi, tick, target, anchor = m.groups()
+        rng = f'-{int(hi[1:]) + int(anchor) - int(n)}' if hi else ''
+        return f'[{pre}:{anchor}{rng}{tick}]({target})'
+    text = re.sub(r'\[(`?[^\]`]*?):(\d+)(-\d+)?(`?)\]\((\.\./\.\./[^)#]+#L(\d+))\)', text_fix, text)
     open(page, 'w').write(text)
     for f in sorted(set(flagged)):
         print(f'{page}: {f} changed')

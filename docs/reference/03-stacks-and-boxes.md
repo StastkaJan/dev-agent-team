@@ -454,7 +454,7 @@ sequenceDiagram
   C-->>A: exit code
 ```
 
-The executor opens the gateway before the agent container starts ([executor.rs:442](../../crates/dat/src/executor.rs#L442)); the socket dir is mounted read-only at `/run/dat` and Claude jobs get `BASH_DEFAULT_TIMEOUT_MS=600000`, `BASH_MAX_TIMEOUT_MS=1800000`, Codex jobs `DAT_BOX_CAP=600` ([runner.rs:167](../../crates/dat/src/runner.rs#L167)). If the client disconnects or does not take a write within 30 s, the run future is dropped: `ShellGuard` kills by marker and sweeps before releasing the lock ([mod.rs:659](../../crates/dat/src/boxshell/mod.rs#L659), [stack.rs:1167](../../crates/dat/src/stack.rs#L1167)). `stack::shell` returns when `sh` exits, not when background children close pipes (1 s drain) ([stack.rs:1235](../../crates/dat/src/stack.rs#L1235)). A ninth concurrent connection gets one error line and is closed ([mod.rs:301](../../crates/dat/src/boxshell/mod.rs#L301)).
+The executor opens the gateway before the agent container starts ([executor.rs:466](../../crates/dat/src/executor.rs#L466)); the socket dir is mounted read-only at `/run/dat` and Claude jobs get `BASH_DEFAULT_TIMEOUT_MS=600000`, `BASH_MAX_TIMEOUT_MS=1800000`, Codex jobs `DAT_BOX_CAP=600` ([runner.rs:189](../../crates/dat/src/runner.rs#L189)). If the client disconnects or does not take a write within 30 s, the run future is dropped: `ShellGuard` kills by marker and sweeps before releasing the lock ([mod.rs:659](../../crates/dat/src/boxshell/mod.rs#L659), [stack.rs:1167](../../crates/dat/src/stack.rs#L1167)). `stack::shell` returns when `sh` exits, not when background children close pipes (1 s drain) ([stack.rs:1235](../../crates/dat/src/stack.rs#L1235)). A ninth concurrent connection gets one error line and is closed ([mod.rs:301](../../crates/dat/src/boxshell/mod.rs#L301)).
 
 ### Guard allow/deny decision
 
@@ -507,9 +507,9 @@ sequenceDiagram
   end
 ```
 
-At `serve` start: `thaw_stranded_boxes`, then `sweep_surviving_boxes` (once per process: `stop_leftover_gates_with` on this root's running boxes, then `sweep_now`), then `stop_crashed_shells` (`stop_after_crash` for every non-DONE local run with a worktree), then `recover` (which calls `reap_leftovers`) ([flow.rs:2842](../../crates/dat/src/flow.rs#L2842)). The worker daemon does the same for its runs ([daemon.rs:234](../../crates/dat/src/worker/daemon.rs#L234), [daemon.rs:380](../../crates/dat/src/worker/daemon.rs#L380), [daemon.rs:390](../../crates/dat/src/worker/daemon.rs#L390)). Before any git, gate or job on a worktree, the executor calls `settle_worktree` ([executor.rs:412](../../crates/dat/src/executor.rs#L412)). After a stop, the next `ensure` runs `compose up -d` again ([stack.rs:1308](../../crates/dat/src/stack.rs#L1308)).
+At `serve` start: `thaw_stranded_boxes`, then `sweep_surviving_boxes` (once per process: `stop_leftover_gates_with` on this root's running boxes, then `sweep_now`), then `stop_crashed_shells` (`stop_after_crash` for every non-DONE local run with a worktree), then `recover` (which calls `reap_leftovers`) ([flow.rs:2847](../../crates/dat/src/flow.rs#L2847)). The worker daemon does the same for its runs ([daemon.rs:248](../../crates/dat/src/worker/daemon.rs#L248), [daemon.rs:396](../../crates/dat/src/worker/daemon.rs#L396), [daemon.rs:406](../../crates/dat/src/worker/daemon.rs#L406)). Before any git, gate or job on a worktree, the executor calls `settle_worktree` ([executor.rs:436](../../crates/dat/src/executor.rs#L436)). After a stop, the next `ensure` runs `compose up -d` again ([stack.rs:1308](../../crates/dat/src/stack.rs#L1308)).
 
-While an agent container is being created, the run's box is paused (`BoxFreeze`) so nothing in it can swap a workspace path for a symlink; dropping the freeze unpauses ([runner.rs:546](../../crates/dat/src/runner.rs#L546)).
+While an agent container is being created, the run's box is paused (`BoxFreeze`) so nothing in it can swap a workspace path for a symlink; dropping the freeze unpauses ([runner.rs:577](../../crates/dat/src/runner.rs#L577)).
 
 ### Teardown
 
@@ -557,7 +557,7 @@ flowchart TD
   R --> W["ask each worker to reap its keys, 60 s timeout"]
 ```
 
-Backoff after failures: 1, 2, 4, ... minutes, max 30 ([stack.rs:1960](../../crates/dat/src/stack.rs#L1960)). A worker daemon calls `reap` with `owned_only`, skipping orphan passes ([executor.rs:593](../../crates/dat/src/executor.rs#L593)). The run's own teardown happens when the executor finishes its gate states ([executor.rs:536](../../crates/dat/src/executor.rs#L536)).
+Backoff after failures: 1, 2, 4, ... minutes, max 30 ([stack.rs:1960](../../crates/dat/src/stack.rs#L1960)). A worker daemon calls `reap` with `owned_only`, skipping orphan passes ([executor.rs:617](../../crates/dat/src/executor.rs#L617)). The run's own teardown happens when the executor finishes its gate states ([executor.rs:560](../../crates/dat/src/executor.rs#L560)).
 
 ### Readiness and health checks
 
@@ -641,7 +641,7 @@ Files under the dat root:
 | `data/boxes/<key>/next_try`, `last_error` | `note_failure` | `<unix secs> <failures>`, last teardown error |
 | `data/proxy/allow/box-<random>` | proxy mode | box allowlist, one host per line |
 | `data/proxy/allow/<random>` | `agent_term::run` | terminal allowlist |
-| `data/jobs/<id>.box/box.sock` or `data/b/<rand8>/box.sock` | executor, gateway | job socket, dir 0700, socket 0600 ([executor.rs:288](../../crates/dat/src/executor.rs#L288)) |
+| `data/jobs/<id>.box/box.sock` or `data/b/<rand8>/box.sock` | executor, gateway | job socket, dir 0700, socket 0600 ([executor.rs:312](../../crates/dat/src/executor.rs#L312)) |
 | `data/jobs/<id>.box.guard/` | `guard::take` | 0700 store of read-only file copies |
 | `data/worktrees/<key>.box-shell` | gateway | shell open or not closed cleanly |
 | `data/worktrees/<key>.box-tainted` | `discard_work` | reset to HEAD pending |
@@ -659,7 +659,7 @@ Docker objects:
 | inner gate container | `dat-gate-<id>` (inside the box) | none |
 | agent terminal | `dat-term-<key12>` | `dat.term`, root labels |
 
-DB writes: none in these modules. Events go through `Sink`; the orchestrator stores them as event rows (`box_up`, `box_waiting`, `box_failed`, `box_sweep_incomplete`, `gate_started`, `box_exec`, `box_shell_closed`, plus `box_down`, `box_teardown_failed` from the reaper in flow.rs). A worker forwards only `SINK_KINDS` to the laptop ([remote.rs:1218](../../crates/dat/src/worker/remote.rs#L1218)). `box_exec` carries job id, service, command (redacted, 500 chars), exit, timed_out, secs, output_bytes, reverted; never the output.
+DB writes: none in these modules. Events go through `Sink`; the orchestrator stores them as event rows (`box_up`, `box_waiting`, `box_failed`, `box_sweep_incomplete`, `gate_started`, `box_exec`, `box_shell_closed`, plus `box_down`, `box_teardown_failed` from the reaper in flow.rs). A worker forwards only `SINK_KINDS` to the laptop ([remote.rs:1390](../../crates/dat/src/worker/remote.rs#L1390)). `box_exec` carries job id, service, command (redacted, 500 chars), exit, timed_out, secs, output_bytes, reverted; never the output.
 
 ## Limits and failure modes
 
@@ -723,6 +723,6 @@ Scripts:
 ## Doc drift
 
 - docs/HOW_IT_WORKS.md "State" lists `state.json`, `override.yml`, `placeholders.json`, `docker-config.json`, `ready`, `last_error` in `data/boxes/<key>/`. Code also writes `mounted.json` (redaction, reuse gate), `stopped` (after a box shell close), `next_try` (reaper backoff) and, on workers, `files/`.
-- docs/HOW_IT_WORKS.md "Agent shell" gives the socket as `data/jobs/<id>.box/box.sock`; code falls back to `data/b/<random8>/box.sock` when the path would exceed 107 bytes ([executor.rs:288](../../crates/dat/src/executor.rs#L288)).
+- docs/HOW_IT_WORKS.md "Agent shell" gives the socket as `data/jobs/<id>.box/box.sock`; code falls back to `data/b/<random8>/box.sock` when the path would exceed 107 bytes ([executor.rs:312](../../crates/dat/src/executor.rs#L312)).
 - docs/MANUAL.md §7 says `dat-box` defaults to 480 s and a maximum of 1680 s. That is the client. The gateway itself defaults to 600 s and clamps at 1800 s ([mod.rs:22](../../crates/dat/src/boxshell/mod.rs#L22)). Those values apply only to a client that omits `timeout`.
 - `images/agent-base/dat-box` cites "spec §4.1", `boxshell/mod.rs` cites "spec §4.2" for the same protocol.

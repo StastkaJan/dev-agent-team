@@ -82,6 +82,9 @@ flowchart LR
 | Cap | Whole-result byte limit (`max_result_bytes`, default 65536) with redaction first (`cap::cap`). |
 | Prefetch set | `mcp.yaml` `prefetch.<set>`: fixed tool calls dat runs before a job; results go to `/job/input.json` as `mcp_prefetch`. |
 | Host token | `data/mcp/etc/host.token`; bearer for the gateway's host API on `127.0.0.1:8781`. |
+| Agent listener | The gateway's agent port 8080: `dat-mcp:8080` on `dat-agents` for local agents, and published on `127.0.0.1:8782` for calls from worker agents (`mcp::AGENT_PORT`). |
+| Worker grant | `data/mcp/worker/<id>.json` (`mcp::WorkerGrant`): a worker job's key, tools, budget and per-server deadline, kept on the laptop. Its grant file exists only from the job's start until revoke. The run records only `<id>`. |
+| Forwarder | `dat-mcp forward` (`forward.rs`) in container `dat-mcp-fwd-<root id>` on a worker: the endpoint worker agents call. Holds no config, grant or secret. |
 
 ## Components
 
@@ -102,10 +105,16 @@ flowchart TB
     LIFE["ensure_gateway, reload, health"]
     GR["grant_for, chat_grant, sweep"]
     PF["prefetch, login_start, login_finish"]
-    CORE["core/src/mcp.rs: shared types"]
+    WGR["worker_grant, bind, activate, revoke"]
+    CORE["core/src/mcp.rs: shared types, Fwd wire"]
+  end
+  subgraph WorkerFwd["worker forwarding mode (04-workers.md)"]
+    FWD["forward.rs dat-mcp forward on the worker"]
+    WD["worker daemon mcp_fwd routes"]
+    RL["laptop mcp_relay"]
   end
   subgraph Gateway["mcp-gateway container dat-mcp"]
-    AAPI["agent_api :8080 per-server MCP endpoint"]
+    AAPI["agent_api :8080 per-server MCP endpoint (127.0.0.1:8782 on the host)"]
     HAPI["host_api :8781 healthz reload tools prefetch oauth"]
     ST["state: gateway.json, secrets.json, upstreams"]
     LIM["limits"]
@@ -127,6 +136,11 @@ flowchart TB
   LIFE --> HAPI
   PF --> HAPI
   GR -.files.-> AAPI
+  WGR -.files.-> AAPI
+  FWD -->|"fwd.sock line"| WD
+  WD -->|"mcp_call over the worker RPC"| RL
+  RL -->|"POST 127.0.0.1:8782/S"| AAPI
+  RL --> WGR
   AAPI --> LIM
   AAPI --> UP
   AAPI --> CAP
@@ -225,26 +239,28 @@ Responsibility: list chat providers and stream one reply.
 Responsibility: dat side of the gateway: merged `mcp.yaml`, validation, server add and
 tool listing, gateway container lifecycle, grants, prefetch, health, OAuth login.
 
-- `load` [mcp.rs:12](../../crates/dat/src/mcp.rs#L12): `layered(.., "mcp.yaml")`; a relative `ca_file` resolves to `config/local/<p>/<f>` if present else `profiles/<p>/<f>`.
-- `resolve_tools` [mcp.rs:26](../../crates/dat/src/mcp.rs#L26): role `server:tool` refs to a server to tools map; `*` = every listed tool; unknown server, tool or prefetch set is an error naming the role.
-- `add` [mcp.rs:46](../../crates/dat/src/mcp.rs#L46): writes a server with empty `tools` to the personal `mcp.yaml`; `bearer` stores the token as `MCP_<NAME>_TOKEN` via `save_secret`; `oauth` writes `auth: {oauth: {}}`.
-- `upstream_tools` [mcp.rs:76](../../crates/dat/src/mcp.rs#L76): `GET /tools/<server>` on the host API.
-- `allow_tools` [mcp.rs:82](../../crates/dat/src/mcp.rs#L82): replaces the whole `tools` map of a server in the personal file; servers only in the team file cannot be edited here.
-- `chat_grant` [mcp.rs:99](../../crates/dat/src/mcp.rs#L99): every listed tool of the chosen servers, `max_calls: 100`, expires in 900 s.
-- `grant_for` [mcp.rs:211](../../crates/dat/src/mcp.rs#L211): per job attempt; `max_calls = mcp_max_calls`, expires `timeout_secs + 300` s.
-- `write_grant` [mcp.rs:201](../../crates/dat/src/mcp.rs#L201), `grant_path` [mcp.rs:112](../../crates/dat/src/mcp.rs#L112), `sweep_expired_grants` [mcp.rs:219](../../crates/dat/src/mcp.rs#L219) (skips `.tmp`).
-- `validate` [mcp.rs:116](../../crates/dat/src/mcp.rs#L116): server names, bearer key present in `.env`, `timeout_secs < 60`, readable PEM `ca_file`, prefetch entries refer to listed tools.
-- Constants [mcp.rs:145](../../crates/dat/src/mcp.rs#L145): container `dat-mcp`, egress network `dat-mcp-out`, host API `http://127.0.0.1:8781`.
-- `gateway_args` [mcp.rs:153](../../crates/dat/src/mcp.rs#L153): `--read-only --cap-drop ALL no-new-privileges --memory 512m --cpus 1 --user <uid:gid> --restart unless-stopped`, label `dat.mcp.image=<id>`, `-p 127.0.0.1:8781:8781`, mounts `etc:ro`, `grants:ro`, `oauth:rw`, `audit:rw`. No `-e`: secrets come from files.
-- `host_token` [mcp.rs:190](../../crates/dat/src/mcp.rs#L190) creates `etc/host.token` (32 chars, 0600) once; `read_host_token` [mcp.rs:186](../../crates/dat/src/mcp.rs#L186) never creates it.
-- `lock` [mcp.rs:288](../../crates/dat/src/mcp.rs#L288): `flock` on `data/mcp/.lock`, taken on the blocking pool.
-- `resolved_config` [mcp.rs:338](../../crates/dat/src/mcp.rs#L338), `resolve_relative` [mcp.rs:259](../../crates/dat/src/mcp.rs#L259): prefetch args `now` and `-<duration>` become absolute times in the tool's `time_range.unit`; `ca_file` becomes `<server>.ca.pem`.
-- `ensure_gateway` [mcp.rs:351](../../crates/dat/src/mcp.rs#L351): see [Gateway lifecycle](#gateway-start-and-reload).
-- `call_timeout` [mcp.rs:412](../../crates/dat/src/mcp.rs#L412): 10 s, 60 s for `/oauth/`, 300 s for `/prefetch/`. `reload` [mcp.rs:435](../../crates/dat/src/mcp.rs#L435): 20 tries, 250 ms apart.
-- `health` [mcp.rs:449](../../crates/dat/src/mcp.rs#L449), `unhealthy` [mcp.rs:458](../../crates/dat/src/mcp.rs#L458), `settle` / `needed_health` [mcp.rs:465](../../crates/dat/src/mcp.rs#L465), [mcp.rs:479](../../crates/dat/src/mcp.rs#L479): poll every 500 ms up to 15 s while a needed server is `down: not connected yet`.
-- `status` [mcp.rs:485](../../crates/dat/src/mcp.rs#L485): `dat mcp status`; never starts the gateway or creates files.
-- `prefetch` [mcp.rs:505](../../crates/dat/src/mcp.rs#L505): rewrites `gateway.json` with fresh relative times and reloads under the lock, then `POST /prefetch/<set>` outside it.
-- `parse_cb` [mcp.rs:525](../../crates/dat/src/mcp.rs#L525), `login_start` [mcp.rs:562](../../crates/dat/src/mcp.rs#L562), `login_finish` [mcp.rs:572](../../crates/dat/src/mcp.rs#L572): see [MCP server add and OAuth](#mcp-server-add-and-oauth-login).
+- `Gateway` trait [mcp.rs:10](../../crates/dat/src/mcp.rs#L10) (`ready`, `prefetch`), real one `Docker` [mcp.rs:19](../../crates/dat/src/mcp.rs#L19); tests swap in `worker::testing::FakeGateway`. `prepare` [mcp.rs:41](../../crates/dat/src/mcp.rs#L41): job start for flow and `dat run`: `load`, `resolve_tools`, `ready` (start the gateway, health of every needed server, `on_health` per server), `McpUnavailable` if any is down, prefetch into `input`. Returns `(cfg, tools)` only for a role with `mcp:` entries; a prefetch-only role gets no grant.
+- `load` [mcp.rs:65](../../crates/dat/src/mcp.rs#L65): `layered(.., "mcp.yaml")`; a relative `ca_file` resolves to `config/local/<p>/<f>` if present else `profiles/<p>/<f>`.
+- `resolve_tools` [mcp.rs:79](../../crates/dat/src/mcp.rs#L79): role `server:tool` refs to a server to tools map; `*` = every listed tool; unknown server, tool or prefetch set is an error naming the role.
+- `add` [mcp.rs:99](../../crates/dat/src/mcp.rs#L99): writes a server with empty `tools` to the personal `mcp.yaml`; `bearer` stores the token as `MCP_<NAME>_TOKEN` via `save_secret`; `oauth` writes `auth: {oauth: {}}`.
+- `upstream_tools` [mcp.rs:129](../../crates/dat/src/mcp.rs#L129): `GET /tools/<server>` on the host API.
+- `allow_tools` [mcp.rs:135](../../crates/dat/src/mcp.rs#L135): replaces the whole `tools` map of a server in the personal file; servers only in the team file cannot be edited here.
+- `chat_grant` [mcp.rs:152](../../crates/dat/src/mcp.rs#L152): every listed tool of the chosen servers, `max_calls: 100`, expires in 900 s.
+- `grant_for` [mcp.rs:289](../../crates/dat/src/mcp.rs#L289): per job attempt; `max_calls = mcp_max_calls`, expires `timeout_secs + 300` s.
+- `write_grant` [mcp.rs:279](../../crates/dat/src/mcp.rs#L279), `grant_path` [mcp.rs:165](../../crates/dat/src/mcp.rs#L165), `sweep_expired_grants` [mcp.rs:463](../../crates/dat/src/mcp.rs#L463) (skips `.tmp`; also drops worker grant records past `expires`, or never started after 7 days).
+- Worker grants: `WorkerGrant` [mcp.rs:302](../../crates/dat/src/mcp.rs#L302) (`Debug` leaves out the key; `deadlines` = server `timeout_secs` + 30 s). `worker_grant` [mcp.rs:355](../../crates/dat/src/mcp.rs#L355) writes a new key and record `g<16 hex>` (0600) and no grant file. `probe_grant` [mcp.rs:362](../../crates/dat/src/mcp.rs#L362): `dat worker check`'s probe, every listed tool, one call, live at once. `bind_worker_grant` [mcp.rs:388](../../crates/dat/src/mcp.rs#L388) ties a record to one op. `activate_worker_grant` [mcp.rs:401](../../crates/dat/src/mcp.rs#L401) sets `expires` = start + `timeout_secs` + 300 once, and writes the grant file while unexpired. `revoke_worker_op` [mcp.rs:421](../../crates/dat/src/mcp.rs#L421) / `revoke_worker_grant` [mcp.rs:441](../../crates/dat/src/mcp.rs#L441) delete the grant file, then the record; a record whose file could not go stays for a later revoke.
+- `validate` [mcp.rs:169](../../crates/dat/src/mcp.rs#L169): server names, bearer key present in `.env`, `timeout_secs < 60`, readable PEM `ca_file`, prefetch entries refer to listed tools.
+- Constants [mcp.rs:198](../../crates/dat/src/mcp.rs#L198): container `dat-mcp`, egress network `dat-mcp-out`, host API `http://127.0.0.1:8781`. `AGENT_PORT` 8782 and `agent_endpoint` [mcp.rs:204](../../crates/dat/src/mcp.rs#L204), [mcp.rs:206](../../crates/dat/src/mcp.rs#L206); `LAYOUT` "2" [mcp.rs:212](../../crates/dat/src/mcp.rs#L212): a gateway with another `dat.mcp.layout` label is `outdated` like one of another image [mcp.rs:222](../../crates/dat/src/mcp.rs#L222).
+- `gateway_args` [mcp.rs:230](../../crates/dat/src/mcp.rs#L230): `--read-only --cap-drop ALL no-new-privileges --memory 512m --cpus 1 --user <uid:gid> --restart unless-stopped`, labels `dat.mcp.image=<id>` and `dat.mcp.layout=2`, `-p 127.0.0.1:8781:8781`, `-p 127.0.0.1:8782:8080`, mounts `etc:ro`, `grants:ro`, `oauth:rw`, `audit:rw`. No `-e`: secrets come from files.
+- `host_token` [mcp.rs:268](../../crates/dat/src/mcp.rs#L268) creates `etc/host.token` (32 chars, 0600) once; `read_host_token` [mcp.rs:264](../../crates/dat/src/mcp.rs#L264) never creates it.
+- `lock` [mcp.rs:549](../../crates/dat/src/mcp.rs#L549): `flock` on `data/mcp/.lock`, taken on the blocking pool.
+- `resolved_config` [mcp.rs:599](../../crates/dat/src/mcp.rs#L599), `resolve_relative` [mcp.rs:520](../../crates/dat/src/mcp.rs#L520): prefetch args `now` and `-<duration>` become absolute times in the tool's `time_range.unit`; `ca_file` becomes `<server>.ca.pem`.
+- `ensure_gateway` [mcp.rs:612](../../crates/dat/src/mcp.rs#L612): see [Gateway lifecycle](#gateway-start-and-reload).
+- `call_timeout` [mcp.rs:674](../../crates/dat/src/mcp.rs#L674): 10 s, 60 s for `/oauth/`, 300 s for `/prefetch/`. `reload` [mcp.rs:697](../../crates/dat/src/mcp.rs#L697): 20 tries, 250 ms apart.
+- `health` [mcp.rs:711](../../crates/dat/src/mcp.rs#L711), `unhealthy` [mcp.rs:720](../../crates/dat/src/mcp.rs#L720), `settle` / `needed_health` [mcp.rs:727](../../crates/dat/src/mcp.rs#L727), [mcp.rs:741](../../crates/dat/src/mcp.rs#L741): poll every 500 ms up to 15 s while a needed server is `down: not connected yet`.
+- `status` [mcp.rs:747](../../crates/dat/src/mcp.rs#L747): `dat mcp status`; never starts the gateway or creates files.
+- `prefetch` [mcp.rs:767](../../crates/dat/src/mcp.rs#L767): rewrites `gateway.json` with fresh relative times and reloads under the lock, then `POST /prefetch/<set>` outside it.
+- `parse_cb` [mcp.rs:787](../../crates/dat/src/mcp.rs#L787), `login_start` [mcp.rs:824](../../crates/dat/src/mcp.rs#L824), `login_finish` [mcp.rs:834](../../crates/dat/src/mcp.rs#L834): see [MCP server add and OAuth](#mcp-server-add-and-oauth-login).
 
 ### crates/core/src/mcp.rs
 
@@ -255,11 +271,25 @@ Types shared by dat and the gateway (serialized to `gateway.json` and grant file
 - `Grant` [core/src/mcp.rs:174](../../crates/core/src/mcp.rs#L174).
 - `valid_key` [core/src/mcp.rs:184](../../crates/core/src/mcp.rs#L184): `[A-Za-z0-9-]+`, for grant keys, job ids, server names (they become file names).
 - `parse_duration` [core/src/mcp.rs:189](../../crates/core/src/mcp.rs#L189): `45s`, `30m`, `6h`, `7d`.
+- Worker forwarding wire: `FwdRequest { server, headers, body }` and `FwdReply { status, headers, body }` (base64 bodies; `Debug` hides headers and body) [core/src/mcp.rs:204](../../crates/core/src/mcp.rs#L204), [core/src/mcp.rs:213](../../crates/core/src/mcp.rs#L213). `FWD_SOCKET` `fwd.sock`, `FWD_BODY_MAX` 16 MiB, `FWD_LINE_MAX` (base64 body + 64 KiB) [core/src/mcp.rs:232](../../crates/core/src/mcp.rs#L232)-[core/src/mcp.rs:236](../../crates/core/src/mcp.rs#L236).
+- `fwd_request_header` (`authorization`, `content-type`, `accept`, `mcp-*`) and `fwd_reply_header` (`content-type`, `mcp-*`) [core/src/mcp.rs:239](../../crates/core/src/mcp.rs#L239), [core/src/mcp.rs:245](../../crates/core/src/mcp.rs#L245); `bearer` [core/src/mcp.rs:251](../../crates/core/src/mcp.rs#L251).
+- JSON-RPC error codes for the agent: `OUTCOME_UNKNOWN` -32001 (sent, then the connection broke; never retried), `NOT_MADE` -32002, `REFUSED` -32003 [core/src/mcp.rs:256](../../crates/core/src/mcp.rs#L256)-[core/src/mcp.rs:260](../../crates/core/src/mcp.rs#L260); `rpc_error` answers with the request's `id` or null [core/src/mcp.rs:266](../../crates/core/src/mcp.rs#L266).
 
 ### crates/mcp-gateway/src/main.rs and lib.rs
 
-- `main` [crates/mcp-gateway/src/main.rs:2](../../crates/mcp-gateway/src/main.rs#L2): `umask 077` first, then `State::load` from `DAT_MCP_ETC` (`/etc/dat-mcp`), `DAT_MCP_GRANTS` (`/grants`), `DAT_MCP_OAUTH` (`/oauth`), `DAT_MCP_AUDIT` (`/audit`); agent listener `0.0.0.0:8080`, host listener `0.0.0.0:8781`.
-- `serve` [crates/mcp-gateway/src/lib.rs:18](../../crates/mcp-gateway/src/lib.rs#L18): both axum servers plus a probe loop over all upstreams every 60 s.
+- `main` [crates/mcp-gateway/src/main.rs:2](../../crates/mcp-gateway/src/main.rs#L2): `umask 077` first, then `State::load` from `DAT_MCP_ETC` (`/etc/dat-mcp`), `DAT_MCP_GRANTS` (`/grants`), `DAT_MCP_OAUTH` (`/oauth`), `DAT_MCP_AUDIT` (`/audit`); agent listener `0.0.0.0:8080`, host listener `0.0.0.0:8781`. First arg `forward` or `probe` runs `forward::main_forward` / `main_probe` instead, loading no config, grants, OAuth or audit [crates/mcp-gateway/src/main.rs:8](../../crates/mcp-gateway/src/main.rs#L8).
+- `serve` [crates/mcp-gateway/src/lib.rs:19](../../crates/mcp-gateway/src/lib.rs#L19): both axum servers plus a probe loop over all upstreams every 60 s.
+
+### crates/mcp-gateway/src/forward.rs
+
+`dat-mcp forward` on a LAN worker: the endpoint its agents call, `http://dat-mcp-fwd-<root id>:8080/<server>` (container made by `worker::mcp_fwd`, see [04-workers.md](04-workers.md)). No policy and nothing stored.
+
+- `Waits` [forward.rs:19](../../crates/mcp-gateway/src/forward.rs#L19): body 5 s, connect 5 s, send 10 s, answer 100 s (above the daemon's 95 s wait for the laptop).
+- `router` / `router_with` [forward.rs:38](../../crates/mcp-gateway/src/forward.rs#L38), [forward.rs:42](../../crates/mcp-gateway/src/forward.rs#L42): route `/{server}`; `run` binds the listener [forward.rs:50](../../crates/mcp-gateway/src/forward.rs#L50).
+- `forward` [forward.rs:67](../../crates/mcp-gateway/src/forward.rs#L67): non-POST 405, a server name failing `valid_key` 404, body over `FWD_BODY_MAX` 413, stalled body 408. Keeps only `fwd_request_header` headers, sends one `FwdRequest` line to the daemon socket and turns its `FwdReply` into the HTTP answer (`respond` keeps only `fwd_reply_header` headers [forward.rs:117](../../crates/mcp-gateway/src/forward.rs#L117)).
+- `ask` [forward.rs:102](../../crates/mcp-gateway/src/forward.rs#L102): connect failure is `NotSent` (agent gets `NOT_MADE`); a stalled write, no reply line, or a garbled or over-long one is `Sent` (`OUTCOME_UNKNOWN`). Never retried.
+- `probe` [forward.rs:127](../../crates/mcp-gateway/src/forward.rs#L127): `initialize` then `tools/list`, returns the tool count; `main_probe` reads the key from `DAT_MCP_KEY` only and prints `{"ok", "tools"|"error"}` [forward.rs:151](../../crates/mcp-gateway/src/forward.rs#L151). Used by `dat worker check`.
+- `main_forward` [forward.rs:143](../../crates/mcp-gateway/src/forward.rs#L143): `--socket <path> [--listen <addr>]`, default listen `0.0.0.0:8080`.
 
 ### crates/mcp-gateway/src/state.rs
 
@@ -274,7 +304,7 @@ Types shared by dat and the gateway (serialized to `gateway.json` and grant file
 
 ### crates/mcp-gateway/src/agent_api.rs
 
-- `router` [agent_api.rs:237](../../crates/mcp-gateway/src/agent_api.rs#L237): route `/{server}`, rmcp streamable HTTP, stateless JSON responses, allowed hosts `dat-mcp`, `127.0.0.1`, `localhost`. The bearer must pass `valid_key`, else 401.
+- `router` [agent_api.rs:237](../../crates/mcp-gateway/src/agent_api.rs#L237): route `/{server}`, rmcp streamable HTTP, stateless JSON responses, allowed hosts `dat-mcp`, `127.0.0.1`, `localhost`, request body up to `FWD_BODY_MAX` (16 MiB) [agent_api.rs:245](../../crates/mcp-gateway/src/agent_api.rs#L245). The bearer must pass `valid_key`, else 401.
 - `list_tools` [agent_api.rs:94](../../crates/mcp-gateway/src/agent_api.rs#L94): no grant gives an empty list; otherwise upstream tools filtered to granted and listed and exposable; the mcp.yaml `description` overrides; `output_schema` dropped; `deny_args` stripped from the schema (`strip_denied` [agent_api.rs:30](../../crates/mcp-gateway/src/agent_api.rs#L30)). A listed tool that lost its read-only status is logged `tool_changed`.
 - `call_tool` [agent_api.rs:114](../../crates/mcp-gateway/src/agent_api.rs#L114): see [Gateway request path](#mcp-gateway-request-path).
 - `exposable` [agent_api.rs:25](../../crates/mcp-gateway/src/agent_api.rs#L25), `exposed_schema` [agent_api.rs:182](../../crates/mcp-gateway/src/agent_api.rs#L182): fail closed when the upstream tool list cannot be fetched.
@@ -456,7 +486,7 @@ flowchart TD
 Each row is `{name, ok, warn?, detail}`; `dat doctor` prints `ok`, `warn` or `FIX` and
 exits 1 if any row is not ok. CLI logins (`acli`, `bkt`) are only checked for presence;
 `gh`/`glab` tokens are actually read. MCP rows appear only when the active profile's
-`mcp.yaml` has servers or fails to parse. Refs: `doctor` [settings.rs:1042](../../crates/dat/src/settings.rs#L1042), `mcp_doctor_scope` [settings.rs:1032](../../crates/dat/src/settings.rs#L1032), `Cmd::Doctor` in [`main.rs:687`](../../crates/dat/src/main.rs#L687).
+`mcp.yaml` has servers or fails to parse. Refs: `doctor` [settings.rs:1042](../../crates/dat/src/settings.rs#L1042), `mcp_doctor_scope` [settings.rs:1032](../../crates/dat/src/settings.rs#L1032), `Cmd::Doctor` in [`main.rs:688`](../../crates/dat/src/main.rs#L688).
 
 ### Chat request routing and streaming
 
@@ -501,7 +531,7 @@ sequenceDiagram
 - Codex: `codex exec --json --ephemeral --dangerously-bypass-approvals-and-sandbox`, `model_reasoning_effort` for low/medium/high, prompt from stdin; only whole `item.completed` messages are emitted; cost is `null`.
 - A retry on another subscription emits `reset` first. Whole history is resent each turn. Each read is bounded by 600 s.
 - `_cleanup` removes the container, the proxy allow file and the chat grant on drop.
-Refs: `reply` [chat.rs:89](../../crates/dat/src/chat.rs#L89), `subscription` [chat.rs:304](../../crates/dat/src/chat.rs#L304), `docker_args` [chat.rs:214](../../crates/dat/src/chat.rs#L214), `compatible` [chat.rs:99](../../crates/dat/src/chat.rs#L99), `Cmd::Chat` in [`main.rs:808`](../../crates/dat/src/main.rs#L808).
+Refs: `reply` [chat.rs:89](../../crates/dat/src/chat.rs#L89), `subscription` [chat.rs:304](../../crates/dat/src/chat.rs#L304), `docker_args` [chat.rs:214](../../crates/dat/src/chat.rs#L214), `compatible` [chat.rs:99](../../crates/dat/src/chat.rs#L99), `Cmd::Chat` in [`main.rs:809`](../../crates/dat/src/main.rs#L809).
 
 ### Chat settings proposal
 
@@ -566,7 +596,7 @@ sequenceDiagram
 
 The callback waits up to 5 minutes; each socket read 5 s. `--origins-only` prints the
 origins and exits (used by the app before confirming). Later refreshes go through the
-rmcp `FileStore` inside the gateway. Refs: `add` [mcp.rs:46](../../crates/dat/src/mcp.rs#L46), `allow_tools` [mcp.rs:82](../../crates/dat/src/mcp.rs#L82), `login_start` [mcp.rs:562](../../crates/dat/src/mcp.rs#L562), `login_finish` [mcp.rs:572](../../crates/dat/src/mcp.rs#L572), `start` [oauth.rs:232](../../crates/mcp-gateway/src/oauth.rs#L232), `finish` [oauth.rs:276](../../crates/mcp-gateway/src/oauth.rs#L276).
+rmcp `FileStore` inside the gateway. Refs: `add` [mcp.rs:99](../../crates/dat/src/mcp.rs#L99), `allow_tools` [mcp.rs:135](../../crates/dat/src/mcp.rs#L135), `login_start` [mcp.rs:824](../../crates/dat/src/mcp.rs#L824), `login_finish` [mcp.rs:834](../../crates/dat/src/mcp.rs#L834), `start` [oauth.rs:232](../../crates/mcp-gateway/src/oauth.rs#L232), `finish` [oauth.rs:276](../../crates/mcp-gateway/src/oauth.rs#L276).
 
 ### Gateway start and reload
 
@@ -578,7 +608,7 @@ flowchart TD
   D --> E["host_token once"]
   E --> F{"dat/mcp image id present?"}
   F -- no --> X["error: see dat doctor"]
-  F -- yes --> G{"container label differs from image?"}
+  F -- yes --> G{"image or layout label differs?"}
   G -- yes, live grants --> H["write restart_pending, keep old container"]
   G -- yes, no grants --> I["docker rm -f dat-mcp"]
   G -- no --> J["keep"]
@@ -592,9 +622,11 @@ flowchart TD
   N -- no --> P["done"]
 ```
 
-The agent port 8080 is reachable only on `dat-agents`; the host port is published on
-`127.0.0.1:8781`. Upstream traffic leaves via `dat-mcp-out`, not via dat-proxy.
-Refs: `ensure_gateway` [mcp.rs:351](../../crates/dat/src/mcp.rs#L351), `gateway_args` [mcp.rs:153](../../crates/dat/src/mcp.rs#L153), `State::reload` [state.rs:36](../../crates/mcp-gateway/src/state.rs#L36).
+The agent port 8080 is reachable on `dat-agents` and, for worker calls relayed by this
+laptop, published on `127.0.0.1:8782`; the host port is published on `127.0.0.1:8781`. A
+gateway made by an older dat (no `dat.mcp.layout=2`, so no 8782) is recreated like an
+outdated image, once no grant is live. Upstream traffic leaves via `dat-mcp-out`, not via dat-proxy.
+Refs: `ensure_gateway` [mcp.rs:612](../../crates/dat/src/mcp.rs#L612), `gateway_args` [mcp.rs:230](../../crates/dat/src/mcp.rs#L230), `State::reload` [state.rs:36](../../crates/mcp-gateway/src/state.rs#L36).
 
 ### Job MCP preparation and grant
 
@@ -602,19 +634,25 @@ Refs: `ensure_gateway` [mcp.rs:351](../../crates/dat/src/mcp.rs#L351), `gateway_
 flowchart TD
   A["role mcp + repo mcp entries merged in flow.rs"] --> B{"any mcp or prefetch?"}
   B -- no --> Z["no MCP"]
-  B -- yes --> C["mcp::load + resolve_tools"]
-  C --> D["ensure_gateway"]
-  D --> E["needed_health for tools and prefetch servers"]
-  E --> F{"all ok?"}
+  B -- yes --> C["mcp::prepare: load + resolve_tools"]
+  C --> D["Gateway.ready: ensure_gateway, needed_health"]
+  D --> F{"all ok?"}
   F -- no --> G["inbox mcp_down or mcp_login per server, McpUnavailable error"]
-  F -- yes --> H["prefetch set into input.json mcp_prefetch"]
-  H --> I["grant_for: random key, data/mcp/grants/KEY.json"]
+  F -- yes --> H["prefetch set into input.json mcp_prefetch (on the laptop, worker jobs too)"]
+  H --> L{"live mcp entries?"}
+  L -- no --> Z2["no grant, no key"]
+  L -- "yes, local" --> I["grant_for: random key, data/mcp/grants/KEY.json"]
   I --> J["docker run with DAT_MCP_KEY, --mcp-config http://dat-mcp:8080/S"]
+  L -- "yes, worker" --> W["worker_grant: record data/mcp/worker/ID.json, no grant file yet"]
+  W --> W2["RemoteExecutor: relay.register, JobSpec.worker_mcp key and servers"]
+  W2 --> W3["worker: --mcp-config http://dat-mcp-fwd-ROOT:8080/S"]
 ```
 
-Codex models cannot use MCP ([`runner.rs:672`](../../crates/dat/src/runner.rs#L672)). The finalize step clears MCP. The serve
+Codex models cannot use MCP ([`runner.rs:703`](../../crates/dat/src/runner.rs#L703)). The finalize step clears MCP. The serve
 loop sweeps expired grants and closes inbox items once health is ok again
-([`flow.rs:2770`](../../crates/dat/src/flow.rs#L2770), `mcp_recheck`). Refs: `mcp_prepare` in [`flow.rs:1043`](../../crates/dat/src/flow.rs#L1043), `grant_for` [mcp.rs:211](../../crates/dat/src/mcp.rs#L211), runner args in [02-agent-runtime.md](02-agent-runtime.md).
+([`flow.rs:2775`](../../crates/dat/src/flow.rs#L2775), `mcp_recheck`). A worker job's grant file
+is written when the worker reports the job started (`{"mcp": "started"}`), so its expiry runs from
+the start, not the queueing. Refs: `mcp_prepare` in [`flow.rs:1047`](../../crates/dat/src/flow.rs#L1047), the grant choice [`flow.rs:922`](../../crates/dat/src/flow.rs#L922), `prepare` [mcp.rs:41](../../crates/dat/src/mcp.rs#L41), `grant_for` [mcp.rs:289](../../crates/dat/src/mcp.rs#L289), `worker_grant` [mcp.rs:355](../../crates/dat/src/mcp.rs#L355), runner args in [02-agent-runtime.md](02-agent-runtime.md).
 
 ### MCP gateway request path
 
@@ -652,6 +690,31 @@ Statuses written: `no_grant`, `denied`, `budget`, `rejected`, `upstream_error`, 
 on timeout the agent gets "unavailable, retry at most once", or "authorization expired"
 when the server needs login. Refs: `call_tool` [agent_api.rs:114](../../crates/mcp-gateway/src/agent_api.rs#L114), `run_call` [agent_api.rs:195](../../crates/mcp-gateway/src/agent_api.rs#L195), `apply` [limits.rs:63](../../crates/mcp-gateway/src/limits.rs#L63), `cap` [cap.rs:11](../../crates/mcp-gateway/src/cap.rs#L11).
 
+Worker forwarding mode: an agent on a LAN worker reaches the same `agent_api` through three hops.
+The gateway sees a normal request on `127.0.0.1:8782` with the grant's key; everything above
+then applies unchanged. Full sequence with blobs and failures: [04-workers.md](04-workers.md#mcp-call-from-an-agent-on-a-worker).
+
+```mermaid
+sequenceDiagram
+  participant Ag as Agent on worker
+  participant Fw as dat-mcp forward
+  participant Dm as worker daemon mcp_fwd
+  participant Rl as laptop mcp_relay
+  participant AA as agent_api via 127.0.0.1:8782
+  Ag->>Fw: POST /S with Bearer KEY
+  Fw->>Dm: FwdRequest line on fwd.sock
+  Dm->>Dm: route by KEY, server check, 4 in flight
+  Dm->>Rl: mcp_call over the worker RPC
+  Rl->>Rl: op grant, one Authorization equal to its key, server, live and unexpired
+  Rl->>AA: POST /S with only the grant key
+  AA-->>Rl: HTTP answer
+  Rl-->>Dm: mcp_reply
+  Dm-->>Fw: FwdReply line
+  Fw-->>Ag: HTTP answer
+```
+
+Refs: `forward` [forward.rs:67](../../crates/mcp-gateway/src/forward.rs#L67), `Routes::handle` [mcp_fwd.rs:253](../../crates/dat/src/worker/mcp_fwd.rs#L253), `Relay::answer` [mcp_relay.rs:120](../../crates/dat/src/worker/mcp_relay.rs#L120).
+
 ### Prefetch
 
 ```mermaid
@@ -671,7 +734,7 @@ sequenceDiagram
 ```
 
 Prefetch skips `deny_args`, arg limits and the call budget, but not exposure, cap,
-redaction or audit (`via: prefetch`). Refs: `prefetch` [mcp.rs:505](../../crates/dat/src/mcp.rs#L505), `prefetch` [host_api.rs:68](../../crates/mcp-gateway/src/host_api.rs#L68).
+redaction or audit (`via: prefetch`). Refs: `prefetch` [mcp.rs:767](../../crates/dat/src/mcp.rs#L767), `prefetch` [host_api.rs:68](../../crates/mcp-gateway/src/host_api.rs#L68).
 
 ## Configuration reference
 
@@ -785,7 +848,8 @@ Environment variables read by code: `DAT_ROOT`, `DAT_PROFILE`, `HOME`; in the ga
 | `data/proxy/allow/<key>` | chat, runner | Per-container egress allowlist; removed on cleanup. |
 | `data/mcp/.lock` | `mcp::lock` | flock. |
 | `data/mcp/etc/{gateway.json,secrets.json,host.token,<s>.ca.pem}` | `ensure_gateway`, `prefetch` | 0600 in 0700 dir; mounted `:ro`. |
-| `data/mcp/grants/<key>.json` | `grant_for`, `chat_grant` | 0600; swept when expired. |
+| `data/mcp/grants/<key>.json` | `grant_for`, `chat_grant`, `activate_worker_grant` | 0600; swept when expired; a worker job's is deleted at revoke. |
+| `data/mcp/worker/<id>.json` | `worker_grant`, `probe_grant`, `bind_worker_grant`, `activate_worker_grant` | 0600 `WorkerGrant` record with the key; the run's `RemoteOp.mcp_grant` names only `<id>`. Swept when expired, or 7 days after creation if never started. |
 | `data/mcp/oauth/<s>.json` | gateway only | 0600 (umask 077 + explicit mode). |
 | `data/mcp/audit/<job>.jsonl`, `_unknown.jsonl` | gateway only | Append-only. |
 | `data/mcp/restart_pending` | `ensure_gateway` | New image id waiting for grants to expire. |
@@ -811,7 +875,8 @@ changes under unfinished runs. Schema: [01-orchestrator.md](01-orchestrator.md).
 - An upstream whose tool list cannot be fetched denies every call (fail closed). A tool that drops its read-only hint disappears unless marked `read_only`/`write`.
 - Redaction skips secrets shorter than 8 bytes.
 - `_unknown.jsonl` drops lines beyond 60 per minute.
-- A new `dat/mcp` image is applied only once no grant is live (`restart_pending`).
+- A new `dat/mcp` image, or an older gateway layout without 8782, is applied only once no grant is live (`restart_pending`); until then worker calls fail with "not made".
+- Worker forwarding: request and reply bodies up to 16 MiB (`FWD_BODY_MAX`; 413 above), 4 calls in flight per job on both sides, a call is never resent: a break after it left gives the agent `OUTCOME_UNKNOWN` (-32001). The forwarder waits 100 s for the daemon, the daemon 95 s for the laptop, the laptop the server's `timeout_secs` + 30 s.
 - OAuth: refresh after a newer login is discarded; `invalid_client`, `unauthorized_client`, or auth required without refresh token sets `needs_login`; the gateway stops dialing until `dat mcp login`.
 - Settings `save` refuses: profile changed since load, unknown tracker, non-HTTPS or credentialed URLs, duplicate or invalid repo names, remote not `a/b`, repo change with unfinished runs.
 
@@ -824,9 +889,11 @@ Run with `cargo test -p dat` and `cargo test -p dat-mcp`.
 - `settings.rs` tests: workers splice and revision guard, secrets private and not echoed (`secrets_are_private_not_echoed_and_cannot_inject_other_keys`), save preserves repo commands, reset keeps workers and remote, lock ordering, GitLab URL normalization, chat overlay rollback, credential pool sync, package installer, doctor tmux/MCP/box rows, subnet overlap.
 - `chat.rs` tests: transcript format, subscription choice and rotation, hardened `docker run` args for Claude, Codex and MCP, Codex prompt.
 - `mcp.rs` tests: add/allow/chat grant, OAuth callback parsing, resolve and validate, layered mcp.yaml, hardened gateway args, grant sweep, relative prefetch times, RFC 3339, host token 0600, `ca_file` resolution, `settle`, read-only `status`.
-- `crates/core/src/mcp.rs` tests: spec example parse, auth wire forms and rejections, JSON round trip.
+- `crates/core/src/mcp.rs` tests: spec example parse, auth wire forms and rejections, JSON round trip, forwarder headers, error ids and `Debug` hiding the key (`forwarder_wire_and_errors` [core/src/mcp.rs:277](../../crates/core/src/mcp.rs#L277)).
+- `mcp.rs` worker grant tests: recorded first and live only from the job's start, revoke keeps a record whose grant file won't go, unknown server refused, records swept (`a_worker_grant_is_recorded_first_and_lives_only_from_the_jobs_start` and following); `an_older_gateway_layout_is_outdated`.
 - Gateway unit tests: `grants.rs`, `audit.rs`, `cap.rs` (truncation, redaction forms), `limits.rs` (defaults, clamps, units, overflow).
-- `crates/mcp-gateway/tests/gateway.rs` (with `tests/fake`): grants enforced, exposure and `deny_args`, upstream down, fail closed, host listener auth, OAuth login/refresh/needs_login, reprobe, timeout bound, bad `ca_file`; `loki_fixture` needs `DAT_MCP_FIXTURE_URL` (`scripts/mcp-e2e.sh --gateway-tests`).
+- `crates/mcp-gateway/tests/gateway.rs` (with `tests/fake`): grants enforced, exposure and `deny_args`, upstream down, fail closed, host listener auth, OAuth login/refresh/needs_login, reprobe, timeout bound, bad `ca_file`, agent listener body limit (`agent_listener_takes_requests_up_to_the_forwarders_limit` [gateway.rs:110](../../crates/mcp-gateway/tests/gateway.rs#L110)); `loki_fixture` needs `DAT_MCP_FIXTURE_URL` (`scripts/mcp-e2e.sh --gateway-tests`).
+- `crates/mcp-gateway/tests/forward.rs`: allowed headers only, 405/404/408/413 answered by the forwarder itself, a daemon that hangs up, never reads, or sends a garbled, unterminated or over-long line gives `OUTCOME_UNKNOWN`, `probe` counts tools ([forward.rs:44](../../crates/mcp-gateway/tests/forward.rs#L44)-[forward.rs:173](../../crates/mcp-gateway/tests/forward.rs#L173)). Worker-side routing and relay tests are listed in [04-workers.md](04-workers.md#tests).
 - Manual: `scripts/mcp-e2e.sh`, `scripts/mcp-gateway-probe.sh`, `scripts/mcp-spike.sh`, `scripts/credentials-test.sh`.
 
 ## Doc drift
