@@ -183,8 +183,8 @@ impl Slots {
 
     /// SSH (`scaled` false): waits `FILES_WAIT`. Paired: waits until the latest holder's end,
     /// at least `FILES_WAIT`, computed once when the wait starts. `lifetime` is how long the
-    /// new holder may keep the slot.
-    pub(crate) async fn acquire(self: &Arc<Self>, scaled: bool, lifetime: Duration) -> Option<SlotGuard> {
+    /// new holder may keep the slot. `Err` is how long it waited in vain.
+    pub(crate) async fn acquire(self: &Arc<Self>, scaled: bool, lifetime: Duration) -> Result<SlotGuard, Duration> {
         let now = tokio::time::Instant::now();
         let wait = if scaled {
             let latest = self.holders.lock().unwrap().values().max().copied();
@@ -192,10 +192,10 @@ impl Slots {
         } else {
             FILES_WAIT
         };
-        let permit = tokio::time::timeout(wait, self.sem.clone().acquire_owned()).await.ok()?.ok()?;
+        let Ok(Ok(permit)) = tokio::time::timeout(wait, self.sem.clone().acquire_owned()).await else { return Err(wait) };
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         self.holders.lock().unwrap().insert(id, tokio::time::Instant::now() + lifetime);
-        Some(SlotGuard { _permit: permit, slots: self.clone(), id })
+        Ok(SlotGuard { _permit: permit, slots: self.clone(), id })
     }
 }
 /// `status` answers prepared at once on this worker, all laptops together.
@@ -386,11 +386,12 @@ async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, pipe_exe: PathB
     let sock = socket_path(root);
     let _ = std::fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock).with_context(|| format!("listen on {}", sock.display()))?;
-    std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))?;
-    let csock = connector_socket_path(root);
-    let _ = std::fs::remove_file(&csock);
-    let connector = UnixListener::bind(&csock).with_context(|| format!("listen on {}", csock.display()))?;
-    std::fs::set_permissions(&csock, std::fs::Permissions::from_mode(0o600))?;
+    if let Err(e) = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)) {
+        drop(listener);
+        let _ = std::fs::remove_file(&sock);
+        return Err(e).with_context(|| format!("chmod {}", sock.display()));
+    }
+    let connector = bind_connector(&connector_socket_path(root));
     let daemon = Arc::new(Daemon {
         root: root.to_path_buf(), name: name.into(), exec, ops, pipe_exe,
         live: Mutex::new(HashMap::new()), tunnels: Mutex::new(HashMap::new()), pipes: Mutex::new(HashMap::new()),
@@ -404,13 +405,33 @@ async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, pipe_exe: PathB
         #[cfg(test)]
         first_lines: tokio::sync::RwLock::new(()),
     });
-    let accept = vec![
-        tokio::spawn(accept_loop(daemon.clone(), listener, Door::Daemon)),
-        tokio::spawn(accept_loop(daemon.clone(), connector, Door::Connector)),
-    ];
+    let mut accept = vec![tokio::spawn(accept_loop(daemon.clone(), listener, Door::Daemon))];
+    if let Some(connector) = connector {
+        accept.push(tokio::spawn(accept_loop(daemon.clone(), connector, Door::Connector)));
+    }
     #[cfg(not(test))]
     drop(accept); // the tasks run on, detached
     Ok(Handle { daemon, #[cfg(test)] accept, restarted })
+}
+
+/// `connector.sock`, 0600. `None`, logged and with no socket file left, when it can't be set up
+/// (say its path is over `sun_path`'s limit while daemon.sock's isn't): SSH sessions don't need
+/// it, so the daemon serves on, and paired use finds no connector.sock.
+fn bind_connector(csock: &Path) -> Option<UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::remove_file(csock);
+    let bound = UnixListener::bind(csock).with_context(|| format!("listen on {}", csock.display())).and_then(|l| {
+        std::fs::set_permissions(csock, std::fs::Permissions::from_mode(0o600)).with_context(|| format!("chmod {}", csock.display()))?;
+        Ok(l)
+    });
+    match bound {
+        Ok(l) => Some(l),
+        Err(e) => {
+            eprintln!("worker daemon: {e:#}; serving daemon.sock only, without paired laptops");
+            let _ = std::fs::remove_file(csock);
+            None
+        }
+    }
 }
 
 /// Takes `l`'s connections for as long as the daemon runs, each a session through `door`.
@@ -805,7 +826,8 @@ impl Daemon {
         let mut r = BufReader::new(r);
         #[cfg(test)]
         drop(self.first_lines.read().await);
-        let Some(first) = first_line(&mut r, &mut w, "hello").await? else { return Ok(()) };
+        let what = if door == Door::Connector { "via or admin" } else { "hello" };
+        let Some(first) = first_line(&mut r, &mut w, what).await? else { return Ok(()) };
         match (door, proto::decode(&first)?) {
             (Door::Daemon, Msg::Hello { client, .. }) if proto::is_key_principal(&client) => {
                 refuse(r, w, format!("{} the client `key:…` names a paired laptop; an SSH session can't", proto::FORBIDDEN)).await
@@ -839,9 +861,11 @@ impl Daemon {
                 let Some(second) = first_line(&mut r, &mut w, "hello after the preamble").await? else { return Ok(()) };
                 match proto::decode(&second) {
                     Ok(Msg::Hello { version, client }) => {
-                        // The laptop chose `client` (up to LINE_MAX): log at most 200 chars of it.
+                        // The laptop chose `client`, and maybe `controller` (each up to LINE_MAX): log
+                        // at most 200 chars of each, escaped, so neither forges a log line.
                         let shown: String = client.chars().take(200).collect();
-                        eprintln!("worker daemon: session {sid}: {controller} ({principal}); its hello names {shown:?}");
+                        let controller: String = controller.chars().take(200).collect();
+                        eprintln!("worker daemon: session {sid}: {controller:?} ({principal}); its hello names {shown:?}");
                         self.hello(sid, version, principal, true, r, w).await
                     }
                     _ => refuse(r, w, "rpc: expected hello after the connector's preamble".into()).await,
@@ -1067,15 +1091,12 @@ impl Daemon {
                 let reply = self.start(me, id, op, args);
                 me.send(reply).await;
             }
-            Msg::Follow { id, .. } if matches!(self.may_touch(&id, me), Ok(Some(false))) => {
-                let err = format!("{} op {id} belongs to another laptop", proto::FORBIDDEN);
-                me.send(Msg::Result { id, ok: None, err: Some(err) }).await
-            }
+            // Its owner is checked in `follow_inner`, once the op exists (M4).
             Msg::Follow { id, from_seq } => match me.follows.clone().try_acquire_owned() {
                 Ok(permit) => {
-                    let (this, tx) = (self.clone(), me.tx.clone());
+                    let (this, tx, client, paired) = (self.clone(), me.tx.clone(), me.client.clone(), me.paired);
                     tokio::spawn(async move {
-                        this.follow(id, from_seq, tx).await;
+                        this.follow(id, from_seq, tx, &client, paired).await;
                         drop(permit);
                     });
                 }
@@ -1567,7 +1588,7 @@ impl Daemon {
                 ensure!(super::ops::valid_id(&id), "invalid tunnel id {id:?}");
                 let deadline = deadline_for(&owner, BLOB_DEADLINE, r.size);
                 let _slot = self.blob_slots.acquire(owner.paired, slot_lifetime(deadline, false)).await
-                    .ok_or_else(|| anyhow!("blob: {BLOBS_AT_ONCE} uploads at once already on this worker; try again later"))?;
+                    .map_err(|_| anyhow!("blob: {BLOBS_AT_ONCE} uploads at once already on this worker; try again later"))?;
                 let mut inc = super::blobs::Incoming::create(&self.root, &r, &owner.client)?;
                 self.receive_chunks(&id, &owner, r.size, json!({"blob": "send"}), "blob", deadline, &mut |b| inc.write(b)).await?;
                 tokio::task::spawn_blocking(move || inc.finish()).await??;
@@ -1868,7 +1889,7 @@ impl Daemon {
         // A worker buffers at most `FILES_AT_ONCE` shipments; the slot is held until they are staged.
         let deadline = deadline_for(&owner, FILES_DEADLINE, total);
         let slot = self.files_slots.acquire(owner.paired, slot_lifetime(deadline, true)).await
-            .ok_or_else(|| anyhow!("box files: {FILES_AT_ONCE} shipments at once already on this worker for {} s; try again later", FILES_WAIT.as_secs()))?;
+            .map_err(|wait| anyhow!("box files: {FILES_AT_ONCE} shipments at once already on this worker for {} s; try again later", wait.as_secs()))?;
         let mut data = Vec::new();
         self.receive_chunks(id, &owner, total, json!({"files": "send"}), "box files", deadline, &mut |b| {
             data.extend_from_slice(b);
@@ -1931,16 +1952,21 @@ impl Daemon {
         Ok(())
     }
 
-    /// Stored events from `from`, then live ones, then the result.
-    async fn follow(self: Arc<Self>, id: String, from: u64, out: mpsc::Sender<Msg>) {
-        if let Err(e) = self.follow_inner(&id, from, &out).await {
+    /// Stored events from `from`, then live ones, then the result, for principal `client`.
+    async fn follow(self: Arc<Self>, id: String, from: u64, out: mpsc::Sender<Msg>, client: &str, paired: bool) {
+        if let Err(e) = self.follow_inner(&id, from, &out, client, paired).await {
             let _ = out.send(Msg::Result { id, ok: None, err: Some(format!("{e:#}")) }).await;
         }
     }
 
-    async fn follow_inner(&self, id: &str, from: u64, out: &mpsc::Sender<Msg>) -> Result<()> {
+    async fn follow_inner(&self, id: &str, from: u64, out: &mpsc::Sender<Msg>, client: &str, paired: bool) -> Result<()> {
         let mut rx = self.live.lock().unwrap().get(id).map(|l| l.notify.subscribe());
         ensure!(self.ops.status(id)?.is_some(), "unknown op {id}");
+        // Here, not before the follow is spawned: the op exists, so its owner is the one it streams.
+        // An unreadable meta goes on, as the pre-check let it (the ledger's ruling).
+        if let Ok(meta) = self.ops.meta(id) {
+            ensure!(op_access(meta.owner.as_deref(), client, paired), "{} op {id} belongs to another laptop", proto::FORBIDDEN);
+        }
         let _ = self.ops.touch(id, crate::db::now());
         let mut reader = self.ops.reader(id)?;
         loop {
@@ -2155,6 +2181,27 @@ mod tests {
         assert_eq!(a.follow_to_end("k1").await.1, Err("cancelled".into()), "its owner still can");
     }
 
+    /// The owner check runs on the op `follow` streams, once it exists: an op created after
+    /// the follow was asked for can't slip past it (review M4).
+    #[tokio::test]
+    async fn follow_checks_the_owner_of_the_op_it_streams() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let mut a = Client::via(&connector_socket_path(tmp.path()), &key(1)).await;
+        a.send(&start("k1", "agent_job", serde_json::to_value(fake_job(&["x"; 5], 50)).unwrap())).await;
+        a.recv().await;
+        for (who, client, paired) in [("another key", key(2), true), ("an ssh session", "laptop-a:/a".to_string(), false)] {
+            let (tx, mut rx) = mpsc::channel(OUT_CAP);
+            d.daemon.clone().follow("k1".into(), 0, tx, &client, paired).await;
+            let got = rx.recv().await;
+            assert!(matches!(&got, Some(Msg::Result { id, ok: None, err: Some(e) }) if id == "k1" && e.starts_with("forbidden:")), "{who}: {got:?}");
+            assert_eq!(rx.recv().await, None, "{who}: nothing streamed");
+        }
+        let (tx, mut rx) = mpsc::channel(OUT_CAP);
+        d.daemon.clone().follow("k1".into(), 0, tx, &key(1), true).await;
+        assert!(matches!(rx.recv().await, Some(Msg::Event { .. })), "its owner follows it");
+    }
+
     #[tokio::test]
     async fn ssh_sessions_keep_todays_rules_between_each_other() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2230,6 +2277,23 @@ mod tests {
         assert_eq!(c.recv().await, Some(Msg::Pong(3)));
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(socket_path(tmp.path())).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    /// SSH-only workers are unchanged by v3: a connector.sock that can't bind costs paired use only.
+    #[tokio::test]
+    async fn a_connector_sock_that_cannot_bind_leaves_daemon_sock_serving() {
+        let tmp = tempfile::tempdir().unwrap();
+        // daemon.sock just fits the 107 bytes of `sun_path`; connector.sock is 3 bytes longer.
+        let root_len = 107 - "/data/worker/daemon.sock".len();
+        let base = tmp.path().as_os_str().len();
+        assert!(base + 2 <= root_len, "the temp dir's path is too long for this test");
+        let root = tmp.path().join("r".repeat(root_len - base - 1));
+        assert_eq!(socket_path(&root).as_os_str().len(), 107);
+        let _d = up(&root).await;
+        let mut c = Client::hello(&socket_path(&root)).await;
+        c.send(&Msg::Ping(1)).await;
+        assert_eq!(c.recv().await, Some(Msg::Pong(1)));
+        assert!(!connector_socket_path(&root).exists(), "nothing half set up");
     }
 
     #[tokio::test]
@@ -3299,15 +3363,36 @@ exit 0
     #[tokio::test]
     async fn a_paired_upload_waits_for_the_latest_holder_and_an_ssh_one_does_not() {
         let slots = Slots::new(1);
-        let held = slots.acquire(false, Duration::from_secs(10)).await.unwrap();
+        let held = slots.acquire(false, Duration::from_secs(10)).await.ok().unwrap();
         let t = tokio::time::Instant::now();
-        assert!(slots.acquire(false, Duration::from_secs(1)).await.is_none(), "ssh: FILES_WAIT, then try again later");
+        assert_eq!(slots.acquire(false, Duration::from_secs(1)).await.err(), Some(FILES_WAIT), "ssh: FILES_WAIT, then try again later");
         assert!(t.elapsed() >= FILES_WAIT && t.elapsed() < FILES_WAIT + Duration::from_secs(1));
         let s = slots.clone();
-        let waiter = tokio::spawn(async move { s.acquire(true, Duration::from_secs(1)).await.is_some() });
+        let waiter = tokio::spawn(async move { s.acquire(true, Duration::from_secs(1)).await.is_ok() });
         tokio::time::sleep(FILES_WAIT + Duration::from_millis(500)).await; // past the ssh bound
         drop(held);
         assert!(waiter.await.unwrap(), "the paired upload got the slot after FILES_WAIT");
+    }
+
+    #[tokio::test]
+    async fn a_paired_wait_that_runs_out_says_how_long_it_was() {
+        let slots = Slots::new(1);
+        let _held = slots.acquire(false, FILES_WAIT + Duration::from_secs(2)).await.ok().unwrap();
+        let wait = slots.acquire(true, Duration::from_secs(1)).await.err().unwrap();
+        assert!(wait > FILES_WAIT && wait <= FILES_WAIT + Duration::from_secs(2), "until the holder's end: {wait:?}");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_slot_guard_removes_its_holder() {
+        let slots = Slots::new(2);
+        let a = slots.acquire(false, Duration::from_secs(10)).await.ok().unwrap();
+        let b = slots.acquire(true, Duration::from_secs(20)).await.ok().unwrap();
+        assert_eq!(slots.holders.lock().unwrap().len(), 2);
+        drop(a);
+        assert_eq!(slots.holders.lock().unwrap().len(), 1);
+        drop(b);
+        assert!(slots.holders.lock().unwrap().is_empty(), "no entry inflates a later paired wait");
+        assert_eq!(slots.sem.available_permits(), 2);
     }
 
     #[tokio::test]
