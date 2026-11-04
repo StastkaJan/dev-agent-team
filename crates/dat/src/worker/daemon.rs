@@ -690,7 +690,7 @@ impl Daemon {
             }
             _ => (None, None),
         };
-        let meta = Meta { op: op.clone(), created: crate::db::now(), job, proxy_key };
+        let meta = Meta { op: op.clone(), created: crate::db::now(), job, proxy_key, owner: None };
         match self.ops.create(&id, &meta) {
             Err(e) => return Msg::Started { id, status: format!("error: {e:#}"), seq: 0 },
             Ok(false) => return self.started(&id),
@@ -2309,7 +2309,7 @@ exit 0
     async fn a_second_daemon_leaves_the_op_store_alone() {
         let tmp = tempfile::tempdir().unwrap();
         let ops = OpStore::new(tmp.path()).unwrap();
-        ops.create("r1", &Meta { op: "gate".into(), created: crate::db::now(), job: None, proxy_key: None }).unwrap();
+        ops.create("r1", &Meta { op: "gate".into(), created: crate::db::now(), job: None, proxy_key: None, owner: None }).unwrap();
         let held = lock_root(tmp.path()).unwrap().expect("the first lock");
         assert!(lock_root(tmp.path()).unwrap().is_none(), "one daemon per root");
         // The lock is checked before any store opens: the running op stays the first daemon's.
@@ -2353,7 +2353,7 @@ exit 0
         std::fs::write(bin.join("ps_out"), ps.join("\n") + "\n").unwrap();
         std::fs::write(root.join("data/proxy/allow/pk1"), "x").unwrap();
         std::fs::write(root.join("data/proxy/allow/pk2"), "x").unwrap();
-        let lost = Meta { op: "agent_job".into(), created: 0, job: Some("job-1".into()), proxy_key: Some("pk1".into()) };
+        let lost = Meta { op: "agent_job".into(), created: 0, job: Some("job-1".into()), proxy_key: Some("pk1".into()), owner: None };
         remove_stale_with(&bin.join("docker").display().to_string(), &root, &[("a1".into(), lost)]);
         let log = std::fs::read_to_string(bin.join("docker.log")).unwrap();
         let removed: Vec<&str> = log.lines().filter_map(|l| l.strip_prefix("rm -f ")).collect();

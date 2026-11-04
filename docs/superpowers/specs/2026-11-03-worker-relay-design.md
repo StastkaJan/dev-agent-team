@@ -1391,7 +1391,7 @@ differ in fields would silently drop data. Each version is therefore allocated h
 | `VERSION` | State | Plan | Adds |
 |---|---|---|---|
 | 2 | implemented | today | blobs, `ChangedFiles`, detached `prepare_worktree` |
-| 3 | reserved | spec A R1 | the `via` principal, op `owner`, `forbidden:`, `updating:`, `admin` |
+| 3 | implemented | spec A R1 | the `via` principal, op `owner`, `forbidden:`, `updating:`, `admin` |
 | 4 | reserved | spec B B2b | `content_have`, `content_put`, `JobSpec.skills`, `content_missing:` (spec B §10.5) |
 
 - A plan that changes the wire takes the next free row in this table in the same change, and

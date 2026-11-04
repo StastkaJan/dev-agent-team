@@ -10,7 +10,14 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Protocol version; laptop and worker must match. 2: blobs (`blob_put`, `blob_get`, results
 /// over `BLOB_INLINE_MAX` as `{"$blob": …}`), `GitOp::ChangedFiles`, detached `prepare_worktree`.
-pub const VERSION: u32 = 2;
+/// 3: the connector's `via` principal, op owners, `forbidden:`, `updating:`, `admin` (relay spec §5.3).
+pub const VERSION: u32 = 3;
+/// A refusal that is an escalation, never a retry (spec §5.3).
+#[allow(dead_code)] // used by Tasks 2-4
+pub const FORBIDDEN: &str = "forbidden:";
+/// A `start` refused while the daemon drains for an update (spec §5.3): a wait.
+#[allow(dead_code)] // used by Tasks 2-4
+pub const UPDATING: &str = "updating:";
 /// Op arguments and results above this many bytes of JSON travel as blobs (spec §4).
 pub const BLOB_INLINE_MAX: usize = 1 << 20;
 /// Largest blob either way.
@@ -121,6 +128,32 @@ pub enum Msg {
     /// The answer to `status`: a `worker::status::Capacity` with the ask's `id`. When the
     /// worker refused or failed the ask, its `error` holds why (`status: …`).
     Capacity(Value),
+    /// First line of a paired session on connector.sock, written by the connector only.
+    Via { principal: String, controller: String },
+    /// A local admin request on connector.sock, without a preamble (spec §5.3).
+    Admin(Value),
+    /// Pushed on an admin session holding or waiting for a drain: live ops now.
+    Running(u64),
+    /// The drain flag of this admin session is set.
+    Drained(bool),
+}
+
+/// `key:` + SHA-256 hex of the full public key.
+#[allow(dead_code)] // used by Tasks 2-4
+pub fn key_principal(pubkey: &[u8]) -> String {
+    format!("key:{}", sha256_hex(pubkey))
+}
+
+/// Exactly `key:` + 64 lowercase hex digits.
+#[allow(dead_code)] // used by Tasks 2-4
+pub fn is_key_principal(s: &str) -> bool {
+    s.strip_prefix("key:").is_some_and(|h| h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// `updating: <to>, waiting for <n> job(s)`.
+#[allow(dead_code)] // used by Tasks 2-4
+pub fn updating_text(to: &str, n: usize) -> String {
+    format!("{UPDATING} {to}, waiting for {n} {}", if n == 1 { "job" } else { "jobs" })
 }
 
 impl Msg {
@@ -285,7 +318,7 @@ mod tests {
     enum Row { Implemented, Reserved }
     const REGISTRY: &[(u32, Row)] = &[
         (2, Row::Implemented), // blobs, ChangedFiles, detached prepare_worktree
-        (3, Row::Reserved),    // spec A R1: via principal, op owner, forbidden:, updating:, admin
+        (3, Row::Implemented), // spec A R1: via principal, op owner, forbidden:, updating:, admin
         (4, Row::Reserved),    // spec B B2b: content_have/put, JobSpec.skills, content_missing:
     ];
 
@@ -354,7 +387,47 @@ mod tests {
         let v = blob_result(&r);
         assert_eq!(as_blob_result(&v), Some(r));
         assert_eq!(as_blob_result(&json!({"$blob": 1, "other": 2})), None, "only the exact wrapper is a blob");
-        assert_eq!(VERSION, 2);
+    }
+
+    #[test]
+    fn v3_adds_the_preamble_admin_and_drain_messages() {
+        let p = format!("key:{}", "ab".repeat(32));
+        wire(&Msg::Via { principal: p.clone(), controller: "laptop".into() },
+            &format!(r#"{{"via":{{"principal":"{p}","controller":"laptop"}}}}"#));
+        wire(&Msg::Admin(json!({"cancel_principal": p})), &format!(r#"{{"admin":{{"cancel_principal":"{p}"}}}}"#));
+        wire(&Msg::Admin(json!({"drain": {"to": "0.1.0-alpha.7", "if_idle": true}})),
+            r#"{"admin":{"drain":{"to":"0.1.0-alpha.7","if_idle":true}}}"#);
+        wire(&Msg::Running(2), r#"{"running":2}"#);
+        wire(&Msg::Drained(true), r#"{"drained":true}"#);
+        assert_eq!(VERSION, 3);
+    }
+
+    #[test]
+    fn key_principals_are_exactly_key_and_64_lowercase_hex() {
+        let k = format!("key:{}", "a".repeat(64));
+        assert!(is_key_principal(&k));
+        for bad in [format!("key:{}", "A".repeat(64)), format!("key:{}", "a".repeat(63)), format!("key:{}", "a".repeat(65)),
+                    format!(" key:{}", "a".repeat(64)), "key:/home/alice/dat".to_string(), "key:".to_string()] {
+            assert!(!is_key_principal(&bad), "{bad}");
+        }
+        assert_eq!(key_principal(&[7u8; 32]), format!("key:{}", sha256_hex(&[7u8; 32])));
+        assert!(is_key_principal(&key_principal(&[7u8; 32])));
+    }
+
+    #[test]
+    fn principals_hash_the_whole_key_not_its_display_fingerprint() {
+        let mut other = [1u8; 32];
+        other[31] = 2;
+        assert_eq!(dat_remote::noise::fingerprint(&[1u8; 32]), dat_remote::noise::fingerprint(&other));
+        assert_ne!(key_principal(&[1u8; 32]), key_principal(&other));
+    }
+
+    #[test]
+    fn refusal_prefixes_are_stable() {
+        assert_eq!((FORBIDDEN, UPDATING), ("forbidden:", "updating:"));
+        assert_eq!(updating_text("0.1.0-alpha.7", 1), "updating: 0.1.0-alpha.7, waiting for 1 job");
+        assert_eq!(updating_text("0.1.0-alpha.7", 0), "updating: 0.1.0-alpha.7, waiting for 0 jobs");
+        assert_eq!(updating_text("0.1.0-alpha.7", 3), "updating: 0.1.0-alpha.7, waiting for 3 jobs");
     }
 
     #[test]
