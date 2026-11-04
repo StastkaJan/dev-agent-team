@@ -121,15 +121,81 @@ const TUNNEL_STALL: Duration = Duration::from_millis(if cfg!(test) { 1_000 } els
 /// How long `box_files` waits for each chunk, and for a free shipment slot, before it fails.
 const FILES_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
 /// A shipment's whole transfer, from its first chunk, and its wait for the key's turn: 8 MiB
-/// takes seconds on a LAN, so a laptop that trickles can't hold its buffer for long.
+/// takes seconds on a LAN, so a laptop that trickles can't hold its buffer for long. On a
+/// `key:` session the transfer deadline scales with size (`deadline_for`); the turn wait doesn't.
 const FILES_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 120 });
 /// `box_files` shipments buffered at once on this worker, all laptops together: each holds at
 /// most `files::MAX_TOTAL_BYTES` (8 MiB), so 32 MiB in all.
 const FILES_AT_ONCE: usize = 4;
-/// A `blob_put` upload's whole transfer: up to 256 MiB, streamed to disk.
+/// A `blob_put` upload's whole transfer: up to 256 MiB, streamed to disk. Scaled with size on
+/// a `key:` session (`deadline_for`).
 const BLOB_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 600 });
 /// `blob_put` uploads at once on this worker, all laptops together.
 const BLOBS_AT_ONCE: usize = 4;
+/// Half the supported 1 Mbit/s floor (spec §6.2); 256 KiB/s in tests.
+const SCALE_RATE: u64 = if cfg!(test) { 256 << 10 } else { 64 << 10 };
+/// Local finishing or staging after a receive, at most (spec §6.2's margin).
+const FINISH_MARGIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+
+/// `max(base, base64 bytes of raw / rate)`.
+fn scaled_by(base: Duration, raw_bytes: u64, rate: u64) -> Duration {
+    base.max(Duration::from_secs((raw_bytes.div_ceil(3) * 4).div_ceil(rate)))
+}
+
+/// `scaled_by(base, raw, SCALE_RATE)` on a `key:` session; `base` on an SSH one.
+fn deadline_for(me: &Session, base: Duration, raw_bytes: u64) -> Duration {
+    if me.paired { scaled_by(base, raw_bytes, SCALE_RATE) } else { base }
+}
+
+/// How long a slot can be held: the first-chunk wait, the receive, a `box_files` turn wait, the finish.
+fn slot_lifetime(receive: Duration, turn: bool) -> Duration {
+    FILES_WAIT + receive + if turn { FILES_DEADLINE } else { Duration::ZERO } + FINISH_MARGIN
+}
+
+/// A counted set of transfer slots that remembers when each holder is done at the latest, so a
+/// `key:` session can wait for a slow holder instead of giving up after `FILES_WAIT`.
+pub(crate) struct Slots {
+    sem: Arc<Semaphore>,
+    /// Holder id -> when its slot is free at the latest.
+    holders: Mutex<HashMap<u64, tokio::time::Instant>>,
+    next: AtomicU64,
+}
+
+/// A held slot: frees the permit and its holder entry when dropped.
+pub(crate) struct SlotGuard {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    slots: Arc<Slots>,
+    id: u64,
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        self.slots.holders.lock().unwrap().remove(&self.id);
+    }
+}
+
+impl Slots {
+    pub(crate) fn new(n: usize) -> Arc<Slots> {
+        Arc::new(Slots { sem: Arc::new(Semaphore::new(n)), holders: Mutex::new(HashMap::new()), next: AtomicU64::new(0) })
+    }
+
+    /// SSH (`scaled` false): waits `FILES_WAIT`. Paired: waits until the latest holder's end,
+    /// at least `FILES_WAIT`, computed once when the wait starts. `lifetime` is how long the
+    /// new holder may keep the slot.
+    pub(crate) async fn acquire(self: &Arc<Self>, scaled: bool, lifetime: Duration) -> Option<SlotGuard> {
+        let now = tokio::time::Instant::now();
+        let wait = if scaled {
+            let latest = self.holders.lock().unwrap().values().max().copied();
+            latest.map_or(FILES_WAIT, |t| t.saturating_duration_since(now).max(FILES_WAIT))
+        } else {
+            FILES_WAIT
+        };
+        let permit = tokio::time::timeout(wait, self.sem.clone().acquire_owned()).await.ok()?.ok()?;
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.holders.lock().unwrap().insert(id, tokio::time::Instant::now() + lifetime);
+        Some(SlotGuard { _permit: permit, slots: self.clone(), id })
+    }
+}
 /// `status` answers prepared at once on this worker, all laptops together.
 const STATUS_AT_ONCE: usize = 2;
 /// Staged files of a key with no box, untouched this long, go at the next reap.
@@ -210,10 +276,10 @@ pub struct Daemon {
     jobs_lock: Mutex<()>,
     /// `FILES_AT_ONCE` permits: one per `box_files` shipment, from asking for its bytes until
     /// they are staged (or dropped).
-    files_slots: Arc<Semaphore>,
+    files_slots: Arc<Slots>,
     /// `BLOBS_AT_ONCE` permits: one per `blob_put` upload. Blobs stream to disk, so they don't
     /// take the in-RAM `files_slots`.
-    blob_slots: Arc<Semaphore>,
+    blob_slots: Arc<Slots>,
     /// Status answers being prepared at once: each runs a few bounded docker calls.
     status_slots: Arc<Semaphore>,
     /// Status answers spawned and not yet queued, every session's.
@@ -307,8 +373,8 @@ async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, pipe_exe: PathB
         drain: Mutex::new(DrainState::default()), running: watch::channel(0).0,
         worktrees, owners_lock: tokio::sync::Mutex::new(()), turns: Mutex::new(HashMap::new()),
         jobs_lock: Mutex::new(()), host_docker,
-        files_slots: Arc::new(Semaphore::new(FILES_AT_ONCE)),
-        blob_slots: Arc::new(Semaphore::new(BLOBS_AT_ONCE)),
+        files_slots: Slots::new(FILES_AT_ONCE),
+        blob_slots: Slots::new(BLOBS_AT_ONCE),
         status_slots: Arc::new(Semaphore::new(STATUS_AT_ONCE)), status_pending: AtomicUsize::new(0),
     });
     let accept = vec![
@@ -1409,10 +1475,11 @@ impl Daemon {
                 let r: proto::BlobRef = args(&op, a)?;
                 r.check()?;
                 ensure!(super::ops::valid_id(&id), "invalid tunnel id {id:?}");
-                let _slot = tokio::time::timeout(FILES_WAIT, self.blob_slots.clone().acquire_owned()).await
-                    .map_err(|_| anyhow!("blob: {BLOBS_AT_ONCE} uploads at once already on this worker; try again later"))??;
+                let deadline = deadline_for(&owner, BLOB_DEADLINE, r.size);
+                let _slot = self.blob_slots.acquire(owner.paired, slot_lifetime(deadline, false)).await
+                    .ok_or_else(|| anyhow!("blob: {BLOBS_AT_ONCE} uploads at once already on this worker; try again later"))?;
                 let mut inc = super::blobs::Incoming::create(&self.root, &r, &owner.client)?;
-                self.receive_chunks(&id, &owner, r.size, json!({"blob": "send"}), "blob", BLOB_DEADLINE, &mut |b| inc.write(b)).await?;
+                self.receive_chunks(&id, &owner, r.size, json!({"blob": "send"}), "blob", deadline, &mut |b| inc.write(b)).await?;
                 tokio::task::spawn_blocking(move || inc.finish()).await??;
                 json!({"blob": r.id})
             }
@@ -1709,10 +1776,11 @@ impl Daemon {
         self.claim(&a.key, &owner.client).await?;
         let total: u64 = a.files.iter().map(|f| f.size).sum();
         // A worker buffers at most `FILES_AT_ONCE` shipments; the slot is held until they are staged.
-        let slot = tokio::time::timeout(FILES_WAIT, self.files_slots.clone().acquire_owned()).await
-            .map_err(|_| anyhow!("box files: {FILES_AT_ONCE} shipments at once already on this worker for {} s; try again later", FILES_WAIT.as_secs()))??;
+        let deadline = deadline_for(&owner, FILES_DEADLINE, total);
+        let slot = self.files_slots.acquire(owner.paired, slot_lifetime(deadline, true)).await
+            .ok_or_else(|| anyhow!("box files: {FILES_AT_ONCE} shipments at once already on this worker for {} s; try again later", FILES_WAIT.as_secs()))?;
         let mut data = Vec::new();
-        self.receive_chunks(id, &owner, total, json!({"files": "send"}), "box files", FILES_DEADLINE, &mut |b| {
+        self.receive_chunks(id, &owner, total, json!({"files": "send"}), "box files", deadline, &mut |b| {
             data.extend_from_slice(b);
             Ok(())
         }).await?;
@@ -3052,7 +3120,7 @@ exit 0
         assert!(e.contains("stayed busy"), "{e}");
         drop(turn);
         assert_eq!(std::fs::read(tmp.path().join("data/worker/files/K-1/0")).unwrap(), b"A=1");
-        assert_eq!(d.daemon.files_slots.available_permits(), FILES_AT_ONCE, "every slot is back");
+        assert_eq!(d.daemon.files_slots.sem.available_permits(), FILES_AT_ONCE, "every slot is back");
     }
 
     #[tokio::test]
@@ -3079,7 +3147,7 @@ exit 0
         let d = up(tmp.path()).await;
         let mut c = Client::hello(&socket_path(tmp.path())).await;
         // Four shipments in flight (any laptops'): a fifth waits for a slot, without asking for bytes.
-        let busy = d.daemon.files_slots.clone().acquire_many_owned(FILES_AT_ONCE as u32).await.unwrap();
+        let busy = d.daemon.files_slots.sem.clone().acquire_many_owned(FILES_AT_ONCE as u32).await.unwrap();
         c.send(&start("s1", "box_files", json!({"key": "K-1", "files": [{"rel": ".env", "size": 3, "mode": 420}]}))).await;
         c.send(&Msg::Follow { id: "s1".into(), from_seq: 0 }).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -3096,7 +3164,7 @@ exit 0
         c.send(&Msg::chunk_eof("s1", 1)).await;
         assert!(c.follow_to_end("s1").await.1.is_ok());
         // And one that never gets a slot fails after `FILES_WAIT`, saying why.
-        let busy = d.daemon.files_slots.clone().acquire_many_owned(FILES_AT_ONCE as u32).await.unwrap();
+        let busy = d.daemon.files_slots.sem.clone().acquire_many_owned(FILES_AT_ONCE as u32).await.unwrap();
         let t = std::time::Instant::now();
         let e = c.run("s2", "box_files", json!({"key": "K-1", "files": [{"rel": ".env", "size": 3, "mode": 420}]})).await.unwrap_err();
         assert!(e.contains("4 shipments at once"), "{e}");
@@ -3110,7 +3178,7 @@ exit 0
             files_asked_for(&mut c, &id, "files").await;
             ids.push(id);
         }
-        assert_eq!(d.daemon.files_slots.available_permits(), 0);
+        assert_eq!(d.daemon.files_slots.sem.available_permits(), 0);
         c.send(&start("p9", "box_files", json!({"key": "K-1", "files": [{"rel": ".env", "size": 3, "mode": 420}]}))).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(d.daemon.ops.next_seq("p9").unwrap(), 0, "the fifth waits");
@@ -3124,7 +3192,58 @@ exit 0
         c.send(&Msg::chunk("p9", 0, b"A=1")).await;
         c.send(&Msg::chunk_eof("p9", 1)).await;
         assert!(c.follow_to_end("p9").await.1.is_ok());
-        assert_eq!(d.daemon.files_slots.available_permits(), FILES_AT_ONCE);
+        assert_eq!(d.daemon.files_slots.sem.available_permits(), FILES_AT_ONCE);
+    }
+
+    #[test]
+    fn transfer_deadlines_scale_with_size_on_paired_sessions() {
+        let rate = 64 << 10;
+        let (blob, files) = (Duration::from_secs(600), Duration::from_secs(120));
+        assert_eq!(scaled_by(blob, 1 << 20, rate), blob, "a 1 MiB blob keeps the LAN deadline");
+        assert_eq!(scaled_by(blob, 256 << 20, rate).as_secs(), 5462, "a 256 MiB blob gets about 91 minutes");
+        assert_eq!(scaled_by(files, 8 << 20, rate).as_secs(), 171, "an 8 MiB files: shipment");
+        assert_eq!(slot_lifetime(blob, false), FILES_WAIT + blob + FINISH_MARGIN);
+        assert_eq!(slot_lifetime(files, true), FILES_WAIT + files + FILES_DEADLINE + FINISH_MARGIN);
+    }
+
+    #[tokio::test]
+    async fn a_paired_upload_waits_for_the_latest_holder_and_an_ssh_one_does_not() {
+        let slots = Slots::new(1);
+        let held = slots.acquire(false, Duration::from_secs(10)).await.unwrap();
+        let t = tokio::time::Instant::now();
+        assert!(slots.acquire(false, Duration::from_secs(1)).await.is_none(), "ssh: FILES_WAIT, then try again later");
+        assert!(t.elapsed() >= FILES_WAIT && t.elapsed() < FILES_WAIT + Duration::from_secs(1));
+        let s = slots.clone();
+        let waiter = tokio::spawn(async move { s.acquire(true, Duration::from_secs(1)).await.is_some() });
+        tokio::time::sleep(FILES_WAIT + Duration::from_millis(500)).await; // past the ssh bound
+        drop(held);
+        assert!(waiter.await.unwrap(), "the paired upload got the slot after FILES_WAIT");
+    }
+
+    #[tokio::test]
+    async fn a_slow_paired_upload_outlives_the_lan_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let data: Vec<u8> = (0..(2u32 << 20)).map(|i| (i % 251) as u8).collect(); // 2 MiB: 10.7 s at 256 KiB/s
+        let send_slowly = |mut c: Client, id: &'static str, blob: &'static str| {
+            let data = data.clone();
+            async move {
+                let r = crate::worker::proto::BlobRef::of(blob, &data);
+                c.send(&start(id, "blob_put", serde_json::to_value(&r).unwrap())).await;
+                files_asked_for(&mut c, id, "blob").await;
+                for (seq, piece) in data.chunks(256 << 10).enumerate() {
+                    c.send(&Msg::chunk(id, seq as u64, piece)).await;
+                    tokio::time::sleep(Duration::from_millis(800)).await; // 6.4 s in all, past BLOB_DEADLINE (5 s)
+                }
+                c.send(&Msg::chunk_eof(id, 8)).await;
+                c.follow_to_end(id).await.1
+            }
+        };
+        let paired = Client::via(&connector_socket_path(tmp.path()), &key(1)).await;
+        let ssh = Client::hello(&socket_path(tmp.path())).await;
+        let (p, s) = tokio::join!(send_slowly(paired, "up1", "blob-p"), send_slowly(ssh, "up2", "blob-s"));
+        assert!(p.is_ok(), "{p:?}");
+        assert!(s.unwrap_err().contains("within 5 s"), "an SSH session keeps today's deadline");
     }
 
     #[tokio::test]
@@ -3151,7 +3270,7 @@ exit 0
         let e = c.follow_to_end("t1").await.1.unwrap_err();
         assert!(e.contains("arrived within 2 s"), "{e}");
         assert!(!tmp.path().join("data/worker/files/K-1").exists());
-        assert_eq!(d.daemon.files_slots.available_permits(), FILES_AT_ONCE, "its slot is back");
+        assert_eq!(d.daemon.files_slots.sem.available_permits(), FILES_AT_ONCE, "its slot is back");
     }
 
     #[tokio::test]
@@ -3189,7 +3308,7 @@ exit 0
         c.send(&Msg::chunk_eof("d2", 2)).await;
         assert_eq!(c.follow_to_end("d2").await.1.unwrap(), json!({"files": 1, "bytes": 6}));
         assert_eq!(std::fs::read(tmp.path().join("data/worker/files/K-1/0")).unwrap(), b"A=1B=2");
-        assert_eq!(d.daemon.files_slots.available_permits(), FILES_AT_ONCE);
+        assert_eq!(d.daemon.files_slots.sem.available_permits(), FILES_AT_ONCE);
     }
 
     #[tokio::test]
