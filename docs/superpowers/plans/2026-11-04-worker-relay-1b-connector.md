@@ -52,6 +52,7 @@
 | 13 | `relay.json` has an optional `token`, sent as `Authorization: Bearer <token>` when present. The commands that write it (`relay init --token-file`, `relay token`) are R3's. | R3 then needs no connector change; a self-hosted relay ignores the header. |
 | 14 | Confirmation is a `y`/`N` line on the CLI's stdin; with `--json` the CLI prints JSON lines and reads `y`/`n` lines. | The spec says "asks `y/N`"; the JSON mode keeps a later app panel (§14 follow-up) possible. |
 | 15 | `crates/remote` gains `ws::accept_path(stream, path)` (server upgrade with a 426 for other paths). | `dat` has no direct tokio-tungstenite dependency, and the phone server's `check_path` (`server/mod.rs:683-692`) is private. |
+| 16 | Spec §8's "room taken over → `dat doctor` flags" is reported on the worker instead: the connector's log line ("another connector took this room over") and `dat worker connector relay show`'s last relay event. | `dat doctor` runs on the laptop, and only the room owner ever receives the relay's 4409; the laptop just sees an intermittently offline worker. |
 
 ## Left to later plans
 
@@ -99,6 +100,23 @@
   impl<L: Link> Secure<L> {
       /// Refuse JSON messages over `cap` bytes from now on (the worker layer's 64 KiB).
       pub fn cap_json(&mut self, cap: usize);
+  }
+  impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Secure<WsLink<S>> {
+      /// Two halves that never wait on each other: the Noise state sits behind a mutex held
+      /// only while one message is encrypted or decrypted (each direction has its own nonce
+      /// inside `TransportState`), and the WebSocket is split into its sink and stream.
+      pub fn split(self) -> (SecureTx<S>, SecureRx<S>);
+  }
+  impl<S> SecureTx<S> {
+      /// Not cancel-safe, as `Secure::send`.
+      pub async fn send(&mut self, f: &Frame) -> Result<()>;
+      /// A 4401 close with `reason`.
+      pub async fn refuse(&mut self, reason: &str);
+  }
+  impl<S> SecureRx<S> {
+      /// Cancel-safe between parts, as `Secure::recv`.
+      pub async fn recv(&mut self) -> Result<Option<Frame>>;
+      pub fn last_decrypted(&self) -> std::time::Instant;
   }
   /// The peer isn't the key this side pinned: msg2 didn't decrypt, or a pairing's key differs.
   #[derive(Debug)]
@@ -269,6 +287,7 @@ Expected: compile errors naming `with_json_cap`, `cap_json`, `KeyMismatch`, `rel
 - [ ] **Step 3: Implement.**
   - **`Reassembler`** gains a `cap: usize` field; `Default` sets `MAX_JSON`; `with_json_cap(cap)` sets `cap.min(MAX_JSON)`; `push` compares against `self.cap`. Write `Default` by hand.
   - **`Secure::cap_json(cap)`:** `self.re = Reassembler::with_json_cap(cap)`. Doc: call it before the first `recv`.
+  - **`Secure::split`** (round-2 N3): `WsLink` gains `split(self) -> (WsSink<S>, WsStream<S>)` over `futures_util::StreamExt::split` of its `WebSocketStream`; `WsStream::recv` keeps `WsLink::recv`'s rules (binary only, 4401 → `Refused`, `heard`), `WsSink::send`/`refuse` keep `WsLink::send`/`refuse`'s. `SecureTx { noise: Arc<Mutex<snow::TransportState>>, sink }` encrypts each part under the lock, then sends with the lock released; `SecureRx { noise, stream, re, heard }` decrypts under the lock after `stream.recv()` returned. Tungstenite answers WS pings while the stream half is read, through the shared `BiLock`. A test in `noise.rs`: over a loopback WS, one task sends 32 MiB through `SecureTx` while the peer reads nothing until it has itself sent 32 MiB the other way; both complete within 10 s, which a single `Secure` can't do.
   - **`KeyMismatch`:** `Display` writes its text; `impl std::error::Error`.
   - **`connect_ik_at`:** `read_hs(&mut hs, &m2).map_err(|_| anyhow::Error::new(KeyMismatch("the host's reply didn't decrypt under its pinned key")))?`. **`connect_pair_keys`:** replace `bail!("host key differs from the pairing code")` with `return Err(KeyMismatch("host key differs from the pairing code").into())`.
   - **`accept`, `MODE_DEVICE`:** wrap `read_hs(&mut hs, m1)`: on `Err` and `purpose == Purpose::Worker`, `link.refuse("key mismatch").await` before returning the error. **`MODE_PAIR`:** when `psk()` is `None` and `purpose == Purpose::Worker`, `link.refuse("no pairing open").await` before the error. Extend `a_worker_says_key_mismatch_…` with a pairing attempt against `|| None` that records `"no pairing open"` for the worker purpose and nothing for the phone.
@@ -586,11 +605,13 @@ Commit `feat(worker): connector files, worker pairing codes and the replay windo
   /// Laptop: send `hello`, wait for `welcome` (or `Refusal`) within `HELLO_LIMIT`.
   pub async fn client_hello<L: Link>(s: &mut Secure<L>, hello: &Hello) -> Result<Welcome>;
   /// Why a worker pump ended.
-  pub enum Ended<L: Link> { Closed, Revoked, Unpair(Secure<L>) }
+  pub enum Ended<S> { Closed, Revoked, Unpair(SecureTx<S>) }
   /// Worker: Noise ⇄ connector.sock until either side ends, `revoked` fires, or the laptop sends `unpair`.
-  pub async fn worker_pump<L: Link>(s: Secure<L>, sock: tokio::net::UnixStream, revoked: impl Future<Output = ()>) -> Ended<L>;
+  /// Two independent directions (round-2 N3): neither a full queue toward the daemon nor a
+  /// blocked send toward the laptop ever stops the other direction.
+  pub async fn worker_pump<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(s: Secure<WsLink<S>>, sock: tokio::net::UnixStream, revoked: impl Future<Output = ()> + Send) -> Ended<S>;
   /// Laptop: Noise ⇄ the far half of a duplex; `heard` holds the ms (unix) of the last decrypted message.
-  pub async fn client_pump<L: Link>(s: Secure<L>, near: tokio::io::DuplexStream, heard: Arc<AtomicU64>);
+  pub async fn client_pump<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(s: Secure<WsLink<S>>, near: tokio::io::DuplexStream, heard: Arc<AtomicU64>);
   ```
 
 - Consumes: `noise::{Secure, Link}`, `wire::Frame`, `Secure::cap_json` (Task 1).
@@ -598,9 +619,11 @@ Commit `feat(worker): connector files, worker pairing codes and the replay windo
 - [ ] **Step 1: Write the failing tests** in `link.rs`. A helper gives two connected `Secure`s over real loopback WebSockets:
 
   ```rust
-  /// (laptop end, worker end) of one worker-purpose IK channel over a loopback WebSocket.
-  /// `dat` doesn't depend on tokio-tungstenite, so the link types stay `impl Link`.
-  async fn secure_pair() -> (Secure<impl Link + 'static>, Secure<impl Link + 'static>) {
+  /// (laptop end, worker end) of one worker-purpose IK channel over a loopback WebSocket. The
+  /// pumps take `Secure<WsLink<S>>`; `dat` doesn't depend on tokio-tungstenite, so the
+  /// stream types stay `impl`.
+  async fn secure_pair() -> (Secure<WsLink<impl AsyncRead + AsyncWrite + Unpin + Send + 'static>>,
+                             Secure<WsLink<impl AsyncRead + AsyncWrite + Unpin + Send + 'static>>) {
       let (worker, laptop) = (Keypair::generate(), Keypair::generate());
       let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
       let addr = l.local_addr().unwrap().to_string();
@@ -718,12 +741,13 @@ Commit `feat(worker): connector files, worker pairing codes and the replay windo
       let cp = tokio::spawn(client_pump(laptop, far, Arc::new(AtomicU64::new(0))));
       let (mut nr, mut nw) = tokio::io::split(near);
       let (_dr, mut dw) = sock_daemon.into_split(); // the "daemon" never reads up
-      let up = tokio::spawn(async move { let _ = nw.write_all(&vec![1u8; QUEUE_MAX + (4 << 20)]).await; nw });
+      // Far more than the queue plus every socket and duplex buffer on the way can hold.
+      let up = tokio::spawn(async move { let _ = nw.write_all(&vec![1u8; QUEUE_MAX + (64 << 20)]).await; nw });
       let down: Vec<u8> = (0..(2u32 << 20)).map(|i| (i % 251) as u8).collect();
       let d2 = down.clone();
       let writer = tokio::spawn(async move { dw.write_all(&d2).await.unwrap(); dw });
       let mut got = vec![0u8; down.len()];
-      tokio::time::timeout(T, nr.read_exact(&mut got)).await.expect("down bytes arrive while the up queue is full").unwrap();
+      tokio::time::timeout(Duration::from_secs(10), nr.read_exact(&mut got)).await.expect("down bytes arrive while the up queue is full").unwrap();
       assert_eq!(got, down);
       for h in [wp.abort_handle(), cp.abort_handle(), up.abort_handle(), writer.abort_handle()] { h.abort() }
   }
@@ -739,46 +763,12 @@ Expected: compile errors (the module is empty).
   - **`send_ctl`/`recv_ctl`.** `send_ctl` sends `Frame::Json(serde_json::to_value(m))`. `recv_ctl` loops on `s.recv()`: `Json(v)` → `serde_json::from_value::<Ctl>(v)` (an unknown message is an error: "worker link: unexpected message"); `Stream`/`Term` → error; `None` → `Ok(None)`.
   - **`client_hello`.** `send_ctl(Hello)`, then `timeout(HELLO_LIMIT, recv_ctl)`: `Welcome(w)` → `Ok(w)`; `Refuse(r)` → `Err(Refusal(r).into())`; anything else or EOF → "the worker closed the connection during the connector hello". `Refusal` implements `Display` (`worker refused: <kind>: <detail>`) and `Error`.
   - **`ByteQueue`.** A `tokio::sync::Semaphore` with `max` permits counting bytes, plus an `mpsc::UnboundedSender<(Vec<u8>, OwnedSemaphorePermit)>`. `reserve(len)` acquires `len` permits (`acquire_many_owned(len as u32)`; cancel-safe, so it can be a `select!` arm), `send_reserved(bytes, permit)` queues them, and `push(bytes)` is the two in a row. `pop` returns the bytes and drops the permit. A chunk larger than `max` is a bug: parts are at most `MAX_STREAM`.
-  - **`worker_pump(s, sock, revoked)`.** Call `s.cap_json(JSON_CAP)` first. Split `sock`. A writer task pops the `ByteQueue` into the socket's write half, and on the laptop's `eof` (the queue closed) calls `shutdown()`. The pump task:
-
-    ```rust
-    tokio::pin!(revoked);
-    let mut buf = vec![0u8; dat_remote::wire::MAX_STREAM];
-    let (mut up_open, mut down_open) = (true, true);
-    // Bytes from the laptop that wait for room in the 8 MiB queue. While they wait, the relay
-    // leg isn't read (the backpressure of spec §6.2), but the daemon leg still is: a daemon
-    // whose reader blocks on its own full OUT_CAP queue must be able to drain it (review I4).
-    let mut pending: Option<Vec<u8>> = None;
-    let mut silence = tokio::time::interval(PING_EVERY);
-    loop {
-        tokio::select! {
-            _ = &mut revoked => { s.link_mut().refuse("unknown controller").await; return Ended::Revoked }
-            // A laptop that vanished on a direct path: nothing decrypted for 3 pings (review M5).
-            _ = silence.tick() => if s.last_decrypted().elapsed() > 3 * PING_EVERY { return Ended::Closed },
-            permit = queue.reserve(pending.as_ref().map_or(0, Vec::len)), if pending.is_some() => {
-                queue.send_reserved(pending.take().expect("pending"), permit);
-            }
-            f = s.recv(), if pending.is_none() => match f {   // cancel-safe between parts
-                Ok(Some(Frame::Stream(b))) if up_open => pending = Some(b),
-                Ok(Some(Frame::Json(v))) => match serde_json::from_value::<Ctl>(v) {
-                    Ok(Ctl::Ping(n)) => { if s.send(&json_of(&Ctl::Pong(n))).await.is_err() { return Ended::Closed } }
-                    Ok(Ctl::Eof(true)) => { up_open = false; queue.close() }
-                    Ok(Ctl::Unpair {}) => return Ended::Unpair(s),
-                    _ => return Ended::Closed,                  // any other message, mid-stream
-                },
-                _ => return Ended::Closed,                      // Term, Stream after eof, errors, EOF
-            },
-            n = rd.read(&mut buf), if down_open => match n {
-                Ok(0) | Err(_) => { down_open = false; if s.send(&json_of(&Ctl::Eof(true))).await.is_err() { return Ended::Closed } }
-                Ok(n) => if s.send(&Frame::Stream(buf[..n].to_vec())).await.is_err() { return Ended::Closed },
-            },
-        }
-        if !up_open && !down_open { return Ended::Closed }
-    }
-    ```
-
-    `Secure::send` is not cancel-safe, so it is only ever awaited inside an arm's body, never as a `select!` future. Abort the writer task when the pump returns.
-  - **`client_pump(s, near, heard)`.** The mirror image over a `DuplexStream` (`tokio::io::split`), with the same `pending` rule: a stream part waiting to be written into a full duplex stops reading the link, never the duplex's read side (`write` toward the duplex is done in a `select!` arm on `near_w.write(&pending[off..])`, which is cancel-safe, beside the duplex read). Plus an `interval(PING_EVERY)` arm that sends `Ping(n)`. After every `recv`, store `s.last_decrypted()` as unix ms in `heard`: compute it as `now_ms − last_decrypted.elapsed()`. A `Pong` is ignored beyond that. The laptop's own write half closing sends `Eof(true)`; a received `Eof(true)` shuts the duplex's write half. It never receives `Unpair`; any message but `Pong` and `Eof` ends it.
+  - **`worker_pump(s, sock, revoked)`.** `s.cap_json(JSON_CAP)`, then `let (mut tx, mut rx) = s.split();` and split `sock`. Three tasks in a `JoinSet`, plus a small `mpsc` of control replies (`Pong(n)`, `Eof`) from the up task to the down task:
+    - **up** (laptop → daemon): `rx.recv()` in a loop. `Stream(b)` → `queue.push(b).await` (waiting here stops reading the relay leg only: spec §6.2's backpressure). `Ping(n)` → send `Pong(n)` to the down task's channel. `Eof(true)` → `queue.close()`. `Unpair {}` → end with `Unpair`. Anything else, or an error or EOF → end with `Closed`. It also updates a shared `AtomicU64` with `rx.last_decrypted()` after each message.
+    - **writer**: pops the `ByteQueue` into the socket's write half; `shutdown()` when the queue is closed and empty.
+    - **down** (daemon → laptop): `select!` over the socket read (cancel-safe) and the reply channel; each result is sent with `tx.send(...)` in the arm's body. Socket EOF → `Eof(true)`. This task is the only one that awaits `tx.send`, so a blocked send stops only the down direction, and the up task keeps reading the link (round-2 N3).
+    - **The pump itself** `select!`s over `revoked` (→ `tx`'s owner sends `refuse("unknown controller")`; return `Revoked`), a silence check every `PING_EVERY` (close when nothing was decrypted for `WORKER_SILENCE`, but **not** while the up task waits in `queue.push`: that is our own backpressure, not the laptop's silence; round-2 N7), and the tasks' ends. `WORKER_SILENCE` is 90 s, 2 s under `cfg(test)`. The down task hands `tx` back when it ends, so `Unpair` returns it and `Revoked` can use it; abort the others when one ends with `Closed`.
+  - **`client_pump(s, near, heard)`.** The mirror image over a `DuplexStream` (`tokio::io::split`): an up task (duplex read → `tx.send(Stream)`, plus `Ping(n)` every `PING_EVERY` from a `select!` arm) and a down task (`rx.recv()` → `write_all` into the duplex; `Eof(true)` → shut its write half; `Pong` ignored). The down task stores `rx.last_decrypted()` as unix ms in `heard` (`now_ms − last_decrypted.elapsed()`) after each message. A blocked duplex write stops reading the link, never the up direction.
   - **`release()`:** `option_env!("DAT_RELEASE").map(String::from)`.
 - [ ] **Step 4: Run the tests**
 
@@ -972,7 +962,8 @@ Commit `feat(worker): the connector layer: hello, control messages and byte pump
       let key: [u8; 32] = w.key.public.clone().try_into().unwrap();
       let e = link::open_client(&eps, &key, &laptop, &Hello { proto: proto::VERSION, ..Default::default() }).await.err().unwrap();
       assert!(!e.chain().any(|c| c.is::<dat_remote::ws::Refused>() || c.is::<dat_remote::noise::KeyMismatch>()), "{e:#}");
-      assert!(e.chain().any(|c| c.downcast_ref::<link::DirectFailed>().is_some_and(|d| d.0)), "the direct failure is reported");
+      // A context layer is found by downcasting the error itself, not its `chain()` items.
+      assert!(e.downcast_ref::<link::DirectFailed>().is_some_and(|d| d.0), "the direct failure is reported");
   }
   ```
 
@@ -1084,7 +1075,7 @@ Commit `feat(worker): the connector: admission, relay room, direct listeners and
   #[derive(Debug)] pub struct PairRefused(pub String);
   ```
 
-- The `paired` reply: `{"worker": <hostname>, "root": <worker root>, "release": <link::release()>, "proto": 3}` (spec §5.2 step 5).
+- The `paired` reply: `{"worker": <hostname>, "root": <worker root>, "release": <link::release()>, "proto": 3}` (spec §5.2 step 5). `root` is `std::fs::canonicalize(root)`, absolute; a root that can't be canonicalized refuses the commit (`Refused { why: "the worker's root can't be resolved" }`), so a laptop never saves a reply its own check refuses, and a lost-reply retry replays a good one (round-2 cd N4).
 - Consumes: Tasks 1-4, `remote_cli::{qr_text, pair_json}` for printing (they are `pub` in `crates/dat/src/remote_cli.rs:230-293`).
 
 - [ ] **Step 1: Write the failing tests** in `connector/mod.rs` tests. A helper drives the owner's side:
@@ -1361,7 +1352,7 @@ Expected: compile errors naming `controllers_rm`, `rekey`, `unpair_client`.
 
 - [ ] **Step 3: Implement.**
   - **`ControllersChanged`** on the ctl socket: `ctx.refresh()` reloads `allowed` from `controllers.json` (off the runtime) and answers `Done(true)`. Every pump whose key is no longer allowed closes 4401 (Task 4's `revoked`).
-  - **`Ended::Unpair(s)`** in `admit_link`: in `spawn_blocking`, `controllers(dir).remove_key(key)`; then `ctx.refresh()`, `cancel_principal(root, key_principal(key))`, `send_ctl(&mut s, Unpaired(true))`, and close. Log `unpaired <name> <fingerprint> at its laptop's request`.
+  - **`Ended::Unpair(s)`** in `admit_link`: in `spawn_blocking`, `controllers(dir).remove_key(key)`; then `ctx.refresh()`, `cancel_principal(root, key_principal(key))`, then `tx.send(&Frame::Json(json!({"unpaired": true})))` on the returned `SecureTx`, and close. Log `unpaired <name> <fingerprint> at its laptop's request`.
   - **`controllers_rm(root, name, keep_ops)`:**
     - look the name up (`no controller {name}`) and `Records::remove(name)`;
     - `notify_changed` → "the connector closed its connections", or "the connector isn't running; it reads the file when it starts";

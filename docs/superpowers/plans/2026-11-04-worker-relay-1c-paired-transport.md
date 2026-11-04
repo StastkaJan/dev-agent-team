@@ -334,7 +334,7 @@ Commit `feat(profile): paired workers in the local profile`.
         assert_eq!(Unpaired { worker: "desk-pc".into() }.to_string(),
             "desk-pc no longer accepts this laptop: pair again (`dat worker pair` on desk-pc, then `dat worker add desk-pc --pair <code>` here)");
         assert_eq!(KeyMismatch { worker: "desk-pc".into() }.to_string(),
-            "desk-pc's key changed or the relay connected another machine; re-pair if the worker was re-keyed (`dat worker pair` on desk-pc)");
+            "desk-pc's key changed or the relay connected another machine; re-pair if the worker was re-keyed (`dat worker pair` on desk-pc, then `dat worker add desk-pc --pair <code> --replace-key` here)");
         assert_eq!(ClockSkew { worker: "desk-pc".into() }.to_string(),
             "this laptop's clock is off from desk-pc's by more than 10 min: turn on time sync on both (`timedatectl set-ntp true`)");
         let u = updating_at_start("desk-pc", "op9", "updating: 0.1.0-alpha.7, waiting for 1 job");
@@ -675,7 +675,8 @@ Commit `feat(worker): Transport::Paired, an in-process Noise transport to paired
         let (laptop, worker, d, r) = pair().await;
         let r = Arc::new(r);
         // `FakeExecutor` returns `input.output`: over BLOB_INLINE_MAX, so the daemon spills it.
-        let mut spec = job(&lines(3), 300);
+        // 10 lines 200 ms apart: the drain is certainly set while the job still runs.
+        let mut spec = job(&lines(10), 200);
         spec.input["output"] = json!({"big": "b".repeat(1_200_000)});
         let follow = { let r = r.clone(); tokio::spawn(async move {
             r.agent_job(spec, "big-op", &mut |_: &str, _: &Signal| {}, Arc::new(|_: &str, _: Value| {})).await
@@ -683,14 +684,29 @@ Commit `feat(worker): Transport::Paired, an in-process Noise transport to paired
         assert_eq!(status_becomes(&d, "big-op", "running").await, "running");
         let mut admin = crate::worker::testing::Client::admin(&daemon::connector_socket_path(worker.path()), json!({"drain": {"to": "x"}})).await;
         assert_eq!(admin.recv().await, Some(Msg::Drained(true)));
-        let out = follow.await.unwrap().expect("blob_get of the finished op is admitted while drained (R1a decision 3)");
-        assert_eq!(out.output.unwrap()["big"].as_str().map(str::len), Some(1_200_000));
-        let _ = laptop;
+        assert_eq!(admin.recv().await, Some(Msg::Running(1)), "the drain was set while big-op ran");
+        // The job ends; fetching its spilled result is a new op, refused like any other (R1a decision 3).
+        let e = follow.await.unwrap().unwrap_err();
+        assert_eq!(d.daemon.ops.status("big-op").unwrap().map(|s| s.as_str()), Some("done"));
+        let refused = crate::worker::refused_op(&e).expect("a start-time refusal").to_string();
+        assert_ne!(refused, "big-op", "the refused op is the blob_get, not the agent op");
+        assert!(!crate::worker::forgets(Some("big-op"), &e), "Flow keeps the agent op");
+        assert!(laptop.path().join("data/workers/ops/big-op.seq").exists(), "its verdict is kept for the resume");
+        // After the update the resume fetches the result without starting the job again.
         drop(admin);
+        let mut out = None;
+        for _ in 0..50 {
+            match r.resume_job("big-op", "job-1", &mut |_: &str, _: &Signal| {}, Arc::new(|_: &str, _: Value| {})).await {
+                Err(e) if crate::worker::refused_op(&e).is_some() => tokio::time::sleep(Duration::from_millis(50)).await,
+                o => { out = Some(o); break }
+            }
+        }
+        assert_eq!(out.expect("the drain lifted").unwrap().output.unwrap()["big"].as_str().map(str::len), Some(1_200_000));
     }
     ```
 
-    And in `worker/mod.rs` tests: `refused_op` of a `WorkerUpdating { op: Some("blob-op") }` is `Some("blob-op")`, which differs from the agent op `"big-op"`, so Flow's condition (`refused_op(&e) == op.as_deref()`) keeps the agent op. Write it as a unit test of a small `fn forgets(op: Option<&str>, e: &anyhow::Error) -> bool` that `flow.rs` calls.
+    And in `worker/mod.rs` tests: `forgets(Some("big-op"), &e)` is false for a `WorkerUpdating { op: Some("blob-op") }` and true for `op: Some("big-op")`.
+  - **Uploads before the agent op's own start** (round-2 cd N6): `agent_job` ships `files:` (`ship_files`) and `follow_job` uploads a big input (`put_blob`) before the `agent_job` op is started, so a drain can refuse one of those. They are re-tagged as the agent op: in `agent_job` and `follow_job`, `.map_err(|e| retag(e, op))` where `retag` sets a `WorkerUpdating`'s `op` to the agent op id when it is `Some` (the agent op was never created either). A remote test: a job whose input is over 1 MiB, started while a drain is held, fails with `refused_op == Some(<agent op>)`, so `forgets(Some(op), &e)` is true and Flow clears `ctx.remote_op`. After the result has been fetched (`call_inner`'s verdict), a refused `blob_get` is never re-tagged: that op exists.
 - [ ] **Step 2: Run the tests and check they fail**
 
 Run: `cargo test -p dat --bin dat worker::remote`, then `cargo test -p dat --bin dat flow::tests::a_drain`.
@@ -897,7 +913,7 @@ Commit `feat(worker): size-scaled deadlines and byte liveness on paired connecti
 
   ```text
   dat worker add <name> --ssh <u@h[:p]> --worker-root <dir> [--jobs N]      (unchanged)
-  dat worker add <name> --pair <code|-> [--jobs N] [--json]     (`-`: the code on stdin)
+  dat worker add <name> --pair <code|-> [--jobs N] [--json] [--replace-key]   (`-`: the code on stdin)
   dat worker add <name> --update-endpoints <code>
   ```
 
@@ -996,6 +1012,23 @@ Commit `feat(worker): size-scaled deadlines and byte liveness on paired connecti
       assert!(profile::load(laptop.path(), "t").unwrap().workers.contains_key("desk"), "saved without asking the owner again");
   }
 
+  /// A revoked laptop pairs again under the same name, with a run still pinned to the worker.
+  #[tokio::test]
+  async fn a_revoked_laptop_re_pairs_its_existing_entry() {
+      let (laptop, conn, w) = laptop_and_worker().await;
+      let (code, owner) = crate::worker::testing::owner_confirms(w.root.path(), false, vec![true]).await;
+      add_paired(laptop.path(), &conn, "desk", &code.encode(), 2, false).await.unwrap();
+      owner.await.unwrap();
+      conn.execute_batch(r#"INSERT INTO issues (key, state, ctx) VALUES ('R-1', 'ESCALATED', '{"worker":"desk"}')"#).unwrap();
+      crate::worker::connector::cli::controllers_rm(w.root.path(), &crate::worker::hostname(), true).await.unwrap();
+      let (code, owner) = crate::worker::testing::owner_confirms(w.root.path(), false, vec![true]).await;
+      add_paired(laptop.path(), &conn, "desk", &code.encode(), 1, false).await.unwrap();
+      owner.await.unwrap();
+      let p = profile::load(laptop.path(), "t").unwrap();
+      assert_eq!(p.workers["desk"].jobs, 2, "the entry was updated, not replaced");
+      crate::worker::client::ToolConn::connect(laptop.path(), "desk", &p.workers["desk"], "x").await.expect("admitted again");
+  }
+
   #[tokio::test]
   async fn add_pair_refuses_a_bad_row_before_it_dials() {
       let (laptop, conn, w) = laptop_and_worker().await;
@@ -1030,7 +1063,7 @@ Expected: compile errors naming `add_paired`, `update_endpoints`, `owner_confirm
   - **`status::probe`:** set `s.via = c.via.map(|v| v.as_str().to_string())`. `summary`: after "reachable in N ms", add `via relay`/`via direct` when set. For an unreachable paired worker, `s.error` is the typed error's text.
   - **`cli::connection_fix`:** for `w.paired.is_some()` return `e` unchanged: the typed texts already name their fix. In `check_rows`, the `Connection` row says `handshake in N ms via relay` when `c.via` is set; the `dat` row for a paired worker whose version differs says "{v} on the worker, {here} here: its owner updates dat there".
   - **`add_paired(root, conn, name, code, jobs, json)`:**
-    1. `WorkerCode::decode(code)`; `ensure!(c.is_pairing(), "this is an endpoints code: \`dat worker add {name} --update-endpoints <code>\`")`; `ensure!(c.exp > now, "the code expired; ask the worker's owner for a new one (\`dat worker pair\`)")`; the name is free (as `add` checks, :84). Then (decision 12) build the row with a placeholder root `/pending` and run `Worker::check(name)` on it, and read `settings::workers_read(root)`'s revision: any refusal happens here, before the worker is contacted. A code of `-` is read from stdin first (one line, trimmed; decision 13).
+    1. `WorkerCode::decode(code)`; `ensure!(c.is_pairing(), "this is an endpoints code: \`dat worker add {name} --update-endpoints <code>\`")`; `ensure!(c.exp > now, "the code expired; ask the worker's owner for a new one (\`dat worker pair\`)")`; the name is free (as `add` checks, :84), **or** it is a paired entry whose `paired.key` equals the code's `worker_pubkey`: then this is a re-pairing after the worker revoked this laptop (round-2 cd N2), and step 4 updates that entry's root and endpoints in place, keeping its name, `jobs` and `drain`, which leaves runs pinned to it valid. A paired entry with another key is refused unless `--replace-key` is given (a re-keyed worker, spec §5.6): then the command prints the old and new key fingerprints, and with `--json` emits them in its first line, before it dials. An SSH entry is refused as today. Then (decision 12) build the row with a placeholder root `/pending` and run `Worker::check(name)` on it, and read `settings::workers_read(root)`'s revision: any refusal happens here, before the worker is contacted. A code of `-` is read from stdin first (one line, trimmed; decision 13).
     2. `let me = paired::laptop_key(root)?;` print `confirm on the worker: this laptop's key is <fingerprint>` (or, with `json`, `{"fingerprint": fp, "worker": c.name}`) and flush.
     3. `link::pair_client(&c, &me, &crate::worker::hostname())`, up to 3 attempts while the code is valid, retrying errors that are neither `PairRefused` nor `noise::KeyMismatch` (a lost reply: R1b's used-code retry answers it), and also `PairRefused` whose text says "another laptop is being confirmed" (a previous attempt of ours that a relay blip ended), with 5 s, 10 s, 20 s waits while the code is valid (review M7). A `KeyMismatch` → `bail!("the worker answering this code has another key than the code names: …")`; `PairRefused(why)` → `bail!("{} refused the pairing: {why}", c.name)`.
     4. Save with `edit(…)`: a `WorkerRow { name, ssh: None, command: None, root: reply["root"], jobs, drain: false, paired: Some(Paired { key: c.worker_pubkey, relay: c.relay, room: c.room, direct: c.direct }) }`. The message: `paired worker {name} ({reply.worker}, dat {release}); next: \`dat worker check {name}\``. The reply's `root` must pass `Worker::check` (absolute); a failing save after the commit ends with the recovery text of decision 12.
@@ -1088,7 +1121,15 @@ Commit `feat(worker): dat worker add --pair, --update-endpoints, and unpair on r
      - meanwhile the executor runs a job on the worker;
      - neither is disturbed.
   6. **`a_fetch_interrupted_by_a_relay_restart_is_retried`** (spec §12 fault row "kill the relay mid-git-fetch"): a `sync_code` of a repo with a large commit (`testing::repo_with_commits` plus a 20 MiB file) through the paired executor; `restart_relay` once the daemon reports its tunnel (poll its `tunnels` map); `sync_code` still succeeds (its 3 attempts) and the worker has the commit.
-  7. **`a_slow_link_keeps_deadlines_and_liveness`** (spec §12 "throttled link", in-process): wrap the laptop's side in a shaper, a test-only `AsyncRead + AsyncWrite` that passes at most 512 KiB/s each way (above the 256 KiB/s test scaling rate, so a scaled deadline is always long enough) with 300 ms added per write (`tokio::time::sleep` before each forward), put between the relay and the laptop by running a second loopback "relay front" that the entry's relay URL points at and that forwards to the real relay through the shaper. Through it: a 1 MiB `files:` shipment and a 3 MiB blob up and down finish (4 MiB of base64 takes about 8 s, past the 5 s test `BLOB_DEADLINE`, so they need the scaling), a 1 MiB line passes the write deadline, and the connection is never killed for silence during the transfer. Larger sizes (200 MiB, 1 Mbit/s, four uploads plus a fifth) are the manual netem row of R1d's acceptance.
+  7. **`a_slow_link_keeps_deadlines_and_liveness`** (spec §12 "throttled link", in-process; round-2 cd N1):
+     - **The shaper** is a delay line, not a sleep per write: a test-only "relay front" on loopback that the entry's relay URL points at forwards each direction to the real relay through a token bucket of 1 MiB/s, and stamps each forwarded chunk so it is released 300 ms after it arrived, without holding back the next one. Throughput is then 1 MiB/s, four times the 256 KiB/s test scaling rate, latency included.
+     - **Sizes** are chosen to pass each LAN-sized test deadline and need its scaling:
+       - a 3 MiB `files:` shipment (4 MiB as base64: about 4 s, past the 2 s test `FILES_DEADLINE`, within its scaled 16 s);
+       - a 6 MiB blob up (8 MiB as base64: about 8 s, past the 5 s test `BLOB_DEADLINE`, within the scaled 32 s);
+       - one 3.5 MiB RPC line, larger than the 1 MiB `DUPLEX` buffer, so `Conn::write` waits about 2.5 s for the link, past the 2 s test `WRITE_STALL`, within its scaled deadline.
+     - The 6 MiB blob down is checked to arrive; the laptop's collector keeps 600 s under test, so its scaling stays covered by Task 5's unit test.
+     - The connection is never killed for silence meanwhile.
+  7b. **`throttled_transfers_at_the_spec_floor`**, `#[ignore]`d (spec §12's full sizes; run by hand: `cargo test -p dat --bin dat worker::paired::tests::throttled -- --ignored`, about an hour): the same delay line set to 1 Mbit/s each way and 300 ms. Under `cfg(test)` the two scaling rates (R1a's `SCALE_RATE`, this plan's `PAIRED_RATE`) are read from one test-only `AtomicU64` that defaults to 256 KiB/s; this test sets it to the release 64 KiB/s first, so the deadlines are the real formula over the test-sized base constants. Through it: a 200 MiB blob up and down, an 8 MiB `files:` shipment, and four 64 MiB uploads holding the blob slots while a fifth, small one waits for a slot and then finishes. It replaces a manual netem run, which would shape only egress and needs a scripted job.
   8. **`direct_then_relay_and_back`:**
      - an entry with both endpoints connects `via: direct`;
      - abort the connector's direct listener (stop the connector and restart it with `listen` pointing elsewhere), drop the connection: the next connect is `via: relay`;
@@ -1112,7 +1153,7 @@ Expected: PASS. A failure here is a real bug in Tasks 3-5 or in R1b: fix it ther
     - wait for both to finish;
   - replace the original's "kill the pipe" fault with "kill and restart `dat-relay` on the same port" and "kill and restart the connector", both during the lead's job; keep its "kill the daemon" fault and all its checks (no duplicate transcript lines, the job redone from its checkpoint after the daemon kill, `box_exec` reaching the laptop);
   - `dat worker status w --json` shows `"via":"relay"`;
-  - `RELAY_DROP_EVERY=<s>` (optional): a loop that kills and restarts `dat-relay` every `<s>` seconds for the whole run; with it set, run the issue track and the PR review track of `dat-sandbox-e2e` (spec §12 "a relay that drops every connection every N seconds") and check both reach their end state.
+  - `RELAY_DROP_EVERY=<s>` (optional): a loop that kills and restarts `dat-relay` every `<s>` seconds for the whole run; with it set, the script runs its own issue-track run (calcstack, profile `e2e`, worker entry `w` = the paired worker) and then the PR review track the way `scripts/worker-review-loopback-e2e.sh` drives it against that same entry (spec §12 "a relay that drops every connection every N seconds"), and checks that both reach their end state.
 - [ ] **Step 4: Final check**
   - `cargo test -p dat`.
   - `bash -n scripts/worker-relay-e2e.sh`; run it with `DAT_WORKER_E2E=1` if Docker and credentials are available, else say so in the PR body.
@@ -1126,7 +1167,7 @@ Commit `test(worker): relay and connector faults for paired workers, and the rel
 
 ## Execution order and parallelism
 
-- Task 1 (profile) may start before R1a and R1b are done. Task 2 (types) touches other files and may run in parallel with Task 1, but needs R1a's Task 1 (`proto::UPDATING`, `FORBIDDEN`) and R1b's Task 3 (`link::Refuse`); Task 4's `updating:` tests need R1a's Task 4 including its decision 3 (reads admitted during a drain).
+- Task 1 (profile) may start before R1a and R1b are done. Task 2 (types) touches other files and may run in parallel with Task 1, but needs R1a's Task 1 (`proto::UPDATING`, `FORBIDDEN`) and R1b's Task 3 (`link::Refuse`); Task 4's `updating:` tests need R1a's Task 4 (every new op refused while drained, reads included).
 - Task 3 needs Tasks 1-2 and R1b's Task 4. Task 4 needs Task 3 (its last test uses `Transport::Paired`) and R1a's Tasks 3-4.
 - Task 5 needs Task 3 (`Conn`'s clock). It may run in parallel with Task 4 only if one of them rebases: both edit `remote.rs`. Prefer 3 → 4 → 5.
 - Task 6 needs Tasks 1-3 and R1b's Tasks 5-6; Task 7 comes last.

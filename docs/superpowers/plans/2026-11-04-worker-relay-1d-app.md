@@ -142,7 +142,7 @@ Expected: compile errors naming `worker_pair`, `worker_link` and `stopped_op`.
 - [ ] **Step 3: Implement.**
   - **`worker_code`:** trimmed; prefix `dat-worker-pair:v1:`; at most 4096 bytes; the rest `A-Za-z0-9+/=` only.
   - **`worker_pair`:** `worker_name(&name)?` and `worker_code(&code)?`; then `worker_setup`'s body (:119-149) with argv `["worker", "add", "--pair=-", "--jobs=<n>", "--json", "--", name]`, the code and a newline written to the child's stdin (`Stdio::piped()`, then closed), its own `RUNNING` list (one pairing per name), and the child's pid kept in a `static PAIRING: Mutex<HashMap<String, u32>>` until it exits. `jobs` is clamped to 1..=64.
-  - **`worker_pair_cancel(name)`:** `kill -TERM <pid>` for the recorded pid of `name` (never a pid not in the map). dat's own Ctrl-C handling isn't needed on the laptop side: a cancelled attempt is never committed by the worker (it needs the owner's `y` and the laptop's link).
+  - **`worker_pair_cancel(name)`:** `kill -TERM <pid>` for the recorded pid of `name` (never a pid not in the map). A cancel before the owner's `y` consumes nothing; after it the worker may have committed, and the dialog shows decision 2's recovery (the same code again within 5 minutes).
   - **`worker_update_endpoints`, `worker_unpair`:** `self.dat(...)` (the plain-text runner the other actions use), returning dat's stdout.
   - **`IssueDetail`:** after reading `ctx` (:299), compute:
     - `worker`: `ctx["worker"]`, else `ctx["remote_op"]["worker"]`;
@@ -327,7 +327,7 @@ Commit `feat(app): typed worker reasons in the Inbox, via and pending cancels in
   3. A full aym issue run reaches `PR_DRAFT` on that worker, and a PR review run posts its drafts. A capture on the relay host shows only TLS; its log shows room events and byte counts only.
   4. On the same LAN as the worker, the next connection shows `via direct`.
   5. Rebooting the worker brings it back without a login (linger), and a run resumes or redoes from its checkpoint.
-  6. **Throttled link** (spec §12, the sizes the in-process test can't afford): with `tc qdisc add dev <if> root netem rate 1mbit delay 300ms` on the laptop's link to the relay, a 200 MiB blob up and down (a `files:`-free agent job whose input and output are that large), an 8 MiB `files:` shipment, and four large uploads while a fifth small one waits for a slot and then finishes. Remove the qdisc afterwards.
+  6. **Throttled link at the spec's full sizes:** run R1c Task 7's ignored test `throttled_transfers_at_the_spec_floor` (`cargo test -p dat --bin dat worker::paired::tests::throttled -- --ignored`, about an hour). It shapes both directions in-process at 1 Mbit/s and 300 ms, with the release scaling rate, and covers the 200 MiB blob up and down, the 8 MiB `files:` shipment and the five uploads competing for four slots. (A netem qdisc would shape egress only, and no real agent job moves 200 MiB.)
   7. (Acceptance 8.) A LAN SSH worker and a phone over `dat remote` on the same relay still pass their tests: `scripts/worker-loopback-e2e.sh` and `cargo test -p dat-remote --all-features --test relay`.
 
   Record what you saw (commands, outputs, screenshots) in the PR body. Acceptance 6 (an update while a job runs) and 7 (a revoked token) are R2's and R3's.
