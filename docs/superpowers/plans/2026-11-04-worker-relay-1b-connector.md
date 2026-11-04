@@ -31,14 +31,14 @@
 | §10.2, §10.3 | `connector.listen`, `relay.json`, the worker commands but `setup --local` and `update` |
 | §12 | the pairing-code, replay-window and preamble-adjacent units; the connector's integration and pairing-fault rows |
 
-**Depends on:** R0 (merged), and Plan R1a (Task 4 of this plan needs R1a's `connector.sock` and `via`; Task 6 needs R1a's `admin cancel_principal`). Plan R1c builds on `link::open_client` and `link::pair_client`.
+**Depends on:** R0 (merged), and Plan R1a: this plan's Task 4 needs R1a's Tasks 2 and 3 (`connector.sock`, `via`, op owners); Tasks 5 and 6 need R1a's Task 4 (`admin cancel_principal`). Plan R1c builds on `link::open_client`, `link::pair_client` and `link::unpair_client`.
 
 ## Decisions not in the spec
 
 | # | Decision | Why |
 |---|---|---|
 | 1 | The connector and the pairing code live in `crates/dat`, not `dat-remote`. | Both are worker-specific and need `worker::proto`, the daemon's sockets and the worker profile. `dat-remote` stays the phone's and the shared crypto. |
-| 2 | A worker-purpose IK msg1 that doesn't decrypt is closed 4401 `key mismatch`, and a laptop whose msg2 fails to decrypt gets a typed `noise::KeyMismatch`. | Today the responder just drops the link, so a laptop spliced to another worker sees "closed during handshake", which can't be told from a crash. Spec §8 wants "worker key mismatch". Phones keep today's behaviour. |
+| 2 | A worker-purpose IK msg1 that doesn't decrypt is closed 4401 `key mismatch`, and a laptop whose msg2 fails to decrypt gets a typed `noise::KeyMismatch`. | Today the responder just drops the link, so a laptop spliced to another worker sees "closed during handshake", which can't be told from a crash. Spec §8 wants "worker key mismatch". Phones keep today's behaviour. Because a stale direct address can reach **another** worker, the laptop's dial (`endpoint::connect_legs`) never lets a direct-leg refusal decide when a relay exists: only a key mismatch through the worker's own room escalates (review I5). |
 | 3 | Every pre-auth refusal is a 4401 close with a reason: `unknown controller`, `clock skew`, `replayed handshake`, `key mismatch`. | `ws::Refused` already carries the reason, and 4401 is "the end, not the relay" (spec §7.3). R1c maps the reasons to typed errors. |
 | 4 | A used code is remembered in `data/worker/pairing-used.json` `{secret_sha256, key, exp, reply}` until it expires, and the handshake's PSK is the pending pairing's secret, else the newest unexpired used one. | §5.2 wants a retry after a lost `paired` reply answered without asking again, but `pairing.json` is deleted at the commit. A pending pairing wins over a used one (stated limit: a retry while a new code is pending fails the handshake). |
 | 5 | With a valid `pairing.json` but no `pair_wait` session, the connector completes the handshake and answers `{"refused":{"why":"nobody is confirming on <worker>"}}`. | A PSK refused in the handshake reaches the laptop only as a dropped link; spec §4.3 wants that refusal worded. |
@@ -108,6 +108,18 @@
   pub fn relay_url(relay: &str, prefix: &str, room: &str) -> Result<String>;
   /// `connect` with the dialer's relay prefix.
   pub async fn connect_via<T, F, Fut>(eps: &Endpoints, path: &str, dial_prefix: &str, handshake: F) -> Result<(T, Via)>;
+  /// What a dial with both legs did, for a worker's laptop.
+  pub struct Legs<T> {
+      pub result: Result<(T, Via)>,
+      /// The direct leg was tried and failed (timed out, refused, or another machine there).
+      pub direct_failed: bool,
+  }
+  /// Workers' dial: direct first (3 s with a relay to fall back on), then the relay. With a
+  /// relay, a failure is **always the relay leg's** error (the direct one only as context text):
+  /// a wrong machine at the direct address is "fall back, none" (spec §8), never the verdict.
+  pub async fn connect_legs<T, F, Fut>(eps: &Endpoints, path: &str, dial_prefix: &str, handshake: F) -> Legs<T>;
+  /// Was 426 the answer to the upgrade (another protocol)? Now `pub`.
+  pub fn upgrade_required(e: &anyhow::Error) -> bool;
   // ws
   /// Server side of one WebSocket on `stream`: `path` only, anything else gets 426.
   pub async fn accept_path<S: AsyncRead + AsyncWrite + Unpin>(stream: S, path: &'static str) -> Result<WsLink<S>>;
@@ -118,7 +130,7 @@
   }
   ```
 
-- Changed behaviour, worker purpose only: in `accept`, an IK msg1 that fails to decrypt calls `link.refuse("key mismatch")` before the error. `connect_ik_at` returns `KeyMismatch("the host's reply didn't decrypt under its pinned key")` when msg2 fails; `connect_pair_keys` returns `KeyMismatch("host key differs from the pairing code")` (the same text as today).
+- Changed behaviour, worker purpose only: in `accept`, an IK msg1 that fails to decrypt calls `link.refuse("key mismatch")` before the error, and a `MODE_PAIR` handshake with no secret (`psk()` is `None`) calls `link.refuse("no pairing open")`, so a laptop with an expired or unknown code hears why (review M7). `connect_ik_at` returns `KeyMismatch("the host's reply didn't decrypt under its pinned key")` when msg2 fails; `connect_pair_keys` returns `KeyMismatch("host key differs from the pairing code")` (the same text as today).
 - `phone_url` and `connect` keep their signatures and behaviour: they call `relay_url(…, "/v1/phone/", …)` and `connect_via(…, "/v1/phone/", …)`.
 
 - [ ] **Step 1: Write the failing tests.**
@@ -130,7 +142,7 @@
         let mut r = Reassembler::with_json_cap(16);
         assert_eq!(r.push(&[0x01, b'{', b'}']).unwrap(), Some(Frame::Json(serde_json::json!({}))));
         let mut big = vec![0x00];
-        big.extend(br#"{"a":"xxxxxxxxxx"#);
+        big.extend(br#"{"a":"xxxxxxxxxxx"#); // 17 bytes: one over the cap of 16
         assert!(r.push(&big).is_err(), "over the cap while still in fragments");
         assert_eq!(r.push(&[0x01, b'1']).unwrap(), Some(Frame::Json(serde_json::json!(1))), "the buffer was cleared");
     }
@@ -259,9 +271,15 @@ Expected: compile errors naming `with_json_cap`, `cap_json`, `KeyMismatch`, `rel
   - **`Secure::cap_json(cap)`:** `self.re = Reassembler::with_json_cap(cap)`. Doc: call it before the first `recv`.
   - **`KeyMismatch`:** `Display` writes its text; `impl std::error::Error`.
   - **`connect_ik_at`:** `read_hs(&mut hs, &m2).map_err(|_| anyhow::Error::new(KeyMismatch("the host's reply didn't decrypt under its pinned key")))?`. **`connect_pair_keys`:** replace `bail!("host key differs from the pairing code")` with `return Err(KeyMismatch("host key differs from the pairing code").into())`.
-  - **`accept`, `MODE_DEVICE`:** wrap `read_hs(&mut hs, m1)`: on `Err` and `purpose == Purpose::Worker`, `link.refuse("key mismatch").await` before returning the error.
+  - **`accept`, `MODE_DEVICE`:** wrap `read_hs(&mut hs, m1)`: on `Err` and `purpose == Purpose::Worker`, `link.refuse("key mismatch").await` before returning the error. **`MODE_PAIR`:** when `psk()` is `None` and `purpose == Purpose::Worker`, `link.refuse("no pairing open").await` before the error. Extend `a_worker_says_key_mismatch_…` with a pairing attempt against `|| None` that records `"no pairing open"` for the worker purpose and nothing for the phone.
   - **`relay_url(relay, prefix, room)`:** `phone_url`'s body with `prefix`; `phone_url(r, room) = relay_url(r, "/v1/phone/", room)`.
-  - **`connect_via`:** `connect`'s body; `relayed` takes the prefix. `connect(eps, path, h) = connect_via(eps, path, "/v1/phone/", h)`.
+  - **`connect_via`:** `connect`'s body; `relayed` takes the prefix. `connect(eps, path, h) = connect_via(eps, path, "/v1/phone/", h)`. The phone keeps its rule that a direct 4401 refusal wins over a relay failure (`endpoint.rs:118-124`).
+  - **`connect_legs`:** the same dial order as `connect_via`, but:
+    - with a relay, the relay leg's error is the result, with `context(format!("direct: {d:#}"))` as text only, so no typed error of the direct leg (`Refused`, `KeyMismatch`) survives into it. Only a 426 from the direct leg is still returned at once (the same host, another protocol);
+    - `direct_failed` is true whenever a direct leg was tried and didn't succeed, whatever the relay leg did.
+
+    Test it in `endpoint.rs` with two local servers: a direct server that refuses 4401 and a relay URL nobody listens on → `result` is an error with no `ws::Refused` in its chain, and `direct_failed` is true.
+  - **`upgrade_required`:** `pub(crate)` → `pub` (R1b Task 4's tests call it from `dat`).
   - **`accept_path`:** `tokio_tungstenite::accept_hdr_async_with_config(stream, check, Some(config()))` where `check` is `check_path`'s logic for `path` (426, `Upgrade: websocket`, body "update dat"). Returns `WsLink::new(ws)`. The phone server keeps its own `check_path`.
   - **`remove_key_locked`:** `add_locked`'s pattern: list, retain where `pubkey != B64(key)`, save when the length changed; `remove_key` takes `lock(self.dir)` first.
 - [ ] **Step 4: Run the tests**
@@ -689,6 +707,26 @@ Commit `feat(worker): connector files, worker pairing codes and the replay windo
       assert_eq!(q.pop().await.map(|b| b.len()), Some(QUEUE_MAX - 10));
       tokio::time::timeout(T, q.push(vec![0; 11])).await.unwrap();
   }
+
+  /// A full queue toward a daemon that doesn't read must not stop the daemon → laptop direction.
+  #[tokio::test]
+  async fn a_full_up_queue_still_carries_bytes_down() {
+      let (laptop, worker) = secure_pair().await;
+      let (sock_daemon, sock_conn) = tokio::net::UnixStream::pair().unwrap();
+      let (near, far) = tokio::io::duplex(DUPLEX);
+      let wp = tokio::spawn(worker_pump(worker, sock_conn, std::future::pending()));
+      let cp = tokio::spawn(client_pump(laptop, far, Arc::new(AtomicU64::new(0))));
+      let (mut nr, mut nw) = tokio::io::split(near);
+      let (_dr, mut dw) = sock_daemon.into_split(); // the "daemon" never reads up
+      let up = tokio::spawn(async move { let _ = nw.write_all(&vec![1u8; QUEUE_MAX + (4 << 20)]).await; nw });
+      let down: Vec<u8> = (0..(2u32 << 20)).map(|i| (i % 251) as u8).collect();
+      let d2 = down.clone();
+      let writer = tokio::spawn(async move { dw.write_all(&d2).await.unwrap(); dw });
+      let mut got = vec![0u8; down.len()];
+      tokio::time::timeout(T, nr.read_exact(&mut got)).await.expect("down bytes arrive while the up queue is full").unwrap();
+      assert_eq!(got, down);
+      for h in [wp.abort_handle(), cp.abort_handle(), up.abort_handle(), writer.abort_handle()] { h.abort() }
+  }
   ```
 
   `ByteQueue` is the pump's internal queue toward the socket: `new(max)`, `push(bytes)` waits for room, `pop()` returns the next chunk or `None` once closed.
@@ -700,18 +738,28 @@ Expected: compile errors (the module is empty).
 - [ ] **Step 3: Implement.**
   - **`send_ctl`/`recv_ctl`.** `send_ctl` sends `Frame::Json(serde_json::to_value(m))`. `recv_ctl` loops on `s.recv()`: `Json(v)` → `serde_json::from_value::<Ctl>(v)` (an unknown message is an error: "worker link: unexpected message"); `Stream`/`Term` → error; `None` → `Ok(None)`.
   - **`client_hello`.** `send_ctl(Hello)`, then `timeout(HELLO_LIMIT, recv_ctl)`: `Welcome(w)` → `Ok(w)`; `Refuse(r)` → `Err(Refusal(r).into())`; anything else or EOF → "the worker closed the connection during the connector hello". `Refusal` implements `Display` (`worker refused: <kind>: <detail>`) and `Error`.
-  - **`ByteQueue`.** A `tokio::sync::Semaphore` with `max` permits counting bytes, plus an `mpsc::UnboundedSender<(Vec<u8>, OwnedSemaphorePermit)>`; `push` acquires `len` permits first (`acquire_many_owned(len as u32)`), `pop` returns the bytes and drops the permit. A chunk larger than `max` is a bug: parts are at most `MAX_STREAM`.
+  - **`ByteQueue`.** A `tokio::sync::Semaphore` with `max` permits counting bytes, plus an `mpsc::UnboundedSender<(Vec<u8>, OwnedSemaphorePermit)>`. `reserve(len)` acquires `len` permits (`acquire_many_owned(len as u32)`; cancel-safe, so it can be a `select!` arm), `send_reserved(bytes, permit)` queues them, and `push(bytes)` is the two in a row. `pop` returns the bytes and drops the permit. A chunk larger than `max` is a bug: parts are at most `MAX_STREAM`.
   - **`worker_pump(s, sock, revoked)`.** Call `s.cap_json(JSON_CAP)` first. Split `sock`. A writer task pops the `ByteQueue` into the socket's write half, and on the laptop's `eof` (the queue closed) calls `shutdown()`. The pump task:
 
     ```rust
     tokio::pin!(revoked);
     let mut buf = vec![0u8; dat_remote::wire::MAX_STREAM];
     let (mut up_open, mut down_open) = (true, true);
+    // Bytes from the laptop that wait for room in the 8 MiB queue. While they wait, the relay
+    // leg isn't read (the backpressure of spec §6.2), but the daemon leg still is: a daemon
+    // whose reader blocks on its own full OUT_CAP queue must be able to drain it (review I4).
+    let mut pending: Option<Vec<u8>> = None;
+    let mut silence = tokio::time::interval(PING_EVERY);
     loop {
         tokio::select! {
             _ = &mut revoked => { s.link_mut().refuse("unknown controller").await; return Ended::Revoked }
-            f = s.recv() => match f {                         // cancel-safe between parts
-                Ok(Some(Frame::Stream(b))) if up_open => queue.push(b).await,
+            // A laptop that vanished on a direct path: nothing decrypted for 3 pings (review M5).
+            _ = silence.tick() => if s.last_decrypted().elapsed() > 3 * PING_EVERY { return Ended::Closed },
+            permit = queue.reserve(pending.as_ref().map_or(0, Vec::len)), if pending.is_some() => {
+                queue.send_reserved(pending.take().expect("pending"), permit);
+            }
+            f = s.recv(), if pending.is_none() => match f {   // cancel-safe between parts
+                Ok(Some(Frame::Stream(b))) if up_open => pending = Some(b),
                 Ok(Some(Frame::Json(v))) => match serde_json::from_value::<Ctl>(v) {
                     Ok(Ctl::Ping(n)) => { if s.send(&json_of(&Ctl::Pong(n))).await.is_err() { return Ended::Closed } }
                     Ok(Ctl::Eof(true)) => { up_open = false; queue.close() }
@@ -730,7 +778,7 @@ Expected: compile errors (the module is empty).
     ```
 
     `Secure::send` is not cancel-safe, so it is only ever awaited inside an arm's body, never as a `select!` future. Abort the writer task when the pump returns.
-  - **`client_pump(s, near, heard)`.** The mirror image over a `DuplexStream` (`tokio::io::split`), plus an `interval(PING_EVERY)` arm that sends `Ping(n)`. After every `recv`, store `s.last_decrypted()` as unix ms in `heard`: compute it as `now_ms − last_decrypted.elapsed()`. A `Pong` is ignored beyond that. The laptop's own write half closing sends `Eof(true)`; a received `Eof(true)` shuts the duplex's write half. It never receives `Unpair`; any message but `Pong` and `Eof` ends it.
+  - **`client_pump(s, near, heard)`.** The mirror image over a `DuplexStream` (`tokio::io::split`), with the same `pending` rule: a stream part waiting to be written into a full duplex stops reading the link, never the duplex's read side (`write` toward the duplex is done in a `select!` arm on `near_w.write(&pending[off..])`, which is cancel-safe, beside the duplex read). Plus an `interval(PING_EVERY)` arm that sends `Ping(n)`. After every `recv`, store `s.last_decrypted()` as unix ms in `heard`: compute it as `now_ms − last_decrypted.elapsed()`. A `Pong` is ignored beyond that. The laptop's own write half closing sends `Eof(true)`; a received `Eof(true)` shuts the duplex's write half. It never receives `Unpair`; any message but `Pong` and `Eof` ends it.
   - **`release()`:** `option_env!("DAT_RELEASE").map(String::from)`.
 - [ ] **Step 4: Run the tests**
 
@@ -748,7 +796,7 @@ Commit `feat(worker): the connector layer: hello, control messages and byte pump
 **Files:**
 - Modify: `crates/dat/src/worker/connector/mod.rs` (the serve loop)
 - Modify: `crates/dat/src/worker/link.rs` (add `open_client`, the laptop's dial)
-- Modify: `crates/dat/src/worker/daemon.rs` (a `#[cfg(test)] pub(crate) fn sessions_opened(&self) -> u64` reading `next_session`)
+- Modify: `crates/dat/src/worker/daemon.rs` (a counter of paired sessions, bumped in the `Door::Connector, Msg::Via` arm once the second line is a `hello`, and `#[cfg(test)] pub(crate) fn sessions_opened(&self) -> u64` reading it: the connector's own probe of `connector.sock` and its admin sessions never count)
 - Modify: `crates/dat/src/worker/testing.rs` (the `PairedWorker` fixture)
 - Modify: `crates/dat/src/main.rs` (`ConnectorCmd::Serve`)
 
@@ -761,12 +809,17 @@ Commit `feat(worker): the connector layer: hello, control messages and byte pump
   pub struct Tuning { pub handshake: Duration, pub daemon_poll: Duration, pub relay_ping: Duration, pub relay_idle: Duration,
                       pub backoff_first: Duration, pub backoff_max: Duration }
   impl Default for Tuning;      // 10 s, 1 s, 30 s, 90 s, 1 s, 30 s
-  /// The connector of `root` until it fails or is dropped. `listen` overrides `connector.listen`.
-  pub async fn serve(root: &Path, listen: Option<Vec<String>>, tuning: Tuning) -> Result<()>;
+  /// Where the direct listeners come from: `connector.listen`, or listeners bound already
+  /// (tests: no free-port race, review M8).
+  pub enum Listen { FromProfile, Bound(Vec<tokio::net::TcpListener>) }
+  /// The connector of `root` until it fails or is dropped. Every task it starts (accept loops,
+  /// pumps, the room owner, the ctl socket) lives in a `JoinSet` it owns, so dropping the
+  /// future stops them all and frees the ports and sockets (review M1).
+  pub async fn serve(root: &Path, listen: Listen, tuning: Tuning) -> Result<()>;
   /// `dat worker connector serve`.
   pub async fn run(root: &Path) -> Result<()>;
   // worker::link (laptop side)
-  pub struct Opened { pub r: BoxRead, pub w: BoxWrite, pub via: Via, pub welcome: Welcome, pub heard: Arc<AtomicU64> }
+  pub struct Opened { pub r: BoxRead, pub w: BoxWrite, pub via: Via, pub welcome: Welcome, pub heard: Arc<AtomicU64>, pub direct_failed: bool }
   /// Direct first (3 s with a relay to fall back on), then `/v1/dial/<room>`; IK under the
   /// pinned `key`; the connector hello; then `client_pump` on a 1 MiB duplex.
   pub async fn open_client(eps: &Endpoints, key: &[u8; 32], me: &Keypair, hello: &Hello) -> Result<Opened>;
@@ -782,6 +835,8 @@ Commit `feat(worker): the connector layer: hello, control messages and byte pump
       pub async fn open(&self, laptop: &Keypair, eps: &Endpoints) -> Result<link::Opened>;
       pub async fn stop_connector(&mut self);
       pub async fn start_connector(&mut self);
+      /// Aborts the relay and runs a new one on the same address; returns once the room is registered again.
+      pub async fn restart_relay(&mut self);
   }
   ```
 
@@ -893,6 +948,32 @@ Commit `feat(worker): the connector layer: hello, control messages and byte pump
       let out = c.run("big", "agent_job", serde_json::to_value(job).unwrap()).await.unwrap();
       assert_eq!(out["output"]["pad_len"], json!(3_500_000));
   }
+
+  /// Only admission is bounded by `tuning.handshake` (2 s in the fixture): a connection lives on.
+  #[tokio::test]
+  async fn a_connection_outlives_the_handshake_limit() {
+      let w = PairedWorker::start(true).await;
+      let laptop = Keypair::generate();
+      w.admit(&laptop, "laptop");
+      let mut c = LineClient::hello(w.open(&laptop, &w.endpoints(false, true)).await.unwrap(), "x").await;
+      tokio::time::sleep(Duration::from_secs(3)).await;
+      c.send(&Msg::Ping(9)).await;
+      assert_eq!(c.recv().await, Some(Msg::Pong(9)));
+  }
+
+  /// Another worker at the direct address and no owner on the room: the relay leg decides, and
+  /// nothing in the error says "key mismatch" or 4401 (spec §8: direct wrong machine → none).
+  #[tokio::test]
+  async fn a_wrong_direct_machine_never_decides_the_outcome() {
+      let (w, other) = (PairedWorker::start(true).await, PairedWorker::start(false).await);
+      let laptop = Keypair::generate();
+      w.admit(&laptop, "laptop");
+      let eps = Endpoints { direct: Some(other.direct.clone()), relay: Some((w.relay.clone().unwrap().0, "AAAAAAAAAAAAAAAAAAAAAA".into())) };
+      let key: [u8; 32] = w.key.public.clone().try_into().unwrap();
+      let e = link::open_client(&eps, &key, &laptop, &Hello { proto: proto::VERSION, ..Default::default() }).await.err().unwrap();
+      assert!(!e.chain().any(|c| c.is::<dat_remote::ws::Refused>() || c.is::<dat_remote::noise::KeyMismatch>()), "{e:#}");
+      assert!(e.chain().any(|c| c.downcast_ref::<link::DirectFailed>().is_some_and(|d| d.0)), "the direct failure is reported");
+  }
   ```
 
   `LineClient` is a small test type in this module mirroring `testing::Client` (`hello`, `send`, `recv`, `run`, `follow_to_end`) over `Opened`'s halves, plus `recv_eventually_none` (reads until EOF within 5 s, ignoring messages). The "stalled daemon reader" row of §12 is covered by Task 3's `the_queue_toward_the_daemon_is_bounded` and by R1c's fault tests.
@@ -905,28 +986,34 @@ Expected: compile errors naming `PairedWorker`, `open_client`, `serve`.
   - **`link::open_client(eps, key, me, hello)`:**
 
     ```rust
-    let (mut s, via) = dat_remote::endpoint::connect_via(eps, "/v1/worker", "/v1/dial/", |l| async move {
+    // connect_legs: with a relay, a failure is the relay leg's; a wrong machine at the
+    // direct address never decides the outcome (spec §8 "falls back, none"; review I5).
+    let legs = dat_remote::endpoint::connect_legs(eps, "/v1/worker", "/v1/dial/", |l| async move {
         dat_remote::noise::connect_ik(l, me, key, Purpose::Worker).await
-    }).await?;
+    }).await;
+    let direct_failed = legs.direct_failed;
+    let (mut s, via) = legs.result.map_err(|e| e.context(DirectFailed(direct_failed)))?;
     s.cap_json(JSON_CAP);
     let welcome = client_hello(&mut s, hello).await?;
     let (near, far) = tokio::io::duplex(DUPLEX);
     let heard = Arc::new(AtomicU64::new(now_ms()));
     tokio::spawn(client_pump(s, far, heard.clone()));
     let (r, w) = tokio::io::split(near);
-    Ok(Opened { r: Box::new(r), w: Box::new(w), via, welcome, heard })
+    Ok(Opened { r: Box::new(r), w: Box::new(w), via, welcome, heard, direct_failed })
     ```
+
+    `Opened` gains `pub direct_failed: bool`, and a failed open carries `link::DirectFailed(bool)` as a context layer (a small `Display` + `Error` type), so R1c can remember a dead direct path whether the open then succeeded or not (R1c review M5).
 
     Dropping both halves ends the pump (its duplex read sees EOF, its write fails), which drops the `Secure` and so the WS.
   - **`serve(root, listen, tuning)`.**
-    1. `let dir = files::dir(root); store::ensure_dir(&dir)?;` load `Keypair::load_or_create(&files::key_path(root))`, `files::relay(root)?`, `listen.unwrap_or(files::listen(root)?)`. Neither a relay nor a listen address → `bail!("nothing to serve: run \`dat worker connector relay init <url>\`, or set connector.listen in config/local/worker/profile.yaml")`.
+    1. `let dir = files::dir(root); store::ensure_dir(&dir)?;` load `Keypair::load_or_create(&files::key_path(root))`, `files::relay(root)?`, and the listeners (`Listen::Bound` as given, or bind each `files::listen(root)?` entry). Neither a relay nor a listen address → `bail!("nothing to serve: run \`dat worker connector relay init <url>\`, or set connector.listen in config/local/worker/profile.yaml")`.
     2. **Wait for the daemon** (spec §4.1): until `UnixStream::connect(connector_socket_path(root))` succeeds, sleep `tuning.daemon_poll`; log `waiting for the daemon (dat-worker.service)` once. Close that probe connection at once: the daemon drops a connection without a first line after `HELLO_TIMEOUT`, which costs nothing. Never start the daemon.
     3. Build `Ctx`: root, key, `allowed: watch` of the controllers' keys (`Records::list`, base64-decoded), `replay: Mutex<Replay>`, `gates` (below), the refusal rate limiter, `tuning`.
     4. Bind each listen address (`TcpListener::bind`) and spawn an accept loop: per connection, `gates.admit(Origin::Ip(peer.ip()))` (else drop it and log "refused <peer>: too many handshakes"), then `timeout(handshake, ws::accept_path(stream, "/v1/worker"))` and `admit_link`.
     5. With a relay, build `room::Owner { url, headers: [(RELAY_SECRET_HEADER, secret)] + [("Authorization", "Bearer <token>")] when set, paths: ROOM_PATHS, ping_every: tuning.relay_ping, idle_after: tuning.relay_idle, write_timeout: 10 s, backoff_first, backoff_max, slow_codes: vec![4400, 4403, 4409] }` and run it: `incoming(id)` takes `gates.admit(Origin::Room)` (else log and drop: the relay times the dialer out) and spawns `timeout(handshake, owner.dial_data(&id))` → `WsLink::new(ws)` → `admit_link`. `event(e)` logs the state change once (as `server::RelayState::on` does, `server/mod.rs:604-657`, with "connector" wording: 4409 → "another connector took this room over") and writes `connector-state.json` `{relay: {event, at}}`.
-    6. Run until a task fails.
+    6. Run until a task fails. Every task above, and every per-connection task, is spawned into one `JoinSet` held by `serve`.
   - **`Gates`.** Copy the phone server's pre-auth gate (`server/mod.rs:344-460`): a global `Semaphore` of 64, per-origin counts with cap 8 for `Origin::Ip(_)` and `Origin::Room`, a `Gate` that frees its slot on drop. It is held from the dial or accept until the handshake and the hello end.
-  - **`admit_link(ctx, link, gate, label)`,** all inside `timeout(tuning.handshake, …)`:
+  - **`admit_link(ctx, link, gate, label)`.** Only the admission is under `timeout(tuning.handshake, …)`: the Noise accept, the connector hello, the `connector.sock` connect and the preamble write. The pump that follows has **no** deadline, and a pairing (Task 5) has its own: 30 s for the `pair` message, then the code's expiry for the owner (review I3). Steps:
     - `noise::accept(link, &key, Purpose::Worker, |k, stamp| ctx.check(k, stamp), || ctx.psk())`. `check` (in this order): key not in `allowed` → `Err("unknown controller")`; then `replay.check(k, stamp, SystemTime::now())`. `psk` returns `None` in this task (Task 5 adds pairing).
     - `Accepted::Device(s, stamp)`: `cap_json(JSON_CAP)`; `recv_ctl` must give `Hello` → `judge(&hello)`:
       - `proto == proto::VERSION` → `Ok(Welcome { worker: hostname(), release: link::release(), proto })`;
@@ -935,8 +1022,8 @@ Expected: compile errors naming `PairedWorker`, `open_client`, `serve`.
     - `ctx.revoked(key)` resolves once `allowed` no longer holds the key (a `watch::Receiver` loop, as `relay::State::disallowed` does).
     - Touch the controller (`Records::touch(key, now, stamp)`) in `spawn_blocking` after the welcome.
     - `Ended::Unpair(_)` in this task: close (Task 6 handles it).
-  - **`run(root)`:** `serve(root, None, Tuning::default())`; log `dat worker connector: <worker> on <addrs>; relay room <room> on <url>` at start. Wire `ConnectorCmd::Serve` to it in `main.rs`.
-  - **`testing::PairedWorker`.** `start(relay)`: a worker tempdir; `daemon::spawn(root, "w", Arc::new(FakeExecutor), "/nonexistent/dat".into())`; when `relay`, a `dat_relay::run(vec![listener], Limits::default())` on `127.0.0.1:0` and `connector::cli::relay_init(root, &format!("ws://{addr}"), false)`; a free port for `direct` (bind `127.0.0.1:0`, read the port, drop the listener); writes `connector: {listen: ["<direct>"]}` into `config/local/worker/profile.yaml` (so `make_code` puts it in codes); then spawns `connector::serve(root, None, fast)`, where `fast` has a 50 ms daemon poll and 50 ms → 200 ms backoff. `start` returns once the relay registered the room (poll `connector-state.json` for `connected`, 5 s) and the direct port answers. `admit` calls `Records::add` and then wakes the connector: in this task by restarting it; Task 6 replaces that with `controllers_changed`. `Drop` aborts the tasks.
+  - **`run(root)`:** `serve(root, Listen::FromProfile, Tuning::default())`; log `dat worker connector: <worker> on <addrs>; relay room <room> on <url>` at start. Wire `ConnectorCmd::Serve` to it in `main.rs`.
+  - **`testing::PairedWorker`.** `start(relay)`: a worker tempdir; `daemon::spawn(root, "w", Arc::new(FakeExecutor), "/nonexistent/dat".into())`; when `relay`, a `dat_relay::run(vec![listener], Limits::default())` on `127.0.0.1:0` and `connector::cli::relay_init(root, &format!("ws://{addr}"), false)`; a direct listener bound on `127.0.0.1:0` and kept (passed as `Listen::Bound`, no free-port race); writes `connector: {listen: ["<its address>"]}` into `config/local/worker/profile.yaml` (so `make_code` puts it in codes); then spawns `connector::serve(root, Listen::Bound(vec![listener]), fast)`, where `fast` has a 50 ms daemon poll, 50 ms → 200 ms backoff and a 2 s `handshake` (short enough to test, long enough for a loaded machine). `stop_connector`/`start_connector` keep the listener's address: `start_connector` rebinds it with `TcpListener::bind` (mio sets `SO_REUSEADDR`). `restart_relay` does the same for the relay's listener. `start` returns once the relay registered the room (poll `connector-state.json` for `connected`, 5 s) and the direct port answers. `admit` calls `Records::add` and then wakes the connector: in this task by restarting it; Task 6 replaces that with `controllers_changed`. `Drop` aborts the tasks.
 - [ ] **Step 4: Run the tests**
 
 Run: `cargo test -p dat --bin dat worker::connector`, then loop 10 times.
@@ -990,6 +1077,9 @@ Commit `feat(worker): the connector: admission, relay room, direct listeners and
   // worker::link (laptop side)
   /// XXpsk3 under the code's key and secret, then `pair`; the worker's `paired` reply.
   pub async fn pair_client(code: &WorkerCode, me: &Keypair, controller: &str) -> Result<Value>;
+  // worker::connector::cli (moved here from Task 6: the commit needs it)
+  /// `admin cancel_principal` on a fresh connector.sock session: how many ops, or None when no daemon runs.
+  pub async fn cancel_principal(root: &Path, principal: &str) -> Result<Option<u64>>;
   /// The worker refused this pairing attempt: why.
   #[derive(Debug)] pub struct PairRefused(pub String);
   ```
@@ -1088,7 +1178,7 @@ Commit `feat(worker): the connector: admission, relay room, direct listeners and
       w.open(&new, &w.endpoints(false, true)).await.unwrap();
       // The same laptop re-pairing with --replace revokes nothing.
       let mut c = LineClient::hello(w.open(&new, &w.endpoints(false, true)).await.unwrap(), "x").await;
-      c.send(&Msg::Start { id: "n1".into(), op: "agent_job".into(), args: serde_json::to_value(fake_job(&["x"; 50], 100)).unwrap() }).await;
+      c.send(&Msg::Start { id: "n1".into(), op: "agent_job".into(), args: serde_json::to_value(JobSpec { id: "job-new".into(), ..fake_job(&["x"; 50], 100) }).unwrap() /* job-1 belongs to the old key */ }).await;
       c.recv().await;
       let (code, owner) = owner(w.root.path(), true, vec![true]).await;
       link::pair_client(&code, &new, "new").await.unwrap();
@@ -1131,8 +1221,9 @@ Expected: compile errors naming `ctl`, `make_code`, `pair_client`.
        - `record_used_locked(Used { secret_sha256, key, exp, reply })`;
        - `remove_pending`.
 
-       After the lock: refresh `allowed` (closing the removed keys' connections with 4401), then for each removed key send `admin {"cancel_principal": key_principal(k)}` on a fresh `connector.sock` session and read its `{"ok":…}` (decision 8). Then `send_ctl(Paired(reply))` to the laptop and `Paired { controller }` to the waiter.
-  - **`link::pair_client(code, me, controller)`:** `ensure!(code.is_pairing())`; `connect_via(&code.endpoints(), "/v1/worker", "/v1/dial/", |l| connect_pair_keys(l, me, &code.key(), &secret, Purpose::Worker))`; `cap_json`; `send_ctl(Pair { controller })`; wait for `Paired(v)` → `Ok(v)` or `Refused { why }` → `Err(PairRefused(why))`, up to the code's expiry plus 30 s.
+       After the lock: refresh `allowed` (closing the removed keys' connections with 4401), then for each removed key call `cli::cancel_principal(root, &key_principal(k))` (decision 8; introduced here, reused by Task 6). Then `send_ctl(Paired(reply))` to the laptop and `Paired { controller }` to the waiter.
+  - **`cli::cancel_principal(root, p)`:** connect `connector_socket_path(root)`; on failure `Ok(None)`. Send `Msg::Admin(json!({"cancel_principal": p}))`, read one line within 10 s: `Msg::Ok(v)` → `Ok(Some(v["cancelled"]))`, `Msg::Error(e)` → `bail!`. The commit above, and Task 6's `controllers rm`, `rekey` and `unpair`, use it.
+  - **`link::pair_client(code, me, controller)`:** `ensure!(code.is_pairing())`; `connect_legs(&code.endpoints(), "/v1/worker", "/v1/dial/", |l| connect_pair_keys(l, me, &code.key(), &secret, Purpose::Worker))` (its `result`); `cap_json`; `send_ctl(Pair { controller })`; wait for `Paired(v)` → `Ok(v)` or `Refused { why }` → `Err(PairRefused(why))`, up to the code's expiry plus 30 s. A `ws::Refused("no pairing open")` in the handshake's error becomes `PairRefused("no pairing is open on the worker: the code expired, or its `dat worker pair` ended")`.
   - **`cli::make_code(root, o, now)`:**
     - load the worker key with `Keypair::load_or_create`;
     - the relay and room from `relay.json`;
@@ -1179,8 +1270,6 @@ Commit `feat(worker): dat worker pair with the owner's confirmation`.
   pub fn controllers(root: &Path, json: bool) -> Result<()>;           // name, fingerprint, paired_at, last_seen
   pub async fn controllers_rm(root: &Path, name: &str, keep_ops: bool) -> Result<String>;
   pub async fn rekey(root: &Path, keep_ops: bool, yes: bool) -> Result<String>;
-  /// `admin cancel_principal` on a fresh connector.sock session: how many ops, or None when no daemon runs.
-  pub async fn cancel_principal(root: &Path, principal: &str) -> Result<Option<u64>>;
   /// `systemctl --user restart dat-worker-connector.service` when that unit is active; else the line to print.
   pub fn restart_connector() -> String;
   ```
@@ -1282,7 +1371,7 @@ Expected: compile errors naming `controllers_rm`, `rekey`, `unpair_client`.
   - **`controllers(root, json)`:** `Records::list`; human rows `name  fingerprint  paired <local time>  last seen <local time|never>` (reuse `remote_cli::local_time` by making it `pub(crate)`), or `--json` as the list without `pubkey`/`last_hs`.
   - **`rekey(root, keep_ops, yes)`:** without `yes`, `bail!` listing the controllers it would remove and "pass --yes". With it: for each controller, `remove_key` and (unless `keep_ops`) `cancel_principal`; then remove `connector.key` and `Keypair::load_or_create` a new one; `notify_changed`; return the lines plus `restart_connector()` and "every laptop pairs again (`dat worker pair`)".
   - **`restart_connector()`:** `systemctl --user is-active --quiet dat-worker-connector.service` succeeds → `systemctl --user restart dat-worker-connector.service` and "restarted dat-worker-connector"; else "restart the connector (`dat worker connector serve`)". Under `cfg(test)` it never runs `systemctl` (a test must not restart a developer's real unit) and returns the second text. `relay_init` calls it after writing (replacing Task 2's fixed line).
-  - **`cancel_principal(root, p)`:** connect `connector_socket_path(root)`; on failure `Ok(None)`. Send `Msg::Admin(json!({"cancel_principal": p}))`, read one line within 10 s: `Msg::Ok(v)` → `Ok(Some(v["cancelled"]))`, `Msg::Error(e)` → `bail!`. The connector's own commits and unpairs use this same function.
+  - **`cancel_principal(root, p)`** is Task 5's; `controllers_rm`, `rekey` and the `Unpair` path reuse it.
   - **`main.rs`:** `WorkerCmd::Controllers { #[arg(long)] json: bool, #[command(subcommand)] action: Option<ControllersCmd> }` with `ControllersCmd::Rm { name, #[arg(long)] keep_ops: bool }`; `ConnectorCmd::Rekey { #[arg(long)] keep_ops: bool, #[arg(long)] yes: bool }`. Both on the worker.
   - **`testing::PairedWorker::admit`:** `Records::add`, then `ctl::notify_changed` (await `Done`).
 - [ ] **Step 4: Run the tests**
@@ -1394,5 +1483,5 @@ Commit `feat(worker): systemd units for the daemon and the connector`.
 - Task 1 (`crates/remote`) first: Tasks 3-6 use it.
 - Task 2 (`paircode.rs`, `connector/files.rs`, `cli.rs`) needs only `crates/remote`'s existing API and may run in parallel with Task 1.
 - Task 3 (`link.rs`) needs Task 1; it may run in parallel with Task 2.
-- Tasks 4 → 5 → 6 → 7 run in order: they share `connector/mod.rs`. Task 4 needs Plan R1a's Task 2; Task 6 needs R1a's Task 4.
+- Tasks 4 → 5 → 6 → 7 run in order: they share `connector/mod.rs`. Task 4 needs Plan R1a's Tasks 2-3; Tasks 5 and 6 need R1a's Task 4.
 - Plan R1c's Task 3 (`worker/paired.rs`) needs this plan's Task 4 (`link::open_client`); its `dat worker add --pair` (R1c Task 6) needs Task 5.

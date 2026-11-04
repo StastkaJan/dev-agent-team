@@ -44,8 +44,11 @@
 | 6 | `Forbidden` disarms the `CancelGuard` and never kills the connection. | A cancel for another principal's op would be refused as well; the run escalates with the reason. |
 | 7 | `dat worker rm` saves first and then sends `unpair` (best effort, 5 s) with the removed entry. | The removal can be refused (runs use it, pending cleanups, `run_on`); an `unpair` must never go out for a worker that stays configured. |
 | 8 | A `paired:` entry's `root` must be absolute without control characters; the shell-safe rule stays for `ssh:`/`command:`. | `root` comes from the worker's pairing reply and is "display and cleanup only" (§10.1); it never reaches a shell. |
-| 9 | `RemoteExecutor` writes `data/workers/<name>/link.json` `{via, at}` on each new connection. | The run detail's "via relay" (§11, Plan R1d) is read by `dat-api`, which has no connection of its own. |
-| 10 | Texts that tell a paired worker's owner how to fix images name `dat worker setup --local` (R2). Until R2 merges, R1's acceptance builds a paired worker's images once with a temporary `ssh:` entry and `dat worker setup <name>`. | R1 and R2 ship together (§14); R1 alone needs some way to build images, and the SSH setup already does. |
+| 9 | `RemoteExecutor::open` (and only it) writes `data/workers/<name>/link.json` `{via, at}` on each new executor connection; `ToolConn` probes never do. | The run detail's "via relay" (§11, Plan R1d) is read by `dat-api`, which has no connection of its own, and it must describe the runs' connection, not the 30 s status poll's (review I2). |
+| 10 | Texts that tell a paired worker's owner how to fix images name `dat worker setup --local` (R2). Until R2 merges, R1's acceptance builds a paired worker's images once **on the worker machine itself**: a temporary loopback entry `command: [dat, worker, rpc, --root, <root>]` in a laptop bundle there, and `dat worker setup <name>` (no SSH from the real laptop). | R1 and R2 ship together (§14); R1 alone needs some way to build images, and the loopback setup already does (review M12). |
+| 12 | `dat worker add --pair` validates the row it will save (`Worker::check` with a placeholder absolute root) and reads the save's revision **before** dialling. A save that still fails after the worker committed prints the recovery: the same code again within its 5 minutes (the worker answers from its used-code record), else `dat worker pair --replace` on the worker, which revokes nothing for the same key. | Spec §12's "a crash between the worker's commit and the laptop's save": the worker would otherwise keep a controller this laptop has no entry for (review I4). |
+| 13 | The code is read from stdin when `--pair -` is given; the app always passes it that way. | A pairing code carries the PSK, and `--pair=<code>` would sit in `/proc/<pid>/cmdline` for up to 5 minutes (review M16). |
+| 14 | `dat worker rm` skips the `unpair` when another profile of this laptop root has an entry with the same `paired.key`, and says so. | `client.key` is one per root, so the worker knows one controller for all of the root's profiles; an `unpair` from one would cut off the others (review M8). |
 | 11 | The laptop's scaling rate is 64 KiB/s in release builds and 256 KiB/s under `cfg(test)`. | As R1a decision 8: fast integration tests, the formula pinned by a unit test at the real rate. |
 
 ## Left to later plans
@@ -188,7 +191,8 @@ Expected: compile errors naming `Paired`, then the shared cases fail on the Rust
         anyhow::ensure!(p.key_bytes().is_some(), "`paired.key` must be a 32-byte key (base64)");
         match (&p.relay, &p.room) {
             (Some(u), Some(r)) => {
-                dat_remote::endpoint::check_relay_url(u).context("`paired.relay`")?;
+                // The error's own text must reach `to_string()`: the shared cases match on it.
+                dat_remote::endpoint::check_relay_url(u).map_err(|e| anyhow::anyhow!("`paired.relay`: {e}"))?;
                 anyhow::ensure!(dat_remote::endpoint::valid_room(r), "`paired.room` is not a relay room");
             }
             (None, None) => {}
@@ -240,8 +244,10 @@ Commit `feat(profile): paired workers in the local profile`.
   ```rust
   /// Nothing reaches the worker now (dial failure, 4404, 4429): wait.
   #[derive(Debug)] pub struct WorkerOffline { pub worker: String, pub why: String }
-  /// The worker is updating: at the connector hello (`at_start` false) or on `start` (true: no op was created).
-  #[derive(Debug)] pub struct WorkerUpdating { pub worker: String, pub text: String, pub at_start: bool }
+  /// The worker is updating. `why` reads after "<worker> is" ("updating dat to X, waiting for 1 job").
+  /// `op` is the op id whose `start` the daemon refused (no such op was created); `None` at the
+  /// connector hello.
+  #[derive(Debug)] pub struct WorkerUpdating { pub worker: String, pub why: String, pub op: Option<String> }
   #[derive(Debug)] pub struct KeyMismatch { pub worker: String }
   /// 4401 `unknown controller`: the worker no longer accepts this laptop.
   #[derive(Debug)] pub struct Unpaired { pub worker: String }
@@ -254,12 +260,14 @@ Commit `feat(profile): paired workers in the local profile`.
   pub fn settled_err(e: &anyhow::Error) -> bool;
   /// Returned at once by `RemoteExecutor::conn`, an Inbox escalation in Flow.
   pub fn escalates(e: &anyhow::Error) -> bool;
-  /// A start-time `WorkerUpdating`: the worker created no op, so Flow forgets `ctx.remote_op`.
-  pub fn no_op_created(e: &anyhow::Error) -> bool;
+  /// The op id a start-time `WorkerUpdating` names: that op was never created. Flow forgets
+  /// `ctx.remote_op` only when this is **its** op, never for a `blob_get` or fetch-back the
+  /// call made on the way (review I1).
+  pub fn refused_op(e: &anyhow::Error) -> Option<&str>;
   /// The laptop's text for a connector `refuse` (spec §8's rows).
   pub fn refusal(worker: &str, r: &super::worker::link::Refuse) -> anyhow::Error; // WorkerUpdating or WorkerRefused
   /// The text of the daemon's `updating: <to>, waiting for <N> jobs` for this worker.
-  pub fn updating_at_start(worker: &str, daemon_text: &str) -> WorkerUpdating;
+  pub fn updating_at_start(worker: &str, op: &str, daemon_text: &str) -> WorkerUpdating;
   ```
 
   Each type implements `Display` with its §8 text and `std::error::Error`.
@@ -272,8 +280,8 @@ Commit `feat(profile): paired workers in the local profile`.
     fn all_new(w: &str) -> Vec<anyhow::Error> {
         vec![
             WorkerOffline { worker: w.into(), why: "relay unreachable".into() }.into(),
-            WorkerUpdating { worker: w.into(), text: "x".into(), at_start: false }.into(),
-            WorkerUpdating { worker: w.into(), text: "x".into(), at_start: true }.into(),
+            WorkerUpdating { worker: w.into(), why: "x".into(), op: None }.into(),
+            WorkerUpdating { worker: w.into(), why: "x".into(), op: Some("op1".into()) }.into(),
             KeyMismatch { worker: w.into() }.into(),
             Unpaired { worker: w.into() }.into(),
             ClockSkew { worker: w.into() }.into(),
@@ -297,8 +305,8 @@ Commit `feat(profile): paired workers in the local profile`.
         assert_eq!(esc, [false, false, false, true, true, true, true, true]);
         assert!(escalates(&VersionMismatch { worker: "d".into(), theirs: 2 }.into()));
         assert!(!escalates(&WorkerLost { worker: "d".into(), secs: 1, last: "x".into() }.into()));
-        let nop: Vec<bool> = all_new("d").iter().map(no_op_created).collect();
-        assert_eq!(nop, [false, false, true, false, false, false, false, false]);
+        let nop: Vec<Option<&str>> = all_new("d").iter().map(refused_op).collect();
+        assert_eq!(nop, [None, None, Some("op1"), None, None, None, None, None]);
     }
 
     #[test]
@@ -309,8 +317,8 @@ Commit `feat(profile): paired workers in the local profile`.
         assert_eq!(text("updating", json!({"to": "0.1.0-alpha.7", "waiting_for": 2})), "desk-pc is updating dat to 0.1.0-alpha.7, waiting for 2 jobs");
         assert_eq!(text("updating", json!({"to": "0.1.0-alpha.7", "fetching": true})), "desk-pc is updating dat to 0.1.0-alpha.7 (downloading)");
         assert_eq!(text("updating", json!({"to": "0.1.0-alpha.7", "building": true})), "desk-pc is updating dat to 0.1.0-alpha.7 (building images)");
-        assert_eq!(text("updating", json!({})), "desk-pc's owner is installing dat there");
-        assert!(refusal("desk-pc", &r("updating", json!({}))).downcast_ref::<WorkerUpdating>().is_some_and(|u| !u.at_start));
+        assert_eq!(text("updating", json!({})), "desk-pc is being updated by its owner (installing dat there)");
+        assert!(refusal("desk-pc", &r("updating", json!({}))).downcast_ref::<WorkerUpdating>().is_some_and(|u| u.op.is_none()));
         assert_eq!(text("no_updater", json!({})), "desk-pc runs dat from a checkout without self-update; its owner must update it there");
         assert_eq!(text("images_missing", json!({})), "desk-pc's images don't match its dat release; its owner runs `dat worker setup --local` there");
         assert_eq!(text("auto_update_off", json!({})), "desk-pc's owner must run `dat worker update`");
@@ -323,12 +331,16 @@ Commit `feat(profile): paired workers in the local profile`.
         assert_eq!(text("something_new", json!({})), "desk-pc refused this laptop: something_new: d");
         let w = refusal("desk-pc", &r("no_updater", json!({})));
         assert_eq!(w.downcast_ref::<WorkerRefused>().map(|x| x.kind.as_str()), Some("no_updater"));
-        assert_eq!(Unpaired { worker: "desk-pc".into() }.to_string(), "desk-pc no longer accepts this laptop: pair again");
+        assert_eq!(Unpaired { worker: "desk-pc".into() }.to_string(),
+            "desk-pc no longer accepts this laptop: pair again (`dat worker pair` on desk-pc, then `dat worker add desk-pc --pair <code>` here)");
         assert_eq!(KeyMismatch { worker: "desk-pc".into() }.to_string(),
-            "desk-pc's key changed or the relay connected another machine; re-pair if the worker was re-keyed");
-        assert_eq!(ClockSkew { worker: "desk-pc".into() }.to_string(), "this laptop's clock is off from desk-pc's by more than 10 min");
-        let u = updating_at_start("desk-pc", "updating: 0.1.0-alpha.7, waiting for 1 job");
-        assert!(u.at_start && u.to_string() == "desk-pc is updating dat to 0.1.0-alpha.7, waiting for 1 job");
+            "desk-pc's key changed or the relay connected another machine; re-pair if the worker was re-keyed (`dat worker pair` on desk-pc)");
+        assert_eq!(ClockSkew { worker: "desk-pc".into() }.to_string(),
+            "this laptop's clock is off from desk-pc's by more than 10 min: turn on time sync on both (`timedatectl set-ntp true`)");
+        let u = updating_at_start("desk-pc", "op9", "updating: 0.1.0-alpha.7, waiting for 1 job");
+        assert_eq!(u.op.as_deref(), Some("op9"));
+        assert_eq!(u.why, "updating dat to 0.1.0-alpha.7, waiting for 1 job", "no double space, no name");
+        assert_eq!(u.to_string(), "desk-pc is updating dat to 0.1.0-alpha.7, waiting for 1 job");
     }
     ```
 
@@ -337,7 +349,7 @@ Commit `feat(profile): paired workers in the local profile`.
     ```rust
     #[test]
     fn updating_waits_and_the_escalations_do_not() {
-        let up: anyhow::Error = crate::worker::WorkerUpdating { worker: "w".into(), text: "w is updating dat to X, waiting for 1 job".into(), at_start: true }.into();
+        let up: anyhow::Error = crate::worker::WorkerUpdating { worker: "w".into(), why: "updating dat to X, waiting for 1 job".into(), op: Some("o".into()) }.into();
         assert_eq!(wait_cause(&up), Some(("w".into(), "w is updating dat to X, waiting for 1 job".into())));
         for e in [anyhow::Error::from(crate::worker::Unpaired { worker: "w".into() }), crate::worker::KeyMismatch { worker: "w".into() }.into(),
                   crate::worker::Forbidden { worker: "w".into(), detail: "x".into() }.into()] {
@@ -346,8 +358,9 @@ Commit `feat(profile): paired workers in the local profile`.
         }
         let off = crate::flow::probe_failed("w", crate::worker::WorkerOffline { worker: "w".into(), why: "relay unreachable".into() }.into());
         assert!(off.downcast_ref::<HostUnavailable>().is_some_and(|u| u.why.contains("offline")));
-        let upd = crate::flow::probe_failed("w", crate::worker::WorkerUpdating { worker: "w".into(), text: "w is updating dat to X".into(), at_start: false }.into());
-        assert_eq!(upd.downcast_ref::<HostUnavailable>().map(|u| u.why.as_str()), Some("w is updating dat to X"));
+        let upd = crate::flow::probe_failed("w", crate::worker::WorkerUpdating { worker: "w".into(), why: "updating dat to X".into(), op: None }.into());
+        assert_eq!(upd.downcast_ref::<HostUnavailable>().map(|u| u.why.as_str()), Some("updating dat to X"), "`why` reads after \"worker w is\"");
+        assert_eq!(upd.to_string(), "worker w is updating dat to X");
     }
     ```
 
@@ -358,17 +371,18 @@ Run: `cargo test -p dat --bin dat worker::tests`
 Expected: compile errors naming the new types.
 
 - [ ] **Step 3: Implement.**
-  - **Displays** (spec §8): `WorkerOffline` → `worker {w} offline ({why})`; `WorkerUpdating` → `{text}`; `KeyMismatch`, `Unpaired`, `ClockSkew` as in the test; `WorkerRefused` → `{text}`; `Forbidden` → `worker {w} refused: forbidden: {detail} (a bug or an attack: this laptop asked for another laptop's op)`.
+  - **Displays** (spec §8): `WorkerOffline` → `worker {w} offline ({why})`; `WorkerUpdating` → `{worker} is {why}`; `KeyMismatch`, `Unpaired`, `ClockSkew` as in the test; `WorkerRefused` → `{text}`; `Forbidden` → `worker {w} refused: forbidden: {detail} (a bug or an attack: this laptop asked for another laptop's op)`.
   - **`settled_err`:** none of `WorkerLost`, `VersionMismatch`, `WorkerOffline`, `WorkerUpdating`, `KeyMismatch`, `Unpaired`, `ClockSkew`, `WorkerRefused`, `Forbidden` is in `e`. Keep the doc comment and add the new types.
   - **`escalates`:** any of `VersionMismatch`, `KeyMismatch`, `Unpaired`, `ClockSkew`, `WorkerRefused`, `Forbidden`.
   - **`refusal(worker, r)`:**
-    - `updating`: with `to`, the text is `"{w} is updating dat to {to}"` plus `", waiting for N job(s)"` (`waiting_for`), `" (downloading)"` (`fetching`) or `" (building images)"` (`building`); without `to`, `"{w}'s owner is installing dat there"`. Returns `WorkerUpdating { at_start: false }`.
+    - `updating`: with `to`, the text is `"{w} is updating dat to {to}"` plus `", waiting for N job(s)"` (`waiting_for`), `" (downloading)"` (`fetching`) or `" (building images)"` (`building`); without `to`, `why` is `"being updated by its owner (installing dat there)"`. `why` never names the worker; `Display` is `"{worker} is {why}"`. Returns `WorkerUpdating { op: None }`.
     - Every other kind returns `WorkerRefused` with §8's laptop text, `{version}` and `{why}` read from `extra`. An unknown kind: `"{w} refused this laptop: {kind}: {detail}"`.
-  - **`updating_at_start(worker, t)`:** strip `proto::UPDATING`, then the text is `"{worker} is updating dat to {rest}"`; `at_start: true`.
+  - **`updating_at_start(worker, op, t)`:** strip `proto::UPDATING` and `trim_start()` the rest (R1a's text has a space after the colon); `why = format!("updating dat to {rest}")`; `op: Some(op)`.
   - **`host::wait_cause`:** add, before `WorkerLost`: `if let Some(u) = e.downcast_ref::<crate::worker::WorkerUpdating>() { return Some((u.worker.clone(), u.to_string())) }`.
-  - **`flow::probe_failed(host, e)`:** `if crate::worker::escalates(&e) { return e }`; a `WorkerUpdating` becomes `HostUnavailable { why: u.to_string() }`; everything else keeps today's `unreachable: {e:#}`.
-  - **Flow's agent job error path** (:955): `if crate::worker::settled_err(&e) || crate::worker::no_op_created(&e) { self.forget_op(key, ctx, &*exec, op.as_deref())?; }`. The `job_finished` event above it keeps `"op": verdict`, which stays `None` here: no `job_lost`, no `discard_work`. Add a comment citing spec §6.5 ("no op was created: the fresh start after the update runs the stage from the top").
-  - **`worktree_intent` sites** (:1549, :2119): `if crate::worker::settled_err(&e) || crate::worker::no_op_created(&e)`.
+  - **`flow::probe_failed`'s `HostUnavailable`** for a `WorkerUpdating` takes `why: u.why.clone()` (the text after "worker <host> is", `host.rs:96-97`), so neither the Display nor `ctx.note` repeats the name (review M3).
+  - **`flow::probe_failed(host, e)`:** `if crate::worker::escalates(&e) { return e }`; a `WorkerUpdating` becomes `HostUnavailable { why: u.why.clone() }`; everything else keeps today's `unreachable: {e:#}`.
+  - **Flow's agent job error path** (:955): `if crate::worker::forgets(op.as_deref(), &e) { self.forget_op(key, ctx, &*exec, op.as_deref())?; }`, where `pub fn forgets(op: Option<&str>, e: &anyhow::Error) -> bool { settled_err(e) || (op.is_some() && refused_op(e) == op) }` lives in `worker/mod.rs`. A refusal of any other op id (the `blob_get` that fetches a spilled result, a fetch-back) keeps `ctx.remote_op`: the agent op exists and is followed again after the drain. The `job_finished` event above it keeps `"op": verdict`, which stays `None` here: no `job_lost`, no `discard_work`. Add a comment citing spec §6.5 ("no op was created: the fresh start after the update runs the stage from the top").
+  - **`worktree_intent` sites** (:1549, :2119): `if crate::worker::settled_err(&e) || crate::worker::refused_op(&e).is_some()`. A `prepare_worktree` call makes exactly one op, and its result (a path) is never a blob, so a refused op there is the prepare itself.
 - [ ] **Step 4: Run the tests**
 
 Run: `cargo test -p dat --bin dat worker::`, `cargo test -p dat --bin dat host`, `cargo test -p dat --bin dat flow`.
@@ -402,7 +416,7 @@ Commit `feat(worker): typed paired-worker errors and which of them wait`.
   /// The entry's endpoints, without `direct` while `data/workers/<name>/direct-failed` is under 5 min old.
   pub fn endpoints(root: &Path, name: &str, p: &Paired) -> Endpoints;
   /// Dial, IK, hello and pump (R1b's `link::open_client`), failures as typed errors; records
-  /// a direct failure or success and `data/workers/<name>/link.json` `{via, at}`.
+  /// a direct failure (also when the whole open fails) or a direct success. Never `link.json`.
   pub async fn open(root: &Path, name: &str, p: &Paired) -> Result<link::Opened>;
   /// What a dial or handshake failure means (decision 4).
   pub fn classify(name: &str, e: anyhow::Error) -> anyhow::Error;
@@ -436,6 +450,11 @@ Commit `feat(worker): typed paired-worker errors and which of them wait`.
       assert_eq!(reaped.removed, ["K-1"]);
       let link: serde_json::Value = serde_json::from_slice(&std::fs::read(laptop.path().join("data/workers/desk/link.json")).unwrap()).unwrap();
       assert_eq!(link["via"], "relay");
+      // A status probe on another path doesn't rewrite what the runs' connection is.
+      let w2 = crate::profile::Worker { ssh: None, command: None, root: "/w".into(), jobs: 1, drain: false, paired: Some(entry(&w, true, true)) };
+      crate::worker::client::ToolConn::connect(laptop.path(), "desk", &w2, "x").await.unwrap();
+      let again: serde_json::Value = serde_json::from_slice(&std::fs::read(laptop.path().join("data/workers/desk/link.json")).unwrap()).unwrap();
+      assert_eq!(again, link);
   }
 
   #[tokio::test]
@@ -471,6 +490,9 @@ Commit `feat(worker): typed paired-worker errors and which of them wait`.
       assert!(c(dat_remote::ws::Refused("key mismatch".into()).into()).is::<crate::worker::KeyMismatch>());
       assert!(c(dat_remote::ws::Refused("replayed handshake".into()).into()).is::<crate::worker::WorkerOffline>());
       assert!(c(dat_remote::noise::KeyMismatch("x").into()).is::<crate::worker::KeyMismatch>());
+      // classify sees only the relay leg's error when there is a relay (R1b `connect_legs`), so a
+      // direct-leg "key mismatch" never reaches it; R1b's
+      // `a_wrong_direct_machine_never_decides_the_outcome` pins that.
       let busy = c(dat_remote::ws::RelayClosed("relay busy").into());
       assert!(busy.downcast_ref::<crate::worker::WorkerOffline>().is_some_and(|o| o.why.contains("relay busy")));
       let refuse = crate::worker::link::Refuse { kind: "no_updater".into(), detail: String::new(), extra: Default::default() };
@@ -497,12 +519,13 @@ Expected: compile errors (the module and `Transport::Paired` don't exist).
     let eps = endpoints(root, name, p);
     let hello = link::Hello { proto: proto::VERSION, release: link::release(), images: super::stale::expected(root, name) };
     let opened = link::open_client(&eps, &key, &me, &hello).await.map_err(|e| classify(name, e))?;
-    // direct-failed: written when eps had a direct address and the connection went via the relay;
-    // removed when it went direct. link.json: {"via": "direct"|"relay", "at": now}.
+    // direct-failed: written whenever the direct leg failed (`opened.direct_failed`, or the
+    // `link::DirectFailed(true)` context of a failed open: review M5); removed when it went direct.
     Ok(opened)
     ```
 
-    A dial with no relay and a dead direct address fails as `WorkerOffline` and writes `direct-failed` too, but `endpoints` keeps `direct` when there is no relay to fall back on (else the entry would have no path at all).
+    A dial with no relay and a dead direct address fails as `WorkerOffline` and writes `direct-failed` too, but `endpoints` keeps `direct` when there is no relay to fall back on (else the entry would have no path at all). An open cancelled by its caller (the 10 s `PROBE_LIMIT`) records nothing: a stated limit.
+  - **`link.json`** is written by `RemoteExecutor::open` after `paired::open` returns, never by `paired::open` (decision 9).
   - **`classify(name, e)`:** walk `e.chain()`:
     - `link::Refusal(r)` → `super::refusal(name, &r.0)`;
     - `noise::KeyMismatch` → `KeyMismatch`;
@@ -548,7 +571,7 @@ Commit `feat(worker): Transport::Paired, an in-process Noise transport to paired
 **Interfaces:**
 - Produces: no new items. Behaviour:
   - `conn()` returns every `escalates(&e)` error at once; `WorkerOffline`, a hello-time `WorkerUpdating` and anything else are retried until `give_up`, then `WorkerLost { last }` carries their text.
-  - `call_on` turns `Started { status: "error: updating: …" }` into `Err(updating_at_start(..))`, and `"error: forbidden: …"` or a follow `Result { err: "forbidden: …" }` into `Err(Forbidden)`.
+  - `call_on` turns `Started { status: "error: updating: …" }` into `Err(updating_at_start(&self.name, id, ..))` (the id of the op whose start was refused), and `"error: forbidden: …"` or a follow `Result { err: "forbidden: …" }` into `Err(Forbidden)`.
   - `call_inner`/`call_once` return those two with the `CancelGuard` disarmed, without `conn.kill()`, sleep or retry.
 - Consumes: Task 2's types; R1a's daemon refusals.
 
@@ -567,8 +590,8 @@ Commit `feat(worker): Transport::Paired, an in-process Noise transport to paired
         assert_eq!(admin.recv().await, Some(Msg::Drained(true)));
         let e = r.git(Path::new("/x"), GitOp::Head).await.unwrap_err();
         let u = e.downcast_ref::<crate::worker::WorkerUpdating>().expect("a typed wait");
-        assert!(u.at_start && u.text.contains("waiting for 1 job"), "{u}");
-        assert!(!crate::worker::settled_err(&e) && crate::worker::no_op_created(&e));
+        assert!(u.op.is_some() && u.why.contains("waiting for 1 job"), "{u}");
+        assert!(!crate::worker::settled_err(&e) && crate::worker::refused_op(&e).is_some());
         assert!(Arc::ptr_eq(&before, &r.live_conn().unwrap()), "the connection stayed up");
         assert!(std::fs::read_dir(laptop.path().join("data/workers/w/pending-cancels")).map_or(0, |d| d.count()) == 0, "nothing to cancel");
         assert!(running.await.unwrap().is_ok(), "the running op's follow was never interrupted");
@@ -634,7 +657,7 @@ Commit `feat(worker): Transport::Paired, an in-process Noise transport to paired
         let mut ok = None;
         for _ in 0..50 {
             match app.agent("W-1", &mut ctx, "lead", json!({"script_lines": 1})).await {
-                Err(e) if crate::worker::no_op_created(&e) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                Err(e) if crate::worker::refused_op(&e).is_some() => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
                 r => { ok = Some(r); break }
             }
         }
@@ -644,6 +667,30 @@ Commit `feat(worker): Transport::Paired, an in-process Noise transport to paired
     ```
 
     Also run one step through `app.step` with the drain held: the run lands in `WAITING_HOST` with `ctx.note` containing "updating dat to 0.1.0-alpha.7". Copy the state setup of `an_unreachable_worker_makes_the_run_wait_then_resume_where_it_was` (save the run at `Chunks`).
+  - In `remote.rs` tests, the review's C1/I1 case: a finished agent op whose result is spilled, fetched while a drain is held.
+
+    ```rust
+    #[tokio::test]
+    async fn a_spilled_result_is_fetched_during_a_drain_and_the_op_is_kept() {
+        let (laptop, worker, d, r) = pair().await;
+        let r = Arc::new(r);
+        // `FakeExecutor` returns `input.output`: over BLOB_INLINE_MAX, so the daemon spills it.
+        let mut spec = job(&lines(3), 300);
+        spec.input["output"] = json!({"big": "b".repeat(1_200_000)});
+        let follow = { let r = r.clone(); tokio::spawn(async move {
+            r.agent_job(spec, "big-op", &mut |_: &str, _: &Signal| {}, Arc::new(|_: &str, _: Value| {})).await
+        }) };
+        assert_eq!(status_becomes(&d, "big-op", "running").await, "running");
+        let mut admin = crate::worker::testing::Client::admin(&daemon::connector_socket_path(worker.path()), json!({"drain": {"to": "x"}})).await;
+        assert_eq!(admin.recv().await, Some(Msg::Drained(true)));
+        let out = follow.await.unwrap().expect("blob_get of the finished op is admitted while drained (R1a decision 3)");
+        assert_eq!(out.output.unwrap()["big"].as_str().map(str::len), Some(1_200_000));
+        let _ = laptop;
+        drop(admin);
+    }
+    ```
+
+    And in `worker/mod.rs` tests: `refused_op` of a `WorkerUpdating { op: Some("blob-op") }` is `Some("blob-op")`, which differs from the agent op `"big-op"`, so Flow's condition (`refused_op(&e) == op.as_deref()`) keeps the agent op. Write it as a unit test of a small `fn forgets(op: Option<&str>, e: &anyhow::Error) -> bool` that `flow.rs` calls.
 - [ ] **Step 2: Run the tests and check they fail**
 
 Run: `cargo test -p dat --bin dat worker::remote`, then `cargo test -p dat --bin dat flow::tests::a_drain`.
@@ -656,7 +703,7 @@ Expected: the `updating` test fails: today the start error is a verdict (`Verdic
     ```rust
     if let Some(e) = status.strip_prefix("error: ") {
         if e.starts_with(proto::UPDATING) {
-            return Err(crate::worker::updating_at_start(&self.name, e).into());
+            return Err(crate::worker::updating_at_start(&self.name, id, e).into());
         }
         if let Some(d) = e.strip_prefix(proto::FORBIDDEN) {
             return Err(crate::worker::Forbidden { worker: self.name.clone(), detail: d.trim().into() }.into());
@@ -670,7 +717,7 @@ Expected: the `updating` test fails: today the start error is a verdict (`Verdic
 
     ```rust
     let r = self.call_on(&conn, id, op, args, &mut gate, Some(&mut state), on_event).await;
-    if r.as_ref().is_err_and(|e| crate::worker::no_op_created(e) || e.is::<crate::worker::Forbidden>()) {
+    if r.as_ref().is_err_and(|e| crate::worker::refused_op(e) == Some(id) || e.is::<crate::worker::Forbidden>()) {
         guard.armed = false; // nothing to cancel: no op, or another laptop's
     }
     match r? {
@@ -703,8 +750,10 @@ Commit `feat(worker): updating and forbidden refusals keep the connection and th
   ```rust
   /// Half the 1 Mbit/s floor; 256 KiB/s in tests (decision 11).
   const PAIRED_RATE: u64 = if cfg!(test) { 256 << 10 } else { 64 << 10 };
-  /// `max(base, bytes / rate)`.
-  fn scaled_by(base: Duration, bytes: u64, rate: u64) -> Duration;
+  /// `max(base, ceil(encoded_bytes / rate))`: the bytes as they travel (a line as written,
+  /// a blob as base64). R1a's daemon-side `scaled_by` takes **raw** bytes and encodes inside;
+  /// this one doesn't, hence the other name.
+  fn scaled_encoded(base: Duration, encoded_bytes: u64, rate: u64) -> Duration;
   /// One line's write deadline: `WRITE_STALL`, or scaled on a paired connection.
   fn write_deadline(len: usize, scaled: bool) -> Duration;
   /// The blob collector's limit: 600 s, or scaled by the base64 size on a paired connection.
@@ -720,9 +769,9 @@ Commit `feat(worker): updating and forbidden refusals keep the connection and th
   fn paired_deadlines_scale_with_size() {
       let rate = 64 << 10;
       let stall = Duration::from_secs(25);
-      assert_eq!(scaled_by(stall, 1 << 20, rate), stall, "a 1 MiB line keeps 25 s");
-      assert_eq!(scaled_by(stall, 4 << 20, rate).as_secs(), 64, "a 4 MiB line at the floor");
-      let blob = scaled_by(Duration::from_secs(600), (256u64 << 20).div_ceil(3) * 4, rate);
+      assert_eq!(scaled_encoded(stall, 1 << 20, rate), stall, "a 1 MiB line keeps 25 s");
+      assert_eq!(scaled_encoded(stall, 4 << 20, rate).as_secs(), 64, "a 4 MiB line at the floor");
+      let blob = scaled_encoded(Duration::from_secs(600), (256u64 << 20).div_ceil(3) * 4, rate); // ceil(5461.3)
       assert_eq!(blob.as_secs(), 5462, "a 256 MiB blob, as base64");
       assert_eq!(write_deadline(1 << 20, false), WRITE_STALL);
       assert_eq!(blob_deadline(1 << 20, false), Duration::from_secs(600));
@@ -794,11 +843,11 @@ Commit `feat(worker): updating and forbidden refusals keep the connection and th
 - [ ] **Step 2: Run the tests and check they fail**
 
 Run: `cargo test -p dat --bin dat worker::remote`
-Expected: compile errors naming `scaled_by` and `write_deadline`; once they exist, the paired write test fails at `WRITE_STALL`.
+Expected: compile errors naming `scaled_encoded` and `write_deadline`; once they exist, the paired write test fails at `WRITE_STALL`.
 
 - [ ] **Step 3: Implement.**
   - **`Conn::write`:** encode once (`let mut line = proto::encode(&m); line.push('\n');`), then `timeout(write_deadline(line.len(), self.scaled), async { w.write_all(line.as_bytes()).await?; w.flush().await })`. Keep the stall log line, with the deadline it used.
-  - **`get_blob`** (:969): `tokio::time::timeout(blob_deadline(r.size, conn.scaled), collect)`, where `blob_deadline(size, true) = scaled_by(600 s, size.div_ceil(3) * 4, PAIRED_RATE)`.
+  - **`get_blob`** (:969): `tokio::time::timeout(blob_deadline(r.size, conn.scaled), collect)`, where `blob_deadline(size, true) = scaled_encoded(600 s, size.div_ceil(3) * 4, PAIRED_RATE)`, with `div_ceil` for the seconds.
   - The uploaders' retries (`put_blob` :935-942, `ship_files` :1161-1166) are unchanged: only `Transient` is retried (spec §6.2 "Retries stay as today").
 - [ ] **Step 4: Run the tests**
 
@@ -848,7 +897,7 @@ Commit `feat(worker): size-scaled deadlines and byte liveness on paired connecti
 
   ```text
   dat worker add <name> --ssh <u@h[:p]> --worker-root <dir> [--jobs N]      (unchanged)
-  dat worker add <name> --pair <code> [--jobs N] [--json]
+  dat worker add <name> --pair <code|-> [--jobs N] [--json]     (`-`: the code on stdin)
   dat worker add <name> --update-endpoints <code>
   ```
 
@@ -903,11 +952,20 @@ Commit `feat(worker): size-scaled deadlines and byte liveness on paired connecti
       let (code, owner) = crate::worker::testing::owner_confirms(w.root.path(), false, vec![true]).await;
       add_paired(laptop.path(), &conn, "desk", &code.encode(), 1, false).await.unwrap();
       owner.await.unwrap();
-      let opts = crate::worker::connector::cli::PairOpts { replace: false, endpoints_only: true, direct: Some(w.direct.clone()), json: true };
-      let eps = crate::worker::connector::cli::make_code(w.root.path(), &opts, crate::db::now()).unwrap();
+      let before = profile::load(laptop.path(), "t").unwrap().workers["desk"].paired.clone().unwrap();
+      assert_eq!(before.direct.as_deref(), Some(w.direct.as_str()), "the pairing code carried the direct listener");
+      // An endpoints code with the relay only: a visible change.
+      let mut eps = crate::worker::connector::cli::make_code(w.root.path(),
+          &crate::worker::connector::cli::PairOpts { replace: false, endpoints_only: true, direct: None, json: true }, crate::db::now()).unwrap();
+      eps.direct = None;
       update_endpoints(laptop.path(), &conn, "desk", &eps.encode()).await.unwrap();
       let saved = profile::load(laptop.path(), "t").unwrap().workers["desk"].paired.clone().unwrap();
-      assert_eq!(saved.direct.as_deref(), Some(w.direct.as_str()));
+      assert_eq!((saved.direct.as_deref(), &saved.key), (None, &before.key), "endpoints changed, pin kept");
+      // New endpoints that don't answer are never saved.
+      let mut dead = eps.clone();
+      dead.relay = Some("ws://127.0.0.1:9".into());
+      assert!(update_endpoints(laptop.path(), &conn, "desk", &dead.encode()).await.is_err());
+      assert_eq!(profile::load(laptop.path(), "t").unwrap().workers["desk"].paired.clone().unwrap(), saved);
       let mut wrong = eps.clone();
       wrong.worker_pubkey = B64.encode([5u8; 32]);
       assert!(update_endpoints(laptop.path(), &conn, "desk", &wrong.encode()).await.unwrap_err().to_string().contains("another worker key"));
@@ -922,6 +980,30 @@ Commit `feat(worker): size-scaled deadlines and byte liveness on paired connecti
       rm(laptop.path(), &conn, "desk", false).await.unwrap();
       let left = dat_remote::server::store::Records { dir: &crate::worker::connector::files::dir(w.root.path()), file: "controllers.json" }.list().unwrap();
       assert!(left.is_empty(), "the worker forgot this laptop");
+  }
+
+  /// Spec §12: a crash between the worker's commit and the laptop's save. The same code again saves.
+  #[tokio::test]
+  async fn a_save_lost_after_the_commit_is_recovered_with_the_same_code() {
+      let (laptop, conn, w) = laptop_and_worker().await;
+      let (code, owner) = crate::worker::testing::owner_confirms(w.root.path(), false, vec![true]).await;
+      // The worker commits; the laptop "crashes" before its save (the test calls only the pairing).
+      let me = crate::worker::paired::laptop_key(laptop.path()).unwrap();
+      crate::worker::link::pair_client(&code, &me, "laptop").await.unwrap();
+      owner.await.unwrap();
+      assert!(profile::load(laptop.path(), "t").unwrap().workers.is_empty());
+      add_paired(laptop.path(), &conn, "desk", &code.encode(), 1, false).await.unwrap();
+      assert!(profile::load(laptop.path(), "t").unwrap().workers.contains_key("desk"), "saved without asking the owner again");
+  }
+
+  #[tokio::test]
+  async fn add_pair_refuses_a_bad_row_before_it_dials() {
+      let (laptop, conn, w) = laptop_and_worker().await;
+      let code = crate::worker::connector::cli::make_code(w.root.path(),
+          &crate::worker::connector::cli::PairOpts { replace: false, endpoints_only: false, direct: None, json: true }, crate::db::now()).unwrap();
+      assert!(add_paired(laptop.path(), &conn, "local", &code.encode(), 1, false).await.unwrap_err().to_string().contains("reserved"));
+      assert!(dat_remote::server::store::Records { dir: &crate::worker::connector::files::dir(w.root.path()), file: "controllers.json" }
+          .list().unwrap().is_empty(), "nothing reached the worker");
   }
 
   #[tokio::test]
@@ -944,21 +1026,22 @@ Expected: compile errors naming `add_paired`, `update_endpoints`, `owner_confirm
 
 - [ ] **Step 3: Implement.**
   - **`ToolConn::connect(root, name, w, client)`.** With `w.paired`: `paired::open(root, name, p)`, then `over_group(name, o.r, o.w, client, None, Default::default())` and set `via = Some(o.via)`. Otherwise today's body (`via: None`). Update the callers: `cli.rs:130`, `status.rs:569` (thread `root` from `status_all` into `probe`), `setup.rs:504` and `:525`.
+  - **Fix hints for paired rows** (review M13): `status::summary`'s stale-images tail (`status.rs:683`), `doctor_rows`' "`dat worker setup {}` fixes what it can" (`status.rs:635`), `stale::mark` (`stale.rs:131-138`) and `check_rows`' stale judgement take a `paired: bool` (from `w.paired.is_some()` or `WorkerStatus`, which gains `paired: bool`) and name `dat worker setup --local` on the worker instead. A test per site: a paired status with a stale image never says `dat worker setup desk`.
   - **`status::probe`:** set `s.via = c.via.map(|v| v.as_str().to_string())`. `summary`: after "reachable in N ms", add `via relay`/`via direct` when set. For an unreachable paired worker, `s.error` is the typed error's text.
   - **`cli::connection_fix`:** for `w.paired.is_some()` return `e` unchanged: the typed texts already name their fix. In `check_rows`, the `Connection` row says `handshake in N ms via relay` when `c.via` is set; the `dat` row for a paired worker whose version differs says "{v} on the worker, {here} here: its owner updates dat there".
   - **`add_paired(root, conn, name, code, jobs, json)`:**
-    1. `WorkerCode::decode(code)`; `ensure!(c.is_pairing(), "this is an endpoints code: \`dat worker add {name} --update-endpoints <code>\`")`; `ensure!(c.exp > now, "the code expired; ask the worker's owner for a new one (\`dat worker pair\`)")`; the name is free (as `add` checks, :84).
+    1. `WorkerCode::decode(code)`; `ensure!(c.is_pairing(), "this is an endpoints code: \`dat worker add {name} --update-endpoints <code>\`")`; `ensure!(c.exp > now, "the code expired; ask the worker's owner for a new one (\`dat worker pair\`)")`; the name is free (as `add` checks, :84). Then (decision 12) build the row with a placeholder root `/pending` and run `Worker::check(name)` on it, and read `settings::workers_read(root)`'s revision: any refusal happens here, before the worker is contacted. A code of `-` is read from stdin first (one line, trimmed; decision 13).
     2. `let me = paired::laptop_key(root)?;` print `confirm on the worker: this laptop's key is <fingerprint>` (or, with `json`, `{"fingerprint": fp, "worker": c.name}`) and flush.
-    3. `link::pair_client(&c, &me, &crate::worker::hostname())`, up to 3 attempts while the code is valid, retrying only errors that are neither `PairRefused` nor `noise::KeyMismatch` (a lost reply: R1b's used-code retry answers it). A `KeyMismatch` → `bail!("the worker answering this code has another key than the code names: …")`; `PairRefused(why)` → `bail!("{} refused the pairing: {why}", c.name)`.
-    4. Save with `edit(…)`: a `WorkerRow { name, ssh: None, command: None, root: reply["root"], jobs, drain: false, paired: Some(Paired { key: c.worker_pubkey, relay: c.relay, room: c.room, direct: c.direct }) }`. The message: `paired worker {name} ({reply.worker}, dat {release}); next: \`dat worker check {name}\``.
+    3. `link::pair_client(&c, &me, &crate::worker::hostname())`, up to 3 attempts while the code is valid, retrying errors that are neither `PairRefused` nor `noise::KeyMismatch` (a lost reply: R1b's used-code retry answers it), and also `PairRefused` whose text says "another laptop is being confirmed" (a previous attempt of ours that a relay blip ended), with 5 s, 10 s, 20 s waits while the code is valid (review M7). A `KeyMismatch` → `bail!("the worker answering this code has another key than the code names: …")`; `PairRefused(why)` → `bail!("{} refused the pairing: {why}", c.name)`.
+    4. Save with `edit(…)`: a `WorkerRow { name, ssh: None, command: None, root: reply["root"], jobs, drain: false, paired: Some(Paired { key: c.worker_pubkey, relay: c.relay, room: c.room, direct: c.direct }) }`. The message: `paired worker {name} ({reply.worker}, dat {release}); next: \`dat worker check {name}\``. The reply's `root` must pass `Worker::check` (absolute); a failing save after the commit ends with the recovery text of decision 12.
     5. With `json`, finish with `{"done": true, "ok": true}`, or `{"done": true, "ok": false, "error": …}` and exit code 0 (as `setup::run_cli` does, `setup.rs:590-623`).
   - **`update_endpoints(root, conn, name, code)`:**
     - decode the code; a pairing code is accepted too, and its secret ignored;
     - the entry exists and is paired;
     - `ensure!(c.worker_pubkey == entry.key, "this code is for another worker key than {name}'s pin; if the worker was re-keyed, pair it again")`;
-    - `paired::open(root, name, &new)` succeeds (drop it), then save `new` with `edit`.
-  - **`rm`:** read the entry first; do the existing `edit_with` removal; then, when it was paired, `tokio::time::timeout(5 s, link::unpair_client(&entry.endpoints(), &key, &me))`. Print "told {name} to forget this laptop", or "couldn't reach {name}: its owner can remove this laptop there (`dat worker controllers rm {hostname}`)". `main.rs` awaits it (`rm` becomes async).
-  - **`main.rs` `Add`:** `ssh: Option<String>`, `worker_root: Option<String>`, `pair: Option<String>`, `update_endpoints: Option<String>`, `jobs`, `json`. Use clap groups: exactly one of `--ssh`, `--pair`, `--update-endpoints`; `--worker-root` is required with `--ssh` and refused otherwise. Dispatch to `add`, `add_paired` or `update_endpoints`.
+    - open the **unfiltered** `new.endpoints()` (not `paired::endpoints`, which may drop the new direct address behind an old `direct-failed` mark; review M6) with the same classification as `paired::open`, drop it, remove `data/workers/<name>/direct-failed`, then save `new` with `edit`.
+  - **`rm`:** read the entry first; do the existing `edit_with` removal; then, when it was paired and no other profile under `profiles/` and `config/local/` has an entry with the same `paired.key` (decision 14; else print "kept this laptop's pairing on {name}: profile P still uses it"), `tokio::time::timeout(5 s, link::unpair_client(&entry.endpoints(), &key, &me))`. Print "told {name} to forget this laptop", or "couldn't reach {name}: its owner can remove this laptop there (`dat worker controllers rm {hostname}`)". `main.rs` awaits it (`rm` becomes async).
+  - **`main.rs` `Add`:** `ssh: Option<String>`, `worker_root: Option<String>`, `pair: Option<String>` (`-` reads stdin), `update_endpoints: Option<String>`, `jobs`, `json`. Use clap groups: exactly one of `--ssh`, `--pair`, `--update-endpoints`; `--worker-root` is required with `--ssh` and refused otherwise. Dispatch to `add`, `add_paired` or `update_endpoints`.
   - **`testing::owner_confirms`:** R1b's `owner` helper, moved here (and the connector tests changed to call it).
 - [ ] **Step 4: Run the tests**
 
@@ -983,9 +1066,10 @@ Commit `feat(worker): dat worker add --pair, --update-endpoints, and unpair on r
 
   1. **`a_job_survives_a_relay_restart_without_duplicate_lines`:**
      - start a 40-line job (100 ms gap);
-     - after 5 lines, abort the relay task and start a new `dat_relay::run` on the **same** address (rebind `127.0.0.1:<port>`; mio sets `SO_REUSEADDR`);
+     - after 5 lines, `PairedWorker::restart_relay()` (R1b Task 4's fixture: aborts the relay and rebinds its address);
      - the connector re-registers and the executor reconnects;
-     - the job ends with exactly 40 lines, in order, and `data/jobs/job-1/stream.jsonl` has 40 lines.
+     - the job ends with exactly 40 lines, in order, and `data/jobs/job-1/stream.jsonl` has 40 lines;
+     - the executor's connection is a new one afterwards (`live_conn` is not `Arc::ptr_eq` to the one before), so the test can't pass on a connection that never dropped.
   2. **`a_job_survives_a_connector_restart`:** the same with `stop_connector` and `start_connector`. The daemon's op never fails.
   3. **`revocation_mid_op_escalates_and_keeps_the_op`:**
      - start a job;
@@ -1003,7 +1087,9 @@ Commit `feat(worker): dat worker add --pair, --update-endpoints, and unpair on r
      - on the worker's relay, a second room owner on `room::HOST_PATHS` (a `room::Owner` with another secret) takes a dialer on `/v1/phone/<room>` and echoes one binary message;
      - meanwhile the executor runs a job on the worker;
      - neither is disturbed.
-  6. **`direct_then_relay_and_back`:**
+  6. **`a_fetch_interrupted_by_a_relay_restart_is_retried`** (spec §12 fault row "kill the relay mid-git-fetch"): a `sync_code` of a repo with a large commit (`testing::repo_with_commits` plus a 20 MiB file) through the paired executor; `restart_relay` once the daemon reports its tunnel (poll its `tunnels` map); `sync_code` still succeeds (its 3 attempts) and the worker has the commit.
+  7. **`a_slow_link_keeps_deadlines_and_liveness`** (spec §12 "throttled link", in-process): wrap the laptop's side in a shaper, a test-only `AsyncRead + AsyncWrite` that passes at most 512 KiB/s each way (above the 256 KiB/s test scaling rate, so a scaled deadline is always long enough) with 300 ms added per write (`tokio::time::sleep` before each forward), put between the relay and the laptop by running a second loopback "relay front" that the entry's relay URL points at and that forwards to the real relay through the shaper. Through it: a 1 MiB `files:` shipment and a 3 MiB blob up and down finish (4 MiB of base64 takes about 8 s, past the 5 s test `BLOB_DEADLINE`, so they need the scaling), a 1 MiB line passes the write deadline, and the connection is never killed for silence during the transfer. Larger sizes (200 MiB, 1 Mbit/s, four uploads plus a fifth) are the manual netem row of R1d's acceptance.
+  8. **`direct_then_relay_and_back`:**
      - an entry with both endpoints connects `via: direct`;
      - abort the connector's direct listener (stop the connector and restart it with `listen` pointing elsewhere), drop the connection: the next connect is `via: relay`;
      - `direct-failed` exists.
@@ -1016,16 +1102,17 @@ Expected: PASS. A failure here is a real bug in Tasks 3-5 or in R1b: fix it ther
   - gate it on `DAT_WORKER_E2E=1`, as the original does (:16-19); build `dat` and `dat-relay`;
   - start `target/debug/dat-relay serve --listen 127.0.0.1:<free port> --allow-room <room>` after `dat --root "$W" worker connector relay init ws://127.0.0.1:<port>` printed the room;
   - in `$W`: `dat worker daemon` and `dat worker connector serve` in the background (their pids in the trap's cleanup);
-  - images on `$W`: once, with a temporary `command:` entry and `dat worker setup` (decision 10);
+  - images on `$W`: once, with a temporary loopback `command: [dat, worker, rpc, --root, $W]` entry and `dat worker setup` (decision 10);
   - pairing:
-    - `mkfifo "$T/answer"`;
-    - `dat --root "$W" worker pair --json < "$T/answer" > "$T/pair.out" &`;
+    - `mkfifo "$T/answer"; exec 3<>"$T/answer"` (open read-write, so neither side blocks in `open()`; review M9);
+    - `dat --root "$W" worker pair --json <&3 > "$T/pair.out" &`;
     - read the code from the first line of `pair.out`;
-    - `dat --root "$L" worker add w --pair "$CODE" --json &`;
-    - wait for the `pending` line in `pair.out`, then `echo y > "$T/answer"`;
+    - `printf '%s\n' "$CODE" | dat --root "$L" worker add w --pair - --json &` (decision 13);
+    - wait for the `pending` line in `pair.out`, then `echo y >&3`;
     - wait for both to finish;
   - replace the original's "kill the pipe" fault with "kill and restart `dat-relay` on the same port" and "kill and restart the connector", both during the lead's job; keep its "kill the daemon" fault and all its checks (no duplicate transcript lines, the job redone from its checkpoint after the daemon kill, `box_exec` reaching the laptop);
-  - `dat worker status w --json` shows `"via":"relay"`.
+  - `dat worker status w --json` shows `"via":"relay"`;
+  - `RELAY_DROP_EVERY=<s>` (optional): a loop that kills and restarts `dat-relay` every `<s>` seconds for the whole run; with it set, run the issue track and the PR review track of `dat-sandbox-e2e` (spec §12 "a relay that drops every connection every N seconds") and check both reach their end state.
 - [ ] **Step 4: Final check**
   - `cargo test -p dat`.
   - `bash -n scripts/worker-relay-e2e.sh`; run it with `DAT_WORKER_E2E=1` if Docker and credentials are available, else say so in the PR body.
@@ -1039,7 +1126,7 @@ Commit `test(worker): relay and connector faults for paired workers, and the rel
 
 ## Execution order and parallelism
 
-- Task 1 (profile) and Task 2 (types) touch different files and may run in parallel; both may start before R1b is done.
+- Task 1 (profile) may start before R1a and R1b are done. Task 2 (types) touches other files and may run in parallel with Task 1, but needs R1a's Task 1 (`proto::UPDATING`, `FORBIDDEN`) and R1b's Task 3 (`link::Refuse`); Task 4's `updating:` tests need R1a's Task 4 including its decision 3 (reads admitted during a drain).
 - Task 3 needs Tasks 1-2 and R1b's Task 4. Task 4 needs Task 3 (its last test uses `Transport::Paired`) and R1a's Tasks 3-4.
 - Task 5 needs Task 3 (`Conn`'s clock). It may run in parallel with Task 4 only if one of them rebases: both edit `remote.rs`. Prefer 3 → 4 → 5.
 - Task 6 needs Tasks 1-3 and R1b's Tasks 5-6; Task 7 comes last.

@@ -23,7 +23,7 @@
 | # | Decision | Why |
 |---|---|---|
 | 1 | **Unpair** runs `dat worker rm <name>`, not a `workers-save` without the row. | Only `rm` sends the best-effort `unpair` (§5.5, R1c decision 7); the save would leave the laptop's key on the worker. |
-| 2 | A running pairing can be cancelled from the dialog (`worker_pair_cancel` kills that `dat` process). | A pairing waits up to 5 minutes for the owner's `y`; a dialog the user can't close is worse than a cancelled attempt, which consumes nothing (§5.2). |
+| 2 | A running pairing can be cancelled from the dialog (`worker_pair_cancel` kills that `dat` process). Before the owner's `y` a cancel consumes nothing (§5.2). After it, the worker may already have committed: the dialog then says "if desk-pc's owner already confirmed, paste the same code again within 5 minutes to finish" (R1c decision 12's recovery). | A pairing waits up to 5 minutes for the owner's `y`; a dialog the user can't close is worse than a cancel whose one risk has a stated recovery (review I4). |
 | 3 | Flow keeps the stopped run's op as `ctx.stopped_op: {op, worker}` in the `DONE` ctx; the run detail shows "cancel pending on <worker>" while that op's pending-cancel file exists. | Today the stop clears `ctx.remote_op` after its ack (`flow.rs:1176-1191`), so nothing else names the op whose cancel waits. |
 | 4 | The run detail's `via` is the worker's **last** connection (`link.json`), with its age. | One worker connection serves every run on it (`RemoteExecutor` per worker), so the path belongs to the worker, not to the run. |
 | 5 | The token-expiry warning and the worker's update state are not shown in R1. | They come from R3 (tokens) and R2 (`update` in the welcome); R1 has nothing to show. |
@@ -54,7 +54,8 @@
   ```rust
   // crates/api/src/cli.rs
   impl Host {
-      /// Streams `dat worker add --pair=<code> --jobs=<n> --json -- <name>` into `on_event`
+      /// Streams `dat worker add --pair=- --jobs=<n> --json -- <name>`, the code on its stdin
+      /// (never in argv: it carries the PSK; R1c decision 13), into `on_event`
       /// (`{"fingerprint", "worker"}` first); returns its `{"done": true, "ok", "error"?}` line.
       pub async fn worker_pair(&self, name: String, code: String, jobs: u32, on_event: impl Fn(Value) + Send + 'static) -> Result<Value, String>;
       /// Kills the running `worker_pair` of `name`, if any.
@@ -90,14 +91,16 @@
     #[tokio::test]
     async fn worker_pairing_commands_reach_dat_as_data() {
         let t = TestHost::new();
-        t.fake_dat_recording(r#"echo '{"fingerprint":"ab12-cd34","worker":"desk-pc"}'; echo '{"done":true,"ok":true}'"#);
+        // The fake reads its stdin into `$root/stdin`, so the test sees the code arrive there.
+        t.fake_dat_recording(r#"cat > "$root/stdin"; echo '{"fingerprint":"ab12-cd34","worker":"desk-pc"}'; echo '{"done":true,"ok":true}'"#);
         let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
         let s = seen.clone();
         let code = "dat-worker-pair:v1:eyJ4IjoxfQ==";
         let done = t.host.worker_pair("desk".into(), code.into(), 2, move |e| s.lock().unwrap().push(e)).await.unwrap();
         assert_eq!(done, serde_json::json!({"done": true, "ok": true}));
         assert_eq!(seen.lock().unwrap()[0]["fingerprint"], "ab12-cd34");
-        assert_eq!(t.argv(), ["worker", "add", &format!("--pair={code}"), "--jobs=2", "--json", "--", "desk"]);
+        assert_eq!(std::fs::read_to_string(t.dir.path().join("stdin")).unwrap().trim(), code);
+        assert_eq!(t.argv(), ["worker", "add", "--pair=-", "--jobs=2", "--json", "--", "desk"], "the code goes on stdin");
         t.host.worker_update_endpoints("desk".into(), code.into()).await.unwrap();
         assert_eq!(t.argv(), ["worker", "add", &format!("--update-endpoints={code}"), "--", "desk"]);
         t.host.worker_unpair("desk".into()).await.unwrap();
@@ -138,14 +141,14 @@ Expected: compile errors naming `worker_pair`, `worker_link` and `stopped_op`.
 
 - [ ] **Step 3: Implement.**
   - **`worker_code`:** trimmed; prefix `dat-worker-pair:v1:`; at most 4096 bytes; the rest `A-Za-z0-9+/=` only.
-  - **`worker_pair`:** `worker_name(&name)?` and `worker_code(&code)?`; then `worker_setup`'s body (:119-149) with argv `["worker", "add", "--pair=<code>", "--jobs=<n>", "--json", "--", name]`, its own `RUNNING` list (one pairing per name), and the child's pid kept in a `static PAIRING: Mutex<HashMap<String, u32>>` until it exits. `jobs` is clamped to 1..=64.
+  - **`worker_pair`:** `worker_name(&name)?` and `worker_code(&code)?`; then `worker_setup`'s body (:119-149) with argv `["worker", "add", "--pair=-", "--jobs=<n>", "--json", "--", name]`, the code and a newline written to the child's stdin (`Stdio::piped()`, then closed), its own `RUNNING` list (one pairing per name), and the child's pid kept in a `static PAIRING: Mutex<HashMap<String, u32>>` until it exits. `jobs` is clamped to 1..=64.
   - **`worker_pair_cancel(name)`:** `kill -TERM <pid>` for the recorded pid of `name` (never a pid not in the map). dat's own Ctrl-C handling isn't needed on the laptop side: a cancelled attempt is never committed by the worker (it needs the owner's `y` and the laptop's link).
   - **`worker_update_endpoints`, `worker_unpair`:** `self.dat(...)` (the plain-text runner the other actions use), returning dat's stdout.
   - **`IssueDetail`:** after reading `ctx` (:299), compute:
     - `worker`: `ctx["worker"]`, else `ctx["remote_op"]["worker"]`;
     - `worker_link`: `data/workers/<worker>/link.json` parsed, `None` when missing or bad. Check the name with `worker_name` before it becomes a path.
     - `cancel_pending`: when `ctx["stopped_op"]` names `{op, worker}` (both checked as names), `Some(worker)` while `data/workers/<worker>/pending-cancels/<op>` exists.
-  - **Flow's stop path:** before `ctx.remote_op = None` (:1184), `ctx.stopped_op = r.worker.clone().map(|w| StoppedOp { op: r.op.clone(), worker: w })`. A run re-enqueued under the key starts from a fresh ctx, so the field goes with it.
+  - **Flow's stop path:** before `ctx.remote_op = None` (:1184), the worker is `r.worker`, else `ctx.worker`, else the run host when it is a worker (`self.run_host(&ctx).worker()`): ops saved before `RemoteOp.worker` existed, or started before placement, have `worker: None` (`flow.rs:1176-1180`; review I5). `ctx.stopped_op = worker.map(|w| StoppedOp { op: r.op.clone(), worker: w })`. A run re-enqueued under the key starts from a fresh ctx, so the field goes with it.
   - **`desktop.rs`:** four commands in the style of `worker_setup` (:64-69); add them to `generate_handler!` (:213-214).
 - [ ] **Step 4: Run the tests**
 
@@ -215,7 +218,8 @@ Expected: `transport` is not exported.
       - **Set up** disabled, with a `title` and an info line under the row: "Set it up on that machine: `dat worker setup --local`";
       - **Drain/Undrain** as today;
       - **Update endpoints…** opens a small dialog with a code field and runs `worker_update_endpoints`, then `load()`;
-      - **Unpair** replaces **Remove**: a `confirm()` naming the worker, then `worker_unpair`, then `load()`. dat's refusals (runs use it, pending cleanups) show in the error line.
+      - **Unpair** replaces **Remove**: a `confirm()` naming the worker, then `worker_unpair`, then `load()`. dat's refusals (runs use it, pending cleanups) show in the error line;
+      - both are disabled while the form has unsaved edits (`dirty`), with the existing "Save before…" hint: their `load()` would drop those edits (review M14).
     - **The help dialog** (:197-217) gains a section "Pair a PC that you can't reach over SSH": on the PC, `dat worker connector relay init <relay url>`, `dat worker connector --systemd`, `loginctl enable-linger`, then `dat worker pair`. Here, **Pair a worker…**, paste the code, read the fingerprint to the PC's owner. Point to `docs/features/workers.md`.
 - [ ] **Step 4: Check it**
 
@@ -323,7 +327,8 @@ Commit `feat(app): typed worker reasons in the Inbox, via and pending cancels in
   3. A full aym issue run reaches `PR_DRAFT` on that worker, and a PR review run posts its drafts. A capture on the relay host shows only TLS; its log shows room events and byte counts only.
   4. On the same LAN as the worker, the next connection shows `via direct`.
   5. Rebooting the worker brings it back without a login (linger), and a run resumes or redoes from its checkpoint.
-  6. (Acceptance 8.) A LAN SSH worker and a phone over `dat remote` on the same relay still pass their tests: `scripts/worker-loopback-e2e.sh` and `cargo test -p dat-remote --all-features --test relay`.
+  6. **Throttled link** (spec §12, the sizes the in-process test can't afford): with `tc qdisc add dev <if> root netem rate 1mbit delay 300ms` on the laptop's link to the relay, a 200 MiB blob up and down (a `files:`-free agent job whose input and output are that large), an 8 MiB `files:` shipment, and four large uploads while a fifth small one waits for a slot and then finishes. Remove the qdisc afterwards.
+  7. (Acceptance 8.) A LAN SSH worker and a phone over `dat remote` on the same relay still pass their tests: `scripts/worker-loopback-e2e.sh` and `cargo test -p dat-remote --all-features --test relay`.
 
   Record what you saw (commands, outputs, screenshots) in the PR body. Acceptance 6 (an update while a job runs) and 7 (a revoked token) are R2's and R3's.
 - [ ] **Step 3: Final check**

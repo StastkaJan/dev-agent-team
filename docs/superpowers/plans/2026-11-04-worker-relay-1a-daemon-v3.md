@@ -37,13 +37,16 @@
 |---|---|---|
 | 1 | `connector.sock` takes only `via` or `admin` as a first line. A bare `hello` or the git pipe's `{"relay":…}` there is refused. | The spec says what the socket is for, not what else it refuses. The git pipe always uses `daemon.sock` (`tunnel::pipe_argv` is given `socket_path`, `daemon.rs:1346`), and a session without a preamble on `connector.sock` would be a principal nobody chose. |
 | 2 | An admin session may send several admin lines. Replies are `{"ok":…}` or `{"error":…}`. A drain answers `{"drained":true}` when its flag is set and pushes `{"running":N}` at once and at each change. | §9.4 names `{"running": N}` and `{"drained": true}`; R2's connector keeps one admin session for drains and `cancel_principal`, so one request per session would make it reconnect for each. |
-| 3 | A `start` whose id exists is answered as a dedupe (after the ownership check) even while drained; only creating a new op is refused `updating:`. | §9.4 lets a compatible laptop "follow and cancel its ops" during a drain. `RemoteExecutor::resume_job` resumes a running agent op by sending `start` with no arguments (`remote.rs:1397-1400`); refusing it would park a run whose op the drain waits on. |
+| 3 | A `start` whose id exists is answered as a dedupe (after the ownership check) even while drained; only creating a new op is refused `updating:`. | §9.4 lets a compatible laptop "follow and cancel its ops" during a drain. `RemoteExecutor::resume_job` resumes a running agent op by sending `start` with no arguments (`remote.rs:1397-1400`); refusing it would park a run whose op the drain waits on. Two new ops that only **read** what an admitted op left are admitted too: a `blob_get` whose target op exists and `may_touch` allows, and `upload_pack` (the fetch-back of a run branch). Refusing them would make the laptop treat a finished agent op's spilled result, or its checkpoint, as "no op was created" and run the stage again (review C1). |
 | 4 | The drain's count is every live op (`Daemon::live`), and the refusal text says "job"/"jobs" by that count. | Step 4 of §9.4 needs "no op runs", not only "no agent job runs"; a running `reap` or `sync_code` must also finish before a restart. |
 | 5 | A drain request is `{"drain": {"to": "<version>", "if_idle": bool}}`; `to` is the text after `updating:`. | The refusal must name the version (§5.3), and only the requester knows it. |
 | 6 | The chunk rule "the tunnel's op must belong to the principal" is enforced by the existing session binding (`Tunnel::op_session`, `daemon.rs:78`). No owner is read per chunk. | A tunnel is created by its op's own session, and a session has one principal, so the binding implies the rule. A test pins it (Task 3). |
 | 7 | A slot's lifetime also counts `FILES_WAIT` for its first chunk, since the receive deadline starts at the first chunk (`daemon.rs:1450`). | Without it a waiter can time out while the holder is still legally waiting for its first chunk. |
 | 8 | The scaling rate is 64 KiB/s in release builds and 256 KiB/s under `cfg(test)`. | It keeps the integration test of a scaled upload under 10 s while the formula is pinned at the real rate by a unit test. |
 | 9 | Where `forbidden:` appears: a `start` gets `Started { status: "error: forbidden: …" }`; a `follow` gets `Result { err: "forbidden: …" }`; a `cancel` gets `Error("cancel <id>: forbidden: …")`; a `blob_get` fails its op with `forbidden: …`. | Each is the reply the laptop already waits on for that message (`remote.rs:788`, `:812`), so R1c can map it without new plumbing. |
+| 10 | `cancel_principal` also ends every daemon session of that principal, and snapshots and cancels under the drain lock that `start` holds until its op is in `live`. No deny list is kept. | Lines already in a revoked session's buffer could otherwise create an op after the snapshot (review I8). Ending the sessions stops them; a new `via` for the key can only come from the connector, which refuses a key no longer in `controllers.json`, so a deny list would only block a legitimate re-pairing of the same laptop. |
+| 11 | A revoked principal's boxes, worktrees, job dirs and staged files stay owned by its `key:` until the 24 h abandonment and the hourly cleanups take what they cover; nothing reassigns them. | Spec §5.5 cancels only running ops. Reassigning another key's worktrees to a new controller is a policy the spec doesn't make; the owner can remove them on the worker. A stated limit. |
+| 12 | The "an SSH session can't claim a `key:` principal" rule is protocol-level: it stops `dat worker rpc` from naming one. `connector.sock` is 0600 for the same Unix user an SSH login gets, so a shell on the worker can write any `via` line. | Worth saying in the daemon's module doc so nobody later treats it as a security boundary against the worker's own user (who already runs the worker). |
 
 ## Left to later plans
 
@@ -354,7 +357,9 @@ Expected: compile errors naming `connector_socket_path` and `Client::via`.
             let second = /* read_line_capped within HELLO_TIMEOUT, as for the first line */;
             match second.map(|l| proto::decode(&l)) {
                 Some(Ok(Msg::Hello { version, client })) => {
-                    eprintln!("worker daemon: session {sid}: {controller} ({principal}); its hello names {client:?}");
+                    // The laptop chose `client` (up to LINE_MAX): log at most 200 chars of it.
+                    let shown: String = client.chars().take(200).collect();
+                    eprintln!("worker daemon: session {sid}: {controller} ({principal}); its hello names {shown:?}");
                     self.hello(sid, version, principal, true, r, w).await
                 }
                 _ => refuse(r, w, "rpc: expected hello after the connector's preamble".into()).await,
@@ -546,7 +551,7 @@ Expected: `op_access` doesn't compile; once stubbed, the integration tests fail 
   - **`Follow`** in `handle`: before taking a follow permit, `match self.may_touch(&id, me)`: `Ok(Some(false))` → send `Msg::Result { id, ok: None, err: Some(format!("{} op {id} belongs to another laptop", proto::FORBIDDEN)) }` and return. `Ok(None)` and `Err` go on as today: `follow_inner` reports "unknown op".
   - **`Cancel`**: `Ok(Some(false))` → `Msg::Error(format!("cancel {id}: {} op {id} belongs to another laptop", proto::FORBIDDEN))`; else as today.
   - **`blob_get`**: after parsing `GetArgs`, `ensure!(self.may_touch(&g.op, &owner)? != Some(false), "{} op {} belongs to another laptop", proto::FORBIDDEN, g.op)`. Replace the comment at :1104-1105 with: `Only the op's owner, by spec §5.3's table (\`op_access\`).`
-  - **Module doc** (:1-6): "each reaps only its own boxes" becomes "a session's principal (`key:<id>` from the connector's preamble, or an SSH laptop's `hello.client`) owns its ops, boxes, jobs and blobs (relay spec §5.3)".
+  - **Module doc** (:1-6): "each reaps only its own boxes" becomes "a session's principal (`key:<id>` from the connector's preamble, or an SSH laptop's `hello.client`) owns its ops, boxes, jobs and blobs (relay spec §5.3)", plus one sentence of decision 12: the `daemon.sock` refusals stop `dat worker rpc` from naming a `key:` principal, not a process of the worker's own user, which can open the 0600 `connector.sock`.
 - [ ] **Step 4: Run the tests**
 
 Run: `cargo test -p dat`
@@ -596,11 +601,13 @@ Commit `feat(worker): ops belong to their principal; forbidden: refusals`.
       let tmp = tempfile::tempdir().unwrap();
       let d = up(tmp.path()).await;
       let conn = connector_socket_path(tmp.path());
-      let long = || serde_json::to_value(fake_job(&["x"; 50], 100)).unwrap();
+      // One job id per principal: `fake_job` always says "job-1", and a job id belongs to the
+      // laptop that used it first (`claim_job`), so a shared id would fail the others at once.
+      let long = |job: &str| serde_json::to_value(JobSpec { id: job.into(), ..fake_job(&["x"; 50], 100) }).unwrap();
       let (mut a, mut b) = (Client::via(&conn, &key(1)).await, Client::via(&conn, &key(2)).await);
       let mut ssh = Client::hello(&socket_path(tmp.path())).await;
-      for (c, id) in [(&mut a, "k1"), (&mut b, "k2"), (&mut ssh, "s1")] {
-          c.send(&start(id, "agent_job", long())).await;
+      for (c, id, job) in [(&mut a, "k1", "job-a"), (&mut b, "k2", "job-b"), (&mut ssh, "s1", "job-s")] {
+          c.send(&start(id, "agent_job", long(job))).await;
           c.recv().await;
       }
       let mut admin = Client::admin(&conn, json!({"cancel_principal": key(1)})).await;
@@ -608,8 +615,35 @@ Commit `feat(worker): ops belong to their principal; forbidden: refusals`.
       assert_eq!(d.daemon.ops.status("k1").unwrap(), Some(Status::Cancelled));
       assert_eq!(d.daemon.ops.status("k2").unwrap(), Some(Status::Running));
       assert_eq!(d.daemon.ops.status("s1").unwrap(), Some(Status::Running));
+      // The revoked principal's session was ended too: a start it still sends creates nothing.
+      a.send(&start("k1-late", "agent_job", long("job-a2"))).await;
+      assert!(!matches!(a.recv().await, Some(Msg::Started { status, .. }) if status == "running"), "its session is closed");
+      assert!(!tmp.path().join("data/worker/ops/k1-late").exists());
       admin.send(&Msg::Admin(json!({"cancel_principal": "laptop-a"}))).await;
       assert!(matches!(admin.recv().await, Some(Msg::Error(e)) if e.contains("key:")), "only key principals are cancelled this way");
+  }
+
+  /// Decision 3: reads of what an admitted op left stay open during a drain.
+  #[tokio::test]
+  async fn a_drain_still_serves_the_result_blob_of_a_finished_op() {
+      let tmp = tempfile::tempdir().unwrap();
+      let _d = up(tmp.path()).await;
+      let conn = connector_socket_path(tmp.path());
+      let mut a = Client::via(&conn, &key(1)).await;
+      // A result over BLOB_INLINE_MAX is spilled to the op's result.blob.
+      let wt = tmp.path().join("data/worktrees/K-1");
+      std::fs::create_dir_all(&wt).unwrap();
+      let big = a.run("g1", "git", json!({"wt": wt, "op": {"diff": {"base": crate::worker::testing::BIG_DIFF_BASE, "stat": false}}})).await.unwrap();
+      assert!(proto::as_blob_result(&big).is_some(), "spilled");
+      let mut admin = Client::admin(&conn, json!({"drain": {"to": "x"}})).await;
+      assert_eq!(admin.recv().await, Some(Msg::Drained(true)));
+      let got = a.run("bg1", "blob_get", json!({"op": "g1"})).await;
+      assert!(got.is_ok(), "blob_get of the caller's own op is admitted: {got:?}");
+      let mut b = Client::via(&conn, &key(2)).await;
+      let e = b.run("bg2", "blob_get", json!({"op": "g1"})).await.unwrap_err();
+      assert!(e.starts_with("forbidden:"), "another principal is still refused: {e}");
+      let e = a.run("bg3", "blob_get", json!({"op": "nope"})).await.unwrap_err();
+      assert!(e.contains("updating:"), "a blob_get of no op is a new op like any other: {e}");
   }
 
   #[tokio::test]
@@ -693,11 +727,15 @@ Expected: the four tests fail on Task 2's `admin: not yet` refusal.
 
 - [ ] **Step 3: Implement.**
   - **Fields.** `drain: Mutex<DrainState>` (std `Mutex`), `running: watch::Sender<usize>` (`watch::channel(0).0`).
-  - **Report the count.** Wherever `live` changes, after its lock is released, call `self.running.send_replace(self.live.lock().unwrap().len())`: in `start` after the insert (:721), in the op task after its `remove` (:717-719), and in `stop` (:1518).
-  - **`start`.** Right after Task 3's ownership check, take `let gate = self.drain.lock().unwrap();`. If `gate.held` is `Some((_, to))`, return `Msg::Started { id, status: format!("error: {}", proto::updating_text(to, self.live.lock().unwrap().len())), seq: 0 }`. Otherwise keep `gate` until the op is in `live` (the end of the `Ok(true)` path), so an `if_idle` grant can't fall between the check and the insert. The existing early returns drop it.
+  - **Report the count.** Wherever `live` changes, call `self.running.send_replace(live.len())` **while that `live` guard is still held**, in the same critical section as the change: in `start` after the insert (:721), in the op task after its `remove` (:717-719), and in `stop` (:1518). Two separate acquisitions would let a start's stale `1` overwrite an end's `0`, and an `if_idle` grant would wait for an unrelated op (review I1). `watch::Sender::send_replace` takes no lock of its own, so this keeps the lock order.
+  - **`start`.** Right after Task 3's ownership check, take `let gate = self.drain.lock().unwrap();`. If `gate.held` is `Some((_, to))` and the op isn't a read (decision 3: `op == "upload_pack"`, or `op == "blob_get"` whose `args.op` names an op `may_touch` allows), return `Msg::Started { id, status: format!("error: {}", proto::updating_text(to, self.live.lock().unwrap().len())), seq: 0 }`. Otherwise keep `gate` until the op is in `live` (the end of the `Ok(true)` path), so an `if_idle` grant can't fall between the check and the insert. The existing early returns drop it.
   - **`admin_session(sid, first, r, w)`.** Like `rpc_loop`: a writer task fed by an `mpsc::Sender<Msg>`, registered in `sessions` so `end_session` aborts it. Handle `first`, then each further line, with `handle_admin(sid, req, &tx)`:
-    - **`cancel_principal`.** Not `is_key_principal` → `Msg::Error("admin: cancel_principal takes a key: principal")`. Else, for each id in `live` whose `ops.meta(id)?.owner` equals it, `self.cancel(id)`; reply `Msg::Ok(json!({"cancelled": n}))`.
-    - **`drain {to, if_idle}`.** `to` must be non-empty and at most 64 printable characters (it is echoed into refusals). Under `drain`: if another session holds or waits, `Msg::Error("admin: a drain is already held by another admin session")`. Needed mode: `held = Some((sid, to))`, push `Drained(true)`. `if_idle`: `waiting = Some((sid, to))`, then `try_grant(sid)`. Then spawn a watcher task (registered in `sessions` under `sid`): it pushes `Running(n)` for the current value and each change of `self.running.subscribe()`, and after each push, if this session waits, calls `try_grant(sid)` and pushes `Drained(true)` when it returns true.
+    - **`cancel_principal`.** Not `is_key_principal` → `Msg::Error("admin: cancel_principal takes a key: principal")`. Else (decision 10):
+      1. end every session in `sessions` whose `Session` has `paired && client == p` (keep a `principals: Mutex<HashMap<u64, String>>` beside `sessions`, filled in `rpc_loop`, so `end_session` can be called by id);
+      2. take the `drain` lock, so no `start` is between its check and its `live` insert;
+      3. for each id in `live`, read `ops.meta(id)`; skip one that can't be read (log it); `self.cancel(id)` when `owner == Some(p)`;
+      4. reply `Msg::Ok(json!({"cancelled": n}))`.
+    - **`drain {to, if_idle}`.** Deserialize into `struct DrainReq { to: String, #[serde(default)] if_idle: bool }`: a request without `if_idle` is the needed mode. `to` must be non-empty and at most 64 printable characters (it is echoed into refusals). Under `drain`: if another session holds or waits, `Msg::Error("admin: a drain is already held by another admin session")`. Needed mode: `held = Some((sid, to))`, push `Drained(true)`. `if_idle`: `waiting = Some((sid, to))`, then `try_grant(sid)`. Then spawn a watcher task (registered in `sessions` under `sid`): it pushes `Running(n)` for the current value and each change of `self.running.subscribe()`, and after each push, if this session waits, calls `try_grant(sid)` and pushes `Drained(true)` when it returns true.
     - **`try_grant(sid) -> bool`.** Under `drain`, then `live`: only when `waiting` is this session's and `live` is empty, move `waiting` into `held`.
     - Anything else: `Msg::Error("admin: unknown request")`.
   - **`end_session(id)`.** Under `drain`, clear `held` and `waiting` when their session is `id`. Log `worker daemon: drain lifted (its admin session ended)` when one was held.
@@ -860,5 +898,5 @@ Commit `feat(worker): scale transfer deadlines and slot waits on paired sessions
 
 - Tasks run in order: 1 → 2 → 3 → 4 → 5 → 6. They all edit `daemon.rs`, so they can't run in parallel.
 - Task 5 depends only on Task 2 (`Session.paired`); it may run before Task 4 if that helps, but not at the same time.
-- Plan R1b may start its Tasks 1-3 (`crates/remote`, files, link messages) while this plan runs. Its Task 4 (the connector's splice) needs this plan's Task 2.
-- Plan R1c's Tasks 1-2 (profile entry, typed errors) may run in parallel with this plan; its Task 4 needs this plan's Tasks 3 and 4 (`forbidden:` and `updating:` on the wire).
+- Plan R1b may start its Tasks 1-3 (`crates/remote`, files, link messages) while this plan runs. Its Task 4 (the connector's splice) needs this plan's Tasks 2 and 3 (its first test reads the op `owner`); its Task 5 (pairing, whose `--replace` cancels the old key's ops) needs this plan's Task 4.
+- Plan R1c's Task 1 (profile entry) may run in parallel with this plan; its Task 2 needs this plan's Task 1 (`proto::UPDATING`, `FORBIDDEN`), and its Task 4 needs this plan's Tasks 3 and 4 (`forbidden:` and `updating:` on the wire).
