@@ -585,7 +585,7 @@ Commit `feat(worker): ops belong to their principal; forbidden: refusals`.
       waiting: Option<(u64, String)>,
   }
   // in Daemon:
-  drain: Mutex<DrainState>,          // lock order: drain, then live
+  drain: Mutex<DrainState>,          // lock order: drain → sessions → live, never the reverse
   running: watch::Sender<usize>,     // `live.len()`, sent on every change
   ```
 
@@ -716,7 +716,7 @@ Expected: the four tests fail on Task 2's `admin: not yet` refusal.
     - **`drain {to, if_idle}`.** Deserialize into `struct DrainReq { to: String, #[serde(default)] if_idle: bool }`: a request without `if_idle` is the needed mode. `to` must be non-empty and at most 64 printable characters (it is echoed into refusals). Under `drain`: if another session holds or waits, `Msg::Error("admin: a drain is already held by another admin session")`. Needed mode: `held = Some((sid, to))`, push `Drained(true)`. `if_idle`: `waiting = Some((sid, to))`, then `try_grant(sid)`. Then spawn a watcher task (registered in `sessions` under `sid`): it pushes `Running(n)` for the current value and each change of `self.running.subscribe()`, and after each push, if this session waits, calls `try_grant(sid)` and pushes `Drained(true)` when it returns true.
     - **`try_grant(sid) -> bool`.** Under `drain`, then `live`: only when `waiting` is this session's and `live` is empty, move `waiting` into `held`.
     - Anything else: `Msg::Error("admin: unknown request")`.
-  - **`end_session(id)`.** Under `drain`, clear `held` and `waiting` when their session is `id`. Log `worker daemon: drain lifted (its admin session ended)` when one was held.
+  - **`end_session(id)`.** First remove the session under `sessions` and **release that guard** (bind the removed value to a local; no `if let … = self.sessions.lock()…` around the rest, whose temporary guard would live on), then, under `drain`, clear `held` and `waiting` when their session is `id`. Log `worker daemon: drain lifted (its admin session ended)` when one was held.
 - [ ] **Step 4: Run the tests**
 
 Run: `cargo test -p dat --bin dat worker::`
