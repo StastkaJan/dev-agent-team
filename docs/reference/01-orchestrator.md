@@ -154,16 +154,16 @@ flowchart TB
 Clap CLI (`Cli`, `Cmd` and sub-enums) and dispatch. Resolves the bundle root, opens the DB, and for `serve` builds an `App` and restarts it whenever it returns (settings reload).
 
 - `Cmd` enum: [crates/dat/src/main.rs:49](../../crates/dat/src/main.rs#L49). `Serve { max_jobs = 3, model }` at [:104](../../crates/dat/src/main.rs#L104).
-- Root resolution: `--root`/`DAT_ROOT`, installed root, cwd if it has `profiles/default/profile.yaml`, else an ancestor of the binary: [:463-469](../../crates/dat/src/main.rs#L463). Worker-side commands (`worker daemon|rpc|relay|setup-image`) return before this and need no bundle: [:450-499](../../crates/dat/src/main.rs#L450).
-- DB opened at `data/state.db`: [:544](../../crates/dat/src/main.rs#L544).
-- Serve loop: [:566](../../crates/dat/src/main.rs#L566). One `flow::ServeShared` (cleanup flag and per-key cleanup turns) outlives every `App` the loop rebuilds. Each pass reloads the profile; if `coding` or `reviews` is enabled it requires isolated gateways, loads agents and credentials, and connects the tracker (falls back to `Tracker::Local { dir: data/no-tracker }` and prints "issue track paused" on failure). Closes orphan jobs (`db::close_orphan_jobs`), then `Arc<App>::serve()`.
-- Every start takes `--on <local|worker>` (`HostChoice::from_on`; none = `Default`) and goes through `flow::start_run`: `Cmd::Start` [:727](../../crates/dat/src/main.rs#L727), `Cmd::StartChat` [:741](../../crates/dat/src/main.rs#L741) (reads the conversation from stdin, key `CHAT-<now>`), `Cmd::Review` [:767](../../crates/dat/src/main.rs#L767) (`vcs.pr_info` then `review::enqueue_review_with_package`). `placement` prints what `--on` did [:1053](../../crates/dat/src/main.rs#L1053).
-- `Cmd::Move` [:723](../../crates/dat/src/main.rs#L723): `flow::move_run` (queues a `move_requests` row). `Cmd::Hosts` [:780](../../crates/dat/src/main.rs#L780): `flow::hosts_json`, this machine first, then workers, with the default and any `unavailable` reason (`--review` accepted, ignored).
-- `Cmd::Stop` [:719](../../crates/dat/src/main.rs#L719): `db::request_stop`.
-- `Cmd::Answer` [:901](../../crates/dat/src/main.rs#L901): marks an open inbox row answered (same effect as the app's `Host::answer`).
-- `Cmd::Creds` [:911](../../crates/dat/src/main.rs#L911): prints quota per credential; `--refresh` probes each with a tiny call.
-- `Cmd::Run` [:969-1062](../../crates/dat/src/main.rs#L969): one job outside the state machine, same credential auto-switch (up to `creds.len()` tries, Quota/Auth switches).
-- `Cmd::Status` [:796](../../crates/dat/src/main.rs#L796), `Tickets` [:612](../../crates/dat/src/main.rs#L612), `Ticket` [:634](../../crates/dat/src/main.rs#L634), `Inbox` [:892](../../crates/dat/src/main.rs#L892). Other commands are covered on other pages.
+- Root resolution: `--root`/`DAT_ROOT`, installed root, cwd if it has `profiles/default/profile.yaml`, else an ancestor of the binary: [:466-472](../../crates/dat/src/main.rs#L466). Worker-side commands (`worker daemon|rpc|relay|setup-image`) return before this and need no bundle: [:453-502](../../crates/dat/src/main.rs#L453).
+- DB opened at `data/state.db`: [:547](../../crates/dat/src/main.rs#L547).
+- Serve loop: [:569](../../crates/dat/src/main.rs#L569). One `flow::ServeShared` (cleanup flag and per-key cleanup turns) outlives every `App` the loop rebuilds. Each pass reloads the profile; if `coding` or `reviews` is enabled it requires isolated gateways, loads agents and credentials, and connects the tracker (falls back to `Tracker::Local { dir: data/no-tracker }` and prints "issue track paused" on failure). Closes orphan jobs (`db::close_orphan_jobs`), then `Arc<App>::serve()`.
+- Every start takes `--on <local|worker>` (`HostChoice::from_on`; none = `Default`) and goes through `flow::start_run`: `Cmd::Start` [:730](../../crates/dat/src/main.rs#L730), `Cmd::StartChat` [:744](../../crates/dat/src/main.rs#L744) (reads the conversation from stdin, key `CHAT-<now>`), `Cmd::Review` [:770](../../crates/dat/src/main.rs#L770) (`vcs.pr_info` then `review::enqueue_review_with_package`). `placement` prints what `--on` did [:1058](../../crates/dat/src/main.rs#L1058).
+- `Cmd::Move` [:726](../../crates/dat/src/main.rs#L726): `flow::move_run` (queues a `move_requests` row). `Cmd::Hosts` [:783](../../crates/dat/src/main.rs#L783): `flow::hosts_json`, this machine first, then workers, with the default and any `unavailable` reason (`--review` accepted, ignored).
+- `Cmd::Stop` [:722](../../crates/dat/src/main.rs#L722): `db::request_stop`.
+- `Cmd::Answer` [:906](../../crates/dat/src/main.rs#L906): marks an open inbox row answered (same effect as the app's `Host::answer`).
+- `Cmd::Creds` [:916](../../crates/dat/src/main.rs#L916): prints quota per credential; `--refresh` probes each with a tiny call.
+- `Cmd::Run` [:974-1067](../../crates/dat/src/main.rs#L974): one job outside the state machine, same credential auto-switch (up to `creds.len()` tries, Quota/Auth switches).
+- `Cmd::Status` [:799](../../crates/dat/src/main.rs#L799), `Tickets` [:615](../../crates/dat/src/main.rs#L615), `Ticket` [:637](../../crates/dat/src/main.rs#L637), `Inbox` [:897](../../crates/dat/src/main.rs#L897). Other commands are covered on other pages.
 
 ### crates/dat/src/flow.rs
 
@@ -379,7 +379,7 @@ flowchart TD
   O --> R["sleep 5 s"] --> I
 ```
 
-`App::serve` is at [flow.rs:2847](../../crates/dat/src/flow.rs#L2847). The settings revision hashes the profile, repos, agents, credentials and `.env` files ([settings.rs:944](../../crates/dat/src/settings.rs#L944)); a change returns from `serve` once no step is active, and `main.rs` rebuilds the `App` ([main.rs:566](../../crates/dat/src/main.rs#L566)), handing it the same `ServeShared` so an old cleanup pass and a new one never overlap. The cleanup pass is spawned at [flow.rs:2884](../../crates/dat/src/flow.rs#L2884). Runs are visited in `created_at` order ([flow.rs:2895](../../crates/dat/src/flow.rs#L2895)).
+`App::serve` is at [flow.rs:2847](../../crates/dat/src/flow.rs#L2847). The settings revision hashes the profile, repos, agents, credentials and `.env` files ([settings.rs:958](../../crates/dat/src/settings.rs#L958)); a change returns from `serve` once no step is active, and `main.rs` rebuilds the `App` ([main.rs:569](../../crates/dat/src/main.rs#L569)), handing it the same `ServeShared` so an old cleanup pass and a new one never overlap. The cleanup pass is spawned at [flow.rs:2884](../../crates/dat/src/flow.rs#L2884). Runs are visited in `created_at` order ([flow.rs:2895](../../crates/dat/src/flow.rs#L2895)).
 
 ### Job dispatch and concurrency
 
@@ -920,7 +920,7 @@ Files on disk (relative to the bundle root unless noted):
 
 | Path | Purpose | Code |
 |---|---|---|
-| `data/state.db` | all state above | [main.rs:544](../../crates/dat/src/main.rs#L544) |
+| `data/state.db` | all state above | [main.rs:547](../../crates/dat/src/main.rs#L547) |
 | `data/worktrees/<key>` | run worktree (issue track) or detached PR checkout (review track) | [executor.rs:439](../../crates/dat/src/executor.rs#L439), [flow.rs:2106](../../crates/dat/src/flow.rs#L2106) |
 | `data/worktrees/<key>.gitdir` | git dir pin | [core/git.rs:11](../../crates/core/src/git.rs#L11) |
 | `data/worktrees/<key>.setup-done` | dependency stamp of last good setup | [gates.rs:70](../../crates/dat/src/gates.rs#L70) |
@@ -930,7 +930,7 @@ Files on disk (relative to the bundle root unless noted):
 | `data/boxes/<key>/mounted.json` | files a box mounted, for redaction | [stack.rs:857](../../crates/dat/src/stack.rs#L857) |
 | `data/local/prs/<repo>/<id>.json`, `.html`, `.comments.yaml`, `.review.jsonl` | local VCS PRs | [vcs.rs:79](../../crates/dat/src/vcs.rs#L79) |
 | `<tracker.local_dir>/<KEY>.yaml`, `<KEY>.comments.log` | local tracker | [tracker.rs:120](../../crates/dat/src/tracker.rs#L120) |
-| `data/no-tracker` | placeholder tracker when automation is off or Jira fails | [main.rs:578](../../crates/dat/src/main.rs#L578) |
+| `data/no-tracker` | placeholder tracker when automation is off or Jira fails | [main.rs:581](../../crates/dat/src/main.rs#L581) |
 | `data/cache/jira-me` | cached Jira accountId (acli) | [tracker.rs:87](../../crates/dat/src/tracker.rs#L87) |
 | source checkout `refs/dat/run/<key>` | worker run commits fetched back | [flow.rs:2326](../../crates/dat/src/flow.rs#L2326) |
 | source checkout `refs/dat/<key>/<gen>/head`, `/base`, `/since` | review pass pins (older generations dropped on activation, all at cleanup) | [git.rs:342](../../crates/dat/src/git.rs#L342) |
@@ -978,7 +978,7 @@ Files on disk (relative to the bundle root unless noted):
 Escalation paths (all through `step`'s error arm, [flow.rs:1228-1253](../../crates/dat/src/flow.rs#L1228)): agent `status: blocked`, agent failure or timeout, out of turns in the team pipeline, MCP server down or needing login (also a deduplicated `mcp_down`/`mcp_login` inbox item), rebase conflicts, worker refusals (`setup_host` on a worker, bad run key, unknown worker, worker protocol mismatch), a writable role on a PR review, any VCS/tracker/git error. Not escalations: an unreachable, draining, changed-in-settings or stale-image worker (and `WorkerLost`) go to `WAITING_HOST`. Answer `retry` (back to `prev_state`), `stop` (`DONE`), or free text (manager feedback, `PLANNING`; or `TRIAGE` when nothing was built yet).
 
 Other failure behaviour:
-- Tracker connect failure at serve start pauses the issue track (local placeholder tracker) but reviews still run ([main.rs:579-585](../../crates/dat/src/main.rs#L579)).
+- Tracker connect failure at serve start pauses the issue track (local placeholder tracker) but reviews still run ([main.rs:582-588](../../crates/dat/src/main.rs#L582)).
 - A crash mid-job leaves uncommitted work; `recover` resets local worktrees to HEAD and removes this root's job containers; `close_orphan_jobs` closes their events.
 - A stop cancels the step future (and its containers), writes `job_finished` "stopped by user" for open jobs, and saves `DONE` ([flow.rs:1131-1169](../../crates/dat/src/flow.rs#L1131)).
 - A failed box teardown is retried with backoff; the event is written only when the error changes ([flow.rs:2818-2822](../../crates/dat/src/flow.rs#L2818)).

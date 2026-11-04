@@ -691,13 +691,13 @@ Failure modes:
 - Resolvers are fixed to 1.1.1.1 and 8.8.8.8 (a `ponytail:` note marks this) ([stack.rs:25](../../crates/dat/src/stack.rs#L25)).
 - Agent terminal: docker exit 125..127, 121, 122 become errors kept on the terminal ([agent_term.rs:376](../../crates/dat/src/agent_term.rs#L376)).
 
-`dat doctor` box checks, for repos with `stack:` ([settings.rs:1094](../../crates/dat/src/settings.rs#L1094)):
+`dat doctor` box checks, for repos with `stack:` ([settings.rs:1108](../../crates/dat/src/settings.rs#L1108)):
 - images `dat/box`, and `dat/egress` if any repo uses `open`;
 - Sysbox runtime registered (`SYSBOX_FIX`);
 - `data/worktrees` on a `nosuid,nodev` mount (`MOUNT_FIX`);
 - `prepare` subnets that overlap existing box subnets (warning);
 - `stack.memory` fits the box budget (`BUDGET_FIX`);
-- per `agent_shell` repo a warning listing what agents can read, and `from` file mode checks ([settings.rs:970](../../crates/dat/src/settings.rs#L970));
+- per `agent_shell` repo a warning listing what agents can read, and `from` file mode checks ([settings.rs:984](../../crates/dat/src/settings.rs#L984));
 - each `preload_images` entry present on this machine.
 
 Doctor does not start a box.

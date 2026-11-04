@@ -591,7 +591,7 @@ flowchart LR
     RS --> R2["url, room, allow-room hint"]
 ```
 
-Commands are defined in `RemoteCmd` ([main.rs:348](../../crates/dat/src/main.rs#L348)) and routed at [main.rs:512](../../crates/dat/src/main.rs#L512) for the active profile. `serve` with neither `remote.listen` nor a relay still runs device management and the local socket. The desktop app runs `pair --json`, `devices --json` and `devices rm` through `dat-api` (06-desktop-app.md).
+Commands are defined in `RemoteCmd` ([main.rs:351](../../crates/dat/src/main.rs#L351)) and routed at [main.rs:515](../../crates/dat/src/main.rs#L515) for the active profile. `serve` with neither `remote.listen` nor a relay still runs device management and the local socket. The desktop app runs `pair --json`, `devices --json` and `devices rm` through `dat-api` (06-desktop-app.md).
 
 ## Security model
 

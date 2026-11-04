@@ -449,7 +449,7 @@ Host choice itself (`HostChoice`, `run_on`, `dat move`, `WAITING_HOST` Inbox) is
 - `box_keep` and the reaper's per-worker `reap` (60 s timeout) ([flow.rs:506](../../crates/dat/src/flow.rs#L506), [flow.rs:2828](../../crates/dat/src/flow.rs#L2828)).
 - `hosts_json` for `dat hosts`: a worker with a saved stale verdict for the needed images gets `unavailable` ([flow.rs:450](../../crates/dat/src/flow.rs#L450)).
 - `settings::workers_read` / `workers_save` ([settings.rs:210](../../crates/dat/src/settings.rs#L210), [settings.rs:309](../../crates/dat/src/settings.rs#L309)).
-- CLI wiring: `WorkerCmd` ([main.rs:259](../../crates/dat/src/main.rs#L259)); worker-side commands (`daemon`, `rpc`, `relay`, `setup-image`, `setup-labels`) skip bundle/DB and set git worker mode ([main.rs:435](../../crates/dat/src/main.rs#L435)).
+- CLI wiring: `WorkerCmd` ([main.rs:262](../../crates/dat/src/main.rs#L262)); worker-side commands (`daemon`, `rpc`, `relay`, `setup-image`, `setup-labels`) skip bundle/DB and set git worker mode ([main.rs:438](../../crates/dat/src/main.rs#L438)).
 
 ### UI (brief)
 

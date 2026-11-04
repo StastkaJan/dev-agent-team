@@ -451,7 +451,7 @@ flowchart LR
   PKG["deb/rpm"] --> IR["install::installed_root syncs bundle to ~/.local/share"]
 ```
 
-[`update.sh:24`](../../scripts/update.sh#L24), [`settings.rs:1072`](../../crates/dat/src/settings.rs#L1072), [`runner.rs:563`](../../crates/dat/src/runner.rs#L563), [`install.rs:9`](../../crates/core/src/install.rs#L9). dat does not build agent images itself; a missing image fails the doctor check with the build command. `ensure_image` only runs for box runs (before freezing); otherwise `docker run` pulls implicitly. Worker image builds are in [04-workers.md](04-workers.md).
+[`update.sh:24`](../../scripts/update.sh#L24), [`settings.rs:1086`](../../crates/dat/src/settings.rs#L1086), [`runner.rs:563`](../../crates/dat/src/runner.rs#L563), [`install.rs:9`](../../crates/core/src/install.rs#L9). dat does not build agent images itself; a missing image fails the doctor check with the build command. `ensure_image` only runs for box runs (before freezing); otherwise `docker run` pulls implicitly. Worker image builds are in [04-workers.md](04-workers.md).
 
 ## Roles
 
@@ -483,7 +483,7 @@ Single-agent engine roles (`packages/<id>`):
 | code_reviewer | `review.md` | `code_reviewer.json` | `light_review` [`review.rs:604`](../../crates/dat/src/review.rs#L604) |
 | codex_reviewer | `review.md` (package `codex_model`) | `code_reviewer.json` | `light_review` [`review.rs:604`](../../crates/dat/src/review.rs#L604), skipped without a Codex credential |
 
-`dat run ROLE --input FILE` ([`main.rs:969`](../../crates/dat/src/main.rs#L969)) runs a single role from `agents.yaml` for testing.
+`dat run ROLE --input FILE` ([`main.rs:974`](../../crates/dat/src/main.rs#L974)) runs a single role from `agents.yaml` for testing.
 
 ## Data
 

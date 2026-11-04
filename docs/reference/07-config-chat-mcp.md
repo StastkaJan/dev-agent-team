@@ -208,31 +208,32 @@ config revision hash, and `dat doctor`.
 - `atomic_write` [settings.rs:28](../../crates/dat/src/settings.rs#L28): temp file in the same dir, fsync, rename; `private` forces 0600, else keeps the old mode (default 0644).
 - `settings_lock` [settings.rs:202](../../crates/dat/src/settings.rs#L202): `flock` on `data/settings.lock`, shared by the app, the CLI and `flow.rs`.
 - `read` [settings.rs:375](../../crates/dat/src/settings.rs#L375): JSON for the Settings tab: profile list, tracker, `review_auto`, repos, `overrides` (`has_overrides` [settings.rs:186](../../crates/dat/src/settings.rs#L186)), secrets as `{key, configured}` only, installed packages.
-- `apply` [settings.rs:500](../../crates/dat/src/settings.rs#L500): actions `save`, `profile`, `doctor`, `reset`, `overlay`, `secret`, `install`, `remove`, `workers`, `workers-save`. See [Settings flows](#settings-read-save-and-secret-storage).
+- `apply` [settings.rs:500](../../crates/dat/src/settings.rs#L500): actions `save`, `profile`, `doctor`, `reset`, `overlay`, `secret`, `install`, `remove`, `skill`, `workers`, `workers-save`. See [Settings flows](#settings-read-save-and-secret-storage).
 - `validate_api` [settings.rs:486](../../crates/dat/src/settings.rs#L486): HTTPS, host, no userinfo, query or fragment.
-- `save_secret` [settings.rs:760](../../crates/dat/src/settings.rs#L760): allowed key set, value trimmed and unquoted, single line without quotes; empty value deletes the key; `.env` rewritten 0600; keeps `config/credentials.yaml` in sync for credential keys.
-- `install` / `install_checkout` [settings.rs:819](../../crates/dat/src/settings.rs#L819), [settings.rs:861](../../crates/dat/src/settings.rs#L861): shallow `--no-checkout` clone with hooks off and `protocol.file.allow=never`, then copies only `package.json`, `_common.md`, `triage.md`, `work.md`, `review.md` (regular blobs up to 1 MB), validates in staging, records `source.json`. Engine must be `single_agent`; ids are never overwritten. Package format: [02-agent-runtime.md](02-agent-runtime.md).
+- `save_secret` [settings.rs:774](../../crates/dat/src/settings.rs#L774): allowed key set, value trimmed and unquoted, single line without quotes; empty value deletes the key; `.env` rewritten 0600; keeps `config/credentials.yaml` in sync for credential keys.
+- `install` / `install_checkout` [settings.rs:833](../../crates/dat/src/settings.rs#L833), [settings.rs:875](../../crates/dat/src/settings.rs#L875): shallow `--no-checkout` clone with hooks off and `protocol.file.allow=never`, then copies only `package.json`, `_common.md`, `triage.md`, `work.md`, `review.md` (regular blobs up to 1 MB), validates in staging, records `source.json`. Engine must be `single_agent`; ids are never overwritten. Package format: [02-agent-runtime.md](02-agent-runtime.md).
 - `workers_read` / `workers_save` [settings.rs:210](../../crates/dat/src/settings.rs#L210), [settings.rs:309](../../crates/dat/src/settings.rs#L309), `splice_workers` [settings.rs:226](../../crates/dat/src/settings.rs#L226), `verify_splice` [settings.rs:266](../../crates/dat/src/settings.rs#L266): rewrite only the `workers:` block of the local `profile.yaml`, guarded by a revision digest. Details in [04-workers.md](04-workers.md).
-- `revision` [settings.rs:944](../../crates/dat/src/settings.rs#L944): hash of `config/active_profile`, `config/agents.yaml`, `config/credentials.yaml`, `.env`, the default, team and local `profile.yaml` and `repos.yaml`. `flow.rs` reloads when it changes.
-- `doctor` [settings.rs:1042](../../crates/dat/src/settings.rs#L1042), `doctor_workers` [settings.rs:998](../../crates/dat/src/settings.rs#L998), helpers `tmux_row` [settings.rs:1015](../../crates/dat/src/settings.rs#L1015), `mcp_doctor_scope` [settings.rs:1032](../../crates/dat/src/settings.rs#L1032), `agent_shell_rows` [settings.rs:970](../../crates/dat/src/settings.rs#L970), `box_memory_check` [settings.rs:986](../../crates/dat/src/settings.rs#L986), `prepare_subnets` [settings.rs:1203](../../crates/dat/src/settings.rs#L1203), `cidr_overlap` [settings.rs:1225](../../crates/dat/src/settings.rs#L1225).
+- `revision` [settings.rs:958](../../crates/dat/src/settings.rs#L958): hash of `config/active_profile`, `config/agents.yaml`, `config/credentials.yaml`, `.env`, the default, team and local `profile.yaml` and `repos.yaml`. `flow.rs` reloads when it changes.
+- `doctor` [settings.rs:1056](../../crates/dat/src/settings.rs#L1056), `doctor_workers` [settings.rs:1012](../../crates/dat/src/settings.rs#L1012), helpers `tmux_row` [settings.rs:1029](../../crates/dat/src/settings.rs#L1029), `mcp_doctor_scope` [settings.rs:1046](../../crates/dat/src/settings.rs#L1046), `agent_shell_rows` [settings.rs:984](../../crates/dat/src/settings.rs#L984), `box_memory_check` [settings.rs:1000](../../crates/dat/src/settings.rs#L1000), `prepare_subnets` [settings.rs:1217](../../crates/dat/src/settings.rs#L1217), `cidr_overlap` [settings.rs:1239](../../crates/dat/src/settings.rs#L1239).
 
 ### crates/dat/src/chat.rs
 
 Responsibility: list chat providers and stream one reply.
 
 - `PROVIDERS` [chat.rs:17](../../crates/dat/src/chat.rs#L17): `(id, name, base URL, .env key)` for openai, gemini, mistral, groq, xai, deepseek, openrouter, ollama (`http://localhost:11434/v1`, no key).
-- `SUBSCRIPTIONS` [chat.rs:189](../../crates/dat/src/chat.rs#L189): `claude` (models `opus`, `sonnet`, `haiku`) and `codex` (suggested `gpt-*` models); any model id can be typed.
-- `Request` [chat.rs:29](../../crates/dat/src/chat.rs#L29): `provider`, `model`, `system`, `thinking` (`off|low|medium|high`), `mcp` (server names, Claude only), `messages`, `credential` (optional subscription id).
-- `providers` [chat.rs:58](../../crates/dat/src/chat.rs#L58): subscriptions with their credentials (from `agent_term::list`), then each API provider; a provider with a key (or keyless) gets `GET <base>/models` with a 5 s timeout.
-- `reply` [chat.rs:89](../../crates/dat/src/chat.rs#L89): last message must be `user`; dispatches to `subscription` or `compatible`.
-- `compatible` [chat.rs:99](../../crates/dat/src/chat.rs#L99): `POST <base>/chat/completions` with `stream: true`, `reasoning_effort` for `low|medium|high`, bearer from `.env`; parses `data:` lines, emitting `thinking` for `reasoning_content`/`reasoning` and `text` for `content`. 600 s client timeout.
-- `checkout_all` [chat.rs:146](../../crates/dat/src/chat.rs#L146): base-branch worktrees of every profile repo in `data/worktrees/chat/<repo>` (`CHAT_WORK` [chat.rs:140](../../crates/dat/src/chat.rs#L140)), created with `git::prepare`, refreshed with `git::restart` when the `.git` file's mtime is older than 600 s. Failures skip the repo.
-- `transcript` [chat.rs:179](../../crates/dat/src/chat.rs#L179): single message as is, else `<user>`/`<assistant>` tagged history.
-- `next` [chat.rs:198](../../crates/dat/src/chat.rs#L198): a chosen subscription once (must match Claude vs Codex), else `agent_term::automatic` over the untried ones (reserved-for-human first).
-- `docker_args` [chat.rs:214](../../crates/dat/src/chat.rs#L214): starts from `runner::base_args` (read-only, cap-drop, `dat-agents` network, proxy), mounts `/work` (chat worktrees), `/refs/<repo>`, `/config/profiles` and `/config/local`, all `:ro`.
-- `notes` [chat.rs:271](../../crates/dat/src/chat.rs#L271), `CONFIG_NOTE` [chat.rs:286](../../crates/dat/src/chat.rs#L286): tells the model where repos and settings are and to propose changes as a fenced block with info string `dat-config:<file>`.
-- `codex_prompt` [chat.rs:295](../../crates/dat/src/chat.rs#L295): Codex has no system prompt flag, so system and notes lead the prompt in `<instructions>`.
-- `subscription` [chat.rs:304](../../crates/dat/src/chat.rs#L304): see [Chat flow](#chat-request-routing-and-streaming).
+- `SUBSCRIPTIONS` [chat.rs:192](../../crates/dat/src/chat.rs#L192): `claude` (models `opus`, `sonnet`, `haiku`) and `codex` (suggested `gpt-*` models); any model id can be typed.
+- `Request` [chat.rs:29](../../crates/dat/src/chat.rs#L29): `provider`, `model`, `system`, `thinking` (`off|low|medium|high`), `mcp` (server names, Claude only), `messages`, `credential` (optional subscription id), `skills_off` (skill ids left out).
+- `providers` [chat.rs:61](../../crates/dat/src/chat.rs#L61): subscriptions with their credentials (from `agent_term::list`), then each API provider; a provider with a key (or keyless) gets `GET <base>/models` with a 5 s timeout.
+- `reply` [chat.rs:92](../../crates/dat/src/chat.rs#L92): last message must be `user`; dispatches to `subscription` or `compatible`.
+- `compatible` [chat.rs:102](../../crates/dat/src/chat.rs#L102): `POST <base>/chat/completions` with `stream: true`, `reasoning_effort` for `low|medium|high`, bearer from `.env`; parses `data:` lines, emitting `thinking` for `reasoning_content`/`reasoning` and `text` for `content`. 600 s client timeout.
+- `checkout_all` [chat.rs:149](../../crates/dat/src/chat.rs#L149): base-branch worktrees of every profile repo in `data/worktrees/chat/<repo>` (`CHAT_WORK` [chat.rs:143](../../crates/dat/src/chat.rs#L143)), created with `git::prepare`, refreshed with `git::restart` when the `.git` file's mtime is older than 600 s. Failures skip the repo.
+- `transcript` [chat.rs:182](../../crates/dat/src/chat.rs#L182): single message as is, else `<user>`/`<assistant>` tagged history.
+- `next` [chat.rs:201](../../crates/dat/src/chat.rs#L201): a chosen subscription once (must match Claude vs Codex), else `agent_term::automatic` over the untried ones (reserved-for-human first).
+- `docker_args` [chat.rs:217](../../crates/dat/src/chat.rs#L217): starts from `runner::base_args` (read-only, cap-drop, `dat-agents` network, proxy), mounts `/work` (chat worktrees), `/refs/<repo>`, `/config/profiles` and `/config/local`, and on Claude each skill at `/tmp/.claude/skills/<id>` (`:` becomes `-`; `$HOME` is `/tmp`) with the `Skill` tool added, all `:ro`.
+- `skills` [chat.rs:294](../../crates/dat/src/chat.rs#L294): `skills/<name>/SKILL.md` (id `<name>`, source `dat`) and each chat checkout's `.claude/skills/<name>` (id `<repo>:<name>`). Skips entries that resolve outside their checkout, lack `SKILL.md` or have names outside `[A-Za-z0-9_.-]`; reads `description:` from the frontmatter. Listed by `dat chat --skills`; `subscription` filters out `skills_off` on each request ([chat.rs:384](../../crates/dat/src/chat.rs#L384)).
+- `notes` [chat.rs:323](../../crates/dat/src/chat.rs#L323), `CONFIG_NOTE` [chat.rs:338](../../crates/dat/src/chat.rs#L338), `SKILL_NOTE` [chat.rs:347](../../crates/dat/src/chat.rs#L347): tells the model where repos and settings are, to propose changes as a fenced block with info string `dat-config:<file>`, and to write skills as `dat-skill:<name>`.
+- `codex_prompt` [chat.rs:353](../../crates/dat/src/chat.rs#L353): Codex has no system prompt flag, so system and notes lead the prompt in `<instructions>`.
+- `subscription` [chat.rs:362](../../crates/dat/src/chat.rs#L362): see [Chat flow](#chat-request-routing-and-streaming).
 
 ### crates/dat/src/mcp.rs
 
@@ -433,7 +434,7 @@ sequenceDiagram
 - `reset` deletes `config/local/<p>/` but keeps non-empty `workers:` and `remote:` blocks (rewritten 0600 if `remote` is present).
 - `overlay` (from Chat) replaces one whole personal file (`profile.yaml`, `repos.yaml`, `mcp.yaml`) and rolls back if the profile no longer loads or new MCP validation problems appear.
 - `remove` refuses bundled `team`/`opus-light` and packages used by unfinished runs.
-Refs: `apply` [settings.rs:500](../../crates/dat/src/settings.rs#L500), `save_secret` [settings.rs:760](../../crates/dat/src/settings.rs#L760).
+Refs: `apply` [settings.rs:500](../../crates/dat/src/settings.rs#L500), `save_secret` [settings.rs:774](../../crates/dat/src/settings.rs#L774).
 
 ### Credential lookup order
 
@@ -486,7 +487,7 @@ flowchart TD
 Each row is `{name, ok, warn?, detail}`; `dat doctor` prints `ok`, `warn` or `FIX` and
 exits 1 if any row is not ok. CLI logins (`acli`, `bkt`) are only checked for presence;
 `gh`/`glab` tokens are actually read. MCP rows appear only when the active profile's
-`mcp.yaml` has servers or fails to parse. Refs: `doctor` [settings.rs:1042](../../crates/dat/src/settings.rs#L1042), `mcp_doctor_scope` [settings.rs:1032](../../crates/dat/src/settings.rs#L1032), `Cmd::Doctor` in [`main.rs:688`](../../crates/dat/src/main.rs#L688).
+`mcp.yaml` has servers or fails to parse. Refs: `doctor` [settings.rs:1056](../../crates/dat/src/settings.rs#L1056), `mcp_doctor_scope` [settings.rs:1046](../../crates/dat/src/settings.rs#L1046), `Cmd::Doctor` in [`main.rs:691`](../../crates/dat/src/main.rs#L691).
 
 ### Chat request routing and streaming
 
@@ -531,7 +532,7 @@ sequenceDiagram
 - Codex: `codex exec --json --ephemeral --dangerously-bypass-approvals-and-sandbox`, `model_reasoning_effort` for low/medium/high, prompt from stdin; only whole `item.completed` messages are emitted; cost is `null`.
 - A retry on another subscription emits `reset` first. Whole history is resent each turn. Each read is bounded by 600 s.
 - `_cleanup` removes the container, the proxy allow file and the chat grant on drop.
-Refs: `reply` [chat.rs:89](../../crates/dat/src/chat.rs#L89), `subscription` [chat.rs:304](../../crates/dat/src/chat.rs#L304), `docker_args` [chat.rs:214](../../crates/dat/src/chat.rs#L214), `compatible` [chat.rs:99](../../crates/dat/src/chat.rs#L99), `Cmd::Chat` in [`main.rs:809`](../../crates/dat/src/main.rs#L809).
+Refs: `reply` [chat.rs:92](../../crates/dat/src/chat.rs#L92), `subscription` [chat.rs:362](../../crates/dat/src/chat.rs#L362), `docker_args` [chat.rs:217](../../crates/dat/src/chat.rs#L217), `compatible` [chat.rs:102](../../crates/dat/src/chat.rs#L102), `Cmd::Chat` in [`main.rs:812`](../../crates/dat/src/main.rs#L812).
 
 ### Chat settings proposal
 
@@ -554,7 +555,9 @@ sequenceDiagram
 ```
 
 The model sees `/config/profiles` and `/config/local` read-only; `.env` is never mounted
-or writable through this action. Refs: `CONFIG_NOTE` [chat.rs:286](../../crates/dat/src/chat.rs#L286), overlay action [settings.rs:707](../../crates/dat/src/settings.rs#L707).
+or writable through this action. Refs: `CONFIG_NOTE` [chat.rs:338](../../crates/dat/src/chat.rs#L338), overlay action [settings.rs:707](../../crates/dat/src/settings.rs#L707).
+
+A `dat-skill:<name>` block works the same way with action `skill` ([settings.rs:755](../../crates/dat/src/settings.rs#L755)): name must be letters, digits, `-`, `_`; content needs frontmatter with `description:` and at most 64 KiB; a symlinked `skills/<name>` is refused. It writes `skills/<name>/SKILL.md` (tracked, shared once committed) with no rollback, and Claude chats mount it from the next message.
 
 ### MCP server add and OAuth login
 
@@ -844,6 +847,7 @@ Environment variables read by code: `DAT_ROOT`, `DAT_PROFILE`, `HOME`; in the ga
 | `config/credentials.yaml` | `save_secret` (keeps ids in sync) | Only if it already exists. |
 | `data/settings.lock` | `settings_lock` | flock. |
 | `data/repos/<vcs>[/<host-port>]/<remote>.git` | `ensure_source` | Bare managed clones. |
+| `skills/<name>/SKILL.md` | settings `skill` (Chat "Save skill") | Tracked; chat mounts every skill not in `skills_off`. |
 | `data/worktrees/chat/<repo>` | `chat::checkout_all` | Base-branch worktrees, branch `dat-chat`. |
 | `data/proxy/allow/<key>` | chat, runner | Per-container egress allowlist; removed on cleanup. |
 | `data/mcp/.lock` | `mcp::lock` | flock. |

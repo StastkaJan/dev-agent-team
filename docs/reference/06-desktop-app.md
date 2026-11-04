@@ -190,10 +190,10 @@ Desktop only: tray, inbox notifications, and the commands a phone does not get.
 - `open_url`: http(s) opens in the browser. `local://<repo>/pr/<id>` opens the sandbox PR page from `Host::local_pr_page` ([`desktop.rs:42`](../../app/src-tauri/src/desktop.rs#L42)).
 - `open_config`: makes the profile's local file if missing, then opens it in the system editor ([`desktop.rs:74`](../../app/src-tauri/src/desktop.rs#L74)).
 - `update_dat`: source checkouts only. Runs `setsid bash -lc 'exec scripts/update.sh'` detached, output to `data/update.log` ([`desktop.rs:83`](../../app/src-tauri/src/desktop.rs#L83)).
-- `with_fingerprints`: adds `fingerprint` (from `dat_remote::noise::fingerprint`) to each device of `dat remote devices --json` ([`desktop.rs:160`](../../app/src-tauri/src/desktop.rs#L160)).
-- `show_main`: show, unminimize and focus the `main` window ([`desktop.rs:170`](../../app/src-tauri/src/desktop.rs#L170)).
-- `watch_inbox`: background loop, every 3 s, notifications, tray tooltip, `inbox-changed` ([`desktop.rs:179`](../../app/src-tauri/src/desktop.rs#L179)).
-- `run`: builds the app. Manages `AppBackend::Local` and `AppTerms`, adds the notification, opener and autostart plugins, registers commands, sets up the tray, and hides the window on close ([`desktop.rs:203`](../../app/src-tauri/src/desktop.rs#L203)).
+- `with_fingerprints`: adds `fingerprint` (from `dat_remote::noise::fingerprint`) to each device of `dat remote devices --json` ([`desktop.rs:163`](../../app/src-tauri/src/desktop.rs#L163)).
+- `show_main`: show, unminimize and focus the `main` window ([`desktop.rs:173`](../../app/src-tauri/src/desktop.rs#L173)).
+- `watch_inbox`: background loop, every 3 s, notifications, tray tooltip, `inbox-changed` ([`desktop.rs:182`](../../app/src-tauri/src/desktop.rs#L182)).
+- `run`: builds the app. Manages `AppBackend::Local` and `AppTerms`, adds the notification, opener and autostart plugins, registers commands, sets up the tray, and hides the window on close ([`desktop.rs:206`](../../app/src-tauri/src/desktop.rs#L206)).
 
 ### app/src-tauri/src/commands.rs
 
@@ -228,7 +228,7 @@ The `term_*` commands and `Terms`, written once for desktop and phone.
 
 ### Tauri command table
 
-Desktop handler list: [`desktop.rs:211`](../../app/src-tauri/src/desktop.rs#L211). "Dispatch" means through `AppBackend::call` and `dat_remote::server::dispatch` to the `Host` method of the same name.
+Desktop handler list: [`desktop.rs:214`](../../app/src-tauri/src/desktop.rs#L214). "Dispatch" means through `AppBackend::call` and `dat_remote::server::dispatch` to the `Host` method of the same name.
 
 | Command | Args | What it does | Backing call |
 |---|---|---|---|
@@ -345,12 +345,12 @@ The `dat` CLI wrappers, and the app's own files. All caller values reach argv as
 | `hosts` ([`cli.rs:249`](../../crates/api/src/cli.rs#L249)) | `dat hosts --json [--review] [--repo=<repo>]`. A blank repo adds no `--repo`. |
 | `move_run` ([`cli.rs:257`](../../crates/api/src/cli.rs#L257)) | `dat move --on=<host> -- <key>`. A blank host fails with "Choose the machine…" and never runs `dat`. |
 | `chat_providers` ([`cli.rs:264`](../../crates/api/src/cli.rs#L264)) | `dat chat --providers` |
-| `chat` ([`cli.rs:269`](../../crates/api/src/cli.rs#L269)) | `dat chat`, request on stdin. Reads stdout JSON lines: `started` records the container in `CHAT`, `done` is the result, anything else goes to `on_event`. Keeps the last 8 KiB of stderr for the error. |
-| `chat_stop` ([`cli.rs:313`](../../crates/api/src/cli.rs#L313)) | Takes `CHAT`, runs `docker rm -f <container>` if any, then `kill <pid>` |
-| `remote_devices` / `remote_pair` / `remote_revoke` ([`cli.rs:323`](../../crates/api/src/cli.rs#L323)) | `dat remote devices --json`, `dat remote pair --json`, `dat remote devices rm -- <name>` |
-| `mcp_status` / `mcp_login_origins` / `mcp_add` / `mcp_tools` / `mcp_allow` ([`cli.rs:337`](../../crates/api/src/cli.rs#L337)) | `dat mcp …`. A bearer token goes on stdin, never in argv. |
-| `mcp_login` ([`cli.rs:367`](../../crates/api/src/cli.rs#L367)) | `dat mcp login --yes-origins=… -- <server>` spawned directly. Each stdout line starting `http(s)://` goes to `on_url` at once (the browser may not open). Error = stderr. |
-| `app_packages` / `packages` ([`cli.rs:386`](../../crates/api/src/cli.rs#L386)) | `dat app-packages`, `dat packages` |
+| `chat` ([`cli.rs:273`](../../crates/api/src/cli.rs#L273)) | `dat chat`, request on stdin. Reads stdout JSON lines: `started` records the container in `CHAT`, `done` is the result, anything else goes to `on_event`. Keeps the last 8 KiB of stderr for the error. |
+| `chat_stop` ([`cli.rs:317`](../../crates/api/src/cli.rs#L317)) | Takes `CHAT`, runs `docker rm -f <container>` if any, then `kill <pid>` |
+| `remote_devices` / `remote_pair` / `remote_revoke` ([`cli.rs:327`](../../crates/api/src/cli.rs#L327)) | `dat remote devices --json`, `dat remote pair --json`, `dat remote devices rm -- <name>` |
+| `mcp_status` / `mcp_login_origins` / `mcp_add` / `mcp_tools` / `mcp_allow` ([`cli.rs:341`](../../crates/api/src/cli.rs#L341)) | `dat mcp …`. A bearer token goes on stdin, never in argv. |
+| `mcp_login` ([`cli.rs:371`](../../crates/api/src/cli.rs#L371)) | `dat mcp login --yes-origins=… -- <server>` spawned directly. Each stdout line starting `http(s)://` goes to `on_url` at once (the browser may not open). Error = stderr. |
+| `app_packages` / `packages` ([`cli.rs:390`](../../crates/api/src/cli.rs#L390)) | `dat app-packages`, `dat packages` |
 
 ### crates/api/src/job.rs
 
@@ -413,9 +413,10 @@ The `dat` CLI wrappers, and the app's own files. All caller values reach argv as
 
 ### app/src/Chat.tsx, markdown.ts
 
-- `Chat`: provider, model, thinking, system prompt, chosen subscription, MCP servers and threads, all in `localStorage` `chat.*`. Up to 100 threads in `chat.threads` ([`Chat.tsx:29`](../../app/src/Chat.tsx#L29)). `run` streams through a `Channel` (`text`, `thinking`, `reset` events) into the last turn ([`Chat.tsx:84`](../../app/src/Chat.tsx#L84)). Esc or the stop button calls `chat_stop`. "Build & PR" calls `start_chat` with the conversation as markdown.
-- `McpPicker`: `mcp_status`, login through `util.tsx` `mcpLogin`, `mcp_add`, `mcp_tools`. Each tool tick calls `mcp_allow` at once ([`Chat.tsx:363`](../../app/src/Chat.tsx#L363)). MCP is sent for the `claude` and `codex` providers.
-- `CodeBlock`: a fenced block in a finished reply with language `dat-config:<file>` gets "Apply", which calls `settings_action` `overlay` `{file, content}` after a confirm ([`Chat.tsx:491`](../../app/src/Chat.tsx#L491)). See [07-config-chat-mcp.md](07-config-chat-mcp.md) for the backend.
+- `Chat`: provider, model, thinking, system prompt, chosen subscription, MCP servers and threads, all in `localStorage` `chat.*`. Up to 100 threads in `chat.threads` ([`Chat.tsx:29`](../../app/src/Chat.tsx#L29)). `run` streams through a `Channel` (`text`, `thinking`, `reset` events) into the last turn ([`Chat.tsx:87`](../../app/src/Chat.tsx#L87)). Esc or the stop button calls `chat_stop`. "Build & PR" calls `start_chat` with the conversation as markdown.
+- `McpPicker`: `mcp_status`, login through `util.tsx` `mcpLogin`, `mcp_add`, `mcp_tools`. Each tool tick calls `mcp_allow` at once ([`Chat.tsx:401`](../../app/src/Chat.tsx#L401)). MCP is sent for the `claude` and `codex` providers.
+- `CodeBlock`: a fenced block in a finished reply with language `dat-config:<file>` gets "Apply", which calls `settings_action` `overlay` `{file, content}` after a confirm; `dat-skill:<name>` gets "Save skill", which calls `settings_action` `skill` `{name, content}` (`proposal` [`Chat.tsx:530`](../../app/src/Chat.tsx#L530), [`Chat.tsx:539`](../../app/src/Chat.tsx#L539)).
+- `SkillsPicker` ([`Chat.tsx:367`](../../app/src/Chat.tsx#L367)): lists `chat_skills`; every skill is on, the checkboxes keep a `skillsOff` list (localStorage `chat.skillsOff`) sent as `skills_off`. Claude only. See [07-config-chat-mcp.md](07-config-chat-mcp.md) for the backend.
 - `markdown.ts`: `blocks` and `inline`, a small markdown subset that tolerates half-streamed text ([`markdown.ts:15`](../../app/src/markdown.ts#L15)).
 
 ### app/src/Settings.tsx, Workers.tsx, workers.ts, RemoteSettings.tsx
@@ -480,9 +481,9 @@ sequenceDiagram
 ```
 
 Closing the window hides it (`prevent_close`). Only the tray's Quit exits
-([`desktop.rs:245`](../../app/src-tauri/src/desktop.rs#L245)). A left click on the tray icon or
+([`desktop.rs:248`](../../app/src-tauri/src/desktop.rs#L248)). A left click on the tray icon or
 "Open" calls `show_main`. Autostart is off in debug builds because they need the Vite server
-([`desktop.rs:220`](../../app/src-tauri/src/desktop.rs#L220)).
+([`desktop.rs:223`](../../app/src-tauri/src/desktop.rs#L223)).
 
 ### DB polling, watch and UI refresh
 
@@ -522,7 +523,7 @@ flowchart LR
 
 The first poll shows one summary instead of a notification per item in the backlog. A first
 poll that fails does not count as the first. Only items of enabled features count. Refs:
-[`desktop.rs:179`](../../app/src-tauri/src/desktop.rs#L179), [`watch.rs:48`](../../crates/api/src/watch.rs#L48).
+[`desktop.rs:182`](../../app/src-tauri/src/desktop.rs#L182), [`watch.rs:48`](../../crates/api/src/watch.rs#L48).
 
 ### Starting a run from Tickets
 
@@ -667,8 +668,8 @@ sequenceDiagram
 Stop: `chat_stop` takes the `CHAT` slot, removes the container with `docker rm -f` and kills the
 pid. The call then fails with dat's stderr. The UI keeps what streamed and drops an empty reply.
 The app never sees tokens or API keys; `dat chat` holds them
-([07-config-chat-mcp.md](07-config-chat-mcp.md)). Refs: [`Chat.tsx:84`](../../app/src/Chat.tsx#L84),
-[`cli.rs:269`](../../crates/api/src/cli.rs#L269).
+([07-config-chat-mcp.md](07-config-chat-mcp.md)). Refs: [`Chat.tsx:87`](../../app/src/Chat.tsx#L87),
+[`cli.rs:273`](../../crates/api/src/cli.rs#L273).
 
 ### Settings save path
 
