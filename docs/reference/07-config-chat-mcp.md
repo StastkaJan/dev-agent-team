@@ -147,42 +147,42 @@ ChatGPT login refresh, VCS provider tokens and the Git credential helper.
 - `Workspace` [crates/dat/src/config.rs:9](../../crates/dat/src/config.rs#L9): `mode` (`ro`/`rw`/`none`, default `ro`), `readonly`, `writable`.
 - `RawAgent` [config.rs:27](../../crates/dat/src/config.rs#L27): all-optional so `defaults:` and per-role entries merge field by field.
 - `Agent` [config.rs:43](../../crates/dat/src/config.rs#L43): resolved role. `mcp` is `(server, tool)` pairs, `prefetch`, `mcp_max_calls` are `#[serde(default)]` so older laptops can send agents to workers.
-- `load_agents` [config.rs:81](../../crates/dat/src/config.rs#L81): defaults `image=dat/agent-base`, `prompt=prompts/<role>.md`, `output_schema=schemas/<role>.json`, `timeout_secs=1200`, `max_turns=60`, `mcp_max_calls=30`. An `egress` list whose entries all start with `+` extends the default list; otherwise it replaces it. Each `mcp` entry must be `server:tool`.
-- `Credential` [config.rs:128](../../crates/dat/src/config.rs#L128): `id`, `kind` (default `subscription`), `max_concurrent` (2), `reserve_for_human`, `enabled` (true), `codex` (set on load, not serialized).
-- `Credential::token` [config.rs:155](../../crates/dat/src/config.rs#L155): the one secret for an agent container as `(VAR, value)`. `stored` [config.rs:178](../../crates/dat/src/config.rs#L178) picks the variable: Codex + `codex-chatgpt:` prefix to `CODEX_AUTH_JSON`, Codex otherwise `CODEX_API_KEY`, Claude `sk-ant-api*` to `ANTHROPIC_API_KEY`, else `CLAUDE_CODE_OAUTH_TOKEN`.
-- `Credential::token_var` [config.rs:166](../../crates/dat/src/config.rs#L166): same variable without refreshing (safe for checks that may be killed).
-- `CLAUDE_PREFIX` / `CODEX_PREFIX` [config.rs:195](../../crates/dat/src/config.rs#L195), `token_id` [config.rs:199](../../crates/dat/src/config.rs#L199), `token_key` [config.rs:324](../../crates/dat/src/config.rs#L324): `CLAUDE_TOKEN_SUB_A` maps to id `sub-a`.
-- `codex_id` [config.rs:221](../../crates/dat/src/config.rs#L221): one id must not exist as both Claude and Codex key.
-- `chatgpt_auth` [config.rs:227](../../crates/dat/src/config.rs#L227): decodes the base64url auth.json, refreshes when the access token expires within `MIN_TOKEN_SECS` (6 h, [config.rs:212](../../crates/dat/src/config.rs#L212)), writes the new login back with `save_secret`, and blanks `refresh_token` in the container copy. Serialized by an in-process mutex only.
-- `refresh_chatgpt` [config.rs:254](../../crates/dat/src/config.rs#L254): `curl` to `https://auth.openai.com/oauth/token`, body on stdin, own process group.
-- `chatgpt_usage` [config.rs:280](../../crates/dat/src/config.rs#L280): reads 5 h / weekly windows from `chatgpt.com/backend-api/wham/usage`, headers on stdin.
-- `is_codex` [config.rs:315](../../crates/dat/src/config.rs#L315): model starts with `gpt-` or contains `codex`. `api_hosts` [config.rs:320](../../crates/dat/src/config.rs#L320): egress hosts per model.
-- `secrets` [config.rs:329](../../crates/dat/src/config.rs#L329) and `parse_env` [config.rs:338](../../crates/dat/src/config.rs#L338): `KEY=VALUE`, `#` comments, surrounding quotes stripped; a missing `.env` is empty.
-- `load_credentials` [config.rs:349](../../crates/dat/src/config.rs#L349): `config/credentials.yaml` if present (enabled entries only), else every `CLAUDE_TOKEN_*` / `CODEX_TOKEN_*` key with defaults.
-- `provider_token` [config.rs:453](../../crates/dat/src/config.rs#L453): `GITHUB_TOKEN`/`GITLAB_TOKEN`, else `gh auth token --hostname <host>` / `glab config get token --host <host>`.
-- `git_auth` [config.rs:470](../../crates/dat/src/config.rs#L470): username `x-access-token` (GitHub), `oauth2` (GitLab), `BITBUCKET_EMAIL` (Bitbucket, token from `.env` only).
-- `git_credential` [config.rs:481](../../crates/dat/src/config.rs#L481): `dat git-credential` helper; answers `get` only for `protocol=https` and the configured host.
+- `load_agents` [config.rs:85](../../crates/dat/src/config.rs#L85): defaults `image=dat/agent-base`, `prompt=prompts/<role>.md`, `output_schema=schemas/<role>.json`, `timeout_secs=1200`, `max_turns=60`, `mcp_max_calls=30`. An `egress` list whose entries all start with `+` extends the default list; otherwise it replaces it. Each `mcp` entry must be `server:tool`.
+- `Credential` [config.rs:134](../../crates/dat/src/config.rs#L134): `id`, `kind` (default `subscription`), `max_concurrent` (2), `reserve_for_human`, `enabled` (true), `codex` (set on load, not serialized).
+- `Credential::token` [config.rs:161](../../crates/dat/src/config.rs#L161): the one secret for an agent container as `(VAR, value)`. `stored` [config.rs:184](../../crates/dat/src/config.rs#L184) picks the variable: Codex + `codex-chatgpt:` prefix to `CODEX_AUTH_JSON`, Codex otherwise `CODEX_API_KEY`, Claude `sk-ant-api*` to `ANTHROPIC_API_KEY`, else `CLAUDE_CODE_OAUTH_TOKEN`.
+- `Credential::token_var` [config.rs:172](../../crates/dat/src/config.rs#L172): same variable without refreshing (safe for checks that may be killed).
+- `CLAUDE_PREFIX` / `CODEX_PREFIX` [config.rs:201](../../crates/dat/src/config.rs#L201), `token_id` [config.rs:205](../../crates/dat/src/config.rs#L205), `token_key` [config.rs:330](../../crates/dat/src/config.rs#L330): `CLAUDE_TOKEN_SUB_A` maps to id `sub-a`.
+- `codex_id` [config.rs:227](../../crates/dat/src/config.rs#L227): one id must not exist as both Claude and Codex key.
+- `chatgpt_auth` [config.rs:233](../../crates/dat/src/config.rs#L233): decodes the base64url auth.json, refreshes when the access token expires within `MIN_TOKEN_SECS` (6 h, [config.rs:218](../../crates/dat/src/config.rs#L218)), writes the new login back with `save_secret`, and blanks `refresh_token` in the container copy. Serialized by an in-process mutex only.
+- `refresh_chatgpt` [config.rs:260](../../crates/dat/src/config.rs#L260): `curl` to `https://auth.openai.com/oauth/token`, body on stdin, own process group.
+- `chatgpt_usage` [config.rs:286](../../crates/dat/src/config.rs#L286): reads 5 h / weekly windows from `chatgpt.com/backend-api/wham/usage`, headers on stdin.
+- `is_codex` [config.rs:321](../../crates/dat/src/config.rs#L321): model starts with `gpt-` or contains `codex`. `api_hosts` [config.rs:326](../../crates/dat/src/config.rs#L326): egress hosts per model.
+- `secrets` [config.rs:335](../../crates/dat/src/config.rs#L335) and `parse_env` [config.rs:344](../../crates/dat/src/config.rs#L344): `KEY=VALUE`, `#` comments, surrounding quotes stripped; a missing `.env` is empty.
+- `load_credentials` [config.rs:355](../../crates/dat/src/config.rs#L355): `config/credentials.yaml` if present (enabled entries only), else every `CLAUDE_TOKEN_*` / `CODEX_TOKEN_*` key with defaults.
+- `provider_token` [config.rs:470](../../crates/dat/src/config.rs#L470): `GITHUB_TOKEN`/`GITLAB_TOKEN`, else `gh auth token --hostname <host>` / `glab config get token --host <host>`.
+- `git_auth` [config.rs:487](../../crates/dat/src/config.rs#L487): username `x-access-token` (GitHub), `oauth2` (GitLab), `BITBUCKET_EMAIL` (Bitbucket, token from `.env` only).
+- `git_credential` [config.rs:498](../../crates/dat/src/config.rs#L498): `dat git-credential` helper; answers `get` only for `protocol=https` and the configured host.
 
 ### crates/dat/src/profile.rs
 
 Responsibility: profile and repository model, layering, validation, checkout resolution.
 
-- `Tracker` [profile.rs:11](../../crates/dat/src/profile.rs#L11), `VcsDefaults` [profile.rs:31](../../crates/dat/src/profile.rs#L31), `PlanReview` [profile.rs:46](../../crates/dat/src/profile.rs#L46), `Profile` [profile.rs:53](../../crates/dat/src/profile.rs#L53), `Remote` [profile.rs:81](../../crates/dat/src/profile.rs#L81), `RelayCfg` [profile.rs:150](../../crates/dat/src/profile.rs#L150) (Debug redacts `secret`), `PrRules` [profile.rs:162](../../crates/dat/src/profile.rs#L162), `ReviewRules` [profile.rs:172](../../crates/dat/src/profile.rs#L172), `Layout` [profile.rs:192](../../crates/dat/src/profile.rs#L192), `Commands` [profile.rs:200](../../crates/dat/src/profile.rs#L200), `Stack` [profile.rs:214](../../crates/dat/src/profile.rs#L214), `Boxes` [profile.rs:321](../../crates/dat/src/profile.rs#L321), `Worker` [profile.rs:344](../../crates/dat/src/profile.rs#L344), `Repo` [profile.rs:538](../../crates/dat/src/profile.rs#L538). Field tables are in [Configuration reference](#configuration-reference). Stack and worker semantics: [03-stacks-and-boxes.md](03-stacks-and-boxes.md), [04-workers.md](04-workers.md), relay: [05-remote-and-relay.md](05-remote-and-relay.md).
-- `merge` [profile.rs:715](../../crates/dat/src/profile.rs#L715): maps merge recursively, other values replace, `null` deletes the key.
-- `diff` [profile.rs:736](../../crates/dat/src/profile.rs#L736): smallest overlay that turns `base` into `want`; removed keys become `null`.
-- `overlay_dir` [profile.rs:758](../../crates/dat/src/profile.rs#L758), `layered` [profile.rs:763](../../crates/dat/src/profile.rs#L763): returns `(team, team+overlay)` for one file. Missing files read as empty mappings (`read_yaml` [profile.rs:770](../../crates/dat/src/profile.rs#L770)).
-- `active_name` [profile.rs:778](../../crates/dat/src/profile.rs#L778).
-- `load` [profile.rs:786](../../crates/dat/src/profile.rs#L786): see [Profile load flow](#profile-load-and-overlay-merge).
-- `Repo::check_stack` [profile.rs:580](../../crates/dat/src/profile.rs#L580): exactly one of `compose`/`dockerfile`; `compose` needs `service`; no `setup_host` with a stack; relative `files` and contexts; `cache` and `agent_shell` need `compose`.
-- `Repo::remote` [profile.rs:610](../../crates/dat/src/profile.rs#L610): `project`, else `<workspace>/<name>`.
-- `Repo::base_branch` [profile.rs:614](../../crates/dat/src/profile.rs#L614): `base`, else the checkout's default branch.
-- `Repo::ensure_source` [profile.rs:619](../../crates/dat/src/profile.rs#L619): clones a managed bare repo on first use (see [Checkout resolution](#checkout-resolution)).
-- `Repo::managed_source` [profile.rs:667](../../crates/dat/src/profile.rs#L667): `data/repos/<vcs>[/<host>-<port>]/<remote>.git`; the host part only when `api_url` is set.
-- `Repo::source_path` [profile.rs:677](../../crates/dat/src/profile.rs#L677) expands `~/`; `expand` [profile.rs:686](../../crates/dat/src/profile.rs#L686) replaces `{src}` / `{tests}`; `has_uat` [profile.rs:690](../../crates/dat/src/profile.rs#L690): `uat` not null and not `none`.
-- `Profile::template` [profile.rs:834](../../crates/dat/src/profile.rs#L834): `profiles/<p>/templates/<name>`, else `profiles/default/templates/<name>`. `render` [profile.rs:846](../../crates/dat/src/profile.rs#L846): `{{name}}` substitution.
-- `check_from_file` [profile.rs:281](../../crates/dat/src/profile.rs#L281): `files: {from}` must be a regular file with mode 0600 or 0400.
-- `parse_bytes` [profile.rs:509](../../crates/dat/src/profile.rs#L509): `512m`, `1.5g`, bytes.
-- `home_dirs` [profile.rs:129](../../crates/dat/src/profile.rs#L129): `HOME` plus the passwd home when they differ.
+- `Tracker` [profile.rs:11](../../crates/dat/src/profile.rs#L11), `VcsDefaults` [profile.rs:31](../../crates/dat/src/profile.rs#L31), `PlanReview` [profile.rs:46](../../crates/dat/src/profile.rs#L46), `Profile` [profile.rs:53](../../crates/dat/src/profile.rs#L53), `Remote` [profile.rs:87](../../crates/dat/src/profile.rs#L87), `RelayCfg` [profile.rs:156](../../crates/dat/src/profile.rs#L156) (Debug redacts `secret`), `PrRules` [profile.rs:168](../../crates/dat/src/profile.rs#L168), `ReviewRules` [profile.rs:178](../../crates/dat/src/profile.rs#L178), `Layout` [profile.rs:198](../../crates/dat/src/profile.rs#L198), `Commands` [profile.rs:206](../../crates/dat/src/profile.rs#L206), `Stack` [profile.rs:220](../../crates/dat/src/profile.rs#L220), `Boxes` [profile.rs:327](../../crates/dat/src/profile.rs#L327), `Worker` [profile.rs:350](../../crates/dat/src/profile.rs#L350), `Repo` [profile.rs:549](../../crates/dat/src/profile.rs#L549). Field tables are in [Configuration reference](#configuration-reference). Stack and worker semantics: [03-stacks-and-boxes.md](03-stacks-and-boxes.md), [04-workers.md](04-workers.md), relay: [05-remote-and-relay.md](05-remote-and-relay.md).
+- `merge` [profile.rs:738](../../crates/dat/src/profile.rs#L738): maps merge recursively, other values replace, `null` deletes the key.
+- `diff` [profile.rs:759](../../crates/dat/src/profile.rs#L759): smallest overlay that turns `base` into `want`; removed keys become `null`.
+- `overlay_dir` [profile.rs:781](../../crates/dat/src/profile.rs#L781), `layered` [profile.rs:786](../../crates/dat/src/profile.rs#L786): returns `(team, team+overlay)` for one file. Missing files read as empty mappings (`read_yaml` [profile.rs:793](../../crates/dat/src/profile.rs#L793)).
+- `active_name` [profile.rs:801](../../crates/dat/src/profile.rs#L801).
+- `load` [profile.rs:816](../../crates/dat/src/profile.rs#L816): see [Profile load flow](#profile-load-and-overlay-merge).
+- `Repo::check_stack` [profile.rs:594](../../crates/dat/src/profile.rs#L594): exactly one of `compose`/`dockerfile`; `compose` needs `service`; no `setup_host` with a stack; relative `files` and contexts; `cache` and `agent_shell` need `compose`.
+- `Repo::remote` [profile.rs:624](../../crates/dat/src/profile.rs#L624): `project`, else `<workspace>/<name>`.
+- `Repo::base_branch` [profile.rs:628](../../crates/dat/src/profile.rs#L628): `base`, else the checkout's default branch.
+- `Repo::ensure_source` [profile.rs:633](../../crates/dat/src/profile.rs#L633): clones a managed bare repo on first use (see [Checkout resolution](#checkout-resolution)).
+- `Repo::managed_source` [profile.rs:690](../../crates/dat/src/profile.rs#L690): `data/repos/<vcs>[/<host>-<port>]/<remote>.git`; the host part only when `api_url` is set.
+- `Repo::source_path` [profile.rs:700](../../crates/dat/src/profile.rs#L700) expands `~/`; `expand` [profile.rs:709](../../crates/dat/src/profile.rs#L709) replaces `{src}` / `{tests}`; `has_uat` [profile.rs:713](../../crates/dat/src/profile.rs#L713): `uat` not null and not `none`.
+- `Profile::template` [profile.rs:892](../../crates/dat/src/profile.rs#L892): `profiles/<p>/templates/<name>`, else `profiles/default/templates/<name>`. `render` [profile.rs:904](../../crates/dat/src/profile.rs#L904): `{{name}}` substitution.
+- `check_from_file` [profile.rs:287](../../crates/dat/src/profile.rs#L287): `files: {from}` must be a regular file with mode 0600 or 0400.
+- `parse_bytes` [profile.rs:520](../../crates/dat/src/profile.rs#L520): `512m`, `1.5g`, bytes.
+- `home_dirs` [profile.rs:135](../../crates/dat/src/profile.rs#L135): `HOME` plus the passwd home when they differ.
 
 ### crates/dat/src/settings.rs
 
@@ -192,15 +192,15 @@ config revision hash, and `dat doctor`.
 - `SECRET_KEYS` [settings.rs:9](../../crates/dat/src/settings.rs#L9): `GITHUB_TOKEN`, `GITLAB_TOKEN`, `BITBUCKET_EMAIL`, `BITBUCKET_TOKEN`, `JIRA_EMAIL`, `JIRA_TOKEN`. `chat_keys` [settings.rs:18](../../crates/dat/src/settings.rs#L18) adds each `chat::PROVIDERS` key.
 - `identifier` [settings.rs:22](../../crates/dat/src/settings.rs#L22): `[A-Za-z0-9_-]+`, used for profile and repo names.
 - `atomic_write` [settings.rs:28](../../crates/dat/src/settings.rs#L28): temp file in the same dir, fsync, rename; `private` forces 0600, else keeps the old mode (default 0644).
-- `settings_lock` [settings.rs:199](../../crates/dat/src/settings.rs#L199): `flock` on `data/settings.lock`, shared by the app, the CLI and `flow.rs`.
-- `read` [settings.rs:323](../../crates/dat/src/settings.rs#L323): JSON for the Settings tab: profile list, tracker, `review_auto`, repos, `overrides` (`has_overrides` [settings.rs:183](../../crates/dat/src/settings.rs#L183)), secrets as `{key, configured}` only, installed packages.
-- `apply` [settings.rs:448](../../crates/dat/src/settings.rs#L448): actions `save`, `profile`, `doctor`, `reset`, `overlay`, `secret`, `install`, `remove`, `workers`, `workers-save`. See [Settings flows](#settings-read-save-and-secret-storage).
-- `validate_api` [settings.rs:434](../../crates/dat/src/settings.rs#L434): HTTPS, host, no userinfo, query or fragment.
-- `save_secret` [settings.rs:708](../../crates/dat/src/settings.rs#L708): allowed key set, value trimmed and unquoted, single line without quotes; empty value deletes the key; `.env` rewritten 0600; keeps `config/credentials.yaml` in sync for credential keys.
-- `install` / `install_checkout` [settings.rs:767](../../crates/dat/src/settings.rs#L767), [settings.rs:809](../../crates/dat/src/settings.rs#L809): shallow `--no-checkout` clone with hooks off and `protocol.file.allow=never`, then copies only `package.json`, `_common.md`, `triage.md`, `work.md`, `review.md` (regular blobs up to 1 MB), validates in staging, records `source.json`. Engine must be `single_agent`; ids are never overwritten. Package format: [02-agent-runtime.md](02-agent-runtime.md).
-- `workers_read` / `workers_save` [settings.rs:207](../../crates/dat/src/settings.rs#L207), [settings.rs:283](../../crates/dat/src/settings.rs#L283), `splice_workers` [settings.rs:223](../../crates/dat/src/settings.rs#L223), `verify_splice` [settings.rs:263](../../crates/dat/src/settings.rs#L263): rewrite only the `workers:` block of the local `profile.yaml`, guarded by a revision digest. Details in [04-workers.md](04-workers.md).
-- `revision` [settings.rs:892](../../crates/dat/src/settings.rs#L892): hash of `config/active_profile`, `config/agents.yaml`, `config/credentials.yaml`, `.env`, the default, team and local `profile.yaml` and `repos.yaml`. `flow.rs` reloads when it changes.
-- `doctor` [settings.rs:990](../../crates/dat/src/settings.rs#L990), `doctor_workers` [settings.rs:946](../../crates/dat/src/settings.rs#L946), helpers `tmux_row` [settings.rs:963](../../crates/dat/src/settings.rs#L963), `mcp_doctor_scope` [settings.rs:980](../../crates/dat/src/settings.rs#L980), `agent_shell_rows` [settings.rs:918](../../crates/dat/src/settings.rs#L918), `box_memory_check` [settings.rs:934](../../crates/dat/src/settings.rs#L934), `prepare_subnets` [settings.rs:1151](../../crates/dat/src/settings.rs#L1151), `cidr_overlap` [settings.rs:1173](../../crates/dat/src/settings.rs#L1173).
+- `settings_lock` [settings.rs:202](../../crates/dat/src/settings.rs#L202): `flock` on `data/settings.lock`, shared by the app, the CLI and `flow.rs`.
+- `read` [settings.rs:375](../../crates/dat/src/settings.rs#L375): JSON for the Settings tab: profile list, tracker, `review_auto`, repos, `overrides` (`has_overrides` [settings.rs:186](../../crates/dat/src/settings.rs#L186)), secrets as `{key, configured}` only, installed packages.
+- `apply` [settings.rs:500](../../crates/dat/src/settings.rs#L500): actions `save`, `profile`, `doctor`, `reset`, `overlay`, `secret`, `install`, `remove`, `workers`, `workers-save`. See [Settings flows](#settings-read-save-and-secret-storage).
+- `validate_api` [settings.rs:486](../../crates/dat/src/settings.rs#L486): HTTPS, host, no userinfo, query or fragment.
+- `save_secret` [settings.rs:760](../../crates/dat/src/settings.rs#L760): allowed key set, value trimmed and unquoted, single line without quotes; empty value deletes the key; `.env` rewritten 0600; keeps `config/credentials.yaml` in sync for credential keys.
+- `install` / `install_checkout` [settings.rs:819](../../crates/dat/src/settings.rs#L819), [settings.rs:861](../../crates/dat/src/settings.rs#L861): shallow `--no-checkout` clone with hooks off and `protocol.file.allow=never`, then copies only `package.json`, `_common.md`, `triage.md`, `work.md`, `review.md` (regular blobs up to 1 MB), validates in staging, records `source.json`. Engine must be `single_agent`; ids are never overwritten. Package format: [02-agent-runtime.md](02-agent-runtime.md).
+- `workers_read` / `workers_save` [settings.rs:210](../../crates/dat/src/settings.rs#L210), [settings.rs:309](../../crates/dat/src/settings.rs#L309), `splice_workers` [settings.rs:226](../../crates/dat/src/settings.rs#L226), `verify_splice` [settings.rs:266](../../crates/dat/src/settings.rs#L266): rewrite only the `workers:` block of the local `profile.yaml`, guarded by a revision digest. Details in [04-workers.md](04-workers.md).
+- `revision` [settings.rs:944](../../crates/dat/src/settings.rs#L944): hash of `config/active_profile`, `config/agents.yaml`, `config/credentials.yaml`, `.env`, the default, team and local `profile.yaml` and `repos.yaml`. `flow.rs` reloads when it changes.
+- `doctor` [settings.rs:1042](../../crates/dat/src/settings.rs#L1042), `doctor_workers` [settings.rs:998](../../crates/dat/src/settings.rs#L998), helpers `tmux_row` [settings.rs:1015](../../crates/dat/src/settings.rs#L1015), `mcp_doctor_scope` [settings.rs:1032](../../crates/dat/src/settings.rs#L1032), `agent_shell_rows` [settings.rs:970](../../crates/dat/src/settings.rs#L970), `box_memory_check` [settings.rs:986](../../crates/dat/src/settings.rs#L986), `prepare_subnets` [settings.rs:1203](../../crates/dat/src/settings.rs#L1203), `cidr_overlap` [settings.rs:1225](../../crates/dat/src/settings.rs#L1225).
 
 ### crates/dat/src/chat.rs
 
@@ -216,9 +216,9 @@ Responsibility: list chat providers and stream one reply.
 - `transcript` [chat.rs:179](../../crates/dat/src/chat.rs#L179): single message as is, else `<user>`/`<assistant>` tagged history.
 - `next` [chat.rs:198](../../crates/dat/src/chat.rs#L198): a chosen subscription once (must match Claude vs Codex), else `agent_term::automatic` over the untried ones (reserved-for-human first).
 - `docker_args` [chat.rs:214](../../crates/dat/src/chat.rs#L214): starts from `runner::base_args` (read-only, cap-drop, `dat-agents` network, proxy), mounts `/work` (chat worktrees), `/refs/<repo>`, `/config/profiles` and `/config/local`, all `:ro`.
-- `notes` [chat.rs:270](../../crates/dat/src/chat.rs#L270), `CONFIG_NOTE` [chat.rs:284](../../crates/dat/src/chat.rs#L284): tells the model where repos and settings are and to propose changes as a fenced block with info string `dat-config:<file>`.
-- `codex_prompt` [chat.rs:293](../../crates/dat/src/chat.rs#L293): Codex has no system prompt flag, so system and notes lead the prompt in `<instructions>`.
-- `subscription` [chat.rs:302](../../crates/dat/src/chat.rs#L302): see [Chat flow](#chat-request-routing-and-streaming).
+- `notes` [chat.rs:271](../../crates/dat/src/chat.rs#L271), `CONFIG_NOTE` [chat.rs:286](../../crates/dat/src/chat.rs#L286): tells the model where repos and settings are and to propose changes as a fenced block with info string `dat-config:<file>`.
+- `codex_prompt` [chat.rs:295](../../crates/dat/src/chat.rs#L295): Codex has no system prompt flag, so system and notes lead the prompt in `<instructions>`.
+- `subscription` [chat.rs:304](../../crates/dat/src/chat.rs#L304): see [Chat flow](#chat-request-routing-and-streaming).
 
 ### crates/dat/src/mcp.rs
 
@@ -354,7 +354,7 @@ flowchart TD
 
 Three layers for `profile.yaml` (default, team, local), two for `repos.yaml` and
 `mcp.yaml` (team, local). `workers:` and `remote:` are refused outside the local layer.
-Refs: `load` [profile.rs:786](../../crates/dat/src/profile.rs#L786), `merge` [profile.rs:715](../../crates/dat/src/profile.rs#L715), `layered` [profile.rs:763](../../crates/dat/src/profile.rs#L763).
+Refs: `load` [profile.rs:816](../../crates/dat/src/profile.rs#L816), `merge` [profile.rs:738](../../crates/dat/src/profile.rs#L738), `layered` [profile.rs:786](../../crates/dat/src/profile.rs#L786).
 
 ### Checkout resolution
 
@@ -376,7 +376,7 @@ flowchart TD
 
 `local` repos never get a managed clone. The token is fetched by the helper per Git
 call (`dat --root R git-credential --provider P --host H`), so it is never in argv or
-Git config. Refs: `ensure_source` [profile.rs:619](../../crates/dat/src/profile.rs#L619), `managed_source` [profile.rs:667](../../crates/dat/src/profile.rs#L667), `git_credential` [config.rs:481](../../crates/dat/src/config.rs#L481).
+Git config. Refs: `ensure_source` [profile.rs:633](../../crates/dat/src/profile.rs#L633), `managed_source` [profile.rs:690](../../crates/dat/src/profile.rs#L690), `git_credential` [config.rs:498](../../crates/dat/src/config.rs#L498).
 
 ### Settings read, save and secret storage
 
@@ -403,7 +403,7 @@ sequenceDiagram
 - `reset` deletes `config/local/<p>/` but keeps non-empty `workers:` and `remote:` blocks (rewritten 0600 if `remote` is present).
 - `overlay` (from Chat) replaces one whole personal file (`profile.yaml`, `repos.yaml`, `mcp.yaml`) and rolls back if the profile no longer loads or new MCP validation problems appear.
 - `remove` refuses bundled `team`/`opus-light` and packages used by unfinished runs.
-Refs: `apply` [settings.rs:448](../../crates/dat/src/settings.rs#L448), `save_secret` [settings.rs:708](../../crates/dat/src/settings.rs#L708).
+Refs: `apply` [settings.rs:500](../../crates/dat/src/settings.rs#L500), `save_secret` [settings.rs:760](../../crates/dat/src/settings.rs#L760).
 
 ### Credential lookup order
 
@@ -432,7 +432,7 @@ Process environment variables are not read for these; `.env` is the only file so
 Managed Git clones use the same token (Bitbucket `.env` only), else SSH. Jira and
 Bitbucket fallbacks live in [`tracker.rs:84`](../../crates/dat/src/tracker.rs#L84) and [`vcs.rs:43`](../../crates/dat/src/vcs.rs#L43) (covered in
 [01-orchestrator.md](01-orchestrator.md)). [`gates.rs:99`](../../crates/dat/src/gates.rs#L99) passes the provider token
-to `setup_host` as `GITHUB_TOKEN`/`GITLAB_TOKEN`. Refs: `load_credentials` [config.rs:349](../../crates/dat/src/config.rs#L349), `provider_token` [config.rs:453](../../crates/dat/src/config.rs#L453), `git_auth` [config.rs:470](../../crates/dat/src/config.rs#L470).
+to `setup_host` as `GITHUB_TOKEN`/`GITLAB_TOKEN`. Refs: `load_credentials` [config.rs:355](../../crates/dat/src/config.rs#L355), `provider_token` [config.rs:470](../../crates/dat/src/config.rs#L470), `git_auth` [config.rs:487](../../crates/dat/src/config.rs#L487).
 
 ### dat doctor checks
 
@@ -456,7 +456,7 @@ flowchart TD
 Each row is `{name, ok, warn?, detail}`; `dat doctor` prints `ok`, `warn` or `FIX` and
 exits 1 if any row is not ok. CLI logins (`acli`, `bkt`) are only checked for presence;
 `gh`/`glab` tokens are actually read. MCP rows appear only when the active profile's
-`mcp.yaml` has servers or fails to parse. Refs: `doctor` [settings.rs:990](../../crates/dat/src/settings.rs#L990), `mcp_doctor_scope` [settings.rs:980](../../crates/dat/src/settings.rs#L980), `Cmd::Doctor` in [`main.rs:638`](../../crates/dat/src/main.rs#L638).
+`mcp.yaml` has servers or fails to parse. Refs: `doctor` [settings.rs:1042](../../crates/dat/src/settings.rs#L1042), `mcp_doctor_scope` [settings.rs:1032](../../crates/dat/src/settings.rs#L1032), `Cmd::Doctor` in [`main.rs:687`](../../crates/dat/src/main.rs#L687).
 
 ### Chat request routing and streaming
 
@@ -501,7 +501,7 @@ sequenceDiagram
 - Codex: `codex exec --json --ephemeral --dangerously-bypass-approvals-and-sandbox`, `model_reasoning_effort` for low/medium/high, prompt from stdin; only whole `item.completed` messages are emitted; cost is `null`.
 - A retry on another subscription emits `reset` first. Whole history is resent each turn. Each read is bounded by 600 s.
 - `_cleanup` removes the container, the proxy allow file and the chat grant on drop.
-Refs: `reply` [chat.rs:89](../../crates/dat/src/chat.rs#L89), `subscription` [chat.rs:302](../../crates/dat/src/chat.rs#L302), `docker_args` [chat.rs:214](../../crates/dat/src/chat.rs#L214), `compatible` [chat.rs:99](../../crates/dat/src/chat.rs#L99), `Cmd::Chat` in [`main.rs:728`](../../crates/dat/src/main.rs#L728).
+Refs: `reply` [chat.rs:89](../../crates/dat/src/chat.rs#L89), `subscription` [chat.rs:304](../../crates/dat/src/chat.rs#L304), `docker_args` [chat.rs:214](../../crates/dat/src/chat.rs#L214), `compatible` [chat.rs:99](../../crates/dat/src/chat.rs#L99), `Cmd::Chat` in [`main.rs:808`](../../crates/dat/src/main.rs#L808).
 
 ### Chat settings proposal
 
@@ -524,7 +524,7 @@ sequenceDiagram
 ```
 
 The model sees `/config/profiles` and `/config/local` read-only; `.env` is never mounted
-or writable through this action. Refs: `CONFIG_NOTE` [chat.rs:284](../../crates/dat/src/chat.rs#L284), overlay action [settings.rs:655](../../crates/dat/src/settings.rs#L655).
+or writable through this action. Refs: `CONFIG_NOTE` [chat.rs:286](../../crates/dat/src/chat.rs#L286), overlay action [settings.rs:707](../../crates/dat/src/settings.rs#L707).
 
 ### MCP server add and OAuth login
 
@@ -614,7 +614,7 @@ flowchart TD
 
 Codex models cannot use MCP ([`runner.rs:672`](../../crates/dat/src/runner.rs#L672)). The finalize step clears MCP. The serve
 loop sweeps expired grants and closes inbox items once health is ok again
-([`flow.rs:2003`](../../crates/dat/src/flow.rs#L2003), `mcp_recheck`). Refs: `mcp_prepare` in [`flow.rs:732`](../../crates/dat/src/flow.rs#L732), `grant_for` [mcp.rs:211](../../crates/dat/src/mcp.rs#L211), runner args in [02-agent-runtime.md](02-agent-runtime.md).
+([`flow.rs:2770`](../../crates/dat/src/flow.rs#L2770), `mcp_recheck`). Refs: `mcp_prepare` in [`flow.rs:1043`](../../crates/dat/src/flow.rs#L1043), `grant_for` [mcp.rs:211](../../crates/dat/src/mcp.rs#L211), runner args in [02-agent-runtime.md](02-agent-runtime.md).
 
 ### MCP gateway request path
 

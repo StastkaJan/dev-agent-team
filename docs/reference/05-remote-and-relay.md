@@ -112,8 +112,8 @@ Crate root and protocol constants.
 - `RELAY_SECRET_HEADER = "X-Dat-Relay-Secret"` ([lib.rs:23](../../crates/remote/src/lib.rs#L23)).
 - `MAX_UI_ERROR = 4000` chars per `log_ui_error` report ([lib.rs:27](../../crates/remote/src/lib.rs#L27)).
 - `REMOTE_COMMANDS`: inbox, answer, issues, creds, issue_detail, job, review, submit_review, findings, review_requests, start_review, stop_action, packages, app_packages, cached, log_ui_error ([lib.rs:30](../../crates/remote/src/lib.rs#L30)).
-- `TERM_COMMANDS`: term_roots, term_list, term_creds, term_new, term_kill, term_attach, term_resize, term_detach ([lib.rs:50](../../crates/remote/src/lib.rs#L50)).
-- `allowed(call)` ([lib.rs:62](../../crates/remote/src/lib.rs#L62)): union of both lists. Only tests call it; the server enforces the allowlist by routing (`TERM_COMMANDS` to `Terminals`, everything else to `dispatch`, whose fallback is "not allowed remotely").
+- `TERM_COMMANDS`: term_roots, term_list, term_creds, term_new, term_kill, term_attach, term_resize, term_detach ([lib.rs:52](../../crates/remote/src/lib.rs#L52)).
+- `allowed(call)` ([lib.rs:64](../../crates/remote/src/lib.rs#L64)): union of both lists. Only tests call it; the server enforces the allowlist by routing (`TERM_COMMANDS` to `Terminals`, everything else to `dispatch`, whose fallback is "not allowed remotely").
 
 ### crates/remote/src/noise.rs
 
@@ -243,7 +243,7 @@ Tuning defaults in `Server::bind` ([mod.rs:126](../../crates/remote/src/server/m
 
 ### crates/remote/src/server/dispatch.rs
 
-- `dispatch(host, call, args)` ([dispatch.rs:30](../../crates/remote/src/server/dispatch.rs#L30)): one arm per `REMOTE_COMMANDS` entry onto `dat_api::Host`; sync methods run in `spawn_blocking`. `log_ui_error` truncates to `MAX_UI_ERROR` chars, replaces CR/LF with a marker and prefixes `[remote] `. Anything else: "not allowed remotely" ([dispatch.rs:101](../../crates/remote/src/server/dispatch.rs#L101)). The desktop app calls the same function in-process (06-desktop-app.md).
+- `dispatch(host, call, args)` ([dispatch.rs:30](../../crates/remote/src/server/dispatch.rs#L30)): one arm per `REMOTE_COMMANDS` entry onto `dat_api::Host`; sync methods run in `spawn_blocking`. `log_ui_error` truncates to `MAX_UI_ERROR` chars, replaces CR/LF with a marker and prefixes `[remote] `. Anything else: "not allowed remotely" ([dispatch.rs:108](../../crates/remote/src/server/dispatch.rs#L108)). The desktop app calls the same function in-process (06-desktop-app.md).
 
 ### crates/remote/src/server/store.rs
 
@@ -591,7 +591,7 @@ flowchart LR
     RS --> R2["url, room, allow-room hint"]
 ```
 
-Commands are defined in `RemoteCmd` ([main.rs:307](../../crates/dat/src/main.rs#L307)) and routed at [main.rs:467](../../crates/dat/src/main.rs#L467) for the active profile. `serve` with neither `remote.listen` nor a relay still runs device management and the local socket. The desktop app runs `pair --json`, `devices --json` and `devices rm` through `dat-api` (06-desktop-app.md).
+Commands are defined in `RemoteCmd` ([main.rs:348](../../crates/dat/src/main.rs#L348)) and routed at [main.rs:512](../../crates/dat/src/main.rs#L512) for the active profile. `serve` with neither `remote.listen` nor a relay still runs device management and the local socket. The desktop app runs `pair --json`, `devices --json` and `devices rm` through `dat-api` (06-desktop-app.md).
 
 ## Security model
 

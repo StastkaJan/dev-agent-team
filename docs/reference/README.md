@@ -24,7 +24,7 @@ Limits and failure modes, Tests, Doc drift (where docs and code disagree).
 
 | # | Page | Code |
 |---|---|---|
-| 01 | [Orchestrator core (`dat serve`)](01-orchestrator.md) | `crates/dat/src/{main,flow,review,executor,gates,pool,tracker,vcs,hosted_vcs,git,db,redact}.rs`, `crates/core` |
+| 01 | [Orchestrator core (`dat serve`)](01-orchestrator.md) | `crates/dat/src/{main,flow,review,review_snapshot,host,executor,gates,pool,tracker,vcs,hosted_vcs,git,db,redact}.rs`, `crates/core` |
 | 02 | [Agent runtime](02-agent-runtime.md): containers, egress, prompts, schemas, packages | `crates/dat/src/{runner,packages}.rs`, `crates/proxy`, `images/`, `prompts/`, `schemas/`, `packages/`, `config/agents.yaml` |
 | 03 | [Stack boxes, agent shell, agent terminals](03-stacks-and-boxes.md) | `crates/dat/src/{stack,agent_term}.rs`, `crates/dat/src/boxshell/` |
 | 04 | [LAN workers](04-workers.md) | `crates/dat/src/worker/` |

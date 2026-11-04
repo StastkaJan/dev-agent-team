@@ -9,7 +9,9 @@ description: Update or extend the code reference in docs/reference/ (per-subsyst
 
 Every page uses the same sections: High level (L1 flowchart), Concepts, Components (L2), Module reference, Flows (L3, `stateDiagram-v2` for state machines drawn from the real enum/match), Data, Limits and failure modes, Tests, Doc drift.
 
-Code refs are links: `` [`file.rs:123`](../../crates/dat/src/file.rs#L123) ``. Line numbers rot; re-grep when touching a page.
+Code refs are links: `[file.rs:123](../../crates/dat/src/file.rs#L123)` (some pages wrap the text in backticks; keep each page's style). Link text number must equal the anchor.
+
+After code changes: `python3 .claude/skills/dat-docs-reference/remap-lines.py <commit the pages match> docs/reference/*.md` shifts anchors and link text by the git diff; refs inside rewritten code get a best guess and are printed, re-check those by hand.
 
 ## Validate
 
@@ -20,7 +22,7 @@ Code refs are links: `` [`file.rs:123`](../../crates/dat/src/file.rs#L123) ``. L
 ## Mermaid gotchas (GitHub renderer)
 
 - Quote labels with `( ) / : [ ] { }`: `A["dat serve (loop)"]`.
-- `Box`, `end`, `box` are keywords: never use them as sequenceDiagram participant ids or node ids.
+- `Box`, `end`, `box` are keywords: never use them as sequenceDiagram participant ids or node ids. `STATE` fails as a `stateDiagram-v2` state id.
 - No `<br>` in sequenceDiagram messages, no semicolons in labels, keep a diagram under ~40 nodes.
 
 ## Writing in parallel

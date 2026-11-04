@@ -8,7 +8,7 @@ The `dat` CLI entry point and the long-running `dat serve` loop that moves every
 
 Agents never decide transitions. An agent job returns structured JSON, and code in `flow.rs` / `review.rs` reads it and picks the next state. Loops have hard caps; a cap, an error, or a blocked agent sends the run to `ESCALATED` with an inbox item. Running out of subscription quota sends it to `WAITING_QUOTA`, which resumes on its own.
 
-All git that touches a run's worktree, all gates and all agent jobs go through an `Executor`: this machine (`LocalExecutor`) or a LAN worker (`RemoteExecutor`, see [04-workers.md](04-workers.md)). Push, PR calls, tracker calls and the DB always stay on this machine.
+All git that touches a run's worktree, all gates and all agent jobs go through an `Executor`: this machine (`LocalExecutor`) or a LAN worker (`RemoteExecutor`, see [04-workers.md](04-workers.md)). Which one is the run's *host*: chosen at start (`--on`, the app's machine picker) or, for a default start, from the repo's or profile's `run_on` once the repo is known. Both tracks run on any host; a run whose worker is unreachable, draining or has old images waits in `WAITING_HOST` instead of escalating. Push, PR calls, tracker calls, review diffs and the DB always stay on this machine.
 
 ```mermaid
 flowchart LR
@@ -51,10 +51,14 @@ flowchart LR
 - **Gate**: a deterministic check from repos.yaml `commands` (`setup_host`, `setup`, `lint`, `typecheck`, `test`, `build`), run in a container or a stack box.
 - **Package**: workflow bundle chosen at start (`Ctx.package`). Engine `team` runs the full role pipeline; `single_agent` ("light") runs one `lead` per phase.
 - **App packages**: per-profile features `coding`, `reviews`, `chat`. Runs of a disabled feature are left untouched.
-- **Inbox item**: row in `inbox` waiting for you: `needs_info`, `plan_review`, `local_review`, `escalation`, `pr_ready`, `pr_review`, `review` (submitted from the app), `mcp_down`, `mcp_login`.
+- **Inbox item**: row in `inbox` waiting for you: `needs_info`, `plan_review`, `local_review`, `escalation`, `pr_ready`, `pr_review`, `review` (submitted from the app), `mcp_down`, `mcp_login`, `host_wait` (a run waited `host_wait` minutes for its machine).
 - **Credential / pool**: Claude subscriptions (or Codex keys) with per-credential quota state in `credentials`; `pool::select` picks one per job.
 - **Sticky credential**: `Ctx.sticky`, the credential of the run's last successful job; preferred while it has room.
-- **Op**: worker runs only. A random id for one agent job on a worker, saved in `Ctx.remote_op` before the job starts so a restarted serve can follow it.
+- **Op**: worker runs only. A random id for one agent job on a worker, saved in `Ctx.remote_op` (with the worker it runs on) before the job starts so a restarted serve can follow it.
+- **Host / host choice**: `Ctx.host` is the run's machine (`local` or a worker), `None` until decided; `Ctx.host_choice` is what the starter asked for: `Explicit(host)` or `Default` (resolved from `run_on` once the repo is known). `Ctx.worker` mirrors the host and is written only by `host::set_host`.
+- **Has work**: a run with a worktree (or `Ctx.worktree_intent`, one being made) is bound to that machine; only a run without one can be moved (`dat move`).
+- **Review pass / generation**: one review pass of a PR, with its commits pinned on this machine under `refs/dat/<key>/<gen>/`. `Review.gen` is never reused for a key.
+- **Cleanup row**: a row in `cleanup` written with a review's `DONE`; a loop removes the checkout on its machine and the pinned refs.
 
 ## Components
 
@@ -72,12 +76,17 @@ flowchart TB
     Issue["triage, planning, chunks, pr_draft, ci_wait, pr_monitor"]
     Poll["poll"]
     Reap["recover, reap_boxes, sweeps"]
+    HostSel["apply_move, resolve_host, check_host, waiting_host"]
+    Clean["run_cleanups / finish_cleanups"]
+    Start["start_run / start_default_run"]
   end
   subgraph Review["review.rs"]
     RevStates["review_context, review_loop_rounds, verify_round, my_review, review_watch"]
     Self["self_review (CODE_REVIEW)"]
     PollRev["poll_reviews / all_requests"]
   end
+  HostMod["host.rs (Host, HostChoice, HostWait, upgrade_runs)"]
+  Snap["review_snapshot.rs"]
   subgraph Exec["executor.rs"]
     Trait["trait Executor"]
     Local["LocalExecutor"]
@@ -124,6 +133,18 @@ flowchart TB
   Agent --> Db
   Quota --> Db
   ServeLoop --> AppPk
+  Main --> Start
+  Poll --> Start
+  PollRev --> Start
+  Start --> HostMod
+  Step --> HostSel
+  HostSel --> HostMod
+  HostSel -- "probe, images_ready" --> Remote
+  RevStates --> Snap
+  Snap --> Git
+  Serve --> Clean
+  Clean --> Trait
+  Db --> HostMod
 ```
 
 ## Module reference
@@ -132,77 +153,101 @@ flowchart TB
 
 Clap CLI (`Cli`, `Cmd` and sub-enums) and dispatch. Resolves the bundle root, opens the DB, and for `serve` builds an `App` and restarts it whenever it returns (settings reload).
 
-- `Cmd` enum: [crates/dat/src/main.rs:47](../../crates/dat/src/main.rs#L47). `Serve { max_jobs = 3, model }` at [:102](../../crates/dat/src/main.rs#L102).
-- Root resolution: `--root`/`DAT_ROOT`, installed root, cwd if it has `profiles/default/profile.yaml`, else an ancestor of the binary: [:422-428](../../crates/dat/src/main.rs#L422). Worker-side commands (`worker daemon|rpc|relay|setup-image`) return before this and need no bundle: [:409-458](../../crates/dat/src/main.rs#L409).
-- DB opened at `data/state.db`: [:499](../../crates/dat/src/main.rs#L499).
-- Serve loop: [:520-561](../../crates/dat/src/main.rs#L520). Each pass reloads the profile; if `coding` or `reviews` is enabled it requires isolated gateways, loads agents and credentials, and connects the tracker (falls back to `Tracker::Local { dir: data/no-tracker }` and prints "issue track paused" on failure). Closes orphan jobs (`db::close_orphan_jobs`), then `Arc<App>::serve()`.
-- `Cmd::Start` [:673](../../crates/dat/src/main.rs#L673): `flow::start_manual` or `flow::start_on` (`--on <worker>`).
-- `Cmd::StartChat` [:688](../../crates/dat/src/main.rs#L688): reads the conversation from stdin, builds an `Issue` with key `CHAT-<now>`, `enqueue_with_package(..., "chat", ...)`.
-- `Cmd::Review` [:709](../../crates/dat/src/main.rs#L709): `vcs.pr_info` then `review::enqueue_review_with_package`.
-- `Cmd::Stop` [:669](../../crates/dat/src/main.rs#L669): `db::request_stop`.
-- `Cmd::Answer` [:820](../../crates/dat/src/main.rs#L820): marks an open inbox row answered (same effect as the app's `Host::answer`).
-- `Cmd::Creds` [:830](../../crates/dat/src/main.rs#L830): prints quota per credential; `--refresh` probes each with a tiny call.
-- `Cmd::Run` [:888-981](../../crates/dat/src/main.rs#L888): one job outside the state machine, same credential auto-switch (up to `creds.len()` tries, Quota/Auth switches).
-- `Cmd::Status` [:718](../../crates/dat/src/main.rs#L718), `Tickets` [:562](../../crates/dat/src/main.rs#L562), `Ticket` [:584](../../crates/dat/src/main.rs#L584), `Inbox` [:811](../../crates/dat/src/main.rs#L811). Other commands are covered on other pages.
+- `Cmd` enum: [crates/dat/src/main.rs:49](../../crates/dat/src/main.rs#L49). `Serve { max_jobs = 3, model }` at [:104](../../crates/dat/src/main.rs#L104).
+- Root resolution: `--root`/`DAT_ROOT`, installed root, cwd if it has `profiles/default/profile.yaml`, else an ancestor of the binary: [:463-469](../../crates/dat/src/main.rs#L463). Worker-side commands (`worker daemon|rpc|relay|setup-image`) return before this and need no bundle: [:450-499](../../crates/dat/src/main.rs#L450).
+- DB opened at `data/state.db`: [:544](../../crates/dat/src/main.rs#L544).
+- Serve loop: [:566](../../crates/dat/src/main.rs#L566). One `flow::ServeShared` (cleanup flag and per-key cleanup turns) outlives every `App` the loop rebuilds. Each pass reloads the profile; if `coding` or `reviews` is enabled it requires isolated gateways, loads agents and credentials, and connects the tracker (falls back to `Tracker::Local { dir: data/no-tracker }` and prints "issue track paused" on failure). Closes orphan jobs (`db::close_orphan_jobs`), then `Arc<App>::serve()`.
+- Every start takes `--on <local|worker>` (`HostChoice::from_on`; none = `Default`) and goes through `flow::start_run`: `Cmd::Start` [:726](../../crates/dat/src/main.rs#L726), `Cmd::StartChat` [:740](../../crates/dat/src/main.rs#L740) (reads the conversation from stdin, key `CHAT-<now>`), `Cmd::Review` [:766](../../crates/dat/src/main.rs#L766) (`vcs.pr_info` then `review::enqueue_review_with_package`). `placement` prints what `--on` did [:1067](../../crates/dat/src/main.rs#L1067).
+- `Cmd::Move` [:722](../../crates/dat/src/main.rs#L722): `flow::move_run` (queues a `move_requests` row). `Cmd::Hosts` [:779](../../crates/dat/src/main.rs#L779): `flow::hosts_json`, this machine first, then workers, with the default and any `unavailable` reason (`--review` accepted, ignored).
+- `Cmd::Stop` [:718](../../crates/dat/src/main.rs#L718): `db::request_stop`.
+- `Cmd::Answer` [:900](../../crates/dat/src/main.rs#L900): marks an open inbox row answered (same effect as the app's `Host::answer`).
+- `Cmd::Creds` [:910](../../crates/dat/src/main.rs#L910): prints quota per credential; `--refresh` probes each with a tiny call.
+- `Cmd::Run` [:968-1061](../../crates/dat/src/main.rs#L968): one job outside the state machine, same credential auto-switch (up to `creds.len()` tries, Quota/Auth switches).
+- `Cmd::Status` [:795](../../crates/dat/src/main.rs#L795), `Tickets` [:611](../../crates/dat/src/main.rs#L611), `Ticket` [:633](../../crates/dat/src/main.rs#L633), `Inbox` [:891](../../crates/dat/src/main.rs#L891). Other commands are covered on other pages.
 
 ### crates/dat/src/flow.rs
 
 The issue-track state machine, the `dat serve` tick loop, job execution with credential selection and checkpoints, worker run settling, startup recovery and box reaping. `App` is shared by `review.rs`.
 
-- Caps: `MAX_DEBATE_ROUNDS = 2`, `MAX_GATE_FIXES = 3`, `MAX_PLANNING_ROUNDS = 4`, `POLL_SECS = 300`, `CI_CHECK_SECS = 60`, `PR_CHECK_SECS = 600`, `NO_CI_AFTER_SECS = 1800`, `CHAT_PREFIX = "CHAT-"`: [crates/dat/src/flow.rs:22-31](../../crates/dat/src/flow.rs#L22).
-- Error markers: `NoQuota` [:35](../../crates/dat/src/flow.rs#L35), `McpUnavailable` [:45](../../crates/dat/src/flow.rs#L45), `OutOfTurns` [:55](../../crates/dat/src/flow.rs#L55).
-- `Ctx` [:65](../../crates/dat/src/flow.rs#L65), `RemoteOp` [:116](../../crates/dat/src/flow.rs#L116), `input_digest` (FNV-1a of input minus `failing`/`gate_failure`) [:133](../../crates/dat/src/flow.rs#L133).
-- `App` [:142](../../crates/dat/src/flow.rs#L142): `conn: Mutex<Connection>`, `running` (jobs per credential), `sem` (`--max-jobs`), `active` (keys being stepped), `reaping`, `remotes` (one `RemoteExecutor` per worker), `settled`.
-- `RunningCredential` drop guard decrements `running` [:161](../../crates/dat/src/flow.rs#L161).
-- `needs_box(state)`: `Planning | Chunks | CodeReview | Verify` [:186](../../crates/dat/src/flow.rs#L186).
-- Enqueue: `enqueue_with_package` [:222](../../crates/dat/src/flow.rs#L222) (new or `DONE` key becomes `DETECTED`, else error "already with the team"); `start_manual` (IMMEDIATE transaction) [:245](../../crates/dat/src/flow.rs#L245); `start_on` under the settings lock [:261](../../crates/dat/src/flow.rs#L261); `check_worker` [:269](../../crates/dat/src/flow.rs#L269); `check_run_key` (`MAX_WORKER_KEY = 64`, `[A-Za-z0-9_-]`) [:282](../../crates/dat/src/flow.rs#L282); `pin_worker` [:290](../../crates/dat/src/flow.rs#L290); `check_remote_repo` (no `setup_host` on workers) [:302](../../crates/dat/src/flow.rs#L302).
-- Persistence: `load` [:361](../../crates/dat/src/flow.rs#L361), `save` (writes state, `prev_state`, ctx, a `state` event, and closes stale open inbox items of the run) [:370](../../crates/dat/src/flow.rs#L370), `save_ctx` [:389](../../crates/dat/src/flow.rs#L389), `inbox_add` [:396](../../crates/dat/src/flow.rs#L396), `inbox_answer` [:411](../../crates/dat/src/flow.rs#L411), `models_used` [:424](../../crates/dat/src/flow.rs#L424), `quota_used` [:443](../../crates/dat/src/flow.rs#L443).
-- Jobs: `agent` [:463](../../crates/dat/src/flow.rs#L463), `agent_job` [:469](../../crates/dat/src/flow.rs#L469), `mcp_prepare` [:732](../../crates/dat/src/flow.rs#L732), `mcp_recheck` [:761](../../crates/dat/src/flow.rs#L761).
-- Step machinery: `take_reviews` [:786](../../crates/dat/src/flow.rs#L786), `step_cancellable` [:801](../../crates/dat/src/flow.rs#L801), `step` [:841](../../crates/dat/src/flow.rs#L841), `handle` (the state dispatch `match`) [:901](../../crates/dat/src/flow.rs#L901), `is_light` [:941](../../crates/dat/src/flow.rs#L941).
-- Issue states: `light_work` [:946](../../crates/dat/src/flow.rs#L946), `before_pr` [:993](../../crates/dat/src/flow.rs#L993), `quota_available` [:1003](../../crates/dat/src/flow.rs#L1003), `waiting_for_me` [:1011](../../crates/dat/src/flow.rs#L1011), `triage` [:1056](../../crates/dat/src/flow.rs#L1056), `adopt_pr` [:1095](../../crates/dat/src/flow.rs#L1095), `untouched` [:1127](../../crates/dat/src/flow.rs#L1127), `ensure_worktree` [:1137](../../crates/dat/src/flow.rs#L1137), `planning` [:1181](../../crates/dat/src/flow.rs#L1181), `chunks` [:1218](../../crates/dat/src/flow.rs#L1218), `chunk` [:1567](../../crates/dat/src/flow.rs#L1567), `implement` [:1628](../../crates/dat/src/flow.rs#L1628), `green_fix` [:1650](../../crates/dat/src/flow.rs#L1650), `defer_nits` [:1666](../../crates/dat/src/flow.rs#L1666), `review_loop` [:1681](../../crates/dat/src/flow.rs#L1681), `rebase` [:1720](../../crates/dat/src/flow.rs#L1720), `pr_draft` [:1757](../../crates/dat/src/flow.rs#L1757), `ci_wait` [:1808](../../crates/dat/src/flow.rs#L1808), `pr_ready` [:1838](../../crates/dat/src/flow.rs#L1838), `pr_monitor` [:1862](../../crates/dat/src/flow.rs#L1862).
-- Executor glue: `executor` [:1231](../../crates/dat/src/flow.rs#L1231), `remote` [:1238](../../crates/dat/src/flow.rs#L1238), `box_shell` (raises job timeout to at least 2700 s when a shell is granted) [:1255](../../crates/dat/src/flow.rs#L1255), `gate_spec` [:1279](../../crates/dat/src/flow.rs#L1279), `run_gate` [:1301](../../crates/dat/src/flow.rs#L1301), `readonly_base` [:1317](../../crates/dat/src/flow.rs#L1317), `put_back_readonly` [:1333](../../crates/dat/src/flow.rs#L1333), `sweep_box` [:1345](../../crates/dat/src/flow.rs#L1345), `checkpoint` [:1450](../../crates/dat/src/flow.rs#L1450), `publish` [:1536](../../crates/dat/src/flow.rs#L1536).
-- Worker settling: `forget_op` [:1355](../../crates/dat/src/flow.rs#L1355), `discard_work` [:1368](../../crates/dat/src/flow.rs#L1368), `settle_op` [:1381](../../crates/dat/src/flow.rs#L1381), `settle_remote` [:1414](../../crates/dat/src/flow.rs#L1414), `fetch_back` [:1456](../../crates/dat/src/flow.rs#L1456), `start_point` [:1477](../../crates/dat/src/flow.rs#L1477), `sync_refs` [:1504](../../crates/dat/src/flow.rs#L1504). Details in [04-workers.md](04-workers.md).
-- Loop and housekeeping: `poll` [:1890](../../crates/dat/src/flow.rs#L1890), `sweep_surviving_boxes` [:1924](../../crates/dat/src/flow.rs#L1924), `thaw_stranded_boxes` [:1960](../../crates/dat/src/flow.rs#L1960), `stop_crashed_shells` [:1971](../../crates/dat/src/flow.rs#L1971), `recover` [:1993](../../crates/dat/src/flow.rs#L1993), `reap_boxes` [:2027](../../crates/dat/src/flow.rs#L2027), `serve` [:2075](../../crates/dat/src/flow.rs#L2075), `box_keep` (`REAP_ASK_SECS = 86400`) [:311-338](../../crates/dat/src/flow.rs#L311), `jobs_to_recover` [:2157](../../crates/dat/src/flow.rs#L2157).
+- Caps: `MAX_DEBATE_ROUNDS = 2`, `MAX_GATE_FIXES = 3`, `MAX_PLANNING_ROUNDS = 4`, `POLL_SECS = 300`, `CI_CHECK_SECS = 60`, `PR_CHECK_SECS = 600`, `NO_CI_AFTER_SECS = 1800`, `CHAT_PREFIX = "CHAT-"`: [crates/dat/src/flow.rs:23-32](../../crates/dat/src/flow.rs#L23).
+- Error markers: `NoQuota` [:64](../../crates/dat/src/flow.rs#L64), `McpUnavailable` [:74](../../crates/dat/src/flow.rs#L74), `OutOfTurns` [:84](../../crates/dat/src/flow.rs#L84).
+- Host wait: `PROBE_LIMIT = 10 s`, `PROBE_EVERY = 60`, `IMAGES_LIMIT = 15 s` [:34-38](../../crates/dat/src/flow.rs#L34); `worker_free(state)` (states that never contact the worker: waiting, CI/PR states, `MY_REVIEW`, `REVIEW_WATCH`) [:42](../../crates/dat/src/flow.rs#L42); `probe_failed` (a failed probe waits, a `VersionMismatch` escalates) [:55](../../crates/dat/src/flow.rs#L55).
+- `Ctx` [:94](../../crates/dat/src/flow.rs#L94) (new: `source`, `host`, `host_choice`, `host_wait`, `worktree_intent`, and `save_events` written by the next `save`), `RemoteOp` (now with `worker`) [:162](../../crates/dat/src/flow.rs#L162), `input_digest` (FNV-1a of input minus `failing`/`gate_failure`) [:182](../../crates/dat/src/flow.rs#L182).
+- `App` [:191](../../crates/dat/src/flow.rs#L191): `conn: Mutex<Connection>`, `running` (jobs per credential), `sem` (`--max-jobs`), `active` (keys being stepped), `reaping`, `remotes` (one `RemoteExecutor` per worker), `settled`, `cleaning` and `cleanup_turns` (shared across `App` rebuilds via `ServeShared` [:221](../../crates/dat/src/flow.rs#L221)).
+- `RunningCredential` drop guard decrements `running` [:253](../../crates/dat/src/flow.rs#L253).
+- `write_tx` (IMMEDIATE transaction) [:273](../../crates/dat/src/flow.rs#L273); `write_state` (state, ctx, one `state` event and stale inbox closing per real transition, plus a review's cleanup row on first `DONE`) [:279](../../crates/dat/src/flow.rs#L279).
+- `needs_box(state)`: `Planning | Chunks | CodeReview | Verify` [:310](../../crates/dat/src/flow.rs#L310).
+- Enqueue: `enqueue_with_package` [:346](../../crates/dat/src/flow.rs#L346) (new or `DONE` key becomes `DETECTED` with `host::choose`, plus a `placed` event for an explicit host; else error "already with the team"); `start_run` (settings lock, then `start_run_locked` [:387](../../crates/dat/src/flow.rs#L387): checks an explicit worker against a fresh profile, enqueues in one IMMEDIATE transaction, checks the run key) [:378](../../crates/dat/src/flow.rs#L378); `has_work` [:408](../../crates/dat/src/flow.rs#L408); `move_run` (`dat move`) [:416](../../crates/dat/src/flow.rs#L416); `hosts_json` (`dat hosts --json`) [:444](../../crates/dat/src/flow.rs#L444); `check_worker` (unknown is an error, draining is `HostUnavailable`) [:460](../../crates/dat/src/flow.rs#L460); `check_run_key` (`MAX_WORKER_KEY = 64`, `[A-Za-z0-9_-]`) [:476](../../crates/dat/src/flow.rs#L476); `check_remote_repo` (no `setup_host` on workers) [:486](../../crates/dat/src/flow.rs#L486).
+- Persistence: `load` [:545](../../crates/dat/src/flow.rs#L545), `save` (one `write_tx`: `write_state` with a review's `cleanup_intent` when it reaches `DONE`, then `ctx.save_events`) [:554](../../crates/dat/src/flow.rs#L554), `cleanup_intent` [:572](../../crates/dat/src/flow.rs#L572), `save_ctx` [:677](../../crates/dat/src/flow.rs#L677), `inbox_add` (ids get a `-N` suffix on a same-second clash) [:684](../../crates/dat/src/flow.rs#L684), `inbox_answer` [:699](../../crates/dat/src/flow.rs#L699), `models_used` [:712](../../crates/dat/src/flow.rs#L712), `quota_used` [:731](../../crates/dat/src/flow.rs#L731).
+- Cleanup: `finish_cleanups` (cancel and ack the op on its worker, `forget` the checkout on its host, `drop_review_refs`, delete the row; failures back off 1, 2, 4 … 30 min) [:590](../../crates/dat/src/flow.rs#L590), `cleanup_turn` (one per key) [:647](../../crates/dat/src/flow.rs#L647), `run_cleanups` (every 60 s from `serve`, 60 s per row) [:657](../../crates/dat/src/flow.rs#L657).
+- Jobs: `agent` [:751](../../crates/dat/src/flow.rs#L751), `agent_job` [:757](../../crates/dat/src/flow.rs#L757) (refuses a writable role on a review; on a worker checks `images_ready` before the op is recorded; an unplaced run's op is saved under the settings lock), `mcp_prepare` [:1043](../../crates/dat/src/flow.rs#L1043), `mcp_recheck` [:1072](../../crates/dat/src/flow.rs#L1072).
+- Step machinery: `take_reviews` (issue track: closes as taken) [:1098](../../crates/dat/src/flow.rs#L1098), `pending_reviews` (review track: left open) [:1111](../../crates/dat/src/flow.rs#L1111), `finish_review` (closes one submission with the state it leads to, one transaction) [:1125](../../crates/dat/src/flow.rs#L1125), `step_cancellable` [:1142](../../crates/dat/src/flow.rs#L1142), `step` (runs `apply_move` first; host-wait errors go to `WAITING_HOST`) [:1199](../../crates/dat/src/flow.rs#L1199), `handle` (`waiting_host`, then `resolve_host` and `check_host`, then the state dispatch `match`) [:1273](../../crates/dat/src/flow.rs#L1273), `is_light` [:1324](../../crates/dat/src/flow.rs#L1324).
+- Host: `start_default_run` (poller starts) [:1633](../../crates/dat/src/flow.rs#L1633), `run_host` [:1642](../../crates/dat/src/flow.rs#L1642), `resolve_host` [:1653](../../crates/dat/src/flow.rs#L1653), `check_loaded_worker` (the worker as settings have it now equals the loaded one, else wait for the reload) [:1687](../../crates/dat/src/flow.rs#L1687), `check_host` [:1702](../../crates/dat/src/flow.rs#L1702), `host_ready` [:1712](../../crates/dat/src/flow.rs#L1712), `images_ready` [:1737](../../crates/dat/src/flow.rs#L1737), `waiting_host` [:1750](../../crates/dat/src/flow.rs#L1750), `switch_repo` (a `Default` run without work is un-placed when triage changes its repo) [:1802](../../crates/dat/src/flow.rs#L1802), `apply_move` [:1816](../../crates/dat/src/flow.rs#L1816), `refuse_move` [:1893](../../crates/dat/src/flow.rs#L1893), `check_move` [:1908](../../crates/dat/src/flow.rs#L1908).
+- Issue states: `light_work` [:1329](../../crates/dat/src/flow.rs#L1329), `before_pr` [:1376](../../crates/dat/src/flow.rs#L1376), `quota_available` [:1386](../../crates/dat/src/flow.rs#L1386), `waiting_for_me` [:1394](../../crates/dat/src/flow.rs#L1394), `triage` [:1439](../../crates/dat/src/flow.rs#L1439), `adopt_pr` [:1479](../../crates/dat/src/flow.rs#L1479), `untouched` [:1511](../../crates/dat/src/flow.rs#L1511), `ensure_worktree` [:1521](../../crates/dat/src/flow.rs#L1521), `planning` [:1582](../../crates/dat/src/flow.rs#L1582), `chunks` [:1619](../../crates/dat/src/flow.rs#L1619), `chunk` [:2329](../../crates/dat/src/flow.rs#L2329), `implement` [:2390](../../crates/dat/src/flow.rs#L2390), `green_fix` [:2412](../../crates/dat/src/flow.rs#L2412), `defer_nits` [:2428](../../crates/dat/src/flow.rs#L2428), `review_loop` [:2443](../../crates/dat/src/flow.rs#L2443), `rebase` [:2482](../../crates/dat/src/flow.rs#L2482), `pr_draft` [:2519](../../crates/dat/src/flow.rs#L2519), `ci_wait` [:2570](../../crates/dat/src/flow.rs#L2570), `pr_ready` [:2600](../../crates/dat/src/flow.rs#L2600), `pr_monitor` [:2624](../../crates/dat/src/flow.rs#L2624).
+- Executor glue: `executor` (picks by `run_host`) [:1927](../../crates/dat/src/flow.rs#L1927), `remote` [:1934](../../crates/dat/src/flow.rs#L1934), `box_shell` (raises job timeout to at least 2700 s when a shell is granted) [:1951](../../crates/dat/src/flow.rs#L1951), `gate_spec` [:1975](../../crates/dat/src/flow.rs#L1975), `run_gate` [:1997](../../crates/dat/src/flow.rs#L1997), `readonly_base` [:2013](../../crates/dat/src/flow.rs#L2013), `put_back_readonly` [:2029](../../crates/dat/src/flow.rs#L2029), `sweep_box` [:2041](../../crates/dat/src/flow.rs#L2041), `checkpoint` [:2210](../../crates/dat/src/flow.rs#L2210), `publish` [:2298](../../crates/dat/src/flow.rs#L2298).
+- Worker settling: `forget_op` [:2051](../../crates/dat/src/flow.rs#L2051), `discard_work` [:2064](../../crates/dat/src/flow.rs#L2064), `settle_op` [:2077](../../crates/dat/src/flow.rs#L2077), `settle_remote` [:2168](../../crates/dat/src/flow.rs#L2168), `fetch_back` [:2216](../../crates/dat/src/flow.rs#L2216), `start_point` [:2239](../../crates/dat/src/flow.rs#L2239), `sync_refs` [:2266](../../crates/dat/src/flow.rs#L2266), `prepare_review_checkout` (detached checkout at the pinned head, `worktree_intent` around it) [:2107](../../crates/dat/src/flow.rs#L2107), `drop_stale_op` [:2139](../../crates/dat/src/flow.rs#L2139). Details in [04-workers.md](04-workers.md).
+- Loop and housekeeping: `poll` [:2652](../../crates/dat/src/flow.rs#L2652), `sweep_surviving_boxes` [:2691](../../crates/dat/src/flow.rs#L2691), `thaw_stranded_boxes` [:2727](../../crates/dat/src/flow.rs#L2727), `stop_crashed_shells` [:2738](../../crates/dat/src/flow.rs#L2738), `recover` [:2760](../../crates/dat/src/flow.rs#L2760), `reap_boxes` [:2794](../../crates/dat/src/flow.rs#L2794), `serve` [:2842](../../crates/dat/src/flow.rs#L2842), `box_keep` (`REAP_ASK_SECS = 86400`) [:495-522](../../crates/dat/src/flow.rs#L495), `jobs_to_recover` [:2929](../../crates/dat/src/flow.rs#L2929).
 
 Invariants:
 - HEAD of a run's worktree is always the last finished job's commit; uncommitted work belongs to a job that did not finish and is discarded on recovery.
-- `planning_rounds` is incremented and saved before the lead/manager call, so restarts cannot reset the cap ([:951](../../crates/dat/src/flow.rs#L951), [:1182](../../crates/dat/src/flow.rs#L1182)).
+- `planning_rounds` is incremented and saved before the lead/manager call, so restarts cannot reset the cap ([:1334](../../crates/dat/src/flow.rs#L1334), [:1583](../../crates/dat/src/flow.rs#L1583)).
 - For worker runs at most one op per run is live; the op is saved in ctx before the job starts and forgotten (then acked) only after its `job_finished` is written.
+- `Ctx.worker` is written only by `host::set_host`/`unset_host`. A host is never saved without its `placed` event (one transaction).
+- Lock order is always the settings lock, then `App::db`; worker placement and op recording for an unplaced run happen under the settings lock, so `dat worker rm` / a root change cannot race them.
 
 ### crates/dat/src/review.rs
 
-Review track for someone else's PR, plus the team's own pre-PR self-review (`CODE_REVIEW`). Also review-request polling.
+Review track for someone else's PR, plus the team's own pre-PR self-review (`CODE_REVIEW`). Also review-request polling. Both run on any host: a review pass is pinned on this machine, checked out detached on the run's machine, and its diffs are read here (`review_snapshot.rs`).
 
-- Lenses: `LENSES` (`correctness`, `blast_radius`, `ticket_fit`, `simplicity`) [crates/dat/src/review.rs:18](../../crates/dat/src/review.rs#L18); `SECURITY` lens added when `security_relevant(diff)` [:31](../../crates/dat/src/review.rs#L31), [:156](../../crates/dat/src/review.rs#L156).
-- `Review` (stored in `Ctx.review`) [:36](../../crates/dat/src/review.rs#L36); `SelfReview` (in `Ctx.self_review`) [:217](../../crates/dat/src/review.rs#L217).
-- `review_key` = `<repo>-pr<id>` [:65](../../crates/dat/src/review.rs#L65); `enqueue_review_with_package` [:74](../../crates/dat/src/review.rs#L74).
-- Pure helpers: `ticket_key` [:102](../../crates/dat/src/review.rs#L102), `ignored` (lockfiles, `.min.`, `.map`, `.snap`, `dist/`) [:125](../../crates/dat/src/review.rs#L125), `new_side_lines` [:136](../../crates/dat/src/review.rs#L136), `files_read` (Read tool calls in a transcript) [:172](../../crates/dat/src/review.rs#L172), `stop_after` [:188](../../crates/dat/src/review.rs#L188), `same_claim` [:199](../../crates/dat/src/review.rs#L199).
-- States: `self_review` [:232](../../crates/dat/src/review.rs#L232), `after_self_review` [:327](../../crates/dat/src/review.rs#L327), `review_closed` [:358](../../crates/dat/src/review.rs#L358), `review_context` [:372](../../crates/dat/src/review.rs#L372), `review_loop_rounds` [:427](../../crates/dat/src/review.rs#L427), `light_review` [:500](../../crates/dat/src/review.rs#L500), `verify_round` [:566](../../crates/dat/src/review.rs#L566), `draft_ready` [:640](../../crates/dat/src/review.rs#L640), `my_review` [:669](../../crates/dat/src/review.rs#L669), `post_reviews` [:691](../../crates/dat/src/review.rs#L691), `post_review` [:708](../../crates/dat/src/review.rs#L708), `pass_done` [:743](../../crates/dat/src/review.rs#L743), `review_watch` [:757](../../crates/dat/src/review.rs#L757).
-- Polling: `poll_reviews` (only with `review.auto`) [:786](../../crates/dat/src/review.rs#L786), `all_requests` (12 concurrent, one `me()` per `vcs:api_url`, drafts dropped) [:809](../../crates/dat/src/review.rs#L809), `list_requests` [:857](../../crates/dat/src/review.rs#L857).
+- Lenses: `LENSES` (`correctness`, `blast_radius`, `ticket_fit`, `simplicity`) [crates/dat/src/review.rs:19](../../crates/dat/src/review.rs#L19); `SECURITY` lens added when `security_relevant(diff)` [:32](../../crates/dat/src/review.rs#L32), [:186](../../crates/dat/src/review.rs#L186).
+- `Review` (stored in `Ctx.review`; new: `verdict_set`, `carried`, `gen`, `pending`) [:37](../../crates/dat/src/review.rs#L37); `Pass` (one pass's pinned `head`, `merge_base`, `since`, `gen`) [:78](../../crates/dat/src/review.rs#L78); `SelfReview` (in `Ctx.self_review`) [:247](../../crates/dat/src/review.rs#L247).
+- `review_key` = `<repo>-pr<id>` [:86](../../crates/dat/src/review.rs#L86); `enqueue_review_with_package` (takes a `HostChoice`; starts `gen` at `db::last_review_gen`) [:95](../../crates/dat/src/review.rs#L95).
+- Pure helpers: `ticket_key` [:132](../../crates/dat/src/review.rs#L132), `ignored` (lockfiles, `.min.`, `.map`, `.snap`, `dist/`) [:155](../../crates/dat/src/review.rs#L155), `new_side_lines` [:166](../../crates/dat/src/review.rs#L166), `files_read` (Read tool calls in a transcript) [:202](../../crates/dat/src/review.rs#L202), `stop_after` [:218](../../crates/dat/src/review.rs#L218), `same_claim` [:229](../../crates/dat/src/review.rs#L229).
+- States: `self_review` (reads head, diff and changed files through the run's executor, so worker runs are reviewed too) [:262](../../crates/dat/src/review.rs#L262), `after_self_review` [:358](../../crates/dat/src/review.rs#L358), `review_closed` [:394](../../crates/dat/src/review.rs#L394), `snapshot` (this pass's diffs from `Ctx.source`, else an old run's worktree) [:409](../../crates/dat/src/review.rs#L409), `review_context` [:418](../../crates/dat/src/review.rs#L418), `review_loop_rounds` [:519](../../crates/dat/src/review.rs#L519), `light_review` [:590](../../crates/dat/src/review.rs#L590), `verify_round` [:655](../../crates/dat/src/review.rs#L655), `draft_ready` (re-offers `carried` comments) [:730](../../crates/dat/src/review.rs#L730), `my_review` [:779](../../crates/dat/src/review.rs#L779), `submit_drafts` (the card's `post`/`skip` becomes a submission) [:795](../../crates/dat/src/review.rs#L795), `post_reviews` [:822](../../crates/dat/src/review.rs#L822), `post_review` [:850](../../crates/dat/src/review.rs#L850), `refuse_stale` [:895](../../crates/dat/src/review.rs#L895), `pass_done` [:925](../../crates/dat/src/review.rs#L925), `review_watch` [:939](../../crates/dat/src/review.rs#L939).
+- Polling: `poll_reviews` (only with `review.auto`; starts through `start_default_run`) [:968](../../crates/dat/src/review.rs#L968), `all_requests` (12 concurrent, one `me()` per `vcs:api_url`, drafts dropped) [:991](../../crates/dat/src/review.rs#L991), `list_requests` [:1039](../../crates/dat/src/review.rs#L1039).
 
-Invariants: nothing is posted to the VCS until you submit (`my_review` / `review_watch` via `take_reviews`). Posted comments are recorded one by one in `Review.posted`, so a resumed post skips them ([:728](../../crates/dat/src/review.rs#L728)). Profile defaults: `min_rounds 2`, `max_rounds 4`, `max_nits 2`, `self_review true`, `auto false` ([crates/dat/src/profile.rs:187](../../crates/dat/src/profile.rs#L187)).
+Invariants: nothing is posted to the VCS until you submit (`my_review` / `review_watch` via `pending_reviews`). A submission stays open until `finish_review` saves its outcome with the next state. A submission is posted only on the head it was made on and only while the PR is still there; otherwise `refuse_stale` posts nothing and keeps my comments as drafts. Comments and the verdict are bound to the reviewed head on GitHub/GitLab. Posted comments are recorded one by one in `Review.posted`, so a resumed post skips them ([:876](../../crates/dat/src/review.rs#L876)); `verdict_set` keeps a retry from setting the verdict twice. A pass never mixes heads: `pending` is saved before anything else and a retry finishes it. Reviewer roles must be read-only. Profile defaults: `min_rounds 2`, `max_rounds 4`, `max_nits 2`, `self_review true`, `auto false` ([crates/dat/src/profile.rs:193](../../crates/dat/src/profile.rs#L193)).
+
+### crates/dat/src/host.rs
+
+Which machine a Flow run is on. New in af3c47e.
+
+- `LOCAL = "local"` (no worker may take the name) [crates/dat/src/host.rs:11](../../crates/dat/src/host.rs#L11); `Host { Local, Worker(name) }` with `parse`, `name`, `worker` [:15](../../crates/dat/src/host.rs#L15).
+- `HostChoice { Explicit(Host), Default }`, `from_on` [:44](../../crates/dat/src/host.rs#L44).
+- `set_host` (the only writer of `ctx.worker`) [:58](../../crates/dat/src/host.rs#L58), `unset_host` [:64](../../crates/dat/src/host.rs#L64), `default_for` (repo `run_on`, else profile `run_on`, else `local`, via `Profile::default_host`) [:71](../../crates/dat/src/host.rs#L71), `choose` (explicit hosts are set at once) [:76](../../crates/dat/src/host.rs#L76).
+- `HostWait { resume_state, wait_started_at, next_probe, why }` (kept apart from `prev_state`) [:85](../../crates/dat/src/host.rs#L85); `HostUnavailable` error [:95](../../crates/dat/src/host.rs#L95); `wait_cause` (`HostUnavailable` or `WorkerLost` mean wait, anything else escalates) [:108](../../crates/dat/src/host.rs#L108); `placed_event` [:115](../../crates/dat/src/host.rs#L115).
+- `upgrade_runs` (run by `db::open`: runs saved before hosts get the machine they were on as an explicit choice; idempotent; takes the write lock only when a run needs it; unparsable ctx left alone) [:137](../../crates/dat/src/host.rs#L137).
+
+### crates/dat/src/review_snapshot.rs
+
+A PR review pass's diffs, read on this machine from pinned commits, so the team loop, light review, posting anchors and the app's Code review pane see the same bytes whichever machine has the checkout. New in af3c47e.
+
+- `Part { base, diff, changed }`, `Snapshot { full, incremental }`, `pass()` (incremental if any) [crates/dat/src/review_snapshot.rs:10](../../crates/dat/src/review_snapshot.rs#L10), [:17](../../crates/dat/src/review_snapshot.rs#L17).
+- `take(repo, head, merge_base, since)`: commit ids only (`git::valid_sha`), then `git::diff_refs` and `git::changed_files_refs` for `merge_base...head` and `since...head` [:31](../../crates/dat/src/review_snapshot.rs#L31). Works on a checkout, a bare clone, or a repo without an origin.
 
 ### crates/dat/src/db.rs
 
 SQLite open and small helpers. Schema text lives in `crates/core/src/schema.rs`.
 
-- `open`: WAL, `busy_timeout=5000`, runs `SCHEMA`, adds late columns [crates/dat/src/db.rs:8](../../crates/dat/src/db.rs#L8).
-- `now` (unix seconds) [:23](../../crates/dat/src/db.rs#L23), `event` [:30](../../crates/dat/src/db.rs#L30).
-- `close_orphan_jobs` writes `job_finished` with `interrupted: dat serve stopped` for every unmatched `job_started` [:46](../../crates/dat/src/db.rs#L46).
-- `request_stop` inserts into `stop_requests` unless the run is `DONE` [:57](../../crates/dat/src/db.rs#L57).
-- `CredState` [:66](../../crates/dat/src/db.rs#L66), `cred_state` (missing row = `available`) [:81](../../crates/dat/src/db.rs#L81), `save_cred_state` (also one `quota_samples` row per fresh reading) [:107](../../crates/dat/src/db.rs#L107).
-- `inbox_once` / `inbox_close` (dedupe by `(team_id, kind)` open item) [:129](../../crates/dat/src/db.rs#L129), [:139](../../crates/dat/src/db.rs#L139).
+- `open`: WAL, `busy_timeout=5000`, runs `SCHEMA`, adds late columns, then `host::upgrade_runs` [crates/dat/src/db.rs:8](../../crates/dat/src/db.rs#L8).
+- `request_move` (refuses a `DONE` run or one that `has_work`; `INSERT OR REPLACE` into `move_requests`) [:68](../../crates/dat/src/db.rs#L68).
+- `Cleanup` [:165](../../crates/dat/src/db.rs#L165), `add_cleanup` [:190](../../crates/dat/src/db.rs#L190), `due_cleanups` [:199](../../crates/dat/src/db.rs#L199), `cleanups_on` (a key's rows on one host, due or not; or due ones everywhere) [:207](../../crates/dat/src/db.rs#L207), `last_review_gen` (max of the run's and its pending cleanups' generations) [:215](../../crates/dat/src/db.rs#L215).
+- `now` (unix seconds) [:24](../../crates/dat/src/db.rs#L24), `event` [:31](../../crates/dat/src/db.rs#L31).
+- `close_orphan_jobs` writes `job_finished` with `interrupted: dat serve stopped` for every unmatched `job_started` [:47](../../crates/dat/src/db.rs#L47).
+- `request_stop` inserts into `stop_requests` unless the run is `DONE` [:58](../../crates/dat/src/db.rs#L58).
+- `CredState` [:80](../../crates/dat/src/db.rs#L80), `cred_state` (missing row = `available`) [:95](../../crates/dat/src/db.rs#L95), `save_cred_state` (also one `quota_samples` row per fresh reading) [:121](../../crates/dat/src/db.rs#L121).
+- `inbox_once` / `inbox_close` (dedupe by `(team_id, kind)` open item) [:143](../../crates/dat/src/db.rs#L143), [:158](../../crates/dat/src/db.rs#L158).
 
 ### crates/dat/src/executor.rs
 
 The `Executor` trait: every operation on a run's machine (worktree, agent job, gates, git, boxes). `LocalExecutor` is this machine.
 
-- Constants: `DEFAULT_HISTORY_DEPTH = 20`, `REFS_DEPTH = 1`, `MAX_REF_BRANCHES = 1000` [crates/dat/src/executor.rs:24-30](../../crates/dat/src/executor.rs#L24); `MAX_SOCKET_PATH = 107` [:266](../../crates/dat/src/executor.rs#L266).
-- Specs: `JobSpec` (serializable; `mcp` skipped so it never leaves this machine) [:36](../../crates/dat/src/executor.rs#L36), `GateSpec` [:64](../../crates/dat/src/executor.rs#L64), `ShippedFile` [:80](../../crates/dat/src/executor.rs#L80), `GateKind { Setup, Tests, Green }` [:93](../../crates/dat/src/executor.rs#L93), `GitOp` [:102](../../crates/dat/src/executor.rs#L102), `WorktreeSpec` [:142](../../crates/dat/src/executor.rs#L142), `SyncSpec` [:154](../../crates/dat/src/executor.rs#L154), `FetchSpec` [:175](../../crates/dat/src/executor.rs#L175), `Reaped` [:185](../../crates/dat/src/executor.rs#L185).
-- `trait Executor` [:190](../../crates/dat/src/executor.rs#L190); typed git helpers on `dyn Executor` (`head`, `diff`, `commit_all`, `snapshot_tree`, `put_back`, `reset_to`, `rebase`, `squash`) [:223-263](../../crates/dat/src/executor.rs#L223).
-- `box_socket_dir` (0700 dir `data/jobs/<job>.box`, fallback `data/b/<8>`) [:271](../../crates/dat/src/executor.rs#L271), `event_sink` [:289](../../crates/dat/src/executor.rs#L289), `BoxShell` / `close_shell` [:297](../../crates/dat/src/executor.rs#L297), [:326](../../crates/dat/src/executor.rs#L326).
-- `scrubbed`: every git and gate error leaves the executor through `stack::scrub` [:339](../../crates/dat/src/executor.rs#L339).
-- `LocalExecutor` [:365](../../crates/dat/src/executor.rs#L365): `run_agent` (ensure network, settle worktree, open box shell, `runner::run_with`, close shell) [:437](../../crates/dat/src/executor.rs#L437); `prepare_worktree` at `data/worktrees/<key>` [:483](../../crates/dat/src/executor.rs#L483); `restart` removes the setup marker [:499](../../crates/dat/src/executor.rs#L499); `forget` tears down box and worktree [:509](../../crates/dat/src/executor.rs#L509); `resume_job` always fails locally ("did not survive the restart") [:529](../../crates/dat/src/executor.rs#L529); `gate` [:537](../../crates/dat/src/executor.rs#L537); `git` settles first [:552](../../crates/dat/src/executor.rs#L552).
+- Constants: `DEFAULT_HISTORY_DEPTH = 20`, `REFS_DEPTH = 1`, `MAX_REF_BRANCHES = 1000` [crates/dat/src/executor.rs:24-30](../../crates/dat/src/executor.rs#L24); `MAX_SOCKET_PATH = 107` [:283](../../crates/dat/src/executor.rs#L283).
+- Specs: `JobSpec` (serializable; `mcp` skipped so it never leaves this machine) [:36](../../crates/dat/src/executor.rs#L36), `GateSpec` [:67](../../crates/dat/src/executor.rs#L67), `ShippedFile` [:83](../../crates/dat/src/executor.rs#L83), `GateKind { Setup, Tests, Green }` [:96](../../crates/dat/src/executor.rs#L96), `GitOp` [:105](../../crates/dat/src/executor.rs#L105), `WorktreeSpec` [:148](../../crates/dat/src/executor.rs#L148), `SyncSpec` [:164](../../crates/dat/src/executor.rs#L164), `FetchSpec` [:185](../../crates/dat/src/executor.rs#L185), `Reaped` [:195](../../crates/dat/src/executor.rs#L195).
+- `trait Executor` [:200](../../crates/dat/src/executor.rs#L200); typed git helpers on `dyn Executor` (`head`, `diff`, `commit_all`, `snapshot_tree`, `put_back`, `reset_to`, `rebase`, `squash`) [:233-273](../../crates/dat/src/executor.rs#L233).
+- `box_socket_dir` (0700 dir `data/jobs/<job>.box`, fallback `data/b/<8>`) [:288](../../crates/dat/src/executor.rs#L288), `event_sink` [:306](../../crates/dat/src/executor.rs#L306), `BoxShell` / `close_shell` [:314](../../crates/dat/src/executor.rs#L314), [:343](../../crates/dat/src/executor.rs#L343).
+- `scrubbed`: every git and gate error leaves the executor through `stack::scrub` [:356](../../crates/dat/src/executor.rs#L356).
+- `LocalExecutor` [:383](../../crates/dat/src/executor.rs#L383): `run_agent` (ensure network, settle worktree, open box shell, `runner::run_with`, close shell) [:455](../../crates/dat/src/executor.rs#L455); `prepare_worktree` at `data/worktrees/<key>` [:501](../../crates/dat/src/executor.rs#L501); `restart` removes the setup marker [:521](../../crates/dat/src/executor.rs#L521); `forget` tears down box and worktree [:531](../../crates/dat/src/executor.rs#L531); `resume_job` always fails locally ("did not survive the restart") [:551](../../crates/dat/src/executor.rs#L551); `gate` [:559](../../crates/dat/src/executor.rs#L559); `git` settles first [:574](../../crates/dat/src/executor.rs#L574).
 
 Note: despite older wording, "executor" here is not where push/PR/comment happen. Those are in `flow.rs` (`publish`, `pr_draft`, `pr_ready`) and `review.rs` (`post_review`) calling `git.rs` / `vcs.rs` directly; the module doc says so at [:4](../../crates/dat/src/executor.rs#L4).
 
@@ -240,8 +285,8 @@ PR and CI adapter: `Hosted` (GitHub/GitLab, in `hosted_vcs.rs`), Bitbucket Cloud
 
 - `Pr` [crates/dat/src/vcs.rs:12](../../crates/dat/src/vcs.rs#L12), `Ci { None, Pending, Success, Failed { url } }` [:18](../../crates/dat/src/vcs.rs#L18), `Vcs` [:26](../../crates/dat/src/vcs.rs#L26), `for_repo` [:36](../../crates/dat/src/vcs.rs#L36), `fetch_ref` [:54](../../crates/dat/src/vcs.rs#L54).
 - `create_pr` [:94](../../crates/dat/src/vcs.rs#L94), `update_pr` [:138](../../crates/dat/src/vcs.rs#L138), `pr_state` [:160](../../crates/dat/src/vcs.rs#L160), `pr_comments` [:176](../../crates/dat/src/vcs.rs#L176), `ci` (local is always `Success`) [:207](../../crates/dat/src/vcs.rs#L207), `ci_log` (tail via `gates::tail`) [:222](../../crates/dat/src/vcs.rs#L222).
-- Review track: `me` [:246](../../crates/dat/src/vcs.rs#L246), `review_requests` [:258](../../crates/dat/src/vcs.rs#L258), `pr_info` [:289](../../crates/dat/src/vcs.rs#L289), `post_comment` [:301](../../crates/dat/src/vcs.rs#L301), `set_review` [:324](../../crates/dat/src/vcs.rs#L324).
-- `PrInfo` [:349](../../crates/dat/src/vcs.rs#L349), `bkt` [:404](../../crates/dat/src/vcs.rs#L404), `job_id` [:422](../../crates/dat/src/vcs.rs#L422), `local_page` (HTML review page for sandbox PRs) [:431](../../crates/dat/src/vcs.rs#L431), `aggregate` (Bitbucket statuses) [:464](../../crates/dat/src/vcs.rs#L464).
+- Review track: `me` [:246](../../crates/dat/src/vcs.rs#L246), `review_requests` [:258](../../crates/dat/src/vcs.rs#L258), `pr_info` [:289](../../crates/dat/src/vcs.rs#L289), `post_comment` [:305](../../crates/dat/src/vcs.rs#L305), `set_review` [:328](../../crates/dat/src/vcs.rs#L328). Both take the reviewed `head`: GitHub and GitLab bind the comment and verdict to it; Bitbucket has no binding, so the caller's head check is the only guard.
+- `PrInfo` [:354](../../crates/dat/src/vcs.rs#L354), `bkt` [:409](../../crates/dat/src/vcs.rs#L409), `job_id` [:427](../../crates/dat/src/vcs.rs#L427), `local_page` (HTML review page for sandbox PRs) [:436](../../crates/dat/src/vcs.rs#L436), `aggregate` (Bitbucket statuses) [:469](../../crates/dat/src/vcs.rs#L469).
 
 ### crates/dat/src/hosted_vcs.rs
 
@@ -249,8 +294,8 @@ GitHub and GitLab REST implementation behind `Vcs::Hosted`.
 
 - `Hosted::new`: token from `config::provider_token` (Settings secret, else gh/glab login); API URL must be HTTPS with no credentials, query or fragment; 45 s timeout; redirects off [crates/dat/src/hosted_vcs.rs:33](../../crates/dat/src/hosted_vcs.rs#L33).
 - `request_url` never logs provider bodies [:94](../../crates/dat/src/hosted_vcs.rs#L94); `pages` (100 per page, at most 1000 pages) [:138](../../crates/dat/src/hosted_vcs.rs#L138).
-- `create_pr` (GitLab draft via `Draft: ` title prefix) [:168](../../crates/dat/src/hosted_vcs.rs#L168), `update_pr` (GitHub draft flip via GraphQL) [:208](../../crates/dat/src/hosted_vcs.rs#L208), `review_requests` [:266](../../crates/dat/src/hosted_vcs.rs#L266), `pr_comments` [:288](../../crates/dat/src/hosted_vcs.rs#L288), `post_comment` [:313](../../crates/dat/src/hosted_vcs.rs#L313), `set_review` (GitLab request_changes = unapprove + note) [:364](../../crates/dat/src/hosted_vcs.rs#L364), `ci` (commit status + check runs) [:404](../../crates/dat/src/hosted_vcs.rs#L404), `ci_log` (follows GitHub's signed redirect without the token) [:453](../../crates/dat/src/hosted_vcs.rs#L453).
-- `ci_status` (fails closed on `failed|failure|error|canceled`) [:517](../../crates/dat/src/hosted_vcs.rs#L517), `info` (maps to `OPEN|MERGED|DECLINED`) [:537](../../crates/dat/src/hosted_vcs.rs#L537).
+- `create_pr` (GitLab draft via `Draft: ` title prefix) [:168](../../crates/dat/src/hosted_vcs.rs#L168), `update_pr` (GitHub draft flip via GraphQL) [:208](../../crates/dat/src/hosted_vcs.rs#L208), `review_requests` [:266](../../crates/dat/src/hosted_vcs.rs#L266), `pr_comments` [:288](../../crates/dat/src/hosted_vcs.rs#L288), `post_comment` [:314](../../crates/dat/src/hosted_vcs.rs#L314), `set_review` (GitHub review with `commit_id`; GitLab request_changes = unapprove + note) [:384](../../crates/dat/src/hosted_vcs.rs#L384), `ci` (commit status + check runs) [:431](../../crates/dat/src/hosted_vcs.rs#L431), `ci_log` (follows GitHub's signed redirect without the token) [:480](../../crates/dat/src/hosted_vcs.rs#L480).
+- `ci_status` (fails closed on `failed|failure|error|canceled`) [:544](../../crates/dat/src/hosted_vcs.rs#L544), `info` (maps to `OPEN|MERGED|DECLINED`) [:564](../../crates/dat/src/hosted_vcs.rs#L564).
 
 ### crates/dat/src/git.rs
 
@@ -258,12 +303,13 @@ Host git on run worktrees and source checkouts. Every call is hardened and, for 
 
 - `git_cmd` [crates/dat/src/git.rs:14](../../crates/dat/src/git.rs#L14), `pinned_git_dir` [:31](../../crates/dat/src/git.rs#L31), `trusted_git_dir` (migration checks for pre-pin worktrees) [:47](../../crates/dat/src/git.rs#L47), `check_run_worktree` (key `chat` reserved) [:19](../../crates/dat/src/git.rs#L19).
 - `fetch_all` (at most every 600 s per git dir, 120 s timeout) [:122](../../crates/dat/src/git.rs#L122).
-- Worktree lifecycle: `prepare` [:139](../../crates/dat/src/git.rs#L139), `restart` [:189](../../crates/dat/src/git.rs#L189), `remove_worktree` [:407](../../crates/dat/src/git.rs#L407), `checkout_pr` (fetches into `refs/dat/<key>/head|base`) [:333](../../crates/dat/src/git.rs#L333).
+- Worktree lifecycle: `prepare` [:139](../../crates/dat/src/git.rs#L139), `restart` [:189](../../crates/dat/src/git.rs#L189), `remove_worktree` [:470](../../crates/dat/src/git.rs#L470).
+- Review pins: `PrPins` [:333](../../crates/dat/src/git.rs#L333), `fetch_pr` (fetches the PR and its destination into the source checkout and pins `refs/dat/<key>/<gen>/head`, `/base`, and `/since` when the last reviewed head is an ancestor) [:342](../../crates/dat/src/git.rs#L342), `prepare_detached` (make or move a detached checkout, never fetches) [:373](../../crates/dat/src/git.rs#L373), `check_review_key` [:392](../../crates/dat/src/git.rs#L392), `drop_review_refs` (generations below `below`, plus pre-generation flat refs) [:400](../../crates/dat/src/git.rs#L400).
 - Checkpoints: `head` [:204](../../crates/dat/src/git.rs#L204), `commit_all` (`add -A`, hooks off) [:210](../../crates/dat/src/git.rs#L210), `reset_to` (`reset --hard` + `clean -qfd`) [:281](../../crates/dat/src/git.rs#L281), `squash` (`reset --soft` + one commit) [:304](../../crates/dat/src/git.rs#L304), `rebase` (aborts and returns conflicting paths) [:314](../../crates/dat/src/git.rs#L314).
 - Read-only paths: `snapshot_tree` [:221](../../crates/dat/src/git.rs#L221), `put_back` (returns a count, never names) [:242](../../crates/dat/src/git.rs#L242).
-- Diffs always `--no-ext-diff --no-textconv`: `diff` [:289](../../crates/dat/src/git.rs#L289), `diff_refs` [:299](../../crates/dat/src/git.rs#L299), `changed_files` [:371](../../crates/dat/src/git.rs#L371).
-- Publish: `push` (`--force-with-lease`, `branch:remote`) [:326](../../crates/dat/src/git.rs#L326), `push_ref` [:493](../../crates/dat/src/git.rs#L493), `update_ref` [:467](../../crates/dat/src/git.rs#L467), `fresh_start` [:486](../../crates/dat/src/git.rs#L486).
-- Validation: `valid_sha` [:435](../../crates/dat/src/git.rs#L435), `check_branch` [:441](../../crates/dat/src/git.rs#L441), `refname_ok` [:455](../../crates/dat/src/git.rs#L455), `branch_tips` [:508](../../crates/dat/src/git.rs#L508).
+- Diffs always `--no-ext-diff --no-textconv`: `diff` [:289](../../crates/dat/src/git.rs#L289), `diff_refs` [:299](../../crates/dat/src/git.rs#L299), `changed_files` [:428](../../crates/dat/src/git.rs#L428), `changed_files_refs` (from any checkout or bare clone) [:433](../../crates/dat/src/git.rs#L433).
+- Publish: `push` (`--force-with-lease`, `branch:remote`) [:326](../../crates/dat/src/git.rs#L326), `push_ref` [:556](../../crates/dat/src/git.rs#L556), `update_ref` [:530](../../crates/dat/src/git.rs#L530), `fresh_start` [:549](../../crates/dat/src/git.rs#L549).
+- Validation: `valid_sha` [:498](../../crates/dat/src/git.rs#L498), `check_branch` [:504](../../crates/dat/src/git.rs#L504), `refname_ok` [:518](../../crates/dat/src/git.rs#L518), `branch_tips` [:571](../../crates/dat/src/git.rs#L571).
 
 ### crates/core/src/git.rs
 
@@ -273,10 +319,11 @@ Shared low-level git command builders.
 - `set_worker_mode` / `worker_mode` [:32](../../crates/core/src/git.rs#L32).
 - `hardened`: `core.fsmonitor=false`, `core.hooksPath=/dev/null`; in worker mode also no system/global config or attributes file [:42](../../crates/core/src/git.rs#L42).
 - `cmd_in` (sets `GIT_DIR`/`GIT_WORK_TREE`) [:54](../../crates/core/src/git.rs#L54), `pinned_cmd` [:64](../../crates/core/src/git.rs#L64).
+- `range_diff_cmd` (hardened `git diff base...head` of two commit ids in a checkout or bare clone; the app's Code review pane uses it) [:77](../../crates/core/src/git.rs#L77).
 
 ### crates/core/src/model.rs
 
-- `IssueState` (21 variants) [crates/core/src/model.rs:8](../../crates/core/src/model.rs#L8); `Event` [:35](../../crates/core/src/model.rs#L35).
+- `IssueState` (22 variants, `WaitingHost` new) [crates/core/src/model.rs:8](../../crates/core/src/model.rs#L8); `Event` [:37](../../crates/core/src/model.rs#L37).
 
 ### crates/core/src/quota.rs
 
@@ -297,7 +344,7 @@ Collects secret values from mounted `files:` and replaces them with `[redacted]`
 ### crates/dat/src/app_packages.rs
 
 - `AppPackage { Coding, Reviews, Chat }`, `defaults()` = all three [crates/dat/src/app_packages.rs:6](../../crates/dat/src/app_packages.rs#L6).
-- `features` (`tickets` always true) [:20](../../crates/dat/src/app_packages.rs#L20). Read via `Profile::features` ([crates/dat/src/profile.rs:829](../../crates/dat/src/profile.rs#L829)). Gates: serve's tracker connect and recovery, `poll` vs `poll_reviews`, `step` skipping runs of a disabled feature ([flow.rs:844](../../crates/dat/src/flow.rs#L844)), and `dat start|review` refusing.
+- `features` (`tickets` always true) [:20](../../crates/dat/src/app_packages.rs#L20). Read via `Profile::features` ([crates/dat/src/profile.rs:887](../../crates/dat/src/profile.rs#L887)). Gates: serve's tracker connect and recovery, `poll` vs `poll_reviews`, `step` skipping runs of a disabled feature ([flow.rs:1202](../../crates/dat/src/flow.rs#L1202)), and `dat start|review` refusing.
 
 ## Flows
 
@@ -323,7 +370,8 @@ flowchart TD
   L -- yes --> M["spawn reap_boxes, every 60 s"]
   L -- no --> N
   M --> N["mcp_recheck every 60 s"]
-  N --> O["for each key with state != DONE"]
+  N --> N2["spawn run_cleanups every 60 s"]
+  N2 --> O["for each key with state != DONE"]
   O --> P{"insert into active?"}
   P -- "already there" --> O
   P -- new --> Q["tokio::spawn step_cancellable then remove from active"]
@@ -331,7 +379,7 @@ flowchart TD
   O --> R["sleep 5 s"] --> I
 ```
 
-`App::serve` is at [flow.rs:2075](../../crates/dat/src/flow.rs#L2075). The settings revision hashes the profile, repos, agents, credentials and `.env` files ([settings.rs:892](../../crates/dat/src/settings.rs#L892)); a change returns from `serve` once no step is active, and `main.rs` rebuilds the `App` ([main.rs:520](../../crates/dat/src/main.rs#L520)). Runs are visited in `created_at` order ([flow.rs:2118](../../crates/dat/src/flow.rs#L2118)).
+`App::serve` is at [flow.rs:2842](../../crates/dat/src/flow.rs#L2842). The settings revision hashes the profile, repos, agents, credentials and `.env` files ([settings.rs:944](../../crates/dat/src/settings.rs#L944)); a change returns from `serve` once no step is active, and `main.rs` rebuilds the `App` ([main.rs:566](../../crates/dat/src/main.rs#L566)), handing it the same `ServeShared` so an old cleanup pass and a new one never overlap. The cleanup pass is spawned at [flow.rs:2879](../../crates/dat/src/flow.rs#L2879). Runs are visited in `created_at` order ([flow.rs:2890](../../crates/dat/src/flow.rs#L2890)).
 
 ### Job dispatch and concurrency
 
@@ -346,13 +394,16 @@ sequenceDiagram
   A->>A: resolve agent from package or agents.yaml
   A->>A: box_shell and refs
   A->>A: acquire sem permit, local jobs only
+  A->>A: refuse a writable role on a PR review
   A->>A: settle or reuse remote op if any
+  A->>E: images_ready, new worker jobs only
   A->>A: mcp_prepare
   loop up to creds plus 3 attempts
     A->>E: head of worktree as checkpoint
     A->>P: select credential with running counts
     P-->>A: credential or None
     A->>D: job_started
+    A->>D: worker runs save remote_op with its worker first
     A->>E: agent_job with JobSpec
     E-->>A: Outcome
     A->>D: save_cred_state and job_finished
@@ -369,7 +420,7 @@ sequenceDiagram
   A-->>S: NoQuota
 ```
 
-Concurrency has three limits: `App.sem` (`--max-jobs`, default 3) for this machine's jobs ([flow.rs:520](../../crates/dat/src/flow.rs#L520)), per-credential `max_concurrent` via `App.running` ([flow.rs:591-599](../../crates/dat/src/flow.rs#L591)), and a worker's own `jobs:`. A step holds no permit while waiting for gates; the permit is taken only for the job call. Output `status: blocked` fails the step ([flow.rs:693](../../crates/dat/src/flow.rs#L693)). A finished job without structured output gets one tool-less `finalize` call (Read only, 2 turns) fed its final report ([flow.rs:706](../../crates/dat/src/flow.rs#L706)); running out of turns commits a wip and returns `OutOfTurns` ([flow.rs:718](../../crates/dat/src/flow.rs#L718)).
+Concurrency has three limits: `App.sem` (`--max-jobs`, default 3) for this machine's jobs ([flow.rs:809](../../crates/dat/src/flow.rs#L809)), per-credential `max_concurrent` via `App.running` ([flow.rs:901-909](../../crates/dat/src/flow.rs#L901)), and a worker's own `jobs:`. A step holds no permit while waiting for gates; the permit is taken only for the job call. Output `status: blocked` fails the step ([flow.rs:1004](../../crates/dat/src/flow.rs#L1004)). A finished job without structured output gets one tool-less `finalize` call (Read only, 2 turns) fed its final report ([flow.rs:1017](../../crates/dat/src/flow.rs#L1017)); running out of turns commits a wip and returns `OutOfTurns` ([flow.rs:1029](../../crates/dat/src/flow.rs#L1029)).
 
 ### Step, cancellation and outcome mapping
 
@@ -380,21 +431,76 @@ flowchart TD
   B -- "step finishes" --> D["step"]
   D --> E{"feature enabled for this track?"}
   E -- no --> Z["no-op"]
-  E -- yes --> F["take_reviews from app, issue track only"]
+  E -- yes --> MV["apply_move if a move_requests row exists"]
+  MV --> F["take_reviews from app, issue track only"]
   F --> G{"request_changes in LOCAL_REVIEW, CI_WAIT, UAT, PR_READY, PR_MONITOR, ESCALATED?"}
   G -- yes --> H["save PLANNING"]
-  G -- no --> I["handle state"]
+  G -- no --> I["handle: waiting_host, or resolve_host and check_host, then the state"]
   I --> J{"result"}
   J -- "Ok next" --> K["save next, prev = old state if changed"]
   J -- NoQuota --> L["save WAITING_QUOTA"]
-  J -- "other error" --> M["inbox escalation, save ESCALATED"]
+  J -- "HostUnavailable or WorkerLost" --> HW["host_wait set, save WAITING_HOST"]
+  J -- "other error" --> M["inbox escalation, save ESCALATED, prev = state the wait left"]
 ```
 
-`step_cancellable` [flow.rs:801](../../crates/dat/src/flow.rs#L801), `step` [flow.rs:841](../../crates/dat/src/flow.rs#L841). An app review with `approve` in `LOCAL_REVIEW` moves straight to `PR_DRAFT` ([flow.rs:867-876](../../crates/dat/src/flow.rs#L867)). For a non-`team` package a change request resets `planning_rounds` to 0; for `team` it decrements by one ([flow.rs:878](../../crates/dat/src/flow.rs#L878)).
+`step_cancellable` [flow.rs:1142](../../crates/dat/src/flow.rs#L1142), `step` [flow.rs:1199](../../crates/dat/src/flow.rs#L1199). An app review with `approve` in `LOCAL_REVIEW` moves straight to `PR_DRAFT` ([flow.rs:1226-1235](../../crates/dat/src/flow.rs#L1226)). For a non-`team` package a change request resets `planning_rounds` to 0; for `team` it decrements by one ([flow.rs:1237](../../crates/dat/src/flow.rs#L1237)).
+
+### Host selection
+
+```mermaid
+flowchart TD
+  S0["dat start, chat, review, app, poll, poll_reviews"] --> S1["start_run: settings lock"]
+  S1 --> S2{"--on given?"}
+  S2 -- "worker" --> S3["check_worker on a fresh profile read: unknown fails, draining fails"]
+  S2 -- "local" --> S4
+  S2 -- "no, Default" --> S4
+  S3 --> S4["IMMEDIATE tx: enqueue with host::choose, check_run_key"]
+  S4 --> S5{"Explicit?"}
+  S5 -- yes --> S6["ctx.host set, placed event reason --on"]
+  S5 -- no --> S7["ctx.host None, host_choice Default"]
+  S6 --> H0
+  S7 --> H0["each step: handle"]
+  H0 --> H1{"host or worker set, repo unknown, or an op on a worker?"}
+  H1 -- yes --> H5
+  H1 -- no --> H2["resolve_host: default_for = repo run_on, else profile run_on, else local"]
+  H2 --> H3{"worker?"}
+  H3 -- no --> H4["one tx: ctx.host and placed event"]
+  H3 -- yes --> H3a["settings lock: check_worker, check_run_key, check_loaded_worker"]
+  H3a -- ok --> H4
+  H3a -- "draining or changed" --> W["HostUnavailable"]
+  H4 --> H5{"worker_free state?"}
+  H5 -- yes --> RUN["state handler"]
+  H5 -- no --> H6["check_host: probe within 10 s"]
+  H6 -- fails --> W
+  H6 -- ok --> H7{"remote_op present?"}
+  H7 -- yes --> RUN
+  H7 -- no --> H8["images_ready within 15 s"]
+  H8 -- "out of date" --> W
+  H8 -- ok --> RUN
+  W --> WH["WAITING_HOST, resume_state = state"]
+```
+
+`start_run` [flow.rs:378](../../crates/dat/src/flow.rs#L378), `enqueue_with_package` [flow.rs:346](../../crates/dat/src/flow.rs#L346), `resolve_host` [flow.rs:1653](../../crates/dat/src/flow.rs#L1653), `check_host` / `host_ready` [flow.rs:1702](../../crates/dat/src/flow.rs#L1702), `images_ready` [flow.rs:1737](../../crates/dat/src/flow.rs#L1737), `Profile::default_host` ([profile.rs:875](../../crates/dat/src/profile.rs#L875)). `run_on` is accepted only in `config/local/<profile>/` (profile and repos); the team files refuse it ([profile.rs:810](../../crates/dat/src/profile.rs#L810)). A worker-free state does not fail on a placement error; it is placed (or escalates) when a state needs the worker. Until the repo is known, a `Default` run's jobs (the refiner) use the profile default via `run_host`, and the op records its worker so it is followed there even if the default changes. Triage that changes the repo of a `Default` run with no work un-places it (`switch_repo`).
+
+### Waiting for the host and moving a run
+
+```mermaid
+stateDiagram-v2
+  [*] --> RUN_STATE
+  RUN_STATE --> WAITING_HOST: HostUnavailable or WorkerLost
+  WAITING_HOST --> WAITING_HOST: probe every 60 s fails
+  WAITING_HOST --> RUN_STATE: host_ready ok, back to resume_state
+  WAITING_HOST --> WAITING_HOST: after host_wait minutes, inbox host_wait
+  WAITING_HOST --> DONE: answer stop
+  WAITING_HOST --> ESCALATED: error that is not a wait
+  RUN_STATE --> RUN_STATE: apply_move before the step, no worktree yet
+```
+
+`waiting_host` [flow.rs:1750](../../crates/dat/src/flow.rs#L1750): the inbox card (`host_wait`, after `profile.host_wait` minutes, default 15) shows `can_move` from `has_work`; any answer other than `stop` restarts the wait and probes at once. A `VersionMismatch` from a probe escalates at once. `apply_move` [flow.rs:1816](../../crates/dat/src/flow.rs#L1816) reads a `move_requests` row at the start of every step: refused (`move_refused` event, note) when the run is `DONE`, already there, or `has_work`; otherwise it cancels and acks a left-over op, clears `synced_sha`, sets an explicit host, closes a `host_wait` card, and writes `moved` in one transaction. A worktree (or `worktree_intent`) pins the run to its machine.
 
 ### Ticket state machine
 
-Drawn from `handle` ([flow.rs:913-938](../../crates/dat/src/flow.rs#L913)) and the functions it calls. Every non-waiting state can also go to `ESCALATED` (any error) and `WAITING_QUOTA` (`NoQuota`), and any state goes to `DONE` on stop.
+Drawn from `handle` ([flow.rs:1295-1320](../../crates/dat/src/flow.rs#L1295)) and the functions it calls. Every non-waiting state can also go to `ESCALATED` (any error), `WAITING_QUOTA` (`NoQuota`) and `WAITING_HOST` (its worker unavailable, see above), and any state goes to `DONE` on stop.
 
 ```mermaid
 stateDiagram-v2
@@ -434,7 +540,7 @@ stateDiagram-v2
   DONE --> [*]
 ```
 
-Not drawn to keep it readable: `ESCALATED` with `retry` and `WAITING_QUOTA` with quota available both return to `prev_state` ([flow.rs:1045](../../crates/dat/src/flow.rs#L1045), [flow.rs:928-931](../../crates/dat/src/flow.rs#L928)). `VERIFY` is handled (`before_pr`) but no code transitions into it. `UAT` passes straight to `PR_READY` ([flow.rs:925](../../crates/dat/src/flow.rs#L925)). A tracker update with a new content hash moves `NEEDS_INFO` back to `TRIAGE` ([flow.rs:1908](../../crates/dat/src/flow.rs#L1908)).
+Not drawn to keep it readable: `ESCALATED` with `retry` and `WAITING_QUOTA` with quota available both return to `prev_state` ([flow.rs:1428](../../crates/dat/src/flow.rs#L1428), [flow.rs:1310-1313](../../crates/dat/src/flow.rs#L1310)). `VERIFY` is handled (`before_pr`) but no code transitions into it. `UAT` passes straight to `PR_READY` ([flow.rs:1307](../../crates/dat/src/flow.rs#L1307)). A tracker update with a new content hash moves `NEEDS_INFO` back to `TRIAGE` ([flow.rs:2675](../../crates/dat/src/flow.rs#L2675)).
 
 ### Triage and planning
 
@@ -461,7 +567,7 @@ flowchart TD
   P7 -- no --> CH["CHUNKS"]
 ```
 
-`triage` [flow.rs:1056](../../crates/dat/src/flow.rs#L1056), `adopt_pr` (only OPEN PRs with a branch) [flow.rs:1095](../../crates/dat/src/flow.rs#L1095), `ensure_worktree` [flow.rs:1137](../../crates/dat/src/flow.rs#L1137), `planning` [flow.rs:1181](../../crates/dat/src/flow.rs#L1181). The branch name is `vcs_defaults.branch` rendered with `issue_key` ([profile.rs:840](../../crates/dat/src/profile.rs#L840)). A re-triage onto another repo drops the untouched worktree ([flow.rs:1066](../../crates/dat/src/flow.rs#L1066)). A failing setup gate fails the step; a failing baseline only sets `baseline_ok = false`.
+`triage` [flow.rs:1439](../../crates/dat/src/flow.rs#L1439), `adopt_pr` (only OPEN PRs with a branch) [flow.rs:1479](../../crates/dat/src/flow.rs#L1479), `ensure_worktree` [flow.rs:1521](../../crates/dat/src/flow.rs#L1521), `planning` [flow.rs:1582](../../crates/dat/src/flow.rs#L1582). The branch name is `vcs_defaults.branch` rendered with `issue_key` ([profile.rs:898](../../crates/dat/src/profile.rs#L898)). A re-triage onto another repo drops the untouched worktree ([flow.rs:1449](../../crates/dat/src/flow.rs#L1449)). A failing setup gate fails the step; a failing baseline only sets `baseline_ok = false`.
 
 ### Chunk loop
 
@@ -477,7 +583,7 @@ stateDiagram-v2
   review_code --> [*]: chunk_reviewer approves or tiebreak
 ```
 
-`chunk` stores its position in `Ctx.chunk_step` and saves after each sub-step, so a restart resumes inside the chunk ([flow.rs:1567-1626](../../crates/dat/src/flow.rs#L1567)). `chunk_base` (HEAD at chunk start) is the diff base for reviewers. Red check: a behaviour change must make the suite fail when the baseline was green; a refactor (`chunk.refactor`) must pass ([flow.rs:1589-1590](../../crates/dat/src/flow.rs#L1589)). `implement` lets the implementer return `status: dispute`; `manager_tiebreak` decides and, if the reviewer side wins, `test_author` fixes the test first; two disputes fail the step ([flow.rs:1628](../../crates/dat/src/flow.rs#L1628)). `review_loop` runs up to 3 reviewer rounds; nits go to `findings` as `deferred` and never block; unresolved blocking findings go to `manager_tiebreak` ([flow.rs:1681](../../crates/dat/src/flow.rs#L1681)).
+`chunk` stores its position in `Ctx.chunk_step` and saves after each sub-step, so a restart resumes inside the chunk ([flow.rs:2329-2388](../../crates/dat/src/flow.rs#L2329)). `chunk_base` (HEAD at chunk start) is the diff base for reviewers. Red check: a behaviour change must make the suite fail when the baseline was green; a refactor (`chunk.refactor`) must pass ([flow.rs:2351-2352](../../crates/dat/src/flow.rs#L2351)). `implement` lets the implementer return `status: dispute`; `manager_tiebreak` decides and, if the reviewer side wins, `test_author` fixes the test first; two disputes fail the step ([flow.rs:2390](../../crates/dat/src/flow.rs#L2390)). `review_loop` runs up to 3 reviewer rounds; nits go to `findings` as `deferred` and never block; unresolved blocking findings go to `manager_tiebreak` ([flow.rs:2443](../../crates/dat/src/flow.rs#L2443)).
 
 ```mermaid
 flowchart LR
@@ -489,15 +595,15 @@ flowchart LR
   G4 -- no --> G6["implementer with gate_failure"] --> G0
 ```
 
-`green_fix` [flow.rs:1650](../../crates/dat/src/flow.rs#L1650): the initial run plus up to `MAX_GATE_FIXES = 3` fix jobs.
+`green_fix` [flow.rs:2412](../../crates/dat/src/flow.rs#L2412): the initial run plus up to `MAX_GATE_FIXES = 3` fix jobs.
 
 ### Self-review (CODE_REVIEW)
 
 ```mermaid
 flowchart TD
-  A["self_review"] --> B{"profile.review.self_review and not a worker run?"}
+  A["self_review"] --> B{"profile.review.self_review?"}
   B -- no --> Z["before_pr"]
-  B -- yes --> C["diff since pushed_sha or base_sha"]
+  B -- yes --> C["head, diff, changed files since pushed_sha or base_sha, through the run's executor"]
   C --> D{"done or empty diff?"}
   D -- yes --> F
   D -- no --> E1["code_reviewer per lens, skip done ones by job_idx"]
@@ -508,7 +614,7 @@ flowchart TD
   G -- no --> Z
 ```
 
-[review.rs:232-342](../../crates/dat/src/review.rs#L232). A new HEAD resets the self-review but keeps `auto_fixes`. Kept findings stay in `Ctx.self_review` for the app's Code review tab.
+[review.rs:262-357](../../crates/dat/src/review.rs#L262). Runs on workers too since af3c47e: every read goes through the executor first, so a failed RPC loses no state. A new HEAD resets the self-review but keeps `auto_fixes`. Kept findings stay in `Ctx.self_review` for the app's Code review tab.
 
 ### PR draft, CI and monitor (executor side effects)
 
@@ -542,33 +648,35 @@ sequenceDiagram
   F->>V: pr_state and pr_comments every 600 s
 ```
 
-`rebase` [flow.rs:1720](../../crates/dat/src/flow.rs#L1720), `pr_draft` [flow.rs:1757](../../crates/dat/src/flow.rs#L1757), `publish` [flow.rs:1536](../../crates/dat/src/flow.rs#L1536), `ci_wait` [flow.rs:1808](../../crates/dat/src/flow.rs#L1808), `pr_ready` [flow.rs:1838](../../crates/dat/src/flow.rs#L1838), `pr_monitor` [flow.rs:1862](../../crates/dat/src/flow.rs#L1862).
+`rebase` [flow.rs:2482](../../crates/dat/src/flow.rs#L2482), `pr_draft` [flow.rs:2519](../../crates/dat/src/flow.rs#L2519), `publish` [flow.rs:2298](../../crates/dat/src/flow.rs#L2298), `ci_wait` [flow.rs:2570](../../crates/dat/src/flow.rs#L2570), `pr_ready` [flow.rs:2600](../../crates/dat/src/flow.rs#L2600), `pr_monitor` [flow.rs:2624](../../crates/dat/src/flow.rs#L2624).
 
 Idempotency:
-- `pushed_sha` records what the last push put on the branch; later rounds squash only commits after it, so pushed history is kept. A rebase clears it ([flow.rs:1743](../../crates/dat/src/flow.rs#L1743), [flow.rs:1783-1785](../../crates/dat/src/flow.rs#L1783)).
-- A known `ctx.pr` is updated, never re-created; a continued PR (`existing_pr`) keeps its description ([flow.rs:1789-1797](../../crates/dat/src/flow.rs#L1789)).
-- `pr_commented` stops a retry from posting the tracker comment twice ([flow.rs:1844-1851](../../crates/dat/src/flow.rs#L1844)).
-- `pr_seen` holds comment ids already handled; only new non-empty comments re-plan ([flow.rs:1876-1885](../../crates/dat/src/flow.rs#L1876)).
-- Push uses `--force-with-lease` ([git.rs:326](../../crates/dat/src/git.rs#L326)). A worker's fetched commit must contain the run's start before it is published ([flow.rs:1552](../../crates/dat/src/flow.rs#L1552)).
-- PR is opened as draft only if the repo has UAT and `vcs_defaults.draft_until_uat` ([flow.rs:1788](../../crates/dat/src/flow.rs#L1788)).
+- `pushed_sha` records what the last push put on the branch; later rounds squash only commits after it, so pushed history is kept. A rebase clears it ([flow.rs:2505](../../crates/dat/src/flow.rs#L2505), [flow.rs:2545-2547](../../crates/dat/src/flow.rs#L2545)).
+- A known `ctx.pr` is updated, never re-created; a continued PR (`existing_pr`) keeps its description ([flow.rs:2551-2559](../../crates/dat/src/flow.rs#L2551)).
+- `pr_commented` stops a retry from posting the tracker comment twice ([flow.rs:2606-2613](../../crates/dat/src/flow.rs#L2606)).
+- `pr_seen` holds comment ids already handled; only new non-empty comments re-plan ([flow.rs:2638-2647](../../crates/dat/src/flow.rs#L2638)).
+- Push uses `--force-with-lease` ([git.rs:326](../../crates/dat/src/git.rs#L326)). A worker's fetched commit must contain the run's start before it is published ([flow.rs:2314](../../crates/dat/src/flow.rs#L2314)).
+- PR is opened as draft only if the repo has UAT and `vcs_defaults.draft_until_uat` ([flow.rs:2550](../../crates/dat/src/flow.rs#L2550)).
 - Local VCS: PR files under `data/local/prs/<repo>/`, CI always `Success`.
 
 ### Review state machine
 
-Drawn from `handle` ([flow.rs:914](../../crates/dat/src/flow.rs#L914), [:933-937](../../crates/dat/src/flow.rs#L933)) and `review.rs`. Errors go to `ESCALATED`, `NoQuota` to `WAITING_QUOTA`, stop to `DONE` (not drawn).
+Drawn from `handle` ([flow.rs:1296](../../crates/dat/src/flow.rs#L1296), [:1316-1320](../../crates/dat/src/flow.rs#L1316)) and `review.rs`. Errors go to `ESCALATED`, `NoQuota` to `WAITING_QUOTA`, an unavailable worker (in `REVIEW_CONTEXT` or `REVIEW_LOOP`) to `WAITING_HOST`, stop to `DONE` (not drawn).
 
 ```mermaid
 stateDiagram-v2
   [*] --> DETECTED
   DETECTED --> REVIEW_CONTEXT
   REVIEW_CONTEXT --> DONE: PR not open
-  REVIEW_CONTEXT --> REVIEW_LOOP: checked out head and merge base
+  REVIEW_CONTEXT --> REVIEW_LOOP: pass pinned, checked out detached, activated
   REVIEW_LOOP --> REVIEW_LOOP: next round
   REVIEW_LOOP --> MY_REVIEW: stop rule met, inbox pr_review
   REVIEW_LOOP --> DONE: PR closed
   MY_REVIEW --> MY_REVIEW: nothing submitted
   MY_REVIEW --> REVIEW_WATCH: posted or skipped
   MY_REVIEW --> DONE: PR closed
+  MY_REVIEW --> REVIEW_CONTEXT: stale submission, PR moved
+  REVIEW_WATCH --> REVIEW_WATCH: late submission posted
   REVIEW_WATCH --> REVIEW_WATCH: no new head
   REVIEW_WATCH --> REVIEW_CONTEXT: new head, incremental pass
   REVIEW_WATCH --> DONE: PR merged or declined
@@ -577,7 +685,7 @@ stateDiagram-v2
   DONE --> [*]
 ```
 
-`handle` checks `review_closed` first in `REVIEW_LOOP`, `MY_REVIEW`, `WAITING_QUOTA`, `ESCALATED` ([flow.rs:905-907](../../crates/dat/src/flow.rs#L905)). In `ESCALATED` any answer other than `stop` returns to `prev_state` (or `REVIEW_CONTEXT`) ([flow.rs:1048](../../crates/dat/src/flow.rs#L1048)). Incremental passes diff against `since` = last reviewed head when it is an ancestor of the new head ([review.rs:387](../../crates/dat/src/review.rs#L387)).
+`handle` checks `review_closed` first in `REVIEW_LOOP`, `MY_REVIEW`, `WAITING_QUOTA`, `ESCALATED` ([flow.rs:1287-1290](../../crates/dat/src/flow.rs#L1287)). In `ESCALATED` any answer other than `stop` returns to `prev_state` (or `REVIEW_CONTEXT`) ([flow.rs:1431](../../crates/dat/src/flow.rs#L1431)). Incremental passes diff against `since` = last reviewed head when it is an ancestor of the new head, pinned by `fetch_pr` ([git.rs:342](../../crates/dat/src/git.rs#L342)). Reaching `DONE` writes a cleanup row in the same transaction (see Review pass and cleanup).
 
 ### Review rounds and stop rule
 
@@ -598,9 +706,39 @@ flowchart TD
   J -- "else" --> C
 ```
 
-`review_loop_rounds` [review.rs:427](../../crates/dat/src/review.rs#L427), `stop_after` [review.rs:188](../../crates/dat/src/review.rs#L188), `verify_round` [review.rs:566](../../crates/dat/src/review.rs#L566). A candidate is kept when the verifier says `real` and `relevant` and not `duplicate_of`; nits over `max_nits` are rejected with a reason. Only kept non-nit findings count as "new". Every verdict is written to `findings` as `draft` or `rejected`. Changed file order rotates each round. Light packages use `light_review` instead: one `code_reviewer` and/or `codex_reviewer` pass, dedupe, no verifier ([review.rs:500](../../crates/dat/src/review.rs#L500)).
+`review_loop_rounds` [review.rs:519](../../crates/dat/src/review.rs#L519), `stop_after` [review.rs:218](../../crates/dat/src/review.rs#L218), `verify_round` [review.rs:655](../../crates/dat/src/review.rs#L655). A candidate is kept when the verifier says `real` and `relevant` and not `duplicate_of`; nits over `max_nits` are rejected with a reason. Only kept non-nit findings count as "new". Every verdict is written to `findings` as `draft` or `rejected`. Changed file order rotates each round. Light packages use `light_review` instead: one `code_reviewer` and/or `codex_reviewer` pass, dedupe, no verifier ([review.rs:590](../../crates/dat/src/review.rs#L590)).
 
-Posting (`post_review`, [review.rs:708](../../crates/dat/src/review.rs#L708)): inline comments only, anchored to new-side diff lines (file-level when the line is not in the diff, skipped when the file is not in the diff); team drafts get `review.comment_prefix`; `approve` / `request_changes` also set the review verdict. `pass_done` closes draft findings and watches every `PR_CHECK_SECS` ([review.rs:743](../../crates/dat/src/review.rs#L743)).
+Posting (`post_review`, [review.rs:850](../../crates/dat/src/review.rs#L850)): only when the submission's `head` is the pass's head and the PR has not moved, else `refuse_stale` ([review.rs:895](../../crates/dat/src/review.rs#L895)) posts nothing, carries my comments to the next draft and goes back to `MY_REVIEW` (same head) or `REVIEW_CONTEXT` (PR moved). Inline comments only, anchored to new-side lines of the snapshot's full diff (read on this machine) (file-level when the line is not in the diff, skipped when the file is not in the diff); team drafts get `review.comment_prefix`; `approve` / `request_changes` also set the review verdict. `pass_done` closes draft findings and watches every `PR_CHECK_SECS` ([review.rs:925](../../crates/dat/src/review.rs#L925)).
+
+### Review pass and cleanup
+
+```mermaid
+sequenceDiagram
+  participant R as review_context
+  participant V as Vcs
+  participant G as git.rs on this machine
+  participant D as state.db
+  participant E as Executor on the run host
+  R->>V: pr_info
+  alt PR not open
+    R-->>R: DONE
+  end
+  R->>G: ensure_source, then fetch_pr into refs/dat/KEY/GEN
+  R->>D: save_ctx with review.pending and ctx.source
+  R->>E: drop_stale_op, cancel and ack an op of the last pass
+  R->>E: sync_code of head, merge base, since, workers only
+  R->>E: finish_cleanups of this key on this host
+  R->>E: prepare_review_checkout, detached at pinned head
+  R->>V: ci of pinned head, tracker ticket
+  R->>D: save REVIEW_LOOP with review_pass event, pending cleared
+  R->>G: drop_review_refs below GEN
+  Note over R,E: rounds read diffs from review_snapshot on this machine, agents read files in the checkout
+  R->>D: on DONE, write_state adds a cleanup row in the same tx
+  D->>E: run_cleanups every 60 s, cancel op, forget checkout
+  D->>G: drop_review_refs, delete row, or back off up to 30 min
+```
+
+`review_context` [review.rs:418](../../crates/dat/src/review.rs#L418), `fetch_pr` [git.rs:342](../../crates/dat/src/git.rs#L342), `prepare_review_checkout` [flow.rs:2107](../../crates/dat/src/flow.rs#L2107), `snapshot` [review.rs:409](../../crates/dat/src/review.rs#L409), `cleanup_intent` [flow.rs:572](../../crates/dat/src/flow.rs#L572), `finish_cleanups` [flow.rs:590](../../crates/dat/src/flow.rs#L590). A retry finishes the same `pending` pass unless the PR head moved past it, then a new generation is pinned. A new run of a reused key first runs the key's pending cleanup on its host (waiting for its turn), so an old forget can never remove the new checkout. Issue runs keep their worktree at `DONE`; only reviews get cleanup rows. `dat worker rm` is refused while cleanup rows wait for that worker (`--drop-cleanup` forgets them, see [04-workers.md](04-workers.md)). The app's Code review pane reads the same pinned diff from `ctx.source` (worker issue runs: the last fetched-back checkpoint), see [06-desktop-app.md](06-desktop-app.md).
 
 ### Gates run
 
@@ -622,7 +760,7 @@ flowchart TD
   R -- no --> R2["docker run gate container behind proxy"]
 ```
 
-`gates::setup` [gates.rs:130](../../crates/dat/src/gates.rs#L130), `green` [gates.rs:163](../../crates/dat/src/gates.rs#L163), `run_cmd` [gates.rs:38](../../crates/dat/src/gates.rs#L38). Output given back to agents is the last 6000 bytes. The marker `<wt>.setup-done` holds the dependency stamp, so setup reruns when an agent edits a manifest. `LocalExecutor::gate` scrubs errors of mounted secret values ([executor.rs:537](../../crates/dat/src/executor.rs#L537)).
+`gates::setup` [gates.rs:130](../../crates/dat/src/gates.rs#L130), `green` [gates.rs:163](../../crates/dat/src/gates.rs#L163), `run_cmd` [gates.rs:38](../../crates/dat/src/gates.rs#L38). Output given back to agents is the last 6000 bytes. The marker `<wt>.setup-done` holds the dependency stamp, so setup reruns when an agent edits a manifest. `LocalExecutor::gate` scrubs errors of mounted secret values ([executor.rs:559](../../crates/dat/src/executor.rs#L559)).
 
 ### Credential choice and quota wait
 
@@ -639,7 +777,7 @@ flowchart TD
   H -- no --> J["None, NoQuota, WAITING_QUOTA"]
 ```
 
-`select` [pool.rs:21](../../crates/dat/src/pool.rs#L21). Stream signals update state through `apply` ([pool.rs:66](../../crates/dat/src/pool.rs#L66)): a `rate_limit_event` stores both window utilizations and reset times and sets `available`, `saturating` (any window at or over 0.9) or `exhausted` with `until`; an API error classified `Auth` marks `invalid` (never comes back on its own); a `Quota` error without a prior `exhausted` sets `until = now + 5 h`. `WAITING_QUOTA` is re-checked on every tick with `quota_available` (any credential, either kind) and returns to `prev_state` ([flow.rs:928](../../crates/dat/src/flow.rs#L928), [flow.rs:1003](../../crates/dat/src/flow.rs#L1003)). Per-job quota estimates for the app come from `dat_core::quota::per_job`.
+`select` [pool.rs:21](../../crates/dat/src/pool.rs#L21). Stream signals update state through `apply` ([pool.rs:66](../../crates/dat/src/pool.rs#L66)): a `rate_limit_event` stores both window utilizations and reset times and sets `available`, `saturating` (any window at or over 0.9) or `exhausted` with `until`; an API error classified `Auth` marks `invalid` (never comes back on its own); a `Quota` error without a prior `exhausted` sets `until = now + 5 h`. `WAITING_QUOTA` is re-checked on every tick with `quota_available` (any credential, either kind) and returns to `prev_state` ([flow.rs:1310](../../crates/dat/src/flow.rs#L1310), [flow.rs:1386](../../crates/dat/src/flow.rs#L1386)). Per-job quota estimates for the app come from `dat_core::quota::per_job`.
 
 ### Tracker polling
 
@@ -656,7 +794,7 @@ flowchart TD
   F -- no --> G["ctx.issue updated, NEEDS_INFO becomes TRIAGE, event issue_updated"]
 ```
 
-`poll` [flow.rs:1890](../../crates/dat/src/flow.rs#L1890). The hash covers summary, description and my comments only, so others' comments never re-trigger ([tracker.rs:58](../../crates/dat/src/tracker.rs#L58)). A known `DONE` run with a new hash only gets its ctx and hash refreshed; it is not re-enqueued (only `dat start` re-runs a finished key via `enqueue_with_package`). `poll_reviews` enqueues every new non-draft review request when `review.auto` is on ([review.rs:786](../../crates/dat/src/review.rs#L786)).
+`poll` [flow.rs:2652](../../crates/dat/src/flow.rs#L2652). The hash covers summary, description and my comments only, so others' comments never re-trigger ([tracker.rs:58](../../crates/dat/src/tracker.rs#L58)). A known `DONE` run with a new hash only gets its ctx and hash refreshed; it is not re-enqueued (only `dat start` re-runs a finished key via `enqueue_with_package`). `poll_reviews` enqueues every new non-draft review request when `review.auto` is on ([review.rs:968](../../crates/dat/src/review.rs#L968)).
 
 ### Startup recovery and box reaping
 
@@ -675,7 +813,7 @@ flowchart TD
   F1 --> F2["stack::reap locally, RemoteExecutor reap per worker, 60 s timeout"]
 ```
 
-`recover` [flow.rs:1993](../../crates/dat/src/flow.rs#L1993), `reap_boxes` [flow.rs:2027](../../crates/dat/src/flow.rs#L2027), `box_keep` [flow.rs:316](../../crates/dat/src/flow.rs#L316). Worker runs are never reset here; their first step after a restart runs `settle_remote` ([flow.rs:1414](../../crates/dat/src/flow.rs#L1414)), see [04-workers.md](04-workers.md). Workers are asked to reap for 24 h after a run is `DONE`.
+`recover` [flow.rs:2760](../../crates/dat/src/flow.rs#L2760), `reap_boxes` [flow.rs:2794](../../crates/dat/src/flow.rs#L2794), `box_keep` [flow.rs:500](../../crates/dat/src/flow.rs#L500). Worker runs are never reset here; their first step after a restart runs `settle_remote` ([flow.rs:2168](../../crates/dat/src/flow.rs#L2168)), see [04-workers.md](04-workers.md). Workers are asked to reap for 24 h after a run is `DONE`.
 
 ### Redaction
 
@@ -690,7 +828,7 @@ flowchart LR
   C -- "file unreadable" --> H["diagnostic withheld"]
 ```
 
-`secrets` [redact.rs:14](../../crates/dat/src/redact.rs#L14), `LineRedactor` [redact.rs:133](../../crates/dat/src/redact.rs#L133), `stack::scrub` ([stack.rs:833](../../crates/dat/src/stack.rs#L833)). The orchestrator applies it at the executor boundary (`scrubbed`, [executor.rs:339](../../crates/dat/src/executor.rs#L339)) because git and gate errors name files and those errors end up in events (and in worker op results). `put_back` and `snapshot_tree` never quote file names in errors for the same reason.
+`secrets` [redact.rs:14](../../crates/dat/src/redact.rs#L14), `LineRedactor` [redact.rs:133](../../crates/dat/src/redact.rs#L133), `stack::scrub` ([stack.rs:845](../../crates/dat/src/stack.rs#L845)). The orchestrator applies it at the executor boundary (`scrubbed`, [executor.rs:356](../../crates/dat/src/executor.rs#L356)) because git and gate errors name files and those errors end up in events (and in worker op results). `put_back` and `snapshot_tree` never quote file names in errors for the same reason.
 
 ## Data
 
@@ -698,16 +836,18 @@ SQLite `data/state.db` (schema in [crates/core/src/schema.rs](../../crates/core/
 
 | Table | Columns used | Written by | Read by |
 |---|---|---|---|
-| `issues` | `key`, `repo`, `state`, `prev_state`, `content_hash`, `ctx` (JSON `Ctx`), `created_at`, `updated_at` | `enqueue*`, `App::save`, `save_ctx`, `poll` | serve loop, CLI `status`/`tickets`, app `issues`/`issue_detail` |
+| `issues` | `key`, `repo`, `state`, `prev_state`, `content_hash`, `ctx` (JSON `Ctx`, incl. `host`, `host_choice`, `host_wait`, `worktree_intent`, `source`, `review.gen`/`pending`), `created_at`, `updated_at` | `enqueue*`, `App::save`, `save_ctx`, `poll`, `resolve_host`, `apply_move`, `host::upgrade_runs` | serve loop, CLI `status`/`tickets`, app `issues`/`issue_detail` |
 | `events` | `seq`, `ts`, `team_id` (run key), `job_id`, `kind`, `json` | `db::event` everywhere (append-only) | app timeline and usage, `models_used`, `quota::load`, orphan and stop closing |
-| `inbox` | `id`, `team_id`, `kind`, `title`, `body_json`, `state` (`open`/`answered`/`closed`), `answer_json` | `inbox_add`, `inbox_once`, app `submit_review` | `waiting_for_me`, `my_review`, `take_reviews`, app inbox |
+| `inbox` | `id`, `team_id`, `kind`, `title`, `body_json`, `state` (`open`/`answered`/`closed`), `answer_json` | `inbox_add` (id suffix on clash, `schema::insert_inbox_id`), `inbox_once`, app `submit_review`, `submit_drafts` | `waiting_for_me`, `waiting_host`, `my_review`, `take_reviews`, `pending_reviews`, app inbox |
 | `findings` | `id`, `team_id`, `repo`, `source_role`, `json`, `verdict_real`, `verdict_relevant`, `verdict_severity`, `status` (`deferred`/`draft`/`rejected`/`closed`) | `defer_nits`, `verify_round`, `light_review`, `pass_done` | app findings view |
 | `credentials` | `id`, `state`, `exhausted_until`, `window`, `five_hour`, `seven_day`, `last_used_at`, `*_reset`, `observed_at` | `save_cred_state` | `pool::select`, `dat creds`, app |
 | `quota_samples` | `ts`, `credential_id`, `five_hour`, `seven_day`, `*_reset` | `save_cred_state` (one per fresh reading) | `quota::load`, app quota chart |
 | `stop_requests` | `key` | `request_stop`, cleared on enqueue | `step_cancellable` |
+| `move_requests` | `key`, `host`, `requested_at` | `db::request_move` (`dat move`, app); cleared on enqueue and stop | `apply_move` (consumes the row it read only) |
+| `cleanup` | `key`, `gen`, `host`, `root`, `source`, `op`, `op_worker`, `created_at`, `tries`, `error`, `next_at` | `write_state` on a review's first `DONE`; `finish_cleanups` (delete or backoff) | `run_cleanups`, `review_context` (key reuse), `last_review_gen`, `dat worker rm` |
 | `teams`, `jobs`, `seen` | created by the schema | nothing | nothing |
 
-Common event kinds: `detected`, `placed`, `state`, `job_started`, `job_finished`, `job_lost`, `finalize`, `out_of_turns`, `gate`, `gate_started`, `inbox`, `inbox_answered`, `review`, `existing_pr`, `rebased`, `pr`, `ci`, `synced`, `refs_skipped`, `readonly_put_back`, `self_review`, `review_pass`, `review_round`, `review_posted`, `pr_updated`, `issue_updated`, `box_down`, `box_teardown_failed`.
+Common event kinds: `detected`, `placed` (`machine`, `reason`: `--on`, `repo default`, `profile default`, `upgrade`), `moved`, `move_refused`, `state`, `job_started`, `job_finished`, `job_lost`, `finalize`, `out_of_turns`, `gate`, `gate_started`, `inbox`, `inbox_answered`, `review`, `existing_pr`, `rebased`, `pr`, `ci`, `synced`, `refs_skipped`, `readonly_put_back`, `self_review`, `review_pass`, `review_round`, `review_posted`, `review_stale`, `review_ignored`, `pr_updated`, `issue_updated`, `box_down`, `box_teardown_failed`.
 
 ```mermaid
 erDiagram
@@ -715,6 +855,8 @@ erDiagram
   issues ||--o{ inbox : "team_id = key"
   issues ||--o{ findings : "team_id = key"
   issues ||--o| stop_requests : "key"
+  issues ||--o| move_requests : "key"
+  issues ||--o{ cleanup : "key"
   credentials ||--o{ quota_samples : "credential_id"
   issues {
     TEXT key PK
@@ -757,6 +899,19 @@ erDiagram
   stop_requests {
     TEXT key PK
   }
+  move_requests {
+    TEXT key PK
+    TEXT host
+    INTEGER requested_at
+  }
+  cleanup {
+    TEXT key PK
+    INTEGER gen PK
+    TEXT host
+    TEXT source
+    TEXT op
+    INTEGER next_at
+  }
 ```
 
 Inbox rows for MCP servers use `team_id = mcp:<server>` and are not tied to a run.
@@ -765,42 +920,42 @@ Files on disk (relative to the bundle root unless noted):
 
 | Path | Purpose | Code |
 |---|---|---|
-| `data/state.db` | all state above | [main.rs:499](../../crates/dat/src/main.rs#L499) |
-| `data/worktrees/<key>` | run worktree (issue track) or detached PR checkout (review track) | [executor.rs:397](../../crates/dat/src/executor.rs#L397), [review.rs:385](../../crates/dat/src/review.rs#L385) |
+| `data/state.db` | all state above | [main.rs:544](../../crates/dat/src/main.rs#L544) |
+| `data/worktrees/<key>` | run worktree (issue track) or detached PR checkout (review track) | [executor.rs:415](../../crates/dat/src/executor.rs#L415), [flow.rs:2107](../../crates/dat/src/flow.rs#L2107) |
 | `data/worktrees/<key>.gitdir` | git dir pin | [core/git.rs:11](../../crates/core/src/git.rs#L11) |
 | `data/worktrees/<key>.setup-done` | dependency stamp of last good setup | [gates.rs:70](../../crates/dat/src/gates.rs#L70) |
-| `data/jobs/<job_id>/` | `input.json`, `stream.jsonl` transcript (read by `files_read`) | [flow.rs:555](../../crates/dat/src/flow.rs#L555), [review.rs:483](../../crates/dat/src/review.rs#L483) |
-| `data/jobs/<job_id>.box/box.sock`, `data/b/<8>/` | box shell socket dir (0700) | [executor.rs:271](../../crates/dat/src/executor.rs#L271) |
+| `data/jobs/<job_id>/` | `input.json`, `stream.jsonl` transcript (read by `files_read`) | [flow.rs:849](../../crates/dat/src/flow.rs#L849), [review.rs:573](../../crates/dat/src/review.rs#L573) |
+| `data/jobs/<job_id>.box/box.sock`, `data/b/<8>/` | box shell socket dir (0700) | [executor.rs:288](../../crates/dat/src/executor.rs#L288) |
 | `data/proxy/allow/<key>` | per-gate egress allowlist | [gates.rs:40](../../crates/dat/src/gates.rs#L40) |
-| `data/boxes/<key>/mounted.json` | files a box mounted, for redaction | [stack.rs:845](../../crates/dat/src/stack.rs#L845) |
+| `data/boxes/<key>/mounted.json` | files a box mounted, for redaction | [stack.rs:857](../../crates/dat/src/stack.rs#L857) |
 | `data/local/prs/<repo>/<id>.json`, `.html`, `.comments.yaml`, `.review.jsonl` | local VCS PRs | [vcs.rs:79](../../crates/dat/src/vcs.rs#L79) |
 | `<tracker.local_dir>/<KEY>.yaml`, `<KEY>.comments.log` | local tracker | [tracker.rs:120](../../crates/dat/src/tracker.rs#L120) |
-| `data/no-tracker` | placeholder tracker when automation is off or Jira fails | [main.rs:532](../../crates/dat/src/main.rs#L532) |
+| `data/no-tracker` | placeholder tracker when automation is off or Jira fails | [main.rs:578](../../crates/dat/src/main.rs#L578) |
 | `data/cache/jira-me` | cached Jira accountId (acli) | [tracker.rs:87](../../crates/dat/src/tracker.rs#L87) |
-| source checkout `refs/dat/run/<key>` | worker run commits fetched back | [flow.rs:1559](../../crates/dat/src/flow.rs#L1559) |
-| source checkout `refs/dat/<key>/head`, `refs/dat/<key>/base` | review checkout refs | [git.rs:338](../../crates/dat/src/git.rs#L338) |
-| profile templates `pr_body.md`, `jira_comment.md` | PR body and tracker comment | [flow.rs:1774](../../crates/dat/src/flow.rs#L1774), [flow.rs:1845](../../crates/dat/src/flow.rs#L1845) |
+| source checkout `refs/dat/run/<key>` | worker run commits fetched back | [flow.rs:2321](../../crates/dat/src/flow.rs#L2321) |
+| source checkout `refs/dat/<key>/<gen>/head`, `/base`, `/since` | review pass pins (older generations dropped on activation, all at cleanup) | [git.rs:342](../../crates/dat/src/git.rs#L342) |
+| profile templates `pr_body.md`, `jira_comment.md` | PR body and tracker comment | [flow.rs:2536](../../crates/dat/src/flow.rs#L2536), [flow.rs:2607](../../crates/dat/src/flow.rs#L2607) |
 
 ## Limits and failure modes
 
 | Limit | Value | Where | On hit |
 |---|---|---|---|
-| Serve tick | 5 s | [flow.rs:2134](../../crates/dat/src/flow.rs#L2134) | |
-| Tracker and review poll | 300 s | [flow.rs:25](../../crates/dat/src/flow.rs#L25) | |
-| Box reaper, MCP recheck | 60 s | [flow.rs:2086-2116](../../crates/dat/src/flow.rs#L2086) | |
-| Concurrent local jobs | `--max-jobs`, default 3 | [main.rs:104](../../crates/dat/src/main.rs#L104) | step waits for a permit |
-| Planning rounds | 4 | [flow.rs:24](../../crates/dat/src/flow.rs#L24) | ESCALATED |
-| Debate rounds | 2 (3 reviewer passes) | [flow.rs:22](../../crates/dat/src/flow.rs#L22) | manager_tiebreak, or ESCALATED for red tests and disputes |
-| Gate fixes | 3 | [flow.rs:23](../../crates/dat/src/flow.rs#L23) | ESCALATED with gate output |
-| Self-review auto fix | 1 per run | [review.rs:331](../../crates/dat/src/review.rs#L331) | findings wait for you |
-| Review rounds | `min_rounds` 2, `max_rounds` 4 | [profile.rs:187](../../crates/dat/src/profile.rs#L187) | `saturated` flag in summary |
-| Kept nits | `max_nits` 2 | [review.rs:606](../../crates/dat/src/review.rs#L606) | rejected "nit over the cap" |
-| Transient job retries | 3, sleeping 30/60/90 s | [flow.rs:559](../../crates/dat/src/flow.rs#L559), [:691](../../crates/dat/src/flow.rs#L691) | step error |
-| Credential attempts per call | `creds.len() + 3` | [flow.rs:560](../../crates/dat/src/flow.rs#L560) | NoQuota |
-| Finalize call | Read only, 2 turns | [flow.rs:479-486](../../crates/dat/src/flow.rs#L479) | |
-| Box shell job timeout floor | 2700 s | [flow.rs:1269](../../crates/dat/src/flow.rs#L1269) | |
-| CI poll / PR monitor | 60 s / 600 s | [flow.rs:26-29](../../crates/dat/src/flow.rs#L26) | |
-| No CI reported | 1800 s | [flow.rs:31](../../crates/dat/src/flow.rs#L31) | continue to UAT |
+| Serve tick | 5 s | [flow.rs:2906](../../crates/dat/src/flow.rs#L2906) | |
+| Tracker and review poll | 300 s | [flow.rs:26](../../crates/dat/src/flow.rs#L26) | |
+| Box reaper, MCP recheck | 60 s | [flow.rs:2853-2883](../../crates/dat/src/flow.rs#L2853) | |
+| Concurrent local jobs | `--max-jobs`, default 3 | [main.rs:106](../../crates/dat/src/main.rs#L106) | step waits for a permit |
+| Planning rounds | 4 | [flow.rs:25](../../crates/dat/src/flow.rs#L25) | ESCALATED |
+| Debate rounds | 2 (3 reviewer passes) | [flow.rs:23](../../crates/dat/src/flow.rs#L23) | manager_tiebreak, or ESCALATED for red tests and disputes |
+| Gate fixes | 3 | [flow.rs:24](../../crates/dat/src/flow.rs#L24) | ESCALATED with gate output |
+| Self-review auto fix | 1 per run | [review.rs:362](../../crates/dat/src/review.rs#L362) | findings wait for you |
+| Review rounds | `min_rounds` 2, `max_rounds` 4 | [profile.rs:193](../../crates/dat/src/profile.rs#L193) | `saturated` flag in summary |
+| Kept nits | `max_nits` 2 | [review.rs:696](../../crates/dat/src/review.rs#L696) | rejected "nit over the cap" |
+| Transient job retries | 3, sleeping 30/60/90 s | [flow.rs:853](../../crates/dat/src/flow.rs#L853), [:1002](../../crates/dat/src/flow.rs#L1002) | step error |
+| Credential attempts per call | `creds.len() + 3` | [flow.rs:854](../../crates/dat/src/flow.rs#L854) | NoQuota |
+| Finalize call | Read only, 2 turns | [flow.rs:767-774](../../crates/dat/src/flow.rs#L767) | |
+| Box shell job timeout floor | 2700 s | [flow.rs:1965](../../crates/dat/src/flow.rs#L1965) | |
+| CI poll / PR monitor | 60 s / 600 s | [flow.rs:27-30](../../crates/dat/src/flow.rs#L27) | |
+| No CI reported | 1800 s | [flow.rs:32](../../crates/dat/src/flow.rs#L32) | continue to UAT |
 | Host setup | 900 s | [gates.rs:110](../../crates/dat/src/gates.rs#L110) | gate fails "timed out" |
 | Gate container | 4g RAM, 2 CPUs, 2g /tmp | [gates.rs:54-55](../../crates/dat/src/gates.rs#L54) | |
 | Gate output to agents | last 6000 bytes | [gates.rs:11](../../crates/dat/src/gates.rs#L11) | |
@@ -810,18 +965,26 @@ Files on disk (relative to the bundle root unless noted):
 | Tracker search | 100 issues | [tracker.rs:133](../../crates/dat/src/tracker.rs#L133) | |
 | Provider list pages | 100 per page, 1000 pages | [hosted_vcs.rs:140](../../crates/dat/src/hosted_vcs.rs#L140) | error |
 | Hosted HTTP timeout | 45 s | [hosted_vcs.rs:67](../../crates/dat/src/hosted_vcs.rs#L67) | step error |
-| Review request fan-out | 12 repos at once | [review.rs:812](../../crates/dat/src/review.rs#L812) | |
-| Worker run key | 64 chars, `[A-Za-z0-9_-]` | [flow.rs:278](../../crates/dat/src/flow.rs#L278) | refused at start |
+| Review request fan-out | 12 repos at once | [review.rs:994](../../crates/dat/src/review.rs#L994) | |
+| Worker run key | 64 chars, `[A-Za-z0-9_-]` | [flow.rs:472](../../crates/dat/src/flow.rs#L472) | refused at start |
 | SQLite busy timeout | 5000 ms | [db.rs:13](../../crates/dat/src/db.rs#L13) | |
+| Host probe | one handshake within 10 s, at most every 60 s while waiting | [flow.rs:34-35](../../crates/dat/src/flow.rs#L34) | `WAITING_HOST` |
+| Worker images check | 15 s | [flow.rs:38](../../crates/dat/src/flow.rs#L38) | `WAITING_HOST` |
+| Host wait before inbox | `host_wait` 15 min | [profile.rs:372](../../crates/dat/src/profile.rs#L372) | inbox `host_wait` card, run keeps waiting |
+| Cleanup pass | every 60 s, 60 s per row from the loop | [flow.rs:620](../../crates/dat/src/flow.rs#L620) | row backs off |
+| Cleanup backoff | 1, 2, 4 … 30 min | [flow.rs:634](../../crates/dat/src/flow.rs#L634) | retried |
+| Inbox id clash | 100 suffixes per second | [schema.rs](../../crates/core/src/schema.rs) | `inbox_add` error |
 
-Escalation paths (all through `step`'s error arm, [flow.rs:890-897](../../crates/dat/src/flow.rs#L890)): agent `status: blocked`, agent failure or timeout, out of turns in the team pipeline, MCP server down or needing login (also a deduplicated `mcp_down`/`mcp_login` inbox item), rebase conflicts, worker refusals (MCP role on a worker, `setup_host` on a worker, bad run key), any VCS/tracker/git error. Answer `retry` (back to `prev_state`), `stop` (`DONE`), or free text (manager feedback, `PLANNING`; or `TRIAGE` when nothing was built yet).
+Escalation paths (all through `step`'s error arm, [flow.rs:1243-1268](../../crates/dat/src/flow.rs#L1243)): agent `status: blocked`, agent failure or timeout, out of turns in the team pipeline, MCP server down or needing login (also a deduplicated `mcp_down`/`mcp_login` inbox item), rebase conflicts, worker refusals (MCP role on a worker, `setup_host` on a worker, bad run key, unknown worker, worker protocol mismatch), a writable role on a PR review, any VCS/tracker/git error. Not escalations: an unreachable, draining, changed-in-settings or stale-image worker (and `WorkerLost`) go to `WAITING_HOST`. Answer `retry` (back to `prev_state`), `stop` (`DONE`), or free text (manager feedback, `PLANNING`; or `TRIAGE` when nothing was built yet).
 
 Other failure behaviour:
-- Tracker connect failure at serve start pauses the issue track (local placeholder tracker) but reviews still run ([main.rs:533-539](../../crates/dat/src/main.rs#L533)).
+- Tracker connect failure at serve start pauses the issue track (local placeholder tracker) but reviews still run ([main.rs:579-585](../../crates/dat/src/main.rs#L579)).
 - A crash mid-job leaves uncommitted work; `recover` resets local worktrees to HEAD and removes this root's job containers; `close_orphan_jobs` closes their events.
-- A stop cancels the step future (and its containers), writes `job_finished` "stopped by user" for open jobs, and saves `DONE` ([flow.rs:801-839](../../crates/dat/src/flow.rs#L801)).
-- A failed box teardown is retried with backoff; the event is written only when the error changes ([flow.rs:2046-2050](../../crates/dat/src/flow.rs#L2046)).
-- A read-only path that could not be put back at box shell close fails the job and resets the worktree ([executor.rs:326](../../crates/dat/src/executor.rs#L326)).
+- A stop cancels the step future (and its containers), writes `job_finished` "stopped by user" for open jobs, and saves `DONE` ([flow.rs:1142-1180](../../crates/dat/src/flow.rs#L1142)).
+- A failed box teardown is retried with backoff; the event is written only when the error changes ([flow.rs:2813-2817](../../crates/dat/src/flow.rs#L2813)).
+- A review submission made on an older head, or while the PR moved, is never posted (`review_stale` event, comments carried). A forge outage while posting keeps the submission open for the retry.
+- `prepare_worktree` that never answers leaves `worktree_intent` set: the run counts as having work on that machine (cannot move) until a retry settles it.
+- A read-only path that could not be put back at box shell close fails the job and resets the worktree ([executor.rs:343](../../crates/dat/src/executor.rs#L343)).
 
 ## Tests
 
@@ -829,16 +992,18 @@ All unit tests are `#[cfg(test)]` modules inside the source files:
 
 | File | Covers |
 |---|---|
-| `crates/dat/src/flow.rs` (tests from line 2167) | input digest, read-only base and put-back, recover filter, `needs_box`, reaper flag, box shell timeout, worker pinning and `start_on` locking, drained workers, disabled app packages, local review wait, stop cancelling a step, worker op resume/loss/restart, refs sync, publish ancestry check |
+| `crates/dat/src/flow.rs` (tests from line 2940) | input digest, read-only base and put-back, recover filter, `needs_box`, `worker_free`, reaper flag, box shell timeout, `hosts_json`, `start_run` host choice and settings-lock order, default placement (repo known, repo changed, draining, down, escalates once), `dat move` (applied, refused, concurrent request, from an op's worker, ends a wait), `WAITING_HOST` wait and resume, worker image checks, `worktree_intent` after a lost prepare, review passes (pinned then detached, retry finishes the same pass, moved PR gets a new generation, force push, beyond worker depth, posting and watching without the worker), stale and failed posting keeps my review, cleanup rows and key reuse, self-review on a worker, disabled app packages, local review wait, stop cancelling a step, worker op resume/loss/restart, refs sync, publish ancestry check |
+| `crates/dat/src/host.rs` | `set_host` as the only writer of `worker`, `upgrade_runs` once per run, bad ctx never breaks `db::open` and takes no write lock |
+| `crates/dat/src/review_snapshot.rs` | snapshot equals a checkout's triple-dot diff (also bare clone and no origin), source before old worktree |
 | `crates/dat/src/review.rs` | `ticket_key`, diff anchors, transcript coverage, stop rule, ignored files and security hints |
 | `crates/dat/src/pool.rs` | selection rules, window helpers, signal application, transient classification |
-| `crates/dat/src/db.rs` | `inbox_once` dedupe, orphan job closing |
+| `crates/dat/src/db.rs` | `inbox_once` dedupe and same-second reopen, orphan job closing |
 | `crates/dat/src/executor.rs` | git op serialization, local worktree git, worker mode filter drivers, job spec with shell, socket dir privacy, failed restore resets, scrubbed git errors |
 | `crates/dat/src/gates.rs` | report exit code, hardened host setup git, gate start events, setup rerun on manifest change |
-| `crates/dat/src/git.rs` | put-back, merge base, diff drivers off, PR checkout, rebase, pin trust and migration, branch name checks, `branch_tips` |
+| `crates/dat/src/git.rs` | put-back, merge base, diff drivers off, `fetch_pr` generations (also without an origin, ref names only), detached prepare, review key and ref dropping, rebase, pin trust and migration, branch name checks, `branch_tips` |
 | `crates/dat/src/tracker.rs`, `vcs.rs`, `hosted_vcs.rs`, `redact.rs`, `app_packages.rs` | trigger and hash, ADF, local PRs, CI aggregation, GitHub/GitLab requests against a local HTTP fixture, redaction rules |
-| `crates/core/src/quota.rs`, `crates/core/src/git.rs` | quota split, pinned git command |
-| `crates/api/src/db.rs` | app-side reads of the same schema |
+| `crates/core/src/quota.rs`, `crates/core/src/git.rs`, `crates/core/src/schema.rs` | quota split, pinned git command, `range_diff_cmd` commit ids only, inbox id suffixes |
+| `crates/api/src/db.rs`, `crates/api/src/review.rs` | app-side reads of the same schema; Code review pane diff scope (`worktree`, `pr` pinned pass, `checkpoint`) |
 | `crates/dat/tests/worker_cli.rs` | worker daemon CLI (see [04-workers.md](04-workers.md)) |
 
 Run:
@@ -854,8 +1019,9 @@ Some executor tests skip themselves without Docker. For an end-to-end check of b
 ## Doc drift
 
 - `docs/HOW_IT_WORKS.md` and `docs/ARCHITECTURE.md` §3 draw `CODE_REVIEW --> VERIFY --> LOCAL_REVIEW`. In code `CODE_REVIEW` goes straight to `LOCAL_REVIEW` or `PR_DRAFT` (`before_pr`); nothing transitions into `VERIFY`, it is only handled.
-- ARCHITECTURE §3/§3.2 describe UAT (testing URL resolution, readiness probe, UAT findings back to `PLANNING`). In code `UAT` immediately becomes `PR_READY` ([flow.rs:925](../../crates/dat/src/flow.rs#L925)).
+- ARCHITECTURE §3/§3.2 describe UAT (testing URL resolution, readiness probe, UAT findings back to `PLANNING`). In code `UAT` immediately becomes `PR_READY` ([flow.rs:1307](../../crates/dat/src/flow.rs#L1307)).
 - HOW_IT_WORKS says the host "pushes and opens a draft PR". It is a draft only when the repo has UAT and `draft_until_uat` is on; otherwise a normal PR.
-- ARCHITECTURE §7: the PR poller "Haiku classifies each comment" and both pollers keep cursors in `seen`. In code every new non-empty PR comment re-plans (`ponytail` note at [flow.rs:1875](../../crates/dat/src/flow.rs#L1875)), comment ids are kept in `Ctx.pr_seen`, and `seen`, `teams` and `jobs` tables are never used. ARCHITECTURE §6's `credentials` columns (`kind`, `label`, `max_concurrent`, `reserve_for_human`) are not in the schema; those come from config.
-- ARCHITECTURE §3 "big ticket": "> 3 chunks, touches > 1 repo, changes DB schema / public API". Code checks `plan.size == "big"`, `chunks > plan_review.max_chunks`, or the configured label ([flow.rs:1208](../../crates/dat/src/flow.rs#L1208)).
+- ARCHITECTURE §7: the PR poller "Haiku classifies each comment" and both pollers keep cursors in `seen`. In code every new non-empty PR comment re-plans (`ponytail` note at [flow.rs:2637](../../crates/dat/src/flow.rs#L2637)), comment ids are kept in `Ctx.pr_seen`, and `seen`, `teams` and `jobs` tables are never used. ARCHITECTURE §6's `credentials` columns (`kind`, `label`, `max_concurrent`, `reserve_for_human`) are not in the schema; those come from config.
+- ARCHITECTURE §3 "big ticket": "> 3 chunks, touches > 1 repo, changes DB schema / public API". Code checks `plan.size == "big"`, `chunks > plan_review.max_chunks`, or the configured label ([flow.rs:1609](../../crates/dat/src/flow.rs#L1609)).
 - `flow.rs` module doc says "Code review, QA, UAT: later phases"; `CODE_REVIEW` (self-review) is implemented.
+- ARCHITECTURE §6 schema (updated by af3c47e) lists `cleanup` but not `move_requests`, labels `cleanup` "(§3.5)" where the design is run host spec §5.6, and its inbox kinds lack `host_wait`, `pr_review` and `review`.

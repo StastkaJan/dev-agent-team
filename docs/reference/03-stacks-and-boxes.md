@@ -111,11 +111,11 @@ Names and constants:
 - `MASKED`: `/sys/class/thermal`, `/sys/class/hwmon` get a tmpfs in every service (Sysbox fakes them, ClickHouse aborts) [stack.rs:15](../../crates/dat/src/stack.rs#L15)
 - `DOCKER_HOSTS`, `BOX_PROXY_KEY = "box-"`, `RESOLVERS` (1.1.1.1, 8.8.8.8), `BLOCKED` CIDRs [stack.rs:19](../../crates/dat/src/stack.rs#L19)
 - `box_name`, `box_network` (both `dat-box-<key>`), `egress_name`, `cache_volume` [stack.rs:32](../../crates/dat/src/stack.rs#L32)
-- `valid_key`, `check_key` [stack.rs:899](../../crates/dat/src/stack.rs#L899)
+- `valid_key`, `check_key` [stack.rs:911](../../crates/dat/src/stack.rs#L911)
 
 Listing and admission:
 - `BoxInfo`, `PS_FORMAT`, `parse_ps`: box state read from labels `dat.box`, `dat.repo`, `dat.memory`, `dat.boxcache`, `dat.proxykey`, `dat.managed`, `dat.root-id`, `dat.root` [stack.rs:53](../../crates/dat/src/stack.rs#L53)
-- `list()`: `docker ps -a --filter label=dat.box` [stack.rs:881](../../crates/dat/src/stack.rs#L881)
+- `list()`: `docker ps -a --filter label=dat.box` [stack.rs:893](../../crates/dat/src/stack.rs#L893)
 - `limits()`: budget = `boxes.memory_budget` or half of `MemTotal` (fallback 8 GiB / 2) [stack.rs:97](../../crates/dat/src/stack.rs#L97)
 - `admit()` returns `Admit::Volume | Wait | Never`. Never: `boxes.max` or `max_boxes` is 0, or the stack's memory exceeds the budget. Wait: box count, memory sum, per-repo cap, or every cache volume leased. Volume: the first free `dat-boxcache-<repo>-<n>` [stack.rs:118](../../crates/dat/src/stack.rs#L118)
 - `machine`, `ls_line`, `budget_line` for `dat stack ls` [stack.rs:149](../../crates/dat/src/stack.rs#L149)
@@ -125,46 +125,46 @@ Docker arguments (pure, unit tested):
 - `exec_args`: compose `exec -T -e DAT_GATE=<gate> [-u user] [-w workdir] <service> sh -c CMD`; Dockerfile stacks `docker run --rm --name dat-gate-<gate> --network host -v /work:/work dat-stack:latest sh -c CMD` [stack.rs:235](../../crates/dat/src/stack.rs#L235)
 - `kill_args`, `kill_script`/`kill_marked` (kill by `DAT_GATE=` in `/proc/*/environ`, two passes), `restart_args` [stack.rs:336](../../crates/dat/src/stack.rs#L336), [stack.rs:263](../../crates/dat/src/stack.rs#L263)
 - `override_yaml`, `compose_services` (from `compose config --format json`), `docker_config`, `allowlist` [stack.rs:373](../../crates/dat/src/stack.rs#L373)
-- `egress_run_args`, `egress_script`, `route_script`, `host_addrs` [stack.rs:431](../../crates/dat/src/stack.rs#L431)
-- `build_cmd`: `docker build --network host --progress=plain` [stack.rs:1652](../../crates/dat/src/stack.rs#L1652)
+- `egress_run_args`, `egress_script`, `route_script`, `host_addrs` [stack.rs:443](../../crates/dat/src/stack.rs#L443)
+- `build_cmd`: `docker build --network host --progress=plain` [stack.rs:1664](../../crates/dat/src/stack.rs#L1664)
 
 Scripts run in the box:
-- `sweep_script`, `owner_check_script`, `SETUID_CHECK` (all `-xdev`, so read-only file mounts are skipped) [stack.rs:688](../../crates/dat/src/stack.rs#L688)
-- `RESET_SCRIPT`: remove all inner containers, prune volumes and networks, keep images [stack.rs:702](../../crates/dat/src/stack.rs#L702)
-- `RESOLV_FIX` (drop `ndots:0`), `COPY_CONFIG` [stack.rs:707](../../crates/dat/src/stack.rs#L707)
+- `sweep_script`, `owner_check_script`, `SETUID_CHECK` (all `-xdev`, so read-only file mounts are skipped) [stack.rs:700](../../crates/dat/src/stack.rs#L700)
+- `RESET_SCRIPT`: remove all inner containers, prune volumes and networks, keep images [stack.rs:714](../../crates/dat/src/stack.rs#L714)
+- `RESOLV_FIX` (drop `ndots:0`), `COPY_CONFIG` [stack.rs:719](../../crates/dat/src/stack.rs#L719)
 - `LEFTOVER_GATES` (remove `dat-gate-*`, kill every `DAT_GATE=` process in each inner container) [stack.rs:279](../../crates/dat/src/stack.rs#L279)
-- `STOP_ALL`: `docker stop -t 10` all inner containers, up to 3 passes [stack.rs:1239](../../crates/dat/src/stack.rs#L1239)
+- `STOP_ALL`: `docker stop -t 10` all inner containers, up to 3 passes [stack.rs:1251](../../crates/dat/src/stack.rs#L1251)
 
 Run-facing API:
-- `Target` (root, key, repo, wt, base_sha, boxes, managed, sink, shipped) and `Shipped` (worker inputs) [stack.rs:738](../../crates/dat/src/stack.rs#L738)
-- `Sink`, `SINK_KINDS` (`box_up`, `box_failed`, `box_waiting`, `box_sweep_incomplete`, `gate_started`, `box_exec`, `box_shell_closed`) [stack.rs:712](../../crates/dat/src/stack.rs#L712)
-- `exec()` / `exec_timeout()`: one gate; called from [gates.rs:123](../../crates/dat/src/gates.rs#L123) [stack.rs:1110](../../crates/dat/src/stack.rs#L1110)
-- `shell()`: one box shell call with streamed output; `ShellGuard` kills and sweeps on drop [stack.rs:1183](../../crates/dat/src/stack.rs#L1183), [stack.rs:1149](../../crates/dat/src/stack.rs#L1149)
-- `stop_box()`: stop all inner containers, write `stopped` marker, sweep; teardown if the stop fails [stack.rs:1252](../../crates/dat/src/stack.rs#L1252)
-- `sweep_now()`: sweep a running box before host git runs, skipped if the key lock is busy [stack.rs:1337](../../crates/dat/src/stack.rs#L1337)
-- `teardown()`, `down()` (`dat stack down`) [stack.rs:1836](../../crates/dat/src/stack.rs#L1836)
-- `reap()` [stack.rs:2022](../../crates/dat/src/stack.rs#L2022)
+- `Target` (root, key, repo, wt, base_sha, boxes, managed, sink, shipped) and `Shipped` (worker inputs) [stack.rs:750](../../crates/dat/src/stack.rs#L750)
+- `Sink`, `SINK_KINDS` (`box_up`, `box_failed`, `box_waiting`, `box_sweep_incomplete`, `gate_started`, `box_exec`, `box_shell_closed`) [stack.rs:724](../../crates/dat/src/stack.rs#L724)
+- `exec()` / `exec_timeout()`: one gate; called from [gates.rs:123](../../crates/dat/src/gates.rs#L123) [stack.rs:1122](../../crates/dat/src/stack.rs#L1122)
+- `shell()`: one box shell call with streamed output; `ShellGuard` kills and sweeps on drop [stack.rs:1195](../../crates/dat/src/stack.rs#L1195), [stack.rs:1161](../../crates/dat/src/stack.rs#L1161)
+- `stop_box()`: stop all inner containers, write `stopped` marker, sweep; teardown if the stop fails [stack.rs:1264](../../crates/dat/src/stack.rs#L1264)
+- `sweep_now()`: sweep a running box before host git runs, skipped if the key lock is busy [stack.rs:1349](../../crates/dat/src/stack.rs#L1349)
+- `teardown()`, `down()` (`dat stack down`) [stack.rs:1848](../../crates/dat/src/stack.rs#L1848)
+- `reap()` [stack.rs:2034](../../crates/dat/src/stack.rs#L2034)
 - `stop_leftover_gates_with`, `stop_all_leftover_gates_with` (after a dat crash) [stack.rs:295](../../crates/dat/src/stack.rs#L295)
-- `box_files`, `box_secrets`, `scrub` [stack.rs:1401](../../crates/dat/src/stack.rs#L1401), [stack.rs:833](../../crates/dat/src/stack.rs#L833)
-- `image_hints` (`dat stack images`), `resolve_source`, `ImageSource` [stack.rs:1663](../../crates/dat/src/stack.rs#L1663), [stack.rs:554](../../crates/dat/src/stack.rs#L554)
-- `mount_ok`, `MOUNT_FIX`, `SYSBOX_FIX`, `needs_egress_image`, `BUDGET_FIX` (used by doctor) [stack.rs:575](../../crates/dat/src/stack.rs#L575)
+- `box_files`, `box_secrets`, `scrub` [stack.rs:1413](../../crates/dat/src/stack.rs#L1413), [stack.rs:845](../../crates/dat/src/stack.rs#L845)
+- `image_hints` (`dat stack images`), `resolve_source`, `ImageSource` [stack.rs:1675](../../crates/dat/src/stack.rs#L1675), [stack.rs:566](../../crates/dat/src/stack.rs#L566)
+- `mount_ok`, `MOUNT_FIX`, `SYSBOX_FIX`, `needs_egress_image`, `BUDGET_FIX` (used by doctor) [stack.rs:587](../../crates/dat/src/stack.rs#L587)
 
 Internal:
-- `ensure()`: reuse or create the box; the main lifecycle function [stack.rs:1453](../../crates/dat/src/stack.rs#L1453)
-- `setup_box()`: dockerd wait, config, reset, preload, build, prepare, up, final sweep, `ready` [stack.rs:1578](../../crates/dat/src/stack.rs#L1578)
-- `Step` and `branch_caused()`: which setup failures become gate `box` (agent fixes) vs an infra error (escalates) [stack.rs:1042](../../crates/dat/src/stack.rs#L1042)
-- `reuse_decision()` [stack.rs:1389](../../crates/dat/src/stack.rs#L1389)
-- `box_net_up`, `egress_up`, `route_box`, `box_net_down` [stack.rs:970](../../crates/dat/src/stack.rs#L970)
-- `preload()` [stack.rs:1703](../../crates/dat/src/stack.rs#L1703)
-- `teardown_locked()` [stack.rs:1868](../../crates/dat/src/stack.rs#L1868)
-- `docker_timed()`: streams stdout+stderr into one buffer, `None` status on timeout; only the client is killed [stack.rs:780](../../crates/dat/src/stack.rs#L780)
-- `lock_key`, `try_lock_key`: `data/boxes/<key>.lock` with `File::lock` [stack.rs:910](../../crates/dat/src/stack.rs#L910)
+- `ensure()`: reuse or create the box; the main lifecycle function [stack.rs:1465](../../crates/dat/src/stack.rs#L1465)
+- `setup_box()`: dockerd wait, config, reset, preload, build, prepare, up, final sweep, `ready` [stack.rs:1590](../../crates/dat/src/stack.rs#L1590)
+- `Step` and `branch_caused()`: which setup failures become gate `box` (agent fixes) vs an infra error (escalates) [stack.rs:1054](../../crates/dat/src/stack.rs#L1054)
+- `reuse_decision()` [stack.rs:1401](../../crates/dat/src/stack.rs#L1401)
+- `box_net_up`, `egress_up`, `route_box`, `box_net_down` [stack.rs:982](../../crates/dat/src/stack.rs#L982)
+- `preload()` [stack.rs:1715](../../crates/dat/src/stack.rs#L1715)
+- `teardown_locked()` [stack.rs:1880](../../crates/dat/src/stack.rs#L1880)
+- `docker_timed()`: streams stdout+stderr into one buffer, `None` status on timeout; only the client is killed [stack.rs:792](../../crates/dat/src/stack.rs#L792)
+- `lock_key`, `try_lock_key`: `data/boxes/<key>.lock` with `File::lock` [stack.rs:922](../../crates/dat/src/stack.rs#L922)
 
 Invariants:
-- The box never gets `--privileged`, the host Docker socket, published ports, `--cap-add`, `--device`, or host networking; asserted by `box_run_args_are_locked_down` [stack.rs:2152](../../crates/dat/src/stack.rs#L2152).
-- `state.json` is written before the allowlist file, so the reaper never sees an unclaimed new allowlist [stack.rs:1509](../../crates/dat/src/stack.rs#L1509).
-- Admission and `docker run` happen under `data/boxes/.admit.lock` so two runs cannot lease one volume [stack.rs:1493](../../crates/dat/src/stack.rs#L1493).
-- `ready` is the last file written in setup [stack.rs:1646](../../crates/dat/src/stack.rs#L1646).
+- The box never gets `--privileged`, the host Docker socket, published ports, `--cap-add`, `--device`, or host networking; asserted by `box_run_args_are_locked_down` [stack.rs:2166](../../crates/dat/src/stack.rs#L2166).
+- `state.json` is written before the allowlist file, so the reaper never sees an unclaimed new allowlist [stack.rs:1521](../../crates/dat/src/stack.rs#L1521).
+- Admission and `docker run` happen under `data/boxes/.admit.lock` so two runs cannot lease one volume [stack.rs:1505](../../crates/dat/src/stack.rs#L1505).
+- `ready` is the last file written in setup [stack.rs:1658](../../crates/dat/src/stack.rs#L1658).
 - Every error text that may contain box output is passed through `scrub`/`redact` with the mounted file values before it leaves the module.
 
 ### crates/dat/src/boxshell/mod.rs
@@ -213,7 +213,7 @@ Write-limit guard. Every path is opened one component at a time with `O_NOFOLLOW
 - `take()`: store must be outside the worktree, mode 0700 [guard.rs:473](../../crates/dat/src/boxshell/guard.rs#L473)
 - `Snapshot::unchanged`, `fix`, `restore`, `restore_into` [guard.rs:507](../../crates/dat/src/boxshell/guard.rs#L507)
 
-`check_branch_ignores` in stack.rs also uses `remove_special_rule_files` and `output_within` ([stack.rs:639](../../crates/dat/src/stack.rs#L639)).
+`check_branch_ignores` in stack.rs also uses `remove_special_rule_files` and `output_within` ([stack.rs:651](../../crates/dat/src/stack.rs#L651)).
 
 ### crates/dat/src/agent_term.rs
 
@@ -290,7 +290,7 @@ stateDiagram-v2
   DirtyLeft --> TornDown: reaper retry with backoff
 ```
 
-`ensure` reads `docker inspect`, `state.json` and `ready`, and decides with `reuse_decision`: reuse only if running, ready, same worktree, same network mode ([stack.rs:1389](../../crates/dat/src/stack.rs#L1389)). A running box for a different worktree is an error (`dat stack down` first). Anything else that exists is torn down first, then the worktree mount is checked (`nosuid,nodev`), files resolved, memory parsed, admission looped ([stack.rs:1453](../../crates/dat/src/stack.rs#L1453)).
+`ensure` reads `docker inspect`, `state.json` and `ready`, and decides with `reuse_decision`: reuse only if running, ready, same worktree, same network mode ([stack.rs:1401](../../crates/dat/src/stack.rs#L1401)). A running box for a different worktree is an error (`dat stack down` first). Anything else that exists is torn down first, then the worktree mount is checked (`nosuid,nodev`), files resolved, memory parsed, admission looped ([stack.rs:1465](../../crates/dat/src/stack.rs#L1465)).
 
 ### Box setup phases
 
@@ -319,7 +319,7 @@ flowchart TD
   P --> Q["write ready, emit box_up"]
 ```
 
-Phases timed as `dockerd`, `images`, `build`, `prepare`, `up` and reported in `box_up` ([stack.rs:1578](../../crates/dat/src/stack.rs#L1578)). On failure `setup_failed` emits `box_failed` with `escalated`, the box is torn down, and either a failed `GateResult{name:"box"}` (branch-caused steps: in-box build, compose config/build/up, prepare, preload build) or an error (everything else) is returned ([stack.rs:1060](../../crates/dat/src/stack.rs#L1060), [stack.rs:1539](../../crates/dat/src/stack.rs#L1539)).
+Phases timed as `dockerd`, `images`, `build`, `prepare`, `up` and reported in `box_up` ([stack.rs:1590](../../crates/dat/src/stack.rs#L1590)). On failure `setup_failed` emits `box_failed` with `escalated`, the box is torn down, and either a failed `GateResult{name:"box"}` (branch-caused steps: in-box build, compose config/build/up, prepare, preload build) or an error (everything else) is returned ([stack.rs:1072](../../crates/dat/src/stack.rs#L1072), [stack.rs:1551](../../crates/dat/src/stack.rs#L1551)).
 
 ### Preload image source
 
@@ -344,7 +344,7 @@ flowchart TD
   B --> S2["docker build in box, tag latest"]
 ```
 
-`resolve_source` ([stack.rs:554](../../crates/dat/src/stack.rs#L554)), `preload` ([stack.rs:1703](../../crates/dat/src/stack.rs#L1703)). The load has a 1800 s timeout. Worker builds use the box's own verified file copies, not the staging dir.
+`resolve_source` ([stack.rs:566](../../crates/dat/src/stack.rs#L566)), `preload` ([stack.rs:1715](../../crates/dat/src/stack.rs#L1715)). The load has a 1800 s timeout. Worker builds use the box's own verified file copies, not the staging dir.
 
 ### Network and egress setup
 
@@ -376,7 +376,7 @@ sequenceDiagram
   end
 ```
 
-`egress_script` sets ip6tables policies to DROP, iptables INPUT/FORWARD DROP, accepts established, drops `BLOCKED`, the uplink subnet and host addresses, then accepts and masquerades out of the uplink; it prints `ready` and sleeps ([stack.rs:449](../../crates/dat/src/stack.rs#L449)). An empty host address list fails closed ([stack.rs:533](../../crates/dat/src/stack.rs#L533)). On reuse, `box_net_up` runs again and the route is re-set, since dat-proxy or the egress may have been recreated ([stack.rs:1466](../../crates/dat/src/stack.rs#L1466)). In proxy mode the box gets `HTTP(S)_PROXY=http://box-KEY:x@dat-proxy:3128`, a Docker client config with the proxy, and `NO_PROXY` with localhost and the compose services ([stack.rs:207](../../crates/dat/src/stack.rs#L207)). Allowlist = Docker Hub hosts + `gates::REGISTRIES` + repo `egress:` ([stack.rs:409](../../crates/dat/src/stack.rs#L409)).
+`egress_script` sets ip6tables policies to DROP, iptables INPUT/FORWARD DROP, accepts established, drops `BLOCKED`, the uplink subnet and host addresses, then accepts and masquerades out of the uplink; it prints `ready` and sleeps ([stack.rs:461](../../crates/dat/src/stack.rs#L461)). An empty host address list fails closed ([stack.rs:545](../../crates/dat/src/stack.rs#L545)). On reuse, `box_net_up` runs again and the route is re-set, since dat-proxy or the egress may have been recreated ([stack.rs:1478](../../crates/dat/src/stack.rs#L1478)). In proxy mode the box gets `HTTP(S)_PROXY=http://box-KEY:x@dat-proxy:3128`, a Docker client config with the proxy, and `NO_PROXY` with localhost and the compose services ([stack.rs:207](../../crates/dat/src/stack.rs#L207)). Allowlist = Docker Hub hosts + `gates::REGISTRIES` + repo `egress:` ([stack.rs:409](../../crates/dat/src/stack.rs#L409)).
 
 ### Secret files injection
 
@@ -396,7 +396,7 @@ flowchart TD
   K --> L["placeholders.json lists REL for teardown"]
 ```
 
-Every match must be ignored both in the source and in the run's branch, so a mounted file is never committed ([stack.rs:596](../../crates/dat/src/stack.rs#L596), [stack.rs:639](../../crates/dat/src/stack.rs#L639)). Redaction uses `mounted.json` so a reused box is scrubbed by what it actually mounted ([stack.rs:1421](../../crates/dat/src/stack.rs#L1421)). A box dir with `state.json` but no `mounted.json` (older dat) is never reused and its diagnostics are withheld ([stack.rs:1288](../../crates/dat/src/stack.rs#L1288), [stack.rs:859](../../crates/dat/src/stack.rs#L859)). Teardown removes the empty root-owned mount-point files Docker created, without following symlinks ([stack.rs:1784](../../crates/dat/src/stack.rs#L1784)).
+Every match must be ignored both in the source and in the run's branch, so a mounted file is never committed ([stack.rs:608](../../crates/dat/src/stack.rs#L608), [stack.rs:651](../../crates/dat/src/stack.rs#L651)). Redaction uses `mounted.json` so a reused box is scrubbed by what it actually mounted ([stack.rs:1433](../../crates/dat/src/stack.rs#L1433)). A box dir with `state.json` but no `mounted.json` (older dat) is never reused and its diagnostics are withheld ([stack.rs:1300](../../crates/dat/src/stack.rs#L1300), [stack.rs:871](../../crates/dat/src/stack.rs#L871)). Teardown removes the empty root-owned mount-point files Docker created, without following symlinks ([stack.rs:1796](../../crates/dat/src/stack.rs#L1796)).
 
 ### Gate execution inside the box
 
@@ -422,7 +422,7 @@ sequenceDiagram
   S-->>G: GateResult
 ```
 
-`EXEC_TIMEOUT` is 3600 s ([stack.rs:754](../../crates/dat/src/stack.rs#L754)). The gate id is 12 random chars. Output is redacted before `gates::tail`, so a cut secret leaves no fragment ([stack.rs:1312](../../crates/dat/src/stack.rs#L1312)). If secrets cannot be read the verdict stands but the output is withheld ([stack.rs:1130](../../crates/dat/src/stack.rs#L1130)).
+`EXEC_TIMEOUT` is 3600 s ([stack.rs:766](../../crates/dat/src/stack.rs#L766)). The gate id is 12 random chars. Output is redacted before `gates::tail`, so a cut secret leaves no fragment ([stack.rs:1324](../../crates/dat/src/stack.rs#L1324)). If secrets cannot be read the verdict stands but the output is withheld ([stack.rs:1142](../../crates/dat/src/stack.rs#L1142)).
 
 ### Agent shell command path
 
@@ -454,7 +454,7 @@ sequenceDiagram
   C-->>A: exit code
 ```
 
-The executor opens the gateway before the agent container starts ([executor.rs:424](../../crates/dat/src/executor.rs#L424)); the socket dir is mounted read-only at `/run/dat` and Claude jobs get `BASH_DEFAULT_TIMEOUT_MS=600000`, `BASH_MAX_TIMEOUT_MS=1800000`, Codex jobs `DAT_BOX_CAP=600` ([runner.rs:167](../../crates/dat/src/runner.rs#L167)). If the client disconnects or does not take a write within 30 s, the run future is dropped: `ShellGuard` kills by marker and sweeps before releasing the lock ([mod.rs:659](../../crates/dat/src/boxshell/mod.rs#L659), [stack.rs:1155](../../crates/dat/src/stack.rs#L1155)). `stack::shell` returns when `sh` exits, not when background children close pipes (1 s drain) ([stack.rs:1223](../../crates/dat/src/stack.rs#L1223)). A ninth concurrent connection gets one error line and is closed ([mod.rs:301](../../crates/dat/src/boxshell/mod.rs#L301)).
+The executor opens the gateway before the agent container starts ([executor.rs:442](../../crates/dat/src/executor.rs#L442)); the socket dir is mounted read-only at `/run/dat` and Claude jobs get `BASH_DEFAULT_TIMEOUT_MS=600000`, `BASH_MAX_TIMEOUT_MS=1800000`, Codex jobs `DAT_BOX_CAP=600` ([runner.rs:167](../../crates/dat/src/runner.rs#L167)). If the client disconnects or does not take a write within 30 s, the run future is dropped: `ShellGuard` kills by marker and sweeps before releasing the lock ([mod.rs:659](../../crates/dat/src/boxshell/mod.rs#L659), [stack.rs:1167](../../crates/dat/src/stack.rs#L1167)). `stack::shell` returns when `sh` exits, not when background children close pipes (1 s drain) ([stack.rs:1235](../../crates/dat/src/stack.rs#L1235)). A ninth concurrent connection gets one error line and is closed ([mod.rs:301](../../crates/dat/src/boxshell/mod.rs#L301)).
 
 ### Guard allow/deny decision
 
@@ -507,7 +507,7 @@ sequenceDiagram
   end
 ```
 
-At `serve` start: `thaw_stranded_boxes`, then `sweep_surviving_boxes` (once per process: `stop_leftover_gates_with` on this root's running boxes, then `sweep_now`), then `stop_crashed_shells` (`stop_after_crash` for every non-DONE local run with a worktree), then `recover` (which calls `reap_leftovers`) ([flow.rs:2075](../../crates/dat/src/flow.rs#L2075)). The worker daemon does the same for its runs ([daemon.rs:221](../../crates/dat/src/worker/daemon.rs#L221), [daemon.rs:363](../../crates/dat/src/worker/daemon.rs#L363), [daemon.rs:373](../../crates/dat/src/worker/daemon.rs#L373)). Before any git, gate or job on a worktree, the executor calls `settle_worktree` ([executor.rs:394](../../crates/dat/src/executor.rs#L394)). After a stop, the next `ensure` runs `compose up -d` again ([stack.rs:1296](../../crates/dat/src/stack.rs#L1296)).
+At `serve` start: `thaw_stranded_boxes`, then `sweep_surviving_boxes` (once per process: `stop_leftover_gates_with` on this root's running boxes, then `sweep_now`), then `stop_crashed_shells` (`stop_after_crash` for every non-DONE local run with a worktree), then `recover` (which calls `reap_leftovers`) ([flow.rs:2842](../../crates/dat/src/flow.rs#L2842)). The worker daemon does the same for its runs ([daemon.rs:234](../../crates/dat/src/worker/daemon.rs#L234), [daemon.rs:380](../../crates/dat/src/worker/daemon.rs#L380), [daemon.rs:390](../../crates/dat/src/worker/daemon.rs#L390)). Before any git, gate or job on a worktree, the executor calls `settle_worktree` ([executor.rs:412](../../crates/dat/src/executor.rs#L412)). After a stop, the next `ensure` runs `compose up -d` again ([stack.rs:1308](../../crates/dat/src/stack.rs#L1308)).
 
 While an agent container is being created, the run's box is paused (`BoxFreeze`) so nothing in it can swap a workspace path for a symlink; dropping the freeze unpauses ([runner.rs:546](../../crates/dat/src/runner.rs#L546)).
 
@@ -533,7 +533,7 @@ flowchart TD
   L -->|dirty| Z["error, box dir kept"]
 ```
 
-A missing worktree counts as clean ([stack.rs:1917](../../crates/dat/src/stack.rs#L1917)). Without `state.json` and without a `/work` mount the worktree is unknown and teardown errors ([stack.rs:1859](../../crates/dat/src/stack.rs#L1859)).
+A missing worktree counts as clean ([stack.rs:1929](../../crates/dat/src/stack.rs#L1929)). Without `state.json` and without a `/work` mount the worktree is unknown and teardown errors ([stack.rs:1871](../../crates/dat/src/stack.rs#L1871)).
 
 ### Cleanup, reaper and orphans
 
@@ -557,22 +557,22 @@ flowchart TD
   R --> W["ask each worker to reap its keys, 60 s timeout"]
 ```
 
-Backoff after failures: 1, 2, 4, ... minutes, max 30 ([stack.rs:1948](../../crates/dat/src/stack.rs#L1948)). A worker daemon calls `reap` with `owned_only`, skipping orphan passes ([executor.rs:571](../../crates/dat/src/executor.rs#L571)). The run's own teardown happens when the executor finishes its gate states ([executor.rs:514](../../crates/dat/src/executor.rs#L514)).
+Backoff after failures: 1, 2, 4, ... minutes, max 30 ([stack.rs:1960](../../crates/dat/src/stack.rs#L1960)). A worker daemon calls `reap` with `owned_only`, skipping orphan passes ([executor.rs:593](../../crates/dat/src/executor.rs#L593)). The run's own teardown happens when the executor finishes its gate states ([executor.rs:536](../../crates/dat/src/executor.rs#L536)).
 
 ### Readiness and health checks
 
-- Inner dockerd: `docker exec <box> docker info` up to 60 times every 500 ms ([stack.rs:1585](../../crates/dat/src/stack.rs#L1585)).
-- Egress: `docker logs` contains `ready`, up to 40 times every 250 ms ([stack.rs:1000](../../crates/dat/src/stack.rs#L1000)).
-- Running state: `box_running` treats only Docker's "No such object/container/network" as not running; any other inspect failure is an error ([stack.rs:1361](../../crates/dat/src/stack.rs#L1361)).
+- Inner dockerd: `docker exec <box> docker info` up to 60 times every 500 ms ([stack.rs:1597](../../crates/dat/src/stack.rs#L1597)).
+- Egress: `docker logs` contains `ready`, up to 40 times every 250 ms ([stack.rs:1012](../../crates/dat/src/stack.rs#L1012)).
+- Running state: `box_running` treats only Docker's "No such object/container/network" as not running; any other inspect failure is an error ([stack.rs:1373](../../crates/dat/src/stack.rs#L1373)).
 - There is no compose healthcheck wait: `compose up -d` returns and the stack's own `test` command must wait for services (skill notes this).
 
 ### Caching and reuse
 
-- Box reuse across gates of a run: `ready` + same worktree + same network ([stack.rs:1389](../../crates/dat/src/stack.rs#L1389)).
-- Cache volume per repo slot keeps inner images and build cache across runs; `RESET_SCRIPT` keeps images, `docker builder prune --keep-storage 10GB` bounds the build cache ([stack.rs:1604](../../crates/dat/src/stack.rs#L1604)).
+- Box reuse across gates of a run: `ready` + same worktree + same network ([stack.rs:1401](../../crates/dat/src/stack.rs#L1401)).
+- Cache volume per repo slot keeps inner images and build cache across runs; `RESET_SCRIPT` keeps images, `docker builder prune --keep-storage 10GB` bounds the build cache ([stack.rs:1616](../../crates/dat/src/stack.rs#L1616)).
 - `stack.cache` service dirs bind from `/var/lib/docker/dat-cache/<svc>/<i>` in the volume; they survive reset ([stack.rs:365](../../crates/dat/src/stack.rs#L365)).
-- Preloaded images skip the copy if the inner store already has the id; other versions of that image are removed ([stack.rs:1747](../../crates/dat/src/stack.rs#L1747)).
-- Host addresses for egress are cached 60 s in process ([stack.rs:507](../../crates/dat/src/stack.rs#L507)).
+- Preloaded images skip the copy if the inner store already has the id; other versions of that image are removed ([stack.rs:1759](../../crates/dat/src/stack.rs#L1759)).
+- Host addresses for egress are cached 60 s in process ([stack.rs:519](../../crates/dat/src/stack.rs#L519)).
 
 ### Agent terminal session
 
@@ -641,7 +641,7 @@ Files under the dat root:
 | `data/boxes/<key>/next_try`, `last_error` | `note_failure` | `<unix secs> <failures>`, last teardown error |
 | `data/proxy/allow/box-<random>` | proxy mode | box allowlist, one host per line |
 | `data/proxy/allow/<random>` | `agent_term::run` | terminal allowlist |
-| `data/jobs/<id>.box/box.sock` or `data/b/<rand8>/box.sock` | executor, gateway | job socket, dir 0700, socket 0600 ([executor.rs:271](../../crates/dat/src/executor.rs#L271)) |
+| `data/jobs/<id>.box/box.sock` or `data/b/<rand8>/box.sock` | executor, gateway | job socket, dir 0700, socket 0600 ([executor.rs:288](../../crates/dat/src/executor.rs#L288)) |
 | `data/jobs/<id>.box.guard/` | `guard::take` | 0700 store of read-only file copies |
 | `data/worktrees/<key>.box-shell` | gateway | shell open or not closed cleanly |
 | `data/worktrees/<key>.box-tainted` | `discard_work` | reset to HEAD pending |
@@ -659,54 +659,54 @@ Docker objects:
 | inner gate container | `dat-gate-<id>` (inside the box) | none |
 | agent terminal | `dat-term-<key12>` | `dat.term`, root labels |
 
-DB writes: none in these modules. Events go through `Sink`; the orchestrator stores them as event rows (`box_up`, `box_waiting`, `box_failed`, `box_sweep_incomplete`, `gate_started`, `box_exec`, `box_shell_closed`, plus `box_down`, `box_teardown_failed` from the reaper in flow.rs). A worker forwards only `SINK_KINDS` to the laptop ([remote.rs:988](../../crates/dat/src/worker/remote.rs#L988)). `box_exec` carries job id, service, command (redacted, 500 chars), exit, timed_out, secs, output_bytes, reverted; never the output.
+DB writes: none in these modules. Events go through `Sink`; the orchestrator stores them as event rows (`box_up`, `box_waiting`, `box_failed`, `box_sweep_incomplete`, `gate_started`, `box_exec`, `box_shell_closed`, plus `box_down`, `box_teardown_failed` from the reaper in flow.rs). A worker forwards only `SINK_KINDS` to the laptop ([remote.rs:1218](../../crates/dat/src/worker/remote.rs#L1218)). `box_exec` carries job id, service, command (redacted, 500 chars), exit, timed_out, secs, output_bytes, reverted; never the output.
 
 ## Limits and failure modes
 
 | Item | Value | Where |
 |---|---|---|
-| gate command | 3600 s, then kill by marker (60 s), else compose restart (300 s) | [stack.rs:754](../../crates/dat/src/stack.rs#L754) |
-| box capacity wait | poll 15 s, give up after 2 h (60 s / 3 s in tests) | [stack.rs:757](../../crates/dat/src/stack.rs#L757) |
-| inner dockerd start | 30 s | [stack.rs:1589](../../crates/dat/src/stack.rs#L1589) |
-| reset / sweep | 300 s each, checks 120 s | [stack.rs:1091](../../crates/dat/src/stack.rs#L1091) |
-| in-box builds | 3600 s; compose config 60 s; prepare 1800 s; compose up 900 s; prune 600 s | [stack.rs:1578](../../crates/dat/src/stack.rs#L1578) |
-| image load | 1800 s | [stack.rs:1751](../../crates/dat/src/stack.rs#L1751) |
-| host address lister | 60 s | [stack.rs:504](../../crates/dat/src/stack.rs#L504) |
-| fixer | 600 s | [stack.rs:1928](../../crates/dat/src/stack.rs#L1928) |
-| STOP_ALL | 300 s | [stack.rs:1264](../../crates/dat/src/stack.rs#L1264) |
+| gate command | 3600 s, then kill by marker (60 s), else compose restart (300 s) | [stack.rs:766](../../crates/dat/src/stack.rs#L766) |
+| box capacity wait | poll 15 s, give up after 2 h (60 s / 3 s in tests) | [stack.rs:769](../../crates/dat/src/stack.rs#L769) |
+| inner dockerd start | 30 s | [stack.rs:1601](../../crates/dat/src/stack.rs#L1601) |
+| reset / sweep | 300 s each, checks 120 s | [stack.rs:1103](../../crates/dat/src/stack.rs#L1103) |
+| in-box builds | 3600 s; compose config 60 s; prepare 1800 s; compose up 900 s; prune 600 s | [stack.rs:1590](../../crates/dat/src/stack.rs#L1590) |
+| image load | 1800 s | [stack.rs:1763](../../crates/dat/src/stack.rs#L1763) |
+| host address lister | 60 s | [stack.rs:516](../../crates/dat/src/stack.rs#L516) |
+| fixer | 600 s | [stack.rs:1940](../../crates/dat/src/stack.rs#L1940) |
+| STOP_ALL | 300 s | [stack.rs:1276](../../crates/dat/src/stack.rs#L1276) |
 | pids per box | 8192 | [stack.rs:203](../../crates/dat/src/stack.rs#L203) |
 | shell call | gateway default 600 s, clamp 1..1800 s; client default 480, max 1680 (Codex cap 480) | [mod.rs:22](../../crates/dat/src/boxshell/mod.rs#L22), [dat-box:10](../../images/agent-base/dat-box#L10) |
 | shell output | 1 MiB streamed, rest counted | [mod.rs:25](../../crates/dat/src/boxshell/mod.rs#L25) |
 | shell request | 64 KiB, 10 s to arrive; 8 connections | [mod.rs:26](../../crates/dat/src/boxshell/mod.rs#L26) |
 | guard git | 300 s per `git ls-files` | [guard.rs:76](../../crates/dat/src/boxshell/guard.rs#L76) |
-| `files:` pattern | max 50 matches | [stack.rs:591](../../crates/dat/src/stack.rs#L591) |
+| `files:` pattern | max 50 matches | [stack.rs:603](../../crates/dat/src/stack.rs#L603) |
 
 Failure modes:
-- Only the `docker` client is killed on a timeout; what it started keeps running, which is why gates are marked with `DAT_GATE` and killed explicitly ([stack.rs:777](../../crates/dat/src/stack.rs#L777)).
+- Only the `docker` client is killed on a timeout; what it started keeps running, which is why gates are marked with `DAT_GATE` and killed explicitly ([stack.rs:789](../../crates/dat/src/stack.rs#L789)).
 - A dat killed mid-gate leaves gate processes running; startup runs `LEFTOVER_GATES`, and if it cannot confirm, drops `ready` so the box is rebuilt ([stack.rs:295](../../crates/dat/src/stack.rs#L295)).
-- A setuid/setgid file after a sweep is fatal for the run step; a root-owned file a running service re-created is only `box_sweep_incomplete` ([stack.rs:1319](../../crates/dat/src/stack.rs#L1319)).
+- A setuid/setgid file after a sweep is fatal for the run step; a root-owned file a running service re-created is only `box_sweep_incomplete` ([stack.rs:1331](../../crates/dat/src/stack.rs#L1331)).
 - A dirty worktree after the fixer keeps the box dir; the reaper retries with backoff.
 - A `Drop` of `Gateway` outside a tokio runtime does not stop the box; the shell marker stays and the next use stops and resets ([mod.rs:371](../../crates/dat/src/boxshell/mod.rs#L371)).
-- Egress host addresses are a snapshot at egress start: later host IP changes reach a box only when its egress restarts ([stack.rs:475](../../crates/dat/src/stack.rs#L475)).
+- Egress host addresses are a snapshot at egress start: later host IP changes reach a box only when its egress restarts ([stack.rs:487](../../crates/dat/src/stack.rs#L487)).
 - Resolvers are fixed to 1.1.1.1 and 8.8.8.8 (a `ponytail:` note marks this) ([stack.rs:25](../../crates/dat/src/stack.rs#L25)).
 - Agent terminal: docker exit 125..127, 121, 122 become errors kept on the terminal ([agent_term.rs:376](../../crates/dat/src/agent_term.rs#L376)).
 
-`dat doctor` box checks, for repos with `stack:` ([settings.rs:1042](../../crates/dat/src/settings.rs#L1042)):
+`dat doctor` box checks, for repos with `stack:` ([settings.rs:1094](../../crates/dat/src/settings.rs#L1094)):
 - images `dat/box`, and `dat/egress` if any repo uses `open`;
 - Sysbox runtime registered (`SYSBOX_FIX`);
 - `data/worktrees` on a `nosuid,nodev` mount (`MOUNT_FIX`);
 - `prepare` subnets that overlap existing box subnets (warning);
 - `stack.memory` fits the box budget (`BUDGET_FIX`);
-- per `agent_shell` repo a warning listing what agents can read, and `from` file mode checks ([settings.rs:918](../../crates/dat/src/settings.rs#L918));
+- per `agent_shell` repo a warning listing what agents can read, and `from` file mode checks ([settings.rs:970](../../crates/dat/src/settings.rs#L970));
 - each `preload_images` entry present on this machine.
 
 Doctor does not start a box.
 
 ## Tests
 
-Unit tests (no Docker), in `crates/dat/src/stack.rs` from [stack.rs:2080](../../crates/dat/src/stack.rs#L2080): locked-down `docker run` args, `exec_args`/`kill_args` shapes, override YAML, egress script contents, address caching and fail-closed, admission rules, image source table, `files:` resolution and ignore checks, sweep scripts, placeholder cleanup, `state.json` round trip, reaper backoff and carry-on, orphan selection across roots, redaction of mounted files, `SINK_KINDS` completeness (scans the source).
+Unit tests (no Docker), in `crates/dat/src/stack.rs` from [stack.rs:2094](../../crates/dat/src/stack.rs#L2094): locked-down `docker run` args, `exec_args`/`kill_args` shapes, override YAML, egress script contents, address caching and fail-closed, admission rules, image source table, `files:` resolution and ignore checks, sweep scripts, placeholder cleanup, `state.json` round trip, reaper backoff and carry-on, orphan selection across roots, redaction of mounted files, `SINK_KINDS` completeness (scans the source).
 
-Docker + Sysbox tests run only when `DAT_BOX_TESTS=1`, Sysbox is registered and `dat/box` exists (`box_tests_enabled`, [stack.rs:2879](../../crates/dat/src/stack.rs#L2879)): proxy and open boxes running compose gates and cleaning up, `shell` streaming, background processes not hanging, `stop_box` then restart, dropped calls killing the command.
+Docker + Sysbox tests run only when `DAT_BOX_TESTS=1`, Sysbox is registered and `dat/box` exists (`box_tests_enabled`, [stack.rs:2909](../../crates/dat/src/stack.rs#L2909)): proxy and open boxes running compose gates and cleaning up, `shell` streaming, background processes not hanging, `stop_box` then restart, dropped calls killing the command.
 
 `boxshell/mod.rs` tests ([mod.rs:702](../../crates/dat/src/boxshell/mod.rs#L702)) use a fake `Runner`/`Stopper`: protocol round trip, timeout clamp, 1 MiB cap, secret redaction in output and events, reverted paths, queued calls, disconnect cancel, socket mode and removal, shutdown order, crash markers, connection cap, fifo compose file, leftover reaping. `node_client_through_a_real_gateway` runs the real `dat-box` client against a gateway (skipped without node).
 
@@ -723,6 +723,6 @@ Scripts:
 ## Doc drift
 
 - docs/HOW_IT_WORKS.md "State" lists `state.json`, `override.yml`, `placeholders.json`, `docker-config.json`, `ready`, `last_error` in `data/boxes/<key>/`. Code also writes `mounted.json` (redaction, reuse gate), `stopped` (after a box shell close), `next_try` (reaper backoff) and, on workers, `files/`.
-- docs/HOW_IT_WORKS.md "Agent shell" gives the socket as `data/jobs/<id>.box/box.sock`; code falls back to `data/b/<random8>/box.sock` when the path would exceed 107 bytes ([executor.rs:271](../../crates/dat/src/executor.rs#L271)).
+- docs/HOW_IT_WORKS.md "Agent shell" gives the socket as `data/jobs/<id>.box/box.sock`; code falls back to `data/b/<random8>/box.sock` when the path would exceed 107 bytes ([executor.rs:288](../../crates/dat/src/executor.rs#L288)).
 - docs/MANUAL.md §7 says `dat-box` defaults to 480 s and a maximum of 1680 s. That is the client. The gateway itself defaults to 600 s and clamps at 1800 s ([mod.rs:22](../../crates/dat/src/boxshell/mod.rs#L22)). Those values apply only to a client that omits `timeout`.
 - `images/agent-base/dat-box` cites "spec §4.1", `boxshell/mod.rs` cites "spec §4.2" for the same protocol.
