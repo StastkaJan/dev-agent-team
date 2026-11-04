@@ -1383,8 +1383,8 @@ There is no grace period: an update waits for running jobs however long they tak
 - **From now on,** "relay" in code, CLI and docs means only `dat-relay`, except that one JSON
   key.
 
-**Worker protocol registry (both specs).** `worker/proto.rs:13` holds `VERSION = 2`, and the
-handshake demands an exact match (`check_hello_reply`, `:224-230`). `JobSpec` isn't
+**Worker protocol registry (both specs).** `worker/proto.rs` holds the protocol `VERSION`
+(3 since R1a), and the handshake demands an exact match (`check_hello_reply`). `JobSpec` isn't
 `deny_unknown_fields` (`executor.rs:34-63`), so two builds that claim the same number but
 differ in fields would silently drop data. Each version is therefore allocated here, once:
 

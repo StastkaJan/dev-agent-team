@@ -2202,6 +2202,69 @@ mod tests {
         assert!(matches!(rx.recv().await, Some(Msg::Event { .. })), "its owner follows it");
     }
 
+    /// Spec §5.3's rows the other way round: an SSH session's op, and a `key:` session.
+    #[tokio::test]
+    async fn a_paired_principal_cannot_steer_an_ssh_op() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let mut ssh = Client::hello_as(&socket_path(tmp.path()), "laptop-a:/a").await;
+        let mut k = Client::via(&connector_socket_path(tmp.path()), &key(1)).await;
+        let job = serde_json::to_value(fake_job(&["x"; 40], 100)).unwrap();
+        ssh.send(&start("s1", "agent_job", job.clone())).await;
+        assert!(matches!(ssh.recv().await, Some(Msg::Started { status, .. }) if status == "running"));
+        assert_eq!(d.daemon.ops.meta("s1").unwrap().owner, None, "an SSH op has no owner, as in v2");
+        k.send(&start("s1", "agent_job", job)).await;
+        assert!(matches!(k.recv().await, Some(Msg::Started { status, .. }) if status.starts_with("error: forbidden:")), "start");
+        k.send(&Msg::Cancel { id: "s1".into() }).await;
+        assert!(matches!(k.recv().await, Some(Msg::Error(e)) if e.contains("forbidden:")), "cancel");
+        let e = k.run("bg1", "blob_get", json!({"op": "s1"})).await.unwrap_err();
+        assert!(e.starts_with("forbidden:"), "blob_get: {e}");
+        assert_eq!(d.daemon.ops.status("s1").unwrap(), Some(Status::Running), "the key cancelled nothing");
+        ssh.send(&Msg::Cancel { id: "s1".into() }).await;
+        ssh.send(&Msg::Follow { id: "s1".into(), from_seq: 0 }).await;
+        assert_eq!(ssh.follow_to_end("s1").await.1, Err("cancelled".into()), "its SSH laptop still can");
+    }
+
+    #[tokio::test]
+    async fn a_paired_blob_belongs_to_its_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let mut a = Client::via(&connector_socket_path(tmp.path()), &key(1)).await;
+        let r = crate::worker::proto::BlobRef::of("blobk", b"abc");
+        a.send(&start("p1", "blob_put", serde_json::to_value(&r).unwrap())).await;
+        files_asked_for(&mut a, "p1", "blob").await;
+        a.send(&Msg::chunk("p1", 0, b"abc")).await;
+        a.send(&Msg::chunk_eof("p1", 1)).await;
+        assert!(a.follow_to_end("p1").await.1.is_ok());
+        let meta: Value = serde_json::from_str(&std::fs::read_to_string(super::super::blobs::dir(tmp.path()).join("blobk.meta")).unwrap()).unwrap();
+        assert_eq!(meta["owner"], json!(key(1)), "the key, not the hello's client");
+    }
+
+    #[tokio::test]
+    async fn status_counts_a_paired_principals_own_jobs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let conn = connector_socket_path(tmp.path());
+        let mut a = Client::via(&conn, &key(1)).await;
+        let job = serde_json::to_value(JobSpec { id: "job-a".into(), ..fake_job(&["x"; 40], 100) }).unwrap();
+        a.send(&start("k1", "agent_job", job)).await;
+        assert!(matches!(a.recv().await, Some(Msg::Started { status, .. }) if status == "running"));
+        let b = Client::via(&conn, &key(2)).await;
+        // Same hello.client as key 1's session: only the principal counts.
+        let ssh = Client::hello_as(&socket_path(tmp.path()), "test").await;
+        for (who, mut c, mine) in [("its own key", a, 1), ("another key", b, 0), ("an ssh session", ssh, 0)] {
+            c.send(&Msg::Status(json!({"id": 1}))).await;
+            let v = loop {
+                match c.recv().await {
+                    Some(Msg::Capacity(v)) => break v,
+                    Some(_) => continue,
+                    None => panic!("closed"),
+                }
+            };
+            assert_eq!((v["jobs"]["running"].as_u64(), v["jobs"]["mine"].as_u64()), (Some(1), Some(mine)), "{who}: {v}");
+        }
+    }
+
     #[tokio::test]
     async fn ssh_sessions_keep_todays_rules_between_each_other() {
         let tmp = tempfile::tempdir().unwrap();
