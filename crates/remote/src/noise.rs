@@ -4,6 +4,7 @@ use crate::wire::{self, Frame, Reassembler, MAX_NOISE};
 use anyhow::{anyhow, bail, Result};
 use base64::Engine;
 use std::path::Path;
+use tokio::io::{AsyncRead, AsyncWrite};
 
 pub const IK: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
 pub const XX_PSK: &str = "Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s";
@@ -262,6 +263,125 @@ impl<L: Link> Secure<L> {
 
 const DEAD: &str = "secure channel is closed after an error";
 
+impl<L: Link> Secure<L> {
+    /// Refuse JSON messages over `cap` bytes from now on (the worker layer's 64 KiB). Call it
+    /// before the first `recv`.
+    pub fn cap_json(&mut self, cap: usize) {
+        self.re = Reassembler::with_json_cap(cap);
+    }
+}
+
+/// The peer isn't the key this side pinned: msg2 didn't decrypt, or a pairing's key differs.
+#[derive(Debug)]
+pub struct KeyMismatch(pub &'static str);
+
+impl std::fmt::Display for KeyMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for KeyMismatch {}
+
+type SharedNoise = std::sync::Arc<std::sync::Mutex<snow::TransportState>>;
+
+/// The sending half of a split `Secure` over a WebSocket.
+pub struct SecureTx<S> {
+    noise: SharedNoise,
+    sink: crate::ws::WsSink<S>,
+}
+
+/// The receiving half of a split `Secure` over a WebSocket.
+pub struct SecureRx<S> {
+    noise: SharedNoise,
+    stream: crate::ws::WsStream<S>,
+    re: Reassembler,
+    heard: std::time::Instant,
+    dead: bool,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Secure<crate::ws::WsLink<S>> {
+    /// Two halves that never wait on each other: the Noise state sits behind a mutex held
+    /// only while one message is encrypted or decrypted (each direction has its own nonce
+    /// inside `TransportState`), and the WebSocket is split into its sink and stream.
+    pub fn split(self) -> (SecureTx<S>, SecureRx<S>) {
+        let noise: SharedNoise = std::sync::Arc::new(std::sync::Mutex::new(self.noise));
+        let (sink, stream) = self.link.split();
+        (
+            SecureTx {
+                noise: noise.clone(),
+                sink,
+            },
+            SecureRx {
+                noise,
+                stream,
+                re: self.re,
+                heard: self.heard,
+                dead: self.dead,
+            },
+        )
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> SecureTx<S> {
+    /// Not cancel-safe, as `Secure::send`.
+    pub async fn send(&mut self, f: &Frame) -> Result<()> {
+        for part in wire::encode(f) {
+            let mut out = vec![0u8; MAX_NOISE];
+            let n = {
+                let mut noise = self.noise.lock().unwrap_or_else(|e| e.into_inner());
+                noise.write_message(&part, &mut out).map_err(se)?
+            };
+            out.truncate(n);
+            self.sink.send(out).await?;
+        }
+        Ok(())
+    }
+
+    /// A 4401 close with `reason`.
+    pub async fn refuse(&mut self, reason: &str) {
+        self.sink.refuse(reason).await;
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> SecureRx<S> {
+    /// Cancel-safe between parts, as `Secure::recv`. None: the peer closed. Any error is
+    /// fatal: later calls fail too.
+    pub async fn recv(&mut self) -> Result<Option<Frame>> {
+        if self.dead {
+            bail!(DEAD);
+        }
+        let r = self.recv_inner().await;
+        if r.is_err() {
+            self.dead = true;
+            self.re = Reassembler::default();
+        }
+        r
+    }
+
+    async fn recv_inner(&mut self) -> Result<Option<Frame>> {
+        loop {
+            let Some(msg) = self.stream.recv().await? else {
+                return Ok(None);
+            };
+            let mut out = vec![0u8; MAX_NOISE];
+            let n = {
+                let mut noise = self.noise.lock().unwrap_or_else(|e| e.into_inner());
+                noise.read_message(&msg, &mut out).map_err(se)?
+            };
+            self.heard = std::time::Instant::now();
+            if let Some(f) = self.re.push(&out[..n]).map_err(|e| anyhow!("{e}"))? {
+                return Ok(Some(f));
+            }
+        }
+    }
+
+    /// When a message from the peer last decrypted (or the channel opened).
+    pub fn last_decrypted(&self) -> std::time::Instant {
+        self.heard
+    }
+}
+
 fn se(e: snow::Error) -> anyhow::Error {
     anyhow!("{e}")
 }
@@ -342,7 +462,11 @@ pub async fn connect_ik_at<L: Link>(
     link.send(write_hs(&mut hs, Some(MODE_DEVICE), &stamp)?)
         .await?;
     let m2 = recv_hs(&mut link).await?;
-    read_hs(&mut hs, &m2)?;
+    read_hs(&mut hs, &m2).map_err(|_| {
+        anyhow::Error::new(KeyMismatch(
+            "the host's reply didn't decrypt under its pinned key",
+        ))
+    })?;
     Secure::new(link, hs)
 }
 
@@ -373,7 +497,7 @@ pub async fn connect_pair_keys<L: Link>(
     read_hs(&mut hs, &m2)?;
     // Check the host before revealing anything more (msg3 carries our static key).
     if hs.get_remote_static() != Some(&host_key[..]) {
-        bail!("host key differs from the pairing code");
+        return Err(KeyMismatch("host key differs from the pairing code").into());
     }
     link.send(write_hs(&mut hs, None, &[])?).await?;
     Secure::new(link, hs)
@@ -402,7 +526,16 @@ pub async fn accept<L: Link>(
     match *mode {
         MODE_DEVICE => {
             let mut hs = builder(IK, me, purpose)?.build_responder().map_err(se)?;
-            let stamp: Stamp = read_hs(&mut hs, m1)?
+            let first = match read_hs(&mut hs, m1) {
+                Ok(p) => p,
+                Err(e) => {
+                    if purpose == Purpose::Worker {
+                        link.refuse("key mismatch").await;
+                    }
+                    return Err(e);
+                }
+            };
+            let stamp: Stamp = first
                 .try_into()
                 .map_err(|_| anyhow!("no handshake stamp"))?;
             let key = hs
@@ -416,7 +549,12 @@ pub async fn accept<L: Link>(
             Ok(Accepted::Device(Secure::new(link, hs)?, stamp))
         }
         MODE_PAIR => {
-            let secret = psk().ok_or_else(|| anyhow!("no pairing open"))?;
+            let Some(secret) = psk() else {
+                if purpose == Purpose::Worker {
+                    link.refuse("no pairing open").await;
+                }
+                bail!("no pairing open");
+            };
             let mut hs = builder(XX_PSK, me, purpose)?
                 .psk(3, &secret)
                 .map_err(se)?
@@ -884,5 +1022,186 @@ mod tests {
                 .as_secs() as i64
                 / 10
         );
+    }
+
+    struct Telling(Mem, std::sync::Arc<std::sync::Mutex<Option<String>>>);
+    impl Link for Telling {
+        async fn send(&mut self, m: Vec<u8>) -> Result<()> {
+            self.0.send(m).await
+        }
+        async fn recv(&mut self) -> Result<Option<Vec<u8>>> {
+            self.0.recv().await
+        }
+        async fn refuse(&mut self, reason: &str) {
+            *self.1.lock().unwrap() = Some(reason.into())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_worker_says_key_mismatch_to_a_laptop_that_pinned_another_key() {
+        for (purpose, told, told_pair) in [
+            (
+                Purpose::Worker,
+                Some("key mismatch".to_string()),
+                Some("no pairing open".to_string()),
+            ),
+            (Purpose::Phone, None, None),
+        ] {
+            let (host, other, laptop) =
+                (Keypair::generate(), Keypair::generate(), Keypair::generate());
+            let (c, s) = pipe();
+            let said = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let srv = tokio::spawn({
+                let (host, said) = (host.clone(), said.clone());
+                async move {
+                    accept(Telling(s, said), &host, purpose, |_, _| Ok(()), || None)
+                        .await
+                        .is_err()
+                }
+            });
+            let cl = tokio::time::timeout(T, connect_ik(c, &laptop, &other.public, purpose))
+                .await
+                .unwrap();
+            assert!(cl.is_err());
+            assert!(tokio::time::timeout(T, srv).await.unwrap().unwrap());
+            assert_eq!(*said.lock().unwrap(), told, "{purpose:?}");
+
+            // A pairing attempt while none is open.
+            let (c, s) = pipe();
+            let said = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let srv = tokio::spawn({
+                let (host, said) = (host.clone(), said.clone());
+                async move {
+                    accept(Telling(s, said), &host, purpose, |_, _| Ok(()), || None)
+                        .await
+                        .is_err()
+                }
+            });
+            let key: [u8; 32] = host.public.clone().try_into().unwrap();
+            let cl = tokio::time::timeout(
+                T,
+                connect_pair_keys(c, &laptop, &key, &random32(), purpose),
+            )
+            .await
+            .unwrap();
+            assert!(cl.is_err());
+            assert!(tokio::time::timeout(T, srv).await.unwrap().unwrap());
+            assert_eq!(*said.lock().unwrap(), told_pair, "pair {purpose:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_does_not_decrypt_is_a_key_mismatch() {
+        // A responder that answers msg1 with garbage stands in for "another machine".
+        let (laptop, pinned) = (Keypair::generate(), Keypair::generate());
+        let (c, mut s) = pipe();
+        let srv = tokio::spawn(async move {
+            let _ = s.recv().await;
+            s.send(vec![7; 96]).await.unwrap();
+        });
+        let e = tokio::time::timeout(T, connect_ik(c, &laptop, &pinned.public, Purpose::Worker))
+            .await
+            .unwrap()
+            .err()
+            .expect("the reply is garbage");
+        assert!(e.downcast_ref::<KeyMismatch>().is_some(), "{e:#}");
+        srv.await.unwrap();
+        let secret = random32();
+        let (host, wrong) = (Keypair::generate(), Keypair::generate());
+        let (c, s) = pipe();
+        let srv = tokio::spawn({
+            let host = host.clone();
+            async move {
+                let _ = accept(s, &host, Purpose::Worker, nobody, || Some(secret)).await;
+            }
+        });
+        let key: [u8; 32] = wrong.public.clone().try_into().unwrap();
+        let e = connect_pair_keys(c, &laptop, &key, &secret, Purpose::Worker)
+            .await
+            .err()
+            .expect("another host key");
+        assert!(
+            e.downcast_ref::<KeyMismatch>().is_some()
+                && e.to_string() == "host key differs from the pairing code"
+        );
+        srv.abort();
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn a_capped_secure_channel_refuses_a_big_json_message() {
+        let (host, laptop) = (Keypair::generate(), Keypair::generate());
+        let (c, s) = pipe();
+        let pk = laptop.public.clone();
+        let srv = tokio::spawn({
+            let host = host.clone();
+            async move { accept(s, &host, Purpose::Worker, only(pk), || None).await }
+        });
+        let mut cl = connect_ik(c, &laptop, &host.public, Purpose::Worker)
+            .await
+            .unwrap();
+        let Accepted::Device(mut sv, _) = srv.await.unwrap().unwrap() else {
+            panic!("device")
+        };
+        sv.cap_json(64 << 10);
+        cl.send(&Frame::Json(json!({"a": "x".repeat(70_000)})))
+            .await
+            .unwrap();
+        assert!(sv.recv().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn split_halves_never_wait_on_each_other() {
+        let (host, laptop) = (Keypair::generate(), Keypair::generate());
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let pk = laptop.public.clone();
+        let srv = tokio::spawn({
+            let host = host.clone();
+            async move {
+                let (s, _) = l.accept().await.unwrap();
+                let link = crate::ws::accept_path(s, "/v1/worker").await.unwrap();
+                match accept(link, &host, Purpose::Worker, only(pk), || None).await {
+                    Ok(Accepted::Device(sec, _)) => sec,
+                    _ => panic!("device"),
+                }
+            }
+        });
+        let link = crate::ws::dial_path(&addr, "/v1/worker").await.unwrap();
+        let cl = connect_ik(link, &laptop, &host.public, Purpose::Worker)
+            .await
+            .unwrap();
+        let sv = srv.await.unwrap();
+        const N: usize = 8 << 20;
+        // Each side sends N bytes, and reads nothing until its own send is done.
+        async fn side(sec: Secure<crate::ws::WsLink<impl AsyncRw>>) {
+            let (mut tx, mut rx) = sec.split();
+            let sender = tokio::spawn(async move {
+                let chunk = vec![5u8; 1 << 20];
+                for _ in 0..N / chunk.len() {
+                    tx.send(&Frame::Stream(chunk.clone())).await.unwrap();
+                }
+                tx
+            });
+            let mut got = 0;
+            while got < N {
+                match rx.recv().await.unwrap() {
+                    Some(Frame::Stream(b)) => got += b.len(),
+                    other => panic!("{other:?}"),
+                }
+            }
+            let _tx = sender.await.unwrap();
+        }
+        trait AsyncRw: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static {}
+        impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> AsyncRw
+            for T
+        {
+        }
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            futures_util::future::join(side(cl), side(sv)),
+        )
+        .await
+        .expect("both directions complete");
     }
 }

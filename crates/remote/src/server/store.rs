@@ -253,6 +253,25 @@ impl Records<'_> {
         Ok(true)
     }
 
+    /// Unpair by public key, taking the lock; false if unknown.
+    pub fn remove_key(&self, pubkey: &[u8]) -> Result<bool> {
+        let _lock = lock(self.dir)?;
+        self.remove_key_locked(pubkey)
+    }
+
+    /// `remove_key`'s body; the caller holds lock(dir).
+    pub fn remove_key_locked(&self, pubkey: &[u8]) -> Result<bool> {
+        let key = B64.encode(pubkey);
+        let mut list = self.list()?;
+        let n = list.len();
+        list.retain(|x| x.pubkey != key);
+        if list.len() == n {
+            return Ok(false);
+        }
+        self.save(&list)?;
+        Ok(true)
+    }
+
     /// Record a connection from the key and its handshake stamp (kept if newer), taking
     /// the lock.
     pub fn touch(&self, pubkey: &[u8], now: i64, stamp: crate::noise::Stamp) -> Result<()> {
@@ -598,5 +617,20 @@ mod tests {
             "{names:?}"
         );
         assert_eq!(names.len(), 3, "devices, pairing, store.lock: {names:?}");
+    }
+
+    #[test]
+    fn records_are_removed_by_key_too() {
+        let d = tempfile::tempdir().unwrap();
+        let ctl = Records {
+            dir: d.path(),
+            file: "controllers.json",
+        };
+        ctl.add("a", &[1; 32], 1).unwrap();
+        ctl.add("b", &[2; 32], 1).unwrap();
+        assert!(ctl.remove_key(&[1; 32]).unwrap());
+        assert!(!ctl.remove_key(&[1; 32]).unwrap());
+        let names: Vec<_> = ctl.list().unwrap().into_iter().map(|x| x.name).collect();
+        assert_eq!(names, ["b"]);
     }
 }

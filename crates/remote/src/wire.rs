@@ -62,18 +62,35 @@ pub fn encode(f: &Frame) -> Vec<Vec<u8>> {
 }
 
 /// Joins JSON fragments back into frames; terminal and stream parts pass straight through.
-#[derive(Default)]
 pub struct Reassembler {
     buf: Vec<u8>,
+    cap: usize,
+}
+
+impl Default for Reassembler {
+    fn default() -> Reassembler {
+        Reassembler {
+            buf: Vec::new(),
+            cap: MAX_JSON,
+        }
+    }
 }
 
 impl Reassembler {
+    /// A reassembler that refuses JSON messages over `cap` bytes (never more than `MAX_JSON`).
+    pub fn with_json_cap(cap: usize) -> Reassembler {
+        Reassembler {
+            buf: Vec::new(),
+            cap: cap.min(MAX_JSON),
+        }
+    }
+
     /// Feed one plaintext part; returns a frame when one is complete.
     pub fn push(&mut self, part: &[u8]) -> Result<Option<Frame>, String> {
         let (&kind, rest) = part.split_first().ok_or("empty frame")?;
         match kind {
             0x00 | 0x01 => {
-                if self.buf.len() + rest.len() > MAX_JSON {
+                if self.buf.len() + rest.len() > self.cap {
                     self.buf.clear();
                     return Err("JSON frame too big".into());
                 }
@@ -273,5 +290,22 @@ mod tests {
             }
         }
         assert!(failed, "unbounded JSON must fail");
+    }
+
+    #[test]
+    fn a_json_cap_refuses_bigger_messages_and_keeps_smaller_ones() {
+        let mut r = Reassembler::with_json_cap(16);
+        assert_eq!(
+            r.push(&[0x01, b'{', b'}']).unwrap(),
+            Some(Frame::Json(serde_json::json!({})))
+        );
+        let mut big = vec![0x00];
+        big.extend(br#"{"a":"xxxxxxxxxxx"#); // 17 bytes: one over the cap of 16
+        assert!(r.push(&big).is_err(), "over the cap while still in fragments");
+        assert_eq!(
+            r.push(&[0x01, b'1']).unwrap(),
+            Some(Frame::Json(serde_json::json!(1))),
+            "the buffer was cleared"
+        );
     }
 }
