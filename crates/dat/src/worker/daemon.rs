@@ -36,6 +36,8 @@ use tokio::task::JoinHandle;
 pub const OUT_CAP: usize = 256;
 /// A connection that sends no `hello` within this long is dropped.
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+/// How long `cancel_principal` refuses a new `via` for the principal it revoked (the tombstone).
+const REVOKED_FOR: Duration = if cfg!(test) { Duration::from_secs(2) } else { Duration::from_secs(HELLO_TIMEOUT.as_secs() + 30) };
 /// Follows one connection may run at once.
 pub const MAX_FOLLOWS: usize = 64;
 
@@ -258,6 +260,9 @@ pub struct Daemon {
     sessions: Mutex<HashMap<u64, Vec<AbortHandle>>>,
     /// Paired session id → its `key:` principal, so `cancel_principal` can end its sessions.
     principals: Mutex<HashMap<u64, String>>,
+    /// Principals `cancel_principal` revoked lately → until when a `via` naming them is refused.
+    /// Taken only under `principals` (lock order: principals → revoked).
+    revoked: Mutex<HashMap<String, tokio::time::Instant>>,
     next_session: AtomicU64,
     /// The drain flag. Held by `start` from its drain check until its op is in `live`.
     /// Lock order: drain → sessions → live, never the reverse.
@@ -287,6 +292,10 @@ pub struct Daemon {
     /// The `docker` this daemon cleans up and thaws this root's boxes with. `None` in
     /// in-process tests: they must not touch the host's real containers.
     host_docker: Option<String>,
+    /// Tests hold this to keep sessions from reading their first line: what a busy accept
+    /// loop or an unscheduled reader looks like.
+    #[cfg(test)]
+    first_lines: tokio::sync::RwLock<()>,
 }
 
 pub struct Handle {
@@ -369,13 +378,15 @@ async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, pipe_exe: PathB
     let daemon = Arc::new(Daemon {
         root: root.to_path_buf(), name: name.into(), exec, ops, pipe_exe,
         live: Mutex::new(HashMap::new()), tunnels: Mutex::new(HashMap::new()), pipes: Mutex::new(HashMap::new()),
-        sessions: Mutex::new(HashMap::new()), principals: Mutex::new(HashMap::new()), next_session: AtomicU64::new(1),
+        sessions: Mutex::new(HashMap::new()), principals: Mutex::new(HashMap::new()), revoked: Mutex::new(HashMap::new()), next_session: AtomicU64::new(1),
         drain: Mutex::new(DrainState::default()), running: watch::channel(0).0,
         worktrees, owners_lock: tokio::sync::Mutex::new(()), turns: Mutex::new(HashMap::new()),
         jobs_lock: Mutex::new(()), host_docker,
         files_slots: Slots::new(FILES_AT_ONCE),
         blob_slots: Slots::new(BLOBS_AT_ONCE),
         status_slots: Arc::new(Semaphore::new(STATUS_AT_ONCE)), status_pending: AtomicUsize::new(0),
+        #[cfg(test)]
+        first_lines: tokio::sync::RwLock::new(()),
     });
     let accept = vec![
         tokio::spawn(accept_loop(daemon.clone(), listener, Door::Daemon)),
@@ -747,6 +758,8 @@ impl Daemon {
     async fn session(self: Arc<Self>, sid: u64, stream: UnixStream, door: Door) -> Result<()> {
         let (r, mut w) = stream.into_split();
         let mut r = BufReader::new(r);
+        #[cfg(test)]
+        drop(self.first_lines.read().await);
         let Some(first) = first_line(&mut r, &mut w, "hello").await? else { return Ok(()) };
         match (door, proto::decode(&first)?) {
             (Door::Daemon, Msg::Hello { client, .. }) if proto::is_key_principal(&client) => {
@@ -762,8 +775,22 @@ impl Daemon {
                 refuse(r, w, format!("{} a preamble's principal is `key:` and 64 hex digits", proto::FORBIDDEN)).await
             }
             (Door::Connector, Msg::Via { principal, controller }) => {
-                // Before any await: a `cancel_principal` from now on ends this session.
-                self.principals.lock().unwrap().insert(sid, principal.clone());
+                // Before any await, under the lock `cancel_principal` takes: a `cancel_principal`
+                // from now on ends this session, and one that ran lately left a tombstone.
+                let revoked = {
+                    let mut principals = self.principals.lock().unwrap();
+                    let mut revoked = self.revoked.lock().unwrap();
+                    let now = tokio::time::Instant::now();
+                    revoked.retain(|_, until| *until > now);
+                    let hit = revoked.contains_key(&principal);
+                    if !hit {
+                        principals.insert(sid, principal.clone());
+                    }
+                    hit
+                };
+                if revoked {
+                    return refuse(r, w, format!("{} {principal} was just revoked", proto::FORBIDDEN)).await;
+                }
                 let Some(second) = first_line(&mut r, &mut w, "hello after the preamble").await? else { return Ok(()) };
                 match proto::decode(&second) {
                     Ok(Msg::Hello { version, client }) => {
@@ -839,13 +866,26 @@ impl Daemon {
     }
 
     /// Ends `p`'s sessions, then cancels its running ops (plan decision 10); how many.
+    /// Decision 10 keeps no deny list. What it adds is a tombstone, bounded to `REVOKED_FOR`:
+    /// a connector may have written `via` + `hello` + `start` for `p` before the key was removed,
+    /// and those lines can still wait unread in a connector.sock connection, with no entry in
+    /// `principals` yet. A `via` naming `p` within the window is refused `forbidden:`; after it,
+    /// the same key is taken again as normal (a re-pairing of the same laptop).
     fn cancel_principal(&self, p: &str) -> usize {
-        let ids: Vec<u64> = self.principals.lock().unwrap().iter().filter(|(_, c)| *c == p).map(|(id, _)| *id).collect();
+        let ids: Vec<u64> = {
+            let principals = self.principals.lock().unwrap();
+            let mut revoked = self.revoked.lock().unwrap();
+            let now = tokio::time::Instant::now();
+            revoked.retain(|_, until| *until > now);
+            revoked.insert(p.to_string(), now + REVOKED_FOR);
+            principals.iter().filter(|(_, c)| *c == p).map(|(id, _)| *id).collect()
+        };
         for id in ids {
             self.end_session(id);
         }
-        // No `start` is between its drain check and its `live` insert while this is held, and
-        // the sessions it could come from are gone: the snapshot is every op `p` will have.
+        // No `start` is between its drain check and its `live` insert while this is held, the
+        // sessions it could come from are gone, and the tombstone refuses a `via` not read yet:
+        // the snapshot is every op `p` will have.
         let _gate = self.drain.lock().unwrap();
         let live: Vec<String> = self.live.lock().unwrap().keys().cloned().collect();
         let mut n = 0;
@@ -3603,6 +3643,46 @@ exit 0
         a.send_raw(format!("{}\n{}\n", proto::encode(&hello), proto::encode(&start("late", "agent_job", job))).as_bytes()).await;
         assert_eq!(a.recv().await, None, "the session was ended before its hello");
         assert!(!tmp.path().join("data/worker/ops/late").exists(), "no op for the revoked key");
+    }
+
+    /// Lines a connector wrote before the key was removed may wait unread in the socket while
+    /// `cancel_principal` runs: the tombstone refuses their `via` once the daemon reads it.
+    #[tokio::test]
+    async fn cancel_principal_refuses_a_preamble_it_had_not_read_yet() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let conn = connector_socket_path(tmp.path());
+        let hold = d.daemon.first_lines.write().await;
+        let mut a = Client::connect(&conn).await;
+        let via = Msg::Via { principal: key(1), controller: "test-laptop".into() };
+        let hello = Msg::Hello { version: proto::VERSION, client: "test".into() };
+        let job = serde_json::to_value(fake_job(&["x"; 20], 100)).unwrap();
+        let lines = [via, hello, start("late", "agent_job", job)].iter().map(|m| format!("{}\n", proto::encode(m))).collect::<String>();
+        a.send_raw(lines.as_bytes()).await;
+        assert_eq!(d.daemon.cancel_principal(&key(1)), 0, "nothing of key 1 runs or is known yet");
+        drop(hold);
+        let e = refused(&mut a).await;
+        assert!(e.starts_with("forbidden:") && e.contains("was just revoked"), "{e}");
+        assert!(!tmp.path().join("data/worker/ops/late").exists(), "no op for the revoked key");
+    }
+
+    #[tokio::test]
+    async fn a_revoked_key_is_taken_again_after_the_tombstone_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let conn = connector_socket_path(tmp.path());
+        d.daemon.cancel_principal(&key(1));
+        let mut c = Client::connect(&conn).await;
+        c.send(&Msg::Via { principal: key(1), controller: "test-laptop".into() }).await;
+        assert!(refused(&mut c).await.contains("was just revoked"));
+        let mut other = Client::via(&conn, &key(2)).await;
+        other.send(&Msg::Ping(1)).await;
+        assert_eq!(other.recv().await, Some(Msg::Pong(1)), "only the revoked key is refused");
+        tokio::time::sleep(REVOKED_FOR + Duration::from_millis(200)).await;
+        let mut again = Client::via(&conn, &key(1)).await;
+        again.send(&Msg::Ping(2)).await;
+        assert_eq!(again.recv().await, Some(Msg::Pong(2)), "no deny list: the same key pairs again");
+        assert!(d.daemon.revoked.lock().unwrap().is_empty(), "the expired entry was pruned when read");
     }
 
     #[tokio::test]
