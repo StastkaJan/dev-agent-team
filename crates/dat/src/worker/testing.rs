@@ -313,7 +313,6 @@ impl Client {
     }
 
     /// connector.sock: an `admin` first line; no reply is read.
-    #[allow(dead_code)] // used by Task 4
     pub async fn admin(sock: &Path, req: Value) -> Client {
         let mut c = Self::connect(sock).await;
         c.send(&Msg::Admin(req)).await;

@@ -159,6 +159,24 @@ impl Drop for TunnelCleanup<'_> {
     }
 }
 
+/// An admin session's drain (spec §9.4 step 3): while one is held, every `start` that would
+/// create an op is refused `updating:`. It lives only as long as its admin session.
+#[derive(Default)]
+struct DrainState {
+    /// The admin session whose drain is set, and the version its refusals name.
+    held: Option<(u64, String)>,
+    /// An `if_idle` drain waiting for no op to run.
+    waiting: Option<(u64, String)>,
+}
+
+/// `{"drain": …}` of an admin request; without `if_idle`, the needed mode.
+#[derive(Deserialize)]
+struct DrainReq {
+    to: String,
+    #[serde(default)]
+    if_idle: bool,
+}
+
 pub struct Daemon {
     pub root: PathBuf,
     name: String,
@@ -172,7 +190,14 @@ pub struct Daemon {
     pub(crate) pipes: Mutex<HashMap<String, (String, u64)>>,
     /// Session id → its reader and writer tasks.
     sessions: Mutex<HashMap<u64, Vec<AbortHandle>>>,
+    /// Paired session id → its `key:` principal, so `cancel_principal` can end its sessions.
+    principals: Mutex<HashMap<u64, String>>,
     next_session: AtomicU64,
+    /// The drain flag. Held by `start` from its drain check until its op is in `live`.
+    /// Lock order: drain → sessions → live, never the reverse.
+    drain: Mutex<DrainState>,
+    /// `live.len()`, sent under the `live` guard on every change.
+    running: watch::Sender<usize>,
     /// `data/worktrees` as given and resolved: a worktree's parent is exactly one of them.
     worktrees: Vec<PathBuf>,
     /// Held across owner-file writes and a reap's snapshot of them, so a reap can't take a box
@@ -278,7 +303,8 @@ async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, pipe_exe: PathB
     let daemon = Arc::new(Daemon {
         root: root.to_path_buf(), name: name.into(), exec, ops, pipe_exe,
         live: Mutex::new(HashMap::new()), tunnels: Mutex::new(HashMap::new()), pipes: Mutex::new(HashMap::new()),
-        sessions: Mutex::new(HashMap::new()), next_session: AtomicU64::new(1),
+        sessions: Mutex::new(HashMap::new()), principals: Mutex::new(HashMap::new()), next_session: AtomicU64::new(1),
+        drain: Mutex::new(DrainState::default()), running: watch::channel(0).0,
         worktrees, owners_lock: tokio::sync::Mutex::new(()), turns: Mutex::new(HashMap::new()),
         jobs_lock: Mutex::new(()), host_docker,
         files_slots: Arc::new(Semaphore::new(FILES_AT_ONCE)),
@@ -611,8 +637,24 @@ impl Daemon {
     }
 
     fn end_session(&self, id: u64) {
-        if let Some(tasks) = self.sessions.lock().unwrap().remove(&id) {
+        let tasks = self.sessions.lock().unwrap().remove(&id);
+        if let Some(tasks) = tasks {
             tasks.iter().for_each(AbortHandle::abort); // the writer goes with the reader
+        }
+        self.principals.lock().unwrap().remove(&id);
+        let lifted = {
+            let mut d = self.drain.lock().unwrap();
+            if d.waiting.as_ref().is_some_and(|(s, _)| *s == id) {
+                d.waiting = None;
+            }
+            let held = d.held.as_ref().is_some_and(|(s, _)| *s == id);
+            if held {
+                d.held = None;
+            }
+            held
+        };
+        if lifted {
+            eprintln!("worker daemon: drain lifted (its admin session ended)");
         }
         // Tunnels never outlive their connection: both gits fail, the laptop starts a new op.
         self.pipes.lock().unwrap().retain(|_, (_, s)| *s != id);
@@ -663,9 +705,129 @@ impl Daemon {
         self.rpc_loop(sid, principal, paired, r, w).await
     }
 
-    /// An admin session: a stub until Task 4.
-    async fn admin_session(self: Arc<Self>, _sid: u64, _req: Value, r: BufReader<OwnedReadHalf>, w: OwnedWriteHalf) -> Result<()> {
-        refuse(r, w, "admin: not yet".into()).await // Task 4
+    /// An admin session (plan decision 2): `first`, then any further `admin` lines, each
+    /// answered `ok` or `error`; a drain also pushes `running` and `drained`.
+    async fn admin_session(self: Arc<Self>, sid: u64, first: Value, mut r: BufReader<OwnedReadHalf>, mut w: OwnedWriteHalf) -> Result<()> {
+        let (tx, mut rx) = mpsc::channel::<Msg>(OUT_CAP);
+        let writer = tokio::spawn(async move {
+            while let Some(m) = rx.recv().await {
+                if proto::write_msg(&mut w, &m).await.is_err() {
+                    return;
+                }
+            }
+        });
+        self.sessions.lock().unwrap().entry(sid).or_default().push(writer.abort_handle());
+        self.handle_admin(sid, first, &tx).await;
+        loop {
+            match proto::read_line_capped(&mut r, LINE_MAX).await? {
+                Line::Eof => return Ok(()),
+                Line::Text(line) => match proto::decode(&line) {
+                    Ok(Msg::Admin(req)) => self.handle_admin(sid, req, &tx).await,
+                    Ok(_) => { let _ = tx.send(Msg::Error("admin: unknown request".into())).await; }
+                    Err(e) => { let _ = tx.send(Msg::Error(format!("{e:#}"))).await; }
+                },
+                Line::TooLong => {
+                    let _ = tx.send(too_long()).await;
+                    drain(r).await;
+                    bail!("a line longer than {LINE_MAX} bytes");
+                }
+            }
+        }
+    }
+
+    async fn handle_admin(self: &Arc<Self>, sid: u64, req: Value, tx: &mpsc::Sender<Msg>) {
+        if let Some(p) = req.get("cancel_principal") {
+            let reply = match p.as_str().filter(|p| proto::is_key_principal(p)) {
+                Some(p) => Msg::Ok(json!({"cancelled": self.cancel_principal(p)})),
+                None => Msg::Error("admin: cancel_principal takes a key: principal".into()),
+            };
+            let _ = tx.send(reply).await;
+        } else if let Some(d) = req.get("drain") {
+            if let Err(e) = self.start_drain(sid, d.clone(), tx).await {
+                let _ = tx.send(Msg::Error(format!("admin: {e:#}"))).await;
+            }
+        } else {
+            let _ = tx.send(Msg::Error("admin: unknown request".into())).await;
+        }
+    }
+
+    /// Ends `p`'s sessions, then cancels its running ops (plan decision 10); how many.
+    fn cancel_principal(&self, p: &str) -> usize {
+        let ids: Vec<u64> = self.principals.lock().unwrap().iter().filter(|(_, c)| *c == p).map(|(id, _)| *id).collect();
+        for id in ids {
+            self.end_session(id);
+        }
+        // No `start` is between its drain check and its `live` insert while this is held, and
+        // the sessions it could come from are gone: the snapshot is every op `p` will have.
+        let _gate = self.drain.lock().unwrap();
+        let live: Vec<String> = self.live.lock().unwrap().keys().cloned().collect();
+        let mut n = 0;
+        for id in live {
+            match self.ops.meta(&id) {
+                Ok(m) if m.owner.as_deref() == Some(p) => match self.cancel(&id) {
+                    Ok(()) => n += 1,
+                    Err(e) => eprintln!("worker daemon: cancel_principal: op {id}: {e:#}"),
+                },
+                Ok(_) => {}
+                Err(e) => eprintln!("worker daemon: cancel_principal: op {id}: {e:#}"),
+            }
+        }
+        eprintln!("worker daemon: cancel_principal {p}: {n} running ops cancelled");
+        n
+    }
+
+    /// Sets (needed mode) or waits for (`if_idle`) this session's drain, then pushes the
+    /// running count at once and on each change, granting a waiting drain once it is 0.
+    async fn start_drain(self: &Arc<Self>, sid: u64, d: Value, tx: &mpsc::Sender<Msg>) -> Result<()> {
+        let req: DrainReq = serde_json::from_value(d).context("drain")?;
+        let n = req.to.chars().count();
+        ensure!(n > 0 && n <= 64 && !req.to.chars().any(char::is_control), "drain: `to` is 1 to 64 printable characters");
+        {
+            let mut g = self.drain.lock().unwrap();
+            if let Some((s, _)) = g.held.as_ref().or(g.waiting.as_ref()) {
+                bail!("{}", if *s == sid { "this session already holds a drain" } else { "a drain is already held by another admin session" });
+            }
+            if req.if_idle {
+                g.waiting = Some((sid, req.to));
+            } else {
+                g.held = Some((sid, req.to));
+            }
+        }
+        if !req.if_idle {
+            let _ = tx.send(Msg::Drained(true)).await;
+        }
+        let (this, tx) = (self.clone(), tx.clone());
+        let mut rx = self.running.subscribe();
+        let watcher = tokio::spawn(async move {
+            loop {
+                let n = *rx.borrow_and_update();
+                if tx.send(Msg::Running(n as u64)).await.is_err() {
+                    return;
+                }
+                if this.try_grant(sid) && tx.send(Msg::Drained(true)).await.is_err() {
+                    return;
+                }
+                if rx.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
+        let mut sessions = self.sessions.lock().unwrap();
+        match sessions.get_mut(&sid) {
+            Some(tasks) => tasks.push(watcher.abort_handle()),
+            None => watcher.abort(), // the session ended meanwhile; its drain is cleared
+        }
+        Ok(())
+    }
+
+    /// Grants `sid`'s waiting `if_idle` drain when no op runs, atomically with `start`'s check.
+    fn try_grant(&self, sid: u64) -> bool {
+        let mut g = self.drain.lock().unwrap();
+        if g.waiting.as_ref().is_none_or(|(s, _)| *s != sid) || !self.live.lock().unwrap().is_empty() {
+            return false;
+        }
+        g.held = g.waiting.take();
+        true
     }
 
     /// Reads and dispatches; a separate writer task drains the session's queue, so a slow
@@ -697,6 +859,9 @@ impl Daemon {
             }
         });
         self.sessions.lock().unwrap().entry(sid).or_default().push(writer.abort_handle());
+        if paired {
+            self.principals.lock().unwrap().insert(sid, client.clone());
+        }
         let me = Session { id: sid, client, paired, tx, follows: Arc::new(Semaphore::new(MAX_FOLLOWS)), status: Arc::new(Semaphore::new(1)) };
         loop {
             match proto::read_line_capped(&mut r, LINE_MAX).await? {
@@ -763,6 +928,17 @@ impl Daemon {
         if let Some(known) = self.dedupe(&id, me) {
             return known;
         }
+        // Held until the op is in `live`, so neither an `if_idle` grant nor `cancel_principal`'s
+        // snapshot falls between this check and the insert.
+        let gate = self.drain.lock().unwrap();
+        // `cancel_principal` ends a revoked principal's sessions before it takes the gate: a
+        // start already read off one of them creates nothing.
+        if !self.sessions.lock().unwrap().contains_key(&me.id) {
+            return Msg::Started { id, status: "error: the session ended".into(), seq: 0 };
+        }
+        if let Some((_, to)) = &gate.held {
+            return Msg::Started { id, status: format!("error: {}", proto::updating_text(to, self.live.lock().unwrap().len())), seq: 0 };
+        }
         // Recorded for a restarted daemon's cleanup, so only names it may use; `run_op` refuses
         // the job when they aren't valid.
         let mut args = args;
@@ -809,12 +985,16 @@ impl Daemon {
             if let Err(e) = this.ops.finish(&task_id, &result, status) {
                 eprintln!("worker daemon: op {task_id}: {e:#}");
             }
-            if let Some(l) = this.live.lock().unwrap().remove(&task_id) {
+            let mut live = this.live.lock().unwrap();
+            if let Some(l) = live.remove(&task_id) {
                 l.notify.send_replace(u64::MAX);
             }
+            this.running.send_replace(live.len());
         });
         live.insert(id.clone(), Live { notify, task: task.abort_handle() });
+        self.running.send_replace(live.len());
         drop(live);
+        drop(gate);
         self.started(&id)
     }
 
@@ -1629,7 +1809,12 @@ impl Daemon {
 
     /// `finish` keeps the first verdict under its lock, so this can't mix with the op's own.
     fn stop(&self, id: &str, status: Status, why: &str) -> Result<()> {
-        let live = self.live.lock().unwrap().remove(id);
+        let live = {
+            let mut live = self.live.lock().unwrap();
+            let l = live.remove(id);
+            self.running.send_replace(live.len());
+            l
+        };
         if let Some(l) = &live {
             l.task.abort(); // drops the executor's future: containers and processes go with it
         }
@@ -3230,5 +3415,105 @@ exit 0
         assert!(seen[5] <= OUT_CAP + 2, "{seen:?}");
         assert_eq!(d.daemon.status_slots.available_permits(), STATUS_AT_ONCE, "a waiting reply holds no worker-wide slot");
         flood.abort();
+    }
+
+    #[tokio::test]
+    async fn cancel_principal_cancels_only_that_principals_running_ops() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let conn = connector_socket_path(tmp.path());
+        // One job id per principal: `fake_job` always says "job-1", and a job id belongs to the
+        // laptop that used it first (`claim_job`), so a shared id would fail the others at once.
+        let long = |job: &str| serde_json::to_value(JobSpec { id: job.into(), ..fake_job(&["x"; 50], 100) }).unwrap();
+        let (mut a, mut b) = (Client::via(&conn, &key(1)).await, Client::via(&conn, &key(2)).await);
+        let mut ssh = Client::hello(&socket_path(tmp.path())).await;
+        for (c, id, job) in [(&mut a, "k1", "job-a"), (&mut b, "k2", "job-b"), (&mut ssh, "s1", "job-s")] {
+            c.send(&start(id, "agent_job", long(job))).await;
+            c.recv().await;
+        }
+        let mut admin = Client::admin(&conn, json!({"cancel_principal": key(1)})).await;
+        assert_eq!(admin.recv().await, Some(Msg::Ok(json!({"cancelled": 1}))));
+        assert_eq!(d.daemon.ops.status("k1").unwrap(), Some(Status::Cancelled));
+        assert_eq!(d.daemon.ops.status("k2").unwrap(), Some(Status::Running));
+        assert_eq!(d.daemon.ops.status("s1").unwrap(), Some(Status::Running));
+        // The revoked principal's session was ended too: a start it still sends creates nothing.
+        // `send` unwraps its write, and the daemon closed this socket: write without unwrapping.
+        a.send_raw(format!("{}\n", proto::encode(&start("k1-late", "agent_job", long("job-a2")))).as_bytes()).await;
+        assert_eq!(a.recv().await, None, "its session is closed");
+        assert!(!tmp.path().join("data/worker/ops/k1-late").exists());
+        admin.send(&Msg::Admin(json!({"cancel_principal": "laptop-a"}))).await;
+        assert!(matches!(admin.recv().await, Some(Msg::Error(e)) if e.contains("key:")), "only key principals are cancelled this way");
+    }
+
+    #[tokio::test]
+    async fn a_drain_refuses_new_starts_with_updating_and_lifts_with_its_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let conn = connector_socket_path(tmp.path());
+        let mut a = Client::via(&conn, &key(1)).await;
+        a.send(&start("run1", "agent_job", serde_json::to_value(fake_job(&["x"; 20], 100)).unwrap())).await;
+        a.recv().await;
+        let mut admin = Client::admin(&conn, json!({"drain": {"to": "0.1.0-alpha.7"}})).await;
+        assert_eq!(admin.recv().await, Some(Msg::Drained(true)), "the needed mode sets its flag at once");
+        assert_eq!(admin.recv().await, Some(Msg::Running(1)));
+        let want = Msg::Started { id: "new1".into(), status: "error: updating: 0.1.0-alpha.7, waiting for 1 job".into(), seq: 0 };
+        a.send(&start("new1", "git", json!({"wt": "/x", "op": "head"}))).await;
+        assert_eq!(a.recv().await, Some(want.clone()));
+        let mut ssh = Client::hello(&socket_path(tmp.path())).await;
+        ssh.send(&start("new1", "git", json!({"wt": "/x", "op": "head"}))).await;
+        assert_eq!(ssh.recv().await, Some(want), "every session kind");
+        assert!(!tmp.path().join("data/worker/ops/new1").exists(), "refused before the op exists: a retry with this id is safe");
+        // The running op: a start of its own id is a dedupe, and it is followed to its end.
+        a.send(&start("run1", "agent_job", Value::Null)).await;
+        assert!(matches!(a.recv().await, Some(Msg::Started { status, .. }) if status == "running"));
+        a.send(&Msg::Follow { id: "run1".into(), from_seq: 0 }).await;
+        assert!(a.follow_to_end("run1").await.1.is_ok());
+        assert_eq!(admin.recv().await, Some(Msg::Running(0)));
+        // The drain lasts as long as the session that set it.
+        drop(admin);
+        let mut n = 0;
+        loop {
+            n += 1;
+            ssh.send(&start(&format!("after{n}"), "git", json!({"wt": "/x", "op": "head"}))).await;
+            match ssh.recv().await {
+                Some(Msg::Started { status, .. }) if status.contains("updating:") && n < 100 => tokio::time::sleep(Duration::from_millis(20)).await,
+                Some(Msg::Started { status, .. }) => { assert!(!status.contains("updating:"), "{status}"); break }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_if_idle_drain_is_granted_the_moment_the_last_op_ends() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let conn = connector_socket_path(tmp.path());
+        let mut a = Client::via(&conn, &key(1)).await;
+        a.send(&start("run1", "agent_job", serde_json::to_value(fake_job(&["x"; 10], 100)).unwrap())).await;
+        a.recv().await;
+        let mut admin = Client::admin(&conn, json!({"drain": {"to": "0.1.0-alpha.7", "if_idle": true}})).await;
+        assert_eq!(admin.recv().await, Some(Msg::Running(1)), "busy: no grant yet");
+        a.send(&start("run2", "git", json!({"wt": "/x", "op": "head"}))).await;
+        assert!(matches!(a.recv().await, Some(Msg::Started { status, .. }) if !status.contains("updating:")), "optional mode: normal until granted");
+        // run2's start and end push counts too, and a watch may coalesce them: read to the grant.
+        let mut seen = vec![];
+        while seen.last() != Some(&Msg::Drained(true)) {
+            seen.push(admin.recv().await.expect("the admin session stays open"));
+        }
+        assert_eq!(&seen[seen.len() - 2..], &[Msg::Running(0), Msg::Drained(true)], "{seen:?}");
+        assert_eq!(d.daemon.ops.status("run1").unwrap(), Some(Status::Done), "granted only once run1 ended");
+        a.send(&start("run3", "git", json!({"wt": "/x", "op": "head"}))).await;
+        assert!(matches!(a.recv().await, Some(Msg::Started { status, .. }) if status.contains("updating: 0.1.0-alpha.7, waiting for 0 jobs")));
+    }
+
+    #[tokio::test]
+    async fn one_drain_at_a_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let conn = connector_socket_path(tmp.path());
+        let mut first = Client::admin(&conn, json!({"drain": {"to": "x"}})).await;
+        assert_eq!(first.recv().await, Some(Msg::Drained(true)));
+        let mut second = Client::admin(&conn, json!({"drain": {"to": "y"}})).await;
+        assert!(matches!(second.recv().await, Some(Msg::Error(e)) if e.contains("another admin session")));
     }
 }
