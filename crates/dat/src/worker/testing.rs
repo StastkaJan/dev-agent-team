@@ -299,6 +299,27 @@ impl Client {
         Self::hello_as(sock, "test").await
     }
 
+    /// connector.sock: `via` (controller "test-laptop"), then `hello` as `client`.
+    pub async fn via_as(sock: &Path, principal: &str, client: &str) -> Client {
+        let mut c = Self::connect(sock).await;
+        c.send(&Msg::Via { principal: principal.into(), controller: "test-laptop".into() }).await;
+        c.send(&Msg::Hello { version: proto::VERSION, client: client.into() }).await;
+        assert!(matches!(c.recv().await, Some(Msg::Ok(_))));
+        c
+    }
+
+    pub async fn via(sock: &Path, principal: &str) -> Client {
+        Self::via_as(sock, principal, "test").await
+    }
+
+    /// connector.sock: an `admin` first line; no reply is read.
+    #[allow(dead_code)] // used by Task 4
+    pub async fn admin(sock: &Path, req: Value) -> Client {
+        let mut c = Self::connect(sock).await;
+        c.send(&Msg::Admin(req)).await;
+        c
+    }
+
     pub async fn send(&mut self, m: &Msg) {
         proto::write_msg(&mut self.w, m).await.unwrap();
     }

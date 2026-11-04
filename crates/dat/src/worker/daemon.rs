@@ -38,12 +38,28 @@ pub fn socket_path(root: &Path) -> PathBuf {
     root.join("data/worker/daemon.sock")
 }
 
+/// The connector's door to this daemon (0600): `via` preambles and `admin` only (relay spec §4.1).
+pub fn connector_socket_path(root: &Path) -> PathBuf {
+    root.join("data/worker/connector.sock")
+}
+
+/// Which socket a session came in on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Door {
+    Daemon,
+    Connector,
+}
+
 /// One laptop connection: who it is and where its messages go.
 #[derive(Clone)]
 pub(crate) struct Session {
     pub id: u64,
-    /// The laptop's id from `hello`: boxes it starts are its own.
+    /// The principal: `key:<id>` for a paired session, `hello.client` for an SSH one. Boxes
+    /// it starts are its own.
     pub client: String,
+    /// True for a `key:` principal (a connector.sock session with a preamble).
+    #[allow(dead_code)] // used by Task 3
+    pub paired: bool,
     pub tx: mpsc::Sender<Msg>,
     /// At most `MAX_FOLLOWS` follows at once on this connection.
     follows: Arc<Semaphore>,
@@ -172,7 +188,7 @@ pub struct Daemon {
 pub struct Handle {
     pub daemon: Arc<Daemon>,
     #[cfg(test)]
-    accept: JoinHandle<()>,
+    accept: Vec<JoinHandle<()>>,
     /// Ops the previous daemon left running, now failed with `WorkerRestarted`.
     pub restarted: Vec<(String, Meta)>,
 }
@@ -182,7 +198,7 @@ impl Handle {
     /// Stops like SIGKILL would: no more connections, sessions dropped, op tasks aborted,
     /// nothing written. A daemon spawned on the same root afterwards fails those ops.
     pub fn kill(self) {
-        self.accept.abort();
+        self.accept.iter().for_each(JoinHandle::abort);
         for (_, tasks) in self.daemon.sessions.lock().unwrap().drain() {
             tasks.iter().for_each(AbortHandle::abort);
         }
@@ -242,6 +258,10 @@ async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, pipe_exe: PathB
     let _ = std::fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock).with_context(|| format!("listen on {}", sock.display()))?;
     std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))?;
+    let csock = connector_socket_path(root);
+    let _ = std::fs::remove_file(&csock);
+    let connector = UnixListener::bind(&csock).with_context(|| format!("listen on {}", csock.display()))?;
+    std::fs::set_permissions(&csock, std::fs::Permissions::from_mode(0o600))?;
     let daemon = Arc::new(Daemon {
         root: root.to_path_buf(), name: name.into(), exec, ops, pipe_exe,
         live: Mutex::new(HashMap::new()), tunnels: Mutex::new(HashMap::new()), pipes: Mutex::new(HashMap::new()),
@@ -252,21 +272,26 @@ async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, pipe_exe: PathB
         blob_slots: Arc::new(Semaphore::new(BLOBS_AT_ONCE)),
         status_slots: Arc::new(Semaphore::new(STATUS_AT_ONCE)), status_pending: AtomicUsize::new(0),
     });
-    let d = daemon.clone();
-    let accept = tokio::spawn(async move {
-        loop {
-            match listener.accept().await {
-                Ok((stream, _)) => d.clone().open_session(stream),
-                Err(e) => {
-                    eprintln!("worker daemon: accept: {e}");
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
+    let accept = vec![
+        tokio::spawn(accept_loop(daemon.clone(), listener, Door::Daemon)),
+        tokio::spawn(accept_loop(daemon.clone(), connector, Door::Connector)),
+    ];
+    #[cfg(not(test))]
+    drop(accept); // the tasks run on, detached
+    Ok(Handle { daemon, #[cfg(test)] accept, restarted })
+}
+
+/// Takes `l`'s connections for as long as the daemon runs, each a session through `door`.
+async fn accept_loop(d: Arc<Daemon>, l: UnixListener, door: Door) {
+    loop {
+        match l.accept().await {
+            Ok((stream, _)) => d.clone().open_session(stream, door),
+            Err(e) => {
+                eprintln!("worker daemon: accept: {e}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }
-    });
-    #[cfg(not(test))]
-    drop(accept); // the task runs on, detached
-    Ok(Handle { daemon, #[cfg(test)] accept, restarted })
+    }
 }
 
 /// `data/worker/daemon.lock`, held: `None` when another daemon of `root` holds it.
@@ -473,6 +498,32 @@ fn too_long() -> Msg {
     Msg::Error(format!("rpc: line longer than {LINE_MAX} bytes; closing the session"))
 }
 
+/// A session's opening line (`what` names it in errors), within `HELLO_TIMEOUT`; `None` at EOF.
+/// An over-long one is answered, and ends the session.
+async fn first_line(r: &mut BufReader<OwnedReadHalf>, w: &mut OwnedWriteHalf, what: &str) -> Result<Option<String>> {
+    let line = tokio::time::timeout(HELLO_TIMEOUT, proto::read_line_capped(r, LINE_MAX))
+        .await
+        .map_err(|_| anyhow!("no {what} within {} s", HELLO_TIMEOUT.as_secs()))?;
+    match line? {
+        Line::Eof => Ok(None),
+        Line::Text(l) => Ok(Some(l)),
+        Line::TooLong => {
+            proto::write_msg(w, &too_long()).await?;
+            let _ = w.shutdown().await;
+            drain(r).await;
+            bail!("{what} longer than {LINE_MAX} bytes");
+        }
+    }
+}
+
+/// Writes the refusal `text`, then closes the session; the peer reads it before the close.
+async fn refuse(r: BufReader<OwnedReadHalf>, mut w: OwnedWriteHalf, text: String) -> Result<()> {
+    proto::write_msg(&mut w, &Msg::Error(text)).await?;
+    let _ = w.shutdown().await;
+    drain(r).await;
+    Ok(())
+}
+
 /// Discards what the peer still sends, briefly: closing a unix socket with unread input
 /// resets the connection, and the peer would lose the error it was just sent.
 async fn drain<R: AsyncRead + Unpin>(r: R) {
@@ -534,11 +585,11 @@ fn check_ref_branches(branches: &BTreeMap<String, String>, wants: &[String]) -> 
 }
 
 impl Daemon {
-    fn open_session(self: Arc<Self>, stream: UnixStream) {
+    fn open_session(self: Arc<Self>, stream: UnixStream, door: Door) {
         let id = self.next_session.fetch_add(1, Ordering::SeqCst);
         let this = self.clone();
         let task = tokio::spawn(async move {
-            if let Err(e) = this.clone().session(id, stream).await {
+            if let Err(e) = this.clone().session(id, stream, door).await {
                 eprintln!("worker daemon: session {id}: {e:#}");
             }
             this.end_session(id);
@@ -555,40 +606,60 @@ impl Daemon {
         self.tunnels.lock().unwrap().retain(|_, t| t.owner != Some(id) && t.op_session != id);
     }
 
-    async fn session(self: Arc<Self>, sid: u64, stream: UnixStream) -> Result<()> {
+    async fn session(self: Arc<Self>, sid: u64, stream: UnixStream, door: Door) -> Result<()> {
         let (r, mut w) = stream.into_split();
         let mut r = BufReader::new(r);
-        let first = tokio::time::timeout(HELLO_TIMEOUT, proto::read_line_capped(&mut r, LINE_MAX))
-            .await
-            .map_err(|_| anyhow!("no hello within {} s", HELLO_TIMEOUT.as_secs()))?;
-        let first = match first? {
-            Line::Eof => return Ok(()),
-            Line::Text(l) => l,
-            Line::TooLong => {
-                proto::write_msg(&mut w, &too_long()).await?;
-                let _ = w.shutdown().await;
-                drain(r).await;
-                bail!("hello longer than {LINE_MAX} bytes");
+        let Some(first) = first_line(&mut r, &mut w, "hello").await? else { return Ok(()) };
+        match (door, proto::decode(&first)?) {
+            (Door::Daemon, Msg::Hello { client, .. }) if proto::is_key_principal(&client) => {
+                refuse(r, w, format!("{} the client `key:…` names a paired laptop; an SSH session can't", proto::FORBIDDEN)).await
             }
-        };
-        match proto::decode(&first)? {
-            Msg::Hello { version, client } => {
-                proto::write_msg(&mut w, &Msg::Ok(json!({"version": proto::VERSION, "worker": self.name}))).await?;
-                if version != proto::VERSION {
-                    return Ok(()); // the laptop reports "update dat on <worker>"
+            (Door::Daemon, Msg::Hello { version, client }) => self.hello(sid, version, client, false, r, w).await,
+            (Door::Daemon, Msg::Pipe { id, git_protocol }) => self.pipe_session(id, git_protocol, r, w),
+            (Door::Daemon, m @ (Msg::Via { .. } | Msg::Admin(_))) => {
+                let what = if matches!(m, Msg::Via { .. }) { "via" } else { "admin" };
+                refuse(r, w, format!("{} {what} is taken only on connector.sock", proto::FORBIDDEN)).await
+            }
+            (Door::Connector, Msg::Via { principal, .. }) if !proto::is_key_principal(&principal) => {
+                refuse(r, w, format!("{} a preamble's principal is `key:` and 64 hex digits", proto::FORBIDDEN)).await
+            }
+            (Door::Connector, Msg::Via { principal, controller }) => {
+                let Some(second) = first_line(&mut r, &mut w, "hello after the preamble").await? else { return Ok(()) };
+                match proto::decode(&second) {
+                    Ok(Msg::Hello { version, client }) => {
+                        // The laptop chose `client` (up to LINE_MAX): log at most 200 chars of it.
+                        let shown: String = client.chars().take(200).collect();
+                        eprintln!("worker daemon: session {sid}: {controller} ({principal}); its hello names {shown:?}");
+                        self.hello(sid, version, principal, true, r, w).await
+                    }
+                    _ => refuse(r, w, "rpc: expected hello after the connector's preamble".into()).await,
                 }
-                self.rpc_loop(sid, client, r, w).await
             }
-            Msg::Pipe { id, git_protocol } => self.pipe_session(id, git_protocol, r, w),
-            other => bail!("expected hello, got {other:?}"),
+            (Door::Connector, Msg::Admin(req)) => self.admin_session(sid, req, r, w).await,
+            (Door::Connector, _) => refuse(r, w, "rpc: connector.sock takes via or admin first: a preamble or an admin request".into()).await,
+            (Door::Daemon, other) => bail!("expected hello, got {other:?}"),
         }
+    }
+
+    /// Answers `hello`; on this protocol version, serves the session as `principal`.
+    async fn hello(self: Arc<Self>, sid: u64, version: u32, principal: String, paired: bool, r: BufReader<OwnedReadHalf>, mut w: OwnedWriteHalf) -> Result<()> {
+        proto::write_msg(&mut w, &Msg::Ok(json!({"version": proto::VERSION, "worker": self.name}))).await?;
+        if version != proto::VERSION {
+            return Ok(()); // the laptop reports "update dat on <worker>"
+        }
+        self.rpc_loop(sid, principal, paired, r, w).await
+    }
+
+    /// An admin session: a stub until Task 4.
+    async fn admin_session(self: Arc<Self>, _sid: u64, _req: Value, r: BufReader<OwnedReadHalf>, w: OwnedWriteHalf) -> Result<()> {
+        refuse(r, w, "admin: not yet".into()).await // Task 4
     }
 
     /// Reads and dispatches; a separate writer task drains the session's queue, so a slow
     /// socket never blocks the reader and the reader never blocks the writer.
     /// Every line is capped at `LINE_MAX`: an over-long one ends this session (after an error
     /// the writer delivers), never the daemon.
-    async fn rpc_loop(self: Arc<Self>, sid: u64, client: String, mut r: BufReader<OwnedReadHalf>, mut w: OwnedWriteHalf) -> Result<()> {
+    async fn rpc_loop(self: Arc<Self>, sid: u64, client: String, paired: bool, mut r: BufReader<OwnedReadHalf>, mut w: OwnedWriteHalf) -> Result<()> {
         let (tx, mut rx) = mpsc::channel::<Msg>(OUT_CAP);
         // `close`: write what is queued already, then shut the socket's write side.
         let (close, mut closing) = watch::channel(false);
@@ -613,7 +684,7 @@ impl Daemon {
             }
         });
         self.sessions.lock().unwrap().entry(sid).or_default().push(writer.abort_handle());
-        let me = Session { id: sid, client, tx, follows: Arc::new(Semaphore::new(MAX_FOLLOWS)), status: Arc::new(Semaphore::new(1)) };
+        let me = Session { id: sid, client, paired, tx, follows: Arc::new(Semaphore::new(MAX_FOLLOWS)), status: Arc::new(Semaphore::new(1)) };
         loop {
             match proto::read_line_capped(&mut r, LINE_MAX).await? {
                 Line::Eof => return Ok(()),
@@ -1546,6 +1617,78 @@ mod tests {
 
     fn start(id: &str, op: &str, args: Value) -> Msg {
         Msg::Start { id: id.into(), op: op.into(), args }
+    }
+
+    fn key(n: u8) -> String {
+        proto::key_principal(&[n; 32])
+    }
+
+    /// The first `Error` line, then the end of the session.
+    async fn refused(c: &mut Client) -> String {
+        let Some(Msg::Error(e)) = c.recv().await else { panic!("expected a refusal") };
+        assert_eq!(c.recv().await, None, "the session is closed after {e}");
+        e
+    }
+
+    #[tokio::test]
+    async fn a_preamble_is_taken_only_first_and_only_on_connector_sock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let (ssh, conn) = (socket_path(tmp.path()), connector_socket_path(tmp.path()));
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&conn).unwrap().permissions().mode() & 0o777, 0o600);
+        let mut c = Client::via(&conn, &key(1)).await;
+        c.send(&Msg::Ping(1)).await;
+        assert_eq!(c.recv().await, Some(Msg::Pong(1)), "via, then hello: a paired session");
+        for first in [Msg::Via { principal: key(1), controller: "x".into() }, Msg::Admin(json!({"cancel_principal": key(1)}))] {
+            let mut s = Client::connect(&ssh).await;
+            s.send(&first).await;
+            assert!(refused(&mut s).await.starts_with("forbidden:"), "{first:?} on daemon.sock");
+        }
+        for second in [Msg::Via { principal: key(2), controller: "y".into() }, Msg::Admin(json!({})),
+                       Msg::Pipe { id: "t".into(), git_protocol: String::new() }] {
+            let mut c = Client::connect(&conn).await;
+            c.send(&Msg::Via { principal: key(1), controller: "x".into() }).await;
+            c.send(&second).await;
+            assert!(refused(&mut c).await.contains("expected hello"), "{second:?} after a preamble");
+        }
+        let mut c = Client::connect(&conn).await;
+        c.send(&Msg::Hello { version: proto::VERSION, client: "t".into() }).await;
+        assert!(refused(&mut c).await.contains("via or admin"), "no bare hello on connector.sock");
+        let mut c = Client::connect(&conn).await;
+        c.send(&Msg::Via { principal: "key:short".into(), controller: "x".into() }).await;
+        assert!(refused(&mut c).await.starts_with("forbidden:"), "a malformed principal");
+    }
+
+    #[tokio::test]
+    async fn an_ssh_hello_cannot_name_a_paired_principal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let mut s = Client::connect(&socket_path(tmp.path())).await;
+        s.send(&Msg::Hello { version: proto::VERSION, client: key(1) }).await;
+        assert!(refused(&mut s).await.starts_with("forbidden:"));
+        // A laptop whose hostname is `key` is an ordinary SSH client.
+        let mut ok = Client::hello_as(&socket_path(tmp.path()), "key:/home/alice/dat").await;
+        ok.send(&Msg::Ping(2)).await;
+        assert_eq!(ok.recv().await, Some(Msg::Pong(2)));
+    }
+
+    #[tokio::test]
+    async fn a_paired_session_is_its_principal_whatever_its_hello_says() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let mut c = Client::via_as(&connector_socket_path(tmp.path()), &key(1), "laptop-a:/home/a/dat").await;
+        c.run("g1", "gate", gate_args(tmp.path(), "K-A", "K-A", "vcs: local")).await.unwrap();
+        assert_eq!(std::fs::read_to_string(tmp.path().join("data/worker/owners/K-A")).unwrap(), key(1));
+    }
+
+    #[tokio::test]
+    async fn a_preamble_without_hello_is_dropped_like_any_silent_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let mut c = Client::connect(&connector_socket_path(tmp.path())).await;
+        c.send(&Msg::Via { principal: key(1), controller: "x".into() }).await;
+        assert_eq!(c.recv().await, None, "closed after HELLO_TIMEOUT (1 s in tests)");
     }
 
     #[tokio::test]
