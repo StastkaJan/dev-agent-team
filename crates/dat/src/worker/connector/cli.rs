@@ -101,18 +101,19 @@ fn write_units(dir: &Path, units: &[(&'static str, String)]) -> Result<Vec<Strin
     Ok(notes)
 }
 
-/// Writes both user units, enables and starts them, and says whether linger is on.
-pub fn systemd(root: &Path, dat: &Path) -> Result<String> {
-    let units = units(root, dat)?;
+/// Writes both user units, enables and starts them, and says whether linger is on. A running
+/// daemon of another protocol is reported first, and nothing is touched.
+pub async fn systemd(root: &Path, dat: &Path) -> Result<String> {
+    let seen = super::probe_daemon(root).await;
     let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME is not set"))?;
-    let mut out = write_units(&Path::new(&home).join(".config/systemd/user"), &units)?;
-    for args in [&["daemon-reload"][..], &["enable", "--now", DAEMON_UNIT, CONNECTOR_UNIT]] {
+    let systemctl = |args: &[&str]| -> Result<()> {
         let st = std::process::Command::new("systemctl").arg("--user").args(args).status().map_err(|e| anyhow!("can't run systemctl: {e}"))?;
         if !st.success() {
             bail!("systemctl --user {} failed ({st})", args.join(" "));
         }
-    }
-    out.push(format!("{DAEMON_UNIT} and {CONNECTOR_UNIT} enabled"));
+        Ok(())
+    };
+    let mut out = systemd_with(root, dat, &seen, Path::new(&home), &systemctl)?;
     match std::env::var("USER").ok().filter(|u| !u.is_empty()) {
         None => out.push("USER is not set: check linger yourself (`loginctl enable-linger <user>`), or the worker goes offline when you log out".into()),
         Some(user) => {
@@ -125,6 +126,23 @@ pub fn systemd(root: &Path, dat: &Path) -> Result<String> {
         }
     }
     Ok(out.join("\n"))
+}
+
+/// `systemd`'s units and `systemctl` runs, with what daemon.sock said (`seen`), `home` and
+/// `systemctl` given: tests run no systemctl and touch no real service.
+fn systemd_with(root: &Path, dat: &Path, seen: &super::DaemonSeen, home: &Path, systemctl: &dyn Fn(&[&str]) -> Result<()>) -> Result<Vec<String>> {
+    // `enable --now` leaves a running daemon as it is: one that can't serve connector.sock
+    // would keep the connector waiting.
+    if let Some(why) = super::incompatible(seen) {
+        bail!("{why}; then run `dat worker connector --systemd` again");
+    }
+    let units = units(root, dat)?;
+    let mut out = write_units(&home.join(".config/systemd/user"), &units)?;
+    for args in [&["daemon-reload"][..], &["enable", "--now", DAEMON_UNIT, CONNECTOR_UNIT]] {
+        systemctl(args)?;
+    }
+    out.push(format!("{DAEMON_UNIT} and {CONNECTOR_UNIT} enabled"));
+    Ok(out)
 }
 
 fn fingerprint_of(d: &store::Device) -> String {
@@ -583,6 +601,26 @@ mod tests {
         std::fs::write(&conn, [0xff, 0xfe]).unwrap();
         assert!(write_units(d.path(), &u).is_err());
         assert_eq!(std::fs::read(&conn).unwrap(), [0xff, 0xfe]);
+    }
+
+    /// `--systemd` beside a running older daemon writes nothing and runs no systemctl: it says
+    /// how to restart the daemon instead (that ends its jobs, so it's the owner's call).
+    #[test]
+    fn systemd_beside_an_older_daemon_says_so_and_touches_nothing() {
+        let (root, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ran = std::cell::RefCell::new(vec![]);
+        let systemctl = |args: &[&str]| -> Result<()> {
+            ran.borrow_mut().push(args.join(" "));
+            Ok(())
+        };
+        let seen = super::super::DaemonSeen::Speaks(2);
+        let e = systemd_with(root.path(), Path::new("/usr/bin/dat"), &seen, home.path(), &systemctl).unwrap_err().to_string();
+        assert!(e.contains("an older dat worker daemon is running for this root") && e.contains("systemctl --user restart dat-worker"), "{e}");
+        assert!(ran.borrow().is_empty() && !home.path().join(".config").exists());
+        let seen = super::super::DaemonSeen::Speaks(crate::worker::proto::VERSION);
+        systemd_with(root.path(), Path::new("/usr/bin/dat"), &seen, home.path(), &systemctl).unwrap();
+        assert_eq!(*ran.borrow(), ["daemon-reload", "enable --now dat-worker.service dat-worker-connector.service"]);
+        assert!(home.path().join(".config/systemd/user/dat-worker-connector.service").exists());
     }
 
     #[test]

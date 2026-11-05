@@ -776,6 +776,57 @@ async fn relay_loop(ctx: Arc<Ctx>, owner: Arc<Owner>) {
     owner.run(incoming, |e| state.on(&ctx.root, &e)).await
 }
 
+/// What the daemon of a root says on daemon.sock.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum DaemonSeen {
+    /// Nothing answers there.
+    Absent,
+    /// It answered `hello` with this protocol version.
+    Speaks(u32),
+    /// Something answered, but with no version (an error, or nothing within 2 s).
+    Unclear,
+}
+
+/// Asks daemon.sock's `hello` which protocol the running daemon speaks.
+pub(crate) async fn probe_daemon(root: &Path) -> DaemonSeen {
+    let Ok(sock) = UnixStream::connect(crate::worker::daemon::socket_path(root)).await else { return DaemonSeen::Absent };
+    let asked = tokio::time::timeout(Duration::from_secs(2), async move {
+        let (r, mut w) = sock.into_split();
+        proto::write_msg(&mut w, &Msg::Hello { version: proto::VERSION, client: "dat-worker-connector".into() }).await.ok()?;
+        let mut r = tokio::io::BufReader::new(r);
+        let proto::Line::Text(l) = proto::read_line_capped(&mut r, JSON_CAP).await.ok()? else { return None };
+        match proto::decode(&l).ok()? {
+            Msg::Ok(v) => v["version"].as_u64().and_then(|v| u32::try_from(v).ok()),
+            _ => None,
+        }
+    })
+    .await;
+    match asked {
+        Ok(Some(v)) => DaemonSeen::Speaks(v),
+        _ => DaemonSeen::Unclear,
+    }
+}
+
+/// How to get a daemon this connector can serve beside: never done for the owner, because a
+/// restart ends the daemon's running jobs.
+const RESTART_DAEMON: &str = "restart it when no job runs: `systemctl --user restart dat-worker` (check `dat worker status` from the laptop first)";
+
+/// Why the running daemon can't take this connector, if it can't.
+pub(crate) fn incompatible(seen: &DaemonSeen) -> Option<String> {
+    match seen {
+        DaemonSeen::Speaks(v) if *v != proto::VERSION => {
+            let age = if *v < proto::VERSION { "an older" } else { "a newer" };
+            Some(format!("{age} dat worker daemon is running for this root (protocol {v}, this connector speaks {}); {RESTART_DAEMON}", proto::VERSION))
+        }
+        _ => None,
+    }
+}
+
+/// While connector.sock isn't there, how often daemon.sock is asked, and how long a daemon of
+/// this protocol may answer there without serving connector.sock (it binds both at start).
+const PROBE_EVERY: Duration = if cfg!(test) { Duration::ZERO } else { Duration::from_secs(5) };
+const NO_CONNECTOR_SOCK: Duration = if cfg!(test) { Duration::from_secs(1) } else { Duration::from_secs(10) };
+
 /// The connector of `root` until it fails or is dropped. Every task it starts (accept loops,
 /// pumps, the room owner) lives in a `JoinSet` it owns, so dropping the future stops them all
 /// and frees the ports and sockets.
@@ -824,14 +875,31 @@ pub(crate) async fn serve_with(root: &Path, listen: Listen, tuning: Tuning, read
     let mut set = tokio::task::JoinSet::new();
     let mut main = HashSet::new();
     main.insert(set.spawn(ctl::accept_loop(ctx.clone(), ctl_listener)).id());
-    // The daemon is dat-worker.service's: wait for it, never start it. The owner's commands
-    // are served meanwhile.
+    // The daemon is dat-worker.service's: wait for it, never start it (nor restart it: that
+    // ends its jobs). The owner's commands are served meanwhile. A daemon that runs but can't
+    // serve this connector is reported, not waited on.
     let sock = connector_socket_path(root);
     let mut said = false;
+    let mut probed: Option<Instant> = None;
+    let mut no_sock_since: Option<Instant> = None;
     while UnixStream::connect(&sock).await.is_err() {
         if !said {
             log("waiting for the daemon (dat-worker.service)");
             said = true;
+        }
+        if probed.is_none_or(|t| t.elapsed() >= PROBE_EVERY) {
+            probed = Some(Instant::now());
+            let seen = probe_daemon(root).await;
+            if let Some(why) = incompatible(&seen) {
+                bail!("{why}");
+            }
+            if seen == DaemonSeen::Speaks(proto::VERSION) {
+                if no_sock_since.get_or_insert_with(Instant::now).elapsed() >= NO_CONNECTOR_SOCK {
+                    bail!("the dat worker daemon running for this root serves no connector.sock; {RESTART_DAEMON}");
+                }
+            } else {
+                no_sock_since = None;
+            }
         }
         let pause = tokio::time::sleep(tuning.daemon_poll);
         tokio::pin!(pause);
@@ -1734,6 +1802,41 @@ mod tests {
         let _new = cli::make_code(w.root.path(), &opts(false), crate::db::now()).unwrap();
         let e = pair(&old, &Keypair::generate(), "laptop").await.unwrap_err();
         assert!(e.downcast_ref::<link::PairRefused>().is_some_and(|r| r.0.contains("newer `dat worker pair`")), "{e:#}");
+    }
+
+    /// A daemon.sock in `root` that answers every hello `{"ok":{"version":<version>}}`, as a
+    /// running older daemon does.
+    fn old_daemon(root: &Path, version: u32) -> tokio::task::JoinHandle<()> {
+        let p = crate::worker::daemon::socket_path(root);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let l = tokio::net::UnixListener::bind(&p).unwrap();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = l.accept().await {
+                let (r, mut w) = s.into_split();
+                let mut r = BufReader::new(r);
+                let _ = proto::read_line_capped(&mut r, LINE_MAX).await;
+                let _ = proto::write_msg(&mut w, &Msg::Ok(json!({"version": version, "worker": "w"}))).await;
+            }
+        })
+    }
+
+    /// A running daemon that doesn't speak this protocol is reported, never waited on silently
+    /// and never restarted for the owner.
+    #[tokio::test]
+    async fn a_running_older_daemon_is_reported_not_waited_on() {
+        let d = tempfile::tempdir().unwrap();
+        cli::relay_init(d.path(), "ws://127.0.0.1:9", false).unwrap();
+        let daemon = old_daemon(d.path(), 2);
+        assert_eq!(probe_daemon(d.path()).await, DaemonSeen::Speaks(2));
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tuning = Tuning { daemon_poll: Duration::from_millis(50), ..Tuning::default() };
+        let e = tokio::time::timeout(Duration::from_secs(10), serve(d.path(), Listen::Bound(vec![l]), tuning)).await.expect("serve ends").unwrap_err();
+        let e = e.to_string();
+        assert!(e.contains("an older dat worker daemon is running for this root") && e.contains("systemctl --user restart dat-worker"), "{e}");
+        daemon.abort();
+        let _ = daemon.await;
+        let none = tempfile::tempdir().unwrap();
+        assert_eq!(probe_daemon(none.path()).await, DaemonSeen::Absent);
     }
 
     /// A controllers.json that can't be read admits nobody, severs the admitted, and the
