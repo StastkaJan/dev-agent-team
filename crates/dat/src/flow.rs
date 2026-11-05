@@ -52,9 +52,13 @@ fn op_worker(ctx: &Ctx) -> Option<&str> {
 
 /// A failed probe of `host`: the run waits for it, except for a worker that speaks another
 /// protocol, which escalates at once with its own reason (spec §3.5).
-fn probe_failed(host: &str, e: anyhow::Error) -> anyhow::Error {
-    if e.is::<crate::worker::VersionMismatch>() {
+pub(crate) fn probe_failed(host: &str, e: anyhow::Error) -> anyhow::Error {
+    if crate::worker::escalates(&e) {
         return e;
+    }
+    // `why` reads after "worker <host> is": the name isn't repeated.
+    if let Some(u) = e.downcast_ref::<crate::worker::WorkerUpdating>() {
+        return crate::host::HostUnavailable { host: host.into(), why: u.why.clone() }.into();
     }
     crate::host::HostUnavailable { host: host.into(), why: format!("unreachable: {e:#}") }.into()
 }
@@ -951,8 +955,11 @@ impl App {
                             "role": role, "credential": cred_id, "error": error, "cost_usd": 0.0, "op": verdict}))
                     })?;
                     // Forget the op only on a verdict about it: a lost worker may still run it,
-                    // and the next attempt follows it then.
-                    if crate::worker::settled_err(&e) {
+                    // and the next attempt follows it then. A start refused while the worker
+                    // updates is forgotten too (spec §6.5): no op was created, so the fresh start
+                    // after the update runs the stage from the top. A refusal of another op (a
+                    // blob_get on the way) keeps it: the agent op exists and is followed again.
+                    if crate::worker::forgets(op.as_deref(), &e) {
                         self.forget_op(key, ctx, &*exec, op.as_deref())?;
                     }
                     // The worker's daemon restarted under the job: redo it from the checkpoint (spec §4.3).
@@ -1546,7 +1553,8 @@ impl App {
                 Ok(wt) => wt,
                 Err(e) => {
                     // A definite answer: no worktree was made. A lost worker keeps the intent.
-                    if crate::worker::settled_err(&e) {
+                    // A refused op here is the prepare itself (its one op; a path is no blob).
+                    if crate::worker::settled_err(&e) || crate::worker::refused_op(&e).is_some() {
                         ctx.worktree_intent = None;
                         self.save_ctx(key, ctx)?;
                     }
@@ -2116,7 +2124,8 @@ impl App {
             Ok(wt) => wt,
             Err(e) => {
                 // A definite answer: no checkout was made. A lost worker keeps the intent.
-                if crate::worker::settled_err(&e) {
+                // A refused op here is the prepare itself (its one op; a path is no blob).
+                if crate::worker::settled_err(&e) || crate::worker::refused_op(&e).is_some() {
                     ctx.worktree_intent = None;
                     self.save_ctx(key, ctx)?;
                 }

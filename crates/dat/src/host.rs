@@ -109,6 +109,10 @@ pub fn wait_cause(e: &anyhow::Error) -> Option<(String, String)> {
     if let Some(u) = e.downcast_ref::<HostUnavailable>() {
         return Some((u.host.clone(), u.why.clone()));
     }
+    // A worker draining for an update (spec §6.5): the run waits with its text.
+    if let Some(u) = e.downcast_ref::<crate::worker::WorkerUpdating>() {
+        return Some((u.worker.clone(), u.to_string()));
+    }
     e.downcast_ref::<crate::worker::WorkerLost>().map(|l| (l.worker.clone(), l.to_string()))
 }
 
@@ -158,6 +162,22 @@ mod tests {
     use super::*;
     use crate::flow::Ctx;
     use serde_json::json;
+
+    #[test]
+    fn updating_waits_and_the_escalations_do_not() {
+        let up: anyhow::Error = crate::worker::WorkerUpdating { worker: "w".into(), why: "updating dat to X, waiting for 1 job".into(), op: Some("o".into()) }.into();
+        assert_eq!(wait_cause(&up), Some(("w".into(), "w is updating dat to X, waiting for 1 job".into())));
+        for e in [anyhow::Error::from(crate::worker::Unpaired { worker: "w".into() }), crate::worker::KeyMismatch { worker: "w".into() }.into(),
+                  crate::worker::Forbidden { worker: "w".into(), detail: "x".into() }.into()] {
+            assert!(wait_cause(&e).is_none(), "{e}");
+            assert!(crate::flow::probe_failed("w", e).downcast_ref::<HostUnavailable>().is_none(), "a probe passes escalations through");
+        }
+        let off = crate::flow::probe_failed("w", crate::worker::WorkerOffline { worker: "w".into(), why: "relay unreachable".into() }.into());
+        assert!(off.downcast_ref::<HostUnavailable>().is_some_and(|u| u.why.contains("offline")));
+        let upd = crate::flow::probe_failed("w", crate::worker::WorkerUpdating { worker: "w".into(), why: "updating dat to X".into(), op: None }.into());
+        assert_eq!(upd.downcast_ref::<HostUnavailable>().map(|u| u.why.as_str()), Some("updating dat to X"), "`why` reads after \"worker w is\"");
+        assert_eq!(upd.to_string(), "worker w is updating dat to X");
+    }
 
     #[test]
     fn set_host_is_the_only_way_to_the_worker_field() {
