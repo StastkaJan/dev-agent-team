@@ -61,24 +61,42 @@ pub fn units(root: &Path, dat: &Path) -> Result<Vec<(&'static str, String)>> {
     ])
 }
 
-/// Writes the units into `dir`: the daemon's only when missing or identical (a differing one is
-/// kept, with a note), the connector's when missing or identical (else an error).
+/// The `--root` an ExecStart line names.
+fn exec_root(unit: &str) -> Option<&str> {
+    let line = unit.lines().find_map(|l| l.strip_prefix("ExecStart="))?;
+    let mut it = line.split_whitespace();
+    it.find(|t| *t == "--root")?;
+    it.next()
+}
+
+/// Writes the units into `dir`, after checking every one. An existing dat-worker.service for the
+/// same root is kept; for another root, and any differing or unreadable unit, it is an error
+/// (spec §4.1: one worker root per Unix user).
 fn write_units(dir: &Path, units: &[(&'static str, String)]) -> Result<Vec<String>> {
-    std::fs::create_dir_all(dir)?;
     let mut notes = Vec::new();
+    let mut todo = Vec::new();
     for (name, text) in units {
         let file = dir.join(name);
-        let differs = std::fs::read_to_string(&file).is_ok_and(|old| old != *text);
-        if differs && *name == DAEMON_UNIT {
-            notes.push("your dat-worker.service differs; it is kept (R2's `dat worker setup --local` replaces it)".to_string());
-            continue;
+        match std::fs::read_to_string(&file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => todo.push((name, text)),
+            Err(e) => bail!("can't read {}: {e}; remove it or fix it by hand", file.display()),
+            Ok(old) if old == *text => {}
+            Ok(old) if *name == DAEMON_UNIT => {
+                let (theirs, ours) = (exec_root(&old), exec_root(text));
+                if theirs.is_none() || theirs != ours {
+                    bail!("{} runs the daemon for {}, not {}; a Unix user has one worker root, so remove it or edit it by hand",
+                        file.display(), theirs.unwrap_or("an unknown root"), ours.unwrap_or("?"));
+                }
+                notes.push(format!("your {DAEMON_UNIT} differs but names the same root; it is kept"));
+            }
+            Ok(_) => bail!("{} exists and differs; remove it or edit it by hand", file.display()),
         }
-        if differs {
-            bail!("{} exists and differs; remove it or edit it by hand", file.display());
-        }
+    }
+    std::fs::create_dir_all(dir)?;
+    for (name, text) in todo {
         let tmp = dir.join(format!(".{name}.tmp"));
         std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, &file)?;
+        std::fs::rename(&tmp, dir.join(name))?;
     }
     Ok(notes)
 }
@@ -95,12 +113,16 @@ pub fn systemd(root: &Path, dat: &Path) -> Result<String> {
         }
     }
     out.push(format!("{DAEMON_UNIT} and {CONNECTOR_UNIT} enabled"));
-    let user = std::env::var("USER").unwrap_or_default();
-    let linger = std::process::Command::new("loginctl").args(["show-user", &user, "--property=Linger", "--value"]).output();
-    if linger.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "yes") {
-        out.push("linger is on".into());
-    } else {
-        out.push("without linger the worker goes offline when you log out: `loginctl enable-linger $USER`".into());
+    match std::env::var("USER").ok().filter(|u| !u.is_empty()) {
+        None => out.push("USER is not set: check linger yourself (`loginctl enable-linger <user>`), or the worker goes offline when you log out".into()),
+        Some(user) => {
+            let linger = std::process::Command::new("loginctl").args(["show-user", &user, "--property=Linger", "--value"]).output();
+            if linger.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "yes") {
+                out.push("linger is on".into());
+            } else {
+                out.push("without linger the worker goes offline when you log out: `loginctl enable-linger $USER`".into());
+            }
+        }
     }
     Ok(out.join("\n"))
 }
@@ -523,16 +545,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn write_units_keeps_a_differing_daemon_unit_and_refuses_a_differing_connector_unit() {
-        let d = tempfile::tempdir().unwrap();
+    fn write_units_checks_everything_before_writing() {
+        let (d, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let u = units(d.path(), Path::new("/usr/bin/dat")).unwrap();
         assert!(write_units(d.path(), &u).unwrap().is_empty());
         assert!(write_units(d.path(), &u).unwrap().is_empty());
-        std::fs::write(d.path().join("dat-worker.service"), "mine").unwrap();
+        let (daemon, conn) = (d.path().join("dat-worker.service"), d.path().join("dat-worker-connector.service"));
+        // same root, edited: kept, with a note
+        std::fs::write(&daemon, format!("{}# mine\n", u[0].1)).unwrap();
         assert_eq!(write_units(d.path(), &u).unwrap().len(), 1);
-        assert_eq!(std::fs::read_to_string(d.path().join("dat-worker.service")).unwrap(), "mine");
-        std::fs::write(d.path().join("dat-worker-connector.service"), "mine").unwrap();
+        assert!(std::fs::read_to_string(&daemon).unwrap().ends_with("# mine\n"));
+        // another root: refused, naming that root
+        let u2 = units(other.path(), Path::new("/usr/bin/dat")).unwrap();
+        let e = write_units(d.path(), &u2).unwrap_err().to_string();
+        assert!(e.contains(d.path().to_str().unwrap()) && e.contains("one worker root"), "{e}");
+        // a refused connector unit leaves nothing half-written
+        let fresh = tempfile::tempdir().unwrap();
+        std::fs::write(fresh.path().join("dat-worker-connector.service"), "mine").unwrap();
+        assert!(write_units(fresh.path(), &u).is_err());
+        assert!(!fresh.path().join("dat-worker.service").exists());
+        // an unreadable (not UTF-8) unit is a conflict, left as it is
+        std::fs::write(&conn, [0xff, 0xfe]).unwrap();
         assert!(write_units(d.path(), &u).is_err());
+        assert_eq!(std::fs::read(&conn).unwrap(), [0xff, 0xfe]);
     }
 
     #[test]
