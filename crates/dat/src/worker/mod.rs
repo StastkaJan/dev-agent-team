@@ -2,6 +2,7 @@
 //! laptop's `dat serve` and `dat worker daemon` on another machine.
 
 pub mod ops;
+pub mod paired;
 pub mod blobs;
 pub mod cli;
 pub mod connector;
@@ -234,7 +235,6 @@ pub fn forgets(op: Option<&str>, e: &anyhow::Error) -> bool {
 
 /// The laptop's text for a connector `refuse` (spec §8's rows): `WorkerUpdating` for
 /// `updating`, `WorkerRefused` for every other kind.
-#[allow(dead_code)] // used by Task 3 (the connector hello)
 pub fn refusal(worker: &str, r: &link::Refuse) -> anyhow::Error {
     let s = |k: &str| r.extra.get(k).and_then(|v| v.as_str()).map(String::from);
     let on = |k: &str| r.extra.get(k).and_then(|v| v.as_bool()).unwrap_or(false);

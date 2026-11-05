@@ -1947,7 +1947,7 @@ impl App {
         if let Some(r) = remotes.get(name) {
             return Ok(r.clone());
         }
-        let r = Arc::new(RemoteExecutor::new(name, &self.root, Transport::Command(w.transport_argv()), w.jobs)?);
+        let r = Arc::new(RemoteExecutor::new(name, &self.root, Transport::of(w), w.jobs)?);
         remotes.insert(name.into(), r.clone());
         Ok(r)
     }

@@ -388,7 +388,6 @@ impl Paired {
         base64::engine::general_purpose::STANDARD.decode(&self.key).ok()?.try_into().ok()
     }
 
-    #[allow(dead_code)] // used by Task 3
     pub fn endpoints(&self) -> dat_remote::endpoint::Endpoints {
         dat_remote::endpoint::Endpoints::new(self.direct.as_deref().unwrap_or(""), self.relay.as_deref(), self.room.as_deref())
     }

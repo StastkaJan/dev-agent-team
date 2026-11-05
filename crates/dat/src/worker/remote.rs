@@ -61,9 +61,27 @@ pub enum Transport {
     /// A process speaking the RPC on its stdio: `ssh … dat worker rpc --root …`, or
     /// `dat worker rpc --root <dir>` itself for loopback.
     Command(Vec<String>),
+    /// In-process Noise to a paired worker's connector: direct first, then its relay (relay spec §4.2).
+    Paired(PairedTarget),
     /// The daemon socket directly (in-process tests).
     #[cfg(test)]
     Unix(PathBuf),
+}
+
+/// A paired worker as its profile entry pins it.
+#[derive(Debug, Clone)]
+pub struct PairedTarget {
+    pub entry: crate::profile::Paired,
+}
+
+impl Transport {
+    /// The transport for profile entry `w`.
+    pub fn of(w: &crate::profile::Worker) -> Transport {
+        match &w.paired {
+            Some(p) => Transport::Paired(PairedTarget { entry: p.clone() }),
+            None => Transport::Command(w.transport_argv()),
+        }
+    }
 }
 
 /// Reconnect backoff (`base`, doubling up to `max`) and how long a worker may stay unreachable.
@@ -128,6 +146,9 @@ pub struct Conn {
     follows: Semaphore,
     dead: AtomicBool,
     heard_ms: AtomicU64,
+    /// A paired transport's clock: the ms (unix) of the last message that decrypted, which
+    /// also counts the connector's pings and bytes of a line still arriving (spec §6.2).
+    alive: Option<Arc<AtomicU64>>,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     child: Mutex<Option<tokio::process::Child>>,
     /// The transport's pid file and the pid in it.
@@ -135,12 +156,12 @@ pub struct Conn {
 }
 
 impl Conn {
-    fn spawn(r: BufReader<BoxRead>, w: BoxWrite, child: Option<tokio::process::Child>, pid_file: Option<(PathBuf, String)>) -> Arc<Conn> {
+    fn spawn(r: BufReader<BoxRead>, w: BoxWrite, child: Option<tokio::process::Child>, pid_file: Option<(PathBuf, String)>, alive: Option<Arc<AtomicU64>>) -> Arc<Conn> {
         let (tx, rx) = mpsc::channel(super::daemon::OUT_CAP);
         let conn = Arc::new(Conn {
             tx, subs: Mutex::new(HashMap::new()), starts: Mutex::new(HashMap::new()), asks: Mutex::new(HashMap::new()), tunnels: Mutex::new(HashMap::new()),
             fwds: Mutex::new(HashMap::new()), follows: Semaphore::new(FOLLOWS),
-            dead: AtomicBool::new(false), heard_ms: AtomicU64::new(now_ms()), tasks: Mutex::new(vec![]), child: Mutex::new(child),
+            dead: AtomicBool::new(false), heard_ms: AtomicU64::new(now_ms()), alive, tasks: Mutex::new(vec![]), child: Mutex::new(child),
             pid_file,
         });
         let (c1, c2, c3) = (conn.clone(), conn.clone(), conn.clone());
@@ -156,7 +177,7 @@ impl Conn {
         let watchdog = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(PING_EVERY).await;
-                let silent = now_ms().saturating_sub(c3.heard_ms.load(Ordering::SeqCst));
+                let silent = now_ms().saturating_sub(c3.last_heard());
                 if silent > SILENCE_LIMIT.as_millis() as u64 {
                     eprintln!("worker connection: silent for {:.1} s, reconnecting", silent as f32 / 1000.0);
                     c3.kill();
@@ -166,6 +187,12 @@ impl Conn {
         });
         conn.tasks.lock().unwrap().extend([reader.abort_handle(), writer.abort_handle(), watchdog.abort_handle()]);
         conn
+    }
+
+    /// When the worker was last heard from: a whole line, or (paired) any message that decrypted.
+    fn last_heard(&self) -> u64 {
+        let line = self.heard_ms.load(Ordering::SeqCst);
+        self.alive.as_ref().map_or(line, |a| line.max(a.load(Ordering::SeqCst)))
     }
 
     /// Every line is capped at `LINE_MAX`: an over-long one ends this connection (only).
@@ -516,8 +543,9 @@ impl RemoteExecutor {
     }
 
     async fn open(&self) -> Result<Arc<Conn>> {
-        type Opened = (BoxRead, BoxWrite, Option<tokio::process::Child>, Option<(PathBuf, String)>);
-        let (r, mut w, child, pid_file): Opened = match &self.transport {
+        type Opened = (BoxRead, BoxWrite, Option<tokio::process::Child>, Option<(PathBuf, String)>, Option<Arc<AtomicU64>>);
+        let mut via = None;
+        let (r, mut w, child, pid_file, alive): Opened = match &self.transport {
             Transport::Command(argv) => {
                 let (prog, rest) = argv.split_first().context("empty worker command")?;
                 let mut child = tokio::process::Command::new(prog).args(rest)
@@ -529,12 +557,17 @@ impl RemoteExecutor {
                 std::fs::write(dir.join("rpc.pid"), &pid)?;
                 let r = child.stdout.take().context("transport stdout")?;
                 let w = child.stdin.take().context("transport stdin")?;
-                (Box::new(r), Box::new(w), Some(child), Some((dir.join("rpc.pid"), pid)))
+                (Box::new(r), Box::new(w), Some(child), Some((dir.join("rpc.pid"), pid)), None)
+            }
+            Transport::Paired(t) => {
+                let o = super::paired::open(&self.root, &self.name, &t.entry).await?;
+                via = Some(o.via);
+                (o.r, o.w, None, None, Some(o.heard))
             }
             #[cfg(test)]
             Transport::Unix(p) => {
                 let (r, w) = tokio::net::UnixStream::connect(p).await.with_context(|| p.display().to_string())?.into_split();
-                (Box::new(r), Box::new(w), None, None)
+                (Box::new(r), Box::new(w), None, None, None)
             }
         };
         let mut r = BufReader::new(r);
@@ -553,7 +586,23 @@ impl RemoteExecutor {
             }
             return Err(e);
         }
-        Ok(Conn::spawn(r, w, child, pid_file))
+        if let Some(via) = via {
+            self.record_link(via);
+        }
+        Ok(Conn::spawn(r, w, child, pid_file, alive))
+    }
+
+    /// `data/workers/<name>/link.json` `{via, at}` (`at` in unix s): how the runs' connection
+    /// reaches the worker. Only this executor's connections write it, never a status probe's.
+    fn record_link(&self, via: dat_remote::endpoint::Via) {
+        let dir = self.root.join("data/workers").join(&self.name);
+        let body = json!({ "via": via.as_str(), "at": crate::db::now() }).to_string();
+        let tmp = dir.join(format!("link.json.{}.tmp", std::process::id()));
+        let r = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&tmp, body)).and_then(|_| std::fs::rename(&tmp, dir.join("link.json")));
+        if let Err(e) = r {
+            let _ = std::fs::remove_file(&tmp);
+            eprintln!("worker {}: couldn't write link.json: {e}", self.name);
+        }
     }
 
     /// One handshake within `limit`, outside `conn`'s reconnect loop (run host spec §3.5). A
@@ -623,7 +672,7 @@ impl RemoteExecutor {
                     stale::save(&self.root, &self.name, &all);
                 }
                 let st = stale::only(&all, needed);
-                (!st.is_empty()).then(|| stale::why(&self.name, &st))
+                (!st.is_empty()).then(|| stale::why_for(&self.name, &st, matches!(self.transport, Transport::Paired(_))))
             }
             Verdict::Unknown(cause) => Some(stale::unknown_why(&self.name, &cause)),
         })
