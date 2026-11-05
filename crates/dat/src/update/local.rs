@@ -784,6 +784,8 @@ mod tests {
     fn end(d: &Daemon) {
         if let Some((h, lock)) = d.lock().unwrap().take() {
             h.kill();
+            // Unlock explicitly: a child another test thread forked holds a copy of the fd until its exec.
+            let _ = lock.unlock();
             drop(lock);
         }
     }
@@ -955,7 +957,16 @@ mod tests {
 
         /// An in-process v3 daemon holding daemon.lock; stopping `dat-worker.service` ends it.
         async fn up(&self) {
-            let lock = lock_root(&self.root).unwrap().expect("the lock is free");
+            // A fork in another test thread can hold a copy of the previous daemon's lock fd until its exec.
+            let mut lock = lock_root(&self.root).unwrap();
+            for _ in 0..200 {
+                if lock.is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                lock = lock_root(&self.root).unwrap();
+            }
+            let lock = lock.expect("the lock is free");
             let h = spawn(&self.root, "test-worker", Arc::new(FakeExecutor), PathBuf::from("/nonexistent/dat")).await.unwrap();
             *self.daemon.lock().unwrap() = Some((h, lock));
             let d = self.daemon.clone();

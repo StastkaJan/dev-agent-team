@@ -27,6 +27,9 @@ pub enum Begun {
     Same(Attempt),
     /// An owner's `--to <current>` cancelled the open attempt (decision 24); none started.
     Cancelled(Attempt),
+    /// Automatic updates are off: the controller's open attempt was abandoned (the caller drops its staging tags
+    /// and reports "automatic updates are off").
+    Abandoned(Attempt),
 }
 
 fn applying(a: &Attempt) -> bool {
@@ -34,7 +37,7 @@ fn applying(a: &Attempt) -> bool {
 }
 
 /// Spec §9.4 "Superseding" and §9.2 "Never automatically", under state.lock. `Err` is the refusal text for the
-/// requester; on `Err` nothing in `s` changed. `id` makes the new attempt's id (decision 5).
+/// requester; on `Err` nothing in `s` changed (an auto-off request that abandons an attempt is `Abandoned`). `id` makes the new attempt's id (decision 5).
 #[allow(dead_code)] // used by Task 3
 pub fn begin(s: &mut State, l: &Layout, settings: &UpdateSettings, req: &Request, now: i64, id: impl FnOnce() -> String) -> Result<Begun, String> {
     let to = req.to.as_str();
@@ -46,8 +49,10 @@ pub fn begin(s: &mut State, l: &Layout, settings: &UpdateSettings, req: &Request
     }
     if req.by == By::Controller && !settings.auto {
         // Spec §9.4: turning `update.auto` off abandons a controller-started attempt (an owner's stays).
-        let _ = s.attempt.take_if(|a| a.by == By::Controller);
-        return Err("automatic updates are off".into());
+        return match s.attempt.take_if(|a| a.by == By::Controller) {
+            Some(a) => Ok(Begun::Abandoned(a)),
+            None => Err("automatic updates are off".into()),
+        };
     }
     let current = s.current.as_deref().and_then(|c| Release::parse(c).ok());
     let previous = s.previous.as_deref().and_then(|c| Release::parse(c).ok());
@@ -320,12 +325,16 @@ mod tests {
         let off = UpdateSettings { auto: false, ..auto_on() };
         let hello = req("0.2.0", By::Controller, Mode::Needed);
         go(&mut s, &l, &Request { mode: Mode::Optional, ..hello.clone() }, 1, "1-0000000a").unwrap();
-        assert_eq!(begin(&mut s, &l, &off, &hello, 2, || "2-0000000b".into()).unwrap_err(), "automatic updates are off");
+        let Ok(Begun::Abandoned(gone)) = begin(&mut s, &l, &off, &hello, 2, || "2-0000000b".into()) else { panic!() };
+        assert_eq!(gone.id, "1-0000000a");
         assert!(s.attempt.is_none());
+        // Nothing open: a plain refusal.
+        assert_eq!(begin(&mut s, &l, &off, &hello, 2, || "2-0000000b".into()).unwrap_err(), "automatic updates are off");
         // An owner's attempt stays, and the owner is not bound by auto.
         go(&mut s, &l, &req("0.2.0", By::Owner, Mode::Optional), 3, "3-0000000c").unwrap();
+        let before = s.clone();
         assert_eq!(begin(&mut s, &l, &off, &hello, 4, || "4-0000000d".into()).unwrap_err(), "automatic updates are off");
-        assert_eq!(s.attempt.as_ref().unwrap().id, "3-0000000c");
+        assert_eq!(s, before, "an owner's attempt stays and Err changes nothing");
         assert!(matches!(begin(&mut s, &l, &off, &req("0.2.1", By::Owner, Mode::Optional), 5, || "5-0000000e".into()), Ok(Begun::Started { .. })));
     }
 
