@@ -1,4 +1,5 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import { Code } from "./Code";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { checkWorker, type WorkerRow } from "./workers";
 
@@ -209,7 +210,7 @@ export default function Workers({ active }: { active: boolean }) {
       <p>It copies this laptop’s dat to <code>~/.local/bin/dat</code> (same architecture only), starts the worker’s daemon, checks Docker, Sysbox, git and the mount and prints a fix for anything missing, and builds dat’s images there. It never runs sudo: it prints the commands that need it. Running it again is safe.</p>
       <h4>If dat isn’t found after the copy</h4>
       <p>The PC’s <code>~/.local/bin</code> isn’t on PATH for ssh commands (common on Debian and Ubuntu). Add <code>export PATH="$HOME/.local/bin:$PATH"</code> to the PC’s <code>~/.bashrc</code>, or use <strong>Open config file</strong> and give the worker a <code>command:</code> with dat’s full path:</p>
-      <pre>command: [ssh, you@&lt;pc-ip&gt;, /home/you/.local/bin/dat, --root, /home/you/dat-worker, worker, rpc]</pre>
+      <pre><Code lang="yaml" text="command: [ssh, you@<pc-ip>, /home/you/.local/bin/dat, --root, /home/you/dat-worker, worker, rpc]" /></pre>
       <h4>Drain</h4>
       <p>A drained worker takes no new runs; the runs already there finish. Undrain takes new runs again.</p>
       <p className="muted small">More in docs/MANUAL.md, chapter 8 (LAN workers).</p>

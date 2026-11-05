@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { parseDiff, type DiffFile, type DiffLine } from "./diff";
 import { Link, useNarrow } from "./util";
@@ -58,9 +58,23 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
       .catch((e) => setError(String(e)));
   useEffect(() => { load(); }, [issueKey]);
 
+  const files = useMemo(() => parseDiff(review?.diff ?? ""), [review?.diff]);
+  const [highlighted, setHighlighted] = useState<{ files: DiffFile[]; html: string[][][] } | null>(null);
+  useEffect(() => {
+    if (!files.length) return;
+    const worker = new Worker(new URL("./review-highlight.worker.ts", import.meta.url), { type: "module" });
+    let active = true;
+    worker.onmessage = ({ data }: MessageEvent<string[][][]>) => {
+      if (active) setHighlighted({ files, html: data });
+      worker.terminate();
+    };
+    worker.onerror = () => worker.terminate();
+    worker.postMessage(files);
+    return () => { active = false; worker.terminate(); };
+  }, [files]);
+
   if (error) return <p className="muted">{error}</p>;
   if (!review) return <p className="muted">Loading diff…</p>;
-  const files = parseDiff(review.diff);
   // Diff order: file order, file-level comments first, then by line.
   const ordered = files.flatMap((f) =>
     comments.filter((c) => c.file === f.path).sort((a, b) => (a.line ?? -1) - (b.line ?? -1)));
@@ -167,10 +181,11 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
 
       {review.pr_review && <OutsideDiff drafts={review.drafts} />}
       {files.length === 0 && <p className="muted">No changes on the branch yet.</p>}
-      {files.map((f) => (
+      {files.map((f, fi) => (
         <FileDiff
           key={f.path}
           file={f}
+          highlighted={highlighted?.files === files ? highlighted.html[fi] : undefined}
           comments={comments.filter((c) => c.file === f.path)}
           focus={focus?.file === f.path ? focus : null}
           draft={!narrow && draft?.file === f.path ? draft : null}
@@ -268,6 +283,7 @@ function OutsideDiff({ drafts }: { drafts: any[] }) {
 
 function FileDiff(props: {
   file: DiffFile;
+  highlighted?: string[][];
   comments: Comment[];
   focus: Comment | null;
   draft: Comment | null;
@@ -279,8 +295,12 @@ function FileDiff(props: {
   onEdit: (c: Comment) => void;
   narrow?: boolean;
 }) {
-  const { file, comments, draft, focus, narrow } = props;
+  const { file, highlighted, comments, draft, focus, narrow } = props;
   const [open, setOpen] = useState(true);
+  // Reuse the code elements so typing a comment does not replace every row's syntax spans.
+  const code = useMemo(() => file.hunks.map((h, hi) => h.lines.map((l, li) => highlighted
+    ? <code dangerouslySetInnerHTML={{ __html: highlighted[hi][li] || " " }} />
+    : <code>{l.text || " "}</code>)), [file, highlighted]);
   const ref = useRef<HTMLElement>(null);
   useEffect(() => { if (focus) setOpen(true); }, [focus]);
   useEffect(() => {
@@ -325,7 +345,7 @@ function FileDiff(props: {
                     <span className="ln">{l.new ?? ""}</span>
                   </>}
                   <span className="sign">{l.kind === "add" ? "+" : l.kind === "del" ? "−" : " "}</span>
-                  <code>{l.text || " "}</code>
+                  {code[hi][li]}
                 </div>
                 {narrow && here.length > 0 && <Marker comments={here} focus={focus} onClick={() => props.onLine(n)} />}
                 {!narrow && here.map((c, ci) => (

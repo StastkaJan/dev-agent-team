@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { Code } from "./Code";
 import { invoke } from "@tauri-apps/api/core";
 import { ModelUsage, QuotaUsed, num } from "./util";
 
@@ -90,9 +91,9 @@ export default function JobView({ id, onClose }: { id: string; onClose: () => vo
               <div ref={bottom} />
             </>
           )}
-          {tab === "input" && <pre className="json">{JSON.stringify(job?.input, null, 2)}</pre>}
+          {tab === "input" && <pre className="json"><Code text={JSON.stringify(job?.input, null, 2) ?? ""} lang="json" /></pre>}
           {tab === "output" && (
-            f?.output ? <pre className="json">{JSON.stringify(f.output, null, 2)}</pre> : <p className="muted">Not finished yet.</p>
+            f?.output ? <pre className="json"><Code text={JSON.stringify(f.output, null, 2)} lang="json" /></pre> : <p className="muted">Not finished yet.</p>
           )}
         </div>
       </div>
@@ -108,7 +109,7 @@ function EntryRow({ e }: { e: Entry }) {
       <div className="entry-title" onClick={() => collapsible && setOpen(!open)}>
         {collapsible && <span className="caret">{open ? "▾" : "▸"}</span>} {e.title}
       </div>
-      {open && e.body && <pre>{e.body}</pre>}
+      {open && e.body && <pre><Code text={e.body} lang={e.kind === "tool" ? "json" : ""} /></pre>}
     </div>
   );
 }

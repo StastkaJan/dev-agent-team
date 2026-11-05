@@ -2,6 +2,7 @@ import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { blocks, inline } from "./markdown";
+import { Code } from "./Code";
 import { StartButton } from "./Packages";
 import { LoginUrl, mcpLogin } from "./util";
 
@@ -516,7 +517,7 @@ function Markdown({ text, done = true }: { text: string; done?: boolean }) {
 function Inl({ text }: { text: string }) {
   return <>{inline(text).map((x, i) => {
     switch (x.t) {
-      case "code": return <code key={i}>{x.text}</code>;
+      case "code": return <Code key={i} text={x.text} />;
       case "b": return <strong key={i}>{x.text}</strong>;
       case "i": return <em key={i}>{x.text}</em>;
       case "a": return <a key={i} href={x.href} onClick={(e) => { e.preventDefault(); openUrl(x.href); }}>{x.text}</a>;
@@ -551,7 +552,7 @@ function CodeBlock({ lang, text, done = true }: { lang: string; text: string; do
           {copied ? "Copied" : "Copy"}
         </button>
       </div>
-      <pre><code>{text}</code></pre>
+      <pre><Code text={text} lang={lang} /></pre>
       {p && result && result !== p.done && <p className="error small">{result}</p>}
     </div>
   );
