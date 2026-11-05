@@ -649,6 +649,30 @@ impl Drop for PairedWorker {
     }
 }
 
+/// The owner's `dat worker pair` without a terminal: a `pair_wait` session and a fresh code;
+/// the task answers each attempt with the next of `answers` (then no) and ends at the commit,
+/// or after 30 s without a message.
+pub(crate) async fn owner_confirms(root: &Path, replace: bool, answers: Vec<bool>)
+    -> (crate::worker::paircode::WorkerCode, tokio::task::JoinHandle<Vec<crate::worker::connector::ctl::CtlMsg>>) {
+    use crate::worker::connector::{cli, ctl::{self, CtlMsg}};
+    let mut s = tokio::time::timeout(Duration::from_secs(5), ctl::PairSession::open(root, replace)).await.unwrap().unwrap();
+    let opts = cli::PairOpts { replace, endpoints_only: false, direct: None, json: true };
+    let code = cli::make_code(root, &opts, crate::db::now()).unwrap();
+    let h = tokio::spawn(async move {
+        let (mut seen, mut answers) = (vec![], answers.into_iter());
+        while let Ok(Ok(Some(m))) = tokio::time::timeout(Duration::from_secs(30), s.next()).await {
+            seen.push(m.clone());
+            match m {
+                CtlMsg::PairPending { attempt, .. } => s.confirm(attempt, answers.next().unwrap_or(false)).await.unwrap(),
+                CtlMsg::Paired { .. } => break,
+                _ => {}
+            }
+        }
+        seen
+    });
+    (code, h)
+}
+
 /// A dat-relay on `l`, open to any room.
 fn run_relay(l: tokio::net::TcpListener) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
     let addr = l.local_addr().unwrap();

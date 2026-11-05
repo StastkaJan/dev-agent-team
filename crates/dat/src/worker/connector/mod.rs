@@ -1276,23 +1276,8 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(30), link::pair_client(code, me, controller)).await.expect("a pairing answer within 30 s")
     }
 
-    /// The owner's `dat worker pair` without a terminal: answers each attempt with the next of `answers`.
     async fn owner(root: &Path, replace: bool, answers: Vec<bool>) -> (WorkerCode, tokio::task::JoinHandle<Vec<CtlMsg>>) {
-        let mut s = tokio::time::timeout(Duration::from_secs(5), ctl::PairSession::open(root, replace)).await.unwrap().unwrap();
-        let code = cli::make_code(root, &opts(replace), crate::db::now()).unwrap();
-        let h = tokio::spawn(async move {
-            let (mut seen, mut answers) = (vec![], answers.into_iter());
-            while let Ok(Ok(Some(m))) = tokio::time::timeout(Duration::from_secs(30), s.next()).await {
-                seen.push(m.clone());
-                match m {
-                    CtlMsg::PairPending { attempt, .. } => s.confirm(attempt, answers.next().unwrap_or(false)).await.unwrap(),
-                    CtlMsg::Paired { .. } => break,
-                    _ => {}
-                }
-            }
-            seen
-        });
-        (code, h)
+        crate::worker::testing::owner_confirms(root, replace, answers).await
     }
 
     /// The owner task's messages, within 30 s.
