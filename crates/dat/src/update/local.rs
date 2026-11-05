@@ -591,13 +591,19 @@ impl Run<'_> {
         })
     }
 
-    /// Step 5: tags, state, link, retention, units; then the locks go and both units restart.
+    /// Step 5: tags, state, link, retention, units; then daemon.lock and state.lock go and both units restart
+    /// (install.lock is held until the restarted daemon answered).
     async fn install(&mut self, held: Held, daemon_lock: std::fs::File, staged: &Staged<'_>, built: Built,
         daemon_answer: &Answer<'_>) -> Go<bool> {
         let r = self.install_files(&held, staged, &built);
         self.after_stop("install", r)?;
+        // The daemon needs daemon.lock to start; state.lock guards only the files just written. install.lock stays
+        // held through the restart and its check: another `setup --local` that installed and restarted in between
+        // would have its admitted job killed by this run's restart. (Rust opens every fd `O_CLOEXEC`, so systemctl
+        // inherits none of these locks.)
+        let Held { _install: install_lock, _state: state_lock, .. } = held;
         drop(daemon_lock);
-        drop(held);
+        drop(state_lock);
         for args in [&["daemon-reload"][..], &["enable", DAEMON_UNIT, CONNECTOR_UNIT], &["restart", DAEMON_UNIT, CONNECTOR_UNIT]] {
             let r = self.systemd.systemctl(args);
             self.after_stop("restart", r)?;
@@ -611,6 +617,7 @@ impl Run<'_> {
         } else {
             self.s.warn("linger", line);
         }
+        drop(install_lock);
         answered
     }
 
@@ -789,6 +796,11 @@ mod tests {
         }
 
         async fn run_with(&self, o: &LocalOpts, ask: Option<&mut (dyn FnMut(&str) -> bool + Send)>, docker: &dyn Docker) -> bool {
+            self.run_on(o, ask, docker, &self.systemd).await
+        }
+
+        async fn run_on(&self, o: &LocalOpts, ask: Option<&mut (dyn FnMut(&str) -> bool + Send)>, docker: &dyn Docker,
+            systemd: &dyn Systemd) -> bool {
             let answer = answering(|_| {
                 let seen = self.answer.lock().unwrap().clone().unwrap_or_else(|| {
                     DaemonSeen::Speaks(proto::VERSION, state::read(&self.layout).ok().and_then(|s| s.current))
@@ -810,7 +822,7 @@ mod tests {
             let ask = ask.map(|a| &mut *a as &mut (dyn FnMut(&str) -> bool + Send));
             let env = LocalEnv {
                 root: &self.root, layout: &self.layout, source: Source { asset_root: self.src.clone(), release: self.release.clone() },
-                preflight: &pass, daemon_answer: &answer, docker, systemd: &self.systemd, daemon_check: &check, signal: &signal, ask,
+                preflight: &pass, daemon_answer: &answer, docker, systemd, daemon_check: &check, signal: &signal, ask,
                 emit: &mut emit,
             };
             setup_local(env, o).await.unwrap()
@@ -1454,6 +1466,54 @@ mod tests {
         assert!(ok, "{}", fx.text());
         assert!(during, "install.lock is held while building");
         assert!(!state::installing(&fx.layout));
+    }
+
+    /// Delegates to a `FakeSystemd`; the first `daemon-reload` signals `entered` and waits for `go`.
+    struct PausedReload<'a> {
+        inner: &'a FakeSystemd,
+        entered: std::sync::mpsc::Sender<()>,
+        go: Mutex<std::sync::mpsc::Receiver<()>>,
+        once: AtomicBool,
+    }
+
+    impl Systemd for PausedReload<'_> {
+        fn systemctl(&self, args: &[&str]) -> anyhow::Result<()> {
+            if args == ["daemon-reload"] && !self.once.swap(true, Ordering::SeqCst) {
+                self.entered.send(()).unwrap();
+                self.go.lock().unwrap().recv().unwrap();
+            }
+            self.inner.systemctl(args)
+        }
+        fn is_active(&self, unit: &str) -> bool { self.inner.is_active(unit) }
+        fn run_transient(&self, unit: &str, env: &[(String, String)], argv: &[String]) -> anyhow::Result<()> {
+            self.inner.run_transient(unit, env, argv)
+        }
+        fn journal_tail(&self, unit: &str, n: usize) -> String { self.inner.journal_tail(unit, n) }
+        fn linger(&self) -> Option<bool> { self.inner.linger() }
+        fn unit_dir(&self) -> PathBuf { self.inner.unit_dir() }
+    }
+
+    /// Installer A has installed its files and is about to restart: B on the same home must not install and
+    /// restart in between (A's restart would then kill a job B's daemon admitted).
+    #[test]
+    fn a_second_installer_waits_out_the_firsts_restart() {
+        let fx = fixture(Some("0.2.0"));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let paused = PausedReload { inner: &fx.systemd, entered: entered_tx, go: Mutex::new(go_rx), once: AtomicBool::new(false) };
+        let rt = || tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        std::thread::scope(|sc| {
+            let (fx, paused, go_tx) = (&fx, &paused, go_tx);
+            let a = sc.spawn(move || rt().block_on(fx.run_on(&opts(), None, &*fx.docker, paused)));
+            entered_rx.recv().unwrap();
+            let before = fx.systemctl().len();
+            assert!(!rt().block_on(fx.run(&LocalOpts { yes: true, ..opts() }, None)), "B ran while A was restarting");
+            assert!(fx.text().contains("another `setup --local` runs for"), "{}", fx.text());
+            assert_eq!(fx.systemctl().len(), before, "B touched no unit");
+            go_tx.send(()).unwrap();
+            assert!(a.join().unwrap(), "{}", fx.text());
+        });
+        assert!(!state::installing(&fx.layout), "A let install.lock go at the end");
     }
 
     #[test]
