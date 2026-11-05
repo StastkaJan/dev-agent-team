@@ -441,7 +441,7 @@ struct Committed {
 /// Blocking: call it off the runtime.
 fn commit(ctx: &Ctx, secret: &str, key: &[u8], controller: &str) -> Result<Result<Committed, String>> {
     let Ok(abs) = std::fs::canonicalize(&ctx.root) else { return Ok(Err("the worker's root can't be resolved".into())) };
-    let reply = serde_json::json!({"worker": hostname(), "root": abs.display().to_string(), "release": link::release(), "proto": proto::VERSION});
+    let reply = serde_json::json!({"worker": cli::code_name(&hostname()), "root": abs.display().to_string(), "release": link::release(), "proto": proto::VERSION});
     let dir = files::dir(&ctx.root);
     let done = {
         let _l = store::lock(&dir)?;
@@ -784,6 +784,12 @@ pub(crate) async fn serve_with(root: &Path, listen: Listen, tuning: Tuning, read
 fn bind_ctl(root: &Path) -> Result<tokio::net::UnixListener> {
     use std::os::unix::fs::PermissionsExt;
     let p = files::ctl_path(root);
+    // Only a dead socket is removed: a live one is another connector's.
+    match std::os::unix::net::UnixStream::connect(&p) {
+        Ok(_) => bail!("another connector is serving this root ({} answers)", p.display()),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound) => {}
+        Err(e) => return Err(e).with_context(|| p.display().to_string()),
+    }
     match std::fs::remove_file(&p) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e).with_context(|| p.display().to_string()),
         _ => {}
@@ -1073,7 +1079,7 @@ mod tests {
             while let Ok(Ok(Some(m))) = tokio::time::timeout(Duration::from_secs(30), s.next()).await {
                 seen.push(m.clone());
                 match m {
-                    CtlMsg::PairPending { .. } => s.confirm(answers.next().unwrap_or(false)).await.unwrap(),
+                    CtlMsg::PairPending { attempt, .. } => s.confirm(attempt, answers.next().unwrap_or(false)).await.unwrap(),
                     CtlMsg::Paired { .. } => break,
                     _ => {}
                 }
@@ -1097,7 +1103,8 @@ mod tests {
         assert_eq!(reply["proto"], json!(proto::VERSION));
         assert_eq!(reply["root"], json!(w.root.path().display().to_string()));
         let seen = seen(owner).await;
-        assert_eq!(seen[0], CtlMsg::PairPending { controller: "my-laptop".into(), fingerprint: dat_remote::noise::fingerprint(&laptop.public) });
+        assert_eq!(seen[0], CtlMsg::PairPending { attempt: 1, controller: "my-laptop".into(), fingerprint: dat_remote::noise::fingerprint(&laptop.public) });
+        assert_eq!(reply["worker"], json!(cli::code_name(&hostname())));
         assert!(!files::dir(w.root.path()).join("pairing.json").exists(), "the code is consumed at the commit");
         w.open(&laptop, &w.endpoints(false, true)).await.expect("the laptop is a controller now");
     }
@@ -1223,6 +1230,97 @@ mod tests {
         let none = tempfile::tempdir().unwrap();
         let e = tokio::time::timeout(Duration::from_secs(5), ctl::PairSession::open(none.path(), false)).await.unwrap().err().unwrap();
         assert!(e.to_string().contains("systemctl --user start dat-worker-connector"), "{e:#}");
+    }
+
+    /// The owner's session, opened by hand, and a pairing code for it valid `secs` more.
+    async fn session(w: &PairedWorker, secs: i64) -> (ctl::PairSession, WorkerCode) {
+        let s = tokio::time::timeout(Duration::from_secs(5), ctl::PairSession::open(w.root.path(), false)).await.unwrap().unwrap();
+        let code = cli::make_code(w.root.path(), &opts(false), crate::db::now() - 300 + secs).unwrap();
+        (s, code)
+    }
+
+    async fn next(s: &mut ctl::PairSession) -> CtlMsg {
+        tokio::time::timeout(Duration::from_secs(10), s.next()).await.expect("a message within 10 s").unwrap().expect("the session is open")
+    }
+
+    /// A laptop attempting to pair in a task of its own (aborting it is the laptop leaving).
+    fn attempt(code: &WorkerCode, name: &str) -> tokio::task::JoinHandle<Result<Value>> {
+        let (code, name) = (code.clone(), name.to_string());
+        tokio::spawn(async move { pair(&code, &Keypair::generate(), &name).await })
+    }
+
+    /// A `y` meant for a laptop that left never confirms the next one: each answer names its attempt.
+    #[tokio::test]
+    async fn a_stale_yes_never_approves_another_laptop() {
+        let w = PairedWorker::start(true).await;
+        let (mut s, code) = session(&w, 300).await;
+        let a = attempt(&code, "a");
+        let CtlMsg::PairPending { attempt: first, controller, .. } = next(&mut s).await else { panic!("a pending attempt") };
+        assert_eq!(controller, "a");
+        a.abort();
+        let _ = a.await;
+        assert_eq!(next(&mut s).await, CtlMsg::PairWithdrawn { attempt: first }, "the CLI hears the laptop left");
+        let b = attempt(&code, "b");
+        let CtlMsg::PairPending { attempt: second, controller, .. } = next(&mut s).await else { panic!("a pending attempt") };
+        assert_eq!(controller, "b");
+        assert_ne!(first, second);
+        s.confirm(first, true).await.unwrap(); // the owner's late answer to a's prompt
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(files::controllers(&files::dir(w.root.path())).list().unwrap().is_empty(), "b was not committed");
+        assert!(!b.is_finished(), "b still waits for its own answer");
+        s.confirm(second, false).await.unwrap();
+        let e = tokio::time::timeout(Duration::from_secs(10), b).await.unwrap().unwrap().unwrap_err();
+        assert!(e.downcast_ref::<link::PairRefused>().is_some_and(|r| r.0.contains("declined")), "{e:#}");
+    }
+
+    #[tokio::test]
+    async fn one_laptop_is_confirmed_at_a_time() {
+        let w = PairedWorker::start(true).await;
+        let (mut s, code) = session(&w, 300).await;
+        let a = attempt(&code, "a");
+        let CtlMsg::PairPending { attempt: first, .. } = next(&mut s).await else { panic!("a pending attempt") };
+        let e = pair(&code, &Keypair::generate(), "b").await.unwrap_err();
+        assert!(e.downcast_ref::<link::PairRefused>().is_some_and(|r| r.0.contains("another laptop is being confirmed")), "{e:#}");
+        s.confirm(first, true).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), a).await.unwrap().unwrap().unwrap();
+        assert!(matches!(next(&mut s).await, CtlMsg::Paired { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_code_that_expires_while_asked_is_refused_and_withdrawn() {
+        let w = PairedWorker::start(true).await;
+        let (mut s, code) = session(&w, 2).await;
+        let a = attempt(&code, "a");
+        let CtlMsg::PairPending { attempt: first, .. } = next(&mut s).await else { panic!("a pending attempt") };
+        let e = tokio::time::timeout(Duration::from_secs(10), a).await.unwrap().unwrap().unwrap_err();
+        assert!(e.downcast_ref::<link::PairRefused>().is_some_and(|r| r.0.contains("the code expired")), "{e:#}");
+        assert_eq!(next(&mut s).await, CtlMsg::PairWithdrawn { attempt: first });
+    }
+
+    #[tokio::test]
+    async fn a_second_connector_leaves_the_first_ones_ctl_socket_alone() {
+        let w = PairedWorker::start(false).await;
+        let e = bind_ctl(w.root.path()).unwrap_err();
+        assert!(e.to_string().contains("another connector is serving this root"), "{e:#}");
+        tokio::time::timeout(Duration::from_secs(5), ctl::PairSession::open(w.root.path(), false)).await.unwrap().expect("the first connector still answers");
+        // A dead socket file (a connector that crashed) is replaced.
+        let d = tempfile::tempdir().unwrap();
+        store::ensure_dir(&files::dir(d.path())).unwrap();
+        drop(std::os::unix::net::UnixListener::bind(files::ctl_path(d.path())).unwrap());
+        assert!(files::ctl_path(d.path()).exists());
+        let _l = bind_ctl(d.path()).unwrap();
+    }
+
+    #[test]
+    fn a_dotted_hostname_makes_a_valid_code_name() {
+        assert_eq!(cli::code_name("desk.lan"), "desk-lan");
+        assert_eq!(cli::code_name("My Box.example.com"), "My-Box-example-com");
+        assert_eq!(cli::code_name("desk-pc"), "desk-pc");
+        assert_eq!(cli::code_name("..."), "worker");
+        assert_eq!(cli::code_name(&"a".repeat(200)).len(), 128);
+        for h in ["desk.lan", "x y", "...", "-a-"] {
+            assert!(crate::worker::ops::valid_id(&cli::code_name(h)), "{h}");
+        }
     }
 
     #[tokio::test]

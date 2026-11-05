@@ -20,9 +20,12 @@ pub enum CtlMsg {
     PairWait { replace: bool },
     /// connector → CLI
     Waiting(bool),
-    PairPending { controller: String, fingerprint: String },
-    /// CLI → connector
-    PairConfirm { yes: bool },
+    /// An attempt to confirm; its answer names `attempt`.
+    PairPending { attempt: u64, controller: String, fingerprint: String },
+    /// CLI → connector: taken only while `attempt` is the one being asked.
+    PairConfirm { attempt: u64, yes: bool },
+    /// connector → CLI: `attempt` ended unanswered (its laptop left, or the code expired).
+    PairWithdrawn { attempt: u64 },
     /// connector → CLI: committed
     Paired { controller: String },
     /// CLI → connector (Task 6)
@@ -53,8 +56,25 @@ async fn write_msg(w: &mut OwnedWriteHalf, m: &CtlMsg) -> Result<()> {
 
 /// The CLI's end of a `pair_wait` session.
 pub struct PairSession {
-    r: BufReader<OwnedReadHalf>,
+    /// Lines from the connector, read by a task of their own: `next` is cancel-safe.
+    lines: mpsc::Receiver<Result<Option<CtlMsg>>>,
     w: OwnedWriteHalf,
+    _reader: AbortOnDrop,
+}
+
+/// Reads `r` into a channel until EOF or an error (sent last).
+fn read_lines(mut r: BufReader<OwnedReadHalf>) -> (mpsc::Receiver<Result<Option<CtlMsg>>>, AbortOnDrop) {
+    let (tx, rx) = mpsc::channel(4);
+    let reader = tokio::spawn(async move {
+        loop {
+            let m = read_msg(&mut r).await;
+            let end = !matches!(m, Ok(Some(_)));
+            if tx.send(m).await.is_err() || end {
+                return;
+            }
+        }
+    });
+    (rx, AbortOnDrop(reader.abort_handle()))
 }
 
 impl PairSession {
@@ -67,22 +87,26 @@ impl PairSession {
         let mut r = BufReader::new(r);
         write_msg(&mut w, &CtlMsg::PairWait { replace }).await?;
         match tokio::time::timeout(ANSWER_LIMIT, read_msg(&mut r)).await {
-            Ok(Ok(Some(CtlMsg::Waiting(true)))) => Ok(PairSession { r, w }),
+            Ok(Ok(Some(CtlMsg::Waiting(true)))) => {
+                let (lines, reader) = read_lines(r);
+                Ok(PairSession { lines, w, _reader: reader })
+            }
             Ok(Ok(Some(CtlMsg::Error(e)))) => bail!("{e}"),
             _ => bail!("the connector didn't take the pairing session"),
         }
     }
 
-    /// PairPending, Paired, or None when closed.
+    /// PairPending, PairWithdrawn, Paired, or None when closed. Cancel-safe.
     pub async fn next(&mut self) -> Result<Option<CtlMsg>> {
-        match read_msg(&mut self.r).await? {
+        match self.lines.recv().await.transpose()?.flatten() {
             Some(CtlMsg::Error(e)) => bail!("{e}"),
             m => Ok(m),
         }
     }
 
-    pub async fn confirm(&mut self, yes: bool) -> Result<()> {
-        write_msg(&mut self.w, &CtlMsg::PairConfirm { yes }).await
+    /// The owner's answer to `attempt`; ignored by the connector once that attempt is gone.
+    pub async fn confirm(&mut self, attempt: u64, yes: bool) -> Result<()> {
+        write_msg(&mut self.w, &CtlMsg::PairConfirm { attempt, yes }).await
     }
 }
 
@@ -180,7 +204,7 @@ async fn session(ctx: Arc<Ctx>, s: UnixStream) {
 
 /// Registers the waiter, then relays attempts to the CLI and its answers back until either
 /// side ends the session. A pending attempt's answer is dropped with it: a no.
-async fn pair_wait(ctx: &Arc<Ctx>, mut r: BufReader<OwnedReadHalf>, mut w: OwnedWriteHalf) {
+async fn pair_wait(ctx: &Arc<Ctx>, r: BufReader<OwnedReadHalf>, mut w: OwnedWriteHalf) {
     let (tx, mut asks) = mpsc::channel(4);
     let id = ctx.next_conn.fetch_add(1, Ordering::SeqCst);
     let taken = {
@@ -200,24 +224,36 @@ async fn pair_wait(ctx: &Arc<Ctx>, mut r: BufReader<OwnedReadHalf>, mut w: Owned
         return;
     }
     // Lines are read in a task of their own: a line read is never cut off by the select.
-    let (lines_tx, mut lines) = mpsc::channel(4);
-    let reader = tokio::spawn(async move {
-        loop {
-            let m = read_msg(&mut r).await;
-            let end = !matches!(m, Ok(Some(_)));
-            if lines_tx.send(m).await.is_err() || end {
-                return;
-            }
-        }
-    });
-    let _reader = AbortOnDrop(reader.abort_handle());
-    let mut current: Option<oneshot::Sender<bool>> = None;
+    let (mut lines, _reader) = read_lines(r);
+    // The attempt being asked: its id and where its answer goes. An answer is bound to its
+    // attempt, so a `y` meant for a laptop that left never confirms the next one.
+    let mut current: Option<(u64, oneshot::Sender<bool>)> = None;
+    let mut attempts = 0u64;
     loop {
+        let gone = async {
+            match current.as_mut() {
+                Some((_, a)) => a.closed().await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
+            // The attempt ended unanswered: its pairing dropped the receiver.
+            _ = gone => {
+                let Some((attempt, _)) = current.take() else { continue };
+                if write_msg(&mut w, &CtlMsg::PairWithdrawn { attempt }).await.is_err() {
+                    break;
+                }
+            }
             a = asks.recv() => match a {
                 Some(ToCli::Pending { controller, fingerprint, answer }) => {
-                    current = Some(answer);
-                    if write_msg(&mut w, &CtlMsg::PairPending { controller, fingerprint }).await.is_err() {
+                    if let Some((attempt, _)) = current.take() {
+                        if write_msg(&mut w, &CtlMsg::PairWithdrawn { attempt }).await.is_err() {
+                            break;
+                        }
+                    }
+                    attempts += 1;
+                    current = Some((attempts, answer));
+                    if write_msg(&mut w, &CtlMsg::PairPending { attempt: attempts, controller, fingerprint }).await.is_err() {
                         break;
                     }
                 }
@@ -230,17 +266,17 @@ async fn pair_wait(ctx: &Arc<Ctx>, mut r: BufReader<OwnedReadHalf>, mut w: Owned
                 None => break,
             },
             m = lines.recv() => match m {
-                Some(Ok(Some(CtlMsg::PairConfirm { yes }))) => {
-                    if let Some(a) = current.take() {
-                        let _ = a.send(yes);
+                Some(Ok(Some(CtlMsg::PairConfirm { attempt, yes }))) => {
+                    if current.as_ref().is_some_and(|(id, _)| *id == attempt) {
+                        if let Some((_, a)) = current.take() {
+                            let _ = a.send(yes);
+                        }
                     }
                 }
                 _ => break,
             },
         }
     }
-    reader.abort();
-    let _ = reader.await;
 }
 
 /// Aborts the task when dropped (the connector stopped mid-session).

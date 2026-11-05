@@ -62,6 +62,29 @@ pub struct PairOpts {
 
 /// How long a pairing code lives.
 const PAIR_SECS: i64 = 300;
+/// How long `pair` waits past its deadline for the commit of a laptop it said yes to: the
+/// commit may first cut a replaced controller off from the daemon (up to the drain limit).
+const YES_GRACE: Duration = Duration::from_secs(45);
+
+/// The worker's name in its codes and pairing replies: the hostname in `valid_id`'s alphabet
+/// (`desk.lan` → `desk-lan`): anything else becomes `-`, runs collapse, the ends are trimmed,
+/// at most 128 chars; `worker` when nothing is left.
+pub fn code_name(host: &str) -> String {
+    let mut out = String::new();
+    for c in host.chars() {
+        let c = if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '-' };
+        if !(c == '-' && out.ends_with('-')) {
+            out.push(c);
+        }
+    }
+    let name: String = out.trim_matches('-').chars().take(128).collect();
+    let name = name.trim_end_matches('-').to_string();
+    if name.is_empty() {
+        "worker".into()
+    } else {
+        name
+    }
+}
 
 /// A wildcard host (or no host) is no address a laptop can dial.
 fn wildcard(a: &str) -> bool {
@@ -86,7 +109,7 @@ pub fn make_code(root: &Path, o: &PairOpts, now: i64) -> Result<WorkerCode> {
         bail!("no way to reach this worker: run `dat worker connector relay init <url>`, or pass --direct <ip:port> \
                (or set connector.listen in config/local/worker/profile.yaml to an address laptops can dial)");
     }
-    let mut code = WorkerCode { worker_pubkey: B64.encode(&key.public), secret: None, exp: None, relay, room, direct, name: crate::worker::hostname() };
+    let mut code = WorkerCode { worker_pubkey: B64.encode(&key.public), secret: None, exp: None, relay, room, direct, name: code_name(&crate::worker::hostname()) };
     if !o.endpoints_only {
         let have = files::controllers(&dir).list()?;
         if let (Some(c), false) = (have.first(), o.replace) {
@@ -95,7 +118,7 @@ pub fn make_code(root: &Path, o: &PairOpts, now: i64) -> Result<WorkerCode> {
         code.secret = Some(B64.encode(dat_remote::noise::random32()));
         code.exp = Some(now + PAIR_SECS);
     }
-    // A code the laptop would refuse (a hostname it can't take, a bad --direct) fails here.
+    // A code the laptop would refuse (a bad --direct) fails here.
     WorkerCode::decode(&code.encode())?;
     if let (Some(secret), Some(exp)) = (&code.secret, code.exp) {
         files::write_pending(root, &files::Pending { secret: secret.clone(), exp, replace: o.replace })?;
@@ -141,14 +164,19 @@ fn print_code(o: &PairOpts, code: &WorkerCode) {
     say(o, j, &format!("{}\n{text}\n{what}\n", crate::remote_cli::qr_text(&text)));
 }
 
-/// One line from stdin, on a thread of its own: a read left waiting never holds up the exit.
-async fn stdin_line() -> Result<String> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
+/// stdin's lines, read on a thread of its own: a read left waiting never holds up the exit.
+/// The channel closes at EOF.
+fn stdin_lines() -> tokio::sync::mpsc::Receiver<String> {
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
     std::thread::spawn(move || {
-        let mut l = String::new();
-        let _ = tx.send(std::io::stdin().read_line(&mut l).map(|_| l));
+        for l in std::io::stdin().lines() {
+            let Ok(l) = l else { return };
+            if tx.blocking_send(l).is_err() {
+                return;
+            }
+        }
     });
-    Ok(rx.await.map_err(|_| anyhow!("stdin closed"))??)
+    rx
 }
 
 /// `dat worker pair`: the code, then the owner's y/N for each attempt; deletes pairing.json on every exit.
@@ -171,33 +199,48 @@ pub async fn pair_until(root: &Path, o: PairOpts, until: i64) -> Result<()> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(end.saturating_sub(crate::db::now()).max(0) as u64);
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
-    let expired = || anyhow!("no laptop paired before the code expired");
+    // stdin's lines, from a thread started at the first prompt.
+    let mut lines: Option<tokio::sync::mpsc::Receiver<String>> = None;
+    // The attempt the owner is being asked about; an answer names it.
+    let mut asking: Option<u64> = None;
+    let mut said_yes: Option<tokio::time::Instant> = None;
     loop {
-        let m = tokio::select! {
+        let until = said_yes.map_or(deadline, |t| deadline.max(t + YES_GRACE));
+        tokio::select! {
             biased;
-            _ = tokio::time::sleep_until(deadline) => return Err(expired()),
+            _ = tokio::time::sleep_until(until) => bail!("no laptop paired before the code expired"),
             _ = &mut ctrl_c => bail!("cancelled"),
-            m = s.next() => m?,
-        };
-        match m {
-            Some(ctl::CtlMsg::PairPending { controller, fingerprint }) => {
-                let j = serde_json::json!({"pending": {"controller": controller, "fingerprint": fingerprint}});
-                say(&o, j, &format!("pair {controller}, laptop key {fingerprint}? [y/N] "));
-                let line = tokio::select! {
-                    biased;
-                    _ = tokio::time::sleep_until(deadline) => return Err(expired()),
-                    _ = &mut ctrl_c => bail!("cancelled"),
-                    l = stdin_line() => l?,
-                };
-                let yes = matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes");
-                s.confirm(yes).await?;
+            m = s.next() => match m? {
+                Some(ctl::CtlMsg::PairPending { attempt, controller, fingerprint }) => {
+                    // Lines typed before this prompt answer nothing.
+                    let rx = lines.get_or_insert_with(stdin_lines);
+                    while rx.try_recv().is_ok() {}
+                    asking = Some(attempt);
+                    let j = serde_json::json!({"pending": {"attempt": attempt, "controller": controller, "fingerprint": fingerprint}});
+                    say(&o, j, &format!("pair {controller}, laptop key {fingerprint}? [y/N] "));
+                }
+                Some(ctl::CtlMsg::PairWithdrawn { attempt }) => {
+                    if asking == Some(attempt) {
+                        asking = None;
+                        let j = serde_json::json!({"withdrawn": {"attempt": attempt}});
+                        say(&o, j, "\nthat laptop left before your answer; waiting for another attempt\n");
+                    }
+                }
+                Some(ctl::CtlMsg::Paired { controller }) => {
+                    say(&o, serde_json::json!({"paired": {"controller": controller}}), &format!("paired {controller}\n"));
+                    return Ok(());
+                }
+                Some(_) => {}
+                None => bail!("the connector ended the pairing session (did it restart?)"),
+            },
+            l = async { lines.as_mut().expect("started at the prompt").recv().await }, if asking.is_some() => {
+                let Some(l) = l else { bail!("stdin closed before an answer") };
+                let yes = matches!(l.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+                s.confirm(asking.take().expect("asking"), yes).await?;
+                if yes {
+                    said_yes = Some(tokio::time::Instant::now());
+                }
             }
-            Some(ctl::CtlMsg::Paired { controller }) => {
-                say(&o, serde_json::json!({"paired": {"controller": controller}}), &format!("paired {controller}\n"));
-                return Ok(());
-            }
-            Some(_) => {}
-            None => bail!("the connector ended the pairing session (did it restart?)"),
         }
     }
 }
