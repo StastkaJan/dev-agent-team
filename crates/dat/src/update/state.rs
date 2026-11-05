@@ -30,6 +30,9 @@ pub struct State {
     pub repair: Option<Repair>,
     /// The last release a controller's hello named (decision 2).
     pub asked: Option<String>,
+    /// Top-level fields a later release added: kept and written back, never erased by an older build (decision 22).
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -299,6 +302,22 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(l.state_json()).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::metadata(l.update_dir()).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+
+    /// A newer release's additional top-level fields survive an older build's rewrite (decision 22).
+    #[test]
+    fn a_later_releases_fields_survive_a_rewrite() {
+        let d = tempfile::tempdir().unwrap();
+        let l = Layout { home: d.path().to_path_buf() };
+        std::fs::create_dir_all(l.update_dir()).unwrap();
+        std::fs::write(l.state_json(), r#"{"current":"0.3.0","channel":{"name":"beta"},"pinned":true}"#).unwrap();
+        let mut s = read(&l).unwrap();
+        s.current = Some("0.2.0".into());
+        s.previous = Some("0.3.0".into());
+        write(&l, &s).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(l.state_json()).unwrap()).unwrap();
+        assert_eq!((v["current"].as_str(), v["previous"].as_str()), (Some("0.2.0"), Some("0.3.0")));
+        assert_eq!((&v["channel"], &v["pinned"]), (&serde_json::json!({"name": "beta"}), &serde_json::json!(true)), "{v}");
     }
 
     #[test]
