@@ -1,0 +1,278 @@
+//! The asset home (spec §9.3): `releases/<v>/`, the `current` symlink, `update/`.
+#![allow(dead_code)] // used by R2b Tasks 2-7, R2c and R2d
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context};
+
+use super::manifest::ReleaseInfo;
+use super::state::{State, Step};
+use super::version::Release;
+
+/// Where an asset tree's `dat` sits below its root.
+const DAT_IN_TREE: [&str; 3] = ["target", "release", "dat"];
+/// The asset root's name inside `releases/<v>/`.
+const TREE: &str = "dev-agent-team";
+
+/// The asset home: `~/.local/share/dat-worker` unless the binary or the environment says otherwise (decision 1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Layout {
+    pub home: PathBuf,
+}
+
+impl Layout {
+    /// Decision 1: `$DAT_WORKER_HOME`, else `$XDG_DATA_HOME/dat-worker`, else `$HOME/.local/share/dat-worker`
+    /// (an empty variable counts as unset). Only `main` (and `for_process`) call it.
+    pub fn from_env() -> anyhow::Result<Layout> {
+        let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let home = var("DAT_WORKER_HOME")
+            .or_else(|| var("XDG_DATA_HOME").map(|d| d.join("dat-worker")))
+            .or_else(|| var("HOME").map(|h| h.join(".local/share/dat-worker")));
+        match home {
+            Some(home) => Ok(Layout { home }),
+            None => bail!("can't find the dat-worker home: set DAT_WORKER_HOME or HOME"),
+        }
+    }
+
+    /// Decision 1: `<home>` when `exe` (canonicalized) is `<home>/releases/<v>/dev-agent-team/target/release/dat`.
+    pub fn of_exe(exe: &Path) -> Option<Layout> {
+        let exe = std::fs::canonicalize(exe).ok()?;
+        let tree = tree_of(&exe)?;
+        if tree.file_name()? != TREE {
+            return None;
+        }
+        let release = tree.parent()?;
+        Release::parse(release.file_name()?.to_str()?).ok()?;
+        let releases = release.parent()?;
+        if releases.file_name()? != "releases" {
+            return None;
+        }
+        Some(Layout { home: releases.parent()?.to_path_buf() })
+    }
+
+    /// `of_exe(current_exe)`, else `from_env()`: what the daemon, the connector and the apply unit use.
+    pub fn for_process() -> anyhow::Result<Layout> {
+        match std::env::current_exe().ok().and_then(|exe| Layout::of_exe(&exe)) {
+            Some(l) => Ok(l),
+            None => Layout::from_env(),
+        }
+    }
+
+    pub fn releases(&self) -> PathBuf {
+        self.home.join("releases")
+    }
+
+    pub fn release(&self, v: &Release) -> PathBuf {
+        self.releases().join(v.as_str())
+    }
+
+    /// `releases/<v>.partial-<owner>`: `owner` is an attempt id, or `local`.
+    pub fn partial(&self, v: &Release, owner: &str) -> PathBuf {
+        self.releases().join(format!("{v}.partial-{owner}"))
+    }
+
+    pub fn asset_root(&self, v: &Release) -> PathBuf {
+        self.release(v).join(TREE)
+    }
+
+    pub fn dat(&self, v: &Release) -> PathBuf {
+        DAT_IN_TREE.iter().fold(self.asset_root(v), |p, c| p.join(c))
+    }
+
+    pub fn current_link(&self) -> PathBuf {
+        self.home.join("current")
+    }
+
+    /// What the units run: `home/current/dev-agent-team/target/release/dat`.
+    pub fn current_dat(&self) -> PathBuf {
+        DAT_IN_TREE.iter().fold(self.current_link().join(TREE), |p, c| p.join(c))
+    }
+
+    /// `home/update` (0700; created by `state::{write, lock, try_install_lock}`).
+    pub fn update_dir(&self) -> PathBuf {
+        self.home.join("update")
+    }
+
+    pub fn state_json(&self) -> PathBuf {
+        self.update_dir().join("state.json")
+    }
+
+    pub fn state_lock(&self) -> PathBuf {
+        self.update_dir().join("state.lock")
+    }
+
+    /// Held by `setup --local` for its whole run (decision 3).
+    pub fn install_lock(&self) -> PathBuf {
+        self.update_dir().join("install.lock")
+    }
+
+    pub fn healthy(&self, attempt: &str) -> PathBuf {
+        self.update_dir().join(format!("healthy-{attempt}"))
+    }
+
+    /// The release `current` points at (`readlink`), if any.
+    pub fn current(&self) -> Option<Release> {
+        let target = std::fs::read_link(self.current_link()).ok()?;
+        Release::parse(target.file_name()?.to_str()?).ok()
+    }
+
+    /// Points `current` at `releases/<v>` (relative, so the home can move): a new symlink renamed over the old one.
+    pub fn swap_current(&self, v: &Release) -> anyhow::Result<()> {
+        let tmp = self.home.join(".current.tmp");
+        match std::fs::remove_file(&tmp) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("removing {}", tmp.display()));
+            }
+            _ => {}
+        }
+        std::os::unix::fs::symlink(format!("releases/{v}"), &tmp)
+            .with_context(|| format!("creating {}", tmp.display()))?;
+        std::fs::rename(&tmp, self.current_link())
+            .with_context(|| format!("replacing {}", self.current_link().display()))?;
+        sync_dir(&self.home)
+    }
+
+    /// Decision 19: re-points `current` at `state.current` when they differ (idempotent). Does nothing while an
+    /// attempt is applying (the apply unit owns the link), including a step this build doesn't know.
+    pub fn follow_state(&self, s: &State) -> anyhow::Result<()> {
+        if s.attempt.as_ref().is_some_and(|a| matches!(a.step, Step::Applying | Step::Unknown)) {
+            return Ok(());
+        }
+        let Some(want) = &s.current else { return Ok(()) };
+        let want = Release::parse(want).context("update/state.json: current")?;
+        if self.current().as_ref() == Some(&want) {
+            return Ok(());
+        }
+        if !self.release(&want).is_dir() {
+            bail!("update/state.json names current {want}, but {} is missing", self.release(&want).display());
+        }
+        self.swap_current(&want)
+    }
+
+    /// `releases/<v>/release.json` (decision 4), if it is there and parses.
+    pub fn release_info(&self, v: &Release) -> Option<ReleaseInfo> {
+        let text = std::fs::read(self.release(v).join("release.json")).ok()?;
+        serde_json::from_slice(&text).ok()
+    }
+}
+
+/// `<x>` for `<x>/target/release/dat`.
+fn tree_of(exe: &Path) -> Option<&Path> {
+    let mut p = exe;
+    for c in DAT_IN_TREE.iter().rev() {
+        if p.file_name()? != *c {
+            return None;
+        }
+        p = p.parent()?;
+    }
+    Some(p)
+}
+
+/// Makes a rename inside `dir` durable.
+pub(crate) fn sync_dir(dir: &Path) -> anyhow::Result<()> {
+    std::fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .with_context(|| format!("syncing {}", dir.display()))
+}
+
+/// What runs: a release of this layout, or anything else (a checkout).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Install {
+    Layout { layout: Layout, version: Release },
+    Checkout { asset_root: PathBuf },
+}
+
+impl Install {
+    /// Decision 6, for the binary at `exe` (canonicalized here): its asset root is three levels up; it is a
+    /// layout install when that root is `<layout>/releases/<v>/dev-agent-team`.
+    pub fn of_exe(exe: &Path, layout: &Layout) -> Install {
+        let exe = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+        let asset_root = exe.ancestors().nth(3).unwrap_or(Path::new("/")).to_path_buf();
+        let releases = std::fs::canonicalize(layout.releases()).unwrap_or_else(|_| layout.releases());
+        let version = (asset_root.file_name() == Some(TREE.as_ref()))
+            .then(|| asset_root.parent())
+            .flatten()
+            .filter(|r| r.parent() == Some(releases.as_path()))
+            .and_then(|r| Release::parse(r.file_name()?.to_str()?).ok());
+        match version {
+            Some(version) => Install::Layout { layout: layout.clone(), version },
+            None => Install::Checkout { asset_root },
+        }
+    }
+
+    pub fn asset_root(&self) -> PathBuf {
+        match self {
+            Install::Layout { layout, version } => layout.asset_root(version),
+            Install::Checkout { asset_root } => asset_root.clone(),
+        }
+    }
+
+    /// The dat-proxy that dat/proxy's context is built from (`asset_root/target/release/dat-proxy`).
+    pub fn proxy_bin(&self) -> PathBuf {
+        self.asset_root().join("target/release/dat-proxy")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(s: &str) -> Release { Release::parse(s).unwrap() }
+
+    #[test]
+    fn current_swaps_atomically_and_reads_back() {
+        let d = tempfile::tempdir().unwrap();
+        let l = Layout { home: d.path().to_path_buf() };
+        assert_eq!(l.current(), None);
+        for r in ["0.1.0", "0.2.0"] {
+            std::fs::create_dir_all(l.asset_root(&v(r))).unwrap();
+            l.swap_current(&v(r)).unwrap();
+            assert_eq!(l.current(), Some(v(r)));
+        }
+        assert_eq!(std::fs::read_link(l.current_link()).unwrap(), Path::new("releases/0.2.0"), "relative, so the home can move");
+        assert!(l.current_dat().ends_with("current/dev-agent-team/target/release/dat"));
+    }
+
+    #[test]
+    fn the_link_follows_the_state_except_under_an_apply() {
+        use crate::update::state::{Attempt, By, Mode};
+        let d = tempfile::tempdir().unwrap();
+        let l = Layout { home: d.path().to_path_buf() };
+        for r in ["0.1.0", "0.2.0"] {
+            std::fs::create_dir_all(l.asset_root(&v(r))).unwrap();
+        }
+        l.swap_current(&v("0.2.0")).unwrap();
+        let mut s = State { current: Some("0.1.0".into()), ..Default::default() };
+        s.attempt = Some(Attempt { id: "local".into(), to: "0.2.0".into(), from: "0.1.0".into(), step: Step::Applying, mode: Mode::Needed,
+            by: By::Owner, started_at: 1, staged: vec![], back: false, waiting_for: None, last_error: None });
+        l.follow_state(&s).unwrap();
+        assert_eq!(l.current(), Some(v("0.2.0")), "the apply unit owns the link");
+        s.attempt = None;
+        l.follow_state(&s).unwrap();
+        l.follow_state(&s).unwrap();
+        assert_eq!(l.current(), Some(v("0.1.0")));
+        s.current = Some("0.3.0".into());
+        assert!(l.follow_state(&s).is_err(), "never a dangling link");
+        assert_eq!(l.current(), Some(v("0.1.0")));
+    }
+
+    #[test]
+    fn an_install_is_a_layout_release_only_under_releases() {
+        let d = tempfile::tempdir().unwrap();
+        let l = Layout { home: d.path().join("home") };
+        let exe = l.dat(&v("0.1.0"));
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, "").unwrap();
+        std::fs::create_dir_all(l.asset_root(&v("0.1.0"))).unwrap();
+        l.swap_current(&v("0.1.0")).unwrap();
+        let via_current = l.current_dat();
+        assert_eq!(Install::of_exe(&via_current, &l), Install::Layout { layout: l.clone(), version: v("0.1.0") });
+        let co = d.path().join("checkout/target/release/dat");
+        std::fs::create_dir_all(co.parent().unwrap()).unwrap();
+        std::fs::write(&co, "").unwrap();
+        assert_eq!(Install::of_exe(&co, &l), Install::Checkout { asset_root: std::fs::canonicalize(d.path().join("checkout")).unwrap() });
+        // The home comes from the binary, whatever the environment says (decision 1).
+        assert_eq!(Layout::of_exe(&via_current), Some(Layout { home: std::fs::canonicalize(d.path().join("home")).unwrap() }));
+        assert_eq!(Layout::of_exe(&co), None);
+    }
+}

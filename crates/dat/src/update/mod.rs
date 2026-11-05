@@ -6,5 +6,7 @@ pub mod manifest;
 pub mod cli;
 pub mod fetch;
 pub mod unpack;
+pub mod layout;
+pub mod state;
 #[cfg(test)]
 pub mod testing;
