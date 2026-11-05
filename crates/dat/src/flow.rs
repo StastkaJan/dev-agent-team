@@ -1193,8 +1193,8 @@ impl App {
         }
         let (state, _, mut ctx) = self.load(key)?;
         ctx.note = Some("Stopped by user".into());
-        // A worker run's op: the dropped call cancelled it, but its result may have been
-        // stored before (a cancel racing the follow). The run is over: acked either way. It
+        // A worker run's op: the dropped call (if any) cancelled it, but its result may have
+        // been stored before (a cancel racing the follow). The run is over: acked either way. It
         // stays in the ctx saved with DONE, so a review's cleanup row records it (with its
         // worker) and cancels it should this process die before the ack; cleared after.
         let op = ctx.remote_op.clone();
@@ -1212,10 +1212,9 @@ impl App {
         self.save(key, state, IssueState::Done, Some(state), &ctx)?;
         if let Some(r) = op {
             // On the op's own worker: a run stopped before placement has no other record of it.
-            let exec = match &r.worker {
-                Some(w) => self.remote(w).map(|r| r as Arc<dyn Executor>),
-                None => self.executor(&ctx),
-            };
+            // Cancelled there unless it ended: a call that lost its worker (a run parked in
+            // WAITING_HOST) left it running. Never waits: queued until the worker answers.
+            let exec = self.cancel_left_op(&ctx, &r).await;
             if let Err(e) = exec.and_then(|exec| exec.ack(&r.op)) {
                 eprintln!("{key}: ack {}: {e:#}", r.op);
             }
@@ -5167,6 +5166,55 @@ mod tests {
         let status = w.daemon.as_ref().unwrap().daemon.ops.status(&r.op).unwrap().map(|s| s.as_str().to_string());
         assert_eq!(status.as_deref(), Some("done"), "never cancelled");
         assert_eq!(unacked_ops(w.laptop.path()), Vec::<String>::new());
+    }
+
+    /// A run parked in WAITING_HOST with its op still running there: Stop ends the run at once
+    /// and queues the op's cancel, which goes out once the worker answers again.
+    #[tokio::test]
+    async fn stopping_a_parked_run_cancels_its_op_when_the_worker_returns() {
+        let w = WorkerRun::new().await;
+        let app = w.app_giving_up_after(300);
+        let mut ctx = w.started(&app).await;
+        let hidden = w.worker.path().join("hidden.sock");
+        let cut = async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                if let Some(r) = app.load("W-1").unwrap().2.remote_op {
+                    if transcript(w.laptop.path(), &r.job).lines().count() >= 2 {
+                        break;
+                    }
+                }
+            }
+            std::fs::rename(w.socket(), &hidden).unwrap();
+            app.remote("w").unwrap().drop_connection();
+        };
+        let (out, ()) = tokio::join!(app.agent("W-1", &mut ctx, "lead", json!({"script_lines": 400, "gap_ms": 150})), cut);
+        assert!(out.unwrap_err().downcast_ref::<crate::worker::WorkerLost>().is_some());
+        let op = ctx.remote_op.clone().expect("kept").op;
+        app.save("W-1", IssueState::Planning, IssueState::WaitingHost, Some(IssueState::Planning), &ctx).unwrap();
+        app.db(|c| db::request_stop(c, "W-1")).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), app.step_cancellable("W-1")).await
+            .expect("the stop doesn't wait for the worker").unwrap();
+        let (state, _, saved) = app.load("W-1").unwrap();
+        assert_eq!(state, IssueState::Done);
+        assert_eq!(saved.stopped_op, Some(StoppedOp { op: op.clone(), worker: "w".into() }));
+        let pending = w.laptop.path().join("data/workers/w/pending-cancels").join(&op);
+        assert!(pending.exists(), "the cancel waits for the worker");
+        let ops = &w.daemon.as_ref().unwrap().daemon.ops;
+        let status = |ops: &crate::worker::ops::OpStore| ops.status(&op).unwrap().map(|s| s.as_str().to_string());
+        assert_eq!(status(ops).as_deref(), Some("running"));
+        std::fs::rename(&hidden, w.socket()).unwrap();
+        app.remote("w").unwrap().conn().await.unwrap();
+        let mut seen = None;
+        for _ in 0..250 {
+            seen = status(ops);
+            if seen.as_deref() == Some("cancelled") && !pending.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(seen.as_deref(), Some("cancelled"), "delivered on reconnect");
+        assert!(!pending.exists(), "settled by the worker's result");
     }
 
     /// Spec §3.6: a worktree creation whose result is unknown counts as work on the worker.
