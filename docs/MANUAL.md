@@ -620,17 +620,20 @@ the same bundle there (here `~/dev-agent-team`, profile `<profile>`, worker root
 `dat worker setup --local` replaces these steps once it arrives with self-update (R2); hosted
 relays and tokens arrive with R3.
 
-On the worker (the owning user, after `loginctl enable-linger $USER`):
+On the worker (the owning user, after `loginctl enable-linger $USER`). These commands act on the
+worker's own root, so each names it: `dat --root /home/owner/dat-worker worker …` (below,
+`dat --root <worker root> worker …`). Don't set `DAT_ROOT` for the whole shell: the image build
+above runs from the bundle checkout.
 
 | Command | What it does |
 |---|---|
-| `dat worker connector relay init <url> [--force]` | makes the room secret; prints the room and the `--allow-room` line for a self-hosted relay. `--force` makes a new room, so every laptop then needs `--update-endpoints` |
-| `dat worker connector relay show` | the relay URL, the room and the last relay event (never the secret) |
-| `dat worker connector --systemd` | installs and starts `dat-worker-connector.service` (and `dat-worker.service` if missing); reports linger |
-| `dat worker connector serve` | runs the connector (what the unit runs) |
-| `dat worker connector rekey [--keep-ops] [--yes]` | a new worker key; removes every controller and cancels their ops (`--keep-ops` leaves them to end) |
-| `dat worker pair [--replace] [--endpoints] [--direct <ip:port>] [--json]` | a 5-minute code, then waits for the owner's `y`. `--replace` pairs another laptop and revokes the current one; `--endpoints` prints a code with no secret, for `--update-endpoints`; `--direct` sets the direct address in the code (default: the first non-wildcard `connector.listen` entry) |
-| `dat worker controllers [rm <name> [--keep-ops]]` | lists the paired laptops, or revokes one and cancels its ops |
+| `dat --root <worker root> worker connector relay init <url> [--force]` | makes the room secret; prints the room and the `--allow-room` line for a self-hosted relay. `--force` makes a new room, so every laptop then needs `--update-endpoints` |
+| `dat --root <worker root> worker connector relay show` | the relay URL, the room and the last relay event (never the secret) |
+| `dat --root <worker root> worker connector --systemd` | installs and starts `dat-worker-connector.service` (and `dat-worker.service` if missing); reports linger |
+| `dat --root <worker root> worker connector serve` | runs the connector (what the unit runs) |
+| `dat --root <worker root> worker connector rekey [--keep-ops] [--yes]` | a new worker key; removes every controller and cancels their ops (`--keep-ops` leaves them to end) |
+| `dat --root <worker root> worker pair [--replace] [--endpoints] [--direct <ip:port>] [--json]` | a 5-minute code, then waits for the owner's `y`. `--replace` pairs another laptop and revokes the current one; `--endpoints` prints a code with no secret, for `--update-endpoints`; `--direct` sets the direct address in the code (default: the first non-wildcard `connector.listen` entry) |
+| `dat --root <worker root> worker controllers [rm <name> [--keep-ops]]` | lists the paired laptops, or revokes one and cancels its ops |
 
 The worker's own `config/local/worker/profile.yaml` takes the optional direct path:
 

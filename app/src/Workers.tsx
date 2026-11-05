@@ -317,8 +317,8 @@ export default function Workers({ active }: { active: boolean }) {
         <li>On the PC, build dat’s images once, from a checkout of this bundle there: add a temporary entry to its <code>config/local/&lt;profile&gt;/profile.yaml</code>, run <code>dat worker setup desk-pc-setup</code> there, then <code>dat worker rm desk-pc-setup</code>:
           <pre>{"workers:\n  desk-pc-setup:\n    root: /home/owner/dat-worker\n    command: [dat, worker, rpc, --root, /home/owner/dat-worker]"}</pre>
         </li>
-        <li>Still on the PC: <code>dat worker connector relay init &lt;relay url&gt;</code>, then <code>dat worker connector --systemd</code> and <code>loginctl enable-linger</code>, so the connector keeps running after you log out.</li>
-        <li>Then: <code>dat worker pair</code>. It prints a code.</li>
+        <li>Still on the PC, naming its worker root: <code>dat --root /home/owner/dat-worker worker connector relay init &lt;relay url&gt;</code>, then <code>dat --root /home/owner/dat-worker worker connector --systemd</code> and <code>loginctl enable-linger</code>, so the connector keeps running after you log out.</li>
+        <li>Then: <code>dat --root /home/owner/dat-worker worker pair</code>. It prints a code.</li>
         <li>Here: <strong>Pair a worker…</strong>, paste the code, then read the fingerprint it shows to the PC’s owner, who confirms it there.</li>
       </ol>
       <p>A one-step <code>dat worker setup --local</code> on the PC is coming with self-update. More in docs/features/workers.md (Paired workers).</p>
@@ -335,7 +335,7 @@ export default function Workers({ active }: { active: boolean }) {
         const codeErr = codeProblem(pair.code);
         return <>
           <h3>Pair a worker</h3>
-          <p className="muted">On the PC, <code>dat worker pair</code> prints a code. Paste it here.</p>
+          <p className="muted">On the PC, <code>dat --root &lt;worker root&gt; worker pair</code> prints a code. Paste it here.</p>
           <label>Name <input disabled={pair.running} aria-label="Worker name" value={pair.name} onChange={(e) => setPair({ ...pair, name: e.target.value })} /></label>
           <label>Jobs at once (1 to 64) <input type="number" min={1} max={64} disabled={pair.running} value={pair.jobs} onChange={(e) => setPair({ ...pair, jobs: Number(e.target.value) })} /></label>
           <label>Pairing code
@@ -364,7 +364,7 @@ export default function Workers({ active }: { active: boolean }) {
       onCancel={(e) => { if (eps?.running) e.preventDefault(); else setEps(null); }}>
       {eps && <>
         <h3>Update {eps.name}’s endpoints</h3>
-        <p className="muted">On {eps.name}, <code>dat worker pair --endpoints</code> prints a code with its new relay, room or address. Paste it here; nothing on the worker changes.</p>
+        <p className="muted">On {eps.name}, <code>dat --root &lt;worker root&gt; worker pair --endpoints</code> prints a code with its new relay, room or address. Paste it here; nothing on the worker changes.</p>
         <label>Endpoints code
           <textarea rows={4} disabled={eps.running} spellCheck={false} placeholder={`${CODE_PREFIX}…`} value={eps.code} onChange={(e) => setEps({ ...eps, code: e.target.value })} />
         </label>
