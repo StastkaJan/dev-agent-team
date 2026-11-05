@@ -105,7 +105,8 @@ pub fn clear_direct_failed(root: &Path, name: &str) {
 
 /// What a dial or handshake failure means (decision 4), by type: a hello refusal is the
 /// worker's (`worker::refusal`); a pin that isn't the worker's is `KeyMismatch`; a 4401 by its
-/// reason; a relay that turned the dial away, a daemon that isn't there, and anything else
+/// reason (sent before Noise, so a relay can forge it: the escalations' texts say so, and any
+/// other reason is cleaned and capped); a relay that turned the dial away, a daemon that isn't there, and anything else
 /// (a dial or timeout error) is `WorkerOffline`. `relay`: the entry has a relay (the error
 /// is that leg's then).
 pub fn classify(name: &str, relay: bool, e: anyhow::Error) -> anyhow::Error {
@@ -124,7 +125,7 @@ pub fn classify(name: &str, relay: bool, e: anyhow::Error) -> anyhow::Error {
                 "clock skew" => ClockSkew { worker: worker() }.into(),
                 "key mismatch" => KeyMismatch { worker: worker() }.into(),
                 // `replayed handshake`: a stamp of this laptop's seen twice, a fluke: retry.
-                other => offline(format!("refused: {other}")),
+                other => offline(format!("refused: {}", peer_text(other))),
             };
         }
         if let Some(r) = c.downcast_ref::<dat_remote::ws::RelayClosed>() {
@@ -136,7 +137,20 @@ pub fn classify(name: &str, relay: bool, e: anyhow::Error) -> anyhow::Error {
     if e.downcast_ref::<link::NoWelcome>().is_some() {
         return offline(link::NoWelcome.to_string());
     }
-    offline(format!("{}unreachable: {e:#}", if relay { "relay " } else { "" }))
+    offline(format!("{}unreachable: {}", if relay { "relay " } else { "" }, super::cli::field(&format!("{e:#}"))))
+}
+
+/// Longest peer-supplied text kept in an error, in characters.
+const PEER_TEXT_MAX: usize = 80;
+
+/// Text a relay may have written (a 4401's close reason comes before Noise: spec §7.1 trusts
+/// the relay with nothing), as one line without control characters, capped.
+fn peer_text(s: &str) -> String {
+    let s = super::cli::field(s);
+    match s.char_indices().nth(PEER_TEXT_MAX) {
+        Some((at, _)) => format!("{}…", &s[..at]),
+        None => s,
+    }
 }
 
 #[cfg(test)]
@@ -273,6 +287,20 @@ mod tests {
         // Through context layers (`DirectFailed(true)` wraps a hello refusal after a dead direct leg).
         let wrapped = anyhow::Error::from(dat_remote::ws::Refused("unknown controller".into())).context(crate::worker::link::DirectFailed(true));
         assert!(c(wrapped).is::<crate::worker::Unpaired>());
+    }
+
+    /// Claude F4: a 4401 comes before Noise, so a relay can send any reason. Its text reaches
+    /// the terminal and the app without control characters, and capped.
+    #[test]
+    fn a_relays_close_reason_is_cleaned_and_capped() {
+        let reason = format!("evil\u{1b}[2J\r\nforged line\u{7}{}", "x".repeat(200));
+        let e = classify("desk", true, dat_remote::ws::Refused(reason).into());
+        let why = &e.downcast_ref::<crate::worker::WorkerOffline>().expect("an unknown reason waits").why;
+        assert!(!why.chars().any(char::is_control), "{why:?}");
+        assert!(why.starts_with("refused: evil[2J forged line") && why.chars().count() <= 100, "{why:?}");
+        // The escalations a relay could forge say so.
+        assert!(crate::worker::Unpaired { worker: "desk".into() }.to_string().contains("or the relay refused the dial"));
+        assert!(crate::worker::ClockSkew { worker: "desk".into() }.to_string().contains("or the relay"));
     }
 
     // ---- Faults through a real relay (spec §8, §12; R1c Task 7) ----

@@ -177,7 +177,8 @@ impl std::fmt::Display for KeyMismatch {
 impl std::error::Error for KeyMismatch {}
 
 /// 4401 `unknown controller`: the worker no longer accepts this laptop (removed, never paired,
-/// or its controllers.json is unreadable: it fails closed).
+/// or its controllers.json is unreadable: it fails closed). A 4401 comes before Noise, so a
+/// relay could send it too (spec §7.1): the text says so.
 #[derive(Debug)]
 pub struct Unpaired {
     pub worker: String,
@@ -186,7 +187,7 @@ pub struct Unpaired {
 impl std::fmt::Display for Unpaired {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         let w = &self.worker;
-        write!(f, "{w} no longer accepts this laptop: pair again (`dat worker pair` on {w}, then `dat worker add {w} --pair <code>` here)")
+        write!(f, "{w} no longer accepts this laptop (or the relay refused the dial): pair again (`dat worker pair` on {w}, then `dat worker add {w} --pair <code>` here)")
     }
 }
 impl std::error::Error for Unpaired {}
@@ -199,7 +200,7 @@ pub struct ClockSkew {
 
 impl std::fmt::Display for ClockSkew {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "this laptop's clock is off from {}'s by more than 10 min: turn on time sync on both (`timedatectl set-ntp true`)", self.worker)
+        write!(f, "this laptop's clock is off from {}'s by more than 10 min (or the relay refused the dial): turn on time sync on both (`timedatectl set-ntp true`)", self.worker)
     }
 }
 impl std::error::Error for ClockSkew {}
@@ -415,11 +416,11 @@ mod tests {
         let w = refusal("desk-pc", &r("no_updater", json!({})));
         assert_eq!(w.downcast_ref::<WorkerRefused>().map(|x| x.kind.as_str()), Some("no_updater"));
         assert_eq!(Unpaired { worker: "desk-pc".into() }.to_string(),
-            "desk-pc no longer accepts this laptop: pair again (`dat worker pair` on desk-pc, then `dat worker add desk-pc --pair <code>` here)");
+            "desk-pc no longer accepts this laptop (or the relay refused the dial): pair again (`dat worker pair` on desk-pc, then `dat worker add desk-pc --pair <code>` here)");
         assert_eq!(KeyMismatch { worker: "desk-pc".into() }.to_string(),
             "desk-pc's key changed or the relay connected another machine; re-pair if the worker was re-keyed (`dat worker pair` on desk-pc, then `dat worker add desk-pc --pair <code> --replace-key` here)");
         assert_eq!(ClockSkew { worker: "desk-pc".into() }.to_string(),
-            "this laptop's clock is off from desk-pc's by more than 10 min: turn on time sync on both (`timedatectl set-ntp true`)");
+            "this laptop's clock is off from desk-pc's by more than 10 min (or the relay refused the dial): turn on time sync on both (`timedatectl set-ntp true`)");
         let u = updating_at_start("desk-pc", "op9", "updating: 0.1.0-alpha.7, waiting for 1 job");
         assert_eq!(u.op.as_deref(), Some("op9"));
         assert_eq!(u.why, "updating dat to 0.1.0-alpha.7, waiting for 1 job", "no double space, no name");

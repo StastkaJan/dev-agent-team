@@ -221,10 +221,11 @@ async fn pair_retrying(c: &super::paircode::WorkerCode, me: &dat_remote::noise::
         let Some(wait) = wait else {
             match refused {
                 Some(why) => anyhow::bail!("{} refused the pairing: {}", c.name, field(&why)),
-                None => return Err(e.context(format!("pairing with {}", c.name))),
+                // Its text may hold a relay's close reason (before Noise): one clean line.
+                None => anyhow::bail!("pairing with {}: {}", c.name, field(&format!("{e:#}"))),
             }
         };
-        eprintln!("pairing with {}: {e:#}; trying again in {} s", c.name, wait.as_secs().max(1));
+        eprintln!("pairing with {}: {}; trying again in {} s", c.name, field(&format!("{e:#}")), wait.as_secs().max(1));
         tokio::time::sleep(wait).await;
     }
 }
@@ -588,7 +589,7 @@ mod tests {
         profile::test_bundle(laptop.path(), &yaml, "{}\n");
         let p = profile::load(laptop.path(), "t").unwrap();
         let rows = check_rows(laptop.path(), &p, "desk", &p.workers["desk"], Duration::from_secs(10)).await;
-        assert!(!rows[0].ok && rows[0].detail.contains("no longer accepts this laptop: pair again"), "{}", rows[0].detail);
+        assert!(!rows[0].ok && rows[0].detail.contains("no longer accepts this laptop (or the relay refused the dial): pair again"), "{}", rows[0].detail);
         assert!(!rows[0].detail.contains("fix:"), "the typed text names its own fix: {}", rows[0].detail);
     }
 
