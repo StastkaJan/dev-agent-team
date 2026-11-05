@@ -78,12 +78,17 @@ pub async fn systemd(root: &Path, dat: &Path) -> Result<String> {
     if out == [MANAGED_BY_SETUP] {
         return Ok(MANAGED_BY_SETUP.into());
     }
-    match sys.linger() {
-        Some(true) => out.push("linger is on".into()),
-        Some(false) => out.push("without linger the worker goes offline when you log out: `loginctl enable-linger $USER`".into()),
-        None => out.push("can't tell whether linger is on: check it yourself (`loginctl enable-linger <user>`), or the worker goes offline when you log out".into()),
-    }
+    out.push(linger_line(sys.linger()).into());
     Ok(out.join("\n"))
+}
+
+/// What the owner is told about linger (spec §4.1 "Boot"), here and by `setup --local`.
+pub(crate) fn linger_line(linger: Option<bool>) -> &'static str {
+    match linger {
+        Some(true) => "linger is on",
+        Some(false) => "without linger the worker goes offline when you log out: `loginctl enable-linger $USER`",
+        None => "can't tell whether linger is on: check it yourself (`loginctl enable-linger <user>`), or the worker goes offline when you log out",
+    }
 }
 
 /// `systemd`'s units and `systemctl` runs, with what daemon.sock said (`seen`) and the systemd

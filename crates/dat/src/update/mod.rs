@@ -12,5 +12,6 @@ pub mod stage;
 pub mod sys;
 pub mod install;
 pub mod drain;
+pub mod local;
 #[cfg(test)]
 pub mod testing;

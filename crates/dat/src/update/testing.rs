@@ -232,6 +232,8 @@ pub struct FakeSystemd {
     pub unit_dir: PathBuf,
     pub journal: String,
     pub on_restart: Mutex<Option<RestartHook>>,
+    /// Runs on `systemctl stop` for each unit (tests end an in-process daemon there).
+    pub on_stop: Mutex<Option<RestartHook>>,
     pub fail_run: AtomicBool,
 }
 
@@ -244,6 +246,7 @@ impl FakeSystemd {
             unit_dir,
             journal: String::new(),
             on_restart: Mutex::new(None),
+            on_stop: Mutex::new(None),
             fail_run: AtomicBool::new(false),
         }
     }
@@ -267,6 +270,9 @@ impl Systemd for FakeSystemd {
             Some("stop") => {
                 for u in units() {
                     self.active.lock().unwrap().remove(&u);
+                    if let Some(f) = self.on_stop.lock().unwrap().as_ref() {
+                        f(&u);
+                    }
                 }
             }
             _ => {}
