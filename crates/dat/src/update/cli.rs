@@ -119,7 +119,7 @@ pub async fn setup_local_cli(root: &Path, json: bool, o: LocalOpts) -> anyhow::R
     let ask = std::io::stdin().is_terminal().then_some(&mut ask as &mut (dyn FnMut(&str) -> bool + Send));
     let mut emit = |v: serde_json::Value| crate::worker::setup::print_step(json, &v);
     let env = LocalEnv {
-        root, layout: &layout, source: Source { asset_root, release }, preflight: &preflight, daemon_answer: &daemon_answer,
+        root, layout: &layout, source: Source { asset_root, exe, release }, preflight: &preflight, daemon_answer: &daemon_answer,
         docker: &docker, systemd: &systemd, daemon_check: &check_daemon, signal: &signal_daemon, ask, emit: &mut emit,
     };
     let ran = setup_local(env, &o).await;
@@ -339,7 +339,7 @@ mod tests {
         let exe = l.dat(&v("0.2.0"));
         assert_eq!(local_layout(&exe, &|_| None).unwrap(), l);
         let asset_root = l.asset_root(&v("0.2.0"));
-        let source = Source { asset_root: asset_root.clone(), release: Some((v("0.2.0"), release_info_for(&v("0.2.0"), &asset_root).unwrap())) };
+        let source = Source { asset_root: asset_root.clone(), exe: exe.clone(), release: Some((v("0.2.0"), release_info_for(&v("0.2.0"), &asset_root).unwrap())) };
 
         let docker = FakeDocker::new();
         let systemd = FakeSystemd::new(base.join("units"));

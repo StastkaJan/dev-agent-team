@@ -33,6 +33,8 @@ pub struct LocalOpts {
 #[derive(Debug, Clone)]
 pub struct Source {
     pub asset_root: PathBuf,
+    /// The running binary, canonical: what a checkout's units run (`target/debug/dat`, `cargo run`'s).
+    pub exe: PathBuf,
     /// `own_release_info(asset_root)`: `None` for a checkout (dev build).
     pub release: Option<(Release, ReleaseInfo)>,
 }
@@ -514,7 +516,7 @@ impl Run<'_> {
         // The unit question comes before step 4 stops anything: a no there leaves the worker as it was.
         let units = match &self.source.release {
             Some(_) => units(&self.root, &self.layout.current_dat(), Some(&self.layout.home)),
-            None => units(&self.root, &self.source.asset_root.join("target/release/dat"), None),
+            None => units(&self.root, &self.source.exe, None),
         };
         let units = self.s.check("units", units)?;
         let differing = differing_units(&self.systemd.unit_dir(), &units);
@@ -727,6 +729,8 @@ mod tests {
         /// The unpacked source tree, outside the home.
         tree: PathBuf,
         src: PathBuf,
+        /// The running binary (`src/target/release/dat` unless a test says otherwise).
+        exe: PathBuf,
         release: Option<(Release, ReleaseInfo)>,
         docker: Arc<FakeDocker>,
         systemd: FakeSystemd,
@@ -756,7 +760,7 @@ mod tests {
         systemd.active.lock().unwrap().insert(DAEMON_UNIT.into());
         let release = release.map(|r| (v(r), release_info_for(&v(r), &src).unwrap()));
         Fx {
-            _dirs: dirs, root, layout, tree: src.clone(), src, release, docker, systemd,
+            _dirs: dirs, root, layout, tree: src.clone(), exe: src.join("target/release/dat"), src, release, docker, systemd,
             log: Mutex::new(vec![]), asked: Mutex::new(vec![]), answer: Mutex::new(None), signals: Mutex::new(vec![]),
             foreign: AtomicBool::new(false),
             daemon: Arc::new(Mutex::new(None)),
@@ -783,6 +787,7 @@ mod tests {
         /// Source release `r` from the unpacked tree (or, with `None`, a checkout).
         fn source(&mut self, r: Option<&str>) {
             self.src = self.tree.clone();
+            self.exe = self.tree.join("target/release/dat");
             self.release = r.map(|r| (v(r), release_info_for(&v(r), &self.src).unwrap()));
         }
 
@@ -821,7 +826,8 @@ mod tests {
             let mut emit = |line: Value| self.log.lock().unwrap().push(line);
             let ask = ask.map(|a| &mut *a as &mut (dyn FnMut(&str) -> bool + Send));
             let env = LocalEnv {
-                root: &self.root, layout: &self.layout, source: Source { asset_root: self.src.clone(), release: self.release.clone() },
+                root: &self.root, layout: &self.layout,
+                source: Source { asset_root: self.src.clone(), exe: self.exe.clone(), release: self.release.clone() },
                 preflight: &pass, daemon_answer: &answer, docker, systemd, daemon_check: &check, signal: &signal, ask,
                 emit: &mut emit,
             };
@@ -1203,7 +1209,7 @@ mod tests {
         let answer = answering(|_| Box::pin(async { Ok(DaemonSeen::Absent) }));
         let mut emit = |line: Value| fx.log.lock().unwrap().push(line);
         let env = LocalEnv {
-            root: &fx.root, layout: &fx.layout, source: Source { asset_root: fx.src.clone(), release: fx.release.clone() },
+            root: &fx.root, layout: &fx.layout, source: Source { asset_root: fx.src.clone(), exe: fx.exe.clone(), release: fx.release.clone() },
             preflight: &no_docker, daemon_answer: &answer, docker: &*fx.docker, systemd: &fx.systemd, daemon_check: &|_, _| Ok(()), signal: &|_, _| Ok(()), ask: None,
             emit: &mut emit,
         };
@@ -1402,10 +1408,11 @@ mod tests {
     #[tokio::test]
     async fn a_checkout_install_replaces_its_differing_unit_only_after_yes() {
         let mut fx = fixture(None);
-        // A checkout install for this root.
+        // A checkout install for this root, from its debug build: the units run that binary.
+        fx.exe = fx.src.join("target/debug/dat");
         assert!(fx.run(&opts(), None).await, "{}", fx.text());
         let checkout_unit = fx.unit(DAEMON_UNIT).unwrap();
-        assert!(checkout_unit.contains(&format!("ExecStart={}/target/release/dat --root", fx.src.display())), "{checkout_unit}");
+        assert!(checkout_unit.contains(&format!("ExecStart={}/target/debug/dat --root", fx.src.display())), "{checkout_unit}");
         assert!(!checkout_unit.contains("Environment="), "{checkout_unit}");
         assert_eq!(fx.state(), State { root: Some(fx.root.clone()), ..Default::default() });
         assert!(fx.docker.tags("dat/box", "dat-").unwrap().is_empty(), "no retained tags");
