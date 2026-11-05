@@ -36,7 +36,7 @@ const fromDrafts = (drafts: any[]): Comment[] =>
     .map((f) => ({ file: f.file, line: f.anchor === "line" ? f.line : null, text: f.comment, source: f.source === "carried" ? undefined : "team", severity: f.severity }));
 
 /// Code review of the team's branch: diff, PR text, line comments, verdict.
-export default function ReviewView({ issueKey }: { issueKey: string }) {
+export default function ReviewView({ issueKey, preview }: { issueKey: string; preview?: { repo: string; id: number } }) {
   const [review, setReview] = useState<Review | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [comments, setComments] = useState<Comment[]>([]);
@@ -53,10 +53,10 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
   const [sheet, setSheet] = useState(false);
 
   const load = () =>
-    invoke<Review>("review", { key: issueKey })
+    invoke<Review>(preview ? "review_preview" : "review", preview ?? { key: issueKey })
       .then((r) => { setReview(r); setError(null); if (r.drafts.length) setComments((c) => (c.length ? c : fromDrafts(r.drafts))); })
       .catch((e) => setError(String(e)));
-  useEffect(() => { load(); }, [issueKey]);
+  useEffect(() => { load(); }, [issueKey, preview?.repo, preview?.id]);
 
   const files = useMemo(() => parseDiff(review?.diff ?? ""), [review?.diff]);
   const [query, setQuery] = useState("");
@@ -90,7 +90,7 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
     return () => { active = false; worker.terminate(); };
   }, [files]);
 
-  if (error) return <p className="muted">{error}</p>;
+  if (error && !review) return <p className="muted">{error}</p>;
   if (!review) return <p className="muted">Loading diff…</p>;
   // Diff order: file order, file-level comments first, then by line.
   const ordered = files.flatMap((f) =>
@@ -111,10 +111,15 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
   type Verdict = "approve" | "request_changes" | "comment" | "skip";
   const submit = async (verdict: Verdict) => {
     setBusy(true);
+    setSent(null);
     try {
-      await invoke("submit_review", { key: issueKey, verdict, summary, comments, head: review.head ?? null });
+      setError(null);
+      if (preview) await invoke("submit_pr_review", { ...preview, verdict, comments, head: review.head ?? "" });
+      else await invoke("submit_review", { key: issueKey, verdict, summary, comments, head: review.head ?? null });
       setSent(review.pr_review
-        ? verdict === "skip" ? "Skipped: nothing posted." : `Submitted: ${comments.length} comment(s) get posted, verdict ${verdict}.`
+        ? verdict === "skip" ? "Skipped: nothing posted." : preview
+          ? `Posted ${comments.length} comment(s), verdict ${verdict}.`
+          : `Submitted: ${comments.length} comment(s) get posted, verdict ${verdict}.`
         : verdict === "approve"
         ? "Approved."
         : "Changes requested. The selected workflow addresses your comments and updates the PR.");
@@ -134,10 +139,10 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
     </p>
     <div className="actions">
       {!narrow && nav}
-      <button disabled={busy} onClick={() => submit("skip")}>Skip</button>
-      <button disabled={busy || comments.length === 0} onClick={() => submit("comment")}>Comment only</button>
-      <button disabled={busy} onClick={() => submit("approve")}>Approve</button>
-      <button className="primary" disabled={busy || comments.length === 0} onClick={() => submit("request_changes")}>
+      <button disabled={busy || !!draft} onClick={() => submit("skip")}>Skip</button>
+      <button disabled={busy || !!draft || comments.length === 0} onClick={() => submit("comment")}>Comment only</button>
+      <button disabled={busy || !!draft} onClick={() => submit("approve")}>Approve</button>
+      <button className="primary" disabled={busy || !!draft || comments.length === 0} onClick={() => submit("request_changes")}>
         Request changes
       </button>
     </div>
@@ -146,10 +151,10 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
     <textarea rows={3} placeholder="Overall comment for the team…" value={summary} onChange={(e) => setSummary(e.target.value)} />
     <div className="actions">
       {!narrow && nav}
-      <button disabled={busy} onClick={() => submit("approve")}>Approve</button>
+      <button disabled={busy || !!draft} onClick={() => submit("approve")}>Approve</button>
       <button
         className="primary"
-        disabled={busy || (!summary.trim() && comments.length === 0)}
+        disabled={busy || !!draft || (!summary.trim() && comments.length === 0)}
         onClick={() => submit("request_changes")}
       >
         Request changes
@@ -174,13 +179,14 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
   };
 
   return (
-    <div className="review">
+    <div className="review" inert={busy}>
+      {error && <div className="error" role="alert">{error}</div>}
       {review.pr_review && review.provider === "gitlab" && <p className="muted">GitLab: “Request changes” removes your approval and posts a note; it does not set a blocking review verdict.</p>}
       <section>
         <div className="toolbar">
           <span>
-            <code>{review.branch}</code> vs <code>{review.base.slice(0, 8)}</code>
-            {review.scope === "pr" && <> (the full PR diff at the team's current pass{review.since ? <>; that pass looked only at commits since <code>{review.since.slice(0, 8)}</code></> : null})</>}
+            <code>{review.branch}</code> vs <code>{preview ? review.base : review.base.slice(0, 8)}</code>
+            {!preview && review.scope === "pr" && <> (the full PR diff at the team's current pass{review.since ? <>; that pass looked only at commits since <code>{review.since.slice(0, 8)}</code></> : null})</>}
             {review.scope === "checkpoint" && <> (the last checkpoint fetched from the worker, <code>{review.checkpoint?.slice(0, 8)}</code>)</>}
             {review.scope === "worktree" && review.incremental && <> (only what came after the last push to the PR)</>} ·{" "}
             {files.length} files, +{files.reduce((a, f) => a + f.adds, 0)} −{files.reduce((a, f) => a + f.dels, 0)}
@@ -319,7 +325,7 @@ function FileDiff(props: {
   comments: Comment[];
   focus: Comment | null;
   draft: Comment | null;
-  onLine: (line: number) => void;
+  onLine?: (line: number | null) => void;
   onDraft: (text: string) => void;
   onSave: () => void;
   onCancel: () => void;
@@ -349,6 +355,7 @@ function FileDiff(props: {
         <span className="caret">{open ? "▾" : "▸"}</span> <b>{file.path}</b>{" "}
         <span className="add-n">+{file.adds}</span> <span className="del-n">−{file.dels}</span>
         {comments.length > 0 && <span className="badge">{comments.length}</span>}
+        {props.onLine && <button className="chip" onClick={(e) => { e.stopPropagation(); setOpen(true); props.onLine?.(null); }}>Comment on file</button>}
       </div>
       {open && narrow && comments.filter((c) => c.line == null).map((c, ci) => (
         <Marker key={`f${ci}`} comments={[c]} focus={focus} label="file" onClick={() => props.onEdit(c)} />
@@ -375,7 +382,7 @@ function FileDiff(props: {
             const here = comments.filter((c) => c.line === n && l.kind !== "del");
             return (
               <div key={li}>
-                <div className={`dl dl-${l.kind}${narrow ? " dl-narrow" : ""}${query && l.text.toLowerCase().includes(query) ? " dl-search-match" : ""}${searchHit?.hunk === hi && searchHit.line === li ? " dl-search-current" : ""}`} onClick={() => props.onLine(n)} title="Comment on this line">
+                <div className={`dl dl-${l.kind}${narrow ? " dl-narrow" : ""}${query && l.text.toLowerCase().includes(query) ? " dl-search-match" : ""}${searchHit?.hunk === hi && searchHit.line === li ? " dl-search-current" : ""}`} onClick={() => l.kind !== "del" && props.onLine?.(n)} title={props.onLine && l.kind !== "del" ? "Comment on this line" : undefined}>
                   {narrow ? <span className="ln">{l.new ?? l.old ?? ""}</span> : <>
                     <span className="ln">{l.old ?? ""}</span>
                     <span className="ln">{l.new ?? ""}</span>
@@ -383,7 +390,7 @@ function FileDiff(props: {
                   <span className="sign">{l.kind === "add" ? "+" : l.kind === "del" ? "−" : " "}</span>
                   {code[hi][li]}
                 </div>
-                {narrow && here.length > 0 && <Marker comments={here} focus={focus} onClick={() => props.onLine(n)} />}
+                {narrow && here.length > 0 && <Marker comments={here} focus={focus} onClick={() => props.onLine?.(n)} />}
                 {!narrow && here.map((c, ci) => (
                   <div key={ci} className={`line-comment${c === focus ? " focused" : ""}`}>
                     {c.source === "team" && <span className="muted small">team · {c.severity} · </span>}

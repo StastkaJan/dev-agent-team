@@ -194,6 +194,10 @@ enum Cmd {
     },
     /// Open PRs where I'm a reviewer, across the profile's repos (JSON).
     ReviewRequests,
+    /// Preview a PR diff without starting a team review (JSON).
+    ReviewPreview { repo: String, id: u64 },
+    /// Submit a personal PR review from JSON on stdin, without running agents.
+    ReviewSubmit { repo: String, id: u64 },
     /// Hand someone else's PR to the team for review (§3.5).
     Review {
         repo: String, id: u64,
@@ -766,6 +770,23 @@ async fn main() -> Result<()> {
             let profile = profile::load(&root, &profile::active_name(&root))?;
             anyhow::ensure!(profile.features().reviews, "reviews app package is disabled for this profile");
             println!("{}", review::list_requests(&root, &profile, &conn).await);
+        }
+        Cmd::ReviewPreview { repo, id } => {
+            let profile = profile::load(&root, &profile::active_name(&root))?;
+            anyhow::ensure!(profile.features().reviews, "reviews app package is disabled for this profile");
+            let r = profile.repos.get(&repo).with_context(|| format!("repo {repo} not in profile"))?;
+            let vcs = vcs::Vcs::for_repo(&root, r)?;
+            let info = vcs.pr_info(r, &repo, id).await?;
+            let source = r.ensure_source(&root, &repo).await?;
+            let (diff, head) = review::preview_diff(&source, &vcs.fetch_ref(id, &info.branch), &info.dest)?;
+            println!("{}", json!({"diff": diff, "base": info.dest, "branch": info.branch,
+                "pr_url": info.url, "pr_body": null, "incremental": false, "pr_review": true,
+                "head": head, "provider": r.vcs, "drafts": [], "scope": "pr"}));
+        }
+        Cmd::ReviewSubmit { repo, id } => {
+            let profile = profile::load(&root, &profile::active_name(&root))?;
+            anyhow::ensure!(profile.features().reviews, "reviews app package is disabled for this profile");
+            review::submit_manual(&root, &profile, &repo, id, serde_json::from_reader(std::io::stdin())?).await?;
         }
         Cmd::Review { repo, id, package, subagents, codex, no_claude, instructions, on } => {
             let selection = packages::select_review(&root, &package, subagents, !no_claude, codex)?;

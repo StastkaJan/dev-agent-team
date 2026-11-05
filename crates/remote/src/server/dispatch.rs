@@ -80,6 +80,11 @@ pub async fn dispatch(host: Arc<Host>, call: &str, args: Value) -> Result<Value,
         }
         "review" => json(host.review(arg(&args, "key")?).await?),
         "review_requests" => json(host.review_requests().await?),
+        "review_preview" => json(host.review_preview(arg(&args, "repo")?, arg(&args, "id")?).await?),
+        "submit_pr_review" => {
+            host.submit_pr_review(arg(&args, "repo")?, arg(&args, "id")?, arg(&args, "verdict")?, arg(&args, "comments")?, arg(&args, "head")?).await?;
+            Ok(Value::Null)
+        }
         "packages" => json(host.packages().await?),
         "app_packages" => json(host.app_packages().await?),
         "start_review" => {

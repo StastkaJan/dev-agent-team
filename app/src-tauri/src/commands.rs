@@ -64,6 +64,8 @@ remote_commands! {
     submit_review(key: String, verdict: String, summary: String, comments: Value, head: Option<String>);
     findings(key: Option<String>);
     review_requests();
+    review_preview(repo: String, id: u64);
+    submit_pr_review(repo: String, id: u64, verdict: String, comments: Value, head: String);
     start_review(repo: String, id: u64, package: Option<String>, subagents: Option<bool>, claude: Option<bool>, codex: Option<bool>, instructions: Option<String>, host: Option<String>);
     hosts(repo: Option<String>, review: Option<bool>);
     move_run(key: String, host: String);

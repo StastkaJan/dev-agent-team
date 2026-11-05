@@ -13,7 +13,9 @@ await build({
         export const useMemo = (fn, deps) => globalThis.hooks.memo(fn, deps);
         export const useEffect = (fn, deps) => globalThis.hooks.effect(fn, deps);
         export const useRef = (current) => globalThis.hooks.memo(() => ({ current }), []);`
-        : path.includes("/core") ? 'export const invoke = (...args) => { globalThis.lastRequest = args; return Promise.resolve(globalThis.review); };' 
+        : path.includes("/core") ? `export const invoke = (...args) => { globalThis.lastRequest = args;
+          if (args[0] === "submit_pr_review") return globalThis.submitError ? Promise.reject(globalThis.submitError) : Promise.resolve(null);
+          return Promise.resolve(globalThis.review); };`
         : 'export const Link = () => null, useNarrow = () => false;',
     }));
   } }],
@@ -170,6 +172,57 @@ assert.ok(fileTree.some((n) => n.props?.className === "hunk"));
 const plain = renderFile({ ...props, highlighted: undefined });
 assert.notEqual(plain[0], code[0]);
 assert.ok(plain.every((node) => !node.props.dangerouslySetInnerHTML));
+
+// A personal PR review uses the same comment editor and submits directly, retaining drafts on errors.
+slots.forEach((slot) => slot.cleanup?.());
+slots.length = 0;
+index = 0;
+globalThis.review = { ...globalThis.review, pr_review: true, head: "reviewed-head" };
+ReviewView({ issueKey: "repo-pr7", preview: { repo: "repo", id: 7 } });
+pending.splice(0).forEach((fn) => fn());
+await flush();
+index = 0;
+let preview = nodes(ReviewView({ issueKey: "repo-pr7", preview: { repo: "repo", id: 7 } }));
+assert.deepEqual(globalThis.lastRequest, ["review_preview", { repo: "repo", id: 7 }]);
+assert.ok(fileNode(preview));
+assert.equal(typeof file(preview).onLine, "function");
+assert.ok(preview.some((n) => n.props?.className === "verdict"));
+const renderPreview = () => {
+  index = 0;
+  const tree = nodes(ReviewView({ issueKey: "repo-pr7", preview: { repo: "repo", id: 7 } }));
+  pending.splice(0).forEach((fn) => fn());
+  return tree;
+};
+file(preview).onLine(1);
+preview = renderPreview();
+assert.equal(file(preview).draft.line, 1);
+file(preview).onDraft("Please check this");
+preview = renderPreview();
+assert.ok(preview.find((n) => n.type === "button" && n.props.children === "Approve").props.disabled,
+  "save or cancel an open draft before submitting");
+file(preview).onSave();
+preview = renderPreview();
+assert.equal(file(preview).comments.length, 1);
+assert.equal(file(preview).comments[0].text, "Please check this");
+const commentButton = () => preview.find((n) => n.type === "button" && n.props.children === "Comment only");
+assert.ok(!commentButton().props.disabled);
+globalThis.submitError = "PR changed: reload the diff";
+await commentButton().props.onClick();
+preview = renderPreview();
+assert.ok(preview.some((n) => n.props?.role === "alert"));
+assert.equal(file(preview).comments.length, 1, "submission failures must retain editable comments");
+assert.equal(typeof file(preview).onLine, "function");
+globalThis.submitError = null;
+await commentButton().props.onClick();
+preview = renderPreview();
+assert.deepEqual(globalThis.lastRequest, ["submit_pr_review", {
+  repo: "repo", id: 7, verdict: "comment", head: "reviewed-head",
+  comments: [{file: "main.rs", line: 1, text: "Please check this"}],
+}]);
+assert.equal(file(preview).comments.length, 0);
+assert.ok(preview.some((n) => n.props?.className === "ok" && n.props.children.includes("Posted")));
+slots.forEach((slot) => slot.cleanup?.());
+pending.length = 0;
 
 // Exercise the actual worker with a large diff in a separate thread.
 const bundled = await build({

@@ -211,6 +211,16 @@ impl Host {
         Ok(v)
     }
 
+    /// Live PR diff without creating a team run.
+    pub async fn review_preview(&self, repo: String, id: u64) -> Result<Value, String> {
+        self.dat_json(vec!["review-preview".into(), "--".into(), repo, id.to_string()]).await
+    }
+
+    pub async fn submit_pr_review(&self, repo: String, id: u64, verdict: String, comments: Value, head: String) -> Result<(), String> {
+        let input = serde_json::json!({"head": head, "verdict": verdict, "comments": comments});
+        self.dat_input(vec!["review-submit".into(), "--".into(), repo, id.to_string()], Some(input.to_string())).await.map(|_| ())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn start_review(&self, repo: String, id: u64, package: Option<String>, subagents: Option<bool>, claude: Option<bool>, codex: Option<bool>, instructions: Option<String>, host: Option<String>) -> Result<(), String> {
         let mut args = vec!["review".into(), package_arg(package)];
@@ -427,6 +437,26 @@ mod tests {
         let long = format!("{}é{}", "a".repeat(10), "b".repeat(2047));
         let m = setup_failure("signal: 9", &long);
         assert!(m.ends_with(&"b".repeat(2047)) && m.contains(": …"), "{m}");
+    }
+
+    #[tokio::test]
+    async fn review_preview_passes_repo_as_a_positional_argument() {
+        let t = TestHost::new();
+        t.fake_dat_recording(r#"printf '%s' '{"diff":"code"}'"#);
+        let result = t.host.review_preview("--help".into(), 7).await.unwrap();
+        assert_eq!(result["diff"], "code");
+        assert_eq!(t.argv(), ["review-preview", "--", "--help", "7"]);
+    }
+
+    #[tokio::test]
+    async fn personal_review_keeps_repo_and_comment_text_as_data() {
+        let t = TestHost::new();
+        t.fake_dat_recording("cat > \"$root/input\"");
+        let comments = serde_json::json!([{"file":"src/code.rs", "line":3, "text":"check `this`\nand $that"}]);
+        t.host.submit_pr_review("--help".into(), 7, "comment".into(), comments.clone(), "abc".into()).await.unwrap();
+        assert_eq!(t.argv(), ["review-submit", "--", "--help", "7"]);
+        let input: Value = serde_json::from_slice(&std::fs::read(t.dir.path().join("input")).unwrap()).unwrap();
+        assert_eq!(input, serde_json::json!({"verdict":"comment", "head":"abc", "comments":comments}));
     }
 
     #[tokio::test]

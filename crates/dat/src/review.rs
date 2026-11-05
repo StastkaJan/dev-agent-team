@@ -1035,6 +1035,90 @@ pub async fn all_requests(root: &Path, profile: &crate::profile::Profile) -> (Ve
     (found, errors)
 }
 
+/// Fetch into private temporary refs: viewing a PR never changes a team's pinned pass.
+pub fn preview_diff(source: &Path, provider_ref: &str, dest: &str) -> Result<(String, String)> {
+    let key = format!("preview-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos());
+    let result = (|| {
+        let pins = git::fetch_pr(source, &key, 1, provider_ref, dest, None)?;
+        let diff = git::diff_refs(source, &pins.merge_base, &pins.head)?;
+        anyhow::ensure!(diff.len() <= 16 << 20, "diff is too large to review in the app (more than 16 MiB)");
+        Ok((diff, pins.head))
+    })();
+    let cleanup = git::drop_review_refs(source, &key, 2);
+    let diff = result?;
+    cleanup?;
+    Ok(diff)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ManualSubmission {
+    pub head: String,
+    pub verdict: String,
+    pub comments: Vec<ManualComment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ManualComment {
+    pub file: String,
+    pub line: Option<u64>,
+    pub text: String,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct ManualPosted {
+    comments: Vec<ManualComment>,
+    verdict: Option<String>,
+}
+
+/// A personal review posts through the same provider API, without creating or changing a team run.
+pub async fn submit_manual(root: &Path, profile: &crate::profile::Profile, name: &str, id: u64, submission: ManualSubmission) -> Result<()> {
+    let ManualSubmission { head, verdict, mut comments } = submission;
+    anyhow::ensure!(["approve", "request_changes", "comment", "skip"].contains(&verdict.as_str()), "unknown verdict {verdict}");
+    if verdict == "skip" { return Ok(()); }
+    anyhow::ensure!(git::valid_sha(&head), "reload the review: its commit id is missing or invalid");
+    let repo = profile.repos.get(name).with_context(|| format!("repo {name} not in profile"))?;
+    let vcs = Vcs::for_repo(root, repo)?;
+    let info = vcs.pr_info(repo, name, id).await?;
+    anyhow::ensure!(info.state == "OPEN", "PR is no longer open ({})", info.state);
+    let source = repo.ensure_source(root, name).await?;
+    let (diff, live_head) = preview_diff(&source, &vcs.fetch_ref(id, &info.branch), &info.dest)?;
+    anyhow::ensure!(head == live_head && (info.head.is_empty() || head.starts_with(&info.head)),
+        "PR changed since you opened it: nothing posted; reload the diff and check your draft comments");
+    let anchors = new_side_lines(&diff);
+    for comment in &mut comments {
+        comment.text = comment.text.trim().to_string();
+        let lines = anchors.get(&comment.file).context("comment file is outside the current diff")?;
+        anyhow::ensure!(!comment.text.is_empty(), "comment is empty");
+        anyhow::ensure!(comment.line.is_none_or(|line| lines.contains(&line)), "comment line is outside the current diff");
+    }
+    anyhow::ensure!(verdict != "comment" || !comments.is_empty(), "add a comment before submitting");
+    // A separate journal leaves running team reviews alone and resumes after a partial post.
+    use sha2::{Digest, Sha256};
+    let key: String = Sha256::digest(format!("{}:{name}:{id}:{head}", profile.name)).iter().map(|b| format!("{b:02x}")).collect();
+    let dir = root.join("data/reviews/manual");
+    std::fs::create_dir_all(&dir)?;
+    let lock = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(format!("{key}.lock")))?;
+    lock.try_lock().context("this PR review is already being submitted; retry when it finishes")?;
+    let path = dir.join(format!("{key}.json"));
+    let mut posted: ManualPosted = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => ManualPosted::default(),
+        Err(error) => return Err(error.into()),
+    };
+    for comment in comments {
+        if posted.comments.contains(&comment) { continue; }
+        vcs.post_comment(repo, name, id, &head, &comment.file, comment.line, &comment.text).await?;
+        posted.comments.push(comment);
+        crate::settings::atomic_write(&path, &serde_json::to_vec(&posted)?, true)?;
+    }
+    if matches!(verdict.as_str(), "approve" | "request_changes") && posted.verdict.as_deref() != Some(&verdict) {
+        vcs.set_review(repo, name, id, &head, &verdict).await?;
+        posted.verdict = Some(verdict);
+        crate::settings::atomic_write(&path, &serde_json::to_vec(&posted)?, true)?;
+    }
+    Ok(())
+}
+
 /// `dat review-requests`: open PRs where I'm a reviewer, across the profile's repos.
 pub async fn list_requests(root: &Path, profile: &crate::profile::Profile, conn: &Connection) -> Value {
     let (found, errors) = all_requests(root, profile).await;
@@ -1057,6 +1141,104 @@ pub async fn list_requests(root: &Path, profile: &crate::profile::Profile, conn:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_shows_code_without_changing_checkout_or_review_refs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git").current_dir(source).args(args).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        std::fs::write(source.join("code.rs"), "old\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "base"]);
+        let base = run(&["rev-parse", "HEAD"]);
+        run(&["checkout", "-qb", "feature"]);
+        std::fs::write(source.join("code.rs"), "new\n").unwrap();
+        run(&["commit", "-qam", "change"]);
+        run(&["checkout", "-q", "main"]);
+        run(&["update-ref", "refs/dat/repo-pr7/1/head", &base]);
+        let before = run(&["show-ref"]);
+        let (diff, head) = preview_diff(source, "feature", "main").unwrap();
+        assert_eq!(head, run(&["rev-parse", "feature"]));
+        assert!(diff.contains("-old\n+new"));
+        assert_eq!(run(&["show-ref"]), before);
+        assert_eq!(run(&["branch", "--show-current"]), "main");
+        assert_eq!(std::fs::read_to_string(source.join("code.rs")).unwrap(), "old\n");
+        assert!(preview_diff(source, "feature", "missing").is_err());
+        assert_eq!(run(&["show-ref"]), before, "failed previews clean partial pins too");
+    }
+
+    #[tokio::test]
+    async fn manual_review_posts_once_and_rejects_invalid_or_stale_comments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let source = root.join("source");
+        std::fs::create_dir(&source).unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git").current_dir(&source).args(args).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        std::fs::write(source.join("code.rs"), "old\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "base"]);
+        run(&["checkout", "-qb", "feature"]);
+        std::fs::write(source.join("code.rs"), "new\n").unwrap();
+        run(&["commit", "-qam", "change"]);
+        let head = run(&["rev-parse", "HEAD"]);
+        run(&["checkout", "-q", "main"]);
+        let mut profile: crate::profile::Profile = serde_yaml::from_str(&format!("name: test\n{}", include_str!("../../../profiles/default/profile.yaml"))).unwrap();
+        let repo = serde_json::from_value(json!({"vcs": "local", "source": source, "base": "main"})).unwrap();
+        profile.repos.insert("demo".into(), repo);
+        let dir = root.join("data/local/prs/demo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = dir.join("7.json");
+        std::fs::write(&record, json!({"pr": {"id": 7, "url": "local://demo/pr/7"}, "branch": "feature", "dest": "main", "state": "OPEN"}).to_string()).unwrap();
+        let comment = json!({"file": "code.rs", "line": 1, "text": " Please check this "});
+        let submission = |verdict: &str, comments: Value| serde_json::from_value(json!({"head": head, "verdict": verdict, "comments": comments})).unwrap();
+        let log = dir.join("7.review.jsonl");
+        // Validate every comment before posting the first one.
+        assert!(submit_manual(root, &profile, "demo", 7, submission("comment", json!([comment, {"file":"code.rs", "line":99, "text":"invalid"}]))).await.is_err());
+        assert!(!log.exists());
+        assert!(submit_manual(root, &profile, "demo", 7, submission("unknown", json!([]))).await.is_err());
+        assert!(submit_manual(root, &profile, "demo", 7, submission("comment", json!([]))).await.is_err());
+        for _ in 0..2 {
+            submit_manual(root, &profile, "demo", 7, submission("request_changes", json!([comment]))).await.unwrap();
+        }
+        let posted = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(posted.lines().count(), 1, "retry must not duplicate comments");
+        let posted: Value = serde_json::from_str(posted.trim()).unwrap();
+        assert_eq!(posted["text"], "Please check this");
+        assert_eq!(posted["head"], head);
+        let rec: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        assert_eq!(rec["my_review"], "request_changes");
+        submit_manual(root, &profile, "demo", 7, submission("approve", json!([]))).await.unwrap();
+        let rec: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        assert_eq!(rec["my_review"], "approve");
+        let lock_path = std::fs::read_dir(root.join("data/reviews/manual")).unwrap()
+            .map(|entry| entry.unwrap().path()).find(|path| path.extension().is_some_and(|ext| ext == "lock")).unwrap();
+        let lock = std::fs::File::open(lock_path).unwrap();
+        lock.try_lock().unwrap();
+        assert!(submit_manual(root, &profile, "demo", 7, submission("approve", json!([]))).await.unwrap_err().to_string().contains("already being submitted"));
+        drop(lock);
+        run(&["checkout", "-q", "feature"]);
+        std::fs::write(source.join("code.rs"), "newer\n").unwrap();
+        run(&["commit", "-qam", "new head"]);
+        run(&["checkout", "-q", "main"]);
+        let error = submit_manual(root, &profile, "demo", 7, submission("approve", json!([comment]))).await.unwrap_err();
+        assert!(error.to_string().contains("PR changed"));
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+        assert!(!root.join("data/state.db").exists(), "manual reviews do not create team runs");
+    }
 
     #[test]
     fn ticket_keys() {
