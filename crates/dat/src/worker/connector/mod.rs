@@ -64,6 +64,10 @@ pub enum Listen {
 /// Unauthenticated handshakes at once, in all and per origin (spec §4.2).
 const MAX_HANDSHAKES: usize = 64;
 const MAX_HANDSHAKES_PER_ORIGIN: usize = 8;
+/// Pairing connections past their handshake (the `pair` request, the owner's answer, the
+/// reply) at once, in all and per origin: a code holder's held connections stay bounded.
+const MAX_PAIRINGS: usize = 16;
+const MAX_PAIRINGS_PER_ORIGIN: usize = 4;
 /// Refusal lines per window; the rest are counted (as the phone server does).
 const REFUSALS_PER_WINDOW: u32 = 20;
 const REFUSAL_WINDOW: Duration = Duration::from_secs(60);
@@ -93,13 +97,15 @@ enum Origin {
     Room,
 }
 
-/// The pre-auth gate (the phone server's): 64 handshakes in all, 8 per IP and for the room.
+/// A bounded pool of slots: the pre-auth gate (the phone server's: 64 handshakes in all, 8
+/// per IP and for the room), and the pairings' (16 and 4).
 struct Gates {
     all: Arc<Semaphore>,
     per: Arc<Mutex<HashMap<Origin, usize>>>,
+    per_max: usize,
 }
 
-/// A slot for one unauthenticated handshake; freed when dropped.
+/// A slot of a `Gates`; freed when dropped.
 struct Gate {
     _permit: OwnedSemaphorePermit,
     origin: Origin,
@@ -119,14 +125,14 @@ impl Drop for Gate {
 }
 
 impl Gates {
-    fn new() -> Gates {
-        Gates { all: Arc::new(Semaphore::new(MAX_HANDSHAKES)), per: Arc::new(Mutex::new(HashMap::new())) }
+    fn new(all: usize, per_max: usize) -> Gates {
+        Gates { all: Arc::new(Semaphore::new(all)), per: Arc::new(Mutex::new(HashMap::new())), per_max }
     }
 
     /// A slot, or None when the global cap or the origin's is reached.
     fn admit(&self, origin: Origin) -> Option<Gate> {
         let mut m = self.per.lock().unwrap_or_else(|e| e.into_inner());
-        if m.get(&origin).is_some_and(|n| *n >= MAX_HANDSHAKES_PER_ORIGIN) {
+        if m.get(&origin).is_some_and(|n| *n >= self.per_max) {
             return None;
         }
         let permit = self.all.clone().try_acquire_owned().ok()?;
@@ -185,6 +191,8 @@ pub(crate) struct Ctx {
     allowed: watch::Sender<Allowed>,
     replay: Mutex<files::Replay>,
     gates: Gates,
+    /// Pairing connections past their handshake.
+    pairings: Gates,
     refusals: Mutex<Refusals>,
     tuning: Tuning,
     /// Held across `refresh`'s load and swap: two refreshes racing could otherwise publish an
@@ -602,11 +610,19 @@ async fn pairing<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(ctx: Arc<Ct
 /// the daemon with no deadline.
 async fn admit_link<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(ctx: Arc<Ctx>, link: WsLink<S>, gate: Gate, deadline: Instant, label: &str) {
     let admitted = tokio::time::timeout_at(deadline, admission(&ctx, link)).await;
+    let origin = gate.origin;
     drop(gate);
     let a = match admitted {
         Ok(Ok(Some(Admission::Device(a)))) => a,
-        // The owner's confirmation takes its time: the pairing has bounds of its own.
-        Ok(Ok(Some(Admission::Pairing(s, secret)))) => {
+        // The owner's confirmation takes its time: the pairing has bounds of its own, and a
+        // slot of the pairings' pool from here to its end.
+        Ok(Ok(Some(Admission::Pairing(mut s, secret)))) => {
+            let Some(_slot) = ctx.pairings.admit(origin) else {
+                ctx.refused(format!("refused pairing {label}: too many pairing attempts at once"));
+                let why = "too many pairing attempts at once; try again in a minute".to_string();
+                let _ = tokio::time::timeout(Duration::from_secs(2), link::send_ctl(&mut s, &Ctl::Refused { why })).await;
+                return;
+            };
             if let Err(e) = pairing(ctx.clone(), s, secret).await {
                 ctx.refused(format!("refused pairing {label}: {e:#}"));
             }
@@ -790,7 +806,8 @@ pub(crate) async fn serve_with(root: &Path, listen: Listen, tuning: Tuning, read
         key,
         allowed: watch::channel(Allowed::new()).0,
         replay: Mutex::new(files::Replay::new()),
-        gates: Gates::new(),
+        gates: Gates::new(MAX_HANDSHAKES, MAX_HANDSHAKES_PER_ORIGIN),
+        pairings: Gates::new(MAX_PAIRINGS, MAX_PAIRINGS_PER_ORIGIN),
         refusals: Mutex::new(Refusals::new(std::time::Instant::now())),
         tuning,
         refreshing: Mutex::new(()),
@@ -1635,6 +1652,32 @@ mod tests {
         let laptop = Keypair::generate();
         w.admit(&laptop, "laptop").await;
         assert_eq!(w.open(&laptop, &w.endpoints(true, false)).await.unwrap().welcome.worker, cli::code_name(&hostname()));
+    }
+
+    /// A code holder that completes XX and never sends `pair` holds a pairing slot, not a
+    /// pre-auth one: at most 4 at once per origin, and ordinary connections are still served.
+    #[tokio::test]
+    async fn withheld_pair_requests_are_bounded_and_block_nobody_else() {
+        let w = PairedWorker::start(false).await;
+        let (_s, code) = session(&w, 300).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        let secret = code.secret_bytes().unwrap();
+        let mut held = vec![];
+        for _ in 0..8 {
+            let link = dat_remote::ws::dial_path(&w.direct, "/v1/worker").await.unwrap();
+            let s = dat_remote::noise::connect_pair_keys(link, &Keypair::generate(), &worker_key(&w), &secret, Purpose::Worker).await.unwrap();
+            held.push(s);
+        }
+        let mut refused = 0;
+        for s in held.iter_mut() {
+            if let Ok(Ok(Some(Ctl::Refused { why }))) = tokio::time::timeout(Duration::from_secs(1), link::recv_ctl(s)).await {
+                assert!(why.contains("too many pairing attempts"), "{why}");
+                refused += 1;
+            }
+        }
+        assert_eq!(refused, 4, "4 wait for their pair request, the others are turned away");
+        w.open(&laptop, &w.endpoints(true, false)).await.expect("an ordinary connection is served meanwhile");
     }
 
     /// A stale direct address that now answers 426 (it serves something else) is no verdict:
