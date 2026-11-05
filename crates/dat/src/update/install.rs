@@ -4,7 +4,7 @@ use std::path::{Component, Path};
 
 use anyhow::{bail, Context, Result};
 
-use super::layout::{sync_dir, Layout};
+use super::layout::{is_temporary, sync_dir, Layout};
 use super::manifest::{Policy, ReleaseInfo};
 use super::sys::{Docker, CONNECTOR_UNIT, DAEMON_UNIT};
 use super::version::Release;
@@ -14,7 +14,7 @@ use crate::worker::status::SETUP_IMAGES;
 const SOURCE_PARTS: [&str; 3] = ["release/policy.json", "images", "target/release/dat-proxy"];
 
 /// Copies the release tree at `asset_root` (an unpacked tarball's `dev-agent-team/`, anywhere)
-/// into `releases/<v>.partial-local/dev-agent-team`, writes `release.json` (decision 4), renames
+/// into `releases/.partial-<v>-local/dev-agent-team`, writes `release.json` (decision 4), renames
 /// to `releases/<v>`. Reuses an existing `releases/<v>` whose release.json equals `info`; when
 /// `asset_root` **is** `l.asset_root(v)` (a re-run from `current/…`) it copies nothing.
 pub fn copy_release(l: &Layout, v: &Release, asset_root: &Path, info: &ReleaseInfo) -> Result<()> {
@@ -45,8 +45,8 @@ pub fn copy_release(l: &Layout, v: &Release, asset_root: &Path, info: &ReleaseIn
     }
     // A differing `releases/<v>` is moved aside in one step, the new one renamed in, and only
     // then is the old one removed: `releases/<v>` is never half there, and a failed removal
-    // leaves a `.partial-stale` that `retain` sweeps.
-    let stale = l.partial(v, "stale");
+    // leaves a `.stale-<v>` that `retain` sweeps.
+    let stale = l.stale(v);
     if replacing {
         remove_any(&stale)?;
         std::fs::rename(&dest, &stale).with_context(|| format!("moving {} aside", dest.display()))?;
@@ -175,8 +175,9 @@ pub fn check_source(asset_root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Retention (spec §9.3, "current and previous, exactly"): removes every `releases/*` not of a
-/// version in `keep`, every `*.partial-*` except `in_flight` (the open attempt's, if any), and
+/// Retention (spec §9.3, "current and previous, exactly"): removes every `releases/<v>` not of a
+/// version in `keep`, every temporary tree (`.partial-*`, `.stale-*`) except `in_flight` (the open
+/// attempt's, if any), leaves any other name alone, and removes
 /// **every** `<image>:dat-<v>` tag whose `v` isn't in `keep`, whether or not its directory still
 /// exists (round-2 ab-N4). Used by `setup --local` and by R2c's commit and rollback.
 pub fn retain(l: &Layout, d: &dyn Docker, keep: &[&Release], in_flight: Option<&Path>) -> Result<()> {
@@ -191,8 +192,12 @@ pub fn retain(l: &Layout, d: &dyn Docker, keep: &[&Release], in_flight: Option<&
             for e in entries {
                 let e = e.with_context(|| format!("reading {}", l.releases().display()))?;
                 let name = e.file_name().to_string_lossy().into_owned();
-                let stays = if name.contains(".partial-") { in_flight == Some(e.path().as_path()) } else { kept(&name) };
-                if !stays {
+                let goes = if is_temporary(&name) {
+                    in_flight != Some(e.path().as_path())
+                } else {
+                    Release::parse(&name).is_ok() && !kept(&name)
+                };
+                if goes {
                     remove_any(&e.path())?;
                 }
             }
@@ -354,7 +359,7 @@ mod tests {
         assert!(format!("{e:#}").contains("images/etc"), "{e:#}");
         assert!(!l.release(&v("0.3.0")).exists());
         let left: Vec<_> = std::fs::read_dir(l.releases()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
-        assert!(left.iter().all(|n| n == "0.2.0" || n == "0.3.0.partial-local"), "{left:?}");
+        assert!(left.iter().all(|n| n == "0.2.0" || n == ".partial-0.3.0-local"), "{left:?}");
         // A relative link that climbs out is refused too.
         std::fs::remove_file(bsrc.join("images/etc")).unwrap();
         std::os::unix::fs::symlink("../../../x", bsrc.join("images/up")).unwrap();
@@ -406,7 +411,7 @@ mod tests {
         copy_release(&l, &v("0.2.0"), &src, &other).unwrap();
         assert_eq!(l.release_info(&v("0.2.0")), Some(other.clone()));
         assert!(!l.asset_root(&v("0.2.0")).join("old").exists(), "a fresh copy");
-        assert!(!l.partial(&v("0.2.0"), "stale").exists() && !l.partial(&v("0.2.0"), "local").exists());
+        assert!(!l.stale(&v("0.2.0")).exists() && !l.partial(&v("0.2.0"), "local").exists());
         // The current release is never replaced in place.
         l.swap_current(&v("0.2.0")).unwrap();
         let e = copy_release(&l, &v("0.2.0"), &src, &info("0.2.0")).unwrap_err().to_string();
@@ -492,7 +497,7 @@ mod tests {
             n.sort();
             n
         };
-        assert_eq!(left(&l), ["0.2.0", "0.3.0", "0.4.0.partial-x"], "the open attempt's partial stays");
+        assert_eq!(left(&l), [".partial-0.4.0-x", "0.2.0", "0.3.0"], "the open attempt's partial stays");
         retain(&l, &docker, &[&v("0.3.0"), &v("0.2.0")], None).unwrap();
         assert_eq!(left(&l), ["0.2.0", "0.3.0"]);
         let tags: Vec<String> = docker.tags.lock().unwrap().keys().cloned().collect();
@@ -514,6 +519,39 @@ mod tests {
         // Nothing to retain from is fine.
         let empty = tempfile::tempdir().unwrap();
         retain(&Layout { home: empty.path().into() }, &docker, &[&v("0.3.0")], None).unwrap();
+    }
+
+    /// A release may be named `0.2.0-alpha.partial-1`: no temporary tree may share a release's name, and retention
+    /// tells them apart by namespace, not by a substring.
+    #[test]
+    fn temporary_trees_never_take_a_release_name() {
+        let (home, unpacked) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let l = Layout { home: home.path().to_path_buf() };
+        let src = source(unpacked.path());
+        let (cur, prev) = ("0.2.0-alpha.partial-1", "0.2.0-alpha.partial-local");
+        for r in [prev, cur] {
+            copy_release(&l, &v(r), &src, &info(r)).unwrap();
+        }
+        l.swap_current(&v(cur)).unwrap();
+        retain(&l, &FakeDocker::new(), &[&v(cur), &v(prev)], None).unwrap();
+        assert!(l.release(&v(cur)).is_dir() && l.release(&v(prev)).is_dir(), "current and previous survive retention");
+        // Copying 0.2.0-alpha can't take the installed 0.2.0-alpha.partial-local for its temporary tree.
+        copy_release(&l, &v("0.2.0-alpha"), &src, &info("0.2.0-alpha")).unwrap();
+        assert_eq!(l.release_info(&v(prev)), Some(info(prev)), "the installed release is untouched");
+        for r in ["0.2.0-alpha", cur, prev] {
+            for t in [l.partial(&v(r), "local"), l.stale(&v(r))] {
+                let name = t.file_name().unwrap().to_str().unwrap().to_string();
+                assert!(Release::parse(&name).is_err(), "{name} parses as a release");
+            }
+        }
+        // Leftover temporary trees go; a name that is neither a release nor ours stays.
+        std::fs::create_dir_all(l.partial(&v("0.3.0"), "local")).unwrap();
+        std::fs::create_dir_all(l.stale(&v(cur))).unwrap();
+        std::fs::write(l.releases().join("notes.txt"), "mine").unwrap();
+        retain(&l, &FakeDocker::new(), &[&v(cur), &v(prev)], None).unwrap();
+        let mut left: Vec<_> = std::fs::read_dir(l.releases()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, [cur, prev, "notes.txt"]);
     }
 
     #[test]

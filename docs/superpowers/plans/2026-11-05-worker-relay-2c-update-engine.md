@@ -443,7 +443,7 @@ Commit `feat(update): attempt rules and the update settings`.
   | `a_resumed_building_attempt_reuses_matching_staged_images` | `attempt.staged` has 3 tags, one relabelled wrong: only that one (and the 2 never staged) are built |
   | `superseding_drops_only_the_old_attempts_staging_tags` | an owner request for `0.2.1` while `0.2.0` builds: `0.2.0`'s staging tags gone, a fresh `:staging-<other id>` set, no `failed` mark |
   | `auto_off_abandons_a_controller_attempt_at_its_next_step` | write `update: {auto: false}` while fetching: attempt gone, no mark |
-  | `a_resumed_fetch_replaces_its_half_written_partial` | `releases/0.2.0.partial-<id>` with junk, attempt `fetching`: reaches `draining` |
+  | `a_resumed_fetch_replaces_its_half_written_partial` | `releases/.partial-0.2.0-<id>` (`partial(0.2.0, id)`) with junk, attempt `fetching`: reaches `draining` |
   | `a_second_attempt_reuses_a_verified_release` | `releases/0.2.0` already verified (an earlier attempt failed at build): no fetch at all, reaches `draining`; after `fail`, `releases/0.2.0` is gone (retention) |
   | `a_manual_only_release_is_never_downloaded` | `not_auto` for 0.2.0, controller: `manual` set and the tarball URL was never asked |
   | `an_unknown_key_is_manual_not_failed` | signed by a `TestKey` the updater doesn't trust: `manual["0.2.0"]`, `failed` empty |

@@ -12,6 +12,14 @@ use super::version::Release;
 const DAT_IN_TREE: [&str; 3] = ["target", "release", "dat"];
 /// The asset root's name inside `releases/<v>/`.
 const TREE: &str = "dev-agent-team";
+/// The temporary trees' prefixes in `releases/`: a leading dot, so no such name parses as a release.
+const PARTIAL: &str = ".partial-";
+const STALE: &str = ".stale-";
+
+/// Whether a `releases/` entry is a temporary tree (`Layout::partial`, `Layout::stale`).
+pub fn is_temporary(name: &str) -> bool {
+    name.starts_with(PARTIAL) || name.starts_with(STALE)
+}
 
 /// The asset home: `~/.local/share/dat-worker` unless the binary or the environment says otherwise (decision 1).
 #[derive(Debug, Clone, PartialEq)]
@@ -64,9 +72,15 @@ impl Layout {
         self.releases().join(v.as_str())
     }
 
-    /// `releases/<v>.partial-<owner>`: `owner` is an attempt id, or `local`.
+    /// `releases/.partial-<v>-<owner>`: `owner` is an attempt id, or `local`. The leading dot keeps every temporary
+    /// tree out of the release names (`0.2.0-alpha.partial-1` is a valid release); see `is_temporary`.
     pub fn partial(&self, v: &Release, owner: &str) -> PathBuf {
-        self.releases().join(format!("{v}.partial-{owner}"))
+        self.releases().join(format!("{PARTIAL}{v}-{owner}"))
+    }
+
+    /// `releases/.stale-<v>`: a differing `releases/<v>` moved aside before its removal.
+    pub fn stale(&self, v: &Release) -> PathBuf {
+        self.releases().join(format!("{STALE}{v}"))
     }
 
     pub fn asset_root(&self, v: &Release) -> PathBuf {
