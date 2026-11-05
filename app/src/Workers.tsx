@@ -264,7 +264,7 @@ export default function Workers({ active }: { active: boolean }) {
             <td><div className="settings-worker-actions">
               <button disabled={dirty || !saved(r.name)} onClick={() => test(r.name)}>Test connection</button>
               {how === "paired"
-                ? <button disabled title="A paired worker is set up on its own machine: dat worker setup --local">Set up</button>
+                ? <button disabled title="A paired worker is set up on its own machine: see How to add a PC">Set up</button>
                 : <button disabled={dirty || !saved(r.name) || setupRunning} onClick={() => runSetup(r.name)}>Set up</button>}
               <button disabled={dirty || busy || !saved(r.name)} onClick={() => save(rows.map((w, n) => n === i ? { ...w, drain: !w.drain } : w),
                 r.drain ? `${r.name} takes new runs again.` : `${r.name} is draining: no new runs; its runs finish.`)}>{r.drain ? "Undrain" : "Drain"}</button>
@@ -274,7 +274,7 @@ export default function Workers({ active }: { active: boolean }) {
                 : <button disabled={busy} onClick={() => { setRows(rows.filter((_, n) => n !== i)); setDirty(true); }}>Remove</button>}
             </div></td>
           </tr>
-          {how === "paired" && <tr><td colSpan={6} className="muted small">Set it up on that machine: <code>dat worker setup --local</code></td></tr>}
+          {how === "paired" && <tr><td colSpan={6} className="muted small">Its images are built on that machine (How to add a PC, Pair a PC).</td></tr>}
           {problems[i] && <tr><td colSpan={6} className="settings-field-error">{problems[i]}</td></tr>}
           {report !== undefined && <tr><td colSpan={6}>{report === null ? <span className="muted">Testing {r.name}…</span>
             : typeof report === "string" ? <span className="error">{report}</span>
@@ -314,11 +314,14 @@ export default function Workers({ active }: { active: boolean }) {
       <pre>command: [ssh, you@&lt;pc-ip&gt;, /home/you/.local/bin/dat, --root, /home/you/dat-worker, worker, rpc]</pre>
       <h4>Pair a PC that you can’t reach over SSH</h4>
       <ol>
-        <li>On the PC: <code>dat worker connector relay init &lt;relay url&gt;</code>, then <code>dat worker connector --systemd</code> and <code>loginctl enable-linger</code>, so the connector keeps running after you log out.</li>
-        <li>Still on the PC: <code>dat worker pair</code>. It prints a code.</li>
+        <li>On the PC, build dat’s images once, from a checkout of this bundle there: add a temporary entry to its <code>config/local/&lt;profile&gt;/profile.yaml</code>, run <code>dat worker setup desk-pc-setup</code> there, then <code>dat worker rm desk-pc-setup</code>:
+          <pre>{"workers:\n  desk-pc-setup:\n    root: /home/owner/dat-worker\n    command: [dat, worker, rpc, --root, /home/owner/dat-worker]"}</pre>
+        </li>
+        <li>Still on the PC: <code>dat worker connector relay init &lt;relay url&gt;</code>, then <code>dat worker connector --systemd</code> and <code>loginctl enable-linger</code>, so the connector keeps running after you log out.</li>
+        <li>Then: <code>dat worker pair</code>. It prints a code.</li>
         <li>Here: <strong>Pair a worker…</strong>, paste the code, then read the fingerprint it shows to the PC’s owner, who confirms it there.</li>
       </ol>
-      <p>A paired PC is set up on its own machine (<code>dat worker setup --local</code>). More in docs/features/workers.md.</p>
+      <p>A one-step <code>dat worker setup --local</code> on the PC is coming with self-update. More in docs/features/workers.md (Paired workers).</p>
       <h4>Drain</h4>
       <p>A drained worker takes no new runs; the runs already there finish. Undrain takes new runs again.</p>
       <p className="muted small">More in docs/MANUAL.md, chapter 8 (LAN workers).</p>

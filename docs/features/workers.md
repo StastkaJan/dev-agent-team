@@ -30,8 +30,8 @@ flowchart TD
 ```mermaid
 flowchart TD
   subgraph W[On the worker]
-    W1[loginctl enable-linger; connector.listen = LAN address, optional] --> W2[images built once<br/>temporary SSH entry + dat worker setup]
-    W2 --> W3[dat worker connector relay init wss://relay<br/>allow the printed room on the relay]
+    W1[loginctl enable-linger; connector.listen = LAN address, optional] --> W2[images built once, on the worker itself<br/>temporary loopback entry + dat worker setup, entry removed]
+    W2 --> W3[dat worker connector relay init wss://relay.example<br/>allow the printed room on the relay]
     W3 --> W4[dat worker connector --systemd<br/>reports: linger is on]
     W4 --> W5[dat worker pair: code, waits for y]
   end
@@ -43,12 +43,23 @@ flowchart TD
   OK --> USE[start run with --on NAME, as with any worker]
 ```
 
-On the worker, as the user that will own it:
+On the worker, as the user that will own it. The examples use the worker root `/home/owner/dat-worker`, the relay `wss://relay.example` and the name `desk-pc`:
 
 1. `loginctl enable-linger $USER`, so the units survive a logout and start at boot.
-2. Optional, for the direct path: set `connector.listen` in `<worker root>/config/local/worker/profile.yaml` to the worker's LAN address, for example `["192.168.1.20:7790"]`.
-3. Build the images once. `dat worker setup --local` from a release and self-update arrive with R2, which ships in the same release as the connector. Until then, run `dat worker setup` over a temporary SSH entry for that PC, then remove the entry.
-4. `dat worker connector relay init wss://<relay>`. It prints the room and an `on the relay: --allow-room <room>` line; add that room on a self-hosted relay (see [relay](../relay.md)).
+2. Optional, for the direct path: set `connector.listen` in `/home/owner/dat-worker/config/local/worker/profile.yaml` to the worker's LAN address, for example `["192.168.1.20:7790"]`.
+3. Build the images once, on the worker itself, with no SSH from the laptop. You need a checkout of the same dat bundle as the laptop's on the worker (here `~/dev-agent-team`, with the laptop's profile `<profile>`):
+   1. In that checkout, add a temporary loopback entry to `config/local/<profile>/profile.yaml`:
+      ```yaml
+      workers:
+        desk-pc-setup:
+          root: /home/owner/dat-worker
+          command: [dat, worker, rpc, --root, /home/owner/dat-worker]
+      ```
+   2. From that checkout: `dat worker setup desk-pc-setup`. It checks Docker, Sysbox, git and the mount, builds the images in `/home/owner/dat-worker` and starts its daemon.
+   3. Remove the temporary entry: `dat worker rm desk-pc-setup`.
+
+   `dat worker setup --local` replaces these steps once it arrives with self-update (R2).
+4. `dat worker connector relay init wss://relay.example`. It prints the room and an `on the relay: --allow-room <room>` line; add that room on a self-hosted relay (see [relay](../relay.md)).
 5. `dat worker connector --systemd`. It installs and starts the connector unit (and the worker unit if missing) and says whether linger is on.
 6. `dat worker pair`. It prints a 5-minute code and waits for the owner's `y` once the laptop shows its fingerprint.
 
@@ -82,7 +93,7 @@ Not in this release: `dat worker setup --local` from a release and self-update o
 | "<name> no longer accepts this laptop (or the relay refused the dial): pair again" | The owner removed this laptop, re-keyed the worker, or it was never paired. A hostile relay can fake this. | Inbox item. `dat worker pair` on the worker, then `dat worker add <name> --pair <code>` here. |
 | "<name>'s key changed or the relay connected another machine; re-pair if the worker was re-keyed" | The pinned key does not match. | If the worker was re-keyed, pair again with `--replace-key`; otherwise do not. |
 | "this laptop's clock is off from <name>'s by more than 10 min" | Clock skew. | Turn on time sync on both (`timedatectl set-ntp true`). |
-| "<name>'s images don't match its dat release; its owner runs `dat worker setup --local` there" | Live images pruned or retagged. | The owner rebuilds them on the worker. |
+| "<name>'s images don't match its dat release; its owner runs `dat worker setup --local` there" | Live images pruned or retagged. | The owner rebuilds them on the worker: step 3 above until `--local` arrives with R2. |
 | "<name> speaks worker protocol N, this laptop M; it runs dat without self-update, so its owner must update it there" | Different worker protocols. | The owner updates dat on the worker. |
 | "Stopped here; cancel pending on <name>" | You stopped a run while the worker was unreachable. The cancel goes out on the next connection; the job may run on until then. | Nothing; it clears once delivered. A pending cancel also keeps you from renaming the worker until it goes out. |
 | "Stopped here; <name> refused the cancel, which stays pending …" followed by the worker's reason | The worker refused the cancel: the job belongs to another controller there (for example the key this laptop had before it was paired again). Reconnecting does not fix it; the job runs on until it ends. | The worker's owner removes the old controller there (`dat worker controllers`, then `dat worker controllers rm <its name>`), as the shown text says. |

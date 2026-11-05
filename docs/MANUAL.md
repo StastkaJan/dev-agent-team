@@ -601,9 +601,24 @@ The run detail shows each run's machine: this laptop, or a worker.
 A PC with no SSH access and no open ports can be paired instead: its connector keeps a room on a
 `dat-relay` ([relay](relay.md)) and, optionally, listens on a LAN address. The flow and the
 supported envelope (link floor, sizes, limits) are in [features/workers.md](features/workers.md).
-For now, build the PC's images once with `dat worker setup` over a temporary SSH entry;
-`dat worker setup --local` from a release and self-update arrive with R2, hosted relays and
-tokens with R3.
+Build the PC's images once on the PC itself, with no SSH from the laptop, from a checkout of
+the same bundle there (here `~/dev-agent-team`, profile `<profile>`, worker root
+`/home/owner/dat-worker`):
+
+1. Add a temporary loopback entry to that checkout's `config/local/<profile>/profile.yaml`:
+
+   ```yaml
+   workers:
+     desk-pc-setup:
+       root: /home/owner/dat-worker
+       command: [dat, worker, rpc, --root, /home/owner/dat-worker]
+   ```
+
+2. `dat worker setup desk-pc-setup` from that checkout builds the images and starts the daemon.
+3. `dat worker rm desk-pc-setup` removes the temporary entry.
+
+`dat worker setup --local` replaces these steps once it arrives with self-update (R2); hosted
+relays and tokens arrive with R3.
 
 On the worker (the owning user, after `loginctl enable-linger $USER`):
 
