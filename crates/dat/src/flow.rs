@@ -5575,6 +5575,16 @@ mod tests {
         assert!(ctx.remote_op.is_none());
         assert_eq!(ctx.stopped_op, Some(StoppedOp { op: "op-s".into(), worker: "w".into() }));
         assert!(!seq.exists(), "acked");
+        // An op that names its own worker, on a run that doesn't.
+        let issue: Issue = serde_json::from_str(r#"{"key":"S-2","summary":"test"}"#).unwrap();
+        app.db(|c| enqueue(c, &issue, "test")).unwrap();
+        let (_, _, mut ctx) = app.load("S-2").unwrap();
+        ctx.remote_op = Some(RemoteOp { op: "op-t".into(), worker: Some("w".into()), ..Default::default() });
+        app.save_ctx("S-2", &ctx).unwrap();
+        app.db(|c| db::request_stop(c, "S-2")).unwrap();
+        app.step_cancellable("S-2").await.unwrap();
+        let (_, _, ctx) = app.load("S-2").unwrap();
+        assert_eq!(ctx.stopped_op, Some(StoppedOp { op: "op-t".into(), worker: "w".into() }));
     }
 
     #[test]

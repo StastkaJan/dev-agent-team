@@ -296,7 +296,7 @@ impl Host {
         let models = issue_models(&c, &key).map_err(|e| e.to_string())?;
         let ctx: Value = serde_json::from_str(&ctx).unwrap_or(Value::Null);
         let workers = self.root.join("data/workers");
-        let worker = ctx["worker"].as_str().or_else(|| ctx["remote_op"]["worker"].as_str()).filter(|w| crate::cli::worker_name(w).is_ok());
+        let worker = ctx["worker"].as_str().or_else(|| ctx["remote_op"]["worker"].as_str()).or_else(|| ctx["stopped_op"]["worker"].as_str()).filter(|w| crate::cli::worker_name(w).is_ok());
         let worker_link = worker.and_then(|w| serde_json::from_slice::<Value>(&std::fs::read(workers.join(w).join("link.json")).ok()?).ok());
         let cancel_pending = ctx["stopped_op"]["worker"].as_str().zip(ctx["stopped_op"]["op"].as_str())
             .filter(|(w, op)| crate::cli::worker_name(w).is_ok() && crate::cli::worker_name(op).is_ok())

@@ -52,12 +52,14 @@ fn local_profile_file(root: &Path, profile: &str) -> Result<PathBuf, String> {
 
 /// Why a `dat worker setup` ended without its `done` line: the exit status and the end of
 /// dat's own stderr (at most 2 KiB).
-fn setup_failure(status: &str, stderr: &str) -> String {
+fn setup_failure(status: &str, stderr: &str) -> String { command_failure("dat worker setup", status, stderr) }
+
+fn command_failure(command: &str, status: &str, stderr: &str) -> String {
     let err = stderr.trim().trim_start_matches("Error: ");
     let mut cut = err.len().saturating_sub(2048);
     while !err.is_char_boundary(cut) { cut += 1; }
     let tail = &err[cut..];
-    let mut msg = format!("dat worker setup ended without a result ({status})");
+    let mut msg = format!("{command} ended without a result ({status})");
     if !tail.is_empty() {
         msg.push_str(": ");
         if cut > 0 { msg.push('…'); }
@@ -97,11 +99,18 @@ fn on_arg(host: Option<String>) -> Option<String> {
 /// How much of a chat's stderr is kept for its error.
 const STDERR_TAIL: usize = 8 << 10;
 
-/// Pids of the running pairings, by worker name.
-static PAIRING: std::sync::Mutex<Vec<(String, u32)>> = std::sync::Mutex::new(Vec::new());
+type PairingChild = std::sync::Arc<std::sync::Mutex<std::process::Child>>;
 
-fn pairing_failure(status: &str, stderr: &str) -> String {
-    setup_failure(status, stderr).replacen("dat worker setup", "dat worker add", 1)
+/// The running pairings by worker name. A child stays here, un-reaped, until its owner has seen
+/// it exit under this lock, so a cancel never signals a pid that has been reused.
+static PAIRING: std::sync::Mutex<Vec<(String, PairingChild)>> = std::sync::Mutex::new(Vec::new());
+
+/// Drops a name's entry however the pairing ends (a panic included).
+struct PairingEntry(String);
+impl Drop for PairingEntry {
+    fn drop(&mut self) {
+        PAIRING.lock().unwrap_or_else(|e| e.into_inner()).retain(|(w, _)| w != &self.0);
+    }
 }
 
 /// Running chat: dat's PID and, for Claude, its container.
@@ -189,23 +198,28 @@ impl Host {
             let mut child = Command::new(&bin).arg("--root").arg(&root)
                 .args(["worker", "add", "--pair=-"]).arg(format!("--jobs={}", jobs.clamp(1, 64))).args(["--json", "--"]).arg(&n)
                 .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
-            PAIRING.lock().unwrap().push((n.clone(), child.id()));
             // The code and a newline, then closed. A dat that exits first leaves a broken pipe: its exit says why.
             let mut stdin = child.stdin.take().unwrap();
+            let stdout = child.stdout.take().unwrap();
+            let mut stderr = child.stderr.take().unwrap();
+            let child: PairingChild = std::sync::Arc::new(std::sync::Mutex::new(child));
+            PAIRING.lock().unwrap().push((n.clone(), child.clone()));
+            let _entry = PairingEntry(n.clone());
             let _ = stdin.write_all(format!("{code}\n").as_bytes());
             drop(stdin);
-            let mut stderr = child.stderr.take().unwrap();
             let drain = std::thread::spawn(move || { let mut s = String::new(); let _ = stderr.read_to_string(&mut s); s });
             let mut done = Value::Null;
-            for line in std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
+            for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
                 let Ok(e) = serde_json::from_str::<Value>(&line) else { continue };
                 if e["done"] == true { done = e; } else { on_event(e); }
             }
-            let status = child.wait().map_err(|e| e.to_string());
-            PAIRING.lock().unwrap().retain(|(w, _)| w != &n);
-            let status = status?;
+            // Reaped under the lock a cancel signals under.
+            let status = loop {
+                if let Some(st) = child.lock().unwrap().try_wait().map_err(|e| e.to_string())? { break st; }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
             let err = drain.join().unwrap_or_default();
-            if status.success() && !done.is_null() { Ok(done) } else { Err(pairing_failure(&status.to_string(), &err)) }
+            if status.success() && !done.is_null() { Ok(done) } else { Err(command_failure("dat worker add", &status.to_string(), &err)) }
         }).await.map_err(|e| e.to_string());
         RUNNING.lock().unwrap().retain(|x| x != &name);
         result?
@@ -214,18 +228,23 @@ impl Host {
     /// Kills the running `worker_pair` of `name`, if any.
     pub fn worker_pair_cancel(&self, name: String) -> Result<(), String> {
         worker_name(&name)?;
-        let pid = PAIRING.lock().unwrap().iter().find(|(w, _)| w == &name).map(|(_, p)| *p);
-        if let Some(pid) = pid {
-            std::process::Command::new("kill").args(["-TERM", &pid.to_string()]).status().map_err(|e| e.to_string())?;
+        let child = PAIRING.lock().unwrap().iter().find(|(w, _)| w == &name).map(|(_, c)| c.clone());
+        if let Some(child) = child {
+            let mut child = child.lock().unwrap();
+            // Still un-reaped, so the pid is ours.
+            if child.try_wait().map_err(|e| e.to_string())?.is_none() {
+                std::process::Command::new("kill").args(["-TERM", &child.id().to_string()]).status().map_err(|e| e.to_string())?;
+            }
         }
         Ok(())
     }
 
-    /// `dat worker add --update-endpoints=<code> -- <name>`.
+    /// `dat worker add --update-endpoints=- -- <name>`, the code on stdin.
     pub async fn worker_update_endpoints(&self, name: String, code: String) -> Result<String, String> {
         worker_name(&name)?;
         let code = worker_code(&code)?;
-        self.dat(vec!["worker".into(), "add".into(), format!("--update-endpoints={code}"), "--".into(), name]).await
+        // On stdin like a pairing: a full code carries the PSK, which argv would show to every process.
+        self.dat_input(vec!["worker".into(), "add".into(), "--update-endpoints=-".into(), "--".into(), name], Some(format!("{code}\n"))).await
     }
 
     /// `dat worker rm -- <name>`: removes the entry, then tells the worker (best effort).
@@ -523,14 +542,33 @@ mod tests {
         assert_eq!(seen.lock().unwrap()[0]["fingerprint"], "ab12-cd34");
         assert_eq!(std::fs::read_to_string(t.dir.path().join("stdin")).unwrap().trim(), code);
         assert_eq!(t.argv(), ["worker", "add", "--pair=-", "--jobs=2", "--json", "--", "desk"], "the code goes on stdin");
+        std::fs::remove_file(t.dir.path().join("stdin")).unwrap();
         t.host.worker_update_endpoints("desk".into(), code.into()).await.unwrap();
-        assert_eq!(t.argv(), ["worker", "add", &format!("--update-endpoints={code}"), "--", "desk"]);
+        assert_eq!(t.argv(), ["worker", "add", "--update-endpoints=-", "--", "desk"], "the code goes on stdin");
+        assert_eq!(std::fs::read_to_string(t.dir.path().join("stdin")).unwrap().trim(), code);
         t.host.worker_unpair("desk".into()).await.unwrap();
         assert_eq!(t.argv(), ["worker", "rm", "--", "desk"]);
         for bad in ["dat-pair:v1:abc", "dat-worker-pair:v1:a b", "", &format!("dat-worker-pair:v1:{}", "A".repeat(5000))] {
             assert!(t.host.worker_pair("desk".into(), bad.into(), 1, |_| {}).await.is_err(), "{bad:?}");
         }
         assert!(t.host.worker_unpair("a b".into()).await.is_err(), "worker names are checked first");
+    }
+
+    #[tokio::test]
+    async fn a_pairing_can_be_cancelled() {
+        let t = TestHost::new();
+        t.fake_dat("cat >/dev/null; sleep 5");
+        let host = Host::with_bin(t.dir.path().to_path_buf(), t.dir.path().join("fake-dat"));
+        let run = tokio::spawn(async move { host.worker_pair("desk".into(), "dat-worker-pair:v1:eyJ4IjoxfQ==".into(), 1, |_| {}).await });
+        for _ in 0..100 {
+            if PAIRING.lock().unwrap().iter().any(|(w, _)| w == "desk") { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        t.host.worker_pair_cancel("desk".into()).unwrap();
+        let e = run.await.unwrap().unwrap_err();
+        assert!(e.contains("signal") && e.contains("dat worker add"), "{e}");
+        assert!(PAIRING.lock().unwrap().is_empty());
+        t.host.worker_pair_cancel("desk".into()).unwrap();
     }
 
     #[tokio::test]
