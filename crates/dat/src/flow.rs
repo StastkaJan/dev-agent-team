@@ -151,6 +151,10 @@ pub struct Ctx {
     pub worktree_intent: Option<crate::host::Host>,
     /// The agent job running on the worker, so a restarted `dat serve` follows it again.
     pub remote_op: Option<RemoteOp>,
+    /// The op a stop cancelled and its worker: kept after `remote_op` is cleared, so the app
+    /// can show a cancel still waiting for that worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_op: Option<StoppedOp>,
     /// The last checkpoint fetched back from the worker into `refs/dat/run/<key>`.
     pub synced_sha: Option<String>,
     /// Head of what the last push put on the PR branch; later pushes add commits on top of it.
@@ -159,6 +163,12 @@ pub struct Ctx {
     /// transaction: a step retried before the save never logs them twice.
     #[serde(skip)]
     pub(crate) save_events: Vec<(&'static str, Value)>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StoppedOp {
+    pub op: String,
+    pub worker: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1209,7 +1219,10 @@ impl App {
             if let Err(e) = exec.and_then(|exec| exec.ack(&r.op)) {
                 eprintln!("{key}: ack {}: {e:#}", r.op);
             }
+            // Ops saved before `RemoteOp.worker` existed, or started before placement, name no worker.
+            let worker = r.worker.clone().or_else(|| ctx.worker.clone()).or_else(|| self.run_host(&ctx).worker().map(String::from));
             ctx.remote_op = None;
+            ctx.stopped_op = worker.map(|w| StoppedOp { op: r.op.clone(), worker: w });
             // Only while still DONE: a run re-enqueued under the key meanwhile keeps its own ctx.
             self.db(|c| {
                 c.execute("UPDATE issues SET ctx=?2 WHERE key=?1 AND state=?3",
@@ -5560,6 +5573,7 @@ mod tests {
         let (state, _, ctx) = app.load("S-1").unwrap();
         assert_eq!(state, IssueState::Done);
         assert!(ctx.remote_op.is_none());
+        assert_eq!(ctx.stopped_op, Some(StoppedOp { op: "op-s".into(), worker: "w".into() }));
         assert!(!seq.exists(), "acked");
     }
 

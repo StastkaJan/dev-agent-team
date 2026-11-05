@@ -64,6 +64,10 @@ pub struct IssueDetail {
     pub models: Value,
     /// Estimated [5 h, weekly] quota percentage points (dat_core::quota).
     pub quota: [f64; 2],
+    /// The run's worker's last connection: `{"via": "direct"|"relay", "at": <unix s>}`.
+    pub worker_link: Option<Value>,
+    /// The worker whose pending cancel of this run's stopped op hasn't been delivered yet.
+    pub cancel_pending: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -290,18 +294,28 @@ impl Host {
         let tokens = serde_json::json!({"input": input, "output": output, "cache_read": cache_read,
             "cache_write": cache_write, "total": input + output + cache_read + cache_write});
         let models = issue_models(&c, &key).map_err(|e| e.to_string())?;
+        let ctx: Value = serde_json::from_str(&ctx).unwrap_or(Value::Null);
+        let workers = self.root.join("data/workers");
+        let worker = ctx["worker"].as_str().or_else(|| ctx["remote_op"]["worker"].as_str()).filter(|w| crate::cli::worker_name(w).is_ok());
+        let worker_link = worker.and_then(|w| serde_json::from_slice::<Value>(&std::fs::read(workers.join(w).join("link.json")).ok()?).ok());
+        let cancel_pending = ctx["stopped_op"]["worker"].as_str().zip(ctx["stopped_op"]["op"].as_str())
+            .filter(|(w, op)| crate::cli::worker_name(w).is_ok() && crate::cli::worker_name(op).is_ok())
+            .filter(|(w, op)| workers.join(w).join("pending-cancels").join(op).exists())
+            .map(|(w, _)| w.to_string());
         Ok(IssueDetail {
             key,
             state,
             prev_state,
             created_at,
             updated_at,
-            ctx: serde_json::from_str(&ctx).unwrap_or(Value::Null),
+            ctx,
             events,
             cost_usd,
             tokens,
             models,
             quota: quota_total,
+            worker_link,
+            cancel_pending,
         })
     }
 
@@ -512,6 +526,21 @@ mod tests {
         let d = t.host.issue_detail("T-1".into()).unwrap();
         assert_eq!((d.cost_usd, d.tokens["total"].as_i64(), d.events.len()), (0.75, Some(16), 2));
         assert!(t.host.issue_detail("NOPE".into()).unwrap_err().starts_with("NOPE: "));
+    }
+
+    #[test]
+    fn the_run_detail_knows_its_workers_path_and_a_pending_cancel() {
+        let t = crate::testing::TestHost::new();
+        t.sql(r#"INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('W-1', 'DONE', 1, 1, '{"worker":"desk","stopped_op":{"op":"op-1","worker":"desk"}}')"#);
+        let dir = t.dir.path().join("data/workers/desk");
+        std::fs::create_dir_all(dir.join("pending-cancels")).unwrap();
+        std::fs::write(dir.join("link.json"), r#"{"via":"relay","at":5}"#).unwrap();
+        std::fs::write(dir.join("pending-cancels/op-1"), "").unwrap();
+        let d = t.host.issue_detail("W-1".into()).unwrap();
+        assert_eq!(d.worker_link, Some(serde_json::json!({"via": "relay", "at": 5})));
+        assert_eq!(d.cancel_pending.as_deref(), Some("desk"));
+        std::fs::remove_file(dir.join("pending-cancels/op-1")).unwrap();
+        assert_eq!(t.host.issue_detail("W-1".into()).unwrap().cancel_pending, None, "delivered");
     }
 
     #[test]

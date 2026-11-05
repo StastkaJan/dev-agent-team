@@ -37,7 +37,7 @@ impl Host {
 }
 
 /// Worker names reach dat as argv after `--`; this keeps them to dat's own rule.
-fn worker_name(name: &str) -> Result<(), String> {
+pub(crate) fn worker_name(name: &str) -> Result<(), String> {
     if (1..=128).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') { Ok(()) }
     else { Err(format!("invalid worker name {name:?}")) }
 }
@@ -66,6 +66,17 @@ fn setup_failure(status: &str, stderr: &str) -> String {
     msg
 }
 
+/// A worker code as dat takes it: `dat-worker-pair:v1:` and base64, at most 4 KiB, no whitespace inside.
+fn worker_code(code: &str) -> Result<&str, String> {
+    let code = code.trim();
+    let body = code.strip_prefix("dat-worker-pair:v1:").ok_or("not a worker pairing code")?;
+    if code.len() > 4096 { return Err("the pairing code is too long".into()); }
+    if body.is_empty() || !body.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')) {
+        return Err("the pairing code has characters a code never has".into());
+    }
+    Ok(code)
+}
+
 // Caller values reach dat's argv as data: option values joined with `=`, positionals after
 // `--`, so one starting with `-` (`--help`) is never taken for an option.
 
@@ -85,6 +96,13 @@ fn on_arg(host: Option<String>) -> Option<String> {
 
 /// How much of a chat's stderr is kept for its error.
 const STDERR_TAIL: usize = 8 << 10;
+
+/// Pids of the running pairings, by worker name.
+static PAIRING: std::sync::Mutex<Vec<(String, u32)>> = std::sync::Mutex::new(Vec::new());
+
+fn pairing_failure(status: &str, stderr: &str) -> String {
+    setup_failure(status, stderr).replacen("dat worker setup", "dat worker add", 1)
+}
 
 /// Running chat: dat's PID and, for Claude, its container.
 static CHAT: std::sync::Mutex<Option<(u32, Option<String>)>> = std::sync::Mutex::new(None);
@@ -147,6 +165,73 @@ impl Host {
         }).await.map_err(|e| e.to_string());
         RUNNING.lock().unwrap().retain(|x| x != &name);
         result?
+    }
+
+    /// Streams `dat worker add --pair=- --jobs=<n> --json -- <name>`, the code on its stdin
+    /// (never in argv: it carries the PSK), into `on_event` (`{"fingerprint", "worker"}` first);
+    /// returns its `{"done": true, "ok", "error"?}` line. One pairing per name.
+    pub async fn worker_pair(&self, name: String, code: String, jobs: u32, on_event: impl Fn(Value) + Send + 'static) -> Result<Value, String> {
+        worker_name(&name)?;
+        let code = worker_code(&code)?.to_string();
+        static RUNNING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        {
+            let mut running = RUNNING.lock().unwrap();
+            if running.contains(&name) {
+                return Err(format!("{name} is already being paired"));
+            }
+            running.push(name.clone());
+        }
+        let n = name.clone();
+        let (root, bin) = (self.root.clone(), self.bin.clone());
+        let result = tokio::task::spawn_blocking(move || {
+            use std::io::{BufRead, Read, Write};
+            use std::process::{Command, Stdio};
+            let mut child = Command::new(&bin).arg("--root").arg(&root)
+                .args(["worker", "add", "--pair=-"]).arg(format!("--jobs={}", jobs.clamp(1, 64))).args(["--json", "--"]).arg(&n)
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+            PAIRING.lock().unwrap().push((n.clone(), child.id()));
+            // The code and a newline, then closed. A dat that exits first leaves a broken pipe: its exit says why.
+            let mut stdin = child.stdin.take().unwrap();
+            let _ = stdin.write_all(format!("{code}\n").as_bytes());
+            drop(stdin);
+            let mut stderr = child.stderr.take().unwrap();
+            let drain = std::thread::spawn(move || { let mut s = String::new(); let _ = stderr.read_to_string(&mut s); s });
+            let mut done = Value::Null;
+            for line in std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
+                let Ok(e) = serde_json::from_str::<Value>(&line) else { continue };
+                if e["done"] == true { done = e; } else { on_event(e); }
+            }
+            let status = child.wait().map_err(|e| e.to_string());
+            PAIRING.lock().unwrap().retain(|(w, _)| w != &n);
+            let status = status?;
+            let err = drain.join().unwrap_or_default();
+            if status.success() && !done.is_null() { Ok(done) } else { Err(pairing_failure(&status.to_string(), &err)) }
+        }).await.map_err(|e| e.to_string());
+        RUNNING.lock().unwrap().retain(|x| x != &name);
+        result?
+    }
+
+    /// Kills the running `worker_pair` of `name`, if any.
+    pub fn worker_pair_cancel(&self, name: String) -> Result<(), String> {
+        worker_name(&name)?;
+        let pid = PAIRING.lock().unwrap().iter().find(|(w, _)| w == &name).map(|(_, p)| *p);
+        if let Some(pid) = pid {
+            std::process::Command::new("kill").args(["-TERM", &pid.to_string()]).status().map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// `dat worker add --update-endpoints=<code> -- <name>`.
+    pub async fn worker_update_endpoints(&self, name: String, code: String) -> Result<String, String> {
+        worker_name(&name)?;
+        let code = worker_code(&code)?;
+        self.dat(vec!["worker".into(), "add".into(), format!("--update-endpoints={code}"), "--".into(), name]).await
+    }
+
+    /// `dat worker rm -- <name>`: removes the entry, then tells the worker (best effort).
+    pub async fn worker_unpair(&self, name: String) -> Result<String, String> {
+        worker_name(&name)?;
+        self.dat(vec!["worker".into(), "rm".into(), "--".into(), name]).await
     }
 
     /// Open config file: the active profile's local file, made first if missing (as `{}`: an
@@ -423,6 +508,29 @@ mod tests {
         let long = format!("{}é{}", "a".repeat(10), "b".repeat(2047));
         let m = setup_failure("signal: 9", &long);
         assert!(m.ends_with(&"b".repeat(2047)) && m.contains(": …"), "{m}");
+    }
+
+    #[tokio::test]
+    async fn worker_pairing_commands_reach_dat_as_data() {
+        let t = TestHost::new();
+        // The fake reads its stdin into `$root/stdin`, so the test sees the code arrive there.
+        t.fake_dat_recording(r#"cat > "$root/stdin"; echo '{"fingerprint":"ab12-cd34","worker":"desk-pc"}'; echo '{"done":true,"ok":true}'"#);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let s = seen.clone();
+        let code = "dat-worker-pair:v1:eyJ4IjoxfQ==";
+        let done = t.host.worker_pair("desk".into(), code.into(), 2, move |e| s.lock().unwrap().push(e)).await.unwrap();
+        assert_eq!(done, serde_json::json!({"done": true, "ok": true}));
+        assert_eq!(seen.lock().unwrap()[0]["fingerprint"], "ab12-cd34");
+        assert_eq!(std::fs::read_to_string(t.dir.path().join("stdin")).unwrap().trim(), code);
+        assert_eq!(t.argv(), ["worker", "add", "--pair=-", "--jobs=2", "--json", "--", "desk"], "the code goes on stdin");
+        t.host.worker_update_endpoints("desk".into(), code.into()).await.unwrap();
+        assert_eq!(t.argv(), ["worker", "add", &format!("--update-endpoints={code}"), "--", "desk"]);
+        t.host.worker_unpair("desk".into()).await.unwrap();
+        assert_eq!(t.argv(), ["worker", "rm", "--", "desk"]);
+        for bad in ["dat-pair:v1:abc", "dat-worker-pair:v1:a b", "", &format!("dat-worker-pair:v1:{}", "A".repeat(5000))] {
+            assert!(t.host.worker_pair("desk".into(), bad.into(), 1, |_| {}).await.is_err(), "{bad:?}");
+        }
+        assert!(t.host.worker_unpair("a b".into()).await.is_err(), "worker names are checked first");
     }
 
     #[tokio::test]
