@@ -564,6 +564,16 @@ impl PairedWorker {
         if let Some(h) = self.connector.take() {
             h.abort();
             let _ = tokio::time::timeout(Duration::from_secs(5), h).await.expect("the connector stops");
+            // Its tasks are aborted with it, but each goes only when next polled: until then
+            // connector-ctl.sock still takes a connection, and resets it.
+            let ctl = crate::worker::connector::files::ctl_path(self.root.path());
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while tokio::net::UnixStream::connect(&ctl).await.is_ok() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("connector-ctl.sock is closed within 5 s");
         }
     }
 
