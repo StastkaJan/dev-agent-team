@@ -69,8 +69,14 @@ pub fn local_layout(exe: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> anyho
     let current = std::fs::symlink_metadata(l.current_link()).ok().map(|m| m.file_type().is_symlink());
     match (state, current) {
         (false, None) => Layout::from_vars(env),
-        (_, Some(false)) => bail!("{} is not a symlink: move it aside and run this again (setup re-creates it from {})",
+        (true, Some(false)) => bail!("{} is not a symlink: move it aside and run this again (setup re-creates it from {})",
             l.current_link().display(), l.state_json().display()),
+        (false, Some(false)) => {
+            let theirs = Layout::from_vars(env).map_or_else(|e| format!("no home ({e:#})"), |h| h.home.display().to_string());
+            bail!("{} is not a symlink and {} has no update/state.json: moved aside, setup would install into the \
+                environment's home, {theirs}; to install into this one, move it aside and run this again with DAT_WORKER_HOME={}",
+                l.current_link().display(), l.home.display(), l.home.display())
+        }
         (false, Some(true)) => bail!("{} is a worker home whose update/state.json is missing: restore it, or run `setup --local` \
             from a release tarball unpacked outside {}", l.home.display(), l.home.display()),
         (true, _) => Ok(l),
@@ -320,7 +326,13 @@ mod tests {
         // A `current` that isn't a symlink: refused, never another home.
         std::fs::write(l.current_link(), "x").unwrap();
         let e = format!("{:#}", local_layout(&exe, &env).unwrap_err());
-        assert!(e.contains("is not a symlink") && e.contains(&home.display().to_string()), "{e}");
+        assert!(e.contains("is not a symlink") && e.contains("re-creates it from"), "{e}");
+        // Without state.json, moving it aside makes setup use the environment's home: the message says so.
+        std::fs::remove_file(l.state_json()).unwrap();
+        let e = format!("{:#}", local_layout(&exe, &env).unwrap_err());
+        assert!(e.contains("is not a symlink") && !e.contains("re-creates") && e.contains("/x/home")
+            && e.contains(&format!("DAT_WORKER_HOME={}", home.display())), "{e}");
+        crate::update::state::write(&l, &crate::update::state::State::default()).unwrap();
         // `current` without state.json: refused too (that home's downgrade checks would read an empty state).
         std::fs::remove_file(l.state_json()).unwrap();
         std::fs::remove_file(l.current_link()).unwrap();
