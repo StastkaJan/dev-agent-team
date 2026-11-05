@@ -92,8 +92,7 @@ pub fn release() -> Option<String> {
 }
 
 fn frame(m: &Ctl) -> Frame {
-    // These messages always serialize: every map key is a string.
-    Frame::Json(serde_json::to_value(m).unwrap_or_default())
+    Frame::Json(serde_json::to_value(m).expect("connector messages serialize: every map key is a string"))
 }
 
 fn parse(v: Value) -> Result<Ctl> {
@@ -115,10 +114,14 @@ pub async fn recv_ctl<L: Link>(s: &mut Secure<L>) -> Result<Option<Ctl>> {
 
 /// Laptop: send `hello`, wait for `welcome` (or `Refusal`) within `HELLO_LIMIT`.
 pub async fn client_hello<L: Link>(s: &mut Secure<L>, hello: &Hello) -> Result<Welcome> {
+    hello_within(s, hello, HELLO_LIMIT).await
+}
+
+async fn hello_within<L: Link>(s: &mut Secure<L>, hello: &Hello, limit: Duration) -> Result<Welcome> {
     send_ctl(s, &Ctl::Hello(hello.clone())).await?;
-    let answer = tokio::time::timeout(HELLO_LIMIT, recv_ctl(s))
+    let answer = tokio::time::timeout(limit, recv_ctl(s))
         .await
-        .map_err(|_| anyhow!("the worker didn't answer the connector hello in {} s", HELLO_LIMIT.as_secs()))??;
+        .map_err(|_| anyhow!("the worker didn't answer the connector hello in {} s", limit.as_secs()))??;
     match answer {
         Some(Ctl::Welcome(w)) => Ok(w),
         Some(Ctl::Refuse(r)) => Err(Refusal(r).into()),
@@ -320,6 +323,10 @@ pub async fn worker_pump<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let end = loop {
         tokio::select! {
             _ = &mut revoked => {
+                // Nothing the laptop sends after the revoke may reach the daemon, even while
+                // the 4401 waits behind a down send.
+                up.abort();
+                writer.abort();
                 let _ = tokio::time::timeout(HANDOFF_LIMIT, async {
                     if orders.send(Down::Revoke).await.is_ok() {
                         let _ = (&mut down).await;
@@ -350,6 +357,8 @@ pub async fn worker_pump<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             },
         }
     };
+    // Bytes still queued toward the daemon are dropped, not drained: callers must not assume
+    // a laptop's last bytes reached the socket once the link ended.
     up.abort();
     writer.abort();
     down.abort();
@@ -374,10 +383,11 @@ async fn client_up<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     loop {
         let (f, last) = tokio::select! {
             n = r.read(&mut buf), if !eof => match n {
-                Ok(0) | Err(_) => {
+                Ok(0) => {
                     eof = true;
                     (frame(&Ctl::Eof(true)), true)
                 }
+                Err(_) => return,
                 Ok(n) => (Frame::Stream(buf[..n].to_vec()), false),
             },
             _ = tick.tick() => {
@@ -540,7 +550,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_worker_layer_refuses_terminal_frames_and_big_json() {
-        for bad in [Frame::Term { session: 1, data: vec![1] }, Frame::Json(json!({"ping": "x".repeat(70_000)}))] {
+        for bad in [Frame::Term { session: 1, data: vec![1] }, Frame::Json(json!({"unpair": {"pad": "x".repeat(70_000)}}))] {
             let (mut laptop, worker) = secure_pair().await;
             let (_d, sock) = tokio::net::UnixStream::pair().unwrap();
             let wp = tokio::spawn(async move { matches!(worker_pump(worker, sock, std::future::pending()).await, Ended::Closed) });
@@ -612,10 +622,104 @@ mod tests {
             dw
         });
         let mut got = vec![0u8; down.len()];
-        tokio::time::timeout(Duration::from_secs(10), nr.read_exact(&mut got)).await.expect("down bytes arrive while the up queue is full").unwrap();
+        // Debug-build crypto on one thread: the down bytes finish only after the up queue filled.
+        tokio::time::timeout(Duration::from_secs(30), nr.read_exact(&mut got)).await.expect("down bytes arrive while the up queue is full").unwrap();
         assert_eq!(got, down);
         for h in [wp.abort_handle(), cp.abort_handle(), up.abort_handle(), writer.abort_handle()] {
             h.abort()
         }
+        let _ = wp.await;
+        let _ = cp.await;
+        let _ = up.await;
+        let _ = writer.await;
+    }
+
+    /// While the 4401 waits behind a down send the laptop doesn't read, nothing more it sends
+    /// reaches the daemon.
+    #[tokio::test]
+    async fn after_a_revoke_no_laptop_bytes_reach_the_daemon() {
+        let (mut laptop, worker) = secure_pair().await;
+        let (sock_daemon, sock_conn) = tokio::net::UnixStream::pair().unwrap();
+        let (mut dr, mut dw) = sock_daemon.into_split();
+        let (fire, rx) = tokio::sync::oneshot::channel::<()>();
+        let wp = tokio::spawn(async move {
+            matches!(
+                worker_pump(worker, sock_conn, async {
+                    let _ = rx.await;
+                })
+                .await,
+                Ended::Revoked
+            )
+        });
+        // The laptop never reads, so the down task ends up stuck in its send.
+        let flood = tokio::spawn(async move {
+            let _ = dw.write_all(&vec![2u8; 64 << 20]).await;
+            dw
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        fire.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        laptop.send(&Frame::Stream(b"{\"start\":{}}\n".to_vec())).await.unwrap();
+        let mut buf = [0u8; 64];
+        // EOF, or a reset once the connector drops the socket with the flood unread.
+        if let Ok(n) = tokio::time::timeout(T, dr.read(&mut buf)).await.expect("the socket closes at once") {
+            assert_eq!(n, 0, "got {:?} after the revoke", String::from_utf8_lossy(&buf[..n]));
+        }
+        assert!(tokio::time::timeout(Duration::from_secs(10), wp).await.unwrap().unwrap());
+        flood.abort();
+        let _ = flood.await;
+    }
+
+    #[tokio::test]
+    async fn client_hello_takes_a_welcome_a_refusal_or_times_out() {
+        let (mut laptop, mut worker) = secure_pair().await;
+        let hello = Hello { proto: 3, ..Default::default() };
+        let w = Welcome { worker: "desk-pc".into(), release: None, proto: 3 };
+        let answer = Ctl::Welcome(w.clone());
+        let srv = tokio::spawn(async move {
+            assert_eq!(recv_ctl(&mut worker).await.unwrap(), Some(Ctl::Hello(Hello { proto: 3, ..Default::default() })));
+            send_ctl(&mut worker, &answer).await.unwrap();
+            worker
+        });
+        assert_eq!(tokio::time::timeout(T, client_hello(&mut laptop, &hello)).await.unwrap().unwrap(), w);
+        drop(srv.await.unwrap());
+
+        let (mut laptop, mut worker) = secure_pair().await;
+        let srv = tokio::spawn(async move {
+            recv_ctl(&mut worker).await.unwrap();
+            let r = serde_json::from_value(json!({"refuse": {"kind": "no_updater", "detail": "update dat on desk-pc"}})).unwrap();
+            send_ctl(&mut worker, &r).await.unwrap();
+            worker
+        });
+        let e = tokio::time::timeout(T, client_hello(&mut laptop, &hello)).await.unwrap().unwrap_err();
+        let r = e.downcast_ref::<Refusal>().expect("a typed refusal");
+        assert_eq!((r.0.kind.as_str(), e.to_string()), ("no_updater", "worker refused: no_updater: update dat on desk-pc".to_string()));
+        drop(srv.await.unwrap());
+
+        let (mut laptop, _worker) = secure_pair().await;
+        // The worker never answers (HELLO_LIMIT itself is 10 s).
+        let e = tokio::time::timeout(T, hello_within(&mut laptop, &hello, Duration::from_millis(300))).await.unwrap().unwrap_err();
+        assert!(e.to_string().contains("didn't answer the connector hello"), "{e:#}");
+    }
+
+    #[tokio::test]
+    async fn an_unpair_hands_back_a_usable_sender() {
+        let (mut laptop, worker) = secure_pair().await;
+        let (_d, sock) = tokio::net::UnixStream::pair().unwrap();
+        let wp = tokio::spawn(worker_pump(worker, sock, std::future::pending()));
+        send_ctl(&mut laptop, &Ctl::Unpair {}).await.unwrap();
+        let Ended::Unpair(mut tx) = tokio::time::timeout(T, wp).await.unwrap().unwrap() else { panic!("not an unpair") };
+        tx.send(&frame(&Ctl::Unpaired(true))).await.unwrap();
+        assert_eq!(tokio::time::timeout(T, recv_ctl(&mut laptop)).await.unwrap().unwrap(), Some(Ctl::Unpaired(true)));
+    }
+
+    #[tokio::test]
+    async fn a_silent_laptop_is_closed_after_worker_silence() {
+        let (_laptop, worker) = secure_pair().await;
+        let (_d, sock) = tokio::net::UnixStream::pair().unwrap();
+        let t0 = std::time::Instant::now();
+        let wp = tokio::spawn(async move { matches!(worker_pump(worker, sock, std::future::pending()).await, Ended::Closed) });
+        assert!(tokio::time::timeout(T, wp).await.unwrap().unwrap());
+        assert!(t0.elapsed() >= WORKER_SILENCE, "closed after {:?}", t0.elapsed());
     }
 }
