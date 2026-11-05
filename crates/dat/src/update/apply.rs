@@ -112,6 +112,29 @@ impl Run<'_, '_> {
         f(&mut s)
     }
 
+    /// `daemon_release`, asked up to 3 times (`poll` apart) while it errors: `None` when it never answered.
+    async fn known_release(&self) -> Option<Option<String>> {
+        for n in 0..3 {
+            if n > 0 {
+                tokio::time::sleep(self.env.tuning.poll).await;
+            }
+            match (self.env.daemon_release)().await {
+                Ok(r) => return Some(r),
+                Err(e) => self.say(format_args!("asking the daemon which release it runs: {e:#}")),
+            }
+        }
+        None
+    }
+
+    /// `systemctl restart <unit>`, or `start` when it is stopped; an error is logged (the rollback goes on).
+    fn start_unit(&self, unit: &str) {
+        let verb = if self.env.systemd.is_active(unit) { "restart" } else { "start" };
+        self.say(format_args!("{verb} {unit}"));
+        if let Err(e) = self.env.systemd.systemctl(&[verb, unit]) {
+            self.say(format_args!("{verb} {unit} failed: {e:#}"));
+        }
+    }
+
     async fn daemon_release(&self) -> Option<String> {
         match (self.env.daemon_release)().await {
             Ok(r) => r,
@@ -248,22 +271,38 @@ impl Run<'_, '_> {
             return Ok(Applied::NotOpen);
         }
         self.say(format_args!("roll back to {from}: {}", why.lines().next().unwrap_or_default()));
-        let on_from = self.daemon_release().await == Some(from.as_str());
-        if let Err(e) = stage::live_from(self.env.docker, from).and_then(|()| l.swap_current(from)) {
+        let mut on_from = self.daemon_release().await == Some(from.as_str());
+        if let Err(e) = stage::live_from(self.env.docker, from) {
             return self.repair(cap(format!("{why}; rolling back to {from} failed: {e:#}"))).await;
+        }
+        if let Err(e) = l.swap_current(from) {
+            return self.repair(cap(format!("{why}; the live tags were moved back to {from}'s images, but current couldn't be \
+                pointed at {from}: {e:#}"))).await;
+        }
+        if !on_from {
+            // The gate admits a `from` daemon in `rolling_back` (decision 1(b)): one that came up meanwhile (a crashing
+            // `to` daemon restarted onto the swapped link) may run jobs, so it is asked again right before the restart,
+            // and an answer that can't be read is never taken for "not `from`".
+            loop {
+                self.wait_idle("the rollback's restarts").await;
+                match self.known_release().await {
+                    Some(r) => {
+                        on_from = r == Some(from.as_str());
+                        break;
+                    }
+                    None => self.say("can't tell which release the daemon runs; waiting before the rollback's restarts"),
+                }
+            }
         }
         if on_from {
             // Its restart already happened (or never took effect): never restart a daemon that may run jobs.
-            self.say(format_args!("the daemon already runs {from}: retagged and swapped back, no restart"));
+            self.say(format_args!("the daemon already runs {from}: retagged and swapped back, no daemon restart"));
         } else {
-            self.wait_idle("the rollback's restarts").await;
-            for unit in [DAEMON_UNIT, CONNECTOR_UNIT] {
-                let verb = if self.env.systemd.is_active(unit) { "restart" } else { "start" };
-                self.say(format_args!("{verb} {unit}"));
-                if let Err(e) = self.env.systemd.systemctl(&[verb, unit]) {
-                    self.say(format_args!("{verb} {unit} failed: {e:#}"));
-                }
-            }
+            self.start_unit(DAEMON_UNIT);
+        }
+        // A connector restart kills no job, and `to`'s connector must not stay up on a `from` link.
+        self.start_unit(CONNECTOR_UNIT);
+        if !on_from {
             let until = Instant::now() + self.env.tuning.health;
             loop {
                 if self.daemon_release().await == Some(from.as_str()) {
@@ -303,30 +342,33 @@ impl Run<'_, '_> {
     }
 
     /// Ends the attempt under `state.lock` (`false`: it isn't open any more). Its staging tags go first, so a crash
-    /// after the write leaves none that nothing knows of. After the write: `follow_state`, retention of the resulting
-    /// `current` and `previous` (decision 13; none for a repair, whose worker waits for its owner) and the markers.
+    /// after the write leaves none that nothing knows of; `follow_state` follows the write. After the lock is
+    /// released: retention of the resulting `current` and `previous` (decision 13; none for a repair, whose worker
+    /// waits for its owner) and the markers. Both are idempotent; a crash's leftovers go at a later retention.
     fn end(&self, how: Ending) -> anyhow::Result<bool> {
         let (l, d, id) = (self.env.layout, self.env.docker, &self.a.id);
         let repair = matches!(how, Ending::Repair { .. });
-        self.locked(|s| {
-            let Some(a) = open(s, id) else { return Ok(false) };
+        let ended = self.locked(|s| {
+            let Some(a) = open(s, id) else { return Ok(None) };
             stage::drop_tags(d, &a.staged.clone());
             attempt::end_applying(s, id, how);
             state::write(l, s)?;
             if let Err(e) = l.follow_state(s) {
                 self.say(format_args!("pointing current at {:?}: {e:#}", s.current));
             }
-            if !repair {
-                let keep: Vec<Release> = [&s.current, &s.previous].into_iter().flatten().filter_map(|v| Release::parse(v).ok()).collect();
-                if let Err(e) = install::retain(l, d, &keep.iter().collect::<Vec<_>>(), None) {
-                    self.say(format_args!("retention: {e:#}"));
-                }
+            Ok(Some(s.clone()))
+        })?;
+        let Some(s) = ended else { return Ok(false) };
+        if !repair {
+            let keep: Vec<Release> = [&s.current, &s.previous].into_iter().flatten().filter_map(|v| Release::parse(v).ok()).collect();
+            if let Err(e) = install::retain(l, d, &keep.iter().collect::<Vec<_>>(), None) {
+                self.say(format_args!("retention: {e:#}"));
             }
-            for marker in [l.healthy(id), l.apply_started(id)] {
-                let _ = std::fs::remove_file(marker);
-            }
-            Ok(true)
-        })
+        }
+        for marker in [l.healthy(id), l.apply_started(id)] {
+            let _ = std::fs::remove_file(marker);
+        }
+        Ok(true)
     }
 }
 
@@ -344,7 +386,10 @@ pub async fn apply_cli(root: &Path, id: &str) -> anyhow::Result<Applied> {
             if let Some(n) = super::drain::running(&r).await? {
                 return Ok(Some(n));
             }
-            // No admin socket: nothing runs only when no daemon holds daemon.lock (decision 20).
+            // No admin socket: nothing runs only when no daemon holds daemon.lock (decision 20). Testing it takes the
+            // lock for a moment; a daemon starting in that instant exits 0, and `Restart=on-failure` doesn't bring it
+            // back. That's harmless: a starting daemon has no jobs, and every `wait_idle` is followed by a restart or
+            // start of the daemon (which brings one up again) or by its stop.
             match crate::worker::daemon::lock_root(&r)? {
                 Some(_free) => Ok(None),
                 None => anyhow::bail!("data/worker/daemon.lock is held but connector.sock doesn't answer"),
@@ -784,10 +829,24 @@ mod tests {
         let (daemon, at_restart) = (d.daemon.clone(), Arc::new(Mutex::new(vec![])));
         let a2 = at_restart.clone();
         *fx.on_restart.lock().unwrap() = Some(Box::new(move |_u: &str| a2.lock().unwrap().push(daemon.running_count())));
-        let running = admin_running(fx.root.clone());
+        // Each answer of the running count that says j1 still runs.
+        let (busy, inner) = (Arc::new(tokio::sync::Notify::new()), admin_running(fx.root.clone()));
+        let b2 = busy.clone();
+        let running = move || -> BoxFut<'static, Option<u64>> {
+            let (fut, b) = (inner(), b2.clone());
+            Box::pin(async move {
+                let n = fut.await?;
+                if n.is_some_and(|n| n > 0) {
+                    b.notify_one();
+                }
+                Ok(n)
+            })
+        };
         let release = fx.release_probe();
         let wait = async {
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            // Two polls (`poll` apart) saw j1 running, and nothing was restarted meanwhile.
+            busy.notified().await;
+            busy.notified().await;
             assert!(fx.calls().is_empty(), "no systemctl call while j1 runs: {:?}", fx.calls());
             assert_eq!(d.daemon.ops.status("j1").unwrap(), Some(Status::Running));
             assert!(fx.logged("waiting for 1"), "{:?}", fx.logs.lock().unwrap());
@@ -900,7 +959,8 @@ mod tests {
         fx.systemd.fail.lock().unwrap().insert("restart dat-worker.service".into());
         let r = fx.apply().await;
         assert!(matches!(&r, Applied::RolledBack(_)), "{r:?}");
-        assert_eq!(fx.calls(), ["systemctl restart dat-worker.service"], "only the failed restart");
+        assert_eq!(fx.calls(), ["systemctl restart dat-worker.service", "systemctl start dat-worker-connector.service"],
+            "the failed restart, then only the connector");
         assert!(fx.logged("already runs 0.1.0"), "{:?}", fx.logs.lock().unwrap());
         assert_eq!(fx.layout.current(), Some(v("0.1.0")));
         // Retention removed `:dat-0.2.0`, never an image a live tag uses.
@@ -966,10 +1026,43 @@ mod tests {
         let (running, release) = (admin_running(fx.root.clone()), hello_release(fx.root.clone()));
         let r = fx.apply_with(&running, &release).await;
         assert_eq!(r, Applied::RolledBack("no health marker within 120 s".into()));
-        assert!(fx.calls().is_empty(), "{:?}", fx.calls());
+        assert_eq!(fx.calls(), ["systemctl start dat-worker-connector.service"], "only the connector, never the daemon");
         assert_eq!(d.daemon.ops.status("j1").unwrap(), Some(Status::Running), "j1 runs on");
         assert_eq!(fx.layout.current(), Some(v("0.1.0")));
         fx.live_is("0.1.0");
+        assert!(fx.state().attempt.is_none());
+        fx.end_op("j1");
+        until_done(&d, "j1").await;
+        d.kill();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_from_daemon_that_came_up_after_the_swap_is_never_restarted() {
+        let fx = forward();
+        fx.retagged();
+        fx.layout.swap_current(&v("0.2.0")).unwrap();
+        fx.set(|s| {
+            s.attempt.as_mut().unwrap().step = Step::RollingBack;
+            s.failed.insert("0.2.0".into(), "no health marker within 120 s".into());
+        });
+        // The rollback's first probe sees the `to` daemon. Then a crashing `to` daemon is restarted onto the swapped
+        // link as `from` and admits a job after the idle wait answered 0; the probes before the restart error twice.
+        let d = fx.daemon("0.1.0").await;
+        fx.start_held("j1").await;
+        let (n, real) = (Arc::new(AtomicU32::new(0)), hello_release(fx.root.clone()));
+        let n2 = n.clone();
+        let release = move || -> BoxFut<'static, Option<String>> {
+            match n2.fetch_add(1, Ordering::SeqCst) {
+                0 => Box::pin(async { Ok(Some("0.2.0".to_string())) }),
+                1 | 2 => Box::pin(async { anyhow::bail!("the daemon's socket reset") }),
+                _ => real(),
+            }
+        };
+        let r = fx.apply_with(&idle, &release).await;
+        assert_eq!(r, Applied::RolledBack("no health marker within 120 s".into()));
+        assert_eq!(fx.calls(), ["systemctl start dat-worker-connector.service"], "no daemon restart");
+        assert_eq!(d.daemon.ops.status("j1").unwrap(), Some(Status::Running), "j1 runs on");
+        assert!(n.load(Ordering::SeqCst) >= 4, "asked again after the errors");
         assert!(fx.state().attempt.is_none());
         fx.end_op("j1");
         until_done(&d, "j1").await;
@@ -1025,6 +1118,12 @@ mod tests {
                 // The old marker is gone before the restart: only a fresh one counts.
                 *fx.on_restart.lock().unwrap() = Some(Box::new(move |u: &str| assert!(!l.healthy(ID).exists(), "a stale marker at {u}")));
             })),
+            ("after the commit dropped the staging tags, before its write", Box::new(move |fx: &Fx| {
+                fx.retagged();
+                fx.layout.swap_current(&to()).unwrap();
+                *fx.world.daemon.lock().unwrap() = Some("0.2.0".into());
+                stage::drop_tags(&*fx.docker, &fx.state().attempt.unwrap().staged);
+            })),
             ("after the commit's write", Box::new(move |fx: &Fx| {
                 fx.retagged();
                 fx.layout.swap_current(&to()).unwrap();
@@ -1054,6 +1153,15 @@ mod tests {
                 fx.retagged();
                 stage::live_from(&*fx.docker, &v("0.1.0")).unwrap();
             })),
+            ("between the rollback's daemon and connector restarts", Box::new(|fx: &Fx| {
+                fx.retagged();
+                stage::live_from(&*fx.docker, &v("0.1.0")).unwrap();
+            })),
+            ("after the rollback dropped the staging tags, before its final write", Box::new(|fx: &Fx| {
+                fx.retagged();
+                stage::live_from(&*fx.docker, &v("0.1.0")).unwrap();
+                stage::drop_tags(&*fx.docker, &fx.state().attempt.unwrap().staged);
+            })),
         ];
         for (at, crash) in rollbacks {
             let fx = forward();
@@ -1066,8 +1174,9 @@ mod tests {
             assert_eq!(fx.apply().await, Applied::RolledBack(why.clone()), "{at}");
             assert_eq!(fx.end(), rolled, "{at}");
             assert_eq!(fx.apply().await, Applied::NotOpen, "{at}");
-            if at.starts_with("after the rollback's restarts") {
-                assert!(fx.calls().is_empty(), "{at}: {:?}", fx.calls());
+            if !at.starts_with("after rolling_back was written") {
+                // The daemon answers `from`: never restarted; the connector is (it may still be `to`'s).
+                assert_eq!(fx.calls(), ["systemctl start dat-worker-connector.service"], "{at}");
             }
         }
     }
