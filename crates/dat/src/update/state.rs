@@ -101,9 +101,14 @@ pub fn read(l: &Layout) -> anyhow::Result<State> {
     Ok(s)
 }
 
-/// Atomic (tmp + fsync + rename), 0600. Refuses a state `read` would call broken.
+/// Atomic (tmp + fsync + rename), 0600. Refuses a state `read` would call broken, and one whose attempt is at a
+/// step this build doesn't know: rewriting it would erase a later build's step (decision 22).
 pub fn write(l: &Layout, s: &State) -> anyhow::Result<()> {
     s.check().context("refusing to write update/state.json")?;
+    if s.attempt.as_ref().is_some_and(|a| a.step == Step::Unknown) {
+        bail!("refusing to write update/state.json: its attempt is at a step this build doesn't know (a later release's); \
+               let that release finish it");
+    }
     let dir = update_dir(l)?;
     let (path, tmp) = (l.state_json(), dir.join("state.json.tmp"));
     let mut f = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)
@@ -178,6 +183,14 @@ pub struct Locked {
     _f: File,
 }
 
+impl Drop for Locked {
+    /// Unlocks explicitly: a child forked by another thread holds a copy of the fd until its exec (the fd is
+    /// `O_CLOEXEC`), and closing ours alone would leave the lock held through that copy.
+    fn drop(&mut self) {
+        let _ = self._f.unlock();
+    }
+}
+
 fn open_lock(l: &Layout, path: &Path) -> anyhow::Result<File> {
     update_dir(l)?;
     OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(path)
@@ -243,15 +256,18 @@ mod tests {
             ..Default::default()
         };
         write(&l, &s).unwrap();
+        let text = std::fs::read_to_string(l.state_json()).unwrap();
+        assert!(text.contains(r#""step":"draining""#) && text.contains(r#""mode":"needed""#), "{text}");
         assert_eq!(read(&l).unwrap(), s);
         // Decision 22: fields that would leave their place are a broken file.
         for bad in [r#"{"current":"../../x"}"#, r#"{"attempt":{"id":"../a","to":"0.2.0","from":"0.1.0","step":"draining","mode":"needed","by":"owner","started_at":1}}"#,
-                    r#"{"attempt":{"id":"1-0a0b0c0d","to":"0.2.0","from":"0.1.0","step":"draining","mode":"needed","by":"owner","started_at":1,"staged":["postgres:16"]}}"#] {
+                    r#"{"attempt":{"id":"1-0a0b0c0d","to":"0.2.0","from":"0.1.0","step":"draining","mode":"needed","by":"owner","started_at":1,"staged":["postgres:16"]}}"#,
+                    r#"{"previous":"../x"}"#, r#"{"asked":"v0.2.0"}"#, r#"{"failed":{"../x":"why"}}"#, r#"{"manual":{"0.2.0/..":"why"}}"#,
+                    r#"{"repair":{"version":"../x","why":"w"}}"#, r#"{"root":"home/o/dat-worker"}"#,
+                    r#"{"attempt":{"id":"1-0a0b0c0d","to":"0.2.0","from":"0.1.0","step":"draining","mode":"needed","by":"owner","started_at":1,"staged":["dat/box:staging-2-0a0b0c0d"]}}"#] {
             std::fs::write(l.state_json(), bad).unwrap();
             assert!(read(&l).is_err(), "{bad}");
         }
-        let text = std::fs::read_to_string(l.state_json()).unwrap();
-        assert!(text.contains(r#""step":"draining""#) && text.contains(r#""mode":"needed""#), "{text}");
         std::fs::write(l.state_json(), "{not json").unwrap();
         assert!(read(&l).is_err());
     }
@@ -266,6 +282,12 @@ mod tests {
         let mut s = State { current: Some("v0.1.0".into()), ..Default::default() };
         assert!(write(&l, &s).is_err(), "write refuses what read would call broken");
         s.current = Some("0.1.0".into());
+        let mut later = read(&l).unwrap();
+        later.current = Some("0.1.0".into());
+        let e = write(&l, &later).unwrap_err();
+        assert!(format!("{e:#}").contains("step this build doesn't know"), "{e:#}");
+        assert!(std::fs::read_to_string(l.state_json()).unwrap().contains("rolling_back"), "the later build's step survives");
+        std::fs::remove_file(l.state_json()).unwrap();
         write(&l, &s).unwrap();
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(l.state_json()).unwrap().permissions().mode() & 0o777, 0o600);
@@ -280,8 +302,12 @@ mod tests {
         assert!(try_lock(&l).unwrap().is_none());
         let e = lock(&l, Duration::from_millis(60)).err().unwrap();
         assert!(e.to_string().contains("state.lock is held"), "{e}");
+        // A child spawned by another thread can carry a copy of the fd until its exec; dropping the guard
+        // must release the lock anyway.
+        let inherited = held._f.try_clone().unwrap();
         drop(held);
         assert!(try_lock(&l).unwrap().is_some());
+        drop(inherited);
     }
 
     #[test]
@@ -291,7 +317,9 @@ mod tests {
         assert!(!installing(&l));
         let held = try_install_lock(&l).unwrap().unwrap();
         assert!(installing(&l) && try_install_lock(&l).unwrap().is_none());
+        let inherited = held._f.try_clone().unwrap();
         drop(held);
         assert!(!installing(&l));
+        drop(inherited);
     }
 }

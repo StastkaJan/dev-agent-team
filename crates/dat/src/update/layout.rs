@@ -37,13 +37,7 @@ impl Layout {
     /// Decision 1: `<home>` when `exe` (canonicalized) is `<home>/releases/<v>/dev-agent-team/target/release/dat`.
     pub fn of_exe(exe: &Path) -> Option<Layout> {
         let exe = std::fs::canonicalize(exe).ok()?;
-        let tree = tree_of(&exe)?;
-        if tree.file_name()? != TREE {
-            return None;
-        }
-        let release = tree.parent()?;
-        Release::parse(release.file_name()?.to_str()?).ok()?;
-        let releases = release.parent()?;
+        let (releases, _) = release_of(&exe)?;
         if releases.file_name()? != "releases" {
             return None;
         }
@@ -110,10 +104,11 @@ impl Layout {
         self.update_dir().join(format!("healthy-{attempt}"))
     }
 
-    /// The release `current` points at (`readlink`), if any.
+    /// The release `current` points at (`readlink`), if any: only a `releases/<v>` target, as `swap_current` writes it.
     pub fn current(&self) -> Option<Release> {
         let target = std::fs::read_link(self.current_link()).ok()?;
-        Release::parse(target.file_name()?.to_str()?).ok()
+        let v = Release::parse(target.file_name()?.to_str()?).ok()?;
+        (target == Path::new("releases").join(v.as_str())).then_some(v)
     }
 
     /// Points `current` at `releases/<v>` (relative, so the home can move): a new symlink renamed over the old one.
@@ -168,6 +163,17 @@ fn tree_of(exe: &Path) -> Option<&Path> {
     Some(p)
 }
 
+/// For a canonical `<releases>/<v>/dev-agent-team/target/release/dat`: `<releases>` (any name) and `<v>`.
+fn release_of(exe: &Path) -> Option<(&Path, Release)> {
+    let tree = tree_of(exe)?;
+    if tree.file_name()? != TREE {
+        return None;
+    }
+    let release = tree.parent()?;
+    let v = Release::parse(release.file_name()?.to_str()?).ok()?;
+    Some((release.parent()?, v))
+}
+
 /// Makes a rename inside `dir` durable.
 pub(crate) fn sync_dir(dir: &Path) -> anyhow::Result<()> {
     std::fs::File::open(dir)
@@ -183,20 +189,15 @@ pub enum Install {
 }
 
 impl Install {
-    /// Decision 6, for the binary at `exe` (canonicalized here): its asset root is three levels up; it is a
-    /// layout install when that root is `<layout>/releases/<v>/dev-agent-team`.
+    /// Decision 6, for the binary at `exe` (canonicalized here): a layout install when it is
+    /// `<layout>/releases/<v>/dev-agent-team/target/release/dat` (the shape `Layout::of_exe` accepts); else a
+    /// checkout whose asset root is three levels up.
     pub fn of_exe(exe: &Path, layout: &Layout) -> Install {
         let exe = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
-        let asset_root = exe.ancestors().nth(3).unwrap_or(Path::new("/")).to_path_buf();
         let releases = std::fs::canonicalize(layout.releases()).unwrap_or_else(|_| layout.releases());
-        let version = (asset_root.file_name() == Some(TREE.as_ref()))
-            .then(|| asset_root.parent())
-            .flatten()
-            .filter(|r| r.parent() == Some(releases.as_path()))
-            .and_then(|r| Release::parse(r.file_name()?.to_str()?).ok());
-        match version {
-            Some(version) => Install::Layout { layout: layout.clone(), version },
-            None => Install::Checkout { asset_root },
+        match release_of(&exe) {
+            Some((r, version)) if r == releases => Install::Layout { layout: layout.clone(), version },
+            _ => Install::Checkout { asset_root: exe.ancestors().nth(3).unwrap_or(Path::new("/")).to_path_buf() },
         }
     }
 
@@ -231,6 +232,12 @@ mod tests {
         }
         assert_eq!(std::fs::read_link(l.current_link()).unwrap(), Path::new("releases/0.2.0"), "relative, so the home can move");
         assert!(l.current_dat().ends_with("current/dev-agent-team/target/release/dat"));
+        // Only the target swap_current writes names a release.
+        for odd in ["/elsewhere/0.2.0", "other/0.2.0", "releases/x/0.2.0", "./releases/0.2.0"] {
+            std::fs::remove_file(l.current_link()).unwrap();
+            std::os::unix::fs::symlink(odd, l.current_link()).unwrap();
+            assert_eq!(l.current(), None, "{odd}");
+        }
     }
 
     #[test]
@@ -274,5 +281,11 @@ mod tests {
         // The home comes from the binary, whatever the environment says (decision 1).
         assert_eq!(Layout::of_exe(&via_current), Some(Layout { home: std::fs::canonicalize(d.path().join("home")).unwrap() }));
         assert_eq!(Layout::of_exe(&co), None);
+        // A dat that isn't at target/release/dat of a release's tree is no managed install, for both.
+        let stray = l.asset_root(&v("0.1.0")).join("bin/debug/dat");
+        std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
+        std::fs::write(&stray, "").unwrap();
+        assert_eq!(Layout::of_exe(&stray), None);
+        assert!(matches!(Install::of_exe(&stray, &l), Install::Checkout { .. }), "{:?}", Install::of_exe(&stray, &l));
     }
 }
