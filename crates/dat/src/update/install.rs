@@ -31,27 +31,35 @@ pub fn copy_release(l: &Layout, v: &Release, asset_root: &Path, info: &ReleaseIn
     if l.release_info(v).as_ref() == Some(info) {
         return Ok(());
     }
+    let replacing = dest.symlink_metadata().is_ok();
+    if replacing && l.current().as_ref() == Some(v) {
+        bail!("{} is the current release but holds another release.json; remove {} by hand", dest.display(), l.home.display());
+    }
     let partial = l.partial(v, "local");
     remove_any(&partial)?;
     std::fs::create_dir_all(&partial).with_context(|| format!("creating {}", partial.display()))?;
     let copied = copy_tree(asset_root, asset_root, &partial.join(tree_name(l, v)))
         .and_then(|()| write_release_json(&partial, info));
     if let Err(e) = copied {
-        let _ = std::fs::remove_dir_all(&partial);
+        let _ = remove_any(&partial);
         return Err(e.context(format!("copying the release from {}", asset_root.display())));
     }
-    if dest.symlink_metadata().is_ok() {
-        if l.current().as_ref() == Some(v) {
-            bail!("{} is the current release but holds another release.json; remove {} by hand", dest.display(), l.home.display());
-        }
-        // Out of the way in one step, so `releases/<v>` is never half there.
-        let stale = l.partial(v, "stale");
+    // A differing `releases/<v>` is moved aside in one step, the new one renamed in, and only
+    // then is the old one removed: `releases/<v>` is never half there, and a failed removal
+    // leaves a `.partial-stale` that `retain` sweeps.
+    let stale = l.partial(v, "stale");
+    if replacing {
         remove_any(&stale)?;
         std::fs::rename(&dest, &stale).with_context(|| format!("moving {} aside", dest.display()))?;
-        remove_any(&stale)?;
     }
     std::fs::rename(&partial, &dest).with_context(|| format!("renaming {} to {}", partial.display(), dest.display()))?;
-    sync_dir(&l.releases())
+    sync_dir(&l.releases())?;
+    if replacing {
+        if let Err(e) = remove_any(&stale) {
+            eprintln!("warning: {e:#}; it is removed with the next retention");
+        }
+    }
+    Ok(())
 }
 
 /// The asset root's name inside `releases/<v>/` (`dev-agent-team`).
@@ -81,10 +89,13 @@ fn remove_any(p: &Path) -> Result<()> {
     r.with_context(|| format!("removing {}", p.display()))
 }
 
-/// Copies directory `from` (inside the tree at `top`) to `to`: files with their modes, directories,
-/// and links whose relative target stays inside the tree; anything else is refused.
+/// Copies directory `from` (inside the tree at `top`) to `to`: files with their modes, directories
+/// with theirs plus owner rwx (so the layout can always remove them), and links whose relative
+/// target stays inside the tree; anything else is refused.
 fn copy_tree(top: &Path, from: &Path, to: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
+    let rel_dir = from.strip_prefix(top).unwrap_or(from);
+    let dir_mode = std::fs::metadata(from).with_context(|| format!("reading {}", from.display()))?.permissions().mode();
     std::fs::create_dir(to).with_context(|| format!("creating {}", to.display()))?;
     let mut entries = std::fs::read_dir(from).with_context(|| format!("reading {}", from.display()))?
         .collect::<std::io::Result<Vec<_>>>().with_context(|| format!("reading {}", from.display()))?;
@@ -98,31 +109,38 @@ fn copy_tree(top: &Path, from: &Path, to: &Path) -> Result<()> {
             copy_tree(top, &src, &dst)?;
         } else if kind.is_file() {
             std::fs::copy(&src, &dst).with_context(|| format!("copying {}", rel.display()))?;
+            std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(meta.permissions().mode() & 0o7777))
+                .with_context(|| format!("setting the mode of {}", rel.display()))?;
         } else if kind.is_symlink() {
             let target = std::fs::read_link(&src).with_context(|| format!("reading {}", rel.display()))?;
             if !stays_inside(rel, &target) {
                 bail!("{} links to {}, outside the release tree", rel.display(), target.display());
             }
             std::os::unix::fs::symlink(&target, &dst).with_context(|| format!("linking {}", rel.display()))?;
-            continue;
         } else {
             bail!("{} is not a file, directory or link", rel.display());
         }
-        // After a directory's contents, so a read-only one was writable while it was filled.
-        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(meta.permissions().mode() & 0o7777))
-            .with_context(|| format!("setting the mode of {}", rel.display()))?;
     }
-    Ok(())
+    // After the contents, so a read-only directory was writable while it was filled.
+    std::fs::set_permissions(to, std::fs::Permissions::from_mode((dir_mode & 0o7777) | 0o700))
+        .with_context(|| format!("setting the mode of {}", rel_dir.display()))
 }
 
-/// Whether a link at `rel` (relative to the tree) with `target` resolves inside the tree, lexically.
+/// Whether a link at `rel` (relative to the tree) with `target` resolves inside the tree. `..` is
+/// taken only as a leading prefix: it then resolves from the link's real directory, and every later
+/// component is a name in the tree (a link among them obeys this rule too, so by induction it stays
+/// inside). A `..` after a name could climb out of a directory link's target, so it is refused.
 fn stays_inside(rel: &Path, target: &Path) -> bool {
     let mut depth = rel.components().count().saturating_sub(1);
+    let mut named = false;
     for c in target.components() {
         match c {
-            Component::Normal(_) => depth += 1,
+            Component::Normal(_) => {
+                named = true;
+                depth += 1;
+            }
             Component::CurDir => {}
-            Component::ParentDir if depth > 0 => depth -= 1,
+            Component::ParentDir if !named && depth > 0 => depth -= 1,
             _ => return false,
         }
     }
@@ -164,6 +182,9 @@ pub fn check_source(asset_root: &Path) -> Result<()> {
 /// exists (round-2 ab-N4). Used by `setup --local` and by R2c's commit and rollback.
 pub fn retain(l: &Layout, d: &dyn Docker, keep: &[&Release], in_flight: Option<&Path>) -> Result<()> {
     let kept = |name: &str| Release::parse(name).is_ok_and(|r| keep.contains(&&r));
+    if let Some(current) = l.current() {
+        anyhow::ensure!(keep.contains(&&current), "retention would remove the current release {current}");
+    }
     match std::fs::read_dir(l.releases()) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e).with_context(|| format!("reading {}", l.releases().display())),
@@ -347,6 +368,74 @@ mod tests {
         assert!(!l.release(&v("0.3.0")).join("junk").exists() && !l.partial(&v("0.3.0"), "local").exists());
     }
 
+    /// A `..` after a name could climb out through a directory link: only a leading `..` counts.
+    #[test]
+    fn links_climb_only_by_a_leading_parent_prefix() {
+        let cases: [(&str, &str, bool); 8] = [
+            ("d1/d2/l", "../..", true),
+            ("d1/d2/m", "l/../../../x", false),
+            ("a/l", "a/../../x", false),
+            ("a/l", "../b/c", true),
+            ("a/l", "./b", true),
+            ("l", "..", false),
+            ("a/b/l", "../../../x", false),
+            ("a/l", "/etc", false),
+        ];
+        for (rel, target, ok) in cases {
+            assert_eq!(stays_inside(Path::new(rel), Path::new(target)), ok, "{rel} -> {target}");
+        }
+        // The chain from a real tree: the first link is kept, the second refused.
+        let (home, unpacked) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let l = Layout { home: home.path().to_path_buf() };
+        let src = source(unpacked.path());
+        std::fs::create_dir_all(src.join("d1/d2")).unwrap();
+        std::os::unix::fs::symlink("../..", src.join("d1/d2/l")).unwrap();
+        std::os::unix::fs::symlink("l/../../../x", src.join("d1/d2/m")).unwrap();
+        let e = format!("{:#}", copy_release(&l, &v("0.2.0"), &src, &info("0.2.0")).unwrap_err());
+        assert!(e.contains("d1/d2/m") && e.contains("outside the release tree"), "{e}");
+        assert!(!l.release(&v("0.2.0")).exists());
+    }
+
+    #[test]
+    fn a_differing_release_is_replaced_unless_current() {
+        let (home, unpacked) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let l = Layout { home: home.path().to_path_buf() };
+        let src = source(unpacked.path());
+        copy_release(&l, &v("0.2.0"), &src, &info("0.2.0")).unwrap();
+        std::fs::write(l.asset_root(&v("0.2.0")).join("old"), "").unwrap();
+        let other = ReleaseInfo { auto: false, ..info("0.2.0") };
+        copy_release(&l, &v("0.2.0"), &src, &other).unwrap();
+        assert_eq!(l.release_info(&v("0.2.0")), Some(other.clone()));
+        assert!(!l.asset_root(&v("0.2.0")).join("old").exists(), "a fresh copy");
+        assert!(!l.partial(&v("0.2.0"), "stale").exists() && !l.partial(&v("0.2.0"), "local").exists());
+        // The current release is never replaced in place.
+        l.swap_current(&v("0.2.0")).unwrap();
+        let e = copy_release(&l, &v("0.2.0"), &src, &info("0.2.0")).unwrap_err().to_string();
+        assert!(e.contains("is the current release"), "{e}");
+        assert_eq!(l.release_info(&v("0.2.0")), Some(other));
+        assert!(!l.partial(&v("0.2.0"), "local").exists());
+    }
+
+    /// Read-only source directories (and the tree's root) arrive owner-writable, so retention can remove them.
+    #[test]
+    fn copied_directories_stay_removable() {
+        let (home, unpacked) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let l = Layout { home: home.path().to_path_buf() };
+        let src = source(unpacked.path());
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        let set = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        set(&src.join("images/box"), 0o555);
+        set(&src, 0o750);
+        let r = copy_release(&l, &v("0.2.0"), &src, &info("0.2.0"));
+        set(&src.join("images/box"), 0o755);
+        r.unwrap();
+        let dst = l.asset_root(&v("0.2.0"));
+        assert_eq!(mode(&dst.join("images/box")), 0o755);
+        assert_eq!(mode(&dst), 0o750, "the tree's root keeps its mode");
+        retain(&l, &FakeDocker::new(), &[&v("0.3.0")], None).unwrap();
+        assert!(!l.release(&v("0.2.0")).exists());
+    }
+
     #[test]
     fn release_info_follows_the_trees_policy() {
         let d = tempfile::tempdir().unwrap();
@@ -416,6 +505,13 @@ mod tests {
         }
         want.sort();
         assert_eq!(tags, want);
+        // Never the current release.
+        l.swap_current(&v("0.3.0")).unwrap();
+        let e = retain(&l, &docker, &[&v("0.2.0")], None).unwrap_err().to_string();
+        assert!(e.contains("current release 0.3.0"), "{e}");
+        assert_eq!(left(&l), ["0.2.0", "0.3.0"]);
+        retain(&l, &docker, &[&v("0.3.0")], None).unwrap();
+        assert_eq!(left(&l), ["0.3.0"]);
         // Nothing to retain from is fine.
         let empty = tempfile::tempdir().unwrap();
         retain(&Layout { home: empty.path().into() }, &docker, &[&v("0.3.0")], None).unwrap();
