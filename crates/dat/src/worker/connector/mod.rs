@@ -439,8 +439,12 @@ async fn admission<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(ctx: &Arc
             return Ok(None);
         }
     };
-    // Revoked while it shook hands.
-    let Some(name) = ctx.allowed.borrow().get(&key).cloned() else { bail!("unknown controller") };
+    // Revoked while it shook hands: told as any unknown controller is.
+    let known = ctx.allowed.borrow().get(&key).cloned();
+    let Some(name) = known else {
+        dat_remote::noise::Link::refuse(s.link_mut(), "unknown controller").await;
+        bail!("unknown controller");
+    };
     // No daemon: close without a welcome, and the laptop retries (its daemon is restarting).
     let mut sock = UnixStream::connect(connector_socket_path(&ctx.root)).await.context("the daemon's connector.sock")?;
     let conn = ctx.register(&key, &sock)?;
@@ -1646,6 +1650,62 @@ mod tests {
         assert!(out.contains("restart"), "{out}");
         assert_ne!(std::fs::read(files::key_path(w.root.path())).unwrap(), before);
         assert!(Records { dir: &files::dir(w.root.path()), file: files::CONTROLLERS }.list().unwrap().is_empty());
+    }
+
+    /// Rekey with a live connection and a running op: the old links close with 4401, the old
+    /// ops are cancelled (kept with --keep-ops), and after a connector restart only the new pin
+    /// connects.
+    #[tokio::test]
+    async fn rekey_closes_old_links_cancels_old_ops_and_only_the_new_pin_connects() {
+        let hello = Hello { proto: proto::VERSION, ..Default::default() };
+        for keep_ops in [false, true] {
+            let mut w = PairedWorker::start(false).await;
+            let laptop = Keypair::generate();
+            w.admit(&laptop, "laptop").await;
+            let old_pin = worker_key(&w);
+            // A raw link too, to see its close code.
+            let l = dat_remote::ws::dial_path(&w.direct, "/v1/worker").await.unwrap();
+            let mut raw = dat_remote::noise::connect_ik(l, &laptop, &old_pin, Purpose::Worker).await.unwrap();
+            link::client_hello(&mut raw, &hello).await.unwrap();
+            let mut c = LineClient::hello(w.open(&laptop, &w.endpoints(true, false)).await.unwrap(), "x").await;
+            c.send(&Msg::Start { id: "k1".into(), op: "agent_job".into(), args: serde_json::to_value(fake_job(&["x"; 50], 100)).unwrap() }).await;
+            c.recv().await;
+            // The raw link was just heard from: the worker's silence limit doesn't close it first.
+            link::send_ctl(&mut raw, &Ctl::Ping(1)).await.unwrap();
+            assert_eq!(tokio::time::timeout(Duration::from_secs(5), link::recv_ctl(&mut raw)).await.unwrap().unwrap(), Some(Ctl::Pong(1)));
+            tokio::time::timeout(Duration::from_secs(20), cli::rekey(w.root.path(), keep_ops, true)).await.unwrap().unwrap();
+            let e = tokio::time::timeout(Duration::from_secs(5), raw.recv()).await.expect("the old link closes").unwrap_err();
+            assert!(e.downcast_ref::<dat_remote::ws::Refused>().is_some_and(|r| r.0 == "unknown controller"), "{e:#}");
+            assert!(c.recv_eventually_none().await, "the old RPC connection closed");
+            if keep_ops {
+                assert_eq!(w.daemon.daemon.ops.status("k1").unwrap(), Some(Status::Running), "--keep-ops");
+            } else {
+                eventually(|| w.daemon.daemon.ops.status("k1").unwrap() == Some(Status::Cancelled)).await;
+            }
+            w.stop_connector().await;
+            w.start_connector().await;
+            assert_ne!(worker_key(&w), old_pin, "the restarted connector serves the new key");
+            w.admit(&laptop, "laptop").await; // paired again
+            let e = link::open_client(&w.endpoints(true, false), &old_pin, &laptop, &hello).await.err().unwrap();
+            let mismatch = e.chain().any(|x| x.is::<dat_remote::noise::KeyMismatch>() || x.downcast_ref::<dat_remote::ws::Refused>().is_some_and(|r| r.0 == "key mismatch"));
+            assert!(mismatch, "{e:#}");
+            w.open(&laptop, &w.endpoints(true, false)).await.expect("the new pin connects");
+        }
+    }
+
+    /// A key removed while it shook hands hears 4401 `unknown controller` at its hello, not an
+    /// unexplained close.
+    #[tokio::test]
+    async fn a_key_revoked_during_its_handshake_hears_4401() {
+        let w = PairedWorker::start(false).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        let l = dat_remote::ws::dial_path(&w.direct, "/v1/worker").await.unwrap();
+        let mut s = dat_remote::noise::connect_ik(l, &laptop, &worker_key(&w), Purpose::Worker).await.unwrap();
+        files::controllers(&files::dir(w.root.path())).remove_key(&laptop.public).unwrap();
+        w.ctx().refresh().unwrap();
+        let e = link::client_hello(&mut s, &Hello { proto: proto::VERSION, ..Default::default() }).await.unwrap_err();
+        assert!(e.downcast_ref::<dat_remote::ws::Refused>().is_some_and(|r| r.0 == "unknown controller"), "{e:#}");
     }
 
     /// A removed laptop's retry of its used code within the 5 minutes gets no saved `paired` reply.
