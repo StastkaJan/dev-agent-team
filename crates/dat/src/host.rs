@@ -109,11 +109,20 @@ pub fn wait_cause(e: &anyhow::Error) -> Option<(String, String)> {
     if let Some(u) = e.downcast_ref::<HostUnavailable>() {
         return Some((u.host.clone(), u.why.clone()));
     }
-    // A worker draining for an update (spec §6.5): the run waits with its text.
-    if let Some(u) = e.downcast_ref::<crate::worker::WorkerUpdating>() {
-        return Some((u.worker.clone(), u.to_string()));
+    if let Some(w) = worker_wait(e) {
+        return Some(w);
     }
     e.downcast_ref::<crate::worker::WorkerLost>().map(|l| (l.worker.clone(), l.to_string()))
+}
+
+/// `(worker, why)` for a paired worker's waits, `why` read after "worker <host> is", so a note
+/// ("waiting for <host>: <why>") names the worker once: a worker draining for an update (spec
+/// §6.5), or one nothing reaches now.
+pub(crate) fn worker_wait(e: &anyhow::Error) -> Option<(String, String)> {
+    if let Some(u) = e.downcast_ref::<crate::worker::WorkerUpdating>() {
+        return Some((u.worker.clone(), u.why.clone()));
+    }
+    e.downcast_ref::<crate::worker::WorkerOffline>().map(|o| (o.worker.clone(), format!("offline ({})", o.why)))
 }
 
 pub fn placed_event(c: &Connection, key: &str, host: &Host, reason: &str) -> Result<()> {
@@ -166,7 +175,7 @@ mod tests {
     #[test]
     fn updating_waits_and_the_escalations_do_not() {
         let up: anyhow::Error = crate::worker::WorkerUpdating { worker: "w".into(), why: "updating dat to X, waiting for 1 job".into(), op: Some("o".into()) }.into();
-        assert_eq!(wait_cause(&up), Some(("w".into(), "w is updating dat to X, waiting for 1 job".into())));
+        assert_eq!(wait_cause(&up), Some(("w".into(), "updating dat to X, waiting for 1 job".into())), "the name once, in the note's prefix");
         for e in [anyhow::Error::from(crate::worker::Unpaired { worker: "w".into() }), crate::worker::KeyMismatch { worker: "w".into() }.into(),
                   crate::worker::Forbidden { worker: "w".into(), detail: "x".into() }.into()] {
             assert!(wait_cause(&e).is_none(), "{e}");

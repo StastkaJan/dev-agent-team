@@ -57,8 +57,8 @@ pub(crate) fn probe_failed(host: &str, e: anyhow::Error) -> anyhow::Error {
         return e;
     }
     // `why` reads after "worker <host> is": the name isn't repeated.
-    if let Some(u) = e.downcast_ref::<crate::worker::WorkerUpdating>() {
-        return crate::host::HostUnavailable { host: host.into(), why: u.why.clone() }.into();
+    if let Some((_, why)) = crate::host::worker_wait(&e) {
+        return crate::host::HostUnavailable { host: host.into(), why }.into();
     }
     crate::host::HostUnavailable { host: host.into(), why: format!("unreachable: {e:#}") }.into()
 }
@@ -3068,6 +3068,12 @@ mod tests {
         assert_eq!(crate::host::wait_cause(&failed).map(|c| c.0), Some("w".into()));
         let mismatch = probe_failed("w", anyhow::Error::new(crate::worker::VersionMismatch { worker: "w".into(), theirs: 0 }));
         assert!(crate::host::wait_cause(&mismatch).is_none() && mismatch.is::<crate::worker::VersionMismatch>());
+        // Each text names the worker once: the note is "waiting for w: <why>".
+        let offline = || anyhow::Error::new(crate::worker::WorkerOffline { worker: "w".into(), why: "relay: host offline".into() });
+        assert_eq!(probe_failed("w", offline()).to_string(), "worker w is offline (relay: host offline)");
+        assert_eq!(crate::host::wait_cause(&offline()), Some(("w".into(), "offline (relay: host offline)".into())));
+        let updating = anyhow::Error::new(crate::worker::WorkerUpdating { worker: "w".into(), why: "updating dat to X".into(), op: None });
+        assert_eq!(crate::host::wait_cause(&updating.context("worker w: agent job")), Some(("w".into(), "updating dat to X".into())));
     }
 
     #[test]
@@ -5250,7 +5256,7 @@ mod tests {
         let ops_before = agent_ops();
         let admin = hold().await;
         let e = app.agent("W-1", &mut ctx, "lead", json!({"script_lines": 1})).await.unwrap_err();
-        assert_eq!(crate::host::wait_cause(&e).map(|c| c.1), Some("w is updating dat to 0.1.0-alpha.7, waiting for 0 jobs".into()), "{e:#}");
+        assert_eq!(crate::host::wait_cause(&e).map(|c| c.1), Some("updating dat to 0.1.0-alpha.7, waiting for 0 jobs".into()), "{e:#}");
         let saved = app.load("W-1").unwrap().2;
         assert!(saved.remote_op.is_none() && ctx.remote_op.is_none(), "no op was created: nothing to resume");
         let lost: i64 = app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM events WHERE kind = 'job_lost'", [], |r| r.get(0))?)).unwrap();
