@@ -20,6 +20,11 @@ await build({
 });
 const { default: ReviewView } = await import("../.check/review-highlight.mjs");
 const slots = [], pending = [], workers = [];
+const listeners = new Map();
+globalThis.document = {
+  addEventListener: (event, listener) => listeners.set(event, listener),
+  removeEventListener: (event, listener) => { if (listeners.get(event) === listener) listeners.delete(event); },
+};
 let index = 0;
 const same = (a, b) => a?.length === b.length && a.every((v, i) => Object.is(v, b[i]));
 globalThis.hooks = {
@@ -66,6 +71,39 @@ let tree = render();
 assert.equal(workers.length, 1);
 assert.equal(file(tree).highlighted, undefined); // Readable before the worker finishes.
 const firstFiles = file(tree).file;
+const search = () => tree.find((n) => n.props?.["aria-label"] === "Search in diff");
+const button = (label) => tree.find((n) => n.type === "button" && n.props["aria-label"] === label);
+search().props.onChange({ target: { value: "FN" } });
+tree = render();
+assert.equal(file(tree).searchHit.line, 0);
+assert.ok(tree.some((n) => n.props?.role === "status" && n.props.children === "1/2 lines"));
+button("Next match").props.onClick();
+tree = render();
+assert.equal(file(tree).searchHit.line, 1);
+button("Next match").props.onClick();
+tree = render();
+assert.equal(file(tree).searchHit.line, 0); // Wrap forward.
+button("Previous match").props.onClick();
+tree = render();
+assert.equal(file(tree).searchHit.line, 1); // Wrap backward.
+let prevented = false;
+search().props.onKeyDown({ key: "Enter", shiftKey: true, preventDefault() { prevented = true; } });
+tree = render();
+assert.ok(prevented);
+assert.equal(file(tree).searchHit.line, 0);
+search().props.onChange({ target: { value: "missing[.*]" } });
+tree = render();
+assert.equal(file(tree).searchHit, undefined);
+assert.ok(button("Next match").props.disabled);
+assert.ok(tree.some((n) => n.props?.role === "status" && n.props.children === "0/0 lines"));
+search().props.onKeyDown({ key: "Escape", currentTarget: { blur() {} } });
+tree = render();
+assert.equal(search().props.value, "");
+prevented = false;
+listeners.get("keydown")({ key: "f", ctrlKey: true, preventDefault() { prevented = true; } });
+assert.ok(prevented);
+assert.equal(file(tree).file, firstFiles);
+assert.equal(workers.length, 1); // Searching must not rerun syntax highlighting.
 for (let i = 0; i < 10; i++) {
   tree.find((n) => n.type === "textarea").props.onChange({ target: { value: `Comment ${i}` } });
   tree = render();
@@ -113,6 +151,22 @@ function renderFile(next) {
 const code = renderFile(props);
 const edited = renderFile({ ...props, draft: { file: "main.rs", line: 1, text: "typing" } });
 code.forEach((node, i) => assert.equal(edited[i], node));
+const matching = { ...props, query: "third", searchHit: { file: 0, hunk: 0, line: 1 } };
+index = 0;
+let fileTree = nodes(FileDiff(matching));
+pending.splice(0).forEach((fn) => fn());
+assert.equal(fileTree.filter((n) => n.props?.className?.includes("dl-search-match")).length, 1);
+assert.equal(fileTree.filter((n) => n.props?.className?.includes("dl-search-current")).length, 1);
+fileTree.find((n) => n.props?.className === "file-head").props.onClick();
+index = 0;
+fileTree = nodes(FileDiff({ ...props, searchHit: undefined }));
+pending.splice(0).forEach((fn) => fn());
+assert.ok(!fileTree.some((n) => n.props?.className === "hunk"));
+renderFile(matching); // The new hit expands a collapsed file.
+index = 0;
+fileTree = nodes(FileDiff(matching));
+pending.splice(0).forEach((fn) => fn());
+assert.ok(fileTree.some((n) => n.props?.className === "hunk"));
 const plain = renderFile({ ...props, highlighted: undefined });
 assert.notEqual(plain[0], code[0]);
 assert.ok(plain.every((node) => !node.props.dangerouslySetInnerHTML));
@@ -135,4 +189,4 @@ try {
 } finally {
   await worker.terminate();
 }
-console.log("review highlight caching, cancellation, fallback, and large-diff worker ok");
+console.log("review search, highlight caching, cancellation, fallback, and large-diff worker ok");

@@ -48,3 +48,15 @@ export function parseDiff(diff: string): DiffFile[] {
   }
   return files;
 }
+
+export interface DiffMatch { file: number; hunk: number; line: number }
+
+export function searchDiff(files: DiffFile[], query: string): DiffMatch[] {
+  if (!query) return [];
+  const needle = query.toLowerCase();
+  const matches: DiffMatch[] = [];
+  files.forEach((file, fi) => file.hunks.forEach((hunk, hi) => hunk.lines.forEach((line, li) => {
+    if (line.text.toLowerCase().includes(needle)) matches.push({ file: fi, hunk: hi, line: li });
+  })));
+  return matches;
+}

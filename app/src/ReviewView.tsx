@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { parseDiff, type DiffFile, type DiffLine } from "./diff";
+import { parseDiff, searchDiff, type DiffFile, type DiffLine, type DiffMatch } from "./diff";
 import { Link, useNarrow } from "./util";
 
 interface Review {
@@ -59,6 +59,23 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
   useEffect(() => { load(); }, [issueKey]);
 
   const files = useMemo(() => parseDiff(review?.diff ?? ""), [review?.diff]);
+  const [query, setQuery] = useState("");
+  const [matchIndex, setMatchIndex] = useState(0);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const matches = useMemo(() => searchDiff(files, query), [files, query]);
+  const hit = matches[matchIndex % (matches.length || 1)];
+  const moveMatch = (direction: number) => setMatchIndex((i) => (i + direction + matches.length) % (matches.length || 1));
+  useEffect(() => {
+    const find = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
+        event.preventDefault();
+        searchInput.current?.focus();
+        searchInput.current?.select();
+      }
+    };
+    document.addEventListener("keydown", find);
+    return () => document.removeEventListener("keydown", find);
+  }, []);
   const [highlighted, setHighlighted] = useState<{ files: DiffFile[]; html: string[][][] } | null>(null);
   useEffect(() => {
     if (!files.length) return;
@@ -179,12 +196,25 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
         )}
       </section>
 
+      <div className="diff-search" role="search" aria-label="Search diff">
+        <input ref={searchInput} type="search" aria-label="Search in diff" placeholder="Search in diff…" value={query}
+          onChange={(e) => { setQuery(e.target.value); setMatchIndex(0); }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") { e.preventDefault(); moveMatch(e.shiftKey ? -1 : 1); }
+            if (e.key === "Escape") { setQuery(""); setMatchIndex(0); e.currentTarget.blur(); }
+          }} />
+        <span role="status">{query ? `${hit ? matches.indexOf(hit) + 1 : 0}/${matches.length} lines` : ""}</span>
+        <button aria-label="Previous match" title="Previous match (Shift+Enter)" disabled={!matches.length} onClick={() => moveMatch(-1)}>↑</button>
+        <button aria-label="Next match" title="Next match (Enter)" disabled={!matches.length} onClick={() => moveMatch(1)}>↓</button>
+      </div>
       {review.pr_review && <OutsideDiff drafts={review.drafts} />}
       {files.length === 0 && <p className="muted">No changes on the branch yet.</p>}
       {files.map((f, fi) => (
         <FileDiff
           key={f.path}
           file={f}
+          query={query.toLowerCase()}
+          searchHit={hit?.file === fi ? hit : undefined}
           highlighted={highlighted?.files === files ? highlighted.html[fi] : undefined}
           comments={comments.filter((c) => c.file === f.path)}
           focus={focus?.file === f.path ? focus : null}
@@ -283,6 +313,8 @@ function OutsideDiff({ drafts }: { drafts: any[] }) {
 
 function FileDiff(props: {
   file: DiffFile;
+  query?: string;
+  searchHit?: DiffMatch;
   highlighted?: string[][];
   comments: Comment[];
   focus: Comment | null;
@@ -295,7 +327,7 @@ function FileDiff(props: {
   onEdit: (c: Comment) => void;
   narrow?: boolean;
 }) {
-  const { file, highlighted, comments, draft, focus, narrow } = props;
+  const { file, highlighted, comments, draft, focus, narrow, query, searchHit } = props;
   const [open, setOpen] = useState(true);
   // Reuse the code elements so typing a comment does not replace every row's syntax spans.
   const code = useMemo(() => file.hunks.map((h, hi) => h.lines.map((l, li) => highlighted
@@ -306,6 +338,10 @@ function FileDiff(props: {
   useEffect(() => {
     if (focus && open) ref.current?.querySelector(".focused")?.scrollIntoView({ block: "center", behavior: "smooth" });
   }, [focus, open]);
+  useEffect(() => { if (searchHit) setOpen(true); }, [searchHit]);
+  useEffect(() => {
+    if (searchHit && open) ref.current?.querySelector(".dl-search-current")?.scrollIntoView({ block: "center" });
+  }, [searchHit, open]);
   const lineNo = (l: DiffLine) => l.new ?? l.old ?? 0;
   return (
     <section className="file" ref={ref}>
@@ -339,7 +375,7 @@ function FileDiff(props: {
             const here = comments.filter((c) => c.line === n && l.kind !== "del");
             return (
               <div key={li}>
-                <div className={`dl dl-${l.kind}${narrow ? " dl-narrow" : ""}`} onClick={() => props.onLine(n)} title="Comment on this line">
+                <div className={`dl dl-${l.kind}${narrow ? " dl-narrow" : ""}${query && l.text.toLowerCase().includes(query) ? " dl-search-match" : ""}${searchHit?.hunk === hi && searchHit.line === li ? " dl-search-current" : ""}`} onClick={() => props.onLine(n)} title="Comment on this line">
                   {narrow ? <span className="ln">{l.new ?? l.old ?? ""}</span> : <>
                     <span className="ln">{l.old ?? ""}</span>
                     <span className="ln">{l.new ?? ""}</span>

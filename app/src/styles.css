@@ -110,6 +110,12 @@ pre.json { white-space: pre-wrap; font: 12px/1.4 ui-monospace, monospace; margin
 .timeline li.clickable:hover { background: var(--panel); }
 .subnav.inline { padding: 0; background: none; border: 0; }
 .review { display: flex; flex-direction: column; gap: 12px; }
+.diff-search { display: flex; align-items: center; gap: 8px; position: sticky; top: 0; z-index: 2; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 8px; }
+.diff-search input { flex: 1; min-width: 0; padding: 6px 8px; font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 4px; }
+.diff-search span { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.diff-search button { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 4px; min-width: 32px; min-height: 32px; cursor: pointer; }
+.dl-search-match code { background: #eab30833; }
+.dl-search-current code { outline: 2px solid var(--accent); outline-offset: -2px; }
 .review details summary { cursor: pointer; color: var(--muted); margin-top: 8px; }
 .file { padding: 0 !important; overflow: hidden; }
 .file-head { padding: 8px 12px; background: var(--bg); border-bottom: 1px solid var(--line); cursor: pointer; }
