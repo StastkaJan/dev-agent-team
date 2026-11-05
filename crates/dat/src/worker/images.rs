@@ -323,6 +323,16 @@ pub async fn setup_build(docker: &str, root: &Path, image: &str, tag: &str, dige
     Ok(())
 }
 
+/// `data/worker/build` (created, 0700) with `image`'s build lock held: one build of an image at a time.
+pub(crate) async fn lock_build_dir(root: &Path, image: &str) -> Result<(PathBuf, std::fs::File)> {
+    let dir = root.join("data/worker/build");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    let lock = std::fs::File::create(dir.join(format!("{}.lock", image.replace('/', "_"))))?;
+    let lock = tokio::task::spawn_blocking(move || lock.lock().map(|_| lock)).await??;
+    Ok((dir, lock))
+}
+
 /// `dat worker setup-image <image> <digest>` (spec §9), run on the worker through its owner's
 /// shell, never through the daemon (§11a: a laptop on the RPC builds no image the worker host
 /// runs). Reads the context tar on `input`, at most `SETUP_CONTEXT_MAX`, checks it against
@@ -337,12 +347,8 @@ pub async fn setup_image(root: &Path, docker: &str, image: &str, digest: &str, i
     ensure!(data.len() as u64 <= SETUP_CONTEXT_MAX, "the context is over {} MiB", SETUP_CONTEXT_MAX >> 20);
     ensure!(!data.is_empty(), "no context on stdin");
     ensure!(crate::worker::digest(&data) == digest, "the context doesn't match its digest {digest}");
-    let dir = root.join("data/worker/build");
-    std::fs::create_dir_all(&dir)?;
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
     // The lock `build` takes for the same image: one build of a tag at a time.
-    let lock = std::fs::File::create(dir.join(format!("{}.lock", image.replace('/', "_"))))?;
-    let _lock = tokio::task::spawn_blocking(move || lock.lock().map(|_| lock)).await??;
+    let (dir, _lock) = lock_build_dir(root, image).await?;
     // `ctx-`: a killed run leaves it for the daemon's `sweep_contexts`.
     let tar = tempfile::Builder::new().prefix("ctx-setup-").suffix(".tar").tempfile_in(&dir)?;
     std::fs::write(tar.path(), &data)?;

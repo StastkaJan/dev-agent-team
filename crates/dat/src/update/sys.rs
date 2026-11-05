@@ -53,8 +53,8 @@ impl Docker for RealDocker {
     fn build<'a>(&'a self, root: &'a Path, image: &'a str, tag: &'a str, digest: &'a str, tar: &'a [u8],
         emit: &'a (dyn Fn(&str) + Send + Sync)) -> BoxFut<'a, ()> {
         Box::pin(async move {
-            let dir = root.join("data/worker/build");
-            std::fs::create_dir_all(&dir)?;
+            // The lock and 0700 directory `setup_image` uses: one build of an image at a time.
+            let (dir, _lock) = crate::worker::images::lock_build_dir(root, image).await?;
             // `ctx-`: a killed run leaves it for the daemon's `sweep_contexts`.
             let file = tempfile::Builder::new().prefix("ctx-setup-").suffix(".tar").tempfile_in(&dir)?;
             std::fs::write(file.path(), tar)?;

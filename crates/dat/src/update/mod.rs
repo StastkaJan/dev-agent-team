@@ -8,6 +8,7 @@ pub mod fetch;
 pub mod unpack;
 pub mod layout;
 pub mod state;
+pub mod stage;
 pub mod sys;
 #[cfg(test)]
 pub mod testing;

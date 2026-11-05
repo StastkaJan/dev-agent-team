@@ -180,6 +180,7 @@ impl Docker for FakeDocker {
     fn build<'a>(&'a self, _root: &'a Path, image: &'a str, tag: &'a str, digest: &'a str, _tar: &'a [u8],
         emit: &'a (dyn Fn(&str) + Send + Sync)) -> BoxFut<'a, ()> {
         Box::pin(async move {
+            self.calls.lock().unwrap().push(format!("build {tag}"));
             let failure = self.fail_build.lock().unwrap().get_mut(image).and_then(VecDeque::pop_front);
             if let Some(tail) = failure {
                 emit(&tail);
@@ -187,7 +188,6 @@ impl Docker for FakeDocker {
             }
             emit(&format!("built {tag}"));
             self.put(tag, digest);
-            self.calls.lock().unwrap().push(format!("build {tag}"));
             Ok(())
         })
     }
@@ -220,7 +220,7 @@ impl Docker for FakeDocker {
     }
 }
 
-/// What a fake `systemctl restart|start` runs for each unit.
+/// What a fake `systemctl restart|start|enable --now` runs for each unit.
 pub type RestartHook = Box<dyn Fn(&str) + Send + Sync>;
 
 /// Records every call; `active` units; `on_restart` runs on `systemctl restart|start` (tests write a
@@ -254,7 +254,7 @@ impl Systemd for FakeSystemd {
         self.calls.lock().unwrap().push(format!("systemctl {}", args.join(" ")));
         let units = || args.iter().skip(1).filter(|a| !a.starts_with('-')).map(|a| a.to_string()).collect::<Vec<_>>();
         match args.first().copied() {
-            Some("restart" | "start") => {
+            Some("restart" | "start") | Some("enable") if args.first() != Some(&"enable") || args.contains(&"--now") => {
                 for u in units() {
                     self.active.lock().unwrap().insert(u.clone());
                     if let Some(f) = self.on_restart.lock().unwrap().as_ref() {
