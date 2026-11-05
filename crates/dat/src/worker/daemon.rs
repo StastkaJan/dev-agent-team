@@ -313,7 +313,8 @@ pub struct Daemon {
     /// in-process tests: they must not touch the host's real containers.
     host_docker: Option<String>,
     /// `update/state.json` of this worker's asset home (decision 3), read by every `start` (the gate). `None` only
-    /// when no home can be found (no absolute `HOME` nor home variable) and in in-process tests. A daemon that isn't
+    /// when no home can be found (no absolute `HOME` nor home variable), when `DAT_WORKER_HOME` is relative (refused
+    /// by `Layout::from_env`), and in in-process tests. A daemon that isn't
     /// a layout release (a checkout's, an SSH-spawned one) reads the environment's home, by default
     /// `~/.local/share/dat-worker`: a state there that names another root gates nothing, but a broken one closes it.
     update_state: Option<PathBuf>,
@@ -531,7 +532,7 @@ pub async fn run(root: &Path) -> Result<()> {
     let pid_file = root.join("data/worker/daemon.pid");
     std::fs::write(&pid_file, std::process::id().to_string())?;
     // Decision 3: the asset home of this binary, else the environment's (`Layout::from_env`, by default
-    // `~/.local/share/dat-worker`), so a checkout's daemon is gated too; only no findable home means no gate.
+    // `~/.local/share/dat-worker`), so a checkout's daemon is gated too; no findable home, or a relative `DAT_WORKER_HOME`, means no gate.
     let update_state = crate::update::layout::Layout::for_process().ok().map(|l| l.state_json());
     let handle = match serve(root, &crate::worker::hostname(), exec, pipe_exe, Some("docker".into()), update_state, crate::worker::link::release()).await {
         Ok(h) => h,

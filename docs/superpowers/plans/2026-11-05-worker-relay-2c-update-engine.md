@@ -448,7 +448,7 @@ Commit `feat(update): attempt rules and the update settings`.
   | `a_manual_only_release_is_never_downloaded` | `not_auto` for 0.2.0, controller: `manual` set and the tarball URL was never asked |
   | `an_unknown_key_is_manual_not_failed` | signed by a `TestKey` the updater doesn't trust: `manual["0.2.0"]`, `failed` empty |
   | `two_identical_network_failures_stay_transient` | the same "Temporary failure resolving" tail twice, then success: no `failed` |
-  | `a_hanging_fetch_is_cut_at_the_six_hour_bound` | `hang` on the manifest URL; the clock moves past `started_at + 6 h`: within a few `poll`s the attempt is failed ("within 6 h"), `releases/0.2.0.partial-<id>` is gone, no tarball URL asked (Codex round-2 N4) |
+  | `a_hanging_fetch_is_cut_at_the_six_hour_bound` | `hang` on the manifest URL; the clock moves past `started_at + 6 h`: within a few `poll`s the attempt is failed ("within 6 h"), `releases/.partial-0.2.0-<id>` is gone, no tarball URL asked (Codex round-2 N4) |
   | `a_trickling_tarball_is_cut_at_the_six_hour_bound` | `trickle` on the tarball; the clock moves past the bound mid-download: failed, the partial gone, the cancel flag was set before the future was dropped |
   | `a_resumed_attempt_past_its_six_hours_fails_without_work` | `started_at` 7 h ago, step `building`: failed, no build call |
 
