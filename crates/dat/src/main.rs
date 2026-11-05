@@ -283,9 +283,17 @@ enum WorkerCmd {
     /// This build's release, worker protocol, arch and trusted keys, as JSON (CI and tests).
     #[command(hide = true)]
     ReleaseInfo,
-    /// Verify a release manifest as the updater does (CI's sign job, on the built tarball).
+    /// Verify a release manifest as the updater does (CI's verify job, with the built dat);
+    /// `--tarball` also checks that tarball's name, size and SHA-256 and unpacks it as the
+    /// updater would, into a temporary directory.
     #[command(hide = true)]
-    ReleaseVerify { manifest: PathBuf, signature: PathBuf, version: String },
+    ReleaseVerify {
+        manifest: PathBuf,
+        signature: PathBuf,
+        version: String,
+        #[arg(long)]
+        tarball: Option<PathBuf>,
+    },
     /// Validate `<root>/release/policy.json` as the updater reads it; print what it says of a release (CI).
     #[command(hide = true)]
     ReleasePolicy { root: PathBuf, version: String },
@@ -557,8 +565,8 @@ async fn main() -> Result<()> {
         println!("{}", update::cli::release_info());
         return Ok(());
     }
-    if let Cmd::Worker { action: WorkerCmd::ReleaseVerify { manifest, signature, version } } = &cli.cmd {
-        println!("{}", update::cli::release_verify(manifest, signature, version)?);
+    if let Cmd::Worker { action: WorkerCmd::ReleaseVerify { manifest, signature, version, tarball } } = &cli.cmd {
+        println!("{}", update::cli::release_verify(manifest, signature, version, tarball.as_deref())?);
         return Ok(());
     }
     if let Cmd::Worker { action: WorkerCmd::ReleasePolicy { root, version } } = &cli.cmd {

@@ -278,11 +278,15 @@ jobs:
         with:
           path: assets
           merge-multiple: true
+      # The signature, then the real tarball's name, size and SHA-256 and an unpack under the
+      # updater's own rules (into a temporary directory): a tarball no worker could install
+      # never publishes.
       - name: Verify with the built dat
         run: |
           mkdir -p "$RUNNER_TEMP/u" && tar -xzf "assets/$ASSET" -C "$RUNNER_TEMP/u"
           "$RUNNER_TEMP/u/dev-agent-team/target/release/dat" worker release-verify \
-            assets/dat-release.json assets/dat-release.json.minisig "${GITHUB_REF_NAME#v}"
+            assets/dat-release.json assets/dat-release.json.minisig "${GITHUB_REF_NAME#v}" \
+            --tarball "assets/$ASSET"
 
   # A tag with a suffix (v0.1.0-alpha.1, v1.0.0-rc.2) is published as a pre-release.
   publish:

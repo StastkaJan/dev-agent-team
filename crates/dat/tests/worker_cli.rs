@@ -568,6 +568,18 @@ fn release_verify_refuses_an_unsigned_manifest() {
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("release key") || err.contains("signature"), "refused by the verifier, not by clap: {err}");
+
+    let out = Command::new(DAT)
+        .args(["worker", "release-verify"])
+        .arg(d.path().join("m.json"))
+        .arg(d.path().join("m.sig"))
+        .arg("0.1.0")
+        .arg("--tarball")
+        .arg(d.path().join("t.tar.gz"))
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && (err.contains("release key") || err.contains("signature")), "--tarball is accepted: {err}");
 }
 
 #[test]

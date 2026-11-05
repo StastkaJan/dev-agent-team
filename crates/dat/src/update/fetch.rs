@@ -202,7 +202,8 @@ async fn release_into(f: &dyn Fetch, source: &str, m: &Manifest, dest: &Path, ca
 }
 
 /// The tarball's actual size and SHA-256 against the verified manifest, then (only then) unpack.
-fn check_and_unpack(tgz: &Path, asset: &manifest::Asset, dest: &Path, cancel: &AtomicBool) -> anyhow::Result<()> {
+/// Also `release-verify --tarball` (CI runs it on the real artifact before publishing).
+pub fn check_and_unpack(tgz: &Path, asset: &manifest::Asset, dest: &Path, cancel: &AtomicBool) -> anyhow::Result<()> {
     let local = |e: std::io::Error| transient(format!("read {}: {e}", tgz.display()));
     let mut file = std::fs::File::open(tgz).map_err(local)?;
     let mut hash = sha2::Sha256::new();
