@@ -666,6 +666,8 @@ mod tests {
             nw.shutdown().await.unwrap();
         });
         let mut got = vec![];
+        // 4 MiB through two Noise pumps in a debug build, maybe beside other test processes.
+        const T: Duration = Duration::from_secs(20);
         tokio::time::timeout(T, dr.read_to_end(&mut got)).await.unwrap().unwrap();
         assert_eq!(got, up, "laptop → daemon, then the laptop's EOF as the socket's");
         dw.write_all(b"pong\n").await.unwrap();

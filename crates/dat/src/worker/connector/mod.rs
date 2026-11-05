@@ -1375,7 +1375,15 @@ mod tests {
         let e = bind_ctl(d.path()).unwrap_err();
         assert!(e.to_string().contains("another connector is serving this root"), "{e:#}");
         drop(held);
-        let _l = bind_ctl(d.path()).unwrap();
+        // A process another test forks right now holds a copy of the lock's fd until it execs.
+        let t0 = std::time::Instant::now();
+        let _l = loop {
+            match bind_ctl(d.path()) {
+                Ok(l) => break l,
+                Err(e) if t0.elapsed() < Duration::from_secs(2) && e.to_string().contains("is held") => tokio::time::sleep(Duration::from_millis(10)).await,
+                Err(e) => panic!("{e:#}"),
+            }
+        };
     }
 
     #[test]

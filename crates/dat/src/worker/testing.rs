@@ -329,9 +329,13 @@ impl Client {
         let _ = self.w.flush().await;
     }
 
-    /// The next message, or `None` once the daemon closed the connection.
+    /// The next message, or `None` once the daemon closed the connection. A reset is a close
+    /// with our input unread; any other read error panics.
     pub async fn recv(&mut self) -> Option<Msg> {
-        let line = tokio::time::timeout(Duration::from_secs(20), self.lines.next_line()).await.expect("no message within 20 s").unwrap();
+        let line = match tokio::time::timeout(Duration::from_secs(20), self.lines.next_line()).await.expect("no message within 20 s") {
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => None,
+            r => r.unwrap(),
+        };
         line.map(|l| proto::decode(&l).unwrap())
     }
 
@@ -634,4 +638,24 @@ fn run_relay(l: tokio::net::TcpListener) -> (std::net::SocketAddr, tokio::task::
         let _ = dat_relay::run(vec![l], dat_relay::Limits::default()).await;
     });
     (addr, h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A daemon that closes with the client's bytes unread resets the connection: that reads
+    /// as the close it is, not a panic.
+    #[tokio::test]
+    async fn a_reset_reads_as_closed() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("s.sock");
+        let l = tokio::net::UnixListener::bind(&p).unwrap();
+        let mut c = Client::connect(&p).await;
+        let (s, _) = l.accept().await.unwrap();
+        c.send_raw(b"unread\n").await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(s);
+        assert_eq!(c.recv().await, None);
+    }
 }

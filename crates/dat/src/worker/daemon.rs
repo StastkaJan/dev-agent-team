@@ -3838,11 +3838,18 @@ exit 0
     #[tokio::test]
     async fn cancel_principal_ends_a_session_between_its_via_and_its_hello() {
         let tmp = tempfile::tempdir().unwrap();
-        let _d = up(tmp.path()).await;
+        let d = up(tmp.path()).await;
         let conn = connector_socket_path(tmp.path());
         let mut a = Client::connect(&conn).await;
         a.send(&Msg::Via { principal: key(1), controller: "test-laptop".into() }).await;
-        tokio::time::sleep(Duration::from_millis(200)).await; // the daemon now waits for the hello
+        // The daemon registers the principal right before it waits for the hello.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !d.daemon.principals.lock().unwrap().values().any(|p| *p == key(1)) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the daemon read the preamble within 5 s");
         let mut admin = Client::admin(&conn, json!({"cancel_principal": key(1)})).await;
         assert_eq!(admin.recv().await, Some(Msg::Ok(json!({"cancelled": 0}))));
         let hello = Msg::Hello { version: proto::VERSION, client: "test".into() };
