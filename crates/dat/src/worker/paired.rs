@@ -32,7 +32,8 @@ pub fn endpoints(root: &Path, name: &str, p: &Paired) -> Endpoints {
     let mut eps = p.endpoints();
     if eps.relay.is_some() && eps.direct.is_some() {
         let recent = std::fs::metadata(direct_failed_mark(root, name)).and_then(|m| m.modified())
-            .is_ok_and(|at| SystemTime::now().duration_since(at).map_or(true, |age| age < DIRECT_SKIP));
+            // A mark from the future (the clock was set back since) is stale.
+            .is_ok_and(|at| SystemTime::now().duration_since(at).is_ok_and(|age| age < DIRECT_SKIP));
         if recent {
             eps.direct = None;
         }
@@ -110,9 +111,11 @@ pub fn classify(name: &str, relay: bool, e: anyhow::Error) -> anyhow::Error {
         if let Some(r) = c.downcast_ref::<dat_remote::ws::RelayClosed>() {
             return offline(format!("relay: {}", r.0));
         }
-        if c.is::<link::NoWelcome>() {
-            return offline(link::NoWelcome.to_string());
-        }
+    }
+    // After the whole chain: `NoWelcome` is the context over a relay close during the hello,
+    // whose text is the better one. `downcast_ref` sees a context layer, which `chain()` doesn't.
+    if e.downcast_ref::<link::NoWelcome>().is_some() {
+        return offline(link::NoWelcome.to_string());
     }
     offline(format!("{}unreachable: {e:#}", if relay { "relay " } else { "" }))
 }
@@ -180,6 +183,10 @@ mod tests {
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(301);
         std::fs::File::options().write(true).open(&mark).unwrap().set_modified(old).unwrap();
         assert!(endpoints(laptop.path(), "desk", &p).direct.is_some(), "tried again after 5 minutes");
+        // A mark from the future (a clock set back since) is stale, not recent forever.
+        let ahead = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&mark).unwrap().set_modified(ahead).unwrap();
+        assert!(endpoints(laptop.path(), "desk", &p).direct.is_some(), "a future mark is stale");
     }
 
     #[tokio::test]
@@ -232,6 +239,11 @@ mod tests {
         let updating = crate::worker::link::Refuse { kind: "updating".into(), detail: String::new(), extra: Default::default() };
         assert!(c(crate::worker::link::Refusal(updating).into()).is::<crate::worker::WorkerUpdating>());
         assert!(c(crate::worker::link::NoWelcome.into()).is::<crate::worker::WorkerOffline>());
+        // A relay close during the hello (`NoWelcome` as context over it) keeps the relay's text.
+        let closed = c(anyhow::Error::from(dat_remote::ws::RelayClosed("relay busy")).context(crate::worker::link::NoWelcome));
+        assert!(closed.downcast_ref::<crate::worker::WorkerOffline>().is_some_and(|o| o.why == "relay: relay busy"), "{closed:#}");
+        let eof = c(anyhow::anyhow!("eof").context(crate::worker::link::NoWelcome));
+        assert!(eof.downcast_ref::<crate::worker::WorkerOffline>().is_some_and(|o| o.why == crate::worker::link::NoWelcome.to_string()), "{eof:#}");
         let down = c(anyhow::anyhow!("Connection refused (os error 111)"));
         assert!(down.downcast_ref::<crate::worker::WorkerOffline>().is_some_and(|o| o.why.contains("relay unreachable")));
         let down = classify("desk", false, anyhow::anyhow!("Connection refused (os error 111)"));
