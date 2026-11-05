@@ -291,10 +291,10 @@ fn write_state(c: &rusqlite::Connection, key: &str, from: IssueState, to: IssueS
     )?;
     if from != to && stored.as_deref() != Some(state_str(to).as_str()) {
         db::event(c, Some(key), None, "state", &json!({"from": from, "to": to, "note": ctx.note}))?;
-        // Questions/approvals the issue moved past are stale; pr_ready lives until DONE.
+        // Keep the current card and pr_ready while active; DONE closes every card.
         c.execute(
             "UPDATE inbox SET state='closed' WHERE team_id=?1 AND state='open'
-               AND id IS NOT ?2 AND (kind != 'pr_ready' OR ?3)",
+               AND (?3 OR (id IS NOT ?2 AND kind != 'pr_ready'))",
             params![key, ctx.inbox, to == IssueState::Done],
         )?;
     }
@@ -2943,6 +2943,28 @@ fn jobs_to_recover(root: &std::path::Path, ps: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn done_closes_the_current_inbox_card_too() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(dat_core::schema::SCHEMA).unwrap();
+        c.execute_batch("INSERT INTO issues (key, state, created_at, updated_at) VALUES ('T-1', 'PLANNING', 0, 0);
+            INSERT INTO inbox (id, team_id, kind, state, created_at) VALUES
+            ('current', 'T-1', 'local_review', 'open', 0),
+            ('old', 'T-1', 'needs_info', 'open', 0),
+            ('pr', 'T-1', 'pr_ready', 'open', 0),
+            ('other', 'T-2', 'local_review', 'open', 0);").unwrap();
+        let ctx = super::Ctx { inbox: Some("current".into()), ..Default::default() };
+        let state = |id: &str| c.query_row("SELECT state FROM inbox WHERE id=?1", [id], |r| r.get::<_, String>(0)).unwrap();
+        super::write_state(&c, "T-1", IssueState::Planning, IssueState::LocalReview, None, &ctx, None).unwrap();
+        assert_eq!(state("old"), "closed");
+        assert_eq!(state("current"), "open");
+        assert_eq!(state("pr"), "open");
+        super::write_state(&c, "T-1", IssueState::LocalReview, IssueState::Done, None, &ctx, None).unwrap();
+        assert_eq!(state("current"), "closed");
+        assert_eq!(state("pr"), "closed");
+        assert_eq!(state("other"), "open");
+    }
+
     #[test]
     fn input_digest_ignores_gate_output() {
         use serde_json::json;
