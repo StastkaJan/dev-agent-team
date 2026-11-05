@@ -8,6 +8,7 @@ dat-core = { path = "../core" }
 dat-api = { path = "../api" }
 dat-remote = { path = "../remote", features = ["server"] }
 anyhow = { workspace = true }
+semver = "1"
 base64 = { workspace = true }
 clap = { workspace = true }
 rusqlite = { workspace = true }

@@ -18,6 +18,7 @@ mod remote_cli;
 mod review;
 mod review_snapshot;
 mod tracker;
+mod update;
 mod vcs;
 mod redact;
 mod boxshell;
