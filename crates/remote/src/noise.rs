@@ -563,7 +563,15 @@ pub async fn accept<L: Link>(
             read_hs(&mut hs, m1)?;
             link.send(write_hs(&mut hs, None, &[])?).await?;
             let m3 = recv_hs(&mut link).await?;
-            read_hs(&mut hs, &m3)?;
+            // XXpsk3 mixes the PSK in here: a laptop with another code's secret (used,
+            // expired, or replaced by a newer one) got through msg2, so it is told why. That
+            // tells it nothing the dropped link wouldn't.
+            if let Err(e) = read_hs(&mut hs, &m3) {
+                if purpose == Purpose::Worker {
+                    link.refuse("code used or expired").await;
+                }
+                return Err(e);
+            }
             Ok(Accepted::Pairing(Secure::new(link, hs)?))
         }
         _ => bail!("unknown handshake mode"),
@@ -1087,6 +1095,37 @@ mod tests {
             assert!(cl.is_err());
             assert!(tokio::time::timeout(T, srv).await.unwrap().unwrap());
             assert_eq!(*said.lock().unwrap(), told_pair, "pair {purpose:?}");
+        }
+    }
+
+    /// XXpsk3 mixes the PSK in at msg3: a laptop with another code's secret gets through msg2,
+    /// and a worker tells it why msg3 failed; a phone host just drops the link.
+    #[tokio::test]
+    async fn a_worker_refuses_a_pairing_under_another_secret() {
+        for (purpose, told) in [
+            (Purpose::Worker, Some("code used or expired".to_string())),
+            (Purpose::Phone, None),
+        ] {
+            let (host, laptop) = (Keypair::generate(), Keypair::generate());
+            let (c, s) = pipe();
+            let said = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let srv = tokio::spawn({
+                let (host, said) = (host.clone(), said.clone());
+                async move {
+                    accept(Telling(s, said), &host, purpose, nobody, || Some(random32()))
+                        .await
+                        .is_err()
+                }
+            });
+            let key: [u8; 32] = host.public.clone().try_into().unwrap();
+            let _ = tokio::time::timeout(
+                T,
+                connect_pair_keys(c, &laptop, &key, &random32(), purpose),
+            )
+            .await
+            .unwrap();
+            assert!(tokio::time::timeout(T, srv).await.unwrap().unwrap());
+            assert_eq!(*said.lock().unwrap(), told, "{purpose:?}");
         }
     }
 

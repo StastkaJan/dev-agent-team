@@ -155,28 +155,48 @@ pub struct Legs<T> {
     pub direct_failed: bool,
 }
 
-/// Workers' dial: direct first (3 s with a relay to fall back on), then the relay. With a
-/// relay, a failure is **always the relay leg's** error (the direct one only as context text):
-/// a wrong machine at the direct address is "fall back, none" (spec §8), never the verdict.
+/// Workers' dial: direct first (within `DIRECT_TIMEOUT` when there is a relay to fall back
+/// on), then the relay; every leg's dial and `handshake` end by `deadline`, whatever the peer
+/// does. With a relay, a failure is **always the relay leg's** error (the direct one only as
+/// context text): a wrong machine at the direct address is "fall back, none" (spec §8), never
+/// the verdict, and that includes a 426 there (a stale address now serving something else
+/// says nothing about the pinned worker). Phones keep `connect`.
 pub async fn connect_legs<T, F, Fut>(
     eps: &Endpoints,
     path: &str,
     dial_prefix: &str,
+    deadline: tokio::time::Instant,
     mut handshake: F,
 ) -> Legs<T>
 where
     F: FnMut(Link) -> Fut,
     Fut: std::future::Future<Output = Result<T>>,
 {
-    let (Some(addr), Some((url, room))) = (&eps.direct, &eps.relay) else {
-        let result = connect_via(eps, path, dial_prefix, handshake).await;
-        let direct_failed = eps.direct.is_some() && result.is_err();
+    let Some(addr) = &eps.direct else {
+        let result = match &eps.relay {
+            Some((url, room)) => {
+                match tokio::time::timeout_at(
+                    deadline,
+                    relayed(url, dial_prefix, room, &mut handshake),
+                )
+                .await
+                {
+                    Ok(r) => r.map(|t| (t, Via::Relay)),
+                    Err(_) => Err(anyhow!("relay connect timed out")),
+                }
+            }
+            None => Err(anyhow!("no address to reach the host")),
+        };
         return Legs {
             result,
-            direct_failed,
+            direct_failed: false,
         };
     };
-    let direct = tokio::time::timeout(DIRECT_TIMEOUT, async {
+    let direct_by = match eps.relay {
+        Some(_) => deadline.min(tokio::time::Instant::now() + DIRECT_TIMEOUT),
+        None => deadline,
+    };
+    let direct = tokio::time::timeout_at(direct_by, async {
         let link = ws::dial_path(addr, path).await?;
         handshake(link).await
     })
@@ -188,20 +208,22 @@ where
                 direct_failed: false,
             }
         }
-        // The same host, another protocol: no point in the relay.
-        Ok(Err(e)) if upgrade_required(&e) => {
-            return Legs {
-                result: Err(e),
-                direct_failed: true,
-            }
-        }
         Ok(Err(e)) => e,
         Err(_) => anyhow!("direct connect timed out"),
     };
-    let result = match relayed(url, dial_prefix, room, &mut handshake).await {
-        Ok(t) => Ok((t, Via::Relay)),
+    let Some((url, room)) = &eps.relay else {
+        return Legs {
+            result: Err(d),
+            direct_failed: true,
+        };
+    };
+    let relay =
+        tokio::time::timeout_at(deadline, relayed(url, dial_prefix, room, &mut handshake)).await;
+    let result = match relay {
+        Ok(Ok(t)) => Ok((t, Via::Relay)),
         // Text only: no typed error of the direct leg survives into the verdict.
-        Err(r) => Err(r.context(format!("direct: {d:#}; relay"))),
+        Ok(Err(r)) => Err(r.context(format!("direct: {d:#}; relay"))),
+        Err(_) => Err(anyhow!("relay connect timed out").context(format!("direct: {d:#}; relay"))),
     };
     Legs {
         result,
@@ -326,6 +348,79 @@ mod tests {
         assert!(relay_url("wss://r.example", "/v1/dial/", "short").is_err());
     }
 
+    /// A WebSocket server on 127.0.0.1 taking only `path`; each link it accepts is held open
+    /// and never written to. Returns its address.
+    async fn silent_server(path: &'static str) -> (String, tokio::task::JoinHandle<()>) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let h = tokio::spawn(async move {
+            let mut held = vec![];
+            while let Ok((s, _)) = l.accept().await {
+                if let Ok(link) = ws::accept_path(s, path).await {
+                    held.push(link);
+                }
+            }
+        });
+        (addr, h)
+    }
+
+    const ROOM: &str = "AAAAAAAAAAAAAAAAAAAAAA";
+
+    /// A stale direct address now answering 426 (a phone host, another service) proves nothing
+    /// about the pinned worker: the worker's dial still tries its relay. The phone's doesn't.
+    #[tokio::test]
+    async fn a_workers_dial_falls_back_to_the_relay_after_a_direct_426() {
+        let (direct, d) = silent_server("/v1/somewhere-else").await;
+        let (relay, r) = silent_server("/v1/dial/AAAAAAAAAAAAAAAAAAAAAA").await;
+        let eps = Endpoints::new(&direct, Some(&format!("ws://{relay}")), Some(ROOM));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let legs = connect_legs(&eps, "/v1/worker", "/v1/dial/", deadline, |_l: Link| async {
+            Ok(())
+        })
+        .await;
+        assert_eq!(legs.result.expect("the relay leg connects").1, Via::Relay);
+        assert!(legs.direct_failed);
+        let phone = connect_via(&eps, "/v1/worker", "/v1/dial/", |_l: Link| async { Ok(()) }).await;
+        assert!(upgrade_required(&phone.err().unwrap()), "the phone's helper keeps its shortcut");
+        for h in [d, r] {
+            h.abort();
+            let _ = h.await;
+        }
+    }
+
+    /// Dial plus handshake end by the caller's deadline on every leg, whatever the peer does.
+    #[tokio::test]
+    async fn a_workers_dial_ends_by_its_deadline() {
+        let (silent, s) = silent_server("/v1/worker").await;
+        let (silent_relay, r) = silent_server("/v1/dial/AAAAAAAAAAAAAAAAAAAAAA").await;
+        let relay = format!("ws://{silent_relay}");
+        let wait_forever = |mut l: Link| async move {
+            let _ = crate::noise::Link::recv(&mut l).await;
+            std::future::pending::<Result<()>>().await
+        };
+        for (eps, direct_failed) in [
+            (Endpoints::new(&silent, None, None), true),
+            (Endpoints::new("", Some(&relay), Some(ROOM)), false),
+            (Endpoints::new(&silent, Some(&relay), Some(ROOM)), true),
+        ] {
+            let t0 = tokio::time::Instant::now();
+            let deadline = t0 + Duration::from_millis(500);
+            let legs = tokio::time::timeout(
+                Duration::from_secs(10),
+                connect_legs(&eps, "/v1/worker", "/v1/dial/", deadline, wait_forever),
+            )
+            .await
+            .expect("the dial ends by its deadline");
+            assert!(legs.result.is_err(), "{eps:?}");
+            assert_eq!(legs.direct_failed, direct_failed, "{eps:?}");
+            assert!(t0.elapsed() < Duration::from_secs(2), "{eps:?}: {:?}", t0.elapsed());
+        }
+        for h in [s, r] {
+            h.abort();
+            let _ = h.await;
+        }
+    }
+
     #[tokio::test]
     async fn a_workers_dial_never_lets_a_direct_refusal_decide_when_a_relay_exists() {
         // A direct server that refuses every handshake with 4401.
@@ -344,7 +439,7 @@ mod tests {
         let eps = Endpoints::new(&direct, Some(&relay), Some("AAAAAAAAAAAAAAAAAAAAAA"));
         let legs = tokio::time::timeout(
             Duration::from_secs(10),
-            connect_legs(&eps, crate::PROTOCOL_PATH, "/v1/dial/", |mut link: Link| async move {
+            connect_legs(&eps, crate::PROTOCOL_PATH, "/v1/dial/", tokio::time::Instant::now() + Duration::from_secs(10), |mut link: Link| async move {
                 match crate::noise::Link::recv(&mut link).await {
                     Err(e) => Err::<(), _>(e),
                     Ok(_) => Err(anyhow!("closed")),

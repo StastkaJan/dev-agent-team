@@ -1588,6 +1588,62 @@ mod tests {
         assert_eq!(w.open(&laptop, &w.endpoints(true, false)).await.unwrap().welcome.worker, cli::code_name(&hostname()));
     }
 
+    /// A stale direct address that now answers 426 (it serves something else) is no verdict:
+    /// the laptop still reaches its worker through the relay.
+    #[tokio::test]
+    async fn a_direct_426_still_falls_back_to_the_relay() {
+        let w = PairedWorker::start(true).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let other = tokio::spawn(async move {
+            while let Ok((s, _)) = l.accept().await {
+                let _ = dat_remote::ws::accept_path(s, "/v1").await;
+            }
+        });
+        let o = w.open(&laptop, &Endpoints { direct: Some(addr), ..w.endpoints(false, true) }).await.unwrap();
+        assert_eq!(o.via, Via::Relay);
+        assert!(o.direct_failed);
+        other.abort();
+        let _ = other.await;
+    }
+
+    /// A hello refusal through the relay after a failed direct leg keeps its type and says
+    /// the direct leg failed (R1c remembers the dead path across refusals).
+    #[tokio::test]
+    async fn a_refusal_after_a_failed_direct_leg_keeps_both() {
+        let w = PairedWorker::start(true).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+        let eps = Endpoints { direct: Some(dead), ..w.endpoints(false, true) };
+        let e = link::open_client(&eps, &worker_key(&w), &laptop, &Hello { proto: 2, ..Default::default() }).await.err().unwrap();
+        assert_eq!(e.downcast_ref::<link::Refusal>().map(|r| r.0.kind.as_str()), Some("no_updater"), "{e:#}");
+        assert!(e.downcast_ref::<link::DirectFailed>().is_some_and(|d| d.0), "{e:#}");
+    }
+
+    /// No daemon behind the connector: it closes without a welcome, a typed `NoWelcome`.
+    #[tokio::test]
+    async fn no_daemon_is_a_typed_no_welcome() {
+        let w = PairedWorker::start(false).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        std::fs::remove_file(connector_socket_path(w.root.path())).unwrap();
+        let e = w.open(&laptop, &w.endpoints(true, false)).await.err().unwrap();
+        assert!(e.downcast_ref::<link::NoWelcome>().is_some(), "{e:#}");
+    }
+
+    /// A laptop with an older code while a newer one is pending hears that, not a dropped link.
+    #[tokio::test]
+    async fn an_older_code_is_refused_in_words() {
+        let w = PairedWorker::start(true).await;
+        let (_s, old) = session(&w, 300).await;
+        let _new = cli::make_code(w.root.path(), &opts(false), crate::db::now()).unwrap();
+        let e = pair(&old, &Keypair::generate(), "laptop").await.unwrap_err();
+        assert!(e.downcast_ref::<link::PairRefused>().is_some_and(|r| r.0.contains("newer `dat worker pair`")), "{e:#}");
+    }
+
     /// A controllers.json that can't be read admits nobody, severs the admitted, and the
     /// owner's command hears the error; readable again, the laptop is admitted again.
     #[tokio::test]
