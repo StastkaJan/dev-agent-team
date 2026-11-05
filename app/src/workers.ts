@@ -84,3 +84,15 @@ export function checkWorker(name: string, w: WorkerRow): string | null {
   if (!Number.isInteger(w.jobs) || w.jobs < 1) return "`jobs` must be at least 1";
   return null;
 }
+
+/** How a row reaches its worker, for display: "ssh", "command" or "paired". */
+export function transport(w: WorkerRow): "ssh" | "command" | "paired" {
+  if (w.paired) return "paired";
+  return w.command ? "command" : "ssh";
+}
+
+/** The endpoints of a paired row as one line: "relay wss://… · direct 192.168.1.20:7790". The
+ * room is never shown: it is in the config file for anyone who needs it. */
+export function endpointsText(p: PairedEntry): string {
+  return [p.relay ? `relay ${p.relay}` : null, p.direct ? `direct ${p.direct}` : null].filter(Boolean).join(" · ");
+}

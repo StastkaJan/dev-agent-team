@@ -1,9 +1,9 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { checkWorker, type WorkerRow } from "./workers";
+import { checkWorker, endpointsText, transport, type WorkerRow } from "./workers";
 
 // The shapes of `dat settings --action workers`, `dat worker status|check --json` and the
-// `dat worker setup --json` lines. Worker-supplied text (details, errors, log lines) is
+// `dat worker setup|add --pair --json` lines. Worker-supplied text (details, errors, log lines) is
 // untrusted: it is only ever rendered as React text.
 interface WorkersData { profile: string; file: string; exists: boolean; revision: string; workers: WorkerRow[] }
 interface Check { name: string; ok: boolean; warn?: boolean; detail: string }
@@ -14,10 +14,20 @@ interface Capacity {
   jobs: { running: number; mine: number; max: number | null }; ops: number;
   images: Record<string, string>; repos: Record<string, { ok: boolean; why?: string }>; checks: Check[];
 }
-interface WorkerStatus { name: string; drain: boolean; jobs: number; reachable: boolean; rtt_ms?: number; error?: string; capacity?: Capacity }
+interface WorkerStatus {
+  name: string; drain: boolean; jobs: number; reachable: boolean; rtt_ms?: number; error?: string; capacity?: Capacity;
+  paired?: boolean; via?: "direct" | "relay";
+}
+/** How telling a dropped paired worker to forget this laptop went; only `forgotten` removed it there. */
+interface Unpair { worker: string; outcome: "forgotten" | "kept" | "unknown" | "unreachable" | "local_error"; message: string }
 interface CheckReport { name: string; ok: boolean; checks: Check[] }
 type SetupLine = { step: string; state: "run" | "ok" | "warn" | "fail" | "info"; detail: string } | { log: string };
 interface SetupDone { done: true; ok: boolean; error?: string }
+type PairLine = { fingerprint: string; worker: string; old_fingerprint?: string; new_fingerprint?: string };
+interface PairState { name: string; jobs: number; code: string; running: boolean; first: PairLine | null; error: string | null }
+const CODE_PREFIX = "dat-worker-pair:v1:";
+const codeProblem = (code: string) => code.trim() === "" ? "Paste the code the worker printed."
+  : code.trim().startsWith(CODE_PREFIX) ? null : `That is not a worker pairing code: one starts with ${CODE_PREFIX}`;
 
 const gib = (b: number) => `${(b / 2 ** 30).toFixed(1)} GiB`;
 const blank = (): WorkerRow => ({ name: "", ssh: null, root: "~/dat-worker", jobs: 3, drain: false, command: null });
@@ -32,7 +42,7 @@ function StatusCell({ s }: { s?: WorkerStatus }) {
   </div>;
   const failing = c.checks.filter((x) => !x.ok);
   return <div className="settings-worker-status">
-    <div><span className="dot up" />Reachable · {s.rtt_ms} ms · dat {c.version}</div>
+    <div><span className="dot up" />Reachable{s.via ? ` · via ${s.via}` : ""} · {s.rtt_ms} ms · dat {c.version}</div>
     <div className="muted">{c.docker ? `Docker ${c.docker}` : "No Docker"} · {c.sysbox ? "Sysbox" : "no Sysbox"} · boxes {c.boxes.running}/{c.boxes.max} ({gib(c.boxes.used)} of {gib(c.boxes.budget)}) · jobs {c.jobs.mine}/{s.jobs}{c.jobs.running > c.jobs.mine ? ` (${c.jobs.running} on the worker)` : ""}</div>
     {Object.keys(c.repos).length > 0 && <div>{Object.entries(c.repos).map(([n, r]) =>
       <span key={n} className={r.ok ? "settings-configured" : "settings-warning"} title={r.why}>{r.ok ? "✓" : "✗"} {n} </span>)}</div>}
@@ -52,7 +62,13 @@ export default function Workers({ active }: { active: boolean }) {
   const [status, setStatus] = useState<Record<string, WorkerStatus>>({});
   const [checks, setChecks] = useState<Record<string, CheckReport | string | null>>({});
   const [setup, setSetup] = useState<{ name: string; lines: SetupLine[]; done: boolean; ok?: boolean } | null>(null);
+  const [warnings, setWarnings] = useState<string[]>([]);
+  const [pair, setPair] = useState<PairState | null>(null);
+  const [eps, setEps] = useState<{ name: string; code: string; running: boolean; error: string | null } | null>(null);
   const help = useRef<HTMLDialogElement>(null);
+  const pairDialog = useRef<HTMLDialogElement>(null);
+  const epsDialog = useRef<HTMLDialogElement>(null);
+  const pairCancelled = useRef(false);
   const polling = useRef(false);
   const pending = useRef(false);
   const dirtyRef = useRef(false);
@@ -101,10 +117,15 @@ export default function Workers({ active }: { active: boolean }) {
   const saved = (name: string) => !!data?.workers.some((w) => w.name === name);
   const save = async (next: WorkerRow[], message: string) => {
     if (!data) return;
-    setBusy(true); setError(null); setNotice("");
+    setBusy(true); setError(null); setNotice(""); setWarnings([]);
     try {
-      const d = await invoke<WorkersData>("settings_action", { action: "workers-save", input: { profile: data.profile, revision: data.revision, workers: next } });
-      setData(d); setRows(d.workers); setDirty(false); setNotice(message);
+      // A paired worker the save drops is told to forget this laptop (up to ~16 s each).
+      const { unpaired, ...d } = await invoke<WorkersData & { unpaired?: Unpair[] }>("settings_action",
+        { action: "workers-save", input: { profile: data.profile, revision: data.revision, workers: next } });
+      const told = unpaired ?? [];
+      setData(d); setRows(d.workers); setDirty(false);
+      setNotice([message, ...told.filter((u) => u.outcome === "forgotten").map((u) => u.message)].join(" "));
+      setWarnings(told.filter((u) => u.outcome !== "forgotten").map((u) => u.message));
       window.dispatchEvent(new Event("settings-changed"));
       refresh();
     } catch (e) { setError(String(e)); }
@@ -129,6 +150,77 @@ export default function Workers({ active }: { active: boolean }) {
     }
     refresh();
   };
+  const openPair = () => {
+    pairCancelled.current = false;
+    setPair({ name: "", jobs: 3, code: "", running: false, first: null, error: null });
+    pairDialog.current?.showModal();
+  };
+  const runPair = async () => {
+    if (!pair) return;
+    const { name, jobs } = pair;
+    const code = pair.code.trim();
+    // A same-key re-pairing: the worker may still refuse this laptop for a minute (it just revoked it).
+    const again = !!data?.workers.some((w) => w.name === name && w.paired);
+    const onEvent = new Channel<PairLine>();
+    onEvent.onmessage = (line) => setPair((p) => p && { ...p, first: line });
+    pairCancelled.current = false;
+    setPair({ ...pair, running: true, first: null, error: null });
+    setError(null); setNotice(""); setWarnings([]);
+    try {
+      const r = await invoke<SetupDone>("worker_pair", { name, code, jobs, onEvent });
+      if (r.ok) {
+        pairDialog.current?.close();
+        setPair(null);
+        setNotice(again ? `Paired ${name}. If it just dropped this laptop, it may refuse it for about a minute.` : `Paired ${name}.`);
+        await load();
+        window.dispatchEvent(new Event("settings-changed"));
+        refresh();
+        return;
+      }
+      setPair((p) => p && { ...p, running: false, error: r.error ?? "The pairing failed." });
+    } catch (e) {
+      const error = pairCancelled.current
+        ? `Cancelled. If ${name}'s owner already confirmed, paste the same code again within 5 minutes to finish.`
+        : String(e);
+      setPair((p) => p && { ...p, running: false, error });
+    }
+  };
+  const cancelPair = async () => {
+    if (!pair?.running) { pairDialog.current?.close(); setPair(null); return; }
+    pairCancelled.current = true;
+    try { await invoke("worker_pair_cancel", { name: pair.name }); }
+    catch (e) { setPair((p) => p && { ...p, error: String(e) }); }
+  };
+  const openEndpoints = (name: string) => {
+    setEps({ name, code: "", running: false, error: null });
+    epsDialog.current?.showModal();
+  };
+  const runEndpoints = async () => {
+    if (!eps) return;
+    const { name } = eps;
+    setEps({ ...eps, running: true, error: null });
+    setError(null); setNotice(""); setWarnings([]);
+    try {
+      const out = await invoke<string>("worker_update_endpoints", { name, code: eps.code.trim() });
+      epsDialog.current?.close();
+      setEps(null);
+      setNotice(out.trim() || `Updated ${name}'s endpoints.`);
+      await load();
+      window.dispatchEvent(new Event("settings-changed"));
+      refresh();
+    } catch (e) { setEps((x) => x && { ...x, running: false, error: String(e) }); }
+  };
+  const unpair = async (name: string) => {
+    if (!confirm(`Unpair ${name}? It is removed here, and ${name} is told to forget this laptop.`)) return;
+    setBusy(true); setError(null); setNotice(""); setWarnings([]);
+    try {
+      const out = await invoke<string>("worker_unpair", { name });
+      setNotice(out.trim() || `Unpaired ${name}.`);
+      await load();
+      window.dispatchEvent(new Event("settings-changed"));
+    } catch (e) { setError(String(e)); }
+    finally { setBusy(false); }
+  };
   const openFile = async () => {
     try { await invoke("open_config"); if (!dirtyRef.current) load(); }
     catch (e) { setError(String(e)); }
@@ -146,34 +238,49 @@ export default function Workers({ active }: { active: boolean }) {
         <button onClick={openFile}>Open config file</button>
         <button onClick={refresh}>Refresh status</button>
         <button className="primary" disabled={busy || !dirty || problems.some(Boolean)}
-          onClick={() => save(rows, "Workers saved. `dat serve` picks them up after its current steps.")}>{dirty ? "Save workers" : "Saved"}</button>
+          onClick={() => save(rows, "Workers saved. `dat serve` picks them up after its current steps.")}>{busy ? "Saving…" : dirty ? "Save workers" : "Saved"}</button>
       </div>
     </div>
     <p>Other Linux PCs on your network that run issue-track jobs and boxes for this laptop. They are saved for you only, in <code>config/local/{data.profile}/profile.yaml</code>; the rest of that file stays as it is.</p>
     {error && <div role="alert" className="error">{error} {error.includes("reload") && <button onClick={load}>Reload</button>}</div>}
     {notice && <p role="status" className="settings-notice">{notice}</p>}
+    {warnings.map((w, n) => <p key={n} role="alert" className="settings-warning">{w}</p>)}
     <table>
-      <thead><tr><th>Name</th><th>SSH target</th><th>Root</th><th>Jobs</th><th>Status</th><th></th></tr></thead>
+      <thead><tr><th>Name</th><th>Connection</th><th>Root</th><th>Jobs</th><th>Status</th><th></th></tr></thead>
       <tbody>{rows.map((r, i) => {
         const report = checks[r.name];
+        const how = transport(r);
+        // A renamed paired row drops its saved name, and the save tells that worker to forget this laptop.
+        const renamed = r.paired ? data.workers.find((w) => w.paired?.key === r.paired?.key && w.name !== r.name && !rows.some((o) => o.name === w.name)) : undefined;
         return <Fragment key={i}>
           <tr>
             <td><input className="name" disabled={busy} aria-label="Worker name" value={r.name} onChange={(e) => edit(i, { name: e.target.value })} /></td>
-            <td>{r.command
+            <td>{how === "paired" && r.paired
+              ? <div>paired<div className="muted small settings-worker-endpoints">{endpointsText(r.paired)}</div></div>
+              : how === "command" && r.command
               ? <span className="muted" title={r.command.join(" ")}>custom <code>command:</code></span>
               : <input className="ssh" disabled={busy} aria-label="SSH target" placeholder="user@host[:port]" value={r.ssh ?? ""} onChange={(e) => edit(i, { ssh: e.target.value || null })} />}</td>
-            <td><input className="root" disabled={busy} aria-label="Worker root" value={r.root} onChange={(e) => edit(i, { root: e.target.value })} /></td>
+            <td>{how === "paired"
+              ? <input className="root" readOnly title="from the pairing; display only" aria-label="Worker root" value={r.root} />
+              : <input className="root" disabled={busy} aria-label="Worker root" value={r.root} onChange={(e) => edit(i, { root: e.target.value })} />}</td>
             <td><input className="jobs" disabled={busy} aria-label="Jobs at once" type="number" min={1} value={r.jobs} onChange={(e) => edit(i, { jobs: Number(e.target.value) })} /></td>
             <td>{r.drain && <div className="settings-warning">Draining</div>}
               {saved(r.name) && !dirty ? <StatusCell s={status[r.name]} /> : <span className="muted">Save to see its status</span>}</td>
             <td><div className="settings-worker-actions">
               <button disabled={dirty || !saved(r.name)} onClick={() => test(r.name)}>Test connection</button>
-              <button disabled={dirty || !saved(r.name) || setupRunning} onClick={() => runSetup(r.name)}>Set up</button>
+              {how === "paired"
+                ? <button disabled title="A paired worker is set up on its own machine: dat worker setup --local">Set up</button>
+                : <button disabled={dirty || !saved(r.name) || setupRunning} onClick={() => runSetup(r.name)}>Set up</button>}
               <button disabled={dirty || busy || !saved(r.name)} onClick={() => save(rows.map((w, n) => n === i ? { ...w, drain: !w.drain } : w),
                 r.drain ? `${r.name} takes new runs again.` : `${r.name} is draining: no new runs; its runs finish.`)}>{r.drain ? "Undrain" : "Drain"}</button>
-              <button disabled={busy} onClick={() => { setRows(rows.filter((_, n) => n !== i)); setDirty(true); }}>Remove</button>
+              {how === "paired" && <button disabled={dirty || busy || !saved(r.name)} onClick={() => openEndpoints(r.name)}>Update endpoints…</button>}
+              {how === "paired"
+                ? <button disabled={dirty || busy || !saved(r.name)} onClick={() => unpair(r.name)}>Unpair</button>
+                : <button disabled={busy} onClick={() => { setRows(rows.filter((_, n) => n !== i)); setDirty(true); }}>Remove</button>}
             </div></td>
           </tr>
+          {how === "paired" && <tr><td colSpan={6} className="muted small">Set it up on that machine: <code>dat worker setup --local</code></td></tr>}
+          {renamed && <tr><td colSpan={6} className="settings-warning">Saving drops the name {renamed.name}, which tells that worker to forget this laptop: pair it again afterwards.</td></tr>}
           {problems[i] && <tr><td colSpan={6} className="settings-field-error">{problems[i]}</td></tr>}
           {report !== undefined && <tr><td colSpan={6}>{report === null ? <span className="muted">Testing {r.name}…</span>
             : typeof report === "string" ? <span className="error">{report}</span>
@@ -186,8 +293,9 @@ export default function Workers({ active }: { active: boolean }) {
       })}</tbody>
     </table>
     <div className="settings-row">
-      <button disabled={busy} onClick={() => { setRows([...rows, blank()]); setDirty(true); }}>Add worker</button>
-      {dirty && <span className="muted">Save before testing or setting up a worker.</span>}
+      <button disabled={busy} onClick={() => { setRows([...rows, blank()]); setDirty(true); }}>Add SSH worker</button>
+      <button disabled={busy || dirty} onClick={openPair}>Pair a worker…</button>
+      {dirty && <span className="muted">Save before testing, setting up, pairing or unpairing a worker.</span>}
     </div>
     {setup && <div className="settings-worker-setup">
       <h4>Set up {setup.name} {setup.done ? (setup.ok ? <span className="settings-configured">done</span> : <span className="error">needs attention</span>) : <span className="muted">running…</span>}</h4>
@@ -204,16 +312,72 @@ export default function Workers({ active }: { active: boolean }) {
         <li>A worker folder whose <code>data/worktrees</code> is on a <code>nosuid,nodev</code> mount. Set up prints the exact <code>mount</code> and fstab lines; <code>/tmp</code> usually already qualifies.</li>
       </ol>
       <h4>Add it here</h4>
-      <p><strong>Add worker</strong>, then fill in Name, SSH target (<code>you@&lt;pc-ip&gt;</code> or <code>you@&lt;pc-ip&gt;:port</code>), Root (e.g. <code>~/dat-worker</code>) and Jobs, and press <strong>Save workers</strong>.</p>
+      <p><strong>Add SSH worker</strong>, then fill in Name, SSH target (<code>you@&lt;pc-ip&gt;</code> or <code>you@&lt;pc-ip&gt;:port</code>), Root (e.g. <code>~/dat-worker</code>) and Jobs, and press <strong>Save workers</strong>.</p>
       <h4>Then press Set up</h4>
       <p>It copies this laptop’s dat to <code>~/.local/bin/dat</code> (same architecture only), starts the worker’s daemon, checks Docker, Sysbox, git and the mount and prints a fix for anything missing, and builds dat’s images there. It never runs sudo: it prints the commands that need it. Running it again is safe.</p>
       <h4>If dat isn’t found after the copy</h4>
       <p>The PC’s <code>~/.local/bin</code> isn’t on PATH for ssh commands (common on Debian and Ubuntu). Add <code>export PATH="$HOME/.local/bin:$PATH"</code> to the PC’s <code>~/.bashrc</code>, or use <strong>Open config file</strong> and give the worker a <code>command:</code> with dat’s full path:</p>
       <pre>command: [ssh, you@&lt;pc-ip&gt;, /home/you/.local/bin/dat, --root, /home/you/dat-worker, worker, rpc]</pre>
+      <h4>Pair a PC that you can’t reach over SSH</h4>
+      <ol>
+        <li>On the PC: <code>dat worker connector relay init &lt;relay url&gt;</code>, then <code>dat worker connector --systemd</code> and <code>loginctl enable-linger</code>, so the connector keeps running after you log out.</li>
+        <li>Still on the PC: <code>dat worker pair</code>. It prints a code.</li>
+        <li>Here: <strong>Pair a worker…</strong>, paste the code, then read the fingerprint it shows to the PC’s owner, who confirms it there.</li>
+      </ol>
+      <p>A paired PC is set up on its own machine (<code>dat worker setup --local</code>). More in docs/features/workers.md.</p>
       <h4>Drain</h4>
       <p>A drained worker takes no new runs; the runs already there finish. Undrain takes new runs again.</p>
       <p className="muted small">More in docs/MANUAL.md, chapter 8 (LAN workers).</p>
       <div className="dialog-actions"><button onClick={() => help.current?.close()}>Close</button></div>
+    </dialog>
+    <dialog ref={pairDialog} className="start-dialog" onClick={(e) => e.stopPropagation()}
+      onCancel={(e) => { if (pair?.running) e.preventDefault(); else setPair(null); }}>
+      {pair && (() => {
+        const nameProblem = pair.name === "" ? "Give it a name." : checkWorker(pair.name, { ...blank(), name: pair.name, ssh: "a@b", jobs: pair.jobs });
+        const codeErr = codeProblem(pair.code);
+        return <>
+          <h3>Pair a worker</h3>
+          <p className="muted">On the PC, <code>dat worker pair</code> prints a code. Paste it here.</p>
+          <label>Name <input disabled={pair.running} aria-label="Worker name" value={pair.name} onChange={(e) => setPair({ ...pair, name: e.target.value })} /></label>
+          <label>Jobs at once <input type="number" min={1} disabled={pair.running} value={pair.jobs} onChange={(e) => setPair({ ...pair, jobs: Number(e.target.value) })} /></label>
+          <label>Pairing code
+            <textarea rows={4} disabled={pair.running} spellCheck={false} placeholder={`${CODE_PREFIX}…`} value={pair.code} onChange={(e) => setPair({ ...pair, code: e.target.value })} />
+          </label>
+          {pair.name !== "" && nameProblem && <div className="settings-field-error">{nameProblem}</div>}
+          {pair.code !== "" && codeErr && <div className="settings-field-error">{codeErr}</div>}
+          {pair.first && <div className="pair-confirm">
+            {pair.first.old_fingerprint && <p className="settings-warning">Replacing {pair.name}’s key {pair.first.old_fingerprint} with {pair.first.new_fingerprint}.</p>}
+            <p>Read this to the worker’s owner:</p>
+            <p className="pair-fingerprint">{pair.first.fingerprint}</p>
+            <p>They confirm it on {pair.first.worker} with <code>y</code>. It may show this laptop’s name spelled a little differently: the fingerprint is what to compare.</p>
+            {pair.running && <p className="muted">Waiting for the owner (up to 5 minutes)…</p>}
+          </div>}
+          {pair.running && !pair.first && <p className="muted">Connecting to the worker…</p>}
+          {pair.error && <div role="alert" className="error pair-error">{pair.error}</div>}
+          {dirty && <p className="muted">Save before testing, setting up, pairing or unpairing a worker.</p>}
+          <div className="dialog-actions">
+            <button onClick={cancelPair}>{pair.running ? "Cancel pairing" : "Cancel"}</button>
+            <button className="primary" disabled={pair.running || dirty || !!nameProblem || !!codeErr} onClick={runPair}>Pair</button>
+          </div>
+        </>;
+      })()}
+    </dialog>
+    <dialog ref={epsDialog} className="start-dialog" onClick={(e) => e.stopPropagation()}
+      onCancel={(e) => { if (eps?.running) e.preventDefault(); else setEps(null); }}>
+      {eps && <>
+        <h3>Update {eps.name}’s endpoints</h3>
+        <p className="muted">On {eps.name}, <code>dat worker pair --endpoints</code> prints a code with its new relay, room or address. Paste it here; nothing on the worker changes.</p>
+        <label>Endpoints code
+          <textarea rows={4} disabled={eps.running} spellCheck={false} placeholder={`${CODE_PREFIX}…`} value={eps.code} onChange={(e) => setEps({ ...eps, code: e.target.value })} />
+        </label>
+        {eps.code !== "" && codeProblem(eps.code) && <div className="settings-field-error">{codeProblem(eps.code)}</div>}
+        {eps.running && <p className="muted">Connecting to {eps.name} at its new endpoints…</p>}
+        {eps.error && <div role="alert" className="error pair-error">{eps.error}</div>}
+        <div className="dialog-actions">
+          <button disabled={eps.running} onClick={() => { epsDialog.current?.close(); setEps(null); }}>Cancel</button>
+          <button className="primary" disabled={eps.running || dirty || !!codeProblem(eps.code)} onClick={runEndpoints}>Update</button>
+        </div>
+      </>}
     </dialog>
   </section>;
 }
