@@ -92,13 +92,19 @@ pub fn write_pending(root: &Path, p: &Pending) -> Result<()> {
     write(root, PENDING, p)
 }
 
-pub fn remove_pending(root: &Path) -> Result<()> {
-    store::ensure_dir(&dir(root))?;
+/// Removes pairing.json under the store lock only while it still holds `secret` (expired or
+/// not): a `dat worker pair` that ends never deletes the next one's code.
+pub fn remove_pending_if(root: &Path, secret: &str) -> Result<()> {
     let _l = store::lock(&dir(root))?;
-    remove_pending_locked(root)
+    match read::<Pending>(root, PENDING) {
+        Ok(Some(p)) if p.secret == secret => remove_pending_locked(root),
+        Ok(_) => Ok(()),
+        // Not ours to judge: a file that doesn't parse holds no code of ours either.
+        Err(_) => Ok(()),
+    }
 }
 
-/// `remove_pending`'s body; the caller holds `store::lock(&dir(root))`.
+/// Removes pairing.json; the caller holds `store::lock(&dir(root))`.
 pub fn remove_pending_locked(root: &Path) -> Result<()> {
     match std::fs::remove_file(dir(root).join(PENDING)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),

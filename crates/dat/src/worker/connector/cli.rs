@@ -347,12 +347,16 @@ pub fn make_code(root: &Path, o: &PairOpts, now: i64) -> Result<WorkerCode> {
     Ok(code)
 }
 
-/// Removes pairing.json when `dat worker pair` ends, however it ends.
-struct RemovePending<'a>(&'a Path);
+/// Removes this `dat worker pair`'s code (pairing.json while it holds `secret`) when it ends,
+/// however it ends; a newer one's code stays.
+struct RemovePending<'a> {
+    root: &'a Path,
+    secret: String,
+}
 
 impl Drop for RemovePending<'_> {
     fn drop(&mut self) {
-        if let Err(e) = files::remove_pending(self.0) {
+        if let Err(e) = files::remove_pending_if(self.root, &self.secret) {
             eprintln!("pairing.json: {e:#}");
         }
     }
@@ -476,8 +480,9 @@ pub async fn pair_until(root: &Path, o: PairOpts, until: i64) -> Result<()> {
 pub async fn pair_with(root: &Path, o: PairOpts, until: i64, mut answers: Answers) -> Result<()> {
     // Before the code is written: a stopped connector fails fast.
     let mut s = ctl::PairSession::open(root, o.replace).await?;
-    let _rm = RemovePending(root);
     let code = make_code(root, &o, crate::db::now())?;
+    // Only once the code exists, and bound to it.
+    let _rm = RemovePending { root, secret: code.secret.clone().unwrap_or_default() };
     let end = until.min(code.exp.unwrap_or(until));
     print_code(&o, &code);
     let end = tokio::time::Instant::now() + Duration::from_secs(end.saturating_sub(crate::db::now()).max(0) as u64);
@@ -600,6 +605,21 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(d.path().join("data/worker/relay.json")).unwrap().permissions().mode() & 0o777, 0o600);
         assert!(again.contains("restart the connector (`dat worker connector serve`)"), "tests never run systemctl: {again}");
+    }
+
+    /// An old `dat worker pair`, paused before its cleanup while the next one wrote its code,
+    /// leaves that code alone.
+    #[test]
+    fn an_old_pairs_cleanup_leaves_a_newer_code_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let p = |secret: &str| files::Pending { secret: secret.into(), exp: i64::MAX, replace: false };
+        files::write_pending(d.path(), &p("old")).unwrap();
+        let old = RemovePending { root: d.path(), secret: "old".into() };
+        files::write_pending(d.path(), &p("new")).unwrap();
+        drop(old);
+        assert_eq!(files::pending(d.path(), 0).map(|p| p.secret).as_deref(), Some("new"));
+        drop(RemovePending { root: d.path(), secret: "new".into() });
+        assert!(files::pending(d.path(), 0).is_none(), "its own code goes with it");
     }
 
     /// A yes waits past the code's end for its commit, but not once its attempt was withdrawn.
