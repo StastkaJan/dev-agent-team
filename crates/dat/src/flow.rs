@@ -1826,7 +1826,7 @@ impl App {
         }
         if now - wait.wait_started_at >= self.profile.host_wait_secs() && ctx.inbox.is_none() {
             let work_on = has_work(ctx);
-            ctx.inbox = Some(self.inbox_add(key, "host_wait", &format!("{key}: {host} isn't answering"), json!({
+            ctx.inbox = Some(self.inbox_add(key, "host_wait", &host_wait_title(key, &host, &wait.why), json!({
                 "host": host, "reason": wait.why, "resume_state": wait.resume_state,
                 "waited_secs": now - wait.wait_started_at,
                 "can_move": work_on.is_none(), "move_blocked": work_on.map(|h| format!("already has work on {h}")),
@@ -2984,6 +2984,18 @@ fn jobs_to_recover(root: &std::path::Path, ps: &str) -> Vec<String> {
             (ours && !id.trim().is_empty()).then(|| id.trim().to_string())
         })
         .collect()
+}
+
+/// A `host_wait` card's title, by the wait's reason (`HostWait.why`, read after "worker <host>
+/// is"): a worker updating dat answers, just not with work, so it isn't "not answering".
+fn host_wait_title(key: &str, host: &str, why: &str) -> String {
+    if why.starts_with("updating") || why.starts_with("being updated") {
+        format!("{key}: {host} is updating")
+    } else if why.starts_with("unreachable") || why.starts_with("offline") {
+        format!("{key}: {host} isn't answering")
+    } else {
+        format!("{key}: waiting for {host}")
+    }
 }
 
 #[cfg(test)]
@@ -4370,6 +4382,8 @@ mod tests {
         let id = app.load("D-2").unwrap().2.inbox.expect("a host_wait card");
         let (kind, body) = card(&app, &id);
         assert_eq!((kind.as_str(), body["can_move"].as_bool(), body["host"].as_str()), ("host_wait", Some(true), Some("desk")));
+        let title: String = app.db(|c| Ok(c.query_row("SELECT title FROM inbox WHERE id = ?1", [&id], |r| r.get(0))?)).unwrap();
+        assert_eq!(title, "D-2: waiting for desk", "a draining worker answers");
         app.db(|c| { c.execute("UPDATE inbox SET state='answered', answer_json='stop' WHERE id=?1", [&id])?; Ok(()) }).unwrap();
         app.step("D-2").await.unwrap();
         let (state, _, ctx) = app.load("D-2").unwrap();
@@ -5633,6 +5647,17 @@ mod tests {
         app.step_cancellable("S-2").await.unwrap();
         let (_, _, ctx) = app.load("S-2").unwrap();
         assert_eq!(ctx.stopped_op, Some(StoppedOp { op: "op-t".into(), worker: "w".into() }));
+    }
+
+    /// The card's title follows the wait's reason (spec §11), as its body does.
+    #[test]
+    fn a_host_wait_title_says_why() {
+        assert_eq!(host_wait_title("K-1", "desk", "updating dat to 0.1.0-alpha.7, waiting for 1 job"), "K-1: desk is updating");
+        assert_eq!(host_wait_title("K-1", "desk", "being updated by its owner (installing dat there)"), "K-1: desk is updating");
+        assert_eq!(host_wait_title("K-1", "desk", "unreachable for 900 s: refused"), "K-1: desk isn't answering");
+        assert_eq!(host_wait_title("K-1", "desk", "unreachable: timed out"), "K-1: desk isn't answering");
+        assert_eq!(host_wait_title("K-1", "desk", "offline (relay unreachable)"), "K-1: desk isn't answering");
+        assert_eq!(host_wait_title("K-1", "desk", "draining: it takes no new runs"), "K-1: waiting for desk");
     }
 
     #[test]
