@@ -18,7 +18,8 @@ pub const TOP: &str = "dev-agent-team";
 pub fn unpack(tgz: &Path, into: &Path, cancel: &AtomicBool) -> anyhow::Result<()> {
     let file = std::fs::File::open(tgz).with_context(|| format!("open {}", tgz.display()))?;
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(std::io::BufReader::new(file)));
-    archive.set_preserve_permissions(true);
+    // Not preserving: tar then sets `mode & 0o777`, so setuid, setgid and sticky bits are dropped.
+    archive.set_preserve_permissions(false);
     let mut check = Checker::default();
     for entry in archive.entries().context("read the release tarball")? {
         if cancel.load(Ordering::SeqCst) {
@@ -76,8 +77,8 @@ impl Checker {
             K::Link => {
                 let target = link.context("a hard link without a target")?;
                 let to = archive_path(target).with_context(|| format!("hard link to {}", target.display()))?;
-                if (1..to.len()).any(|n| self.links.contains(&to[..n])) {
-                    bail!("hard link to {} passes through a symlink", target.display());
+                if (1..=to.len()).any(|n| self.links.contains(&to[..n])) {
+                    bail!("hard link to {} is or passes through a symlink", target.display());
                 }
             }
             other => bail!("entry type {other:?} is not allowed"),
@@ -232,6 +233,7 @@ mod tests {
             ("hard link out of the tree", vec![(Regular, "dev-agent-team/f", ""), (Link, "dev-agent-team/h", "release.json")]),
             ("hard link with dotdot", vec![(Regular, "dev-agent-team/f", ""), (Link, "dev-agent-team/h", "dev-agent-team/../dev-agent-team/f")]),
             ("the top as a link", vec![(Symlink, "dev-agent-team", "dev-agent-team/x")]),
+            ("hard link to a symlink", vec![(Symlink, "dev-agent-team/a/b/c/s", "../../../x"), (Link, "dev-agent-team/h", "dev-agent-team/a/b/c/s")]),
         ];
         for (what, entries) in cases {
             let (r, outside) = unpack_alone(&entries);
@@ -251,6 +253,18 @@ mod tests {
         assert_eq!(std::fs::read_link(d.path().join("dev-agent-team/a")).unwrap(), Path::new("b/c"));
         assert_eq!(std::fs::read(d.path().join("dev-agent-team/b/up")).unwrap(), b"x");
         assert_eq!(std::fs::read(d.path().join("dev-agent-team/h")).unwrap(), b"x");
+    }
+
+    #[test]
+    fn special_mode_bits_are_dropped() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let tgz = d.path().join("t.tar.gz");
+        let files: [(&str, u32, &[u8]); 2] = [("dev-agent-team/suid", 0o4755, b"x"), ("dev-agent-team/sgid", 0o2750, b"x")];
+        std::fs::write(&tgz, crate::update::testing::tarball(&files)).unwrap();
+        unpack(&tgz, d.path(), &AtomicBool::new(false)).unwrap();
+        let mode = |f: &str| std::fs::metadata(d.path().join(f)).unwrap().permissions().mode() & 0o7777;
+        assert_eq!((mode("dev-agent-team/suid"), mode("dev-agent-team/sgid")), (0o755, 0o750));
     }
 
     #[test]

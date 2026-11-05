@@ -85,7 +85,12 @@ impl Fetch for Http {
 
 async fn http_get(url: &str, max: u64, to: &Path) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt;
-    let client = reqwest::Client::builder().connect_timeout(CONNECT).build().map_err(|e| transient(format!("HTTP client: {e}")))?;
+    let mut client = reqwest::Client::builder().connect_timeout(CONNECT);
+    if cfg!(test) {
+        // The loopback tests must not go through a proxy from the environment.
+        client = client.no_proxy();
+    }
+    let client = client.build().map_err(|e| transient(format!("HTTP client: {e}")))?;
     let mut resp = tokio::time::timeout(IDLE, client.get(url).send())
         .await
         .map_err(|_| transient(format!("no response from {url} in {}s", IDLE.as_secs())))?
@@ -176,12 +181,13 @@ async fn release_into(f: &dyn Fetch, source: &str, m: &Manifest, dest: &Path, ca
             let r = check_and_unpack(&tgz, &asset, &dest, &cancel);
             if cancel.load(Ordering::SeqCst) {
                 remove(&dest);
-                return r.and(Err(rejected("unpacking cancelled")));
+                drop(r);
+                return Err(transient("unpacking cancelled"));
             }
             r
         })
     };
-    job.await.map_err(|e| rejected(format!("the unpack job failed: {e}")))??;
+    job.await.map_err(|e| transient(format!("the unpack job failed: {e}")))??;
     let info = serde_json::to_vec_pretty(&ReleaseInfo::from(m)).map_err(|e| transient(format!("encode release.json: {e}")))?;
     write_atomic(&dest.join("release.json"), &info).map_err(|e| transient(format!("write release.json: {e}")))?;
     std::fs::remove_file(&tgz).map_err(|e| transient(format!("remove {}: {e}", tgz.display())))?;
@@ -196,6 +202,9 @@ fn check_and_unpack(tgz: &Path, asset: &manifest::Asset, dest: &Path, cancel: &A
     let mut buf = vec![0u8; 1 << 16];
     let mut size = 0u64;
     loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(transient("unpacking cancelled"));
+        }
         let n = file.read(&mut buf).map_err(local)?;
         if n == 0 {
             break;
@@ -284,8 +293,10 @@ mod tests {
         let json = serde_json::to_vec(&old).unwrap();
         f.put(&format!("{SRC}/v0.2.0/dat-release.json"), json.clone());
         f.put(&format!("{SRC}/v0.2.0/dat-release.json.minisig"), k.sign(&json).into_bytes());
-        let e = download_release(&f, SRC, &rel("0.2.0"), std::slice::from_ref(&k.public), &d.path().join("old.partial")).await.unwrap_err();
+        let dest = d.path().join("old.partial");
+        let e = download_release(&f, SRC, &rel("0.2.0"), std::slice::from_ref(&k.public), &dest).await.unwrap_err();
         assert!(matches!(e.downcast_ref::<FetchError>(), Some(FetchError::Rejected(_))), "{e:#}");
+        assert!(!dest.exists(), "old: nothing left behind");
     }
 
     #[tokio::test]
@@ -327,7 +338,7 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let e = fetch_release(&f, SRC, &m, &dest, cancel.clone()).await.unwrap_err();
         assert!(cancel.load(Ordering::SeqCst), "the hook ran: {e:#}");
-        assert!(e.downcast_ref::<FetchError>().is_some(), "{e:#}");
+        assert!(matches!(e.downcast_ref::<FetchError>(), Some(FetchError::Transient(_))), "{e:#}");
         assert!(!dest.exists());
     }
 
@@ -396,7 +407,7 @@ mod tests {
         let e = Http.get(&url, 9, &to).await.unwrap_err();
         assert!(matches!(e.downcast_ref::<FetchError>(), Some(FetchError::Rejected(_))), "{e:#}");
 
-        for (status, transient) in [("404 Not Found", true), ("503 Service Unavailable", true), ("403 Forbidden", false)] {
+        for (status, transient) in [("404 Not Found", true), ("408 Request Timeout", true), ("429 Too Many Requests", true), ("503 Service Unavailable", true), ("403 Forbidden", false)] {
             let url = serve(status, Vec::new()).await;
             let e = Http.get(&url, 10, &to).await.unwrap_err();
             let got = e.downcast_ref::<FetchError>();
