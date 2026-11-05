@@ -569,6 +569,14 @@ async fn main() -> Result<()> {
         }
     }
     let cli = Cli::parse();
+    // Clap drops a `requires = "local"` when a present NAME conflicts with --local: say it here.
+    if let Cmd::Worker { action: WorkerCmd::Setup { local: false, allow_downgrade, yes, .. } } = &cli.cmd {
+        if let Some(flag) = [(*allow_downgrade, "--allow-downgrade"), (*yes, "--yes")].into_iter().find_map(|(on, f)| on.then_some(f)) {
+            use clap::CommandFactory;
+            Cli::command().error(clap::error::ErrorKind::MissingRequiredArgument,
+                format!("{flag} requires --local (the worker installs itself with `dat worker setup --local`)")).exit();
+        }
+    }
     // git runs the git-pipe helper inside a repository, which is no dat root: nothing to resolve.
     if let Cmd::Worker { action: WorkerCmd::GitPipe { socket, id } } = &cli.cmd {
         return worker::pipe::git_pipe(socket, id);

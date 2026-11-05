@@ -315,7 +315,7 @@ export default function Workers({ active }: { active: boolean }) {
       <h4>Pair a PC that you can’t reach over SSH</h4>
       <ol>
         <li>On the PC, run <code>loginctl enable-linger</code>, so the worker keeps running after you log out. Then unpack this laptop’s release tarball and run <code>&lt;unpacked&gt;/dev-agent-team/target/release/dat --root /home/owner/dat-worker worker setup --local --systemd</code>. It installs dat, builds its images and starts the worker and its connector.</li>
-        <li>Still on the PC, naming its worker root: <code>dat --root /home/owner/dat-worker worker connector relay init &lt;relay url&gt;</code>.</li>
+        <li>Still on the PC, naming its worker root: <code>dat --root /home/owner/dat-worker worker connector relay init &lt;relay url&gt;</code>. The tarball puts no <code>dat</code> on PATH: here and below, <code>dat</code> is the installed one, <code>~/.local/share/dat-worker/current/dev-agent-team/target/release/dat</code> (its home is elsewhere when <code>DAT_WORKER_HOME</code> or <code>XDG_DATA_HOME</code> is set).</li>
         <li>Then: <code>dat --root /home/owner/dat-worker worker pair</code>. It prints a code.</li>
         <li>Here: <strong>Pair a worker…</strong>, paste the code, then read the fingerprint it shows to the PC’s owner, who confirms it there.</li>
       </ol>

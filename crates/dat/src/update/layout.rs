@@ -23,11 +23,11 @@ impl Layout {
     /// Decision 1: `$DAT_WORKER_HOME`, else `$XDG_DATA_HOME/dat-worker`, else `$HOME/.local/share/dat-worker`
     /// (an empty variable counts as unset). Only `main` (and `for_process`) call it.
     pub fn from_env() -> anyhow::Result<Layout> {
-        Layout::from_vars(&|k| std::env::var(k).ok())
+        Layout::from_vars(&|k| std::env::var_os(k))
     }
 
     /// `from_env` over the variables `env` gives.
-    pub fn from_vars(env: &dyn Fn(&str) -> Option<String>) -> anyhow::Result<Layout> {
+    pub fn from_vars(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> anyhow::Result<Layout> {
         let var = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
         let home = var("DAT_WORKER_HOME")
             .or_else(|| var("XDG_DATA_HOME").map(|d| d.join("dat-worker")))

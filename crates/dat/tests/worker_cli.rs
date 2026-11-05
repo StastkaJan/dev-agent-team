@@ -611,9 +611,14 @@ fn setup_needs_a_name_or_local() {
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("cannot be used with"), "{err}");
-    for extra in [["--allow-downgrade"], ["--yes"]] {
-        let out = Command::new(DAT).args(["worker", "setup", "x"]).args(extra).env_remove("DAT_ROOT").stdin(Stdio::null()).output().unwrap();
-        assert!(!out.status.success(), "{extra:?} needs --local");
+    // With a root, so only clap's rules can refuse these.
+    let root = tempfile::tempdir().unwrap();
+    for extra in ["--allow-downgrade", "--yes"] {
+        let out = Command::new(DAT).arg("--root").arg(root.path()).args(["worker", "setup", "x", extra])
+            .env_remove("DAT_ROOT").stdin(Stdio::null()).output().unwrap();
+        assert!(!out.status.success(), "{extra} needs --local");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(&format!("{extra} requires --local")), "{extra}: {err}");
     }
     let out = Command::new(DAT).args(["worker", "setup", "--local", "--restart"]).env_remove("DAT_ROOT").stdin(Stdio::null()).output().unwrap();
     assert!(String::from_utf8_lossy(&out.stderr).contains("cannot be used with"), "{}", String::from_utf8_lossy(&out.stderr));

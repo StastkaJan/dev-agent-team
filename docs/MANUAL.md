@@ -609,16 +609,18 @@ laptop's release (`dev-agent-team-v<version>-linux-x86_64.tar.gz`; here worker r
 <unpacked>/dev-agent-team/target/release/dat --root /home/owner/dat-worker worker setup --local --systemd
 ```
 
-It checks Docker, Sysbox, git and the mount, installs the release into
-`~/.local/share/dat-worker`, builds the images, writes and starts both units (`dat-worker` and
+It checks Docker, Sysbox, git and the mount, installs the release into its home
+(`~/.local/share/dat-worker` by default; `$DAT_WORKER_HOME`, else `$XDG_DATA_HOME/dat-worker`,
+overrides it), builds the images, writes and starts both units (`dat-worker` and
 `dat-worker-connector`) and says whether linger is on. Re-running it from a newer tarball is
 safe and waits for no job: it refuses while jobs run, so run it again when they end. A worker set
 up before with an older dat (a v2 install, or an old checkout) runs a daemon without
 self-update: `setup --local` refuses while that daemon runs and prints the conversion procedure
 (drain the worker on each laptop, stop its daemon once no job runs there, run `setup --local`
-again). The `dat` of the commands below is the installed one,
-`~/.local/share/dat-worker/current/dev-agent-team/target/release/dat` (or put that directory on
-`PATH`). Hosted relays and tokens arrive with R3.
+again). Re-run it with the same environment (the same `DAT_WORKER_HOME` or `XDG_DATA_HOME`, if
+you set one), or it installs into another home. A tarball install puts no `dat` on `PATH`: the
+`dat` of the commands below is the installed one, `<home>/current/dev-agent-team/target/release/dat`
+(or put that directory on `PATH`). Hosted relays and tokens arrive with R3.
 
 On the worker (the owning user, after `loginctl enable-linger $USER`). These commands act on the
 worker's own root, so each names it: `dat --root /home/owner/dat-worker worker …` (below,

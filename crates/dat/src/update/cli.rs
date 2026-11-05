@@ -1,6 +1,7 @@
 //! The hidden `dat worker release-info` and `release-verify` commands (decisions 4, 8, 13), and
 //! the real environment of `dat worker setup --local` (R2b).
 
+use std::ffi::OsString;
 use std::io::{IsTerminal, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -57,8 +58,14 @@ pub fn release_policy(root: &Path, version: &str) -> anyhow::Result<serde_json::
 /// The layout `setup --local` works on: `Layout::of_exe(exe)` when the running binary already
 /// sits in a managed layout (a re-run, or a retained older release), else `Layout::from_env` with
 /// the given variables (a newly unpacked tarball). Pure: tests pass the exe path and the env.
-pub fn local_layout(exe: &Path, env: &dyn Fn(&str) -> Option<String>) -> anyhow::Result<Layout> {
-    match Layout::of_exe(exe) {
+/// `of_exe` counts only when that home really is a managed layout (its `update/state.json` exists and
+/// `current` is a symlink): a tarball unpacked to `~/releases/0.3.0/` has the path's shape, but `~` is no home.
+/// The variables are `OsString`s, so a non-UTF-8 home works as in `Layout::from_env`.
+pub fn local_layout(exe: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> anyhow::Result<Layout> {
+    let managed = Layout::of_exe(exe).filter(|l| {
+        l.state_json().exists() && std::fs::symlink_metadata(l.current_link()).is_ok_and(|m| m.file_type().is_symlink())
+    });
+    match managed {
         Some(l) => Ok(l),
         None => Layout::from_vars(env),
     }
@@ -88,13 +95,13 @@ fn prompt(q: &str) -> bool {
     })
 }
 
-/// Builds the real `LocalEnv` (`local_layout(current_exe, std::env::var)`, the `Source` of current_exe, the real
+/// Builds the real `LocalEnv` (`local_layout(current_exe, std::env::var_os)`, the `Source` of current_exe, the real
 /// preflight, RealDocker, RealSystemd, a tty prompt) and prints steps as `dat worker setup` does (`--json` lines,
 /// ending with `{"done": true, "ok": …}`, or text). Unlike `dat worker setup --json`, a failure exits non-zero.
 pub async fn setup_local_cli(root: &Path, json: bool, o: LocalOpts) -> anyhow::Result<bool> {
     let exe = std::env::current_exe().context("finding this binary")?;
     let exe = std::fs::canonicalize(&exe).with_context(|| format!("resolving {}", exe.display()))?;
-    let layout = local_layout(&exe, &|k| std::env::var(k).ok())?;
+    let layout = local_layout(&exe, &|k| std::env::var_os(k))?;
     // Decision 5: the tree this binary sits in (`<tree>/target/release/dat`).
     let asset_root = exe.ancestors().nth(3).context("this binary sits in no asset tree")?.to_path_buf();
     let release = match own_release_info(&asset_root) {
@@ -269,6 +276,7 @@ mod tests {
         }
         crate::update::state::write(&l, &crate::update::state::State {
             current: Some("0.3.0".into()), previous: Some("0.2.0".into()), ..Default::default() }).unwrap();
+        l.swap_current(&version::Release::parse("0.3.0").unwrap()).unwrap();
         let old = h.join("releases/0.2.0/dev-agent-team/target/release/dat");
         // Every home-selection variable cleared: the binary alone names its home.
         assert_eq!(local_layout(&old, &|_| None).unwrap(), Layout { home: h.clone() });
@@ -280,14 +288,32 @@ mod tests {
         std::fs::create_dir_all(unpacked.parent().unwrap()).unwrap();
         std::fs::write(&unpacked, "#!dat").unwrap();
         let env = |k: &str| match k {
-            "DAT_WORKER_HOME" => Some("/x/home".to_string()),
-            "HOME" => Some("/home/owner".to_string()),
+            "DAT_WORKER_HOME" => Some(std::ffi::OsString::from("/x/home")),
+            "HOME" => Some(std::ffi::OsString::from("/home/owner")),
             _ => None,
         };
         assert_eq!(local_layout(&unpacked, &env).unwrap(), Layout { home: "/x/home".into() });
-        let env = |k: &str| (k == "HOME").then(|| "/home/owner".to_string());
+        let env = |k: &str| (k == "HOME").then(|| std::ffi::OsString::from("/home/owner"));
         assert_eq!(local_layout(&unpacked, &env).unwrap(), Layout { home: "/home/owner/.local/share/dat-worker".into() });
         assert!(local_layout(&unpacked, &|_| None).is_err());
+    }
+
+    #[test]
+    fn a_tarball_unpacked_into_a_releases_dir_is_no_managed_home() {
+        // `~/releases/0.3.0/` has a layout's shape, but no state.json and no `current`: `~` is no home.
+        let d = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(d.path()).unwrap();
+        let exe = home.join("releases/0.3.0/dev-agent-team/target/release/dat");
+        crate::update::testing::tree(&home.join("releases/0.3.0/dev-agent-team"));
+        let env = |k: &str| (k == "DAT_WORKER_HOME").then(|| std::ffi::OsString::from("/x/home"));
+        assert_eq!(local_layout(&exe, &env).unwrap(), Layout { home: "/x/home".into() });
+        // state.json alone, or `current` alone, isn't enough either.
+        let l = Layout { home: home.clone() };
+        crate::update::state::write(&l, &crate::update::state::State::default()).unwrap();
+        assert_eq!(local_layout(&exe, &env).unwrap(), Layout { home: "/x/home".into() });
+        std::fs::remove_file(l.state_json()).unwrap();
+        l.swap_current(&version::Release::parse("0.3.0").unwrap()).unwrap();
+        assert_eq!(local_layout(&exe, &env).unwrap(), Layout { home: "/x/home".into() });
     }
 
     #[tokio::test]
