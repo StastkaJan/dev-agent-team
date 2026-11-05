@@ -437,6 +437,11 @@ mod tests {
         assert!(e.downcast_ref::<crate::worker::VersionMismatch>().is_some());
         assert!(e.to_string().starts_with("update dat on desk"), "{e}");
         assert!(check_hello_reply("desk", &Msg::Pong(1)).is_err());
+        // R2c: the daemon's reply names its release; a laptop that doesn't know the field ignores it.
+        for release in [json!("0.2.0"), json!(null)] {
+            let reply = Msg::Ok(json!({"version": VERSION, "worker": "desk-pc", "release": release}));
+            assert_eq!(check_hello_reply("desk", &reply).unwrap(), "desk-pc");
+        }
     }
 
     /// The daemon's `forbidden:` at the hello: the tombstone after a removal is a wait, any

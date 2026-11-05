@@ -486,10 +486,14 @@ pub(crate) fn gate(state_json: &Path, root: &Path, release: Option<&str>, live: 
             return None; // another state root's install (round-1 cd-M8)
         }
     }
+    // A dev build (`release` None) is gated by (a) and unknown steps only; (b) and (c) never match it, which is
+    // fine: only release tarballs populate a layout.
     if let Some(a) = &s.attempt {
         match a.step {
             Step::Applying => return Some(proto::updating_text(&a.to, live)),
             Step::RollingBack if release == Some(a.to.as_str()) => return Some(proto::updating_text(&a.to, live)),
+            // A newer release's step: it may be an apply this build can't tell apart, so fail closed (D23).
+            Step::Unknown => return Some(proto::updating_text(&a.to, live)),
             _ => {}
         }
     }
@@ -1212,7 +1216,8 @@ impl Daemon {
             return Msg::Started { id, status: format!("error: {}", proto::updating_text(to, self.live.lock().unwrap().len())), seq: 0 };
         }
         // The on-disk gate (decision 1), under the same drain guard: an apply in progress, a rollback away from
-        // this release, or a repair of it refuses every new op.
+        // this release, or a repair of it refuses every new op. The small blocking read under the drain mutex is
+        // deliberate: it keeps the check and the op's creation atomic against a drain or `cancel_principal`.
         if let Some(p) = &self.update_state {
             if let Some(text) = crate::worker::daemon::gate(p, &self.root, self.dat_release.as_deref(), self.live.lock().unwrap().len()) {
                 return Msg::Started { id, status: format!("error: {text}"), seq: 0 };
@@ -4209,6 +4214,19 @@ exit 0
         std::fs::write(&state, "{broken").unwrap();
         ssh.send(&start("d2", "git", json!({"wt": "/x", "op": "head"}))).await;
         assert!(matches!(ssh.recv().await, Some(Msg::Started { status, .. }) if status.starts_with("error: repair:") && status.contains("state.json")));
+    }
+
+    #[tokio::test]
+    async fn a_step_this_build_does_not_know_closes_the_gate() {
+        // Fail closed (D23): a newer release's step may be an apply this daemon can't tell apart.
+        let (tmp, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let state = home.path().join("state.json");
+        std::fs::write(&state, r#"{"current":"0.1.0","attempt":{"id":"1-0a0b0c0d","to":"0.3.0","from":"0.1.0","step":"verifying","mode":"needed","by":"owner","started_at":1}}"#).unwrap();
+        let _d = spawn_gated_with_release(tmp.path(), state, "0.1.0").await.unwrap();
+        let mut ssh = Client::hello(&socket_path(tmp.path())).await;
+        ssh.send(&start("u1", "git", json!({"wt": "/x", "op": "head"}))).await;
+        assert!(matches!(ssh.recv().await, Some(Msg::Started { status, .. }) if status == "error: updating: 0.3.0, waiting for 0 jobs"));
+        assert!(!tmp.path().join("data/worker/ops/u1").exists());
     }
 
     #[tokio::test]
