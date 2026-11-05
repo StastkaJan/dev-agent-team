@@ -849,8 +849,6 @@ impl App {
             self.images_ready(w, ctx, Some(&agent.image)).await?;
         }
         let mcp_tools = self.mcp_prepare(&agent, &job_id, &mut input).await?;
-        // This machine's copy of input.json and the transcript (the app reads them here).
-        runner::job_dir(&self.root, &job_id, &input)?;
         let (mut prompt, schema) = runner::load_prompt(&agent)?;
         if !stack_note.is_empty() { prompt = format!("{prompt}\n\n{stack_note}"); }
 
@@ -868,9 +866,12 @@ impl App {
                 _ => None,
             };
             // `recorded`: a crash came after this op's `job_finished` but before the run forgot
-            // the op; its events (and quota) are not written twice.
-            let (cred_id, state, op, recorded, out) = match settled.take() {
+            // the op; its events (and quota) are not written twice. `started`: this attempt's
+            // `job_started` row.
+            let (cred_id, state, op, recorded, started, out) = match settled.take() {
                 Some((r, out)) => {
+                    // This machine's copy of input.json and the transcript (the app reads them here).
+                    runner::job_dir(&self.root, &job_id, &input)?;
                     let state = self.db(|c| db::cred_state(c, &r.credential))?;
                     let recorded = self.db(|c| Ok(c.query_row(
                         "SELECT EXISTS(SELECT 1 FROM events WHERE job_id = ?1 AND kind = 'job_finished' AND json_extract(json, '$.op') = ?2)",
@@ -879,7 +880,7 @@ impl App {
                         self.db(|c| db::event(c, Some(key), Some(&job_id), "job_started",
                             &json!({"role": role, "credential": r.credential, "resumed": true})))?;
                     }
-                    (r.credential, state, Some(r.op), recorded, Ok(out))
+                    (r.credential, state, Some(r.op), recorded, None, Ok(out))
                 }
                 None => {
                     // Never a job in an old image: checked before the op is recorded (a
@@ -914,7 +915,12 @@ impl App {
                     let cred = self.creds.iter().find(|c| c.id == cred_id).unwrap();
                     let mut state = self.db(|c| db::cred_state(c, &cred_id))?;
                     state.last_used_at = Some(db::now());
-                    self.db(|c| db::event(c, Some(key), Some(&job_id), "job_started", &json!({"role": role, "credential": cred_id})))?;
+                    // Only now: an earlier step's error (a drain refusing the checkpoint) leaves no directory.
+                    runner::job_dir(&self.root, &job_id, &input)?;
+                    let started = self.db(|c| {
+                        db::event(c, Some(key), Some(&job_id), "job_started", &json!({"role": role, "credential": cred_id}))?;
+                        Ok(c.last_insert_rowid())
+                    })?;
 
                     let spec = JobSpec {
                         id: job_id.clone(), agent: agent.clone(), prompt: prompt.clone(), schema: schema.clone(),
@@ -936,7 +942,7 @@ impl App {
                     }
                     let out = exec.agent_job(spec, &op, &mut |_: &str, sig: &Signal| pool::apply(&mut state, sig, db::now()), self.box_sink(key)).await;
                     drop(reservation);
-                    (cred_id, state, remote.then_some(op), false, out)
+                    (cred_id, state, remote.then_some(op), false, Some(started), out)
                 }
             };
             let out = match out {
@@ -945,15 +951,30 @@ impl App {
                     let restarted = e.downcast_ref::<crate::worker::WorkerRestarted>().is_some();
                     // A verdict names its op; a lost worker's error doesn't (the op runs on).
                     let verdict = op.as_ref().filter(|_| crate::worker::settled_err(&e));
-                    // Close the job_started above, or the app shows a job that never ends.
-                    self.db(|c| {
-                        if restarted {
-                            db::save_cred_state(c, &state)?;
+                    // A start the worker refused (its drain, spec §6.5): no op was created, so no
+                    // job ran. Its `job_started` goes, and so does a job directory no other
+                    // attempt wrote to: a run that waits out a drain starts its stage again each
+                    // minute, and none of those is a failed job (the run's note says why it waits).
+                    let refused = op.is_some() && crate::worker::refused_op(&e) == op.as_deref();
+                    if let (true, Some(row)) = (refused, started) {
+                        let ran_before = self.db(|c| {
+                            c.execute("DELETE FROM events WHERE seq = ?1", [row])?;
+                            Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE job_id = ?1)", [&job_id], |r| r.get::<_, bool>(0))?)
+                        })?;
+                        if !ran_before {
+                            let _ = std::fs::remove_dir_all(self.root.join("data/jobs").join(&job_id));
                         }
-                        let error = if restarted { "worker restarted".to_string() } else { format!("{e:#}") };
-                        db::event(c, Some(key), Some(&job_id), "job_finished", &json!({
-                            "role": role, "credential": cred_id, "error": error, "cost_usd": 0.0, "op": verdict}))
-                    })?;
+                    } else {
+                        // Close the job_started above, or the app shows a job that never ends.
+                        self.db(|c| {
+                            if restarted {
+                                db::save_cred_state(c, &state)?;
+                            }
+                            let error = if restarted { "worker restarted".to_string() } else { format!("{e:#}") };
+                            db::event(c, Some(key), Some(&job_id), "job_finished", &json!({
+                                "role": role, "credential": cred_id, "error": error, "cost_usd": 0.0, "op": verdict}))
+                        })?;
+                    }
                     // Forget the op only on a verdict about it: a lost worker may still run it,
                     // and the next attempt follows it then. A start refused while the worker
                     // updates is forgotten too (spec §6.5): no op was created, so the fresh start
@@ -2091,6 +2112,14 @@ impl App {
                 self.db(|c| db::save_cred_state(c, &cred))?;
                 ctx.remote_op = Some(RemoteOp { outcome: Some(o), ..r.clone() });
                 self.save_ctx(key, ctx)?;
+            }
+            // The drain refused this op's (re)start: the daemon creates nothing then, and it
+            // dedupes a start of an op it has before it checks the drain, so the op never
+            // existed (its start was lost with the connection). Forgotten quietly: no job ran,
+            // so none was lost and no work goes; the run waits, and starts the stage afresh.
+            Err(e) if crate::worker::refused_op(&e) == Some(r.op.as_str()) => {
+                self.forget_op(key, ctx, exec, Some(&r.op))?;
+                return Err(e);
             }
             Err(e) if !crate::worker::settled_err(&e) => return Err(e),
             Err(e) => {
@@ -5285,6 +5314,73 @@ mod tests {
         }
         ok.expect("the drain lifted").unwrap();
         assert_eq!(agent_ops(), ops_before + 1, "the stage's fresh start ran exactly once");
+    }
+
+    /// Claude I1: each minute of a drain, a waiting run starts its stage again and is refused.
+    /// Nothing ran, so no cycle leaves a job behind: no `job_started` (so no failed
+    /// `job_finished` closing it), no job directory, no credential marked used.
+    #[tokio::test]
+    async fn refused_starts_during_a_drain_leave_no_jobs() {
+        use crate::worker::proto::Msg;
+        let w = WorkerRun::new().await;
+        let app = w.app_giving_up_after(300);
+        let mut ctx = w.started(&app).await;
+        let conn = crate::worker::daemon::connector_socket_path(w.worker.path());
+        let mut admin = crate::worker::testing::Client::admin(&conn, json!({"drain": {"to": "0.1.0-alpha.7"}})).await;
+        assert_eq!(admin.recv().await, Some(Msg::Ok(json!({"drain": "held"}))));
+        assert_eq!(admin.recv().await, Some(Msg::Drained(true)));
+        let jobs_dir = w.laptop.path().join("data/jobs");
+        let dirs = || std::fs::read_dir(&jobs_dir).map(|d| d.count()).unwrap_or(0);
+        let before = dirs();
+        // `lead` writes: its checkpoint (a git op) is refused before the job; `code_reviewer`
+        // doesn't: the agent op's own start is refused.
+        for role in ["lead", "code_reviewer", "code_reviewer", "code_reviewer"] {
+            let e = app.agent("W-1", &mut ctx, role, json!({"script_lines": 1})).await.unwrap_err();
+            assert!(crate::worker::refused_op(&e).is_some(), "{e:#}");
+        }
+        let count = |kind: &str| app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM events WHERE kind = ?1", [kind], |r| r.get::<_, i64>(0))?)).unwrap();
+        assert_eq!((count("job_started"), count("job_finished")), (0, 0), "no job ran, so none is shown, failed or not");
+        assert_eq!(dirs(), before, "no job directory per refusal");
+        let used: Option<i64> = app.db(|c| Ok(db::cred_state(c, "c1")?.last_used_at)).unwrap();
+        assert_eq!(used, None, "the credential wasn't used");
+        drop(admin);
+    }
+
+    /// Claude F2: an op saved before its start reached the worker (the connection was lost
+    /// meanwhile) is followed by `settle_op`, whose `start` a drain refuses: the worker never
+    /// created the op, so the run forgets it quietly (no `job_lost`, no discarded work) and
+    /// waits; after the update the stage starts afresh.
+    #[tokio::test]
+    async fn a_drain_refusing_a_pending_ops_resume_forgets_the_op() {
+        use crate::worker::proto::Msg;
+        let w = WorkerRun::new().await;
+        let app = w.app_giving_up_after(300);
+        let mut ctx = w.started(&app).await;
+        ctx.remote_op = Some(RemoteOp { op: "op-never-started".into(), job: "W-1-lead-gone".into(), role: "lead".into(), credential: "c1".into(),
+            outcome: None, input: None, readonly_base: None, worker: Some("w".into()) });
+        app.save_ctx("W-1", &ctx).unwrap();
+        let conn = crate::worker::daemon::connector_socket_path(w.worker.path());
+        let mut admin = crate::worker::testing::Client::admin(&conn, json!({"drain": {"to": "0.1.0-alpha.7"}})).await;
+        assert_eq!(admin.recv().await, Some(Msg::Ok(json!({"drain": "held"}))));
+        assert_eq!(admin.recv().await, Some(Msg::Drained(true)));
+        let e = app.agent("W-1", &mut ctx, "lead", json!({"script_lines": 1})).await.unwrap_err();
+        assert!(crate::host::wait_cause(&e).is_some(), "a wait: {e:#}");
+        assert!(ctx.remote_op.is_none() && app.load("W-1").unwrap().2.remote_op.is_none(), "the op was never created: forgotten");
+        let count = |kind: &str| app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM events WHERE kind = ?1", [kind], |r| r.get::<_, i64>(0))?)).unwrap();
+        assert_eq!(count("job_lost"), 0);
+        drop(admin);
+        let mut ok = None;
+        for _ in 0..50 {
+            match app.agent("W-1", &mut ctx, "lead", json!({"script_lines": 1})).await {
+                Err(e) if crate::worker::refused_op(&e).is_some() => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                r => {
+                    ok = Some(r);
+                    break;
+                }
+            }
+        }
+        ok.expect("the drain lifted").unwrap();
+        assert_eq!(count("job_lost"), 0, "no job was lost: none had started");
     }
 
     #[tokio::test]
