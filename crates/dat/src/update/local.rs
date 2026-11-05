@@ -52,7 +52,9 @@ pub struct LocalEnv<'a> {
     pub daemon_answer: &'a (dyn Fn(&Path) -> BoxFut<'_, DaemonSeen> + Send + Sync),
     pub docker: &'a dyn Docker,
     pub systemd: &'a dyn Systemd,
-    /// Decision 14's SIGTERM to a drained daemon outside systemd (`signal_daemon` in `main`): tests record it.
+    /// Decision 14, before anything stops: is `pid` the daemon of the root (`check_daemon` in `main`)?
+    pub daemon_check: &'a (dyn Fn(u32, &Path) -> anyhow::Result<()> + Send + Sync),
+    /// Decision 14's SIGTERM to that drained daemon outside systemd (`signal_daemon` in `main`): tests record it.
     pub signal: &'a (dyn Fn(u32, &Path) -> anyhow::Result<()> + Send + Sync),
     /// The y/N prompts (decision 11): `None` without a terminal.
     pub ask: Option<&'a mut (dyn FnMut(&str) -> bool + Send)>,
@@ -129,19 +131,40 @@ fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// Whether a `/proc/<pid>/cmdline` is a `dat … --root <root> … daemon` (as `setup::stop_daemon_script` checks).
-fn names_root(cmdline: &[u8], root: &Path) -> bool {
+/// Whether a `/proc/<pid>/cmdline` is a `dat … --root <dir> … daemon` whose `<dir>` (`--root <dir>` or `--root=<dir>`,
+/// relative to the process's `cwd`) is `root` once both are canonical: the daemon may have been started with a path
+/// through a symlink (`/home` → `/var/home`).
+fn names_root(cmdline: &[u8], root: &Path, cwd: &Path) -> bool {
+    use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
-    let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
-    args.contains(&root.as_os_str().as_bytes()) && args.contains(&&b"daemon"[..])
+    let args: Vec<&OsStr> = cmdline.split(|b| *b == 0).filter(|a| !a.is_empty()).map(OsStr::from_bytes).collect();
+    let mut named = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if *a == "--root" {
+            named = it.next().copied();
+        } else if let Some(v) = a.as_bytes().strip_prefix(b"--root=") {
+            named = Some(OsStr::from_bytes(v));
+        }
+    }
+    let Some(named) = named else { return false };
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    canon(&cwd.join(named)) == canon(root) && args.contains(&OsStr::new("daemon"))
 }
 
-/// Decision 14: SIGTERM to the drained daemon `pid`, only when its cmdline names `root`.
-pub fn signal_daemon(pid: u32, root: &Path) -> anyhow::Result<()> {
+/// Decision 14's check: `pid` is the dat worker daemon of `root` (its cmdline names it).
+pub fn check_daemon(pid: u32, root: &Path) -> anyhow::Result<()> {
     let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).with_context(|| format!("reading /proc/{pid}/cmdline"))?;
-    if !names_root(&cmdline, root) {
+    let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap_or_else(|_| PathBuf::from("/"));
+    if !names_root(&cmdline, root, &cwd) {
         bail!("process {pid} isn't the dat worker daemon of {}; stop that daemon by hand and run this again", root.display());
     }
+    Ok(())
+}
+
+/// Decision 14: SIGTERM to the drained daemon `pid`, only when its cmdline (still) names `root`.
+pub fn signal_daemon(pid: u32, root: &Path) -> anyhow::Result<()> {
+    check_daemon(pid, root)?;
     let p = i32::try_from(pid).ok().and_then(rustix::process::Pid::from_raw).context("not a process id")?;
     rustix::process::kill_process(p, rustix::process::Signal::TERM).with_context(|| format!("signalling process {pid}"))
 }
@@ -149,7 +172,7 @@ pub fn signal_daemon(pid: u32, root: &Path) -> anyhow::Result<()> {
 /// Spec §9.3: `Ok(true)` installed (or, with `--images check`, nothing to do); `Ok(false)` a refusal or
 /// failure that changed nothing live (or, after step 4, says what it left); every step reported through `emit`.
 pub async fn setup_local(env: LocalEnv<'_>, o: &LocalOpts) -> anyhow::Result<bool> {
-    let LocalEnv { root, layout, source, preflight, daemon_answer, docker, systemd, signal, ask, emit } = env;
+    let LocalEnv { root, layout, source, preflight, daemon_answer, docker, systemd, daemon_check, signal, ask, emit } = env;
     let mut s = Steps { emit };
     let root = match std::fs::canonicalize(root) {
         Ok(r) => r,
@@ -159,7 +182,7 @@ pub async fn setup_local(env: LocalEnv<'_>, o: &LocalOpts) -> anyhow::Result<boo
         }
     };
     let worker = crate::worker::connector::cli::code_name(&crate::worker::hostname());
-    let mut r = Run { s, root, layout, source, docker, systemd, signal, ask, o: o.clone(), worker };
+    let mut r = Run { s, root, layout, source, docker, systemd, daemon_check, signal, ask, o: o.clone(), worker, stopped: false };
     Ok(r.go(preflight, daemon_answer).await.unwrap_or(false))
 }
 
@@ -171,11 +194,22 @@ struct Run<'a> {
     source: Source,
     docker: &'a dyn Docker,
     systemd: &'a dyn Systemd,
+    daemon_check: &'a (dyn Fn(u32, &Path) -> anyhow::Result<()> + Send + Sync),
     signal: &'a (dyn Fn(u32, &Path) -> anyhow::Result<()> + Send + Sync),
     ask: Option<&'a mut (dyn FnMut(&str) -> bool + Send)>,
     o: LocalOpts,
     /// The name laptops see (decision 17).
     worker: String,
+    /// Something of this worker was stopped (a unit, or the daemon by pid): failures from here on say so (decision 15).
+    stopped: bool,
+}
+
+/// Step 2's answer that step 4 acts on.
+enum Running {
+    /// No daemon: its daemon.lock, held.
+    None(std::fs::File),
+    /// A daemon with `admin`.
+    Drainable,
 }
 
 /// Step 1's holdings: both update locks and the state they guard.
@@ -415,18 +449,18 @@ impl Run<'_> {
     }
 
     /// Step 2 (decision 12).
-    async fn which(&mut self) -> Go<Seen> {
+    async fn which(&mut self) -> Go<Running> {
         let seen = which_daemon(&self.root, &self.worker).await;
         match self.s.check("daemon", seen)? {
             Seen::Old(text) => Err(self.s.fail("daemon", &text)),
             Seen::Silent => Err(self.s.fail("daemon", "the daemon didn't answer; run this again")),
             Seen::None(lock) => {
                 self.s.ok("daemon", "none runs");
-                Ok(Seen::None(lock))
+                Ok(Running::None(lock))
             }
             Seen::Drainable => {
                 self.s.ok("daemon", "running, with self-update");
-                Ok(Seen::Drainable)
+                Ok(Running::Drainable)
             }
         }
     }
@@ -499,10 +533,10 @@ impl Run<'_> {
     }
 
     /// Step 4: no daemon (its lock is kept), or an idle drain, both units stopped and daemon.lock taken.
-    async fn quiesce(&mut self, seen: Seen) -> Go<std::fs::File> {
+    async fn quiesce(&mut self, seen: Running) -> Go<std::fs::File> {
         let drain = match seen {
-            Seen::None(lock) => return Ok(lock),
-            Seen::Drainable => {
+            Running::None(lock) => return Ok(lock),
+            Running::Drainable => {
                 let to = self.source.release.as_ref().map_or_else(|| "a local install".to_string(), |(v, _)| v.as_str());
                 let quiet = drain_if_idle(&self.root, &to).await;
                 match self.s.check("quiesce", quiet)? {
@@ -513,18 +547,20 @@ impl Run<'_> {
                     Quiet::Granted(drain) => drain,
                 }
             }
-            Seen::Old(_) | Seen::Silent => unreachable!("step 2 refused it"),
         };
         let stopped = if self.systemd.is_active(DAEMON_UNIT) {
-            self.systemd.systemctl(&["stop", CONNECTOR_UNIT, DAEMON_UNIT]).map(|()| format!("stopped {CONNECTOR_UNIT} and {DAEMON_UNIT}"))
+            let r = self.systemd.systemctl(&["stop", CONNECTOR_UNIT, DAEMON_UNIT]);
+            // A failed stop may still have stopped one of them.
+            self.stopped = r.is_ok() || !self.systemd.is_active(CONNECTOR_UNIT) || !self.systemd.is_active(DAEMON_UNIT);
+            r.map(|()| format!("stopped {CONNECTOR_UNIT} and {DAEMON_UNIT}"))
         } else {
             self.stop_by_pid()
         };
-        let stopped = stopped.map_err(|e| self.s.fail("quiesce", &format!("{e:#}; {STOPPED}")))?;
+        let stopped = self.after_stop("quiesce", stopped)?;
         let root = self.root.clone();
         let lock = tokio::task::spawn_blocking(move || take_daemon_lock(&root, DAEMON_STOP_WAIT)).await
             .unwrap_or_else(|e| Err(anyhow!("taking daemon.lock: {e}")));
-        let lock = lock.map_err(|e| self.s.fail("quiesce", &format!("{e:#}; {STOPPED}")))?;
+        let lock = self.after_stop("quiesce", lock)?;
         // The drain ends with its daemon; the session closes here.
         drop(drain);
         self.s.ok("quiesce", &format!("drained; {stopped}"));
@@ -532,27 +568,40 @@ impl Run<'_> {
     }
 
     /// Decision 14: a daemon outside systemd (an SSH `dat worker rpc` started it), drained and idle.
+    /// Its pid is checked before anything stops, so a refusal leaves the connector running.
     fn stop_by_pid(&mut self) -> anyhow::Result<String> {
-        if self.systemd.is_active(CONNECTOR_UNIT) {
-            self.systemd.systemctl(&["stop", CONNECTOR_UNIT])?;
-        }
         let file = self.root.join("data/worker/daemon.pid");
         let pid = std::fs::read_to_string(&file).ok().and_then(|p| p.trim().parse::<u32>().ok())
             .with_context(|| format!("the daemon runs outside systemd and {} names no process: stop it by hand", file.display()))?;
+        (self.daemon_check)(pid, &self.root)?;
+        if self.systemd.is_active(CONNECTOR_UNIT) {
+            let r = self.systemd.systemctl(&["stop", CONNECTOR_UNIT]);
+            self.stopped = r.is_ok() || !self.systemd.is_active(CONNECTOR_UNIT);
+            r?;
+        }
         (self.signal)(pid, &self.root)?;
+        self.stopped = true;
         Ok(format!("stopped the daemon outside systemd (pid {pid})"))
+    }
+
+    /// `r`, failed with decision 15's text once something was stopped.
+    fn after_stop<T>(&mut self, step: &str, r: anyhow::Result<T>) -> Go<T> {
+        r.map_err(|e| {
+            let tail = if self.stopped { format!("; {STOPPED}") } else { String::new() };
+            self.s.fail(step, &format!("{e:#}{tail}"))
+        })
     }
 
     /// Step 5: tags, state, link, retention, units; then the locks go and both units restart.
     async fn install(&mut self, held: Held, daemon_lock: std::fs::File, staged: &Staged<'_>, built: Built,
         daemon_answer: &Answer<'_>) -> Go<bool> {
         let r = self.install_files(&held, staged, &built);
-        self.s.check("install", r.map_err(|e| e.context(STOPPED)))?;
+        self.after_stop("install", r)?;
         drop(daemon_lock);
         drop(held);
         for args in [&["daemon-reload"][..], &["enable", DAEMON_UNIT, CONNECTOR_UNIT], &["restart", DAEMON_UNIT, CONNECTOR_UNIT]] {
             let r = self.systemd.systemctl(args);
-            self.s.check("restart", r.map_err(|e| e.context(STOPPED)))?;
+            self.after_stop("restart", r)?;
         }
         let want = self.source.release.as_ref().map(|(v, _)| v.as_str());
         let answered = self.wait_for(daemon_answer, want.as_deref()).await;
@@ -705,6 +754,8 @@ mod tests {
         /// What the restarted daemon answers; `None`: the release state.json names, at once.
         answer: Mutex<Option<DaemonSeen>>,
         signals: Mutex<Vec<u32>>,
+        /// The daemon pid's cmdline names another root.
+        foreign: AtomicBool,
         daemon: Daemon,
     }
 
@@ -726,6 +777,7 @@ mod tests {
         Fx {
             _dirs: dirs, root, layout, tree: src.clone(), src, release, docker, systemd,
             log: Mutex::new(vec![]), asked: Mutex::new(vec![]), answer: Mutex::new(None), signals: Mutex::new(vec![]),
+            foreign: AtomicBool::new(false),
             daemon: Arc::new(Mutex::new(None)),
         }
     }
@@ -769,6 +821,12 @@ mod tests {
                 });
                 Box::pin(async move { Ok(seen) })
             });
+            let check = |pid: u32, root: &Path| {
+                if self.foreign.load(Ordering::SeqCst) {
+                    anyhow::bail!("process {pid} isn't the dat worker daemon of {}", root.display());
+                }
+                Ok(())
+            };
             let signal = |pid: u32, _root: &Path| {
                 self.signals.lock().unwrap().push(pid);
                 end(&self.daemon);
@@ -778,7 +836,8 @@ mod tests {
             let ask = ask.map(|a| &mut *a as &mut (dyn FnMut(&str) -> bool + Send));
             let env = LocalEnv {
                 root: &self.root, layout: &self.layout, source: Source { asset_root: self.src.clone(), release: self.release.clone() },
-                preflight: &pass, daemon_answer: &answer, docker, systemd: &self.systemd, signal: &signal, ask, emit: &mut emit,
+                preflight: &pass, daemon_answer: &answer, docker, systemd: &self.systemd, daemon_check: &check, signal: &signal, ask,
+                emit: &mut emit,
             };
             setup_local(env, o).await.unwrap()
         }
@@ -1012,13 +1071,57 @@ mod tests {
         let mut fx = fixture(Some("0.2.0"));
         fx.installed(&["0.2.0"], "0.2.0", None);
         fx.systemd.active.lock().unwrap().clear();
+        fx.systemd.active.lock().unwrap().insert(CONNECTOR_UNIT.into());
         fx.up().await;
-        std::fs::write(fx.root.join("data/worker/daemon.pid"), std::process::id().to_string()).unwrap();
+        std::fs::write(fx.root.join("data/worker/daemon.pid"), "4242").unwrap();
         fx.source(Some("0.3.0"));
+        // A pid whose cmdline names another root: refused before anything stops.
+        fx.foreign.store(true, Ordering::SeqCst);
+        assert!(!fx.run(&opts(), None).await);
+        assert!(fx.text().contains("process 4242 isn't the dat worker daemon"), "{}", fx.text());
+        assert!(!fx.text().contains("the worker is stopped"), "{}", fx.text());
+        assert!(fx.systemctl().is_empty() && fx.signals.lock().unwrap().is_empty(), "{:?}", fx.systemctl());
+        assert!(fx.systemd.is_active(CONNECTOR_UNIT));
+        assert_eq!(fx.layout.current(), Some(v("0.2.0")));
+        // Its own daemon: the connector alone goes by systemctl, the daemon by its pid.
+        fx.foreign.store(false, Ordering::SeqCst);
         assert!(fx.run(&opts(), None).await, "{}", fx.text());
-        assert_eq!(*fx.signals.lock().unwrap(), [std::process::id()]);
-        assert!(!fx.systemctl().iter().any(|c| c.starts_with("systemctl stop")), "{:?}", fx.systemctl());
+        assert_eq!(*fx.signals.lock().unwrap(), [4242]);
+        let stops: Vec<String> = fx.systemctl().into_iter().filter(|c| c.starts_with("systemctl stop")).collect();
+        assert_eq!(stops, [format!("systemctl stop {CONNECTOR_UNIT}")]);
         assert_eq!(fx.layout.current(), Some(v("0.3.0")));
+    }
+
+    /// Delegates to a `FakeDocker` whose `tag` fails: step 5's `promote` fails.
+    struct FailTag<'a>(&'a FakeDocker);
+
+    impl Docker for FailTag<'_> {
+        fn build<'a>(&'a self, root: &'a Path, image: &'a str, tag: &'a str, digest: &'a str, tar: &'a [u8],
+            emit: &'a (dyn Fn(&str) + Send + Sync)) -> BoxFut<'a, ()> {
+            self.0.build(root, image, tag, digest, tar, emit)
+        }
+        fn tag(&self, src: &str, dst: &str) -> anyhow::Result<()> { anyhow::bail!("docker tag {src} {dst}: disk full") }
+        fn untag(&self, tag: &str) -> anyhow::Result<()> { self.0.untag(tag) }
+        fn label(&self, tag: &str) -> anyhow::Result<Option<String>> { self.0.label(tag) }
+        fn id(&self, tag: &str) -> anyhow::Result<Option<String>> { self.0.id(tag) }
+        fn tags(&self, image: &str, prefix: &str) -> anyhow::Result<Vec<String>> { self.0.tags(image, prefix) }
+    }
+
+    #[tokio::test]
+    async fn a_failure_after_the_units_stopped_says_the_worker_is_stopped() {
+        let mut fx = fixture(Some("0.2.0"));
+        fx.installed(&["0.2.0"], "0.2.0", None);
+        fx.up().await;
+        fx.source(Some("0.3.0"));
+        assert!(!fx.run_with(&opts(), None, &FailTag(&fx.docker)).await);
+        assert!(fx.systemctl().contains(&format!("systemctl stop {CONNECTOR_UNIT} {DAEMON_UNIT}")), "{:?}", fx.systemctl());
+        assert!(fx.text().contains("disk full; the worker is stopped: run this again, or \
+            `systemctl --user start dat-worker dat-worker-connector`"), "{}", fx.text());
+        assert!(fx.staging_tags().is_empty(), "{:?}", fx.staging_tags());
+        // Nothing ran, so nothing was stopped: the same failure doesn't claim it.
+        let fx = fixture(Some("0.2.0"));
+        assert!(!fx.run_with(&opts(), None, &FailTag(&fx.docker)).await);
+        assert!(fx.text().contains("disk full") && !fx.text().contains("the worker is stopped"), "{}", fx.text());
     }
 
     #[tokio::test]
@@ -1115,7 +1218,7 @@ mod tests {
         let mut emit = |line: Value| fx.log.lock().unwrap().push(line);
         let env = LocalEnv {
             root: &fx.root, layout: &fx.layout, source: Source { asset_root: fx.src.clone(), release: fx.release.clone() },
-            preflight: &no_docker, daemon_answer: &answer, docker: &*fx.docker, systemd: &fx.systemd, signal: &|_, _| Ok(()), ask: None,
+            preflight: &no_docker, daemon_answer: &answer, docker: &*fx.docker, systemd: &fx.systemd, daemon_check: &|_, _| Ok(()), signal: &|_, _| Ok(()), ask: None,
             emit: &mut emit,
         };
         assert!(!setup_local(env, &opts()).await.unwrap());
@@ -1380,14 +1483,21 @@ mod tests {
     }
 
     #[test]
-    fn the_real_signal_refuses_a_process_that_isnt_this_roots_daemon() {
+    fn a_daemon_cmdline_names_the_root_through_a_symlink_or_relative_to_its_cwd() {
         let tmp = tempfile::tempdir().unwrap();
-        // This test process's cmdline names no root: refused before any signal.
-        let e = signal_daemon(std::process::id(), tmp.path()).unwrap_err();
-        assert!(format!("{e:#}").contains("isn't the dat worker daemon"), "{e:#}");
+        let real = std::fs::canonicalize(tmp.path()).unwrap().join("worker");
+        std::fs::create_dir(&real).unwrap();
+        let link = tmp.path().join("via");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
         let line = |args: &[&str]| args.iter().flat_map(|a| a.bytes().chain([0])).collect::<Vec<u8>>();
-        assert!(names_root(&line(&["/h/dat", "--root", "/w", "worker", "daemon"]), Path::new("/w")));
-        assert!(!names_root(&line(&["/h/dat", "--root", "/w/x", "worker", "daemon"]), Path::new("/w")));
-        assert!(!names_root(&line(&["/h/dat", "--root", "/w", "worker", "connector", "serve"]), Path::new("/w")));
+        let (l, r) = (link.to_str().unwrap(), real.to_str().unwrap());
+        let cwd = Path::new("/");
+        assert!(names_root(&line(&["/h/dat", "--root", r, "worker", "daemon"]), &real, cwd));
+        assert!(names_root(&line(&["/h/dat", "--root", l, "worker", "daemon"]), &real, cwd), "a non-canonical --root");
+        assert!(names_root(&line(&["/h/dat", &format!("--root={l}"), "worker", "daemon"]), &real, cwd));
+        assert!(names_root(&line(&["dat", "--root", "via", "worker", "daemon"]), &real, tmp.path()), "relative to its cwd");
+        assert!(!names_root(&line(&["/h/dat", "--root", tmp.path().to_str().unwrap(), "worker", "daemon"]), &real, cwd));
+        assert!(!names_root(&line(&["/h/dat", "--root", r, "worker", "connector", "serve"]), &real, cwd));
+        assert!(!names_root(&line(&["/h/dat", r, "worker", "daemon"]), &real, cwd), "no --root");
     }
 }

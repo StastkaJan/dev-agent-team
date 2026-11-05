@@ -145,7 +145,8 @@ pub enum Quiet {
 
 #[allow(dead_code)] // used by Task 6
 pub async fn drain_if_idle(root: &Path, to: &str) -> anyhow::Result<Quiet> {
-    let Some(mut drain) = Drain::open(root, to, true).await? else { bail!("the daemon stopped meanwhile; run this again") };
+    // Retrying: a re-run right after a refusal may find the last session's drain not yet lifted.
+    let Some(mut drain) = Drain::open_retrying(root, to, true).await? else { bail!("the daemon stopped meanwhile; run this again") };
     let gone = || anyhow::anyhow!("the daemon closed the drain session; run this again");
     let first = tokio::time::timeout(Duration::from_secs(10), drain.next()).await.map_err(|_| anyhow::anyhow!("the daemon sent no running count within 10 s"))?;
     match first.ok_or_else(gone)? {
