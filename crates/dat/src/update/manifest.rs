@@ -12,9 +12,7 @@ use crate::update::version::Release;
 
 /// The only target that self-updates (decision 12).
 pub const TARGET: &str = "linux-x86_64";
-#[allow(dead_code)] // used by Task 4
 pub const MANIFEST: &str = "dat-release.json";
-#[allow(dead_code)] // used by Task 4
 pub const SIGNATURE: &str = "dat-release.json.minisig";
 /// Size caps (decision 9).
 pub const MANIFEST_MAX: u64 = 64 << 10;
@@ -109,7 +107,6 @@ impl From<&Manifest> for ReleaseInfo {
 }
 
 /// Why a verified manifest was refused.
-#[allow(dead_code)] // fields read by Task 4 and R2c
 #[derive(Debug)]
 pub enum Refused {
     Signature(String),

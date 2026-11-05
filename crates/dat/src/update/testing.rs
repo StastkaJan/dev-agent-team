@@ -1,11 +1,17 @@
 //! Test helpers for the update module: throwaway minisign keys generated at run time (decision 7).
 
-use std::io::Cursor;
+use std::collections::HashMap;
+use std::io::{Cursor, Write};
+use std::path::Path;
+use std::sync::Mutex;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use sha2::Digest;
 
-use crate::update::manifest::{Asset, Manifest, TARGET};
+use crate::executor::BoxFut;
+use crate::update::fetch::{release_url, Fetch, FetchError};
+use crate::update::manifest::{Asset, Manifest, MANIFEST, SIGNATURE, TARGET};
+use crate::update::version::Release;
 
 /// A throwaway minisign key pair (dev-dependency `minisign`).
 pub struct TestKey {
@@ -65,4 +71,78 @@ pub fn manifest_for(version: &str, tarball: &[u8]) -> Manifest {
             sha256: sha2::Sha256::digest(tarball).iter().map(|b| format!("{b:02x}")).collect(),
         }],
     }
+}
+
+/// url → body, or the error to return. (The brief's `Result<_, String>` can't tell `fail` from
+/// `reject`, so the error is kept as the `FetchError` itself.)
+pub struct FakeFetch {
+    pub files: Mutex<HashMap<String, Result<Vec<u8>, FetchError>>>,
+    pub asked: Mutex<Vec<String>>,
+}
+
+impl FakeFetch {
+    pub fn new() -> FakeFetch {
+        FakeFetch { files: Mutex::new(HashMap::new()), asked: Mutex::new(Vec::new()) }
+    }
+
+    pub fn put(&self, url: &str, body: Vec<u8>) {
+        self.files.lock().unwrap().insert(url.into(), Ok(body));
+    }
+
+    pub fn fail(&self, url: &str, why: &str) {
+        self.files.lock().unwrap().insert(url.into(), Err(FetchError::Transient(why.into())));
+    }
+
+    #[allow(dead_code)] // used by R2c
+    pub fn reject(&self, url: &str, why: &str) {
+        self.files.lock().unwrap().insert(url.into(), Err(FetchError::Rejected(why.into())));
+    }
+}
+
+/// Writes the body to `to`; a body over `max` is `Rejected("over max")`, as `Http` does; an
+/// unknown url is `Transient`, as a 404 is.
+impl Fetch for FakeFetch {
+    fn get<'a>(&'a self, url: &'a str, max: u64, to: &'a Path) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            self.asked.lock().unwrap().push(url.into());
+            let body = match self.files.lock().unwrap().get(url) {
+                Some(Ok(body)) => body.clone(),
+                Some(Err(FetchError::Transient(why))) => return Err(FetchError::Transient(why.clone()).into()),
+                Some(Err(FetchError::Rejected(why))) => return Err(FetchError::Rejected(why.clone()).into()),
+                None => return Err(FetchError::Transient(format!("HTTP 404 for {url}")).into()),
+            };
+            if body.len() as u64 > max {
+                return Err(FetchError::Rejected("over max".into()).into());
+            }
+            std::fs::write(to, body).map_err(|e| FetchError::Transient(format!("write {}: {e}", to.display())))?;
+            Ok(())
+        })
+    }
+}
+
+/// A `.tar.gz` of `files` (path under dev-agent-team/, mode, bytes).
+pub fn tarball(files: &[(&str, u32, &[u8])]) -> Vec<u8> {
+    let mut b = tar::Builder::new(Vec::new());
+    for (path, mode, data) in files {
+        let mut h = tar::Header::new_gnu();
+        h.set_path(path).unwrap();
+        h.set_mode(*mode);
+        h.set_size(data.len() as u64);
+        h.set_cksum();
+        b.append(&h, *data).unwrap();
+    }
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gz.write_all(&b.into_inner().unwrap()).unwrap();
+    gz.finish().unwrap()
+}
+
+/// Publishes `version` (manifest, signature, tarball) on `fetch` under `source`, signed by `key`.
+pub fn publish(fetch: &FakeFetch, source: &str, key: &TestKey, version: &str, tgz: &[u8]) -> Manifest {
+    let m = manifest_for(version, tgz);
+    let json = serde_json::to_vec_pretty(&m).unwrap();
+    let v = Release::parse(version).unwrap();
+    fetch.put(&release_url(source, &v, SIGNATURE), key.sign(&json).into_bytes());
+    fetch.put(&release_url(source, &v, MANIFEST), json);
+    fetch.put(&release_url(source, &v, &m.assets[0].name), tgz.to_vec());
+    m
 }

@@ -4,5 +4,7 @@ pub mod version;
 pub mod keys;
 pub mod manifest;
 pub mod cli;
+pub mod fetch;
+pub mod unpack;
 #[cfg(test)]
 pub mod testing;

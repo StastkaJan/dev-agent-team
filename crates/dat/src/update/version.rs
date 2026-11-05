@@ -30,7 +30,6 @@ impl Release {
     }
 
     /// The git tag: `v<version>`.
-    #[allow(dead_code)] // used by Task 4
     pub fn tag(&self) -> String {
         format!("v{}", self.0)
     }
