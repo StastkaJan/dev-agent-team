@@ -26,8 +26,13 @@ pub enum CtlMsg {
     PairConfirm { attempt: u64, yes: bool },
     /// connector → CLI: `attempt` ended unanswered (its laptop left, or the code expired).
     PairWithdrawn { attempt: u64 },
-    /// connector → CLI: committed
-    Paired { controller: String },
+    /// connector → CLI: committed; `note` says what the owner should know (a key revoked
+    /// a moment ago).
+    Paired {
+        controller: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
     /// CLI → connector: controllers.json changed; answered `Done(true)` once the removed
     /// keys' connections are closed and cut off from the daemon; `Error` when the file
     /// didn't read (then nobody is admitted, and every connection was cut off).
@@ -144,7 +149,7 @@ pub(super) enum ToCli {
     /// Ask the owner; `answer` gets the y/N (dropped: no answer, a no).
     Pending { controller: String, fingerprint: String, answer: oneshot::Sender<bool> },
     /// The commit is done: say so, and the session ends.
-    Paired { controller: String },
+    Paired { controller: String, note: Option<String> },
 }
 
 /// The open `pair_wait` session, as the connector holds it.
@@ -297,10 +302,10 @@ async fn pair_wait(ctx: &Arc<Ctx>, r: BufReader<OwnedReadHalf>, mut w: OwnedWrit
                         break;
                     }
                 }
-                Some(ToCli::Paired { controller }) => {
+                Some(ToCli::Paired { controller, note }) => {
                     // Free before the CLI hears it, so its next `dat worker pair` finds no waiter.
                     clear(ctx, id);
-                    let _ = write_msg(&mut w, &CtlMsg::Paired { controller }).await;
+                    let _ = write_msg(&mut w, &CtlMsg::Paired { controller, note }).await;
                     break;
                 }
                 None => break,

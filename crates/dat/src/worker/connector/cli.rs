@@ -513,8 +513,12 @@ pub async fn pair_with(root: &Path, o: PairOpts, until: i64, mut answers: Answer
                         say(&o, j, "\nthat laptop left before your answer; waiting for another attempt\n");
                     }
                 }
-                Some(ctl::CtlMsg::Paired { controller }) => {
-                    say(&o, serde_json::json!({"paired": {"controller": controller}}), &format!("paired {controller}\n"));
+                Some(ctl::CtlMsg::Paired { controller, note }) => {
+                    let text = match &note {
+                        Some(n) => format!("paired {controller}\n{n}\n"),
+                        None => format!("paired {controller}\n"),
+                    };
+                    say(&o, serde_json::json!({"paired": {"controller": controller, "note": note}}), &text);
                     return Ok(());
                 }
                 Some(_) => {}

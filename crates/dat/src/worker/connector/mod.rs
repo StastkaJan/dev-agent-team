@@ -4,7 +4,7 @@ pub mod cli;
 pub mod ctl;
 pub mod files;
 
-use crate::worker::daemon::{connector_socket_path, HELLO_TIMEOUT};
+use crate::worker::daemon::{connector_socket_path, HELLO_TIMEOUT, REVOKED_FOR};
 use crate::worker::hostname;
 use crate::worker::link::{self, Ctl, Ended, Hello, Refuse, Welcome, JSON_CAP};
 use crate::worker::proto::{self, Msg};
@@ -199,6 +199,9 @@ pub(crate) struct Ctx {
     /// Per admitted key, its live connections' daemon sockets (a second handle on each), so a
     /// revocation can cut them off from the daemon (`sever`).
     live: Mutex<HashMap<Vec<u8>, HashMap<u64, std::os::unix::net::UnixStream>>>,
+    /// Keys a reload saw leave controllers.json, and when: within the daemon's tombstone window
+    /// a key paired again is still refused by the daemon for a while, and the owner is told.
+    left: Mutex<HashMap<Vec<u8>, Instant>>,
     next_conn: AtomicU64,
     /// Into `serve`'s task set: dropping `serve` stops every task it started.
     spawn: mpsc::UnboundedSender<Job>,
@@ -237,14 +240,28 @@ impl Ctx {
                 (Allowed::new(), Err(e))
             }
         };
+        let read = out.is_ok();
         self.allowed.send_if_modified(|cur| {
             let changed = *cur != set;
+            if changed && read {
+                let now = Instant::now();
+                let mut left = self.left.lock().unwrap_or_else(|e| e.into_inner());
+                left.retain(|_, at| now.duration_since(*at) < REVOKED_FOR);
+                for k in cur.keys().filter(|k| !set.contains_key(*k)) {
+                    left.insert(k.clone(), now);
+                }
+            }
             if changed {
                 *cur = set;
             }
             changed
         });
         out
+    }
+
+    /// `key` left controllers.json within the daemon's tombstone window (`REVOKED_FOR`).
+    fn left_lately(&self, key: &[u8]) -> bool {
+        self.left.lock().unwrap_or_else(|e| e.into_inner()).get(key).is_some_and(|at| at.elapsed() < REVOKED_FOR)
     }
 
     /// Decides an IK handshake before the connector answers it: only a controller's key, and
@@ -571,8 +588,13 @@ async fn pairing<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(ctx: Arc<Ct
         }
     }
     log(&format!("paired {:?} ({fp})", done.name));
+    // `controllers rm`, `--replace` or `unpair` revoked this key a moment ago: the daemon's
+    // tombstone may refuse its first connections for up to a minute (the laptop hears why).
+    let note = ctx.left_lately(&key).then(|| {
+        format!("{} was removed a moment ago: its connections may be refused (\"was just revoked\") for up to a minute, then it works", done.name)
+    });
     let sent = answer(s, Ctl::Paired(done.reply)).await;
-    let _ = asking.tx.send(ctl::ToCli::Paired { controller: done.name }).await;
+    let _ = asking.tx.send(ctl::ToCli::Paired { controller: done.name, note }).await;
     sent
 }
 
@@ -609,34 +631,42 @@ async fn admit_link<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(ctx: Arc
 }
 
 /// A laptop's `unpair` (spec §5.5): its key leaves controllers.json (with its pairing's
-/// retry record), its connections close (4401) and are cut off from the daemon, its ops are
-/// cancelled, and only then does it hear `unpaired`.
+/// retry record) and `allowed` is reloaded; the laptop then hears `unpaired: true` ("the key
+/// is removed"). Only after that are its connections cut off from the daemon (4401 came with
+/// the reload) and its ops cancelled, which can take the drain limit.
 async fn unpair<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(ctx: &Arc<Ctx>, key: &[u8], name: &str, mut tx: noise::SecureTx<S>) {
     let fp = noise::fingerprint(key);
     let (c, k) = (ctx.clone(), key.to_vec());
-    let removed = tokio::task::spawn_blocking(move || -> Result<()> {
+    let removed = tokio::task::spawn_blocking(move || -> Result<Result<()>> {
         let dir = files::dir(&c.root);
         {
             let _l = store::lock(&dir)?;
             files::controllers(&dir).remove_key_locked(&k)?;
             files::forget_used_locked(&c.root, Some(&[B64.encode(&k)][..]), crate::db::now())?;
         }
-        c.refresh()
+        Ok(c.refresh())
     })
     .await
     .map_err(anyhow::Error::from)
     .and_then(|r| r);
-    if let Err(e) = &removed {
-        log(&format!("unpair {name:?} ({fp}): {e:#}"));
-    } else {
-        ctx.sever(key).await;
-        match cli::cancel_principal(&ctx.root, &proto::key_principal(key)).await {
-            Ok(Some(n)) => log(&format!("unpaired {name} {fp} at its laptop's request: {n} running ops cancelled")),
-            Ok(None) => log(&format!("unpaired {name} {fp} at its laptop's request: no daemon to cancel its ops")),
-            Err(e) => log(&format!("unpaired {name} {fp} at its laptop's request; cancel_principal: {e:#}")),
+    let refreshed = match removed {
+        Err(e) => {
+            log(&format!("unpair {name:?} ({fp}): {e:#}"));
+            let _ = tx.send(&dat_remote::wire::Frame::Json(serde_json::json!({"unpaired": false}))).await;
+            return;
         }
+        Ok(r) => r.is_ok(),
+    };
+    // A reload that failed admits nobody (logged): the key is out either way, but the laptop
+    // only hears `true` once the reload confirmed it.
+    let _ = tx.send(&dat_remote::wire::Frame::Json(serde_json::json!({"unpaired": refreshed}))).await;
+    drop(tx);
+    ctx.sever(key).await;
+    match cli::cancel_principal(&ctx.root, &proto::key_principal(key)).await {
+        Ok(Some(n)) => log(&format!("unpaired {name:?} ({fp}) at its laptop's request: {n} running ops cancelled")),
+        Ok(None) => log(&format!("unpaired {name:?} ({fp}) at its laptop's request: no daemon to cancel its ops")),
+        Err(e) => log(&format!("unpaired {name:?} ({fp}) at its laptop's request; cancel_principal: {e:#}")),
     }
-    let _ = tx.send(&dat_remote::wire::Frame::Json(serde_json::json!({"unpaired": removed.is_ok()}))).await;
 }
 
 /// Drops a connection at once when no handshake slot is free. Accept errors (EMFILE…) back
@@ -767,6 +797,7 @@ pub(crate) async fn serve_with(root: &Path, listen: Listen, tuning: Tuning, read
         waiter: Mutex::new(None),
         secrets: Mutex::new(HashMap::new()),
         live: Mutex::new(HashMap::new()),
+        left: Mutex::new(HashMap::new()),
         next_conn: AtomicU64::new(0),
         spawn,
     });
@@ -1265,14 +1296,32 @@ mod tests {
         seen(h).await;
         let (code, h) = owner(w.root.path(), true, vec![true]).await;
         pair(&code, &a, "a").await.unwrap();
-        seen(h).await;
+        let told = format!("{:?}", seen(h).await.last());
+        assert!(told.contains("removed a moment ago"), "the owner hears it too: {told}");
         let o = w.open(&a, &w.endpoints(false, true)).await.unwrap();
         let mut c = LineClient { r: BufReader::new(o.r), w: o.w };
         c.send(&Msg::Hello { version: proto::VERSION, client: "x".into() }).await;
         match c.recv().await {
-            Some(Msg::Error(e)) => assert!(e.contains("was just revoked"), "{e}"),
+            Some(Msg::Error(e)) => assert!(e.contains("was just revoked") && e.contains("try again in a minute"), "{e}"),
             other => panic!("expected the tombstone's refusal, got {other:?}"),
         }
+    }
+
+    /// `unpaired` answers once the key is removed, before its connections are cut off from the
+    /// daemon and its ops cancelled (which can take the drain limit).
+    #[tokio::test]
+    async fn unpaired_answers_once_the_key_is_removed() {
+        let w = PairedWorker::start(true).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        // No daemon session reads its first line meanwhile, so the daemon ends none of them.
+        let hold = w.daemon.daemon.first_lines.write().await;
+        let t0 = std::time::Instant::now();
+        let unpaired = tokio::time::timeout(Duration::from_secs(20), link::unpair_client(&w.endpoints(false, true), &worker_key(&w), &laptop)).await.unwrap();
+        assert!(unpaired.unwrap(), "answered within the laptop's 5 s");
+        assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+        assert!(files::controllers(&files::dir(w.root.path())).list().unwrap().is_empty());
+        drop(hold);
     }
 
     #[test]

@@ -37,7 +37,7 @@ pub const OUT_CAP: usize = 256;
 /// A connection that sends no `hello` within this long is dropped.
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 /// How long `cancel_principal` refuses a new `via` for the principal it revoked (the tombstone).
-const REVOKED_FOR: Duration = if cfg!(test) { Duration::from_secs(2) } else { Duration::from_secs(HELLO_TIMEOUT.as_secs() + 30) };
+pub(crate) const REVOKED_FOR: Duration = if cfg!(test) { Duration::from_secs(2) } else { Duration::from_secs(HELLO_TIMEOUT.as_secs() + 30) };
 /// Follows one connection may run at once.
 pub const MAX_FOLLOWS: usize = 64;
 
@@ -313,7 +313,7 @@ pub struct Daemon {
     /// Tests hold this to keep sessions from reading their first line: what a busy accept
     /// loop or an unscheduled reader looks like.
     #[cfg(test)]
-    first_lines: tokio::sync::RwLock<()>,
+    pub(crate) first_lines: tokio::sync::RwLock<()>,
 }
 
 pub struct Handle {
@@ -864,7 +864,9 @@ impl Daemon {
                     hit
                 };
                 if revoked {
-                    return refuse(r, w, format!("{} {principal} was just revoked", proto::FORBIDDEN)).await;
+                    // The laptop shows this: a re-paired laptop's first minute is refused too.
+                    let why = "this laptop was removed from the worker a moment ago; if it was paired again since, try again in a minute";
+                    return refuse(r, w, format!("{} {principal} was just revoked: {why}", proto::FORBIDDEN)).await;
                 }
                 let Some(second) = first_line(&mut r, &mut w, "hello after the preamble").await? else { return Ok(()) };
                 match proto::decode(&second) {
