@@ -511,6 +511,8 @@ pub(crate) struct PairedWorker {
     relay_task: Option<(std::net::SocketAddr, tokio::task::JoinHandle<()>)>,
     connector: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
     ctx: Option<std::sync::Arc<crate::worker::connector::Ctx>>,
+    /// The connector's updater (`None`: R1's connector, as a checkout's).
+    update: Option<std::sync::Arc<crate::update::engine::Updater>>,
 }
 
 impl PairedWorker {
@@ -522,9 +524,22 @@ impl PairedWorker {
     /// `start`, with the daemon's executor made from the worker root by `exec` and `dat` as its
     /// `dat` binary (a real `LocalExecutor` for git: code sync, fetch-back).
     pub async fn start_with(relay: bool, exec: impl FnOnce(&Path) -> std::sync::Arc<dyn crate::executor::Executor>, dat: PathBuf) -> PairedWorker {
-        use crate::worker::connector::{cli, files};
         let root = tempfile::tempdir().unwrap();
         let daemon = crate::worker::daemon::spawn(root.path(), "w", exec(root.path()), dat).await.unwrap();
+        PairedWorker::assemble(root, daemon, relay, None).await
+    }
+
+    /// A connector on 127.0.0.1:0 with `update`, in `root` beside `daemon` (a test's gated daemon, up or halted),
+    /// without a relay: the test set up `root`'s asset home and state.json first. Returns once the connector's
+    /// loops are up, which with an updater is before the daemon answers.
+    pub async fn start_updating(root: tempfile::TempDir, daemon: crate::worker::daemon::Handle,
+                                update: std::sync::Arc<crate::update::engine::Updater>) -> PairedWorker {
+        PairedWorker::assemble(root, daemon, false, Some(update)).await
+    }
+
+    async fn assemble(root: tempfile::TempDir, daemon: crate::worker::daemon::Handle, relay: bool,
+                      update: Option<std::sync::Arc<crate::update::engine::Updater>>) -> PairedWorker {
+        use crate::worker::connector::{cli, files};
         let relay_task = if relay {
             let (addr, h) = run_relay(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
             cli::relay_init(root.path(), &format!("ws://{addr}"), false).unwrap();
@@ -539,7 +554,7 @@ impl PairedWorker {
         std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
         std::fs::write(&profile, format!("connector:\n  listen: [\"{direct}\"]\n")).unwrap();
         let key = dat_remote::noise::Keypair::load_or_create(&files::key_path(root.path())).unwrap();
-        let mut w = PairedWorker { root, daemon, key, direct, relay, relay_task, connector: None, ctx: None };
+        let mut w = PairedWorker { root, daemon, key, direct, relay, relay_task, connector: None, ctx: None, update };
         w.spawn_connector(l).await;
         w
     }
@@ -635,8 +650,8 @@ impl PairedWorker {
         use crate::worker::connector::{serve_with, Listen};
         let _ = std::fs::remove_file(self.state_file());
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let root = self.root.path().to_path_buf();
-        self.connector = Some(tokio::spawn(async move { serve_with(&root, Listen::Bound(vec![l]), FAST, Some(tx)).await }));
+        let (root, update) = (self.root.path().to_path_buf(), self.update.clone());
+        self.connector = Some(tokio::spawn(async move { serve_with(&root, Listen::Bound(vec![l]), FAST, Some(tx), update).await }));
         let ctx = tokio::time::timeout(Duration::from_secs(5), rx).await.expect("the connector starts within 5 s");
         self.ctx = Some(ctx.expect("the connector started"));
         if self.relay.is_some() {

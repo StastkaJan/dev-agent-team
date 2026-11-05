@@ -4,6 +4,7 @@ pub mod cli;
 pub mod ctl;
 pub mod files;
 
+use crate::update::engine::Updater;
 use crate::worker::daemon::{connector_socket_path, HELLO_TIMEOUT, REVOKED_FOR};
 use crate::worker::hostname;
 use crate::worker::link::{self, Ctl, Ended, Hello, Refuse, Welcome, JSON_CAP};
@@ -213,6 +214,11 @@ pub(crate) struct Ctx {
     next_conn: AtomicU64,
     /// Into `serve`'s task set: dropping `serve` stops every task it started.
     spawn: mpsc::UnboundedSender<Job>,
+    /// The worker's updater: a layout install's connector has one; a checkout's (and every R1 test's) has none.
+    pub(crate) update: Option<Arc<Updater>>,
+    /// The admission barrier (decision 23): `false` until the daemon answered and the open attempt was resumed (a
+    /// `draining` attempt's drain re-sent). Meanwhile no laptop is welcomed. Always `true` without an updater.
+    ready: watch::Sender<bool>,
 }
 
 /// A live connection's entry in `Ctx::live`; removed when dropped.
@@ -398,6 +404,19 @@ fn judge(hello: &Hello) -> Result<Welcome, Refuse> {
     })
 }
 
+/// The hello's answer while the admission barrier is closed (decision 23): `updating` to the open attempt's `to`,
+/// or, with none open, to the `repair`'s release (a repaired worker's daemon is stopped: the laptop is told rather
+/// than retrying; R2d turns this into `update_failed`). `Err` (nothing to tell, or state.json unreadable): the
+/// link closes without a welcome, as R1's does when the daemon is down, and the laptop retries.
+fn barrier(ctx: &Ctx) -> Result<Refuse> {
+    let up = ctx.update.as_ref().context("the admission barrier without an updater")?;
+    let s = crate::update::state::read(&up.layout)?;
+    let Some(to) = s.attempt.map(|a| a.to).or(s.repair.map(|r| r.version)) else { bail!("the daemon doesn't answer yet") };
+    let mut extra = serde_json::Map::new();
+    extra.insert("to".into(), to.clone().into());
+    Ok(Refuse { kind: "updating".into(), detail: format!("updating dat to {to}"), extra })
+}
+
 /// An admitted connection, its daemon socket open and the `via` preamble written.
 struct Admitted<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> {
     s: Secure<WsLink<S>>,
@@ -445,6 +464,12 @@ async fn admission<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(ctx: &Arc
         dat_remote::noise::Link::refuse(s.link_mut(), "unknown controller").await;
         bail!("unknown controller");
     };
+    if !*ctx.ready.borrow() {
+        let r = barrier(ctx)?;
+        ctx.refused(format!("refused {}: {}", noise::fingerprint(&key), r.detail));
+        link::send_ctl(&mut s, &Ctl::Refuse(r)).await?;
+        return Ok(None);
+    }
     // No daemon: close without a welcome, and the laptop retries (its daemon is restarting).
     let mut sock = UnixStream::connect(connector_socket_path(&ctx.root)).await.context("the daemon's connector.sock")?;
     let conn = ctx.register(&key, &sock)?;
@@ -844,90 +869,72 @@ const NO_CONNECTOR_SOCK: Duration = if cfg!(test) { Duration::from_secs(1) } els
 
 /// The connector of `root` until it fails or is dropped. Every task it starts (accept loops,
 /// pumps, the room owner) lives in a `JoinSet` it owns, so dropping the future stops them all
-/// and frees the ports and sockets.
+/// and frees the ports and sockets. Without an updater: R1's connector (`run` passes the real one).
+#[cfg(test)]
 pub async fn serve(root: &Path, listen: Listen, tuning: Tuning) -> Result<()> {
-    serve_with(root, listen, tuning, None).await
+    serve_with(root, listen, tuning, None, None).await
 }
 
-/// `serve`, handing its `Ctx` to `ready` once the daemon answered (tests reload controllers through it).
-pub(crate) async fn serve_with(root: &Path, listen: Listen, tuning: Tuning, ready: Option<oneshot::Sender<Arc<Ctx>>>) -> Result<()> {
-    let dir = files::dir(root);
-    store::ensure_dir(&dir)?;
-    let key = Keypair::load_or_create(&files::key_path(root))?;
-    let relay = files::relay(root)?;
-    let (mut listeners, addrs) = match listen {
-        Listen::Bound(l) => (l, vec![]),
-        Listen::FromProfile => (vec![], files::listen(root)?),
-    };
-    if relay.is_none() && listeners.is_empty() && addrs.is_empty() {
-        bail!("nothing to serve: run `dat worker connector relay init <url>`, or set connector.listen in config/local/worker/profile.yaml");
-    }
-    // Held while the connector runs: no other connector unlinks its socket. Bound before the
-    // first read of controllers.json, so a `controllers_changed` from now on is one more refresh
-    // (a `controllers rm` meanwhile never hears "the connector isn't running").
-    let (ctl_listener, _ctl_lock) = bind_ctl(root)?;
-    let (spawn, mut jobs) = mpsc::unbounded_channel::<Job>();
-    let ctx = Arc::new(Ctx {
-        root: root.to_path_buf(),
-        key,
-        allowed: watch::channel(Allowed::new()).0,
-        replay: Mutex::new(files::Replay::new()),
-        gates: Gates::new(MAX_HANDSHAKES, MAX_HANDSHAKES_PER_ORIGIN),
-        pairings: Gates::new(MAX_PAIRINGS, MAX_PAIRINGS_PER_ORIGIN),
-        refusals: Mutex::new(Refusals::new(std::time::Instant::now())),
-        tuning,
-        refreshing: Mutex::new(()),
-        waiter: Mutex::new(None),
-        secrets: Mutex::new(HashMap::new()),
-        live: Mutex::new(HashMap::new()),
-        left: Mutex::new(HashMap::new()),
-        next_conn: AtomicU64::new(0),
-        spawn,
-    });
-    let c = ctx.clone();
-    // An unreadable file was logged, and admits nobody until it reads again.
-    let _ = tokio::task::spawn_blocking(move || c.refresh()).await?;
-    let mut set = tokio::task::JoinSet::new();
-    let mut main = HashSet::new();
-    main.insert(set.spawn(ctl::accept_loop(ctx.clone(), ctl_listener)).id());
-    // The daemon is dat-worker.service's: wait for it, never start it (nor restart it: that
-    // ends its jobs). The owner's commands are served meanwhile. A daemon that runs but can't
-    // serve this connector is reported, not waited on.
-    let sock = connector_socket_path(root);
-    let mut said = false;
-    let mut probed: Option<Instant> = None;
-    let mut no_sock_since: Option<Instant> = None;
-    while UnixStream::connect(&sock).await.is_err() {
-        if !said {
-            log("waiting for the daemon (dat-worker.service)");
-            said = true;
-        }
-        if probed.is_none_or(|t| t.elapsed() >= PROBE_EVERY) {
-            probed = Some(Instant::now());
-            let seen = probe_daemon(root).await;
-            if let Some(why) = incompatible(&seen) {
-                bail!("{why}");
-            }
-            if matches!(seen, DaemonSeen::Speaks(v, _) if v == proto::VERSION) {
-                if no_sock_since.get_or_insert_with(Instant::now).elapsed() >= NO_CONNECTOR_SOCK {
-                    bail!("the dat worker daemon running for this root serves no connector.sock; {RESTART_DAEMON}");
-                }
-            } else {
-                no_sock_since = None;
-            }
-        }
-        let pause = tokio::time::sleep(tuning.daemon_poll);
-        tokio::pin!(pause);
-        loop {
-            tokio::select! {
-                _ = &mut pause => break,
-                Some(job) = jobs.recv() => {
-                    set.spawn(job);
-                }
+/// Runs `fut` while spawning every job the connection tasks hand in meanwhile.
+async fn serving<T>(jobs: &mut mpsc::UnboundedReceiver<Job>, set: &mut tokio::task::JoinSet<()>, fut: impl Future<Output = T>) -> T {
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            r = &mut fut => return r,
+            Some(job) = jobs.recv() => {
+                set.spawn(job);
             }
         }
     }
-    for a in &addrs {
+}
+
+/// Decision 23's recovery, each half retried every `poll` until it succeeds; a failure is logged when its text
+/// changes, never "logged and served on" (the barrier stays closed until `resume` succeeded).
+struct Recovery {
+    up: Arc<Updater>,
+    early: bool,
+    said: String,
+}
+
+impl Recovery {
+    fn note(&mut self, what: &str, e: anyhow::Error) {
+        let line = format!("{what}: {e:#}; trying again");
+        if line != self.said {
+            log(&line);
+            self.said = line;
+        }
+    }
+
+    /// `resume_early`, once.
+    async fn early(&mut self) -> bool {
+        if !self.early {
+            match self.up.resume_early().await {
+                Ok(()) => self.early = true,
+                Err(e) => self.note("recovering the update", e),
+            }
+        }
+        self.early
+    }
+
+    /// `resume_early` (if it hasn't succeeded yet), then `resume`.
+    async fn resume(&mut self) -> bool {
+        if !self.early().await {
+            return false;
+        }
+        match self.up.resume().await {
+            Ok(()) => true,
+            Err(e) => {
+                self.note("resuming the update", e);
+                false
+            }
+        }
+    }
+}
+
+/// The direct listeners and the relay loop, as tasks of `set` whose end ends the connector.
+async fn start_loops(ctx: &Arc<Ctx>, set: &mut tokio::task::JoinSet<()>, main: &mut HashSet<tokio::task::Id>, mut listeners: Vec<TcpListener>,
+                     addrs: &[String], relay: Option<files::RelayCfg>, tuning: Tuning) -> Result<()> {
+    for a in addrs {
         listeners.push(TcpListener::bind(a).await.with_context(|| format!("connector.listen: {a}"))?);
     }
     let mut on = vec![];
@@ -957,6 +964,114 @@ pub(crate) async fn serve_with(root: &Path, listen: Listen, tuning: Tuning, read
     }
     let on = if on.is_empty() { String::new() } else { format!(" on {}", on.join(", ")) };
     log(&format!("{}{on}{room}", hostname()));
+    Ok(())
+}
+
+/// `serve`, with the worker's updater (`None`: a checkout, and R1's tests), handing its `Ctx` to `ready` once the
+/// loops are up (tests reload controllers through it). Without an updater the loops start once the daemon answers.
+/// With one (decision 23): `resume_early` first, then the listeners and the relay loop behind the closed admission
+/// barrier, then the daemon wait; once the daemon answers, `resume` (retried every `poll`), then the barrier opens
+/// and the health-marker task starts.
+pub(crate) async fn serve_with(root: &Path, listen: Listen, tuning: Tuning, ready: Option<oneshot::Sender<Arc<Ctx>>>,
+                               update: Option<Arc<Updater>>) -> Result<()> {
+    let dir = files::dir(root);
+    store::ensure_dir(&dir)?;
+    let key = Keypair::load_or_create(&files::key_path(root))?;
+    let relay = files::relay(root)?;
+    let (listeners, addrs) = match listen {
+        Listen::Bound(l) => (l, vec![]),
+        Listen::FromProfile => (vec![], files::listen(root)?),
+    };
+    if relay.is_none() && listeners.is_empty() && addrs.is_empty() {
+        bail!("nothing to serve: run `dat worker connector relay init <url>`, or set connector.listen in config/local/worker/profile.yaml");
+    }
+    // Held while the connector runs: no other connector unlinks its socket. Bound before the
+    // first read of controllers.json, so a `controllers_changed` from now on is one more refresh
+    // (a `controllers rm` meanwhile never hears "the connector isn't running").
+    let (ctl_listener, _ctl_lock) = bind_ctl(root)?;
+    let (spawn, mut jobs) = mpsc::unbounded_channel::<Job>();
+    let ctx = Arc::new(Ctx {
+        root: root.to_path_buf(),
+        key,
+        allowed: watch::channel(Allowed::new()).0,
+        replay: Mutex::new(files::Replay::new()),
+        gates: Gates::new(MAX_HANDSHAKES, MAX_HANDSHAKES_PER_ORIGIN),
+        pairings: Gates::new(MAX_PAIRINGS, MAX_PAIRINGS_PER_ORIGIN),
+        refusals: Mutex::new(Refusals::new(std::time::Instant::now())),
+        tuning,
+        refreshing: Mutex::new(()),
+        waiter: Mutex::new(None),
+        secrets: Mutex::new(HashMap::new()),
+        live: Mutex::new(HashMap::new()),
+        left: Mutex::new(HashMap::new()),
+        next_conn: AtomicU64::new(0),
+        spawn,
+        update: update.clone(),
+        ready: watch::channel(update.is_none()).0,
+    });
+    let c = ctx.clone();
+    // An unreadable file was logged, and admits nobody until it reads again.
+    let _ = tokio::task::spawn_blocking(move || c.refresh()).await?;
+    let mut set = tokio::task::JoinSet::new();
+    let mut main = HashSet::new();
+    main.insert(set.spawn(ctl::accept_loop(ctx.clone(), ctl_listener)).id());
+    let mut recovery = update.map(|up| Recovery { up, early: false, said: String::new() });
+    let mut loops = Some((listeners, relay));
+    let mut ready = ready;
+    if let Some(r) = recovery.as_mut() {
+        serving(&mut jobs, &mut set, r.early()).await;
+        let (l, relay) = loops.take().expect("the loops start once");
+        start_loops(&ctx, &mut set, &mut main, l, &addrs, relay, tuning).await?;
+        if let Some(r) = ready.take() {
+            let _ = r.send(ctx.clone());
+        }
+    }
+    // The daemon is dat-worker.service's: wait for it, never start it (nor restart it: that
+    // ends its jobs). The owner's commands are served meanwhile. A daemon that runs but can't
+    // serve this connector is reported, not waited on.
+    let sock = connector_socket_path(root);
+    let mut said = false;
+    let mut probed: Option<Instant> = None;
+    let mut no_sock_since: Option<Instant> = None;
+    while UnixStream::connect(&sock).await.is_err() {
+        if !said {
+            log("waiting for the daemon (dat-worker.service)");
+            said = true;
+        }
+        if probed.is_none_or(|t| t.elapsed() >= PROBE_EVERY) {
+            probed = Some(Instant::now());
+            let seen = probe_daemon(root).await;
+            if let Some(why) = incompatible(&seen) {
+                bail!("{why}");
+            }
+            if matches!(seen, DaemonSeen::Speaks(v, _) if v == proto::VERSION) {
+                if no_sock_since.get_or_insert_with(Instant::now).elapsed() >= NO_CONNECTOR_SOCK {
+                    bail!("the dat worker daemon running for this root serves no connector.sock; {RESTART_DAEMON}");
+                }
+            } else {
+                no_sock_since = None;
+            }
+        }
+        // A `resume_early` that failed is retried while the daemon is awaited (the apply it relaunches needs none).
+        if let Some(r) = recovery.as_mut() {
+            serving(&mut jobs, &mut set, r.early()).await;
+        }
+        serving(&mut jobs, &mut set, tokio::time::sleep(tuning.daemon_poll)).await;
+    }
+    if let Some((l, relay)) = loops.take() {
+        start_loops(&ctx, &mut set, &mut main, l, &addrs, relay, tuning).await?;
+    }
+    if let Some(mut r) = recovery {
+        while !serving(&mut jobs, &mut set, r.resume()).await {
+            serving(&mut jobs, &mut set, tokio::time::sleep(r.up.tuning.poll)).await;
+        }
+        if !r.said.is_empty() {
+            log("the update resumed");
+        }
+        ctx.ready.send_replace(true);
+        let up = r.up.clone();
+        set.spawn(async move { up.healthy_marker().await });
+    }
     if let Some(r) = ready {
         let _ = r.send(ctx.clone());
     }
@@ -1010,7 +1125,41 @@ fn bind_ctl(root: &Path) -> Result<(tokio::net::UnixListener, std::fs::File)> {
 
 /// `dat worker connector serve`.
 pub async fn run(root: &Path) -> Result<()> {
-    serve(root, Listen::FromProfile, Tuning::default()).await
+    serve_with(root, Listen::FromProfile, Tuning::default(), None, real_updater(root)).await
+}
+
+/// The updater of a layout install (this binary is `<home>/releases/<v>/…/dat`), over the real docker, systemd and
+/// HTTPS. A checkout's connector has none (R2d still judges its hellos).
+fn real_updater(root: &Path) -> Option<Arc<Updater>> {
+    use crate::update::{engine::{Running, UpdateTuning}, fetch::Http, keys, layout::{Install, Layout}, sys::{RealDocker, RealSystemd}};
+    let layout = match Layout::for_process() {
+        Ok(l) => l,
+        Err(e) => {
+            log(&format!("no self-update: {e:#}"));
+            return None;
+        }
+    };
+    let exe = std::env::current_exe().ok()?;
+    let install = Install::of_exe(&exe, &layout);
+    if !matches!(install, Install::Layout { .. }) {
+        return None;
+    }
+    let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
+        log("no self-update: HOME is not set, and the user units live under it");
+        return None;
+    };
+    Some(Arc::new(Updater {
+        root: root.to_path_buf(),
+        layout,
+        install,
+        docker: Arc::new(RealDocker { docker: "docker".into() }),
+        systemd: Arc::new(RealSystemd { home: home.into() }),
+        fetch: Arc::new(Http),
+        keys: keys::trusted(),
+        tuning: UpdateTuning::default(),
+        now: Arc::new(crate::db::now),
+        running: Running::default(),
+    }))
 }
 
 #[cfg(test)]
@@ -1976,5 +2125,431 @@ mod tests {
         assert_eq!(cli::cancel_principal(d.path(), &proto::key_principal(&[1; 32])).await.unwrap(), None);
         let w = PairedWorker::start(false).await;
         assert_eq!(cli::cancel_principal(w.root.path(), &proto::key_principal(&[1; 32])).await.unwrap(), Some(0));
+    }
+
+    // R2c Task 6: a connector that runs the updater (decision 23, spec §9.4 "Crash recovery").
+
+    use crate::update::engine::{Running, UpdateTuning, Updater};
+    use crate::update::layout::{Install, Layout};
+    use crate::update::manifest::ReleaseInfo;
+    use crate::update::state::{self as ustate, Attempt, By, Mode, Repair, Step};
+    use crate::update::sys::{Docker as _, UPDATE_UNIT};
+    use crate::update::testing::{publish_release, tree, FakeDocker, FakeFetch, FakeSystemd, TestKey};
+    use crate::update::version::Release;
+    use crate::worker::daemon::{socket_path, spawn_gated_with_release, Handle};
+
+    const ID: &str = "1000-0a0b0c0d";
+    /// A build output line decision 6 calls a network cause: the build is retried, never failed.
+    const NET: &str = "Temporary failure resolving 'deb.debian.org'";
+
+    fn rel(s: &str) -> Release {
+        Release::parse(s).unwrap()
+    }
+
+    /// A worker root whose asset home (in the same temp dir) has 0.1.0 and 0.2.0 installed, `current` → `at`, the live
+    /// tags on `at`'s images, state.json naming 0.1.0 current, and an updater running as release `own` over fakes.
+    struct UpFx {
+        root: Option<tempfile::TempDir>,
+        path: PathBuf,
+        layout: Layout,
+        docker: Arc<FakeDocker>,
+        systemd: Arc<FakeSystemd>,
+        fetch: Arc<FakeFetch>,
+        key: TestKey,
+        up: Arc<Updater>,
+    }
+
+    fn up_fx(own: &str, at: &str) -> UpFx {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().to_path_buf();
+        let layout = Layout { home: path.join("home") };
+        let docker = Arc::new(FakeDocker::new());
+        for r in ["0.1.0", "0.2.0"] {
+            tree(&layout.asset_root(&rel(r)));
+            let info = ReleaseInfo { version: r.into(), proto: proto::VERSION, min_updater: "0.1.0".into(), auto: true, rollback_to_previous: true };
+            std::fs::write(layout.release(&rel(r)).join("release.json"), serde_json::to_vec(&info).unwrap()).unwrap();
+            for c in crate::update::stage::contexts(&Install::Layout { layout: layout.clone(), version: rel(r) }).unwrap() {
+                docker.put(&format!("{}:dat-{r}", c.image), &c.digest);
+            }
+        }
+        for i in crate::worker::status::SETUP_IMAGES {
+            docker.tag(&format!("{i}:dat-{at}"), i).unwrap();
+        }
+        layout.swap_current(&rel(at)).unwrap();
+        let s = ustate::State { root: Some(path.clone()), current: Some("0.1.0".into()), ..Default::default() };
+        ustate::write(&layout, &s).unwrap();
+        let systemd = Arc::new(FakeSystemd::new(path.join("units")));
+        let (fetch, key) = (Arc::new(FakeFetch::new()), TestKey::new());
+        let up = Arc::new(Updater {
+            root: path.clone(),
+            layout: layout.clone(),
+            install: Install::Layout { layout: layout.clone(), version: rel(own) },
+            docker: docker.clone(),
+            systemd: systemd.clone(),
+            fetch: fetch.clone(),
+            keys: vec![key.public.clone()],
+            tuning: UpdateTuning::fast(),
+            now: Arc::new(crate::db::now),
+            running: Running::default(),
+        });
+        UpFx { root: Some(root), path, layout, docker, systemd, fetch, key, up }
+    }
+
+    /// An attempt from 0.1.0 to 0.2.0 by the owner, started now.
+    fn open_attempt(step: Step, mode: Mode) -> Attempt {
+        Attempt { id: ID.into(), to: "0.2.0".into(), from: "0.1.0".into(), step, mode, by: By::Owner, started_at: crate::db::now(),
+            staged: vec![], back: false, waiting_for: None, last_error: None }
+    }
+
+    impl UpFx {
+        fn state(&self) -> ustate::State {
+            ustate::read(&self.layout).unwrap()
+        }
+
+        fn set(&self, f: impl FnOnce(&mut ustate::State)) {
+            let mut s = self.state();
+            f(&mut s);
+            ustate::write(&self.layout, &s).unwrap();
+        }
+
+        /// A gated in-process daemon on the worker root whose hello names `release`.
+        async fn daemon(&self, release: &str) -> Handle {
+            spawn_gated_with_release(&self.path, self.layout.state_json(), release).await.unwrap()
+        }
+
+        /// The connector, with this updater, beside `daemon`.
+        async fn worker(&mut self, daemon: Handle) -> PairedWorker {
+            PairedWorker::start_updating(self.root.take().unwrap(), daemon, self.up.clone()).await
+        }
+
+        fn runs(&self) -> Vec<String> {
+            self.systemd.calls.lock().unwrap().iter().filter(|c| c.starts_with("run dat-worker-update")).cloned().collect()
+        }
+
+        /// A launched apply unit stays active.
+        fn runs_stay_active(&self) {
+            *self.systemd.on_run.lock().unwrap() = Some(Box::new(|sd: &FakeSystemd, unit: &str| {
+                sd.active.lock().unwrap().insert(unit.to_string());
+            }));
+        }
+
+        fn hold(&self, op: &str) -> PathBuf {
+            self.path.join(format!("hold-{op}"))
+        }
+
+        /// Starts agent job `op` on daemon.sock (an SSH client), which runs until its hold file appears.
+        async fn start_held(&self, op: &str) -> crate::worker::testing::Client {
+            let mut c = crate::worker::testing::Client::hello(&socket_path(&self.path)).await;
+            let mut job = fake_job(&[], 0);
+            job.input["hold"] = json!(self.hold(op));
+            c.send(&Msg::Start { id: op.into(), op: "agent_job".into(), args: serde_json::to_value(job).unwrap() }).await;
+            assert!(matches!(c.recv().await, Some(Msg::Started { status, .. }) if status == "running"), "{op} admitted");
+            c
+        }
+
+        async fn until(&self, what: &str, f: impl Fn(&ustate::State) -> bool) -> ustate::State {
+            for _ in 0..500 {
+                let s = self.state();
+                if f(&s) {
+                    return s;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("never {what}: {:?}", self.state());
+        }
+    }
+
+    /// The hello's refusal, if `e` is one.
+    fn refusal(e: &anyhow::Error) -> Option<&link::Refuse> {
+        e.chain().find_map(|c| c.downcast_ref::<link::Refusal>()).map(|r| &r.0)
+    }
+
+    fn no_welcome(e: &anyhow::Error) -> bool {
+        e.downcast_ref::<link::NoWelcome>().is_some()
+    }
+
+    /// Opens as `laptop` until the admission barrier lets it in; meanwhile every answer is `updating` to 0.2.0 or a
+    /// close without a welcome.
+    async fn open_when_ready(w: &PairedWorker, laptop: &Keypair) -> LineClient {
+        for _ in 0..250 {
+            match w.open(laptop, &w.endpoints(true, false)).await {
+                Ok(o) => return LineClient::hello(o, "x").await,
+                Err(e) if refusal(&e).is_some_and(|r| r.kind == "updating" && r.extra["to"] == "0.2.0") || no_welcome(&e) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(e) => panic!("{e:#}"),
+            }
+        }
+        panic!("never admitted");
+    }
+
+    /// A `start`'s status (an `updating:` refusal is `error: updating: …`).
+    async fn try_start(c: &mut LineClient, id: &str) -> String {
+        c.send(&Msg::Start { id: id.into(), op: "git".into(), args: json!({"wt": "/x", "op": "head"}) }).await;
+        match c.recv().await {
+            Some(Msg::Started { status, .. }) => status,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn until_done(d: &Handle, op: &str) {
+        for _ in 0..500 {
+            match d.daemon.ops.status(op).unwrap() {
+                Some(Status::Running) => tokio::time::sleep(Duration::from_millis(20)).await,
+                other => return assert_eq!(other, Some(Status::Done), "{op}"),
+            }
+        }
+        panic!("{op} never ended");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_owners_update_runs_through_connector_ctl() {
+        let mut fx = up_fx("0.1.0", "0.1.0");
+        fx.runs_stay_active();
+        // Recovery at start retains only `current` (and `previous`): 0.2.0 is downloaded again.
+        publish_release(&fx.fetch, crate::update::fetch::DEFAULT_SOURCE, &fx.key, "0.2.0", r#"{"min_updater": "0.1.0"}"#);
+        let d = fx.daemon("0.1.0").await;
+        let w = fx.worker(d).await;
+        let a = ctl::request_update(w.root.path(), Some("0.2.0".into()), false, false).await.unwrap();
+        assert_eq!((a["to"].as_str(), a["from"].as_str(), a["by"].as_str(), a["mode"].as_str()),
+            (Some("0.2.0"), Some("0.1.0"), Some("owner"), Some("optional")), "{a}");
+        let s = fx.until("applying", |s| s.attempt.as_ref().is_some_and(|a| a.step == Step::Applying)).await;
+        assert_eq!(s.attempt.unwrap().id, a["id"].as_str().unwrap());
+        eventually(|| fx.runs().len() == 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_owners_update_without_to_uses_the_asked_release() {
+        let mut fx = up_fx("0.1.0", "0.1.0");
+        let d = fx.daemon("0.1.0").await;
+        let w = fx.worker(d).await;
+        let e = ctl::request_update(w.root.path(), None, false, false).await.unwrap_err();
+        assert_eq!(format!("{e:#}"), "no laptop has asked for a release yet: `dat worker update --to <version>`");
+        let e = ctl::request_update(w.root.path(), Some("0.1.0".into()), false, false).await.unwrap_err();
+        assert_eq!(format!("{e:#}"), "already on 0.1.0");
+        fx.set(|s| s.asked = Some("0.2.0".into()));
+        let a = ctl::request_update(w.root.path(), None, false, true).await.unwrap();
+        assert_eq!((a["to"].as_str(), a["mode"].as_str()), (Some("0.2.0"), Some("needed")), "{a}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_checkout_connector_refuses_update() {
+        let w = PairedWorker::start(false).await;
+        let e = ctl::request_update(w.root.path(), Some("0.2.0".into()), false, false).await.unwrap_err();
+        assert_eq!(format!("{e:#}"), "this worker runs dat from a checkout without self-update");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restarted_connector_resumes_building_without_a_drain() {
+        let mut fx = up_fx("0.1.0", "0.1.0");
+        fx.runs_stay_active();
+        fx.set(|s| s.attempt = Some(open_attempt(Step::Building, Mode::Needed)));
+        // The build keeps meeting a network outage, so the attempt stays in `building` until the test clears it.
+        fx.docker.fail_next("dat/egress", &[NET; 5000]);
+        let d = fx.daemon("0.1.0").await;
+        let w = fx.worker(d).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        let mut c = open_when_ready(&w, &laptop).await;
+        let status = try_start(&mut c, "s1").await;
+        assert!(!status.contains("updating"), "no drain while building: {status}");
+        assert_eq!(fx.state().attempt.unwrap().step, Step::Building);
+        fx.docker.fail_build.lock().unwrap().clear();
+        fx.until("applying", |s| s.attempt.as_ref().is_some_and(|a| a.step == Step::Applying)).await;
+        eventually(|| fx.runs().len() == 1).await;
+        assert!(fx.state().failed.is_empty(), "a restart never marks a version failed");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restarted_connector_re_sends_a_drain_before_admitting_anyone() {
+        let mut fx = up_fx("0.1.0", "0.1.0");
+        fx.runs_stay_active();
+        fx.set(|s| s.attempt = Some(open_attempt(Step::Draining, Mode::Needed)));
+        let d = fx.daemon("0.1.0").await;
+        let _ssh = fx.start_held("run1").await;
+        let w = fx.worker(d).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        let mut c = open_when_ready(&w, &laptop).await;
+        assert!(try_start(&mut c, "s1").await.contains("updating: 0.2.0"), "the first start after the barrier is refused");
+        assert!(fx.runs().is_empty(), "run1 still runs");
+        std::fs::write(fx.hold("run1"), b"").unwrap();
+        until_done(&w.daemon, "run1").await;
+        eventually(|| fx.runs().len() == 1).await;
+        assert_eq!(fx.state().attempt.unwrap().step, Step::Applying);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn applying_with_the_unit_active_is_left_to_it_and_the_marker_is_written() {
+        let mut fx = up_fx("0.2.0", "0.2.0");
+        fx.set(|s| s.attempt = Some(open_attempt(Step::Applying, Mode::Needed)));
+        fx.systemd.active.lock().unwrap().insert(UPDATE_UNIT.into());
+        let d = fx.daemon("0.2.0").await;
+        let _w = fx.worker(d).await;
+        eventually(|| fx.layout.healthy(ID).exists()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(fx.runs().is_empty(), "the active unit is left to finish");
+        assert_eq!(fx.state().attempt.unwrap().step, Step::Applying);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn applying_with_the_unit_gone_is_applied_again() {
+        let mut fx = up_fx("0.1.0", "0.1.0");
+        fx.runs_stay_active();
+        fx.set(|s| s.attempt = Some(open_attempt(Step::Applying, Mode::Needed)));
+        let d = fx.daemon("0.1.0").await;
+        let _w = fx.worker(d).await;
+        eventually(|| fx.runs().len() == 1).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(fx.runs().len(), 1, "launched once, then watched");
+        assert!(fx.runs()[0].ends_with(&format!("worker update apply {ID}")), "{:?}", fx.runs());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_marker_waits_for_the_daemon_of_this_release() {
+        let mut fx = up_fx("0.2.0", "0.2.0");
+        fx.set(|s| s.attempt = Some(open_attempt(Step::Applying, Mode::Needed)));
+        fx.systemd.active.lock().unwrap().insert(UPDATE_UNIT.into());
+        let d = fx.daemon("0.1.0").await;
+        let _w = fx.worker(d).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!fx.layout.healthy(ID).exists(), "the daemon answers 0.1.0");
+    }
+
+    #[tokio::test]
+    async fn update_with_the_connector_stopped_says_how_to_start_it() {
+        let d = tempfile::tempdir().unwrap();
+        let e = ctl::request_update(d.path(), Some("0.2.0".into()), false, false).await.unwrap_err();
+        assert_eq!(format!("{e:#}"), "the connector isn't running; `systemctl --user start dat-worker-connector`");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_apply_left_by_a_crash_is_relaunched_with_no_daemon_running() {
+        let mut fx = up_fx("0.1.0", "0.2.0");
+        fx.runs_stay_active();
+        fx.set(|s| s.attempt = Some(open_attempt(Step::Applying, Mode::Needed)));
+        let d = fx.daemon("0.2.0").await;
+        d.halt();
+        let w = fx.worker(d).await;
+        eventually(|| fx.runs().len() == 1).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        for _ in 0..3 {
+            let e = w.open(&laptop, &w.endpoints(true, false)).await.err().expect("never welcomed");
+            let r = refusal(&e).unwrap_or_else(|| panic!("{e:#}"));
+            assert_eq!((r.kind.as_str(), &r.extra["to"]), ("updating", &json!("0.2.0")));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_connector_in_repair_serves_without_its_daemon() {
+        let mut fx = up_fx("0.2.0", "0.2.0");
+        fx.set(|s| {
+            s.current = Some("0.2.0".into());
+            s.previous = Some("0.1.0".into());
+            s.repair = Some(Repair { version: "0.2.0".into(), why: "no health marker within 120 s".into() });
+        });
+        let d = fx.daemon("0.2.0").await;
+        d.halt();
+        let w = fx.worker(d).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        let e = w.open(&laptop, &w.endpoints(true, false)).await.err().expect("never welcomed");
+        let r = refusal(&e).unwrap_or_else(|| panic!("{e:#}"));
+        assert_eq!((r.kind.as_str(), &r.extra["to"]), ("updating", &json!("0.2.0")));
+        let e = ctl::request_update(w.root.path(), Some("0.2.0".into()), false, false).await.unwrap_err();
+        assert!(format!("{e:#}").contains("needs a manual repair"), "connector-ctl.sock answers: {e:#}");
+        assert_eq!(fx.layout.current(), Some(rel("0.2.0")));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_redrain_keeps_admission_closed_until_it_succeeds() {
+        let mut fx = up_fx("0.1.0", "0.1.0");
+        fx.runs_stay_active();
+        fx.set(|s| s.attempt = Some(open_attempt(Step::Draining, Mode::Needed)));
+        let d = fx.daemon("0.1.0").await;
+        d.daemon.refuse_drains.store(u32::MAX, Ordering::SeqCst);
+        let w = fx.worker(d).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        // Refused twice: the connector retries the drain.
+        eventually(|| w.daemon.daemon.refuse_drains.load(Ordering::SeqCst) <= u32::MAX - 2).await;
+        for _ in 0..3 {
+            let e = w.open(&laptop, &w.endpoints(true, false)).await.err().expect("never welcomed while the drain is refused");
+            assert!(refusal(&e).is_some_and(|r| r.kind == "updating"), "{e:#}");
+        }
+        w.daemon.daemon.refuse_drains.store(0, Ordering::SeqCst);
+        let mut c = open_when_ready(&w, &laptop).await;
+        assert!(try_start(&mut c, "s1").await.contains("updating: 0.2.0"));
+        eventually(|| fx.runs().len() == 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_connector_restarted_mid_apply_leaves_current_at_to() {
+        let mut fx = up_fx("0.2.0", "0.2.0");
+        fx.set(|s| s.attempt = Some(open_attempt(Step::Applying, Mode::Needed)));
+        fx.systemd.active.lock().unwrap().insert(UPDATE_UNIT.into());
+        let d = fx.daemon("0.2.0").await;
+        let _w = fx.worker(d).await;
+        eventually(|| fx.layout.healthy(ID).exists()).await;
+        assert_eq!(fx.layout.current(), Some(rel("0.2.0")), "the apply unit owns the link while applying");
+        assert_eq!(fx.state().current.as_deref(), Some("0.1.0"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_give_up_decides_on_what_runs() {
+        // The swap never happened: `failed`, and the gate opens.
+        let mut fx = up_fx("0.1.0", "0.1.0");
+        fx.set(|s| s.attempt = Some(open_attempt(Step::Applying, Mode::Needed)));
+        fx.up.spent_relaunches(ID, 3);
+        let d = fx.daemon("0.1.0").await;
+        let w = fx.worker(d).await;
+        let s = fx.until("ended", |s| s.attempt.is_none()).await;
+        assert!(s.failed["0.2.0"].starts_with("the apply unit kept ending"), "{:?}", s.failed);
+        assert!(s.repair.is_none());
+        assert!(fx.runs().is_empty());
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        let mut c = open_when_ready(&w, &laptop).await;
+        assert!(!try_start(&mut c, "s1").await.contains("updating"), "the gate is open");
+
+        // The link is on `to` and `to` answers: repair there, nothing stopped.
+        let mut fx = up_fx("0.2.0", "0.2.0");
+        fx.set(|s| s.attempt = Some(open_attempt(Step::Applying, Mode::Needed)));
+        fx.up.spent_relaunches(ID, 3);
+        let d = fx.daemon("0.2.0").await;
+        let _w = fx.worker(d).await;
+        let s = fx.until("ended", |s| s.attempt.is_none()).await;
+        assert_eq!(s.repair.map(|r| r.version).as_deref(), Some("0.2.0"));
+        assert_eq!(fx.layout.current(), Some(rel("0.2.0")));
+        assert!(!fx.systemd.calls.lock().unwrap().iter().any(|c| c.starts_with("systemctl")), "{:?}", fx.systemd.calls.lock().unwrap());
+        assert!(fx.runs().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_daemon_restart_with_no_attempt_closes_without_a_welcome() {
+        let mut fx = up_fx("0.1.0", "0.1.0");
+        let d = fx.daemon("0.1.0").await;
+        d.halt();
+        let w = fx.worker(d).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        let e = w.open(&laptop, &w.endpoints(true, false)).await.err().expect("no welcome");
+        assert!(no_welcome(&e) && refusal(&e).is_none(), "{e:#}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_active_apply_found_at_start_is_watched() {
+        let mut fx = up_fx("0.1.0", "0.1.0");
+        fx.set(|s| s.attempt = Some(open_attempt(Step::Applying, Mode::Needed)));
+        fx.systemd.active.lock().unwrap().insert(UPDATE_UNIT.into());
+        let d = fx.daemon("0.1.0").await;
+        let _w = fx.worker(d).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(fx.runs().is_empty(), "the active unit is left to finish");
+        fx.runs_stay_active();
+        fx.systemd.active.lock().unwrap().remove(UPDATE_UNIT);
+        eventually(|| fx.runs().len() == 1).await;
+        assert_eq!(fx.state().attempt.unwrap().step, Step::Applying);
     }
 }

@@ -324,6 +324,9 @@ pub struct Daemon {
     /// loop or an unscheduled reader looks like.
     #[cfg(test)]
     pub(crate) first_lines: tokio::sync::RwLock<()>,
+    /// Tests: this many drain requests are refused (each one counts it down).
+    #[cfg(test)]
+    pub(crate) refuse_drains: std::sync::atomic::AtomicU32,
 }
 
 pub struct Handle {
@@ -339,6 +342,11 @@ impl Handle {
     /// Stops like SIGKILL would: no more connections, sessions dropped, op tasks aborted,
     /// nothing written. A daemon spawned on the same root afterwards fails those ops.
     pub fn kill(self) {
+        self.halt();
+    }
+
+    /// `kill`, keeping the handle (a test's daemon that is down while the handle lives on).
+    pub fn halt(&self) {
         self.accept.iter().for_each(JoinHandle::abort);
         for (_, tasks) in self.daemon.sessions.lock().unwrap().drain() {
             tasks.iter().for_each(AbortHandle::abort);
@@ -431,6 +439,8 @@ async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, pipe_exe: PathB
         status_slots: Arc::new(Semaphore::new(STATUS_AT_ONCE)), status_pending: AtomicUsize::new(0),
         #[cfg(test)]
         first_lines: tokio::sync::RwLock::new(()),
+        #[cfg(test)]
+        refuse_drains: std::sync::atomic::AtomicU32::new(0),
     });
     let mut accept = vec![tokio::spawn(accept_loop(daemon.clone(), listener, Door::Daemon))];
     if let Some(connector) = connector {
@@ -1089,6 +1099,10 @@ impl Daemon {
     /// form.
     async fn start_drain(self: &Arc<Self>, sid: u64, d: Value, tx: &mpsc::Sender<Msg>) -> Result<()> {
         let req: DrainReq = serde_json::from_value(d).context("drain")?;
+        #[cfg(test)]
+        if self.refuse_drains.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+            bail!("drain refused by the test hook");
+        }
         let n = req.to.chars().count();
         ensure!(n > 0 && n <= 64 && !req.to.chars().any(char::is_control), "drain: `to` is 1 to 64 printable characters");
         {

@@ -124,7 +124,6 @@ impl Layout {
         self.update_dir().join("install.lock")
     }
 
-    #[allow(dead_code)] // used by R2c
     pub fn healthy(&self, attempt: &str) -> PathBuf {
         self.update_dir().join(format!("healthy-{attempt}"))
     }

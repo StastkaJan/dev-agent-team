@@ -59,7 +59,6 @@ impl Default for UpdateTuning {
 }
 
 /// The worker's updater: one per connector.
-#[allow(dead_code)] // used by Task 6 and R2d
 pub struct Updater {
     /// The state root (`update:` in its worker profile).
     pub root: PathBuf,
@@ -262,8 +261,9 @@ impl Updater {
     }
 
     /// Re-sends the drain of an attempt recorded in `draining` and returns once the daemon set or accepted it
-    /// (crash recovery, before any laptop is admitted). No-op otherwise.
-    #[allow(dead_code)] // used by Task 6
+    /// (crash recovery, before any laptop is admitted). No-op otherwise. A redrain racing the driver's own session can
+    /// fail with "already held" (after `open_retrying`'s 5 s); `resume`'s caller retries it, and then finds the
+    /// driver's session in the slot.
     pub async fn redrain(self: &Arc<Self>) -> anyhow::Result<()> {
         let Some(a) = state::read(&self.layout)?.attempt.filter(|a| a.step == Step::Draining) else { return Ok(()) };
         match self.session(&a).await? {
@@ -284,7 +284,6 @@ impl Updater {
     /// its driver is stopped (cancel flag, abort, drain slot cleared), its staging tags and partial dropped and
     /// `retain` run; state.json written; the new attempt's driver started, or the running one told of the upgrade
     /// (decision 10). `Err` is the refusal text (an abandoned attempt: "automatic updates are off").
-    #[allow(dead_code)] // used by R2d
     pub async fn request(self: &Arc<Self>, req: Request) -> Result<Outcome, String> {
         let (me, rt) = (self.clone(), tokio::runtime::Handle::current());
         tokio::task::spawn_blocking(move || {
@@ -683,27 +682,177 @@ impl Updater {
                 self.lift(id);
                 return Ok(false);
             };
-            if active {
+            if active || self.relaunch(&a).await? {
                 continue;
             }
-            let again = {
-                let mut r = self.running.relaunches.lock().unwrap();
-                if r.0 != id {
-                    *r = (id.to_string(), 0);
-                }
-                r.1 += 1;
-                r.1 <= 3
-            };
-            if again {
-                eprintln!("update: attempt {id}: the apply unit isn't running; launching it again");
-                if let Err(e) = self.run_apply(&a).await {
-                    eprintln!("update: attempt {id}: launching the apply unit again: {e:#}");
-                }
-                continue;
-            }
-            self.give_up(&a).await?;
-            self.lift(id);
             return Ok(false);
+        }
+    }
+
+    /// Decision 12's count, per connector process: the apply unit of attempt `a` (applying or rolling back, its unit
+    /// not active) is launched again while fewer than 3 relaunches were spent on it; then the attempt is ended
+    /// (`give_up`). `true`: launched (a failed `systemd-run` is logged and counts too); `false`: ended.
+    async fn relaunch(self: &Arc<Self>, a: &Attempt) -> anyhow::Result<bool> {
+        let id = &a.id;
+        let again = {
+            let mut r = self.running.relaunches.lock().unwrap();
+            if r.0 != *id {
+                *r = (id.clone(), 0);
+            }
+            r.1 += 1;
+            r.1 <= 3
+        };
+        if again {
+            eprintln!("update: attempt {id}: the apply unit isn't running; launching it again");
+            if let Err(e) = self.run_apply(a).await {
+                eprintln!("update: attempt {id}: launching the apply unit again: {e:#}");
+            }
+            return Ok(true);
+        }
+        self.give_up(a).await?;
+        self.lift(id);
+        Ok(false)
+    }
+
+    /// Tests: `n` relaunches of attempt `id` were spent already.
+    #[cfg(test)]
+    pub(crate) fn spent_relaunches(&self, id: &str, n: u32) {
+        *self.running.relaunches.lock().unwrap() = (id.to_string(), n);
+    }
+
+    /// Crash recovery's first half, before the connector waits for its daemon (decision 23; spec §9.4 "Crash
+    /// recovery"). Under `state.lock`: `follow_state` (a no-op while an attempt is `applying`/`rolling_back`, decision
+    /// 27) and `leftovers`. An attempt in `applying`/`rolling_back` whose `dat-worker-update` isn't active gets its
+    /// apply launched at once (it counts toward decision 12's 3; the daemon may be the broken release the apply has
+    /// to roll back); either way the watch starts. Needs no daemon.
+    pub async fn resume_early(self: &Arc<Self>) -> anyhow::Result<()> {
+        let s = self.locked(|me, s| {
+            if let Err(e) = me.layout.follow_state(s) {
+                eprintln!("update: pointing current at {:?}: {e:#}", s.current);
+            }
+            me.leftovers(s);
+            Ok(s.clone())
+        })
+        .await?;
+        let Some(a) = s.attempt.filter(|a| matches!(a.step, Step::Applying | Step::RollingBack)) else { return Ok(()) };
+        let active = self.blocking(|me| me.systemd.is_active(UPDATE_UNIT)).await?;
+        if !active {
+            eprintln!("update: attempt {} is {:?} and its apply unit isn't running", a.id, a.step);
+            if !self.relaunch(&a).await? {
+                return Ok(());
+            }
+        }
+        self.drive_if_open(&a.id, &[Step::Applying, Step::RollingBack]).await
+    }
+
+    /// Crash recovery's second half, once the daemon answers (spec §9.4 "Crash recovery"): an attempt in
+    /// `fetching`/`building` gets its driver back with **no** drain; one in `draining` gets its drain re-sent first
+    /// (`redrain`, which returns once the daemon set it; an `Err` leaves the driver unstarted, and the caller retries).
+    /// A restart never marks a version failed (a resumed attempt past its 6 h still fails at its next step).
+    pub async fn resume(self: &Arc<Self>) -> anyhow::Result<()> {
+        let Some(a) = state::read(&self.layout)?.attempt else { return Ok(()) };
+        match a.step {
+            Step::Fetching | Step::Building => {}
+            Step::Draining => self.redrain().await?,
+            Step::Applying | Step::RollingBack | Step::Unknown => return Ok(()),
+        }
+        self.drive_if_open(&a.id, &[Step::Fetching, Step::Building, Step::Draining]).await
+    }
+
+    /// Starts attempt `id`'s driver under `state.lock` while it is open at one of `steps`: a request that superseded
+    /// it meanwhile started its own driver under the same lock, which this must not replace.
+    async fn drive_if_open(self: &Arc<Self>, id: &str, steps: &'static [Step]) -> anyhow::Result<()> {
+        let (me, rt, id) = (self.clone(), tokio::runtime::Handle::current(), id.to_string());
+        tokio::task::spawn_blocking(move || {
+            let _held = state::lock(&me.layout, me.running.lock_wait())?;
+            if state::read(&me.layout)?.attempt.is_some_and(|a| a.id == id && steps.contains(&a.step)) {
+                me.start_driver(&rt, &id);
+            }
+            Ok(())
+        })
+        .await
+        .context("starting the update's driver failed")?
+    }
+
+    /// Under `state.lock` at recovery: the `healthy-*` and `apply-started-*` markers of every attempt but the open
+    /// one (a crash between an ending's write and its cleanup leaves them); with no attempt open and no `repair`,
+    /// retention of `current` and `previous` (what a commit or rollback cut short left), unless `setup --local`
+    /// holds install.lock. Idempotent; failures are logged.
+    fn leftovers(&self, s: &State) {
+        let open = s.attempt.as_ref().map(|a| a.id.as_str());
+        if let Ok(entries) = std::fs::read_dir(self.layout.update_dir()) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let Some(id) = name.strip_prefix("healthy-").or_else(|| name.strip_prefix("apply-started-")) else { continue };
+                if Some(id) != open {
+                    if let Err(err) = std::fs::remove_file(e.path()) {
+                        eprintln!("update: removing {}: {err}", e.path().display());
+                    }
+                }
+            }
+        }
+        if s.attempt.is_some() || s.repair.is_some() {
+            return;
+        }
+        let Some(current) = s.current.as_deref().and_then(|v| Release::parse(v).ok()) else { return };
+        let keep: Vec<Release> = std::iter::once(current).chain(s.previous.as_deref().and_then(|v| Release::parse(v).ok())).collect();
+        match state::try_install_lock(&self.layout) {
+            Ok(Some(_held)) => {
+                if let Err(e) = install::retain(&self.layout, &*self.docker, &keep.iter().collect::<Vec<_>>(), None) {
+                    eprintln!("update: retention at start: {e:#}");
+                }
+            }
+            Ok(None) => eprintln!("update: retention at start skipped: `dat worker setup --local` is installing"),
+            Err(e) => eprintln!("update: retention at start skipped: {e:#}"),
+        }
+    }
+
+    /// This updater's own release (`None`: a development build).
+    fn own_release(&self) -> Option<Release> {
+        match &self.install {
+            Install::Layout { version, .. } => Some(version.clone()),
+            Install::Checkout { .. } => super::version::this(),
+        }
+    }
+
+    /// Spec §9.4 step 4, run by the connector once its loops are up: while an attempt to **this** release is
+    /// `applying`, waits (every `poll`) until the daemon's hello names this release, then writes
+    /// `update/healthy-<id>`. Relay registration is not required. Returns once written, or when no such attempt is
+    /// open any more.
+    pub async fn healthy_marker(self: &Arc<Self>) {
+        let Some(own) = self.own_release() else { return };
+        let mut said = String::new();
+        loop {
+            let a = match state::read(&self.layout) {
+                Ok(s) => s.attempt,
+                Err(e) => {
+                    let e = format!("{e:#}");
+                    if e != said {
+                        eprintln!("update: the health marker: {e}; trying again");
+                        said = e;
+                    }
+                    tokio::time::sleep(self.tuning.poll).await;
+                    continue;
+                }
+            };
+            let Some(a) = a.filter(|a| a.step == Step::Applying && Release::parse(&a.to).is_ok_and(|to| to == own)) else { return };
+            if matches!(probe_daemon(&self.root).await, DaemonSeen::Speaks(_, Some(r)) if r == a.to) {
+                let marker = self.layout.healthy(&a.id);
+                match std::fs::write(&marker, b"") {
+                    Ok(()) => {
+                        eprintln!("update: attempt {}: {} answers; wrote {}", a.id, a.to, marker.display());
+                        return;
+                    }
+                    Err(e) => {
+                        let e = format!("writing {}: {e}", marker.display());
+                        if e != said {
+                            eprintln!("update: {e}; trying again");
+                            said = e;
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(self.tuning.poll).await;
         }
     }
 
@@ -759,7 +908,7 @@ impl Updater {
 
     /// For callers other than the driver: stops attempt `id`'s driver (cancel flag, abort, drain slot) and ends it
     /// with `how`; `false` when it wasn't open any more.
-    #[allow(dead_code)] // used by Task 6 and R2d
+    #[allow(dead_code)] // used by R2d
     pub(crate) async fn finish(self: &Arc<Self>, id: &str, how: End) -> anyhow::Result<bool> {
         self.stop_driver(id);
         self.end(id, how).await
@@ -941,11 +1090,7 @@ impl Updater {
         if a.by == By::Controller && !info.auto {
             return Some(End::Manual(format!("{to} must be installed by its owner (auto: false)")));
         }
-        let own = match &self.install {
-            Install::Layout { version, .. } => Some(version.clone()),
-            Install::Checkout { .. } => super::version::this(),
-        };
-        installable(&info.min_updater, own.as_ref())
+        installable(&info.min_updater, self.own_release().as_ref())
             .err()
             .map(|why| End::Manual(format!("install {to} by hand: `dat worker setup --local` from its tarball ({why})")))
     }
@@ -2209,5 +2354,103 @@ mod tests {
         for l in ["E: Unable to locate package curl", "error 5023 in step", "COPY failed: file not found"] {
             assert!(!network(&[l.to_string()]), "{l}");
         }
+    }
+
+    // Recovery at connector start (Task 6).
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resume_early_after_a_repair_on_to_keeps_the_link_and_starts_nothing() {
+        let fx = fixture_with(None);
+        install(&fx.layout, &fx.docker, "0.2.0", POLICY);
+        // What `apply`'s repair on `to` left: state and link on 0.2.0, which is gated (case c).
+        fx.layout.swap_current(&v("0.2.0")).unwrap();
+        let mut s = fx.state();
+        (s.current, s.previous) = (Some("0.2.0".into()), Some("0.1.0".into()));
+        s.repair = Some(state::Repair { version: "0.2.0".into(), why: "no health marker within 120 s".into() });
+        state::write(&fx.layout, &s).unwrap();
+        let links = Arc::new(Mutex::new(vec![]));
+        let (l2, l) = (links.clone(), fx.layout.clone());
+        *fx.systemd.on_restart.lock().unwrap() = Some(Box::new(move |u: &str| l2.lock().unwrap().push((u.to_string(), l.current()))));
+        for _ in 0..2 {
+            fx.up.resume_early().await.unwrap();
+            fx.up.resume().await.unwrap();
+            assert_eq!(fx.layout.current(), Some(v("0.2.0")));
+        }
+        assert!(fx.systemd.calls.lock().unwrap().is_empty(), "no unit started or stopped: {:?}", fx.systemd.calls.lock().unwrap());
+        assert!(links.lock().unwrap().is_empty());
+        assert_eq!(fx.releases(), ["0.1.0", "0.2.0"], "a repair runs no retention");
+        assert!(fx.up.running.driver.lock().unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recovery_with_no_attempt_finishes_a_commits_cleanup() {
+        // A commit to 0.2.0 crashed between its write and its cleanup: 0.0.9 (the old previous), its tags and the
+        // attempt's markers are left; and an older attempt's markers from another crash.
+        let fx = fixture_with(Some("0.0.9"));
+        install(&fx.layout, &fx.docker, "0.2.0", POLICY);
+        fx.layout.swap_current(&v("0.2.0")).unwrap();
+        let mut s = fx.state();
+        (s.current, s.previous) = (Some("0.2.0".into()), Some("0.1.0".into()));
+        state::write(&fx.layout, &s).unwrap();
+        for m in [fx.layout.healthy("5-0000000a"), fx.layout.apply_started("5-0000000a"), fx.layout.healthy("4-0000000b")] {
+            std::fs::write(m, b"").unwrap();
+        }
+        std::fs::create_dir_all(fx.layout.partial(&v("0.3.0"), "3-0000000c")).unwrap();
+        fx.up.resume_early().await.unwrap();
+        assert_eq!(fx.releases(), ["0.1.0", "0.2.0"]);
+        assert!(fx.docker.tags.lock().unwrap().keys().all(|t| !t.ends_with(":dat-0.0.9")));
+        let left: Vec<_> = std::fs::read_dir(fx.layout.update_dir()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.starts_with("healthy-") || n.starts_with("apply-started-")).collect();
+        assert!(left.is_empty(), "{left:?}");
+        fx.up.resume_early().await.unwrap(); // idempotent
+        assert_eq!(fx.releases(), ["0.1.0", "0.2.0"]);
+
+        // An open attempt's markers stay; others go, and no retention runs.
+        let fx = fixture_with(Some("0.0.9"));
+        let mut s = fx.state();
+        s.attempt = Some(open("7-0000000d", Step::Applying, T0));
+        state::write(&fx.layout, &s).unwrap();
+        fx.systemd.active.lock().unwrap().insert(UPDATE_UNIT.into());
+        for m in [fx.layout.healthy("7-0000000d"), fx.layout.apply_started("7-0000000d"), fx.layout.healthy("5-0000000a")] {
+            std::fs::write(m, b"").unwrap();
+        }
+        fx.up.resume_early().await.unwrap();
+        assert!(fx.layout.healthy("7-0000000d").exists() && fx.layout.apply_started("7-0000000d").exists());
+        assert!(!fx.layout.healthy("5-0000000a").exists());
+        assert_eq!(fx.releases(), ["0.0.9", "0.1.0"]);
+        fx.up.stop_driver("7-0000000d");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_resumed_apply_whose_unit_is_gone_is_launched_at_once() {
+        // An hour between watches: only resume_early's own launch can be seen.
+        let fx = build(None, Running::default(), UpdateTuning { watch: Duration::from_secs(3600), ..UpdateTuning::fast() });
+        let mut s = fx.state();
+        s.attempt = Some(open("7-0000000d", Step::Applying, T0));
+        state::write(&fx.layout, &s).unwrap();
+        fx.up.resume_early().await.unwrap();
+        assert_eq!(fx.runs(), [fx.apply_argv("7-0000000d")]);
+        assert_eq!(fx.up.running.relaunches.lock().unwrap().clone(), ("7-0000000d".to_string(), 1), "it counts toward the 3");
+        assert!(fx.up.running.driver.lock().unwrap().as_ref().is_some_and(|d| d.id == "7-0000000d"), "the watch follows");
+        fx.up.stop_driver("7-0000000d");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resume_retries_a_redrain_that_lost_to_another_session() {
+        let fx = fixture();
+        let _d = daemon(&fx).await;
+        let mut s = fx.state();
+        s.attempt = Some(Attempt { mode: Mode::Needed, ..open("999-00000010", Step::Draining, T0) });
+        state::write(&fx.layout, &s).unwrap();
+        // Another admin session holds a drain (what the driver's own session looks like to a racing redrain).
+        let held = Drain::open(&fx.root, "0.2.0", false).await.unwrap().unwrap();
+        let e = fx.up.resume().await.unwrap_err();
+        assert!(format!("{e:#}").contains("already held"), "{e:#}");
+        assert!(fx.up.running.driver.lock().unwrap().is_none(), "no driver until the drain is set");
+        drop(held);
+        fx.up.resume().await.unwrap();
+        assert!(fx.up.running.drain.lock().unwrap().as_ref().is_some_and(|d| d.id == "999-00000010"));
+        let mut c = fx.client().await;
+        assert!(try_start(&mut c, "n1").await.contains("updating: 0.2.0"));
     }
 }

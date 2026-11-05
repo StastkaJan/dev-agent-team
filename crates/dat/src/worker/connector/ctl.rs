@@ -1,5 +1,6 @@
 //! connector-ctl.sock: the owner's CLI and the running connector (spec §4.3): `dat worker
-//! pair`'s session (§5.2) and `controllers_changed` (§5.5). JSON lines, one request per session.
+//! pair`'s session (§5.2), `controllers_changed` (§5.5) and `update` (§9.4). JSON lines, one
+//! request per session.
 use super::{files, log, Ctx};
 use crate::worker::proto::{self, Line};
 use anyhow::{anyhow, bail, Result};
@@ -39,6 +40,11 @@ pub enum CtlMsg {
     ControllersChanged {},
     Done(bool),
     Error(String),
+    /// CLI → connector (spec §4.3): start, supersede or cancel an attempt as the owner.
+    Update { to: Option<String>, allow_downgrade: bool, now: bool },
+    /// connector → CLI: the attempt as stored (a `state::Attempt`); an attempt that `--to <current>` cancelled
+    /// (decision 24) carries `"cancelled": true`.
+    Attempt(serde_json::Value),
 }
 
 /// The largest line either side takes.
@@ -136,6 +142,49 @@ pub async fn notify_changed(root: &Path) -> Result<bool> {
         Ok(Ok(_)) => bail!("the connector closed connector-ctl.sock without confirming"),
         Err(_) => bail!("the connector didn't confirm in {} s", CHANGED_LIMIT.as_secs()),
     }
+}
+
+/// How long the CLI waits for `update`'s answer: the request waits up to 10 s for state.lock.
+const UPDATE_LIMIT: Duration = Duration::from_secs(30);
+
+/// `dat worker update`'s request (spec §4.3): the attempt as stored, or the connector's refusal.
+#[allow(dead_code)] // used by Task 7
+pub async fn request_update(root: &Path, to: Option<String>, allow_downgrade: bool, now: bool) -> Result<serde_json::Value> {
+    let Ok(s) = UnixStream::connect(files::ctl_path(root)).await else {
+        bail!("the connector isn't running; `systemctl --user start dat-worker-connector`");
+    };
+    let (r, mut w) = s.into_split();
+    let mut r = BufReader::new(r);
+    write_msg(&mut w, &CtlMsg::Update { to, allow_downgrade, now }).await?;
+    match tokio::time::timeout(UPDATE_LIMIT, read_msg(&mut r)).await {
+        Ok(Ok(Some(CtlMsg::Attempt(a)))) => Ok(a),
+        Ok(Ok(Some(CtlMsg::Error(e)))) => bail!("{e}"),
+        Ok(Err(e)) => Err(e),
+        Ok(Ok(_)) => bail!("the connector closed connector-ctl.sock without answering the update"),
+        Err(_) => bail!("the connector didn't answer the update in {} s", UPDATE_LIMIT.as_secs()),
+    }
+}
+
+/// The `update` request as the owner's (decision 17 for a missing `to`); `Err` is the text the CLI prints.
+async fn update(ctx: &Ctx, to: Option<String>, allow_downgrade: bool, now: bool) -> Result<serde_json::Value, String> {
+    use crate::update::{attempt::Request, engine::Outcome, state::{self, By, Mode}, version::Release};
+    let Some(up) = ctx.update.as_ref() else { return Err("this worker runs dat from a checkout without self-update".into()) };
+    let to = match to {
+        Some(to) => to,
+        None => state::read(&up.layout).map_err(|e| format!("{e:#}"))?.asked
+            .ok_or("no laptop has asked for a release yet: `dat worker update --to <version>`")?,
+    };
+    let to = Release::parse(&to).map_err(|e| format!("{e:#}"))?;
+    let mode = if now { Mode::Needed } else { Mode::Optional };
+    let (a, cancelled) = match up.request(Request { to, by: By::Owner, mode, allow_downgrade }).await? {
+        Outcome::Started(a) | Outcome::Upgraded(a) | Outcome::Same(a) => (a, false),
+        Outcome::Cancelled(a) => (a, true),
+    };
+    let mut v = serde_json::to_value(&a).map_err(|e| e.to_string())?;
+    if cancelled {
+        v["cancelled"] = true.into();
+    }
+    Ok(v)
 }
 
 /// An attempt is being confirmed (tests wait for it).
@@ -240,7 +289,13 @@ async fn session(ctx: Arc<Ctx>, s: UnixStream) {
             };
             let _ = write_msg(&mut w, &answer).await;
         }
-        // `update` is R2's.
+        CtlMsg::Update { to, allow_downgrade, now } => {
+            let answer = match update(&ctx, to, allow_downgrade, now).await {
+                Ok(a) => CtlMsg::Attempt(a),
+                Err(why) => CtlMsg::Error(why),
+            };
+            let _ = write_msg(&mut w, &answer).await;
+        }
         _ => {
             let _ = write_msg(&mut w, &CtlMsg::Error("unknown request".into())).await;
         }
