@@ -89,7 +89,8 @@ fn remove_any(p: &Path) -> Result<()> {
 }
 
 /// Copies directory `from` (inside the tree at `top`) to `to`: files with their modes, directories
-/// with theirs plus owner rwx (so the layout can always remove them), and links whose relative
+/// with their permission bits plus owner rwx (so the layout can always remove them; no setgid or
+/// sticky bit), and links whose relative
 /// target stays inside the tree; anything else is refused.
 fn copy_tree(top: &Path, from: &Path, to: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -121,7 +122,7 @@ fn copy_tree(top: &Path, from: &Path, to: &Path) -> Result<()> {
         }
     }
     // After the contents, so a read-only directory was writable while it was filled.
-    std::fs::set_permissions(to, std::fs::Permissions::from_mode((dir_mode & 0o7777) | 0o700))
+    std::fs::set_permissions(to, std::fs::Permissions::from_mode((dir_mode & 0o777) | 0o700))
         .with_context(|| format!("setting the mode of {}", rel_dir.display()))
 }
 
@@ -440,12 +441,14 @@ mod tests {
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
         let set = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
         set(&src.join("images/box"), 0o555);
+        set(&src.join("images"), 0o3755);
         set(&src, 0o750);
         let r = copy_release(&l, &v("0.2.0"), &src, &info("0.2.0"));
         set(&src.join("images/box"), 0o755);
         r.unwrap();
         let dst = l.asset_root(&v("0.2.0"));
         assert_eq!(mode(&dst.join("images/box")), 0o755);
+        assert_eq!(mode(&dst.join("images")), 0o755, "no setgid or sticky bit");
         assert_eq!(mode(&dst), 0o750, "the tree's root keeps its mode");
         retain(&l, &FakeDocker::new(), &[&v("0.3.0")], None).unwrap();
         assert!(!l.release(&v("0.2.0")).exists());

@@ -31,9 +31,13 @@ pub fn mismatched(d: &dyn Docker, ctxs: &[Context], tag_of: impl Fn(&str) -> Str
 }
 
 /// Builds `which` (all when `None`) as `<image>:staging-<suffix>`; calls `record(tag)` before each
-/// build starts, so a crash leaves the tag on record. Returns the staged tags.
+/// build starts, so a crash leaves the tag on record. An image in `which` without a context is an error
+/// (before any build). Returns the staged tags.
 pub async fn stage(d: &dyn Docker, root: &Path, ctxs: &[Context], suffix: &str, which: Option<&[String]>,
     record: &mut (dyn FnMut(&str) -> Result<()> + Send), emit: &(dyn Fn(&str) + Send + Sync)) -> Result<Vec<String>> {
+    if let Some(w) = which.and_then(|w| w.iter().find(|i| !ctxs.iter().any(|c| c.image == **i))) {
+        bail!("{w} has no build context in this tree");
+    }
     let mut staged = vec![];
     for c in ctxs.iter().filter(|c| which.is_none_or(|w| w.contains(&c.image))) {
         let tag = format!("{}:staging-{suffix}", c.image);
@@ -195,6 +199,11 @@ mod tests {
         let e = stage(&d, fx.root(), &ctxs, "a2", Some(&which), &mut |_| Ok(()), &|_| {}).await.unwrap_err();
         assert!(format!("{e:#}").contains("dat/egress") && format!("{e:#}").contains("Unable to locate"), "{e:#}");
         assert_eq!(*d.calls.lock().unwrap(), ["build dat/egress:staging-a2"], "an attempted build is recorded even when it fails");
+        // An image `which` names that has no context is an error, not a silent skip.
+        let which = ["dat/egress".to_string(), "dat/nope".to_string()];
+        let e = stage(&d, fx.root(), &ctxs, "a4", Some(&which), &mut |_| Ok(()), &|_| {}).await.unwrap_err();
+        assert!(format!("{e:#}").contains("dat/nope"), "{e:#}");
+        assert_eq!(d.calls.lock().unwrap().len(), 1, "nothing built");
     }
 
     #[test]
