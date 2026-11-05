@@ -128,6 +128,17 @@ pub fn record_used_locked(root: &Path, u: Used, now: i64) -> Result<()> {
     write(root, USED, &list)
 }
 
+/// Drops the used records of `keys` (base64), all of them with `None`: a removed laptop's
+/// retry gets no saved `paired` reply. The caller holds `store::lock(&dir(root))`.
+pub fn forget_used_locked(root: &Path, keys: Option<&[String]>, now: i64) -> Result<()> {
+    let list = used(root, now);
+    let kept: Vec<_> = list.iter().filter(|u| keys.is_some_and(|k| !k.contains(&u.key))).cloned().collect();
+    if kept.len() == list.len() {
+        return Ok(());
+    }
+    write(root, USED, &kept)
+}
+
 /// `connector.listen` from <root>/config/local/worker/profile.yaml; none when unset.
 pub fn listen(root: &Path) -> Result<Vec<String>> {
     let p = root.join("config/local/worker/profile.yaml");

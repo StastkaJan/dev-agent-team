@@ -361,6 +361,13 @@ enum WorkerCmd {
         #[arg(long)]
         json: bool,
     },
+    /// The laptops paired with this worker, or `rm` one (on the worker).
+    Controllers {
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        action: Option<ControllersCmd>,
+    },
     /// Live status of the workers (all, or those named), each within 15 s, in parallel.
     /// Starts a worker's daemon if it isn't running.
     Status {
@@ -381,9 +388,23 @@ enum ConnectorCmd {
     },
     /// Forget every controller and make a new connector key.
     Rekey {
+        /// Leave the controllers' running ops to end (or be abandoned after 24 h).
+        #[arg(long)]
+        keep_ops: bool,
         /// Confirm: this removes every controller and cancels their ops.
         #[arg(long)]
         yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ControllersCmd {
+    /// Revoke a laptop: close its connections and cancel its running ops.
+    Rm {
+        name: String,
+        /// Leave its running ops to end (or be abandoned after 24 h).
+        #[arg(long)]
+        keep_ops: bool,
     },
 }
 
@@ -488,7 +509,7 @@ enum McpCmd {
 impl WorkerCmd {
     /// Runs on the worker, with the worker's root: no bundle, no profile, no DB.
     fn on_worker(&self) -> bool {
-        matches!(self, WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::GitPipe { .. } | WorkerCmd::SetupImage { .. } | WorkerCmd::SetupLabels | WorkerCmd::Connector { .. } | WorkerCmd::Pair { .. })
+        matches!(self, WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::GitPipe { .. } | WorkerCmd::SetupImage { .. } | WorkerCmd::SetupLabels | WorkerCmd::Connector { .. } | WorkerCmd::Pair { .. } | WorkerCmd::Controllers { .. })
     }
 }
 
@@ -562,7 +583,10 @@ async fn main() -> Result<()> {
                             println!("{}", worker::connector::cli::relay_show(&root)?)
                         }
                         (false, Some(ConnectorCmd::Serve)) => worker::connector::run(&root).await?,
-                        // Rekey is Task 6, --systemd Task 7.
+                        (false, Some(ConnectorCmd::Rekey { keep_ops, yes })) => {
+                            println!("{}", worker::connector::cli::rekey(&root, *keep_ops, *yes).await?)
+                        }
+                        // --systemd is Task 7.
                         _ => bail!("not yet"),
                     }
                     Ok(())
@@ -570,6 +594,11 @@ async fn main() -> Result<()> {
                 WorkerCmd::Pair { replace, endpoints, direct, json } => {
                     let o = worker::connector::cli::PairOpts { replace: *replace, endpoints_only: *endpoints, direct: direct.clone(), json: *json };
                     worker::connector::cli::pair(&root, o).await
+                }
+                WorkerCmd::Controllers { json, action: None } => worker::connector::cli::controllers(&root, *json),
+                WorkerCmd::Controllers { action: Some(ControllersCmd::Rm { name, keep_ops }), .. } => {
+                    println!("{}", worker::connector::cli::controllers_rm(&root, name, *keep_ops).await?);
+                    Ok(())
                 }
                 _ => unreachable!("dispatched above"),
             };
@@ -634,7 +663,7 @@ async fn main() -> Result<()> {
                     std::process::exit(1);
                 }
             }
-            WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::GitPipe { .. } | WorkerCmd::SetupImage { .. } | WorkerCmd::SetupLabels | WorkerCmd::Connector { .. } | WorkerCmd::Pair { .. } => {
+            WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::GitPipe { .. } | WorkerCmd::SetupImage { .. } | WorkerCmd::SetupLabels | WorkerCmd::Connector { .. } | WorkerCmd::Pair { .. } | WorkerCmd::Controllers { .. } => {
                 unreachable!("dispatched above")
             }
         },

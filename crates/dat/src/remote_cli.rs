@@ -248,7 +248,7 @@ fn unreachable_addr(a: &str) -> bool {
 }
 
 /// Local `YYYY-MM-DD HH:MM`, or the raw seconds when `date` is missing.
-fn local_time(ts: i64) -> String {
+pub(crate) fn local_time(ts: i64) -> String {
     std::process::Command::new("date")
         .args(["-d", &format!("@{ts}"), "+%Y-%m-%d %H:%M"])
         .output()

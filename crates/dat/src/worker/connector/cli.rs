@@ -1,4 +1,5 @@
-//! `dat worker connector relay init|show` and `dat worker pair`, run on the worker (spec §5.2, §10.3).
+//! `dat worker connector relay init|show|rekey`, `dat worker pair` and `dat worker controllers`,
+//! run on the worker (spec §5.2, §5.5, §5.6, §10.3).
 use super::{ctl, files};
 use crate::worker::paircode::WorkerCode;
 use anyhow::{anyhow, bail, Result};
@@ -26,9 +27,152 @@ pub fn relay_init(root: &Path, url: &str, force: bool) -> Result<String> {
     let cfg = files::RelayCfg { url: url.to_string(), secret, token: old.and_then(|o| o.token) };
     let room = cfg.room()?;
     files::write_relay(root, &cfg)?;
-    Ok(format!(
-        "relay {url}\nroom {room}\non the relay: --allow-room {room}\nrestart the connector (`systemctl --user restart dat-worker-connector`)"
-    ))
+    Ok(format!("relay {url}\nroom {room}\non the relay: --allow-room {room}\n{}", restart_connector()))
+}
+
+const CONNECTOR_UNIT: &str = "dat-worker-connector.service";
+
+/// `systemctl --user restart dat-worker-connector.service` when that unit is active; else the
+/// line to print. Tests never run `systemctl` (they must not restart a developer's real unit).
+pub fn restart_connector() -> String {
+    let by_hand = "restart the connector (`dat worker connector serve`)".to_string();
+    if cfg!(test) {
+        return by_hand;
+    }
+    let systemctl = |args: &[&str]| std::process::Command::new("systemctl").arg("--user").args(args).status().is_ok_and(|s| s.success());
+    if !systemctl(&["is-active", "--quiet", CONNECTOR_UNIT]) {
+        return by_hand;
+    }
+    if systemctl(&["restart", CONNECTOR_UNIT]) {
+        "restarted dat-worker-connector".into()
+    } else {
+        format!("`systemctl --user restart {CONNECTOR_UNIT}` failed: {by_hand}")
+    }
+}
+
+fn fingerprint_of(d: &store::Device) -> String {
+    B64.decode(&d.pubkey).map_or_else(|_| "?".into(), |k| dat_remote::noise::fingerprint(&k))
+}
+
+/// `dat worker controllers`'s output: a row per controller, or with `json` the list without
+/// keys (spec §5.5).
+pub fn controllers_text(root: &Path, json: bool) -> Result<String> {
+    let list = files::controllers(&files::dir(root)).list()?;
+    if json {
+        let v: Vec<_> = list
+            .iter()
+            .map(|d| serde_json::json!({"name": d.name, "fingerprint": fingerprint_of(d), "paired_at": d.paired_at, "last_seen": d.last_seen}))
+            .collect();
+        return Ok(serde_json::to_string(&v)?);
+    }
+    if list.is_empty() {
+        return Ok("no controllers: pair a laptop with `dat worker pair`".into());
+    }
+    let rows: Vec<String> = list
+        .iter()
+        .map(|d| {
+            let seen = d.last_seen.map_or_else(|| "never".into(), crate::remote_cli::local_time);
+            format!("{}  {}  paired {}  last seen {seen}", d.name, fingerprint_of(d), crate::remote_cli::local_time(d.paired_at))
+        })
+        .collect();
+    Ok(rows.join("\n"))
+}
+
+/// `dat worker controllers [--json]`: name, fingerprint, paired_at, last_seen.
+pub fn controllers(root: &Path, json: bool) -> Result<()> {
+    println!("{}", controllers_text(root, json)?);
+    Ok(())
+}
+
+/// What telling the connector about a changed controllers.json came to.
+async fn tell_connector(root: &Path) -> String {
+    match ctl::notify_changed(root).await {
+        Ok(true) => "the connector closed its connections".into(),
+        Ok(false) => "the connector isn't running; it reads the file when it starts".into(),
+        Err(e) => format!("the connector didn't confirm ({e:#}): {}", restart_connector()),
+    }
+}
+
+/// Cancels each key's running ops (spec §5.5) unless `keep_ops`, appending what happened to
+/// `out`. Called after `tell_connector`: the connector has cut the keys off from the daemon.
+async fn cancel_ops(root: &Path, keys: &[Vec<u8>], keep_ops: bool, out: &mut Vec<String>) -> Result<()> {
+    if keep_ops {
+        if !keys.is_empty() {
+            let whose = if keys.len() == 1 { "its" } else { "their" };
+            out.push(format!("{whose} ops run on until they end or are abandoned after 24 h"));
+        }
+        return Ok(());
+    }
+    for k in keys {
+        match cancel_principal(root, &crate::worker::proto::key_principal(k)).await {
+            Ok(Some(n)) => out.push(format!("cancelled {n} running op(s) of {}", dat_remote::noise::fingerprint(k))),
+            Ok(None) => {
+                out.push("no daemon runs, so none of its ops do".into());
+                break;
+            }
+            Err(e) => bail!("{}\ncancelling the ops of {} failed: {e:#}", out.join("\n"), dat_remote::noise::fingerprint(k)),
+        }
+    }
+    Ok(())
+}
+
+/// `dat worker controllers rm <name> [--keep-ops]` (spec §5.5, §4.3): removes the key (and its
+/// pairing's retry record) under the store lock, has a running connector close and cut off its
+/// connections, then cancels its ops. Works with the connector stopped too.
+pub async fn controllers_rm(root: &Path, name: &str, keep_ops: bool) -> Result<String> {
+    let dir = files::dir(root);
+    let (key, fp) = {
+        let _l = store::lock(&dir)?;
+        let recs = files::controllers(&dir);
+        let Some(d) = recs.list()?.into_iter().find(|d| d.name == name) else {
+            bail!("no controller {name}: `dat worker controllers` lists them");
+        };
+        let key = B64.decode(&d.pubkey).map_err(|_| anyhow!("controllers.json: {name}'s key is malformed"))?;
+        recs.remove_key_locked(&key)?;
+        files::forget_used_locked(root, Some(std::slice::from_ref(&d.pubkey)), crate::db::now())?;
+        (key, fingerprint_of(&d))
+    };
+    let mut out = vec![format!("removed {name} ({fp})"), tell_connector(root).await];
+    cancel_ops(root, &[key], keep_ops, &mut out).await?;
+    Ok(out.join("\n"))
+}
+
+/// `dat worker connector rekey [--keep-ops] --yes` (spec §5.6): every controller goes as with
+/// `controllers rm`, then a new worker key, which the connector serves once restarted. Without
+/// `yes` it only says what it would remove (decision 11).
+pub async fn rekey(root: &Path, keep_ops: bool, yes: bool) -> Result<String> {
+    let dir = files::dir(root);
+    if !yes {
+        let names: Vec<String> = files::controllers(&dir).list()?.into_iter().map(|d| d.name).collect();
+        let who = if names.is_empty() { "there are none".to_string() } else { names.join(", ") };
+        let ops = if keep_ops { "" } else { " and cancels their running ops" };
+        bail!("rekey makes a new worker key and removes every controller ({who}){ops}; every laptop then pairs again. Pass --yes to go ahead");
+    }
+    let (keys, fp) = {
+        let _l = store::lock(&dir)?;
+        let recs = files::controllers(&dir);
+        let mut keys = vec![];
+        for d in recs.list()? {
+            if let Ok(k) = B64.decode(&d.pubkey) {
+                recs.remove_key_locked(&k)?;
+                keys.push(k);
+            }
+        }
+        files::forget_used_locked(root, None, crate::db::now())?;
+        // An open code carries the old key.
+        files::remove_pending_locked(root)?;
+        match std::fs::remove_file(files::key_path(root)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        let k = Keypair::load_or_create(&files::key_path(root))?;
+        (keys, dat_remote::noise::fingerprint(&k.public))
+    };
+    let mut out = vec![format!("removed {} controller(s); new worker key {fp}", keys.len()), tell_connector(root).await];
+    cancel_ops(root, &keys, keep_ops, &mut out).await?;
+    out.push(tokio::task::spawn_blocking(restart_connector).await?);
+    out.push("every laptop pairs again (`dat worker pair`)".into());
+    Ok(out.join("\n"))
 }
 
 /// The URL, the room and the last relay event; never the secret or the token.
@@ -282,5 +426,6 @@ mod tests {
         assert!(!again.contains(&room), "--force makes a new room");
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(d.path().join("data/worker/relay.json")).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(again.contains("restart the connector (`dat worker connector serve`)"), "tests never run systemctl: {again}");
     }
 }

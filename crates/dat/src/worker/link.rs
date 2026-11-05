@@ -565,6 +565,36 @@ pub async fn pair_client(code: &crate::worker::paircode::WorkerCode, me: &Keypai
     }
 }
 
+/// How long the laptop waits for `unpaired`.
+const UNPAIR_LIMIT: Duration = Duration::from_secs(5);
+
+/// The laptop's best-effort `unpair` (spec §5.5): IK under the pinned `key`, the connector
+/// hello, `unpair`; true once the worker answers `unpaired: true` within 5 s.
+pub async fn unpair_client(eps: &Endpoints, key: &[u8; 32], me: &Keypair) -> Result<bool> {
+    let legs = dat_remote::endpoint::connect_legs(eps, "/v1/worker", "/v1/dial/", |l| async move {
+        dat_remote::noise::connect_ik(l, me, key, Purpose::Worker).await
+    })
+    .await;
+    let (mut s, _) = legs.result?;
+    s.cap_json(JSON_CAP);
+    client_hello(&mut s, &Hello { proto: crate::worker::proto::VERSION, ..Default::default() }).await?;
+    send_ctl(&mut s, &Ctl::Unpair {}).await?;
+    let answer = tokio::time::timeout(UNPAIR_LIMIT, async {
+        loop {
+            match s.recv().await? {
+                Some(Frame::Json(v)) => match parse(v)? {
+                    Ctl::Unpaired(ok) => return Ok(ok),
+                    Ctl::Ping(n) => send_ctl(&mut s, &Ctl::Pong(n)).await?,
+                    _ => {}
+                },
+                Some(_) => {}
+                None => return Ok(false),
+            }
+        }
+    });
+    answer.await.unwrap_or(Ok(false))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

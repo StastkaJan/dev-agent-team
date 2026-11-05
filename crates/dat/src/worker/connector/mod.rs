@@ -335,12 +335,25 @@ impl Ctx {
         }
         n
     }
+
+    /// `sever` for every key with live connections that is no longer a controller (after a
+    /// `refresh`): whichever refresh saw a removal, nothing of a removed key stays connected.
+    pub(crate) async fn sever_revoked(&self) {
+        let gone: Vec<Vec<u8>> = {
+            let allowed = self.allowed.borrow();
+            let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+            live.keys().filter(|k| !allowed.contains_key(*k)).cloned().collect()
+        };
+        for k in gone {
+            self.sever(&k).await;
+        }
+    }
 }
 
 /// R1's connector hello: the protocol only (decision 6). R2 replaces it.
 fn judge(hello: &Hello) -> Result<Welcome, Refuse> {
     if hello.proto == proto::VERSION {
-        return Ok(Welcome { worker: hostname(), release: link::release(), proto: hello.proto });
+        return Ok(Welcome { worker: cli::code_name(&hostname()), release: link::release(), proto: hello.proto });
     }
     Err(Refuse {
         kind: "no_updater".into(),
@@ -462,6 +475,8 @@ fn commit(ctx: &Ctx, secret: &str, key: &[u8], controller: &str) -> Result<Resul
                 removed.push(k);
             }
         }
+        let gone: Vec<String> = removed.iter().map(|k| B64.encode(k)).collect();
+        files::forget_used_locked(&ctx.root, Some(gone.as_slice()), now)?;
         let d = recs.add_locked(controller, key, now)?;
         let used = files::Used { secret_sha256: files::secret_digest(secret), key: me, exp: p.exp, reply: reply.clone() };
         files::record_used_locked(&ctx.root, used, now)?;
@@ -578,10 +593,42 @@ async fn admit_link<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(ctx: Arc
     }
     match link::worker_pump(s, sock, ctx.revoked(key.clone())).await {
         Ended::Revoked => log(&format!("closed {name:?} ({}): no longer a controller", noise::fingerprint(&key))),
-        // Task 6 answers an unpair; until then it is a close.
-        Ended::Unpair(_) | Ended::Closed => {}
+        Ended::Unpair(tx) => unpair(&ctx, &key, &name, tx).await,
+        Ended::Closed => {}
     }
     drop(conn);
+}
+
+/// A laptop's `unpair` (spec §5.5): its key leaves controllers.json (with its pairing's
+/// retry record), its connections close (4401) and are cut off from the daemon, its ops are
+/// cancelled, and only then does it hear `unpaired`.
+async fn unpair<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(ctx: &Arc<Ctx>, key: &[u8], name: &str, mut tx: noise::SecureTx<S>) {
+    let fp = noise::fingerprint(key);
+    let (c, k) = (ctx.clone(), key.to_vec());
+    let removed = tokio::task::spawn_blocking(move || -> Result<()> {
+        let dir = files::dir(&c.root);
+        {
+            let _l = store::lock(&dir)?;
+            files::controllers(&dir).remove_key_locked(&k)?;
+            files::forget_used_locked(&c.root, Some(&[B64.encode(&k)][..]), crate::db::now())?;
+        }
+        c.refresh();
+        Ok(())
+    })
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(|r| r);
+    if let Err(e) = &removed {
+        log(&format!("unpair {name:?} ({fp}): {e:#}"));
+    } else {
+        ctx.sever(key).await;
+        match cli::cancel_principal(&ctx.root, &proto::key_principal(key)).await {
+            Ok(Some(n)) => log(&format!("unpaired {name} {fp} at its laptop's request: {n} running ops cancelled")),
+            Ok(None) => log(&format!("unpaired {name} {fp} at its laptop's request: no daemon to cancel its ops")),
+            Err(e) => log(&format!("unpaired {name} {fp} at its laptop's request; cancel_principal: {e:#}")),
+        }
+    }
+    let _ = tx.send(&dat_remote::wire::Frame::Json(serde_json::json!({"unpaired": removed.is_ok()}))).await;
 }
 
 /// Drops a connection at once when no handshake slot is free. Accept errors (EMFILE…) back
@@ -900,7 +947,7 @@ mod tests {
     async fn a_paired_laptop_runs_an_op_through_the_relay_and_the_daemon_knows_its_key() {
         let w = PairedWorker::start(true).await;
         let laptop = Keypair::generate();
-        w.admit(&laptop, "laptop");
+        w.admit(&laptop, "laptop").await;
         let o = w.open(&laptop, &w.endpoints(false, true)).await.unwrap();
         assert_eq!(o.via, Via::Relay);
         assert_eq!(o.welcome.proto, proto::VERSION);
@@ -916,7 +963,7 @@ mod tests {
     async fn the_direct_listener_takes_the_same_handshake_and_only_its_path() {
         let w = PairedWorker::start(false).await;
         let laptop = Keypair::generate();
-        w.admit(&laptop, "laptop");
+        w.admit(&laptop, "laptop").await;
         let o = w.open(&laptop, &w.endpoints(true, false)).await.unwrap();
         assert_eq!(o.via, Via::Direct);
         LineClient::hello(o, "x").await;
@@ -929,7 +976,7 @@ mod tests {
         let w = PairedWorker::start(true).await;
         let other = PairedWorker::start(false).await;
         let laptop = Keypair::generate();
-        w.admit(&laptop, "laptop");
+        w.admit(&laptop, "laptop").await;
         let eps = Endpoints { direct: Some(other.direct.clone()), ..w.endpoints(false, true) };
         let o = w.open(&laptop, &eps).await.unwrap();
         assert_eq!(o.via, Via::Relay);
@@ -950,8 +997,8 @@ mod tests {
     async fn a_relay_that_splices_to_another_connector_is_a_key_mismatch() {
         let (a, b) = (PairedWorker::start(true).await, PairedWorker::start(true).await);
         let laptop = Keypair::generate();
-        a.admit(&laptop, "laptop");
-        b.admit(&laptop, "laptop");
+        a.admit(&laptop, "laptop").await;
+        b.admit(&laptop, "laptop").await;
         // a's pin, b's room: what a relay that connects the laptop to another machine does.
         let e = link::open_client(&b.endpoints(false, true), &worker_key(&a), &laptop, &Hello { proto: proto::VERSION, ..Default::default() })
             .await
@@ -969,7 +1016,7 @@ mod tests {
     async fn another_protocol_is_refused_at_the_connector_hello() {
         let w = PairedWorker::start(false).await;
         let laptop = Keypair::generate();
-        w.admit(&laptop, "laptop");
+        w.admit(&laptop, "laptop").await;
         let e = link::open_client(&w.endpoints(true, false), &worker_key(&w), &laptop, &Hello { proto: 2, ..Default::default() })
             .await
             .err()
@@ -983,7 +1030,7 @@ mod tests {
     async fn a_connector_restart_drops_connections_but_not_ops() {
         let mut w = PairedWorker::start(true).await;
         let laptop = Keypair::generate();
-        w.admit(&laptop, "laptop");
+        w.admit(&laptop, "laptop").await;
         let mut c = LineClient::hello(w.open(&laptop, &w.endpoints(false, true)).await.unwrap(), "x").await;
         c.send(&Msg::Start { id: "long".into(), op: "agent_job".into(), args: serde_json::to_value(fake_job(&["x"; 30], 100)).unwrap() }).await;
         c.recv().await;
@@ -999,7 +1046,7 @@ mod tests {
     async fn large_lines_pass_both_ways() {
         let w = PairedWorker::start(true).await;
         let laptop = Keypair::generate();
-        w.admit(&laptop, "laptop");
+        w.admit(&laptop, "laptop").await;
         let mut c = LineClient::hello(w.open(&laptop, &w.endpoints(false, true)).await.unwrap(), "x").await;
         let mut job = fake_job(&["x"], 0);
         job.input["pad"] = json!("p".repeat(3_500_000)); // one start line of about 3.5 MiB, under LINE_MAX
@@ -1012,7 +1059,7 @@ mod tests {
     async fn a_connection_outlives_the_handshake_limit() {
         let w = PairedWorker::start(true).await;
         let laptop = Keypair::generate();
-        w.admit(&laptop, "laptop");
+        w.admit(&laptop, "laptop").await;
         let mut c = LineClient::hello(w.open(&laptop, &w.endpoints(false, true)).await.unwrap(), "x").await;
         tokio::time::sleep(Duration::from_secs(3)).await;
         c.send(&Msg::Ping(9)).await;
@@ -1032,7 +1079,7 @@ mod tests {
     async fn a_revoked_key_is_cut_off_from_the_daemon() {
         let w = PairedWorker::start(true).await;
         let laptop = Keypair::generate();
-        w.admit(&laptop, "laptop");
+        w.admit(&laptop, "laptop").await;
         let mut c = LineClient::hello(w.open(&laptop, &w.endpoints(false, true)).await.unwrap(), "x").await;
         c.send(&Msg::Start { id: "r1".into(), op: "agent_job".into(), args: serde_json::to_value(fake_job(&["x"; 30], 100)).unwrap() }).await;
         c.recv().await;
@@ -1052,7 +1099,7 @@ mod tests {
     async fn a_wrong_direct_machine_never_decides_the_outcome() {
         let (w, other) = (PairedWorker::start(true).await, PairedWorker::start(false).await);
         let laptop = Keypair::generate();
-        w.admit(&laptop, "laptop");
+        w.admit(&laptop, "laptop").await;
         let eps = Endpoints { direct: Some(other.direct.clone()), relay: Some((w.relay.clone().unwrap().0, "AAAAAAAAAAAAAAAAAAAAAA".into())) };
         let e = link::open_client(&eps, &worker_key(&w), &laptop, &Hello { proto: proto::VERSION, ..Default::default() }).await.err().unwrap();
         assert!(!e.chain().any(|c| c.is::<dat_remote::ws::Refused>() || c.is::<dat_remote::noise::KeyMismatch>()), "{e:#}");
@@ -1159,7 +1206,7 @@ mod tests {
     async fn a_second_controller_needs_replace_and_replace_revokes_the_old_one() {
         let w = PairedWorker::start(true).await;
         let (old, new) = (Keypair::generate(), Keypair::generate());
-        w.admit(&old, "old");
+        w.admit(&old, "old").await;
         assert!(cli::make_code(w.root.path(), &opts(false), crate::db::now()).unwrap_err().to_string().contains("--replace"));
         let mut c = LineClient::hello(w.open(&old, &w.endpoints(false, true)).await.unwrap(), "x").await;
         c.send(&Msg::Start { id: "o1".into(), op: "agent_job".into(), args: serde_json::to_value(fake_job(&["x"; 50], 100)).unwrap() }).await;
@@ -1191,7 +1238,7 @@ mod tests {
     async fn a_laptop_paired_again_at_once_hears_it_was_just_revoked() {
         let w = PairedWorker::start(true).await;
         let (a, b) = (Keypair::generate(), Keypair::generate());
-        w.admit(&a, "a");
+        w.admit(&a, "a").await;
         let (code, h) = owner(w.root.path(), true, vec![true]).await;
         pair(&code, &b, "b").await.unwrap();
         seen(h).await;
@@ -1341,6 +1388,121 @@ mod tests {
         for h in ["desk.lan", "x y", "...", "-a-"] {
             assert!(crate::worker::ops::valid_id(&cli::code_name(h)), "{h}");
         }
+    }
+
+    #[tokio::test]
+    async fn controllers_rm_closes_the_connection_with_4401_and_cancels_the_op() {
+        let w = PairedWorker::start(true).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        let mut c = LineClient::hello(w.open(&laptop, &w.endpoints(false, true)).await.unwrap(), "x").await;
+        c.send(&Msg::Start { id: "r1".into(), op: "agent_job".into(), args: serde_json::to_value(fake_job(&["x"; 50], 100)).unwrap() }).await;
+        c.recv().await;
+        let out = tokio::time::timeout(Duration::from_secs(20), cli::controllers_rm(w.root.path(), "laptop", false)).await.unwrap().unwrap();
+        assert!(out.contains("cancelled 1"), "{out}");
+        assert!(out.contains("the connector closed its connections"), "{out}");
+        assert!(c.recv_eventually_none().await);
+        assert_eq!(w.daemon.daemon.ops.status("r1").unwrap(), Some(Status::Cancelled));
+        let e = w.open(&laptop, &w.endpoints(false, true)).await.err().unwrap();
+        assert!(e.chain().any(|x| x.downcast_ref::<dat_remote::ws::Refused>().is_some_and(|r| r.0 == "unknown controller")), "{e:#}");
+        let e = cli::controllers_rm(w.root.path(), "laptop", false).await.unwrap_err();
+        assert!(e.to_string().contains("no controller laptop"), "{e:#}");
+    }
+
+    #[tokio::test]
+    async fn keep_ops_leaves_the_op_running() {
+        let w = PairedWorker::start(true).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        let mut c = LineClient::hello(w.open(&laptop, &w.endpoints(false, true)).await.unwrap(), "x").await;
+        c.send(&Msg::Start { id: "r2".into(), op: "agent_job".into(), args: serde_json::to_value(fake_job(&["x"; 50], 100)).unwrap() }).await;
+        c.recv().await;
+        let out = tokio::time::timeout(Duration::from_secs(20), cli::controllers_rm(w.root.path(), "laptop", true)).await.unwrap().unwrap();
+        assert!(out.contains("its ops run on"), "{out}");
+        assert!(c.recv_eventually_none().await);
+        assert_eq!(w.daemon.daemon.ops.status("r2").unwrap(), Some(Status::Running));
+    }
+
+    #[tokio::test]
+    async fn with_the_connector_stopped_rm_still_cancels_and_the_key_stays_out() {
+        let mut w = PairedWorker::start(true).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        let mut c = LineClient::hello(w.open(&laptop, &w.endpoints(false, true)).await.unwrap(), "x").await;
+        c.send(&Msg::Start { id: "r3".into(), op: "agent_job".into(), args: serde_json::to_value(fake_job(&["x"; 50], 100)).unwrap() }).await;
+        c.recv().await;
+        w.stop_connector().await;
+        let out = tokio::time::timeout(Duration::from_secs(20), cli::controllers_rm(w.root.path(), "laptop", false)).await.unwrap().unwrap();
+        assert!(out.contains("the connector isn't running"), "{out}");
+        assert_eq!(w.daemon.daemon.ops.status("r3").unwrap(), Some(Status::Cancelled));
+        w.start_connector().await;
+        assert!(w.open(&laptop, &w.endpoints(false, true)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_laptops_unpair_removes_it_and_cancels_its_ops() {
+        let w = PairedWorker::start(true).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        let mut c = LineClient::hello(w.open(&laptop, &w.endpoints(false, true)).await.unwrap(), "x").await;
+        c.send(&Msg::Start { id: "u1".into(), op: "agent_job".into(), args: serde_json::to_value(fake_job(&["x"; 50], 100)).unwrap() }).await;
+        c.recv().await;
+        let key: [u8; 32] = w.key.public.clone().try_into().unwrap();
+        let unpaired = tokio::time::timeout(Duration::from_secs(20), link::unpair_client(&w.endpoints(false, true), &key, &laptop)).await.unwrap();
+        assert!(unpaired.unwrap());
+        assert!(Records { dir: &files::dir(w.root.path()), file: files::CONTROLLERS }.list().unwrap().is_empty());
+        eventually(|| w.daemon.daemon.ops.status("u1").unwrap() == Some(Status::Cancelled)).await;
+        assert!(c.recv_eventually_none().await, "its other connection was closed");
+        assert!(w.open(&laptop, &w.endpoints(false, true)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn rekey_makes_a_new_key_and_removes_every_controller() {
+        let w = PairedWorker::start(false).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        let e = cli::rekey(w.root.path(), false, false).await.unwrap_err().to_string();
+        assert!(e.contains("--yes") && e.contains("laptop"), "{e}");
+        let before = std::fs::read(files::key_path(w.root.path())).unwrap();
+        let out = tokio::time::timeout(Duration::from_secs(20), cli::rekey(w.root.path(), false, true)).await.unwrap().unwrap();
+        assert!(out.contains("restart"), "{out}");
+        assert_ne!(std::fs::read(files::key_path(w.root.path())).unwrap(), before);
+        assert!(Records { dir: &files::dir(w.root.path()), file: files::CONTROLLERS }.list().unwrap().is_empty());
+    }
+
+    /// A removed laptop's retry of its used code within the 5 minutes gets no saved `paired` reply.
+    #[tokio::test]
+    async fn a_removed_laptop_cannot_replay_its_pairing() {
+        let w = PairedWorker::start(true).await;
+        let laptop = Keypair::generate();
+        let (code, h) = owner(w.root.path(), false, vec![true]).await;
+        pair(&code, &laptop, "laptop").await.unwrap();
+        seen(h).await;
+        tokio::time::timeout(Duration::from_secs(20), cli::controllers_rm(w.root.path(), "laptop", true)).await.unwrap().unwrap();
+        assert!(files::used(w.root.path(), crate::db::now()).is_empty(), "its retry record went with it");
+        assert!(pair(&code, &laptop, "laptop").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn controllers_lists_names_and_fingerprints_without_keys() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(cli::controllers_text(d.path(), false).unwrap().contains("dat worker pair"));
+        let k = Keypair::generate();
+        files::controllers(&files::dir(d.path())).add("laptop", &k.public, 1_700_000_000).unwrap();
+        let text = cli::controllers_text(d.path(), false).unwrap();
+        assert!(text.starts_with("laptop  ") && text.contains(&dat_remote::noise::fingerprint(&k.public)) && text.contains("last seen never"), "{text}");
+        let j: Value = serde_json::from_str(&cli::controllers_text(d.path(), true).unwrap()).unwrap();
+        assert_eq!(j[0]["name"], json!("laptop"));
+        assert_eq!(j[0]["fingerprint"], json!(dat_remote::noise::fingerprint(&k.public)));
+        assert!(j[0].get("pubkey").is_none() && j[0].get("last_hs").is_none(), "{j}");
+    }
+
+    #[tokio::test]
+    async fn the_welcome_names_the_worker_as_its_code_does() {
+        let w = PairedWorker::start(false).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        assert_eq!(w.open(&laptop, &w.endpoints(true, false)).await.unwrap().welcome.worker, cli::code_name(&hostname()));
     }
 
     #[tokio::test]

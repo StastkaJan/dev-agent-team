@@ -10,7 +10,7 @@ pub mod client;
 pub mod daemon;
 pub mod files;
 pub mod images;
-#[allow(dead_code)] // the laptop side (open_client, client_pump): used by Tasks 5-6 and R1c
+#[allow(dead_code)] // the laptop side (open_client, pair_client, unpair_client, client_pump): R1c uses it
 pub mod link;
 pub mod pipe;
 #[cfg(test)]

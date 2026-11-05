@@ -1,5 +1,5 @@
-//! connector-ctl.sock: `dat worker pair`'s session with the running connector (spec §5.2).
-//! JSON lines, one request per session.
+//! connector-ctl.sock: the owner's CLI and the running connector (spec §4.3): `dat worker
+//! pair`'s session (§5.2) and `controllers_changed` (§5.5). JSON lines, one request per session.
 use super::{files, log, Ctx};
 use crate::worker::proto::{self, Line};
 use anyhow::{anyhow, bail, Result};
@@ -28,7 +28,8 @@ pub enum CtlMsg {
     PairWithdrawn { attempt: u64 },
     /// connector → CLI: committed
     Paired { controller: String },
-    /// CLI → connector (Task 6)
+    /// CLI → connector: controllers.json changed; answered `Done(true)` once the removed
+    /// keys' connections are closed and cut off from the daemon.
     ControllersChanged {},
     Done(bool),
     Error(String),
@@ -107,6 +108,27 @@ impl PairSession {
     /// The owner's answer to `attempt`; ignored by the connector once that attempt is gone.
     pub async fn confirm(&mut self, attempt: u64, yes: bool) -> Result<()> {
         write_msg(&mut self.w, &CtlMsg::PairConfirm { attempt, yes }).await
+    }
+}
+
+/// How long the CLI waits for `controllers_changed`'s answer: the connector cuts each removed
+/// key's connections off from the daemon first, within its drain limit.
+const CHANGED_LIMIT: Duration = Duration::from_secs(super::DRAIN_LIMIT.as_secs() + 10);
+
+/// Tell a running connector to re-read controllers.json; Ok(false) when none runs. Returns
+/// once the connections of every key no longer listed are closed (4401) and their daemon
+/// sessions ended, so the caller's `cancel_principal` comes after them.
+pub async fn notify_changed(root: &Path) -> Result<bool> {
+    let Ok(s) = UnixStream::connect(files::ctl_path(root)).await else { return Ok(false) };
+    let (r, mut w) = s.into_split();
+    let mut r = BufReader::new(r);
+    write_msg(&mut w, &CtlMsg::ControllersChanged {}).await?;
+    match tokio::time::timeout(CHANGED_LIMIT, read_msg(&mut r)).await {
+        Ok(Ok(Some(CtlMsg::Done(true)))) => Ok(true),
+        Ok(Ok(Some(CtlMsg::Error(e)))) => bail!("the connector: {e}"),
+        Ok(Err(e)) => Err(e),
+        Ok(Ok(_)) => bail!("the connector closed connector-ctl.sock without confirming"),
+        Err(_) => bail!("the connector didn't confirm in {} s", CHANGED_LIMIT.as_secs()),
     }
 }
 
@@ -195,7 +217,13 @@ async fn session(ctx: Arc<Ctx>, s: UnixStream) {
     };
     match first {
         CtlMsg::PairWait { .. } => pair_wait(&ctx, r, w).await,
-        // `controllers_changed` is Task 6's, `update` R2's.
+        CtlMsg::ControllersChanged {} => {
+            let c = ctx.clone();
+            let _ = tokio::task::spawn_blocking(move || c.refresh()).await;
+            ctx.sever_revoked().await;
+            let _ = write_msg(&mut w, &CtlMsg::Done(true)).await;
+        }
+        // `update` is R2's.
         _ => {
             let _ = write_msg(&mut w, &CtlMsg::Error("unknown request".into())).await;
         }

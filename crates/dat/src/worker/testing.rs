@@ -526,11 +526,12 @@ impl PairedWorker {
     }
 
     /// Admits `laptop` as a controller named `name` (writes controllers.json as pairing
-    /// does) and has the connector reload its controllers.
-    pub fn admit(&self, laptop: &dat_remote::noise::Keypair, name: &str) {
-        use crate::worker::connector::files;
+    /// does) and has the running connector reload its controllers (`controllers_changed`).
+    pub async fn admit(&self, laptop: &dat_remote::noise::Keypair, name: &str) {
+        use crate::worker::connector::{ctl, files};
         files::controllers(&files::dir(self.root.path())).add(name, &laptop.public, crate::db::now()).unwrap();
-        self.ctx().refresh();
+        let told = tokio::time::timeout(Duration::from_secs(10), ctl::notify_changed(self.root.path())).await.expect("controllers_changed answered in 10 s");
+        assert!(told.unwrap(), "the connector runs");
     }
 
     pub fn endpoints(&self, direct: bool, relay: bool) -> dat_remote::endpoint::Endpoints {
