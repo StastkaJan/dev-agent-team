@@ -25,6 +25,7 @@ use crate::update::version::Release;
 pub const DEFAULT_SOURCE: &str = "https://github.com/StastkaJan/dev-agent-team/releases/download";
 
 /// One GET to a file, at most `max` bytes (spec §9.1: any mirror; trust is the signature).
+/// An error should carry a `FetchError`; one that doesn't is taken as `Transient`.
 #[allow(dead_code)] // used by R2c
 pub trait Fetch: Send + Sync {
     fn get<'a>(&'a self, url: &'a str, max: u64, to: &'a Path) -> BoxFut<'a, ()>;
@@ -55,6 +56,12 @@ fn transient(msg: impl std::fmt::Display) -> anyhow::Error {
 
 fn rejected(msg: impl std::fmt::Display) -> anyhow::Error {
     anyhow::Error::new(FetchError::Rejected(msg.to_string()))
+}
+
+/// One GET through `f`: its own error is kept if it is a `FetchError`, else `Transient`
+/// (decision 10: every error the download returns is classified).
+async fn get(f: &dyn Fetch, url: &str, max: u64, to: &Path) -> anyhow::Result<()> {
+    f.get(url, max, to).await.map_err(|e| if e.is::<FetchError>() { e } else { transient(format!("{e:#}")) })
 }
 
 /// A refused manifest: `Rejected`, with the `Refused` kept underneath so R2c can tell
@@ -147,8 +154,8 @@ async fn manifest_into(f: &dyn Fetch, source: &str, version: &Release, keys: &[P
     }
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dest).map_err(local)?;
     let (json_path, sig_path) = (dest.join(MANIFEST), dest.join(SIGNATURE));
-    f.get(&release_url(source, version, MANIFEST), MANIFEST_MAX, &json_path).await?;
-    f.get(&release_url(source, version, SIGNATURE), SIGNATURE_MAX, &sig_path).await?;
+    get(f, &release_url(source, version, MANIFEST), MANIFEST_MAX, &json_path).await?;
+    get(f, &release_url(source, version, SIGNATURE), SIGNATURE_MAX, &sig_path).await?;
     let read = |p: &Path| std::fs::read(p).map_err(|e| transient(format!("read {}: {e}", p.display())));
     let json = read(&json_path)?;
     let sig = String::from_utf8(read(&sig_path)?).map_err(|_| refused(Refused::Signature("the signature is not text".into())))?;
@@ -174,7 +181,7 @@ async fn release_into(f: &dyn Fetch, source: &str, m: &Manifest, dest: &Path, ca
     let asset = m.tarball().map_err(refused)?.clone();
     let version = Release::parse(&m.version).map_err(|e| refused(Refused::Parse(format!("version: {e:#}"))))?;
     let tgz = dest.join(&asset.name);
-    f.get(&release_url(source, &version, &asset.name), asset.size.min(TARBALL_MAX), &tgz).await?;
+    get(f, &release_url(source, &version, &asset.name), asset.size.min(TARBALL_MAX), &tgz).await?;
     let job = {
         let (tgz, dest) = (tgz.clone(), dest.to_path_buf());
         tokio::task::spawn_blocking(move || {
@@ -343,6 +350,35 @@ mod tests {
         assert!(cancel.load(Ordering::SeqCst), "the hook ran: {e:#}");
         assert!(matches!(e.downcast_ref::<FetchError>(), Some(FetchError::Transient(_))), "{e:#}");
         assert!(!dest.exists());
+    }
+
+    /// A `Fetch` whose own errors are plain `anyhow` (no `FetchError`) for URLs ending in `fail`.
+    struct Plain {
+        inner: FakeFetch,
+        fail: &'static str,
+    }
+
+    impl Fetch for Plain {
+        fn get<'a>(&'a self, url: &'a str, max: u64, to: &'a Path) -> BoxFut<'a, ()> {
+            if url.ends_with(self.fail) {
+                return Box::pin(async { Err(anyhow::anyhow!("a proxy said no")) });
+            }
+            self.inner.get(url, max, to)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fetchers_own_errors_are_classified() {
+        let (k, d) = (TestKey::new(), tempfile::tempdir().unwrap());
+        for fail in [".json", ".minisig", ".tar.gz"] {
+            let f = Plain { inner: FakeFetch::new(), fail };
+            publish(&f.inner, SRC, &k, "0.2.0", &release_tree());
+            let dest = d.path().join(format!("{fail}.partial"));
+            let e = download_release(&f, SRC, &rel("0.2.0"), std::slice::from_ref(&k.public), &dest).await.unwrap_err();
+            assert!(matches!(e.downcast_ref::<FetchError>(), Some(FetchError::Transient(_))), "{fail}: {e:#}");
+            assert!(format!("{e:#}").contains("a proxy said no"), "{fail}: the cause is kept: {e:#}");
+            assert!(!dest.exists());
+        }
     }
 
     #[tokio::test]
