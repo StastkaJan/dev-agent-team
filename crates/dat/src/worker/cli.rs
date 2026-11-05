@@ -72,18 +72,10 @@ pub fn list(root: &Path, json: bool) -> Result<()> {
 
 /// Read, change, save: the profile and revision read here guard the save like the app's form.
 fn edit(root: &Path, conn: &Connection, change: impl FnOnce(&mut Vec<WorkerRow>) -> Result<String>) -> Result<()> {
-    edit_with(root, conn, vec![], change)
-}
-
-fn edit_with(root: &Path, conn: &Connection, drop_cleanup: Vec<String>, change: impl FnOnce(&mut Vec<WorkerRow>) -> Result<String>) -> Result<()> {
     let v = settings::workers_read(root)?;
     let mut rows = rows(&v)?;
     let done = change(&mut rows)?;
-    let mut save = json!({"profile": v["profile"], "revision": v["revision"], "workers": rows});
-    if !drop_cleanup.is_empty() {
-        save["drop_cleanup"] = json!(drop_cleanup);
-    }
-    settings::workers_save(root, conn, save)?;
+    settings::workers_save(root, conn, json!({"profile": v["profile"], "revision": v["revision"], "workers": rows}))?;
     println!("{done}");
     Ok(())
 }
@@ -193,9 +185,19 @@ async fn pair_and_save(root: &Path, conn: &Connection, name: &str, code: &str, j
         let save = json!({"profile": v["profile"], "revision": v["revision"], "workers": rows});
         settings::workers_save(root, conn, save).map(|_| ())
     })
-    .map_err(|e| anyhow::anyhow!("{e:#}\n{} paired this laptop, but its entry wasn't saved here: run the same command with the same code again \
-        within its 5 minutes (the worker answers it again without asking), or after that have its owner run `dat worker pair --replace` \
-        there, which revokes nothing for this laptop", c.name))?;
+    .map_err(|e| {
+        // The worker's root changed under runs pinned to this entry: the same code again can't
+        // be saved until they end (Claude F10).
+        let retry = if format!("{e:#}").contains("unfinished run") {
+            "finish or stop those runs, then pair again: the same command with the same code within its 5 minutes \
+            (the worker answers it again without asking), or after that a new code from `dat worker pair --replace` there, \
+            which revokes nothing for this laptop"
+        } else {
+            "run the same command with the same code again within its 5 minutes (the worker answers it again without asking), \
+            or after that have its owner run `dat worker pair --replace` there, which revokes nothing for this laptop"
+        };
+        anyhow::anyhow!("{e:#}\n{} paired this laptop, but its entry wasn't saved here: {retry}", c.name)
+    })?;
     super::paired::clear_direct_failed(root, name);
     let release = reply["release"].as_str().map_or("a development build".to_string(), |r| format!("dat {}", field(r)));
     Ok(format!("paired worker {name} ({}, {release}); next: `dat worker check {name}`", field(reply["worker"].as_str().unwrap_or("?"))))
@@ -268,39 +270,92 @@ fn other_profile_using(root: &Path, key: &str) -> Option<String> {
     None
 }
 
-/// Removes the entry; a paired worker then hears `unpair` (best effort, 5 s; decision 7).
-/// `workers_save` refuses the removal while unfinished runs are pinned to the worker, or while
-/// finished reviews' cleanups wait for it, unless `drop_cleanup` forgets those.
+/// `dat worker rm`: removes the entry, then a paired worker hears `unpair` (best effort,
+/// decision 7). `workers_save` refuses the removal while unfinished runs are pinned to the
+/// worker, or while finished reviews' cleanups wait for it, unless `drop_cleanup` forgets those.
+/// Only the local removal can fail: the remote half is reported, never an error.
 pub async fn rm(root: &Path, conn: &Connection, name: &str, drop_cleanup: bool) -> Result<()> {
-    let paired = rows(&settings::workers_read(root)?)?.into_iter().find(|r| r.name == name).and_then(|r| r.paired);
-    edit_with(root, conn, if drop_cleanup { vec![name.to_string()] } else { vec![] }, |rows| {
-        let i = rows.iter().position(|r| r.name == name).with_context(|| format!("no worker {name}"))?;
-        rows.remove(i);
-        Ok(format!("removed worker {name}"))
-    })?;
-    let Some(p) = paired else { return Ok(()) };
-    if let Some(other) = other_profile_using(root, &p.key) {
-        println!("kept this laptop's pairing on {name}: profile {other} still uses it");
-        return Ok(());
-    }
-    let me_name = super::connector::cli::code_name(&super::hostname());
-    let unreachable = format!("its owner can remove this laptop there (`dat worker controllers rm {me_name}`)");
-    let Some(key) = p.key_bytes() else {
-        println!("couldn't tell {name} to forget this laptop (its pin is malformed): {unreachable}");
-        return Ok(());
-    };
-    let me = super::paired::laptop_key(root)?;
-    let eps = super::paired::endpoints(root, name, &p);
-    match tokio::time::timeout(Duration::from_secs(5), super::link::unpair_client(&eps, &key, &me)).await {
-        Ok(Ok(true)) => println!("told {name} to forget this laptop"),
-        Ok(Err(e)) => match super::paired::classify(name, eps.relay.is_some(), e) {
-            e if e.is::<super::Unpaired>() => println!("{name} had already forgotten this laptop"),
-            e => println!("couldn't reach {name} ({}): {unreachable}", field(&format!("{e:#}"))),
-        },
-        // An answer of no, or none in time: the outcome is unknown, not a refusal.
-        Ok(Ok(false)) | Err(_) => println!("couldn't confirm that {name} forgot this laptop; check `dat worker controllers` on the worker"),
+    let done = remove(root, conn, name, drop_cleanup).await?;
+    println!("{}", done.removed);
+    if let Some(u) = done.unpair {
+        println!("{}", u.message);
     }
     Ok(())
+}
+
+/// What `rm` did: the local removal, then, for a paired worker, how its `unpair` went.
+pub struct Removed {
+    pub removed: String,
+    pub unpair: Option<Unpair>,
+}
+
+/// How telling a removed paired worker to forget this laptop went (decision 7). `outcome`:
+/// `forgotten` (the worker confirmed), `kept` (another profile here still uses the pairing,
+/// decision 14), `unknown` (no confirmation: the worker may or may not have this laptop),
+/// `unreachable`, or `local_error` (this laptop's key can't be used). `message` says what to do.
+#[derive(Debug, serde::Serialize)]
+pub struct Unpair {
+    pub worker: String,
+    pub outcome: &'static str,
+    pub message: String,
+}
+
+/// The local half of `rm`: the entry goes (or the save refuses), then `tell_removed`.
+pub async fn remove(root: &Path, conn: &Connection, name: &str, drop_cleanup: bool) -> Result<Removed> {
+    let v = settings::workers_read(root)?;
+    let mut rows = rows(&v)?;
+    let i = rows.iter().position(|r| r.name == name).with_context(|| format!("no worker {name}"))?;
+    rows.remove(i);
+    let mut save = json!({"profile": v["profile"], "revision": v["revision"], "workers": rows});
+    if drop_cleanup {
+        save["drop_cleanup"] = json!([name]);
+    }
+    let (_, dropped) = settings::workers_save_dropping(root, conn, save)?;
+    let unpair = match dropped.into_iter().find(|(n, _)| n == name) {
+        Some((_, p)) => Some(tell_removed(root, name, &p).await),
+        None => None,
+    };
+    Ok(Removed { removed: format!("removed worker {name}"), unpair })
+}
+
+/// The longest `tell_removed` waits for the worker: `unpair_client`'s own limits (the dial,
+/// handshake and request, then the answer) and a second to spare, so a slow relay is heard.
+const UNPAIR_WAIT: Duration = super::link::HELLO_LIMIT.saturating_add(super::link::UNPAIR_LIMIT).saturating_add(Duration::from_secs(1));
+
+/// Decision 7's best-effort tail once paired worker `name`'s entry `p` is gone here (`dat
+/// worker rm`, or a settings save that dropped it): `unpair`, unless another profile of this
+/// root still uses the pairing (decision 14). Never an error: the entry is gone either way.
+/// Only a confirmed `unpair` reads as the worker having forgotten this laptop (ledger C3, C4).
+pub async fn tell_removed(root: &Path, name: &str, p: &crate::profile::Paired) -> Unpair {
+    let say = |outcome, message: String| Unpair { worker: name.into(), outcome, message };
+    if let Some(other) = other_profile_using(root, &p.key) {
+        return say("kept", format!("kept this laptop's pairing on {name}: profile {other} still uses it"));
+    }
+    let me = match super::paired::laptop_key(root) {
+        Ok(k) => k,
+        Err(e) => return say("local_error", format!("couldn't tell {name} to forget this laptop: its key {} can't be used ({}); \
+            {name}'s owner can remove this laptop there (`dat worker controllers` lists it, `dat worker controllers rm <its name>` removes it)",
+            super::paired::laptop_key_path(root).display(), field(&format!("{e:#}")))),
+    };
+    // The worker may have renamed this laptop (ledger C9): its fingerprint finds it.
+    let hint = format!("{name}'s owner can remove this laptop there: `dat worker controllers` lists it with key {}, \
+        `dat worker controllers rm <its name>` removes it", dat_remote::noise::fingerprint(&me.public));
+    let Some(key) = p.key_bytes() else {
+        return say("unreachable", format!("couldn't tell {name} to forget this laptop (its pin is malformed); {hint}"));
+    };
+    let eps = super::paired::endpoints(root, name, p);
+    match tokio::time::timeout(UNPAIR_WAIT, super::link::unpair_client(&eps, &key, &me)).await {
+        Ok(Ok(true)) => say("forgotten", format!("told {name} to forget this laptop")),
+        // 4401 `unknown controller` is also a worker whose controllers file can't be read for
+        // a moment (it fails closed), and the request never went out: no proof of removal.
+        Ok(Err(e)) => match super::paired::classify(name, eps.relay.is_some(), e) {
+            e if e.is::<super::Unpaired>() => say("unknown", format!("{name} doesn't accept this laptop now, so its removal there \
+                couldn't be confirmed (an unreadable controllers file there looks the same); {hint}")),
+            e => say("unreachable", format!("couldn't reach {name} ({}); {hint}", field(&format!("{e:#}")))),
+        },
+        // An answer of no, or none in time: the outcome is unknown, not a refusal.
+        Ok(Ok(false)) | Err(_) => say("unknown", format!("couldn't confirm that {name} forgot this laptop; {hint}")),
+    }
 }
 
 pub fn drain(root: &Path, conn: &Connection, name: &str, on: bool) -> Result<()> {
@@ -500,9 +555,77 @@ mod tests {
         add_paired(laptop.path(), &conn, "desk", &code.encode(), 1, false).await.unwrap();
         owner.await.unwrap();
         assert_eq!(controllers(&w).len(), 1);
-        rm(laptop.path(), &conn, "desk", false).await.unwrap();
+        let done = remove(laptop.path(), &conn, "desk", false).await.unwrap();
+        assert_eq!(done.unpair.map(|u| (u.outcome, u.message)), Some(("forgotten", "told desk to forget this laptop".into())));
         assert!(controllers(&w).is_empty(), "the worker forgot this laptop");
         assert!(!profile::load(laptop.path(), "t").unwrap().workers.contains_key("desk"));
+    }
+
+    /// Codex I2: a worker whose controllers.json can't be read fails closed (4401 `unknown
+    /// controller`), though this laptop's record is still on its disk. `rm` doesn't call that
+    /// a removal: once the file reads again, the laptop is still a controller there.
+    #[tokio::test]
+    async fn rm_while_the_workers_controllers_file_is_unreadable_confirms_nothing() {
+        let (laptop, conn, w) = laptop_and_worker().await;
+        let (code, owner) = crate::worker::testing::owner_confirms(w.root.path(), false, vec![true]).await;
+        add_paired(laptop.path(), &conn, "desk", &code.encode(), 1, false).await.unwrap();
+        owner.await.unwrap();
+        let file = crate::worker::connector::files::dir(w.root.path()).join(crate::worker::connector::files::CONTROLLERS);
+        let saved = std::fs::read(&file).unwrap();
+        std::fs::write(&file, b"{not json").unwrap();
+        assert!(crate::worker::connector::ctl::notify_changed(w.root.path()).await.is_err(), "the connector failed closed");
+        let done = remove(laptop.path(), &conn, "desk", false).await.unwrap();
+        assert_eq!(done.removed, "removed worker desk");
+        let u = done.unpair.expect("a paired worker hears of it");
+        let fp = dat_remote::noise::fingerprint(&crate::worker::paired::laptop_key(laptop.path()).unwrap().public);
+        assert_eq!(u.outcome, "unknown", "{}", u.message);
+        assert!(u.message.contains("doesn't accept this laptop now") && u.message.contains("couldn't be confirmed")
+            && u.message.contains("dat worker controllers") && u.message.contains(&fp), "{}", u.message);
+        assert!(!u.message.contains("forgotten") && !u.message.contains("had already"), "{}", u.message);
+        std::fs::write(&file, saved).unwrap();
+        assert!(crate::worker::connector::ctl::notify_changed(w.root.path()).await.unwrap());
+        assert_eq!(controllers(&w).len(), 1, "the worker still has this laptop");
+    }
+
+    /// Claude F5: the entry is gone once saved; a laptop key that can't be read afterwards (or
+    /// an unpair that can't start) is a warning, not a failed removal.
+    #[tokio::test]
+    async fn rm_succeeds_when_the_laptops_key_cant_be_read_after_the_save() {
+        let (laptop, conn, w) = laptop_and_worker().await;
+        let (code, owner) = crate::worker::testing::owner_confirms(w.root.path(), false, vec![true]).await;
+        add_paired(laptop.path(), &conn, "desk", &code.encode(), 1, false).await.unwrap();
+        owner.await.unwrap();
+        let key = laptop.path().join("data/worker/client.key");
+        std::fs::remove_file(&key).unwrap();
+        std::fs::create_dir(&key).unwrap(); // unreadable as a key
+        let done = remove(laptop.path(), &conn, "desk", false).await.expect("removed here all the same");
+        let u = done.unpair.unwrap();
+        assert_eq!(u.outcome, "local_error", "{}", u.message);
+        assert!(u.message.contains("client.key") && u.message.contains("dat worker controllers"), "{}", u.message);
+        assert!(!profile::load(laptop.path(), "t").unwrap().workers.contains_key("desk"));
+        assert_eq!(controllers(&w).len(), 1);
+    }
+
+    /// Claude F7: the app removes a worker by saving the list without it; a paired one then
+    /// hears `unpair` as with `dat worker rm`, and the save's answer says how that went.
+    #[tokio::test]
+    async fn a_settings_save_that_drops_a_paired_worker_unpairs_it() {
+        let (laptop, conn, w) = laptop_and_worker().await;
+        let (code, owner) = crate::worker::testing::owner_confirms(w.root.path(), false, vec![true]).await;
+        add_paired(laptop.path(), &conn, "desk", &code.encode(), 1, false).await.unwrap();
+        owner.await.unwrap();
+        add(laptop.path(), &conn, "ssh1", "mrc@desk", "~/w", 1).unwrap();
+        let v = settings::workers_read(laptop.path()).unwrap();
+        let keep: Vec<serde_json::Value> = v["workers"].as_array().unwrap().iter().filter(|r| r["name"] != "desk").cloned().collect();
+        let save = json!({"profile": v["profile"], "revision": v["revision"], "workers": keep});
+        let out = settings::apply(laptop.path(), &conn, "workers-save", save).await.unwrap();
+        assert_eq!(out["unpaired"], json!([{"worker": "desk", "outcome": "forgotten", "message": "told desk to forget this laptop"}]), "{out}");
+        assert_eq!(out["workers"].as_array().unwrap().len(), 1);
+        assert!(controllers(&w).is_empty(), "the worker forgot this laptop");
+        // A save that drops no paired worker says nothing of it.
+        let v = settings::workers_read(laptop.path()).unwrap();
+        let out = settings::apply(laptop.path(), &conn, "workers-save", json!({"profile": v["profile"], "revision": v["revision"], "workers": []})).await.unwrap();
+        assert!(out.get("unpaired").is_none(), "{out}");
     }
 
     /// Decision 14: another profile of this root still uses the worker: no `unpair`.
@@ -567,6 +690,22 @@ mod tests {
         owner.await.unwrap();
         let p = profile::load(laptop.path(), "t").unwrap();
         assert_eq!((p.workers["desk"].paired.as_ref().unwrap().key.as_str(), p.workers["desk"].jobs), (code.worker_pubkey.as_str(), 2));
+    }
+
+    /// Claude F10: a re-pairing whose new root the save refuses (runs are pinned to the entry)
+    /// says to finish or stop them first, not just to run the same command again.
+    #[tokio::test]
+    async fn a_new_root_refused_for_unfinished_runs_says_to_end_them_first() {
+        let (laptop, conn, w) = laptop_and_worker().await;
+        let yaml = format!("workers:\n  desk: {{root: /w, jobs: 2, paired: {{key: {}, direct: '127.0.0.1:9'}}}}\n", B64.encode([5u8; 32]));
+        std::fs::write(laptop.path().join("config/local/t/profile.yaml"), yaml).unwrap();
+        conn.execute_batch(r#"INSERT INTO issues (key, state, ctx, created_at, updated_at) VALUES ('R-1', 'CHUNKS', '{"worker":"desk"}', 1, 1)"#).unwrap();
+        let (code, owner) = crate::worker::testing::owner_confirms(w.root.path(), false, vec![true]).await;
+        let e = add_paired_replacing(laptop.path(), &conn, "desk", &code.encode(), 1, false, true).await.unwrap_err();
+        owner.await.unwrap();
+        let e = format!("{e:#}");
+        assert!(e.contains("unfinished run") && e.contains("finish or stop those runs, then pair again"), "{e}");
+        assert_eq!(profile::load(laptop.path(), "t").unwrap().workers["desk"].root, "/w", "nothing saved");
     }
 
     #[tokio::test]

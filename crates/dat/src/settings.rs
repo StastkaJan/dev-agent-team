@@ -310,6 +310,12 @@ pub fn run_on_refs(root: &Path, profile: &str, local_profile: &str) -> Result<BT
 }
 
 pub fn workers_save(root: &Path, conn: &Connection, input: Value) -> Result<Value> {
+    workers_save_dropping(root, conn, input).map(|(v, _)| v)
+}
+
+/// `workers_save`, and the paired workers the save removed (name, entry): the caller tells each
+/// to forget this laptop (`worker::cli::tell_removed`, decision 7).
+pub fn workers_save_dropping(root: &Path, conn: &Connection, input: Value) -> Result<(Value, Vec<(String, profile::Paired)>)> {
     let save = parse_workers_save(input)?;
     let (name, path) = workers_file(root)?;
     let mut want = BTreeMap::new();
@@ -328,10 +334,14 @@ pub fn workers_save(root: &Path, conn: &Connection, input: Value) -> Result<Valu
     let text = utf8(&path, bytes.as_deref())?;
     let refs = run_on_refs(root, &save.profile, text)?;
     let mut drops = vec![];
+    let mut unpaired = vec![];
     for (n, old) in parse_workers(&path, text)? {
         if !want.contains_key(&n) {
             if let Some(refs) = refs.get(&n) {
                 bail!("worker {n} is the run_on default in {}: change that first", refs.join(", "));
+            }
+            if let Some(p) = &old.paired {
+                unpaired.push((n.clone(), p.clone()));
             }
         }
         if want.get(&n).is_some_and(|w| w.root == old.root) {
@@ -372,7 +382,7 @@ pub fn workers_save(root: &Path, conn: &Connection, input: Value) -> Result<Valu
         tx.commit()?;
         eprintln!("dropped {count} pending cleanup(s) of finished reviews on worker {n}: their checkouts stay on it");
     }
-    workers_read(root)
+    Ok((workers_read(root)?, unpaired))
 }
 
 pub fn read(root: &Path) -> Result<Value> {
@@ -755,7 +765,19 @@ pub async fn apply(root: &Path, conn: &Connection, action: &str, input: Value) -
             read(root)
         }
         "workers" => workers_read(root),
-        "workers-save" => workers_save(root, conn, input),
+        // A paired worker the save removed hears `unpair` (decision 7), as with `dat worker rm`;
+        // `unpaired` says how each went (`worker::cli::Unpair`).
+        "workers-save" => {
+            let (mut v, dropped) = workers_save_dropping(root, conn, input)?;
+            let mut told = vec![];
+            for (name, p) in &dropped {
+                told.push(crate::worker::cli::tell_removed(root, name, p).await);
+            }
+            if !told.is_empty() {
+                v["unpaired"] = serde_json::to_value(&told)?;
+            }
+            Ok(v)
+        }
         _ => bail!("unknown settings action"),
     }
 }

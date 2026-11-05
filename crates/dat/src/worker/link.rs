@@ -667,7 +667,7 @@ pub async fn pair_client(code: &crate::worker::paircode::WorkerCode, me: &Keypai
 }
 
 /// How long the laptop waits for `unpaired`, after the request went out.
-const UNPAIR_LIMIT: Duration = Duration::from_secs(5);
+pub const UNPAIR_LIMIT: Duration = Duration::from_secs(5);
 
 /// The laptop's best-effort `unpair` (spec §5.5): IK under the pinned `key`, the connector
 /// hello, `unpair`, all within `HELLO_LIMIT`; then up to 5 s for the answer.

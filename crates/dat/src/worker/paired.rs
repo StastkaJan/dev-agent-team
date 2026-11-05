@@ -18,7 +18,12 @@ const DIRECT_SKIP: Duration = Duration::from_secs(300);
 pub fn laptop_key(root: &Path) -> Result<Keypair> {
     let dir = root.join("data/worker");
     dat_remote::server::store::ensure_dir(&dir).with_context(|| dir.display().to_string())?;
-    Keypair::load_or_create(&dir.join("client.key"))
+    Keypair::load_or_create(&laptop_key_path(root))
+}
+
+/// Where `laptop_key` keeps this laptop root's key.
+pub fn laptop_key_path(root: &Path) -> PathBuf {
+    root.join("data/worker/client.key")
 }
 
 /// The file whose mtime is when worker `name`'s direct address last failed (decision 2).
