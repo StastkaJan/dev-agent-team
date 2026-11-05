@@ -1497,6 +1497,45 @@ mod tests {
         assert!(j[0].get("pubkey").is_none() && j[0].get("last_hs").is_none(), "{j}");
     }
 
+    /// `dat worker pair` with its answers fed by hand: a line typed before the prompt answers nothing.
+    #[tokio::test]
+    async fn a_line_typed_before_the_prompt_answers_nothing() {
+        let w = PairedWorker::start(true).await;
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        tx.send("y".to_string()).await.unwrap();
+        let root = w.root.path().to_path_buf();
+        let p = tokio::spawn(async move { cli::pair_with(&root, opts(false), crate::db::now() + 300, cli::Answers::from_channel(rx)).await });
+        let pending = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(p) = files::pending(w.root.path(), crate::db::now()) {
+                    return p;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("pair writes its code");
+        let (url, room) = w.relay.clone().unwrap();
+        let code = WorkerCode {
+            worker_pubkey: B64.encode(&w.key.public),
+            secret: Some(pending.secret),
+            exp: Some(pending.exp),
+            relay: Some(url),
+            room: Some(room),
+            direct: None,
+            name: cli::code_name(&hostname()),
+        };
+        let a = attempt(&code, "a");
+        eventually(|| ctl::confirming(w.ctx())).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(files::controllers(&files::dir(w.root.path())).list().unwrap().is_empty(), "the early y confirmed nothing");
+        tx.send("n".to_string()).await.unwrap();
+        let e = tokio::time::timeout(Duration::from_secs(10), a).await.unwrap().unwrap().unwrap_err();
+        assert!(e.downcast_ref::<link::PairRefused>().is_some_and(|r| r.0.contains("declined")), "{e:#}");
+        p.abort();
+        let _ = p.await;
+    }
+
     #[tokio::test]
     async fn the_welcome_names_the_worker_as_its_code_does() {
         let w = PairedWorker::start(false).await;

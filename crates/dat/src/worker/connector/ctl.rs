@@ -132,6 +132,12 @@ pub async fn notify_changed(root: &Path) -> Result<bool> {
     }
 }
 
+/// An attempt is being confirmed (tests wait for it).
+#[cfg(test)]
+pub(crate) fn confirming(ctx: &Ctx) -> bool {
+    ctx.waiter.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.busy)
+}
+
 /// What a pairing attempt hands the open `pair_wait` session.
 pub(super) enum ToCli {
     /// Ask the owner; `answer` gets the y/N (dropped: no answer, a no).

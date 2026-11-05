@@ -308,19 +308,71 @@ fn print_code(o: &PairOpts, code: &WorkerCode) {
     say(o, j, &format!("{}\n{text}\n{what}\n", crate::remote_cli::qr_text(&text)));
 }
 
-/// stdin's lines, read on a thread of its own: a read left waiting never holds up the exit.
-/// The channel closes at EOF.
-fn stdin_lines() -> tokio::sync::mpsc::Receiver<String> {
-    let (tx, rx) = tokio::sync::mpsc::channel(16);
-    std::thread::spawn(move || {
-        for l in std::io::stdin().lines() {
-            let Ok(l) = l else { return };
-            if tx.blocking_send(l).is_err() {
-                return;
+/// The owner's answers: stdin's lines, read on a thread of its own (a read left waiting never
+/// holds up the exit). The channel closes at EOF.
+pub struct Answers {
+    rx: tokio::sync::mpsc::Receiver<String>,
+    /// stdin is a terminal: its pending input can be flushed.
+    tty: bool,
+}
+
+impl Answers {
+    /// Starts reading stdin: before the code is printed, so nothing typed is left unread.
+    pub fn stdin() -> Answers {
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        std::thread::spawn(move || {
+            for l in std::io::stdin().lines() {
+                let Ok(l) = l else { return };
+                if tx.blocking_send(l).is_err() {
+                    return;
+                }
             }
+        });
+        Answers { rx, tty: std::io::IsTerminal::is_terminal(&std::io::stdin()) }
+    }
+
+    #[cfg(test)]
+    pub fn from_channel(rx: tokio::sync::mpsc::Receiver<String>) -> Answers {
+        Answers { rx, tty: false }
+    }
+
+    /// Drops everything typed so far: the lines read, and on a terminal the line being typed.
+    fn discard(&mut self) {
+        if self.tty {
+            let _ = rustix::termios::tcflush(std::io::stdin(), rustix::termios::QueueSelector::IFlush);
         }
-    });
-    rx
+        while self.rx.try_recv().is_ok() {}
+    }
+}
+
+/// When `pair` gives up: the code's end, or later for the commit of a laptop it said yes to,
+/// while that attempt lives.
+struct Deadline {
+    end: tokio::time::Instant,
+    /// The attempt said yes to, and when.
+    yes: Option<(u64, tokio::time::Instant)>,
+}
+
+impl Deadline {
+    fn until(&self) -> tokio::time::Instant {
+        self.yes.map_or(self.end, |(_, t)| self.end.max(t + YES_GRACE))
+    }
+
+    fn said_yes(&mut self, attempt: u64, now: tokio::time::Instant) {
+        self.yes = Some((attempt, now));
+    }
+
+    /// `attempt` was withdrawn: a yes to it commits nothing.
+    fn ended(&mut self, attempt: u64) {
+        if self.yes.is_some_and(|(a, _)| a == attempt) {
+            self.yes = None;
+        }
+    }
+
+    /// A new prompt: one attempt is asked at a time, so the one said yes to ended uncommitted.
+    fn prompt(&mut self) {
+        self.yes = None;
+    }
 }
 
 /// `dat worker pair`: the code, then the owner's y/N for each attempt; deletes pairing.json on every exit.
@@ -334,36 +386,39 @@ pub async fn pair_until(root: &Path, o: PairOpts, until: i64) -> Result<()> {
         print_code(&o, &make_code(root, &o, crate::db::now())?);
         return Ok(());
     }
+    pair_with(root, o, until, Answers::stdin()).await
+}
+
+/// `pair_until` with the owner's answers from `answers`.
+pub async fn pair_with(root: &Path, o: PairOpts, until: i64, mut answers: Answers) -> Result<()> {
     // Before the code is written: a stopped connector fails fast.
     let mut s = ctl::PairSession::open(root, o.replace).await?;
     let _rm = RemovePending(root);
     let code = make_code(root, &o, crate::db::now())?;
     let end = until.min(code.exp.unwrap_or(until));
     print_code(&o, &code);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(end.saturating_sub(crate::db::now()).max(0) as u64);
+    let end = tokio::time::Instant::now() + Duration::from_secs(end.saturating_sub(crate::db::now()).max(0) as u64);
+    let mut deadline = Deadline { end, yes: None };
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
-    // stdin's lines, from a thread started at the first prompt.
-    let mut lines: Option<tokio::sync::mpsc::Receiver<String>> = None;
     // The attempt the owner is being asked about; an answer names it.
     let mut asking: Option<u64> = None;
-    let mut said_yes: Option<tokio::time::Instant> = None;
     loop {
-        let until = said_yes.map_or(deadline, |t| deadline.max(t + YES_GRACE));
         tokio::select! {
             biased;
-            _ = tokio::time::sleep_until(until) => bail!("no laptop paired before the code expired"),
+            _ = tokio::time::sleep_until(deadline.until()) => bail!("no laptop paired before the code expired"),
             _ = &mut ctrl_c => bail!("cancelled"),
             m = s.next() => match m? {
                 Some(ctl::CtlMsg::PairPending { attempt, controller, fingerprint }) => {
-                    // Lines typed before this prompt answer nothing.
-                    let rx = lines.get_or_insert_with(stdin_lines);
-                    while rx.try_recv().is_ok() {}
+                    // Input typed before this prompt answers nothing.
+                    answers.discard();
+                    deadline.prompt();
                     asking = Some(attempt);
                     let j = serde_json::json!({"pending": {"attempt": attempt, "controller": controller, "fingerprint": fingerprint}});
                     say(&o, j, &format!("pair {controller}, laptop key {fingerprint}? [y/N] "));
                 }
                 Some(ctl::CtlMsg::PairWithdrawn { attempt }) => {
+                    deadline.ended(attempt);
                     if asking == Some(attempt) {
                         asking = None;
                         let j = serde_json::json!({"withdrawn": {"attempt": attempt}});
@@ -377,12 +432,13 @@ pub async fn pair_until(root: &Path, o: PairOpts, until: i64) -> Result<()> {
                 Some(_) => {}
                 None => bail!("the connector ended the pairing session (did it restart?)"),
             },
-            l = async { lines.as_mut().expect("started at the prompt").recv().await }, if asking.is_some() => {
+            l = answers.rx.recv(), if asking.is_some() => {
                 let Some(l) = l else { bail!("stdin closed before an answer") };
                 let yes = matches!(l.trim().to_ascii_lowercase().as_str(), "y" | "yes");
-                s.confirm(asking.take().expect("asking"), yes).await?;
+                let attempt = asking.take().expect("asking");
+                s.confirm(attempt, yes).await?;
                 if yes {
-                    said_yes = Some(tokio::time::Instant::now());
+                    deadline.said_yes(attempt, tokio::time::Instant::now());
                 }
             }
         }
@@ -427,5 +483,23 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(d.path().join("data/worker/relay.json")).unwrap().permissions().mode() & 0o777, 0o600);
         assert!(again.contains("restart the connector (`dat worker connector serve`)"), "tests never run systemctl: {again}");
+    }
+
+    /// A yes waits past the code's end for its commit, but not once its attempt was withdrawn.
+    #[test]
+    fn only_a_live_yes_extends_the_wait() {
+        let end = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut d = Deadline { end, yes: None };
+        assert_eq!(d.until(), end);
+        let t = end - Duration::from_secs(1);
+        d.said_yes(1, t);
+        assert_eq!(d.until(), t + YES_GRACE);
+        d.ended(2);
+        assert_eq!(d.until(), t + YES_GRACE, "another attempt's end changes nothing");
+        d.ended(1);
+        assert_eq!(d.until(), end, "a yes to a withdrawn attempt doesn't extend the wait");
+        d.said_yes(3, t);
+        d.prompt();
+        assert_eq!(d.until(), end, "a new prompt means the yes'd attempt ended");
     }
 }
