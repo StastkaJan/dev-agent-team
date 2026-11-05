@@ -4,6 +4,9 @@
 pub mod ops;
 pub mod blobs;
 pub mod cli;
+pub mod connector;
+#[allow(dead_code)] // used by Tasks 5-6
+pub mod paircode;
 pub mod client;
 pub mod daemon;
 pub mod files;

@@ -337,6 +337,14 @@ enum WorkerCmd {
         #[arg(long)]
         undo: bool,
     },
+    /// The worker's connector: relay room, direct listeners, pairing (on the worker).
+    Connector {
+        /// Install and start dat-worker-connector.service (and dat-worker.service if missing).
+        #[arg(long)]
+        systemd: bool,
+        #[command(subcommand)]
+        action: Option<ConnectorCmd>,
+    },
     /// Live status of the workers (all, or those named), each within 15 s, in parallel.
     /// Starts a worker's daemon if it isn't running.
     Status {
@@ -344,6 +352,36 @@ enum WorkerCmd {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum ConnectorCmd {
+    /// Run the connector (the systemd unit's command).
+    Serve,
+    /// The connector's relay room.
+    Relay {
+        #[command(subcommand)]
+        action: ConnectorRelayCmd,
+    },
+    /// Forget every controller and make a new connector key.
+    Rekey {
+        /// Confirm: this removes every controller and cancels their ops.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConnectorRelayCmd {
+    /// Make a room on `url` (a self-hosted dat-relay).
+    Init {
+        url: String,
+        /// Replace the room (every laptop then needs the new endpoints).
+        #[arg(long)]
+        force: bool,
+    },
+    /// The relay URL, the room and the last relay event.
+    Show,
 }
 
 #[derive(Subcommand)]
@@ -434,7 +472,7 @@ enum McpCmd {
 impl WorkerCmd {
     /// Runs on the worker, with the worker's root: no bundle, no profile, no DB.
     fn on_worker(&self) -> bool {
-        matches!(self, WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::GitPipe { .. } | WorkerCmd::SetupImage { .. } | WorkerCmd::SetupLabels)
+        matches!(self, WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::GitPipe { .. } | WorkerCmd::SetupImage { .. } | WorkerCmd::SetupLabels | WorkerCmd::Connector { .. })
     }
 }
 
@@ -497,6 +535,19 @@ async fn main() -> Result<()> {
                 }
                 WorkerCmd::SetupLabels => {
                     println!("{}", worker::setup::Labels::gather(&root).await.to_json());
+                    Ok(())
+                }
+                WorkerCmd::Connector { systemd, action } => {
+                    match (systemd, action) {
+                        (false, Some(ConnectorCmd::Relay { action: ConnectorRelayCmd::Init { url, force } })) => {
+                            println!("{}", worker::connector::cli::relay_init(&root, url, *force)?)
+                        }
+                        (false, Some(ConnectorCmd::Relay { action: ConnectorRelayCmd::Show })) => {
+                            println!("{}", worker::connector::cli::relay_show(&root)?)
+                        }
+                        // Serve is Task 4, rekey Task 6, --systemd Task 7.
+                        _ => bail!("not yet"),
+                    }
                     Ok(())
                 }
                 _ => unreachable!("dispatched above"),
@@ -562,7 +613,7 @@ async fn main() -> Result<()> {
                     std::process::exit(1);
                 }
             }
-            WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::GitPipe { .. } | WorkerCmd::SetupImage { .. } | WorkerCmd::SetupLabels => unreachable!("dispatched above"),
+            WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::GitPipe { .. } | WorkerCmd::SetupImage { .. } | WorkerCmd::SetupLabels | WorkerCmd::Connector { .. } => unreachable!("dispatched above"),
         },
         // Outlives each `App` the loop rebuilds on a settings change.
         Cmd::Serve { max_jobs, model } => { let shared = flow::ServeShared::default(); loop {
@@ -1077,6 +1128,16 @@ fn placement(choice: &host::HostChoice) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connector_commands_run_on_the_worker() {
+        use clap::Parser;
+        for argv in [&["dat", "--root", "/w", "worker", "connector", "relay", "init", "wss://r"][..], &["dat", "--root", "/w", "worker", "connector", "relay", "show"]] {
+            let cli = Cli::try_parse_from(argv).unwrap();
+            let Cmd::Worker { action } = &cli.cmd else { panic!() };
+            assert!(action.on_worker(), "{argv:?}");
+        }
+    }
 
     #[test]
     fn the_git_pipe_answers_to_its_old_name() {

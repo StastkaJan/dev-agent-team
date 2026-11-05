@@ -135,7 +135,7 @@ fn worker_help_hides_the_git_pipe_and_setup_image() {
     let out = Command::new(DAT).args(["worker", "--help"]).output().unwrap();
     let help = String::from_utf8_lossy(&out.stdout);
     assert!(help.contains("daemon") && help.contains("rpc"), "{help}");
-    assert!(!help.contains("relay") && !help.contains("git-pipe") && !help.contains("setup-image") && !help.contains("setup-labels"), "{help}");
+    assert!(!help.lines().any(|l| l.trim_start().starts_with("relay ")) && !help.contains("git-pipe") && !help.contains("setup-image") && !help.contains("setup-labels"), "{help}");
 }
 
 /// A laptop bundle with profile `t`, whose local layer is `local`.
