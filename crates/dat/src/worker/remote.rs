@@ -33,6 +33,11 @@ const PING_EVERY: Duration = ms(200, 10_000);
 const SILENCE_LIMIT: Duration = ms(3_000, 25_000);
 /// One message that takes longer than this to write: the connection is hung.
 const WRITE_STALL: Duration = ms(2_000, 25_000);
+/// A paired transport's silence limit on its decrypted-message clock: past the connector's
+/// 30 s ping, since a slow outgoing line holds back the daemon's pong (spec §6.2).
+const PAIRED_SILENCE_LIMIT: Duration = ms(5_000, 45_000);
+/// Half the 1 Mbit/s floor; 256 KiB/s in tests (decision 11).
+const PAIRED_RATE: u64 = if cfg!(test) { 256 << 10 } else { 64 << 10 };
 const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
 /// Chunks queued for one tunnel's local end.
 pub const TUNNEL_CAP: usize = 64;
@@ -102,6 +107,24 @@ fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
+/// `max(base, ceil(encoded_bytes / rate))`: the bytes as they travel (a line as written,
+/// a blob as base64). R1a's daemon-side `scaled_by` takes **raw** bytes and encodes inside;
+/// this one doesn't, hence the other name.
+fn scaled_encoded(base: Duration, encoded_bytes: u64, rate: u64) -> Duration {
+    base.max(Duration::from_secs(encoded_bytes.div_ceil(rate)))
+}
+
+/// One line's write deadline: `WRITE_STALL`, or scaled on a paired connection.
+fn write_deadline(len: usize, scaled: bool) -> Duration {
+    if scaled { scaled_encoded(WRITE_STALL, len as u64, PAIRED_RATE) } else { WRITE_STALL }
+}
+
+/// The blob collector's limit: 600 s, or scaled by the base64 size on a paired connection.
+fn blob_deadline(size: u64, scaled: bool) -> Duration {
+    let base = Duration::from_secs(600);
+    if scaled { scaled_encoded(base, size.div_ceil(3) * 4, PAIRED_RATE) } else { base }
+}
+
 /// A tunnel's queue between the reader and the tunnel's (bounded) local end.
 struct Fwd {
     tx: mpsc::UnboundedSender<Option<Vec<u8>>>,
@@ -149,6 +172,9 @@ pub struct Conn {
     /// A paired transport's clock: the ms (unix) of the last message that decrypted, which
     /// also counts the connector's pings and bytes of a line still arriving (spec §6.2).
     alive: Option<Arc<AtomicU64>>,
+    /// A paired transport: write and blob deadlines scale with size, and the silence limit
+    /// is `PAIRED_SILENCE_LIMIT` (spec §6.2).
+    scaled: bool,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     child: Mutex<Option<tokio::process::Child>>,
     /// The transport's pid file and the pid in it.
@@ -161,7 +187,7 @@ impl Conn {
         let conn = Arc::new(Conn {
             tx, subs: Mutex::new(HashMap::new()), starts: Mutex::new(HashMap::new()), asks: Mutex::new(HashMap::new()), tunnels: Mutex::new(HashMap::new()),
             fwds: Mutex::new(HashMap::new()), follows: Semaphore::new(FOLLOWS),
-            dead: AtomicBool::new(false), heard_ms: AtomicU64::new(now_ms()), alive, tasks: Mutex::new(vec![]), child: Mutex::new(child),
+            dead: AtomicBool::new(false), heard_ms: AtomicU64::new(now_ms()), scaled: alive.is_some(), alive, tasks: Mutex::new(vec![]), child: Mutex::new(child),
             pid_file,
         });
         let (c1, c2, c3) = (conn.clone(), conn.clone(), conn.clone());
@@ -174,11 +200,12 @@ impl Conn {
             c2.kill();
         });
         // Apart from the writer: a write blocked on a hung peer can't hide the silence.
+        let limit = if conn.scaled { PAIRED_SILENCE_LIMIT } else { SILENCE_LIMIT };
         let watchdog = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(PING_EVERY).await;
                 let silent = now_ms().saturating_sub(c3.last_heard());
-                if silent > SILENCE_LIMIT.as_millis() as u64 {
+                if silent > limit.as_millis() as u64 {
                     eprintln!("worker connection: silent for {:.1} s, reconnecting", silent as f32 / 1000.0);
                     c3.kill();
                     return;
@@ -216,6 +243,7 @@ impl Conn {
     }
 
     async fn write(&self, mut w: BoxWrite, mut rx: mpsc::Receiver<Msg>) {
+        use tokio::io::AsyncWriteExt;
         let mut ping = tokio::time::interval(PING_EVERY);
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ping.tick().await; // the first tick fires at once
@@ -231,11 +259,18 @@ impl Conn {
                     Msg::Ping(n)
                 }
             };
-            match tokio::time::timeout(WRITE_STALL, proto::write_msg(&mut w, &m)).await {
+            let mut line = proto::encode(&m);
+            line.push('\n');
+            let deadline = write_deadline(line.len(), self.scaled);
+            let write = async {
+                w.write_all(line.as_bytes()).await?;
+                w.flush().await
+            };
+            match tokio::time::timeout(deadline, write).await {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => return,
                 Err(_) => {
-                    eprintln!("worker connection: a write stalled for {} s, reconnecting", WRITE_STALL.as_secs_f32());
+                    eprintln!("worker connection: a write stalled for {} s, reconnecting", deadline.as_secs_f32());
                     return;
                 }
             }
@@ -1067,13 +1102,13 @@ impl RemoteExecutor {
             let mut no_events = |_: &Arc<Conn>, _: &Value| Ok(None);
             let run = async {
                 let v = self.call_on(&conn, &id, "blob_get", &args, &mut gate, None, &mut no_events).await;
-                // No bytes will come (a refusal, a failure): `collect` ends now, not after 600 s.
+                // No bytes will come (a refusal, a failure): `collect` ends now, not at its deadline.
                 if !matches!(v, Ok(Some(Verdict::Ok(_)))) {
                     conn.close_tunnel(&id);
                 }
                 v
             };
-            let (bytes, verdict) = tokio::join!(tokio::time::timeout(Duration::from_secs(600), collect), run);
+            let (bytes, verdict) = tokio::join!(tokio::time::timeout(blob_deadline(r.size, conn.scaled), collect), run);
             conn.close_tunnel(&id);
             match (verdict?, bytes) {
                 (Some(Verdict::Ok(_)), Ok(Ok(b))) if b.len() as u64 == r.size && proto::sha256_hex(&b) == r.sha256 => return Ok(b),
@@ -2997,5 +3032,108 @@ exit 0
         assert_eq!(ops, 0, "no op was created");
         assert_eq!(pending_cancels(laptop.path()), 0);
         drop(admin);
+    }
+
+    #[test]
+    fn paired_deadlines_scale_with_size() {
+        let rate = 64 << 10;
+        let stall = Duration::from_secs(25);
+        assert_eq!(scaled_encoded(stall, 1 << 20, rate), stall, "a 1 MiB line keeps 25 s");
+        assert_eq!(scaled_encoded(stall, 4 << 20, rate).as_secs(), 64, "a 4 MiB line at the floor");
+        let blob = scaled_encoded(Duration::from_secs(600), (256u64 << 20).div_ceil(3) * 4, rate); // ceil(5461.3)
+        assert_eq!(blob.as_secs(), 5462, "a 256 MiB blob, as base64");
+        assert_eq!(write_deadline(1 << 20, false), WRITE_STALL);
+        assert_eq!(blob_deadline(1 << 20, false), Duration::from_secs(600));
+        assert_eq!(write_deadline(4 << 20, false), WRITE_STALL, "ssh and command: never scale");
+        assert_eq!(blob_deadline(256 << 20, false), Duration::from_secs(600));
+        assert_eq!(write_deadline(4 << 20, true), scaled_encoded(WRITE_STALL, 4 << 20, PAIRED_RATE));
+        assert_eq!(blob_deadline(256 << 20, true), scaled_encoded(Duration::from_secs(600), (256u64 << 20).div_ceil(3) * 4, PAIRED_RATE));
+    }
+
+    /// Bytes of one line arrive slowly: a paired connection whose clock moves stays up, a plain one dies.
+    #[tokio::test]
+    async fn a_paired_connection_lives_on_decrypted_bytes_not_lines() {
+        for paired in [true, false] {
+            let (ours, mut theirs) = tokio::io::duplex(1 << 16);
+            let (r, w) = tokio::io::split(ours);
+            let alive = paired.then(|| Arc::new(AtomicU64::new(now_ms())));
+            let c = Conn::spawn(BufReader::new(Box::new(r)), Box::new(w), None, None, alive.clone());
+            let feed = tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                for _ in 0..25 {
+                    let _ = theirs.write_all(b"xxxx").await; // never a newline
+                    if let Some(a) = &alive {
+                        a.store(now_ms(), Ordering::SeqCst)
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                theirs
+            });
+            tokio::time::sleep(SILENCE_LIMIT + Duration::from_secs(1)).await;
+            assert_eq!(c.is_dead(), !paired, "paired: {paired}");
+            c.kill();
+            drop(feed.await.unwrap());
+        }
+    }
+
+    /// The connector pings every 30 s and a slow outgoing line holds back the daemon's pong:
+    /// a paired connection's clock gets `PAIRED_SILENCE_LIMIT` (45 s), not `SILENCE_LIMIT`.
+    #[tokio::test]
+    async fn a_paired_connection_gets_the_longer_silence_limit() {
+        assert!(PAIRED_SILENCE_LIMIT > SILENCE_LIMIT + Duration::from_secs(1));
+        let (ours, _theirs) = tokio::io::duplex(1 << 16);
+        let (r, w) = tokio::io::split(ours);
+        let alive = Some(Arc::new(AtomicU64::new(now_ms())));
+        let c = Conn::spawn(BufReader::new(Box::new(r)), Box::new(w), None, None, alive);
+        tokio::time::sleep(SILENCE_LIMIT + Duration::from_millis(500)).await;
+        assert!(!c.is_dead(), "past SILENCE_LIMIT, within the paired one");
+        tokio::time::sleep(PAIRED_SILENCE_LIMIT - SILENCE_LIMIT + Duration::from_millis(500)).await;
+        assert!(c.is_dead(), "past the paired silence limit");
+        c.kill();
+    }
+
+    /// A 2 MiB line toward a reader at 512 KiB/s takes 4 s: past WRITE_STALL (2 s in tests), within the scaled 8 s.
+    #[tokio::test]
+    async fn a_paired_write_gets_the_scaled_deadline() {
+        for paired in [true, false] {
+            let (ours, theirs) = tokio::io::duplex(64 << 10);
+            let (r, w) = tokio::io::split(ours);
+            let alive = paired.then(|| Arc::new(AtomicU64::new(now_ms())));
+            let c = Conn::spawn(BufReader::new(Box::new(r)), Box::new(w), None, None, alive.clone());
+            let (mut tr, mut tw) = tokio::io::split(theirs);
+            // Reads the slow way: 64 KiB every 125 ms, 512 KiB/s.
+            let reader = tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut buf = vec![0u8; 64 << 10];
+                loop {
+                    if matches!(tr.read(&mut buf).await, Ok(0) | Err(_)) {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(125)).await;
+                }
+            });
+            // Keeps both silence clocks fresh, so only the write deadline can end the connection:
+            // a complete line every 500 ms, and the paired clock every 100 ms.
+            let keep = tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                for i in 0..60u64 {
+                    if i % 5 == 0 && tw.write_all(b"{\"pong\":1}\n").await.is_err() {
+                        return;
+                    }
+                    if let Some(a) = &alive {
+                        a.store(now_ms(), Ordering::SeqCst)
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            });
+            assert!(c.send(Msg::Error("e".repeat(2 << 20))).await);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert_eq!(c.is_dead(), !paired, "paired: {paired}");
+            c.kill();
+            for h in [reader, keep] {
+                h.abort();
+                let _ = h.await;
+            }
+        }
     }
 }
