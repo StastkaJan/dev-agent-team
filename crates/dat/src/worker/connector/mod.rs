@@ -171,7 +171,8 @@ type Allowed = HashMap<Vec<u8>, String>;
 
 fn load_allowed(root: &Path) -> Result<Allowed> {
     Ok(files::controllers(&files::dir(root))
-        .list()?
+        .list()
+        .context(files::CONTROLLERS)?
         .into_iter()
         .filter_map(|c| B64.decode(&c.pubkey).ok().map(|k| (k, c.name)))
         .collect())
@@ -224,21 +225,26 @@ impl Drop for LiveConn {
 
 impl Ctx {
     /// Reloads `allowed` from controllers.json; every pump whose key left closes with 4401.
-    /// Blocking file I/O: call it off the runtime.
-    pub(crate) fn refresh(&self) {
+    /// A file that can't be read or parsed fails closed: no key is admitted (and every pump
+    /// closes) until it reads again, and the error is returned. Blocking file I/O: call it off
+    /// the runtime.
+    pub(crate) fn refresh(&self) -> Result<()> {
         let _one = self.refreshing.lock().unwrap_or_else(|e| e.into_inner());
-        match load_allowed(&self.root) {
-            Ok(set) => {
-                self.allowed.send_if_modified(|cur| {
-                    let changed = *cur != set;
-                    if changed {
-                        *cur = set;
-                    }
-                    changed
-                });
+        let (set, out) = match load_allowed(&self.root) {
+            Ok(set) => (set, Ok(())),
+            Err(e) => {
+                log(&format!("{e:#}: no laptop is admitted until it reads again"));
+                (Allowed::new(), Err(e))
             }
-            Err(e) => log(&format!("controllers.json: {e:#}")),
-        }
+        };
+        self.allowed.send_if_modified(|cur| {
+            let changed = *cur != set;
+            if changed {
+                *cur = set;
+            }
+            changed
+        });
+        out
     }
 
     /// Decides an IK handshake before the connector answers it: only a controller's key, and
@@ -485,7 +491,8 @@ fn commit(ctx: &Ctx, secret: &str, key: &[u8], controller: &str) -> Result<Resul
         files::remove_pending_locked(&ctx.root)?;
         Committed { name: d.name, removed, reply }
     };
-    ctx.refresh();
+    // The commit stands; a file that doesn't read back was logged and admits nobody.
+    let _ = ctx.refresh();
     Ok(Ok(done))
 }
 
@@ -614,8 +621,7 @@ async fn unpair<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(ctx: &Arc<Ct
             files::controllers(&dir).remove_key_locked(&k)?;
             files::forget_used_locked(&c.root, Some(&[B64.encode(&k)][..]), crate::db::now())?;
         }
-        c.refresh();
-        Ok(())
+        c.refresh()
     })
     .await
     .map_err(anyhow::Error::from)
@@ -744,19 +750,10 @@ pub(crate) async fn serve_with(root: &Path, listen: Listen, tuning: Tuning, read
     if relay.is_none() && listeners.is_empty() && addrs.is_empty() {
         bail!("nothing to serve: run `dat worker connector relay init <url>`, or set connector.listen in config/local/worker/profile.yaml");
     }
-    // The daemon is dat-worker.service's: wait for it, never start it.
-    let sock = connector_socket_path(root);
-    let mut said = false;
-    while UnixStream::connect(&sock).await.is_err() {
-        if !said {
-            log("waiting for the daemon (dat-worker.service)");
-            said = true;
-        }
-        tokio::time::sleep(tuning.daemon_poll).await;
-    }
-    for a in &addrs {
-        listeners.push(TcpListener::bind(a).await.with_context(|| format!("connector.listen: {a}"))?);
-    }
+    // Held while the connector runs: no other connector unlinks its socket. Bound before the
+    // first read of controllers.json, so a `controllers_changed` from now on is one more refresh
+    // (a `controllers rm` meanwhile never hears "the connector isn't running").
+    let (ctl_listener, _ctl_lock) = bind_ctl(root)?;
     let (spawn, mut jobs) = mpsc::unbounded_channel::<Job>();
     let ctx = Arc::new(Ctx {
         root: root.to_path_buf(),
@@ -774,17 +771,39 @@ pub(crate) async fn serve_with(root: &Path, listen: Listen, tuning: Tuning, read
         spawn,
     });
     let c = ctx.clone();
-    tokio::task::spawn_blocking(move || c.refresh()).await?;
+    // An unreadable file was logged, and admits nobody until it reads again.
+    let _ = tokio::task::spawn_blocking(move || c.refresh()).await?;
     let mut set = tokio::task::JoinSet::new();
     let mut main = HashSet::new();
+    main.insert(set.spawn(ctl::accept_loop(ctx.clone(), ctl_listener)).id());
+    // The daemon is dat-worker.service's: wait for it, never start it. The owner's commands
+    // are served meanwhile.
+    let sock = connector_socket_path(root);
+    let mut said = false;
+    while UnixStream::connect(&sock).await.is_err() {
+        if !said {
+            log("waiting for the daemon (dat-worker.service)");
+            said = true;
+        }
+        let pause = tokio::time::sleep(tuning.daemon_poll);
+        tokio::pin!(pause);
+        loop {
+            tokio::select! {
+                _ = &mut pause => break,
+                Some(job) = jobs.recv() => {
+                    set.spawn(job);
+                }
+            }
+        }
+    }
+    for a in &addrs {
+        listeners.push(TcpListener::bind(a).await.with_context(|| format!("connector.listen: {a}"))?);
+    }
     let mut on = vec![];
     for l in listeners {
         on.push(l.local_addr().map_or("?".into(), |a| a.to_string()));
         main.insert(set.spawn(accept_loop(ctx.clone(), l)).id());
     }
-    // Held while the connector runs: no other connector unlinks its socket.
-    let (ctl_listener, _ctl_lock) = bind_ctl(root)?;
-    main.insert(set.spawn(ctl::accept_loop(ctx.clone(), ctl_listener)).id());
     let mut room = String::new();
     if let Some(cfg) = relay {
         room = format!("; relay room {} on {}", cfg.room()?, cfg.url);
@@ -1087,7 +1106,7 @@ mod tests {
         c.recv().await;
         assert_eq!(w.ctx().sever(b"not a controller").await, 0);
         files::controllers(&files::dir(w.root.path())).remove_key(&laptop.public).unwrap();
-        w.ctx().refresh();
+        w.ctx().refresh().unwrap();
         let t0 = std::time::Instant::now();
         assert_eq!(tokio::time::timeout(Duration::from_secs(10), w.ctx().sever(&laptop.public)).await.unwrap(), 1);
         assert!(t0.elapsed() < DRAIN_LIMIT - Duration::from_secs(2), "the daemon closed its side: {:?}", t0.elapsed());
@@ -1567,6 +1586,43 @@ mod tests {
         let laptop = Keypair::generate();
         w.admit(&laptop, "laptop").await;
         assert_eq!(w.open(&laptop, &w.endpoints(true, false)).await.unwrap().welcome.worker, cli::code_name(&hostname()));
+    }
+
+    /// A controllers.json that can't be read admits nobody, severs the admitted, and the
+    /// owner's command hears the error; readable again, the laptop is admitted again.
+    #[tokio::test]
+    async fn an_unreadable_controllers_file_fails_closed_and_says_so() {
+        let w = PairedWorker::start(true).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        let mut c = LineClient::hello(w.open(&laptop, &w.endpoints(false, true)).await.unwrap(), "x").await;
+        let file = files::dir(w.root.path()).join(files::CONTROLLERS);
+        std::fs::write(&file, b"{not json").unwrap();
+        let e = tokio::time::timeout(Duration::from_secs(20), ctl::notify_changed(w.root.path())).await.unwrap().unwrap_err();
+        assert!(e.to_string().contains("controllers.json"), "{e:#}");
+        assert!(c.recv_eventually_none().await, "the admitted connection was severed");
+        let e = w.open(&laptop, &w.endpoints(false, true)).await.err().unwrap();
+        assert!(e.chain().any(|x| x.downcast_ref::<dat_remote::ws::Refused>().is_some_and(|r| r.0 == "unknown controller")), "{e:#}");
+        std::fs::remove_file(&file).unwrap();
+        w.admit(&laptop, "laptop").await;
+        w.open(&laptop, &w.endpoints(false, true)).await.expect("admitted once the file reads again");
+    }
+
+    /// connector-ctl.sock is bound before controllers.json is first read: a `controllers rm`
+    /// while the connector waits for its daemon is one more refresh, never "not running".
+    #[tokio::test]
+    async fn controllers_changed_is_answered_while_the_connector_waits_for_its_daemon() {
+        let d = tempfile::tempdir().unwrap();
+        cli::relay_init(d.path(), "ws://127.0.0.1:9", false).unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = d.path().to_path_buf();
+        let h = tokio::spawn(async move { serve(&root, Listen::Bound(vec![l]), Tuning { daemon_poll: Duration::from_millis(50), ..Tuning::default() }).await });
+        eventually(|| files::ctl_path(d.path()).exists()).await;
+        let told = tokio::time::timeout(Duration::from_secs(10), ctl::notify_changed(d.path())).await.unwrap();
+        assert!(told.unwrap(), "the waiting connector refreshed");
+        assert!(!h.is_finished());
+        h.abort();
+        let _ = h.await;
     }
 
     #[tokio::test]

@@ -29,7 +29,8 @@ pub enum CtlMsg {
     /// connector → CLI: committed
     Paired { controller: String },
     /// CLI → connector: controllers.json changed; answered `Done(true)` once the removed
-    /// keys' connections are closed and cut off from the daemon.
+    /// keys' connections are closed and cut off from the daemon; `Error` when the file
+    /// didn't read (then nobody is admitted, and every connection was cut off).
     ControllersChanged {},
     Done(bool),
     Error(String),
@@ -225,9 +226,14 @@ async fn session(ctx: Arc<Ctx>, s: UnixStream) {
         CtlMsg::PairWait { .. } => pair_wait(&ctx, r, w).await,
         CtlMsg::ControllersChanged {} => {
             let c = ctx.clone();
-            let _ = tokio::task::spawn_blocking(move || c.refresh()).await;
+            let read = tokio::task::spawn_blocking(move || c.refresh()).await.map_err(anyhow::Error::from).and_then(|r| r);
+            // A failed read admits nobody: every live connection is cut off here as well.
             ctx.sever_revoked().await;
-            let _ = write_msg(&mut w, &CtlMsg::Done(true)).await;
+            let answer = match read {
+                Ok(()) => CtlMsg::Done(true),
+                Err(e) => CtlMsg::Error(format!("{e:#}; no laptop is admitted until it reads again")),
+            };
+            let _ = write_msg(&mut w, &answer).await;
         }
         // `update` is R2's.
         _ => {
