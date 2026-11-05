@@ -274,4 +274,568 @@ mod tests {
         let wrapped = anyhow::Error::from(dat_remote::ws::Refused("unknown controller".into())).context(crate::worker::link::DirectFailed(true));
         assert!(c(wrapped).is::<crate::worker::Unpaired>());
     }
+
+    // ---- Faults through a real relay (spec §8, §12; R1c Task 7) ----
+
+    use crate::executor::{ShippedFile, SyncSpec};
+    use crate::worker::remote::Timing;
+    use dat_core::stream::Signal;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn fast() -> Timing {
+        Timing { base: Duration::from_millis(50), max: Duration::from_millis(200), give_up: Duration::from_secs(30) }
+    }
+
+    /// A laptop root admitted as `laptop` by a worker with a relay.
+    async fn laptop_and_worker() -> (tempfile::TempDir, PairedWorker) {
+        let (laptop, w) = (tempfile::tempdir().unwrap(), PairedWorker::start(true).await);
+        w.admit(&laptop_key(laptop.path()).unwrap(), "laptop").await;
+        (laptop, w)
+    }
+
+    fn executor(laptop: &std::path::Path, p: Paired) -> RemoteExecutor {
+        RemoteExecutor::new("desk", laptop, Transport::Paired(PairedTarget { entry: p }), 2).unwrap().with_timing(fast())
+    }
+
+    fn lines(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("l{i}")).collect()
+    }
+
+    fn job(lines: &[String], gap_ms: u64) -> crate::executor::JobSpec {
+        crate::worker::testing::fake_job(&lines.iter().map(String::as_str).collect::<Vec<_>>(), gap_ms)
+    }
+
+    /// Polls `f` every 20 ms; panics naming `what` after `secs`.
+    async fn until(what: &str, secs: u64, f: impl Fn() -> bool) {
+        let t = Instant::now();
+        while !f() {
+            assert!(t.elapsed() < Duration::from_secs(secs), "no {what} within {secs} s");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn transcript(laptop: &std::path::Path, job: &str) -> String {
+        std::fs::read_to_string(laptop.join("data/jobs").join(job).join("stream.jsonl")).unwrap()
+    }
+
+    fn joined(lines: &[String]) -> String {
+        lines.iter().map(|l| format!("{l}\n")).collect()
+    }
+
+    fn status(w: &PairedWorker, op: &str) -> Option<crate::worker::ops::Status> {
+        w.daemon.daemon.ops.status(op).unwrap()
+    }
+
+    /// Runs a `job(want, gap_ms)` as op `op` on `r`, its lines into `seen`, alongside `fault`.
+    async fn job_with<T>(r: &RemoteExecutor, op: &str, want: &[String], gap_ms: u64, seen: &Mutex<Vec<String>>,
+        fault: impl std::future::Future<Output = T>) -> (anyhow::Result<crate::runner::Outcome>, T) {
+        let mut on_line = |l: &str, _: &Signal| seen.lock().unwrap().push(l.to_string());
+        let exec: &dyn Executor = r;
+        tokio::join!(exec.agent_job(job(want, gap_ms), op, &mut on_line, crate::stack::noop_sink()), fault)
+    }
+
+    fn count(seen: &Mutex<Vec<String>>) -> usize {
+        seen.lock().unwrap().len()
+    }
+
+    #[tokio::test]
+    async fn a_job_survives_a_relay_restart_without_duplicate_lines() {
+        let (laptop, mut w) = laptop_and_worker().await;
+        let r = executor(laptop.path(), entry(&w, false, true));
+        let want = lines(40);
+        let seen = Mutex::new(Vec::new());
+        let (out, before) = job_with(&r, "op-relay", &want, 100, &seen, async {
+            until("5 lines", 20, || count(&seen) >= 5).await;
+            let before = r.live_conn().expect("the job's connection");
+            w.restart_relay().await;
+            before
+        }).await;
+        assert_eq!(out.unwrap().output, Some(json!({"status": "done"})));
+        assert_eq!(seen.into_inner().unwrap(), want, "every line once, in order");
+        assert_eq!(transcript(laptop.path(), "job-1"), joined(&want));
+        let after = r.live_conn().expect("connected again");
+        assert!(!Arc::ptr_eq(&before, &after), "the relay restart dropped the connection");
+        assert_eq!(status(&w, "op-relay"), Some(crate::worker::ops::Status::Done));
+    }
+
+    #[tokio::test]
+    async fn a_job_survives_a_connector_restart() {
+        let (laptop, mut w) = laptop_and_worker().await;
+        let r = executor(laptop.path(), entry(&w, false, true));
+        let want = lines(40);
+        let seen = Mutex::new(Vec::new());
+        let (out, before) = job_with(&r, "op-conn", &want, 100, &seen, async {
+            until("5 lines", 20, || count(&seen) >= 5).await;
+            let before = r.live_conn().expect("the job's connection");
+            w.stop_connector().await;
+            assert_eq!(status(&w, "op-conn"), Some(crate::worker::ops::Status::Running), "the daemon's op runs on");
+            w.start_connector().await;
+            before
+        }).await;
+        assert_eq!(out.unwrap().output, Some(json!({"status": "done"})));
+        assert_eq!(seen.into_inner().unwrap(), want);
+        assert_eq!(transcript(laptop.path(), "job-1"), joined(&want));
+        assert!(!Arc::ptr_eq(&before, &r.live_conn().unwrap()));
+        assert_eq!(status(&w, "op-conn"), Some(crate::worker::ops::Status::Done), "the op never failed");
+    }
+
+    #[tokio::test]
+    async fn revocation_mid_op_escalates_and_keeps_the_op() {
+        let (laptop, w) = laptop_and_worker().await;
+        let r = executor(laptop.path(), entry(&w, false, true));
+        let seen = Mutex::new(Vec::new());
+        let (out, _) = job_with(&r, "op-rev", &lines(100), 100, &seen, async {
+            until("3 lines", 20, || count(&seen) >= 3).await;
+            let said = crate::worker::connector::cli::controllers_rm(w.root.path(), "laptop", true).await.unwrap();
+            assert!(said.contains("its ops run on"), "{said}");
+        }).await;
+        let e = out.expect_err("the job's connection is gone for good");
+        assert!(e.downcast_ref::<crate::worker::Unpaired>().is_some(), "{e:#}");
+        assert!(!crate::worker::settled_err(&e), "not a verdict about the op: {e:#}");
+        assert!(laptop.path().join("data/workers/ops/op-rev.seq").exists(), "the op's seq stays (Flow keeps ctx.remote_op)");
+        let e = r.probe(Duration::from_secs(10)).await.err().unwrap();
+        assert!(e.downcast_ref::<crate::worker::Unpaired>().is_some(), "the next connect: {e:#}");
+        assert_eq!(status(&w, "op-rev"), Some(crate::worker::ops::Status::Running), "the daemon still runs the op");
+    }
+
+    #[tokio::test]
+    async fn a_cancel_during_an_outage_is_delivered_on_the_next_connection() {
+        let (laptop, mut w) = laptop_and_worker().await;
+        let r = executor(laptop.path(), entry(&w, false, true));
+        let pending = laptop.path().join("data/workers/desk/pending-cancels/op-out");
+        let seen = Mutex::new(Vec::new());
+        let (out, _) = job_with(&r, "op-out", &lines(200), 100, &seen, async {
+            until("3 lines", 20, || count(&seen) >= 3).await;
+            w.stop_connector().await;
+            let exec: &dyn Executor = &r;
+            tokio::time::timeout(Duration::from_secs(1), exec.cancel("op-out")).await.expect("cancel returns at once").unwrap();
+            assert!(pending.exists(), "the cancel waits on disk");
+            assert_eq!(status(&w, "op-out"), Some(crate::worker::ops::Status::Running), "nothing reached the worker");
+            w.start_connector().await;
+            r.probe(Duration::from_secs(10)).await.unwrap();
+            until("the op cancelled", 10, || status(&w, "op-out") == Some(crate::worker::ops::Status::Cancelled)).await;
+            until("the pending cancel settled", 10, || !pending.exists()).await;
+        }).await;
+        let e = out.expect_err("a cancelled job fails");
+        assert!(format!("{e:#}").contains("cancelled"), "{e:#}");
+    }
+
+    #[tokio::test]
+    async fn a_phone_room_and_a_worker_room_share_one_relay() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use dat_remote::noise::Link;
+        let (laptop, w) = laptop_and_worker().await;
+        let url = w.relay.as_ref().unwrap().0.clone();
+        let secret = URL_SAFE_NO_PAD.encode([7u8; 32]);
+        let room = dat_relay::room_of_secret(&secret).unwrap();
+        let owner = Arc::new(dat_remote::room::Owner {
+            url: url.clone(), headers: vec![(dat_remote::RELAY_SECRET_HEADER.into(), secret)], paths: dat_remote::room::HOST_PATHS,
+            ping_every: Duration::from_secs(30), idle_after: Duration::from_secs(90), write_timeout: Duration::from_secs(10),
+            backoff_first: Duration::from_millis(50), backoff_max: Duration::from_millis(200), slow_codes: vec![],
+        });
+        let (up_tx, up_rx) = tokio::sync::oneshot::channel();
+        let host = {
+            let owner = owner.clone();
+            tokio::spawn(async move {
+                let mut up = Some(up_tx);
+                let o = owner.clone();
+                owner.run(move |id| {
+                    let o = o.clone();
+                    // The phone host's side: echo the first binary message.
+                    tokio::spawn(async move {
+                        let mut l = dat_remote::ws::WsLink::new(o.dial_data(&id).await.unwrap());
+                        let m = l.recv().await.unwrap().unwrap();
+                        l.send(m).await.unwrap();
+                        let _ = l.recv().await;
+                    });
+                }, move |e| if e == dat_remote::room::Event::Connected {
+                    if let Some(t) = up.take() {
+                        let _ = t.send(());
+                    }
+                }).await;
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), up_rx).await.expect("the phone room registers").unwrap();
+        let r = executor(laptop.path(), entry(&w, false, true));
+        let want = lines(30);
+        let seen = Mutex::new(Vec::new());
+        let (out, echoed) = job_with(&r, "op-share", &want, 100, &seen, async {
+            until("5 lines", 20, || count(&seen) >= 5).await;
+            let mut phone = dat_remote::ws::dial_link(&format!("{url}/v1/phone/{room}")).await.unwrap();
+            phone.send(b"from the phone".to_vec()).await.unwrap();
+            let echoed = tokio::time::timeout(Duration::from_secs(5), phone.recv()).await.expect("the echo within 5 s").unwrap();
+            (echoed, seen.lock().unwrap().len())
+        }).await;
+        host.abort();
+        assert_eq!(echoed.0.as_deref(), Some(&b"from the phone"[..]), "the phone room works");
+        assert!(echoed.1 < want.len(), "the phone talked while the job ran");
+        out.unwrap();
+        assert_eq!(seen.into_inner().unwrap(), want, "the worker room was not disturbed");
+    }
+
+    /// Bytes that don't compress: git sends them as they are.
+    fn noise(n: usize) -> Vec<u8> {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        (0..n).map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        }).collect()
+    }
+
+    #[tokio::test]
+    async fn a_fetch_interrupted_by_a_relay_restart_is_retried() {
+        use crate::worker::testing::{git, repo_with_commits, test_dat_exe};
+        let dat = test_dat_exe();
+        let local = |root: &std::path::Path| -> Arc<dyn Executor> {
+            Arc::new(crate::executor::LocalExecutor { root: root.to_path_buf(), boxes: Default::default(), owned_only: true })
+        };
+        let mut w = PairedWorker::start_with(true, local, dat.clone()).await;
+        let laptop = tempfile::tempdir().unwrap();
+        w.admit(&laptop_key(laptop.path()).unwrap(), "laptop").await;
+        let r = executor(laptop.path(), entry(&w, false, true)).with_pipe_exe(dat);
+        let src = laptop.path().join("src");
+        repo_with_commits(&src, 3);
+        std::fs::write(src.join("big.bin"), noise(20 << 20)).unwrap();
+        git(&src, &["add", "big.bin"]);
+        git(&src, &["commit", "-qm", "big"]);
+        let head = git(&src, &["rev-parse", "HEAD"]);
+        let spec = SyncSpec { repo: "calc".into(), wants: vec![head.clone()], depth: 20, author_name: None, author_email: None,
+            export: String::new(), source: src.clone(), branches: None };
+        r.probe(Duration::from_secs(10)).await.unwrap();
+        let before = r.live_conn().unwrap();
+        let exec: &dyn Executor = &r;
+        let (synced, ()) = tokio::join!(exec.sync_code(&spec), async {
+            until("the fetch's tunnel on the worker", 30, || !w.daemon.daemon.tunnels.lock().unwrap().is_empty()).await;
+            w.restart_relay().await;
+        });
+        synced.unwrap();
+        assert!(!Arc::ptr_eq(&before, &r.live_conn().unwrap()), "the restart dropped the fetch's connection");
+        assert!(crate::worker::tunnel::has_commit(&w.root.path().join("data/repos/remote/calc.git"), &head), "the worker has the commit");
+    }
+
+    /// A loopback "relay front" for the laptop's leg (spec §12 "throttled link", in-process):
+    /// each direction passes a token bucket of `rate` bytes/s at the read, and each chunk is
+    /// released `delay` after it arrived without holding back the next (a delay line). Dropped,
+    /// it closes every connection through it.
+    struct Front {
+        addr: std::net::SocketAddr,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Front {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn shape(mut from: tokio::net::tcp::OwnedReadHalf, mut to: tokio::net::tcp::OwnedWriteHalf, rate: u64, delay: Duration) {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(tokio::time::Instant, Vec<u8>)>(1024);
+        let read = async move {
+            let mut buf = vec![0u8; 16 << 10];
+            let mut clock = tokio::time::Instant::now();
+            loop {
+                let n = match from.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                clock = clock.max(tokio::time::Instant::now()) + Duration::from_secs_f64(n as f64 / rate as f64);
+                tokio::time::sleep_until(clock).await;
+                if tx.send((tokio::time::Instant::now(), buf[..n].to_vec())).await.is_err() {
+                    break;
+                }
+            }
+        };
+        let write = async move {
+            while let Some((at, b)) = rx.recv().await {
+                tokio::time::sleep_until(at + delay).await;
+                if to.write_all(&b).await.is_err() {
+                    return;
+                }
+            }
+            let _ = to.shutdown().await;
+        };
+        tokio::join!(read, write);
+    }
+
+    async fn front(relay: std::net::SocketAddr, rate: u64, delay: Duration) -> Front {
+        // Small socket buffers: the shaper, not the kernel, decides when a write is through.
+        let s = tokio::net::TcpSocket::new_v4().unwrap();
+        s.set_recv_buffer_size(64 << 10).unwrap();
+        s.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let l = s.listen(16).unwrap();
+        let addr = l.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut conns = tokio::task::JoinSet::new();
+            while let Ok((laptop, _)) = l.accept().await {
+                conns.spawn(async move {
+                    let up = tokio::net::TcpSocket::new_v4().unwrap();
+                    up.set_send_buffer_size(64 << 10).unwrap();
+                    let Ok(relay) = up.connect(relay).await else { return };
+                    let ((lr, lw), (rr, rw)) = (laptop.into_split(), relay.into_split());
+                    tokio::join!(shape(lr, rw, rate, delay), shape(rr, lw, rate, delay));
+                });
+            }
+        });
+        Front { addr, task }
+    }
+
+    /// The paired entry through `front` instead of the worker's relay.
+    fn through(w: &PairedWorker, f: &Front) -> Paired {
+        Paired { relay: Some(format!("ws://{}", f.addr)), ..entry(w, false, true) }
+    }
+
+    /// A `files:` shipment of `size` bytes in files of at most 1 MiB (`files::MAX_FILE_BYTES`).
+    fn shipment(dir: &std::path::Path, size: usize) -> (Vec<ShippedFile>, Vec<u8>) {
+        let mut files = vec![];
+        for (i, piece) in noise(size).chunks(crate::worker::files::MAX_FILE_BYTES as usize).enumerate() {
+            let rel = format!("f{i}");
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(&rel), piece).unwrap();
+            files.push(ShippedFile { rel: rel.clone(), size: 0, mode: 0, src: dir.join(&rel) });
+        }
+        crate::worker::files::read_for_shipping(&files).unwrap()
+    }
+
+    /// One `agent_job` whose input carries `size` bytes, as `output.echo`: its input goes up as a
+    /// blob, and its result (the echo) comes down as one.
+    async fn echo_job(r: &RemoteExecutor, op: &str, size: usize) -> anyhow::Result<usize> {
+        let mut spec = job(&lines(1), 0);
+        spec.id = format!("job-{op}");
+        spec.input["output"] = json!({"status": "done", "echo": "e".repeat(size)});
+        let exec: &dyn Executor = r;
+        let out = exec.agent_job(spec, op, &mut |_, _| {}, crate::stack::noop_sink()).await?;
+        Ok(out.output.as_ref().and_then(|o| o["echo"].as_str()).map_or(0, str::len))
+    }
+
+    #[tokio::test]
+    async fn a_slow_link_keeps_deadlines_and_liveness() {
+        let (laptop, w) = laptop_and_worker().await;
+        let f = front(w.relay_addr().unwrap(), 1 << 20, Duration::from_millis(300)).await;
+        let r = executor(laptop.path(), through(&w, &f));
+        r.probe(Duration::from_secs(30)).await.unwrap();
+        let conn = r.live_conn().unwrap();
+
+        // 3 MiB of `files:` (4 MiB as base64): about 4 s, past the 2 s test FILES_DEADLINE.
+        let (manifest, data) = shipment(&laptop.path().join("files"), 3 << 20);
+        let t = Instant::now();
+        r.ship_files("K-1", &manifest, Arc::new(data.clone())).await.unwrap();
+        assert!(t.elapsed() > Duration::from_secs(2), "the link is slow: {:?}", t.elapsed());
+        let staged = w.root.path().join("data/worker/files/K-1");
+        assert_eq!(std::fs::read(staged.join("0")).unwrap(), data[..1 << 20]);
+
+        // One RPC line of about 3.5 MiB, over the 1 MiB duplex: its write waits for the link.
+        let mut big = job(&lines(1), 0);
+        big.id = "job-line".into();
+        big.input["pad"] = json!("p".repeat(3_500_000));
+        let t = Instant::now();
+        let out = r.call("op-line", "agent_job", &serde_json::to_value(big).unwrap(), |_, _| Ok(())).await.unwrap();
+        assert_eq!(out["output"]["pad_len"], json!(3_500_000));
+        assert!(t.elapsed() > Duration::from_secs(2), "{:?}", t.elapsed());
+
+        // A 6 MiB blob up (8 MiB as base64: about 8 s, past the 5 s test BLOB_DEADLINE) and back down.
+        let t = Instant::now();
+        assert_eq!(echo_job(&r, "op-blob", 6 << 20).await.unwrap(), 6 << 20);
+        assert!(t.elapsed() > Duration::from_secs(10), "{:?}", t.elapsed());
+
+        assert!(Arc::ptr_eq(&conn, &r.live_conn().expect("still connected")), "the connection was never killed meanwhile");
+    }
+
+    /// Spec §12's full sizes at the 1 Mbit/s floor with the release scaling; about an hour and a
+    /// half. Alone: `cargo test -p dat --bin dat worker::paired::tests::throttled -- --ignored --test-threads=1`.
+    #[tokio::test]
+    #[ignore]
+    async fn throttled_transfers_at_the_spec_floor() {
+        crate::worker::TEST_SCALE_RATE.store(crate::worker::RELEASE_SCALE_RATE, Ordering::SeqCst);
+        let (laptop, w) = laptop_and_worker().await;
+        let f = front(w.relay_addr().unwrap(), 128 << 10, Duration::from_millis(300)).await;
+        let r = executor(laptop.path(), through(&w, &f));
+        r.probe(Duration::from_secs(30)).await.unwrap();
+        let conn = r.live_conn().unwrap();
+
+        let (manifest, data) = shipment(&laptop.path().join("files"), crate::worker::files::MAX_TOTAL_BYTES as usize);
+        r.ship_files("K-1", &manifest, Arc::new(data)).await.unwrap();
+        eprintln!("throttled: 8 MiB of files: shipped");
+
+        // Four 64 MiB uploads take every blob slot; a fifth, small one waits for one, then finishes.
+        let started = Instant::now();
+        let big = Arc::new(noise(64 << 20));
+        let ends = Arc::new(Mutex::new(Vec::new()));
+        let four = futures_join_all((0..4).map(|_| {
+            let (r, big, ends) = (&r, big.clone(), ends.clone());
+            async move {
+                let res = r.put_blob(big).await;
+                ends.lock().unwrap().push(started.elapsed());
+                res
+            }
+        }));
+        let fifth = async {
+            until("all four uploads holding a blob slot", 600, || w.daemon.daemon.blob_slots_free() == 0).await;
+            let r5 = r.put_blob(Arc::new(b"small".to_vec())).await;
+            (r5, started.elapsed())
+        };
+        let (four, (fifth, fifth_end)) = tokio::join!(four, fifth);
+        for (i, res) in four.iter().enumerate() {
+            eprintln!("throttled: 64 MiB upload {i}: {:?}", res.as_ref().map(|b| b.id.clone()).map_err(|e| format!("{e:#}")));
+        }
+        fifth.unwrap();
+        let first_end = ends.lock().unwrap().iter().min().copied().unwrap();
+        assert!(fifth_end >= first_end, "the fifth upload finished ({fifth_end:?}) only after a slot freed ({first_end:?})");
+
+        // 200 MiB up (the job's input blob) and down (its result).
+        assert_eq!(echo_job(&r, "op-200", 200 << 20).await.unwrap(), 200 << 20);
+        assert!(Arc::ptr_eq(&conn, &r.live_conn().expect("still connected")), "the connection was never killed meanwhile");
+        crate::worker::TEST_SCALE_RATE.store(256 << 10, Ordering::SeqCst);
+    }
+
+    /// `join_all` without the futures crate: each future polled to its end, in order.
+    async fn futures_join_all<F: std::future::Future>(fs: impl Iterator<Item = F>) -> Vec<F::Output> {
+        let mut set: Vec<_> = fs.map(Box::pin).collect();
+        let mut out: Vec<Option<F::Output>> = set.iter().map(|_| None).collect();
+        std::future::poll_fn(|cx| {
+            let mut pending = false;
+            for (f, o) in set.iter_mut().zip(out.iter_mut()) {
+                if o.is_none() {
+                    match f.as_mut().poll(cx) {
+                        std::task::Poll::Ready(v) => *o = Some(v),
+                        std::task::Poll::Pending => pending = true,
+                    }
+                }
+            }
+            if pending { std::task::Poll::Pending } else { std::task::Poll::Ready(()) }
+        })
+        .await;
+        out.into_iter().map(Option::unwrap).collect()
+    }
+
+    #[tokio::test]
+    async fn direct_then_relay_and_back() {
+        let (laptop, mut w) = laptop_and_worker().await;
+        let r = executor(laptop.path(), entry(&w, true, true));
+        let mark = laptop.path().join("data/workers/desk/direct-failed");
+        r.probe(Duration::from_secs(10)).await.unwrap();
+        assert_eq!(link_json(laptop.path())["via"], "direct");
+        // The direct listener goes away; the next connection takes the relay and remembers why.
+        w.stop_connector().await;
+        w.start_connector_elsewhere().await;
+        r.drop_connection();
+        r.probe(Duration::from_secs(10)).await.unwrap();
+        assert_eq!(link_json(laptop.path())["via"], "relay");
+        assert!(mark.exists(), "direct-failed");
+        // Back on its address, and 5 minutes later: direct again, and the mark goes.
+        w.stop_connector().await;
+        w.start_connector().await;
+        let old = std::time::SystemTime::now() - Duration::from_secs(301);
+        std::fs::File::options().write(true).open(&mark).unwrap().set_modified(old).unwrap();
+        r.drop_connection();
+        r.probe(Duration::from_secs(10)).await.unwrap();
+        assert_eq!(link_json(laptop.path())["via"], "direct");
+        assert!(!mark.exists(), "a direct success forgets the failure");
+    }
+
+    /// The daemon's connector.sock moved aside and a forwarder in its place. `stall` stops every
+    /// session open now from passing on what the connector sends (the daemon's reader as if
+    /// stuck); sessions opened later forward as usual.
+    struct StallingSock {
+        open: Arc<Mutex<Vec<Arc<AtomicBool>>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for StallingSock {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    impl StallingSock {
+        fn start(root: &std::path::Path) -> StallingSock {
+            let sock = crate::worker::daemon::connector_socket_path(root);
+            let real = sock.with_extension("real");
+            std::fs::rename(&sock, &real).unwrap();
+            let l = tokio::net::UnixListener::bind(&sock).unwrap();
+            let open: Arc<Mutex<Vec<Arc<AtomicBool>>>> = Arc::default();
+            let task = tokio::spawn({
+                let open = open.clone();
+                async move {
+                    let mut sessions = tokio::task::JoinSet::new();
+                    while let Ok((c, _)) = l.accept().await {
+                        let stalled = Arc::new(AtomicBool::new(false));
+                        open.lock().unwrap().push(stalled.clone());
+                        let real = real.clone();
+                        sessions.spawn(async move {
+                            let Ok(d) = tokio::net::UnixStream::connect(&real).await else { return };
+                            let ((mut cr, mut cw), (mut dr, mut dw)) = (c.into_split(), d.into_split());
+                            let up = async {
+                                let mut buf = vec![0u8; 64 << 10];
+                                while let Ok(n) = cr.read(&mut buf).await {
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    if stalled.load(Ordering::SeqCst) {
+                                        std::future::pending::<()>().await;
+                                    }
+                                    if dw.write_all(&buf[..n]).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                let _ = dw.shutdown().await;
+                                std::future::pending::<()>().await
+                            };
+                            // The session ends (both sides closed) with this direction.
+                            tokio::select! {
+                                _ = up => {}
+                                _ = tokio::io::copy(&mut dr, &mut cw) => {}
+                            }
+                        });
+                    }
+                }
+            });
+            StallingSock { open, task }
+        }
+
+        fn stall(&self) {
+            for s in self.open.lock().unwrap().drain(..) {
+                s.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Spec §6.2: a daemon that stops reading fills the connector's 8 MiB queue, the pump stops
+    /// reading the relay leg, and the relay's 10 s write timeout closes the pair; the laptop's
+    /// reconnect follows the job on from its last seq (spec §12 "a stalled daemon reader").
+    #[tokio::test]
+    async fn a_full_daemon_queue_is_closed_by_the_relays_write_timeout_and_the_job_resumes() {
+        let (laptop, w) = laptop_and_worker().await;
+        let sock = StallingSock::start(w.root.path());
+        let r = executor(laptop.path(), entry(&w, false, true));
+        let want = lines(400); // 20 s: lines keep the laptop's link alive through the stall
+        let seen = Mutex::new(Vec::new());
+        let (out, (took, old)) = job_with(&r, "op-full", &want, 50, &seen, async {
+            until("20 lines", 20, || count(&seen) >= 20).await;
+            let old = r.live_conn().expect("the job's connection");
+            sock.stall();
+            // One line of 20 MiB: more than the queue and the socket buffers on the way, yet
+            // small enough that a debug build decrypts it well within 10 s (with a 96 MiB queue
+            // the connection never closes). Its scaled write deadline (80 s) and the job's lines
+            // keep the laptop's own limits out of it; only the relay can end the connection.
+            let t = Instant::now();
+            let flood = crate::worker::proto::Msg::Chunk { id: "flood".into(), seq: 0, b64: "A".repeat(20 << 20), eof: false };
+            assert!(old.send(flood).await);
+            until("the stalled connection closed", 40, || old.is_dead()).await;
+            let took = t.elapsed();
+            let at = seen.lock().unwrap().len();
+            until("the job's lines on a new connection", 20, || seen.lock().unwrap().len() > at).await;
+            (took, old)
+        }).await;
+        assert!(took >= Duration::from_secs(9) && took < Duration::from_secs(25), "closed after {took:?}: the relay's 10 s write timeout");
+        assert_eq!(out.unwrap().output, Some(json!({"status": "done"})));
+        assert_eq!(seen.into_inner().unwrap(), want, "every line once, in order");
+        assert_eq!(transcript(laptop.path(), "job-1"), joined(&want));
+        assert!(!Arc::ptr_eq(&old, &r.live_conn().unwrap()));
+    }
 }

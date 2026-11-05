@@ -510,9 +510,15 @@ pub(crate) struct PairedWorker {
 impl PairedWorker {
     /// Daemon, relay (when `relay`), connector on 127.0.0.1:0.
     pub async fn start(relay: bool) -> PairedWorker {
+        PairedWorker::start_with(relay, |_| std::sync::Arc::new(FakeExecutor), "/nonexistent/dat".into()).await
+    }
+
+    /// `start`, with the daemon's executor made from the worker root by `exec` and `dat` as its
+    /// `dat` binary (a real `LocalExecutor` for git: code sync, fetch-back).
+    pub async fn start_with(relay: bool, exec: impl FnOnce(&Path) -> std::sync::Arc<dyn crate::executor::Executor>, dat: PathBuf) -> PairedWorker {
         use crate::worker::connector::{cli, files};
         let root = tempfile::tempdir().unwrap();
-        let daemon = crate::worker::daemon::spawn(root.path(), "w", std::sync::Arc::new(FakeExecutor), "/nonexistent/dat".into()).await.unwrap();
+        let daemon = crate::worker::daemon::spawn(root.path(), "w", exec(root.path()), dat).await.unwrap();
         let relay_task = if relay {
             let (addr, h) = run_relay(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
             cli::relay_init(root.path(), &format!("ws://{addr}"), false).unwrap();
@@ -593,8 +599,19 @@ impl PairedWorker {
         self.spawn_connector(l).await;
     }
 
+    /// A connector whose direct listener is on a new 127.0.0.1 port: the old direct address
+    /// refuses connections from now on (`direct` keeps naming it).
+    pub async fn start_connector_elsewhere(&mut self) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        self.spawn_connector(l).await;
+    }
+
+    /// The relay's address (none for a worker without one).
+    pub fn relay_addr(&self) -> Option<std::net::SocketAddr> {
+        self.relay_task.as_ref().map(|(a, _)| *a)
+    }
+
     /// Aborts the relay and runs a new one on the same address; returns once the room is registered again.
-    #[allow(dead_code)] // used by Task 7 and R1c's fault tests
     pub async fn restart_relay(&mut self) {
         let (addr, h) = self.relay_task.take().expect("a worker with a relay");
         h.abort();

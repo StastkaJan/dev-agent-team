@@ -146,7 +146,7 @@ fn scaled_by(base: Duration, raw_bytes: u64, rate: u64) -> Duration {
 
 /// `scaled_by(base, raw, SCALE_RATE)` on a `key:` session; `base` on an SSH one.
 fn deadline_for(me: &Session, base: Duration, raw_bytes: u64) -> Duration {
-    if me.paired { scaled_by(base, raw_bytes, SCALE_RATE) } else { base }
+    if me.paired { scaled_by(base, raw_bytes, super::scale_rate(SCALE_RATE)) } else { base }
 }
 
 /// How long a slot can be held: the first-chunk wait, the receive, a `box_files` turn wait, the finish.
@@ -767,6 +767,12 @@ fn check_ref_branches(branches: &BTreeMap<String, String>, wants: &[String]) -> 
 }
 
 impl Daemon {
+    /// `blob_put` slots free now.
+    #[cfg(test)]
+    pub(crate) fn blob_slots_free(&self) -> usize {
+        self.blob_slots.sem.available_permits()
+    }
+
     /// Paired sessions opened so far: a `via` whose second line was a `hello`.
     #[cfg(test)]
     pub(crate) fn sessions_opened(&self) -> u64 {

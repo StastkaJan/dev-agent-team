@@ -116,13 +116,23 @@ fn scaled_encoded(base: Duration, encoded_bytes: u64, rate: u64) -> Duration {
 
 /// One line's write deadline: `WRITE_STALL`, or scaled on a paired connection.
 fn write_deadline(len: usize, scaled: bool) -> Duration {
-    if scaled { scaled_encoded(WRITE_STALL, len as u64, PAIRED_RATE) } else { WRITE_STALL }
+    if scaled { scaled_encoded(WRITE_STALL, len as u64, super::scale_rate(PAIRED_RATE)) } else { WRITE_STALL }
 }
 
 /// The blob collector's limit: 600 s, or scaled by the base64 size on a paired connection.
 fn blob_deadline(size: u64, scaled: bool) -> Duration {
     let base = Duration::from_secs(600);
-    if scaled { scaled_encoded(base, size.div_ceil(3) * 4, PAIRED_RATE) } else { base }
+    if scaled { scaled_encoded(base, size.div_ceil(3) * 4, super::scale_rate(PAIRED_RATE)) } else { base }
+}
+
+/// `TUNNEL_BYTES_MAX` and `TUNNEL_TOTAL_MAX`; their release values in a test that asked for
+/// the release scaling (`worker::release_scaling`).
+fn tunnel_caps() -> (usize, u64) {
+    #[cfg(test)]
+    if super::release_scaling() {
+        return (64 << 20, 2 << 30);
+    }
+    (TUNNEL_BYTES_MAX, TUNNEL_TOTAL_MAX)
 }
 
 /// A tunnel's queue between the reader and the tunnel's (bounded) local end.
@@ -320,12 +330,13 @@ impl Conn {
             Ok(b) => b,
             Err(e) => return self.fail_tunnel(&mut fwds, &id, &format!("{e:#}")),
         };
-        if f.queued.load(Ordering::SeqCst) + bytes.len() > TUNNEL_BYTES_MAX {
-            return self.fail_tunnel(&mut fwds, &id, &format!("its local end is over {} MiB behind", TUNNEL_BYTES_MAX >> 20));
+        let (bytes_max, total_max) = tunnel_caps();
+        if f.queued.load(Ordering::SeqCst) + bytes.len() > bytes_max {
+            return self.fail_tunnel(&mut fwds, &id, &format!("its local end is over {} MiB behind", bytes_max >> 20));
         }
         f.total += bytes.len() as u64;
-        if f.total > TUNNEL_TOTAL_MAX {
-            return self.fail_tunnel(&mut fwds, &id, &format!("the worker sent over {} MiB through it", TUNNEL_TOTAL_MAX >> 20));
+        if f.total > total_max {
+            return self.fail_tunnel(&mut fwds, &id, &format!("the worker sent over {} MiB through it", total_max >> 20));
         }
         f.queued.fetch_add(bytes.len(), Ordering::SeqCst);
         let _ = f.tx.send(Some(bytes));
@@ -349,7 +360,7 @@ impl Conn {
         self.tunnels.lock().unwrap().remove(id);
     }
 
-    fn is_dead(&self) -> bool {
+    pub(crate) fn is_dead(&self) -> bool {
         self.dead.load(Ordering::SeqCst)
     }
 
@@ -600,7 +611,7 @@ impl RemoteExecutor {
         super::client_id(&self.root)
     }
 
-    fn live_conn(&self) -> Option<Arc<Conn>> {
+    pub(crate) fn live_conn(&self) -> Option<Arc<Conn>> {
         self.current.lock().unwrap().clone().filter(|c| !c.is_dead())
     }
 

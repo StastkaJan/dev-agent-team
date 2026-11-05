@@ -23,6 +23,34 @@ pub mod stale;
 pub mod status;
 pub mod tunnel;
 
+/// Tests: the paired scaling rate both sides read (the laptop's `PAIRED_RATE`, the daemon's
+/// `SCALE_RATE`), 256 KiB/s unless a test sets the release 64 KiB/s (`release_scaling`); that
+/// also lifts the laptop's tunnel caps to their release values. Process-wide: a test that sets
+/// it runs alone (R1c Task 7b).
+#[cfg(test)]
+pub(crate) static TEST_SCALE_RATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(256 << 10);
+
+/// The release scaling rate (half the 1 Mbit/s floor), as `TEST_SCALE_RATE` may be set to.
+#[cfg(test)]
+pub(crate) const RELEASE_SCALE_RATE: u64 = 64 << 10;
+
+/// The paired scaling rate in bytes/s: `default` (the caller's constant), or `TEST_SCALE_RATE` under test.
+pub(crate) fn scale_rate(default: u64) -> u64 {
+    #[cfg(test)]
+    {
+        let _ = default;
+        TEST_SCALE_RATE.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg(not(test))]
+    default
+}
+
+/// Whether a test asked for the release scaling (and caps).
+#[cfg(test)]
+pub(crate) fn release_scaling() -> bool {
+    TEST_SCALE_RATE.load(std::sync::atomic::Ordering::SeqCst) == RELEASE_SCALE_RATE
+}
+
 /// Result text of ops the daemon failed at startup; the laptop maps it to `WorkerRestarted`.
 pub const RESTARTED: &str = "WorkerRestarted: the worker's dat daemon restarted while this op ran";
 
