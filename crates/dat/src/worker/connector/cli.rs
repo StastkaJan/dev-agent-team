@@ -30,7 +30,11 @@ pub fn relay_init(root: &Path, url: &str, force: bool) -> Result<String> {
     Ok(format!("relay {url}\nroom {room}\non the relay: --allow-room {room}\n{}", restart_connector(&real_systemd())))
 }
 
+use crate::update::layout::{Install, Layout};
 use crate::update::sys::{RealSystemd, Systemd, CONNECTOR_UNIT, DAEMON_UNIT};
+
+/// What `dat worker connector --systemd` says on a layout install, having changed nothing (decision 24).
+const MANAGED_BY_SETUP: &str = "this worker's units are managed by `dat worker setup --local`";
 
 /// The user's real systemd, for the commands that run on the worker (never built by a test).
 fn real_systemd() -> RealSystemd {
@@ -53,51 +57,14 @@ pub fn restart_connector(sys: &dyn Systemd) -> String {
 
 /// The units' text, paths checked as `dat remote serve --systemd` checks them; without touching systemd.
 pub fn units(root: &Path, dat: &Path) -> Result<Vec<(&'static str, String)>> {
-    let (dat, root) = (crate::remote_cli::unit_path(dat)?, crate::remote_cli::unit_path(root)?);
-    Ok(vec![
-        (DAEMON_UNIT, crate::worker::setup::systemd_unit(dat, root)),
-        (CONNECTOR_UNIT, crate::worker::setup::connector_unit(dat, root)),
-    ])
-}
-
-/// The `--root` an ExecStart line names.
-fn exec_root(unit: &str) -> Option<&str> {
-    let line = unit.lines().find_map(|l| l.strip_prefix("ExecStart="))?;
-    let mut it = line.split_whitespace();
-    it.find(|t| *t == "--root")?;
-    it.next()
+    crate::update::install::units(root, dat, None)
 }
 
 /// Writes the units into `dir`, after checking every one. An existing dat-worker.service for the
 /// same root is kept; for another root, and any differing or unreadable unit, it is an error
 /// (spec §4.1: one worker root per Unix user).
 fn write_units(dir: &Path, units: &[(&'static str, String)]) -> Result<Vec<String>> {
-    let mut notes = Vec::new();
-    let mut todo = Vec::new();
-    for (name, text) in units {
-        let file = dir.join(name);
-        match std::fs::read_to_string(&file) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => todo.push((name, text)),
-            Err(e) => bail!("can't read {}: {e}; remove it or fix it by hand", file.display()),
-            Ok(old) if old == *text => {}
-            Ok(old) if *name == DAEMON_UNIT => {
-                let (theirs, ours) = (exec_root(&old), exec_root(text));
-                if theirs.is_none() || theirs != ours {
-                    bail!("{} runs the daemon for {}, not {}; a Unix user has one worker root, so remove it or edit it by hand",
-                        file.display(), theirs.unwrap_or("an unknown root"), ours.unwrap_or("?"));
-                }
-                notes.push(format!("your {DAEMON_UNIT} differs but names the same root; it is kept"));
-            }
-            Ok(_) => bail!("{} exists and differs; remove it or edit it by hand", file.display()),
-        }
-    }
-    std::fs::create_dir_all(dir)?;
-    for (name, text) in todo {
-        let tmp = dir.join(format!(".{name}.tmp"));
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, dir.join(name))?;
-    }
-    Ok(notes)
+    crate::update::install::write_units(dir, units, crate::update::install::Differing::Keep)
 }
 
 /// Writes both user units, enables and starts them, and says whether linger is on. A running
@@ -106,7 +73,11 @@ pub async fn systemd(root: &Path, dat: &Path) -> Result<String> {
     let seen = super::probe_daemon(root).await;
     let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME is not set"))?;
     let sys = RealSystemd { home: home.into() };
-    let mut out = systemd_with(root, dat, &seen, &sys)?;
+    let layout = crate::update::layout::Layout::for_process()?;
+    let mut out = systemd_with(root, dat, &layout, &seen, &sys)?;
+    if out == [MANAGED_BY_SETUP] {
+        return Ok(MANAGED_BY_SETUP.into());
+    }
     match sys.linger() {
         Some(true) => out.push("linger is on".into()),
         Some(false) => out.push("without linger the worker goes offline when you log out: `loginctl enable-linger $USER`".into()),
@@ -117,7 +88,11 @@ pub async fn systemd(root: &Path, dat: &Path) -> Result<String> {
 
 /// `systemd`'s units and `systemctl` runs, with what daemon.sock said (`seen`) and the systemd
 /// given: tests pass a fake and touch no real service.
-fn systemd_with(root: &Path, dat: &Path, seen: &super::DaemonSeen, sys: &dyn Systemd) -> Result<Vec<String>> {
+fn systemd_with(root: &Path, dat: &Path, layout: &Layout, seen: &super::DaemonSeen, sys: &dyn Systemd) -> Result<Vec<String>> {
+    // Decision 24: a layout install's units carry its home and run `current`; only setup writes them.
+    if matches!(Install::of_exe(dat, layout), Install::Layout { .. }) {
+        return Ok(vec![MANAGED_BY_SETUP.into()]);
+    }
     // `enable --now` leaves a running daemon as it is: one that can't serve connector.sock
     // would keep the connector waiting.
     if let Some(why) = super::incompatible(seen) {
@@ -596,14 +571,41 @@ mod tests {
     fn systemd_beside_an_older_daemon_says_so_and_touches_nothing() {
         let (root, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let sys = crate::update::testing::FakeSystemd::new(home.path().join(".config/systemd/user"));
+        let layout = Layout { home: home.path().join("dat-worker") };
         let seen = super::super::DaemonSeen::Speaks(2);
-        let e = systemd_with(root.path(), Path::new("/usr/bin/dat"), &seen, &sys).unwrap_err().to_string();
+        let e = systemd_with(root.path(), Path::new("/usr/bin/dat"), &layout, &seen, &sys).unwrap_err().to_string();
         assert!(e.contains("an older dat worker daemon is running for this root") && e.contains("systemctl --user restart dat-worker"), "{e}");
         assert!(sys.calls.lock().unwrap().is_empty() && !home.path().join(".config").exists());
         let seen = super::super::DaemonSeen::Speaks(crate::worker::proto::VERSION);
-        systemd_with(root.path(), Path::new("/usr/bin/dat"), &seen, &sys).unwrap();
+        systemd_with(root.path(), Path::new("/usr/bin/dat"), &layout, &seen, &sys).unwrap();
         assert_eq!(*sys.calls.lock().unwrap(), ["systemctl daemon-reload", "systemctl enable --now dat-worker.service dat-worker-connector.service"]);
         assert!(home.path().join(".config/systemd/user/dat-worker-connector.service").exists());
+    }
+
+    /// Decision 24: on a layout install `--systemd` writes no unit and runs no systemctl, and says
+    /// who manages the units; a checkout's `--systemd` still writes today's units.
+    #[test]
+    fn systemd_on_a_layout_install_changes_nothing() {
+        let (root, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let sys = crate::update::testing::FakeSystemd::new(home.path().join(".config/systemd/user"));
+        let layout = Layout { home: home.path().join("dat-worker") };
+        let v = crate::update::version::Release::parse("0.2.0").unwrap();
+        std::fs::create_dir_all(layout.dat(&v).parent().unwrap()).unwrap();
+        std::fs::write(layout.dat(&v), "").unwrap();
+        layout.swap_current(&v).unwrap();
+        let seen = super::super::DaemonSeen::Speaks(crate::worker::proto::VERSION);
+        for dat in [layout.current_dat(), layout.dat(&v)] {
+            let out = systemd_with(root.path(), &dat, &layout, &seen, &sys).unwrap();
+            assert_eq!(out, [MANAGED_BY_SETUP]);
+            assert_eq!(out[0], "this worker's units are managed by `dat worker setup --local`");
+        }
+        // Even beside an older daemon: nothing to say but that.
+        let old = super::super::DaemonSeen::Speaks(2);
+        assert_eq!(systemd_with(root.path(), &layout.current_dat(), &layout, &old, &sys).unwrap(), [MANAGED_BY_SETUP]);
+        assert!(sys.calls.lock().unwrap().is_empty() && !home.path().join(".config").exists());
+        // A checkout's units are today's text: no Environment= line.
+        let u = units(root.path(), Path::new("/usr/bin/dat")).unwrap();
+        assert!(u.iter().all(|(_, t)| !t.contains("Environment=")));
     }
 
     #[test]

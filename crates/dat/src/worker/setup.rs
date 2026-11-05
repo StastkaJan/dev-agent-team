@@ -268,14 +268,21 @@ pub fn stop_daemon_script(root: &str) -> String {
         echo 'the old daemon did not stop within 10 s' >&2; exit 1")
 }
 
-pub fn systemd_unit(dat: &str, root: &str) -> String {
-    format!("[Unit]\nDescription=dat worker daemon for {root}\n\n[Service]\nExecStart={dat} --root {root} worker daemon\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n")
+/// `Environment=DAT_WORKER_HOME=<home>` under `[Service]`, for a layout install (decision 1).
+fn home_env(home: Option<&str>) -> String {
+    home.map(|h| format!("Environment=DAT_WORKER_HOME={h}\n")).unwrap_or_default()
+}
+
+pub fn systemd_unit(dat: &str, root: &str, home: Option<&str>) -> String {
+    let env = home_env(home);
+    format!("[Unit]\nDescription=dat worker daemon for {root}\n\n[Service]\n{env}ExecStart={dat} --root {root} worker daemon\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n")
 }
 
 /// dat-worker-connector.service: wants and follows dat-worker.service, never starts the daemon itself.
-pub fn connector_unit(dat: &str, root: &str) -> String {
+pub fn connector_unit(dat: &str, root: &str, home: Option<&str>) -> String {
+    let env = home_env(home);
     format!("[Unit]\nDescription=dat worker connector for {root}\nWants=dat-worker.service network-online.target\nAfter=dat-worker.service network-online.target\nStartLimitIntervalSec=0\n\n\
-         [Service]\nExecStart={dat} --root {root} worker connector serve\nRestart=on-failure\nRestartSec=5\n\n\
+         [Service]\n{env}ExecStart={dat} --root {root} worker connector serve\nRestart=on-failure\nRestartSec=5\n\n\
          [Install]\nWantedBy=default.target\n")
 }
 
@@ -566,7 +573,7 @@ pub async fn run(root: &Path, p: &Profile, name: &str, opts: &Opts, emit: &mut d
         match probe_now().await {
             Err(e) => s.fail("systemd", &format!("the worker's shell stopped answering: {e:#}")),
             Ok(now) => match (now.dat_path, now.root) {
-                (Some(d), Some(r)) if unit_word(&d) && unit_word(&r) => match sh(w, &systemd_script(&systemd_unit(&d, &r)), None, SHELL_TIMEOUT).await {
+                (Some(d), Some(r)) if unit_word(&d) && unit_word(&r) => match sh(w, &systemd_script(&systemd_unit(&d, &r, None)), None, SHELL_TIMEOUT).await {
                     Ok(_) => s.ok("systemd", "dat-worker.service enabled; `loginctl enable-linger` on the worker keeps it running after you log out"),
                     Err(e) => s.fail("systemd", &format!("{e:#}")),
                 },
@@ -713,7 +720,7 @@ mod tests {
 
     #[test]
     fn the_connector_unit_is_ordered_after_the_daemon_and_never_starts_it() {
-        let u = connector_unit("/usr/bin/dat", "/home/o/dat-worker");
+        let u = connector_unit("/usr/bin/dat", "/home/o/dat-worker", None);
         assert!(u.contains("Wants=dat-worker.service") && u.contains("After=dat-worker.service"), "{u}");
         assert!(u.contains("ExecStart=/usr/bin/dat --root /home/o/dat-worker worker connector serve\n"), "{u}");
         assert!(u.contains("Restart=on-failure") && u.contains("WantedBy=default.target"));
@@ -950,7 +957,7 @@ mod tests {
 
     #[test]
     fn setup_scripts_never_run_sudo() {
-        let unit = systemd_unit("/home/u/.local/bin/dat", "/home/u/dat-worker");
+        let unit = systemd_unit("/home/u/.local/bin/dat", "/home/u/dat-worker", None);
         assert!(unit.contains("ExecStart=/home/u/.local/bin/dat --root /home/u/dat-worker worker daemon"), "{unit}");
         for s in [probe_script("dat", "~/w"), copy_script("/home/u/.local/bin/dat"), stop_daemon_script("~/w"), systemd_script(&unit)] {
             assert!(!s.contains("sudo"), "{s}");

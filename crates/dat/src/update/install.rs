@@ -1,0 +1,489 @@
+//! Installing a release into the layout and writing its units (spec §9.3 "Units", step 5).
+#![allow(dead_code)] // used by R2b Tasks 6-7 and R2c
+
+use std::path::{Component, Path};
+
+use anyhow::{bail, Context, Result};
+
+use super::layout::{sync_dir, Layout};
+use super::manifest::{Policy, ReleaseInfo};
+use super::sys::{Docker, CONNECTOR_UNIT, DAEMON_UNIT};
+use super::version::Release;
+use crate::worker::status::SETUP_IMAGES;
+
+/// What a source tree must hold to be a release (decision 5).
+const SOURCE_PARTS: [&str; 3] = ["release/policy.json", "images", "target/release/dat-proxy"];
+
+/// Copies the release tree at `asset_root` (an unpacked tarball's `dev-agent-team/`, anywhere)
+/// into `releases/<v>.partial-local/dev-agent-team`, writes `release.json` (decision 4), renames
+/// to `releases/<v>`. Reuses an existing `releases/<v>` whose release.json equals `info`; when
+/// `asset_root` **is** `l.asset_root(v)` (a re-run from `current/…`) it copies nothing.
+pub fn copy_release(l: &Layout, v: &Release, asset_root: &Path, info: &ReleaseInfo) -> Result<()> {
+    let dest = l.release(v);
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    if canon(asset_root) == canon(&l.asset_root(v)) {
+        // Its own tree: only a missing or stale release.json is written.
+        if l.release_info(v).as_ref() != Some(info) {
+            write_release_json(&dest, info)?;
+        }
+        return Ok(());
+    }
+    if l.release_info(v).as_ref() == Some(info) {
+        return Ok(());
+    }
+    let partial = l.partial(v, "local");
+    remove_any(&partial)?;
+    std::fs::create_dir_all(&partial).with_context(|| format!("creating {}", partial.display()))?;
+    let copied = copy_tree(asset_root, asset_root, &partial.join(tree_name(l, v)))
+        .and_then(|()| write_release_json(&partial, info));
+    if let Err(e) = copied {
+        let _ = std::fs::remove_dir_all(&partial);
+        return Err(e.context(format!("copying the release from {}", asset_root.display())));
+    }
+    if dest.symlink_metadata().is_ok() {
+        if l.current().as_ref() == Some(v) {
+            bail!("{} is the current release but holds another release.json; remove {} by hand", dest.display(), l.home.display());
+        }
+        // Out of the way in one step, so `releases/<v>` is never half there.
+        let stale = l.partial(v, "stale");
+        remove_any(&stale)?;
+        std::fs::rename(&dest, &stale).with_context(|| format!("moving {} aside", dest.display()))?;
+        remove_any(&stale)?;
+    }
+    std::fs::rename(&partial, &dest).with_context(|| format!("renaming {} to {}", partial.display(), dest.display()))?;
+    sync_dir(&l.releases())
+}
+
+/// The asset root's name inside `releases/<v>/` (`dev-agent-team`).
+fn tree_name(l: &Layout, v: &Release) -> std::ffi::OsString {
+    l.asset_root(v).file_name().expect("asset_root ends in the tree's name").to_os_string()
+}
+
+/// `release.json` in `release_dir`, atomically.
+fn write_release_json(release_dir: &Path, info: &ReleaseInfo) -> Result<()> {
+    let (tmp, file) = (release_dir.join(".release.json.tmp"), release_dir.join("release.json"));
+    let mut text = serde_json::to_vec_pretty(info)?;
+    text.push(b'\n');
+    std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::File::open(&tmp).and_then(|f| f.sync_all()).with_context(|| format!("syncing {}", tmp.display()))?;
+    std::fs::rename(&tmp, &file).with_context(|| format!("writing {}", file.display()))?;
+    sync_dir(release_dir)
+}
+
+/// Removes a file, link or directory at `p`; a missing one is fine.
+fn remove_any(p: &Path) -> Result<()> {
+    let r = match p.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => Err(e),
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(p),
+        Ok(_) => std::fs::remove_file(p),
+    };
+    r.with_context(|| format!("removing {}", p.display()))
+}
+
+/// Copies directory `from` (inside the tree at `top`) to `to`: files with their modes, directories,
+/// and links whose relative target stays inside the tree; anything else is refused.
+fn copy_tree(top: &Path, from: &Path, to: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir(to).with_context(|| format!("creating {}", to.display()))?;
+    let mut entries = std::fs::read_dir(from).with_context(|| format!("reading {}", from.display()))?
+        .collect::<std::io::Result<Vec<_>>>().with_context(|| format!("reading {}", from.display()))?;
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        let rel = src.strip_prefix(top).unwrap_or(&src);
+        let meta = src.symlink_metadata().with_context(|| format!("reading {}", src.display()))?;
+        let kind = meta.file_type();
+        if kind.is_dir() {
+            copy_tree(top, &src, &dst)?;
+        } else if kind.is_file() {
+            std::fs::copy(&src, &dst).with_context(|| format!("copying {}", rel.display()))?;
+        } else if kind.is_symlink() {
+            let target = std::fs::read_link(&src).with_context(|| format!("reading {}", rel.display()))?;
+            if !stays_inside(rel, &target) {
+                bail!("{} links to {}, outside the release tree", rel.display(), target.display());
+            }
+            std::os::unix::fs::symlink(&target, &dst).with_context(|| format!("linking {}", rel.display()))?;
+            continue;
+        } else {
+            bail!("{} is not a file, directory or link", rel.display());
+        }
+        // After a directory's contents, so a read-only one was writable while it was filled.
+        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(meta.permissions().mode() & 0o7777))
+            .with_context(|| format!("setting the mode of {}", rel.display()))?;
+    }
+    Ok(())
+}
+
+/// Whether a link at `rel` (relative to the tree) with `target` resolves inside the tree, lexically.
+fn stays_inside(rel: &Path, target: &Path) -> bool {
+    let mut depth = rel.components().count().saturating_sub(1);
+    for c in target.components() {
+        match c {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir if depth > 0 => depth -= 1,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Pure (round-1 ab-M6): `v`'s `ReleaseInfo` from the tree's `release/policy.json` and this build's proto.
+pub fn release_info_for(v: &Release, asset_root: &Path) -> Result<ReleaseInfo> {
+    let policy = Policy::read(asset_root)?;
+    Ok(ReleaseInfo {
+        version: v.as_str(),
+        proto: crate::worker::proto::VERSION,
+        auto: policy.auto(v),
+        rollback_to_previous: policy.rollback_to_previous(v),
+        min_updater: policy.min_updater,
+    })
+}
+
+/// This binary's release: `version::this()` and `release_info_for` (decision 5); `Ok(None)` for a dev build.
+pub fn own_release_info(asset_root: &Path) -> Result<Option<(Release, ReleaseInfo)>> {
+    let Some(v) = super::version::this() else { return Ok(None) };
+    let info = release_info_for(&v, asset_root)?;
+    Ok(Some((v, info)))
+}
+
+/// Decision 5's check of a source tree: policy, images, dat-proxy.
+pub fn check_source(asset_root: &Path) -> Result<()> {
+    let missing: Vec<&str> = SOURCE_PARTS.iter().copied().filter(|p| !asset_root.join(p).exists()).collect();
+    if !missing.is_empty() {
+        bail!("{} has no {}: a package install has no updater (spec §9.3): run setup --local from the release tarball",
+            asset_root.display(), missing.join(", "));
+    }
+    Ok(())
+}
+
+/// Retention (spec §9.3, "current and previous, exactly"): removes every `releases/*` not of a
+/// version in `keep`, every `*.partial-*` except `in_flight` (the open attempt's, if any), and
+/// **every** `<image>:dat-<v>` tag whose `v` isn't in `keep`, whether or not its directory still
+/// exists (round-2 ab-N4). Used by `setup --local` and by R2c's commit and rollback.
+pub fn retain(l: &Layout, d: &dyn Docker, keep: &[&Release], in_flight: Option<&Path>) -> Result<()> {
+    let kept = |name: &str| Release::parse(name).is_ok_and(|r| keep.contains(&&r));
+    match std::fs::read_dir(l.releases()) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("reading {}", l.releases().display())),
+        Ok(entries) => {
+            for e in entries {
+                let e = e.with_context(|| format!("reading {}", l.releases().display()))?;
+                let name = e.file_name().to_string_lossy().into_owned();
+                let stays = if name.contains(".partial-") { in_flight == Some(e.path().as_path()) } else { kept(&name) };
+                if !stays {
+                    remove_any(&e.path())?;
+                }
+            }
+        }
+    }
+    for image in SETUP_IMAGES {
+        for tag in d.tags(image, "dat-")? {
+            let Some(v) = tag.strip_prefix("dat-") else { continue };
+            // A `dat-` tag that names no release isn't one of ours.
+            if Release::parse(v).is_ok() && !kept(v) {
+                d.untag(&format!("{image}:{tag}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The two units for `root`, running `dat` (layout: `l.current_dat()`; checkout: its binary),
+/// both with `Environment=DAT_WORKER_HOME=<home>` when `home` is given (decision 1).
+pub fn units(root: &Path, dat: &Path, home: Option<&Path>) -> Result<Vec<(&'static str, String)>> {
+    let (dat, root) = (crate::remote_cli::unit_path(dat)?, crate::remote_cli::unit_path(root)?);
+    let home = home.map(crate::remote_cli::unit_path).transpose()?;
+    Ok(vec![
+        (DAEMON_UNIT, crate::worker::setup::systemd_unit(dat, root, home)),
+        (CONNECTOR_UNIT, crate::worker::setup::connector_unit(dat, root, home)),
+    ])
+}
+
+/// The `--root` an ExecStart line names.
+pub(crate) fn exec_root(unit: &str) -> Option<&str> {
+    let line = unit.lines().find_map(|l| l.strip_prefix("ExecStart="))?;
+    let mut it = line.split_whitespace();
+    it.find(|t| *t == "--root")?;
+    it.next()
+}
+
+/// How an existing unit that differs is handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Differing {
+    Keep,
+    Replace,
+}
+
+/// `Keep` is today's `connector::cli::write_units` exactly (round-1 ab-M5): a differing
+/// `dat-worker.service` of the **same** root is kept with a note, any other differing unit is an
+/// error. `Replace`: a differing unit of the same root is replaced (noted as `replaced <name>`).
+/// Another root's unit is always refused (spec §4.1). Every unit is checked before any is written.
+/// Returns the notes and the replaced units' names.
+pub fn write_units(dir: &Path, units: &[(&'static str, String)], differing: Differing) -> Result<Vec<String>> {
+    let mut notes = Vec::new();
+    let mut todo = Vec::new();
+    for (name, text) in units {
+        let file = dir.join(name);
+        match std::fs::read_to_string(&file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => todo.push((name, text)),
+            Err(e) => bail!("can't read {}: {e}; remove it or fix it by hand", file.display()),
+            Ok(old) if old == *text => {}
+            Ok(old) if *name == DAEMON_UNIT || differing == Differing::Replace => {
+                let (theirs, ours) = (exec_root(&old), exec_root(text));
+                if theirs.is_none() || theirs != ours {
+                    let what = if *name == DAEMON_UNIT { "the daemon" } else { "the connector" };
+                    bail!("{} runs {what} for {}, not {}; a Unix user has one worker root, so remove it or edit it by hand",
+                        file.display(), theirs.unwrap_or("an unknown root"), ours.unwrap_or("?"));
+                }
+                if differing == Differing::Replace {
+                    notes.push(format!("replaced {name}"));
+                    todo.push((name, text));
+                } else {
+                    notes.push(format!("your {DAEMON_UNIT} differs but names the same root; it is kept"));
+                }
+            }
+            Ok(_) => bail!("{} exists and differs; remove it or edit it by hand", file.display()),
+        }
+    }
+    std::fs::create_dir_all(dir)?;
+    for (name, text) in todo {
+        let tmp = dir.join(format!(".{name}.tmp"));
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, dir.join(name))?;
+    }
+    Ok(notes)
+}
+
+/// The units that exist and differ from `units` (shown before the `y` prompt): (name, old, new).
+pub fn differing_units(dir: &Path, units: &[(&'static str, String)]) -> Result<Vec<(String, String, String)>> {
+    let mut out = Vec::new();
+    for (name, text) in units {
+        let file = dir.join(name);
+        match std::fs::read_to_string(&file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => bail!("can't read {}: {e}; remove it or fix it by hand", file.display()),
+            Ok(old) if old == *text => {}
+            Ok(old) => out.push((name.to_string(), old, text.clone())),
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::update::testing::FakeDocker;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    fn v(s: &str) -> Release { Release::parse(s).unwrap() }
+
+    fn info(version: &str) -> ReleaseInfo {
+        ReleaseInfo { version: version.into(), proto: crate::worker::proto::VERSION, min_updater: "0.1.0".into(), auto: true, rollback_to_previous: true }
+    }
+
+    /// A source tree as a release tarball unpacks: dat (0755), dat-proxy, images/, release/policy.json.
+    fn source(dir: &Path) -> PathBuf {
+        let root = dir.join("dev-agent-team");
+        std::fs::create_dir_all(root.join("target/release")).unwrap();
+        std::fs::create_dir_all(root.join("images/box")).unwrap();
+        std::fs::create_dir_all(root.join("release")).unwrap();
+        std::fs::write(root.join("target/release/dat"), "#!dat").unwrap();
+        std::fs::set_permissions(root.join("target/release/dat"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(root.join("target/release/dat-proxy"), "proxy").unwrap();
+        std::fs::write(root.join("images/box/Dockerfile"), "FROM scratch\n").unwrap();
+        std::fs::write(root.join("release/policy.json"), r#"{"min_updater": "0.1.0"}"#).unwrap();
+        root
+    }
+
+    #[test]
+    fn copy_release_lands_whole_or_not_at_all() {
+        let (home, unpacked) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let l = Layout { home: home.path().to_path_buf() };
+        let src = source(unpacked.path());
+        std::os::unix::fs::symlink("../box/Dockerfile", src.join("images/box/Dockerfile.link")).unwrap();
+        std::fs::create_dir_all(src.join("images/other")).unwrap();
+        std::os::unix::fs::symlink("../box/Dockerfile", src.join("images/other/Dockerfile")).unwrap();
+        let i = info("0.2.0");
+        copy_release(&l, &v("0.2.0"), &src, &i).unwrap();
+        let dst = l.asset_root(&v("0.2.0"));
+        assert_eq!(dst, l.home.join("releases/0.2.0/dev-agent-team"));
+        assert_eq!(std::fs::metadata(dst.join("target/release/dat")).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(std::fs::read_to_string(dst.join("images/box/Dockerfile")).unwrap(), "FROM scratch\n");
+        assert_eq!(std::fs::read_link(dst.join("images/other/Dockerfile")).unwrap(), Path::new("../box/Dockerfile"));
+        assert_eq!(std::fs::read_link(dst.join("images/box/Dockerfile.link")).unwrap(), Path::new("../box/Dockerfile"));
+        assert_eq!(l.release_info(&v("0.2.0")), Some(i.clone()));
+        assert!(!l.partial(&v("0.2.0"), "local").exists());
+        assert!(src.join("target/release/dat").exists(), "copied, not moved");
+
+        // The same info again: a no-op (the tree isn't touched).
+        std::fs::write(dst.join("marker"), "").unwrap();
+        copy_release(&l, &v("0.2.0"), &src, &i).unwrap();
+        assert!(dst.join("marker").exists());
+        // A re-run from `current/…` itself copies nothing.
+        copy_release(&l, &v("0.2.0"), &dst, &i).unwrap();
+        assert!(dst.join("marker").exists());
+
+        // A link out of the tree: refused, and no releases/0.3.0.
+        let bad = tempfile::tempdir().unwrap();
+        let bsrc = source(bad.path());
+        std::os::unix::fs::symlink("/etc", bsrc.join("images/etc")).unwrap();
+        let e = copy_release(&l, &v("0.3.0"), &bsrc, &info("0.3.0")).unwrap_err();
+        assert!(format!("{e:#}").contains("images/etc"), "{e:#}");
+        assert!(!l.release(&v("0.3.0")).exists());
+        let left: Vec<_> = std::fs::read_dir(l.releases()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        assert!(left.iter().all(|n| n == "0.2.0" || n == "0.3.0.partial-local"), "{left:?}");
+        // A relative link that climbs out is refused too.
+        std::fs::remove_file(bsrc.join("images/etc")).unwrap();
+        std::os::unix::fs::symlink("../../../x", bsrc.join("images/up")).unwrap();
+        assert!(copy_release(&l, &v("0.3.0"), &bsrc, &info("0.3.0")).is_err());
+        assert!(!l.release(&v("0.3.0")).exists());
+        // A leftover partial is removed first.
+        std::fs::remove_file(bsrc.join("images/up")).unwrap();
+        std::fs::create_dir_all(l.partial(&v("0.3.0"), "local").join("junk")).unwrap();
+        copy_release(&l, &v("0.3.0"), &bsrc, &info("0.3.0")).unwrap();
+        assert!(!l.release(&v("0.3.0")).join("junk").exists() && !l.partial(&v("0.3.0"), "local").exists());
+    }
+
+    #[test]
+    fn release_info_follows_the_trees_policy() {
+        let d = tempfile::tempdir().unwrap();
+        let root = source(d.path());
+        std::fs::write(root.join("release/policy.json"),
+            r#"{"min_updater": "0.2.0", "no_rollback": {"0.3.0": "x"}, "not_auto": {"0.3.0": "x"}}"#).unwrap();
+        let i = release_info_for(&v("0.3.0"), &root).unwrap();
+        assert_eq!(i, ReleaseInfo { version: "0.3.0".into(), proto: crate::worker::proto::VERSION, min_updater: "0.2.0".into(),
+            auto: false, rollback_to_previous: false });
+        let i = release_info_for(&v("0.3.1"), &root).unwrap();
+        assert!(i.auto && i.rollback_to_previous && i.version == "0.3.1");
+        std::fs::remove_file(root.join("release/policy.json")).unwrap();
+        assert!(release_info_for(&v("0.3.1"), &root).is_err());
+    }
+
+    #[test]
+    fn a_package_binary_is_not_a_source() {
+        let d = tempfile::tempdir().unwrap();
+        let root = source(d.path());
+        check_source(&root).unwrap();
+        for missing in ["release/policy.json", "images", "target/release/dat-proxy"] {
+            let d = tempfile::tempdir().unwrap();
+            let root = source(d.path());
+            let p = root.join(missing);
+            if p.is_dir() { std::fs::remove_dir_all(&p).unwrap() } else { std::fs::remove_file(&p).unwrap() }
+            let e = format!("{:#}", check_source(&root).unwrap_err());
+            assert!(e.contains("a package install has no updater (spec §9.3): run setup --local from the release tarball") && e.contains(missing), "{e}");
+        }
+        // `/usr/bin/dat`'s tree is `/`.
+        let e = format!("{:#}", check_source(Path::new("/nonexistent-dat-root")).unwrap_err());
+        assert!(e.contains("a package install has no updater"), "{e}");
+    }
+
+    #[test]
+    fn retain_keeps_current_and_previous_only() {
+        let d = tempfile::tempdir().unwrap();
+        let l = Layout { home: d.path().to_path_buf() };
+        let docker = FakeDocker::new();
+        for r in ["0.1.0", "0.2.0", "0.3.0"] {
+            std::fs::create_dir_all(l.asset_root(&v(r))).unwrap();
+            for image in SETUP_IMAGES {
+                docker.put(&format!("{image}:dat-{r}"), "x");
+            }
+        }
+        let (p4, p3) = (l.partial(&v("0.4.0"), "x"), l.partial(&v("0.3.0"), "y"));
+        std::fs::create_dir_all(&p4).unwrap();
+        std::fs::create_dir_all(&p3).unwrap();
+        docker.put("dat/box:dat-0.0.5", "x");
+        docker.put("dat/box", "x");
+        docker.put("dat/box:staging-a", "x");
+        docker.put("other/img:dat-0.1.0", "x");
+        retain(&l, &docker, &[&v("0.3.0"), &v("0.2.0")], Some(&p4)).unwrap();
+        let left = |l: &Layout| {
+            let mut n: Vec<_> = std::fs::read_dir(l.releases()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            n.sort();
+            n
+        };
+        assert_eq!(left(&l), ["0.2.0", "0.3.0", "0.4.0.partial-x"], "the open attempt's partial stays");
+        retain(&l, &docker, &[&v("0.3.0"), &v("0.2.0")], None).unwrap();
+        assert_eq!(left(&l), ["0.2.0", "0.3.0"]);
+        let tags: Vec<String> = docker.tags.lock().unwrap().keys().cloned().collect();
+        let mut want: Vec<String> = ["dat/box", "dat/box:staging-a", "other/img:dat-0.1.0"].map(String::from).to_vec();
+        for image in SETUP_IMAGES {
+            for r in ["0.2.0", "0.3.0"] {
+                want.push(format!("{image}:dat-{r}"));
+            }
+        }
+        want.sort();
+        assert_eq!(tags, want);
+        // Nothing to retain from is fine.
+        let empty = tempfile::tempdir().unwrap();
+        retain(&Layout { home: empty.path().into() }, &docker, &[&v("0.3.0")], None).unwrap();
+    }
+
+    #[test]
+    fn units_carry_the_home() {
+        let (root, home) = (Path::new("/home/o/dat-worker"), Path::new("/home/o/.local/share/dat-worker"));
+        let dat = Path::new("/home/o/.local/share/dat-worker/current/dev-agent-team/target/release/dat");
+        let u = units(root, dat, Some(home)).unwrap();
+        assert_eq!(u.iter().map(|(n, _)| *n).collect::<Vec<_>>(), [DAEMON_UNIT, CONNECTOR_UNIT]);
+        for (name, text) in &u {
+            let env: Vec<_> = text.lines().filter(|l| l.starts_with("Environment=")).collect();
+            assert_eq!(env, ["Environment=DAT_WORKER_HOME=/home/o/.local/share/dat-worker"], "{name}");
+            let service = text.split("\n[Service]\n").nth(1).unwrap().split("\n[").next().unwrap();
+            assert!(service.contains("Environment=DAT_WORKER_HOME=") && service.contains(&format!("ExecStart={}", dat.display())), "{text}");
+            assert_eq!(exec_root(text), Some("/home/o/dat-worker"));
+        }
+        let plain = units(root, Path::new("/usr/bin/dat"), None).unwrap();
+        assert_eq!(plain[0].1, crate::worker::setup::systemd_unit("/usr/bin/dat", "/home/o/dat-worker", None));
+        assert!(plain.iter().all(|(_, t)| !t.contains("Environment=")), "today's text");
+        assert!(units(root, dat, Some(Path::new("/home/my home"))).is_err());
+    }
+
+    #[test]
+    fn keep_and_replace_do_what_they_say() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let (w, other) = (Path::new("/w"), Path::new("/other"));
+        let checkout = units(w, Path::new("/src/target/release/dat"), None).unwrap();
+        write_units(dir, &checkout, Differing::Keep).unwrap();
+        let layout = units(w, Path::new("/h/current/dev-agent-team/target/release/dat"), Some(Path::new("/h"))).unwrap();
+        let read = |n: &str| std::fs::read_to_string(dir.join(n)).unwrap();
+        let diff = differing_units(dir, &layout).unwrap();
+        assert_eq!(diff.iter().map(|(n, _, _)| n.as_str()).collect::<Vec<_>>(), [DAEMON_UNIT, CONNECTOR_UNIT]);
+        assert_eq!((&diff[0].1, &diff[0].2), (&checkout[0].1, &layout[0].1));
+
+        // Keep, the daemon unit alone differing: kept with today's note.
+        let notes = write_units(dir, &[layout[0].clone()], Differing::Keep).unwrap();
+        assert_eq!(notes, [format!("your {DAEMON_UNIT} differs but names the same root; it is kept")]);
+        assert_eq!(read(DAEMON_UNIT), checkout[0].1);
+        // Keep with a differing connector unit: refused, nothing written.
+        let e = write_units(dir, &layout, Differing::Keep).unwrap_err().to_string();
+        assert!(e.contains(CONNECTOR_UNIT) && e.contains("exists and differs"), "{e}");
+        assert_eq!(read(DAEMON_UNIT), checkout[0].1);
+
+        // Replace: both written.
+        let notes = write_units(dir, &layout, Differing::Replace).unwrap();
+        assert_eq!(notes, [format!("replaced {DAEMON_UNIT}"), format!("replaced {CONNECTOR_UNIT}")]);
+        assert_eq!((read(DAEMON_UNIT), read(CONNECTOR_UNIT)), (layout[0].1.clone(), layout[1].1.clone()));
+        assert!(differing_units(dir, &layout).unwrap().is_empty());
+        assert!(write_units(dir, &layout, Differing::Replace).unwrap().is_empty(), "same text: nothing to say");
+
+        // Another root: refused even with Replace, naming /w, nothing written.
+        let elsewhere = units(other, Path::new("/h/current/dev-agent-team/target/release/dat"), Some(Path::new("/h"))).unwrap();
+        for mode in [Differing::Keep, Differing::Replace] {
+            let e = write_units(dir, &elsewhere, mode).unwrap_err().to_string();
+            assert!(e.contains("/w") && e.contains("one worker root"), "{mode:?}: {e}");
+            assert_eq!(read(DAEMON_UNIT), layout[0].1);
+        }
+        // Another root's connector unit alone is refused too, under Replace.
+        std::fs::remove_file(dir.join(DAEMON_UNIT)).unwrap();
+        let e = write_units(dir, &elsewhere, Differing::Replace).unwrap_err().to_string();
+        assert!(e.contains("/w") && e.contains("one worker root"), "{e}");
+        assert!(!dir.join(DAEMON_UNIT).exists(), "checked before writing");
+        // An unreadable unit is an error under Replace as well.
+        std::fs::write(dir.join(CONNECTOR_UNIT), [0xff, 0xfe]).unwrap();
+        assert!(write_units(dir, &layout, Differing::Replace).is_err());
+        assert_eq!(std::fs::read(dir.join(CONNECTOR_UNIT)).unwrap(), [0xff, 0xfe]);
+    }
+}
