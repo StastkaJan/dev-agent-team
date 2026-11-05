@@ -1388,8 +1388,8 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "workers:\n  desk:\n    ssh: mrc@desk.lan\n    root: ~/w\n    jobs: 3\n");
     }
 
-    #[test]
-    fn workers_save_validates_and_keeps_workers_with_runs() {
+    #[tokio::test]
+    async fn workers_save_validates_and_keeps_workers_with_runs() {
         let (tmp, conn) = workers_bundle("workers:\n  desk: {ssh: mrc@desk.lan, root: ~/w}\n");
         let rev = || workers_read(tmp.path()).unwrap()["revision"].clone();
         let e = format!("{:#}", workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": rev(), "workers": [worker_row("x", "nohost", "~/w")]})).unwrap_err());
@@ -1418,9 +1418,9 @@ mod tests {
         conn.execute("INSERT INTO cleanup (key, gen, host, root, created_at) VALUES ('R-2', 1, 'lab', '~/w', 0)", []).unwrap();
         // A checkout on lab whose op ran on desk: only the op is gone with desk.
         conn.execute("INSERT INTO cleanup (key, gen, host, root, op, op_worker, created_at) VALUES ('R-3', 1, 'lab', '~/w', 'op9', 'desk', 0)", []).unwrap();
-        let e = crate::worker::cli::rm(tmp.path(), &conn, "desk", false).unwrap_err().to_string();
+        let e = crate::worker::cli::rm(tmp.path(), &conn, "desk", false).await.unwrap_err().to_string();
         assert!(e.contains("--drop-cleanup"), "{e}");
-        crate::worker::cli::rm(tmp.path(), &conn, "desk", true).unwrap();
+        crate::worker::cli::rm(tmp.path(), &conn, "desk", true).await.unwrap();
         assert!(!profile::load(tmp.path(), "t").unwrap().workers.contains_key("desk"));
         let left: Vec<(String, String, Option<String>, Option<String>)> = conn.prepare("SELECT key, host, op, op_worker FROM cleanup ORDER BY key").unwrap()
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(|r| r.unwrap()).collect();

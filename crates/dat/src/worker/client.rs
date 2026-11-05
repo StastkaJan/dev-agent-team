@@ -111,6 +111,8 @@ pub struct ToolConn {
     pub worker: String,
     /// One ping's round trip, right after the handshake.
     pub rtt: Duration,
+    /// A paired worker's path for this connection; `None` for ssh and `command:`.
+    pub via: Option<dat_remote::endpoint::Via>,
     tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
     stderr: Arc<Mutex<Vec<u8>>>,
@@ -133,8 +135,15 @@ impl Drop for ToolConn {
 
 impl ToolConn {
     /// Opens worker `w`'s transport (`Worker::transport_argv`), its stderr redacted of
-    /// `transport_secrets`. Every caller that has a `Worker` uses this.
-    pub async fn connect(name: &str, w: &Worker, client: &str) -> Result<ToolConn> {
+    /// `transport_secrets`; a paired worker through `paired::open` (no child process, never
+    /// `link.json`), with `via` set. Every caller that has a `Worker` uses this.
+    pub async fn connect(root: &std::path::Path, name: &str, w: &Worker, client: &str) -> Result<ToolConn> {
+        if let Some(p) = &w.paired {
+            let o = super::paired::open(root, name, p).await?;
+            let mut c = Self::over_group(name, o.r, o.w, client, None, Default::default()).await?;
+            c.via = Some(o.via);
+            return Ok(c);
+        }
         Self::open_redacting(name, &w.transport_argv(), client, transport_secrets(w)).await
     }
 
@@ -227,7 +236,7 @@ impl ToolConn {
                 }
             }
         });
-        let mut c = ToolConn { worker, rtt: Duration::ZERO, tx, rx, stderr, secrets: vec![], tail_cap: STDERR_TAIL, asked: 0,
+        let mut c = ToolConn { worker, rtt: Duration::ZERO, via: None, tx, rx, stderr, secrets: vec![], tail_cap: STDERR_TAIL, asked: 0,
             _child: child, tasks: vec![writer.abort_handle(), reader.abort_handle()] };
         let sent = Instant::now();
         c.send(Msg::Ping(1)).await?;

@@ -479,13 +479,18 @@ pub struct WorkerStatus {
     /// worker takes no run until `dat worker setup` rebuilds them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stale_images: Vec<String>,
+    /// A paired worker: its owner fixes images there (`dat worker setup --local`).
+    pub paired: bool,
+    /// A paired worker's path for the probe's connection: `direct` or `relay`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
 }
 
 impl WorkerStatus {
     /// This laptop's verdict on the worker's images (`worker::stale`), kept for `dat hosts`.
     pub fn judge_images(&mut self, root: &Path) {
         if let Some(cap) = self.capacity.as_mut() {
-            if let super::stale::Verdict::Stale(st) = super::stale::judge(root, &self.name, cap) {
+            if let super::stale::Verdict::Stale(st) = super::stale::judge(root, &self.name, cap, self.paired) {
                 self.stale_images = st;
             }
         }
@@ -562,11 +567,11 @@ fn unaskable(gate: Option<&str>, stack: Option<&StackNeeds>) -> Option<String> {
 /// its `ConnectTimeout=10`, a LAN takes milliseconds), auth, hello and ping, then the worker's
 /// gather, cut at its 8 s `GATHER_LIMIT`. A connect slower than about 7 s turns the worker's
 /// answer into "no answer within 15 s".
-pub async fn probe(name: &str, w: &Worker, args: &StatusArgs, own: &BTreeMap<String, Runnable>, client: &str, limit: Duration) -> WorkerStatus {
-    let mut s = WorkerStatus { name: name.into(), drain: w.drain, jobs: w.jobs, ..Default::default() };
+pub async fn probe(root: &Path, name: &str, w: &Worker, args: &StatusArgs, own: &BTreeMap<String, Runnable>, client: &str, limit: Duration) -> WorkerStatus {
+    let mut s = WorkerStatus { name: name.into(), drain: w.drain, jobs: w.jobs, paired: w.paired.is_some(), ..Default::default() };
     let deadline = Instant::now() + limit;
     let late = || format!("no answer within {} s (a daemon that is just starting can take up to 90 s)", limit.as_secs());
-    let mut c = match tokio::time::timeout_at(deadline, ToolConn::connect(name, w, client)).await {
+    let mut c = match tokio::time::timeout_at(deadline, ToolConn::connect(root, name, w, client)).await {
         Err(_) => {
             s.error = Some(late());
             return s;
@@ -584,6 +589,7 @@ pub async fn probe(name: &str, w: &Worker, args: &StatusArgs, own: &BTreeMap<Str
     };
     s.reachable = true;
     s.rtt_ms = Some(c.rtt.as_millis() as u64);
+    s.via = c.via.map(|v| v.as_str().to_string());
     match tokio::time::timeout_at(deadline, c.status(args)).await {
         Err(_) => s.error = Some(late()),
         Ok(Err(e)) => s.error = Some(format!("{e:#}")),
@@ -606,7 +612,7 @@ pub async fn status_all(root: &Path, p: &Profile, only: &[String], limit: Durati
         let (args, own, client) = (args.clone(), own.clone(), client.clone());
         let root = root.to_path_buf();
         set.spawn(async move {
-            let mut s = probe(&name, &w, &args, &own, &client, limit).await;
+            let mut s = probe(&root, &name, &w, &args, &own, &client, limit).await;
             s.judge_images(&root);
             (i, s)
         });
@@ -618,7 +624,7 @@ pub async fn status_all(root: &Path, p: &Profile, only: &[String], limit: Durati
         }
     }
     out.into_iter().zip(picked).map(|(s, (name, w))| s.unwrap_or(WorkerStatus {
-        name, drain: w.drain, jobs: w.jobs, error: Some("the status probe failed".into()), ..Default::default()
+        name, drain: w.drain, jobs: w.jobs, paired: w.paired.is_some(), error: Some("the status probe failed".into()), ..Default::default()
     })).collect()
 }
 
@@ -632,8 +638,11 @@ pub fn doctor_rows(s: &WorkerStatus) -> Vec<Value> {
     };
     let failing: Vec<&Check> = c.checks.iter().filter(|x| !x.ok).collect();
     let mut rows = vec![match failing.first() {
-        Some(f) => json!({"name": name, "ok": false, "detail": format!("{}: {} ({} check(s) fail; `dat worker setup {}` fixes what it can)",
-            clean(&f.name), clean(&f.detail), failing.len(), s.name)}),
+        Some(f) => {
+            let fix = if s.paired { "its owner's `dat worker setup --local` there fixes what it can".to_string() }
+                else { format!("`dat worker setup {}` fixes what it can", s.name) };
+            json!({"name": name, "ok": false, "detail": format!("{}: {} ({} check(s) fail; {fix})", clean(&f.name), clean(&f.detail), failing.len())})
+        }
         None => json!({"name": name, "ok": true, "detail": clean(&summary(s))}),
     }];
     let no: Vec<String> = c.repos.iter().filter(|(_, r)| !r.ok).map(|(n, r)| format!("{}: {}", clean(n), clean(&r.why))).collect();
@@ -668,7 +677,8 @@ pub fn summary(s: &WorkerStatus) -> String {
     };
     let gib = crate::stack::gib;
     let docker = c.docker.as_deref().map_or("no Docker".to_string(), |v| format!("Docker {v}"));
-    let mut line = format!("reachable in {} ms, dat {}, {docker}, {}, boxes {}/{} ({} of {}), jobs {}/{} from here ({} on the worker{})",
+    let via = s.via.as_deref().map_or(String::new(), |v| format!(" via {v}"));
+    let mut line = format!("reachable in {} ms{via}, dat {}, {docker}, {}, boxes {}/{} ({} of {}), jobs {}/{} from here ({} on the worker{})",
         s.rtt_ms.unwrap_or(0), c.version, if c.sysbox { "Sysbox" } else { "no Sysbox" }, c.boxes.running, c.boxes.max,
         gib(c.boxes.used), gib(c.boxes.budget), c.jobs.mine, s.jobs, c.jobs.running,
         c.jobs.max.map_or(String::new(), |m| format!(", max {m}")));
@@ -680,7 +690,8 @@ pub fn summary(s: &WorkerStatus) -> String {
         line += &format!("; not runnable: {}", names(false));
     }
     if !s.stale_images.is_empty() {
-        line += &format!("; stale images: {} (`dat worker setup {}`)", s.stale_images.join(", "), s.name);
+        let fix = if s.paired { format!("its owner runs `dat worker setup --local` on {}", s.name) } else { format!("`dat worker setup {}`", s.name) };
+        line += &format!("; stale images: {} ({fix})", s.stale_images.join(", "));
     }
     let failing = c.checks.iter().filter(|x| !x.ok).count();
     if failing > 0 {
@@ -695,7 +706,7 @@ mod tests {
     const GB: u64 = 1 << 30;
 
     fn seen(cap: Option<Capacity>, error: Option<&str>) -> WorkerStatus {
-        WorkerStatus { name: "desk".into(), jobs: 3, reachable: cap.is_some(), rtt_ms: Some(4), error: error.map(String::from), capacity: cap, drain: false, stale_images: vec![] }
+        WorkerStatus { name: "desk".into(), jobs: 3, reachable: cap.is_some(), rtt_ms: Some(4), error: error.map(String::from), capacity: cap, drain: false, stale_images: vec![], ..Default::default() }
     }
 
     #[test]
@@ -712,6 +723,23 @@ mod tests {
         assert!(r[0]["detail"].as_str().unwrap().starts_with("Sysbox: install Sysbox"), "{r:?}");
         assert_eq!((r[1]["name"].clone(), r[1]["warn"].clone()), (json!("Worker desk repos"), json!(true)));
         assert_eq!(r[1]["detail"], "aym: needs image ssp-app:latest; runnable: calc");
+    }
+
+    #[test]
+    fn a_paired_workers_fixes_name_setup_local_and_its_path() {
+        let mut cap = Capacity { version: "0.1.0".into(), ..Default::default() };
+        cap.checks = vec![Check::fail("Image dat/agent-base", "stale")];
+        let st = WorkerStatus { paired: true, via: Some("relay".into()), stale_images: vec!["dat/agent-base".into()], ..seen(Some(cap), None) };
+        let line = summary(&st);
+        assert!(line.starts_with("reachable in 4 ms via relay,"), "{line}");
+        assert!(line.contains("`dat worker setup --local` on desk") && !line.contains("setup desk"), "{line}");
+        let r = doctor_rows(&st);
+        let d = r[0]["detail"].as_str().unwrap();
+        assert!(d.contains("`dat worker setup --local` there") && !d.contains("setup desk"), "{d}");
+        let json = serde_json::to_value(&st).unwrap();
+        assert_eq!((json["via"].clone(), json["paired"].clone()), (json!("relay"), json!(true)));
+        let ssh = serde_json::to_value(seen(None, Some("x"))).unwrap();
+        assert!(ssh.get("via").is_none(), "{ssh}");
     }
 
     #[test]

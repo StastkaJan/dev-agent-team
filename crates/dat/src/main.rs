@@ -285,18 +285,33 @@ enum WorkerCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Add a worker reached over ssh.
+    /// Add a worker: over ssh (`--ssh`, `--worker-root`), or paired through its connector
+    /// (`--pair <code>` from `dat worker pair` there; `-` reads the code from stdin). A paired
+    /// worker's new endpoints: `--update-endpoints <code>` from `dat worker pair --endpoints`.
+    #[command(group(clap::ArgGroup::new("how").required(true).args(["ssh", "pair", "update_endpoints"])))]
     Add {
         name: String,
         /// user@host[:port]
+        #[arg(long, requires = "worker_root")]
+        ssh: Option<String>,
+        /// dat's folder on the worker: absolute or ~/… (with --ssh)
+        #[arg(long, conflicts_with_all = ["pair", "update_endpoints"])]
+        worker_root: Option<String>,
+        /// The worker's pairing code, or `-` to read it from stdin.
         #[arg(long)]
-        ssh: String,
-        /// dat's folder on the worker: absolute or ~/…
-        #[arg(long)]
-        worker_root: String,
+        pair: Option<String>,
+        /// An endpoints code for this paired worker: same key, new relay room or address.
+        #[arg(long, conflicts_with = "jobs")]
+        update_endpoints: Option<String>,
         /// Agent jobs at once on that worker.
         #[arg(long, default_value_t = 3)]
         jobs: usize,
+        /// With --pair: JSON lines, {"fingerprint", "worker"} first, then {"done", "ok", "error"?}.
+        #[arg(long, conflicts_with_all = ["ssh", "update_endpoints"])]
+        json: bool,
+        /// With --pair: replace a paired entry's key (the worker was re-keyed).
+        #[arg(long, conflicts_with_all = ["ssh", "update_endpoints"])]
+        replace_key: bool,
     },
     /// Remove a worker (refused while unfinished runs use it, or finished reviews still have
     /// a checkout there to remove).
@@ -650,8 +665,16 @@ async fn main() -> Result<()> {
         Cmd::GitCredential { .. } | Cmd::Remote { .. } | Cmd::PackageNew { .. } | Cmd::PackageCheck => unreachable!(),
         Cmd::Worker { action } => match action {
             WorkerCmd::List { json } => worker::cli::list(&root, json)?,
-            WorkerCmd::Add { name, ssh, worker_root, jobs } => worker::cli::add(&root, &conn, &name, &ssh, &worker_root, jobs)?,
-            WorkerCmd::Rm { name, drop_cleanup } => worker::cli::rm(&root, &conn, &name, drop_cleanup)?,
+            WorkerCmd::Add { name, ssh, worker_root, pair, update_endpoints, jobs, json, replace_key } => match (ssh, pair, update_endpoints) {
+                (Some(ssh), _, _) => {
+                    let worker_root = worker_root.context("--ssh needs --worker-root")?;
+                    worker::cli::add(&root, &conn, &name, &ssh, &worker_root, jobs)?
+                }
+                (_, Some(code), _) => worker::cli::add_paired_replacing(&root, &conn, &name, &code, jobs, json, replace_key).await?,
+                (_, _, Some(code)) => worker::cli::update_endpoints(&root, &conn, &name, &code).await?,
+                _ => unreachable!("clap requires one of --ssh, --pair, --update-endpoints"),
+            },
+            WorkerCmd::Rm { name, drop_cleanup } => worker::cli::rm(&root, &conn, &name, drop_cleanup).await?,
             WorkerCmd::Drain { name, undo } => worker::cli::drain(&root, &conn, &name, !undo)?,
             WorkerCmd::Check { name, json } => {
                 if !worker::cli::check(&root, &name, json).await? {
@@ -1212,6 +1235,27 @@ mod tests {
         }
         let cli = Cli::try_parse_from(["dat", "hosts", "--json", "--repo", "calc", "--review"]).unwrap();
         assert!(matches!(cli.cmd, Cmd::Hosts { json: true, repo: Some(ref r), review: true } if r == "calc"));
+    }
+
+    #[test]
+    fn worker_add_takes_one_of_ssh_pair_and_update_endpoints() {
+        use clap::Parser;
+        let add = |argv: &[&str]| Cli::try_parse_from([&["dat", "worker", "add", "desk"][..], argv].concat());
+        let cli = add(&["--pair", "X", "--json", "--replace-key"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Worker { action: WorkerCmd::Add { pair: Some(ref p), json: true, replace_key: true, ssh: None, .. } } if p == "X"));
+        let cli = add(&["--pair", "-"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Worker { action: WorkerCmd::Add { pair: Some(ref p), .. } } if p == "-"));
+        let cli = add(&["--update-endpoints", "X"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Worker { action: WorkerCmd::Add { update_endpoints: Some(ref c), pair: None, .. } } if c == "X"));
+        let cli = add(&["--ssh", "u@h", "--worker-root", "~/w", "--jobs", "2"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Worker { action: WorkerCmd::Add { ssh: Some(_), worker_root: Some(_), jobs: 2, .. } }));
+        assert!(add(&["--pair", "X", "--ssh", "u@h"]).is_err(), "--pair with --ssh");
+        assert!(add(&["--pair", "X", "--update-endpoints", "Y"]).is_err());
+        assert!(add(&["--ssh", "u@h"]).is_err(), "--ssh still needs --worker-root");
+        assert!(add(&["--pair", "X", "--worker-root", "/w"]).is_err(), "the root comes from pairing");
+        assert!(add(&[]).is_err(), "one of the three");
+        assert!(add(&["--ssh", "u@h", "--worker-root", "~/w", "--json"]).is_err(), "--json goes with --pair");
+        assert!(add(&["--update-endpoints", "X", "--jobs", "2"]).is_err());
     }
 
     #[test]

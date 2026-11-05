@@ -512,7 +512,7 @@ pub async fn run(root: &Path, p: &Profile, name: &str, opts: &Opts, emit: &mut d
     if probe.socket {
         let asked = if opts.restart { None } else {
             let a = tokio::time::timeout(Duration::from_secs(30), async {
-                let mut c = ToolConn::connect(name, w, &client).await?;
+                let mut c = ToolConn::connect(root, name, w, &client).await?;
                 c.status(&Default::default()).await
             }).await;
             Some(match a {
@@ -533,7 +533,7 @@ pub async fn run(root: &Path, p: &Profile, name: &str, opts: &Opts, emit: &mut d
         }
     }
     s.run("daemon", "connecting (this starts the daemon if it isn't running)");
-    let mut conn = match tokio::time::timeout(CONNECT_TIMEOUT, ToolConn::connect(name, w, &client)).await {
+    let mut conn = match tokio::time::timeout(CONNECT_TIMEOUT, ToolConn::connect(root, name, w, &client)).await {
         Err(_) => {
             s.fail("daemon", &format!("no handshake within {} s; see data/worker/daemon.log in the worker root", CONNECT_TIMEOUT.as_secs()));
             return Ok(false);
@@ -584,7 +584,7 @@ pub async fn run(root: &Path, p: &Profile, name: &str, opts: &Opts, emit: &mut d
     };
     cap.repos.extend(own);
     let mut st = WorkerStatus { name: name.into(), drain: w.drain, jobs: w.jobs, reachable: true,
-        rtt_ms: Some(conn.rtt.as_millis() as u64), error: None, capacity: Some(cap), stale_images: vec![] };
+        rtt_ms: Some(conn.rtt.as_millis() as u64), capacity: Some(cap), ..Default::default() };
     st.judge_images(root);
     let state = if s.ok { "ok" } else { "warn" };
     s.put("status", state, &super::status::summary(&st));

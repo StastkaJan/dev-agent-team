@@ -96,14 +96,210 @@ pub fn add(root: &Path, conn: &Connection, name: &str, ssh: &str, worker_root: &
     })
 }
 
-/// `workers_save` refuses it while unfinished runs are pinned to the worker, or while finished
-/// reviews' cleanups wait for it, unless `drop_cleanup` forgets those.
-pub fn rm(root: &Path, conn: &Connection, name: &str, drop_cleanup: bool) -> Result<()> {
+/// Retries of a pairing whose answer was lost, while the code is valid (review M7).
+const PAIR_RETRY_WAITS: [Duration; 3] = if cfg!(test) {
+    [Duration::from_millis(200), Duration::from_millis(400), Duration::from_millis(800)]
+} else {
+    [Duration::from_secs(5), Duration::from_secs(10), Duration::from_secs(20)]
+};
+
+/// A code argument: `-` reads one line from stdin (decision 13: a code in argv sits in
+/// `/proc/<pid>/cmdline`).
+fn code_arg(code: &str) -> Result<String> {
+    if code != "-" {
+        return Ok(code.to_string());
+    }
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).context("reading the code from stdin")?;
+    Ok(line.trim().to_string())
+}
+
+/// `dat worker add <name> --pair <code>`: pair, then save the entry. With `json`, JSON lines:
+/// {"fingerprint": …, "worker": …} first, then {"done": true, "ok": …, "error"?}.
+#[allow(dead_code)] // the plan's interface; `main` passes `--replace-key` through `add_paired_replacing`
+pub async fn add_paired(root: &Path, conn: &Connection, name: &str, code: &str, jobs: usize, json: bool) -> Result<()> {
+    add_paired_replacing(root, conn, name, code, jobs, json, false).await
+}
+
+/// `add_paired`; with `replace_key`, an entry `name` paired with another key (a re-keyed worker,
+/// spec §5.6) takes the code's key. With `json` a failure is the last line, and `Ok`.
+pub async fn add_paired_replacing(root: &Path, conn: &Connection, name: &str, code: &str, jobs: usize, json: bool, replace_key: bool) -> Result<()> {
+    let ran = pair_and_save(root, conn, name, code, jobs, json, replace_key).await;
+    match (ran, json) {
+        (Ok(done), true) => println!("{}", json!({"done": true, "ok": true, "message": done})),
+        (Ok(done), false) => println!("{done}"),
+        (Err(e), true) => println!("{}", json!({"done": true, "ok": false, "error": format!("{e:#}")})),
+        (Err(e), false) => return Err(e),
+    }
+    Ok(())
+}
+
+/// The steps of `add_paired`: everything that can refuse happens before the dial (decision 12).
+async fn pair_and_save(root: &Path, conn: &Connection, name: &str, code: &str, jobs: usize, json: bool, replace_key: bool) -> Result<String> {
+    use super::paircode::WorkerCode;
+    use dat_remote::noise::fingerprint;
+    let c = WorkerCode::decode(&code_arg(code)?)?;
+    ensure!(c.is_pairing(), "this is an endpoints code: `dat worker add {name} --update-endpoints <code>`");
+    ensure!(c.exp.is_some_and(|e| e > crate::db::now()), "the code expired; ask the worker's owner for a new one (`dat worker pair`)");
+    let v = settings::workers_read(root)?;
+    let mut rows = rows(&v)?;
+    let at = rows.iter().position(|r| r.name == name);
+    let mut replacing = None;
+    if let Some(r) = at.map(|i| &rows[i]) {
+        let Some(p) = &r.paired else {
+            anyhow::bail!("worker {name} exists: change it in Settings → Workers or in the file");
+        };
+        // The same key: a re-pairing after the worker revoked this laptop; the entry stays.
+        if p.key != c.worker_pubkey {
+            let old = p.key_bytes().map_or_else(|| "a bad key".to_string(), |k| fingerprint(&k));
+            let new = fingerprint(&c.key());
+            ensure!(replace_key, "worker {name} is paired with another key ({old}; this code names {new}): if the worker was re-keyed, \
+                `dat worker add {name} --pair <code> --replace-key`");
+            replacing = Some((old, new));
+        }
+    }
+    let paired = crate::profile::Paired { key: c.worker_pubkey.clone(), relay: c.relay.clone(), room: c.room.clone(), direct: c.direct.clone() };
+    let (jobs, drain) = at.map_or((jobs, false), |i| (rows[i].jobs, rows[i].drain));
+    let row = |root: String| WorkerRow { name: name.into(), ssh: None, command: None, root, jobs, drain, paired: Some(paired.clone()) };
+    let check = |r: &WorkerRow| Worker { ssh: None, root: r.root.clone(), jobs: r.jobs, drain: r.drain, command: None, paired: r.paired.clone() }.check(name);
+    check(&row("/pending".into())).with_context(|| format!("worker {name}"))?;
+    let me = super::paired::laptop_key(root)?;
+    let fp = fingerprint(&me.public);
+    if json {
+        let mut first = json!({"fingerprint": fp, "worker": c.name});
+        if let Some((old, new)) = &replacing {
+            first["old_fingerprint"] = json!(old);
+            first["new_fingerprint"] = json!(new);
+        }
+        println!("{first}");
+    } else {
+        if let Some((old, new)) = &replacing {
+            println!("replacing {name}'s key {old} with {new}");
+        }
+        println!("confirm on the worker: this laptop's key is {fp}");
+    }
+    {
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+    }
+    let reply = pair_retrying(&c, &me).await?;
+    let worker_root = reply["root"].as_str().unwrap_or_default().to_string();
+    let saved = row(worker_root);
+    check(&saved).with_context(|| format!("the worker's root {:?} can't be saved", saved.root)).and_then(|_| {
+        match at {
+            Some(i) => rows[i] = saved,
+            None => rows.push(saved),
+        }
+        let save = json!({"profile": v["profile"], "revision": v["revision"], "workers": rows});
+        settings::workers_save(root, conn, save).map(|_| ())
+    })
+    .map_err(|e| anyhow::anyhow!("{e:#}\n{} paired this laptop, but its entry wasn't saved here: run the same command with the same code again \
+        within its 5 minutes (the worker answers it again without asking), or after that have its owner run `dat worker pair --replace` \
+        there, which revokes nothing for this laptop", c.name))?;
+    super::paired::clear_direct_failed(root, name);
+    let release = reply["release"].as_str().map_or("a development build".to_string(), |r| format!("dat {}", field(r)));
+    Ok(format!("paired worker {name} ({}, {release}); next: `dat worker check {name}`", field(reply["worker"].as_str().unwrap_or("?"))))
+}
+
+/// `link::pair_client`, again after a lost answer while the code is valid: R1b's used-code
+/// record answers a retry of the same key without asking the owner again.
+async fn pair_retrying(c: &super::paircode::WorkerCode, me: &dat_remote::noise::Keypair) -> Result<serde_json::Value> {
+    let controller = super::hostname();
+    let mut waits = PAIR_RETRY_WAITS.iter();
+    loop {
+        let e = match super::link::pair_client(c, me, &controller).await {
+            Ok(reply) => return Ok(reply),
+            Err(e) => e,
+        };
+        if e.chain().any(|x| x.is::<dat_remote::noise::KeyMismatch>()) {
+            anyhow::bail!("the worker answering this code has another key than the code names: {e:#}");
+        }
+        let refused = e.chain().find_map(|x| x.downcast_ref::<super::link::PairRefused>()).map(|r| r.0.clone());
+        // An attempt of ours a relay blip ended may still wait for the owner.
+        let retry = refused.as_deref().is_none_or(|why| why.contains("another laptop is being confirmed"));
+        let wait = waits.next().copied().filter(|w| retry && crate::db::now() + (w.as_secs() as i64) < c.exp.unwrap_or(0));
+        let Some(wait) = wait else {
+            match refused {
+                Some(why) => anyhow::bail!("{} refused the pairing: {}", c.name, field(&why)),
+                None => return Err(e.context(format!("pairing with {}", c.name))),
+            }
+        };
+        eprintln!("pairing with {}: {e:#}; trying again in {} s", c.name, wait.as_secs().max(1));
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// `dat worker add <name> --update-endpoints <code>`: the same pinned key, new endpoints, saved
+/// after a handshake (spec §5.4). A pairing code is taken too; its secret is ignored.
+pub async fn update_endpoints(root: &Path, conn: &Connection, name: &str, code: &str) -> Result<()> {
+    let c = super::paircode::WorkerCode::decode(&code_arg(code)?)?;
+    let v = settings::workers_read(root)?;
+    let mut rows = rows(&v)?;
+    let i = rows.iter().position(|r| r.name == name).with_context(|| format!("no worker {name}: `dat worker add {name} --pair <code>` pairs it"))?;
+    let old = rows[i].paired.clone().with_context(|| format!("worker {name} isn't paired: only a paired worker's endpoints change this way"))?;
+    ensure!(c.worker_pubkey == old.key, "this code is for another worker key than {name}'s pin; if the worker was re-keyed, pair it again");
+    let new = crate::profile::Paired { key: old.key, relay: c.relay, room: c.room, direct: c.direct };
+    rows[i].paired = Some(new.clone());
+    let r = &rows[i];
+    Worker { ssh: None, root: r.root.clone(), jobs: r.jobs, drain: r.drain, command: None, paired: r.paired.clone() }.check(name)
+        .with_context(|| format!("worker {name}"))?;
+    let via = super::paired::try_endpoints(root, name, &new).await.context("the new endpoints weren't saved")?;
+    super::paired::clear_direct_failed(root, name);
+    settings::workers_save(root, conn, json!({"profile": v["profile"], "revision": v["revision"], "workers": rows}))?;
+    println!("updated worker {name}'s endpoints (handshake via {})", via.as_str());
+    Ok(())
+}
+
+/// Another profile of this laptop root (`profiles/*`, `config/local/*`) with an entry paired
+/// to `key`: the worker knows one controller for all of them (decision 14).
+fn other_profile_using(root: &Path, key: &str) -> Option<String> {
+    for dir in ["profiles", "config/local"] {
+        let Ok(entries) = std::fs::read_dir(root.join(dir)) else { continue };
+        for e in entries.flatten() {
+            let Ok(text) = std::fs::read_to_string(e.path().join("profile.yaml")) else { continue };
+            let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(&text) else { continue };
+            let Some(workers) = doc.get("workers").and_then(|w| w.as_mapping()) else { continue };
+            if workers.values().any(|w| w.get("paired").and_then(|p| p.get("key")).and_then(|k| k.as_str()) == Some(key)) {
+                return Some(e.file_name().to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Removes the entry; a paired worker then hears `unpair` (best effort, 5 s; decision 7).
+/// `workers_save` refuses the removal while unfinished runs are pinned to the worker, or while
+/// finished reviews' cleanups wait for it, unless `drop_cleanup` forgets those.
+pub async fn rm(root: &Path, conn: &Connection, name: &str, drop_cleanup: bool) -> Result<()> {
+    let paired = rows(&settings::workers_read(root)?)?.into_iter().find(|r| r.name == name).and_then(|r| r.paired);
     edit_with(root, conn, if drop_cleanup { vec![name.to_string()] } else { vec![] }, |rows| {
         let i = rows.iter().position(|r| r.name == name).with_context(|| format!("no worker {name}"))?;
         rows.remove(i);
         Ok(format!("removed worker {name}"))
-    })
+    })?;
+    let Some(p) = paired else { return Ok(()) };
+    if let Some(other) = other_profile_using(root, &p.key) {
+        println!("kept this laptop's pairing on {name}: profile {other} still uses it");
+        return Ok(());
+    }
+    let me_name = super::connector::cli::code_name(&super::hostname());
+    let unreachable = format!("its owner can remove this laptop there (`dat worker controllers rm {me_name}`)");
+    let Some(key) = p.key_bytes() else {
+        println!("couldn't tell {name} to forget this laptop (its pin is malformed): {unreachable}");
+        return Ok(());
+    };
+    let me = super::paired::laptop_key(root)?;
+    let eps = super::paired::endpoints(root, name, &p);
+    match tokio::time::timeout(Duration::from_secs(5), super::link::unpair_client(&eps, &key, &me)).await {
+        Ok(Ok(true)) => println!("told {name} to forget this laptop"),
+        Ok(Err(e)) => match super::paired::classify(name, eps.relay.is_some(), e) {
+            e if e.is::<super::Unpaired>() => println!("{name} had already forgotten this laptop"),
+            e => println!("couldn't reach {name} ({}): {unreachable}", field(&format!("{e:#}"))),
+        },
+        // An answer of no, or none in time: the outcome is unknown, not a refusal.
+        Ok(Ok(false)) | Err(_) => println!("couldn't confirm that {name} forgot this laptop; check `dat worker controllers` on the worker"),
+    }
+    Ok(())
 }
 
 pub fn drain(root: &Path, conn: &Connection, name: &str, on: bool) -> Result<()> {
@@ -114,7 +310,11 @@ pub fn drain(root: &Path, conn: &Connection, name: &str, on: bool) -> Result<()>
     })
 }
 
+/// The fix after a connection error. A paired worker's errors are typed and name their own.
 fn connection_fix(name: &str, w: &Worker, e: &str) -> String {
+    if w.paired.is_some() {
+        return e.to_string();
+    }
     let target = w.ssh_args();
     let ssh = |what: &str, cmd: &str| match &target {
         Some(t) => format!("{what}: `{cmd} {t}`"),
@@ -131,24 +331,31 @@ fn connection_fix(name: &str, w: &Worker, e: &str) -> String {
     format!("{e}; fix: {fix}")
 }
 
+/// A paired worker on another dat: nothing here updates it.
+fn paired_version_fix(_name: &str, theirs: &str, here: &str) -> String {
+    format!("{theirs} on the worker, {here} here: its owner updates dat there")
+}
+
 /// The worker's doctor as seen from here: connection, handshake, version, its checks, and
 /// which repositories can run there.
 pub async fn check_rows(root: &Path, p: &Profile, name: &str, w: &Worker, limit: Duration) -> Vec<Check> {
     let (args, own) = status::laptop_needs(root, p);
     let deadline = tokio::time::Instant::now() + limit;
-    let mut c = match tokio::time::timeout_at(deadline, ToolConn::connect(name, w, &super::client_id(root))).await {
+    let mut c = match tokio::time::timeout_at(deadline, ToolConn::connect(root, name, w, &super::client_id(root))).await {
         Err(_) => return vec![Check::fail("Connection", format!("no handshake within {} s", limit.as_secs()))],
         Ok(Err(e)) => return vec![Check::fail("Connection", connection_fix(name, w, &format!("{e:#}")))],
         Ok(Ok(c)) => c,
     };
-    let mut rows = vec![Check::ok("Connection", format!("handshake in {} ms", c.rtt.as_millis()))];
+    let via = c.via.map_or(String::new(), |v| format!(" via {}", v.as_str()));
+    let mut rows = vec![Check::ok("Connection", format!("handshake in {} ms{via}", c.rtt.as_millis()))];
     match tokio::time::timeout_at(deadline, c.status(&args)).await {
         Err(_) => rows.push(Check::fail("Status", format!("no answer within {} s", limit.as_secs()))),
         Ok(Err(e)) => rows.push(Check::fail("Status", connection_fix(name, w, &format!("{e:#}")))),
         Ok(Ok(mut cap)) => {
-            super::stale::judge(root, name, &mut cap);
+            super::stale::judge(root, name, &mut cap, w.paired.is_some());
             let here = super::version();
             rows.push(if cap.version == here { Check::ok("dat", format!("{} (protocol {})", cap.version, cap.protocol)) }
+                else if w.paired.is_some() { Check::warn("dat", paired_version_fix(name, &cap.version, here)) }
                 else { Check::warn("dat", format!("{} on the worker, {here} here: `dat worker setup {name}` updates it and restarts an idle daemon \
                     (`dat worker setup {name} --restart` also stops running ops)", cap.version)) });
             rows.append(&mut cap.checks);
@@ -201,6 +408,199 @@ pub async fn status(root: &Path, names: &[String], json: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+
+    /// A laptop bundle (profile `t`, active) with no workers, and a paired worker on a relay.
+    async fn laptop_and_worker() -> (tempfile::TempDir, rusqlite::Connection, crate::worker::testing::PairedWorker) {
+        let laptop = tempfile::tempdir().unwrap();
+        profile::test_bundle(laptop.path(), "{}\n", "{}\n");
+        std::fs::write(laptop.path().join("config/active_profile"), "t").unwrap();
+        let conn = crate::db::open(&laptop.path().join("data/state.db")).unwrap();
+        (laptop, conn, crate::worker::testing::PairedWorker::start(true).await)
+    }
+
+    fn pair_opts(endpoints_only: bool) -> crate::worker::connector::cli::PairOpts {
+        crate::worker::connector::cli::PairOpts { replace: false, endpoints_only, direct: None, json: true }
+    }
+
+    fn controllers(w: &crate::worker::testing::PairedWorker) -> Vec<dat_remote::server::store::Device> {
+        dat_remote::server::store::Records { dir: &crate::worker::connector::files::dir(w.root.path()), file: "controllers.json" }.list().unwrap()
+    }
+
+    #[tokio::test]
+    async fn add_pair_pairs_saves_the_pin_and_status_reports_via() {
+        let (laptop, conn, w) = laptop_and_worker().await;
+        let (code, owner) = crate::worker::testing::owner_confirms(w.root.path(), false, vec![true]).await;
+        add_paired(laptop.path(), &conn, "desk", &code.encode(), 2, true).await.unwrap();
+        owner.await.unwrap();
+        let p = profile::load(laptop.path(), "t").unwrap();
+        let entry = &p.workers["desk"];
+        assert_eq!(entry.paired.as_ref().unwrap().key, code.worker_pubkey);
+        let abs = std::fs::canonicalize(w.root.path()).unwrap();
+        assert_eq!((entry.root.as_str(), entry.jobs), (abs.to_str().unwrap(), 2));
+        let all = status::status_all(laptop.path(), &p, &[], Duration::from_secs(10)).await;
+        assert!(all[0].reachable && all[0].rtt_ms.is_some(), "{:?}", all[0]);
+        assert_eq!(all[0].via.as_deref(), Some("direct"), "the code carried the direct listener too");
+        assert!(status::summary(&all[0]).contains("via direct"), "{}", status::summary(&all[0]));
+        assert!(!laptop.path().join("data/workers/desk/link.json").exists(), "a probe never writes link.json");
+        let rows = check_rows(laptop.path(), &p, "desk", entry, Duration::from_secs(10)).await;
+        assert!(rows[0].ok && rows[0].detail.contains("via direct"), "{}", rows[0].detail);
+        assert!(!laptop.path().join("data/workers/desk/link.json").exists(), "nor does a check");
+    }
+
+    #[tokio::test]
+    async fn a_code_for_another_key_or_an_expired_code_is_refused() {
+        let (laptop, conn, w) = laptop_and_worker().await;
+        // Neither attempt gets as far as the owner's confirmation: no `pair_wait` session is needed.
+        let mut code = crate::worker::connector::cli::make_code(w.root.path(), &pair_opts(false), crate::db::now()).unwrap();
+        code.exp = Some(crate::db::now() - 1);
+        let e = add_paired(laptop.path(), &conn, "desk", &code.encode(), 1, false).await.unwrap_err();
+        assert!(e.to_string().contains("expired"), "{e:#}");
+        let other = crate::worker::testing::PairedWorker::start(false).await;
+        let mut code = crate::worker::connector::cli::make_code(w.root.path(), &pair_opts(false), crate::db::now()).unwrap();
+        code.worker_pubkey = B64.encode(&other.key.public); // XXpsk3 checks the key before msg3
+        let e = add_paired(laptop.path(), &conn, "desk", &code.encode(), 1, false).await.unwrap_err();
+        assert!(e.to_string().contains("key"), "{e:#}");
+        assert!(profile::load(laptop.path(), "t").unwrap().workers.is_empty(), "nothing saved");
+        let eps = crate::worker::connector::cli::make_code(w.root.path(), &pair_opts(true), crate::db::now()).unwrap();
+        let e = add_paired(laptop.path(), &conn, "desk", &eps.encode(), 1, false).await.unwrap_err();
+        assert!(e.to_string().contains("--update-endpoints"), "{e:#}");
+    }
+
+    #[tokio::test]
+    async fn update_endpoints_keeps_the_pin_and_needs_a_handshake() {
+        let (laptop, conn, w) = laptop_and_worker().await;
+        let (code, owner) = crate::worker::testing::owner_confirms(w.root.path(), false, vec![true]).await;
+        add_paired(laptop.path(), &conn, "desk", &code.encode(), 1, false).await.unwrap();
+        owner.await.unwrap();
+        let before = profile::load(laptop.path(), "t").unwrap().workers["desk"].paired.clone().unwrap();
+        assert_eq!(before.direct.as_deref(), Some(w.direct.as_str()), "the pairing code carried the direct listener");
+        // An endpoints code with the relay only: a visible change.
+        let mut eps = crate::worker::connector::cli::make_code(w.root.path(), &pair_opts(true), crate::db::now()).unwrap();
+        eps.direct = None;
+        update_endpoints(laptop.path(), &conn, "desk", &eps.encode()).await.unwrap();
+        let saved = profile::load(laptop.path(), "t").unwrap().workers["desk"].paired.clone().unwrap();
+        assert_eq!((saved.direct.as_deref(), &saved.key), (None, &before.key), "endpoints changed, pin kept");
+        // New endpoints that don't answer are never saved.
+        let mut dead = eps.clone();
+        dead.relay = Some("ws://127.0.0.1:9".into());
+        assert!(update_endpoints(laptop.path(), &conn, "desk", &dead.encode()).await.is_err());
+        assert_eq!(profile::load(laptop.path(), "t").unwrap().workers["desk"].paired.clone().unwrap(), saved);
+        let mut wrong = eps.clone();
+        wrong.worker_pubkey = B64.encode([5u8; 32]);
+        let e = update_endpoints(laptop.path(), &conn, "desk", &wrong.encode()).await.unwrap_err();
+        assert!(e.to_string().contains("another worker key"), "{e:#}");
+    }
+
+    #[tokio::test]
+    async fn rm_of_a_paired_worker_unpairs_it_there() {
+        let (laptop, conn, w) = laptop_and_worker().await;
+        let (code, owner) = crate::worker::testing::owner_confirms(w.root.path(), false, vec![true]).await;
+        add_paired(laptop.path(), &conn, "desk", &code.encode(), 1, false).await.unwrap();
+        owner.await.unwrap();
+        assert_eq!(controllers(&w).len(), 1);
+        rm(laptop.path(), &conn, "desk", false).await.unwrap();
+        assert!(controllers(&w).is_empty(), "the worker forgot this laptop");
+        assert!(!profile::load(laptop.path(), "t").unwrap().workers.contains_key("desk"));
+    }
+
+    /// Decision 14: another profile of this root still uses the worker: no `unpair`.
+    #[tokio::test]
+    async fn rm_keeps_the_pairing_another_profile_uses() {
+        let (laptop, conn, w) = laptop_and_worker().await;
+        let (code, owner) = crate::worker::testing::owner_confirms(w.root.path(), false, vec![true]).await;
+        add_paired(laptop.path(), &conn, "desk", &code.encode(), 1, false).await.unwrap();
+        owner.await.unwrap();
+        let text = std::fs::read_to_string(laptop.path().join("config/local/t/profile.yaml")).unwrap();
+        std::fs::create_dir_all(laptop.path().join("config/local/u")).unwrap();
+        std::fs::write(laptop.path().join("config/local/u/profile.yaml"), text).unwrap();
+        rm(laptop.path(), &conn, "desk", false).await.unwrap();
+        assert_eq!(controllers(&w).len(), 1, "profile u still uses the pairing");
+        assert!(!profile::load(laptop.path(), "t").unwrap().workers.contains_key("desk"));
+    }
+
+    /// Spec §12: a crash between the worker's commit and the laptop's save. The same code again saves.
+    #[tokio::test]
+    async fn a_save_lost_after_the_commit_is_recovered_with_the_same_code() {
+        let (laptop, conn, w) = laptop_and_worker().await;
+        let (code, owner) = crate::worker::testing::owner_confirms(w.root.path(), false, vec![true]).await;
+        // The worker commits; the laptop "crashes" before its save (the test calls only the pairing).
+        let me = crate::worker::paired::laptop_key(laptop.path()).unwrap();
+        crate::worker::link::pair_client(&code, &me, "laptop").await.unwrap();
+        owner.await.unwrap();
+        assert!(profile::load(laptop.path(), "t").unwrap().workers.is_empty());
+        add_paired(laptop.path(), &conn, "desk", &code.encode(), 1, false).await.unwrap();
+        assert!(profile::load(laptop.path(), "t").unwrap().workers.contains_key("desk"), "saved without asking the owner again");
+    }
+
+    /// A revoked laptop pairs again under the same name, with a run still pinned to the worker.
+    #[tokio::test]
+    async fn a_revoked_laptop_re_pairs_its_existing_entry() {
+        let (laptop, conn, w) = laptop_and_worker().await;
+        let (code, owner) = crate::worker::testing::owner_confirms(w.root.path(), false, vec![true]).await;
+        add_paired(laptop.path(), &conn, "desk", &code.encode(), 2, false).await.unwrap();
+        owner.await.unwrap();
+        conn.execute_batch(r#"INSERT INTO issues (key, state, ctx, created_at, updated_at) VALUES ('R-1', 'ESCALATED', '{"worker":"desk"}', 1, 1)"#).unwrap();
+        let name = controllers(&w)[0].name.clone();
+        crate::worker::connector::cli::controllers_rm(w.root.path(), &name, true).await.unwrap();
+        let (code, owner) = crate::worker::testing::owner_confirms(w.root.path(), false, vec![true]).await;
+        add_paired(laptop.path(), &conn, "desk", &code.encode(), 1, false).await.unwrap();
+        owner.await.unwrap();
+        let p = profile::load(laptop.path(), "t").unwrap();
+        assert_eq!(p.workers["desk"].jobs, 2, "the entry was updated, not replaced");
+        crate::worker::client::ToolConn::connect(laptop.path(), "desk", &p.workers["desk"], "x").await.expect("admitted again");
+    }
+
+    /// A paired entry with another key (a re-keyed worker) needs `--replace-key`.
+    #[tokio::test]
+    async fn another_key_under_the_same_name_needs_replace_key() {
+        let (laptop, conn, w) = laptop_and_worker().await;
+        let yaml = format!("workers:\n  desk: {{root: /w, jobs: 2, paired: {{key: {}, direct: '127.0.0.1:9'}}}}\n", B64.encode([5u8; 32]));
+        std::fs::write(laptop.path().join("config/local/t/profile.yaml"), yaml).unwrap();
+        let code = crate::worker::connector::cli::make_code(w.root.path(), &pair_opts(false), crate::db::now()).unwrap();
+        let e = add_paired(laptop.path(), &conn, "desk", &code.encode(), 1, false).await.unwrap_err();
+        assert!(e.to_string().contains("--replace-key"), "{e:#}");
+        assert!(controllers(&w).is_empty(), "refused before it dialled");
+        let (code, owner) = crate::worker::testing::owner_confirms(w.root.path(), false, vec![true]).await;
+        add_paired_replacing(laptop.path(), &conn, "desk", &code.encode(), 1, false, true).await.unwrap();
+        owner.await.unwrap();
+        let p = profile::load(laptop.path(), "t").unwrap();
+        assert_eq!((p.workers["desk"].paired.as_ref().unwrap().key.as_str(), p.workers["desk"].jobs), (code.worker_pubkey.as_str(), 2));
+    }
+
+    #[tokio::test]
+    async fn add_pair_refuses_a_bad_row_before_it_dials() {
+        let (laptop, conn, w) = laptop_and_worker().await;
+        let code = crate::worker::connector::cli::make_code(w.root.path(), &pair_opts(false), crate::db::now()).unwrap();
+        let e = add_paired(laptop.path(), &conn, "local", &code.encode(), 1, false).await.unwrap_err();
+        assert!(format!("{e:#}").contains("reserved"), "{e:#}");
+        add(laptop.path(), &conn, "ssh1", "mrc@desk", "~/w", 1).unwrap();
+        let e = add_paired(laptop.path(), &conn, "ssh1", &code.encode(), 1, false).await.unwrap_err();
+        assert!(e.to_string().contains("exists"), "{e:#}");
+        assert!(controllers(&w).is_empty(), "nothing reached the worker");
+    }
+
+    #[tokio::test]
+    async fn check_names_the_typed_reason_for_a_paired_worker() {
+        let (laptop, _conn, w) = laptop_and_worker().await; // this laptop isn't a controller
+        let yaml = format!("workers:\n  desk: {{root: /w, paired: {{key: {}, relay: '{}', room: {}}}}}\n",
+            B64.encode(&w.key.public), w.relay.clone().unwrap().0, w.relay.clone().unwrap().1);
+        profile::test_bundle(laptop.path(), &yaml, "{}\n");
+        let p = profile::load(laptop.path(), "t").unwrap();
+        let rows = check_rows(laptop.path(), &p, "desk", &p.workers["desk"], Duration::from_secs(10)).await;
+        assert!(!rows[0].ok && rows[0].detail.contains("no longer accepts this laptop: pair again"), "{}", rows[0].detail);
+        assert!(!rows[0].detail.contains("fix:"), "the typed text names its own fix: {}", rows[0].detail);
+    }
+
+    #[test]
+    fn a_paired_workers_check_never_names_setup_from_here() {
+        let mut cap = status::Capacity { version: "0.0.1".into(), ..Default::default() };
+        cap.checks.push(Check::ok("Image dat/agent-base", "present"));
+        super::super::stale::mark(&mut cap, "desk", &["dat/agent-base".into()], true);
+        assert!(cap.checks[0].detail.contains("`dat worker setup --local`") && !cap.checks[0].detail.contains("setup desk"), "{}", cap.checks[0].detail);
+        let fix = paired_version_fix("desk", "0.0.1", "0.0.2");
+        assert!(fix.contains("its owner updates dat there") && !fix.contains("setup desk"), "{fix}");
+    }
 
     fn worker(ssh: Option<&str>, command: Option<&[&str]>) -> Worker {
         Worker { ssh: ssh.map(String::from), root: "~/w".into(), jobs: 1, drain: false,

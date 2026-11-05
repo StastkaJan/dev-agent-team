@@ -1676,14 +1676,14 @@ mod tests {
         assert_eq!(ready(set(&["dat/egress"])).await.as_deref(), Some("images out of date on w (dat/egress) — run `dat worker setup w`"));
         assert_eq!(ready(set(&["dat/box"])).await, None);
         let all = set(crate::worker::status::SETUP_IMAGES);
-        assert_eq!(crate::worker::stale::load(laptop.path(), "w", &all).as_deref(),
+        assert_eq!(crate::worker::stale::load(laptop.path(), "w", &all, false).as_deref(),
             Some("images out of date on w (dat/egress, dat/agent-base) — run `dat worker setup w`"), "the whole list is kept for `dat hosts`");
         // Setup rebuilt them: the answer stands for a while, then the worker is asked again.
         crate::worker::testing::set_labels(bin.path(), &crate::worker::stale::expected(laptop.path(), "w"));
         assert_eq!(ready(base.clone()).await.as_deref(), Some(why.as_str()));
         tokio::time::sleep(IMAGES_FRESH).await;
         assert_eq!(ready(base.clone()).await, None);
-        assert_eq!(crate::worker::stale::load(laptop.path(), "w", &all), None);
+        assert_eq!(crate::worker::stale::load(laptop.path(), "w", &all, false), None);
     }
 
     #[tokio::test]
@@ -1693,7 +1693,7 @@ mod tests {
         crate::worker::stale::save(laptop.path(), "w", &["dat/agent-base".into()]);
         let why = r.images_ready(Duration::from_secs(5), &set(&["dat/agent-base"])).await.unwrap();
         assert_eq!(why.as_deref(), Some("couldn't check the images on w: its Docker isn't answering"));
-        assert!(crate::worker::stale::load(laptop.path(), "w", &set(&["dat/agent-base"])).is_some(), "not saved over");
+        assert!(crate::worker::stale::load(laptop.path(), "w", &set(&["dat/agent-base"]), false).is_some(), "not saved over");
     }
 
     /// A worker that answers the handshake, then each status ask with the next of `answers`

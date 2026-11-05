@@ -451,7 +451,7 @@ pub fn hosts_json(root: &Path, profile: &profile::Profile, repo: Option<&str>) -
     let needed = crate::worker::stale::needed(root, profile, repo);
     hosts.extend(profile.workers.iter().map(|(name, w)| {
         let mut h = json!({"name": name, "drain": w.drain, "reviews": true});
-        if let Some(why) = crate::worker::stale::load(root, name, &needed) {
+        if let Some(why) = crate::worker::stale::load(root, name, &needed, w.paired.is_some()) {
             h["unavailable"] = json!(why);
         }
         h

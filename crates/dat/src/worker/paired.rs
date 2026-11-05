@@ -84,6 +84,25 @@ pub async fn open(root: &Path, name: &str, p: &Paired) -> Result<link::Opened> {
     }
 }
 
+/// `dat worker add --update-endpoints`: one open of `p`'s endpoints as given (no direct
+/// address dropped behind an old `direct-failed` mark: they are new), classified as `open`'s;
+/// records nothing. The connection is closed again at once.
+pub async fn try_endpoints(root: &Path, name: &str, p: &Paired) -> Result<Via> {
+    let key = p.key_bytes().with_context(|| format!("worker {name}: bad paired.key"))?;
+    let me = laptop_key(root)?;
+    let eps = p.endpoints();
+    let hello = link::Hello { proto: super::proto::VERSION, release: link::release(), images: super::stale::expected(root, name) };
+    match link::open_client(&eps, &key, &me, &hello).await {
+        Ok(opened) => Ok(opened.via),
+        Err(e) => Err(classify(name, eps.relay.is_some(), e)),
+    }
+}
+
+/// Forgets worker `name`'s direct failure (its endpoints changed).
+pub fn clear_direct_failed(root: &Path, name: &str) {
+    record_direct(root, name, false);
+}
+
 /// What a dial or handshake failure means (decision 4), by type: a hello refusal is the
 /// worker's (`worker::refusal`); a pin that isn't the worker's is `KeyMismatch`; a 4401 by its
 /// reason; a relay that turned the dial away, a daemon that isn't there, and anything else
@@ -150,10 +169,13 @@ mod tests {
         assert_eq!(link["via"], "relay");
         assert!(link["at"].is_u64(), "{link}");
         // Another connection (direct this time) doesn't rewrite what the runs' connection is:
-        // only `RemoteExecutor::open` writes link.json. (Task 6 adds the same check for a
-        // `ToolConn` status probe.)
+        // only `RemoteExecutor::open` writes link.json, never a `ToolConn` (status, check).
         let o = open(laptop.path(), "desk", &entry(&w, true, true)).await.unwrap();
         assert_eq!(o.via, Via::Direct);
+        assert_eq!(link_json(laptop.path()), link);
+        let tool = crate::profile::Worker { ssh: None, root: "/w".into(), jobs: 1, drain: false, command: None, paired: Some(entry(&w, true, true)) };
+        let c = crate::worker::client::ToolConn::connect(laptop.path(), "desk", &tool, "x").await.unwrap();
+        assert_eq!(c.via, Some(Via::Direct));
         assert_eq!(link_json(laptop.path()), link);
     }
 
