@@ -452,6 +452,12 @@ impl Deadline {
     }
 }
 
+/// The owner's y/N line for one attempt: the fingerprint first, at a place the laptop's own
+/// name can't take, and the name quoted (spec §5.2 step 4: the fingerprint is the check).
+pub(super) fn confirm_prompt(controller: &str, fingerprint: &str) -> String {
+    format!("laptop key {fingerprint} (calls itself {controller:?}): pair it? [y/N] ")
+}
+
 /// `dat worker pair`: the code, then the owner's y/N for each attempt; deletes pairing.json on every exit.
 pub async fn pair(root: &Path, o: PairOpts) -> Result<()> {
     pair_until(root, o, crate::db::now() + PAIR_SECS).await
@@ -492,7 +498,7 @@ pub async fn pair_with(root: &Path, o: PairOpts, until: i64, mut answers: Answer
                     deadline.prompt();
                     asking = Some(attempt);
                     let j = serde_json::json!({"pending": {"attempt": attempt, "controller": controller, "fingerprint": fingerprint}});
-                    say(&o, j, &format!("pair {controller}, laptop key {fingerprint}? [y/N] "));
+                    say(&o, j, &confirm_prompt(&controller, &fingerprint));
                 }
                 Some(ctl::CtlMsg::PairWithdrawn { attempt }) => {
                     deadline.ended(attempt);

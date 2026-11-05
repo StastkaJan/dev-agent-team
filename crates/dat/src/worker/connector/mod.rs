@@ -424,15 +424,17 @@ const PAIR_REQUEST_LIMIT: Duration = Duration::from_secs(30);
 /// cut off by the close.
 const ANSWER_LINGER: Duration = Duration::from_secs(5);
 
-/// A stored controller name: `raw` sanitized, or the key's fingerprint when nothing of it is left.
+/// A stored controller name: `raw` transliterated (`sanitize_name`) into `code_name`'s
+/// alphabet, which has no spaces; the key's fingerprint when nothing of it is left.
 fn controller_name(raw: &str, fingerprint: &str) -> String {
     // `sanitize_name` turns an empty result into "phone": a name of its own is one that
     // survives with a character after it.
     if store::sanitize_name(&format!("{raw}x")) == "x" {
-        fingerprint.to_string()
-    } else {
-        store::sanitize_name(raw)
+        return fingerprint.to_string();
     }
+    // At most the store's 64 chars, so the store keeps it as it is.
+    let name: String = cli::code_name(&store::sanitize_name(raw)).chars().take(64).collect();
+    name.trim_end_matches('-').to_string()
 }
 
 /// Sends the laptop its answer, then lets it close first (within `ANSWER_LINGER`).
@@ -1384,6 +1386,21 @@ mod tests {
                 Err(e) => panic!("{e:#}"),
             }
         };
+    }
+
+    /// A laptop names itself; only the fingerprint is the worker's own. A name that holds a fake
+    /// fingerprint can't put it where the owner looks for the real one.
+    #[test]
+    fn a_laptops_name_cannot_pose_as_its_fingerprint() {
+        let (real, fake) = ("9f9f-9f9f-9f9f-9f9f", "1a2b-3c4d-5e6f-7a8b");
+        let name = controller_name(&format!("alice laptop key {fake}"), real);
+        assert!(!name.contains(' '), "{name:?}");
+        assert!(crate::worker::ops::valid_id(&name), "{name:?}");
+        let p = cli::confirm_prompt(&name, real);
+        assert!(p.starts_with(&format!("laptop key {real} (calls itself \"")), "{p}");
+        assert!(p.ends_with("\"): pair it? [y/N] "), "{p}");
+        assert_eq!(controller_name("Jiří's laptop", real), "Jiri-s-laptop");
+        assert_eq!(controller_name("  ", real), real);
     }
 
     #[test]
