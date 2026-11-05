@@ -415,8 +415,8 @@ impl Run<'_> {
             Some(c) if self.source.release.as_ref().is_some_and(|(v, _)| *v == c) => {}
             Some(c) => {
                 return Err(self.s.fail("exclusion", &format!("update/state.json names current {c}, but {} is missing: run `setup \
-                    --local` from the {c} release tarball first, or set {} aside", self.layout.release(&c).display(),
-                    self.layout.state_json().display())));
+                    --local` from the {c} release tarball (unpacked outside {}) first, which copies it back, or restore {}",
+                    self.layout.release(&c).display(), self.layout.home.display(), self.layout.release(&c).display())));
             }
             None => {
                 let followed = self.layout.follow_state(&state);
@@ -1123,7 +1123,8 @@ mod tests {
         // Another release can't install over it: the message names the way out.
         fx.source(Some("0.3.0"));
         assert!(!fx.run(&opts(), None).await);
-        assert!(fx.text().contains("run `setup --local` from the 0.2.0 release tarball first"), "{}", fx.text());
+        assert!(fx.text().contains("run `setup --local` from the 0.2.0 release tarball (unpacked outside"), "{}", fx.text());
+        assert!(!fx.text().contains("aside"), "setting state.json aside would only switch homes: {}", fx.text());
         assert!(fx.builds().is_empty() && !fx.layout.release(&v("0.3.0")).exists());
         // Its own tarball copies it back first; the link (lost too) then follows.
         std::fs::remove_file(fx.layout.current_link()).unwrap();
