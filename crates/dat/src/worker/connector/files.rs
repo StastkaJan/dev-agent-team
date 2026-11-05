@@ -20,6 +20,11 @@ pub fn ctl_path(root: &Path) -> PathBuf {
     dir(root).join("connector-ctl.sock")
 }
 
+/// Held (flock) by the connector that owns connector-ctl.sock, for as long as it runs.
+pub fn ctl_lock_path(root: &Path) -> PathBuf {
+    dir(root).join("connector-ctl.lock")
+}
+
 pub const CONTROLLERS: &str = "controllers.json";
 
 pub fn controllers(dir: &Path) -> Records<'_> {

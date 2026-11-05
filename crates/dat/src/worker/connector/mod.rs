@@ -733,7 +733,9 @@ pub(crate) async fn serve_with(root: &Path, listen: Listen, tuning: Tuning, read
         on.push(l.local_addr().map_or("?".into(), |a| a.to_string()));
         main.insert(set.spawn(accept_loop(ctx.clone(), l)).id());
     }
-    main.insert(set.spawn(ctl::accept_loop(ctx.clone(), bind_ctl(root)?)).id());
+    // Held while the connector runs: no other connector unlinks its socket.
+    let (ctl_listener, _ctl_lock) = bind_ctl(root)?;
+    main.insert(set.spawn(ctl::accept_loop(ctx.clone(), ctl_listener)).id());
     let mut room = String::new();
     if let Some(cfg) = relay {
         room = format!("; relay room {} on {}", cfg.room()?, cfg.url);
@@ -780,10 +782,18 @@ pub(crate) async fn serve_with(root: &Path, listen: Listen, tuning: Tuning, read
     }
 }
 
-/// connector-ctl.sock, 0600 (a stale one is removed first).
-fn bind_ctl(root: &Path) -> Result<tokio::net::UnixListener> {
-    use std::os::unix::fs::PermissionsExt;
+/// connector-ctl.sock, 0600 (a stale one is removed first), and the lock that makes it this
+/// connector's: two connectors starting at once never unlink each other's socket.
+fn bind_ctl(root: &Path) -> Result<(tokio::net::UnixListener, std::fs::File)> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt};
     let p = files::ctl_path(root);
+    let lp = files::ctl_lock_path(root);
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(&lp).with_context(|| lp.display().to_string())?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => bail!("another connector is serving this root ({} is held)", lp.display()),
+        Err(std::fs::TryLockError::Error(e)) => return Err(e).with_context(|| lp.display().to_string()),
+    }
     // Only a dead socket is removed: a live one is another connector's.
     match std::os::unix::net::UnixStream::connect(&p) {
         Ok(_) => bail!("another connector is serving this root ({} answers)", p.display()),
@@ -796,7 +806,7 @@ fn bind_ctl(root: &Path) -> Result<tokio::net::UnixListener> {
     }
     let l = tokio::net::UnixListener::bind(&p).with_context(|| p.display().to_string())?;
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))?;
-    Ok(l)
+    Ok((l, lock))
 }
 
 /// `dat worker connector serve`.
@@ -1308,6 +1318,16 @@ mod tests {
         store::ensure_dir(&files::dir(d.path())).unwrap();
         drop(std::os::unix::net::UnixListener::bind(files::ctl_path(d.path())).unwrap());
         assert!(files::ctl_path(d.path()).exists());
+        let _l = bind_ctl(d.path()).unwrap();
+        // A connector starting at the same moment (it holds the lock, its socket isn't bound
+        // yet) is never unlinked.
+        let d = tempfile::tempdir().unwrap();
+        store::ensure_dir(&files::dir(d.path())).unwrap();
+        let held = bind_ctl(d.path()).unwrap();
+        std::fs::remove_file(files::ctl_path(d.path())).unwrap();
+        let e = bind_ctl(d.path()).unwrap_err();
+        assert!(e.to_string().contains("another connector is serving this root"), "{e:#}");
+        drop(held);
         let _l = bind_ctl(d.path()).unwrap();
     }
 
