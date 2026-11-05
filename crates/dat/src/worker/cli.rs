@@ -233,7 +233,10 @@ async fn pair_retrying(c: &super::paircode::WorkerCode, me: &dat_remote::noise::
 }
 
 /// `dat worker add <name> --update-endpoints <code>`: the same pinned key, new endpoints, saved
-/// after a handshake (spec §5.4). A pairing code is taken too; its secret is ignored.
+/// after a handshake on each leg (spec §5.4): the relay leg must answer on its own (a direct
+/// address that answers first would vouch for a room never dialled, Claude F3); a direct
+/// address that doesn't answer from here is left out when the relay works, and must answer
+/// when it is the only leg. A pairing code is taken too; its secret is ignored.
 pub async fn update_endpoints(root: &Path, conn: &Connection, name: &str, code: &str) -> Result<()> {
     let c = super::paircode::WorkerCode::decode(&code_arg(code)?)?;
     let v = settings::workers_read(root)?;
@@ -241,15 +244,31 @@ pub async fn update_endpoints(root: &Path, conn: &Connection, name: &str, code: 
     let i = rows.iter().position(|r| r.name == name).with_context(|| format!("no worker {name}: `dat worker add {name} --pair <code>` pairs it"))?;
     let old = rows[i].paired.clone().with_context(|| format!("worker {name} isn't paired: only a paired worker's endpoints change this way"))?;
     ensure!(c.worker_pubkey == old.key, "this code is for another worker key than {name}'s pin; if the worker was re-keyed, pair it again");
-    let new = crate::profile::Paired { key: old.key, relay: c.relay, room: c.room, direct: c.direct };
-    rows[i].paired = Some(new.clone());
+    let mut new = crate::profile::Paired { key: old.key, relay: c.relay, room: c.room, direct: c.direct };
     let r = &rows[i];
-    Worker { ssh: None, root: r.root.clone(), jobs: r.jobs, drain: r.drain, command: None, paired: r.paired.clone() }.check(name)
+    Worker { ssh: None, root: r.root.clone(), jobs: r.jobs, drain: r.drain, command: None, paired: Some(new.clone()) }.check(name)
         .with_context(|| format!("worker {name}"))?;
-    let via = super::paired::try_endpoints(root, name, &new).await.context("the new endpoints weren't saved")?;
+    let mut legs = vec![];
+    if new.relay.is_some() {
+        super::paired::try_endpoints(root, name, &crate::profile::Paired { direct: None, ..new.clone() }).await
+            .context("the new endpoints weren't saved: their relay leg didn't answer")?;
+        legs.push("relay".to_string());
+    }
+    if let Some(at) = new.direct.clone() {
+        match super::paired::try_endpoints(root, name, &crate::profile::Paired { relay: None, room: None, ..new.clone() }).await {
+            Ok(_) => legs.push("direct".into()),
+            Err(e) if new.relay.is_some() => {
+                legs.push(format!("not the direct address {at}, which didn't answer from here ({}): run this again on {name}'s network to add it",
+                    field(&format!("{e:#}"))));
+                new.direct = None;
+            }
+            Err(e) => return Err(e.context("the new endpoints weren't saved")),
+        }
+    }
+    rows[i].paired = Some(new);
     super::paired::clear_direct_failed(root, name);
     settings::workers_save(root, conn, json!({"profile": v["profile"], "revision": v["revision"], "workers": rows}))?;
-    println!("updated worker {name}'s endpoints (handshake via {})", via.as_str());
+    println!("updated worker {name}'s endpoints (handshake via {})", legs.join("; "));
     Ok(())
 }
 
@@ -546,6 +565,32 @@ mod tests {
         wrong.worker_pubkey = B64.encode([5u8; 32]);
         let e = update_endpoints(laptop.path(), &conn, "desk", &wrong.encode()).await.unwrap_err();
         assert!(e.to_string().contains("another worker key"), "{e:#}");
+    }
+
+    /// Claude F3: each leg saved was verified on its own. A direct address that answers can't
+    /// vouch for a new relay room that doesn't; a direct address that doesn't answer from here
+    /// isn't saved when the relay leg works.
+    #[tokio::test]
+    async fn update_endpoints_saves_only_the_legs_that_answered() {
+        let (laptop, conn, w) = laptop_and_worker().await;
+        let (code, owner) = crate::worker::testing::owner_confirms(w.root.path(), false, vec![true]).await;
+        add_paired(laptop.path(), &conn, "desk", &code.encode(), 1, false).await.unwrap();
+        owner.await.unwrap();
+        let before = profile::load(laptop.path(), "t").unwrap().workers["desk"].paired.clone().unwrap();
+        let eps = crate::worker::connector::cli::make_code(w.root.path(), &pair_opts(true), crate::db::now()).unwrap();
+        // The worker's direct listener answers, its "new" room doesn't exist on the relay.
+        let mut wrong_room = eps.clone();
+        wrong_room.direct = Some(w.direct.clone());
+        wrong_room.room = Some("AAAAAAAAAAAAAAAAAAAAAA".into());
+        let e = update_endpoints(laptop.path(), &conn, "desk", &wrong_room.encode()).await.unwrap_err();
+        assert!(format!("{e:#}").contains("relay"), "{e:#}");
+        assert_eq!(profile::load(laptop.path(), "t").unwrap().workers["desk"].paired.clone().unwrap(), before, "nothing saved");
+        // A relay that works and a direct address that doesn't answer from here: the relay only.
+        let mut dead_direct = eps.clone();
+        dead_direct.direct = Some("127.0.0.1:9".into());
+        update_endpoints(laptop.path(), &conn, "desk", &dead_direct.encode()).await.unwrap();
+        let saved = profile::load(laptop.path(), "t").unwrap().workers["desk"].paired.clone().unwrap();
+        assert_eq!((saved.direct, saved.room), (None, eps.room.clone()));
     }
 
     #[tokio::test]
