@@ -39,7 +39,6 @@ pub struct UpdateTuning {
     pub retry_max: Duration,
     /// The transient bound, counted from `started_at` with `Updater::now`.
     pub give_up: Duration,
-    #[allow(dead_code)] // used by Task 5
     pub health: Duration,
     pub poll: Duration,
     /// How often the apply unit is watched while an attempt is applying (decision 12).
@@ -711,7 +710,7 @@ impl Updater {
     /// Decision 12's ending, decided on what runs: `Failed` only when the link is `from` and the daemon answers
     /// `from` (after `live_from(from)` and `swap_current(from)`, which undo a killed apply's retag); else `Repair`
     /// at the release the link points at, stopping nothing.
-    async fn give_up(self: &Arc<Self>, a: &Attempt) -> anyhow::Result<()> {
+    pub(crate) async fn give_up(self: &Arc<Self>, a: &Attempt) -> anyhow::Result<()> {
         let from = Release::parse(&a.from)?;
         let journal = self.blocking(|me| me.systemd.journal_tail(UPDATE_UNIT, 20)).await?;
         let why = format!("the apply unit kept ending: {}", journal.trim());

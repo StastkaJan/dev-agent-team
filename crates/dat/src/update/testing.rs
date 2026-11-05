@@ -293,6 +293,9 @@ pub struct FakeSystemd {
     pub fail_run: AtomicBool,
     /// Runs inside `run_transient` (unit name), before it fails or succeeds: what the started unit does at once.
     pub on_run: Mutex<Option<RunHook>>,
+    /// `systemctl` calls (args joined by spaces, e.g. `restart dat-worker.service`) that fail, after being recorded
+    /// and without their hooks.
+    pub fail: Mutex<BTreeSet<String>>,
 }
 
 /// What a fake `systemd-run` starts: gets the fake itself (to mark the unit active) and the unit.
@@ -310,6 +313,7 @@ impl FakeSystemd {
             on_stop: Mutex::new(None),
             fail_run: AtomicBool::new(false),
             on_run: Mutex::new(None),
+            fail: Mutex::new(BTreeSet::new()),
         }
     }
 }
@@ -317,6 +321,9 @@ impl FakeSystemd {
 impl Systemd for FakeSystemd {
     fn systemctl(&self, args: &[&str]) -> anyhow::Result<()> {
         self.calls.lock().unwrap().push(format!("systemctl {}", args.join(" ")));
+        if self.fail.lock().unwrap().contains(&args.join(" ")) {
+            anyhow::bail!("systemctl --user {} failed (exit status: 1)", args.join(" "));
+        }
         let units = || args.iter().skip(1).filter(|a| !a.starts_with('-')).map(|a| a.to_string()).collect::<Vec<_>>();
         // `enable --now` starts the unit, as real systemd does.
         let starts = matches!(args.first().copied(), Some("restart" | "start")) || (args.first() == Some(&"enable") && args.contains(&"--now"));

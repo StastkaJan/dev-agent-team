@@ -151,7 +151,6 @@ pub fn abandon(s: &mut State, id: &str) -> Option<Attempt> {
 }
 
 #[derive(Debug)]
-#[allow(dead_code)] // `Committed` and `RolledBack` are used by Task 5
 pub enum Ending {
     Committed,
     Failed(String),
@@ -160,8 +159,8 @@ pub enum Ending {
     Repair { why: String, at: Release },
 }
 
-/// Decision 26: the only way to end an attempt in `applying`/`rolling_back`. Writes `current`/`previous`
-/// (Committed), `failed[to]` (Failed, RolledBack), or `failed[to]` and `repair` (Repair), all in the one change
+/// Decision 26: the only way to end an attempt in `applying`/`rolling_back`. Writes `current`/`previous` and
+/// clears `failed[to]` (Committed), `failed[to]` (Failed, RolledBack), or `failed[to]` and `repair` (Repair), all in the one change
 /// that ends the attempt. Repair records `at`, the release the link points at, as `current` (and `previous = from`
 /// only when `at` is `to`), so recovery's `follow_state` keeps the link where the apply left it. `None` (nothing
 /// changed) when `id` isn't the attempt, or it isn't in `applying`/`rolling_back`.
@@ -174,6 +173,7 @@ pub fn end_applying(s: &mut State, id: &str, how: Ending) -> Option<Attempt> {
         Ending::Committed => {
             s.previous = Some(a.from.clone());
             s.current = Some(a.to.clone());
+            s.failed.remove(&a.to);
         }
         Ending::Failed(why) | Ending::RolledBack(why) => {
             s.failed.insert(a.to.clone(), why);
