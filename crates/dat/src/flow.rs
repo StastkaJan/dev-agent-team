@@ -1209,12 +1209,22 @@ impl App {
             )?;
             Ok(())
         })?;
+        // On the op's own worker: a run stopped before placement has no other record of it.
+        // Cancelled there unless it ended: a call that lost its worker (a run parked in
+        // WAITING_HOST) left it running. Never waits: its pending marker is written now and the
+        // cancel goes out in the background, or once the worker answers. Before DONE: a crash
+        // here leaves the run and its stop request to do this again, and a workers-save sees
+        // either the unfinished run or the marker (it reads them in that order).
+        let exec = match &op {
+            Some(r) => Some(self.cancel_left_op(&ctx, r).await),
+            None => None,
+        };
+        #[cfg(test)]
+        if let Some(hook) = STOP_HANDOFF.lock().unwrap().take_if(|(root, _)| *root == self.root).map(|(_, h)| h) {
+            hook()?;
+        }
         self.save(key, state, IssueState::Done, Some(state), &ctx)?;
-        if let Some(r) = op {
-            // On the op's own worker: a run stopped before placement has no other record of it.
-            // Cancelled there unless it ended: a call that lost its worker (a run parked in
-            // WAITING_HOST) left it running. Never waits: queued until the worker answers.
-            let exec = self.cancel_left_op(&ctx, &r).await;
+        if let (Some(r), Some(exec)) = (op, exec) {
             if let Err(e) = exec.and_then(|exec| exec.ack(&r.op)) {
                 eprintln!("{key}: ack {}: {e:#}", r.op);
             }
@@ -2985,6 +2995,11 @@ fn jobs_to_recover(root: &std::path::Path, ps: &str) -> Vec<String> {
         })
         .collect()
 }
+
+/// Tests: runs once in the next `step_cancellable` on the root it names, after the run's op
+/// cancel is durable and before DONE is saved; an error there stands for a crash at that point.
+#[cfg(test)]
+pub(crate) static STOP_HANDOFF: std::sync::Mutex<Option<(PathBuf, Box<dyn FnOnce() -> Result<()> + Send>)>> = std::sync::Mutex::new(None);
 
 /// A `host_wait` card's title, by the wait's reason (`HostWait.why`, read after "worker <host>
 /// is"): a worker updating dat answers, just not with work, so it isn't "not answering".
@@ -5229,6 +5244,84 @@ mod tests {
         }
         assert_eq!(seen.as_deref(), Some("cancelled"), "delivered on reconnect");
         assert!(!pending.exists(), "settled by the worker's result");
+    }
+
+    /// The stop's handoff (its op's cancel durable, the run not yet DONE): a rename of the paired
+    /// worker there sees the unfinished run, a crash there leaves the stop to be done again,
+    /// and after it the rename sees the pending cancel. The cancel is never lost or stranded.
+    #[tokio::test]
+    async fn a_stop_interrupted_at_its_handoff_never_loses_or_strands_its_cancel() {
+        let w = WorkerRun::new().await;
+        let app = w.app_giving_up_after(300);
+        let mut ctx = w.started(&app).await;
+        let hidden = w.worker.path().join("hidden.sock");
+        let cut = async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                if let Some(r) = app.load("W-1").unwrap().2.remote_op {
+                    if transcript(w.laptop.path(), &r.job).lines().count() >= 2 {
+                        break;
+                    }
+                }
+            }
+            std::fs::rename(w.socket(), &hidden).unwrap();
+            app.remote("w").unwrap().drop_connection();
+        };
+        let (out, ()) = tokio::join!(app.agent("W-1", &mut ctx, "lead", json!({"script_lines": 400, "gap_ms": 150})), cut);
+        assert!(out.unwrap_err().downcast_ref::<crate::worker::WorkerLost>().is_some());
+        let op = ctx.remote_op.clone().expect("kept").op;
+        app.save("W-1", IssueState::Planning, IssueState::WaitingHost, Some(IssueState::Planning), &ctx).unwrap();
+        // `w` as a paired entry in the settings the app saves (its executor is the test's own).
+        let laptop = w.laptop.path().to_path_buf();
+        std::fs::write(laptop.join("config/active_profile"), "t").unwrap();
+        std::fs::write(laptop.join("config/local/t/profile.yaml"), "workers:\n  w:\n    root: /unused\n    paired: \
+            {key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=, direct: '127.0.0.1:9'}\n").unwrap();
+        let rename = |laptop: &Path| -> Result<Value> {
+            let conn = db::open(&laptop.join("data/state.db"))?;
+            let v = crate::settings::workers_read(laptop)?;
+            let mut rows = v["workers"].as_array().unwrap().clone();
+            rows[0]["name"] = json!("w2");
+            crate::settings::workers_save(laptop, &conn, json!({"profile": v["profile"], "revision": v["revision"], "workers": rows}))
+        };
+        let pending = laptop.join("data/workers/w/pending-cancels").join(&op);
+        app.db(|c| db::request_stop(c, "W-1")).unwrap();
+        // Paused at the handoff: a rename is refused, then the process "dies" there.
+        let seen = Arc::new(std::sync::Mutex::new(String::new()));
+        let (l, s, p) = (laptop.clone(), seen.clone(), pending.clone());
+        *STOP_HANDOFF.lock().unwrap() = Some((laptop.clone(), Box::new(move || {
+            assert!(p.exists(), "the cancel is durable before DONE");
+            *s.lock().unwrap() = format!("{:#}", rename(&l).unwrap_err());
+            bail!("crashed at the handoff")
+        })));
+        assert!(app.step_cancellable("W-1").await.is_err());
+        assert!(seen.lock().unwrap().contains("unfinished run"), "{}", seen.lock().unwrap());
+        let (state, _, _) = app.load("W-1").unwrap();
+        assert_eq!(state, IssueState::WaitingHost, "not DONE yet");
+        assert!(pending.exists());
+        // Restarted: the stop request is still there, and the stop completes.
+        drop(app);
+        let app = w.app_giving_up_after(300);
+        tokio::time::timeout(std::time::Duration::from_secs(5), app.step_cancellable("W-1")).await.unwrap().unwrap();
+        let (state, _, saved) = app.load("W-1").unwrap();
+        assert_eq!((state, saved.stopped_op), (IssueState::Done, Some(StoppedOp { op: op.clone(), worker: "w".into() })));
+        assert!(pending.exists(), "still waiting for w");
+        let e = format!("{:#}", rename(&laptop).unwrap_err());
+        assert!(e.contains("w has 1 cancel waiting to be delivered"), "{e}");
+        // w answers again: the cancel reaches its job, and only then can it be renamed.
+        let ops = &w.daemon.as_ref().unwrap().daemon.ops;
+        std::fs::rename(&hidden, w.socket()).unwrap();
+        app.remote("w").unwrap().conn().await.unwrap();
+        let mut status = None;
+        for _ in 0..250 {
+            status = ops.status(&op).unwrap().map(|s| s.as_str().to_string());
+            if status.as_deref() == Some("cancelled") && !pending.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(status.as_deref(), Some("cancelled"));
+        assert!(!pending.exists());
+        assert_eq!(rename(&laptop).unwrap()["workers"][0]["name"], json!("w2"));
     }
 
     /// Spec §3.6: a worktree creation whose result is unknown counts as work on the worker.

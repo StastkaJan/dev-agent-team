@@ -351,11 +351,6 @@ pub fn workers_save_dropping(root: &Path, conn: &Connection, input: Value) -> Re
             if let Some(p) = old.paired.as_ref().filter(|_| !renamed) {
                 unpaired.push((n.clone(), p.clone()));
             }
-            // Cancels queued for it are kept under its name: renamed, they would never go out.
-            let cancels = pending_cancels(root, &n);
-            ensure!(!renamed || cancels == 0, "{n} has {cancels} cancel{} waiting to be delivered: rename it after they go out \
-                (keep `dat serve` running until it answers), or remove it with `dat worker rm {n}` and pair it again under the new name",
-                if cancels == 1 { "" } else { "s" });
         }
         if want.get(&n).is_some_and(|w| w.root == old.root) {
             continue;
@@ -364,6 +359,15 @@ pub fn workers_save_dropping(root: &Path, conn: &Connection, input: Value) -> Re
             "SELECT COUNT(*) FROM issues WHERE state != 'DONE'
                AND (json_extract(ctx, '$.worker') = ?1 OR json_extract(ctx, '$.remote_op.worker') = ?1)", [&n], |r| r.get(0))?;
         ensure!(unfinished == 0, "worker {n} has {unfinished} unfinished run(s): let them finish before removing it or changing its root");
+        // Cancels queued for it are kept under its name: renamed, they would never go out.
+        // Read after the unfinished runs: a stop writes its marker before its run is DONE, so
+        // this sees one or the other.
+        let renamed = !want.contains_key(&n)
+            && old.paired.as_ref().is_some_and(|p| want.values().any(|w| w.paired.as_ref().is_some_and(|q| q.key == p.key)));
+        let cancels = if renamed { pending_cancels(root, &n) } else { 0 };
+        ensure!(cancels == 0, "{n} has {cancels} cancel{} waiting to be delivered: rename it after they go out \
+            (keep `dat serve` running until it answers), or remove it with `dat worker rm {n}` and pair it again under the new name",
+            if cancels == 1 { "" } else { "s" });
         let pending: u64 = conn.query_row("SELECT COUNT(*) FROM cleanup WHERE host = ?1 OR op_worker = ?1", [&n], |r| r.get(0))?;
         if pending > 0 && !want.contains_key(&n) && save.drop_cleanup.contains(&n) {
             drops.push(n);
