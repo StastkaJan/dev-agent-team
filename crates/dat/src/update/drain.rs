@@ -97,6 +97,29 @@ impl Drain {
     }
 }
 
+/// The daemon's running count, asked on a fresh admin session (`{"admin":{"running":{}}}`, R2c decision 20).
+/// `Ok(None)` when no daemon serves connector.sock.
+pub async fn running(root: &Path) -> anyhow::Result<Option<u64>> {
+    let sock = match UnixStream::connect(connector_socket_path(root)).await {
+        Ok(s) => s,
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => return Ok(None),
+        Err(e) => return Err(e).context("connect to data/worker/connector.sock"),
+    };
+    let (r, mut w) = sock.into_split();
+    let mut r = BufReader::new(r);
+    proto::write_msg(&mut w, &Msg::Admin(json!({"running": {}}))).await.context("send the running request")?;
+    let line = tokio::time::timeout(Duration::from_secs(10), proto::read_line_capped(&mut r, LINE_MAX))
+        .await
+        .map_err(|_| anyhow::anyhow!("the daemon didn't answer the running request within 10 s"))?
+        .context("read the running reply")?;
+    let Line::Text(line) = line else { bail!("the daemon closed the admin session without a reply") };
+    match proto::decode(&line)? {
+        Msg::Ok(v) => v["running"].as_u64().map(Some).ok_or_else(|| anyhow::anyhow!("unexpected running reply: {v}")),
+        Msg::Error(e) => bail!("the daemon refused the running request: {e}"),
+        other => bail!("unexpected running reply: {other:?}"),
+    }
+}
+
 /// What runs for this root (decision 12).
 pub enum Seen {
     /// No daemon: its daemon.lock, held.
