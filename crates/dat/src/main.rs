@@ -545,7 +545,8 @@ async fn main() -> Result<()> {
                         (false, Some(ConnectorCmd::Relay { action: ConnectorRelayCmd::Show })) => {
                             println!("{}", worker::connector::cli::relay_show(&root)?)
                         }
-                        // Serve is Task 4, rekey Task 6, --systemd Task 7.
+                        (false, Some(ConnectorCmd::Serve)) => worker::connector::run(&root).await?,
+                        // Rekey is Task 6, --systemd Task 7.
                         _ => bail!("not yet"),
                     }
                     Ok(())

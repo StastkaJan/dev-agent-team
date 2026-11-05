@@ -11,7 +11,7 @@ pub mod client;
 pub mod daemon;
 pub mod files;
 pub mod images;
-#[allow(dead_code)] // used by Tasks 4-6
+#[allow(dead_code)] // the laptop side (open_client, client_pump): used by Tasks 5-6 and R1c
 pub mod link;
 pub mod pipe;
 #[cfg(test)]

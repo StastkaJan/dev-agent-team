@@ -280,6 +280,8 @@ pub struct Daemon {
     /// Taken only under `principals` (lock order: principals → revoked).
     revoked: Mutex<HashMap<String, tokio::time::Instant>>,
     next_session: AtomicU64,
+    /// Paired sessions opened on connector.sock (a `via` then a `hello`); probes and admin sessions never count.
+    paired_sessions: AtomicU64,
     /// The drain flag. Held by `start` from its drain check until its op is in `live`.
     /// Lock order: drain → sessions → live, never the reverse.
     drain: Mutex<DrainState>,
@@ -395,7 +397,7 @@ async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, pipe_exe: PathB
     let daemon = Arc::new(Daemon {
         root: root.to_path_buf(), name: name.into(), exec, ops, pipe_exe,
         live: Mutex::new(HashMap::new()), tunnels: Mutex::new(HashMap::new()), pipes: Mutex::new(HashMap::new()),
-        sessions: Mutex::new(HashMap::new()), principals: Mutex::new(HashMap::new()), revoked: Mutex::new(HashMap::new()), next_session: AtomicU64::new(1),
+        sessions: Mutex::new(HashMap::new()), principals: Mutex::new(HashMap::new()), revoked: Mutex::new(HashMap::new()), next_session: AtomicU64::new(1), paired_sessions: AtomicU64::new(0),
         drain: Mutex::new(DrainState::default()), running: watch::channel(0).0,
         worktrees, owners_lock: tokio::sync::Mutex::new(()), turns: Mutex::new(HashMap::new()),
         jobs_lock: Mutex::new(()), host_docker,
@@ -765,6 +767,12 @@ fn check_ref_branches(branches: &BTreeMap<String, String>, wants: &[String]) -> 
 }
 
 impl Daemon {
+    /// Paired sessions opened so far: a `via` whose second line was a `hello`.
+    #[cfg(test)]
+    pub(crate) fn sessions_opened(&self) -> u64 {
+        self.paired_sessions.load(Ordering::SeqCst)
+    }
+
     fn open_session(self: Arc<Self>, stream: UnixStream, door: Door) {
         let id = self.next_session.fetch_add(1, Ordering::SeqCst);
         let this = self.clone();
@@ -861,6 +869,7 @@ impl Daemon {
                 let Some(second) = first_line(&mut r, &mut w, "hello after the preamble").await? else { return Ok(()) };
                 match proto::decode(&second) {
                     Ok(Msg::Hello { version, client }) => {
+                        self.paired_sessions.fetch_add(1, Ordering::SeqCst);
                         // The laptop chose `client`, and maybe `controller` (each up to LINE_MAX): log
                         // at most 200 chars of each, escaped, so neither forges a log line.
                         let shown: String = client.chars().take(200).collect();

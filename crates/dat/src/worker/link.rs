@@ -2,7 +2,8 @@
 //! §6.1, §6.2): JSON control messages beside the RPC bytes, the hello, and the byte pumps.
 
 use anyhow::{anyhow, bail, Result};
-use dat_remote::noise::{Link, Secure, SecureRx, SecureTx};
+use dat_remote::endpoint::{Endpoints, Via};
+use dat_remote::noise::{Keypair, Link, Purpose, Secure, SecureRx, SecureTx};
 use dat_remote::wire::{Frame, MAX_STREAM};
 use dat_remote::ws::WsLink;
 use serde::{Deserialize, Serialize};
@@ -316,6 +317,8 @@ pub async fn worker_pump<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let mut up = tokio::spawn(worker_up(rx, queue.clone(), orders.clone(), watch.clone()));
     let mut writer = tokio::spawn(worker_write(queue, sw));
     let mut down = tokio::spawn(worker_down(tx, sr, orders_rx));
+    // A pump dropped mid-way (its connector stopped) takes its tasks, and so both legs, along.
+    let _tasks = AbortOnDrop(vec![up.abort_handle(), writer.abort_handle(), down.abort_handle()]);
     let mut written = false;
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY);
     tokio::pin!(revoked);
@@ -363,6 +366,15 @@ pub async fn worker_pump<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     writer.abort();
     down.abort();
     end
+}
+
+/// Aborts its tasks when dropped.
+struct AbortOnDrop(Vec<tokio::task::AbortHandle>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.iter().for_each(tokio::task::AbortHandle::abort);
+    }
 }
 
 fn now_ms() -> u64 {
@@ -446,6 +458,7 @@ pub async fn client_pump<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let (half, mut halves) = mpsc::channel::<()>(2);
     let mut up = tokio::spawn(client_up(tx, r, half.clone()));
     let mut down = tokio::spawn(client_down(rx, w, heard, half));
+    let _tasks = AbortOnDrop(vec![up.abort_handle(), down.abort_handle()]);
     // Both EOFs crossed: the connection is done, and dropping it closes the link.
     let mut done = 0;
     loop {
@@ -462,6 +475,54 @@ pub async fn client_pump<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     }
     up.abort();
     down.abort();
+}
+
+pub type BoxRead = Box<dyn AsyncRead + Send + Unpin>;
+pub type BoxWrite = Box<dyn AsyncWrite + Send + Unpin>;
+
+/// A laptop's connection to a paired worker, past the connector hello: the RPC's bytes.
+pub struct Opened {
+    pub r: BoxRead,
+    pub w: BoxWrite,
+    pub via: Via,
+    pub welcome: Welcome,
+    /// The ms (unix) of the last message that decrypted.
+    pub heard: Arc<AtomicU64>,
+    /// The direct leg was tried and failed (R1c remembers a dead direct path).
+    pub direct_failed: bool,
+}
+
+/// A failed open's context layer: whether the direct leg was tried and failed.
+#[derive(Debug, Clone, Copy)]
+pub struct DirectFailed(pub bool);
+
+impl std::fmt::Display for DirectFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0 { "no connection to the worker (its direct address failed too)" } else { "no connection to the worker" })
+    }
+}
+
+impl std::error::Error for DirectFailed {}
+
+/// Direct first (3 s with a relay to fall back on), then `/v1/dial/<room>`; IK under the
+/// pinned `key`; the connector hello; then `client_pump` on a 1 MiB duplex. Dropping both
+/// halves ends the pump, which drops the link.
+pub async fn open_client(eps: &Endpoints, key: &[u8; 32], me: &Keypair, hello: &Hello) -> Result<Opened> {
+    // With a relay, a failure is the relay leg's: a wrong machine at the direct address never
+    // decides the outcome (spec §8 "falls back, none").
+    let legs = dat_remote::endpoint::connect_legs(eps, "/v1/worker", "/v1/dial/", |l| async move {
+        dat_remote::noise::connect_ik(l, me, key, Purpose::Worker).await
+    })
+    .await;
+    let direct_failed = legs.direct_failed;
+    let (mut s, via) = legs.result.map_err(|e| e.context(DirectFailed(direct_failed)))?;
+    s.cap_json(JSON_CAP);
+    let welcome = client_hello(&mut s, hello).await?;
+    let (near, far) = tokio::io::duplex(DUPLEX);
+    let heard = Arc::new(AtomicU64::new(now_ms()));
+    tokio::spawn(client_pump(s, far, heard.clone()));
+    let (r, w) = tokio::io::split(near);
+    Ok(Opened { r: Box::new(r), w: Box::new(w), via, welcome, heard, direct_failed })
 }
 
 #[cfg(test)]
@@ -711,6 +772,25 @@ mod tests {
         let Ended::Unpair(mut tx) = tokio::time::timeout(T, wp).await.unwrap().unwrap() else { panic!("not an unpair") };
         tx.send(&frame(&Ctl::Unpaired(true))).await.unwrap();
         assert_eq!(tokio::time::timeout(T, recv_ctl(&mut laptop)).await.unwrap().unwrap(), Some(Ctl::Unpaired(true)));
+    }
+
+    /// A connector that stops (its task aborted) ends both legs: the pump's own tasks go with it.
+    #[tokio::test]
+    async fn dropping_a_pump_ends_both_legs() {
+        let (laptop, worker) = secure_pair().await;
+        let (mut sock_daemon, sock_conn) = tokio::net::UnixStream::pair().unwrap();
+        let (near, far) = tokio::io::duplex(DUPLEX);
+        let wp = tokio::spawn(worker_pump(worker, sock_conn, std::future::pending()));
+        let cp = tokio::spawn(client_pump(laptop, far, Arc::new(AtomicU64::new(0))));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        wp.abort();
+        let _ = wp.await;
+        let mut buf = vec![];
+        tokio::time::timeout(T, sock_daemon.read_to_end(&mut buf)).await.expect("the daemon's socket closes").unwrap();
+        let (mut nr, _nw) = tokio::io::split(near);
+        tokio::time::timeout(T, nr.read_to_end(&mut buf)).await.expect("the laptop's connection ends").unwrap();
+        cp.abort();
+        let _ = cp.await;
     }
 
     #[tokio::test]

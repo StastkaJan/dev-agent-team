@@ -13,10 +13,8 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 /// 3: the connector's `via` principal, op owners, `forbidden:`, `updating:`, `admin` (relay spec §5.3).
 pub const VERSION: u32 = 3;
 /// A refusal that is an escalation, never a retry (spec §5.3).
-#[allow(dead_code)] // used by Tasks 2-4
 pub const FORBIDDEN: &str = "forbidden:";
 /// A `start` refused while the daemon drains for an update (spec §5.3): a wait.
-#[allow(dead_code)] // used by Tasks 2-4
 pub const UPDATING: &str = "updating:";
 /// Op arguments and results above this many bytes of JSON travel as blobs (spec §4).
 pub const BLOB_INLINE_MAX: usize = 1 << 20;
@@ -139,19 +137,16 @@ pub enum Msg {
 }
 
 /// `key:` + SHA-256 hex of the full public key.
-#[allow(dead_code)] // used by Tasks 2-4
 pub fn key_principal(pubkey: &[u8]) -> String {
     format!("key:{}", sha256_hex(pubkey))
 }
 
 /// Exactly `key:` + 64 lowercase hex digits.
-#[allow(dead_code)] // used by Tasks 2-4
 pub fn is_key_principal(s: &str) -> bool {
     s.strip_prefix("key:").is_some_and(|h| h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
 /// `updating: <to>, waiting for <n> job(s)`.
-#[allow(dead_code)] // used by Tasks 2-4
 pub fn updating_text(to: &str, n: usize) -> String {
     format!("{UPDATING} {to}, waiting for {n} {}", if n == 1 { "job" } else { "jobs" })
 }
