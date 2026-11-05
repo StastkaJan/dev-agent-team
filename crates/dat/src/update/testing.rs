@@ -253,8 +253,10 @@ impl Systemd for FakeSystemd {
     fn systemctl(&self, args: &[&str]) -> anyhow::Result<()> {
         self.calls.lock().unwrap().push(format!("systemctl {}", args.join(" ")));
         let units = || args.iter().skip(1).filter(|a| !a.starts_with('-')).map(|a| a.to_string()).collect::<Vec<_>>();
+        // `enable --now` starts the unit, as real systemd does.
+        let starts = matches!(args.first().copied(), Some("restart" | "start")) || (args.first() == Some(&"enable") && args.contains(&"--now"));
         match args.first().copied() {
-            Some("restart" | "start") | Some("enable") if args.first() != Some(&"enable") || args.contains(&"--now") => {
+            _ if starts => {
                 for u in units() {
                     self.active.lock().unwrap().insert(u.clone());
                     if let Some(f) = self.on_restart.lock().unwrap().as_ref() {

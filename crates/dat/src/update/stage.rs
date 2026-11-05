@@ -54,16 +54,19 @@ fn image_of(tag: &str) -> &str {
 /// it. An image that wasn't staged keeps its `:dat-<v>` tag, or, without `v`, its live tag (it
 /// already matched). Idempotent.
 pub fn promote(d: &dyn Docker, staged: &[String], v: Option<&Release>) -> Result<()> {
+    // Two passes: a failure while retaining leaves every live tag where it was.
+    let Some(v) = v else {
+        for s in staged {
+            d.tag(s, image_of(s))?;
+        }
+        return Ok(());
+    };
+    for s in staged {
+        d.tag(s, &format!("{}:{}", image_of(s), v.image_tag()))?;
+    }
     for s in staged {
         let image = image_of(s);
-        match v {
-            Some(v) => {
-                let kept = format!("{image}:{}", v.image_tag());
-                d.tag(s, &kept)?;
-                d.tag(&kept, image)?;
-            }
-            None => d.tag(s, image)?,
-        }
+        d.tag(&format!("{image}:{}", v.image_tag()), image)?;
     }
     Ok(())
 }
@@ -152,6 +155,8 @@ mod tests {
         assert_eq!(d.id("dat/box:dat-0.2.0").unwrap(), new);
         assert_eq!(d.label("dat/box").unwrap().as_deref(), Some(ctxs[0].digest.as_str()));
         promote(&d, &staged, Some(&v("0.2.0"))).unwrap(); // idempotent
+        assert_eq!(d.id("dat/box").unwrap(), new);
+        assert_eq!(d.id("dat/box:dat-0.2.0").unwrap(), new);
         live_from(&d, &v("0.1.0")).unwrap_err(); // only dat/box has a 0.1.0 tag
         for i in SETUP_IMAGES {
             d.put(&format!("{i}:dat-0.1.0"), "old");
@@ -161,6 +166,19 @@ mod tests {
         live_from(&d, &v("0.1.0")).unwrap();
         assert_eq!(d.id("dat/box").unwrap(), old_box, "a rollback only retags");
         assert_eq!(d.tags.lock().unwrap().len(), before, "no new image, no new tag");
+    }
+
+    #[tokio::test]
+    async fn a_failure_while_retaining_moves_no_live_tag() {
+        let (fx, d) = (fixture(), FakeDocker::new());
+        let ctxs = contexts(&fx.install).unwrap();
+        let live: Vec<_> = SETUP_IMAGES.iter().map(|i| d.put(i, "old")).collect();
+        let staged = stage(&d, fx.root(), &ctxs, "a3", None, &mut |_| Ok(()), &|_| {}).await.unwrap();
+        d.untag(&staged[2]).unwrap();
+        promote(&d, &staged, Some(&v("0.2.0"))).unwrap_err();
+        for (i, id) in SETUP_IMAGES.iter().zip(live) {
+            assert_eq!(d.id(i).unwrap(), Some(id), "{i} stays");
+        }
     }
 
     #[tokio::test]

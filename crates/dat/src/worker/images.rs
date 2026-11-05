@@ -400,11 +400,7 @@ pub async fn build(root: &Path, bare: &Path, base: &str, image: &str, context: &
     build_args: &BTreeMap<String, String>, files: &[(PathBuf, String)]) -> Result<String> {
     check_entry(&PreloadImage::Built { image: image.into(), context: context.into(), build_args: build_args.clone() })?;
     let tree = context_tree(bare, base, context)?;
-    let dir = root.join("data/worker/build");
-    std::fs::create_dir_all(&dir)?;
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-    let lock = std::fs::File::create(dir.join(format!("{}.lock", image.replace('/', "_"))))?;
-    let lock = tokio::task::spawn_blocking(move || lock.lock().map(|_| lock)).await??;
+    let (dir, lock) = lock_build_dir(root, image).await?;
     if let Some(id) = crate::stack::host_labelled(image, &tree)? {
         return Ok(id);
     }
