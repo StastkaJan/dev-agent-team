@@ -82,7 +82,7 @@ Stated limits:
 - At the 1 Mbit/s floor, four concurrent 64 MiB uploads share the link and exceed their per-transfer scaled deadline; a fifth, small upload still waits for a slot and finishes. Parallel big uploads on a very slow link may fail and retry.
 - A relay is trusted for availability only. A hostile relay can turn an outage into a false "no longer accepts this laptop" escalation, but it never gains authority on the worker: the worker's key is pinned and the traffic is end-to-end encrypted.
 
-Not in this release: `dat worker setup --local` from a release and self-update of a paired worker (R2), hosted relays and tokens (R3). A worker on another protocol version is reported as needing an update by its owner.
+Not in this release: `dat worker setup --local` from a release and self-update of a paired worker (R2), hosted relays and tokens (R3). A worker on another protocol version is reported as needing an update by its owner ("runs dat from a checkout without self-update").
 
 ### What the laptop shows
 
@@ -94,7 +94,7 @@ Not in this release: `dat worker setup --local` from a release and self-update o
 | "<name>'s key changed or the relay connected another machine; re-pair if the worker was re-keyed" | The pinned key does not match. | If the worker was re-keyed, pair again with `--replace-key`; otherwise do not. |
 | "this laptop's clock is off from <name>'s by more than 10 min" | Clock skew. | Turn on time sync on both (`timedatectl set-ntp true`). |
 | "<name>'s images don't match its dat release; its owner runs `dat worker setup --local` there" | Live images pruned or retagged. | The owner rebuilds them on the worker: step 3 above until `--local` arrives with R2. |
-| "<name> speaks worker protocol N, this laptop M; it runs dat without self-update, so its owner must update it there" | Different worker protocols. | The owner updates dat on the worker. |
+| "<name> runs dat from a checkout without self-update; its owner must update it there" | The worker can't update itself. In this release that is also how a worker on another worker protocol version shows up: its connector refuses the laptop this way. | The owner updates dat on the worker to this laptop's version. |
 | "Stopped here; cancel pending on <name>" | You stopped a run while the worker was unreachable. The cancel goes out on the next connection; the job may run on until then. | Nothing; it clears once delivered. A pending cancel also keeps you from renaming the worker until it goes out. |
 | "Stopped here; <name> refused the cancel, which stays pending …" followed by the worker's reason | The worker refused the cancel: the job belongs to another controller there (for example the key this laptop had before it was paired again). Reconnecting does not fix it; the job runs on until it ends. | The worker's owner removes the old controller there (`dat worker controllers`, then `dat worker controllers rm <its name>`), as the shown text says. |
 | `via relay` or `via direct` | The path of the worker's last connection. | Direct needs a reachable `connector.listen` address on the same network. |
