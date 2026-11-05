@@ -110,7 +110,7 @@ export default function IssueDetail({ issueKey, onBack }: { issueKey: string; on
           {d.worker && d.worker_link?.via && <span className="muted"> · {viaText(d.worker_link, Date.now() / 1000)}</span>}
           {d.cancel_pending && (d.cancel_pending_why
             ? <div className="stale small">
-              Stopped here; {d.cancel_pending} refused the cancel, which stays pending (reconnecting alone won't send it): {d.cancel_pending_why}
+              Stopped here; {d.cancel_pending} refused the cancel, so the job may still run there: {d.cancel_pending_why}
             </div>
             : <div className="stale small">
               Stopped here; cancel pending on {d.cancel_pending}: it goes out when {d.cancel_pending} is reachable again
