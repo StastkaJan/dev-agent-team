@@ -17,19 +17,16 @@ fn slots() -> impl Iterator<Item = &'static str> {
 }
 
 /// Every compiled-in key that parses, plus the build-time test slot (decision 8).
-#[allow(dead_code)] // used by Task 3
 pub fn trusted() -> Vec<PublicKey> {
     slots().filter_map(|s| PublicKey::from_base64(s.trim()).ok()).collect()
 }
 
 /// The base64 of each, for `release-info`.
-#[allow(dead_code)] // used by Task 3
 pub fn trusted_b64() -> Vec<String> {
     slots().filter(|s| PublicKey::from_base64(s.trim()).is_ok()).map(|s| s.trim().to_owned()).collect()
 }
 
 /// True when `DAT_UPDATE_TEST_KEY` was set at build time.
-#[allow(dead_code)] // used by Task 3
 pub fn has_test_key() -> bool {
     TEST_KEY.is_some()
 }
@@ -41,7 +38,7 @@ mod tests {
     #[test]
     fn the_placeholder_is_no_key() {
         // Holds until the maintainer pastes the real key; then the real key parses.
-        let parsed = minisign_verify::PublicKey::from_base64(CURRENT).is_ok();
+        let parsed = minisign_verify::PublicKey::from_base64(CURRENT.trim()).is_ok();
         assert_eq!(trusted_b64().len(), usize::from(parsed) + NEXT.map_or(0, |_| 1) + usize::from(has_test_key()));
     }
 }

@@ -51,20 +51,35 @@ pub struct Policy {
 }
 
 impl Policy {
-    /// `<asset root>/release/policy.json`.
-    #[allow(dead_code)] // used by Task 3
+    /// `<asset root>/release/policy.json`, refused unless `min_updater` and every key it names is a
+    /// release exactly as `Release::as_str` writes it: a typo must not quietly leave a flag unset.
+    #[allow(dead_code)] // used by R2b
     pub fn read(asset_root: &Path) -> anyhow::Result<Policy> {
         let path = asset_root.join("release").join("policy.json");
         let text = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-        serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))
+        let policy: Policy = serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+        policy.check().with_context(|| format!("check {}", path.display()))?;
+        Ok(policy)
     }
 
-    #[allow(dead_code)] // used by Task 3
+    fn check(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.min_updater.is_empty(), "min_updater is missing");
+        Release::parse(&self.min_updater).context("min_updater")?;
+        for (field, map) in [("not_auto", &self.not_auto), ("no_rollback", &self.no_rollback)] {
+            for key in map.keys() {
+                let release = Release::parse(key).with_context(|| format!("{field} key {key:?}"))?;
+                anyhow::ensure!(release.as_str() == *key, "{field} key {key:?} must be written {:?}", release.as_str());
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)] // used by R2b
     pub fn auto(&self, v: &Release) -> bool {
         !self.not_auto.contains_key(&v.as_str())
     }
 
-    #[allow(dead_code)] // used by Task 3
+    #[allow(dead_code)] // used by R2b
     pub fn rollback_to_previous(&self, v: &Release) -> bool {
         !self.no_rollback.contains_key(&v.as_str())
     }
@@ -132,7 +147,6 @@ fn key_id(sig: &str) -> String {
 
 /// Spec §9.1's checks: the signature under one of `keys`, then the JSON, then `version == want`.
 /// Nothing in `json` is parsed before the signature over it holds.
-#[allow(dead_code)] // used by Task 3
 pub fn verify(json: &[u8], sig: &str, want: &Release, keys: &[PublicKey]) -> Result<Manifest, Refused> {
     if json.len() as u64 > MANIFEST_MAX {
         return Err(Refused::Parse(format!("manifest is larger than {MANIFEST_MAX} bytes")));
@@ -171,7 +185,6 @@ pub fn verify(json: &[u8], sig: &str, want: &Release, keys: &[PublicKey]) -> Res
 impl Manifest {
     /// The tarball for `TARGET`: exactly one `.tar.gz` asset of that target, a plain file name,
     /// at most `TARBALL_MAX` bytes, with a hex SHA-256.
-    #[allow(dead_code)] // used by Task 4
     pub fn tarball(&self) -> Result<&Asset, Refused> {
         let mut found = self.assets.iter().filter(|a| a.target == TARGET && a.name.ends_with(".tar.gz"));
         let asset = found.next().ok_or(Refused::NoAsset)?;
@@ -342,9 +355,39 @@ mod tests {
     fn the_policy_is_read_from_the_asset_root() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("release")).unwrap();
-        std::fs::write(dir.path().join("release/policy.json"), r#"{"not_auto":{"0.4.0":"why"}}"#).unwrap();
+        std::fs::write(dir.path().join("release/policy.json"), r#"{"min_updater":"0.0.0","not_auto":{"0.4.0":"why"}}"#).unwrap();
         let p = Policy::read(dir.path()).unwrap();
         assert!(!p.auto(&v("0.4.0")) && p.rollback_to_previous(&v("0.4.0")));
         assert!(Policy::read(&dir.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn the_trees_policy_reads() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        assert_eq!(Policy::read(&root).unwrap().min_updater, "0.0.0");
+    }
+
+    #[test]
+    fn a_policy_naming_no_release_fails_loudly() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("release")).unwrap();
+        let read = |json: &str| {
+            std::fs::write(dir.path().join("release/policy.json"), json).unwrap();
+            Policy::read(dir.path())
+        };
+        assert!(read(r#"{"min_updater":"0.0.0","not_auto":{"0.3.0":"why"},"no_rollback":{"0.3.0":"why"}}"#).is_ok());
+        for (json, what) in [
+            (r#"{"min_updater":"0.0.0","not_auto":{"v0.3.0":"why"}}"#, "v0.3.0"),
+            (r#"{"min_updater":"0.0.0","not_auto":{"0.3":"why"}}"#, "0.3"),
+            (r#"{"min_updater":"0.0.0","no_rollback":{"v0.3.0":"why"}}"#, "v0.3.0"),
+            (r#"{"min_updater":"0.0.0","no_rollback":{"0.3.0-alpha.01":"why"}}"#, "0.3.0-alpha.01"),
+            (r#"{"min_updater":"0.0.0","no_rollback":{" 0.3.0":"why"}}"#, " 0.3.0"),
+            (r#"{"not_auto":{}}"#, "min_updater"),
+            (r#"{"min_updater":"soon"}"#, "soon"),
+            (r#"{"min_updater":"v0.1.0"}"#, "v0.1.0"),
+        ] {
+            let e = format!("{:#}", read(json).unwrap_err());
+            assert!(e.contains(what), "{json}: {e}");
+        }
     }
 }

@@ -56,7 +56,6 @@ impl std::str::FromStr for Release {
 }
 
 /// This build's release (`worker::link::release()`), parsed; `None` for a dev build.
-#[allow(dead_code)] // used by Task 3
 pub fn this() -> Option<Release> {
     crate::worker::link::release().and_then(|s| Release::parse(&s).ok())
 }

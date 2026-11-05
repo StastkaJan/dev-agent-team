@@ -280,6 +280,12 @@ enum WorkerCmd {
     /// worker, through its owner's shell: `dat worker setup` asks before it builds).
     #[command(hide = true)]
     SetupLabels,
+    /// This build's release, worker protocol, arch and trusted keys, as JSON (CI and tests).
+    #[command(hide = true)]
+    ReleaseInfo,
+    /// Verify a release manifest as the updater does (CI's sign job, on the built tarball).
+    #[command(hide = true)]
+    ReleaseVerify { manifest: PathBuf, signature: PathBuf, version: String },
     /// This laptop's workers (config/local/<profile>/profile.yaml). `--json` includes each
     /// `command:` argv as saved (your own config; the app's form edits it).
     List {
@@ -543,6 +549,15 @@ async fn main() -> Result<()> {
     if let Cmd::Worker { action: WorkerCmd::GitPipe { socket, id } } = &cli.cmd {
         return worker::pipe::git_pipe(socket, id);
     }
+    // Neither reads a dat root: CI runs them on a freshly built binary.
+    if let Cmd::Worker { action: WorkerCmd::ReleaseInfo } = &cli.cmd {
+        println!("{}", update::cli::release_info());
+        return Ok(());
+    }
+    if let Cmd::Worker { action: WorkerCmd::ReleaseVerify { manifest, signature, version } } = &cli.cmd {
+        println!("{}", update::cli::release_verify(manifest, signature, version)?);
+        return Ok(());
+    }
     // A worker root is always named (the laptop passes it): no guessing a bundle on a worker.
     // It may not exist yet the first time the laptop connects.
     if let Cmd::Worker { action } = &cli.cmd {
@@ -688,7 +703,8 @@ async fn main() -> Result<()> {
                     std::process::exit(1);
                 }
             }
-            WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::GitPipe { .. } | WorkerCmd::SetupImage { .. } | WorkerCmd::SetupLabels | WorkerCmd::Connector { .. } | WorkerCmd::Pair { .. } | WorkerCmd::Controllers { .. } => {
+            WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::GitPipe { .. } | WorkerCmd::SetupImage { .. } | WorkerCmd::SetupLabels | WorkerCmd::Connector { .. } | WorkerCmd::Pair { .. } | WorkerCmd::Controllers { .. }
+            | WorkerCmd::ReleaseInfo | WorkerCmd::ReleaseVerify { .. } => {
                 unreachable!("dispatched above")
             }
         },

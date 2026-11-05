@@ -3,5 +3,6 @@
 pub mod version;
 pub mod keys;
 pub mod manifest;
+pub mod cli;
 #[cfg(test)]
 pub mod testing;

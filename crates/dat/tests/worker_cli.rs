@@ -540,3 +540,32 @@ fn images_not_built_from_this_laptop_are_stale_and_the_worker_unavailable() {
     let human = dat(&l, &path).env_remove("DAT_PROFILE").arg("hosts").output().unwrap();
     assert!(String::from_utf8_lossy(&human.stdout).contains("loop (unavailable: images out of date on loop"), "{}", String::from_utf8_lossy(&human.stdout));
 }
+
+#[test]
+fn release_info_says_what_this_build_speaks_and_trusts() {
+    let out = Command::new(DAT).args(["worker", "release-info"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["proto"], 3, "worker::proto::VERSION");
+    assert_eq!(v["arch"], std::env::consts::ARCH);
+    assert!(v["release"].is_null() || v["release"].is_string());
+    assert!(v["release_raw"].is_null() || v["release_raw"].is_string());
+    assert!(v["keys"].is_array() && v["test_key"].is_boolean());
+}
+
+#[test]
+fn release_verify_refuses_an_unsigned_manifest() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("m.json"), "{}").unwrap();
+    std::fs::write(d.path().join("m.sig"), "not a signature").unwrap();
+    let out = Command::new(DAT)
+        .args(["worker", "release-verify"])
+        .arg(d.path().join("m.json"))
+        .arg(d.path().join("m.sig"))
+        .arg("0.1.0")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("release key") || err.contains("signature"), "refused by the verifier, not by clap: {err}");
+}
