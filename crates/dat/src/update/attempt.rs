@@ -1,0 +1,436 @@
+//! The attempt rules (spec §9.4 states and superseding, §9.2).
+
+use std::time::Duration;
+
+use super::layout::Layout;
+use super::settings::UpdateSettings;
+use super::state::{Attempt, By, Mode, Repair, State, Step};
+use super::version::Release;
+
+#[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // used by Task 3
+pub struct Request {
+    pub to: Release,
+    pub by: By,
+    pub mode: Mode,
+    pub allow_downgrade: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // used by Task 3
+pub enum Begun {
+    /// A new attempt (and the one it superseded, whose staging tags the caller drops).
+    Started { attempt: Attempt, superseded: Option<Attempt> },
+    /// Same target: the attempt's mode became needed.
+    Upgraded(Attempt),
+    /// Same target, nothing changed (an owner request still takes the attempt over: `by = Owner`).
+    Same(Attempt),
+    /// An owner's `--to <current>` cancelled the open attempt (decision 24); none started.
+    Cancelled(Attempt),
+}
+
+fn applying(a: &Attempt) -> bool {
+    matches!(a.step, Step::Applying | Step::RollingBack)
+}
+
+/// Spec §9.4 "Superseding" and §9.2 "Never automatically", under state.lock. `Err` is the refusal text for the
+/// requester; on `Err` nothing in `s` changed. `id` makes the new attempt's id (decision 5).
+#[allow(dead_code)] // used by Task 3
+pub fn begin(s: &mut State, l: &Layout, settings: &UpdateSettings, req: &Request, now: i64, id: impl FnOnce() -> String) -> Result<Begun, String> {
+    let to = req.to.as_str();
+    if let Some(r) = &s.repair {
+        return Err(format!("{} needs a manual repair: run `dat worker setup --local` from a release tarball", r.version));
+    }
+    if let Some(a) = s.attempt.as_ref().filter(|a| applying(a)) {
+        return Err(format!("an update to {} is being applied; try again in a minute", a.to));
+    }
+    let current = s.current.as_deref().and_then(|c| Release::parse(c).ok());
+    let previous = s.previous.as_deref().and_then(|c| Release::parse(c).ok());
+    if s.current.as_deref() == Some(to.as_str()) {
+        return match s.attempt.take() {
+            Some(a) if req.by == By::Owner => Ok(Begun::Cancelled(a)),
+            other => {
+                s.attempt = other;
+                Err(format!("already on {to}"))
+            }
+        };
+    }
+    if let Some(a) = &mut s.attempt {
+        if a.to == to {
+            if req.by == By::Owner {
+                a.by = By::Owner;
+            }
+            if req.mode == Mode::Needed && a.mode == Mode::Optional {
+                a.mode = Mode::Needed;
+                return Ok(Begun::Upgraded(a.clone()));
+            }
+            return Ok(Begun::Same(a.clone()));
+        }
+        if req.by == By::Controller && a.by == By::Owner {
+            return Err(format!("an update to {} that its owner started is in progress", a.to));
+        }
+    }
+    match req.by {
+        By::Controller => {
+            if !settings.auto {
+                return Err("automatic updates are off".into());
+            }
+            if let Some(why) = s.failed.get(&to) {
+                return Err(format!("{to} failed here: {why}"));
+            }
+            if let Some(why) = s.manual.get(&to) {
+                return Err(why.clone());
+            }
+            if let Some(cur) = current.as_ref().filter(|c| req.to < **c) {
+                if previous.as_ref() != Some(&req.to) {
+                    return Err("a downgrade other than to the previous release is the owner's".into());
+                }
+                if !l.release_info(cur).is_some_and(|i| i.rollback_to_previous) {
+                    return Err(format!("{cur} can't be rolled back automatically"));
+                }
+            }
+        }
+        By::Owner => {
+            if let Some(cur) = current.as_ref().filter(|c| req.to < **c) {
+                if !req.allow_downgrade {
+                    return Err(format!("{to} is older than {cur}: add --allow-downgrade"));
+                }
+            }
+            s.failed.remove(&to);
+            s.manual.remove(&to);
+        }
+    }
+    let back = previous.as_ref() == Some(&req.to) && l.release(&req.to).join("release.json").is_file();
+    let attempt = Attempt {
+        id: id(),
+        to,
+        from: s.current.clone().unwrap_or_default(),
+        step: if back { Step::Building } else { Step::Fetching },
+        mode: req.mode,
+        by: req.by,
+        started_at: now,
+        staged: vec![],
+        back,
+        waiting_for: None,
+        last_error: None,
+    };
+    let superseded = s.attempt.replace(attempt.clone());
+    Ok(Begun::Started { attempt, superseded })
+}
+
+/// Takes the attempt `id` out of `s` unless it is missing or in `applying`/`rolling_back`.
+fn take_open(s: &mut State, id: &str) -> Option<Attempt> {
+    match &s.attempt {
+        Some(a) if a.id == id && !applying(a) => s.attempt.take(),
+        _ => None,
+    }
+}
+
+/// Ends the attempt `id` with `failed[to] = why` (spec §9.4 "Failed"); returns it.
+#[allow(dead_code)] // used by Task 3
+pub fn fail(s: &mut State, id: &str, why: &str) -> Option<Attempt> {
+    let a = take_open(s, id)?;
+    s.failed.insert(a.to.clone(), why.to_string());
+    Some(a)
+}
+
+/// Ends the attempt `id` with `manual[to] = why` (decision 16); returns it.
+#[allow(dead_code)] // used by Task 3
+pub fn manual(s: &mut State, id: &str, why: &str) -> Option<Attempt> {
+    let a = take_open(s, id)?;
+    s.manual.insert(a.to.clone(), why.to_string());
+    Some(a)
+}
+
+/// Ends the attempt `id` without a mark (superseded, or `update.auto` turned off). Refuses (`None`, nothing
+/// changed) an attempt in `applying` or `rolling_back`: nothing ends those but the apply unit.
+#[allow(dead_code)] // used by Task 3
+pub fn abandon(s: &mut State, id: &str) -> Option<Attempt> {
+    take_open(s, id)
+}
+
+#[allow(dead_code)] // used by Task 3
+pub enum Ending {
+    Committed,
+    Failed(String),
+    RolledBack(String),
+    Repair(String),
+}
+
+/// Decision 26: the only way to end an attempt in `applying`/`rolling_back`. Writes `current`/`previous`
+/// (Committed), `failed[to]` (Failed, RolledBack), or `failed[to]` and `repair` (Repair), all in the one change
+/// that ends the attempt. Repair records `to` as `current` (with `previous = from`): the apply swapped the link to
+/// `to` and could not take it back, so recovery's `follow_state` keeps the link where it is. `None` (nothing
+/// changed) when `id` isn't the attempt, or it isn't in `applying`/`rolling_back`.
+#[allow(dead_code)] // used by Task 3
+pub fn end_applying(s: &mut State, id: &str, how: Ending) -> Option<Attempt> {
+    if !s.attempt.as_ref().is_some_and(|a| a.id == id && applying(a)) {
+        return None;
+    }
+    let a = s.attempt.take()?;
+    match how {
+        Ending::Committed => {
+            s.previous = Some(a.from.clone());
+            s.current = Some(a.to.clone());
+        }
+        Ending::Failed(why) | Ending::RolledBack(why) => {
+            s.failed.insert(a.to.clone(), why);
+        }
+        Ending::Repair(why) => {
+            s.failed.insert(a.to.clone(), why.clone());
+            s.previous = Some(a.from.clone());
+            s.current = Some(a.to.clone());
+            s.repair = Some(Repair { version: a.to.clone(), why });
+        }
+    }
+    Some(a)
+}
+
+/// Moves attempt `id` to `step`; an error when it isn't the open attempt any more.
+#[allow(dead_code)] // used by Task 3
+pub fn advance(s: &mut State, id: &str, step: Step) -> anyhow::Result<()> {
+    match &mut s.attempt {
+        Some(a) if a.id == id => {
+            a.step = step;
+            Ok(())
+        }
+        _ => anyhow::bail!("attempt {id} is not the open attempt any more"),
+    }
+}
+
+/// `started_at + give_up` has passed.
+#[allow(dead_code)] // used by Task 3
+pub fn out_of_time(a: &Attempt, now: i64, give_up: Duration) -> bool {
+    now >= a.started_at.saturating_add(i64::try_from(give_up.as_secs()).unwrap_or(i64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn v(s: &str) -> Release {
+        Release::parse(s).unwrap()
+    }
+
+    fn auto_on() -> UpdateSettings {
+        UpdateSettings { auto: true, source: "https://x".into(), problem: None }
+    }
+
+    /// A temp layout and a state at `current`/`previous`. The tempdir is leaked into the layout's path lifetime
+    /// by keeping it in a thread-local-free way: tests only read `releases/` under it.
+    fn fixture(current: &str, previous: Option<&str>) -> (Layout, State, tempfile::TempDir) {
+        let d = tempfile::tempdir().unwrap();
+        let l = Layout { home: d.path().to_path_buf() };
+        let s = State { current: Some(current.into()), previous: previous.map(Into::into), ..Default::default() };
+        (l, s, d)
+    }
+
+    fn release_json(l: &Layout, ver: &str, rollback: bool) {
+        let dir = l.release(&v(ver));
+        std::fs::create_dir_all(&dir).unwrap();
+        let info = format!(r#"{{"version":"{ver}","proto":1,"min_updater":"0.1.0","auto":true,"rollback_to_previous":{rollback}}}"#);
+        std::fs::write(dir.join("release.json"), info).unwrap();
+    }
+
+    fn attempt(id: &str) -> Attempt {
+        Attempt { id: id.into(), to: "0.2.0".into(), from: "0.1.0".into(), step: Step::Fetching, mode: Mode::Optional, by: By::Controller,
+            started_at: 0, staged: vec![], back: false, waiting_for: None, last_error: None }
+    }
+
+    fn req(to: &str, by: By, mode: Mode) -> Request {
+        Request { to: v(to), by, mode, allow_downgrade: false }
+    }
+
+    fn go(s: &mut State, l: &Layout, r: &Request, now: i64, id: &str) -> Result<Begun, String> {
+        begin(s, l, &auto_on(), r, now, || id.to_string())
+    }
+
+    #[test]
+    fn an_owners_attempt_is_superseded_only_by_the_owner() {
+        let (l, mut s, _d) = fixture("0.1.0", Some("0.0.9"));
+        let owner = Request { to: v("0.2.0"), by: By::Owner, mode: Mode::Optional, allow_downgrade: false };
+        let Ok(Begun::Started { attempt: a, superseded: None }) = begin(&mut s, &l, &auto_on(), &owner, 10, || "1-0000000a".into()) else { panic!() };
+        assert_eq!((a.step, a.by, a.from.as_str()), (Step::Fetching, By::Owner, "0.1.0"));
+        let laptop = Request { to: v("0.3.0"), by: By::Controller, mode: Mode::Needed, allow_downgrade: false };
+        assert!(begin(&mut s, &l, &auto_on(), &laptop, 11, || "2-0000000b".into()).unwrap_err().contains("its owner started"));
+        let again = Request { to: v("0.3.0"), ..owner.clone() };
+        let Ok(Begun::Started { superseded: Some(old), .. }) = begin(&mut s, &l, &auto_on(), &again, 12, || "3-0000000c".into()) else { panic!() };
+        assert_eq!(old.id, "1-0000000a");
+        assert_eq!(s.attempt.as_ref().unwrap().id, "3-0000000c");
+    }
+
+    #[test]
+    fn a_controllers_attempt_is_superseded_by_a_hello_or_the_owner_and_upgraded_by_need() {
+        let (l, mut s, _d) = fixture("0.1.0", None);
+        let opt = Request { to: v("0.2.0"), by: By::Controller, mode: Mode::Optional, allow_downgrade: false };
+        begin(&mut s, &l, &auto_on(), &opt, 1, || "1-0000000a".into()).unwrap();
+        assert!(matches!(begin(&mut s, &l, &auto_on(), &Request { mode: Mode::Needed, ..opt.clone() }, 2, || "4-0000000d".into()), Ok(Begun::Upgraded(a)) if a.mode == Mode::Needed));
+        assert_eq!(s.attempt.as_ref().unwrap().mode, Mode::Needed);
+        // Same target, nothing new: Same.
+        assert!(matches!(go(&mut s, &l, &opt, 2, "4-0000000d"), Ok(Begun::Same(a)) if a.mode == Mode::Needed && a.by == By::Controller));
+        assert!(matches!(begin(&mut s, &l, &auto_on(), &Request { to: v("0.2.1"), ..opt.clone() }, 3, || "2-0000000b".into()), Ok(Begun::Started { superseded: Some(_), .. })));
+        // The owner supersedes a controller's attempt too.
+        assert!(matches!(go(&mut s, &l, &req("0.2.2", By::Owner, Mode::Optional), 4, "5-0000000e"), Ok(Begun::Started { superseded: Some(_), .. })));
+    }
+
+    #[test]
+    fn an_owner_asking_for_the_same_target_takes_the_attempt_over() {
+        let (l, mut s, _d) = fixture("0.1.0", None);
+        go(&mut s, &l, &req("0.2.0", By::Controller, Mode::Optional), 1, "1-0000000a").unwrap();
+        let Ok(Begun::Same(a)) = go(&mut s, &l, &req("0.2.0", By::Owner, Mode::Optional), 2, "2-0000000b") else { panic!() };
+        assert_eq!((a.by, a.id.as_str()), (By::Owner, "1-0000000a"));
+        assert_eq!(s.attempt.as_ref().unwrap().by, By::Owner);
+        // A controller's need then upgrades the mode but doesn't give the attempt back.
+        assert!(matches!(go(&mut s, &l, &req("0.2.0", By::Controller, Mode::Needed), 3, "3-0000000c"), Ok(Begun::Upgraded(a)) if a.by == By::Owner));
+    }
+
+    #[test]
+    fn nothing_supersedes_applying_and_repair_refuses_everything() {
+        let (l, mut s, _d) = fixture("0.1.0", None);
+        s.repair = Some(Repair { version: "0.2.0".into(), why: "x".into() });
+        let e = go(&mut s, &l, &req("0.3.0", By::Owner, Mode::Needed), 1, "1-0000000a").unwrap_err();
+        assert!(e.contains("0.2.0 needs a manual repair") && e.contains("dat worker setup --local"), "{e}");
+        s.repair = None;
+        for step in [Step::Applying, Step::RollingBack] {
+            s.attempt = Some(Attempt { step, ..attempt("1-0000000a") });
+            let before = s.clone();
+            let e = go(&mut s, &l, &req("0.3.0", By::Owner, Mode::Needed), 2, "2-0000000b").unwrap_err();
+            assert!(e.contains("being applied"), "{e}");
+            assert!(abandon(&mut s, "1-0000000a").is_none());
+            assert!(fail(&mut s, "1-0000000a", "why").is_none());
+            assert!(manual(&mut s, "1-0000000a", "why").is_none());
+            assert_eq!(s, before);
+        }
+        s.attempt = Some(Attempt { step: Step::Draining, ..attempt("1-0000000a") });
+        assert!(abandon(&mut s, "9-0000000f").is_none());
+        assert!(abandon(&mut s, "1-0000000a").is_some() && s.attempt.is_none());
+        assert!(s.failed.is_empty() && s.manual.is_empty());
+    }
+
+    #[test]
+    fn the_owner_asking_for_current_cancels_the_open_attempt() {
+        let (l, mut s, _d) = fixture("0.1.0", Some("0.0.9"));
+        assert!(go(&mut s, &l, &req("0.1.0", By::Owner, Mode::Optional), 1, "1-0000000a").unwrap_err().contains("already on 0.1.0"));
+        go(&mut s, &l, &req("0.2.0", By::Controller, Mode::Optional), 1, "1-0000000a").unwrap();
+        assert!(go(&mut s, &l, &req("0.1.0", By::Controller, Mode::Optional), 2, "2-0000000b").unwrap_err().contains("already on 0.1.0"));
+        assert!(s.attempt.is_some());
+        let Ok(Begun::Cancelled(a)) = go(&mut s, &l, &req("0.1.0", By::Owner, Mode::Optional), 3, "3-0000000c") else { panic!() };
+        assert_eq!(a.id, "1-0000000a");
+        assert!(s.attempt.is_none());
+        assert_eq!((s.current.as_deref(), s.previous.as_deref()), (Some("0.1.0"), Some("0.0.9")));
+    }
+
+    #[test]
+    fn a_controller_return_needs_rollback_allowed_and_auto_on_under_the_lock() {
+        let (l, mut s, _d) = fixture("0.2.0", Some("0.1.0"));
+        let back = req("0.1.0", By::Controller, Mode::Needed);
+        // No release.json for the current release: not allowed.
+        assert!(go(&mut s, &l, &back, 1, "1-0000000a").unwrap_err().contains("0.2.0 can't be rolled back automatically"));
+        release_json(&l, "0.2.0", false);
+        assert!(go(&mut s, &l, &back, 1, "1-0000000a").unwrap_err().contains("can't be rolled back"));
+        release_json(&l, "0.2.0", true);
+        let off = UpdateSettings { auto: false, ..auto_on() };
+        assert_eq!(begin(&mut s, &l, &off, &back, 1, || "1-0000000a".into()).unwrap_err(), "automatic updates are off");
+        assert!(s.attempt.is_none());
+        let Ok(Begun::Started { attempt: a, .. }) = go(&mut s, &l, &back, 1, "1-0000000a") else { panic!() };
+        assert_eq!(a.to, "0.1.0");
+    }
+
+    #[test]
+    fn a_failed_version_is_not_retried_automatically_but_the_owner_clears_it() {
+        let (l, mut s, _d) = fixture("0.1.0", None);
+        s.failed.insert("0.2.0".into(), "build broke".into());
+        s.manual.insert("0.3.0".into(), "install by hand".into());
+        let e = go(&mut s, &l, &req("0.2.0", By::Controller, Mode::Needed), 1, "1-0000000a").unwrap_err();
+        assert_eq!(e, "0.2.0 failed here: build broke");
+        assert_eq!(go(&mut s, &l, &req("0.3.0", By::Controller, Mode::Needed), 1, "1-0000000a").unwrap_err(), "install by hand");
+        assert!(s.attempt.is_none());
+        // A refused owner request clears nothing.
+        let (l2, mut s2, _d2) = fixture("0.5.0", None);
+        s2.failed.insert("0.2.0".into(), "x".into());
+        assert!(go(&mut s2, &l2, &req("0.2.0", By::Owner, Mode::Optional), 1, "1-0000000a").is_err());
+        assert!(s2.failed.contains_key("0.2.0"));
+        assert!(matches!(go(&mut s, &l, &req("0.2.0", By::Owner, Mode::Optional), 1, "1-0000000a"), Ok(Begun::Started { .. })));
+        assert!(!s.failed.contains_key("0.2.0") && s.manual.contains_key("0.3.0"));
+        assert!(matches!(go(&mut s, &l, &req("0.3.0", By::Owner, Mode::Optional), 2, "2-0000000b"), Ok(Begun::Started { .. })));
+        assert!(s.manual.is_empty());
+    }
+
+    #[test]
+    fn downgrades_need_the_owner_and_the_flag_and_previous_skips_the_download() {
+        let (l, mut s, _d) = fixture("0.3.0", Some("0.2.0"));
+        // A controller may only return to previous; 0.1.0 is not that.
+        assert!(go(&mut s, &l, &req("0.1.0", By::Controller, Mode::Needed), 1, "1-0000000a").unwrap_err().contains("the owner's"));
+        // The owner needs the flag.
+        let e = go(&mut s, &l, &req("0.1.0", By::Owner, Mode::Optional), 1, "1-0000000a").unwrap_err();
+        assert_eq!(e, "0.1.0 is older than 0.3.0: add --allow-downgrade");
+        let flag = Request { allow_downgrade: true, ..req("0.1.0", By::Owner, Mode::Optional) };
+        let Ok(Begun::Started { attempt: a, .. }) = go(&mut s, &l, &flag, 5, "2-0000000b") else { panic!() };
+        assert_eq!((a.step, a.back, a.started_at), (Step::Fetching, false, 5));
+        s.attempt = None;
+        // previous with its release retained: Building and back.
+        let owner_back = Request { allow_downgrade: true, ..req("0.2.0", By::Owner, Mode::Optional) };
+        let Ok(Begun::Started { attempt: a, .. }) = go(&mut s, &l, &owner_back, 6, "3-0000000c") else { panic!() };
+        assert_eq!((a.step, a.back), (Step::Fetching, false), "release dir missing: download");
+        s.attempt = None;
+        release_json(&l, "0.2.0", true);
+        let Ok(Begun::Started { attempt: a, .. }) = go(&mut s, &l, &owner_back, 7, "4-0000000d") else { panic!() };
+        assert_eq!((a.step, a.back, a.to.as_str(), a.from.as_str()), (Step::Building, true, "0.2.0", "0.3.0"));
+    }
+
+    #[test]
+    fn endings_write_the_state_in_one_step() {
+        let open = |to: &str, from: &str, step| Attempt { to: to.into(), from: from.into(), step, ..attempt("1-0000000a") };
+        let id = "1-0000000a";
+        let mk = |step| State { current: Some("0.1.0".into()), previous: Some("0.0.9".into()), attempt: Some(open("0.2.0", "0.1.0", step)), ..Default::default() };
+
+        let mut s = mk(Step::Applying);
+        assert!(end_applying(&mut s, "9-0000000f", Ending::Committed).is_none() && s.attempt.is_some());
+        end_applying(&mut s, id, Ending::Committed).unwrap();
+        assert_eq!((s.current.as_deref(), s.previous.as_deref(), s.attempt.is_none()), (Some("0.2.0"), Some("0.1.0"), true));
+
+        for how in [Ending::Failed("boom".into()), Ending::RolledBack("boom".into())] {
+            let mut s = mk(Step::RollingBack);
+            end_applying(&mut s, id, how).unwrap();
+            assert_eq!((s.current.as_deref(), s.previous.as_deref()), (Some("0.1.0"), Some("0.0.9")));
+            assert_eq!(s.failed.get("0.2.0").map(String::as_str), Some("boom"));
+            assert!(s.attempt.is_none() && s.repair.is_none());
+        }
+
+        let mut s = mk(Step::Applying);
+        end_applying(&mut s, id, Ending::Repair("no way back".into())).unwrap();
+        assert_eq!(s.repair, Some(Repair { version: "0.2.0".into(), why: "no way back".into() }));
+        assert_eq!((s.current.as_deref(), s.previous.as_deref()), (Some("0.2.0"), Some("0.1.0")));
+        assert!(s.failed.contains_key("0.2.0") && s.attempt.is_none());
+
+        // fail and manual end an open (non-applying) attempt with a mark.
+        let mut s = mk(Step::Building);
+        assert_eq!(fail(&mut s, id, "bad").unwrap().id, id);
+        assert_eq!(s.failed["0.2.0"], "bad");
+        let mut s = mk(Step::Fetching);
+        manual(&mut s, id, "by hand").unwrap();
+        assert_eq!(s.manual["0.2.0"], "by hand");
+        assert!(s.attempt.is_none() && s.failed.is_empty());
+        // end_applying refuses an attempt that isn't applying.
+        let mut s = mk(Step::Draining);
+        assert!(end_applying(&mut s, id, Ending::Committed).is_none() && s.attempt.is_some());
+    }
+
+    #[test]
+    fn advance_moves_only_the_open_attempt() {
+        let mut s = State { attempt: Some(attempt("1-0000000a")), ..Default::default() };
+        advance(&mut s, "1-0000000a", Step::Building).unwrap();
+        assert_eq!(s.attempt.as_ref().unwrap().step, Step::Building);
+        assert!(advance(&mut s, "2-0000000b", Step::Draining).is_err());
+        s.attempt = None;
+        assert!(advance(&mut s, "1-0000000a", Step::Draining).is_err());
+    }
+
+    #[test]
+    fn the_six_hour_bound_counts_from_started_at() {
+        let a = Attempt { started_at: 1_000, ..attempt("1-0000000a") };
+        assert!(!out_of_time(&a, 1_000 + 6 * 3600 - 1, Duration::from_secs(6 * 3600)));
+        assert!(out_of_time(&a, 1_000 + 6 * 3600, Duration::from_secs(6 * 3600)));
+    }
+}

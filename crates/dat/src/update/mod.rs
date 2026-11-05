@@ -15,3 +15,5 @@ pub mod drain;
 pub mod local;
 #[cfg(test)]
 pub mod testing;
+pub mod settings;
+pub mod attempt;
