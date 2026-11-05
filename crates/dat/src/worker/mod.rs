@@ -161,17 +161,24 @@ impl std::fmt::Display for WorkerUpdating {
 }
 impl std::error::Error for WorkerUpdating {}
 
-/// The worker's key isn't the pinned one (msg2 failed, or 4401 `key mismatch`).
+/// The worker's key isn't the pinned one (msg2 failed, or 4401 `key mismatch`). `direct`: the
+/// entry has no relay, and this is what answered at its direct address (Claude F8: more likely
+/// another machine on the worker's old address than a re-keyed worker).
 #[derive(Debug)]
 pub struct KeyMismatch {
     pub worker: String,
+    pub direct: Option<String>,
 }
 
 impl std::fmt::Display for KeyMismatch {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         let w = &self.worker;
-        write!(f, "{w}'s key changed or the relay connected another machine; re-pair if the worker was re-keyed \
-            (`dat worker pair` on {w}, then `dat worker add {w} --pair <code> --replace-key` here)")
+        let repair = format!("(`dat worker pair` on {w}, then `dat worker add {w} --pair <code> --replace-key` here)");
+        match &self.direct {
+            Some(at) => write!(f, "another machine answers at {at}, not {w}: if {w} moved, take its new address \
+                (`dat worker pair --endpoints` on {w}, then `dat worker add {w} --update-endpoints <code>` here); if {w} was re-keyed, re-pair {repair}"),
+            None => write!(f, "{w}'s key changed or the relay connected another machine; re-pair if the worker was re-keyed {repair}"),
+        }
     }
 }
 impl std::error::Error for KeyMismatch {}
@@ -221,6 +228,22 @@ impl std::fmt::Display for WorkerRefused {
 }
 impl std::error::Error for WorkerRefused {}
 
+/// This laptop root's own key for paired workers (`paired::laptop_key`) can't be used: no
+/// wait fixes that, so it escalates, naming the file (Claude F6).
+#[derive(Debug)]
+pub struct LaptopKey {
+    pub path: String,
+    pub detail: String,
+}
+
+impl std::fmt::Display for LaptopKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "this laptop's key for paired workers ({}) can't be used: {}; fix or restore that file \
+            (a new key means pairing each worker again)", self.path, self.detail)
+    }
+}
+impl std::error::Error for LaptopKey {}
+
 /// The daemon's `forbidden:`: escalate (a bug or an attack).
 #[derive(Debug)]
 pub struct Forbidden {
@@ -240,13 +263,14 @@ impl std::error::Error for Forbidden {}
 /// transport's errors is one (spec §6.5): each leaves the op where it was.
 pub fn settled_err(e: &anyhow::Error) -> bool {
     !(e.is::<WorkerLost>() || e.is::<VersionMismatch>() || e.is::<WorkerOffline>() || e.is::<WorkerUpdating>()
-        || e.is::<KeyMismatch>() || e.is::<Unpaired>() || e.is::<ClockSkew>() || e.is::<WorkerRefused>() || e.is::<Forbidden>())
+        || e.is::<KeyMismatch>() || e.is::<Unpaired>() || e.is::<ClockSkew>() || e.is::<WorkerRefused>() || e.is::<Forbidden>()
+        || e.is::<LaptopKey>())
 }
 
 /// Returned at once by `RemoteExecutor::conn`, an Inbox escalation in Flow (spec §6.5).
 pub fn escalates(e: &anyhow::Error) -> bool {
     e.is::<VersionMismatch>() || e.is::<KeyMismatch>() || e.is::<Unpaired>() || e.is::<ClockSkew>()
-        || e.is::<WorkerRefused>() || e.is::<Forbidden>()
+        || e.is::<WorkerRefused>() || e.is::<Forbidden>() || e.is::<LaptopKey>()
 }
 
 /// The op id a start-time `WorkerUpdating` names: that op was never created. Flow forgets
@@ -336,11 +360,12 @@ mod tests {
             WorkerOffline { worker: w.into(), why: "relay unreachable".into() }.into(),
             WorkerUpdating { worker: w.into(), why: "x".into(), op: None }.into(),
             WorkerUpdating { worker: w.into(), why: "x".into(), op: Some("op1".into()) }.into(),
-            KeyMismatch { worker: w.into() }.into(),
+            KeyMismatch { worker: w.into(), direct: None }.into(),
             Unpaired { worker: w.into() }.into(),
             ClockSkew { worker: w.into() }.into(),
             WorkerRefused { worker: w.into(), kind: "no_updater".into(), text: "t".into() }.into(),
             Forbidden { worker: w.into(), detail: "op x belongs to another laptop".into() }.into(),
+            LaptopKey { path: "/l/data/worker/client.key".into(), detail: "Is a directory".into() }.into(),
         ]
     }
 
@@ -356,12 +381,12 @@ mod tests {
     #[test]
     fn escalations_are_exactly_the_spec_rows() {
         let esc: Vec<bool> = all_new("d").iter().map(escalates).collect();
-        assert_eq!(esc, [false, false, false, true, true, true, true, true]);
+        assert_eq!(esc, [false, false, false, true, true, true, true, true, true]);
         assert!(escalates(&VersionMismatch { worker: "d".into(), theirs: 2 }.into()));
         assert!(!escalates(&WorkerLost { worker: "d".into(), secs: 1, last: "x".into() }.into()));
         let errs = all_new("d");
         let nop: Vec<Option<&str>> = errs.iter().map(refused_op).collect();
-        assert_eq!(nop, [None, None, Some("op1"), None, None, None, None, None]);
+        assert_eq!(nop, [None, None, Some("op1"), None, None, None, None, None, None]);
     }
 
     #[test]
@@ -417,7 +442,7 @@ mod tests {
         assert_eq!(w.downcast_ref::<WorkerRefused>().map(|x| x.kind.as_str()), Some("no_updater"));
         assert_eq!(Unpaired { worker: "desk-pc".into() }.to_string(),
             "desk-pc no longer accepts this laptop (or the relay refused the dial): pair again (`dat worker pair` on desk-pc, then `dat worker add desk-pc --pair <code>` here)");
-        assert_eq!(KeyMismatch { worker: "desk-pc".into() }.to_string(),
+        assert_eq!(KeyMismatch { worker: "desk-pc".into(), direct: None }.to_string(),
             "desk-pc's key changed or the relay connected another machine; re-pair if the worker was re-keyed (`dat worker pair` on desk-pc, then `dat worker add desk-pc --pair <code> --replace-key` here)");
         assert_eq!(ClockSkew { worker: "desk-pc".into() }.to_string(),
             "this laptop's clock is off from desk-pc's by more than 10 min (or the relay refused the dial): turn on time sync on both (`timedatectl set-ntp true`)");

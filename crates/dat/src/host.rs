@@ -176,7 +176,7 @@ mod tests {
     fn updating_waits_and_the_escalations_do_not() {
         let up: anyhow::Error = crate::worker::WorkerUpdating { worker: "w".into(), why: "updating dat to X, waiting for 1 job".into(), op: Some("o".into()) }.into();
         assert_eq!(wait_cause(&up), Some(("w".into(), "updating dat to X, waiting for 1 job".into())), "the name once, in the note's prefix");
-        for e in [anyhow::Error::from(crate::worker::Unpaired { worker: "w".into() }), crate::worker::KeyMismatch { worker: "w".into() }.into(),
+        for e in [anyhow::Error::from(crate::worker::Unpaired { worker: "w".into() }), crate::worker::KeyMismatch { worker: "w".into(), direct: None }.into(),
                   crate::worker::Forbidden { worker: "w".into(), detail: "x".into() }.into()] {
             assert!(wait_cause(&e).is_none(), "{e}");
             assert!(crate::flow::probe_failed("w", e).downcast_ref::<HostUnavailable>().is_none(), "a probe passes escalations through");

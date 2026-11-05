@@ -3,7 +3,7 @@
 //! memory of a dead direct address, and the failures as the typed errors of `worker`.
 
 use super::link;
-use super::{ClockSkew, KeyMismatch, Unpaired, WorkerOffline};
+use super::{ClockSkew, KeyMismatch, LaptopKey, Unpaired, WorkerOffline};
 use crate::profile::Paired;
 use anyhow::{Context, Result};
 use dat_remote::endpoint::{Endpoints, Via};
@@ -19,6 +19,21 @@ pub fn laptop_key(root: &Path) -> Result<Keypair> {
     let dir = root.join("data/worker");
     dat_remote::server::store::ensure_dir(&dir).with_context(|| dir.display().to_string())?;
     Keypair::load_or_create(&laptop_key_path(root))
+}
+
+/// `laptop_key` for a connection: a failure is `LaptopKey`, which escalates (no wait fixes it).
+fn laptop_key_for_link(root: &Path) -> Result<Keypair> {
+    laptop_key(root).map_err(|e| LaptopKey { path: laptop_key_path(root).display().to_string(), detail: format!("{e:#}") }.into())
+}
+
+/// The typed error of a failed open of `eps`: `classify`'s, and a pin mismatch on an entry
+/// without a relay names the direct address that answered.
+fn open_failed(name: &str, eps: &Endpoints, e: anyhow::Error) -> anyhow::Error {
+    let mut e = classify(name, eps.relay.is_some(), e);
+    if let (None, Some(k)) = (&eps.relay, e.downcast_mut::<KeyMismatch>()) {
+        k.direct = eps.direct.clone();
+    }
+    e
 }
 
 /// Where `laptop_key` keeps this laptop root's key.
@@ -68,7 +83,7 @@ fn record_direct(root: &Path, name: &str, failed: bool) {
 /// An open cancelled by its caller (a probe's limit) records nothing.
 pub async fn open(root: &Path, name: &str, p: &Paired) -> Result<link::Opened> {
     let key = p.key_bytes().with_context(|| format!("worker {name}: bad paired.key"))?;
-    let me = laptop_key(root)?;
+    let me = laptop_key_for_link(root)?;
     let eps = endpoints(root, name, p);
     let hello = link::Hello { proto: super::proto::VERSION, release: link::release(), images: super::stale::expected(root, name) };
     match link::open_client(&eps, &key, &me, &hello).await {
@@ -84,7 +99,7 @@ pub async fn open(root: &Path, name: &str, p: &Paired) -> Result<link::Opened> {
             if e.downcast_ref::<link::DirectFailed>().is_some_and(|d| d.0) {
                 record_direct(root, name, true);
             }
-            Err(classify(name, eps.relay.is_some(), e))
+            Err(open_failed(name, &eps, e))
         }
     }
 }
@@ -94,12 +109,12 @@ pub async fn open(root: &Path, name: &str, p: &Paired) -> Result<link::Opened> {
 /// records nothing. The connection is closed again at once.
 pub async fn try_endpoints(root: &Path, name: &str, p: &Paired) -> Result<Via> {
     let key = p.key_bytes().with_context(|| format!("worker {name}: bad paired.key"))?;
-    let me = laptop_key(root)?;
+    let me = laptop_key_for_link(root)?;
     let eps = p.endpoints();
     let hello = link::Hello { proto: super::proto::VERSION, release: link::release(), images: super::stale::expected(root, name) };
     match link::open_client(&eps, &key, &me, &hello).await {
         Ok(opened) => Ok(opened.via),
-        Err(e) => Err(classify(name, eps.relay.is_some(), e)),
+        Err(e) => Err(open_failed(name, &eps, e)),
     }
 }
 
@@ -122,13 +137,13 @@ pub fn classify(name: &str, relay: bool, e: anyhow::Error) -> anyhow::Error {
             return super::refusal(name, &r.0);
         }
         if c.is::<dat_remote::noise::KeyMismatch>() {
-            return KeyMismatch { worker: worker() }.into();
+            return KeyMismatch { worker: worker(), direct: None }.into();
         }
         if let Some(r) = c.downcast_ref::<dat_remote::ws::Refused>() {
             return match r.0.as_str() {
                 "unknown controller" => Unpaired { worker: worker() }.into(),
                 "clock skew" => ClockSkew { worker: worker() }.into(),
-                "key mismatch" => KeyMismatch { worker: worker() }.into(),
+                "key mismatch" => KeyMismatch { worker: worker(), direct: None }.into(),
                 // `replayed handshake`: a stamp of this laptop's seen twice, a fluke: retry.
                 other => offline(format!("refused: {}", peer_text(other))),
             };
@@ -250,6 +265,41 @@ mod tests {
         let e = open(laptop.path(), "desk", &Paired { direct: Some(dead), ..p }).await.err().unwrap();
         assert!(e.downcast_ref::<crate::worker::WorkerOffline>().is_some_and(|o| o.why.starts_with("unreachable")), "{e:#}");
         assert!(mark.exists());
+    }
+
+    /// Claude F6: this laptop's own key can't be used. No wait fixes that: it escalates at once,
+    /// naming the file, instead of reading as a worker outage.
+    #[tokio::test]
+    async fn a_laptop_key_that_cant_be_read_escalates_naming_the_file() {
+        let (laptop, w) = laptop_and_worker().await;
+        let key = laptop.path().join("data/worker/client.key");
+        std::fs::remove_file(&key).unwrap();
+        std::fs::create_dir(&key).unwrap();
+        let e = open(laptop.path(), "desk", &entry(&w, false, true)).await.err().unwrap();
+        assert!(e.downcast_ref::<crate::worker::LaptopKey>().is_some(), "{e:#}");
+        assert!(crate::worker::escalates(&e) && !crate::worker::settled_err(&e), "{e:#}");
+        assert!(e.to_string().contains(&key.display().to_string()), "{e}");
+        let r = executor(laptop.path(), entry(&w, false, true)); // gives up after 30 s
+        let t = Instant::now();
+        let e = r.conn().await.err().unwrap();
+        assert!(e.downcast_ref::<crate::worker::LaptopKey>().is_some() && t.elapsed() < Duration::from_secs(5), "{e:#} after {:?}", t.elapsed());
+    }
+
+    /// Claude F8: with no relay, a pin mismatch at the direct address is more likely another
+    /// machine on the worker's old address than a re-keyed worker: the text names both fixes.
+    #[tokio::test]
+    async fn another_machine_at_a_direct_only_address_names_update_endpoints() {
+        let (laptop, w) = laptop_and_worker().await;
+        let other = PairedWorker::start(false).await;
+        let p = Paired { key: B64.encode(&w.key.public), relay: None, room: None, direct: Some(other.direct.clone()) };
+        let e = open(laptop.path(), "desk", &p).await.err().unwrap();
+        assert!(e.downcast_ref::<crate::worker::KeyMismatch>().is_some(), "{e:#}");
+        let text = e.to_string();
+        assert!(text.contains(&format!("another machine answers at {}", other.direct)) && text.contains("--update-endpoints")
+            && text.contains("--replace-key"), "{text}");
+        // With a relay the leg that decides is the relay's: the usual text.
+        let e = open(laptop.path(), "desk", &Paired { key: B64.encode(&other.key.public), ..entry(&w, false, true) }).await.err().unwrap();
+        assert!(e.to_string().starts_with("desk's key changed or the relay connected another machine"), "{e}");
     }
 
     #[test]
