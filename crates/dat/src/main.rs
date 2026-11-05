@@ -286,6 +286,9 @@ enum WorkerCmd {
     /// Verify a release manifest as the updater does (CI's sign job, on the built tarball).
     #[command(hide = true)]
     ReleaseVerify { manifest: PathBuf, signature: PathBuf, version: String },
+    /// Validate `<root>/release/policy.json` as the updater reads it; print what it says of a release (CI).
+    #[command(hide = true)]
+    ReleasePolicy { root: PathBuf, version: String },
     /// This laptop's workers (config/local/<profile>/profile.yaml). `--json` includes each
     /// `command:` argv as saved (your own config; the app's form edits it).
     List {
@@ -558,6 +561,10 @@ async fn main() -> Result<()> {
         println!("{}", update::cli::release_verify(manifest, signature, version)?);
         return Ok(());
     }
+    if let Cmd::Worker { action: WorkerCmd::ReleasePolicy { root, version } } = &cli.cmd {
+        println!("{}", update::cli::release_policy(root, version)?);
+        return Ok(());
+    }
     // A worker root is always named (the laptop passes it): no guessing a bundle on a worker.
     // It may not exist yet the first time the laptop connects.
     if let Cmd::Worker { action } = &cli.cmd {
@@ -704,7 +711,7 @@ async fn main() -> Result<()> {
                 }
             }
             WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::GitPipe { .. } | WorkerCmd::SetupImage { .. } | WorkerCmd::SetupLabels | WorkerCmd::Connector { .. } | WorkerCmd::Pair { .. } | WorkerCmd::Controllers { .. }
-            | WorkerCmd::ReleaseInfo | WorkerCmd::ReleaseVerify { .. } => {
+            | WorkerCmd::ReleaseInfo | WorkerCmd::ReleaseVerify { .. } | WorkerCmd::ReleasePolicy { .. } => {
                 unreachable!("dispatched above")
             }
         },

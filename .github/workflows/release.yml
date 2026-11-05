@@ -41,6 +41,8 @@ jobs:
           ver=${GITHUB_REF_NAME#v}; base=${ver%%-*}; pre=${ver#"$base"}; pre=${pre#-}
           if [[ -n $pre ]]; then release=0.$pre; else release=1; fi
           printf 'BASE=%s\nPRE=%s\nRPM_RELEASE=%s\n' "$base" "$pre" "$release" >> "$GITHUB_ENV"
+          # dat's release (update::version::this), compiled in by option_env!: no leading v.
+          printf 'DAT_RELEASE=%s\n' "$ver" >> "$GITHUB_ENV"
       # The packages ship dat as a Tauri sidecar (binaries/dat-<target>) next to dat-app.
       - name: Build
         run: |
@@ -57,7 +59,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/pkg"
           git archive --prefix=dev-agent-team/ HEAD | tar -x -C "$RUNNER_TEMP/pkg"
           mkdir -p "$RUNNER_TEMP/pkg/dev-agent-team/target/release"
-          cp target/release/dat target/release/dat-app "$RUNNER_TEMP/pkg/dev-agent-team/target/release/"
+          cp target/release/dat target/release/dat-app target/release/dat-proxy "$RUNNER_TEMP/pkg/dev-agent-team/target/release/"
           tar -czf "$ASSET" -C "$RUNNER_TEMP/pkg" dev-agent-team
           cp target/release/bundle/rpm/*.rpm "$RPM"
           deb=$(ls target/release/bundle/deb/*.deb)
@@ -76,6 +78,15 @@ jobs:
         run: |
           home=$RUNNER_TEMP/home && mkdir -p "$home/bin"
           tar -xzf "$ASSET" -C "$home"
+          test -x "$home/dev-agent-team/target/release/dat-proxy"
+          dat="$home/dev-agent-team/target/release/dat"
+          # This job holds no secret, so running the build is fine. The sign job only reads
+          # release-info.json. It must name this tag, trust a release key, and not be a test build.
+          "$dat" worker release-info > release-info.json
+          jq -e --arg v "${GITHUB_REF_NAME#v}" '.release == $v and .test_key == false and (.keys | length) > 0' release-info.json \
+            || { echo "::error::the built dat has no parsable release, trusts no release key, or a test key: see keys.rs"; exit 1; }
+          # release/policy.json read the way the updater reads it: a typo'd version key fails the release.
+          "$dat" worker release-policy "$home/dev-agent-team" "${GITHUB_REF_NAME#v}"
           (cd / && "$home/dev-agent-team/target/release/dat" app-packages)
           printf '#!/bin/sh\necho "systemctl $*"\n' > "$home/bin/systemctl" && chmod +x "$home/bin/systemctl"
           PATH=$home/bin:$PATH XDG_DATA_HOME=$home/data XDG_CONFIG_HOME=$home/config \
@@ -107,6 +118,7 @@ jobs:
             ${{ env.ASSET }}
             ${{ env.DEB }}
             ${{ env.RPM }}
+            release-info.json
           if-no-files-found: error
 
   # The phone app: an unsigned release build (scripts/android-build.sh unsigned), then signed
@@ -202,9 +214,79 @@ jobs:
           path: ${{ env.APK }}
           if-no-files-found: error
 
+  # The worker release manifest: dat-release.json (version, proto, auto, rollback_to_previous,
+  # the tarball's size and SHA-256) signed with minisign. The only job that sees the key; it
+  # never runs a build artifact (it reads release-info.json and the tarball's bytes with jq,
+  # sha256sum and minisign from apt). It fails the release without the secrets
+  # DAT_RELEASE_SIGNING_KEY (the key file's text) and DAT_RELEASE_SIGNING_KEY_PASSWORD: workers
+  # can't update to an unsigned release. Key generation and rotation: docs/MANUAL.md, "Signing".
+  sign:
+    needs: [release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      ASSET: dev-agent-team-${{ github.ref_name }}-linux-x86_64.tar.gz
+    steps:
+      - name: Signing secrets
+        env:
+          KEY: ${{ secrets.DAT_RELEASE_SIGNING_KEY }}
+          PW: ${{ secrets.DAT_RELEASE_SIGNING_KEY_PASSWORD }}
+        run: |
+          [[ -n $KEY && -n $PW ]] || { echo "::error::DAT_RELEASE_SIGNING_KEY / _PASSWORD are not set: workers can't update to an unsigned release"; exit 1; }
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop
+          path: assets
+      - name: Manifest
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y minisign jq
+          # Data only: nothing from the artifact is executed in this job.
+          jq -e '.test_key == false and (.e2e_hooks // false) == false and (.keys | length) > 0' assets/release-info.json \
+            || { echo "::error::the built dat trusts no release key, or a test key: see keys.rs"; exit 1; }
+          scripts/release-manifest.sh "${GITHUB_REF_NAME#v}" "assets/$ASSET" release/policy.json assets/release-info.json > dat-release.json
+          cat dat-release.json
+      - name: Sign
+        env:
+          KEY: ${{ secrets.DAT_RELEASE_SIGNING_KEY }}
+          PW: ${{ secrets.DAT_RELEASE_SIGNING_KEY_PASSWORD }}
+        run: |
+          sk=$RUNNER_TEMP/release.key
+          trap 'rm -f "$sk"' EXIT
+          printf '%s\n' "$KEY" > "$sk"
+          printf '%s\n' "$PW" | minisign -S -s "$sk" -m dat-release.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: manifest
+          path: |
+            dat-release.json
+            dat-release.json.minisig
+          if-no-files-found: error
+
+  # No secrets here: the built dat checks the signature exactly as a worker's updater will.
+  verify:
+    needs: [release, sign]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      ASSET: dev-agent-team-${{ github.ref_name }}-linux-x86_64.tar.gz
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Verify with the built dat
+        run: |
+          mkdir -p "$RUNNER_TEMP/u" && tar -xzf "assets/$ASSET" -C "$RUNNER_TEMP/u"
+          "$RUNNER_TEMP/u/dev-agent-team/target/release/dat" worker release-verify \
+            assets/dat-release.json assets/dat-release.json.minisig "${GITHUB_REF_NAME#v}"
+
   # A tag with a suffix (v0.1.0-alpha.1, v1.0.0-rc.2) is published as a pre-release.
   publish:
-    needs: [release, android]
+    needs: [release, android, sign, verify]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -218,6 +300,7 @@ jobs:
           merge-multiple: true
       - name: Publish
         run: |
+          rm -f assets/release-info.json
           pre=()
           if [[ $GITHUB_REF_NAME == *-* ]]; then pre=(--prerelease); fi
           gh release create "$GITHUB_REF_NAME" assets/* --repo "$GITHUB_REPOSITORY" \

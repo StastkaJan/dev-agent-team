@@ -28,6 +28,18 @@ pub fn release_verify(manifest: &Path, signature: &Path, version: &str) -> anyho
     verify_with(manifest, signature, version, &keys::trusted())
 }
 
+/// `{"auto": bool, "rollback_to_previous": bool, "min_updater": "0.0.0"}` for `version`, from
+/// `<root>/release/policy.json` read with the updater's own `Policy::read` (a typo fails).
+pub fn release_policy(root: &Path, version: &str) -> anyhow::Result<serde_json::Value> {
+    let release = version::Release::parse(version)?;
+    let policy = manifest::Policy::read(root)?;
+    Ok(json!({
+        "auto": policy.auto(&release),
+        "rollback_to_previous": policy.rollback_to_previous(&release),
+        "min_updater": policy.min_updater,
+    }))
+}
+
 /// At most `max` bytes of `path`; more is an error, not a truncation.
 fn read_capped(path: &Path, max: u64) -> anyhow::Result<Vec<u8>> {
     let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;

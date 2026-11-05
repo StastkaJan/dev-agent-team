@@ -51,7 +51,6 @@ pub struct Policy {
 impl Policy {
     /// `<asset root>/release/policy.json`, refused unless `min_updater` and every key it names is a
     /// release exactly as `Release::as_str` writes it: a typo must not quietly leave a flag unset.
-    #[allow(dead_code)] // used by R2b
     pub fn read(asset_root: &Path) -> anyhow::Result<Policy> {
         let path = asset_root.join("release").join("policy.json");
         let text = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
@@ -72,12 +71,10 @@ impl Policy {
         Ok(())
     }
 
-    #[allow(dead_code)] // used by R2b
     pub fn auto(&self, v: &Release) -> bool {
         !self.not_auto.contains_key(&v.as_str())
     }
 
-    #[allow(dead_code)] // used by R2b
     pub fn rollback_to_previous(&self, v: &Release) -> bool {
         !self.no_rollback.contains_key(&v.as_str())
     }

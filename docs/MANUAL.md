@@ -817,13 +817,34 @@ installs on every device `adb devices` lists (USB, Wi-Fi debugging, the emulator
 updates in place, so phones stay paired; when the installed app has another signing key it stops
 and says so rather than uninstalling (which would delete the pairing).
 
-Releases are signed in CI from the repo secrets `ANDROID_KEYSTORE_B64` (the keystore,
+#### Signing
+
+Android: releases are signed in CI from the repo secrets `ANDROID_KEYSTORE_B64` (the keystore,
 `base64 -w0 release.jks`) and `ANDROID_KEYSTORE_PASSWORD` (store and key password), plus
 `ANDROID_KEY_ALIAS` if the key's alias isn't `dat`. The build itself never sees them: CI builds
 unsigned (`scripts/android-build.sh unsigned`) and signs with apksigner afterwards. To make CI
 refuse a wrong key, set the repo variable `ANDROID_CERT_SHA256` to the certificate's SHA-256
 (`keytool -list -v -keystore release.jks`). Keep the keystore safe: an APK signed with another
 key can't update the installed app. Without the secrets, a release goes out without the APK.
+
+Worker releases: the `sign` job signs `dat-release.json` (version, protocol, `auto`,
+`rollback_to_previous`, the tarball's size and SHA-256) with a password-protected minisign key,
+and the `verify` job checks it with the built `dat` before `publish`. Without the secrets the
+release fails, since workers can't update to an unsigned release.
+
+- Generate the key once: `minisign -G -p minisign.pub -s minisign.key` (choose a password).
+  Store `minisign.key`'s text in the repo secret `DAT_RELEASE_SIGNING_KEY` and the password in
+  `DAT_RELEASE_SIGNING_KEY_PASSWORD`. Keep an offline copy of the key and the password.
+- Paste `minisign.pub`'s second line (the base64 key) into `crates/dat/src/update/keys.rs`
+  `CURRENT` before the first release that ships self-update. The tree ships a placeholder that
+  trusts nothing, so a release cut before that fails in CI.
+- Rotation: release N sets `NEXT` to the new public key (it ships both); sign release N+1 with
+  the new key, which workers on N already trust; drop the old key from `CURRENT` in a later
+  release. A worker that skipped N reports the release as "install by hand".
+- `release/policy.json` maps a version to a reason in `not_auto` (workers don't take it
+  unprompted) and `no_rollback` (no rolling back past it). Use them for a release that changes
+  an on-disk format (spec §9.4, "Data compatibility"). The keys must be bare versions
+  (`0.3.0`, not `v0.3.0`); CI reads the file with the updater's own parser and fails on a typo.
 
 Terminals survive `systemctl --user restart dat-remote`: the unit stops only the server, not
 the tmux sessions it started.

@@ -569,3 +569,22 @@ fn release_verify_refuses_an_unsigned_manifest() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("release key") || err.contains("signature"), "refused by the verifier, not by clap: {err}");
 }
+
+#[test]
+fn release_policy_reads_the_trees_policy_as_the_updater_does() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let run = |root: &std::path::Path, v: &str| Command::new(DAT).args(["worker", "release-policy"]).arg(root).arg(v).output().unwrap();
+    let out = run(&root, "0.1.0");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((v["auto"].as_bool(), v["rollback_to_previous"].as_bool()), (Some(true), Some(true)));
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir(d.path().join("release")).unwrap();
+    std::fs::write(d.path().join("release/policy.json"), r#"{"min_updater":"0.0.0","not_auto":{"v0.3.0":"typo"}}"#).unwrap();
+    let bad = run(d.path(), "0.3.0");
+    assert!(!bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("v0.3.0"));
+    std::fs::write(d.path().join("release/policy.json"), r#"{"min_updater":"0.0.0","not_auto":{"0.3.0":"fmt"}}"#).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&run(d.path(), "0.3.0").stdout).unwrap();
+    assert_eq!((v["auto"].as_bool(), v["rollback_to_previous"].as_bool()), (Some(false), Some(true)));
+    assert!(!run(d.path(), "v0.3.0").status.success(), "a tag is not a version");
+}
