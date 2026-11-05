@@ -35,6 +35,7 @@ main { flex: 1; overflow: auto; padding: 16px; display: flex; flex-direction: co
 .card header { display: flex; justify-content: space-between; gap: 12px; margin-bottom: 6px; }
 .muted { color: var(--muted); }
 .card pre { white-space: pre-wrap; background: var(--bg); padding: 8px; border-radius: 6px; max-height: 240px; overflow: auto; }
+.card pre code { background: var(--panel); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
 .plan ol p { margin: 2px 0 8px; }
 textarea { width: 100%; font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px; resize: vertical; }
 .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }

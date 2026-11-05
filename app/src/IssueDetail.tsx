@@ -7,6 +7,7 @@ import JobView from "./JobView";
 import ReviewView from "./ReviewView";
 import Findings from "./Findings";
 import { HostSelect } from "./Packages";
+import { viaText } from "./reasons";
 
 const hostName = (h: any): string => h === "local" ? "this machine" : h.worker;
 
@@ -103,7 +104,16 @@ export default function IssueDetail({ issueKey, onBack }: { issueKey: string; on
         </dd>
         <dt>Branch</dt><dd><code>{ctx.branch ?? "–"}</code></dd>
         <dt>Worktree</dt><dd><code>{ctx.worktree ?? "–"}</code></dd>
-        <dt>Machine</dt><dd>{ctx.worker ? <>worker <code>{ctx.worker}</code></> : "this laptop"}</dd>
+        <dt>Machine</dt>
+        <dd>
+          {ctx.worker ? <>worker <code>{ctx.worker}</code></> : "this laptop"}
+          {ctx.worker && d.worker_link?.via && <span className="muted"> · {viaText(d.worker_link, Date.now() / 1000)}</span>}
+          {d.cancel_pending && (
+            <div className="stale small">
+              Stopped here; cancel pending on {d.cancel_pending}: it goes out when {d.cancel_pending} is reachable again
+            </div>
+          )}
+        </dd>
         {d.prev_state && <><dt>Previous state</dt><dd>{d.prev_state}</dd></>}
         <dt>Started</dt><dd>{time(d.created_at)}</dd>
         <dt>Last change</dt><dd>{ago(d.updated_at)}</dd>

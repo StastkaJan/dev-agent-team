@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { Fragment, lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { Cred, InboxItem, Issue } from "./types";
@@ -13,6 +13,7 @@ import Chat from "./Chat";
 import Terminals from "./Terminals";
 import { HostSelect } from "./Packages";
 import { ago, Link, ModelUsage, POLL_MS, QuotaUsed } from "./util";
+import { codeSpans } from "./reasons";
 
 type Tab = "tickets" | "reviews" | "chat" | "inbox" | "workflows" | "usage" | "creds" | "terminals" | "settings";
 
@@ -197,10 +198,10 @@ export function InboxCard({ item, onDone, onOpen }: { item: InboxItem; onDone: (
         <ol>{b.questions.map((q: string, i: number) => <li key={i}>{q}</li>)}</ol>
       )}
       {b.plan && <Plan plan={b.plan} />}
-      {b.reason && <pre>{b.reason}</pre>}
+      {b.reason && item.kind !== "host_wait" && <pre>{codeSpans(String(b.reason)).map((p, i) => p.code ? <code key={i}>{p.text}</code> : <Fragment key={i}>{p.text}</Fragment>)}</pre>}
       {b.url && <p><Link url={b.url} /></p>}
       {item.kind === "host_wait" && (
-        <p className="muted small">Waiting {Math.round(b.waited_secs / 60)} min for {b.host}; resumes {b.resume_state}.</p>
+        <p className="muted small">Waiting {Math.round(b.waited_secs / 60)} min for {b.host}{b.reason ? `: ${b.reason}` : ""}; resumes {b.resume_state}.</p>
       )}
       {b.models && <p className="muted small">Spent so far: <ModelUsage models={b.models} /> <QuotaUsed q={b.quota} /></p>}
 
