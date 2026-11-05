@@ -14,27 +14,69 @@ use anyhow::{bail, Context};
 /// The one top-level directory of a release tarball.
 pub const TOP: &str = "dev-agent-team";
 
-/// Decision 11: `tgz` into `into`, everything under `dev-agent-team/`; stops (Err) when `cancel` is set.
-pub fn unpack(tgz: &Path, into: &Path, cancel: &AtomicBool) -> anyhow::Result<()> {
-    let file = std::fs::File::open(tgz).with_context(|| format!("open {}", tgz.display()))?;
+/// Why an unpack failed (decision 10): the signed tarball itself, or this machine.
+#[derive(Debug)]
+pub enum Failure {
+    /// The tarball is bad (an unsafe entry, a corrupt or truncated stream): retrying can't help.
+    Content(anyhow::Error),
+    /// Reading or writing here failed (disk full, permissions, a cancel): worth retrying.
+    Local(anyhow::Error),
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Failure::Content(e) | Failure::Local(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
+impl std::error::Error for Failure {}
+
+/// An I/O error from the archive or from tar writing it out. The kinds tar and flate2 give a
+/// malformed stream (`InvalidData`, `InvalidInput`, `UnexpectedEof`, and `Other`, which the OS
+/// never reports) are the tarball's fault; every other kind (`StorageFull`, `PermissionDenied`,
+/// `AlreadyExists`, an uncategorised EIO, ...) comes from this machine. tar keeps the kind when
+/// it wraps an error.
+fn io_failure(e: std::io::Error, what: String) -> Failure {
+    use std::io::ErrorKind as K;
+    let content = matches!(e.kind(), K::InvalidData | K::InvalidInput | K::UnexpectedEof | K::Other);
+    let e = anyhow::Error::new(e).context(what);
+    if content {
+        Failure::Content(e)
+    } else {
+        Failure::Local(e)
+    }
+}
+
+/// Decision 11: `tgz` into `into`, everything under `dev-agent-team/`; stops (`Local`) when
+/// `cancel` is set.
+pub fn unpack(tgz: &Path, into: &Path, cancel: &AtomicBool) -> Result<(), Failure> {
+    let read = || "read the release tarball".to_owned();
+    let file = std::fs::File::open(tgz).map_err(|e| Failure::Local(anyhow::Error::new(e).context(format!("open {}", tgz.display()))))?;
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(std::io::BufReader::new(file)));
     // Not preserving: tar then sets `mode & 0o777`, so setuid, setgid and sticky bits are dropped.
     archive.set_preserve_permissions(false);
     let mut check = Checker::default();
-    for entry in archive.entries().context("read the release tarball")? {
+    for entry in archive.entries().map_err(|e| io_failure(e, read()))? {
         if cancel.load(Ordering::SeqCst) {
-            bail!("unpacking cancelled");
+            return Err(Failure::Local(anyhow::anyhow!("unpacking cancelled")));
         }
-        let mut entry = entry.context("read the release tarball")?;
+        let mut entry = entry.map_err(|e| io_failure(e, read()))?;
         let kind = entry.header().entry_type();
         if kind.is_pax_global_extensions() {
             continue;
         }
-        let path = entry.path().context("an entry's path")?.into_owned();
-        let link = entry.link_name().context("an entry's link name")?.map(|l| l.into_owned());
-        check.entry(&path, kind, link.as_deref()).with_context(|| format!("refused tarball entry {}", path.display()))?;
-        if !entry.unpack_in(into).with_context(|| format!("unpack {}", path.display()))? {
-            bail!("tar skipped the entry {}", path.display());
+        let path = entry.path().map_err(|e| io_failure(e, "an entry's path".into()))?.into_owned();
+        let link = entry.link_name().map_err(|e| io_failure(e, "an entry's link name".into()))?.map(|l| l.into_owned());
+        check
+            .entry(&path, kind, link.as_deref())
+            .map_err(|e| Failure::Content(e.context(format!("refused tarball entry {}", path.display()))))?;
+        let unpacked = entry.unpack_in(into);
+        #[cfg(test)]
+        let unpacked = hook::write_result(into, unpacked);
+        if !unpacked.map_err(|e| io_failure(e, format!("unpack {}", path.display())))? {
+            return Err(Failure::Content(anyhow::anyhow!("tar skipped the entry {}", path.display())));
         }
         #[cfg(test)]
         hook::after_entry(into, cancel);
@@ -130,7 +172,8 @@ fn archive_path(path: &Path) -> anyhow::Result<Parts> {
     Ok(parts)
 }
 
-/// Test hook: set `cancel` after the first entry unpacked into a registered directory.
+/// Test hooks: set `cancel` after the first entry unpacked into a registered directory; fail
+/// every write into one.
 #[cfg(test)]
 mod hook {
     use std::collections::HashSet;
@@ -139,6 +182,19 @@ mod hook {
     use std::sync::Mutex;
 
     static CANCEL_AFTER_FIRST: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+    static FAIL_WRITES: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+
+    /// Every write into `into` fails as if the disk were full.
+    pub fn fail_writes_into(into: &Path) {
+        FAIL_WRITES.lock().unwrap().get_or_insert_with(HashSet::new).insert(into.to_path_buf());
+    }
+
+    pub fn write_result(into: &Path, r: std::io::Result<bool>) -> std::io::Result<bool> {
+        if FAIL_WRITES.lock().unwrap().as_ref().is_some_and(|s| s.contains(into)) {
+            return Err(std::io::Error::from(std::io::ErrorKind::StorageFull));
+        }
+        r
+    }
 
     pub fn cancel_after_first_entry(into: &Path) {
         CANCEL_AFTER_FIRST.lock().unwrap().get_or_insert_with(HashSet::new).insert(into.to_path_buf());
@@ -152,7 +208,7 @@ mod hook {
 }
 
 #[cfg(test)]
-pub use hook::cancel_after_first_entry;
+pub use hook::{cancel_after_first_entry, fail_writes_into};
 
 #[cfg(test)]
 mod tests {
@@ -203,7 +259,7 @@ mod tests {
         out
     }
 
-    fn unpack_alone(entries: &[Entry]) -> (anyhow::Result<()>, Vec<String>) {
+    fn unpack_alone(entries: &[Entry]) -> (Result<(), Failure>, Vec<String>) {
         let d = tempfile::tempdir().unwrap();
         let tgz = d.path().join("t.tar.gz");
         std::fs::write(&tgz, archive(entries)).unwrap();
@@ -238,7 +294,7 @@ mod tests {
         for (what, entries) in cases {
             let (r, outside) = unpack_alone(&entries);
             let e = r.expect_err(what);
-            assert!(format!("{e:#}").contains("refused tarball entry"), "{what}: {e:#}");
+            assert!(matches!(e, Failure::Content(_)) && e.to_string().contains("refused tarball entry"), "{what}: {e}");
             assert_eq!(outside, vec!["box".to_string()], "{what}: wrote outside");
         }
     }
@@ -265,6 +321,36 @@ mod tests {
         unpack(&tgz, d.path(), &AtomicBool::new(false)).unwrap();
         let mode = |f: &str| std::fs::metadata(d.path().join(f)).unwrap().permissions().mode() & 0o7777;
         assert_eq!((mode("dev-agent-team/suid"), mode("dev-agent-team/sgid")), (0o755, 0o750));
+    }
+
+    #[test]
+    fn a_bad_tarball_is_content_and_a_failed_write_is_local() {
+        use tar::EntryType::Regular;
+        let (r, _) = unpack_alone(&[(Regular, "dev-agent-team/../evil", "")]);
+        assert!(matches!(r, Err(Failure::Content(_))), "an unsafe entry: {r:?}");
+
+        let d = tempfile::tempdir().unwrap();
+        let tgz = d.path().join("t.tar.gz");
+        let mut bytes = archive(&[(Regular, "dev-agent-team/f", "")]);
+        bytes.truncate(bytes.len() / 2);
+        std::fs::write(&tgz, bytes).unwrap();
+        let r = unpack(&tgz, &d.path().join("cut"), &AtomicBool::new(false));
+        assert!(matches!(r, Err(Failure::Content(_))), "a truncated stream: {r:?}");
+
+        // A real write failure: a file where the tree's top directory must go.
+        std::fs::write(&tgz, archive(&[(Regular, "dev-agent-team/f", "")])).unwrap();
+        let into = d.path().join("blocked");
+        std::fs::create_dir(&into).unwrap();
+        std::fs::write(into.join("dev-agent-team"), b"in the way").unwrap();
+        let r = unpack(&tgz, &into, &AtomicBool::new(false));
+        assert!(matches!(r, Err(Failure::Local(_))), "a failed write: {r:?}");
+
+        // An injected disk-full error from the write.
+        let into = d.path().join("full");
+        fail_writes_into(&into);
+        let r = unpack(&tgz, &into, &AtomicBool::new(false));
+        assert!(matches!(r, Err(Failure::Local(_))), "disk full: {r:?}");
+        assert!(format!("{}", r.unwrap_err()).contains("unpack"), "the message names the step");
     }
 
     #[test]

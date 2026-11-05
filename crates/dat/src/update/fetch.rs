@@ -216,7 +216,10 @@ fn check_and_unpack(tgz: &Path, asset: &manifest::Asset, dest: &Path, cancel: &A
     if size != asset.size || sha != asset.sha256 {
         return Err(rejected(format!("the tarball doesn't match its signed hash ({size} bytes, sha256 {sha})")));
     }
-    unpack::unpack(tgz, dest, cancel).map_err(|e| rejected(format!("{e:#}")))
+    unpack::unpack(tgz, dest, cancel).map_err(|f| match f {
+        unpack::Failure::Content(e) => rejected(format!("{e:#}")),
+        unpack::Failure::Local(e) => transient(format!("{e:#}")),
+    })
 }
 
 /// Both halves, for callers with no policy check between them (tests, the harness).
@@ -339,6 +342,17 @@ mod tests {
         let e = fetch_release(&f, SRC, &m, &dest, cancel.clone()).await.unwrap_err();
         assert!(cancel.load(Ordering::SeqCst), "the hook ran: {e:#}");
         assert!(matches!(e.downcast_ref::<FetchError>(), Some(FetchError::Transient(_))), "{e:#}");
+        assert!(!dest.exists());
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_while_unpacking_is_transient() {
+        let (f, k, d) = (FakeFetch::new(), TestKey::new(), tempfile::tempdir().unwrap());
+        publish(&f, SRC, &k, "0.2.0", &release_tree());
+        let dest = d.path().join("0.2.0.partial");
+        crate::update::unpack::fail_writes_into(&dest);
+        let e = download_release(&f, SRC, &rel("0.2.0"), std::slice::from_ref(&k.public), &dest).await.unwrap_err();
+        assert!(matches!(e.downcast_ref::<FetchError>(), Some(FetchError::Transient(_))), "disk full is not a bad release: {e:#}");
         assert!(!dest.exists());
     }
 
