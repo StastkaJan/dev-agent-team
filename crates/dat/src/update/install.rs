@@ -216,8 +216,14 @@ pub fn retain(l: &Layout, d: &dyn Docker, keep: &[&Release], in_flight: Option<&
 }
 
 /// The two units for `root`, running `dat` (layout: `l.current_dat()`; checkout: its binary),
-/// both with `Environment=DAT_WORKER_HOME=<home>` when `home` is given (decision 1).
+/// both with `Environment=DAT_WORKER_HOME=<home>` when `home` is given (decision 1). Every path must be absolute:
+/// systemd refuses a relative ExecStart, and this runs before step 4 stops anything.
 pub fn units(root: &Path, dat: &Path, home: Option<&Path>) -> Result<Vec<(&'static str, String)>> {
+    for p in [Some(root), Some(dat), home].into_iter().flatten() {
+        if !p.is_absolute() {
+            bail!("{} is not absolute: a systemd unit can't name it", p.display());
+        }
+    }
     let (dat, root) = (crate::remote_cli::unit_path(dat)?, crate::remote_cli::unit_path(root)?);
     let home = home.map(crate::remote_cli::unit_path).transpose()?;
     Ok(vec![
@@ -571,6 +577,11 @@ mod tests {
         assert_eq!(plain[0].1, crate::worker::setup::systemd_unit("/usr/bin/dat", "/home/o/dat-worker", None));
         assert!(plain.iter().all(|(_, t)| !t.contains("Environment=")), "today's text");
         assert!(units(root, dat, Some(Path::new("/home/my home"))).is_err());
+        // systemd rejects a relative ExecStart: refused here, before anything stops.
+        for (r, d, h) in [("w", "/dat", None), ("/w", "dat-home/current/dev-agent-team/target/release/dat", None), ("/w", "/dat", Some("dat-home"))] {
+            let e = units(Path::new(r), Path::new(d), h.map(Path::new)).unwrap_err();
+            assert!(format!("{e:#}").contains("not absolute"), "{r} {d} {h:?}: {e:#}");
+        }
     }
 
     #[test]

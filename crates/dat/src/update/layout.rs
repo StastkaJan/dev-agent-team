@@ -29,7 +29,9 @@ pub struct Layout {
 
 impl Layout {
     /// Decision 1: `$DAT_WORKER_HOME`, else `$XDG_DATA_HOME/dat-worker`, else `$HOME/.local/share/dat-worker`
-    /// (an empty variable counts as unset). Only `main` (and `for_process`) call it.
+    /// (an empty variable counts as unset). A relative `DAT_WORKER_HOME` is an error; a relative `XDG_DATA_HOME` or
+    /// `HOME` counts as unset (the XDG spec): the units name the home, and systemd takes only absolute paths.
+    /// Only `main` (and `for_process`) call it.
     pub fn from_env() -> anyhow::Result<Layout> {
         Layout::from_vars(&|k| std::env::var_os(k))
     }
@@ -37,6 +39,10 @@ impl Layout {
     /// `from_env` over the variables `env` gives.
     pub fn from_vars(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> anyhow::Result<Layout> {
         let var = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+        if let Some(h) = var("DAT_WORKER_HOME").filter(|h| !h.is_absolute()) {
+            bail!("DAT_WORKER_HOME={} is not an absolute path: set it to one (a quoted `~` isn't expanded)", h.display());
+        }
+        let var = |k: &str| var(k).filter(|p| p.is_absolute());
         let home = var("DAT_WORKER_HOME")
             .or_else(|| var("XDG_DATA_HOME").map(|d| d.join("dat-worker")))
             .or_else(|| var("HOME").map(|h| h.join(".local/share/dat-worker")));
@@ -284,6 +290,23 @@ mod tests {
         s.current = Some("0.3.0".into());
         assert!(l.follow_state(&s).is_err(), "never a dangling link");
         assert_eq!(l.current(), Some(v("0.1.0")));
+    }
+
+    #[test]
+    fn a_relative_home_is_refused_or_ignored() {
+        let env = |vars: &'static [(&'static str, &'static str)]| {
+            move |k: &str| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| std::ffi::OsString::from(*v))
+        };
+        let e = Layout::from_vars(&env(&[("DAT_WORKER_HOME", "~/dat-home"), ("HOME", "/home/o")])).unwrap_err();
+        assert!(format!("{e:#}").contains("DAT_WORKER_HOME") && format!("{e:#}").contains("~/dat-home"), "{e:#}");
+        // The XDG spec: a relative XDG_DATA_HOME is ignored.
+        let l = Layout::from_vars(&env(&[("XDG_DATA_HOME", "data"), ("HOME", "/home/o")])).unwrap();
+        assert_eq!(l.home, Path::new("/home/o/.local/share/dat-worker"));
+        let l = Layout::from_vars(&env(&[("XDG_DATA_HOME", "/x/data"), ("HOME", "/home/o")])).unwrap();
+        assert_eq!(l.home, Path::new("/x/data/dat-worker"));
+        // A relative HOME is no home either: an error, never a panic.
+        assert!(Layout::from_vars(&env(&[("HOME", "o")])).is_err());
+        assert!(Layout::from_vars(&env(&[("XDG_DATA_HOME", "data"), ("HOME", "o")])).is_err());
     }
 
     #[test]
