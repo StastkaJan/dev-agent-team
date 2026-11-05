@@ -345,6 +345,22 @@ enum WorkerCmd {
         #[command(subcommand)]
         action: Option<ConnectorCmd>,
     },
+    /// Print a pairing code for a laptop and confirm its attempt here (on the worker; the
+    /// connector must run).
+    Pair {
+        /// Pair another laptop, revoking the current controller and cancelling its ops.
+        #[arg(long)]
+        replace: bool,
+        /// Only the worker's endpoints, for a paired laptop (`dat worker add --update-endpoints`).
+        #[arg(long)]
+        endpoints: bool,
+        /// The direct ip:port in the code (default: the first `connector.listen` entry that isn't a wildcard).
+        #[arg(long)]
+        direct: Option<String>,
+        /// JSON lines: the code, each attempt; answers are `y`/`n` lines on stdin.
+        #[arg(long)]
+        json: bool,
+    },
     /// Live status of the workers (all, or those named), each within 15 s, in parallel.
     /// Starts a worker's daemon if it isn't running.
     Status {
@@ -472,7 +488,7 @@ enum McpCmd {
 impl WorkerCmd {
     /// Runs on the worker, with the worker's root: no bundle, no profile, no DB.
     fn on_worker(&self) -> bool {
-        matches!(self, WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::GitPipe { .. } | WorkerCmd::SetupImage { .. } | WorkerCmd::SetupLabels | WorkerCmd::Connector { .. })
+        matches!(self, WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::GitPipe { .. } | WorkerCmd::SetupImage { .. } | WorkerCmd::SetupLabels | WorkerCmd::Connector { .. } | WorkerCmd::Pair { .. })
     }
 }
 
@@ -551,6 +567,10 @@ async fn main() -> Result<()> {
                     }
                     Ok(())
                 }
+                WorkerCmd::Pair { replace, endpoints, direct, json } => {
+                    let o = worker::connector::cli::PairOpts { replace: *replace, endpoints_only: *endpoints, direct: direct.clone(), json: *json };
+                    worker::connector::cli::pair(&root, o).await
+                }
                 _ => unreachable!("dispatched above"),
             };
         }
@@ -614,7 +634,9 @@ async fn main() -> Result<()> {
                     std::process::exit(1);
                 }
             }
-            WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::GitPipe { .. } | WorkerCmd::SetupImage { .. } | WorkerCmd::SetupLabels | WorkerCmd::Connector { .. } => unreachable!("dispatched above"),
+            WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::GitPipe { .. } | WorkerCmd::SetupImage { .. } | WorkerCmd::SetupLabels | WorkerCmd::Connector { .. } | WorkerCmd::Pair { .. } => {
+                unreachable!("dispatched above")
+            }
         },
         // Outlives each `App` the loop rebuilds on a settings change.
         Cmd::Serve { max_jobs, model } => { let shared = flow::ServeShared::default(); loop {
@@ -1133,7 +1155,7 @@ mod tests {
     #[test]
     fn connector_commands_run_on_the_worker() {
         use clap::Parser;
-        for argv in [&["dat", "--root", "/w", "worker", "connector", "relay", "init", "wss://r"][..], &["dat", "--root", "/w", "worker", "connector", "relay", "show"]] {
+        for argv in [&["dat", "--root", "/w", "worker", "connector", "relay", "init", "wss://r"][..], &["dat", "--root", "/w", "worker", "connector", "relay", "show"], &["dat", "--root", "/w", "worker", "pair", "--replace", "--direct", "10.0.0.2:7790"]] {
             let cli = Cli::try_parse_from(argv).unwrap();
             let Cmd::Worker { action } = &cli.cmd else { panic!() };
             assert!(action.on_worker(), "{argv:?}");

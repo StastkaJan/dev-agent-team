@@ -90,6 +90,11 @@ pub fn write_pending(root: &Path, p: &Pending) -> Result<()> {
 pub fn remove_pending(root: &Path) -> Result<()> {
     store::ensure_dir(&dir(root))?;
     let _l = store::lock(&dir(root))?;
+    remove_pending_locked(root)
+}
+
+/// `remove_pending`'s body; the caller holds `store::lock(&dir(root))`.
+pub fn remove_pending_locked(root: &Path) -> Result<()> {
     match std::fs::remove_file(dir(root).join(PENDING)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
         _ => Ok(()),

@@ -525,6 +525,46 @@ pub async fn open_client(eps: &Endpoints, key: &[u8; 32], me: &Keypair, hello: &
     Ok(Opened { r: Box::new(r), w: Box::new(w), via, welcome, heard, direct_failed })
 }
 
+/// The worker refused this pairing attempt: why.
+#[derive(Debug)]
+pub struct PairRefused(pub String);
+
+impl std::fmt::Display for PairRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PairRefused {}
+
+/// XXpsk3 under the code's key and secret, then `pair`; the worker's `paired` reply. Waits for
+/// it (the worker's owner confirms meanwhile) until the code's expiry plus 30 s.
+pub async fn pair_client(code: &crate::worker::paircode::WorkerCode, me: &Keypair, controller: &str) -> Result<Value> {
+    anyhow::ensure!(code.is_pairing(), "an endpoints code pairs nothing: ask the worker's owner for `dat worker pair`");
+    let (key, secret) = (code.key(), code.secret_bytes().expect("a pairing code has a secret"));
+    let legs = dat_remote::endpoint::connect_legs(&code.endpoints(), "/v1/worker", "/v1/dial/", |l| async move {
+        dat_remote::noise::connect_pair_keys(l, me, &key, &secret, Purpose::Worker).await
+    })
+    .await;
+    let (mut s, _) = legs.result.map_err(|e| {
+        if e.chain().any(|c| c.downcast_ref::<dat_remote::ws::Refused>().is_some_and(|r| r.0 == "no pairing open")) {
+            anyhow::Error::new(PairRefused("no pairing is open on the worker: the code expired, or its `dat worker pair` ended".into()))
+        } else {
+            e
+        }
+    })?;
+    s.cap_json(JSON_CAP);
+    send_ctl(&mut s, &Ctl::Pair { controller: controller.into() }).await?;
+    let left = code.exp.unwrap_or(0).saturating_sub(crate::db::now()).max(0) as u64;
+    let limit = Duration::from_secs(left + 30);
+    let answer = tokio::time::timeout(limit, recv_ctl(&mut s)).await.map_err(|_| anyhow!("the worker didn't answer the pairing in {} s", limit.as_secs()))?;
+    match answer? {
+        Some(Ctl::Paired(v)) => Ok(v),
+        Some(Ctl::Refused { why }) => Err(PairRefused(why).into()),
+        _ => bail!("the worker closed the connection before it answered the pairing"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

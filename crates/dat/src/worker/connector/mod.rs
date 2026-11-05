@@ -1,7 +1,7 @@
 //! The worker's connector: keeps a worker reachable without SSH (spec §4).
 
 pub mod cli;
-#[allow(dead_code)] // the pairing files: used by Tasks 5-6
+pub mod ctl;
 pub mod files;
 
 use crate::worker::daemon::{connector_socket_path, HELLO_TIMEOUT};
@@ -186,6 +186,15 @@ pub(crate) struct Ctx {
     gates: Gates,
     refusals: Mutex<Refusals>,
     tuning: Tuning,
+    /// Held across `refresh`'s load and swap: two refreshes racing could otherwise publish an
+    /// older read last and re-admit a key a commit just removed.
+    refreshing: Mutex<()>,
+    /// The open `dat worker pair` session, if any.
+    waiter: Mutex<Option<ctl::Waiter>>,
+    /// The secrets of the pairings this connector committed, by their `secret_digest`, with
+    /// their code's expiry: a used record keeps only the hash, and a retry after a lost reply
+    /// needs the secret for its handshake (lost with a restart: a stated limit).
+    secrets: Mutex<HashMap<String, ([u8; 32], i64)>>,
     /// Per admitted key, its live connections' daemon sockets (a second handle on each), so a
     /// revocation can cut them off from the daemon (`sever`).
     live: Mutex<HashMap<Vec<u8>, HashMap<u64, std::os::unix::net::UnixStream>>>,
@@ -217,6 +226,7 @@ impl Ctx {
     /// Reloads `allowed` from controllers.json; every pump whose key left closes with 4401.
     /// Blocking file I/O: call it off the runtime.
     pub(crate) fn refresh(&self) {
+        let _one = self.refreshing.lock().unwrap_or_else(|e| e.into_inner());
         match load_allowed(&self.root) {
             Ok(set) => {
                 self.allowed.send_if_modified(|cur| {
@@ -240,9 +250,23 @@ impl Ctx {
         self.replay.lock().unwrap_or_else(|e| e.into_inner()).check(key, stamp, SystemTime::now())
     }
 
-    /// The pending pairing's secret: none until Task 5.
+    /// The pending pairing's secret, else the newest unexpired used one whose secret this
+    /// connector still has (decision 4). Small files, read in place as `check` does.
     fn psk(&self) -> Option<[u8; 32]> {
-        None
+        let now = crate::db::now();
+        if let Some(p) = files::pending(&self.root, now) {
+            return B64.decode(&p.secret).ok()?.try_into().ok();
+        }
+        let kept = self.secrets.lock().unwrap_or_else(|e| e.into_inner());
+        files::used(&self.root, now).iter().rev().find_map(|u| kept.get(&u.secret_sha256).map(|(s, _)| *s))
+    }
+
+    /// Keeps a committed pairing's secret until its code expires.
+    fn keep_secret(&self, digest: String, secret: [u8; 32], exp: i64) {
+        let now = crate::db::now();
+        let mut kept = self.secrets.lock().unwrap_or_else(|e| e.into_inner());
+        kept.retain(|_, (_, until)| now < *until);
+        kept.insert(digest, (secret, exp));
     }
 
     /// Resolves once `key` is no longer a controller.
@@ -287,16 +311,17 @@ impl Ctx {
     /// holds, and reads each to EOF (within `DRAIN_LIMIT`), so the daemon has ended those
     /// sessions. Only then may the caller send `cancel_principal`: the daemon's tombstone is
     /// the backstop for a `via` that races it. Returns how many connections it cut.
-    #[allow(dead_code)] // used by Tasks 5-6 (pairing's replace, `controllers rm`, unpair)
     pub(crate) async fn sever(&self, key: &[u8]) -> usize {
-        let socks: Vec<std::os::unix::net::UnixStream> = {
+        // Every stored handle is shut down under the lock, whether or not it can be cloned; a
+        // clone is only for reading it to EOF afterwards.
+        let (n, socks) = {
             let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
-            live.get(key).map(|m| m.values().filter_map(|s| s.try_clone().ok()).collect()).unwrap_or_default()
+            let Some(m) = live.get(key) else { return 0 };
+            for s in m.values() {
+                let _ = s.shutdown(std::net::Shutdown::Write);
+            }
+            (m.len(), m.values().filter_map(|s| s.try_clone().ok()).collect::<Vec<_>>())
         };
-        for s in &socks {
-            let _ = s.shutdown(std::net::Shutdown::Write);
-        }
-        let n = socks.len();
         let drained = tokio::time::timeout(DRAIN_LIMIT, async {
             for s in socks {
                 let Ok(mut s) = UnixStream::from_std(s) else { continue };
@@ -339,13 +364,25 @@ struct Admitted<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> {
     conn: LiveConn,
 }
 
+/// What a handshake let in.
+enum Admission<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> {
+    Device(Admitted<S>),
+    /// A pairing handshake, and the secret it was under.
+    Pairing(Secure<WsLink<S>>, [u8; 32]),
+}
+
 /// The Noise accept, the connector hello, the connector.sock connect and the preamble.
 /// `Ok(None)`: refused at the hello (the laptop was told why).
-async fn admission<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(ctx: &Arc<Ctx>, link: WsLink<S>) -> Result<Option<Admitted<S>>> {
-    let accepted = noise::accept(link, &ctx.key, Purpose::Worker, |k, stamp| ctx.check(k, stamp), || ctx.psk()).await?;
+async fn admission<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(ctx: &Arc<Ctx>, link: WsLink<S>) -> Result<Option<Admission<S>>> {
+    let mut under = None;
+    let psk = || {
+        under = ctx.psk();
+        under
+    };
+    let accepted = noise::accept(link, &ctx.key, Purpose::Worker, |k, stamp| ctx.check(k, stamp), psk).await?;
     let (mut s, stamp) = match accepted {
         Accepted::Device(s, stamp) => (s, stamp),
-        Accepted::Pairing(_) => bail!("no pairing open"),
+        Accepted::Pairing(s) => return Ok(Some(Admission::Pairing(s, under.context("a pairing handshake without a secret")?))),
     };
     s.cap_json(JSON_CAP);
     let key = s.remote_key().to_vec();
@@ -365,7 +402,154 @@ async fn admission<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(ctx: &Arc
     let conn = ctx.register(&key, &sock)?;
     proto::write_msg(&mut sock, &Msg::Via { principal: proto::key_principal(&key), controller: name.clone() }).await?;
     link::send_ctl(&mut s, &Ctl::Welcome(welcome)).await?;
-    Ok(Some(Admitted { s, key, name, stamp, sock, conn }))
+    Ok(Some(Admission::Device(Admitted { s, key, name, stamp, sock, conn })))
+}
+
+/// How long a pairing laptop has to send `pair` after its handshake.
+const PAIR_REQUEST_LIMIT: Duration = Duration::from_secs(30);
+/// How long the connector waits for a laptop to close after its answer, so the answer isn't
+/// cut off by the close.
+const ANSWER_LINGER: Duration = Duration::from_secs(5);
+
+/// A stored controller name: `raw` sanitized, or the key's fingerprint when nothing of it is left.
+fn controller_name(raw: &str, fingerprint: &str) -> String {
+    // `sanitize_name` turns an empty result into "phone": a name of its own is one that
+    // survives with a character after it.
+    if store::sanitize_name(&format!("{raw}x")) == "x" {
+        fingerprint.to_string()
+    } else {
+        store::sanitize_name(raw)
+    }
+}
+
+/// Sends the laptop its answer, then lets it close first (within `ANSWER_LINGER`).
+async fn answer<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(mut s: Secure<WsLink<S>>, m: Ctl) -> Result<()> {
+    link::send_ctl(&mut s, &m).await?;
+    let _ = tokio::time::timeout(ANSWER_LINGER, s.recv()).await;
+    Ok(())
+}
+
+/// A commit's outcome: the controller as stored, the keys `--replace` removed and the reply.
+struct Committed {
+    name: String,
+    removed: Vec<Vec<u8>>,
+    reply: serde_json::Value,
+}
+
+/// The commit of a confirmed pairing (spec §5.2 step 5), under the store lock; then
+/// `allowed` is reloaded, so removed keys' links close with 4401. `Ok(Err(why))`: refused.
+/// Blocking: call it off the runtime.
+fn commit(ctx: &Ctx, secret: &str, key: &[u8], controller: &str) -> Result<Result<Committed, String>> {
+    let Ok(abs) = std::fs::canonicalize(&ctx.root) else { return Ok(Err("the worker's root can't be resolved".into())) };
+    let reply = serde_json::json!({"worker": hostname(), "root": abs.display().to_string(), "release": link::release(), "proto": proto::VERSION});
+    let dir = files::dir(&ctx.root);
+    let done = {
+        let _l = store::lock(&dir)?;
+        let now = crate::db::now();
+        let Some(p) = files::pending(&ctx.root, now).filter(|p| p.secret == secret) else {
+            return Ok(Err("code used or expired".into()));
+        };
+        let recs = files::controllers(&dir);
+        let me = B64.encode(key);
+        let others: Vec<_> = recs.list()?.into_iter().filter(|d| d.pubkey != me).collect();
+        if !others.is_empty() && !p.replace {
+            return Ok(Err(format!("{} has a controller already", hostname())));
+        }
+        // The same key pairing again is no revocation (spec §5.4).
+        let mut removed = vec![];
+        for k in others.iter().filter_map(|d| B64.decode(&d.pubkey).ok()) {
+            if recs.remove_key_locked(&k)? {
+                removed.push(k);
+            }
+        }
+        let d = recs.add_locked(controller, key, now)?;
+        let used = files::Used { secret_sha256: files::secret_digest(secret), key: me, exp: p.exp, reply: reply.clone() };
+        files::record_used_locked(&ctx.root, used, now)?;
+        files::remove_pending_locked(&ctx.root)?;
+        Committed { name: d.name, removed, reply }
+    };
+    ctx.refresh();
+    Ok(Ok(done))
+}
+
+/// A pairing attempt (spec §5.2, §4.3): `pair`, then a used code's stored answer, or the
+/// owner's y/N and the commit. A refusal is worded to the laptop; `Err` is a broken link.
+async fn pairing<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(ctx: Arc<Ctx>, mut s: Secure<WsLink<S>>, secret: [u8; 32]) -> Result<()> {
+    s.cap_json(JSON_CAP);
+    let key = s.remote_key().to_vec();
+    let fp = noise::fingerprint(&key);
+    let refuse = |s, why: String| {
+        ctx.refused(format!("refused pairing {fp}: {why}"));
+        answer(s, Ctl::Refused { why })
+    };
+    let controller = match tokio::time::timeout(PAIR_REQUEST_LIMIT, link::recv_ctl(&mut s)).await {
+        Ok(Ok(Some(Ctl::Pair { controller }))) => controller_name(&controller, &fp),
+        Ok(Err(e)) => return Err(e),
+        _ => bail!("{fp}: no pair request"),
+    };
+    let secret_b64 = B64.encode(secret);
+    let digest = files::secret_digest(&secret_b64);
+    let now = crate::db::now();
+    if let Some(u) = files::used(&ctx.root, now).into_iter().find(|u| u.secret_sha256 == digest) {
+        if u.key != B64.encode(&key) {
+            return refuse(s, "code used".into()).await;
+        }
+        // A retry after a lost reply: the same answer, no prompt.
+        return answer(s, Ctl::Paired(u.reply)).await;
+    }
+    let Some(p) = files::pending(&ctx.root, now).filter(|p| p.secret == secret_b64) else {
+        return refuse(s, "code used or expired".into()).await;
+    };
+    let asking = match ctl::ask(&ctx) {
+        Ok(a) => a,
+        Err(why) => return refuse(s, why).await,
+    };
+    let (tx, rx) = oneshot::channel();
+    let pending = ctl::ToCli::Pending { controller: controller.clone(), fingerprint: fp.clone(), answer: tx };
+    let yes = if asking.tx.send(pending).await.is_err() {
+        Some(false)
+    } else {
+        let until = Instant::now() + Duration::from_secs((p.exp - now).max(0) as u64);
+        // The link is read meanwhile: the relay's pings are answered only while it is polled,
+        // and anything the laptop sends (or its close) ends the attempt.
+        tokio::select! {
+            a = rx => Some(a.unwrap_or(false)),
+            _ = tokio::time::sleep_until(until) => None,
+            _ = s.recv() => {
+                ctx.refused(format!("pairing {fp}: the laptop left before the owner answered"));
+                return Ok(());
+            }
+        }
+    };
+    match yes {
+        None => return refuse(s, "the code expired".into()).await,
+        Some(false) => return refuse(s, "the worker's owner declined".into()).await,
+        Some(true) => {}
+    }
+    let (c, k, name, sb) = (ctx.clone(), key.clone(), controller.clone(), secret_b64.clone());
+    let done = match tokio::task::spawn_blocking(move || commit(&c, &sb, &k, &name)).await? {
+        Ok(Ok(d)) => d,
+        Ok(Err(why)) => return refuse(s, why).await,
+        Err(e) => {
+            log(&format!("pairing {fp}: {e:#}"));
+            return refuse(s, "the worker couldn't save the pairing".into()).await;
+        }
+    };
+    ctx.keep_secret(digest, secret, p.exp);
+    // Each removed key's links got their 4401 from the refresh; cut what they wrote toward the
+    // daemon, and only then cancel their ops (the tombstone covers a `via` that races it).
+    for k in &done.removed {
+        ctx.sever(k).await;
+        match cli::cancel_principal(&ctx.root, &proto::key_principal(k)).await {
+            Ok(Some(n)) => log(&format!("revoked {}: {n} running ops cancelled", noise::fingerprint(k))),
+            Ok(None) => log(&format!("revoked {}: no daemon to cancel its ops", noise::fingerprint(k))),
+            Err(e) => log(&format!("revoked {}: cancel_principal: {e:#}", noise::fingerprint(k))),
+        }
+    }
+    log(&format!("paired {:?} ({fp})", done.name));
+    let sent = answer(s, Ctl::Paired(done.reply)).await;
+    let _ = asking.tx.send(ctl::ToCli::Paired { controller: done.name }).await;
+    sent
 }
 
 /// Admits one connection within `deadline` (the dial or accept counted), then splices it to
@@ -374,7 +558,14 @@ async fn admit_link<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(ctx: Arc
     let admitted = tokio::time::timeout_at(deadline, admission(&ctx, link)).await;
     drop(gate);
     let a = match admitted {
-        Ok(Ok(Some(a))) => a,
+        Ok(Ok(Some(Admission::Device(a)))) => a,
+        // The owner's confirmation takes its time: the pairing has bounds of its own.
+        Ok(Ok(Some(Admission::Pairing(s, secret)))) => {
+            if let Err(e) = pairing(ctx.clone(), s, secret).await {
+                ctx.refused(format!("refused pairing {label}: {e:#}"));
+            }
+            return;
+        }
         Ok(Ok(None)) => return,
         Ok(Err(e)) => return ctx.refused(format!("refused {label}: {e:#}")),
         Err(_) => return ctx.refused(format!("refused {label}: no handshake within {} s", ctx.tuning.handshake.as_secs())),
@@ -526,6 +717,9 @@ pub(crate) async fn serve_with(root: &Path, listen: Listen, tuning: Tuning, read
         gates: Gates::new(),
         refusals: Mutex::new(Refusals::new(std::time::Instant::now())),
         tuning,
+        refreshing: Mutex::new(()),
+        waiter: Mutex::new(None),
+        secrets: Mutex::new(HashMap::new()),
         live: Mutex::new(HashMap::new()),
         next_conn: AtomicU64::new(0),
         spawn,
@@ -539,6 +733,7 @@ pub(crate) async fn serve_with(root: &Path, listen: Listen, tuning: Tuning, read
         on.push(l.local_addr().map_or("?".into(), |a| a.to_string()));
         main.insert(set.spawn(accept_loop(ctx.clone(), l)).id());
     }
+    main.insert(set.spawn(ctl::accept_loop(ctx.clone(), bind_ctl(root)?)).id());
     let mut room = String::new();
     if let Some(cfg) = relay {
         room = format!("; relay room {} on {}", cfg.room()?, cfg.url);
@@ -585,6 +780,19 @@ pub(crate) async fn serve_with(root: &Path, listen: Listen, tuning: Tuning, read
     }
 }
 
+/// connector-ctl.sock, 0600 (a stale one is removed first).
+fn bind_ctl(root: &Path) -> Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+    let p = files::ctl_path(root);
+    match std::fs::remove_file(&p) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e).with_context(|| p.display().to_string()),
+        _ => {}
+    }
+    let l = tokio::net::UnixListener::bind(&p).with_context(|| p.display().to_string())?;
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))?;
+    Ok(l)
+}
+
 /// `dat worker connector serve`.
 pub async fn run(root: &Path) -> Result<()> {
     serve(root, Listen::FromProfile, Tuning::default()).await
@@ -595,6 +803,10 @@ mod tests {
     use super::*;
     use crate::worker::link::{self, Hello, Opened};
     use crate::worker::proto::{self, Line, Msg, LINE_MAX};
+    use super::ctl::{self, CtlMsg};
+    use crate::executor::JobSpec;
+    use crate::worker::ops::Status;
+    use crate::worker::paircode::WorkerCode;
     use crate::worker::testing::{fake_job, PairedWorker};
     use dat_remote::endpoint::{Endpoints, Via};
     use dat_remote::noise::Keypair;
@@ -830,5 +1042,194 @@ mod tests {
         assert!(!e.chain().any(|c| c.is::<dat_remote::ws::Refused>() || c.is::<dat_remote::noise::KeyMismatch>()), "{e:#}");
         // A context layer is found by downcasting the error itself, not its `chain()` items.
         assert!(e.downcast_ref::<link::DirectFailed>().is_some_and(|d| d.0), "the direct failure is reported");
+    }
+
+    /// Polls `f` every 20 ms, up to 5 s.
+    async fn eventually(f: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !f() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the condition held within 5 s");
+    }
+
+    fn opts(replace: bool) -> cli::PairOpts {
+        cli::PairOpts { replace, endpoints_only: false, direct: None, json: true }
+    }
+
+    /// `link::pair_client` within 30 s.
+    async fn pair(code: &WorkerCode, me: &Keypair, controller: &str) -> Result<Value> {
+        tokio::time::timeout(Duration::from_secs(30), link::pair_client(code, me, controller)).await.expect("a pairing answer within 30 s")
+    }
+
+    /// The owner's `dat worker pair` without a terminal: answers each attempt with the next of `answers`.
+    async fn owner(root: &Path, replace: bool, answers: Vec<bool>) -> (WorkerCode, tokio::task::JoinHandle<Vec<CtlMsg>>) {
+        let mut s = tokio::time::timeout(Duration::from_secs(5), ctl::PairSession::open(root, replace)).await.unwrap().unwrap();
+        let code = cli::make_code(root, &opts(replace), crate::db::now()).unwrap();
+        let h = tokio::spawn(async move {
+            let (mut seen, mut answers) = (vec![], answers.into_iter());
+            while let Ok(Ok(Some(m))) = tokio::time::timeout(Duration::from_secs(30), s.next()).await {
+                seen.push(m.clone());
+                match m {
+                    CtlMsg::PairPending { .. } => s.confirm(answers.next().unwrap_or(false)).await.unwrap(),
+                    CtlMsg::Paired { .. } => break,
+                    _ => {}
+                }
+            }
+            seen
+        });
+        (code, h)
+    }
+
+    /// The owner task's messages, within 30 s.
+    async fn seen(h: tokio::task::JoinHandle<Vec<CtlMsg>>) -> Vec<CtlMsg> {
+        tokio::time::timeout(Duration::from_secs(30), h).await.expect("the owner's session ends").unwrap()
+    }
+
+    #[tokio::test]
+    async fn pairing_needs_the_owners_yes_and_then_ik_works() {
+        let w = PairedWorker::start(true).await;
+        let laptop = Keypair::generate();
+        let (code, owner) = owner(w.root.path(), false, vec![true]).await;
+        let reply = pair(&code, &laptop, "my-laptop").await.unwrap();
+        assert_eq!(reply["proto"], json!(proto::VERSION));
+        assert_eq!(reply["root"], json!(w.root.path().display().to_string()));
+        let seen = seen(owner).await;
+        assert_eq!(seen[0], CtlMsg::PairPending { controller: "my-laptop".into(), fingerprint: dat_remote::noise::fingerprint(&laptop.public) });
+        assert!(!files::dir(w.root.path()).join("pairing.json").exists(), "the code is consumed at the commit");
+        w.open(&laptop, &w.endpoints(false, true)).await.expect("the laptop is a controller now");
+    }
+
+    #[tokio::test]
+    async fn a_declined_attempt_leaves_the_code_for_the_right_laptop() {
+        let w = PairedWorker::start(true).await;
+        let (thief, laptop) = (Keypair::generate(), Keypair::generate());
+        let (code, owner) = owner(w.root.path(), false, vec![false, true]).await;
+        let e = pair(&code, &thief, "thief").await.unwrap_err();
+        assert!(e.downcast_ref::<link::PairRefused>().is_some_and(|r| r.0.contains("declined")), "{e:#}");
+        pair(&code, &laptop, "laptop").await.unwrap();
+        assert_eq!(seen(owner).await.iter().filter(|m| matches!(m, CtlMsg::PairPending { .. })).count(), 2);
+        assert!(w.open(&thief, &w.endpoints(false, true)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_lost_reply_is_answered_again_for_the_same_key_only() {
+        let w = PairedWorker::start(true).await;
+        let (laptop, other) = (Keypair::generate(), Keypair::generate());
+        let (code, owner) = owner(w.root.path(), false, vec![true]).await;
+        let first = pair(&code, &laptop, "laptop").await.unwrap();
+        seen(owner).await;
+        // The reply was lost (or the laptop crashed before saving): the same code again, no prompt.
+        assert_eq!(pair(&code, &laptop, "laptop").await.unwrap(), first);
+        let e = pair(&code, &other, "other").await.unwrap_err();
+        assert!(e.downcast_ref::<link::PairRefused>().is_some_and(|r| r.0.contains("code used")), "{e:#}");
+    }
+
+    #[tokio::test]
+    async fn nobody_confirming_refuses_and_pair_deletes_its_file() {
+        let w = PairedWorker::start(true).await;
+        let code = cli::make_code(w.root.path(), &opts(false), crate::db::now()).unwrap();
+        let e = pair(&code, &Keypair::generate(), "laptop").await.unwrap_err();
+        assert!(e.downcast_ref::<link::PairRefused>().is_some_and(|r| r.0.contains("nobody is confirming")), "{e:#}");
+        // `dat worker pair` ends (here: its code expires at once) and removes pairing.json.
+        tokio::time::timeout(Duration::from_secs(10), cli::pair_until(w.root.path(), opts(false), crate::db::now())).await.unwrap().unwrap_err();
+        assert!(!files::dir(w.root.path()).join("pairing.json").exists());
+    }
+
+    #[tokio::test]
+    async fn a_second_controller_needs_replace_and_replace_revokes_the_old_one() {
+        let w = PairedWorker::start(true).await;
+        let (old, new) = (Keypair::generate(), Keypair::generate());
+        w.admit(&old, "old");
+        assert!(cli::make_code(w.root.path(), &opts(false), crate::db::now()).unwrap_err().to_string().contains("--replace"));
+        let mut c = LineClient::hello(w.open(&old, &w.endpoints(false, true)).await.unwrap(), "x").await;
+        c.send(&Msg::Start { id: "o1".into(), op: "agent_job".into(), args: serde_json::to_value(fake_job(&["x"; 50], 100)).unwrap() }).await;
+        c.recv().await;
+        let (code, h) = owner(w.root.path(), true, vec![true]).await;
+        pair(&code, &new, "new").await.unwrap();
+        seen(h).await;
+        assert!(c.recv_eventually_none().await, "the old controller's connection was closed");
+        eventually(|| w.daemon.daemon.ops.status("o1").unwrap() == Some(Status::Cancelled)).await;
+        assert!(w.open(&old, &w.endpoints(false, true)).await.is_err());
+        w.open(&new, &w.endpoints(false, true)).await.unwrap();
+        // The same laptop re-pairing with --replace revokes nothing.
+        let mut c = LineClient::hello(w.open(&new, &w.endpoints(false, true)).await.unwrap(), "x").await;
+        // job-1 belongs to the old key.
+        let job = JobSpec { id: "job-new".into(), ..fake_job(&["x"; 50], 100) };
+        c.send(&Msg::Start { id: "n1".into(), op: "agent_job".into(), args: serde_json::to_value(job).unwrap() }).await;
+        c.recv().await;
+        let (code, h) = owner(w.root.path(), true, vec![true]).await;
+        pair(&code, &new, "new").await.unwrap();
+        seen(h).await;
+        assert_eq!(w.daemon.daemon.ops.status("n1").unwrap(), Some(Status::Running));
+        c.send(&Msg::Ping(1)).await;
+        assert_eq!(c.recv().await, Some(Msg::Pong(1)), "its connection lives on");
+    }
+
+    /// A laptop revoked a moment ago pairs again: the daemon's tombstone refuses its first
+    /// session, and the laptop hears why instead of a dropped link.
+    #[tokio::test]
+    async fn a_laptop_paired_again_at_once_hears_it_was_just_revoked() {
+        let w = PairedWorker::start(true).await;
+        let (a, b) = (Keypair::generate(), Keypair::generate());
+        w.admit(&a, "a");
+        let (code, h) = owner(w.root.path(), true, vec![true]).await;
+        pair(&code, &b, "b").await.unwrap();
+        seen(h).await;
+        let (code, h) = owner(w.root.path(), true, vec![true]).await;
+        pair(&code, &a, "a").await.unwrap();
+        seen(h).await;
+        let o = w.open(&a, &w.endpoints(false, true)).await.unwrap();
+        let mut c = LineClient { r: BufReader::new(o.r), w: o.w };
+        c.send(&Msg::Hello { version: proto::VERSION, client: "x".into() }).await;
+        match c.recv().await {
+            Some(Msg::Error(e)) => assert!(e.contains("was just revoked"), "{e}"),
+            other => panic!("expected the tombstone's refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_endpoints_code_has_no_secret_and_is_allowed_with_a_controller() {
+        let d = tempfile::tempdir().unwrap();
+        cli::relay_init(d.path(), "ws://127.0.0.1:9", false).unwrap();
+        Records { dir: &files::dir(d.path()), file: files::CONTROLLERS }.add("old", &[1; 32], 1).unwrap();
+        let o = cli::PairOpts { replace: false, endpoints_only: true, direct: Some("10.0.0.2:7790".into()), json: true };
+        let c = cli::make_code(d.path(), &o, 0).unwrap();
+        assert!(!c.is_pairing() && c.direct.as_deref() == Some("10.0.0.2:7790"));
+        assert!(!files::dir(d.path()).join("pairing.json").exists(), "nothing on the worker changes");
+    }
+
+    #[test]
+    fn a_code_takes_the_first_listen_address_a_laptop_can_dial() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config/local/worker/profile.yaml");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "connector:\n  listen: [\"0.0.0.0:7790\", \"[::]:7790\", \"192.168.1.20:7790\"]\n").unwrap();
+        let o = cli::PairOpts { replace: false, endpoints_only: true, direct: None, json: true };
+        assert_eq!(cli::make_code(d.path(), &o, 0).unwrap().direct.as_deref(), Some("192.168.1.20:7790"));
+        std::fs::write(&p, "connector:\n  listen: [\"0.0.0.0:7790\"]\n").unwrap();
+        let e = cli::make_code(d.path(), &o, 0).unwrap_err().to_string();
+        assert!(e.contains("relay init") && e.contains("--direct"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_second_pair_wait_is_refused_while_one_is_open() {
+        let w = PairedWorker::start(false).await;
+        let _first = tokio::time::timeout(Duration::from_secs(5), ctl::PairSession::open(w.root.path(), false)).await.unwrap().unwrap();
+        let e = tokio::time::timeout(Duration::from_secs(5), ctl::PairSession::open(w.root.path(), false)).await.unwrap().err().unwrap();
+        assert!(e.to_string().contains("another dat worker pair is waiting"), "{e:#}");
+        let none = tempfile::tempdir().unwrap();
+        let e = tokio::time::timeout(Duration::from_secs(5), ctl::PairSession::open(none.path(), false)).await.unwrap().err().unwrap();
+        assert!(e.to_string().contains("systemctl --user start dat-worker-connector"), "{e:#}");
+    }
+
+    #[tokio::test]
+    async fn cancel_principal_without_a_daemon_is_none() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(cli::cancel_principal(d.path(), &proto::key_principal(&[1; 32])).await.unwrap(), None);
+        let w = PairedWorker::start(false).await;
+        assert_eq!(cli::cancel_principal(w.root.path(), &proto::key_principal(&[1; 32])).await.unwrap(), Some(0));
     }
 }
