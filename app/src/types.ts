@@ -51,4 +51,6 @@ export interface IssueDetail {
   worker_link?: { via?: string; at?: number } | null;
   /** The worker whose cancel for this stopped run hasn't gone out yet. */
   cancel_pending?: string | null;
+  /** Why that cancel stays pending when the worker refused it (bounded plain text, with the owner's recovery). */
+  cancel_pending_why?: string | null;
 }

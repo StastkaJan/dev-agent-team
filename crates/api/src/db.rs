@@ -68,6 +68,28 @@ pub struct IssueDetail {
     pub worker_link: Option<Value>,
     /// The worker whose pending cancel of this run's stopped op hasn't been delivered yet.
     pub cancel_pending: Option<String>,
+    /// Why that cancel is still pending when the worker refused it (its pending file's text,
+    /// at most `WHY_CHARS` characters); none while it just waits for the worker to answer.
+    pub cancel_pending_why: Option<String>,
+}
+
+const WHY_CHARS: usize = 500;
+
+/// A pending cancel's diagnostic: the file's text, trimmed and bounded; none when empty.
+fn pending_why(file: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    let mut bytes = vec![];
+    std::fs::File::open(file).ok()?.take(8 << 10).read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let mut why: String = text.chars().take(WHY_CHARS).collect();
+    if text.chars().nth(WHY_CHARS).is_some() {
+        why.push('…');
+    }
+    Some(why)
 }
 
 #[derive(Serialize)]
@@ -298,10 +320,12 @@ impl Host {
         let workers = self.root.join("data/workers");
         let worker = ctx["worker"].as_str().or_else(|| ctx["remote_op"]["worker"].as_str()).or_else(|| ctx["stopped_op"]["worker"].as_str()).filter(|w| crate::cli::worker_name(w).is_ok());
         let worker_link = worker.and_then(|w| serde_json::from_slice::<Value>(&std::fs::read(workers.join(w).join("link.json")).ok()?).ok());
-        let cancel_pending = ctx["stopped_op"]["worker"].as_str().zip(ctx["stopped_op"]["op"].as_str())
+        let pending = ctx["stopped_op"]["worker"].as_str().zip(ctx["stopped_op"]["op"].as_str())
             .filter(|(w, op)| crate::cli::worker_name(w).is_ok() && crate::cli::worker_name(op).is_ok())
-            .filter(|(w, op)| workers.join(w).join("pending-cancels").join(op).exists())
-            .map(|(w, _)| w.to_string());
+            .map(|(w, op)| (w, workers.join(w).join("pending-cancels").join(op)))
+            .filter(|(_, file)| file.exists());
+        let cancel_pending_why = pending.as_ref().and_then(|(_, file)| pending_why(file));
+        let cancel_pending = pending.map(|(w, _)| w.to_string());
         Ok(IssueDetail {
             key,
             state,
@@ -316,6 +340,7 @@ impl Host {
             quota: quota_total,
             worker_link,
             cancel_pending,
+            cancel_pending_why,
         })
     }
 
@@ -539,6 +564,18 @@ mod tests {
         let d = t.host.issue_detail("W-1".into()).unwrap();
         assert_eq!(d.worker_link, Some(serde_json::json!({"via": "relay", "at": 5})));
         assert_eq!(d.cancel_pending.as_deref(), Some("desk"));
+        assert_eq!(d.cancel_pending_why, None, "an empty marker: it goes out when desk answers");
+        // A refused cancel (R1c G1): the file says why, and what the worker's owner can do.
+        let why = "desk refused: forbidden: op-1 belongs to another controller; the cancel of op-1 stays pending \
+            (sent again on each connect): the op runs on there until it ends, or until the worker's owner removes the controller \
+            it belongs to (`dat worker controllers rm`)";
+        std::fs::write(dir.join("pending-cancels/op-1"), format!("{why}\n")).unwrap();
+        let d = t.host.issue_detail("W-1".into()).unwrap();
+        assert_eq!((d.cancel_pending.as_deref(), d.cancel_pending_why.as_deref()), (Some("desk"), Some(why)));
+        // Bounded, on a character boundary.
+        std::fs::write(dir.join("pending-cancels/op-1"), "é".repeat(600)).unwrap();
+        let long = t.host.issue_detail("W-1".into()).unwrap().cancel_pending_why.unwrap();
+        assert!(long.ends_with('…') && long.chars().count() == 501, "{}", long.chars().count());
         std::fs::remove_file(dir.join("pending-cancels/op-1")).unwrap();
         assert_eq!(t.host.issue_detail("W-1".into()).unwrap().cancel_pending, None, "delivered");
     }
