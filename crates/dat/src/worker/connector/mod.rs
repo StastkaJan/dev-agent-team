@@ -653,7 +653,8 @@ async fn admit_link<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(ctx: Arc
 /// A laptop's `unpair` (spec §5.5): its key leaves controllers.json (with its pairing's
 /// retry record) and `allowed` is reloaded; the laptop then hears `unpaired: true` ("the key
 /// is removed"). Only after that are its connections cut off from the daemon (4401 came with
-/// the reload) and its ops cancelled, which can take the drain limit.
+/// the reload) and its ops cancelled, which can take the drain limit. The answer is best effort
+/// (`ACK_LIMIT`): a laptop that stops reading never holds up its own revocation.
 async fn unpair<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(ctx: &Arc<Ctx>, key: &[u8], name: &str, mut tx: noise::SecureTx<S>) {
     let fp = noise::fingerprint(key);
     let (c, k) = (ctx.clone(), key.to_vec());
@@ -672,15 +673,19 @@ async fn unpair<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(ctx: &Arc<Ct
     let refreshed = match removed {
         Err(e) => {
             log(&format!("unpair {name:?} ({fp}): {e:#}"));
-            let _ = tx.send(&dat_remote::wire::Frame::Json(serde_json::json!({"unpaired": false}))).await;
+            let _ = tokio::time::timeout(ACK_LIMIT, tx.send(&dat_remote::wire::Frame::Json(serde_json::json!({"unpaired": false})))).await;
             return;
         }
         Ok(r) => r.is_ok(),
     };
     // A reload that failed admits nobody (logged): the key is out either way, but the laptop
     // only hears `true` once the reload confirmed it.
-    let _ = tx.send(&dat_remote::wire::Frame::Json(serde_json::json!({"unpaired": refreshed}))).await;
+    // Not cancel-safe, so the sender is dropped whatever the send came to.
+    let acked = tokio::time::timeout(ACK_LIMIT, tx.send(&dat_remote::wire::Frame::Json(serde_json::json!({"unpaired": refreshed})))).await;
     drop(tx);
+    if acked.is_err() {
+        log(&format!("unpair {name:?} ({fp}): its laptop didn't take the answer in {} s", ACK_LIMIT.as_secs()));
+    }
     ctx.sever(key).await;
     match cli::cancel_principal(&ctx.root, &proto::key_principal(key)).await {
         Ok(Some(n)) => log(&format!("unpaired {name:?} ({fp}) at its laptop's request: {n} running ops cancelled")),
@@ -688,6 +693,9 @@ async fn unpair<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(ctx: &Arc<Ct
         Err(e) => log(&format!("unpaired {name:?} ({fp}) at its laptop's request; cancel_principal: {e:#}")),
     }
 }
+
+/// How long `unpair` tries to send its answer before it goes on without it.
+const ACK_LIMIT: Duration = if cfg!(test) { Duration::from_secs(1) } else { Duration::from_secs(5) };
 
 /// Drops a connection at once when no handshake slot is free. Accept errors (EMFILE…) back
 /// off 100 ms, doubling to 1 s while they repeat.
@@ -1691,6 +1699,60 @@ mod tests {
             assert!(mismatch, "{e:#}");
             w.open(&laptop, &w.endpoints(true, false)).await.expect("the new pin connects");
         }
+    }
+
+    /// A laptop that stops reading while its link is full can't hold up its own revocation:
+    /// the `unpaired` send gives up, and its running op is still cancelled.
+    #[tokio::test]
+    async fn an_unpaired_ack_that_cannot_go_out_still_cancels_the_ops() {
+        let w = PairedWorker::start(false).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        let mut c = LineClient::hello(w.open(&laptop, &w.endpoints(true, false)).await.unwrap(), "x").await;
+        c.send(&Msg::Start { id: "u2".into(), op: "agent_job".into(), args: serde_json::to_value(fake_job(&["x"; 50], 100)).unwrap() }).await;
+        c.recv().await;
+        // The worker's end of a link whose laptop never reads, filled until a send stalls.
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let wk = w.key.clone();
+        let srv = tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let link = dat_remote::ws::accept_path(s, "/v1/worker").await.unwrap();
+            match noise::accept(link, &wk, Purpose::Worker, |_, _| Ok(()), || None).await.unwrap() {
+                Accepted::Device(s, _) => s,
+                _ => panic!("a device handshake"),
+            }
+        });
+        let link = dat_remote::ws::dial_path(&addr, "/v1/worker").await.unwrap();
+        let _laptop_end = noise::connect_ik(link, &laptop, &worker_key(&w), Purpose::Worker).await.unwrap();
+        let (mut tx, _rx) = srv.await.unwrap().split();
+        let mut full = false;
+        for _ in 0..256 {
+            let chunk = dat_remote::wire::Frame::Stream(vec![0; 1 << 20]);
+            if tokio::time::timeout(Duration::from_millis(500), tx.send(&chunk)).await.is_err() {
+                full = true;
+                break;
+            }
+        }
+        assert!(full, "the link filled up");
+        let ctx = w.ctx_arc();
+        tokio::time::timeout(Duration::from_secs(20), unpair(&ctx, &laptop.public, "laptop", tx)).await.expect("unpair ends although its ack can't go out");
+        assert_eq!(w.daemon.daemon.ops.status("u2").unwrap(), Some(Status::Cancelled));
+        assert!(files::controllers(&files::dir(w.root.path())).list().unwrap().is_empty());
+    }
+
+    /// `unpair_client`'s hello errors after a failed direct leg say so, as `open_client`'s do.
+    #[tokio::test]
+    async fn an_unpair_hello_error_after_a_failed_direct_leg_is_marked() {
+        let w = PairedWorker::start(true).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        std::fs::remove_file(connector_socket_path(w.root.path())).unwrap();
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+        let eps = Endpoints { direct: Some(dead), ..w.endpoints(false, true) };
+        let e = tokio::time::timeout(Duration::from_secs(20), link::unpair_client(&eps, &worker_key(&w), &laptop)).await.unwrap().unwrap_err();
+        assert!(e.downcast_ref::<link::NoWelcome>().is_some(), "{e:#}");
+        assert!(e.downcast_ref::<link::DirectFailed>().is_some_and(|d| d.0), "{e:#}");
     }
 
     /// A key removed while it shook hands hears 4401 `unknown controller` at its hello, not an

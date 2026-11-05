@@ -684,7 +684,8 @@ pub async fn unpair_client(eps: &Endpoints, key: &[u8; 32], me: &Keypair) -> Res
     let direct_failed = legs.direct_failed;
     let (mut s, _) = legs.result.map_err(|e| e.context(DirectFailed(direct_failed)))?;
     s.cap_json(JSON_CAP);
-    hello_by(&mut s, &Hello { proto: crate::worker::proto::VERSION, ..Default::default() }, deadline).await?;
+    let hello = Hello { proto: crate::worker::proto::VERSION, ..Default::default() };
+    hello_by(&mut s, &hello, deadline).await.map_err(|e| if direct_failed { e.context(DirectFailed(true)) } else { e })?;
     tokio::time::timeout_at(deadline, send_ctl(&mut s, &Ctl::Unpair {})).await.map_err(|_| anyhow!("the worker didn't take the unpair request in time"))??;
     let answer = tokio::time::timeout(UNPAIR_LIMIT, async {
         loop {

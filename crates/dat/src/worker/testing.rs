@@ -559,6 +559,11 @@ impl PairedWorker {
         self.ctx.as_ref().expect("the connector runs")
     }
 
+    /// The running connector's shared state, as its tasks hold it.
+    pub(crate) fn ctx_arc(&self) -> std::sync::Arc<crate::worker::connector::Ctx> {
+        self.ctx.clone().expect("the connector runs")
+    }
+
     pub async fn stop_connector(&mut self) {
         self.ctx = None;
         if let Some(h) = self.connector.take() {
