@@ -586,8 +586,9 @@ async fn main() -> Result<()> {
                         (false, Some(ConnectorCmd::Rekey { keep_ops, yes })) => {
                             println!("{}", worker::connector::cli::rekey(&root, *keep_ops, *yes).await?)
                         }
-                        // --systemd is Task 7.
-                        _ => bail!("not yet"),
+                        (true, None) => println!("{}", worker::connector::cli::systemd(&root, &std::env::current_exe()?)?),
+                        (true, Some(_)) => bail!("--systemd takes no subcommand"),
+                        (false, None) => bail!("give a subcommand (serve, relay, rekey) or --systemd"),
                     }
                     Ok(())
                 }

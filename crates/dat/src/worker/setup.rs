@@ -272,6 +272,13 @@ pub fn systemd_unit(dat: &str, root: &str) -> String {
     format!("[Unit]\nDescription=dat worker daemon for {root}\n\n[Service]\nExecStart={dat} --root {root} worker daemon\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n")
 }
 
+/// dat-worker-connector.service: wants and follows dat-worker.service, never starts the daemon itself.
+pub fn connector_unit(dat: &str, root: &str) -> String {
+    format!("[Unit]\nDescription=dat worker connector for {root}\nWants=dat-worker.service network-online.target\nAfter=dat-worker.service network-online.target\nStartLimitIntervalSec=0\n\n\
+         [Service]\nExecStart={dat} --root {root} worker connector serve\nRestart=on-failure\nRestartSec=5\n\n\
+         [Install]\nWantedBy=default.target\n")
+}
+
 /// Installs `unit` as ~/.config/systemd/user/dat-worker.service unless a different one is there.
 pub fn systemd_script(unit: &str) -> String {
     format!("set -e; command -v systemctl >/dev/null || {{ echo 'no systemctl on the worker' >&2; exit 1; }}; \
@@ -699,6 +706,14 @@ pub async fn build_with(mut cmd: tokio::process::Command, ctx: &Context, secrets
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_connector_unit_is_ordered_after_the_daemon_and_never_starts_it() {
+        let u = connector_unit("/usr/bin/dat", "/home/o/dat-worker");
+        assert!(u.contains("Wants=dat-worker.service") && u.contains("After=dat-worker.service"), "{u}");
+        assert!(u.contains("ExecStart=/usr/bin/dat --root /home/o/dat-worker worker connector serve\n"), "{u}");
+        assert!(u.contains("Restart=on-failure") && u.contains("WantedBy=default.target"));
+    }
 
     #[test]
     fn setup_contexts_are_plain_reproducible_tars() {

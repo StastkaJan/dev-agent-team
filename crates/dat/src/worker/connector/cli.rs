@@ -50,6 +50,61 @@ pub fn restart_connector() -> String {
     }
 }
 
+const DAEMON_UNIT: &str = "dat-worker.service";
+
+/// The units' text, paths checked as `dat remote serve --systemd` checks them; without touching systemd.
+pub fn units(root: &Path, dat: &Path) -> Result<Vec<(&'static str, String)>> {
+    let (dat, root) = (crate::remote_cli::unit_path(dat)?, crate::remote_cli::unit_path(root)?);
+    Ok(vec![
+        (DAEMON_UNIT, crate::worker::setup::systemd_unit(dat, root)),
+        (CONNECTOR_UNIT, crate::worker::setup::connector_unit(dat, root)),
+    ])
+}
+
+/// Writes the units into `dir`: the daemon's only when missing or identical (a differing one is
+/// kept, with a note), the connector's when missing or identical (else an error).
+fn write_units(dir: &Path, units: &[(&'static str, String)]) -> Result<Vec<String>> {
+    std::fs::create_dir_all(dir)?;
+    let mut notes = Vec::new();
+    for (name, text) in units {
+        let file = dir.join(name);
+        let differs = std::fs::read_to_string(&file).is_ok_and(|old| old != *text);
+        if differs && *name == DAEMON_UNIT {
+            notes.push("your dat-worker.service differs; it is kept (R2's `dat worker setup --local` replaces it)".to_string());
+            continue;
+        }
+        if differs {
+            bail!("{} exists and differs; remove it or edit it by hand", file.display());
+        }
+        let tmp = dir.join(format!(".{name}.tmp"));
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, &file)?;
+    }
+    Ok(notes)
+}
+
+/// Writes both user units, enables and starts them, and says whether linger is on.
+pub fn systemd(root: &Path, dat: &Path) -> Result<String> {
+    let units = units(root, dat)?;
+    let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME is not set"))?;
+    let mut out = write_units(&Path::new(&home).join(".config/systemd/user"), &units)?;
+    for args in [&["daemon-reload"][..], &["enable", "--now", DAEMON_UNIT, CONNECTOR_UNIT]] {
+        let st = std::process::Command::new("systemctl").arg("--user").args(args).status().map_err(|e| anyhow!("can't run systemctl: {e}"))?;
+        if !st.success() {
+            bail!("systemctl --user {} failed ({st})", args.join(" "));
+        }
+    }
+    out.push(format!("{DAEMON_UNIT} and {CONNECTOR_UNIT} enabled"));
+    let user = std::env::var("USER").unwrap_or_default();
+    let linger = std::process::Command::new("loginctl").args(["show-user", &user, "--property=Linger", "--value"]).output();
+    if linger.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "yes") {
+        out.push("linger is on".into());
+    } else {
+        out.push("without linger the worker goes offline when you log out: `loginctl enable-linger $USER`".into());
+    }
+    Ok(out.join("\n"))
+}
+
 fn fingerprint_of(d: &store::Device) -> String {
     B64.decode(&d.pubkey).map_or_else(|_| "?".into(), |k| dat_remote::noise::fingerprint(&k))
 }
@@ -466,6 +521,27 @@ pub async fn cancel_principal(root: &Path, principal: &str) -> Result<Option<u64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_units_keeps_a_differing_daemon_unit_and_refuses_a_differing_connector_unit() {
+        let d = tempfile::tempdir().unwrap();
+        let u = units(d.path(), Path::new("/usr/bin/dat")).unwrap();
+        assert!(write_units(d.path(), &u).unwrap().is_empty());
+        assert!(write_units(d.path(), &u).unwrap().is_empty());
+        std::fs::write(d.path().join("dat-worker.service"), "mine").unwrap();
+        assert_eq!(write_units(d.path(), &u).unwrap().len(), 1);
+        assert_eq!(std::fs::read_to_string(d.path().join("dat-worker.service")).unwrap(), "mine");
+        std::fs::write(d.path().join("dat-worker-connector.service"), "mine").unwrap();
+        assert!(write_units(d.path(), &u).is_err());
+    }
+
+    #[test]
+    fn units_refuse_paths_a_unit_cannot_take() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(units(Path::new("/home/o/my worker"), Path::new("/usr/bin/dat")).is_err());
+        let u = units(d.path(), Path::new("/usr/bin/dat")).unwrap();
+        assert_eq!(u.iter().map(|(n, _)| *n).collect::<Vec<_>>(), ["dat-worker.service", "dat-worker-connector.service"]);
+    }
 
     #[test]
     fn relay_init_makes_a_room_and_show_never_prints_the_secret() {
