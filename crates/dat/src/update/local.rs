@@ -397,8 +397,21 @@ impl Run<'_> {
             return Err(self.s.fail("exclusion", &format!("an update to {} is in progress: `dat worker update status`", a.to)));
         }
         self.same_root(state.root.as_deref())?;
-        let followed = self.layout.follow_state(&state);
-        self.s.check("exclusion", followed)?;
+        // A `releases/<current>` removed by hand: its own tarball copies it back in step 3 (step 5's `follow_state`
+        // then points the link at it); any other release would install over a current that isn't there.
+        let lost = state.current.as_deref().and_then(|c| Release::parse(c).ok()).filter(|c| !self.layout.release(c).is_dir());
+        match lost {
+            Some(c) if self.source.release.as_ref().is_some_and(|(v, _)| *v == c) => {}
+            Some(c) => {
+                return Err(self.s.fail("exclusion", &format!("update/state.json names current {c}, but {} is missing: run `setup \
+                    --local` from the {c} release tarball first, or set {} aside", self.layout.release(&c).display(),
+                    self.layout.state_json().display())));
+            }
+            None => {
+                let followed = self.layout.follow_state(&state);
+                self.s.check("exclusion", followed)?;
+            }
+        }
         self.sweep();
         let current = state.current.as_deref().map(Release::parse).transpose();
         let current = self.s.check("exclusion", current)?;
@@ -1037,6 +1050,25 @@ mod tests {
         assert_eq!((s.current.as_deref(), s.previous.as_deref()), (Some("0.2.0"), Some("0.1.0")));
         assert!(fx.layout.release(&v("0.1.0")).is_dir() && fx.docker.id("dat/box:dat-0.1.0").unwrap().is_some(), "previous is kept");
         assert!(!fx.layout.release(&v("0.3.0")).exists() && fx.docker.id("dat/box:dat-0.3.0").unwrap().is_none(), "0.3.0 was never installed");
+    }
+
+    #[tokio::test]
+    async fn a_deleted_current_release_is_reinstalled_from_its_own_tarball() {
+        let mut fx = fixture(Some("0.2.0"));
+        fx.installed(&["0.2.0"], "0.2.0", None);
+        std::fs::remove_dir_all(fx.layout.release(&v("0.2.0"))).unwrap();
+        // Another release can't install over it: the message names the way out.
+        fx.source(Some("0.3.0"));
+        assert!(!fx.run(&opts(), None).await);
+        assert!(fx.text().contains("run `setup --local` from the 0.2.0 release tarball first"), "{}", fx.text());
+        assert!(fx.builds().is_empty() && !fx.layout.release(&v("0.3.0")).exists());
+        // Its own tarball copies it back first; the link (lost too) then follows.
+        std::fs::remove_file(fx.layout.current_link()).unwrap();
+        fx.source(Some("0.2.0"));
+        assert!(fx.run(&opts(), None).await, "{}", fx.text());
+        assert!(fx.layout.dat(&v("0.2.0")).exists());
+        assert_eq!(fx.layout.current(), Some(v("0.2.0")));
+        assert_eq!(fx.state().current.as_deref(), Some("0.2.0"));
     }
 
     #[tokio::test]
