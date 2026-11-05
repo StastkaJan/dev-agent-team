@@ -247,6 +247,12 @@ impl Run<'_> {
         // 3. Build first.
         let staged = Staged { docker: self.docker, tags: Default::default() };
         let built = self.build_first(&held.state, source_ctxs, &staged).await?;
+        if matches!(seen, Running::Drainable) {
+            if let Some(v) = self.up_to_date(&held.state, &built, &staged) {
+                self.s.ok("install", &format!("{v} is installed and up to date; the worker keeps running"));
+                return Ok(true);
+            }
+        }
         // 4. Quiesce.
         let daemon_lock = self.quiesce(seen).await?;
         // 5. Install.
@@ -564,6 +570,22 @@ impl Run<'_> {
             Differing::Replace
         };
         Ok(Built { ctxs, units, mode })
+    }
+
+    /// A re-run with nothing to do: the source is the installed release, nothing was built, every live and retained
+    /// tag is right, the units are as written and running, and step 5 would change no state. Then steps 4-5 are
+    /// skipped (no restart for the laptops). `Some(v)` when so.
+    fn up_to_date(&self, st: &State, built: &Built, staged: &Staged<'_>) -> Option<Release> {
+        let (v, _) = self.source.release.as_ref()?;
+        let installed = st.current.as_deref() == Some(v.as_str().as_str()) && self.layout.current().as_ref() == Some(v)
+            && st.root.as_deref() == Some(self.root.as_path()) && st.repair.is_none() && !st.failed.contains_key(&v.as_str());
+        let right = |tag: &str, digest: &str| self.docker.label(tag).ok().flatten().as_deref() == Some(digest);
+        let images = staged.list().is_empty()
+            && built.ctxs.iter().all(|c| right(&c.image, &c.digest) && right(&format!("{}:{}", c.image, v.image_tag()), &c.digest));
+        let written = |name: &str| std::fs::read_to_string(self.systemd.unit_dir().join(name)).ok();
+        let units = built.units.iter().all(|(name, text)| written(name).as_ref() == Some(text))
+            && [DAEMON_UNIT, CONNECTOR_UNIT].iter().all(|u| self.systemd.is_active(u));
+        (installed && images && units).then(|| v.clone())
     }
 
     /// Step 4: no daemon (asked again, and its daemon.lock taken), or an idle drain, both units stopped and
@@ -1013,6 +1035,30 @@ mod tests {
         assert_eq!(ino(&dat), before, "the same file");
         assert!(!fx.layout.partial(&v("0.2.0"), "local").exists());
         assert!(fx.builds().is_empty(), "{:?}", fx.builds());
+    }
+
+    #[tokio::test]
+    async fn a_no_op_re_run_restarts_nothing() {
+        let fx = fixture(Some("0.2.0"));
+        fx.installed(&["0.2.0"], "0.2.0", None);
+        fx.up().await;
+        assert!(fx.run(&opts(), None).await, "{}", fx.text());
+        // The worker runs the installed release, units and images as this run would leave them.
+        fx.up().await;
+        fx.systemd.calls.lock().unwrap().clear();
+        fx.log.lock().unwrap().clear();
+        assert!(fx.run(&opts(), None).await, "{}", fx.text());
+        assert!(fx.systemctl().is_empty(), "{:?}", fx.systemctl());
+        assert!(fx.text().contains("0.2.0 is installed and up to date"), "{}", fx.text());
+        assert!(fx.builds().is_empty() && fx.daemon.lock().unwrap().is_some());
+        let mut c = Client::hello(&socket_path(&fx.root)).await;
+        c.send(&start("n1")).await;
+        assert!(matches!(c.recv().await, Some(Msg::Started { status, .. }) if !status.contains("updating:")), "no drain");
+        // A unit that differs is no no-op.
+        let edited = fx.unit(CONNECTOR_UNIT).unwrap() + "# edited\n";
+        std::fs::write(fx.systemd.unit_dir.join(CONNECTOR_UNIT), edited).unwrap();
+        assert!(fx.run(&LocalOpts { yes: true, ..opts() }, None).await, "{}", fx.text());
+        assert!(fx.systemctl().iter().any(|c| c.starts_with("systemctl restart")), "{:?}", fx.systemctl());
     }
 
     #[tokio::test]
