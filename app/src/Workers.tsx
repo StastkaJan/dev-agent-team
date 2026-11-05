@@ -23,9 +23,11 @@ interface Unpair { worker: string; outcome: "forgotten" | "kept" | "unknown" | "
 interface CheckReport { name: string; ok: boolean; checks: Check[] }
 type SetupLine = { step: string; state: "run" | "ok" | "warn" | "fail" | "info"; detail: string } | { log: string };
 interface SetupDone { done: true; ok: boolean; error?: string }
+/** A pairing's end; `cancelled` only when this attempt was cancelled, `code_used` when dat had the code. */
+interface PairDone extends SetupDone { cancelled?: boolean; code_used?: boolean }
 // `old_fingerprint`/`new_fingerprint` come only with --replace-key, which the app never passes.
 type PairLine = { fingerprint: string; worker: string };
-interface PairState { name: string; jobs: number; code: string; running: boolean; first: PairLine | null; error: string | null }
+interface PairState { name: string; jobs: number; code: string; running: boolean; first: PairLine | null; error: string | null; attempt: string }
 const CODE_PREFIX = "dat-worker-pair:v1:";
 const codeProblem = (code: string) => code.trim() === "" ? "Paste the code the worker printed."
   : code.trim().startsWith(CODE_PREFIX) ? null : `That is not a worker pairing code: one starts with ${CODE_PREFIX}`;
@@ -70,7 +72,6 @@ export default function Workers({ active }: { active: boolean }) {
   const help = useRef<HTMLDialogElement>(null);
   const pairDialog = useRef<HTMLDialogElement>(null);
   const epsDialog = useRef<HTMLDialogElement>(null);
-  const pairCancelled = useRef(false);
   const polling = useRef(false);
   const pending = useRef(false);
   const dirtyRef = useRef(false);
@@ -154,8 +155,7 @@ export default function Workers({ active }: { active: boolean }) {
     refresh();
   };
   const openPair = () => {
-    pairCancelled.current = false;
-    setPair({ name: "", jobs: 3, code: "", running: false, first: null, error: null });
+    setPair({ name: "", jobs: 3, code: "", running: false, first: null, error: null, attempt: "" });
     pairDialog.current?.showModal();
   };
   const runPair = async () => {
@@ -164,11 +164,12 @@ export default function Workers({ active }: { active: boolean }) {
     const code = pair.code.trim();
     const onEvent = new Channel<PairLine>();
     onEvent.onmessage = (line) => setPair((p) => p && { ...p, first: line });
-    pairCancelled.current = false;
-    setPair({ ...pair, running: true, first: null, error: null });
+    // Names this attempt, so a Cancel stops it even before it started, and no other.
+    const attempt = crypto.randomUUID();
+    setPair({ ...pair, running: true, first: null, error: null, attempt });
     setError(null); setNotice(""); setWarnings([]);
     try {
-      const r = await invoke<SetupDone>("worker_pair", { name, code, jobs, onEvent });
+      const r = await invoke<PairDone>("worker_pair", { name, attempt, code, jobs, onEvent });
       if (r.ok) {
         pairDialog.current?.close();
         setPair(null);
@@ -179,18 +180,17 @@ export default function Workers({ active }: { active: boolean }) {
         refresh();
         return;
       }
-      setPair((p) => p && { ...p, running: false, error: r.error ?? "The pairing failed." });
-    } catch (e) {
-      const error = pairCancelled.current
-        ? `Cancelled. If ${name}'s owner already confirmed, paste the same code again within 5 minutes to finish.`
-        : String(e);
+      const error = !r.cancelled ? r.error ?? "The pairing failed."
+        : r.code_used ? `Cancelled. If ${name}'s owner already confirmed, paste the same code again within 5 minutes to finish.`
+        : "Cancelled before the code was used.";
       setPair((p) => p && { ...p, running: false, error });
+    } catch (e) {
+      setPair((p) => p && { ...p, running: false, error: String(e) });
     }
   };
   const cancelPair = async () => {
     if (!pair?.running) { pairDialog.current?.close(); setPair(null); return; }
-    pairCancelled.current = true;
-    try { await invoke("worker_pair_cancel", { name: pair.name }); }
+    try { await invoke("worker_pair_cancel", { name: pair.name, attempt: pair.attempt }); }
     catch (e) { setPair((p) => p && { ...p, error: String(e) }); }
   };
   const openEndpoints = (name: string) => {

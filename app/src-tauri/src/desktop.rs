@@ -69,15 +69,15 @@ async fn worker_setup(name: String, on_event: tauri::ipc::Channel<Value>) -> Res
 }
 
 /// Streams `dat worker add --pair=- --json` (the code on its stdin) into `on_event`; returns
-/// the final `{"done": true, "ok": …}` line.
+/// the final `{"done": true, "ok": …}` line (`"cancelled": true` once `attempt` was cancelled).
 #[tauri::command]
-async fn worker_pair(name: String, code: String, jobs: u32, on_event: tauri::ipc::Channel<Value>) -> Result<Value, String> {
-    host().worker_pair(name, code, jobs, move |e| { let _ = on_event.send(e); }).await
+async fn worker_pair(name: String, attempt: String, code: String, jobs: u32, on_event: tauri::ipc::Channel<Value>) -> Result<Value, String> {
+    host().worker_pair(name, attempt, code, jobs, move |e| { let _ = on_event.send(e); }).await
 }
 
-/// Kills the running pairing of `name`, if any.
+/// Cancels pairing `attempt` of `name`, started or not yet.
 #[tauri::command]
-fn worker_pair_cancel(name: String) -> Result<(), String> { host().worker_pair_cancel(name) }
+fn worker_pair_cancel(name: String, attempt: String) -> Result<(), String> { host().worker_pair_cancel(name, attempt) }
 
 /// `dat worker add --update-endpoints=<code> -- <name>`.
 #[tauri::command]
