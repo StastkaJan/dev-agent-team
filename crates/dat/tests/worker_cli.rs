@@ -600,3 +600,60 @@ fn release_policy_reads_the_trees_policy_as_the_updater_does() {
     assert_eq!((v["auto"].as_bool(), v["rollback_to_previous"].as_bool()), (Some(false), Some(true)));
     assert!(!run(d.path(), "v0.3.0").status.success(), "a tag is not a version");
 }
+
+#[test]
+fn setup_needs_a_name_or_local() {
+    let out = Command::new(DAT).args(["worker", "setup"]).env_remove("DAT_ROOT").stdin(Stdio::null()).output().unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("required"), "{err}");
+    let out = Command::new(DAT).args(["worker", "setup", "x", "--local"]).env_remove("DAT_ROOT").stdin(Stdio::null()).output().unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("cannot be used with"), "{err}");
+    for extra in [["--allow-downgrade"], ["--yes"]] {
+        let out = Command::new(DAT).args(["worker", "setup", "x"]).args(extra).env_remove("DAT_ROOT").stdin(Stdio::null()).output().unwrap();
+        assert!(!out.status.success(), "{extra:?} needs --local");
+    }
+    let out = Command::new(DAT).args(["worker", "setup", "--local", "--restart"]).env_remove("DAT_ROOT").stdin(Stdio::null()).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot be used with"), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// A stub in `bin` named `name`: appends `name argv` to `called` and exits 1.
+fn failing_stub(bin: &Path, name: &str, called: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = bin.join(name);
+    std::fs::write(&script, format!("#!/bin/sh\necho \"{name} $*\" >> '{}'\nexit 1\n", called.display())).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn setup_local_needs_a_root_and_stops_at_a_failing_docker_without_touching_the_system() {
+    let dirs: Vec<_> = (0..5).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (root, home, user, log, bin) = (dirs[0].path(), dirs[1].path(), dirs[2].path(), dirs[3].path(), dirs[4].path());
+    let called = log.join("called");
+    for name in ["docker", "systemctl", "systemd-run", "loginctl", "journalctl"] {
+        failing_stub(bin, name, &called);
+    }
+    let path = bin.display().to_string();
+    let local = || {
+        let mut c = Command::new(DAT);
+        c.env_clear().env("PATH", &path).env("DAT_WORKER_HOME", home).env("HOME", user).env("USER", "owner").stdin(Stdio::null());
+        c
+    };
+
+    let out = local().args(["worker", "setup", "--local"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("needs --root"), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let out = local().arg("--root").arg(root).args(["worker", "setup", "--local", "--systemd"]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success(), "{text}");
+    let docker = text.lines().find(|l| l.contains("Docker")).unwrap_or_else(|| panic!("no Docker step: {text}"));
+    assert!(docker.starts_with("FIX"), "{text}");
+    assert!(!text.lines().any(|l| l.contains("exclusion")), "stops at step 0: {text}");
+    let calls = std::fs::read_to_string(&called).unwrap_or_default();
+    assert!(calls.lines().all(|l| l.starts_with("docker ")), "{calls}");
+    assert!(!user.join(".config/systemd").exists());
+    assert!(!home.join("releases").exists() && !home.join("update").exists());
+}

@@ -1,5 +1,4 @@
 //! `update/state.json` (spec §9.4 "Attempt states") and the locks beside it.
-#![allow(dead_code)] // used by R2b Tasks 2-7, R2c and R2d
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -228,6 +227,7 @@ pub fn lock(l: &Layout, wait: Duration) -> anyhow::Result<Locked> {
 }
 
 /// No wait: `Ok(None)` when held (R2d's hello path never blocks on it, round-1 ab-M10).
+#[allow(dead_code)] // used by R2c
 pub fn try_lock(l: &Layout) -> anyhow::Result<Option<Locked>> {
     let path = l.state_lock();
     try_flock(open_lock(l, &path)?, &path)
@@ -240,6 +240,7 @@ pub fn try_install_lock(l: &Layout) -> anyhow::Result<Option<Locked>> {
 }
 
 /// True while some process holds install.lock (R2d's hello). Creates nothing: no file means no holder.
+#[allow(dead_code)] // used by R2c
 pub fn installing(l: &Layout) -> bool {
     let Ok(f) = File::open(l.install_lock()) else { return false };
     matches!(f.try_lock(), Err(TryLockError::WouldBlock))

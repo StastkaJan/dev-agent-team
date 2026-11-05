@@ -1,6 +1,5 @@
 //! The Docker and systemd calls an install or update makes, behind traits so no default test runs
 //! the real commands (`update::testing` has the fakes).
-#![allow(dead_code)] // used by R2b Tasks 3-7, R2c and R2d
 
 use std::path::{Path, PathBuf};
 
@@ -25,6 +24,7 @@ pub trait Docker: Send + Sync {
     /// The `dat.setup` label of `tag`: `Ok(None)` when no such tag, `Some("")` when unlabelled.
     fn label(&self, tag: &str) -> Result<Option<String>>;
     /// The image id `tag` points at, if any (tests and rollback checks).
+    #[allow(dead_code)] // used by R2c
     fn id(&self, tag: &str) -> Result<Option<String>>;
     /// The tags of `image` (repository) that start with `prefix` (`dat-`, `staging-`).
     fn tags(&self, image: &str, prefix: &str) -> Result<Vec<String>>;
@@ -117,8 +117,10 @@ pub trait Systemd: Send + Sync {
     fn systemctl(&self, args: &[&str]) -> Result<()>;
     fn is_active(&self, unit: &str) -> bool;
     /// `systemd-run --user --unit <unit> --collect --quiet [--setenv=K=V…] <argv…>`.
+    #[allow(dead_code)] // used by R2c
     fn run_transient(&self, unit: &str, env: &[(String, String)], argv: &[String]) -> Result<()>;
     /// The last `n` lines of `journalctl --user -u <unit>`, "" when unreadable.
+    #[allow(dead_code)] // used by R2c
     fn journal_tail(&self, unit: &str, n: usize) -> String;
     /// `loginctl show-user $USER --property=Linger`: `None` when it can't tell.
     fn linger(&self) -> Option<bool>;
@@ -131,6 +133,7 @@ pub struct RealSystemd {
 }
 
 /// The whole `systemd-run` argv (program first) for a transient unit.
+#[allow(dead_code)] // used by R2c
 pub(crate) fn transient_argv(unit: &str, env: &[(String, String)], argv: &[String]) -> Vec<String> {
     let mut a: Vec<String> = ["systemd-run", "--user", "--unit", unit, "--collect", "--quiet"].map(String::from).to_vec();
     a.extend(env.iter().map(|(k, v)| format!("--setenv={k}={v}")));

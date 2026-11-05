@@ -1,5 +1,4 @@
 //! The asset home (spec §9.3): `releases/<v>/`, the `current` symlink, `update/`.
-#![allow(dead_code)] // used by R2b Tasks 2-7, R2c and R2d
 
 use std::path::{Path, PathBuf};
 
@@ -24,7 +23,12 @@ impl Layout {
     /// Decision 1: `$DAT_WORKER_HOME`, else `$XDG_DATA_HOME/dat-worker`, else `$HOME/.local/share/dat-worker`
     /// (an empty variable counts as unset). Only `main` (and `for_process`) call it.
     pub fn from_env() -> anyhow::Result<Layout> {
-        let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+        Layout::from_vars(&|k| std::env::var(k).ok())
+    }
+
+    /// `from_env` over the variables `env` gives.
+    pub fn from_vars(env: &dyn Fn(&str) -> Option<String>) -> anyhow::Result<Layout> {
+        let var = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
         let home = var("DAT_WORKER_HOME")
             .or_else(|| var("XDG_DATA_HOME").map(|d| d.join("dat-worker")))
             .or_else(|| var("HOME").map(|h| h.join(".local/share/dat-worker")));
@@ -69,6 +73,7 @@ impl Layout {
         self.release(v).join(TREE)
     }
 
+    #[allow(dead_code)] // used by R2c
     pub fn dat(&self, v: &Release) -> PathBuf {
         DAT_IN_TREE.iter().fold(self.asset_root(v), |p, c| p.join(c))
     }
@@ -100,6 +105,7 @@ impl Layout {
         self.update_dir().join("install.lock")
     }
 
+    #[allow(dead_code)] // used by R2c
     pub fn healthy(&self, attempt: &str) -> PathBuf {
         self.update_dir().join(format!("healthy-{attempt}"))
     }

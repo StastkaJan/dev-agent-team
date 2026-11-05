@@ -1,6 +1,7 @@
-//! The hidden `dat worker release-info` and `release-verify` commands (decisions 4, 8, 13).
+//! The hidden `dat worker release-info` and `release-verify` commands (decisions 4, 8, 13), and
+//! the real environment of `dat worker setup --local` (R2b).
 
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -9,8 +10,15 @@ use anyhow::{bail, Context};
 use minisign_verify::PublicKey;
 use serde_json::json;
 
+use crate::executor::BoxFut;
+use crate::update::install::{check_source, own_release_info};
+use crate::update::layout::Layout;
+use crate::update::local::{check_daemon, setup_local, signal_daemon, LocalEnv, LocalOpts, Source};
 use crate::update::manifest::{self, MANIFEST_MAX, SIGNATURE_MAX};
+use crate::update::sys::{RealDocker, RealSystemd};
 use crate::update::{fetch, keys, version};
+use crate::worker::connector::DaemonSeen;
+use crate::worker::status::{self, Check};
 
 /// `{"release": "0.1.0-alpha.7" | null, "release_raw": "<DAT_RELEASE>" | null, "proto": 3, "arch": "x86_64", "keys": ["RW…"], "test_key": false}`
 /// `release` is `version::this()`: null when `DAT_RELEASE` is unset **or doesn't parse**.
@@ -44,6 +52,77 @@ pub fn release_policy(root: &Path, version: &str) -> anyhow::Result<serde_json::
         "rollback_to_previous": policy.rollback_to_previous(&release),
         "min_updater": policy.min_updater,
     }))
+}
+
+/// The layout `setup --local` works on: `Layout::of_exe(exe)` when the running binary already
+/// sits in a managed layout (a re-run, or a retained older release), else `Layout::from_env` with
+/// the given variables (a newly unpacked tarball). Pure: tests pass the exe path and the env.
+pub fn local_layout(exe: &Path, env: &dyn Fn(&str) -> Option<String>) -> anyhow::Result<Layout> {
+    match Layout::of_exe(exe) {
+        Some(l) => Ok(l),
+        None => Layout::from_vars(env),
+    }
+}
+
+/// Step 0's machine checks, as the daemon's status reports them (`docker` from PATH).
+fn preflight(root: &Path) -> BoxFut<'_, Vec<Check>> {
+    Box::pin(async move {
+        let f = status::gather(Some("docker"), root).await;
+        Ok(status::checks(&f, &root.join("data/worktrees")))
+    })
+}
+
+/// Decision 18: the restarted daemon's hello.
+fn daemon_answer(root: &Path) -> BoxFut<'_, DaemonSeen> {
+    Box::pin(async move { Ok(crate::worker::connector::probe_daemon(root).await) })
+}
+
+/// Decision 11's y/N on the terminal (the question on stderr, so `--json` stays clean).
+fn prompt(q: &str) -> bool {
+    use std::io::Write;
+    tokio::task::block_in_place(|| {
+        eprint!("{q} ");
+        let _ = std::io::stderr().flush();
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).is_ok() && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+    })
+}
+
+/// Builds the real `LocalEnv` (`local_layout(current_exe, std::env::var)`, the `Source` of current_exe, the real
+/// preflight, RealDocker, RealSystemd, a tty prompt) and prints steps as `dat worker setup` does (`--json` lines,
+/// ending with `{"done": true, "ok": …}`, or text). Unlike `dat worker setup --json`, a failure exits non-zero.
+pub async fn setup_local_cli(root: &Path, json: bool, o: LocalOpts) -> anyhow::Result<bool> {
+    let exe = std::env::current_exe().context("finding this binary")?;
+    let exe = std::fs::canonicalize(&exe).with_context(|| format!("resolving {}", exe.display()))?;
+    let layout = local_layout(&exe, &|k| std::env::var(k).ok())?;
+    // Decision 5: the tree this binary sits in (`<tree>/target/release/dat`).
+    let asset_root = exe.ancestors().nth(3).context("this binary sits in no asset tree")?.to_path_buf();
+    let release = match own_release_info(&asset_root) {
+        Ok(r) => r,
+        // A packaged binary carries a release but no tree: say that, not which file is missing.
+        Err(e) => {
+            check_source(&asset_root)?;
+            return Err(e);
+        }
+    };
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).context("HOME is not set: the user units live under it")?;
+    let docker = RealDocker { docker: "docker".into() };
+    let systemd = RealSystemd { home: home.into() };
+    let mut ask = prompt;
+    let ask = std::io::stdin().is_terminal().then_some(&mut ask as &mut (dyn FnMut(&str) -> bool + Send));
+    let mut emit = |v: serde_json::Value| crate::worker::setup::print_step(json, &v);
+    let env = LocalEnv {
+        root, layout: &layout, source: Source { asset_root, release }, preflight: &preflight, daemon_answer: &daemon_answer,
+        docker: &docker, systemd: &systemd, daemon_check: &check_daemon, signal: &signal_daemon, ask, emit: &mut emit,
+    };
+    let ran = setup_local(env, &o).await;
+    if json {
+        match &ran {
+            Ok(ok) => println!("{}", json!({"done": true, "ok": ok})),
+            Err(e) => println!("{}", json!({"done": true, "ok": false, "error": format!("{e:#}")})),
+        }
+    }
+    ran
 }
 
 /// At most `max` bytes of `path`; more is an error, not a truncation.
@@ -177,5 +256,97 @@ mod tests {
         std::fs::write(&t, &no_dat).unwrap();
         let e = verify_with(&d.path().join("m.json"), &d.path().join("m.sig"), "0.1.0", std::slice::from_ref(&k.public), Some(&t)).unwrap_err();
         assert!(format!("{e:#}").contains("signed hash"), "{e:#}");
+    }
+
+    #[test]
+    fn a_managed_binary_finds_its_own_home_without_env() {
+        let d = tempfile::tempdir().unwrap();
+        // A custom home, not ~/.local/share.
+        let h = std::fs::canonicalize(d.path()).unwrap().join("custom/worker-home");
+        let l = Layout { home: h.clone() };
+        for r in ["0.2.0", "0.3.0"] {
+            crate::update::testing::tree(&l.asset_root(&version::Release::parse(r).unwrap()));
+        }
+        crate::update::state::write(&l, &crate::update::state::State {
+            current: Some("0.3.0".into()), previous: Some("0.2.0".into()), ..Default::default() }).unwrap();
+        let old = h.join("releases/0.2.0/dev-agent-team/target/release/dat");
+        // Every home-selection variable cleared: the binary alone names its home.
+        assert_eq!(local_layout(&old, &|_| None).unwrap(), Layout { home: h.clone() });
+        // Whatever the environment says.
+        assert_eq!(local_layout(&old, &|_| Some("/elsewhere".into())).unwrap(), Layout { home: h });
+
+        // A binary outside any layout (a newly unpacked tarball): the environment's home.
+        let unpacked = d.path().join("Downloads/dev-agent-team/target/release/dat");
+        std::fs::create_dir_all(unpacked.parent().unwrap()).unwrap();
+        std::fs::write(&unpacked, "#!dat").unwrap();
+        let env = |k: &str| match k {
+            "DAT_WORKER_HOME" => Some("/x/home".to_string()),
+            "HOME" => Some("/home/owner".to_string()),
+            _ => None,
+        };
+        assert_eq!(local_layout(&unpacked, &env).unwrap(), Layout { home: "/x/home".into() });
+        let env = |k: &str| (k == "HOME").then(|| "/home/owner".to_string());
+        assert_eq!(local_layout(&unpacked, &env).unwrap(), Layout { home: "/home/owner/.local/share/dat-worker".into() });
+        assert!(local_layout(&unpacked, &|_| None).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_retained_older_binary_needs_allow_downgrade_even_with_yes() {
+        use crate::update::install::{copy_release, release_info_for};
+        use crate::update::state::{self, State};
+        use crate::update::testing::{tree, FakeDocker, FakeSystemd};
+
+        let d = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(d.path()).unwrap();
+        let (root, unpacked) = (base.join("root"), base.join("unpacked/dev-agent-team"));
+        std::fs::create_dir_all(&root).unwrap();
+        tree(&unpacked);
+        let l = Layout { home: base.join("custom-home") };
+        let v = |s: &str| version::Release::parse(s).unwrap();
+        for r in ["0.2.0", "0.3.0"] {
+            copy_release(&l, &v(r), &unpacked, &release_info_for(&v(r), &unpacked).unwrap()).unwrap();
+        }
+        l.swap_current(&v("0.3.0")).unwrap();
+        state::write(&l, &State { root: Some(root.clone()), current: Some("0.3.0".into()), previous: Some("0.2.0".into()),
+            ..Default::default() }).unwrap();
+        // The retained 0.2.0 binary, run by hand: it finds this home by itself.
+        let exe = l.dat(&v("0.2.0"));
+        assert_eq!(local_layout(&exe, &|_| None).unwrap(), l);
+        let asset_root = l.asset_root(&v("0.2.0"));
+        let source = Source { asset_root: asset_root.clone(), release: Some((v("0.2.0"), release_info_for(&v("0.2.0"), &asset_root).unwrap())) };
+
+        let docker = FakeDocker::new();
+        let systemd = FakeSystemd::new(base.join("units"));
+        fn pass(_: &Path) -> BoxFut<'_, Vec<Check>> {
+            Box::pin(async { Ok(vec![Check::ok("Docker", "27.3.1")]) })
+        }
+        fn answer(_: &Path) -> BoxFut<'_, DaemonSeen> {
+            Box::pin(async { Ok(DaemonSeen::Absent) })
+        }
+        fn never(_: u32, _: &Path) -> anyhow::Result<()> {
+            panic!("nothing is stopped")
+        }
+        let lines = std::sync::Mutex::new(vec![]);
+        let mut emit = |line: serde_json::Value| lines.lock().unwrap().push(line);
+        let asked = std::sync::Mutex::new(Vec::<String>::new());
+        let mut ask = |q: &str| {
+            asked.lock().unwrap().push(q.to_string());
+            true
+        };
+        let env = LocalEnv {
+            root: &root, layout: &l, source, preflight: &pass, daemon_answer: &answer, docker: &docker, systemd: &systemd,
+            daemon_check: &never, signal: &never, ask: Some(&mut ask), emit: &mut emit,
+        };
+        let o = LocalOpts { images: crate::worker::setup::ImageMode::Build, allow_downgrade: false, yes: true,
+            restart_wait: std::time::Duration::from_millis(50) };
+        assert!(!setup_local(env, &o).await.unwrap());
+        let text: Vec<String> = lines.lock().unwrap().iter().map(|l| l["detail"].as_str().unwrap_or_default().to_string()).collect();
+        assert!(text.iter().any(|t| t == "0.2.0 is older than the installed 0.3.0: add --allow-downgrade"), "{text:?}");
+        assert!(asked.lock().unwrap().is_empty(), "--yes never stands in for --allow-downgrade");
+        assert!(docker.calls.lock().unwrap().iter().all(|c| !c.starts_with("build ")));
+        assert!(systemd.calls.lock().unwrap().is_empty());
+        let s = state::read(&l).unwrap();
+        assert_eq!((s.current.as_deref(), s.previous.as_deref()), (Some("0.3.0"), Some("0.2.0")));
+        assert_eq!(l.current(), Some(v("0.3.0")));
     }
 }

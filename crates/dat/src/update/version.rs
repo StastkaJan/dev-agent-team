@@ -35,7 +35,6 @@ impl Release {
     }
 
     /// The Docker tag suffix R2b retains images under: `dat-<version>`.
-    #[allow(dead_code)] // used by R2b
     pub fn image_tag(&self) -> String {
         format!("dat-{}", self.as_str())
     }

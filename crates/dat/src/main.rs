@@ -347,16 +347,28 @@ enum WorkerCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Prepare a worker over ssh: dat, images, daemon. Idempotent; never runs sudo.
+    /// Prepare a worker over ssh: dat, images, daemon. Idempotent; never runs sudo. With
+    /// --local, on the worker itself: install the release this binary was unpacked from.
     Setup {
-        name: String,
+        /// The worker to set up over ssh (on the laptop). Not with --local.
+        #[arg(required_unless_present = "local", conflicts_with = "local")]
+        name: Option<String>,
+        /// On the worker itself: install this unpacked release (or checkout) for --root, build its images, write and start both units.
+        #[arg(long)]
+        local: bool,
+        /// With --local: allow installing an older release than the installed one.
+        #[arg(long, requires = "local")]
+        allow_downgrade: bool,
+        /// With --local: answer yes to replacing differing units and to a downgrade warning.
+        #[arg(long, requires = "local")]
+        yes: bool,
         /// JSON lines: steps, build output, then {"done": true, "ok": …}.
         #[arg(long)]
         json: bool,
         /// Restart the worker's daemon, even with ops running there and dat already current.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "local")]
         restart: bool,
-        /// Also install a systemd user unit for the daemon.
+        /// Also install a systemd user unit for the daemon (always so with --local).
         #[arg(long)]
         systemd: bool,
         /// `build` builds dat's images that are missing or out of date on the worker; `check`
@@ -542,7 +554,8 @@ enum McpCmd {
 impl WorkerCmd {
     /// Runs on the worker, with the worker's root: no bundle, no profile, no DB.
     fn on_worker(&self) -> bool {
-        matches!(self, WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::GitPipe { .. } | WorkerCmd::SetupImage { .. } | WorkerCmd::SetupLabels | WorkerCmd::Connector { .. } | WorkerCmd::Pair { .. } | WorkerCmd::Controllers { .. })
+        matches!(self, WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::GitPipe { .. } | WorkerCmd::SetupImage { .. } | WorkerCmd::SetupLabels | WorkerCmd::Connector { .. } | WorkerCmd::Pair { .. } | WorkerCmd::Controllers { .. }
+            | WorkerCmd::Setup { local: true, .. })
     }
 }
 
@@ -647,6 +660,15 @@ async fn main() -> Result<()> {
                     println!("{}", worker::connector::cli::controllers_rm(&root, name, *keep_ops).await?);
                     Ok(())
                 }
+                WorkerCmd::Setup { local: true, json, allow_downgrade, yes, images, .. } => {
+                    // Decision 9: --systemd is implied; both units are always written and started.
+                    let o = update::local::LocalOpts { images: *images, allow_downgrade: *allow_downgrade, yes: *yes,
+                        restart_wait: std::time::Duration::from_secs(30) };
+                    if !update::cli::setup_local_cli(&root, *json, o).await? {
+                        std::process::exit(1);
+                    }
+                    Ok(())
+                }
                 _ => unreachable!("dispatched above"),
             };
         }
@@ -713,7 +735,9 @@ async fn main() -> Result<()> {
                 }
             }
             WorkerCmd::Status { names, json } => worker::cli::status(&root, &names, json).await?,
-            WorkerCmd::Setup { name, json, restart, systemd, images } => {
+            WorkerCmd::Setup { name, json, restart, systemd, images, .. } => {
+                // Clap requires a name without --local, and --local runs on the worker (above).
+                let name = name.context("a worker name")?;
                 if !worker::setup::run_cli(&root, &name, json, worker::setup::Opts { restart, systemd, images }).await? {
                     std::process::exit(1);
                 }

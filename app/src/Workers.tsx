@@ -314,14 +314,12 @@ export default function Workers({ active }: { active: boolean }) {
       <pre>command: [ssh, you@&lt;pc-ip&gt;, /home/you/.local/bin/dat, --root, /home/you/dat-worker, worker, rpc]</pre>
       <h4>Pair a PC that you can’t reach over SSH</h4>
       <ol>
-        <li>On the PC, build dat’s images once, from a checkout of this bundle there: add a temporary entry to its <code>config/local/&lt;profile&gt;/profile.yaml</code>, run <code>dat worker setup desk-pc-setup</code> there, then <code>dat worker rm desk-pc-setup</code>:
-          <pre>{"workers:\n  desk-pc-setup:\n    root: /home/owner/dat-worker\n    command: [dat, worker, rpc, --root, /home/owner/dat-worker]"}</pre>
-        </li>
-        <li>Still on the PC, naming its worker root: <code>dat --root /home/owner/dat-worker worker connector relay init &lt;relay url&gt;</code>, then <code>dat --root /home/owner/dat-worker worker connector --systemd</code> and <code>loginctl enable-linger</code>, so the connector keeps running after you log out.</li>
+        <li>On the PC, run <code>loginctl enable-linger</code>, so the worker keeps running after you log out. Then unpack this laptop’s release tarball and run <code>&lt;unpacked&gt;/dev-agent-team/target/release/dat --root /home/owner/dat-worker worker setup --local --systemd</code>. It installs dat, builds its images and starts the worker and its connector.</li>
+        <li>Still on the PC, naming its worker root: <code>dat --root /home/owner/dat-worker worker connector relay init &lt;relay url&gt;</code>.</li>
         <li>Then: <code>dat --root /home/owner/dat-worker worker pair</code>. It prints a code.</li>
         <li>Here: <strong>Pair a worker…</strong>, paste the code, then read the fingerprint it shows to the PC’s owner, who confirms it there.</li>
       </ol>
-      <p>A one-step <code>dat worker setup --local</code> on the PC is coming with self-update. More in docs/features/workers.md (Paired workers).</p>
+      <p>More in docs/features/workers.md (Paired workers).</p>
       <h4>Drain</h4>
       <p>A drained worker takes no new runs; the runs already there finish. Undrain takes new runs again.</p>
       <p className="muted small">More in docs/MANUAL.md, chapter 8 (LAN workers).</p>

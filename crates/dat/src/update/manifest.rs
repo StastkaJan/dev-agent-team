@@ -81,7 +81,6 @@ impl Policy {
 }
 
 /// What R2b keeps in each installed `releases/<v>/release.json`.
-#[allow(dead_code)] // used by R2b
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReleaseInfo {
     pub version: String,

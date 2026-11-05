@@ -601,35 +601,35 @@ The run detail shows each run's machine: this laptop, or a worker.
 A PC with no SSH access and no open ports can be paired instead: its connector keeps a room on a
 `dat-relay` ([relay](relay.md)) and, optionally, listens on a LAN address. The flow and the
 supported envelope (link floor, sizes, limits) are in [features/workers.md](features/workers.md).
-Build the PC's images once on the PC itself, with no SSH from the laptop, from a checkout of
-the same bundle there (here `~/dev-agent-team`, profile `<profile>`, worker root
-`/home/owner/dat-worker`):
+Install dat on the PC itself, with no SSH from the laptop, from the release tarball of the
+laptop's release (`dev-agent-team-v<version>-linux-x86_64.tar.gz`; here worker root
+`/home/owner/dat-worker`): unpack it anywhere, then run
 
-1. Add a temporary loopback entry to that checkout's `config/local/<profile>/profile.yaml`:
+```sh
+<unpacked>/dev-agent-team/target/release/dat --root /home/owner/dat-worker worker setup --local --systemd
+```
 
-   ```yaml
-   workers:
-     desk-pc-setup:
-       root: /home/owner/dat-worker
-       command: [dat, worker, rpc, --root, /home/owner/dat-worker]
-   ```
-
-2. `dat worker setup desk-pc-setup` from that checkout builds the images and starts the daemon.
-3. `dat worker rm desk-pc-setup` removes the temporary entry.
-
-`dat worker setup --local` replaces these steps once it arrives with self-update (R2); hosted
-relays and tokens arrive with R3.
+It checks Docker, Sysbox, git and the mount, installs the release into
+`~/.local/share/dat-worker`, builds the images, writes and starts both units (`dat-worker` and
+`dat-worker-connector`) and says whether linger is on. Re-running it from a newer tarball is
+safe and waits for no job: it refuses while jobs run, so run it again when they end. A worker set
+up before with an older dat (a v2 install, or an old checkout) runs a daemon without
+self-update: `setup --local` refuses while that daemon runs and prints the conversion procedure
+(drain the worker on each laptop, stop its daemon once no job runs there, run `setup --local`
+again). The `dat` of the commands below is the installed one,
+`~/.local/share/dat-worker/current/dev-agent-team/target/release/dat` (or put that directory on
+`PATH`). Hosted relays and tokens arrive with R3.
 
 On the worker (the owning user, after `loginctl enable-linger $USER`). These commands act on the
 worker's own root, so each names it: `dat --root /home/owner/dat-worker worker …` (below,
-`dat --root <worker root> worker …`). Don't set `DAT_ROOT` for the whole shell: the image build
-above runs from the bundle checkout.
+`dat --root <worker root> worker …`).
 
 | Command | What it does |
 |---|---|
 | `dat --root <worker root> worker connector relay init <url> [--force]` | makes the room secret; prints the room and the `--allow-room` line for a self-hosted relay. `--force` makes a new room, so every laptop then needs `--update-endpoints` |
 | `dat --root <worker root> worker connector relay show` | the relay URL, the room and the last relay event (never the secret) |
-| `dat --root <worker root> worker connector --systemd` | installs and starts `dat-worker-connector.service` (and `dat-worker.service` if missing); reports linger |
+| `dat --root <worker root> worker setup --local [--systemd] [--images build\|check] [--allow-downgrade] [--yes] [--json]` | run from an unpacked release tarball: installs that release, builds its images, writes and starts both units; reports linger. `--images check` only reports the images; `--allow-downgrade` installs an older release than the installed one; `--yes` answers its prompts (without a terminal they are refused) |
+| `dat --root <worker root> worker connector --systemd` | installs and starts `dat-worker-connector.service` (and `dat-worker.service` if missing); reports linger. On a worker running a release that `setup --local` installed it changes nothing: that command manages the units |
 | `dat --root <worker root> worker connector serve` | runs the connector (what the unit runs) |
 | `dat --root <worker root> worker connector rekey [--keep-ops] [--yes]` | a new worker key; removes every controller and cancels their ops (`--keep-ops` leaves them to end) |
 | `dat --root <worker root> worker pair [--replace] [--endpoints] [--direct <ip:port>] [--json]` | a 5-minute code, then waits for the owner's `y`. `--replace` pairs another laptop and revokes the current one; `--endpoints` prints a code with no secret, for `--update-endpoints`; `--direct` sets the direct address in the code (default: the first non-wildcard `connector.listen` entry) |

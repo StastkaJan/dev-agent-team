@@ -1,7 +1,6 @@
 //! Staged image builds from the asset root (spec §9.3 "Where image contexts come from", §9.4
 //! step 2): every build goes to a `:staging-…` tag, recorded first, and no live or retained tag
 //! moves until `promote`.
-#![allow(dead_code)] // used by R2b Tasks 5-7 and R2c
 
 use std::path::Path;
 
@@ -72,6 +71,7 @@ pub fn promote(d: &dyn Docker, staged: &[String], v: Option<&Release>) -> Result
 }
 
 /// Every live tag pointed at `<image>:dat-<v>` (a rollback or a re-run apply). Idempotent.
+#[allow(dead_code)] // used by R2c
 pub fn live_from(d: &dyn Docker, v: &Release) -> Result<()> {
     for image in SETUP_IMAGES {
         let kept = format!("{image}:{}", v.image_tag());

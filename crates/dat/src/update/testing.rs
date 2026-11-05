@@ -156,7 +156,6 @@ pub struct FakeDocker {
     pub fail_build: Mutex<HashMap<String, VecDeque<String>>>,
 }
 
-#[allow(dead_code)] // used by Task 3
 impl FakeDocker {
     pub fn new() -> FakeDocker {
         FakeDocker { tags: Mutex::new(BTreeMap::new()), calls: Mutex::new(Vec::new()), fail_build: Mutex::new(HashMap::new()) }
@@ -230,10 +229,12 @@ pub struct FakeSystemd {
     pub active: Mutex<BTreeSet<String>>,
     pub linger: Option<bool>,
     pub unit_dir: PathBuf,
+    #[allow(dead_code)] // used by R2c
     pub journal: String,
     pub on_restart: Mutex<Option<RestartHook>>,
     /// Runs on `systemctl stop` for each unit (tests end an in-process daemon there).
     pub on_stop: Mutex<Option<RestartHook>>,
+    #[allow(dead_code)] // used by R2c
     pub fail_run: AtomicBool,
 }
 
@@ -303,4 +304,29 @@ impl Systemd for FakeSystemd {
     fn unit_dir(&self) -> PathBuf {
         self.unit_dir.clone()
     }
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let dst = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &dst);
+        } else {
+            std::fs::copy(e.path(), &dst).unwrap();
+        }
+    }
+}
+
+/// A release tree as a tarball unpacks: this repository's images/, dat, dat-proxy, release/policy.json.
+pub fn tree(at: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../images"), &at.join("images"));
+    std::fs::create_dir_all(at.join("target/release")).unwrap();
+    std::fs::create_dir_all(at.join("release")).unwrap();
+    std::fs::write(at.join("target/release/dat"), "#!dat").unwrap();
+    std::fs::set_permissions(at.join("target/release/dat"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(at.join("target/release/dat-proxy"), "proxy").unwrap();
+    std::fs::write(at.join("release/policy.json"), r#"{"min_updater": "0.1.0"}"#).unwrap();
 }

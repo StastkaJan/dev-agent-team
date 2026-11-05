@@ -1,5 +1,4 @@
 //! Installing a release into the layout and writing its units (spec §9.3 "Units", step 5).
-#![allow(dead_code)] // used by R2b Tasks 6-7 and R2c
 
 use std::path::{Component, Path};
 

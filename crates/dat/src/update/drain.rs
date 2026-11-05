@@ -16,14 +16,12 @@ use crate::worker::daemon::{connector_socket_path, lock_root};
 use crate::worker::proto::{self, Line, Msg, LINE_MAX};
 
 /// One admin session's drain (R1a's wire). Dropping it ends the session, which lifts the drain.
-#[allow(dead_code)] // used by Task 6
 pub struct Drain {
     rx: mpsc::Receiver<DrainEvent>,
     reader: JoinHandle<()>,
     _w: OwnedWriteHalf,
 }
 
-#[allow(dead_code)] // used by Task 6
 #[derive(Debug, Clone, PartialEq)]
 pub enum DrainEvent {
     Running(u64),
@@ -37,7 +35,6 @@ impl Drop for Drain {
     }
 }
 
-#[allow(dead_code)] // used by Task 6
 impl Drain {
     /// Opens connector.sock, sends `{"admin":{"drain":{"to","if_idle"}}}`, reads the `{"ok":…}`
     /// reply (an `{"error":…}` is an error). `None` when no daemon serves connector.sock.
@@ -98,7 +95,6 @@ impl Drain {
 }
 
 /// What runs for this root (decision 12).
-#[allow(dead_code)] // used by Task 6
 pub enum Seen {
     /// No daemon: its daemon.lock, held.
     None(std::fs::File),
@@ -117,7 +113,6 @@ fn conversion_text(worker: &str) -> String {
     )
 }
 
-#[allow(dead_code)] // used by Task 6
 pub async fn which_daemon(root: &Path, worker: &str) -> anyhow::Result<Seen> {
     if let Some(lock) = lock_root(root)? {
         return Ok(Seen::None(lock));
@@ -137,13 +132,11 @@ pub async fn which_daemon(root: &Path, worker: &str) -> anyhow::Result<Seen> {
 }
 
 /// Step 4 with a v3 daemon: an `if_idle` drain, granted or not at its first push (decision 13).
-#[allow(dead_code)] // used by Task 6
 pub enum Quiet {
     Granted(Drain),
     Busy(u64),
 }
 
-#[allow(dead_code)] // used by Task 6
 pub async fn drain_if_idle(root: &Path, to: &str) -> anyhow::Result<Quiet> {
     // Retrying: a re-run right after a refusal may find the last session's drain not yet lifted.
     let Some(mut drain) = Drain::open_retrying(root, to, true).await? else { bail!("the daemon stopped meanwhile; run this again") };
@@ -162,7 +155,6 @@ pub async fn drain_if_idle(root: &Path, to: &str) -> anyhow::Result<Quiet> {
 }
 
 /// Waits up to `wait` for daemon.lock (after the units stopped).
-#[allow(dead_code)] // used by Task 6
 pub fn take_daemon_lock(root: &Path, wait: Duration) -> anyhow::Result<std::fs::File> {
     let until = Instant::now() + wait;
     loop {

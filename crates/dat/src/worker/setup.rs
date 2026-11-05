@@ -603,23 +603,26 @@ fn dat_of(w: &Worker) -> String {
     w.worker_dat().unwrap_or_else(|| "dat".into())
 }
 
+/// Prints one `{"step","state","detail"}` or `{"log"}` line: as is with `json`, else as text.
+pub fn print_step(json: bool, v: &Value) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    if json {
+        let _ = writeln!(out, "{v}");
+    } else if let Some(l) = v["log"].as_str() {
+        let _ = writeln!(out, "      {}", super::cli::clean(l));
+    } else {
+        let tag = match v["state"].as_str() { Some("ok") => "ok  ", Some("fail") => "FIX ", Some("warn") => "warn", Some("run") => "... ", _ => "    " };
+        let _ = writeln!(out, "{tag} {:<22} {}", super::cli::clean(v["step"].as_str().unwrap_or_default()),
+            super::cli::clean(v["detail"].as_str().unwrap_or_default()));
+    }
+    let _ = out.flush();
+}
+
 /// `dat worker setup` on the terminal, or as JSON lines ending with `{"done": true, "ok": …}`
 /// (with `"error"` when setup couldn't start). With `json` the exit code is 0 either way.
 pub async fn run_cli(root: &Path, name: &str, json: bool, opts: Opts) -> Result<bool> {
-    let mut print = |v: Value| {
-        use std::io::Write;
-        let mut out = std::io::stdout().lock();
-        if json {
-            let _ = writeln!(out, "{v}");
-        } else if let Some(l) = v["log"].as_str() {
-            let _ = writeln!(out, "      {}", super::cli::clean(l));
-        } else {
-            let tag = match v["state"].as_str() { Some("ok") => "ok  ", Some("fail") => "FIX ", Some("warn") => "warn", Some("run") => "... ", _ => "    " };
-            let _ = writeln!(out, "{tag} {:<22} {}", super::cli::clean(v["step"].as_str().unwrap_or_default()),
-                super::cli::clean(v["detail"].as_str().unwrap_or_default()));
-        }
-        let _ = out.flush();
-    };
+    let mut print = |v: Value| print_step(json, &v);
     let ran = match profile::load(root, &profile::active_name(root)) {
         Ok(p) => run(root, &p, name, &opts, &mut print).await,
         Err(e) => Err(e),

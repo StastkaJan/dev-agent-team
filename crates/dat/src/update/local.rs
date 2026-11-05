@@ -1,6 +1,5 @@
 //! `dat worker setup --local` (spec §9.3): installs the release (or checkout) this binary runs from for one
 //! state root, in five steps (exclusion, which daemon, build first, quiesce, install), every one reported.
-#![allow(dead_code)] // `main` builds a `LocalEnv` in Task 7
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -691,7 +690,7 @@ mod tests {
     use crate::update::stage::contexts;
     use crate::update::state::{self, Attempt, By, Mode, Repair, State, Step};
     use crate::update::sys::{CONNECTOR_UNIT, DAEMON_UNIT, UPDATE_UNIT};
-    use crate::update::testing::{FakeDocker, FakeSystemd};
+    use crate::update::testing::{tree, FakeDocker, FakeSystemd};
     use crate::worker::daemon::{lock_root, socket_path, spawn, Handle};
     use crate::worker::proto::{self, Msg};
     use crate::worker::status::SETUP_IMAGES;
@@ -702,31 +701,6 @@ mod tests {
 
     fn v(s: &str) -> Release {
         Release::parse(s).unwrap()
-    }
-
-    fn copy_dir(from: &Path, to: &Path) {
-        std::fs::create_dir_all(to).unwrap();
-        for e in std::fs::read_dir(from).unwrap() {
-            let e = e.unwrap();
-            let dst = to.join(e.file_name());
-            if e.file_type().unwrap().is_dir() {
-                copy_dir(&e.path(), &dst);
-            } else {
-                std::fs::copy(e.path(), &dst).unwrap();
-            }
-        }
-    }
-
-    /// A release tree as a tarball unpacks: this repository's images/, dat, dat-proxy, release/policy.json.
-    fn tree(at: &Path) {
-        use std::os::unix::fs::PermissionsExt;
-        copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../images"), &at.join("images"));
-        std::fs::create_dir_all(at.join("target/release")).unwrap();
-        std::fs::create_dir_all(at.join("release")).unwrap();
-        std::fs::write(at.join("target/release/dat"), "#!dat").unwrap();
-        std::fs::set_permissions(at.join("target/release/dat"), std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(at.join("target/release/dat-proxy"), "proxy").unwrap();
-        std::fs::write(at.join("release/policy.json"), r#"{"min_updater": "0.1.0"}"#).unwrap();
     }
 
     type Daemon = Arc<Mutex<Option<(Handle, std::fs::File)>>>;
