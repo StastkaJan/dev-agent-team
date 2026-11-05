@@ -10,7 +10,7 @@
 
 **Architecture:**
 - `crates/dat/src/update/compat.rs` (the two checks, pure), `update/decide.rs` (the decision, pure: an `Answer` plus an optional action), and the connector's `admission` (`connector/mod.rs:418-456`) calling them through `Judge::on_hello` (decision 13).
-- The decision reads a snapshot; the caller applies the action (start, upgrade, abandon, record `asked`) under `state.lock`, where R2c's `attempt::begin` re-checks every rule. A connector without an `Updater` (R1 tests) keeps R1's answer.
+- The decision reads a snapshot; the caller applies the action (start, upgrade, abandon, record `asked`) under `state.lock`, where R2c's `attempt::begin` re-checks every rule. Only a connector without a `Judge` (R1's test fixtures) keeps R1's proto-only answer (decision 13).
 - The laptop side changes little: `Hello` gains `arch`; `Welcome` gains `update`; `ToolConn` keeps the welcome; `WorkerStatus` shows it. The §8 texts already exist (`worker/mod.rs:289-331`).
 - The harness is a script, not a test: it never runs in `cargo test`, and it touches only its own container.
 
@@ -37,7 +37,7 @@
 |---|---|---|
 | 1 | `Hello` gains `arch` (the laptop's `std::env::consts::ARCH`, `#[serde(default)]`). dat/proxy is judged only when it equals the worker's; a hello without `arch` (an R1 laptop) never has dat/proxy judged. | §4.2 step 4 judges dat/proxy "only when the laptop's arch equals the worker's", but R1's hello carries no arch (`link.rs:36-43`). |
 | 2 | An image whose context the worker can't compute from its asset root is not judged (logged once per connector run). | The laptop side has the same rule (`stale.rs:5-7`); a checkout without a built `dat-proxy` must not refuse every laptop. |
-| 3 | Order of the decision: (1) an attempt in `applying` or `rolling_back` → `updating {to}` (decided **before** anything else, including the `update.auto` abandon, which never touches these steps; round-1 cx-I2); (2) `repair` → `update_failed {version, why: "manual repair"}` for **every** hello (the daemon is stopped or gated); (2b) R2c's admission barrier still closed → `updating {}` (or the open attempt's `to`); (3) compatible → `images_missing` if a judged live tag's label differs, else `welcome`, and an optional controller `Start` **only when it is eligible**: the laptop's release is newer, `update.auto` is on, it isn't in `failed` or `manual`, no owner attempt to another version is open, no `repair`, and nobody is installing. A compatible laptop **always keeps its `welcome`**, whatever happens to that action (round-1 cd-I5, cx-I13); (4) incompatible: `install.lock` held → `updating {}`; no laptop release → `no_release`; no updater → `no_updater`; then forward / back / same release below. | §9.4's state table puts `applying` before the live-label check; `repair`'s row answers `update_failed`; §8's rows are otherwise independent, and this order names the cause the owner can act on first. |
+| 3 | Order of the decision: (1) an attempt in `applying` or `rolling_back` → `updating {to}` (decided **before** anything else, including the `update.auto` abandon, which never touches these steps; round-1 cx-I2); (2) `repair` → `update_failed {version, why: "manual repair"}` for **every** hello (the daemon is stopped or gated); (2b) R2c's admission barrier still closed → `updating {to}` when an attempt is open, else **no answer**: the link closes without a welcome, as R1 does while the daemon is down (`NoWelcome`, a plain retry; round-2 cd-N5); (3) compatible → `images_missing` if a judged live tag's label differs, else `welcome`, and an optional controller `Start` **only when it is eligible**: the laptop's release is newer, `update.auto` is on, it isn't in `failed` or `manual`, no owner attempt to another version is open, no `repair`, and nobody is installing. A compatible laptop **always keeps its `welcome`**, whatever happens to that action (round-1 cd-I5, cx-I13); (4) incompatible: `install.lock` held → `updating {}`; no laptop release → `no_release`; no updater → `no_updater`; then forward / back / same release below. | §9.4's state table puts `applying` before the live-label check; `repair`'s row answers `update_failed`; §8's rows are otherwise independent, and this order names the cause the owner can act on first. |
 | 4 | Forward (laptop newer, incompatible): `auto` off → `auto_update_off`; `failed[L]` → `update_failed {version L, why}`; `manual[L]` → `manual_update {version L}`; an open attempt to `L` → upgraded to needed, `updating {to L, …}`; an open **owner** attempt to another version → `updating {to: <its to>, …}` (it can't be superseded; the laptop waits and asks again after it); else a needed controller attempt → `updating {to L, fetching: true}`. | §9.2, §9.4's superseding table, and §9.4 `fetching`'s row ("any other laptop gets the usual answer, with this attempt's `to` when that answer is `updating`"). |
 | 5 | Back (laptop older, incompatible): `auto` off → `auto_update_off`; `L == previous`, `previous` passes both checks (its `release.json` proto, its retained asset root's contexts) and the current `release.json` says `rollback_to_previous` → a needed controller attempt (`back`) → `updating {to L, building: true}`; else `laptop_older {version: <current>}`. | §9.2's three conditions and §12's "refused with `laptop_older` … and with `auto_update_off` when `update.auto` is off". |
 | 6 | Same release, incompatible (other contexts under one release name: a laptop whose `dat-proxy` came from elsewhere) → `no_release`, detail "same release, other image contexts". | No update can fix it; `no_release`'s text says to install the same build by hand. |
@@ -200,7 +200,8 @@ Commit `feat(update): judge a laptop by protocol and image contexts`.
       pub waiting_for: Option<u64>,
   }
   #[derive(Debug, Clone, PartialEq)]
-  pub enum Reply { Welcome(Option<UpdateInfo>), Refuse { kind: String, detail: String, extra: serde_json::Map<String, Value> } }
+  /// `Close`: no answer; the connector closes the link (the laptop sees `NoWelcome`).
+  pub enum Reply { Welcome(Option<UpdateInfo>), Refuse { kind: String, detail: String, extra: serde_json::Map<String, Value> }, Close }
   #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
   pub struct UpdateInfo { pub state: Step, pub to: String, pub mode: Mode, #[serde(skip_serializing_if = "Option::is_none")] pub waiting_for: Option<u64>, #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub retrying: bool }
   #[derive(Debug, Clone, PartialEq)]
@@ -238,7 +239,7 @@ Commit `feat(update): judge a laptop by protocol and image contexts`.
   | `the_same_release_with_other_contexts_is_no_release` | decision 6 |
   | `a_compatible_laptop_keeps_its_welcome_when_the_update_is_ineligible` | laptop `0.3.0` compatible with `failed[0.3.0]`, with `manual[0.3.0]`, with an owner attempt to `0.2.5`, with `installing`: `Welcome`, `Action::None` in each (round-1 cd-I5, cx-I13) |
   | `auto_off_never_abandons_an_applying_attempt` | controller attempt `applying` (and `rolling_back`), `auto` off: `updating {to}`, `Action::None` (round-1 cx-I2) |
-  | `recovering_answers_updating` | `recovering`, compatible laptop: `updating {}`; with `repair`: still `update_failed` |
+  | `recovering_answers_updating_only_for_an_attempt` | `recovering` with an attempt open: `updating {to}`; with none: `Reply::Close` (no answer, the connector closes the link); with `repair`: still `update_failed` |
   | `retrying_is_named` | attempt `fetching` with `last_error`: `extra.retrying == true`, and `worker::refusal` says "(retrying download)" |
 
   Assert each `Refuse`'s `extra` with the keys `worker::refusal` reads (`to`, `version`, `why`, `waiting_for`, `fetching`, `building`, `mod.rs:291-330`), so the laptop's texts come out as §8 words them: feed each `Reply::Refuse` through `worker::refusal("desk-pc", …)` and assert the text starts as §8's row (one assertion per kind).
@@ -284,12 +285,13 @@ Commit `feat(update): decide each hello: welcome, update, or the named refusal`.
   impl Judge {
       /// Snapshot (state.json, settings, installing, the barrier, sides, waiting_for), `decide`,
       /// then the action with `try_request` / abandon / best-effort `asked` (decision 8), decision 10
-      /// for an incompatible laptop only. Never blocks on a lock.
-      pub async fn on_hello(self: &Arc<Self>, hello: &Hello) -> Result<Welcome, Refuse>;
+      /// for an incompatible laptop only. Never blocks on a lock. `None`: `Reply::Close` (the
+      /// connector closes the link without a welcome).
+      pub async fn on_hello(self: &Arc<Self>, hello: &Hello) -> Option<Result<Welcome, Refuse>>;
   }
   impl Ctx {
       /// `judge.on_hello`, or R1's answer when there is no judge (R1 test fixtures).
-      async fn answer(self: &Arc<Self>, hello: &Hello) -> Result<Welcome, Refuse>;
+      async fn answer(self: &Arc<Self>, hello: &Hello) -> Option<Result<Welcome, Refuse>>;
   }
   ```
 
