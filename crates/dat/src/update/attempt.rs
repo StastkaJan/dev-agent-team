@@ -44,6 +44,11 @@ pub fn begin(s: &mut State, l: &Layout, settings: &UpdateSettings, req: &Request
     if let Some(a) = s.attempt.as_ref().filter(|a| applying(a)) {
         return Err(format!("an update to {} is being applied; try again in a minute", a.to));
     }
+    if req.by == By::Controller && !settings.auto {
+        // Spec §9.4: turning `update.auto` off abandons a controller-started attempt (an owner's stays).
+        let _ = s.attempt.take_if(|a| a.by == By::Controller);
+        return Err("automatic updates are off".into());
+    }
     let current = s.current.as_deref().and_then(|c| Release::parse(c).ok());
     let previous = s.previous.as_deref().and_then(|c| Release::parse(c).ok());
     if s.current.as_deref() == Some(to.as_str()) {
@@ -72,9 +77,6 @@ pub fn begin(s: &mut State, l: &Layout, settings: &UpdateSettings, req: &Request
     }
     match req.by {
         By::Controller => {
-            if !settings.auto {
-                return Err("automatic updates are off".into());
-            }
             if let Some(why) = s.failed.get(&to) {
                 return Err(format!("{to} failed here: {why}"));
             }
@@ -149,18 +151,20 @@ pub fn abandon(s: &mut State, id: &str) -> Option<Attempt> {
     take_open(s, id)
 }
 
+#[derive(Debug)]
 #[allow(dead_code)] // used by Task 3
 pub enum Ending {
     Committed,
     Failed(String),
     RolledBack(String),
-    Repair(String),
+    /// `at` is the release the `current` link points at (the caller reads `Layout::current()`).
+    Repair { why: String, at: Release },
 }
 
 /// Decision 26: the only way to end an attempt in `applying`/`rolling_back`. Writes `current`/`previous`
 /// (Committed), `failed[to]` (Failed, RolledBack), or `failed[to]` and `repair` (Repair), all in the one change
-/// that ends the attempt. Repair records `to` as `current` (with `previous = from`): the apply swapped the link to
-/// `to` and could not take it back, so recovery's `follow_state` keeps the link where it is. `None` (nothing
+/// that ends the attempt. Repair records `at`, the release the link points at, as `current` (and `previous = from`
+/// only when `at` is `to`), so recovery's `follow_state` keeps the link where the apply left it. `None` (nothing
 /// changed) when `id` isn't the attempt, or it isn't in `applying`/`rolling_back`.
 #[allow(dead_code)] // used by Task 3
 pub fn end_applying(s: &mut State, id: &str, how: Ending) -> Option<Attempt> {
@@ -176,11 +180,14 @@ pub fn end_applying(s: &mut State, id: &str, how: Ending) -> Option<Attempt> {
         Ending::Failed(why) | Ending::RolledBack(why) => {
             s.failed.insert(a.to.clone(), why);
         }
-        Ending::Repair(why) => {
+        Ending::Repair { why, at } => {
+            let at = at.as_str();
             s.failed.insert(a.to.clone(), why.clone());
-            s.previous = Some(a.from.clone());
-            s.current = Some(a.to.clone());
-            s.repair = Some(Repair { version: a.to.clone(), why });
+            if at == a.to {
+                s.previous = Some(a.from.clone());
+            }
+            s.current = Some(at.clone());
+            s.repair = Some(Repair { version: at, why });
         }
     }
     Some(a)
@@ -217,8 +224,7 @@ mod tests {
         UpdateSettings { auto: true, source: "https://x".into(), problem: None }
     }
 
-    /// A temp layout and a state at `current`/`previous`. The tempdir is leaked into the layout's path lifetime
-    /// by keeping it in a thread-local-free way: tests only read `releases/` under it.
+    /// A temp layout and a state at `current`/`previous`; the caller keeps the TempDir alive.
     fn fixture(current: &str, previous: Option<&str>) -> (Layout, State, tempfile::TempDir) {
         let d = tempfile::tempdir().unwrap();
         let l = Layout { home: d.path().to_path_buf() };
@@ -290,13 +296,13 @@ mod tests {
         let (l, mut s, _d) = fixture("0.1.0", None);
         s.repair = Some(Repair { version: "0.2.0".into(), why: "x".into() });
         let e = go(&mut s, &l, &req("0.3.0", By::Owner, Mode::Needed), 1, "1-0000000a").unwrap_err();
-        assert!(e.contains("0.2.0 needs a manual repair") && e.contains("dat worker setup --local"), "{e}");
+        assert_eq!(e, "0.2.0 needs a manual repair: run `dat worker setup --local` from a release tarball");
         s.repair = None;
         for step in [Step::Applying, Step::RollingBack] {
             s.attempt = Some(Attempt { step, ..attempt("1-0000000a") });
             let before = s.clone();
             let e = go(&mut s, &l, &req("0.3.0", By::Owner, Mode::Needed), 2, "2-0000000b").unwrap_err();
-            assert!(e.contains("being applied"), "{e}");
+            assert_eq!(e, "an update to 0.2.0 is being applied; try again in a minute");
             assert!(abandon(&mut s, "1-0000000a").is_none());
             assert!(fail(&mut s, "1-0000000a", "why").is_none());
             assert!(manual(&mut s, "1-0000000a", "why").is_none());
@@ -306,6 +312,21 @@ mod tests {
         assert!(abandon(&mut s, "9-0000000f").is_none());
         assert!(abandon(&mut s, "1-0000000a").is_some() && s.attempt.is_none());
         assert!(s.failed.is_empty() && s.manual.is_empty());
+    }
+
+    #[test]
+    fn auto_off_abandons_a_controllers_attempt_and_refuses_before_anything_else() {
+        let (l, mut s, _d) = fixture("0.1.0", None);
+        let off = UpdateSettings { auto: false, ..auto_on() };
+        let hello = req("0.2.0", By::Controller, Mode::Needed);
+        go(&mut s, &l, &Request { mode: Mode::Optional, ..hello.clone() }, 1, "1-0000000a").unwrap();
+        assert_eq!(begin(&mut s, &l, &off, &hello, 2, || "2-0000000b".into()).unwrap_err(), "automatic updates are off");
+        assert!(s.attempt.is_none());
+        // An owner's attempt stays, and the owner is not bound by auto.
+        go(&mut s, &l, &req("0.2.0", By::Owner, Mode::Optional), 3, "3-0000000c").unwrap();
+        assert_eq!(begin(&mut s, &l, &off, &hello, 4, || "4-0000000d".into()).unwrap_err(), "automatic updates are off");
+        assert_eq!(s.attempt.as_ref().unwrap().id, "3-0000000c");
+        assert!(matches!(begin(&mut s, &l, &off, &req("0.2.1", By::Owner, Mode::Optional), 5, || "5-0000000e".into()), Ok(Begun::Started { .. })));
     }
 
     #[test]
@@ -399,9 +420,16 @@ mod tests {
         }
 
         let mut s = mk(Step::Applying);
-        end_applying(&mut s, id, Ending::Repair("no way back".into())).unwrap();
+        end_applying(&mut s, id, Ending::Repair { why: "no way back".into(), at: v("0.2.0") }).unwrap();
         assert_eq!(s.repair, Some(Repair { version: "0.2.0".into(), why: "no way back".into() }));
         assert_eq!((s.current.as_deref(), s.previous.as_deref()), (Some("0.2.0"), Some("0.1.0")));
+        assert!(s.failed.contains_key("0.2.0") && s.attempt.is_none());
+
+        // The link still at `from`: current stays, previous unchanged, repair names `from`.
+        let mut s = mk(Step::RollingBack);
+        end_applying(&mut s, id, Ending::Repair { why: "swap failed".into(), at: v("0.1.0") }).unwrap();
+        assert_eq!(s.repair, Some(Repair { version: "0.1.0".into(), why: "swap failed".into() }));
+        assert_eq!((s.current.as_deref(), s.previous.as_deref()), (Some("0.1.0"), Some("0.0.9")));
         assert!(s.failed.contains_key("0.2.0") && s.attempt.is_none());
 
         // fail and manual end an open (non-applying) attempt with a mark.

@@ -29,6 +29,9 @@ pub fn read(root: &Path) -> UpdateSettings {
         Err(e) => return off(format!("{} doesn't parse: {e}", p.display())),
     };
     let Some(u) = doc.get("update") else { return default() };
+    if !u.is_mapping() && !u.is_null() {
+        return off("update must be a mapping".into());
+    }
     let auto = match u.get("auto") {
         None | Some(serde_yaml::Value::Null) => true,
         Some(serde_yaml::Value::Bool(b)) => *b,
@@ -84,7 +87,7 @@ mod tests {
 
     #[test]
     fn a_source_is_https_or_loopback_http_by_its_parsed_host() {
-        for bad in ["ftp://x", "http://example.com", "http://127.0.0.1.evil.com/", "http://127.0.0.1@evil.com/", "nonsense"] {
+        for bad in ["ftp://x", "http://example.com", "http://127.0.0.1.evil.com/", "http://127.0.0.1@evil.com/", "http://[::2]/", "nonsense"] {
             let s = with(Some(&format!("update:\n  source: {bad}\n")));
             assert!(!s.auto && s.problem.is_some(), "{bad}");
         }
@@ -100,6 +103,8 @@ mod tests {
         let s = with(Some("update: [unclosed\n"));
         assert!(!s.auto && s.problem.is_some());
         let s = with(Some("update:\n  auto: maybe\n"));
+        assert!(!s.auto && s.problem.is_some());
+        let s = with(Some("update: false\n"));
         assert!(!s.auto && s.problem.is_some());
     }
 }
