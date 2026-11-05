@@ -55,7 +55,16 @@ pub fn list(root: &Path, json: bool) -> Result<()> {
     }
     for r in rows {
         // A `command:` argv may carry a token: never printed.
-        println!("{:<16} {:<30} {:<24} jobs {}{}", r.name, clean(&r.ssh.unwrap_or_else(|| "(command)".into())), r.root, r.jobs,
+        let how = match &r.paired {
+            Some(p) => match (p.direct.is_some(), p.relay.is_some()) {
+                (true, true) => "paired (direct, relay)",
+                (true, false) => "paired (direct)",
+                _ => "paired (relay)",
+            }
+            .to_string(),
+            None => clean(&r.ssh.unwrap_or_else(|| "(command)".into())),
+        };
+        println!("{:<16} {:<30} {:<24} jobs {}{}", r.name, how, r.root, r.jobs,
             if r.drain { "  draining" } else { "" });
     }
     Ok(())
@@ -82,7 +91,7 @@ fn edit_with(root: &Path, conn: &Connection, drop_cleanup: Vec<String>, change: 
 pub fn add(root: &Path, conn: &Connection, name: &str, ssh: &str, worker_root: &str, jobs: usize) -> Result<()> {
     edit(root, conn, |rows| {
         ensure!(!rows.iter().any(|r| r.name == name), "worker {name} exists: change it in Settings → Workers or in the file");
-        rows.push(WorkerRow { name: name.into(), ssh: Some(ssh.into()), root: worker_root.into(), jobs, drain: false, command: None });
+        rows.push(WorkerRow { name: name.into(), ssh: Some(ssh.into()), root: worker_root.into(), jobs, drain: false, command: None, paired: None });
         Ok(format!("added worker {name}; next: `dat worker setup {name}`"))
     })
 }
@@ -195,7 +204,7 @@ mod tests {
 
     fn worker(ssh: Option<&str>, command: Option<&[&str]>) -> Worker {
         Worker { ssh: ssh.map(String::from), root: "~/w".into(), jobs: 1, drain: false,
-            command: command.map(|c| c.iter().map(|s| s.to_string()).collect()) }
+            command: command.map(|c| c.iter().map(|s| s.to_string()).collect()), paired: None }
     }
 
     #[test]

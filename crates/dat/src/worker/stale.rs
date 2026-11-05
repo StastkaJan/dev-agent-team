@@ -116,8 +116,14 @@ pub fn only(stale: &[String], needed: &BTreeSet<String>) -> Vec<String> {
 /// Why worker `name` takes no run: the `HostUnavailable` reason, the hosts list's title.
 /// dat/proxy names its cause: it is built from this laptop's dat-proxy binary.
 pub fn why(name: &str, stale: &[String]) -> String {
+    why_for(name, stale, false)
+}
+
+/// `why`, with the fix a paired worker's owner runs there.
+pub fn why_for(name: &str, stale: &[String], paired: bool) -> String {
     let list: Vec<String> = stale.iter().map(|i| if i == PROXY { format!("{PROXY}: this laptop's dat-proxy changed") } else { i.clone() }).collect();
-    format!("images out of date on {name} ({}) — run `dat worker setup {name}`", list.join(", "))
+    let fix = if paired { "its owner runs `dat worker setup --local` there".to_string() } else { format!("run `dat worker setup {name}`") };
+    format!("images out of date on {name} ({}) — {fix}", list.join(", "))
 }
 
 /// Why worker `name` takes no run when its images couldn't be judged.
@@ -263,6 +269,8 @@ mod tests {
 
     #[test]
     fn the_reason_names_the_images_and_the_fix() {
+        assert!(why_for("desk", &["dat/agent-base".into()], true).contains("its owner runs `dat worker setup --local` there"));
+        assert_eq!(why_for("tower", &["dat/agent-base".into()], false), why("tower", &["dat/agent-base".into()]));
         assert_eq!(why("tower", &["dat/agent-base".into()]), "images out of date on tower (dat/agent-base) — run `dat worker setup tower`");
         assert_eq!(why("t", &["dat/box".into(), "dat/proxy".into()]),
             "images out of date on t (dat/box, dat/proxy: this laptop's dat-proxy changed) — run `dat worker setup t`");

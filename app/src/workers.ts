@@ -1,6 +1,13 @@
-// Mirrors profile::Worker::check and parse_ssh in crates/dat/src/profile.rs. Both run the cases
+// Mirrors profile::Worker::check (paired: entries included) and parse_ssh in crates/dat/src/profile.rs. Both run the cases
 // in crates/dat/tests/fixtures/workers/cases.json (app/scripts/workers-check.mjs, and the Rust
 // test worker_validation_cases_shared_with_the_app); the save checks again in dat.
+export interface PairedEntry {
+  key: string;
+  relay?: string | null;
+  room?: string | null;
+  direct?: string | null;
+}
+
 export interface WorkerRow {
   name: string;
   ssh: string | null;
@@ -8,6 +15,7 @@ export interface WorkerRow {
   jobs: number;
   drain: boolean;
   command: string[] | null;
+  paired?: PairedEntry | null;
 }
 
 const validId = (s: string) => s.length >= 1 && s.length <= 128 && /^[A-Za-z0-9_-]+$/.test(s);
@@ -33,10 +41,34 @@ export function parseSsh(s: string): string | null {
   return null;
 }
 
+function checkPaired(w: WorkerRow, p: PairedEntry): string | null {
+  if (w.ssh !== null || w.command !== null) return "`paired` workers take no `ssh` or `command`: pairing replaced them";
+  let keyOk = false;
+  try { keyOk = atob(p.key).length === 32; } catch { keyOk = false; }
+  if (!keyOk) return "`paired.key` must be a 32-byte key (base64)";
+  const relay = p.relay ?? null;
+  const room = p.room ?? null;
+  const direct = p.direct ?? null;
+  if (relay !== null && room !== null) {
+    const rest = relay.startsWith("wss://") ? relay.slice(6) : relay.startsWith("ws://") ? relay.slice(5) : null;
+    if (rest === null) return "`paired.relay`: the relay URL must start with ws:// or wss://";
+    const host = rest.split("/")[0];
+    if (host === "" || host.startsWith(":")) return "`paired.relay`: the relay URL has no host";
+    if (/[?#\s\p{Cc}]/u.test(relay)) return "`paired.relay`: the relay URL can't have a query, a fragment or spaces";
+    if (!/^[A-Za-z0-9_-]{22}$/.test(room)) return "`paired.room` is not a relay room";
+  } else if (relay !== null || room !== null) return "`paired.relay` and `paired.room` come together";
+  if (relay === null && direct === null) return "`paired` needs a relay or a direct address";
+  if (direct !== null && (direct === "" || /[\s\p{Cc}]/u.test(direct))) return "`paired.direct` must be host:port";
+  if (!w.root.startsWith("/") || /\p{Cc}/u.test(w.root)) return `\`root\` must be absolute: ${q(w.root)}`;
+  if (!Number.isInteger(w.jobs) || w.jobs < 1) return "`jobs` must be at least 1";
+  return null;
+}
+
 /** The first problem with worker `name`, as dat words it; `null` when it is valid. */
 export function checkWorker(name: string, w: WorkerRow): string | null {
   if (!validId(name)) return `worker name ${q(name)}: use letters, digits, \`-\` and \`_\``;
   if (name === "local") return 'worker name "local" is reserved for this machine: rename the worker (and any run_on that names it)';
+  if (w.paired) return checkPaired(w, w.paired);
   if (w.ssh !== null) {
     const e = parseSsh(w.ssh);
     if (e) return e;

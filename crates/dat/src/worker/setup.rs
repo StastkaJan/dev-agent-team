@@ -436,6 +436,10 @@ async fn images(s: &mut Steps<'_>, root: &Path, w: &Worker, name: &str, dat: &st
 pub async fn run(root: &Path, p: &Profile, name: &str, opts: &Opts, emit: &mut dyn FnMut(Value)) -> Result<bool> {
     let w = p.workers.get(name).with_context(|| format!("unknown worker {name}: `dat worker list`"))?;
     let mut s = Steps { emit, ok: true };
+    if w.paired.is_some() {
+        s.fail("shell", &format!("{name} is a paired worker: set it up on that machine with `dat worker setup --local`"));
+        return Ok(false);
+    }
     if let Err(e) = w.check(name) {
         s.fail("shell", &format!("{e:#}"));
         return Ok(false);
@@ -816,6 +820,17 @@ mod tests {
             ["sh", "-c", "'/x/dat' --root /tmp/w worker setup-image 'dat/egress' '0123456789abcdef'"]);
         let bad: crate::profile::Worker = serde_yaml::from_str("{root: '/tmp/w;rm -rf x', command: [/x/dat, worker, rpc]}").unwrap();
         assert!(build_argv(&bad, "dat/box", "0123456789abcdef").is_none(), "an unchecked root never reaches a shell");
+    }
+
+    #[tokio::test]
+    async fn setup_refuses_a_paired_worker_and_names_the_local_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        crate::profile::test_bundle(tmp.path(), "workers:\n  desk: {root: /w, paired: {key: AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=, direct: 'h:1'}}\n", "{}\n");
+        let p = crate::profile::load(tmp.path(), "t").unwrap();
+        let mut lines = vec![];
+        assert!(!run(tmp.path(), &p, "desk", &Opts::default(), &mut |v| lines.push(v)).await.unwrap());
+        let detail = lines.last().unwrap()["detail"].as_str().unwrap().to_string();
+        assert!(detail.contains("paired worker") && detail.contains("dat worker setup --local"), "{detail}");
     }
 
     #[tokio::test]
