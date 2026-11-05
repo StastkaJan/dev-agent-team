@@ -291,13 +291,25 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           ALLOW_BREAK: ${{ vars.DAT_ALLOW_KEY_BREAK }}
+        shell: bash
         run: |
-          prev=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 50 --json tagName \
-            | jq -r --arg cur "$GITHUB_REF_NAME" '[.[] | select(.tagName != $cur)][0].tagName // empty')
-          if [[ -z $prev ]] || ! git show "$prev:crates/dat/src/update/keys.rs" > "$RUNNER_TEMP/prev-keys.rs" 2>/dev/null; then
-            echo "no earlier release with keys.rs (${prev:-none}): no deployed updater checks signatures yet"
+          set -euo pipefail
+          keys=crates/dat/src/update/keys.rs
+          releases=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 50 --json tagName)
+          prev=$(jq -r --arg cur "$GITHUB_REF_NAME" '[.[] | select(.tagName != $cur)][0].tagName // empty' <<<"$releases")
+          if [[ -z $prev ]]; then
+            echo "no earlier release: no deployed updater checks signatures yet"
             exit 0
           fi
+          # Any failure from here on fails the step; only a tag that exists without keys.rs passes.
+          git rev-parse --verify --quiet "refs/tags/$prev" >/dev/null \
+            || { echo "::error::the last published release $prev is not a tag in this checkout"; exit 1; }
+          tree=$(git ls-tree --name-only "$prev" -- "$keys")
+          if [[ -z $tree ]]; then
+            echo "$prev has no $keys: no deployed updater checks signatures yet"
+            exit 0
+          fi
+          git show "$prev:$keys" > "$RUNNER_TEMP/prev-keys.rs"
           echo "the last published release: $prev"
           if ! scripts/release-key-check.sh "$RUNNER_TEMP/prev-keys.rs" assets/dat-release.json.minisig; then
             [[ $ALLOW_BREAK == 1 ]] || { echo "::error::the workers on $prev don't trust this release's signing key"; exit 1; }
