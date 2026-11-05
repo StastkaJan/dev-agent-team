@@ -117,10 +117,8 @@ pub trait Systemd: Send + Sync {
     fn systemctl(&self, args: &[&str]) -> Result<()>;
     fn is_active(&self, unit: &str) -> bool;
     /// `systemd-run --user --unit <unit> --collect --quiet [--setenv=K=V…] <argv…>`.
-    #[allow(dead_code)] // used by R2c
     fn run_transient(&self, unit: &str, env: &[(String, String)], argv: &[String]) -> Result<()>;
     /// The last `n` lines of `journalctl --user -u <unit>`, "" when unreadable.
-    #[allow(dead_code)] // used by R2c
     fn journal_tail(&self, unit: &str, n: usize) -> String;
     /// `loginctl show-user $USER --property=Linger`: `None` when it can't tell.
     fn linger(&self) -> Option<bool>;
@@ -133,7 +131,6 @@ pub struct RealSystemd {
 }
 
 /// The whole `systemd-run` argv (program first) for a transient unit.
-#[allow(dead_code)] // used by R2c
 pub(crate) fn transient_argv(unit: &str, env: &[(String, String)], argv: &[String]) -> Vec<String> {
     let mut a: Vec<String> = ["systemd-run", "--user", "--unit", unit, "--collect", "--quiet"].map(String::from).to_vec();
     a.extend(env.iter().map(|(k, v)| format!("--setenv={k}={v}")));

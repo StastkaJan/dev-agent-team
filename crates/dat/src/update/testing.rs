@@ -286,14 +286,17 @@ pub struct FakeSystemd {
     pub active: Mutex<BTreeSet<String>>,
     pub linger: Option<bool>,
     pub unit_dir: PathBuf,
-    #[allow(dead_code)] // used by R2c
     pub journal: String,
     pub on_restart: Mutex<Option<RestartHook>>,
     /// Runs on `systemctl stop` for each unit (tests end an in-process daemon there).
     pub on_stop: Mutex<Option<RestartHook>>,
-    #[allow(dead_code)] // used by R2c
     pub fail_run: AtomicBool,
+    /// Runs inside `run_transient` (unit name), before it fails or succeeds: what the started unit does at once.
+    pub on_run: Mutex<Option<RunHook>>,
 }
+
+/// What a fake `systemd-run` starts: gets the fake itself (to mark the unit active) and the unit.
+pub type RunHook = Box<dyn Fn(&FakeSystemd, &str) + Send + Sync>;
 
 impl FakeSystemd {
     pub fn new(unit_dir: PathBuf) -> FakeSystemd {
@@ -306,6 +309,7 @@ impl FakeSystemd {
             on_restart: Mutex::new(None),
             on_stop: Mutex::new(None),
             fail_run: AtomicBool::new(false),
+            on_run: Mutex::new(None),
         }
     }
 }
@@ -344,6 +348,9 @@ impl Systemd for FakeSystemd {
 
     fn run_transient(&self, unit: &str, _env: &[(String, String)], argv: &[String]) -> anyhow::Result<()> {
         self.calls.lock().unwrap().push(format!("run {unit} {}", argv.join(" ")));
+        if let Some(f) = self.on_run.lock().unwrap().as_ref() {
+            f(self, unit);
+        }
         if self.fail_run.load(Ordering::SeqCst) {
             anyhow::bail!("systemd-run for {unit} failed");
         }
@@ -442,7 +449,7 @@ impl Clock {
 }
 
 impl UpdateTuning {
-    /// Millisecond retries, the real 6 h bound (moved by the `Clock`), 2 s health, 20 ms polls.
+    /// Millisecond retries, the real 6 h bound (moved by the `Clock`), 2 s health, 20 ms polls and watch.
     pub fn fast() -> UpdateTuning {
         UpdateTuning {
             retry_first: Duration::from_millis(5),
@@ -450,6 +457,7 @@ impl UpdateTuning {
             give_up: Duration::from_secs(6 * 3600),
             health: Duration::from_secs(2),
             poll: Duration::from_millis(20),
+            watch: Duration::from_millis(20),
         }
     }
 }

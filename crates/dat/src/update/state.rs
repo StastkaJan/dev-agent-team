@@ -241,6 +241,24 @@ pub fn try_install_lock(l: &Layout) -> anyhow::Result<Option<Locked>> {
     try_flock(open_lock(l, &path)?, &path)
 }
 
+/// The apply unit's startup fence (R2c decision 26, Task 5 step 0): under state.lock, when attempt `id` is open in
+/// `applying` or `rolling_back`, creates `update/apply-started-<id>` (idempotent) and returns `true`; otherwise
+/// returns `false` (`NotOpen`) and creates nothing. The driver's launch-failure ending holds the same lock across
+/// its checks of this marker and its write, so exactly one of them wins.
+#[allow(dead_code)] // used by Task 5 (`apply`'s step 0); the engine's tests use it now
+pub(crate) fn claim_apply(l: &Layout, id: &str, wait: Duration) -> anyhow::Result<bool> {
+    let _held = lock(l, wait)?;
+    let s = read(l)?;
+    if !s.attempt.as_ref().is_some_and(|a| a.id == id && matches!(a.step, Step::Applying | Step::RollingBack)) {
+        return Ok(false);
+    }
+    let marker = l.apply_started(id);
+    OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(&marker)
+        .with_context(|| format!("creating {}", marker.display()))?;
+    sync_dir(&l.update_dir())?;
+    Ok(true)
+}
+
 /// True while some process holds install.lock (R2d's hello). Creates nothing: no file means no holder.
 #[allow(dead_code)] // used by R2c
 pub fn installing(l: &Layout) -> bool {

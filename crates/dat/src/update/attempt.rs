@@ -151,7 +151,7 @@ pub fn abandon(s: &mut State, id: &str) -> Option<Attempt> {
 }
 
 #[derive(Debug)]
-#[allow(dead_code)] // used by Task 3
+#[allow(dead_code)] // `Committed` and `RolledBack` are used by Task 5
 pub enum Ending {
     Committed,
     Failed(String),
@@ -165,7 +165,6 @@ pub enum Ending {
 /// that ends the attempt. Repair records `at`, the release the link points at, as `current` (and `previous = from`
 /// only when `at` is `to`), so recovery's `follow_state` keeps the link where the apply left it. `None` (nothing
 /// changed) when `id` isn't the attempt, or it isn't in `applying`/`rolling_back`.
-#[allow(dead_code)] // used by Task 3
 pub fn end_applying(s: &mut State, id: &str, how: Ending) -> Option<Attempt> {
     if !s.attempt.as_ref().is_some_and(|a| a.id == id && applying(a)) {
         return None;

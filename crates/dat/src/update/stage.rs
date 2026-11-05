@@ -75,7 +75,6 @@ pub fn promote(d: &dyn Docker, staged: &[String], v: Option<&Release>) -> Result
 }
 
 /// Every live tag pointed at `<image>:dat-<v>` (a rollback or a re-run apply). Idempotent.
-#[allow(dead_code)] // used by R2c
 pub fn live_from(d: &dyn Docker, v: &Release) -> Result<()> {
     for image in SETUP_IMAGES {
         let kept = format!("{image}:{}", v.image_tag());

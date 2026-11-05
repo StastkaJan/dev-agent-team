@@ -101,6 +101,12 @@ impl Executor for FakeExecutor {
             if let Some(why) = spec.input["fail_with"].as_str() {
                 bail!("{why}");
             }
+            // `hold`: runs until that path exists (a test ends the job when it wants).
+            if let Some(p) = spec.input["hold"].as_str() {
+                while !Path::new(p).exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
             let gap = spec.input["gap_ms"].as_u64().unwrap_or(0);
             for line in spec.input["lines"].as_array().cloned().unwrap_or_default() {
                 let line = line.as_str().unwrap_or_default().to_string();

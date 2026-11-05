@@ -1,5 +1,6 @@
-//! The update engine (spec §9.4 steps 1-2): `request` starts, supersedes, upgrades or cancels an attempt under
-//! `state.lock`; one driver task per open attempt downloads the release and stages its images.
+//! The update engine (spec §9.4 steps 1-3 and step 4's launch): `request` starts, supersedes, upgrades or cancels an
+//! attempt under `state.lock`; one driver task per open attempt downloads the release, stages its images, drains the
+//! daemon in the attempt's mode, launches the apply unit and watches it (decision 12).
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -11,17 +12,18 @@ use std::time::Duration;
 use anyhow::Context as _;
 use tokio::sync::mpsc;
 
-use super::attempt::{self, Begun, Request};
-use super::drain::Drain;
+use super::attempt::{self, Begun, Ending, Request};
+use super::drain::{Drain, DrainEvent};
 use super::fetch::{fetch_manifest, fetch_release, Fetch, FetchError};
 use super::install;
 use super::layout::{Install, Layout};
 use super::manifest::{Refused, ReleaseInfo};
 use super::settings;
 use super::stage;
-use super::state::{self, Attempt, By, State, Step};
-use super::sys::{Docker, Systemd};
+use super::state::{self, Attempt, By, Mode, State, Step};
+use super::sys::{Docker, Systemd, UPDATE_UNIT};
 use super::version::Release;
+use crate::worker::connector::{probe_daemon, DaemonSeen};
 
 /// How long a request or a step waits for `state.lock`.
 const LOCK_WAIT: Duration = Duration::from_secs(10);
@@ -35,9 +37,11 @@ pub struct UpdateTuning {
     pub retry_max: Duration,
     /// The transient bound, counted from `started_at` with `Updater::now`.
     pub give_up: Duration,
-    #[allow(dead_code)] // used by Task 4
+    #[allow(dead_code)] // used by Task 5
     pub health: Duration,
     pub poll: Duration,
+    /// How often the apply unit is watched while an attempt is applying (decision 12).
+    pub watch: Duration,
 }
 
 impl Default for UpdateTuning {
@@ -48,12 +52,13 @@ impl Default for UpdateTuning {
             give_up: Duration::from_secs(6 * 3600),
             health: Duration::from_secs(120),
             poll: Duration::from_secs(1),
+            watch: Duration::from_secs(5),
         }
     }
 }
 
 /// The worker's updater: one per connector.
-#[allow(dead_code)] // used by Task 4 and R2d
+#[allow(dead_code)] // used by Task 6 and R2d
 pub struct Updater {
     /// The state root (`update:` in its worker profile).
     pub root: PathBuf,
@@ -73,13 +78,25 @@ pub struct Updater {
 
 /// What the engine keeps between calls: the driver, the drain slot (decision 21), the apply relaunch count.
 #[derive(Default)]
-#[allow(dead_code)] // the drain slot and the relaunch count are used by Task 4
 pub struct Running {
     driver: Mutex<Option<Driver>>,
-    /// Decision 21: written only by the driver; `request`, `fail`, `manual` and `abandon` `take()` it.
-    drain: Mutex<Option<(String, Drain)>>,
+    /// Decision 21: written only by the driver (and `redrain` before it runs); `request`, `fail`, `manual` and
+    /// `abandon` `take()` it. Dropping the last handle ends the admin session, which lifts the drain.
+    drain: Mutex<Option<Slot>>,
+    /// The daemon's running count while the open attempt drains.
+    waiting: Mutex<Option<u64>>,
+    /// Apply launches after the first, for the attempt the watch follows (decision 12).
     relaunches: AtomicU32,
     generation: AtomicU64,
+    /// Paused between "drained and idle" and `advance(Applying)`.
+    #[cfg(test)]
+    granted: Option<Arc<Pause>>,
+    /// Paused inside state.lock, after the launch-failure checks passed and before the ending is written.
+    #[cfg(test)]
+    launch_failed: Option<Arc<Pause>>,
+    /// The watch of the apply unit started.
+    #[cfg(test)]
+    watching: AtomicBool,
     /// The driver returns before running this step (Task 3's tests stop at `Draining`).
     #[cfg(test)]
     stop_before: Option<Step>,
@@ -99,6 +116,21 @@ impl Running {
         }
         LOCK_WAIT
     }
+}
+
+/// The drain slot: attempt `id`'s admin session, in the mode it was opened with.
+struct Slot {
+    id: String,
+    if_idle: bool,
+    drain: Arc<tokio::sync::Mutex<Drain>>,
+}
+
+/// A test hook: `reached` is notified when the code gets there, which then waits for `go`.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Pause {
+    reached: tokio::sync::Notify,
+    go: tokio::sync::Notify,
 }
 
 /// A driver's stop signal and the cancel flag of its fetch in flight. `stop` (supersede, cancel, `finish`) marks the
@@ -131,7 +163,6 @@ impl Cancel {
 }
 
 /// The open attempt's driver task.
-#[allow(dead_code)] // `upgrade` is read by Task 4's driver
 struct Driver {
     id: String,
     generation: u64,
@@ -223,6 +254,31 @@ struct Ring {
 }
 
 impl Updater {
+    /// The daemon's running count while draining (`waiting_for`), for R2d's hello answers.
+    #[allow(dead_code)] // used by R2d
+    pub fn waiting_for(&self) -> Option<u64> {
+        *self.running.waiting.lock().unwrap()
+    }
+
+    /// Re-sends the drain of an attempt recorded in `draining` and returns once the daemon set or accepted it
+    /// (crash recovery, before any laptop is admitted). No-op otherwise.
+    #[allow(dead_code)] // used by Task 6
+    pub async fn redrain(self: &Arc<Self>) -> anyhow::Result<()> {
+        let Some(a) = state::read(&self.layout)?.attempt.filter(|a| a.step == Step::Draining) else { return Ok(()) };
+        match self.session(&a).await? {
+            Some(_) => Ok(()),
+            None => anyhow::bail!("no daemon serves data/worker/connector.sock yet"),
+        }
+    }
+
+    /// Drops attempt `id`'s drain session (the daemon lifts its drain when the session closes).
+    fn lift(&self, id: &str) {
+        let slot = self.running.drain.lock().unwrap().take_if(|d| d.id == id);
+        if slot.is_some() {
+            *self.running.waiting.lock().unwrap() = None;
+        }
+    }
+
     /// Under `state.lock` (on a blocking thread): `attempt::begin`; for a superseded, cancelled or abandoned attempt
     /// its driver is stopped (cancel flag, abort, drain slot cleared), its staging tags and partial dropped and
     /// `retain` run; state.json written; the new attempt's driver started, or the running one told of the upgrade
@@ -296,7 +352,7 @@ impl Updater {
             d.cancel.stop();
             d.abort.abort();
         }
-        drop(self.running.drain.lock().unwrap().take_if(|d| d.0 == id));
+        self.lift(id);
     }
 
     /// An ended attempt's leftovers, under `state.lock`: its recorded staging tags, its partial, and every release
@@ -334,9 +390,9 @@ impl Updater {
         *slot = Some(Driver { id: id.to_string(), generation, abort: task.abort_handle(), cancel, upgrade });
     }
 
-    /// The attempt's steps from its current one; ends at `Draining` (Task 4 goes on), or in fail/manual/abandon.
-    async fn drive(self: Arc<Self>, id: String, generation: u64, cancel: Arc<Cancel>, _upgrades: mpsc::UnboundedReceiver<()>) {
-        self.steps(&id, &cancel).await;
+    /// The attempt's steps from its current one; through the drain and the apply's launch to the watch, or ends in fail/manual/abandon.
+    async fn drive(self: Arc<Self>, id: String, generation: u64, cancel: Arc<Cancel>, mut upgrades: mpsc::UnboundedReceiver<()>) {
+        self.steps(&id, &cancel, &mut upgrades).await;
         let mut slot = self.running.driver.lock().unwrap();
         if slot.as_ref().is_some_and(|d| d.generation == generation) {
             *slot = None;
@@ -346,10 +402,10 @@ impl Updater {
     /// Runs the steps until the attempt leaves the driver's hands. A local error (state.lock held too long, an
     /// unreadable state.json, a docker query) never ends the driver: it is noted in `last_error` when possible and
     /// the step is retried after a backoff; each step's own check of the 6 h bound still fails the attempt.
-    async fn steps(self: &Arc<Self>, id: &str, cancel: &Cancel) {
+    async fn steps(self: &Arc<Self>, id: &str, cancel: &Cancel, upgrades: &mut mpsc::UnboundedReceiver<()>) {
         let mut delay = self.tuning.retry_first;
         loop {
-            match self.step(id, cancel).await {
+            match self.step(id, cancel, upgrades).await {
                 Ok(true) => delay = self.tuning.retry_first,
                 Ok(false) => return,
                 Err(_) if cancel.stopped() => return,
@@ -365,8 +421,8 @@ impl Updater {
     }
 
     /// One step from where the attempt is; `true` when it moved on.
-    async fn step(self: &Arc<Self>, id: &str, cancel: &Cancel) -> anyhow::Result<bool> {
-        let Some(a) = self.open(id)? else { return Ok(false) };
+    async fn step(self: &Arc<Self>, id: &str, cancel: &Cancel, upgrades: &mut mpsc::UnboundedReceiver<()>) -> anyhow::Result<bool> {
+        let Some(a) = state::read(&self.layout)?.attempt.filter(|a| a.id == id) else { return Ok(false) };
         #[cfg(test)]
         if self.running.stop_before == Some(a.step) {
             return Ok(false);
@@ -374,8 +430,273 @@ impl Updater {
         match a.step {
             Step::Fetching => self.fetch_step(id, cancel).await,
             Step::Building => self.build_step(id, cancel).await,
-            _ => Ok(false),
+            Step::Draining => self.drain_step(id, upgrades).await,
+            Step::Applying | Step::RollingBack => self.watch(id).await,
+            Step::Unknown => Ok(false),
         }
+    }
+
+    /// Attempt `id`'s session from the drain slot, else a new one in the attempt's recorded mode, put in the slot.
+    /// `Ok(None)`: no daemon serves connector.sock.
+    async fn session(&self, a: &Attempt) -> anyhow::Result<Option<(bool, Arc<tokio::sync::Mutex<Drain>>)>> {
+        if let Some(s) = self.running.drain.lock().unwrap().as_ref().filter(|s| s.id == a.id) {
+            return Ok(Some((s.if_idle, s.drain.clone())));
+        }
+        let if_idle = a.mode == Mode::Optional;
+        let Some(d) = Drain::open_retrying(&self.root, &a.to, if_idle).await? else { return Ok(None) };
+        let drain = Arc::new(tokio::sync::Mutex::new(d));
+        *self.running.drain.lock().unwrap() = Some(Slot { id: a.id.clone(), if_idle, drain: drain.clone() });
+        Ok(Some((if_idle, drain)))
+    }
+
+    /// Step 3 (spec "Drain modes"): the drain in the attempt's mode until the daemon's flag is set and nothing runs,
+    /// then `advance(Applying)` and the apply unit's launch. No daemon, a refused open or a closed session (the
+    /// daemon restarted) is retried every `poll` with the mode as recorded; it never fails the attempt. An upgrade
+    /// reopens the session as needed only while the drain still waits for its grant (decision 10).
+    async fn drain_step(self: &Arc<Self>, id: &str, upgrades: &mut mpsc::UnboundedReceiver<()>) -> anyhow::Result<bool> {
+        enum Ev {
+            Upgrade,
+            Push(Option<DrainEvent>),
+        }
+        let (mut drained, mut n) = (false, None::<u64>);
+        let mut session: Option<(bool, Arc<tokio::sync::Mutex<Drain>>)> = None;
+        // Local errors are retried here, never returned: `drained` and the count live only in this call, so a
+        // re-entered step would wait for a grant the daemon already sent.
+        loop {
+            let a = match self.open(id) {
+                Ok(Some(a)) if a.step == Step::Draining => a,
+                Ok(_) => return Ok(false),
+                Err(e) => {
+                    eprintln!("update: attempt {id}: {e:#}; trying again");
+                    tokio::time::sleep(self.tuning.poll).await;
+                    continue;
+                }
+            };
+            if drained && n == Some(0) {
+                break;
+            }
+            let (if_idle, drain) = match &session {
+                Some(s) => s.clone(),
+                None => match self.session(&a).await {
+                    Ok(Some(s)) => {
+                        (drained, n) = (false, None);
+                        session = Some(s.clone());
+                        s
+                    }
+                    Ok(None) => {
+                        tokio::time::sleep(self.tuning.poll).await;
+                        continue;
+                    }
+                    Err(e) => {
+                        eprintln!("update: attempt {id}: the drain: {e:#}; trying again");
+                        tokio::time::sleep(self.tuning.poll).await;
+                        continue;
+                    }
+                },
+            };
+            let ev = tokio::select! {
+                biased;
+                Some(()) = upgrades.recv() => Ev::Upgrade,
+                ev = async { drain.lock().await.next().await } => Ev::Push(ev),
+            };
+            match ev {
+                // Decision 10: a granted drain is as strong as a needed one, and a needed session stays; the mode is
+                // already recorded.
+                Ev::Upgrade if drained || !if_idle => {}
+                Ev::Upgrade => {
+                    self.lift(id);
+                    session = None;
+                }
+                Ev::Push(Some(DrainEvent::Running(k))) => {
+                    n = Some(k);
+                    if let Err(e) = self.note_waiting(id, k).await {
+                        eprintln!("update: attempt {id}: recording the running count: {e:#}");
+                    }
+                }
+                Ev::Push(Some(DrainEvent::Drained)) => drained = true,
+                Ev::Push(Some(DrainEvent::Error(e))) => {
+                    eprintln!("update: attempt {id}: the daemon ended the drain: {e}; sending it again");
+                    self.lift(id);
+                    session = None;
+                    tokio::time::sleep(self.tuning.poll).await;
+                }
+                // The daemon restarted: its drain went with the session.
+                Ev::Push(None) => {
+                    self.lift(id);
+                    session = None;
+                }
+            }
+        }
+        drop(session);
+        #[cfg(test)]
+        if let Some(p) = &self.running.granted {
+            p.reached.notify_one();
+            p.go.notified().await;
+        }
+        // The on-disk gate closes with this write; the session stays in the slot (the daemon's restart ends it).
+        let moved = loop {
+            let id2 = id.to_string();
+            let r = self.locked(move |me, s| {
+                if !s.attempt.as_ref().is_some_and(|a| a.id == id2 && a.step == Step::Draining) {
+                    return Ok(false);
+                }
+                attempt::advance(s, &id2, Step::Applying)?;
+                if let Some(a) = s.attempt.as_mut() {
+                    a.last_error = None;
+                }
+                state::write(&me.layout, s)?;
+                Ok(true)
+            });
+            match r.await {
+                Ok(moved) => break moved,
+                Err(e) => {
+                    #[cfg(test)]
+                    self.running.errors.fetch_add(1, Ordering::SeqCst);
+                    eprintln!("update: attempt {id}: moving to applying: {e:#}; trying again");
+                    tokio::time::sleep(self.tuning.poll).await;
+                }
+            }
+        };
+        if !moved {
+            return Ok(false);
+        }
+        *self.running.waiting.lock().unwrap() = None;
+        self.launch(id).await
+    }
+
+    /// The running count, in memory and in the attempt (`update status`), when it changed.
+    async fn note_waiting(self: &Arc<Self>, id: &str, n: u64) -> anyhow::Result<()> {
+        *self.running.waiting.lock().unwrap() = Some(n);
+        let id = id.to_string();
+        self.locked(move |me, s| match s.attempt.as_mut() {
+            Some(a) if a.id == id && a.step == Step::Draining && a.waiting_for != Some(n) => {
+                a.waiting_for = Some(n);
+                state::write(&me.layout, s)
+            }
+            _ => Ok(()),
+        })
+        .await
+    }
+
+    /// `f` on a blocking thread (a real `systemctl`, `systemd-run` or `journalctl`).
+    async fn blocking<T: Send + 'static>(self: &Arc<Self>, f: impl FnOnce(&Updater) -> T + Send + 'static) -> anyhow::Result<T> {
+        let me = self.clone();
+        tokio::task::spawn_blocking(move || f(&me)).await.context("a blocking update call failed")
+    }
+
+    /// Decision 11: `systemd-run --user --unit dat-worker-update --collect --quiet --setenv=DAT_WORKER_HOME=<home>
+    /// <home>/releases/<from>/…/dat --root <root> worker update apply <id>`.
+    async fn run_apply(self: &Arc<Self>, a: &Attempt) -> anyhow::Result<()> {
+        let from = Release::parse(&a.from)?;
+        let env = vec![("DAT_WORKER_HOME".to_string(), self.layout.home.display().to_string())];
+        let argv: Vec<String> = [self.layout.dat(&from).display().to_string(), "--root".into(), self.root.display().to_string(),
+            "worker".into(), "update".into(), "apply".into(), a.id.clone()].into();
+        self.blocking(move |me| me.systemd.run_transient(UPDATE_UNIT, &env, &argv)).await?
+    }
+
+    /// Step 4's launch. A failed `systemd-run` ends the attempt only when decision 26's checks all pass under
+    /// state.lock; anything else is left to the watch. `true`: the watch follows.
+    async fn launch(self: &Arc<Self>, id: &str) -> anyhow::Result<bool> {
+        let Some(a) = state::read(&self.layout)?.attempt.filter(|a| a.id == id && a.step == Step::Applying) else { return Ok(false) };
+        self.running.relaunches.store(0, Ordering::SeqCst);
+        let Err(e) = self.run_apply(&a).await else { return Ok(true) };
+        let why = format!("couldn't start the apply unit: {e:#}");
+        let id2 = id.to_string();
+        let ended = self.locked(move |me, s| {
+            // Held across all of these and the write: a delayed `apply` waits for the lock, then finds nothing open.
+            if me.systemd.is_active(UPDATE_UNIT) || me.layout.apply_started(&id2).exists()
+                || !s.attempt.as_ref().is_some_and(|a| a.id == id2 && a.step == Step::Applying) {
+                return Ok(false);
+            }
+            #[cfg(test)]
+            if let Some(p) = &me.running.launch_failed {
+                p.reached.notify_one();
+                tokio::runtime::Handle::current().block_on(p.go.notified());
+            }
+            let Some(a) = attempt::end_applying(s, &id2, Ending::Failed(why.clone())) else { return Ok(false) };
+            state::write(&me.layout, s)?;
+            me.clean_up(&a, s);
+            eprintln!("update: attempt {id2} to {} ended: {why}", a.to);
+            Ok(true)
+        }).await;
+        match ended {
+            Ok(true) => {
+                self.lift(id);
+                Ok(false)
+            }
+            Ok(false) => {
+                eprintln!("update: attempt {id}: {e:#}; the apply unit may have started, so the watch follows it");
+                Ok(true)
+            }
+            Err(e2) => {
+                eprintln!("update: attempt {id}: {e:#}, and its ending failed: {e2:#}; the watch follows it");
+                Ok(true)
+            }
+        }
+    }
+
+    /// Decision 12: every `watch`, an apply unit that isn't active while the attempt is still applying or rolling
+    /// back is launched again, at most 3 times; then the attempt is ended here. An attempt ended by `apply` (or by
+    /// anything else) lifts the drain session.
+    async fn watch(self: &Arc<Self>, id: &str) -> anyhow::Result<bool> {
+        #[cfg(test)]
+        self.running.watching.store(true, Ordering::SeqCst);
+        loop {
+            tokio::time::sleep(self.tuning.watch).await;
+            // Activity first: `apply` ends the attempt before its unit exits, so an inactive unit with the attempt
+            // still open afterwards means the apply died.
+            let active = self.blocking(|me| me.systemd.is_active(UPDATE_UNIT)).await?;
+            let open = state::read(&self.layout)?.attempt.filter(|a| a.id == id && matches!(a.step, Step::Applying | Step::RollingBack));
+            let Some(a) = open else {
+                self.lift(id);
+                return Ok(false);
+            };
+            if active {
+                continue;
+            }
+            if self.running.relaunches.fetch_add(1, Ordering::SeqCst) < 3 {
+                eprintln!("update: attempt {id}: the apply unit isn't running; launching it again");
+                if let Err(e) = self.run_apply(&a).await {
+                    eprintln!("update: attempt {id}: launching the apply unit again: {e:#}");
+                }
+                continue;
+            }
+            self.give_up(&a).await?;
+            self.lift(id);
+            return Ok(false);
+        }
+    }
+
+    /// Decision 12's ending, decided on what runs: `Failed` only when the link is `from` and the daemon answers
+    /// `from` (after `live_from(from)` and `swap_current(from)`, which undo a killed apply's retag); else `Repair`
+    /// at the release the link points at, stopping nothing.
+    async fn give_up(self: &Arc<Self>, a: &Attempt) -> anyhow::Result<()> {
+        let from = Release::parse(&a.from)?;
+        let journal = self.blocking(|me| me.systemd.journal_tail(UPDATE_UNIT, 20)).await?;
+        let why = format!("the apply unit kept ending: {}", journal.trim());
+        let runs_from = self.layout.current().as_ref() == Some(&from)
+            && matches!(probe_daemon(&self.root).await, DaemonSeen::Speaks(_, Some(r)) if r == from.as_str());
+        let (id, to) = (a.id.clone(), a.to.clone());
+        self.locked(move |me, s| {
+            if !s.attempt.as_ref().is_some_and(|o| o.id == id && matches!(o.step, Step::Applying | Step::RollingBack)) {
+                return Ok(());
+            }
+            let repair = |why: String| Ending::Repair { why, at: me.layout.current().or_else(|| Release::parse(&to).ok()).unwrap_or_else(|| from.clone()) };
+            let how = if runs_from {
+                match stage::live_from(&*me.docker, &from).and_then(|()| me.layout.swap_current(&from)) {
+                    Ok(()) => Ending::Failed(why),
+                    Err(e) => repair(format!("{why}; {from} couldn't be restored: {e:#}")),
+                }
+            } else {
+                repair(why)
+            };
+            eprintln!("update: attempt {id}: giving up on the apply unit: {how:?}");
+            let Some(ended) = attempt::end_applying(s, &id, how) else { return Ok(()) };
+            state::write(&me.layout, s)?;
+            me.clean_up(&ended, s);
+            Ok(())
+        })
+        .await
     }
 
     /// Attempt `id` while it is open in `fetching`, `building` or `draining`.
@@ -398,7 +719,7 @@ impl Updater {
 
     /// For callers other than the driver: stops attempt `id`'s driver (cancel flag, abort, drain slot) and ends it
     /// with `how`; `false` when it wasn't open any more.
-    #[allow(dead_code)] // used by Task 4
+    #[allow(dead_code)] // used by Task 6 and R2d
     pub(crate) async fn finish(self: &Arc<Self>, id: &str, how: End) -> anyhow::Result<bool> {
         self.stop_driver(id);
         self.end(id, how).await
@@ -415,7 +736,7 @@ impl Updater {
             };
             let Some(a) = ended else { return Ok(false) };
             state::write(&me.layout, s)?;
-            drop(me.running.drain.lock().unwrap().take_if(|d| d.0 == id));
+            me.lift(&id);
             me.clean_up(&a, s);
             eprintln!("update: attempt {id} to {} ended: {how:?}", a.to);
             Ok(true)
@@ -761,6 +1082,7 @@ mod tests {
         up: Arc<Updater>,
         fetch: Arc<FakeFetch>,
         docker: Arc<FakeDocker>,
+        systemd: Arc<FakeSystemd>,
         clock: Clock,
         key: TestKey,
         layout: Layout,
@@ -781,6 +1103,10 @@ mod tests {
     }
 
     fn fixture_with(previous: Option<&str>) -> Fx {
+        build(previous, Running { stop_before: Some(Step::Draining), ..Default::default() }, UpdateTuning::fast())
+    }
+
+    fn build(previous: Option<&str>, running: Running, tuning: UpdateTuning) -> Fx {
         let d = tempfile::tempdir().unwrap();
         let (home, root) = (d.path().join("home"), d.path().join("root"));
         std::fs::create_dir_all(&root).unwrap();
@@ -799,19 +1125,20 @@ mod tests {
         profile(&root, "");
         let (fetch, key, clock) = (Arc::new(FakeFetch::new()), TestKey::new(), Clock::new(T0));
         publish_release(&fetch, SRC, &key, "0.2.0", POLICY);
+        let systemd = Arc::new(FakeSystemd::new(d.path().join("units")));
         let up = Updater {
             root: root.clone(),
             layout: layout.clone(),
             install: Install::Layout { layout: layout.clone(), version: v("0.1.0") },
             docker: docker.clone(),
-            systemd: Arc::new(FakeSystemd::new(d.path().join("units"))),
+            systemd: systemd.clone(),
             fetch: fetch.clone(),
             keys: vec![key.public.clone()],
-            tuning: UpdateTuning::fast(),
+            tuning,
             now: clock.reader(),
-            running: Running { stop_before: Some(Step::Draining), ..Default::default() },
+            running,
         };
-        Fx { _d: d, up: Arc::new(up), fetch, docker, clock, key, layout, root }
+        Fx { _d: d, up: Arc::new(up), fetch, docker, systemd, clock, key, layout, root }
     }
 
     fn fixture() -> Fx {
@@ -1291,6 +1618,437 @@ mod tests {
         assert_eq!(s.manual["0.2.0"], "0.2.0 must be installed by its owner (auto: false)");
         assert!(fx.fetch.asked.lock().unwrap().is_empty());
         assert_eq!(fx.releases(), ["0.1.0"]);
+    }
+
+    // Step 3 and the apply unit's launch (Task 4): an in-process gated daemon on the fixture's root.
+
+    use crate::update::sys::UPDATE_UNIT;
+    use crate::worker::daemon::{socket_path, spawn_gated_with_release, Handle};
+    use crate::worker::ops::Status;
+    use crate::worker::proto::Msg;
+    use crate::worker::testing::{fake_job, Client};
+    use serde_json::json;
+
+    /// The fixture without Task 3's stop: the driver runs on through the drain and the launch.
+    fn live(running: Running) -> Fx {
+        build(None, running, UpdateTuning::fast())
+    }
+
+    fn needed(to: &str, by: By) -> Request {
+        Request { mode: Mode::Needed, ..req(to, by) }
+    }
+
+    /// A gated daemon serving the fixture's root whose hello names release 0.1.0 (decision 12 asks it).
+    async fn daemon(fx: &Fx) -> Handle {
+        spawn_gated_with_release(&fx.root, fx.layout.state_json(), "0.1.0").await.unwrap()
+    }
+
+    fn pause() -> Arc<Pause> {
+        Arc::new(Pause::default())
+    }
+
+    impl Fx {
+        async fn client(&self) -> Client {
+            Client::hello(&socket_path(&self.root)).await
+        }
+
+        fn hold(&self, op: &str) -> PathBuf {
+            self._d.path().join(format!("hold-{op}"))
+        }
+
+        /// Starts agent job `op`, which runs until `end_op(op)`.
+        async fn start_held(&self, c: &mut Client, op: &str) {
+            let mut job = fake_job(&[], 0);
+            job.input["hold"] = json!(self.hold(op));
+            c.send(&Msg::Start { id: op.into(), op: "agent_job".into(), args: serde_json::to_value(job).unwrap() }).await;
+            assert!(matches!(c.recv().await, Some(Msg::Started { status, .. }) if status == "running"), "{op} admitted");
+        }
+
+        fn end_op(&self, op: &str) {
+            std::fs::write(self.hold(op), b"").unwrap();
+        }
+
+        /// `run …` calls on the fake systemd.
+        fn runs(&self) -> Vec<String> {
+            self.systemd.calls.lock().unwrap().iter().filter(|c| c.starts_with("run ")).cloned().collect()
+        }
+
+        async fn until_runs(&self, n: usize) {
+            for _ in 0..1000 {
+                if self.runs().len() >= n {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("never {n} runs: {:?}", self.runs());
+        }
+
+        /// The apply unit stays active once run, and each run records the daemon's running count.
+        fn runs_stay_active(&self, d: &Handle) -> Arc<std::sync::Mutex<Vec<usize>>> {
+            let seen = Arc::new(std::sync::Mutex::new(vec![]));
+            let (s2, daemon) = (seen.clone(), d.daemon.clone());
+            *self.systemd.on_run.lock().unwrap() = Some(Box::new(move |sd: &FakeSystemd, unit: &str| {
+                s2.lock().unwrap().push(daemon.running_count());
+                sd.active.lock().unwrap().insert(unit.to_string());
+            }));
+            seen
+        }
+
+        fn apply_argv(&self, id: &str) -> String {
+            format!("run dat-worker-update {} --root {} worker update apply {id}",
+                self.layout.home.join("releases/0.1.0/dev-agent-team/target/release/dat").display(), self.root.display())
+        }
+
+        async fn until_waiting_for(&self, n: u64) {
+            self.until(&format!("waiting for {n}"), |s| s.attempt.as_ref().is_some_and(|a| a.step == Step::Draining && a.waiting_for == Some(n))).await;
+        }
+
+        async fn until_watching(&self) {
+            for _ in 0..1000 {
+                if self.up.running.watching.load(Ordering::SeqCst) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the watch never started");
+        }
+    }
+
+    async fn try_start(c: &mut Client, op: &str) -> String {
+        c.send(&Msg::Start { id: op.into(), op: "git".into(), args: json!({"wt": "/x", "op": "head"}) }).await;
+        match c.recv().await {
+            Some(Msg::Started { status, .. }) => status,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A start is admitted within 2 s (the daemon lifts a drain once it reads its session's end).
+    async fn until_admitted(c: &mut Client) {
+        for n in 0..100 {
+            let status = try_start(c, &format!("after{n}")).await;
+            if !status.contains("updating:") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("never admitted");
+    }
+
+    /// A start is refused `updating: <to>` within 2 s.
+    async fn until_refused(c: &mut Client, to: &str) {
+        for n in 0..100 {
+            let status = try_start(c, &format!("refused{n}")).await;
+            if status.contains(&format!("updating: {to}")) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("never refused");
+    }
+
+    /// Op `op` ended `done`: never cancelled by the drain or the launch.
+    async fn until_done(d: &Handle, op: &str) {
+        for _ in 0..1000 {
+            match d.daemon.ops.status(op).unwrap() {
+                Some(Status::Running) => tokio::time::sleep(Duration::from_millis(10)).await,
+                other => return assert_eq!(other, Some(Status::Done), "{op}"),
+            }
+        }
+        panic!("{op} never ended");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_needed_drain_waits_for_the_running_op_then_launches_apply() {
+        let fx = live(Running::default());
+        let d = daemon(&fx).await;
+        let at_run = fx.runs_stay_active(&d);
+        let mut c = fx.client().await;
+        fx.start_held(&mut c, "run1").await;
+        let a = fx.start(needed("0.2.0", By::Owner)).await;
+        fx.until_waiting_for(1).await;
+        assert_eq!(fx.up.waiting_for(), Some(1));
+        assert_eq!(try_start(&mut c, "new1").await, "error: updating: 0.2.0, waiting for 1 job");
+        assert_eq!(fx.state().attempt.unwrap().step, Step::Draining, "the op still runs");
+        assert!(fx.runs().is_empty());
+        fx.end_op("run1");
+        until_done(&d, "run1").await;
+        fx.until_runs(1).await;
+        assert_eq!(fx.state().attempt.unwrap().step, Step::Applying);
+        assert_eq!(fx.runs(), [fx.apply_argv(&a.id)]);
+        assert_eq!(*at_run.lock().unwrap(), [0]);
+        assert_eq!(fx.up.waiting_for(), None);
+        assert!(try_start(&mut c, "new2").await.contains("updating: 0.2.0"), "the on-disk gate");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_optional_drain_waits_for_an_idle_moment_and_starts_keep_running_meanwhile() {
+        let fx = live(Running::default());
+        let d = daemon(&fx).await;
+        let at_run = fx.runs_stay_active(&d);
+        let mut c = fx.client().await;
+        fx.start_held(&mut c, "run1").await;
+        fx.start(req("0.2.0", By::Owner)).await;
+        fx.until_waiting_for(1).await;
+        fx.start_held(&mut c, "run2").await;
+        fx.end_op("run1");
+        until_done(&d, "run1").await;
+        fx.until_waiting_for(1).await;
+        assert!(fx.runs().is_empty(), "run2 still runs");
+        fx.end_op("run2");
+        until_done(&d, "run2").await;
+        fx.until_runs(1).await;
+        assert_eq!(fx.state().attempt.unwrap().step, Step::Applying);
+        assert_eq!(*at_run.lock().unwrap(), [0]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn now_upgrades_a_waiting_optional_drain_to_needed() {
+        let fx = live(Running::default());
+        let d = daemon(&fx).await;
+        let at_run = fx.runs_stay_active(&d);
+        let mut c = fx.client().await;
+        fx.start_held(&mut c, "run1").await;
+        fx.start(req("0.2.0", By::Owner)).await;
+        fx.until_waiting_for(1).await;
+        fx.start_held(&mut c, "run2").await;
+        assert!(matches!(fx.up.request(needed("0.2.0", By::Owner)).await, Ok(Outcome::Upgraded(a)) if a.mode == Mode::Needed));
+        until_refused(&mut c, "0.2.0").await;
+        assert_eq!(fx.state().attempt.unwrap().step, Step::Draining);
+        fx.end_op("run1");
+        fx.end_op("run2");
+        until_done(&d, "run1").await;
+        until_done(&d, "run2").await;
+        fx.until_runs(1).await;
+        assert_eq!(*at_run.lock().unwrap(), [0]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_daemon_restart_during_the_drain_re_sends_it() {
+        let granted = pause();
+        let fx = live(Running { granted: Some(granted.clone()), ..Default::default() });
+        let d = daemon(&fx).await;
+        let mut c = fx.client().await;
+        fx.start_held(&mut c, "run1").await;
+        fx.start(needed("0.2.0", By::Owner)).await;
+        fx.until_waiting_for(1).await;
+        // A crash (spec §8 "daemon restarts"), not an update path: the restarted daemon fails run1 (WorkerRestarted).
+        d.kill();
+        let d = daemon(&fx).await;
+        assert_eq!(d.daemon.ops.status("run1").unwrap(), Some(Status::Failed));
+        granted.reached.notified().await;
+        assert_eq!(fx.state().attempt.unwrap().step, Step::Draining, "the gate on disk is still open");
+        let mut c = fx.client().await;
+        assert!(try_start(&mut c, "new1").await.contains("updating: 0.2.0"), "the re-sent drain refuses");
+        granted.go.notify_one();
+        fx.until_runs(1).await;
+        assert_eq!(fx.state().attempt.unwrap().step, Step::Applying);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_systemd_run_fails_the_attempt_and_lifts_the_drain() {
+        let fx = live(Running::default());
+        let _d = daemon(&fx).await;
+        fx.systemd.fail_run.store(true, Ordering::SeqCst);
+        let mut c = fx.client().await;
+        let a = fx.start(needed("0.2.0", By::Owner)).await;
+        let s = fx.until_ended().await;
+        assert!(s.failed["0.2.0"].starts_with("couldn't start the apply unit"), "{:?}", s.failed);
+        assert_eq!(fx.runs(), [fx.apply_argv(&a.id)]);
+        assert!(fx.any_staging().is_empty(), "{:?}", fx.any_staging());
+        assert_eq!(fx.releases(), ["0.1.0"]);
+        until_admitted(&mut c).await;
+        assert!(fx.up.running.drain.lock().unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_launch_failure_and_a_delayed_apply_never_both_win() {
+        // (a) The driver holds state.lock at the pause when the apply starts: the apply waits, then finds nothing open.
+        let hook = pause();
+        let fx = live(Running { launch_failed: Some(hook.clone()), ..Default::default() });
+        let _d = daemon(&fx).await;
+        fx.systemd.fail_run.store(true, Ordering::SeqCst);
+        let mut c = fx.client().await;
+        let a = fx.start(needed("0.2.0", By::Owner)).await;
+        hook.reached.notified().await;
+        let docker_calls = fx.docker.calls.lock().unwrap().len();
+        let (l, id) = (fx.layout.clone(), a.id.clone());
+        let apply = tokio::task::spawn_blocking(move || state::claim_apply(&l, &id, Duration::from_secs(10)));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!apply.is_finished(), "the apply waits for state.lock");
+        assert_eq!(fx.state().attempt.unwrap().step, Step::Applying);
+        hook.go.notify_one();
+        assert!(!apply.await.unwrap().unwrap(), "NotOpen");
+        assert!(!fx.layout.apply_started(&a.id).exists());
+        let s = fx.state();
+        assert!(s.attempt.is_none() && s.failed["0.2.0"].starts_with("couldn't start the apply unit"), "{s:?}");
+        assert_eq!(fx.systemd.calls.lock().unwrap().clone(), [fx.apply_argv(&a.id)], "one launch, nothing else");
+        let after: Vec<String> = fx.docker.calls.lock().unwrap()[docker_calls..].to_vec();
+        assert!(after.iter().all(|c| c.starts_with("untag ") && c.contains(":staging-")), "only the attempt's cleanup: {after:?}");
+        until_admitted(&mut c).await;
+
+        // (b) The apply takes the lock first and writes its marker: the driver ends nothing and watches.
+        let fx = build(None, Running::default(), UpdateTuning { watch: Duration::from_secs(3600), ..UpdateTuning::fast() });
+        let _d = daemon(&fx).await;
+        fx.systemd.fail_run.store(true, Ordering::SeqCst);
+        let claimed = Arc::new(std::sync::Mutex::new(None));
+        let (l, cl) = (fx.layout.clone(), claimed.clone());
+        *fx.systemd.on_run.lock().unwrap() = Some(Box::new(move |_: &FakeSystemd, _: &str| {
+            let s = state::read(&l).unwrap();
+            let id = s.attempt.unwrap().id;
+            *cl.lock().unwrap() = Some(state::claim_apply(&l, &id, Duration::from_secs(10)).unwrap());
+        }));
+        let mut c = fx.client().await;
+        let a = fx.start(needed("0.2.0", By::Owner)).await;
+        fx.until_watching().await;
+        assert_eq!(*claimed.lock().unwrap(), Some(true));
+        assert!(fx.layout.apply_started(&a.id).exists());
+        let s = fx.state();
+        assert_eq!(s.attempt.unwrap().step, Step::Applying);
+        assert!(s.failed.is_empty());
+        assert!(try_start(&mut c, "new1").await.contains("updating: 0.2.0"), "the gate stays closed");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_ambiguous_launch_is_left_to_the_watch() {
+        let fx = live(Running::default());
+        let d = daemon(&fx).await;
+        fx.systemd.fail_run.store(true, Ordering::SeqCst);
+        fx.systemd.active.lock().unwrap().insert(UPDATE_UNIT.into());
+        let mut c = fx.client().await;
+        fx.start(needed("0.2.0", By::Owner)).await;
+        fx.until_watching().await;
+        tokio::time::sleep(Duration::from_millis(100)).await; // five watch periods
+        assert_eq!(fx.runs().len(), 1, "an active unit is left alone");
+        let s = fx.state();
+        assert_eq!(s.attempt.unwrap().step, Step::Applying);
+        assert!(s.failed.is_empty());
+        assert!(try_start(&mut c, "new1").await.contains("updating: 0.2.0"));
+        // The unit ends with the attempt still open: the watch launches it again.
+        fx.systemd.fail_run.store(false, Ordering::SeqCst);
+        fx.runs_stay_active(&d);
+        fx.systemd.active.lock().unwrap().remove(UPDATE_UNIT);
+        fx.until_runs(2).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fx.runs().len(), 2);
+        assert_eq!(fx.state().attempt.unwrap().step, Step::Applying);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_apply_unit_that_dies_is_launched_again_then_the_attempt_ends() {
+        let fx = live(Running::default());
+        let _d = daemon(&fx).await;
+        let kept = fx.kept();
+        let mut c = fx.client().await;
+        let a = fx.start(needed("0.2.0", By::Owner)).await;
+        let s = fx.until_ended().await;
+        assert_eq!(fx.runs(), vec![fx.apply_argv(&a.id); 4], "1 + 3 launches");
+        assert!(s.failed["0.2.0"].starts_with("the apply unit kept ending"), "{:?}", s.failed);
+        assert!(s.repair.is_none());
+        assert_eq!(s.current.as_deref(), Some("0.1.0"));
+        assert_eq!(fx.layout.current(), Some(v("0.1.0")));
+        assert_eq!(fx.kept(), kept, "the live tags are 0.1.0's");
+        until_admitted(&mut c).await;
+        assert!(fx.up.running.drain.lock().unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_upgrade_after_the_grant_never_lifts_the_drain() {
+        let granted = pause();
+        let fx = live(Running { granted: Some(granted.clone()), ..Default::default() });
+        let d = daemon(&fx).await;
+        let at_run = fx.runs_stay_active(&d);
+        let mut c = fx.client().await;
+        fx.start(req("0.2.0", By::Owner)).await;
+        granted.reached.notified().await;
+        assert!(try_start(&mut c, "new1").await.contains("updating: 0.2.0"), "granted");
+        assert!(matches!(fx.up.request(needed("0.2.0", By::Owner)).await, Ok(Outcome::Upgraded(_))));
+        assert!(try_start(&mut c, "new2").await.contains("updating: 0.2.0"), "the granted drain holds");
+        granted.go.notify_one();
+        fx.until_runs(1).await;
+        assert_eq!(*at_run.lock().unwrap(), [0]);
+        assert!(try_start(&mut c, "new3").await.contains("updating: 0.2.0"));
+        assert_eq!(fx.state().attempt.unwrap().step, Step::Applying);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn superseding_during_the_drain_lifts_it() {
+        let fx = live(Running::default());
+        let d = daemon(&fx).await;
+        fx.fetch.fail(&fx.url("0.2.1", MANIFEST), "connection refused");
+        let mut c = fx.client().await;
+        fx.start_held(&mut c, "run1").await;
+        fx.start(needed("0.2.0", By::Controller)).await;
+        fx.until_waiting_for(1).await;
+        assert!(try_start(&mut c, "new1").await.contains("updating: 0.2.0"));
+        let new = fx.start(req("0.2.1", By::Owner)).await;
+        until_admitted(&mut c).await;
+        assert!(fx.up.running.drain.lock().unwrap().is_none());
+        assert_eq!(fx.up.waiting_for(), None);
+        assert_eq!(fx.state().attempt.unwrap().id, new.id);
+        fx.end_op("run1");
+        until_done(&d, "run1").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_quick_reopens_do_not_fail() {
+        let fx = live(Running::default());
+        let d = daemon(&fx).await;
+        fx.runs_stay_active(&d);
+        let mut c = fx.client().await;
+        fx.start_held(&mut c, "run1").await;
+        fx.start(req("0.2.0", By::Owner)).await;
+        fx.until_waiting_for(1).await;
+        assert!(matches!(fx.up.request(needed("0.2.0", By::Owner)).await, Ok(Outcome::Upgraded(_))));
+        fx.up.running.driver.lock().unwrap().as_ref().unwrap().upgrade.send(()).unwrap();
+        until_refused(&mut c, "0.2.0").await;
+        fx.until_waiting_for(1).await;
+        assert_eq!(fx.up.running.errors.load(Ordering::SeqCst), 0);
+        assert!(fx.state().attempt.unwrap().last_error.is_none());
+        fx.end_op("run1");
+        until_done(&d, "run1").await;
+        fx.until_runs(1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lock_timeout_after_the_grant_keeps_the_drain_and_still_applies() {
+        let granted = pause();
+        let fx = live(Running { granted: Some(granted.clone()), ..Default::default() });
+        let d = daemon(&fx).await;
+        fx.runs_stay_active(&d);
+        let mut c = fx.client().await;
+        fx.start(req("0.2.0", By::Owner)).await;
+        granted.reached.notified().await;
+        fx.up.running.lock_wait_ms.store(50, Ordering::SeqCst);
+        let l = fx.layout.clone();
+        let held = tokio::task::spawn_blocking(move || state::lock(&l, Duration::ZERO).unwrap()).await.unwrap();
+        granted.go.notify_one();
+        for _ in 0..1000 {
+            if fx.up.running.errors.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(fx.up.running.errors.load(Ordering::SeqCst) > 0, "the advance never hit the held lock");
+        assert!(try_start(&mut c, "new1").await.contains("updating: 0.2.0"), "the granted drain holds meanwhile");
+        drop(held);
+        fx.until_runs(1).await;
+        assert_eq!(fx.state().attempt.unwrap().step, Step::Applying);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn redrain_re_sends_a_recorded_drain_once() {
+        let fx = fixture();
+        let _d = daemon(&fx).await;
+        fx.up.redrain().await.unwrap(); // nothing recorded: a no-op
+        let mut c = fx.client().await;
+        assert!(!try_start(&mut c, "n0").await.contains("updating:"));
+        let mut s = fx.state();
+        s.attempt = Some(Attempt { mode: Mode::Needed, ..open("999-00000010", Step::Draining, T0) });
+        state::write(&fx.layout, &s).unwrap();
+        fx.up.redrain().await.unwrap();
+        assert!(try_start(&mut c, "n1").await.contains("updating: 0.2.0"));
+        fx.up.redrain().await.unwrap(); // already held by this updater: no second session
+        assert!(fx.up.running.drain.lock().unwrap().as_ref().is_some_and(|d| d.id == "999-00000010"));
     }
 
     #[test]

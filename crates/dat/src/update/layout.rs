@@ -93,7 +93,6 @@ impl Layout {
         self.release(v).join(TREE)
     }
 
-    #[allow(dead_code)] // used by R2c
     pub fn dat(&self, v: &Release) -> PathBuf {
         DAT_IN_TREE.iter().fold(self.asset_root(v), |p, c| p.join(c))
     }
@@ -128,6 +127,11 @@ impl Layout {
     #[allow(dead_code)] // used by R2c
     pub fn healthy(&self, attempt: &str) -> PathBuf {
         self.update_dir().join(format!("healthy-{attempt}"))
+    }
+
+    /// Created by `dat worker update apply <attempt>` under state.lock before it touches anything (decision 26).
+    pub fn apply_started(&self, attempt: &str) -> PathBuf {
+        self.update_dir().join(format!("apply-started-{attempt}"))
     }
 
     /// The release `current` points at (`readlink`), if any: only a `releases/<v>` target, as `swap_current` writes it.

@@ -828,6 +828,12 @@ fn check_ref_branches(branches: &BTreeMap<String, String>, wants: &[String]) -> 
 }
 
 impl Daemon {
+    /// The running count (`live.len()`), for tests outside this module.
+    #[cfg(test)]
+    pub(crate) fn running_count(&self) -> usize {
+        self.live.lock().unwrap().len()
+    }
+
     /// `blob_put` slots free now.
     #[cfg(test)]
     pub(crate) fn blob_slots_free(&self) -> usize {
