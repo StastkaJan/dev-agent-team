@@ -249,8 +249,13 @@ impl Run<'_> {
         let built = self.build_first(&held.state, source_ctxs, &staged).await?;
         if matches!(seen, Running::Drainable) {
             if let Some(v) = self.up_to_date(&held.state, &built, &staged) {
-                self.s.ok("install", &format!("{v} is installed and up to date; the worker keeps running"));
-                return Ok(true);
+                // Only when the running daemon is that release: units started without a daemon-reload after a killed
+                // run may still run an older one, which only the full path replaces.
+                let runs = matches!(daemon_answer(&self.root).await, Ok(DaemonSeen::Speaks(_, Some(r))) if r == v.as_str());
+                if runs {
+                    self.s.ok("install", &format!("{v} is installed and up to date; the worker keeps running"));
+                    return Ok(true);
+                }
             }
         }
         // 4. Quiesce.
@@ -573,8 +578,9 @@ impl Run<'_> {
     }
 
     /// A re-run with nothing to do: the source is the installed release, nothing was built, every live and retained
-    /// tag is right, the units are as written and running, and step 5 would change no state. Then steps 4-5 are
-    /// skipped (no restart for the laptops). `Some(v)` when so.
+    /// tag is right, the units are as written and running, and step 5 would change no state. Then, if the running
+    /// daemon's hello names `v`, steps 4-5 are skipped (no restart for the laptops). `Some(v)` when so. A checkout
+    /// is never a no-op (its hello names no release to compare).
     fn up_to_date(&self, st: &State, built: &Built, staged: &Staged<'_>) -> Option<Release> {
         let (v, _) = self.source.release.as_ref()?;
         let installed = st.current.as_deref() == Some(v.as_str().as_str()) && self.layout.current().as_ref() == Some(v)
@@ -798,6 +804,8 @@ mod tests {
         asked: Mutex<Vec<String>>,
         /// What the restarted daemon answers; `None`: the release state.json names, at once.
         answer: Mutex<Option<DaemonSeen>>,
+        /// Answered once, before `answer`: the daemon that runs before this run restarts anything.
+        first_answer: Mutex<Option<DaemonSeen>>,
         signals: Mutex<Vec<u32>>,
         /// The daemon pid's cmdline names another root.
         foreign: AtomicBool,
@@ -821,7 +829,7 @@ mod tests {
         let release = release.map(|r| (v(r), release_info_for(&v(r), &src).unwrap()));
         Fx {
             _dirs: dirs, root, layout, tree: src.clone(), exe: src.join("target/release/dat"), src, release, docker, systemd,
-            log: Mutex::new(vec![]), asked: Mutex::new(vec![]), answer: Mutex::new(None), signals: Mutex::new(vec![]),
+            log: Mutex::new(vec![]), asked: Mutex::new(vec![]), answer: Mutex::new(None), first_answer: Mutex::new(None), signals: Mutex::new(vec![]),
             foreign: AtomicBool::new(false),
             daemon: Arc::new(Mutex::new(None)),
         }
@@ -867,7 +875,8 @@ mod tests {
         async fn run_on(&self, o: &LocalOpts, ask: Option<&mut (dyn FnMut(&str) -> bool + Send)>, docker: &dyn Docker,
             systemd: &dyn Systemd) -> bool {
             let answer = answering(|_| {
-                let seen = self.answer.lock().unwrap().clone().unwrap_or_else(|| {
+                let first = self.first_answer.lock().unwrap().take();
+                let seen = first.or_else(|| self.answer.lock().unwrap().clone()).unwrap_or_else(|| {
                     DaemonSeen::Speaks(proto::VERSION, state::read(&self.layout).ok().and_then(|s| s.current))
                 });
                 Box::pin(async move { Ok(seen) })
@@ -1054,6 +1063,14 @@ mod tests {
         let mut c = Client::hello(&socket_path(&fx.root)).await;
         c.send(&start("n1")).await;
         assert!(matches!(c.recv().await, Some(Msg::Started { status, .. }) if !status.contains("updating:")), "no drain");
+        // The running daemon is another release (a killed run's units started without a daemon-reload): the full path.
+        fx.systemd.calls.lock().unwrap().clear();
+        *fx.first_answer.lock().unwrap() = Some(DaemonSeen::Speaks(proto::VERSION, Some("0.1.0".into())));
+        assert!(fx.run(&opts(), None).await, "{}", fx.text());
+        assert!(fx.systemctl().contains(&format!("systemctl stop {CONNECTOR_UNIT} {DAEMON_UNIT}")), "{:?}", fx.systemctl());
+        assert!(fx.systemctl().iter().any(|c| c.starts_with("systemctl restart")), "{:?}", fx.systemctl());
+        fx.up().await;
+        fx.systemd.calls.lock().unwrap().clear();
         // A unit that differs is no no-op.
         let edited = fx.unit(CONNECTOR_UNIT).unwrap() + "# edited\n";
         std::fs::write(fx.systemd.unit_dir.join(CONNECTOR_UNIT), edited).unwrap();
