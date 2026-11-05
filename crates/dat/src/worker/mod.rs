@@ -11,6 +11,8 @@ pub mod client;
 pub mod daemon;
 pub mod files;
 pub mod images;
+#[allow(dead_code)] // used by Tasks 4-6
+pub mod link;
 pub mod pipe;
 #[cfg(test)]
 pub(crate) mod testing;

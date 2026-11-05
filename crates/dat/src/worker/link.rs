@@ -1,0 +1,621 @@
+//! The connector layer between a laptop and a paired worker's connector (spec §4.2 steps 4-6,
+//! §6.1, §6.2): JSON control messages beside the RPC bytes, the hello, and the byte pumps.
+
+use anyhow::{anyhow, bail, Result};
+use dat_remote::noise::{Link, Secure, SecureRx, SecureTx};
+use dat_remote::wire::{Frame, MAX_STREAM};
+use dat_remote::ws::WsLink;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+
+/// The connector layer's JSON messages beside the RPC bytes (spec §6.1). One object per message.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ctl {
+    Hello(Hello),
+    Welcome(Welcome),
+    Refuse(Refuse),
+    Ping(u64),
+    Pong(u64),
+    Eof(bool),
+    Pair { controller: String },
+    Paired(Value),
+    Refused { why: String },
+    Unpair {},
+    Unpaired(bool),
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Hello {
+    pub proto: u32,
+    #[serde(default)]
+    pub release: Option<String>,
+    #[serde(default)]
+    pub images: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Welcome {
+    pub worker: String,
+    #[serde(default)]
+    pub release: Option<String>,
+    pub proto: u32,
+}
+
+/// A refusal kind of spec §8 and its fields; `extra` keeps the kind's own (`to`, `waiting_for`, …).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Refuse {
+    pub kind: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, Value>,
+}
+
+/// The worker refused the hello: R1c turns it into `WorkerUpdating` or `WorkerRefused`.
+#[derive(Debug)]
+pub struct Refusal(pub Refuse);
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "worker refused: {}: {}", self.0.kind, self.0.detail)
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+/// Largest connector-layer JSON message (spec §6.1).
+pub const JSON_CAP: usize = 64 << 10;
+/// The encrypted `ping` interval (spec §4.2 step 6).
+pub const PING_EVERY: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(30) };
+/// Bytes queued toward the daemon per connection before the pump stops reading the link (§6.2).
+pub const QUEUE_MAX: usize = 8 << 20;
+/// The laptop's duplex buffer (§6.1).
+pub const DUPLEX: usize = 1 << 20;
+/// The laptop waits this long for `welcome`.
+pub const HELLO_LIMIT: Duration = Duration::from_secs(10);
+/// The worker closes a connection nothing decrypted on for this long (3 missed pings).
+const WORKER_SILENCE: Duration = if cfg!(test) { Duration::from_secs(2) } else { Duration::from_secs(90) };
+/// How long the pump waits for the down task to send a 4401 or hand back its sender.
+const HANDOFF_LIMIT: Duration = Duration::from_secs(5);
+
+/// This dat's release tag (`DAT_RELEASE` at build time), none for a dev build.
+pub fn release() -> Option<String> {
+    option_env!("DAT_RELEASE").map(String::from)
+}
+
+fn frame(m: &Ctl) -> Frame {
+    // These messages always serialize: every map key is a string.
+    Frame::Json(serde_json::to_value(m).unwrap_or_default())
+}
+
+fn parse(v: Value) -> Result<Ctl> {
+    serde_json::from_value(v).map_err(|_| anyhow!("worker link: unexpected message"))
+}
+
+pub async fn send_ctl<L: Link>(s: &mut Secure<L>, m: &Ctl) -> Result<()> {
+    s.send(&frame(m)).await
+}
+
+/// The next connector-layer message; stream bytes or a terminal frame here are an error.
+pub async fn recv_ctl<L: Link>(s: &mut Secure<L>) -> Result<Option<Ctl>> {
+    match s.recv().await? {
+        None => Ok(None),
+        Some(Frame::Json(v)) => parse(v).map(Some),
+        Some(_) => bail!("worker link: unexpected bytes on the connector layer"),
+    }
+}
+
+/// Laptop: send `hello`, wait for `welcome` (or `Refusal`) within `HELLO_LIMIT`.
+pub async fn client_hello<L: Link>(s: &mut Secure<L>, hello: &Hello) -> Result<Welcome> {
+    send_ctl(s, &Ctl::Hello(hello.clone())).await?;
+    let answer = tokio::time::timeout(HELLO_LIMIT, recv_ctl(s))
+        .await
+        .map_err(|_| anyhow!("the worker didn't answer the connector hello in {} s", HELLO_LIMIT.as_secs()))??;
+    match answer {
+        Some(Ctl::Welcome(w)) => Ok(w),
+        Some(Ctl::Refuse(r)) => Err(Refusal(r).into()),
+        _ => bail!("the worker closed the connection during the connector hello"),
+    }
+}
+
+type Queued = (Vec<u8>, OwnedSemaphorePermit);
+
+/// The pump's queue toward the daemon's socket, bounded in bytes.
+pub(crate) struct ByteQueue {
+    max: usize,
+    room: Arc<Semaphore>,
+    tx: Mutex<Option<mpsc::UnboundedSender<Queued>>>,
+    rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<Queued>>,
+}
+
+impl ByteQueue {
+    pub(crate) fn new(max: usize) -> ByteQueue {
+        let (tx, rx) = mpsc::unbounded_channel();
+        ByteQueue { max, room: Arc::new(Semaphore::new(max)), tx: Mutex::new(Some(tx)), rx: tokio::sync::Mutex::new(rx) }
+    }
+
+    /// Room for `len` bytes; cancel-safe. A chunk over `max` is a bug (parts are at most
+    /// `MAX_STREAM`), so it is clamped rather than waited on forever.
+    pub(crate) async fn reserve(&self, len: usize) -> OwnedSemaphorePermit {
+        debug_assert!(len <= self.max, "a {len}-byte chunk over the {}-byte queue", self.max);
+        let n = len.min(self.max) as u32;
+        self.room.clone().acquire_many_owned(n).await.expect("the semaphore is never closed")
+    }
+
+    /// Queue bytes room was reserved for; dropped once the queue is closed.
+    pub(crate) fn send_reserved(&self, bytes: Vec<u8>, permit: OwnedSemaphorePermit) {
+        if let Some(tx) = self.tx.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let _ = tx.send((bytes, permit));
+        }
+    }
+
+    /// Waits for room, then queues.
+    pub(crate) async fn push(&self, bytes: Vec<u8>) {
+        let permit = self.reserve(bytes.len()).await;
+        self.send_reserved(bytes, permit);
+    }
+
+    /// No more bytes: `pop` returns `None` once the queued ones are taken.
+    pub(crate) fn close(&self) {
+        self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+
+    /// The next chunk (its room is freed), or `None` once closed and empty.
+    pub(crate) async fn pop(&self) -> Option<Vec<u8>> {
+        self.rx.lock().await.recv().await.map(|(b, _room)| b)
+    }
+}
+
+/// Why a worker pump ended.
+pub enum Ended<S> {
+    Closed,
+    Revoked,
+    Unpair(SecureTx<S>),
+}
+
+/// What the worker's down task sends or does besides the daemon's bytes.
+enum Down {
+    Pong(u64),
+    /// Close the link with 4401 `unknown controller`, then end.
+    Revoke,
+    /// End and hand the sender back.
+    Stop,
+}
+
+enum UpEnd {
+    Closed,
+    Unpair,
+}
+
+/// The worker's liveness view of the laptop: when a message last decrypted, and whether the
+/// up task is waiting on its own queue (our backpressure, not the laptop's silence).
+struct Watch {
+    base: Instant,
+    heard_ms: AtomicU64,
+    waiting: AtomicBool,
+}
+
+impl Watch {
+    fn note(&self, at: Instant) {
+        let ms = at.saturating_duration_since(self.base).as_millis() as u64;
+        self.heard_ms.fetch_max(ms, Ordering::SeqCst);
+    }
+
+    fn silent(&self) -> bool {
+        if self.waiting.load(Ordering::SeqCst) {
+            return false;
+        }
+        let now = self.base.elapsed().as_millis() as u64;
+        now.saturating_sub(self.heard_ms.load(Ordering::SeqCst)) > WORKER_SILENCE.as_millis() as u64
+    }
+}
+
+/// Laptop → daemon: reads the link without ever waiting on the down direction.
+async fn worker_up<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mut rx: SecureRx<S>,
+    queue: Arc<ByteQueue>,
+    replies: mpsc::Sender<Down>,
+    watch: Arc<Watch>,
+) -> UpEnd {
+    let mut eof = false;
+    loop {
+        let f = rx.recv().await;
+        watch.note(rx.last_decrypted());
+        match f {
+            Ok(Some(Frame::Stream(b))) if !eof => {
+                watch.waiting.store(true, Ordering::SeqCst);
+                queue.push(b).await;
+                watch.waiting.store(false, Ordering::SeqCst);
+                // The laptop couldn't be heard while we didn't read: its silence starts now.
+                watch.note(Instant::now());
+            }
+            Ok(Some(Frame::Json(v))) => match parse(v) {
+                // Never wait on the down direction: with 8 pongs pending, the next ping is answered.
+                Ok(Ctl::Ping(n)) => {
+                    let _ = replies.try_send(Down::Pong(n));
+                }
+                Ok(Ctl::Eof(true)) if !eof => {
+                    eof = true;
+                    queue.close();
+                }
+                Ok(Ctl::Unpair {}) => return UpEnd::Unpair,
+                _ => return UpEnd::Closed,
+            },
+            _ => return UpEnd::Closed,
+        }
+    }
+}
+
+/// The queue into the daemon's socket; the laptop's EOF becomes the socket's half-close.
+async fn worker_write(queue: Arc<ByteQueue>, mut w: tokio::net::unix::OwnedWriteHalf) -> std::io::Result<()> {
+    while let Some(b) = queue.pop().await {
+        w.write_all(&b).await?;
+    }
+    w.shutdown().await
+}
+
+/// Daemon → laptop, plus pongs and the pump's orders. The only task that awaits `tx.send`.
+async fn worker_down<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mut tx: SecureTx<S>,
+    mut r: tokio::net::unix::OwnedReadHalf,
+    mut orders: mpsc::Receiver<Down>,
+) -> Option<SecureTx<S>> {
+    let mut buf = vec![0u8; MAX_STREAM];
+    let mut eof = false;
+    loop {
+        let f = tokio::select! {
+            n = r.read(&mut buf), if !eof => match n {
+                Ok(0) => {
+                    eof = true;
+                    frame(&Ctl::Eof(true))
+                }
+                Ok(n) => Frame::Stream(buf[..n].to_vec()),
+                Err(_) => return None,
+            },
+            o = orders.recv() => match o {
+                Some(Down::Pong(n)) => frame(&Ctl::Pong(n)),
+                Some(Down::Revoke) => {
+                    tx.refuse("unknown controller").await;
+                    return None;
+                }
+                Some(Down::Stop) => return Some(tx),
+                None => return None,
+            },
+        };
+        if tx.send(&f).await.is_err() {
+            return None;
+        }
+    }
+}
+
+/// Worker: Noise ⇄ connector.sock until either side ends, `revoked` fires, or the laptop sends `unpair`.
+/// Two independent directions (round-2 N3): neither a full queue toward the daemon nor a
+/// blocked send toward the laptop ever stops the other direction.
+pub async fn worker_pump<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mut s: Secure<WsLink<S>>,
+    sock: tokio::net::UnixStream,
+    revoked: impl Future<Output = ()> + Send,
+) -> Ended<S> {
+    s.cap_json(JSON_CAP);
+    let (tx, rx) = s.split();
+    let (sr, sw) = sock.into_split();
+    let watch = Arc::new(Watch { base: Instant::now(), heard_ms: AtomicU64::new(0), waiting: AtomicBool::new(false) });
+    let queue = Arc::new(ByteQueue::new(QUEUE_MAX));
+    let (orders, orders_rx) = mpsc::channel(8);
+    let mut up = tokio::spawn(worker_up(rx, queue.clone(), orders.clone(), watch.clone()));
+    let mut writer = tokio::spawn(worker_write(queue, sw));
+    let mut down = tokio::spawn(worker_down(tx, sr, orders_rx));
+    let mut written = false;
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY);
+    tokio::pin!(revoked);
+    // Every arm that awaits `down` breaks out, so it is never polled after it completed.
+    let end = loop {
+        tokio::select! {
+            _ = &mut revoked => {
+                let _ = tokio::time::timeout(HANDOFF_LIMIT, async {
+                    if orders.send(Down::Revoke).await.is_ok() {
+                        let _ = (&mut down).await;
+                    }
+                })
+                .await;
+                break Ended::Revoked;
+            }
+            u = &mut up => {
+                if let Ok(UpEnd::Unpair) = u {
+                    let handoff = tokio::time::timeout(HANDOFF_LIMIT, async {
+                        orders.send(Down::Stop).await.ok()?;
+                        (&mut down).await.ok().flatten()
+                    });
+                    if let Ok(Some(tx)) = handoff.await {
+                        break Ended::Unpair(tx);
+                    }
+                }
+                break Ended::Closed;
+            }
+            w = &mut writer, if !written => match w {
+                Ok(Ok(())) => written = true,
+                _ => break Ended::Closed,
+            },
+            _ = &mut down => break Ended::Closed,
+            _ = tick.tick() => if watch.silent() {
+                break Ended::Closed;
+            },
+        }
+    };
+    up.abort();
+    writer.abort();
+    down.abort();
+    end
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Duplex → the laptop's link, plus a `ping` every `PING_EVERY`. Says on `half` once the
+/// duplex's EOF went out.
+async fn client_up<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mut tx: SecureTx<S>,
+    mut r: tokio::io::ReadHalf<tokio::io::DuplexStream>,
+    half: mpsc::Sender<()>,
+) {
+    let mut buf = vec![0u8; MAX_STREAM];
+    let mut eof = false;
+    let mut pings = 0u64;
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY);
+    loop {
+        let (f, last) = tokio::select! {
+            n = r.read(&mut buf), if !eof => match n {
+                Ok(0) | Err(_) => {
+                    eof = true;
+                    (frame(&Ctl::Eof(true)), true)
+                }
+                Ok(n) => (Frame::Stream(buf[..n].to_vec()), false),
+            },
+            _ = tick.tick() => {
+                pings += 1;
+                (frame(&Ctl::Ping(pings)), false)
+            }
+        };
+        if tx.send(&f).await.is_err() {
+            return;
+        }
+        if last {
+            let _ = half.send(()).await;
+        }
+    }
+}
+
+/// The laptop's link → duplex. Notes each decrypted message in `heard`; says on `half` that the
+/// worker's EOF arrived. A blocked duplex write stops reading the link, never the up direction.
+async fn client_down<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mut rx: SecureRx<S>,
+    mut w: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    heard: Arc<AtomicU64>,
+    half: mpsc::Sender<()>,
+) {
+    loop {
+        let f = rx.recv().await;
+        let ago = rx.last_decrypted().elapsed().as_millis() as u64;
+        heard.fetch_max(now_ms().saturating_sub(ago), Ordering::SeqCst);
+        match f {
+            Ok(Some(Frame::Stream(b))) => {
+                if w.write_all(&b).await.is_err() {
+                    return;
+                }
+            }
+            Ok(Some(Frame::Json(v))) => match parse(v) {
+                Ok(Ctl::Pong(_)) => {}
+                Ok(Ctl::Eof(true)) => {
+                    let _ = w.shutdown().await;
+                    let _ = half.send(()).await;
+                }
+                _ => return,
+            },
+            _ => return,
+        }
+    }
+}
+
+/// Laptop: Noise ⇄ the far half of a duplex; `heard` holds the ms (unix) of the last decrypted message.
+pub async fn client_pump<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    s: Secure<WsLink<S>>,
+    near: tokio::io::DuplexStream,
+    heard: Arc<AtomicU64>,
+) {
+    let (tx, rx) = s.split();
+    let (r, w) = tokio::io::split(near);
+    let (half, mut halves) = mpsc::channel::<()>(2);
+    let mut up = tokio::spawn(client_up(tx, r, half.clone()));
+    let mut down = tokio::spawn(client_down(rx, w, heard, half));
+    // Both EOFs crossed: the connection is done, and dropping it closes the link.
+    let mut done = 0;
+    loop {
+        tokio::select! {
+            _ = &mut up => break,
+            _ = &mut down => break,
+            Some(()) = halves.recv() => {
+                done += 1;
+                if done == 2 {
+                    break;
+                }
+            }
+        }
+    }
+    up.abort();
+    down.abort();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dat_remote::noise::{Keypair, Purpose};
+    use dat_remote::wire::Frame;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+    /// (laptop end, worker end) of one worker-purpose IK channel over a loopback WebSocket. The
+    /// pumps take `Secure<WsLink<S>>`; `dat` doesn't depend on tokio-tungstenite, so the
+    /// stream types stay `impl`.
+    async fn secure_pair() -> (
+        Secure<WsLink<impl AsyncRead + AsyncWrite + Unpin + Send + 'static>>,
+        Secure<WsLink<impl AsyncRead + AsyncWrite + Unpin + Send + 'static>>,
+    ) {
+        let (worker, laptop) = (Keypair::generate(), Keypair::generate());
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let wk = worker.clone();
+        let srv = tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let link = dat_remote::ws::accept_path(s, "/v1/worker").await.unwrap();
+            match dat_remote::noise::accept(link, &wk, Purpose::Worker, |_, _| Ok(()), || None).await.unwrap() {
+                dat_remote::noise::Accepted::Device(s, _) => s,
+                _ => panic!("a device handshake"),
+            }
+        });
+        let link = dat_remote::ws::dial_path(&addr, "/v1/worker").await.unwrap();
+        let cl = dat_remote::noise::connect_ik(link, &laptop, &worker.public, Purpose::Worker).await.unwrap();
+        (cl, srv.await.unwrap())
+    }
+
+    const T: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn connector_messages_have_fixed_spellings() {
+        let j = |m: &Ctl| serde_json::to_value(m).unwrap();
+        assert_eq!(
+            j(&Ctl::Hello(Hello { proto: 3, release: Some("0.1.0-alpha.6".into()), images: [("dat/agent-base".into(), "sha".into())].into() })),
+            json!({"hello": {"proto": 3, "release": "0.1.0-alpha.6", "images": {"dat/agent-base": "sha"}}})
+        );
+        assert_eq!(j(&Ctl::Welcome(Welcome { worker: "desk-pc".into(), release: None, proto: 3 })), json!({"welcome": {"worker": "desk-pc", "release": null, "proto": 3}}));
+        let r: Ctl = serde_json::from_value(json!({"refuse": {"kind": "updating", "detail": "", "to": "0.1.0-alpha.7", "waiting_for": 2}})).unwrap();
+        let Ctl::Refuse(r) = r else { panic!() };
+        assert_eq!((r.kind.as_str(), r.extra["waiting_for"].as_u64()), ("updating", Some(2)));
+        assert_eq!(j(&Ctl::Eof(true)), json!({"eof": true}));
+        assert_eq!(j(&Ctl::Pair { controller: "laptop".into() }), json!({"pair": {"controller": "laptop"}}));
+        assert_eq!(j(&Ctl::Unpair {}), json!({"unpair": {}}));
+        assert_eq!(j(&Ctl::Ping(4)), json!({"ping": 4}));
+    }
+
+    #[tokio::test]
+    async fn bytes_cross_both_pumps_in_order_with_eof_both_ways() {
+        let (laptop, worker) = secure_pair().await;
+        let (sock_daemon, sock_conn) = tokio::net::UnixStream::pair().unwrap();
+        let (near, far) = tokio::io::duplex(DUPLEX);
+        let heard = Arc::new(AtomicU64::new(0));
+        let wp = tokio::spawn(async move { matches!(worker_pump(worker, sock_conn, std::future::pending()).await, Ended::Closed) });
+        let cp = tokio::spawn(client_pump(laptop, far, heard.clone()));
+        let (mut nr, mut nw) = tokio::io::split(near);
+        let (mut dr, mut dw) = sock_daemon.into_split();
+        let up: Vec<u8> = (0..(4u32 << 20) + 17).map(|i| (i % 251) as u8).collect(); // a 4 MiB RPC line spans ~64 parts
+        let up2 = up.clone();
+        let writer = tokio::spawn(async move {
+            nw.write_all(&up2).await.unwrap();
+            nw.shutdown().await.unwrap();
+        });
+        let mut got = vec![];
+        tokio::time::timeout(T, dr.read_to_end(&mut got)).await.unwrap().unwrap();
+        assert_eq!(got, up, "laptop → daemon, then the laptop's EOF as the socket's");
+        dw.write_all(b"pong\n").await.unwrap();
+        dw.shutdown().await.unwrap();
+        let mut back = vec![];
+        tokio::time::timeout(T, nr.read_to_end(&mut back)).await.unwrap().unwrap();
+        assert_eq!(back, b"pong\n");
+        writer.await.unwrap();
+        assert!(tokio::time::timeout(T, wp).await.unwrap().unwrap());
+        tokio::time::timeout(T, cp).await.unwrap().unwrap();
+        assert!(heard.load(Ordering::SeqCst) > 0, "decrypted messages were noted");
+    }
+
+    #[tokio::test]
+    async fn the_worker_layer_refuses_terminal_frames_and_big_json() {
+        for bad in [Frame::Term { session: 1, data: vec![1] }, Frame::Json(json!({"ping": "x".repeat(70_000)}))] {
+            let (mut laptop, worker) = secure_pair().await;
+            let (_d, sock) = tokio::net::UnixStream::pair().unwrap();
+            let wp = tokio::spawn(async move { matches!(worker_pump(worker, sock, std::future::pending()).await, Ended::Closed) });
+            laptop.send(&bad).await.unwrap();
+            assert!(tokio::time::timeout(T, wp).await.unwrap().unwrap(), "{bad:?} ends the connection");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_revoked_connection_is_closed_with_4401() {
+        let (mut laptop, worker) = secure_pair().await;
+        let (_d, sock) = tokio::net::UnixStream::pair().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let wp = tokio::spawn(async move {
+            matches!(
+                worker_pump(worker, sock, async {
+                    let _ = rx.await;
+                })
+                .await,
+                Ended::Revoked
+            )
+        });
+        tx.send(()).unwrap();
+        assert!(tokio::time::timeout(T, wp).await.unwrap().unwrap());
+        let e = tokio::time::timeout(T, laptop.recv()).await.unwrap().unwrap_err();
+        assert!(e.downcast_ref::<dat_remote::ws::Refused>().is_some_and(|r| r.0 == "unknown controller"), "{e:#}");
+    }
+
+    #[tokio::test]
+    async fn pings_are_answered_beside_the_stream() {
+        let (mut laptop, worker) = secure_pair().await;
+        let (_d, sock) = tokio::net::UnixStream::pair().unwrap();
+        let wp = tokio::spawn(worker_pump(worker, sock, std::future::pending()));
+        send_ctl(&mut laptop, &Ctl::Ping(7)).await.unwrap();
+        assert_eq!(tokio::time::timeout(T, recv_ctl(&mut laptop)).await.unwrap().unwrap(), Some(Ctl::Pong(7)));
+        wp.abort();
+        let _ = wp.await;
+    }
+
+    #[tokio::test]
+    async fn the_queue_toward_the_daemon_is_bounded() {
+        let q = ByteQueue::new(QUEUE_MAX);
+        q.push(vec![0; QUEUE_MAX - 10]).await;
+        let full = tokio::time::timeout(Duration::from_millis(200), q.push(vec![0; 11])).await;
+        assert!(full.is_err(), "the pump stops reading the relay leg once 8 MiB wait");
+        assert_eq!(q.pop().await.map(|b| b.len()), Some(QUEUE_MAX - 10));
+        tokio::time::timeout(T, q.push(vec![0; 11])).await.unwrap();
+    }
+
+    /// A full queue toward a daemon that doesn't read must not stop the daemon → laptop direction.
+    #[tokio::test]
+    async fn a_full_up_queue_still_carries_bytes_down() {
+        let (laptop, worker) = secure_pair().await;
+        let (sock_daemon, sock_conn) = tokio::net::UnixStream::pair().unwrap();
+        let (near, far) = tokio::io::duplex(DUPLEX);
+        let wp = tokio::spawn(worker_pump(worker, sock_conn, std::future::pending()));
+        let cp = tokio::spawn(client_pump(laptop, far, Arc::new(AtomicU64::new(0))));
+        let (mut nr, mut nw) = tokio::io::split(near);
+        let (_dr, mut dw) = sock_daemon.into_split(); // the "daemon" never reads up
+        // Far more than the queue plus every socket and duplex buffer on the way can hold.
+        let up = tokio::spawn(async move {
+            let _ = nw.write_all(&vec![1u8; QUEUE_MAX + (64 << 20)]).await;
+            nw
+        });
+        let down: Vec<u8> = (0..(2u32 << 20)).map(|i| (i % 251) as u8).collect();
+        let d2 = down.clone();
+        let writer = tokio::spawn(async move {
+            dw.write_all(&d2).await.unwrap();
+            dw
+        });
+        let mut got = vec![0u8; down.len()];
+        tokio::time::timeout(Duration::from_secs(10), nr.read_exact(&mut got)).await.expect("down bytes arrive while the up queue is full").unwrap();
+        assert_eq!(got, down);
+        for h in [wp.abort_handle(), cp.abort_handle(), up.abort_handle(), writer.abort_handle()] {
+            h.abort()
+        }
+    }
+}
