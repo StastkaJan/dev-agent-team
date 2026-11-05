@@ -1214,9 +1214,25 @@ impl App {
         // WAITING_HOST) left it running. Never waits: its pending marker is written now and the
         // cancel goes out in the background, or once the worker answers. Before DONE: a crash
         // here leaves the run and its stop request to do this again, and a workers-save sees
-        // either the unfinished run or the marker (it reads them in that order).
+        // either the unfinished run or the marker (it reads them in that order). A cancel that
+        // can't be made durable keeps the run, its op and the stop request: the next step tries
+        // again (no worker needed). A machine that can't be resolved (a hand-removed worker)
+        // has nowhere to queue it: the stop goes on, as before.
         let exec = match &op {
-            Some(r) => Some(self.cancel_left_op(&ctx, r).await),
+            Some(r) => {
+                let exec = self.op_executor(&ctx, r);
+                if let (Ok(x), None) = (&exec, &r.outcome) {
+                    if let Err(e) = x.cancel(&r.op).await {
+                        let on = r.worker.clone().unwrap_or_else(|| self.run_host(&ctx).name().to_string());
+                        let e = e.context(format!("couldn't queue the cancel of {} on {on}", r.op));
+                        let (_, _, mut saved) = self.load(key)?;
+                        saved.note = Some(format!("Stopping: {e:#}; retried until it can be queued"));
+                        self.save_ctx(key, &saved)?;
+                        return Err(e);
+                    }
+                }
+                Some(exec)
+            }
             None => None,
         };
         #[cfg(test)]
@@ -1929,14 +1945,19 @@ impl App {
     /// Cancels op `r` on the machine it runs on (its recorded worker, else the run's), unless it
     /// already ended. Returns that machine's executor, for the ack.
     async fn cancel_left_op(&self, ctx: &Ctx, r: &RemoteOp) -> Result<Arc<dyn Executor>> {
-        let exec: Arc<dyn Executor> = match &r.worker {
-            Some(w) => self.remote(w)?,
-            None => self.executor(ctx)?,
-        };
+        let exec = self.op_executor(ctx, r)?;
         if r.outcome.is_none() {
             exec.cancel(&r.op).await?;
         }
         Ok(exec)
+    }
+
+    /// The machine op `r` runs on: its recorded worker, else the run's.
+    fn op_executor(&self, ctx: &Ctx, r: &RemoteOp) -> Result<Arc<dyn Executor>> {
+        Ok(match &r.worker {
+            Some(w) => self.remote(w)?,
+            None => self.executor(ctx)?,
+        })
     }
 
     /// The run stays where it is: the reason goes in its note and a `move_refused` event, and
@@ -5753,6 +5774,56 @@ mod tests {
         assert_eq!(host_wait_title("K-1", "desk", "unreachable: timed out"), "K-1: desk isn't answering");
         assert_eq!(host_wait_title("K-1", "desk", "offline (relay unreachable)"), "K-1: desk isn't answering");
         assert_eq!(host_wait_title("K-1", "desk", "draining: it takes no new runs"), "K-1: waiting for desk");
+    }
+
+    /// A cancel that can't be made durable (its pending-cancel path is unwritable) keeps the
+    /// run from being DONE: the op and the stop request stay, a rename of the worker is
+    /// refused, and once the path is writable the stop completes with the marker written.
+    #[tokio::test]
+    async fn a_stop_whose_cancel_cant_be_queued_waits_and_retries() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "workers:\n  w: {root: /unused, command: ['true']}\n", "{}\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let issue: Issue = serde_json::from_str(r#"{"key":"S-3","summary":"test"}"#).unwrap();
+        enqueue(&conn, &issue, "test").unwrap();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        let (_, _, mut ctx) = app.load("S-3").unwrap();
+        ctx.worker = Some("w".into());
+        ctx.remote_op = Some(RemoteOp { op: "op-f".into(), job: "S-3-lead-x".into(), role: "lead".into(), worker: Some("w".into()), ..Default::default() });
+        app.save("S-3", IssueState::Detected, IssueState::WaitingHost, Some(IssueState::Planning), &ctx).unwrap();
+        // `w` paired in the saved settings, for the rename (the app keeps its loaded entry).
+        std::fs::write(tmp.path().join("config/active_profile"), "t").unwrap();
+        std::fs::write(tmp.path().join("config/local/t/profile.yaml"), "workers:\n  w:\n    root: /unused\n    paired: \
+            {key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=, direct: '127.0.0.1:9'}\n").unwrap();
+        let rename = |root: &Path| -> Result<Value> {
+            let conn = db::open(&root.join("data/state.db"))?;
+            let v = crate::settings::workers_read(root)?;
+            let mut rows = v["workers"].as_array().unwrap().clone();
+            rows[0]["name"] = json!("w2");
+            crate::settings::workers_save(root, &conn, json!({"profile": v["profile"], "revision": v["revision"], "workers": rows}))
+        };
+        // The marker can't be written: its directory is a file.
+        let dir = tmp.path().join("data/workers/w/pending-cancels");
+        std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        std::fs::write(&dir, "").unwrap();
+        app.db(|c| db::request_stop(c, "S-3")).unwrap();
+        let e = tokio::time::timeout(std::time::Duration::from_secs(5), app.step_cancellable("S-3")).await
+            .expect("no wait for the worker").unwrap_err();
+        assert!(format!("{e:#}").contains("op-f"), "{e:#}");
+        let (state, _, saved) = app.load("S-3").unwrap();
+        assert_eq!(state, IssueState::WaitingHost, "not DONE without a durable cancel");
+        assert_eq!(saved.remote_op.map(|r| r.op).as_deref(), Some("op-f"));
+        assert!(saved.note.unwrap_or_default().contains("couldn't queue the cancel of op-f on w"));
+        let stops: i64 = app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM stop_requests WHERE key='S-3'", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(stops, 1, "the stop is retried");
+        assert!(format!("{:#}", rename(tmp.path()).unwrap_err()).contains("unfinished run"));
+        // Writable again: the stop completes, the cancel queued.
+        std::fs::remove_file(&dir).unwrap();
+        app.step_cancellable("S-3").await.unwrap();
+        let (state, _, saved) = app.load("S-3").unwrap();
+        assert_eq!((state, saved.remote_op.is_none()), (IssueState::Done, true));
+        assert!(dir.join("op-f").exists());
+        assert!(format!("{:#}", rename(tmp.path()).unwrap_err()).contains("w has 1 cancel waiting to be delivered"));
     }
 
     #[test]
