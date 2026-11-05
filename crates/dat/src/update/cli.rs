@@ -58,16 +58,22 @@ pub fn release_policy(root: &Path, version: &str) -> anyhow::Result<serde_json::
 /// The layout `setup --local` works on: `Layout::of_exe(exe)` when the running binary already
 /// sits in a managed layout (a re-run, or a retained older release), else `Layout::from_env` with
 /// the given variables (a newly unpacked tarball). Pure: tests pass the exe path and the env.
-/// `of_exe` counts only when that home really is a managed layout (its `update/state.json` exists and
-/// `current` is a symlink): a tarball unpacked to `~/releases/0.3.0/` has the path's shape, but `~` is no home.
+/// `of_exe` counts only when that home is a managed layout: a tarball unpacked to `~/releases/0.3.0/` has the
+/// path's shape, but neither `update/state.json` nor `current`, so `~` is no home. A damaged home is never swapped
+/// for another (its downgrade checks would be skipped): with state.json and no `current` it is used (setup's
+/// `follow_state` restores the link); a `current` that isn't a symlink, or one without state.json, is refused.
 /// The variables are `OsString`s, so a non-UTF-8 home works as in `Layout::from_env`.
 pub fn local_layout(exe: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> anyhow::Result<Layout> {
-    let managed = Layout::of_exe(exe).filter(|l| {
-        l.state_json().exists() && std::fs::symlink_metadata(l.current_link()).is_ok_and(|m| m.file_type().is_symlink())
-    });
-    match managed {
-        Some(l) => Ok(l),
-        None => Layout::from_vars(env),
+    let Some(l) = Layout::of_exe(exe) else { return Layout::from_vars(env) };
+    let state = l.state_json().exists();
+    let current = std::fs::symlink_metadata(l.current_link()).ok().map(|m| m.file_type().is_symlink());
+    match (state, current) {
+        (false, None) => Layout::from_vars(env),
+        (_, Some(false)) => bail!("{} is not a symlink: move it aside and run this again (setup re-creates it from {})",
+            l.current_link().display(), l.state_json().display()),
+        (false, Some(true)) => bail!("{} is a worker home whose update/state.json is missing: restore it, or run `setup --local` \
+            from a release tarball unpacked outside {}", l.home.display(), l.home.display()),
+        (true, _) => Ok(l),
     }
 }
 
@@ -307,13 +313,20 @@ mod tests {
         crate::update::testing::tree(&home.join("releases/0.3.0/dev-agent-team"));
         let env = |k: &str| (k == "DAT_WORKER_HOME").then(|| std::ffi::OsString::from("/x/home"));
         assert_eq!(local_layout(&exe, &env).unwrap(), Layout { home: "/x/home".into() });
-        // state.json alone, or `current` alone, isn't enough either.
+        // state.json without `current` is a managed home that lost its link: setup's follow_state heals it.
         let l = Layout { home: home.clone() };
         crate::update::state::write(&l, &crate::update::state::State::default()).unwrap();
-        assert_eq!(local_layout(&exe, &env).unwrap(), Layout { home: "/x/home".into() });
+        assert_eq!(local_layout(&exe, &env).unwrap(), l);
+        // A `current` that isn't a symlink: refused, never another home.
+        std::fs::write(l.current_link(), "x").unwrap();
+        let e = format!("{:#}", local_layout(&exe, &env).unwrap_err());
+        assert!(e.contains("is not a symlink") && e.contains(&home.display().to_string()), "{e}");
+        // `current` without state.json: refused too (that home's downgrade checks would read an empty state).
         std::fs::remove_file(l.state_json()).unwrap();
+        std::fs::remove_file(l.current_link()).unwrap();
         l.swap_current(&version::Release::parse("0.3.0").unwrap()).unwrap();
-        assert_eq!(local_layout(&exe, &env).unwrap(), Layout { home: "/x/home".into() });
+        let e = format!("{:#}", local_layout(&exe, &env).unwrap_err());
+        assert!(e.contains("update/state.json is missing"), "{e}");
     }
 
     #[tokio::test]
@@ -335,9 +348,11 @@ mod tests {
         l.swap_current(&v("0.3.0")).unwrap();
         state::write(&l, &State { root: Some(root.clone()), current: Some("0.3.0".into()), previous: Some("0.2.0".into()),
             ..Default::default() }).unwrap();
-        // The retained 0.2.0 binary, run by hand: it finds this home by itself.
+        // The retained 0.2.0 binary, run by hand: it finds this home by itself, also with `current` lost.
         let exe = l.dat(&v("0.2.0"));
         assert_eq!(local_layout(&exe, &|_| None).unwrap(), l);
+        std::fs::remove_file(l.current_link()).unwrap();
+        assert_eq!(local_layout(&exe, &|k| (k == "HOME").then(|| base.join("owner").into())).unwrap(), l);
         let asset_root = l.asset_root(&v("0.2.0"));
         let source = Source { asset_root: asset_root.clone(), exe: exe.clone(), release: Some((v("0.2.0"), release_info_for(&v("0.2.0"), &asset_root).unwrap())) };
 
@@ -373,6 +388,6 @@ mod tests {
         assert!(systemd.calls.lock().unwrap().is_empty());
         let s = state::read(&l).unwrap();
         assert_eq!((s.current.as_deref(), s.previous.as_deref()), (Some("0.3.0"), Some("0.2.0")));
-        assert_eq!(l.current(), Some(v("0.3.0")));
+        assert_eq!(l.current(), Some(v("0.3.0")), "the link follows the state again");
     }
 }
