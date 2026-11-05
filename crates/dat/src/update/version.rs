@@ -77,8 +77,21 @@ mod tests {
 
     #[test]
     fn a_release_is_a_bare_version() {
-        for bad in ["v0.1.0", "0.1.0+build.5", "0.1", "../0.1.0", "0.1.0/x", "", &"1".repeat(65)] {
+        for bad in ["v0.1.0", "0.1.0+build.5", "0.1", "../0.1.0", "0.1.0/x", "", &"1".repeat(65), "0.1.0-", "0.1.0+"] {
             assert!(Release::parse(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_release_is_at_most_64_bytes() {
+        // Valid SemVer either way, so only the cap tells them apart (R2b's directory names and
+        // image_tag() rely on it).
+        let at_cap = format!("0.0.0-{}", "a".repeat(58));
+        let over = format!("0.0.0-{}", "a".repeat(59));
+        assert_eq!((at_cap.len(), over.len()), (64, 65));
+        assert!(semver::Version::parse(&over).is_ok());
+        assert_eq!(Release::parse(&at_cap).unwrap().as_str(), at_cap);
+        let e = Release::parse(&over).unwrap_err();
+        assert!(e.to_string().contains("longer than 64 bytes"), "{e:#}");
     }
 }
