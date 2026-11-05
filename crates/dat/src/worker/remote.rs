@@ -512,11 +512,14 @@ fn refused(e: &anyhow::Error) -> bool {
     !super::settled_err(e)
 }
 
-/// A start refused by a drain before the agent op `op`'s own start (its `files:` or big input
-/// going up): the agent op was never created either, so the refusal names it.
+/// A start refused (a drain's `updating:` or a `repair:`) before the agent op `op`'s own start (its
+/// `files:` or big input going up): the agent op was never created either, so the refusal names it.
+/// Only the prelaunch uploads call this; a refused fetch after the launch keeps its own id.
 fn retag(mut e: anyhow::Error, op: &str) -> anyhow::Error {
     if let Some(u) = e.downcast_mut::<super::WorkerUpdating>().filter(|u| u.op.is_some()) {
         u.op = Some(op.into());
+    } else if let Some(r) = e.downcast_mut::<super::WorkerRefused>().filter(|r| r.op.is_some()) {
+        r.op = Some(op.into());
     }
     e
 }
@@ -3108,6 +3111,40 @@ exit 0
         assert_eq!(ops, 0, "no op was created");
         assert_eq!(pending_cancels(laptop.path()), 0);
         drop(admin);
+    }
+
+    /// The same for a `repair:` refusal (a broken update state on the worker): the upload's refusal names the
+    /// never-started agent op, so Flow forgets it, and after the repair the job starts fresh with its own args.
+    #[tokio::test]
+    async fn an_upload_refused_for_a_repair_names_the_agent_op() {
+        let (laptop, worker, gate) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let state = gate.path().join("state.json");
+        std::fs::write(&state, "{not json").unwrap();
+        let _d = daemon::spawn_gated(worker.path(), state.clone()).await.unwrap();
+        let r = RemoteExecutor::new("w", laptop.path(), Transport::Unix(socket_path(worker.path())), 2).unwrap().with_timing(fast());
+        let mut big = job(&lines(1), 0);
+        big.input["pad"] = json!("p".repeat(proto::BLOB_INLINE_MAX + 1));
+        let e = r.agent_job(big.clone(), "op-big", &mut |_: &str, _: &Signal| {}, crate::stack::noop_sink()).await.unwrap_err();
+        assert!(e.downcast_ref::<crate::worker::WorkerRefused>().is_some(), "{e:#}");
+        assert_eq!(crate::worker::refused_op(&e), Some("op-big"), "{e:#}");
+        assert!(crate::worker::forgets(Some("op-big"), &e));
+        let wt = worker.path().join("data/worktrees/K-1");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(laptop.path().join(".env.local"), "A=1\n").unwrap();
+        let files = vec![ShippedFile { rel: ".env.local".into(), size: 0, mode: 0, src: laptop.path().join(".env.local") }];
+        let shell = crate::worker::testing::shell_job(&wt, files.clone());
+        let e = r.agent_job(shell, "op-shell", &mut |_: &str, _: &Signal| {}, crate::stack::noop_sink()).await.unwrap_err();
+        assert_eq!(crate::worker::refused_op(&e), Some("op-shell"), "{e:#}");
+        assert!(crate::worker::forgets(Some("op-shell"), &e));
+        let ops = std::fs::read_dir(worker.path().join("data/worker/ops")).map_or(0, |d| d.count());
+        assert_eq!(ops, 0, "no op was created");
+        assert_eq!(pending_cancels(laptop.path()), 0);
+        // Repaired: the same ops start fresh, with their input and files.
+        std::fs::remove_file(&state).unwrap();
+        let out = r.agent_job(big, "op-big", &mut |_: &str, _: &Signal| {}, crate::stack::noop_sink()).await.unwrap();
+        assert!(out.output.is_some(), "{out:?}");
+        let shell = crate::worker::testing::shell_job(&wt, files);
+        r.agent_job(shell, "op-shell", &mut |_: &str, _: &Signal| {}, crate::stack::noop_sink()).await.unwrap();
     }
 
     #[test]
