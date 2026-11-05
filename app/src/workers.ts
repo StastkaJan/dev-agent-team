@@ -44,7 +44,7 @@ export function parseSsh(s: string): string | null {
 function checkPaired(w: WorkerRow, p: PairedEntry): string | null {
   if (w.ssh !== null || w.command !== null) return "`paired` workers take no `ssh` or `command`: pairing replaced them";
   let keyOk = false;
-  try { keyOk = atob(p.key).length === 32; } catch { keyOk = false; }
+  try { keyOk = /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/.test(p.key) && atob(p.key).length === 32; } catch { keyOk = false; }
   if (!keyOk) return "`paired.key` must be a 32-byte key (base64)";
   const relay = p.relay ?? null;
   const room = p.room ?? null;

@@ -47,5 +47,8 @@
   {"name": "x", "worker": {"root": "/w", "paired": {"key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=", "relay": "https://r.example", "room": "AAAAAAAAAAAAAAAAAAAAAA"}}, "error": "ws://"},
   {"name": "x", "worker": {"root": "/w", "paired": {"key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=", "relay": "wss://r.example", "room": "short"}}, "error": "room"},
   {"name": "x", "worker": {"root": "/w", "paired": {"key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="}}, "error": "a relay or a direct address"},
-  {"name": "x", "worker": {"root": "relative", "paired": {"key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=", "direct": "h:1"}}, "error": "absolute"}
+  {"name": "x", "worker": {"root": "relative", "paired": {"key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=", "direct": "h:1"}}, "error": "absolute"},
+  {"name": "x", "worker": {"root": "/w", "paired": {"key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE", "direct": "h:1"}}, "error": "32-byte"},
+  {"name": "x", "worker": {"root": "/w", "paired": {"key": "AQEBAQEBAQ EBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=", "direct": "h:1"}}, "error": "32-byte"},
+  {"name": "x", "worker": {"root": "/w", "paired": {"key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQF=", "direct": "h:1"}}, "error": "32-byte"}
 ]
