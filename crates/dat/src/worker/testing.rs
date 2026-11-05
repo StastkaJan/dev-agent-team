@@ -98,6 +98,9 @@ impl Executor for FakeExecutor {
             if spec.input["fail_with_token"] == true {
                 bail!("agent died holding {}", spec.token.1);
             }
+            if let Some(why) = spec.input["fail_with"].as_str() {
+                bail!("{why}");
+            }
             let gap = spec.input["gap_ms"].as_u64().unwrap_or(0);
             for line in spec.input["lines"].as_array().cloned().unwrap_or_default() {
                 let line = line.as_str().unwrap_or_default().to_string();

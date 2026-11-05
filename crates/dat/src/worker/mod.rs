@@ -280,7 +280,6 @@ pub fn refusal(worker: &str, r: &link::Refuse) -> anyhow::Error {
 
 /// The daemon's `updating: <to>, waiting for <N> jobs` (also as `error: updating: …` in a
 /// `Started` status) for the start of `op`, which the daemon did not create.
-#[allow(dead_code)] // used by Task 4 (`call_on`)
 pub fn updating_at_start(worker: &str, op: &str, daemon_text: &str) -> WorkerUpdating {
     let rest = daemon_text.split_once(proto::UPDATING).map_or(daemon_text, |(_, r)| r).trim_start();
     WorkerUpdating { worker: worker.into(), why: format!("updating dat to {rest}"), op: Some(op.into()) }
@@ -290,7 +289,6 @@ pub fn updating_at_start(worker: &str, op: &str, daemon_text: &str) -> WorkerUpd
 /// forbidden: …`, a bare `forbidden: …`). The daemon's ~60 s tombstone after a removal (`… was
 /// just revoked …`) is a wait: a laptop paired again since gets in once it expires, and one
 /// that wasn't hears 4401 `unknown controller` then.
-#[allow(dead_code)] // used by Task 4 (`call_on`)
 pub fn forbidden(worker: &str, text: &str) -> anyhow::Error {
     let detail = text.split_once(proto::FORBIDDEN).map_or(text, |(_, r)| r).trim();
     if detail.contains("was just revoked") {
@@ -343,6 +341,7 @@ mod tests {
         assert!(forgets(Some("op1"), &up("op1")), "no op was created");
         assert!(forgets(Some("op1"), &up("op1").context("worker d: agent job")), "through context too");
         assert!(!forgets(Some("op1"), &up("blob9")), "a blob_get on the way: the agent op exists");
+        assert!(!forgets(Some("big-op"), &up("blob-op")) && forgets(Some("big-op"), &up("big-op")));
         assert!(!forgets(None, &up("op1")));
         assert!(forgets(Some("op1"), &anyhow::anyhow!("boom")), "a verdict still forgets");
         for e in all_new("d").into_iter().filter(|e| refused_op(e).is_none()) {

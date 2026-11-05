@@ -261,6 +261,8 @@ pub fn check_hello_reply(worker: &str, reply: &Msg) -> Result<String> {
             }
             Ok(v["worker"].as_str().unwrap_or(worker).to_string())
         }
+        // The daemon's `forbidden:` refusal of the session (the tombstone after a removal is a wait).
+        Msg::Error(e) if e.starts_with(FORBIDDEN) => Err(crate::worker::forbidden(worker, e)),
         Msg::Error(e) => bail!("{worker}: {e}"),
         other => bail!("{worker}: unexpected handshake reply {other:?}"),
     }
@@ -432,5 +434,18 @@ mod tests {
         assert!(e.downcast_ref::<crate::worker::VersionMismatch>().is_some());
         assert!(e.to_string().starts_with("update dat on desk"), "{e}");
         assert!(check_hello_reply("desk", &Msg::Pong(1)).is_err());
+    }
+
+    /// The daemon's `forbidden:` at the hello: the tombstone after a removal is a wait, any
+    /// other one an escalation; another error text stays a plain error.
+    #[test]
+    fn a_forbidden_hello_reply_is_typed() {
+        let revoked = "forbidden: key:ab was just revoked: this laptop was removed from the worker a moment ago";
+        let e = check_hello_reply("desk", &Msg::Error(revoked.into())).unwrap_err();
+        assert!(e.is::<crate::worker::WorkerOffline>(), "{e:#}");
+        let e = check_hello_reply("desk", &Msg::Error("forbidden: a preamble's principal is `key:` and 64 hex digits".into())).unwrap_err();
+        assert!(e.is::<crate::worker::Forbidden>(), "{e:#}");
+        let e = check_hello_reply("desk", &Msg::Error("too many sessions; forbidden: none".into())).unwrap_err();
+        assert!(!e.is::<crate::worker::Forbidden>() && !e.is::<crate::worker::WorkerOffline>(), "{e:#}");
     }
 }

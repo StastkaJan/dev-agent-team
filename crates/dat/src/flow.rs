@@ -5229,6 +5229,58 @@ mod tests {
         assert_eq!((state, ctx.host_wait, ctx.inbox), (IssueState::Chunks, None, None));
     }
 
+    /// A drained worker refuses a new job's start (spec §6.5): the run waits with the worker's
+    /// text, forgets the op that was never created (no `job_lost`, no discarded work), and
+    /// after the update the stage's fresh start runs exactly once.
+    #[tokio::test]
+    async fn a_drain_refuses_a_new_job_which_waits_and_then_runs_once() {
+        use crate::worker::proto::Msg;
+        let w = WorkerRun::new().await;
+        let app = w.app_giving_up_after(300);
+        let mut ctx = w.started(&app).await;
+        let conn = crate::worker::daemon::connector_socket_path(w.worker.path());
+        let hold = || async {
+            let mut admin = crate::worker::testing::Client::admin(&conn, json!({"drain": {"to": "0.1.0-alpha.7"}})).await;
+            assert_eq!(admin.recv().await, Some(Msg::Ok(json!({"drain": "held"}))));
+            assert_eq!(admin.recv().await, Some(Msg::Drained(true)));
+            admin
+        };
+        let agent_ops = || std::fs::read_dir(w.worker.path().join("data/worker/ops")).map(|d| d.flatten()
+            .filter(|e| std::fs::read_to_string(e.path().join("meta.json")).is_ok_and(|m| m.contains(r#""op":"agent_job""#))).count()).unwrap_or(0);
+        let ops_before = agent_ops();
+        let admin = hold().await;
+        let e = app.agent("W-1", &mut ctx, "lead", json!({"script_lines": 1})).await.unwrap_err();
+        assert_eq!(crate::host::wait_cause(&e).map(|c| c.1), Some("w is updating dat to 0.1.0-alpha.7, waiting for 0 jobs".into()), "{e:#}");
+        let saved = app.load("W-1").unwrap().2;
+        assert!(saved.remote_op.is_none() && ctx.remote_op.is_none(), "no op was created: nothing to resume");
+        let lost: i64 = app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM events WHERE kind = 'job_lost'", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(lost, 0);
+        assert_eq!(agent_ops(), ops_before);
+        // A step with the drain held parks the run in WAITING_HOST with the worker's text (its
+        // first chunk's first op is refused).
+        ctx.plan = Some(json!({"chunks": [{"title": "c1"}]}));
+        app.save("W-1", IssueState::Detected, IssueState::Chunks, Some(IssueState::Planning), &ctx).unwrap();
+        app.step("W-1").await.unwrap();
+        let (state, _, saved) = app.load("W-1").unwrap();
+        assert_eq!(state, IssueState::WaitingHost, "{:?}", saved.note);
+        assert!(saved.note.as_deref().is_some_and(|n| n.contains("updating dat to 0.1.0-alpha.7")), "{:?}", saved.note);
+        assert_eq!(saved.host_wait.map(|h| h.resume_state), Some(IssueState::Chunks));
+        assert!(saved.remote_op.is_none());
+        drop(admin);
+        let mut ok = None;
+        for _ in 0..50 {
+            match app.agent("W-1", &mut ctx, "lead", json!({"script_lines": 1})).await {
+                Err(e) if crate::worker::refused_op(&e).is_some() => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                r => {
+                    ok = Some(r);
+                    break;
+                }
+            }
+        }
+        ok.expect("the drain lifted").unwrap();
+        assert_eq!(agent_ops(), ops_before + 1, "the stage's fresh start ran exactly once");
+    }
+
     #[tokio::test]
     async fn a_worker_with_old_images_makes_the_run_wait_until_setup_rebuilds_them() {
         let mut w = WorkerRun::new().await;
