@@ -117,6 +117,8 @@ struct Attempt {
 /// attempts that haven't started yet.
 static PAIRING: std::sync::Mutex<Vec<Attempt>> = std::sync::Mutex::new(Vec::new());
 const EARLY_CANCELS: usize = 16;
+/// The most agent jobs at once a pairing asks for (the dialog says so too).
+const MAX_PAIR_JOBS: u32 = 64;
 
 fn pairing() -> std::sync::MutexGuard<'static, Vec<Attempt>> {
     PAIRING.lock().unwrap_or_else(|e| e.into_inner())
@@ -213,6 +215,7 @@ impl Host {
     pub async fn worker_pair(&self, name: String, attempt: String, code: String, jobs: u32, on_event: impl Fn(Value) + Send + 'static) -> Result<Value, String> {
         worker_name(&name)?;
         attempt_id(&attempt)?;
+        if !(1..=MAX_PAIR_JOBS).contains(&jobs) { return Err(format!("jobs must be 1 to {MAX_PAIR_JOBS}")); }
         let code = worker_code(&code)?.to_string();
         // Registered before any work is scheduled, so a cancel from now on is seen.
         {
@@ -245,7 +248,7 @@ impl Host {
                     return Ok(pairing_cancelled(false));
                 }
                 let mut child = Command::new(&bin).arg("--root").arg(&root)
-                    .args(["worker", "add", "--pair=-"]).arg(format!("--jobs={}", jobs.clamp(1, 64))).args(["--json", "--"]).arg(&n)
+                    .args(["worker", "add", "--pair=-"]).arg(format!("--jobs={jobs}")).args(["--json", "--"]).arg(&n)
                     .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
                 let (stdin, stdout, stderr) = (child.stdin.take().unwrap(), child.stdout.take().unwrap(), child.stderr.take().unwrap());
                 let child: PairingChild = std::sync::Arc::new(std::sync::Mutex::new(child));
@@ -605,6 +608,10 @@ mod tests {
             assert!(t.host.worker_pair("desk".into(), "x2".into(), bad.into(), 1, |_| {}).await.is_err(), "{bad:?}");
         }
         assert!(t.host.worker_pair("a b".into(), "x3".into(), code.into(), 1, |_| {}).await.is_err(), "worker names are checked first");
+        for jobs in [0, 65] {
+            let e = t.host.worker_pair("desk".into(), "x4".into(), code.into(), jobs, |_| {}).await.unwrap_err();
+            assert_eq!(e, "jobs must be 1 to 64", "never clamped silently");
+        }
     }
 
     const CODE: &str = "dat-worker-pair:v1:eyJ4IjoxfQ==";

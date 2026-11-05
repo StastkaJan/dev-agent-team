@@ -331,13 +331,13 @@ export default function Workers({ active }: { active: boolean }) {
       onCancel={(e) => { if (pair?.running) e.preventDefault(); else setPair(null); }}>
       {pair && (() => {
         const nameProblem = pair.name === "" ? "Give it a name." : checkWorker(pair.name, { ...blank(), name: pair.name, ssh: "a@b", jobs: 1 });
-        const jobsProblem = Number.isInteger(pair.jobs) && pair.jobs >= 1 ? null : "`jobs` must be at least 1";
+        const jobsProblem = Number.isInteger(pair.jobs) && pair.jobs >= 1 && pair.jobs <= 64 ? null : "Jobs at once must be 1 to 64.";
         const codeErr = codeProblem(pair.code);
         return <>
           <h3>Pair a worker</h3>
           <p className="muted">On the PC, <code>dat worker pair</code> prints a code. Paste it here.</p>
           <label>Name <input disabled={pair.running} aria-label="Worker name" value={pair.name} onChange={(e) => setPair({ ...pair, name: e.target.value })} /></label>
-          <label>Jobs at once <input type="number" min={1} disabled={pair.running} value={pair.jobs} onChange={(e) => setPair({ ...pair, jobs: Number(e.target.value) })} /></label>
+          <label>Jobs at once (1 to 64) <input type="number" min={1} max={64} disabled={pair.running} value={pair.jobs} onChange={(e) => setPair({ ...pair, jobs: Number(e.target.value) })} /></label>
           <label>Pairing code
             <textarea rows={4} disabled={pair.running} spellCheck={false} placeholder={`${CODE_PREFIX}…`} value={pair.code} onChange={(e) => setPair({ ...pair, code: e.target.value })} />
           </label>
