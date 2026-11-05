@@ -572,11 +572,11 @@ mod tests {
         let (root, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let sys = crate::update::testing::FakeSystemd::new(home.path().join(".config/systemd/user"));
         let layout = Layout { home: home.path().join("dat-worker") };
-        let seen = super::super::DaemonSeen::Speaks(2);
+        let seen = super::super::DaemonSeen::Speaks(2, None);
         let e = systemd_with(root.path(), Path::new("/usr/bin/dat"), &layout, &seen, &sys).unwrap_err().to_string();
         assert!(e.contains("an older dat worker daemon is running for this root") && e.contains("systemctl --user restart dat-worker"), "{e}");
         assert!(sys.calls.lock().unwrap().is_empty() && !home.path().join(".config").exists());
-        let seen = super::super::DaemonSeen::Speaks(crate::worker::proto::VERSION);
+        let seen = super::super::DaemonSeen::Speaks(crate::worker::proto::VERSION, None);
         systemd_with(root.path(), Path::new("/usr/bin/dat"), &layout, &seen, &sys).unwrap();
         assert_eq!(*sys.calls.lock().unwrap(), ["systemctl daemon-reload", "systemctl enable --now dat-worker.service dat-worker-connector.service"]);
         assert!(home.path().join(".config/systemd/user/dat-worker-connector.service").exists());
@@ -593,14 +593,14 @@ mod tests {
         std::fs::create_dir_all(layout.dat(&v).parent().unwrap()).unwrap();
         std::fs::write(layout.dat(&v), "").unwrap();
         layout.swap_current(&v).unwrap();
-        let seen = super::super::DaemonSeen::Speaks(crate::worker::proto::VERSION);
+        let seen = super::super::DaemonSeen::Speaks(crate::worker::proto::VERSION, None);
         for dat in [layout.current_dat(), layout.dat(&v)] {
             let out = systemd_with(root.path(), &dat, &layout, &seen, &sys).unwrap();
             assert_eq!(out, [MANAGED_BY_SETUP]);
             assert_eq!(out[0], "this worker's units are managed by `dat worker setup --local`");
         }
         // Even beside an older daemon: nothing to say but that.
-        let old = super::super::DaemonSeen::Speaks(2);
+        let old = super::super::DaemonSeen::Speaks(2, None);
         assert_eq!(systemd_with(root.path(), &layout.current_dat(), &layout, &old, &sys).unwrap(), [MANAGED_BY_SETUP]);
         assert!(sys.calls.lock().unwrap().is_empty() && !home.path().join(".config").exists());
         // A checkout's units are today's text: no Environment= line.

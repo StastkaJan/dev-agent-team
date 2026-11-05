@@ -128,9 +128,9 @@ impl Layout {
     }
 
     /// Decision 19: re-points `current` at `state.current` when they differ (idempotent). Does nothing while an
-    /// attempt is applying (the apply unit owns the link), including a step this build doesn't know.
+    /// attempt is applying or rolling back (the apply unit owns the link), including a step this build doesn't know.
     pub fn follow_state(&self, s: &State) -> anyhow::Result<()> {
-        if s.attempt.as_ref().is_some_and(|a| matches!(a.step, Step::Applying | Step::Unknown)) {
+        if s.attempt.as_ref().is_some_and(|a| matches!(a.step, Step::Applying | Step::RollingBack | Step::Unknown)) {
             return Ok(());
         }
         let Some(want) = &s.current else { return Ok(()) };
@@ -254,6 +254,9 @@ mod tests {
             by: By::Owner, started_at: 1, staged: vec![], back: false, waiting_for: None, last_error: None });
         l.follow_state(&s).unwrap();
         assert_eq!(l.current(), Some(v("0.2.0")), "the apply unit owns the link");
+        s.attempt.as_mut().unwrap().step = Step::RollingBack;
+        l.follow_state(&s).unwrap();
+        assert_eq!(l.current(), Some(v("0.2.0")), "and keeps it through a rollback");
         s.attempt = None;
         l.follow_state(&s).unwrap();
         l.follow_state(&s).unwrap();

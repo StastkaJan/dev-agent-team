@@ -793,13 +793,13 @@ async fn relay_loop(ctx: Arc<Ctx>, owner: Arc<Owner>) {
 pub(crate) enum DaemonSeen {
     /// Nothing answers there.
     Absent,
-    /// It answered `hello` with this protocol version.
-    Speaks(u32),
+    /// It answered `hello` with this protocol version and release (`None`: a dev build, or a daemon older than R2c).
+    Speaks(u32, Option<String>),
     /// Something answered, but with no version (an error, or nothing within 2 s).
     Unclear,
 }
 
-/// Asks daemon.sock's `hello` which protocol the running daemon speaks.
+/// Asks daemon.sock's `hello` which protocol (and release) the running daemon speaks.
 pub(crate) async fn probe_daemon(root: &Path) -> DaemonSeen {
     let Ok(sock) = UnixStream::connect(crate::worker::daemon::socket_path(root)).await else { return DaemonSeen::Absent };
     let asked = tokio::time::timeout(Duration::from_secs(2), async move {
@@ -808,13 +808,16 @@ pub(crate) async fn probe_daemon(root: &Path) -> DaemonSeen {
         let mut r = tokio::io::BufReader::new(r);
         let proto::Line::Text(l) = proto::read_line_capped(&mut r, JSON_CAP).await.ok()? else { return None };
         match proto::decode(&l).ok()? {
-            Msg::Ok(v) => v["version"].as_u64().and_then(|v| u32::try_from(v).ok()),
+            Msg::Ok(v) => {
+                let version = v["version"].as_u64().and_then(|n| u32::try_from(n).ok())?;
+                Some((version, v["release"].as_str().map(String::from)))
+            }
             _ => None,
         }
     })
     .await;
     match asked {
-        Ok(Some(v)) => DaemonSeen::Speaks(v),
+        Ok(Some((v, release))) => DaemonSeen::Speaks(v, release),
         _ => DaemonSeen::Unclear,
     }
 }
@@ -826,7 +829,7 @@ const RESTART_DAEMON: &str = "restart it when no job runs: `systemctl --user res
 /// Why the running daemon can't take this connector, if it can't.
 pub(crate) fn incompatible(seen: &DaemonSeen) -> Option<String> {
     match seen {
-        DaemonSeen::Speaks(v) if *v != proto::VERSION => {
+        DaemonSeen::Speaks(v, _) if *v != proto::VERSION => {
             let age = if *v < proto::VERSION { "an older" } else { "a newer" };
             Some(format!("{age} dat worker daemon is running for this root (protocol {v}, this connector speaks {}); {RESTART_DAEMON}", proto::VERSION))
         }
@@ -905,7 +908,7 @@ pub(crate) async fn serve_with(root: &Path, listen: Listen, tuning: Tuning, read
             if let Some(why) = incompatible(&seen) {
                 bail!("{why}");
             }
-            if seen == DaemonSeen::Speaks(proto::VERSION) {
+            if matches!(seen, DaemonSeen::Speaks(v, _) if v == proto::VERSION) {
                 if no_sock_since.get_or_insert_with(Instant::now).elapsed() >= NO_CONNECTOR_SOCK {
                     bail!("the dat worker daemon running for this root serves no connector.sock; {RESTART_DAEMON}");
                 }
@@ -1918,7 +1921,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         cli::relay_init(d.path(), "ws://127.0.0.1:9", false).unwrap();
         let daemon = crate::worker::testing::old_daemon(d.path(), 2);
-        assert_eq!(probe_daemon(d.path()).await, DaemonSeen::Speaks(2));
+        assert!(matches!(probe_daemon(d.path()).await, DaemonSeen::Speaks(2, _)));
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let tuning = Tuning { daemon_poll: Duration::from_millis(50), ..Tuning::default() };
         let e = tokio::time::timeout(Duration::from_secs(10), serve(d.path(), Listen::Bound(vec![l]), tuning)).await.expect("serve ends").unwrap_err();

@@ -219,6 +219,9 @@ pub struct WorkerRefused {
     pub worker: String,
     pub kind: String,
     pub text: String,
+    /// The op whose `start` the daemon refused `repair:` (R2c decision 2): it was never created. `None` for a
+    /// connector refusal of the hello.
+    pub op: Option<String>,
 }
 
 impl std::fmt::Display for WorkerRefused {
@@ -273,11 +276,12 @@ pub fn escalates(e: &anyhow::Error) -> bool {
         || e.is::<WorkerRefused>() || e.is::<Forbidden>() || e.is::<LaptopKey>()
 }
 
-/// The op id a start-time `WorkerUpdating` names: that op was never created. Flow forgets
+/// The op id a start-time `WorkerUpdating` or `WorkerRefused` (`repair:`) names: that op was never created. Flow forgets
 /// `ctx.remote_op` only when this is **its** op, never for a `blob_get` or fetch-back the
 /// call made on the way.
 pub fn refused_op(e: &anyhow::Error) -> Option<&str> {
     e.downcast_ref::<WorkerUpdating>().and_then(|u| u.op.as_deref())
+        .or_else(|| e.downcast_ref::<WorkerRefused>().and_then(|r| r.op.as_deref()))
 }
 
 /// Flow forgets the run's op `op` after `e`: a verdict about it, or a refused `start` of that
@@ -328,7 +332,7 @@ pub fn refusal(worker: &str, r: &link::Refuse) -> anyhow::Error {
             (with this laptop's `dat-proxy` when both share an arch)"),
         kind => format!("{w} refused this laptop: {kind}: {}", r.detail),
     };
-    WorkerRefused { worker: w.into(), kind: r.kind.clone(), text }.into()
+    WorkerRefused { worker: w.into(), kind: r.kind.clone(), text, op: None }.into()
 }
 
 /// The daemon's `updating: <to>, waiting for <N> jobs` (also as `error: updating: …` in a
@@ -363,7 +367,7 @@ mod tests {
             KeyMismatch { worker: w.into(), direct: None }.into(),
             Unpaired { worker: w.into() }.into(),
             ClockSkew { worker: w.into() }.into(),
-            WorkerRefused { worker: w.into(), kind: "no_updater".into(), text: "t".into() }.into(),
+            WorkerRefused { worker: w.into(), kind: "no_updater".into(), text: "t".into(), op: None }.into(),
             Forbidden { worker: w.into(), detail: "op x belongs to another laptop".into() }.into(),
             LaptopKey { path: "/l/data/worker/client.key".into(), detail: "Is a directory".into() }.into(),
         ]
@@ -401,6 +405,20 @@ mod tests {
         for e in all_new("d").into_iter().filter(|e| refused_op(e).is_none()) {
             assert!(!forgets(Some("op1"), &e), "{e}");
         }
+    }
+
+    #[test]
+    fn a_repair_refusal_of_a_start_escalates_and_forgets_that_op() {
+        // R2c decision 2: no op was created, and no wait fixes a repair.
+        let e: anyhow::Error = WorkerRefused { worker: "d".into(), kind: "update_failed".into(), text: "t".into(), op: Some("op1".into()) }.into();
+        assert!(escalates(&e) && !settled_err(&e));
+        assert_eq!(refused_op(&e), Some("op1"));
+        assert!(forgets(Some("op1"), &e) && forgets(Some("op1"), &e.context("worker d: agent job")));
+        let blob: anyhow::Error = WorkerRefused { worker: "d".into(), kind: "update_failed".into(), text: "t".into(), op: Some("blob9".into()) }.into();
+        assert!(!forgets(Some("op1"), &blob), "a blob_get on the way: the agent op exists");
+        let hello = refusal("d", &crate::worker::link::Refuse { kind: "update_failed".into(), detail: "x".into(), extra: Default::default() });
+        assert_eq!(hello.downcast_ref::<WorkerRefused>().map(|r| r.op.clone()), Some(None), "a hello refusal names no op");
+        assert!(!forgets(Some("op1"), &hello));
     }
 
     #[test]

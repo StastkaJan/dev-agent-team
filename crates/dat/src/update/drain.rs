@@ -128,8 +128,8 @@ pub async fn which_daemon(root: &Path, worker: &str) -> anyhow::Result<Seen> {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         match probe_daemon(root).await {
-            DaemonSeen::Speaks(n) if n >= 3 => return Ok(Seen::Drainable),
-            DaemonSeen::Speaks(_) => return Ok(Seen::Old(conversion_text(worker))),
+            DaemonSeen::Speaks(n, _) if n >= 3 => return Ok(Seen::Drainable),
+            DaemonSeen::Speaks(..) => return Ok(Seen::Old(conversion_text(worker))),
             DaemonSeen::Unclear | DaemonSeen::Absent => {}
         }
     }

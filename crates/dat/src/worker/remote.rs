@@ -492,6 +492,10 @@ fn start_refused(worker: &str, id: &str, status: &str) -> Option<anyhow::Error> 
     if e.starts_with(proto::UPDATING) {
         return Some(super::updating_at_start(worker, id, e).into());
     }
+    if let Some(text) = e.strip_prefix(proto::REPAIR) {
+        let text = text.trim_start().to_string();
+        return Some(super::WorkerRefused { worker: worker.into(), kind: "update_failed".into(), text, op: Some(id.into()) }.into());
+    }
     e.starts_with(proto::FORBIDDEN).then(|| super::forbidden(worker, e))
 }
 
@@ -2999,8 +3003,12 @@ exit 0
         let started = |s: &str| start_refused("w", "op1", s).map(|e| e.to_string());
         assert_eq!(started("error: updating: 0.1.0-alpha.7, waiting for 2 jobs").as_deref(), Some("w is updating dat to 0.1.0-alpha.7, waiting for 2 jobs"));
         assert!(start_refused("w", "op1", "error: forbidden: op op1 belongs to another laptop").is_some_and(|e| e.is::<crate::worker::Forbidden>()));
+        let e = start_refused("w", "op1", "error: repair: 0.2.0 needs a manual repair on w: its owner runs it").unwrap();
+        let r = e.downcast_ref::<crate::worker::WorkerRefused>().unwrap();
+        assert_eq!((r.kind.as_str(), r.op.as_deref(), r.text.as_str()), ("update_failed", Some("op1"), "0.2.0 needs a manual repair on w: its owner runs it"));
+        assert!(crate::worker::escalates(&e) && crate::worker::forgets(Some("op1"), &e));
         for s in ["running", "done", "error: unknown op", "error: agent_job: pods is forbidden: User x", "error: git: updating: nothing",
-                  "forbidden: x", "updating: x", " error: forbidden: x"] {
+                  "forbidden: x", "updating: x", " error: forbidden: x", "repair: x", "error: git: repair: x"] {
             assert_eq!(started(s), None, "{s}");
         }
         assert!(result_forbidden("w", "forbidden: op o1 belongs to another laptop").is_some_and(|e| e.is::<crate::worker::Forbidden>()));

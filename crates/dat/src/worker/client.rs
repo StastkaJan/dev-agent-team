@@ -373,7 +373,7 @@ mod tests {
             let mut lines = BufReader::new(r).lines();
             while let Ok(Some(l)) = lines.next_line().await {
                 let replies = match proto::decode(&l).unwrap() {
-                    Msg::Hello { .. } => vec![Msg::Ok(json!({"version": proto::VERSION, "worker": "w"}))],
+                    Msg::Hello { .. } => vec![Msg::Ok(json!({"version": proto::VERSION, "worker": "w", "release": null}))],
                     Msg::Ping(n) => vec![Msg::Pong(n)],
                     Msg::Status(a) => answer(a["id"].as_u64().unwrap()),
                     _ => vec![],

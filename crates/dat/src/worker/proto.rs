@@ -16,6 +16,9 @@ pub const VERSION: u32 = 3;
 pub const FORBIDDEN: &str = "forbidden:";
 /// A `start` refused while the daemon drains for an update (spec §5.3): a wait.
 pub const UPDATING: &str = "updating:";
+/// A `start` refused because this worker needs its owner (a broken `update/state.json`, or a release that
+/// failed its health check): an escalation (R2c decision 2).
+pub const REPAIR: &str = "repair:";
 /// Op arguments and results above this many bytes of JSON travel as blobs (spec §4).
 pub const BLOB_INLINE_MAX: usize = 1 << 20;
 /// Largest blob either way.
@@ -421,7 +424,7 @@ mod tests {
 
     #[test]
     fn refusal_prefixes_are_stable() {
-        assert_eq!((FORBIDDEN, UPDATING), ("forbidden:", "updating:"));
+        assert_eq!((FORBIDDEN, UPDATING, REPAIR), ("forbidden:", "updating:", "repair:"));
         assert_eq!(updating_text("0.1.0-alpha.7", 1), "updating: 0.1.0-alpha.7, waiting for 1 job");
         assert_eq!(updating_text("0.1.0-alpha.7", 0), "updating: 0.1.0-alpha.7, waiting for 0 jobs");
         assert_eq!(updating_text("0.1.0-alpha.7", 3), "updating: 0.1.0-alpha.7, waiting for 3 jobs");

@@ -69,6 +69,8 @@ pub enum Step {
     Building,
     Draining,
     Applying,
+    /// The apply unit is restarting `from` after `to` failed (R2c decision 19); a re-run of `apply` finishes it.
+    RollingBack,
     /// A step a later release added (decision 22): an open attempt, never a broken file.
     #[serde(other)]
     Unknown,
@@ -90,8 +92,12 @@ pub enum By {
 
 /// A missing file is the default; a file that doesn't parse, or fails decision 22, is an error (never a silent reset).
 pub fn read(l: &Layout) -> anyhow::Result<State> {
-    let path = l.state_json();
-    let text = match std::fs::read(&path) {
+    read_path(&l.state_json())
+}
+
+/// `read` of the file at `path` (the daemon's gate knows the path, not the layout).
+pub fn read_path(path: &Path) -> anyhow::Result<State> {
+    let text = match std::fs::read(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(State::default()),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
@@ -277,7 +283,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let l = Layout { home: d.path().to_path_buf() };
         std::fs::create_dir_all(l.update_dir()).unwrap();
-        std::fs::write(l.state_json(), r#"{"attempt":{"id":"local","to":"0.2.0","from":"0.1.0","step":"rolling_back","mode":"needed","by":"owner","started_at":1},"later":1}"#).unwrap();
+        std::fs::write(l.state_json(), r#"{"attempt":{"id":"local","to":"0.2.0","from":"0.1.0","step":"verifying","mode":"needed","by":"owner","started_at":1},"later":1}"#).unwrap();
         assert_eq!(read(&l).unwrap().attempt.unwrap().step, Step::Unknown);
         let mut s = State { current: Some("v0.1.0".into()), ..Default::default() };
         assert!(write(&l, &s).is_err(), "write refuses what read would call broken");
@@ -286,12 +292,28 @@ mod tests {
         later.current = Some("0.1.0".into());
         let e = write(&l, &later).unwrap_err();
         assert!(format!("{e:#}").contains("step this build doesn't know"), "{e:#}");
-        assert!(std::fs::read_to_string(l.state_json()).unwrap().contains("rolling_back"), "the later build's step survives");
+        assert!(std::fs::read_to_string(l.state_json()).unwrap().contains("verifying"), "the later build's step survives");
         std::fs::remove_file(l.state_json()).unwrap();
         write(&l, &s).unwrap();
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(l.state_json()).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::metadata(l.update_dir()).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn rolling_back_is_a_known_step_that_round_trips() {
+        // R2c decision 19: written by the apply unit, so this build must write and read it.
+        let d = tempfile::tempdir().unwrap();
+        let l = Layout { home: d.path().to_path_buf() };
+        let s = State {
+            current: Some("0.1.0".into()),
+            attempt: Some(Attempt { id: "1-0a0b0c0d".into(), to: "0.2.0".into(), from: "0.1.0".into(), step: Step::RollingBack, mode: Mode::Needed,
+                by: By::Owner, started_at: 1, staged: vec![], back: false, waiting_for: None, last_error: None }),
+            ..Default::default()
+        };
+        write(&l, &s).unwrap();
+        assert!(std::fs::read_to_string(l.state_json()).unwrap().contains(r#""step":"rolling_back""#));
+        assert_eq!(read_path(&l.state_json()).unwrap(), s);
     }
 
     #[test]

@@ -312,6 +312,11 @@ pub struct Daemon {
     /// The `docker` this daemon cleans up and thaws this root's boxes with. `None` in
     /// in-process tests: they must not touch the host's real containers.
     host_docker: Option<String>,
+    /// `update/state.json` of this worker's asset home (decision 3), read by every `start` (the gate). `None`
+    /// when this daemon has no home (a checkout without `DAT_WORKER_HOME`, an in-process test).
+    update_state: Option<PathBuf>,
+    /// This daemon's release, as its hello says and the gate compares: `link::release()`, or a test's.
+    dat_release: Option<String>,
     /// Tests hold this to keep sessions from reading their first line: what a busy accept
     /// loop or an unscheduled reader looks like.
     #[cfg(test)]
@@ -345,24 +350,39 @@ impl Handle {
 /// In-process daemons are for tests; `run` is the real one.
 #[cfg(test)]
 pub async fn spawn(root: &Path, name: &str, exec: Arc<dyn Executor>, pipe_exe: PathBuf) -> Result<Handle> {
-    serve(root, name, exec, pipe_exe, None).await
+    serve(root, name, exec, pipe_exe, None, None, crate::worker::link::release()).await
+}
+
+/// `spawn` whose `start`s pass `gate` over `state_json` (decision 3: tests pass a temp file, never the real home).
+#[cfg(test)]
+pub async fn spawn_gated(root: &Path, state_json: PathBuf) -> Result<Handle> {
+    let exec = Arc::new(crate::worker::testing::FakeExecutor);
+    serve(root, "test-worker", exec, PathBuf::from("/nonexistent/dat"), None, Some(state_json), crate::worker::link::release()).await
+}
+
+/// `spawn_gated` whose hello and gate use `release` instead of `link::release()` (tests never depend on `DAT_RELEASE`).
+#[cfg(test)]
+pub async fn spawn_gated_with_release(root: &Path, state_json: PathBuf, release: &str) -> Result<Handle> {
+    let exec = Arc::new(crate::worker::testing::FakeExecutor);
+    serve(root, "test-worker", exec, PathBuf::from("/nonexistent/dat"), None, Some(state_json), Some(release.into())).await
 }
 
 /// `spawn` whose status reports `docker`'s (a `testing::labelled_docker`) images.
 #[cfg(test)]
 pub async fn spawn_reporting(root: &Path, name: &str, exec: Arc<dyn Executor>, pipe_exe: PathBuf, docker: &Path) -> Result<Handle> {
-    serve(root, name, exec, pipe_exe, Some(docker.display().to_string())).await
+    serve(root, name, exec, pipe_exe, Some(docker.display().to_string()), None, crate::worker::link::release()).await
 }
 
 /// `spawn` with a (fake) host docker: stale cleanup, thaws.
 #[cfg(test)]
 async fn spawn_with_docker(root: &Path, exec: Arc<dyn Executor>, docker: &str) -> Result<Handle> {
-    serve(root, "test-worker", exec, PathBuf::from("/nonexistent/dat"), Some(docker.into())).await
+    serve(root, "test-worker", exec, PathBuf::from("/nonexistent/dat"), Some(docker.into()), None, crate::worker::link::release()).await
 }
 
 /// `spawn`; with `host_docker`, what the previous daemon left behind goes too (`remove_stale`),
 /// before the socket binds, so no new op can race those leftovers.
-async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, pipe_exe: PathBuf, host_docker: Option<String>) -> Result<Handle> {
+async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, pipe_exe: PathBuf, host_docker: Option<String>,
+               update_state: Option<PathBuf>, dat_release: Option<String>) -> Result<Handle> {
     use std::os::unix::fs::PermissionsExt;
     let dir = root.join("data/worker");
     std::fs::create_dir_all(&dir)?;
@@ -402,7 +422,7 @@ async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, pipe_exe: PathB
         sessions: Mutex::new(HashMap::new()), principals: Mutex::new(HashMap::new()), revoked: Mutex::new(HashMap::new()), next_session: AtomicU64::new(1), paired_sessions: AtomicU64::new(0),
         drain: Mutex::new(DrainState::default()), running: watch::channel(0).0,
         worktrees, owners_lock: tokio::sync::Mutex::new(()), turns: Mutex::new(HashMap::new()),
-        jobs_lock: Mutex::new(()), host_docker,
+        jobs_lock: Mutex::new(()), host_docker, update_state, dat_release,
         files_slots: Slots::new(FILES_AT_ONCE),
         blob_slots: Slots::new(BLOBS_AT_ONCE),
         status_slots: Arc::new(Semaphore::new(STATUS_AT_ONCE)), status_pending: AtomicUsize::new(0),
@@ -451,6 +471,35 @@ async fn accept_loop(d: Arc<Daemon>, l: UnixListener, door: Door) {
     }
 }
 
+/// Decision 1's gate for a daemon of `root` at `release`: `None` admits; `Some(text)` is the
+/// refusal (`updating: …` or `repair: …`, decision 2). No file admits.
+pub(crate) fn gate(state_json: &Path, root: &Path, release: Option<&str>, live: usize) -> Option<String> {
+    use crate::update::state::Step;
+    let s = match crate::update::state::read_path(state_json) {
+        Ok(s) => s,
+        Err(e) => return Some(format!("{} update/state.json on {} can't be read: {e:#}; its owner runs `dat worker setup --local` \
+            from a release tarball there, which sets the file aside", proto::REPAIR, crate::worker::hostname())),
+    };
+    if let Some(theirs) = &s.root {
+        let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        if canon(theirs) != canon(root) {
+            return None; // another state root's install (round-1 cd-M8)
+        }
+    }
+    if let Some(a) = &s.attempt {
+        match a.step {
+            Step::Applying => return Some(proto::updating_text(&a.to, live)),
+            Step::RollingBack if release == Some(a.to.as_str()) => return Some(proto::updating_text(&a.to, live)),
+            _ => {}
+        }
+    }
+    match &s.repair {
+        Some(r) if release == Some(r.version.as_str()) => Some(format!("{} {} needs a manual repair on {}: its owner runs \
+            `dat worker setup --local` from a release tarball there", proto::REPAIR, r.version, crate::worker::hostname())),
+        _ => None,
+    }
+}
+
 /// `data/worker/daemon.lock`, held: `None` when another daemon of `root` holds it.
 pub(crate) fn lock_root(root: &Path) -> Result<Option<std::fs::File>> {
     let dir = root.join("data/worker");
@@ -475,7 +524,9 @@ pub async fn run(root: &Path) -> Result<()> {
     let pipe_exe = std::env::current_exe()?;
     let pid_file = root.join("data/worker/daemon.pid");
     std::fs::write(&pid_file, std::process::id().to_string())?;
-    let handle = match serve(root, &crate::worker::hostname(), exec, pipe_exe, Some("docker".into())).await {
+    // Decision 3: the asset home of this binary (else `DAT_WORKER_HOME`); a checkout without one has no gate.
+    let update_state = crate::update::layout::Layout::for_process().ok().map(|l| l.state_json());
+    let handle = match serve(root, &crate::worker::hostname(), exec, pipe_exe, Some("docker".into()), update_state, crate::worker::link::release()).await {
         Ok(h) => h,
         Err(e) => {
             let _ = std::fs::remove_file(&pid_file);
@@ -898,7 +949,7 @@ impl Daemon {
 
     /// Answers `hello`; on this protocol version, serves the session as `principal`.
     async fn hello(self: Arc<Self>, sid: u64, version: u32, principal: String, paired: bool, r: BufReader<OwnedReadHalf>, mut w: OwnedWriteHalf) -> Result<()> {
-        proto::write_msg(&mut w, &Msg::Ok(json!({"version": proto::VERSION, "worker": self.name}))).await?;
+        proto::write_msg(&mut w, &Msg::Ok(json!({"version": proto::VERSION, "worker": self.name, "release": self.dat_release}))).await?;
         if version != proto::VERSION {
             return Ok(()); // the laptop reports "update dat on <worker>"
         }
@@ -960,6 +1011,10 @@ impl Daemon {
                 None => Msg::Error("admin: cancel_principal takes a key: principal".into()),
             };
             let _ = tx.send(reply).await;
+        } else if req.get("running").is_some() {
+            // Decision 20: the apply unit waits for this to reach 0 before any restart.
+            let n = self.live.lock().unwrap().len();
+            let _ = tx.send(Msg::Ok(json!({"running": n}))).await;
         } else if let Some(d) = req.get("drain") {
             if let Err(e) = self.start_drain(sid, d.clone(), tx).await {
                 let _ = tx.send(Msg::Error(format!("admin: {e:#}"))).await;
@@ -1155,6 +1210,13 @@ impl Daemon {
         }
         if let Some((_, to)) = &gate.held {
             return Msg::Started { id, status: format!("error: {}", proto::updating_text(to, self.live.lock().unwrap().len())), seq: 0 };
+        }
+        // The on-disk gate (decision 1), under the same drain guard: an apply in progress, a rollback away from
+        // this release, or a repair of it refuses every new op.
+        if let Some(p) = &self.update_state {
+            if let Some(text) = crate::worker::daemon::gate(p, &self.root, self.dat_release.as_deref(), self.live.lock().unwrap().len()) {
+                return Msg::Started { id, status: format!("error: {text}"), seq: 0 };
+            }
         }
         // Recorded for a restarted daemon's cleanup, so only names it may use; `run_op` refuses
         // the job when they aren't valid.
@@ -2354,7 +2416,7 @@ mod tests {
         let _d = up(tmp.path()).await;
         let mut c = Client::connect(&socket_path(tmp.path())).await;
         c.send(&Msg::Hello { version: proto::VERSION, client: "t".into() }).await;
-        assert_eq!(c.recv().await, Some(Msg::Ok(json!({"version": proto::VERSION, "worker": "test-worker"}))));
+        assert_eq!(c.recv().await, Some(Msg::Ok(json!({"version": proto::VERSION, "worker": "test-worker", "release": crate::worker::link::release()}))));
         c.send(&Msg::Ping(3)).await;
         assert_eq!(c.recv().await, Some(Msg::Pong(3)));
         use std::os::unix::fs::PermissionsExt;
@@ -2384,7 +2446,7 @@ mod tests {
         let _d = up(tmp.path()).await;
         let mut c = Client::connect(&socket_path(tmp.path())).await;
         c.send(&Msg::Hello { version: 99, client: "t".into() }).await;
-        assert_eq!(c.recv().await, Some(Msg::Ok(json!({"version": proto::VERSION, "worker": "test-worker"}))));
+        assert_eq!(c.recv().await, Some(Msg::Ok(json!({"version": proto::VERSION, "worker": "test-worker", "release": crate::worker::link::release()}))));
         assert_eq!(c.recv().await, None);
     }
 
@@ -4109,5 +4171,98 @@ exit 0
         assert_eq!(first.recv().await, Some(Msg::Drained(true)));
         let mut second = Client::admin(&conn, json!({"drain": {"to": "y"}})).await;
         assert!(matches!(second.recv().await, Some(Msg::Error(e)) if e.contains("another admin session")));
+    }
+
+    fn applying_state(dir: &Path, to: &str) -> PathBuf {
+        let p = dir.join("state.json");
+        std::fs::write(&p, format!(r#"{{"current":"0.1.0","attempt":{{"id":"1-0a0b0c0d","to":"{to}","from":"0.1.0","step":"applying","mode":"needed","by":"owner","started_at":1}}}}"#)).unwrap();
+        p
+    }
+
+    #[tokio::test]
+    async fn while_an_update_applies_every_new_start_is_refused_and_creates_nothing() {
+        let (tmp, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let state = applying_state(home.path(), "0.2.0");
+        let _d = spawn_gated(tmp.path(), state.clone()).await.unwrap();
+        let mut ssh = Client::hello(&socket_path(tmp.path())).await;
+        let mut k = Client::via(&connector_socket_path(tmp.path()), &key(1)).await;
+        for c in [&mut ssh, &mut k] {
+            c.send(&start("n1", "git", json!({"wt": "/x", "op": "head"}))).await;
+            assert!(matches!(c.recv().await, Some(Msg::Started { status, .. }) if status == "error: updating: 0.2.0, waiting for 0 jobs"));
+        }
+        assert!(!tmp.path().join("data/worker/ops/n1").exists(), "refused before the op exists");
+        // The rollback or commit clears the attempt; the same start is then admitted, once.
+        std::fs::write(&state, r#"{"current":"0.1.0"}"#).unwrap();
+        ssh.send(&start("n1", "git", json!({"wt": "/x", "op": "head"}))).await;
+        assert!(matches!(ssh.recv().await, Some(Msg::Started { status, .. }) if !status.contains("updating:")));
+    }
+
+    #[tokio::test]
+    async fn other_attempt_steps_do_not_gate_and_a_broken_file_closes_the_gate() {
+        let (tmp, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let state = home.path().join("state.json");
+        std::fs::write(&state, r#"{"attempt":{"id":"1-0a0b0c0d","to":"0.2.0","from":"0.1.0","step":"draining","mode":"optional","by":"owner","started_at":1}}"#).unwrap();
+        let _d = spawn_gated(tmp.path(), state.clone()).await.unwrap();
+        let mut ssh = Client::hello(&socket_path(tmp.path())).await;
+        ssh.send(&start("d1", "git", json!({"wt": "/x", "op": "head"}))).await;
+        assert!(matches!(ssh.recv().await, Some(Msg::Started { status, .. }) if !status.contains("updating:")), "draining is the in-memory drain's job");
+        std::fs::write(&state, "{broken").unwrap();
+        ssh.send(&start("d2", "git", json!({"wt": "/x", "op": "head"}))).await;
+        assert!(matches!(ssh.recv().await, Some(Msg::Started { status, .. }) if status.starts_with("error: repair:") && status.contains("state.json")));
+    }
+
+    #[tokio::test]
+    async fn a_rollback_keeps_the_failed_release_out_and_lets_the_old_one_in() {
+        // Decision 1 (b): rolling_back gates only the daemon of `to`.
+        let (tmp, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let state = home.path().join("state.json");
+        std::fs::write(&state, r#"{"current":"0.1.0","attempt":{"id":"1-0a0b0c0d","to":"0.2.0","from":"0.1.0","step":"rolling_back","mode":"needed","by":"owner","started_at":1}}"#).unwrap();
+        let d = spawn_gated_with_release(tmp.path(), state.clone(), "0.2.0").await.unwrap();
+        let mut ssh = Client::hello(&socket_path(tmp.path())).await;
+        ssh.send(&start("r1", "git", json!({"wt": "/x", "op": "head"}))).await;
+        assert!(matches!(ssh.recv().await, Some(Msg::Started { status, .. }) if status.contains("updating:")));
+        d.kill();
+        let _old = spawn_gated_with_release(tmp.path(), state, "0.1.0").await.unwrap();
+        let mut ssh = Client::hello(&socket_path(tmp.path())).await;
+        ssh.send(&start("r2", "git", json!({"wt": "/x", "op": "head"}))).await;
+        assert!(matches!(ssh.recv().await, Some(Msg::Started { status, .. }) if !status.contains("updating:")));
+    }
+
+    #[tokio::test]
+    async fn a_repaired_release_runs_no_job_and_says_so() {
+        let (tmp, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let state = home.path().join("state.json");
+        std::fs::write(&state, r#"{"current":"0.2.0","repair":{"version":"0.2.0","why":"no health marker"}}"#).unwrap();
+        let _d = spawn_gated_with_release(tmp.path(), state, "0.2.0").await.unwrap();
+        let mut ssh = Client::hello(&socket_path(tmp.path())).await;
+        ssh.send(&start("p1", "git", json!({"wt": "/x", "op": "head"}))).await;
+        assert!(matches!(ssh.recv().await, Some(Msg::Started { status, .. }) if status.starts_with("error: repair:")));
+    }
+
+    #[tokio::test]
+    async fn another_roots_state_gates_nothing_and_running_is_counted() {
+        let (tmp, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let state = home.path().join("state.json");
+        std::fs::write(&state, r#"{"root":"/some/other/root","attempt":{"id":"1-0a0b0c0d","to":"0.2.0","from":"0.1.0","step":"applying","mode":"needed","by":"owner","started_at":1}}"#).unwrap();
+        let _d = spawn_gated(tmp.path(), state).await.unwrap();
+        let mut ssh = Client::hello(&socket_path(tmp.path())).await;
+        ssh.send(&start("o1", "agent_job", serde_json::to_value(fake_job(&["x"; 20], 100)).unwrap())).await;
+        assert!(matches!(ssh.recv().await, Some(Msg::Started { status, .. }) if status == "running"));
+        let mut admin = Client::admin(&connector_socket_path(tmp.path()), json!({"running": {}})).await;
+        assert_eq!(admin.recv().await, Some(Msg::Ok(json!({"running": 1}))));
+    }
+
+    #[tokio::test]
+    async fn an_existing_op_is_still_followed_while_applying() {
+        // Dedupe comes before the gate, as before the drain check (R1a decision 3).
+        let (tmp, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let state = home.path().join("state.json");
+        let _d = spawn_gated(tmp.path(), state.clone()).await.unwrap();
+        let mut a = Client::hello(&socket_path(tmp.path())).await;
+        a.send(&start("run1", "agent_job", serde_json::to_value(fake_job(&["x"; 10], 50)).unwrap())).await;
+        a.recv().await;
+        applying_state(home.path(), "0.2.0");
+        a.send(&start("run1", "agent_job", Value::Null)).await;
+        assert!(matches!(a.recv().await, Some(Msg::Started { status, .. }) if status == "running"));
     }
 }
