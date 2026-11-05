@@ -11,5 +11,6 @@ pub mod state;
 pub mod stage;
 pub mod sys;
 pub mod install;
+pub mod drain;
 #[cfg(test)]
 pub mod testing;

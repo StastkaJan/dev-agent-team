@@ -699,6 +699,22 @@ fn run_relay(l: tokio::net::TcpListener) -> (std::net::SocketAddr, tokio::task::
     (addr, h)
 }
 
+/// A daemon.sock in `root` that answers every hello `{"ok":{"version":<version>}}`, as a
+/// running older (or newer) daemon does.
+pub(crate) fn old_daemon(root: &Path, version: u32) -> tokio::task::JoinHandle<()> {
+    let p = crate::worker::daemon::socket_path(root);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    let l = tokio::net::UnixListener::bind(&p).unwrap();
+    tokio::spawn(async move {
+        while let Ok((s, _)) = l.accept().await {
+            let (r, mut w) = s.into_split();
+            let mut r = BufReader::new(r);
+            let _ = proto::read_line_capped(&mut r, proto::LINE_MAX).await;
+            let _ = proto::write_msg(&mut w, &Msg::Ok(json!({"version": version, "worker": "w"}))).await;
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

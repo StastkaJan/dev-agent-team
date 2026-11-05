@@ -452,7 +452,7 @@ async fn accept_loop(d: Arc<Daemon>, l: UnixListener, door: Door) {
 }
 
 /// `data/worker/daemon.lock`, held: `None` when another daemon of `root` holds it.
-fn lock_root(root: &Path) -> Result<Option<std::fs::File>> {
+pub(crate) fn lock_root(root: &Path) -> Result<Option<std::fs::File>> {
     let dir = root.join("data/worker");
     std::fs::create_dir_all(&dir)?;
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("daemon.lock"))?;

@@ -1911,29 +1911,13 @@ mod tests {
         assert!(e.downcast_ref::<link::PairRefused>().is_some_and(|r| r.0.contains("newer `dat worker pair`")), "{e:#}");
     }
 
-    /// A daemon.sock in `root` that answers every hello `{"ok":{"version":<version>}}`, as a
-    /// running older daemon does.
-    fn old_daemon(root: &Path, version: u32) -> tokio::task::JoinHandle<()> {
-        let p = crate::worker::daemon::socket_path(root);
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        let l = tokio::net::UnixListener::bind(&p).unwrap();
-        tokio::spawn(async move {
-            while let Ok((s, _)) = l.accept().await {
-                let (r, mut w) = s.into_split();
-                let mut r = BufReader::new(r);
-                let _ = proto::read_line_capped(&mut r, LINE_MAX).await;
-                let _ = proto::write_msg(&mut w, &Msg::Ok(json!({"version": version, "worker": "w"}))).await;
-            }
-        })
-    }
-
     /// A running daemon that doesn't speak this protocol is reported, never waited on silently
     /// and never restarted for the owner.
     #[tokio::test]
     async fn a_running_older_daemon_is_reported_not_waited_on() {
         let d = tempfile::tempdir().unwrap();
         cli::relay_init(d.path(), "ws://127.0.0.1:9", false).unwrap();
-        let daemon = old_daemon(d.path(), 2);
+        let daemon = crate::worker::testing::old_daemon(d.path(), 2);
         assert_eq!(probe_daemon(d.path()).await, DaemonSeen::Speaks(2));
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let tuning = Tuning { daemon_poll: Duration::from_millis(50), ..Tuning::default() };
