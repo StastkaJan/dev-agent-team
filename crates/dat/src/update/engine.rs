@@ -83,6 +83,22 @@ pub struct Running {
     /// The driver returns before running this step (Task 3's tests stop at `Draining`).
     #[cfg(test)]
     stop_before: Option<Step>,
+    /// Shortens the state.lock wait (0: `LOCK_WAIT`).
+    #[cfg(test)]
+    lock_wait_ms: AtomicU64,
+    /// Local errors the driver backed off from.
+    #[cfg(test)]
+    errors: AtomicU32,
+}
+
+impl Running {
+    fn lock_wait(&self) -> Duration {
+        #[cfg(test)]
+        if let ms @ 1.. = self.lock_wait_ms.load(Ordering::SeqCst) {
+            return Duration::from_millis(ms);
+        }
+        LOCK_WAIT
+    }
 }
 
 /// The open attempt's driver task.
@@ -124,6 +140,8 @@ enum Cut {
 enum Got {
     Ready,
     End(End),
+    /// The attempt isn't open any more (superseded meanwhile): nothing to do.
+    Gone,
 }
 
 #[derive(Clone, Copy)]
@@ -184,7 +202,7 @@ impl Updater {
     pub async fn request(self: &Arc<Self>, req: Request) -> Result<Outcome, String> {
         let (me, rt) = (self.clone(), tokio::runtime::Handle::current());
         tokio::task::spawn_blocking(move || {
-            let _held = state::lock(&me.layout, LOCK_WAIT).map_err(|e| format!("{e:#}"))?;
+            let _held = state::lock(&me.layout, me.running.lock_wait()).map_err(|e| format!("{e:#}"))?;
             me.request_locked(&rt, &req)
         })
         .await
@@ -227,12 +245,17 @@ impl Updater {
                 Ok(Outcome::Started(attempt))
             }
             Begun::Upgraded(a) => {
+                self.start_driver(rt, &a.id);
                 if let Some(d) = self.running.driver.lock().unwrap().as_ref().filter(|d| d.id == a.id) {
                     let _ = d.upgrade.send(());
                 }
                 Ok(Outcome::Upgraded(a))
             }
-            Begun::Same(a) => Ok(Outcome::Same(a)),
+            Begun::Same(a) => {
+                // An attempt nobody drives (its driver stopped, or none was started since a restart) moves again.
+                self.start_driver(rt, &a.id);
+                Ok(Outcome::Same(a))
+            }
             Begun::Cancelled(a) => Ok(Outcome::Cancelled(a)),
             Begun::Abandoned(_) => Err("automatic updates are off".into()),
         }
@@ -284,30 +307,45 @@ impl Updater {
 
     /// The attempt's steps from its current one; ends at `Draining` (Task 4 goes on), or in fail/manual/abandon.
     async fn drive(self: Arc<Self>, id: String, generation: u64, cancel: Arc<AtomicBool>, _upgrades: mpsc::UnboundedReceiver<()>) {
-        if let Err(e) = self.steps(&id, &cancel).await {
-            eprintln!("update: attempt {id} stopped: {e:#}");
-        }
+        self.steps(&id, &cancel).await;
         let mut slot = self.running.driver.lock().unwrap();
         if slot.as_ref().is_some_and(|d| d.generation == generation) {
             *slot = None;
         }
     }
 
-    async fn steps(self: &Arc<Self>, id: &str, cancel: &Arc<AtomicBool>) -> anyhow::Result<()> {
+    /// Runs the steps until the attempt leaves the driver's hands. A local error (state.lock held too long, an
+    /// unreadable state.json, a docker query) never ends the driver: it is noted in `last_error` when possible and
+    /// the step is retried after a backoff; each step's own check of the 6 h bound still fails the attempt.
+    async fn steps(self: &Arc<Self>, id: &str, cancel: &Arc<AtomicBool>) {
+        let mut delay = self.tuning.retry_first;
         loop {
-            let Some(a) = self.open(id)? else { return Ok(()) };
-            #[cfg(test)]
-            if self.running.stop_before == Some(a.step) {
-                return Ok(());
+            match self.step(id, cancel).await {
+                Ok(true) => delay = self.tuning.retry_first,
+                Ok(false) => return,
+                Err(_) if cancel.load(Ordering::SeqCst) => return,
+                Err(e) => {
+                    #[cfg(test)]
+                    self.running.errors.fetch_add(1, Ordering::SeqCst);
+                    eprintln!("update: attempt {id}: {e:#}; retrying");
+                    let _ = self.note_error(id, format!("{e:#}")).await;
+                    self.back_off(&mut delay).await;
+                }
             }
-            let advanced = match a.step {
-                Step::Fetching => self.fetch_step(id, cancel).await?,
-                Step::Building => self.build_step(id, cancel).await?,
-                _ => return Ok(()),
-            };
-            if !advanced {
-                return Ok(());
-            }
+        }
+    }
+
+    /// One step from where the attempt is; `true` when it moved on.
+    async fn step(self: &Arc<Self>, id: &str, cancel: &Arc<AtomicBool>) -> anyhow::Result<bool> {
+        let Some(a) = self.open(id)? else { return Ok(false) };
+        #[cfg(test)]
+        if self.running.stop_before == Some(a.step) {
+            return Ok(false);
+        }
+        match a.step {
+            Step::Fetching => self.fetch_step(id, cancel).await,
+            Step::Building => self.build_step(id, cancel).await,
+            _ => Ok(false),
         }
     }
 
@@ -321,7 +359,7 @@ impl Updater {
     async fn locked<T: Send + 'static>(self: &Arc<Self>, f: impl FnOnce(&Updater, &mut State) -> anyhow::Result<T> + Send + 'static) -> anyhow::Result<T> {
         let me = self.clone();
         tokio::task::spawn_blocking(move || {
-            let _held = state::lock(&me.layout, LOCK_WAIT)?;
+            let _held = state::lock(&me.layout, me.running.lock_wait())?;
             let mut s = state::read(&me.layout)?;
             f(&me, &mut s)
         })
@@ -329,8 +367,16 @@ impl Updater {
         .context("an update step's state change failed")?
     }
 
-    /// Ends attempt `id` (when it is still open) and cleans up after it; `false` when it wasn't open any more.
-    pub(crate) async fn end(self: &Arc<Self>, id: &str, how: End) -> anyhow::Result<bool> {
+    /// For callers other than the driver: stops attempt `id`'s driver (cancel flag, abort, drain slot) and ends it
+    /// with `how`; `false` when it wasn't open any more.
+    #[allow(dead_code)] // used by Task 4
+    pub(crate) async fn finish(self: &Arc<Self>, id: &str, how: End) -> anyhow::Result<bool> {
+        self.stop_driver(id);
+        self.end(id, how).await
+    }
+
+    /// The driver's own ending (it must not abort itself; others call `finish`). Ends attempt `id` (when it is still open) and cleans up after it; `false` when it wasn't open any more.
+    async fn end(self: &Arc<Self>, id: &str, how: End) -> anyhow::Result<bool> {
         let id = id.to_string();
         self.locked(move |me, s| {
             let ended = match &how {
@@ -433,6 +479,7 @@ impl Updater {
             }
             match self.download(&a, cancel).await {
                 Ok(Got::Ready) => return self.advance(id, Step::Building).await,
+                Ok(Got::Gone) => return Ok(false),
                 Ok(Got::End(end)) => {
                     self.end(id, end).await?;
                     return Ok(false);
@@ -448,7 +495,7 @@ impl Updater {
     }
 
     /// Decision 25: a verified `releases/<to>` is reused; else the manifest, the policy, the tarball, the rename.
-    async fn download(&self, a: &Attempt, cancel: &Arc<AtomicBool>) -> Result<Got, String> {
+    async fn download(self: &Arc<Self>, a: &Attempt, cancel: &Arc<AtomicBool>) -> Result<Got, String> {
         let to = Release::parse(&a.to).map_err(|e| format!("{e:#}"))?;
         if let Some(info) = self.layout.release_info(&to).filter(|i| Release::parse(&i.version).is_ok_and(|v| v == to)) {
             // A half-written partial of this attempt (a run killed before an earlier rename) goes now.
@@ -478,14 +525,24 @@ impl Updater {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return classify(&to, &e),
         }
-        let dest = self.layout.release(&to);
-        let local = |e: std::io::Error| format!("moving the release into {}: {e}", dest.display());
-        match std::fs::remove_dir_all(&dest) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(local(e)),
-            _ => {}
-        }
-        std::fs::rename(&partial, &dest).map_err(local)?;
-        Ok(Got::Ready)
+        // Under state.lock, and only while the attempt is still open: a superseding request's retention ran under
+        // the same lock, so a release renamed after it would never be removed.
+        let id = a.id.clone();
+        self.locked(move |me, s| {
+            if !s.attempt.as_ref().is_some_and(|a| a.id == id && a.step == Step::Fetching) {
+                let _ = std::fs::remove_dir_all(&partial);
+                return Ok(Ok(Got::Gone));
+            }
+            let dest = me.layout.release(&to);
+            let local = |e: std::io::Error| format!("moving the release into {}: {e}", dest.display());
+            match std::fs::remove_dir_all(&dest) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Ok(Err(local(e))),
+                _ => {}
+            }
+            Ok(std::fs::rename(&partial, &dest).map(|()| Got::Ready).map_err(local))
+        })
+        .await
+        .map_err(|e| format!("{e:#}"))?
     }
 
     /// The release's own policy, before its tarball is fetched (decision 16; round-1 cd-M4).
@@ -534,11 +591,14 @@ impl Updater {
                 return self.advance(id, Step::Draining).await;
             }
             let ring = Arc::new(Mutex::new(Ring::default()));
+            let unrecorded = Arc::new(AtomicBool::new(false));
             let r = {
-                let (me, rid, rr) = (self.clone(), id.to_string(), ring.clone());
+                let (me, rid, rr, un) = (self.clone(), id.to_string(), ring.clone(), unrecorded.clone());
                 let mut record = move |tag: &str| -> anyhow::Result<()> {
                     *rr.lock().unwrap() = Ring { image: tag.rsplit_once(':').map_or(tag, |(i, _)| i).to_string(), lines: VecDeque::new() };
-                    me.record_staged(&rid, tag)
+                    let r = me.record_staged(&rid, tag);
+                    un.store(r.is_err(), Ordering::SeqCst);
+                    r
                 };
                 let re = ring.clone();
                 let emit = move |line: &str| {
@@ -553,6 +613,10 @@ impl Updater {
             let Err(e) = r else { return self.advance(id, Step::Draining).await };
             if cancel.load(Ordering::SeqCst) || self.open(id)?.is_none() {
                 return Ok(false);
+            }
+            if unrecorded.load(Ordering::SeqCst) {
+                // The tag couldn't be put on record (state.lock, state.json): nothing was built, nothing to classify.
+                return Err(e);
             }
             let (image, lines) = {
                 let r = ring.lock().unwrap();
@@ -598,8 +662,18 @@ impl Updater {
     }
 
     /// Decision 8: a staging tag is on record before its build starts. Errors when the attempt isn't open any more.
+    /// `stage` calls it synchronously from the driver: on the connector's multi-thread runtime (`#[tokio::main]`) the
+    /// wait for state.lock runs in `block_in_place`, so it never stalls a worker's other tasks; a current-thread
+    /// runtime can't hand its thread over and waits in place.
     fn record_staged(&self, id: &str, tag: &str) -> anyhow::Result<()> {
-        let _held = state::lock(&self.layout, LOCK_WAIT)?;
+        match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+            Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(|| self.record_locked(id, tag)),
+            _ => self.record_locked(id, tag),
+        }
+    }
+
+    fn record_locked(&self, id: &str, tag: &str) -> anyhow::Result<()> {
+        let _held = state::lock(&self.layout, self.running.lock_wait())?;
         let mut s = state::read(&self.layout)?;
         match s.attempt.as_mut() {
             Some(a) if a.id == id && a.step == Step::Building => {
@@ -813,7 +887,7 @@ mod tests {
             staged: vec![], back: false, waiting_for: None, last_error: None }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_download_and_build_reach_draining_with_nothing_live_touched() {
         let fx = fixture();
         let kept = fx.kept();
@@ -836,7 +910,7 @@ mod tests {
         assert!(fx.state().failed.is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_bad_signature_fails_at_once_and_marks_the_version() {
         let fx = fixture();
         // Our key over other bytes: a trusted key id with a bad signature.
@@ -849,7 +923,7 @@ mod tests {
         assert!(!fx.fetch.asked.lock().unwrap().contains(&fx.tarball_url("0.2.0")));
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unreachable_source_is_retried_then_fails_after_six_hours() {
         let fx = fixture();
         fx.fetch.fail(&fx.url("0.2.0", MANIFEST), "connection refused");
@@ -864,7 +938,7 @@ mod tests {
         assert_eq!(fx.releases(), ["0.1.0"]);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_deterministic_build_failure_after_two_images_fails_cleanly() {
         let fx = fixture();
         let kept = fx.kept();
@@ -880,7 +954,7 @@ mod tests {
         assert_eq!(fx.releases(), ["0.1.0"], "the downloaded release goes with the attempt");
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_transient_build_failure_then_success_is_one_update_without_a_mark() {
         let fx = fixture();
         fx.docker.fail_next("dat/egress", &[&format!("#7 1.2 {NET}\nE: Unable to locate package curl")]);
@@ -891,7 +965,7 @@ mod tests {
         assert_eq!(fx.staging(&a.id).len(), 5);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_controller_attempt_for_an_auto_false_release_ends_manual() {
         let fx = fixture();
         publish_release(&fx.fetch, SRC, &fx.key, "0.2.0", NOT_AUTO);
@@ -904,7 +978,7 @@ mod tests {
         assert!(fx.state().manual.is_empty(), "the owner's request cleared it");
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_return_to_previous_with_intact_images_builds_nothing() {
         let fx = fixture_with(Some("0.0.9"));
         let a = fx.start(Request { allow_downgrade: true, ..req("0.0.9", By::Owner) }).await;
@@ -914,7 +988,7 @@ mod tests {
         assert!(fx.builds().is_empty(), "{:?}", fx.builds());
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_resumed_building_attempt_reuses_matching_staged_images() {
         let fx = fixture();
         install(&fx.layout, &FakeDocker::new(), "0.2.0", POLICY);
@@ -934,7 +1008,7 @@ mod tests {
         assert!(fx.fetch.asked.lock().unwrap().is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn superseding_drops_only_the_old_attempts_staging_tags() {
         let fx = fixture();
         fx.docker.put("dat/box:staging-other", "x");
@@ -956,7 +1030,7 @@ mod tests {
         assert_eq!(fx.releases(), ["0.1.0", "0.2.1"]);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_controller_request_with_auto_off_abandons_and_refuses() {
         let fx = fixture();
         fx.fetch.fail(&fx.url("0.2.0", MANIFEST), "connection refused");
@@ -969,7 +1043,7 @@ mod tests {
         assert!(fx.up.running.driver.lock().unwrap().is_none(), "the driver of {} was stopped", a.id);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn auto_off_abandons_a_controller_attempt_at_its_next_step() {
         let fx = fixture();
         fx.fetch.fail(&fx.url("0.2.0", MANIFEST), "connection refused");
@@ -981,7 +1055,7 @@ mod tests {
         assert_eq!(fx.releases(), ["0.1.0"]);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_resumed_fetch_replaces_its_half_written_partial() {
         let fx = fixture();
         let id = "999-0000000b";
@@ -995,20 +1069,20 @@ mod tests {
         assert!(fx.layout.release(&v("0.2.0")).join("release.json").is_file());
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_second_attempt_reuses_a_verified_release() {
         let fx = fixture();
         install(&fx.layout, &FakeDocker::new(), "0.2.0", POLICY);
         let a = fx.start(req("0.2.0", By::Controller)).await;
         fx.until_step(Step::Draining).await;
         assert!(fx.fetch.asked.lock().unwrap().is_empty(), "{:?}", fx.fetch.asked.lock().unwrap());
-        assert!(fx.up.end(&a.id, End::Fail("x".into())).await.unwrap());
+        assert!(fx.up.finish(&a.id, End::Fail("x".into())).await.unwrap());
         assert_eq!(fx.state().failed["0.2.0"], "x");
         assert_eq!(fx.releases(), ["0.1.0"], "retention removed the release");
         assert!(fx.any_staging().is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_manual_only_release_is_never_downloaded() {
         let fx = fixture();
         publish_release(&fx.fetch, SRC, &fx.key, "0.2.0", NOT_AUTO);
@@ -1019,7 +1093,7 @@ mod tests {
         assert_eq!(fx.releases(), ["0.1.0"]);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_release_needing_a_newer_updater_is_manual_for_the_owner_too() {
         let fx = fixture();
         publish_release(&fx.fetch, SRC, &fx.key, "0.2.0", r#"{"min_updater": "0.1.5"}"#);
@@ -1030,7 +1104,7 @@ mod tests {
         assert!(!fx.fetch.asked.lock().unwrap().contains(&fx.tarball_url("0.2.0")));
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unknown_key_is_manual_not_failed() {
         let fx = fixture();
         publish_release(&fx.fetch, SRC, &TestKey::new(), "0.2.0", POLICY);
@@ -1041,7 +1115,7 @@ mod tests {
         assert!(s.failed.is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn two_identical_network_failures_stay_transient() {
         let fx = fixture();
         fx.docker.fail_next("dat/egress", &[NET, NET]);
@@ -1051,7 +1125,7 @@ mod tests {
         assert_eq!(fx.builds().iter().filter(|b| b.starts_with("dat/egress:")).count(), 3);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_hanging_fetch_is_cut_at_the_six_hour_bound() {
         let fx = fixture();
         fx.fetch.hang(&fx.url("0.2.0", MANIFEST));
@@ -1066,7 +1140,7 @@ mod tests {
         assert_eq!(fx.releases(), ["0.1.0"]);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_trickling_tarball_is_cut_at_the_six_hour_bound() {
         let fx = fixture();
         let tgz = crate::update::testing::release_tarball("0.2.0", POLICY);
@@ -1085,13 +1159,85 @@ mod tests {
         assert_eq!(fx.releases(), ["0.1.0"]);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_resumed_attempt_past_its_six_hours_fails_without_work() {
         let fx = fixture();
         fx.resume(open("999-0000000c", Step::Building, T0 - 7 * 3600));
         let s = fx.until_ended().await;
         assert!(s.failed["0.2.0"].starts_with("couldn't build images for 6 h"), "{:?}", s.failed);
         assert!(fx.builds().is_empty() && fx.fetch.asked.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_answered_same_restarts_a_missing_driver() {
+        let fx = fixture();
+        let mut s = fx.state();
+        s.attempt = Some(open("999-0000000d", Step::Fetching, T0));
+        state::write(&fx.layout, &s).unwrap();
+        assert!(matches!(fx.up.request(req("0.2.0", By::Controller)).await, Ok(Outcome::Same(a)) if a.id == "999-0000000d"));
+        fx.until_step(Step::Draining).await;
+    }
+
+    /// Holds state.lock from the test until the driver has run into its (shortened) wait at least once.
+    async fn hold_lock_until_an_error(fx: &Fx, a: Attempt) {
+        fx.up.running.lock_wait_ms.store(50, Ordering::SeqCst);
+        let l = fx.layout.clone();
+        let held = tokio::task::spawn_blocking(move || state::lock(&l, Duration::ZERO).unwrap()).await.unwrap();
+        fx.resume(a);
+        for _ in 0..1000 {
+            if fx.up.running.errors.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(fx.up.running.errors.load(Ordering::SeqCst) > 0, "the driver never hit the held lock");
+        assert!(fx.up.running.driver.lock().unwrap().is_some(), "the driver lives");
+        assert!(fx.builds().is_empty(), "nothing builds before its tag is on record");
+        drop(held);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lock_timeout_after_a_download_keeps_the_driver_going() {
+        let fx = fixture();
+        hold_lock_until_an_error(&fx, open("999-0000000e", Step::Fetching, T0)).await;
+        fx.until_step(Step::Draining).await;
+        assert!(fx.state().failed.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lock_timeout_while_staging_is_not_a_build_failure() {
+        let fx = fixture();
+        install(&fx.layout, &FakeDocker::new(), "0.2.0", POLICY);
+        hold_lock_until_an_error(&fx, open("999-0000000f", Step::Building, T0)).await;
+        let a = fx.until_step(Step::Draining).await;
+        assert!(fx.state().failed.is_empty());
+        assert_eq!(fx.staging(&a.id).len(), 5);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_off_cuts_a_hanging_fetch() {
+        let fx = fixture();
+        fx.fetch.hang(&fx.url("0.2.0", MANIFEST));
+        let a = fx.start(req("0.2.0", By::Controller)).await;
+        fx.until_asked(&fx.url("0.2.0", MANIFEST)).await;
+        profile(&fx.root, "  auto: false\n");
+        let s = fx.until_ended().await;
+        assert!(s.failed.is_empty() && s.manual.is_empty());
+        assert!(!fx.layout.partial(&v("0.2.0"), &a.id).exists());
+        assert_eq!(fx.releases(), ["0.1.0"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reused_release_marked_not_auto_is_manual_for_a_controller() {
+        let fx = fixture();
+        install(&fx.layout, &FakeDocker::new(), "0.2.0", NOT_AUTO);
+        let info = ReleaseInfo { version: "0.2.0".into(), proto: crate::worker::proto::VERSION, min_updater: "0.1.0".into(), auto: false, rollback_to_previous: true };
+        std::fs::write(fx.layout.release(&v("0.2.0")).join("release.json"), serde_json::to_vec(&info).unwrap()).unwrap();
+        fx.start(req("0.2.0", By::Controller)).await;
+        let s = fx.until_ended().await;
+        assert_eq!(s.manual["0.2.0"], "0.2.0 must be installed by its owner (auto: false)");
+        assert!(fx.fetch.asked.lock().unwrap().is_empty());
+        assert_eq!(fx.releases(), ["0.1.0"]);
     }
 
     #[test]
