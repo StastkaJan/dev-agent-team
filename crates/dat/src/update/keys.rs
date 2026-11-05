@@ -4,7 +4,9 @@ use minisign_verify::PublicKey;
 
 /// The maintainer's minisign public keys (spec §9.1): `CURRENT` signs today, `NEXT` is the
 /// next key during a rotation (release N ships both, N+1 signs with NEXT, a later release
-/// drops the old one). The placeholder parses as no key (decision 6).
+/// drops the old one). The placeholder parses as no key (decision 6). CI's `verify` job fails a
+/// release whose signer isn't in the last published release's slots
+/// (`scripts/release-key-check.sh`; docs/MANUAL.md, "Signing").
 pub const CURRENT: &str = "PLACEHOLDER: the maintainer pastes the base64 line of release/minisign.pub here";
 pub const NEXT: Option<&str> = None;
 

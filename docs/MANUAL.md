@@ -829,7 +829,8 @@ key can't update the installed app. Without the secrets, a release goes out with
 
 Worker releases: the `sign` job signs `dat-release.json` (version, protocol, `auto`,
 `rollback_to_previous`, the tarball's size and SHA-256) with a password-protected minisign key,
-and the `verify` job checks it with the built `dat` before `publish`. Without the secrets the
+and the `verify` job checks it with the built `dat` before `publish`: the signature, then the
+real tarball's size and SHA-256 and an unpack under the updater's rules. Without the secrets the
 release fails, since workers can't update to an unsigned release.
 
 - Generate the key once: `minisign -G -p minisign.pub -s minisign.key` (choose a password).
@@ -838,9 +839,24 @@ release fails, since workers can't update to an unsigned release.
 - Paste `minisign.pub`'s second line (the base64 key) into `crates/dat/src/update/keys.rs`
   `CURRENT` before the first release that ships self-update. The tree ships a placeholder that
   trusts nothing, so a release cut before that fails in CI.
-- Rotation: release N sets `NEXT` to the new public key (it ships both); sign release N+1 with
-  the new key, which workers on N already trust; drop the old key from `CURRENT` in a later
-  release. A worker that skipped N reports the release as "install by hand".
+- Rotation. A worker checks a new release with the keys compiled into the release it runs, not
+  the new one, so a release must be signed by a key the release before it already ships:
+  1. Generate the new key pair as above, with an offline copy.
+  2. Release N: set `NEXT` to the new public key, keep `CURRENT`. N is still signed with the
+     old key (the secrets don't change yet).
+  3. After N is published, replace both secrets, `DAT_RELEASE_SIGNING_KEY` and
+     `DAT_RELEASE_SIGNING_KEY_PASSWORD`, with the new key's.
+  4. Release N+1: signed with the new key, which workers on N trust. It still ships both keys.
+  5. Release N+2 or later: `CURRENT` = the new key, `NEXT = None`.
+  6. Keep the offline copies of both keys until no worker runs a release older than N.
+
+  Never paste a new key straight into `CURRENT`, and never sign with a key in the same
+  release that first ships it: every deployed worker would refuse the release. CI's `verify`
+  job checks this (`scripts/release-key-check.sh`): the signing key must be `CURRENT` or
+  `NEXT` in the `keys.rs` of the last published release, or the release fails. Only a
+  deliberate break (the old key lost or compromised) sets the repo variable
+  `DAT_ALLOW_KEY_BREAK=1` for that release (and removes it after), and every worker then
+  installs it by hand. A worker that skipped N also reports N+1 as "install by hand".
 - `release/policy.json` maps a version to a reason in `not_auto` (workers don't take it
   unprompted) and `no_rollback` (no rolling back past it). Use them for a release that changes
   an on-disk format (spec §9.4, "Data compatibility"). The keys must be bare versions

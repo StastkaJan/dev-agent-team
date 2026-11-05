@@ -274,10 +274,35 @@ jobs:
     env:
       ASSET: dev-agent-team-${{ github.ref_name }}-linux-x86_64.tar.gz
     steps:
+      # All tags: the last published release's keys.rs is read from its tag.
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           path: assets
           merge-multiple: true
+      # The workers already deployed verify this release with the keys of the release they run,
+      # not with this build's: the signer must be CURRENT or NEXT in the last published release's
+      # keys.rs (MANUAL.md, "Signing", rotation). A deliberate break (a lost or compromised key,
+      # every worker then installs by hand) needs the repo variable DAT_ALLOW_KEY_BREAK=1.
+      - name: Deployed updaters trust the signer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ALLOW_BREAK: ${{ vars.DAT_ALLOW_KEY_BREAK }}
+        run: |
+          prev=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 50 --json tagName \
+            | jq -r --arg cur "$GITHUB_REF_NAME" '[.[] | select(.tagName != $cur)][0].tagName // empty')
+          if [[ -z $prev ]] || ! git show "$prev:crates/dat/src/update/keys.rs" > "$RUNNER_TEMP/prev-keys.rs" 2>/dev/null; then
+            echo "no earlier release with keys.rs (${prev:-none}): no deployed updater checks signatures yet"
+            exit 0
+          fi
+          echo "the last published release: $prev"
+          if ! scripts/release-key-check.sh "$RUNNER_TEMP/prev-keys.rs" assets/dat-release.json.minisig; then
+            [[ $ALLOW_BREAK == 1 ]] || { echo "::error::the workers on $prev don't trust this release's signing key"; exit 1; }
+            echo "::warning::DAT_ALLOW_KEY_BREAK=1: the workers on $prev must install this release by hand"
+          fi
       # The signature, then the real tarball's name, size and SHA-256 and an unpack under the
       # updater's own rules (into a temporary directory): a tarball no worker could install
       # never publishes.
