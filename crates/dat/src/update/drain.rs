@@ -26,6 +26,8 @@ pub struct Drain {
 pub enum DrainEvent {
     Running(u64),
     Drained,
+    /// An `{"error":…}` push: the daemon ended or refused the drain.
+    Error(String),
 }
 
 impl Drop for Drain {
@@ -63,6 +65,7 @@ impl Drain {
                 let ev = match proto::decode(&line) {
                     Ok(Msg::Running(n)) => DrainEvent::Running(n),
                     Ok(Msg::Drained(true)) => DrainEvent::Drained,
+                    Ok(Msg::Error(e)) => DrainEvent::Error(e),
                     _ => continue,
                 };
                 if tx.send(ev).await.is_err() {
@@ -143,9 +146,11 @@ pub async fn drain_if_idle(root: &Path, to: &str) -> anyhow::Result<Quiet> {
     let gone = || anyhow::anyhow!("the daemon closed the drain session; run this again");
     let first = tokio::time::timeout(Duration::from_secs(10), drain.next()).await.map_err(|_| anyhow::anyhow!("the daemon sent no running count within 10 s"))?;
     match first.ok_or_else(gone)? {
+        DrainEvent::Error(e) => bail!("the daemon ended the drain: {e}"),
         DrainEvent::Running(n) if n > 0 => Ok(Quiet::Busy(n)), // `drain` drops: the request lifts
         DrainEvent::Running(_) => match tokio::time::timeout(Duration::from_secs(5), drain.next()).await {
             Ok(Some(DrainEvent::Drained)) => Ok(Quiet::Granted(drain)),
+            Ok(Some(DrainEvent::Error(e))) => bail!("the daemon ended the drain: {e}"),
             Ok(Some(other)) => bail!("the daemon didn't grant an idle drain: {other:?}"),
             Ok(None) => Err(gone()),
             Err(_) => bail!("the daemon didn't grant an idle drain within 5 s"),
@@ -220,13 +225,43 @@ mod tests {
     #[tokio::test]
     async fn a_busy_daemon_is_left_alone() {
         let tmp = tempfile::tempdir().unwrap();
-        let _d = up(tmp.path()).await;
+        let d = up(tmp.path()).await;
         let mut a = Client::hello(&socket_path(tmp.path())).await;
-        a.send(&start("run1", "agent_job", serde_json::to_value(fake_job(&["x"; 20], 100)).unwrap())).await;
+        a.send(&start("run1", "agent_job", serde_json::to_value(fake_job(&["x"; 10], 50)).unwrap())).await;
         a.recv().await;
         assert!(matches!(drain_if_idle(tmp.path(), "0.2.0").await.unwrap(), Quiet::Busy(1)));
         a.send(&start("run2", "git", json!({"wt": "/x", "op": "head"}))).await;
         assert!(matches!(a.recv().await, Some(Msg::Started { status, .. }) if !status.contains("updating:")), "no drain left behind");
+        // Once run1 ends the worker is idle: an `if_idle` request left behind would be granted now.
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while d.0.daemon.ops.status("run1").unwrap().is_some_and(|s| s.as_str() == "running") {
+            assert!(std::time::Instant::now() < until, "run1 never ended");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        a.send(&start("run3", "git", json!({"wt": "/x", "op": "head"}))).await;
+        assert!(matches!(a.recv().await, Some(Msg::Started { status, .. }) if !status.contains("updating:")), "still admitted when idle");
+    }
+
+    /// An `{"error":…}` the daemon pushes on the drain session is surfaced, not dropped (it would read as silence).
+    #[tokio::test]
+    async fn an_error_push_is_surfaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = connector_socket_path(tmp.path());
+        std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let server = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut r = BufReader::new(r);
+            let _ = proto::read_line_capped(&mut r, LINE_MAX).await;
+            proto::write_msg(&mut w, &Msg::Ok(json!({"drain": "waiting"}))).await.unwrap();
+            proto::write_msg(&mut w, &Msg::Error("the drain was cancelled".into())).await.unwrap();
+            let _ = proto::read_line_capped(&mut r, LINE_MAX).await;
+        });
+        let e = tokio::time::timeout(Duration::from_secs(5), drain_if_idle(tmp.path(), "0.2.0")).await
+            .expect("an answer, not a timeout").err().unwrap();
+        assert!(format!("{e:#}").contains("the drain was cancelled"), "{e:#}");
+        server.abort();
     }
 
     #[tokio::test]
