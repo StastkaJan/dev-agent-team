@@ -95,6 +95,10 @@ header, not the path, because reverse proxies log request lines by default. Cadd
 pass custom request headers through unchanged by default; just don't add that header to an
 access log format.
 
+### Worker connectors
+
+A worker connector (`dat worker connector`) is a room owner too. It owns its room on `/v1/room` (data sockets on `/v1/room/<id>`), and laptops dial `/v1/dial/<room>`. On the worker, `dat worker connector relay init <url>` makes the secret and prints the `--allow-room <room>` line to add to the relay's allow-list; `dat worker connector relay show` prints it again. A worker's room secret is its own: never reuse `dat remote`'s on the same machine, or the two owners replace each other (4409). The relay only forwards bytes; laptops pin the worker's key.
+
 ## systemd
 
 `/etc/systemd/system/dat-relay.service`:

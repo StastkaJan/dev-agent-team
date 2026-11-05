@@ -596,6 +596,60 @@ there. Each row has these actions:
 
 The run detail shows each run's machine: this laptop, or a worker.
 
+### Paired workers (no SSH)
+
+A PC with no SSH access and no open ports can be paired instead: its connector keeps a room on a
+`dat-relay` ([relay](relay.md)) and, optionally, listens on a LAN address. The flow and the
+supported envelope (link floor, sizes, limits) are in [features/workers.md](features/workers.md).
+For now, build the PC's images once with `dat worker setup` over a temporary SSH entry;
+`dat worker setup --local` from a release and self-update arrive with R2, hosted relays and
+tokens with R3.
+
+On the worker (the owning user, after `loginctl enable-linger $USER`):
+
+| Command | What it does |
+|---|---|
+| `dat worker connector relay init <url> [--force]` | makes the room secret; prints the room and the `--allow-room` line for a self-hosted relay. `--force` makes a new room, so every laptop then needs `--update-endpoints` |
+| `dat worker connector relay show` | the relay URL, the room and the last relay event (never the secret) |
+| `dat worker connector --systemd` | installs and starts `dat-worker-connector.service` (and `dat-worker.service` if missing); reports linger |
+| `dat worker connector serve` | runs the connector (what the unit runs) |
+| `dat worker connector rekey [--keep-ops] [--yes]` | a new worker key; removes every controller and cancels their ops (`--keep-ops` leaves them to end) |
+| `dat worker pair [--replace] [--endpoints] [--direct <ip:port>] [--json]` | a 5-minute code, then waits for the owner's `y`. `--replace` pairs another laptop and revokes the current one; `--endpoints` prints a code with no secret, for `--update-endpoints`; `--direct` sets the direct address in the code (default: the first non-wildcard `connector.listen` entry) |
+| `dat worker controllers [rm <name> [--keep-ops]]` | lists the paired laptops, or revokes one and cancels its ops |
+
+The worker's own `config/local/worker/profile.yaml` takes the optional direct path:
+
+```yaml
+connector:
+  listen: ["192.168.1.20:7790"]   # empty: relay only; 0.0.0.0 needs an explicit entry
+```
+
+On the laptop:
+
+| Command | What it does |
+|---|---|
+| `dat worker add <name> --pair <code> [--jobs N] [--json]` | pairs and saves the entry; `-` reads the code from stdin; `--replace-key` replaces the key of an existing entry whose worker was re-keyed |
+| `dat worker add <name> --update-endpoints <code>` | a new relay room or address for the same pinned worker |
+| `dat worker rm <name>` | removes the entry and unpairs best effort |
+
+A paired entry looks like this in `config/local/<profile>/profile.yaml`. Pairing writes it;
+don't edit it by hand (the app shows it read-only):
+
+```yaml
+workers:
+  desk-pc:
+    paired:
+      key: "base64 worker key"       # the pin
+      relay: wss://relay.example
+      room: "AAAAAAAAAAAAAAAAAAAAAA"
+      direct: 192.168.1.20:7790      # optional
+    root: /home/owner/dat-worker
+    jobs: 3
+```
+
+`paired` cannot be combined with `ssh` or `command`. `dat worker status` and `check` show `via`
+(relay or direct) and the round trip.
+
 ### Choosing the machine
 
 Every Flow run records the machine it runs on: `local` (this laptop) or a worker. Without
@@ -668,7 +722,7 @@ hasn't been removed yet. Keep `dat serve` running until the worker answers, then
 a worker that is gone for good, `dat worker rm <name> --drop-cleanup` forgets those cleanups;
 their checkouts stay on that machine.
 
-The laptop and its workers need the same dat version: the worker protocol is version 2, and a
+The laptop and its workers need the same dat version: the worker protocol is version 3, and a
 worker on another version is refused at the handshake (the run escalates instead of waiting).
 After updating dat here, run `dat worker setup <name>` for each worker; it copies this `dat`
 and restarts the daemon once no ops run there (see Set it up). Large reviews' inputs and results travel as blobs, which a worker
