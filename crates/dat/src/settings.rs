@@ -314,7 +314,8 @@ pub fn workers_save(root: &Path, conn: &Connection, input: Value) -> Result<Valu
 }
 
 /// `workers_save`, and the paired workers the save removed (name, entry): the caller tells each
-/// to forget this laptop (`worker::cli::tell_removed`, decision 7).
+/// to forget this laptop (`worker::cli::tell_removed`, decision 7). An entry whose key a saved
+/// row still has (a rename) isn't removed.
 pub fn workers_save_dropping(root: &Path, conn: &Connection, input: Value) -> Result<(Value, Vec<(String, profile::Paired)>)> {
     let save = parse_workers_save(input)?;
     let (name, path) = workers_file(root)?;
@@ -340,7 +341,8 @@ pub fn workers_save_dropping(root: &Path, conn: &Connection, input: Value) -> Re
             if let Some(refs) = refs.get(&n) {
                 bail!("worker {n} is the run_on default in {}: change that first", refs.join(", "));
             }
-            if let Some(p) = &old.paired {
+            // A row saved under another name with the same key (a rename) keeps the pairing.
+            if let Some(p) = old.paired.as_ref().filter(|p| !want.values().any(|w| w.paired.as_ref().is_some_and(|q| q.key == p.key))) {
                 unpaired.push((n.clone(), p.clone()));
             }
         }

@@ -673,6 +673,23 @@ mod tests {
         assert!(out.get("unpaired").is_none(), "{out}");
     }
 
+    /// A renamed paired row keeps its pairing: the same key is still saved, so no `unpair`.
+    #[tokio::test]
+    async fn a_settings_save_that_renames_a_paired_worker_keeps_its_pairing() {
+        let (laptop, conn, w) = laptop_and_worker().await;
+        let (code, owner) = crate::worker::testing::owner_confirms(w.root.path(), false, vec![true]).await;
+        add_paired(laptop.path(), &conn, "desk", &code.encode(), 1, false).await.unwrap();
+        owner.await.unwrap();
+        let v = settings::workers_read(laptop.path()).unwrap();
+        let mut rows = v["workers"].as_array().unwrap().clone();
+        rows[0]["name"] = json!("desk2");
+        let save = json!({"profile": v["profile"], "revision": v["revision"], "workers": rows});
+        let out = settings::apply(laptop.path(), &conn, "workers-save", save).await.unwrap();
+        assert!(out.get("unpaired").is_none(), "{out}");
+        assert_eq!(out["workers"][0]["name"], json!("desk2"));
+        assert_eq!(controllers(&w).len(), 1, "the worker still has this laptop");
+    }
+
     /// Decision 14: another profile of this root still uses the worker: no `unpair`.
     #[tokio::test]
     async fn rm_keeps_the_pairing_another_profile_uses() {
