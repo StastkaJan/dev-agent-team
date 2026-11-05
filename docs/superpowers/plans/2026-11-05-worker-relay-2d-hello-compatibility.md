@@ -9,7 +9,7 @@
 - an opt-in harness, `scripts/worker-selfupdate-e2e.sh`, runs spec §12's self-update cases against real systemd user units, a real Docker and real signed tarballs, inside a disposable container.
 
 **Architecture:**
-- `crates/dat/src/update/compat.rs` (the two checks, pure), `update/decide.rs` (the decision, pure: an `Answer` plus an optional action), and the connector's `admission` (`connector/mod.rs:418-456`) calling them through `Updater::on_hello`.
+- `crates/dat/src/update/compat.rs` (the two checks, pure), `update/decide.rs` (the decision, pure: an `Answer` plus an optional action), and the connector's `admission` (`connector/mod.rs:418-456`) calling them through `Judge::on_hello` (decision 13).
 - The decision reads a snapshot; the caller applies the action (start, upgrade, abandon, record `asked`) under `state.lock`, where R2c's `attempt::begin` re-checks every rule. A connector without an `Updater` (R1 tests) keeps R1's answer.
 - The laptop side changes little: `Hello` gains `arch`; `Welcome` gains `update`; `ToolConn` keeps the welcome; `WorkerStatus` shows it. The §8 texts already exist (`worker/mod.rs:289-331`).
 - The harness is a script, not a test: it never runs in `cargo test`, and it touches only its own container.
@@ -37,16 +37,18 @@
 |---|---|---|
 | 1 | `Hello` gains `arch` (the laptop's `std::env::consts::ARCH`, `#[serde(default)]`). dat/proxy is judged only when it equals the worker's; a hello without `arch` (an R1 laptop) never has dat/proxy judged. | §4.2 step 4 judges dat/proxy "only when the laptop's arch equals the worker's", but R1's hello carries no arch (`link.rs:36-43`). |
 | 2 | An image whose context the worker can't compute from its asset root is not judged (logged once per connector run). | The laptop side has the same rule (`stale.rs:5-7`); a checkout without a built `dat-proxy` must not refuse every laptop. |
-| 3 | Order of the decision: (1) an attempt in `applying` → `updating {to}`; (2) `repair` → `update_failed {version, why: "manual repair"}` for **every** hello (the daemon is stopped); (3) compatible → `images_missing` if a judged live tag's label differs, else `welcome` (and, when the laptop's release is newer and `update.auto` is on, an optional controller attempt); (4) incompatible: `install.lock` held → `updating {}`; no laptop release → `no_release`; no updater → `no_updater`; then forward / back / same release below. | §9.4's state table puts `applying` before the live-label check; `repair`'s row answers `update_failed`; §8's rows are otherwise independent, and this order names the cause the owner can act on first. |
+| 3 | Order of the decision: (1) an attempt in `applying` or `rolling_back` → `updating {to}` (decided **before** anything else, including the `update.auto` abandon, which never touches these steps; round-1 cx-I2); (2) `repair` → `update_failed {version, why: "manual repair"}` for **every** hello (the daemon is stopped or gated); (2b) R2c's admission barrier still closed → `updating {}` (or the open attempt's `to`); (3) compatible → `images_missing` if a judged live tag's label differs, else `welcome`, and an optional controller `Start` **only when it is eligible**: the laptop's release is newer, `update.auto` is on, it isn't in `failed` or `manual`, no owner attempt to another version is open, no `repair`, and nobody is installing. A compatible laptop **always keeps its `welcome`**, whatever happens to that action (round-1 cd-I5, cx-I13); (4) incompatible: `install.lock` held → `updating {}`; no laptop release → `no_release`; no updater → `no_updater`; then forward / back / same release below. | §9.4's state table puts `applying` before the live-label check; `repair`'s row answers `update_failed`; §8's rows are otherwise independent, and this order names the cause the owner can act on first. |
 | 4 | Forward (laptop newer, incompatible): `auto` off → `auto_update_off`; `failed[L]` → `update_failed {version L, why}`; `manual[L]` → `manual_update {version L}`; an open attempt to `L` → upgraded to needed, `updating {to L, …}`; an open **owner** attempt to another version → `updating {to: <its to>, …}` (it can't be superseded; the laptop waits and asks again after it); else a needed controller attempt → `updating {to L, fetching: true}`. | §9.2, §9.4's superseding table, and §9.4 `fetching`'s row ("any other laptop gets the usual answer, with this attempt's `to` when that answer is `updating`"). |
 | 5 | Back (laptop older, incompatible): `auto` off → `auto_update_off`; `L == previous`, `previous` passes both checks (its `release.json` proto, its retained asset root's contexts) and the current `release.json` says `rollback_to_previous` → a needed controller attempt (`back`) → `updating {to L, building: true}`; else `laptop_older {version: <current>}`. | §9.2's three conditions and §12's "refused with `laptop_older` … and with `auto_update_off` when `update.auto` is off". |
 | 6 | Same release, incompatible (other contexts under one release name: a laptop whose `dat-proxy` came from elsewhere) → `no_release`, detail "same release, other image contexts". | No update can fix it; `no_release`'s text says to install the same build by hand. |
 | 7 | The live-label check reads the judged images' live tags through `Docker::label`, cached for 10 s, the cache cleared at every attempt step. | Each probe would otherwise cost five `docker image inspect` calls per minute per laptop connection. |
-| 8 | `asked` is written when a hello names a release other than `current` (and differs from the stored one). | `dat worker update` without `--to` installs "the release the controller last asked for" (§9.2). |
+| 8 | `asked` is written when a hello names a release other than `current` (and differs from the stored one), **best effort**: with `state::try_lock` on a blocking thread, skipped when the lock is busy. Every action of a hello uses `Updater::try_request` (no wait); a busy lock or `installing` skips the action and never changes the answer's kind for a compatible laptop. | `dat worker update` without `--to` installs "the release the controller last asked for" (§9.2). `setup --local` holds `state.lock` for minutes, and a hello must answer within the laptop's 10 s `HELLO_LIMIT` (`link.rs:99`; round-1 cd-I15, ab-M10). |
 | 9 | `welcome.update` is `{"state": "fetching"|"building"|"draining"|"applying", "to", "mode", "waiting_for"?}`, absent with no attempt; `welcome.release` is the worker's current release (null for a checkout). | §11's paired rows show the worker's version and update state; the laptop learns both at the hello it already makes. |
-| 10 | An action that `attempt::begin` refuses under the lock (a race with the owner or another hello) answers `updating {}` when an attempt is now open, else `update_failed {version, why: <refusal>}`. | The snapshot can be stale by the time the lock is held; the answer must match what happened. |
-| 11 | The harness runs in a **disposable privileged container** (podman by default, docker if `DAT_E2E_ENGINE=docker`) with systemd as PID 1 and its own `dockerd`, so no host unit, image, Docker tag or `~/.local/share` is touched. It builds its test releases from this checkout with `DAT_RELEASE=0.0.0-e2e.N` and `DAT_UPDATE_TEST_KEY` (R2a decision 8), signs them with a throwaway key, and serves them from `http://127.0.0.1:8000` inside the container (R2c decision 18 allows loopback HTTP). | §12 asks for a VM or container with `systemd --user`; the user's own machine must stay untouched. |
-| 12 | Harness-only hooks are compiled only with `DAT_E2E_HOOKS=1` at build time (`option_env!`): a daemon op `e2e_sleep {secs}` (a running op with no Docker), a hidden laptop command `dat worker e2e-op <worker> <id> <secs>` that starts it and follows it, and `DAT_E2E_FAULT=connector-exit` read at connector start. `release-info` reports `"e2e_hooks"`, and R2a's `sign` job refuses a build with it. | The cases need a long-running op and a release whose connector exits at once, without agent credentials or Sysbox in the container. A release must never carry the hooks. |
+| 10 | For an **incompatible** laptop only: an action that `attempt::begin` refuses under the lock (a race with the owner or another hello) answers `updating {}` when an attempt is now open, else `update_failed {version, why: <refusal>}`; a skipped action (busy lock) answers `updating {}`. A compatible laptop keeps its `welcome` (decision 3). | The snapshot can be stale by the time the lock is held; the answer must match what happened, and a working laptop must never be refused for an update it doesn't need. |
+| 13 | The judge is separate from the updater: `connector::run` always builds a `Judge` (the worker's `Side`, the previous release's, the `Docker` seam, the layout, and an `Option<Arc<Updater>>` that is `Some` only for a layout install). A checkout connector therefore still checks image contexts and answers `no_updater` when they differ (`View.updater = false`). Only R1's test fixtures, which pass no judge, keep R1's proto-only answer. | Round-1 cd-I6, cx-I14: a checkout worker with the same proto but other contexts would otherwise welcome the laptop into an endless "images out of date". |
+| 14 | `updating` refusals and `welcome.update` carry `retrying: true` while the attempt's `last_error` is set (a transient download or build failure being retried), and `worker::refusal` (`mod.rs:296-306`) says "(retrying download)" or "(retrying image build)" for `fetching`/`building`. | Spec §8's two "retrying" rows (round-1 cd-M2). |
+| 11 | The harness runs in a **disposable privileged container** (podman by default, docker if `DAT_E2E_ENGINE=docker`) with systemd as PID 1 and its own `dockerd`, so no host unit, image, Docker tag or `~/.local/share` is touched. It builds its test releases from this checkout with `DAT_RELEASE=0.0.1-e2e.N` (SemVer puts `0.0.0-e2e.N` **below** the policy's `min_updater: 0.0.0`, so every update would be refused manual, round-1 cx-I15; the script asserts, before any build, that each release's predecessor satisfies its `min_updater`) and `DAT_UPDATE_TEST_KEY` (R2a decision 8), signs them with a throwaway key, and serves them from `http://127.0.0.1:8000` inside the container (R2c decision 18 allows loopback HTTP). | §12 asks for a VM or container with `systemd --user`; the user's own machine must stay untouched. |
+| 12 | Harness-only hooks are compiled only with `DAT_E2E_HOOKS=1` at build time (`option_env!`): a daemon op `e2e_sleep {secs}` (a running op with no Docker), a hidden laptop command `dat worker e2e-op <worker> <id> <secs>` that starts it and follows it, and `DAT_E2E_FAULT=connector-exit@<release>` read at connector start, acting only when `<release>` is this build's release (so the rolled-back release's connector isn't hit, round-1 cd-I14), and `DAT_E2E_GIVE_UP_SECS` overriding `UpdateTuning.give_up` (round-1 cd-M10). `release-info` reports `"e2e_hooks"`, and R2a's `release`/`sign` jobs refuse a build with it. | The cases need a long-running op and a release whose connector exits at once, without agent credentials or Sysbox in the container. A release must never carry the hooks. |
 
 ## Left to later plans
 
@@ -92,7 +94,8 @@
   #[derive(Debug, Clone, PartialEq)]
   pub struct Side { pub proto: u32, pub contexts: BTreeMap<String, String> }
   impl Side {
-      /// From an asset root: `stage::contexts`, dropping images without a context (decision 2).
+      /// From an asset root: `setup::context_for` **per image**, dropping each image without a
+      /// context (decision 2; R2b's `stage::contexts` fails as a whole, so it isn't used here, round-1 cd-M5).
       pub fn of(install: &Install, proto: u32) -> Side;
   }
   #[derive(Debug, Clone, PartialEq)]
@@ -191,13 +194,15 @@ Commit `feat(update): judge a laptop by protocol and image contexts`.
       pub current_info: Option<ReleaseInfo>,
       pub state: &'a State,
       pub installing: bool,
+      /// R2c's admission barrier is still closed (decision 3, step 2b).
+      pub recovering: bool,
       pub settings: &'a UpdateSettings,
       pub waiting_for: Option<u64>,
   }
   #[derive(Debug, Clone, PartialEq)]
   pub enum Reply { Welcome(Option<UpdateInfo>), Refuse { kind: String, detail: String, extra: serde_json::Map<String, Value> } }
   #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-  pub struct UpdateInfo { pub state: Step, pub to: String, pub mode: Mode, #[serde(skip_serializing_if = "Option::is_none")] pub waiting_for: Option<u64> }
+  pub struct UpdateInfo { pub state: Step, pub to: String, pub mode: Mode, #[serde(skip_serializing_if = "Option::is_none")] pub waiting_for: Option<u64>, #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub retrying: bool }
   #[derive(Debug, Clone, PartialEq)]
   pub enum Action { Start(Request), Abandon(String), None }
   #[derive(Debug, Clone, PartialEq)]
@@ -208,7 +213,7 @@ Commit `feat(update): judge a laptop by protocol and image contexts`.
   pub fn updating(a: &Attempt, waiting_for: Option<u64>) -> Reply;
   ```
 
-- Before the order of decision 3, an open **controller** attempt with `settings.auto == false` gives `Action::Abandon(id)` (spec §9.4 superseding table), and the decision continues as if no attempt were open.
+- After step (1) of decision 3 (so never for `applying`/`rolling_back`), an open **controller** attempt in `fetching`/`building`/`draining` with `settings.auto == false` gives `Action::Abandon(id)` (spec §9.4 superseding table), and the decision continues as if no attempt were open. `attempt::abandon` refuses `applying`/`rolling_back` under the lock too (R2c Task 2), so a stale snapshot can't abandon an attempt that advanced meanwhile.
 
 - [ ] **Step 1: Write the failing tests** in `decide.rs`: one per row, table-driven where it helps. A helper builds a `View` (worker on `0.2.0`, previous `0.1.0`, proto 3, `side_02`/`side_01` differing in `dat/agent-base`, `auto` on, no attempt) and a hello from a laptop at a given release and side.
 
@@ -231,6 +236,10 @@ Commit `feat(update): judge a laptop by protocol and image contexts`.
   | `going_back_with_only_an_agent_base_change_is_the_same` | equal proto, only `dat/agent-base` differs: as above |
   | `the_owner_installing_answers_updating_without_a_version` | `installing`, incompatible: `Refuse{updating, extra {}}` |
   | `the_same_release_with_other_contexts_is_no_release` | decision 6 |
+  | `a_compatible_laptop_keeps_its_welcome_when_the_update_is_ineligible` | laptop `0.3.0` compatible with `failed[0.3.0]`, with `manual[0.3.0]`, with an owner attempt to `0.2.5`, with `installing`: `Welcome`, `Action::None` in each (round-1 cd-I5, cx-I13) |
+  | `auto_off_never_abandons_an_applying_attempt` | controller attempt `applying` (and `rolling_back`), `auto` off: `updating {to}`, `Action::None` (round-1 cx-I2) |
+  | `recovering_answers_updating` | `recovering`, compatible laptop: `updating {}`; with `repair`: still `update_failed` |
+  | `retrying_is_named` | attempt `fetching` with `last_error`: `extra.retrying == true`, and `worker::refusal` says "(retrying download)" |
 
   Assert each `Refuse`'s `extra` with the keys `worker::refusal` reads (`to`, `version`, `why`, `waiting_for`, `fetching`, `building`, `mod.rs:291-330`), so the laptop's texts come out as §8 words them: feed each `Reply::Refuse` through `worker::refusal("desk-pc", …)` and assert the text starts as §8's row (one assertion per kind).
 - [ ] **Step 2: Run the tests and check they fail to compile**
@@ -238,7 +247,7 @@ Commit `feat(update): judge a laptop by protocol and image contexts`.
 Run: `CARGO_HOME=/tmp/ch cargo test -p dat --bin dat update::decide`
 Expected: compile errors naming `decide`.
 
-- [ ] **Step 3: Implement** `decide` as decisions 3-6 in that order; one small function per branch (`compatible`, `forward`, `back`), each returning an `Answer`. `detail` is the human line the connector logs (`ctx.refused`).
+- [ ] **Step 3: Implement** `decide` as decisions 3-6 in that order; one small function per branch (`compatible`, `forward`, `back`), each returning an `Answer`. `detail` is the human line the connector logs (`ctx.refused`). Extend `worker::refusal` (`mod.rs:296-306`) with decision 14's `retrying` words (a `worker::mod` test pins them).
 - [ ] **Step 4: Run the tests**
 
 Run: `CARGO_HOME=/tmp/ch cargo test -p dat --bin dat update::`
@@ -254,27 +263,37 @@ Commit `feat(update): decide each hello: welcome, update, or the named refusal`.
 
 **Files:**
 - Modify: `crates/dat/src/worker/connector/mod.rs`:
-  - `judge` :384-399 stays, renamed `judge_without_updater` (R1's answer, used when `ctx.update` is `None`);
+  - `judge` :384-399 stays, renamed `judge_r1` (R1's answer, used only when `ctx.judge` is `None`: R1's test fixtures);
   - `admission` :418-456: `let welcome = match judge(&hello)` (:434-441) becomes `ctx.answer(&hello)`;
+  - `Ctx` gains `judge: Option<Arc<Judge>>` (decision 13); `serve_with` takes it beside R2c's updater; `run` :1009-1011 always builds one;
 - Modify: `crates/dat/src/worker/link.rs` (`Welcome` :45-51 gains `update: Option<Value>`, `#[serde(default, skip_serializing_if = "Option::is_none")]`; every `Welcome { … }` literal, :775, :993, :1076 and `connector/mod.rs:387`, gains `update: None`)
-- Modify: `crates/dat/src/update/engine.rs` (`Updater::on_hello`, the 10 s label cache)
+- Create: `crates/dat/src/update/judge.rs` (`Judge`, its `on_hello`, the 10 s label cache)
 
 **Interfaces:**
 - Produces:
 
   ```rust
-  impl Updater {
-      /// Snapshot (state.json, settings, installing, sides, waiting_for), `decide`, then the
-      /// action under state.lock (`request` / abandon / `asked`), decision 10 on a race.
+  pub struct Judge {
+      pub install: Install,
+      pub layout: Layout,
+      pub docker: Arc<dyn Docker>,
+      /// `Some` only for a layout install (decision 13).
+      pub updater: Option<Arc<Updater>>,
+      // private: own Side, previous Side (recomputed when state.previous changes), label cache
+  }
+  impl Judge {
+      /// Snapshot (state.json, settings, installing, the barrier, sides, waiting_for), `decide`,
+      /// then the action with `try_request` / abandon / best-effort `asked` (decision 8), decision 10
+      /// for an incompatible laptop only. Never blocks on a lock.
       pub async fn on_hello(self: &Arc<Self>, hello: &Hello) -> Result<Welcome, Refuse>;
   }
   impl Ctx {
-      /// `update.on_hello`, or R1's answer without an updater.
+      /// `judge.on_hello`, or R1's answer when there is no judge (R1 test fixtures).
       async fn answer(self: &Arc<Self>, hello: &Hello) -> Result<Welcome, Refuse>;
   }
   ```
 
-- The worker's own side and the previous release's side are computed once per connector run (`Side::of`) and kept in `Updater` (the asset roots don't change while it runs); `previous`'s side is recomputed when `state.previous` changes.
+- The worker's own side and the previous release's side are computed once per connector run (`Side::of`) and kept in `Judge` (the asset roots don't change while it runs); `previous`'s side is recomputed when `state.previous` changes. While R2c's barrier is closed (`Ctx.ready` false), `View.recovering` is true.
 
 - [ ] **Step 1: Write the failing tests** in `connector/mod.rs` tests, end to end through `PairedWorker::start_updating` (R2c Task 6) with an asset root fixture for the worker's release and a laptop `Hello` built by hand (its `images` from a `Side`):
 
@@ -285,14 +304,17 @@ Commit `feat(update): decide each hello: welcome, update, or the named refusal`.
   | `the_welcome_carries_release_and_update` | `welcome.release`, `welcome.update.state == "building"` while building |
   | `pruned_images_are_images_missing` | live `dat/box` relabelled: `WorkerRefused { kind: "images_missing" }` |
   | `an_r1_laptop_hello_still_works` | a hello without `arch` and `images` from a laptop on the worker's proto: welcomed |
-  | `without_an_updater_the_r1_answer_stays` | `PairedWorker::start` (no updater), proto 4: `no_updater`, as `another_protocol_is_refused_at_the_connector_hello` (`:1165`) |
+  | `without_a_judge_the_r1_answer_stays` | `PairedWorker::start` (no judge), proto 4: `no_updater`, as `another_protocol_is_refused_at_the_connector_hello` (`:1165`) |
+  | `a_checkout_connector_judges_images_and_answers_no_updater` | a judge with `Install::Checkout` and no updater, same proto, other `dat/agent-base` context: `WorkerRefused { kind: "no_updater" }`; same contexts: welcomed (round-1 cd-I6, cx-I14) |
+  | `a_hello_during_a_long_setup_local_is_answered_in_time` | another thread holds `state.lock` (as `setup --local` does) and `install.lock`: a compatible newer laptop is welcomed within 1 s, no action taken, `asked` unchanged; an incompatible one gets `updating {}` (round-1 cd-I15) |
+  | `repair_is_answered_without_a_daemon` | `repair` set, no daemon: `WorkerRefused { kind: "update_failed" }` "manual repair" (with R2c's early listeners) |
 
 - [ ] **Step 2: Run the tests and check they fail**
 
 Run: `CARGO_HOME=/tmp/ch cargo test -p dat --bin dat worker::connector`
 Expected: compile errors naming `on_hello`, then failures on the refusal kinds.
 
-- [ ] **Step 3: Implement** `on_hello` and `Ctx::answer`; the refusal is logged through `ctx.refused` as today (:437). Remove `judge`'s doc line "R2 replaces it" and point it at decision 3 of this plan.
+- [ ] **Step 3: Implement** `Judge::on_hello` and `Ctx::answer`; the refusal is logged through `ctx.refused` as today (:437). Remove `judge`'s doc line "R2 replaces it" and point it at decision 13 of this plan. A judge without an updater (checkout) still reads `state.json` when a layout home exists (for `installing`), but never acts.
 - [ ] **Step 4: Run the tests**
 
 Run: `CARGO_HOME=/tmp/ch cargo test -p dat`
@@ -378,31 +400,31 @@ Commit `docs(workers): what a paired worker's update looks like from the laptop`
 **Interfaces:**
 - `scripts/worker-selfupdate-e2e.sh`:
   - skipped unless `DAT_SELFUPDATE_E2E=1` (prints how to run it); needs `podman` (or `docker` with `DAT_E2E_ENGINE=docker`), `git`, and this checkout's toolchain;
-  - **Build** (on the host, into a temp dir): a throwaway minisign key (generated inside a helper container, so the host needs no `minisign`); releases `0.0.0-e2e.1` … `.5` built with `DAT_RELEASE`, `DAT_UPDATE_TEST_KEY`, `DAT_E2E_HOOKS=1`, packaged exactly as `release.yml`'s Package step (`git archive` + `dat`, `dat-app` if built, `dat-proxy`): `.2` = `.1` with `# e2e 2` appended to `images/box/Dockerfile` in its tree (a context change; `dat-proxy` doesn't embed `DAT_RELEASE`, so rebuilding alone wouldn't change a context). The protocol can't be bumped by a build flag, so the "protocol-changing update" cases use this context change instead: the decision treats both as the same "incompatible" (spec §9.2). `.3` = `.2` + `images/agent-base/Dockerfile` with an appended `LABEL dat.e2e=3` (an image-only change); `.4` built with `DAT_E2E_FAULT` support and the policy `no_rollback: {"0.0.0-e2e.4": "e2e"}`; `.5` = a release whose manifest says `not_auto`;
+  - **Build** (on the host, into a temp dir): a throwaway minisign key (generated inside a helper container, so the host needs no `minisign`); releases `0.0.1-e2e.1` … `.5` built with `DAT_RELEASE`, `DAT_UPDATE_TEST_KEY`, `DAT_E2E_HOOKS=1`, packaged exactly as `release.yml`'s Package step (`git archive` + `dat`, `dat-app` if built, `dat-proxy`): `.2` = `.1` with `# e2e 2` appended to `images/box/Dockerfile` in its tree (a context change; `dat-proxy` doesn't embed `DAT_RELEASE`, so rebuilding alone wouldn't change a context). The protocol can't be bumped by a build flag, so the "protocol-changing update" cases use this context change instead: the decision treats both as the same "incompatible" (spec §9.2). `.3` = `.2` + `images/agent-base/Dockerfile` with an appended `LABEL dat.e2e=3` (an image-only change); `.4` built with `DAT_E2E_FAULT` support and the policy `no_rollback: {"0.0.1-e2e.4": "e2e"}`; `.5` = a release whose manifest says `not_auto`;
   - **Container:** `fedora:latest` (pinned by digest in the script) with `--privileged --systemd=always`, `moby-engine`, `git`, `python3`, `minisign`; a user `owner` with `loginctl enable-linger owner`; `dockerd` inside; `python3 -m http.server 8000 --bind 127.0.0.1` serving the signed releases; worker root `/home/owner/dat-worker` with `update.source: http://127.0.0.1:8000`; a laptop root `/home/owner/laptop` (second dat root in the same container) paired over the connector's direct listener `127.0.0.1:7790`;
   - **Cases** (each prints `PASS`/`FAIL <case>` and the state it checked; the container is removed on exit, `trap`):
 
     | Case | Spec §12 bullet | Checks |
     |---|---|---|
-    | install `.1` with `setup --local --systemd` | acceptance 1 | both units active, five live images and `:dat-0.0.0-e2e.1`, linger on |
-    | happy path to `.2` | "Happy path" | a laptop on `.2` waits ("updating dat to 0.0.0-e2e.2 …"); all five images built under `staging-`, retagged at the swap; health; the laptop's `e2e-op` then runs |
+    | install `.1` with `setup --local --systemd` | acceptance 1 | both units active, five live images and `:dat-0.0.1-e2e.1`, linger on |
+    | happy path to `.2` | "Happy path" | a laptop on `.2` waits ("updating dat to 0.0.1-e2e.2 …"); all five images built under `staging-`, retagged at the swap; health; the laptop's `e2e-op` then runs |
     | running op, then a needed drain | "`draining`" first bullet, Acceptance 6 | `e2e-op … 60` running on `.1`; a `.2` laptop gets "waiting for 1 job"; the op finishes `done`; then the update applies |
     | `--now` with a compatible laptop | "`draining`" second bullet | that laptop stays connected, its op runs to its end, its new start is refused `updating:`; never failed |
     | optional on a busy worker | "`draining`" fourth bullet | `update status` shows "waiting for an idle moment"; starts keep running until idle |
     | connector restart and daemon restart during a drain | "`draining`" fifth bullet | the drain is re-sent before any laptop is admitted |
-    | release whose connector exits (`.4` with `DAT_E2E_FAULT=connector-exit` in the unit's environment via `systemctl --user set-environment`) | "Rollback and `repair`" | `.4` allows no rollback → `repair`; `update_failed` "manual repair"; `dat worker update` refused; `setup --local` from `.1`'s tarball clears it |
-    | the same fault on a rollback-allowed copy | "Rollback" first and second bullets | rolled back by retag only (image ids equal the old ones), `update_failed`, not retried; no attempt left |
+    | release whose connector exits (`.4`, with `DAT_E2E_FAULT=connector-exit@0.0.1-e2e.4` in the user manager's environment via `systemctl --user set-environment`) | "Rollback and `repair`" | `.4` allows no rollback → `repair`; `update_failed` "manual repair"; `dat worker update` refused; `setup --local` from `.1`'s tarball clears it |
+    | the same fault on a rollback-allowed copy | "Rollback" first and second bullets | rolled back by retag only (image ids equal the old ones), `update_failed`, not retried; no attempt left; the rolled-back `.1` connector runs (the fault names `.4` only) and the laptop's next `e2e-op` runs on it |
     | image-only update (`.3`) with a late health failure | "Rollback" third bullet | an SSH-style `dat worker rpc` client's `start` during `applying` is refused `updating:` with no op dir; after the rollback the same start runs once |
     | deterministic build failure, transient then success | "`fetching` and `building`" | via a `Dockerfile` that fails (`.3` variant) and a blocked then unblocked mirror (`iptables` in the container) |
     | source unreachable | "`fetching` and `building`" | the HTTP server stopped: retried; with the 6 h bound shortened by `DAT_E2E_GIVE_UP_SECS` (hooks build only) it ends `update_failed` |
     | `auto: false` release `.5` | "`fetching` and `building`" last bullet | an incompatible laptop gets `manual_update` |
-    | `applying` cases | "`applying`" | a hello between the retag and the restart gets `updating`; kill -9 of the apply unit at each step (`systemctl --user kill -s KILL dat-worker-update` after each marker in its log) → the next start resumes or rolls back; the relay down during health still commits (no relay configured: direct only) |
+    | `applying` cases | "`applying`" | a hello between the retag and the restart gets `updating`; kill -9 of the apply unit at each step (`systemctl --user kill -s KILL dat-worker-update` after each marker in its log) → the next start resumes or rolls back; the relay down during health still commits: the worker has a relay configured (`connector relay init ws://127.0.0.1:9` on a closed port, so its relay loop is failing throughout), the laptop uses the direct path, the log shows the relay unreachable during the health window, and the update commits (round-1 cx-M2); a direct-only worker is a separate, easier case |
     | crash before the swap | "Crash before the swap" | kill the connector with all images staged: resumed without rebuilding |
     | superseding | "Superseding" | a hello for `.3` during `.2`'s drain abandons it (staging tags gone, no mark); an owner's `--to .2` survives `.1` laptop probes |
     | going back | "Going back" | a laptop back on `.1` returns the worker to its retained `.1` with no build; with `.4`'s policy → `laptop_older`; `update.auto: false` → `auto_update_off` |
     | `setup --local` on an installed worker | "`setup --local` on an installed worker" | against a v2 daemon (built from the baseline commit `af3c47e`, as the spec says): refused with the conversion text, then converted; from a checkout install; with a running op: refused after its build; Ctrl-C during the build; kill after the drain grant; an incompatible hello during the install answered `updating`; refused while an attempt is open |
 
-- [ ] **Step 1:** Implement the build-flagged hooks with unit tests that run only when the flag is off: `e2e_sleep` is refused as an unknown op, `E2eOp` fails "built without DAT_E2E_HOOKS", `release_info()["e2e_hooks"] == false`.
+- [ ] **Step 1:** Implement the build-flagged hooks with unit tests that run only when the flag is off: `e2e_sleep` is refused as an unknown op, `E2eOp` fails "built without DAT_E2E_HOOKS", `release_info()["e2e_hooks"] == false`; `fault_applies("connector-exit@0.0.1-e2e.4", Some("0.0.1-e2e.1"))` is false and `(…, Some("0.0.1-e2e.4"))` true (a pure function, tested in every build). R2a's smoke-test `jq` in the `release` job also requires `.e2e_hooks == false`.
 - [ ] **Step 2:** Write the script. Keep each case a function; share helpers for "wait until `update status` shows X" (polling with a deadline), "pair the laptop root", "image id of a tag inside the container".
 - [ ] **Step 3:** `bash -n scripts/worker-selfupdate-e2e.sh`; `shellcheck` if installed; run it without `DAT_SELFUPDATE_E2E` (prints the skip line). Run it for real **only if the user asks**; otherwise state in the PR body that the harness wasn't run.
 - [ ] **Step 4: Commit**

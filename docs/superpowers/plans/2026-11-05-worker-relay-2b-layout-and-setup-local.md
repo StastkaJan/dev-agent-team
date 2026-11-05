@@ -33,20 +33,25 @@
 
 | # | Decision | Why |
 |---|---|---|
-| 1 | The asset home is `$DAT_WORKER_HOME`, else `$XDG_DATA_HOME/dat-worker`, else `$HOME/.local/share/dat-worker`. Code takes a `Layout` value; only `main` resolves it from the environment. | The spec names `~/.local/share/dat-worker`; `XDG_DATA_HOME` is honoured as `dat_core::install::installed_root` does (`crates/core/src/install.rs:15-16`). Tests and the harness need another place. |
+| 1 | The asset home a **running** worker process uses is derived from its own binary when that sits at `<home>/releases/<v>/dev-agent-team/target/release/dat` (`Layout::of_exe`); only otherwise (the first `setup --local`, a checkout) is it `$DAT_WORKER_HOME`, else `$XDG_DATA_HOME/dat-worker`, else `$HOME/.local/share/dat-worker` (`Layout::from_env`). Belt and braces: both units carry `Environment=DAT_WORKER_HOME=<home>`, and R2c passes it to every `systemd-run`. Code takes a `Layout` value; only `main` and `Layout::for_process` resolve one. | The spec names `~/.local/share/dat-worker`; `XDG_DATA_HOME` is honoured as `dat_core::install::installed_root` does (`crates/core/src/install.rs:15-16`). A systemd user manager doesn't carry the installing shell's variables (`setup.rs:265-274` writes no `Environment=`), so a daemon resolving the home from its environment could read another `state.json` and leave the `applying` gate open (round-1 ab-I3, cd-I7, cx-I10). |
 | 2 | `state.json` adds three fields to the spec's `{current, previous, attempt?, failed, repair?}`: `root` (the state root this install serves), `manual` (version → why it needs a manual install: `auto: false` or `min_updater`) and `asked` (the last release a controller's hello named). | `root` lets `setup --local` refuse a second root by name (§4.1); `manual` lets R2d answer `manual_update` again without refetching; `asked` is what `dat worker update` without `--to` installs (§9.2). Additive, as every on-disk format (§9.4). |
 | 3 | `setup --local` also holds `update/install.lock` for its whole run, beside `state.lock`. | §9.4's state table: while `setup --local` holds the lock, an incompatible hello gets `updating {}`. `state.lock` is also taken briefly by the connector and the apply unit, so only a lock that `setup --local` alone holds tells the connector "the owner is installing". |
 | 4 | Every installed release keeps `releases/<v>/release.json` (R2a's `ReleaseInfo`: version, proto, min_updater, auto, rollback_to_previous). `setup --local` writes it from its own binary (`DAT_RELEASE`, `proto::VERSION`) and its tarball's `release/policy.json`. | A tarball has no manifest of its own (R2a decision 3). R2d's "going back" needs the previous release's `proto` and the current one's `rollback_to_previous` without running an old binary. |
-| 5 | "Run from an unpacked release" means the binary has a release (`version::this()` is `Some`, so CI built it). Any other build is a checkout install. | The spec distinguishes the two by where they run from; `DAT_RELEASE` is the one fact CI controls. |
-| 6 | The asset root of the running binary is three levels above its canonical path (`<x>/target/release/dat` → `<x>`). An install is a **layout** install when that is `<home>/releases/<v>/dev-agent-team`, else a checkout. | Release binaries find their files by walking up from `target/release` (`release.yml:52-53`); systemd starts `current/…`, and `/proc/self/exe` resolves the symlink to `releases/<v>/…`. |
-| 7 | The release is **copied** (not moved) from the unpacked tarball into `releases/<v>.partial/dev-agent-team`, modes kept, relative links inside the tree kept, anything else refused; then renamed to `releases/<v>`. A `releases/<v>` that exists and holds the same `release.json` is reused. | The owner's unpacked download stays where they put it; a crash leaves only `.partial`. |
+| 5 | `setup --local` installs from a **source**: the asset root of the binary running it, and that binary's release identity (`version::this()` plus the tree's `release/policy.json`). A source with a release is installed **into the layout** (copied to `releases/<v>`), wherever it was unpacked (`~/Downloads`, `/tmp`, or `current/…` itself on a re-run); a source without one is a checkout install. The source tree is validated first (`release/policy.json`, `images/`, `target/release/dat-proxy`); a binary whose tree lacks them (a deb/rpm `/usr/bin/dat`, a stray copy) is refused: "a package install has no updater (spec §9.3): run setup --local from the release tarball". | Round-1 ab-C1/cx-I4: where the binary sits says nothing about whether it is a release; `DAT_RELEASE` is the one fact CI controls. CI sets `DAT_RELEASE` for the whole release job, so deb/rpm binaries carry it too (ab-M8). |
+| 6 | `Install::of_exe` answers a different question: what the **running** connector or daemon is (R2c's `Updater.install`, R2d's `View.updater`). Its asset root is three levels above the canonical binary (`<x>/target/release/dat` → `<x>`); it is a layout install when that is `<home>/releases/<v>/dev-agent-team`, with `home` from `Layout::of_exe` (decision 1). `setup --local` never uses it to decide what to install. | Release binaries find their files by walking up from `target/release` (`release.yml:52-53`); systemd starts `current/…`, and `/proc/self/exe` resolves the symlink to `releases/<v>/…`. |
+| 7 | The release is **copied** (not moved) from the unpacked tarball into `releases/<v>.partial-local/dev-agent-team`, modes kept, relative links inside the tree kept, anything else refused; then renamed to `releases/<v>`. A `releases/<v>` that exists and holds the same `release.json` is reused. | The owner's unpacked download stays where they put it; a crash leaves only `.partial-local`, which the next run removes first and retention sweeps. |
 | 8 | A checkout install gets no layout release and no `:dat-<v>` tags: its images are staged under `staging-local-<unix>-<pid>` and retagged live at install; its units run the checkout's binary; `state.json` records only `root`. A checkout `setup --local` on a worker whose `current` is a layout release is refused ("this worker runs release X with self-update; run `setup --local` from a release tarball, or remove <home> first"). | §9.3: a checkout has no updater. Silently switching a self-updating worker to a checkout would remove its updater. |
 | 9 | `setup --local` always writes and (re)starts both units. `--systemd` is accepted and implied. | §9.3 step 5 writes and restarts the units unconditionally; §12's acceptance runs `setup --local --systemd`. |
 | 10 | `--images check` reports each image (label vs the asset root's context) and changes nothing, no install. | The spec lists the flag without saying what it means here; `dat worker setup`'s `check` only reports (`worker/setup.rs:105-112`). |
 | 11 | `--yes` answers the unit-replacement and downgrade prompts; without a terminal and without `--yes` both are refused, not assumed. | §9.3 step 5 "after `y`"; a unit or script must not hang on a prompt. |
-| 12 | Which daemon (step 2): `daemon.lock` free → none runs. Held → `probe_daemon` (`worker/connector/mod.rs:803-822`): `Speaks(3)` is a v3 daemon; `Speaks(n<3)` and `Unclear` are refused with the conversion procedure (decision text below). | §9.3 step 2: a daemon without `admin` can't be drained. An unclear daemon can't be drained either. |
+| 12 | Which daemon (step 2): `daemon.lock` free → none runs. Held → `probe_daemon` (`worker/connector/mod.rs:803-822`): `Speaks(n)` with `n >= 3` is a **drainable** daemon (it has `admin`; a v4 daemon after spec B's B2b, or a newer one before a downgrade, is drained the same way); `Speaks(n < 3)` gets the conversion procedure (decision text below); `Unclear` (nothing within 2 s) is probed twice more, then refused with "the daemon didn't answer; run this again". | §9.3 step 2: only a daemon without `admin` needs the conversion; a slow v3 daemon must not be told it lacks self-update (round-1 ab-I4). |
 | 13 | The `if_idle` drain's first push decides: the daemon answers `{"ok":{"drain":"waiting"}}`, then `{"running":N}` (`daemon.rs:1021-1062`). `N > 0` → "desk-pc has N running jobs; run this again when they end", and the session closes (lifting the request). `{"drained":true}` → granted. | §9.3 step 4: "stops instead of waiting". |
-| 14 | Quiesce stops `dat-worker-connector.service`, then `dat-worker.service` (one `systemctl --user stop` call naming both), then takes `daemon.lock`, waiting up to 30 s for the stopped daemon to release it. The drain session stays open until then. | The connector must not reconnect and re-drain against a daemon that's going away; the lock is the proof the daemon exited. |
+| 14 | Quiesce stops `dat-worker-connector.service`, then `dat-worker.service` (one `systemctl --user stop` call naming both), then takes `daemon.lock`, waiting up to 30 s for the stopped daemon to release it. When `dat-worker.service` wasn't active (a daemon `dat worker rpc` started over SSH with `setsid`, `worker/pipe.rs:45`), the drained, idle daemon is stopped by SIGTERM to the pid in `data/worker/daemon.pid`, after checking its `/proc/<pid>/cmdline` names this root (as `setup::stop_daemon_script` does, `setup.rs:247-252`), and the owner is told so. The drain session stays open until the lock is taken. | The connector must not reconnect and re-drain against a daemon that's going away; the lock is the proof the daemon exited. The daemon is drained and idle, so stopping it kills no job (round-1 ab-I5). |
+| 18 | After step 5 restarts the units, `setup --local` waits up to 30 s for the daemon to answer `hello` with the installed release (`probe_daemon`). Another answer means a daemon started by an SSH `dat worker rpc` won the free `daemon.lock` between the release and the restart (the unit's daemon then exits 0 at once, `daemon.rs:469-472`); the owner gets "a daemon started over SSH took this root; stop it when idle and run `systemctl --user restart dat-worker`". A stated limit: closing that window would need the unit to wait for the lock. | Round-1 ab-I5's race; the window is a few milliseconds, and the result is reported, never a killed job. |
+| 19 | `state.json` is the **source of truth** for `current` and `previous`; the `current` symlink follows it. Step 5 writes `{current: v, previous: <old state.current>}` **before** swapping the symlink, and every run of `setup --local` (and R2c's apply and connector start) first re-points the symlink at `state.current` when they differ. "Differs" is always computed from `state.current`. | A crash between the swap and the state write must not make the next run delete the release the worker really ran before (round-1 ab-I9). |
+| 20 | Staging tags never outlive the install: after `promote`, the staged tags are dropped (the live and `:dat-<v>` tags keep the images); at step 1, under `install.lock`, every `<image>:staging-local-*` tag is swept (`Docker::tags(image, "staging-local-")`), since only `setup --local` makes them and only one runs at a time. | Ctrl-C and SIGKILL don't run `Drop`, and a leaked staging tag pins an old image forever (round-1 ab-I6). |
+| 21 | A re-run of the installed release restores **both** tag families: it stages every image whose live **or** `:dat-<v>` label mismatches, and for an image whose live tag matches but whose `:dat-<v>` is missing or wrong, it tags `<image>` as `<image>:dat-<v>` in step 5. | Spec §9.4 step 2: `setup --local` gives the release it installs both tags; a missing retained tag would turn a later rollback into `repair` (round-1 ab-I10). |
+| 22 | `state.json`'s versions are typed `Release` (`current`, `previous`, `asked`, `failed`/`manual` keys, `Repair.version`, `Attempt.to`/`from`), the attempt id must match `^[0-9]+-[0-9a-f]{8}$` (or `local`), and each `staged` entry must be `<one of SETUP_IMAGES>:staging-<id>`. A file that violates any of this is "broken" (`read` errors), exactly like one that doesn't parse. | `state.json` is untrusted input that feeds paths, Docker tags and the binary the apply unit runs (round-1 ab-M11, cd-I11). |
 | 15 | Stopped units are restarted on every exit path after step 4 **only** when step 5 completed; a failure inside step 5 leaves them stopped and says so, with the command to start them. | §9.3's stated limit: "a crash after step 4 stopped the units leaves the worker stopped"; restarting a half-installed worker would serve jobs on mismatched images. |
 | 16 | `dat doctor` is not changed: a worker has no bundle, so `doctor` doesn't run there. `setup --local` prints the linger line, and R2c's `dat worker update status` repeats it. | §4.1 says `dat doctor` repeats the linger check, but `doctor` needs a bundle and a profile (`main.rs:624-627`). |
 | 17 | The conversion text (spec §9.3 step 2) names the worker by `cli::code_name(hostname())`, the name its laptops see (R1b ruling). | One name per worker. |
@@ -83,11 +88,15 @@
   #[derive(Debug, Clone, PartialEq)]
   pub struct Layout { pub home: PathBuf }
   impl Layout {
-      /// Decision 1. Only `main` calls it.
+      /// Decision 1: the environment's home. Only `main` (and `for_process`) call it.
       pub fn from_env() -> anyhow::Result<Layout>;
+      /// Decision 1: `<home>` when `exe` (canonicalized) is `<home>/releases/<v>/dev-agent-team/target/release/dat`.
+      pub fn of_exe(exe: &Path) -> Option<Layout>;
+      /// `of_exe(current_exe)`, else `from_env()`: what the daemon, the connector and the apply unit use.
+      pub fn for_process() -> anyhow::Result<Layout>;
       pub fn releases(&self) -> PathBuf;                    // home/releases
       pub fn release(&self, v: &Release) -> PathBuf;        // home/releases/<v>
-      pub fn partial(&self, v: &Release) -> PathBuf;        // home/releases/<v>.partial
+      pub fn partial(&self, v: &Release, owner: &str) -> PathBuf; // home/releases/<v>.partial-<owner> (an attempt id, or `local`)
       pub fn asset_root(&self, v: &Release) -> PathBuf;     // release(v)/dev-agent-team
       pub fn dat(&self, v: &Release) -> PathBuf;            // asset_root(v)/target/release/dat
       pub fn current_link(&self) -> PathBuf;                // home/current
@@ -102,6 +111,8 @@
       pub fn current(&self) -> Option<Release>;
       /// Points `current` at `releases/<v>`: a new symlink renamed over the old one.
       pub fn swap_current(&self, v: &Release) -> anyhow::Result<()>;
+      /// Decision 19: re-points `current` at `state.current` when they differ (idempotent).
+      pub fn follow_state(&self, s: &State) -> anyhow::Result<()>;
       pub fn release_info(&self, v: &Release) -> Option<ReleaseInfo>; // releases/<v>/release.json
   }
   /// What runs: a release of this layout, or anything else (a checkout).
@@ -175,6 +186,8 @@
   /// `update/state.lock` (flock), held while the guard lives.
   pub struct Locked { _f: std::fs::File }
   pub fn lock(l: &Layout, wait: Duration) -> anyhow::Result<Locked>;
+  /// No wait: `Ok(None)` when held (R2d's hello path never blocks on it, round-1 ab-M10).
+  pub fn try_lock(l: &Layout) -> anyhow::Result<Option<Locked>>;
   /// `update/install.lock`: `Ok(None)` when another process holds it.
   pub fn try_install_lock(l: &Layout) -> anyhow::Result<Option<Locked>>;
   /// True while some process holds install.lock (R2d's hello).
@@ -215,6 +228,9 @@
       std::fs::create_dir_all(co.parent().unwrap()).unwrap();
       std::fs::write(&co, "").unwrap();
       assert_eq!(Install::of_exe(&co, &l), Install::Checkout { asset_root: std::fs::canonicalize(d.path().join("checkout")).unwrap() });
+      // The home comes from the binary, whatever the environment says (decision 1).
+      assert_eq!(Layout::of_exe(&via_current), Some(Layout { home: std::fs::canonicalize(d.path().join("home")).unwrap() }));
+      assert_eq!(Layout::of_exe(&co), None);
   }
   ```
 
@@ -234,6 +250,12 @@
       };
       write(&l, &s).unwrap();
       assert_eq!(read(&l).unwrap(), s);
+      // Decision 22: fields that would leave their place are a broken file.
+      for bad in [r#"{"current":"../../x"}"#, r#"{"attempt":{"id":"../a","to":"0.2.0","from":"0.1.0","step":"draining","mode":"needed","by":"owner","started_at":1}}"#,
+                  r#"{"attempt":{"id":"1-0a0b0c0d","to":"0.2.0","from":"0.1.0","step":"draining","mode":"needed","by":"owner","started_at":1,"staged":["postgres:16"]}}"#] {
+          std::fs::write(l.state_json(), bad).unwrap();
+          assert!(read(&l).is_err(), "{bad}");
+      }
       let text = std::fs::read_to_string(l.state_json()).unwrap();
       assert!(text.contains(r#""step":"draining""#) && text.contains(r#""mode":"needed""#), "{text}");
       std::fs::write(l.state_json(), "{not json").unwrap();
@@ -489,29 +511,44 @@ Commit `feat(update): stage setup images under staging tags`.
 - Produces:
 
   ```rust
-  /// Copies the release tree at `asset_root` (an unpacked tarball's `dev-agent-team/`) into
-  /// `releases/<v>.partial/dev-agent-team`, writes `release.json` (decision 4), renames to
-  /// `releases/<v>`. Reuses an existing `releases/<v>` whose release.json equals `info`.
+  /// Copies the release tree at `asset_root` (an unpacked tarball's `dev-agent-team/`, anywhere)
+  /// into `releases/<v>.partial-local/dev-agent-team`, writes `release.json` (decision 4), renames
+  /// to `releases/<v>`. Reuses an existing `releases/<v>` whose release.json equals `info`; when
+  /// `asset_root` **is** `l.asset_root(v)` (a re-run from `current/…`) it copies nothing.
   pub fn copy_release(l: &Layout, v: &Release, asset_root: &Path, info: &ReleaseInfo) -> anyhow::Result<()>;
-  /// This binary's `ReleaseInfo` (decision 4): `DAT_RELEASE`, `proto::VERSION`, the tarball's policy.
-  pub fn own_release_info(asset_root: &Path) -> anyhow::Result<(Release, ReleaseInfo)>;
-  /// The two units for `root`, running `dat` (layout: `l.current_dat()`; checkout: its binary).
-  pub fn units(root: &Path, dat: &Path) -> anyhow::Result<Vec<(&'static str, String)>>; // = connector::cli::units
+  /// Pure (round-1 ab-M6): `v`'s `ReleaseInfo` from the tree's `release/policy.json` and this build's proto.
+  pub fn release_info_for(v: &Release, asset_root: &Path) -> anyhow::Result<ReleaseInfo>;
+  /// This binary's release: `version::this()` and `release_info_for` (decision 5); `Ok(None)` for a dev build.
+  pub fn own_release_info(asset_root: &Path) -> anyhow::Result<Option<(Release, ReleaseInfo)>>;
+  /// Decision 5's check of a source tree: policy, images, dat-proxy.
+  pub fn check_source(asset_root: &Path) -> anyhow::Result<()>;
+  /// Retention (spec §9.3, "current and previous, exactly"): removes every `releases/*` and
+  /// `*.partial-*` not of a version in `keep`, and every `<image>:dat-<v>` tag of such a version.
+  /// Used by `setup --local` and by R2c's commit and rollback (round-1 ab-I7).
+  pub fn retain(l: &Layout, d: &dyn Docker, keep: &[&Release]) -> anyhow::Result<()>;
+  /// The two units for `root`, running `dat` (layout: `l.current_dat()`; checkout: its binary),
+  /// both with `Environment=DAT_WORKER_HOME=<home>` when `home` is given (decision 1).
+  pub fn units(root: &Path, dat: &Path, home: Option<&Path>) -> anyhow::Result<Vec<(&'static str, String)>>;
   /// How an existing unit that differs is handled.
-  pub enum Differing { Refuse, Replace }
-  /// `connector::cli::write_units` with `Replace`: a differing unit of the **same** root is
-  /// replaced; another root's is always refused (spec §4.1). Returns the replaced units' names.
+  pub enum Differing { Keep, Replace }
+  /// `Keep` is today's `connector::cli::write_units` exactly (round-1 ab-M5): a differing
+  /// `dat-worker.service` of the **same** root is kept with a note, any other differing unit is an
+  /// error. `Replace`: a differing unit of the same root is replaced. Another root's unit is always
+  /// refused (spec §4.1). Returns the notes and the replaced units' names.
   pub fn write_units(dir: &Path, units: &[(&'static str, String)], differing: Differing) -> anyhow::Result<Vec<String>>;
   /// The units that exist and differ from `units` (shown before the `y` prompt).
   pub fn differing_units(dir: &Path, units: &[(&'static str, String)]) -> anyhow::Result<Vec<(String, String, String)>>; // (name, old, new)
   ```
 
-- Consumes: Task 1, `connector::cli::{units, exec_root}` (`cli.rs:55-70`), `setup::{systemd_unit, connector_unit}` (`setup.rs:254-263`), R2a `Policy::read`.
+- Consumes: Task 1, `connector::cli::{units, exec_root}` (`cli.rs:55-70`), `setup::{systemd_unit, connector_unit}` (`setup.rs:254-263`; both gain an optional `Environment=` line, and `connector::cli::units` passes `None`, so `dat worker connector --systemd` writes what it writes today), R2a `Policy::read`.
 
 - [ ] **Step 1: Write the failing tests** in `install.rs`:
-  - `copy_release_lands_whole_or_not_at_all`: a tree with `target/release/dat` (0755), `images/box/Dockerfile`, a relative symlink inside; `copy_release` gives `releases/0.2.0/dev-agent-team/…` with the mode and the link kept, `release.json` matching; a tree with a symlink to `/etc` fails and leaves only `releases/0.2.0.partial` (or nothing), never `releases/0.2.0`; a second call with the same info is a no-op.
-  - `own_release_info_reads_the_tarballs_policy`: an asset root with `release/policy.json` `{"no_rollback": {"<this version>": "x"}}` → `rollback_to_previous: false` (skipped with a message when the test binary has no `DAT_RELEASE`: assert the `Err` text "a development build" instead).
-  - `a_checkout_unit_is_replaced_only_after_the_choice_and_never_for_another_root`: write checkout units for root `/w` with `Differing::Refuse` (as today); layout units for `/w` are reported by `differing_units` (both), refused with `Refuse`, written with `Replace`; layout units for root `/other` are refused even with `Replace`, naming `/w`.
+  - `copy_release_lands_whole_or_not_at_all` (the source tree lives **outside** `Layout.home`): a tree with `target/release/dat` (0755), `images/box/Dockerfile`, a relative symlink inside; `copy_release` gives `releases/0.2.0/dev-agent-team/…` with the mode and the link kept, `release.json` matching; a tree with a symlink to `/etc` fails and leaves only `releases/0.2.0.partial-local` (or nothing), never `releases/0.2.0`; a second call with the same info is a no-op.
+  - `release_info_follows_the_trees_policy`: `release_info_for(0.3.0, root)` with `release/policy.json` `{"no_rollback": {"0.3.0": "x"}, "not_auto": {"0.3.0": "x"}}` → `rollback_to_previous: false`, `auto: false`, `proto == proto::VERSION`; for `0.3.1` both true.
+  - `a_package_binary_is_not_a_source`: `check_source("/")`-like trees (no policy, no images, no dat-proxy) fail with the package text.
+  - `retain_keeps_current_and_previous_only`: releases 0.1.0, 0.2.0, 0.3.0 and a `0.4.0.partial-x`, tags `:dat-` of each: `retain([0.3.0, 0.2.0])` leaves exactly those two trees and their tags; other images' tags are untouched.
+  - `units_carry_the_home`: `units(root, dat, Some(home))` has `Environment=DAT_WORKER_HOME=<home>` in both texts and `systemd-analyze`-style syntax (one `Environment=` line under `[Service]`); `units(…, None)` equals today's text.
+  - `keep_and_replace_do_what_they_say`: checkout units for root `/w` exist; `write_units(…, Keep)` with a differing layout `dat-worker.service` for `/w` keeps it with the note (as `cli.rs:86-92` today) and refuses the differing connector unit; `Replace` writes both; layout units for root `/other` are refused even with `Replace`, naming `/w`.
 - [ ] **Step 2: Run the tests and check they fail to compile**
 
 Run: `CARGO_HOME=/tmp/ch cargo test -p dat --bin dat update::install`
@@ -519,8 +556,9 @@ Expected: compile errors naming `copy_release`.
 
 - [ ] **Step 3: Implement.**
   - `copy_release`: walk the tree (`std::fs::read_dir` recursion); regular files copied with mode; directories created; a symlink copied only when its target is relative and stays inside the tree; anything else refused. Into `partial(v)` (removed first if left over); `release.json` written last (atomic), then `rename(partial, release(v))`.
-  - `own_release_info`: `version::this()` (`None` → `Err("a development build has no release: run setup --local from an unpacked release tarball")`); `Policy::read(asset_root)`; `ReleaseInfo { version, proto: proto::VERSION, min_updater: policy.min_updater, auto: policy.auto(&v), rollback_to_previous: policy.rollback_to_previous(&v) }`.
-  - `write_units`: move the body of `connector::cli::write_units` here with the `Differing` parameter; `connector::cli::write_units` becomes a call with `Differing::Refuse` (its existing test, `write_units_checks_everything_before_writing`, `cli.rs:581`, keeps passing).
+  - `release_info_for`: `Policy::read(asset_root)`; `ReleaseInfo { version, proto: proto::VERSION, min_updater: policy.min_updater, auto: policy.auto(&v), rollback_to_previous: policy.rollback_to_previous(&v) }`. `own_release_info` wraps it with `version::this()`.
+  - `retain`: list `releases/`; remove each dir (and each `*.partial-*`) whose version isn't in `keep`; for each image of `SETUP_IMAGES`, `Docker::tags(image, "dat-")` and untag those of removed versions.
+  - `write_units`: move the body of `connector::cli::write_units` here with the `Differing` parameter; `connector::cli::write_units` becomes a call with `Differing::Keep` (its existing test, `write_units_checks_everything_before_writing`, `cli.rs:581`, keeps passing).
 - [ ] **Step 4: Run the tests**
 
 Run: `CARGO_HOME=/tmp/ch cargo test -p dat --bin dat update::` and `… worker::connector`
@@ -554,8 +592,14 @@ Commit `feat(update): copy a release into the layout and write its units`.
       /// The next push; `None` when the daemon closed the session (it stopped or restarted).
       pub async fn next(&mut self) -> Option<DrainEvent>;
   }
+  impl Drain {
+      /// `open`, retrying for up to 5 s while the daemon still answers "a drain is already held by
+      /// another admin session" (it ends a closed session's drain only once it read its EOF,
+      /// `daemon.rs:815-834`): a quick reopen must not fail (round-1 cd-I8).
+      pub async fn open_retrying(root: &Path, to: &str, if_idle: bool) -> anyhow::Result<Option<Drain>>;
+  }
   /// What runs for this root (decision 12).
-  pub enum Seen { None(std::fs::File /* daemon.lock, held */), V3, Old(String /* the conversion text */) }
+  pub enum Seen { None(std::fs::File /* daemon.lock, held */), Drainable, Old(String /* the conversion text */), Silent }
   pub async fn which_daemon(root: &Path, worker: &str) -> anyhow::Result<Seen>;
   /// Step 4 with a v3 daemon: an `if_idle` drain, granted or not at its first push (decision 13).
   pub enum Quiet { Granted(Drain), Busy(u64) }
@@ -568,14 +612,14 @@ Commit `feat(update): copy a release into the layout and write its units`.
 
   `a dat worker daemon without self-update runs here. On each laptop that uses <worker> run \`dat worker drain <worker>\`; when no run there uses <worker> and \`dat worker status <worker>\` shows no running job, stop it here (\`systemctl --user stop dat-worker\`, or end the \`dat worker daemon\` process) and run this again.`
 
-- [ ] **Step 1: Write the failing tests** in `drain.rs` (in-process daemons from `worker::daemon::spawn`, as R1a's tests):
+- [ ] **Step 1: Write the failing tests** in `drain.rs` (in-process daemons from `worker::daemon::spawn`, as R1a's tests). `spawn` doesn't take `daemon.lock` (only `run` does, `daemon.rs:345-349`, `:467-472`), so the local `up()` helper **holds `daemon::lock_root(root)` for the daemon's lifetime** and returns both (round-1 ab-I2); Task 6's fixture does the same and its `on_stop` hook drops the lock and kills the daemon:
 
   ```rust
   #[tokio::test]
   async fn an_idle_v3_daemon_grants_and_the_drain_ends_with_the_session() {
       let tmp = tempfile::tempdir().unwrap();
       let _d = up(tmp.path()).await;
-      assert!(matches!(which_daemon(tmp.path(), "desk-pc").await.unwrap(), Seen::V3));
+      assert!(matches!(which_daemon(tmp.path(), "desk-pc").await.unwrap(), Seen::Drainable));
       let Quiet::Granted(drain) = drain_if_idle(tmp.path(), "0.2.0").await.unwrap() else { panic!("idle: granted") };
       let mut ssh = Client::hello(&socket_path(tmp.path())).await;
       ssh.send(&start("n1", "git", json!({"wt": "/x", "op": "head"}))).await;
@@ -606,6 +650,23 @@ Commit `feat(update): copy a release into the layout and write its units`.
       let Seen::Old(text) = which_daemon(tmp.path(), "desk-pc").await.unwrap() else { panic!("old") };
       assert!(text.contains("`dat worker drain desk-pc`") && text.contains("systemctl --user stop dat-worker"), "{text}");
   }
+
+  #[tokio::test]
+  async fn a_newer_daemon_is_drainable_and_a_silent_one_is_not_called_old() {
+      let tmp = tempfile::tempdir().unwrap();
+      let _held = crate::worker::daemon::lock_root(tmp.path()).unwrap().unwrap();
+      let _v4 = crate::worker::testing::old_daemon(tmp.path(), 4); // answers hello with version 4
+      assert!(matches!(which_daemon(tmp.path(), "desk-pc").await.unwrap(), Seen::Drainable));
+  }
+
+  #[tokio::test]
+  async fn a_quick_reopen_waits_for_the_old_sessions_end() {
+      let tmp = tempfile::tempdir().unwrap();
+      let _d = up(tmp.path()).await;
+      let first = Drain::open(tmp.path(), "0.2.0", false).await.unwrap().unwrap();
+      drop(first);
+      assert!(Drain::open_retrying(tmp.path(), "0.2.0", false).await.unwrap().is_some());
+  }
   ```
 
   (`up`, `start`, `eventually_admits` are small local helpers; `eventually_admits` retries a `start` every 20 ms, up to 100 times, until it isn't refused `updating:`, as R1a's `a_drain_refuses_new_starts_with_updating_and_lifts_with_its_session` does, `daemon.rs` tests.)
@@ -616,7 +677,8 @@ Expected: compile errors naming `drain_if_idle`.
 
 - [ ] **Step 3: Implement.**
   - `Drain::open`: `UnixStream::connect(connector_socket_path(root))` (absent → `Ok(None)`); write `Msg::Admin(json!({"drain": {"to": to, "if_idle": if_idle}}))`; read lines with `proto::read_line_capped(…, LINE_MAX)` within 10 s: `Msg::Ok(v)` with `v["drain"]` `held|waiting` → keep reading in a task that forwards `Msg::Running(n)` / `Msg::Drained(true)` into an mpsc; `Msg::Error(e)` → `bail!`.
-  - `which_daemon`: `daemon::lock_root(root)?` → `Some(lock)` is `Seen::None(lock)`; else `connector::probe_daemon(root)`: `Speaks(3)` → `V3`; `Speaks(_)` or `Unclear` → `Old(text)`; `Absent` while the lock is held (a daemon starting) → retry once after 1 s, then `Old(text)`.
+  - `which_daemon`: `daemon::lock_root(root)?` → `Some(lock)` is `Seen::None(lock)`; else `connector::probe_daemon(root)`: `Speaks(n, _)` with `n >= 3` → `Drainable`; `Speaks(n < 3, _)` → `Old(text)`; `Unclear` or `Absent` while the lock is held (a slow or starting daemon) → probe twice more, 1 s apart, then `Silent` ("the daemon didn't answer; run this again"). (`Speaks` has two fields from R2c Task 1; if this task lands first, match `Speaks(n)` and R2c Task 1 updates it.)
+  - `open_retrying`: on `Err` whose text contains "already held by another admin session", sleep 100 ms and retry, up to 5 s.
   - `drain_if_idle`: `Drain::open(root, to, true)`; no daemon → error "the daemon stopped meanwhile; run this again"; first push `Running(n)`: `n > 0` → drop and `Busy(n)`; `Running(0)` → the next push must be `Drained` (within 5 s) → `Granted`.
   - `take_daemon_lock`: `lock_root` in a 100 ms loop until `wait`; error "the daemon didn't stop within 30 s".
 - [ ] **Step 4: Run the tests**
@@ -641,10 +703,19 @@ Commit `feat(update): tell which daemon runs, and drain it only when idle`.
   ```rust
   pub struct LocalOpts { pub images: ImageMode, pub allow_downgrade: bool, pub yes: bool }
   /// What `setup --local` talks to; `main` builds the real one, tests the fakes.
+  /// What `setup --local` installs (decision 5): the running binary's tree and release.
+  pub struct Source {
+      pub asset_root: PathBuf,
+      /// `own_release_info(asset_root)`: `None` for a checkout (dev build).
+      pub release: Option<(Release, ReleaseInfo)>,
+  }
   pub struct LocalEnv<'a> {
       pub root: &'a Path,               // the state root (--root)
       pub layout: &'a Layout,
-      pub install: Install,             // what runs this command (Install::of_exe(current_exe))
+      pub source: Source,               // main: current_exe's asset root + own_release_info; tests inject it
+      /// Step 0's machine checks (`status::gather` + `status::checks` in `main`); tests return fixed rows,
+      /// so no test runs the host's `docker` (round-1 ab-I1, cx-I11).
+      pub preflight: &'a (dyn Fn(&Path) -> BoxFut<'_, Vec<Check>> + Send + Sync),
       pub docker: &'a dyn Docker,
       pub systemd: &'a dyn Systemd,
       /// The y/N prompts (decision 11): `None` without a terminal.
@@ -657,23 +728,32 @@ Commit `feat(update): tell which daemon runs, and drain it only when idle`.
   ```
 
 - The steps, in order (spec §9.3; each `emit`s a step line):
-  0. **Checks:** `status::gather(Some("docker"), root)` and `status::checks(&f, &root.join("data/worktrees"))` (`status.rs:277`, `:394`) are reported as in `dat worker setup`; a failed Docker check stops here. `state.json`'s `root`, when set, must equal `root` (canonical), else refuse: "this Unix user's worker root is <first>; a second root needs another Unix user (spec §4.1)". The same for an existing `dat-worker.service` naming another root (`exec_root`).
-  1. **Exclusion:** `try_install_lock` (held → "another `setup --local` runs"), then `state::lock(…, 5 s)` held to the end. `state.attempt` open → refuse "an update to <to> is in progress: `dat worker update status`". A checkout install while `layout.current()` is a release → refuse (decision 8). A release older than `current` without `--allow-downgrade` → refuse "<v> is older than the installed <current>: add --allow-downgrade"; with it, and `current`'s `release.json` saying `rollback_to_previous: false`, ask "… can't read what <current> wrote; install anyway? [y/N]".
-  2. **Which daemon:** `which_daemon` (Task 5). `Old(text)` → refuse with `text`, nothing changed.
-  3. **Build first:** layout install: `copy_release` (Task 4); checkout: none. `contexts(install)`; which images: a re-run of the current release stages only `mismatched` (live tags), anything else stages all; with `--images check`, report `mismatched` and return. `stage(…, suffix, …)` with `suffix` = `local-<unix>-<pid>`; a failure removes the staged tags and stops (`Ok(false)`).
-  4. **Quiesce:** `Seen::None(lock)` → keep the lock. `V3` → `drain_if_idle(root, <v or "a local install">)`: `Busy(n)` → "<worker> has N running jobs; run this again when they end", drop staged tags, `Ok(false)`. `Granted(drain)` → `systemctl stop dat-worker-connector.service dat-worker.service`, `take_daemon_lock(root, 30 s)`, then drop `drain`.
-  5. **Install:** `promote(staged, Some(v))` (checkout: `None`); layout: `swap_current(v)` when it differs (state: `previous = old current` when they differ, `current = v`); clear `repair` and `failed[v]`; `root = root`; write `state.json`; then retention (spec §9.3, "`current` and `previous`, exactly"): every other `releases/*` directory (and stale `*.partial`) is removed, with its `<image>:dat-<v>` tags (`Docker::tags(image, "dat-")`, only versions that aren't `current` or `previous`). Units: `units(root, dat)` (`dat` = `layout.current_dat()` or the checkout's binary); `write_units(…, Replace)` when the owner agreed to replace differing units. That question (show each differing unit from `differing_units`, then ask, or `--yes`) is asked **at the end of step 3, before step 4 stops anything**: a "no" there refuses with nothing changed and the staged tags dropped, whereas after step 4 a "no" would leave the worker stopped. Release `daemon.lock` and both update locks, then `systemctl daemon-reload` and `systemctl enable dat-worker.service dat-worker-connector.service` and `systemctl restart dat-worker.service dat-worker-connector.service`. Finally the linger line (`systemd.linger()`), as `connector::cli::systemd` words it (`cli.rs:118-127`).
-  - **Every exit path:** the drain lives in `drain` (a local), so an early return or a panic drops it with the session; the staged tags are dropped on every refusal and failure before step 5 (a guard holding the list, disarmed after `promote`); a failure inside step 5 after the units stopped reports "the worker is stopped: run this again, or `systemctl --user start dat-worker dat-worker-connector`" (decision 15).
+  0. **Checks:** `(env.preflight)(root)` (in `main`: `status::gather(Some("docker"), root)` and `status::checks(&f, &root.join("data/worktrees"))`, `status.rs:277`, `:394`) reported as in `dat worker setup`; a failed Docker check stops here. A source with a release must pass `check_source` (decision 5). `state.json`'s `root`, when set, must equal `root` (canonical), else refuse: "this Unix user's worker root is <first>; a second root needs another Unix user (spec §4.1)". The same for an existing `dat-worker.service` naming another root (`exec_root`).
+  1. **Exclusion:** `try_install_lock` (held → "another `setup --local` runs"), then `state::lock(…, 5 s)` held to the end; `layout.follow_state(&state)` (decision 19); sweep every `<image>:staging-local-*` tag (decision 20). `state.attempt` open → refuse "an update to <to> is in progress: `dat worker update status`". A checkout source while `state.current` is a release → refuse (decision 8). A release older than `state.current` without `--allow-downgrade` → refuse "<v> is older than the installed <current>: add --allow-downgrade"; with it, and `current`'s `release.json` saying `rollback_to_previous: false`, ask "… can't read what <current> wrote; install anyway? [y/N]".
+  - **`--images check`** returns right after step 0, before any lock, copy or build: it reports, per image, the source tree's context against the live label (and `:dat-<v>`), and changes nothing (decision 10, round-1 ab-M4).
+  2. **Which daemon:** `which_daemon` (Task 5). `Old(text)` → refuse with `text`; `Silent` → refuse "the daemon didn't answer; run this again"; nothing changed.
+  3. **Build first:** release source: `copy_release(layout, v, source.asset_root, info)` (Task 4; from wherever it was unpacked), then contexts from `Install::Layout { version: v }` (the copy); checkout: contexts from the source tree. Which images: a re-run of `state.current` stages the images whose live **or** `:dat-<v>` label mismatches (decision 21); anything else stages all. `stage(…, suffix, …)` with `suffix` = `local-<unix>-<pid>`; a failure removes the staged tags and stops (`Ok(false)`).
+  4. **Quiesce:** `Seen::None(lock)` → keep the lock. `Drainable` → `drain_if_idle(root, <v or "a local install">)`: `Busy(n)` → "<worker> has N running jobs; run this again when they end", drop staged tags, `Ok(false)`. `Granted(drain)` → if `systemd.is_active(DAEMON_UNIT)`: `systemctl stop dat-worker-connector.service dat-worker.service`; else stop the connector unit (if active) and SIGTERM the drained daemon by its pid file (decision 14); `take_daemon_lock(root, 30 s)`, then drop `drain`.
+  5. **Install:** `promote(staged, Some(v))` (checkout: `None`), then `drop_tags(staged)` (decision 20); for each image whose live tag matches but `:dat-<v>` doesn't, `tag(<image>, <image>:dat-<v>)` (decision 21); clear `repair` and `failed[v]`; `root = root`; when `v` differs from `state.current`: `previous = state.current`, `current = v`; write `state.json` **first**, then `layout.follow_state` (decision 19); then `install::retain(layout, docker, [current, previous])`. Units: `units(root, dat, Some(home))` (`dat` = `layout.current_dat()`; checkout: the source's binary, with no `Environment=` line); `write_units(…, Replace)` when the owner agreed to replace differing units. That question (show each differing unit from `differing_units`, then ask, or `--yes`) is asked **at the end of step 3, before step 4 stops anything**: a "no" there refuses with nothing changed and the staged tags dropped, whereas after step 4 a "no" would leave the worker stopped. Release `daemon.lock` and both update locks, then `systemctl daemon-reload` and `systemctl enable dat-worker.service dat-worker-connector.service` and `systemctl restart dat-worker.service dat-worker-connector.service`; wait for the daemon's hello to name `v` (decision 18). Finally the linger line (`systemd.linger()`), as `connector::cli::systemd` words it (`cli.rs:118-127`).
+  - **Every exit path:** the drain lives in `drain` (a local), so an early return or a panic drops it with the session; the staged tags are dropped on every refusal and failure (a guard holding the list), and the next run's sweep (decision 20) takes those a Ctrl-C or SIGKILL left; a failure inside step 5 after the units stopped reports "the worker is stopped: run this again, or `systemctl --user start dat-worker dat-worker-connector`" (decision 15).
 
-- [ ] **Step 1: Write the failing tests** in `local.rs`. A fixture builds: a temp state root, a temp layout home, an asset root (as Task 3's) whose `Install` is a `Layout` release `0.2.0` or a `Checkout`, `FakeDocker`, `FakeSystemd` with `unit_dir` in the temp dir, and a recorder for `emit`. In-process daemons for the "running daemon" cases. One test per row:
+- [ ] **Step 1: Write the failing tests** in `local.rs`. A fixture builds: a temp state root, a temp layout home, a **source** tree in a third temp dir, outside the home (as Task 3's asset root, with `release/policy.json`), a `Source` with an injected release (`Some((0.2.0, release_info_for(…)))`, so tests don't depend on the test binary's `DAT_RELEASE`) or `None` (a checkout), a `preflight` returning passing rows, `FakeDocker`, `FakeSystemd` with `unit_dir` in the temp dir (and `DAEMON_UNIT` active unless a row says not), and a recorder for `emit`. In-process daemons for the "running daemon" cases hold `daemon.lock` (Task 5's `up`), and `FakeSystemd::on_stop` drops it and kills the daemon. One test per row:
 
   | Test | Asserts |
   |---|---|
-  | `a_first_install_builds_installs_and_starts_both_units` | no daemon; all five images staged then live and `:dat-0.2.0`; `current` → 0.2.0; `state.json` `{root, current: 0.2.0}`; units run `<home>/current/dev-agent-team/target/release/dat --root <root>`; `systemctl` calls end with `enable …` and `restart dat-worker.service dat-worker-connector.service`; the linger line is emitted |
+  | `a_first_install_from_a_download_builds_installs_and_starts_both_units` | source outside the home, no daemon; `releases/0.2.0/dev-agent-team` is a copy; all five images live and `:dat-0.2.0`, **no `staging-` tag left**; `current` → 0.2.0; `state.json` `{root, current: 0.2.0}`; units run `<home>/current/dev-agent-team/target/release/dat --root <root>` with `Environment=DAT_WORKER_HOME=<home>`; `systemctl` calls end with `enable …` and `restart dat-worker.service dat-worker-connector.service` |
+  | `an_upgrade_from_a_newer_tarball_goes_into_the_layout` | installed 0.2.0, source 0.3.0 outside the home, an idle daemon: `releases/0.3.0` copied, `current` 0.3.0, `previous` 0.2.0 |
+  | `a_re_run_from_current_copies_nothing` | source = `layout.asset_root(0.2.0)`: no copy, the run completes |
+  | `a_re_run_restores_a_missing_retained_tag` | `dat/box:dat-0.2.0` removed, live matches: after, `dat/box:dat-0.2.0` points at live's id; nothing built |
+  | `a_crash_between_state_and_symlink_heals` | state says 0.3.0 / previous 0.2.0, symlink still 0.2.0 (and the reverse: symlink 0.3.0, state 0.2.0): a re-run re-points the symlink at `state.current` and retention keeps `previous`'s tree and tags |
+  | `leaked_staging_tags_are_swept` | `dat/box:staging-local-1-2` exists from a killed run: gone after the next run's step 1 |
+  | `a_daemon_not_under_systemd_is_stopped_by_pid_after_its_drain` | `DAEMON_UNIT` inactive, a drained idle in-process daemon whose pid file names this root (the test's own pid, cmdline checked through a seam): a SIGTERM is recorded (signal sent through a `kill` seam in `LocalEnv`, never to the test process), the lock taken, the run completes |
+  | `a_package_binary_is_refused` | a source tree without `release/policy.json`: `Ok(false)` with the package text, nothing touched |
+  | `check_mode_touches_nothing` | `--images check`: no `releases/` dir, no lock files left held, no build, no `systemctl` |
   | `the_images_missing_fix_stages_only_the_mismatched_image` | `current` = 0.2.0, live `dat/egress` relabelled; only `dat/egress:staging-local-…` is built; others untouched |
   | `a_busy_worker_is_refused_after_its_build_with_nothing_live_changed` | a v3 daemon with a running op: `Ok(false)`, text "has 1 running jobs"; no staging tag left; live ids unchanged; `current` unchanged; no `systemctl stop`; the next SSH `start` is admitted (no drain left) |
   | `a_failed_build_changes_nothing` | `fail_next("dat/agent-base", …)`: `Ok(false)`, staged tags gone, live/`current`/units unchanged, no drain |
-  | `an_idle_v3_daemon_is_drained_stopped_and_replaced` | a v3 daemon, idle: `systemctl stop dat-worker-connector.service dat-worker.service` recorded before `promote`; the in-process daemon is killed by the fake's `on_stop` hook so `take_daemon_lock` succeeds |
+  | `an_idle_v3_daemon_is_drained_stopped_and_replaced` | a v3 daemon (holding `daemon.lock`), idle: `systemctl stop dat-worker-connector.service dat-worker.service` recorded before `promote`; the fake's `on_stop` drops the lock and kills the daemon, so `take_daemon_lock` succeeds only then |
   | `an_old_daemon_is_refused_with_the_conversion_procedure` | `old_daemon(root, 2)` + held lock: `Ok(false)`, the exact text, nothing built |
   | `an_open_attempt_refuses` | `state.attempt` set: refused before anything is built |
   | `repair_is_cleared_by_a_release_install` | `state.repair = {0.2.0, …}`, `failed[0.2.0]` set, no daemon: both cleared after install |
@@ -681,7 +761,6 @@ Commit `feat(update): tell which daemon runs, and drain it only when idle`.
   | `a_second_root_is_refused_by_name` | `state.root = /first`: refused naming `/first` |
   | `a_downgrade_needs_the_flag_and_a_yes_when_rollback_is_off` | `current` 0.3.0 with `rollback_to_previous: false`: refused without `--allow-downgrade`; with it and `ask` answering no → refused; yes → installed, `previous` = 0.3.0 |
   | `a_checkout_install_replaces_its_differing_unit_only_after_yes` | checkout units exist for `root`; installing a release asks, and writes after yes; a checkout `setup --local` on a layout worker is refused (decision 8) |
-  | `check_mode_reports_and_changes_nothing` | `--images check`: no build, no lock left, no `systemctl` |
   | `an_incompatible_hello_meanwhile_sees_the_owner_installing` | while the fake docker's build blocks (a `Notify` in the fixture), `state::installing(layout)` is true; after return it's false |
 
 - [ ] **Step 2: Run the tests and check they fail to compile**
@@ -689,7 +768,7 @@ Commit `feat(update): tell which daemon runs, and drain it only when idle`.
 Run: `CARGO_HOME=/tmp/ch cargo test -p dat --bin dat update::local`
 Expected: compile errors naming `setup_local`.
 
-- [ ] **Step 3: Implement** the steps above. Keep `setup_local` a sequence of small functions (`exclusion`, `build_first`, `quiesce`, `install`), each returning the next step's input; the `StagedGuard` drops tags in `Drop` unless disarmed. `FakeSystemd` gets an `on_stop` hook (as `on_restart`) for the in-process daemon kill.
+- [ ] **Step 3: Implement** the steps above. Keep `setup_local` a sequence of small functions (`exclusion`, `build_first`, `quiesce`, `install`), each returning the next step's input; the `StagedGuard` drops tags in `Drop`. `FakeSystemd` gets an `on_stop` hook (as `on_restart`) for the in-process daemon kill. `LocalEnv` gets a `signal: &dyn Fn(u32 /*pid*/, &Path /*root*/) -> Result<()>` seam (real: read `/proc/<pid>/cmdline`, check it names `root`, `kill(SIGTERM)`), so no test signals a real process.
 - [ ] **Step 4: Run the tests**
 
 Run: `CARGO_HOME=/tmp/ch cargo test -p dat --bin dat update::`
@@ -733,13 +812,13 @@ Commit `feat(update): dat worker setup --local installs a release into the layou
       // json, restart, systemd, images as today; `restart` conflicts_with = "local"
   },
   // update::cli
-  /// Builds the real `LocalEnv` (Layout::from_env, Install::of_exe(current_exe), RealDocker, RealSystemd, a tty prompt) and prints steps as `dat worker setup` does (`--json` lines or text).
+  /// Builds the real `LocalEnv` (Layout::from_env, the `Source` of current_exe, the real preflight, RealDocker, RealSystemd, a tty prompt) and prints steps as `dat worker setup` does (`--json` lines or text).
   pub async fn setup_local_cli(root: &Path, json: bool, o: LocalOpts) -> anyhow::Result<bool>;
   ```
 
 - [ ] **Step 1: Write the failing tests** in `worker_cli.rs`:
   - `setup_needs_a_name_or_local`: `dat worker setup` (no name) fails with clap's "required" message; `dat worker setup x --local` fails ("cannot be used with").
-  - `setup_local_needs_a_root_and_refuses_a_dev_build_without_touching_units`: `dat worker setup --local` without `--root` says "needs --root"; with `--root <tmp>`, `DAT_WORKER_HOME=<tmp2>`, `HOME=<tmp3>` and `PATH` holding a fake `docker` (the file's `fake_docker_path` helper, `:13`) that answers `version` and fails everything else, the test binary (a dev build) reports the checkout path and stops at the Docker check or at "a dat worker daemon …"; it creates nothing under `<tmp3>/.config/systemd`. (The test asserts only that no unit file exists and the exit is non-zero; the real install is R2d's harness.)
+  - `setup_local_needs_a_root_and_stops_at_a_failing_docker_without_touching_the_system`: `dat worker setup --local` without `--root` says "needs --root"; with `--root <tmp>`, `DAT_WORKER_HOME=<tmp2>`, `HOME=<tmp3>` and a `PATH` of **only** a stub directory holding a fake `docker` that fails everything and fake `systemctl`, `systemd-run`, `loginctl` and `journalctl` that append their argv to `<tmp4>/called` and exit 1 (round-1 cd-I10, cx-I11), the run stops at step 0 (Docker) with a non-zero exit; `<tmp4>/called` lists no `systemctl`/`systemd-run`/`loginctl`/`journalctl` call; nothing exists under `<tmp3>/.config/systemd` or `<tmp2>/releases`. The real install is R2d's harness.
 - [ ] **Step 2: Run the tests and check they fail**
 
 Run: `CARGO_HOME=/tmp/ch cargo test -p dat --test worker_cli setup`
@@ -768,7 +847,7 @@ Commit `feat(worker): dat worker setup --local, and docs for installing a paired
 
 - [ ] `CARGO_HOME=/tmp/ch cargo test -p dat` in full; `cd app && pnpm check && pnpm build`.
 - [ ] The clippy diff against `/tmp/r2b-clippy-base.txt` shows no added lines.
-- [ ] `grep -rn 'Layout::from_env\|RealSystemd\|RealDocker' crates/dat/src` finds them only in `main.rs`, `update/cli.rs` and `connector/cli.rs`'s non-test paths.
+- [ ] `grep -rn 'Layout::from_env\|Layout::for_process\|RealSystemd\|RealDocker' crates/dat/src` finds them only in `main.rs`, `update/cli.rs`, `update/layout.rs` and `connector/cli.rs`'s non-test paths.
 - [ ] `grep -rn 'loopback entry\|desk-pc-setup' docs app/src` finds nothing.
 - [ ] No test wrote outside its temp dirs: `ls ~/.local/share/dat-worker ~/.config/systemd/user/dat-worker*.service 2>&1` shows the same as before the plan (record it before Task 1).
 - [ ] `pgrep -a sleep` and `pgrep -af 'dat worker'` show nothing you started.
@@ -776,6 +855,6 @@ Commit `feat(worker): dat worker setup --local, and docs for installing a paired
 ## Execution order and parallelism
 
 - Task 1 first. Tasks 2 and 4 depend only on Task 1 and touch different files (`sys.rs`, `images.rs`, `connector/cli.rs` vs `install.rs`): they may run in parallel worktrees, but Task 4's `write_units` move edits `connector/cli.rs` too, so merge Task 2 first and rebase Task 4.
-- Task 3 needs Task 2 (`Docker`). Task 5 needs only Task 1 and may run in parallel with Tasks 2-4 (it edits `daemon.rs`, `testing.rs`, `drain.rs`).
+- Task 3 needs Task 2 (`Docker`). Task 5 needs only Task 1 and may run in parallel with Tasks 2-4 (it edits `daemon.rs`, `testing.rs`, `drain.rs`). R2c Task 1 changes `DaemonSeen::Speaks` to two fields and edits `drain.rs`'s `which_daemon`: run it **after** this plan's Task 5 (round-1 ab-M9).
 - Task 6 needs Tasks 1-5. Task 7 needs Task 6. Task 8 last.
-- Plan R2c may start its Task 1 (the daemon's `applying` gate and hello `release`) at any time; its Task 2 (attempts) needs this plan's Task 1; its engine tasks need Tasks 2, 3 and 5.
+- Plan R2c's Task 1 (the daemon's gate and hello `release`) needs this plan's Tasks 1 and 5; its Task 2 (attempts) needs Task 1; its engine tasks need Tasks 2-5.

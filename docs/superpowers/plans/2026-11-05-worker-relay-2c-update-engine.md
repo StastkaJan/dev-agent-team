@@ -32,30 +32,37 @@
 | §10.3 `dat worker update …`, `update status` | the commands |
 | §12 "Self-update" | every case at unit level with fakes; the VM runs are R2d's opt-in harness |
 
-**Depends on:** R2a (all), R2b Tasks 1-5. Task 1 (the daemon) depends on nothing in R2 beyond R2b Task 1's `Layout` and `state` types, and may start as soon as those exist. R2d builds on `Updater::request`, `attempt.rs` and `settings.rs`.
+**Depends on:** R2a (all), R2b Tasks 1-5. Task 1 (the daemon) needs R2b Task 1's `Layout` and `state` types and R2b Task 5's `drain.rs` (it edits `which_daemon`), so it starts after those. R2d builds on `Updater::request`, `attempt.rs` and `settings.rs`.
 
 ## Decisions not in the spec
 
 | # | Decision | Why |
 |---|---|---|
-| 1 | The `applying` gate is checked in `Daemon::start` under the drain lock, right after the held-drain check (`daemon.rs:1150-1158`), not inside `OpStore::create`. | `start` is the only caller of `ops.create` outside tests (`daemon.rs:1181`; `:3129` is a test), and it holds the drain lock from that check until the op is in `live`: that is the critical section the spec means, and the refusal goes out before any op dir exists. |
-| 2 | A `state.json` that exists but can't be read or parsed **closes** the gate: every new `start` is refused `updating: (update/state.json can't be read: …)`. | It is written atomically, so this is a bug or a hand edit. Admitting a job during an `applying` it can't see could get that job killed by a rollback restart (D23). The owner sees the cause in `update status`. |
-| 3 | The daemon finds `state.json` through `Layout::from_env()` in `daemon::run`. A test daemon has none unless its test passes a path (`daemon::spawn_gated`). | Tests never read the real home (R2b's constraint). |
+| 1 | The on-disk gate is checked in `Daemon::start` under the drain lock, right after the held-drain check (`daemon.rs:1150-1158`), not inside `OpStore::create`. It refuses every new `start` when `state.json` shows (a) an attempt in `applying`; (b) an attempt in `rolling_back` **and** this daemon's release is the attempt's `to` (the failed release; the restarted `from` daemon is admitted); (c) a `repair` whose `version` is this daemon's release. A `state.json` whose `root` names another state root than the daemon's `--root` gates nothing (round-1 cd-M8). | `start` is the only caller of `ops.create` outside tests (`daemon.rs:1181`; `:3129` is a test), and it holds the drain lock from that check until the op is in `live`. Gating by release keeps starts out until the failed release's daemon is gone, so no restart or stop that follows can kill an admitted job (round-1 cd-C1, cx-I1); (c) keeps a repaired worker's daemon, which a reboot or a connector restart (`Wants=`) brings back, from running jobs on the release that failed its health check (cd-I13). |
+| 2 | A `state.json` that exists but is broken (unreadable, unparsable, or failing R2b decision 22's checks) **closes** the gate with a new refusal prefix `repair:` ("repair: update/state.json on <worker> can't be read: …; its owner fixes it there"), and (c) above uses the same prefix. The laptop maps a `start` refused `repair:` to `WorkerRefused { kind: "update_failed" }` naming that op (`WorkerRefused` gains `op: Option<String>`; `refused_op` returns it), so Flow forgets the op that was never created and **escalates**. | A broken file is a bug or a hand edit; admitting a job during an `applying` the daemon can't see could get it killed (D23). An `updating:` text would park the run forever without telling anyone (round-1 cd-M9). |
+| 3 | The daemon, the connector and the apply unit find the asset home with R2b's `Layout::for_process()` (from their own binary's path, else the environment); the units also carry `DAT_WORKER_HOME`. A test daemon has none unless its test passes a path (`daemon::spawn_gated`). | Round-1 ab-I3/cd-I7/cx-I10: a daemon reading another home's `state.json` would leave the gate open. Tests never read the real home (R2b's constraint). |
 | 4 | The hello reply's `release` is `link::release()`: `null` for a dev build. | §9.4 step 4; the health check compares it with the attempt's `to`. |
 | 5 | Attempt ids are `<unix seconds>-<8 hex>`; the staging suffix is the id (`<image>:staging-<id>`). | Unique across restarts, sortable, legal in a Docker tag. |
-| 6 | A failed image build is **transient** when its output tail names a network cause (`Temporary failure resolving`, `Could not resolve`, `TLS handshake timeout`, `toomanyrequests`, `i/o timeout`, `connection refused`, `connection reset`, `502`, `503`, `504`, `Failed to fetch`, `network is unreachable`, `unexpected EOF`). Otherwise it is retried **once at once**; a second failure with the same last error line is **deterministic** (fails the attempt), a different one is transient. | §9.4 step 2 defines deterministic as "fails the same way twice" and names registry and apt outages as transient; two identical apt-mirror outages must not fail the attempt. |
+| 6 | A failed image build is classified on the **last 50 output lines the engine itself passed to `emit`** for that build (it keeps them in a ring; `images::setup_build`'s error is only "docker build of X failed … its output is above", `images.rs:321-322`). It is **transient** when those lines name a network cause (`Temporary failure resolving`, `Could not resolve`, `TLS handshake timeout`, `toomanyrequests`, `i/o timeout`, `connection refused`, `connection reset`, `HTTP 502`/`503`/`504` or a whole-word ` 50[234] `, `Failed to fetch`, `network is unreachable`, `unexpected EOF`; round-1 cd-I3, cd-M14). Otherwise it is retried **once at once**; a second failure with the same last error line is **deterministic** (fails the attempt), a different one is transient. | §9.4 step 2 defines deterministic as "fails the same way twice" and names registry and apt outages as transient; two identical apt-mirror outages must not fail the attempt. |
 | 7 | Retries back off from 30 s, doubling to 30 min, until `started_at + 6 h` (spec), with the bound checked against an injectable clock. | §9.4: the bound counts from `started_at`, across restarts. |
 | 8 | The driver records each staging tag in `attempt.staged` **before** its build starts. A resumed `building` attempt rebuilds only the staged images whose `dat.setup` label doesn't match (R2b `stage::mismatched` with the staging tag). | §9.4: abandon and cleanup delete only the tags an attempt created, and "reuses staging images whose label matches". |
-| 9 | Superseding aborts the driver task (a running `docker build` dies with it: `kill_on_drop`, `images.rs:306`), which drops its drain session, then removes the old attempt's recorded staging tags under `state.lock`. | §9.4 "Superseded". |
-| 10 | Switching an optional drain to needed (an `--now` or an incompatible hello during `draining`) closes the admin session and opens a needed one. | The daemon allows one drain per session (`daemon.rs:1027-1029`); a start that slips into the gap only makes the update wait longer, it is never killed. |
-| 11 | The apply unit is `systemd-run --user --unit dat-worker-update --collect --quiet [--setenv=DAT_WORKER_HOME=…] <home>/releases/<from>/dev-agent-team/target/release/dat --root <root> worker update apply <id>`: the old release's binary by its **release path**, not `current`. A failed `systemd-run` fails the attempt ("couldn't start the apply unit: …"), with nothing applied. | Step 4 runs "from the old binary"; `current` moves during the apply. `--collect` frees the unit name after a failed run. |
-| 12 | After launching the apply unit the connector keeps its drain session and watches the unit every 5 s; a unit that ended while `state.json` still shows that attempt in `applying` is launched again, at most 3 times per connector process. | Crash recovery is specified at connector start; an apply killed while the old connector lives would otherwise wait for a reboot. |
-| 13 | A rollback also removes `releases/<to>` and its `:dat-<to>` tags; an owner's retry downloads again. | §9.3 retention keeps `current` and `previous` exactly. |
+| 9 | Superseding sets the old attempt's cancel flag (R2a decision 16: its blocking unpack removes its own `.partial-<id>`), aborts the driver task (a running `docker` client dies with it: `kill_on_drop`, `images.rs:306`), clears the drain slot (decision 21), then removes the old attempt's recorded staging tags under `state.lock`. **Stated limit:** dockerd may still finish a build whose client was killed and tag `:staging-<old id>` after the cleanup; that tag leaks (a prefix sweep would touch another Unix user's tags, spec §5.4). | §9.4 "Superseded" (round-1 cd-M11). |
+| 10 | Upgrading an optional drain to needed is a message to the driver. While the optional drain is still waiting for its grant, the driver closes that session and opens a needed one (`Drain::open_retrying`, R2b); once the grant arrived (or the attempt is past `draining`) the upgrade only records `mode = needed`: a granted optional drain is already as strong as a needed one. | Round-1 cd-C2: dropping a granted drain after the driver decided "idle" would admit a start that the apply's restart then kills. |
+| 11 | The apply unit is `systemd-run --user --unit dat-worker-update --collect --quiet --setenv=DAT_WORKER_HOME=<home> <home>/releases/<from>/dev-agent-team/target/release/dat --root <root> worker update apply <id>`: the old release's binary by its **release path** (built from the validated `from`, R2b decision 22), not `current`, and the home **always** passed. A failed `systemd-run` fails the attempt ("couldn't start the apply unit: …"), with nothing applied. | Step 4 runs "from the old binary"; `current` moves during the apply. `--collect` frees the unit name after a failed run. |
+| 12 | The connector watches the apply unit every 5 s whenever an attempt is `applying` or `rolling_back`, including one it found already active at start (round-1 cd-I2). A unit that ended while the attempt is still open is launched again, at most 3 times per connector process; after that the connector **ends the attempt** itself: `fail(id, "the apply unit kept ending: <journal tail>")` when `state.current` still equals `from` and the live labels still match `from`'s contexts, else `repair`. | An apply killed while the old connector lives would otherwise wait for a reboot, and an attempt left in `applying` would refuse every job forever (round-1 cd-I1). |
+| 13 | Retention after a commit or a rollback keeps exactly the **resulting** `current` and `previous` (`install::retain`, R2b). A failed forward attempt's `releases/<to>` and `:dat-<to>` go with it (an owner's retry downloads again); a failed **return to `previous`** keeps them, since `to` is still `previous`. | §9.3 retention; round-1 cx-I9. |
 | 14 | `failed[v]`'s `why` is the last 20 lines of each unit's journal, capped at 4 KiB, with "no health marker within 120 s" first. | §9.4 step 5. |
 | 15 | `update status` is a reader only: it prints `current`, `previous`, the attempt (step, mode, who, age, `waiting_for` or "waiting for an idle moment", `last_error`), `failed`, `manual`, `repair`, whether `dat-worker-update` is active, and the linger line. The engine writes `waiting_for` into the attempt whenever the daemon's count changes. | §4.3: it "only reads `update/state.json`"; R2b decision 16 moved the linger reminder here. |
 | 16 | An owner request ignores the manifest's `auto: false` but not `min_updater`; a too-old updater refuses with "install <v> by hand: `dat worker setup --local` from its tarball". A controller request with `auto: false` or a too-high `min_updater` ends the attempt and records `manual[v]`, not `failed[v]`. | §8 `manual_update`'s fix is the owner's `update --to X` (so the owner may install an `auto: false` release), or `setup --local` when the updater is too old. A manual release isn't a failure. |
 | 17 | Owner `update` without `--to` uses `state.asked`; without it the CLI answers "no laptop has asked for a release yet: `dat worker update --to <version>`". `--to` equal to `current` with no attempt answers "already on <v>". | §9.2 "Without `--to`…"; the worker never lists a mirror. |
-| 18 | `update.source` must be `https://` (or `http://127.0.0.1…` / `http://[::1]…` for the harness); anything else turns automatic updates off with a logged reason. A worker profile that doesn't parse also counts as `auto: false`. | Fail safe: a typo must not start downloads from a wrong place or crash the connector. |
+| 18 | `update.source` must be `https://`, or `http://` whose **parsed** host (`reqwest::Url`) is exactly `127.0.0.1` or `[::1]` (the harness); anything else turns automatic updates off with a logged reason. A worker profile that doesn't parse also counts as `auto: false`. | Fail safe: a typo must not start downloads from a wrong place or crash the connector; a prefix match would accept `http://127.0.0.1.evil.com/` (round-1 cd-M7). |
+| 19 | A rollback is a recorded step, `rolling_back` (a new `Step` variant in R2b's `state.rs`): the apply unit writes it **before** touching tags or units, restarts the units onto `from`, waits (bounded by `health`) for the daemon to answer with `from`, and only then ends the attempt with `failed[to]`. A crash at any point leaves `rolling_back`, which a re-run of `apply` finishes. Repair writes `failed[to]` and `repair` **in the same write** that ends the attempt (the gate's case (c) closes as `applying` opens), then stops the daemon. | Round-1 cd-C1, cx-I1, cd-I2(a): the spec's order (end the attempt, then restart) opens the gate while the failed daemon still runs, and a crash after that write left nothing to finish the restart. |
+| 20 | Before its first restart the apply unit waits until the daemon reports no running op: a new admin request `{"admin":{"running":{}}}` → `{"ok":{"running":N}}` (Task 1), polled every `poll`, unbounded. The on-disk gate is already closed (`applying`), so the count only falls. No daemon answering means nothing runs (a restarted daemon fails its ops at start, as today). | Defence in depth for D23: the apply never trusts that the connector drained the daemon (round-1 cd-C2b). The connector's own drain session still holds, so the apply can't open a second drain (`daemon.rs:1027-1036`); a read-only count is enough. |
+| 21 | One owner for the drain session: `Updater.drain: Mutex<Option<(attempt id, Drain)>>`, written only by the driver task. `request` (when it supersedes or cancels), `fail`, `manual` and `abandon` abort the driver and then `take()` the slot explicitly. | Round-1 cd-I9: the plan had the session both in the driver and in `Updater`, so a supersede could leave the daemon drained for hours. |
+| 22 | `apply` maps **every** error to one of the attempt's endings: before the swap, `live_from(from)` and `fail(id, why)` (the old daemon never restarted, the connector's watch drops its drain); after the swap, the rollback of decision 19 when `release_info(to)` allows it, else `repair`; an unreadable `release_info(to)` is `repair`. | Round-1 cd-I1: any `?` inside `apply` would leave the attempt in `applying`, refusing every job forever. |
+| 23 | A connector with an `Updater` recovers before it waits for its daemon: an attempt in `applying`/`rolling_back` with the unit inactive gets its apply relaunched at once (the daemon may be the broken one the apply has to roll back). It binds its listeners and relay early behind an **admission barrier**: until the daemon answers and a `draining` attempt's drain is re-sent (retried every `poll`, never given up), every hello is refused `updating` (`{}` or the attempt's `to`), never welcomed. | Round-1 cx-I5 (a connector waiting for a daemon that can't start never rolls back; one in `repair` must still answer laptops), cx-I6 and cd-I8 (a failed re-drain must not open admission). |
+| 24 | An owner's `--to <current>` while an attempt is open (`fetching`/`building`/`draining`) **cancels** it: the attempt is abandoned and none is started ("the update to X was cancelled"). For a controller it is a refusal. | Round-1 cd-I12: superseding with an attempt to `current` would commit `previous = current` and delete the real previous release. |
+| 25 | A download reuses a verified `releases/<to>` (its `release.json` parses as `to`) instead of fetching again; the policy checks then read that `ReleaseInfo`. Otherwise `fetch_manifest` into `partial(to, id)`, the policy checks (`auto`, `min_updater`, `UnknownKey`), **then** `fetch_release` (R2a decision 16), then the rename. Every path that ends an attempt removes its `.partial-<id>` (the blocking job does it when cancelled) and runs `retain`. | Round-1 cd-I4, cx-I7, ab-I8, cd-M12: leftovers must not block a resume or a retry, and a manual-only release must not cost a 1 GiB download. |
 
 ## Left to later plans
 
@@ -94,23 +101,30 @@
 
   ```rust
   // daemon.rs
-  /// The attempt `state.json` shows in `applying` (its `to`), `Ok(None)` for none or no file,
-  /// `Err` for a file that exists but can't be read (decision 2).
-  pub(crate) fn applying(state_json: &Path) -> Result<Option<String>>;
+  /// Decision 1's gate for a daemon of `root` at `release`: `None` admits; `Some(text)` is the
+  /// refusal (`updating: …` or `repair: …`, decision 2). No file admits.
+  pub(crate) fn gate(state_json: &Path, root: &Path, release: Option<&str>, live: usize) -> Option<String>;
   #[cfg(test)]
   pub async fn spawn_gated(root: &Path, state_json: PathBuf) -> Result<Handle>;
+  /// `spawn_gated` whose hello and gate use `release` instead of `link::release()` (tests never depend on `DAT_RELEASE`).
+  #[cfg(test)]
+  pub async fn spawn_gated_with_release(root: &Path, state_json: PathBuf, release: &str) -> Result<Handle>;
+  // admin: `{"admin":{"running":{}}}` → `{"ok":{"running":N}}` (decision 20), on any admin session.
+  // proto.rs
+  pub const REPAIR: &str = "repair:";
   // connector/mod.rs
   pub(crate) enum DaemonSeen { Absent, Speaks(u32, Option<String>), Unclear } // + the release
   ```
 
 - The hello reply is `{"version": 3, "worker": "<name>", "release": "<DAT_RELEASE>" | null}`; `proto::check_hello_reply` (`proto.rs:255-269`) ignores the new field.
+- Also changed: R2b's `update/state.rs` (`Step::RollingBack`, decision 19), `update/drain.rs` (`which_daemon` matches `Speaks(n, _)`), and the laptop: `worker/remote.rs` `start_refused` (:490-496) maps `error: repair: …` to `WorkerRefused { kind: "update_failed", op: Some(id), … }`, `worker/mod.rs` `WorkerRefused` (:218-229) gains `op`, `refused_op` (:279-281) returns it.
 
 - [ ] **Step 1: Write the failing tests** in `daemon.rs` tests:
 
   ```rust
   fn applying_state(dir: &Path, to: &str) -> PathBuf {
       let p = dir.join("state.json");
-      std::fs::write(&p, format!(r#"{{"current":"0.1.0","attempt":{{"id":"a1","to":"{to}","from":"0.1.0","step":"applying","mode":"needed","by":"owner","started_at":1}}}}"#)).unwrap();
+      std::fs::write(&p, format!(r#"{{"current":"0.1.0","attempt":{{"id":"1-0a0b0c0d","to":"{to}","from":"0.1.0","step":"applying","mode":"needed","by":"owner","started_at":1}}}}"#)).unwrap();
       p
   }
 
@@ -136,14 +150,55 @@
   async fn other_attempt_steps_do_not_gate_and_a_broken_file_closes_the_gate() {
       let (tmp, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
       let state = home.path().join("state.json");
-      std::fs::write(&state, r#"{"attempt":{"id":"a1","to":"0.2.0","from":"0.1.0","step":"draining","mode":"optional","by":"owner","started_at":1}}"#).unwrap();
+      std::fs::write(&state, r#"{"attempt":{"id":"1-0a0b0c0d","to":"0.2.0","from":"0.1.0","step":"draining","mode":"optional","by":"owner","started_at":1}}"#).unwrap();
       let _d = spawn_gated(tmp.path(), state.clone()).await.unwrap();
       let mut ssh = Client::hello(&socket_path(tmp.path())).await;
       ssh.send(&start("d1", "git", json!({"wt": "/x", "op": "head"}))).await;
       assert!(matches!(ssh.recv().await, Some(Msg::Started { status, .. }) if !status.contains("updating:")), "draining is the in-memory drain's job");
       std::fs::write(&state, "{broken").unwrap();
       ssh.send(&start("d2", "git", json!({"wt": "/x", "op": "head"}))).await;
-      assert!(matches!(ssh.recv().await, Some(Msg::Started { status, .. }) if status.contains("updating:") && status.contains("state.json")));
+      assert!(matches!(ssh.recv().await, Some(Msg::Started { status, .. }) if status.starts_with("error: repair:") && status.contains("state.json")));
+  }
+
+  #[tokio::test]
+  async fn a_rollback_keeps_the_failed_release_out_and_lets_the_old_one_in() {
+      // Decision 1 (b): rolling_back gates only the daemon of `to`.
+      let (tmp, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+      let state = home.path().join("state.json");
+      std::fs::write(&state, r#"{"current":"0.1.0","attempt":{"id":"1-0a0b0c0d","to":"0.2.0","from":"0.1.0","step":"rolling_back","mode":"needed","by":"owner","started_at":1}}"#).unwrap();
+      let d = spawn_gated_with_release(tmp.path(), state.clone(), "0.2.0").await.unwrap();
+      let mut ssh = Client::hello(&socket_path(tmp.path())).await;
+      ssh.send(&start("r1", "git", json!({"wt": "/x", "op": "head"}))).await;
+      assert!(matches!(ssh.recv().await, Some(Msg::Started { status, .. }) if status.contains("updating:")));
+      d.kill();
+      let _old = spawn_gated_with_release(tmp.path(), state, "0.1.0").await.unwrap();
+      let mut ssh = Client::hello(&socket_path(tmp.path())).await;
+      ssh.send(&start("r2", "git", json!({"wt": "/x", "op": "head"}))).await;
+      assert!(matches!(ssh.recv().await, Some(Msg::Started { status, .. }) if !status.contains("updating:")));
+  }
+
+  #[tokio::test]
+  async fn a_repaired_release_runs_no_job_and_says_so() {
+      let (tmp, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+      let state = home.path().join("state.json");
+      std::fs::write(&state, r#"{"current":"0.2.0","repair":{"version":"0.2.0","why":"no health marker"}}"#).unwrap();
+      let _d = spawn_gated_with_release(tmp.path(), state, "0.2.0").await.unwrap();
+      let mut ssh = Client::hello(&socket_path(tmp.path())).await;
+      ssh.send(&start("p1", "git", json!({"wt": "/x", "op": "head"}))).await;
+      assert!(matches!(ssh.recv().await, Some(Msg::Started { status, .. }) if status.starts_with("error: repair:")));
+  }
+
+  #[tokio::test]
+  async fn another_roots_state_gates_nothing_and_running_is_counted() {
+      let (tmp, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+      let state = home.path().join("state.json");
+      std::fs::write(&state, r#"{"root":"/some/other/root","attempt":{"id":"1-0a0b0c0d","to":"0.2.0","from":"0.1.0","step":"applying","mode":"needed","by":"owner","started_at":1}}"#).unwrap();
+      let _d = spawn_gated(tmp.path(), state).await.unwrap();
+      let mut ssh = Client::hello(&socket_path(tmp.path())).await;
+      ssh.send(&start("o1", "agent_job", serde_json::to_value(fake_job(&["x"; 20], 100)).unwrap())).await;
+      assert!(matches!(ssh.recv().await, Some(Msg::Started { status, .. }) if status == "running"));
+      let mut admin = Client::admin(&connector_socket_path(tmp.path()), json!({"running": {}})).await;
+      assert_eq!(admin.recv().await, Some(Msg::Ok(json!({"running": 1}))));
   }
 
   #[tokio::test]
@@ -168,10 +223,12 @@ Run: `CARGO_HOME=/tmp/ch cargo test -p dat --bin dat worker::daemon`
 Expected: compile errors naming `spawn_gated`.
 
 - [ ] **Step 3: Implement.**
-  - `applying(p)`: `NotFound` → `Ok(None)`; read and parse as `update::state::State`; `attempt.filter(|a| a.step == Step::Applying).map(|a| a.to)`.
-  - In `start`, after `if let Some((_, to)) = &gate.held { … }` (:1156-1158): `if let Some(p) = &self.update_state { match applying(p) { Ok(Some(to)) => return Started{ error: updating_text(&to, live.len()) }, Ok(None) => {}, Err(e) => return Started{ error: format!("{} (update/state.json can't be read: {e:#})", proto::UPDATING) } } }`. The `gate` guard is still held, as for the drain check.
+  - `gate(p, root, release, live)`: `NotFound` → `None`; `update::state::read`-style parse **with R2b decision 22's checks** (a failure → `Some(format!("{} update/state.json on {} can't be read: {e:#}; its owner fixes it there", proto::REPAIR, hostname()))`); `state.root` set and not equal to the canonical `root` → `None`; then decision 1's cases (a)-(c): (a)/(b) → `Some(proto::updating_text(&to, live))`, (c) → `Some(format!("{} {v} needs a manual repair on {}: its owner runs \`dat worker setup --local\` from a release tarball there", proto::REPAIR, hostname()))`.
+  - In `start`, after `if let Some((_, to)) = &gate.held { … }` (:1156-1158): `if let Some(p) = &self.update_state { if let Some(text) = gate(p, &self.root, self.release().as_deref(), self.live.lock().unwrap().len()) { return Msg::Started { id, status: format!("error: {text}"), seq: 0 }; } }`. The drain guard is still held, as for the drain check. `self.release()` is `link::release()`, or the test override.
+  - `handle_admin` (:951-968): `req.get("running")` → `Msg::Ok(json!({"running": self.live.lock().unwrap().len()}))`.
+  - Laptop: `start_refused` adds `if e.starts_with(proto::REPAIR) { return Some(WorkerRefused { worker, kind: "update_failed".into(), text: <e after the prefix>, op: Some(id.into()) }.into()) }`; `refused_op` returns `WorkerRefused.op` too, so `forgets` lets Flow drop the never-created op; `WorkerRefused` from a hello keeps `op: None`. A `worker::mod` test pins both.
   - `hello`: `json!({"version": proto::VERSION, "worker": self.name, "release": crate::worker::link::release()})`.
-  - `probe_daemon`: keep `v["release"].as_str().map(String::from)` beside the version; `incompatible` and every match on `Speaks(v)` take `Speaks(v, _)`.
+  - `probe_daemon`: keep `v["release"].as_str().map(String::from)` beside the version; `incompatible` and every match on `Speaks(v)` take `Speaks(v, _)` (`connector/mod.rs`, `connector/cli.rs`, R2b's `update/drain.rs`).
 - [ ] **Step 4: Run the tests**
 
 Run: `CARGO_HOME=/tmp/ch cargo test -p dat`
@@ -207,17 +264,21 @@ Commit `feat(worker): the daemon refuses starts while an update applies, and nam
       Started { attempt: Attempt, superseded: Option<Attempt> },
       /// Same target: the attempt's mode became needed.
       Upgraded(Attempt),
-      /// Same target, nothing changed.
+      /// Same target, nothing changed (an owner request still takes the attempt over: `by = Owner`).
       Same(Attempt),
+      /// An owner's `--to <current>` cancelled the open attempt (decision 24); none started.
+      Cancelled(Attempt),
   }
   /// Spec §9.4 "Superseding" and §9.2 "Never automatically", under state.lock. `Err` is the
   /// refusal text for the requester. `id` makes the new attempt's id (decision 5).
-  pub fn begin(s: &mut State, l: &Layout, req: &Request, now: i64, id: impl FnOnce() -> String) -> Result<Begun, String>;
+  pub fn begin(s: &mut State, l: &Layout, settings: &UpdateSettings, req: &Request, now: i64, id: impl FnOnce() -> String) -> Result<Begun, String>;
   /// Ends the attempt `id` with `failed[to] = why` (spec §9.4 "Failed"); returns it.
   pub fn fail(s: &mut State, id: &str, why: &str) -> Option<Attempt>;
   /// Ends the attempt `id` with `manual[to] = why` (decision 16); returns it.
   pub fn manual(s: &mut State, id: &str, why: &str) -> Option<Attempt>;
-  /// Ends the attempt `id` without a mark (superseded, or `update.auto` turned off).
+  /// Ends the attempt `id` without a mark (superseded, or `update.auto` turned off). Refuses
+  /// (`None`, nothing changed) an attempt in `applying` or `rolling_back`: nothing ends those
+  /// but the apply unit (round-1 cx-I2). `fail` and `manual` refuse them the same way.
   pub fn abandon(s: &mut State, id: &str) -> Option<Attempt>;
   /// Moves attempt `id` to `step`; an error when it isn't the open attempt any more.
   pub fn advance(s: &mut State, id: &str, step: Step) -> anyhow::Result<()>;
@@ -227,11 +288,11 @@ Commit `feat(worker): the daemon refuses starts while an update applies, and nam
 
 - The rules `begin` applies, in order:
   1. `s.repair` set → `Err("<v> needs a manual repair: run \`dat worker setup --local\` from a release tarball")`.
-  2. An attempt in `applying` → `Err("an update to <to> is being applied; try again in a minute")` (nothing supersedes it).
-  3. `req.to == s.current` and no attempt → `Err("already on <v>")`.
-  4. An open attempt with the same `to`: `req.mode == Needed && a.mode == Optional` → `Upgraded`; else `Same`.
+  2. An attempt in `applying` or `rolling_back` → `Err("an update to <to> is being applied; try again in a minute")` (nothing supersedes it).
+  3. `req.to == s.current`: no attempt → `Err("already on <v>")`; an open attempt and `req.by == Owner` → abandon it, `Cancelled` (decision 24); a controller → `Err("already on <v>")`.
+  4. An open attempt with the same `to`: an owner request sets `by = Owner` (round-1 cd-M3: `update.auto: false` then can't abandon the owner's `--now`); `req.mode == Needed && a.mode == Optional` → `Upgraded`; else `Same`.
   5. An open attempt with another `to`: a controller's request supersedes only a controller-started attempt; an owner's request supersedes any (spec §9.4's table). Otherwise `Err("an update to <to> that its owner started is in progress")`.
-  6. `req.by == Controller`: `failed[to]` → `Err("<to> failed here: <why>")`; `manual[to]` → `Err(<why>)`; `to < current` and `to != previous` → `Err("a downgrade other than to the previous release is the owner's")` (R2d asks only for `previous` going back).
+  6. `req.by == Controller`: `!settings.auto` → `Err("automatic updates are off")`; `failed[to]` → `Err("<to> failed here: <why>")`; `manual[to]` → `Err(<why>)`; `to < current` and `to != previous` → `Err("a downgrade other than to the previous release is the owner's")`; `to == previous < current` and the current release's `release.json` doesn't say `rollback_to_previous: true` → `Err("<current> can't be rolled back automatically")` (round-1 cd-M1: §9.2's conditions are re-checked under the lock, not only in R2d's snapshot).
   7. `req.by == Owner`: clears `failed[to]` and `manual[to]` (§9.2 "`--to <v>` also clears a `failed` mark"); `to < current` without `allow_downgrade` → `Err("<to> is older than <current>: add --allow-downgrade")`.
   8. The new attempt: `step = Building` when `to == previous` and `l.release(to)` holds a `release.json` (a return to the retained release skips the download, `back = true`), else `Fetching`; `from = current`; `started_at = now`.
 
@@ -242,26 +303,32 @@ Commit `feat(worker): the daemon refuses starts while an update applies, and nam
   fn an_owners_attempt_is_superseded_only_by_the_owner() {
       let (l, mut s) = fixture("0.1.0", Some("0.0.9"));
       let owner = Request { to: v("0.2.0"), by: By::Owner, mode: Mode::Optional, allow_downgrade: false };
-      let Ok(Begun::Started { attempt: a, superseded: None }) = begin(&mut s, &l, &owner, 10, || "a1".into()) else { panic!() };
+      let Ok(Begun::Started { attempt: a, superseded: None }) = begin(&mut s, &l, &auto_on(), &owner, 10, || "1-0000000a".into()) else { panic!() };
       assert_eq!((a.step, a.by, a.from.as_str()), (Step::Fetching, By::Owner, "0.1.0"));
       let laptop = Request { to: v("0.3.0"), by: By::Controller, mode: Mode::Needed, allow_downgrade: false };
-      assert!(begin(&mut s, &l, &laptop, 11, || "a2".into()).unwrap_err().contains("its owner started"));
+      assert!(begin(&mut s, &l, &auto_on(), &laptop, 11, || "2-0000000b".into()).unwrap_err().contains("its owner started"));
       let again = Request { to: v("0.3.0"), ..owner.clone() };
-      let Ok(Begun::Started { superseded: Some(old), .. }) = begin(&mut s, &l, &again, 12, || "a3".into()) else { panic!() };
-      assert_eq!(old.id, "a1");
+      let Ok(Begun::Started { superseded: Some(old), .. }) = begin(&mut s, &l, &auto_on(), &again, 12, || "3-0000000c".into()) else { panic!() };
+      assert_eq!(old.id, "1-0000000a");
   }
 
   #[test]
   fn a_controllers_attempt_is_superseded_by_a_hello_or_the_owner_and_upgraded_by_need() {
       let (l, mut s) = fixture("0.1.0", None);
       let opt = Request { to: v("0.2.0"), by: By::Controller, mode: Mode::Optional, allow_downgrade: false };
-      begin(&mut s, &l, &opt, 1, || "a1".into()).unwrap();
-      assert!(matches!(begin(&mut s, &l, &Request { mode: Mode::Needed, ..opt.clone() }, 2, || "x".into()), Ok(Begun::Upgraded(a)) if a.mode == Mode::Needed));
-      assert!(matches!(begin(&mut s, &l, &Request { to: v("0.2.1"), ..opt.clone() }, 3, || "a2".into()), Ok(Begun::Started { superseded: Some(_), .. })));
+      begin(&mut s, &l, &auto_on(), &opt, 1, || "1-0000000a".into()).unwrap();
+      assert!(matches!(begin(&mut s, &l, &auto_on(), &Request { mode: Mode::Needed, ..opt.clone() }, 2, || "4-0000000d".into()), Ok(Begun::Upgraded(a)) if a.mode == Mode::Needed));
+      assert!(matches!(begin(&mut s, &l, &auto_on(), &Request { to: v("0.2.1"), ..opt.clone() }, 3, || "2-0000000b".into()), Ok(Begun::Started { superseded: Some(_), .. })));
   }
 
   #[test]
-  fn nothing_supersedes_applying_and_repair_refuses_everything() { /* rules 1-2 */ }
+  fn nothing_supersedes_applying_and_repair_refuses_everything() { /* rules 1-2; abandon/fail/manual return None for applying and rolling_back */ }
+
+  #[test]
+  fn the_owner_asking_for_current_cancels_the_open_attempt() { /* rule 3: Cancelled, no attempt left, previous unchanged */ }
+
+  #[test]
+  fn a_controller_return_needs_rollback_allowed_and_auto_on_under_the_lock() { /* rule 6 */ }
 
   #[test]
   fn a_failed_version_is_not_retried_automatically_but_the_owner_clears_it() { /* rules 6-7 */ }
@@ -271,19 +338,19 @@ Commit `feat(worker): the daemon refuses starts while an update applies, and nam
 
   #[test]
   fn the_six_hour_bound_counts_from_started_at() {
-      let a = Attempt { started_at: 1_000, ..attempt("a1") };
+      let a = Attempt { started_at: 1_000, ..attempt("1-0000000a") };
       assert!(!out_of_time(&a, 1_000 + 6 * 3600 - 1, Duration::from_secs(6 * 3600)));
       assert!(out_of_time(&a, 1_000 + 6 * 3600, Duration::from_secs(6 * 3600)));
   }
   ```
 
-  In `settings.rs`: no file → `{auto: true, source: DEFAULT_SOURCE, problem: None}`; `update: {auto: false}` → off; a `source` of `ftp://x` or `http://example.com` → `auto: false` with a `problem`; `http://127.0.0.1:8000/r` accepted; a profile that doesn't parse → `auto: false` with a `problem`.
+  In `settings.rs`: no file → `{auto: true, source: DEFAULT_SOURCE, problem: None}`; `update: {auto: false}` → off; a `source` of `ftp://x`, `http://example.com`, `http://127.0.0.1.evil.com/` or `http://127.0.0.1@evil.com/` → `auto: false` with a `problem`; `http://127.0.0.1:8000/r` and `http://[::1]:8000/r` accepted; a profile that doesn't parse → `auto: false` with a `problem`.
 - [ ] **Step 2: Run the tests and check they fail to compile**
 
 Run: `CARGO_HOME=/tmp/ch cargo test -p dat --bin dat update::`
 Expected: compile errors naming `begin`, `UpdateSettings`.
 
-- [ ] **Step 3: Implement** the rules above as plain functions over `State` (no I/O except `Layout::release_info`). `settings::read` parses `serde_yaml::Value` like `connector::files::listen` does (`connector/files.rs:149-161`), trims a trailing `/` from `source`.
+- [ ] **Step 3: Implement** the rules above as plain functions over `State` (no I/O except `Layout::release_info`). `settings::read` parses `serde_yaml::Value` like `connector::files::listen` does (`connector/files.rs:149-161`), trims a trailing `/` from `source`, and checks the host with `reqwest::Url::parse` (decision 18). Test fixtures use attempt ids of decision 5's form (`"1-0a0b0c0d"`), since `state::read` refuses others (R2b decision 22).
 - [ ] **Step 4: Run the tests**
 
 Run: `CARGO_HOME=/tmp/ch cargo test -p dat --bin dat update::`
@@ -319,13 +386,17 @@ Commit `feat(update): attempt rules and the update settings`.
       pub tuning: UpdateTuning,
       /// Unix seconds (tests: a settable clock).
       pub now: Arc<dyn Fn() -> i64 + Send + Sync>,
-      // private: the driver's (attempt id, AbortHandle), the drain, the apply relaunch count
+      // private: the driver's (attempt id, AbortHandle, cancel flag, upgrade sender), the drain slot
+      // (decision 21), the apply relaunch count
   }
-  pub enum Outcome { Started(Attempt), Upgraded(Attempt), Same(Attempt) }
+  pub enum Outcome { Started(Attempt), Upgraded(Attempt), Same(Attempt), Cancelled(Attempt) }
   impl Updater {
-      /// Under state.lock: `attempt::begin`, drop a superseded attempt's driver and staging
-      /// tags, write state.json, and (re)start the driver. `Err` is the refusal text.
+      /// Under state.lock (on a blocking thread): `attempt::begin`; for a superseded or cancelled
+      /// attempt: cancel flag, abort its driver, clear the drain slot, drop its staging tags,
+      /// `retain`; write state.json; (re)start the driver, or send it the upgrade (decision 10).
+      /// `Err` is the refusal text. `try_request` is the same with `state::try_lock` (R2d's hello).
       pub async fn request(self: &Arc<Self>, req: Request) -> Result<Outcome, String>;
+      pub async fn try_request(self: &Arc<Self>, req: Request) -> Result<Option<Outcome>, String>;
       /// The attempt's steps from its current one; ends at the apply unit's launch, or in fail/manual/abandon.
       async fn drive(self: Arc<Self>, id: String);
   }
@@ -336,11 +407,13 @@ Commit `feat(update): attempt rules and the update settings`.
   impl UpdateTuning { pub fn fast() -> UpdateTuning; } // ms retries, 6 h give_up (moved by the clock), 2 s health, 20 ms poll
   ```
 
-- Step 1 (`Fetching`): skipped for `back`. `download_release(fetch, settings.source, to, keys, layout.partial(to))`:
+- Step 1 (`Fetching`): skipped for `back`. Decision 25: a verified `releases/<to>` is reused (policy from its `release.json`); else `fetch_manifest(fetch, settings.source, to, keys, layout.partial(to, id))`, the policy checks, then `fetch_release(…, cancel)`, then `rename(partial(to, id), release(to))`:
   - `Transient` → `last_error` written, sleep the backoff (decision 7), retry; `out_of_time` → `fail(id, "couldn't download <to> for 6 h: <last error>")`.
-  - `Rejected` → `fail(id, why)` at once.
-  - Ok(manifest): a controller attempt with `!manifest.auto` → `manual(id, "<to> must be installed by its owner (auto: false)")`; `installable_by(own release)` fails → `manual(id, why)` for a controller, and for the owner `fail(id, "install <to> by hand: \`dat worker setup --local\` from its tarball (<why>)")`. Else rename `partial(to)` → `release(to)` and `advance(Building)`.
-- Step 2 (`Building`): `contexts(&Install::Layout{to})`; which: `back` → `mismatched(:dat-<to>)` (none → straight to `Draining`); a resumed attempt → `mismatched(:staging-<id>)` among `attempt.staged`, plus never-staged images; else all. `stage(…, suffix = id, record = push into attempt.staged and write state.json)`. A failure: classify (decision 6); deterministic → `fail(id, "image <image> failed to build: <last line>")`; transient → backoff until `out_of_time` → `fail(id, "couldn't build images for 6 h: …")`. A `fail`/`abandon` drops the attempt's recorded staging tags.
+  - `Rejected` with `Refused::UnknownKey` → `manual(id, "<to> is signed with a key this release doesn't know: install it by hand (\`dat worker setup --local\` from its tarball)")` (R2a decision 15); any other `Rejected` → `fail(id, why)` at once.
+  - The policy: a controller attempt with `!auto` → `manual(id, "<to> must be installed by its owner (auto: false)")`; `installable_by(own release)` fails → `manual(id, "install <to> by hand: \`dat worker setup --local\` from its tarball (<why>)")` for the controller **and** the owner (round-1 cd-M4: the laptop's `manual_update` text names `setup --local`; a `failed` mark would tell it to retry `update --to`, which fails the same way). These checks run **before** the tarball is fetched.
+- Step 2 (`Building`): `contexts(&Install::Layout{to})`; which: `back` → `mismatched(:dat-<to>)` (none → straight to `Draining`); a resumed attempt → `mismatched(:staging-<id>)` among `attempt.staged`, plus never-staged images; else all. `stage(…, suffix = id, record = push into attempt.staged and write state.json, emit = also into a 50-line ring per build)`. A failure: classify on the ring (decision 6); deterministic → `fail(id, "image <image> failed to build: <last line>")`; transient → backoff until `out_of_time` → `fail(id, "couldn't build images for 6 h: …")`. A `fail`/`manual`/`abandon` drops the attempt's recorded staging tags, its `.partial-<id>`, and runs `retain(current, previous)` (which removes a downloaded `releases/<to>` that is neither).
+- A resumed attempt whose `started_at + give_up` has already passed is failed at once ("… for 6 h"), with no fetch or build (round-1 cd-M13).
+- `R2b`'s `FakeDocker::fail_next` changes so its tail goes through `emit` and the returned error is the fixed text `images::setup_build` returns, so the tests exercise the real classification path (round-1 cd-I3).
 - `update.auto` (settings) is read before each step: off and `by == Controller` → `abandon(id)` and stop (spec §9.4 superseding table, "`update.auto` turned off").
 
 - [ ] **Step 1: Write the failing tests** in `engine.rs` (an `Updater` over temp dirs, `FakeFetch` publishing `release_tarball("0.2.0", …)` signed by a `TestKey`, `FakeDocker`, `FakeSystemd`, `Clock`, `UpdateTuning::fast()`; current release `0.1.0` installed in the layout with its `:dat-0.1.0` and live tags in `FakeDocker`). The driver is observed through `state.json` and the fakes. Stop the driver at `Draining` in this task (`#[cfg(test)]` hook `stop_before: Option<Step>` on `Updater`, removed in Task 4's tests):
@@ -357,6 +430,12 @@ Commit `feat(update): attempt rules and the update settings`.
   | `a_resumed_building_attempt_reuses_matching_staged_images` | `attempt.staged` has 3 tags, one relabelled wrong: only that one (and the 2 never staged) are built |
   | `superseding_drops_only_the_old_attempts_staging_tags` | an owner request for `0.2.1` while `0.2.0` builds: `0.2.0`'s staging tags gone, a fresh `:staging-<other id>` set, no `failed` mark |
   | `auto_off_abandons_a_controller_attempt_at_its_next_step` | write `update: {auto: false}` while fetching: attempt gone, no mark |
+  | `a_resumed_fetch_replaces_its_half_written_partial` | `releases/0.2.0.partial-<id>` with junk, attempt `fetching`: reaches `draining` |
+  | `a_second_attempt_reuses_a_verified_release` | `releases/0.2.0` already verified (an earlier attempt failed at build): no fetch at all, reaches `draining`; after `fail`, `releases/0.2.0` is gone (retention) |
+  | `a_manual_only_release_is_never_downloaded` | `not_auto` for 0.2.0, controller: `manual` set and the tarball URL was never asked |
+  | `an_unknown_key_is_manual_not_failed` | signed by a `TestKey` the updater doesn't trust: `manual["0.2.0"]`, `failed` empty |
+  | `two_identical_network_failures_stay_transient` | the same "Temporary failure resolving" tail twice, then success: no `failed` |
+  | `a_resumed_attempt_past_its_six_hours_fails_without_work` | `started_at` 7 h ago, step `building`: failed, no build call |
 
 - [ ] **Step 2: Run the tests and check they fail to compile**
 
@@ -392,13 +471,13 @@ Commit `feat(update): download and stage a release, with retries and classificat
   ```
 
 - Step 3 (`Draining`):
-  - `Drain::open(root, to, if_idle = mode == Optional)` (R2b Task 5's client). No daemon → wait `poll` and retry (the daemon is restarting).
+  - `Drain::open_retrying(root, to, if_idle = mode == Optional)` (R2b Task 5's client), stored in the drain slot (decision 21). No daemon → wait `poll` and retry (the daemon is restarting).
   - Track `drained` and the last `Running(n)`; write `waiting_for = n` into the attempt on each change.
   - Done when `drained && n == 0`. Optional mode: `Drained` arrives only at an idle moment, after `Running(0)`; needed mode: `Drained` at once, then wait for `Running(0)`.
-  - The session closing (`next() == None`) means the daemon restarted: reopen and re-send (drain mode as recorded).
-  - An upgrade to needed while waiting (from `request`): drop the session, open a needed one (decision 10).
-  - Then, under `state.lock`: `advance(Applying)`; release the lock; `systemd.run_transient(UPDATE_UNIT, env, argv)` with decision 11's argv (`DAT_WORKER_HOME` passed only when set in this process's environment). A failure → `fail(id, "couldn't start the apply unit: …")`, the drain dropped.
-  - Keep the drain session alive in `Updater` (the daemon's restart ends it). Watch the unit (decision 12): every 5 s (`poll` in tests), `!is_active(UPDATE_UNIT)` while `state.json` still shows this attempt in `applying` → launch again; after 3 launches, log "the apply unit keeps ending without finishing; see `journalctl --user -u dat-worker-update`" and stop watching.
+  - The session closing (`next() == None`) means the daemon restarted: reopen and re-send (drain mode as recorded), with `open_retrying`.
+  - An upgrade to needed (a message from `request`): decision 10 — reopen as needed only while the optional drain still waits for its grant; after the grant, record the mode and keep the session.
+  - Then, under `state.lock`: `advance(Applying)` (the on-disk gate closes); release the lock; `systemd.run_transient(UPDATE_UNIT, env, argv)` with decision 11's argv. A failure → `fail(id, "couldn't start the apply unit: …")`, the drain slot cleared.
+  - The drain slot keeps its session (the daemon's restart ends it). Watch the unit (decision 12): every 5 s (`poll` in tests), `!is_active(UPDATE_UNIT)` while the attempt is still `applying`/`rolling_back` → launch again; after 3 launches, end the attempt (decision 12) and clear the drain slot. An attempt that `apply` ended before swapping (decision 22) also clears the slot when the watch sees it gone.
 
 - [ ] **Step 1: Write the failing tests** (in-process daemon on the state root via `daemon::spawn_gated(root, layout.state_json())`, so the gate of Task 1 is live):
 
@@ -409,7 +488,10 @@ Commit `feat(update): download and stage a release, with retries and classificat
   | `now_upgrades_a_waiting_optional_drain_to_needed` | as above, then `request(Needed)` same target: the next start is refused `updating:` |
   | `a_daemon_restart_during_the_drain_re_sends_it` | needed drain with a running op; kill and respawn the daemon (`Handle::kill`, `spawn_gated`; the op fails `WorkerRestarted` by today's rule, which is the "daemon restarts (crash)" row of §8, not an update path); the re-sent drain is set again (a new start refused) |
   | `a_failed_systemd_run_fails_the_attempt_and_lifts_the_drain` | `fail_run`: `failed["0.2.0"]` starts "couldn't start the apply unit"; a new start is admitted |
-  | `an_apply_unit_that_dies_is_launched_again_at_most_three_times` | `FakeSystemd` reports the unit inactive after each run: 1 + 3 launches in `calls`, then none |
+  | `an_apply_unit_that_dies_is_launched_again_then_the_attempt_ends` | `FakeSystemd` reports the unit inactive after each run: 1 + 3 launches in `calls`, then the attempt is failed ("kept ending"), the drain lifted: a new start is admitted |
+  | `an_upgrade_after_the_grant_never_lifts_the_drain` | optional drain granted; a `Notify` hook between "done" and `advance(Applying)`; `request(Needed)` there: no start is admitted from then on, and when `FakeSystemd` records `run dat-worker-update` the daemon's `running` is 0 (round-1 cd-C2) |
+  | `superseding_during_the_drain_lifts_it` | owner supersedes a draining controller attempt: a new start is admitted at once (round-1 cd-I9) |
+  | `two_quick_reopens_do_not_fail` | upgrade while still waiting for the grant, twice in a row: the attempt stays `draining`, no error |
 
 - [ ] **Step 2: Run the tests and check they fail**
 
@@ -443,29 +525,34 @@ Commit `feat(update): drain in the attempt's mode, then launch the apply unit`.
       pub tuning: UpdateTuning,
   }
   #[derive(Debug, PartialEq)]
-  pub enum Applied { Committed, RolledBack(String), Repair(String), NotOpen }
+  pub enum Applied { Committed, Failed(String), RolledBack(String), Repair(String), NotOpen }
   /// Idempotent: a re-run after a crash at any point finishes the same attempt (spec §9.4 "Crash recovery").
   pub async fn apply(env: &ApplyEnv<'_>, id: &str) -> anyhow::Result<Applied>;
   ```
 
-- The steps:
-  1. Read `state.json`; no open attempt `id` in `applying` → `NotOpen` (a finished re-run).
-  2. **Retag:** `stage::promote(&a.staged, Some(to))` (staged images → `:dat-<to>` → live), then `stage::live_from(to)` (covers a `back` attempt with nothing staged, and a re-run). **Swap:** `layout.swap_current(to)`.
-  3. `systemctl restart dat-worker.service`, then `systemctl restart dat-worker-connector.service`.
-  4. Wait up to `tuning.health` for `layout.healthy(id)`, polling every `tuning.poll`.
-  5. **Commit** (marker present), under `state.lock`: `previous = from`, `current = to`, attempt ended, `failed.remove(to)`; drop `a.staged`; retention: remove every release other than `to` and `from`, with its `:dat-<v>` tags (R2b's retention helper); remove the marker. The drain needs no lift: the daemon restarted.
-  6. **Rollback** (no marker, and `layout.release_info(to).rollback_to_previous`): `live_from(from)`, `swap_current(from)`; under `state.lock`: `failed[to] = why` (decision 14), attempt ended, `current = from`; drop `a.staged`, `releases/<to>` and `:dat-<to>` tags (decision 13); **then** restart both units, so the rolled-back connector starts with no attempt.
-  7. **Repair** (no marker, rollback not allowed): under `state.lock`: `failed[to] = why`, `repair = {to, why}`, attempt ended; `systemctl stop dat-worker.service`. The worker stays on `to`.
+- The steps (each logs `apply <id>: <step>` to stderr, the unit's journal, so the harness can kill it at a known point, round-1 cd-M10):
+  1. Read `state.json`; no open attempt `id` in `applying` or `rolling_back` → `NotOpen` (a finished re-run). `rolling_back` → continue at step 7.
+  2. **Wait idle** (decision 20): poll `{"admin":{"running":{}}}` until 0. Never kills, never times out.
+  3. **Retag:** `stage::promote(&a.staged, Some(to))` (staged images → `:dat-<to>` → live), then `stage::live_from(to)` (covers a `back` attempt with nothing staged, and a re-run). An error here → `live_from(from)`, `fail(id, why)`, `Failed` (decision 22). **Swap:** `layout.swap_current(to)`.
+  4. Remove `layout.healthy(id)` if present (a marker left by a killed earlier run of this same apply never counts, round-1 cd-I2c), then `systemctl restart dat-worker.service`, then `systemctl restart dat-worker-connector.service`. A restart error counts as an unhealthy release (step 6).
+  5. Wait up to `tuning.health` for `layout.healthy(id)`, polling every `tuning.poll`.
+  6. **Commit** (marker present), under `state.lock`: `previous = from`, `current = to`, attempt ended, `failed.remove(to)`; write; `layout.follow_state`; drop `a.staged`; `install::retain(layout, docker, [to, from])` (R2b); remove the marker. The drain needs no lift: the daemon restarted.
+  7. **Rollback** (no marker, and `layout.release_info(to)` says `rollback_to_previous`; decision 19): under `state.lock`, `advance(RollingBack)` and write `failed[to] = why` (decision 14) — the gate still refuses the `to` daemon; `live_from(from)` (an error → step 8), `swap_current(from)`; restart both units; wait up to `tuning.health` for the daemon to answer `hello` with `from` (`probe_daemon`); then under `state.lock`: attempt ended, `current = from` (unchanged); write; `follow_state`; drop `a.staged`; `retain(layout, docker, [from, state.previous])` (decision 13: a failed return to `previous` keeps it).
+  8. **Repair** (no marker and no rollback allowed, an unreadable `release_info(to)`, or a failed rollback retag): under `state.lock`, **one write**: `failed[to] = why`, `repair = {to, why}`, attempt ended (the gate's case (c) refuses the `to` daemon from that moment); then `systemctl stop dat-worker.service`. The worker stays on `to`; the connector stays up and answers `update_failed` "manual repair".
 
 - [ ] **Step 1: Write the failing tests** in `apply.rs` (no daemon: `FakeSystemd::on_restart` stands for the new connector and writes the marker, or doesn't):
 
   | Test | Asserts |
   |---|---|
   | `a_healthy_apply_commits_and_keeps_current_and_previous_only` | releases 0.0.9 (previous), 0.1.0 (current), 0.2.0 (to): after: `current` → 0.2.0, `previous = 0.1.0`, `releases/0.0.9` and `:dat-0.0.9` gone, staging tags gone, live `dat/box` id = `:dat-0.2.0`'s, `calls` = restart daemon then connector |
-  | `no_marker_rolls_back_by_retagging_only` | no marker: live ids = `:dat-0.1.0`'s again; no `build` in docker calls; `current` → 0.1.0; `failed["0.2.0"]` starts "no health marker within"; attempt gone **before** the second pair of restarts (assert via `on_restart` reading state.json) |
+  | `no_marker_rolls_back_by_retagging_only` | no marker: live ids = `:dat-0.1.0`'s again; no `build` in docker calls; `current` → 0.1.0; `failed["0.2.0"]` starts "no health marker within"; at the second pair of restarts (`on_restart` reading state.json) the attempt is **still open in `rolling_back`**, so `daemon::gate(…, release "0.2.0")` still refuses; it ends only after the restarted daemon answers `0.1.0` (round-1 cd-C1) |
+  | `repair_closes_the_gate_before_the_stop` | `rollback_to_previous: false`: at `systemctl stop` (`on_stop` reading state.json), `daemon::gate(…, "0.2.0")` refuses `repair:` |
+  | `apply_waits_for_running_ops_before_any_restart` | a gated in-process daemon with one running op (started before `applying` was written): no `systemctl` call until the op ends; then the restarts (round-1 cd-C2b) |
+  | `every_error_ends_the_attempt` | `promote` fails (a staged tag missing) → `Failed`, live tags back at 0.1.0, no restart, attempt ended; `systemctl restart` fails → rollback; `release_info(0.2.0)` unreadable → `Repair` (round-1 cd-I1) |
+  | `a_failed_return_to_previous_keeps_previous` | current 0.2.0, previous 0.1.0, a back attempt to 0.1.0 fails health: rolled back to 0.2.0; `releases/0.1.0` and every `:dat-0.1.0` tag still there, `previous` still 0.1.0 (round-1 cx-I9) |
   | `a_marker_from_another_attempt_never_counts` | `healthy-old` exists: rolled back |
   | `rollback_to_previous_false_ends_in_repair` | `release.json` of 0.2.0 says `rollback_to_previous: false`: `Repair`, `repair` set, `systemctl stop dat-worker.service`, `current` stays 0.2.0 |
-  | `a_re_run_after_a_crash_at_each_step_finishes_the_same_attempt` | for each crash point (after retag, after swap, after the first restart, after commit's write): set up that state, run `apply` again: same end state as the uninterrupted run; after commit `NotOpen` |
+  | `a_re_run_after_a_crash_at_each_step_finishes_the_same_attempt` | for each crash point (after retag, after swap, after the first restart, **after the marker was written but before the commit** (the re-run deletes it and needs a fresh one), after commit's write, **after `rolling_back` was written**, **after the rollback's restarts but before its final write**): set up that state, run `apply` again: same end state as the uninterrupted run; after the end `NotOpen` |
   | `retained_images_missing_is_a_repair_not_a_hang` | rollback with `:dat-0.1.0` removed (another user's commit, spec §5.4): `Repair` with "manual repair" in `why` |
 
 - [ ] **Step 2: Run the tests and check they fail to compile**
@@ -473,7 +560,7 @@ Commit `feat(update): drain in the attempt's mode, then launch the apply unit`.
 Run: `CARGO_HOME=/tmp/ch cargo test -p dat --bin dat update::apply`
 Expected: compile errors naming `apply`.
 
-- [ ] **Step 3: Implement** the steps. Every state write re-reads `state.json` under the lock and checks the attempt is still `id`. The journal tails come from `systemd.journal_tail(DAEMON_UNIT, 20)` and `(CONNECTOR_UNIT, 20)`.
+- [ ] **Step 3: Implement** the steps. Every state write re-reads `state.json` under the lock and checks the attempt is still `id`. The journal tails come from `systemd.journal_tail(DAEMON_UNIT, 20)` and `(CONNECTOR_UNIT, 20)`. `ApplyEnv` gains the probes the steps need as seams (`running: &dyn Fn() -> BoxFut<Option<u64>>`, `daemon_release: &dyn Fn() -> BoxFut<Option<String>>`); `apply_cli` wires them to the admin socket and `probe_daemon`.
 - [ ] **Step 4: Run the tests**
 
 Run: `CARGO_HOME=/tmp/ch cargo test -p dat --bin dat update::`
@@ -490,8 +577,8 @@ Commit `feat(update): apply an update: swap, health check, commit or roll back`.
 **Files:**
 - Modify: `crates/dat/src/worker/connector/mod.rs`:
   - `Ctx` :186-215 (`update: Option<Arc<Updater>>`);
-  - `serve_with` :850-981: a parameter `update: Option<Arc<Updater>>`; after the daemon wait (:888-925) and **before** the listeners (:927) and the relay loop (:934-955): `updater.resume()`; after `log(…)` (:956): spawn the health-marker task;
-  - `run` :1009-1011 builds the real `Updater` (`Layout::from_env`, `Install::of_exe(current_exe)`, `RealDocker`, `RealSystemd`, `Http`, `keys::trusted()`).
+  - `serve_with` :850-981: a parameter `update: Option<Arc<Updater>>`. With an `Updater`, decision 23's order: `resume_early()` **before** the daemon wait (:888-925); the listeners (:927-933) and the relay loop (:934-955) start before the daemon wait, behind the admission barrier (`Ctx.ready: watch::Sender<bool>`; `admission` :418-456 refuses `updating` while it is false); after the daemon answers, `resume()` (retried every `poll` until it succeeds), then the barrier opens and the health-marker task starts. Without an `Updater` the order is today's;
+  - `run` :1009-1011 builds the real `Updater` **only for a layout install** (`Layout::for_process`, `Install::of_exe(current_exe)` is `Install::Layout`), with `RealDocker`, `RealSystemd`, `Http`, `keys::trusted()`; a checkout connector gets `None` (R2d still judges its hellos, round-1 cd-I6).
 - Modify: `crates/dat/src/worker/connector/ctl.rs` (`CtlMsg` :16-41: `Update`, `Attempt`; `session` :223-246: the `update` arm replaces the `// \`update\` is R2's.` comment at :243)
 - Modify: `crates/dat/src/worker/testing.rs` (`PairedWorker` :497-560: `start_updating(…)` passing an `Updater`; the existing `spawn_connector` passes `None`)
 - Modify: `crates/dat/src/update/engine.rs` (`resume`, `healthy_marker`)
@@ -501,10 +588,14 @@ Commit `feat(update): apply an update: swap, health check, commit or roll back`.
 
   ```rust
   impl Updater {
-      /// At connector start (spec §9.4 "Crash recovery"): `fetching`/`building` → the driver
+      /// Before the daemon wait (decision 23): `follow_state`; `applying`/`rolling_back` → if
+      /// `dat-worker-update` isn't active, launch the apply again (counts toward decision 12's 3);
+      /// either way start decision 12's watch. Needs no daemon.
+      pub async fn resume_early(self: &Arc<Self>) -> anyhow::Result<()>;
+      /// After the daemon answers (spec §9.4 "Crash recovery"): `fetching`/`building` → the driver
       /// resumes, **no** drain; `draining` → `redrain()` returns once the drain is set, then the
-      /// driver resumes; `applying` → if `dat-worker-update` isn't active, launch the apply again
-      /// (counts toward decision 12's 3). A crash or restart never marks a version failed.
+      /// driver resumes. A crash or restart never marks a version failed (but a resumed attempt
+      /// past its 6 h fails, Task 3).
       pub async fn resume(self: &Arc<Self>) -> anyhow::Result<()>;
       /// While an attempt to **this** release is `applying`: once the daemon's hello names this
       /// release (`probe_daemon`) and the connector's loops are up, write `update/healthy-<id>`.
@@ -535,14 +626,18 @@ Commit `feat(update): apply an update: swap, health check, commit or roll back`.
   | `applying_with_the_unit_gone_is_applied_again` | unit inactive: one `run dat-worker-update` call |
   | `the_marker_waits_for_the_daemon_of_this_release` | daemon answers another release: no marker within 1 s |
   | `update_with_the_connector_stopped_says_how_to_start_it` | no connector: `request_update` fails with the spec's text |
+  | `an_apply_left_by_a_crash_is_relaunched_with_no_daemon_running` | state `applying`, unit inactive, **no daemon socket**: the `run dat-worker-update` call happens although the daemon wait never ends; a hello is refused `updating`, never welcomed (round-1 cx-I5) |
+  | `a_connector_in_repair_serves_without_its_daemon` | `repair` set, daemon stopped: the listener accepts and the hello is answered (R1's judge plus the barrier: `updating`; R2d turns it into `update_failed`), and `connector-ctl.sock` answers |
+  | `a_failed_redrain_keeps_admission_closed_until_it_succeeds` | state `draining`; the first `Drain::open` fails (a daemon hook refuses once): no laptop is welcomed until the retry set the drain; then the first paired `start` is refused `updating:` |
+  | `an_active_apply_found_at_start_is_watched` | unit active at start, then reported inactive with the attempt still `applying`: relaunched (round-1 cd-I2b) |
 
-  The daemon's `release` in tests is `link::release()` (`None` in a test build): tests that need a release set it through `Updater.install`'s version and a daemon hello hook — add `#[cfg(test)] release_override: Option<String>` to `Daemon` (set by `spawn_gated_with_release`), so no test depends on `DAT_RELEASE`.
+  The daemon's `release` in tests comes from Task 1's `spawn_gated_with_release`, so no test depends on `DAT_RELEASE`.
 - [ ] **Step 2: Run the tests and check they fail to compile**
 
 Run: `CARGO_HOME=/tmp/ch cargo test -p dat --bin dat worker::connector`
 Expected: compile errors naming `start_updating`, `request_update`.
 
-- [ ] **Step 3: Implement** the wiring above. `serve_with`'s new order after the daemon answers: `resume` (awaited; an error is logged and the connector serves on, with the attempt left for the next start), then listeners, relay, `log`, `ready`, and `spawn(healthy_marker)`.
+- [ ] **Step 3: Implement** the wiring above, in decision 23's order. `resume` is retried every `poll` (logging only state changes) and the barrier stays closed until it succeeds; it is never "logged and served on".
 - [ ] **Step 4: Run the tests**
 
 Run: `CARGO_HOME=/tmp/ch cargo test -p dat`
@@ -593,10 +688,12 @@ Commit `feat(worker): the connector runs updates and recovers them after a resta
   pub async fn apply_cli(root: &Path, attempt: &str) -> anyhow::Result<()>;
   ```
 
-- `update_cli`: reads `state.json` first: `repair` → refuse "run `dat worker setup --local` from a release tarball" whether or not the connector runs (§9.4 state table); no `--to` and no `asked` → decision 17; a `--to` older than `current` whose `current` `release.json` says `rollback_to_previous: false` → the warning and `y/N` (or `--yes`), then `ctl::request_update`. Prints the attempt as `status_text` prints one.
+- `update_cli`: reads `state.json` first: `repair` → refuse "run `dat worker setup --local` from a release tarball" whether or not the connector runs (§9.4 state table). It then resolves the **effective target**: `--to`, else `state.asked`, else decision 17's text. All downgrade checks run on that target (round-1 cx-I12): older than `current` without `--allow-downgrade` → refused; with it, and `current`'s `release.json` saying `rollback_to_previous: false` → the warning and `y/N` (or `--yes`). The CLI then sends **that exact version** (`to: Some(target)`) to `ctl::request_update`, so a change of `asked` after the prompt can't change what is installed. Prints the attempt as `status_text` prints one.
+- `status_text(root, l, sys, json)`: with `json`, `state.json` only (no `Systemd` call); as text, also `sys.is_active(UPDATE_UNIT)` and `sys.linger()`. Tested as a unit with `FakeSystemd`; the binary tests use `--json` only (round-1 cd-I10, cx-I11).
 
-- [ ] **Step 1: Write the failing tests** in `worker_cli.rs` (temp `--root`, `DAT_WORKER_HOME`, `HOME`; no connector runs):
-  - `update_status_reads_state_json_only`: with a written `state.json` (`current 0.1.0`, an optional `draining` attempt to `0.2.0` without `waiting_for`), `dat --root R worker update status` prints `current 0.1.0`, `updating to 0.2.0: waiting for an idle moment`; `--json` prints the state.
+- [ ] **Step 1: Write the failing tests.** In `update/cli.rs` (unit, `FakeSystemd`): `status_text_describes_the_attempt`: `state.json` with `current 0.1.0` and an optional `draining` attempt to `0.2.0` without `waiting_for` → the text has `current 0.1.0`, `updating to 0.2.0: waiting for an idle moment`, the apply unit's state and the linger line; `asked_based_downgrade_asks_first`: `asked = 0.0.9` < `current 0.1.0` whose `release.json` forbids rollback, no `--to`: without `--allow-downgrade` refused; with it the `ask` seam is called with the warning, and the request carries `to: Some("0.0.9")`.
+  In `worker_cli.rs` (temp `--root`, `DAT_WORKER_HOME`, `HOME`, and a `PATH` of only a stub dir whose `systemctl`, `systemd-run`, `loginctl` and `journalctl` record their argv to a file and exit 1; each test asserts the file stays empty; no connector runs):
+  - `update_status_json_reads_state_json_only`: `dat --root R worker update status --json` prints the state.
   - `update_in_repair_is_refused_with_the_fix`: `repair` set → non-zero, text contains "dat worker setup --local".
   - `update_without_a_connector_says_how_to_start_it`: `--to 0.2.0` → "the connector isn't running; `systemctl --user start dat-worker-connector`".
   - `update_without_to_and_no_ask_names_the_flag`: decision 17's text.
@@ -605,7 +702,7 @@ Commit `feat(worker): the connector runs updates and recovers them after a resta
 Run: `CARGO_HOME=/tmp/ch cargo test -p dat --test worker_cli update`
 Expected: FAIL: unknown subcommand `update`.
 
-- [ ] **Step 3: Implement** the commands. `apply_cli` builds the real `ApplyEnv` (`Layout::from_env`, `RealDocker`, `RealSystemd`) and runs `apply::apply`; it logs its outcome to stderr (the unit's journal). Docs:
+- [ ] **Step 3: Implement** the commands. `apply_cli` builds the real `ApplyEnv` (`Layout::for_process`, `RealDocker`, `RealSystemd`) and runs `apply::apply`; it logs its outcome to stderr (the unit's journal). Docs:
   - `docs/features/workers.md` "Self-update": what triggers an update (a laptop on a newer release, or `dat worker update`); that images are built before any drain and jobs keep running meanwhile; that an update never kills a running job; `dat worker update status`; the 6 h retry bound; rollback and `repair`; `update.auto: false` and `update.source` in `config/local/worker/profile.yaml`; the `--allow-downgrade` warning.
   - `docs/MANUAL.md` §8: the same commands in brief, with `journalctl --user -u dat-worker-update` for an apply's log.
 - [ ] **Step 4: Run the tests**
@@ -630,7 +727,7 @@ Commit `feat(worker): dat worker update and update status`.
 
 ## Execution order and parallelism
 
-- Task 1 (daemon) is independent of Tasks 2-5 and may run in parallel with them in its own worktree; it edits `daemon.rs`, `connector/mod.rs` (`probe_daemon` only) and `client.rs`.
+- Task 1 (daemon, laptop `repair:` mapping) is independent of Tasks 2-5 and may run in parallel with them in its own worktree, after R2b Task 5; it edits `daemon.rs`, `proto.rs`, `remote.rs`, `mod.rs`, `connector/mod.rs` (`probe_daemon`), `client.rs`, and R2b's `state.rs` (`RollingBack`) and `drain.rs`.
 - Tasks 2 → 3 → 4 run in order (`engine.rs` grows). Task 5 needs Task 2 (and R2b's stage helpers) but not Tasks 3-4, so it may run in parallel with them (`apply.rs` is its own file).
 - Task 6 needs Tasks 1, 4 and 5. Task 7 needs Task 6. Task 8 last.
 - Plan R2d's Task 1 (the compatibility check, pure) may run in parallel with this plan; its Task 2 needs this plan's Task 2 (`attempt`, `settings`), and its Task 3 needs Task 6.

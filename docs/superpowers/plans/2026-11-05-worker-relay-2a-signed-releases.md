@@ -43,11 +43,15 @@
 | 10 | `FetchError` is typed: `Transient` (connect, timeout, HTTP 5xx, **and 404**) or `Rejected` (bad signature, version mismatch, no `linux-x86_64` asset, size or SHA-256 mismatch, an unsafe tarball entry). | §9.4 step 1 retries an unreachable source and fails a bad signature at once. A 404 is usually a mirror that hasn't caught up with a fresh tag. |
 | 11 | Unpacking uses `flate2` + `tar` in-process, refusing absolute paths, `..`, entries outside `dev-agent-team/`, device files, and symlinks or hard links whose target leaves the tree. Modes are kept. | Defence in depth after the hash check, no dependency on the worker's `tar`, and tests run anywhere. |
 | 12 | The manifest's `assets` hold only the tarball: `{name: "dev-agent-team-v<version>-linux-x86_64.tar.gz", target: "linux-x86_64", size, sha256}`. | §1: only the tarball self-updates; deb and rpm belong to the package manager. The name is CI's `$ASSET` (`release.yml:16`). |
-| 13 | `dat worker release-verify <manifest> <sig> <version>` verifies exactly as the updater does, with the binary's compiled keys. The `sign` job runs it from the **built tarball**. | It proves, before publishing, that the binaries users get accept the signature they get. |
+| 13 | `dat worker release-verify <manifest> <sig> <version>` verifies exactly as the updater does, with the binary's compiled keys. A separate **`verify` job without secrets** runs it from the built tarball; `publish` needs it. | It proves, before publishing, that the binaries users get accept the signature they get. |
+| 14 | The job that holds the signing key **never executes a build artifact**. The `release` job (no secrets) runs the built `dat worker release-info` and uploads `release-info.json` as an artifact; the `sign` job only reads that JSON and the tarball's bytes with `jq`, `sha256sum` and `minisign` from apt. | A compromised artifact run in the secret-bearing job could leave a process behind or shadow a tool and steal the key (round-1 cx-I3). Spec §9.1 confines the key to the `sign` job for exactly this reason. |
+| 15 | A signature under a key id this updater doesn't trust is `Refused::UnknownKey`, distinct from a bad signature; R2c records it as `manual[v]` ("install by hand: `setup --local` from its tarball"), not as `failed[v]`. | A worker that skipped a key-rotation release (it has only the old key) must not report a "bad signature" for a correctly signed release (round-1 ab-M2). |
+| 16 | The download is split in two: `fetch_manifest` (manifest and signature, verified) and `fetch_release` (tarball, hash, unpack). Each attempt downloads into its **own** directory, `releases/<v>.partial-<attempt id>`, which it creates after removing any leftover of that name. Unpacking runs on a blocking thread that checks a cancel flag between entries and removes its own directory when cancelled; the async caller awaits it. | R2c checks `auto`/`min_updater` before downloading up to 1 GiB (cd-M12); a cancelled or crashed download must not block the next one, and a detached blocking unpack can't recreate a directory another attempt uses (ab-I8, cx-I8). |
+| 17 | `Http` uses a 30 s connect timeout and a **60 s idle (no-bytes) timeout**, no total timeout, reading with `Response::chunk()`. | A total 10 min limit can't fetch a large tarball at the 1 Mbit/s floor, and `bytes_stream()` needs reqwest's `stream` feature, which the workspace doesn't enable (ab-M1, cx-M1). |
 
 ## Left to later plans
 
-- **R2b:** where a download lands (`releases/<v>.partial` under the asset home), `release.json` in each installed release, `setup --local`.
+- **R2b:** where a download lands (`releases/<v>.partial-<attempt>` under the asset home), `release.json` in each installed release, `setup --local`.
 - **R2c:** retries with backoff for up to 6 h, attempts, the manifest's `auto`/`min_updater` decisions for an owner versus a controller.
 - **R2d:** the opt-in self-update harness that builds and signs test releases with the test-key slot.
 
@@ -205,7 +209,7 @@ Commit `feat(update): release versions`.
 
   /// Why a verified manifest was refused.
   #[derive(Debug)]
-  pub enum Refused { Signature(String), Version { want: String, got: String }, Parse(String), NoAsset }
+  pub enum Refused { Signature(String), UnknownKey(String), Version { want: String, got: String }, Parse(String), NoAsset }
   impl std::error::Error for Refused {} // Display: one line each
 
   /// Spec §9.1's checks: the signature under one of `keys`, then the JSON, then `version == want`.
@@ -284,7 +288,7 @@ Commit `feat(update): release versions`.
       let json = serde_json::to_vec(&manifest_for("0.2.0", b"t")).unwrap();
       let both = [old.public.clone(), next.public.clone()];
       assert!(verify(&json, &next.sign(&json), &v("0.2.0"), &both).is_ok(), "N+1 signed with the next key, N ships both");
-      assert!(verify(&json, &next.sign(&json), &v("0.2.0"), &[old.public.clone()]).is_err(), "an updater with only the old key");
+      assert!(matches!(verify(&json, &next.sign(&json), &v("0.2.0"), &[old.public.clone()]), Err(Refused::UnknownKey(_))), "an updater with only the old key: a manual install, not a bad signature");
   }
 
   #[test]
@@ -336,7 +340,7 @@ Run: `CARGO_HOME=/tmp/ch cargo test -p dat --bin dat update::`
 Expected: compile errors naming `verify`, `TestKey`, `Policy`.
 
 - [ ] **Step 3: Implement.**
-  - **`verify`:** `Signature::decode(sig)` (`Refused::Signature` on error); try each key with `pk.verify(json, &sig, false)` (prehashed only: `minisign -S` writes prehashed signatures by default; legacy ones are refused); then `serde_json::from_slice::<Manifest>`; then `Release::parse(&m.version) == *want`, else `Refused::Version`. The signature is checked **before** the JSON is parsed.
+  - **`verify`:** `Signature::decode(sig)` (`Refused::Signature` on error); when the signature's key id matches none of `keys` (compare the key-id bytes; `minisign_verify` reports a key-id mismatch as its own error kind, check the crate), `Refused::UnknownKey` (decision 15); else try each key with `pk.verify(json, &sig, false)` (prehashed only: `minisign -S` writes prehashed signatures by default; legacy ones are refused); then `serde_json::from_slice::<Manifest>`; then `Release::parse(&m.version) == *want`, else `Refused::Version`. The signature is checked **before** the JSON is parsed.
   - **`tarball`:** the one asset whose `target == TARGET` and whose name ends `.tar.gz`; also refuse `size > TARBALL_MAX` (as `NoAsset`'s sibling text "too large").
   - **`installable_by`:** `Release::parse(&self.min_updater)` (an unparsable value refuses) `<= *updater`, else `Err(format!("needs an updater of {} or newer; this worker's is {updater}", self.min_updater))`.
   - **`keys::trusted`:** parse `CURRENT`, `NEXT`, and `option_env!("DAT_UPDATE_TEST_KEY")` with `PublicKey::from_base64`; skip those that don't parse. `trusted_b64` returns the same, as text.
@@ -375,7 +379,8 @@ Commit `feat(update): signed release manifests and compiled-in key slots`.
   ReleaseVerify { manifest: PathBuf, signature: PathBuf, version: String },
 
   // update::cli
-  /// `{"release": "0.1.0-alpha.7" | null, "proto": 3, "arch": "x86_64", "keys": ["RW…"], "test_key": false}`
+  /// `{"release": "0.1.0-alpha.7" | null, "release_raw": "<DAT_RELEASE>" | null, "proto": 3, "arch": "x86_64", "keys": ["RW…"], "test_key": false}`
+  /// `release` is `version::this()`: null when `DAT_RELEASE` is unset **or doesn't parse** (round-1 ab-M3).
   pub fn release_info() -> serde_json::Value;
   /// Verifies with `keys::trusted()`; prints the manifest's version, proto and policy on success.
   pub fn release_verify(manifest: &Path, signature: &Path, version: &str) -> anyhow::Result<String>;
@@ -417,7 +422,7 @@ Expected: FAIL: clap reports an unknown subcommand.
 
 - [ ] **Step 3: Implement.**
   - Add both variants; dispatch them right after the `GitPipe` early return (:542-544), before `--root` is required: `if let Cmd::Worker { action: WorkerCmd::ReleaseInfo } = &cli.cmd { println!("{}", update::cli::release_info()); return Ok(()); }`, and the same for `ReleaseVerify` (print the returned text). Neither is `on_worker()`: they read no root.
-  - `release_info`: `json!({"release": link::release(), "proto": proto::VERSION, "arch": std::env::consts::ARCH, "keys": keys::trusted_b64(), "test_key": keys::has_test_key()})`.
+  - `release_info`: `json!({"release": version::this().map(|r| r.as_str()), "release_raw": link::release(), "proto": proto::VERSION, "arch": std::env::consts::ARCH, "keys": keys::trusted_b64(), "test_key": keys::has_test_key()})`.
   - `release_verify`: read both files with the caps of Task 2, `Release::parse(version)`, `manifest::verify(…, &keys::trusted())`, `m.tarball()?`; text `"<version> proto <proto> auto <auto> rollback_to_previous <bool> min_updater <v>"`. With `keys::trusted()` empty, the error says "this dat trusts no release key (keys.rs holds the placeholder)".
   - Remove the `dead_code` allowance on `version::this`.
 - [ ] **Step 4: Run the tests**
@@ -447,7 +452,8 @@ Commit `feat(update): hidden release-info and release-verify commands`.
   pub trait Fetch: Send + Sync {
       fn get<'a>(&'a self, url: &'a str, max: u64, to: &'a Path) -> BoxFut<'a, ()>; // crate::executor::BoxFut
   }
-  /// reqwest (rustls): 30 s connect, 10 min per file, streamed to `to`, refused past `max`.
+  /// reqwest (rustls): 30 s connect, 60 s idle, no total limit (decision 17), read with
+  /// `Response::chunk()` into `to`, refused past `max`.
   pub struct Http;
   /// Decision 10. Every error `download_release` returns is one of these (downcast).
   #[derive(Debug)]
@@ -456,21 +462,28 @@ Commit `feat(update): hidden release-info and release-verify commands`.
   /// `<source>/v<version>/<file>`; `source` without a trailing slash.
   pub fn release_url(source: &str, version: &Release, file: &str) -> String;
   pub const DEFAULT_SOURCE: &str = "https://github.com/StastkaJan/dev-agent-team/releases/download";
-  /// Fetches and verifies `version` into `dest` (which must not exist): `dest/dat-release.json`,
-  /// `dest/dat-release.json.minisig`, `dest/release.json` (`ReleaseInfo`), and the unpacked
-  /// `dest/dev-agent-team/`. The tarball itself is deleted after unpacking. On any error `dest`
-  /// is removed. The manifest is returned for the caller's policy checks.
+  /// Decision 16, first half: removes a leftover `dest`, creates it (0700), fetches and verifies
+  /// `dat-release.json` and its signature into it. The caller checks the policy before the tarball.
+  pub async fn fetch_manifest(f: &dyn Fetch, source: &str, version: &Release, keys: &[PublicKey], dest: &Path) -> anyhow::Result<Manifest>;
+  /// Second half: the tarball (size, SHA-256), unpacked into `dest/dev-agent-team/` on a blocking
+  /// thread that checks `cancel` between entries (and removes `dest` itself when cancelled), then
+  /// `dest/release.json`; the tarball is deleted. On any error `dest` is removed **after** the
+  /// blocking job ended (it is awaited, never detached).
+  pub async fn fetch_release(f: &dyn Fetch, source: &str, m: &Manifest, dest: &Path, cancel: Arc<AtomicBool>) -> anyhow::Result<()>;
+  /// Both halves, for callers with no policy check between them (tests, the harness).
   pub async fn download_release(f: &dyn Fetch, source: &str, version: &Release, keys: &[PublicKey], dest: &Path) -> anyhow::Result<Manifest>;
 
   // update::unpack
-  /// Decision 11: `tgz` into `into`, everything under `dev-agent-team/`.
-  pub fn unpack(tgz: &Path, into: &Path) -> anyhow::Result<()>;
+  /// Decision 11: `tgz` into `into`, everything under `dev-agent-team/`; stops (Err) when `cancel` is set.
+  pub fn unpack(tgz: &Path, into: &Path, cancel: &AtomicBool) -> anyhow::Result<()>;
 
   // update::testing
   /// url → body, or an error to return (`FetchError::Transient` / `Rejected`).
   pub struct FakeFetch { pub files: Mutex<HashMap<String, Result<Vec<u8>, String>>>, pub asked: Mutex<Vec<String>> }
-  impl FakeFetch { pub fn new() -> FakeFetch; pub fn put(&self, url: &str, body: Vec<u8>); pub fn fail(&self, url: &str, why: &str); }
-  impl Fetch for FakeFetch { /* writes the body to `to`, or Err(FetchError::Transient(why)) */ }
+  impl FakeFetch { pub fn new() -> FakeFetch; pub fn put(&self, url: &str, body: Vec<u8>); pub fn fail(&self, url: &str, why: &str); pub fn reject(&self, url: &str, why: &str); }
+  /// Writes the body to `to`; a body over `max` → `Err(FetchError::Rejected("over max"))`, as `Http` does (round-1 ab-M12);
+  /// `fail(url, why)` → `Transient(why)`, `reject(url, why)` → `Rejected(why)`.
+  impl Fetch for FakeFetch { /* … */ }
   /// A `.tar.gz` of `files` (path under dev-agent-team/, mode, bytes); `extra` raw entries for the unsafe-entry tests.
   pub fn tarball(files: &[(&str, u32, &[u8])]) -> Vec<u8>;
   /// Publishes `version` (manifest, signature, tarball) on `fetch` under `source`, signed by `key`.
@@ -542,16 +555,24 @@ Commit `feat(update): hidden release-info and release-verify commands`.
   }
   ```
 
-  In `unpack.rs`: `fn unsafe_entries_are_refused()` builds archives (with `tar::Builder` and raw headers) holding each of: `../evil`, `/abs`, `other-top/file`, a symlink `dev-agent-team/l -> ../../x`, a hard link to `/etc/passwd`, a character device; each `unpack` fails and writes nothing outside `into`. `fn inner_relative_links_are_kept()`: a symlink `dev-agent-team/a -> b/c` unpacks as a symlink.
+  Also in `fetch.rs`:
+  - `a_leftover_partial_is_replaced`: `dest` exists with junk from a killed download; `download_release` succeeds and the junk is gone.
+  - `a_cancelled_unpack_leaves_nothing`: `fetch_release` with `cancel` set after the first entry (a test hook in `unpack`): `Err`, and `dest` doesn't exist once the call returned.
+  - `size_caps_are_enforced`: a manifest of 65 KiB and a tarball one byte longer than its signed `size` are `Rejected`, and nothing is left.
+  - `the_manifest_comes_before_the_tarball`: `fetch_manifest` asks for two URLs only.
+
+  In `unpack.rs`: `fn unsafe_entries_are_refused()` builds archives (with `tar::Builder` and raw headers) holding each of: `../evil`, `/abs`, `other-top/file`, a symlink `dev-agent-team/l -> ../../x`, a hard link to `/etc/passwd`, a character device; a link chain `dev-agent-team/a/b/s -> ../..` then `dev-agent-team/t -> a/b/s/../..`, a hard link whose archive-root-relative target is outside `dev-agent-team/`; each `unpack` fails and writes nothing outside `into`. `fn inner_relative_links_are_kept()`: a symlink `dev-agent-team/a -> b/c` unpacks as a symlink.
 - [ ] **Step 2: Run the tests and check they fail to compile**
 
 Run: `CARGO_HOME=/tmp/ch cargo test -p dat --bin dat update::`
 Expected: compile errors naming `download_release`, `FakeFetch`, `unpack`.
 
 - [ ] **Step 3: Implement.**
-  - **`Http::get`:** `reqwest::Client::builder().connect_timeout(30 s).timeout(10 min)`; status 404 and 5xx → `Transient("HTTP <code> for <url>")`; other non-2xx → `Rejected`; a body over `max` → `Rejected("over <max> bytes")`; a connect or read error → `Transient`. Stream `bytes_stream()` into `to` (create, 0644).
-  - **`download_release`:** `ensure!(!dest.exists())`; create `dest` (0700); fetch the manifest (`MANIFEST_MAX`) and the signature (`SIGNATURE_MAX`) into it; `manifest::verify` with `keys` (a `Refused` → `Rejected`); `m.tarball()` (→ `Rejected`); fetch the tarball (`asset.size.min(TARBALL_MAX)`), check size and SHA-256 (→ `Rejected`, "the tarball doesn't match its signed hash"); `unpack::unpack` (→ `Rejected`) on a blocking thread; write `release.json` (`ReleaseInfo::from(&m)`, atomic); delete the tarball. A guard removes `dest` on every error path. Every error is wrapped as one `FetchError` variant with `anyhow::Error::new(FetchError::…)` so `downcast_ref` finds it.
-  - **`unpack`:** `flate2::read::GzDecoder` + `tar::Archive`; for each entry: the path must be relative, without `..`, starting with `dev-agent-team/`; refuse device, fifo, and any link whose target, resolved against the entry's directory, leaves `into/dev-agent-team`; then `entry.unpack_in(into)` with `set_preserve_permissions(true)`.
+  - **`Http::get`:** `reqwest::Client::builder().connect_timeout(30 s)`, no total timeout; read with `resp.chunk().await` under `tokio::time::timeout(60 s, …)` per chunk (idle limit, decision 17); status 404 and 5xx → `Transient("HTTP <code> for <url>")`; other non-2xx → `Rejected`; a body over `max` → `Rejected("over <max> bytes")`; a connect, read or idle error → `Transient`. Write into `to` (create, 0644).
+  - **`fetch_manifest`:** remove a leftover `dest` (`remove_dir_all`, NotFound ignored), create it (0700); fetch the manifest (`MANIFEST_MAX`) and the signature (`SIGNATURE_MAX`) into it; `manifest::verify` with `keys` (`Refused::UnknownKey` → `Rejected` carrying that kind, so R2c can tell it apart: wrap as `FetchError::Rejected` with the `Refused` as its source; other `Refused` → `Rejected`); `m.tarball()` (→ `Rejected`).
+  - **`fetch_release`:** fetch the tarball (`asset.size.min(TARBALL_MAX)`), check size and SHA-256 (→ `Rejected`, "the tarball doesn't match its signed hash"); `unpack::unpack` (→ `Rejected`) on `spawn_blocking`, the `JoinHandle` awaited; write `release.json` (`ReleaseInfo::from(m)`, atomic); delete the tarball. On error, `dest` is removed after the blocking job returned. When the caller's future is dropped mid-unpack (an aborted driver), the blocking job sees `cancel` (the caller sets it before aborting, R2c) and removes `dest` itself.
+  - Every error is wrapped as one `FetchError` variant with `anyhow::Error::new(FetchError::…)` so `downcast_ref` finds it.
+  - **`unpack`:** `flate2::read::GzDecoder` + `tar::Archive`; for each entry, check `cancel` first; the path must be relative, without `..`, starting with `dev-agent-team/`; refuse device and fifo entries; a **symlink** target must be relative, must not contain `..` once any earlier component of its resolution is itself a link in the tree so far (track the symlinks unpacked so far and refuse a target that passes through one), and must resolve lexically inside `into/dev-agent-team`; a **hard link** target is archive-root-relative and must start with `dev-agent-team/` without `..`; then `entry.unpack_in(into)` with `set_preserve_permissions(true)`, and an `Ok(false)` (an entry `tar` skipped) is an error (round-1 ab-M7).
 - [ ] **Step 4: Run the tests**
 
 Run: `CARGO_HOME=/tmp/ch cargo test -p dat --bin dat update::`
@@ -570,8 +591,9 @@ Commit `feat(update): download and verify a signed release`.
   - `Version` step :39-44 (export `DAT_RELEASE`);
   - `Build` step :45-54 (`DAT_RELEASE` in cargo's environment);
   - `Package` step :55-60 (`target/release/dat-proxy` into the tarball);
-  - `Smoke test tarball` :75-90 (check `dat-proxy`, `release-info`);
-  - a new `sign` job between `android` (:119) and `publish` (:206); `publish.needs` :207.
+  - `Smoke test tarball` :75-90 (check `dat-proxy`, run `release-info` once and keep its JSON);
+  - the `desktop` artifact :103-109 also carries `release-info.json` (decision 14);
+  - new `sign` and `verify` jobs between `android` (:119) and `publish` (:206); `publish.needs` :207.
 - Create: `scripts/release-manifest.sh`
 - Modify: `docs/MANUAL.md` (§9's signing paragraph :820-826 becomes "Signing", with a worker-release paragraph beside the Android one)
 
@@ -591,8 +613,8 @@ Commit `feat(update): download and verify a signed release`.
 - [ ] **Step 2: Implement the workflow and the script.**
   - **Version step:** also `printf 'DAT_RELEASE=%s\n' "$ver" >> "$GITHUB_ENV"`, so every later step and `cargo build` see it (`option_env!` reads it at compile time).
   - **Package step:** `cp target/release/dat target/release/dat-app target/release/dat-proxy "$RUNNER_TEMP/pkg/dev-agent-team/target/release/"` (`cargo build --release` at the workspace root already builds `crates/proxy`, a default member).
-  - **Smoke test tarball:** after unpacking, `test -x "$home/dev-agent-team/target/release/dat-proxy"`, and `"$home/dev-agent-team/target/release/dat" worker release-info | jq -e --arg v "${GITHUB_REF_NAME#v}" '.release == $v and .test_key == false'`.
-  - **`sign` job** (comment block above it, in the style of the Android job's :112-118, saying: the only job that sees the key; it fails without the secrets; key generation and rotation are in MANUAL.md):
+  - **Smoke test tarball:** after unpacking, `test -x "$home/dev-agent-team/target/release/dat-proxy"`; `"$home/dev-agent-team/target/release/dat" worker release-info > release-info.json`; `jq -e --arg v "${GITHUB_REF_NAME#v}" '.release == $v and .test_key == false and (.keys | length) > 0' release-info.json || { echo "::error::the built dat has no parsable release, trusts no release key, or a test key: see keys.rs"; exit 1; }`. `release-info.json` joins the `desktop` artifact's `path:` list. This job holds no secret, so running the build here is fine (decision 14).
+  - **`sign` job** (comment block above it, in the style of the Android job's :112-118, saying: the only job that sees the key; it never runs a build artifact; it fails without the secrets; key generation and rotation are in MANUAL.md):
 
     ```yaml
     sign:
@@ -617,13 +639,12 @@ Commit `feat(update): download and verify a signed release`.
             path: assets
         - name: Manifest
           run: |
+            sudo apt-get update
             sudo apt-get install -y minisign jq
-            mkdir -p "$RUNNER_TEMP/u" && tar -xzf "assets/$ASSET" -C "$RUNNER_TEMP/u"
-            dat=$RUNNER_TEMP/u/dev-agent-team/target/release/dat
-            "$dat" worker release-info > info.json
-            jq -e '.test_key == false and (.keys | length) > 0' info.json \
+            # Data only: nothing from the artifact is executed in this job (decision 14).
+            jq -e '.test_key == false and (.e2e_hooks // false) == false and (.keys | length) > 0' assets/release-info.json \
               || { echo "::error::the built dat trusts no release key, or a test key: see keys.rs"; exit 1; }
-            scripts/release-manifest.sh "${GITHUB_REF_NAME#v}" "assets/$ASSET" release/policy.json info.json > dat-release.json
+            scripts/release-manifest.sh "${GITHUB_REF_NAME#v}" "assets/$ASSET" release/policy.json assets/release-info.json > dat-release.json
             cat dat-release.json
         - name: Sign
           env:
@@ -634,10 +655,6 @@ Commit `feat(update): download and verify a signed release`.
             trap 'rm -f "$sk"' EXIT
             printf '%s\n' "$KEY" > "$sk"
             printf '%s\n' "$PW" | minisign -S -s "$sk" -m dat-release.json
-        - name: Verify with the built dat
-          run: |
-            "$RUNNER_TEMP/u/dev-agent-team/target/release/dat" worker release-verify \
-              dat-release.json dat-release.json.minisig "${GITHUB_REF_NAME#v}"
         - uses: actions/upload-artifact@v4
           with:
             name: manifest
@@ -645,13 +662,32 @@ Commit `feat(update): download and verify a signed release`.
               dat-release.json
               dat-release.json.minisig
             if-no-files-found: error
+
+    # No secrets here: the built dat checks the signature exactly as a worker's updater will.
+    verify:
+      needs: [release, sign]
+      runs-on: ubuntu-24.04
+      timeout-minutes: 10
+      env:
+        ASSET: dev-agent-team-${{ github.ref_name }}-linux-x86_64.tar.gz
+      steps:
+        - uses: actions/download-artifact@v4
+          with:
+            path: assets
+            merge-multiple: true
+        - name: Verify with the built dat
+          run: |
+            mkdir -p "$RUNNER_TEMP/u" && tar -xzf "assets/$ASSET" -C "$RUNNER_TEMP/u"
+            "$RUNNER_TEMP/u/dev-agent-team/target/release/dat" worker release-verify \
+              assets/dat-release.json assets/dat-release.json.minisig "${GITHUB_REF_NAME#v}"
     ```
 
-    `publish.needs` becomes `[release, android, sign]`; its `download-artifact` with `merge-multiple: true` (:214-217) then publishes the manifest beside the tarball.
+    `publish.needs` becomes `[release, android, sign, verify]`; its `download-artifact` with `merge-multiple: true` (:214-217) then publishes the manifest beside the tarball. `publish` must not upload `release-info.json`: its `gh release create` names `assets/*`, so the Publish step first runs `rm -f assets/release-info.json`.
   - **MANUAL.md:** the signing paragraph (:820-826) gets a sibling paragraph for worker releases: generating the key (`minisign -G -p minisign.pub -s minisign.key`, with a password), storing `minisign.key`'s text and the password in the two secrets, pasting `minisign.pub`'s second line into `crates/dat/src/update/keys.rs` `CURRENT` before the first release that ships self-update, keeping an offline copy of the key; rotation (`NEXT` in release N, sign N+1 with it, drop the old key later); `release/policy.json`'s `not_auto`/`no_rollback` for a release that changes an on-disk format (spec §9.4 "Data compatibility").
 - [ ] **Step 3: Check locally.**
   - Step 1's command passes.
   - `minisign` accepts a password on stdin: with a throwaway password-protected key (`minisign -G -p /tmp/t.pub -s /tmp/t.key`, typed password), `printf '%s\n' "<that password>" | minisign -S -s /tmp/t.key -m dat-release.json` signs without a prompt, and `minisign -V -p /tmp/t.pub -m dat-release.json` verifies. If this minisign build insists on a tty, switch the Sign step to `script -qec "minisign -S …" /dev/null <<<"$PW"` and recheck; record which in the commit message. Install `minisign` locally only if the user agrees; otherwise say this check was skipped.
+  - `scripts/release-manifest.sh` reads only data (it never executes anything from the artifact): `grep -n 'target/release' scripts/release-manifest.sh` finds nothing.
   - With `DAT_RELEASE=0.0.0-local DAT_UPDATE_TEST_KEY=<base64 line of /tmp/t.pub> CARGO_HOME=/tmp/ch cargo build -p dat`, write a manifest for version `0.0.0-local` with the script, sign it with `/tmp/t.key`, and run `target/debug/dat worker release-verify dat-release.json dat-release.json.minisig 0.0.0-local`: it passes; `release-info` says `"test_key": true`. Rebuild without the two variables afterwards.
   - `actionlint .github/workflows/release.yml` if installed; else `python3 -c 'import yaml,sys; yaml.safe_load(open(sys.argv[1]))' .github/workflows/release.yml`.
 - [ ] **Step 4: Commit**
@@ -671,5 +707,5 @@ Commit `ci(release): ship dat-proxy and a signed dat-release.json`.
 ## Execution order and parallelism
 
 - Tasks 1 → 2 → 3 → 4 run in order (each builds on the previous module).
-- Task 5 (CI, script, docs) needs only Task 3's two commands; it may run in parallel with Task 4 in another worktree, since they share no file.
+- Task 5 (CI, script, docs) needs only Task 3's two commands; it may run in parallel with Task 4 in another worktree, since they share no file. R2d Task 6 later adds `e2e_hooks` to `release-info`; the `sign` job's `jq` already treats a missing field as `false`.
 - Plan R2b may start its Tasks 1-2 (layout, state, seams) once this plan's Task 2 is merged (they use `version::Release` and `manifest::ReleaseInfo`). R2c's Task 1 (the daemon's gate) needs only R2b's Task 1 (the `state.json` types), so it may run in parallel with this plan's Tasks 3-6.
