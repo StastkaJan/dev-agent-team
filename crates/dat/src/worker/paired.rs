@@ -424,6 +424,37 @@ mod tests {
         assert!(format!("{e:#}").contains("cancelled"), "{e:#}");
     }
 
+    /// Codex I1: a pending cancel of an op another controller owns (this laptop's state restored
+    /// under a new key, say) is refused twice, `cancel <id>: forbidden:` and a follow whose
+    /// result is `forbidden:`. Neither says the op ended: it runs on, and the pending cancel
+    /// and the op's seq stay, the pending file holding why.
+    #[tokio::test]
+    async fn a_refused_cancel_keeps_the_pending_cancel_and_the_seq() {
+        let (owner, w) = laptop_and_worker().await;
+        let other = tempfile::tempdir().unwrap();
+        w.admit(&laptop_key(other.path()).unwrap(), "other").await;
+        let a = executor(owner.path(), entry(&w, false, true));
+        let c = a.conn().await.unwrap();
+        let args = serde_json::to_value(job(&lines(200), 100)).unwrap();
+        assert!(matches!(c.start_op("op-own", "agent_job", &args).await, Some(crate::worker::proto::Msg::Started { .. })));
+        until("the op running", 10, || status(&w, "op-own") == Some(crate::worker::ops::Status::Running)).await;
+        let pending = other.path().join("data/workers/desk/pending-cancels/op-own");
+        let seq = other.path().join("data/workers/ops/op-own.seq");
+        std::fs::create_dir_all(pending.parent().unwrap()).unwrap();
+        std::fs::write(&pending, "").unwrap();
+        std::fs::create_dir_all(seq.parent().unwrap()).unwrap();
+        std::fs::write(&seq, r#"{"next":3}"#).unwrap();
+        let b = executor(other.path(), entry(&w, false, true));
+        b.probe(Duration::from_secs(10)).await.unwrap(); // resends the pending cancel
+        until("the refusal recorded", 10, || std::fs::read_to_string(&pending).is_ok_and(|t| t.contains("forbidden"))).await;
+        tokio::time::sleep(Duration::from_millis(300)).await; // the follow's refusal too
+        let why = std::fs::read_to_string(&pending).expect("the pending cancel stays");
+        assert!(why.contains("belongs to another laptop") && why.contains("stays pending"), "{why}");
+        assert_eq!(std::fs::read_to_string(&seq).unwrap(), r#"{"next":3}"#, "the op's seq stays");
+        assert_eq!(status(&w, "op-own"), Some(crate::worker::ops::Status::Running), "the op runs on");
+        assert!(!b.live_conn().unwrap().is_dead(), "a refusal leaves the connection be");
+    }
+
     #[tokio::test]
     async fn a_phone_room_and_a_worker_room_share_one_relay() {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;

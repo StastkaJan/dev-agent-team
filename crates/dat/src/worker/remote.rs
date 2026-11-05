@@ -308,7 +308,15 @@ impl Conn {
                     let _ = tx.send(v);
                 }
             }
-            Msg::Error(e) => eprintln!("worker: {e}"),
+            Msg::Error(e) => {
+                eprintln!("worker: {e}");
+                // The daemon's answer to a cancel names its op: whoever confirms that cancel hears it.
+                if let Some((op, _)) = e.strip_prefix("cancel ").and_then(|r| r.split_once(": ")) {
+                    if let Some(subs) = self.subs.lock().unwrap().get_mut(op) {
+                        subs.retain(|tx| tx.send(Msg::Error(e.clone())).is_ok());
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -822,20 +830,40 @@ impl RemoteExecutor {
     }
 
     /// Sends `Cancel` for `op` and follows it to its end in the background: only the worker's
-    /// result for it settles the pending cancel (and the op's seq).
+    /// result for it settles the pending cancel (and the op's seq). The daemon refusing the
+    /// cancel or its follow (`forbidden:`: another controller's op) says nothing about the op
+    /// either: both stay, and the pending file holds why (spec §6.5).
     fn spawn_cancel(&self, c: &Arc<Conn>, op: &str) {
         let Ok(rt) = tokio::runtime::Handle::try_current() else { return }; // the next connect sends it
         let (c, op, pending, seq) = (c.clone(), op.to_string(), self.pending_dir().join(op), self.seq_file(op));
+        let name = self.name.clone();
         rt.spawn(async move {
-            // The cancel itself waits for no follow permit; only its confirmation does.
-            if !c.send(Msg::Cancel { id: op.clone() }).await {
-                return;
-            }
-            let Ok(_follow) = c.follows.acquire().await else { return };
+            // Before the cancel goes out: its refusal comes back at once.
             let mut rx = c.subscribe(&op);
+            // The cancel itself waits for no follow permit; only its confirmation does.
+            let sent = c.send(Msg::Cancel { id: op.clone() }).await;
+            let follow = match sent {
+                true => c.follows.acquire().await.ok(),
+                false => None,
+            };
             // Past every event: the follow answers with the op's result alone.
-            if c.send(Msg::Follow { id: op.clone(), from_seq: u64::MAX }).await {
+            if follow.is_some() && c.send(Msg::Follow { id: op.clone(), from_seq: u64::MAX }).await {
                 while let Some(m) = rx.recv().await {
+                    let refusal = match &m {
+                        Msg::Error(e) => e.split_once(": ").map(|(_, r)| r).filter(|r| r.starts_with(proto::FORBIDDEN)),
+                        Msg::Result { err: Some(e), .. } => Some(e.as_str()).filter(|e| e.starts_with(proto::FORBIDDEN)),
+                        _ => None,
+                    };
+                    if let Some(r) = refusal {
+                        let why = format!("{}; the cancel of {op} stays pending (sent again on each connect): the op runs on there \
+                            until it ends, or until the worker's owner removes the controller it belongs to (`dat worker controllers rm`)",
+                            super::forbidden(&name, r));
+                        eprintln!("{why}");
+                        if let Err(e) = std::fs::write(&pending, &why) {
+                            eprintln!("worker {name}: {}: {e}", pending.display());
+                        }
+                        break;
+                    }
                     match m {
                         // Says nothing about the op: it stays pending for the next connect.
                         Msg::Result { err: Some(e), .. } if e.starts_with("follow refused") => break,
@@ -848,7 +876,7 @@ impl RemoteExecutor {
                     }
                 }
             }
-            drop(rx);
+            drop((rx, follow));
             c.unsubscribe(&op);
         });
     }
@@ -2000,8 +2028,9 @@ mod tests {
         assert!(gone(&laptop.path().join("data/workers/w/pending-cancels/op-p")).await);
     }
 
-    #[tokio::test]
-    async fn a_refused_follow_does_not_confirm_a_cancel() {
+    /// A worker that answers every follow with a result whose `err` is `err`, and nothing else
+    /// but pongs; a cancel of `op-r` (seq 3) is pending. Returns once both went out.
+    async fn refusing_follow(err: &'static str) -> (tempfile::TempDir, RemoteExecutor) {
         let tmp = tempfile::tempdir().unwrap();
         let sock = tmp.path().join("busy.sock");
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
@@ -2016,8 +2045,7 @@ mod tests {
                 let m = proto::decode(&l).unwrap();
                 match &m {
                     Msg::Follow { id, .. } => {
-                        let err = Some("follow refused: this connection already runs 64 follows".to_string());
-                        proto::write_msg(&mut w, &Msg::Result { id: id.clone(), ok: None, err }).await.unwrap();
+                        proto::write_msg(&mut w, &Msg::Result { id: id.clone(), ok: None, err: Some(err.into()) }).await.unwrap();
                     }
                     Msg::Ping(n) => proto::write_msg(&mut w, &Msg::Pong(*n)).await.unwrap(),
                     _ => {}
@@ -2027,6 +2055,7 @@ mod tests {
         });
         let r = RemoteExecutor::new("busy", tmp.path(), Transport::Unix(sock), 1).unwrap().with_timing(fast());
         r.conn().await.unwrap();
+        r.save_state("op-r", &OpState { next: 3, ..Default::default() }).unwrap();
         r.cancel_or_defer("op-r").unwrap();
         let mut got = vec![];
         while got.len() < 2 {
@@ -2037,7 +2066,22 @@ mod tests {
         }
         assert_eq!(got, [Msg::Cancel { id: "op-r".into() }, Msg::Follow { id: "op-r".into(), from_seq: u64::MAX }]);
         tokio::time::sleep(Duration::from_millis(300)).await; // the refusal has arrived
+        (tmp, r)
+    }
+
+    #[tokio::test]
+    async fn a_refused_follow_does_not_confirm_a_cancel() {
+        let (_tmp, r) = refusing_follow("follow refused: this connection already runs 64 follows").await;
         assert!(r.pending_dir().join("op-r").exists(), "a refusal is no confirmation");
+    }
+
+    /// A follow's `forbidden:` result alone (no `cancel <id>: forbidden:` before it) keeps both too.
+    #[tokio::test]
+    async fn a_forbidden_follow_does_not_confirm_a_cancel() {
+        let (_tmp, r) = refusing_follow("forbidden: op op-r belongs to another laptop").await;
+        let why = std::fs::read_to_string(r.pending_dir().join("op-r")).expect("still pending");
+        assert!(why.starts_with("worker busy refused: forbidden: op op-r belongs to another laptop") && why.contains("stays pending"), "{why}");
+        assert_eq!(r.load_state("op-r").unwrap().next, 3, "the seq stays");
     }
 
     #[tokio::test]
