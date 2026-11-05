@@ -2999,7 +2999,9 @@ fn jobs_to_recover(root: &std::path::Path, ps: &str) -> Vec<String> {
 /// Tests: runs once in the next `step_cancellable` on the root it names, after the run's op
 /// cancel is durable and before DONE is saved; an error there stands for a crash at that point.
 #[cfg(test)]
-pub(crate) static STOP_HANDOFF: std::sync::Mutex<Option<(PathBuf, Box<dyn FnOnce() -> Result<()> + Send>)>> = std::sync::Mutex::new(None);
+pub(crate) static STOP_HANDOFF: std::sync::Mutex<Option<(PathBuf, StopHook)>> = std::sync::Mutex::new(None);
+#[cfg(test)]
+pub(crate) type StopHook = Box<dyn FnOnce() -> Result<()> + Send>;
 
 /// A `host_wait` card's title, by the wait's reason (`HostWait.why`, read after "worker <host>
 /// is"): a worker updating dat answers, just not with work, so it isn't "not answering".
