@@ -1,8 +1,9 @@
 //! Test helpers for the update module: throwaway minisign keys generated at run time (decision 7).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{Cursor, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -10,6 +11,7 @@ use sha2::Digest;
 
 use crate::executor::BoxFut;
 use crate::update::fetch::{release_url, Fetch, FetchError};
+use crate::update::sys::{Docker, Systemd};
 use crate::update::manifest::{Asset, Manifest, MANIFEST, SIGNATURE, TARGET};
 use crate::update::version::Release;
 
@@ -145,4 +147,152 @@ pub fn publish(fetch: &FakeFetch, source: &str, key: &TestKey, version: &str, tg
     fetch.put(&release_url(source, &v, MANIFEST), json);
     fetch.put(&release_url(source, &v, &m.assets[0].name), tgz.to_vec());
     m
+}
+
+/// Tags -> (image id, dat.setup label), in memory. Builds succeed unless `fail_build` names the image.
+pub struct FakeDocker {
+    pub tags: Mutex<BTreeMap<String, (String, String)>>,
+    pub calls: Mutex<Vec<String>>,
+    pub fail_build: Mutex<HashMap<String, VecDeque<String>>>,
+}
+
+#[allow(dead_code)] // used by Task 3
+impl FakeDocker {
+    pub fn new() -> FakeDocker {
+        FakeDocker { tags: Mutex::new(BTreeMap::new()), calls: Mutex::new(Vec::new()), fail_build: Mutex::new(HashMap::new()) }
+    }
+
+    /// `tag` points at a fresh id labelled `label`.
+    pub fn put(&self, tag: &str, label: &str) -> String {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = format!("sha256:{:064x}", NEXT.fetch_add(1, Ordering::SeqCst));
+        self.tags.lock().unwrap().insert(tag.into(), (id.clone(), label.into()));
+        id
+    }
+
+    /// The next builds of `image` fail with these output tails, in order.
+    pub fn fail_next(&self, image: &str, tails: &[&str]) {
+        self.fail_build.lock().unwrap().entry(image.into()).or_default().extend(tails.iter().map(|t| t.to_string()));
+    }
+}
+
+impl Docker for FakeDocker {
+    fn build<'a>(&'a self, _root: &'a Path, image: &'a str, tag: &'a str, digest: &'a str, _tar: &'a [u8],
+        emit: &'a (dyn Fn(&str) + Send + Sync)) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            let failure = self.fail_build.lock().unwrap().get_mut(image).and_then(VecDeque::pop_front);
+            if let Some(tail) = failure {
+                emit(&tail);
+                anyhow::bail!("{tail}");
+            }
+            emit(&format!("built {tag}"));
+            self.put(tag, digest);
+            self.calls.lock().unwrap().push(format!("build {tag}"));
+            Ok(())
+        })
+    }
+
+    fn tag(&self, src: &str, dst: &str) -> anyhow::Result<()> {
+        self.calls.lock().unwrap().push(format!("tag {src} {dst}"));
+        let mut tags = self.tags.lock().unwrap();
+        let entry = tags.get(src).cloned().ok_or_else(|| anyhow::anyhow!("No such image: {src}"))?;
+        tags.insert(dst.into(), entry);
+        Ok(())
+    }
+
+    fn untag(&self, tag: &str) -> anyhow::Result<()> {
+        self.calls.lock().unwrap().push(format!("untag {tag}"));
+        self.tags.lock().unwrap().remove(tag);
+        Ok(())
+    }
+
+    fn label(&self, tag: &str) -> anyhow::Result<Option<String>> {
+        Ok(self.tags.lock().unwrap().get(tag).map(|(_, l)| l.clone()))
+    }
+
+    fn id(&self, tag: &str) -> anyhow::Result<Option<String>> {
+        Ok(self.tags.lock().unwrap().get(tag).map(|(i, _)| i.clone()))
+    }
+
+    fn tags(&self, image: &str, prefix: &str) -> anyhow::Result<Vec<String>> {
+        let head = format!("{image}:");
+        Ok(self.tags.lock().unwrap().keys().filter_map(|t| t.strip_prefix(&head)).filter(|t| t.starts_with(prefix)).map(str::to_owned).collect())
+    }
+}
+
+/// What a fake `systemctl restart|start` runs for each unit.
+pub type RestartHook = Box<dyn Fn(&str) + Send + Sync>;
+
+/// Records every call; `active` units; `on_restart` runs on `systemctl restart|start` (tests write a
+/// health marker there).
+pub struct FakeSystemd {
+    pub calls: Mutex<Vec<String>>,
+    pub active: Mutex<BTreeSet<String>>,
+    pub linger: Option<bool>,
+    pub unit_dir: PathBuf,
+    pub journal: String,
+    pub on_restart: Mutex<Option<RestartHook>>,
+    pub fail_run: AtomicBool,
+}
+
+impl FakeSystemd {
+    pub fn new(unit_dir: PathBuf) -> FakeSystemd {
+        FakeSystemd {
+            calls: Mutex::new(Vec::new()),
+            active: Mutex::new(BTreeSet::new()),
+            linger: Some(true),
+            unit_dir,
+            journal: String::new(),
+            on_restart: Mutex::new(None),
+            fail_run: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Systemd for FakeSystemd {
+    fn systemctl(&self, args: &[&str]) -> anyhow::Result<()> {
+        self.calls.lock().unwrap().push(format!("systemctl {}", args.join(" ")));
+        let units = || args.iter().skip(1).filter(|a| !a.starts_with('-')).map(|a| a.to_string()).collect::<Vec<_>>();
+        match args.first().copied() {
+            Some("restart" | "start") => {
+                for u in units() {
+                    self.active.lock().unwrap().insert(u.clone());
+                    if let Some(f) = self.on_restart.lock().unwrap().as_ref() {
+                        f(&u);
+                    }
+                }
+            }
+            Some("stop") => {
+                for u in units() {
+                    self.active.lock().unwrap().remove(&u);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn is_active(&self, unit: &str) -> bool {
+        self.active.lock().unwrap().contains(unit)
+    }
+
+    fn run_transient(&self, unit: &str, _env: &[(String, String)], argv: &[String]) -> anyhow::Result<()> {
+        self.calls.lock().unwrap().push(format!("run {unit} {}", argv.join(" ")));
+        if self.fail_run.load(Ordering::SeqCst) {
+            anyhow::bail!("systemd-run for {unit} failed");
+        }
+        Ok(())
+    }
+
+    fn journal_tail(&self, _unit: &str, _n: usize) -> String {
+        self.journal.clone()
+    }
+
+    fn linger(&self) -> Option<bool> {
+        self.linger
+    }
+
+    fn unit_dir(&self) -> PathBuf {
+        self.unit_dir.clone()
+    }
 }

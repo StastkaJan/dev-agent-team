@@ -27,30 +27,29 @@ pub fn relay_init(root: &Path, url: &str, force: bool) -> Result<String> {
     let cfg = files::RelayCfg { url: url.to_string(), secret, token: old.and_then(|o| o.token) };
     let room = cfg.room()?;
     files::write_relay(root, &cfg)?;
-    Ok(format!("relay {url}\nroom {room}\non the relay: --allow-room {room}\n{}", restart_connector()))
+    Ok(format!("relay {url}\nroom {room}\non the relay: --allow-room {room}\n{}", restart_connector(&real_systemd())))
 }
 
-const CONNECTOR_UNIT: &str = "dat-worker-connector.service";
+use crate::update::sys::{RealSystemd, Systemd, CONNECTOR_UNIT, DAEMON_UNIT};
+
+/// The user's real systemd, for the commands that run on the worker (never built by a test).
+fn real_systemd() -> RealSystemd {
+    RealSystemd { home: std::env::var_os("HOME").map(Into::into).unwrap_or_default() }
+}
 
 /// `systemctl --user restart dat-worker-connector.service` when that unit is active; else the
 /// line to print. Tests never run `systemctl` (they must not restart a developer's real unit).
-pub fn restart_connector() -> String {
+pub fn restart_connector(sys: &dyn Systemd) -> String {
     let by_hand = "restart the connector (`dat worker connector serve`)".to_string();
-    if cfg!(test) {
+    if cfg!(test) || !sys.is_active(CONNECTOR_UNIT) {
         return by_hand;
     }
-    let systemctl = |args: &[&str]| std::process::Command::new("systemctl").arg("--user").args(args).status().is_ok_and(|s| s.success());
-    if !systemctl(&["is-active", "--quiet", CONNECTOR_UNIT]) {
-        return by_hand;
-    }
-    if systemctl(&["restart", CONNECTOR_UNIT]) {
+    if sys.systemctl(&["restart", CONNECTOR_UNIT]).is_ok() {
         "restarted dat-worker-connector".into()
     } else {
         format!("`systemctl --user restart {CONNECTOR_UNIT}` failed: {by_hand}")
     }
 }
-
-const DAEMON_UNIT: &str = "dat-worker.service";
 
 /// The units' text, paths checked as `dat remote serve --systemd` checks them; without touching systemd.
 pub fn units(root: &Path, dat: &Path) -> Result<Vec<(&'static str, String)>> {
@@ -106,40 +105,28 @@ fn write_units(dir: &Path, units: &[(&'static str, String)]) -> Result<Vec<Strin
 pub async fn systemd(root: &Path, dat: &Path) -> Result<String> {
     let seen = super::probe_daemon(root).await;
     let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME is not set"))?;
-    let systemctl = |args: &[&str]| -> Result<()> {
-        let st = std::process::Command::new("systemctl").arg("--user").args(args).status().map_err(|e| anyhow!("can't run systemctl: {e}"))?;
-        if !st.success() {
-            bail!("systemctl --user {} failed ({st})", args.join(" "));
-        }
-        Ok(())
-    };
-    let mut out = systemd_with(root, dat, &seen, Path::new(&home), &systemctl)?;
-    match std::env::var("USER").ok().filter(|u| !u.is_empty()) {
-        None => out.push("USER is not set: check linger yourself (`loginctl enable-linger <user>`), or the worker goes offline when you log out".into()),
-        Some(user) => {
-            let linger = std::process::Command::new("loginctl").args(["show-user", &user, "--property=Linger", "--value"]).output();
-            if linger.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "yes") {
-                out.push("linger is on".into());
-            } else {
-                out.push("without linger the worker goes offline when you log out: `loginctl enable-linger $USER`".into());
-            }
-        }
+    let sys = RealSystemd { home: home.into() };
+    let mut out = systemd_with(root, dat, &seen, &sys)?;
+    match sys.linger() {
+        Some(true) => out.push("linger is on".into()),
+        Some(false) => out.push("without linger the worker goes offline when you log out: `loginctl enable-linger $USER`".into()),
+        None => out.push("can't tell whether linger is on: check it yourself (`loginctl enable-linger <user>`), or the worker goes offline when you log out".into()),
     }
     Ok(out.join("\n"))
 }
 
-/// `systemd`'s units and `systemctl` runs, with what daemon.sock said (`seen`), `home` and
-/// `systemctl` given: tests run no systemctl and touch no real service.
-fn systemd_with(root: &Path, dat: &Path, seen: &super::DaemonSeen, home: &Path, systemctl: &dyn Fn(&[&str]) -> Result<()>) -> Result<Vec<String>> {
+/// `systemd`'s units and `systemctl` runs, with what daemon.sock said (`seen`) and the systemd
+/// given: tests pass a fake and touch no real service.
+fn systemd_with(root: &Path, dat: &Path, seen: &super::DaemonSeen, sys: &dyn Systemd) -> Result<Vec<String>> {
     // `enable --now` leaves a running daemon as it is: one that can't serve connector.sock
     // would keep the connector waiting.
     if let Some(why) = super::incompatible(seen) {
         bail!("{why}; then run `dat worker connector --systemd` again");
     }
     let units = units(root, dat)?;
-    let mut out = write_units(&home.join(".config/systemd/user"), &units)?;
+    let mut out = write_units(&sys.unit_dir(), &units)?;
     for args in [&["daemon-reload"][..], &["enable", "--now", DAEMON_UNIT, CONNECTOR_UNIT]] {
-        systemctl(args)?;
+        sys.systemctl(args)?;
     }
     out.push(format!("{DAEMON_UNIT} and {CONNECTOR_UNIT} enabled"));
     Ok(out)
@@ -184,7 +171,7 @@ async fn tell_connector(root: &Path) -> String {
     match ctl::notify_changed(root).await {
         Ok(true) => "the connector closed its connections".into(),
         Ok(false) => "the connector isn't running; it reads the file when it starts".into(),
-        Err(e) => format!("the connector didn't confirm ({e:#}): {}", restart_connector()),
+        Err(e) => format!("the connector didn't confirm ({e:#}): {}", restart_connector(&real_systemd())),
     }
 }
 
@@ -265,7 +252,7 @@ pub async fn rekey(root: &Path, keep_ops: bool, yes: bool) -> Result<String> {
     };
     let mut out = vec![format!("removed {} controller(s); new worker key {fp}", keys.len()), tell_connector(root).await];
     cancel_ops(root, &keys, keep_ops, &mut out).await?;
-    out.push(tokio::task::spawn_blocking(restart_connector).await?);
+    out.push(tokio::task::spawn_blocking(|| restart_connector(&real_systemd())).await?);
     out.push("every laptop pairs again (`dat worker pair`)".into());
     Ok(out.join("\n"))
 }
@@ -608,18 +595,14 @@ mod tests {
     #[test]
     fn systemd_beside_an_older_daemon_says_so_and_touches_nothing() {
         let (root, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let ran = std::cell::RefCell::new(vec![]);
-        let systemctl = |args: &[&str]| -> Result<()> {
-            ran.borrow_mut().push(args.join(" "));
-            Ok(())
-        };
+        let sys = crate::update::testing::FakeSystemd::new(home.path().join(".config/systemd/user"));
         let seen = super::super::DaemonSeen::Speaks(2);
-        let e = systemd_with(root.path(), Path::new("/usr/bin/dat"), &seen, home.path(), &systemctl).unwrap_err().to_string();
+        let e = systemd_with(root.path(), Path::new("/usr/bin/dat"), &seen, &sys).unwrap_err().to_string();
         assert!(e.contains("an older dat worker daemon is running for this root") && e.contains("systemctl --user restart dat-worker"), "{e}");
-        assert!(ran.borrow().is_empty() && !home.path().join(".config").exists());
+        assert!(sys.calls.lock().unwrap().is_empty() && !home.path().join(".config").exists());
         let seen = super::super::DaemonSeen::Speaks(crate::worker::proto::VERSION);
-        systemd_with(root.path(), Path::new("/usr/bin/dat"), &seen, home.path(), &systemctl).unwrap();
-        assert_eq!(*ran.borrow(), ["daemon-reload", "enable --now dat-worker.service dat-worker-connector.service"]);
+        systemd_with(root.path(), Path::new("/usr/bin/dat"), &seen, &sys).unwrap();
+        assert_eq!(*sys.calls.lock().unwrap(), ["systemctl daemon-reload", "systemctl enable --now dat-worker.service dat-worker-connector.service"]);
         assert!(home.path().join(".config/systemd/user/dat-worker-connector.service").exists());
     }
 
