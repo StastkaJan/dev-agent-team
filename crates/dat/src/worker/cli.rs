@@ -690,6 +690,34 @@ mod tests {
         assert_eq!(controllers(&w).len(), 1, "the worker still has this laptop");
     }
 
+    /// Cancels queued for a paired worker live under its name: a rename would strand them, so
+    /// it is refused until they went out.
+    #[tokio::test]
+    async fn a_paired_worker_with_pending_cancels_cant_be_renamed() {
+        let (laptop, conn, w) = laptop_and_worker().await;
+        let (code, owner) = crate::worker::testing::owner_confirms(w.root.path(), false, vec![true]).await;
+        add_paired(laptop.path(), &conn, "desk", &code.encode(), 1, false).await.unwrap();
+        owner.await.unwrap();
+        let pending = laptop.path().join("data/workers/desk/pending-cancels");
+        std::fs::create_dir_all(&pending).unwrap();
+        std::fs::write(pending.join("op-a"), "").unwrap();
+        std::fs::write(pending.join("op-b"), "").unwrap();
+        let v = settings::workers_read(laptop.path()).unwrap();
+        let mut rows = v["workers"].as_array().unwrap().clone();
+        rows[0]["name"] = json!("desk2");
+        let save = json!({"profile": v["profile"], "revision": v["revision"], "workers": rows});
+        let e = settings::apply(laptop.path(), &conn, "workers-save", save.clone()).await.unwrap_err();
+        let e = format!("{e:#}");
+        assert!(e.contains("desk has 2 cancels waiting to be delivered"), "{e}");
+        assert!(e.contains("dat worker rm desk"), "{e}");
+        assert_eq!(settings::workers_read(laptop.path()).unwrap()["workers"][0]["name"], json!("desk"), "nothing saved");
+        // Delivered: the rename goes through and keeps the pairing.
+        std::fs::remove_dir_all(&pending).unwrap();
+        let out = settings::apply(laptop.path(), &conn, "workers-save", save).await.unwrap();
+        assert_eq!(out["workers"][0]["name"], json!("desk2"));
+        assert_eq!(controllers(&w).len(), 1);
+    }
+
     /// Decision 14: another profile of this root still uses the worker: no `unpair`.
     #[tokio::test]
     async fn rm_keeps_the_pairing_another_profile_uses() {

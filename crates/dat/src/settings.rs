@@ -309,6 +309,11 @@ pub fn run_on_refs(root: &Path, profile: &str, local_profile: &str) -> Result<BT
     Ok(refs)
 }
 
+/// How many cancels wait to go out to worker `name` (`RemoteExecutor`'s pending-cancel files).
+fn pending_cancels(root: &Path, name: &str) -> usize {
+    std::fs::read_dir(root.join("data/workers").join(name).join("pending-cancels")).map_or(0, |d| d.count())
+}
+
 pub fn workers_save(root: &Path, conn: &Connection, input: Value) -> Result<Value> {
     workers_save_dropping(root, conn, input).map(|(v, _)| v)
 }
@@ -342,9 +347,15 @@ pub fn workers_save_dropping(root: &Path, conn: &Connection, input: Value) -> Re
                 bail!("worker {n} is the run_on default in {}: change that first", refs.join(", "));
             }
             // A row saved under another name with the same key (a rename) keeps the pairing.
-            if let Some(p) = old.paired.as_ref().filter(|p| !want.values().any(|w| w.paired.as_ref().is_some_and(|q| q.key == p.key))) {
+            let renamed = old.paired.as_ref().is_some_and(|p| want.values().any(|w| w.paired.as_ref().is_some_and(|q| q.key == p.key)));
+            if let Some(p) = old.paired.as_ref().filter(|_| !renamed) {
                 unpaired.push((n.clone(), p.clone()));
             }
+            // Cancels queued for it are kept under its name: renamed, they would never go out.
+            let cancels = pending_cancels(root, &n);
+            ensure!(!renamed || cancels == 0, "{n} has {cancels} cancel{} waiting to be delivered: rename it after they go out \
+                (keep `dat serve` running until it answers), or remove it with `dat worker rm {n}` and pair it again under the new name",
+                if cancels == 1 { "" } else { "s" });
         }
         if want.get(&n).is_some_and(|w| w.root == old.root) {
             continue;
