@@ -106,8 +106,8 @@ export default function IssueDetail({ issueKey, onBack }: { issueKey: string; on
         <dt>Worktree</dt><dd><code>{ctx.worktree ?? "–"}</code></dd>
         <dt>Machine</dt>
         <dd>
-          {ctx.worker ? <>worker <code>{ctx.worker}</code></> : "this laptop"}
-          {ctx.worker && d.worker_link?.via && <span className="muted"> · {viaText(d.worker_link, Date.now() / 1000)}</span>}
+          {d.worker ? <>worker <code>{d.worker}</code></> : "this laptop"}
+          {d.worker && d.worker_link?.via && <span className="muted"> · {viaText(d.worker_link, Date.now() / 1000)}</span>}
           {d.cancel_pending && (d.cancel_pending_why
             ? <div className="stale small">
               Stopped here; {d.cancel_pending} refused the cancel, which stays pending (reconnecting alone won't send it): {d.cancel_pending_why}

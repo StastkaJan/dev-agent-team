@@ -47,6 +47,8 @@ export interface IssueDetail {
   tokens: { input: number; output: number; cache_read: number; cache_write: number; total: number };
   quota: [number, number];
   models: Record<string, { input: number; output: number; cache_read: number; cache_write: number; cost_usd: number; jobs: number }>;
+  /** The run's machine when it is a worker: its own, else the one its op (running or stopped) names. */
+  worker?: string | null;
   /** The run's worker's last connection (`link.json`): the path and when, unix seconds. */
   worker_link?: { via?: string; at?: number } | null;
   /** The worker whose cancel for this stopped run hasn't gone out yet. */

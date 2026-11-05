@@ -64,6 +64,9 @@ pub struct IssueDetail {
     pub models: Value,
     /// Estimated [5 h, weekly] quota percentage points (dat_core::quota).
     pub quota: [f64; 2],
+    /// The worker the run is on: its own, else the one its op (running or stopped) names;
+    /// none for this laptop.
+    pub worker: Option<String>,
     /// The run's worker's last connection: `{"via": "direct"|"relay", "at": <unix s>}`.
     pub worker_link: Option<Value>,
     /// The worker whose pending cancel of this run's stopped op hasn't been delivered yet.
@@ -318,8 +321,9 @@ impl Host {
         let models = issue_models(&c, &key).map_err(|e| e.to_string())?;
         let ctx: Value = serde_json::from_str(&ctx).unwrap_or(Value::Null);
         let workers = self.root.join("data/workers");
-        let worker = ctx["worker"].as_str().or_else(|| ctx["remote_op"]["worker"].as_str()).or_else(|| ctx["stopped_op"]["worker"].as_str()).filter(|w| crate::cli::worker_name(w).is_ok());
-        let worker_link = worker.and_then(|w| serde_json::from_slice::<Value>(&std::fs::read(workers.join(w).join("link.json")).ok()?).ok());
+        let worker = ctx["worker"].as_str().or_else(|| ctx["remote_op"]["worker"].as_str()).or_else(|| ctx["stopped_op"]["worker"].as_str()).filter(|w| crate::cli::worker_name(w).is_ok())
+            .map(String::from);
+        let worker_link = worker.as_deref().and_then(|w| serde_json::from_slice::<Value>(&std::fs::read(workers.join(w).join("link.json")).ok()?).ok());
         let pending = ctx["stopped_op"]["worker"].as_str().zip(ctx["stopped_op"]["op"].as_str())
             .filter(|(w, op)| crate::cli::worker_name(w).is_ok() && crate::cli::worker_name(op).is_ok())
             .map(|(w, op)| (w, workers.join(w).join("pending-cancels").join(op)))
@@ -338,6 +342,7 @@ impl Host {
             tokens,
             models,
             quota: quota_total,
+            worker,
             worker_link,
             cancel_pending,
             cancel_pending_why,
@@ -578,6 +583,13 @@ mod tests {
         assert!(long.ends_with('…') && long.chars().count() == 501, "{}", long.chars().count());
         std::fs::remove_file(dir.join("pending-cancels/op-1")).unwrap();
         assert_eq!(t.host.issue_detail("W-1".into()).unwrap().cancel_pending, None, "delivered");
+        assert_eq!(t.host.issue_detail("W-1".into()).unwrap().worker.as_deref(), Some("desk"));
+        // A run stopped before placement: only its op names the worker, and its machine is that one.
+        t.sql(r#"INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('W-2', 'DONE', 1, 1, '{"stopped_op":{"op":"op-2","worker":"desk"}}'),
+                   ('L-1', 'DONE', 1, 1, '{}')"#);
+        let d = t.host.issue_detail("W-2".into()).unwrap();
+        assert_eq!((d.worker.as_deref(), d.worker_link.is_some()), (Some("desk"), true));
+        assert_eq!(t.host.issue_detail("L-1".into()).unwrap().worker, None, "this laptop");
     }
 
     #[test]
