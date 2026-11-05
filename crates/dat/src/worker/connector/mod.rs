@@ -1665,7 +1665,7 @@ mod tests {
             c.recv().await;
             // The raw link was just heard from: the worker's silence limit doesn't close it first.
             link::send_ctl(&mut raw, &Ctl::Ping(1)).await.unwrap();
-            assert_eq!(tokio::time::timeout(Duration::from_secs(5), link::recv_ctl(&mut raw)).await.unwrap().unwrap(), Some(Ctl::Pong(1)));
+            assert_eq!(tokio::time::timeout(Duration::from_secs(5), link::tests::pong(&mut raw)).await.unwrap(), 1);
             tokio::time::timeout(Duration::from_secs(20), cli::rekey(w.root.path(), keep_ops, true)).await.unwrap().unwrap();
             let e = tokio::time::timeout(Duration::from_secs(5), raw.recv()).await.expect("the old link closes").unwrap_err();
             assert!(e.downcast_ref::<dat_remote::ws::Refused>().is_some_and(|r| r.0 == "unknown controller"), "{e:#}");

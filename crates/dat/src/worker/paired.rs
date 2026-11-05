@@ -126,7 +126,8 @@ pub fn clear_direct_failed(root: &Path, name: &str) {
 /// What a dial or handshake failure means (decision 4), by type: a hello refusal is the
 /// worker's (`worker::refusal`); a pin that isn't the worker's is `KeyMismatch`; a 4401 by its
 /// reason (sent before Noise, so a relay can forge it: the escalations' texts say so, and any
-/// other reason is cleaned and capped); a relay that turned the dial away, a daemon that isn't there, and anything else
+/// other reason is cleaned and capped. A stated limit: a relay, trusted for availability only
+/// (spec §7.1), can turn an outage into a false escalation this way, never gain authority); a relay that turned the dial away, a daemon that isn't there, and anything else
 /// (a dial or timeout error) is `WorkerOffline`. `relay`: the entry has a relay (the error
 /// is that leg's then).
 pub fn classify(name: &str, relay: bool, e: anyhow::Error) -> anyhow::Error {
@@ -678,24 +679,9 @@ mod tests {
     }
 
     async fn front(relay: std::net::SocketAddr, rate: u64, delay: Duration) -> Front {
-        front_with(relay, rate, delay, None).await
-    }
-
-    /// `front`; with `mss`, the laptop's leg uses segments of at most that many bytes, as over
-    /// a WAN. Loopback's 64 KiB segments let the laptop's kernel grow its send buffer to MiBs,
-    /// all of it queued ahead of the pump's next ping.
-    async fn front_with(relay: std::net::SocketAddr, rate: u64, delay: Duration, mss: Option<u32>) -> Front {
         // Small socket buffers: the shaper, not the kernel, decides when a write is through.
         let s = tokio::net::TcpSocket::new_v4().unwrap();
         s.set_recv_buffer_size(64 << 10).unwrap();
-        if let Some(mss) = mss {
-            use std::os::fd::AsRawFd;
-            let v = mss as libc::c_int;
-            // SAFETY: a valid socket fd and a c_int option value of the size passed.
-            let r = unsafe { libc::setsockopt(s.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_MAXSEG, (&v as *const libc::c_int).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t) };
-            assert_eq!(r, 0, "TCP_MAXSEG: {}", std::io::Error::last_os_error());
-        }
         s.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let l = s.listen(16).unwrap();
         let addr = l.local_addr().unwrap();
@@ -778,16 +764,15 @@ mod tests {
     /// T5: one outgoing line that takes longer than the paired silence limit (5 s in tests) to
     /// cross a throttled link, through the real pump. The RPC's pings wait behind it in the
     /// connection's writer, so the daemon's pongs and its reply wait too: the line clock stalls
-    /// past the limit. The pump's own pings go out between the line's frames, and the
-    /// connector's pongs keep `heard` moving, so the watchdog keeps the same connection.
+    /// past the limit. So do the pump's own pings, behind the laptop kernel's send buffer (MiBs
+    /// on loopback). The connector's own pings come down the other direction and keep `heard`
+    /// moving, so the watchdog keeps the same connection.
     #[tokio::test]
     async fn a_line_longer_than_the_silence_limit_keeps_its_connection() {
         let (laptop, w) = laptop_and_worker().await;
-        // About 8 s for the line. On loopback's own segment size the laptop's kernel queues
-        // MiBs ahead of each ping, and a pong takes longer than the limit (spec §6.2's
-        // assumption: what's queued ahead of a ping crosses within the limit).
-        let f = front_with(w.relay_addr().unwrap(), 384 << 10, Duration::from_millis(100), Some(1400)).await;
-        let pad = 3 << 20;
+        let f = front(w.relay_addr().unwrap(), 384 << 10, Duration::from_millis(100)).await;
+        let pad = 3 << 20; // about 8 s
+
         let r = executor(laptop.path(), through(&w, &f));
         r.probe(Duration::from_secs(30)).await.unwrap();
         let conn = r.live_conn().unwrap();
@@ -820,7 +805,7 @@ mod tests {
         let limit = crate::worker::remote::PAIRED_SILENCE_LIMIT.as_millis() as u64;
         eprintln!("long line: {:?}; line clock silent up to {line_silent} ms, decrypted clock at most {alive_age} ms old", t.elapsed());
         assert!(line_silent > limit, "the line clock alone would have tripped the watchdog: {line_silent} ms");
-        assert!(alive_age < limit, "connector pongs kept the clock moving: {alive_age} ms");
+        assert!(alive_age < limit, "the connector's pings kept the clock moving: {alive_age} ms");
         assert!(Arc::ptr_eq(&conn, &r.live_conn().expect("still connected")) && !conn.is_dead(), "the same connection throughout");
     }
 

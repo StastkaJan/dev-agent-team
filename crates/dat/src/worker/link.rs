@@ -267,6 +267,8 @@ async fn worker_up<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 Ok(Ctl::Ping(n)) => {
                     let _ = replies.try_send(Down::Pong(n));
                 }
+                // A laptop answering this side's pings: decrypting it was the point.
+                Ok(Ctl::Pong(_)) => {}
                 Ok(Ctl::Eof(true)) if !eof => {
                     eof = true;
                     queue.close();
@@ -287,7 +289,9 @@ async fn worker_write(queue: Arc<ByteQueue>, mut w: tokio::net::unix::OwnedWrite
     w.shutdown().await
 }
 
-/// Daemon → laptop, plus pongs and the pump's orders. The only task that awaits `tx.send`.
+/// Daemon → laptop, plus pongs, its own `ping` every `PING_EVERY` and the pump's orders. The
+/// only task that awaits `tx.send`. The pings go down whatever waits up (spec §4.2 step 6): a
+/// laptop whose own pings sit behind a long outgoing line still hears the worker.
 async fn worker_down<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut tx: SecureTx<S>,
     mut r: tokio::net::unix::OwnedReadHalf,
@@ -295,8 +299,14 @@ async fn worker_down<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 ) -> Option<SecureTx<S>> {
     let mut buf = vec![0u8; MAX_STREAM];
     let mut eof = false;
+    let mut pings = 0u64;
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY);
     loop {
         let f = tokio::select! {
+            _ = tick.tick() => {
+                pings += 1;
+                frame(&Ctl::Ping(pings))
+            }
             n = r.read(&mut buf), if !eof => match n {
                 Ok(0) => {
                     eof = true;
@@ -456,7 +466,9 @@ async fn client_down<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 }
             }
             Ok(Some(Frame::Json(v))) => match parse(v) {
-                Ok(Ctl::Pong(_)) => {}
+                // The connector's own pings (spec §4.2 step 6) only advance `heard`, above: a
+                // pong would wait up behind whatever the laptop sends.
+                Ok(Ctl::Pong(_) | Ctl::Ping(_)) => {}
                 Ok(Ctl::Eof(true)) => {
                     let _ = w.shutdown().await;
                     let _ = half.send(()).await;
@@ -706,7 +718,7 @@ pub async fn unpair_client(eps: &Endpoints, key: &[u8; 32], me: &Keypair) -> Res
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use dat_remote::noise::{Keypair, Purpose};
     use dat_remote::wire::Frame;
@@ -741,6 +753,17 @@ mod tests {
     }
 
     const T: Duration = Duration::from_secs(5);
+
+    /// The next pong, past the connector's own pings.
+    pub(crate) async fn pong<L: Link>(s: &mut Secure<L>) -> u64 {
+        loop {
+            match recv_ctl(s).await.unwrap() {
+                Some(Ctl::Ping(_)) => continue,
+                Some(Ctl::Pong(n)) => return n,
+                other => panic!("{other:?}"),
+            }
+        }
+    }
 
     #[test]
     fn connector_messages_have_fixed_spellings() {
@@ -828,9 +851,59 @@ mod tests {
         let (_d, sock) = tokio::net::UnixStream::pair().unwrap();
         let wp = tokio::spawn(worker_pump(worker, sock, std::future::pending()));
         send_ctl(&mut laptop, &Ctl::Ping(7)).await.unwrap();
-        assert_eq!(tokio::time::timeout(T, recv_ctl(&mut laptop)).await.unwrap().unwrap(), Some(Ctl::Pong(7)));
+        assert_eq!(tokio::time::timeout(T, pong(&mut laptop)).await.unwrap(), 7);
         wp.abort();
         let _ = wp.await;
+    }
+
+    /// Spec §4.2 step 6, both ways: the connector pings the laptop every `PING_EVERY` on its
+    /// own, also while the laptop's bytes (and pings) wait behind a full queue toward a daemon
+    /// that doesn't read: the laptop still hears the worker (R1c G9).
+    #[tokio::test]
+    async fn the_connector_pings_while_its_up_queue_is_full() {
+        let (laptop, worker) = secure_pair().await;
+        let (sock_daemon, sock_conn) = tokio::net::UnixStream::pair().unwrap();
+        let wp = tokio::spawn(worker_pump(worker, sock_conn, std::future::pending()));
+        let (mut tx, mut rx) = laptop.split();
+        let sent = Arc::new(AtomicU64::new(0));
+        let s2 = sent.clone();
+        let up = tokio::spawn(async move {
+            loop {
+                if tx.send(&Frame::Stream(vec![1u8; 32 << 10])).await.is_err() {
+                    return;
+                }
+                s2.fetch_add(32 << 10, Ordering::SeqCst);
+            }
+        });
+        // The queue (8 MiB) and every buffer on the way are full: the laptop's sends stall.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let before = sent.load(Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if before > QUEUE_MAX as u64 && sent.load(Ordering::SeqCst) == before {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "the laptop's sends never stalled");
+        }
+        let mut pings = vec![];
+        while pings.len() < 3 {
+            match tokio::time::timeout(T, rx.recv()).await.expect("a ping within 5 s").unwrap() {
+                Some(Frame::Json(v)) => match parse(v).unwrap() {
+                    Ctl::Ping(n) => pings.push(n),
+                    other => panic!("{other:?}"),
+                },
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(pings.windows(2).all(|w| w[0] < w[1]), "{pings:?}");
+        let stalled = sent.load(Ordering::SeqCst);
+        assert!(stalled > QUEUE_MAX as u64, "still stalled: {stalled}");
+        drop(sock_daemon);
+        for h in [wp.abort_handle(), up.abort_handle()] {
+            h.abort();
+        }
+        let _ = wp.await;
+        let _ = up.await;
     }
 
     #[tokio::test]

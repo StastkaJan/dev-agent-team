@@ -1025,7 +1025,6 @@ dependencies = [
  "dat-core",
  "dat-relay",
  "dat-remote",
- "libc",
  "qrcode",
  "reqwest 0.12.28",
  "rusqlite",
