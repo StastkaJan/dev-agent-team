@@ -101,14 +101,43 @@ impl Running {
     }
 }
 
+/// A driver's stop signal and the cancel flag of its fetch in flight. `stop` (supersede, cancel, `finish`) marks the
+/// driver stopped and sets the fetch's flag; a watcher's cut sets only the fetch's flag, so the driver goes on to end
+/// the attempt (and retries that ending on a local error). Each fetch try gets a fresh flag under the same mutex, so
+/// a stop never misses the fetch that runs.
+#[derive(Default)]
+struct Cancel {
+    stopped: AtomicBool,
+    fetch: Mutex<Arc<AtomicBool>>,
+}
+
+impl Cancel {
+    fn stop(&self) {
+        let fetch = self.fetch.lock().unwrap();
+        self.stopped.store(true, Ordering::SeqCst);
+        fetch.store(true, Ordering::SeqCst);
+    }
+
+    fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    /// The flag for the next fetch: already set when the driver was stopped.
+    fn fresh(&self) -> Arc<AtomicBool> {
+        let mut fetch = self.fetch.lock().unwrap();
+        *fetch = Arc::new(AtomicBool::new(self.stopped()));
+        fetch.clone()
+    }
+}
+
 /// The open attempt's driver task.
 #[allow(dead_code)] // `upgrade` is read by Task 4's driver
 struct Driver {
     id: String,
     generation: u64,
     abort: tokio::task::AbortHandle,
-    /// Set before the task is aborted (R2a decision 16: a running unpack removes its own partial).
-    cancel: Arc<AtomicBool>,
+    /// Stopped before the task is aborted (R2a decision 16: a running unpack removes its own partial).
+    cancel: Arc<Cancel>,
     /// Decision 10: an optional drain became needed.
     upgrade: mpsc::UnboundedSender<()>,
 }
@@ -264,7 +293,7 @@ impl Updater {
     /// Decision 9/21: cancel flag first, then abort, then the drain slot.
     fn stop_driver(&self, id: &str) {
         if let Some(d) = self.running.driver.lock().unwrap().take_if(|d| d.id == id) {
-            d.cancel.store(true, Ordering::SeqCst);
+            d.cancel.stop();
             d.abort.abort();
         }
         drop(self.running.drain.lock().unwrap().take_if(|d| d.0 == id));
@@ -295,18 +324,18 @@ impl Updater {
             return;
         }
         if let Some(old) = slot.take() {
-            old.cancel.store(true, Ordering::SeqCst);
+            old.cancel.stop();
             old.abort.abort();
         }
         let generation = self.running.generation.fetch_add(1, Ordering::SeqCst);
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(Cancel::default());
         let (upgrade, upgrades) = mpsc::unbounded_channel();
         let task = rt.spawn(self.clone().drive(id.to_string(), generation, cancel.clone(), upgrades));
         *slot = Some(Driver { id: id.to_string(), generation, abort: task.abort_handle(), cancel, upgrade });
     }
 
     /// The attempt's steps from its current one; ends at `Draining` (Task 4 goes on), or in fail/manual/abandon.
-    async fn drive(self: Arc<Self>, id: String, generation: u64, cancel: Arc<AtomicBool>, _upgrades: mpsc::UnboundedReceiver<()>) {
+    async fn drive(self: Arc<Self>, id: String, generation: u64, cancel: Arc<Cancel>, _upgrades: mpsc::UnboundedReceiver<()>) {
         self.steps(&id, &cancel).await;
         let mut slot = self.running.driver.lock().unwrap();
         if slot.as_ref().is_some_and(|d| d.generation == generation) {
@@ -317,13 +346,13 @@ impl Updater {
     /// Runs the steps until the attempt leaves the driver's hands. A local error (state.lock held too long, an
     /// unreadable state.json, a docker query) never ends the driver: it is noted in `last_error` when possible and
     /// the step is retried after a backoff; each step's own check of the 6 h bound still fails the attempt.
-    async fn steps(self: &Arc<Self>, id: &str, cancel: &Arc<AtomicBool>) {
+    async fn steps(self: &Arc<Self>, id: &str, cancel: &Cancel) {
         let mut delay = self.tuning.retry_first;
         loop {
             match self.step(id, cancel).await {
                 Ok(true) => delay = self.tuning.retry_first,
                 Ok(false) => return,
-                Err(_) if cancel.load(Ordering::SeqCst) => return,
+                Err(_) if cancel.stopped() => return,
                 Err(e) => {
                     #[cfg(test)]
                     self.running.errors.fetch_add(1, Ordering::SeqCst);
@@ -336,7 +365,7 @@ impl Updater {
     }
 
     /// One step from where the attempt is; `true` when it moved on.
-    async fn step(self: &Arc<Self>, id: &str, cancel: &Arc<AtomicBool>) -> anyhow::Result<bool> {
+    async fn step(self: &Arc<Self>, id: &str, cancel: &Cancel) -> anyhow::Result<bool> {
         let Some(a) = self.open(id)? else { return Ok(false) };
         #[cfg(test)]
         if self.running.stop_before == Some(a.step) {
@@ -469,7 +498,7 @@ impl Updater {
     }
 
     /// Step 1 with its retries; `true` once the attempt moved to `building`.
-    async fn fetch_step(self: &Arc<Self>, id: &str, cancel: &Arc<AtomicBool>) -> anyhow::Result<bool> {
+    async fn fetch_step(self: &Arc<Self>, id: &str, cancel: &Cancel) -> anyhow::Result<bool> {
         let mut delay = self.tuning.retry_first;
         loop {
             let Some(a) = self.open(id)? else { return Ok(false) };
@@ -484,8 +513,8 @@ impl Updater {
                     self.end(id, end).await?;
                     return Ok(false);
                 }
-                // A cancelled download is never a failure (R2a): whoever cancelled ends the attempt.
-                Err(_) if cancel.load(Ordering::SeqCst) => return Ok(false),
+                // A cancelled download is never a failure (R2a): whoever stopped the driver ends the attempt.
+                Err(_) if cancel.stopped() => return Ok(false),
                 Err(why) => {
                     self.note_error(id, why).await?;
                     self.back_off(&mut delay).await;
@@ -495,7 +524,7 @@ impl Updater {
     }
 
     /// Decision 25: a verified `releases/<to>` is reused; else the manifest, the policy, the tarball, the rename.
-    async fn download(self: &Arc<Self>, a: &Attempt, cancel: &Arc<AtomicBool>) -> Result<Got, String> {
+    async fn download(self: &Arc<Self>, a: &Attempt, cancel: &Cancel) -> Result<Got, String> {
         let to = Release::parse(&a.to).map_err(|e| format!("{e:#}"))?;
         if let Some(info) = self.layout.release_info(&to).filter(|i| Release::parse(&i.version).is_ok_and(|v| v == to)) {
             // A half-written partial of this attempt (a run killed before an earlier rename) goes now.
@@ -504,6 +533,7 @@ impl Updater {
         }
         let settings = settings::read(&self.root);
         let partial = self.layout.partial(&to, &a.id);
+        let cancel = cancel.fresh();
         let cut = |cut: Cut| {
             let _ = std::fs::remove_dir_all(&partial);
             Got::End(match cut {
@@ -511,7 +541,7 @@ impl Updater {
                 Cut::AutoOff => End::Abandon,
             })
         };
-        let m = match self.bounded(a, cancel, fetch_manifest(&*self.fetch, &settings.source, &to, &self.keys, &partial)).await {
+        let m = match self.bounded(a, &cancel, fetch_manifest(&*self.fetch, &settings.source, &to, &self.keys, &partial)).await {
             Err(c) => return Ok(cut(c)),
             Ok(Ok(m)) => m,
             Ok(Err(e)) => return classify(&to, &e),
@@ -520,7 +550,7 @@ impl Updater {
             let _ = std::fs::remove_dir_all(&partial);
             return Ok(Got::End(end));
         }
-        match self.bounded(a, cancel, fetch_release(&*self.fetch, &settings.source, &m, &partial, cancel.clone())).await {
+        match self.bounded(a, &cancel, fetch_release(&*self.fetch, &settings.source, &m, &partial, cancel.clone())).await {
             Err(c) => return Ok(cut(c)),
             Ok(Ok(())) => {}
             Ok(Err(e)) => return classify(&to, &e),
@@ -560,7 +590,7 @@ impl Updater {
     }
 
     /// Step 2 with its retries (decision 6); `true` once the attempt moved to `draining`.
-    async fn build_step(self: &Arc<Self>, id: &str, cancel: &Arc<AtomicBool>) -> anyhow::Result<bool> {
+    async fn build_step(self: &Arc<Self>, id: &str, cancel: &Cancel) -> anyhow::Result<bool> {
         let Some(a) = self.open(id)? else { return Ok(false) };
         let to = Release::parse(&a.to)?;
         let ctxs = match stage::contexts(&Install::Layout { layout: self.layout.clone(), version: to.clone() }) {
@@ -611,7 +641,7 @@ impl Updater {
                 stage::stage(&*self.docker, &self.root, &ctxs, &a.id, Some(&which), &mut record, &emit).await
             };
             let Err(e) = r else { return self.advance(id, Step::Draining).await };
-            if cancel.load(Ordering::SeqCst) || self.open(id)?.is_none() {
+            if cancel.stopped() || self.open(id)?.is_none() {
                 return Ok(false);
             }
             if unrecorded.load(Ordering::SeqCst) {
@@ -1147,7 +1177,7 @@ mod tests {
         fx.fetch.trickle(&fx.tarball_url("0.2.0"), tgz, Duration::from_millis(20));
         let a = fx.start(req("0.2.0", By::Controller)).await;
         fx.until_asked(&fx.tarball_url("0.2.0")).await;
-        let cancel = fx.up.running.driver.lock().unwrap().as_ref().unwrap().cancel.clone();
+        let cancel = fx.up.running.driver.lock().unwrap().as_ref().unwrap().cancel.fetch.lock().unwrap().clone();
         let seen = Arc::new(std::sync::Mutex::new(None));
         let s2 = seen.clone();
         *fx.fetch.on_drop.lock().unwrap() = Some(Box::new(move || *s2.lock().unwrap() = Some(cancel.load(Ordering::SeqCst))));
@@ -1212,6 +1242,29 @@ mod tests {
         let a = fx.until_step(Step::Draining).await;
         assert!(fx.state().failed.is_empty());
         assert_eq!(fx.staging(&a.id).len(), 5);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cut_whose_ending_times_out_once_still_ends_the_attempt() {
+        let fx = fixture();
+        fx.fetch.hang(&fx.url("0.2.0", MANIFEST));
+        fx.start(req("0.2.0", By::Controller)).await;
+        fx.until_asked(&fx.url("0.2.0", MANIFEST)).await;
+        fx.up.running.lock_wait_ms.store(50, Ordering::SeqCst);
+        let l = fx.layout.clone();
+        let held = tokio::task::spawn_blocking(move || state::lock(&l, Duration::ZERO).unwrap()).await.unwrap();
+        fx.clock.advance(SIX_H + Duration::from_secs(1));
+        for _ in 0..1000 {
+            if fx.up.running.errors.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(fx.up.running.errors.load(Ordering::SeqCst) > 0, "the ending never hit the held lock");
+        drop(held);
+        let s = fx.until_ended().await;
+        assert!(s.failed["0.2.0"].starts_with("couldn't download 0.2.0"), "{:?}", s.failed);
+        assert_eq!(fx.releases(), ["0.1.0"]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
