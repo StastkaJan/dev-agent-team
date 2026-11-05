@@ -628,9 +628,24 @@ mod tests {
     }
 
     async fn front(relay: std::net::SocketAddr, rate: u64, delay: Duration) -> Front {
+        front_with(relay, rate, delay, None).await
+    }
+
+    /// `front`; with `mss`, the laptop's leg uses segments of at most that many bytes, as over
+    /// a WAN. Loopback's 64 KiB segments let the laptop's kernel grow its send buffer to MiBs,
+    /// all of it queued ahead of the pump's next ping.
+    async fn front_with(relay: std::net::SocketAddr, rate: u64, delay: Duration, mss: Option<u32>) -> Front {
         // Small socket buffers: the shaper, not the kernel, decides when a write is through.
         let s = tokio::net::TcpSocket::new_v4().unwrap();
         s.set_recv_buffer_size(64 << 10).unwrap();
+        if let Some(mss) = mss {
+            use std::os::fd::AsRawFd;
+            let v = mss as libc::c_int;
+            // SAFETY: a valid socket fd and a c_int option value of the size passed.
+            let r = unsafe { libc::setsockopt(s.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_MAXSEG, (&v as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t) };
+            assert_eq!(r, 0, "TCP_MAXSEG: {}", std::io::Error::last_os_error());
+        }
         s.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let l = s.listen(16).unwrap();
         let addr = l.local_addr().unwrap();
@@ -708,6 +723,55 @@ mod tests {
         assert!(t.elapsed() > Duration::from_secs(10), "{:?}", t.elapsed());
 
         assert!(Arc::ptr_eq(&conn, &r.live_conn().expect("still connected")), "the connection was never killed meanwhile");
+    }
+
+    /// T5: one outgoing line that takes longer than the paired silence limit (5 s in tests) to
+    /// cross a throttled link, through the real pump. The RPC's pings wait behind it in the
+    /// connection's writer, so the daemon's pongs and its reply wait too: the line clock stalls
+    /// past the limit. The pump's own pings go out between the line's frames, and the
+    /// connector's pongs keep `heard` moving, so the watchdog keeps the same connection.
+    #[tokio::test]
+    async fn a_line_longer_than_the_silence_limit_keeps_its_connection() {
+        let (laptop, w) = laptop_and_worker().await;
+        // About 8 s for the line. On loopback's own segment size the laptop's kernel queues
+        // MiBs ahead of each ping, and a pong takes longer than the limit (spec §6.2's
+        // assumption: what's queued ahead of a ping crosses within the limit).
+        let f = front_with(w.relay_addr().unwrap(), 384 << 10, Duration::from_millis(100), Some(1400)).await;
+        let pad = 3 << 20;
+        let r = executor(laptop.path(), through(&w, &f));
+        r.probe(Duration::from_secs(30)).await.unwrap();
+        let conn = r.live_conn().unwrap();
+        let mut big = job(&lines(1), 0);
+        big.id = "job-long-line".into();
+        big.input["pad"] = json!("p".repeat(pad));
+        let done = AtomicBool::new(false);
+        let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        let call = async {
+            let out = tokio::time::timeout(Duration::from_secs(60),
+                r.call("op-long-line", "agent_job", &serde_json::to_value(&big).unwrap(), |_, _| Ok(()))).await.expect("within 60 s");
+            done.store(true, Ordering::SeqCst);
+            out
+        };
+        // The longest silence of the line clock, and the oldest the decrypted-message clock got.
+        let watch = async {
+            let (mut line_silent, mut alive_age) = (0u64, 0u64);
+            while !done.load(Ordering::SeqCst) {
+                let (line, alive) = conn.clocks();
+                let t = now();
+                line_silent = line_silent.max(t.saturating_sub(line));
+                alive_age = alive_age.max(t.saturating_sub(alive.expect("a paired connection has the clock")));
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            (line_silent, alive_age)
+        };
+        let t = Instant::now();
+        let (out, (line_silent, alive_age)) = tokio::join!(call, watch);
+        assert_eq!(out.unwrap()["output"]["pad_len"], json!(pad));
+        let limit = crate::worker::remote::PAIRED_SILENCE_LIMIT.as_millis() as u64;
+        eprintln!("long line: {:?}; line clock silent up to {line_silent} ms, decrypted clock at most {alive_age} ms old", t.elapsed());
+        assert!(line_silent > limit, "the line clock alone would have tripped the watchdog: {line_silent} ms");
+        assert!(alive_age < limit, "connector pongs kept the clock moving: {alive_age} ms");
+        assert!(Arc::ptr_eq(&conn, &r.live_conn().expect("still connected")) && !conn.is_dead(), "the same connection throughout");
     }
 
     /// Spec §12's full sizes at the 1 Mbit/s floor with the release scaling; about an hour and a

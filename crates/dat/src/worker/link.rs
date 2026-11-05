@@ -88,7 +88,9 @@ impl std::error::Error for NoWelcome {}
 /// Largest connector-layer JSON message (spec §6.1).
 pub const JSON_CAP: usize = 64 << 10;
 /// The encrypted `ping` interval (spec §4.2 step 6).
-pub const PING_EVERY: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(30) };
+pub const PING_EVERY: Duration = if cfg!(test) { Duration::from_millis(200) } else { RELEASE_PING_EVERY };
+/// `PING_EVERY` in a release build: the laptop's paired silence limit is pinned above it.
+pub const RELEASE_PING_EVERY: Duration = Duration::from_secs(30);
 /// Bytes queued toward the daemon per connection before the pump stops reading the link (§6.2).
 pub const QUEUE_MAX: usize = 8 << 20;
 /// The laptop's duplex buffer (§6.1).

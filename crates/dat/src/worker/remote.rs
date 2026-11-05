@@ -35,9 +35,16 @@ const SILENCE_LIMIT: Duration = ms(3_000, 25_000);
 const WRITE_STALL: Duration = ms(2_000, 25_000);
 /// A paired transport's silence limit on its decrypted-message clock: past the connector's
 /// 30 s ping, since a slow outgoing line holds back the daemon's pong (spec §6.2).
-const PAIRED_SILENCE_LIMIT: Duration = ms(5_000, 45_000);
+pub(crate) const PAIRED_SILENCE_LIMIT: Duration = if cfg!(test) { Duration::from_millis(5_000) } else { RELEASE_PAIRED_SILENCE };
+const RELEASE_PAIRED_SILENCE: Duration = Duration::from_secs(45);
 /// Half the 1 Mbit/s floor; 256 KiB/s in tests (decision 11).
-const PAIRED_RATE: u64 = if cfg!(test) { 256 << 10 } else { 64 << 10 };
+const PAIRED_RATE: u64 = if cfg!(test) { 256 << 10 } else { RELEASE_PAIRED_RATE };
+const RELEASE_PAIRED_RATE: u64 = 64 << 10;
+// The release values, whichever build this is: the silence limit outlasts the pump's 30 s
+// ping (whose pong advances the clock) by a margin, and the laptop scales its deadlines at the
+// daemon's rate, so neither side gives up on a transfer the other still allows.
+const _: () = assert!(RELEASE_PAIRED_SILENCE.as_secs() >= super::link::RELEASE_PING_EVERY.as_secs() + 10);
+const _: () = assert!(RELEASE_PAIRED_RATE == super::daemon::RELEASE_SCALE_RATE);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
 /// Chunks queued for one tunnel's local end.
 pub const TUNNEL_CAP: usize = 64;
@@ -224,6 +231,12 @@ impl Conn {
         });
         conn.tasks.lock().unwrap().extend([reader.abort_handle(), writer.abort_handle(), watchdog.abort_handle()]);
         conn
+    }
+
+    /// The line clock and (paired) the decrypted-message clock, in ms (unix).
+    #[cfg(test)]
+    pub(crate) fn clocks(&self) -> (u64, Option<u64>) {
+        (self.heard_ms.load(Ordering::SeqCst), self.alive.as_ref().map(|a| a.load(Ordering::SeqCst)))
     }
 
     /// When the worker was last heard from: a whole line, or (paired) any message that decrypted.

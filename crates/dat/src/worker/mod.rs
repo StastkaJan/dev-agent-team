@@ -32,7 +32,7 @@ pub(crate) static TEST_SCALE_RATE: std::sync::atomic::AtomicU64 = std::sync::ato
 
 /// The release scaling rate (half the 1 Mbit/s floor), as `TEST_SCALE_RATE` may be set to.
 #[cfg(test)]
-pub(crate) const RELEASE_SCALE_RATE: u64 = 64 << 10;
+pub(crate) const RELEASE_SCALE_RATE: u64 = daemon::RELEASE_SCALE_RATE;
 
 /// The paired scaling rate in bytes/s: `default` (the caller's constant), or `TEST_SCALE_RATE` under test.
 pub(crate) fn scale_rate(default: u64) -> u64 {

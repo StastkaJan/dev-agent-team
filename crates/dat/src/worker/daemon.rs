@@ -135,7 +135,9 @@ const BLOB_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 6
 /// `blob_put` uploads at once on this worker, all laptops together.
 const BLOBS_AT_ONCE: usize = 4;
 /// Half the supported 1 Mbit/s floor (spec §6.2); 256 KiB/s in tests.
-const SCALE_RATE: u64 = if cfg!(test) { 256 << 10 } else { 64 << 10 };
+const SCALE_RATE: u64 = if cfg!(test) { 256 << 10 } else { RELEASE_SCALE_RATE };
+/// `SCALE_RATE` in a release build: the laptop's `PAIRED_RATE` is pinned to it.
+pub(crate) const RELEASE_SCALE_RATE: u64 = 64 << 10;
 /// Local finishing or staging after a receive, at most (spec §6.2's margin).
 const FINISH_MARGIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 
