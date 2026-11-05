@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use crate::executor::BoxFut;
 use crate::update::drain::{drain_if_idle, take_daemon_lock, which_daemon, Quiet, Seen};
-use crate::update::install::{check_source, copy_release, differing_units, exec_root, retain, units, write_units, Differing};
+use crate::update::install::{check_source, copy_release, differing_units, exec_root, retain, unit_home, units, write_units, Differing};
 use crate::update::layout::{Install, Layout};
 use crate::update::manifest::ReleaseInfo;
 use crate::update::stage::{contexts, drop_tags, mismatched, promote, stage};
@@ -282,7 +282,25 @@ impl Run<'_> {
             self.same_root(st.root.as_deref())?;
         }
         self.same_root(None)?;
+        self.same_home()?;
         Ok(ctxs)
+    }
+
+    /// A re-run without the first run's `DAT_WORKER_HOME` would install a second layout for this root: refused when
+    /// the daemon unit names another home whose state.json serves this root.
+    fn same_home(&mut self) -> Go<()> {
+        let Ok(text) = std::fs::read_to_string(self.systemd.unit_dir().join(DAEMON_UNIT)) else { return Ok(()) };
+        let Some(theirs) = unit_home(&text).map(PathBuf::from) else { return Ok(()) };
+        let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        if canon(&theirs) == canon(&self.layout.home) {
+            return Ok(());
+        }
+        match state::read(&Layout { home: theirs.clone() }) {
+            Ok(st) if st.root.as_deref() == Some(self.root.as_path()) => Err(self.s.fail("home", &format!(
+                "this worker is installed in {} ({DAEMON_UNIT} names it), not {}: run this again with DAT_WORKER_HOME={}",
+                theirs.display(), self.layout.home.display(), theirs.display()))),
+            _ => Ok(()),
+        }
     }
 
     /// Spec §4.1: refuses when `state_root` (or, with `None`, an existing unit) names another root.
@@ -1382,6 +1400,24 @@ mod tests {
         assert!(!fx.run(&opts(), None).await);
         assert!(fx.text().contains("this Unix user's worker root is /second"), "{}", fx.text());
         assert!(fx.builds().is_empty() && !fx.layout.update_dir().exists());
+    }
+
+    #[tokio::test]
+    async fn a_re_run_without_the_first_runs_home_is_refused() {
+        let fx = fixture(Some("0.2.0"));
+        let elsewhere = tempfile::tempdir().unwrap();
+        let first = Layout { home: std::fs::canonicalize(elsewhere.path()).unwrap().join("dw") };
+        state::write(&first, &State { root: Some(fx.root.clone()), current: Some("0.2.0".into()), ..Default::default() }).unwrap();
+        let theirs = units(&fx.root, &first.current_dat(), Some(&first.home)).unwrap();
+        std::fs::create_dir_all(&fx.systemd.unit_dir).unwrap();
+        std::fs::write(fx.systemd.unit_dir.join(DAEMON_UNIT), &theirs[0].1).unwrap();
+        let o = LocalOpts { yes: true, ..opts() };
+        assert!(!fx.run(&o, None).await);
+        assert!(fx.text().contains(&format!("DAT_WORKER_HOME={}", first.home.display())), "{}", fx.text());
+        assert!(fx.builds().is_empty() && !fx.layout.update_dir().exists() && !fx.layout.releases().exists());
+        // A home the unit names that serves another root isn't this root's install.
+        state::write(&first, &State { root: Some("/elsewhere".into()), ..Default::default() }).unwrap();
+        assert!(fx.run(&o, None).await, "{}", fx.text());
     }
 
     #[tokio::test]

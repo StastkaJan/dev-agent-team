@@ -240,6 +240,11 @@ pub(crate) fn exec_root(unit: &str) -> Option<&str> {
     it.next()
 }
 
+/// The home an `Environment=DAT_WORKER_HOME=<home>` line of a unit names (decision 1).
+pub(crate) fn unit_home(unit: &str) -> Option<&str> {
+    unit.lines().find_map(|l| l.strip_prefix("Environment=DAT_WORKER_HOME="))
+}
+
 /// How an existing unit that differs is handled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Differing {
