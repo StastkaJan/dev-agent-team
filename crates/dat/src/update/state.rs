@@ -230,7 +230,6 @@ pub fn lock(l: &Layout, wait: Duration) -> anyhow::Result<Locked> {
 }
 
 /// No wait: `Ok(None)` when held (R2d's hello path never blocks on it, round-1 ab-M10).
-#[allow(dead_code)] // used by R2c
 pub fn try_lock(l: &Layout) -> anyhow::Result<Option<Locked>> {
     let path = l.state_lock();
     try_flock(open_lock(l, &path)?, &path)

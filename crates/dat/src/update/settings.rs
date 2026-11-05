@@ -14,7 +14,6 @@ pub struct UpdateSettings {
 
 /// `<root>/config/local/worker/profile.yaml`'s `update:` (spec §10.2); re-read at each step and hello. Decision 18:
 /// a source that isn't `https://` or loopback `http://`, or a profile that doesn't parse, turns automatic updates off.
-#[allow(dead_code)] // used by Task 3
 pub fn read(root: &Path) -> UpdateSettings {
     let p = root.join("config/local/worker/profile.yaml");
     let default = || UpdateSettings { auto: true, source: DEFAULT_SOURCE.to_string(), problem: None };

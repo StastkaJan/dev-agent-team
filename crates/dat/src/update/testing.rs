@@ -3,8 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use sha2::Digest;
@@ -12,7 +13,8 @@ use sha2::Digest;
 use crate::executor::BoxFut;
 use crate::update::fetch::{release_url, Fetch, FetchError};
 use crate::update::sys::{Docker, Systemd};
-use crate::update::manifest::{Asset, Manifest, MANIFEST, SIGNATURE, TARGET};
+use crate::update::engine::UpdateTuning;
+use crate::update::manifest::{Asset, Manifest, Policy, MANIFEST, SIGNATURE, TARGET};
 use crate::update::version::Release;
 
 /// A throwaway minisign key pair (dev-dependency `minisign`).
@@ -75,16 +77,60 @@ pub fn manifest_for(version: &str, tarball: &[u8]) -> Manifest {
     }
 }
 
+/// Runs when a `trickle` get is dropped before its body is written.
+pub type DropHook = Box<dyn Fn() + Send + Sync>;
+
 /// url → body, or the error to return. (The brief's `Result<_, String>` can't tell `fail` from
 /// `reject`, so the error is kept as the `FetchError` itself.)
 pub struct FakeFetch {
     pub files: Mutex<HashMap<String, Result<Vec<u8>, FetchError>>>,
     pub asked: Mutex<Vec<String>>,
+    /// URLs whose get never completes.
+    pub hangs: Mutex<BTreeSet<String>>,
+    /// URL → (body, real time per small chunk).
+    pub trickles: Mutex<HashMap<String, (Vec<u8>, Duration)>>,
+    pub on_drop: Mutex<Option<DropHook>>,
 }
 
 impl FakeFetch {
     pub fn new() -> FakeFetch {
-        FakeFetch { files: Mutex::new(HashMap::new()), asked: Mutex::new(Vec::new()) }
+        FakeFetch { files: Mutex::new(HashMap::new()), asked: Mutex::new(Vec::new()), hangs: Mutex::new(BTreeSet::new()),
+            trickles: Mutex::new(HashMap::new()), on_drop: Mutex::new(None) }
+    }
+
+    /// The get of `url` never completes.
+    pub fn hang(&self, url: &str) {
+        self.hangs.lock().unwrap().insert(url.into());
+    }
+
+    /// The get of `url` writes `body` one small chunk per real `per_chunk`.
+    pub fn trickle(&self, url: &str, body: Vec<u8>, per_chunk: Duration) {
+        self.trickles.lock().unwrap().insert(url.into(), (body, per_chunk));
+    }
+
+    async fn trickle_into(&self, body: &[u8], per_chunk: Duration, max: u64, to: &Path) -> anyhow::Result<()> {
+        /// Calls `on_drop` unless disarmed: the get was dropped mid-body.
+        struct Guard<'a>(&'a FakeFetch, bool);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    if let Some(f) = self.0.on_drop.lock().unwrap().as_ref() {
+                        f();
+                    }
+                }
+            }
+        }
+        if body.len() as u64 > max {
+            return Err(FetchError::Rejected("over max".into()).into());
+        }
+        let mut guard = Guard(self, true);
+        let mut f = std::fs::File::create(to)?;
+        for chunk in body.chunks(256) {
+            tokio::time::sleep(per_chunk).await;
+            f.write_all(chunk)?;
+        }
+        guard.1 = false;
+        Ok(())
     }
 
     pub fn put(&self, url: &str, body: Vec<u8>) {
@@ -107,6 +153,13 @@ impl Fetch for FakeFetch {
     fn get<'a>(&'a self, url: &'a str, max: u64, to: &'a Path) -> BoxFut<'a, ()> {
         Box::pin(async move {
             self.asked.lock().unwrap().push(url.into());
+            if self.hangs.lock().unwrap().contains(url) {
+                return std::future::pending().await;
+            }
+            let trickle = self.trickles.lock().unwrap().get(url).cloned();
+            if let Some((body, per_chunk)) = trickle {
+                return self.trickle_into(&body, per_chunk, max, to).await;
+            }
             let body = match self.files.lock().unwrap().get(url) {
                 Some(Ok(body)) => body.clone(),
                 Some(Err(FetchError::Transient(why))) => return Err(FetchError::Transient(why.clone()).into()),
@@ -170,6 +223,8 @@ impl FakeDocker {
     }
 
     /// The next builds of `image` fail with these output tails, in order.
+    /// Each tail goes through `emit` line by line and the build returns `images::setup_build`'s own error, so the
+    /// caller classifies on what it saw (R2c decision 6).
     pub fn fail_next(&self, image: &str, tails: &[&str]) {
         self.fail_build.lock().unwrap().entry(image.into()).or_default().extend(tails.iter().map(|t| t.to_string()));
     }
@@ -182,8 +237,10 @@ impl Docker for FakeDocker {
             self.calls.lock().unwrap().push(format!("build {tag}"));
             let failure = self.fail_build.lock().unwrap().get_mut(image).and_then(VecDeque::pop_front);
             if let Some(tail) = failure {
-                emit(&tail);
-                anyhow::bail!("{tail}");
+                for line in tail.lines() {
+                    emit(line);
+                }
+                anyhow::bail!("docker build of {image} failed (exit status: 1); its output is above");
             }
             emit(&format!("built {tag}"));
             self.put(tag, digest);
@@ -329,4 +386,70 @@ pub fn tree(at: &Path) {
     std::fs::set_permissions(at.join("target/release/dat"), std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(at.join("target/release/dat-proxy"), "proxy").unwrap();
     std::fs::write(at.join("release/policy.json"), r#"{"min_updater": "0.1.0"}"#).unwrap();
+}
+
+/// A release tarball for `version` whose asset root has this checkout's images/, a fake dat-proxy and
+/// `release/policy.json` = `policy`.
+pub fn release_tarball(version: &str, policy: &str) -> Vec<u8> {
+    let d = tempfile::tempdir().unwrap();
+    let at = d.path().join(crate::update::unpack::TOP);
+    tree(&at);
+    std::fs::write(at.join("release/policy.json"), policy).unwrap();
+    std::fs::write(at.join("target/release/dat"), format!("#!dat {version}")).unwrap();
+    let mut b = tar::Builder::new(Vec::new());
+    b.follow_symlinks(false);
+    b.append_dir_all(crate::update::unpack::TOP, &at).unwrap();
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gz.write_all(&b.into_inner().unwrap()).unwrap();
+    gz.finish().unwrap()
+}
+
+/// `publish` of `release_tarball(version, policy)`, the manifest's `auto`, `rollback_to_previous` and `min_updater`
+/// taken from `policy` as the release `sign` job writes them. Returns the tarball.
+pub fn publish_release(fetch: &FakeFetch, source: &str, key: &TestKey, version: &str, policy: &str) -> Vec<u8> {
+    let tgz = release_tarball(version, policy);
+    let p: Policy = serde_json::from_str(policy).unwrap();
+    let v = Release::parse(version).unwrap();
+    let mut m = manifest_for(version, &tgz);
+    m.auto = p.auto(&v);
+    m.rollback_to_previous = p.rollback_to_previous(&v);
+    m.min_updater = p.min_updater.clone();
+    let json = serde_json::to_vec_pretty(&m).unwrap();
+    fetch.put(&release_url(source, &v, SIGNATURE), key.sign(&json).into_bytes());
+    fetch.put(&release_url(source, &v, MANIFEST), json);
+    fetch.put(&release_url(source, &v, &m.assets[0].name), tgz.clone());
+    tgz
+}
+
+/// A settable clock (unix seconds): `now()` reads it, tests advance it.
+#[derive(Clone)]
+pub struct Clock(pub Arc<AtomicI64>);
+
+impl Clock {
+    pub fn new(at: i64) -> Clock {
+        Clock(Arc::new(AtomicI64::new(at)))
+    }
+
+    pub fn advance(&self, by: Duration) {
+        self.0.fetch_add(i64::try_from(by.as_secs()).unwrap(), Ordering::SeqCst);
+    }
+
+    /// For `Updater::now`.
+    pub fn reader(&self) -> Arc<dyn Fn() -> i64 + Send + Sync> {
+        let c = self.0.clone();
+        Arc::new(move || c.load(Ordering::SeqCst))
+    }
+}
+
+impl UpdateTuning {
+    /// Millisecond retries, the real 6 h bound (moved by the `Clock`), 2 s health, 20 ms polls.
+    pub fn fast() -> UpdateTuning {
+        UpdateTuning {
+            retry_first: Duration::from_millis(5),
+            retry_max: Duration::from_millis(20),
+            give_up: Duration::from_secs(6 * 3600),
+            health: Duration::from_secs(2),
+            poll: Duration::from_millis(20),
+        }
+    }
 }

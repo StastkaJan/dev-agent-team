@@ -21,12 +21,11 @@ use crate::update::manifest::{self, Manifest, Refused, ReleaseInfo, MANIFEST, MA
 use crate::update::unpack;
 use crate::update::version::Release;
 
-#[allow(dead_code)] // used by R2c
 pub const DEFAULT_SOURCE: &str = "https://github.com/StastkaJan/dev-agent-team/releases/download";
 
 /// One GET to a file, at most `max` bytes (spec §9.1: any mirror; trust is the signature).
 /// An error should carry a `FetchError`; one that doesn't is taken as `Transient`.
-#[allow(dead_code)] // used by R2c
+#[allow(dead_code)] // `Http`'s impl is used by R2d
 pub trait Fetch: Send + Sync {
     fn get<'a>(&'a self, url: &'a str, max: u64, to: &'a Path) -> BoxFut<'a, ()>;
 }
@@ -137,7 +136,6 @@ async fn http_get(url: &str, max: u64, to: &Path) -> anyhow::Result<()> {
 /// Decision 16, first half: removes a leftover `dest`, creates it (0700), fetches and verifies
 /// `dat-release.json` and its signature into it. The caller checks the policy before the tarball.
 /// On an error `dest` is removed.
-#[allow(dead_code)] // used by R2c
 pub async fn fetch_manifest(f: &dyn Fetch, source: &str, version: &Release, keys: &[PublicKey], dest: &Path) -> anyhow::Result<Manifest> {
     let r = manifest_into(f, source, version, keys, dest).await;
     if r.is_err() {
@@ -168,7 +166,6 @@ async fn manifest_into(f: &dyn Fetch, source: &str, version: &Release, keys: &[P
 /// thread that checks `cancel` between entries (and removes `dest` itself when cancelled), then
 /// `dest/release.json`; the tarball is deleted. On any error `dest` is removed **after** the
 /// blocking job ended (it is awaited, never detached).
-#[allow(dead_code)] // used by R2c
 pub async fn fetch_release(f: &dyn Fetch, source: &str, m: &Manifest, dest: &Path, cancel: Arc<AtomicBool>) -> anyhow::Result<()> {
     let r = release_into(f, source, m, dest, cancel).await;
     if r.is_err() {

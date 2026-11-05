@@ -8,7 +8,6 @@ use super::state::{Attempt, By, Mode, Repair, State, Step};
 use super::version::Release;
 
 #[derive(Debug, Clone, PartialEq)]
-#[allow(dead_code)] // used by Task 3
 pub struct Request {
     pub to: Release,
     pub by: By,
@@ -17,7 +16,6 @@ pub struct Request {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-#[allow(dead_code)] // used by Task 3
 pub enum Begun {
     /// A new attempt (and the one it superseded, whose staging tags the caller drops).
     Started { attempt: Attempt, superseded: Option<Attempt> },
@@ -38,7 +36,6 @@ fn applying(a: &Attempt) -> bool {
 
 /// Spec §9.4 "Superseding" and §9.2 "Never automatically", under state.lock. `Err` is the refusal text for the
 /// requester; on `Err` nothing in `s` changed (an auto-off request that abandons an attempt is `Abandoned`). `id` makes the new attempt's id (decision 5).
-#[allow(dead_code)] // used by Task 3
 pub fn begin(s: &mut State, l: &Layout, settings: &UpdateSettings, req: &Request, now: i64, id: impl FnOnce() -> String) -> Result<Begun, String> {
     let to = req.to.as_str();
     if let Some(r) = &s.repair {
@@ -134,7 +131,6 @@ fn take_open(s: &mut State, id: &str) -> Option<Attempt> {
 }
 
 /// Ends the attempt `id` with `failed[to] = why` (spec §9.4 "Failed"); returns it.
-#[allow(dead_code)] // used by Task 3
 pub fn fail(s: &mut State, id: &str, why: &str) -> Option<Attempt> {
     let a = take_open(s, id)?;
     s.failed.insert(a.to.clone(), why.to_string());
@@ -142,7 +138,6 @@ pub fn fail(s: &mut State, id: &str, why: &str) -> Option<Attempt> {
 }
 
 /// Ends the attempt `id` with `manual[to] = why` (decision 16); returns it.
-#[allow(dead_code)] // used by Task 3
 pub fn manual(s: &mut State, id: &str, why: &str) -> Option<Attempt> {
     let a = take_open(s, id)?;
     s.manual.insert(a.to.clone(), why.to_string());
@@ -151,7 +146,6 @@ pub fn manual(s: &mut State, id: &str, why: &str) -> Option<Attempt> {
 
 /// Ends the attempt `id` without a mark (superseded, or `update.auto` turned off). Refuses (`None`, nothing
 /// changed) an attempt in `applying` or `rolling_back`: nothing ends those but the apply unit.
-#[allow(dead_code)] // used by Task 3
 pub fn abandon(s: &mut State, id: &str) -> Option<Attempt> {
     take_open(s, id)
 }
@@ -199,7 +193,6 @@ pub fn end_applying(s: &mut State, id: &str, how: Ending) -> Option<Attempt> {
 }
 
 /// Moves attempt `id` to `step`; an error when it isn't the open attempt any more.
-#[allow(dead_code)] // used by Task 3
 pub fn advance(s: &mut State, id: &str, step: Step) -> anyhow::Result<()> {
     match &mut s.attempt {
         Some(a) if a.id == id => {
@@ -211,7 +204,6 @@ pub fn advance(s: &mut State, id: &str, step: Step) -> anyhow::Result<()> {
 }
 
 /// `started_at + give_up` has passed.
-#[allow(dead_code)] // used by Task 3
 pub fn out_of_time(a: &Attempt, now: i64, give_up: Duration) -> bool {
     now >= a.started_at.saturating_add(i64::try_from(give_up.as_secs()).unwrap_or(i64::MAX))
 }

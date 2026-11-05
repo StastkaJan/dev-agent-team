@@ -196,8 +196,10 @@ mod tests {
         let which = mismatched(&d, &ctxs, |i| i.to_string()).unwrap();
         assert_eq!(which, ["dat/egress"]);
         d.fail_next("dat/egress", &["E: Unable to locate package"]);
-        let e = stage(&d, fx.root(), &ctxs, "a2", Some(&which), &mut |_| Ok(()), &|_| {}).await.unwrap_err();
-        assert!(format!("{e:#}").contains("dat/egress") && format!("{e:#}").contains("Unable to locate"), "{e:#}");
+        let seen = std::sync::Mutex::new(vec![]);
+        let e = stage(&d, fx.root(), &ctxs, "a2", Some(&which), &mut |_| Ok(()), &|l| seen.lock().unwrap().push(l.to_string())).await.unwrap_err();
+        assert!(format!("{e:#}").contains("dat/egress"), "{e:#}");
+        assert_eq!(*seen.lock().unwrap(), ["E: Unable to locate package"], "the build's output went to emit");
         assert_eq!(*d.calls.lock().unwrap(), ["build dat/egress:staging-a2"], "an attempted build is recorded even when it fails");
         // An image `which` names that has no context is an error, not a silent skip.
         let which = ["dat/egress".to_string(), "dat/nope".to_string()];
