@@ -112,7 +112,7 @@ pub fn wait_cause(e: &anyhow::Error) -> Option<(String, String)> {
     if let Some(w) = worker_wait(e) {
         return Some(w);
     }
-    e.downcast_ref::<crate::worker::WorkerLost>().map(|l| (l.worker.clone(), l.to_string()))
+    e.downcast_ref::<crate::worker::WorkerLost>().map(|l| (l.worker.clone(), format!("unreachable for {} s: {}", l.secs, l.last)))
 }
 
 /// `(worker, why)` for a paired worker's waits, `why` read after "worker <host> is", so a note

@@ -3088,7 +3088,7 @@ mod tests {
             assert!(!worker_free(s), "{s:?}");
         }
         let lost = anyhow::Error::new(crate::worker::WorkerLost { worker: "w".into(), secs: 900, last: "refused".into() });
-        assert_eq!(crate::host::wait_cause(&lost).map(|c| c.0), Some("w".into()));
+        assert_eq!(crate::host::wait_cause(&lost), Some(("w".into(), "unreachable for 900 s: refused".into())), "the name once, in the note's prefix");
         let mismatch = anyhow::Error::new(crate::worker::VersionMismatch { worker: "w".into(), theirs: 0 });
         assert!(crate::host::wait_cause(&mismatch).is_none(), "a protocol mismatch escalates at once");
         assert!(crate::host::wait_cause(&anyhow::anyhow!("run key")).is_none());
