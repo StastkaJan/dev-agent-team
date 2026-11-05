@@ -96,3 +96,15 @@ export function transport(w: WorkerRow): "ssh" | "command" | "paired" {
 export function endpointsText(p: PairedEntry): string {
   return [p.relay ? `relay ${p.relay}` : null, p.direct ? `direct ${p.direct}` : null].filter(Boolean).join(" · ");
 }
+
+/** How telling a removed paired worker to forget this laptop went (dat's `Unpair`). */
+export interface Unpair { worker: string; outcome: "forgotten" | "kept" | "unknown" | "unreachable" | "local_error"; message: string }
+
+/** A save's or an Unpair's feedback: only `forgotten` confirms the removal on the worker and
+ * joins the notice; every other outcome is a warning that names its worker. */
+export function removalFeedback(message: string, told: Unpair[]): { notice: string; warnings: string[] } {
+  return {
+    notice: [message, ...told.filter((u) => u.outcome === "forgotten").map((u) => u.message)].join(" "),
+    warnings: told.filter((u) => u.outcome !== "forgotten").map((u) => u.message.includes(u.worker) ? u.message : `${u.worker}: ${u.message}`),
+  };
+}

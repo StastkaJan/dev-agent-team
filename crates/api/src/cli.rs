@@ -307,11 +307,6 @@ impl Host {
         self.dat_input(vec!["worker".into(), "add".into(), "--update-endpoints=-".into(), "--".into(), name], Some(format!("{code}\n"))).await
     }
 
-    /// `dat worker rm -- <name>`: removes the entry, then tells the worker (best effort).
-    pub async fn worker_unpair(&self, name: String) -> Result<String, String> {
-        worker_name(&name)?;
-        self.dat(vec!["worker".into(), "rm".into(), "--".into(), name]).await
-    }
 
     /// Open config file: the active profile's local file, made first if missing (as `{}`: an
     /// empty overlay would replace the whole profile).
@@ -606,12 +601,10 @@ mod tests {
         t.host.worker_update_endpoints("desk".into(), code.into()).await.unwrap();
         assert_eq!(t.argv(), ["worker", "add", "--update-endpoints=-", "--", "desk"], "the code goes on stdin");
         assert_eq!(std::fs::read_to_string(t.dir.path().join("stdin")).unwrap().trim(), code);
-        t.host.worker_unpair("desk".into()).await.unwrap();
-        assert_eq!(t.argv(), ["worker", "rm", "--", "desk"]);
         for bad in ["dat-pair:v1:abc", "dat-worker-pair:v1:a b", "", &format!("dat-worker-pair:v1:{}", "A".repeat(5000))] {
             assert!(t.host.worker_pair("desk".into(), "x2".into(), bad.into(), 1, |_| {}).await.is_err(), "{bad:?}");
         }
-        assert!(t.host.worker_unpair("a b".into()).await.is_err(), "worker names are checked first");
+        assert!(t.host.worker_pair("a b".into(), "x3".into(), code.into(), 1, |_| {}).await.is_err(), "worker names are checked first");
     }
 
     const CODE: &str = "dat-worker-pair:v1:eyJ4IjoxfQ==";

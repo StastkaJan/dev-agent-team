@@ -1,6 +1,6 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { checkWorker, endpointsText, transport, type WorkerRow } from "./workers";
+import { checkWorker, endpointsText, removalFeedback, transport, type Unpair, type WorkerRow } from "./workers";
 
 // The shapes of `dat settings --action workers`, `dat worker status|check --json` and the
 // `dat worker setup|add --pair --json` lines. Worker-supplied text (details, errors, log lines) is
@@ -19,7 +19,6 @@ interface WorkerStatus {
   paired?: boolean; via?: "direct" | "relay";
 }
 /** How telling a dropped paired worker to forget this laptop went; only `forgotten` removed it there. */
-interface Unpair { worker: string; outcome: "forgotten" | "kept" | "unknown" | "unreachable" | "local_error"; message: string }
 interface CheckReport { name: string; ok: boolean; checks: Check[] }
 type SetupLine = { step: string; state: "run" | "ok" | "warn" | "fail" | "info"; detail: string } | { log: string };
 interface SetupDone { done: true; ok: boolean; error?: string }
@@ -128,8 +127,9 @@ export default function Workers({ active }: { active: boolean }) {
         { action: "workers-save", input: { profile: data.profile, revision: data.revision, workers: next } });
       const told = unpaired ?? [];
       setData(d); setRows(d.workers); setDirty(false);
-      setNotice([message, ...told.filter((u) => u.outcome === "forgotten").map((u) => u.message)].join(" "));
-      setWarnings(told.filter((u) => u.outcome !== "forgotten").map((u) => u.message.includes(u.worker) ? u.message : `${u.worker}: ${u.message}`));
+      const { notice, warnings } = removalFeedback(message, told);
+      setNotice(notice);
+      setWarnings(warnings);
       window.dispatchEvent(new Event("settings-changed"));
       refresh();
     } catch (e) { setError(String(e)); }
@@ -212,16 +212,11 @@ export default function Workers({ active }: { active: boolean }) {
       refresh();
     } catch (e) { setEps((x) => x && { ...x, running: false, error: String(e) }); }
   };
+  // The save path (Unpair needs a clean form): its structured outcome tells a confirmed
+  // removal on the worker from one that only happened here.
   const unpair = async (name: string) => {
-    if (!confirm(`Unpair ${name}? It is removed here, and ${name} is told to forget this laptop.`)) return;
-    setBusy(true); setError(null); setNotice(""); setWarnings([]);
-    try {
-      const out = await invoke<string>("worker_unpair", { name });
-      setNotice(out.trim() || `Unpaired ${name}.`);
-      await load();
-      window.dispatchEvent(new Event("settings-changed"));
-    } catch (e) { setError(String(e)); }
-    finally { setBusy(false); }
+    if (!data || !confirm(`Unpair ${name}? It is removed here, and ${name} is told to forget this laptop.`)) return;
+    await save(data.workers.filter((w) => w.name !== name), `Removed ${name} here.`);
   };
   const openFile = async () => {
     try { await invoke("open_config"); if (!dirtyRef.current) load(); }

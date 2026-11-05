@@ -83,10 +83,6 @@ fn worker_pair_cancel(name: String, attempt: String) -> Result<(), String> { hos
 #[tauri::command]
 async fn worker_update_endpoints(name: String, code: String) -> Result<String, String> { host().worker_update_endpoints(name, code).await }
 
-/// `dat worker rm -- <name>`: removes the entry, then tells the worker (best effort).
-#[tauri::command]
-async fn worker_unpair(name: String) -> Result<String, String> { host().worker_unpair(name).await }
-
 /// Open config file: the active profile's local file in the system editor, made first if
 /// missing (as `{}`: an empty overlay would replace the whole profile).
 #[tauri::command]
@@ -230,7 +226,7 @@ pub fn run() {
         .invoke_handler(commands::shared_handler![
             refresh_creds, mcp_status, mcp_login_origins, mcp_login, mcp_add, mcp_tools, mcp_allow, open_url, tickets, start_ticket, start_chat, ticket, log_ui_error,
             chat, chat_stop, chat_providers, settings, settings_action, worker_status, worker_check,
-            worker_setup, worker_pair, worker_pair_cancel, worker_update_endpoints, worker_unpair, open_config, update_dat, usage, usage_actions, usage_series, quota_series,
+            worker_setup, worker_pair, worker_pair_cancel, worker_update_endpoints, open_config, update_dat, usage, usage_actions, usage_series, quota_series,
             terms::term_roots, terms::term_list, terms::term_creds, terms::term_new, terms::term_kill, terms::term_attach,
             terms::term_input, terms::term_input_bytes, terms::term_resize, terms::term_detach,
             terms::term_reset, remote_devices, remote_pair, remote_revoke,
