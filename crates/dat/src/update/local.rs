@@ -132,7 +132,7 @@ fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// Whether a `/proc/<pid>/cmdline` is a `dat … --root <dir> … daemon` whose `<dir>` (`--root <dir>` or `--root=<dir>`,
+/// Whether a `/proc/<pid>/cmdline` is a `dat … --root <dir> … worker daemon` whose `<dir>` (`--root <dir>` or `--root=<dir>`,
 /// relative to the process's `cwd`) is `root` once both are canonical: the daemon may have been started with a path
 /// through a symlink (`/home` → `/var/home`).
 fn names_root(cmdline: &[u8], root: &Path, cwd: &Path) -> bool {
@@ -150,7 +150,7 @@ fn names_root(cmdline: &[u8], root: &Path, cwd: &Path) -> bool {
     }
     let Some(named) = named else { return false };
     let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    canon(&cwd.join(named)) == canon(root) && args.contains(&OsStr::new("daemon"))
+    canon(&cwd.join(named)) == canon(root) && args.windows(2).any(|w| w[0] == "worker" && w[1] == "daemon")
 }
 
 /// Decision 14's check: `pid` is the dat worker daemon of `root` (its cmdline names it).
@@ -1687,5 +1687,8 @@ mod tests {
         assert!(!names_root(&line(&["/h/dat", "--root", tmp.path().to_str().unwrap(), "worker", "daemon"]), &real, cwd));
         assert!(!names_root(&line(&["/h/dat", "--root", r, "worker", "connector", "serve"]), &real, cwd));
         assert!(!names_root(&line(&["/h/dat", r, "worker", "daemon"]), &real, cwd), "no --root");
+        // `worker daemon` is the subcommand, not two words anywhere.
+        assert!(!names_root(&line(&["/h/dat", "--root", r, "worker", "connector", "daemon"]), &real, cwd));
+        assert!(!names_root(&line(&["/h/dat", "--root", r, "daemon", "worker"]), &real, cwd));
     }
 }
