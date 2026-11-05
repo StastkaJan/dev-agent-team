@@ -207,8 +207,9 @@ struct Run<'a> {
 
 /// Step 2's answer that step 4 acts on.
 enum Running {
-    /// No daemon: its daemon.lock, held.
-    None(std::fs::File),
+    /// No daemon. Its daemon.lock isn't held through the build (an SSH-spawned daemon, or a unit restarting after a
+    /// crash, would exit on it): step 4 asks again.
+    None,
     /// A daemon with `admin`.
     Drainable,
 }
@@ -475,7 +476,8 @@ impl Run<'_> {
             Seen::Silent => Err(self.s.fail("daemon", "the daemon didn't answer; run this again")),
             Seen::None(lock) => {
                 self.s.ok("daemon", "none runs");
-                Ok(Running::None(lock))
+                drop(lock);
+                Ok(Running::None)
             }
             Seen::Drainable => {
                 self.s.ok("daemon", "running, with self-update");
@@ -551,21 +553,26 @@ impl Run<'_> {
         Ok(Built { ctxs, units, mode })
     }
 
-    /// Step 4: no daemon (its lock is kept), or an idle drain, both units stopped and daemon.lock taken.
+    /// Step 4: no daemon (asked again, and its daemon.lock taken), or an idle drain, both units stopped and
+    /// daemon.lock taken.
     async fn quiesce(&mut self, seen: Running) -> Go<std::fs::File> {
-        let drain = match seen {
-            Running::None(lock) => return Ok(lock),
-            Running::Drainable => {
-                let to = self.source.release.as_ref().map_or_else(|| "a local install".to_string(), |(v, _)| v.as_str());
-                let quiet = drain_if_idle(&self.root, &to).await;
-                match self.s.check("quiesce", quiet)? {
-                    Quiet::Busy(n) => {
-                        let why = format!("{} has {n} running jobs; run this again when they end", self.worker);
-                        return Err(self.s.fail("quiesce", &why));
-                    }
-                    Quiet::Granted(drain) => drain,
-                }
+        if let Running::None = seen {
+            let seen = which_daemon(&self.root, &self.worker).await;
+            match self.s.check("quiesce", seen)? {
+                Seen::None(lock) => return Ok(lock),
+                Seen::Drainable => self.s.info("quiesce", "a daemon started during the build"),
+                Seen::Old(text) => return Err(self.s.fail("quiesce", &text)),
+                Seen::Silent => return Err(self.s.fail("quiesce", "a daemon started meanwhile and didn't answer; run this again")),
             }
+        }
+        let to = self.source.release.as_ref().map_or_else(|| "a local install".to_string(), |(v, _)| v.as_str());
+        let quiet = drain_if_idle(&self.root, &to).await;
+        let drain = match self.s.check("quiesce", quiet)? {
+            Quiet::Busy(n) => {
+                let why = format!("{} has {n} running jobs; run this again when they end", self.worker);
+                return Err(self.s.fail("quiesce", &why));
+            }
+            Quiet::Granted(drain) => drain,
         };
         let stopped = if self.systemd.is_active(DAEMON_UNIT) {
             let r = self.systemd.systemctl(&["stop", CONNECTOR_UNIT, DAEMON_UNIT]);
@@ -1557,6 +1564,32 @@ mod tests {
             assert!(a.join().unwrap(), "{}", fx.text());
         });
         assert!(!state::installing(&fx.layout), "A let install.lock go at the end");
+    }
+
+    /// No daemon at step 2: daemon.lock isn't held through the build (a daemon may start meanwhile), and one that
+    /// did is drained and stopped at step 4 like any other.
+    #[tokio::test]
+    async fn a_daemon_started_during_the_build_is_drained() {
+        let mut fx = fixture(Some("0.2.0"));
+        fx.installed(&["0.2.0"], "0.2.0", None);
+        fx.source(Some("0.3.0"));
+        let d = Blocking { inner: &fx.docker, entered: Default::default(), go: Default::default(), once: AtomicBool::new(false) };
+        let probe = async {
+            d.entered.notified().await;
+            let free = lock_root(&fx.root).unwrap().is_some();
+            if free {
+                fx.up().await;
+            }
+            d.go.notify_one();
+            free
+        };
+        let o = opts();
+        let (ok, free) = tokio::join!(fx.run_with(&o, None, &d), probe);
+        assert!(free, "daemon.lock is free during the build");
+        assert!(ok, "{}", fx.text());
+        assert!(fx.systemctl().contains(&format!("systemctl stop {CONNECTOR_UNIT} {DAEMON_UNIT}")), "{:?}", fx.systemctl());
+        assert!(fx.daemon.lock().unwrap().is_none(), "drained and stopped");
+        assert_eq!(fx.layout.current(), Some(v("0.3.0")));
     }
 
     #[test]
