@@ -176,8 +176,8 @@ async fn retention_loop(db: Db, clock: clock::Clock) {
     loop {
         // The first tick is immediate: retention runs at start.
         every.tick().await;
-        let now = clock();
-        match db.tx(move |tx| Ok(retention::run(tx, now)?)).await {
+        let clock = clock.clone();
+        match db.tx(move |tx| Ok(retention::run(tx, clock())?)).await {
             Ok((0, 0)) => {}
             Ok((u, a)) => {
                 eprintln!("dat-org: retention deleted {u} usage rows and {a} audit events")

@@ -690,3 +690,60 @@ async fn the_usage_route_checks_the_relay_key_before_reading_the_body() {
         .unwrap();
     assert_eq!(&buf, b"HTTP/1.1 401");
 }
+
+/// Holds the database's one connection on another thread until the returned sender is dropped or sent to.
+fn hold_db(o: &TestOrg) -> std::sync::mpsc::Sender<()> {
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (held, is_held) = std::sync::mpsc::channel::<()>();
+    let db = o.db.clone();
+    std::thread::spawn(move || {
+        db.tx_now(|_| {
+            held.send(()).unwrap();
+            let _ = released.recv();
+            Ok(())
+        })
+        .unwrap();
+    });
+    is_held.recv().unwrap();
+    release
+}
+
+#[tokio::test]
+async fn the_time_is_read_once_the_database_is_ours() {
+    let o = TestOrg::start().await;
+    let now = o.clock.now();
+    // The only other admin expires at now + 1.
+    let (s, _) = call(
+        &o,
+        &o.admin.token,
+        reqwest::Method::POST,
+        "/v1/tokens",
+        Some(json!({"handle": "bob", "kind": "member", "admin": true, "expires_at": now + 1})),
+    )
+    .await;
+    assert_eq!(s, 201);
+    let release = hold_db(&o);
+    let url = o.url.clone();
+    let tok = o.admin.token.clone();
+    let id = o.admin.id.clone();
+    let waiting = tokio::spawn(async move {
+        let r = reqwest::Client::new()
+            .delete(format!("{url}/v1/tokens/{id}"))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .unwrap();
+        let s = r.status().as_u16();
+        (s, r.json::<serde_json::Value>().await.unwrap())
+    });
+    // The request is queued behind the held transaction while bob expires.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    o.clock.advance(2);
+    drop(release);
+    let (s, v) = waiting.await.unwrap();
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (409, Some("last_admin")),
+        "bob had expired by the time the revoke ran: {v}"
+    );
+}

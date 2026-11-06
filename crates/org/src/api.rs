@@ -92,17 +92,20 @@ impl AppState {
         }
     }
 
-    /// Authenticates `bearer` and runs `f` as that caller, both in one transaction.
+    /// Authenticates `bearer` and runs `f` as that caller, both in one transaction. The time is read once the
+    /// transaction holds the database: a request queued behind another writer must not judge expiry or the
+    /// last-admin rule by the time it arrived.
     async fn act<T: Send + 'static>(
         &self,
         bearer: Bearer,
         f: impl FnOnce(&Transaction, &Caller, i64) -> Result<T, Refusal> + Send + 'static,
     ) -> Result<T, Fail> {
-        let now = (self.clock)();
+        let clock = self.clock.clone();
         let token = bearer.0;
         Ok(self
             .db
             .tx(move |tx| {
+                let now = clock();
                 let by = rules::authenticate(tx, &token, now)?;
                 f(tx, &by, now)
             })
@@ -330,9 +333,9 @@ async fn usage(
 
 async fn admission(State(s): State<AppState>, b: Bearer) -> Result<Json<wire::Snapshot>, Fail> {
     s.relay(&b)?;
-    let now = (s.clock)();
+    let clock = s.clock.clone();
     Ok(Json(
-        s.db.tx(move |tx| Ok(relay::snapshot(tx, now)?)).await?,
+        s.db.tx(move |tx| Ok(relay::snapshot(tx, clock())?)).await?,
     ))
 }
 
@@ -354,9 +357,9 @@ async fn post_usage(
     s.relay(&b)?;
     let Ok(Body(report)) = Body::<wire::UsageReport>::from_request(req, &s).await;
     let report = report?;
-    let now = (s.clock)();
+    let clock = s.clock.clone();
     let stored =
-        s.db.tx(move |tx| relay::record_usage(tx, &report, now))
+        s.db.tx(move |tx| relay::record_usage(tx, &report, clock()))
             .await?;
     Ok(Json(Stored { stored }))
 }
