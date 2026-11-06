@@ -228,9 +228,8 @@ worker is just "worker offline" there (spec §8), so the owner looks on the work
 keeps the room and its secret, so the laptop's pairing is untouched; restart the connector
 (`systemctl --user restart dat-worker-connector`) if it is still retrying. A token with an
 expiry warns 14 days ahead: `dat worker status` on the laptop appends `relay token expires <day>`
-(`expired <day>` after it) to the worker's line, and Settings, Workers shows the same with the
-command to run. <!-- R3c: the 14-day warning is being added to `dat worker status` and Settings,
-Workers; confirm in the final check -->
+(`relay token expired <day>` after it) to the worker's line, and Settings, Workers shows the same
+with the command to run.
 
 Manual check (acceptance 7): an admin runs `dat org token revoke <id>` for the worker's token.
 Within about 60 s the laptop shows the worker offline, and `relay show` on the worker prints
