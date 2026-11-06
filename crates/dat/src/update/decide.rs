@@ -200,10 +200,10 @@ impl Ctx<'_, '_, '_> {
         }
     }
 
-    /// `update.auto` is off: an open owner attempt is waited for (the owner may be installing this laptop's release),
-    /// else `auto_update_off`. Nothing is started.
+    /// `update.auto` is off: an open owner attempt (the owner may be installing this laptop's release) or one at a
+    /// later release's step (nothing here touches it) is waited for, else `auto_update_off`. Nothing is started.
     fn auto_off(&self, why: &str) -> (Reply, Action) {
-        match self.open.filter(|a| a.by == By::Owner) {
+        match self.open.filter(|a| a.by == By::Owner || a.step == Step::Unknown) {
             Some(a) => (updating(a, self.v.waiting_for), Action::None),
             None => (refuse("auto_update_off", format!("{why}; automatic updates are off"), []), Action::None),
         }
@@ -806,5 +806,16 @@ mod tests {
         }
         // No owner attempt: auto off is the answer.
         assert_eq!(kind(&run(&fx().auto_off(), &hello(Some("0.3.0"), &side_03())).reply), "auto_update_off");
+    }
+
+    #[test]
+    fn with_auto_off_a_later_releases_attempt_is_waited_for() {
+        // A controller attempt at a step this build doesn't know isn't abandoned: it is waited for, as elsewhere.
+        let f = fx().auto_off().with(attempt("0.2.5", Step::Unknown, By::Controller, Mode::Needed));
+        for h in [hello(Some("0.3.0"), &side_03()), hello(Some("0.1.0"), &side_01())] {
+            let a = run(&f, &h);
+            assert_eq!((kind(&a.reply), extra(&a.reply)), ("updating", json!({"to": "0.2.5"})), "{:?}", a.reply);
+            assert_eq!(a.action, Action::None);
+        }
     }
 }
