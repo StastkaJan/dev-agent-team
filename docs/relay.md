@@ -104,7 +104,7 @@ access log format.
 
 ### Worker connectors
 
-A worker connector (`dat worker connector`) is a room owner too. It owns its room on `/v1/room` (data sockets on `/v1/room/<id>`), and laptops dial `/v1/dial/<room>`. On the worker, `dat --root <worker root> worker connector relay init <url>` makes the secret and prints the `--allow-room <room>` line to add to the relay's allow-list; `dat --root <worker root> worker connector relay show` prints it again. A worker's room secret is its own: never reuse `dat remote`'s on the same machine, or the two owners replace each other (4409). The relay only forwards bytes; laptops pin the worker's key.
+A worker connector (`dat worker connector`) is a room owner too. It owns its room on `/v1/room` (data sockets on `/v1/room/<id>`), and laptops dial `/v1/dial/<room>`. On the worker, `dat --root <worker root> worker connector relay init <url>` makes the secret and prints the `--allow-room <room>` line to add to a self-hosted relay's allow-list (on the hosted relay: `relay init <url> --token-file <f>`, see below, and no allow-list); `dat --root <worker root> worker connector relay show` prints it again. A worker's room secret is its own: never reuse `dat remote`'s on the same machine, or the two owners replace each other (4409). The relay only forwards bytes; laptops pin the worker's key.
 
 ### Hosted mode (token admission)
 
@@ -175,6 +175,58 @@ org`, 4409 `room held by another org` (or `replaced`), 4411 `token invalid, expi
 revoked`, 4412 `admission unavailable` (not the owner's fault; the connector retries every
 60 s), and 4429 `busy` (a token's sockets at their cap; dialers over a quota). 4401 is the
 end-to-end code for an unknown device and is never the relay's.
+
+### Running the hosted pair
+
+The hosted relay and the org service it asks run as a pair on one host, each under its own system
+user. [org](org.md) has the details; the short version:
+
+- `scripts/deploy-org-relay.sh --config deploy.env --dry-run`, then without `--dry-run`, installs
+  `dat-org.service` (user `dat-org`, database `/var/lib/dat-org/org.db`) and `dat-relay.service`
+  (user `dat-relay`, state `/var/lib/dat-relay`, which can't read `/var/lib/dat-org`), both on
+  loopback. They get the relay service key as a systemd credential (`LoadCredential`) from
+  `<etc>/relay.key`, so no unit reads `<etc>` itself.
+- The relay unit runs `dat-relay serve --listen 127.0.0.1:8787 --trust-forwarded --admission-url
+  http://127.0.0.1:8788/v1/relay/admission --admission-key-file ... --state-dir /var/lib/dat-relay`
+  (`http` is allowed because it is loopback). The org unit runs `dat-org serve --listen
+  127.0.0.1:8788 --db ... --relay-key-file ... --trusted-proxy 127.0.0.1`.
+- Behind Caddy (`<etc>/Caddyfile.example`): the org site caps bodies at 64 KB, buffers each body
+  whole (`request_buffers`), and sets `X-Forwarded-For` to the client's address for
+  `--trusted-proxy`. The global `read_body 10s` makes slow bodies never reach dat-org; check on
+  the first deploy that it doesn't cut relay WebSockets that are idle for more than 10 s. The
+  log filter deletes `X-Dat-Relay-Secret` and `Authorization`, so no credential is logged. Logs
+  roll daily and are kept 14 days (`roll_interval 24h`, `roll_keep 30`, `roll_keep_for 336h`);
+  the journald namespace `dat` keeps 14 days too (`MaxRetentionSec=14day`, `MaxFileSec=1day`).
+- A worker owner needs only a machine token from an org admin (`dat org token create --handle
+  desk-pc --machine --out desk.token`) and `dat worker connector relay init wss://relay.example
+  --token-file desk.token`. There is no `--allow-room` on the hosted relay: the token admits the
+  room.
+
+#### What the worker's owner sees
+
+`dat --root <worker root> worker connector relay show` prints the relay URL, the room, the token's
+id and expiry (never the token or the room secret) and the last relay event. After a close it
+adds a `fix:` line for the codes below. The laptop sees none of these: for every one of them the
+worker is just "worker offline" there (spec §8), so the owner looks on the worker.
+
+| Event | Meaning | What to do |
+|---|---|---|
+| `closed 4411` | the token is invalid, expired or revoked | an org admin mints a new machine token; then `relay token --token-file <f>` on the worker |
+| `closed 4412` | the relay can't reach its org service | nothing: the connector retries every 60 s |
+| `closed 4402` | too many rooms for this token or org | stop another connector using the token, or ask an org admin |
+
+`dat --root <worker root> worker connector relay token --token-file <f>` replaces the token and
+keeps the room and its secret, so the laptop's pairing is untouched; restart the connector
+(`systemctl --user restart dat-worker-connector`) if it is still retrying. A token with an
+expiry warns 14 days ahead: `dat worker status` on the laptop appends `relay token expires <day>`
+(`expired <day>` after it) to the worker's line, and Settings, Workers shows the same with the
+command to run. <!-- R3c: the 14-day warning is being added to `dat worker status` and Settings,
+Workers; confirm in the final check -->
+
+Manual check (acceptance 7): an admin runs `dat org token revoke <id>` for the worker's token.
+Within about 60 s the laptop shows the worker offline, and `relay show` on the worker prints
+`closed 4411` with its `fix:` line. Mint a new machine token, run `relay token --token-file` on
+the worker, and the same room and the same pairing work again, with no re-pairing.
 
 ### Self-hosted limits
 

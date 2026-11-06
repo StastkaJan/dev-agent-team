@@ -15,6 +15,17 @@
 # and after the issue track (to its PR) the PR review track runs on the same worker, as
 # scripts/worker-review-loopback-e2e.sh drives it, to DONE.
 #
+# RELAY_TOKENS=1: the hosted relay. dat-org runs on loopback too (a throwaway database, its relay
+# service key and an org `e2e` made by `dat-org admin --create create-org`); the laptop links to it
+# with `dat org login`, mints a machine token for the worker (`dat org token create --machine`),
+# `relay init --token-file` stores it, and dat-relay runs in admission mode (--admission-url, no
+# --allow-room). After the faults (and the box shell), acceptance 7 of the R3 plan: the token is
+# revoked, within 90 s `dat worker connector relay show` on the worker prints `closed 4411`, a new
+# machine token goes in with `relay token --token-file`, the connector is restarted, and `dat worker
+# status w --json` says "via":"relay" again over the same room and pairing. Combined with
+# RELAY_DROP_EVERY the relay runs in admission mode too, but acceptance 7 is skipped (that mode
+# ends at the review track). Needs python3 for a free port and an HTTP probe.
+#
 # Both roots are temporary (under /tmp), and so are the relay's port and every process this
 # script starts (killed by the trap; no systemd unit is installed or touched). This checkout's
 # data/ and any `dat serve` on it are left alone, except for two shared things, as in the
@@ -35,6 +46,9 @@ unset DAT_ROOT
 export CARGO_HOME=${CARGO_HOME:-/tmp/dat-cargo-home} DAT_PROFILE=e2e
 DAT=$ROOT/target/debug/dat
 RELAY_BIN=$ROOT/target/debug/dat-relay
+ORG_BIN=$ROOT/target/debug/dat-org
+HOSTED=${RELAY_TOKENS:-}
+[ -z "$HOSTED" ] || [ "$HOSTED" = 1 ] || { echo "RELAY_TOKENS must be 1 when set" >&2; exit 2; }
 DROP=${RELAY_DROP_EVERY:-}
 [ -z "$DROP" ] || [[ $DROP =~ ^[1-9][0-9]*$ ]] || { echo "RELAY_DROP_EVERY must be a number of seconds" >&2; exit 2; }
 KEY=CALCR-$(date +%s)
@@ -43,7 +57,7 @@ RKEY=calc-pr1
 LOCK=$ROOT/data/boxes/$KEY.lock
 LOCK2=$ROOT/data/boxes/$KEY2.lock
 # Set as they are made; the trap below copes with any of them still empty.
-L='' W='' T='' SRC='' SERVE='' LOCKER='' TOKENS='' VOLS_BEFORE='' VOLS_READ='' CONNECTOR='' DROPPER='' PAIRP='' ADDP='' PORT='' ROOM=''
+L='' W='' T='' SRC='' SERVE='' LOCKER='' TOKENS='' VOLS_BEFORE='' VOLS_READ='' CONNECTOR='' DROPPER='' PAIRP='' ADDP='' PORT='' ROOM='' OPORT=''
 
 sql() { python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); [print(*r, sep="\t") for r in c.execute(sys.argv[2], sys.argv[3:])]; c.commit()' "$L/data/state.db" "$@"; }
 die() { echo "FAIL: $*" >&2; exit 1; }
@@ -87,6 +101,7 @@ cleanup() {
   [ -n "$DROPPER" ] && { kill "$DROPPER" 2>/dev/null; wait "$DROPPER" 2>/dev/null; }
   for p in "$PAIRP" "$ADDP"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done
   [ -n "$T" ] && ours "$(cat "$T/relay.pid" 2>/dev/null)" "$RELAY_BIN" && kill "$(cat "$T/relay.pid")"
+  [ -n "$T" ] && ours "$(cat "$T/org.pid" 2>/dev/null)" "$ORG_BIN" && kill "$(cat "$T/org.pid")"
   [ -n "$CONNECTOR" ] && ours "$CONNECTOR" "$W" && kill "$CONNECTOR"
   if [ -n "$W" ]; then
     f=$W/data/worker/daemon.pid
@@ -137,7 +152,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-cargo build -q -p dat -p dat-relay
+if [ -n "$HOSTED" ]; then cargo build -q -p dat -p dat-relay -p dat-org; else cargo build -q -p dat -p dat-relay; fi
 L=$(mktemp -d /tmp/dat-laptop.XXXXXX)
 W=$(mktemp -d /tmp/dat-worker.XXXXXX)
 T=$(mktemp -d /tmp/dat-relay-e2e.XXXXXX)
@@ -195,12 +210,37 @@ ln -s "$ROOT/data/proxy" "$L/data/proxy"
 mkdir -p "$W/data"
 ln -s "$ROOT/data/proxy" "$W/data/proxy"
 
-# The relay: a free loopback port, a room made by the worker, and only that room allowed.
-PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-ROOM=$("$DAT" --root "$W" worker connector relay init "ws://127.0.0.1:$PORT" | awk '$1 == "room" {print $2}')
+# The relay: a free loopback port, a room made by the worker, and only that room allowed (RELAY_TOKENS=1:
+# admitted by the worker's machine token from a dat-org on loopback instead).
+free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
+PORT=$(free_port)
+if [ -n "$HOSTED" ]; then
+  OPORT=$(free_port)
+  "$ORG_BIN" admin relay-key "$T/relay.key"
+  "$ORG_BIN" serve --listen "127.0.0.1:$OPORT" --db "$T/org.db" --relay-key-file "$T/relay.key" >> "$T/org.log" 2>&1 &
+  echo $! > "$T/org.pid"
+  # --create: serve may not have opened the database yet. The first admin's token goes to a 0600 file.
+  ( umask 077; "$ORG_BIN" admin --db "$T/org.db" --create create-org e2e --handle admin | awk '$1 == "token" {print $2}' > "$T/admin.token" )
+  [ -s "$T/admin.token" ] || die "dat-org admin create-org printed no token"
+  org_answers() { python3 -c 'import sys, urllib.request, urllib.error
+try: urllib.request.urlopen(sys.argv[1], timeout=2)
+except urllib.error.HTTPError: pass' "http://127.0.0.1:$OPORT/v1/whoami" 2>/dev/null; }
+  wait_for "dat-org to answer on 127.0.0.1:$OPORT" 30 org_answers
+  "$DAT" --root "$L" org login --url "http://127.0.0.1:$OPORT" --token-file "$T/admin.token"
+  WID=$("$DAT" --root "$L" org token create --handle w --machine --out "$T/w.token" | awk '$1 == "id" {print $2}')
+  [ -n "$WID" ] || die "dat org token create printed no id"
+  ROOM=$("$DAT" --root "$W" worker connector relay init "ws://127.0.0.1:$PORT" --token-file "$T/w.token" | awk '$1 == "room" {print $2}')
+else
+  ROOM=$("$DAT" --root "$W" worker connector relay init "ws://127.0.0.1:$PORT" | awk '$1 == "room" {print $2}')
+fi
 [ -n "$ROOM" ] || die "relay init printed no room"
 relay_up() { # starts dat-relay on $PORT; its pid goes to $T/relay.pid
-  "$RELAY_BIN" serve --listen "127.0.0.1:$PORT" --allow-room "$ROOM" >> "$T/relay.log" 2>&1 &
+  if [ -n "$HOSTED" ]; then
+    "$RELAY_BIN" serve --listen "127.0.0.1:$PORT" --admission-url "http://127.0.0.1:$OPORT/v1/relay/admission" \
+      --admission-key-file "$T/relay.key" --state-dir "$T/relay-state" >> "$T/relay.log" 2>&1 &
+  else
+    "$RELAY_BIN" serve --listen "127.0.0.1:$PORT" --allow-room "$ROOM" >> "$T/relay.log" 2>&1 &
+  fi
   echo $! > "$T/relay.pid"
 }
 relay_down() {
@@ -467,5 +507,23 @@ wait_for "$SHELL_JOB to finish" 1200 lead_done
   || die "no box_shell_closed of $SHELL_JOB on the laptop"
 "$DAT" --root "$L" stop "$KEY2"
 [ "$(via)" = relay ] || die "dat worker status w --json: via $(via), not relay"
+
+if [ -n "$HOSTED" ]; then
+  # Acceptance 7: revoke the worker's token; the relay drops the room within its 60 s snapshot interval.
+  "$DAT" --root "$L" org token revoke "$WID"
+  closed_4411() { "$DAT" --root "$W" worker connector relay show | grep -q 'closed 4411'; }
+  wait_for "relay show to print closed 4411 after the revoke" 90 closed_4411
+  echo "revoked $WID: $("$DAT" --root "$W" worker connector relay show | grep -m1 '^last relay event')"
+  # A new machine token for the same handle; the room, its secret and the pairing stay.
+  "$DAT" --root "$L" org token create --handle w --machine --out "$T/w2.token" > /dev/null
+  "$DAT" --root "$W" worker connector relay token --token-file "$T/w2.token" > /dev/null
+  [ "$("$DAT" --root "$W" worker connector relay show | awk '$1 == "room" {print $2}')" = "$ROOM" ] || die "relay token changed the room"
+  ours "$CONNECTOR" "$W" && { kill "$CONNECTOR"; wait "$CONNECTOR" 2>/dev/null || true; }
+  connector_up
+  wait_for "the connector to register with the new token" 150 registered
+  back_on_relay() { [ "$(via)" = relay ]; }
+  wait_for "dat worker status w --json to say via relay again" 120 back_on_relay
+  echo "acceptance 7: the revoked token closed with 4411; a new token with the same room and pairing is back via relay"
+fi
 
 echo "PASS: $KEY ran on paired worker w through dat-relay, survived a relay restart, a connector restart and a daemon restart, and was published from refs/dat/run/$KEY; $KEY2's lead used the worker's box shell"

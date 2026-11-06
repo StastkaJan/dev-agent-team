@@ -620,7 +620,7 @@ self-update: `setup --local` refuses while that daemon runs and prints the conve
 again). Re-run it with the same environment (the same `DAT_WORKER_HOME` or `XDG_DATA_HOME`, if
 you set one), or it installs into another home. A tarball install puts no `dat` on `PATH`: the
 `dat` of the commands below is the installed one, `<home>/current/dev-agent-team/target/release/dat`
-(or put that directory on `PATH`). Hosted relays and tokens arrive with R3.
+(or put that directory on `PATH`). A hosted relay needs a machine token from an org admin; see "Org tokens (`dat org`)" below.
 
 On the worker (the owning user, after `loginctl enable-linger $USER`). These commands act on the
 worker's own root, so each names it: `dat --root /home/owner/dat-worker worker …` (below,
@@ -628,8 +628,9 @@ worker's own root, so each names it: `dat --root /home/owner/dat-worker worker �
 
 | Command | What it does |
 |---|---|
-| `dat --root <worker root> worker connector relay init <url> [--force]` | makes the room secret; prints the room and the `--allow-room` line for a self-hosted relay. `--force` makes a new room, so every laptop then needs `--update-endpoints` |
-| `dat --root <worker root> worker connector relay show` | the relay URL, the room and the last relay event (never the secret) |
+| `dat --root <worker root> worker connector relay init <url> [--force] [--token-file <f>]` | makes the room secret; prints the room and the `--allow-room` line for a self-hosted relay. On the hosted relay pass the machine token's file (`-`: stdin) instead: it is kept in `relay.json`, the line printed is the token's, and the file can be deleted. `--force` makes a new room, so every laptop then needs `--update-endpoints`; a stored token stays |
+| `dat --root <worker root> worker connector relay token --token-file <f>` | replaces the machine token; the room and its secret stay, so the pairing is untouched |
+| `dat --root <worker root> worker connector relay show` | the relay URL, the room, the token's id and expiry, and the last relay event with a `fix:` line for 4411 (token revoked or expired: mint a new one, then `relay token`), 4412 (the relay can't reach its org: none needed) and 4402 (over a room quota); never the secret or the token |
 | `dat --root <worker root> worker setup --local [--systemd] [--images build\|check] [--allow-downgrade] [--yes] [--json]` | run from an unpacked release tarball: installs that release, builds its images, writes and starts both units; reports linger. `--images check` only reports the images; `--allow-downgrade` installs an older release than the installed one; `--yes` answers its prompts (without a terminal they are refused) |
 | `dat --root <worker root> worker connector --systemd` | installs and starts `dat-worker-connector.service` (and `dat-worker.service` if missing); reports linger. On a worker running a release that `setup --local` installed it changes nothing: that command manages the units |
 | `dat --root <worker root> worker connector serve` | runs the connector (what the unit runs) |
@@ -773,6 +774,32 @@ through the part of `command:` before `dat … worker rpc`. That command must ne
 the terminal: dat runs it in its own process group, so a password or passphrase prompt stops
 it until the timeout. Use non-interactive auth, for example ssh with `-o BatchMode=yes` and a
 key in your agent.
+
+### Org tokens (`dat org`)
+
+The hosted relay admits a worker by an org token; `dat org` mints and manages tokens, and
+[org](org.md) covers running the service and the data it keeps. A person's token (member kind,
+scope `store`, plus `admin` for an org admin) and a worker's token (machine kind, scope `relay`
+only) are separate. Tokens come from files or stdin (`-`), never from arguments; a command that
+prints a token prints it once.
+
+| Command | What it does |
+|---|---|
+| `dat org login --url <url> --token-file <f>` | links this install to the org of the token (`dat org login --url https://org.example --token-file alice.token`) |
+| `dat org logout [--forget]` | deletes the token; `--forget` also unlinks the org (`dat org logout`) |
+| `dat org whoami [--json]` | the org, handle, scopes, expiry and quotas of this install's token (`dat org whoami`) |
+| `dat org token create --handle <h> [--admin \| --machine] [--expires YYYY-MM-DD] [--out <f>]` | admin: the first token of a new handle, or a machine token for a worker (`dat org token create --handle desk-pc --machine --out desk.token`) |
+| `dat org token self [--expires <d>] [--out <f>]` | another token for your own handle (`dat org token self --out new.token`) |
+| `dat org token recover --handle <h> [--admin] [--expires <d>] [--out <f>]` | admin: a token for a member handle with no live token (`dat org token recover --handle alice --out alice.token`) |
+| `dat org token list [--json]` | the org's tokens (admin), or your handle's (`dat org token list`) |
+| `dat org token revoke <id> [--compromised] [--yes]` | revokes a token; `--compromised` (admin) revokes every live token of its handle after a `y/N` (`dat org token revoke t_123 --compromised`) |
+| `dat org usage [--from <d>] [--to <d>] [--json]` | admin: relay bytes and splices per token per day (`dat org usage`) |
+| `dat org audit [--since <d>] [--json]` | admin: token and recovery events (`dat org audit --since 2026-11-01`) |
+
+Rotating your own token: `dat org token self --out new.token`, `dat org login ... --token-file
+new.token`, then `dat org token revoke <old id>` (see `token list` for it). A worker's token is
+replaced on the worker with `relay token --token-file`. A token with an expiry warns 14 days
+ahead in `dat worker status` and Settings, Workers.
 
 ## 9. Remote (phone) access
 
