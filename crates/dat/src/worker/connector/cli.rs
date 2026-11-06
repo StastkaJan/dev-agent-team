@@ -102,13 +102,13 @@ pub fn token_url_ok(url: &str) -> Result<()> {
     Ok(())
 }
 
-/// The stored token's line: its id and expiry, never the token.
+/// The stored token's line: its id, the last UTC day it works and the instant it stops; never the token.
 fn token_line(cfg: &files::RelayCfg) -> String {
-    let exp = dat_org::day::rfc3339;
+    let exp = |at: i64| format!("valid through {} (expires {})", dat_org::day::last_day(at), dat_org::day::rfc3339(at));
     match (&cfg.token_id, cfg.token_expires_at) {
-        (Some(id), Some(at)) => format!("token {id}, expires {}", exp(at)),
+        (Some(id), Some(at)) => format!("token {id}, {}", exp(at)),
         (Some(id), None) => format!("token {id}, no expiry"),
-        (None, Some(at)) => format!("token id unknown, expires {}", exp(at)),
+        (None, Some(at)) => format!("token id unknown, {}", exp(at)),
         (None, None) => "token id and expiry unknown (the file held only the token)".into(),
     }
 }
@@ -906,7 +906,10 @@ mod tests {
         std::fs::write(files::dir(d.path()).join("connector-state.json"),
             r#"{"relay":{"event":"closed 4411 token invalid, expired or revoked","code":4411,"at":5}}"#).unwrap();
         let out = relay_show(d.path()).unwrap();
-        assert!(out.contains("token tabcdefghijkl, expires 2030-03-17T17:46:40Z"), "{out}");
+        assert!(out.contains("token tabcdefghijkl, valid through 2030-03-17 (expires 2030-03-17T17:46:40Z)"), "{out}");
+        let midnight = dat_org::day::day_start("2030-03-18").unwrap();
+        let cfg = files::RelayCfg { url: "wss://r".into(), secret: "s".into(), token: Some("x".into()), token_id: Some("t1".into()), token_expires_at: Some(midnight) };
+        assert_eq!(token_line(&cfg), "token t1, valid through 2030-03-17 (expires 2030-03-18T00:00:00Z)");
         assert!(out.contains("closed 4411") && out.contains("relay token --token-file"), "{out}");
         assert!(!out.contains("--allow-room"), "{out}");
         let cfg = files::relay(d.path()).unwrap().unwrap();

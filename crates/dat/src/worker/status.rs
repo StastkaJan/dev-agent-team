@@ -708,11 +708,12 @@ pub fn update_text(u: &Value) -> String {
     }
 }
 
-/// "relay token expires 2026-11-20" / "relay token expired 2026-11-01" (UTC days); none without an expiry.
+/// "relay token valid through 2026-11-20" / "relay token expired after 2026-11-01": the last UTC day it
+/// works, the day `--expires` named; none without an expiry.
 pub fn relay_token_text(v: &Value, now: i64) -> Option<String> {
     let at = v["expires_at"].as_i64()?;
-    let verb = if at <= now { "expired" } else { "expires" };
-    Some(format!("relay token {verb} {}", dat_org::day::utc_day(at)))
+    let verb = if at <= now { "expired after" } else { "valid through" };
+    Some(format!("relay token {verb} {}", dat_org::day::last_day(at)))
 }
 
 /// One line about a worker, for `dat worker status`, setup and doctor.
@@ -762,18 +763,28 @@ mod tests {
     #[test]
     fn a_paired_row_warns_about_the_relay_token() {
         let now = crate::db::now();
-        let day = |at: i64| dat_org::day::utc_day(at);
+        let day = |at: i64| dat_org::day::utc_day(at - 1);
         let cap = Capacity { version: "checkout-1".into(), ..Default::default() };
         let row = |cap: Option<Capacity>, at: i64| WorkerStatus { paired: true, reachable: true, relay_token: Some(json!({"expires_at": at})), ..seen(cap, Some("x")) };
         let soon = now + 3 * 86_400;
         let s = summary(&row(Some(cap.clone()), soon));
-        assert!(s.ends_with(&format!("; relay token expires {}", day(soon))), "{s}");
+        assert!(s.ends_with(&format!("; relay token valid through {}", day(soon))), "{s}");
         let s = summary(&row(Some(cap.clone()), now - 86_400));
-        assert!(s.ends_with(&format!("; relay token expired {}", day(now - 86_400))), "{s}");
+        assert!(s.ends_with(&format!("; relay token expired after {}", day(now - 86_400))), "{s}");
         let s = summary(&row(None, soon));
-        assert!(s.starts_with("reachable, no status") && s.contains(&format!("relay token expires {}", day(soon))), "{s}");
+        assert!(s.starts_with("reachable, no status") && s.contains(&format!("relay token valid through {}", day(soon))), "{s}");
         assert_eq!(relay_token_text(&json!({"id": "t"}), now), None, "no expiry, no text");
         assert!(!summary(&seen(Some(cap), None)).contains("relay token"));
+    }
+
+    /// `--expires 2026-11-20` stores the next midnight; the text names the 20th, the day the admin chose.
+    #[test]
+    fn the_relay_token_text_names_the_last_valid_day() {
+        let at = dat_org::day::day_start("2026-11-21").unwrap();
+        let v = json!({"expires_at": at});
+        assert_eq!(relay_token_text(&v, at - 86_400).as_deref(), Some("relay token valid through 2026-11-20"));
+        assert_eq!(relay_token_text(&v, at - 1).as_deref(), Some("relay token valid through 2026-11-20"));
+        assert_eq!(relay_token_text(&v, at).as_deref(), Some("relay token expired after 2026-11-20"));
     }
 
     #[test]

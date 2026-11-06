@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { checkWorker, endpointsText, removalFeedback, transport } from "../.check/workers.mjs";
+import { checkWorker, endpointsText, relayTokenDay, removalFeedback, transport } from "../.check/workers.mjs";
 
 // The cases Rust's profile::Worker::check runs too (crates/dat/src/profile.rs).
 const cases = JSON.parse(readFileSync(new URL("../../crates/dat/tests/fixtures/workers/cases.json", import.meta.url), "utf8"));
@@ -35,4 +35,8 @@ assert.deepEqual(removalFeedback("Removed desk here.", told), {
   ],
 });
 assert.deepEqual(removalFeedback("Workers saved.", []), { notice: "Workers saved.", warnings: [] });
+// `--expires 2026-11-20` stores the midnight after it: the warning names the 20th (dat's relay_token_text).
+const midnight = Date.UTC(2026, 10, 21) / 1000;
+assert.equal(relayTokenDay(midnight, midnight * 1000 - 1), "valid through 2026-11-20");
+assert.equal(relayTokenDay(midnight, midnight * 1000), "expired after 2026-11-20");
 console.log("workers ok", cases.length);

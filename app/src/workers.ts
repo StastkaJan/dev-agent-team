@@ -108,3 +108,11 @@ export function removalFeedback(message: string, told: Unpair[]): { notice: stri
     warnings: told.filter((u) => u.outcome !== "forgotten").map((u) => u.message.includes(u.worker) ? u.message : `${u.worker}: ${u.message}`),
   };
 }
+
+/** The relay token warning's words for an expiry at `expiresAt` (unix seconds), at `nowMs`: the last UTC
+ * day it works, the day `--expires` named (dat's `relay_token_text`). */
+export function relayTokenDay(expiresAt: number, nowMs: number): string {
+  const at = expiresAt * 1000;
+  const day = new Date(at - 1000).toISOString().slice(0, 10);
+  return `${at <= nowMs ? "expired after" : "valid through"} ${day}`;
+}

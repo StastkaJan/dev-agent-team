@@ -246,9 +246,9 @@ pub(crate) fn relay_token_note(id: Option<&str>, expires_at: Option<i64>, now: i
 
 /// The start's log line for a token about to expire (or expired), with decision 6's fix.
 fn relay_token_log(id: Option<&str>, at: i64, now: i64) -> String {
-    let verb = if at <= now { "expired" } else { "expires" };
+    let verb = if at <= now { "expired after" } else { "valid through" };
     format!("relay token {} {verb} {}: an org admin mints a new one (`dat org token create --handle <name> --machine --out <f>`), \
-             then `dat worker connector relay token --token-file <f>`", id.unwrap_or("(id unknown)"), dat_org::day::utc_day(at))
+             then `dat worker connector relay token --token-file <f>`", id.unwrap_or("(id unknown)"), dat_org::day::last_day(at))
 }
 
 /// A live connection's entry in `Ctx::live`; removed when dropped.
@@ -1579,6 +1579,13 @@ mod tests {
         connector.abort();
         relay.abort();
         daemon.kill();
+    }
+
+    #[test]
+    fn the_start_log_names_the_tokens_last_valid_day() {
+        let at = dat_org::day::day_start("2026-11-21").unwrap();
+        assert!(relay_token_log(Some("t1"), at, at - 5).contains("relay token t1 valid through 2026-11-20:"));
+        assert!(relay_token_log(Some("t1"), at, at).contains("relay token t1 expired after 2026-11-20:"));
     }
 
     #[test]

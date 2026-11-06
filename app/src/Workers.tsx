@@ -1,6 +1,6 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { checkWorker, endpointsText, removalFeedback, transport, type Unpair, type WorkerRow } from "./workers";
+import { checkWorker, endpointsText, relayTokenDay, removalFeedback, transport, type Unpair, type WorkerRow } from "./workers";
 
 // The shapes of `dat settings --action workers`, `dat worker status|check --json` and the
 // `dat worker setup|add --pair --json` lines. Worker-supplied text (details, errors, log lines) is
@@ -55,9 +55,7 @@ const MARK: Record<string, string> = { run: "…", ok: "✓", warn: "!", fail: "
 /** The relay token's warning: the worker's owner swaps the token there. */
 function RelayTokenLine({ t }: { t?: WorkerStatus["relay_token"] }) {
   if (!t) return null;
-  const at = t.expires_at * 1000;
-  const day = new Date(at).toISOString().slice(0, 10);
-  return <div className="settings-warning">Relay token {at <= Date.now() ? "expired" : "expires"} {day}: ask an org admin for a new machine token, then run <code>dat worker connector relay token --token-file &lt;file&gt;</code> on the worker.</div>;
+  return <div className="settings-warning">Relay token {relayTokenDay(t.expires_at, Date.now())}: ask an org admin for a new machine token, then run <code>dat worker connector relay token --token-file &lt;file&gt;</code> on the worker.</div>;
 }
 
 function StatusCell({ s }: { s?: WorkerStatus }) {

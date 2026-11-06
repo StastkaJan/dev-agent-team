@@ -21,6 +21,12 @@ pub fn utc_day(unix: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// The last UTC day a token expiring at `expires_at` works: `--expires D` stores the midnight after D,
+/// and the token is refused from that instant on, so this is D.
+pub fn last_day(expires_at: i64) -> String {
+    utc_day(expires_at.saturating_sub(1))
+}
+
 /// `YYYY-MM-DDTHH:MM:SSZ`.
 pub fn rfc3339(unix: i64) -> String {
     let (y, m, d, rem) = civil(unix);
