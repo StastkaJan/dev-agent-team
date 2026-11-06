@@ -202,6 +202,10 @@ struct PerRoom {
     bucket: Option<Arc<Bucket>>,
     /// Woken when a pair of the room goes over the daily cap: the others close too.
     capped: Arc<Notify>,
+    /// `Tokens` mode: (token id, org) of the room's latest owner. The room counts against both
+    /// quotas while this lives, registered or not: a room whose control socket ended still
+    /// holds its pairs, and so its bucket.
+    owner: Mutex<Option<(String, String)>>,
     index: PerRooms,
 }
 
@@ -344,10 +348,22 @@ impl State {
             reserved: AtomicUsize::new(0),
             bucket: bucket.map(Arc::new),
             capped: Arc::default(),
+            owner: Mutex::new(None),
             index: self.per_room.clone(),
         });
         index.insert(room.to_string(), Arc::downgrade(&p));
         p
+    }
+
+    /// Every live `PerRoom` but `room`'s (its own entry, a takeover or a reconnect, never counts
+    /// against its quotas). Returned, not inspected under the index lock: dropping the last
+    /// holder of one locks the index.
+    fn live_rooms(&self, room: &str) -> Vec<Arc<PerRoom>> {
+        locked(&self.per_room)
+            .iter()
+            .filter(|(id, _)| id.as_str() != room)
+            .filter_map(|(_, w)| w.upgrade())
+            .collect()
     }
 
     /// Self-hosted: `room`'s daily byte cap, if one is set (never in `Tokens` mode).
@@ -883,7 +899,10 @@ async fn control(state: Arc<State>, mut ws: Ws, room: String, _guard: Guard, pas
                 "room held by another org",
                 "room held by another org",
             ))
-        } else if let Some(why) = pass.as_ref().and_then(|p| room_quota(&rooms, &room, p)) {
+        } else if let Some(why) = pass
+            .as_ref()
+            .and_then(|p| room_quota(&state.live_rooms(&room), p))
+        {
             Some((CLOSE_QUOTA, why, why))
         } else if !rooms.contains_key(&room) && rooms.len() >= state.limits.max_rooms {
             Some((CLOSE_BUSY, "busy", "too many rooms"))
@@ -895,6 +914,7 @@ async fn control(state: Arc<State>, mut ws: Ws, room: String, _guard: Guard, pas
                 .map(|old| old.pending)
                 .unwrap_or_default();
             let shared = state.per_room(&room, bucket);
+            *locked(&shared.owner) = pass.as_ref().map(|p| (p.id.clone(), p.org.clone()));
             // Dropping the old room's sender is what closes the old control socket (4409).
             rooms.insert(
                 room.clone(),
@@ -983,19 +1003,19 @@ async fn control(state: Arc<State>, mut ws: Ws, room: String, _guard: Guard, pas
     }
 }
 
-/// Decision 3: the quota a new room of `pass` would exceed, if any. The room's own entry (a
-/// takeover) isn't counted.
-fn room_quota(rooms: &HashMap<String, Room>, room: &str, pass: &Pass) -> Option<&'static str> {
-    let others = || {
-        rooms
-            .iter()
-            .filter(move |(id, _)| id.as_str() != room)
-            .filter_map(|(_, r)| r.pass.as_ref())
-    };
+/// Decision 3: the quota a new room of `pass` would exceed, if any, given the other rooms'
+/// live `PerRoom`s (`State::live_rooms`). A room counts while its `PerRoom` lives: registered,
+/// or with pairs still open after its control socket ended (else a token could cycle rooms and
+/// get a fresh bucket for each).
+fn room_quota(others: &[Arc<PerRoom>], pass: &Pass) -> Option<&'static str> {
+    let owners: Vec<(String, String)> = others
+        .iter()
+        .filter_map(|p| locked(&p.owner).clone())
+        .collect();
     let q = &pass.quotas;
-    if others().filter(|p| p.id == pass.id).count() >= q.rooms_per_token as usize {
+    if owners.iter().filter(|(id, _)| *id == pass.id).count() >= q.rooms_per_token as usize {
         Some("quota: rooms per token")
-    } else if others().filter(|p| p.org == pass.org).count() >= q.rooms_per_org as usize {
+    } else if owners.iter().filter(|(_, org)| *org == pass.org).count() >= q.rooms_per_org as usize {
         Some("quota: rooms per org")
     } else {
         None

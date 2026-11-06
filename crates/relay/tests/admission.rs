@@ -1156,6 +1156,61 @@ mod quota {
         assert_eq!(closed_in(&mut first, CLOSE_WAIT).await, Some(4409));
     }
 
+    /// A room whose control socket ended still counts while its pairs live: a token can't
+    /// cycle rooms to get a fresh bucket for each (what it moves stays within
+    /// `rooms_per_token` × the room rate).
+    #[tokio::test]
+    async fn a_room_with_live_pairs_counts_after_its_control_socket_ends() {
+        let one = |e| {
+            quotas(e, |q| {
+                q.rooms_per_token = 1;
+                q.rooms_per_org = 1;
+            })
+        };
+        let addr = hosted_with(
+            installed(vec![one(entry(1, "o1", None)), one(entry(2, "o1", None))]),
+            |_| {},
+        )
+        .await;
+        let mut ctl = registered(addr, 1, &tok(1), None).await;
+        let (mut phone, mut data) = spliced(addr, &mut ctl, 1, &tok(1), (None, None)).await;
+        ctl.close(None).await.unwrap();
+        assert_eq!(closed(&mut ctl).await, None);
+        // The orphaned pair still holds room 1: a second room is over both quotas.
+        let mut two = owner_at(addr, "/v1/room", 2, &tok(1), None).await;
+        assert_eq!(
+            closed_why(&mut two).await,
+            Some((4402, "quota: rooms per token".into()))
+        );
+        let mut other = owner_at(addr, "/v1/room", 3, &tok(2), None).await;
+        assert_eq!(
+            closed_why(&mut other).await,
+            Some((4402, "quota: rooms per org".into()))
+        );
+        // The pair still carries; once it ends, the token may hold another room.
+        phone.send(Message::Binary(vec![7].into())).await.unwrap();
+        assert_eq!(next_data(&mut data).await, Message::Binary(vec![7].into()));
+        phone.close(None).await.unwrap();
+        assert_eq!(closed(&mut data).await, Some(1000));
+        let mut again = None;
+        for _ in 0..50 {
+            let mut ws = owner_at(addr, "/v1/room", 2, &tok(1), None).await;
+            match next_msg(&mut ws).await {
+                Message::Ping(_) => {
+                    again = Some(ws);
+                    break;
+                }
+                _ => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+        assert!(again.is_some(), "room 2 registers once room 1's pair ended");
+        // The same room may still come back while its pairs live (a reconnect).
+        let mut ctl = registered(addr, 2, &tok(1), None).await;
+        let _pair = spliced(addr, &mut ctl, 2, &tok(1), (None, None)).await;
+        drop(ctl);
+        let _back = registered(addr, 2, &tok(1), None).await;
+    }
+
     #[tokio::test]
     async fn rooms_per_org_counts_every_token_of_the_org() {
         let org = |e| quotas(e, |q| q.rooms_per_org = 2);
