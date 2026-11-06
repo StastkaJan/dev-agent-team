@@ -1,0 +1,269 @@
+//! The HTTP layer of spec §7.5 "API": a thin shell over `rules`. Every handler authenticates and acts in one
+//! transaction, so a token revoked in between can never act. The bearer token is read from `Authorization` only and
+//! never logged or echoed. A request's body, path and query are checked only after authentication, so a caller
+//! without a live token learns nothing but the one 401.
+use crate::clock::Clock;
+use crate::db::Db;
+use crate::rules::{self, Caller, Refusal};
+use crate::wire::{self, ApiError, ErrorBody};
+use axum::body::Bytes;
+use axum::extract::rejection::PathRejection;
+use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Request, State};
+use axum::http::request::Parts;
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use rusqlite::Transaction;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::convert::Infallible;
+
+/// Every request body except the relay's usage report (decision 22).
+pub const BODY_LIMIT: usize = 16 * 1024;
+
+/// Days `GET /v1/audit` looks back without `since`.
+const AUDIT_DEFAULT_DAYS: i64 = 30;
+
+/// A refusal as `(status, {error: {code, message[, live]}})`.
+#[derive(Debug)]
+pub struct Fail(pub Refusal);
+
+impl From<Refusal> for Fail {
+    fn from(r: Refusal) -> Fail {
+        Fail(r)
+    }
+}
+
+impl IntoResponse for Fail {
+    fn into_response(self) -> Response {
+        let r = self.0;
+        let status = StatusCode::from_u16(r.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let body = ApiError {
+            error: ErrorBody {
+                code: r.code.to_string(),
+                message: r.message,
+                live: r.live,
+            },
+        };
+        (status, Json(body)).into_response()
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct AppState {
+    db: Db,
+    clock: Clock,
+}
+
+impl AppState {
+    pub(crate) fn new(db: Db, clock: Clock) -> AppState {
+        AppState { db, clock }
+    }
+
+    /// Authenticates `bearer` and runs `f` as that caller, both in one transaction.
+    async fn act<T: Send + 'static>(
+        &self,
+        bearer: Bearer,
+        f: impl FnOnce(&Transaction, &Caller, i64) -> Result<T, Refusal> + Send + 'static,
+    ) -> Result<T, Fail> {
+        let now = (self.clock)();
+        let token = bearer.0;
+        Ok(self
+            .db
+            .tx(move |tx| {
+                let by = rules::authenticate(tx, &token, now)?;
+                f(tx, &by, now)
+            })
+            .await?)
+    }
+}
+
+/// The token of `Authorization: Bearer <token>`, or "" when there is none (which `authenticate` refuses with the
+/// one 401). No `Debug`: it must never reach a log line.
+pub(crate) struct Bearer(String);
+
+impl<S: Send + Sync> FromRequestParts<S> for Bearer {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Bearer, Infallible> {
+        let token = parts
+            .headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split_once(' '))
+            // The scheme is case-insensitive (RFC 9110 §11.1).
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+            .map(|(_, token)| token.trim().to_string());
+        Ok(Bearer(token.unwrap_or_default()))
+    }
+}
+
+/// A JSON body, or the 400 `invalid` to answer once the caller is authenticated: wrong content type, over
+/// `BODY_LIMIT`, bad JSON or the wrong shape, each with a fixed message that echoes nothing. An empty body reads as
+/// `{}`; unknown fields are accepted (decision 22).
+pub(crate) struct Body<T>(Result<T, Refusal>);
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Body<T> {
+    type Rejection = Infallible;
+
+    async fn from_request(req: Request, state: &S) -> Result<Body<T>, Infallible> {
+        let json_type = req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .is_some_and(|v| {
+                let v = v.trim().to_ascii_lowercase();
+                v == "application/json" || v.ends_with("+json")
+            });
+        let Ok(bytes) = Bytes::from_request(req, state).await else {
+            return Ok(Body(Err(Refusal::invalid(format!(
+                "the request body is over {} KiB or unreadable",
+                BODY_LIMIT / 1024
+            )))));
+        };
+        if bytes.is_empty() {
+            return Ok(Body(parse(b"{}")));
+        }
+        if !json_type {
+            return Ok(Body(Err(Refusal::invalid(
+                "the request body must be application/json",
+            ))));
+        }
+        Ok(Body(parse(&bytes)))
+    }
+}
+
+fn parse<T: DeserializeOwned>(b: &[u8]) -> Result<T, Refusal> {
+    serde_json::from_slice(b)
+        .map_err(|_| Refusal::invalid("the request body isn't the JSON this endpoint takes"))
+}
+
+/// The query string as `T`, or the 400 `invalid` to answer once the caller is authenticated.
+pub(crate) struct Query<T>(Result<T, Refusal>);
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequestParts<S> for Query<T> {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Query<T>, Infallible> {
+        Ok(Query(
+            axum::extract::Query::<T>::from_request_parts(parts, state)
+                .await
+                .map(|q| q.0)
+                .map_err(|_| Refusal::invalid("the query string doesn't parse")),
+        ))
+    }
+}
+
+fn path(p: Result<Path<String>, PathRejection>) -> Result<String, Refusal> {
+    p.map(|p| p.0)
+        .map_err(|_| Refusal::not_found("no such resource"))
+}
+
+/// The router of the §7.5 endpoints for members and admins.
+pub(crate) fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/v1/whoami", get(whoami))
+        .route("/v1/tokens", post(mint).get(list))
+        .route("/v1/tokens/self", post(mint_self))
+        .route("/v1/tokens/{id}", delete(revoke))
+        .route("/v1/handles/{handle}/recover", post(recover))
+        .route("/v1/audit", get(audit))
+        .fallback(|| async { Fail(Refusal::not_found("no such endpoint")) })
+        .method_not_allowed_fallback(|| async {
+            Fail(Refusal {
+                status: 405,
+                ..Refusal::invalid("method not allowed")
+            })
+        })
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .with_state(state)
+}
+
+/// 201 with the body.
+struct Created<T>(T);
+
+impl<T: Serialize> IntoResponse for Created<T> {
+    fn into_response(self) -> Response {
+        (StatusCode::CREATED, Json(self.0)).into_response()
+    }
+}
+
+async fn whoami(State(s): State<AppState>, b: Bearer) -> Result<Json<wire::Whoami>, Fail> {
+    s.act(b, rules::whoami).await.map(Json)
+}
+
+async fn mint(
+    State(s): State<AppState>,
+    b: Bearer,
+    Body(req): Body<wire::MintRequest>,
+) -> Result<Created<wire::Minted>, Fail> {
+    s.act(b, move |tx, by, now| rules::mint(tx, by, &req?, now))
+        .await
+        .map(Created)
+}
+
+async fn mint_self(
+    State(s): State<AppState>,
+    b: Bearer,
+    Body(req): Body<wire::SelfRequest>,
+) -> Result<Created<wire::Minted>, Fail> {
+    s.act(b, move |tx, by, now| rules::mint_self(tx, by, &req?, now))
+        .await
+        .map(Created)
+}
+
+async fn list(State(s): State<AppState>, b: Bearer) -> Result<Json<wire::TokenList>, Fail> {
+    s.act(b, |tx, by, _| rules::list(tx, by)).await.map(Json)
+}
+
+#[derive(Deserialize)]
+struct RevokeQuery {
+    #[serde(default)]
+    compromised: bool,
+}
+
+async fn revoke(
+    State(s): State<AppState>,
+    b: Bearer,
+    id: Result<Path<String>, PathRejection>,
+    Query(q): Query<RevokeQuery>,
+) -> Result<Json<wire::Revoked>, Fail> {
+    s.act(b, move |tx, by, now| {
+        rules::revoke(tx, by, &path(id)?, q?.compromised, now)
+    })
+    .await
+    .map(Json)
+}
+
+async fn recover(
+    State(s): State<AppState>,
+    b: Bearer,
+    handle: Result<Path<String>, PathRejection>,
+    Body(req): Body<wire::RecoverRequest>,
+) -> Result<Created<wire::Minted>, Fail> {
+    s.act(b, move |tx, by, now| {
+        rules::recover(tx, by, &path(handle)?, &req?, now)
+    })
+    .await
+    .map(Created)
+}
+
+#[derive(Deserialize)]
+struct AuditQuery {
+    since: Option<i64>,
+}
+
+async fn audit(
+    State(s): State<AppState>,
+    b: Bearer,
+    Query(q): Query<AuditQuery>,
+) -> Result<Json<wire::AuditList>, Fail> {
+    s.act(b, move |tx, by, now| {
+        let since = q?.since.unwrap_or(now - AUDIT_DEFAULT_DAYS * 86_400);
+        rules::audit(tx, by, since)
+    })
+    .await
+    .map(Json)
+}

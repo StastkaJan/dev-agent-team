@@ -1123,6 +1123,8 @@ dependencies = [
  "clap",
  "data-encoding",
  "getrandom 0.4.3",
+ "hyper",
+ "hyper-util",
  "reqwest 0.12.28",
  "rusqlite",
  "serde",

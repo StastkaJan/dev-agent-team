@@ -9,12 +9,16 @@ default = ["server"]
 # The service: axum + SQLite, and the binary.
 server = ["dep:axum", "dep:rusqlite", "dep:tokio", "dep:clap"]
 # TestOrg for other crates' tests.
-testing = ["server", "dep:tempfile", "dep:reqwest"]
+testing = ["server", "dep:tempfile", "dep:reqwest", "dep:hyper", "dep:hyper-util"]
 
 [[bin]]
 name = "dat-org"
 path = "src/main.rs"
 required-features = ["server"]
+
+[[test]]
+name = "api"
+required-features = ["testing"]
 
 [dependencies]
 anyhow = { workspace = true }
@@ -29,6 +33,8 @@ tokio = { workspace = true, optional = true }
 clap = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
+hyper = { version = "1", features = ["http1", "server"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio", "service"], optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

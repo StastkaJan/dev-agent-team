@@ -801,6 +801,18 @@ pub fn quotas(tx: &Transaction, org: &str) -> Result<wire::RelayQuotas, Refusal>
     })
 }
 
+/// GET /v1/audit (admin): the org's events at or after `since`, oldest first.
+pub fn audit(tx: &Transaction, by: &Caller, since: i64) -> Result<wire::AuditList, Refusal> {
+    if !by.is_admin() {
+        return Err(Refusal::forbidden(
+            "reading the audit log takes an admin token",
+        ));
+    }
+    Ok(wire::AuditList {
+        events: audit::since(tx, &by.org, since)?,
+    })
+}
+
 pub fn whoami(tx: &Transaction, by: &Caller, now: i64) -> Result<wire::Whoami, Refusal> {
     let org_name: String = tx.query_row("SELECT name FROM orgs WHERE id = ?1", [&by.org], |r| {
         r.get(0)
