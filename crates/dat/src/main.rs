@@ -297,6 +297,10 @@ enum WorkerCmd {
     /// Validate `<root>/release/policy.json` as the updater reads it; print what it says of a release (CI).
     #[command(hide = true)]
     ReleasePolicy { root: PathBuf, version: String },
+    /// The self-update harness's op (scripts/worker-selfupdate-e2e.sh, on the laptop): start `e2e_sleep` under
+    /// `id` on a paired worker and follow it. Refused unless this dat was built with DAT_E2E_HOOKS=1.
+    #[command(name = "e2e-op", hide = true)]
+    E2eOp { name: String, id: String, secs: u64 },
     /// This laptop's workers (config/local/<profile>/profile.yaml). `--json` includes each
     /// `command:` argv as saved (your own config; the app's form edits it).
     List {
@@ -624,6 +628,10 @@ async fn main() -> Result<()> {
         println!("{}", update::cli::release_policy(root, version)?);
         return Ok(());
     }
+    // Refused before any root is read: only a harness build has the op.
+    if let Cmd::Worker { action: WorkerCmd::E2eOp { .. } } = &cli.cmd {
+        worker::e2e::refuse_without_hooks()?;
+    }
     // A worker root is always named (the laptop passes it): no guessing a bundle on a worker.
     // It may not exist yet the first time the laptop connects.
     if let Cmd::Worker { action } = &cli.cmd {
@@ -784,6 +792,7 @@ async fn main() -> Result<()> {
                 }
             }
             WorkerCmd::Status { names, json } => worker::cli::status(&root, &names, json).await?,
+            WorkerCmd::E2eOp { name, id, secs } => worker::e2e::e2e_op(&root, &name, &id, secs).await?,
             WorkerCmd::Setup { name, json, restart, systemd, images, .. } => {
                 // Clap requires a name without --local, and --local runs on the worker (above).
                 let name = name.context("a worker name")?;
@@ -1317,6 +1326,20 @@ mod tests {
             let cli = Cli::try_parse_from(argv).unwrap();
             let Cmd::Worker { action } = &cli.cmd else { panic!() };
             assert!(action.on_worker(), "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn e2e_op_is_a_hidden_laptop_command() {
+        use clap::{CommandFactory, Parser};
+        let cli = Cli::try_parse_from(["dat", "worker", "e2e-op", "w", "e1", "60"]).unwrap();
+        let Cmd::Worker { action } = &cli.cmd else { panic!() };
+        assert!(matches!(action, WorkerCmd::E2eOp { secs: 60, .. }) && !action.on_worker());
+        let cmd = Cli::command();
+        let worker = cmd.find_subcommand("worker").unwrap();
+        assert!(worker.find_subcommand("e2e-op").unwrap().is_hide_set());
+        if !worker::e2e::hooks() {
+            assert!(worker::e2e::refuse_without_hooks().unwrap_err().to_string().contains("built without DAT_E2E_HOOKS"));
         }
     }
 

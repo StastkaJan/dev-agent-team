@@ -22,7 +22,8 @@ use crate::update::{fetch, keys, version};
 use crate::worker::connector::DaemonSeen;
 use crate::worker::status::{self, Check};
 
-/// `{"release": "0.1.0-alpha.7" | null, "release_raw": "<DAT_RELEASE>" | null, "proto": 3, "arch": "x86_64", "keys": ["RW…"], "test_key": false}`
+/// `{"release": "0.1.0-alpha.7" | null, "release_raw": "<DAT_RELEASE>" | null, "proto": 3, "arch": "x86_64", "keys": ["RW…"], "test_key": false,
+/// "e2e_hooks": false}`: the release workflow refuses a test key and the self-update harness's hooks (R2d decision 12).
 /// `release` is `version::this()`: null when `DAT_RELEASE` is unset **or doesn't parse**.
 pub fn release_info() -> serde_json::Value {
     json!({
@@ -32,6 +33,7 @@ pub fn release_info() -> serde_json::Value {
         "arch": std::env::consts::ARCH,
         "keys": keys::trusted_b64(),
         "test_key": keys::has_test_key(),
+        "e2e_hooks": crate::worker::e2e::hooks(),
     })
 }
 
@@ -372,6 +374,10 @@ mod tests {
         assert_eq!(v["keys"], serde_json::json!(crate::update::keys::trusted_b64()));
         assert_eq!(v["release_raw"], serde_json::json!(crate::worker::link::release()));
         assert_eq!(v["release"], serde_json::json!(crate::update::version::this().map(|r| r.as_str())));
+        assert_eq!(v["e2e_hooks"], crate::worker::e2e::hooks());
+        if !crate::worker::e2e::hooks() {
+            assert_eq!(v["e2e_hooks"], false, "the release workflow's jq requires it");
+        }
     }
 
     #[test]

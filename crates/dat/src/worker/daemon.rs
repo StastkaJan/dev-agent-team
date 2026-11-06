@@ -1718,6 +1718,14 @@ impl Daemon {
                 tunnel::pump_out(id.clone(), file, owner.tx.clone()).await;
                 json!({"size": size})
             }
+            // The self-update harness's running op (R2d decision 12): no Docker, only time. A build without
+            // DAT_E2E_HOOKS=1 refuses it as any unknown op.
+            "e2e_sleep" if super::e2e::hooks() => {
+                let s: super::e2e::SleepArgs = args(&op, a)?;
+                self.emit(&id, json!({"e2e_sleep": s.duration().as_secs()}))?;
+                tokio::time::sleep(s.duration()).await;
+                json!({"slept": s.duration().as_secs()})
+            }
             other => bail!("unknown op {other}"),
         })
     }
@@ -2572,6 +2580,9 @@ mod tests {
         let mut c = Client::hello(&socket_path(tmp.path())).await;
         let err = |r: Result<Value, String>| r.unwrap_err();
         assert_eq!(err(c.run("b1", "bogus", json!({})).await), "unknown op bogus");
+        if !crate::worker::e2e::hooks() {
+            assert_eq!(err(c.run("b1e", "e2e_sleep", json!({"secs": 1})).await), "unknown op e2e_sleep", "only a harness build has it");
+        }
         assert!(err(c.run("b2", "git", json!({"wt": "/etc", "op": "head"})).await).contains("is not a worktree of this worker"));
         assert!(err(c.run("b3", "git", json!({"wt": wt, "op": {"diff": {"base": "--output=/tmp/x", "stat": false}}})).await).contains("not a commit id"));
         assert!(err(c.run("b3c", "git", json!({"wt": wt, "op": {"changed_files": {"base": "--output=/tmp/x"}}})).await).contains("not a commit id"));

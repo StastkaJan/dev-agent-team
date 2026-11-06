@@ -296,8 +296,14 @@ impl ToolConn {
     /// Op `op` on this connection, to its result; `on_event` sees each event. When an event
     /// is `{"context": "send"}`, `data` goes as chunks of the op.
     #[allow(dead_code)] // only tests call ops: setup builds over the owner's shell, not an op
-    pub async fn call(&mut self, op: &str, args: Value, data: Option<Arc<Vec<u8>>>, mut on_event: impl FnMut(&Value)) -> Result<Value> {
+    pub async fn call(&mut self, op: &str, args: Value, data: Option<Arc<Vec<u8>>>, on_event: impl FnMut(&Value)) -> Result<Value> {
         let id = crate::runner::random_key()?;
+        self.call_as(&id, op, args, data, on_event).await
+    }
+
+    /// `call` under the caller's op `id` (`dat worker e2e-op`): an id the worker knows is followed, not started again.
+    pub async fn call_as(&mut self, id: &str, op: &str, args: Value, data: Option<Arc<Vec<u8>>>, mut on_event: impl FnMut(&Value)) -> Result<Value> {
+        let id = id.to_string();
         self.send(Msg::Start { id: id.clone(), op: op.into(), args }).await?;
         self.send(Msg::Follow { id: id.clone(), from_seq: 0 }).await?;
         let mut sender: Option<tokio::task::JoinHandle<()>> = None;

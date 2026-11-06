@@ -1144,6 +1144,8 @@ fn bind_ctl(root: &Path) -> Result<(tokio::net::UnixListener, std::fs::File)> {
 
 /// `dat worker connector serve`: always with a judge (R2d decision 13), with an updater on a layout install.
 pub async fn run(root: &Path) -> Result<()> {
+    // The self-update harness's failing release (R2d decision 12); nothing outside a DAT_E2E_HOOKS=1 build.
+    crate::worker::e2e::connector_fault()?;
     let update = real_updater(root);
     let (r, up) = (root.to_path_buf(), update.clone());
     let judge = tokio::task::spawn_blocking(move || real_judge(r, up)).await?;
@@ -1193,7 +1195,11 @@ fn real_updater(root: &Path) -> Option<Arc<Updater>> {
         systemd: Arc::new(RealSystemd { home: home.into() }),
         fetch: Arc::new(Http),
         keys: keys::trusted(),
-        tuning: UpdateTuning::default(),
+        // DAT_E2E_GIVE_UP_SECS shortens the 6 h bound in a DAT_E2E_HOOKS=1 build only (R2d decision 12).
+        tuning: match crate::worker::e2e::give_up() {
+            Some(give_up) => UpdateTuning { give_up, ..UpdateTuning::default() },
+            None => UpdateTuning::default(),
+        },
         now: Arc::new(crate::db::now),
         running: Running::default(),
     }))

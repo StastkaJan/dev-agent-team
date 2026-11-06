@@ -81,10 +81,11 @@ jobs:
           test -x "$home/dev-agent-team/target/release/dat-proxy"
           dat="$home/dev-agent-team/target/release/dat"
           # This job holds no secret, so running the build is fine. The sign job only reads
-          # release-info.json. It must name this tag, trust a release key, and not be a test build.
+          # release-info.json. It must name this tag, trust a release key, and not be a test build
+          # (no test key, no self-update harness hooks: DAT_E2E_HOOKS, scripts/worker-selfupdate-e2e.sh).
           "$dat" worker release-info > release-info.json
-          jq -e --arg v "${GITHUB_REF_NAME#v}" '.release == $v and .test_key == false and (.keys | length) > 0' release-info.json \
-            || { echo "::error::the built dat has no parsable release, trusts no release key, or a test key: see keys.rs"; exit 1; }
+          jq -e --arg v "${GITHUB_REF_NAME#v}" '.release == $v and .test_key == false and .e2e_hooks == false and (.keys | length) > 0' release-info.json \
+            || { echo "::error::the built dat has no parsable release, trusts no release key, a test key or the e2e hooks: see keys.rs, DAT_E2E_HOOKS"; exit 1; }
           # release/policy.json read the way the updater reads it: a typo'd version key fails the release.
           "$dat" worker release-policy "$home/dev-agent-team" "${GITHUB_REF_NAME#v}"
           (cd / && "$home/dev-agent-team/target/release/dat" app-packages)
@@ -245,8 +246,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y minisign jq
           # Data only: nothing from the artifact is executed in this job.
-          jq -e '.test_key == false and (.e2e_hooks // false) == false and (.keys | length) > 0' assets/release-info.json \
-            || { echo "::error::the built dat trusts no release key, or a test key: see keys.rs"; exit 1; }
+          jq -e '.test_key == false and .e2e_hooks == false and (.keys | length) > 0' assets/release-info.json \
+            || { echo "::error::the built dat trusts no release key, a test key, or has the e2e hooks: see keys.rs, DAT_E2E_HOOKS"; exit 1; }
           scripts/release-manifest.sh "${GITHUB_REF_NAME#v}" "assets/$ASSET" release/policy.json assets/release-info.json > dat-release.json
           cat dat-release.json
       - name: Sign
