@@ -211,12 +211,15 @@ pub struct FakeDocker {
     pub on_build: Mutex<Option<RestartHook>>,
     /// Runs at the start of each untag, with its tag (tests block it: a slow `docker rmi`).
     pub on_untag: Mutex<Option<RestartHook>>,
+    /// Runs at the start of each label read, with its tag, outside every lock (tests block it: a hung
+    /// `docker image inspect`).
+    pub on_label: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
 }
 
 impl FakeDocker {
     pub fn new() -> FakeDocker {
         FakeDocker { tags: Mutex::new(BTreeMap::new()), calls: Mutex::new(Vec::new()), fail_build: Mutex::new(HashMap::new()),
-            on_build: Mutex::new(None), on_untag: Mutex::new(None) }
+            on_build: Mutex::new(None), on_untag: Mutex::new(None), on_label: Mutex::new(None) }
     }
 
     /// `tag` points at a fresh id labelled `label`.
@@ -274,6 +277,10 @@ impl Docker for FakeDocker {
     }
 
     fn label(&self, tag: &str) -> anyhow::Result<Option<String>> {
+        let hook = self.on_label.lock().unwrap().clone();
+        if let Some(f) = hook {
+            f(tag);
+        }
         Ok(self.tags.lock().unwrap().get(tag).map(|(_, l)| l.clone()))
     }
 

@@ -3109,4 +3109,67 @@ mod tests {
         done_tx.send(()).unwrap();
         holder.join().unwrap();
     }
+
+    /// A gate for `FakeDocker::on_label`: every label read blocks until it opens (a hung `docker image inspect`);
+    /// `entered` counts the reads begun, `most` the most outstanding at once.
+    #[derive(Default)]
+    struct LabelGate {
+        open: std::sync::atomic::AtomicBool,
+        entered: AtomicU64,
+        now: AtomicU64,
+        most: AtomicU64,
+    }
+
+    impl LabelGate {
+        fn install(docker: &FakeDocker) -> Arc<LabelGate> {
+            let g = Arc::new(LabelGate::default());
+            let h = g.clone();
+            *docker.on_label.lock().unwrap() = Some(Arc::new(move |_: &str| {
+                h.entered.fetch_add(1, Ordering::SeqCst);
+                let n = h.now.fetch_add(1, Ordering::SeqCst) + 1;
+                h.most.fetch_max(n, Ordering::SeqCst);
+                let t = std::time::Instant::now();
+                while !h.open.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(20) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                h.now.fetch_sub(1, Ordering::SeqCst);
+            }));
+            g
+        }
+
+        /// Opens the gate and waits until no read is outstanding.
+        async fn release(&self) {
+            self.open.store(true, Ordering::SeqCst);
+            eventually(|| self.now.load(Ordering::SeqCst) == 0).await;
+        }
+    }
+
+    /// A worker on 0.2.0 with a laptop admitted by a hello that judged no image: the label cache is empty.
+    async fn cold_labels() -> (UpFx, PairedWorker, Keypair) {
+        let mut fx = up_fx("0.2.0", "0.2.0");
+        fx.on_020();
+        let d = fx.daemon("0.2.0").await;
+        let w = fx.worker(d).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        answer(&w, &laptop, &Hello { proto: proto::VERSION, ..Default::default() }).await.unwrap_or_else(|e| panic!("{e:#}"));
+        (fx, w, laptop)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hung_docker_never_holds_up_a_compatible_laptops_welcome() {
+        let (fx, w, laptop) = cold_labels().await;
+        let gate = LabelGate::install(&fx.docker);
+        let hello = laptop_hello("0.2.0", &fx.side("0.2.0"));
+        let eps = w.endpoints(true, false);
+        let both = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(w.open_with(&laptop, &eps, &hello), w.open_with(&laptop, &eps, &hello))
+        }).await;
+        gate.release().await;
+        let (a, b) = both.expect("both welcomed within 3 s");
+        a.unwrap_or_else(|e| panic!("{e:#}"));
+        b.unwrap_or_else(|e| panic!("{e:#}"));
+        assert!(gate.entered.load(Ordering::SeqCst) >= 1, "the labels were read");
+        assert_eq!(gate.most.load(Ordering::SeqCst), 1, "one read in flight for both hellos");
+    }
 }

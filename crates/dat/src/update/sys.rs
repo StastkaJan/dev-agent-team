@@ -2,6 +2,7 @@
 //! the real commands (`update::testing` has the fakes).
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 
@@ -23,6 +24,11 @@ pub trait Docker: Send + Sync {
     fn untag(&self, tag: &str) -> Result<()>;
     /// The `dat.setup` label of `tag`: `Ok(None)` when no such tag, `Some("")` when unlabelled.
     fn label(&self, tag: &str) -> Result<Option<String>>;
+    /// `label` within `limit`: a `docker` that doesn't answer by then is killed and the read fails (the hello's
+    /// live check, which must not wait on a hung Docker).
+    fn label_within(&self, tag: &str, _limit: Duration) -> Result<Option<String>> {
+        self.label(tag)
+    }
     /// The image id `tag` points at, if any (tests and rollback checks).
     #[allow(dead_code)] // used by R2c
     fn id(&self, tag: &str) -> Result<Option<String>>;
@@ -43,7 +49,42 @@ impl RealDocker {
         std::process::Command::new(&self.docker).args(args).env_remove("DOCKER_CONTEXT").env_remove("BUILDX_BUILDER").output()
             .with_context(|| format!("can't run {}", self.docker))
     }
+
+    /// `run`, the child killed when it hasn't exited within `limit` (its output is small: no pipe fills meanwhile).
+    fn run_within(&self, args: &[&str], limit: Duration) -> Result<std::process::Output> {
+        use std::process::Stdio;
+        let mut child = std::process::Command::new(&self.docker).args(args).env_remove("DOCKER_CONTEXT").env_remove("BUILDX_BUILDER")
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+            .with_context(|| format!("can't run {}", self.docker))?;
+        let until = Instant::now() + limit;
+        loop {
+            if child.try_wait()?.is_some() {
+                return Ok(child.wait_with_output()?);
+            }
+            if Instant::now() >= until {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("{} {} didn't answer within {} ms", self.docker, args.join(" "), limit.as_millis());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
+
+/// `docker image inspect --format <the dat.setup label>`'s output, as `Docker::label` answers it.
+fn label_of(tag: &str, out: &std::process::Output) -> Result<Option<String>> {
+    if no_such_image(out) {
+        return Ok(None);
+    }
+    if !out.status.success() {
+        bail!("docker image inspect {tag}: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let l = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    // Go prints a missing map key as `<no value>`.
+    Ok(Some(if l == "<no value>" { String::new() } else { l }))
+}
+
+const LABEL_FORMAT: &str = "{{index .Config.Labels \"dat.setup\"}}";
 
 fn no_such_image(out: &std::process::Output) -> bool {
     String::from_utf8_lossy(&out.stderr).to_lowercase().contains("no such image")
@@ -80,16 +121,11 @@ impl Docker for RealDocker {
     }
 
     fn label(&self, tag: &str) -> Result<Option<String>> {
-        let out = self.run(&["image", "inspect", "--format", "{{index .Config.Labels \"dat.setup\"}}", tag])?;
-        if no_such_image(&out) {
-            return Ok(None);
-        }
-        if !out.status.success() {
-            bail!("docker image inspect {tag}: {}", String::from_utf8_lossy(&out.stderr).trim());
-        }
-        let l = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        // Go prints a missing map key as `<no value>`.
-        Ok(Some(if l == "<no value>" { String::new() } else { l }))
+        label_of(tag, &self.run(&["image", "inspect", "--format", LABEL_FORMAT, tag])?)
+    }
+
+    fn label_within(&self, tag: &str, limit: Duration) -> Result<Option<String>> {
+        label_of(tag, &self.run_within(&["image", "inspect", "--format", LABEL_FORMAT, tag], limit)?)
     }
 
     fn id(&self, tag: &str) -> Result<Option<String>> {
@@ -183,6 +219,27 @@ impl Systemd for RealSystemd {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_label_read_that_does_not_answer_in_time_is_killed() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        // A `docker` that hangs, and one that answers: neither is Docker.
+        let (hung, quick) = (d.path().join("hung"), d.path().join("quick"));
+        std::fs::write(&hung, "#!/bin/sh\necho $$ > \"$0.pid\"\nexec sleep 30\n").unwrap();
+        std::fs::write(&quick, "#!/bin/sh\necho sha256-of-the-context\n").unwrap();
+        for f in [&hung, &quick] {
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let t = Instant::now();
+        let e = RealDocker { docker: hung.display().to_string() }.label_within("dat/box", Duration::from_millis(300)).unwrap_err();
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        assert!(format!("{e:#}").contains("didn't answer within 300 ms"), "{e:#}");
+        let pid = std::fs::read_to_string(d.path().join("hung.pid")).unwrap();
+        assert!(!Path::new(&format!("/proc/{}", pid.trim())).exists(), "killed and reaped");
+        let l = RealDocker { docker: quick.display().to_string() }.label_within("dat/box", Duration::from_secs(5)).unwrap();
+        assert_eq!(l.as_deref(), Some("sha256-of-the-context"));
+    }
 
     #[test]
     fn the_transient_apply_unit_is_collected_and_carries_the_home() {

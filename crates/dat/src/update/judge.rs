@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::Map;
@@ -22,6 +22,9 @@ use crate::worker::proto;
 
 /// How long a live tag's label is trusted (decision 7); the cache is also cleared at every attempt step.
 const LABELS_FOR: Duration = Duration::from_secs(10);
+/// How long a hello waits for the live tags' labels (well under the laptop's 10 s `HELLO_LIMIT`); a `docker image
+/// inspect` still running then is killed, and the hello is answered as with an unreadable Docker.
+const LIVE_BUDGET: Duration = if cfg!(test) { Duration::from_secs(1) } else { Duration::from_secs(2) };
 /// How long an incompatible laptop's hello waits for its action (well under the laptop's 10 s `HELLO_LIMIT`): a
 /// supersede drops staging tags and runs retention under state.lock, which can take a while.
 const ACTION_WAIT: Duration = if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(3) };
@@ -57,7 +60,15 @@ struct Labels {
     epoch: Option<Epoch>,
     since: Option<Instant>,
     labels: BTreeMap<String, Option<String>>,
+    /// A read is in flight (one at a time: concurrent hellos wait for it instead of starting their own).
+    reading: bool,
+    /// Reads finished so far, and the last one's error.
+    round: u64,
+    error: Option<String>,
 }
+
+/// The label cache and its readers' wake-up.
+type Cache = Arc<(Mutex<Labels>, Condvar)>;
 
 /// One per connector run (decision 13): a layout install's has its updater; a checkout's has none and only judges.
 pub struct Judge {
@@ -72,7 +83,7 @@ pub struct Judge {
     side: Side,
     /// The retained previous release's side, for the `state.previous` it was computed for.
     previous: Mutex<Option<PreviousSide>>,
-    labels: Mutex<Labels>,
+    labels: Cache,
     docker_said: Said,
     state_said: Said,
     /// Added to the clock (tests: the label cache's expiry).
@@ -88,7 +99,7 @@ impl Judge {
         if !unjudged.is_empty() {
             log(&format!("the hello doesn't judge {}: no build context for them under {}", unjudged.join(", "), install.asset_root().display()));
         }
-        Judge { install, layout, docker, updater, root, side, previous: Mutex::default(), labels: Mutex::default(),
+        Judge { install, layout, docker, updater, root, side, previous: Mutex::default(), labels: Cache::default(),
             docker_said: Said::default(), state_said: Said::default(), #[cfg(test)] skew: Mutex::default() }
     }
 
@@ -193,35 +204,73 @@ impl Judge {
         side
     }
 
-    /// `compat::live_mismatch` over the label cache (decision 7); a Docker error is logged when it changes.
+    /// `compat::live_mismatch` over the label cache (decision 7), within `LIVE_BUDGET`: the labels it lacks come from
+    /// the one read in flight (started here when none is), never from a read of its own. A Docker error or a read
+    /// still running at the budget is `Err` (the hello is welcomed), logged when it changes.
     fn live(&self, judged: &[String], epoch: &Epoch) -> anyhow::Result<Vec<String>> {
-        // The cache's mutex is never held across `docker image inspect`: read outside, stored after.
-        let (mut known, since) = {
-            let mut c = self.labels.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = Instant::now() + LIVE_BUDGET;
+        let (lock, woken) = &*self.labels;
+        let mut c = lock.lock().unwrap_or_else(|e| e.into_inner());
+        // The round whose end this hello waited for.
+        let mut waited: Option<u64> = None;
+        let out = loop {
             let now = self.now();
             if c.epoch.as_ref() != Some(epoch) || c.since.is_none_or(|t| now.saturating_duration_since(t) >= LABELS_FOR) {
-                *c = Labels { epoch: Some(epoch.clone()), since: Some(now), labels: BTreeMap::new() };
+                (c.epoch, c.since) = (Some(epoch.clone()), Some(now));
+                c.labels.clear();
             }
-            (c.labels.clone(), c.since)
-        };
-        let mut read = vec![];
-        let mut label = |tag: &str| -> anyhow::Result<Option<String>> {
-            if let Some(l) = known.get(tag) {
-                return Ok(l.clone());
+            let missing: Vec<String> = judged.iter().filter(|t| !c.labels.contains_key(*t)).cloned().collect();
+            if missing.is_empty() {
+                let known = &c.labels;
+                break compat::live_mismatch(&mut |t| Ok(known.get(t).cloned().flatten()), &self.side, judged);
             }
-            let l = self.docker.label(tag)?;
-            known.insert(tag.to_string(), l.clone());
-            read.push((tag.to_string(), l.clone()));
-            Ok(l)
+            if let Some(e) = c.error.as_ref().filter(|_| waited.is_some_and(|r| c.round > r)) {
+                break Err(anyhow::anyhow!("{e}"));
+            }
+            if !c.reading {
+                if let Err(e) = self.read_labels(missing, epoch.clone(), c.since) {
+                    break Err(e);
+                }
+                c.reading = true;
+            }
+            waited = Some(c.round);
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break Err(anyhow::anyhow!("docker image inspect didn't answer within {} ms", LIVE_BUDGET.as_millis()));
+            }
+            c = woken.wait_timeout(c, left).unwrap_or_else(|e| e.into_inner()).0;
         };
-        let out = compat::live_mismatch(&mut label, &self.side, judged);
-        let mut c = self.labels.lock().unwrap_or_else(|e| e.into_inner());
-        if c.epoch.as_ref() == Some(epoch) && c.since == since {
-            c.labels.extend(read);
-        }
         drop(c);
         self.docker_said.note(out.as_ref().err().map(|e| format!("can't read the live images' labels (laptops are welcomed meanwhile): {e:#}")));
         out
+    }
+
+    /// The one read in flight: `tags`' labels, each `docker image inspect` killed at `LIVE_BUDGET` from now, stored
+    /// when the cache is still the one for `epoch` and `since`; every waiting hello is woken.
+    fn read_labels(&self, tags: Vec<String>, epoch: Epoch, since: Option<Instant>) -> anyhow::Result<()> {
+        let (docker, cache) = (self.docker.clone(), self.labels.clone());
+        let read = move || {
+            let until = Instant::now() + LIVE_BUDGET;
+            let (mut read, mut error) = (vec![], None);
+            for tag in tags {
+                match docker.label_within(&tag, until.saturating_duration_since(Instant::now())) {
+                    Ok(l) => read.push((tag, l)),
+                    Err(e) => {
+                        error = Some(format!("{e:#}"));
+                        break;
+                    }
+                }
+            }
+            let (lock, woken) = &*cache;
+            let mut c = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if c.epoch.as_ref() == Some(&epoch) && c.since == since {
+                c.labels.extend(read);
+            }
+            (c.reading, c.error) = (false, error);
+            c.round += 1;
+            woken.notify_all();
+        };
+        std::thread::Builder::new().name("dat-hello-labels".into()).spawn(read).map(drop).map_err(|e| anyhow::anyhow!("can't start the label read: {e}"))
     }
 
     /// Decision 8: `asked = r`, best effort (skipped when state.lock is busy).
