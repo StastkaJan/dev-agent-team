@@ -217,6 +217,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_tool_connection_keeps_the_welcomes_release_and_no_update_without_an_updater() {
+        let (laptop, w) = (tempfile::tempdir().unwrap(), PairedWorker::start(true).await);
+        w.admit(&laptop_key(laptop.path()).unwrap(), "laptop").await;
+        let tool = crate::profile::Worker { ssh: None, root: "/w".into(), jobs: 1, drain: false, command: None, paired: Some(entry(&w, true, true)) };
+        let c = crate::worker::client::ToolConn::connect(laptop.path(), "desk", &tool, "x").await.unwrap();
+        assert_eq!(c.release, crate::worker::link::release());
+        assert_eq!(c.update, None);
+    }
+
+    #[tokio::test]
     async fn an_unpaired_laptop_gets_unpaired_and_a_bad_pin_key_mismatch() {
         let (laptop, w) = (tempfile::tempdir().unwrap(), PairedWorker::start(true).await);
         let e = open(laptop.path(), "desk", &entry(&w, false, true)).await.err().unwrap();

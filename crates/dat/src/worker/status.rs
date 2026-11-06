@@ -484,6 +484,12 @@ pub struct WorkerStatus {
     /// A paired worker's path for the probe's connection: `direct` or `relay`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
+    /// A paired worker's release from its welcome; none for a checkout, ssh and `command:`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
+    /// A paired worker's open update attempt: `{state, to, mode, waiting_for?, retrying?}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update: Option<Value>,
 }
 
 impl WorkerStatus {
@@ -590,6 +596,8 @@ pub async fn probe(root: &Path, name: &str, w: &Worker, args: &StatusArgs, own: 
     s.reachable = true;
     s.rtt_ms = Some(c.rtt.as_millis() as u64);
     s.via = c.via.map(|v| v.as_str().to_string());
+    s.release = c.release.clone();
+    s.update = c.update.clone();
     match tokio::time::timeout_at(deadline, c.status(args)).await {
         Err(_) => s.error = Some(late()),
         Ok(Err(e)) => s.error = Some(format!("{e:#}")),
@@ -669,6 +677,33 @@ pub fn ls_lines(s: &WorkerStatus) -> Vec<String> {
     out
 }
 
+/// A worker's open update attempt in words (spec §11): "updating to X (…)". A state this dat
+/// doesn't know (a newer worker's) gets no parenthesis.
+pub fn update_text(u: &Value) -> String {
+    let to = u.get("to").and_then(Value::as_str).map(super::cli::field);
+    let waiting = u.get("waiting_for").and_then(Value::as_u64);
+    let retrying = u.get("retrying").and_then(Value::as_bool).unwrap_or(false);
+    let optional = u.get("mode").and_then(Value::as_str) == Some("optional");
+    let jobs = |n: u64| format!("{n} {}", if n == 1 { "job" } else { "jobs" });
+    let what = match u.get("state").and_then(Value::as_str) {
+        Some("fetching") => Some(if retrying { "retrying download".to_string() } else { "downloading".into() }),
+        Some("building") => Some(if retrying { "retrying image build".to_string() } else { "building images".into() }),
+        Some("draining") => Some(match (optional, waiting) {
+            (true, Some(n)) => format!("waiting for an idle moment, {} running", jobs(n)),
+            (true, None) => "waiting for an idle moment".into(),
+            (false, Some(n)) => format!("waiting for {}", jobs(n)),
+            (false, None) => "waiting for running jobs".into(),
+        }),
+        Some("applying") => Some("applying".into()),
+        _ => None,
+    };
+    let head = to.map_or("updating".to_string(), |t| format!("updating to {t}"));
+    match what {
+        Some(w) => format!("{head} ({w})"),
+        None => head,
+    }
+}
+
 /// One line about a worker, for `dat worker status`, setup and doctor.
 pub fn summary(s: &WorkerStatus) -> String {
     let drain = if s.drain { "; draining" } else { "" };
@@ -679,9 +714,12 @@ pub fn summary(s: &WorkerStatus) -> String {
     let docker = c.docker.as_deref().map_or("no Docker".to_string(), |v| format!("Docker {v}"));
     let via = s.via.as_deref().map_or(String::new(), |v| format!(" via {v}"));
     let mut line = format!("reachable in {} ms{via}, dat {}, {docker}, {}, boxes {}/{} ({} of {}), jobs {}/{} from here ({} on the worker{})",
-        s.rtt_ms.unwrap_or(0), c.version, if c.sysbox { "Sysbox" } else { "no Sysbox" }, c.boxes.running, c.boxes.max,
+        s.rtt_ms.unwrap_or(0), s.release.as_deref().unwrap_or(&c.version), if c.sysbox { "Sysbox" } else { "no Sysbox" }, c.boxes.running, c.boxes.max,
         gib(c.boxes.used), gib(c.boxes.budget), c.jobs.mine, s.jobs, c.jobs.running,
         c.jobs.max.map_or(String::new(), |m| format!(", max {m}")));
+    if let Some(u) = &s.update {
+        line += &format!("; {}", update_text(u));
+    }
     let names = |ok: bool| c.repos.iter().filter(|(_, r)| r.ok == ok).map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
     if !names(true).is_empty() {
         line += &format!("; runnable: {}", names(true));
@@ -707,6 +745,28 @@ mod tests {
 
     fn seen(cap: Option<Capacity>, error: Option<&str>) -> WorkerStatus {
         WorkerStatus { name: "desk".into(), jobs: 3, reachable: cap.is_some(), rtt_ms: Some(4), error: error.map(String::from), capacity: cap, drain: false, stale_images: vec![], ..Default::default() }
+    }
+
+    #[test]
+    fn a_paired_row_names_the_workers_release_and_update() {
+        let cap = Capacity { version: "checkout-1".into(), ..Default::default() };
+        let row = |release: Option<&str>, update: Option<Value>| WorkerStatus { paired: true, release: release.map(String::from), update, ..seen(Some(cap.clone()), None) };
+        let s = summary(&row(Some("0.2.0"), Some(json!({"state":"draining","to":"0.3.0","mode":"needed","waiting_for":1}))));
+        assert!(s.contains("dat 0.2.0, ") && !s.contains("checkout-1"), "{s}");
+        assert!(s.contains("updating to 0.3.0 (waiting for 1 job)"), "{s}");
+        let n = |u: Value| summary(&row(Some("0.2.0"), Some(u)));
+        assert!(n(json!({"state":"draining","to":"0.3.0","mode":"needed","waiting_for":2})).contains("updating to 0.3.0 (waiting for 2 jobs)"));
+        assert!(n(json!({"state":"draining","to":"0.3.0","mode":"optional"})).contains("updating to 0.3.0 (waiting for an idle moment)"));
+        assert!(n(json!({"state":"draining","to":"0.3.0","mode":"optional","waiting_for":2})).contains("updating to 0.3.0 (waiting for an idle moment, 2 jobs running)"));
+        assert!(n(json!({"state":"fetching","to":"0.3.0","mode":"needed"})).contains("updating to 0.3.0 (downloading)"));
+        assert!(n(json!({"state":"fetching","to":"0.3.0","mode":"needed","retrying":true})).contains("updating to 0.3.0 (retrying download)"));
+        assert!(n(json!({"state":"building","to":"0.3.0","mode":"needed"})).contains("updating to 0.3.0 (building images)"));
+        assert!(n(json!({"state":"building","to":"0.3.0","mode":"needed","retrying":true})).contains("updating to 0.3.0 (retrying image build)"));
+        assert!(n(json!({"state":"applying","to":"0.3.0","mode":"needed"})).contains("updating to 0.3.0 (applying)"));
+        let unknown = n(json!({"state":"quantum","to":"0.3.0","mode":"needed"}));
+        assert!(unknown.contains("updating to 0.3.0") && !unknown.contains("0.3.0 ("), "{unknown}");
+        // No release (a checkout) keeps the capacity's version.
+        assert!(summary(&row(None, None)).contains("dat checkout-1"));
     }
 
     #[test]

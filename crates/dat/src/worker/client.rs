@@ -113,6 +113,9 @@ pub struct ToolConn {
     pub rtt: Duration,
     /// A paired worker's path for this connection; `None` for ssh and `command:`.
     pub via: Option<dat_remote::endpoint::Via>,
+    /// A paired worker's release and update state from its welcome; `None` for ssh and `command:`.
+    pub release: Option<String>,
+    pub update: Option<serde_json::Value>,
     tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
     stderr: Arc<Mutex<Vec<u8>>>,
@@ -142,6 +145,8 @@ impl ToolConn {
             let o = super::paired::open(root, name, p).await?;
             let mut c = Self::over_group(name, o.r, o.w, client, None, Default::default()).await?;
             c.via = Some(o.via);
+            c.release = o.welcome.release;
+            c.update = o.welcome.update;
             return Ok(c);
         }
         Self::open_redacting(name, &w.transport_argv(), client, transport_secrets(w)).await
@@ -236,7 +241,7 @@ impl ToolConn {
                 }
             }
         });
-        let mut c = ToolConn { worker, rtt: Duration::ZERO, via: None, tx, rx, stderr, secrets: vec![], tail_cap: STDERR_TAIL, asked: 0,
+        let mut c = ToolConn { worker, rtt: Duration::ZERO, via: None, release: None, update: None, tx, rx, stderr, secrets: vec![], tail_cap: STDERR_TAIL, asked: 0,
             _child: child, tasks: vec![writer.abort_handle(), reader.abort_handle()] };
         let sent = Instant::now();
         c.send(Msg::Ping(1)).await?;

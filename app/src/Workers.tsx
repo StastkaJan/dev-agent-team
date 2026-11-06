@@ -17,6 +17,21 @@ interface Capacity {
 interface WorkerStatus {
   name: string; drain: boolean; jobs: number; reachable: boolean; rtt_ms?: number; error?: string; capacity?: Capacity;
   paired?: boolean; via?: "direct" | "relay";
+  release?: string | null; update?: WorkerUpdate;
+}
+/** A paired worker's open update attempt; `state` may be one this app doesn't know (a newer worker). */
+interface WorkerUpdate { state: string; to: string; mode: string; waiting_for?: number; retrying?: boolean }
+const jobs = (n: number) => `${n} ${n === 1 ? "job" : "jobs"}`;
+function updateText(u: WorkerUpdate): string {
+  const w = u.waiting_for;
+  const what = u.state === "fetching" ? (u.retrying ? "retrying download" : "downloading")
+    : u.state === "building" ? (u.retrying ? "retrying image build" : "building images")
+    : u.state === "applying" ? "applying"
+    : u.state === "draining" ? (u.mode === "optional"
+      ? (w === undefined ? "waiting for an idle moment" : `waiting for an idle moment, ${jobs(w)} running`)
+      : (w === undefined ? "waiting for running jobs" : `waiting for ${jobs(w)}`))
+    : null;
+  return `updating to ${u.to}${what ? ` (${what})` : ""}`;
 }
 /** How telling a dropped paired worker to forget this laptop went; only `forgotten` removed it there. */
 interface CheckReport { name: string; ok: boolean; checks: Check[] }
@@ -44,7 +59,8 @@ function StatusCell({ s }: { s?: WorkerStatus }) {
   </div>;
   const failing = c.checks.filter((x) => !x.ok);
   return <div className="settings-worker-status">
-    <div><span className="dot up" />Reachable{s.via ? ` · via ${s.via}` : ""} · {s.rtt_ms} ms · dat {c.version}</div>
+    <div><span className="dot up" />Reachable{s.via ? ` · via ${s.via}` : ""} · {s.rtt_ms} ms · dat {s.release ?? c.version}</div>
+    {s.update && <div className="muted">{updateText(s.update)}</div>}
     <div className="muted">{c.docker ? `Docker ${c.docker}` : "No Docker"} · {c.sysbox ? "Sysbox" : "no Sysbox"} · boxes {c.boxes.running}/{c.boxes.max} ({gib(c.boxes.used)} of {gib(c.boxes.budget)}) · jobs {c.jobs.mine}/{s.jobs}{c.jobs.running > c.jobs.mine ? ` (${c.jobs.running} on the worker)` : ""}</div>
     {Object.keys(c.repos).length > 0 && <div>{Object.entries(c.repos).map(([n, r]) =>
       <span key={n} className={r.ok ? "settings-configured" : "settings-warning"} title={r.why}>{r.ok ? "✓" : "✗"} {n} </span>)}</div>}
