@@ -7,7 +7,8 @@ fn b32(bytes: &[u8]) -> String {
     BASE32_NOPAD.encode(bytes).to_ascii_lowercase()
 }
 fn is_b32(s: &str) -> bool {
-    s.bytes().all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
+    s.bytes()
+        .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
 }
 fn random<const N: usize>() -> [u8; N] {
     let mut b = [0u8; N];
@@ -36,7 +37,10 @@ pub fn org_of(token: &str) -> Option<&str> {
 /// Lowercase hex SHA-256 of the whole token.
 pub fn hash(token: &str) -> String {
     use sha2::Digest as _;
-    sha2::Sha256::digest(token.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+    sha2::Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// A token file: JSON (`TokenFile`) or one line holding only the token; the token must be well formed.
@@ -46,9 +50,18 @@ pub fn read_token_file(text: &str) -> anyhow::Result<TokenFile> {
         serde_json::from_str::<TokenFile>(t).map_err(|e| anyhow::anyhow!("token file: {e}"))?
     } else {
         anyhow::ensure!(!t.contains('\n'), "token file: one token per file");
-        TokenFile { token: t.to_string(), id: None, org_id: None, handle: None, expires_at: None }
+        TokenFile {
+            token: t.to_string(),
+            id: None,
+            org_id: None,
+            handle: None,
+            expires_at: None,
+        }
     };
-    anyhow::ensure!(org_of(&f.token).is_some(), "token file: not a dat org token (dat_org_<org>_<secret>)");
+    anyhow::ensure!(
+        org_of(&f.token).is_some(),
+        "token file: not a dat org token (dat_org_<org>_<secret>)"
+    );
     Ok(f)
 }
 
@@ -57,7 +70,8 @@ pub fn valid_handle(h: &str) -> bool {
     let b = h.as_bytes();
     (1..=64).contains(&b.len())
         && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
-        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
 #[cfg(test)]
@@ -75,7 +89,9 @@ mod tests {
         assert_ne!(new_token(&org), t, "fresh randomness each time");
         let h = hash(&t);
         assert_eq!(h.len(), 64);
-        assert!(h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        assert!(h
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
     }
 
     #[test]
@@ -99,9 +115,15 @@ mod tests {
         assert_eq!(read_token_file(&format!("{t}\n")).unwrap().token, t);
         let j = format!(r#"{{"token":"{t}","id":"tbbbbbbbbbbbb","expires_at":1900000000}}"#);
         let f = read_token_file(&j).unwrap();
-        assert_eq!((f.id.as_deref(), f.expires_at), (Some("tbbbbbbbbbbbb"), Some(1_900_000_000)));
+        assert_eq!(
+            (f.id.as_deref(), f.expires_at),
+            (Some("tbbbbbbbbbbbb"), Some(1_900_000_000))
+        );
         assert!(read_token_file("not a token\n").is_err());
-        assert!(read_token_file(&format!("{t}\n{t}\n")).is_err(), "one token per file");
+        assert!(
+            read_token_file(&format!("{t}\n{t}\n")).is_err(),
+            "one token per file"
+        );
         assert!(!format!("{f:?}").contains(&t), "Debug redacts the token");
     }
 

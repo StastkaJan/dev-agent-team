@@ -271,7 +271,10 @@ mod tests {
     #[test]
     fn defaults_are_the_spec_quotas_and_kinds_are_lowercase() {
         let q = RelayQuotas::default();
-        assert_eq!((q.rooms_per_token, q.rooms_per_org, q.splices_per_room), (2, 20, 16));
+        assert_eq!(
+            (q.rooms_per_token, q.rooms_per_org, q.splices_per_room),
+            (2, 20, 16)
+        );
         assert_eq!((q.room_rate, q.room_burst), (8 << 20, 64 << 20));
         assert_eq!((q.dials_per_ip_per_min, q.pending_per_ip), (30, 4));
         assert_eq!(serde_json::to_value(Kind::Machine).unwrap(), "machine");

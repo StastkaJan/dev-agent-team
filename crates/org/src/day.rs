@@ -24,7 +24,12 @@ pub fn utc_day(unix: i64) -> String {
 /// `YYYY-MM-DDTHH:MM:SSZ`.
 pub fn rfc3339(unix: i64) -> String {
     let (y, m, d, rem) = civil(unix);
-    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
 }
 
 /// 00:00:00 UTC of a `YYYY-MM-DD`; Err for anything else.
@@ -32,7 +37,12 @@ pub fn day_start(day: &str) -> Result<i64> {
     let bad = || anyhow!("not a YYYY-MM-DD day: {day:?}");
     let b = day.as_bytes();
     ensure!(b.len() == 10 && b[4] == b'-' && b[7] == b'-', bad());
-    ensure!(b.iter().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit()), bad());
+    ensure!(
+        b.iter()
+            .enumerate()
+            .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit()),
+        bad()
+    );
     let y: i64 = day[0..4].parse().map_err(|_| bad())?;
     let m: i64 = day[5..7].parse().map_err(|_| bad())?;
     let d: i64 = day[8..10].parse().map_err(|_| bad())?;
