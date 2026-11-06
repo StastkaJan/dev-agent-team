@@ -372,6 +372,27 @@ impl Run<'_, '_> {
     }
 }
 
+/// The production `daemon_release` seam: the release the daemon's `hello` names. `Ok(None)` only when no daemon
+/// runs at all (nothing on daemon.sock and daemon.lock free, as `running` tests it); an answer that can't be read, or
+/// one with no release, is an `Err`, never taken for "not `from`" (a rollback never restarts on it).
+pub(crate) fn real_daemon_release(root: std::path::PathBuf) -> impl Fn() -> BoxFut<'static, Option<String>> + Send + Sync {
+    use crate::worker::connector::DaemonSeen;
+    move || {
+        let r = root.clone();
+        Box::pin(async move {
+            match crate::worker::connector::probe_daemon(&r).await {
+                DaemonSeen::Speaks(_, Some(release)) => Ok(Some(release)),
+                DaemonSeen::Speaks(v, None) => anyhow::bail!("the daemon (protocol {v}) names no release"),
+                DaemonSeen::Unclear => anyhow::bail!("the daemon didn't answer its hello"),
+                DaemonSeen::Absent => match crate::worker::daemon::lock_root(&r)? {
+                    Some(_free) => Ok(None),
+                    None => anyhow::bail!("data/worker/daemon.lock is held but daemon.sock doesn't answer"),
+                },
+            }
+        })
+    }
+}
+
 /// `dat worker update apply <id>` (decision 11's unit): the real seams, the layout of this binary (decision 3).
 pub async fn apply_cli(root: &Path, id: &str) -> anyhow::Result<Applied> {
     let layout = Layout::for_process()?;
@@ -395,16 +416,7 @@ pub async fn apply_cli(root: &Path, id: &str) -> anyhow::Result<Applied> {
             }
         })
     };
-    let r = root.to_path_buf();
-    let daemon_release = move || -> BoxFut<'static, Option<String>> {
-        let r = r.clone();
-        Box::pin(async move {
-            Ok(match crate::worker::connector::probe_daemon(&r).await {
-                crate::worker::connector::DaemonSeen::Speaks(_, release) => release,
-                _ => None,
-            })
-        })
-    };
+    let daemon_release = real_daemon_release(root.to_path_buf());
     let env = ApplyEnv {
         root, layout: &layout, docker: &docker, systemd: &systemd, tuning: UpdateTuning::default(),
         running: &running, daemon_release: &daemon_release, log: &|l| eprintln!("{l}"),
@@ -1066,6 +1078,41 @@ mod tests {
         fx.end_op("j1");
         until_done(&d, "j1").await;
         d.kill();
+    }
+
+    /// The production seam over a daemon.sock that accepts and never answers `hello`: unclear, never "not `from`".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unclear_daemon_is_never_restarted_by_the_rollback() {
+        let fx = forward();
+        fx.retagged();
+        fx.layout.swap_current(&v("0.2.0")).unwrap();
+        fx.set(|s| {
+            s.attempt.as_mut().unwrap().step = Step::RollingBack;
+            s.failed.insert("0.2.0".into(), "no health marker within 120 s".into());
+        });
+        let sock = socket_path(&fx.root);
+        std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        // Holds daemon.lock, as a daemon that runs does.
+        let held = crate::worker::daemon::lock_root(&fx.root).unwrap().unwrap();
+        let silent = tokio::spawn(async move {
+            loop {
+                let (s, _) = listener.accept().await.unwrap();
+                drop(s);
+            }
+        });
+        let release = real_daemon_release(fx.root.clone());
+        let daemon_calls = |fx: &Fx| fx.calls().into_iter().filter(|c| c.ends_with(DAEMON_UNIT)).collect::<Vec<_>>();
+        let apply = fx.apply_with(&idle, &release);
+        tokio::pin!(apply);
+        assert!(tokio::time::timeout(Duration::from_millis(500), &mut apply).await.is_err(), "it waits while the daemon is unclear");
+        assert!(daemon_calls(&fx).is_empty(), "no daemon restart while unclear: {:?}", fx.calls());
+        // The daemon is gone (no socket, daemon.lock free): proven absent, so it is started.
+        silent.abort();
+        std::fs::remove_file(&sock).unwrap();
+        drop(held);
+        assert_eq!(apply.await, Applied::RolledBack("no health marker within 120 s".into()));
+        assert_eq!(daemon_calls(&fx), ["systemctl start dat-worker.service"]);
     }
 
     #[tokio::test]
