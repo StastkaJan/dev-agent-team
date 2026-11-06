@@ -740,3 +740,15 @@ fn update_without_to_and_no_ask_names_the_flag() {
     assert!(!out.status.success());
     assert!(both(&out).contains("no laptop has asked for a release yet: `dat worker update --to <version>`"), "{}", both(&out));
 }
+
+#[test]
+fn org_help_lists_the_commands() {
+    let out = Command::new(DAT).args(["org", "--help"]).output().unwrap();
+    let help = String::from_utf8_lossy(&out.stdout);
+    for c in ["login", "logout", "whoami", "token", "usage", "audit"] {
+        assert!(help.lines().any(|l| l.trim_start().starts_with(&format!("{c} "))), "{c}: {help}");
+    }
+    let out = Command::new(DAT).args(["org", "login", "--help"]).output().unwrap();
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(help.contains("--token-file") && !help.contains("--token "), "{help}");
+}

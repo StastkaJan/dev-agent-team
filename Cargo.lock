@@ -1029,6 +1029,7 @@ dependencies = [
  "clap",
  "dat-api",
  "dat-core",
+ "dat-org",
  "dat-relay",
  "dat-remote",
  "flate2",

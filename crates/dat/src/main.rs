@@ -12,6 +12,7 @@ mod host;
 mod gates;
 mod git;
 mod mcp;
+mod org;
 mod pool;
 mod profile;
 mod remote_cli;
@@ -57,6 +58,11 @@ enum Cmd {
     Remote {
         #[command(subcommand)]
         action: RemoteCmd,
+    },
+    /// The org service: link this install and manage tokens (relay spec §7.5).
+    Org {
+        #[command(subcommand)]
+        action: OrgCmd,
     },
     /// LAN workers: this laptop's list, checks, setup and status; the daemon and its pipe on a worker.
     Worker {
@@ -501,6 +507,101 @@ enum ConnectorRelayCmd {
 }
 
 #[derive(Subcommand)]
+enum OrgCmd {
+    /// Link this install to an org with a member token file (`-`: stdin).
+    Login {
+        #[arg(long)]
+        url: String,
+        #[arg(long, value_name = "FILE")]
+        token_file: PathBuf,
+    },
+    /// Delete the token; `--forget` also unlinks the org.
+    Logout {
+        #[arg(long)]
+        forget: bool,
+    },
+    /// The org, handle, scopes, expiry and quotas of this install's token.
+    Whoami {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Mint, list and revoke tokens (Task 2).
+    Token {
+        #[command(subcommand)]
+        action: OrgTokenCmd,
+    },
+    /// Relay bytes and splices per token per day (admin; Task 2).
+    Usage {
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Token and recovery events (admin; Task 2).
+    Audit {
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+#[allow(dead_code)] // the fields are read by Task 2
+enum OrgTokenCmd {
+    /// Mint the first token of a new handle, or a token for a machine handle (admin).
+    Create {
+        #[arg(long)]
+        handle: String,
+        #[arg(long, conflicts_with = "machine")]
+        admin: bool,
+        /// A worker's relay token: handle `machine-<handle>`.
+        #[arg(long)]
+        machine: bool,
+        /// The last UTC day the token works (YYYY-MM-DD).
+        #[arg(long)]
+        expires: Option<String>,
+        /// Write a token file (0600) instead of printing the token.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Another token for your own handle (another laptop, or a successor before an expiry).
+    #[command(name = "self")]
+    SelfToken {
+        #[arg(long)]
+        expires: Option<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Mint a token for a member handle with no live token (admin).
+    Recover {
+        #[arg(long)]
+        handle: String,
+        #[arg(long)]
+        admin: bool,
+        #[arg(long)]
+        expires: Option<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Tokens of the org (admin) or of your handle.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke a token; --compromised (admin) revokes every live token of its handle.
+    Revoke {
+        id: String,
+        #[arg(long)]
+        compromised: bool,
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum RemoteCmd {
     /// Serve paired phones (Android app) on profile `remote.listen`.
     Serve {
@@ -758,6 +859,19 @@ async fn main() -> Result<()> {
             }
         };
     }
+    // The org link lives in data/org/: no profile, no DB.
+    if let Cmd::Org { action } = &cli.cmd {
+        let out = match action {
+            OrgCmd::Login { url, token_file } => org::cli::login(&root, url, token_file).await?,
+            OrgCmd::Logout { forget } => org::cli::logout(&root, *forget)?,
+            OrgCmd::Whoami { json } => org::cli::whoami(&root, *json).await?,
+            OrgCmd::Token { .. } | OrgCmd::Usage { .. } | OrgCmd::Audit { .. } => {
+                bail!("not available in this build yet")
+            }
+        };
+        println!("{out}");
+        return Ok(());
+    }
     match &cli.cmd {
         Cmd::PackageNew { id, model } => {
             let package = packages::create(&root, id, model)?;
@@ -772,7 +886,7 @@ async fn main() -> Result<()> {
     }
     let conn = db::open(&root.join("data/state.db"))?;
     match cli.cmd {
-        Cmd::GitCredential { .. } | Cmd::Remote { .. } | Cmd::PackageNew { .. } | Cmd::PackageCheck => unreachable!(),
+        Cmd::GitCredential { .. } | Cmd::Remote { .. } | Cmd::Org { .. } | Cmd::PackageNew { .. } | Cmd::PackageCheck => unreachable!(),
         Cmd::Worker { action } => match action {
             WorkerCmd::List { json } => worker::cli::list(&root, json)?,
             WorkerCmd::Add { name, ssh, worker_root, pair, update_endpoints, jobs, json, replace_key } => match (ssh, pair, update_endpoints) {
