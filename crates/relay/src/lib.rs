@@ -922,6 +922,11 @@ async fn control(state: Arc<State>, mut ws: Ws, room: String, _guard: Guard, pas
                 .map(|old| old.pending)
                 .unwrap_or_default();
             let shared = state.per_room(&room, bucket);
+            // A room whose state outlived its last registration (a pair still open) takes this
+            // registration's rate: the quotas of the token's current snapshot entry.
+            if let (Some(b), Some(r)) = (&shared.bucket, rate) {
+                b.set_rate(r, tokio::time::Instant::now());
+            }
             *locked(&shared.owner) = pass.as_ref().map(|p| (p.id.clone(), p.org.clone()));
             // Dropping the old room's sender is what closes the old control socket (4409).
             rooms.insert(

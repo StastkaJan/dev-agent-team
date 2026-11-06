@@ -153,12 +153,29 @@ pub fn parse_rate(s: &str) -> anyhow::Result<Rate> {
     Ok(Rate { per_sec, burst })
 }
 
-/// A token bucket shared by every pair of a room, both directions (decision 9).
-pub struct Bucket {
+/// A bucket's level and its configuration.
+struct Level {
+    /// Tokens (negative while in debt).
+    tokens: f64,
+    /// When they were last refilled.
+    at: Instant,
     rate: f64,
     burst: f64,
-    /// Tokens (negative while in debt) and when they were last refilled.
-    state: Mutex<(f64, Instant)>,
+}
+
+impl Level {
+    /// Refill up to `now` at the current rate.
+    fn refill(&mut self, now: Instant) {
+        self.tokens = (self.tokens
+            + now.saturating_duration_since(self.at).as_secs_f64() * self.rate)
+            .min(self.burst);
+        self.at = self.at.max(now);
+    }
+}
+
+/// A token bucket shared by every pair of a room, both directions (decision 9).
+pub struct Bucket {
+    state: Mutex<Level>,
     /// Takers wait in turn (tokio's mutex is FIFO): a stream of small messages can't keep a
     /// large one waiting for ever.
     turn: tokio::sync::Mutex<()>,
@@ -172,11 +189,28 @@ impl Bucket {
             return None;
         }
         Some(Bucket {
-            rate: r.per_sec as f64,
-            burst: r.burst as f64,
-            state: Mutex::new((r.burst as f64, Instant::now())),
+            state: Mutex::new(Level {
+                tokens: r.burst as f64,
+                at: Instant::now(),
+                rate: r.per_sec as f64,
+                burst: r.burst as f64,
+            }),
             turn: tokio::sync::Mutex::new(()),
         })
+    }
+
+    /// A new registration's rate (decision 5: quotas apply from the next registration), for
+    /// every pair of the room from `now`. The level carries over: refilled at the old rate up to
+    /// `now`, then capped at the new burst; a debt stays. A zero field is ignored.
+    pub(crate) fn set_rate(&self, r: Rate, now: Instant) {
+        if r.per_sec == 0 || r.burst == 0 {
+            return;
+        }
+        let mut l = locked(&self.state);
+        l.refill(now);
+        l.rate = r.per_sec as f64;
+        l.burst = r.burst as f64;
+        l.tokens = l.tokens.min(l.burst);
     }
 
     /// Waits until `n` bytes may pass.
@@ -190,16 +224,15 @@ impl Bucket {
     /// At `now`: charges all of `n` once the bucket holds `min(n, burst)` (the level may go
     /// negative: later takers pay the debt) and answers None, else how long to wait first.
     fn reserve(&self, n: usize, now: Instant) -> Option<Duration> {
-        let (n, need) = (n as f64, (n as f64).min(self.burst));
-        let mut s = locked(&self.state);
-        s.0 = (s.0 + now.saturating_duration_since(s.1).as_secs_f64() * self.rate).min(self.burst);
-        s.1 = s.1.max(now);
-        if s.0 >= need {
-            s.0 -= n;
+        let mut l = locked(&self.state);
+        l.refill(now);
+        let (n, need) = (n as f64, (n as f64).min(l.burst));
+        if l.tokens >= need {
+            l.tokens -= n;
             return None;
         }
         // At most (2 × the largest message) / rate: finite and small enough for a Duration.
-        Some(Duration::from_secs_f64((need - s.0) / self.rate))
+        Some(Duration::from_secs_f64((need - l.tokens) / l.rate))
     }
 }
 
@@ -446,6 +479,47 @@ mod tests {
         assert!(wait >= secs(6.999), "{wait:?}");
         assert!(b.reserve(1000, t0 + secs(6.9)).is_some());
         assert_eq!(b.reserve(1000, t0 + secs(7.0)), None);
+    }
+
+    #[test]
+    fn a_new_rate_applies_at_once_and_keeps_the_level_and_debt() {
+        let b = Bucket::new(Rate {
+            per_sec: 1000,
+            burst: 4000,
+        })
+        .unwrap();
+        let t0 = Instant::now();
+        // Full (4000): a lower burst clamps the level, it never refills it.
+        b.set_rate(
+            Rate {
+                per_sec: 100,
+                burst: 500,
+            },
+            t0,
+        );
+        assert_eq!(b.reserve(500, t0), None);
+        let wait = b.reserve(100, t0).expect("the new rate refills");
+        assert!(wait >= secs(0.999) && wait <= secs(1.001), "{wait:?}");
+        // In debt: a higher rate keeps the debt, refilled at the new rate from now on.
+        assert_eq!(b.reserve(1000, t0 + secs(5.0)), None, "full again: 500 below 0");
+        b.set_rate(
+            Rate {
+                per_sec: 1000,
+                burst: 4000,
+            },
+            t0 + secs(5.0),
+        );
+        let wait = b.reserve(1000, t0 + secs(5.0)).expect("the debt stays");
+        assert!(wait >= secs(1.499) && wait <= secs(1.501), "{wait:?}");
+        // A zero field is ignored (a hosted room never gets one).
+        b.set_rate(
+            Rate {
+                per_sec: 0,
+                burst: 0,
+            },
+            t0 + secs(5.0),
+        );
+        assert!(b.reserve(1000, t0 + secs(6.5)).is_none());
     }
 
     #[tokio::test]

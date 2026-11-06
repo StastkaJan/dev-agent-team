@@ -1262,6 +1262,28 @@ mod quota {
         let _back = registered(addr, 2, &tok(1), None).await;
     }
 
+    /// A re-registration applies the token's current rate to the room's bucket, even while a
+    /// pair from before keeps the room's state alive.
+    #[tokio::test]
+    async fn a_re_registered_room_takes_its_tokens_new_rate() {
+        let t = installed(vec![entry(1, "o1", None)]);
+        let addr = hosted_with(t.clone(), |_| {}).await;
+        let mut ctl = registered(addr, 1, &tok(1), None).await;
+        let _old = spliced(addr, &mut ctl, 1, &tok(1), (None, None)).await;
+        ctl.close(None).await.unwrap();
+        assert_eq!(closed(&mut ctl).await, None);
+        let slow = quotas(entry(1, "o1", None), |q| {
+            q.room_rate = 512;
+            q.room_burst = 512;
+        });
+        t.install(snap(vec![slow]), T0);
+        let mut ctl = registered(addr, 1, &tok(1), None).await;
+        let (phone, mut data) = spliced(addr, &mut ctl, 1, &tok(1), (None, None)).await;
+        // The burst is 512 B now: of three more 512 B messages, the last two wait 1 s each.
+        let (_phone, took) = carry(phone, &mut data, 3, 512).await;
+        assert!(took >= Duration::from_millis(1800), "{took:?}");
+    }
+
     #[tokio::test]
     async fn rooms_per_org_counts_every_token_of_the_org() {
         let org = |e| quotas(e, |q| q.rooms_per_org = 2);
