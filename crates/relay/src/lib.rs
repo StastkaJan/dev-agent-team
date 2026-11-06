@@ -1640,6 +1640,36 @@ mod tests {
     }
 
     #[test]
+    fn token_cap_counts_every_socket_a_tokens_rooms_may_need() {
+        let pass = |rooms: u32, splices: u32| Pass {
+            hash: String::new(),
+            id: "taaaaaaaaaaab".into(),
+            org: "oaaaaaaaaaaab".into(),
+            quotas: dat_org::wire::RelayQuotas {
+                rooms_per_token: rooms,
+                splices_per_room: splices,
+                ..Default::default()
+            },
+            expires_at: None,
+        };
+        // Per room: its control socket, `max_pending` waiting, its spliced pairs.
+        assert_eq!(token_cap(&pass(1, 1), 1), 3);
+        assert_eq!(token_cap(&pass(2, 16), 8), 50);
+        assert_eq!(token_cap(&pass(u32::MAX, u32::MAX), usize::MAX), usize::MAX);
+        // At the cap, the next socket of that token finds no slot; another token still does.
+        let state = Arc::new(State::new(Limits::default()));
+        let p = pass(1, 1);
+        let cap = token_cap(&p, 1);
+        let held: Vec<_> = (0..cap)
+            .map(|_| state.token_slot(&p.id, cap).unwrap())
+            .collect();
+        assert!(state.token_slot(&p.id, cap).is_none());
+        assert!(state.token_slot("taaaaaaaaaaac", cap).is_some());
+        drop(held);
+        assert!(state.token_slot(&p.id, cap).is_some());
+    }
+
+    #[test]
     fn per_room_lives_while_held_and_is_shared() {
         let state = State::new(Limits::default());
         let a = state.per_room("r", None);

@@ -1397,6 +1397,12 @@ mod quota {
         assert_eq!(closed(&mut fifth).await, Some(4429));
     }
 
+    /// A smoke test of the wiring: the cap itself is covered deterministically by
+    /// `token_cap_*` and `a_token_slot_is_capped_and_freed_on_drop` in `lib.rs`. A token's
+    /// lasting sockets never reach its cap (its room's dialers are capped at
+    /// `splices_per_room`, below the cap's `max_pending` share), so this holds the last slot
+    /// with a socket the relay is closing: `fourth` must arrive within the 2 s the relay waits
+    /// for `third`'s close reply.
     #[tokio::test]
     async fn a_token_over_its_socket_cap_is_4429() {
         let e = quotas(entry(1, "o1", None), |q| {
