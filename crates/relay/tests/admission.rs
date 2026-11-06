@@ -917,7 +917,11 @@ mod quota {
 
     #[tokio::test]
     async fn splices_per_room_count_pending_and_spliced() {
-        let e = quotas(entry(1, "o1", None), |q| q.splices_per_room = 2);
+        // A generous dial rate: every retry below must meet the splice cap, not the rate.
+        let e = quotas(entry(1, "o1", None), |q| {
+            q.splices_per_room = 2;
+            q.dials_per_ip_per_min = 1000;
+        });
         let addr = hosted_with(installed(vec![e]), |_| {}).await;
         let mut ctl = registered(addr, 1, &tok(1), None).await;
         let (mut p1, mut d1) = spliced(addr, &mut ctl, 1, &tok(1), (None, None)).await;
@@ -929,7 +933,7 @@ mod quota {
         assert_eq!(closed(&mut d1).await, Some(1000));
         assert_eq!(closed(&mut p1).await, None);
         let mut offered = false;
-        for _ in 0..100 {
+        for _ in 0..25 {
             let mut d = dialer(addr, 1, None).await;
             match tokio::time::timeout(Duration::from_millis(200), incoming(&mut ctl)).await {
                 Ok(_) => {
@@ -1042,5 +1046,25 @@ mod quota {
         let mut fourth = owner_at(addr, unknown, 1, &tok(1), None).await;
         assert_eq!(closed(&mut fourth).await, Some(4429));
         assert_eq!(closed(&mut third).await, Some(4404));
+    }
+
+    #[tokio::test]
+    async fn a_reconnected_owner_finds_its_rooms_pairs_still_counted() {
+        let addr = hosted_with(installed(vec![entry(1, "o1", None)]), |_| {}).await;
+        let mut ctl = registered(addr, 1, &tok(1), None).await;
+        let mut pairs = Vec::new();
+        for _ in 0..16 {
+            pairs.push(spliced(addr, &mut ctl, 1, &tok(1), (None, None)).await);
+        }
+        // The control socket goes; the pairs live on, and the owner registers again.
+        ctl.close(None).await.unwrap();
+        assert_eq!(closed(&mut ctl).await, None);
+        let _ctl = registered(addr, 1, &tok(1), None).await;
+        let mut seventeenth = dialer(addr, 1, None).await;
+        assert_eq!(closed(&mut seventeenth).await, Some(4429));
+        // The pairs still pass traffic.
+        let (p, d) = &mut pairs[0];
+        p.send(Message::Binary(vec![9].into())).await.unwrap();
+        assert_eq!(next_data(d).await, Message::Binary(vec![9].into()));
     }
 }

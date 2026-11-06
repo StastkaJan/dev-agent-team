@@ -39,7 +39,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, Semaphore};
@@ -136,10 +136,9 @@ struct Handoff {
 
 /// An open socket's slot: per client IP, or, for an admitted owner in `Tokens` mode, per token
 /// (decision 8). Only held, never read: dropping it gives the slot back.
-#[allow(dead_code)] // the slots are held for their Drop only
 enum Guard {
-    Ip(IpGuard),
-    Token(TokenGuard),
+    Ip { _slot: IpGuard },
+    Token { _slot: TokenGuard },
 }
 
 struct Room {
@@ -149,24 +148,46 @@ struct Room {
     pending: HashMap<String, oneshot::Sender<Handoff>>,
     /// The owner's token in `Tokens` mode.
     pass: Option<Pass>,
-    /// Dialers admitted and not yet ended, waiting or spliced (decision 6). Shared with their
-    /// `SpliceSlot`s and carried over on a takeover.
-    reserved: Arc<AtomicUsize>,
+    /// What outlives this registration: the room's reservations (`State::per_room`).
+    shared: Arc<PerRoom>,
+}
+
+/// Index of the live `PerRoom`s by room id.
+type PerRooms = Arc<Mutex<HashMap<String, Weak<PerRoom>>>>;
+
+/// A room's state that outlives one owner registration: it lives while the room is registered
+/// or any of its dialers' tasks runs, so a takeover or a reconnect of the owner finds the pairs
+/// that are still open (decision 6). Keyed by room id in `State::per_room`.
+struct PerRoom {
+    room: String,
+    /// Dialers admitted and not yet ended, waiting, handed off or spliced (decision 6).
+    reserved: AtomicUsize,
+    index: PerRooms,
+}
+
+impl Drop for PerRoom {
+    fn drop(&mut self) {
+        let mut index = locked(&self.index);
+        // A newer entry for the room (one registered after this one died) stays.
+        if index.get(&self.room).is_some_and(|w| w.strong_count() == 0) {
+            index.remove(&self.room);
+        }
+    }
 }
 
 /// One dialer's place in its room's `reserved` count, from admission to the end of its task.
-struct SpliceSlot(Arc<AtomicUsize>);
+struct SpliceSlot(Arc<PerRoom>);
 
 impl SpliceSlot {
-    fn new(reserved: &Arc<AtomicUsize>) -> SpliceSlot {
-        reserved.fetch_add(1, Ordering::Relaxed);
-        SpliceSlot(reserved.clone())
+    fn new(shared: &Arc<PerRoom>) -> SpliceSlot {
+        shared.reserved.fetch_add(1, Ordering::Relaxed);
+        SpliceSlot(shared.clone())
     }
 }
 
 impl Drop for SpliceSlot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.0.reserved.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -182,6 +203,8 @@ struct State {
     tokens_open: Mutex<HashMap<String, usize>>,
     /// Dials per room and source IP (decision 7).
     dials: Arc<Mutex<DialRates>>,
+    /// Each room's `PerRoom` while anything holds it.
+    per_room: PerRooms,
 }
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -253,6 +276,35 @@ fn dropped_why(code: u16) -> &'static str {
 }
 
 impl State {
+    fn new(limits: Limits) -> State {
+        State {
+            limits,
+            rooms: Mutex::new(HashMap::new()),
+            ips: Mutex::new(HashMap::new()),
+            upgrading: Mutex::new(HashMap::new()),
+            gen: AtomicU64::new(0),
+            upgrades: Arc::new(Semaphore::new(MAX_UPGRADES)),
+            tokens_open: Mutex::new(HashMap::new()),
+            dials: Arc::default(),
+            per_room: Arc::default(),
+        }
+    }
+
+    /// `room`'s live `PerRoom`, or a fresh one.
+    fn per_room(&self, room: &str) -> Arc<PerRoom> {
+        let mut index = locked(&self.per_room);
+        if let Some(p) = index.get(room).and_then(Weak::upgrade) {
+            return p;
+        }
+        let p = Arc::new(PerRoom {
+            room: room.to_string(),
+            reserved: AtomicUsize::new(0),
+            index: self.per_room.clone(),
+        });
+        index.insert(room.to_string(), Arc::downgrade(&p));
+        p
+    }
+
     /// Whether the allow-list lets hosts register `room` (always outside `Rooms` mode).
     fn allowed(&self, room: &str) -> bool {
         match &self.limits.admission {
@@ -359,16 +411,7 @@ pub async fn run(listeners: Vec<TcpListener>, limits: Limits) -> Result<()> {
         Admission::Tokens(t) => Some(t.clone()),
         _ => None,
     };
-    let state = Arc::new(State {
-        limits,
-        rooms: Mutex::new(HashMap::new()),
-        ips: Mutex::new(HashMap::new()),
-        upgrading: Mutex::new(HashMap::new()),
-        gen: AtomicU64::new(0),
-        upgrades: Arc::new(Semaphore::new(MAX_UPGRADES)),
-        tokens_open: Mutex::new(HashMap::new()),
-        dials: Arc::default(),
-    });
+    let state = Arc::new(State::new(limits));
     // Expiry is enforced locally, without a new snapshot (spec §7.4).
     let sweeper = async move {
         let Some(t) = tokens else {
@@ -577,7 +620,7 @@ async fn connection(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
             log(&room, "refused: room not allowed");
             close(ws, CLOSE_FORBIDDEN, "room not allowed").await
         }
-        Route::Control(room) => control(state, ws, room, Guard::Ip(guard), None).await,
+        Route::Control(room) => control(state, ws, room, Guard::Ip { _slot: guard }, None).await,
         // As if offline: a phone learns nothing about which rooms are allowed.
         Route::Phone(room) if !state.allowed(&room) => {
             close(ws, CLOSE_OFFLINE, "host offline").await
@@ -600,7 +643,7 @@ async fn connection(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
                 Some(tx) => {
                     let handoff = Handoff {
                         ws,
-                        _guard: Guard::Ip(guard),
+                        _guard: Guard::Ip { _slot: guard },
                     };
                     if let Err(h) = tx.send(handoff) {
                         if state.allowed(&room) {
@@ -639,7 +682,7 @@ async fn hosted_owner(
                 return refuse_unslotted(&state, ws, pre_slot, client, &room, TOKEN_BUSY).await;
             };
             drop(pre_slot);
-            control(state, ws, room, Guard::Token(slot), Some(pass)).await
+            control(state, ws, room, Guard::Token { _slot: slot }, Some(pass)).await
         }
         Route::Data(room, id) => {
             // Ok(None): no such room; Ok(Some((slot, None, _))): an admitted owner socket for no
@@ -680,7 +723,7 @@ async fn hosted_owner(
                     };
                     let handoff = Handoff {
                         ws,
-                        _guard: Guard::Token(slot),
+                        _guard: Guard::Token { _slot: slot },
                     };
                     if let Err(h) = tx.send(handoff) {
                         if t.valid(&pass) {
@@ -768,11 +811,13 @@ async fn control(state: Arc<State>, mut ws: Ws, room: String, _guard: Guard, pas
         } else if !rooms.contains_key(&room) && rooms.len() >= state.limits.max_rooms {
             Some((CLOSE_BUSY, "busy", "too many rooms"))
         } else {
-            // A takeover keeps the dialers: the waiting ones and every reservation.
-            let (pending, reserved) = rooms
+            // A takeover keeps the waiting dialers; a takeover or a reconnect finds the room's
+            // reservations of pairs still open.
+            let pending = rooms
                 .remove(&room)
-                .map(|old| (old.pending, old.reserved))
+                .map(|old| old.pending)
                 .unwrap_or_default();
+            let shared = state.per_room(&room);
             // Dropping the old room's sender is what closes the old control socket (4409).
             rooms.insert(
                 room.clone(),
@@ -781,7 +826,7 @@ async fn control(state: Arc<State>, mut ws: Ws, room: String, _guard: Guard, pas
                     control: tx,
                     pending,
                     pass: pass.clone(),
-                    reserved,
+                    shared,
                 },
             );
             None
@@ -919,9 +964,9 @@ async fn phone(state: Arc<State>, ws: Ws, room: String, guard: IpGuard, ip: IpAd
             // Hosted: the room's pairs, waiting or spliced, are capped (decision 6).
             Some(Room {
                 pass: Some(p),
-                reserved,
+                shared,
                 ..
-            }) if reserved.load(Ordering::Relaxed) >= p.quotas.splices_per_room as usize => {
+            }) if shared.reserved.load(Ordering::Relaxed) >= p.quotas.splices_per_room as usize => {
                 Admit::Refuse(CLOSE_BUSY, "busy")
             }
             Some(r) => {
@@ -952,7 +997,7 @@ async fn phone(state: Arc<State>, ws: Ws, room: String, guard: IpGuard, ip: IpAd
                                 rx,
                                 id,
                                 pass: r.pass.clone(),
-                                slot: SpliceSlot::new(&r.reserved),
+                                slot: SpliceSlot::new(&r.shared),
                                 dial,
                             }))
                         }
@@ -1388,6 +1433,39 @@ mod tests {
         );
         assert!(matches!(route("/v1/room", None), Some(Route::BadId)));
         assert!(matches!(route("/v1/dial/x", None), Some(Route::BadId)));
+    }
+
+    #[test]
+    fn a_token_slot_is_capped_and_freed_on_drop() {
+        let state = Arc::new(State::new(Limits::default()));
+        let a = state.token_slot("t1", 2).unwrap();
+        let _b = state.token_slot("t1", 2).unwrap();
+        assert!(state.token_slot("t1", 2).is_none(), "at the cap");
+        let _other = state.token_slot("t2", 2).unwrap();
+        drop(a);
+        let _c = state.token_slot("t1", 2).unwrap();
+        assert!(state.token_slot("t1", 2).is_none());
+        assert!(state.token_slot("t3", 0).is_none());
+        assert!(!locked(&state.tokens_open).contains_key("t3"));
+    }
+
+    #[test]
+    fn per_room_lives_while_held_and_is_shared() {
+        let state = State::new(Limits::default());
+        let a = state.per_room("r");
+        let slot = SpliceSlot::new(&a);
+        drop(a);
+        // A dialer still holds it: the room's next registration finds its reservation.
+        let b = state.per_room("r");
+        assert_eq!(b.reserved.load(Ordering::Relaxed), 1);
+        drop(slot);
+        assert_eq!(b.reserved.load(Ordering::Relaxed), 0);
+        drop(b);
+        assert!(
+            locked(&state.per_room).is_empty(),
+            "dropped with its last holder"
+        );
+        assert_eq!(state.per_room("r").reserved.load(Ordering::Relaxed), 0);
     }
 
     #[test]
