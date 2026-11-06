@@ -592,6 +592,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_org_service_413_halves_the_batch_until_the_day_is_stored() {
+        // A batch over dat-org's 2 MiB body limit: 12 000 counters of about 190 bytes each (the
+        // day's counters past 10 000 are one per token).
+        let o = dat_org::testing::TestOrg::start().await;
+        let m = o.mint_machine("desk", None);
+        let t = Tokens::new(o.clock.clock());
+        let day = dat_org::day::utc_day(t.now());
+        let yesterday = dat_org::day::utc_day(t.now() - 86_400);
+        let big = 1u64 << 52;
+        for i in 0..12_000 {
+            t.usage()
+                .add(&yesterday, &format!("{i:0>64}"), "AAAAAA", big, big, big);
+        }
+        t.usage().add(&yesterday, &m.id, "AAAAAA", 5, 0, 1);
+        let (url, key) = (format!("{}/v1/relay/usage", o.url), o.relay_key.clone());
+        let http = client().unwrap();
+        let mut rounds = Rounds::new(12_001);
+        let (line, _) = report_round(&t, &url, &key, &http, &mut rounds).await;
+        assert!(line.contains("413"), "{line}");
+        assert_eq!(rounds.batch, 6_000);
+        let (line, refused) = report_round(&t, &url, &key, &http, &mut rounds).await;
+        assert_eq!((line.as_str(), refused), ("admission: usage posted", vec![]));
+        assert!(t.usage().reports(&day).is_empty(), "the day is stored");
+    }
+
+    #[tokio::test]
     async fn a_day_that_keeps_failing_backs_off_and_blocks_no_other_day() {
         use dat_org::clock::TestClock;
         use std::sync::atomic::{AtomicUsize, Ordering};

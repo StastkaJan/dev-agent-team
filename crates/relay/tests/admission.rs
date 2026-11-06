@@ -764,8 +764,9 @@ async fn a_restart_continues_the_days_counters() {
 #[tokio::test]
 async fn a_refused_day_is_dropped_after_one_post_and_today_still_posts() {
     // Two days back holds a counter the service refuses (400: not a 6-char prefix); yesterday's single
-    // batch is over the service's 2 MiB (dat-org answers that with 400 too). Each day is settled after one
-    // post and dropped; today's counters still land. (413 is covered in `hosted`'s unit tests.)
+    // batch is over the service's 2 MiB (413: the batch halves), and each half is refused (400: token ids
+    // over 64 chars). Each day is settled and dropped; today's counters still land. (The 413 halving is
+    // covered against dat-org in `hosted`'s unit tests.)
     let o = TestOrg::start().await;
     let m = o.mint_machine("desk", None);
     let d = tempfile::tempdir().unwrap();

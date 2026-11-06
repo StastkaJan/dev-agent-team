@@ -477,7 +477,7 @@ async fn the_usage_route_caps_its_body_and_counters() {
     assert_eq!((s, v["error"]["code"].as_str()), (400, Some("invalid")));
     let huge =
         json!({"relay_id": "r1", "day": day, "counters": [counter], "pad": "x".repeat(2 << 20)});
-    let (s, _) = call(
+    let (s, v) = call(
         &o,
         &o.relay_key,
         reqwest::Method::POST,
@@ -485,7 +485,22 @@ async fn the_usage_route_caps_its_body_and_counters() {
         Some(huge),
     )
     .await;
-    assert_eq!(s, 400, "over 2 MiB");
+    // 413 tells the relay to post smaller batches (R3b decision 13).
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (413, Some("too_large")),
+        "over 2 MiB"
+    );
+    // Other routes keep their 400 for a body over their limit.
+    let (s, v) = call(
+        &o,
+        &o.admin.token,
+        reqwest::Method::POST,
+        "/v1/tokens",
+        Some(json!({"name": "x".repeat(32 << 10)})),
+    )
+    .await;
+    assert_eq!((s, v["error"]["code"].as_str()), (400, Some("invalid")));
     // A bad relay key never gets to the body: 401, not 400.
     let (s, _) = call(
         &o,

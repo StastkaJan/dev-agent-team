@@ -142,41 +142,61 @@ pub(crate) fn bearer_token(headers: &axum::http::HeaderMap) -> String {
 /// `{}`; unknown fields are accepted (decision 22).
 pub(crate) struct Body<T>(Result<T, Refusal>);
 
+/// Why a JSON body wasn't read.
+enum Unread {
+    /// Over the route's limit.
+    TooLarge,
+    Refused(Refusal),
+}
+
 impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Body<T> {
     type Rejection = Infallible;
 
     async fn from_request(req: Request, state: &S) -> Result<Body<T>, Infallible> {
-        let json_type = req
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(';').next())
-            .is_some_and(|v| {
-                let v = v.trim().to_ascii_lowercase();
-                v == "application/json" || v.ends_with("+json")
-            });
-        let timed_out = req.extensions().get::<crate::gate::BodyTimedOut>().cloned();
-        let Ok(bytes) = Bytes::from_request(req, state).await else {
-            if timed_out.is_some_and(|t| t.is_set()) {
-                return Ok(Body(Err(Refusal {
-                    status: 408,
-                    ..Refusal::invalid("the request body took too long")
-                })));
-            }
-            return Ok(Body(Err(Refusal::invalid(
-                "the request body is over this endpoint's limit or unreadable",
-            ))));
-        };
-        if bytes.is_empty() {
-            return Ok(Body(parse(b"{}")));
-        }
-        if !json_type {
-            return Ok(Body(Err(Refusal::invalid(
-                "the request body must be application/json",
-            ))));
-        }
-        Ok(Body(parse(&bytes)))
+        Ok(Body(json_body(req, state).await.map_err(|e| match e {
+            Unread::TooLarge => Refusal::invalid(UNREADABLE),
+            Unread::Refused(r) => r,
+        })))
     }
+}
+
+const UNREADABLE: &str = "the request body is over this endpoint's limit or unreadable";
+
+/// `Body`'s reading, telling a body over the route's limit apart.
+async fn json_body<S: Send + Sync, T: DeserializeOwned>(
+    req: Request,
+    state: &S,
+) -> Result<T, Unread> {
+    let json_type = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| {
+            let v = v.trim().to_ascii_lowercase();
+            v == "application/json" || v.ends_with("+json")
+        });
+    let timed_out = req.extensions().get::<crate::gate::BodyTimedOut>().cloned();
+    let bytes = match Bytes::from_request(req, state).await {
+        Ok(b) => b,
+        Err(_) if timed_out.is_some_and(|t| t.is_set()) => {
+            return Err(Unread::Refused(Refusal {
+                status: 408,
+                ..Refusal::invalid("the request body took too long")
+            }));
+        }
+        Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => return Err(Unread::TooLarge),
+        Err(_) => return Err(Unread::Refused(Refusal::invalid(UNREADABLE))),
+    };
+    if bytes.is_empty() {
+        return parse(b"{}").map_err(Unread::Refused);
+    }
+    if !json_type {
+        return Err(Unread::Refused(Refusal::invalid(
+            "the request body must be application/json",
+        )));
+    }
+    parse(&bytes).map_err(Unread::Refused)
 }
 
 fn parse<T: DeserializeOwned>(b: &[u8]) -> Result<T, Refusal> {
@@ -356,6 +376,7 @@ struct Stored {
 }
 
 /// The relay key is checked before the body (up to 2 MiB) is read: a caller without it costs no buffering.
+/// A body over the limit is 413 `too_large`, not 400: the relay then posts smaller batches (R3b decision 13).
 async fn post_usage(
     State(s): State<AppState>,
     b: Bearer,
@@ -366,8 +387,19 @@ async fn post_usage(
         tokio::time::sleep(delay).await;
     }
     s.relay(&b)?;
-    let Ok(Body(report)) = Body::<wire::UsageReport>::from_request(req, &s).await;
-    let report = report?;
+    let report: wire::UsageReport = match json_body(req, &s).await {
+        Ok(r) => r,
+        Err(Unread::TooLarge) => {
+            return Err(Fail(Refusal {
+                status: 413,
+                code: "too_large",
+                ..Refusal::invalid(format!(
+                    "the usage report is over {USAGE_BODY_LIMIT} bytes: post fewer counters"
+                ))
+            }))
+        }
+        Err(Unread::Refused(r)) => return Err(Fail(r)),
+    };
     let clock = s.clock.clone();
     let stored =
         s.db.tx(move |tx| relay::record_usage(tx, &report, clock()))
