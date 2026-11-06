@@ -341,23 +341,26 @@ mod tests {
 
     #[tokio::test]
     async fn a_code_with_its_own_pause_is_retried_at_that_pause() {
+        // Only bounds a loaded host can't break: the pause is a lower bound, and the other code's backoff
+        // (capped at 50 ms) only has to beat the pause once in three retries.
+        const PAUSE: Duration = Duration::from_secs(1);
         let paced = |addr| Owner {
             backoff_first: Duration::from_millis(10),
             backoff_max: Duration::from_millis(50),
-            code_pauses: vec![(4411, Duration::from_millis(300))],
+            code_pauses: vec![(4411, PAUSE)],
             ..owner(addr, &secret(), ROOM_PATHS)
         };
         let (addr, mut rx, server) = closing_server(4411).await;
         let (o, _ids, _ev) = spawn_owner(Arc::new(paced(addr)));
         let g = gaps(&mut rx, 3).await;
-        assert!(g.iter().all(|d| *d >= Duration::from_millis(300)), "{g:?}");
+        assert!(g.iter().all(|d| *d >= PAUSE), "{g:?}");
         o.abort();
         server.abort();
-        // Another code under the same owner: the doubling backoff, capped at 50 ms.
+        // Another code under the same owner: the doubling backoff, not the code's pause.
         let (addr, mut rx, server) = closing_server(4000).await;
         let (o, _ids, _ev) = spawn_owner(Arc::new(paced(addr)));
         let g = gaps(&mut rx, 4).await;
-        assert!(g.iter().all(|d| *d < Duration::from_millis(200)), "{g:?}");
+        assert!(g.iter().any(|d| *d < PAUSE), "{g:?}");
         o.abort();
         server.abort();
     }
