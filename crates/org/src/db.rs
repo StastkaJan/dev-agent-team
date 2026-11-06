@@ -4,7 +4,7 @@ use anyhow::{ensure, Context as _};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const SCHEMA_VERSION: i64 = 1;
 
@@ -26,6 +26,16 @@ CREATE TABLE usage (relay_id TEXT NOT NULL, token_id TEXT NOT NULL, room_prefix 
                     splices INTEGER NOT NULL, PRIMARY KEY (relay_id, token_id, room_prefix, day));
 CREATE INDEX usage_org_day ON usage(org, day);
 "#];
+
+tokio::task_local! {
+    /// The request's deadline (`Limits::request_timeout`), set by `serve` around each request.
+    static DEADLINE: Instant;
+}
+
+/// Runs `f` with `deadline`: a transaction `f` starts with `Db::tx` after it is refused with 408 before it runs.
+pub(crate) async fn with_deadline<F: std::future::Future>(deadline: Instant, f: F) -> F::Output {
+    DEADLINE.scope(deadline, f).await
+}
 
 #[derive(Clone)]
 pub struct Db(Arc<Mutex<Connection>>);
@@ -68,18 +78,32 @@ impl Db {
         Ok(Db(Arc::new(Mutex::new(conn))))
     }
 
-    /// Runs `f` in one IMMEDIATE transaction on a blocking thread; commits on Ok.
+    /// Runs `f` in one IMMEDIATE transaction on a blocking thread; commits on Ok. Under a request deadline
+    /// (`with_deadline`), a transaction that only gets the database after it is refused with 408 before `f` runs;
+    /// one that got it in time runs to its end and its result is the answer, so a 408 always means nothing was
+    /// done. The caller always waits for the result: dropping the wait would not stop the commit.
     pub async fn tx<T: Send + 'static>(
         &self,
         f: impl FnOnce(&Transaction) -> Result<T, Refusal> + Send + 'static,
     ) -> Result<T, Refusal> {
         let db = self.clone();
-        tokio::task::spawn_blocking(move || db.tx_now(f))
-            .await
-            .map_err(|e| {
-                eprintln!("dat-org: database task failed: {e}");
-                Refusal::internal()
-            })?
+        let deadline = DEADLINE.try_with(|d| *d).ok();
+        tokio::task::spawn_blocking(move || {
+            db.tx_now(|tx| {
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    return Err(Refusal {
+                        status: 408,
+                        ..Refusal::invalid("the request took too long")
+                    });
+                }
+                f(tx)
+            })
+        })
+        .await
+        .map_err(|e| {
+            eprintln!("dat-org: database task failed: {e}");
+            Refusal::internal()
+        })?
     }
 
     /// The same, synchronously (the admin CLI, tests).

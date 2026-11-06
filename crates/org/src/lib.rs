@@ -68,7 +68,9 @@ pub struct Limits {
     pub header_read_timeout: std::time::Duration,
     /// A request's body must arrive within this after its head, or the answer is `408`.
     pub body_read_timeout: std::time::Duration,
-    /// A request, its body included, is answered within this, or with `408`.
+    /// A request's transaction must get the database within this from its head, or the answer is `408` and
+    /// nothing was done. A transaction that got it in time is always answered with its result, however long it
+    /// takes: a minted token is never lost to a timeout.
     pub request_timeout: std::time::Duration,
     /// Requests served at once, the relay's excepted; one more gets `503 busy` and its connection closes.
     pub max_connections: usize,
@@ -140,16 +142,9 @@ pub async fn serve_with(
             gate::admit(gate.clone(), req, next)
         }))
         .layer(axum::middleware::from_fn(
-            move |req: axum::extract::Request, next: axum::middleware::Next| async move {
-                match tokio::time::timeout(request_timeout, next.run(req)).await {
-                    Ok(r) => r,
-                    Err(_) => {
-                        axum::response::IntoResponse::into_response(api::Fail(rules::Refusal {
-                            status: 408,
-                            ..rules::Refusal::invalid("the request took too long")
-                        }))
-                    }
-                }
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let deadline = std::time::Instant::now() + request_timeout;
+                db::with_deadline(deadline, next.run(req))
             },
         ));
     let permits = Arc::new(tokio::sync::Semaphore::new(
@@ -230,6 +225,11 @@ mod tests {
     const KEY: &str = "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk";
 
     async fn start(limits: Limits) -> (String, String, tokio::task::JoinHandle<()>) {
+        let (addr, token, task, _) = start_db(limits).await;
+        (addr, token, task)
+    }
+
+    async fn start_db(limits: Limits) -> (String, String, tokio::task::JoinHandle<()>, Db) {
         let db = Db::open(std::path::Path::new(":memory:")).unwrap();
         let m = db
             .tx_now(|tx| rules::create_org(tx, "acme", "admin", 1_900_000_000))
@@ -237,14 +237,14 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let cfg = Config {
-            db,
+            db: db.clone(),
             relay_key: Some(KEY.into()),
             clock: clock::TestClock::new(1_900_000_000).clock(),
         };
         let task = tokio::spawn(async move {
             let _ = serve_with(listener, cfg, limits).await;
         });
-        (addr, m.token, task)
+        (addr, m.token, task, db)
     }
 
     /// Reads until the server closes.
@@ -372,6 +372,64 @@ mod tests {
             );
         }
         drop(flood);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_request_never_commits_and_a_committed_one_is_answered() {
+        let (addr, token, task, db) = start_db(Limits {
+            request_timeout: Duration::from_millis(300),
+            ..Limits::default()
+        })
+        .await;
+        let minted = |db: &Db, h: &str| -> bool {
+            db.tx_now(|tx| {
+                Ok(tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM tokens WHERE handle = ?1)",
+                    [h],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap()
+        };
+        let mint = |handle: &'static str| {
+            let (addr, token) = (addr.clone(), token.clone());
+            tokio::spawn(async move {
+                let mut s = TcpStream::connect(&addr).await.unwrap();
+                let body = format!(r#"{{"handle":"{handle}","kind":"member"}}"#);
+                let req = format!(
+                    "POST /v1/tokens HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {token}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(req.as_bytes()).await.unwrap();
+                read_all(&mut s, Duration::from_secs(10)).await
+            })
+        };
+        // The database is held past the request timeout: the mint is refused with 408 and never runs.
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (held, is_held) = std::sync::mpsc::channel::<()>();
+        let d = db.clone();
+        let holder = std::thread::spawn(move || {
+            d.tx_now(|_| {
+                held.send(()).unwrap();
+                let _ = released.recv();
+                Ok(())
+            })
+            .unwrap();
+        });
+        is_held.recv().unwrap();
+        let late = mint("late");
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        drop(release);
+        holder.join().unwrap();
+        let out = late.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(out.starts_with("HTTP/1.1 408"), "{out}");
+        assert!(!minted(&db, "late"), "a 408 means nothing happened");
+        // A transaction that started in time is answered with its result, however long it takes.
+        let out = mint("prompt").await.unwrap();
+        assert!(out.starts_with("HTTP/1.1 201"), "{out}");
+        assert!(minted(&db, "prompt"));
         task.abort();
     }
 
