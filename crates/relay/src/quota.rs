@@ -176,6 +176,8 @@ impl Level {
 /// A token bucket shared by every pair of a room, both directions (decision 9).
 pub struct Bucket {
     state: Mutex<Level>,
+    /// Bumped by `set_rate`: a waiting taker recomputes its wait at the new rate.
+    changed: tokio::sync::watch::Sender<u64>,
     /// Takers wait in turn (tokio's mutex is FIFO): a stream of small messages can't keep a
     /// large one waiting for ever.
     turn: tokio::sync::Mutex<()>,
@@ -196,6 +198,7 @@ impl Bucket {
                 burst: r.burst as f64,
             }),
             turn: tokio::sync::Mutex::new(()),
+            changed: tokio::sync::watch::channel(0).0,
         })
     }
 
@@ -211,13 +214,20 @@ impl Bucket {
         l.rate = r.per_sec as f64;
         l.burst = r.burst as f64;
         l.tokens = l.tokens.min(l.burst);
+        drop(l);
+        self.changed.send_modify(|g| *g += 1);
     }
 
-    /// Waits until `n` bytes may pass.
+    /// Waits until `n` bytes may pass. A `set_rate` while waiting recomputes the wait at the
+    /// new rate (subscribed before the first reserve: no change is missed).
     pub async fn take(&self, n: usize) {
         let _turn = self.turn.lock().await;
+        let mut changed = self.changed.subscribe();
         while let Some(wait) = self.reserve(n, Instant::now()) {
-            tokio::time::sleep(wait).await;
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                _ = changed.changed() => {}
+            }
         }
     }
 
@@ -566,6 +576,35 @@ mod tests {
             t0 + secs(5.0),
         );
         assert!(b.reserve(1000, t0 + secs(6.5)).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_new_rate_wakes_a_waiting_take() {
+        let b = Arc::new(
+            Bucket::new(Rate {
+                per_sec: 1,
+                burst: 100,
+            })
+            .unwrap(),
+        );
+        b.take(100).await;
+        // At 1 B/s the next 100 B wait 100 s.
+        let waiter = tokio::spawn({
+            let b = b.clone();
+            async move { b.take(100).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        b.set_rate(
+            Rate {
+                per_sec: 1 << 20,
+                burst: 1 << 20,
+            },
+            Instant::now(),
+        );
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("the waiter still sleeps on the old rate")
+            .unwrap();
     }
 
     #[tokio::test]
