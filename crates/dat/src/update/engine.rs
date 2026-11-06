@@ -93,6 +93,9 @@ pub struct Running {
     /// Paused between "drained and idle" and `advance(Applying)`.
     #[cfg(test)]
     granted: Option<Arc<Pause>>,
+    /// Taken by the next drain session opened, which pauses once the daemon set it and before it is published.
+    #[cfg(test)]
+    opened: Mutex<Option<Arc<Pause>>>,
     /// Paused inside state.lock, after the launch-failure checks passed and before the ending is written.
     #[cfg(test)]
     launch_failed: Option<Arc<Pause>>,
@@ -118,6 +121,15 @@ impl Running {
         }
         LOCK_WAIT
     }
+}
+
+/// What `session` came to.
+enum Session {
+    Open(bool, Arc<tokio::sync::Mutex<Drain>>),
+    /// No daemon serves connector.sock.
+    NoDaemon,
+    /// The attempt isn't the open draining one any more: the session opened for it was closed.
+    Gone,
 }
 
 /// The drain slot: attempt `id`'s admin session, in the mode it was opened with.
@@ -290,14 +302,15 @@ impl Updater {
     }
 
     /// Re-sends the drain of an attempt recorded in `draining` and returns once the daemon set or accepted it
-    /// (crash recovery, before any laptop is admitted). No-op otherwise. A redrain racing the driver's own session can
+    /// (crash recovery, before any laptop is admitted). No-op otherwise, and when the attempt was superseded while the
+    /// drain was being set (its session is closed, never published). A redrain racing the driver's own session can
     /// fail with "already held" (after `open_retrying`'s 5 s); `resume`'s caller retries it, and then finds the
     /// driver's session in the slot.
     pub async fn redrain(self: &Arc<Self>) -> anyhow::Result<()> {
         let Some(a) = state::read(&self.layout)?.attempt.filter(|a| a.step == Step::Draining) else { return Ok(()) };
         match self.session(&a).await? {
-            Some(_) => Ok(()),
-            None => anyhow::bail!("no daemon serves data/worker/connector.sock yet"),
+            Session::Open(..) | Session::Gone => Ok(()),
+            Session::NoDaemon => anyhow::bail!("no daemon serves data/worker/connector.sock yet"),
         }
     }
 
@@ -471,17 +484,49 @@ impl Updater {
         }
     }
 
-    /// Attempt `id`'s session from the drain slot, else a new one in the attempt's recorded mode, put in the slot.
-    /// `Ok(None)`: no daemon serves connector.sock.
-    async fn session(&self, a: &Attempt) -> anyhow::Result<Option<(bool, Arc<tokio::sync::Mutex<Drain>>)>> {
+    /// Attempt `a`'s session from the drain slot, else a new one in the attempt's recorded mode, put in the slot.
+    /// A new session is published under state.lock and the slot's mutex (where a supersede takes the slot), only while
+    /// `a` is still the open attempt in `draining`, and never over another attempt's slot; otherwise it is dropped,
+    /// which closes it and lifts its drain (`Gone`).
+    async fn session(self: &Arc<Self>, a: &Attempt) -> anyhow::Result<Session> {
         if let Some(s) = self.running.drain.lock().unwrap().as_ref().filter(|s| s.id == a.id) {
-            return Ok(Some((s.if_idle, s.drain.clone())));
+            return Ok(Session::Open(s.if_idle, s.drain.clone()));
         }
         let if_idle = a.mode == Mode::Optional;
-        let Some(d) = Drain::open_retrying(&self.root, &a.to, if_idle).await? else { return Ok(None) };
+        let Some(d) = Drain::open_retrying(&self.root, &a.to, if_idle).await? else { return Ok(Session::NoDaemon) };
+        #[cfg(test)]
+        let opened = self.running.opened.lock().unwrap().take();
+        #[cfg(test)]
+        if let Some(p) = opened {
+            p.reached.notify_one();
+            p.go.notified().await;
+        }
         let drain = Arc::new(tokio::sync::Mutex::new(d));
-        *self.running.drain.lock().unwrap() = Some(Slot { id: a.id.clone(), if_idle, drain: drain.clone() });
-        Ok(Some((if_idle, drain)))
+        let (me, id, mine) = (self.clone(), a.id.clone(), drain.clone());
+        let published = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<(bool, Arc<tokio::sync::Mutex<Drain>>)>> {
+            let _held = state::lock(&me.layout, me.running.lock_wait())?;
+            if !state::read(&me.layout)?.attempt.is_some_and(|o| o.id == id && o.step == Step::Draining) {
+                return Ok(None);
+            }
+            let mut slot = me.running.drain.lock().unwrap();
+            match slot.as_ref() {
+                Some(s) if s.id == id => Ok(Some((s.if_idle, s.drain.clone()))),
+                Some(_) => Ok(None),
+                None => {
+                    *slot = Some(Slot { id, if_idle, drain: mine.clone() });
+                    Ok(Some((if_idle, mine)))
+                }
+            }
+        })
+        .await
+        .context("publishing the drain session failed")??;
+        Ok(match published {
+            Some((if_idle, d)) => Session::Open(if_idle, d),
+            None => {
+                eprintln!("update: attempt {}: it changed while its drain was being set; that drain is lifted", a.id);
+                Session::Gone
+            }
+        })
     }
 
     /// Step 3 (spec "Drain modes"): the drain in the attempt's mode until the daemon's flag is set and nothing runs,
@@ -530,12 +575,13 @@ impl Updater {
             let (if_idle, drain) = match &session {
                 Some(s) => s.clone(),
                 None => match self.session(&a).await {
-                    Ok(Some(s)) => {
+                    Ok(Session::Open(if_idle, d)) => {
                         (drained, n) = (false, None);
-                        session = Some(s.clone());
-                        s
+                        session = Some((if_idle, d.clone()));
+                        (if_idle, d)
                     }
-                    Ok(None) => {
+                    // No daemon yet, or the attempt changed (the next pass reads it again).
+                    Ok(Session::NoDaemon | Session::Gone) => {
                         tokio::time::sleep(self.tuning.poll).await;
                         continue;
                     }
@@ -2665,6 +2711,34 @@ mod tests {
         assert_eq!(fx.up.running.relaunches.lock().unwrap().clone(), ("7-0000000d".to_string(), 1), "it counts toward the 3");
         assert!(fx.up.running.driver.lock().unwrap().as_ref().is_some_and(|d| d.id == "7-0000000d"), "the watch follows");
         fx.up.stop_driver("7-0000000d");
+    }
+
+    /// Recovery's redrain publishes its session only while its attempt is still the open draining one, under the lock
+    /// a supersede takes: a session opened for A, superseded by B meanwhile, is closed, and B's drain is granted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_redrain_superseded_while_it_opens_leaves_no_session() {
+        let granted = pause();
+        let fx = live(Running { granted: Some(granted.clone()), ..Default::default() });
+        let _d = daemon(&fx).await;
+        publish_release(&fx.fetch, SRC, &fx.key, "0.2.1", POLICY);
+        let mut s = fx.state();
+        s.attempt = Some(Attempt { mode: Mode::Needed, ..open("999-00000014", Step::Draining, T0) });
+        state::write(&fx.layout, &s).unwrap();
+        let opened = pause();
+        *fx.up.running.opened.lock().unwrap() = Some(opened.clone());
+        let up = fx.up.clone();
+        let resumed = tokio::spawn(async move { up.resume().await });
+        opened.reached.notified().await;
+        let b = fx.start(req("0.2.1", By::Owner)).await;
+        opened.go.notify_one();
+        resumed.await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), granted.reached.notified()).await.expect("B's drain is granted");
+        assert!(fx.up.running.drain.lock().unwrap().as_ref().is_some_and(|d| d.id == b.id), "only B's session");
+        let a = fx.state().attempt.unwrap();
+        assert_eq!((a.id.as_str(), a.step), (b.id.as_str(), Step::Draining));
+        let mut c = fx.client().await;
+        assert!(try_start(&mut c, "n1").await.contains("updating: 0.2.1"));
+        fx.up.stop_driver(&b.id);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
