@@ -1072,9 +1072,9 @@ impl Updater {
         .context("an update step's state change failed")?
     }
 
-    /// For callers other than the driver: stops attempt `id`'s driver (cancel flag, abort, drain slot) and ends it
-    /// with `how`; `false` when it wasn't open any more.
-    #[allow(dead_code)] // used by R2d
+    /// For tests (the driver ends its own attempt with `end`): stops attempt `id`'s driver (cancel flag, abort, drain
+    /// slot) and ends it with `how`; `false` when it wasn't open any more.
+    #[cfg(test)]
     pub(crate) async fn finish(self: &Arc<Self>, id: &str, how: End) -> anyhow::Result<bool> {
         self.stop_driver(id);
         self.end(id, how).await
