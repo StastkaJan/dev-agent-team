@@ -305,9 +305,9 @@ pub fn refusal(worker: &str, r: &link::Refuse) -> anyhow::Error {
                     if let Some(n) = r.extra.get("waiting_for").and_then(|v| v.as_u64()) {
                         why += &format!(", waiting for {n} {}", if n == 1 { "job" } else { "jobs" });
                     } else if on("fetching") {
-                        why += " (downloading)";
+                        why += if on("retrying") { " (retrying download)" } else { " (downloading)" };
                     } else if on("building") {
-                        why += " (building images)";
+                        why += if on("retrying") { " (retrying image build)" } else { " (building images)" };
                     }
                     why
                 }
@@ -445,6 +445,8 @@ mod tests {
         assert_eq!(text("updating", json!({"to": "0.1.0-alpha.7", "fetching": true})), "desk-pc is updating dat to 0.1.0-alpha.7 (downloading)");
         assert_eq!(text("updating", json!({"to": "0.1.0-alpha.7", "building": true})), "desk-pc is updating dat to 0.1.0-alpha.7 (building images)");
         assert_eq!(text("updating", json!({})), "desk-pc is being updated by its owner (installing dat there)");
+        assert_eq!(text("updating", json!({"to": "0.1.0-alpha.7", "fetching": true, "retrying": true})), "desk-pc is updating dat to 0.1.0-alpha.7 (retrying download)");
+        assert_eq!(text("updating", json!({"to": "0.1.0-alpha.7", "building": true, "retrying": true})), "desk-pc is updating dat to 0.1.0-alpha.7 (retrying image build)");
         assert!(refusal("desk-pc", &r("updating", json!({}))).downcast_ref::<WorkerUpdating>().is_some_and(|u| u.op.is_none()));
         assert_eq!(text("no_updater", json!({})), "desk-pc runs dat from a checkout without self-update; its owner must update it there");
         assert_eq!(text("images_missing", json!({})), "desk-pc's images don't match its dat release; its owner runs `dat worker setup --local` there");

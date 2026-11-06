@@ -20,3 +20,4 @@ pub mod attempt;
 pub mod engine;
 pub mod apply;
 pub mod compat;
+pub mod decide;
