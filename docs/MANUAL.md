@@ -646,14 +646,20 @@ connector:
   listen: ["192.168.1.20:7790"]   # empty: relay only; 0.0.0.0 needs an explicit entry
 update:
   auto: true                      # false: only `dat worker update` updates the worker
-  source: https://github.com/StastkaJan/dev-agent-team/releases/download
+  source: https://github.com/StastkaJan/dev-agent-team/releases/download   # https://, or http:// to 127.0.0.1 or [::1]
 ```
 
+A `source` that is neither `https://` nor `http://` to `127.0.0.1` or `[::1]`, or an `update:`
+block that doesn't parse, turns automatic updates off; `update status` says why, and
+`dat worker update` is refused until it is fixed.
+
 A laptop on a newer release asks its paired worker for that release; the worker downloads it,
-builds its images, and swaps once idle. A failed download or build is retried for up to 6 hours;
-a release that doesn't come up healthy is rolled back and marked failed (`--to` it to try
-again), or, when it forbids going back, leaves the worker for a manual repair. Details:
-[features/workers.md](features/workers.md#self-update).
+builds its images, and swaps once idle. A download or build that fails for a passing reason (the
+network, the release source) is retried for up to 6 hours; a bad signature, version or hash, or a
+build that fails the same way twice, fails at once. A release that doesn't come up healthy is
+rolled back and marked failed (`--to` it to try again), or, when it forbids going back, leaves the
+worker for a manual repair. `dat worker update --to <installed version>` cancels the update in
+progress (until it is being applied). Details: [features/workers.md](features/workers.md#self-update).
 
 On the laptop:
 
