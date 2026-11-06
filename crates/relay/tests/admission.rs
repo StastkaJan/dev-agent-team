@@ -23,11 +23,22 @@ fn tok(n: u8) -> String {
     )
 }
 
+/// An org id as dat-org makes them (`o` + 12 base32 characters) for a short name: `o1` is
+/// `oaaaaaaaaaaab`.
+fn org_id(short: &str) -> String {
+    let tail: String = short
+        .chars()
+        .skip(1)
+        .map(|c| char::from(b'a' + c.to_digit(10).unwrap_or(0) as u8))
+        .collect();
+    format!("o{tail:a>12}")
+}
+
 fn entry(n: u8, org: &str, expires_at: Option<i64>) -> AdmissionToken {
     AdmissionToken {
         hash: token::hash(&tok(n)),
-        id: format!("t{n:012}"),
-        org: org.into(),
+        id: format!("taaaaaaaaaaa{}", char::from(b'a' + n)),
+        org: org_id(org),
         quotas: RelayQuotas::default(),
         expires_at,
     }

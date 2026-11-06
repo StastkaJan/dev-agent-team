@@ -205,6 +205,27 @@ fn zero_quota(q: &RelayQuotas) -> Option<&'static str> {
     .map(|(name, _)| name)
 }
 
+/// A dat-org id: `prefix` (`t` for a token, `o` for an org) + 12 lowercase base32 characters.
+fn org_style_id(s: &str, prefix: u8) -> bool {
+    let b = s.as_bytes();
+    b.len() == 13
+        && b[0] == prefix
+        && b[1..]
+            .iter()
+            .all(|c| c.is_ascii_lowercase() || (b'2'..=b'7').contains(c))
+}
+
+/// Why an entry can't be served (a malformed id or org, decision 20's zero quota), if so.
+fn unusable(t: &AdmissionToken) -> Option<&'static str> {
+    if !org_style_id(&t.id, b't') {
+        Some("id")
+    } else if !org_style_id(&t.org, b'o') {
+        Some("org")
+    } else {
+        zero_quota(&t.quotas)
+    }
+}
+
 impl Tokens {
     /// Fail-open 600 s, sweep every 1 s.
     pub fn new(clock: Clock) -> Tokens {
@@ -235,13 +256,14 @@ impl Tokens {
     }
 
     /// A good snapshot fetched at `fetched_at` (unix s); wakes every owner socket to re-check
-    /// its token. Entries whose quotas have a zero field are dropped (decision 20), each logged
+    /// its token. Entries with a malformed id or org (one would get every usage batch it is in
+    /// refused) or whose quotas have a zero field (decision 20) are dropped, each logged
     /// when the previous install didn't drop it too (decision 15); returns how many were
     /// dropped. Both the fetch and `load_state` install through here.
     pub fn install(&self, mut snapshot: Snapshot, fetched_at: i64) -> usize {
         let before = snapshot.tokens.len();
         let mut now_dropped = HashSet::new();
-        snapshot.tokens.retain(|t| match zero_quota(&t.quotas) {
+        snapshot.tokens.retain(|t| match unusable(t) {
             Some(field) => {
                 now_dropped.insert((t.id.clone(), field));
                 false
@@ -272,7 +294,14 @@ impl Tokens {
         let mut last = self.0.dropped.lock().unwrap_or_else(|e| e.into_inner());
         let mut lines: Vec<String> = now
             .difference(&last)
-            .map(|(id, field)| format!("admission: dropped token {id}: quota {field} is 0"))
+            .map(|(id, field)| {
+                // An id from the service or the file is untrusted: escaped, so it is one line.
+                let id: String = id.escape_debug().take(80).collect();
+                match *field {
+                    "id" | "org" => format!("admission: dropped token {id}: malformed {field}"),
+                    _ => format!("admission: dropped token {id}: quota {field} is 0"),
+                }
+            })
             .collect();
         lines.sort();
         *last = now;
@@ -424,11 +453,16 @@ mod tests {
         )
     }
 
+    /// Token `n`'s id: `t` + 12 base32 characters, as dat-org makes them.
+    fn tid(n: u8) -> String {
+        format!("taaaaaaaaaaa{}", char::from(b'a' + n))
+    }
+
     fn entry(n: u8, expires_at: Option<i64>) -> AdmissionToken {
         AdmissionToken {
             hash: hash(&tok(n)),
-            id: format!("t{n:012}"),
-            org: "o1".into(),
+            id: tid(n),
+            org: "oaaaaaaaaaaaa".into(),
             quotas: RelayQuotas::default(),
             expires_at,
         }
@@ -488,7 +522,7 @@ mod tests {
         let t = Tokens::new(clock.clock());
         t.install(snap(vec![entry(1, None)]), T0);
         for ok in [format!("Bearer {}", tok(1)), format!("bearer {}", tok(1))] {
-            assert_eq!(t.admit(Some(&ok)).unwrap().id, "t000000000001", "{ok}");
+            assert_eq!(t.admit(Some(&ok)).unwrap().id, tid(1), "{ok}");
         }
         for bad in [
             format!("Basic {}", tok(1)),
@@ -541,7 +575,7 @@ mod tests {
         t.install(snap(vec![entry(1, None)]), T0);
         let d = format!("{:?}", t.admit(Some(&auth(1))).unwrap());
         assert!(!d.contains(&hash(&tok(1))) && !d.contains("hash"), "{d}");
-        assert!(d.contains("t000000000001"), "{d}");
+        assert!(d.contains(&tid(1)), "{d}");
     }
 
     #[test]
@@ -582,6 +616,39 @@ mod tests {
             t.newly_dropped(set(&[("a", "room_burst")])),
             vec![line("a", "room_burst")],
             "dropped again after a fix"
+        );
+    }
+
+    #[test]
+    fn entries_with_a_malformed_id_or_org_are_dropped_and_logged_escaped() {
+        let t = Tokens::new(TestClock::new(T0).clock());
+        let mut forged = entry(2, None);
+        forged.id = "t\nadmission: forged line".into();
+        let mut no_org = entry(3, None);
+        no_org.org = String::new();
+        let mut short = entry(4, None);
+        short.id = "t1".into();
+        let mut upper = entry(5, None);
+        upper.org = "oAAAAAAAAAAAA".into();
+        assert_eq!(
+            t.install(snap(vec![entry(1, None), forged, no_org, short, upper]), T0),
+            4
+        );
+        let (s, _) = t.loaded().unwrap();
+        assert_eq!(s.tokens, vec![entry(1, None)]);
+        assert_eq!(code(t.admit(Some(&auth(2)))), CLOSE_TOKEN);
+        // Each log line is one line, the id escaped.
+        let lines = t.newly_dropped(
+            [("t\nx".to_string(), "id"), (tid(9), "org")]
+                .into_iter()
+                .collect(),
+        );
+        assert_eq!(
+            lines,
+            vec![
+                "admission: dropped token t\\nx: malformed id".to_string(),
+                format!("admission: dropped token {}: malformed org", tid(9)),
+            ]
         );
     }
 
