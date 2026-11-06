@@ -362,33 +362,54 @@ impl Run<'_, '_> {
     }
 
     /// Ends the attempt under `state.lock` (`false`: it isn't open any more). Its staging tags go first, so a crash
-    /// after the write leaves none that nothing knows of; `follow_state` follows the write. After the lock is
-    /// released: retention of the resulting `current` and `previous` (decision 13; none for a repair, whose worker
-    /// waits for its owner) and the markers. Both are idempotent; a crash's leftovers go at a later retention.
+    /// after the write leaves none that nothing knows of; `follow_state` follows the write; then, still under the
+    /// lock, retention (decision 13; none for a repair, whose worker waits for its owner). After the lock is released,
+    /// the markers. All idempotent; a crash's leftovers go at a later retention.
     fn end(&self, how: Ending) -> anyhow::Result<bool> {
         let (l, d, id) = (self.env.layout, self.env.docker, &self.a.id);
         let repair = matches!(how, Ending::Repair { .. });
         let ended = self.locked(|s| {
-            let Some(a) = open(s, id) else { return Ok(None) };
+            let Some(a) = open(s, id) else { return Ok(false) };
             stage::drop_tags(d, &a.staged.clone());
             attempt::end_applying(s, id, how);
             state::write(l, s)?;
             if let Err(e) = l.follow_state(s) {
                 self.say(format_args!("pointing current at {:?}: {e:#}", s.current));
             }
-            Ok(Some(s.clone()))
-        })?;
-        let Some(s) = ended else { return Ok(false) };
-        if !repair {
-            let keep: Vec<Release> = [&s.current, &s.previous].into_iter().flatten().filter_map(|v| Release::parse(v).ok()).collect();
-            if let Err(e) = install::retain(l, d, &keep.iter().collect::<Vec<_>>(), None) {
-                self.say(format_args!("retention: {e:#}"));
+            if !repair {
+                self.retain(s);
             }
+            Ok(true)
+        })?;
+        if !ended {
+            return Ok(false);
         }
         for marker in [l.healthy(id), l.apply_started(id)] {
             let _ = std::fs::remove_file(marker);
         }
         Ok(true)
+    }
+
+    /// Under `state.lock`, on the state just written: retention of `current`, `previous` and any open attempt's target
+    /// and partial (a request served right after the ending's write must keep them); skipped while `setup --local`
+    /// holds install.lock (as recovery's `leftovers` is).
+    fn retain(&self, s: &State) {
+        let (l, d) = (self.env.layout, self.env.docker);
+        match state::try_install_lock(l) {
+            Ok(Some(_install)) => {
+                self.say("retention of current and previous");
+                let open = s.attempt.as_ref().and_then(|a| Release::parse(&a.to).ok().map(|to| (to, a.id.clone())));
+                let keep: Vec<Release> = [&s.current, &s.previous].into_iter().flatten().filter_map(|v| Release::parse(v).ok())
+                    .chain(open.as_ref().map(|(to, _)| to.clone()))
+                    .collect();
+                let in_flight = open.map(|(to, id)| l.partial(&to, &id));
+                if let Err(e) = install::retain(l, d, &keep.iter().collect::<Vec<_>>(), in_flight.as_deref()) {
+                    self.say(format_args!("retention: {e:#}"));
+                }
+            }
+            Ok(None) => self.say("retention skipped: `dat worker setup --local` holds install.lock"),
+            Err(e) => self.say(format_args!("retention skipped: {e:#}")),
+        }
     }
 }
 
@@ -501,6 +522,8 @@ mod tests {
         world: Arc<World>,
         on_restart: Slot,
         on_stop: Slot,
+        /// Runs at each log line.
+        on_log: Slot,
         logs: Arc<Mutex<Vec<String>>>,
         to: String,
         from: String,
@@ -583,7 +606,7 @@ mod tests {
                 }
             }));
         }
-        Fx { d, layout, root, docker, systemd, world, on_restart, on_stop, logs: Arc::default(), to: to.into(), from: from.into() }
+        Fx { d, layout, root, docker, systemd, world, on_restart, on_stop, on_log: Arc::default(), logs: Arc::default(), to: to.into(), from: from.into() }
     }
 
     /// The usual case: 0.1.0 → 0.2.0, no previous.
@@ -657,8 +680,13 @@ mod tests {
         }
 
         async fn apply_with(&self, running: &Probe<Option<u64>>, release: &Probe<Option<String>>) -> Applied {
-            let logs = self.logs.clone();
-            let log = move |l: &str| logs.lock().unwrap().push(l.to_string());
+            let (logs, hook) = (self.logs.clone(), self.on_log.clone());
+            let log = move |l: &str| {
+                logs.lock().unwrap().push(l.to_string());
+                if let Some(h) = hook.lock().unwrap().as_ref() {
+                    h(l);
+                }
+            };
             let env = ApplyEnv { root: &self.root, layout: &self.layout, docker: &*self.docker, systemd: &*self.systemd, tuning: tuning(),
                 running, daemon_release: release, log: &log };
             apply(&env, ID).await.unwrap()
@@ -1196,6 +1224,37 @@ mod tests {
         assert!(fx.state().repair.is_some());
         assert_eq!(fx.calls(), RESTARTS, "no stop");
         assert!(fx.logged("install.lock"), "{:?}", fx.logs.lock().unwrap());
+    }
+
+    /// The commit's retention runs under state.lock with fresh state: a request that starts right after the commit
+    /// never loses its partial or its verified release.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_commits_retention_never_removes_the_next_attempts_release() {
+        let fx = forward();
+        let next = Arc::new(Mutex::new(None));
+        let (l, n2) = (fx.layout.clone(), next.clone());
+        *fx.on_log.lock().unwrap() = Some(Box::new(move |line: &str| {
+            if !line.contains("retention") || n2.lock().unwrap().is_some() {
+                return;
+            }
+            // A new owner request (attempt B to 0.3.0), as soon as state.lock is free.
+            let l = l.clone();
+            *n2.lock().unwrap() = Some(std::thread::spawn(move || {
+                let _held = state::lock(&l, Duration::from_secs(10)).unwrap();
+                let mut s = state::read(&l).unwrap();
+                s.attempt = Some(Attempt { id: "2-0b0b0c0d".into(), to: "0.3.0".into(), from: "0.2.0".into(), step: Step::Fetching,
+                    mode: Mode::Optional, by: By::Owner, started_at: 2, staged: vec![], back: false, waiting_for: None, last_error: None });
+                state::write(&l, &s).unwrap();
+                std::fs::create_dir_all(l.partial(&v("0.3.0"), "2-0b0b0c0d")).unwrap();
+                release_json(&l, "0.3.0", true);
+            }));
+            std::thread::sleep(Duration::from_millis(200));
+        }));
+        assert_eq!(fx.apply().await, Applied::Committed);
+        next.lock().unwrap().take().expect("retention ran").join().unwrap();
+        assert!(fx.layout.partial(&v("0.3.0"), "2-0b0b0c0d").is_dir(), "B's partial survives");
+        assert!(fx.layout.release(&v("0.3.0")).join("release.json").is_file(), "B's release survives");
+        assert_eq!(fx.state().attempt.unwrap().id, "2-0b0b0c0d");
     }
 
     #[tokio::test]
