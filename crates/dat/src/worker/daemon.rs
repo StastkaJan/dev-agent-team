@@ -1237,7 +1237,7 @@ impl Daemon {
         ensure!(job.worktree.as_ref() == Some(&shell.gate.wt), "a box shell runs on the job's worktree");
         self.check_gate(&mut shell.gate, client).await?;
         let a = &job.agent;
-        ensure!(shell.gate.repo.stack.as_ref().is_some_and(|s| s.agent_shell), "a box shell needs a repository with `agent_shell`");
+        ensure!(crate::boxshell::enabled(&shell.gate.repo), "a box shell needs `agent_shell` or configured plain-repository checks");
         ensure!(a.tools.iter().any(|t| t == "Bash"), "a box shell is for roles with Bash");
         ensure!(!a.egress.is_empty(), "a box shell is for roles with egress");
         let ws = &a.workspace;
@@ -2037,6 +2037,10 @@ mod tests {
         }
         let ok = run(&shell_job(&wt, vec![])).await.unwrap();
         assert_eq!(ok["output"]["status"], "done");
+        let mut job = shell_job(&wt, vec![]);
+        shell(&mut job).gate.repo.stack = None;
+        shell(&mut job).gate.repo.commands.typecheck = Some("yarn ts-check".into());
+        assert_eq!(run(&job).await.unwrap()["output"]["status"], "done");
 
         let mut job = shell_job(&wt, vec![]);
         shell(&mut job).gate.wt = tmp.path().join("data/worktrees/K-2");

@@ -255,12 +255,27 @@ Note: despite older wording, "executor" here is not where push/PR/comment happen
 
 Runs repos.yaml commands. Plain repos run each command in a throwaway container on the agents network behind the proxy; `stack:` repos delegate to `stack::exec` ([03-stacks-and-boxes.md](03-stacks-and-boxes.md)). `setup_host` runs on the host.
 
+Agents with Bash, egress, and a workspace can run a plain repository's configured checks
+directly with `dat-box -- 'lint'`, `dat-box -- 'typecheck'`, `dat-box -- 'test'`, or
+`dat-box -- 'build'`. Only configured names are accepted; this interface cannot invoke
+setup or arbitrary host commands. It uses the repository's image and prepared worktree,
+returns check output directly, and restores protected files after each call. Passing with
+a local dependency overlay does not verify the packages CI installs from the lockfile.
+
 - `REGISTRIES` (npm, yarn, packagist always allowed) [crates/dat/src/gates.rs:10](../../crates/dat/src/gates.rs#L10); `OUTPUT_TAIL = 6000` bytes [:11](../../crates/dat/src/gates.rs#L11), `tail` [:14](../../crates/dat/src/gates.rs#L14).
 - `GateResult { name, ok, output }` [:21](../../crates/dat/src/gates.rs#L21); `report` (for `dat stack gate`) [:29](../../crates/dat/src/gates.rs#L29).
 - `run_cmd`: `docker run --rm --init`, `--read-only`, tmpfs `/tmp` 2g, `--cap-drop ALL`, `no-new-privileges`, 4g memory, 2 CPUs, per-gate proxy key, worktree at `/work`, `CI=true` [:38](../../crates/dat/src/gates.rs#L38).
-- `marker(wt)` = `<wt>.setup-done` [:70](../../crates/dat/src/gates.rs#L70); `deps_stamp` hashes manifests and lockfiles at top level and one dir down [:76](../../crates/dat/src/gates.rs#L76).
+- `marker(wt)` = `<wt>.setup-done` [:70](../../crates/dat/src/gates.rs#L70); `deps_stamp` hashes setup commands plus manifests and lockfiles at top level and one dir down [:76](../../crates/dat/src/gates.rs#L76).
 - `run_host`: `sh -c` in the worktree, provider token as `GITHUB_TOKEN`/`GITLAB_TOKEN`, git hooks and fsmonitor off, 900 s timeout [:102](../../crates/dat/src/gates.rs#L102).
 - `setup` [:130](../../crates/dat/src/gates.rs#L130), `tests` [:152](../../crates/dat/src/gates.rs#L152), `green` (lint, typecheck, test, build; stop at first failure) [:163](../../crates/dat/src/gates.rs#L163).
+
+For the local AYM ui11 migration, append `bash /absolute/dat/scripts/aym-ui-overlay.sh /absolute/ui-checkout /absolute/aym-worktree`
+to `commands.setup_host` after dependency installation in `config/local/<profile>/repos.yaml`.
+The script builds the configured UI checkout and overlays its packed packages into that worktree's
+`frontend_v2/node_modules`, preserves nested dependencies, and clears build/typecheck caches.
+Use a frozen dependency install to keep the migration's manifest and lockfile unchanged. Remove
+the temporary override when the matching UI packages are published. This needs the UI checkout
+and its build dependencies on the laptop; it does not use the shared AYM Docker stack.
 
 ### crates/dat/src/pool.rs
 
@@ -526,9 +541,9 @@ stateDiagram-v2
   LOCAL_REVIEW --> PLANNING: corrections
   PR_DRAFT --> PLANNING: gates fail after rebase
   PR_DRAFT --> CI_WAIT: pushed, PR created or updated
-  CI_WAIT --> CI_WAIT: pending or not yet due
-  CI_WAIT --> UAT: success or no CI after 30 min
-  CI_WAIT --> PLANNING: CI failed
+  CI_WAIT --> CI_WAIT: pending, missing log, or failure already attempted
+  CI_WAIT --> UAT: success or no CI ever reported after 30 min
+  CI_WAIT --> PLANNING: new failure log or supplied evidence
   UAT --> PR_READY
   PR_READY --> PR_MONITOR
   PR_MONITOR --> PLANNING: new PR comments
@@ -636,10 +651,14 @@ sequenceDiagram
   F->>G: push branch, or push refs/dat/run/KEY for worker runs
   F->>V: create_pr, or update_pr, or keep continued PR
   F-->>F: CI_WAIT, next_check in 60 s
-  F->>V: ci of head commit
+  F->>V: ci of pushed_sha (legacy runs fall back to head)
   alt failed
     F->>V: ci_log tail
-    F-->>F: PLANNING with log
+    alt new failure with a readable log
+      F-->>F: PLANNING with log, remember commit and execution
+    else log unavailable or same failure already attempted
+      F-->>F: CI_WAIT with one ci_failure inbox card, keep polling
+    end
   end
   F->>V: update_pr not draft
   F->>T: comment once if comment_on_pr, not for CHAT runs
@@ -649,6 +668,13 @@ sequenceDiagram
 ```
 
 `rebase` [flow.rs:2487](../../crates/dat/src/flow.rs#L2487), `pr_draft` [flow.rs:2524](../../crates/dat/src/flow.rs#L2524), `publish` [flow.rs:2303](../../crates/dat/src/flow.rs#L2303), `ci_wait` [flow.rs:2575](../../crates/dat/src/flow.rs#L2575), `pr_ready` [flow.rs:2605](../../crates/dat/src/flow.rs#L2605), `pr_monitor` [flow.rs:2629](../../crates/dat/src/flow.rs#L2629).
+
+An unreadable CI log retains its retrieval error in the `ci_failure` card instead of sending
+an agent to guess at source changes. DAT polls the published commit every 60 seconds and
+automatically continues, closing the card, when CI passes. Paste the failed step's output
+to start a repair, `retry` to fetch the status/log again, or `stop` to end the run.
+The last attempted commit/execution is persisted as `ctx.ci_fix`, so a restart does not
+repeat the same repair. A known failure is never treated as absent CI after the 30-minute grace period.
 
 Idempotency:
 - `pushed_sha` records what the last push put on the branch; later rounds squash only commits after it, so pushed history is kept. A rebase clears it ([flow.rs:2510](../../crates/dat/src/flow.rs#L2510), [flow.rs:2550-2552](../../crates/dat/src/flow.rs#L2550)).

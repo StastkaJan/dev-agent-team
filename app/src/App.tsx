@@ -241,6 +241,7 @@ export function InboxCard({ item, resolving, onResolve, onOpen }: { item: InboxI
             item.kind === "plan_review" ? "Corrections for the manager…"
               : item.kind === "local_review" ? "Changes you want before the PR…"
               : item.kind === "escalation" ? "Direction for the manager…"
+              : item.kind === "ci_failure" ? "Paste the failed CI step's output…"
               : "Your answer…"
           }
           rows={3}
@@ -256,7 +257,7 @@ export function InboxCard({ item, resolving, onResolve, onOpen }: { item: InboxI
             </button>
           </>
         )}
-        {item.kind === "escalation" && (
+        {(item.kind === "escalation" || item.kind === "ci_failure") && (
           <>
             <button disabled={busy} onClick={() => send("retry")}>Retry</button>
             <button disabled={busy} onClick={() => send("stop")}>Stop</button>

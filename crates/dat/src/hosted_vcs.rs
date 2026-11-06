@@ -483,10 +483,12 @@ impl Hosted {
             Provider::Github => format!("{base}/actions/jobs/{}/logs", crate::vcs::job_id(url, "/job/").context("not an Actions job URL")?),
             Provider::Gitlab => format!("{base}/jobs/{}/trace", crate::vcs::job_id(url, "/-/jobs/").context("not a GitLab job URL")?),
         };
-        let res = self.authed(self.http.get(format!("{}{path}", self.api))).send().await?;
+        let res = self.authed(self.http.get(format!("{}{path}", self.api))).send().await
+            .map_err(|_| anyhow::anyhow!("CI log request failed; check connectivity and provider access"))?;
         // GitHub answers with a redirect to a short-lived signed URL; the token stays here.
         let res = match res.headers().get(reqwest::header::LOCATION) {
-            Some(to) if res.status().is_redirection() => self.http.get(to.to_str()?).send().await?,
+            Some(to) if res.status().is_redirection() => self.http.get(to.to_str()?).send().await
+                .map_err(|_| anyhow::anyhow!("CI log download failed; check connectivity and provider access"))?,
             _ => res,
         };
         ensure!(res.status().is_success(), "CI log request returned {}", res.status());
@@ -793,6 +795,16 @@ mod tests {
         let requests = server.await.unwrap();
         assert_eq!(requests.len(), 1);
         assert!(requests[0].contains("/merge_requests/4/versions"));
+    }
+
+    #[tokio::test]
+    async fn external_ci_log_errors_are_not_silently_discarded() {
+        let (hosted, server) = server(Provider::Gitlab, vec![]).await;
+        let vcs = crate::vcs::Vcs::Hosted(hosted);
+        let repo: Repo = serde_yaml::from_str("vcs: gitlab\nproject: group/calc").unwrap();
+        let error = vcs.ci_log(&repo, "calc", "https://app.buddy.works/workspace/project/pipeline/1").await.unwrap_err();
+        assert!(error.to_string().contains("not a GitLab job URL"), "{error}");
+        assert!(server.await.unwrap().is_empty(), "provider token never goes to external CI");
     }
 
     #[test]

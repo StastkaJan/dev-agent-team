@@ -51,6 +51,7 @@ pub fn hint(kind: &str) -> &'static str {
         "local_review" => "Code ready: review it before the PR",
         "needs_info" => "Questions before work can start",
         "escalation" => "Agents are stuck and need direction",
+        "ci_failure" => "CI needs failure details; DAT is still monitoring it",
         "pr_ready" => "PR is ready for your review",
         "pr_review" => "Review drafted: check and submit",
         _ => "Open the inbox",

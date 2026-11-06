@@ -99,4 +99,11 @@ await send;
 assert.equal(card().props.hidden, false);
 assert.equal(find(card(), "textarea").props.value, "my draft");
 assert.match(JSON.stringify(card()), /offline/);
+const ciCard = renderer(() => InboxCard({ item: { ...items[0], kind: "ci_failure" }, resolving: false,
+  onResolve: (_, action) => action(), onOpen() {} }));
+assert.match(find(ciCard(), "textarea").props.placeholder, /failed CI step/);
+let submitted;
+globalThis.request = async (command, args) => { submitted = { command, args }; };
+await find(ciCard(), "button").props.onClick();
+assert.deepEqual(submitted, { command: "answer", args: { id: "a", text: "retry" } });
 console.log("inbox ok");
