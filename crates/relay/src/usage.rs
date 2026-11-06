@@ -303,9 +303,12 @@ impl Usage {
     }
 
     /// Back from admission.json; today's report becomes the current day (rolled over by the
-    /// next `add` or `reports` when the day has changed since). The file is untrusted: a day
-    /// over `MAX_DAY_TOTAL` counters is dropped whole, with a log line, and at most
-    /// `MAX_UNSENT_DAYS` unsent days are kept.
+    /// next `add` or `reports` when the day has changed since). The file is untrusted (and its
+    /// size bounded by `load_state`): an unsent day over `MAX_DAY_TOTAL` counters is dropped
+    /// whole, with a log line, and at most `MAX_UNSENT_DAYS` unsent days are kept. Today is
+    /// kept whatever its size: its counters are baselines the service already holds the
+    /// maximum of (dropped, they would restart from 0 and hide new bytes); `add` then gives it
+    /// no new key past the caps.
     pub fn restore(&self, relay_id: String, today: Option<UsageReport>, unsent: Vec<UsageReport>) {
         let fits = |r: &UsageReport| {
             let ok = r.counters.len() <= MAX_DAY_TOTAL;
@@ -322,9 +325,7 @@ impl Usage {
         d.relay_id = relay_id;
         d.unsent = unsent.into_iter().filter(|r| fits(r)).collect();
         d.cap_unsent();
-        d.today = today
-            .filter(|r| fits(r))
-            .map(|r| (r.day.clone(), counters_of(r)));
+        d.today = today.map(|r| (r.day.clone(), counters_of(r)));
         d.today_stored = false;
         d.today_full = false;
         d.today_dropping = false;
@@ -608,7 +609,7 @@ mod tests {
     }
 
     #[test]
-    fn a_restored_day_over_max_day_total_is_dropped_whole() {
+    fn a_restored_unsent_day_over_max_day_total_is_dropped_whole_today_is_kept() {
         let big = UsageReport {
             relay_id: "relay1".into(),
             day: D1.into(),
@@ -624,8 +625,35 @@ mod tests {
         let mut big_today = big.clone();
         big_today.day = D2.into();
         let u = Usage::new("x".into());
-        u.restore("relay1".into(), Some(big_today), vec![big, ok.clone()]);
-        assert_eq!(u.reports(D2), vec![ok], "today and the big day are gone");
+        u.restore("relay1".into(), Some(big_today.clone()), vec![big, ok.clone()]);
+        let rs = u.reports(D2);
+        assert_eq!(rs.len(), 2, "only the big unsent day is gone");
+        assert_eq!(rs[0], ok);
+        assert_eq!(
+            (rs[1].day.as_str(), rs[1].counters.len()),
+            (D2, big_today.counters.len())
+        );
+    }
+
+    #[test]
+    fn a_restored_today_over_the_cap_keeps_counting_its_keys_from_their_values() {
+        // Its counters are baselines the service holds the maximum of: dropped, they would
+        // start again from 0 and hide new bytes behind it.
+        let today = UsageReport {
+            relay_id: "relay1".into(),
+            day: D1.into(),
+            counters: (0..=MAX_DAY_TOTAL)
+                .map(|i| counter(&format!("t{i}"), "AAAAAA", 100, 0, 1))
+                .collect(),
+        };
+        let u = Usage::new("x".into());
+        u.restore("relay1".into(), Some(today), vec![]);
+        u.add(D1, "t5", "AAAAAA", 10, 0, 0);
+        u.add(D1, "t-new", "AAAAAA", 10, 0, 0);
+        let r = u.to_post(D1).remove(0);
+        assert_eq!(r.counters.len(), MAX_DAY_TOTAL + 1, "no new key past the cap");
+        let t5 = r.counters.iter().find(|c| c.token_id == "t5").unwrap();
+        assert_eq!(t5.bytes_in, 110);
     }
 
     #[test]

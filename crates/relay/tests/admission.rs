@@ -810,20 +810,28 @@ fn a_saved_state_over_the_usage_caps_is_not_restored_as_is() {
     let f = dat_relay::hosted::StateFile {
         relay_id: relay_id.clone(),
         usage: Some(report(day.clone(), MAX_DAY_TOTAL + 1)),
-        unsent: (1..=40).map(|i| report(back(i), 1)).collect(),
+        unsent: (1..=40)
+            .map(|i| report(back(i), if i == 1 { MAX_DAY_TOTAL + 1 } else { 1 }))
+            .collect(),
         ..Default::default()
     };
     std::fs::write(&p, serde_json::to_vec(&f).unwrap()).unwrap();
     let t = tokens(&TestClock::new(T0));
     dat_relay::hosted::load_state(&t, &p).unwrap();
     assert_eq!(t.relay_id(), relay_id);
+    // The oversized unsent day is gone and 32 unsent days are kept; today is kept whole (its
+    // counters are baselines the service holds), and takes no new key.
     let rs = t.usage().reports(&day);
-    assert_eq!(
-        rs.len(),
-        MAX_UNSENT_DAYS,
-        "the oversized day is gone, 32 unsent kept"
-    );
-    assert!(rs.iter().all(|r| r.day != day && r.counters.len() == 1));
+    assert_eq!(rs.len(), MAX_UNSENT_DAYS + 1);
+    let (today, unsent) = rs.split_last().unwrap();
+    assert!(unsent.iter().all(|r| r.day != day && r.counters.len() == 1));
+    assert_eq!((today.day.as_str(), today.counters.len()), (day.as_str(), MAX_DAY_TOTAL + 1));
+    t.usage().add(&day, "t-new", "AAAAAA", 1, 0, 0);
+    t.usage().add(&day, "t7", "AAAAAA", 4, 0, 0);
+    let today = t.usage().reports(&day).pop().unwrap();
+    assert_eq!(today.counters.len(), MAX_DAY_TOTAL + 1);
+    let t7 = today.counters.iter().find(|c| c.token_id == "t7").unwrap();
+    assert_eq!(t7.bytes_in, 5);
 }
 
 #[test]
