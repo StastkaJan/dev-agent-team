@@ -1023,7 +1023,8 @@ fn room_quota(others: &[Arc<PerRoom>], pass: &Pass) -> Option<&'static str> {
     let q = &pass.quotas;
     if owners.iter().filter(|(id, _)| *id == pass.id).count() >= q.rooms_per_token as usize {
         Some("quota: rooms per token")
-    } else if owners.iter().filter(|(_, org)| *org == pass.org).count() >= q.rooms_per_org as usize {
+    } else if owners.iter().filter(|(_, org)| *org == pass.org).count() >= q.rooms_per_org as usize
+    {
         Some("quota: rooms per org")
     } else {
         None

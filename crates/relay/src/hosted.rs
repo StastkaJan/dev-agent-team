@@ -613,7 +613,10 @@ mod tests {
         assert!(line.contains("413"), "{line}");
         assert_eq!(rounds.batch, 6_000);
         let (line, refused) = report_round(&t, &url, &key, &http, &mut rounds).await;
-        assert_eq!((line.as_str(), refused), ("admission: usage posted", vec![]));
+        assert_eq!(
+            (line.as_str(), refused),
+            ("admission: usage posted", vec![])
+        );
         assert!(t.usage().reports(&day).is_empty(), "the day is stored");
     }
 
@@ -643,7 +646,12 @@ mod tests {
         let (line, _) = report_round(&t, &url, "k", &http, &mut rounds).await;
         assert!(line.contains("500"), "{line}");
         // Today and yesterday were stored all the same.
-        let left: Vec<String> = t.usage().to_post(&day(0)).into_iter().map(|r| r.day).collect();
+        let left: Vec<String> = t
+            .usage()
+            .to_post(&day(0))
+            .into_iter()
+            .map(|r| r.day)
+            .collect();
         assert_eq!(left, vec![day(2)]);
         // The failing day waits 1, then 2, then 4 rounds between its posts (at most 16).
         let mut posted_in = Vec::new();
