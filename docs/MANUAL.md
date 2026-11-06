@@ -626,7 +626,8 @@ go wherever `run_on` or `--on` says too. Their diffs are always computed on this
 pinned commits, so posting your review and the Code review pane work while the worker is off.
 A finished review's checkout is removed within a minute of `DONE`, on whichever machine it is.
 If that worker is off, the removal waits and retries (backing off up to every 30 minutes) until
-the worker answers, as long as `dat serve` runs. Issue runs keep their worktree.
+the worker answers, as long as `dat serve` runs. Issue and chat runs keep their worktree for 7 days
+after `DONE`, then it is removed the same way; rerunning the key makes a fresh one.
 
 The Code review pane always reads on this machine and says what it shows:
 

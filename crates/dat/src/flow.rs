@@ -273,6 +273,10 @@ pub fn state_str(s: IssueState) -> String {
     serde_json::to_value(s).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
 }
 
+/// How long a DONE issue or chat run keeps its worktree (requested changes, a rerun of the
+/// key) before the cleanup loop removes it.
+const KEEP_DONE_SECS: i64 = 7 * 24 * 3600;
+
 /// A transaction holding the write lock from its start. Other connections (event sinks, the
 /// API) write too: a deferred one that reads first fails with a stale snapshot instead of
 /// waiting for them.
@@ -574,19 +578,49 @@ impl App {
     }
 
     /// A PR review that ends with a checkout (or one being made) or pinned refs: what removes
-    /// them. Issue runs keep their worktree at DONE (requested changes resume them).
+    /// them. Issue runs keep their worktree at DONE (requested changes resume them) until
+    /// `queue_stale_cleanups` finds them idle for `KEEP_DONE_SECS`.
     fn cleanup_intent(&self, key: &str, ctx: &Ctx) -> Option<db::Cleanup> {
         let r = ctx.review.as_ref()?;
         if ctx.worktree.is_none() && ctx.worktree_intent.is_none() && ctx.source.is_none() {
             return None;
         }
+        Some(self.checkout_cleanup(key, ctx, r.pending.as_ref().map_or(r.gen, |p| p.gen.max(r.gen))))
+    }
+
+    /// What removes `ctx`'s checkout (on its machine), its op and, for a review, its refs.
+    fn checkout_cleanup(&self, key: &str, ctx: &Ctx, gen: u32) -> db::Cleanup {
         let host = ctx.worktree_intent.clone().unwrap_or_else(|| self.run_host(ctx));
         let root = host.worker().and_then(|w| self.profile.workers.get(w)).map(|w| w.root.clone()).unwrap_or_default();
         // An op is followed on the worker it was recorded on (Plan 1), whatever the host.
         let (op, op_worker) = ctx.remote_op.as_ref().map_or((None, None), |o| (Some(o.op.clone()), o.worker.clone()));
-        Some(db::Cleanup {
-            key: key.into(), gen: r.pending.as_ref().map_or(r.gen, |p| p.gen.max(r.gen)), host: host.name().into(),
-            root, source: ctx.source.clone(), op, op_worker,
+        db::Cleanup { key: key.into(), gen, host: host.name().into(), root, source: ctx.source.clone(), op, op_worker }
+    }
+
+    /// DONE runs that still hold a checkout and have no cleanup queued get one: a review at
+    /// once (one that ended before cleanups existed), an issue or chat run once idle for
+    /// `KEEP_DONE_SECS`. A finished cleanup drops `worktree` from the ctx, so each is queued once.
+    fn queue_stale_cleanups(&self) -> Result<()> {
+        self.db(|c| {
+            let tx = write_tx(c)?;
+            let rows: Vec<(String, String, i64)> = tx.prepare(
+                "SELECT key, ctx, updated_at FROM issues WHERE state = 'DONE'
+                   AND (json_extract(ctx, '$.worktree') IS NOT NULL OR json_extract(ctx, '$.worktree_intent') IS NOT NULL)
+                   AND key NOT IN (SELECT key FROM cleanup)")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+            for (key, ctx, updated) in rows {
+                let Ok(ctx) = serde_json::from_str::<Ctx>(&ctx) else { continue };
+                let row = match ctx.review {
+                    Some(_) => self.cleanup_intent(&key, &ctx),
+                    None if updated <= db::now() - KEEP_DONE_SECS => Some(self.checkout_cleanup(&key, &ctx, 0)),
+                    None => None,
+                };
+                if let Some(row) = row {
+                    db::add_cleanup(&tx, &row)?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
         })
     }
 
@@ -629,7 +663,12 @@ impl App {
             };
             match done {
                 Ok(()) => self.db(|c| {
-                    c.execute("DELETE FROM cleanup WHERE key = ?1 AND gen = ?2", params![key, row.gen])?;
+                    let tx = write_tx(c)?;
+                    tx.execute("DELETE FROM cleanup WHERE key = ?1 AND gen = ?2", params![key, row.gen])?;
+                    // A finished run no longer has the checkout; a new run of the key has a fresh ctx.
+                    tx.execute("UPDATE issues SET ctx = json_remove(ctx, '$.worktree', '$.worktree_intent')
+                                WHERE key = ?1 AND state = 'DONE'", [key])?;
+                    tx.commit()?;
                     Ok(())
                 })?,
                 Err(e) => {
@@ -664,6 +703,9 @@ impl App {
         use std::sync::atomic::Ordering;
         if self.cleaning.swap(true, Ordering::SeqCst) { return; }
         let _pass = ClearOnDrop(&self.cleaning);
+        if let Err(e) = self.queue_stale_cleanups() {
+            eprintln!("cleanup: {e:#}");
+        }
         let keys: Vec<String> = match self.db(|c| db::due_cleanups(c, db::now())) {
             Ok(rows) => {
                 let mut keys: Vec<String> = rows.into_iter().map(|r| r.key).collect();
@@ -1506,6 +1548,9 @@ impl App {
     async fn ensure_worktree(&self, key: &str, ctx: &mut Ctx) -> Result<()> {
         let repo = self.repo(ctx)?.clone();
         if ctx.worktree.is_none() {
+            // A finished run of this key queued for cleanup goes first, so its forget can't
+            // remove the new checkout (as a review does).
+            self.finish_cleanups(key, Some(&self.run_host(ctx))).await?;
             let name = ctx.repo.clone().context("repository name")?;
             let source = repo.ensure_source(&self.root, &name).await?;
             let branch = self.profile.branch(key);
@@ -5707,6 +5752,31 @@ mod tests {
         assert_eq!((rows[0].host.as_str(), rows[0].op.as_deref(), rows[0].op_worker.as_deref()), ("local", Some("op-1"), Some("w")));
         assert_eq!(app.db(|c| db::cleanups_on(c, "calc-pr1", Some("local"))).unwrap().len(), 1);
         assert!(app.db(|c| db::cleanups_on(c, "calc-pr1", Some("w"))).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn done_runs_left_with_a_checkout_are_swept() {
+        let (tmp, _src, _head) = review_root();
+        let app = Arc::new(test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), db::open(&tmp.path().join("data/state.db")).unwrap()));
+        let wt = |k: &str| { let p = tmp.path().join("data/worktrees").join(k); std::fs::create_dir_all(&p).unwrap(); p };
+        let old = db::now() - KEEP_DONE_SECS - 1;
+        let review = Ctx { worktree: Some(wt("calc-pr1")), review: Some(Default::default()), ..Default::default() };
+        let stale = Ctx { worktree: Some(wt("T-1")), ..Default::default() };
+        let fresh = Ctx { worktree: Some(wt("T-2")), ..Default::default() };
+        app.db(|c| {
+            // A review that ended before cleanups existed: swept at once, however recent.
+            for (k, ctx, at) in [("calc-pr1", &review, db::now()), ("T-1", &stale, old), ("T-2", &fresh, db::now())] {
+                c.execute("INSERT INTO issues (key, state, ctx, created_at, updated_at) VALUES (?1,'DONE',?2,?3,?3)",
+                    params![k, serde_json::to_string(ctx)?, at])?;
+            }
+            Ok(())
+        }).unwrap();
+        app.clone().run_cleanups().await;
+        assert!(!wt_exists(&tmp, "calc-pr1") && !wt_exists(&tmp, "T-1"));
+        assert!(wt_exists(&tmp, "T-2"), "a recent issue run keeps its worktree");
+        assert!(app.load("T-1").unwrap().2.worktree.is_none(), "forgotten in the ctx, so queued once");
+        assert!(app.db(|c| db::due_cleanups(c, i64::MAX)).unwrap().is_empty());
+        fn wt_exists(tmp: &tempfile::TempDir, k: &str) -> bool { tmp.path().join("data/worktrees").join(k).exists() }
     }
 
     #[tokio::test]
