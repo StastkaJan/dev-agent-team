@@ -50,6 +50,7 @@
         # Exactly the client's IP, the entry dat-org --trusted-proxy 127.0.0.1 reads.
         header_up X-Forwarded-For {remote_host}
     }
+    # Never on disk: tokens, and a room secret a worker pointed here by mistake sends (decision 9).
     log {
         output file /var/log/caddy/dat-org.log {
             roll_interval 24h
@@ -59,6 +60,7 @@
         format filter {
             wrap json
             fields {
+                request>headers>X-Dat-Relay-Secret delete
                 request>headers>Authorization delete
             }
         }

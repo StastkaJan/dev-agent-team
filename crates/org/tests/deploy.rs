@@ -96,6 +96,25 @@ fn staged_dir(text: &str) -> PathBuf {
 }
 
 /// The dry run of `a_dry_run_renders_everything_and_calls_nothing`; returns the staged dir.
+/// The `{ ... }` block opened by `open` (which ends in `{`), braces balanced; panics when absent.
+fn braced<'a>(text: &'a str, open: &str) -> &'a str {
+    let start = text.find(open).unwrap_or_else(|| panic!("no {open:?}")) + open.len();
+    let mut depth = 1;
+    for (i, c) in text[start..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &text[start..start + i];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("{open:?} is never closed")
+}
+
 fn stage_dry_run(dir: &Path) -> PathBuf {
     let key = dir.join("relay.key");
     let out = deploy(
@@ -194,13 +213,17 @@ fn a_dry_run_renders_everything_and_calls_nothing() {
         "{caddy}"
     );
     assert!(caddy.contains("relay.example.test {") && caddy.contains("org.example.test {"));
-    assert!(
-        caddy.contains("request>headers>X-Dat-Relay-Secret delete")
-            && caddy
-                .matches("request>headers>Authorization delete")
-                .count()
-                == 2
-    );
+    // Both credential headers deleted in each site's own log block (decision 9): a worker pointed at
+    // the org hostname by mistake still sends its room secret there.
+    for site in ["relay.example.test {", "org.example.test {"] {
+        let log = braced(braced(&caddy, site), "log {");
+        for header in ["X-Dat-Relay-Secret", "Authorization"] {
+            assert!(
+                log.contains(&format!("request>headers>{header} delete")),
+                "{site} {header}: {log}"
+            );
+        }
+    }
     let install = std::fs::read_to_string(staged.join("install.sh")).unwrap();
     assert!(
         !install.contains("@PREFIX@") && !install.contains("@ETC@"),
@@ -308,7 +331,10 @@ fn the_installer_uses_its_own_dir_and_always_removes_it() {
             String::from_utf8_lossy(&out.stderr)
         );
         let log = std::fs::read_to_string(&calls).unwrap();
-        assert!(log.contains("useradd ") && log.contains("systemctl "), "{log}");
+        assert!(
+            log.contains("useradd ") && log.contains("systemctl "),
+            "{log}"
+        );
         if !fail {
             assert!(
                 log.contains("systemctl try-restart systemd-journald@dat.service"),
@@ -323,7 +349,9 @@ fn the_installer_uses_its_own_dir_and_always_removes_it() {
         for line in installs {
             let srcs: Vec<_> = line
                 .split(' ')
-                .filter(|w| w.starts_with('/') && !w.starts_with("/opt/x") && !w.starts_with("/etc"))
+                .filter(|w| {
+                    w.starts_with('/') && !w.starts_with("/opt/x") && !w.starts_with("/etc")
+                })
                 .collect();
             assert!(!srcs.is_empty(), "{line}");
             assert!(
@@ -404,7 +432,9 @@ fn the_printed_remote_commands_run_as_printed_and_always_clean_up() {
         "{text}"
     );
     assert!(
-        text.contains("+ ssh -- deploy@host.test 'umask 077 && mktemp -d \"$HOME/.dat-deploy.XXXXXX\"'"),
+        text.contains(
+            "+ ssh -- deploy@host.test 'umask 077 && mktemp -d \"$HOME/.dat-deploy.XXXXXX\"'"
+        ),
         "{text}"
     );
     let cmd = printed_install_command(&text);
@@ -445,7 +475,10 @@ fn the_printed_remote_commands_run_as_printed_and_always_clean_up() {
             format!("sudo sh {}/install.sh", remote.display()),
             "{sudo}"
         );
-        assert!(!remote.exists(), "the remote staging dir is removed ({sudo})");
+        assert!(
+            !remote.exists(),
+            "the remote staging dir is removed ({sudo})"
+        );
         std::fs::remove_file(calls).unwrap();
     }
 }
@@ -486,7 +519,9 @@ fn unsafe_paths_and_hosts_are_refused() {
     }
     assert!(!d.path().join("calls").exists());
     let help = deploy(d.path(), &["--help"]);
-    assert!(help.status.success() && String::from_utf8_lossy(&help.stdout).contains("--relay-domain"));
+    assert!(
+        help.status.success() && String::from_utf8_lossy(&help.stdout).contains("--relay-domain")
+    );
 }
 
 #[test]
@@ -539,7 +574,9 @@ fn a_config_file_works_and_flags_override_it() {
     );
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
-        out.status.success() && text.contains("+ ssh -- flag@host.test") && !text.contains("cfg@host.test"),
+        out.status.success()
+            && text.contains("+ ssh -- flag@host.test")
+            && !text.contains("cfg@host.test"),
         "{text}\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
