@@ -217,12 +217,15 @@ pub struct AuditList {
     pub events: Vec<AuditEvent>,
 }
 
-/// A revoke's outcome. `actions`: the audit events whose actor is a revoked token (compromised only).
+/// A revoke's outcome. `actions`: the audit events whose actor is a revoked token (compromised only), the
+/// newest `rules::ACTIONS_MAX`; `actions_omitted` older ones are left out (`GET /v1/audit` has them).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Revoked {
     pub revoked: Vec<String>,
     pub cleared_marks: Vec<serde_json::Value>,
     pub actions: Vec<AuditEvent>,
+    #[serde(default)]
+    pub actions_omitted: u64,
     pub no_admin_left: bool,
     #[serde(default)]
     pub hint: Option<String>,

@@ -14,6 +14,14 @@ const LAST_USED_EVERY: i64 = 60;
 const MACHINE_PREFIX: &str = "machine-";
 const RESET_PREFIX: &str = "admin-reset-";
 
+/// The most live tokens a member handle mints for itself (`tokens/self`): a stolen token can't mint
+/// successors without limit, and a compromised revoke's answer stays small.
+pub const LIVE_PER_HANDLE: usize = 20;
+
+/// A compromised revoke returns at most this many of the revoked tokens' actions, the newest; the rest
+/// are counted (`actions_omitted`) and stay readable through `GET /v1/audit`.
+pub const ACTIONS_MAX: usize = 500;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Refusal {
     pub status: u16,
@@ -236,7 +244,7 @@ fn handle_kind(tx: &Transaction, org: &str, handle: &str) -> Result<Option<Kind>
 }
 
 /// The handle's live tokens, oldest first.
-pub(crate) fn live_tokens(
+pub fn live_tokens(
     tx: &Transaction,
     org: &str,
     handle: &str,
@@ -464,6 +472,17 @@ pub fn mint_self(
         ));
     }
     check_expiry(req.expires_at, now)?;
+    if live_tokens(tx, &by.org, &by.handle, now)?.len() >= LIVE_PER_HANDLE {
+        return Err(Refusal::new(
+            409,
+            "too_many",
+            format!(
+                "handle {} has {LIVE_PER_HANDLE} live tokens, the most one handle holds: \
+                 `dat org token list`, then `dat org token revoke <id>` for one no longer in use",
+                by.handle
+            ),
+        ));
+    }
     let m = insert_token(
         tx,
         &by.org,
@@ -549,27 +568,71 @@ pub fn recover(
     Ok(m)
 }
 
-/// GET /v1/tokens: admin all of the org, member its own handle's, machine 403.
-pub fn list(tx: &Transaction, by: &Caller) -> Result<wire::TokenList, Refusal> {
+/// `GET /v1/tokens`'s query: `?handle=<h>` one handle's tokens, `?live=true` without revoked and expired
+/// ones, `?admin=true` only member tokens with the admin scope. A compromised revoke's preview reads
+/// `?handle=<h>&live=true` and `?live=true&admin=true`, never the whole inventory.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct ListFilter {
+    pub handle: Option<String>,
+    #[serde(default)]
+    pub live: bool,
+    #[serde(default)]
+    pub admin: bool,
+}
+
+/// GET /v1/tokens: admin all of the org, member its own handle's, machine 403; narrowed by `f`.
+pub fn list(
+    tx: &Transaction,
+    by: &Caller,
+    f: &ListFilter,
+    now: i64,
+) -> Result<wire::TokenList, Refusal> {
     // An admin sees the org's tokens; a member its own handle's (`:handle` NULL matches every handle).
     let handle = if by.is_admin() {
-        None
+        f.handle.as_deref()
     } else if by.kind == Kind::Member {
+        if f.handle.as_deref().is_some_and(|h| h != by.handle) {
+            return Err(Refusal::forbidden(
+                "a member token lists only its own handle's tokens",
+            ));
+        }
         Some(by.handle.as_str())
     } else {
         return Err(Refusal::forbidden("a machine token can't list tokens"));
     };
     let mut st = tx.prepare(&format!(
         "SELECT {TOKEN_COLUMNS} FROM tokens WHERE org = :org AND (:handle IS NULL OR handle = :handle)
+         AND (:live = 0 OR ({LIVE})) AND (:admin = 0 OR kind = 'member')
          ORDER BY created_at, rowid"
     ))?;
-    let tokens = st
+    let tokens: Vec<wire::TokenInfo> = st
         .query_map(
-            named_params! {":org": by.org, ":handle": handle},
+            named_params! {":org": by.org, ":handle": handle, ":live": f.live, ":now": now, ":admin": f.admin},
             token_info,
         )?
         .collect::<rusqlite::Result<_>>()?;
+    let tokens = tokens
+        .into_iter()
+        .filter(|t| !f.admin || t.scopes.contains(&Scope::Admin))
+        .collect();
     Ok(wire::TokenList { tokens })
+}
+
+/// GET /v1/tokens/{id} (admin): one token of the org; another org's id is 404 (no probing).
+pub fn token(tx: &Transaction, by: &Caller, id: &str) -> Result<wire::TokenInfo, Refusal> {
+    if !by.is_admin() {
+        return Err(Refusal::forbidden(
+            "reading a token by id takes an admin token",
+        ));
+    }
+    tx.query_row(
+        &format!("SELECT {TOKEN_COLUMNS} FROM tokens WHERE id = ?1 AND org = ?2"),
+        params![id, by.org],
+        token_info,
+    )
+    .optional()?
+    // The id isn't echoed: a token pasted in its place must not come back.
+    .ok_or_else(|| Refusal::not_found("no such token in this org"))
 }
 
 /// `<org>` is replaced by the org **id** (decision 25).
@@ -671,6 +734,7 @@ fn revoke_plain(
         revoked: Vec::new(),
         cleared_marks: Vec::new(),
         actions: Vec::new(),
+        actions_omitted: 0,
         no_admin_left: false,
         hint: None,
     };
@@ -728,10 +792,12 @@ fn revoke_compromised(
     };
     mark_revoked(tx, org, &revoked, now)?;
     let cleared_marks = crate::marks::clear_set_by(tx, org, &scope_ids)?;
-    let actions = match target.kind {
+    let mut actions = match target.kind {
         Kind::Member => audit::by_handle(tx, org, &target.handle)?,
         Kind::Machine => audit::by_actors(tx, org, &scope_ids)?,
     };
+    let actions_omitted = actions.len().saturating_sub(ACTIONS_MAX);
+    actions.drain(..actions_omitted);
     let no_admin_left = live_admins(tx, org, now)?.is_empty();
     audit::write(
         tx,
@@ -746,6 +812,7 @@ fn revoke_compromised(
         revoked,
         cleared_marks,
         actions,
+        actions_omitted: actions_omitted as u64,
         no_admin_left,
         hint: no_admin_left.then(|| reset_hint(org)),
     })
@@ -957,11 +1024,16 @@ mod tests {
             (next.handle.as_str(), next.scopes.clone()),
             ("alice", vec![Scope::Store])
         );
-        let listed = db.tx_now(|tx| list(tx, &alice)).unwrap();
+        let listed = db
+            .tx_now(|tx| list(tx, &alice, &ListFilter::default(), T0))
+            .unwrap();
         assert_eq!(listed.tokens.len(), 2);
         assert!(listed.tokens.iter().all(|t| t.handle == "alice"));
         assert_eq!(
-            db.tx_now(|tx| list(tx, &admin)).unwrap().tokens.len(),
+            db.tx_now(|tx| list(tx, &admin, &ListFilter::default(), T0))
+                .unwrap()
+                .tokens
+                .len(),
             4,
             "admin, alice ×2, bob"
         );
@@ -970,6 +1042,152 @@ mod tests {
                 .unwrap_err()
                 .status,
             403
+        );
+    }
+
+    /// A compromised revoke's preview reads one handle's live tokens and the live admins, never the whole
+    /// inventory (which a stolen token, or years of rotation, can grow past the client's 1 MiB cap).
+    #[test]
+    fn the_list_narrows_to_a_handle_live_tokens_and_admins() {
+        let (db, _, admin, _) = fixture();
+        let alice = caller_of(&db, &mint_member(&db, &admin, "alice", false));
+        let old = db
+            .tx_now(|tx| mint_self(tx, &alice, &SelfRequest::default(), T0))
+            .unwrap();
+        db.tx_now(|tx| revoke(tx, &alice, &old.id, false, T0))
+            .unwrap();
+        let short = db
+            .tx_now(|tx| {
+                mint_self(
+                    tx,
+                    &alice,
+                    &SelfRequest {
+                        expires_at: Some(T0 + 10),
+                    },
+                    T0,
+                )
+            })
+            .unwrap();
+        mint_member(&db, &admin, "bob", true);
+        let ids = |by: &Caller, f: ListFilter, now: i64| -> Result<Vec<String>, Refusal> {
+            Ok(db
+                .tx_now(|tx| list(tx, by, &f, now))?
+                .tokens
+                .into_iter()
+                .map(|t| t.id)
+                .collect())
+        };
+        let handle = |h: &str, live: bool| ListFilter {
+            handle: Some(h.into()),
+            live,
+            admin: false,
+        };
+        assert_eq!(ids(&admin, handle("alice", false), T0).unwrap().len(), 3);
+        assert_eq!(
+            ids(&admin, handle("alice", true), T0).unwrap(),
+            [alice.token_id.clone(), short.id.clone()]
+        );
+        assert_eq!(
+            ids(&admin, handle("alice", true), T0 + 10).unwrap(),
+            [alice.token_id.clone()],
+            "expired is not live"
+        );
+        let admins = ids(
+            &admin,
+            ListFilter {
+                handle: None,
+                live: true,
+                admin: true,
+            },
+            T0,
+        )
+        .unwrap();
+        assert_eq!(admins.len(), 2, "admin and bob: {admins:?}");
+        assert_eq!(
+            ids(&alice, handle("alice", true), T0).unwrap().len(),
+            2,
+            "a member names its own handle"
+        );
+        assert_eq!(
+            ids(&alice, handle("bob", false), T0).unwrap_err().status,
+            403
+        );
+    }
+
+    #[test]
+    fn an_admin_reads_one_token_by_id() {
+        let (db, _, admin, _) = fixture();
+        let alice = mint_member(&db, &admin, "alice", false);
+        let t = db.tx_now(|tx| token(tx, &admin, &alice.id)).unwrap();
+        assert_eq!(
+            (t.id.as_str(), t.handle.as_str()),
+            (alice.id.as_str(), "alice")
+        );
+        assert_eq!(
+            db.tx_now(|tx| token(tx, &admin, "tzzzzzzzzzzzz"))
+                .unwrap_err()
+                .status,
+            404
+        );
+        let a = caller_of(&db, &alice);
+        assert_eq!(
+            db.tx_now(|tx| token(tx, &a, &alice.id)).unwrap_err().status,
+            403
+        );
+    }
+
+    /// A stolen member token can't mint successors without limit.
+    #[test]
+    fn a_handle_holds_at_most_live_per_handle_tokens() {
+        let (db, _, admin, _) = fixture();
+        let alice = caller_of(&db, &mint_member(&db, &admin, "alice", false));
+        let mut last = None;
+        for _ in 1..LIVE_PER_HANDLE {
+            last = Some(
+                db.tx_now(|tx| mint_self(tx, &alice, &SelfRequest::default(), T0))
+                    .unwrap(),
+            );
+        }
+        let e = db
+            .tx_now(|tx| mint_self(tx, &alice, &SelfRequest::default(), T0))
+            .unwrap_err();
+        assert_eq!((e.status, e.code), (409, "too_many"));
+        assert!(
+            e.message.contains("dat org token list") && e.message.contains("dat org token revoke"),
+            "{}",
+            e.message
+        );
+        db.tx_now(|tx| revoke(tx, &alice, &last.unwrap().id, false, T0))
+            .unwrap();
+        db.tx_now(|tx| mint_self(tx, &alice, &SelfRequest::default(), T0))
+            .unwrap();
+    }
+
+    /// The revoke's answer stays bounded however long the handle's history: the newest actions only.
+    #[test]
+    fn a_compromised_revoke_returns_the_newest_actions_and_counts_the_rest() {
+        let (db, _, admin, _) = fixture();
+        let alice = caller_of(&db, &mint_member(&db, &admin, "alice", false));
+        for _ in 0..(ACTIONS_MAX / 2 + 10) {
+            let m = db
+                .tx_now(|tx| mint_self(tx, &alice, &SelfRequest::default(), T0))
+                .unwrap();
+            db.tx_now(|tx| revoke(tx, &alice, &m.id, false, T0))
+                .unwrap();
+        }
+        let total = db
+            .tx_now(|tx| Ok(audit::by_handle(tx, &alice.org, "alice")?))
+            .unwrap();
+        assert!(total.len() > ACTIONS_MAX);
+        let r = db
+            .tx_now(|tx| revoke(tx, &admin, &alice.token_id, true, T0))
+            .unwrap();
+        assert_eq!(r.actions.len(), ACTIONS_MAX);
+        assert_eq!(r.actions_omitted, (total.len() - ACTIONS_MAX) as u64);
+        assert_eq!(
+            r.actions.last().unwrap().id,
+            total.last().unwrap().id,
+            "the newest kept"
         );
     }
 
@@ -1079,7 +1297,12 @@ mod tests {
     fn a_machine_token_only_authenticates() {
         let (db, _, admin, _) = fixture();
         let m = caller_of(&db, &mint_machine(&db, &admin, "machine-a", None));
-        assert_eq!(db.tx_now(|tx| list(tx, &m)).unwrap_err().status, 403);
+        assert_eq!(
+            db.tx_now(|tx| list(tx, &m, &ListFilter::default(), T0))
+                .unwrap_err()
+                .status,
+            403
+        );
         assert_eq!(
             db.tx_now(|tx| mint_self(tx, &m, &SelfRequest::default(), T0))
                 .unwrap_err()
@@ -1580,7 +1803,9 @@ mod tests {
             .tx_now(|tx| create_org(tx, "globex", "boss", T0))
             .unwrap();
         let boss = caller_of(&db, &g);
-        let listed = db.tx_now(|tx| list(tx, &boss)).unwrap();
+        let listed = db
+            .tx_now(|tx| list(tx, &boss, &ListFilter::default(), T0))
+            .unwrap();
         assert_eq!(
             listed
                 .tokens
@@ -1610,7 +1835,10 @@ mod tests {
         assert_eq!(ga.org_id, g.org_id);
         assert_eq!(caller_of(&db, &alice).org, org);
         assert_eq!(
-            db.tx_now(|tx| list(tx, &admin)).unwrap().tokens.len(),
+            db.tx_now(|tx| list(tx, &admin, &ListFilter::default(), T0))
+                .unwrap()
+                .tokens
+                .len(),
             2,
             "acme: admin, alice"
         );

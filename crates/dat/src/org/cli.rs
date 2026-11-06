@@ -291,29 +291,38 @@ pub async fn token_revoke(
     confirm: &mut dyn FnMut(&str) -> bool,
 ) -> Result<String> {
     let client = OrgClient::from_root(root)?;
+    if !dat_org::token::is_token_id(id) {
+        // Never sent nor echoed: a token pasted in its place must not reach a URL or come back.
+        bail!("no such token in this org: nothing revoked (a token id is t + 12 characters, from `dat org token list`)")
+    }
     if compromised {
         let me = client.whoami().await.map_err(relogin)?;
         if me.scopes.contains(&Scope::Admin) {
-            let list = client.list().await.map_err(relogin)?;
-            let Some(target) = list.tokens.iter().find(|t| t.id == id) else {
-                // The id isn't echoed: a token pasted in its place must not come back.
-                bail!("no such token in this org: nothing revoked")
+            // The target, its handle's live tokens and the live admins: never the whole inventory, which
+            // can outgrow the 1 MiB answer cap.
+            let target = match client.token(id).await {
+                Ok(t) => t,
+                Err(e) if e.downcast_ref::<OrgError>().is_some_and(|o| o.status == 404) => {
+                    // The id isn't echoed: a token pasted in its place must not come back.
+                    bail!("no such token in this org: nothing revoked")
+                }
+                Err(e) => return Err(relogin(e)),
             };
-            let now = unix_now();
-            let live = |t: &&TokenInfo| t.revoked_at.is_none() && t.expires_at.is_none_or(|e| e > now);
-            let goes: Vec<&TokenInfo> = match target.kind {
-                Kind::Member => list
-                    .tokens
-                    .iter()
-                    .filter(|t| t.id == id || (t.handle == target.handle && live(t)))
-                    .collect(),
-                Kind::Machine => vec![target],
+            let goes: Vec<TokenInfo> = match target.kind {
+                Kind::Member => {
+                    let live = client.list_where(Some(&target.handle), true, false).await.map_err(relogin)?.tokens;
+                    let mut goes = vec![target.clone()];
+                    goes.extend(live.into_iter().filter(|t| t.id != target.id));
+                    goes
+                }
+                Kind::Machine => vec![target.clone()],
             };
-            let admins_left = list
+            let admins_left = client
+                .list_where(None, true, true)
+                .await
+                .map_err(relogin)?
                 .tokens
                 .iter()
-                .filter(live)
-                .filter(|t| t.kind == Kind::Member && t.scopes.contains(&Scope::Admin))
                 .any(|t| !goes.iter().any(|g| g.id == t.id));
             let mut q = format!("revoke as compromised ({} token(s) of {}):\n", goes.len(), target.handle);
             for t in &goes {
@@ -348,6 +357,9 @@ pub async fn token_revoke(
             for a in &r.actions {
                 out.push_str(&format!("\n  {}  {}  {}", dat_org::day::rfc3339(a.at), a.kind, a.subject));
             }
+        }
+        if r.actions_omitted > 0 {
+            out.push_str(&format!("\n  ... and {} older (`dat org audit`)", r.actions_omitted));
         }
     }
     if r.no_admin_left {
@@ -527,12 +539,39 @@ mod tests {
         assert!(out.contains("dat-org admin reset-admins"), "{out}");
     }
 
+    /// The incident command works at any inventory size: the preview reads the target, its handle's live
+    /// tokens and the live admins, never the whole list (which the client refuses past 1 MiB).
+    #[tokio::test]
+    async fn compromised_reaches_delete_past_a_1_mib_inventory() {
+        let o = TestOrg::start().await;
+        let admin = linked_as_admin(&o).await;
+        o.mint_many("filler", 6000);
+        let alice = o.mint_member("alice", false);
+        let thief = login_with(&o, &alice).await;
+        for _ in 0..3 {
+            token_mint(thief.path(), Mint::SelfToken, None, None).await.unwrap();
+        }
+        let e = format!("{:#}", OrgClient::from_root(admin.path()).unwrap().list().await.unwrap_err());
+        assert!(e.contains("over 1 MiB"), "the inventory is past the cap: {e}");
+        let mut asked = String::new();
+        let out = token_revoke(admin.path(), &alice.id, true, &mut |q| { asked = q.to_string(); true }).await.unwrap();
+        assert!(asked.contains("4 token(s) of alice") && !asked.contains("no admin token"), "{asked}");
+        assert!(out.starts_with("revoked ") && out.lines().next().unwrap().matches(", ").count() == 3, "{out}");
+        let live = o.db.tx_now(|tx| dat_org::rules::live_tokens(tx, &o.org_id, "alice", o.clock.now())).unwrap();
+        assert!(live.is_empty(), "every live successor is revoked: {live:?}");
+    }
+
     #[tokio::test]
     async fn compromised_with_an_unknown_id_is_refused_without_asking() {
         let o = TestOrg::start().await;
         let admin = linked_as_admin(&o).await;
         let e = token_revoke(admin.path(), "tzzzzzzzzzzzz", true, &mut |_| unreachable!("nothing to confirm")).await.unwrap_err();
-        assert_eq!(e.to_string(), "no such token in this org: nothing revoked", "refused locally");
+        assert_eq!(e.to_string(), "no such token in this org: nothing revoked", "the service's 404, not echoed");
+        for compromised in [false, true] {
+            let e = token_revoke(admin.path(), &o.admin.token, compromised, &mut |_| unreachable!()).await.unwrap_err().to_string();
+            assert!(e.starts_with("no such token in this org") && !e.contains(&o.admin.token), "refused locally: {e}");
+        }
+        assert!(me(admin.path()).await.token_id == o.admin.id, "nothing revoked");
     }
 
     #[tokio::test]

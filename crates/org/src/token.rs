@@ -21,6 +21,11 @@ pub fn new_id(prefix: char) -> String {
     format!("{prefix}{}", &b32(&random::<8>())[..12])
 }
 
+/// The shape `new_id('t')` makes: `t` + 12 lowercase base32 chars.
+pub fn is_token_id(s: &str) -> bool {
+    s.len() == 13 && s.starts_with('t') && is_b32(&s[1..])
+}
+
 /// `dat_org_<org_id>_<52 lowercase base32 chars>`.
 pub fn new_token(org_id: &str) -> String {
     format!("{PREFIX}{org_id}_{}", b32(&random::<32>()))

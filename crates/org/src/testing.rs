@@ -132,6 +132,26 @@ impl TestOrg {
         })
     }
 
+    /// `n` member handles `<prefix>-<i>`, one token each, in one transaction: an inventory too big to list.
+    pub fn mint_many(&self, prefix: &str, n: usize) {
+        let by = self.admin_caller();
+        let now = self.clock.now();
+        self.db
+            .tx_now(|tx| {
+                for i in 0..n {
+                    let req = MintRequest {
+                        handle: format!("{prefix}-{i}"),
+                        kind: Kind::Member,
+                        admin: false,
+                        expires_at: None,
+                    };
+                    rules::mint(tx, &by, &req, now)?;
+                }
+                Ok(())
+            })
+            .expect("mint many");
+    }
+
     /// rules::revoke as the admin.
     pub fn revoke(&self, id: &str, compromised: bool) -> wire::Revoked {
         let by = self.admin_caller();

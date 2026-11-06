@@ -120,7 +120,9 @@ while the handle holds a live token, and is written to the audit log.
 
 **Compromise.** `dat org token revoke <id> --compromised` (admin) revokes every live token of
 that token's handle, because a stolen token can mint successors; it lists them and asks `y/N`
-(`--yes` skips the question). On a machine token it revokes that token only. If it leaves the org
+(`--yes` skips the question). It reads only that handle's live tokens, so it works however many
+tokens the org has. A handle holds at most 20 live tokens: `token self` past that is refused
+(`too_many`) until `dat org token revoke` retires one. On a machine token it revokes that token only. If it leaves the org
 with no admin, the operator runs `dat-org admin reset-admins <org>` (break glass above), the new
 admin revokes the leaked token with `--compromised`, and the real admins get their handles back
 through recovery with `--admin`. A plain revoke of the org's last live admin token is refused.

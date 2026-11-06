@@ -231,7 +231,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/v1/whoami", get(whoami))
         .route("/v1/tokens", post(mint).get(list))
         .route("/v1/tokens/self", post(mint_self))
-        .route("/v1/tokens/{id}", delete(revoke))
+        .route("/v1/tokens/{id}", get(token).delete(revoke))
         .route("/v1/handles/{handle}/recover", post(recover))
         .route("/v1/audit", get(audit))
         .route("/v1/usage", get(usage))
@@ -285,8 +285,24 @@ async fn mint_self(
         .map(Created)
 }
 
-async fn list(State(s): State<AppState>, b: Bearer) -> Result<Json<wire::TokenList>, Fail> {
-    s.act(b, |tx, by, _| rules::list(tx, by)).await.map(Json)
+async fn list(
+    State(s): State<AppState>,
+    b: Bearer,
+    Query(q): Query<rules::ListFilter>,
+) -> Result<Json<wire::TokenList>, Fail> {
+    s.act(b, move |tx, by, now| rules::list(tx, by, &q?, now))
+        .await
+        .map(Json)
+}
+
+async fn token(
+    State(s): State<AppState>,
+    b: Bearer,
+    id: Result<Path<String>, PathRejection>,
+) -> Result<Json<wire::TokenInfo>, Fail> {
+    s.act(b, move |tx, by, _| rules::token(tx, by, &path(id)?))
+        .await
+        .map(Json)
 }
 
 #[derive(Deserialize)]
