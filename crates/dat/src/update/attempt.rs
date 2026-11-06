@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use super::layout::Layout;
+use super::manifest::ReleaseInfo;
 use super::settings::UpdateSettings;
 use super::state::{Attempt, By, Mode, Repair, State, Step};
 use super::version::Release;
@@ -46,9 +47,30 @@ fn untouchable(a: &Attempt) -> bool {
     applying(a) || a.step == Step::Unknown
 }
 
+/// `min_updater` against the updater's release (the text `Manifest::installable_by` gives).
+pub(super) fn installable(min_updater: &str, updater: Option<&Release>) -> Result<(), String> {
+    let Some(updater) = updater else { return Err("this dat is a development build, which installs no release".into()) };
+    match Release::parse(min_updater) {
+        Ok(min) if min <= *updater => Ok(()),
+        _ => Err(format!("needs an updater of {min_updater} or newer; this worker's is {updater}")),
+    }
+}
+
+/// Spec §9.2 "Never automatically" for a controller's return to the retained previous release, by that release's own
+/// release.json: `auto: false`, or a `min_updater` newer than `updater`, leaves it to the owner (the download step,
+/// which checks this for every other release, is skipped by a return). `Err` is the refusal text.
+pub fn back_policy(info: &ReleaseInfo, updater: Option<&Release>) -> Result<(), String> {
+    if !info.auto {
+        return Err(format!("{} must be installed by its owner (auto: false)", info.version));
+    }
+    installable(&info.min_updater, updater)
+        .map_err(|why| format!("install {} by hand: `dat worker setup --local` from its tarball ({why})", info.version))
+}
+
 /// Spec §9.4 "Superseding" and §9.2 "Never automatically", under state.lock. `Err` is the refusal text for the
 /// requester; on `Err` nothing in `s` changed (an auto-off request that abandons an attempt is `Abandoned`). `id` makes the new attempt's id (decision 5).
-pub fn begin(s: &mut State, l: &Layout, settings: &UpdateSettings, req: &Request, now: i64, id: impl FnOnce() -> String) -> Result<Begun, String> {
+pub fn begin(s: &mut State, l: &Layout, settings: &UpdateSettings, updater: Option<&Release>, req: &Request, now: i64,
+    id: impl FnOnce() -> String) -> Result<Begun, String> {
     let to = req.to.as_str();
     if let Some(r) = &s.repair {
         return Err(format!("{} needs a manual repair: run `dat worker setup --local` from a release tarball", r.version));
@@ -68,6 +90,10 @@ pub fn begin(s: &mut State, l: &Layout, settings: &UpdateSettings, req: &Request
     }
     let current = s.current.as_deref().and_then(|c| Release::parse(c).ok());
     let previous = s.previous.as_deref().and_then(|c| Release::parse(c).ok());
+    // A return to an older `previous` skips the download; a `previous` newer than `current` (left by an owner's
+    // downgrade) is an upgrade, which goes through the download step's reuse and its policy checks (decision 25).
+    let back = previous.as_ref() == Some(&req.to) && current.as_ref().is_some_and(|c| req.to < *c)
+        && l.release(&req.to).join("release.json").is_file();
     if s.current.as_deref() == Some(to.as_str()) {
         return match s.attempt.take() {
             Some(a) if req.by == By::Owner => Ok(Begun::Cancelled(a)),
@@ -108,6 +134,10 @@ pub fn begin(s: &mut State, l: &Layout, settings: &UpdateSettings, req: &Request
                     return Err(format!("{cur} can't be rolled back automatically"));
                 }
             }
+            if back {
+                let info = l.release_info(&req.to).ok_or_else(|| format!("{to}'s release.json can't be read"))?;
+                back_policy(&info, updater)?;
+            }
         }
         By::Owner => {
             if let Some(cur) = current.as_ref().filter(|c| req.to < **c) {
@@ -123,10 +153,6 @@ pub fn begin(s: &mut State, l: &Layout, settings: &UpdateSettings, req: &Request
             s.manual.remove(&to);
         }
     }
-    // A return to an older `previous` skips the download; a `previous` newer than `current` (left by an owner's
-    // downgrade) is an upgrade, which goes through the download step's reuse and its policy checks (decision 25).
-    let back = previous.as_ref() == Some(&req.to) && current.as_ref().is_some_and(|c| req.to < *c)
-        && l.release(&req.to).join("release.json").is_file();
     let attempt = Attempt {
         id: id(),
         to,
@@ -240,6 +266,12 @@ mod tests {
         Release::parse(s).unwrap()
     }
 
+    /// The updater the requests run under: this release, newer than every fixture's.
+    fn updater() -> Option<&'static Release> {
+        static U: std::sync::OnceLock<Release> = std::sync::OnceLock::new();
+        Some(U.get_or_init(|| v("0.9.0")))
+    }
+
     fn auto_on() -> UpdateSettings {
         UpdateSettings { auto: true, source: "https://x".into(), problem: None }
     }
@@ -269,19 +301,19 @@ mod tests {
     }
 
     fn go(s: &mut State, l: &Layout, r: &Request, now: i64, id: &str) -> Result<Begun, String> {
-        begin(s, l, &auto_on(), r, now, || id.to_string())
+        begin(s, l, &auto_on(), updater(), r, now, || id.to_string())
     }
 
     #[test]
     fn an_owners_attempt_is_superseded_only_by_the_owner() {
         let (l, mut s, _d) = fixture("0.1.0", Some("0.0.9"));
         let owner = req("0.2.0", By::Owner, Mode::Optional);
-        let Ok(Begun::Started { attempt: a, superseded: None }) = begin(&mut s, &l, &auto_on(), &owner, 10, || "1-0000000a".into()) else { panic!() };
+        let Ok(Begun::Started { attempt: a, superseded: None }) = begin(&mut s, &l, &auto_on(), updater(), &owner, 10, || "1-0000000a".into()) else { panic!() };
         assert_eq!((a.step, a.by, a.from.as_str()), (Step::Fetching, By::Owner, "0.1.0"));
         let laptop = req("0.3.0", By::Controller, Mode::Needed);
-        assert!(begin(&mut s, &l, &auto_on(), &laptop, 11, || "2-0000000b".into()).unwrap_err().contains("its owner started"));
+        assert!(begin(&mut s, &l, &auto_on(), updater(), &laptop, 11, || "2-0000000b".into()).unwrap_err().contains("its owner started"));
         let again = Request { to: v("0.3.0"), ..owner.clone() };
-        let Ok(Begun::Started { superseded: Some(old), .. }) = begin(&mut s, &l, &auto_on(), &again, 12, || "3-0000000c".into()) else { panic!() };
+        let Ok(Begun::Started { superseded: Some(old), .. }) = begin(&mut s, &l, &auto_on(), updater(), &again, 12, || "3-0000000c".into()) else { panic!() };
         assert_eq!(old.id, "1-0000000a");
         assert_eq!(s.attempt.as_ref().unwrap().id, "3-0000000c");
     }
@@ -290,12 +322,12 @@ mod tests {
     fn a_controllers_attempt_is_superseded_by_a_hello_or_the_owner_and_upgraded_by_need() {
         let (l, mut s, _d) = fixture("0.1.0", None);
         let opt = req("0.2.0", By::Controller, Mode::Optional);
-        begin(&mut s, &l, &auto_on(), &opt, 1, || "1-0000000a".into()).unwrap();
-        assert!(matches!(begin(&mut s, &l, &auto_on(), &Request { mode: Mode::Needed, ..opt.clone() }, 2, || "4-0000000d".into()), Ok(Begun::Upgraded(a)) if a.mode == Mode::Needed));
+        begin(&mut s, &l, &auto_on(), updater(), &opt, 1, || "1-0000000a".into()).unwrap();
+        assert!(matches!(begin(&mut s, &l, &auto_on(), updater(), &Request { mode: Mode::Needed, ..opt.clone() }, 2, || "4-0000000d".into()), Ok(Begun::Upgraded(a)) if a.mode == Mode::Needed));
         assert_eq!(s.attempt.as_ref().unwrap().mode, Mode::Needed);
         // Same target, nothing new: Same.
         assert!(matches!(go(&mut s, &l, &opt, 2, "4-0000000d"), Ok(Begun::Same(a)) if a.mode == Mode::Needed && a.by == By::Controller));
-        assert!(matches!(begin(&mut s, &l, &auto_on(), &Request { to: v("0.2.1"), ..opt.clone() }, 3, || "2-0000000b".into()), Ok(Begun::Started { superseded: Some(_), .. })));
+        assert!(matches!(begin(&mut s, &l, &auto_on(), updater(), &Request { to: v("0.2.1"), ..opt.clone() }, 3, || "2-0000000b".into()), Ok(Begun::Started { superseded: Some(_), .. })));
         // The owner supersedes a controller's attempt too.
         assert!(matches!(go(&mut s, &l, &req("0.2.2", By::Owner, Mode::Optional), 4, "5-0000000e"), Ok(Begun::Started { superseded: Some(_), .. })));
     }
@@ -343,7 +375,7 @@ mod tests {
         let newer = "an update to 0.2.0 that a newer release started is in progress";
         for (settings, r) in [(auto_on(), req("0.1.0", By::Owner, Mode::Optional)), (auto_on(), req("0.3.0", By::Owner, Mode::Optional)),
                               (auto_on(), req("0.2.0", By::Owner, Mode::Needed)), (off, req("0.2.0", By::Controller, Mode::Optional))] {
-            assert_eq!(begin(&mut s, &l, &settings, &r, 2, || "2-0000000b".into()).unwrap_err(), newer, "{r:?}");
+            assert_eq!(begin(&mut s, &l, &settings, updater(), &r, 2, || "2-0000000b".into()).unwrap_err(), newer, "{r:?}");
             assert_eq!(s, before);
         }
         assert!(abandon(&mut s, "1-0000000a").is_none());
@@ -360,17 +392,17 @@ mod tests {
         let off = UpdateSettings { auto: false, ..auto_on() };
         let hello = req("0.2.0", By::Controller, Mode::Needed);
         go(&mut s, &l, &Request { mode: Mode::Optional, ..hello.clone() }, 1, "1-0000000a").unwrap();
-        let Ok(Begun::Abandoned(gone)) = begin(&mut s, &l, &off, &hello, 2, || "2-0000000b".into()) else { panic!() };
+        let Ok(Begun::Abandoned(gone)) = begin(&mut s, &l, &off, updater(), &hello, 2, || "2-0000000b".into()) else { panic!() };
         assert_eq!(gone.id, "1-0000000a");
         assert!(s.attempt.is_none());
         // Nothing open: a plain refusal.
-        assert_eq!(begin(&mut s, &l, &off, &hello, 2, || "2-0000000b".into()).unwrap_err(), "automatic updates are off");
+        assert_eq!(begin(&mut s, &l, &off, updater(), &hello, 2, || "2-0000000b".into()).unwrap_err(), "automatic updates are off");
         // An owner's attempt stays, and the owner is not bound by auto.
         go(&mut s, &l, &req("0.2.0", By::Owner, Mode::Optional), 3, "3-0000000c").unwrap();
         let before = s.clone();
-        assert_eq!(begin(&mut s, &l, &off, &hello, 4, || "4-0000000d".into()).unwrap_err(), "automatic updates are off");
+        assert_eq!(begin(&mut s, &l, &off, updater(), &hello, 4, || "4-0000000d".into()).unwrap_err(), "automatic updates are off");
         assert_eq!(s, before, "an owner's attempt stays and Err changes nothing");
-        assert!(matches!(begin(&mut s, &l, &off, &req("0.2.1", By::Owner, Mode::Optional), 5, || "5-0000000e".into()), Ok(Begun::Started { .. })));
+        assert!(matches!(begin(&mut s, &l, &off, updater(), &req("0.2.1", By::Owner, Mode::Optional), 5, || "5-0000000e".into()), Ok(Begun::Started { .. })));
     }
 
     #[test]
@@ -396,7 +428,7 @@ mod tests {
         assert!(go(&mut s, &l, &back, 1, "1-0000000a").unwrap_err().contains("can't be rolled back"));
         release_json(&l, "0.2.0", true);
         let off = UpdateSettings { auto: false, ..auto_on() };
-        assert_eq!(begin(&mut s, &l, &off, &back, 1, || "1-0000000a".into()).unwrap_err(), "automatic updates are off");
+        assert_eq!(begin(&mut s, &l, &off, updater(), &back, 1, || "1-0000000a".into()).unwrap_err(), "automatic updates are off");
         assert!(s.attempt.is_none());
         let Ok(Begun::Started { attempt: a, .. }) = go(&mut s, &l, &back, 1, "1-0000000a") else { panic!() };
         assert_eq!(a.to, "0.1.0");
@@ -525,5 +557,28 @@ mod tests {
         let a = Attempt { started_at: 1_000, ..attempt("1-0000000a") };
         assert!(!out_of_time(&a, 1_000 + 6 * 3600 - 1, Duration::from_secs(6 * 3600)));
         assert!(out_of_time(&a, 1_000 + 6 * 3600, Duration::from_secs(6 * 3600)));
+    }
+
+    #[test]
+    fn a_controller_return_follows_the_previous_releases_own_policy() {
+        let back = req("0.1.0", By::Controller, Mode::Needed);
+        let previous_json = |l: &Layout, auto: bool, min_updater: &str| {
+            let info = format!(r#"{{"version":"0.1.0","proto":1,"min_updater":"{min_updater}","auto":{auto},"rollback_to_previous":true}}"#);
+            std::fs::write(l.release(&v("0.1.0")).join("release.json"), info).unwrap();
+        };
+        for (auto, min_updater, why) in [(false, "0.1.0", "0.1.0 must be installed by its owner (auto: false)"),
+                                         (true, "1.0.0", "needs an updater of 1.0.0 or newer; this worker's is 0.9.0")] {
+            let (l, mut s, _d) = fixture("0.2.0", Some("0.1.0"));
+            release_json(&l, "0.2.0", true);
+            release_json(&l, "0.1.0", true);
+            previous_json(&l, auto, min_updater);
+            let before = s.clone();
+            let e = go(&mut s, &l, &back, 1, "1-0000000a").unwrap_err();
+            assert!(e.contains(why), "{e}");
+            assert_eq!(s, before, "refused: nothing marked, nothing started");
+            // The owner may still go back by hand.
+            let owner = Request { by: By::Owner, allow_downgrade: true, ..back.clone() };
+            assert!(matches!(go(&mut s, &l, &owner, 2, "2-0000000b"), Ok(Begun::Started { .. })));
+        }
     }
 }

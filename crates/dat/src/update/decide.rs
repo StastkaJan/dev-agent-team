@@ -21,6 +21,8 @@ pub struct View<'a> {
     pub side: &'a Side,
     /// The retained previous release: its version, its side (from its asset root and release.json).
     pub previous: Option<(Release, Side)>,
+    /// The retained previous release's release.json (its own `auto` and `min_updater` bind a return to it).
+    pub previous_info: Option<ReleaseInfo>,
     /// The current release's release.json (`rollback_to_previous`).
     pub current_info: Option<ReleaseInfo>,
     pub state: &'a State,
@@ -224,7 +226,8 @@ impl Ctx<'_, '_, '_> {
             return (refuse("auto_update_off", format!("{why}; automatic updates are off"), []), Action::None);
         }
         let key = l.as_str();
-        let fits = v.previous.as_ref().is_some_and(|(p, side)| p == l
+        // Its release.json too: a return is judged by it (below).
+        let fits = v.previous_info.is_some() && v.previous.as_ref().is_some_and(|(p, side)| p == l
             && matches!(compat::fit(self.hello, side, v.worker_arch), Fit::Compatible { .. }));
         let allowed = v.current_info.as_ref().is_some_and(|i| i.rollback_to_previous);
         // `attempt::begin` refuses a controller's request for a failed or manual release, a return included.
@@ -235,6 +238,11 @@ impl Ctx<'_, '_, '_> {
         }
         if let Some(answer) = self.wait_for_open(l) {
             return answer;
+        }
+        // The return skips the download step and its policy check: previous's own release.json decides here (and in
+        // `attempt::begin`, under the lock), as a forward release's does.
+        if let Some(Err(why)) = v.previous_info.as_ref().map(|info| super::attempt::back_policy(info, Some(own))) {
+            return (refuse("manual_update", why, [("version", key.as_str().into())]), Action::None);
         }
         (updating_to(&key, Step::Building, None, false), Self::start(l, Mode::Needed))
     }
@@ -317,6 +325,7 @@ mod tests {
         updater: bool,
         side: Side,
         previous: Option<(Release, Side)>,
+        previous_info: Option<ReleaseInfo>,
         current_info: Option<ReleaseInfo>,
         state: State,
         installing: bool,
@@ -331,6 +340,7 @@ mod tests {
             updater: true,
             side: side_02(),
             previous: Some((v("0.1.0"), side_01())),
+            previous_info: Some(ReleaseInfo { version: "0.1.0".into(), proto: 3, min_updater: "0.1.0".into(), auto: true, rollback_to_previous: true }),
             current_info: Some(ReleaseInfo { version: "0.2.0".into(), proto: 3, min_updater: "0.1.0".into(), auto: true, rollback_to_previous: true }),
             state: State { current: Some("0.2.0".into()), previous: Some("0.1.0".into()), ..Default::default() },
             installing: false,
@@ -348,6 +358,7 @@ mod tests {
                 updater: self.updater,
                 side: &self.side,
                 previous: self.previous.clone(),
+                previous_info: self.previous_info.clone(),
                 current_info: self.current_info.clone(),
                 state: &self.state,
                 installing: self.installing,
@@ -747,5 +758,26 @@ mod tests {
         assert_eq!(serde_json::to_value(&u).unwrap(), json!({"state": "draining", "to": "0.3.0", "mode": "needed", "waiting_for": 2}));
         let u = UpdateInfo { state: Step::Fetching, waiting_for: None, retrying: true, ..u };
         assert_eq!(serde_json::to_value(&u).unwrap(), json!({"state": "fetching", "to": "0.3.0", "mode": "needed", "retrying": true}));
+    }
+
+    #[test]
+    fn a_return_follows_the_previous_releases_own_policy() {
+        // 0.1.0 is retained, fits the laptop, and 0.2.0 allows going back; nothing marks 0.1.0 manual.
+        let mut not_auto = fx();
+        not_auto.previous_info.as_mut().unwrap().auto = false;
+        let a = run(&not_auto, &hello(Some("0.1.0"), &side_01()));
+        assert_eq!((kind(&a.reply), extra(&a.reply)), ("manual_update", json!({"version": "0.1.0"})), "{:?}", a.reply);
+        assert_eq!(a.action, Action::None);
+        assert!(text(&a.reply).starts_with("desk-pc's owner must install 0.1.0 by hand there"), "{}", text(&a.reply));
+
+        let mut newer_updater = fx();
+        newer_updater.previous_info.as_mut().unwrap().min_updater = "0.3.0".into();
+        let a = run(&newer_updater, &hello(Some("0.1.0"), &side_01()));
+        assert_eq!((kind(&a.reply), extra(&a.reply)), ("manual_update", json!({"version": "0.1.0"})), "{:?}", a.reply);
+        assert_eq!(a.action, Action::None);
+
+        let mut no_info = fx();
+        no_info.previous_info = None;
+        assert_eq!(kind(&run(&no_info, &hello(Some("0.1.0"), &side_01())).reply), "laptop_older", "no release.json: no return");
     }
 }

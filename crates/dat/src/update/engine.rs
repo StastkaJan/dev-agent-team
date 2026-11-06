@@ -259,15 +259,6 @@ fn new_id(now: i64) -> String {
     format!("{}-{:08x}", now.max(0), u32::from_le_bytes(b))
 }
 
-/// `min_updater` against the updater's release (the text `Manifest::installable_by` gives).
-fn installable(min_updater: &str, updater: Option<&Release>) -> Result<(), String> {
-    let Some(updater) = updater else { return Err("this dat is a development build, which installs no release".into()) };
-    match Release::parse(min_updater) {
-        Ok(min) if min <= *updater => Ok(()),
-        _ => Err(format!("needs an updater of {min_updater} or newer; this worker's is {updater}")),
-    }
-}
-
 fn hours(d: Duration) -> u64 {
     d.as_secs() / 3600
 }
@@ -377,7 +368,7 @@ impl Updater {
             return Err(format!("the worker profile's update settings are wrong ({p}): fix config/local/worker/profile.yaml first"));
         }
         let now = (self.now)();
-        let begun = attempt::begin(&mut s, &self.layout, &settings, req, now, || new_id(now))?;
+        let begun = attempt::begin(&mut s, &self.layout, &settings, self.own_release().as_ref(), req, now, || new_id(now))?;
         let ended = match &begun {
             Begun::Started { superseded, .. } => superseded.clone(),
             Begun::Cancelled(a) | Begun::Abandoned(a) => Some(a.clone()),
@@ -1282,7 +1273,7 @@ impl Updater {
         if a.by == By::Controller && !info.auto {
             return Some(End::Manual(format!("{to} must be installed by its owner (auto: false)")));
         }
-        installable(&info.min_updater, self.own_release().as_ref())
+        attempt::installable(&info.min_updater, self.own_release().as_ref())
             .err()
             .map(|why| End::Manual(format!("install {to} by hand: `dat worker setup --local` from its tarball ({why})")))
     }

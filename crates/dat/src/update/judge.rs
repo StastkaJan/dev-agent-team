@@ -8,11 +8,12 @@ use std::time::{Duration, Instant};
 
 use serde_json::Map;
 
-use super::attempt::Request;
+use super::attempt::{self, Request};
 use super::compat::{self, Side};
 use super::decide::{self, Action, Answer, Reply, View};
 use super::engine::{Outcome, Updater};
 use super::layout::{Install, Layout};
+use super::manifest::ReleaseInfo;
 use super::settings;
 use super::state::{self, By, State, Step};
 use super::sys::Docker;
@@ -53,8 +54,8 @@ impl Said {
 /// asked under state.lock right before anything its hello causes is written.
 pub type Fence = Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// `state.previous` and its side, when it is installed whole.
-type PreviousSide = (Option<String>, Option<(Release, Side)>);
+/// `state.previous`, and its side and release.json when it is installed whole.
+type PreviousSide = (Option<String>, Option<(Release, Side, ReleaseInfo)>);
 
 /// What the label cache is valid for: `current` and the open attempt's id and step.
 type Epoch = (Option<String>, Option<(String, Step)>);
@@ -176,12 +177,14 @@ impl Judge {
         };
         let current_info = s.current.as_deref().and_then(|c| Release::parse(c).ok()).and_then(|c| self.layout.release_info(&c));
         let epoch: Epoch = (s.current.clone(), s.attempt.as_ref().map(|a| (a.id.clone(), a.step)));
+        let previous = self.previous_side(s.previous.as_deref());
         let view = View {
             worker_arch: std::env::consts::ARCH,
             own: self.own(),
             updater: self.updater.is_some(),
             side: &self.side,
-            previous: self.previous_side(s.previous.as_deref()),
+            previous: previous.as_ref().map(|(v, side, _)| (v.clone(), side.clone())),
+            previous_info: previous.map(|(_, _, info)| info),
             current_info,
             state: &s,
             installing: state::installing(&self.layout),
@@ -193,9 +196,9 @@ impl Judge {
         Some((answer, s))
     }
 
-    /// The retained previous release's side (its release.json's proto, its asset root's contexts), recomputed when
-    /// `state.previous` changes. `None` when it isn't installed whole.
-    fn previous_side(&self, previous: Option<&str>) -> Option<(Release, Side)> {
+    /// The retained previous release's side (its release.json's proto, its asset root's contexts) and release.json,
+    /// recomputed when `state.previous` changes. `None` when it isn't installed whole.
+    fn previous_side(&self, previous: Option<&str>) -> Option<(Release, Side, ReleaseInfo)> {
         let mut cached = self.previous.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, side)) = cached.as_ref().filter(|(at, _)| at.as_deref() == previous) {
             return side.clone();
@@ -203,7 +206,7 @@ impl Judge {
         let side = previous.and_then(|p| Release::parse(p).ok()).and_then(|v| {
             let info = self.layout.release_info(&v)?;
             let install = Install::Layout { layout: self.layout.clone(), version: v.clone() };
-            install.asset_root().is_dir().then(|| (v, Side::of(&install, info.proto)))
+            install.asset_root().is_dir().then(|| (v, Side::of(&install, info.proto), info))
         });
         *cached = Some((previous.map(String::from), side.clone()));
         side
@@ -344,13 +347,22 @@ impl Judge {
     }
 
     /// Decision 10: `begin` refused the action under the lock (a race with the owner or another hello): `updating`
-    /// for the attempt now open, else `update_failed` with the refusal.
+    /// for the attempt now open, `manual_update` for a release left to its owner (a manual mark, or a return whose
+    /// release.json forbids it), else `update_failed` with the refusal.
     fn refused(&self, to: &str, why: &str, up: &Updater) -> Reply {
-        if let Some(a) = state::read(&self.layout).ok().and_then(|s| s.attempt) {
-            return decide::updating(&a, up.waiting_for());
+        let s = state::read(&self.layout).ok();
+        if let Some(a) = s.as_ref().and_then(|s| s.attempt.as_ref()) {
+            return decide::updating(a, up.waiting_for());
         }
         let mut extra = Map::new();
         extra.insert("version".into(), to.into());
+        let own = self.own();
+        let back_forbidden = || Release::parse(to).ok().filter(|r| own.as_ref().is_some_and(|o| r < o))
+            .and_then(|r| self.layout.release_info(&r))
+            .is_some_and(|info| attempt::back_policy(&info, own.as_ref()).is_err());
+        if s.as_ref().is_some_and(|s| s.manual.contains_key(to)) || back_forbidden() {
+            return Reply::Refuse { kind: "manual_update".into(), detail: format!("{to} needs a manual install: {why}"), extra };
+        }
         extra.insert("why".into(), why.into());
         Reply::Refuse { kind: "update_failed".into(), detail: format!("the update to {to} was refused: {why}"), extra }
     }
