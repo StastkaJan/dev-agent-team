@@ -786,6 +786,43 @@ async fn a_refused_day_is_dropped_after_one_post_and_today_still_posts() {
 }
 
 #[test]
+fn a_saved_state_over_the_usage_caps_is_not_restored_as_is() {
+    use dat_org::wire::{UsageCounter, UsageReport};
+    use dat_relay::usage::{MAX_DAY_TOTAL, MAX_UNSENT_DAYS};
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("admission.json");
+    let day = dat_org::day::utc_day(T0);
+    let relay_id = "R".repeat(22);
+    let report = |day: String, n: usize| UsageReport {
+        relay_id: relay_id.clone(),
+        day,
+        counters: (0..n)
+            .map(|i| UsageCounter {
+                token_id: format!("t{i}"),
+                room_prefix: "AAAAAA".into(),
+                bytes_in: 1,
+                bytes_out: 0,
+                splices: 0,
+            })
+            .collect(),
+    };
+    let back = |i: i64| dat_org::day::utc_day(T0 - i * 86_400);
+    let f = dat_relay::hosted::StateFile {
+        relay_id: relay_id.clone(),
+        usage: Some(report(day.clone(), MAX_DAY_TOTAL + 1)),
+        unsent: (1..=40).map(|i| report(back(i), 1)).collect(),
+        ..Default::default()
+    };
+    std::fs::write(&p, serde_json::to_vec(&f).unwrap()).unwrap();
+    let t = tokens(&TestClock::new(T0));
+    dat_relay::hosted::load_state(&t, &p).unwrap();
+    assert_eq!(t.relay_id(), relay_id);
+    let rs = t.usage().reports(&day);
+    assert_eq!(rs.len(), MAX_UNSENT_DAYS, "the oversized day is gone, 32 unsent kept");
+    assert!(rs.iter().all(|r| r.day != day && r.counters.len() == 1));
+}
+
+#[test]
 fn a_saved_state_keeps_the_usage_counters() {
     // Any save (after a fetch too) keeps the day's counters and the unsent days (Task 2 carry-over).
     let d = tempfile::tempdir().unwrap();

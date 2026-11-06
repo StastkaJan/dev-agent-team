@@ -20,6 +20,9 @@ use std::time::Duration;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// A snapshot body larger than this is a failed fetch.
 const MAX_SNAPSHOT: usize = 64 << 20;
+/// An `admission.json` larger than this is set aside unread: a snapshot plus the usage the
+/// caps allow (33 days of at most `MAX_DAY_TOTAL` counters) is well below it.
+const MAX_STATE_FILE: u64 = 256 << 20;
 /// A usage post's answer is read up to this.
 const MAX_ANSWER: usize = 4 << 10;
 /// Counters per usage post (decision 13; the service takes up to 10 000 and 2 MiB).
@@ -117,12 +120,18 @@ impl fmt::Debug for StateFile {
 
 /// Reads the file into `tokens` (a missing file is fine; a broken one is set aside).
 pub fn load_state(tokens: &Tokens, path: &Path) -> Result<()> {
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
+    let size = match std::fs::metadata(path) {
+        Ok(m) => m.len(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
-    let f: StateFile = match serde_json::from_slice(&bytes) {
+    let parsed = if size > MAX_STATE_FILE {
+        Err(format!("{size} bytes, over {MAX_STATE_FILE}"))
+    } else {
+        let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+        serde_json::from_slice::<StateFile>(&bytes).map_err(|e| e.to_string())
+    };
+    let f: StateFile = match parsed {
         Ok(f) => f,
         Err(e) => {
             let aside = broken_name(path, tokens.now());

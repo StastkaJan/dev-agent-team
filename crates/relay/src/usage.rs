@@ -10,14 +10,23 @@ use std::sync::{Arc, Mutex};
 
 /// The service refuses a counter above 2^53 (exact in every JSON reader): one is never sent.
 const MAX_COUNTER: u64 = 1 << 53;
-/// Distinct (token, prefix) counters a day holds; past it, a token's new prefixes are counted
-/// under `OVERFLOW_PREFIX` (one more counter per token at most).
+/// Room counters, distinct (token, prefix), a day holds; past it, a token's new prefixes are
+/// counted under `OVERFLOW_PREFIX` (one more counter per token at most).
 pub const MAX_DAY_COUNTERS: usize = 10_000;
 /// Where a day over `MAX_DAY_COUNTERS` counts a token's other rooms: 6 base64url characters
 /// (the service takes it as any other prefix).
 pub const OVERFLOW_PREFIX: &str = "------";
 /// Finished days kept until the service stores them; past it, the oldest is dropped.
 pub const MAX_UNSENT_DAYS: usize = 32;
+/// Counters a day holds in all, overflow counters included: past it, a token with no counter
+/// that day isn't counted (logged once a day). It takes more tokens than rooms on one relay
+/// in one day. A restored day over it is dropped whole: never folded, which could count bytes
+/// the service already stored twice.
+pub const MAX_DAY_TOTAL: usize = 2 * MAX_DAY_COUNTERS;
+/// Acknowledged days kept so a clock stepping back into one continues its cumulative counters
+/// (the service keeps the maximum per key: starting again from 0 would hide the new bytes).
+/// In memory only: a restart while the clock is back starts such a day from 0.
+const MAX_ACKED_DAYS: usize = 2;
 
 /// (token id, room prefix) → [bytes_in, bytes_out, splices]; ordered, so batches are stable.
 type Counters = BTreeMap<(String, String), [u64; 3]>;
@@ -33,6 +42,10 @@ pub struct Days {
     today_stored: bool,
     /// Today went over `MAX_DAY_COUNTERS` (logged once a day).
     today_full: bool,
+    /// Today went over `MAX_DAY_TOTAL` (logged once a day).
+    today_dropping: bool,
+    /// The latest acknowledged days' final counters (`MAX_ACKED_DAYS`).
+    acked: Vec<(String, Counters)>,
     /// Bumped by every change: unchanged usage isn't written again.
     rev: u64,
 }
@@ -91,6 +104,7 @@ impl Days {
         self.rev += 1;
         self.today_stored = false;
         self.today_full = false;
+        self.today_dropping = false;
         if let Some((d, c)) = self.today.take() {
             if !c.is_empty() {
                 self.unsent.push(report(&self.relay_id, &d, &c));
@@ -101,8 +115,22 @@ impl Days {
             .unsent
             .iter()
             .position(|r| r.day == day && r.relay_id == self.relay_id);
-        let counters = again.map_or_else(Counters::new, |i| counters_of(self.unsent.remove(i)));
+        let counters = match again {
+            Some(i) => counters_of(self.unsent.remove(i)),
+            None => match self.acked.iter().position(|(d, _)| d == day) {
+                Some(i) => self.acked.remove(i).1,
+                None => Counters::new(),
+            },
+        };
         self.today = Some((day.to_string(), counters));
+    }
+
+    /// A day the service stored in full: kept among the latest `MAX_ACKED_DAYS`.
+    fn acknowledged(&mut self, r: &UsageReport) {
+        self.acked.retain(|(d, _)| *d != r.day);
+        self.acked.push((r.day.clone(), counters_of(r.clone())));
+        self.acked.sort_by(|a, b| b.0.cmp(&a.0));
+        self.acked.truncate(MAX_ACKED_DAYS);
     }
 
     /// At most `MAX_UNSENT_DAYS` unsent days: the oldest go, each with a log line.
@@ -131,6 +159,8 @@ impl Usage {
             unsent: Vec::new(),
             today_stored: false,
             today_full: false,
+            today_dropping: false,
+            acked: Vec::new(),
             rev: 0,
         })))
     }
@@ -145,7 +175,7 @@ impl Usage {
 
     /// Adds to (token, prefix)'s counters for `day`; a new day moves the old day's counters to
     /// `unsent` first. A day already holding `MAX_DAY_COUNTERS` counts a new prefix under
-    /// (token, `OVERFLOW_PREFIX`).
+    /// (token, `OVERFLOW_PREFIX`); one holding `MAX_DAY_TOTAL` takes no new counter.
     pub fn add(
         &self,
         day: &str,
@@ -160,7 +190,10 @@ impl Usage {
         d.rev += 1;
         d.today_stored = false;
         let Days {
-            today, today_full, ..
+            today,
+            today_full,
+            today_dropping,
+            ..
         } = &mut *d;
         let Some((day, counters)) = today.as_mut() else {
             return;
@@ -174,6 +207,15 @@ impl Usage {
                 );
             }
             key.1 = OVERFLOW_PREFIX.to_string();
+            if counters.len() >= MAX_DAY_TOTAL && !counters.contains_key(&key) {
+                if !*today_dropping {
+                    *today_dropping = true;
+                    eprintln!(
+                        "admission: usage of {day} holds {MAX_DAY_TOTAL} counters; tokens without one are not counted today"
+                    );
+                }
+                return;
+            }
         }
         let e = counters.entry(key).or_default();
         for (v, n) in e.iter_mut().zip([bytes_in, bytes_out, splices]) {
@@ -221,6 +263,7 @@ impl Usage {
         d.unsent.retain(|u| u != r);
         if d.unsent.len() != before {
             d.rev += 1;
+            d.acknowledged(r);
         }
         let is_today = d
             .today
@@ -239,15 +282,31 @@ impl Usage {
     }
 
     /// Back from admission.json; today's report becomes the current day (rolled over by the
-    /// next `add` or `reports` when the day has changed since).
+    /// next `add` or `reports` when the day has changed since). The file is untrusted: a day
+    /// over `MAX_DAY_TOTAL` counters is dropped whole, with a log line, and at most
+    /// `MAX_UNSENT_DAYS` unsent days are kept.
     pub fn restore(&self, relay_id: String, today: Option<UsageReport>, unsent: Vec<UsageReport>) {
+        let fits = |r: &UsageReport| {
+            let ok = r.counters.len() <= MAX_DAY_TOTAL;
+            if !ok {
+                eprintln!(
+                    "admission: saved usage of {} dropped: {} counters, over {MAX_DAY_TOTAL}",
+                    r.day.escape_debug().take(16).collect::<String>(),
+                    r.counters.len()
+                );
+            }
+            ok
+        };
         let mut d = self.lock();
         d.relay_id = relay_id;
-        d.unsent = unsent;
+        d.unsent = unsent.into_iter().filter(|r| fits(r)).collect();
         d.cap_unsent();
-        d.today = today.map(|r| (r.day.clone(), counters_of(r)));
+        d.today = today
+            .filter(|r| fits(r))
+            .map(|r| (r.day.clone(), counters_of(r)));
         d.today_stored = false;
         d.today_full = false;
+        d.today_dropping = false;
         d.rev += 1;
     }
 }
@@ -499,6 +558,66 @@ mod tests {
         // An older report of today doesn't count as today's stored.
         u.sent(&rs[0]);
         assert_eq!(u.to_post(D2).len(), 1);
+    }
+
+    #[test]
+    fn a_day_holds_at_most_max_day_total_counters_overflow_included() {
+        let u = Usage::new("relay1".into());
+        for i in 0..MAX_DAY_TOTAL {
+            u.add(D1, &format!("t{i}"), "AAAAAA", 1, 0, 0);
+        }
+        // The first MAX_DAY_COUNTERS tokens hold a room counter, the others an overflow one.
+        u.add(D1, "t-new", "AAAAAA", 1, 0, 0);
+        u.add(D1, "t0", "BBBBBB", 1, 0, 0);
+        u.add(D1, "t0", "AAAAAA", 1, 0, 0);
+        let r = u.reports(D1).remove(0);
+        assert_eq!(r.counters.len(), MAX_DAY_TOTAL);
+        assert!(!r.counters.iter().any(|c| c.token_id == "t-new"), "dropped");
+        let t0 = |p: &str| {
+            r.counters
+                .iter()
+                .find(|c| c.token_id == "t0" && c.room_prefix == p)
+                .map(|c| c.bytes_in)
+        };
+        assert_eq!((t0("AAAAAA"), t0("BBBBBB")), (Some(2), None), "known keys still grow");
+    }
+
+    #[test]
+    fn a_restored_day_over_max_day_total_is_dropped_whole() {
+        let big = UsageReport {
+            relay_id: "relay1".into(),
+            day: D1.into(),
+            counters: (0..=MAX_DAY_TOTAL)
+                .map(|i| counter(&format!("t{i}"), "AAAAAA", 1, 0, 0))
+                .collect(),
+        };
+        let ok = UsageReport {
+            relay_id: "relay1".into(),
+            day: "2030-03-16".into(),
+            counters: vec![counter("t1", "AAAAAA", 1, 0, 0)],
+        };
+        let mut big_today = big.clone();
+        big_today.day = D2.into();
+        let u = Usage::new("x".into());
+        u.restore("relay1".into(), Some(big_today), vec![big, ok.clone()]);
+        assert_eq!(u.reports(D2), vec![ok], "today and the big day are gone");
+    }
+
+    #[test]
+    fn a_clock_stepping_back_into_an_acknowledged_day_continues_its_counters() {
+        let u = Usage::new("relay1".into());
+        u.add(D1, "t1", "AAAAAA", 100, 0, 1);
+        u.add(D2, "t1", "AAAAAA", 1, 0, 0);
+        let d1 = u.to_post(D2).pop().unwrap();
+        assert_eq!(d1.day, D1);
+        u.sent(&d1);
+        assert_eq!(u.to_post(D2).len(), 1, "D1 acknowledged");
+        // Back into D1: its cumulative counters go on from 100, never below what was stored.
+        u.add(D1, "t1", "AAAAAA", 10, 0, 0);
+        assert_eq!(
+            u.reports(D1).pop().unwrap().counters,
+            vec![counter("t1", "AAAAAA", 110, 0, 1)]
+        );
     }
 
     #[test]
