@@ -49,8 +49,10 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::WebSocketStream;
 
 mod admission;
+pub mod hosted;
 pub use admission::{parse_rooms, Admission, AllowList, Pass, Refused, Tokens};
 pub use dat_org::clock::{system_clock, Clock};
+pub use hosted::{run_tokens, TokensConfig};
 
 /// One Noise message (copy of dat-remote's `wire::MAX_NOISE`, kept here so the relay stays tiny).
 pub const MAX_NOISE: usize = 65535;

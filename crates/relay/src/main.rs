@@ -1,7 +1,8 @@
 //! `dat-relay serve`: the ciphertext-only forwarder for remote phones.
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use dat_relay::{parse_rooms, Admission, AllowList, Limits};
+use dat_relay::hosted::{load_state, TokensConfig};
+use dat_relay::{parse_rooms, run_tokens, Admission, AllowList, Limits, Tokens};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -9,6 +10,7 @@ use tokio::net::TcpListener;
 #[derive(Parser)]
 #[command(
     name = "dat-relay",
+    version,
     about = "Forwards Noise ciphertext between a host and its phones"
 )]
 struct Cli {
@@ -47,6 +49,21 @@ enum Cmd {
         /// Rooms that may register, one per line (`#` comments); re-read on SIGHUP.
         #[arg(long, value_name = "PATH")]
         allow_rooms_file: Option<PathBuf>,
+        /// Hosted mode: owners need an org token from this snapshot
+        /// (`https://<org>/v1/relay/admission`, or http on loopback).
+        #[arg(
+            long,
+            value_name = "URL",
+            requires_all = ["admission_key_file", "state_dir"],
+            conflicts_with_all = ["allow_room", "allow_rooms_file"]
+        )]
+        admission_url: Option<String>,
+        /// The relay service key (`dat-org admin relay-key`).
+        #[arg(long, value_name = "PATH", requires = "admission_url")]
+        admission_key_file: Option<PathBuf>,
+        /// Where admission.json lives (created 0700).
+        #[arg(long, value_name = "DIR", requires = "admission_url")]
+        state_dir: Option<PathBuf>,
     },
 }
 
@@ -58,6 +75,22 @@ fn rooms(flag: &[String], file: Option<&Path>) -> Result<Vec<String>> {
         all.extend(parse_rooms(&text).with_context(|| f.display().to_string())?);
     }
     Ok(all)
+}
+
+/// Hosted mode's settings; the key file's content is trimmed and never printed.
+fn hosted_config(url: String, key_file: &Path, state_dir: &Path) -> Result<TokensConfig> {
+    let key = std::fs::read_to_string(key_file)
+        .with_context(|| format!("read {}", key_file.display()))?
+        .trim()
+        .to_string();
+    let cfg = TokensConfig {
+        admission_url: url,
+        key,
+        state_file: state_dir.join("admission.json"),
+        every: Duration::from_secs(60),
+    };
+    cfg.check()?;
+    Ok(cfg)
 }
 
 #[tokio::main]
@@ -72,8 +105,22 @@ async fn main() -> Result<()> {
         trust_forwarded,
         allow_room,
         allow_rooms_file,
+        admission_url,
+        admission_key_file,
+        state_dir,
     } = Cli::parse().cmd;
-    let admission = if allow_room.is_empty() && allow_rooms_file.is_none() {
+    let mut hosted = None;
+    let admission = if let (Some(url), Some(key_file), Some(dir)) =
+        (admission_url, admission_key_file, state_dir)
+    {
+        let cfg = hosted_config(url, &key_file, &dir)?;
+        let tokens = Tokens::new(dat_relay::system_clock());
+        // Once, before serving (decision 12).
+        load_state(&tokens, &cfg.state_file)?;
+        eprintln!("hosted relay: admission from {}", cfg.admission_url);
+        hosted = Some((tokens.clone(), cfg));
+        Admission::Tokens(tokens)
+    } else if allow_room.is_empty() && allow_rooms_file.is_none() {
         Admission::Open
     } else {
         let list = AllowList::new(rooms(&allow_room, allow_rooms_file.as_deref())?);
@@ -113,5 +160,109 @@ async fn main() -> Result<()> {
         trust_forwarded,
         admission,
     };
-    dat_relay::run(listeners, limits).await
+    match hosted {
+        // Either ending ends the process.
+        Some((tokens, cfg)) => tokio::select! {
+            r = dat_relay::run(listeners, limits) => r,
+            () = run_tokens(tokens, cfg) => anyhow::bail!("admission: the fetch loop ended"),
+        },
+        None => dat_relay::run(listeners, limits).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::error::ErrorKind;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("dat-relay").chain(args.iter().copied()))
+    }
+
+    const URL: &str = "https://org.example/v1/relay/admission";
+
+    #[test]
+    fn hosted_flags_exclude_the_allow_list() {
+        let hosted = [
+            "serve",
+            "--listen",
+            "x",
+            "--admission-url",
+            URL,
+            "--admission-key-file",
+            "/k",
+            "--state-dir",
+            "/s",
+        ];
+        assert!(parse(&hosted).is_ok());
+        for extra in [
+            ["--allow-room", "AAAAAAAAAAAAAAAAAAAAAA"],
+            ["--allow-rooms-file", "/rooms"],
+        ] {
+            let mut args = hosted.to_vec();
+            args.extend(extra);
+            assert_eq!(
+                parse(&args).err().map(|e| e.kind()),
+                Some(ErrorKind::ArgumentConflict),
+                "{extra:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hosted_mode_needs_the_key_file_and_the_state_dir() {
+        for args in [
+            &[
+                "serve",
+                "--listen",
+                "x",
+                "--admission-url",
+                URL,
+                "--state-dir",
+                "/s",
+            ][..],
+            &[
+                "serve",
+                "--listen",
+                "x",
+                "--admission-url",
+                URL,
+                "--admission-key-file",
+                "/k",
+            ][..],
+            &["serve", "--listen", "x", "--admission-key-file", "/k"][..],
+        ] {
+            assert_eq!(
+                parse(args).err().map(|e| e.kind()),
+                Some(ErrorKind::MissingRequiredArgument),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_key_file_is_trimmed_and_the_url_checked() {
+        let d = tempfile::tempdir().unwrap();
+        let k = d.path().join("key");
+        std::fs::write(&k, "  the-key\n").unwrap();
+        let c = hosted_config(URL.into(), &k, d.path()).unwrap();
+        assert_eq!(c.key, "the-key");
+        assert_eq!(c.state_file, d.path().join("admission.json"));
+        assert!(
+            hosted_config("http://org.example/v1/relay/admission".into(), &k, d.path()).is_err()
+        );
+        std::fs::write(&k, "\n").unwrap();
+        assert!(
+            hosted_config(URL.into(), &k, d.path()).is_err(),
+            "empty key"
+        );
+    }
+
+    #[test]
+    fn it_answers_version() {
+        assert_eq!(
+            parse(&["--version"]).err().map(|e| e.kind()),
+            Some(ErrorKind::DisplayVersion)
+        );
+    }
 }

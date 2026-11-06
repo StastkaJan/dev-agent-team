@@ -92,14 +92,25 @@ pub fn parse_rooms(text: &str) -> Result<Vec<String>> {
     Ok(rooms)
 }
 
-/// An admitted owner token (never its secret).
-#[derive(Clone, Debug, PartialEq)]
+/// An admitted owner token (never its secret). `Debug` omits the hash.
+#[derive(Clone, PartialEq)]
 pub struct Pass {
     pub hash: String,
     pub id: String,
     pub org: String,
     pub quotas: RelayQuotas,
     pub expires_at: Option<i64>,
+}
+
+impl fmt::Debug for Pass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pass")
+            .field("id", &self.id)
+            .field("org", &self.org)
+            .field("quotas", &self.quotas)
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,6 +148,18 @@ struct Inner {
     gen: watch::Sender<u64>,
     /// The clock at the previous `sweep`.
     swept: Mutex<i64>,
+    /// This relay's id for usage reports (decision 12): random until `load_state` restores one.
+    relay_id: Mutex<String>,
+    /// Held while `admission.json` is written (decision 12).
+    save: Mutex<()>,
+}
+
+/// 16 random bytes, base64url (decision 12).
+fn new_relay_id() -> String {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).expect("os randomness");
+    B64.encode(b)
 }
 
 /// The hosted relay's view of the org service. Cheap to clone; `Debug` prints counts only.
@@ -193,6 +216,8 @@ impl Tokens {
             snap: RwLock::new(Loaded::default()),
             gen: watch::channel(0).0,
             swept: Mutex::new(now),
+            relay_id: Mutex::new(new_relay_id()),
+            save: Mutex::new(()),
         }))
     }
 
@@ -317,6 +342,29 @@ impl Tokens {
 
     pub fn now(&self) -> i64 {
         (self.0.clock)()
+    }
+
+    /// This relay's id in usage reports and `admission.json`.
+    pub fn relay_id(&self) -> String {
+        self.0
+            .relay_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Restores a persisted id; anything but 16 bytes of base64url is ignored (false).
+    pub(crate) fn restore_relay_id(&self, id: &str) -> bool {
+        if !valid_id(id) {
+            return false;
+        }
+        *self.0.relay_id.lock().unwrap_or_else(|e| e.into_inner()) = id.to_string();
+        true
+    }
+
+    /// Serialises the writers of `admission.json`.
+    pub(crate) fn save_lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.0.save.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -444,6 +492,27 @@ mod tests {
         assert!(d.contains("tokens: 1"), "{d}");
         let d = format!("{:?}", Admission::Tokens(t));
         assert!(!d.contains(&hash(&tok(1))), "{d}");
+    }
+
+    #[test]
+    fn pass_debug_omits_the_hash() {
+        let t = Tokens::new(TestClock::new(T0).clock());
+        t.install(snap(vec![entry(1, None)]), T0);
+        let d = format!("{:?}", t.admit(Some(&auth(1))).unwrap());
+        assert!(!d.contains(&hash(&tok(1))) && !d.contains("hash"), "{d}");
+        assert!(d.contains("t000000000001"), "{d}");
+    }
+
+    #[test]
+    fn a_relay_id_is_fresh_and_only_a_valid_one_is_restored() {
+        let a = Tokens::new(TestClock::new(T0).clock());
+        let b = Tokens::new(TestClock::new(T0).clock());
+        assert!(valid_id(&a.relay_id()) && a.relay_id() != b.relay_id());
+        let before = a.relay_id();
+        assert!(!a.restore_relay_id("short"));
+        assert_eq!(a.relay_id(), before);
+        assert!(a.restore_relay_id(&b.relay_id()));
+        assert_eq!(a.relay_id(), b.relay_id());
     }
 
     #[test]
