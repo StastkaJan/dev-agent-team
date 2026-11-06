@@ -1,0 +1,17 @@
+# Ages out the Caddy access logs of Caddyfile.example (kept 14 days, spec 7.2) whatever the traffic: Caddy rolls
+# and cleans its logs only when it writes one, so an idle site's log would outlive 14 days. Rolled dat logs older
+# than 14 days are deleted; an active log not written for 14 days is emptied (Caddy keeps it open, so it is never
+# unlinked). Started daily by dat-caddy-logs.timer.
+[Unit]
+Description=Delete dat's Caddy access logs older than 14 days
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/find /var/log/caddy -maxdepth 1 -type f -name 'dat-*-*' -mmin +20160 -delete
+ExecStart=/usr/bin/find /var/log/caddy -maxdepth 1 -type f -name 'dat-*.log' ! -name 'dat-*-*' -mmin +20160 -exec truncate -s 0 {} +
+ProtectSystem=strict
+ReadWritePaths=/var/log/caddy
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes

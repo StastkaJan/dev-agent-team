@@ -204,7 +204,8 @@ user. [org](org.md) has the details; the short version:
   `--trusted-proxy`. The global `read_body 10s` makes slow bodies never reach dat-org; check on
   the first deploy that it doesn't cut relay WebSockets that are idle for more than 10 s. The
   log filter deletes `X-Dat-Relay-Secret` and `Authorization`, so no credential is logged. Logs
-  roll daily and are kept 14 days (`roll_interval 24h`, `roll_keep 30`, `roll_keep_for 336h`);
+  roll daily and are kept 14 days (`roll_interval 24h`, `roll_keep 30`, `roll_keep_for 336h`, and
+  the deploy's daily `dat-caddy-logs.timer` for a site that stops writing);
   the journald namespace `dat` keeps 14 days too (`MaxRetentionSec=14day`, `MaxFileSec=1day`).
 - A worker owner needs only a machine token from an org admin (`dat org token create --handle
   desk-pc --machine --out desk.token`) and `dat worker connector relay init wss://relay.example

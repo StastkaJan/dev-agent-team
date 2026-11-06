@@ -202,6 +202,7 @@ render <"$TEMPLATES/dat-org.service.in" >"$STAGE/dat-org.service"
 render <"$TEMPLATES/dat-relay.service.in" >"$STAGE/dat-relay.service"
 render <"$TEMPLATES/Caddyfile.example.in" >"$STAGE/Caddyfile.example"
 cp "$TEMPLATES/journald@dat.conf" "$STAGE/journald@dat.conf"
+cp "$TEMPLATES/dat-caddy-logs.service" "$TEMPLATES/dat-caddy-logs.timer" "$STAGE/"
 if [ "$DRY" = 1 ]; then
   # Never a copy of a real key in a dry run, even when the key file exists.
   printf 'dry-run\n' >"$STAGE/relay.key"
@@ -229,6 +230,7 @@ install -d -m 0755 '@PREFIX@/bin' '@ETC@'
 install -m 0755 "$S/bin/dat-org" "$S/bin/dat-relay" '@PREFIX@/bin/'
 install -m 0600 -o root -g root "$S/relay.key" '@ETC@/relay.key'
 install -m 0644 "$S/dat-org.service" "$S/dat-relay.service" /etc/systemd/system/
+install -m 0644 "$S/dat-caddy-logs.service" "$S/dat-caddy-logs.timer" /etc/systemd/system/
 J=0
 cmp -s "$S/journald@dat.conf" /etc/systemd/journald@dat.conf || J=1
 install -m 0644 "$S/journald@dat.conf" /etc/systemd/journald@dat.conf
@@ -236,6 +238,7 @@ install -m 0644 "$S/Caddyfile.example" '@ETC@/'
 systemctl daemon-reload
 [ "$J" = 0 ] || systemctl try-restart systemd-journald@dat.service
 systemctl enable dat-org.service dat-relay.service
+systemctl enable --now dat-caddy-logs.timer
 systemctl restart dat-org.service
 systemctl restart dat-relay.service
 systemctl is-active dat-org.service dat-relay.service
@@ -272,6 +275,8 @@ cat <<EOF
   script never touches Caddy.
 - Create an org (prints its first admin token once; replace example-org):
     ssh -t -- $HOST sudo -u dat-org $PREFIX/bin/dat-org admin --db /var/lib/dat-org/org.db create-org example-org
+- The Caddy access logs in /var/log/caddy are aged out daily by dat-caddy-logs.timer (installed and started),
+  even when a site is idle; keep Caddyfile.example's log paths.
 - Logs (kept 14 days):
     ssh -- $HOST journalctl --namespace=dat -u dat-relay
     ssh -- $HOST journalctl --namespace=dat -u dat-org

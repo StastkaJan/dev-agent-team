@@ -47,6 +47,7 @@ What lands on the host:
 | `/etc/systemd/system/dat-org.service`, `dat-relay.service` | root | the units: each under its own unprivileged system user, loopback only, hardened (`NoNewPrivileges`, `ProtectSystem=strict`, empty capability set, ...). `dat-org` runs with `--trusted-proxy 127.0.0.1` |
 | `/etc/systemd/journald@dat.conf` | root | the journald namespace `dat`: `MaxRetentionSec=14day` and `MaxFileSec=1day`, so retention (which prunes whole files) keeps 14 days |
 | `<etc>/Caddyfile.example` | root | for you to merge into the host's Caddy config |
+| `/etc/systemd/system/dat-caddy-logs.service`, `dat-caddy-logs.timer` | root | enabled and started by the deploy: daily, it deletes rolled dat access logs in `/var/log/caddy` older than 14 days and empties an active one not written for 14 days. Caddy rolls and cleans only when it writes, so without it an idle site's log would outlive 14 days |
 
 Logs: `journalctl --namespace=dat -u dat-relay` and `-u dat-org`.
 
@@ -67,6 +68,8 @@ Logs: `journalctl --namespace=dat -u dat-relay` and `-u dat-org`.
   `roll_keep_for 336h`). Their log filter deletes `X-Dat-Relay-Secret` and `Authorization` from
   each logged request, because a room secret and a token are credentials that must never reach
   a log file. If your Caddy rejects `roll_interval`, the file shows a `logrotate` alternative.
+  Caddy rolls and cleans a log only when it writes to it, so the deploy's `dat-caddy-logs.timer`
+  ages the logs out daily whatever the traffic; keep the file's log paths (`/var/log/caddy/dat-*.log`).
 
 ### Operator commands
 

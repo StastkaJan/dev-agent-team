@@ -95,7 +95,6 @@ fn staged_dir(text: &str) -> PathBuf {
     )
 }
 
-/// The dry run of `a_dry_run_renders_everything_and_calls_nothing`; returns the staged dir.
 /// The `{ ... }` block opened by `open` (which ends in `{`), braces balanced; panics when absent.
 fn braced<'a>(text: &'a str, open: &str) -> &'a str {
     let start = text.find(open).unwrap_or_else(|| panic!("no {open:?}")) + open.len();
@@ -115,6 +114,7 @@ fn braced<'a>(text: &'a str, open: &str) -> &'a str {
     panic!("{open:?} is never closed")
 }
 
+/// The dry run of `a_dry_run_renders_everything_and_calls_nothing`; returns the staged dir.
 fn stage_dry_run(dir: &Path) -> PathBuf {
     let key = dir.join("relay.key");
     let out = deploy(
@@ -244,6 +244,18 @@ fn a_dry_run_renders_everything_and_calls_nothing() {
         journald.contains("MaxRetentionSec=14day") && journald.contains("MaxFileSec=1day"),
         "{journald}"
     );
+    // Caddy rolls and cleans only on a write: a daily timer ages out an idle site's logs too.
+    let timer = std::fs::read_to_string(staged.join("dat-caddy-logs.timer")).unwrap();
+    assert!(
+        timer.contains("OnCalendar=daily") && timer.contains("Persistent=true"),
+        "{timer}"
+    );
+    let clean = std::fs::read_to_string(staged.join("dat-caddy-logs.service")).unwrap();
+    assert!(clean.contains("Type=oneshot") && clean.contains("ReadWritePaths=/var/log/caddy"), "{clean}");
+    assert!(
+        install.contains("systemctl enable --now dat-caddy-logs.timer"),
+        "{install}"
+    );
     assert_eq!(caddy.matches("roll_interval 24h").count(), 2, "{caddy}");
     assert_eq!(caddy.matches("roll_keep_for 336h").count(), 2, "{caddy}");
     for unit in [&relay, &org_unit] {
@@ -267,6 +279,45 @@ fn a_dry_run_renders_everything_and_calls_nothing() {
         "never a real key in a dry run"
     );
     std::fs::remove_dir_all(staged).unwrap();
+}
+
+/// The cleanup's own commands, run on a temp dir in place of /var/log/caddy: rolled dat logs older than
+/// 14 days go, an active log idle for 14 days is emptied (Caddy keeps it open), newer ones and other
+/// sites' logs stay.
+#[test]
+fn the_log_cleanup_ages_out_idle_logs() {
+    let unit = std::fs::read_to_string(repo().join("deploy/org-relay/dat-caddy-logs.service")).unwrap();
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().to_str().unwrap();
+    let old = "202601010000";
+    let files = [
+        ("dat-relay.log", true),
+        ("dat-org.log", false),
+        ("dat-relay-2026-01-01T00-00-00.000.log.gz", true),
+        ("dat-org-2026-01-02T00-00-00.000.log", true),
+        ("dat-org-2099-01-01T00-00-00.000.log", false),
+        ("other.log", true),
+    ];
+    for (name, aged) in files {
+        let p = d.path().join(name);
+        std::fs::write(&p, "203.0.113.7 GET /\n").unwrap();
+        if aged {
+            assert!(Command::new("touch").args(["-t", old]).arg(&p).status().unwrap().success());
+        }
+    }
+    let execs: Vec<_> = unit.lines().filter_map(|l| l.strip_prefix("ExecStart=")).collect();
+    assert_eq!(execs.len(), 2, "{unit}");
+    for e in execs {
+        let cmd = e.replace("/var/log/caddy", dir);
+        let out = Command::new("sh").args(["-c", &cmd]).output().unwrap();
+        assert!(out.status.success(), "{cmd}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let left = |n: &str| std::fs::read_to_string(d.path().join(n)).ok();
+    assert_eq!(left("dat-relay.log").as_deref(), Some(""), "an idle active log is emptied, not unlinked");
+    assert!(left("dat-org.log").is_some_and(|t| !t.is_empty()), "a fresh active log stays");
+    assert!(left("dat-relay-2026-01-01T00-00-00.000.log.gz").is_none() && left("dat-org-2026-01-02T00-00-00.000.log").is_none());
+    assert!(left("dat-org-2099-01-01T00-00-00.000.log").is_some(), "a recent rolled log stays");
+    assert!(left("other.log").is_some_and(|t| !t.is_empty()), "another site's log is not dat's");
 }
 
 #[test]
@@ -339,6 +390,17 @@ fn the_installer_uses_its_own_dir_and_always_removes_it() {
             assert!(
                 log.contains("systemctl try-restart systemd-journald@dat.service"),
                 "a changed journald@dat.conf takes effect: {log}"
+            );
+            assert!(
+                log.lines().any(|l| l.starts_with("install ")
+                    && l.contains("/dat-caddy-logs.service")
+                    && l.contains("/dat-caddy-logs.timer")
+                    && l.ends_with("/etc/systemd/system/")),
+                "the log cleanup's units are installed: {log}"
+            );
+            assert!(
+                log.contains("systemctl enable --now dat-caddy-logs.timer"),
+                "{log}"
             );
         }
         let installs: Vec<_> = log

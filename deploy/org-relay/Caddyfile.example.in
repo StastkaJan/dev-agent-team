@@ -1,5 +1,6 @@
 # Check it with `caddy adapt --config <file>` before reloading. The logs roll daily (`roll_interval`, in recent
-# Caddy 2 releases) and rolled files are kept 14 days (spec 7.2). When your Caddy rejects `roll_interval`, drop that
+# Caddy 2 releases) and rolled files are kept 14 days (spec 7.2). Caddy does that only when it writes a log, so
+# the deploy's dat-caddy-logs.timer also ages out /var/log/caddy/dat-* daily: keep these log paths. When your Caddy rejects `roll_interval`, drop that
 # line and roll by time outside Caddy instead, e.g. /etc/logrotate.d/dat-caddy:
 #   /var/log/caddy/dat-relay.log /var/log/caddy/dat-org.log {
 #       daily
