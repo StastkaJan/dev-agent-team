@@ -499,6 +499,7 @@ pub(crate) const FAST: crate::worker::connector::Tuning = crate::worker::connect
     backoff_max: Duration::from_millis(200),
     token_retry: Duration::from_millis(400),
     admission_retry: Duration::from_millis(300),
+    token_fresh_retry: Duration::from_millis(100),
 };
 
 /// A worker with a daemon, a connector on 127.0.0.1:0 and, maybe, a relay of its own.

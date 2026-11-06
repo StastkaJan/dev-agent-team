@@ -67,6 +67,10 @@ pub struct Owner {
     /// Close codes with a fixed retry pause (worker connectors: 4411 5 min, 4412 60 s); checked before
     /// `slow_codes`, and the doubling backoff is left as it was.
     pub code_pauses: Vec<(u16, Duration)>,
+    /// `(code, pause, until)`: before `until`, a close with `code` waits `pause` in place of its
+    /// `code_pauses` one (worker connectors: 4411 every 15 s for 2 min after the token was set,
+    /// while the relay may not know the new token yet).
+    pub early_pauses: Vec<(u16, Duration, Instant)>,
 }
 
 pub type Ws =
@@ -113,7 +117,8 @@ impl Owner {
     /// room and it lasted a keepalive period); a relay that refuses the socket, or drops it at
     /// once, is retried ever more slowly, and a close with one of `slow_codes` (a refused
     /// secret, a room the relay doesn't allow, a takeover by another owner) at the slowest
-    /// pace; a close with one of `code_pauses` waits exactly its pause. Never reports the
+    /// pace; a close with one of `code_pauses` waits exactly its pause (an `early_pauses` one
+    /// before its instant). Never reports the
     /// headers: the secret travels only in them.
     pub async fn run(&self, mut incoming: impl FnMut(String), mut event: impl FnMut(Event)) {
         let mut pause = self.backoff_first;
@@ -127,11 +132,18 @@ impl Owner {
                         registered,
                         stable,
                     } => {
+                        let now = Instant::now();
                         fixed = self
-                            .code_pauses
+                            .early_pauses
                             .iter()
-                            .find(|(c, _)| *c == code)
-                            .map(|(_, p)| *p);
+                            .find(|(c, _, until)| *c == code && now < *until)
+                            .map(|(_, p, _)| *p)
+                            .or_else(|| {
+                                self.code_pauses
+                                    .iter()
+                                    .find(|(c, _)| *c == code)
+                                    .map(|(_, p)| *p)
+                            });
                         if fixed.is_some() {
                             // The doubling backoff stays as it was.
                         } else if self.slow_codes.contains(&code) {
@@ -297,6 +309,7 @@ mod tests {
             backoff_max: Duration::from_millis(200),
             slow_codes: vec![4400, 4403, 4409],
             code_pauses: vec![],
+            early_pauses: vec![],
         }
     }
 
@@ -361,6 +374,34 @@ mod tests {
         let (o, _ids, _ev) = spawn_owner(Arc::new(paced(addr)));
         let g = gaps(&mut rx, 4).await;
         assert!(g.iter().any(|d| *d < PAUSE), "{g:?}");
+        o.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_early_pause_replaces_the_code_pause_until_its_instant() {
+        const PAUSE: Duration = Duration::from_secs(30);
+        const EARLY: Duration = Duration::from_millis(50);
+        let until = std::time::Instant::now() + Duration::from_millis(800);
+        let paced = |addr| Owner {
+            code_pauses: vec![(4411, PAUSE)],
+            early_pauses: vec![(4411, EARLY, until), (4412, Duration::from_secs(60), until)],
+            ..owner(addr, &secret(), ROOM_PATHS)
+        };
+        let (addr, mut rx, server) = closing_server(4411).await;
+        let (o, _ids, _ev) = spawn_owner(Arc::new(paced(addr)));
+        let g = gaps(&mut rx, 3).await;
+        assert!(g.iter().all(|d| *d < PAUSE), "{g:?}");
+        // Past `until` the code's own pause is back: at most the retry under way still comes.
+        tokio::time::sleep_until(until.into()).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        while rx.try_recv().is_ok() {}
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .is_err(),
+            "retried before the code's pause"
+        );
         o.abort();
         server.abort();
     }

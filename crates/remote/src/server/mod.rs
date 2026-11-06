@@ -118,6 +118,7 @@ impl Relay {
             backoff_max: RELAY_BACKOFF_MAX,
             slow_codes: vec![RELAY_BAD_ROOM, RELAY_FORBIDDEN, RELAY_REPLACED],
             code_pauses: vec![],
+            early_pauses: vec![],
         }
     }
 }

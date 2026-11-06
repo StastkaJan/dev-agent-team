@@ -47,6 +47,10 @@ pub struct RelayCfg {
     pub token_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_expires_at: Option<i64>,
+    /// When `relay init --token-file` or `relay token` stored the token (unix s): for 2 min
+    /// after, a 4411 is retried every 15 s (the relay may not have fetched it yet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_set_at: Option<i64>,
 }
 
 impl RelayCfg {

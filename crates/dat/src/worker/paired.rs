@@ -584,6 +584,7 @@ mod tests {
             ping_every: Duration::from_secs(30), idle_after: Duration::from_secs(90), write_timeout: Duration::from_secs(10),
             backoff_first: Duration::from_millis(50), backoff_max: Duration::from_millis(200), slow_codes: vec![],
             code_pauses: vec![],
+            early_pauses: vec![],
         });
         let (up_tx, up_rx) = tokio::sync::oneshot::channel();
         let host = {

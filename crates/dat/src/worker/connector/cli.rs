@@ -120,10 +120,10 @@ pub fn relay_init(root: &Path, url: &str, force: bool, token: Option<&dat_org::w
                    `dat worker add <name> --update-endpoints <code>` from `dat worker pair --endpoints`");
         }
         let kept = token.is_none() && old.as_ref().is_some_and(|o| o.token.is_some());
-        let (token, token_id, token_expires_at) = match (token, old) {
-            (Some(tf), _) => (Some(tf.token.clone()), tf.id.clone(), tf.expires_at),
-            (None, Some(o)) => (o.token, o.token_id, o.token_expires_at),
-            (None, None) => (None, None, None),
+        let (token, token_id, token_expires_at, token_set_at) = match (token, old) {
+            (Some(tf), _) => (Some(tf.token.clone()), tf.id.clone(), tf.expires_at, Some(crate::db::now())),
+            (None, Some(o)) => (o.token, o.token_id, o.token_expires_at, o.token_set_at),
+            (None, None) => (None, None, None, None),
         };
         if token.is_some() {
             token_url_ok(url).map_err(|e| match kept {
@@ -133,7 +133,7 @@ pub fn relay_init(root: &Path, url: &str, force: bool, token: Option<&dat_org::w
             })?;
         }
         let secret = URL_SAFE_NO_PAD.encode(dat_remote::noise::random32());
-        let cfg = files::RelayCfg { url: url.to_string(), secret, token, token_id, token_expires_at };
+        let cfg = files::RelayCfg { url: url.to_string(), secret, token, token_id, token_expires_at, token_set_at };
         let room = cfg.room()?;
         files::write_relay(root, &cfg)?;
         relay_lines(&cfg, &room)
@@ -155,6 +155,7 @@ pub fn relay_token(root: &Path, token: &dat_org::wire::TokenFile) -> Result<Stri
         cfg.token = Some(token.token.clone());
         cfg.token_id = token.id.clone();
         cfg.token_expires_at = token.expires_at;
+        cfg.token_set_at = Some(crate::db::now());
         files::write_relay(root, &cfg)?;
         relay_lines(&cfg, &room)
     };
@@ -841,6 +842,27 @@ mod tests {
         assert_eq!((third.token.as_deref(), third.token_id, third.token_expires_at), (Some(other.token.as_str()), None, None));
     }
 
+    /// The connector retries a 4411 every 15 s for 2 min after this (the relay may not have the token yet).
+    #[test]
+    fn storing_a_token_records_when() {
+        let d = tempfile::tempdir().unwrap();
+        let set_at = |d: &Path| files::relay(d).unwrap().unwrap().token_set_at;
+        relay_init(d.path(), "wss://relay.example", false, None).unwrap();
+        assert_eq!(set_at(d.path()), None, "no token");
+        relay_init(d.path(), "wss://relay.example", true, Some(&token_file(None))).unwrap();
+        let first = set_at(d.path()).expect("init --token-file records it");
+        assert!((crate::db::now() - first).abs() <= 2, "{first}");
+        // --force without a token file keeps the token and its time.
+        let mut cfg = files::relay(d.path()).unwrap().unwrap();
+        cfg.token_set_at = Some(first - 1000);
+        files::write_relay(d.path(), &cfg).unwrap();
+        relay_init(d.path(), "wss://relay.example", true, None).unwrap();
+        assert_eq!(set_at(d.path()), Some(first - 1000));
+        relay_token(d.path(), &token_file(None)).unwrap();
+        let swapped = set_at(d.path()).expect("relay token records it");
+        assert!((crate::db::now() - swapped).abs() <= 2, "{swapped}");
+    }
+
     #[test]
     fn a_token_travels_only_over_wss_or_loopback() {
         let d = tempfile::tempdir().unwrap();
@@ -936,7 +958,7 @@ mod tests {
         let out = relay_show(d.path()).unwrap();
         assert!(out.contains("token tabcdefghijkl, valid through 2030-03-17 (expires 2030-03-17T17:46:40Z)"), "{out}");
         let midnight = dat_org::day::day_start("2030-03-18").unwrap();
-        let cfg = files::RelayCfg { url: "wss://r".into(), secret: "s".into(), token: Some("x".into()), token_id: Some("t1".into()), token_expires_at: Some(midnight) };
+        let cfg = files::RelayCfg { url: "wss://r".into(), secret: "s".into(), token: Some("x".into()), token_id: Some("t1".into()), token_expires_at: Some(midnight), token_set_at: None };
         assert_eq!(token_line(&cfg), "token t1, valid through 2030-03-17 (expires 2030-03-18T00:00:00Z)");
         assert!(out.contains("closed 4411") && out.contains("relay token --token-file"), "{out}");
         assert!(!out.contains("--allow-room"), "{out}");

@@ -44,6 +44,9 @@ pub struct Tuning {
     pub token_retry: Duration,
     /// After a 4412 close (spec §8: every 60 s).
     pub admission_retry: Duration,
+    /// After a 4411 close within `TOKEN_FRESH_FOR` of the token being set (relay.json's
+    /// `token_set_at`): the relay may not have fetched the new token yet.
+    pub token_fresh_retry: Duration,
 }
 
 impl Default for Tuning {
@@ -57,6 +60,7 @@ impl Default for Tuning {
             backoff_max: Duration::from_secs(30),
             token_retry: Duration::from_secs(300),
             admission_retry: Duration::from_secs(60),
+            token_fresh_retry: Duration::from_secs(15),
         }
     }
 }
@@ -818,7 +822,8 @@ fn relay_line(e: &Event) -> String {
                     .into(),
                 dat_relay::CLOSE_TOKEN => "the relay refused this worker's token (invalid, expired or revoked): an org admin mints a new one \
                                            (`dat org token create --handle <name> --machine --out <f>`), then \
-                                           `dat worker connector relay token --token-file <f>`; retrying every 5 min"
+                                           `dat worker connector relay token --token-file <f>`; retrying every 5 min \
+                                           (every 15 s in the 2 min after a token is stored)"
                     .into(),
                 dat_relay::CLOSE_ADMISSION => "the relay can't check tokens now (its org service is unreachable); retrying every 60 s".into(),
                 dat_relay::CLOSE_QUOTA => format!("relay quota exceeded ({reason}): close another connector using this token or org, \
@@ -1016,6 +1021,15 @@ impl Recovery {
     }
 }
 
+/// For this long after the token was stored, a 4411 is retried at `Tuning::token_fresh_retry`.
+pub(crate) const TOKEN_FRESH_FOR: Duration = Duration::from_secs(120);
+
+/// Until when (`now` is the clock at `now_s`) a token stored at `set_at` is fresh; None: not (any more).
+fn token_fresh_until(set_at: Option<i64>, now_s: i64, now: std::time::Instant) -> Option<std::time::Instant> {
+    let age = u64::try_from(now_s.saturating_sub(set_at?)).unwrap_or(0);
+    TOKEN_FRESH_FOR.checked_sub(Duration::from_secs(age)).filter(|left| !left.is_zero()).map(|left| now + left)
+}
+
 /// The direct listeners and the relay loop, as tasks of `set` whose end ends the connector.
 async fn start_loops(ctx: &Arc<Ctx>, set: &mut tokio::task::JoinSet<()>, main: &mut HashSet<tokio::task::Id>, mut listeners: Vec<TcpListener>,
                      addrs: &[String], relay: Option<files::RelayCfg>, tuning: Tuning) -> Result<()> {
@@ -1045,6 +1059,9 @@ async fn start_loops(ctx: &Arc<Ctx>, set: &mut tokio::task::JoinSet<()>, main: &
             backoff_max: tuning.backoff_max,
             slow_codes: vec![RELAY_BAD_ROOM, RELAY_FORBIDDEN, RELAY_REPLACED, dat_relay::CLOSE_QUOTA],
             code_pauses: vec![(dat_relay::CLOSE_TOKEN, tuning.token_retry), (dat_relay::CLOSE_ADMISSION, tuning.admission_retry)],
+            early_pauses: token_fresh_until(cfg.token.as_ref().and(cfg.token_set_at), crate::db::now(), std::time::Instant::now())
+                .map(|until| vec![(dat_relay::CLOSE_TOKEN, tuning.token_fresh_retry, until)])
+                .unwrap_or_default(),
         };
         main.insert(set.spawn(relay_loop(ctx.clone(), Arc::new(owner))).id());
     }
@@ -1500,7 +1517,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let secret = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, dat_remote::noise::random32());
         let cfg = files::RelayCfg { url: "ws://relay.example".into(), secret, token: Some(dat_org::token::new_token("oaaaaaaaaaaaa")),
-                                    token_id: None, token_expires_at: None };
+                                    token_id: None, token_expires_at: None, token_set_at: None };
         files::write_relay(d.path(), &cfg).unwrap();
         let e = tokio::time::timeout(Duration::from_secs(5), serve(d.path(), Listen::FromProfile, Tuning::default())).await.unwrap().unwrap_err();
         assert!(e.to_string().starts_with("nothing to serve"), "{e:#}");
@@ -1521,7 +1538,7 @@ mod tests {
         assert_eq!((r["event"].as_str(), r["code"].as_u64()), (Some("closed 4411 token invalid, expired or revoked"), Some(4411)));
         assert!(r["at"].is_i64(), "{r}");
         let line = relay_line(&e);
-        assert!(line.contains("relay token --token-file") && line.contains("5 min"), "{line}");
+        assert!(line.contains("relay token --token-file") && line.contains("5 min") && line.contains("15 s"), "{line}");
         let line = relay_line(&closed(dat_relay::CLOSE_ADMISSION, "admission unavailable"));
         assert!(line.contains("org service is unreachable") && line.contains("60 s"), "{line}");
         let line = relay_line(&closed(dat_relay::CLOSE_QUOTA, "quota: rooms per token"));
@@ -1579,6 +1596,64 @@ mod tests {
         connector.abort();
         relay.abort();
         daemon.kill();
+    }
+
+    /// A token just stored (`relay token`, `relay init --token-file`) that the relay doesn't know yet: its 4411 is
+    /// retried at `token_fresh_retry`, so the room is up soon after the relay learns the token; a token stored
+    /// long ago keeps `token_retry`'s pace.
+    #[tokio::test]
+    async fn a_4411_soon_after_the_token_was_set_is_retried_soon() {
+        for (age, fresh) in [(0, true), (TOKEN_FRESH_FOR.as_secs() as i64 + 5, false)] {
+            const T0: i64 = 1_900_000_000;
+            let clock = dat_org::clock::TestClock::new(T0);
+            let t = dat_relay::Tokens::with_timing(clock.clock(), Duration::from_secs(600), Duration::from_millis(20));
+            t.install(dat_org::wire::Snapshot { issued_at: T0, tokens: vec![] }, T0);
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = l.local_addr().unwrap();
+            let relay = tokio::spawn(dat_relay::run(vec![l], dat_relay::Limits { admission: dat_relay::Admission::Tokens(t.clone()), ..Default::default() }));
+            let root = tempfile::tempdir().unwrap();
+            let tf = dat_org::wire::TokenFile { token: dat_org::token::new_token("oaaaaaaaaaaaa"), id: Some("tabcdefghijkl".into()),
+                                                org_id: None, handle: Some("machine-desk".into()), expires_at: None };
+            cli::relay_init(root.path(), &format!("ws://{addr}"), false, Some(&tf)).unwrap();
+            let mut cfg = files::relay(root.path()).unwrap().unwrap();
+            cfg.token_set_at = cfg.token_set_at.map(|at| at - age);
+            files::write_relay(root.path(), &cfg).unwrap();
+            let daemon = crate::worker::daemon::spawn(root.path(), "w", Arc::new(crate::worker::testing::FakeExecutor), "/nonexistent/dat".into()).await.unwrap();
+            let r = root.path().to_path_buf();
+            let tuning = Tuning { token_retry: Duration::from_secs(30), ..crate::worker::testing::FAST };
+            let connector = tokio::spawn(async move { serve_with(&r, Listen::Bound(vec![]), tuning, None, None, None).await });
+            let event = |root: &Path| std::fs::read(files::dir(root).join(STATE)).ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v["relay"]["event"].as_str().map(String::from));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !event(root.path()).is_some_and(|e| e.starts_with("closed 4411")) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.expect("a 4411 within 5 s");
+            // The relay learns the token.
+            let entry = dat_org::wire::AdmissionToken { hash: dat_org::token::hash(&tf.token), id: "tabcdefghijkl".into(), org: "oaaaaaaaaaaaa".into(),
+                                                        quotas: dat_org::wire::RelayQuotas::default(), expires_at: None };
+            t.install(dat_org::wire::Snapshot { issued_at: T0, tokens: vec![entry] }, T0);
+            let connected = tokio::time::timeout(Duration::from_secs(2), async {
+                while event(root.path()).as_deref() != Some("connected") {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.is_ok();
+            assert_eq!(connected, fresh, "token set {age} s ago");
+            connector.abort();
+            relay.abort();
+            daemon.kill();
+        }
+    }
+
+    #[test]
+    fn the_token_fresh_window_ends_two_minutes_after_it_was_set() {
+        let now = std::time::Instant::now();
+        assert_eq!(token_fresh_until(None, 1000, now), None);
+        assert_eq!(token_fresh_until(Some(1000), 1000, now), Some(now + TOKEN_FRESH_FOR));
+        assert_eq!(token_fresh_until(Some(1000), 1030, now), Some(now + TOKEN_FRESH_FOR - Duration::from_secs(30)));
+        assert_eq!(token_fresh_until(Some(1000), 1120, now), None);
+        // A time in the future (a clock set back since) counts as just set, never longer.
+        assert_eq!(token_fresh_until(Some(5000), 1000, now), Some(now + TOKEN_FRESH_FOR));
     }
 
     #[test]
