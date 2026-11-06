@@ -601,7 +601,7 @@ pub async fn probe(root: &Path, name: &str, w: &Worker, args: &StatusArgs, own: 
     s.via = c.via.map(|v| v.as_str().to_string());
     s.release = c.release.clone();
     s.update = c.update.clone();
-    s.relay_token = c.relay_token.clone();
+    s.relay_token = relay_token_of(c.relay_token.as_ref());
     match tokio::time::timeout_at(deadline, c.status(args)).await {
         Err(_) => s.error = Some(late()),
         Ok(Err(e)) => s.error = Some(format!("{e:#}")),
@@ -708,6 +708,22 @@ pub fn update_text(u: &Value) -> String {
     }
 }
 
+/// The newest time a JS Date holds, in unix seconds (Settings formats `expires_at` as one).
+const JS_DATE_MAX_S: i64 = 8_640_000_000_000;
+
+/// A welcome's `relay_token` as the status keeps it: `{"id": string|null, "expires_at": i64}` with the
+/// expiry within a JS Date's range; anything else from the worker is dropped.
+fn relay_token_of(v: Option<&Value>) -> Option<Value> {
+    let v = v?;
+    let at = v.get("expires_at")?.as_i64().filter(|at| at.abs() <= JS_DATE_MAX_S)?;
+    let id = match v.get("id") {
+        None | Some(Value::Null) => Value::Null,
+        Some(Value::String(s)) => Value::String(s.clone()),
+        Some(_) => return None,
+    };
+    Some(serde_json::json!({"id": id, "expires_at": at}))
+}
+
 /// "relay token valid through 2026-11-20" / "relay token expired after 2026-11-01": the last UTC day it
 /// works, the day `--expires` named; none without an expiry.
 pub fn relay_token_text(v: &Value, now: i64) -> Option<String> {
@@ -775,6 +791,20 @@ mod tests {
         assert!(s.starts_with("reachable, no status") && s.contains(&format!("relay token valid through {}", day(soon))), "{s}");
         assert_eq!(relay_token_text(&json!({"id": "t"}), now), None, "no expiry, no text");
         assert!(!summary(&seen(Some(cap), None)).contains("relay token"));
+    }
+
+    /// A welcome's `relay_token` comes from the worker: only `{id: string|null, expires_at: i64}` within
+    /// a JS Date's range reaches the status (Settings formats it as a date).
+    #[test]
+    fn a_malformed_relay_token_note_is_dropped() {
+        let ok = json!({"id": "tabcdefghijkl", "expires_at": 1_900_000_000});
+        assert_eq!(relay_token_of(Some(&ok)), Some(ok.clone()));
+        assert_eq!(relay_token_of(Some(&json!({"expires_at": 5}))), Some(json!({"id": null, "expires_at": 5})));
+        for bad in [json!({"expires_at": "nope"}), json!({"expires_at": -10_000_000_000_000_i64}), json!({"expires_at": 8_640_000_000_001_i64}),
+                    json!({"expires_at": 1.5}), json!({"id": 7, "expires_at": 5}), json!("x"), json!(null), json!({})] {
+            assert_eq!(relay_token_of(Some(&bad)), None, "{bad}");
+        }
+        assert_eq!(relay_token_of(None), None);
     }
 
     /// `--expires 2026-11-20` stores the next midnight; the text names the 20th, the day the admin chose.

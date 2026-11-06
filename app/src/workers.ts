@@ -110,9 +110,12 @@ export function removalFeedback(message: string, told: Unpair[]): { notice: stri
 }
 
 /** The relay token warning's words for an expiry at `expiresAt` (unix seconds), at `nowMs`: the last UTC
- * day it works, the day `--expires` named (dat's `relay_token_text`). */
-export function relayTokenDay(expiresAt: number, nowMs: number): string {
-  const at = expiresAt * 1000;
-  const day = new Date(at - 1000).toISOString().slice(0, 10);
+ * day it works, the day `--expires` named (dat's `relay_token_text`). Never throws: an expiry that is
+ * no date (dat drops those, but the value comes from the worker) is shown as it came. */
+export function relayTokenDay(expiresAt: unknown, nowMs: number): string {
+  const at = typeof expiresAt === "number" ? expiresAt * 1000 : Number.NaN;
+  const date = new Date(at - 1000);
+  if (!Number.isFinite(date.getTime())) return `expiry unknown (${String(expiresAt)})`;
+  const day = date.toISOString().slice(0, 10);
   return `${at <= nowMs ? "expired after" : "valid through"} ${day}`;
 }

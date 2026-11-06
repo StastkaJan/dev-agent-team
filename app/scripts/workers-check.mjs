@@ -39,4 +39,7 @@ assert.deepEqual(removalFeedback("Workers saved.", []), { notice: "Workers saved
 const midnight = Date.UTC(2026, 10, 21) / 1000;
 assert.equal(relayTokenDay(midnight, midnight * 1000 - 1), "valid through 2026-11-20");
 assert.equal(relayTokenDay(midnight, midnight * 1000), "expired after 2026-11-20");
+// A hostile or hand-edited expiry never throws (a throw would blank Settings, Workers).
+for (const bad of [-1e13, 1e13, Number.NaN, Infinity, "nope", null, undefined]) assert.equal(typeof relayTokenDay(bad, 0), "string", String(bad));
+assert.equal(relayTokenDay("nope", 0), "expiry unknown (nope)");
 console.log("workers ok", cases.length);
