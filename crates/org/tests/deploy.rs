@@ -49,6 +49,31 @@ fn installer_stubs(dir: &Path, fail: bool) -> (String, PathBuf) {
     (format!("{}:/usr/bin:/bin", bin.display()), calls)
 }
 
+/// A POSIX shell that, unlike bash, runs no EXIT trap when a signal kills it: dash when installed, else `sh`.
+fn posix_sh() -> &'static str {
+    for p in ["/usr/bin/dash", "/bin/dash"] {
+        if Path::new(p).exists() {
+            return p;
+        }
+    }
+    "sh"
+}
+
+/// Writes an executable stub that records its argv, then sends SIGINT to its parent shell and to itself, as a
+/// Ctrl-C on the terminal reaches the whole foreground process group.
+fn interrupting_stub(bin: &Path, name: &str, calls: &Path) {
+    let p = bin.join(name);
+    std::fs::write(
+        &p,
+        format!(
+            "#!/bin/sh\necho \"{name} $*\" >> '{}'\nkill -INT $PPID\nkill -INT $$\nsleep 1\n",
+            calls.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 fn deploy(dir: &Path, args: &[&str]) -> std::process::Output {
     let (path, _) = stubs(dir);
     Command::new("bash")
@@ -182,6 +207,35 @@ fn a_dry_run_renders_everything_and_calls_nothing() {
         "every placeholder rendered"
     );
     assert!(install.contains("set -eu") && install.contains("trap 'rm -rf \"$S\"' EXIT"));
+    // dash runs no EXIT trap when a signal kills it: the signals are turned into an exit.
+    assert!(
+        install.contains("trap 'exit 130' INT HUP TERM"),
+        "{install}"
+    );
+    assert!(
+        install.contains("systemctl try-restart systemd-journald@dat.service"),
+        "{install}"
+    );
+    let journald = std::fs::read_to_string(staged.join("journald@dat.conf")).unwrap();
+    assert!(
+        journald.contains("MaxRetentionSec=14day") && journald.contains("MaxFileSec=1day"),
+        "{journald}"
+    );
+    assert_eq!(caddy.matches("roll_interval 24h").count(), 2, "{caddy}");
+    assert_eq!(caddy.matches("roll_keep_for 336h").count(), 2, "{caddy}");
+    for unit in [&relay, &org_unit] {
+        for line in [
+            "CapabilityBoundingSet=\n",
+            "PrivateDevices=yes",
+            "ProtectKernelTunables=yes",
+            "ProtectKernelModules=yes",
+            "ProtectKernelLogs=yes",
+            "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX",
+            "SystemCallFilter=@system-service",
+        ] {
+            assert!(unit.contains(line), "{line:?} missing in {unit}");
+        }
+    }
     assert_eq!(
         std::fs::read_to_string(staged.join("relay.key"))
             .unwrap()
@@ -255,6 +309,12 @@ fn the_installer_uses_its_own_dir_and_always_removes_it() {
         );
         let log = std::fs::read_to_string(&calls).unwrap();
         assert!(log.contains("useradd ") && log.contains("systemctl "), "{log}");
+        if !fail {
+            assert!(
+                log.contains("systemctl try-restart systemd-journald@dat.service"),
+                "a changed journald@dat.conf takes effect: {log}"
+            );
+        }
         let installs: Vec<_> = log
             .lines()
             .filter(|l| l.starts_with("install ") && !l.starts_with("install -d"))
@@ -280,6 +340,117 @@ fn the_installer_uses_its_own_dir_and_always_removes_it() {
 }
 
 #[test]
+fn an_interrupted_installer_still_removes_its_dir() {
+    // A Ctrl-C (SIGINT to the foreground group) in the middle of the install: the staged dir and its key go.
+    let d = tempfile::tempdir().unwrap();
+    let staged = stage_dry_run(d.path());
+    let (path, calls) = installer_stubs(d.path(), false);
+    interrupting_stub(&d.path().join("installer-bin"), "useradd", &calls);
+    let out = Command::new(posix_sh())
+        .arg(staged.join("install.sh"))
+        .env_clear()
+        .env("PATH", path)
+        .current_dir(d.path())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let log = std::fs::read_to_string(&calls).unwrap();
+    assert!(
+        log.contains("useradd ") && !log.contains("systemctl "),
+        "{log}"
+    );
+    assert!(!staged.exists(), "the staging dir and its key are removed");
+}
+
+/// The remote command of the dry run's `+ ssh -t -- deploy@host.test '<command>'` line, unquoted.
+fn printed_install_command(text: &str) -> String {
+    let line = text
+        .lines()
+        .find_map(|l| l.strip_prefix("+ ssh -t -- deploy@host.test "))
+        .unwrap_or_else(|| panic!("no install line in {text}"));
+    let cmd = line
+        .strip_prefix('\'')
+        .and_then(|l| l.strip_suffix('\''))
+        .unwrap_or_else(|| panic!("not one single-quoted word: {line}"));
+    assert!(!cmd.contains('\''), "{cmd}");
+    cmd.to_string()
+}
+
+#[test]
+fn the_printed_remote_commands_run_as_printed_and_always_clean_up() {
+    // The dry run prints the remote commands quoted so that pasting them runs them, with the staging dir as
+    // "$HOME/.dat-deploy.DRYRUN" (expanded on the host). The install wrapper removes that dir whether sudo succeeds,
+    // fails, or is interrupted by a Ctrl-C (which ssh -t delivers to the remote foreground group).
+    let d = tempfile::tempdir().unwrap();
+    let out = deploy(
+        d.path(),
+        &[
+            "--dry-run",
+            "--no-build",
+            "--host",
+            "deploy@host.test",
+            "--relay-domain",
+            "relay.example.test",
+            "--org-domain",
+            "org.example.test",
+            "--key-file",
+            d.path().join("relay.key").to_str().unwrap(),
+        ],
+    );
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "{text}");
+    assert!(
+        text.contains("+ scp -rq -- ") && text.contains(" deploy@host.test:.dat-deploy.DRYRUN/"),
+        "{text}"
+    );
+    assert!(
+        text.contains("+ ssh -- deploy@host.test 'umask 077 && mktemp -d \"$HOME/.dat-deploy.XXXXXX\"'"),
+        "{text}"
+    );
+    let cmd = printed_install_command(&text);
+    assert!(
+        cmd.contains("sudo sh \"$HOME/.dat-deploy.DRYRUN/install.sh\""),
+        "{cmd}"
+    );
+    std::fs::remove_dir_all(staged_dir(&text)).unwrap();
+
+    for sudo in ["exit 0", "exit 3", "interrupt"] {
+        let home = d.path().join("home");
+        let remote = home.join(".dat-deploy.DRYRUN");
+        std::fs::create_dir_all(&remote).unwrap();
+        std::fs::write(remote.join("relay.key"), "k").unwrap();
+        let bin = d.path().join("remote-bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let calls = d.path().join("remote-calls");
+        match sudo {
+            "interrupt" => interrupting_stub(&bin, "sudo", &calls),
+            "exit 0" => stub(&bin, "sudo", &calls, 0),
+            _ => stub(&bin, "sudo", &calls, 3),
+        }
+        let out = Command::new(posix_sh())
+            .arg("-c")
+            .arg(&cmd)
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), sudo == "exit 0", "{sudo}");
+        if sudo == "exit 3" {
+            assert_eq!(out.status.code(), Some(3));
+        }
+        let log = std::fs::read_to_string(&calls).unwrap();
+        assert_eq!(
+            log.trim(),
+            format!("sudo sh {}/install.sh", remote.display()),
+            "{sudo}"
+        );
+        assert!(!remote.exists(), "the remote staging dir is removed ({sudo})");
+        std::fs::remove_file(calls).unwrap();
+    }
+}
+
+#[test]
 fn unsafe_paths_and_hosts_are_refused() {
     let d = tempfile::tempdir().unwrap();
     for (flag, v) in [
@@ -287,6 +458,9 @@ fn unsafe_paths_and_hosts_are_refused() {
         ("--prefix", "/opt/$(id)"),
         ("--etc", "relative"),
         ("--host", "-oProxyCommand=x"),
+        ("--host", "u@-oProxyCommand=x"),
+        ("--host", "u@h:22"),
+        ("--host", "a@b@c"),
         ("--org-port", "0"),
         ("--relay-port", "65536"),
     ] {

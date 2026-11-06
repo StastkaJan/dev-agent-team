@@ -111,7 +111,7 @@ RELAY_PORT=${F_RELAY_PORT:-${C_RELAY_PORT:-8787}}
 [ -n "$RELAY_DOMAIN" ] || die "--relay-domain (RELAY_DOMAIN) is required"
 [ -n "$ORG_DOMAIN" ] || die "--org-domain (ORG_DOMAIN) is required"
 [ -n "$KEY_FILE" ] || die "--key-file (KEY_FILE) is required"
-[[ $HOST =~ ^[A-Za-z0-9][A-Za-z0-9._@:-]*$ ]] || die "--host: $HOST is not a plain [user@]host"
+[[ $HOST =~ ^([A-Za-z0-9._-]+@)?[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || die "--host: $HOST is not a plain [user@]host"
 for d in "$RELAY_DOMAIN" "$ORG_DOMAIN"; do
   [[ $d =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] || die "not a lowercase domain name: $d"
 done
@@ -124,8 +124,27 @@ done
 [ "$ORG_PORT" != "$RELAY_PORT" ] || die "--org-port and --relay-port must differ"
 [[ $KEY_FILE != -* && $KEY_FILE != *$'\n'* ]] || die "--key-file: not a usable path: $KEY_FILE"
 
+# One shell word, quoted only when it needs it, so a printed command runs as printed when pasted.
+quote() {
+  if [[ $1 =~ ^[A-Za-z0-9@%+=:,./_-]+$ ]]; then
+    printf '%s' "$1"
+  else
+    local sq="'" esc="'\\''"
+    printf "'%s'" "${1//$sq/$esc}"
+  fi
+}
+
 run() {
-  if [ "$DRY" = 1 ]; then printf '+ %s\n' "$*"; else "$@"; fi
+  if [ "$DRY" = 1 ]; then
+    printf '+'
+    for a in "$@"; do
+      printf ' '
+      quote "$a"
+    done
+    printf '\n'
+  else
+    "$@"
+  fi
 }
 
 TARGET=${CARGO_TARGET_DIR:-$REPO/target}
@@ -149,8 +168,19 @@ fi
 echo "== stage"
 umask 077
 STAGE=$(mktemp -d "${TMPDIR:-/tmp}/dat-deploy.XXXXXX")
+REMOTE=''
+# Not in a dry run (which keeps the stage): the local stage always goes, and so does the remote one (best effort)
+# while it may still hold a key copy, on an error and on Ctrl-C alike.
+cleanup() {
+  rm -rf "$STAGE"
+  if [ -n "$REMOTE" ]; then
+    ssh -- "$HOST" "rm -rf \"$REMOTE\"" </dev/null >/dev/null 2>&1 ||
+      echo "deploy-org-relay: remove $HOST:$REMOTE by hand (it may hold the key)" >&2
+  fi
+}
 if [ "$DRY" != 1 ]; then
-  trap 'rm -rf "$STAGE"' EXIT
+  trap cleanup EXIT
+  trap 'exit 130' INT HUP TERM
 fi
 mkdir "$STAGE/bin"
 for b in dat-org dat-relay; do
@@ -189,6 +219,7 @@ set -eu
 S=$(cd "$(dirname "$0")" && pwd)
 [ -f "$S/.dat-deploy-stage" ] || { echo "not a dat deploy staging dir: $S" >&2; exit 1; }
 trap 'rm -rf "$S"' EXIT
+trap 'exit 130' INT HUP TERM
 "$S/bin/dat-org" --version >/dev/null
 "$S/bin/dat-relay" --version >/dev/null
 for u in dat-org dat-relay; do
@@ -198,9 +229,12 @@ install -d -m 0755 '@PREFIX@/bin' '@ETC@'
 install -m 0755 "$S/bin/dat-org" "$S/bin/dat-relay" '@PREFIX@/bin/'
 install -m 0600 -o root -g root "$S/relay.key" '@ETC@/relay.key'
 install -m 0644 "$S/dat-org.service" "$S/dat-relay.service" /etc/systemd/system/
+J=0
+cmp -s "$S/journald@dat.conf" /etc/systemd/journald@dat.conf || J=1
 install -m 0644 "$S/journald@dat.conf" /etc/systemd/journald@dat.conf
 install -m 0644 "$S/Caddyfile.example" '@ETC@/'
 systemctl daemon-reload
+[ "$J" = 0 ] || systemctl try-restart systemd-journald@dat.service
 systemctl enable dat-org.service dat-relay.service
 systemctl restart dat-org.service
 systemctl restart dat-relay.service
@@ -214,25 +248,30 @@ echo "== ship"
 MKDIR='umask 077 && mktemp -d "$HOME/.dat-deploy.XXXXXX"'
 if [ "$DRY" = 1 ]; then
   run ssh -- "$HOST" "$MKDIR"
-  # shellcheck disable=SC2088 # printed only
-  REMOTE='~/.dat-deploy.DRYRUN'
+  # Printed only: the remote shell expands it (and scp takes it home-relative) when the commands are pasted.
+  # shellcheck disable=SC2016
+  R='$HOME/.dat-deploy.DRYRUN'
+  DEST=.dat-deploy.DRYRUN/
 else
-  REMOTE=$(ssh -- "$HOST" "$MKDIR")
-  [[ $REMOTE =~ ^/[A-Za-z0-9._/-]*/\.dat-deploy\.[A-Za-z0-9]+$ ]] || die "unexpected remote staging dir: $REMOTE"
+  R=$(ssh -- "$HOST" "$MKDIR")
+  [[ $R =~ ^/[A-Za-z0-9._/-]*/\.dat-deploy\.[A-Za-z0-9]+$ ]] || die "unexpected remote staging dir: $R"
+  REMOTE=$R
+  DEST=$R/
 fi
-if ! run scp -rq -- "$STAGE/." "$HOST:$REMOTE/"; then
-  ssh -- "$HOST" "rm -rf '$REMOTE'" || echo "deploy-org-relay: remove $HOST:$REMOTE by hand (it holds the key)" >&2
-  die "copying to $HOST failed"
-fi
+run scp -rq -- "$STAGE/." "$HOST:$DEST"
 
 echo "== install"
-run ssh -t -- "$HOST" "sudo sh '$REMOTE/install.sh'; rc=\$?; rm -rf '$REMOTE'; exit \$rc"
+# The wrapper outlives a Ctrl-C (ssh -t delivers it to the remote foreground group) and a dropped connection, so
+# its cleanup always runs; sudo and install.sh still get the signal (a caught signal is default again in children).
+run ssh -t -- "$HOST" "trap : INT HUP TERM; sudo sh \"$R/install.sh\"; rc=\$?; rm -rf \"$R\"; exit \$rc"
+REMOTE=''
 
 echo "== next steps"
 cat <<EOF
-- Merge $ETC/Caddyfile.example into the host's Caddy (2.6+) config and reload Caddy; this script never touches it.
-- Create an org (prints its first admin token once):
-    ssh -- $HOST sudo -u dat-org $PREFIX/bin/dat-org admin --db /var/lib/dat-org/org.db create-org <name>
+- Check $ETC/Caddyfile.example with \`caddy adapt\`, merge it into the host's Caddy config and reload Caddy; this
+  script never touches Caddy.
+- Create an org (prints its first admin token once; replace example-org):
+    ssh -t -- $HOST sudo -u dat-org $PREFIX/bin/dat-org admin --db /var/lib/dat-org/org.db create-org example-org
 - Logs (kept 14 days):
     ssh -- $HOST journalctl --namespace=dat -u dat-relay
     ssh -- $HOST journalctl --namespace=dat -u dat-org

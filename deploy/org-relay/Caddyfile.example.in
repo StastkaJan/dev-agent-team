@@ -1,4 +1,17 @@
+# Check it with `caddy adapt --config <file>` before reloading. The logs roll daily (`roll_interval`, in recent
+# Caddy 2 releases) and rolled files are kept 14 days (spec 7.2). When your Caddy rejects `roll_interval`, drop that
+# line and roll by time outside Caddy instead, e.g. /etc/logrotate.d/dat-caddy:
+#   /var/log/caddy/dat-relay.log /var/log/caddy/dat-org.log {
+#       daily
+#       maxage 14
+#       rotate 14
+#       missingok
+#       notifempty
+#       copytruncate
+#   }
+
 # Merge into the host's global options: a request body must arrive within 10 s (slow bodies never reach dat-org).
+# Verify on the first real deploy that this doesn't close relay WebSockets idle for more than 10 s.
 {
     servers {
         timeouts {
@@ -11,6 +24,8 @@
     reverse_proxy 127.0.0.1:@RELAY_PORT@
     log {
         output file /var/log/caddy/dat-relay.log {
+            roll_interval 24h
+            roll_keep 30
             roll_keep_for 336h
         }
         # Never on disk: room secrets and tokens (decision 9).
@@ -37,6 +52,8 @@
     }
     log {
         output file /var/log/caddy/dat-org.log {
+            roll_interval 24h
+            roll_keep 30
             roll_keep_for 336h
         }
         format filter {
