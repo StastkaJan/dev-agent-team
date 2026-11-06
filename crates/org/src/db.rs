@@ -38,8 +38,21 @@ impl Db {
     /// don't stay readable in the file or its later backups (spec §7.5). It costs an extra write of each page a
     /// delete touches; at this service's size (deletes are retention and `delete-org`) that is negligible.
     pub fn open(path: &Path) -> anyhow::Result<Db> {
-        let mut conn =
-            Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        Db::init(conn)
+    }
+
+    /// `open`, refusing a missing file instead of creating it (the operator's commands: a mistyped `--db` must not
+    /// quietly start a new, empty database).
+    pub fn open_existing(path: &Path) -> anyhow::Result<Db> {
+        use rusqlite::OpenFlags;
+        let flags = OpenFlags::default() - OpenFlags::SQLITE_OPEN_CREATE;
+        let conn = Connection::open_with_flags(path, flags)
+            .with_context(|| format!("opening {}", path.display()))?;
+        Db::init(conn)
+    }
+
+    fn init(mut conn: Connection) -> anyhow::Result<Db> {
         conn.busy_timeout(Duration::from_secs(5))?;
         // An in-memory database answers "memory"; anything else must be WAL.
         let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;

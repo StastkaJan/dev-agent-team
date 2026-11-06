@@ -46,7 +46,7 @@ fn temp_db() -> (tempfile::TempDir, PathBuf) {
 
 /// Creates `acme`; returns (org id, token).
 fn create_acme(db: &Path) -> (String, String) {
-    let o = admin(db, &["create-org", "acme"]);
+    let o = admin(db, &["--create", "create-org", "acme"]);
     assert!(o.ok, "{}", o.stderr);
     (field(&o.stdout, "org"), field(&o.stdout, "token"))
 }
@@ -54,7 +54,7 @@ fn create_acme(db: &Path) -> (String, String) {
 #[test]
 fn create_org_prints_the_token_once_and_list_orgs_shows_it() {
     let (_d, db) = temp_db();
-    let o = admin(&db, &["create-org", "acme"]);
+    let o = admin(&db, &["--create", "create-org", "acme"]);
     assert!(o.ok, "{}", o.stderr);
     let org = field(&o.stdout, "org");
     let token = field(&o.stdout, "token");
@@ -244,9 +244,32 @@ fn relay_key_is_0600_and_never_overwritten() {
 #[test]
 fn an_id_shaped_org_name_is_refused() {
     let (_d, db) = temp_db();
-    let o = admin(&db, &["create-org", "oaaaaaaaaaaaa"]);
+    let o = admin(&db, &["--create", "create-org", "oaaaaaaaaaaaa"]);
     assert!(!o.ok);
     assert!(!o.stdout.contains("dat_org_"));
+}
+
+#[test]
+fn admin_refuses_a_missing_database_without_create() {
+    let (_d, db) = temp_db();
+    for args in [
+        &["list-orgs"][..],
+        &["create-org", "acme"],
+        &["reset-admins", "acme"],
+        &["quotas", "acme"],
+        &["delete-org", "acme", "--yes"],
+    ] {
+        let o = admin(&db, args);
+        assert!(!o.ok, "{args:?}: {}", o.stdout);
+        assert!(
+            o.stderr.contains("no database") && o.stderr.contains("--create"),
+            "{args:?}: {}",
+            o.stderr
+        );
+        assert!(!db.exists(), "{args:?} created the file");
+    }
+    create_acme(&db);
+    assert!(admin(&db, &["list-orgs"]).stdout.contains("acme"));
 }
 
 #[test]

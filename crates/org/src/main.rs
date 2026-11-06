@@ -36,9 +36,13 @@ enum Cmd {
 
 #[derive(Args)]
 struct AdminArgs {
-    /// The SQLite database file (every action but relay-key).
+    /// The SQLite database file (every action but relay-key). It must exist (`serve` creates it) unless
+    /// `--create` is given.
     #[arg(long)]
     db: Option<PathBuf>,
+    /// Create the database file when it is missing (a first `create-org` before `serve` ever ran).
+    #[arg(long)]
+    create: bool,
     #[command(subcommand)]
     action: Action,
 }
@@ -115,7 +119,16 @@ fn run_admin(a: AdminArgs) -> anyhow::Result<String> {
     if let Action::DeleteOrg { yes: false, org } = &a.action {
         bail!("deleting {org} deletes all its tokens, handles, audit and usage: add --yes");
     }
-    let db = Db::open(&path)?;
+    let db = if a.create {
+        Db::open(&path)?
+    } else if !path.exists() {
+        bail!(
+            "no database at {}: check --db (`dat-org serve` creates it), or add --create to start a new one",
+            path.display()
+        );
+    } else {
+        Db::open_existing(&path)?
+    };
     let now = clock::system_clock()();
     match a.action {
         Action::CreateOrg { name, handle } => admin::create_org(&db, &name, &handle, now),
