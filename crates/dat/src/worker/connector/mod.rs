@@ -9,7 +9,7 @@ use crate::worker::daemon::{connector_socket_path, HELLO_TIMEOUT, REVOKED_FOR};
 use crate::worker::hostname;
 use crate::worker::link::{self, Ctl, Ended, Hello, Refuse, Welcome, JSON_CAP};
 use crate::worker::proto::{self, Msg};
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use dat_remote::noise::{self, Accepted, Keypair, Purpose, Secure, Stamp};
 use dat_remote::room::{Event, Owner, ROOM_PATHS};
@@ -877,17 +877,35 @@ pub async fn serve(root: &Path, listen: Listen, tuning: Tuning) -> Result<()> {
     serve_with(root, listen, tuning, None, None).await
 }
 
-/// Runs `fut` while spawning every job the connection tasks hand in meanwhile.
-async fn serving<T>(jobs: &mut mpsc::UnboundedReceiver<Job>, set: &mut tokio::task::JoinSet<()>, fut: impl Future<Output = T>) -> T {
+/// Runs `fut` while spawning every job the connection tasks hand in meanwhile and reaping the tasks that end (a main
+/// task's end is the connector's, as in the serving loop).
+async fn serving<T>(jobs: &mut mpsc::UnboundedReceiver<Job>, set: &mut tokio::task::JoinSet<()>, main: &HashSet<tokio::task::Id>,
+                    fut: impl Future<Output = T>) -> Result<T> {
     tokio::pin!(fut);
     loop {
         tokio::select! {
-            r = &mut fut => return r,
+            r = &mut fut => return Ok(r),
             Some(job) = jobs.recv() => {
                 set.spawn(job);
             }
+            Some(done) = set.join_next_with_id() => reaped(main, done)?,
         }
     }
+}
+
+/// A task of the connector's set ended: an error when it was a main task, else logged if it failed.
+fn reaped(main: &HashSet<tokio::task::Id>, done: Result<(tokio::task::Id, ()), tokio::task::JoinError>) -> Result<()> {
+    let (id, outcome) = match done {
+        Ok((id, ())) => (id, String::from("ended")),
+        Err(e) => (e.id(), e.to_string()),
+    };
+    if main.contains(&id) {
+        bail!("a connector task stopped: {outcome}");
+    }
+    if outcome != "ended" {
+        log(&format!("a connection's task failed: {outcome}"));
+    }
+    Ok(())
 }
 
 /// Decision 23's recovery, each half retried every `poll` until it succeeds; a failure is logged when its text
@@ -1025,7 +1043,7 @@ pub(crate) async fn serve_with(root: &Path, listen: Listen, tuning: Tuning, read
     let mut loops = Some((listeners, relay));
     let mut ready = ready;
     if let Some(r) = recovery.as_mut() {
-        serving(&mut jobs, &mut set, r.early()).await;
+        serving(&mut jobs, &mut set, &main, r.early()).await?;
         let (l, relay) = loops.take().expect("the loops start once");
         start_loops(&ctx, &mut set, &mut main, l, &addrs, relay, tuning).await?;
         if let Some(r) = ready.take() {
@@ -1060,16 +1078,16 @@ pub(crate) async fn serve_with(root: &Path, listen: Listen, tuning: Tuning, read
         }
         // A `resume_early` that failed is retried while the daemon is awaited (the apply it relaunches needs none).
         if let Some(r) = recovery.as_mut() {
-            serving(&mut jobs, &mut set, r.early()).await;
+            serving(&mut jobs, &mut set, &main, r.early()).await?;
         }
-        serving(&mut jobs, &mut set, tokio::time::sleep(tuning.daemon_poll)).await;
+        serving(&mut jobs, &mut set, &main, tokio::time::sleep(tuning.daemon_poll)).await?;
     }
     if let Some((l, relay)) = loops.take() {
         start_loops(&ctx, &mut set, &mut main, l, &addrs, relay, tuning).await?;
     }
     if let Some(mut r) = recovery {
-        while !serving(&mut jobs, &mut set, r.resume()).await {
-            serving(&mut jobs, &mut set, tokio::time::sleep(r.up.tuning.poll)).await;
+        while !serving(&mut jobs, &mut set, &main, r.resume()).await? {
+            serving(&mut jobs, &mut set, &main, tokio::time::sleep(r.up.tuning.poll)).await?;
         }
         if !r.said.is_empty() {
             log("the update resumed");
@@ -1086,18 +1104,7 @@ pub(crate) async fn serve_with(root: &Path, listen: Listen, tuning: Tuning, read
             Some(job) = jobs.recv() => {
                 set.spawn(job);
             }
-            Some(done) = set.join_next_with_id() => {
-                let (id, outcome) = match done {
-                    Ok((id, ())) => (id, String::from("ended")),
-                    Err(e) => (e.id(), e.to_string()),
-                };
-                if main.contains(&id) {
-                    return Err(anyhow!("a connector task stopped: {outcome}"));
-                }
-                if outcome != "ended" {
-                    log(&format!("a connection's task failed: {outcome}"));
-                }
-            }
+            Some(done) = set.join_next_with_id() => reaped(&main, done)?,
         }
     }
 }
@@ -2458,6 +2465,19 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(fx.runs().len(), 1, "launched once, then watched");
         assert!(fx.runs()[0].ends_with(&format!("worker update apply {ID}")), "{:?}", fx.runs());
+    }
+
+    /// Only the connector of `to` writes the marker: `from`'s (still up, or restarted by a crash loop) never does,
+    /// even while the daemon answers `to`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_from_connector_never_writes_the_marker() {
+        let mut fx = up_fx("0.1.0", "0.2.0");
+        fx.set(|s| s.attempt = Some(open_attempt(Step::Applying, Mode::Needed)));
+        fx.systemd.active.lock().unwrap().insert(UPDATE_UNIT.into());
+        let d = fx.daemon("0.2.0").await;
+        let _w = fx.worker(d).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!fx.layout.healthy(ID).exists(), "the connector runs 0.1.0");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
