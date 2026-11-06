@@ -224,6 +224,25 @@ pub(crate) struct Ctx {
     /// The hello's judge (R2d decision 13): `run` always has one; only R1's test fixtures, without one, keep
     /// `judge_r1`'s answer.
     pub(crate) judge: Option<Arc<Judge>>,
+    /// The relay token's id and expiry, from relay.json at start (`relay token` restarts the connector).
+    relay_token: (Option<String>, Option<i64>),
+}
+
+/// How long before its expiry a relay token is reported in the welcome (decision 7).
+pub(crate) const RELAY_TOKEN_WARN: i64 = 14 * 86_400;
+
+/// Decision 7's note for a token expiring at `expires_at`, at `now`: `{"id", "expires_at"}` within
+/// `RELAY_TOKEN_WARN` of it, or past it; none without an expiry.
+pub(crate) fn relay_token_note(id: Option<&str>, expires_at: Option<i64>, now: i64) -> Option<serde_json::Value> {
+    let at = expires_at.filter(|at| at - now <= RELAY_TOKEN_WARN)?;
+    Some(serde_json::json!({"id": id, "expires_at": at}))
+}
+
+/// The start's log line for a token about to expire (or expired), with decision 6's fix.
+fn relay_token_log(id: Option<&str>, at: i64, now: i64) -> String {
+    let verb = if at <= now { "expired" } else { "expires" };
+    format!("relay token {} {verb} {}: an org admin mints a new one (`dat org token create --handle <name> --machine --out <f>`), \
+             then `dat worker connector relay token --token-file <f>`", id.unwrap_or("(id unknown)"), dat_org::day::utc_day(at))
 }
 
 /// A live connection's entry in `Ctx::live`; removed when dropped.
@@ -385,7 +404,7 @@ impl Ctx {
     async fn answer(self: &Arc<Self>, hello: &Hello, key: &[u8]) -> Option<Result<Welcome, Refuse>> {
         // Closed until recovery resumed, and again while a draining attempt's drain is lost to a daemon restart.
         let recovering = !*self.ready.borrow() || self.update.as_ref().is_some_and(|u| u.drain_lost());
-        match &self.judge {
+        let answer = match &self.judge {
             Some(j) => {
                 // Still a controller, as the refreshed set has it right before the hello's side effects.
                 let (allowed, key) = (self.allowed.subscribe(), key.to_vec());
@@ -393,7 +412,13 @@ impl Ctx {
             }
             None if recovering => None,
             None => Some(judge_r1(hello)),
-        }
+        };
+        answer.map(|a| {
+            a.map(|mut w| {
+                w.relay_token = relay_token_note(self.relay_token.0.as_deref(), self.relay_token.1, crate::db::now());
+                w
+            })
+        })
     }
 
     pub(crate) async fn sever_revoked(&self) {
@@ -412,7 +437,7 @@ impl Ctx {
 /// fixtures (R2d decision 13).
 fn judge_r1(hello: &Hello) -> Result<Welcome, Refuse> {
     if hello.proto == proto::VERSION {
-        return Ok(Welcome { worker: cli::code_name(&hostname()), release: link::release(), proto: hello.proto, update: None });
+        return Ok(Welcome { worker: cli::code_name(&hostname()), release: link::release(), proto: hello.proto, update: None, relay_token: None });
     }
     Err(Refuse {
         kind: "no_updater".into(),
@@ -1019,6 +1044,13 @@ pub(crate) async fn serve_with(root: &Path, listen: Listen, tuning: Tuning, read
         Listen::Bound(l) => (l, vec![]),
         Listen::FromProfile => (vec![], files::listen(root)?),
     };
+    let relay_token = relay.as_ref().filter(|c| c.token.is_some()).map_or((None, None), |c| (c.token_id.clone(), c.token_expires_at));
+    if let (id, Some(at)) = (&relay_token.0, relay_token.1) {
+        let now = crate::db::now();
+        if relay_token_note(id.as_deref(), Some(at), now).is_some() {
+            log(&relay_token_log(id.as_deref(), at, now));
+        }
+    }
     if relay.is_none() && listeners.is_empty() && addrs.is_empty() {
         bail!("nothing to serve: run `dat worker connector relay init <url>`, or set connector.listen in config/local/worker/profile.yaml");
     }
@@ -1046,6 +1078,7 @@ pub(crate) async fn serve_with(root: &Path, listen: Listen, tuning: Tuning, read
         update: update.clone(),
         ready: watch::channel(update.is_none()).0,
         judge,
+        relay_token,
     });
     let c = ctx.clone();
     // An unreadable file was logged, and admits nobody until it reads again.
@@ -1441,6 +1474,16 @@ mod tests {
         let e = tokio::time::timeout(Duration::from_secs(5), serve(d.path(), Listen::FromProfile, Tuning::default())).await.unwrap().unwrap_err();
         assert!(e.to_string().starts_with("nothing to serve"), "{e:#}");
         assert!(!format!("{e:#}").contains(cfg.token.as_deref().unwrap()));
+    }
+
+    #[test]
+    fn relay_token_note_warns_within_14_days() {
+        let now = 1_900_000_000;
+        assert_eq!(relay_token_note(Some("t1"), None, now), None);
+        assert_eq!(relay_token_note(Some("t1"), Some(now + 15 * 86_400), now), None);
+        assert_eq!(relay_token_note(Some("t1"), Some(now + 3 * 86_400), now), Some(json!({"id": "t1", "expires_at": now + 3 * 86_400})));
+        assert_eq!(relay_token_note(None, Some(now - 1), now), Some(json!({"id": null, "expires_at": now - 1})));
+        assert!(relay_token_note(Some("t1"), Some(now + RELAY_TOKEN_WARN), now).is_some(), "14 days exactly");
     }
 
     /// A revocation's entry point (Tasks 5-6): the key's pumps close with 4401, and `sever`

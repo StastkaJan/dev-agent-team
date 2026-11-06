@@ -116,6 +116,8 @@ pub struct ToolConn {
     /// A paired worker's release and update state from its welcome; `None` for ssh and `command:`.
     pub release: Option<String>,
     pub update: Option<serde_json::Value>,
+    /// A paired worker's relay token about to expire (decision 7): `{"id", "expires_at"}`.
+    pub relay_token: Option<serde_json::Value>,
     tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
     stderr: Arc<Mutex<Vec<u8>>>,
@@ -147,6 +149,7 @@ impl ToolConn {
             c.via = Some(o.via);
             c.release = o.welcome.release;
             c.update = o.welcome.update;
+            c.relay_token = o.welcome.relay_token;
             return Ok(c);
         }
         Self::open_redacting(name, &w.transport_argv(), client, transport_secrets(w)).await
@@ -241,7 +244,7 @@ impl ToolConn {
                 }
             }
         });
-        let mut c = ToolConn { worker, rtt: Duration::ZERO, via: None, release: None, update: None, tx, rx, stderr, secrets: vec![], tail_cap: STDERR_TAIL, asked: 0,
+        let mut c = ToolConn { worker, rtt: Duration::ZERO, via: None, release: None, update: None, relay_token: None, tx, rx, stderr, secrets: vec![], tail_cap: STDERR_TAIL, asked: 0,
             _child: child, tasks: vec![writer.abort_handle(), reader.abort_handle()] };
         let sent = Instant::now();
         c.send(Msg::Ping(1)).await?;

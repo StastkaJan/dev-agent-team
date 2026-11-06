@@ -490,6 +490,9 @@ pub struct WorkerStatus {
     /// A paired worker's open update attempt: `{state, to, mode, waiting_for?, retrying?}`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update: Option<Value>,
+    /// A paired worker's relay token about to expire, from its welcome: `{id, expires_at}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_token: Option<Value>,
 }
 
 impl WorkerStatus {
@@ -598,6 +601,7 @@ pub async fn probe(root: &Path, name: &str, w: &Worker, args: &StatusArgs, own: 
     s.via = c.via.map(|v| v.as_str().to_string());
     s.release = c.release.clone();
     s.update = c.update.clone();
+    s.relay_token = c.relay_token.clone();
     match tokio::time::timeout_at(deadline, c.status(args)).await {
         Err(_) => s.error = Some(late()),
         Ok(Err(e)) => s.error = Some(format!("{e:#}")),
@@ -704,11 +708,19 @@ pub fn update_text(u: &Value) -> String {
     }
 }
 
+/// "relay token expires 2026-11-20" / "relay token expired 2026-11-01" (UTC days); none without an expiry.
+pub fn relay_token_text(v: &Value, now: i64) -> Option<String> {
+    let at = v["expires_at"].as_i64()?;
+    let verb = if at <= now { "expired" } else { "expires" };
+    Some(format!("relay token {verb} {}", dat_org::day::utc_day(at)))
+}
+
 /// One line about a worker, for `dat worker status`, setup and doctor.
 pub fn summary(s: &WorkerStatus) -> String {
     let drain = if s.drain { "; draining" } else { "" };
+    let token = s.relay_token.as_ref().and_then(|v| relay_token_text(v, crate::db::now())).map_or(String::new(), |t| format!("; {t}"));
     let Some(c) = &s.capacity else {
-        return format!("{}: {}{drain}", if s.reachable { "reachable, no status" } else { "unreachable" }, s.error.as_deref().unwrap_or("?"));
+        return format!("{}: {}{token}{drain}", if s.reachable { "reachable, no status" } else { "unreachable" }, s.error.as_deref().unwrap_or("?"));
     };
     let gib = crate::stack::gib;
     let docker = c.docker.as_deref().map_or("no Docker".to_string(), |v| format!("Docker {v}"));
@@ -735,7 +747,7 @@ pub fn summary(s: &WorkerStatus) -> String {
     if failing > 0 {
         line += &format!("; {failing} check(s) fail (`dat worker check {}`)", s.name);
     }
-    line + drain
+    line + &token + drain
 }
 #[cfg(test)]
 mod tests {
@@ -745,6 +757,23 @@ mod tests {
 
     fn seen(cap: Option<Capacity>, error: Option<&str>) -> WorkerStatus {
         WorkerStatus { name: "desk".into(), jobs: 3, reachable: cap.is_some(), rtt_ms: Some(4), error: error.map(String::from), capacity: cap, drain: false, stale_images: vec![], ..Default::default() }
+    }
+
+    #[test]
+    fn a_paired_row_warns_about_the_relay_token() {
+        let now = crate::db::now();
+        let day = |at: i64| dat_org::day::utc_day(at);
+        let cap = Capacity { version: "checkout-1".into(), ..Default::default() };
+        let row = |cap: Option<Capacity>, at: i64| WorkerStatus { paired: true, reachable: true, relay_token: Some(json!({"expires_at": at})), ..seen(cap, Some("x")) };
+        let soon = now + 3 * 86_400;
+        let s = summary(&row(Some(cap.clone()), soon));
+        assert!(s.ends_with(&format!("; relay token expires {}", day(soon))), "{s}");
+        let s = summary(&row(Some(cap.clone()), now - 86_400));
+        assert!(s.ends_with(&format!("; relay token expired {}", day(now - 86_400))), "{s}");
+        let s = summary(&row(None, soon));
+        assert!(s.starts_with("reachable, no status") && s.contains(&format!("relay token expires {}", day(soon))), "{s}");
+        assert_eq!(relay_token_text(&json!({"id": "t"}), now), None, "no expiry, no text");
+        assert!(!summary(&seen(Some(cap), None)).contains("relay token"));
     }
 
     #[test]

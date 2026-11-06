@@ -55,6 +55,9 @@ pub struct Welcome {
     /// The open update attempt (R2d decision 9): `{"state", "to", "mode", "waiting_for"?}`; absent without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<Value>,
+    /// Decision 7: `{"id", "expires_at"}` when the worker's relay token expires within 14 days or has expired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_token: Option<Value>,
 }
 
 /// A refusal kind of spec §8 and its fields; `extra` keeps the kind's own (`to`, `waiting_for`, …).
@@ -785,7 +788,7 @@ pub(crate) mod tests {
         assert_eq!(j(&h), with_arch, "arch round-trips");
         let r1: Ctl = serde_json::from_value(json!({"hello": {"proto": 3, "release": "0.1.0", "images": {}}})).unwrap();
         assert!(matches!(r1, Ctl::Hello(Hello { arch: None, .. })), "an R1 laptop's hello has no arch");
-        assert_eq!(j(&Ctl::Welcome(Welcome { worker: "desk-pc".into(), release: None, proto: 3, update: None })), json!({"welcome": {"worker": "desk-pc", "release": null, "proto": 3}}));
+        assert_eq!(j(&Ctl::Welcome(Welcome { worker: "desk-pc".into(), release: None, proto: 3, update: None, relay_token: None })), json!({"welcome": {"worker": "desk-pc", "release": null, "proto": 3}}));
         let r: Ctl = serde_json::from_value(json!({"refuse": {"kind": "updating", "detail": "", "to": "0.1.0-alpha.7", "waiting_for": 2}})).unwrap();
         let Ctl::Refuse(r) = r else { panic!() };
         assert_eq!((r.kind.as_str(), r.extra["waiting_for"].as_u64()), ("updating", Some(2)));
@@ -1003,7 +1006,7 @@ pub(crate) mod tests {
     async fn client_hello_takes_a_welcome_a_refusal_or_times_out() {
         let (mut laptop, mut worker) = secure_pair().await;
         let hello = Hello { proto: 3, ..Default::default() };
-        let w = Welcome { worker: "desk-pc".into(), release: None, proto: 3, update: None };
+        let w = Welcome { worker: "desk-pc".into(), release: None, proto: 3, update: None, relay_token: None };
         let answer = Ctl::Welcome(w.clone());
         let srv = tokio::spawn(async move {
             assert_eq!(recv_ctl(&mut worker).await.unwrap(), Some(Ctl::Hello(Hello { proto: 3, ..Default::default() })));
@@ -1086,7 +1089,7 @@ pub(crate) mod tests {
 
     async fn welcome(s: &mut WorkerEnd) {
         assert!(matches!(recv_ctl(s).await.unwrap(), Some(Ctl::Hello(_))));
-        send_ctl(s, &Ctl::Welcome(Welcome { worker: "w".into(), release: None, proto: 3, update: None })).await.unwrap();
+        send_ctl(s, &Ctl::Welcome(Welcome { worker: "w".into(), release: None, proto: 3, update: None, relay_token: None })).await.unwrap();
     }
 
     /// Reads (pings, EOFs, bytes) until the laptop's side is gone.

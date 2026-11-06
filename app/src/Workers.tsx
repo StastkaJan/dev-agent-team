@@ -18,6 +18,8 @@ interface WorkerStatus {
   name: string; drain: boolean; jobs: number; reachable: boolean; rtt_ms?: number; error?: string; capacity?: Capacity;
   paired?: boolean; via?: "direct" | "relay";
   release?: string | null; update?: WorkerUpdate;
+  /** A paired worker's relay token that expires within 14 days, or has expired (from its welcome). */
+  relay_token?: { id?: string | null; expires_at: number };
 }
 /** A paired worker's open update attempt; `state` may be one this app doesn't know (a newer worker). */
 interface WorkerUpdate { state: string; to: string; mode: string; waiting_for?: number; retrying?: boolean }
@@ -50,17 +52,27 @@ const gib = (b: number) => `${(b / 2 ** 30).toFixed(1)} GiB`;
 const blank = (): WorkerRow => ({ name: "", ssh: null, root: "~/dat-worker", jobs: 3, drain: false, command: null });
 const MARK: Record<string, string> = { run: "…", ok: "✓", warn: "!", fail: "✗", info: "·" };
 
+/** The relay token's warning: the worker's owner swaps the token there. */
+function RelayTokenLine({ t }: { t?: WorkerStatus["relay_token"] }) {
+  if (!t) return null;
+  const at = t.expires_at * 1000;
+  const day = new Date(at).toISOString().slice(0, 10);
+  return <div className="settings-warning">Relay token {at <= Date.now() ? "expired" : "expires"} {day}: ask an org admin for a new machine token, then run <code>dat worker connector relay token --token-file &lt;file&gt;</code> on the worker.</div>;
+}
+
 function StatusCell({ s }: { s?: WorkerStatus }) {
   if (!s) return <span className="muted">Checking…</span>;
   const c = s.capacity;
   if (!c || c.error) return <div className="settings-worker-status">
     <div><span className="dot down" />{s.reachable ? "Reachable, no status" : "Unreachable"}</div>
     <div className="muted small">{s.error ?? c?.error}</div>
+    <RelayTokenLine t={s.relay_token} />
   </div>;
   const failing = c.checks.filter((x) => !x.ok);
   return <div className="settings-worker-status">
     <div><span className="dot up" />Reachable{s.via ? ` · via ${s.via}` : ""} · {s.rtt_ms} ms · dat {s.release ?? c.version}</div>
     {s.update && <div className="muted">{updateText(s.update)}</div>}
+    <RelayTokenLine t={s.relay_token} />
     <div className="muted">{c.docker ? `Docker ${c.docker}` : "No Docker"} · {c.sysbox ? "Sysbox" : "no Sysbox"} · boxes {c.boxes.running}/{c.boxes.max} ({gib(c.boxes.used)} of {gib(c.boxes.budget)}) · jobs {c.jobs.mine}/{s.jobs}{c.jobs.running > c.jobs.mine ? ` (${c.jobs.running} on the worker)` : ""}</div>
     {Object.keys(c.repos).length > 0 && <div>{Object.entries(c.repos).map(([n, r]) =>
       <span key={n} className={r.ok ? "settings-configured" : "settings-warning"} title={r.why}>{r.ok ? "✓" : "✗"} {n} </span>)}</div>}
@@ -331,7 +343,7 @@ export default function Workers({ active }: { active: boolean }) {
       <h4>Pair a PC that you can’t reach over SSH</h4>
       <ol>
         <li>On the PC, run <code>loginctl enable-linger</code>, so the worker keeps running after you log out. Then unpack this laptop’s release tarball and run <code>&lt;unpacked&gt;/dev-agent-team/target/release/dat --root /home/owner/dat-worker worker setup --local --systemd</code>. It installs dat, builds its images and starts the worker and its connector.</li>
-        <li>Still on the PC, naming its worker root: <code>dat --root /home/owner/dat-worker worker connector relay init &lt;relay url&gt;</code>. The tarball puts no <code>dat</code> on PATH: here and below, <code>dat</code> is the installed one, <code>~/.local/share/dat-worker/current/dev-agent-team/target/release/dat</code> (its home is elsewhere when <code>DAT_WORKER_HOME</code> or <code>XDG_DATA_HOME</code> is set).</li>
+        <li>Still on the PC, naming its worker root: <code>dat --root /home/owner/dat-worker worker connector relay init &lt;relay url&gt; --token-file &lt;file&gt;</code> (the machine token from your org admin, for the hosted relay; leave <code>--token-file</code> out for a relay of your own). The tarball puts no <code>dat</code> on PATH: here and below, <code>dat</code> is the installed one, <code>~/.local/share/dat-worker/current/dev-agent-team/target/release/dat</code> (its home is elsewhere when <code>DAT_WORKER_HOME</code> or <code>XDG_DATA_HOME</code> is set).</li>
         <li>Then: <code>dat --root /home/owner/dat-worker worker pair</code>. It prints a code.</li>
         <li>Here: <strong>Pair a worker…</strong>, paste the code, then read the fingerprint it shows to the PC’s owner, who confirms it there.</li>
       </ol>

@@ -174,6 +174,8 @@ impl Judge {
                 release: self.own().map(|v| v.as_str()),
                 proto: self.side.proto,
                 update: info.and_then(|i| serde_json::to_value(i).ok()),
+                // The connector's `Ctx::answer` fills it in.
+                relay_token: None,
             })),
             Reply::Refuse { kind, detail, extra } => Some(Err(Refuse { kind, detail, extra })),
             Reply::Close => None,

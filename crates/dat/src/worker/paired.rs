@@ -226,6 +226,26 @@ mod tests {
         assert_eq!(c.update, None);
     }
 
+    /// Decision 7: a relay token expiring within 14 days travels in the welcome; none without one.
+    #[tokio::test]
+    async fn a_welcome_reports_a_relay_token_about_to_expire() {
+        let (laptop, mut w) = (tempfile::tempdir().unwrap(), PairedWorker::start(true).await);
+        w.admit(&laptop_key(laptop.path()).unwrap(), "laptop").await;
+        let tool = crate::profile::Worker { ssh: None, root: "/w".into(), jobs: 1, drain: false, command: None, paired: Some(entry(&w, true, true)) };
+        let c = crate::worker::client::ToolConn::connect(laptop.path(), "desk", &tool, "x").await.unwrap();
+        assert_eq!(c.relay_token, None, "a fresh worker has no token");
+        drop(c);
+        w.stop_connector().await;
+        let at = crate::db::now() + 86_400;
+        let tf = dat_org::wire::TokenFile { token: dat_org::token::new_token("oaaaaaaaaaaaa"), id: Some("tabcdefghijkl".into()),
+                                            org_id: None, handle: Some("machine-desk".into()), expires_at: Some(at) };
+        crate::worker::connector::cli::relay_token(w.root.path(), &tf).unwrap();
+        w.start_connector().await;
+        let c = crate::worker::client::ToolConn::connect(laptop.path(), "desk", &tool, "x").await.unwrap();
+        let note = c.relay_token.clone().expect("the welcome names the token");
+        assert_eq!((note["expires_at"].as_i64(), note["id"].as_str()), (Some(at), Some("tabcdefghijkl")));
+    }
+
     #[tokio::test]
     async fn an_unpaired_laptop_gets_unpaired_and_a_bad_pin_key_mismatch() {
         let (laptop, w) = (tempfile::tempdir().unwrap(), PairedWorker::start(true).await);
