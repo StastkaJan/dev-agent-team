@@ -10,6 +10,14 @@ use std::sync::{Arc, Mutex};
 
 /// The service refuses a counter above 2^53 (exact in every JSON reader): one is never sent.
 const MAX_COUNTER: u64 = 1 << 53;
+/// Distinct (token, prefix) counters a day holds; past it, a token's new prefixes are counted
+/// under `OVERFLOW_PREFIX` (one more counter per token at most).
+pub const MAX_DAY_COUNTERS: usize = 10_000;
+/// Where a day over `MAX_DAY_COUNTERS` counts a token's other rooms: 6 base64url characters
+/// (the service takes it as any other prefix).
+pub const OVERFLOW_PREFIX: &str = "------";
+/// Finished days kept until the service stores them; past it, the oldest is dropped.
+pub const MAX_UNSENT_DAYS: usize = 32;
 
 /// (token id, room prefix) → [bytes_in, bytes_out, splices]; ordered, so batches are stable.
 type Counters = BTreeMap<(String, String), [u64; 3]>;
@@ -21,6 +29,12 @@ pub struct Days {
     today: Option<(String, Counters)>,
     /// Finished days, each its final report, until the service stored all of it.
     unsent: Vec<UsageReport>,
+    /// Today's counters, as they are now, were stored by the service: not posted again.
+    today_stored: bool,
+    /// Today went over `MAX_DAY_COUNTERS` (logged once a day).
+    today_full: bool,
+    /// Bumped by every change: unchanged usage isn't written again.
+    rev: u64,
 }
 
 /// This relay's usage counters. Cheap to clone; `Debug` prints counts only.
@@ -74,9 +88,13 @@ impl Days {
         if self.today.as_ref().is_some_and(|(d, _)| d == day) {
             return;
         }
+        self.rev += 1;
+        self.today_stored = false;
+        self.today_full = false;
         if let Some((d, c)) = self.today.take() {
             if !c.is_empty() {
                 self.unsent.push(report(&self.relay_id, &d, &c));
+                self.cap_unsent();
             }
         }
         let again = self
@@ -86,6 +104,23 @@ impl Days {
         let counters = again.map_or_else(Counters::new, |i| counters_of(self.unsent.remove(i)));
         self.today = Some((day.to_string(), counters));
     }
+
+    /// At most `MAX_UNSENT_DAYS` unsent days: the oldest go, each with a log line.
+    fn cap_unsent(&mut self) {
+        while self.unsent.len() > MAX_UNSENT_DAYS {
+            let Some(oldest) =
+                (0..self.unsent.len()).min_by(|&a, &b| self.unsent[a].day.cmp(&self.unsent[b].day))
+            else {
+                return;
+            };
+            let r = self.unsent.remove(oldest);
+            eprintln!(
+                "admission: usage of {} dropped unsent ({} counters): over {MAX_UNSENT_DAYS} days unsent",
+                r.day,
+                r.counters.len()
+            );
+        }
+    }
 }
 
 impl Usage {
@@ -94,6 +129,9 @@ impl Usage {
             relay_id,
             today: None,
             unsent: Vec::new(),
+            today_stored: false,
+            today_full: false,
+            rev: 0,
         })))
     }
 
@@ -106,7 +144,8 @@ impl Usage {
     }
 
     /// Adds to (token, prefix)'s counters for `day`; a new day moves the old day's counters to
-    /// `unsent` first.
+    /// `unsent` first. A day already holding `MAX_DAY_COUNTERS` counts a new prefix under
+    /// (token, `OVERFLOW_PREFIX`).
     pub fn add(
         &self,
         day: &str,
@@ -118,15 +157,33 @@ impl Usage {
     ) {
         let mut d = self.lock();
         d.roll(day);
-        let Some((_, counters)) = d.today.as_mut() else {
+        d.rev += 1;
+        d.today_stored = false;
+        let Days {
+            today, today_full, ..
+        } = &mut *d;
+        let Some((day, counters)) = today.as_mut() else {
             return;
         };
-        let e = counters
-            .entry((token_id.to_string(), room_prefix.to_string()))
-            .or_default();
+        let mut key = (token_id.to_string(), room_prefix.to_string());
+        if counters.len() >= MAX_DAY_COUNTERS && !counters.contains_key(&key) {
+            if !*today_full {
+                *today_full = true;
+                eprintln!(
+                    "admission: usage of {day} holds {MAX_DAY_COUNTERS} counters; each token's other rooms count under {OVERFLOW_PREFIX}"
+                );
+            }
+            key.1 = OVERFLOW_PREFIX.to_string();
+        }
+        let e = counters.entry(key).or_default();
         for (v, n) in e.iter_mut().zip([bytes_in, bytes_out, splices]) {
             *v = v.saturating_add(n).min(MAX_COUNTER);
         }
+    }
+
+    /// Bumped by every change of the counters or of what is unsent.
+    pub fn rev(&self) -> u64 {
+        self.lock().rev
     }
 
     /// The reports to post now: every unsent day, then today's cumulative counters (rolled
@@ -141,10 +198,37 @@ impl Usage {
         out
     }
 
+    /// What a reporting round posts: `reports`, less today's when the service already stored
+    /// it as it is now. Today first (the one that grows), then the unsent days, oldest first.
+    pub fn to_post(&self, day: &str) -> Vec<UsageReport> {
+        let mut out = self.reports(day);
+        let d = self.lock();
+        if d.today_stored {
+            if let Some((t, _)) = &d.today {
+                out.retain(|r| r.day != *t);
+            }
+        }
+        let today = |r: &UsageReport| r.day == day;
+        out.sort_by(|a, b| today(b).cmp(&today(a)).then_with(|| a.day.cmp(&b.day)));
+        out
+    }
+
     /// A report was stored by the service: an unsent day is dropped when `r` is all of it;
-    /// today's stays (it grows, and is posted every round).
+    /// today's stays (it grows), and isn't posted again until it changes.
     pub fn sent(&self, r: &UsageReport) {
-        self.lock().unsent.retain(|u| u != r);
+        let mut d = self.lock();
+        let before = d.unsent.len();
+        d.unsent.retain(|u| u != r);
+        if d.unsent.len() != before {
+            d.rev += 1;
+        }
+        let is_today = d
+            .today
+            .as_ref()
+            .is_some_and(|(day, c)| report(&d.relay_id, day, c) == *r);
+        if is_today {
+            d.today_stored = true;
+        }
     }
 
     /// For admission.json: (relay id, today's report, the unsent days).
@@ -160,7 +244,11 @@ impl Usage {
         let mut d = self.lock();
         d.relay_id = relay_id;
         d.unsent = unsent;
+        d.cap_unsent();
         d.today = today.map(|r| (r.day.clone(), counters_of(r)));
+        d.today_stored = false;
+        d.today_full = false;
+        d.rev += 1;
     }
 }
 
@@ -314,6 +402,103 @@ mod tests {
         let rs = u.reports(D2);
         assert_eq!(rs.len(), 2);
         assert_eq!(rs[0].counters[0].bytes_in, 4);
+    }
+
+    fn day(i: i64) -> String {
+        dat_org::day::utc_day(1_900_000_000 + i * 86_400)
+    }
+
+    #[test]
+    fn a_day_holds_at_most_max_day_counters_then_each_token_overflows() {
+        let u = Usage::new("relay1".into());
+        for i in 0..MAX_DAY_COUNTERS {
+            u.add(D1, "t1", &format!("P{i:05}"), 1, 0, 0);
+        }
+        // Past the cap, a known counter still grows; new prefixes fold per token.
+        u.add(D1, "t1", "P00000", 1, 0, 0);
+        for p in ["XXXXX1", "XXXXX2", "XXXXX3"] {
+            u.add(D1, "t1", p, 2, 0, 1);
+        }
+        u.add(D1, "t2", "XXXXX1", 5, 0, 1);
+        let r = u.reports(D1).remove(0);
+        assert_eq!(r.counters.len(), MAX_DAY_COUNTERS + 2);
+        let find = |t: &str, p: &str| {
+            r.counters
+                .iter()
+                .find(|c| c.token_id == t && c.room_prefix == p)
+                .cloned()
+        };
+        assert_eq!(find("t1", "P00000").unwrap().bytes_in, 2);
+        assert_eq!(
+            find("t1", OVERFLOW_PREFIX),
+            Some(counter("t1", OVERFLOW_PREFIX, 6, 0, 3))
+        );
+        assert_eq!(
+            find("t2", OVERFLOW_PREFIX),
+            Some(counter("t2", OVERFLOW_PREFIX, 5, 0, 1))
+        );
+        assert!(find("t1", "XXXXX1").is_none());
+        // A new day starts empty.
+        u.add(D2, "t1", "XXXXX1", 1, 0, 0);
+        assert_eq!(
+            u.reports(D2)[1].counters,
+            vec![counter("t1", "XXXXX1", 1, 0, 0)]
+        );
+    }
+
+    #[test]
+    fn at_most_max_unsent_days_are_kept_the_oldest_go() {
+        let u = Usage::new("relay1".into());
+        let n = MAX_UNSENT_DAYS as i64 + 8;
+        for i in 0..n {
+            u.add(&day(i), "t1", "AAAAAA", 1, 0, 0);
+        }
+        let rs = u.reports(&day(n));
+        assert_eq!(rs.len(), MAX_UNSENT_DAYS);
+        assert_eq!(rs[0].day, day(8), "the 8 oldest were dropped");
+        assert_eq!(rs.last().unwrap().day, day(n - 1));
+        // A restored file is capped too.
+        let (id, today, mut unsent) = u.to_state();
+        let mut older = rs[0].clone();
+        older.day = day(-1);
+        unsent.push(older);
+        let v = Usage::new("x".into());
+        v.restore(id, today, unsent);
+        let back = v.reports(&day(n));
+        assert_eq!(back.len(), MAX_UNSENT_DAYS);
+        assert!(back.iter().all(|r| r.day != day(-1)));
+    }
+
+    #[test]
+    fn a_stored_today_is_not_posted_again_until_it_changes() {
+        let u = Usage::new("relay1".into());
+        u.add(D1, "t1", "AAAAAA", 1, 0, 0);
+        u.add(D2, "t1", "AAAAAA", 2, 0, 0);
+        // Today first, then the unsent days.
+        let rs = u.to_post(D2);
+        assert_eq!(
+            rs.iter().map(|r| r.day.as_str()).collect::<Vec<_>>(),
+            vec![D2, D1]
+        );
+        u.sent(&rs[0]);
+        let rev = u.rev();
+        assert_eq!(
+            u.to_post(D2),
+            vec![rs[1].clone()],
+            "today is stored as it is"
+        );
+        assert_eq!(u.rev(), rev, "taking reports changes nothing");
+        assert_eq!(u.reports(D2).len(), 2, "reports still lists today");
+        u.sent(&rs[1]);
+        assert!(u.to_post(D2).is_empty());
+        assert_ne!(u.rev(), rev, "an unsent day went");
+        let rev = u.rev();
+        u.add(D2, "t1", "AAAAAA", 1, 0, 0);
+        assert_ne!(u.rev(), rev);
+        assert_eq!(u.to_post(D2)[0].counters[0].bytes_in, 3);
+        // An older report of today doesn't count as today's stored.
+        u.sent(&rs[0]);
+        assert_eq!(u.to_post(D2).len(), 1);
     }
 
     #[test]

@@ -340,8 +340,9 @@ async fn fetch_loop(tokens: &Tokens, cfg: &TokensConfig, http: &reqwest::Client)
     }
 }
 
-/// One reporting round: every report of `usage.reports(day)` in batches of `batch` counters; a
-/// report is `sent` once each of its batches was stored or refused (decision 13). It stops at
+/// One reporting round: every report of `usage.to_post(day)` (today first, and not when the
+/// service stored it as it is) in batches of `batch` counters; a report is `sent` once each of
+/// its batches was stored or refused (decision 13). It stops at
 /// the first batch that failed or was too large: the rest wait for the next round. Returns the
 /// round's state line and the refusals (each "<day> batch <i>: <why>").
 async fn report_round(
@@ -354,7 +355,7 @@ async fn report_round(
     let usage = tokens.usage();
     let day = dat_org::day::utc_day(tokens.now());
     let mut refused = Vec::new();
-    for r in usage.reports(&day) {
+    for r in usage.to_post(&day) {
         for (i, b) in batches(&r, *batch).iter().enumerate() {
             match post(http, url, key, b).await {
                 Posted::Stored => {}
@@ -387,6 +388,7 @@ async fn report_loop(tokens: &Tokens, cfg: &TokensConfig, http: &reqwest::Client
     let mut last: Option<String> = Some("admission: usage posted".into());
     let mut last_refused: Vec<String> = Vec::new();
     let mut last_save: Option<String> = None;
+    let mut saved_rev: Option<u64> = None;
     loop {
         tick.tick().await;
         let (state, refused) = report_round(tokens, &url, &cfg.key, http, &mut batch).await;
@@ -398,7 +400,15 @@ async fn report_loop(tokens: &Tokens, cfg: &TokensConfig, http: &reqwest::Client
             eprintln!("{state}");
             last = Some(state);
         }
-        save(tokens, &cfg.state_file, &mut last_save).await;
+        // Unchanged usage (nothing added, nothing acknowledged) isn't written again; a failed
+        // save is retried.
+        let rev = tokens.usage().rev();
+        if saved_rev != Some(rev) || last_save.is_some() {
+            save(tokens, &cfg.state_file, &mut last_save).await;
+            if last_save.is_none() {
+                saved_rev = Some(rev);
+            }
+        }
     }
 }
 
