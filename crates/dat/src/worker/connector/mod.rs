@@ -382,11 +382,15 @@ impl Ctx {
     /// `refresh`): whichever refresh saw a removal, nothing of a removed key stays connected.
     /// The hello's answer: `judge.on_hello`, or R1's answer when there is no judge (R1's test fixtures). `None`: the
     /// link closes without a welcome (the barrier is closed and nothing is to be told), and the laptop retries.
-    async fn answer(self: &Arc<Self>, hello: &Hello) -> Option<Result<Welcome, Refuse>> {
+    async fn answer(self: &Arc<Self>, hello: &Hello, key: &[u8]) -> Option<Result<Welcome, Refuse>> {
         // Closed until recovery resumed, and again while a draining attempt's drain is lost to a daemon restart.
         let recovering = !*self.ready.borrow() || self.update.as_ref().is_some_and(|u| u.drain_lost());
         match &self.judge {
-            Some(j) => j.on_hello(hello, recovering).await,
+            Some(j) => {
+                // Still a controller, as the refreshed set has it right before the hello's side effects.
+                let (allowed, key) = (self.allowed.subscribe(), key.to_vec());
+                j.on_hello(hello, recovering, Arc::new(move || allowed.borrow().contains_key(&key))).await
+            }
             None if recovering => None,
             None => Some(judge_r1(hello)),
         }
@@ -461,7 +465,14 @@ async fn admission<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(ctx: &Arc
         dat_remote::noise::Link::refuse(s.link_mut(), "unknown controller").await;
         bail!("unknown controller");
     }
-    let welcome = match ctx.answer(&hello).await {
+    let answer = ctx.answer(&hello, &key).await;
+    // Revoked while its hello was judged: told as any unknown controller is, whatever the answer was.
+    let known = ctx.allowed.borrow().get(&key).cloned();
+    let Some(name) = known else {
+        dat_remote::noise::Link::refuse(s.link_mut(), "unknown controller").await;
+        bail!("unknown controller");
+    };
+    let welcome = match answer {
         Some(Ok(w)) => w,
         Some(Err(r)) => {
             ctx.refused(format!("refused {}: {}", noise::fingerprint(&key), r.detail));
@@ -470,12 +481,6 @@ async fn admission<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(ctx: &Arc
         }
         // The barrier is closed with nothing to tell: as R1's connector with its daemon down.
         None => bail!("{}: no welcome yet (the daemon doesn't answer, or the update is recovering)", noise::fingerprint(&key)),
-    };
-    // Revoked while its hello was judged.
-    let known = ctx.allowed.borrow().get(&key).cloned();
-    let Some(name) = known else {
-        dat_remote::noise::Link::refuse(s.link_mut(), "unknown controller").await;
-        bail!("unknown controller");
     };
     // No daemon: close without a welcome, and the laptop retries (its daemon is restarting).
     let mut sock = UnixStream::connect(connector_socket_path(&ctx.root)).await.context("the daemon's connector.sock")?;
@@ -3171,5 +3176,26 @@ mod tests {
         b.unwrap_or_else(|e| panic!("{e:#}"));
         assert!(gate.entered.load(Ordering::SeqCst) >= 1, "the labels were read");
         assert_eq!(gate.most.load(Ordering::SeqCst), 1, "one read in flight for both hellos");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_revoked_while_its_hello_is_judged_changes_nothing() {
+        let (fx, w, laptop) = cold_labels().await;
+        let gate = LabelGate::install(&fx.docker);
+        let before = fx.state();
+        // A newer compatible laptop: judged, it would record `asked` and start an optional update.
+        let hello = laptop_hello("0.3.0", &fx.side("0.2.0"));
+        let eps = w.endpoints(true, false);
+        let (opened, ()) = tokio::join!(w.open_with(&laptop, &eps, &hello), async {
+            eventually(|| gate.entered.load(Ordering::SeqCst) >= 1).await;
+            files::controllers(&files::dir(w.root.path())).remove_key(&laptop.public).unwrap();
+            w.ctx().refresh().unwrap();
+            gate.release().await;
+        });
+        let e = opened.err().expect("refused");
+        assert!(e.chain().any(|c| c.downcast_ref::<dat_remote::ws::Refused>().is_some_and(|r| r.0 == "unknown controller")), "{e:#}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(fx.state(), before, "no `asked`, no attempt");
+        assert!(fx.fetch.asked.lock().unwrap().is_empty(), "no driver fetched anything");
     }
 }

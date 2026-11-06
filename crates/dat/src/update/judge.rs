@@ -49,6 +49,10 @@ impl Said {
     }
 }
 
+/// Whether the laptop whose hello is judged is still a controller (its key in the connector's current allowed set),
+/// asked under state.lock right before anything its hello causes is written.
+pub type Fence = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// `state.previous` and its side, when it is installed whole.
 type PreviousSide = (Option<String>, Option<(Release, Side)>);
 
@@ -126,8 +130,9 @@ impl Judge {
     /// Snapshot (state.json, settings, installing, the barrier, the sides, `waiting_for`), `decide`, then the action
     /// with `try_request` / the abandon / a best-effort `asked` (decision 8), and decision 10 for an incompatible
     /// laptop only. Never blocks on a lock. `None`: `Reply::Close` (the connector closes the link without a welcome).
-    /// `recovering`: R2c's admission barrier is closed.
-    pub async fn on_hello(self: &Arc<Self>, hello: &Hello, recovering: bool) -> Option<Result<Welcome, Refuse>> {
+    /// `recovering`: R2c's admission barrier is closed. `still`: the laptop is still a controller; when it no longer
+    /// is, nothing of its hello is written or started.
+    pub async fn on_hello(self: &Arc<Self>, hello: &Hello, recovering: bool, still: Fence) -> Option<Result<Welcome, Refuse>> {
         let (me, h) = (self.clone(), hello.clone());
         let (answer, s) = match tokio::task::spawn_blocking(move || me.judge(&h, recovering)).await {
             Ok(judged) => judged?,
@@ -137,9 +142,9 @@ impl Judge {
             }
         };
         if let Some(r) = answer.asked {
-            self.ask(r).await;
+            self.ask(r, still.clone()).await;
         }
-        match self.act(answer.reply, answer.action, &s).await {
+        match self.act(answer.reply, answer.action, &s, still).await {
             Reply::Welcome(info) => Some(Ok(Welcome {
                 worker: crate::worker::connector::cli::code_name(&crate::worker::hostname()),
                 release: self.own().map(|v| v.as_str()),
@@ -273,14 +278,17 @@ impl Judge {
         std::thread::Builder::new().name("dat-hello-labels".into()).spawn(read).map(drop).map_err(|e| anyhow::anyhow!("can't start the label read: {e}"))
     }
 
-    /// Decision 8: `asked = r`, best effort (skipped when state.lock is busy).
-    async fn ask(&self, r: String) {
+    /// Decision 8: `asked = r`, best effort (skipped when state.lock is busy, or the laptop was revoked).
+    async fn ask(&self, r: String, still: Fence) {
         if self.updater.is_none() {
             return;
         }
         let l = self.layout.clone();
         let wrote = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             let Some(_held) = state::try_lock(&l)? else { return Ok(()) };
+            if !still() {
+                return Ok(());
+            }
             let mut s = state::read(&l)?;
             if s.asked.as_deref() != Some(r.as_str()) && s.current.as_deref() != Some(r.as_str()) {
                 s.asked = Some(r);
@@ -298,7 +306,7 @@ impl Judge {
     /// the answer it comes to: a compatible laptop keeps its welcome at once, `welcome.update` from the snapshot
     /// (decision 3); an incompatible one waits up to `ACTION_WAIT` and is told what happened (decision 10), or, when
     /// the action is still running, `updating {}` as for a busy lock.
-    async fn act(&self, reply: Reply, action: Action, s: &State) -> Reply {
+    async fn act(&self, reply: Reply, action: Action, s: &State, still: Fence) -> Reply {
         let Some(up) = self.updater.clone() else { return reply };
         let (req, wait) = match action {
             Action::None => return reply,
@@ -316,7 +324,7 @@ impl Judge {
         let to = req.to.as_str();
         let task = tokio::spawn({
             let up = up.clone();
-            async move { up.try_request(req).await }
+            async move { up.try_request(req, move || still()).await }
         });
         if !wait {
             return reply;

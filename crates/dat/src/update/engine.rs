@@ -356,12 +356,13 @@ impl Updater {
         .map_err(|e| format!("the update request failed: {e}"))?
     }
 
-    /// `request` with `state::try_lock`: `Ok(None)` when the lock is held (R2d's hello never waits on it).
-    pub async fn try_request(self: &Arc<Self>, req: Request) -> Result<Option<Outcome>, String> {
+    /// `request` with `state::try_lock`: `Ok(None)` when the lock is held (R2d's hello never waits on it), or when
+    /// `still` (the requester is still a controller), asked under the lock, says no: nothing changed then.
+    pub async fn try_request(self: &Arc<Self>, req: Request, still: impl Fn() -> bool + Send + 'static) -> Result<Option<Outcome>, String> {
         let (me, rt) = (self.clone(), tokio::runtime::Handle::current());
         tokio::task::spawn_blocking(move || match state::try_lock(&me.layout).map_err(|e| format!("{e:#}"))? {
-            None => Ok(None),
-            Some(_held) => me.request_locked(&rt, &req).map(Some),
+            Some(_held) if still() => me.request_locked(&rt, &req).map(Some),
+            _ => Ok(None),
         })
         .await
         .map_err(|e| format!("the update request failed: {e}"))?
