@@ -213,8 +213,11 @@ pub struct FakeDocker {
     pub on_untag: Mutex<Option<RestartHook>>,
     /// Runs at the start of each label read, with its tag, outside every lock (tests block it: a hung
     /// `docker image inspect`).
-    pub on_label: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
+    pub on_label: Mutex<Option<LabelHook>>,
 }
+
+/// What a fake label read runs first (called without holding any of the fake's locks).
+pub type LabelHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 impl FakeDocker {
     pub fn new() -> FakeDocker {
