@@ -31,7 +31,12 @@ CREATE INDEX usage_org_day ON usage(org, day);
 pub struct Db(Arc<Mutex<Connection>>);
 
 impl Db {
-    /// Opens (creating) the file: WAL, foreign_keys on, busy_timeout 5 s, migrations to SCHEMA_VERSION.
+    /// Opens (creating) the file: WAL, foreign_keys on, secure_delete on, busy_timeout 5 s, migrations to
+    /// SCHEMA_VERSION.
+    ///
+    /// `secure_delete` zeroes deleted content instead of only marking its pages free, so a deleted org's rows
+    /// don't stay readable in the file or its later backups (spec §7.5). It costs an extra write of each page a
+    /// delete touches; at this service's size (deletes are retention and `delete-org`) that is negligible.
     pub fn open(path: &Path) -> anyhow::Result<Db> {
         let mut conn =
             Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
@@ -43,6 +48,7 @@ impl Db {
             "journal_mode is {mode}, not wal"
         );
         conn.pragma_update(None, "foreign_keys", true)?;
+        conn.pragma_update(None, "secure_delete", true)?;
         let on: bool = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
         ensure!(on, "foreign keys could not be enabled");
         migrate(&mut conn)?;
@@ -73,6 +79,14 @@ impl Db {
         let out = f(&tx)?;
         tx.commit()?;
         Ok(out)
+    }
+
+    /// Copies the write-ahead log into the file and truncates it, so pages it held (deleted rows included) are
+    /// gone from it. Returns false when a reader kept it from finishing; the next checkpoint does it then.
+    pub fn checkpoint(&self) -> Result<bool, Refusal> {
+        let conn = self.lock()?;
+        let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        Ok(busy == 0)
     }
 
     /// A panic inside a transaction poisons the mutex; the transaction was rolled back by its drop during the

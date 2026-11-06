@@ -58,7 +58,8 @@ pub fn reset_admins(db: &Db, org: &str, now: i64) -> anyhow::Result<String> {
     Ok(out)
 }
 
-/// `delete-org`: every row of the org (tokens, handles, audit, usage), in one transaction.
+/// `delete-org`: every row of the org (tokens, handles, audit, usage), in one transaction. `secure_delete` (see
+/// `Db::open`) zeroes the rows in the file and a checkpoint takes them out of the write-ahead log.
 pub fn delete_org(db: &Db, org: &str) -> anyhow::Result<String> {
     let (id, name) = tx(db, |tx| {
         let (id, name) = resolve(tx, org)?;
@@ -69,7 +70,13 @@ pub fn delete_org(db: &Db, org: &str) -> anyhow::Result<String> {
         tx.execute("DELETE FROM orgs WHERE id = ?1", [&id])?;
         Ok((id, name))
     })?;
-    Ok(format!("deleted org {id} ({name})\n"))
+    let mut out = format!("deleted org {id} ({name})\n");
+    if !db.checkpoint().map_err(|r| anyhow!(r.message))? {
+        out.push_str(
+            "the write-ahead log is in use; its copy of the rows goes at the next checkpoint\n",
+        );
+    }
+    Ok(out)
 }
 
 /// The quota names, in `RelayQuotas` order.
@@ -271,6 +278,30 @@ mod tests {
         assert_eq!(quotas(&db, "acme", &[], 1_900_000_000).unwrap(), before);
         // The defaults every org is created with pass the same check.
         check_quotas(&RelayQuotas::default()).unwrap();
+    }
+
+    #[test]
+    fn a_deleted_org_leaves_nothing_readable_in_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("org.db");
+        let db = Db::open(&path).unwrap();
+        create_org(&db, "Zebracorn Quux", "zebracorn-admin", 1_900_000_000).unwrap();
+        create_org(&db, "keep", "admin", 1_900_000_000).unwrap();
+        delete_org(&db, "Zebracorn Quux").unwrap();
+        // Still open, as a serving process would be.
+        for f in ["org.db", "org.db-wal"] {
+            let Ok(bytes) = std::fs::read(dir.path().join(f)) else {
+                continue;
+            };
+            for needle in [&b"Zebracorn Quux"[..], b"zebracorn-admin"] {
+                assert!(
+                    !bytes.windows(needle.len()).any(|w| w == needle),
+                    "{f} still holds {}",
+                    String::from_utf8_lossy(needle)
+                );
+            }
+        }
+        assert!(list_orgs(&db, 1_900_000_000).unwrap().contains("keep"));
     }
 
     #[test]
