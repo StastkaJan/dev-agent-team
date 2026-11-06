@@ -671,3 +671,22 @@ async fn a_chunked_body_over_the_limit_is_refused() {
         "nothing was minted"
     );
 }
+
+#[tokio::test]
+async fn the_usage_route_checks_the_relay_key_before_reading_the_body() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let o = TestOrg::start().await;
+    let addr = o.url.trim_start_matches("http://").to_string();
+    let mut s = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    // A wrong key and a promised body that never comes: the 401 must not wait for it.
+    let head = format!(
+        "POST {USAGE_PATH} HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer wrong\r\ncontent-type: application/json\r\ncontent-length: 1000000\r\n\r\n"
+    );
+    s.write_all(head.as_bytes()).await.unwrap();
+    let mut buf = [0u8; 12];
+    tokio::time::timeout(std::time::Duration::from_secs(5), s.read_exact(&mut buf))
+        .await
+        .expect("answered without the body")
+        .unwrap();
+    assert_eq!(&buf, b"HTTP/1.1 401");
+}

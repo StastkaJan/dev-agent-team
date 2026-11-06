@@ -341,16 +341,18 @@ struct Stored {
     stored: usize,
 }
 
+/// The relay key is checked before the body (up to 2 MiB) is read: a caller without it costs no buffering.
 async fn post_usage(
     State(s): State<AppState>,
     b: Bearer,
-    Body(report): Body<wire::UsageReport>,
+    req: Request,
 ) -> Result<Json<Stored>, Fail> {
     let delay = *s.usage_delay.lock().unwrap_or_else(|e| e.into_inner());
     if !delay.is_zero() {
         tokio::time::sleep(delay).await;
     }
     s.relay(&b)?;
+    let Ok(Body(report)) = Body::<wire::UsageReport>::from_request(req, &s).await;
     let report = report?;
     let now = (s.clock)();
     let stored =

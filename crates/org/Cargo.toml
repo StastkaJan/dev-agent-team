@@ -7,9 +7,9 @@ license = "MIT"
 [features]
 default = ["server"]
 # The service: axum + SQLite, and the binary.
-server = ["dep:axum", "dep:rusqlite", "dep:tokio", "dep:clap"]
+server = ["dep:axum", "dep:rusqlite", "dep:tokio", "dep:clap", "dep:hyper", "dep:hyper-util"]
 # TestOrg for other crates' tests.
-testing = ["server", "dep:tempfile", "dep:reqwest", "dep:hyper", "dep:hyper-util"]
+testing = ["server", "dep:tempfile", "dep:reqwest"]
 
 [[bin]]
 name = "dat-org"
@@ -19,6 +19,10 @@ required-features = ["server"]
 [[test]]
 name = "api"
 required-features = ["testing"]
+
+[[test]]
+name = "cli"
+required-features = ["server"]
 
 [dependencies]
 anyhow = { workspace = true }

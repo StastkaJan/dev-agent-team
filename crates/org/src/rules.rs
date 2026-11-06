@@ -817,11 +817,19 @@ pub fn whoami(tx: &Transaction, by: &Caller, now: i64) -> Result<wire::Whoami, R
     let org_name: String = tx.query_row("SELECT name FROM orgs WHERE id = ?1", [&by.org], |r| {
         r.get(0)
     })?;
-    let bytes: i64 = tx.query_row(
-        "SELECT COALESCE(SUM(bytes_in + bytes_out), 0) FROM usage WHERE org = ?1 AND token_id = ?2 AND day = ?3",
-        params![by.org, by.token_id, crate::day::utc_day(now)],
-        |r| r.get(0),
+    // Summed here, saturating: SQLite's SUM fails on overflow, which would turn whoami into a 500.
+    let mut st = tx.prepare(
+        "SELECT bytes_in, bytes_out FROM usage WHERE org = ?1 AND token_id = ?2 AND day = ?3",
     )?;
+    let mut rows = st.query(params![by.org, by.token_id, crate::day::utc_day(now)])?;
+    let mut bytes: u64 = 0;
+    while let Some(r) = rows.next()? {
+        for i in 0..2 {
+            bytes = bytes.saturating_add(r.get::<_, i64>(i)?.max(0) as u64);
+        }
+    }
+    drop(rows);
+    drop(st);
     Ok(wire::Whoami {
         org_id: by.org.clone(),
         org_name,
@@ -832,7 +840,7 @@ pub fn whoami(tx: &Transaction, by: &Caller, now: i64) -> Result<wire::Whoami, R
         expires_at: by.expires_at,
         quotas: quotas(tx, &by.org)?,
         used: wire::Used {
-            relay_bytes_today: bytes.max(0) as u64,
+            relay_bytes_today: bytes,
         },
     })
 }
@@ -1149,6 +1157,25 @@ mod tests {
                 .relay_bytes_today,
             0
         );
+    }
+
+    #[test]
+    fn whoami_saturates_where_sql_sum_would_overflow() {
+        let (db, org, admin, _) = fixture();
+        let m = caller_of(&db, &mint_machine(&db, &admin, "machine-a", None));
+        let today = crate::day::utc_day(T0);
+        db.tx_now(|tx| {
+            for p in ["aaaaaa", "bbbbbb"] {
+                tx.execute(
+                    "INSERT INTO usage VALUES ('r1', ?1, ?2, ?3, ?4, ?5, ?5, 0)",
+                    rusqlite::params![m.token_id, p, today, org, i64::MAX],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let w = db.tx_now(|tx| whoami(tx, &m, T0)).unwrap();
+        assert_eq!(w.used.relay_bytes_today, u64::MAX);
     }
 
     #[test]

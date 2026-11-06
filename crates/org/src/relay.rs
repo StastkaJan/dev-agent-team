@@ -56,7 +56,7 @@ pub fn snapshot(tx: &Transaction, now: i64) -> rusqlite::Result<wire::Snapshot> 
     })
 }
 
-fn validate(r: &wire::UsageReport) -> Result<(), Refusal> {
+fn validate(r: &wire::UsageReport, now: i64) -> Result<(), Refusal> {
     let id_ok = |s: &str, max: usize| {
         !s.is_empty()
             && s.len() <= max
@@ -68,8 +68,12 @@ fn validate(r: &wire::UsageReport) -> Result<(), Refusal> {
             "relay_id must be 1-{MAX_RELAY_ID} chars of [A-Za-z0-9._-]"
         )));
     }
-    if day::day_start(&r.day).is_err() {
+    let Ok(start) = day::day_start(&r.day) else {
         return Err(Refusal::invalid("day must be a YYYY-MM-DD day"));
+    };
+    // Tomorrow is a relay's clock ahead of ours; later is a broken relay.
+    if start > now.div_euclid(86_400) * 86_400 + 86_400 {
+        return Err(Refusal::invalid("day is more than a day ahead"));
     }
     if r.counters.len() > MAX_COUNTERS {
         return Err(Refusal::invalid(format!(
@@ -106,8 +110,10 @@ fn validate(r: &wire::UsageReport) -> Result<(), Refusal> {
 /// Upserts MAX per column for each counter of a known token (decision 13); bumps last_used_at when a counter grew
 /// (decision 8). Returns how many counters were stored. A malformed report stores nothing.
 pub fn record_usage(tx: &Transaction, r: &wire::UsageReport, now: i64) -> Result<usize, Refusal> {
-    validate(r)?;
-    let mut owner = tx.prepare("SELECT org, kind FROM tokens WHERE id = ?1")?;
+    validate(r, now)?;
+    // Only a machine token with the relay scope holds relay bytes; any other id is as unknown as a missing one.
+    let mut owner =
+        tx.prepare("SELECT org, scopes FROM tokens WHERE id = ?1 AND kind = 'machine'")?;
     let mut seen = tx.prepare(
         "SELECT bytes_in, bytes_out, splices FROM usage
          WHERE relay_id = ?1 AND token_id = ?2 AND room_prefix = ?3 AND day = ?4",
@@ -122,7 +128,7 @@ pub fn record_usage(tx: &Transaction, r: &wire::UsageReport, now: i64) -> Result
     let (mut stored, mut unknown) = (0usize, 0usize);
     let mut grew: BTreeSet<&str> = BTreeSet::new();
     for c in &r.counters {
-        let Some((org, kind)) = owner
+        let Some((org, scopes)) = owner
             .query_row([&c.token_id], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
@@ -131,6 +137,10 @@ pub fn record_usage(tx: &Transaction, r: &wire::UsageReport, now: i64) -> Result
             unknown += 1;
             continue;
         };
+        if !serde_json::from_str::<Vec<Scope>>(&scopes).is_ok_and(|s| s.contains(&Scope::Relay)) {
+            unknown += 1;
+            continue;
+        }
         // Validated: every counter is at most 2^53, so the casts are exact.
         let new = [c.bytes_in as i64, c.bytes_out as i64, c.splices as i64];
         let old: Option<[i64; 3]> = seen
@@ -139,7 +149,7 @@ pub fn record_usage(tx: &Transaction, r: &wire::UsageReport, now: i64) -> Result
                 |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?]),
             )
             .optional()?;
-        if kind == "machine" && old.is_none_or(|o| new.iter().zip(o).any(|(n, o)| *n > o)) {
+        if old.is_none_or(|o| new.iter().zip(o).any(|(n, o)| *n > o)) {
             grew.insert(&c.token_id);
         }
         upsert.execute(params![
@@ -510,6 +520,48 @@ mod tests {
             .tokens
             .iter()
             .any(|t| t.id == om.id && t.org == other.org_id));
+    }
+
+    #[test]
+    fn only_machine_tokens_with_the_relay_scope_are_credited() {
+        let (db, _, admin, _) = fixture();
+        let m = mint_machine(&db, &admin, "machine-a", None);
+        let alice = mint_member(&db, &admin, "alice", false);
+        let mut r = report(&m.id, 5);
+        r.counters.extend(report(&alice.id, 7).counters);
+        r.counters.extend(report(&admin.token_id, 9).counters);
+        assert_eq!(db.tx_now(|tx| record_usage(tx, &r, T0)).unwrap(), 1);
+        let ids: Vec<String> = db
+            .tx_now(|tx| {
+                let mut st = tx.prepare("SELECT token_id FROM usage")?;
+                let ids = st
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok(ids)
+            })
+            .unwrap();
+        assert_eq!(ids, std::slice::from_ref(&m.id));
+    }
+
+    #[test]
+    fn a_day_more_than_one_day_ahead_is_refused() {
+        let (db, _, admin, _) = fixture();
+        let m = mint_machine(&db, &admin, "machine-a", None);
+        let at = |days: i64| UsageReport {
+            day: day::utc_day(T0 + days * 86_400),
+            ..report(&m.id, 1)
+        };
+        for ok in [-30, 0, 1] {
+            assert_eq!(
+                db.tx_now(|tx| record_usage(tx, &at(ok), T0)).unwrap(),
+                1,
+                "{ok}"
+            );
+        }
+        for bad in [2, 400] {
+            let e = db.tx_now(|tx| record_usage(tx, &at(bad), T0)).unwrap_err();
+            assert_eq!((e.status, e.code), (400, "invalid"), "{bad}");
+        }
     }
 
     #[test]

@@ -75,11 +75,22 @@ impl Db {
         Ok(out)
     }
 
+    /// A panic inside a transaction poisons the mutex; the transaction was rolled back by its drop during the
+    /// unwind, so the connection is taken back (rolling back again if a transaction is somehow still open) instead
+    /// of failing every later request.
     fn lock(&self) -> Result<MutexGuard<'_, Connection>, Refusal> {
-        self.0.lock().map_err(|_| {
-            eprintln!("dat-org: database lock poisoned");
-            Refusal::internal()
-        })
+        match self.0.lock() {
+            Ok(conn) => Ok(conn),
+            Err(poisoned) => {
+                eprintln!("dat-org: a database transaction panicked; recovering the connection");
+                let conn = poisoned.into_inner();
+                self.0.clear_poison();
+                if !conn.is_autocommit() {
+                    conn.execute_batch("ROLLBACK")?;
+                }
+                Ok(conn)
+            }
+        }
     }
 }
 
@@ -145,6 +156,36 @@ mod tests {
             .tx_now(|tx| Ok(tx.query_row("SELECT COUNT(*) FROM orgs", [], |r| r.get(0))?))
             .unwrap();
         assert_eq!(n, 0);
+    }
+
+    #[tokio::test]
+    async fn a_panic_in_a_transaction_rolls_back_and_later_ones_still_run() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        let count = |db: &Db| -> i64 {
+            db.tx_now(|tx| Ok(tx.query_row("SELECT COUNT(*) FROM orgs", [], |r| r.get(0))?))
+                .unwrap()
+        };
+        let d = db.clone();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _ = d.tx_now(|tx| -> Result<(), Refusal> {
+                tx.execute("INSERT INTO orgs VALUES ('o1', 'n', 0, '{}')", [])?;
+                panic!("a bug inside a transaction");
+            });
+        }));
+        assert!(caught.is_err());
+        assert_eq!(count(&db), 0, "rolled back");
+        // The same through `tx`: the blocking task panics, the request gets a 500, the next one runs.
+        let r = db
+            .tx(|tx| -> Result<(), Refusal> {
+                tx.execute("INSERT INTO orgs VALUES ('o2', 'm', 0, '{}')", [])?;
+                panic!("another bug");
+            })
+            .await;
+        assert_eq!(r.unwrap_err().status, 500);
+        db.tx(|tx| Ok(tx.execute("INSERT INTO orgs VALUES ('o3', 'k', 0, '{}')", [])?))
+            .await
+            .unwrap();
+        assert_eq!(count(&db), 1);
     }
 
     #[tokio::test]
