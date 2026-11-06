@@ -2,7 +2,7 @@
 use crate::clock::TestClock;
 use crate::rules::{self, Caller};
 use crate::wire::{self, Kind, MintRequest};
-use crate::{app, Config, Db};
+use crate::{app_with_delay, Config, Db};
 use hyper::server::conn::http1::Builder;
 use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
@@ -75,7 +75,7 @@ impl TestOrg {
     }
 
     fn spawn(&mut self, listener: TcpListener) {
-        let router = app(self.config());
+        let router = app_with_delay(self.config(), self.usage_delay.clone());
         let (halt, mut halted) = oneshot::channel::<()>();
         self.halt = Some(halt);
         self.task = tokio::spawn(async move {
@@ -161,9 +161,20 @@ impl TestOrg {
 
     pub async fn restart(&mut self) {
         self.stop().await;
-        let listener = TcpListener::bind(self.addr)
-            .await
-            .expect("bind the same port again");
+        // Another test's socket can hold the port for a moment: retry with backoff, about 7 s in all.
+        let mut wait = Duration::from_millis(5);
+        let mut tries = 0;
+        let listener = loop {
+            match TcpListener::bind(self.addr).await {
+                Ok(l) => break l,
+                Err(_) if tries < 20 => {
+                    tries += 1;
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(Duration::from_millis(500));
+                }
+                Err(e) => panic!("bind {} again: {e}", self.addr),
+            }
+        };
         self.spawn(listener);
     }
 

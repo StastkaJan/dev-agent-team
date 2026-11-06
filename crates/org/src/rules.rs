@@ -498,9 +498,8 @@ pub fn recover(
     check_expiry(req.expires_at, now)?;
     let org = by.org.as_str();
     if handle_kind(tx, org, handle)? != Some(Kind::Member) {
-        return Err(Refusal::not_found(format!(
-            "no member handle {handle:?} in this org"
-        )));
+        // The handle isn't echoed: a token pasted in its place must not come back.
+        return Err(Refusal::not_found("no such member handle in this org"));
     }
     let live = live_tokens(tx, org, handle, now)?;
     if !live.is_empty() {
@@ -641,7 +640,8 @@ pub fn revoke(
             token_info,
         )
         .optional()?
-        .ok_or_else(|| Refusal::not_found(format!("no token {id:?} in this org")))?;
+        // The id isn't echoed: a token pasted in its place must not come back.
+        .ok_or_else(|| Refusal::not_found("no such token in this org"))?;
     if compromised {
         revoke_compromised(tx, by, target, now)
     } else {

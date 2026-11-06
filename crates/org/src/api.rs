@@ -4,6 +4,7 @@
 //! without a live token learns nothing but the one 401.
 use crate::clock::Clock;
 use crate::db::Db;
+use crate::relay;
 use crate::rules::{self, Caller, Refusal};
 use crate::wire::{self, ApiError, ErrorBody};
 use axum::body::Bytes;
@@ -18,12 +19,18 @@ use rusqlite::Transaction;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Every request body except the relay's usage report (decision 22).
 pub const BODY_LIMIT: usize = 16 * 1024;
+/// The relay's usage report (decision 22).
+pub const USAGE_BODY_LIMIT: usize = 2 << 20;
 
 /// Days `GET /v1/audit` looks back without `since`.
 const AUDIT_DEFAULT_DAYS: i64 = 30;
+/// Days `GET /v1/usage` covers without `from`, today included.
+const USAGE_DEFAULT_DAYS: i64 = 30;
 
 /// A refusal as `(status, {error: {code, message[, live]}})`.
 #[derive(Debug)]
@@ -50,15 +57,39 @@ impl IntoResponse for Fail {
     }
 }
 
+/// No `Debug`: it holds the relay key.
 #[derive(Clone)]
 pub(crate) struct AppState {
     db: Db,
     clock: Clock,
+    /// The relay service key (decision 12); `None`: both relay endpoints are 404.
+    relay_key: Option<Arc<str>>,
+    /// Held before every `POST /v1/relay/usage` answer (tests; zero otherwise).
+    usage_delay: Arc<Mutex<Duration>>,
 }
 
 impl AppState {
-    pub(crate) fn new(db: Db, clock: Clock) -> AppState {
-        AppState { db, clock }
+    pub(crate) fn new(
+        db: Db,
+        clock: Clock,
+        relay_key: Option<String>,
+        usage_delay: Arc<Mutex<Duration>>,
+    ) -> AppState {
+        AppState {
+            db,
+            clock,
+            relay_key: relay_key.map(Arc::from),
+            usage_delay,
+        }
+    }
+
+    /// The relay endpoints' check: 404 without a configured key, the one 401 for any other bearer.
+    fn relay(&self, bearer: &Bearer) -> Result<(), Fail> {
+        match &self.relay_key {
+            None => Err(Fail(Refusal::not_found("no such endpoint"))),
+            Some(k) if relay::key_ok(k, &bearer.0) => Ok(()),
+            Some(_) => Err(Fail(Refusal::unauthorized())),
+        }
     }
 
     /// Authenticates `bearer` and runs `f` as that caller, both in one transaction.
@@ -100,7 +131,7 @@ impl<S: Send + Sync> FromRequestParts<S> for Bearer {
 }
 
 /// A JSON body, or the 400 `invalid` to answer once the caller is authenticated: wrong content type, over
-/// `BODY_LIMIT`, bad JSON or the wrong shape, each with a fixed message that echoes nothing. An empty body reads as
+/// the route's limit (`BODY_LIMIT`, or `USAGE_BODY_LIMIT`), bad JSON or the wrong shape, each with a fixed message that echoes nothing. An empty body reads as
 /// `{}`; unknown fields are accepted (decision 22).
 pub(crate) struct Body<T>(Result<T, Refusal>);
 
@@ -118,10 +149,9 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Body<T> {
                 v == "application/json" || v.ends_with("+json")
             });
         let Ok(bytes) = Bytes::from_request(req, state).await else {
-            return Ok(Body(Err(Refusal::invalid(format!(
-                "the request body is over {} KiB or unreadable",
-                BODY_LIMIT / 1024
-            )))));
+            return Ok(Body(Err(Refusal::invalid(
+                "the request body is over this endpoint's limit or unreadable",
+            ))));
         };
         if bytes.is_empty() {
             return Ok(Body(parse(b"{}")));
@@ -161,7 +191,7 @@ fn path(p: Result<Path<String>, PathRejection>) -> Result<String, Refusal> {
         .map_err(|_| Refusal::not_found("no such resource"))
 }
 
-/// The router of the §7.5 endpoints for members and admins.
+/// The router of the §7.5 endpoints: members' and admins', and the relay's.
 pub(crate) fn router(state: AppState) -> Router {
     Router::new()
         .route("/v1/whoami", get(whoami))
@@ -170,6 +200,13 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/v1/tokens/{id}", delete(revoke))
         .route("/v1/handles/{handle}/recover", post(recover))
         .route("/v1/audit", get(audit))
+        .route("/v1/usage", get(usage))
+        .route(wire::ADMISSION_PATH, get(admission))
+        // The inner layer wins over the router-wide 16 KiB below.
+        .route(
+            wire::USAGE_PATH,
+            post(post_usage).layer(DefaultBodyLimit::max(USAGE_BODY_LIMIT)),
+        )
         .fallback(|| async { Fail(Refusal::not_found("no such endpoint")) })
         .method_not_allowed_fallback(|| async {
             Fail(Refusal {
@@ -266,4 +303,58 @@ async fn audit(
     })
     .await
     .map(Json)
+}
+
+#[derive(Deserialize)]
+struct UsageQuery {
+    from: Option<String>,
+    to: Option<String>,
+}
+
+async fn usage(
+    State(s): State<AppState>,
+    b: Bearer,
+    Query(q): Query<UsageQuery>,
+) -> Result<Json<wire::UsageList>, Fail> {
+    s.act(b, move |tx, by, now| {
+        let q = q?;
+        let from = q
+            .from
+            .unwrap_or_else(|| crate::day::utc_day(now - (USAGE_DEFAULT_DAYS - 1) * 86_400));
+        let to = q.to.unwrap_or_else(|| crate::day::utc_day(now));
+        relay::usage(tx, by, &from, &to)
+    })
+    .await
+    .map(Json)
+}
+
+async fn admission(State(s): State<AppState>, b: Bearer) -> Result<Json<wire::Snapshot>, Fail> {
+    s.relay(&b)?;
+    let now = (s.clock)();
+    Ok(Json(
+        s.db.tx(move |tx| Ok(relay::snapshot(tx, now)?)).await?,
+    ))
+}
+
+#[derive(Serialize)]
+struct Stored {
+    stored: usize,
+}
+
+async fn post_usage(
+    State(s): State<AppState>,
+    b: Bearer,
+    Body(report): Body<wire::UsageReport>,
+) -> Result<Json<Stored>, Fail> {
+    let delay = *s.usage_delay.lock().unwrap_or_else(|e| e.into_inner());
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
+    s.relay(&b)?;
+    let report = report?;
+    let now = (s.clock)();
+    let stored =
+        s.db.tx(move |tx| relay::record_usage(tx, &report, now))
+            .await?;
+    Ok(Json(Stored { stored }))
 }
