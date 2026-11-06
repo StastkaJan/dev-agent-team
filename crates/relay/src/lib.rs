@@ -1267,13 +1267,15 @@ type Sink = tokio::sync::Mutex<SplitSink<Ws, Message>>;
 /// Forward every binary message from `rx` to `tx` as is, each once `charge` lets it pass (the
 /// room's bucket: a fast leg is read more slowly; its daily cap). `to_owner`: `rx` is the
 /// dialer's. Ping and Pong are per hop: they count as this leg's activity (`act`) and go no
-/// further, so neither end can take the relay's answers for the other end's.
+/// further, so neither end can take the relay's answers for the other end's. A leg waiting on
+/// the bucket is not read, so the wait counts as its activity: it is never idle (`idle`).
 async fn pump(
     rx: &mut SplitStream<Ws>,
     tx: &Sink,
     act: &Activity,
     charge: &Charge,
     to_owner: bool,
+    idle: Duration,
 ) -> End {
     loop {
         let m = match rx.next().await {
@@ -1285,7 +1287,17 @@ async fn pump(
         act.touch();
         let out = match m {
             Message::Binary(b) => {
-                if charge.take(b.len(), to_owner).await.is_err() {
+                let take = charge.take(b.len(), to_owner);
+                tokio::pin!(take);
+                let mut tick = tokio::time::interval((idle / 3).max(Duration::from_millis(10)));
+                let taken = loop {
+                    tokio::select! {
+                        r = &mut take => break r,
+                        _ = tick.tick() => act.touch(),
+                    }
+                };
+                act.touch();
+                if taken.is_err() {
                     return End::Quota;
                 }
                 Message::Binary(b)
@@ -1432,8 +1444,8 @@ async fn splice(
             }
         };
         tokio::select! {
-            e = pump(&mut a_rx, &b_tx, &a_act, charge, true) => verdict(e, true),
-            e = pump(&mut b_rx, &a_tx, &b_act, charge, false) => verdict(e, false),
+            e = pump(&mut a_rx, &b_tx, &a_act, charge, true, idle) => verdict(e, true),
+            e = pump(&mut b_rx, &a_tx, &b_act, charge, false, idle) => verdict(e, false),
             () = &mut capped => over_quota(),
             _ = watch => (frame(CLOSE_TIMEOUT, "idle"), frame(CLOSE_TIMEOUT, "idle"), "idle"),
             a_stalled = keepalive => if a_stalled {

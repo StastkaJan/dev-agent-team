@@ -67,10 +67,12 @@ enum Cmd {
         /// Where admission.json lives (created 0700).
         #[arg(long, value_name = "DIR", requires = "admission_url")]
         state_dir: Option<PathBuf>,
-        /// Per-room rate in bytes/s (burst 8×), e.g. 8M; self-hosted only.
+        /// Per-room rate in bytes/s (burst 8×): bytes, or K, M or G (binary, uppercase), e.g.
+        /// 8M; self-hosted only.
         #[arg(long, value_name = "SIZE", value_parser = rate_arg)]
         room_rate: Option<Rate>,
-        /// Per-room bytes per UTC day, e.g. 10G; self-hosted only.
+        /// Per-room bytes per UTC day: bytes, or K, M or G (binary, uppercase), e.g. 10G;
+        /// self-hosted only.
         #[arg(long, value_name = "SIZE", value_parser = size_arg)]
         room_bytes_per_day: Option<u64>,
     },

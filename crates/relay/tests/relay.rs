@@ -852,14 +852,65 @@ async fn the_daily_cap_closes_the_rooms_other_pairs_too() {
     assert_eq!(closed(&mut quiet_phone).await, Some(4429));
 }
 
+/// A `dat-relay serve` process on loopback, killed on drop; its stderr lines arrive on `log`.
+struct Served {
+    _child: tokio::process::Child,
+    log: tokio::sync::mpsc::UnboundedReceiver<String>,
+}
+
+async fn serve_bin(args: &[&str]) -> (SocketAddr, Served) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_dat-relay"))
+        .args(["serve", "--listen", "127.0.0.1:0"])
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let (tx, mut log) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok(Some(l)) = lines.next_line().await {
+            if tx.send(l).is_err() {
+                break;
+            }
+        }
+    });
+    let served = loop {
+        let l = tokio::time::timeout(Duration::from_secs(10), log.recv())
+            .await
+            .expect("the relay never listened")
+            .expect("the relay exited");
+        if let Some(a) = l.strip_prefix("listening on ") {
+            break a.parse().unwrap();
+        }
+    };
+    (served, Served { _child: child, log })
+}
+
+impl Served {
+    /// The first log line containing `want`, within 10 s.
+    async fn line(&mut self, want: &str) -> String {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let l = self.log.recv().await.expect("the relay exited");
+                if l.contains(want) {
+                    return l;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no log line with {want:?}"))
+    }
+}
+
 #[tokio::test]
 async fn early_messages_are_charged() {
-    let (addr, _h) = start(Limits {
-        room_bytes_per_day: Some(10_000),
-        clock: TestClock::new(NOON).clock(),
-        ..limits()
-    })
-    .await;
+    // The real binary, for its log (its clock is the system's: a run across UTC midnight
+    // would start a new day, which only lifts the cap).
+    let (addr, mut relay) = serve_bin(&["--room-bytes-per-day", "10000"]).await;
     let mut ctl = host(addr, 1).await;
     let mut phone = dial_room(addr).await;
     // 16 KiB, all the early buffer takes, before the owner's data socket arrives.
@@ -885,6 +936,42 @@ async fn early_messages_are_charged() {
     };
     assert_eq!((got, code), (vec![0, 1], Some(4402)));
     assert_eq!(closed(&mut phone).await, Some(4429));
+    // The early bytes that were carried are counted.
+    let line = relay.line("pair closed").await;
+    assert!(
+        line.ends_with("pair closed: room bytes per day, 8192 B to owner, 0 B from owner"),
+        "{line}"
+    );
+}
+
+#[tokio::test]
+async fn a_bucket_wait_is_not_idleness() {
+    let (addr, _h) = start(Limits {
+        idle: Duration::from_millis(400),
+        room_rate: Some(Rate {
+            per_sec: 512,
+            burst: 512,
+        }),
+        ..limits()
+    })
+    .await;
+    let (_ctl, mut phone, mut data) = pair(addr).await;
+    // The first empties the bucket; the second waits 1 s for it, more than `idle`.
+    for i in 0..2u8 {
+        phone
+            .send(Message::Binary(vec![i; 512].into()))
+            .await
+            .unwrap();
+    }
+    for i in 0..2u8 {
+        match next_data(&mut data).await {
+            Message::Binary(b) => assert_eq!(b[0], i),
+            m => panic!("{m:?}"),
+        }
+    }
+    // Still open both ways.
+    data.send(Message::Binary(vec![9].into())).await.unwrap();
+    assert_eq!(next_data(&mut phone).await, Message::Binary(vec![9].into()));
 }
 
 #[test]

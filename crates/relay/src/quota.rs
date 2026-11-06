@@ -158,6 +158,9 @@ pub struct Bucket {
     burst: f64,
     /// Tokens (negative while in debt) and when they were last refilled.
     state: Mutex<(f64, Instant)>,
+    /// Takers wait in turn (tokio's mutex is FIFO): a stream of small messages can't keep a
+    /// large one waiting for ever.
+    turn: tokio::sync::Mutex<()>,
 }
 
 impl Bucket {
@@ -171,11 +174,13 @@ impl Bucket {
             rate: r.per_sec as f64,
             burst: r.burst as f64,
             state: Mutex::new((r.burst as f64, Instant::now())),
+            turn: tokio::sync::Mutex::new(()),
         })
     }
 
     /// Waits until `n` bytes may pass.
     pub async fn take(&self, n: usize) {
+        let _turn = self.turn.lock().await;
         while let Some(wait) = self.reserve(n, Instant::now()) {
             tokio::time::sleep(wait).await;
         }
@@ -441,6 +446,32 @@ mod tests {
         assert!(t0.elapsed() < secs(0.05), "a full bucket doesn't wait");
         b.take(1000).await;
         assert!(t0.elapsed() >= secs(0.09), "{:?}", t0.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_large_message_is_not_starved_by_small_ones() {
+        let b = Bucket::new(Rate {
+            per_sec: 20_000,
+            burst: 1000,
+        })
+        .unwrap();
+        b.take(1000).await;
+        // One leg keeps taking 100 B the moment they are there; the other wants the whole
+        // burst, 50 ms of refill. Served in order, it passes after the small ones queued
+        // before it.
+        let small = async {
+            loop {
+                b.take(100).await;
+            }
+        };
+        let large = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::task::yield_now().await;
+            b.take(1000).await
+        });
+        tokio::select! {
+            r = large => r.expect("the large message starved"),
+            () = small => unreachable!(),
+        }
     }
 
     #[test]
