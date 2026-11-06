@@ -3079,7 +3079,8 @@ mod tests {
         let e = answer(&w, &laptop, &laptop_hello("0.3.0", &other(&fx.side("0.2.0")))).await.err().expect("refused");
         assert!(t.elapsed() < Duration::from_secs(2), "answered in {:?}", t.elapsed());
         let r = refusal(&e).unwrap_or_else(|| panic!("{e:#}"));
-        assert_eq!((r.kind.as_str(), &r.extra), ("updating", &serde_json::Map::new()), "still running: as a busy lock");
+        assert_eq!((r.kind.as_str(), json!(r.extra)), ("updating", json!({"to": "0.3.0", "fetching": true})), "still running: decide's answer");
+        assert_eq!(laptop_error(&e).to_string(), "desk-pc is updating dat to 0.3.0 (downloading)");
         assert!(fx.docker.calls.lock().unwrap().iter().any(|c| c.starts_with("untag dat/box:staging-")), "the supersede was under way");
         released.store(true, Ordering::SeqCst);
         let a = fx.until("superseded", |s| s.attempt.as_ref().is_some_and(|a| a.to == "0.3.0")).await.attempt.unwrap();
@@ -3106,7 +3107,7 @@ mod tests {
         let before = fx.state();
         let e = answer(&w, &laptop, &laptop_hello("0.3.0", &other(&fx.side("0.2.0")))).await.err().expect("refused");
         let r = refusal(&e).unwrap();
-        assert_eq!((r.kind.as_str(), &r.extra), ("updating", &serde_json::Map::new()));
+        assert_eq!((r.kind.as_str(), json!(r.extra)), ("updating", json!({"to": "0.3.0", "fetching": true})), "skipped: decide's answer");
         let o = answer(&w, &laptop, &laptop_hello("0.3.0", &fx.side("0.2.0"))).await.unwrap_or_else(|e| panic!("{e:#}"));
         assert_eq!(o.welcome.update, None);
         tokio::time::sleep(Duration::from_millis(200)).await;

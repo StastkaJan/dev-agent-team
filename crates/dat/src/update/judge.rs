@@ -308,7 +308,7 @@ impl Judge {
     /// The decision's action, run as a task of its own (it holds state.lock while it drops tags and retains), and
     /// the answer it comes to: a compatible laptop keeps its welcome at once, `welcome.update` from the snapshot
     /// (decision 3); an incompatible one waits up to `ACTION_WAIT` and is told what happened (decision 10), or, when
-    /// the action is still running, `updating {}` as for a busy lock.
+    /// the action was skipped (a busy lock) or is still running, decide's own answer (`updating {to, …}`).
     async fn act(&self, reply: Reply, action: Action, still: Fence) -> Reply {
         let Some(up) = self.updater.clone() else { return reply };
         let (req, wait) = match action {
@@ -338,7 +338,7 @@ impl Judge {
         match done {
             Ok(Some(Outcome::Started(a) | Outcome::Upgraded(a) | Outcome::Same(a))) => decide::updating(&a, up.waiting_for()),
             // Skipped: state.lock is busy (an owner's `setup --local`, or a step being written), or the action is slow.
-            Ok(None) => Reply::Refuse { kind: "updating".into(), detail: "the update state is busy".into(), extra: Map::new() },
+            Ok(None) => reply,
             Ok(Some(_)) => self.refused(&to, "the update request changed nothing", &up),
             Err(why) => self.refused(&to, &why, &up),
         }
