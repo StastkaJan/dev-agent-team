@@ -40,6 +40,11 @@ start.
 | `--trust-forwarded` | off | take the client IP from the last `X-Forwarded-For` entry |
 | `--allow-room <room>` | none (open) | only this room may register; repeatable |
 | `--allow-rooms-file <path>` | none | rooms that may register, one per line, `#` comments; re-read on `SIGHUP` |
+| `--admission-url <url>` | none | hosted mode: owners need an org token from this snapshot (`https://<org>/v1/relay/admission`, or `http` on loopback). Needs `--admission-key-file` and `--state-dir`; excludes `--allow-room`, `--allow-rooms-file`, `--room-rate` and `--room-bytes-per-day` |
+| `--admission-key-file <path>` | none | the relay service key (`dat-org admin relay-key`); the file's content, trimmed, is the key, and it is never printed |
+| `--state-dir <dir>` | none | where `admission.json` lives (created 0700) |
+| `--room-rate <size>` | none (no limit) | per-room rate in bytes/s with a burst of 8x: bytes, or `K`, `M` or `G` (binary, uppercase), e.g. `8M`; more than 0; self-hosted only |
+| `--room-bytes-per-day <size>` | none (no cap) | per-room bytes per UTC day, same size syntax, e.g. `10G`; more than 0; self-hosted only |
 
 With an allow-list, an owner whose room isn't on it is closed with 4403 `room not allowed` (a
 `dat remote serve` host logs `the relay doesn't allow this room: add --allow-room <room> on
@@ -71,7 +76,9 @@ otherwise pick its own IP.
 
 The relay logs one line per room event to stderr (host connected, host replaced, phone waiting,
 spliced, pair closed, splice timeout, room dropped by reload). Rooms appear as a 6-character
-prefix, and payloads are never logged.
+prefix, and payloads are never logged. A pair that ends logs `pair closed: <why>, <n> B to
+owner, <n> B from owner`: the bytes forwarded each way, which is the self-hosted relay's only
+byte counter.
 
 ## Rooms and secrets
 
@@ -98,6 +105,70 @@ access log format.
 ### Worker connectors
 
 A worker connector (`dat worker connector`) is a room owner too. It owns its room on `/v1/room` (data sockets on `/v1/room/<id>`), and laptops dial `/v1/dial/<room>`. On the worker, `dat --root <worker root> worker connector relay init <url>` makes the secret and prints the `--allow-room <room>` line to add to the relay's allow-list; `dat --root <worker root> worker connector relay show` prints it again. A worker's room secret is its own: never reuse `dat remote`'s on the same machine, or the two owners replace each other (4409). The relay only forwards bytes; laptops pin the worker's key.
+
+### Hosted mode (token admission)
+
+The hosted relay is one instance (spec §7.4): its quota counters have a single enforcer, and
+several instances are a follow-up. Do not run two against one org.
+
+```
+dat-relay serve --listen 127.0.0.1:8787 --trust-forwarded \
+  --admission-url https://org.example/v1/relay/admission \
+  --admission-key-file /etc/dat-relay/key --state-dir /var/lib/dat-relay
+```
+
+The key file holds the relay service key as text, 43 base64url characters (from `dat-org admin relay-key`); leading and
+trailing whitespace is trimmed and an empty key is refused. The URL must be `https` (plain
+`http` only to `127.0.0.1`, `[::1]` or `localhost`), carry no credentials, query or fragment,
+and end with `/v1/relay/admission`. The relay never follows a redirect with the key.
+
+- **Who needs a token.** A room owner needs a `relay` machine token, sent as
+  `Authorization: Bearer <token>` next to the room secret. `dat worker connector` sends it from
+  its `relay.json`. Dialers need none.
+- **Snapshot.** Every 60 s the relay fetches the live `relay` tokens from the org service and
+  compares tokens by SHA-256; it never stores one. Each good snapshot is written to
+  `<state-dir>/admission.json` (0600, hashes only, with its fetch time), so a restart during a
+  short outage still admits.
+- **Outage.** The relay keeps admitting from the last good snapshot for 10 minutes after its
+  fetch time. After that a new room registration gets 4412 `admission unavailable`; rooms
+  already open stay open and keep taking new pairs. A token past its expiry is refused, and its
+  rooms closed, even with a stale snapshot.
+- **Revocation.** A revoked token is absent from the next snapshot, so within 60 s while the
+  relay can reach the org service; its rooms close with 4411 and their dialers with 4404. While
+  it can't, a revoked token can still register rooms for at most 10 minutes after the last good
+  snapshot, and a room it already holds stays open until the relay fetches a snapshot again.
+  Relay admission is availability only: the worst case is relay bytes, never authority on a
+  worker.
+- **Quotas** (set per org in the org service; defaults):
+
+  | Limit | Default | Over it |
+  |---|---|---|
+  | Rooms per token | 2 | new control socket closed 4402 |
+  | Rooms per org | 20 | 4402 |
+  | Spliced pairs per room | 16 (pending stays 8) | dialer closed 4429 `busy` |
+  | Rate per room | 8 MiB/s sustained, 64 MiB burst | no refusal: the relay reads the faster leg more slowly |
+  | Dials per room per source IP | 30 a minute, at most 4 pending | dialer closed 4429 `busy` |
+
+  Byte volume is recorded, not capped. An admitted owner's sockets count against its token, not
+  its IP, so several workers behind one NAT don't exhaust the per-IP cap; unauthenticated
+  sockets keep the per-IP cap.
+- **Usage.** Every 60 s the relay posts cumulative counters per token, 6-character room prefix
+  and UTC day (bytes in, bytes out, splices) to `POST <org>/v1/relay/usage`; the service keeps
+  the maximum per relay, so a retry never double counts. Counters are saved with the snapshot
+  and survive a restart. Only the room prefix leaves the relay.
+
+Close codes the relay sends in this mode: 4402 `quota exceeded`, 4411 `token invalid, expired
+or revoked`, 4412 `admission unavailable` (not the owner's fault; the connector retries every
+60 s). 4401 is the end-to-end code for an unknown device and is never the relay's.
+
+### Self-hosted limits
+
+`--room-rate` sets a per-room token bucket (sustained bytes/s, burst 8x) shared by every pair
+of the room: the relay reads the faster leg more slowly. `--room-bytes-per-day` caps a room's
+forwarded bytes per UTC day: over it the room's pairs close (4429 `busy` to the dialer, 4402
+quota to the owner) and no dialer is taken (4429) until UTC midnight. Both are off by default
+and refused together with `--admission-url`. Sizes are plain bytes or a number with an
+uppercase `K`, `M` or `G` suffix (binary: `8M` is 8388608); lowercase suffixes are refused.
 
 ## systemd
 
