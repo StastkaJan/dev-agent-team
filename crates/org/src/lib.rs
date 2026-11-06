@@ -107,8 +107,12 @@ pub async fn serve_with(
     use hyper_util::service::TowerToHyperService;
     use std::sync::Arc;
 
-    if cfg.relay_key.is_none() {
-        eprintln!("dat-org: {NO_RELAY_KEY}");
+    match &cfg.relay_key {
+        None => eprintln!("dat-org: {NO_RELAY_KEY}"),
+        Some(k) if !token::valid_relay_key(k) => anyhow::bail!(
+            "the relay key isn't one from `dat-org admin relay-key` (43 base64url characters)"
+        ),
+        Some(_) => {}
     }
     // Aborted when this future is dropped.
     let _retention = AbortOnDrop(tokio::spawn(retention_loop(
@@ -223,6 +227,21 @@ mod tests {
             .expect("the server closed in time")
             .ok();
         String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[tokio::test]
+    async fn serve_refuses_a_relay_key_not_of_the_generated_shape() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = Config {
+            db: Db::open(std::path::Path::new(":memory:")).unwrap(),
+            relay_key: Some("hunter2".into()),
+            clock: clock::TestClock::new(1_900_000_000).clock(),
+        };
+        let r = tokio::time::timeout(Duration::from_secs(5), serve(listener, cfg))
+            .await
+            .expect("refused at once");
+        let e = r.unwrap_err().to_string();
+        assert!(!e.contains("hunter2"), "{e}");
     }
 
     #[tokio::test]

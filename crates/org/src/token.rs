@@ -74,6 +74,15 @@ pub fn valid_handle(h: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
+/// A relay service key of the generated shape (decisions 12 and 24): 32 bytes as 43 base64url characters
+/// without padding.
+pub fn valid_relay_key(key: &str) -> bool {
+    key.len() == 43
+        && data_encoding::BASE64URL_NOPAD
+            .decode(key.as_bytes())
+            .is_ok_and(|b| b.len() == 32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -224,13 +224,20 @@ pub fn relay_key(path: &Path) -> anyhow::Result<String> {
 }
 
 /// The relay key of `--relay-key-file`: the file's text with surrounding whitespace trimmed (decision 24). An
-/// empty key is refused. Errors name the file, never its content.
+/// empty key, or one not of the generated shape (`token::valid_relay_key`), is refused. Errors name the file,
+/// never its content.
 pub fn read_relay_key(path: &Path) -> anyhow::Result<String> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("reading the relay key file {}", path.display()))?;
     let key = text.trim();
     if key.is_empty() {
         bail!("the relay key file {} is empty", path.display());
+    }
+    if !crate::token::valid_relay_key(key) {
+        bail!(
+            "the relay key file {} doesn't hold a key from `dat-org admin relay-key` (43 base64url characters)",
+            path.display()
+        );
     }
     Ok(key.to_string())
 }
@@ -311,10 +318,26 @@ mod tests {
         relay_key(&p).unwrap();
         let raw = std::fs::read_to_string(&p).unwrap();
         assert_eq!(read_relay_key(&p).unwrap(), raw.trim_end_matches('\n'));
-        std::fs::write(&p, " abc \r\n").unwrap();
-        assert_eq!(read_relay_key(&p).unwrap(), "abc");
+        let key = raw.trim_end_matches('\n').to_string();
+        std::fs::write(&p, format!(" {key} \r\n")).unwrap();
+        assert_eq!(read_relay_key(&p).unwrap(), key);
         std::fs::write(&p, "\n").unwrap();
         let e = read_relay_key(&p).unwrap_err().to_string();
         assert!(e.contains("empty"), "{e}");
+        // Only the generated shape (decision 24): 43 base64url characters, 32 bytes.
+        let bad = [
+            "x".to_string(),
+            "a long pass phrase nobody would guess at all".to_string(),
+            format!("{key}A"),
+            key[..42].to_string(),
+            format!("{}+", &key[..42]),
+            format!("{}=", &key[..42]),
+        ];
+        for k in bad {
+            std::fs::write(&p, &k).unwrap();
+            let e = read_relay_key(&p).unwrap_err().to_string();
+            assert!(e.contains("dat-org admin relay-key"), "{e}");
+            assert!(!e.contains(&k), "the content isn't echoed: {e}");
+        }
     }
 }
