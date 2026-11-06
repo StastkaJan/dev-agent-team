@@ -353,6 +353,45 @@ async fn another_orgs_token_cannot_take_a_room_over_but_the_same_orgs_can() {
 }
 
 #[tokio::test]
+async fn a_pair_whose_data_socket_came_after_a_takeover_belongs_to_the_new_token() {
+    // A rotation (spec §7.5): the dialer was announced to token 1's control socket, the
+    // connector reconnected with token 2 and opened the data socket with it.
+    let clock = TestClock::new(T0);
+    let t = tokens(&clock);
+    t.install(snap(vec![entry(1, "o1", None), entry(2, "o1", None)]), T0);
+    let addr = hosted(t.clone()).await;
+    let mut old = owner_with(addr, 1, &tok(1)).await;
+    next_msg(&mut old).await;
+    let mut phone = dial(addr, &format!("/v1/dial/{}", room(1))).await;
+    let id = incoming(&mut old).await;
+    let mut new = owner_with(addr, 1, &tok(2)).await;
+    assert!(matches!(next_msg(&mut new).await, Message::Ping(_)));
+    assert_eq!(closed_in(&mut old, CLOSE_WAIT).await, Some(4409));
+    let mut data = dial_with(
+        addr,
+        &format!("/v1/room/{id}"),
+        &[
+            ("x-dat-relay-secret", &secret(1)),
+            ("authorization", &bearer(&tok(2))),
+        ],
+    )
+    .await;
+    phone.send(Message::Binary(vec![1].into())).await.unwrap();
+    assert_eq!(next_data(&mut data).await, Message::Binary(vec![1].into()));
+    // Revoking token 1 leaves the pair open.
+    t.install(snap(vec![entry(2, "o1", None)]), T0 + 1);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    phone.send(Message::Binary(vec![2].into())).await.unwrap();
+    assert_eq!(next_data(&mut data).await, Message::Binary(vec![2].into()));
+    data.send(Message::Binary(vec![3].into())).await.unwrap();
+    assert_eq!(next_data(&mut phone).await, Message::Binary(vec![3].into()));
+    // Its splice and bytes count to token 2.
+    let today = t.usage().reports(&dat_org::day::utc_day(T0)).remove(0);
+    let ids: Vec<&str> = today.counters.iter().map(|c| c.token_id.as_str()).collect();
+    assert_eq!(ids, vec![entry(2, "o1", None).id.as_str()]);
+}
+
+#[tokio::test]
 async fn the_allow_list_mode_and_the_open_mode_are_unchanged() {
     // Rooms mode: an owner with a token header is judged by the list only; Open: anyone.
     let (addr, _h) = start(Limits {

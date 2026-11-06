@@ -167,6 +167,12 @@ type Ws = WebSocketStream<TcpStream>;
 struct Handoff {
     ws: Ws,
     _guard: Guard,
+    /// `Tokens` mode: the token the data socket presented, the room's owner token when it came.
+    /// The pair belongs to it (its revocation ends the pair, its usage counts the pair), not to
+    /// the token the dialer was announced under: after a same-org takeover (a rotation) the new
+    /// token's data socket carries the pair. Pairs spliced before a takeover stay with the old
+    /// token, whose data socket carries them.
+    pass: Option<Pass>,
 }
 
 /// An open socket's slot: per client IP, or, for an admitted owner in `Tokens` mode, per token
@@ -719,6 +725,7 @@ async fn connection(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
                     let handoff = Handoff {
                         ws,
                         _guard: Guard::Ip { _slot: guard },
+                        pass: None,
                     };
                     if let Err(h) = tx.send(handoff) {
                         if state.allowed(&room) {
@@ -799,9 +806,10 @@ async fn hosted_owner(
                     let handoff = Handoff {
                         ws,
                         _guard: Guard::Token { _slot: slot },
+                        pass: Some(pass),
                     };
                     if let Err(h) = tx.send(handoff) {
-                        if t.valid(&pass) {
+                        if h.pass.as_ref().is_some_and(|p| t.valid(p)) {
                             close(h.ws, CLOSE_OFFLINE, "phone gone").await;
                         } else {
                             close(h.ws, CLOSE_TOKEN, reason_of(CLOSE_TOKEN)).await;
@@ -1187,6 +1195,12 @@ async fn phone(state: Arc<State>, ws: Ws, room: String, guard: IpGuard, ip: IpAd
     match waited {
         Waited::Host(host) => {
             log(&room, "spliced");
+            let Handoff {
+                ws: owner_ws,
+                _guard: owner_slot,
+                pass: owner_pass,
+            } = *host;
+            let pass = owner_pass.as_ref().or(pass);
             let stop = state.dropped(&room, pass);
             let shared = &slot.0;
             // Hosted: the pair counts to its owner token's usage, one splice now (decision 11).
@@ -1198,8 +1212,8 @@ async fn phone(state: Arc<State>, ws: Ws, room: String, guard: IpGuard, ip: IpAd
                 u.add(0, 0, 1);
             }
             let charge = Charge::new(shared.bucket.clone(), daily, usage, shared.capped.clone());
-            let how = splice(ws, host.ws, state.limits.idle, early, stop, &charge).await;
-            drop(guard);
+            let how = splice(ws, owner_ws, state.limits.idle, early, stop, &charge).await;
+            drop((guard, owner_slot));
             let to_owner = charge.to_owner.load(Ordering::Relaxed);
             let from_owner = charge.from_owner.load(Ordering::Relaxed);
             log(&room, &closed_line(how, to_owner, from_owner));
