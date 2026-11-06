@@ -153,7 +153,7 @@ and end with `/v1/relay/admission`. The relay never follows a redirect with the 
   | Rooms per token | 2 | new control socket closed 4402 `quota: rooms per token` |
   | Rooms per org | 20 | 4402 `quota: rooms per org` |
   | Spliced pairs per room | 16 (pending stays 8) | dialer closed 4429 `busy` |
-  | Rate per room | 8 MiB/s sustained, 64 MiB burst | no refusal: the relay reads the faster leg more slowly |
+  | Rate per room | 8 MiB/s sustained, 64 MiB burst | no refusal: the relay reads the faster leg more slowly; a registration applies its token's current rate to the room, pairs already open included |
   | Dials per room per source IP | 30 a minute, at most 4 pending | dialer closed 4429 `busy` |
 
   A room counts against both room quotas while it is registered or any of its pairs is still
@@ -167,8 +167,15 @@ and end with `/v1/relay/admission`. The relay never follows a redirect with the 
   and survive a restart. Only the room prefix leaves the relay. Today is posted first, and only
   when it changed; a day whose post fails waits 1, 2, 4 ... rounds (at most 16) without holding
   back the others; a 413 halves the batch; a 400 drops that batch. A day holds at most 10 000
-  counters (past that, a token's other rooms count under the prefix `------`), and at most 32
-  unsent days are kept, the oldest dropped with a log line.
+  room counters, not counting overflow counters: past that, each token's other rooms count
+  under one more counter with the prefix `------`. Room and overflow counters together are at
+  most 20 000 a day; past that, a token with no counter that day isn't counted (logged once).
+  At most 32 unsent days are kept, the oldest dropped with a log line. The same limits hold
+  for the usage restored from `admission.json`: a saved day over 20 000 counters is dropped
+  whole, and a file over 256 MiB is set aside unread. Because the service keeps the maximum
+  per (relay, token, prefix, day), a relay must never post a lower cumulative value for a day:
+  if the clock steps back into one of the two latest days the service already stored, that
+  day's counters continue from what was stored (kept in memory only, not across a restart).
 
 Close codes the relay sends in this mode: 4402 `quota: rooms per token` or `quota: rooms per
 org`, 4409 `room held by another org` (or `replaced`), 4411 `token invalid, expired or
@@ -233,7 +240,9 @@ the worker, and the same room and the same pairing work again, with no re-pairin
 `--room-rate` sets a per-room token bucket (sustained bytes/s, burst 8x) shared by every pair
 of the room: the relay reads the faster leg more slowly. `--room-bytes-per-day` caps a room's
 forwarded bytes per UTC day: over it the room's pairs close (4429 `busy` to the dialer, 4402
-`quota: room bytes per day` to the owner) and no dialer is taken (4429) until UTC midnight. Both are off by default
+`quota: room bytes per day` to the owner) and no dialer is taken (4429) until UTC midnight. The
+relay keeps only the current day's byte records, for at most 100 000 rooms; past that, a new
+room evicts the one with the fewest bytes today. Both are off by default
 and refused together with `--admission-url`. Sizes are plain bytes or a number with an
 uppercase `K`, `M` or `G` suffix (binary: `8M` is 8388608); lowercase suffixes are refused.
 
