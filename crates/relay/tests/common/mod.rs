@@ -136,3 +136,28 @@ pub async fn closed_in(ws: &mut Client, t: Duration) -> Option<u16> {
 }
 
 pub const CLOSE_WAIT: Duration = Duration::from_secs(2);
+
+/// Sends `n` binary messages of `size` bytes (message `i` filled with `i`) from `from` and
+/// receives them in order on `to`; returns `from` and the time from the first send to the last
+/// arrival.
+pub async fn carry(mut from: Client, to: &mut Client, n: u8, size: usize) -> (Client, Duration) {
+    use futures_util::SinkExt;
+    let t0 = std::time::Instant::now();
+    // The relay reads the sender slowly: its sends run apart from the receiving.
+    let sender = tokio::spawn(async move {
+        for i in 0..n {
+            from.send(Message::Binary(vec![i; size].into()))
+                .await
+                .unwrap();
+        }
+        from
+    });
+    for i in 0..n {
+        match next_data(to).await {
+            Message::Binary(b) => assert!(b.len() == size && b[0] == i, "message {i}"),
+            m => panic!("{m:?}"),
+        }
+    }
+    let elapsed = t0.elapsed();
+    (sender.await.unwrap(), elapsed)
+}

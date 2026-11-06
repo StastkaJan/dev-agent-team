@@ -27,6 +27,11 @@
 //!   §7.3) cap its rooms and its org's (4402), a room's dialers, waiting or spliced, and its
 //!   dials per source IP (4429); an admitted owner's sockets count against its token, not its IP.
 //!
+//! Every pair of a room shares the room's token bucket (the owner token's rate in `Tokens` mode,
+//! else `Limits::room_rate`): the relay reads the faster leg more slowly. A self-hosted room over
+//! `Limits::room_bytes_per_day` closes its pairs (4429 to the dialer, 4402 to the owner) and
+//! takes no dialer (4429) until UTC midnight.
+//!
 //! Every client is untrusted: memory per connection is bounded by the message cap, every wait
 //! has a timeout, nothing here parses a binary frame, and payloads are never logged.
 use anyhow::Result;
@@ -42,7 +47,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, Semaphore};
+use tokio::sync::{mpsc, oneshot, Notify, Semaphore};
 use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::StatusCode;
@@ -56,7 +61,8 @@ mod quota;
 pub use admission::{parse_rooms, Admission, AllowList, Pass, Refused, Tokens};
 pub use dat_org::clock::{system_clock, Clock};
 pub use hosted::{run_tokens, TokensConfig};
-use quota::{DialGuard, DialRates};
+pub use quota::{parse_positive_size, parse_rate, parse_size, Rate};
+use quota::{Bucket, Charge, Daily, DayBytes, DialGuard, DialRates};
 
 /// One Noise message (copy of dat-remote's `wire::MAX_NOISE`, kept here so the relay stays tiny).
 pub const MAX_NOISE: usize = 65535;
@@ -93,7 +99,7 @@ const MAX_EARLY_BYTES: usize = 16 * 1024;
 /// Room events queued toward one host control socket.
 const CONTROL_QUEUE: usize = 16;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Limits {
     /// Rooms (hosts with a control socket) at once.
     pub max_rooms: usize,
@@ -109,6 +115,31 @@ pub struct Limits {
     pub trust_forwarded: bool,
     /// Who may own a room (was `allow: Option<AllowList>`).
     pub admission: Admission,
+    /// Self-hosted: each room's token bucket (`--room-rate`). `Tokens` mode uses the owner
+    /// token's quotas instead.
+    pub room_rate: Option<Rate>,
+    /// Self-hosted: each room's bytes per UTC day (`--room-bytes-per-day`).
+    pub room_bytes_per_day: Option<u64>,
+    /// Unix seconds; it decides the UTC day of the daily cap.
+    pub clock: Clock,
+}
+
+/// By hand: the clock can't print itself (decision 18).
+impl std::fmt::Debug for Limits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Limits")
+            .field("max_rooms", &self.max_rooms)
+            .field("max_pending", &self.max_pending)
+            .field("max_per_ip", &self.max_per_ip)
+            .field("splice_timeout", &self.splice_timeout)
+            .field("idle", &self.idle)
+            .field("trust_forwarded", &self.trust_forwarded)
+            .field("admission", &self.admission)
+            .field("room_rate", &self.room_rate)
+            .field("room_bytes_per_day", &self.room_bytes_per_day)
+            .field("clock", &format_args!("<clock>"))
+            .finish()
+    }
 }
 
 impl Default for Limits {
@@ -121,6 +152,9 @@ impl Default for Limits {
             idle: Duration::from_secs(180),
             trust_forwarded: false,
             admission: Admission::Open,
+            room_rate: None,
+            room_bytes_per_day: None,
+            clock: system_clock(),
         }
     }
 }
@@ -162,6 +196,11 @@ struct PerRoom {
     room: String,
     /// Dialers admitted and not yet ended, waiting, handed off or spliced (decision 6).
     reserved: AtomicUsize,
+    /// The token bucket every pair of the room shares (decision 9), made by the registration
+    /// that created this `PerRoom` and kept by a takeover or a reconnect.
+    bucket: Option<Arc<Bucket>>,
+    /// Woken when a pair of the room goes over the daily cap: the others close too.
+    capped: Arc<Notify>,
     index: PerRooms,
 }
 
@@ -205,6 +244,8 @@ struct State {
     dials: Arc<Mutex<DialRates>>,
     /// Each room's `PerRoom` while anything holds it.
     per_room: PerRooms,
+    /// Self-hosted: each room's bytes today (decision 10); outlives the rooms.
+    day_bytes: DayBytes,
 }
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -287,11 +328,12 @@ impl State {
             tokens_open: Mutex::new(HashMap::new()),
             dials: Arc::default(),
             per_room: Arc::default(),
+            day_bytes: Arc::default(),
         }
     }
 
-    /// `room`'s live `PerRoom`, or a fresh one.
-    fn per_room(&self, room: &str) -> Arc<PerRoom> {
+    /// `room`'s live `PerRoom` (with its own bucket), or a fresh one with `bucket`.
+    fn per_room(&self, room: &str, bucket: Option<Bucket>) -> Arc<PerRoom> {
         let mut index = locked(&self.per_room);
         if let Some(p) = index.get(room).and_then(Weak::upgrade) {
             return p;
@@ -299,10 +341,26 @@ impl State {
         let p = Arc::new(PerRoom {
             room: room.to_string(),
             reserved: AtomicUsize::new(0),
+            bucket: bucket.map(Arc::new),
+            capped: Arc::default(),
             index: self.per_room.clone(),
         });
         index.insert(room.to_string(), Arc::downgrade(&p));
         p
+    }
+
+    /// Self-hosted: `room`'s daily byte cap, if one is set (never in `Tokens` mode).
+    fn daily(&self, room: &str) -> Option<Daily> {
+        if matches!(self.limits.admission, Admission::Tokens(_)) {
+            return None;
+        }
+        let cap = self.limits.room_bytes_per_day?;
+        Some(Daily::new(
+            self.day_bytes.clone(),
+            room,
+            cap,
+            self.limits.clock.clone(),
+        ))
     }
 
     /// Whether the allow-list lets hosts register `room` (always outside `Rooms` mode).
@@ -790,6 +848,24 @@ async fn close(mut ws: Ws, code: u16, reason: &str) {
 }
 
 async fn control(state: Arc<State>, mut ws: Ws, room: String, _guard: Guard, pass: Option<Pass>) {
+    // The owner token's rate in `Tokens` mode, else `--room-rate` (decision 9).
+    let rate = match &pass {
+        Some(p) => Some(Rate {
+            per_sec: p.quotas.room_rate,
+            burst: p.quotas.room_burst,
+        }),
+        None => state.limits.room_rate,
+    };
+    let bucket = rate.and_then(Bucket::new);
+    if pass.is_some() && bucket.is_none() {
+        // Decision 20: a hosted room is never served without a bucket. Snapshot entries with a
+        // zero quota never get here; this is the backstop.
+        let r = Refused {
+            code: CLOSE_TOKEN,
+            reason: admission::TOKEN_REASON,
+        };
+        return refuse(ws, &room, r).await;
+    }
     let (tx, mut rx) = mpsc::channel::<String>(CONTROL_QUEUE);
     let gen = state.gen.fetch_add(1, Ordering::Relaxed);
     let refused = {
@@ -817,7 +893,7 @@ async fn control(state: Arc<State>, mut ws: Ws, room: String, _guard: Guard, pas
                 .remove(&room)
                 .map(|old| old.pending)
                 .unwrap_or_default();
-            let shared = state.per_room(&room);
+            let shared = state.per_room(&room, bucket);
             // Dropping the old room's sender is what closes the old control socket (4409).
             rooms.insert(
                 room.clone(),
@@ -954,10 +1030,14 @@ async fn phone(state: Arc<State>, ws: Ws, room: String, guard: IpGuard, ip: IpAd
         return close(ws, CLOSE_OFFLINE, "unavailable").await;
     }
     let id = B64.encode(id);
+    let daily = state.daily(&room);
+    // Self-hosted: a room over its bytes for today takes no dialer until UTC midnight.
+    let capped = daily.as_ref().is_some_and(Daily::at_cap);
     let admit = {
         let mut rooms = locked(&state.rooms);
         match rooms.get_mut(&room) {
             None => Admit::Refuse(CLOSE_OFFLINE, "host offline"),
+            Some(_) if capped => Admit::Refuse(CLOSE_BUSY, "busy"),
             Some(r) if r.pending.len() >= state.limits.max_pending => {
                 Admit::Refuse(CLOSE_BUSY, "busy")
             }
@@ -1010,7 +1090,7 @@ async fn phone(state: Arc<State>, ws: Ws, room: String, guard: IpGuard, ip: IpAd
         rx,
         id,
         pass,
-        slot: _slot,
+        slot,
         dial,
     } = match admit {
         Admit::Refuse(code, why) => return close(ws, code, why).await,
@@ -1087,9 +1167,13 @@ async fn phone(state: Arc<State>, ws: Ws, room: String, guard: IpGuard, ip: IpAd
         Waited::Host(host) => {
             log(&room, "spliced");
             let stop = state.dropped(&room, pass);
-            let how = splice(ws, host.ws, state.limits.idle, early, stop).await;
+            let shared = &slot.0;
+            let charge = Charge::new(shared.bucket.clone(), daily, shared.capped.clone());
+            let how = splice(ws, host.ws, state.limits.idle, early, stop, &charge).await;
             drop(guard);
-            log(&room, &format!("pair closed: {how}"));
+            let to_owner = charge.to_owner.load(Ordering::Relaxed);
+            let from_owner = charge.from_owner.load(Ordering::Relaxed);
+            log(&room, &closed_line(how, to_owner, from_owner));
         }
         Waited::HostGone => close(ws, CLOSE_OFFLINE, "host offline").await,
         Waited::PhoneGone => {
@@ -1174,14 +1258,23 @@ enum End {
     Stalled,
     /// Reading from the peer failed (1009 for an oversize message, else 1011).
     Failed(u16),
+    /// The room went over its bytes for today.
+    Quota,
 }
 
 type Sink = tokio::sync::Mutex<SplitSink<Ws, Message>>;
 
-/// Forward every binary message from `rx` to `tx` as is. Ping and Pong are per hop: they count
-/// as this leg's activity (`act`) and go no further, so neither end can take the relay's
-/// answers for the other end's.
-async fn pump(rx: &mut SplitStream<Ws>, tx: &Sink, act: &Activity) -> End {
+/// Forward every binary message from `rx` to `tx` as is, each once `charge` lets it pass (the
+/// room's bucket: a fast leg is read more slowly; its daily cap). `to_owner`: `rx` is the
+/// dialer's. Ping and Pong are per hop: they count as this leg's activity (`act`) and go no
+/// further, so neither end can take the relay's answers for the other end's.
+async fn pump(
+    rx: &mut SplitStream<Ws>,
+    tx: &Sink,
+    act: &Activity,
+    charge: &Charge,
+    to_owner: bool,
+) -> End {
     loop {
         let m = match rx.next().await {
             Some(Ok(m)) => m,
@@ -1191,7 +1284,12 @@ async fn pump(rx: &mut SplitStream<Ws>, tx: &Sink, act: &Activity) -> End {
         };
         act.touch();
         let out = match m {
-            Message::Binary(_) => m,
+            Message::Binary(b) => {
+                if charge.take(b.len(), to_owner).await.is_err() {
+                    return End::Quota;
+                }
+                Message::Binary(b)
+            }
             Message::Ping(_) | Message::Pong(_) => continue,
             Message::Close(f) => return End::Closed(f),
             // Text frames have no place on a data socket.
@@ -1211,11 +1309,15 @@ async fn send_on(tx: &Sink, m: Message) -> bool {
     )
 }
 
-/// What to tell (the side that was read, the side that was written) and why it ended.
+/// What to tell (`a`, the dialer; `b`, the owner) and why the pair ended.
 type Verdict = (Option<CloseFrame>, Option<CloseFrame>, &'static str);
 
-fn verdict(e: End) -> Verdict {
-    match e {
+/// The verdict for the pump that read `a` (`from_a`) or `b` ending with `e`.
+fn verdict(e: End, from_a: bool) -> Verdict {
+    // (the side that was read, the side that was written, why)
+    let (src, dst, why) = match e {
+        // Pair-oriented, whichever leg went over the cap.
+        End::Quota => return over_quota(),
         End::Closed(f) => (None, f.or_else(|| frame(1000, "closed")), "closed"),
         End::Violation => (
             frame(CLOSE_UNSUPPORTED, "binary only"),
@@ -1225,12 +1327,32 @@ fn verdict(e: End) -> Verdict {
         // The side that was read is the healthy one.
         End::Stalled => (frame(CLOSE_TIMEOUT, "peer stalled"), None, "peer stalled"),
         End::Failed(c) => (None, frame(c, "relay read error"), "read error"),
+    };
+    if from_a {
+        (src, dst, why)
+    } else {
+        (dst, src, why)
     }
+}
+
+/// The room went over its bytes for today: the dialer is busy, the owner hears the quota.
+fn over_quota() -> Verdict {
+    (
+        frame(CLOSE_BUSY, "busy"),
+        frame(CLOSE_QUOTA, "quota: room bytes per day"),
+        "room bytes per day",
+    )
+}
+
+/// The log line of a pair that ended (decision 15).
+pub fn closed_line(why: &str, to_owner: u64, from_owner: u64) -> String {
+    format!("pair closed: {why}, {to_owner} B to owner, {from_owner} B from owner")
 }
 
 /// Carry the pair until either side ends or either leg is silent for `idle`: the relay pings
 /// each leg every `idle / 3`, and a leg that answers nothing is dead. Returns why it ended.
-/// `early` is what the phone sent while waiting; it goes to the host first, unchanged.
+/// `early` is what the phone sent while waiting; it goes to the host first, unchanged, charged
+/// as any other message. `charge` meters the pair (bucket, daily cap, counts).
 /// `stop` resolving with an owner-side code (a reload dropped the room: 4403; the owner's token
 /// is no longer valid: 4411) ends the pair with 4404 to `a` and that code to `b`.
 /// It is raced in here, never by cancelling the splice from outside: the splice owns both
@@ -1241,8 +1363,11 @@ async fn splice(
     idle: Duration,
     early: Vec<Message>,
     stop: impl Future<Output = u16>,
+    charge: &Charge,
 ) -> &'static str {
     tokio::pin!(stop);
+    let capped = charge.capped();
+    tokio::pin!(capped);
     let dropped = |code: u16| -> Verdict {
         (
             frame(CLOSE_OFFLINE, "host offline"),
@@ -1258,12 +1383,23 @@ async fn splice(
     // None: all flushed; else how the pair ends.
     let mut early_end: Option<Verdict> = None;
     for m in early {
+        let forward = async {
+            if charge.take(m.len(), true).await.is_err() {
+                return Err(());
+            }
+            Ok(send_on(&b_tx, m).await)
+        };
         tokio::select! {
-            ok = send_on(&b_tx, m) => if !ok {
-                early_end = Some((frame(CLOSE_TIMEOUT, "peer stalled"), None, "peer stalled"));
-                break;
+            r = forward => match r {
+                Ok(true) => {}
+                Ok(false) => {
+                    early_end = Some((frame(CLOSE_TIMEOUT, "peer stalled"), None, "peer stalled"));
+                    break;
+                }
+                Err(()) => { early_end = Some(over_quota()); break }
             },
             c = &mut stop => { early_end = Some(dropped(c)); break }
+            () = &mut capped => { early_end = Some(over_quota()); break }
         }
     }
     // (close for a, close for b, reason)
@@ -1296,11 +1432,9 @@ async fn splice(
             }
         };
         tokio::select! {
-            e = pump(&mut a_rx, &b_tx, &a_act) => verdict(e),
-            e = pump(&mut b_rx, &a_tx, &b_act) => {
-                let (src, dst, why) = verdict(e);
-                (dst, src, why)
-            },
+            e = pump(&mut a_rx, &b_tx, &a_act, charge, true) => verdict(e, true),
+            e = pump(&mut b_rx, &a_tx, &b_act, charge, false) => verdict(e, false),
+            () = &mut capped => over_quota(),
             _ = watch => (frame(CLOSE_TIMEOUT, "idle"), frame(CLOSE_TIMEOUT, "idle"), "idle"),
             a_stalled = keepalive => if a_stalled {
                 (None, frame(CLOSE_TIMEOUT, "peer stalled"), "peer stalled")
@@ -1452,11 +1586,11 @@ mod tests {
     #[test]
     fn per_room_lives_while_held_and_is_shared() {
         let state = State::new(Limits::default());
-        let a = state.per_room("r");
+        let a = state.per_room("r", None);
         let slot = SpliceSlot::new(&a);
         drop(a);
         // A dialer still holds it: the room's next registration finds its reservation.
-        let b = state.per_room("r");
+        let b = state.per_room("r", None);
         assert_eq!(b.reserved.load(Ordering::Relaxed), 1);
         drop(slot);
         assert_eq!(b.reserved.load(Ordering::Relaxed), 0);
@@ -1465,7 +1599,10 @@ mod tests {
             locked(&state.per_room).is_empty(),
             "dropped with its last holder"
         );
-        assert_eq!(state.per_room("r").reserved.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            state.per_room("r", None).reserved.load(Ordering::Relaxed),
+            0
+        );
     }
 
     #[test]

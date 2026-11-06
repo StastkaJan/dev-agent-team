@@ -1,9 +1,14 @@
-//! Hosted-relay limits on dialers (spec §7.3): dials per room per source IP.
+//! Relay limits (spec §7.3): dials per room per source IP (hosted), a room's token bucket, and
+//! a self-hosted room's bytes per UTC day.
+use anyhow::{bail, Context};
+use dat_org::clock::Clock;
 use dat_org::wire::RelayQuotas;
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 /// The span of the dial-rate window.
@@ -42,7 +47,7 @@ pub(crate) struct DialRates {
     swept: usize,
 }
 
-fn locked(m: &Mutex<DialRates>) -> std::sync::MutexGuard<'_, DialRates> {
+fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -101,6 +106,197 @@ impl Drop for DialGuard {
             if w.is_empty() {
                 d.by.remove(&self.key);
             }
+        }
+    }
+}
+
+/// A room's rate: bytes per second sustained, and the burst (spec §7.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rate {
+    pub per_sec: u64,
+    pub burst: u64,
+}
+
+/// `512K`, `8M`, `1G`, or plain bytes; binary units.
+pub fn parse_size(s: &str) -> anyhow::Result<u64> {
+    let (digits, shift) = match s.as_bytes().last() {
+        Some(b'K') => (&s[..s.len() - 1], 10),
+        Some(b'M') => (&s[..s.len() - 1], 20),
+        Some(b'G') => (&s[..s.len() - 1], 30),
+        _ => (s, 0),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("a size is a number of bytes with an optional K, M or G suffix, not {s:?}");
+    }
+    digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(1 << shift))
+        .with_context(|| format!("size {s:?} is too large"))
+}
+
+/// A size flag that must be more than 0.
+pub fn parse_positive_size(s: &str) -> anyhow::Result<u64> {
+    match parse_size(s)? {
+        0 => bail!("must be more than 0"),
+        n => Ok(n),
+    }
+}
+
+/// `--room-rate`: a positive size per second, with a burst of 8× (decision 10).
+pub fn parse_rate(s: &str) -> anyhow::Result<Rate> {
+    let per_sec = parse_positive_size(s)?;
+    let burst = per_sec
+        .checked_mul(8)
+        .with_context(|| format!("rate {s:?} is too large"))?;
+    Ok(Rate { per_sec, burst })
+}
+
+/// A token bucket shared by every pair of a room, both directions (decision 9).
+pub struct Bucket {
+    rate: f64,
+    burst: f64,
+    /// Tokens (negative while in debt) and when they were last refilled.
+    state: Mutex<(f64, Instant)>,
+}
+
+impl Bucket {
+    /// Starts full; `None` when `per_sec` or `burst` is 0 (decision 9). Positive values are used
+    /// as given.
+    pub fn new(r: Rate) -> Option<Bucket> {
+        if r.per_sec == 0 || r.burst == 0 {
+            return None;
+        }
+        Some(Bucket {
+            rate: r.per_sec as f64,
+            burst: r.burst as f64,
+            state: Mutex::new((r.burst as f64, Instant::now())),
+        })
+    }
+
+    /// Waits until `n` bytes may pass.
+    pub async fn take(&self, n: usize) {
+        while let Some(wait) = self.reserve(n, Instant::now()) {
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// At `now`: charges all of `n` once the bucket holds `min(n, burst)` (the level may go
+    /// negative: later takers pay the debt) and answers None, else how long to wait first.
+    fn reserve(&self, n: usize, now: Instant) -> Option<Duration> {
+        let (n, need) = (n as f64, (n as f64).min(self.burst));
+        let mut s = locked(&self.state);
+        s.0 = (s.0 + now.saturating_duration_since(s.1).as_secs_f64() * self.rate).min(self.burst);
+        s.1 = s.1.max(now);
+        if s.0 >= need {
+            s.0 -= n;
+            return None;
+        }
+        // At most (2 × the largest message) / rate: finite and small enough for a Duration.
+        Some(Duration::from_secs_f64((need - s.0) / self.rate))
+    }
+}
+
+/// A self-hosted relay's bytes per room for the current UTC day: room → (day, bytes).
+pub(crate) type DayBytes = Arc<Mutex<HashMap<String, (String, u64)>>>;
+
+/// One room's daily byte cap (decision 10).
+pub(crate) struct Daily {
+    days: DayBytes,
+    room: String,
+    cap: u64,
+    clock: Clock,
+}
+
+impl Daily {
+    pub(crate) fn new(days: DayBytes, room: &str, cap: u64, clock: Clock) -> Daily {
+        Daily {
+            days,
+            room: room.to_string(),
+            cap,
+            clock,
+        }
+    }
+
+    fn today(&self) -> String {
+        dat_org::day::utc_day((self.clock)())
+    }
+
+    /// Counts `n` bytes; false once today's bytes are over the cap.
+    pub(crate) fn add(&self, n: u64) -> bool {
+        let today = self.today();
+        let mut days = locked(&self.days);
+        if days.get(&self.room).is_some_and(|(day, _)| *day != today) {
+            // A rollover drops every entry of an older day (decision 19).
+            days.retain(|_, (day, _)| *day == today);
+        }
+        let e = days.entry(self.room.clone()).or_insert_with(|| (today, 0));
+        e.1 = e.1.saturating_add(n);
+        e.1 <= self.cap
+    }
+
+    /// Whether today's bytes reached the cap: new dialers wait for UTC midnight.
+    pub(crate) fn at_cap(&self) -> bool {
+        let today = self.today();
+        locked(&self.days)
+            .get(&self.room)
+            .is_some_and(|(day, b)| *day == today && *b >= self.cap)
+    }
+}
+
+/// What one pair's bytes are charged to.
+pub(crate) struct Charge {
+    pub bucket: Option<Arc<Bucket>>,
+    /// Self-hosted: the room's daily cap.
+    pub daily: Option<Daily>,
+    /// Bytes carried to the room's owner, and from it.
+    pub to_owner: AtomicU64,
+    pub from_owner: AtomicU64,
+    /// The room's: woken when one of its pairs goes over the daily cap, so the others close too.
+    capped: Arc<Notify>,
+}
+
+impl Charge {
+    pub(crate) fn new(
+        bucket: Option<Arc<Bucket>>,
+        daily: Option<Daily>,
+        capped: Arc<Notify>,
+    ) -> Charge {
+        Charge {
+            bucket,
+            daily,
+            to_owner: AtomicU64::new(0),
+            from_owner: AtomicU64::new(0),
+            capped,
+        }
+    }
+
+    /// Waits for the bucket, counts the bytes, Err(()) once the daily cap is reached (the
+    /// message is then not to be forwarded).
+    pub(crate) async fn take(&self, n: usize, to_owner: bool) -> Result<(), ()> {
+        if let Some(b) = &self.bucket {
+            b.take(n).await;
+        }
+        if let Some(d) = &self.daily {
+            if !d.add(n as u64) {
+                self.capped.notify_waiters();
+                return Err(());
+            }
+        }
+        let count = if to_owner {
+            &self.to_owner
+        } else {
+            &self.from_owner
+        };
+        count.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Resolves once a pair of the room went over its daily cap; never without a cap.
+    pub(crate) async fn capped(&self) {
+        match &self.daily {
+            Some(_) => self.capped.notified().await,
+            None => std::future::pending().await,
         }
     }
 }
@@ -168,5 +364,112 @@ mod tests {
         }
         // The first 200 windows went stale and were swept along the way.
         assert!(locked(&d).by.len() < 300, "{}", locked(&d).by.len());
+    }
+
+    fn secs(n: f64) -> Duration {
+        Duration::from_secs_f64(n)
+    }
+
+    #[test]
+    fn a_zero_rate_or_burst_gives_no_bucket() {
+        assert!(Bucket::new(Rate {
+            per_sec: 0,
+            burst: 10
+        })
+        .is_none());
+        assert!(Bucket::new(Rate {
+            per_sec: 10,
+            burst: 0
+        })
+        .is_none());
+        assert!(Bucket::new(Rate {
+            per_sec: 1,
+            burst: 1
+        })
+        .is_some());
+        // `--room-rate 0` is refused by the flag's parser.
+        assert!(parse_rate("0").is_err());
+        assert_eq!(
+            parse_rate("1K").unwrap(),
+            Rate {
+                per_sec: 1024,
+                burst: 8192
+            }
+        );
+    }
+
+    #[test]
+    fn a_full_bucket_passes_the_burst_then_paces() {
+        let b = Bucket::new(Rate {
+            per_sec: 1000,
+            burst: 4000,
+        })
+        .unwrap();
+        let t0 = Instant::now();
+        assert_eq!(b.reserve(4000, t0), None, "the burst passes at once");
+        let wait = b.reserve(2000, t0).expect("then it waits");
+        assert!(wait >= secs(1.999) && wait <= secs(2.001), "{wait:?}");
+        assert!(b.reserve(2000, t0 + secs(1.5)).is_some(), "not yet");
+        assert_eq!(b.reserve(2000, t0 + secs(2.0)), None);
+    }
+
+    #[test]
+    fn a_message_larger_than_the_burst_is_charged_in_full() {
+        let b = Bucket::new(Rate {
+            per_sec: 1000,
+            burst: 4000,
+        })
+        .unwrap();
+        let t0 = Instant::now();
+        assert_eq!(b.reserve(10_000, t0), None, "a full bucket lets it pass");
+        // 6000 of debt, then 1000 for the next: 7 s.
+        let wait = b.reserve(1000, t0).expect("the debt is paid first");
+        assert!(wait >= secs(6.999), "{wait:?}");
+        assert!(b.reserve(1000, t0 + secs(6.9)).is_some());
+        assert_eq!(b.reserve(1000, t0 + secs(7.0)), None);
+    }
+
+    #[tokio::test]
+    async fn take_waits_for_the_bucket() {
+        let b = Bucket::new(Rate {
+            per_sec: 10_000,
+            burst: 1000,
+        })
+        .unwrap();
+        let t0 = std::time::Instant::now();
+        b.take(1000).await;
+        assert!(t0.elapsed() < secs(0.05), "a full bucket doesn't wait");
+        b.take(1000).await;
+        assert!(t0.elapsed() >= secs(0.09), "{:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn sizes_parse() {
+        assert_eq!(parse_size("8M").unwrap(), 8 << 20);
+        assert_eq!(parse_size("512K").unwrap(), 512 << 10);
+        assert_eq!(parse_size("1G").unwrap(), 1 << 30);
+        assert_eq!(parse_size("123").unwrap(), 123);
+        for bad in ["8MB", "-1", "", "M", "1.5M", "99999999999G", " 1"] {
+            assert!(parse_size(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_daily_cap_counts_per_room_and_resets_at_utc_midnight() {
+        use dat_org::clock::TestClock;
+        // One minute before a UTC midnight.
+        let clock = TestClock::new(1_900_108_800 - 60);
+        let days = DayBytes::default();
+        let a = Daily::new(days.clone(), "a", 100, clock.clock());
+        let b = Daily::new(days.clone(), "b", 100, clock.clock());
+        assert!(a.add(60) && !a.at_cap());
+        assert!(a.add(40) && a.at_cap(), "exactly the cap passes");
+        assert!(!a.add(1), "a byte beyond it doesn't");
+        assert!(b.add(10) && !b.at_cap(), "rooms are counted apart");
+        clock.advance(60);
+        assert!(!a.at_cap(), "a new UTC day");
+        assert!(a.add(100));
+        // The other room's older day went with the rollover (decision 19).
+        assert_eq!(locked(&days).len(), 1);
     }
 }

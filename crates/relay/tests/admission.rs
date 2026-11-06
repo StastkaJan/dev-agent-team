@@ -254,6 +254,22 @@ async fn ten_minutes_after_the_last_fetch_new_rooms_get_4412_and_open_rooms_stay
 }
 
 #[tokio::test]
+async fn the_token_quota_sets_the_room_rate() {
+    let clock = TestClock::new(T0);
+    let t = tokens(&clock);
+    let mut e = entry(1, "o1", None);
+    e.quotas.room_rate = 32 << 10;
+    e.quotas.room_burst = 32 << 10;
+    t.install(snap(vec![e]), T0);
+    let addr = hosted(t).await;
+    let mut ctl = owner_with(addr, 1, &tok(1)).await;
+    let (phone, mut data) = splice_through(addr, &mut ctl, 1, &tok(1)).await;
+    let (_phone, took) = carry(phone, &mut data, 5, 32 << 10).await;
+    // The burst passes the first at once; each of the other four waits a 1 s refill.
+    assert!(took >= Duration::from_millis(3500), "{took:?}");
+}
+
+#[tokio::test]
 async fn a_snapshot_entry_with_a_zero_quota_is_dropped_and_its_token_gets_4411() {
     let clock = TestClock::new(T0);
     let t = tokens(&clock);

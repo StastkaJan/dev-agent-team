@@ -2,7 +2,10 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use dat_relay::hosted::{load_state, TokensConfig};
-use dat_relay::{parse_rooms, run_tokens, Admission, AllowList, Limits, Tokens};
+use dat_relay::{
+    parse_positive_size, parse_rate, parse_rooms, run_tokens, Admission, AllowList, Limits, Rate,
+    Tokens,
+};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -55,7 +58,7 @@ enum Cmd {
             long,
             value_name = "URL",
             requires_all = ["admission_key_file", "state_dir"],
-            conflicts_with_all = ["allow_room", "allow_rooms_file"]
+            conflicts_with_all = ["allow_room", "allow_rooms_file", "room_rate", "room_bytes_per_day"]
         )]
         admission_url: Option<String>,
         /// The relay service key (`dat-org admin relay-key`).
@@ -64,7 +67,21 @@ enum Cmd {
         /// Where admission.json lives (created 0700).
         #[arg(long, value_name = "DIR", requires = "admission_url")]
         state_dir: Option<PathBuf>,
+        /// Per-room rate in bytes/s (burst 8×), e.g. 8M; self-hosted only.
+        #[arg(long, value_name = "SIZE", value_parser = rate_arg)]
+        room_rate: Option<Rate>,
+        /// Per-room bytes per UTC day, e.g. 10G; self-hosted only.
+        #[arg(long, value_name = "SIZE", value_parser = size_arg)]
+        room_bytes_per_day: Option<u64>,
     },
+}
+
+fn rate_arg(s: &str) -> Result<Rate, String> {
+    parse_rate(s).map_err(|e| format!("{e:#}"))
+}
+
+fn size_arg(s: &str) -> Result<u64, String> {
+    parse_positive_size(s).map_err(|e| format!("{e:#}"))
 }
 
 /// The flag's rooms plus the file's.
@@ -108,6 +125,8 @@ async fn main() -> Result<()> {
         admission_url,
         admission_key_file,
         state_dir,
+        room_rate,
+        room_bytes_per_day,
     } = Cli::parse().cmd;
     let mut hosted = None;
     let admission = if let (Some(url), Some(key_file), Some(dir)) =
@@ -159,6 +178,9 @@ async fn main() -> Result<()> {
         idle: Duration::from_secs(idle),
         trust_forwarded,
         admission,
+        room_rate,
+        room_bytes_per_day,
+        clock: dat_relay::system_clock(),
     };
     match hosted {
         // Either ending ends the process.
@@ -256,6 +278,59 @@ mod tests {
             hosted_config(URL.into(), &k, d.path()).is_err(),
             "empty key"
         );
+    }
+
+    #[test]
+    fn room_rate_and_bytes_per_day_are_sizes_for_self_hosted_relays() {
+        let base = ["serve", "--listen", "x"];
+        let with = |extra: &[&str]| {
+            let mut args = base.to_vec();
+            args.extend(extra);
+            parse(&args)
+        };
+        let Cmd::Serve {
+            room_rate,
+            room_bytes_per_day,
+            ..
+        } = with(&["--room-rate", "8M", "--room-bytes-per-day", "1G"])
+            .unwrap()
+            .cmd;
+        assert_eq!(
+            room_rate,
+            Some(Rate {
+                per_sec: 8 << 20,
+                burst: 64 << 20
+            })
+        );
+        assert_eq!(room_bytes_per_day, Some(1 << 30));
+        for bad in [
+            ["--room-rate", "0"],
+            ["--room-rate", "8MB"],
+            ["--room-bytes-per-day", "0"],
+            ["--room-bytes-per-day=-1", "--room-rate=1K"],
+        ] {
+            assert_eq!(
+                with(&bad).err().map(|e| e.kind()),
+                Some(ErrorKind::ValueValidation),
+                "{bad:?}"
+            );
+        }
+        for flag in [["--room-rate", "8M"], ["--room-bytes-per-day", "1G"]] {
+            let mut args = vec![
+                "--admission-url",
+                URL,
+                "--admission-key-file",
+                "/k",
+                "--state-dir",
+                "/s",
+            ];
+            args.extend(flag);
+            assert_eq!(
+                with(&args).err().map(|e| e.kind()),
+                Some(ErrorKind::ArgumentConflict),
+                "{flag:?}"
+            );
+        }
     }
 
     #[test]
