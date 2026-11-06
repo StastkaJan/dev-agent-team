@@ -64,8 +64,20 @@ impl Db {
 
     fn init(mut conn: Connection) -> anyhow::Result<Db> {
         conn.busy_timeout(Duration::from_secs(5))?;
-        // An in-memory database answers "memory"; anything else must be WAL.
-        let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
+        // An in-memory database answers "memory"; anything else must be WAL. Switching a new file to WAL can
+        // answer SQLITE_BUSY at once, without the busy handler, while another process opens the same file
+        // (`serve` and an operator's `admin --create` started together), so that step is retried for a while.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mode: String = loop {
+            match conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0)) {
+                Err(rusqlite::Error::SqliteFailure(e, _))
+                    if e.code == rusqlite::ErrorCode::DatabaseBusy && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                other => break other?,
+            }
+        };
         ensure!(
             mode.eq_ignore_ascii_case("wal") || mode.eq_ignore_ascii_case("memory"),
             "journal_mode is {mode}, not wal"
@@ -164,6 +176,24 @@ fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn processes_opening_a_new_file_at_once_all_succeed() {
+        // `dat-org serve` and an operator's `admin --create` may open a brand-new file together.
+        for round in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("org.db");
+            let opens: Vec<_> = (0..6)
+                .map(|_| {
+                    let p = path.clone();
+                    std::thread::spawn(move || Db::open(&p).map(|_| ()))
+                })
+                .collect();
+            for o in opens {
+                o.join().unwrap().unwrap_or_else(|e| panic!("round {round}: {e:#}"));
+            }
+        }
+    }
 
     #[test]
     fn a_file_is_wal_with_foreign_keys_and_migrates_once() {
