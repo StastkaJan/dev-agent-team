@@ -337,14 +337,18 @@ impl Updater {
         let settings = self.settings();
         let now = (self.now)();
         let begun = attempt::begin(&mut s, &self.layout, &settings, req, now, || new_id(now))?;
-        if s != before {
-            state::write(&self.layout, &s).map_err(|e| format!("{e:#}"))?;
-        }
         let ended = match &begun {
             Begun::Started { superseded, .. } => superseded.clone(),
             Begun::Cancelled(a) | Begun::Abandoned(a) => Some(a.clone()),
             Begun::Upgraded(_) | Begun::Same(_) => None,
         };
+        // Before the write: a crash after it leaves no tag that nothing knows of.
+        if let Some(old) = &ended {
+            stage::drop_tags(&*self.docker, &old.staged);
+        }
+        if s != before {
+            state::write(&self.layout, &s).map_err(|e| format!("{e:#}"))?;
+        }
         if let Some(old) = &ended {
             self.stop_driver(&old.id);
             self.clean_up(old, &s);
@@ -380,8 +384,9 @@ impl Updater {
         self.lift(id);
     }
 
-    /// An ended attempt's leftovers, under `state.lock`: its recorded staging tags, its partial, and every release
-    /// that is neither `current`, `previous` nor the open attempt's target (decision 25).
+    /// An ended attempt's leftovers, under `state.lock`: its recorded staging tags (dropped before the ending's write
+    /// too; again here, after its driver stopped, for a build it had in flight), its partial, and every release that
+    /// is neither `current`, `previous` nor the open attempt's target (decision 25).
     fn clean_up(&self, a: &Attempt, s: &State) {
         stage::drop_tags(&*self.docker, &a.staged);
         if let Ok(to) = Release::parse(&a.to) {
@@ -704,6 +709,9 @@ impl Updater {
                 p.reached.notify_one();
                 tokio::runtime::Handle::current().block_on(p.go.notified());
             }
+            if let Some(a) = s.attempt.as_ref() {
+                stage::drop_tags(&*me.docker, &a.staged);
+            }
             let Some(a) = attempt::end_applying(s, &id2, Ending::Failed(why.clone())) else { return Ok(false) };
             state::write(&me.layout, s)?;
             me.clean_up(&a, s);
@@ -942,6 +950,9 @@ impl Updater {
                 repair(why)
             };
             eprintln!("update: attempt {id}: giving up on the apply unit: {how:?}");
+            if let Some(a) = s.attempt.as_ref() {
+                stage::drop_tags(&*me.docker, &a.staged);
+            }
             let Some(ended) = attempt::end_applying(s, &id, how) else { return Ok(()) };
             state::write(&me.layout, s)?;
             me.clean_up(&ended, s);
@@ -985,12 +996,15 @@ impl Updater {
                     return Ok(false);
                 }
             }
+            let staged = s.attempt.as_ref().filter(|a| a.id == id).map(|a| a.staged.clone());
             let ended = match &how {
                 End::Fail(why) => attempt::fail(s, &id, why),
                 End::Manual(why) => attempt::manual(s, &id, why),
                 End::Abandon | End::AutoOff => attempt::abandon(s, &id),
             };
             let Some(a) = ended else { return Ok(false) };
+            // Before the write: a crash after it leaves no tag that nothing knows of.
+            stage::drop_tags(&*me.docker, &staged.unwrap_or_default());
             state::write(&me.layout, s)?;
             me.lift(&id);
             me.clean_up(&a, s);
