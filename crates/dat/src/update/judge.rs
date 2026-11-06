@@ -339,18 +339,22 @@ impl Judge {
             Ok(Some(Outcome::Started(a) | Outcome::Upgraded(a) | Outcome::Same(a))) => decide::updating(&a, up.waiting_for()),
             // Skipped: state.lock is busy (an owner's `setup --local`, or a step being written), or the action is slow.
             Ok(None) => reply,
-            Ok(Some(_)) => self.refused(&to, "the update request changed nothing", &up),
-            Err(why) => self.refused(&to, &why, &up),
+            Ok(Some(_)) => self.refused(&to, "the update request changed nothing", up.settings().auto, up.waiting_for()),
+            Err(why) => self.refused(&to, &why, up.settings().auto, up.waiting_for()),
         }
     }
 
     /// Decision 10: `begin` refused the action under the lock (a race with the owner or another hello): `updating`
-    /// for the attempt now open, `manual_update` for a release left to its owner (a manual mark, or a return whose
+    /// for the attempt now open, `auto_update_off` when `update.auto` is off now, `manual_update` for a release left to its owner (a manual mark, or a return whose
     /// release.json forbids it), else `update_failed` with the refusal.
-    fn refused(&self, to: &str, why: &str, up: &Updater) -> Reply {
+    fn refused(&self, to: &str, why: &str, auto: bool, waiting_for: Option<u64>) -> Reply {
         let s = state::read(&self.layout).ok();
         if let Some(a) = s.as_ref().and_then(|s| s.attempt.as_ref()) {
-            return decide::updating(a, up.waiting_for());
+            return decide::updating(a, waiting_for);
+        }
+        // `update.auto` turned off since the snapshot: what the next hello will be told.
+        if !auto {
+            return Reply::Refuse { kind: "auto_update_off".into(), detail: format!("the update to {to} was refused: {why}"), extra: Map::new() };
         }
         let mut extra = Map::new();
         extra.insert("version".into(), to.into());
@@ -410,5 +414,16 @@ mod tests {
         docker.put("dat/box", "retagged");
         assert!(j.live(&box_, &epoch(Some(Step::Building))).unwrap().is_empty(), "same step: cached");
         assert_eq!(j.live(&box_, &epoch(Some(Step::Draining))).unwrap(), box_, "another step: read again");
+    }
+
+    #[test]
+    fn a_refusal_names_auto_off_when_auto_is_off() {
+        let (_d, _docker, j) = judge();
+        let r = j.refused("0.3.0", "automatic updates are off", false, None);
+        let Reply::Refuse { kind, .. } = &r else { panic!("{r:?}") };
+        assert_eq!(kind, "auto_update_off", "{r:?}");
+        let r = j.refused("0.3.0", "the build broke", true, None);
+        let Reply::Refuse { kind, extra, .. } = &r else { panic!("{r:?}") };
+        assert_eq!((kind.as_str(), extra["version"].as_str()), ("update_failed", Some("0.3.0")), "{r:?}");
     }
 }
