@@ -262,5 +262,5 @@ aym:
     # Not --frozen-lockfile, so a bumped dependency (e.g. @r2b2/ui) updates yarn.lock.
     setup_host: cd frontend_v2 && GITLAB_NPM_TOKEN="${GITLAB_TOKEN:-$GITLAB_NPM_TOKEN}" yarn install --ignore-scripts --non-interactive --no-progress
     # .npmrc references GITLAB_NPM_TOKEN; yarn refuses to start without it, gates need no registry.
-    lint: cd frontend_v2 && GITLAB_NPM_TOKEN=unused yarn -s lint
+    lint: cd frontend_v2 && GITLAB_NPM_TOKEN=unused yarn -s lint --quiet  # errors only: 1000+ warnings would push the error out of the gate output
     typecheck: cd frontend_v2 && GITLAB_NPM_TOKEN=unused yarn -s ts-check
