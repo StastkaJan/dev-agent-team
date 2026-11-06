@@ -25,7 +25,7 @@ pub const MAX_UNSENT_DAYS: usize = 32;
 pub const MAX_DAY_TOTAL: usize = 2 * MAX_DAY_COUNTERS;
 /// Acknowledged days kept so a clock stepping back into one continues its cumulative counters
 /// (the service keeps the maximum per key: starting again from 0 would hide the new bytes).
-/// In memory only: a restart while the clock is back starts such a day from 0.
+/// Kept in `admission.json` too.
 const MAX_ACKED_DAYS: usize = 2;
 
 /// (token id, room prefix) → [bytes_in, bytes_out, splices]; ordered, so batches are stable.
@@ -152,6 +152,27 @@ impl Days {
 }
 
 impl Usage {
+    /// For admission.json: the acknowledged days' counters (`MAX_ACKED_DAYS` at most).
+    pub fn acked_state(&self) -> Vec<UsageReport> {
+        let d = self.lock();
+        d.acked
+            .iter()
+            .map(|(day, c)| report(&d.relay_id, day, c))
+            .collect()
+    }
+
+    /// Back from admission.json (after `restore`): the latest `MAX_ACKED_DAYS` of this relay
+    /// id. Their counters are baselines the service already holds, kept whatever their size.
+    pub fn restore_acked(&self, acked: Vec<UsageReport>) {
+        let mut d = self.lock();
+        let id = d.relay_id.clone();
+        d.acked.clear();
+        for r in acked.into_iter().filter(|r| r.relay_id == id) {
+            d.acknowledged(&r);
+        }
+        d.rev += 1;
+    }
+
     pub fn new(relay_id: String) -> Usage {
         Usage(Arc::new(Mutex::new(Days {
             relay_id,

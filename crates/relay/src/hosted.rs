@@ -101,6 +101,10 @@ pub struct StateFile {
     /// Finished days the service hasn't stored all of yet.
     #[serde(default)]
     pub unsent: Vec<UsageReport>,
+    /// The latest days the service stored in full: a clock stepping back into one continues
+    /// its counters from these (never below what the service holds).
+    #[serde(default)]
+    pub acked: Vec<UsageReport>,
 }
 
 impl fmt::Debug for StateFile {
@@ -114,6 +118,7 @@ impl fmt::Debug for StateFile {
                 &self.usage.as_ref().map(|u| (&u.day, u.counters.len())),
             )
             .field("unsent", &self.unsent.len())
+            .field("acked", &self.acked.len())
             .finish()
     }
 }
@@ -165,8 +170,12 @@ fn load_state_max(tokens: &Tokens, path: &Path, max: u64) -> Result<()> {
         }
     };
     // The day's counters and the unsent days go on under the saved relay id (decision 12).
-    if !f.relay_id.is_empty() && !tokens.restore_usage(&f.relay_id, f.usage, f.unsent) {
-        eprintln!("admission: the saved relay id is malformed; using a new one, without its usage");
+    if !f.relay_id.is_empty() {
+        if tokens.restore_usage(&f.relay_id, f.usage, f.unsent) {
+            tokens.usage().restore_acked(f.acked);
+        } else {
+            eprintln!("admission: the saved relay id is malformed; using a new one, without its usage");
+        }
     }
     // A future fetch time is installed as it is: `admit` counts it as no fetch (decision 2).
     if let (Some(s), Some(at)) = (f.snapshot, f.fetched_at) {
@@ -191,12 +200,14 @@ pub fn save_state(tokens: &Tokens, path: &Path) -> Result<()> {
         .map_or((None, None), |(s, at)| (Some(s), Some(at)));
     // Every save carries the usage too, whichever loop saves.
     let (relay_id, usage, unsent) = tokens.usage().to_state();
+    let acked = tokens.usage().acked_state();
     let f = StateFile {
         relay_id,
         fetched_at,
         snapshot,
         usage,
         unsent,
+        acked,
     };
     let body = serde_json::to_vec(&f)?;
     let dir = match path.parent() {

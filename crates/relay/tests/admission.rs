@@ -827,6 +827,31 @@ fn a_saved_state_over_the_usage_caps_is_not_restored_as_is() {
 }
 
 #[test]
+fn after_a_restart_a_clock_back_in_an_acknowledged_day_continues_its_counters() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("admission.json");
+    let clock = TestClock::new(T0);
+    let t = tokens(&clock);
+    let (d1, d2) = (
+        dat_org::day::utc_day(T0 - 86_400),
+        dat_org::day::utc_day(T0),
+    );
+    t.usage().add(&d1, "t1", "AAAAAA", 100, 0, 1);
+    t.usage().add(&d2, "t1", "AAAAAA", 1, 0, 0);
+    let stored = t.usage().to_post(&d2).pop().unwrap();
+    assert_eq!(stored.day, d1);
+    t.usage().sent(&stored);
+    dat_relay::hosted::save_state(&t, &p).unwrap();
+    let t2 = tokens(&clock);
+    dat_relay::hosted::load_state(&t2, &p).unwrap();
+    assert_eq!(t2.usage().to_post(&d2).len(), 1, "D1 stays acknowledged");
+    // The clock steps back into D1: 100 stored, then 10 more.
+    t2.usage().add(&d1, "t1", "AAAAAA", 10, 0, 0);
+    let r = t2.usage().reports(&d1).pop().unwrap();
+    assert_eq!((r.day.as_str(), r.counters[0].bytes_in), (d1.as_str(), 110));
+}
+
+#[test]
 fn a_saved_state_keeps_the_usage_counters() {
     // Any save (after a fetch too) keeps the day's counters and the unsent days (Task 2 carry-over).
     let d = tempfile::tempdir().unwrap();
@@ -1037,6 +1062,7 @@ fn a_persisted_snapshot_with_a_zero_quota_is_filtered_on_load() {
         snapshot: Some(snap(vec![entry(1, "o1", None), bad])),
         usage: None,
         unsent: vec![],
+        acked: vec![],
     };
     write_state(&p, &f);
     let t = tokens(&clock);
@@ -1061,6 +1087,7 @@ fn a_persisted_future_fetch_time_does_not_extend_the_window() {
                 snapshot: Some(snap(vec![entry(1, "o1", None)])),
                 usage: None,
                 unsent: vec![],
+                acked: vec![],
             },
         );
         let t = tokens(&clock);
