@@ -117,6 +117,9 @@ pub struct Running {
     /// Local errors the driver backed off from.
     #[cfg(test)]
     errors: AtomicU32,
+    /// `abandon_if`'s state write fails.
+    #[cfg(test)]
+    pub(crate) fail_ending_write: AtomicBool,
 }
 
 impl Running {
@@ -1106,10 +1109,11 @@ impl Updater {
         Ok(true)
     }
 
-    /// R2d's hello with `update.auto` off (spec §9.4): ends controller attempt `id` as `End::AutoOff` does, but only
-    /// when, under state.lock (`try_lock`: a busy lock leaves it to the engine's next step), it is still that attempt,
-    /// a controller's, at a step this build may change (not applying/rolling_back/unknown), auto is still off and
-    /// `still` (the laptop is still a controller) holds. It never starts or supersedes anything. `true`: it ended.
+    /// R2d's hello with `update.auto` off (spec §9.4): ends controller attempt `id` without a mark, but only when,
+    /// under state.lock (`try_lock`: a busy lock leaves it to the engine's next step), it is still that attempt, a
+    /// controller's, at a step this build may change (not applying/rolling_back/unknown), `still` (the laptop is still
+    /// a controller) holds and auto, read last, is still off. The ending is written before its driver is stopped:
+    /// declined or failed, the attempt stays open and driven. It never starts or supersedes anything. `true`: it ended.
     pub async fn abandon_if(self: &Arc<Self>, id: &str, still: impl Fn() -> bool + Send + 'static) -> bool {
         let (me, id) = (self.clone(), id.to_string());
         let ended = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
@@ -1117,11 +1121,23 @@ impl Updater {
             let mut s = state::read(&me.layout)?;
             let mine = s.attempt.as_ref().is_some_and(|a| a.id == id && a.by == By::Controller
                 && matches!(a.step, Step::Fetching | Step::Building | Step::Draining));
-            if !mine || me.settings().auto || !still() {
+            if !mine || !still() || me.settings().auto {
                 return Ok(false);
             }
+            let staged = s.attempt.as_ref().map(|a| a.staged.clone()).unwrap_or_default();
+            let Some(a) = attempt::abandon(&mut s, &id) else { return Ok(false) };
+            // Before the write, as every ending (a crash after it leaves no tag that nothing knows of); a build that
+            // finds its staging tag gone builds it again.
+            stage::drop_tags(&*me.docker, &staged);
+            #[cfg(test)]
+            if me.running.fail_ending_write.load(Ordering::SeqCst) {
+                anyhow::bail!("the ending's write failed (test)");
+            }
+            state::write(&me.layout, &s)?;
             me.stop_driver(&id);
-            me.end_locked(&mut s, &id, &End::AutoOff)
+            me.clean_up(&a, &s);
+            eprintln!("update: attempt {id} to {} ended: {:?}", a.to, End::AutoOff);
+            Ok(true)
         })
         .await;
         match ended {
@@ -2884,5 +2900,55 @@ mod tests {
         assert!(fx.up.running.drain.lock().unwrap().as_ref().is_some_and(|d| d.id == "999-00000010"));
         let mut c = fx.client().await;
         assert!(try_start(&mut c, "n1").await.contains("updating: 0.2.0"));
+    }
+
+    /// A controller attempt to 0.2.0 whose tarball trickles in: its driver is active, fetching, when this returns.
+    async fn driven_fetch(fx: &Fx) -> Attempt {
+        let tgz = publish_release(&fx.fetch, SRC, &fx.key, "0.2.0", POLICY);
+        fx.fetch.trickle(&fx.tarball_url("0.2.0"), tgz, Duration::from_millis(40));
+        let a = fx.start(req("0.2.0", By::Controller)).await;
+        fx.until_asked(&fx.tarball_url("0.2.0")).await;
+        a
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_abandon_declined_by_auto_turned_on_leaves_the_attempt_driven() {
+        let fx = fixture();
+        let a = driven_fetch(&fx).await;
+        profile(&fx.root, "  auto: false\n");
+        // The owner turns automatic updates back on while the hello's abandon makes its checks.
+        let root = fx.root.clone();
+        let still = move || {
+            profile(&root, "  auto: true\n");
+            true
+        };
+        assert!(!fx.up.abandon_if(&a.id, still).await, "declined");
+        let got = fx.until_step(Step::Draining).await;
+        assert_eq!(got.id, a.id, "the same attempt, still driven");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_abandon_whose_write_fails_leaves_the_attempt_driven() {
+        let fx = fixture();
+        let a = driven_fetch(&fx).await;
+        profile(&fx.root, "  auto: false\n");
+        fx.up.running.fail_ending_write.store(true, Ordering::SeqCst);
+        assert!(!fx.up.abandon_if(&a.id, || true).await, "the ending wasn't written");
+        fx.up.running.fail_ending_write.store(false, Ordering::SeqCst);
+        profile(&fx.root, "  auto: true\n");
+        assert_eq!(fx.state().attempt.map(|o| o.id), Some(a.id.clone()), "still open");
+        let got = fx.until_step(Step::Draining).await;
+        assert_eq!(got.id, a.id, "the same attempt, still driven");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_abandon_with_auto_off_ends_the_driven_attempt() {
+        let fx = fixture();
+        let a = driven_fetch(&fx).await;
+        profile(&fx.root, "  auto: false\n");
+        assert!(fx.up.abandon_if(&a.id, || true).await);
+        let s = fx.state();
+        assert!(s.attempt.is_none() && s.failed.is_empty() && s.manual.is_empty(), "{s:?}");
+        assert!(!fx.layout.partial(&v("0.2.0"), &a.id).exists());
     }
 }
