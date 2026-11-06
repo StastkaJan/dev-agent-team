@@ -197,6 +197,15 @@ pub struct TokenInfo {
     pub revoked_at: Option<i64>,
 }
 
+/// `GET /v1/tokens/{id}`: the token, and how many live admin tokens of the org a compromised revoke of it
+/// leaves (0: the org is left with no admin).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TokenDetail {
+    #[serde(flatten)]
+    pub token: TokenInfo,
+    pub admins_left: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TokenList {
     pub tokens: Vec<TokenInfo>,

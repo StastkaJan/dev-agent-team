@@ -308,9 +308,9 @@ pub async fn token_revoke(
     if compromised {
         let me = client.whoami().await.map_err(relogin)?;
         if me.scopes.contains(&Scope::Admin) {
-            // The target, its handle's live tokens and the live admins: never the whole inventory, which
-            // can outgrow the 1 MiB answer cap.
-            let target = match client.token(id).await {
+            // The target with a count of the admins left, and its handle's live tokens: never a list
+            // that can outgrow the 1 MiB answer cap (a stolen admin token can mint thousands of admins).
+            let detail = match client.token(id).await {
                 Ok(t) => t,
                 Err(e) if e.downcast_ref::<OrgError>().is_some_and(|o| o.status == 404) => {
                     // The id isn't echoed: a token pasted in its place must not come back.
@@ -318,22 +318,17 @@ pub async fn token_revoke(
                 }
                 Err(e) => return Err(relogin(e)),
             };
+            let target = detail.token;
             let goes: Vec<TokenInfo> = match target.kind {
                 Kind::Member => {
-                    let live = client.list_where(Some(&target.handle), true, false).await.map_err(relogin)?.tokens;
+                    let live = client.list_where(Some(&target.handle), true).await.map_err(relogin)?.tokens;
                     let mut goes = vec![target.clone()];
                     goes.extend(live.into_iter().filter(|t| t.id != target.id));
                     goes
                 }
                 Kind::Machine => vec![target.clone()],
             };
-            let admins_left = client
-                .list_where(None, true, true)
-                .await
-                .map_err(relogin)?
-                .tokens
-                .iter()
-                .any(|t| !goes.iter().any(|g| g.id == t.id));
+            let admins_left = detail.admins_left > 0;
             let mut q = format!("revoke as compromised ({} token(s) of {}):\n", goes.len(), target.handle);
             for t in &goes {
                 q.push_str(&format!(
@@ -549,26 +544,32 @@ mod tests {
         assert!(out.contains("dat-org admin reset-admins"), "{out}");
     }
 
-    /// The incident command works at any inventory size: the preview reads the target, its handle's live
-    /// tokens and the live admins, never the whole list (which the client refuses past 1 MiB).
+    /// The incident command works at any inventory size, live admins included (a stolen admin token can
+    /// mint thousands): the preview reads the target with a count of the admins left, and its handle's
+    /// live tokens, never a list the client refuses past 1 MiB.
     #[tokio::test]
     async fn compromised_reaches_delete_past_a_1_mib_inventory() {
         let o = TestOrg::start().await;
         let admin = linked_as_admin(&o).await;
-        o.mint_many("filler", 6000);
+        o.mint_many("filler", 6000, true);
         let alice = o.mint_member("alice", false);
         let thief = login_with(&o, &alice).await;
         for _ in 0..3 {
             token_mint(thief.path(), Mint::SelfToken, None, None).await.unwrap();
         }
-        let e = format!("{:#}", OrgClient::from_root(admin.path()).unwrap().list().await.unwrap_err());
-        assert!(e.contains("over 1 MiB"), "the inventory is past the cap: {e}");
+        let client = OrgClient::from_root(admin.path()).unwrap();
+        let e = format!("{:#}", client.list().await.unwrap_err());
+        assert!(e.contains("over 1 MiB"), "the inventory, all live admins, is past the cap: {e}");
         let mut asked = String::new();
         let out = token_revoke(admin.path(), &alice.id, true, &mut |q| { asked = q.to_string(); true }).await.unwrap();
-        assert!(asked.contains("4 token(s) of alice") && !asked.contains("no admin token"), "{asked}");
+        assert!(asked.contains("4 token(s) of alice") && !asked.contains("no admin token"), "6001 admins stay: {asked}");
         assert!(out.starts_with("revoked ") && out.lines().next().unwrap().matches(", ").count() == 3, "{out}");
         let live = o.db.tx_now(|tx| dat_org::rules::live_tokens(tx, &o.org_id, "alice", o.clock.now())).unwrap();
         assert!(live.is_empty(), "every live successor is revoked: {live:?}");
+        // A machine target with --yes (no question) reaches DELETE too.
+        let desk = o.mint_machine("desk", None);
+        let out = token_revoke(admin.path(), &desk.id, true, &mut |_| true).await.unwrap();
+        assert!(out.starts_with(&format!("revoked {}", desk.id)), "{out}");
     }
 
     #[tokio::test]

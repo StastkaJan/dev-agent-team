@@ -176,8 +176,8 @@ impl OrgClient {
         self.call::<(), _>(Method::GET, self.endpoint(&["v1", "tokens"])?, None).await
     }
 
-    /// `GET /v1/tokens` narrowed: one handle's (`handle`), live only (`live`), admin tokens only (`admin`).
-    pub async fn list_where(&self, handle: Option<&str>, live: bool, admin: bool) -> Result<TokenList> {
+    /// `GET /v1/tokens` narrowed: one handle's (`handle`), live only (`live`).
+    pub async fn list_where(&self, handle: Option<&str>, live: bool) -> Result<TokenList> {
         let mut u = self.endpoint(&["v1", "tokens"])?;
         {
             let mut q = u.query_pairs_mut();
@@ -187,15 +187,12 @@ impl OrgClient {
             if live {
                 q.append_pair("live", "true");
             }
-            if admin {
-                q.append_pair("admin", "true");
-            }
         }
         self.call::<(), _>(Method::GET, u, None).await
     }
 
-    /// `GET /v1/tokens/{id}` (admin).
-    pub async fn token(&self, id: &str) -> Result<TokenInfo> {
+    /// `GET /v1/tokens/{id}` (admin), with the live admin tokens a compromised revoke of it leaves.
+    pub async fn token(&self, id: &str) -> Result<TokenDetail> {
         self.call::<(), _>(Method::GET, self.endpoint(&["v1", "tokens", id])?, None).await
     }
 

@@ -132,8 +132,9 @@ impl TestOrg {
         })
     }
 
-    /// `n` member handles `<prefix>-<i>`, one token each, in one transaction: an inventory too big to list.
-    pub fn mint_many(&self, prefix: &str, n: usize) {
+    /// `n` member handles `<prefix>-<i>`, one token each (admins when `admin`), in one transaction: an
+    /// inventory too big to list.
+    pub fn mint_many(&self, prefix: &str, n: usize, admin: bool) {
         let by = self.admin_caller();
         let now = self.clock.now();
         self.db
@@ -142,7 +143,7 @@ impl TestOrg {
                     let req = MintRequest {
                         handle: format!("{prefix}-{i}"),
                         kind: Kind::Member,
-                        admin: false,
+                        admin,
                         expires_at: None,
                     };
                     rules::mint(tx, &by, &req, now)?;

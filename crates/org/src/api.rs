@@ -299,8 +299,8 @@ async fn token(
     State(s): State<AppState>,
     b: Bearer,
     id: Result<Path<String>, PathRejection>,
-) -> Result<Json<wire::TokenInfo>, Fail> {
-    s.act(b, move |tx, by, _| rules::token(tx, by, &path(id)?))
+) -> Result<Json<wire::TokenDetail>, Fail> {
+    s.act(b, move |tx, by, now| rules::token(tx, by, &path(id)?, now))
         .await
         .map(Json)
 }

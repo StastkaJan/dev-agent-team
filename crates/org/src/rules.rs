@@ -569,15 +569,13 @@ pub fn recover(
 }
 
 /// `GET /v1/tokens`'s query: `?handle=<h>` one handle's tokens, `?live=true` without revoked and expired
-/// ones, `?admin=true` only member tokens with the admin scope. A compromised revoke's preview reads
-/// `?handle=<h>&live=true` and `?live=true&admin=true`, never the whole inventory.
+/// ones. A compromised revoke's preview reads `?handle=<h>&live=true` (at most `LIVE_PER_HANDLE` rows for
+/// a member handle), never the whole inventory.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct ListFilter {
     pub handle: Option<String>,
     #[serde(default)]
     pub live: bool,
-    #[serde(default)]
-    pub admin: bool,
 }
 
 /// GET /v1/tokens: admin all of the org, member its own handle's, machine 403; narrowed by `f`.
@@ -602,37 +600,59 @@ pub fn list(
     };
     let mut st = tx.prepare(&format!(
         "SELECT {TOKEN_COLUMNS} FROM tokens WHERE org = :org AND (:handle IS NULL OR handle = :handle)
-         AND (:live = 0 OR ({LIVE})) AND (:admin = 0 OR kind = 'member')
+         AND (:live = 0 OR ({LIVE}))
          ORDER BY created_at, rowid"
     ))?;
-    let tokens: Vec<wire::TokenInfo> = st
+    let tokens = st
         .query_map(
-            named_params! {":org": by.org, ":handle": handle, ":live": f.live, ":now": now, ":admin": f.admin},
+            named_params! {":org": by.org, ":handle": handle, ":live": f.live, ":now": now},
             token_info,
         )?
         .collect::<rusqlite::Result<_>>()?;
-    let tokens = tokens
-        .into_iter()
-        .filter(|t| !f.admin || t.scopes.contains(&Scope::Admin))
-        .collect();
     Ok(wire::TokenList { tokens })
 }
 
-/// GET /v1/tokens/{id} (admin): one token of the org; another org's id is 404 (no probing).
-pub fn token(tx: &Transaction, by: &Caller, id: &str) -> Result<wire::TokenInfo, Refusal> {
+/// GET /v1/tokens/{id} (admin): one token of the org, with how many live admin tokens a compromised
+/// revoke of it leaves (a count: the org's admins can be too many to list). Another org's id is 404 (no
+/// probing).
+pub fn token(
+    tx: &Transaction,
+    by: &Caller,
+    id: &str,
+    now: i64,
+) -> Result<wire::TokenDetail, Refusal> {
     if !by.is_admin() {
         return Err(Refusal::forbidden(
             "reading a token by id takes an admin token",
         ));
     }
-    tx.query_row(
-        &format!("SELECT {TOKEN_COLUMNS} FROM tokens WHERE id = ?1 AND org = ?2"),
-        params![id, by.org],
-        token_info,
-    )
-    .optional()?
-    // The id isn't echoed: a token pasted in its place must not come back.
-    .ok_or_else(|| Refusal::not_found("no such token in this org"))
+    let token = tx
+        .query_row(
+            &format!("SELECT {TOKEN_COLUMNS} FROM tokens WHERE id = ?1 AND org = ?2"),
+            params![id, by.org],
+            token_info,
+        )
+        .optional()?
+        // The id isn't echoed: a token pasted in its place must not come back.
+        .ok_or_else(|| Refusal::not_found("no such token in this org"))?;
+    // A compromised revoke takes every live token of a member's handle, a machine token alone (never an
+    // admin).
+    let gone = (token.kind == Kind::Member).then_some(token.handle.as_str());
+    let mut st = tx.prepare(&format!(
+        "SELECT id, handle, scopes FROM tokens WHERE org = :org AND kind = 'member' AND {LIVE}"
+    ))?;
+    let mut rows = st.query(named_params! {":org": by.org, ":now": now})?;
+    let mut admins_left = 0u64;
+    while let Some(r) = rows.next()? {
+        let (tid, handle, scopes): (String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+        if tid != token.id
+            && gone != Some(handle.as_str())
+            && scopes_of(&scopes)?.contains(&Scope::Admin)
+        {
+            admins_left += 1;
+        }
+    }
+    Ok(wire::TokenDetail { token, admins_left })
 }
 
 /// `<org>` is replaced by the org **id** (decision 25).
@@ -1048,7 +1068,7 @@ mod tests {
     /// A compromised revoke's preview reads one handle's live tokens and the live admins, never the whole
     /// inventory (which a stolen token, or years of rotation, can grow past the client's 1 MiB cap).
     #[test]
-    fn the_list_narrows_to_a_handle_live_tokens_and_admins() {
+    fn the_list_narrows_to_a_handles_live_tokens() {
         let (db, _, admin, _) = fixture();
         let alice = caller_of(&db, &mint_member(&db, &admin, "alice", false));
         let old = db
@@ -1068,7 +1088,6 @@ mod tests {
                 )
             })
             .unwrap();
-        mint_member(&db, &admin, "bob", true);
         let ids = |by: &Caller, f: ListFilter, now: i64| -> Result<Vec<String>, Refusal> {
             Ok(db
                 .tx_now(|tx| list(tx, by, &f, now))?
@@ -1080,7 +1099,6 @@ mod tests {
         let handle = |h: &str, live: bool| ListFilter {
             handle: Some(h.into()),
             live,
-            admin: false,
         };
         assert_eq!(ids(&admin, handle("alice", false), T0).unwrap().len(), 3);
         assert_eq!(
@@ -1092,17 +1110,6 @@ mod tests {
             std::slice::from_ref(&alice.token_id),
             "expired is not live"
         );
-        let admins = ids(
-            &admin,
-            ListFilter {
-                handle: None,
-                live: true,
-                admin: true,
-            },
-            T0,
-        )
-        .unwrap();
-        assert_eq!(admins.len(), 2, "admin and bob: {admins:?}");
         assert_eq!(
             ids(&alice, handle("alice", true), T0).unwrap().len(),
             2,
@@ -1118,22 +1125,69 @@ mod tests {
     fn an_admin_reads_one_token_by_id() {
         let (db, _, admin, _) = fixture();
         let alice = mint_member(&db, &admin, "alice", false);
-        let t = db.tx_now(|tx| token(tx, &admin, &alice.id)).unwrap();
+        let t = db.tx_now(|tx| token(tx, &admin, &alice.id, T0)).unwrap();
         assert_eq!(
-            (t.id.as_str(), t.handle.as_str()),
-            (alice.id.as_str(), "alice")
+            (t.token.id.as_str(), t.token.handle.as_str(), t.admins_left),
+            (alice.id.as_str(), "alice", 1)
         );
         assert_eq!(
-            db.tx_now(|tx| token(tx, &admin, "tzzzzzzzzzzzz"))
+            db.tx_now(|tx| token(tx, &admin, "tzzzzzzzzzzzz", T0))
                 .unwrap_err()
                 .status,
             404
         );
         let a = caller_of(&db, &alice);
         assert_eq!(
-            db.tx_now(|tx| token(tx, &a, &alice.id)).unwrap_err().status,
+            db.tx_now(|tx| token(tx, &a, &alice.id, T0))
+                .unwrap_err()
+                .status,
             403
         );
+    }
+
+    /// The admins a compromised revoke leaves: every live token of the target's member handle goes; a
+    /// machine target leaves them all; revoked and expired admin tokens never count.
+    #[test]
+    fn the_token_lookup_counts_the_admins_a_compromised_revoke_leaves() {
+        let (db, _, admin, _) = fixture();
+        let second = db
+            .tx_now(|tx| mint_self(tx, &admin, &SelfRequest::default(), T0))
+            .unwrap();
+        let left = |id: &str, now: i64| {
+            db.tx_now(|tx| token(tx, &admin, id, now))
+                .unwrap()
+                .admins_left
+        };
+        assert_eq!(left(&second.id, T0), 0, "the only admin handle goes whole");
+        let bob = mint_member(&db, &admin, "bob", true);
+        let carol = db
+            .tx_now(|tx| {
+                mint(
+                    tx,
+                    &admin,
+                    &MintRequest {
+                        admin: true,
+                        expires_at: Some(T0 + 10),
+                        ..req("carol", Kind::Member)
+                    },
+                    T0,
+                )
+            })
+            .unwrap();
+        assert_eq!(left(&second.id, T0), 2, "bob and carol");
+        assert_eq!(left(&second.id, T0 + 10), 1, "carol expired");
+        db.tx_now(|tx| revoke(tx, &admin, &bob.id, false, T0))
+            .unwrap();
+        assert_eq!(left(&second.id, T0), 1);
+        let desk = db
+            .tx_now(|tx| mint(tx, &admin, &req("machine-desk", Kind::Machine), T0))
+            .unwrap();
+        assert_eq!(
+            left(&desk.id, T0),
+            3,
+            "a machine target leaves both admin tokens and carol"
+        );
+        assert_eq!(left(&carol.id, T0), 2);
     }
 
     /// A stolen member token can't mint successors without limit.
