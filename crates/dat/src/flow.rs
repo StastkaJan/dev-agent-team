@@ -2399,7 +2399,9 @@ impl App {
                         // Behaviour changes: new tests must fail first (only meaningful
                         // when the suite was green before).
                         let refactor = chunk["refactor"] == true;
-                        let ok = if refactor { passes } else { !(ctx.baseline_ok == Some(true) && passes) };
+                        // No test gate (repo without `commands.test`): nothing can run red, so the
+                        // reviewers judge the tests alone.
+                        let ok = run.is_none() || if refactor { passes } else { !(ctx.baseline_ok == Some(true) && passes) };
                         if ok {
                             break;
                         }
