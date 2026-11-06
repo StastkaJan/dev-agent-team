@@ -58,6 +58,7 @@ use tokio_tungstenite::WebSocketStream;
 mod admission;
 pub mod hosted;
 mod quota;
+pub mod usage;
 pub use admission::{parse_rooms, Admission, AllowList, Pass, Refused, Tokens};
 pub use dat_org::clock::{system_clock, Clock};
 pub use hosted::{run_tokens, TokensConfig};
@@ -1168,7 +1169,15 @@ async fn phone(state: Arc<State>, ws: Ws, room: String, guard: IpGuard, ip: IpAd
             log(&room, "spliced");
             let stop = state.dropped(&room, pass);
             let shared = &slot.0;
-            let charge = Charge::new(shared.bucket.clone(), daily, shared.capped.clone());
+            // Hosted: the pair counts to its owner token's usage, one splice now (decision 11).
+            let usage = match (&state.limits.admission, pass) {
+                (Admission::Tokens(t), Some(p)) => Some(t.usage_key(p, &room)),
+                _ => None,
+            };
+            if let Some(u) = &usage {
+                u.add(0, 0, 1);
+            }
+            let charge = Charge::new(shared.bucket.clone(), daily, usage, shared.capped.clone());
             let how = splice(ws, host.ws, state.limits.idle, early, stop, &charge).await;
             drop(guard);
             let to_owner = charge.to_owner.load(Ordering::Relaxed);

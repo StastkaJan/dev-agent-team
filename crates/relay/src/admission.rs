@@ -3,10 +3,11 @@
 //!
 //! A token never reaches this module's state: only its SHA-256 (the snapshot carries hashes,
 //! and a bearer is hashed before it is looked up), and nothing here logs a hash or a token.
+use crate::usage::{room_prefix, Usage, UsageKey};
 use crate::{valid_id, CLOSE_ADMISSION, CLOSE_TOKEN};
 use anyhow::Result;
 use dat_org::clock::Clock;
-use dat_org::wire::{AdmissionToken, RelayQuotas, Snapshot};
+use dat_org::wire::{AdmissionToken, RelayQuotas, Snapshot, UsageReport};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex, RwLock};
@@ -148,8 +149,11 @@ struct Inner {
     gen: watch::Sender<u64>,
     /// The clock at the previous `sweep`.
     swept: Mutex<i64>,
-    /// This relay's id for usage reports (decision 12): random until `load_state` restores one.
-    relay_id: Mutex<String>,
+    /// This relay's usage counters and its id in usage reports (decisions 11-13); the id is
+    /// random until `load_state` restores one.
+    usage: Usage,
+    /// The entries the last install dropped (token id, field): each is logged once per change.
+    dropped: Mutex<HashSet<(String, &'static str)>>,
     /// Held while `admission.json` is written (decision 12).
     save: Mutex<()>,
 }
@@ -216,7 +220,8 @@ impl Tokens {
             snap: RwLock::new(Loaded::default()),
             gen: watch::channel(0).0,
             swept: Mutex::new(now),
-            relay_id: Mutex::new(new_relay_id()),
+            usage: Usage::new(new_relay_id()),
+            dropped: Mutex::new(HashSet::new()),
             save: Mutex::new(()),
         }))
     }
@@ -230,18 +235,23 @@ impl Tokens {
     }
 
     /// A good snapshot fetched at `fetched_at` (unix s); wakes every owner socket to re-check
-    /// its token. Entries whose quotas have a zero field are dropped and logged (decision 20);
-    /// returns how many were dropped. Both the fetch and `load_state` install through here.
+    /// its token. Entries whose quotas have a zero field are dropped (decision 20), each logged
+    /// when the previous install didn't drop it too (decision 15); returns how many were
+    /// dropped. Both the fetch and `load_state` install through here.
     pub fn install(&self, mut snapshot: Snapshot, fetched_at: i64) -> usize {
         let before = snapshot.tokens.len();
+        let mut now_dropped = HashSet::new();
         snapshot.tokens.retain(|t| match zero_quota(&t.quotas) {
             Some(field) => {
-                eprintln!("admission: dropped token {}: quota {field} is 0", t.id);
+                now_dropped.insert((t.id.clone(), field));
                 false
             }
             None => true,
         });
         let dropped = before - snapshot.tokens.len();
+        for line in self.newly_dropped(now_dropped) {
+            eprintln!("{line}");
+        }
         let by_hash = snapshot
             .tokens
             .iter()
@@ -254,6 +264,19 @@ impl Tokens {
         };
         self.wake();
         dropped
+    }
+
+    /// The log lines for this install's dropped entries: those the previous install didn't
+    /// drop (with the same field), sorted.
+    fn newly_dropped(&self, now: HashSet<(String, &'static str)>) -> Vec<String> {
+        let mut last = self.0.dropped.lock().unwrap_or_else(|e| e.into_inner());
+        let mut lines: Vec<String> = now
+            .difference(&last)
+            .map(|(id, field)| format!("admission: dropped token {id}: quota {field} is 0"))
+            .collect();
+        lines.sort();
+        *last = now;
+        lines
     }
 
     /// The installed snapshot and its fetch time (persisting, Task 2).
@@ -346,19 +369,37 @@ impl Tokens {
 
     /// This relay's id in usage reports and `admission.json`.
     pub fn relay_id(&self) -> String {
-        self.0
-            .relay_id
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.0.usage.relay_id()
     }
 
-    /// Restores a persisted id; anything but 16 bytes of base64url is ignored (false).
-    pub(crate) fn restore_relay_id(&self, id: &str) -> bool {
+    /// This relay's usage counters.
+    pub fn usage(&self) -> Usage {
+        self.0.usage.clone()
+    }
+
+    /// What a pair of `room`, owned with `pass`, counts its bytes and splices to.
+    pub(crate) fn usage_key(&self, pass: &Pass, room: &str) -> UsageKey {
+        UsageKey {
+            usage: self.usage(),
+            clock: self.0.clock.clone(),
+            token_id: pass.id.clone(),
+            room_prefix: room_prefix(room),
+        }
+    }
+
+    /// Restores a persisted id with its counters (today's and the unsent days). Anything but
+    /// 16 bytes of base64url is ignored (false), and so are the counters with it: posted under
+    /// a new id they would be counted twice.
+    pub(crate) fn restore_usage(
+        &self,
+        id: &str,
+        today: Option<UsageReport>,
+        unsent: Vec<UsageReport>,
+    ) -> bool {
         if !valid_id(id) {
             return false;
         }
-        *self.0.relay_id.lock().unwrap_or_else(|e| e.into_inner()) = id.to_string();
+        self.0.usage.restore(id.to_string(), today, unsent);
         true
     }
 
@@ -509,10 +550,39 @@ mod tests {
         let b = Tokens::new(TestClock::new(T0).clock());
         assert!(valid_id(&a.relay_id()) && a.relay_id() != b.relay_id());
         let before = a.relay_id();
-        assert!(!a.restore_relay_id("short"));
+        assert!(!a.restore_usage("short", None, vec![]));
         assert_eq!(a.relay_id(), before);
-        assert!(a.restore_relay_id(&b.relay_id()));
+        assert!(a.restore_usage(&b.relay_id(), None, vec![]));
         assert_eq!(a.relay_id(), b.relay_id());
+    }
+
+    #[test]
+    fn a_dropped_entry_is_logged_once_per_change() {
+        let t = Tokens::new(TestClock::new(T0).clock());
+        let set = |v: &[(&str, &'static str)]| {
+            v.iter()
+                .map(|(id, f)| (id.to_string(), *f))
+                .collect::<HashSet<_>>()
+        };
+        let line = |id: &str, f: &str| format!("admission: dropped token {id}: quota {f} is 0");
+        assert_eq!(
+            t.newly_dropped(set(&[("a", "room_rate")])),
+            vec![line("a", "room_rate")]
+        );
+        assert!(
+            t.newly_dropped(set(&[("a", "room_rate")])).is_empty(),
+            "same as before"
+        );
+        assert_eq!(
+            t.newly_dropped(set(&[("a", "room_burst"), ("b", "room_rate")])),
+            vec![line("a", "room_burst"), line("b", "room_rate")]
+        );
+        assert!(t.newly_dropped(set(&[])).is_empty());
+        assert_eq!(
+            t.newly_dropped(set(&[("a", "room_burst")])),
+            vec![line("a", "room_burst")],
+            "dropped again after a fix"
+        );
     }
 
     #[test]

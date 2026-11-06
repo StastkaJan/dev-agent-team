@@ -1,0 +1,339 @@
+//! Usage counters of the hosted relay (spec §7.4; plan decisions 11-13): per (token id, 6-char room
+//! prefix), cumulative for this relay and the UTC day, kept in `admission.json` and posted to the
+//! org service, which keeps the maximum it has seen per (relay_id, token_id, room_prefix, day).
+//! A day is dropped only once the service stored all of its final report.
+use dat_org::clock::Clock;
+use dat_org::wire::{UsageCounter, UsageReport};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::{Arc, Mutex};
+
+/// The service refuses a counter above 2^53 (exact in every JSON reader): one is never sent.
+const MAX_COUNTER: u64 = 1 << 53;
+
+/// (token id, room prefix) → [bytes_in, bytes_out, splices]; ordered, so batches are stable.
+type Counters = BTreeMap<(String, String), [u64; 3]>;
+
+/// What `Usage` guards.
+pub struct Days {
+    relay_id: String,
+    /// The current UTC day and its counters.
+    today: Option<(String, Counters)>,
+    /// Finished days, each its final report, until the service stored all of it.
+    unsent: Vec<UsageReport>,
+}
+
+/// This relay's usage counters. Cheap to clone; `Debug` prints counts only.
+#[derive(Clone)]
+pub struct Usage(Arc<Mutex<Days>>);
+
+impl fmt::Debug for Usage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let d = self.lock();
+        f.debug_struct("Usage")
+            .field("relay_id", &d.relay_id)
+            .field("today", &d.today.as_ref().map(|(day, c)| (day, c.len())))
+            .field("unsent", &d.unsent.len())
+            .finish()
+    }
+}
+
+fn report(relay_id: &str, day: &str, counters: &Counters) -> UsageReport {
+    UsageReport {
+        relay_id: relay_id.to_string(),
+        day: day.to_string(),
+        counters: counters
+            .iter()
+            .map(|((token_id, room_prefix), [i, o, s])| UsageCounter {
+                token_id: token_id.clone(),
+                room_prefix: room_prefix.clone(),
+                bytes_in: *i,
+                bytes_out: *o,
+                splices: *s,
+            })
+            .collect(),
+    }
+}
+
+/// A report's counters back into the map (a duplicated key keeps the larger values).
+fn counters_of(r: UsageReport) -> Counters {
+    let mut m = Counters::new();
+    for c in r.counters {
+        let e = m.entry((c.token_id, c.room_prefix)).or_default();
+        for (v, n) in e.iter_mut().zip([c.bytes_in, c.bytes_out, c.splices]) {
+            *v = (*v).max(n.min(MAX_COUNTER));
+        }
+    }
+    m
+}
+
+impl Days {
+    /// Makes `day` the current day: the previous day's counters become an unsent report. A day
+    /// seen before (the clock stepped back) continues from its unsent counters.
+    fn roll(&mut self, day: &str) {
+        if self.today.as_ref().is_some_and(|(d, _)| d == day) {
+            return;
+        }
+        if let Some((d, c)) = self.today.take() {
+            if !c.is_empty() {
+                self.unsent.push(report(&self.relay_id, &d, &c));
+            }
+        }
+        let again = self
+            .unsent
+            .iter()
+            .position(|r| r.day == day && r.relay_id == self.relay_id);
+        let counters = again.map_or_else(Counters::new, |i| counters_of(self.unsent.remove(i)));
+        self.today = Some((day.to_string(), counters));
+    }
+}
+
+impl Usage {
+    pub fn new(relay_id: String) -> Usage {
+        Usage(Arc::new(Mutex::new(Days {
+            relay_id,
+            today: None,
+            unsent: Vec::new(),
+        })))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Days> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn relay_id(&self) -> String {
+        self.lock().relay_id.clone()
+    }
+
+    /// Adds to (token, prefix)'s counters for `day`; a new day moves the old day's counters to
+    /// `unsent` first.
+    pub fn add(
+        &self,
+        day: &str,
+        token_id: &str,
+        room_prefix: &str,
+        bytes_in: u64,
+        bytes_out: u64,
+        splices: u64,
+    ) {
+        let mut d = self.lock();
+        d.roll(day);
+        let Some((_, counters)) = d.today.as_mut() else {
+            return;
+        };
+        let e = counters
+            .entry((token_id.to_string(), room_prefix.to_string()))
+            .or_default();
+        for (v, n) in e.iter_mut().zip([bytes_in, bytes_out, splices]) {
+            *v = v.saturating_add(n).min(MAX_COUNTER);
+        }
+    }
+
+    /// The reports to post now: every unsent day, then today's cumulative counters (rolled
+    /// over to `day` first; a day with no counters posts nothing).
+    pub fn reports(&self, day: &str) -> Vec<UsageReport> {
+        let mut d = self.lock();
+        d.roll(day);
+        let mut out = d.unsent.clone();
+        if let Some((day, c)) = d.today.as_ref().filter(|(_, c)| !c.is_empty()) {
+            out.push(report(&d.relay_id, day, c));
+        }
+        out
+    }
+
+    /// A report was stored by the service: an unsent day is dropped when `r` is all of it;
+    /// today's stays (it grows, and is posted every round).
+    pub fn sent(&self, r: &UsageReport) {
+        self.lock().unsent.retain(|u| u != r);
+    }
+
+    /// For admission.json: (relay id, today's report, the unsent days).
+    pub fn to_state(&self) -> (String, Option<UsageReport>, Vec<UsageReport>) {
+        let d = self.lock();
+        let today = d.today.as_ref().map(|(day, c)| report(&d.relay_id, day, c));
+        (d.relay_id.clone(), today, d.unsent.clone())
+    }
+
+    /// Back from admission.json; today's report becomes the current day (rolled over by the
+    /// next `add` or `reports` when the day has changed since).
+    pub fn restore(&self, relay_id: String, today: Option<UsageReport>, unsent: Vec<UsageReport>) {
+        let mut d = self.lock();
+        d.relay_id = relay_id;
+        d.unsent = unsent;
+        d.today = today.map(|r| (r.day.clone(), counters_of(r)));
+    }
+}
+
+/// `r` in reports of at most `n` counters each (at least one), in order.
+pub(crate) fn batches(r: &UsageReport, n: usize) -> Vec<UsageReport> {
+    r.counters
+        .chunks(n.max(1))
+        .map(|c| UsageReport {
+            relay_id: r.relay_id.clone(),
+            day: r.day.clone(),
+            counters: c.to_vec(),
+        })
+        .collect()
+}
+
+/// The 6 characters of a room id that leave the relay (spec §7.4).
+pub(crate) fn room_prefix(room: &str) -> String {
+    room.chars().take(6).collect()
+}
+
+/// What one pair's bytes are counted to (`Tokens` mode).
+pub(crate) struct UsageKey {
+    pub usage: Usage,
+    pub clock: Clock,
+    pub token_id: String,
+    pub room_prefix: String,
+}
+
+impl UsageKey {
+    pub(crate) fn add(&self, bytes_in: u64, bytes_out: u64, splices: u64) {
+        let day = dat_org::day::utc_day((self.clock)());
+        self.usage.add(
+            &day,
+            &self.token_id,
+            &self.room_prefix,
+            bytes_in,
+            bytes_out,
+            splices,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dat_org::wire::{UsageCounter, UsageReport};
+
+    const D1: &str = "2030-03-17";
+    const D2: &str = "2030-03-18";
+
+    fn counter(token: &str, prefix: &str, i: u64, o: u64, s: u64) -> UsageCounter {
+        UsageCounter {
+            token_id: token.into(),
+            room_prefix: prefix.into(),
+            bytes_in: i,
+            bytes_out: o,
+            splices: s,
+        }
+    }
+
+    #[test]
+    fn counters_are_cumulative_per_day_and_token_and_prefix() {
+        let u = Usage::new("relay1".into());
+        u.add(D1, "t1", "AAAAAA", 10, 1, 1);
+        u.add(D1, "t1", "AAAAAA", 5, 2, 0);
+        u.add(D1, "t1", "BBBBBB", 7, 0, 1);
+        u.add(D1, "t2", "AAAAAA", 1, 1, 1);
+        let r = u.reports(D1);
+        assert_eq!(r.len(), 1);
+        assert_eq!((r[0].relay_id.as_str(), r[0].day.as_str()), ("relay1", D1));
+        assert_eq!(
+            r[0].counters,
+            vec![
+                counter("t1", "AAAAAA", 15, 3, 1),
+                counter("t1", "BBBBBB", 7, 0, 1),
+                counter("t2", "AAAAAA", 1, 1, 1),
+            ]
+        );
+        // Posting doesn't reset them: the next report is cumulative.
+        u.sent(&r[0]);
+        u.add(D1, "t1", "AAAAAA", 1, 0, 0);
+        assert_eq!(
+            u.reports(D1)[0].counters[0],
+            counter("t1", "AAAAAA", 16, 3, 1)
+        );
+    }
+
+    #[test]
+    fn a_report_is_split_into_batches() {
+        let u = Usage::new("relay1".into());
+        for i in 0..2500 {
+            u.add(D1, "t1", &format!("P{i:05}"), 1, 1, 1);
+        }
+        u.add(D2, "t1", "AAAAAA", 1, 0, 0);
+        let rs = u.reports(D2);
+        let day1 = rs[0].clone();
+        assert_eq!(day1.day, D1);
+        let b = batches(&day1, 1000);
+        assert_eq!(
+            b.iter().map(|b| b.counters.len()).collect::<Vec<_>>(),
+            vec![1000, 1000, 500]
+        );
+        assert!(b.iter().all(|b| b.relay_id == "relay1" && b.day == D1));
+        let back: Vec<_> = b.iter().flat_map(|b| b.counters.clone()).collect();
+        assert_eq!(back, day1.counters);
+        // A stored batch is not the day: the day stays unsent until the whole report is stored.
+        u.sent(&b[0]);
+        u.sent(&b[1]);
+        assert_eq!(u.reports(D2).len(), 2);
+        u.sent(&day1);
+        assert_eq!(u.reports(D2).len(), 1);
+        assert!(
+            batches(&day1, 0).len() == 2500,
+            "a batch holds at least one counter"
+        );
+    }
+
+    #[test]
+    fn a_day_change_moves_counters_to_unsent_until_sent() {
+        let u = Usage::new("relay1".into());
+        u.add(D1, "t1", "AAAAAA", 3, 0, 1);
+        u.add(D2, "t1", "AAAAAA", 4, 0, 0);
+        let rs = u.reports(D2);
+        assert_eq!(
+            rs.iter().map(|r| r.day.as_str()).collect::<Vec<_>>(),
+            vec![D1, D2]
+        );
+        assert_eq!(rs[0].counters, vec![counter("t1", "AAAAAA", 3, 0, 1)]);
+        assert_eq!(rs[1].counters, vec![counter("t1", "AAAAAA", 4, 0, 0)]);
+        u.sent(&rs[0]);
+        assert_eq!(u.reports(D2), vec![rs[1].clone()]);
+        u.sent(&rs[1]);
+        assert_eq!(u.reports(D2), vec![rs[1].clone()], "today's stays");
+        // `reports` rolls over too, with nothing added on the new day.
+        let d3 = "2030-03-19";
+        let rs = u.reports(d3);
+        assert_eq!(rs.len(), 1, "an empty day posts nothing");
+        assert_eq!(rs[0].day, D2);
+    }
+
+    #[test]
+    fn a_report_changed_after_it_was_taken_stays_unsent() {
+        // Counters added between `reports` and `sent` (the day rolled over while posting): the stored report
+        // is not the day's final one, which is posted again.
+        let u = Usage::new("relay1".into());
+        u.add(D1, "t1", "AAAAAA", 3, 0, 0);
+        let taken = u.reports(D1).remove(0);
+        u.add(D1, "t1", "AAAAAA", 1, 0, 0);
+        u.add(D2, "t1", "AAAAAA", 1, 0, 0);
+        u.sent(&taken);
+        let rs = u.reports(D2);
+        assert_eq!(rs.len(), 2);
+        assert_eq!(rs[0].counters[0].bytes_in, 4);
+    }
+
+    #[test]
+    fn state_round_trips() {
+        let u = Usage::new("relay1".into());
+        u.add(D1, "t1", "AAAAAA", 3, 0, 1);
+        u.add(D2, "t1", "AAAAAA", 4, 5, 6);
+        let (id, today, unsent) = u.to_state();
+        assert_eq!(id, "relay1");
+        assert_eq!(today.as_ref().unwrap().day, D2);
+        assert_eq!(unsent.len(), 1);
+        let v = Usage::new("other".into());
+        v.restore(id, today, unsent);
+        assert_eq!(v.relay_id(), "relay1");
+        assert_eq!(v.reports(D2), u.reports(D2));
+        // It continues the day.
+        v.add(D2, "t1", "AAAAAA", 1, 0, 0);
+        assert_eq!(v.reports(D2)[1].counters[0].bytes_in, 5);
+        let empty: (String, Option<UsageReport>, Vec<UsageReport>) =
+            Usage::new("x".into()).to_state();
+        assert_eq!(empty, ("x".into(), None, vec![]));
+    }
+}

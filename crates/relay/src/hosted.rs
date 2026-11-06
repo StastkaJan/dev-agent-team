@@ -1,9 +1,10 @@
-//! The hosted relay's link to the org service: fetching the admission snapshot and keeping it
-//! in `admission.json` (spec §7.4; plan decisions 12, 14-17, 20).
+//! The hosted relay's link to the org service: fetching the admission snapshot, posting usage,
+//! and keeping both in `admission.json` (spec §7.4; plan decisions 11-17, 20).
 //!
 //! The relay service key travels only in the `Authorization` header of requests to the
 //! configured URL (https, or http on loopback), never through a proxy or a redirect, and is
 //! never logged or written anywhere.
+use crate::usage::batches;
 use crate::Tokens;
 use anyhow::{bail, Context, Result};
 use dat_org::wire::{Snapshot, UsageReport};
@@ -18,6 +19,10 @@ use std::time::Duration;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// A snapshot body larger than this is a failed fetch.
 const MAX_SNAPSHOT: usize = 64 << 20;
+/// A usage post's answer is read up to this.
+const MAX_ANSWER: usize = 4 << 10;
+/// Counters per usage post (decision 13; the service takes up to 10 000 and 2 MiB).
+const BATCH: usize = 1000;
 const ADMISSION_SUFFIX: &str = "/v1/relay/admission";
 
 pub struct TokensConfig {
@@ -80,18 +85,33 @@ impl TokensConfig {
     }
 }
 
-/// admission.json (decision 12).
-#[derive(Debug, Default, Serialize, Deserialize)]
+/// admission.json (decision 12). `Debug` prints counts, never a token hash.
+#[derive(Default, Serialize, Deserialize)]
 pub struct StateFile {
     pub relay_id: String,
     pub fetched_at: Option<i64>,
     pub snapshot: Option<Snapshot>,
-    /// Today's counters (Task 5).
+    /// Today's counters.
     #[serde(default)]
     pub usage: Option<UsageReport>,
-    /// Task 5.
+    /// Finished days the service hasn't stored all of yet.
     #[serde(default)]
     pub unsent: Vec<UsageReport>,
+}
+
+impl fmt::Debug for StateFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StateFile")
+            .field("relay_id", &self.relay_id)
+            .field("fetched_at", &self.fetched_at)
+            .field("tokens", &self.snapshot.as_ref().map(|s| s.tokens.len()))
+            .field(
+                "usage",
+                &self.usage.as_ref().map(|u| (&u.day, u.counters.len())),
+            )
+            .field("unsent", &self.unsent.len())
+            .finish()
+    }
 }
 
 /// Reads the file into `tokens` (a missing file is fine; a broken one is set aside).
@@ -115,8 +135,9 @@ pub fn load_state(tokens: &Tokens, path: &Path) -> Result<()> {
             return Ok(());
         }
     };
-    if !f.relay_id.is_empty() && !tokens.restore_relay_id(&f.relay_id) {
-        eprintln!("admission: the saved relay id is malformed; using a new one");
+    // The day's counters and the unsent days go on under the saved relay id (decision 12).
+    if !f.relay_id.is_empty() && !tokens.restore_usage(&f.relay_id, f.usage, f.unsent) {
+        eprintln!("admission: the saved relay id is malformed; using a new one, without its usage");
     }
     // A future fetch time is installed as it is: `admit` counts it as no fetch (decision 2).
     if let (Some(s), Some(at)) = (f.snapshot, f.fetched_at) {
@@ -139,12 +160,14 @@ pub fn save_state(tokens: &Tokens, path: &Path) -> Result<()> {
     let (snapshot, fetched_at) = tokens
         .loaded()
         .map_or((None, None), |(s, at)| (Some(s), Some(at)));
+    // Every save carries the usage too, whichever loop saves.
+    let (relay_id, usage, unsent) = tokens.usage().to_state();
     let f = StateFile {
-        relay_id: tokens.relay_id(),
+        relay_id,
         fetched_at,
         snapshot,
-        usage: None,
-        unsent: Vec::new(),
+        usage,
+        unsent,
     };
     let body = serde_json::to_vec(&f)?;
     let dir = match path.parent() {
@@ -195,30 +218,79 @@ fn client() -> Result<reqwest::Client> {
         .build()?)
 }
 
+/// A request error with its source chain (`{:#}`), never its URL.
+fn http_error(e: reqwest::Error) -> anyhow::Error {
+    anyhow::Error::new(e.without_url())
+}
+
+/// A body of at most `max` bytes.
+async fn body(mut r: reqwest::Response, max: usize, what: &str) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = r.chunk().await.map_err(http_error)? {
+        if body.len() + chunk.len() > max {
+            bail!("{what} over {max} bytes");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 /// One `GET` of the snapshot; any answer but `200` with a snapshot is an error (decision 16).
 async fn fetch(http: &reqwest::Client, cfg: &TokensConfig) -> Result<Snapshot> {
-    let mut r = http
+    let r = http
         .get(&cfg.admission_url)
         .bearer_auth(&cfg.key)
         .send()
         .await
-        .map_err(|e| anyhow::anyhow!("{}", e.without_url()))?;
+        .map_err(http_error)?;
     let status = r.status();
     if status != reqwest::StatusCode::OK {
         bail!("HTTP {status}");
     }
-    let mut body = Vec::new();
-    while let Some(chunk) = r
-        .chunk()
-        .await
-        .map_err(|e| anyhow::anyhow!("{}", e.without_url()))?
-    {
-        if body.len() + chunk.len() > MAX_SNAPSHOT {
-            bail!("snapshot over {MAX_SNAPSHOT} bytes");
+    serde_json::from_slice(&body(r, MAX_SNAPSHOT, "snapshot").await?).context("not a snapshot")
+}
+
+/// How the service answered one usage batch.
+enum Posted {
+    /// `200 {"stored": n}`.
+    Stored,
+    /// `400`: it can never be stored (decision 13), with the service's reason.
+    Refused(String),
+    /// `413`: the batch is too large for the service.
+    TooLarge,
+    /// Anything else (no answer, `401`, `5xx`, a redirect, a `200` that isn't one): retried
+    /// next round.
+    Failed(anyhow::Error),
+}
+
+#[derive(Deserialize)]
+struct Stored {
+    #[allow(dead_code)] // the count of known tokens' counters; any is fine
+    stored: u64,
+}
+
+/// One `POST` of a usage batch.
+async fn post(http: &reqwest::Client, url: &str, key: &str, r: &UsageReport) -> Posted {
+    let answer = match http.post(url).bearer_auth(key).json(r).send().await {
+        Ok(a) => a,
+        Err(e) => return Posted::Failed(http_error(e)),
+    };
+    let status = answer.status();
+    let text = body(answer, MAX_ANSWER, "answer").await;
+    match status {
+        reqwest::StatusCode::OK => {
+            match text.and_then(|b| Ok(serde_json::from_slice::<Stored>(&b)?)) {
+                Ok(_) => Posted::Stored,
+                Err(e) => Posted::Failed(e.context("HTTP 200 without a count")),
+            }
         }
-        body.extend_from_slice(&chunk);
+        reqwest::StatusCode::BAD_REQUEST => {
+            let why = text.map(|b| String::from_utf8_lossy(&b).trim().to_string());
+            Posted::Refused(why.unwrap_or_default().chars().take(200).collect())
+        }
+        reqwest::StatusCode::PAYLOAD_TOO_LARGE => Posted::TooLarge,
+        s => Posted::Failed(anyhow::anyhow!("HTTP {s}")),
     }
-    serde_json::from_slice(&body).context("not a snapshot")
 }
 
 /// Writes the state file off the async threads; failures are logged when they change.
@@ -268,13 +340,70 @@ async fn fetch_loop(tokens: &Tokens, cfg: &TokensConfig, http: &reqwest::Client)
     }
 }
 
-/// Posting usage (Task 5); for now it only waits.
-async fn report_loop(_tokens: &Tokens, _cfg: &TokensConfig, _http: &reqwest::Client) {
-    std::future::pending::<()>().await
+/// One reporting round: every report of `usage.reports(day)` in batches of `batch` counters; a
+/// report is `sent` once each of its batches was stored or refused (decision 13). It stops at
+/// the first batch that failed or was too large: the rest wait for the next round. Returns the
+/// round's state line and the refusals (each "<day> batch <i>: <why>").
+async fn report_round(
+    tokens: &Tokens,
+    url: &str,
+    key: &str,
+    http: &reqwest::Client,
+    batch: &mut usize,
+) -> (String, Vec<String>) {
+    let usage = tokens.usage();
+    let day = dat_org::day::utc_day(tokens.now());
+    let mut refused = Vec::new();
+    for r in usage.reports(&day) {
+        for (i, b) in batches(&r, *batch).iter().enumerate() {
+            match post(http, url, key, b).await {
+                Posted::Stored => {}
+                Posted::Refused(why) => refused.push(format!("{} batch {i}: {why}", r.day)),
+                Posted::TooLarge => {
+                    *batch = (*batch / 2).max(1);
+                    let line = format!(
+                        "admission: usage post too large (413), {} counters per post from now (a bug)",
+                        *batch
+                    );
+                    return (line, refused);
+                }
+                Posted::Failed(e) => {
+                    return (format!("admission: usage post failed: {e:#}"), refused)
+                }
+            }
+        }
+        usage.sent(&r);
+    }
+    ("admission: usage posted".into(), refused)
+}
+
+/// Post usage → save, every `every`, whatever the fetching does (decision 17).
+async fn report_loop(tokens: &Tokens, cfg: &TokensConfig, http: &reqwest::Client) {
+    let url = cfg.usage_url();
+    let mut tick = tokio::time::interval(cfg.every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut batch = BATCH;
+    // Each answer is logged when it changes (decisions 13, 15).
+    let mut last: Option<String> = Some("admission: usage posted".into());
+    let mut last_refused: Vec<String> = Vec::new();
+    let mut last_save: Option<String> = None;
+    loop {
+        tick.tick().await;
+        let (state, refused) = report_round(tokens, &url, &cfg.key, http, &mut batch).await;
+        for r in refused.iter().filter(|r| !last_refused.contains(r)) {
+            eprintln!("admission: usage refused (400), dropped: {r}");
+        }
+        last_refused = refused;
+        if last.as_deref() != Some(state.as_str()) {
+            eprintln!("{state}");
+            last = Some(state);
+        }
+        save(tokens, &cfg.state_file, &mut last_save).await;
+    }
 }
 
 /// Runs two independent loops forever (decision 17): fetch → install → save every `every`; and
-/// (Task 5) post usage → save every `every`. Both are futures joined **inside** this future
+/// post usage → save every `every`. Both are futures joined **inside** this future
 /// (`tokio::join!`), never `tokio::spawn`ed, so dropping or aborting `run_tokens` stops both.
 /// It never loads the file: the caller ran `load_state` once before (decision 12). It returns
 /// at once, logging why, when `cfg.check()` fails: the key never goes to such a URL.
@@ -313,6 +442,104 @@ mod tests {
             !d.contains("s3cr3t-key") && d.contains("org.example"),
             "{d}"
         );
+    }
+
+    /// A loopback HTTP server answering request `i` with `replies[i]` (then `200 {"stored":1}`),
+    /// one request per connection. Returns its usage URL and how many requests it took.
+    async fn canned(
+        replies: Vec<&'static str>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/relay/usage", l.local_addr().unwrap());
+        let n = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = n.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let i = seen.fetch_add(1, Ordering::SeqCst);
+                let (status, body) = match replies.get(i) {
+                    Some(s) => (*s, "{}"),
+                    None => ("200 OK", r#"{"stored":1}"#),
+                };
+                // Read the head and the body, then answer and close.
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let k = s.read(&mut chunk).await.unwrap_or(0);
+                    if k == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..k]);
+                    let text = String::from_utf8_lossy(&buf).to_lowercase();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let len = text
+                            .lines()
+                            .find_map(|h| h.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if buf.len() >= end + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(reply.as_bytes()).await;
+            }
+        });
+        (url, n)
+    }
+
+    #[tokio::test]
+    async fn a_413_halves_the_batch_and_the_day_waits_for_all_its_batches() {
+        use dat_org::clock::TestClock;
+        use std::sync::atomic::Ordering;
+        let t = Tokens::new(TestClock::new(1_900_000_000).clock());
+        let day = dat_org::day::utc_day(t.now());
+        let yesterday = dat_org::day::utc_day(t.now() - 86_400);
+        for p in ["AAAAAA", "BBBBBB"] {
+            t.usage().add(&yesterday, "t1", p, 1, 0, 0);
+        }
+        let http = client().unwrap();
+        // 413, then a failure: nothing of yesterday is acknowledged in either round.
+        let (url, n) = canned(vec!["413 Payload Too Large", "503 Service Unavailable"]).await;
+        let mut batch = 2;
+        let (line, _) = report_round(&t, &url, "k", &http, &mut batch).await;
+        assert!(line.contains("413"), "{line}");
+        assert_eq!((batch, n.load(Ordering::SeqCst)), (1, 1));
+        let (line, _) = report_round(&t, &url, "k", &http, &mut batch).await;
+        assert!(line.contains("503"), "{line}");
+        assert_eq!(t.usage().reports(&day).len(), 1, "still unsent");
+        // Then both batches of one counter are stored: the day is acknowledged.
+        let (line, refused) = report_round(&t, &url, "k", &http, &mut batch).await;
+        assert_eq!(
+            (line.as_str(), refused.len()),
+            ("admission: usage posted", 0)
+        );
+        assert_eq!(n.load(Ordering::SeqCst), 4);
+        assert!(t.usage().reports(&day).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_fetch_error_carries_its_cause_but_never_the_url() {
+        // A loopback port with nobody listening.
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let cfg = TokensConfig {
+            admission_url: format!("http://127.0.0.1:{port}/v1/relay/admission"),
+            key: "k".into(),
+            state_file: "/x".into(),
+            every: Duration::from_secs(60),
+        };
+        let e = fetch(&client().unwrap(), &cfg).await.unwrap_err();
+        let line = format!("{e:#}");
+        assert!(line.to_lowercase().contains("refused"), "{line}");
+        assert!(!line.contains(&port.to_string()), "{line}");
     }
 
     #[test]

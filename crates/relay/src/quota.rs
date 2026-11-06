@@ -1,5 +1,6 @@
 //! Relay limits (spec §7.3): dials per room per source IP (hosted), a room's token bucket, and
 //! a self-hosted room's bytes per UTC day.
+use crate::usage::UsageKey;
 use anyhow::{bail, Context};
 use dat_org::clock::Clock;
 use dat_org::wire::RelayQuotas;
@@ -254,6 +255,8 @@ pub(crate) struct Charge {
     pub bucket: Option<Arc<Bucket>>,
     /// Self-hosted: the room's daily cap.
     pub daily: Option<Daily>,
+    /// Hosted: the owner token's usage counters for the room's prefix (decision 11).
+    pub usage: Option<UsageKey>,
     /// Bytes carried to the room's owner, and from it.
     pub to_owner: AtomicU64,
     pub from_owner: AtomicU64,
@@ -265,19 +268,22 @@ impl Charge {
     pub(crate) fn new(
         bucket: Option<Arc<Bucket>>,
         daily: Option<Daily>,
+        usage: Option<UsageKey>,
         capped: Arc<Notify>,
     ) -> Charge {
         Charge {
             bucket,
             daily,
+            usage,
             to_owner: AtomicU64::new(0),
             from_owner: AtomicU64::new(0),
             capped,
         }
     }
 
-    /// Waits for the bucket, counts the bytes, Err(()) once the daily cap is reached (the
-    /// message is then not to be forwarded).
+    /// Waits for the bucket, counts the bytes (and, hosted, the owner token's usage: `bytes_in`
+    /// to the owner, `bytes_out` from it), Err(()) once the daily cap is reached (the message is
+    /// then not to be forwarded, nor counted).
     pub(crate) async fn take(&self, n: usize, to_owner: bool) -> Result<(), ()> {
         if let Some(b) = &self.bucket {
             b.take(n).await;
@@ -294,6 +300,14 @@ impl Charge {
             &self.from_owner
         };
         count.fetch_add(n as u64, Ordering::Relaxed);
+        if let Some(u) = &self.usage {
+            let n = n as u64;
+            if to_owner {
+                u.add(n, 0, 0);
+            } else {
+                u.add(0, n, 0);
+            }
+        }
         Ok(())
     }
 
