@@ -242,10 +242,12 @@ fn time_or(at: Option<i64>, none: &str) -> String {
     at.map_or(none.to_string(), dat_org::day::rfc3339)
 }
 
-/// Tokens of the org (admin) or of the caller's handle; the caller's own row says "(this token)".
-pub async fn token_list(root: &Path, json: bool) -> Result<String> {
+/// Live tokens of the org (admin) or of the caller's handle, every one ever minted with `all`; the
+/// caller's own row says "(this token)". Live is the default: a handle's history (rotation, or a stolen
+/// token's churn) can outgrow the 1 MiB answer cap, its live tokens can't (20 at most).
+pub async fn token_list(root: &Path, json: bool, all: bool) -> Result<String> {
     let client = OrgClient::from_root(root)?;
-    let list = client.list().await.map_err(relogin)?;
+    let list = if all { client.list().await } else { client.list_where(None, true).await }.map_err(relogin)?;
     if json {
         return Ok(serde_json::to_string_pretty(&list)?);
     }
@@ -496,7 +498,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
         assert!(token_mint(admin.path(), Mint::Create { handle: "x", admin: false, machine: true }, None, Some(&f)).await.is_err(), "never overwrites");
-        let list: dat_org::wire::TokenList = serde_json::from_str(&token_list(admin.path(), true).await.unwrap()).unwrap();
+        let list: dat_org::wire::TokenList = serde_json::from_str(&token_list(admin.path(), true, false).await.unwrap()).unwrap();
         assert!(!list.tokens.iter().any(|t| t.handle == "machine-x"), "refused before the call: nothing minted");
     }
 
@@ -510,16 +512,22 @@ mod tests {
         login(laptop.path(), &o.url, &f).await.unwrap();
         let new_id = me(laptop.path()).await.token_id;
         assert_ne!(old_id, new_id);
-        let tokens: dat_org::wire::TokenList = serde_json::from_str(&token_list(laptop.path(), true).await.unwrap()).unwrap();
+        let tokens: dat_org::wire::TokenList = serde_json::from_str(&token_list(laptop.path(), true, true).await.unwrap()).unwrap();
         let mut ids: Vec<_> = tokens.tokens.iter().map(|t| t.id.clone()).collect();
         ids.sort();
         let mut want = vec![old_id.clone(), new_id.clone()];
         want.sort();
         assert_eq!(ids, want, "its own handle's tokens only");
-        let text = token_list(laptop.path(), false).await.unwrap();
+        let text = token_list(laptop.path(), false, false).await.unwrap();
         assert!(text.lines().any(|l| l.starts_with(&new_id) && l.contains("(this token)")), "{text}");
         let out = token_revoke(laptop.path(), &old_id, false, &mut |_| unreachable!("plain revoke asks nothing")).await.unwrap();
         assert!(out.contains(&old_id));
+        // Live by default; --all adds the revoked one.
+        for (all, n) in [(false, 1), (true, 2)] {
+            let l: dat_org::wire::TokenList = serde_json::from_str(&token_list(laptop.path(), true, all).await.unwrap()).unwrap();
+            assert_eq!(l.tokens.len(), n, "all={all}");
+            assert!(l.tokens.iter().any(|t| t.id == new_id));
+        }
         let e = token_revoke(laptop.path(), &old_id, true, &mut |_| true).await.unwrap_err().to_string();
         assert!(e.contains("forbidden"), "{e}");
         o.revoke(&new_id, false);
@@ -591,7 +599,7 @@ mod tests {
         let admin = linked_as_admin(&o).await;
         let f = admin.path().join("gone/dir/desk.token");
         let e = format!("{:#}", token_mint(admin.path(), Mint::Create { handle: "desk", admin: false, machine: true }, None, Some(&f)).await.unwrap_err());
-        let list: dat_org::wire::TokenList = serde_json::from_str(&token_list(admin.path(), true).await.unwrap()).unwrap();
+        let list: dat_org::wire::TokenList = serde_json::from_str(&token_list(admin.path(), true, false).await.unwrap()).unwrap();
         let id = &list.tokens.iter().find(|t| t.handle == "machine-desk").unwrap().id;
         assert!(e.contains(id.as_str()) && e.contains("not saved"), "{e}");
         assert!(!e.contains("dat_org_"), "{e}");

@@ -113,7 +113,7 @@ reads the token from stdin). A token file is read, never put on a command line. 
 ```
 dat org token self --out new.token             # another token for your own handle
 dat org login --url https://org.example --token-file new.token
-dat org token list                             # your handle's tokens (an admin sees the org's)
+dat org token list                             # your handle's live tokens (an admin sees the org's; --all adds revoked and expired)
 dat org token revoke <old id>
 ```
 

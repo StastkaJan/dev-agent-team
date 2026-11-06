@@ -791,7 +791,7 @@ prints a token prints it once.
 | `dat org token create --handle <h> [--admin \| --machine] [--expires YYYY-MM-DD] [--out <f>]` | admin: the first token of a new handle, or a machine token for a worker (`dat org token create --handle desk-pc --machine --out desk.token`) |
 | `dat org token self [--expires <d>] [--out <f>]` | another token for your own handle, at most 20 live per handle (`dat org token self --out new.token`) |
 | `dat org token recover --handle <h> [--admin] [--expires <d>] [--out <f>]` | admin: a token for a member handle with no live token (`dat org token recover --handle alice --out alice.token`) |
-| `dat org token list [--json]` | the org's tokens (admin), or your handle's (`dat org token list`) |
+| `dat org token list [--all] [--json]` | the org's live tokens (admin), or your handle's; `--all` adds revoked and expired ones (`dat org token list`) |
 | `dat org token revoke <id> [--compromised] [--yes]` | revokes a token; `--compromised` (admin) revokes every live token of its handle after a `y/N` (`dat org token revoke tq4m2x7kd3bne --compromised`, the id from `dat org token list`) |
 | `dat org usage [--from <d>] [--to <d>] [--json]` | admin: relay bytes and splices per token per day (`dat org usage`) |
 | `dat org audit [--since <d>] [--json]` | admin: token and recovery events (`dat org audit --since 2026-11-01`) |

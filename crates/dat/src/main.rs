@@ -594,10 +594,13 @@ enum OrgTokenCmd {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Tokens of the org (admin) or of your handle.
+    /// Live tokens of the org (admin) or of your handle; --all adds revoked and expired ones.
     List {
         #[arg(long)]
         json: bool,
+        /// Every token ever minted, revoked and expired included.
+        #[arg(long)]
+        all: bool,
     },
     /// Revoke a token; --compromised (admin) revokes every live token of its handle.
     Revoke {
@@ -897,7 +900,7 @@ async fn main() -> Result<()> {
                     let m = org::cli::Mint::Recover { handle, admin: *admin };
                     org::cli::token_mint(&root, m, expires.as_deref(), out.as_deref()).await?
                 }
-                OrgTokenCmd::List { json } => org::cli::token_list(&root, *json).await?,
+                OrgTokenCmd::List { json, all } => org::cli::token_list(&root, *json, *all).await?,
                 OrgTokenCmd::Revoke { id, compromised, yes } => {
                     use std::io::IsTerminal;
                     if *compromised && !*yes && !std::io::stdin().is_terminal() {
