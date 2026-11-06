@@ -1723,6 +1723,44 @@ mod tests {
         assert!(fx.builds().is_empty(), "{:?}", fx.builds());
     }
 
+    /// Spec §12: a return to `previous` whose build fails (or is cut short) leaves `:dat-<previous>`, `:dat-<current>`
+    /// and the live tags as they were; only its staging tags were built, and they go.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_return_build_leaves_both_releases_tags_unchanged() {
+        let fx = fixture_with(Some("0.0.9"));
+        // `:dat-0.0.9` of dat/proxy doesn't carry its label any more: the return rebuilds that image.
+        fx.docker.put("dat/proxy:dat-0.0.9", "stale");
+        let tags = || {
+            let t = fx.docker.tags.lock().unwrap();
+            t.iter().filter(|(k, _)| !k.contains(":staging-")).map(|(k, v)| (k.clone(), v.0.clone())).collect::<Vec<_>>()
+        };
+        let before = tags();
+        let line = "E: Package 'nope' has no installation candidate";
+        fx.docker.fail_next("dat/proxy", &[line, line]);
+        let a = fx.start(Request { allow_downgrade: true, ..req("0.0.9", By::Owner) }).await;
+        assert!(a.back);
+        let s = fx.until_ended().await;
+        assert!(s.failed["0.0.9"].contains(line), "{:?}", s.failed);
+        assert_eq!(fx.builds(), vec![format!("dat/proxy:staging-{}", a.id); 2], "only the staging tag is built");
+        assert_eq!(tags(), before, "no :dat- or live tag moved");
+        assert!(fx.any_staging().is_empty());
+        assert_eq!((s.current.as_deref(), s.previous.as_deref()), (Some("0.1.0"), Some("0.0.9")));
+
+        // Cut short: superseded by the owner's cancel while it builds.
+        let fx = fixture_with(Some("0.0.9"));
+        fx.docker.put("dat/proxy:dat-0.0.9", "stale");
+        let before = {
+            let t = fx.docker.tags.lock().unwrap();
+            t.iter().map(|(k, v)| (k.clone(), v.0.clone())).collect::<Vec<_>>()
+        };
+        fx.docker.fail_next("dat/proxy", &[NET; 10000]);
+        let a = fx.start(Request { allow_downgrade: true, ..req("0.0.9", By::Owner) }).await;
+        fx.until("a build tried", |s| s.attempt.as_ref().is_some_and(|a| a.last_error.is_some())).await;
+        assert!(matches!(fx.up.request(req("0.1.0", By::Owner)).await, Ok(Outcome::Cancelled(c)) if c.id == a.id));
+        let after: Vec<_> = fx.docker.tags.lock().unwrap().iter().map(|(k, v)| (k.clone(), v.0.clone())).collect();
+        assert_eq!(after, before);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_resumed_building_attempt_reuses_matching_staged_images() {
         let fx = fixture();

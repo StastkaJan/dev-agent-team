@@ -2480,6 +2480,47 @@ mod tests {
         assert!(!fx.layout.healthy(ID).exists(), "the connector runs 0.1.0");
     }
 
+    /// Spec §12: the relay down during the health window; the marker depends on the daemon only, so it commits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_marker_is_written_with_the_relay_down() {
+        let fx = up_fx("0.2.0", "0.2.0");
+        fx.set(|s| s.attempt = Some(open_attempt(Step::Applying, Mode::Needed)));
+        fx.systemd.active.lock().unwrap().insert(UPDATE_UNIT.into());
+        // A relay nobody listens on.
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}", dead.local_addr().unwrap());
+        drop(dead);
+        cli::relay_init(&fx.path, &url, false).unwrap();
+        let _d = fx.daemon("0.2.0").await;
+        // The connector serves through the relay alone, which never answers.
+        let (root, up) = (fx.path.clone(), fx.up.clone());
+        let connector = tokio::spawn(async move { serve_with(&root, Listen::Bound(vec![]), Tuning::default(), None, Some(up)).await });
+        eventually(|| fx.layout.healthy(ID).exists()).await;
+        assert!(!connector.is_finished(), "the connector serves on");
+        connector.abort();
+    }
+
+    /// Spec §12: a connector restarted while an optional attempt fetches sends no drain, and a compatible laptop's
+    /// start is admitted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restarted_connector_resumes_an_optional_fetch_without_a_drain() {
+        let mut fx = up_fx("0.1.0", "0.1.0");
+        let mut a = open_attempt(Step::Fetching, Mode::Optional);
+        (a.to, a.by) = ("0.3.0".into(), By::Controller);
+        fx.set(|s| s.attempt = Some(a));
+        // Nothing is published for 0.3.0: the fetch keeps meeting a passing error.
+        let d = fx.daemon("0.1.0").await;
+        let w = fx.worker(d).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        let mut c = open_when_ready(&w, &laptop).await;
+        let status = try_start(&mut c, "s1").await;
+        assert!(!status.contains("updating"), "no drain while fetching: {status}");
+        let a = fx.until("a passing error", |s| s.attempt.as_ref().is_some_and(|a| a.last_error.is_some())).await.attempt.unwrap();
+        assert_eq!(a.step, Step::Fetching);
+        assert!(fx.state().failed.is_empty(), "a restart never marks a version failed");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_marker_waits_for_the_daemon_of_this_release() {
         let mut fx = up_fx("0.2.0", "0.2.0");
