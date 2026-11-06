@@ -1089,7 +1089,7 @@ mod tests {
         );
         assert_eq!(
             ids(&admin, handle("alice", true), T0 + 10).unwrap(),
-            [alice.token_id.clone()],
+            std::slice::from_ref(&alice.token_id),
             "expired is not live"
         );
         let admins = ids(
