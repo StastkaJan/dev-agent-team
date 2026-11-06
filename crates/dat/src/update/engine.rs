@@ -182,6 +182,8 @@ pub enum Outcome {
     Upgraded(Attempt),
     Same(Attempt),
     Cancelled(Attempt),
+    /// An owner's downgrade waits for its confirmation of `current` (`Begun::Confirm`); nothing changed.
+    Confirm { warning: String, current: String },
 }
 
 /// How the engine ends an open attempt (spec §9.4 "Failed", "Superseded"; decision 16).
@@ -340,7 +342,7 @@ impl Updater {
         let ended = match &begun {
             Begun::Started { superseded, .. } => superseded.clone(),
             Begun::Cancelled(a) | Begun::Abandoned(a) => Some(a.clone()),
-            Begun::Upgraded(_) | Begun::Same(_) => None,
+            Begun::Upgraded(_) | Begun::Same(_) | Begun::Confirm { .. } => None,
         };
         // Before the write: a crash after it leaves no tag that nothing knows of.
         if let Some(old) = &ended {
@@ -371,6 +373,7 @@ impl Updater {
                 Ok(Outcome::Same(a))
             }
             Begun::Cancelled(a) => Ok(Outcome::Cancelled(a)),
+            Begun::Confirm { warning, current } => Ok(Outcome::Confirm { warning, current }),
             Begun::Abandoned(_) => Err("automatic updates are off".into()),
         }
     }
@@ -1423,7 +1426,7 @@ mod tests {
     }
 
     fn req(to: &str, by: By) -> Request {
-        Request { to: v(to), by, mode: Mode::Optional, allow_downgrade: false }
+        Request { to: v(to), by, mode: Mode::Optional, allow_downgrade: false, confirmed_current: None }
     }
 
     impl Fx {

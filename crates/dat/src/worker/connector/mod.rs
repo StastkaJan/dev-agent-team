@@ -2310,7 +2310,7 @@ mod tests {
         publish_release(&fx.fetch, crate::update::fetch::DEFAULT_SOURCE, &fx.key, "0.2.0", r#"{"min_updater": "0.1.0"}"#);
         let d = fx.daemon("0.1.0").await;
         let w = fx.worker(d).await;
-        let a = ctl::request_update(w.root.path(), Some("0.2.0".into()), false, false).await.unwrap();
+        let a = ctl::request_update(w.root.path(), Some("0.2.0".into()), false, false, None).await.unwrap().attempt();
         assert_eq!((a["to"].as_str(), a["from"].as_str(), a["by"].as_str(), a["mode"].as_str()),
             (Some("0.2.0"), Some("0.1.0"), Some("owner"), Some("optional")), "{a}");
         let s = fx.until("applying", |s| s.attempt.as_ref().is_some_and(|a| a.step == Step::Applying)).await;
@@ -2323,19 +2323,41 @@ mod tests {
         let mut fx = up_fx("0.1.0", "0.1.0");
         let d = fx.daemon("0.1.0").await;
         let w = fx.worker(d).await;
-        let e = ctl::request_update(w.root.path(), None, false, false).await.unwrap_err();
+        let e = ctl::request_update(w.root.path(), None, false, false, None).await.unwrap_err();
         assert_eq!(format!("{e:#}"), "no laptop has asked for a release yet: `dat worker update --to <version>`");
-        let e = ctl::request_update(w.root.path(), Some("0.1.0".into()), false, false).await.unwrap_err();
+        let e = ctl::request_update(w.root.path(), Some("0.1.0".into()), false, false, None).await.unwrap_err();
         assert_eq!(format!("{e:#}"), "already on 0.1.0");
         fx.set(|s| s.asked = Some("0.2.0".into()));
-        let a = ctl::request_update(w.root.path(), None, false, true).await.unwrap();
+        let a = ctl::request_update(w.root.path(), None, false, true, None).await.unwrap().attempt();
         assert_eq!((a["to"].as_str(), a["mode"].as_str()), (Some("0.2.0"), Some("needed")), "{a}");
+    }
+
+    /// The downgrade warning is the connector's, under state.lock: a CLI that reads another home (an unpacked binary
+    /// outside the layout, with no home variables) still has to confirm.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_downgrade_from_an_unpacked_cli_is_confirmed_against_the_connectors_current() {
+        let mut fx = up_fx("0.2.0", "0.2.0");
+        let info = ReleaseInfo { version: "0.2.0".into(), proto: proto::VERSION, min_updater: "0.1.0".into(), auto: true, rollback_to_previous: false };
+        std::fs::write(fx.layout.release(&rel("0.2.0")).join("release.json"), serde_json::to_vec(&info).unwrap()).unwrap();
+        fx.set(|s| (s.current, s.previous) = (Some("0.2.0".into()), None));
+        let d = fx.daemon("0.2.0").await;
+        let w = fx.worker(d).await;
+        let elsewhere = tempfile::tempdir().unwrap();
+        let cli_home = Layout { home: elsewhere.path().join("default-home") };
+        let root = w.root.path().to_path_buf();
+        let e = crate::update::cli::update_in(&cli_home, Some("0.1.0".into()), true, false, None,
+            |to, c| ctl::request_update(&root, Some(to), true, false, c)).await.unwrap_err();
+        assert!(format!("{e:#}").contains("0.2.0 doesn't allow going back") && format!("{e:#}").contains("--yes"), "{e:#}");
+        assert!(fx.state().attempt.is_none(), "nothing started");
+        let out = crate::update::cli::update_in(&cli_home, Some("0.1.0".into()), true, true, None,
+            |to, c| ctl::request_update(&root, Some(to), true, false, c)).await.unwrap();
+        assert!(out.contains("updating to 0.1.0"), "{out}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_checkout_connector_refuses_update() {
         let w = PairedWorker::start(false).await;
-        let e = ctl::request_update(w.root.path(), Some("0.2.0".into()), false, false).await.unwrap_err();
+        let e = ctl::request_update(w.root.path(), Some("0.2.0".into()), false, false, None).await.unwrap_err();
         assert_eq!(format!("{e:#}"), "this worker runs dat from a checkout without self-update");
     }
 
@@ -2419,7 +2441,7 @@ mod tests {
     #[tokio::test]
     async fn update_with_the_connector_stopped_says_how_to_start_it() {
         let d = tempfile::tempdir().unwrap();
-        let e = ctl::request_update(d.path(), Some("0.2.0".into()), false, false).await.unwrap_err();
+        let e = ctl::request_update(d.path(), Some("0.2.0".into()), false, false, None).await.unwrap_err();
         assert_eq!(format!("{e:#}"), "the connector isn't running; `systemctl --user start dat-worker-connector`");
     }
 
@@ -2457,7 +2479,7 @@ mod tests {
         let e = w.open(&laptop, &w.endpoints(true, false)).await.err().expect("never welcomed");
         let r = refusal(&e).unwrap_or_else(|| panic!("{e:#}"));
         assert_eq!((r.kind.as_str(), &r.extra["to"]), ("updating", &json!("0.2.0")));
-        let e = ctl::request_update(w.root.path(), Some("0.2.0".into()), false, false).await.unwrap_err();
+        let e = ctl::request_update(w.root.path(), Some("0.2.0".into()), false, false, None).await.unwrap_err();
         assert!(format!("{e:#}").contains("needs a manual repair"), "connector-ctl.sock answers: {e:#}");
         assert_eq!(fx.layout.current(), Some(rel("0.2.0")));
     }

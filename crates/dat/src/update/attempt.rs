@@ -13,6 +13,9 @@ pub struct Request {
     pub by: By,
     pub mode: Mode,
     pub allow_downgrade: bool,
+    /// The `current` whose "doesn't allow going back" warning the owner confirmed (a downgrade from a release whose
+    /// `rollback_to_previous` is false needs it to name the `current` this request finds under state.lock).
+    pub confirmed_current: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -28,6 +31,9 @@ pub enum Begun {
     /// Automatic updates are off: the controller's open attempt was abandoned (the caller drops its staging tags
     /// and reports "automatic updates are off").
     Abandoned(Attempt),
+    /// An owner's downgrade from a `current` that doesn't allow going back, not confirmed for that `current`: nothing
+    /// changed; the owner is asked, and the request sent again with `confirmed_current`.
+    Confirm { warning: String, current: String },
 }
 
 fn applying(a: &Attempt) -> bool {
@@ -107,6 +113,10 @@ pub fn begin(s: &mut State, l: &Layout, settings: &UpdateSettings, req: &Request
             if let Some(cur) = current.as_ref().filter(|c| req.to < **c) {
                 if !req.allow_downgrade {
                     return Err(format!("{to} is older than {cur}: add --allow-downgrade"));
+                }
+                let cur_s = cur.as_str();
+                if l.release_info(cur).is_some_and(|i| !i.rollback_to_previous) && req.confirmed_current.as_deref() != Some(cur_s.as_str()) {
+                    return Ok(Begun::Confirm { warning: format!("{cur} doesn't allow going back: {to} can't read what {cur} wrote"), current: cur_s });
                 }
             }
             s.failed.remove(&to);
@@ -255,7 +265,7 @@ mod tests {
     }
 
     fn req(to: &str, by: By, mode: Mode) -> Request {
-        Request { to: v(to), by, mode, allow_downgrade: false }
+        Request { to: v(to), by, mode, allow_downgrade: false, confirmed_current: None }
     }
 
     fn go(s: &mut State, l: &Layout, r: &Request, now: i64, id: &str) -> Result<Begun, String> {
@@ -265,10 +275,10 @@ mod tests {
     #[test]
     fn an_owners_attempt_is_superseded_only_by_the_owner() {
         let (l, mut s, _d) = fixture("0.1.0", Some("0.0.9"));
-        let owner = Request { to: v("0.2.0"), by: By::Owner, mode: Mode::Optional, allow_downgrade: false };
+        let owner = req("0.2.0", By::Owner, Mode::Optional);
         let Ok(Begun::Started { attempt: a, superseded: None }) = begin(&mut s, &l, &auto_on(), &owner, 10, || "1-0000000a".into()) else { panic!() };
         assert_eq!((a.step, a.by, a.from.as_str()), (Step::Fetching, By::Owner, "0.1.0"));
-        let laptop = Request { to: v("0.3.0"), by: By::Controller, mode: Mode::Needed, allow_downgrade: false };
+        let laptop = req("0.3.0", By::Controller, Mode::Needed);
         assert!(begin(&mut s, &l, &auto_on(), &laptop, 11, || "2-0000000b".into()).unwrap_err().contains("its owner started"));
         let again = Request { to: v("0.3.0"), ..owner.clone() };
         let Ok(Begun::Started { superseded: Some(old), .. }) = begin(&mut s, &l, &auto_on(), &again, 12, || "3-0000000c".into()) else { panic!() };
@@ -279,7 +289,7 @@ mod tests {
     #[test]
     fn a_controllers_attempt_is_superseded_by_a_hello_or_the_owner_and_upgraded_by_need() {
         let (l, mut s, _d) = fixture("0.1.0", None);
-        let opt = Request { to: v("0.2.0"), by: By::Controller, mode: Mode::Optional, allow_downgrade: false };
+        let opt = req("0.2.0", By::Controller, Mode::Optional);
         begin(&mut s, &l, &auto_on(), &opt, 1, || "1-0000000a".into()).unwrap();
         assert!(matches!(begin(&mut s, &l, &auto_on(), &Request { mode: Mode::Needed, ..opt.clone() }, 2, || "4-0000000d".into()), Ok(Begun::Upgraded(a)) if a.mode == Mode::Needed));
         assert_eq!(s.attempt.as_ref().unwrap().mode, Mode::Needed);
@@ -432,6 +442,27 @@ mod tests {
         release_json(&l, "0.2.0", true);
         let Ok(Begun::Started { attempt: a, .. }) = go(&mut s, &l, &owner_back, 7, "4-0000000d") else { panic!() };
         assert_eq!((a.step, a.back, a.to.as_str(), a.from.as_str()), (Step::Building, true, "0.2.0", "0.3.0"));
+    }
+
+    #[test]
+    fn a_downgrade_from_a_release_that_forbids_it_is_confirmed_for_that_current() {
+        let (l, mut s, _d) = fixture("0.3.0", Some("0.2.0"));
+        release_json(&l, "0.3.0", false);
+        let down = Request { allow_downgrade: true, ..req("0.1.0", By::Owner, Mode::Optional) };
+        let warning = "0.3.0 doesn't allow going back: 0.1.0 can't read what 0.3.0 wrote".to_string();
+        let before = s.clone();
+        assert_eq!(go(&mut s, &l, &down, 1, "1-0000000a"), Ok(Begun::Confirm { warning: warning.clone(), current: "0.3.0".into() }));
+        assert_eq!(s, before);
+        // Confirmed for another `current` (a commit came in between): asked again.
+        let stale = Request { confirmed_current: Some("0.2.5".into()), ..down.clone() };
+        assert_eq!(go(&mut s, &l, &stale, 1, "1-0000000a"), Ok(Begun::Confirm { warning, current: "0.3.0".into() }));
+        let ok = Request { confirmed_current: Some("0.3.0".into()), ..down };
+        assert!(matches!(go(&mut s, &l, &ok, 1, "1-0000000a"), Ok(Begun::Started { .. })));
+        // A current that allows going back asks nothing.
+        let (l, mut s, _d) = fixture("0.3.0", None);
+        release_json(&l, "0.3.0", true);
+        assert!(matches!(go(&mut s, &l, &Request { allow_downgrade: true, ..req("0.1.0", By::Owner, Mode::Optional) }, 1, "1-0000000a"),
+            Ok(Begun::Started { .. })));
     }
 
     #[test]

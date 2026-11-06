@@ -40,8 +40,18 @@ pub enum CtlMsg {
     ControllersChanged {},
     Done(bool),
     Error(String),
-    /// CLI → connector (spec §4.3): start, supersede or cancel an attempt as the owner.
-    Update { to: Option<String>, allow_downgrade: bool, now: bool },
+    /// CLI → connector (spec §4.3): start, supersede or cancel an attempt as the owner. `confirmed_current`: the
+    /// `current` whose downgrade warning the owner confirmed (`Confirm`).
+    Update {
+        to: Option<String>,
+        allow_downgrade: bool,
+        now: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmed_current: Option<String>,
+    },
+    /// connector → CLI: the downgrade needs the owner's y/N for `current`'s warning (decided under state.lock); the
+    /// CLI asks, then sends the request again with `confirmed_current`.
+    Confirm { warning: String, current: String },
     /// connector → CLI: the attempt as stored (a `state::Attempt`); an attempt that `--to <current>` cancelled
     /// (decision 24) carries `"cancelled": true`.
     Attempt(serde_json::Value),
@@ -147,16 +157,38 @@ pub async fn notify_changed(root: &Path) -> Result<bool> {
 /// How long the CLI waits for `update`'s answer: the request waits up to 10 s for state.lock.
 const UPDATE_LIMIT: Duration = Duration::from_secs(30);
 
-/// `dat worker update`'s request (spec §4.3): the attempt as stored, or the connector's refusal.
-pub async fn request_update(root: &Path, to: Option<String>, allow_downgrade: bool, now: bool) -> Result<serde_json::Value> {
+/// The connector's answer to `update`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UpdateAnswer {
+    /// The attempt as stored (`"cancelled": true` for a cancellation).
+    Attempt(serde_json::Value),
+    /// Ask the owner `warning`, then send again with `confirmed_current: Some(current)`.
+    Confirm { warning: String, current: String },
+}
+
+#[cfg(test)]
+impl UpdateAnswer {
+    /// The attempt; panics on a `Confirm`.
+    pub(crate) fn attempt(self) -> serde_json::Value {
+        match self {
+            UpdateAnswer::Attempt(a) => a,
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// `dat worker update`'s request (spec §4.3): the attempt as stored, a confirmation to ask, or the connector's refusal.
+pub async fn request_update(root: &Path, to: Option<String>, allow_downgrade: bool, now: bool, confirmed_current: Option<String>)
+    -> Result<UpdateAnswer> {
     let Ok(s) = UnixStream::connect(files::ctl_path(root)).await else {
         bail!("the connector isn't running; `systemctl --user start dat-worker-connector`");
     };
     let (r, mut w) = s.into_split();
     let mut r = BufReader::new(r);
-    write_msg(&mut w, &CtlMsg::Update { to, allow_downgrade, now }).await?;
+    write_msg(&mut w, &CtlMsg::Update { to, allow_downgrade, now, confirmed_current }).await?;
     match tokio::time::timeout(UPDATE_LIMIT, read_msg(&mut r)).await {
-        Ok(Ok(Some(CtlMsg::Attempt(a)))) => Ok(a),
+        Ok(Ok(Some(CtlMsg::Attempt(a)))) => Ok(UpdateAnswer::Attempt(a)),
+        Ok(Ok(Some(CtlMsg::Confirm { warning, current }))) => Ok(UpdateAnswer::Confirm { warning, current }),
         Ok(Ok(Some(CtlMsg::Error(e)))) => bail!("{e}"),
         Ok(Err(e)) => Err(e),
         Ok(Ok(_)) => bail!("the connector closed connector-ctl.sock without answering the update"),
@@ -164,8 +196,9 @@ pub async fn request_update(root: &Path, to: Option<String>, allow_downgrade: bo
     }
 }
 
-/// The `update` request as the owner's (decision 17 for a missing `to`); `Err` is the text the CLI prints.
-async fn update(ctx: &Ctx, to: Option<String>, allow_downgrade: bool, now: bool) -> Result<serde_json::Value, String> {
+/// The `update` request as the owner's (decision 17 for a missing `to`): an `Attempt` or a `Confirm`; `Err` is the
+/// text the CLI prints.
+async fn update(ctx: &Ctx, to: Option<String>, allow_downgrade: bool, now: bool, confirmed_current: Option<String>) -> Result<CtlMsg, String> {
     use crate::update::{attempt::Request, engine::Outcome, state::{self, By, Mode}, version::Release};
     let Some(up) = ctx.update.as_ref() else { return Err("this worker runs dat from a checkout without self-update".into()) };
     let to = match to {
@@ -175,15 +208,16 @@ async fn update(ctx: &Ctx, to: Option<String>, allow_downgrade: bool, now: bool)
     };
     let to = Release::parse(&to).map_err(|e| format!("{e:#}"))?;
     let mode = if now { Mode::Needed } else { Mode::Optional };
-    let (a, cancelled) = match up.request(Request { to, by: By::Owner, mode, allow_downgrade }).await? {
+    let (a, cancelled) = match up.request(Request { to, by: By::Owner, mode, allow_downgrade, confirmed_current }).await? {
         Outcome::Started(a) | Outcome::Upgraded(a) | Outcome::Same(a) => (a, false),
         Outcome::Cancelled(a) => (a, true),
+        Outcome::Confirm { warning, current } => return Ok(CtlMsg::Confirm { warning, current }),
     };
     let mut v = serde_json::to_value(&a).map_err(|e| e.to_string())?;
     if cancelled {
         v["cancelled"] = true.into();
     }
-    Ok(v)
+    Ok(CtlMsg::Attempt(v))
 }
 
 /// An attempt is being confirmed (tests wait for it).
@@ -288,11 +322,8 @@ async fn session(ctx: Arc<Ctx>, s: UnixStream) {
             };
             let _ = write_msg(&mut w, &answer).await;
         }
-        CtlMsg::Update { to, allow_downgrade, now } => {
-            let answer = match update(&ctx, to, allow_downgrade, now).await {
-                Ok(a) => CtlMsg::Attempt(a),
-                Err(why) => CtlMsg::Error(why),
-            };
+        CtlMsg::Update { to, allow_downgrade, now, confirmed_current } => {
+            let answer = update(&ctx, to, allow_downgrade, now, confirmed_current).await.unwrap_or_else(CtlMsg::Error);
             let _ = write_msg(&mut w, &answer).await;
         }
         _ => {

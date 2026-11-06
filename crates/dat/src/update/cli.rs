@@ -223,22 +223,29 @@ pub fn status_text(root: &Path, l: &Layout, sys: &dyn Systemd, json: bool) -> an
 }
 
 /// `dat worker update` (spec §9.2, §10.3): refuses in `repair`, resolves the target (`--to`, else `asked`, decision
-/// 17), runs the downgrade checks on it, and hands the connector that exact version.
+/// 17), and hands the connector that exact version; the connector's downgrade warning is asked here.
 pub async fn update_cli(root: &Path, to: Option<String>, allow_downgrade: bool, now: bool, yes: bool) -> anyhow::Result<String> {
     let layout = Layout::for_process()?;
     let mut ask = prompt;
     let ask = std::io::stdin().is_terminal().then_some(&mut ask as &mut (dyn FnMut(&str) -> bool + Send));
-    let request = |to: String| crate::worker::connector::ctl::request_update(root, Some(to), allow_downgrade, now);
+    let request = |to: String, confirmed: Option<String>| crate::worker::connector::ctl::request_update(root, Some(to), allow_downgrade, now, confirmed);
     update_in(&layout, to, allow_downgrade, yes, ask, request).await
 }
 
-/// `update_cli` over its seams: the y/N (`None`: no terminal) and the connector's request for the resolved target.
+/// How often a confirmation is asked again because the connector's `current` changed meanwhile.
+const CONFIRM_ROUNDS: usize = 3;
+
+/// `update_cli` over its seams: the y/N (`None`: no terminal) and the connector's request for the resolved target
+/// (with the `current` whose warning was confirmed). The local state read is a convenience (repair, `asked`, the
+/// missing `--allow-downgrade`): the warning is the connector's, decided on its own state under state.lock, and a
+/// `current` that changed between the answer and the resend is asked again.
 pub(crate) async fn update_in<F, Fut>(l: &Layout, to: Option<String>, allow_downgrade: bool, yes: bool,
-    ask: Option<&mut (dyn FnMut(&str) -> bool + Send)>, request: F) -> anyhow::Result<String>
+    mut ask: Option<&mut (dyn FnMut(&str) -> bool + Send)>, mut request: F) -> anyhow::Result<String>
 where
-    F: FnOnce(String) -> Fut,
-    Fut: std::future::Future<Output = anyhow::Result<serde_json::Value>>,
+    F: FnMut(String, Option<String>) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<crate::worker::connector::ctl::UpdateAnswer>>,
 {
+    use crate::worker::connector::ctl::UpdateAnswer;
     let s = read_state(l)?;
     if let Some(r) = &s.repair {
         bail!("{}", repair_text(r));
@@ -248,29 +255,35 @@ where
         None => bail!("no laptop has asked for a release yet: `dat worker update --to <version>`"),
     };
     if let Some(cur) = s.current.as_deref().map(version::Release::parse).transpose()? {
-        if target < cur {
-            if !allow_downgrade {
-                bail!("{target} is older than the installed {cur}: add --allow-downgrade");
-            }
-            if !yes && l.release_info(&cur).is_some_and(|i| !i.rollback_to_previous) {
-                let q = format!("{cur} doesn't allow going back: {target} can't read what {cur} wrote; update anyway? [y/N]");
-                match ask {
-                    Some(ask) => {
-                        if !ask(&q) {
-                            bail!("not updated");
-                        }
-                    }
-                    None => bail!("{cur} doesn't allow going back: {target} can't read what {cur} wrote; add --yes to update anyway"),
-                }
-            }
+        if target < cur && !allow_downgrade {
+            bail!("{target} is older than the installed {cur}: add --allow-downgrade");
         }
     }
-    let answer = request(target.as_str()).await?;
-    let a: state::Attempt = serde_json::from_value(answer.clone()).context("the connector's answer is no attempt")?;
-    if answer["cancelled"].as_bool() == Some(true) {
-        return Ok(format!("cancelled the update to {}", a.to));
+    let mut confirmed = None;
+    for _ in 0..CONFIRM_ROUNDS {
+        let (warning, current) = match request(target.as_str(), confirmed.take()).await? {
+            UpdateAnswer::Attempt(answer) => {
+                let a: state::Attempt = serde_json::from_value(answer.clone()).context("the connector's answer is no attempt")?;
+                if answer["cancelled"].as_bool() == Some(true) {
+                    return Ok(format!("cancelled the update to {}", a.to));
+                }
+                return Ok(attempt_line(&a));
+            }
+            UpdateAnswer::Confirm { warning, current } => (warning, current),
+        };
+        if !yes {
+            match ask.as_deref_mut() {
+                Some(ask) => {
+                    if !ask(&format!("{warning}; update anyway? [y/N]")) {
+                        bail!("not updated");
+                    }
+                }
+                None => bail!("{warning}; add --yes to update anyway"),
+            }
+        }
+        confirmed = Some(current);
     }
-    Ok(attempt_line(&a))
+    bail!("the installed release kept changing while you confirmed; run this again")
 }
 
 /// `dat worker update apply <id>`: the apply unit's command (decision 11). Its outcome goes to stderr, the unit's
@@ -331,6 +344,7 @@ fn verify_with(manifest: &Path, signature: &Path, version: &str, keys: &[PublicK
 mod tests {
     use super::*;
     use crate::update::testing::{manifest_for, TestKey};
+    use crate::worker::connector::ctl::UpdateAnswer;
 
     fn files(json: &[u8], sig: &str) -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();
@@ -578,39 +592,44 @@ mod tests {
         assert!(quiet.calls.lock().unwrap().is_empty());
     }
 
+    /// What a connector whose `current` (0.1.0) doesn't allow going back answers: a `Confirm` until the request names
+    /// that `current`.
+    fn connector(to: String, confirmed: Option<String>, current: &str) -> UpdateAnswer {
+        if confirmed.as_deref() != Some(current) {
+            return UpdateAnswer::Confirm { warning: format!("{current} doesn't allow going back: {to} can't read what {current} wrote"),
+                current: current.into() };
+        }
+        UpdateAnswer::Attempt(json!({"id": "1-0a0b0c0d", "to": to, "from": current, "step": "fetching", "mode": "optional", "by": "owner",
+            "started_at": 1}))
+    }
+
     #[tokio::test]
     async fn asked_based_downgrade_asks_first() {
-        use crate::update::manifest::ReleaseInfo;
         use crate::update::state::{self, State};
 
         let d = tempfile::tempdir().unwrap();
         let l = Layout { home: d.path().to_path_buf() };
         state::write(&l, &State { current: Some("0.1.0".into()), asked: Some("0.0.9".into()), ..Default::default() }).unwrap();
-        let cur = l.release(&version::Release::parse("0.1.0").unwrap());
-        std::fs::create_dir_all(&cur).unwrap();
-        let info = ReleaseInfo { version: "0.1.0".into(), proto: 3, min_updater: "0.0.0".into(), auto: true, rollback_to_previous: false };
-        std::fs::write(cur.join("release.json"), serde_json::to_vec(&info).unwrap()).unwrap();
-        let sent = std::sync::Mutex::new(Vec::<String>::new());
-        let request = |to: String| {
-            sent.lock().unwrap().push(to.clone());
-            async move {
-                Ok(json!({"id": "1-0a0b0c0d", "to": to, "from": "0.1.0", "step": "fetching", "mode": "optional", "by": "owner", "started_at": 1}))
-            }
+        let sent = std::sync::Mutex::new(Vec::<(String, Option<String>)>::new());
+        let request = |to: String, confirmed: Option<String>| {
+            sent.lock().unwrap().push((to.clone(), confirmed.clone()));
+            let answer = connector(to, confirmed, "0.1.0");
+            async move { Ok(answer) }
         };
 
-        // Without --allow-downgrade: refused before the connector hears of it.
+        // Without --allow-downgrade: refused before the connector hears of it (a local convenience).
         let e = update_in(&l, None, false, false, None, request).await.unwrap_err();
         assert!(format!("{e:#}").contains("0.0.9 is older than the installed 0.1.0: add --allow-downgrade"), "{e:#}");
         assert!(sent.lock().unwrap().is_empty());
 
-        // With it: the warning first; a no sends nothing.
+        // With it: the connector's warning is asked; a no sends no confirmation.
         let asked = std::sync::Mutex::new(Vec::<String>::new());
         let mut no = |q: &str| {
             asked.lock().unwrap().push(q.into());
             false
         };
         assert!(update_in(&l, None, true, false, Some(&mut no), request).await.is_err());
-        assert!(sent.lock().unwrap().is_empty());
+        assert_eq!(*sent.lock().unwrap(), [("0.0.9".to_string(), None)]);
         let mut yes = |q: &str| {
             asked.lock().unwrap().push(q.into());
             true
@@ -619,16 +638,43 @@ mod tests {
         let asked = asked.lock().unwrap().clone();
         assert_eq!(asked.len(), 2);
         assert!(asked[1].contains("0.1.0 doesn't allow going back") && asked[1].contains("[y/N]"), "{asked:?}");
-        // The exact target the owner said yes to, not whatever `asked` says later.
-        assert_eq!(*sent.lock().unwrap(), ["0.0.9"]);
+        // The exact target the owner said yes to, not whatever `asked` says later, confirmed for that `current`.
+        assert_eq!(sent.lock().unwrap()[1..], [("0.0.9".to_string(), None), ("0.0.9".to_string(), Some("0.1.0".to_string()))]);
         assert!(out.contains("updating to 0.0.9"), "{out}");
 
         // No terminal and no --yes: refused, naming the flag.
         let e = update_in(&l, None, true, false, None, request).await.unwrap_err();
-        assert!(format!("{e:#}").contains("--yes"), "{e:#}");
+        assert!(format!("{e:#}").contains("0.1.0 doesn't allow going back") && format!("{e:#}").contains("--yes"), "{e:#}");
         // --yes answers the warning.
+        sent.lock().unwrap().clear();
         update_in(&l, None, true, true, None, request).await.unwrap();
-        assert_eq!(sent.lock().unwrap().len(), 2);
+        assert_eq!(*sent.lock().unwrap(), [("0.0.9".to_string(), None), ("0.0.9".to_string(), Some("0.1.0".to_string()))]);
+    }
+
+    /// A commit between the owner's yes and the resend: the connector's `current` changed, so the owner is asked again.
+    #[tokio::test]
+    async fn a_commit_between_the_confirmation_and_the_send_asks_again() {
+        let d = tempfile::tempdir().unwrap();
+        let l = Layout { home: d.path().to_path_buf() };
+        let calls = std::sync::Mutex::new(0);
+        let request = |to: String, confirmed: Option<String>| {
+            let mut n = calls.lock().unwrap();
+            *n += 1;
+            let current = if *n == 1 { "0.3.0" } else { "0.4.0" };
+            let answer = connector(to, confirmed, current);
+            async move { Ok(answer) }
+        };
+        let asked = std::sync::Mutex::new(Vec::<String>::new());
+        let mut yes = |q: &str| {
+            asked.lock().unwrap().push(q.into());
+            true
+        };
+        let out = update_in(&l, Some("0.1.0".into()), true, false, Some(&mut yes), request).await.unwrap();
+        assert!(out.contains("updating to 0.1.0"), "{out}");
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!(asked[0].starts_with("0.3.0 doesn't allow going back") && asked[1].starts_with("0.4.0 doesn't allow going back"), "{asked:?}");
+        assert_eq!(*calls.lock().unwrap(), 3);
     }
 
     #[tokio::test]
@@ -637,9 +683,9 @@ mod tests {
 
         let d = tempfile::tempdir().unwrap();
         let l = Layout { home: d.path().to_path_buf() };
-        let request = |to: String| async move {
-            Ok(json!({"id": "1-0a0b0c0d", "to": to, "from": "0.1.0", "step": "fetching", "mode": "optional", "by": "owner",
-                "started_at": 1, "cancelled": true}))
+        let request = |to: String, _: Option<String>| async move {
+            Ok(UpdateAnswer::Attempt(json!({"id": "1-0a0b0c0d", "to": to, "from": "0.1.0", "step": "fetching", "mode": "optional", "by": "owner",
+                "started_at": 1, "cancelled": true})))
         };
         // Decision 17: no `--to`, no ask.
         let e = update_in(&l, None, false, false, None, request).await.unwrap_err();
@@ -650,7 +696,7 @@ mod tests {
         // `repair`: refused with the fix, the connector never asked.
         state::write(&l, &State { current: Some("0.2.0".into()), repair: Some(Repair { version: "0.2.0".into(), why: "no marker".into() }),
             ..Default::default() }).unwrap();
-        let never = |_: String| async { Err(anyhow::anyhow!("the connector was asked")) };
+        let never = |_: String, _: Option<String>| async { Err(anyhow::anyhow!("the connector was asked")) };
         let e = update_in(&l, Some("0.3.0".into()), false, false, None, never).await.unwrap_err();
         assert!(format!("{e:#}").contains("run `dat worker setup --local` from a release tarball"), "{e:#}");
     }
