@@ -82,7 +82,18 @@ pub fn since(tx: &Transaction, org: &str, since: i64) -> rusqlite::Result<Vec<Au
     rows.collect()
 }
 
-/// Events whose actor is one of `token_ids`, oldest first.
+/// Events whose actor is any token of `handle` (live or not), oldest first. A subquery, not one bound value per
+/// token: a handle can hold more tokens than SQLite binds in one statement.
+pub fn by_handle(tx: &Transaction, org: &str, handle: &str) -> rusqlite::Result<Vec<AuditEvent>> {
+    let mut st = tx.prepare(&format!(
+        "SELECT {COLUMNS} FROM audit WHERE org = ?1
+         AND actor IN (SELECT id FROM tokens WHERE org = ?1 AND handle = ?2) ORDER BY id"
+    ))?;
+    let rows = st.query_map(params![org, handle], event)?;
+    rows.collect()
+}
+
+/// Events whose actor is one of `token_ids` (a few; see `by_handle` for a whole handle), oldest first.
 pub fn by_actors(
     tx: &Transaction,
     org: &str,

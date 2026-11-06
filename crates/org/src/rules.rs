@@ -723,7 +723,10 @@ fn revoke_compromised(
     };
     mark_revoked(tx, org, &revoked, now)?;
     let cleared_marks = crate::marks::clear_set_by(tx, org, &scope_ids)?;
-    let actions = audit::by_actors(tx, org, &scope_ids)?;
+    let actions = match target.kind {
+        Kind::Member => audit::by_handle(tx, org, &target.handle)?,
+        Kind::Machine => audit::by_actors(tx, org, &scope_ids)?,
+    };
     let no_admin_left = live_admins(tx, org, now)?.is_empty();
     audit::write(
         tx,
@@ -1487,6 +1490,43 @@ mod tests {
             ("token.revoked_compromised", admin.token_id.as_str())
         );
         assert_eq!(last.detail["revoked"], serde_json::json!([succ.id]));
+    }
+
+    #[test]
+    fn a_compromised_revoke_covers_a_handle_with_more_tokens_than_sqlite_binds() {
+        let (db, org, admin, _) = fixture();
+        let a1 = mint_member(&db, &admin, "alice", false);
+        // Past SQLite's default bound-parameter limit (32 766): what a stolen token minting successors reaches.
+        const N: usize = 33_000;
+        db.tx_now(|tx| {
+            let mut st = tx.prepare(
+                "INSERT INTO tokens (id, org, handle, kind, scopes, hash, created_by, created_at, revoked_at)
+                 VALUES (?1, ?2, 'alice', 'member', '[\"store\"]', ?1, ?3, ?4, ?4)",
+            )?;
+            for i in 0..N {
+                st.execute(params![format!("told{i:09}"), org, a1.id, T0])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let thief = caller_of(&db, &a1);
+        let succ = db
+            .tx_now(|tx| mint_self(tx, &thief, &SelfRequest::default(), T0))
+            .unwrap();
+        let r = db
+            .tx_now(|tx| revoke(tx, &admin, &a1.id, true, T0 + 1))
+            .expect("the cascade commits");
+        assert_eq!(r.revoked, vec![a1.id.clone(), succ.id.clone()]);
+        assert_eq!(
+            r.actions
+                .iter()
+                .map(|e| (e.kind.as_str(), e.subject.as_str()))
+                .collect::<Vec<_>>(),
+            [("token.self", succ.id.as_str())]
+        );
+        for t in [&a1.token, &succ.token] {
+            assert!(db.tx_now(|tx| authenticate(tx, t, T0 + 2)).is_err());
+        }
     }
 
     #[test]
