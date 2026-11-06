@@ -78,9 +78,12 @@ pub struct Limits {
     /// caps), so a flood never holds off the relay's admission fetch. Past both, a connection waits in the
     /// listen backlog.
     pub relay_reserve: usize,
-    /// Requests served at once from one source IP, the relay's excepted; one more gets `503 busy`. Behind a
-    /// reverse proxy on loopback this caps all of the proxy's traffic together.
+    /// Requests served at once from one client IP, the relay's excepted; one more gets `503 busy`.
     pub max_per_ip: usize,
+    /// Reverse proxies (`serve --trusted-proxy`, none by default). From one of these, the client IP is the last
+    /// `X-Forwarded-For` entry, the one that proxy appended; from any other peer the header is never read. Without
+    /// it, behind a proxy on loopback, `max_per_ip` would cap all public traffic together.
+    pub trusted_proxies: Vec<std::net::IpAddr>,
 }
 
 #[cfg(feature = "server")]
@@ -93,6 +96,7 @@ impl Default for Limits {
             max_connections: 1024,
             relay_reserve: 16,
             max_per_ip: 32,
+            trusted_proxies: Vec::new(),
         }
     }
 }
@@ -328,6 +332,72 @@ mod tests {
         let out = read_all(&mut s, Duration::from_secs(5)).await;
         assert!(out.starts_with("HTTP/1.1 408"), "{out}");
         assert!(out.contains("the request body took too long"), "{out}");
+        task.abort();
+    }
+
+    /// A held slow body with `x-forwarded-for: <xff>`.
+    async fn slow_body_via(addr: &str, xff: &str) -> TcpStream {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let head = format!(
+            "POST /v1/tokens HTTP/1.1\r\nhost: x\r\nx-forwarded-for: {xff}\r\ncontent-type: application/json\r\ncontent-length: 10000\r\n\r\n{{"
+        );
+        s.write_all(head.as_bytes()).await.unwrap();
+        s
+    }
+
+    /// The status line of a whoami with `x-forwarded-for: <xff>`.
+    async fn whoami_via(addr: &str, token: &str, xff: &str) -> String {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /v1/whoami HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {token}\r\nx-forwarded-for: {xff}\r\nconnection: close\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut b = [0u8; 12];
+        tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut b))
+            .await
+            .expect("answered")
+            .unwrap();
+        String::from_utf8_lossy(&b).into_owned()
+    }
+
+    #[tokio::test]
+    async fn x_forwarded_for_is_ignored_from_an_untrusted_peer() {
+        // 127.0.0.2 is trusted, the test's peer 127.0.0.1 isn't.
+        let (addr, token, task) = start(Limits {
+            max_per_ip: 1,
+            trusted_proxies: vec!["127.0.0.2".parse().unwrap()],
+            ..Limits::default()
+        })
+        .await;
+        let held = slow_body_via(&addr, "10.0.0.1").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(whoami_via(&addr, &token, "10.0.0.2").await, "HTTP/1.1 503");
+        drop(held);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn behind_a_trusted_proxy_each_forwarded_ip_has_its_own_cap() {
+        let (addr, token, task) = start(Limits {
+            max_per_ip: 1,
+            trusted_proxies: vec!["127.0.0.1".parse().unwrap()],
+            ..Limits::default()
+        })
+        .await;
+        let held = slow_body_via(&addr, "10.0.0.1").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(whoami_via(&addr, &token, "10.0.0.2").await, "HTTP/1.1 200");
+        assert_eq!(whoami_via(&addr, &token, "10.0.0.1").await, "HTTP/1.1 503");
+        // Only the last entry, the one the proxy appended, counts: a client's own entries are ignored.
+        assert_eq!(
+            whoami_via(&addr, &token, "10.0.0.2, 10.0.0.1").await,
+            "HTTP/1.1 503"
+        );
+        assert_eq!(
+            whoami_via(&addr, &token, "10.0.0.1, 10.0.0.3").await,
+            "HTTP/1.1 200"
+        );
+        drop(held);
         task.abort();
     }
 

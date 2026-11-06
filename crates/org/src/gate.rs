@@ -41,6 +41,7 @@ pub(crate) struct Gate {
     general: Arc<Semaphore>,
     per_ip: Mutex<HashMap<IpAddr, usize>>,
     max_per_ip: usize,
+    trusted_proxies: Vec<IpAddr>,
     body_read_timeout: Duration,
 }
 
@@ -51,6 +52,7 @@ impl Gate {
             general: Arc::new(Semaphore::new(limits.max_connections.max(1))),
             per_ip: Mutex::new(HashMap::new()),
             max_per_ip: limits.max_per_ip.max(1),
+            trusted_proxies: limits.trusted_proxies.clone(),
             body_read_timeout: limits.body_read_timeout,
         })
     }
@@ -63,6 +65,25 @@ impl Gate {
         };
         (path == wire::ADMISSION_PATH || path == wire::USAGE_PATH)
             && relay::key_ok(key, &api::bearer_token(req.headers()))
+    }
+
+    /// The client IP: the TCP peer, or, when that is a trusted proxy, the last `X-Forwarded-For` entry (the one
+    /// the proxy appended; earlier entries come from the client). A trusted proxy's request without a parseable
+    /// last entry counts as the proxy's own.
+    fn client_ip(&self, req: &Request) -> Option<IpAddr> {
+        let peer = req.extensions().get::<Peer>()?.0;
+        if !self.trusted_proxies.contains(&peer) {
+            return Some(peer);
+        }
+        let last = req
+            .headers()
+            .get_all("x-forwarded-for")
+            .iter()
+            .next_back()
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.rsplit(',').next())
+            .and_then(|v| v.trim().parse().ok());
+        Some(last.unwrap_or(peer))
     }
 
     /// A slot for a request from `ip`, or None when the service or that IP is at its cap.
@@ -110,8 +131,7 @@ pub(crate) async fn admit(gate: Arc<Gate>, mut req: Request, next: Next) -> Resp
     let _slot = if gate.is_relay(&req) {
         None
     } else {
-        let ip = req.extensions().get::<Peer>().map(|p| p.0);
-        match gate.admit(ip) {
+        match gate.admit(gate.client_ip(&req)) {
             Some(slot) => Some(slot),
             None => {
                 let mut r = Fail(Refusal {

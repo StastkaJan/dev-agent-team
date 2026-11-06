@@ -29,6 +29,10 @@ enum Cmd {
         /// The relay service key file (`dat-org admin relay-key`); without it the relay endpoints answer 404.
         #[arg(long)]
         relay_key_file: Option<PathBuf>,
+        /// A reverse proxy's address (repeatable; none by default). Only from these is the client IP taken from
+        /// the last X-Forwarded-For entry, for the per-IP request cap.
+        #[arg(long = "trusted-proxy", value_name = "IP")]
+        trusted_proxy: Vec<std::net::IpAddr>,
     },
     /// The operator's commands, on the database file directly.
     Admin(AdminArgs),
@@ -100,7 +104,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             listen,
             db,
             relay_key_file,
-        } => serve(&listen, db, relay_key_file),
+            trusted_proxy,
+        } => serve(&listen, db, relay_key_file, trusted_proxy),
         Cmd::Admin(a) => {
             let out = run_admin(a)?;
             print!("{out}");
@@ -140,7 +145,12 @@ fn run_admin(a: AdminArgs) -> anyhow::Result<String> {
     }
 }
 
-fn serve(listen: &str, db: PathBuf, relay_key_file: Option<PathBuf>) -> anyhow::Result<()> {
+fn serve(
+    listen: &str,
+    db: PathBuf,
+    relay_key_file: Option<PathBuf>,
+    trusted_proxies: Vec<std::net::IpAddr>,
+) -> anyhow::Result<()> {
     let relay_key = relay_key_file
         .as_deref()
         .map(admin::read_relay_key)
@@ -153,13 +163,17 @@ fn serve(listen: &str, db: PathBuf, relay_key_file: Option<PathBuf>) -> anyhow::
             .with_context(|| format!("listening on {listen}"))?;
         // The first line on stderr: tests and operators read the bound address from it.
         eprintln!("dat-org listening on {}", listener.local_addr()?);
+        let limits = dat_org::Limits {
+            trusted_proxies,
+            ..dat_org::Limits::default()
+        };
         let cfg = Config {
             db,
             relay_key,
             clock: clock::system_clock(),
         };
         tokio::select! {
-            r = dat_org::serve(listener, cfg) => r,
+            r = dat_org::serve_with(listener, cfg, limits) => r,
             _ = shutdown() => Ok(()),
         }
     })
