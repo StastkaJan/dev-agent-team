@@ -1007,7 +1007,14 @@ pub(crate) async fn serve_with(root: &Path, listen: Listen, tuning: Tuning, read
     let dir = files::dir(root);
     store::ensure_dir(&dir)?;
     let key = Keypair::load_or_create(&files::key_path(root))?;
-    let relay = files::relay(root)?;
+    // Decision 9: a token (a hand-edited relay.json) goes only to wss:// or a loopback ws://; else no relay loop.
+    let relay = files::relay(root)?.filter(|cfg| {
+        let refused = cfg.token.is_some() && cli::token_url_ok(&cfg.url).is_err();
+        if refused {
+            log("relay.json has a token for a non-wss URL; run `dat worker connector relay init <wss url> --force`");
+        }
+        !refused
+    });
     let (listeners, addrs) = match listen {
         Listen::Bound(l) => (l, vec![]),
         Listen::FromProfile => (vec![], files::listen(root)?),
@@ -1422,6 +1429,20 @@ mod tests {
         assert!(e.to_string().starts_with("nothing to serve"), "{e:#}");
     }
 
+    /// Decision 9: a hand-edited relay.json with a token on a non-wss URL starts no relay loop; with no
+    /// direct listener either, the connector fails as one with nothing to serve.
+    #[tokio::test]
+    async fn a_refused_token_url_without_direct_listeners_fails() {
+        let d = tempfile::tempdir().unwrap();
+        let secret = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, dat_remote::noise::random32());
+        let cfg = files::RelayCfg { url: "ws://relay.example".into(), secret, token: Some(dat_org::token::new_token("oaaaaaaaaaaaa")),
+                                    token_id: None, token_expires_at: None };
+        files::write_relay(d.path(), &cfg).unwrap();
+        let e = tokio::time::timeout(Duration::from_secs(5), serve(d.path(), Listen::FromProfile, Tuning::default())).await.unwrap().unwrap_err();
+        assert!(e.to_string().starts_with("nothing to serve"), "{e:#}");
+        assert!(!format!("{e:#}").contains(cfg.token.as_deref().unwrap()));
+    }
+
     /// A revocation's entry point (Tasks 5-6): the key's pumps close with 4401, and `sever`
     /// returns once the daemon ended the key's sessions, long before its drain limit.
     #[tokio::test]
@@ -1609,7 +1630,7 @@ mod tests {
     #[test]
     fn an_endpoints_code_has_no_secret_and_is_allowed_with_a_controller() {
         let d = tempfile::tempdir().unwrap();
-        cli::relay_init(d.path(), "ws://127.0.0.1:9", false).unwrap();
+        cli::relay_init(d.path(), "ws://127.0.0.1:9", false, None).unwrap();
         Records { dir: &files::dir(d.path()), file: files::CONTROLLERS }.add("old", &[1; 32], 1).unwrap();
         let o = cli::PairOpts { replace: false, endpoints_only: true, direct: Some("10.0.0.2:7790".into()), json: true };
         let c = cli::make_code(d.path(), &o, 0).unwrap();
@@ -2116,7 +2137,7 @@ mod tests {
     #[tokio::test]
     async fn a_running_older_daemon_is_reported_not_waited_on() {
         let d = tempfile::tempdir().unwrap();
-        cli::relay_init(d.path(), "ws://127.0.0.1:9", false).unwrap();
+        cli::relay_init(d.path(), "ws://127.0.0.1:9", false, None).unwrap();
         let daemon = crate::worker::testing::old_daemon(d.path(), 2);
         assert!(matches!(probe_daemon(d.path()).await, DaemonSeen::Speaks(2, _)));
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2155,7 +2176,7 @@ mod tests {
     #[tokio::test]
     async fn controllers_changed_is_answered_while_the_connector_waits_for_its_daemon() {
         let d = tempfile::tempdir().unwrap();
-        cli::relay_init(d.path(), "ws://127.0.0.1:9", false).unwrap();
+        cli::relay_init(d.path(), "ws://127.0.0.1:9", false, None).unwrap();
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let root = d.path().to_path_buf();
         let h = tokio::spawn(async move { serve(&root, Listen::Bound(vec![l]), Tuning { daemon_poll: Duration::from_millis(50), ..Tuning::default() }).await });
@@ -2565,7 +2586,7 @@ mod tests {
         let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("ws://{}", dead.local_addr().unwrap());
         drop(dead);
-        cli::relay_init(&fx.path, &url, false).unwrap();
+        cli::relay_init(&fx.path, &url, false, None).unwrap();
         let _d = fx.daemon("0.2.0").await;
         // The connector serves through the relay alone, which never answers.
         let (root, up) = (fx.path.clone(), fx.up.clone());

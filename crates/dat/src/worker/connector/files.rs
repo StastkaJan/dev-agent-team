@@ -39,8 +39,14 @@ const USED: &str = "pairing-used.json";
 pub struct RelayCfg {
     pub url: String,
     pub secret: String,
+    /// The machine token, sent only as `Authorization: Bearer` to the relay (spec §7.5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+    /// From a JSON token file (decision 1); unknown for a bare token line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_expires_at: Option<i64>,
 }
 
 impl RelayCfg {

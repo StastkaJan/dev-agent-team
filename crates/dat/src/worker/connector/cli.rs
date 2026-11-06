@@ -1,4 +1,4 @@
-//! `dat worker connector relay init|show|rekey`, `dat worker pair` and `dat worker controllers`,
+//! `dat worker connector relay init|token|show|rekey`, `dat worker pair` and `dat worker controllers`,
 //! run on the worker (spec §5.2, §5.5, §5.6, §10.3).
 use super::{ctl, files};
 use crate::worker::paircode::WorkerCode;
@@ -10,24 +10,152 @@ use dat_remote::server::store;
 use std::path::Path;
 use std::time::Duration;
 
-/// A fresh room secret for `url`, kept private (0600). An existing relay stays unless `force`; a
-/// token stays across `force`.
-pub fn relay_init(root: &Path, url: &str, force: bool) -> Result<String> {
+/// The longest token file read, stdin included: a JSON token file is a few hundred bytes.
+const TOKEN_FILE_MAX: u64 = 64 * 1024;
+
+/// A member handle never starts with this; a machine handle always does (crates/org's rules).
+const MACHINE_HANDLE: &str = "machine-";
+
+/// A token file's content: `-` is stdin (decision 1). Refuses a member token (decision 10). A bare token
+/// line carries no handle, so it can't be told apart here: it is taken as a machine token, and the relay
+/// admits only a machine token with the relay scope (4411 otherwise). Errors never quote the file.
+pub fn read_token_arg(path: &Path) -> Result<dat_org::wire::TokenFile> {
+    use std::io::Read as _;
+    let stdin = path == Path::new("-");
+    let name = if stdin { "stdin".to_string() } else { path.display().to_string() };
+    let mut text = String::new();
+    let read = if stdin {
+        std::io::stdin().take(TOKEN_FILE_MAX + 1).read_to_string(&mut text)
+    } else {
+        std::fs::File::open(path).and_then(|f| f.take(TOKEN_FILE_MAX + 1).read_to_string(&mut text))
+    };
+    read.map_err(|e| anyhow!("{name}: {e}"))?;
+    if text.len() as u64 > TOKEN_FILE_MAX {
+        bail!("{name}: too long for a token file");
+    }
+    // serde quotes a value of the wrong type in its message: say where, never what.
+    if text.trim_start().starts_with('{') {
+        if let Err(e) = serde_json::from_str::<dat_org::wire::TokenFile>(text.trim()) {
+            bail!("{name}: not a token file (JSON {:?} error at line {}, column {})", e.classify(), e.line(), e.column());
+        }
+    }
+    let tf = dat_org::token::read_token_file(&text).map_err(|e| anyhow!("{name}: {e}"))?;
+    check_token(&tf).map_err(|e| anyhow!("{name}: {e}"))?;
+    Ok(tf)
+}
+
+/// A well-formed token that is no member's (decision 10).
+fn check_token(tf: &dat_org::wire::TokenFile) -> Result<()> {
+    if dat_org::token::org_of(&tf.token).is_none() {
+        bail!("not a dat org token (dat_org_<org>_<secret>)");
+    }
+    if tf.handle.as_deref().is_some_and(|h| !h.starts_with(MACHINE_HANDLE)) {
+        bail!("a member token belongs on a laptop: `dat org login`; this worker needs a machine token \
+               (`dat org token create --handle <name> --machine --out <f>`)");
+    }
+    Ok(())
+}
+
+/// What to print once a token from `path` is stored: the file is no longer needed (not for stdin).
+pub fn token_file_note(path: &Path) -> Option<String> {
+    (path != Path::new("-")).then(|| format!("delete {}: the token now lives in relay.json", path.display()))
+}
+
+/// Decision 9: Ok for `wss://`, or `ws://` to a loopback host (`127.0.0.1`, `[::1]`, `localhost`).
+pub fn token_url_ok(url: &str) -> Result<()> {
     dat_remote::endpoint::check_relay_url(url)?;
+    if url.starts_with("wss://") {
+        return Ok(());
+    }
+    let authority = url.strip_prefix("ws://").unwrap_or_default().split('/').next().unwrap_or_default();
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(v6) => match v6.split_once(']') {
+            Some((h, rest)) => (format!("[{h}]"), rest),
+            None => (String::new(), ""),
+        },
+        None => match authority.find(':') {
+            Some(i) => (authority[..i].to_string(), &authority[i..]),
+            None => (authority.to_string(), ""),
+        },
+    };
+    let port_ok = port.is_empty() || port.strip_prefix(':').is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    let loopback = ["127.0.0.1", "[::1]"].contains(&host.as_str()) || host.eq_ignore_ascii_case("localhost");
+    if !(loopback && port_ok) {
+        bail!("a relay token travels only over wss:// (or ws:// to 127.0.0.1, [::1] or localhost)");
+    }
+    Ok(())
+}
+
+/// The stored token's line: its id and expiry, never the token.
+fn token_line(cfg: &files::RelayCfg) -> String {
+    let exp = dat_org::day::rfc3339;
+    match (&cfg.token_id, cfg.token_expires_at) {
+        (Some(id), Some(at)) => format!("token {id}, expires {}", exp(at)),
+        (Some(id), None) => format!("token {id}, no expiry"),
+        (None, Some(at)) => format!("token id unknown, expires {}", exp(at)),
+        (None, None) => "token id and expiry unknown (the file held only the token)".into(),
+    }
+}
+
+/// The stored relay as `relay init|token|show` print it: the token's line, or the relay's `--allow-room`
+/// (decision 3).
+fn relay_lines(cfg: &files::RelayCfg, room: &str) -> String {
+    let access = if cfg.token.is_some() { token_line(cfg) } else { format!("on the relay: --allow-room {room}") };
+    format!("relay {}\nroom {room}\n{access}", cfg.url)
+}
+
+/// A fresh room secret for `url`, kept private (0600). An existing relay stays unless `force`; a
+/// token stays across `force` (with its id and expiry) unless `token` is a new one (decision 3).
+/// A stored token needs a URL `token_url_ok` takes (decision 9).
+pub fn relay_init(root: &Path, url: &str, force: bool, token: Option<&dat_org::wire::TokenFile>) -> Result<String> {
+    dat_remote::endpoint::check_relay_url(url)?;
+    if let Some(tf) = token {
+        check_token(tf)?;
+    }
     let url = url.trim_end_matches('/');
     dat_remote::server::store::ensure_dir(&files::dir(root))?;
-    let _l = dat_remote::server::store::lock(&files::dir(root))?;
-    let old = files::relay(root)?;
-    if let (Some(old), false) = (&old, force) {
-        let room = old.room().unwrap_or_else(|_| "?".into());
-        bail!("a relay is set already (room {room}); --force makes a new room, and every laptop then needs \
-               `dat worker add <name> --update-endpoints <code>` from `dat worker pair --endpoints`");
-    }
-    let secret = URL_SAFE_NO_PAD.encode(dat_remote::noise::random32());
-    let cfg = files::RelayCfg { url: url.to_string(), secret, token: old.and_then(|o| o.token) };
-    let room = cfg.room()?;
-    files::write_relay(root, &cfg)?;
-    Ok(format!("relay {url}\nroom {room}\non the relay: --allow-room {room}\n{}", restart_connector(&real_systemd())))
+    let shown = {
+        let _l = dat_remote::server::store::lock(&files::dir(root))?;
+        let old = files::relay(root)?;
+        if let (Some(old), false) = (&old, force) {
+            let room = old.room().unwrap_or_else(|_| "?".into());
+            bail!("a relay is set already (room {room}); --force makes a new room, and every laptop then needs \
+                   `dat worker add <name> --update-endpoints <code>` from `dat worker pair --endpoints`");
+        }
+        let (token, token_id, token_expires_at) = match (token, old) {
+            (Some(tf), _) => (Some(tf.token.clone()), tf.id.clone(), tf.expires_at),
+            (None, Some(o)) => (o.token, o.token_id, o.token_expires_at),
+            (None, None) => (None, None, None),
+        };
+        if token.is_some() {
+            token_url_ok(url)?;
+        }
+        let secret = URL_SAFE_NO_PAD.encode(dat_remote::noise::random32());
+        let cfg = files::RelayCfg { url: url.to_string(), secret, token, token_id, token_expires_at };
+        let room = cfg.room()?;
+        files::write_relay(root, &cfg)?;
+        relay_lines(&cfg, &room)
+    };
+    Ok(format!("{shown}\n{}", restart_connector(&real_systemd())))
+}
+
+/// Replaces the token, keeps the URL, room and secret, and restarts the connector (decision 4).
+pub fn relay_token(root: &Path, token: &dat_org::wire::TokenFile) -> Result<String> {
+    check_token(token)?;
+    let shown = {
+        let _l = dat_remote::server::store::lock(&files::dir(root))?;
+        let Some(mut cfg) = files::relay(root)? else {
+            bail!("no relay configured: run `dat worker connector relay init <url> --token-file <f>` first");
+        };
+        token_url_ok(&cfg.url)?;
+        let room = cfg.room()?;
+        cfg.token = Some(token.token.clone());
+        cfg.token_id = token.id.clone();
+        cfg.token_expires_at = token.expires_at;
+        files::write_relay(root, &cfg)?;
+        relay_lines(&cfg, &room)
+    };
+    Ok(format!("{shown}\n{}", restart_connector(&real_systemd())))
 }
 
 use crate::update::layout::{Install, Layout};
@@ -237,19 +365,42 @@ pub async fn rekey(root: &Path, keep_ops: bool, yes: bool) -> Result<String> {
     Ok(out.join("\n"))
 }
 
-/// The URL, the room and the last relay event; never the secret or the token.
+/// The longest relay event `relay show` prints, in characters (the connector writes it, from a relay's
+/// close reason).
+const EVENT_MAX: usize = 160;
+
+/// What to do about a relay close, by its code (spec §8).
+fn close_fix(code: u64) -> Option<&'static str> {
+    Some(match code {
+        4411 => "an org admin mints a new machine token; then `dat worker connector relay token --token-file <f>`",
+        4412 => "none needed; the relay can't reach its org service, and the connector retries every 60 s",
+        4402 => "too many rooms for this token or org: stop another connector using it, or ask an org admin",
+        _ => return None,
+    })
+}
+
+/// URL, room, the token's id and expiry (never the token), and the last close with its fix; never the
+/// secret.
 pub fn relay_show(root: &Path) -> Result<String> {
     let Some(cfg) = files::relay(root)? else {
         bail!("no relay configured: run `dat worker connector relay init <url>`");
     };
     let room = cfg.room()?;
-    let mut out = format!("relay {}\nroom {room}\non the relay: --allow-room {room}", cfg.url);
+    let mut out = relay_lines(&cfg, &room);
     if let Ok(b) = std::fs::read(files::dir(root).join("connector-state.json")) {
         if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&b) {
             let r = &v["relay"];
             if let Some(event) = r["event"].as_str() {
+                let event = crate::worker::cli::field(event);
+                let event = match event.char_indices().nth(EVENT_MAX) {
+                    Some((at, _)) => format!("{}…", &event[..at]),
+                    None => event,
+                };
                 let at = r["at"].as_i64().map_or("?".to_string(), |t| t.to_string());
                 out.push_str(&format!("\nlast relay event: {event} at {at}"));
+                if let Some(fix) = r["code"].as_u64().and_then(close_fix) {
+                    out.push_str(&format!("\nfix: {fix}"));
+                }
             }
         }
     }
@@ -624,19 +775,144 @@ mod tests {
     #[test]
     fn relay_init_makes_a_room_and_show_never_prints_the_secret() {
         let d = tempfile::tempdir().unwrap();
-        let out = relay_init(d.path(), "wss://relay.example/", false).unwrap();
+        let out = relay_init(d.path(), "wss://relay.example/", false, None).unwrap();
         let cfg = super::super::files::relay(d.path()).unwrap().unwrap();
         assert_eq!(cfg.url, "wss://relay.example");
         let room = cfg.room().unwrap();
         assert!(out.contains(&format!("--allow-room {room}")), "{out}");
-        assert!(relay_init(d.path(), "wss://relay.example", false).unwrap_err().to_string().contains("--force"));
+        assert!(relay_init(d.path(), "wss://relay.example", false, None).unwrap_err().to_string().contains("--force"));
         let shown = relay_show(d.path()).unwrap();
         assert!(shown.contains(&room) && !shown.contains(&cfg.secret), "{shown}");
-        let again = relay_init(d.path(), "wss://relay.example", true).unwrap();
+        let again = relay_init(d.path(), "wss://relay.example", true, None).unwrap();
         assert!(!again.contains(&room), "--force makes a new room");
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(d.path().join("data/worker/relay.json")).unwrap().permissions().mode() & 0o777, 0o600);
         assert!(again.contains("restart the connector (`dat worker connector serve`)"), "tests never run systemctl: {again}");
+    }
+
+    fn token_file(expires_at: Option<i64>) -> dat_org::wire::TokenFile {
+        dat_org::wire::TokenFile { token: dat_org::token::new_token("oaaaaaaaaaaaa"), id: Some("tabcdefghijkl".into()),
+                                   org_id: Some("oaaaaaaaaaaaa".into()), handle: Some("machine-desk".into()), expires_at }
+    }
+
+    #[test]
+    fn init_with_a_token_keeps_it_and_prints_no_allow_room() {
+        let d = tempfile::tempdir().unwrap();
+        let tf = token_file(Some(1_900_000_000));
+        let out = relay_init(d.path(), "wss://relay.example", false, Some(&tf)).unwrap();
+        assert!(!out.contains("--allow-room") && out.contains("token tabcdefghijkl"), "{out}");
+        let cfg = files::relay(d.path()).unwrap().unwrap();
+        assert_eq!((cfg.token.as_deref(), cfg.token_id.as_deref(), cfg.token_expires_at), (Some(tf.token.as_str()), Some("tabcdefghijkl"), Some(1_900_000_000)));
+        // --force makes a new room and keeps the token with its id and expiry.
+        let room = cfg.room().unwrap();
+        relay_init(d.path(), "wss://relay.example", true, None).unwrap();
+        let again = files::relay(d.path()).unwrap().unwrap();
+        assert_ne!(again.room().unwrap(), room);
+        assert_eq!((again.token, again.token_id, again.token_expires_at), (cfg.token, cfg.token_id, cfg.token_expires_at));
+        // A new token file on --force replaces the token, its id and its expiry.
+        let other = dat_org::wire::TokenFile { id: None, expires_at: None, ..token_file(None) };
+        relay_init(d.path(), "wss://relay.example", true, Some(&other)).unwrap();
+        let third = files::relay(d.path()).unwrap().unwrap();
+        assert_eq!((third.token.as_deref(), third.token_id, third.token_expires_at), (Some(other.token.as_str()), None, None));
+    }
+
+    #[test]
+    fn a_token_travels_only_over_wss_or_loopback() {
+        let d = tempfile::tempdir().unwrap();
+        let e = relay_init(d.path(), "ws://relay.example", false, Some(&token_file(None))).unwrap_err().to_string();
+        assert!(e.contains("wss://"), "{e}");
+        assert!(files::relay(d.path()).unwrap().is_none());
+        relay_init(d.path(), "ws://127.0.0.1:9", false, Some(&token_file(None))).unwrap(); // loopback: tests, local operator
+        assert!(relay_init(d.path(), "ws://relay.example", true, None).is_err(), "--force keeping a token onto ws://");
+        let plain = tempfile::tempdir().unwrap();
+        relay_init(plain.path(), "ws://relay.example", false, None).unwrap(); // token-free self-hosted: unchanged
+        assert!(relay_token(plain.path(), &token_file(None)).is_err(), "a token onto an existing ws:// relay");
+        for ok in ["wss://relay.example", "ws://localhost:7", "ws://[::1]:7/x", "ws://127.0.0.1"] {
+            assert!(token_url_ok(ok).is_ok(), "{ok}");
+        }
+        for bad in ["ws://relay.example", "ws://127.0.0.1.evil.example", "ws://localhost.evil:7", "ws://10.0.0.1:7", "ws://user@relay.example"] {
+            assert!(token_url_ok(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_member_token_file_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("alice.token");
+        let tf = dat_org::wire::TokenFile { handle: Some("alice".into()), ..token_file(None) };
+        std::fs::write(&p, serde_json::to_vec(&tf).unwrap()).unwrap();
+        assert!(read_token_arg(&p).unwrap_err().to_string().contains("dat org login"));
+        let machine = token_file(None);
+        std::fs::write(&p, serde_json::to_vec(&machine).unwrap()).unwrap();
+        assert_eq!(read_token_arg(&p).unwrap().token, machine.token);
+    }
+
+    #[test]
+    fn a_token_file_error_never_echoes_the_file() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("t");
+        let secret = dat_org::token::new_token("oaaaaaaaaaaaa");
+        // A value of the wrong type: serde would quote it in its message.
+        std::fs::write(&p, format!(r#"{{"token":"{secret}","expires_at":"{secret}"}}"#)).unwrap();
+        let e = format!("{:#}", read_token_arg(&p).unwrap_err());
+        assert!(!e.contains(&secret) && e.contains(&p.display().to_string()), "{e}");
+        assert!(format!("{:#}", read_token_arg(&d.path().join("missing")).unwrap_err()).contains("missing"));
+    }
+
+    #[test]
+    fn relay_token_keeps_the_room_and_secret() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(relay_token(d.path(), &token_file(None)).unwrap_err().to_string().contains("relay init"));
+        relay_init(d.path(), "wss://relay.example", false, Some(&token_file(None))).unwrap();
+        let before = files::relay(d.path()).unwrap().unwrap();
+        let new = dat_org::wire::TokenFile { id: Some("tnewnewnewnew".into()), ..token_file(Some(2_000_000_000)) };
+        let out = relay_token(d.path(), &new).unwrap();
+        assert!(out.contains("restart the connector"), "{out}");
+        assert!(!out.contains(&new.token), "{out}");
+        let after = files::relay(d.path()).unwrap().unwrap();
+        assert_eq!((after.secret, after.url), (before.secret, before.url));
+        assert_eq!((after.token, after.token_id.as_deref()), (Some(new.token.clone()), Some("tnewnewnewnew")));
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(files::dir(d.path()).join("relay.json")).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn show_names_the_token_and_the_last_close_with_its_fix_but_never_secrets() {
+        let d = tempfile::tempdir().unwrap();
+        let tf = token_file(Some(1_900_000_000));
+        relay_init(d.path(), "wss://relay.example", false, Some(&tf)).unwrap();
+        std::fs::write(files::dir(d.path()).join("connector-state.json"),
+            r#"{"relay":{"event":"closed 4411 token invalid, expired or revoked","code":4411,"at":5}}"#).unwrap();
+        let out = relay_show(d.path()).unwrap();
+        assert!(out.contains("token tabcdefghijkl, expires 2030-03-17T17:46:40Z"), "{out}");
+        assert!(out.contains("closed 4411") && out.contains("relay token --token-file"), "{out}");
+        assert!(!out.contains("--allow-room"), "{out}");
+        let cfg = files::relay(d.path()).unwrap().unwrap();
+        assert!(!out.contains(&tf.token) && !out.contains(&cfg.secret));
+        // A hostile event text is one line without control characters.
+        std::fs::write(files::dir(d.path()).join("connector-state.json"),
+            "{\"relay\":{\"event\":\"closed 4412 x\\u001b[2J\\nfix: lies\",\"code\":4412,\"at\":5}}").unwrap();
+        let out = relay_show(d.path()).unwrap();
+        assert!(!out.contains('\u{1b}') && out.lines().filter(|l| l.starts_with("fix:")).count() == 1, "{out}");
+        assert!(out.contains("retries every 60 s"), "{out}");
+    }
+
+    #[test]
+    fn a_bare_token_file_has_unknown_id_and_expiry() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("t");
+        std::fs::write(&p, format!("{}\n", dat_org::token::new_token("oaaaaaaaaaaaa"))).unwrap();
+        let tf = read_token_arg(&p).unwrap();
+        relay_init(d.path(), "wss://relay.example", false, Some(&tf)).unwrap();
+        assert!(relay_show(d.path()).unwrap().contains("token id and expiry unknown"));
+        std::fs::write(&p, "not a token").unwrap();
+        assert!(read_token_arg(&p).is_err());
+    }
+
+    #[test]
+    fn delete_the_token_file_but_not_stdin() {
+        assert_eq!(token_file_note(Path::new("-")), None);
+        assert_eq!(token_file_note(Path::new("/tmp/m.json")).as_deref(), Some("delete /tmp/m.json: the token now lives in relay.json"));
     }
 
     /// An old `dat worker pair`, paused before its cleanup while the next one wrote its code,

@@ -495,14 +495,23 @@ enum ControllersCmd {
 
 #[derive(Subcommand)]
 enum ConnectorRelayCmd {
-    /// Make a room on `url` (a self-hosted dat-relay).
+    /// Make a room on `url` (the hosted relay with --token-file, or a self-hosted dat-relay).
     Init {
         url: String,
-        /// Replace the room (every laptop then needs the new endpoints).
+        /// Replace the room (every laptop then needs the new endpoints); a stored token stays.
         #[arg(long)]
         force: bool,
+        /// The machine token from your org admin (`dat org token create --machine --out <f>`); `-` reads stdin.
+        #[arg(long, value_name = "FILE")]
+        token_file: Option<PathBuf>,
     },
-    /// The relay URL, the room and the last relay event.
+    /// Replace the machine token; the room and its secret stay.
+    Token {
+        /// The new machine token's file (`dat org token create --machine --out <f>`); `-` reads stdin.
+        #[arg(long, value_name = "FILE")]
+        token_file: PathBuf,
+    },
+    /// The relay URL, the room, the token's id and expiry, and the last relay event.
     Show,
 }
 
@@ -781,8 +790,20 @@ async fn main() -> Result<()> {
                 }
                 WorkerCmd::Connector { systemd, action } => {
                     match (systemd, action) {
-                        (false, Some(ConnectorCmd::Relay { action: ConnectorRelayCmd::Init { url, force } })) => {
-                            println!("{}", worker::connector::cli::relay_init(&root, url, *force)?)
+                        (false, Some(ConnectorCmd::Relay { action: ConnectorRelayCmd::Init { url, force, token_file } })) => {
+                            use worker::connector::cli::{read_token_arg, relay_init, token_file_note};
+                            let token = token_file.as_deref().map(read_token_arg).transpose()?;
+                            println!("{}", relay_init(&root, url, *force, token.as_ref())?);
+                            if let Some(note) = token_file.as_deref().and_then(token_file_note) {
+                                println!("{note}");
+                            }
+                        }
+                        (false, Some(ConnectorCmd::Relay { action: ConnectorRelayCmd::Token { token_file } })) => {
+                            use worker::connector::cli::{read_token_arg, relay_token, token_file_note};
+                            println!("{}", relay_token(&root, &read_token_arg(token_file)?)?);
+                            if let Some(note) = token_file_note(token_file) {
+                                println!("{note}");
+                            }
                         }
                         (false, Some(ConnectorCmd::Relay { action: ConnectorRelayCmd::Show })) => {
                             println!("{}", worker::connector::cli::relay_show(&root)?)

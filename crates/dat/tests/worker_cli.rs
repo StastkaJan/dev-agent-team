@@ -138,6 +138,18 @@ fn worker_help_hides_the_git_pipe_and_setup_image() {
     assert!(!help.lines().any(|l| l.trim_start().starts_with("relay ")) && !help.contains("git-pipe") && !help.contains("setup-image") && !help.contains("setup-labels"), "{help}");
 }
 
+#[test]
+fn connector_relay_help_lists_token() {
+    let out = Command::new(DAT).args(["worker", "connector", "relay", "--help"]).output().unwrap();
+    let help = String::from_utf8_lossy(&out.stdout);
+    for cmd in ["init", "token", "show"] {
+        assert!(help.lines().any(|l| l.trim_start().starts_with(cmd)), "{cmd}: {help}");
+    }
+    let out = Command::new(DAT).args(["worker", "connector", "relay", "init", "--help"]).output().unwrap();
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(help.contains("--token-file"), "{help}");
+}
+
 /// A laptop bundle with profile `t`, whose local layer is `local`.
 fn laptop(dir: &Path, local: &str) -> std::path::PathBuf {
     let l = dir.join("laptop");

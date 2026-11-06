@@ -561,7 +561,7 @@ impl PairedWorker {
         use crate::worker::connector::{cli, files};
         let relay_task = if relay {
             let (addr, h) = run_relay(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
-            cli::relay_init(root.path(), &format!("ws://{addr}"), false).unwrap();
+            cli::relay_init(root.path(), &format!("ws://{addr}"), false, None).unwrap();
             Some((addr, h))
         } else {
             None
