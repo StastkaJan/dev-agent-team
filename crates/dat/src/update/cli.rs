@@ -208,6 +208,12 @@ pub fn status_text(root: &Path, l: &Layout, sys: &dyn Systemd, json: bool) -> an
     if let Some(v) = &s.asked {
         out.push(format!("a laptop last asked for {v}"));
     }
+    let settings = crate::update::settings::read(root);
+    match &settings.problem {
+        Some(p) => out.push(format!("automatic updates are off: {p}; `dat worker update` is refused until it is fixed")),
+        None if !settings.auto => out.push("automatic updates are off (update.auto: false)".into()),
+        None => {}
+    }
     out.push(match &s.attempt {
         Some(a) => attempt_line(a),
         None => "no update in progress".into(),
@@ -583,6 +589,12 @@ mod tests {
         assert!(text.contains("updating to 0.2.0: waiting for an idle moment"), "{text}");
         assert!(text.contains("dat-worker-update is active"), "{text}");
         assert!(text.contains(crate::worker::connector::cli::linger_line(Some(false))), "{text}");
+        assert!(!text.contains("automatic updates are off"), "{text}");
+        let profile = root.join("config/local/worker/profile.yaml");
+        std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+        std::fs::write(&profile, "update:\n  source: http://mirror.lan/dat\n").unwrap();
+        let text = status_text(&root, &l, &sys, false).unwrap();
+        assert!(text.contains("automatic updates are off: update.source \"http://mirror.lan/dat\": must be https://"), "{text}");
 
         // `--json`: state.json alone, and no systemd call at all.
         let quiet = FakeSystemd::new(d.path().join("units"));

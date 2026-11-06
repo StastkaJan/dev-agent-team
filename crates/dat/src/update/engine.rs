@@ -374,6 +374,10 @@ impl Updater {
         let mut s = state::read(&self.layout).map_err(|e| format!("{e:#}"))?;
         let before = s.clone();
         let settings = self.settings();
+        // Decision 18: never a silent fall back to the default source; a cancellation (`--to <current>`) fetches nothing.
+        if let Some(p) = settings.problem.as_ref().filter(|_| req.by == By::Owner && s.current.as_deref() != Some(req.to.as_str().as_str())) {
+            return Err(format!("the worker profile's update settings are wrong ({p}): fix config/local/worker/profile.yaml first"));
+        }
         let now = (self.now)();
         let begun = attempt::begin(&mut s, &self.layout, &settings, req, now, || new_id(now))?;
         let ended = match &begun {
@@ -1228,6 +1232,10 @@ impl Updater {
             return Ok(self.policy(a, &to, &info).map_or(Got::Ready, Got::End));
         }
         let settings = self.settings();
+        if let Some(p) = &settings.problem {
+            // Never the default source in place of the configured one: transient until the owner fixes it.
+            return Err(format!("the worker profile's update settings are wrong: {p}"));
+        }
         let partial = self.layout.partial(&to, &a.id);
         let cancel = cancel.fresh();
         let cut = |cut: Cut| {
@@ -2037,6 +2045,21 @@ mod tests {
         profile(&fx.root, "  auto: false\n");
         check("a controller with auto off", fx.up.request(req("0.2.0", By::Controller)).await);
         assert!(fx.up.running.driver.lock().unwrap().is_none());
+    }
+
+    /// Decision 18: a source that isn't https (or loopback http) turns automatic updates off, and an owner's request is
+    /// refused naming it rather than fetched from the default source; a cancellation still goes through.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_owner_request_with_a_bad_source_is_refused_naming_it() {
+        let fx = fixture();
+        let a = fx.start(req("0.2.0", By::Owner)).await;
+        fx.up.stop_driver(&a.id);
+        std::fs::write(fx.root.join("config/local/worker/profile.yaml"), "update:\n  source: http://mirror.lan/dat\n").unwrap();
+        let e = fx.up.request(req("0.3.0", By::Owner)).await.unwrap_err();
+        assert!(e.contains("update.source \"http://mirror.lan/dat\"") && e.contains("profile.yaml"), "{e}");
+        assert_eq!(fx.state().attempt.unwrap().id, a.id, "nothing changed");
+        assert!(matches!(fx.up.request(req("0.1.0", By::Owner)).await, Ok(Outcome::Cancelled(c)) if c.id == a.id));
+        assert!(fx.fetch.asked.lock().unwrap().iter().all(|u| u.starts_with(SRC)), "never the default source");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

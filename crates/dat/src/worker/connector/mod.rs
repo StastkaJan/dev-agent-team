@@ -1018,6 +1018,10 @@ pub(crate) async fn serve_with(root: &Path, listen: Listen, tuning: Tuning, read
     let mut main = HashSet::new();
     main.insert(set.spawn(ctl::accept_loop(ctx.clone(), ctl_listener)).id());
     let mut recovery = update.map(|up| Recovery { up, early: false, said: String::new() });
+    // A bad `update:` in the worker profile is logged now, and again whenever it changes (decision 18).
+    if let Some(r) = &recovery {
+        r.up.settings();
+    }
     let mut loops = Some((listeners, relay));
     let mut ready = ready;
     if let Some(r) = recovery.as_mut() {
