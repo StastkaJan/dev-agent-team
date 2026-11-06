@@ -75,6 +75,29 @@ struct Labels {
 /// The label cache and its readers' wake-up.
 type Cache = Arc<(Mutex<Labels>, Condvar)>;
 
+/// What the read in flight came to, stored (when the cache is still the one for `epoch` and `since`) and every
+/// waiting hello woken when it is dropped: at the read's end, or when it panicked.
+struct Landing {
+    cache: Cache,
+    epoch: Epoch,
+    since: Option<Instant>,
+    read: Vec<(String, Option<String>)>,
+    error: Option<String>,
+}
+
+impl Drop for Landing {
+    fn drop(&mut self) {
+        let (lock, woken) = &*self.cache;
+        let mut c = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if c.epoch.as_ref() == Some(&self.epoch) && c.since == self.since {
+            c.labels.extend(std::mem::take(&mut self.read));
+        }
+        (c.reading, c.error) = (false, self.error.take());
+        c.round += 1;
+        woken.notify_all();
+    }
+}
+
 /// One per connector run (decision 13): a layout install's has its updater; a checkout's has none and only judges.
 pub struct Judge {
     pub install: Install,
@@ -258,25 +281,20 @@ impl Judge {
     fn read_labels(&self, tags: Vec<String>, epoch: Epoch, since: Option<Instant>) -> anyhow::Result<()> {
         let (docker, cache) = (self.docker.clone(), self.labels.clone());
         let read = move || {
+            // Published when the read ends, a panic included: the slot is never left taken.
+            let mut landing = Landing { cache, epoch, since, read: vec![], error: Some("the label read stopped unexpectedly".into()) };
             let until = Instant::now() + LIVE_BUDGET;
-            let (mut read, mut error) = (vec![], None);
+            let mut error = None;
             for tag in tags {
                 match docker.label_within(&tag, until.saturating_duration_since(Instant::now())) {
-                    Ok(l) => read.push((tag, l)),
+                    Ok(l) => landing.read.push((tag, l)),
                     Err(e) => {
                         error = Some(format!("{e:#}"));
                         break;
                     }
                 }
             }
-            let (lock, woken) = &*cache;
-            let mut c = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if c.epoch.as_ref() == Some(&epoch) && c.since == since {
-                c.labels.extend(read);
-            }
-            (c.reading, c.error) = (false, error);
-            c.round += 1;
-            woken.notify_all();
+            landing.error = error;
         };
         std::thread::Builder::new().name("dat-hello-labels".into()).spawn(read).map(drop).map_err(|e| anyhow::anyhow!("can't start the label read: {e}"))
     }
@@ -425,5 +443,22 @@ mod tests {
         let r = j.refused("0.3.0", "the build broke", true, None);
         let Reply::Refuse { kind, extra, .. } = &r else { panic!("{r:?}") };
         assert_eq!((kind.as_str(), extra["version"].as_str()), ("update_failed", Some("0.3.0")), "{r:?}");
+    }
+
+    #[test]
+    fn a_label_read_that_panics_frees_the_slot() {
+        let (_d, docker, j) = judge();
+        let box_ = ["dat/box".to_string()];
+        let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let f = first.clone();
+        *docker.on_label.lock().unwrap() = Some(Arc::new(move |_: &str| {
+            if f.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                panic!("a label read that panics (test)");
+            }
+        }));
+        let t = Instant::now();
+        assert!(j.live(&box_, &epoch(None)).is_err(), "the panicked read is an error");
+        assert!(t.elapsed() < LIVE_BUDGET, "answered when the read ended, not at the budget: {:?}", t.elapsed());
+        assert!(j.live(&box_, &epoch(None)).unwrap().is_empty(), "the next hello reads again");
     }
 }
