@@ -19,3 +19,4 @@ pub mod settings;
 pub mod attempt;
 pub mod engine;
 pub mod apply;
+pub mod compat;

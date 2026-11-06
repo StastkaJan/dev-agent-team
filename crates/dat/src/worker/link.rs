@@ -40,6 +40,9 @@ pub struct Hello {
     pub release: Option<String>,
     #[serde(default)]
     pub images: BTreeMap<String, String>,
+    /// The laptop's arch (R2d decision 1); absent from an R1 laptop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -769,9 +772,15 @@ pub(crate) mod tests {
     fn connector_messages_have_fixed_spellings() {
         let j = |m: &Ctl| serde_json::to_value(m).unwrap();
         assert_eq!(
-            j(&Ctl::Hello(Hello { proto: 3, release: Some("0.1.0-alpha.6".into()), images: [("dat/agent-base".into(), "sha".into())].into() })),
+            j(&Ctl::Hello(Hello { proto: 3, release: Some("0.1.0-alpha.6".into()), images: [("dat/agent-base".into(), "sha".into())].into(), arch: None })),
             json!({"hello": {"proto": 3, "release": "0.1.0-alpha.6", "images": {"dat/agent-base": "sha"}}})
         );
+        let with_arch = json!({"hello": {"proto": 3, "release": "0.2.0", "images": {"dat/box": "b"}, "arch": "x86_64"}});
+        let h: Ctl = serde_json::from_value(with_arch.clone()).unwrap();
+        assert!(matches!(&h, Ctl::Hello(h) if h.arch.as_deref() == Some("x86_64")));
+        assert_eq!(j(&h), with_arch, "arch round-trips");
+        let r1: Ctl = serde_json::from_value(json!({"hello": {"proto": 3, "release": "0.1.0", "images": {}}})).unwrap();
+        assert!(matches!(r1, Ctl::Hello(Hello { arch: None, .. })), "an R1 laptop's hello has no arch");
         assert_eq!(j(&Ctl::Welcome(Welcome { worker: "desk-pc".into(), release: None, proto: 3 })), json!({"welcome": {"worker": "desk-pc", "release": null, "proto": 3}}));
         let r: Ctl = serde_json::from_value(json!({"refuse": {"kind": "updating", "detail": "", "to": "0.1.0-alpha.7", "waiting_for": 2}})).unwrap();
         let Ctl::Refuse(r) = r else { panic!() };
