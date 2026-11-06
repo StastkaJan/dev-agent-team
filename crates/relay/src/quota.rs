@@ -543,7 +543,11 @@ mod tests {
         let wait = b.reserve(100, t0).expect("the new rate refills");
         assert!(wait >= secs(0.999) && wait <= secs(1.001), "{wait:?}");
         // In debt: a higher rate keeps the debt, refilled at the new rate from now on.
-        assert_eq!(b.reserve(1000, t0 + secs(5.0)), None, "full again: 500 below 0");
+        assert_eq!(
+            b.reserve(1000, t0 + secs(5.0)),
+            None,
+            "full again: 500 below 0"
+        );
         b.set_rate(
             Rate {
                 per_sec: 1000,

@@ -818,7 +818,11 @@ fn a_saved_state_over_the_usage_caps_is_not_restored_as_is() {
     dat_relay::hosted::load_state(&t, &p).unwrap();
     assert_eq!(t.relay_id(), relay_id);
     let rs = t.usage().reports(&day);
-    assert_eq!(rs.len(), MAX_UNSENT_DAYS, "the oversized day is gone, 32 unsent kept");
+    assert_eq!(
+        rs.len(),
+        MAX_UNSENT_DAYS,
+        "the oversized day is gone, 32 unsent kept"
+    );
     assert!(rs.iter().all(|r| r.day != day && r.counters.len() == 1));
 }
 

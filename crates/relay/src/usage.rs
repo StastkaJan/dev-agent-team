@@ -579,7 +579,11 @@ mod tests {
                 .find(|c| c.token_id == "t0" && c.room_prefix == p)
                 .map(|c| c.bytes_in)
         };
-        assert_eq!((t0("AAAAAA"), t0("BBBBBB")), (Some(2), None), "known keys still grow");
+        assert_eq!(
+            (t0("AAAAAA"), t0("BBBBBB")),
+            (Some(2), None),
+            "known keys still grow"
+        );
     }
 
     #[test]
