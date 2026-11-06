@@ -252,7 +252,11 @@ fn a_dry_run_renders_everything_and_calls_nothing() {
     );
     let clean = std::fs::read_to_string(staged.join("dat-caddy-logs.service")).unwrap();
     assert!(
-        clean.contains("Type=oneshot") && clean.contains("ReadWritePaths=/var/log/caddy"),
+        // `-`: no failure before Caddy made the dir; no /dev: a swapped symlink can't point truncate at a device.
+        clean.contains("Type=oneshot")
+            && clean.contains("ReadWritePaths=-/var/log/caddy\n")
+            && clean.contains("PrivateDevices=yes")
+            && clean.contains("ConditionPathIsDirectory=/var/log/caddy"),
         "{clean}"
     );
     assert!(

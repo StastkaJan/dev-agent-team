@@ -4,13 +4,16 @@
 # unlinked). Started daily by dat-caddy-logs.timer.
 [Unit]
 Description=Delete dat's Caddy access logs older than 14 days
+# Skipped, not failed, before Caddy has made the directory.
+ConditionPathIsDirectory=/var/log/caddy
 
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/find /var/log/caddy -maxdepth 1 -type f -name 'dat-*-*' -mmin +20160 -delete
 ExecStart=/usr/bin/find /var/log/caddy -maxdepth 1 -type f -name 'dat-*.log' ! -name 'dat-*-*' -mmin +20160 -exec truncate -s 0 {} +
 ProtectSystem=strict
-ReadWritePaths=/var/log/caddy
+ReadWritePaths=-/var/log/caddy
+PrivateDevices=yes
 ProtectHome=yes
 PrivateTmp=yes
 PrivateNetwork=yes
