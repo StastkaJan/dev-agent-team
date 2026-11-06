@@ -1792,6 +1792,31 @@ mod tests {
         assert_eq!(fx.releases(), ["0.1.0"]);
     }
 
+    /// Decision 22: an attempt at a step this build doesn't know is a later release's; no request changes it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_request_changes_an_attempt_at_a_later_releases_step() {
+        use crate::worker::daemon::gate;
+        let fx = fixture();
+        let raw = json!({"root": fx.root, "current": "0.1.0", "attempt": {"id": "7-0000000a", "to": "0.2.0", "from": "0.1.0",
+            "step": "verifying", "mode": "optional", "by": "controller", "started_at": T0}}).to_string();
+        std::fs::write(fx.layout.state_json(), &raw).unwrap();
+        let gated = || gate(&fx.layout.state_json(), &fx.root, Some("0.1.0"), 0);
+        let before = gated();
+        assert!(before.is_some(), "the gate is closed");
+        let check = |what: &str, r: Result<Outcome, String>| {
+            let e = r.expect_err(what);
+            assert_eq!(e, "an update to 0.2.0 that a newer release started is in progress", "{what}");
+            assert_eq!(std::fs::read_to_string(fx.layout.state_json()).unwrap(), raw, "{what}");
+            assert_eq!(gated(), before, "{what}");
+        };
+        check("an owner's cancel", fx.up.request(req("0.1.0", By::Owner)).await);
+        check("an owner's supersede", fx.up.request(req("0.3.0", By::Owner)).await);
+        check("an owner's same target", fx.up.request(req("0.2.0", By::Owner)).await);
+        profile(&fx.root, "  auto: false\n");
+        check("a controller with auto off", fx.up.request(req("0.2.0", By::Controller)).await);
+        assert!(fx.up.running.driver.lock().unwrap().is_none());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_reused_release_marked_not_auto_is_manual_for_a_controller() {
         let fx = fixture();

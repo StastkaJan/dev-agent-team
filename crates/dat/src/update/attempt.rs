@@ -34,6 +34,12 @@ fn applying(a: &Attempt) -> bool {
     matches!(a.step, Step::Applying | Step::RollingBack)
 }
 
+/// Nothing here changes an attempt in `applying`/`rolling_back` (the apply unit's) or at a step this build doesn't
+/// know (a later release's, decision 22): removing or rewriting it would open the gate under that release's feet.
+fn untouchable(a: &Attempt) -> bool {
+    applying(a) || a.step == Step::Unknown
+}
+
 /// Spec §9.4 "Superseding" and §9.2 "Never automatically", under state.lock. `Err` is the refusal text for the
 /// requester; on `Err` nothing in `s` changed (an auto-off request that abandons an attempt is `Abandoned`). `id` makes the new attempt's id (decision 5).
 pub fn begin(s: &mut State, l: &Layout, settings: &UpdateSettings, req: &Request, now: i64, id: impl FnOnce() -> String) -> Result<Begun, String> {
@@ -43,6 +49,9 @@ pub fn begin(s: &mut State, l: &Layout, settings: &UpdateSettings, req: &Request
     }
     if let Some(a) = s.attempt.as_ref().filter(|a| applying(a)) {
         return Err(format!("an update to {} is being applied; try again in a minute", a.to));
+    }
+    if let Some(a) = s.attempt.as_ref().filter(|a| a.step == Step::Unknown) {
+        return Err(format!("an update to {} that a newer release started is in progress", a.to));
     }
     if req.by == By::Controller && !settings.auto {
         // Spec §9.4: turning `update.auto` off abandons a controller-started attempt (an owner's stays).
@@ -122,10 +131,10 @@ pub fn begin(s: &mut State, l: &Layout, settings: &UpdateSettings, req: &Request
     Ok(Begun::Started { attempt, superseded })
 }
 
-/// Takes the attempt `id` out of `s` unless it is missing or in `applying`/`rolling_back`.
+/// Takes the attempt `id` out of `s` unless it is missing, in `applying`/`rolling_back`, or at an unknown step.
 fn take_open(s: &mut State, id: &str) -> Option<Attempt> {
     match &s.attempt {
-        Some(a) if a.id == id && !applying(a) => s.attempt.take(),
+        Some(a) if a.id == id && !untouchable(a) => s.attempt.take(),
         _ => None,
     }
 }
@@ -191,9 +200,11 @@ pub fn end_applying(s: &mut State, id: &str, how: Ending) -> Option<Attempt> {
     Some(a)
 }
 
-/// Moves attempt `id` to `step`; an error when it isn't the open attempt any more.
+/// Moves attempt `id` to `step`; an error when it isn't the open attempt any more, or is at a step this build
+/// doesn't know.
 pub fn advance(s: &mut State, id: &str, step: Step) -> anyhow::Result<()> {
     match &mut s.attempt {
+        Some(a) if a.id == id && a.step == Step::Unknown => anyhow::bail!("attempt {id} is at a step a newer release knows"),
         Some(a) if a.id == id => {
             a.step = step;
             Ok(())
@@ -308,6 +319,26 @@ mod tests {
         assert!(abandon(&mut s, "9-0000000f").is_none());
         assert!(abandon(&mut s, "1-0000000a").is_some() && s.attempt.is_none());
         assert!(s.failed.is_empty() && s.manual.is_empty());
+    }
+
+    #[test]
+    fn nothing_changes_an_attempt_at_a_later_releases_step() {
+        let (l, mut s, _d) = fixture("0.1.0", Some("0.0.9"));
+        s.attempt = Some(Attempt { step: Step::Unknown, ..attempt("1-0000000a") });
+        let before = s.clone();
+        let off = UpdateSettings { auto: false, ..auto_on() };
+        let newer = "an update to 0.2.0 that a newer release started is in progress";
+        for (settings, r) in [(auto_on(), req("0.1.0", By::Owner, Mode::Optional)), (auto_on(), req("0.3.0", By::Owner, Mode::Optional)),
+                              (auto_on(), req("0.2.0", By::Owner, Mode::Needed)), (off, req("0.2.0", By::Controller, Mode::Optional))] {
+            assert_eq!(begin(&mut s, &l, &settings, &r, 2, || "2-0000000b".into()).unwrap_err(), newer, "{r:?}");
+            assert_eq!(s, before);
+        }
+        assert!(abandon(&mut s, "1-0000000a").is_none());
+        assert!(fail(&mut s, "1-0000000a", "why").is_none());
+        assert!(manual(&mut s, "1-0000000a", "why").is_none());
+        assert!(advance(&mut s, "1-0000000a", Step::Draining).is_err());
+        assert!(end_applying(&mut s, "1-0000000a", Ending::Committed).is_none());
+        assert_eq!(s, before);
     }
 
     #[test]
