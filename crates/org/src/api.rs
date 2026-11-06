@@ -121,16 +121,20 @@ impl<S: Send + Sync> FromRequestParts<S> for Bearer {
     type Rejection = Infallible;
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Bearer, Infallible> {
-        let token = parts
-            .headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split_once(' '))
-            // The scheme is case-insensitive (RFC 9110 §11.1).
-            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-            .map(|(_, token)| token.trim().to_string());
-        Ok(Bearer(token.unwrap_or_default()))
+        Ok(Bearer(bearer_token(&parts.headers)))
     }
+}
+
+/// The token of `Authorization: Bearer <token>`, or "".
+pub(crate) fn bearer_token(headers: &axum::http::HeaderMap) -> String {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split_once(' '))
+        // The scheme is case-insensitive (RFC 9110 §11.1).
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, token)| token.trim().to_string())
+        .unwrap_or_default()
 }
 
 /// A JSON body, or the 400 `invalid` to answer once the caller is authenticated: wrong content type, over
@@ -151,7 +155,14 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Body<T> {
                 let v = v.trim().to_ascii_lowercase();
                 v == "application/json" || v.ends_with("+json")
             });
+        let timed_out = req.extensions().get::<crate::gate::BodyTimedOut>().cloned();
         let Ok(bytes) = Bytes::from_request(req, state).await else {
+            if timed_out.is_some_and(|t| t.is_set()) {
+                return Ok(Body(Err(Refusal {
+                    status: 408,
+                    ..Refusal::invalid("the request body took too long")
+                })));
+            }
             return Ok(Body(Err(Refusal::invalid(
                 "the request body is over this endpoint's limit or unreadable",
             ))));

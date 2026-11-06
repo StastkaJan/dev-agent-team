@@ -13,6 +13,8 @@ pub mod audit;
 #[cfg(feature = "server")]
 pub mod db;
 #[cfg(feature = "server")]
+mod gate;
+#[cfg(feature = "server")]
 pub mod marks;
 #[cfg(feature = "server")]
 pub mod relay;
@@ -58,16 +60,25 @@ pub(crate) fn app_with_delay(
     ))
 }
 
-/// What `serve` allows a connection (slowloris and connection floods).
+/// What `serve` allows a connection (slowloris, slow bodies and connection floods).
 #[cfg(feature = "server")]
 #[derive(Debug, Clone)]
 pub struct Limits {
     /// A request's head must arrive within this (also an idle keep-alive connection's next one).
     pub header_read_timeout: std::time::Duration,
+    /// A request's body must arrive within this after its head, or the answer is `408`.
+    pub body_read_timeout: std::time::Duration,
     /// A request, its body included, is answered within this, or with `408`.
     pub request_timeout: std::time::Duration,
-    /// Connections served at once; the next waits in the listen backlog.
+    /// Requests served at once, the relay's excepted; one more gets `503 busy` and its connection closes.
     pub max_connections: usize,
+    /// Connections kept for the relay's endpoints on top of `max_connections` (a relay-key request passes the
+    /// caps), so a flood never holds off the relay's admission fetch. Past both, a connection waits in the
+    /// listen backlog.
+    pub relay_reserve: usize,
+    /// Requests served at once from one source IP, the relay's excepted; one more gets `503 busy`. Behind a
+    /// reverse proxy on loopback this caps all of the proxy's traffic together.
+    pub max_per_ip: usize,
 }
 
 #[cfg(feature = "server")]
@@ -75,8 +86,11 @@ impl Default for Limits {
     fn default() -> Limits {
         Limits {
             header_read_timeout: std::time::Duration::from_secs(10),
+            body_read_timeout: std::time::Duration::from_secs(10),
             request_timeout: std::time::Duration::from_secs(30),
             max_connections: 1024,
+            relay_reserve: 16,
+            max_per_ip: 32,
         }
     }
 }
@@ -120,26 +134,35 @@ pub async fn serve_with(
         cfg.clock.clone(),
     )));
     let request_timeout = limits.request_timeout;
-    let router = app(cfg).layer(axum::middleware::from_fn(
-        move |req: axum::extract::Request, next: axum::middleware::Next| async move {
-            match tokio::time::timeout(request_timeout, next.run(req)).await {
-                Ok(r) => r,
-                Err(_) => axum::response::IntoResponse::into_response(api::Fail(rules::Refusal {
-                    status: 408,
-                    ..rules::Refusal::invalid("the request took too long")
-                })),
-            }
-        },
+    let gate = gate::Gate::new(cfg.relay_key.clone(), &limits);
+    let router = app(cfg)
+        .layer(axum::middleware::from_fn(move |req, next| {
+            gate::admit(gate.clone(), req, next)
+        }))
+        .layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| async move {
+                match tokio::time::timeout(request_timeout, next.run(req)).await {
+                    Ok(r) => r,
+                    Err(_) => {
+                        axum::response::IntoResponse::into_response(api::Fail(rules::Refusal {
+                            status: 408,
+                            ..rules::Refusal::invalid("the request took too long")
+                        }))
+                    }
+                }
+            },
+        ));
+    let permits = Arc::new(tokio::sync::Semaphore::new(
+        limits.max_connections.max(1) + limits.relay_reserve,
     ));
-    let permits = Arc::new(tokio::sync::Semaphore::new(limits.max_connections.max(1)));
     // Dropped with this future, which aborts every connection.
     let mut conns = tokio::task::JoinSet::new();
     loop {
         let permit = permits.clone().acquire_owned().await?;
-        let stream = loop {
+        let (stream, peer) = loop {
             tokio::select! {
                 accepted = listener.accept() => match accepted {
-                    Ok((stream, _)) => break stream,
+                    Ok(accepted) => break accepted,
                     Err(e) => {
                         // EMFILE and the like: back off instead of spinning.
                         eprintln!("dat-org: accept failed: {e}");
@@ -151,6 +174,11 @@ pub async fn serve_with(
             }
         };
         let svc = TowerToHyperService::new(router.clone());
+        let svc =
+            hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+                req.extensions_mut().insert(gate::Peer(peer.ip()));
+                hyper::service::Service::call(&svc, req)
+            });
         let header_read_timeout = limits.header_read_timeout;
         conns.spawn(async move {
             let _permit = permit;
@@ -248,8 +276,9 @@ mod tests {
     async fn a_slow_head_is_cut_off_and_a_slow_body_times_out() {
         let (addr, _, task) = start(Limits {
             header_read_timeout: Duration::from_millis(300),
-            request_timeout: Duration::from_millis(300),
+            body_read_timeout: Duration::from_millis(300),
             max_connections: 8,
+            ..Limits::default()
         })
         .await;
         let mut s = TcpStream::connect(&addr).await.unwrap();
@@ -266,6 +295,83 @@ mod tests {
         s.write_all(head.as_bytes()).await.unwrap();
         let out = read_all(&mut s, Duration::from_secs(5)).await;
         assert!(out.starts_with("HTTP/1.1 408"), "{out}");
+        assert!(out.contains("the request body took too long"), "{out}");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn one_ip_gets_at_most_max_per_ip_requests_at_once() {
+        let (addr, token, task) = start(Limits {
+            max_per_ip: 2,
+            ..Limits::default()
+        })
+        .await;
+        let held = [
+            slow_body(&addr, "/v1/tokens").await,
+            slow_body(&addr, "/v1/tokens").await,
+        ];
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let busy = get_status(&addr, "/v1/whoami", &token, Duration::from_secs(5)).await;
+        assert_eq!(busy.as_deref(), Some("HTTP/1.1 503"));
+        // The relay's requests aren't counted.
+        let relay = get_status(&addr, wire::ADMISSION_PATH, KEY, Duration::from_secs(5)).await;
+        assert_eq!(relay.as_deref(), Some("HTTP/1.1 200"));
+        drop(held);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let ok = get_status(&addr, "/v1/whoami", &token, Duration::from_secs(5)).await;
+        assert_eq!(ok.as_deref(), Some("HTTP/1.1 200"), "the slots came back");
+        task.abort();
+    }
+
+    /// Opens a connection that sends a request head and one byte of a 10 000-byte body, then stalls.
+    async fn slow_body(addr: &str, path: &str) -> TcpStream {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: 10000\r\n\r\n{{"
+        );
+        s.write_all(head.as_bytes()).await.unwrap();
+        s
+    }
+
+    /// The status line of a one-off GET with `bearer`, or None when nothing came within `within`.
+    async fn get_status(addr: &str, path: &str, bearer: &str, within: Duration) -> Option<String> {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {bearer}\r\nconnection: close\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut b = [0u8; 12];
+        tokio::time::timeout(within, s.read_exact(&mut b))
+            .await
+            .ok()?
+            .ok()?;
+        Some(String::from_utf8_lossy(&b).into_owned())
+    }
+
+    #[tokio::test]
+    async fn slow_bodies_from_one_ip_dont_hold_off_the_relay() {
+        let (addr, _, task) = start(Limits {
+            max_connections: 4,
+            request_timeout: Duration::from_secs(20),
+            ..Limits::default()
+        })
+        .await;
+        // Unauthenticated slow bodies from 127.0.0.1, three times the connection cap.
+        let mut flood = Vec::new();
+        for _ in 0..12 {
+            flood.push(slow_body(&addr, "/v1/tokens").await);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        for _ in 0..3 {
+            assert_eq!(
+                get_status(&addr, wire::ADMISSION_PATH, KEY, Duration::from_secs(2))
+                    .await
+                    .as_deref(),
+                Some("HTTP/1.1 200"),
+                "the relay's admission fetch is answered at once"
+            );
+        }
+        drop(flood);
         task.abort();
     }
 
@@ -273,8 +379,9 @@ mod tests {
     async fn connections_over_the_cap_wait() {
         let (addr, token, task) = start(Limits {
             header_read_timeout: Duration::from_secs(30),
-            request_timeout: Duration::from_secs(30),
             max_connections: 1,
+            relay_reserve: 0,
+            ..Limits::default()
         })
         .await;
         let idle = TcpStream::connect(&addr).await.unwrap();
