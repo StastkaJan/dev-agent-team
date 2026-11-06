@@ -765,6 +765,9 @@ mod tests {
         assert!(n(json!({"state":"applying","to":"0.3.0","mode":"needed"})).contains("updating to 0.3.0 (applying)"));
         let unknown = n(json!({"state":"quantum","to":"0.3.0","mode":"needed"}));
         assert!(unknown.contains("updating to 0.3.0") && !unknown.contains("0.3.0 ("), "{unknown}");
+        // A later release's step, as this build serializes it in `welcome.update`.
+        let later = n(json!({"state": crate::update::state::Step::Unknown, "to": "0.3.0", "mode": "needed"}));
+        assert!(later.contains("updating to 0.3.0") && !later.contains("0.3.0 ("), "{later}");
         // No release (a checkout) keeps the capacity's version.
         assert!(summary(&row(None, None)).contains("dat checkout-1"));
     }

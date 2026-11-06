@@ -65,11 +65,13 @@ pub fn fit(hello: &Hello, side: &Side, worker_arch: &str) -> Fit {
 }
 
 /// The judged images whose live tag doesn't carry `side`'s label (spec §4.2 `images_missing`); `label` reads a live
-/// tag's label (`Docker::label`, or the hello judge's cache of it).
+/// tag's label (`Docker::label`, or the hello judge's cache of it). An image `side` has no context for isn't judged
+/// (decision 2), nor read.
 pub fn live_mismatch(label: &mut dyn FnMut(&str) -> anyhow::Result<Option<String>>, side: &Side, judged: &[String]) -> anyhow::Result<Vec<String>> {
     let mut out = vec![];
     for image in judged {
-        if label(image)?.as_deref() != side.contexts.get(image).map(String::as_str) {
+        let Some(want) = side.contexts.get(image) else { continue };
+        if label(image)?.as_deref() != Some(want.as_str()) {
             out.push(image.clone());
         }
     }
@@ -129,6 +131,14 @@ mod tests {
         d.put("dat/agent-base", "aaaa");
         d.put("dat/box", "pruned-and-rebuilt-by-another-user");
         assert_eq!(live_mismatch(&mut |t| d.label(t), &side(), &["dat/agent-base".into(), "dat/box".into()]).unwrap(), ["dat/box"]);
+    }
+
+    #[test]
+    fn an_image_without_a_context_is_never_read() {
+        let d = FakeDocker::new();
+        d.put("dat/egress", "whatever-it-was-built-from");
+        assert!(live_mismatch(&mut |t| d.label(t), &side(), &["dat/egress".into()]).unwrap().is_empty());
+        assert!(live_mismatch(&mut |t| panic!("read {t}"), &side(), &["dat/egress".into()]).unwrap().is_empty());
     }
 
     #[test]

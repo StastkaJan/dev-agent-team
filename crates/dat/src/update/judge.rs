@@ -227,7 +227,7 @@ impl Judge {
                 (c.epoch, c.since) = (Some(epoch.clone()), Some(now));
                 c.labels.clear();
             }
-            let missing: Vec<String> = judged.iter().filter(|t| !c.labels.contains_key(*t)).cloned().collect();
+            let missing: Vec<String> = judged.iter().filter(|t| self.side.contexts.contains_key(*t) && !c.labels.contains_key(*t)).cloned().collect();
             if missing.is_empty() {
                 let known = &c.labels;
                 break compat::live_mismatch(&mut |t| Ok(known.get(t).cloned().flatten()), &self.side, judged);
