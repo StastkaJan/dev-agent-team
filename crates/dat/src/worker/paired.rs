@@ -1034,4 +1034,82 @@ mod tests {
         assert_eq!(transcript(laptop.path(), "job-1"), joined(&want));
         assert!(!Arc::ptr_eq(&old, &r.live_conn().unwrap()));
     }
+
+    /// Spec §12 acceptance 7, in-process: a revoked machine token takes the worker offline at the next snapshot;
+    /// a new token through `relay token` brings it back on the same room, the pairing untouched.
+    #[tokio::test]
+    async fn a_revoked_machine_token_takes_the_worker_offline_until_a_new_token_on_the_same_room() {
+        let org = dat_org::testing::TestOrg::start().await;
+        let (mut w, first) = PairedWorker::start_hosted(&org).await;
+        let laptop = tempfile::tempdir().unwrap();
+        w.admit(&laptop_key(laptop.path()).unwrap(), "laptop").await;
+        let paired = entry(&w, false, true);
+        let room = w.relay.clone().unwrap().1;
+        // 1. A full op through the hosted relay.
+        let r = executor(laptop.path(), paired.clone());
+        let want = lines(5);
+        let seen = Mutex::new(vec![]);
+        let (out, ()) = job_with(&r, "op-1", &want, 0, &seen, async {}).await;
+        assert!(out.is_ok(), "{out:?}");
+        assert_eq!(seen.into_inner().unwrap(), want);
+        drop(r);
+        // The pairing: who, which key, since when (a handshake updates only last_seen and last_hs).
+        let file = crate::worker::connector::files::dir(w.root.path()).join("controllers.json");
+        let pairing = || -> Vec<serde_json::Value> {
+            let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            v.as_array().unwrap().iter().map(|c| json!([c["name"], c["pubkey"], c["paired_at"]])).collect()
+        };
+        let controllers = pairing();
+        assert_eq!(controllers.len(), 1);
+        // 2. Revoked: within one snapshot the relay closes the room with 4411; the laptop sees "worker offline".
+        org.revoke(&first.id, false);
+        until("a 4411 close", 5, || w.relay_state().is_some_and(|s| s["code"] == 4411)).await;
+        let e = open(laptop.path(), "desk", &paired).await.err().unwrap();
+        assert!(e.downcast_ref::<crate::worker::WorkerOffline>().is_some(), "{e:#}");
+        // 3. A new token for the same machine handle; `relay token` keeps the room; the connector restarts.
+        let second = org.mint_machine("w", None);
+        crate::worker::connector::cli::relay_token(w.root.path(), &dat_org::wire::TokenFile::from(&second)).unwrap();
+        w.stop_connector().await;
+        w.start_connector().await; // waits for "connected"
+        assert_eq!(crate::worker::connector::files::relay(w.root.path()).unwrap().unwrap().room().unwrap(), room, "the same room");
+        let o = open(laptop.path(), "desk", &paired).await.unwrap();
+        assert_eq!(o.via, Via::Relay);
+        assert_eq!(pairing(), controllers, "the pairing is untouched");
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_org_service_keeps_open_rooms_and_refuses_a_reconnect_with_4412() {
+        let mut org = dat_org::testing::TestOrg::start().await;
+        let (mut w, _t) = PairedWorker::start_hosted(&org).await;
+        let laptop = tempfile::tempdir().unwrap();
+        w.admit(&laptop_key(laptop.path()).unwrap(), "laptop").await;
+        let paired = entry(&w, false, true);
+        org.stop().await;
+        org.clock.advance(601);
+        assert!(open(laptop.path(), "desk", &paired).await.is_ok(), "the open room stays");
+        w.stop_connector().await;
+        w.spawn_without_waiting().await;
+        until("a 4412 close", 5, || w.relay_state().is_some_and(|s| s["code"] == 4412)).await;
+        let e = open(laptop.path(), "desk", &paired).await.err().unwrap();
+        assert!(e.downcast_ref::<crate::worker::WorkerOffline>().is_some(), "{e:#}");
+        org.restart().await;
+        // The connector retries every FAST.admission_retry (300 ms); the next fetch is fresh again.
+        until("connected again", 5, || w.relay_state().is_some_and(|s| s["event"] == "connected")).await;
+    }
+
+    #[tokio::test]
+    async fn a_quota_close_reaches_the_connector_not_the_laptop() {
+        let org = dat_org::testing::TestOrg::start().await;
+        // The org may own one room, and another worker of the org holds it on the same relay: this registration is
+        // over the quota. (Never 0: dat-org refuses a zero quota.)
+        dat_org::admin::quotas(&org.db, &org.org_id, &[("rooms_per_org".into(), 1)], org.clock.now()).unwrap();
+        let (holder, _h) = PairedWorker::start_hosted(&org).await;
+        let (w, _t) = PairedWorker::start_hosted_beside(&org, &holder).await;
+        let laptop = tempfile::tempdir().unwrap();
+        w.admit(&laptop_key(laptop.path()).unwrap(), "laptop").await;
+        until("a 4402 close", 5, || w.relay_state().is_some_and(|s| s["code"] == 4402)).await;
+        assert!(w.relay_state().unwrap()["event"].as_str().unwrap().contains("quota: rooms per org"), "{:?}", w.relay_state());
+        let e = open(laptop.path(), "desk", &entry(&w, false, true)).await.err().unwrap();
+        assert!(e.downcast_ref::<crate::worker::WorkerOffline>().is_some(), "{e:#}");
+    }
 }
