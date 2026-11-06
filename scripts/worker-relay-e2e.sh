@@ -180,7 +180,8 @@ sleep 0.5
 
 # The laptop root, as in the loopback e2e: this checkout's bundle (read-only links), its .env
 # (linked, so no token copy), and a clone of the calcstack sandbox. The e2e repos.yaml is a copy
-# with `calcshell` (calcstack with `agent_shell: true`) and `calc` (the review track's sandbox).
+# with `calcshell` (calcstack with `agent_shell: true`) added; `calc` (the review track's sandbox)
+# is already in it.
 for d in prompts schemas packages; do ln -s "$ROOT/$d" "$L/$d"; done
 mkdir -p "$L/profiles/e2e"
 for p in "$ROOT"/profiles/*; do [ "${p##*/}" = e2e ] || ln -s "$p" "$L/profiles/"; done
@@ -193,10 +194,6 @@ calcshell:
   base: master
   commands: { test: "node --test" }
   stack: { compose: docker-compose.yml, service: app, agent_shell: true }
-calc:
-  vcs: local
-  source: data/sandbox/calc
-  base: master
 EOF
 ln -s "$ROOT/.env" "$L/.env"
 mkdir -p "$L/config/local/e2e" "$L/data/local/issues" "$L/data/local/prs/calc" "$L/data/sandbox"
