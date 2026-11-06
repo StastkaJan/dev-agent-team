@@ -92,7 +92,14 @@ fn pin_new(wt: &Path) -> Result<()> {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = git_cmd(dir)?.args(args).output()?;
+    let mut out = git_cmd(dir)?.args(args).output()?;
+    // A fetch of `origin` also updates `refs/remotes/origin/*`, racing the background
+    // `fetch_all` of the same repo for its ref locks; wait that one out.
+    for _ in 0..5 {
+        if out.status.success() || args.first() != Some(&"fetch") || !String::from_utf8_lossy(&out.stderr).contains("cannot lock ref") { break; }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        out = git_cmd(dir)?.args(args).output()?;
+    }
     if !out.status.success() {
         bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -635,6 +642,25 @@ mod tests {
         assert_eq!(std::fs::read_to_string(wt.join("package-lock.json")).unwrap(), "2");
         assert_eq!(std::fs::read_to_string(wt.join("src/a.js")).unwrap(), "a");
         assert_eq!(std::fs::read_to_string(wt.join("tests/qa/t.js")).unwrap(), "qa work");
+    }
+
+    /// A review fetch while the background refs fetch holds `origin/main`'s lock waits for it
+    /// instead of escalating the review (sales-agent-pr144, 2026-11-06).
+    #[test]
+    fn fetch_waits_out_a_concurrent_ref_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (up, clone) = (tmp.path().join("up"), tmp.path().join("clone"));
+        init_repo(&up, "main");
+        git(&up, &["commit", "-q", "--allow-empty", "-m", "one"]).unwrap();
+        git(tmp.path(), &["clone", "-q", up.to_str().unwrap(), clone.to_str().unwrap()]).unwrap();
+        git(&up, &["commit", "-q", "--allow-empty", "-m", "two"]).unwrap();
+        let lock = clone.join(".git/refs/remotes/origin/main.lock");
+        std::fs::write(&lock, "").unwrap();
+        let held = lock.clone();
+        let release = std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(1500)); std::fs::remove_file(held).unwrap(); });
+        git(&clone, &["fetch", "-q", "origin", "+refs/heads/main:refs/dat/t/1/base"]).unwrap();
+        release.join().unwrap();
+        assert_eq!(git(&clone, &["rev-parse", "refs/dat/t/1/base"]).unwrap(), git(&up, &["rev-parse", "HEAD"]).unwrap());
     }
 
     /// Grill round 3: thousands of names don't overflow git's argument list.
