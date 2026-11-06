@@ -191,6 +191,8 @@ pub enum Outcome {
 pub(crate) enum End {
     Fail(String),
     Manual(String),
+    /// Superseded (R2d's hello ends an attempt through `finish`).
+    #[allow(dead_code)] // used by R2d
     Abandon,
     /// `update.auto` is off: abandons the attempt only if, under state.lock, it is still a controller's and auto is
     /// still off (an owner who took it over meanwhile keeps it).
