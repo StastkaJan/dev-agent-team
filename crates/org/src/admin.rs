@@ -86,7 +86,8 @@ const U64_QUOTAS: [&str; 2] = ["room_rate", "room_burst"];
 /// One Noise message (decision 23).
 const MIN_BURST: u64 = 65_536;
 
-/// Decision 23: a known name, and a value within its bound.
+/// Decision 23: a known name, and a value within its bound. No quota is 0: the relay drops a token whose quotas
+/// have a 0 (R3b decision 20), which would cut every machine token of the org off.
 fn check_quota(name: &str, value: u64) -> anyhow::Result<()> {
     if !QUOTA_NAMES.contains(&name) {
         bail!(
@@ -97,13 +98,25 @@ fn check_quota(name: &str, value: u64) -> anyhow::Result<()> {
     let min = match name {
         "room_rate" | "rooms_per_token" => 1,
         "room_burst" => MIN_BURST,
-        _ => 0,
+        _ => 1,
     };
     if value < min {
         bail!("{name} must be at least {min}");
     }
     if !U64_QUOTAS.contains(&name) && value > u64::from(u32::MAX) {
         bail!("{name} must be at most {}", u32::MAX);
+    }
+    Ok(())
+}
+
+/// Every quota within its bound (`check_quota`).
+fn check_quotas(q: &RelayQuotas) -> anyhow::Result<()> {
+    let v = serde_json::to_value(q)?;
+    for name in QUOTA_NAMES {
+        let value = v[name]
+            .as_u64()
+            .ok_or_else(|| anyhow!("quota {name} is missing"))?;
+        check_quota(name, value)?;
     }
     Ok(())
 }
@@ -124,6 +137,8 @@ pub fn quotas(db: &Db, org: &str, set: &[(String, u64)], now: i64) -> anyhow::Re
             v[name.as_str()] = json!(value);
         }
         let q: RelayQuotas = serde_json::from_value(v).map_err(|_| Refusal::internal())?;
+        // A value stored before this check existed is named here too.
+        check_quotas(&q).map_err(|e| Refusal::invalid(e.to_string()))?;
         let text = serde_json::to_string(&q).map_err(|_| Refusal::internal())?;
         tx.execute("UPDATE orgs SET quotas = ?1 WHERE id = ?2", [&text, &id])?;
         let changed: serde_json::Map<String, serde_json::Value> =
@@ -222,7 +237,6 @@ mod tests {
         assert!(check_quota("room_burst", MIN_BURST).is_ok());
         assert!(check_quota("room_burst", u64::MAX).is_ok());
         assert!(check_quota("pending_per_ip", u64::from(u32::MAX)).is_ok());
-        assert!(check_quota("pending_per_ip", 0).is_ok());
         for (n, v) in [
             ("room_rate", 0),
             ("room_burst", MIN_BURST - 1),
@@ -240,6 +254,22 @@ mod tests {
         let mut fields = fields;
         fields.sort();
         assert_eq!(names, fields);
+    }
+
+    #[test]
+    fn no_quota_may_be_zero_the_relay_drops_such_a_token() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        create_org(&db, "acme", "admin", 1_900_000_000).unwrap();
+        let before = quotas(&db, "acme", &[], 1_900_000_000).unwrap();
+        for name in QUOTA_NAMES {
+            let e = quotas(&db, "acme", &[(name.to_string(), 0)], 1_900_000_000)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(name) && e.contains("at least"), "{e}");
+        }
+        assert_eq!(quotas(&db, "acme", &[], 1_900_000_000).unwrap(), before);
+        // The defaults every org is created with pass the same check.
+        check_quotas(&RelayQuotas::default()).unwrap();
     }
 
     #[test]

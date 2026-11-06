@@ -290,8 +290,12 @@ pub fn create_org(
         return Err(Refusal::invalid(format!("an org named {name:?} exists")));
     }
     let org = token::new_id('o');
-    let quotas =
-        serde_json::to_string(&wire::RelayQuotas::default()).map_err(|_| Refusal::internal())?;
+    let defaults = wire::RelayQuotas::default();
+    if let Some(field) = defaults.zero_field() {
+        eprintln!("dat-org: the default quota {field} is 0");
+        return Err(Refusal::internal());
+    }
+    let quotas = serde_json::to_string(&defaults).map_err(|_| Refusal::internal())?;
     tx.execute(
         "INSERT INTO orgs (id, name, created_at, quotas) VALUES (?1, ?2, ?3, ?4)",
         params![org, name, now, quotas],

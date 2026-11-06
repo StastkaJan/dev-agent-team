@@ -47,6 +47,24 @@ impl Default for RelayQuotas {
     }
 }
 
+impl RelayQuotas {
+    /// The first field that is 0, if any. The relay drops a snapshot entry whose quotas have one (R3b decision
+    /// 20), so `dat-org` never stores such quotas.
+    pub fn zero_field(&self) -> Option<&'static str> {
+        [
+            ("rooms_per_token", u64::from(self.rooms_per_token)),
+            ("rooms_per_org", u64::from(self.rooms_per_org)),
+            ("splices_per_room", u64::from(self.splices_per_room)),
+            ("room_rate", self.room_rate),
+            ("room_burst", self.room_burst),
+            ("dials_per_ip_per_min", u64::from(self.dials_per_ip_per_min)),
+            ("pending_per_ip", u64::from(self.pending_per_ip)),
+        ]
+        .into_iter()
+        .find_map(|(name, v)| (v == 0).then_some(name))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdmissionToken {
     pub hash: String,
