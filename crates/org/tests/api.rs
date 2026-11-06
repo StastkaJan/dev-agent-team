@@ -295,6 +295,53 @@ async fn stop_cuts_warm_connections_and_restart_serves_again() {
 }
 
 #[tokio::test]
+async fn test_org_serves_with_the_real_limits_across_a_restart() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut o = TestOrg::start_with(dat_org::Limits {
+        body_read_timeout: std::time::Duration::from_millis(300),
+        max_per_ip: 1,
+        ..dat_org::Limits::default()
+    })
+    .await;
+    for round in 0..2 {
+        let addr = o.url.trim_start_matches("http://").to_string();
+        // A slow body is cut off by serve's body timeout.
+        let mut slow = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        let head = format!(
+            "POST {USAGE_PATH} HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {}\r\ncontent-type: application/json\r\ncontent-length: 100\r\n\r\n{{",
+            o.relay_key
+        );
+        slow.write_all(head.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            slow.read_to_end(&mut out),
+        )
+        .await
+        .expect("answered within the body timeout")
+        .ok();
+        let out = String::from_utf8_lossy(&out);
+        assert!(out.starts_with("HTTP/1.1 408"), "round {round}: {out}");
+        // And the per-IP cap applies: one request at once from loopback.
+        let mut held = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        held.write_all(
+            b"POST /v1/tokens HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: 100\r\n\r\n{",
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let (s, v) = call(&o, &o.admin.token, reqwest::Method::GET, "/v1/whoami", None).await;
+        assert_eq!(
+            (s, v["error"]["code"].as_str()),
+            (503, Some("busy")),
+            "round {round}"
+        );
+        drop(held);
+        o.restart().await;
+    }
+}
+
+#[tokio::test]
 async fn other_orgs_are_invisible() {
     let o = TestOrg::start().await;
     let other =

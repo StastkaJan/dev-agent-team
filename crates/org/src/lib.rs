@@ -119,6 +119,26 @@ pub async fn serve_with(
     cfg: Config,
     limits: Limits,
 ) -> anyhow::Result<()> {
+    serve_until(
+        listener,
+        cfg,
+        limits,
+        Default::default(),
+        std::future::pending(),
+    )
+    .await
+}
+
+/// `serve_with` until `halt` completes, then drops the listener, aborts every connection and returns; with
+/// `POST /v1/relay/usage` answers held for `usage_delay` (`TestOrg`).
+#[cfg(feature = "server")]
+pub(crate) async fn serve_until(
+    listener: tokio::net::TcpListener,
+    cfg: Config,
+    limits: Limits,
+    usage_delay: std::sync::Arc<std::sync::Mutex<std::time::Duration>>,
+    halt: impl std::future::Future<Output = ()>,
+) -> anyhow::Result<()> {
     use hyper_util::rt::{TokioIo, TokioTimer};
     use hyper_util::service::TowerToHyperService;
     use std::sync::Arc;
@@ -137,7 +157,7 @@ pub async fn serve_with(
     )));
     let request_timeout = limits.request_timeout;
     let gate = gate::Gate::new(cfg.relay_key.clone(), &limits);
-    let router = app(cfg)
+    let router = app_with_delay(cfg, usage_delay)
         .layer(axum::middleware::from_fn(move |req, next| {
             gate::admit(gate.clone(), req, next)
         }))
@@ -152,10 +172,19 @@ pub async fn serve_with(
     ));
     // Dropped with this future, which aborts every connection.
     let mut conns = tokio::task::JoinSet::new();
+    tokio::pin!(halt);
     loop {
-        let permit = permits.clone().acquire_owned().await?;
+        let permit = tokio::select! {
+            p = permits.clone().acquire_owned() => p?,
+            _ = &mut halt => break,
+        };
         let (stream, peer) = loop {
             tokio::select! {
+                _ = &mut halt => {
+                    drop(listener);
+                    conns.shutdown().await;
+                    return Ok(());
+                }
                 accepted = listener.accept() => match accepted {
                     Ok(accepted) => break accepted,
                     Err(e) => {
@@ -184,6 +213,9 @@ pub async fn serve_with(
                 .await;
         });
     }
+    drop(listener);
+    conns.shutdown().await;
+    Ok(())
 }
 
 #[cfg(feature = "server")]

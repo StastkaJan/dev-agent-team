@@ -2,16 +2,13 @@
 use crate::clock::TestClock;
 use crate::rules::{self, Caller};
 use crate::wire::{self, Kind, MintRequest};
-use crate::{app_with_delay, Config, Db};
-use hyper::server::conn::http1::Builder;
-use hyper_util::rt::TokioIo;
-use hyper_util::service::TowerToHyperService;
+use crate::{serve_until, Config, Db, Limits};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::JoinHandle;
 
 pub const T0: i64 = 1_900_000_000;
 
@@ -28,7 +25,9 @@ pub struct TestOrg {
     pub admin: wire::Minted,
     pub relay_key: String,
     _dir: tempfile::TempDir,
-    /// The accept loop; it owns a JoinSet of connection tasks, aborted with it (decision 21).
+    /// `serve_with`'s, kept across `restart`.
+    limits: Limits,
+    /// `serve_until`'s accept loop; it owns a JoinSet of connection tasks, aborted with it (decision 21).
     task: JoinHandle<()>,
     /// Tells the accept loop to stop and to wait for every connection task to end.
     halt: Option<oneshot::Sender<()>>,
@@ -37,7 +36,13 @@ pub struct TestOrg {
 }
 
 impl TestOrg {
+    /// `start_with` the default `Limits`.
     pub async fn start() -> TestOrg {
+        TestOrg::start_with(Limits::default()).await
+    }
+
+    /// Serves through `serve_with`'s code (limits, timeouts and retention) with `limits`.
+    pub async fn start_with(limits: Limits) -> TestOrg {
         let dir = tempfile::tempdir().expect("temp dir");
         let db = Db::open(&dir.path().join("org.db")).expect("open the database");
         let clock = TestClock::new(T0);
@@ -57,6 +62,7 @@ impl TestOrg {
             admin,
             relay_key: new_relay_key(),
             _dir: dir,
+            limits,
             task: tokio::spawn(async {}),
             halt: None,
             addr,
@@ -75,30 +81,16 @@ impl TestOrg {
     }
 
     fn spawn(&mut self, listener: TcpListener) {
-        let router = app_with_delay(self.config(), self.usage_delay.clone());
-        let (halt, mut halted) = oneshot::channel::<()>();
+        let (cfg, limits, delay) = (self.config(), self.limits.clone(), self.usage_delay.clone());
+        let (halt, halted) = oneshot::channel::<()>();
         self.halt = Some(halt);
         self.task = tokio::spawn(async move {
-            let mut conns = JoinSet::new();
-            loop {
-                tokio::select! {
-                    _ = &mut halted => break,
-                    accepted = listener.accept() => {
-                        let Ok((stream, _)) = accepted else { continue };
-                        let svc = TowerToHyperService::new(router.clone());
-                        conns.spawn(async move {
-                            let _ = Builder::new()
-                                .serve_connection(TokioIo::new(stream), svc)
-                                .with_upgrades()
-                                .await;
-                        });
-                    }
-                    // Reap finished connections so the set doesn't grow.
-                    Some(_) = conns.join_next(), if !conns.is_empty() => {}
-                }
+            let halted = async {
+                let _ = halted.await;
+            };
+            if let Err(e) = serve_until(listener, cfg, limits, delay, halted).await {
+                panic!("TestOrg: {e:#}");
             }
-            drop(listener);
-            conns.shutdown().await;
         });
     }
 
