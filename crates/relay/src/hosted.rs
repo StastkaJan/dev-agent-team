@@ -9,6 +9,7 @@ use crate::Tokens;
 use anyhow::{bail, Context, Result};
 use dat_org::wire::{Snapshot, UsageReport};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fmt;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -340,42 +341,91 @@ async fn fetch_loop(tokens: &Tokens, cfg: &TokensConfig, http: &reqwest::Client)
     }
 }
 
+/// The most rounds a day whose post failed waits before its next post.
+const MAX_BACKOFF_ROUNDS: u64 = 16;
+
+/// What the reporting rounds carry from one to the next.
+struct Rounds {
+    /// Counters per post (halved by a 413).
+    batch: usize,
+    /// This round's number, from 1.
+    round: u64,
+    /// Day -> (posts that failed in a row, the first round it is posted again).
+    failing: HashMap<String, (u32, u64)>,
+}
+
+impl Rounds {
+    fn new(batch: usize) -> Rounds {
+        Rounds {
+            batch,
+            round: 0,
+            failing: HashMap::new(),
+        }
+    }
+
+    /// A post of `day` failed: it waits 1, 2, 4 … rounds, at most `MAX_BACKOFF_ROUNDS`.
+    fn failed(&mut self, day: &str) {
+        let round = self.round;
+        let e = self.failing.entry(day.to_string()).or_insert((0, 0));
+        let wait = 1u64 << e.0.min(6);
+        e.0 += 1;
+        e.1 = round + wait.min(MAX_BACKOFF_ROUNDS);
+    }
+}
+
 /// One reporting round: every report of `usage.to_post(day)` (today first, and not when the
-/// service stored it as it is) in batches of `batch` counters; a report is `sent` once each of
-/// its batches was stored or refused (decision 13). It stops at
-/// the first batch that failed or was too large: the rest wait for the next round. Returns the
-/// round's state line and the refusals (each "<day> batch <i>: <why>").
+/// service stored it as it is) in batches of `rounds.batch` counters; a report is `sent` once
+/// each of its batches was stored or refused (decision 13). A report whose post fails waits
+/// (`Rounds::failed`) while the others go on; a 413 halves the batch and ends the round.
+/// Returns the round's state line and the refusals (each "<day> batch <i>: <why>").
 async fn report_round(
     tokens: &Tokens,
     url: &str,
     key: &str,
     http: &reqwest::Client,
-    batch: &mut usize,
+    rounds: &mut Rounds,
 ) -> (String, Vec<String>) {
+    rounds.round += 1;
     let usage = tokens.usage();
     let day = dat_org::day::utc_day(tokens.now());
     let mut refused = Vec::new();
-    for r in usage.to_post(&day) {
-        for (i, b) in batches(&r, *batch).iter().enumerate() {
+    let mut failed: Option<String> = None;
+    let reports = usage.to_post(&day);
+    rounds
+        .failing
+        .retain(|d, _| reports.iter().any(|r| r.day == *d));
+    'reports: for r in reports {
+        if rounds
+            .failing
+            .get(&r.day)
+            .is_some_and(|(_, next)| rounds.round < *next)
+        {
+            continue;
+        }
+        for (i, b) in batches(&r, rounds.batch).iter().enumerate() {
             match post(http, url, key, b).await {
                 Posted::Stored => {}
                 Posted::Refused(why) => refused.push(format!("{} batch {i}: {why}", r.day)),
                 Posted::TooLarge => {
-                    *batch = (*batch / 2).max(1);
+                    rounds.batch = (rounds.batch / 2).max(1);
                     let line = format!(
                         "admission: usage post too large (413), {} counters per post from now (a bug)",
-                        *batch
+                        rounds.batch
                     );
                     return (line, refused);
                 }
                 Posted::Failed(e) => {
-                    return (format!("admission: usage post failed: {e:#}"), refused)
+                    rounds.failed(&r.day);
+                    failed.get_or_insert(format!("admission: usage post failed: {e:#}"));
+                    continue 'reports;
                 }
             }
         }
+        rounds.failing.remove(&r.day);
         usage.sent(&r);
     }
-    ("admission: usage posted".into(), refused)
+    let line = failed.unwrap_or_else(|| "admission: usage posted".into());
+    (line, refused)
 }
 
 /// Post usage → save, every `every`, whatever the fetching does (decision 17).
@@ -383,7 +433,7 @@ async fn report_loop(tokens: &Tokens, cfg: &TokensConfig, http: &reqwest::Client
     let url = cfg.usage_url();
     let mut tick = tokio::time::interval(cfg.every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut batch = BATCH;
+    let mut rounds = Rounds::new(BATCH);
     // Each answer is logged when it changes (decisions 13, 15).
     let mut last: Option<String> = Some("admission: usage posted".into());
     let mut last_refused: Vec<String> = Vec::new();
@@ -391,7 +441,7 @@ async fn report_loop(tokens: &Tokens, cfg: &TokensConfig, http: &reqwest::Client
     let mut saved_rev: Option<u64> = None;
     loop {
         tick.tick().await;
-        let (state, refused) = report_round(tokens, &url, &cfg.key, http, &mut batch).await;
+        let (state, refused) = report_round(tokens, &url, &cfg.key, http, &mut rounds).await;
         for r in refused.iter().filter(|r| !last_refused.contains(r)) {
             eprintln!("admission: usage refused (400), dropped: {r}");
         }
@@ -459,6 +509,14 @@ mod tests {
     async fn canned(
         replies: Vec<&'static str>,
     ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        canned_with(move |i, _| replies.get(i).copied()).await
+    }
+
+    /// `canned`, answering request `i` with request text `req` with `f(i, req)` (None: `200
+    /// {"stored":1}`).
+    async fn canned_with(
+        f: impl Fn(usize, &str) -> Option<&'static str> + Send + 'static,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -468,10 +526,6 @@ mod tests {
         tokio::spawn(async move {
             while let Ok((mut s, _)) = l.accept().await {
                 let i = seen.fetch_add(1, Ordering::SeqCst);
-                let (status, body) = match replies.get(i) {
-                    Some(s) => (*s, "{}"),
-                    None => ("200 OK", r#"{"stored":1}"#),
-                };
                 // Read the head and the body, then answer and close.
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 4096];
@@ -493,6 +547,10 @@ mod tests {
                         }
                     }
                 }
+                let (status, body) = match f(i, &String::from_utf8_lossy(&buf)) {
+                    Some(s) => (s, "{}"),
+                    None => ("200 OK", r#"{"stored":1}"#),
+                };
                 let reply = format!(
                     "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
@@ -516,21 +574,65 @@ mod tests {
         let http = client().unwrap();
         // 413, then a failure: nothing of yesterday is acknowledged in either round.
         let (url, n) = canned(vec!["413 Payload Too Large", "503 Service Unavailable"]).await;
-        let mut batch = 2;
-        let (line, _) = report_round(&t, &url, "k", &http, &mut batch).await;
+        let mut rounds = Rounds::new(2);
+        let (line, _) = report_round(&t, &url, "k", &http, &mut rounds).await;
         assert!(line.contains("413"), "{line}");
-        assert_eq!((batch, n.load(Ordering::SeqCst)), (1, 1));
-        let (line, _) = report_round(&t, &url, "k", &http, &mut batch).await;
+        assert_eq!((rounds.batch, n.load(Ordering::SeqCst)), (1, 1));
+        let (line, _) = report_round(&t, &url, "k", &http, &mut rounds).await;
         assert!(line.contains("503"), "{line}");
         assert_eq!(t.usage().reports(&day).len(), 1, "still unsent");
         // Then both batches of one counter are stored: the day is acknowledged.
-        let (line, refused) = report_round(&t, &url, "k", &http, &mut batch).await;
+        let (line, refused) = report_round(&t, &url, "k", &http, &mut rounds).await;
         assert_eq!(
             (line.as_str(), refused.len()),
             ("admission: usage posted", 0)
         );
         assert_eq!(n.load(Ordering::SeqCst), 4);
         assert!(t.usage().reports(&day).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_day_that_keeps_failing_backs_off_and_blocks_no_other_day() {
+        use dat_org::clock::TestClock;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let t = Tokens::new(TestClock::new(1_900_000_000).clock());
+        let day = |back: i64| dat_org::day::utc_day(t.now() - back * 86_400);
+        for back in [2, 1, 0] {
+            t.usage().add(&day(back), "t1", "AAAAAA", 1, 0, 0);
+        }
+        // Two days back always gets a 500; every other post is stored.
+        let bad = format!("\"day\":\"{}\"", day(2));
+        let posts_of_bad = Arc::new(AtomicUsize::new(0));
+        let seen = posts_of_bad.clone();
+        let (url, _) = canned_with(move |_, req| {
+            req.contains(&bad).then(|| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                "500 Internal Server Error"
+            })
+        })
+        .await;
+        let http = client().unwrap();
+        let mut rounds = Rounds::new(BATCH);
+        let (line, _) = report_round(&t, &url, "k", &http, &mut rounds).await;
+        assert!(line.contains("500"), "{line}");
+        // Today and yesterday were stored all the same.
+        let left: Vec<String> = t.usage().to_post(&day(0)).into_iter().map(|r| r.day).collect();
+        assert_eq!(left, vec![day(2)]);
+        // The failing day waits 1, then 2, then 4 rounds between its posts (at most 16).
+        let mut posted_in = Vec::new();
+        for round in 2..=12 {
+            let before = posts_of_bad.load(Ordering::SeqCst);
+            report_round(&t, &url, "k", &http, &mut rounds).await;
+            if posts_of_bad.load(Ordering::SeqCst) > before {
+                posted_in.push(round);
+            }
+        }
+        assert_eq!(posted_in, vec![2, 4, 8]);
+        // Today's new counters are posted meanwhile.
+        t.usage().add(&day(0), "t1", "AAAAAA", 1, 0, 0);
+        report_round(&t, &url, "k", &http, &mut rounds).await;
+        assert_eq!(t.usage().to_post(&day(0)).len(), 1);
     }
 
     #[tokio::test]
