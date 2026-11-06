@@ -715,7 +715,7 @@ const JS_DATE_MAX_S: i64 = 8_640_000_000_000;
 /// expiry within a JS Date's range; anything else from the worker is dropped.
 fn relay_token_of(v: Option<&Value>) -> Option<Value> {
     let v = v?;
-    let at = v.get("expires_at")?.as_i64().filter(|at| at.abs() <= JS_DATE_MAX_S)?;
+    let at = v.get("expires_at")?.as_i64().filter(|at| (-JS_DATE_MAX_S..=JS_DATE_MAX_S).contains(at))?;
     let id = match v.get("id") {
         None | Some(Value::Null) => Value::Null,
         Some(Value::String(s)) => Value::String(s.clone()),
@@ -800,7 +800,7 @@ mod tests {
         let ok = json!({"id": "tabcdefghijkl", "expires_at": 1_900_000_000});
         assert_eq!(relay_token_of(Some(&ok)), Some(ok.clone()));
         assert_eq!(relay_token_of(Some(&json!({"expires_at": 5}))), Some(json!({"id": null, "expires_at": 5})));
-        for bad in [json!({"expires_at": "nope"}), json!({"expires_at": -10_000_000_000_000_i64}), json!({"expires_at": 8_640_000_000_001_i64}),
+        for bad in [json!({"expires_at": "nope"}), json!({"expires_at": -10_000_000_000_000_i64}), json!({"expires_at": 8_640_000_000_001_i64}), json!({"expires_at": i64::MIN}), json!({"expires_at": i64::MAX}),
                     json!({"expires_at": 1.5}), json!({"id": 7, "expires_at": 5}), json!("x"), json!(null), json!({})] {
             assert_eq!(relay_token_of(Some(&bad)), None, "{bad}");
         }
