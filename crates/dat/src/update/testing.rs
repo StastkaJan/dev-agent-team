@@ -209,12 +209,14 @@ pub struct FakeDocker {
     pub fail_build: Mutex<HashMap<String, VecDeque<String>>>,
     /// Runs at the start of each build, with its tag.
     pub on_build: Mutex<Option<RestartHook>>,
+    /// Runs at the start of each untag, with its tag (tests block it: a slow `docker rmi`).
+    pub on_untag: Mutex<Option<RestartHook>>,
 }
 
 impl FakeDocker {
     pub fn new() -> FakeDocker {
         FakeDocker { tags: Mutex::new(BTreeMap::new()), calls: Mutex::new(Vec::new()), fail_build: Mutex::new(HashMap::new()),
-            on_build: Mutex::new(None) }
+            on_build: Mutex::new(None), on_untag: Mutex::new(None) }
     }
 
     /// `tag` points at a fresh id labelled `label`.
@@ -264,6 +266,9 @@ impl Docker for FakeDocker {
 
     fn untag(&self, tag: &str) -> anyhow::Result<()> {
         self.calls.lock().unwrap().push(format!("untag {tag}"));
+        if let Some(f) = self.on_untag.lock().unwrap().as_ref() {
+            f(tag);
+        }
         self.tags.lock().unwrap().remove(tag);
         Ok(())
     }

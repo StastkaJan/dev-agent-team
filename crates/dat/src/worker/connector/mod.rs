@@ -455,6 +455,12 @@ async fn admission<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(ctx: &Arc
     s.cap_json(JSON_CAP);
     let key = s.remote_key().to_vec();
     let Some(Ctl::Hello(hello)) = link::recv_ctl(&mut s).await? else { bail!("{}: no connector hello", noise::fingerprint(&key)) };
+    // Revoked while it shook hands: told as any unknown controller is, before its hello is judged (which may record
+    // what it asked for and start an update).
+    if !ctx.allowed.borrow().contains_key(&key) {
+        dat_remote::noise::Link::refuse(s.link_mut(), "unknown controller").await;
+        bail!("unknown controller");
+    }
     let welcome = match ctx.answer(&hello).await {
         Some(Ok(w)) => w,
         Some(Err(r)) => {
@@ -465,7 +471,7 @@ async fn admission<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(ctx: &Arc
         // The barrier is closed with nothing to tell: as R1's connector with its daemon down.
         None => bail!("{}: no welcome yet (the daemon doesn't answer, or the update is recovering)", noise::fingerprint(&key)),
     };
-    // Revoked while it shook hands: told as any unknown controller is.
+    // Revoked while its hello was judged.
     let known = ctx.allowed.borrow().get(&key).cloned();
     let Some(name) = known else {
         dat_remote::noise::Link::refuse(s.link_mut(), "unknown controller").await;
@@ -2993,5 +2999,108 @@ mod tests {
             assert_eq!(refused_kind(&e), "update_failed");
             assert!(laptop_error(&e).to_string().starts_with("desk-pc needs a manual repair after updating to 0.2.0"), "{:#}", laptop_error(&e));
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_revoked_before_its_hello_is_judged_changes_nothing() {
+        let mut fx = up_fx("0.2.0", "0.2.0");
+        fx.on_020();
+        let d = fx.daemon("0.2.0").await;
+        let w = fx.worker(d).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        open_when_ready(&w, &laptop).await;
+        let before = fx.state();
+        let l = dat_remote::ws::dial_path(&w.direct, "/v1/worker").await.unwrap();
+        let mut s = dat_remote::noise::connect_ik(l, &laptop, &worker_key(&w), Purpose::Worker).await.unwrap();
+        files::controllers(&files::dir(w.root.path())).remove_key(&laptop.public).unwrap();
+        w.ctx().refresh().unwrap();
+        // A newer incompatible laptop: judged, it would record `asked` and start an update.
+        let e = link::client_hello(&mut s, &laptop_hello("0.3.0", &other(&fx.side("0.2.0")))).await.unwrap_err();
+        assert!(e.downcast_ref::<dat_remote::ws::Refused>().is_some_and(|r| r.0 == "unknown controller"), "{e:#}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(fx.state(), before, "no `asked`, no attempt");
+    }
+
+    /// A worker on 0.2.0 whose controller attempt to 0.2.5 has a staging tag, a laptop admitted once the barrier
+    /// opened, and from then on every untag blocked until the returned flag is set (a slow `docker rmi`).
+    async fn slow_untag() -> (UpFx, PairedWorker, Keypair, Arc<std::sync::atomic::AtomicBool>) {
+        let mut fx = up_fx("0.2.0", "0.2.0");
+        fx.on_020();
+        let mut a = open_attempt(Step::Fetching, Mode::Optional);
+        (a.to, a.from, a.by) = ("0.2.5".into(), "0.2.0".into(), By::Controller);
+        a.staged = vec![format!("dat/box:staging-{ID}")];
+        fx.set(|s| s.attempt = Some(a));
+        let d = fx.daemon("0.2.0").await;
+        let w = fx.worker(d).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        answer(&w, &laptop, &Hello { proto: proto::VERSION, ..Default::default() }).await.unwrap_or_else(|e| panic!("{e:#}"));
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let r = released.clone();
+        *fx.docker.on_untag.lock().unwrap() = Some(Box::new(move |_: &str| {
+            let t = std::time::Instant::now();
+            while !r.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }));
+        (fx, w, laptop, released)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slow_supersede_never_holds_up_a_compatible_laptops_welcome() {
+        let (fx, w, laptop, released) = slow_untag().await;
+        let t = std::time::Instant::now();
+        let o = answer(&w, &laptop, &laptop_hello("0.3.0", &fx.side("0.2.0"))).await.unwrap_or_else(|e| panic!("{e:#}"));
+        assert!(t.elapsed() < Duration::from_secs(1), "welcomed in {:?}", t.elapsed());
+        let update = o.welcome.update.expect("the snapshot's attempt");
+        assert_eq!((update["state"].as_str(), update["to"].as_str()), (Some("fetching"), Some("0.2.5")), "{update}");
+        eventually(|| fx.docker.calls.lock().unwrap().iter().any(|c| c.starts_with("untag dat/box:staging-"))).await;
+        released.store(true, Ordering::SeqCst);
+        let a = fx.until("superseded", |s| s.attempt.as_ref().is_some_and(|a| a.to == "0.3.0")).await.attempt.unwrap();
+        assert_eq!((a.mode, a.by), (Mode::Optional, By::Controller), "the action went on after the welcome");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slow_supersede_answers_an_incompatible_laptop_in_time() {
+        let (fx, w, laptop, released) = slow_untag().await;
+        let t = std::time::Instant::now();
+        let e = answer(&w, &laptop, &laptop_hello("0.3.0", &other(&fx.side("0.2.0")))).await.err().expect("refused");
+        assert!(t.elapsed() < Duration::from_secs(2), "answered in {:?}", t.elapsed());
+        let r = refusal(&e).unwrap_or_else(|| panic!("{e:#}"));
+        assert_eq!((r.kind.as_str(), &r.extra), ("updating", &serde_json::Map::new()), "still running: as a busy lock");
+        assert!(fx.docker.calls.lock().unwrap().iter().any(|c| c.starts_with("untag dat/box:staging-")), "the supersede was under way");
+        released.store(true, Ordering::SeqCst);
+        let a = fx.until("superseded", |s| s.attempt.as_ref().is_some_and(|a| a.to == "0.3.0")).await.attempt.unwrap();
+        assert_eq!((a.mode, a.by), (Mode::Needed, By::Controller));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_busy_state_lock_skips_the_action() {
+        let mut fx = up_fx("0.2.0", "0.2.0");
+        fx.on_020();
+        let d = fx.daemon("0.2.0").await;
+        let w = fx.worker(d).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        open_when_ready(&w, &laptop).await;
+        // A step being written, or `setup --local` before it takes install.lock: only state.lock is held.
+        let (layout, (tx, rx), (done_tx, done_rx)) = (fx.layout.clone(), std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        let holder = std::thread::spawn(move || {
+            let _state = ustate::lock(&layout, Duration::from_secs(1)).unwrap();
+            tx.send(()).unwrap();
+            let _ = done_rx.recv();
+        });
+        rx.recv().unwrap();
+        let before = fx.state();
+        let e = answer(&w, &laptop, &laptop_hello("0.3.0", &other(&fx.side("0.2.0")))).await.err().expect("refused");
+        let r = refusal(&e).unwrap();
+        assert_eq!((r.kind.as_str(), &r.extra), ("updating", &serde_json::Map::new()));
+        let o = answer(&w, &laptop, &laptop_hello("0.3.0", &fx.side("0.2.0"))).await.unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(o.welcome.update, None);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(fx.state(), before, "skipped: no attempt, `asked` unchanged");
+        done_tx.send(()).unwrap();
+        holder.join().unwrap();
     }
 }

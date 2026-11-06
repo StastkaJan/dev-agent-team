@@ -10,11 +10,11 @@ use serde_json::Map;
 
 use super::attempt::Request;
 use super::compat::{self, Side};
-use super::decide::{self, Action, Answer, Reply, UpdateInfo, View};
+use super::decide::{self, Action, Answer, Reply, View};
 use super::engine::{Outcome, Updater};
 use super::layout::{Install, Layout};
 use super::settings;
-use super::state::{self, Attempt, By, State, Step};
+use super::state::{self, By, State, Step};
 use super::sys::Docker;
 use super::version::Release;
 use crate::worker::link::{Hello, Refuse, Welcome};
@@ -22,6 +22,9 @@ use crate::worker::proto;
 
 /// How long a live tag's label is trusted (decision 7); the cache is also cleared at every attempt step.
 const LABELS_FOR: Duration = Duration::from_secs(10);
+/// How long an incompatible laptop's hello waits for its action (well under the laptop's 10 s `HELLO_LIMIT`): a
+/// supersede drops staging tags and runs retention under state.lock, which can take a while.
+const ACTION_WAIT: Duration = if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(3) };
 
 fn log(line: &str) {
     eprintln!("dat worker connector: {line}");
@@ -72,6 +75,9 @@ pub struct Judge {
     labels: Mutex<Labels>,
     docker_said: Said,
     state_said: Said,
+    /// Added to the clock (tests: the label cache's expiry).
+    #[cfg(test)]
+    skew: Mutex<Duration>,
 }
 
 impl Judge {
@@ -83,12 +89,19 @@ impl Judge {
             log(&format!("the hello doesn't judge {}: no build context for them under {}", unjudged.join(", "), install.asset_root().display()));
         }
         Judge { install, layout, docker, updater, root, side, previous: Mutex::default(), labels: Mutex::default(),
-            docker_said: Said::default(), state_said: Said::default() }
+            docker_said: Said::default(), state_said: Said::default(), #[cfg(test)] skew: Mutex::default() }
     }
 
     /// The judge of `up`'s install.
     pub fn of(up: &Arc<Updater>) -> Judge {
         Judge::new(up.root.clone(), up.install.clone(), up.layout.clone(), up.docker.clone(), Some(up.clone()))
+    }
+
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        return Instant::now() + *self.skew.lock().unwrap();
+        #[cfg(not(test))]
+        Instant::now()
     }
 
     /// This connector's release (`None`: a checkout).
@@ -182,19 +195,31 @@ impl Judge {
 
     /// `compat::live_mismatch` over the label cache (decision 7); a Docker error is logged when it changes.
     fn live(&self, judged: &[String], epoch: &Epoch) -> anyhow::Result<Vec<String>> {
-        let mut c = self.labels.lock().unwrap_or_else(|e| e.into_inner());
-        if c.epoch.as_ref() != Some(epoch) || c.since.is_none_or(|t| t.elapsed() >= LABELS_FOR) {
-            *c = Labels { epoch: Some(epoch.clone()), since: Some(Instant::now()), labels: BTreeMap::new() };
-        }
+        // The cache's mutex is never held across `docker image inspect`: read outside, stored after.
+        let (mut known, since) = {
+            let mut c = self.labels.lock().unwrap_or_else(|e| e.into_inner());
+            let now = self.now();
+            if c.epoch.as_ref() != Some(epoch) || c.since.is_none_or(|t| now.saturating_duration_since(t) >= LABELS_FOR) {
+                *c = Labels { epoch: Some(epoch.clone()), since: Some(now), labels: BTreeMap::new() };
+            }
+            (c.labels.clone(), c.since)
+        };
+        let mut read = vec![];
         let mut label = |tag: &str| -> anyhow::Result<Option<String>> {
-            if let Some(l) = c.labels.get(tag) {
+            if let Some(l) = known.get(tag) {
                 return Ok(l.clone());
             }
             let l = self.docker.label(tag)?;
-            c.labels.insert(tag.to_string(), l.clone());
+            known.insert(tag.to_string(), l.clone());
+            read.push((tag.to_string(), l.clone()));
             Ok(l)
         };
         let out = compat::live_mismatch(&mut label, &self.side, judged);
+        let mut c = self.labels.lock().unwrap_or_else(|e| e.into_inner());
+        if c.epoch.as_ref() == Some(epoch) && c.since == since {
+            c.labels.extend(read);
+        }
+        drop(c);
         self.docker_said.note(out.as_ref().err().map(|e| format!("can't read the live images' labels (laptops are welcomed meanwhile): {e:#}")));
         out
     }
@@ -220,39 +245,44 @@ impl Judge {
         }
     }
 
-    /// The decision's action, and the answer it comes to: a compatible laptop always keeps its welcome (decision 3);
-    /// an incompatible one is told what happened (decision 10).
+    /// The decision's action, run as a task of its own (it holds state.lock while it drops tags and retains), and
+    /// the answer it comes to: a compatible laptop keeps its welcome at once, `welcome.update` from the snapshot
+    /// (decision 3); an incompatible one waits up to `ACTION_WAIT` and is told what happened (decision 10), or, when
+    /// the action is still running, `updating {}` as for a busy lock.
     async fn act(&self, reply: Reply, action: Action, s: &State) -> Reply {
-        let Some(up) = &self.updater else { return reply };
-        match action {
-            Action::None => reply,
+        let Some(up) = self.updater.clone() else { return reply };
+        let (req, wait) = match action {
+            Action::None => return reply,
+            // `begin` abandons a controller's attempt while `update.auto` is off, under the lock (an owner who took it
+            // over meanwhile keeps it); a busy lock leaves it to the engine's next step.
             Action::Abandon(id) => {
-                // `begin` abandons a controller's attempt while `update.auto` is off, under the lock (an owner who took
-                // it over meanwhile keeps it); a busy lock leaves it to the engine's next step.
-                if let Some((a, to)) = s.attempt.as_ref().filter(|a| a.id == id).and_then(|a| Some((a, Release::parse(&a.to).ok()?))) {
-                    let req = Request { to, by: By::Controller, mode: a.mode, allow_downgrade: false, confirmed_current: None };
-                    let _ = up.try_request(req).await;
-                }
-                reply
-            }
-            Action::Start(req) => {
-                let to = req.to.as_str();
-                let done = up.try_request(req).await;
-                let open = match &done {
-                    Ok(Some(Outcome::Started(a) | Outcome::Upgraded(a) | Outcome::Same(a))) => Some(a.clone()),
-                    _ => None,
+                let Some((a, to)) = s.attempt.as_ref().filter(|a| a.id == id).and_then(|a| Some((a, Release::parse(&a.to).ok()?))) else {
+                    return reply;
                 };
-                match reply {
-                    Reply::Welcome(info) => Reply::Welcome(open.map(|a| self.info(&a, up)).or(info)),
-                    _ => match (open, done) {
-                        (Some(a), _) => decide::updating(&a, up.waiting_for()),
-                        // Skipped: state.lock is busy (an owner's `setup --local`, or a step being written).
-                        (None, Ok(None)) => Reply::Refuse { kind: "updating".into(), detail: "the update state is busy".into(), extra: Map::new() },
-                        (None, Ok(Some(_))) => self.refused(&to, "the update request changed nothing", up),
-                        (None, Err(why)) => self.refused(&to, &why, up),
-                    },
-                }
+                (Request { to, by: By::Controller, mode: a.mode, allow_downgrade: false, confirmed_current: None }, false)
             }
+            // Only an incompatible laptop's answer depends on what its start came to.
+            Action::Start(req) => (req, matches!(reply, Reply::Refuse { .. })),
+        };
+        let to = req.to.as_str();
+        let task = tokio::spawn({
+            let up = up.clone();
+            async move { up.try_request(req).await }
+        });
+        if !wait {
+            return reply;
+        }
+        let done = match tokio::time::timeout(ACTION_WAIT, task).await {
+            Ok(Ok(done)) => done,
+            // Still running (it completes on its own), or its task failed.
+            Ok(Err(_)) | Err(_) => Ok(None),
+        };
+        match done {
+            Ok(Some(Outcome::Started(a) | Outcome::Upgraded(a) | Outcome::Same(a))) => decide::updating(&a, up.waiting_for()),
+            // Skipped: state.lock is busy (an owner's `setup --local`, or a step being written), or the action is slow.
+            Ok(None) => Reply::Refuse { kind: "updating".into(), detail: "the update state is busy".into(), extra: Map::new() },
+            Ok(Some(_)) => self.refused(&to, "the update request changed nothing", &up),
+            Err(why) => self.refused(&to, &why, &up),
         }
     }
 
@@ -268,14 +298,50 @@ impl Judge {
         Reply::Refuse { kind: "update_failed".into(), detail: format!("the update to {to} was refused: {why}"), extra }
     }
 
-    /// `welcome.update` for attempt `a` (decision 9).
-    fn info(&self, a: &Attempt, up: &Updater) -> UpdateInfo {
-        UpdateInfo {
-            state: a.step,
-            to: a.to.clone(),
-            mode: a.mode,
-            waiting_for: if a.step == Step::Draining { up.waiting_for().or(a.waiting_for) } else { None },
-            retrying: a.last_error.is_some(),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::update::testing::{tree, FakeDocker};
+
+    /// A checkout's judge over `tree`'s asset root, its live tags labelled as that root's contexts.
+    fn judge() -> (tempfile::TempDir, Arc<FakeDocker>, Judge) {
+        let d = tempfile::tempdir().unwrap();
+        let install = Install::Checkout { asset_root: d.path().join("checkout") };
+        tree(&install.asset_root());
+        let docker = Arc::new(FakeDocker::new());
+        let j = Judge::new(d.path().into(), install, Layout { home: d.path().join("home") }, docker.clone(), None);
+        for (image, digest) in &j.side.contexts {
+            docker.put(image, digest);
         }
+        (d, docker, j)
+    }
+
+    fn epoch(step: Option<Step>) -> Epoch {
+        (Some("0.2.0".into()), step.map(|s| ("1000-0a0b0c0d".to_string(), s)))
+    }
+
+    #[test]
+    fn live_labels_are_cached_for_ten_seconds() {
+        let (_d, docker, j) = judge();
+        let box_ = ["dat/box".to_string()];
+        assert!(j.live(&box_, &epoch(None)).unwrap().is_empty());
+        docker.put("dat/box", "relabelled");
+        assert!(j.live(&box_, &epoch(None)).unwrap().is_empty(), "read 0 s ago: cached");
+        *j.skew.lock().unwrap() = Duration::from_secs(9);
+        assert!(j.live(&box_, &epoch(None)).unwrap().is_empty(), "9 s: still cached");
+        *j.skew.lock().unwrap() = Duration::from_secs(10);
+        assert_eq!(j.live(&box_, &epoch(None)).unwrap(), box_, "10 s: read again");
+    }
+
+    #[test]
+    fn an_attempt_step_clears_the_label_cache() {
+        let (_d, docker, j) = judge();
+        let box_ = ["dat/box".to_string()];
+        assert!(j.live(&box_, &epoch(Some(Step::Building))).unwrap().is_empty());
+        docker.put("dat/box", "retagged");
+        assert!(j.live(&box_, &epoch(Some(Step::Building))).unwrap().is_empty(), "same step: cached");
+        assert_eq!(j.live(&box_, &epoch(Some(Step::Draining))).unwrap(), box_, "another step: read again");
     }
 }
