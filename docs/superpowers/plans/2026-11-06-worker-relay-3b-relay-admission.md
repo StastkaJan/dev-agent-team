@@ -41,17 +41,17 @@
 | U3 | Quota defaults are §7.3's, set per org in the service; the relay only enforces what each snapshot entry carries. | User decision. |
 | 1 | In `Tokens` mode the owner's **data** sockets (`/v1/room/<id>`, `/v1/host/<id>`) need a token too: `Tokens::check_data(authorization, &room_pass)` accepts exactly the token the room registered with (`hash(bearer) == pass.hash`) while `valid(&pass)` holds (decision 4). It **never** looks at the snapshot's age, so it never answers 4412: anything else is 4411. The connector already sends the same headers on both (`crates/remote/src/room.rs:89-104`). | A data socket is an owner socket and counts against the owner's token (§7.3). Grill r1 C1 / codex I3: running the staleness check on data sockets would leave an open room unable to take any new laptop during an org outage, against §7.4 "Rooms already open stay open". |
 | 2 | Admission order for a **control** socket: no snapshot, `fetched_at` in the future, or `now − fetched_at > 600 s` (checked arithmetic) → **4412** `admission unavailable`; no or malformed bearer, unknown hash, or `expires_at ≤ now` → **4411** `token invalid, expired or revoked`; then rooms per token, then per org → **4402** `quota: rooms per token` / `quota: rooms per org`; then today's `max_rooms` → 4429. | §7.4: staleness refuses every new registration; §7.3: quota closes go to the owner. A future fetch time (clock rollback, edited file) must not stretch the window (grill r1 M8, codex I9). |
-| 3 | A room takeover (same room, a newer control socket, today's 4409 path) doesn't count as a new room for the token's or org's quota, and is allowed only to a token **of the same org** as the room's current owner; a token of another org is closed with 4409 `room held by another org` and the current owner keeps the room. | §7.3 counts rooms, not sockets; a token rotation (same org) must take over at once, but a holder of a leaked room secret with another org's token must not black-hole the worker (grill r1, claude-cd I4). |
+| 3 | A room takeover (same room, a newer control socket, today's 4409 path) doesn't count as a new room for the token's or org's quota, and is allowed only to a token **of the same org** as the room's current owner; a token of another org is closed with 4409 `room held by another org` and the current owner keeps the room. A same-org takeover installs a fresh `Room` whose `pass` is the **new** socket's, so revoking the old token afterwards (spec §7.5's order: mint, `relay token`, revoke) never closes the rotated room. | §7.3 counts rooms, not sockets; a token rotation (same org) must take over at once, but a holder of a leaked room secret with another org's token must not black-hole the worker (grill r1, claude-cd I4). |
 | 4 | A socket's token stays valid while it is in the **current** snapshot and unexpired, whatever the snapshot's age: a stale snapshot never closes rooms; a fresh one without the token does (4411), and expiry does at once (sweep). | §7.4 "Rooms already open stay open", "a room it already holds stays open until the relay fetches a snapshot again", "Expiry is enforced locally". |
 | 5 | Room-level quotas (splices, dial rate, rate and burst) are the owner token's at registration; a later snapshot changes them for the next registration. | One room, one owner; re-reading quotas per message buys nothing. |
 | 6 | "Spliced pairs per room" is a **reservation** taken when a dialer is admitted and held by a `SpliceSlot` guard until that dialer's task ends (waiting, handoff, splice, or any failure): a dialer is refused 4429 when the room's `reserved ≥ splices_per_room`; the pending cap (`max_pending`, 8) applies as today. The count lives in a shared `Arc<AtomicUsize>` carried over on a takeover, so the guard always decrements the counter it incremented. | Grill r1 codex I4: counting `pending.len()` leaves a gap between the data socket removing the pending entry and the dialer task consuming the handoff; a reservation independent of the pending map has none. |
 | 7 | Dials per room per source IP: a 60 s sliding window of dial times (≤ `dials_per_ip_per_min`, 30) and ≤ `pending_per_ip` (4) waiting at once, both → 4429 `busy`; keyed by `ip_key` (IPv4, or the IPv6 /64, `lib.rs:373-387`), on the forwarded IP behind a proxy. Hosted only (needs the room's quotas). | §7.3 last row; §7.1 room-id flood. |
 | 8 | An authenticated owner's sockets take a **token slot** instead of an IP slot (the pre-upgrade IP slot is given back once the token is admitted). Cap per token: `rooms_per_token × (1 + max_pending + splices_per_room)` = 2 × 25 = 50 by default; over it 4429. Dialers keep today's per-IP cap (32) and upgrade caps. | §7.3 "Socket caps"; the cap is the most a token's rooms can legitimately hold. |
-| 9 | The token bucket is per room, shared by both directions and every pair of the room: before forwarding a message of `n` bytes the pump waits until the bucket holds `min(n, burst)` tokens, then subtracts the **full** `n` (the level may go negative: debt), so every byte is charged and the sustained rate holds for messages larger than the burst. Early messages a dialer sent before the owner's data socket arrived go through the same charge (rate, usage, daily cap) before they are forwarded. | §7.3 "the relay reads the faster leg more slowly"; grill r1 codex I5, I6: no unmetered path, no rate gap for large messages. |
+| 9 | The token bucket is per room, shared by both directions and every pair of the room: before forwarding a message of `n` bytes the pump waits until the bucket holds `min(n, burst)` tokens, then subtracts the **full** `n` (the level may go negative: debt), so every byte is charged and the sustained rate holds for messages larger than the burst. `Bucket::new` honours the configured rate and burst as they are and refuses zero for either (`Option<Bucket>`: `None` → logged once, the room runs without a bucket; the flags refuse 0 at parse time); the service's policy bounds (R3a decision 23) stay separate. Early messages a dialer sent before the owner's data socket arrived go through the same charge (rate, usage, daily cap) before they are forwarded. | §7.3 "the relay reads the faster leg more slowly"; grill r1 codex I5, I6: no unmetered path, no rate gap for large messages. |
 | 10 | Self-hosted `--room-rate <size>` sets `room_rate` with `room_burst = 8 × room_rate` (§7.3's ratio); `--room-bytes-per-day <size>`: once a room's bytes (both directions) for the UTC day reach the cap, its live pairs close (4429 `busy` to the dialer, 4402 `quota: room bytes per day` to the owner's data socket) and new dialers get 4429 until UTC midnight; the control socket stays. Sizes take `K`/`M`/`G` (binary) suffixes. Both off by default; neither applies in `Tokens` mode (the snapshot's quotas do). | §7.2 names the flags without semantics; v1 caps no bytes on the hosted relay (§7.3), but a self-hosted operator asked for one explicitly. |
 | 11 | Usage directions: `bytes_in` = bytes the relay carried **to the room owner** (dialer → worker), `bytes_out` = **from** the room owner; `splices` = pairs spliced. Counted per `(token id, 6-char room prefix)` for the UTC day of the relay's clock. | §7.4 names the fields without directions; the owner (the token holder) is the one billed. |
 | 12 | `admission.json` = `{relay_id, fetched_at, snapshot, usage: {day, counters}, unsent: [UsageReport]}`, written atomically with mode 0600 (its directory created 0700 when missing) after every fetch and every report round, under one save mutex. It is loaded **once**, by `load_state` before serving (`main`; tests call it too); `run_tokens` never loads. `relay_id` is 16 random bytes base64url, created once and kept in the file. A file that doesn't parse is renamed `admission.json.broken-<unix>` and logged; the relay then starts with no snapshot (4412 until the first fetch). A restored `fetched_at` in the future counts as no fetch (decision 2). | §7.4: persisted snapshot and day counters. If the file is lost, a fresh `relay_id` starts new counters, which the service sums with the old relay id's maxima (R3a decision 13): nothing is double counted. |
-| 13 | When the UTC day changes, the day's final counters move to `unsent`; an unsent day is dropped only after **every** batch of it was stored. Each report is posted in batches of at most 1 000 counters (well under R3a's 2 MiB / 10 000 limit); today's counters are posted every round (cumulative). A failed batch is retried at the next round; `413` halves the batch size for the next round and is logged as a bug; `400` drops that batch with a log line (it can never succeed); `401` keeps it. Splitting is safe because the service keeps the max per key. | §7.4: duplicates and losses must count once; grill r1 claude-ab I2, codex I7: one oversized post must never stop all usage. |
+| 13 | When the UTC day changes, the day's final counters move to `unsent`; an unsent day is dropped only after **every** batch of it was stored. Each report is posted in batches of at most 1 000 counters (well under R3a's 2 MiB / 10 000 limit); today's counters are posted every round (cumulative). A failed batch is retried at the next round; `413` halves the batch size for the next round and is logged as a bug; `400` drops that batch with a log line (it can never succeed); `401` keeps it. A `400` batch is **settled**: logged once and counted as stored for the "every batch" gate, so an unsent day with a malformed batch is dropped after that one post, never re-posted forever; in today's report the same counters are rebuilt and re-posted each round (cumulative), each answer logged only when it changes, until the day rolls over and the rule above settles it. Splitting is safe because the service keeps the max per key. | §7.4: duplicates and losses must count once; grill r1 claude-ab I2, codex I7: one oversized post must never stop all usage. |
 | 17 | Admission fetching and usage reporting are **two independent tasks**: the fetch runs every `every` (60 s) whatever the reporting does; reporting runs every `every` too, each post bounded by the client's 10 s timeout. Both save `admission.json` through the save mutex. | Grill r1 codex I8: a stalled usage route must not delay the next snapshot, hence revocation. |
 | 18 | `Limits` gets a hand-written `Debug` (the clock is printed as `<clock>`). | `Clock` is an `Arc<dyn Fn>` (grill r1 M3). |
 | 19 | A self-hosted room's daily byte counters (`State.day_bytes`) drop every entry of an older day whenever one entry rolls over. | Bounded memory on an open relay (grill r1 M10). |
@@ -302,7 +302,7 @@
       let clock = TestClock::new(T0);
       let t = tokens(&clock);
       t.install(snap(vec![entry(1, "o1", None), entry(2, "o2", None), entry(3, "o1", None)]), T0);
-      let addr = hosted(t).await;
+      let addr = hosted(t.clone()).await;
       let mut first = owner_with(addr, 1, &tok(1)).await;
       next_msg(&mut first).await;
       let mut foreign = owner_with(addr, 1, &tok(2)).await;
@@ -310,6 +310,11 @@
       let mut rotated = owner_with(addr, 1, &tok(3)).await;
       assert!(matches!(next_msg(&mut rotated).await, Message::Ping(_)));
       assert_eq!(closed_in(&mut first, CLOSE_WAIT).await, Some(4409));
+      // The room now belongs to token 3: revoking token 1 leaves it open.
+      t.install(snap(vec![entry(2, "o2", None), entry(3, "o1", None)]), T0 + 1);
+      tokio::time::sleep(CLOSE_WAIT).await;
+      let _phone = dial(addr, &format!("/v1/dial/{}", room(1))).await;
+      incoming(&mut rotated).await;
   }
 
   #[tokio::test]
@@ -439,7 +444,9 @@ Expected: PASS (all R0 allow-list tests included).
   /// Writes it atomically, 0600.
   pub fn save_state(tokens: &Tokens, path: &std::path::Path) -> anyhow::Result<()>;
   /// Runs two independent loops forever (decision 17): fetch → install → save every `every`; and (Task 5) post usage →
-  /// save every `every`. It never loads the file: the caller ran `load_state` once before (decision 12).
+  /// save every `every`. Both are futures joined **inside** this future (`tokio::join!`), never `tokio::spawn`ed, so
+  /// dropping or aborting `run_tokens` stops both. It never loads the file: the caller ran `load_state` once before
+  /// (decision 12).
   pub async fn run_tokens(tokens: Tokens, cfg: TokensConfig);
   ```
 
@@ -595,7 +602,7 @@ Expected: PASS (all R0 allow-list tests included).
 Run: `CARGO_HOME=/tmp/ch cargo test -p dat-relay --test admission`
 Expected: FAIL (`run_tokens` not found).
 
-- [ ] **Step 3: Implement** `hosted.rs`: a `reqwest::Client` with a 10 s timeout, `.no_proxy()` and `.redirect(Policy::none())` (decision 16); GET with `bearer_auth(key)`; `200` → `Snapshot` → `tokens.install(s, tokens.now())`; anything else → keep the old snapshot, log on state change (decision 15). `save_state` writes `<file>.tmp` with `OpenOptionsExt::mode(0o600)`, `sync_all`, then `rename`. `save_state` creates the file's directory with mode 0700 when missing. `relay_id` is created by `load_state` when the file is missing (Task 5 reads it through `Usage`; until then keep it in `StateFile`). Add `#[command(version)]` to `Cli`. Clap: `admission_url` with `requires_all = ["admission_key_file", "state_dir"]` and `conflicts_with_all = ["allow_room", "allow_rooms_file"]`.
+- [ ] **Step 3: Implement** `hosted.rs`: a `reqwest::Client` with a 10 s timeout, `.no_proxy()` and `.redirect(Policy::none())` (decision 16); GET with `bearer_auth(key)`; `200` → `Snapshot` → `tokens.install(s, tokens.now())`; anything else → keep the old snapshot, log on state change (decision 15). `save_state` writes `<file>.tmp` with `OpenOptionsExt::mode(0o600)`, `sync_all`, then `rename`. `save_state` creates the file's directory with mode 0700 when missing. `Tokens::new`/`with_timing` create a `Usage` with a fresh random `relay_id` (16 bytes, base64url), which `load_state` replaces with the persisted one when the file has it; so a relay that never loaded a file still posts under a non-empty id (Task 5 reads it through `Usage`; until then keep it in `StateFile`). Add `#[command(version)]` to `Cli`. Clap: `admission_url` with `requires_all = ["admission_key_file", "state_dir"]` and `conflicts_with_all = ["allow_room", "allow_rooms_file"]`.
 
 - [ ] **Step 4: Run the tests**
 
@@ -683,7 +690,8 @@ Expected: PASS.
   /// A token bucket shared by every pair of a room (decision 9).
   pub struct Bucket { /* rate, burst, Mutex<(f64 tokens, tokio::time::Instant)> */ }
   impl Bucket {
-      pub fn new(r: Rate) -> Bucket;          // starts full
+      /// Starts full; `None` when `per_sec` or `burst` is 0 (decision 9). Positive values are used as given.
+      pub fn new(r: Rate) -> Option<Bucket>;
       /// Waits until `n` bytes may pass.
       pub async fn take(&self, n: usize);
   }
@@ -713,7 +721,7 @@ Expected: PASS.
   Both conflict with `--admission-url` (the snapshot's quotas apply there).
 
 - [ ] **Step 1: Write the failing tests.**
-  - `quota.rs` (`#[tokio::test(start_paused = true)]`): `a_full_bucket_passes_the_burst_then_paces` (`Rate { per_sec: 1000, burst: 4000 }`: `take(4000)` returns at once; `take(2000)` returns after ≥ 2 s virtual time); `a_message_larger_than_the_burst_is_charged_in_full` (`take(10_000)` on a full 4000 bucket returns at once, and the next `take(1000)` returns after ≥ 7 s virtual time); `sizes_parse` (`"8M"` → 8 MiB, `"512K"`, `"1G"`, `"123"`, and `"8MB"`, `"-1"`, `""` refused).
+  - `quota.rs` (`#[tokio::test(start_paused = true)]`): `a_zero_rate_or_burst_gives_no_bucket` (`Bucket::new` of `Rate { per_sec: 0, .. }` or `burst: 0` is `None`; `parse_size("0")` for `--room-rate` is refused by the flag); `a_full_bucket_passes_the_burst_then_paces` (`Rate { per_sec: 1000, burst: 4000 }`: `take(4000)` returns at once; `take(2000)` returns after ≥ 2 s virtual time); `a_message_larger_than_the_burst_is_charged_in_full` (`take(10_000)` on a full 4000 bucket returns at once, and the next `take(1000)` returns after ≥ 7 s virtual time); `sizes_parse` (`"8M"` → 8 MiB, `"512K"`, `"1G"`, `"123"`, and `"8MB"`, `"-1"`, `""` refused).
   - `tests/relay.rs`: `a_room_rate_slows_the_faster_leg` — `room_rate: Some(Rate { per_sec: 32 << 10, burst: 32 << 10 })`: a dialer sends five 32 KiB binary messages; the owner receives all five in order, and the last arrives no sooner than 3.5 s after the first was sent (four refills of 1 s each, with margin); nothing is refused.
   - `tests/relay.rs`: `the_daily_cap_closes_pairs_and_refuses_dialers_until_midnight` — `room_bytes_per_day: Some(100_000)`: two 64 KiB messages **from the dialer** → the pair closes, dialer 4429, owner data socket 4402; a new dialer → 4429; the control socket is still pinged. The same again with the two messages sent **by the owner**: still dialer 4429 and owner 4402 (orientation).
   - `tests/relay.rs`: `oversized_messages_keep_the_sustained_rate` — `Rate { per_sec: 8 << 10, burst: 8 << 10 }`: the dialer sends four 32 KiB messages; the owner receives all four no sooner than 11 s after the first was sent ((4 × 32 KiB − 8 KiB) / 8 KiB/s = 15 s of debt, with margin).
@@ -726,7 +734,7 @@ Expected: PASS.
 Run: `CARGO_HOME=/tmp/ch cargo test -p dat-relay rate`
 Expected: FAIL (`Rate` not found).
 
-- [ ] **Step 3: Implement.** `Bucket::take` (decision 9: wait for `min(n, burst)`, charge all of `n`; `Bucket::new` clamps `per_sec` to ≥ 1 and `burst` to ≥ 65 536, so no division by zero even if a quota slipped through):
+- [ ] **Step 3: Implement.** `Bucket::take` (decision 9: wait for `min(n, burst)`, charge all of `n`; `Bucket::new(r) -> Option<Bucket>` keeps any positive `per_sec` and `burst` exactly as configured, so the small bursts in the tests above hold, and returns `None` for a zero, so there is never a division by zero; grill r2 codex N1):
 
   ```rust
   pub async fn take(&self, n: usize) {
@@ -947,7 +955,7 @@ Expected: PASS.
 | §7.4 restart during an outage | T2 `a_restart_during_a_short_outage_admits_from_the_persisted_snapshot` |
 | §7.4 open rooms keep taking new pairs during an outage (grill r1 C1) | T1 `ten_minutes_after_the_last_fetch…` (full splice after the window), T2 `an_unreachable_org_service…`, `check_data_ignores_staleness…` |
 | Future `fetched_at` never stretches the window | T1 `a_future_fetch_time_counts_as_no_fetch` |
-| Takeover only within the room owner's org | T1 `another_orgs_token_cannot_take_a_room_over…` |
+| Takeover only within the room owner's org; the rotated room survives the old token's revocation | T1 `another_orgs_token_cannot_take_a_room_over…` |
 | Ruling: credential-bearing client follows no redirect, ignores env proxy | T2 `a_redirect_is_never_followed_with_the_key`, decision 16 |
 | Revocation latency independent of usage posts | T2 `a_stalled_usage_route_does_not_delay_revocation` |
 | §7.4 10 minutes then 4412; open rooms stay | T1 `ten_minutes_after_the_last_fetch…`, T2 `an_unreachable_org_service…` |

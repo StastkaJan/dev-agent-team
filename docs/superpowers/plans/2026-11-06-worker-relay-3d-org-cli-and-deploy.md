@@ -49,7 +49,7 @@
 | 9 | **Ruling (grill r1):** the deploy runs the two services as **separate unprivileged system users**, `dat-org` and `dat-relay` (created by `install.sh` when missing, no login shell, no home), with `StateDirectory=dat-org` / `dat-relay` (so `/var/lib/dat-org/org.db` owned by `dat-org` and `/var/lib/dat-relay/admission.json` owned by `dat-relay`), `InaccessiblePaths=/var/lib/dat-org` on `dat-relay.service`, the key through `LoadCredential=relay.key:<etc>/relay.key` (root-owned 0600 on disk), `dat-relay` → `dat-org` over `http://127.0.0.1:<org port>`, and `LogNamespace=dat` with `/etc/systemd/journald@dat.conf` `MaxRetentionSec=14day`. The operator runs `sudo -u dat-org <prefix>/bin/dat-org admin --db /var/lib/dat-org/org.db …`. The Caddy example logs each site to its own file, kept 14 days (`roll_keep_for 336h`), and **never logs `X-Dat-Relay-Secret` or `Authorization`** (a `format filter` deleting both request headers on both sites). | Spec §7.2 and §7.5: relay logs 14 days, IPs included (the proxy's access log has the IPs; the relay logs none). The relay parses untrusted traffic: a compromise of it must not reach `org.db` (claude-cd I3, codex). Room secrets and tokens must not sit in log files (claude-cd I4). |
 | 10 | The script never installs or reloads the TLS proxy: it copies `Caddyfile.example` to `<etc>` and prints how to use it. | A host may already run a proxy for other sites; replacing its config is not ours to do. |
 | 12 | Login, logout and every read of the link take the store lock of `data/org/` (`dat_remote::server::store::lock`, `store.rs:58-69`). `login` checks the binding before the network call (fast refusal) **and again under the lock** when it commits, and writes `org.json` and `token` inside that one lock; `OrgClient::from_root` reads both under the lock and refuses a stored token whose org prefix differs from `org.json`'s. | Two concurrent logins for different orgs must never both bind, nor leave `org.json` of one org with the token of another (codex I10). |
-| 13 | **Ruling (grill r1), the remote installer:** `install.sh` starts with `set -eu`, resolves its own directory (`S=$(cd "$(dirname "$0")" && pwd)`) and uses only absolute source paths under `$S`; a `trap 'rm -rf "$S"' EXIT` always removes the staging dir with the key copy, on success and failure; the remote command adds `rc=$?; rm -rf "$REMOTE"; exit $rc` in case `sudo` itself fails. Before any restart it runs `"$S/bin/dat-org" --version` and `"$S/bin/dat-relay" --version` and aborts when either fails (a glibc mismatch). | claude-cd I2, M7; codex I11. |
+| 13 | **Ruling (grill r1), the remote installer:** `install.sh` starts with `set -eu`, resolves its own directory (`S=$(cd "$(dirname "$0")" && pwd)`) and uses only absolute source paths under `$S`; before anything else it checks for the marker file `$S/.dat-deploy-stage` (written by the stage step) and exits 1 "not a dat deploy staging dir" without removing anything when it is missing; then a `trap 'rm -rf "$S"' EXIT` always removes the staging dir with the key copy, on success and failure; the remote staging dir is created under the deploying user's home (`~/.dat-deploy.XXXXXX`), not `/tmp`, so a `noexec` `/tmp` doesn't stop the `--version` check; the remote command adds `rc=$?; rm -rf "$REMOTE"; exit $rc` in case `sudo` itself fails. Before any restart it runs `"$S/bin/dat-org" --version` and `"$S/bin/dat-relay" --version` and aborts when either fails (a glibc mismatch). | claude-cd I2, M7; codex I11. |
 | 14 | Inputs are validated against a safe grammar instead of escaped: `PREFIX`/`ETC` match `^/[A-Za-z0-9._/-]+$` (no spaces, no shell or sed metacharacters), `HOST` matches `^[A-Za-z0-9][A-Za-z0-9._@:-]*$` (never starting with `-`), domains as before, ports 1-65535. `--config` is parsed line by line (`KEY=value`, only the listed keys, `#` comments), never `source`d. Every `ssh`/`scp` call puts `--` before the host. The script has `--help`. The build doesn't set `CARGO_HOME`, and binaries are taken from `${CARGO_TARGET_DIR:-target}/release`. A dry run always stages a placeholder key, never a copy of an existing key file. | codex I12; claude-cd M6, M7, M8. |
 | 11 | The hosted variant of `scripts/worker-relay-e2e.sh` (`RELAY_TOKENS=1`) starts `dat-org` and `dat-relay --admission-url` on loopback, creates an org, logs the laptop root in, mints a machine token with `dat org token create --machine --out`, and runs the existing faults; it is opt-in like the script itself (`DAT_WORKER_E2E=1`, Haiku credentials). | §12's integration rows through real binaries; the in-process test (R3c Task 4) covers the same without credentials. |
 
@@ -452,8 +452,8 @@ Expected: PASS.
   Steps, each printed as `== <step>`:
   1. **build** (skipped with `--no-build`): `run cargo build --release -p dat-org -p dat-relay` (the caller's `CARGO_HOME` and `CARGO_TARGET_DIR` as they are; binaries from `${CARGO_TARGET_DIR:-target}/release`).
   2. **key**: when `KEY_FILE` doesn't exist, `run "$TARGET/release/dat-org" admin relay-key "$KEY_FILE"`. In `--dry-run` the staged key is **always** a placeholder `relay.key` holding `dry-run`, whether or not `KEY_FILE` exists (decision 14).
-  3. **stage** (always runs, locally, into `mktemp -d`): `bin/dat-org`, `bin/dat-relay` (in `--dry-run` with `--no-build` and no binaries: placeholder scripts that print a version), the two units and `Caddyfile.example` rendered with `sed` from the `.in` templates (placeholders `@PREFIX@`, `@ETC@`, `@ORG_PORT@`, `@RELAY_PORT@`, `@RELAY_DOMAIN@`, `@ORG_DOMAIN@`), `journald@dat.conf`, `relay.key`, and a generated `install.sh`.
-  4. **ship**: `run ssh -- "$HOST" 'umask 077 && mktemp -d /tmp/dat-deploy.XXXXXX'` (its output is the remote dir, checked against `^/tmp/dat-deploy\.[A-Za-z0-9]+$`; `/tmp/dat-deploy.DRYRUN` in `--dry-run`), `run scp -rq -- "$STAGE/." "$HOST:$REMOTE/"`.
+  3. **stage** (always runs, locally, into `mktemp -d`): `bin/dat-org`, `bin/dat-relay` (in `--dry-run` with `--no-build` and no binaries: placeholder scripts that print a version), the two units and `Caddyfile.example` rendered with `sed` from the `.in` templates (placeholders `@PREFIX@`, `@ETC@`, `@ORG_PORT@`, `@RELAY_PORT@`, `@RELAY_DOMAIN@`, `@ORG_DOMAIN@`), `journald@dat.conf`, `relay.key`, the empty marker `.dat-deploy-stage`, and a generated `install.sh`.
+  4. **ship**: `run ssh -- "$HOST" 'umask 077 && mktemp -d "$HOME/.dat-deploy.XXXXXX"'` (its output is the remote dir, checked against `^/[A-Za-z0-9._/-]*/\.dat-deploy\.[A-Za-z0-9]+$`; `~/.dat-deploy.DRYRUN` in `--dry-run`; under the home, not `/tmp`, for hosts that mount `/tmp` `noexec`), `run scp -rq -- "$STAGE/." "$HOST:$REMOTE/"`.
   5. **install**: `run ssh -t -- "$HOST" "sudo sh '$REMOTE/install.sh'; rc=\$?; rm -rf '$REMOTE'; exit \$rc"` (decision 13: the staging dir and its key copy go whatever happens).
   6. **next steps** (printed): put `Caddyfile.example` into the host's Caddy (decision 10); create an org with `ssh -- $HOST sudo -u dat-org $PREFIX/bin/dat-org admin --db /var/lib/dat-org/org.db create-org <name>`; read logs with `journalctl --namespace=dat -u dat-relay`.
 
@@ -465,6 +465,7 @@ Expected: PASS.
   #!/bin/sh
   set -eu
   S=$(cd "$(dirname "$0")" && pwd)
+  [ -f "$S/.dat-deploy-stage" ] || { echo "not a dat deploy staging dir: $S" >&2; exit 1; }
   trap 'rm -rf "$S"' EXIT
   "$S/bin/dat-org" --version >/dev/null
   "$S/bin/dat-relay" --version >/dev/null
@@ -605,6 +606,23 @@ Expected: PASS.
   }
 
   #[test]
+  fn a_copied_installer_outside_a_staging_dir_deletes_nothing() {
+      // install.sh copied alone into an unrelated dir (no `.dat-deploy-stage`): exits 1, the dir and its other files
+      // stay, and no stub was called.
+      let d = tempfile::tempdir().unwrap();
+      let staged = stage_dry_run(d.path());
+      let elsewhere = d.path().join("elsewhere");
+      std::fs::create_dir(&elsewhere).unwrap();
+      std::fs::write(elsewhere.join("keep"), "x").unwrap();
+      std::fs::copy(staged.join("install.sh"), elsewhere.join("install.sh")).unwrap();
+      let (path, calls) = installer_stubs(d.path(), false);
+      let out = Command::new("sh").arg(elsewhere.join("install.sh")).env_clear().env("PATH", path).output().unwrap();
+      assert!(!out.status.success());
+      assert!(elsewhere.join("keep").exists() && !calls.exists());
+      std::fs::remove_dir_all(staged).unwrap();
+  }
+
+  #[test]
   fn the_installer_uses_its_own_dir_and_always_removes_it() {
       // Stage with a dry run, then run the staged install.sh from an unrelated cwd with stub id/useradd/install/
       // systemctl that record their argv (and `install` exits 0, `systemctl` exits 0): every `install` source operand
@@ -705,7 +723,7 @@ Expected: PASS; no `calls` file anywhere; `ls /tmp | grep dat-deploy` shows noth
 
 - [ ] **Step 1: Write `docs/org.md`:**
   - **What `dat-org` is**: the org service of spec §7.5 (orgs, handles, member and machine tokens, scopes, expiry, revocation, the audit log, the relay's admission and usage). No web UI; the CLI is its client.
-  - **Running it**: `scripts/deploy-org-relay.sh` (every flag, the config file, `--dry-run`, what lands where on the host: `/var/lib/dat-org/org.db` (user `dat-org`), `/var/lib/dat-relay/admission.json` (user `dat-relay`, which can't read `/var/lib/dat-org`), `<etc>/relay.key`, the units, the journald namespace), the Caddy example and why its log filter deletes `X-Dat-Relay-Secret` and `Authorization`, and the operator commands (`dat-org admin create-org|reset-admins|delete-org|quotas|list-orgs|relay-key`) run as `sudo -u dat-org … --db /var/lib/dat-org/org.db`.
+  - **Running it**: `scripts/deploy-org-relay.sh` (the remote staging dir lives in the deploying user's home, `~/.dat-deploy.*`, because hardened hosts mount `/tmp` `noexec`; every flag, the config file, `--dry-run`, what lands where on the host: `/var/lib/dat-org/org.db` (user `dat-org`), `/var/lib/dat-relay/admission.json` (user `dat-relay`, which can't read `/var/lib/dat-org`), `<etc>/relay.key`, the units, the journald namespace), the Caddy example and why its log filter deletes `X-Dat-Relay-Secret` and `Authorization`, and the operator commands (`dat-org admin create-org|reset-admins|delete-org|quotas|list-orgs|relay-key`) run as `sudo -u dat-org … --db /var/lib/dat-org/org.db`.
   - **Tokens for people**: `dat org login`, rotation (`token self`, `login`, `token list`, `token revoke <old>`), recovery, `--compromised` and break glass.
   - **Tokens for workers**: `dat org token create --handle desk-pc --machine --out desk.token` → copy to the worker → `dat worker connector relay init <relay url> --token-file desk.token`; replacing it with `relay token`.
   - **Data kept and privacy** (spec §7.5 "Data kept", §7.1 "What any relay operator sees"): org names, handles and token metadata (no emails or names unless chosen as handles); relay usage per token per day for 13 months; the audit log for 1 year; relay and proxy logs for 14 days, with IP addresses; that this is personal data by IP only; that payloads are never visible to the relay; what the relay operator can see (both ends' IPs, room ids, the token and room secret in headers, timings and sizes). Deleting an org (`delete-org`) removes its rows at once; **backups of `org.db` must be rotated within 30 days**, so deleted data is gone from them too.
@@ -746,7 +764,7 @@ Expected: PASS; no `calls` file anywhere; `ls /tmp | grep dat-deploy` shows noth
 | §7.5 Data kept, privacy note | T4 `docs/org.md` |
 | §7.2 relay logs 14 days; TLS proxy | T3 `journald@dat.conf`, Caddy example (`roll_keep_for 336h`); T4 docs |
 | §14 R3 "hosted deployment" → bare-metal script (U2) | T3 all tests |
-| Ruling: separate users, absolute-path installer that always removes the key copy, no secrets in proxy logs | T3 `a_dry_run_renders_everything…`, `the_installer_uses_its_own_dir_and_always_removes_it`, decisions 9, 13 |
+| Ruling: separate users, absolute-path installer that always removes the key copy, no secrets in proxy logs | T3 `a_dry_run_renders_everything…`, `the_installer_uses_its_own_dir_and_always_removes_it`, `a_copied_installer_outside_a_staging_dir_deletes_nothing`, decisions 9, 13 |
 | Unsafe deploy inputs refused; config never executed | T3 `unsafe_paths_and_hosts_are_refused`, `a_config_file_works…` |
 | Ruling: credential clients follow no redirect, ignore env proxy | T1 `a_redirect_is_not_followed_with_the_token`, decision 7 |
 | One org binding under concurrency | T1 `two_concurrent_logins_for_different_orgs_bind_once`, decision 12 |
