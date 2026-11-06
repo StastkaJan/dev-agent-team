@@ -23,7 +23,9 @@
 //!   token while it stays valid (4411), whatever the snapshot's age. A snapshot without the
 //!   token, or its expiry, closes the room's owner sockets with 4411 and its dialers with 4404.
 //!   A room is taken over only by a token of the same org (else 4409). Dialers need no token.
-//!   Tokens are compared by SHA-256 and never stored or logged.
+//!   Tokens are compared by SHA-256 and never stored or logged. The owner token's quotas (spec
+//!   §7.3) cap its rooms and its org's (4402), a room's dialers, waiting or spliced, and its
+//!   dials per source IP (4429); an admitted owner's sockets count against its token, not its IP.
 //!
 //! Every client is untrusted: memory per connection is bounded by the message cap, every wait
 //! has a timeout, nothing here parses a binary frame, and payloads are never logged.
@@ -36,7 +38,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
@@ -50,9 +52,11 @@ use tokio_tungstenite::WebSocketStream;
 
 mod admission;
 pub mod hosted;
+mod quota;
 pub use admission::{parse_rooms, Admission, AllowList, Pass, Refused, Tokens};
 pub use dat_org::clock::{system_clock, Clock};
 pub use hosted::{run_tokens, TokensConfig};
+use quota::{DialGuard, DialRates};
 
 /// One Noise message (copy of dat-remote's `wire::MAX_NOISE`, kept here so the relay stays tiny).
 pub const MAX_NOISE: usize = 65535;
@@ -124,10 +128,18 @@ impl Default for Limits {
 type Ws = WebSocketStream<TcpStream>;
 
 /// What a data socket hands to the phone task waiting for it. Holding the guard keeps the
-/// host's IP slot for as long as the pair lives.
+/// host's slot (its IP's, or its token's) for as long as the pair lives.
 struct Handoff {
     ws: Ws,
-    _guard: IpGuard,
+    _guard: Guard,
+}
+
+/// An open socket's slot: per client IP, or, for an admitted owner in `Tokens` mode, per token
+/// (decision 8). Only held, never read: dropping it gives the slot back.
+#[allow(dead_code)] // the slots are held for their Drop only
+enum Guard {
+    Ip(IpGuard),
+    Token(TokenGuard),
 }
 
 struct Room {
@@ -137,6 +149,25 @@ struct Room {
     pending: HashMap<String, oneshot::Sender<Handoff>>,
     /// The owner's token in `Tokens` mode.
     pass: Option<Pass>,
+    /// Dialers admitted and not yet ended, waiting or spliced (decision 6). Shared with their
+    /// `SpliceSlot`s and carried over on a takeover.
+    reserved: Arc<AtomicUsize>,
+}
+
+/// One dialer's place in its room's `reserved` count, from admission to the end of its task.
+struct SpliceSlot(Arc<AtomicUsize>);
+
+impl SpliceSlot {
+    fn new(reserved: &Arc<AtomicUsize>) -> SpliceSlot {
+        reserved.fetch_add(1, Ordering::Relaxed);
+        SpliceSlot(reserved.clone())
+    }
+}
+
+impl Drop for SpliceSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 struct State {
@@ -147,6 +178,10 @@ struct State {
     upgrading: Mutex<HashMap<IpAddr, usize>>,
     gen: AtomicU64,
     upgrades: Arc<Semaphore>,
+    /// Open sockets per owner token id (decision 8).
+    tokens_open: Mutex<HashMap<String, usize>>,
+    /// Dials per room and source IP (decision 7).
+    dials: Arc<Mutex<DialRates>>,
 }
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -170,6 +205,35 @@ impl Drop for IpGuard {
             }
         }
     }
+}
+
+/// A slot in a token's open-socket count; dropping it gives the slot back.
+struct TokenGuard {
+    state: Arc<State>,
+    id: String,
+}
+
+impl Drop for TokenGuard {
+    fn drop(&mut self) {
+        let mut open = locked(&self.state.tokens_open);
+        if let Some(n) = open.get_mut(&self.id) {
+            *n -= 1;
+            if *n == 0 {
+                open.remove(&self.id);
+            }
+        }
+    }
+}
+
+/// The most sockets a token's owner may hold open (decision 8): every room it may own, each with
+/// its control socket, its waiting dialers' and its spliced pairs' data sockets.
+fn token_cap(pass: &Pass, max_pending: usize) -> usize {
+    let q = &pass.quotas;
+    (q.rooms_per_token as usize).saturating_mul(
+        1usize
+            .saturating_add(max_pending)
+            .saturating_add(q.splices_per_room as usize),
+    )
 }
 
 /// The reason sent with an owner-side close code.
@@ -251,6 +315,23 @@ impl State {
         self.slot(ip, true, MAX_UPGRADES_PER_IP)
     }
 
+    /// A socket slot for token `id`, under decision 8's cap.
+    fn token_slot(self: &Arc<Self>, id: &str, cap: usize) -> Option<TokenGuard> {
+        let mut open = locked(&self.tokens_open);
+        let n = open.entry(id.to_string()).or_insert(0);
+        if *n >= cap {
+            if *n == 0 {
+                open.remove(id);
+            }
+            return None;
+        }
+        *n += 1;
+        Some(TokenGuard {
+            state: self.clone(),
+            id: id.to_string(),
+        })
+    }
+
     fn slot(self: &Arc<Self>, ip: IpAddr, upgrade: bool, cap: usize) -> Option<IpGuard> {
         let ip = ip_key(ip);
         let mut ips = locked(self.count(upgrade));
@@ -285,6 +366,8 @@ pub async fn run(listeners: Vec<TcpListener>, limits: Limits) -> Result<()> {
         upgrading: Mutex::new(HashMap::new()),
         gen: AtomicU64::new(0),
         upgrades: Arc::new(Semaphore::new(MAX_UPGRADES)),
+        tokens_open: Mutex::new(HashMap::new()),
+        dials: Arc::default(),
     });
     // Expiry is enforced locally, without a new snapshot (spec §7.4).
     let sweeper = async move {
@@ -470,16 +553,23 @@ async fn connection(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
     let Some((route, fwd, auth)) = locked(&found).take() else {
         return;
     };
+    let client = if state.limits.trust_forwarded {
+        fwd.unwrap_or(peer.ip())
+    } else {
+        peer.ip()
+    };
+    if let (Admission::Tokens(t), Route::Control(_) | Route::Data(..)) =
+        (&state.limits.admission, &route)
+    {
+        let t = t.clone();
+        return hosted_owner(state, ws, route, t, auth, pre_slot, client).await;
+    }
     let guard = match pre_slot {
         Some(g) => g,
-        None => match state.ip_slot(fwd.unwrap_or(peer.ip())) {
+        None => match state.ip_slot(client) {
             Some(g) => g,
             None => return close(ws, CLOSE_BUSY, "busy").await,
         },
-    };
-    let tokens = match &state.limits.admission {
-        Admission::Tokens(t) => Some(t.clone()),
-        _ => None,
     };
     match route {
         Route::BadId => close(ws, CLOSE_BAD_ROOM, "bad room").await,
@@ -487,63 +577,34 @@ async fn connection(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
             log(&room, "refused: room not allowed");
             close(ws, CLOSE_FORBIDDEN, "room not allowed").await
         }
-        Route::Control(room) => {
-            let pass = match tokens.map(|t| t.admit(auth.as_deref())) {
-                None => None,
-                Some(Ok(p)) => Some(p),
-                Some(Err(r)) => return refuse(ws, &room, r).await,
-            };
-            control(state, ws, room, guard, pass).await
-        }
+        Route::Control(room) => control(state, ws, room, Guard::Ip(guard), None).await,
         // As if offline: a phone learns nothing about which rooms are allowed.
         Route::Phone(room) if !state.allowed(&room) => {
             close(ws, CLOSE_OFFLINE, "host offline").await
         }
-        Route::Phone(room) => phone(state, ws, room, guard).await,
+        Route::Phone(room) => phone(state, ws, room, guard, ip_key(client)).await,
         Route::Data(room, _) if !state.allowed(&room) => {
             close(ws, CLOSE_FORBIDDEN, "room not allowed").await
         }
         Route::Data(room, id) => {
-            // Ok(None): no such room or connection; Ok(Some(_)): the waiting dialer and the
-            // room's pass; Err: the owner's token doesn't hold the room (the entry is kept for
-            // a data socket that has it).
-            let found = {
-                let mut rooms = locked(&state.rooms);
-                match rooms.get_mut(&room) {
-                    None => Ok(None),
-                    Some(r) => {
-                        let checked = match &tokens {
-                            None => Ok(()),
-                            Some(t) => match &r.pass {
-                                Some(p) => t.check_data(auth.as_deref(), p),
-                                None => Err(Refused {
-                                    code: CLOSE_TOKEN,
-                                    reason: admission::TOKEN_REASON,
-                                }),
-                            },
-                        };
-                        checked.map(|()| r.pending.remove(&id).map(|tx| (tx, r.pass.clone())))
-                    }
-                }
-            };
-            // A reload since the check above may have removed the entry or the waiting dialer:
+            let tx = locked(&state.rooms)
+                .get_mut(&room)
+                .and_then(|r| r.pending.remove(&id));
+            // A reload since the lookup above may have removed the entry or the waiting dialer:
             // check again before choosing the code.
-            match found {
-                Err(r) => refuse(ws, &room, r).await,
-                Ok(None) if !state.allowed(&room) => {
+            match tx {
+                None if !state.allowed(&room) => {
                     close(ws, CLOSE_FORBIDDEN, "room not allowed").await
                 }
-                Ok(None) => close(ws, CLOSE_OFFLINE, "unknown connection").await,
-                Ok(Some((tx, pass))) => {
-                    if let Err(h) = tx.send(Handoff { ws, _guard: guard }) {
-                        let still = match (&tokens, &pass) {
-                            (Some(t), Some(p)) => t.valid(p),
-                            _ => state.allowed(&room),
-                        };
-                        if still {
+                None => close(ws, CLOSE_OFFLINE, "unknown connection").await,
+                Some(tx) => {
+                    let handoff = Handoff {
+                        ws,
+                        _guard: Guard::Ip(guard),
+                    };
+                    if let Err(h) = tx.send(handoff) {
+                        if state.allowed(&room) {
                             close(h.ws, CLOSE_OFFLINE, "phone gone").await;
-                        } else if tokens.is_some() {
-                            close(h.ws, CLOSE_TOKEN, reason_of(CLOSE_TOKEN)).await;
                         } else {
                             close(h.ws, CLOSE_FORBIDDEN, "room not allowed").await;
                         }
@@ -552,6 +613,113 @@ async fn connection(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
             }
         }
     }
+}
+
+/// An owner socket (control or data) of a `Tokens`-mode relay. Admitted, it counts against its
+/// token, not its IP (decision 8): it takes a token slot and gives back the slot taken before
+/// the upgrade (behind a proxy no IP slot is taken). Refused, it holds an IP slot while it is
+/// closed, as any unauthenticated socket.
+async fn hosted_owner(
+    state: Arc<State>,
+    ws: Ws,
+    route: Route,
+    t: Tokens,
+    auth: Option<String>,
+    pre_slot: Option<IpGuard>,
+    client: IpAddr,
+) {
+    let max_pending = state.limits.max_pending;
+    match route {
+        Route::Control(room) => {
+            let pass = match t.admit(auth.as_deref()) {
+                Ok(p) => p,
+                Err(r) => return refuse_unslotted(&state, ws, pre_slot, client, &room, r).await,
+            };
+            let Some(slot) = state.token_slot(&pass.id, token_cap(&pass, max_pending)) else {
+                return refuse_unslotted(&state, ws, pre_slot, client, &room, TOKEN_BUSY).await;
+            };
+            drop(pre_slot);
+            control(state, ws, room, Guard::Token(slot), Some(pass)).await
+        }
+        Route::Data(room, id) => {
+            // Ok(None): no such room; Ok(Some((slot, None, _))): an admitted owner socket for no
+            // waiting dialer; Err: the owner's token doesn't hold the room, or its sockets are
+            // at the cap (the entry is kept for a data socket that gets a slot).
+            let found = {
+                let mut rooms = locked(&state.rooms);
+                match rooms.get_mut(&room) {
+                    None => Ok(None),
+                    Some(r) => match &r.pass {
+                        None => Err(Refused {
+                            code: CLOSE_TOKEN,
+                            reason: admission::TOKEN_REASON,
+                        }),
+                        Some(p) => t
+                            .check_data(auth.as_deref(), p)
+                            .and_then(|()| {
+                                state
+                                    .token_slot(&p.id, token_cap(p, max_pending))
+                                    .ok_or(TOKEN_BUSY)
+                            })
+                            .map(|slot| Some((slot, r.pending.remove(&id), p.clone()))),
+                    },
+                }
+            };
+            match found {
+                Err(r) => refuse_unslotted(&state, ws, pre_slot, client, &room, r).await,
+                Ok(None) => {
+                    let Some(_ip) = pre_slot.or_else(|| state.ip_slot(client)) else {
+                        return close(ws, CLOSE_BUSY, "busy").await;
+                    };
+                    close(ws, CLOSE_OFFLINE, "unknown connection").await
+                }
+                Ok(Some((slot, tx, pass))) => {
+                    drop(pre_slot);
+                    let Some(tx) = tx else {
+                        return close(ws, CLOSE_OFFLINE, "unknown connection").await;
+                    };
+                    let handoff = Handoff {
+                        ws,
+                        _guard: Guard::Token(slot),
+                    };
+                    if let Err(h) = tx.send(handoff) {
+                        if t.valid(&pass) {
+                            close(h.ws, CLOSE_OFFLINE, "phone gone").await;
+                        } else {
+                            close(h.ws, CLOSE_TOKEN, reason_of(CLOSE_TOKEN)).await;
+                        }
+                    }
+                }
+            }
+        }
+        // `connection` routes only owner sockets here.
+        Route::Phone(_) | Route::BadId => close(ws, CLOSE_BAD_ROOM, "bad room").await,
+    }
+}
+
+/// A token's owner already holds all the sockets its rooms may need (decision 8).
+const TOKEN_BUSY: Refused = Refused {
+    code: CLOSE_BUSY,
+    reason: "busy",
+};
+
+/// Close a refused owner socket, holding an IP slot meanwhile (none free: 4429, unlogged).
+async fn refuse_unslotted(
+    state: &Arc<State>,
+    ws: Ws,
+    pre_slot: Option<IpGuard>,
+    client: IpAddr,
+    room: &str,
+    r: Refused,
+) {
+    let Some(_ip) = pre_slot.or_else(|| state.ip_slot(client)) else {
+        return close(ws, CLOSE_BUSY, "busy").await;
+    };
+    if r == TOKEN_BUSY {
+        log(room, "refused: its token's sockets are at the cap");
+        return close(ws, r.code, r.reason).await;
+    }
+    refuse(ws, room, r).await
 }
 
 /// Close an owner socket that admission refused, with one log line naming the reason.
@@ -578,7 +746,7 @@ async fn close(mut ws: Ws, code: u16, reason: &str) {
     .await;
 }
 
-async fn control(state: Arc<State>, mut ws: Ws, room: String, _guard: IpGuard, pass: Option<Pass>) {
+async fn control(state: Arc<State>, mut ws: Ws, room: String, _guard: Guard, pass: Option<Pass>) {
     let (tx, mut rx) = mpsc::channel::<String>(CONTROL_QUEUE);
     let gen = state.gen.fetch_add(1, Ordering::Relaxed);
     let refused = {
@@ -595,12 +763,15 @@ async fn control(state: Arc<State>, mut ws: Ws, room: String, _guard: IpGuard, p
                 "room held by another org",
                 "room held by another org",
             ))
+        } else if let Some(why) = pass.as_ref().and_then(|p| room_quota(&rooms, &room, p)) {
+            Some((CLOSE_QUOTA, why, why))
         } else if !rooms.contains_key(&room) && rooms.len() >= state.limits.max_rooms {
             Some((CLOSE_BUSY, "busy", "too many rooms"))
         } else {
-            let pending = rooms
+            // A takeover keeps the dialers: the waiting ones and every reservation.
+            let (pending, reserved) = rooms
                 .remove(&room)
-                .map(|old| old.pending)
+                .map(|old| (old.pending, old.reserved))
                 .unwrap_or_default();
             // Dropping the old room's sender is what closes the old control socket (4409).
             rooms.insert(
@@ -610,6 +781,7 @@ async fn control(state: Arc<State>, mut ws: Ws, room: String, _guard: IpGuard, p
                     control: tx,
                     pending,
                     pass: pass.clone(),
+                    reserved,
                 },
             );
             None
@@ -689,6 +861,25 @@ async fn control(state: Arc<State>, mut ws: Ws, room: String, _guard: IpGuard, p
     }
 }
 
+/// Decision 3: the quota a new room of `pass` would exceed, if any. The room's own entry (a
+/// takeover) isn't counted.
+fn room_quota(rooms: &HashMap<String, Room>, room: &str, pass: &Pass) -> Option<&'static str> {
+    let others = || {
+        rooms
+            .iter()
+            .filter(move |(id, _)| id.as_str() != room)
+            .filter_map(|(_, r)| r.pass.as_ref())
+    };
+    let q = &pass.quotas;
+    if others().filter(|p| p.id == pass.id).count() >= q.rooms_per_token as usize {
+        Some("quota: rooms per token")
+    } else if others().filter(|p| p.org == pass.org).count() >= q.rooms_per_org as usize {
+        Some("quota: rooms per org")
+    } else {
+        None
+    }
+}
+
 async fn send(ws: &mut Ws, m: Message) -> bool {
     matches!(
         tokio::time::timeout(WRITE_TIMEOUT, ws.send(m)).await,
@@ -696,12 +887,23 @@ async fn send(ws: &mut Ws, m: Message) -> bool {
     )
 }
 
+/// An admitted dialer: its handoff channel, connection id, the room's pass, its reservation
+/// (decision 6) and, hosted, its place among its IP's waiting dialers (decision 7).
+struct Admitted {
+    rx: oneshot::Receiver<Handoff>,
+    id: String,
+    pass: Option<Pass>,
+    slot: SpliceSlot,
+    dial: Option<DialGuard>,
+}
+
 enum Admit {
-    Wait(oneshot::Receiver<Handoff>, String, Option<Pass>),
+    Wait(Box<Admitted>),
     Refuse(u16, &'static str),
 }
 
-async fn phone(state: Arc<State>, ws: Ws, room: String, guard: IpGuard) {
+/// `ip` is the dialer's `ip_key`.
+async fn phone(state: Arc<State>, ws: Ws, room: String, guard: IpGuard, ip: IpAddr) {
     let mut id = [0u8; 16];
     if getrandom::fill(&mut id).is_err() {
         return close(ws, CLOSE_OFFLINE, "unavailable").await;
@@ -714,22 +916,60 @@ async fn phone(state: Arc<State>, ws: Ws, room: String, guard: IpGuard) {
             Some(r) if r.pending.len() >= state.limits.max_pending => {
                 Admit::Refuse(CLOSE_BUSY, "busy")
             }
-            Some(r) => match r.control.try_send(id.clone()) {
-                Err(mpsc::error::TrySendError::Full(_)) => Admit::Refuse(CLOSE_BUSY, "busy"),
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    Admit::Refuse(CLOSE_OFFLINE, "host offline")
+            // Hosted: the room's pairs, waiting or spliced, are capped (decision 6).
+            Some(Room {
+                pass: Some(p),
+                reserved,
+                ..
+            }) if reserved.load(Ordering::Relaxed) >= p.quotas.splices_per_room as usize => {
+                Admit::Refuse(CLOSE_BUSY, "busy")
+            }
+            Some(r) => {
+                let dial = match &r.pass {
+                    None => Ok(None),
+                    Some(p) => DialRates::admit(
+                        &state.dials,
+                        &room,
+                        ip,
+                        &p.quotas,
+                        tokio::time::Instant::now(),
+                    )
+                    .map(Some),
+                };
+                match dial {
+                    Err(()) => Admit::Refuse(CLOSE_BUSY, "busy"),
+                    Ok(dial) => match r.control.try_send(id.clone()) {
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            Admit::Refuse(CLOSE_BUSY, "busy")
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            Admit::Refuse(CLOSE_OFFLINE, "host offline")
+                        }
+                        Ok(()) => {
+                            let (tx, rx) = oneshot::channel();
+                            r.pending.insert(id.clone(), tx);
+                            Admit::Wait(Box::new(Admitted {
+                                rx,
+                                id,
+                                pass: r.pass.clone(),
+                                slot: SpliceSlot::new(&r.reserved),
+                                dial,
+                            }))
+                        }
+                    },
                 }
-                Ok(()) => {
-                    let (tx, rx) = oneshot::channel();
-                    r.pending.insert(id.clone(), tx);
-                    Admit::Wait(rx, id, r.pass.clone())
-                }
-            },
+            }
         }
     };
-    let (rx, id, pass) = match admit {
+    let Admitted {
+        rx,
+        id,
+        pass,
+        slot: _slot,
+        dial,
+    } = match admit {
         Admit::Refuse(code, why) => return close(ws, code, why).await,
-        Admit::Wait(rx, id, pass) => (rx, id, pass),
+        Admit::Wait(a) => *a,
     };
     let pass = pass.as_ref();
     log(&room, "phone waiting");
@@ -768,6 +1008,8 @@ async fn phone(state: Arc<State>, ws: Ws, room: String, guard: IpGuard) {
             c = state.dropped(&room, pass) => break Waited::Dropped(c),
         }
     };
+    // No longer waiting: the IP's pending count goes back (its dial stays in the window).
+    drop(dial);
     if !matches!(waited, Waited::Host(_) | Waited::HostGone) {
         if let Some(r) = locked(&state.rooms).get_mut(&room) {
             r.pending.remove(&id);
