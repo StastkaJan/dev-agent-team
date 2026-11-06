@@ -120,17 +120,36 @@ impl fmt::Debug for StateFile {
 
 /// Reads the file into `tokens` (a missing file is fine; a broken one is set aside).
 pub fn load_state(tokens: &Tokens, path: &Path) -> Result<()> {
-    let size = match std::fs::metadata(path) {
-        Ok(m) => m.len(),
+    load_state_max(tokens, path, MAX_STATE_FILE)
+}
+
+/// At most `max + 1` bytes of `path`, when it is a regular file (else, or past `max`, why not).
+/// It is checked before it is opened, so a FIFO is never opened (that would block), and again
+/// once open; the read itself is bounded, whatever the file does meanwhile.
+fn read_bounded(path: &Path, max: u64) -> std::io::Result<std::result::Result<Vec<u8>, String>> {
+    use std::io::Read;
+    if !std::fs::metadata(path)?.is_file() {
+        return Ok(Err("not a regular file".into()));
+    }
+    let file = std::fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Ok(Err("not a regular file".into()));
+    }
+    let mut bytes = Vec::new();
+    file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Ok(Err(format!("over {max} bytes")));
+    }
+    Ok(Ok(bytes))
+}
+
+fn load_state_max(tokens: &Tokens, path: &Path, max: u64) -> Result<()> {
+    let read = match read_bounded(path, max) {
+        Ok(r) => r,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
-    let parsed = if size > MAX_STATE_FILE {
-        Err(format!("{size} bytes, over {MAX_STATE_FILE}"))
-    } else {
-        let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
-        serde_json::from_slice::<StateFile>(&bytes).map_err(|e| e.to_string())
-    };
+    let parsed = read.and_then(|b| serde_json::from_slice::<StateFile>(&b).map_err(|e| e.to_string()));
     let f: StateFile = match parsed {
         Ok(f) => f,
         Err(e) => {
@@ -695,6 +714,43 @@ mod tests {
         let line = format!("{e:#}");
         assert!(line.to_lowercase().contains("refused"), "{line}");
         assert!(!line.contains(&port.to_string()), "{line}");
+    }
+
+    #[test]
+    fn a_state_file_that_is_no_regular_file_or_too_large_is_set_aside_unread() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("admission.json");
+        let aside = |d: &Path| {
+            std::fs::read_dir(d)
+                .unwrap()
+                .filter(|e| {
+                    e.as_ref()
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("admission.json.broken-")
+                })
+                .count()
+        };
+        // A device would be read for ever: it is never read.
+        std::os::unix::fs::symlink("/dev/zero", &p).unwrap();
+        let t = Tokens::new(crate::system_clock());
+        load_state_max(&t, &p, 1 << 20).unwrap();
+        assert!(t.loaded().is_none() && !p.exists() && aside(d.path()) == 1);
+        // A regular file one byte over the limit.
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("admission.json");
+        let mut f = StateFile::default();
+        f.relay_id = "R".repeat(22);
+        let body = serde_json::to_vec(&f).unwrap();
+        std::fs::write(&p, &body).unwrap();
+        load_state_max(&t, &p, body.len() as u64 - 1).unwrap();
+        assert!(!p.exists() && aside(d.path()) == 1);
+        assert_ne!(t.relay_id(), f.relay_id, "nothing restored");
+        // At the limit it is read.
+        std::fs::write(&p, &body).unwrap();
+        load_state_max(&t, &p, body.len() as u64).unwrap();
+        assert_eq!(t.relay_id(), f.relay_id);
     }
 
     #[test]
