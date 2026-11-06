@@ -625,7 +625,11 @@ mod tests {
         let mut big_today = big.clone();
         big_today.day = D2.into();
         let u = Usage::new("x".into());
-        u.restore("relay1".into(), Some(big_today.clone()), vec![big, ok.clone()]);
+        u.restore(
+            "relay1".into(),
+            Some(big_today.clone()),
+            vec![big, ok.clone()],
+        );
         let rs = u.reports(D2);
         assert_eq!(rs.len(), 2, "only the big unsent day is gone");
         assert_eq!(rs[0], ok);
@@ -651,7 +655,11 @@ mod tests {
         u.add(D1, "t5", "AAAAAA", 10, 0, 0);
         u.add(D1, "t-new", "AAAAAA", 10, 0, 0);
         let r = u.to_post(D1).remove(0);
-        assert_eq!(r.counters.len(), MAX_DAY_TOTAL + 1, "no new key past the cap");
+        assert_eq!(
+            r.counters.len(),
+            MAX_DAY_TOTAL + 1,
+            "no new key past the cap"
+        );
         let t5 = r.counters.iter().find(|c| c.token_id == "t5").unwrap();
         assert_eq!(t5.bytes_in, 110);
     }

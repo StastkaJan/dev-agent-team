@@ -154,7 +154,8 @@ fn load_state_max(tokens: &Tokens, path: &Path, max: u64) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
-    let parsed = read.and_then(|b| serde_json::from_slice::<StateFile>(&b).map_err(|e| e.to_string()));
+    let parsed =
+        read.and_then(|b| serde_json::from_slice::<StateFile>(&b).map_err(|e| e.to_string()));
     let f: StateFile = match parsed {
         Ok(f) => f,
         Err(e) => {
@@ -174,7 +175,9 @@ fn load_state_max(tokens: &Tokens, path: &Path, max: u64) -> Result<()> {
         if tokens.restore_usage(&f.relay_id, f.usage, f.unsent) {
             tokens.usage().restore_acked(f.acked);
         } else {
-            eprintln!("admission: the saved relay id is malformed; using a new one, without its usage");
+            eprintln!(
+                "admission: the saved relay id is malformed; using a new one, without its usage"
+            );
         }
     }
     // A future fetch time is installed as it is: `admit` counts it as no fetch (decision 2).
@@ -751,8 +754,10 @@ mod tests {
         // A regular file one byte over the limit.
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("admission.json");
-        let mut f = StateFile::default();
-        f.relay_id = "R".repeat(22);
+        let f = StateFile {
+            relay_id: "R".repeat(22),
+            ..Default::default()
+        };
         let body = serde_json::to_vec(&f).unwrap();
         std::fs::write(&p, &body).unwrap();
         load_state_max(&t, &p, body.len() as u64 - 1).unwrap();

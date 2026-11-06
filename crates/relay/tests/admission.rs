@@ -825,7 +825,10 @@ fn a_saved_state_over_the_usage_caps_is_not_restored_as_is() {
     assert_eq!(rs.len(), MAX_UNSENT_DAYS + 1);
     let (today, unsent) = rs.split_last().unwrap();
     assert!(unsent.iter().all(|r| r.day != day && r.counters.len() == 1));
-    assert_eq!((today.day.as_str(), today.counters.len()), (day.as_str(), MAX_DAY_TOTAL + 1));
+    assert_eq!(
+        (today.day.as_str(), today.counters.len()),
+        (day.as_str(), MAX_DAY_TOTAL + 1)
+    );
     t.usage().add(&day, "t-new", "AAAAAA", 1, 0, 0);
     t.usage().add(&day, "t7", "AAAAAA", 4, 0, 0);
     let today = t.usage().reports(&day).pop().unwrap();
