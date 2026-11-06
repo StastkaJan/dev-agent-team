@@ -131,6 +131,13 @@ and end with `/v1/relay/admission`. The relay never follows a redirect with the 
   short outage still admits. A file that doesn't parse is moved aside to
   `admission.json.broken-<unix time>` and the relay starts without a snapshot. Entries with a
   malformed token id or org, or with a zero quota, are dropped, each logged once.
+- **A new token.** A registration with a well-formed token the snapshot doesn't hold (one minted
+  after the last fetch) makes the relay fetch at once instead of waiting for the next 60 s
+  tick, and the registration waits up to 5 s for that fetch before it is answered (4411 if the
+  token is still unknown). At most one such fetch starts per 10 s, shared by every caller, so a
+  flood of unknown tokens can't hammer the org service; within those 10 s an unknown token is
+  refused at once unless the fetch it asked is still under way. A token the snapshot knows as
+  expired, a malformed one, data sockets and the 4412 rules below are unchanged.
 - **Outage.** The relay keeps admitting from the last good snapshot for 10 minutes after its
   fetch time. After that a new room registration gets 4412 `admission unavailable`; rooms
   already open stay open and keep taking new pairs. A token past its expiry is refused, and its
@@ -223,12 +230,15 @@ worker is just "worker offline" there (spec §8), so the owner looks on the work
 
 | Event | Meaning | What to do |
 |---|---|---|
-| `closed 4411` | the token is invalid, expired or revoked | an org admin mints a new machine token; then `relay token --token-file <f>` on the worker |
+| `closed 4411` | the token is invalid, expired or revoked | an org admin mints a new machine token; then `relay token --token-file <f>` on the worker (the connector retries every 5 min, every 15 s in the 2 min after a token is stored) |
 | `closed 4412` | the relay can't reach its org service | nothing: the connector retries every 60 s |
 | `closed 4402` | too many rooms for this token or org | stop another connector using the token, or ask an org admin |
 
 `dat --root <worker root> worker connector relay token --token-file <f>` replaces the token and
-keeps the room and its secret, so the laptop's pairing is untouched. It restarts the user unit
+keeps the room and its secret, so the laptop's pairing is untouched. It records when the token was
+stored (`token_set_at` in `relay.json`, as `relay init --token-file` does): for 2 minutes after,
+a 4411 is retried every 15 s instead of every 5 min, in case the relay hasn't fetched the new
+token yet (it fetches one it doesn't know at once, at most once per 10 s). It restarts the user unit
 `dat-worker-connector` only when the unit serves this root; otherwise restart the connector yourself. A token with an
 expiry warns 14 days ahead: `dat worker status` on the laptop appends `relay token valid through <day>`
 (`relay token expired after <day>` once it stops working; the day is the last UTC day the token works, the one `--expires` named) to the worker's line, and Settings, Workers shows the same
