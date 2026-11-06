@@ -70,6 +70,12 @@ Logs: `journalctl --namespace=dat -u dat-relay` and `-u dat-org`.
   a log file. If your Caddy rejects `roll_interval`, the file shows a `logrotate` alternative.
   Caddy rolls and cleans a log only when it writes to it, so the deploy's `dat-caddy-logs.timer`
   ages the logs out daily whatever the traffic; keep the file's log paths (`/var/log/caddy/dat-*.log`).
+  Precisely: a rolled file is deleted 14 days after it was rolled (its name's timestamp for
+  Caddy, its modification time for the timer; compressing it sets that time again), so an entry
+  lives up to 14 days plus the time until its file rolled (about a day on a site with traffic),
+  plus up to a day until the next daily run. An active file nobody wrote to for 14 days is
+  emptied. The journald namespace prunes whole files, at most a day each, so a service log
+  entry lives up to about 15 days (`MaxRetentionSec=14day`, `MaxFileSec=1day`).
 
 ### Operator commands
 
@@ -162,7 +168,8 @@ untouched. `relay show` prints the token's id and expiry and the last relay even
   for 13 months.
 - **The audit log** is kept for 1 year.
 - **Relay and proxy logs** are kept for 14 days and contain IP addresses. This is personal
-  data by IP only.
+  data by IP only. The 14 days count from when a log file rolls (daily) or, for journald, from
+  its daily file's end, so an entry can live up to about 15-16 days (see the reverse proxy above).
 - **Deleting an org** (`delete-org`) removes its rows at once. **Rotate backups of `org.db` within
   30 days**, so deleted data is gone from them too.
 

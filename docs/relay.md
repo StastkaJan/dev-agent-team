@@ -205,8 +205,10 @@ user. [org](org.md) has the details; the short version:
   the first deploy that it doesn't cut relay WebSockets that are idle for more than 10 s. The
   log filter deletes `X-Dat-Relay-Secret` and `Authorization`, so no credential is logged. Logs
   roll daily and are kept 14 days (`roll_interval 24h`, `roll_keep 30`, `roll_keep_for 336h`, and
-  the deploy's daily `dat-caddy-logs.timer` for a site that stops writing);
-  the journald namespace `dat` keeps 14 days too (`MaxRetentionSec=14day`, `MaxFileSec=1day`).
+  the deploy's daily `dat-caddy-logs.timer` for a site that stops writing); the journald
+  namespace `dat` keeps 14 days too (`MaxRetentionSec=14day`, `MaxFileSec=1day`). Both count
+  the 14 days from a file's roll or end, not from each entry, so an entry can live up to about
+  15-16 days (an idle site's file: until 14 days after its last write; see [org](org.md)).
 - A worker owner needs only a machine token from an org admin (`dat org token create --handle
   desk-pc --machine --out desk.token`) and `dat worker connector relay init wss://relay.example
   --token-file desk.token`. There is no `--allow-room` on the hosted relay: the token admits the
