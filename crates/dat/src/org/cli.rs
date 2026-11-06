@@ -1,8 +1,8 @@
 //! `dat org login|logout|whoami`: each command as a function returning its text (spec §7.5).
-use super::client::OrgClient;
+use super::client::{OrgClient, OrgError};
 use super::files::{self, Linked};
 use anyhow::{bail, Context, Result};
-use dat_org::wire::{Kind, RelayQuotas, Scope, Whoami};
+use dat_org::wire::{Kind, MintRequest, RecoverRequest, RelayQuotas, Scope, SelfRequest, TokenInfo, Whoami};
 use std::path::Path;
 
 /// A token file's text: `-` is stdin.
@@ -110,8 +110,311 @@ fn whoami_text(w: &Whoami) -> String {
 
 /// The org, handle, scopes, expiry and quotas of this install's token.
 pub async fn whoami(root: &Path, json: bool) -> Result<String> {
-    let w = OrgClient::from_root(root)?.whoami().await?;
+    let w = OrgClient::from_root(root)?.whoami().await.map_err(relogin)?;
     Ok(if json { serde_json::to_string_pretty(&w)? } else { whoami_text(&w) })
+}
+
+/// A 401 on the stored token (revoked or expired) says how to link again.
+fn relogin(e: anyhow::Error) -> anyhow::Error {
+    if e.downcast_ref::<OrgError>().is_some_and(|o| o.status == 401) {
+        e.context(
+            "the org service refused this install's token (revoked or expired): mint another \
+             (`dat org token self` where a token still works, or ask an admin for `dat org token recover`), \
+             then `dat org login --url <url> --token-file <file>`",
+        )
+    } else {
+        e
+    }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Decision 1: the end of that UTC day; refused unless after `now`.
+pub fn parse_expires(date: &str, now: i64) -> Result<i64> {
+    let end = dat_org::day::day_start(date).context("--expires")? + 86_400;
+    if end <= now {
+        bail!("--expires {date}: that day is over (UTC); name a day from today on");
+    }
+    Ok(end)
+}
+
+pub enum Mint<'a> {
+    Create { handle: &'a str, admin: bool, machine: bool },
+    SelfToken,
+    Recover { handle: &'a str, admin: bool },
+}
+
+fn kind_name(k: Kind) -> &'static str {
+    match k {
+        Kind::Member => "member",
+        Kind::Machine => "machine",
+    }
+}
+
+fn expiry(at: Option<i64>) -> String {
+    at.map_or("no expiry".to_string(), |at| format!("expires {}", dat_org::day::rfc3339(at)))
+}
+
+/// Writes a JSON token file, 0600; an existing file is refused.
+fn write_token_file(out: &Path, m: &dat_org::wire::Minted) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(out)
+        .with_context(|| format!("{}: the minted token {} is not saved", out.display(), m.id))?;
+    f.write_all(&serde_json::to_vec_pretty(&dat_org::wire::TokenFile::from(m))?)?;
+    f.sync_all()?;
+    Ok(())
+}
+
+/// Decisions 1-3: mints, then prints the token once or writes it to `out` (refused before the call when
+/// `out` exists, so nothing is minted).
+pub async fn token_mint(root: &Path, m: Mint<'_>, expires: Option<&str>, out: Option<&Path>) -> Result<String> {
+    let expires_at = expires.map(|d| parse_expires(d, unix_now())).transpose()?;
+    if let Some(out) = out {
+        if out.symlink_metadata().is_ok() {
+            bail!("{} exists: a token file is never overwritten", out.display());
+        }
+    }
+    let client = OrgClient::from_root(root)?;
+    let minted = match m {
+        Mint::Create { handle, admin, machine } => {
+            if admin && machine {
+                bail!("--admin and --machine exclude each other: a machine token holds `relay` only");
+            }
+            let handle = if machine && !handle.starts_with("machine-") {
+                format!("machine-{handle}")
+            } else {
+                handle.to_string()
+            };
+            let kind = if machine { Kind::Machine } else { Kind::Member };
+            client.mint(&MintRequest { handle, kind, admin, expires_at }).await.map_err(relogin)?
+        }
+        Mint::SelfToken => client.mint_self(&SelfRequest { expires_at }).await.map_err(relogin)?,
+        Mint::Recover { handle, admin } => client.recover(handle, &RecoverRequest { admin, expires_at }).await.map_err(relogin)?,
+    };
+    let about = format!(
+        "id {}\nhandle {}\nkind {}\nscopes {}\n{}",
+        minted.id,
+        minted.handle,
+        kind_name(minted.kind),
+        scopes(&minted.scopes),
+        expiry(minted.expires_at)
+    );
+    match out {
+        Some(out) => {
+            write_token_file(out, &minted)?;
+            Ok(format!("wrote {} (0600)\n{about}", out.display()))
+        }
+        None => Ok(format!("token {}\n{about}\nshown once: store it now", minted.token)),
+    }
+}
+
+fn time_or(at: Option<i64>, none: &str) -> String {
+    at.map_or(none.to_string(), dat_org::day::rfc3339)
+}
+
+/// Tokens of the org (admin) or of the caller's handle; the caller's own row says "(this token)".
+pub async fn token_list(root: &Path, json: bool) -> Result<String> {
+    let client = OrgClient::from_root(root)?;
+    let list = client.list().await.map_err(relogin)?;
+    if json {
+        return Ok(serde_json::to_string_pretty(&list)?);
+    }
+    let mine = client.whoami().await.map_err(relogin)?.token_id;
+    let mut rows = vec![[
+        "id", "handle", "kind", "scopes", "created", "expires", "last used", "revoked",
+    ]
+    .map(String::from)
+    .to_vec()];
+    for t in &list.tokens {
+        let mut revoked = time_or(t.revoked_at, "-");
+        if t.id == mine {
+            revoked.push_str("  (this token)");
+        }
+        rows.push(vec![
+            t.id.clone(),
+            t.handle.clone(),
+            kind_name(t.kind).into(),
+            scopes(&t.scopes).replace(", ", ","),
+            dat_org::day::rfc3339(t.created_at),
+            time_or(t.expires_at, "never"),
+            time_or(t.last_used_at, "never"),
+            revoked,
+        ]);
+    }
+    Ok(table(&rows))
+}
+
+/// Columns padded to their widest cell, two spaces apart.
+fn table(rows: &[Vec<String>]) -> String {
+    let n = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let widths: Vec<usize> =
+        (0..n).map(|i| rows.iter().filter_map(|r| r.get(i)).map(|c| c.chars().count()).max().unwrap_or(0)).collect();
+    rows.iter()
+        .map(|r| {
+            r.iter()
+                .enumerate()
+                .map(|(i, c)| if i + 1 == r.len() { c.clone() } else { format!("{c:<w$}", w = widths[i]) })
+                .collect::<Vec<_>>()
+                .join("  ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Decision 4: `compromised` previews what goes (the target, and every live token of a member's handle),
+/// says when no admin token would remain, and asks `confirm` first. A non-admin caller gets the service's
+/// `forbidden` (the call is made anyway).
+pub async fn token_revoke(
+    root: &Path,
+    id: &str,
+    compromised: bool,
+    confirm: &mut dyn FnMut(&str) -> bool,
+) -> Result<String> {
+    let client = OrgClient::from_root(root)?;
+    if compromised {
+        let me = client.whoami().await.map_err(relogin)?;
+        if me.scopes.contains(&Scope::Admin) {
+            let list = client.list().await.map_err(relogin)?;
+            if let Some(target) = list.tokens.iter().find(|t| t.id == id) {
+                let now = unix_now();
+                let live = |t: &&TokenInfo| t.revoked_at.is_none() && t.expires_at.is_none_or(|e| e > now);
+                let goes: Vec<&TokenInfo> = match target.kind {
+                    Kind::Member => list
+                        .tokens
+                        .iter()
+                        .filter(|t| t.id == id || (t.handle == target.handle && live(t)))
+                        .collect(),
+                    Kind::Machine => vec![target],
+                };
+                let admins_left = list
+                    .tokens
+                    .iter()
+                    .filter(live)
+                    .filter(|t| t.kind == Kind::Member && t.scopes.contains(&Scope::Admin))
+                    .any(|t| !goes.iter().any(|g| g.id == t.id));
+                let mut q = format!("revoke as compromised ({} token(s) of {}):\n", goes.len(), target.handle);
+                for t in &goes {
+                    q.push_str(&format!(
+                        "  {}  {}  {}  {}\n",
+                        t.id,
+                        kind_name(t.kind),
+                        scopes(&t.scopes).replace(", ", ","),
+                        if t.id == me.token_id { "(this token)" } else { "" }
+                    ));
+                }
+                if !admins_left {
+                    q.push_str(&format!("this leaves {} with no admin token\n", me.org_name));
+                }
+                q.push_str("revoke them? [y/N]");
+                if !confirm(&q) {
+                    bail!("not revoked");
+                }
+            }
+        }
+    }
+    let r = client.revoke(id, compromised).await.map_err(relogin)?;
+    if r.revoked.is_empty() {
+        return Ok(format!("{id} was already revoked"));
+    }
+    let mut out = format!("revoked {}", r.revoked.join(", "));
+    if compromised {
+        out.push_str(&format!("\ncleared marks: {}", if r.cleared_marks.is_empty() { "none".into() } else { r.cleared_marks.len().to_string() }));
+        if r.actions.is_empty() {
+            out.push_str("\nactions of the revoked tokens: none");
+        } else {
+            out.push_str("\nactions of the revoked tokens:");
+            for a in &r.actions {
+                out.push_str(&format!("\n  {}  {}  {}", dat_org::day::rfc3339(a.at), a.kind, a.subject));
+            }
+        }
+    }
+    if r.no_admin_left {
+        out.push_str("\nno admin token is left");
+    }
+    if let Some(h) = &r.hint {
+        out.push_str(&format!("\n{h}"));
+    }
+    Ok(out)
+}
+
+/// Bytes in B, KiB, MiB or GiB.
+fn size(b: u64) -> String {
+    const UNITS: [&str; 3] = ["KiB", "MiB", "GiB"];
+    if b < 1024 {
+        return format!("{b} B");
+    }
+    let mut v = b as f64 / 1024.0;
+    let mut u = 0;
+    while v >= 1024.0 && u + 1 < UNITS.len() {
+        v /= 1024.0;
+        u += 1;
+    }
+    format!("{v:.1} {}", UNITS[u])
+}
+
+fn check_day(flag: &str, d: &str) -> Result<()> {
+    dat_org::day::day_start(d).with_context(|| flag.to_string()).map(|_| ())
+}
+
+/// Relay bytes and splices per token per day (admin); the last 30 days by default.
+pub async fn usage(root: &Path, from: Option<&str>, to: Option<&str>, json: bool) -> Result<String> {
+    let now = unix_now();
+    let from = from.map_or_else(|| dat_org::day::utc_day(now - 29 * 86_400), str::to_string);
+    let to = to.map_or_else(|| dat_org::day::utc_day(now), str::to_string);
+    check_day("--from", &from)?;
+    check_day("--to", &to)?;
+    let list = OrgClient::from_root(root)?.usage(&from, &to).await.map_err(relogin)?;
+    if json {
+        return Ok(serde_json::to_string_pretty(&list)?);
+    }
+    if list.days.is_empty() {
+        return Ok(format!("no relay usage from {from} to {to}"));
+    }
+    let mut rows = vec![["day", "handle", "token", "in", "out", "splices"].map(String::from).to_vec()];
+    for d in &list.days {
+        rows.push(vec![
+            d.day.clone(),
+            d.handle.clone(),
+            d.token_id.clone(),
+            size(d.bytes_in),
+            size(d.bytes_out),
+            d.splices.to_string(),
+        ]);
+    }
+    Ok(table(&rows))
+}
+
+/// Token and recovery events (admin) since a UTC day; 30 days ago by default.
+pub async fn audit(root: &Path, since: Option<&str>, json: bool) -> Result<String> {
+    let since_day = since.map_or_else(|| dat_org::day::utc_day(unix_now() - 30 * 86_400), str::to_string);
+    let since_at = dat_org::day::day_start(&since_day).context("--since")?;
+    let list = OrgClient::from_root(root)?.audit(since_at).await.map_err(relogin)?;
+    if json {
+        return Ok(serde_json::to_string_pretty(&list)?);
+    }
+    if list.events.is_empty() {
+        return Ok(format!("no audit events since {since_day}"));
+    }
+    let mut rows = vec![["time", "actor", "kind", "subject", "detail"].map(String::from).to_vec()];
+    for e in &list.events {
+        rows.push(vec![
+            dat_org::day::rfc3339(e.at),
+            e.actor.clone(),
+            e.kind.clone(),
+            e.subject.clone(),
+            e.detail.to_string(),
+        ]);
+    }
+    Ok(table(&rows))
 }
 
 #[cfg(test)]
@@ -126,6 +429,115 @@ mod tests {
         let p = dir.join(format!("{handle}.token"));
         std::fs::write(&p, serde_json::to_vec(&dat_org::wire::TokenFile::from(&m)).unwrap()).unwrap();
         p
+    }
+
+    async fn login_with(o: &TestOrg, m: &dat_org::wire::Minted) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        let p = root.path().join("login.token");
+        std::fs::write(&p, serde_json::to_vec(&dat_org::wire::TokenFile::from(m)).unwrap()).unwrap();
+        login(root.path(), &o.url, &p).await.unwrap();
+        root
+    }
+
+    async fn linked_as(o: &TestOrg, handle: &str, admin: bool) -> tempfile::TempDir {
+        login_with(o, &o.mint_member(handle, admin)).await
+    }
+
+    async fn linked_as_admin(o: &TestOrg) -> tempfile::TempDir {
+        login_with(o, &o.admin).await
+    }
+
+    async fn me(root: &Path) -> dat_org::wire::Whoami {
+        OrgClient::from_root(root).unwrap().whoami().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn create_prints_the_token_once_or_writes_a_0600_file() {
+        let o = TestOrg::start().await;
+        let admin = linked_as_admin(&o).await;
+        let out = token_mint(admin.path(), Mint::Create { handle: "bob", admin: false, machine: false }, None, None).await.unwrap();
+        assert!(out.lines().any(|l| l.starts_with("token dat_org_")) && out.contains("shown once"), "{out}");
+        let f = admin.path().join("desk.token");
+        let out = token_mint(admin.path(), Mint::Create { handle: "desk-pc", admin: false, machine: true }, Some("2099-12-31"), Some(&f)).await.unwrap();
+        assert!(!out.contains("dat_org_"), "{out}");
+        let tf = dat_org::token::read_token_file(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        assert_eq!(tf.handle.as_deref(), Some("machine-desk-pc"));
+        assert_eq!(tf.expires_at, Some(dat_org::day::day_start("2099-12-31").unwrap() + 86_400));
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(token_mint(admin.path(), Mint::Create { handle: "x", admin: false, machine: true }, None, Some(&f)).await.is_err(), "never overwrites");
+        let list: dat_org::wire::TokenList = serde_json::from_str(&token_list(admin.path(), true).await.unwrap()).unwrap();
+        assert!(!list.tokens.iter().any(|t| t.handle == "machine-x"), "refused before the call: nothing minted");
+    }
+
+    #[tokio::test]
+    async fn a_member_rotates_alone_self_login_list_revoke() {
+        let o = TestOrg::start().await;
+        let laptop = linked_as(&o, "alice", false).await;
+        let old_id = me(laptop.path()).await.token_id;
+        let f = laptop.path().join("next.token");
+        token_mint(laptop.path(), Mint::SelfToken, None, Some(&f)).await.unwrap();
+        login(laptop.path(), &o.url, &f).await.unwrap();
+        let new_id = me(laptop.path()).await.token_id;
+        assert_ne!(old_id, new_id);
+        let tokens: dat_org::wire::TokenList = serde_json::from_str(&token_list(laptop.path(), true).await.unwrap()).unwrap();
+        let mut ids: Vec<_> = tokens.tokens.iter().map(|t| t.id.clone()).collect();
+        ids.sort();
+        let mut want = vec![old_id.clone(), new_id.clone()];
+        want.sort();
+        assert_eq!(ids, want, "its own handle's tokens only");
+        let text = token_list(laptop.path(), false).await.unwrap();
+        assert!(text.lines().any(|l| l.starts_with(&new_id) && l.contains("(this token)")), "{text}");
+        let out = token_revoke(laptop.path(), &old_id, false, &mut |_| unreachable!("plain revoke asks nothing")).await.unwrap();
+        assert!(out.contains(&old_id));
+        let e = token_revoke(laptop.path(), &old_id, true, &mut |_| true).await.unwrap_err().to_string();
+        assert!(e.contains("forbidden"), "{e}");
+        o.revoke(&new_id, false);
+        let e = format!("{:#}", whoami(laptop.path(), false).await.unwrap_err());
+        assert!(e.contains("unauthorized") && e.contains("refused this install's token") && e.contains("dat org login"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn compromised_lists_the_handles_tokens_asks_and_says_when_no_admin_is_left() {
+        let o = TestOrg::start().await;
+        let admin = linked_as_admin(&o).await;
+        // The org's only admin handle holds two tokens.
+        let f = admin.path().join("second.token");
+        token_mint(admin.path(), Mint::SelfToken, None, Some(&f)).await.unwrap();
+        let second = dat_org::token::read_token_file(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        let mut asked = String::new();
+        let e = token_revoke(admin.path(), second.id.as_deref().unwrap(), true, &mut |q| { asked = q.to_string(); false }).await.unwrap_err();
+        assert!(e.to_string().contains("not revoked"));
+        assert!(asked.contains(&o.admin.id) && asked.contains(second.id.as_deref().unwrap()), "{asked}");
+        assert!(asked.contains("this leaves acme with no admin token"), "{asked}");
+        let out = token_revoke(admin.path(), second.id.as_deref().unwrap(), true, &mut |_| true).await.unwrap();
+        assert!(out.contains("dat-org admin reset-admins"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn recover_and_usage_and_audit_as_admin() {
+        let o = TestOrg::start().await;
+        let admin = linked_as_admin(&o).await;
+        let alice = o.mint_member("alice", false);
+        let e = token_mint(admin.path(), Mint::Recover { handle: "alice", admin: false }, None, None).await.unwrap_err().to_string();
+        assert!(e.contains("handle_live") && e.contains(&alice.id), "{e}");
+        o.revoke(&alice.id, false);
+        assert!(token_mint(admin.path(), Mint::Recover { handle: "alice", admin: true }, None, None).await.unwrap().contains("admin"));
+        assert!(audit(admin.path(), None, false).await.unwrap().contains("handle.recovered"));
+        assert!(usage(admin.path(), None, None, false).await.unwrap().contains("no relay usage"));
+    }
+
+    #[test]
+    fn expiry_dates_are_the_end_of_that_utc_day_and_in_the_future() {
+        let now = dat_org::day::day_start("2026-11-06").unwrap() + 3600;
+        assert_eq!(parse_expires("2026-11-06", now).unwrap(), dat_org::day::day_start("2026-11-07").unwrap());
+        assert!(parse_expires("2026-11-05", now).is_err());
+        assert!(parse_expires("tomorrow", now).is_err());
+    }
+
+    #[test]
+    fn sizes_read_in_binary_units() {
+        assert_eq!((size(512), size(2048), size(3 << 20), size(5 << 30)), ("512 B".into(), "2.0 KiB".into(), "3.0 MiB".into(), "5.0 GiB".into()));
     }
 
     #[tokio::test]

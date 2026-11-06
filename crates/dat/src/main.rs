@@ -525,12 +525,12 @@ enum OrgCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Mint, list and revoke tokens (Task 2).
+    /// Mint, list and revoke tokens.
     Token {
         #[command(subcommand)]
         action: OrgTokenCmd,
     },
-    /// Relay bytes and splices per token per day (admin; Task 2).
+    /// Relay bytes and splices per token per day (admin).
     Usage {
         #[arg(long)]
         from: Option<String>,
@@ -539,7 +539,7 @@ enum OrgCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Token and recovery events (admin; Task 2).
+    /// Token and recovery events (admin).
     Audit {
         #[arg(long)]
         since: Option<String>,
@@ -549,7 +549,6 @@ enum OrgCmd {
 }
 
 #[derive(Subcommand)]
-#[allow(dead_code)] // the fields are read by Task 2
 enum OrgTokenCmd {
     /// Mint the first token of a new handle, or a token for a machine handle (admin).
     Create {
@@ -865,9 +864,43 @@ async fn main() -> Result<()> {
             OrgCmd::Login { url, token_file } => org::cli::login(&root, url, token_file).await?,
             OrgCmd::Logout { forget } => org::cli::logout(&root, *forget)?,
             OrgCmd::Whoami { json } => org::cli::whoami(&root, *json).await?,
-            OrgCmd::Token { .. } | OrgCmd::Usage { .. } | OrgCmd::Audit { .. } => {
-                bail!("not available in this build yet")
-            }
+            OrgCmd::Token { action } => match action {
+                OrgTokenCmd::Create { handle, admin, machine, expires, out } => {
+                    let m = org::cli::Mint::Create { handle, admin: *admin, machine: *machine };
+                    org::cli::token_mint(&root, m, expires.as_deref(), out.as_deref()).await?
+                }
+                OrgTokenCmd::SelfToken { expires, out } => {
+                    org::cli::token_mint(&root, org::cli::Mint::SelfToken, expires.as_deref(), out.as_deref()).await?
+                }
+                OrgTokenCmd::Recover { handle, admin, expires, out } => {
+                    let m = org::cli::Mint::Recover { handle, admin: *admin };
+                    org::cli::token_mint(&root, m, expires.as_deref(), out.as_deref()).await?
+                }
+                OrgTokenCmd::List { json } => org::cli::token_list(&root, *json).await?,
+                OrgTokenCmd::Revoke { id, compromised, yes } => {
+                    use std::io::IsTerminal;
+                    if *compromised && !*yes && !std::io::stdin().is_terminal() {
+                        bail!("--compromised asks y/N: run it in a terminal, or pass --yes");
+                    }
+                    let yes = *yes;
+                    let mut confirm = |q: &str| -> bool {
+                        if yes {
+                            return true;
+                        }
+                        use std::io::Write;
+                        eprint!("{q} ");
+                        let _ = std::io::stderr().flush();
+                        let mut line = String::new();
+                        if std::io::stdin().read_line(&mut line).is_err() {
+                            return false;
+                        }
+                        matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+                    };
+                    org::cli::token_revoke(&root, id, *compromised, &mut confirm).await?
+                }
+            },
+            OrgCmd::Usage { from, to, json } => org::cli::usage(&root, from.as_deref(), to.as_deref(), *json).await?,
+            OrgCmd::Audit { since, json } => org::cli::audit(&root, since.as_deref(), *json).await?,
         };
         println!("{out}");
         return Ok(());

@@ -752,3 +752,15 @@ fn org_help_lists_the_commands() {
     let help = String::from_utf8_lossy(&out.stdout);
     assert!(help.contains("--token-file") && !help.contains("--token "), "{help}");
 }
+
+#[test]
+fn org_compromised_revoke_without_a_terminal_needs_yes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let l = laptop(tmp.path(), "");
+    let out = Command::new(DAT).arg("--root").arg(&l)
+        .args(["org", "token", "revoke", "taaaaaaaaaaaa", "--compromised"])
+        .stdin(Stdio::null()).output().unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--compromised asks y/N: run it in a terminal, or pass --yes"), "{err}");
+}

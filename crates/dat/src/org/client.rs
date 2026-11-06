@@ -11,7 +11,6 @@ use std::time::Duration;
 /// A non-2xx answer: the service's `ApiError` body, or `http: <status>` when the body isn't one.
 #[derive(Debug)]
 pub struct OrgError {
-    #[allow(dead_code)] // read by Task 2
     pub status: u16,
     pub body: ErrorBody,
 }
@@ -146,7 +145,6 @@ impl OrgClient {
     }
 }
 
-#[allow(dead_code)] // used by Task 2
 impl OrgClient {
     pub async fn mint(&self, r: &MintRequest) -> Result<Minted> {
         self.call(Method::POST, self.endpoint(&["v1", "tokens"])?, Some(r)).await
