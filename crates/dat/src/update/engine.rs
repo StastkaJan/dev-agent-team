@@ -194,7 +194,6 @@ struct Driver {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-#[allow(dead_code)] // used by R2d
 pub enum Outcome {
     Started(Attempt),
     Upgraded(Attempt),
@@ -318,7 +317,6 @@ impl Updater {
     }
 
     /// The daemon's running count while draining (`waiting_for`), for R2d's hello answers.
-    #[allow(dead_code)] // used by R2d
     pub fn waiting_for(&self) -> Option<u64> {
         *self.running.waiting.lock().unwrap()
     }
@@ -359,7 +357,6 @@ impl Updater {
     }
 
     /// `request` with `state::try_lock`: `Ok(None)` when the lock is held (R2d's hello never waits on it).
-    #[allow(dead_code)] // used by R2d
     pub async fn try_request(self: &Arc<Self>, req: Request) -> Result<Option<Outcome>, String> {
         let (me, rt) = (self.clone(), tokio::runtime::Handle::current());
         tokio::task::spawn_blocking(move || match state::try_lock(&me.layout).map_err(|e| format!("{e:#}"))? {

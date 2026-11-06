@@ -5,7 +5,6 @@
 use std::collections::BTreeMap;
 
 use crate::update::layout::Install;
-use crate::update::sys::Docker;
 use crate::worker::link::Hello;
 use crate::worker::setup::context_for;
 use crate::worker::status::SETUP_IMAGES;
@@ -23,7 +22,6 @@ impl Side {
     /// From an asset root: `setup::context_for` per image, dropping each image without a context
     /// (plan decision 2: an image the worker can't build isn't judged; `stage::contexts` fails as
     /// a whole, so it isn't used here).
-    #[allow(dead_code)] // used by Task 3
     pub fn of(install: &Install, proto: u32) -> Side {
         let (root, proxy) = (install.asset_root(), install.proxy_bin());
         let contexts = SETUP_IMAGES.iter()
@@ -34,7 +32,6 @@ impl Side {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-#[allow(dead_code)] // used by Task 2
 pub enum Fit {
     /// `judged`: the images both sides named and agreed on, for the live-label check.
     Compatible { judged: Vec<String> },
@@ -43,7 +40,6 @@ pub enum Fit {
 
 /// Same proto, and the same digest for every image the hello names that `side` has a context
 /// for; dat/proxy only when `hello.arch == worker_arch` (plan decision 1).
-#[allow(dead_code)] // used by Task 2
 pub fn fit(hello: &Hello, side: &Side, worker_arch: &str) -> Fit {
     if hello.proto != side.proto {
         return Fit::Incompatible { why: format!("protocol {}, this worker {}", hello.proto, side.proto) };
@@ -68,12 +64,12 @@ pub fn fit(hello: &Hello, side: &Side, worker_arch: &str) -> Fit {
     }
 }
 
-/// The judged images whose live tag doesn't carry `side`'s label (spec §4.2 `images_missing`).
-#[allow(dead_code)] // used by Task 2
-pub fn live_mismatch(d: &dyn Docker, side: &Side, judged: &[String]) -> anyhow::Result<Vec<String>> {
+/// The judged images whose live tag doesn't carry `side`'s label (spec §4.2 `images_missing`); `label` reads a live
+/// tag's label (`Docker::label`, or the hello judge's cache of it).
+pub fn live_mismatch(label: &mut dyn FnMut(&str) -> anyhow::Result<Option<String>>, side: &Side, judged: &[String]) -> anyhow::Result<Vec<String>> {
     let mut out = vec![];
     for image in judged {
-        if d.label(image)?.as_deref() != side.contexts.get(image).map(String::as_str) {
+        if label(image)?.as_deref() != side.contexts.get(image).map(String::as_str) {
             out.push(image.clone());
         }
     }
@@ -83,6 +79,7 @@ pub fn live_mismatch(d: &dyn Docker, side: &Side, judged: &[String]) -> anyhow::
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::update::sys::Docker as _;
     use crate::update::testing::FakeDocker;
 
     fn side() -> Side {
@@ -131,7 +128,7 @@ mod tests {
         let d = FakeDocker::new();
         d.put("dat/agent-base", "aaaa");
         d.put("dat/box", "pruned-and-rebuilt-by-another-user");
-        assert_eq!(live_mismatch(&d, &side(), &["dat/agent-base".into(), "dat/box".into()]).unwrap(), ["dat/box"]);
+        assert_eq!(live_mismatch(&mut |t| d.label(t), &side(), &["dat/agent-base".into(), "dat/box".into()]).unwrap(), ["dat/box"]);
     }
 
     #[test]

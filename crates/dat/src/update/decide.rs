@@ -1,6 +1,5 @@
 //! The hello decision (spec §8, §9.2, §9.4's "Hello answer" column; plan R2d decisions 3-6, 8, 9, 14): pure, over
 //! a snapshot. The caller applies the action under state.lock, where `attempt::begin`/`abandon` re-check every rule.
-#![allow(dead_code)] // used by Task 3
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -87,20 +86,21 @@ fn judge(hello: &Hello, v: &View, live: &mut dyn FnMut(&[String]) -> anyhow::Res
     if let Some(a) = open.filter(|a| matches!(a.step, Step::Applying | Step::RollingBack)) {
         return (updating(a, v.waiting_for), Action::None);
     }
+    // (2) Repair: the daemon is stopped or gated, for every hello.
+    if let Some(r) = &v.state.repair {
+        return (refuse("update_failed", format!("{} needs a manual repair", r.version), [("version", r.version.as_str().into()), ("why", "manual repair".into())]), Action::None);
+    }
+    // (2b) The admission barrier is still closed. Neither answer abandons anything: the engine abandons an auto-off
+    // controller's attempt at its next step.
+    if v.recovering {
+        return (open.map_or(Reply::Close, |a| updating(a, v.waiting_for)), Action::None);
+    }
     // Auto off abandons a controller's attempt in fetching/building/draining; the rest sees no attempt.
     let (open, abandon) = match open {
         Some(a) if !v.settings.auto && a.by == By::Controller && matches!(a.step, Step::Fetching | Step::Building | Step::Draining) =>
             (None, Action::Abandon(a.id.clone())),
         other => (other, Action::None),
     };
-    // (2) Repair: the daemon is stopped or gated, for every hello.
-    if let Some(r) = &v.state.repair {
-        return (refuse("update_failed", format!("{} needs a manual repair", r.version), [("version", r.version.as_str().into()), ("why", "manual repair".into())]), abandon);
-    }
-    // (2b) The admission barrier is still closed.
-    if v.recovering {
-        return (open.map_or(Reply::Close, |a| updating(a, v.waiting_for)), abandon);
-    }
     let ctx = Ctx { hello, v, open };
     let (reply, action) = match compat::fit(hello, v.side, v.worker_arch) {
         Fit::Compatible { judged } => ctx.compatible(&judged, live),
@@ -128,11 +128,14 @@ impl Ctx<'_, '_, '_> {
 
     /// (3): `images_missing` when a judged live tag lost its label, else `welcome`, whatever the action.
     fn compatible(&self, judged: &[String], live: &mut dyn FnMut(&[String]) -> anyhow::Result<Vec<String>>) -> (Reply, Action) {
-        match live(judged) {
-            Ok(missing) if !missing.is_empty() =>
-                return (refuse("images_missing", format!("live images without this release's label: {}", missing.join(", ")), []), Action::None),
-            // Docker unreadable: not this laptop's fault; its jobs report the error themselves.
-            Ok(_) | Err(_) => {}
+        // While its owner installs, the live tags may be half retagged (`setup --local`): they aren't read.
+        if !self.v.installing {
+            match live(judged) {
+                Ok(missing) if !missing.is_empty() =>
+                    return (refuse("images_missing", format!("live images without this release's label: {}", missing.join(", ")), []), Action::None),
+                // Docker unreadable: not this laptop's fault; its jobs report the error themselves.
+                Ok(_) | Err(_) => {}
+            }
         }
         let info = self.open.map(|a| UpdateInfo {
             state: a.step,
@@ -690,6 +693,38 @@ mod tests {
         assert_eq!(run(&f, &hello(Some("0.3.0"), &side_03())).action, Action::None);
         f.state.repair = Some(Repair { version: "0.2.0".into(), why: "x".into() });
         assert_eq!(kind(&run(&f, &hello(Some("0.2.0"), &side_02())).reply), "update_failed");
+    }
+
+    #[test]
+    fn an_older_compatible_laptop_is_welcomed_and_starts_nothing() {
+        // 0.1.0 is the retained previous and going back is allowed, yet a compatible laptop never moves the worker.
+        let a = run(&fx(), &hello(Some("0.1.0"), &side_02()));
+        assert_eq!((a.reply, a.action), (Reply::Welcome(None), Action::None));
+    }
+
+    #[test]
+    fn while_its_owner_installs_a_compatible_laptop_is_welcomed_without_reading_live_labels() {
+        let mut f = fx();
+        f.installing = true;
+        let mut called = false;
+        let a = decide(&hello(Some("0.2.0"), &side_02()), &f.view(), &mut |_| {
+            called = true;
+            Ok(vec!["dat/box".into()])
+        });
+        assert_eq!((a.reply, a.action), (Reply::Welcome(None), Action::None));
+        assert!(!called, "half-retagged images aren't judged");
+    }
+
+    #[test]
+    fn repair_and_recovering_never_abandon() {
+        let mut repair = fx().auto_off().with(attempt("0.2.5", Step::Fetching, By::Controller, Mode::Optional));
+        repair.state.repair = Some(Repair { version: "0.2.0".into(), why: "x".into() });
+        assert_eq!(run(&repair, &hello(Some("0.2.0"), &side_02())).action, Action::None);
+        let mut recovering = fx().auto_off().with(attempt("0.2.5", Step::Fetching, By::Controller, Mode::Optional));
+        recovering.recovering = true;
+        let a = run(&recovering, &hello(Some("0.2.0"), &side_02()));
+        assert_eq!(a.action, Action::None, "the engine abandons it at its next step");
+        assert_eq!(extra(&a.reply), json!({"to": "0.2.5", "fetching": true}));
     }
 
     #[test]

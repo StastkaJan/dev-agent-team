@@ -411,9 +411,15 @@ pub fn tree(at: &Path) {
 /// A release tarball for `version` whose asset root has this checkout's images/, a fake dat-proxy and
 /// `release/policy.json` = `policy`.
 pub fn release_tarball(version: &str, policy: &str) -> Vec<u8> {
+    release_tarball_with(version, policy, |_| {})
+}
+
+/// `release_tarball`, its asset root changed by `edit` before it is packed (other image contexts).
+pub fn release_tarball_with(version: &str, policy: &str, edit: impl FnOnce(&Path)) -> Vec<u8> {
     let d = tempfile::tempdir().unwrap();
     let at = d.path().join(crate::update::unpack::TOP);
     tree(&at);
+    edit(&at);
     std::fs::write(at.join("release/policy.json"), policy).unwrap();
     std::fs::write(at.join("target/release/dat"), format!("#!dat {version}")).unwrap();
     let mut b = tar::Builder::new(Vec::new());

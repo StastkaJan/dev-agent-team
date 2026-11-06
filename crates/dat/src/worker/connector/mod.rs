@@ -5,6 +5,7 @@ pub mod ctl;
 pub mod files;
 
 use crate::update::engine::Updater;
+use crate::update::judge::Judge;
 use crate::worker::daemon::{connector_socket_path, HELLO_TIMEOUT, REVOKED_FOR};
 use crate::worker::hostname;
 use crate::worker::link::{self, Ctl, Ended, Hello, Refuse, Welcome, JSON_CAP};
@@ -220,6 +221,9 @@ pub(crate) struct Ctx {
     /// `draining` attempt's drain re-sent). Meanwhile no laptop is welcomed. Always `true` without an updater. The
     /// updater's `drain_lost` closes it too (spec §9.4 step 3).
     ready: watch::Sender<bool>,
+    /// The hello's judge (R2d decision 13): `run` always has one; only R1's test fixtures, without one, keep
+    /// `judge_r1`'s answer.
+    pub(crate) judge: Option<Arc<Judge>>,
 }
 
 /// A live connection's entry in `Ctx::live`; removed when dropped.
@@ -376,6 +380,18 @@ impl Ctx {
 
     /// `sever` for every key with live connections that is no longer a controller (after a
     /// `refresh`): whichever refresh saw a removal, nothing of a removed key stays connected.
+    /// The hello's answer: `judge.on_hello`, or R1's answer when there is no judge (R1's test fixtures). `None`: the
+    /// link closes without a welcome (the barrier is closed and nothing is to be told), and the laptop retries.
+    async fn answer(self: &Arc<Self>, hello: &Hello) -> Option<Result<Welcome, Refuse>> {
+        // Closed until recovery resumed, and again while a draining attempt's drain is lost to a daemon restart.
+        let recovering = !*self.ready.borrow() || self.update.as_ref().is_some_and(|u| u.drain_lost());
+        match &self.judge {
+            Some(j) => j.on_hello(hello, recovering).await,
+            None if recovering => None,
+            None => Some(judge_r1(hello)),
+        }
+    }
+
     pub(crate) async fn sever_revoked(&self) {
         let gone: Vec<Vec<u8>> = {
             let allowed = self.allowed.borrow();
@@ -388,10 +404,11 @@ impl Ctx {
     }
 }
 
-/// R1's connector hello: the protocol only (decision 6). R2 replaces it.
-fn judge(hello: &Hello) -> Result<Welcome, Refuse> {
+/// R1's connector hello: the protocol only (decision 6). Only a connector without a judge answers it: R1's test
+/// fixtures (R2d decision 13).
+fn judge_r1(hello: &Hello) -> Result<Welcome, Refuse> {
     if hello.proto == proto::VERSION {
-        return Ok(Welcome { worker: cli::code_name(&hostname()), release: link::release(), proto: hello.proto });
+        return Ok(Welcome { worker: cli::code_name(&hostname()), release: link::release(), proto: hello.proto, update: None });
     }
     Err(Refuse {
         kind: "no_updater".into(),
@@ -403,19 +420,6 @@ fn judge(hello: &Hello) -> Result<Welcome, Refuse> {
         ),
         extra: Default::default(),
     })
-}
-
-/// The hello's answer while the admission barrier is closed (decision 23): `updating` to the open attempt's `to`,
-/// or, with none open, to the `repair`'s release (a repaired worker's daemon is stopped: the laptop is told rather
-/// than retrying; R2d turns this into `update_failed`). `Err` (nothing to tell, or state.json unreadable): the
-/// link closes without a welcome, as R1's does when the daemon is down, and the laptop retries.
-fn barrier(ctx: &Ctx) -> Result<Refuse> {
-    let up = ctx.update.as_ref().context("the admission barrier without an updater")?;
-    let s = crate::update::state::read(&up.layout)?;
-    let Some(to) = s.attempt.map(|a| a.to).or(s.repair.map(|r| r.version)) else { bail!("the daemon doesn't answer yet") };
-    let mut extra = serde_json::Map::new();
-    extra.insert("to".into(), to.clone().into());
-    Ok(Refuse { kind: "updating".into(), detail: format!("updating dat to {to}"), extra })
 }
 
 /// An admitted connection, its daemon socket open and the `via` preamble written.
@@ -451,13 +455,15 @@ async fn admission<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(ctx: &Arc
     s.cap_json(JSON_CAP);
     let key = s.remote_key().to_vec();
     let Some(Ctl::Hello(hello)) = link::recv_ctl(&mut s).await? else { bail!("{}: no connector hello", noise::fingerprint(&key)) };
-    let welcome = match judge(&hello) {
-        Ok(w) => w,
-        Err(r) => {
+    let welcome = match ctx.answer(&hello).await {
+        Some(Ok(w)) => w,
+        Some(Err(r)) => {
             ctx.refused(format!("refused {}: {}", noise::fingerprint(&key), r.detail));
             link::send_ctl(&mut s, &Ctl::Refuse(r)).await?;
             return Ok(None);
         }
+        // The barrier is closed with nothing to tell: as R1's connector with its daemon down.
+        None => bail!("{}: no welcome yet (the daemon doesn't answer, or the update is recovering)", noise::fingerprint(&key)),
     };
     // Revoked while it shook hands: told as any unknown controller is.
     let known = ctx.allowed.borrow().get(&key).cloned();
@@ -465,13 +471,6 @@ async fn admission<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(ctx: &Arc
         dat_remote::noise::Link::refuse(s.link_mut(), "unknown controller").await;
         bail!("unknown controller");
     };
-    // Closed until recovery resumed, and again while a draining attempt's drain is lost to a daemon restart.
-    if !*ctx.ready.borrow() || ctx.update.as_ref().is_some_and(|u| u.drain_lost()) {
-        let r = barrier(ctx)?;
-        ctx.refused(format!("refused {}: {}", noise::fingerprint(&key), r.detail));
-        link::send_ctl(&mut s, &Ctl::Refuse(r)).await?;
-        return Ok(None);
-    }
     // No daemon: close without a welcome, and the laptop retries (its daemon is restarting).
     let mut sock = UnixStream::connect(connector_socket_path(&ctx.root)).await.context("the daemon's connector.sock")?;
     let conn = ctx.register(&key, &sock)?;
@@ -874,7 +873,7 @@ const NO_CONNECTOR_SOCK: Duration = if cfg!(test) { Duration::from_secs(1) } els
 /// and frees the ports and sockets. Without an updater: R1's connector (`run` passes the real one).
 #[cfg(test)]
 pub async fn serve(root: &Path, listen: Listen, tuning: Tuning) -> Result<()> {
-    serve_with(root, listen, tuning, None, None).await
+    serve_with(root, listen, tuning, None, None, None).await
 }
 
 /// Runs `fut` while spawning every job the connection tasks hand in meanwhile and reaping the tasks that end (a main
@@ -987,13 +986,13 @@ async fn start_loops(ctx: &Arc<Ctx>, set: &mut tokio::task::JoinSet<()>, main: &
     Ok(())
 }
 
-/// `serve`, with the worker's updater (`None`: a checkout, and R1's tests), handing its `Ctx` to `ready` once the
-/// loops are up (tests reload controllers through it). Without an updater the loops start once the daemon answers.
+/// `serve`, with the worker's updater (`None`: a checkout, and R1's tests) and the hello's judge (`None`: R1's
+/// answer, R1's tests only), handing its `Ctx` to `ready` once the loops are up (tests reload controllers through it). Without an updater the loops start once the daemon answers.
 /// With one (decision 23): `resume_early` first, then the listeners and the relay loop behind the closed admission
 /// barrier, then the daemon wait; once the daemon answers, `resume` (retried every `poll`), then the barrier opens
 /// and the health-marker task starts.
 pub(crate) async fn serve_with(root: &Path, listen: Listen, tuning: Tuning, ready: Option<oneshot::Sender<Arc<Ctx>>>,
-                               update: Option<Arc<Updater>>) -> Result<()> {
+                               update: Option<Arc<Updater>>, judge: Option<Arc<Judge>>) -> Result<()> {
     let dir = files::dir(root);
     store::ensure_dir(&dir)?;
     let key = Keypair::load_or_create(&files::key_path(root))?;
@@ -1028,6 +1027,7 @@ pub(crate) async fn serve_with(root: &Path, listen: Listen, tuning: Tuning, read
         spawn,
         update: update.clone(),
         ready: watch::channel(update.is_none()).0,
+        judge,
     });
     let c = ctx.clone();
     // An unreadable file was logged, and admits nobody until it reads again.
@@ -1136,9 +1136,27 @@ fn bind_ctl(root: &Path) -> Result<(tokio::net::UnixListener, std::fs::File)> {
     Ok((l, lock))
 }
 
-/// `dat worker connector serve`.
+/// `dat worker connector serve`: always with a judge (R2d decision 13), with an updater on a layout install.
 pub async fn run(root: &Path) -> Result<()> {
-    serve_with(root, Listen::FromProfile, Tuning::default(), None, real_updater(root)).await
+    let update = real_updater(root);
+    let (r, up) = (root.to_path_buf(), update.clone());
+    let judge = tokio::task::spawn_blocking(move || real_judge(r, up)).await?;
+    serve_with(root, Listen::FromProfile, Tuning::default(), None, update, Some(Arc::new(judge))).await
+}
+
+/// The updater's judge, or a checkout's (no updater): its install, the process's layout (for `installing`) and the
+/// real docker.
+fn real_judge(root: PathBuf, update: Option<Arc<Updater>>) -> Judge {
+    use crate::update::{layout::{Install, Layout}, sys::RealDocker};
+    if let Some(up) = update {
+        return Judge::of(&up);
+    }
+    let layout = Layout::for_process().unwrap_or_else(|_| Layout { home: "/nonexistent/dat-worker".into() });
+    let install = match std::env::current_exe() {
+        Ok(exe) => Install::of_exe(&exe, &layout),
+        Err(_) => Install::Checkout { asset_root: "/nonexistent".into() },
+    };
+    Judge::new(root, install, layout, Arc::new(RealDocker { docker: "docker".into() }), None)
 }
 
 /// The updater of a layout install (this binary is `<home>/releases/<v>/…/dat`), over the real docker, systemd and
@@ -2193,8 +2211,15 @@ mod tests {
         ustate::write(&layout, &s).unwrap();
         let systemd = Arc::new(FakeSystemd::new(path.join("units")));
         let (fetch, key) = (Arc::new(FakeFetch::new()), TestKey::new());
-        let up = Arc::new(Updater {
-            root: path.clone(),
+        let up = updater(&path, &layout, &docker, &systemd, &fetch, &key, own);
+        UpFx { root: Some(root), path, layout, docker, systemd, fetch, key, up }
+    }
+
+    /// An updater running as release `own` over the fixture's fakes.
+    fn updater(path: &Path, layout: &Layout, docker: &Arc<FakeDocker>, systemd: &Arc<FakeSystemd>, fetch: &Arc<FakeFetch>, key: &TestKey,
+               own: &str) -> Arc<Updater> {
+        Arc::new(Updater {
+            root: path.to_path_buf(),
             layout: layout.clone(),
             install: Install::Layout { layout: layout.clone(), version: rel(own) },
             docker: docker.clone(),
@@ -2204,8 +2229,7 @@ mod tests {
             tuning: UpdateTuning::fast(),
             now: Arc::new(crate::db::now),
             running: Running::default(),
-        });
-        UpFx { root: Some(root), path, layout, docker, systemd, fetch, key, up }
+        })
     }
 
     /// An attempt from 0.1.0 to 0.2.0 by the owner, started now.
@@ -2215,6 +2239,21 @@ mod tests {
     }
 
     impl UpFx {
+        /// The release `own`'s updater, over the same fakes (the connector of another release).
+        fn updater_of(&self, own: &str) -> Arc<Updater> {
+            updater(&self.path, &self.layout, &self.docker, &self.systemd, &self.fetch, &self.key, own)
+        }
+
+        /// Release `r`'s side, as its asset root has it.
+        fn side(&self, r: &str) -> Side {
+            Side::of(&Install::Layout { layout: self.layout.clone(), version: rel(r) }, proto::VERSION)
+        }
+
+        /// The worker on 0.2.0 (current, live tags), 0.1.0 retained as previous.
+        fn on_020(&self) {
+            self.set(|s| (s.current, s.previous) = (Some("0.2.0".into()), Some("0.1.0".into())));
+        }
+
         fn state(&self) -> ustate::State {
             ustate::read(&self.layout).unwrap()
         }
@@ -2294,6 +2333,26 @@ mod tests {
             }
         }
         panic!("never admitted");
+    }
+
+    /// Once the barrier opens, the update to 0.2.0 refuses the laptop: its start while the drain is set, or (with
+    /// nothing running the attempt moves on to `applying`) its hello (R2d decision 3(1)).
+    async fn refused_for_the_update(fx: &UpFx, w: &PairedWorker, laptop: &Keypair, id: &str) {
+        for _ in 0..250 {
+            match w.open(laptop, &w.endpoints(true, false)).await {
+                Ok(o) => {
+                    let mut c = LineClient::hello(o, "x").await;
+                    return assert!(try_start(&mut c, id).await.contains("updating: 0.2.0"), "the re-sent drain refuses");
+                }
+                Err(e) if refusal(&e).is_some_and(|r| r.kind == "updating" && r.extra == json!({"to": "0.2.0"}).as_object().unwrap().clone())
+                    && fx.state().attempt.is_some_and(|a| a.step == Step::Applying) => return,
+                Err(e) if refusal(&e).is_some_and(|r| r.kind == "updating" && r.extra["to"] == "0.2.0") || no_welcome(&e) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(e) => panic!("{e:#}"),
+            }
+        }
+        panic!("never refused for the update");
     }
 
     /// A `start`'s status (an `updating:` refusal is `error: updating: …`).
@@ -2437,8 +2496,7 @@ mod tests {
             assert!(refusal(&e).is_some_and(|r| r.kind == "updating" && r.extra["to"] == "0.2.0"), "{e:#}");
         }
         lost.go.notify_one();
-        let mut c = open_when_ready(&w, &laptop).await;
-        assert!(try_start(&mut c, "s2").await.contains("updating: 0.2.0"), "the re-sent drain refuses");
+        refused_for_the_update(&fx, &w, &laptop, "s2").await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2494,7 +2552,7 @@ mod tests {
         let _d = fx.daemon("0.2.0").await;
         // The connector serves through the relay alone, which never answers.
         let (root, up) = (fx.path.clone(), fx.up.clone());
-        let connector = tokio::spawn(async move { serve_with(&root, Listen::Bound(vec![]), Tuning::default(), None, Some(up)).await });
+        let connector = tokio::spawn(async move { serve_with(&root, Listen::Bound(vec![]), Tuning::default(), None, Some(up), None).await });
         eventually(|| fx.layout.healthy(ID).exists()).await;
         assert!(!connector.is_finished(), "the connector serves on");
         connector.abort();
@@ -2572,7 +2630,7 @@ mod tests {
         w.admit(&laptop, "laptop").await;
         let e = w.open(&laptop, &w.endpoints(true, false)).await.err().expect("never welcomed");
         let r = refusal(&e).unwrap_or_else(|| panic!("{e:#}"));
-        assert_eq!((r.kind.as_str(), &r.extra["to"]), ("updating", &json!("0.2.0")));
+        assert_eq!((r.kind.as_str(), &r.extra["version"]), ("update_failed", &json!("0.2.0")));
         let e = ctl::request_update(w.root.path(), Some("0.2.0".into()), false, false, None).await.unwrap_err();
         assert!(format!("{e:#}").contains("needs a manual repair"), "connector-ctl.sock answers: {e:#}");
         assert_eq!(fx.layout.current(), Some(rel("0.2.0")));
@@ -2595,8 +2653,7 @@ mod tests {
             assert!(refusal(&e).is_some_and(|r| r.kind == "updating"), "{e:#}");
         }
         w.daemon.daemon.refuse_drains.store(0, Ordering::SeqCst);
-        let mut c = open_when_ready(&w, &laptop).await;
-        assert!(try_start(&mut c, "s1").await.contains("updating: 0.2.0"));
+        refused_for_the_update(&fx, &w, &laptop, "s1").await;
         eventually(|| fx.runs().len() == 1).await;
     }
 
@@ -2667,5 +2724,274 @@ mod tests {
         fx.systemd.active.lock().unwrap().remove(UPDATE_UNIT);
         eventually(|| fx.runs().len() == 1).await;
         assert_eq!(fx.state().attempt.unwrap().step, Step::Applying);
+    }
+
+    // R2d Task 3: the connector's hello answers with the decision (spec §4.2 step 4, §8, §9.4).
+
+    use crate::update::compat::Side;
+    use crate::update::judge::Judge;
+    use crate::worker::{WorkerRefused, WorkerUpdating};
+
+    const ARCH: &str = std::env::consts::ARCH;
+
+    /// A laptop on `release` whose setup images have `side`'s contexts.
+    fn laptop_hello(release: &str, side: &Side) -> Hello {
+        Hello { proto: side.proto, release: Some(release.into()), images: side.contexts.clone(), arch: Some(ARCH.into()) }
+    }
+
+    /// `side` with another dat/agent-base context.
+    fn other(side: &Side) -> Side {
+        let mut s = side.clone();
+        s.contexts.insert("dat/agent-base".into(), "another".into());
+        s
+    }
+
+    /// Opens with `hello` until the answer is more than a close without a welcome (the barrier while recovery runs).
+    async fn answer(w: &PairedWorker, laptop: &Keypair, hello: &Hello) -> Result<Opened, anyhow::Error> {
+        for _ in 0..250 {
+            match w.open_with(laptop, &w.endpoints(true, false), hello).await {
+                Err(e) if no_welcome(&e) => tokio::time::sleep(Duration::from_millis(20)).await,
+                other => return other,
+            }
+        }
+        panic!("never answered");
+    }
+
+    /// The laptop's error for the hello's refusal.
+    fn laptop_error(e: &anyhow::Error) -> anyhow::Error {
+        crate::worker::refusal("desk-pc", refusal(e).unwrap_or_else(|| panic!("not a refusal: {e:#}")))
+    }
+
+    fn refused_kind(e: &anyhow::Error) -> String {
+        let le = laptop_error(e);
+        le.downcast_ref::<WorkerRefused>().unwrap_or_else(|| panic!("not WorkerRefused: {le:#}")).kind.clone()
+    }
+
+    /// Edits 0.3.0's asset root: its dat/agent-base context differs from 0.2.0's.
+    fn edit_030(at: &Path) {
+        let f = at.join("images/agent-base/Dockerfile");
+        let mut text = std::fs::read_to_string(&f).unwrap();
+        text.push_str("\n# 0.3.0\n");
+        std::fs::write(f, text).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_newer_incompatible_laptop_waits_while_the_worker_updates_and_is_then_welcomed() {
+        use crate::update::apply::{apply, ApplyEnv, Applied};
+        use crate::update::sys::CONNECTOR_UNIT;
+        let mut fx = up_fx("0.2.0", "0.2.0");
+        fx.on_020();
+        fx.runs_stay_active();
+        let tgz = crate::update::testing::release_tarball_with("0.3.0", r#"{"min_updater": "0.1.0"}"#, edit_030);
+        crate::update::testing::publish(&fx.fetch, crate::update::fetch::DEFAULT_SOURCE, &fx.key, "0.3.0", &tgz);
+        // The laptop on 0.3.0 runs that release's images.
+        let laptop_tree = tempfile::tempdir().unwrap();
+        tree(laptop_tree.path());
+        edit_030(laptop_tree.path());
+        let side_030 = Side::of(&Install::Checkout { asset_root: laptop_tree.path().into() }, proto::VERSION);
+        assert_ne!(side_030.contexts["dat/agent-base"], fx.side("0.2.0").contexts["dat/agent-base"]);
+        let hello = laptop_hello("0.3.0", &side_030);
+
+        let d = fx.daemon("0.2.0").await;
+        let mut w = fx.worker(d).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        let e = answer(&w, &laptop, &hello).await.err().expect("the laptop waits");
+        let le = laptop_error(&e);
+        assert!(le.is::<WorkerUpdating>(), "{le:#}");
+        assert_eq!(le.to_string(), "desk-pc is updating dat to 0.3.0 (downloading)");
+        assert_eq!(fx.state().asked.as_deref(), Some("0.3.0"));
+
+        // Fetched, staged, drained, and the apply unit launched.
+        let a = fx.until("applying", |s| s.attempt.as_ref().is_some_and(|a| a.step == Step::Applying)).await.attempt.unwrap();
+        assert_eq!((a.to.as_str(), a.by, a.mode), ("0.3.0", By::Controller, Mode::Needed));
+        assert!(!a.staged.is_empty() && fx.layout.release(&rel("0.3.0")).join("release.json").is_file());
+        eventually(|| fx.runs().len() == 1).await;
+
+        // The apply unit's run: its restart of the connector unit is where the new connector writes the marker.
+        let (l, id) = (fx.layout.clone(), a.id.clone());
+        *fx.systemd.on_restart.lock().unwrap() = Some(Box::new(move |unit: &str| {
+            if unit == CONNECTOR_UNIT {
+                std::fs::write(l.healthy(&id), b"").unwrap();
+            }
+        }));
+        let at = fx.layout.clone();
+        let running = || -> crate::executor::BoxFut<'static, Option<u64>> { Box::pin(async { Ok(Some(0)) }) };
+        let daemon_release = move || -> crate::executor::BoxFut<'static, Option<String>> {
+            let at = at.current().map(|r| r.to_string());
+            Box::pin(async move { Ok(at) })
+        };
+        let env = ApplyEnv { root: &fx.path, layout: &fx.layout, docker: &*fx.docker, systemd: &*fx.systemd, tuning: UpdateTuning::fast(),
+            running: &running, daemon_release: &daemon_release, log: &|_: &str| {} };
+        assert_eq!(apply(&env, &a.id).await.unwrap(), Applied::Committed);
+        assert_eq!(fx.state().current.as_deref(), Some("0.3.0"));
+
+        // The connector of 0.3.0 welcomes the laptop.
+        w.restart_updating(fx.updater_of("0.3.0")).await;
+        let o = answer(&w, &laptop, &hello).await.unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(o.welcome.release.as_deref(), Some("0.3.0"));
+        assert_eq!(o.welcome.update, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_compatible_laptop_runs_a_job_while_an_optional_update_waits_for_idle() {
+        let mut fx = up_fx("0.2.0", "0.2.0");
+        fx.on_020();
+        fx.runs_stay_active();
+        publish_release(&fx.fetch, crate::update::fetch::DEFAULT_SOURCE, &fx.key, "0.3.0", r#"{"min_updater": "0.1.0"}"#);
+        let d = fx.daemon("0.2.0").await;
+        let _ssh = fx.start_held("run1").await;
+        let w = fx.worker(d).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        // 0.3.0's images are 0.2.0's: the laptop fits.
+        let hello = laptop_hello("0.3.0", &fx.side("0.2.0"));
+        let o = answer(&w, &laptop, &hello).await.unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(o.welcome.release.as_deref(), Some("0.2.0"));
+        let a = fx.until("draining", |s| s.attempt.as_ref().is_some_and(|a| a.step == Step::Draining)).await.attempt.unwrap();
+        assert_eq!((a.to.as_str(), a.mode, a.by), ("0.3.0", Mode::Optional, By::Controller));
+        let mut c = LineClient::hello(o, "x").await;
+        assert!(!try_start(&mut c, "s1").await.contains("updating"), "an optional drain refuses no start");
+        let mut update = Value::Null;
+        for _ in 0..250 {
+            let o = answer(&w, &laptop, &hello).await.unwrap_or_else(|e| panic!("{e:#}"));
+            update = o.welcome.update.clone().unwrap_or_default();
+            if update["waiting_for"].as_u64().is_some_and(|n| n > 0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!((update["state"].as_str(), update["to"].as_str(), update["mode"].as_str()), (Some("draining"), Some("0.3.0"), Some("optional")), "{update}");
+        assert!(update["waiting_for"].as_u64().is_some_and(|n| n > 0), "{update}");
+        assert!(fx.runs().is_empty(), "the update waits for idle");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_welcome_carries_release_and_update() {
+        let mut fx = up_fx("0.1.0", "0.1.0");
+        fx.set(|s| s.attempt = Some(open_attempt(Step::Building, Mode::Needed)));
+        // The build keeps meeting a network outage: the attempt stays in `building`.
+        fx.docker.fail_next("dat/egress", &[NET; 5000]);
+        let d = fx.daemon("0.1.0").await;
+        let w = fx.worker(d).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        let o = answer(&w, &laptop, &laptop_hello("0.1.0", &fx.side("0.1.0"))).await.unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(o.welcome.release.as_deref(), Some("0.1.0"));
+        let update = o.welcome.update.clone().expect("an attempt is open");
+        assert_eq!((update["state"].as_str(), update["to"].as_str(), update["mode"].as_str()), (Some("building"), Some("0.2.0"), Some("needed")), "{update}");
+        fx.docker.fail_build.lock().unwrap().clear();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pruned_images_are_images_missing() {
+        let mut fx = up_fx("0.1.0", "0.1.0");
+        // Pruned and rebuilt by hand: the live dat/box lost 0.1.0's label.
+        fx.docker.put("dat/box", "relabelled");
+        let d = fx.daemon("0.1.0").await;
+        let w = fx.worker(d).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        let e = answer(&w, &laptop, &laptop_hello("0.1.0", &fx.side("0.1.0"))).await.err().expect("refused");
+        assert_eq!(refused_kind(&e), "images_missing");
+        assert_eq!(w.daemon.daemon.sessions_opened(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_r1_laptop_hello_still_works() {
+        let mut fx = up_fx("0.1.0", "0.1.0");
+        let d = fx.daemon("0.1.0").await;
+        let w = fx.worker(d).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        // No arch, no images, no release: R1's hello.
+        let o = answer(&w, &laptop, &Hello { proto: proto::VERSION, ..Default::default() }).await.unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(o.welcome.proto, proto::VERSION);
+        LineClient::hello(o, "x").await;
+    }
+
+    #[tokio::test]
+    async fn without_a_judge_the_r1_answer_stays() {
+        let w = PairedWorker::start(false).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        let e = w.open_with(&laptop, &w.endpoints(true, false), &Hello { proto: 4, ..Default::default() }).await.err().unwrap();
+        assert_eq!(refused_kind(&e), "no_updater");
+        assert_eq!(w.daemon.daemon.sessions_opened(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_checkout_connector_judges_images_and_answers_no_updater() {
+        let root = tempfile::tempdir().unwrap();
+        let checkout = root.path().join("checkout");
+        tree(&checkout);
+        let install = Install::Checkout { asset_root: checkout };
+        let side = Side::of(&install, proto::VERSION);
+        let docker = Arc::new(FakeDocker::new());
+        for (image, digest) in &side.contexts {
+            docker.put(image, digest);
+        }
+        let judge = Judge::new(root.path().into(), install, Layout { home: root.path().join("home") }, docker, None);
+        let d = crate::worker::daemon::spawn(root.path(), "w", Arc::new(crate::worker::testing::FakeExecutor), "/nonexistent/dat".into()).await.unwrap();
+        let w = PairedWorker::start_judged(root, d, Arc::new(judge)).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        let e = answer(&w, &laptop, &laptop_hello("0.3.0", &other(&side))).await.err().expect("refused");
+        assert_eq!(refused_kind(&e), "no_updater");
+        let o = answer(&w, &laptop, &laptop_hello("0.3.0", &side)).await.unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!((o.welcome.release, o.welcome.update), (None, None));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hello_during_a_long_setup_local_is_answered_in_time() {
+        let mut fx = up_fx("0.2.0", "0.2.0");
+        fx.on_020();
+        let d = fx.daemon("0.2.0").await;
+        let w = fx.worker(d).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        open_when_ready(&w, &laptop).await;
+        // `setup --local` holds both locks for minutes.
+        let (layout, (tx, rx), (done_tx, done_rx)) = (fx.layout.clone(), std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        let holder = std::thread::spawn(move || {
+            let _state = ustate::lock(&layout, Duration::from_secs(1)).unwrap();
+            let _install = ustate::try_install_lock(&layout).unwrap().expect("install.lock is free");
+            tx.send(()).unwrap();
+            let _ = done_rx.recv();
+        });
+        rx.recv().unwrap();
+        let before = fx.state();
+        let t = std::time::Instant::now();
+        let o = answer(&w, &laptop, &laptop_hello("0.3.0", &fx.side("0.2.0"))).await.unwrap_or_else(|e| panic!("{e:#}"));
+        assert!(t.elapsed() < Duration::from_secs(1), "answered in {:?}", t.elapsed());
+        assert_eq!(o.welcome.update, None);
+        let e = answer(&w, &laptop, &laptop_hello("0.3.0", &other(&fx.side("0.2.0")))).await.err().expect("refused");
+        let r = refusal(&e).unwrap();
+        assert_eq!((r.kind.as_str(), &r.extra), ("updating", &serde_json::Map::new()));
+        assert_eq!(laptop_error(&e).to_string(), "desk-pc is being updated by its owner (installing dat there)");
+        assert_eq!(fx.state(), before, "no attempt, `asked` unchanged");
+        done_tx.send(()).unwrap();
+        holder.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repair_is_answered_without_a_daemon() {
+        let mut fx = up_fx("0.2.0", "0.2.0");
+        fx.set(|s| {
+            (s.current, s.previous) = (Some("0.2.0".into()), Some("0.1.0".into()));
+            s.repair = Some(Repair { version: "0.2.0".into(), why: "no health marker within 120 s".into() });
+        });
+        let d = fx.daemon("0.2.0").await;
+        d.halt();
+        let w = fx.worker(d).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        for h in [laptop_hello("0.2.0", &fx.side("0.2.0")), laptop_hello("0.3.0", &other(&fx.side("0.2.0")))] {
+            let e = w.open_with(&laptop, &w.endpoints(true, false), &h).await.err().expect("never welcomed");
+            let r = refusal(&e).unwrap_or_else(|| panic!("{e:#}"));
+            assert_eq!(r.extra["why"], "manual repair");
+            assert_eq!(refused_kind(&e), "update_failed");
+            assert!(laptop_error(&e).to_string().starts_with("desk-pc needs a manual repair after updating to 0.2.0"), "{:#}", laptop_error(&e));
+        }
     }
 }

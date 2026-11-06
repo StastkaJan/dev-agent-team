@@ -513,6 +513,8 @@ pub(crate) struct PairedWorker {
     ctx: Option<std::sync::Arc<crate::worker::connector::Ctx>>,
     /// The connector's updater (`None`: R1's connector, as a checkout's).
     update: Option<std::sync::Arc<crate::update::engine::Updater>>,
+    /// The connector's hello judge (`None`: R1's answer).
+    judge: Option<std::sync::Arc<crate::update::judge::Judge>>,
 }
 
 impl PairedWorker {
@@ -526,19 +528,36 @@ impl PairedWorker {
     pub async fn start_with(relay: bool, exec: impl FnOnce(&Path) -> std::sync::Arc<dyn crate::executor::Executor>, dat: PathBuf) -> PairedWorker {
         let root = tempfile::tempdir().unwrap();
         let daemon = crate::worker::daemon::spawn(root.path(), "w", exec(root.path()), dat).await.unwrap();
-        PairedWorker::assemble(root, daemon, relay, None).await
+        PairedWorker::assemble(root, daemon, relay, None, None).await
     }
 
-    /// A connector on 127.0.0.1:0 with `update`, in `root` beside `daemon` (a test's gated daemon, up or halted),
-    /// without a relay: the test set up `root`'s asset home and state.json first. Returns once the connector's
-    /// loops are up, which with an updater is before the daemon answers.
+    /// A connector on 127.0.0.1:0 with `update` and its hello judge, in `root` beside `daemon` (a test's gated
+    /// daemon, up or halted), without a relay: the test set up `root`'s asset home and state.json first. Returns once
+    /// the connector's loops are up, which with an updater is before the daemon answers.
     pub async fn start_updating(root: tempfile::TempDir, daemon: crate::worker::daemon::Handle,
                                 update: std::sync::Arc<crate::update::engine::Updater>) -> PairedWorker {
-        PairedWorker::assemble(root, daemon, false, Some(update)).await
+        let judge = std::sync::Arc::new(crate::update::judge::Judge::of(&update));
+        PairedWorker::assemble(root, daemon, false, Some(update), Some(judge)).await
+    }
+
+    /// A connector with `judge` and no updater (a checkout's), in `root` beside `daemon`, without a relay.
+    pub async fn start_judged(root: tempfile::TempDir, daemon: crate::worker::daemon::Handle,
+                              judge: std::sync::Arc<crate::update::judge::Judge>) -> PairedWorker {
+        PairedWorker::assemble(root, daemon, false, None, Some(judge)).await
+    }
+
+    /// The connector stopped and started again on the same address with `update` (a new release's updater) and a
+    /// judge of it, as the apply unit's restart of the connector unit does.
+    pub async fn restart_updating(&mut self, update: std::sync::Arc<crate::update::engine::Updater>) {
+        self.stop_connector().await;
+        self.judge = Some(std::sync::Arc::new(crate::update::judge::Judge::of(&update)));
+        self.update = Some(update);
+        self.start_connector().await;
     }
 
     async fn assemble(root: tempfile::TempDir, daemon: crate::worker::daemon::Handle, relay: bool,
-                      update: Option<std::sync::Arc<crate::update::engine::Updater>>) -> PairedWorker {
+                      update: Option<std::sync::Arc<crate::update::engine::Updater>>,
+                      judge: Option<std::sync::Arc<crate::update::judge::Judge>>) -> PairedWorker {
         use crate::worker::connector::{cli, files};
         let relay_task = if relay {
             let (addr, h) = run_relay(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
@@ -554,7 +573,7 @@ impl PairedWorker {
         std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
         std::fs::write(&profile, format!("connector:\n  listen: [\"{direct}\"]\n")).unwrap();
         let key = dat_remote::noise::Keypair::load_or_create(&files::key_path(root.path())).unwrap();
-        let mut w = PairedWorker { root, daemon, key, direct, relay, relay_task, connector: None, ctx: None, update };
+        let mut w = PairedWorker { root, daemon, key, direct, relay, relay_task, connector: None, ctx: None, update, judge };
         w.spawn_connector(l).await;
         w
     }
@@ -577,9 +596,14 @@ impl PairedWorker {
 
     /// `link::open_client` as `laptop`, pinning this worker's key, within 30 s.
     pub async fn open(&self, laptop: &dat_remote::noise::Keypair, eps: &dat_remote::endpoint::Endpoints) -> anyhow::Result<crate::worker::link::Opened> {
+        self.open_with(laptop, eps, &crate::worker::link::Hello { proto: proto::VERSION, ..Default::default() }).await
+    }
+
+    /// `open` with this connector hello.
+    pub async fn open_with(&self, laptop: &dat_remote::noise::Keypair, eps: &dat_remote::endpoint::Endpoints,
+                           hello: &crate::worker::link::Hello) -> anyhow::Result<crate::worker::link::Opened> {
         let key: [u8; 32] = self.key.public.clone().try_into().unwrap();
-        let hello = crate::worker::link::Hello { proto: proto::VERSION, ..Default::default() };
-        tokio::time::timeout(Duration::from_secs(30), crate::worker::link::open_client(eps, &key, laptop, &hello))
+        tokio::time::timeout(Duration::from_secs(30), crate::worker::link::open_client(eps, &key, laptop, hello))
             .await
             .map_err(|_| anyhow::anyhow!("open: no connection within 30 s"))?
     }
@@ -650,8 +674,8 @@ impl PairedWorker {
         use crate::worker::connector::{serve_with, Listen};
         let _ = std::fs::remove_file(self.state_file());
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let (root, update) = (self.root.path().to_path_buf(), self.update.clone());
-        self.connector = Some(tokio::spawn(async move { serve_with(&root, Listen::Bound(vec![l]), FAST, Some(tx), update).await }));
+        let (root, update, judge) = (self.root.path().to_path_buf(), self.update.clone(), self.judge.clone());
+        self.connector = Some(tokio::spawn(async move { serve_with(&root, Listen::Bound(vec![l]), FAST, Some(tx), update, judge).await }));
         let ctx = tokio::time::timeout(Duration::from_secs(5), rx).await.expect("the connector starts within 5 s");
         self.ctx = Some(ctx.expect("the connector started"));
         if self.relay.is_some() {

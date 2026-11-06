@@ -260,7 +260,6 @@ pub(crate) fn claim_apply(l: &Layout, id: &str, wait: Duration) -> anyhow::Resul
 }
 
 /// True while some process holds install.lock (R2d's hello). Creates nothing: no file means no holder.
-#[allow(dead_code)] // used by R2c
 pub fn installing(l: &Layout) -> bool {
     let Ok(f) = File::open(l.install_lock()) else { return false };
     matches!(f.try_lock(), Err(TryLockError::WouldBlock))
