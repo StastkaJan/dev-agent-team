@@ -624,7 +624,7 @@ impl Updater {
     /// daemon restart lost the drain between "done" and that write (D23). No daemon, or no answer, is asked again.
     /// `false`: the attempt isn't applying any more.
     async fn wait_idle(self: &Arc<Self>, id: &str) -> bool {
-        let mut delay = self.tuning.retry_first;
+        let (mut delay, mut said) = (self.tuning.retry_first, String::new());
         loop {
             match state::read(&self.layout) {
                 Ok(s) if !s.attempt.as_ref().is_some_and(|a| a.id == id && a.step == Step::Applying) => return false,
@@ -635,11 +635,21 @@ impl Updater {
                     continue;
                 }
             }
-            match super::drain::running(&self.root).await {
+            let now = match super::drain::running(&self.root).await {
                 Ok(Some(0)) => return true,
-                Ok(Some(n)) => eprintln!("update: attempt {id}: waiting for {n} running job(s) before the apply"),
-                Ok(None) => {}
-                Err(e) => eprintln!("update: attempt {id}: asking the daemon for its running count: {e:#}"),
+                Ok(Some(n)) => format!("waiting for {n} running job(s) before the apply"),
+                // No admin socket and daemon.lock free: no daemon runs, so nothing runs (decision 20, as the apply's
+                // own wait). The apply then waits again.
+                Ok(None) => match crate::worker::daemon::lock_root(&self.root) {
+                    Ok(Some(_free)) => return true,
+                    Ok(None) => "the daemon holds daemon.lock but doesn't answer on connector.sock yet".into(),
+                    Err(e) => format!("{e:#}"),
+                },
+                Err(e) => format!("asking the daemon for its running count: {e:#}"),
+            };
+            if now != said {
+                eprintln!("update: attempt {id}: {now}");
+                said = now;
             }
             tokio::time::sleep(self.tuning.poll).await;
         }
@@ -2494,6 +2504,21 @@ mod tests {
         fx.until_runs(1).await;
         assert_eq!(drains.load(Ordering::SeqCst), 1);
         assert_eq!(fx.state().attempt.unwrap().step, Step::Applying);
+    }
+
+    /// Decision 20, as the apply's own wait: no admin socket and daemon.lock free means no daemon, so nothing runs;
+    /// daemon.lock held without an answer is waited for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_launch_waits_for_a_daemon_that_holds_its_lock_but_not_for_none() {
+        let fx = fixture();
+        let mut s = fx.state();
+        s.attempt = Some(open("999-00000013", Step::Applying, T0));
+        state::write(&fx.layout, &s).unwrap();
+        let held = crate::worker::daemon::lock_root(&fx.root).unwrap().unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(300), fx.up.wait_idle("999-00000013")).await.is_err(), "daemon.lock is held");
+        drop(held);
+        let idle = tokio::time::timeout(Duration::from_secs(5), fx.up.wait_idle("999-00000013")).await;
+        assert_eq!(idle.ok(), Some(true), "no daemon runs");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
