@@ -164,9 +164,13 @@ fn attempt_line(a: &state::Attempt) -> String {
     let doing = match a.step {
         Step::Fetching => "downloading".to_string(),
         Step::Building => "building its images (jobs keep running)".to_string(),
-        Step::Draining => match a.waiting_for {
-            Some(n) => format!("waiting for {n} running job(s) to end"),
-            None => "waiting for an idle moment".to_string(),
+        // Spec §9.4 "Drain modes": an optional drain waits for an idle moment while compatible jobs keep starting; a
+        // needed one refuses new starts and waits for the running ones.
+        Step::Draining => match (a.mode, a.waiting_for) {
+            (state::Mode::Optional, Some(n)) if n > 0 => format!("waiting for an idle moment ({n} job(s) running)"),
+            (state::Mode::Optional, _) => "waiting for an idle moment".to_string(),
+            (state::Mode::Needed, Some(n)) if n > 0 => format!("waiting for {n} running job(s) to end"),
+            (state::Mode::Needed, _) => "waiting for the running jobs to end".to_string(),
         },
         Step::Applying => "applying (`journalctl --user -u dat-worker-update`)".to_string(),
         Step::RollingBack => "rolling back (`journalctl --user -u dat-worker-update`)".to_string(),
@@ -587,6 +591,11 @@ mod tests {
         let text = status_text(&root, &l, &sys, false).unwrap();
         assert!(text.contains("current 0.1.0"), "{text}");
         assert!(text.contains("updating to 0.2.0: waiting for an idle moment"), "{text}");
+        // The engine records the running count in both modes; the text says what each waits for.
+        let busy = |mode| Attempt { id: "1-0a0b0c0d".into(), to: "0.2.0".into(), from: "0.1.0".into(), step: Step::Draining, mode, by: By::Owner,
+            started_at: 5, staged: vec![], back: false, waiting_for: Some(1), last_error: None };
+        assert!(attempt_line(&busy(Mode::Optional)).starts_with("updating to 0.2.0: waiting for an idle moment (1 job(s) running)"));
+        assert!(attempt_line(&busy(Mode::Needed)).starts_with("updating to 0.2.0: waiting for 1 running job(s) to end"));
         assert!(text.contains("dat-worker-update is active"), "{text}");
         assert!(text.contains(crate::worker::connector::cli::linger_line(Some(false))), "{text}");
         assert!(!text.contains("automatic updates are off"), "{text}");
