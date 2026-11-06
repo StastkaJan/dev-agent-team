@@ -1792,6 +1792,28 @@ mod tests {
         assert_eq!(fx.releases(), ["0.1.0"]);
     }
 
+    /// A retained `previous` newer than `current` (after an owner's downgrade) is no return: its policy applies.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_newer_retained_previous_goes_through_its_policy() {
+        let fx = fixture_with(Some("0.2.0"));
+        let mut info = ReleaseInfo { version: "0.2.0".into(), proto: crate::worker::proto::VERSION, min_updater: "0.1.0".into(), auto: false,
+            rollback_to_previous: true };
+        std::fs::write(fx.layout.release(&v("0.2.0")).join("release.json"), serde_json::to_vec(&info).unwrap()).unwrap();
+        let a = fx.start(req("0.2.0", By::Controller)).await;
+        assert!(!a.back && a.step == Step::Fetching, "{a:?}");
+        let s = fx.until_ended().await;
+        assert_eq!(s.manual["0.2.0"], "0.2.0 must be installed by its owner (auto: false)");
+        assert!(fx.builds().is_empty() && fx.fetch.asked.lock().unwrap().is_empty());
+
+        let fx = fixture_with(Some("0.2.0"));
+        (info.auto, info.min_updater) = (true, "0.1.5".into());
+        std::fs::write(fx.layout.release(&v("0.2.0")).join("release.json"), serde_json::to_vec(&info).unwrap()).unwrap();
+        fx.start(req("0.2.0", By::Owner)).await;
+        let s = fx.until_ended().await;
+        assert!(s.manual["0.2.0"].starts_with("install 0.2.0 by hand"), "{:?}", s.manual);
+        assert!(fx.builds().is_empty());
+    }
+
     /// Decision 22: an attempt at a step this build doesn't know is a later release's; no request changes it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn no_request_changes_an_attempt_at_a_later_releases_step() {

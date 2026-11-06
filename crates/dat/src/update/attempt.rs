@@ -113,7 +113,10 @@ pub fn begin(s: &mut State, l: &Layout, settings: &UpdateSettings, req: &Request
             s.manual.remove(&to);
         }
     }
-    let back = previous.as_ref() == Some(&req.to) && l.release(&req.to).join("release.json").is_file();
+    // A return to an older `previous` skips the download; a `previous` newer than `current` (left by an owner's
+    // downgrade) is an upgrade, which goes through the download step's reuse and its policy checks (decision 25).
+    let back = previous.as_ref() == Some(&req.to) && current.as_ref().is_some_and(|c| req.to < *c)
+        && l.release(&req.to).join("release.json").is_file();
     let attempt = Attempt {
         id: id(),
         to,
