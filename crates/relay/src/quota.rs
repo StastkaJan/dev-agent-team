@@ -236,8 +236,44 @@ impl Bucket {
     }
 }
 
-/// A self-hosted relay's bytes per room for the current UTC day: room → (day, bytes).
-pub(crate) type DayBytes = Arc<Mutex<HashMap<String, (String, u64)>>>;
+/// Rooms a day's byte records hold at most.
+const MAX_DAY_ROOMS: usize = 100_000;
+
+/// A self-hosted relay's bytes per room for one UTC day. Only that day's rooms are held: the
+/// first charge of a new day drops them all (decision 19), whichever room it is for.
+pub(crate) struct DayMap {
+    day: String,
+    rooms: HashMap<String, u64>,
+    /// At most this many rooms: a new one past it evicts the room with the fewest bytes (its
+    /// cap is then counted from 0; reaching this takes that many rooms carrying bytes today).
+    max: usize,
+}
+
+impl Default for DayMap {
+    fn default() -> Self {
+        DayMap::with_max(MAX_DAY_ROOMS)
+    }
+}
+
+impl DayMap {
+    pub(crate) fn with_max(max: usize) -> DayMap {
+        DayMap {
+            day: String::new(),
+            rooms: HashMap::new(),
+            max: max.max(1),
+        }
+    }
+
+    /// Makes `today` the map's day: an older day's records go.
+    fn roll(&mut self, today: &str) {
+        if self.day != today {
+            self.rooms.clear();
+            self.day = today.to_string();
+        }
+    }
+}
+
+pub(crate) type DayBytes = Arc<Mutex<DayMap>>;
 
 /// One room's daily byte cap (decision 10).
 pub(crate) struct Daily {
@@ -265,21 +301,27 @@ impl Daily {
     pub(crate) fn add(&self, n: u64) -> bool {
         let today = self.today();
         let mut days = locked(&self.days);
-        if days.get(&self.room).is_some_and(|(day, _)| *day != today) {
-            // A rollover drops every entry of an older day (decision 19).
-            days.retain(|_, (day, _)| *day == today);
+        days.roll(&today);
+        if days.rooms.len() >= days.max && !days.rooms.contains_key(&self.room) {
+            let fewest = days
+                .rooms
+                .iter()
+                .min_by_key(|(_, b)| **b)
+                .map(|(r, _)| r.clone());
+            if let Some(r) = fewest {
+                days.rooms.remove(&r);
+            }
         }
-        let e = days.entry(self.room.clone()).or_insert_with(|| (today, 0));
-        e.1 = e.1.saturating_add(n);
-        e.1 <= self.cap
+        let e = days.rooms.entry(self.room.clone()).or_insert(0);
+        *e = e.saturating_add(n);
+        *e <= self.cap
     }
 
     /// Whether today's bytes reached the cap: new dialers wait for UTC midnight.
     pub(crate) fn at_cap(&self) -> bool {
         let today = self.today();
-        locked(&self.days)
-            .get(&self.room)
-            .is_some_and(|(day, b)| *day == today && *b >= self.cap)
+        let days = locked(&self.days);
+        days.day == today && days.rooms.get(&self.room).is_some_and(|b| *b >= self.cap)
     }
 }
 
@@ -589,6 +631,39 @@ mod tests {
         assert!(!a.at_cap(), "a new UTC day");
         assert!(a.add(100));
         // The other room's older day went with the rollover (decision 19).
-        assert_eq!(locked(&days).len(), 1);
+        assert_eq!(locked(&days).rooms.len(), 1);
+    }
+
+    #[test]
+    fn a_new_day_drops_every_older_record_whichever_room_is_charged() {
+        use dat_org::clock::TestClock;
+        let clock = TestClock::new(1_900_108_800 - 60);
+        let days = DayBytes::default();
+        for r in ["a", "b", "c"] {
+            assert!(Daily::new(days.clone(), r, 100, clock.clock()).add(10));
+        }
+        clock.advance(60);
+        // A room never seen before is the first charged on the new day.
+        assert!(Daily::new(days.clone(), "new", 100, clock.clock()).add(1));
+        assert_eq!(
+            locked(&days).rooms.keys().cloned().collect::<Vec<_>>(),
+            vec!["new".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_day_holds_at_most_max_rooms_the_fewest_bytes_go() {
+        use dat_org::clock::TestClock;
+        let clock = TestClock::new(1_900_108_800 - 3600);
+        let days: DayBytes = Arc::new(Mutex::new(DayMap::with_max(3)));
+        let room = |r: &str| Daily::new(days.clone(), r, 100, clock.clock());
+        assert!(room("a").add(5) && room("b").add(1) && room("c").add(9));
+        assert!(room("d").add(2));
+        let mut held: Vec<_> = locked(&days).rooms.keys().cloned().collect();
+        held.sort();
+        assert_eq!(held, vec!["a", "c", "d"]);
+        // A known room is never evicted for itself.
+        assert!(room("c").add(1));
+        assert_eq!(locked(&days).rooms.len(), 3);
     }
 }
