@@ -128,7 +128,9 @@ and end with `/v1/relay/admission`. The relay never follows a redirect with the 
 - **Snapshot.** Every 60 s the relay fetches the live `relay` tokens from the org service and
   compares tokens by SHA-256; it never stores one. Each good snapshot is written to
   `<state-dir>/admission.json` (0600, hashes only, with its fetch time), so a restart during a
-  short outage still admits.
+  short outage still admits. A file that doesn't parse is moved aside to
+  `admission.json.broken-<unix time>` and the relay starts without a snapshot. Entries with a
+  malformed token id or org, or with a zero quota, are dropped, each logged once.
 - **Outage.** The relay keeps admitting from the last good snapshot for 10 minutes after its
   fetch time. After that a new room registration gets 4412 `admission unavailable`; rooms
   already open stay open and keep taking new pairs. A token past its expiry is refused, and its
@@ -139,34 +141,47 @@ and end with `/v1/relay/admission`. The relay never follows a redirect with the 
   snapshot, and a room it already holds stays open until the relay fetches a snapshot again.
   Relay admission is availability only: the worst case is relay bytes, never authority on a
   worker.
+- **Takeover.** A newer control socket for a room replaces the older (4409 `replaced`) only
+  when its token belongs to the same org, as in a token rotation; a token of another org gets
+  4409 `room held by another org` and the current owner keeps the room. A pair belongs to the
+  token its owner data socket presented: revoking the old token after a rotation leaves pairs
+  answered with the new token open.
 - **Quotas** (set per org in the org service; defaults):
 
   | Limit | Default | Over it |
   |---|---|---|
-  | Rooms per token | 2 | new control socket closed 4402 |
-  | Rooms per org | 20 | 4402 |
+  | Rooms per token | 2 | new control socket closed 4402 `quota: rooms per token` |
+  | Rooms per org | 20 | 4402 `quota: rooms per org` |
   | Spliced pairs per room | 16 (pending stays 8) | dialer closed 4429 `busy` |
   | Rate per room | 8 MiB/s sustained, 64 MiB burst | no refusal: the relay reads the faster leg more slowly |
   | Dials per room per source IP | 30 a minute, at most 4 pending | dialer closed 4429 `busy` |
 
-  Byte volume is recorded, not capped. An admitted owner's sockets count against its token, not
+  A room counts against both room quotas while it is registered or any of its pairs is still
+  open, so closing a control socket doesn't free its room while the pairs go on. Byte volume
+  is recorded, not capped. An admitted owner's sockets count against its token, not
   its IP, so several workers behind one NAT don't exhaust the per-IP cap; unauthenticated
   sockets keep the per-IP cap.
 - **Usage.** Every 60 s the relay posts cumulative counters per token, 6-character room prefix
   and UTC day (bytes in, bytes out, splices) to `POST <org>/v1/relay/usage`; the service keeps
   the maximum per relay, so a retry never double counts. Counters are saved with the snapshot
-  and survive a restart. Only the room prefix leaves the relay.
+  and survive a restart. Only the room prefix leaves the relay. Today is posted first, and only
+  when it changed; a day whose post fails waits 1, 2, 4 ... rounds (at most 16) without holding
+  back the others; a 413 halves the batch; a 400 drops that batch. A day holds at most 10 000
+  counters (past that, a token's other rooms count under the prefix `------`), and at most 32
+  unsent days are kept, the oldest dropped with a log line.
 
-Close codes the relay sends in this mode: 4402 `quota exceeded`, 4411 `token invalid, expired
-or revoked`, 4412 `admission unavailable` (not the owner's fault; the connector retries every
-60 s). 4401 is the end-to-end code for an unknown device and is never the relay's.
+Close codes the relay sends in this mode: 4402 `quota: rooms per token` or `quota: rooms per
+org`, 4409 `room held by another org` (or `replaced`), 4411 `token invalid, expired or
+revoked`, 4412 `admission unavailable` (not the owner's fault; the connector retries every
+60 s), and 4429 `busy` (a token's sockets at their cap; dialers over a quota). 4401 is the
+end-to-end code for an unknown device and is never the relay's.
 
 ### Self-hosted limits
 
 `--room-rate` sets a per-room token bucket (sustained bytes/s, burst 8x) shared by every pair
 of the room: the relay reads the faster leg more slowly. `--room-bytes-per-day` caps a room's
 forwarded bytes per UTC day: over it the room's pairs close (4429 `busy` to the dialer, 4402
-quota to the owner) and no dialer is taken (4429) until UTC midnight. Both are off by default
+`quota: room bytes per day` to the owner) and no dialer is taken (4429) until UTC midnight. Both are off by default
 and refused together with `--admission-url`. Sizes are plain bytes or a number with an
 uppercase `K`, `M` or `G` suffix (binary: `8M` is 8388608); lowercase suffixes are refused.
 
