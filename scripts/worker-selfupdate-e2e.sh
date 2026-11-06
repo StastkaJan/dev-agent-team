@@ -468,8 +468,12 @@ tag_events_since() { # <unix time> <grep pattern>: image tag events since then n
     | grep -E -- "$2" || true
 }
 now_c() { ce date +%s; }
-journal() { # <user unit> <since unix time>
-  ce journalctl -o cat --no-pager --user-unit "$1" --since "@$2" 2>/dev/null || true
+# The owner's user journal, read as the owner (as the product does): root's `journalctl --user-unit`
+# matches _UID=0 and so never shows a user unit of owner's.
+journal() { # <user unit> [<user unit>…] <since unix time>: their lines, interleaved by time
+  local a=() since=${*: -1} u
+  for u in "${@:1:$#-1}"; do a+=(-u "$(q "$u")"); done
+  ow "journalctl --user -o cat --no-pager ${a[*]} --since @$since 2>/dev/null || true"
 }
 kill_apply_after() { # <marker> <since>: SIGKILL the apply unit once its log shows the marker
   local end=$((SECONDS + BUILD_WAIT))
@@ -502,7 +506,7 @@ dump_logs() {
   local u
   for u in dat-worker-update dat-worker-connector dat-worker; do
     echo "  --- $u"
-    ce journalctl -o cat --no-pager --user-unit "$u" -n 25 2>&1 | sed 's/^/  /'
+    ow "journalctl --user -o cat --no-pager -u $u -n 25" 2>&1 | sed 's/^/  /'
   done
 }
 
@@ -829,7 +833,7 @@ case_relay_down() {
   t0=$(now_c)
   wait_probe "$V2" "updating dat to $V2" 60 >/dev/null
   wait_commit "$V2"
-  ce bash -c "journalctl -o cat --no-pager --user-unit dat-worker-update --user-unit dat-worker-connector --since @$t0" | ce_in python3 -I -c '
+  journal dat-worker-update dat-worker-connector "$t0" | ce_in python3 -I -c '
 import sys
 lines = sys.stdin.read().splitlines()
 restart = next((i for i, l in enumerate(lines) if "restart dat-worker-connector.service" in l), None)
