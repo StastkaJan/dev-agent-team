@@ -52,7 +52,15 @@ pub fn hash(token: &str) -> String {
 pub fn read_token_file(text: &str) -> anyhow::Result<TokenFile> {
     let t = text.trim();
     let f = if t.starts_with('{') {
-        serde_json::from_str::<TokenFile>(t).map_err(|e| anyhow::anyhow!("token file: {e}"))?
+        // serde quotes a value of the wrong type in its message: say where, never what.
+        serde_json::from_str::<TokenFile>(t).map_err(|e| {
+            anyhow::anyhow!(
+                "token file: not a token file (JSON {:?} error at line {}, column {})",
+                e.classify(),
+                e.line(),
+                e.column()
+            )
+        })?
     } else {
         anyhow::ensure!(!t.contains('\n'), "token file: one token per file");
         TokenFile {
@@ -91,6 +99,15 @@ pub fn valid_relay_key(key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_malformed_token_file_is_never_quoted() {
+        let t = new_token(&new_id('o'));
+        let e = read_token_file(&format!(r#"{{"token":"{t}","expires_at":"{t}"}}"#))
+            .unwrap_err()
+            .to_string();
+        assert!(!e.contains(&t) && e.contains("line 1, column"), "{e}");
+    }
 
     #[test]
     fn a_token_names_its_org_and_hashes_to_hex() {

@@ -10,9 +10,6 @@ use dat_remote::server::store;
 use std::path::Path;
 use std::time::Duration;
 
-/// The longest token file read, stdin included: a JSON token file is a few hundred bytes.
-const TOKEN_FILE_MAX: u64 = 64 * 1024;
-
 /// A member handle never starts with this; a machine handle always does (crates/org's rules).
 const MACHINE_HANDLE: &str = "machine-";
 
@@ -20,25 +17,9 @@ const MACHINE_HANDLE: &str = "machine-";
 /// line carries no handle, so it can't be told apart here: it is taken as a machine token, and the relay
 /// admits only a machine token with the relay scope (4411 otherwise). Errors never quote the file.
 pub fn read_token_arg(path: &Path) -> Result<dat_org::wire::TokenFile> {
-    use std::io::Read as _;
-    let stdin = path == Path::new("-");
-    let name = if stdin { "stdin".to_string() } else { path.display().to_string() };
-    let mut text = String::new();
-    let read = if stdin {
-        std::io::stdin().take(TOKEN_FILE_MAX + 1).read_to_string(&mut text)
-    } else {
-        std::fs::File::open(path).and_then(|f| f.take(TOKEN_FILE_MAX + 1).read_to_string(&mut text))
-    };
-    read.map_err(|e| anyhow!("{name}: {e}"))?;
-    if text.len() as u64 > TOKEN_FILE_MAX {
-        bail!("{name}: too long for a token file");
-    }
-    // serde quotes a value of the wrong type in its message: say where, never what.
-    if text.trim_start().starts_with('{') {
-        if let Err(e) = serde_json::from_str::<dat_org::wire::TokenFile>(text.trim()) {
-            bail!("{name}: not a token file (JSON {:?} error at line {}, column {})", e.classify(), e.line(), e.column());
-        }
-    }
+    let name = if path == Path::new("-") { "stdin".to_string() } else { path.display().to_string() };
+    let text = crate::org::cli::read_token_text(path)?;
+    // read_token_file says where a JSON error is, never what.
     let tf = dat_org::token::read_token_file(&text).map_err(|e| anyhow!("{name}: {e}"))?;
     check_token(&tf).map_err(|e| anyhow!("{name}: {e}"))?;
     Ok(tf)

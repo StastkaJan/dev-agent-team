@@ -5,16 +5,26 @@ use anyhow::{bail, Context, Result};
 use dat_org::wire::{Kind, MintRequest, RecoverRequest, RelayQuotas, Scope, SelfRequest, TokenInfo, Whoami};
 use std::path::Path;
 
-/// A token file's text: `-` is stdin.
-fn read_token_text(f: &Path) -> Result<String> {
-    if f == Path::new("-") {
-        use std::io::Read;
-        let mut s = String::new();
-        std::io::stdin().read_to_string(&mut s).context("token from stdin")?;
-        Ok(s)
+/// The longest token file read, stdin included: a JSON token file is a few hundred bytes.
+const TOKEN_FILE_MAX: u64 = 64 * 1024;
+
+/// A token file's text, at most `TOKEN_FILE_MAX` bytes: `-` is stdin. Errors name the file, never its
+/// content. `dat org login` and `dat worker connector relay init|token` read token files with it.
+pub(crate) fn read_token_text(f: &Path) -> Result<String> {
+    use std::io::Read as _;
+    let stdin = f == Path::new("-");
+    let name = if stdin { "stdin".to_string() } else { f.display().to_string() };
+    let mut text = String::new();
+    let read = if stdin {
+        std::io::stdin().take(TOKEN_FILE_MAX + 1).read_to_string(&mut text)
     } else {
-        std::fs::read_to_string(f).with_context(|| f.display().to_string())
+        std::fs::File::open(f).and_then(|h| h.take(TOKEN_FILE_MAX + 1).read_to_string(&mut text))
+    };
+    read.map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
+    if text.len() as u64 > TOKEN_FILE_MAX {
+        bail!("{name}: too long for a token file");
     }
+    Ok(text)
 }
 
 fn scopes(s: &[Scope]) -> String {
@@ -27,7 +37,7 @@ fn scopes(s: &[Scope]) -> String {
 /// Decision 6: the binding checked before any call, then `whoami`, then the kind and org checked, then
 /// org.json and token written under one lock, where the binding is checked again (decision 12).
 pub async fn login(root: &Path, url: &str, token_file: &Path) -> Result<String> {
-    let tf = dat_org::token::read_token_file(&read_token_text(token_file)?)?;
+    let tf = dat_org::token::read_token_file(&read_token_text(token_file)?).with_context(|| token_file.display().to_string())?;
     let org = dat_org::token::org_of(&tf.token).context("token file: not a dat org token")?.to_string();
     if let Some(l) = files::linked(root)? {
         if l.org_id != org {
@@ -611,6 +621,21 @@ mod tests {
     #[test]
     fn sizes_read_in_binary_units() {
         assert_eq!((size(512), size(2048), size(3 << 20), size(5 << 30)), ("512 B".into(), "2.0 KiB".into(), "3.0 MiB".into(), "5.0 GiB".into()));
+    }
+
+    /// A malformed or huge token file: the error says where, never what, and before any request.
+    #[tokio::test]
+    async fn a_bad_login_token_file_is_never_echoed_nor_read_whole() {
+        let root = tempfile::tempdir().unwrap();
+        let secret = dat_org::token::new_token(&dat_org::token::new_id('o'));
+        let p = root.path().join("bad.token");
+        std::fs::write(&p, format!(r#"{{"token":"{secret}","expires_at":"{secret}"}}"#)).unwrap();
+        let e = format!("{:#}", login(root.path(), "http://127.0.0.1:9", &p).await.unwrap_err());
+        assert!(!e.contains(&secret) && e.contains("line 1"), "{e}");
+        std::fs::write(&p, format!("{secret}\n{}", "x".repeat(70 * 1024))).unwrap();
+        let e = format!("{:#}", login(root.path(), "http://127.0.0.1:9", &p).await.unwrap_err());
+        assert!(e.contains("too long for a token file") && !e.contains(&secret), "{e}");
+        assert!(!files::dir(root.path()).join("org.json").exists());
     }
 
     #[tokio::test]
