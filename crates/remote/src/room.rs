@@ -64,6 +64,9 @@ pub struct Owner {
     /// Close codes that mean "configuration error": retried at backoff_max at once
     /// (phone host: 4400, 4403, 4409).
     pub slow_codes: Vec<u16>,
+    /// Close codes with a fixed retry pause (worker connectors: 4411 5 min, 4412 60 s); checked before
+    /// `slow_codes`, and the doubling backoff is left as it was.
+    pub code_pauses: Vec<(u16, Duration)>,
 }
 
 pub type Ws =
@@ -110,10 +113,12 @@ impl Owner {
     /// room and it lasted a keepalive period); a relay that refuses the socket, or drops it at
     /// once, is retried ever more slowly, and a close with one of `slow_codes` (a refused
     /// secret, a room the relay doesn't allow, a takeover by another owner) at the slowest
-    /// pace. Never reports the headers: the secret travels only in them.
+    /// pace; a close with one of `code_pauses` waits exactly its pause. Never reports the
+    /// headers: the secret travels only in them.
     pub async fn run(&self, mut incoming: impl FnMut(String), mut event: impl FnMut(Event)) {
         let mut pause = self.backoff_first;
         loop {
+            let mut fixed = None;
             match self.dial(self.paths.control).await {
                 Ok(ws) => match self.control(ws, &mut incoming, &mut event).await {
                     ControlEnd::Closed {
@@ -122,7 +127,14 @@ impl Owner {
                         registered,
                         stable,
                     } => {
-                        if self.slow_codes.contains(&code) {
+                        fixed = self
+                            .code_pauses
+                            .iter()
+                            .find(|(c, _)| *c == code)
+                            .map(|(_, p)| *p);
+                        if fixed.is_some() {
+                            // The doubling backoff stays as it was.
+                        } else if self.slow_codes.contains(&code) {
                             pause = self.backoff_max;
                         } else if stable {
                             pause = self.backoff_first;
@@ -146,8 +158,10 @@ impl Owner {
                 },
                 Err(e) => event(Event::Unreachable(format!("{e:#}"))),
             }
-            tokio::time::sleep(pause).await;
-            pause = (pause * 2).min(self.backoff_max);
+            tokio::time::sleep(fixed.unwrap_or(pause)).await;
+            if fixed.is_none() {
+                pause = (pause * 2).min(self.backoff_max);
+            }
         }
     }
 
@@ -282,7 +296,70 @@ mod tests {
             backoff_first: Duration::from_millis(50),
             backoff_max: Duration::from_millis(200),
             slow_codes: vec![4400, 4403, 4409],
+            code_pauses: vec![],
         }
+    }
+
+    /// A server that closes every socket with `code` right after the upgrade, sending each
+    /// accept's time.
+    async fn closing_server(code: u16) -> (SocketAddr, UnboundedReceiver<Instant>, JoinHandle<()>) {
+        use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let (tx, rx) = unbounded_channel();
+        let h = tokio::spawn(async move {
+            loop {
+                let (tcp, _) = l.accept().await.unwrap();
+                let _ = tx.send(Instant::now());
+                tokio::spawn(async move {
+                    if let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await {
+                        let frame = CloseFrame {
+                            code: CloseCode::from(code),
+                            reason: "closing".into(),
+                        };
+                        let _ = ws.close(Some(frame)).await;
+                        while let Some(Ok(_)) = ws.next().await {}
+                    }
+                });
+            }
+        });
+        (addr, rx, h)
+    }
+
+    /// The gaps between the first `n` accepts.
+    async fn gaps(rx: &mut UnboundedReceiver<Instant>, n: usize) -> Vec<Duration> {
+        let mut at = vec![];
+        while at.len() < n {
+            let t = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("an accept within 5 s")
+                .unwrap();
+            at.push(t);
+        }
+        at.windows(2).map(|w| w[1] - w[0]).collect()
+    }
+
+    #[tokio::test]
+    async fn a_code_with_its_own_pause_is_retried_at_that_pause() {
+        let paced = |addr| Owner {
+            backoff_first: Duration::from_millis(10),
+            backoff_max: Duration::from_millis(50),
+            code_pauses: vec![(4411, Duration::from_millis(300))],
+            ..owner(addr, &secret(), ROOM_PATHS)
+        };
+        let (addr, mut rx, server) = closing_server(4411).await;
+        let (o, _ids, _ev) = spawn_owner(Arc::new(paced(addr)));
+        let g = gaps(&mut rx, 3).await;
+        assert!(g.iter().all(|d| *d >= Duration::from_millis(300)), "{g:?}");
+        o.abort();
+        server.abort();
+        // Another code under the same owner: the doubling backoff, capped at 50 ms.
+        let (addr, mut rx, server) = closing_server(4000).await;
+        let (o, _ids, _ev) = spawn_owner(Arc::new(paced(addr)));
+        let g = gaps(&mut rx, 4).await;
+        assert!(g.iter().all(|d| *d < Duration::from_millis(200)), "{g:?}");
+        o.abort();
+        server.abort();
     }
 
     type Events = UnboundedReceiver<(Instant, Event)>;

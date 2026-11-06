@@ -490,13 +490,15 @@ pub fn set_labels(dir: &Path, labels: &std::collections::BTreeMap<String, String
 }
 
 /// The connector's tuning in tests: a 2 s handshake, a 50 ms daemon poll and relay backoff.
-const FAST: crate::worker::connector::Tuning = crate::worker::connector::Tuning {
+pub(crate) const FAST: crate::worker::connector::Tuning = crate::worker::connector::Tuning {
     handshake: Duration::from_secs(2),
     daemon_poll: Duration::from_millis(50),
     relay_ping: Duration::from_secs(30),
     relay_idle: Duration::from_secs(90),
     backoff_first: Duration::from_millis(50),
     backoff_max: Duration::from_millis(200),
+    token_retry: Duration::from_millis(400),
+    admission_retry: Duration::from_millis(300),
 };
 
 /// A worker with a daemon, a connector on 127.0.0.1:0 and, maybe, a relay of its own.

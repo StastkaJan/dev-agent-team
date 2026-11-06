@@ -168,7 +168,7 @@ const PEER_TEXT_MAX: usize = 80;
 
 /// Text a relay may have written (a 4401's close reason comes before Noise: spec §7.1 trusts
 /// the relay with nothing), as one line without control characters, capped.
-fn peer_text(s: &str) -> String {
+pub(crate) fn peer_text(s: &str) -> String {
     let s = super::cli::field(s);
     match s.char_indices().nth(PEER_TEXT_MAX) {
         Some((at, _)) => format!("{}…", &s[..at]),
@@ -583,6 +583,7 @@ mod tests {
             url: url.clone(), headers: vec![(dat_remote::RELAY_SECRET_HEADER.into(), secret)], paths: dat_remote::room::HOST_PATHS,
             ping_every: Duration::from_secs(30), idle_after: Duration::from_secs(90), write_timeout: Duration::from_secs(10),
             backoff_first: Duration::from_millis(50), backoff_max: Duration::from_millis(200), slow_codes: vec![],
+            code_pauses: vec![],
         });
         let (up_tx, up_rx) = tokio::sync::oneshot::channel();
         let host = {

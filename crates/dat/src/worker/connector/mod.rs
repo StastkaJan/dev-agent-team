@@ -40,6 +40,10 @@ pub struct Tuning {
     pub relay_idle: Duration,
     pub backoff_first: Duration,
     pub backoff_max: Duration,
+    /// After a 4411 close (spec §8: every 5 min).
+    pub token_retry: Duration,
+    /// After a 4412 close (spec §8: every 60 s).
+    pub admission_retry: Duration,
 }
 
 impl Default for Tuning {
@@ -51,6 +55,8 @@ impl Default for Tuning {
             relay_idle: Duration::from_secs(90),
             backoff_first: Duration::from_secs(1),
             backoff_max: Duration::from_secs(30),
+            token_retry: Duration::from_secs(300),
+            admission_retry: Duration::from_secs(60),
         }
     }
 }
@@ -797,32 +803,56 @@ async fn accept_loop(ctx: Arc<Ctx>, l: TcpListener) {
 #[derive(Default)]
 struct RelayState(String);
 
+/// The connector's log line for a relay event (decision 6); a close reason comes from the relay, so it is
+/// cleaned first (decision 11).
+fn relay_line(e: &Event) -> String {
+    match e {
+        Event::Connected => "relay connected".to_string(),
+        Event::Closed { code, reason, registered } => {
+            let reason = crate::worker::paired::peer_text(reason);
+            match *code {
+                RELAY_REPLACED => "relay: another connector took this room over".into(),
+                RELAY_BAD_ROOM => "the relay refused the room secret: run `dat worker connector relay init <url> --force`?".into(),
+                RELAY_FORBIDDEN => "the relay doesn't allow this room: add --allow-room <room> on the relay \
+                                    (`dat worker connector relay show` prints the room)"
+                    .into(),
+                dat_relay::CLOSE_TOKEN => "the relay refused this worker's token (invalid, expired or revoked): an org admin mints a new one \
+                                           (`dat org token create --handle <name> --machine --out <f>`), then \
+                                           `dat worker connector relay token --token-file <f>`; retrying every 5 min"
+                    .into(),
+                dat_relay::CLOSE_ADMISSION => "the relay can't check tokens now (its org service is unreachable); retrying every 60 s".into(),
+                dat_relay::CLOSE_QUOTA => format!("relay quota exceeded ({reason}): close another connector using this token or org, \
+                                                   or ask an org admin; retrying every 30 s"),
+                _ if *registered => format!("relay lost: {code} {reason}"),
+                _ => format!("relay refused: {code} {reason}"),
+            }
+        }
+        Event::Ended { registered: true, why } => format!("relay lost: {why}"),
+        Event::Ended { registered: false, why } => format!("relay refused: {why}"),
+        Event::Unreachable(why) => format!("relay unreachable: {why}"),
+    }
+}
+
 impl RelayState {
     fn on(&mut self, root: &Path, e: &Event) {
-        let (line, event) = match e {
-            Event::Connected => ("relay connected".to_string(), "connected".to_string()),
-            Event::Closed { code, reason, registered } => {
-                let line = match *code {
-                    RELAY_REPLACED => "relay: another connector took this room over".into(),
-                    RELAY_BAD_ROOM => "the relay refused the room secret: run `dat worker connector relay init <url> --force`?".into(),
-                    RELAY_FORBIDDEN => "the relay doesn't allow this room: add --allow-room <room> on the relay \
-                                        (`dat worker connector relay show` prints the room)"
-                        .into(),
-                    _ if *registered => format!("relay lost: {code} {reason}"),
-                    _ => format!("relay refused: {code} {reason}"),
-                };
-                (line, format!("closed {code} {reason}").trim_end().to_string())
-            }
-            Event::Ended { registered: true, why } => (format!("relay lost: {why}"), format!("lost: {why}")),
-            Event::Ended { registered: false, why } => (format!("relay refused: {why}"), format!("refused: {why}")),
-            Event::Unreachable(why) => (format!("relay unreachable: {why}"), format!("unreachable: {why}")),
+        let line = relay_line(e);
+        let event = match e {
+            Event::Connected => "connected".to_string(),
+            Event::Closed { code, reason, .. } => format!("closed {code} {}", crate::worker::paired::peer_text(reason)).trim_end().to_string(),
+            Event::Ended { registered: true, why } => format!("lost: {why}"),
+            Event::Ended { registered: false, why } => format!("refused: {why}"),
+            Event::Unreachable(why) => format!("unreachable: {why}"),
         };
         if self.0 == line {
             return;
         }
         log(&line);
         self.0 = line;
-        let state = serde_json::json!({"relay": {"event": event, "at": crate::db::now()}});
+        let mut relay = serde_json::json!({"event": event, "at": crate::db::now()});
+        if let Event::Closed { code, .. } = e {
+            relay["code"] = serde_json::json!(code);
+        }
+        let state = serde_json::json!({"relay": relay});
         if let Err(e) = files::write(root, STATE, &state) {
             log(&format!("{STATE}: {e:#}"));
         }
@@ -1013,7 +1043,8 @@ async fn start_loops(ctx: &Arc<Ctx>, set: &mut tokio::task::JoinSet<()>, main: &
             write_timeout: RELAY_WRITE_TIMEOUT,
             backoff_first: tuning.backoff_first,
             backoff_max: tuning.backoff_max,
-            slow_codes: vec![RELAY_BAD_ROOM, RELAY_FORBIDDEN, RELAY_REPLACED],
+            slow_codes: vec![RELAY_BAD_ROOM, RELAY_FORBIDDEN, RELAY_REPLACED, dat_relay::CLOSE_QUOTA],
+            code_pauses: vec![(dat_relay::CLOSE_TOKEN, tuning.token_retry), (dat_relay::CLOSE_ADMISSION, tuning.admission_retry)],
         };
         main.insert(set.spawn(relay_loop(ctx.clone(), Arc::new(owner))).id());
     }
@@ -1474,6 +1505,80 @@ mod tests {
         let e = tokio::time::timeout(Duration::from_secs(5), serve(d.path(), Listen::FromProfile, Tuning::default())).await.unwrap().unwrap_err();
         assert!(e.to_string().starts_with("nothing to serve"), "{e:#}");
         assert!(!format!("{e:#}").contains(cfg.token.as_deref().unwrap()));
+    }
+
+    fn state_of(root: &Path) -> Value {
+        serde_json::from_slice(&std::fs::read(files::dir(root).join(STATE)).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn relay_close_codes_are_named_with_their_fix() {
+        let d = tempfile::tempdir().unwrap();
+        let closed = |code: u16, reason: &str| Event::Closed { code, reason: reason.into(), registered: false };
+        let e = closed(dat_relay::CLOSE_TOKEN, "token invalid, expired or revoked");
+        RelayState::default().on(d.path(), &e);
+        let r = &state_of(d.path())["relay"];
+        assert_eq!((r["event"].as_str(), r["code"].as_u64()), (Some("closed 4411 token invalid, expired or revoked"), Some(4411)));
+        assert!(r["at"].is_i64(), "{r}");
+        let line = relay_line(&e);
+        assert!(line.contains("relay token --token-file") && line.contains("5 min"), "{line}");
+        let line = relay_line(&closed(dat_relay::CLOSE_ADMISSION, "admission unavailable"));
+        assert!(line.contains("org service is unreachable") && line.contains("60 s"), "{line}");
+        let line = relay_line(&closed(dat_relay::CLOSE_QUOTA, "quota: rooms per token"));
+        assert!(line.contains("quota") && line.contains("rooms per token") && line.contains("30 s"), "{line}");
+        // Events without a close carry no code.
+        RelayState::default().on(d.path(), &Event::Connected);
+        assert!(state_of(d.path())["relay"].get("code").is_none());
+    }
+
+    #[test]
+    fn a_hostile_close_reason_is_cleaned() {
+        let d = tempfile::tempdir().unwrap();
+        let reason = format!("quota: \x1b[31mred\n{}", "x".repeat(200));
+        let e = Event::Closed { code: dat_relay::CLOSE_QUOTA, reason, registered: true };
+        let line = relay_line(&e);
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+        RelayState::default().on(d.path(), &e);
+        let event = state_of(d.path())["relay"]["event"].as_str().unwrap().to_string();
+        assert!(!event.chars().any(char::is_control), "{event:?}");
+        let cleaned = event.strip_prefix("closed 4402 ").unwrap();
+        assert!(cleaned.chars().count() <= 81 && cleaned.starts_with("quota: "), "{cleaned:?}");
+        // Any other code's reason too.
+        let line = relay_line(&Event::Closed { code: 4000, reason: "\x1b]0;title\x07".into(), registered: false });
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+    }
+
+    /// A hosted relay with a fresh, empty snapshot: every token is unknown, so 4411 (never 4412).
+    #[tokio::test]
+    async fn a_connector_with_a_refused_token_records_4411() {
+        const T0: i64 = 1_900_000_000;
+        let clock = dat_org::clock::TestClock::new(T0);
+        let t = dat_relay::Tokens::with_timing(clock.clock(), Duration::from_secs(600), Duration::from_millis(20));
+        t.install(dat_org::wire::Snapshot { issued_at: T0, tokens: vec![] }, T0);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let relay = tokio::spawn(dat_relay::run(vec![l], dat_relay::Limits { admission: dat_relay::Admission::Tokens(t), ..Default::default() }));
+        let root = tempfile::tempdir().unwrap();
+        let tf = dat_org::wire::TokenFile { token: dat_org::token::new_token("oaaaaaaaaaaaa"), id: Some("tabcdefghijkl".into()),
+                                            org_id: None, handle: Some("machine-desk".into()), expires_at: None };
+        cli::relay_init(root.path(), &format!("ws://{addr}"), false, Some(&tf)).unwrap();
+        let daemon = crate::worker::daemon::spawn(root.path(), "w", Arc::new(crate::worker::testing::FakeExecutor), "/nonexistent/dat".into()).await.unwrap();
+        let r = root.path().to_path_buf();
+        let connector = tokio::spawn(async move { serve_with(&r, Listen::Bound(vec![]), crate::worker::testing::FAST, None, None, None).await });
+        let code = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let code = std::fs::read(files::dir(root.path()).join(STATE)).ok()
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v["relay"]["code"].as_u64());
+                if let Some(c) = code {
+                    return c;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("a relay close within 5 s");
+        assert_eq!(code, u64::from(dat_relay::CLOSE_TOKEN));
+        connector.abort();
+        relay.abort();
+        daemon.kill();
     }
 
     #[test]
